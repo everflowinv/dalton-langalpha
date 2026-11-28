@@ -363,9 +363,14 @@ async def test_step1_three_way_capability_env_and_route_migrated_consistency(
         assert r_sn_ing.json()["error_code"] == "capability_disabled"
     await pre_rt.shutdown()
 
-    # 3. Post-cutover: adding DALTON_RESEARCH_HOST_URL to shared repo .env flips ALL 3 ends & closes bridge routes
+    # 3. Post-cutover: adding DALTON_RESEARCH_HOST_URL to shared repo .env flips ALL 3 ends;
+    #    research-host routes & ingest transparently forward to :8951 while non-research-host routes
+    #    (e.g. sec) still report route_migrated and disabled capabilities still return 403.
     repo_env.write_text(
-        repo_env.read_text(encoding="utf-8") + "DALTON_RESEARCH_HOST_URL=http://host.docker.internal:8951\n",
+        repo_env.read_text(encoding="utf-8")
+        + "DALTON_RESEARCH_HOST_URL=http://host.docker.internal:8951\n"
+        + "DALTON_RESEARCH_HOST_TOKEN=rh-tok-1\n"
+        + "DALTON_RESEARCH_ADMIN_TOKEN=rh-adm-1\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("DALTON_DOTENV_PATH", str(repo_env))
@@ -385,19 +390,49 @@ async def test_step1_three_way_capability_env_and_route_migrated_consistency(
     assert is_bridge_ingest_migrated_to_connector("sales-notes", environ=cfg.capability_env) is True
 
     bridge = bridge_mod.ResearchDataBridge(cfg)
+    mock_http = create_autospec(httpx.AsyncClient, instance=True, spec_set=True)
+    gp_http_resp = httpx.Response(
+        200,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps({"ok": True, "status": "ok", "results": [{"id": "gp-1"}]})}],
+                "structuredContent": {"ok": True, "status": "ok", "results": [{"id": "gp-1"}]},
+                "isError": False,
+            },
+        },
+    )
+    wiki_ing_resp = httpx.Response(
+        200,
+        json={"ok": True, "status": "ingested", "doc_id": "wiki:1"},
+    )
+    mock_http.post.side_effect = [gp_http_resp, wiki_ing_resp]
+    bridge._research_host_http = mock_http
+
     mcp_resp = await bridge.handle_tools_call(
         1,
         {"name": "research", "arguments": {"route": "guidepoint", "operation": "search_library", "query": "cloud"}},
     )
-    assert mcp_resp["result"]["isError"] is True
+    assert mcp_resp["result"]["isError"] is False
     mcp_body = json.loads(mcp_resp["result"]["content"][0]["text"])
-    assert mcp_body["error_code"] == "route_migrated"
+    assert mcp_body["ok"] is True
+    assert mock_http.post.call_args_list[0].args[0].endswith("/mcp/guidepoint")
+
+    sec_resp = await bridge.handle_tools_call(
+        2,
+        {"name": "finance", "arguments": {"route": "sec", "operation": "list-filings", "ticker": "NVDA"}},
+    )
+    assert sec_resp["result"]["isError"] is True
+    sec_body = json.loads(sec_resp["result"]["content"][0]["text"])
+    assert sec_body["error_code"] == "route_migrated"
 
     w_code, w_body = await bridge.handle_wiki_ingest({"target_type": "company", "target": "NVDA", "content_type": "note", "content": "hi"})
-    assert w_code == 410 and w_body["error_code"] == "route_migrated"
+    assert w_code == 200 and w_body["ok"] is True
+    assert mock_http.post.call_args_list[1].args[0].endswith("/ingest/wiki")
 
     s_code, s_body = await bridge.handle_sales_notes_ingest({"institution": "MS", "title": "Note", "content": "hi"})
-    assert s_code == 410 and s_body["error_code"] == "route_migrated"
+    assert s_code == 403 and s_body["error_code"] == "capability_disabled"
 
 
 @pytest.mark.asyncio
@@ -5756,3 +5791,35 @@ def test_r6_item3_host_direct_yaml_capabilities_with_and_without_pyyaml_and_requ
     )
     assert res_complex_fallback["cli_rc"] != 0
     assert "capability_disabled" in str(res_complex_fallback["cli_out"].get("error") or "")
+
+
+def test_bridge_keeps_routes_served_when_host_python_cannot_evaluate_capabilities(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """11-28 D6 outage: on the host Python, effective_capabilities() imports the backend
+    settings stack (src.config -> ptc_agent) and raised ModuleNotFoundError on every call,
+    so every researchdata request failed. The bridge must fall back to serving routes."""
+    from src.dalton.capabilities import BRIDGE_ROUTE_CAPABILITY_MAP
+
+    _clean_cap_env(monkeypatch)
+    bridge_mod = _load_script_module(
+        "_test_bridge_host_python_caps", SCRIPTS_DALTON_DIR / "researchdata_bridge.py"
+    )
+    repo_env = tmp_path / "everflow.env"
+    repo_env.write_text("APP_ENV=dalton\n", encoding="utf-8")
+    bridge_env = tmp_path / "bridge.env"
+    bridge_env.write_text("", encoding="utf-8")
+    monkeypatch.setenv("DALTON_DOTENV_PATH", str(repo_env))
+    monkeypatch.setenv("DALTON_BRIDGE_ENV_FILE", str(bridge_env))
+    bridge = bridge_mod.ResearchDataBridge(bridge_mod.BridgeConfig())
+
+    caps_mod = bridge_mod._import_dalton_capabilities()
+
+    def _raise(*_a, **_k):
+        raise ModuleNotFoundError("No module named 'ptc_agent'")
+
+    monkeypatch.setattr(caps_mod, "effective_capabilities", _raise)
+    assert bridge._effective_capabilities_cached() is None
+    for route_id in sorted(BRIDGE_ROUTE_CAPABILITY_MAP):
+        assert bridge._is_route_capability_disabled(route_id) is False
