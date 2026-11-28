@@ -300,22 +300,26 @@ def _patch_history_and_lock(
 
 def test_rewrite_all_six_routes_and_preserve_unmigrated() -> None:
     text = (
-        '1. researchdata.research(route="guidepoint", operation="search_library", '
+        "请按以下步骤查询：\n"
+        "```python\n"
+        "from tools.researchdata import research, finance\n"
+        'r1 = research(route="guidepoint", operation="search_library", '
         'query="NVDA Blackwell", start="2026-11-01", end="2026-11-28", limit=10, '
         'params={"keywords": ["NVDA"], "recency_bias": 50})\n'
-        '2. research(route="company-wiki", operation="list", limit=50, params={"indexed_since": "2026-11-01"})\n'
-        '3. tools.researchdata.research(route="sales-notes", query="META ads", start="2026-11-01", end="2026-11-28")\n'
-        '4. researchdata.research(\n'
-        '       route="tmtb",\n'
-        '       operation="read",\n'
-        '       document="tmtb:42",\n'
-        '   )\n'
-        '5. research(route="funda-ai", operation="search", query="TSLA")\n'
-        '6. researchdata.research(route="all", operation="read", document="mail:123")\n'
-        '7. researchdata.research(route="alphaengine", operation="search_library", query="NVDA")\n'
-        '8. research(route="transcript", operation="search", query="NVDA")\n'
-        '9. researchdata.research(route="tmeet", operation="list")\n'
-        '10. researchdata.finance(route="sec", operation="list-filings", ticker="NVDA")\n'
+        'r2 = research(route="company-wiki", operation="list", limit=50, params={"indexed_since": "2026-11-01"})\n'
+        'r3 = tools.researchdata.research(route="sales-notes", query="META ads", start="2026-11-01", end="2026-11-28")\n'
+        "r4 = research(\n"
+        '    route="tmtb",\n'
+        '    operation="read",\n'
+        '    document="tmtb:42",\n'
+        ")\n"
+        'r5 = research(route="funda-ai", operation="search", query="TSLA")\n'
+        'r6 = research(route="all", operation="read", document="mail:123")\n'
+        'r7 = research(route="alphaengine", operation="search_library", query="NVDA")\n'
+        'r8 = research(route="transcript", operation="search", query="NVDA")\n'
+        'r9 = research(route="tmeet", operation="list")\n'
+        'r10 = finance(route="sec", operation="list-filings", ticker="NVDA")\n'
+        "```\n"
         '11. {"tool": "researchdata.research", "route": "guidepoint", "operation": "search_library", "query": "AI", "limit": 5, "params": {"keywords": ["NVDA"]}}\n'
         '12. {"tool": "researchdata", "arguments": {"route": "sales-notes", "ticker": "META", "query": "ads"}}\n'
         '13. {"tool": "researchdata.research", "route": "alphaengine", "operation": "search_library", "query": "AI"}\n'
@@ -323,24 +327,192 @@ def test_rewrite_all_six_routes_and_preserve_unmigrated() -> None:
     rewritten, manual = mod.rewrite_research_calls_with_report(text)
     assert manual == []
 
+    # Imports synced: research kept because alphaengine/transcript/tmeet remain, connectors added
+    assert "from tools.researchdata import research, finance" in rewritten
+    for srv in (
+        "dalton_company_wiki",
+        "dalton_funda_ai",
+        "dalton_guidepoint",
+        "dalton_research_all",
+        "dalton_sales_notes",
+        "dalton_tmtb",
+    ):
+        assert f"from tools import {srv}" in rewritten
+
     assert 'dalton_guidepoint.search_library(query="NVDA Blackwell", start="2026-11-01", end="2026-11-28", limit=10, params={"keywords": ["NVDA"], "recency_bias": 50})' in rewritten
     assert 'dalton_company_wiki.list(limit=50, params={"indexed_since": "2026-11-01"})' in rewritten
     assert 'dalton_sales_notes.search(query="META ads", start="2026-11-01", end="2026-11-28")' in rewritten
-    assert 'dalton_tmtb.read(\n       document="tmtb:42",\n   )' in rewritten
+    assert 'dalton_tmtb.read(\n    document="tmtb:42",\n)' in rewritten
     assert 'dalton_funda_ai.search(query="TSLA")' in rewritten
     assert 'dalton_research_all.read(document="mail:123")' in rewritten
     assert '{"server": "dalton_guidepoint", "tool": "search_library", "arguments": {"query": "AI", "limit": 5, "params": {"keywords": ["NVDA"]}}}' in rewritten
     assert '{"server": "dalton_sales_notes", "tool": "search", "arguments": {"query": "META ads"}}' in rewritten
 
     # Unmigrated routes MUST stay verbatim
-    assert 'researchdata.research(route="alphaengine", operation="search_library", query="NVDA")' in rewritten
+    assert 'research(route="alphaengine", operation="search_library", query="NVDA")' in rewritten
     assert 'research(route="transcript", operation="search", query="NVDA")' in rewritten
-    assert 'researchdata.research(route="tmeet", operation="list")' in rewritten
-    assert 'researchdata.finance(route="sec", operation="list-filings", ticker="NVDA")' in rewritten
+    assert 'research(route="tmeet", operation="list")' in rewritten
+    assert 'finance(route="sec", operation="list-filings", ticker="NVDA")' in rewritten
     assert '{"tool": "researchdata.research", "route": "alphaengine", "operation": "search_library", "query": "AI"}' in rewritten
 
     # Strictly idempotent
     assert mod.rewrite_research_calls(rewritten) == rewritten
+
+
+def test_python_import_sync_drops_unused_researchdata_and_validates_ast() -> None:
+    """Rewriting Python removes unused `from tools.researchdata import research`, adds target
+    connector imports, and rolls back if rewritten code fails AST or has unbound names."""
+    # 1. All calls migrated -> `from tools.researchdata import research` is dropped
+    src = (
+        "from tools.researchdata import research\n"
+        'res = research(route="sales-notes", query="META", ticker="META")\n'
+    )
+    after, manual = mod.rewrite_research_calls_with_report(src)
+    assert manual == []
+    assert "from tools.researchdata import research" not in after
+    assert "from tools import dalton_sales_notes" in after
+    assert 'res = dalton_sales_notes.search(query="META")' in after
+    assert mod.rewrite_research_calls(after) == after
+
+    # 2. `from tools.researchdata import research, finance` -> only unused `research` is dropped
+    src_mixed_imp = (
+        "from tools.researchdata import research, finance\n"
+        'a = research(route="tmtb", query="NVDA")\n'
+        'b = finance(route="sec", operation="list-filings", ticker="NVDA")\n'
+    )
+    after_mixed, manual_mixed = mod.rewrite_research_calls_with_report(src_mixed_imp)
+    assert manual_mixed == []
+    assert "from tools.researchdata import finance" in after_mixed
+    assert "from tools.researchdata import research" not in after_mixed
+    assert "from tools import dalton_tmtb" in after_mixed
+    assert 'a = dalton_tmtb.search(query="NVDA")' in after_mixed
+
+    # 3. Direct `tools.researchdata.research(...)` without import line gets `from tools import ...`
+    src_direct = 'res = tools.researchdata.research(route="company-wiki", operation="list", limit=20)\n'
+    after_direct, manual_direct = mod.rewrite_research_calls_with_report(src_direct)
+    assert manual_direct == []
+    assert after_direct == (
+        "from tools import dalton_company_wiki\n"
+        "res = dalton_company_wiki.list(limit=20)\n"
+    )
+
+    # 4. Unbound free variable in code -> post-check rolls back to original and flags manual review
+    src_unbound = (
+        "from tools.researchdata import research\n"
+        'res = research(route="sales-notes", query=undefined_query_var)\n'
+    )
+    after_unbound, manual_unbound = mod.rewrite_research_calls_with_report(src_unbound)
+    assert after_unbound == src_unbound
+    assert len(manual_unbound) == 1
+    assert "undefined_query_var" in manual_unbound[0]["reason"]
+
+
+def test_unconfirmed_binding_notices_research_prose_and_strings_marked_manual_review() -> None:
+    """`from notices import research`, unbound calls, parse failures, string literals, and
+    natural-language call-like text must NEVER be rewritten and must be marked 需人工."""
+    # 1. `from notices import research` (Codex High 1 repro)
+    notices_code = (
+        "from notices import research\n"
+        'res = research(route="all", query="alerts")\n'
+    )
+    after_notices, manual_notices = mod.rewrite_research_calls_with_report(notices_code)
+    assert after_notices == notices_code
+    assert len(manual_notices) == 1
+    assert "notices.research" in manual_notices[0]["reason"]
+
+    # 2. Unbound bare `research(route="all", ...)` without `from tools.researchdata import research`
+    unbound_call = 'res = research(route="all", query="alerts")\n'
+    after_bare, manual_bare = mod.rewrite_research_calls_with_report(unbound_call)
+    assert after_bare == unbound_call
+    assert len(manual_bare) == 1
+
+    # 3. Unbound `researchdata.research(...)` without `from tools import researchdata`
+    unbound_rd = 'res = researchdata.research(route="sales-notes", query="META")\n'
+    after_rd, manual_rd = mod.rewrite_research_calls_with_report(unbound_rd)
+    assert after_rd == unbound_rd
+    assert len(manual_rd) == 1
+
+    # 4. Call-like text inside a Python string literal
+    in_string = (
+        "from tools.researchdata import research\n"
+        'example = \'research(route="sales-notes", query="META")\'\n'
+    )
+    after_str, manual_str = mod.rewrite_research_calls_with_report(in_string)
+    assert after_str == in_string
+    assert len(manual_str) == 1
+    assert "字符串字面量" in manual_str[0]["reason"]
+
+    # 5. Natural language prose containing call-like text
+    prose = '请调用 research(route="sales-notes", query="META") 检索卖方纪要。'
+    after_prose, manual_prose = mod.rewrite_research_calls_with_report(prose)
+    assert after_prose == prose
+    assert len(manual_prose) == 1
+
+    # 6. Syntax-broken Python code block
+    broken = '```python\nfrom tools.researchdata import research\nresearch(route="tmtb", query="AI"\n```\n'
+    after_broken, manual_broken = mod.rewrite_research_calls_with_report(broken)
+    assert after_broken == broken
+    assert len(manual_broken) >= 1
+
+
+def test_jsonrpc_envelopes_and_image_calls_are_never_rewritten_and_marked_manual() -> None:
+    """JSON-RPC requests (`jsonrpc`/`method`/`id`/`params`) and all image-related calls/prose
+    must be preserved untouched and flagged 需人工."""
+    # 1. JSON-RPC request in text
+    rpc_text = (
+        'Send: {"jsonrpc": "2.0", "id": 7, "method": "tools/call", '
+        '"params": {"name": "researchdata.research", '
+        '"arguments": {"route": "sales-notes", "query": "META"}}}'
+    )
+    after_rpc, manual_rpc = mod.rewrite_research_calls_with_report(rpc_text)
+    assert after_rpc == rpc_text
+    assert len(manual_rpc) == 1
+    assert "JSON-RPC" in manual_rpc[0]["reason"]
+
+    # 2. JSON-RPC request directly as an additional_context dict object
+    rpc_obj = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "research",
+            "arguments": {"route": "tmtb", "query": "NVDA"},
+        },
+    }
+    after_rpc_obj, manual_rpc_obj = mod.rewrite_additional_context_with_report(rpc_obj)
+    assert after_rpc_obj == rpc_obj
+    assert len(manual_rpc_obj) == 1
+    assert "JSON-RPC" in manual_rpc_obj[0]["reason"]
+
+    # 3. Image search (`media="images"` / `media="all"`) and image read (`document="image:..."`)
+    img_cases = [
+        (
+            "from tools.researchdata import research\n"
+            'res = research(route="tmtb", query="rack", params={"media": "images"})\n'
+        ),
+        (
+            "from tools.researchdata import research\n"
+            'res = research(route="tmtb", query="rack", media="images")\n'
+        ),
+        (
+            "from tools.researchdata import research\n"
+            'res = research(route="sales-notes", operation="read", document="image:42")\n'
+        ),
+        (
+            '{"tool": "researchdata.research", "route": "sales-notes", '
+            '"operation": "read", "document": "image:99"}'
+        ),
+        (
+            '{"tool": "researchdata.research", "route": "tmtb", '
+            '"query": "charts", "params": {"media": "images"}}'
+        ),
+        "先按公司名搜索图片，找到核心图表后核对数字。",
+    ]
+    for sample in img_cases:
+        after_img, manual_img = mod.rewrite_research_calls_with_report(sample)
+        assert after_img == sample, f"Image sample must not be rewritten: {sample}"
+        assert len(manual_img) >= 1, f"Image sample must be flagged manual: {sample}"
+        assert any("图片" in m["reason"] for m in manual_img), manual_img
 
 
 def test_plain_json_with_route_is_not_misrewritten() -> None:
@@ -375,44 +547,44 @@ def test_parameter_mapping_and_operation_aliases() -> None:
     cases = [
         # sales-notes top-level ticker -> query (no query) & merged into query (with query)
         (
-            'researchdata.research(route="sales-notes", ticker="NVDA", limit=10)',
-            'dalton_sales_notes.search(limit=10, query="NVDA")',
+            'from tools import researchdata\nresearchdata.research(route="sales-notes", ticker="NVDA", limit=10)\n',
+            'from tools import dalton_sales_notes\ndalton_sales_notes.search(limit=10, query="NVDA")\n',
         ),
         (
-            'researchdata.research(route="sales-notes", ticker="META", query="ads bogey", layer="raw")',
-            'dalton_sales_notes.search(query="META ads bogey", params={"layer": "raw"})',
+            'from tools.researchdata import research\nresearch(route="sales-notes", ticker="META", query="ads bogey", layer="raw")\n',
+            'from tools import dalton_sales_notes\ndalton_sales_notes.search(query="META ads bogey", params={"layer": "raw"})\n',
         ),
         # guidepoint operation="search" / "query" alias -> search_library, top-level keywords/size/start_date
         (
-            'research(route="guidepoint", operation="search", query="GPU demand", start_date="2026-10-01", keywords=["NVDA"], size=10)',
-            'dalton_guidepoint.search_library(query="GPU demand", start="2026-10-01", limit=10, params={"keywords": ["NVDA"]})',
+            'from tools.researchdata import research\nresearch(route="guidepoint", operation="search", query="GPU demand", start_date="2026-10-01", keywords=["NVDA"], size=10)\n',
+            'from tools import dalton_guidepoint\ndalton_guidepoint.search_library(query="GPU demand", start="2026-10-01", limit=10, params={"keywords": ["NVDA"]})\n',
         ),
         (
-            'research(route="guidepoint", operation="query", ticker="META")',
-            'dalton_guidepoint.search_library(query="META")',
+            'from tools.researchdata import research\nresearch(route="guidepoint", operation="query", ticker="META")\n',
+            'from tools import dalton_guidepoint\ndalton_guidepoint.search_library(query="META")\n',
         ),
         # company-wiki get_document alias -> read, doc_id -> document, list ticker -> params.company
         (
-            'researchdata.research(route="company-wiki", operation="get_document", doc_id="wiki:12", offset=0, max_chars=20000)',
-            'dalton_company_wiki.read(document="wiki:12", params={"offset": 0, "max_chars": 20000})',
+            'from tools import researchdata\nresearchdata.research(route="company-wiki", operation="get_document", doc_id="wiki:12", offset=0, max_chars=20000)\n',
+            'from tools import dalton_company_wiki\ndalton_company_wiki.read(document="wiki:12", params={"offset": 0, "max_chars": 20000})\n',
         ),
         (
-            'research(route="company-wiki", operation="list", ticker="AAPL", indexed_since="2026-11-01")',
-            'dalton_company_wiki.list(params={"indexed_since": "2026-11-01", "company": "AAPL"})',
+            'from tools.researchdata import research\nresearch(route="company-wiki", operation="list", ticker="AAPL", indexed_since="2026-11-01")\n',
+            'from tools import dalton_company_wiki\ndalton_company_wiki.list(params={"indexed_since": "2026-11-01", "company": "AAPL"})\n',
         ),
         # tmtb / funda-ai ticker merged into query & existing params merged cleanly
         (
-            'research(route="tmtb", ticker="NVDA", query="rack scale", params={"search_mode": "keyword"}, sender="TMTB")',
-            'dalton_tmtb.search(query="NVDA rack scale", params={"search_mode": "keyword", "sender": "TMTB"})',
+            'from tools.researchdata import research\nresearch(route="tmtb", ticker="NVDA", query="rack scale", params={"search_mode": "keyword"}, sender="TMTB")\n',
+            'from tools import dalton_tmtb\ndalton_tmtb.search(query="NVDA rack scale", params={"search_mode": "keyword", "sender": "TMTB"})\n',
         ),
         (
-            'research(route="funda-ai", operation="get", doc_id="funda:99")',
-            'dalton_funda_ai.read(document="funda:99")',
+            'from tools.researchdata import research\nresearch(route="funda-ai", operation="get", doc_id="funda:99")\n',
+            'from tools import dalton_funda_ai\ndalton_funda_ai.read(document="funda:99")\n',
         ),
         # all keeps top-level ticker and folds sources into params
         (
-            'researchdata.research(route="all", ticker="MSFT", query="Azure", sources=["sales-notes", "tmtb"])',
-            'dalton_research_all.search(query="Azure", ticker="MSFT", params={"sources": ["sales-notes", "tmtb"]})',
+            'from tools import researchdata\nresearchdata.research(route="all", ticker="MSFT", query="Azure", sources=["sales-notes", "tmtb"])\n',
+            'from tools import dalton_research_all\ndalton_research_all.search(query="Azure", ticker="MSFT", params={"sources": ["sales-notes", "tmtb"]})\n',
         ),
     ]
     for before, expected in cases:
@@ -426,17 +598,17 @@ def test_unconvertible_calls_left_untouched_and_marked_manual_review() -> None:
     """Calls that cannot be safely mapped to target signatures stay unchanged and are flagged 需人工."""
     unconvertible = [
         # Unknown parameter
-        'researchdata.research(route="sales-notes", query="META", unknown_flag=True)',
+        'from tools import researchdata\nresearchdata.research(route="sales-notes", query="META", unknown_flag=True)\n',
         # Unsupported operation for route
-        'researchdata.research(route="guidepoint", operation="read", document="gp:1")',
+        'from tools import researchdata\nresearchdata.research(route="guidepoint", operation="read", document="gp:1")\n',
         # Cannot statically merge ticker into non-literal query variable
-        'researchdata.research(route="sales-notes", ticker=my_ticker, query=my_query)',
+        'from tools import researchdata\nmy_ticker = "META"\nmy_query = "ads"\nresearchdata.research(route="sales-notes", ticker=my_ticker, query=my_query)\n',
         # Dynamic route on explicit researchdata.research
-        'researchdata.research(route=target_route, query="META")',
+        'from tools import researchdata\ntarget_route = "sales-notes"\nresearchdata.research(route=target_route, query="META")\n',
         # Missing required document on read
-        'researchdata.research(route="tmtb", operation="read")',
+        'from tools import researchdata\nresearchdata.research(route="tmtb", operation="read")\n',
         # Dynamic params expression when top-level filter needs folding
-        'researchdata.research(route="company-wiki", query="AI", company="NVDA", params=extra_params)',
+        'from tools import researchdata\nextra_params = {}\nresearchdata.research(route="company-wiki", query="AI", company="NVDA", params=extra_params)\n',
     ]
     for sample in unconvertible:
         after, manual = mod.rewrite_research_calls_with_report(sample)
@@ -446,7 +618,7 @@ def test_unconvertible_calls_left_untouched_and_marked_manual_review() -> None:
     # Preview report prints 需人工 section for unconvertible rows
     row = _sample_row(
         "99999999-9999-9999-9999-999999999999",
-        instruction='researchdata.research(route="sales-notes", query="META", bogus_param=1)',
+        instruction='from tools import researchdata\nresearchdata.research(route="sales-notes", query="META", bogus_param=1)\n',
     )
     diff, manual_items = mod.compute_row_migration_with_manual(row)
     assert diff is None
@@ -474,18 +646,37 @@ def test_unconvertible_calls_left_untouched_and_marked_manual_review() -> None:
 
 def test_rewrite_additional_context_strings_and_json_call_objects() -> None:
     ctx = [
-        {"type": "note", "content": 'Use researchdata.research(route="company-wiki", operation="topic", query="AI")'},
+        {
+            "type": "note",
+            "content": (
+                "```python\n"
+                "from tools.researchdata import research\n"
+                'res = research(route="company-wiki", operation="topic", query="AI")\n'
+                "```\n"
+            ),
+        },
         {"tool": "researchdata.research", "route": "sales-notes", "ticker": "META", "query": "ads"},
         {
             "name": "researchdata",
             "arguments": {"route": "guidepoint", "operation": "search", "query": "Blackwell", "size": 15},
         },
         {"route": "all", "label": "general notices"},
-        {"type": "meta", "count": 3, "nested": {"hint": 'research(route="alphaengine", operation="search_library", query="AI")'}},
+        {
+            "type": "meta",
+            "count": 3,
+            "nested": {
+                "hint": 'from tools.researchdata import research\nresearch(route="alphaengine", operation="search_library", query="AI")\n'
+            },
+        },
     ]
     after, manual = mod.rewrite_additional_context_with_report(ctx)
     assert manual == []
-    assert after[0]["content"] == 'Use dalton_company_wiki.topic(query="AI")'
+    assert after[0]["content"] == (
+        "```python\n"
+        "from tools import dalton_company_wiki\n"
+        'res = dalton_company_wiki.topic(query="AI")\n'
+        "```\n"
+    )
     assert after[1] == {
         "server": "dalton_sales_notes",
         "tool": "search",
@@ -507,24 +698,40 @@ def test_rewrite_additional_context_strings_and_json_call_objects() -> None:
 async def test_dry_run_includes_executing_tasks_and_manual_review(tmp_path: Path) -> None:
     r1 = _sample_row(
         "11111111-1111-1111-1111-111111111111",
-        instruction='Run researchdata.research(route="guidepoint", operation="search", query="NVDA")',
-        additional_context=[{"note": 'Read research(route="all", operation="read", document="mail:1")'}],
+        instruction=(
+            "```python\n"
+            "from tools.researchdata import research\n"
+            'res = research(route="guidepoint", operation="search", query="NVDA")\n'
+            "```\n"
+        ),
+        additional_context=[
+            {
+                "note": (
+                    "from tools.researchdata import research\n"
+                    'doc = research(route="all", operation="read", document="mail:1")\n'
+                )
+            }
+        ],
         config_version=3,
     )
     r2 = _sample_row(
         "22222222-2222-2222-2222-222222222222",
-        instruction='Price trigger running: researchdata.research(route="sales-notes", ticker="AAPL")',
+        instruction=(
+            "```python\n"
+            'res = tools.researchdata.research(route="sales-notes", ticker="AAPL")\n'
+            "```\n"
+        ),
         status="executing",
         config_version=2,
     )
     r3 = _sample_row(
         "33333333-3333-3333-3333-333333333333",
-        instruction='Disabled task researchdata.research(route="tmtb", query="MSFT")',
+        instruction='from tools.researchdata import research\nresearch(route="tmtb", query="MSFT")\n',
         status="paused",
     )
     r4 = _sample_row(
         "44444444-4444-4444-4444-444444444444",
-        instruction='Needs manual: researchdata.research(route="sales-notes", query="NVDA", bad_arg=1)',
+        instruction='from tools.researchdata import research\nresearch(route="sales-notes", query="NVDA", bad_arg=1)\n',
     )
     conn, state = _make_fake_conn([r1, r2, r3, r4])
     out_file = tmp_path / "plan.json"
@@ -556,14 +763,26 @@ async def test_apply_locks_user_preferences_before_automations_and_is_retryable(
     r1 = _sample_row(
         "11111111-1111-1111-1111-111111111111",
         user_id="user-b",
-        instruction='Call researchdata.research(route="sales-notes", operation="search", ticker="NVDA")',
-        additional_context=[{"hint": 'research(route="company-wiki", operation="list", limit=20)'}],
+        instruction=(
+            "```python\n"
+            "from tools.researchdata import research\n"
+            'res = research(route="sales-notes", operation="search", ticker="NVDA")\n'
+            "```\n"
+        ),
+        additional_context=[
+            {
+                "hint": (
+                    "from tools.researchdata import research\n"
+                    'docs = research(route="company-wiki", operation="list", limit=20)\n'
+                )
+            }
+        ],
         config_version=4,
     )
     r2 = _sample_row(
         "22222222-2222-2222-2222-222222222222",
         user_id="user-a",
-        instruction='Already using dalton_tmtb.search(query="META")',
+        instruction='from tools import dalton_tmtb\ndalton_tmtb.search(query="META")\n',
         config_version=2,
     )
 
@@ -606,8 +825,20 @@ async def test_apply_locks_user_preferences_before_automations_and_is_retryable(
     ]
 
     updated = state["rows"][r1["automation_id"]]
-    assert updated["instruction"] == 'Call dalton_sales_notes.search(query="NVDA")'
-    assert updated["additional_context"] == [{"hint": "dalton_company_wiki.list(limit=20)"}]
+    assert updated["instruction"] == (
+        "```python\n"
+        "from tools import dalton_sales_notes\n"
+        'res = dalton_sales_notes.search(query="NVDA")\n'
+        "```\n"
+    )
+    assert updated["additional_context"] == [
+        {
+            "hint": (
+                "from tools import dalton_company_wiki\n"
+                "docs = dalton_company_wiki.list(limit=20)\n"
+            )
+        }
+    ]
     assert updated["config_version"] == 5
     assert updated["active_version"] == 5
     assert updated["audit_history"][-1]["batch_id"] == "batch-1"
@@ -646,22 +877,22 @@ async def test_apply_with_plan_executes_only_reviewed_diff_and_skips_drifted_row
 ) -> None:
     r_ok = _sample_row(
         "11111111-1111-1111-1111-111111111111",
-        instruction='Run researchdata.research(route="sales-notes", query="NVDA")',
+        instruction='from tools.researchdata import research\nresearch(route="sales-notes", query="NVDA")\n',
         config_version=2,
     )
     r_drifted = _sample_row(
         "22222222-2222-2222-2222-222222222222",
-        instruction='Run researchdata.research(route="tmtb", query="AAPL")',
+        instruction='from tools.researchdata import research\nresearch(route="tmtb", query="AAPL")\n',
         config_version=3,
     )
     r_paused = _sample_row(
         "33333333-3333-3333-3333-333333333333",
-        instruction='Run researchdata.research(route="funda-ai", query="MSFT")',
+        instruction='from tools.researchdata import research\nresearch(route="funda-ai", query="MSFT")\n',
         config_version=1,
     )
     r_already = _sample_row(
         "44444444-4444-4444-4444-444444444444",
-        instruction='Run researchdata.research(route="guidepoint", query="META")',
+        instruction='from tools.researchdata import research\nresearch(route="guidepoint", query="META")\n',
         config_version=5,
     )
 
@@ -673,14 +904,14 @@ async def test_apply_with_plan_executes_only_reviewed_diff_and_skips_drifted_row
     # Simulate drift AFTER preview was generated:
     # 1) r_drifted was edited by a user (even still containing a legacy call -> must NOT regenerate diff!)
     state["rows"][r_drifted["automation_id"]]["instruction"] = (
-        'Edited after preview: researchdata.research(route="tmtb", query="AAPL new")'
+        'from tools.researchdata import research\nresearch(route="tmtb", query="AAPL new")\n'
     )
     state["rows"][r_drifted["automation_id"]]["config_version"] = 4
     # 2) r_paused was paused after preview
     state["rows"][r_paused["automation_id"]]["status"] = "paused"
     # 3) r_already was already migrated to the exact planned after_instruction
     state["rows"][r_already["automation_id"]]["instruction"] = (
-        'Run dalton_guidepoint.search_library(query="META")'
+        'from tools import dalton_guidepoint\ndalton_guidepoint.search_library(query="META")\n'
     )
 
     _patch_history_and_lock(monkeypatch)
@@ -703,10 +934,10 @@ async def test_apply_with_plan_executes_only_reviewed_diff_and_skips_drifted_row
 
     # r_ok updated using exact reviewed diff; r_drifted left untouched (NOT re-generated!)
     assert state["rows"][r_ok["automation_id"]]["instruction"] == (
-        'Run dalton_sales_notes.search(query="NVDA")'
+        'from tools import dalton_sales_notes\ndalton_sales_notes.search(query="NVDA")\n'
     )
     assert state["rows"][r_drifted["automation_id"]]["instruction"] == (
-        'Edited after preview: researchdata.research(route="tmtb", query="AAPL new")'
+        'from tools.researchdata import research\nresearch(route="tmtb", query="AAPL new")\n'
     )
     assert state["rows"][r_drifted["automation_id"]]["config_version"] == 4
 
@@ -718,12 +949,12 @@ async def test_apply_rolls_back_on_rowcount_mismatch(
 ) -> None:
     r1 = _sample_row(
         "11111111-1111-1111-1111-111111111111",
-        instruction='research(route="funda-ai", query="NVDA")',
+        instruction='from tools.researchdata import research\nresearch(route="funda-ai", query="NVDA")\n',
         config_version=1,
     )
     r2 = _sample_row(
         "22222222-2222-2222-2222-222222222222",
-        instruction='research(route="tmtb", query="AAPL")',
+        instruction='from tools.researchdata import research\nresearch(route="tmtb", query="AAPL")\n',
         config_version=1,
     )
     conn, state = _make_fake_conn([r1, r2], fail_rowcount_on_id=r2["automation_id"])
@@ -763,7 +994,7 @@ def test_cli_main_opens_and_closes_sync_pool_for_dry_run_and_apply(
 
     r1 = _sample_row(
         "11111111-1111-1111-1111-111111111111",
-        instruction='researchdata.research(route="sales-notes", query="NVDA")',
+        instruction='from tools.researchdata import research\nresearch(route="sales-notes", query="NVDA")\n',
     )
     conn, _state = _make_fake_conn([r1])
 

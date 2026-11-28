@@ -60,10 +60,16 @@ SCAN_ROOTS: tuple[Path, ...] = (
     REPO_ROOT / "src" / "ptc_agent" / "agent" / "prompts",
 )
 
+# Top-level directories whose direct child files (non-recursive) are also scanned.
+TOP_LEVEL_SCAN_DIRS: tuple[Path, ...] = (
+    REPO_ROOT / "scripts" / "dalton",
+)
+
 # Infrastructure files that implement the legacy bridge server itself or the
 # migration script that rewrites legacy instructions (not callers).
 _NON_CALLER_INFRA_FILES: frozenset[str] = frozenset(
     {
+        "scripts/dalton/researchdata_bridge.py",
         "scripts/dalton/ops/prod/migrate_automation_research_calls.py",
         "scripts/dalton/research_runtime/scripts/researchdata_mcp.py",
         "scripts/dalton/research_runtime/scripts/data_gateway.py",
@@ -338,19 +344,32 @@ def scan_text_for_legacy_6_route_calls(text: str, label: str = "<memory>") -> li
 
 def _iter_scanned_files() -> list[Path]:
     files: list[Path] = []
+    seen: set[Path] = set()
+
+    def _maybe_add(path: Path) -> None:
+        if not path.is_file():
+            return
+        if any(part in _SKIP_DIR_NAMES for part in path.parts):
+            return
+        if path.suffix.lower() not in SCAN_EXTENSIONS:
+            return
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if rel in _NON_CALLER_INFRA_FILES:
+            return
+        if path not in seen:
+            seen.add(path)
+            files.append(path)
+
     for root in SCAN_ROOTS:
         assert root.exists(), f"Expected guard scan root to exist: {root}"
         for path in sorted(root.rglob("*")):
-            if not path.is_file():
-                continue
-            if any(part in _SKIP_DIR_NAMES for part in path.parts):
-                continue
-            if path.suffix.lower() not in SCAN_EXTENSIONS:
-                continue
-            rel = path.relative_to(REPO_ROOT).as_posix()
-            if rel in _NON_CALLER_INFRA_FILES:
-                continue
-            files.append(path)
+            _maybe_add(path)
+
+    for top_dir in TOP_LEVEL_SCAN_DIRS:
+        assert top_dir.exists(), f"Expected top-level guard scan dir to exist: {top_dir}"
+        for path in sorted(top_dir.iterdir()):
+            _maybe_add(path)
+
     return files
 
 
@@ -676,3 +695,543 @@ def test_sector_delta_and_thesis_delta_capability_gating(
     assert bb_assembled["sources"]["internal"] is True
     assert bb_assembled["sources"]["internal_routes"] == ["company-wiki"]
     assert bb_assembled["sources"]["alphaengine"] is False
+
+
+@pytest.mark.asyncio
+async def test_skill_assembly_distinguishes_specific_and_cross_library_connectors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify:
+    1. Discovering ONLY `dalton_research_all` does not leak individual connector calls
+       (`dalton_sales_notes`, `dalton_tmtb`, `dalton_funda_ai`, `dalton_company_wiki`).
+    2. Enabling ONLY `tmtb` keeps `dalton_tmtb` examples and omits `dalton_sales_notes`.
+    3. Sandbox skill manifest hashing & upload (`assets._compute_skills_module` / `_upload_skills`)
+       pass discovered MCP servers from `sync_registry(sandbox)` into the actual read path.
+    """
+    import hashlib
+    from unittest.mock import create_autospec
+
+    from ptc_agent.core.mcp_registry import MCPRegistry
+    from ptc_agent.core.sandbox import assets as assets_mod
+    from ptc_agent.core.sandbox import skill_sync as skill_sync_mod
+    from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+    from src.dalton.capabilities import CapabilityId, effective_capabilities
+    from src.dalton.content_assembly import assemble_text
+
+    monkeypatch.setenv("DALTON_PROFILE", "everflow")
+    monkeypatch.delenv("DALTON_CAPABILITIES", raising=False)
+    monkeypatch.delenv("DALTON_CAPABILITIES_DISABLE", raising=False)
+
+    everflow_caps = effective_capabilities()
+    retrieval_path = REPO_ROOT / "plugins/dalton/skills/dalton-earnings-preview/references/retrieval.md"
+    stock_move_path = REPO_ROOT / "plugins/dalton/skills/dalton-stock-move/SKILL.md"
+    weekly_core_path = REPO_ROOT / "plugins/dalton/skills/dalton-weekly-review/references/core-five-sources.md"
+    weekly_watch_path = REPO_ROOT / "plugins/dalton/skills/dalton-weekly-review/references/watch-rules.md"
+
+    # Case 1: ONLY cross-library service `dalton_research_all` discovered
+    only_all_discovered = {
+        "dalton_research_all": {"enabled": True, "tools": ["search", "read", "list"]},
+    }
+    ep_only_all = assemble_text(
+        retrieval_path.read_text(encoding="utf-8"),
+        path=retrieval_path,
+        capabilities=everflow_caps,
+        discovered_servers=only_all_discovered,
+    )
+    assert "dalton_research_all.search" in ep_only_all
+    assert "dalton_research_all.read" in ep_only_all
+    assert "dalton_sales_notes" not in ep_only_all
+    assert "dalton_tmtb" not in ep_only_all
+    assert "dalton_funda_ai" not in ep_only_all
+
+    sm_only_all = assemble_text(
+        stock_move_path.read_text(encoding="utf-8"),
+        path=stock_move_path,
+        capabilities=everflow_caps,
+        discovered_servers=only_all_discovered,
+    )
+    assert "dalton_research_all.search" in sm_only_all
+    assert "dalton_research_all.read" in sm_only_all
+    assert "dalton_sales_notes" not in sm_only_all
+    assert "dalton_tmtb" not in sm_only_all
+    assert "dalton_guidepoint" not in sm_only_all
+
+    wk_only_all = assemble_text(
+        weekly_core_path.read_text(encoding="utf-8"),
+        path=weekly_core_path,
+        capabilities=everflow_caps,
+        discovered_servers=only_all_discovered,
+    )
+    assert "dalton_research_all.search" in wk_only_all
+    assert "dalton_sales_notes" not in wk_only_all
+    assert "dalton_tmtb" not in wk_only_all
+    assert "dalton_funda_ai" not in wk_only_all
+    assert "dalton_company_wiki" not in wk_only_all
+
+    # Case 2: ONLY TMTB enabled (both static capability and discovered_servers)
+    tmtb_only_caps = frozenset({CapabilityId.TMTB})
+    tmtb_only_discovered = {
+        "dalton_tmtb": {"enabled": True, "tools": ["search", "read", "list"]},
+    }
+    for disc in (None, tmtb_only_discovered):
+        sm_tmtb = assemble_text(
+            stock_move_path.read_text(encoding="utf-8"),
+            path=stock_move_path,
+            capabilities=tmtb_only_caps,
+            discovered_servers=disc,
+        )
+        assert "dalton_tmtb.search" in sm_tmtb
+        assert "dalton_tmtb.read" in sm_tmtb
+        assert "dalton_sales_notes" not in sm_tmtb
+        assert "Sales Notes" not in sm_tmtb
+
+        wk_tmtb = assemble_text(
+            weekly_core_path.read_text(encoding="utf-8"),
+            path=weekly_core_path,
+            capabilities=tmtb_only_caps,
+            discovered_servers=disc,
+        )
+        assert "dalton_tmtb.search" in wk_tmtb
+        assert "dalton_sales_notes" not in wk_tmtb
+
+        watch_tmtb = assemble_text(
+            weekly_watch_path.read_text(encoding="utf-8"),
+            path=weekly_watch_path,
+            capabilities=tmtb_only_caps,
+            discovered_servers=disc,
+        )
+        assert "dalton_tmtb" in watch_tmtb
+        assert "dalton_sales_notes" not in watch_tmtb
+        assert "卖方 sales desk 日报" not in watch_tmtb
+        if disc is not None:
+            assert "dalton_research_all" not in wk_tmtb
+            assert "dalton_research_all" not in watch_tmtb
+
+    # Case 3: Sandbox skill manifest + upload forwards `sync_registry(sandbox)` discovery
+    skill_root = tmp_path / "skills_root"
+    sm_dir = skill_root / "dalton-stock-move"
+    ep_dir = skill_root / "dalton-earnings-preview" / "references"
+    sm_dir.mkdir(parents=True)
+    ep_dir.mkdir(parents=True)
+    (sm_dir / "SKILL.md").write_text(stock_move_path.read_text(encoding="utf-8"), encoding="utf-8")
+    (skill_root / "dalton-earnings-preview" / "SKILL.md").write_text(
+        (REPO_ROOT / "plugins/dalton/skills/dalton-earnings-preview/SKILL.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (ep_dir / "retrieval.md").write_text(retrieval_path.read_text(encoding="utf-8"), encoding="utf-8")
+
+    reg = create_autospec(MCPRegistry, instance=True)
+    reg.config = None
+    reg.get_all_tools.return_value = {
+        "dalton_research_all": ["search", "read", "list"],
+    }
+
+    sb = create_autospec(PTCSandbox, instance=True)
+    sb._work_dir = "/workspace"
+    sb.mcp_registry = reg
+    sb.runtime = object()
+
+    manifest = await assets_mod._compute_skills_module(sb, [str(skill_root)])
+
+    uploaded_blobs: dict[str, bytes] = {}
+
+    async def _fake_upload_tree(_sb: Any, entries: list[tuple[bytes, str]], *, dirs: list[str] | None = None) -> None:
+        del _sb, dirs
+        for data, remote_path in entries:
+            uploaded_blobs[remote_path] = data
+
+    async def _fake_install_staged(
+        _sb: Any,
+        _staging: str,
+        _final_skills: Any,
+        platform_entries: dict[str, Any],
+        *,
+        base: str,
+    ) -> tuple[dict[str, Any], set[str]]:
+        del _sb, _staging, _final_skills, base
+        return {"skills": dict(platform_entries)}, set()
+
+    monkeypatch.setattr(
+        assets_mod,
+        "upload_tree",
+        create_autospec(assets_mod.upload_tree, side_effect=_fake_upload_tree),
+    )
+    monkeypatch.setattr(
+        skill_sync_mod,
+        "install_staged_skills",
+        create_autospec(skill_sync_mod.install_staged_skills, side_effect=_fake_install_staged),
+    )
+
+    await assets_mod._upload_skills(sb, [str(skill_root)], manifest=manifest)
+
+    retrieval_uploaded = next(
+        v for k, v in uploaded_blobs.items() if k.endswith("/dalton-earnings-preview/references/retrieval.md")
+    )
+    stock_move_uploaded = next(
+        v for k, v in uploaded_blobs.items() if k.endswith("/dalton-stock-move/SKILL.md")
+    )
+    assert "dalton_research_all.search" in retrieval_uploaded.decode("utf-8")
+    assert "dalton_sales_notes" not in retrieval_uploaded.decode("utf-8")
+    assert "dalton_tmtb" not in retrieval_uploaded.decode("utf-8")
+    assert "dalton_sales_notes" not in stock_move_uploaded.decode("utf-8")
+    assert "dalton_tmtb" not in stock_move_uploaded.decode("utf-8")
+    # Manifest hashes match the exact discovery-assembled bytes uploaded
+    assert manifest["files"]["dalton-earnings-preview/references/retrieval.md"] == hashlib.sha256(
+        retrieval_uploaded
+    ).hexdigest()
+    assert manifest["files"]["dalton-stock-move/SKILL.md"] == hashlib.sha256(
+        stock_move_uploaded
+    ).hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_topic_research_guidepoint_gating_by_server_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When Guidepoint capability is enabled at deployment level but the workspace does NOT
+    discover `dalton_guidepoint.search_library`, `topic-research` must skip the expert branch,
+    omit `guidepoint.md` from deliverables, and prune `guidepoint.md` from the verified contract."""
+    import subprocess
+    from unittest.mock import create_autospec
+
+    from ptc_agent.agent.backends.sandbox import SandboxBackend
+    from ptc_agent.core.mcp_registry import MCPRegistry
+    from src.dalton.content_assembly import (
+        assemble_js_text,
+        resolve_launch_discovered_mcp_servers,
+        sign_topic_research_internal_memory_decision,
+        verify_topic_research_guidepoint_decision,
+    )
+    from src.dalton.tools.check_done_tools import run_check_done
+
+    monkeypatch.setenv("DALTON_PROFILE", "everflow")
+    monkeypatch.delenv("DALTON_CAPABILITIES", raising=False)
+    monkeypatch.delenv("DALTON_CAPABILITIES_DISABLE", raising=False)
+
+    # 1. Server-side discovery with ONLY wiki (no dalton_guidepoint.search_library)
+    reg_wiki_only = create_autospec(MCPRegistry, instance=True)
+    reg_wiki_only.config = None
+    reg_wiki_only.get_all_tools.return_value = {
+        "dalton_company_wiki": ["search", "read", "list", "topic"],
+        "dalton_guidepoint": ["list_events"],  # search_library missing!
+    }
+    resolved_no_gp = await resolve_launch_discovered_mcp_servers(
+        None,
+        "topic-research",
+        {
+            "topic": "AI Infra",
+            "slug": "ai-infra",
+            "workspace_dir": ".",
+            "as_of": "2026-11-28",
+            "guidepoint_decision": {"run": True},  # caller spoof must be stripped
+        },
+        mcp_registry=reg_wiki_only,
+    )
+    assert resolved_no_gp["internal_memory_decision"]["run"] is True
+    assert resolved_no_gp["guidepoint_decision"]["run"] is False
+
+    signed_no_gp = sign_topic_research_internal_memory_decision(
+        resolved_no_gp,
+        short_thread_id="gp123456",
+        run_id="wf-nogp-1",
+    )
+    assert verify_topic_research_guidepoint_decision(
+        signed_no_gp["guidepoint_decision"],
+        short_thread_id="gp123456",
+        run_id="wf-nogp-1",
+    ) is not None
+    # Forged / cross-run replay must fail verification
+    assert verify_topic_research_guidepoint_decision(
+        signed_no_gp["guidepoint_decision"],
+        short_thread_id="gp123456",
+        run_id="wf-other",
+    ) is None
+
+    # 2. Completion contract honors verified `guidepoint_decision: {run: false}` and does not require guidepoint.md
+    base_files: dict[str, str] = {
+        "research/2026-11-28-topic-ai-infra/plan.md": "p" * 120,
+        "research/2026-11-28-topic-ai-infra/primary.md": "p" * 120,
+        "research/2026-11-28-topic-ai-infra/cluster-a.md": "c" * 120,
+        "research/2026-11-28-topic-ai-infra/cluster-b.md": "c" * 120,
+        "research/2026-11-28-topic-ai-infra/cluster-c.md": "c" * 120,
+        "research/2026-11-28-topic-ai-infra/internal-memory.md": "m" * 120,
+        "research/2026-11-28-topic-ai-infra/cross-check.md": ("x" * 120) + "\n盲区检查完成\n",
+        "research/2026-11-28-topic-ai-infra/number-audit.md": "n" * 80,
+        "research/2026-11-28-topic-ai-infra/knowledge-revision.json": json.dumps({"ok": True, "pad": "x" * 50}),
+        "drafts/2026-11-28-topic-ai-infra.md": "d" * 600,
+        ".agents/threads/gp123456/workflows/wf-nogp-1/args.json": json.dumps(signed_no_gp),
+        ".agents/threads/gp123456/workflows/wf-nogp-1/status.json": json.dumps(
+            {"run_id": "wf-nogp-1", "name": "topic-research", "status": "completed", "updated_at": 1.0}
+        ),
+    }
+
+    be = create_autospec(SandboxBackend, instance=True)
+    be.workspace_dir = None
+
+    async def _aread(path: str) -> str | None:
+        norm = path[2:] if path.startswith("./") else path.lstrip("/")
+        return base_files.get(norm)
+
+    async def _aglob(pattern: str, _root: str = ".") -> list[str]:
+        import fnmatch
+
+        return sorted(k for k in base_files if fnmatch.fnmatch(k, pattern))
+
+    be.aread_text.side_effect = _aread
+    be.aglob_paths.side_effect = _aglob
+    be.aexecute = None
+
+    done_res = await run_check_done(
+        workflow="topic-research",
+        params={"topic": "AI Infra", "slug": "ai-infra", "workspace_dir": ".", "as_of": "2026-11-28"},
+        backend=be,
+        workspace_id=None,
+        run_id="wf-nogp-1",
+        thread_id="gp123456-full",
+    )
+    assert not any("guidepoint.md" in m for m in done_res["missing"]), done_res["missing"]
+
+    # 3. Positive control: when `search_library` IS discovered, `guidepoint_decision["run"]` is True
+    reg_with_gp = create_autospec(MCPRegistry, instance=True)
+    reg_with_gp.config = None
+    reg_with_gp.get_all_tools.return_value = {
+        "dalton_company_wiki": ["search", "read", "list", "topic"],
+        "dalton_guidepoint": ["search_library"],
+    }
+    resolved_with_gp = await resolve_launch_discovered_mcp_servers(
+        None,
+        "topic-research",
+        {"topic": "AI Infra", "slug": "ai-infra", "workspace_dir": ".", "as_of": "2026-11-28"},
+        mcp_registry=reg_with_gp,
+    )
+    assert resolved_with_gp["guidepoint_decision"]["run"] is True
+
+    # 4. Execute assembled `workflows/topic-research/workflow.js` in Node to verify runtime dispatch & deliverables
+    wf_path = REPO_ROOT / "workflows" / "topic-research" / "workflow.js"
+    assembled_js = assemble_js_text(wf_path.read_text(encoding="utf-8"), path=wf_path)
+    body_js = re.sub(r"^export\s+const\s+meta\s*=", "const meta =", assembled_js, flags=re.M)
+    runner_js = """
+const wfFn = async (args, agent, parallel, phase) => {
+""" + body_js + """
+};
+async function runCase(label, args) {
+  const dispatched = [];
+  let deliverablesPrompt = '';
+  const sha = 'a'.repeat(64);
+  const agent = async (prompt, opts) => {
+    dispatched.push({ label: opts && opts.label, prompt });
+    if (opts && opts.label === '规划') {
+      return {
+        file: './research/2026-11-28-topic-ai/plan.md',
+        clusters: [
+          { id: 'c1', name: 'C1', queries: ['q1'] },
+          { id: 'c2', name: 'C2', queries: ['q2'] },
+          { id: 'c3', name: 'C3', queries: ['q3'] },
+        ],
+        questions: ['Q1'],
+        summary: 'ok',
+      };
+    }
+    if (opts && opts.label === '支线核验') {
+      const files = [...prompt.matchAll(/^- ([^（\\n]+)/gm)].map((m) => m[1].trim() + '|ok');
+      return { files };
+    }
+    if (opts && opts.label === '产物核验') {
+      deliverablesPrompt = prompt;
+      const files = [...prompt.matchAll(/^- (.+)$/gm)].map((m) => m[1].trim() + '|' + sha);
+      return { files };
+    }
+    if (opts && (opts.label === '独立审稿' || opts.label === '终稿审稿')) {
+      return { verdict: 'pass', summary: 'ok', items: [1,2,3,4,5,6,7,8,9].map((c) => ({ check: c, result: 'pass' })) };
+    }
+    return { files: ['ok.md'], summary: 'ok', sha256: sha };
+  };
+  const parallel = async (tasks) => Promise.all(tasks.map((t) => t()));
+  const phase = () => {};
+  const result = await wfFn(args, agent, parallel, phase);
+  return {
+    label,
+    ok: result.ok,
+    labels: dispatched.map((d) => d.label),
+    hasGuidepointDeliverable: deliverablesPrompt.includes('guidepoint.md'),
+  };
+}
+(async () => {
+  const noGp = await runCase('no_gp', {
+    topic: 'AI',
+    slug: 'ai',
+    workspace_dir: '.',
+    as_of: '2026-11-28',
+    discovered_mcp_servers: { dalton_company_wiki: { enabled: true, tools: ['search', 'read', 'list'] } },
+    internal_memory_decision: { run: true, mode: 'direct', discovery_status: 'ok' },
+    guidepoint_decision: { run: false, discovery_status: 'ok' },
+  });
+  const withGp = await runCase('with_gp', {
+    topic: 'AI',
+    slug: 'ai',
+    workspace_dir: '.',
+    as_of: '2026-11-28',
+    discovered_mcp_servers: {
+      dalton_company_wiki: { enabled: true, tools: ['search', 'read', 'list'] },
+      dalton_guidepoint: { enabled: true, tools: ['search_library'] },
+    },
+    internal_memory_decision: { run: true, mode: 'direct', discovery_status: 'ok' },
+    guidepoint_decision: { run: true, discovery_status: 'ok' },
+  });
+  console.log(JSON.stringify({ noGp, withGp }));
+})();
+"""
+    proc = subprocess.run(
+        ["node", "-e", runner_js],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = json.loads(proc.stdout)
+    assert out["noGp"]["ok"] is True
+    assert "专家纪要" not in out["noGp"]["labels"]
+    assert out["noGp"]["hasGuidepointDeliverable"] is False
+    assert out["withGp"]["ok"] is True
+    assert "专家纪要" in out["withGp"]["labels"]
+    assert out["withGp"]["hasGuidepointDeliverable"] is True
+
+
+def test_g4_autonomy_rejects_mcp_is_error_and_ok_false() -> None:
+    """G4 internal literature check must fail loudly on `result.isError=true` or payload `ok=false`
+    rather than interpreting the error payload as zero hits."""
+    from src.dalton.research_host.mcp_protocol import jsonrpc_result, mcp_tool_result
+
+    g4_path = REPO_ROOT / "scripts" / "dalton" / "realrun" / "g4_autonomy.py"
+    spec = importlib.util.spec_from_file_location("_g4_autonomy_test", g4_path)
+    assert spec is not None and spec.loader is not None
+    g4_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(g4_mod)
+
+    # 1. Real host-wrapped timeout error (`isError=True`, `ok=False`)
+    timeout_rpc = jsonrpc_result(1, mcp_tool_result({"ok": False, "error": "upstream_timeout"}))
+    with pytest.raises(RuntimeError, match="isError=true"):
+        g4_mod._extract_mcp_candidates(timeout_rpc, label="dalton_guidepoint", ticker="META")
+
+    # 2. HTTP 200 payload with `isError=False` but inner body `ok=False`
+    ok_false_rpc = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+            "isError": False,
+            "content": [{"type": "text", "text": json.dumps({"ok": False, "error": "rate_limited"})}],
+        },
+    }
+    with pytest.raises(RuntimeError, match="ok=false"):
+        g4_mod._extract_mcp_candidates(ok_false_rpc, label="dalton_sales_notes", ticker="GOOGL")
+
+    # 3. Positive control: valid ok=True response returns candidates
+    good_rpc = jsonrpc_result(
+        3,
+        mcp_tool_result({"ok": True, "results": [{"published_at": "2026-11-28T10:00:00+08:00"}]}),
+    )
+    rows = g4_mod._extract_mcp_candidates(good_rpc, label="dalton_sales_notes", ticker="META")
+    assert len(rows) == 1
+
+
+def test_g7_bridge_probes_dalton_company_wiki_via_research_host_sources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G7 real-content check must probe `dalton_company_wiki` on `dalton-research-host` and
+    validate its `_sources`, while keeping AlphaEngine and SEC checks."""
+    from unittest.mock import create_autospec
+
+    import httpx
+
+    g7_path = REPO_ROOT / "scripts" / "dalton" / "realrun" / "g7_bridge.py"
+    spec = importlib.util.spec_from_file_location("_g7_bridge_test", g7_path)
+    assert spec is not None and spec.loader is not None
+    g7_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(g7_mod)
+
+    class _FakeResp:
+        def raise_for_status(self) -> None: ...
+        def json(self) -> dict[str, Any]:
+            return {"ok": True}
+
+    class _FakeHttpClient:
+        def __enter__(self) -> "_FakeHttpClient":
+            return self
+        def __exit__(self, *args: Any) -> None: ...
+        def get(self, url: str) -> _FakeResp:
+            assert url.endswith("/healthz")
+            return _FakeResp()
+
+    monkeypatch.setattr(g7_mod.httpx, "Client", create_autospec(httpx.Client, return_value=_FakeHttpClient()))
+
+    host_calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def _fake_host_mcp(
+        base_url: str,
+        token: str,
+        endpoint_path: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        timeout_s: float = 300.0,
+    ) -> tuple[int, float, dict[str, Any], dict[str, Any]]:
+        del base_url, token, timeout_s
+        host_calls.append((endpoint_path, tool_name, dict(arguments)))
+        payload = {"ok": True, "results": [{"document_id": "wiki:1"}], "_sources": [{"document_id": "wiki:1", "identity": "wiki"}]}
+        return 200, 0.1, {"jsonrpc": "2.0", "id": 1, "result": {"isError": False}}, payload
+
+    def _fake_bridge_mcp(
+        base_url: str,
+        token: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        timeout_s: float = 630.0,
+    ) -> tuple[int, float, dict[str, Any], dict[str, Any]]:
+        del base_url, token, tool_name, arguments, timeout_s
+        payload = {
+            "_declared_sources": [{"document_id": "doc:1"}],
+            "_sources": [{"document_id": "doc:1"}],
+            "ok": True,
+        }
+        return 200, 0.2, {"jsonrpc": "2.0", "id": 2, "result": {}}, payload
+
+    orig_host_mcp = g7_mod._call_research_host_mcp
+    monkeypatch.setattr(
+        g7_mod,
+        "_call_research_host_mcp",
+        create_autospec(orig_host_mcp, side_effect=_fake_host_mcp),
+    )
+    monkeypatch.setattr(
+        g7_mod,
+        "_call_bridge_mcp",
+        create_autospec(g7_mod._call_bridge_mcp, side_effect=_fake_bridge_mcp),
+    )
+
+    res = g7_mod._run_real_content_long_reads(
+        live_bridge_url="http://127.0.0.1:8960",
+        token="tok",
+        research_host_url="http://127.0.0.1:8951",
+        research_host_token="host-tok",
+    )
+    assert host_calls == [("/mcp/company-wiki", "search", {"query": "GOOGL", "limit": 5})]
+    assert res["company_wiki_read"]["server"] == "dalton_company_wiki"
+    assert res["company_wiki_read"]["sources_count"] == 1
+    assert res["alphaengine_read"]["sources_count"] == 1
+    assert res["sec_financials_read"]["sources_count"] == 1
+
+    # Missing `_sources` from company-wiki must fail assertion
+    def _fake_host_empty(*args: Any, **kwargs: Any) -> tuple[int, float, dict[str, Any], dict[str, Any]]:
+        del args, kwargs
+        return 200, 0.1, {"jsonrpc": "2.0", "id": 1, "result": {"isError": False}}, {"ok": True, "results": []}
+
+    monkeypatch.setattr(
+        g7_mod,
+        "_call_research_host_mcp",
+        create_autospec(orig_host_mcp, side_effect=_fake_host_empty),
+    )
+    with pytest.raises(AssertionError, match="dalton_company_wiki probe failed"):
+        g7_mod._run_real_content_long_reads(
+            live_bridge_url="http://127.0.0.1:8960",
+            token="tok",
+            research_host_url="http://127.0.0.1:8951",
+            research_host_token="host-tok",
+        )

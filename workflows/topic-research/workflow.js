@@ -168,12 +168,12 @@ const primary = await agent(
 
 phase('分簇取证')
 const clusters = (plan.clusters || []).slice(0, 6)
-/* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */const _INTERNAL_DIRECT_SERVERS = [/* DALTON_CAP:company_wiki */'dalton_company_wiki',/* /DALTON_CAP *//* DALTON_CAP:sales_notes */'dalton_sales_notes',/* /DALTON_CAP *//* DALTON_CAP:tmtb */'dalton_tmtb',/* /DALTON_CAP *//* DALTON_CAP:funda_ai */'dalton_funda_ai',/* /DALTON_CAP */]
-const _INTERNAL_FED_SERVERS = ['dalton_research_all']
-const _discoveredServers =
+/* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai|guidepoint */const _discoveredServers =
   args.discovered_mcp_servers && typeof args.discovered_mcp_servers === 'object' && !Array.isArray(args.discovered_mcp_servers)
     ? args.discovered_mcp_servers
     : null
+/* /DALTON_CAP *//* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */const _INTERNAL_DIRECT_SERVERS = [/* DALTON_CAP:company_wiki */'dalton_company_wiki',/* /DALTON_CAP *//* DALTON_CAP:sales_notes */'dalton_sales_notes',/* /DALTON_CAP *//* DALTON_CAP:tmtb */'dalton_tmtb',/* /DALTON_CAP *//* DALTON_CAP:funda_ai */'dalton_funda_ai',/* /DALTON_CAP */]
+const _INTERNAL_FED_SERVERS = ['dalton_research_all']
 const _isUsableInternalServer = (cfg, name) => {
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return false
   const entry = cfg[name]
@@ -203,6 +203,25 @@ const _runInternalBranch =
 const _internalServersPrompt = _usableDirectInternalServers.length
   ? _usableDirectInternalServers.map((n) => (n === 'dalton_company_wiki' ? `${n}（只读）` : n)).join('、')
   : _INTERNAL_DIRECT_SERVERS.map((n) => (n === 'dalton_company_wiki' ? `${n}（只读）` : n)).join('、')
+/* /DALTON_CAP *//* DALTON_CAP:guidepoint */const _isUsableGuidepointServer = (cfg) => {
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return false
+  const entry = cfg.dalton_guidepoint
+  if (!entry || typeof entry !== 'object') return false
+  if (entry.enabled === false) return false
+  if (!Array.isArray(entry.tools) || entry.tools.length === 0) return false
+  return entry.tools.some((t) => {
+    const tn = typeof t === 'string' ? t : t && t.name
+    return tn === 'search_library'
+  })
+}
+const _serverGuidepointDecision =
+  args.guidepoint_decision && typeof args.guidepoint_decision === 'object'
+    ? args.guidepoint_decision
+    : null
+const _runGuidepointBranch =
+  _serverGuidepointDecision && typeof _serverGuidepointDecision.run === 'boolean'
+    ? _serverGuidepointDecision.run
+    : _isUsableGuidepointServer(_discoveredServers)
 /* /DALTON_CAP */const evTasks = [
   ...clusters.map((c, idx) => () => {
     const cid = c.id || `c${idx + 1}`
@@ -224,11 +243,15 @@ const _internalServersPrompt = _usableDirectInternalServers.length
           ),
       ]
     : []),
-/* /DALTON_CAP *//* DALTON_CAP:guidepoint */  () =>
-    agent(
-      `${base} 阶段 2 专家纪要检索：调用 dalton_guidepoint.search_library 用英文检索 Guidepoint 1–2 轮，标专家身份不写姓名，原话引用 ≤20 个英文词并带出处，写 ${R}/guidepoint.md。`,
-      { agentType: 'dalton-evidence', label: '专家纪要', phase: '分簇取证', schema: OUT }
-    ),
+/* /DALTON_CAP *//* DALTON_CAP:guidepoint */  ...(_runGuidepointBranch
+    ? [
+        () =>
+          agent(
+            `${base} 阶段 2 专家纪要检索：调用 dalton_guidepoint.search_library 用英文检索 Guidepoint 1–2 轮，标专家身份不写姓名，原话引用 ≤20 个英文词并带出处，写 ${R}/guidepoint.md。`,
+            { agentType: 'dalton-evidence', label: '专家纪要', phase: '分簇取证', schema: OUT }
+          ),
+      ]
+    : []),
 /* /DALTON_CAP */]
 const evResults = await parallel(evTasks)
 
@@ -244,8 +267,8 @@ const clusterNames = clusters.map((c, idx) => c.name || `簇 ${idx + 1}`)
 /* /DALTON_CAP */const primaryFile = `${R}/primary.md`
 const clusterOnDisk = clusters.map((_, i) => branchArtifacts(evResults[i]).length > 0)
 /* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */let internalOnDisk = _runInternalBranch ? branchArtifacts(evResults[clusters.length]).length > 0 : false
-/* /DALTON_CAP *//* DALTON_CAP:guidepoint,company_wiki|guidepoint,sales_notes|guidepoint,tmtb|guidepoint,funda_ai */let guidepointOnDisk = branchArtifacts(evResults[clusters.length + (_runInternalBranch ? 1 : 0)]).length > 0
-/* /DALTON_CAP *//* DALTON_CAP:!company_wiki,!sales_notes,!tmtb,!funda_ai,guidepoint */let guidepointOnDisk = branchArtifacts(evResults[clusters.length]).length > 0
+/* /DALTON_CAP *//* DALTON_CAP:guidepoint,company_wiki|guidepoint,sales_notes|guidepoint,tmtb|guidepoint,funda_ai */let guidepointOnDisk = _runGuidepointBranch ? branchArtifacts(evResults[clusters.length + (_runInternalBranch ? 1 : 0)]).length > 0 : false
+/* /DALTON_CAP *//* DALTON_CAP:!company_wiki,!sales_notes,!tmtb,!funda_ai,guidepoint */let guidepointOnDisk = _runGuidepointBranch ? branchArtifacts(evResults[clusters.length]).length > 0 : false
 /* /DALTON_CAP */let primaryOnDisk = branchArtifacts(primary).length > 0
 // 缺失簇在核验前先按子任务回报算一遍（核验失败的出口要用），核验后再按在盘
 // 结果重算；此后所有出口（取证缺失 block、审稿 block、最终返回）都带上。
@@ -299,7 +322,7 @@ if (!primaryOnDisk) topicMissing.push('一手材料')
 if (presentClusters < 3)
   topicMissing.push(`cluster-*.md 完整产物不足 3 个（现 ${presentClusters} 个）`)
 /* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */if (_runInternalBranch && !internalOnDisk) topicMissing.push('内部记忆检索')
-/* /DALTON_CAP *//* DALTON_CAP:guidepoint */if (!guidepointOnDisk) topicMissing.push('专家纪要检索')
+/* /DALTON_CAP *//* DALTON_CAP:guidepoint */if (_runGuidepointBranch && !guidepointOnDisk) topicMissing.push('专家纪要检索')
 /* /DALTON_CAP */if (topicMissing.length) {
   return {
     ok: false,
@@ -314,7 +337,7 @@ if (presentClusters < 3)
 
 phase('交叉验证与盲区')
 const cross = await agent(
-  `${base} 阶段 3 交叉验证 + 阶段 3.5 盲区检查：读 ${R}/ 下全部取证文件（primary.md、cluster-*.md/* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */${_runInternalBranch ? '、internal-memory.md' : ''}/* /DALTON_CAP *//* DALTON_CAP:guidepoint */、guidepoint.md/* /DALTON_CAP */），跨簇互证升级置信度（【高】≥3 独立源、【中】2 源、【低】单源）；矛盾保留各方原话（【冲突】），不折中合并；检查盲区并写 ${R}/cross-check.md，结尾写“盲区检查完成”。若仍有必须补查的盲区，放入返回 JSON 的 gaps 数组（最多 2 项）。`,
+  `${base} 阶段 3 交叉验证 + 阶段 3.5 盲区检查：读 ${R}/ 下全部取证文件（primary.md、cluster-*.md/* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */${_runInternalBranch ? '、internal-memory.md' : ''}/* /DALTON_CAP *//* DALTON_CAP:guidepoint */${_runGuidepointBranch ? '、guidepoint.md' : ''}/* /DALTON_CAP */），跨簇互证升级置信度（【高】≥3 独立源、【中】2 源、【低】单源）；矛盾保留各方原话（【冲突】），不折中合并；检查盲区并写 ${R}/cross-check.md，结尾写“盲区检查完成”。若仍有必须补查的盲区，放入返回 JSON 的 gaps 数组（最多 2 项）。`,
   { agentType: 'general-purpose', label: '交叉验证与盲区', phase: '交叉验证与盲区', schema: OUT }
 )
 
@@ -452,7 +475,7 @@ const notesReview =
   !draftOk || !reviewPassed
     ? null
     : await agent(
-        `对本次运行产出、给人读的 .md 笔记逐一做两轮语言审查（规则见 .agents/skills/dalton-language/SKILL.md，只标问题）。每个文件依次：1) 调用工具 check_language(draft_path="<文件>", round=1)，读 <文件>.language.md 清单并按清单修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）；2) 调用 check_language(draft_path="<文件>", round=2) 复核；若第 1 轮后改过稿，改完再调用一次 round=2 确认（记录追加在同一 json）。\n文件清单：\n- ${R}/plan.md\n- ${R}/primary.md\n/* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */${_runInternalBranch ? `- ${R}/internal-memory.md\n` : ''}/* /DALTON_CAP *//* DALTON_CAP:guidepoint */- ${R}/guidepoint.md\n/* /DALTON_CAP */- ${R}/cross-check.md\n- ${R}/number-audit.md\n清单之外本次运行写的其他给人读的 .md 一并同法处理；json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/ 下的文件、知识层渲染文件与 .audit/.annotated/.language 侧车不审。返回处理过的文件列表与摘要。`,
+        `对本次运行产出、给人读的 .md 笔记逐一做两轮语言审查（规则见 .agents/skills/dalton-language/SKILL.md，只标问题）。每个文件依次：1) 调用工具 check_language(draft_path="<文件>", round=1)，读 <文件>.language.md 清单并按清单修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）；2) 调用 check_language(draft_path="<文件>", round=2) 复核；若第 1 轮后改过稿，改完再调用一次 round=2 确认（记录追加在同一 json）。\n文件清单：\n- ${R}/plan.md\n- ${R}/primary.md\n/* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */${_runInternalBranch ? `- ${R}/internal-memory.md\n` : ''}/* /DALTON_CAP *//* DALTON_CAP:guidepoint */${_runGuidepointBranch ? `- ${R}/guidepoint.md\n` : ''}/* /DALTON_CAP */- ${R}/cross-check.md\n- ${R}/number-audit.md\n清单之外本次运行写的其他给人读的 .md 一并同法处理；json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/ 下的文件、知识层渲染文件与 .audit/.annotated/.language 侧车不审。返回处理过的文件列表与摘要。`,
         { agentType: 'general-purpose', label: '笔记语言审查', phase: '独立审稿与修订', schema: OUT }
       )
 if (draftOk && reviewPassed && notesReview === null) {
@@ -511,7 +534,7 @@ if (reviewPassed) {
 
 if (!primaryOnDisk) incomplete.push('一手材料失败')
 /* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */if (_runInternalBranch && !internalOnDisk) incomplete.push('内部记忆检索失败')
-/* /DALTON_CAP *//* DALTON_CAP:guidepoint */if (!guidepointOnDisk) incomplete.push('专家纪要检索失败')
+/* /DALTON_CAP *//* DALTON_CAP:guidepoint */if (_runGuidepointBranch && !guidepointOnDisk) incomplete.push('专家纪要检索失败')
 /* /DALTON_CAP */if (cross === null) incomplete.push('交叉验证与盲区失败')
 if (!draftOk) incomplete.push('专题写作失败（草稿或其 sha256 缺失/非法）')
 if (lang1Failed) incomplete.push('语言审查第 1 轮失败（结果或其 sha256 缺失/非法），未按清单修改')
@@ -527,8 +550,7 @@ const deliverables = [
   `${R}/primary.md`,
   `${R}/primary.md.language.json`,
 /* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */  ...(_runInternalBranch ? [`${R}/internal-memory.md`, `${R}/internal-memory.md.language.json`] : []),
-/* /DALTON_CAP *//* DALTON_CAP:guidepoint */  `${R}/guidepoint.md`,
-  `${R}/guidepoint.md.language.json`,
+/* /DALTON_CAP *//* DALTON_CAP:guidepoint */  ...(_runGuidepointBranch ? [`${R}/guidepoint.md`, `${R}/guidepoint.md.language.json`] : []),
 /* /DALTON_CAP */  `${R}/cross-check.md`,
   `${R}/cross-check.md.language.json`,
   draftPath,

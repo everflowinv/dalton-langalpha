@@ -89,8 +89,16 @@ _RUNTIME_SWITCH_EVALUATORS: dict[str, Any] = {
     "artifact_comments": _is_artifact_comments_enabled,
 }
 
+_ASSEMBLY_RUNTIME_FLAGS: frozenset[str] = frozenset({"research_all"})
+
 _VALID_CAPABILITY_VALUES: str = ", ".join(
-    sorted([*(c.value for c in CapabilityId), *_RUNTIME_SWITCH_EVALUATORS.keys()])
+    sorted(
+        [
+            *(c.value for c in CapabilityId),
+            *_RUNTIME_SWITCH_EVALUATORS.keys(),
+            *_ASSEMBLY_RUNTIME_FLAGS,
+        ]
+    )
 )
 
 
@@ -108,6 +116,7 @@ def evaluate_capability_expr(
     *,
     path: Path | str | None = None,
     line_no: int | None = None,
+    runtime_flags: Mapping[str, bool] | None = None,
 ) -> bool:
     """Validate and evaluate a capability expression against ``active_caps``.
 
@@ -149,6 +158,21 @@ def evaluate_capability_expr(
                 )
             if cap_name in _RUNTIME_SWITCH_EVALUATORS:
                 present = bool(_RUNTIME_SWITCH_EVALUATORS[cap_name]())
+            elif cap_name == "research_all":
+                if runtime_flags is not None and "research_all" in runtime_flags:
+                    present = bool(runtime_flags["research_all"])
+                else:
+                    # Static fallback when MCP tool discovery is unavailable:
+                    # `dalton_research_all` is available when commercial research libraries are active
+                    # (and absent in wiki-only standalone Core).
+                    present = any(
+                        c in active_caps
+                        for c in (
+                            CapabilityId.SALES_NOTES,
+                            CapabilityId.TMTB,
+                            CapabilityId.FUNDA_AI,
+                        )
+                    )
             else:
                 try:
                     cap = CapabilityId(cap_name)
@@ -197,6 +221,7 @@ def _assemble_stacked(
     active_caps: frozenset[CapabilityId],
     *,
     path: Path | str | None = None,
+    runtime_flags: Mapping[str, bool] | None = None,
 ) -> str:
     if "DALTON_CAP" not in text and "dalton_cap" not in text.lower():
         return text
@@ -237,7 +262,11 @@ def _assemble_stacked(
             expr = match.group("expr") or ""
             # Always validate every expression even inside an inactive outer branch.
             cond_true = evaluate_capability_expr(
-                expr, active_caps, path=path, line_no=line_no
+                expr,
+                active_caps,
+                path=path,
+                line_no=line_no,
+                runtime_flags=runtime_flags,
             )
             parent_active = stack[-1].active if stack else True
             stack.append(
@@ -442,15 +471,24 @@ def assemble_markdown_text(
     *,
     path: Path | str | None = None,
     capabilities: frozenset[CapabilityId] | None = None,
+    runtime_flags: Mapping[str, bool] | None = None,
 ) -> str:
     """Assemble Markdown/text content with ``<!-- DALTON_CAP:... -->`` blocks."""
     active_caps = effective_capabilities() if capabilities is None else capabilities
-    out = _assemble_stacked(text, _HTML_TOKEN_RE, active_caps, path=path)
+    out = _assemble_stacked(
+        text,
+        _HTML_TOKEN_RE,
+        active_caps,
+        path=path,
+        runtime_flags=runtime_flags,
+    )
     if "<!--" in out:
         out = _DALTON_HOOK_HTML_COMMENT_RE.sub("", out)
     if path is not None:
         out = _assemble_langalpha_doc_markdown(out, Path(path).as_posix())
-    if not any(cap in active_caps for cap in _PROPRIETARY_RESEARCH_CAPS):
+    if not any(cap in active_caps for cap in _PROPRIETARY_RESEARCH_CAPS) and not (
+        runtime_flags or {}
+    ).get("research_all"):
         if "、内部研究库与卖方增量" in out:
             out = out.replace("、内部研究库与卖方增量", "、公开市场新闻与卖方动态")
         if "以行业名与成员公司名检索内部研究库" in out:
@@ -571,11 +609,18 @@ def assemble_js_text(
     *,
     path: Path | str | None = None,
     capabilities: frozenset[CapabilityId] | None = None,
+    runtime_flags: Mapping[str, bool] | None = None,
 ) -> str:
     """Assemble JavaScript workflow content: expand ``DALTON_INCLUDE`` then prune ``DALTON_CAP``."""
     active_caps = effective_capabilities() if capabilities is None else capabilities
     expanded = _expand_js_includes(text, path=path)
-    return _assemble_stacked(expanded, _JS_TOKEN_RE, active_caps, path=path)
+    return _assemble_stacked(
+        expanded,
+        _JS_TOKEN_RE,
+        active_caps,
+        path=path,
+        runtime_flags=runtime_flags,
+    )
 
 
 def assemble_json_text(
@@ -818,7 +863,7 @@ _SERVER_REQUIRED_ANY_TOOLS: dict[str, frozenset[str]] = {
     "dalton_tmtb": frozenset({"search", "list", "read"}),
     "dalton_funda_ai": frozenset({"search", "list", "read"}),
     "dalton_research_all": frozenset({"search", "list", "read", "sales_mail"}),
-    "dalton_guidepoint": frozenset({"search_library", "list_transcripts"}),
+    "dalton_guidepoint": frozenset({"search_library"}),
     "researchdata": frozenset({"research"}),
 }
 
@@ -865,10 +910,15 @@ def filter_capabilities_by_discovered_servers(
 ) -> tuple[frozenset[CapabilityId], bool, bool]:
     """Narrow research/bridge capabilities to actually discovered usable MCP servers.
 
+    Each dedicated connector capability (`company_wiki`, `sales_notes`, `tmtb`,
+    `funda_ai`, `guidepoint`) is kept ONLY when that specific connector server is
+    discovered as usable; discovering `dalton_research_all` alone never turns on
+    individual connector capabilities (tracked separately via the `research_all`
+    assembly flag).
+
     Returns ``(effective_caps, has_dedicated_research, has_legacy_bridge)``.
     """
     filtered = set(active_caps)
-    has_all_connector = _discovered_server_usable(discovered_servers, "dalton_research_all")
     has_legacy_bridge = (
         CapabilityId.RESEARCHDATA_BRIDGE in active_caps
         and _discovered_server_usable(discovered_servers, "researchdata")
@@ -880,7 +930,7 @@ def filter_capabilities_by_discovered_servers(
     for srv_name, cap in _DEDICATED_RESEARCH_SERVER_CAPS.items():
         if cap not in active_caps:
             continue
-        if _discovered_server_usable(discovered_servers, srv_name) or has_all_connector:
+        if _discovered_server_usable(discovered_servers, srv_name):
             has_dedicated_research = True
         else:
             filtered.discard(cap)
@@ -907,15 +957,33 @@ def assemble_text(
             base_caps,
             discovered_servers,
         )
+        has_any_research_cap = any(
+            cap in base_caps for cap in _DEDICATED_RESEARCH_SERVER_CAPS.values()
+        )
+        has_research_all = has_any_research_cap and _discovered_server_usable(
+            discovered_servers, "dalton_research_all"
+        )
+        runtime_flags: dict[str, bool] | None = {"research_all": has_research_all}
     else:
         effective_caps = base_caps
+        runtime_flags = None
 
     suffix = Path(path).suffix.lower() if path is not None else ".md"
     if suffix == ".js":
-        return assemble_js_text(text, path=path, capabilities=effective_caps)
+        return assemble_js_text(
+            text,
+            path=path,
+            capabilities=effective_caps,
+            runtime_flags=runtime_flags,
+        )
     if suffix == ".json":
         return assemble_json_text(text, path=path, capabilities=effective_caps)
-    return assemble_markdown_text(text, path=path, capabilities=effective_caps)
+    return assemble_markdown_text(
+        text,
+        path=path,
+        capabilities=effective_caps,
+        runtime_flags=runtime_flags,
+    )
 
 
 def build_minimal_discovered_mcp_servers(
@@ -1009,6 +1077,53 @@ def decide_topic_research_internal_memory(
     }
 
 
+def decide_topic_research_guidepoint(
+    discovered_servers: Mapping[str, Any],
+    active_caps: frozenset[CapabilityId],
+    *,
+    discovery_status: str = "ok",
+) -> dict[str, Any]:
+    """Decide whether `topic-research` runs the Guidepoint expert branch from server-discovered tools."""
+    run_gp = (
+        CapabilityId.GUIDEPOINT in active_caps
+        and _discovered_server_usable(discovered_servers, "dalton_guidepoint")
+    )
+    return {
+        "run": run_gp,
+        "discovery_status": discovery_status,
+    }
+
+
+def _guidepoint_decision_mac(
+    *,
+    workflow: str = "topic-research",
+    short_thread_id: str,
+    run_id: str,
+    run: bool,
+    discovery_status: str,
+) -> str:
+    from src.dalton.settings import get_dalton_workflow_decision_hmac_key
+
+    canonical = json.dumps(
+        {
+            "kind": "guidepoint",
+            "workflow": str(workflow),
+            "short_thread_id": short_thread_id,
+            "run_id": run_id,
+            "run": bool(run),
+            "discovery_status": str(discovery_status),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("ascii")
+    return hmac.new(
+        get_dalton_workflow_decision_hmac_key(),
+        canonical,
+        hashlib.sha256,
+    ).hexdigest()
+
+
 def _internal_memory_decision_mac(
     *,
     workflow: str = "topic-research",
@@ -1047,44 +1162,107 @@ def sign_topic_research_internal_memory_decision(
     run_id: str,
     workflow_name: str = "topic-research",
 ) -> dict[str, Any]:
-    """Bind a server-computed `internal_memory_decision` for `topic-research` to
-    `(workflow, short_thread_id, run_id)` with an HMAC.
+    """Bind server-computed `internal_memory_decision` and `guidepoint_decision` for
+    `topic-research` to `(workflow, short_thread_id, run_id)` with an HMAC.
 
-    For any non-`topic-research` workflow, strips `internal_memory_decision`
-    instead of signing it so caller-supplied fields can never receive a valid
-    `topic-research` signature.
+    For any non-`topic-research` workflow, strips both decision fields instead of
+    signing them so caller-supplied fields can never receive a valid signature.
     """
     if not isinstance(params, dict):
         return params
     if workflow_name != "topic-research":
-        if "internal_memory_decision" in params:
-            return {k: v for k, v in params.items() if k != "internal_memory_decision"}
-        return params
-    decision = params.get("internal_memory_decision")
-    if not isinstance(decision, dict) or not isinstance(decision.get("run"), bool):
+        if "internal_memory_decision" in params or "guidepoint_decision" in params:
+            return {
+                k: v
+                for k, v in params.items()
+                if k not in ("internal_memory_decision", "guidepoint_decision")
+            }
         return params
     thread_key = str(short_thread_id or "").strip()
     run_key = str(run_id or "").strip()
     if not thread_key or not run_key:
         return params
-    mode = str(decision.get("mode") or "")
-    discovery_status = str(decision.get("discovery_status") or "")
-    sig = _internal_memory_decision_mac(
+
+    out = dict(params)
+    changed = False
+
+    decision = params.get("internal_memory_decision")
+    if isinstance(decision, dict) and isinstance(decision.get("run"), bool):
+        mode = str(decision.get("mode") or "")
+        discovery_status = str(decision.get("discovery_status") or "")
+        sig = _internal_memory_decision_mac(
+            workflow="topic-research",
+            short_thread_id=thread_key,
+            run_id=run_key,
+            run=decision["run"],
+            mode=mode,
+            discovery_status=discovery_status,
+        )
+        out["internal_memory_decision"] = {
+            **decision,
+            "workflow": "topic-research",
+            "short_thread_id": thread_key,
+            "run_id": run_key,
+            "signature": sig,
+        }
+        changed = True
+
+    gp_decision = params.get("guidepoint_decision")
+    if isinstance(gp_decision, dict) and isinstance(gp_decision.get("run"), bool):
+        gp_status = str(gp_decision.get("discovery_status") or "")
+        gp_sig = _guidepoint_decision_mac(
+            workflow="topic-research",
+            short_thread_id=thread_key,
+            run_id=run_key,
+            run=gp_decision["run"],
+            discovery_status=gp_status,
+        )
+        out["guidepoint_decision"] = {
+            **gp_decision,
+            "workflow": "topic-research",
+            "short_thread_id": thread_key,
+            "run_id": run_key,
+            "signature": gp_sig,
+        }
+        changed = True
+
+    return out if changed else params
+
+
+def verify_topic_research_guidepoint_decision(
+    decision: Any,
+    *,
+    short_thread_id: str | None,
+    run_id: str | None,
+    workflow_name: str = "topic-research",
+) -> dict[str, Any] | None:
+    """Verify a server-signed `guidepoint_decision` for `(workflow, short_thread_id, run_id)`."""
+    if workflow_name != "topic-research" or not isinstance(decision, dict):
+        return None
+    run_val = decision.get("run")
+    sig = decision.get("signature")
+    if not isinstance(run_val, bool) or not isinstance(sig, str) or not sig:
+        return None
+    thread_key = str(short_thread_id or "").strip()
+    run_key = str(run_id or "").strip()
+    if not thread_key or not run_key:
+        return None
+    if (
+        decision.get("workflow") != "topic-research"
+        or decision.get("short_thread_id") != thread_key
+        or decision.get("run_id") != run_key
+    ):
+        return None
+    expected = _guidepoint_decision_mac(
         workflow="topic-research",
         short_thread_id=thread_key,
         run_id=run_key,
-        run=decision["run"],
-        mode=mode,
-        discovery_status=discovery_status,
+        run=run_val,
+        discovery_status=str(decision.get("discovery_status") or ""),
     )
-    signed = {
-        **decision,
-        "workflow": "topic-research",
-        "short_thread_id": thread_key,
-        "run_id": run_key,
-        "signature": sig,
-    }
-    return {**params, "internal_memory_decision": signed}
+    if not hmac.compare_digest(sig, expected):
+        return None
+    return decision
 
 
 def verify_topic_research_internal_memory_decision(
@@ -1135,14 +1313,12 @@ async def resolve_launch_discovered_mcp_servers(
     *,
     mcp_registry: Any | None = None,
 ) -> dict[str, Any]:
-    """Attach server-discovered MCP tools and internal-memory decision for `topic-research`.
+    """Attach server-discovered MCP tools, internal-memory decision, and Guidepoint decision
+    for `topic-research`.
 
-    Always strips any caller-supplied `discovered_mcp_servers`, `mcp_servers`, or
-    `internal_memory_decision` across ALL workflows — including non-`topic-research`
-    workflows and when legacy `researchdata_bridge` is enabled — so callers can
-    never smuggle or spoof a skip decision. When `workflow_name == "topic-research"`
-    and legacy `researchdata_bridge` is disabled, attaches server-discovered minimal
-    tools and the server-computed decision.
+    Always strips any caller-supplied `discovered_mcp_servers`, `mcp_servers`,
+    `internal_memory_decision`, or `guidepoint_decision` across ALL workflows so
+    callers can never smuggle or spoof a skip decision.
     """
     _ = backend
     if not isinstance(params, dict):
@@ -1151,7 +1327,13 @@ async def resolve_launch_discovered_mcp_servers(
     cleaned = {
         k: v
         for k, v in params.items()
-        if k not in ("discovered_mcp_servers", "mcp_servers", "internal_memory_decision")
+        if k
+        not in (
+            "discovered_mcp_servers",
+            "mcp_servers",
+            "internal_memory_decision",
+            "guidepoint_decision",
+        )
     }
     if workflow_name != "topic-research":
         return cleaned
@@ -1163,17 +1345,24 @@ async def resolve_launch_discovered_mcp_servers(
         active_caps,
         discovery_status=discovery_status,
     )
-    if discovery_status != "ok" and any(
-        cap in active_caps for cap in _DEDICATED_RESEARCH_SERVER_CAPS.values()
+    gp_decision = decide_topic_research_guidepoint(
+        minimal_servers,
+        active_caps,
+        discovery_status=discovery_status,
+    )
+    if discovery_status != "ok" and (
+        any(cap in active_caps for cap in _DEDICATED_RESEARCH_SERVER_CAPS.values())
+        or CapabilityId.GUIDEPOINT in active_caps
     ):
         logger.warning(
-            "topic-research MCP tool discovery %s; falling back to skipping internal-memory retrieval",
+            "topic-research MCP tool discovery %s; falling back to skipping unavailable discovery-gated branches",
             discovery_status,
         )
     return {
         **cleaned,
         "discovered_mcp_servers": minimal_servers,
         "internal_memory_decision": decision,
+        "guidepoint_decision": gp_decision,
     }
 
 
@@ -1219,6 +1408,13 @@ def sha256_assembled_file(
     path: Path,
     *,
     capabilities: frozenset[CapabilityId] | None = None,
+    discovered_servers: Mapping[str, Any] | Iterable[str] | None = None,
 ) -> str:
     """SHA-256 hex digest of *path*'s capability-assembled bytes."""
-    return hashlib.sha256(assemble_file_bytes(path, capabilities=capabilities)).hexdigest()
+    return hashlib.sha256(
+        assemble_file_bytes(
+            path,
+            capabilities=capabilities,
+            discovered_servers=discovered_servers,
+        )
+    ).hexdigest()

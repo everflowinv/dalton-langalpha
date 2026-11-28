@@ -1425,7 +1425,10 @@ def _apply_run_internal_memory_decision(
     """
     if contract.get("name") != "topic-research" or not isinstance(run_args, dict):
         return contract
-    from src.dalton.content_assembly import verify_topic_research_internal_memory_decision
+    from src.dalton.content_assembly import (
+        verify_topic_research_guidepoint_decision,
+        verify_topic_research_internal_memory_decision,
+    )
 
     dir_thread, dir_run = _parse_run_dir_identity(run_dir)
     if not dir_thread or not dir_run:
@@ -1434,13 +1437,24 @@ def _apply_run_internal_memory_decision(
         return contract
     if run_id and dir_run != str(run_id).strip():
         return contract
-    verified = verify_topic_research_internal_memory_decision(
+    verified_internal = verify_topic_research_internal_memory_decision(
         run_args.get("internal_memory_decision"),
         short_thread_id=dir_thread,
         run_id=dir_run,
         workflow_name=str(contract.get("name") or ""),
     )
-    if verified is None or verified["run"] is not False:
+    verified_guidepoint = verify_topic_research_guidepoint_decision(
+        run_args.get("guidepoint_decision"),
+        short_thread_id=dir_thread,
+        run_id=dir_run,
+        workflow_name=str(contract.get("name") or ""),
+    )
+    skip_suffixes: list[str] = []
+    if verified_internal is not None and verified_internal["run"] is False:
+        skip_suffixes.append("/internal-memory.md")
+    if verified_guidepoint is not None and verified_guidepoint["run"] is False:
+        skip_suffixes.append("/guidepoint.md")
+    if not skip_suffixes:
         return contract
 
     pruned = dict(contract)
@@ -1453,7 +1467,10 @@ def _apply_run_internal_memory_decision(
                 for art in stage["artifacts"]
                 if not (
                     isinstance(art, dict)
-                    and str(art.get("path") or "").endswith("/internal-memory.md")
+                    and any(
+                        str(art.get("path") or "").endswith(suffix)
+                        for suffix in skip_suffixes
+                    )
                 )
             ]
             new_stages.append(stage_copy)

@@ -8,7 +8,7 @@ description: "Use this skill whenever the user wants expert commentary, practiti
 
 This skill guides the end-to-end workflow for searching Guidepoint's expert transcript library — from understanding what the customer wants, through calling the `search_library` tool, to presenting results in a way that's immediately useful.
 
-The tool's own parameter descriptions handle how to call the tool correctly — query construction, keyword routing, size, recency, and date filters. This skill handles everything the tool description cannot reach: when to ask a clarifying question before searching, how to present results, how to enforce citations, how to refine when results fall short, and what to do when a request is out of scope.
+The tool's own parameter descriptions handle how to call `dalton_guidepoint.search_library` correctly — top-level `query`, `start`, `end`, and `limit`, plus filters (`keywords`, `recency_bias`) inside `params`. This skill handles everything the tool description cannot reach: when to ask a clarifying question before searching, how to present results, how to enforce citations, how to refine when results fall short, and what to do when a request is out of scope.
 
 The skill serves three primary user types: **investment professionals** (PE, hedge fund, equity, credit) doing diligence and idea generation, **product and strategy teams** researching adoption and competitive dynamics, and **client-facing advisors** preparing briefs and thematic research. Each user type has distinct workflow patterns — see `references/use-case-patterns.md`.
 
@@ -79,7 +79,7 @@ Use this lens to craft queries that capture the right evidence base.
 
 ## Step 3 — Call the Tool
 
-Use the `search_library` tool. The tool's parameter descriptions provide all guidance on how to fill `query`, `keywords`, `size`, `recency_bias`, `start_date`, and `end_date`.
+Use `dalton_guidepoint.search_library`. Pass `query` (required), optional top-level `start` / `end` (UTC dates) and `limit` (1–30), and put optional filters inside `params` (`params={"keywords": [...], "recency_bias": ...}`).
 
 Search Guidepoint's compliance-reviewed library of expert interview transcripts — firsthand intelligence from former executives, operators, and industry practitioners across hundreds of industries, curated by former investment analysts for decision-critical work.
 
@@ -96,7 +96,7 @@ Each result returns:
   - reference_url     Link to the full transcript on the Guidepoint360 platform
   - source_attribution  Object with two sub-fields: `.description` and `.markdown`
 
-How to search: send a direct thematic `query`, concrete `keywords` to narrow which transcripts matter, optional `start_date` / `end_date`, optional `recency_bias`, and `size` for how many ranked excerpts to return in one response. When both `query` and `keywords` are set, keywords narrow transcripts first; the query then ranks excerpts within that set.
+How to search: send a direct thematic `query`, optional top-level `start` / `end` and `limit` for how many ranked excerpts to return in one response, and optional filters inside `params` (`params={"keywords": [...], "recency_bias": ...}`). When both `query` and `params.keywords` are set, keywords narrow transcripts first; the query then ranks excerpts within that set.
 
 ---
 
@@ -211,7 +211,7 @@ If results remain sparse after auto-refinement (Step 5), don't just report thin 
 |---|---|---|
 | **Query too narrow** | Hyper-specific phrasing, multiple stacked qualifiers ("pre-release X at Fortune 500 companies in Q3") | Drop the most specific qualifier; search the broader angle |
 | **Entity too small or private** | Lower-mid-market private company, regional player, niche brand with no expert coverage | Search the sector or peer set instead; surface what experts say about the broader category |
-| **Angle too new** | Recent product, emerging theme, just-announced deal | Search the underlying capability or analogous prior cases; widen `recency_bias` or remove date filters |
+| **Angle too new** | Recent product, emerging theme, just-announced deal | Search the underlying capability or analogous prior cases; widen `params.recency_bias` or remove `start`/`end` date filters |
 | **Wrong sector framing** | Query references a domain that experts don't use ("healthcare SaaS" when transcripts use "provider IT" or "RCM") | Reframe with the sector vocabulary experts actually use |
 | **Missing alternate names** | Single brand name when product has aliases, abbreviations, or generic equivalents | Add alternate names as keywords (see `Alternate Name Patterns` in `references/use-case-patterns.md`) |
 | **Library gap** | None of the above; the topic legitimately isn't covered | Be honest — say transcripts on this topic are sparse and suggest where the user might find better signal (filings, channel partners, primary expert calls) |
@@ -373,7 +373,7 @@ For detailed examples across investment diligence, product/technology research, 
 
 Load it when:
 - The user's request is ambiguous about which research angle to pursue
-- You want to verify the right `size` or `recency_bias` for a given use case type
+- You want to verify the right `limit` or `params.recency_bias` for a given use case type
 - The user asks for help phrasing their research question
 - The user signals a buy-side workflow ("pitch builder", "earnings prep", "target list", "market tracking", "model input", "valuation context")
 
@@ -381,13 +381,13 @@ Load it when:
 
 ## 当前公共库参数约定（2026-10-28 实测）
 
-- 以实时 `tools/list` 和实际校验为准；开发者网页静态示例有旧参数。`query` 必填，1–1000 字符；`keywords` 无法单独替代它。
-- `size` 为 1–30 的整数。researchdata 未指定时沿用其默认 limit=3；需要更多摘录时显式传 limit 或 params.size。顶层 limit 超过30按30请求，显式 params.size 超限报错；不要传网页旧示例中的50。
-- `keywords` 最多10项；不同条目 OR、一个字符串内的词 AND。它先限定访谈范围，摘录本身可能没有关键词；无筛选时省略或 null。
-- `recency_bias` 是1–100的整数；一般近期偏好可从30开始。它只影响排序，严格时间窗用 UTC `start_date/end_date`。
-- 返回相关 Q&A，无公开库全文读取、游标或 offset；30条不代表覆盖全部访谈。保留 `context`、`reference_url` 和 `source_attribution`，不拼接冒充全文。
+- 以实时 `tools/list` 和实际校验为准；开发者网页静态示例有旧参数。`query` 必填，1–1000 字符；`params.keywords` 无法单独替代它。
+- 顶层 `limit` 为 1–30 的整数（省略时默认 3，超过 30 按 30 请求；不要传网页旧示例中的 50）。
+- `params.keywords` 最多 10 项；不同条目 OR、一个字符串内的词 AND。它先限定访谈范围，摘录本身可能没有关键词；无筛选时省略或传 `null`。
+- `params.recency_bias` 是 1–100 的整数；一般近期偏好可从 30 开始。它只影响排序，严格时间窗用顶层 UTC `start` / `end`。
+- 返回相关 Q&A，无公开库全文读取、游标或 offset；30 条不代表覆盖全部访谈。保留 `context`、`reference_url` 和 `source_attribution`，不拼接冒充全文。
 - 公共活动目录已有独立 `guidepoint__search_events`；查未来公开活动应按实时 schema 调用该工具，上文“找项目经理”的旧建议仅适用于缺乏活动工具的环境。当前事件类型用显示名称（如 `Moderated Call`），没有 offset 参数；官网静态事件示例较旧。
-- 本次维护范围为公共访谈库和已有活动工具；个人项目、一对一访谈、My Network 和会议全文不加入 researchdata，不作为本用户工作流的新入口。
+- 本次维护范围为公共访谈库和已有活动工具；个人项目、一对一访谈、My Network 和会议全文不加入独立研究连接器，不作为本用户工作流的新入口。
 
 ## Local Setup (Eve workspace — appended, not part of vendor skill)
 

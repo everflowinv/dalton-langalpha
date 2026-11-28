@@ -419,16 +419,47 @@ def _read_research_host_token() -> str:
     return ""
 
 
-def _extract_mcp_candidates(raw: dict[str, Any]) -> list[dict[str, Any]]:
-    """Extract document/excerpt rows from a Streamable HTTP MCP JSON-RPC tool response."""
+def _extract_mcp_candidates(
+    raw: dict[str, Any],
+    *,
+    label: str = "",
+    ticker: str = "",
+) -> list[dict[str, Any]]:
+    """Validate MCP tool-call response (`result.isError` and payload `ok`) and extract rows.
+
+    Raises RuntimeError on JSON-RPC error, `result.isError=true`, or payload `ok=false`
+    so upstream timeouts / connector failures are reported as errors rather than zero hits.
+    """
+    ctx = f" for {label} ticker={ticker}" if (label or ticker) else ""
+    if not isinstance(raw, dict) or "error" in raw:
+        raise RuntimeError(f"Internal literature JSON-RPC error{ctx}: {raw}")
+    result_obj = raw.get("result")
+    if not isinstance(result_obj, dict):
+        raise RuntimeError(f"Internal literature invalid MCP result{ctx}: {raw}")
+    if result_obj.get("isError") is True:
+        raise RuntimeError(
+            f"Internal literature MCP tool error (isError=true){ctx}: {result_obj}"
+        )
+    sc_root = result_obj.get("structuredContent")
+    if isinstance(sc_root, dict) and sc_root.get("ok") is False:
+        raise RuntimeError(
+            f"Internal literature MCP structuredContent ok=false{ctx}: "
+            f"{sc_root.get('error') or sc_root}"
+        )
+
     out: list[dict[str, Any]] = []
-    content_list = ((raw.get("result") or {}).get("content")) or []
+    content_list = result_obj.get("content") or []
     for block in content_list:
         if not isinstance(block, dict) or block.get("type") != "text":
             continue
         parsed = json.loads(block.get("text") or "{}")
         if not isinstance(parsed, dict):
             continue
+        if parsed.get("ok") is False:
+            raise RuntimeError(
+                f"Internal literature tool response ok=false{ctx}: "
+                f"{parsed.get('error') or parsed}"
+            )
         nested_data = parsed.get("data")
         sc_data = (
             (nested_data.get("structuredContent") or {}).get("data")
@@ -540,11 +571,7 @@ def _check_live_internal_literature_today(
                         f"HTTP {resp.status_code} {resp.text[:200]}"
                     )
                 raw = resp.json()
-                if not isinstance(raw, dict) or "error" in raw:
-                    raise RuntimeError(
-                        f"Internal literature JSON-RPC error for {label} ticker={ticker}: {raw}"
-                    )
-                for c in _extract_mcp_candidates(raw):
+                for c in _extract_mcp_candidates(raw, label=label, ticker=ticker):
                     pub_dt = _parse_shanghai_datetime(
                         c.get("published_at")
                         or c.get("date")
