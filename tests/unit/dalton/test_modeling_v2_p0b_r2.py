@@ -614,7 +614,7 @@ def test_cleanup_does_not_delete_legacy_rounds_or_fuzzy_matched_temps(tmp_path: 
         }),
         encoding="utf-8",
     )
-    # Ledger carries legacy_v01 in rounds (e.g. from an earlier run)
+    # Ledger carries legacy_v01 (from run-old), superseded_v02 (from run-new), and final_v03 (from run-new)
     (dump_dir / "model-verification.json").write_text(
         json.dumps({
             "schema_version": 2,
@@ -623,8 +623,9 @@ def test_cleanup_does_not_delete_legacy_rounds_or_fuzzy_matched_temps(tmp_path: 
             "final_model_path": "model/PDD-model-v03.xlsx",
             "final_model_sha256": final_sha,
             "rounds": [
-                {"round_index": 1, "run_id": "run-old", "candidate_path": "model/PDD-model-v01.xlsx"},
-                {"round_index": 2, "run_id": "run-new", "candidate_path": "model/PDD-model-v03.xlsx"},
+                {"round_index": 1, "run_id": "run-old", "candidate_path": "model/PDD-model-v01.xlsx", "model_sha256": model_fingerprint.file_sha256(legacy_v01)},
+                {"round_index": 2, "run_id": "run-new", "candidate_path": "model/PDD-model-v02.xlsx", "model_sha256": model_fingerprint.file_sha256(superseded_v02)},
+                {"round_index": 3, "run_id": "run-new", "candidate_path": "model/PDD-model-v03.xlsx", "model_sha256": final_sha},
             ],
         }),
         encoding="utf-8",

@@ -2273,50 +2273,69 @@ def recalculate_keep_cache(
     on_before_replace: Any = None,
     on_after_replace: Any = None,
 ) -> dict[str, Any]:
-    """Run Step 1 (donor cache restore) then Step 2 (temp-copy LibreOffice selective merge)."""
+    """Run Step 1 (donor cache restore) then Step 2 (temp-copy LibreOffice selective merge).
+
+    Both donor cache restore and recalculation run strictly on temporary copies
+    inside a TemporaryDirectory; ``src`` on disk is never modified until the
+    final staged workbook is ready and ``on_before_replace`` has staged the
+    paired ``coord_map.json`` and ``pending_transition`` receipt.
+    """
     spec = dict(keep_cache_spec or {})
     kept_cache_count = 0
     donor_restored = False
-    if spec.get("cache_donor_path") and "--check-only" not in flags:
-        res = restore_donor_cache(src, spec, recalc_mod=recalc_mod)
-        kept_cache_count = int(res.get("kept_cache_count", 0))
-        donor_restored = bool(res.get("donor_cache_restored", True))
-
-    if "--restore-donor-only" in flags:
-        return {
-            "status": "success",
-            "file": str(src),
-            "engine": "donor_only",
-            "donor_cache_restored": donor_restored,
-            "kept_cache_count": kept_cache_count,
-            "written": "--check-only" not in flags,
-        }
-
-    formulas, names, linked_part = recalc_mod.collect_formulas(src)
-    linked_cells = recalc_mod.external_references(formulas)
-    linked_names = recalc_mod.external_names(names)
-    has_external = linked_part or bool(linked_cells) or bool(linked_names)
-    allow_external = bool(spec.get("allow_external_links", True)) or ("--force" in flags)
-    if has_external and not allow_external:
-        return {
-            "status": "recalc_failed",
-            "file": str(src),
-            "engine": str(spec.get("engine") or "libreoffice"),
-            "donor_cache_restored": donor_restored,
-            "kept_cache_count": kept_cache_count,
-            "reason": "workbook has external links and allow_external_links is false",
-            "external_links": True,
-            "written": False,
-        }
-
-    engine = str(spec.get("engine") or "libreoffice").strip().lower()
-    if engine not in ("libreoffice", "auto"):
-        engine = "libreoffice"
+    written_back = "--check-only" not in flags
 
     with tempfile.TemporaryDirectory(prefix="recalc_kc_") as tmp:
         tmp_dir = Path(tmp)
+        base_copy = tmp_dir / ("base_" + src.name)
+        shutil.copyfile(src, base_copy)
+
+        if spec.get("cache_donor_path") and written_back:
+            res = restore_donor_cache(base_copy, spec, recalc_mod=recalc_mod)
+            kept_cache_count = int(res.get("kept_cache_count", 0))
+            donor_restored = bool(res.get("donor_cache_restored", True))
+
+        if "--restore-donor-only" in flags:
+            if written_back and donor_restored:
+                staged = src.with_name(src.name + ".recalc.tmp")
+                shutil.copyfile(base_copy, staged)
+                if callable(on_before_replace):
+                    on_before_replace(staged)
+                os.replace(staged, src)
+                if callable(on_after_replace):
+                    on_after_replace()
+            return {
+                "status": "success",
+                "file": str(src),
+                "engine": "donor_only",
+                "donor_cache_restored": donor_restored,
+                "kept_cache_count": kept_cache_count,
+                "written": written_back,
+            }
+
+        formulas, names, linked_part = recalc_mod.collect_formulas(base_copy)
+        linked_cells = recalc_mod.external_references(formulas)
+        linked_names = recalc_mod.external_names(names)
+        has_external = linked_part or bool(linked_cells) or bool(linked_names)
+        allow_external = bool(spec.get("allow_external_links", True)) or ("--force" in flags)
+        if has_external and not allow_external:
+            return {
+                "status": "recalc_failed",
+                "file": str(src),
+                "engine": str(spec.get("engine") or "libreoffice"),
+                "donor_cache_restored": donor_restored,
+                "kept_cache_count": kept_cache_count,
+                "reason": "workbook has external links and allow_external_links is false",
+                "external_links": True,
+                "written": False,
+            }
+
+        engine = str(spec.get("engine") or "libreoffice").strip().lower()
+        if engine not in ("libreoffice", "auto"):
+            engine = "libreoffice"
+
         work = tmp_dir / src.name
-        shutil.copyfile(src, work)
+        shutil.copyfile(base_copy, work)
 
         values = None
         used_engine = "libreoffice"
@@ -2339,7 +2358,7 @@ def recalculate_keep_cache(
                     "external_links": bool(has_external),
                     "written": False,
                 }
-            shutil.copyfile(src, work)
+            shutil.copyfile(base_copy, work)
             captured_out = io.StringIO()
             try:
                 with contextlib.redirect_stdout(captured_out):
@@ -2390,10 +2409,9 @@ def recalculate_keep_cache(
             recalc_errors,
             downstream_exempt_diffs,
             unmatched_cells,
-        ) = _transfer_values_selective(recalc_mod, src, patched, values, formulas, spec)
+        ) = _transfer_values_selective(recalc_mod, base_copy, patched, values, formulas, spec)
         kept_cache_count += kept_on_error
 
-        written_back = "--check-only" not in flags
         if written_back:
             staged = src.with_name(src.name + ".recalc.tmp")
             shutil.copyfile(patched, staged)

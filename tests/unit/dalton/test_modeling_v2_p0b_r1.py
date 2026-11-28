@@ -346,6 +346,20 @@ async def test_deterministic_candidate_probe_adopts_v02_after_402_without_llm_di
                     "consensus_diff_generated": True,
                 }
             if label == "模型本轮范围检查":
+                dump_dir_p = ws / r_rel / "model_dump"
+                dump_dir_p.mkdir(parents=True, exist_ok=True)
+                (dump_dir_p / "remaining-issues.md").write_text("- recalc degraded\n", encoding="utf-8")
+                (dump_dir_p / "model-verification.json").write_text(
+                    json.dumps({
+                        "schema_version": 2,
+                        "run_id": run_id,
+                        "final_status": "delivered_with_open_issues",
+                        "final_model_path": "model/ecom_20261008_v02.xlsx",
+                        "final_model_sha256": cand_sha,
+                        "remaining_issues_path": f"{r_rel}/model_dump/remaining-issues.md",
+                    }),
+                    encoding="utf-8",
+                )
                 return {
                     "files": [
                         f"{r_rel}/model_dump/model-check.md",
@@ -1030,6 +1044,17 @@ def test_cleanup_round_artifacts_removes_only_this_rounds_temp_and_superseded_fi
         encoding="utf-8",
     )
 
+    model_check.write_fallback_ledger(
+        workspace_dir=ws,
+        ticker="PDD",
+        research_dir=rdir,
+        candidate_path=superseded_v02,
+        baseline_path=baseline,
+        kind="modeling",
+        failed_stages=["check", "consensus"],
+        run_id="aPpOOQ",
+        workflow="company-model",
+    )
     model_check.write_fallback_ledger(
         workspace_dir=ws,
         ticker="PDD",

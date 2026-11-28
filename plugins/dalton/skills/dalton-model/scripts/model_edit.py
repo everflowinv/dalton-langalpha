@@ -296,6 +296,9 @@ def _stage_pending_transition_on_receipt(
     post_coord_map_sha256: str | None,
     transition_receipt_path: Path | None,
     edit_uid: str,
+    staged_coord_map_path: Path | None = None,
+    staged_model_path: Path | None = None,
+    workspace_root: Path | None = None,
 ) -> None:
     """Atomically stage ``pending_transition`` on an existing publish receipt BEFORE swapping files."""
     if not pub_rcpt.is_file():
@@ -306,7 +309,22 @@ def _stage_pending_transition_on_receipt(
         return
     if not isinstance(doc, dict):
         return
-    doc["pending_transition"] = {
+    ws_resolved = workspace_root.expanduser().resolve() if workspace_root is not None else None
+
+    def _rel_and_abs(p: Path | None) -> tuple[str | None, str | None]:
+        if p is None:
+            return None, None
+        abs_p = p.expanduser().resolve()
+        if ws_resolved is not None:
+            try:
+                return abs_p.relative_to(ws_resolved).as_posix(), str(abs_p)
+            except ValueError:
+                pass
+        return str(abs_p), str(abs_p)
+
+    scm_rel, scm_abs = _rel_and_abs(staged_coord_map_path)
+    smod_rel, smod_abs = _rel_and_abs(staged_model_path)
+    pt_doc: dict[str, Any] = {
         "op": str(op or "publish"),
         "pre_model_sha256": str(pre_model_sha256).strip().lower(),
         "post_model_sha256": str(post_model_sha256).strip().lower(),
@@ -320,9 +338,212 @@ def _stage_pending_transition_on_receipt(
             str(transition_receipt_path) if transition_receipt_path is not None else None
         ),
     }
+    if scm_rel is not None:
+        pt_doc["staged_coord_map_path"] = scm_rel
+        pt_doc["staged_coord_map_abs_path"] = scm_abs
+    if smod_rel is not None:
+        pt_doc["staged_model_path"] = smod_rel
+        pt_doc["staged_model_abs_path"] = smod_abs
+    doc["pending_transition"] = pt_doc
     tmp = pub_rcpt.with_name(f".{pub_rcpt.name}.{edit_uid}.pre.tmp")
     tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, pub_rcpt)
+
+
+def recover_pending_transition(
+    model_path: str | Path,
+    *,
+    coord_map_path: str | Path | None = None,
+    workspace_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Deterministically recover an interrupted ``(workbook, coord_map.json, publish-receipt)`` swap.
+
+    Handles every replacement boundary cleanly without risking split pairs:
+    - Boundary 1 (interrupted after staging, before replacing ``cand``): formal ``(pre_m, pre_cm)``
+      is intact on disk -> clears ``pending_transition`` and unlinks unused staged temp files.
+    - Boundary 2 (interrupted after replacing ``cand`` -> ``post_m``, before replacing ``coord_map``):
+      verifies the pre-written ``staged_coord_map_path`` matches ``post_cm``, ``post_m``, and
+      ``run_id``, atomically replaces ``coord_map.json``, and commits ``publish-receipt``.
+    - Boundary 3 (interrupted after replacing both ``cand`` and ``coord_map``, before committing
+      ``publish-receipt``): verifies ``(post_m, post_cm)`` on disk and commits ``publish-receipt``.
+    """
+    cand = Path(model_path).expanduser().resolve()
+    ws_root = Path(workspace_dir).expanduser().resolve() if workspace_dir is not None else None
+    pub_rcpt = publish_receipt_path(cand)
+    if not pub_rcpt.is_file():
+        return {"status": "noop", "recovered": False, "reason": "no_publish_receipt"}
+    try:
+        rdoc = json.loads(pub_rcpt.read_text(encoding="utf-8"))
+    except Exception:
+        return {"status": "unrecoverable", "recovered": False, "reason": "unreadable_publish_receipt"}
+    if not isinstance(rdoc, dict):
+        return {"status": "unrecoverable", "recovered": False, "reason": "invalid_publish_receipt"}
+    pt = rdoc.get("pending_transition")
+    if not isinstance(pt, dict):
+        return {"status": "noop", "recovered": False, "reason": "no_pending_transition"}
+
+    def _resolve_ws_path(raw: Any, raw_abs: Any = None) -> Path | None:
+        for val in (raw, raw_abs):
+            if not isinstance(val, str) or not val.strip():
+                continue
+            p = Path(val.strip()).expanduser()
+            resolved = p.resolve() if p.is_absolute() else (
+                (ws_root / p).resolve() if ws_root is not None else p.resolve()
+            )
+            if ws_root is not None and not resolved.is_relative_to(ws_root):
+                continue
+            return resolved
+        return None
+
+    def _is_symlink_raw(raw: Any, raw_abs: Any = None) -> bool:
+        for val in (raw, raw_abs):
+            if not isinstance(val, str) or not val.strip():
+                continue
+            p = Path(val.strip()).expanduser()
+            cand_raw = p if p.is_absolute() else ((ws_root / p) if ws_root is not None else p)
+            if cand_raw.is_symlink():
+                return True
+        return False
+
+    cm_p: Path | None = None
+    if coord_map_path is not None:
+        cm_raw = Path(coord_map_path).expanduser()
+        if cm_raw.is_symlink():
+            return {"status": "unrecoverable", "recovered": False, "reason": "coord_map_is_symlink"}
+        cm_p = cm_raw.resolve() if cm_raw.is_absolute() else (
+            (ws_root / cm_raw).resolve() if ws_root is not None else cm_raw.resolve()
+        )
+        if ws_root is not None and not cm_p.is_relative_to(ws_root):
+            return {"status": "unrecoverable", "recovered": False, "reason": "coord_map_outside_workspace"}
+    else:
+        if _is_symlink_raw(rdoc.get("coord_map_path"), rdoc.get("coord_map_abs_path")):
+            return {"status": "unrecoverable", "recovered": False, "reason": "coord_map_is_symlink"}
+        cm_p = _resolve_ws_path(rdoc.get("coord_map_path"), rdoc.get("coord_map_abs_path"))
+
+    if not cand.is_file():
+        return {"status": "unrecoverable", "recovered": False, "reason": "candidate_missing"}
+
+    r_sha = str(rdoc.get("candidate_sha256") or "").strip().lower()
+    r_cm_sha = str(rdoc.get("coord_map_sha256") or "").strip().lower()
+    rcpt_rid = _norm_opt_run_id(rdoc.get("run_id"))
+    pre_m = str(pt.get("pre_model_sha256") or "").strip().lower()
+    post_m = str(pt.get("post_model_sha256") or "").strip().lower()
+    pre_cm = str(pt.get("pre_coord_map_sha256") or "").strip().lower()
+    post_cm = str(pt.get("post_coord_map_sha256") or "").strip().lower()
+
+    if not pre_m or not post_m or pre_m != r_sha:
+        return {"status": "unrecoverable", "recovered": False, "reason": "pending_transition_pre_model_mismatch"}
+    if cm_p is not None and (not pre_cm or not post_cm or pre_cm != r_cm_sha):
+        return {"status": "unrecoverable", "recovered": False, "reason": "pending_transition_pre_cm_mismatch"}
+
+    if ws_root is not None:
+        verify_modeling_lock_ownership(ws_root, rcpt_rid, allow_ancestor_run_id=True)
+
+    disk_m_sha = model_fingerprint.file_sha256(cand).lower()
+    disk_cm_sha = (
+        model_fingerprint.file_sha256(cm_p).lower()
+        if (cm_p is not None and cm_p.is_file())
+        else None
+    )
+
+    staged_cm_is_sym = _is_symlink_raw(pt.get("staged_coord_map_path"), pt.get("staged_coord_map_abs_path"))
+    staged_cm_p = None if staged_cm_is_sym else _resolve_ws_path(
+        pt.get("staged_coord_map_path"), pt.get("staged_coord_map_abs_path")
+    )
+    staged_mod_is_sym = _is_symlink_raw(pt.get("staged_model_path"), pt.get("staged_model_abs_path"))
+    staged_mod_p = None if staged_mod_is_sym else _resolve_ws_path(
+        pt.get("staged_model_path"), pt.get("staged_model_abs_path")
+    )
+
+    def _commit_rcpt(new_m_sha: str, new_cm_sha: str | None) -> None:
+        updated = dict(rdoc)
+        updated["candidate_sha256"] = new_m_sha
+        if new_cm_sha:
+            updated["coord_map_sha256"] = new_cm_sha
+        updated.pop("pending_transition", None)
+        tmp_r = pub_rcpt.with_name(f".{pub_rcpt.name}.recover.{os.getpid()}.tmp")
+        tmp_r.write_text(json.dumps(updated, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp_r, pub_rcpt)
+
+    def _cleanup_staged(p: Path | None) -> None:
+        if p is None or not p.is_file():
+            return
+        if p == cand or (cm_p is not None and p == cm_p):
+            return
+        if not p.name.endswith(".tmp"):
+            return
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    # Boundary 1: interrupted BEFORE replacing cand (formal pre pair is completely intact on disk)
+    if disk_m_sha == pre_m and (cm_p is None or disk_cm_sha == pre_cm):
+        _commit_rcpt(pre_m, pre_cm if cm_p is not None else None)
+        _cleanup_staged(staged_cm_p)
+        _cleanup_staged(staged_mod_p)
+        return {
+            "status": "recovered_pre",
+            "recovered": True,
+            "model_sha256": pre_m,
+            "coord_map_sha256": pre_cm if cm_p is not None else None,
+        }
+
+    # Boundary 3: interrupted AFTER replacing BOTH cand and coord_map, BEFORE committing receipt
+    if disk_m_sha == post_m and (cm_p is None or disk_cm_sha == post_cm):
+        if cm_p is not None:
+            try:
+                cm_doc = json.loads(cm_p.read_text(encoding="utf-8"))
+            except Exception:
+                return {"status": "unrecoverable", "recovered": False, "reason": "post_coord_map_unreadable"}
+            if (
+                not isinstance(cm_doc, dict)
+                or str(cm_doc.get("candidate_sha256") or "").strip().lower() != post_m
+                or _norm_opt_run_id(cm_doc.get("run_id")) != rcpt_rid
+            ):
+                return {"status": "unrecoverable", "recovered": False, "reason": "post_coord_map_meta_mismatch"}
+        _commit_rcpt(post_m, post_cm if cm_p is not None else None)
+        _cleanup_staged(staged_cm_p)
+        _cleanup_staged(staged_mod_p)
+        return {
+            "status": "committed_post",
+            "recovered": True,
+            "model_sha256": post_m,
+            "coord_map_sha256": post_cm if cm_p is not None else None,
+        }
+
+    # Boundary 2: interrupted AFTER replacing cand -> post_m, BEFORE replacing coord_map -> post_cm
+    if disk_m_sha == post_m and cm_p is not None and disk_cm_sha == pre_cm:
+        if staged_cm_p is None or not staged_cm_p.is_file():
+            return {"status": "unrecoverable", "recovered": False, "reason": "missing_staged_coord_map"}
+        staged_cm_sha = model_fingerprint.file_sha256(staged_cm_p).lower()
+        if staged_cm_sha != post_cm:
+            return {"status": "unrecoverable", "recovered": False, "reason": "staged_coord_map_sha_mismatch"}
+        try:
+            scm_doc = json.loads(staged_cm_p.read_text(encoding="utf-8"))
+        except Exception:
+            return {"status": "unrecoverable", "recovered": False, "reason": "staged_coord_map_unreadable"}
+        if (
+            not isinstance(scm_doc, dict)
+            or str(scm_doc.get("candidate_sha256") or "").strip().lower() != post_m
+            or _norm_opt_run_id(scm_doc.get("run_id")) != rcpt_rid
+        ):
+            return {"status": "unrecoverable", "recovered": False, "reason": "staged_coord_map_meta_mismatch"}
+        os.replace(staged_cm_p, cm_p)
+        _commit_rcpt(post_m, post_cm)
+        _cleanup_staged(staged_mod_p)
+        return {
+            "status": "recovered_post",
+            "recovered": True,
+            "model_sha256": post_m,
+            "coord_map_sha256": post_cm,
+        }
+
+    return {
+        "status": "unrecoverable",
+        "recovered": False,
+        "reason": "disk_state_matches_neither_pre_nor_post",
+    }
 
 
 def _resolve_and_validate_output_path(
@@ -1723,13 +1944,18 @@ def apply_edit_plan(
     )
     cur_cm_obj["run_id"] = norm_run_id
     cur_cm_obj["candidate_sha256"] = pre_recalc_sha
+    staged_init_cm: Path | None = None
     if cp_resolved is not None:
         cp_resolved.parent.mkdir(parents=True, exist_ok=True)
         pre_cm_temps = list(cur_cm_obj.get("round_temp_files") or ())
         pre_cm_text = json.dumps(cur_cm_obj, indent=2, ensure_ascii=False) + "\n"
         pre_recalc_cm_sha = _sha256_text(pre_cm_text)
+        # Write the staged coord_map.json to disk BEFORE replacing either formal file
+        # so the complete (workbook, coord_map.json) pair is persisted before any swap.
+        staged_init_cm = cp_resolved.with_name(f".{cp_resolved.name}.{edit_uid}.init.staged.tmp")
+        staged_init_cm.write_text(pre_cm_text, encoding="utf-8")
         # Write transition receipt & stage pending_transition BEFORE swapping cand/coord_map on disk
-        # so any interruption during or right after in-place publish stays resume-safe.
+        # so any interruption during or right after in-place publish stays recoverable.
         if in_place:
             tr_in_place = record_candidate_transition(
                 coord_map_path=cp_resolved,
@@ -1749,27 +1975,33 @@ def apply_edit_plan(
                 post_coord_map_sha256=pre_recalc_cm_sha,
                 transition_receipt_path=tr_in_place,
                 edit_uid=edit_uid,
+                staged_coord_map_path=staged_init_cm,
+                staged_model_path=editing_tmp,
+                workspace_root=ws_root,
             )
 
-    _atomic_publish_workbook(
-        editing_tmp,
-        cand,
-        in_place=in_place,
-        workspace_root=ws_root,
-        model_root=model_root,
-        expected_in_place_sha256=base_sha if in_place else None,
-    )
+    try:
+        _atomic_publish_workbook(
+            editing_tmp,
+            cand,
+            in_place=in_place,
+            workspace_root=ws_root,
+            model_root=model_root,
+            expected_in_place_sha256=base_sha if in_place else None,
+        )
+    except Exception:
+        if staged_init_cm is not None:
+            staged_init_cm.unlink(missing_ok=True)
+        raise
 
     ok_read, read_msg = model_readable.check_workbook_readable(cand)
     if not ok_read:
         raise ValueError(f"published candidate workbook unreadable before recalc: {read_msg} ({cand})")
 
-    # Atomically write this round's coord_map.json BEFORE writing the publish receipt,
+    # Atomically swap this round's pre-written coord_map.json BEFORE writing the publish receipt,
     # so a verified publish receipt guarantees both candidate and coord_map.json belong to this round.
-    if cp_resolved is not None and pre_cm_text is not None:
-        tmp_cm = cp_resolved.with_name(f".{cp_resolved.name}.{edit_uid}.tmp")
-        tmp_cm.write_text(pre_cm_text, encoding="utf-8")
-        os.replace(tmp_cm, cp_resolved)
+    if cp_resolved is not None and staged_init_cm is not None:
+        os.replace(staged_init_cm, cp_resolved)
 
     pub_rcpt = _write_publish_receipt(
         model_path=cand,
@@ -1787,8 +2019,9 @@ def apply_edit_plan(
 
     # Track the latest committed (workbook, coord_map) pair so EVERY subsequent swap —
     # including first save-as (in_place=False) recalc, skip-recalc, template calcPr, and
-    # final coord_map finalize — records a recoverable transition BEFORE replacing files
-    # and updates both coord_map.json and publish_receipt immediately after.
+    # final coord_map finalize — writes BOTH staged files completely to disk BEFORE
+    # replacing either formal file, records a recoverable pending_transition with the
+    # staged coord_map path, and commits in strict order: cand -> coord_map -> receipt.
     cur_rcpt_model_sha: str = pre_recalc_sha
     cur_rcpt_cm_sha: str | None = pre_recalc_cm_sha
 
@@ -1796,21 +2029,26 @@ def apply_edit_plan(
         op_name: str,
         post_model_sha: str,
         *,
+        staged_model_path: Path | None = None,
         post_cm_override: dict[str, Any] | None = None,
         recalc_note: str | None = None,
-    ) -> tuple[str | None, str | None, dict[str, Any]]:
+    ) -> tuple[Path | None, str | None, dict[str, Any]]:
         next_cm_obj = dict(post_cm_override) if post_cm_override is not None else dict(cur_cm_obj)
         next_cm_obj["run_id"] = norm_run_id
         next_cm_obj["candidate_sha256"] = post_model_sha
         if recalc_note is not None:
             next_cm_obj["recalc_result"] = {"status": recalc_note}
-        next_cm_text: str | None = None
+        staged_cm_path: Path | None = None
         next_cm_sha: str | None = None
         tr_p: Path | None = None
         if cp_resolved is not None:
             cp_resolved.parent.mkdir(parents=True, exist_ok=True)
             next_cm_text = json.dumps(next_cm_obj, indent=2, ensure_ascii=False) + "\n"
             next_cm_sha = _sha256_text(next_cm_text)
+            staged_cm_path = cp_resolved.with_name(
+                f".{cp_resolved.name}.{edit_uid}.{op_name}.staged.tmp"
+            )
+            staged_cm_path.write_text(next_cm_text, encoding="utf-8")
             tr_p = record_candidate_transition(
                 coord_map_path=cp_resolved,
                 model_path=cand,
@@ -1829,20 +2067,21 @@ def apply_edit_plan(
             post_coord_map_sha256=next_cm_sha,
             transition_receipt_path=tr_p,
             edit_uid=edit_uid,
+            staged_coord_map_path=staged_cm_path,
+            staged_model_path=staged_model_path,
+            workspace_root=ws_root,
         )
-        return next_cm_text, next_cm_sha, next_cm_obj
+        return staged_cm_path, next_cm_sha, next_cm_obj
 
     def _commit_post_publish_transition(
         post_model_sha: str,
-        next_cm_text: str | None,
+        staged_cm_path: Path | None,
         next_cm_sha: str | None,
         next_cm_obj: dict[str, Any],
     ) -> None:
         nonlocal cur_rcpt_model_sha, cur_rcpt_cm_sha, cur_cm_obj, pub_rcpt
-        if cp_resolved is not None and next_cm_text is not None:
-            tmp_cm_step = cp_resolved.with_name(f".{cp_resolved.name}.{edit_uid}.tmp")
-            tmp_cm_step.write_text(next_cm_text, encoding="utf-8")
-            os.replace(tmp_cm_step, cp_resolved)
+        if cp_resolved is not None and staged_cm_path is not None:
+            os.replace(staged_cm_path, cp_resolved)
         pub_rcpt = _write_publish_receipt(
             model_path=cand,
             workspace_root=ws_root,
@@ -1864,7 +2103,7 @@ def apply_edit_plan(
     full_calc_fallback = False
     if skip_recalc:
         # Non-template --skip-recalc: enable fullCalcOnLoad=1 on a staged copy first so
-        # we can record the transition receipt BEFORE replacing cand on disk.
+        # both staged files and pending_transition are on disk BEFORE replacing cand.
         staged_skip = cand.with_name(f".{cand.name}.{edit_uid}.skiprecalc.tmp")
         shutil.copyfile(cand, staged_skip)
         model_xlsx_hooks.set_full_calc_on_load(staged_skip, True)
@@ -1875,13 +2114,14 @@ def apply_edit_plan(
             raise
         staged_skip_sha = model_fingerprint.file_sha256(staged_skip)
         if staged_skip_sha != cur_rcpt_model_sha:
-            skip_cm_text, skip_cm_sha, skip_cm_obj = _stage_post_publish_transition(
+            skip_cm_staged, skip_cm_sha, skip_cm_obj = _stage_post_publish_transition(
                 "in_place_skip_recalc" if in_place else "save_as_skip_recalc",
                 staged_skip_sha,
+                staged_model_path=staged_skip,
                 recalc_note="skipped",
             )
             os.replace(staged_skip, cand)
-            _commit_post_publish_transition(staged_skip_sha, skip_cm_text, skip_cm_sha, skip_cm_obj)
+            _commit_post_publish_transition(staged_skip_sha, skip_cm_staged, skip_cm_sha, skip_cm_obj)
         else:
             staged_skip.unlink(missing_ok=True)
         full_calc_fallback = True
@@ -1903,13 +2143,14 @@ def apply_edit_plan(
                 raise
             staged_sha = model_fingerprint.file_sha256(staged_path)
             if staged_sha != cur_rcpt_model_sha:
-                rc_cm_text, rc_cm_sha, rc_cm_obj = _stage_post_publish_transition(
+                rc_cm_staged, rc_cm_sha, rc_cm_obj = _stage_post_publish_transition(
                     "in_place_recalc" if in_place else "save_as_recalc",
                     staged_sha,
+                    staged_model_path=staged_path,
                     recalc_note="recalculated_pending_finalize",
                 )
                 recalc_swap_state["sha"] = staged_sha
-                recalc_swap_state["cm_text"] = rc_cm_text
+                recalc_swap_state["cm_staged"] = rc_cm_staged
                 recalc_swap_state["cm_sha"] = rc_cm_sha
                 recalc_swap_state["cm_obj"] = rc_cm_obj
 
@@ -1917,7 +2158,7 @@ def apply_edit_plan(
             if recalc_swap_state:
                 _commit_post_publish_transition(
                     recalc_swap_state["sha"],
-                    recalc_swap_state["cm_text"],
+                    recalc_swap_state["cm_staged"],
                     recalc_swap_state["cm_sha"],
                     recalc_swap_state["cm_obj"],
                 )
@@ -1951,12 +2192,13 @@ def apply_edit_plan(
                 raise
             post_post_sha = model_fingerprint.file_sha256(staged_post)
             if post_post_sha != cur_rcpt_model_sha:
-                cp_cm_text, cp_cm_sha, cp_cm_obj = _stage_post_publish_transition(
+                cp_cm_staged, cp_cm_sha, cp_cm_obj = _stage_post_publish_transition(
                     "in_place_calcpr" if in_place else "save_as_calcpr",
                     post_post_sha,
+                    staged_model_path=staged_post,
                 )
                 os.replace(staged_post, cand)
-                _commit_post_publish_transition(post_post_sha, cp_cm_text, cp_cm_sha, cp_cm_obj)
+                _commit_post_publish_transition(post_post_sha, cp_cm_staged, cp_cm_sha, cp_cm_obj)
             else:
                 staged_post.unlink(missing_ok=True)
 
@@ -1976,12 +2218,12 @@ def apply_edit_plan(
         coord_map = _merge_coord_maps(prior_coord_map, coord_map)
         coord_map["run_id"] = norm_run_id
 
-    final_cm_text, final_cm_sha, final_cm_obj = _stage_post_publish_transition(
+    final_cm_staged, final_cm_sha, final_cm_obj = _stage_post_publish_transition(
         "in_place_finalize" if in_place else "save_as_finalize",
         cand_sha,
         post_cm_override=coord_map,
     )
-    _commit_post_publish_transition(cand_sha, final_cm_text, final_cm_sha, final_cm_obj)
+    _commit_post_publish_transition(cand_sha, final_cm_staged, final_cm_sha, final_cm_obj)
 
     return {
         "status": "ok",
@@ -2071,8 +2313,29 @@ def cleanup_round_artifacts(
     if base_p is not None:
         protected.add(base_p)
 
-    # 1. Identify superseded intermediate candidates strictly via verified THIS-run publish receipts
-    #    (never blindly delete legacy candidates carried in ledger["rounds"], and never fuzzy-glob).
+    # Protect every model version registered in the knowledge layer (data/models.json).
+    # If data/models.json exists but cannot be parsed, fail closed for candidate deletions.
+    knowledge_models_ok = True
+    models_json_path = ws / "data" / "models.json"
+    if models_json_path.is_file():
+        try:
+            models_doc = json.loads(models_json_path.read_text(encoding="utf-8"))
+        except Exception:
+            knowledge_models_ok = False
+            models_doc = None
+        if not isinstance(models_doc, dict):
+            knowledge_models_ok = False
+        else:
+            for ver in models_doc.get("versions") or ():
+                if isinstance(ver, dict):
+                    vp = _resolve_in_ws(ver.get("path"))
+                    if vp is not None:
+                        protected.add(vp)
+
+    # 1. Generate superseded candidate list strictly from THIS ledger's `rounds[]`
+    #    (never scan `model/` for side publish receipts!), then verify each candidate's
+    #    live SHA-256, publish receipt (`run_id`, path, hash), and knowledge-layer
+    #    registration before scheduling deletion.
     superseded_candidates: set[Path] = set()
     temp_targets: set[Path] = set()
 
@@ -2112,31 +2375,58 @@ def cleanup_round_artifacts(
             return True
         return False
 
-    if ledger_run_id:
-        for rcpt in sorted(model_dir.glob(".*.publish-receipt.json")):
-            if not rcpt.is_file():
+    def _load_verified_receipt(cp: Path, expected_sha: str) -> dict[str, Any] | None:
+        rcpt = publish_receipt_path(cp)
+        if not rcpt.is_file():
+            return None
+        try:
+            rdoc = json.loads(rcpt.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(rdoc, dict):
+            return None
+        rcpt_rid = _norm_opt_run_id(rdoc.get("run_id"))
+        if rcpt_rid != ledger_run_id:
+            return None
+        cand_raw = rdoc.get("candidate_path") or rdoc.get("candidate_abs_path")
+        rcpt_cp = _resolve_in_ws(cand_raw)
+        if rcpt_cp is None or rcpt_cp != cp:
+            return None
+        if not _receipt_matches_file_sha(rdoc, expected_sha):
+            return None
+        return rdoc
+
+    # Collect temp files registered on the final candidate's own verified receipt
+    final_rdoc = _load_verified_receipt(final_p, final_sha)
+    if final_rdoc is not None:
+        _collect_registered_temps(final_rdoc.get("temp_files"), default_run_id=ledger_run_id)
+
+    raw_rounds = ledger.get("rounds")
+    if knowledge_models_ok and isinstance(raw_rounds, list):
+        for entry in raw_rounds:
+            if not isinstance(entry, dict):
                 continue
-            try:
-                rdoc = json.loads(rcpt.read_text(encoding="utf-8"))
-            except Exception:
+            # Entry must explicitly belong to THIS run (never delete legacy/cross-run rounds)
+            if ledger_run_id is not None:
+                if _norm_opt_run_id(entry.get("run_id")) != ledger_run_id:
+                    continue
+            else:
+                if _norm_opt_run_id(entry.get("run_id")) is not None:
+                    continue
+            cp = _resolve_in_ws(entry.get("candidate_path"))
+            if cp is None or cp in protected or not _in_model_dir(cp) or not cp.is_file():
                 continue
-            if not isinstance(rdoc, dict):
-                continue
-            rcpt_rid = _norm_opt_run_id(rdoc.get("run_id"))
-            if rcpt_rid != ledger_run_id:
-                continue
-            cand_raw = rdoc.get("candidate_path") or rdoc.get("candidate_abs_path")
-            cp = _resolve_in_ws(cand_raw)
-            if cp is None or not _in_model_dir(cp) or not cp.is_file():
-                continue
-            if publish_receipt_path(cp).resolve() != rcpt.resolve():
+            round_sha = str(entry.get("model_sha256") or "").strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", round_sha):
                 continue
             actual_sha = model_fingerprint.file_sha256(cp).lower()
-            if not _receipt_matches_file_sha(rdoc, actual_sha):
+            if actual_sha != round_sha:
                 continue
-            _collect_registered_temps(rdoc.get("temp_files"), default_run_id=rcpt_rid)
-            if cp not in protected:
-                superseded_candidates.add(cp)
+            rdoc = _load_verified_receipt(cp, actual_sha)
+            if rdoc is None:
+                continue
+            _collect_registered_temps(rdoc.get("temp_files"), default_run_id=ledger_run_id)
+            superseded_candidates.add(cp)
 
     # 2. Collect explicitly registered .<name>-pre-openpyxl-*.xlsx temp files ONLY from
     #    this round's verified coord_map.json and ONLY entries created by ledger_run_id!
@@ -2236,7 +2526,20 @@ def main(argv: list[str] | None = None) -> int:
     p_clean.add_argument("--expected-run-id", default=None)
     p_clean.add_argument("--manual", action="store_true")
 
+    p_rec = sub.add_parser("recover", help="Recover an interrupted workbook/coord_map pair replacement")
+    p_rec.add_argument("--model", required=True)
+    p_rec.add_argument("--coord-map", default=None)
+    p_rec.add_argument("--workspace-dir", default=None)
+
     args = parser.parse_args(argv)
+    if args.cmd == "recover":
+        res = recover_pending_transition(
+            args.model,
+            coord_map_path=args.coord_map,
+            workspace_dir=args.workspace_dir,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("status") != "unrecoverable" else 1
     if args.cmd == "cleanup":
         res = cleanup_round_artifacts(
             args.workspace_dir,

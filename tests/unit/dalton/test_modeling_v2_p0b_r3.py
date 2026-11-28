@@ -517,7 +517,21 @@ async def test_stage2b_and_fix_timeout_reprobe_and_accept_abs_path(
                         }
                 if lbl == "模型本轮范围检查":
                     cur_sha = model_fingerprint.file_sha256(v02)
+                    dump_dir_p = sub_ws / dump_rel
+                    dump_dir_p.mkdir(parents=True, exist_ok=True)
                     if case_name == "fix_timeout_after_write":
+                        (dump_dir_p / "remaining-issues.md").write_text("- [C03] test actionable\n", encoding="utf-8")
+                        (dump_dir_p / "model-verification.json").write_text(
+                            json.dumps({
+                                "schema_version": 2,
+                                "run_id": run_id,
+                                "final_status": "delivered_with_open_issues",
+                                "final_model_path": v02_rel,
+                                "final_model_sha256": cur_sha,
+                                "remaining_issues_path": f"{dump_rel}/remaining-issues.md",
+                            }),
+                            encoding="utf-8",
+                        )
                         return {
                             "files": [f"{dump_rel}/model-check.md", f"{dump_rel}/model-verification.json", f"{dump_rel}/remaining-issues.md"],
                             "summary": "1 actionable",
@@ -529,16 +543,31 @@ async def test_stage2b_and_fix_timeout_reprobe_and_accept_abs_path(
                             "missing_required_sheets": [],
                             "remaining_issues_path": f"{dump_rel}/remaining-issues.md",
                         }
+                    st_chk = "pass" if case_name == "s2b_abs_path" else "delivered_with_open_issues"
+                    rem_rel_chk = None if st_chk == "pass" else f"{dump_rel}/remaining-issues.md"
+                    if rem_rel_chk is not None:
+                        (dump_dir_p / "remaining-issues.md").write_text("- consensus degraded\n", encoding="utf-8")
+                    (dump_dir_p / "model-verification.json").write_text(
+                        json.dumps({
+                            "schema_version": 2,
+                            "run_id": run_id,
+                            "final_status": st_chk,
+                            "final_model_path": v02_rel,
+                            "final_model_sha256": cur_sha,
+                            "remaining_issues_path": rem_rel_chk,
+                        }),
+                        encoding="utf-8",
+                    )
                     return {
                         "files": [f"{dump_rel}/model-check.md", f"{dump_rel}/model-verification.json", f"{dump_rel}/remaining-issues.md"],
                         "summary": "checked",
                         "readable": True,
-                        "final_status": "pass" if case_name == "s2b_abs_path" else "delivered_with_open_issues",
+                        "final_status": st_chk,
                         "model_sha256": cur_sha,
                         "actionable_count": 0,
                         "actionable_issues": [],
                         "missing_required_sheets": [],
-                        "remaining_issues_path": None if case_name == "s2b_abs_path" else f"{dump_rel}/remaining-issues.md",
+                        "remaining_issues_path": rem_rel_chk,
                     }
                 if lbl == "模型修改 1":
                     prior_cm = json.loads(cm_path.read_text(encoding="utf-8"))
@@ -560,6 +589,20 @@ async def test_stage2b_and_fix_timeout_reprobe_and_accept_abs_path(
                     raise RuntimeError("fix subtask timed out after in-place save")
                 if lbl == "写入降级账本":
                     live_sha = model_fingerprint.file_sha256(v02)
+                    dump_dir_p = sub_ws / dump_rel
+                    dump_dir_p.mkdir(parents=True, exist_ok=True)
+                    (dump_dir_p / "remaining-issues.md").write_text("- fix timeout fallback\n", encoding="utf-8")
+                    (dump_dir_p / "model-verification.json").write_text(
+                        json.dumps({
+                            "schema_version": 2,
+                            "run_id": run_id,
+                            "final_status": "delivered_with_open_issues",
+                            "final_model_path": v02_rel,
+                            "final_model_sha256": live_sha,
+                            "remaining_issues_path": f"{dump_rel}/remaining-issues.md",
+                        }),
+                        encoding="utf-8",
+                    )
                     return {
                         "files": [f"{dump_rel}/model-verification.json", f"{dump_rel}/remaining-issues.md"],
                         "summary": "fb written",
@@ -590,6 +633,7 @@ async def test_stage2b_and_fix_timeout_reprobe_and_accept_abs_path(
             "mode": "update",
             "model_path": "model/PDD-model-v01.xlsx",
             "__run_id": run_id,
+            "__workspace_root": str(sub_ws),
         }
         outcome = await run_workflow_script(
             script, params, _Host(), WorkflowLimits(memory_limit_mb=64, cpu_budget_s=10.0)

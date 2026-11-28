@@ -236,14 +236,17 @@ def bind_script_run_context(
     run_id: str,
     run_dir: str,
     resumed_from: str | None = None,
+    workspace_root: str | None = None,
 ) -> Any:
-    """Attach server-bound run identity to QuickJS ``args`` without mutating caller params."""
+    """Attach server-bound run identity and workspace root to QuickJS ``args`` without mutating caller params."""
     if not isinstance(script_args, dict):
         return script_args
     bound = dict(script_args)
     bound["__run_id"] = run_id
     bound["__run_dir"] = run_dir
     bound["__resumed_from"] = resumed_from
+    if isinstance(workspace_root, str) and workspace_root.strip():
+        bound["__workspace_root"] = workspace_root.strip()
     return bound
 
 

@@ -39,6 +39,7 @@ const _MODEL_DISK_PROBE_SCHEMA = {
     exists: { type: 'boolean' },
     readable: { type: 'boolean' },
     model_sha256: { type: ['string', 'null'] },
+    coord_map_sha256: { type: ['string', 'null'] },
     run_matched: { type: ['boolean', 'null'] },
     receipt_run_id: { type: ['string', 'null'] },
   },
@@ -113,6 +114,7 @@ const _MODEL_CHECK_SCHEMA = {
     missing_required_sheets: { type: 'array', items: { type: 'string' } },
     remaining_issues_path: { type: ['string', 'null'] },
     summary_10lines: { type: ['string', 'null'] },
+    run_id: { type: ['string', 'null'] },
   },
   required: ['files', 'summary', 'readable', 'final_status', 'actionable_count', 'missing_required_sheets'],
 }
@@ -208,8 +210,50 @@ const _MODEL_REPORT_SYNC_PROBE_SCHEMA = {
   required: ['path', 'exists', 'synced'],
 }
 
-function _mValidModelOutPath(p, baselinePath, workspaceDir) {
-  const raw = _mNormPath(p, workspaceDir)
+function _mNormalizePosixPath(rawPath) {
+  if (typeof rawPath !== 'string') return null
+  const trimmed = rawPath.trim().replace(/\\/g, '/')
+  if (!trimmed) return null
+  const isAbs = trimmed.startsWith('/')
+  const segs = trimmed.split('/')
+  const stack = []
+  for (const seg of segs) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') {
+      if (stack.length > 0) {
+        stack.pop()
+      } else if (!isAbs) {
+        return null
+      }
+      continue
+    }
+    stack.push(seg)
+  }
+  if (isAbs) return '/' + stack.join('/')
+  return stack.length ? stack.join('/') : null
+}
+
+function _mResolveWorkspaceRoot(workspaceDir, workspaceRoot = null) {
+  const a = typeof args === 'object' && args !== null ? args : null
+  const candidates = [
+    workspaceRoot,
+    a && typeof a.__workspace_root === 'string' ? a.__workspace_root : null,
+    typeof workspaceDir === 'string' && workspaceDir.trim().replace(/\\/g, '/').startsWith('/')
+      ? workspaceDir
+      : null,
+  ]
+  for (const cand of candidates) {
+    if (typeof cand !== 'string' || !cand.trim()) continue
+    const norm = _mNormalizePosixPath(cand)
+    if (norm && norm.startsWith('/')) {
+      return norm.length > 1 ? norm.replace(/\/+$/, '') : '/'
+    }
+  }
+  return null
+}
+
+function _mValidModelOutPath(p, baselinePath, workspaceDir, workspaceRoot = null) {
+  const raw = _mNormPath(p, workspaceDir, workspaceRoot)
   if (!raw) return null
   const norm = raw.replace(/\\/g, '/')
   if (norm.startsWith('/')) return null
@@ -217,17 +261,36 @@ function _mValidModelOutPath(p, baselinePath, workspaceDir) {
   if (parts.some((seg) => !seg || seg === '.' || seg === '..')) return null
   if (parts[0] !== 'model' || parts.length < 2) return null
   if (!/\.xlsx$/i.test(norm)) return null
-  const normBase = _mNormPath(baselinePath, workspaceDir)
+  const normBase = _mNormPath(baselinePath, workspaceDir, workspaceRoot)
   if (normBase && norm === normBase.replace(/\\/g, '/')) return null
   return norm
 }
 
-function _mNormPath(p, workspaceDir) {
+function _mNormPath(p, workspaceDir, workspaceRoot = null) {
   if (typeof p !== 'string') return null
-  let s = p.trim().replace(/^\.\//, '')
-  const w = typeof workspaceDir === 'string' ? workspaceDir.trim().replace(/\/+$/, '').replace(/^\.\//, '') : ''
-  if (w && w !== '.' && s.startsWith(w + '/')) s = s.slice(w.length + 1)
-  return s.replace(/^\.\//, '') || null
+  const raw = p.trim().replace(/\\/g, '/')
+  if (!raw) return null
+  const root = _mResolveWorkspaceRoot(workspaceDir, workspaceRoot)
+  if (raw.startsWith('/')) {
+    const normAbs = _mNormalizePosixPath(raw)
+    if (!normAbs) return null
+    if (root) {
+      if (normAbs === root) return null
+      const prefix = root === '/' ? '/' : root + '/'
+      if (normAbs.startsWith(prefix)) {
+        return normAbs.slice(prefix.length) || null
+      }
+    }
+    return normAbs
+  }
+  let s = raw.replace(/^\.\//, '')
+  const w = typeof workspaceDir === 'string'
+    ? workspaceDir.trim().replace(/\\/g, '/').replace(/\/+$/, '').replace(/^\.\//, '')
+    : ''
+  if (w && w !== '.' && !w.startsWith('/') && s.startsWith(w + '/')) {
+    s = s.slice(w.length + 1)
+  }
+  return _mNormalizePosixPath(s)
 }
 
 function _mValidSha(v) {
@@ -238,26 +301,30 @@ function _mPushUnique(arr, item) {
   if (item && !arr.includes(item)) arr.push(item)
 }
 
-function _mSameBoundPath(reported, boundRel, workspaceDir) {
-  const rep = _mNormPath(reported, workspaceDir)
-  const want = _mNormPath(boundRel, workspaceDir)
-  if (!rep || !want) return false
-  if (rep === want) return true
-  const cleanRep = rep.replace(/\\/g, '/')
-  const cleanWant = want.replace(/\\/g, '/')
-  return Boolean(
-    cleanRep.startsWith('/') &&
-      !cleanRep.includes('/../') &&
-      cleanRep.endsWith('/' + cleanWant)
-  )
+function _mSameBoundPath(reported, boundRel, workspaceDir, workspaceRoot = null) {
+  if (typeof reported !== 'string' || typeof boundRel !== 'string') return false
+  const root = _mResolveWorkspaceRoot(workspaceDir, workspaceRoot)
+  const want = _mNormPath(boundRel, workspaceDir, root)
+  if (!want || want.startsWith('/')) return false
+  const repRaw = reported.trim().replace(/\\/g, '/')
+  if (!repRaw) return false
+  if (repRaw.startsWith('/')) {
+    if (!root) return false
+    const normRep = _mNormalizePosixPath(repRaw)
+    if (!normRep || !normRep.startsWith('/')) return false
+    const expectedAbs = (root === '/' ? '' : root) + '/' + want
+    return normRep === expectedAbs
+  }
+  const rep = _mNormPath(repRaw, workspaceDir, root)
+  return Boolean(rep && !rep.startsWith('/') && rep === want)
 }
 
-function _mHasPath(files, target, workspaceDir) {
-  const want = _mNormPath(target, workspaceDir)
+function _mHasPath(files, target, workspaceDir, workspaceRoot = null) {
+  const want = _mNormPath(target, workspaceDir, workspaceRoot)
   if (!want || !Array.isArray(files)) return false
   return files.some((f) => {
     const raw = typeof f === 'string' ? f.split('|', 1)[0] : null
-    return _mSameBoundPath(raw, want, workspaceDir)
+    return _mSameBoundPath(raw, want, workspaceDir, workspaceRoot)
   })
 }
 
@@ -357,7 +424,11 @@ function _mServerBoundRunContext(ctx) {
     (ctx && typeof ctx.boundResumedFrom === 'string' && ctx.boundResumedFrom.trim()) ||
     (a && typeof a.__resumed_from === 'string' && a.__resumed_from.trim()) ||
     null
-  return { runId, runDir, resumedFrom }
+  const workspaceRoot = _mResolveWorkspaceRoot(
+    ctx && typeof ctx.workspaceDir === 'string' ? ctx.workspaceDir : null,
+    ctx && typeof ctx.workspaceRoot === 'string' ? ctx.workspaceRoot : null
+  )
+  return { runId, runDir, resumedFrom, workspaceRoot }
 }
 
 function _mProgressReadCmd(progressPath) {
@@ -422,7 +493,8 @@ async function _mProbeCandidateOnDisk(
   boundRunDir = null,
   boundResumedFrom = null,
   transitionReceiptPath = null,
-  coordMapPath = null
+  coordMapPath = null,
+  priorVerifiedPair = null
 ) {
   const norm = _mNormPath(candidatePath, W)
   const wantRunId = typeof expectedRunId === 'string' && expectedRunId.trim() ? expectedRunId.trim() : ''
@@ -432,6 +504,12 @@ async function _mProbeCandidateOnDisk(
   const resumedFromNorm = _mNormPath(boundResumedFrom, W) || ''
   const trRcptNorm = _mNormPath(transitionReceiptPath, W) || ''
   const cmNorm = _mNormPath(coordMapPath, W) || ''
+  const priorModelSha = priorVerifiedPair && _mValidSha(priorVerifiedPair.model_sha256)
+  const priorCmSha = priorVerifiedPair && _mValidSha(priorVerifiedPair.coord_map_sha256)
+  const priorReceiptRid =
+    priorVerifiedPair && typeof priorVerifiedPair.receipt_run_id === 'string' && priorVerifiedPair.receipt_run_id.trim()
+      ? priorVerifiedPair.receipt_run_id.trim()
+      : null
   if (!norm) {
     return {
       verified: true,
@@ -439,8 +517,10 @@ async function _mProbeCandidateOnDisk(
       exists: false,
       readable: false,
       model_sha256: null,
+      coord_map_sha256: null,
       run_matched: false,
       receipt_run_id: null,
+      unchanged_prior_pair: false,
     }
   }
   if (requireReceipt && !wantRunId) {
@@ -451,8 +531,10 @@ async function _mProbeCandidateOnDisk(
       exists: false,
       readable: false,
       model_sha256: null,
+      coord_map_sha256: null,
       run_matched: false,
       receipt_run_id: null,
+      unchanged_prior_pair: false,
       error: 'missing_run_id',
       error_category: 'other',
       dispatch_error: dispLbl ? _mGetLastError(dispLbl) : null,
@@ -472,12 +554,16 @@ async function _mProbeCandidateOnDisk(
         bound_resumed_from: resumedFromNorm || null,
         transition_receipt_path: trRcptNorm || null,
         coord_map_path: cmNorm || null,
+        prior_model_sha256: priorModelSha || null,
+        prior_coord_map_sha256: priorCmSha || null,
+        prior_receipt_run_id: priorReceiptRid || null,
       })
       if (hostRes && typeof hostRes === 'object') {
         const verified = Boolean(hostRes.verified)
         const ex = Boolean(hostRes.exists)
         const rd = ex && Boolean(hostRes.readable)
         const sha = rd ? _mValidSha(hostRes.model_sha256) : null
+        const cmSha = _mValidSha(hostRes.coord_map_sha256)
         const runMatched = Boolean(wantRunId && hostRes.run_matched === true)
         return {
           verified,
@@ -485,11 +571,13 @@ async function _mProbeCandidateOnDisk(
           exists: ex,
           readable: rd && Boolean(sha),
           model_sha256: sha,
+          coord_map_sha256: cmSha,
           run_matched: runMatched,
           receipt_run_id:
             typeof hostRes.receipt_run_id === 'string' && hostRes.receipt_run_id.trim()
               ? hostRes.receipt_run_id.trim()
               : null,
+          unchanged_prior_pair: Boolean(hostRes.unchanged_prior_pair),
           error: hostRes.error || null,
           error_category: hostRes.error_category || (hostRes.error ? _mClassifyError(null, hostRes.error) : null),
           dispatch_error: hostRes.dispatch_error || (dispLbl ? _mGetLastError(dispLbl) : null),
@@ -504,8 +592,10 @@ async function _mProbeCandidateOnDisk(
         exists: false,
         readable: false,
         model_sha256: null,
+        coord_map_sha256: null,
         run_matched: false,
         receipt_run_id: null,
+        unchanged_prior_pair: false,
         error: errText,
         error_category: _mClassifyError('error', errText),
         dispatch_error: dispLbl ? _mGetLastError(dispLbl) : null,
@@ -744,11 +834,137 @@ async function _mProbeCandidateOnDisk(
     exists: ex,
     readable: rd && Boolean(sha),
     model_sha256: sha,
+    coord_map_sha256: _mValidSha(res.coord_map_sha256),
     run_matched: runMatched,
     receipt_run_id: typeof res.receipt_run_id === 'string' && res.receipt_run_id.trim() ? res.receipt_run_id.trim() : null,
+    unchanged_prior_pair: false,
     error: null,
     error_category: null,
     dispatch_error: dispLbl ? _mGetLastError(dispLbl) : null,
+  }
+}
+
+async function _mVerifyTerminalLedgerOnDisk(opts) {
+  const W = opts.workspaceDir || '.'
+  const workspaceRoot = opts.workspaceRoot || null
+  const ledgerNorm = _mNormPath(opts.ledgerPath, W, workspaceRoot)
+  const candNorm = _mNormPath(opts.candidatePath, W, workspaceRoot)
+  const remNorm = _mNormPath(opts.remPath, W, workspaceRoot)
+  const wantRunId = typeof opts.expectedRunId === 'string' && opts.expectedRunId.trim() ? opts.expectedRunId.trim() : null
+  const wantModelSha = _mValidSha(opts.expectedModelSha)
+  const wantStatus =
+    opts.expectedStatus === 'pass' || opts.expectedStatus === 'delivered_with_open_issues'
+      ? opts.expectedStatus
+      : null
+  const repRunId = typeof opts.reportedRunId === 'string' && opts.reportedRunId.trim() ? opts.reportedRunId.trim() : null
+  const repModelSha = _mValidSha(opts.reportedModelSha)
+
+  if (!candNorm || candNorm.startsWith('/') || !ledgerNorm || ledgerNorm.startsWith('/')) {
+    return {
+      ok: false,
+      model_sha256: wantModelSha,
+      run_id: wantRunId,
+      final_status: null,
+      reason: '终态账本或候选模型路径无效，无法核验交付一致性',
+    }
+  }
+  if (wantRunId && repRunId && repRunId !== wantRunId) {
+    return {
+      ok: false,
+      model_sha256: wantModelSha,
+      run_id: wantRunId,
+      final_status: null,
+      reason: `子任务回传的 run_id（${repRunId}）与服务端固定 run_id（${wantRunId}）不一致，停止交付`,
+    }
+  }
+  if (wantModelSha && repModelSha && repModelSha !== wantModelSha) {
+    return {
+      ok: false,
+      model_sha256: wantModelSha,
+      run_id: wantRunId,
+      final_status: null,
+      reason: `子任务回传的模型哈希（${repModelSha.slice(0, 12)}）与最终实测哈希（${wantModelSha.slice(0, 12)}）不一致，停止交付`,
+    }
+  }
+
+  if (typeof probeModelCandidate === 'function') {
+    try {
+      const hostRes = await probeModelCandidate({
+        workspace_dir: W,
+        candidate_path: candNorm,
+        expected_run_id: wantRunId || null,
+        require_receipt: false,
+        ledger_path: ledgerNorm,
+        expected_model_sha256: wantModelSha || null,
+        expected_final_status: wantStatus || null,
+        remaining_issues_path: remNorm || null,
+      })
+      if (!hostRes || typeof hostRes !== 'object' || !hostRes.verified) {
+        return {
+          ok: false,
+          model_sha256: wantModelSha,
+          run_id: wantRunId,
+          final_status: null,
+          reason: `交付前终态账本直读核验失败（${(hostRes && hostRes.error) || 'unverified'}），停止交付`,
+        }
+      }
+      const liveSha = hostRes.readable ? _mValidSha(hostRes.model_sha256) : null
+      const ledgerSha = _mValidSha(hostRes.ledger_final_model_sha256)
+      const ledgerPathBound = _mNormPath(hostRes.ledger_final_model_path, W, workspaceRoot)
+      const ledgerRid =
+        typeof hostRes.ledger_run_id === 'string' && hostRes.ledger_run_id.trim()
+          ? hostRes.ledger_run_id.trim()
+          : null
+      const ledgerStatus =
+        hostRes.ledger_final_status === 'pass' || hostRes.ledger_final_status === 'delivered_with_open_issues'
+          ? hostRes.ledger_final_status
+          : null
+
+      const matched = Boolean(
+        hostRes.ledger_matched === true &&
+          liveSha &&
+          ledgerSha &&
+          ledgerSha === liveSha &&
+          (!wantModelSha || liveSha === wantModelSha) &&
+          ledgerPathBound === candNorm &&
+          (!wantRunId || ledgerRid === wantRunId) &&
+          ledgerStatus &&
+          (!wantStatus || ledgerStatus === wantStatus)
+      )
+      if (!matched) {
+        const errCode = hostRes.ledger_error || 'ledger_mismatch'
+        return {
+          ok: false,
+          model_sha256: liveSha || wantModelSha,
+          run_id: wantRunId,
+          final_status: ledgerStatus,
+          reason: `交付前终态账本核验未通过（${errCode}）：账本 run_id、候选路径或哈希与最终实测不一致，停止交付`,
+        }
+      }
+      return {
+        ok: true,
+        model_sha256: liveSha,
+        run_id: wantRunId || ledgerRid || null,
+        final_status: ledgerStatus,
+        reason: null,
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        model_sha256: wantModelSha,
+        run_id: wantRunId,
+        final_status: null,
+        reason: `交付前终态账本直读异常（${String(err)}），停止交付`,
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    model_sha256: wantModelSha || repModelSha || null,
+    run_id: wantRunId || repRunId || null,
+    final_status: wantStatus,
+    reason: null,
   }
 }
 
@@ -1075,12 +1291,16 @@ async function writeFallbackLedger(ctx) {
     }
   }
 
-  const ledgerOk = _mHasPath(res.files, ledgerPath, W)
-  const remOk = _mHasPath(res.files, remPath, W)
+  const ledgerOk = _mHasPath(res.files, ledgerPath, W, serverRun.workspaceRoot)
+  const remOk = _mHasPath(res.files, remPath, W, serverRun.workspaceRoot)
   const confirmed = []
   if (ledgerOk) confirmed.push(ledgerPath)
   if (remOk) confirmed.push(remPath)
-  const effectiveRunId = (res.run_id && String(res.run_id).trim()) || runId
+  const reportedRunId = res.run_id && String(res.run_id).trim() ? String(res.run_id).trim() : null
+  // 服务端/已绑定 run_id 固定不变，绝不用子任务回传值覆盖
+  const effectiveRunId = runId || reportedRunId
+  const expectedModelSha = _mValidSha(ctx.expectedModelSha)
+  const reportedModelSha = _mValidSha(res.model_sha256)
 
   if (!ledgerOk || !remOk || res.final_status === 'failed_unusable') {
     return {
@@ -1088,22 +1308,50 @@ async function writeFallbackLedger(ctx) {
       final_status: 'failed_unusable',
       ledger_path: ledgerOk ? ledgerPath : null,
       remaining_issues_path: remOk ? remPath : null,
-      model_sha256: _mValidSha(res.model_sha256),
+      model_sha256: reportedModelSha || expectedModelSha,
       run_id: effectiveRunId,
       failed_stages: failedStages,
       artifacts: confirmed,
+      reason: '降级账本与未决清单未确认落盘',
+    }
+  }
+
+  const ledgerCheck = await _mVerifyTerminalLedgerOnDisk({
+    workspaceDir: W,
+    workspaceRoot: serverRun.workspaceRoot,
+    ledgerPath,
+    candidatePath,
+    expectedModelSha,
+    expectedRunId: runId,
+    expectedStatus: res.final_status || 'delivered_with_open_issues',
+    remPath,
+    reportedRunId,
+    reportedModelSha,
+  })
+  if (!ledgerCheck.ok) {
+    return {
+      ok: false,
+      final_status: 'failed_unusable',
+      ledger_path: ledgerPath,
+      remaining_issues_path: remPath,
+      model_sha256: ledgerCheck.model_sha256 || expectedModelSha,
+      run_id: runId || ledgerCheck.run_id || null,
+      failed_stages: failedStages,
+      artifacts: confirmed,
+      reason: ledgerCheck.reason,
     }
   }
 
   return {
     ok: true,
-    final_status: res.final_status || 'delivered_with_open_issues',
+    final_status: ledgerCheck.final_status || res.final_status || 'delivered_with_open_issues',
     ledger_path: ledgerPath,
     remaining_issues_path: remPath,
-    model_sha256: _mValidSha(res.model_sha256),
-    run_id: effectiveRunId,
+    model_sha256: ledgerCheck.model_sha256 || reportedModelSha || expectedModelSha,
+    run_id: runId || ledgerCheck.run_id || null,
     failed_stages: failedStages,
     artifacts: confirmed,
+    reason: null,
   }
 }
 
@@ -1299,6 +1547,7 @@ async function runModelingPipeline(ctx) {
   })
   let candidatePath = null
   let modelSha = null
+  let verifiedPair = null
   // 无论子任务是否回传成功，更新 candidatePath 之前一律按预绑路径与本轮 run_id（或经日志复用的续跑链）确定性核验盘上可读性、哈希与发布回执
   const stage2aErr = !stage2a ? _mGetLastError('模型构建与落盘') : null
   const diskProbe = await _mProbeCandidateOnDisk(
@@ -1319,6 +1568,11 @@ async function runModelingPipeline(ctx) {
   if (diskProbe.verified && diskProbe.readable && diskProbe.model_sha256 && diskProbe.run_matched) {
     candidatePath = plannedCandPath
     modelSha = diskProbe.model_sha256
+    verifiedPair = {
+      model_sha256: diskProbe.model_sha256,
+      coord_map_sha256: diskProbe.coord_map_sha256 || null,
+      receipt_run_id: diskProbe.receipt_run_id || null,
+    }
     if (!stage2a || stage2a.recalc_status === 'recalc_failed') {
       _mPushUnique(failedStages, 'recalc')
     }
@@ -1405,10 +1659,16 @@ async function runModelingPipeline(ctx) {
     serverRun.runDir,
     serverRun.resumedFrom,
     transitionReceiptPath,
-    coordMapPath
+    coordMapPath,
+    verifiedPair
   )
   if (s2bProbe.verified && s2bProbe.readable && s2bProbe.model_sha256 && s2bProbe.run_matched) {
     modelSha = s2bProbe.model_sha256
+    verifiedPair = {
+      model_sha256: s2bProbe.model_sha256,
+      coord_map_sha256: s2bProbe.coord_map_sha256 || null,
+      receipt_run_id: s2bProbe.receipt_run_id || null,
+    }
   } else {
     const s2bFailReason = !s2bProbe.verified
       ? '一致预期对照后已绑定候选核验失败（未核验），停止交付'
@@ -1502,6 +1762,7 @@ async function runModelingPipeline(ctx) {
       _mPushUnique(failedStages, 'check')
       const fb = await writeFallbackLedger({
         workspaceDir: W,
+        workspaceRoot: serverRun.workspaceRoot,
         ticker: T,
         researchDir: R,
         progressPath,
@@ -1509,6 +1770,7 @@ async function runModelingPipeline(ctx) {
         mode: effMode,
         candidatePath,
         baselinePath,
+        expectedModelSha: modelSha,
         kind: 'modeling',
         failedStages,
         runId,
@@ -1516,11 +1778,10 @@ async function runModelingPipeline(ctx) {
         reason: `${chkLabel}超时或未确认账本落盘，已保留可读候选并降级写账本`,
         phaseLabel: chkPhase,
       })
-      runId = fb.run_id || runId
-      modelSha = modelSha || fb.model_sha256
+      if (!runId && fb.run_id) runId = fb.run_id
       for (const a of fb.artifacts) _mPushUnique(artifacts, a)
       if (!fb.ok || fb.final_status === 'failed_unusable') {
-        return failUnusable('降级账本与未决清单未确认落盘，无法判定可交付', failedStages, {
+        return failUnusable(fb.reason || '降级账本与未决清单未确认落盘，无法判定可交付', failedStages, {
           candidate_path: candidatePath,
           model_sha256: modelSha,
           baseline_path: baselinePath,
@@ -1531,6 +1792,7 @@ async function runModelingPipeline(ctx) {
           run_id: runId,
         })
       }
+      modelSha = fb.model_sha256 || modelSha
       finalStatus = fb.final_status
       remainingIssuesPath = fb.remaining_issues_path
       break
@@ -1547,7 +1809,41 @@ async function runModelingPipeline(ctx) {
       })
     }
 
-    modelSha = modelSha || _mValidSha(chk.model_sha256)
+    const chkSha = _mValidSha(chk.model_sha256)
+    if (modelSha && chkSha && chkSha !== modelSha) {
+      return failUnusable(
+        `模型检查子任务读取的哈希（${chkSha.slice(0, 12)}）与已核验候选哈希（${modelSha.slice(0, 12)}）不一致，停止交付`,
+        [...failedStages, 'check'],
+        {
+          candidate_path: candidatePath,
+          model_sha256: modelSha,
+          baseline_path: baselinePath,
+          baseline_sha256: baselineSha,
+          consensus_path: consensusPath,
+          fix_rounds: fixRounds,
+          artifacts,
+          run_id: runId,
+        }
+      )
+    }
+    const chkRunId = typeof chk.run_id === 'string' && chk.run_id.trim() ? chk.run_id.trim() : null
+    if (runId && chkRunId && chkRunId !== runId) {
+      return failUnusable(
+        `模型检查子任务回传的 run_id（${chkRunId}）与服务端固定 run_id（${runId}）不一致，停止交付`,
+        [...failedStages, 'check'],
+        {
+          candidate_path: candidatePath,
+          model_sha256: modelSha,
+          baseline_path: baselinePath,
+          baseline_sha256: baselineSha,
+          consensus_path: consensusPath,
+          fix_rounds: fixRounds,
+          artifacts,
+          run_id: runId,
+        }
+      )
+    }
+    modelSha = modelSha || chkSha
     actionableIssues = Array.isArray(chk.actionable_issues) ? chk.actionable_issues : []
     openByClass = {
       actionable: actionableIssues,
@@ -1587,6 +1883,7 @@ async function runModelingPipeline(ctx) {
         `4) 返回更新后的 files、candidate_path、model_sha256、recalc_status 与 consensus_diff_generated。`,
       ].join('\n')
 
+      const preFixPair = verifiedPair ? { ...verifiedPair } : null
       const fixRes = await _mSafeAgent(fixPrompt, {
         agentType: 'general-purpose',
         label: `模型修改 ${fixRounds}`,
@@ -1596,7 +1893,8 @@ async function runModelingPipeline(ctx) {
 
       // 候选路径始终固定为已绑定的 candidatePath，绝不接受修改子任务自报其他路径替换；
       // 无论修改子任务正常返回、超时返空还是自报路径不符，都必须对已绑定路径重新核验回执、坐标映射与实测哈希：
-      // 盘面核验失败时停止交付（避免旧哈希与盘上新文件失配），盘面核验通过时同步更新实测 modelSha。
+      // 续跑时若修改子任务未写盘就退出、盘面与修改前核验过的文件对完全一致，则保留该候选并降级交付；
+      // 盘面只要有变化，就要求完整的新发布证据（否则停止交付）。
       const rawFixCand = fixRes ? _mNormPath(fixRes.candidate_path, W) : null
       const fixPathMismatch = Boolean(rawFixCand && !_mSameBoundPath(rawFixCand, candidatePath, W))
       if (fixPathMismatch) {
@@ -1614,7 +1912,8 @@ async function runModelingPipeline(ctx) {
         serverRun.runDir,
         serverRun.resumedFrom,
         transitionReceiptPath,
-        coordMapPath
+        coordMapPath,
+        preFixPair
       )
       const fixDiskVerified = Boolean(
         fixProbe && fixProbe.verified && fixProbe.readable && fixProbe.model_sha256 && fixProbe.run_matched
@@ -1640,8 +1939,13 @@ async function runModelingPipeline(ctx) {
         })
       }
 
-      // 盘面已确认成对核验通过：立即用实测哈希更新 modelSha，确保最终返回值与账本使用同一个实测哈希
+      // 盘面已确认成对核验通过：立即用实测哈希更新 modelSha 与 verifiedPair，确保最终返回值与账本使用同一个实测哈希
       modelSha = fixProbe.model_sha256
+      verifiedPair = {
+        model_sha256: fixProbe.model_sha256,
+        coord_map_sha256: fixProbe.coord_map_sha256 || (preFixPair && preFixPair.coord_map_sha256) || null,
+        receipt_run_id: fixProbe.receipt_run_id || (preFixPair && preFixPair.receipt_run_id) || null,
+      }
       if (!fixRes || fixPathMismatch) {
         _mPushUnique(failedStages, 'fix')
         const fixErr = _mGetLastError(`模型修改 ${fixRounds}`) || (fixProbe && fixProbe.dispatch_error) || null
@@ -1651,6 +1955,7 @@ async function runModelingPipeline(ctx) {
           : `第 ${fixRounds} 轮模型修改${fixErrLabel}，已核验当前盘上已绑定候选并降级交付`
         const fb = await writeFallbackLedger({
           workspaceDir: W,
+          workspaceRoot: serverRun.workspaceRoot,
           ticker: T,
           researchDir: R,
           progressPath,
@@ -1658,6 +1963,7 @@ async function runModelingPipeline(ctx) {
           mode: effMode,
           candidatePath,
           baselinePath,
+          expectedModelSha: modelSha,
           kind: 'modeling',
           failedStages,
           runId,
@@ -1665,21 +1971,10 @@ async function runModelingPipeline(ctx) {
           reason: fixFailReason,
           phaseLabel: fixPhase,
         })
-        runId = fb.run_id || runId
-        if (fb.model_sha256 && fb.model_sha256 !== modelSha) {
-          return failUnusable('降级账本实测哈希与已核验候选哈希不一致，停止交付', failedStages, {
-            baseline_path: baselinePath,
-            baseline_sha256: baselineSha,
-            consensus_path: consensusPath,
-            fix_rounds: fixRounds,
-            artifacts,
-            run_id: runId,
-          })
-        }
-        modelSha = fb.model_sha256 || modelSha
+        if (!runId && fb.run_id) runId = fb.run_id
         for (const a of fb.artifacts) _mPushUnique(artifacts, a)
         if (!fb.ok || fb.final_status === 'failed_unusable') {
-          return failUnusable('修改阶段超时且降级账本未确认落盘', failedStages, {
+          return failUnusable(fb.reason || '修改阶段超时且降级账本未确认落盘', failedStages, {
             candidate_path: candidatePath,
             model_sha256: modelSha,
             baseline_path: baselinePath,
@@ -1690,6 +1985,7 @@ async function runModelingPipeline(ctx) {
             run_id: runId,
           })
         }
+        modelSha = fb.model_sha256 || modelSha
         finalStatus = fb.final_status
         remainingIssuesPath = fb.remaining_issues_path
         break
@@ -1732,6 +2028,7 @@ async function runModelingPipeline(ctx) {
       _mPushUnique(failedStages, 'model_delta')
       const fb = await writeFallbackLedger({
         workspaceDir: W,
+        workspaceRoot: serverRun.workspaceRoot,
         ticker: T,
         researchDir: R,
         progressPath,
@@ -1739,6 +2036,7 @@ async function runModelingPipeline(ctx) {
         mode: effMode,
         candidatePath,
         baselinePath,
+        expectedModelSha: modelSha,
         kind: 'modeling',
         failedStages,
         runId,
@@ -1746,11 +2044,10 @@ async function runModelingPipeline(ctx) {
         reason: '模型变动拆解（model-delta.md）生成超时或未产出，已保留可读候选并按带问题交付',
         phaseLabel: deltaPhase,
       })
-      runId = fb.run_id || runId
-      modelSha = modelSha || fb.model_sha256
+      if (!runId && fb.run_id) runId = fb.run_id
       for (const a of fb.artifacts) _mPushUnique(artifacts, a)
       if (!fb.ok || fb.final_status === 'failed_unusable') {
-        return failUnusable('model-delta.md 缺失且降级账本未确认落盘', failedStages, {
+        return failUnusable(fb.reason || 'model-delta.md 缺失且降级账本未确认落盘', failedStages, {
           candidate_path: candidatePath,
           model_sha256: modelSha,
           baseline_path: baselinePath,
@@ -1761,9 +2058,37 @@ async function runModelingPipeline(ctx) {
           run_id: runId,
         })
       }
+      modelSha = fb.model_sha256 || modelSha
       finalStatus = fb.final_status
       remainingIssuesPath = fb.remaining_issues_path
     }
+  }
+
+  // 交付前直读终态账本，核对 run_id、候选路径与实测哈希完全一致；任一项不一致绝不返回 ok: true
+  if (finalStatus === 'pass' || finalStatus === 'delivered_with_open_issues') {
+    const finalLedgerCheck = await _mVerifyTerminalLedgerOnDisk({
+      workspaceDir: W,
+      workspaceRoot: serverRun.workspaceRoot,
+      ledgerPath,
+      candidatePath,
+      expectedModelSha: modelSha,
+      expectedRunId: runId,
+      expectedStatus: finalStatus,
+      remPath: remainingIssuesPath || remPath,
+    })
+    if (!finalLedgerCheck.ok) {
+      return failUnusable(finalLedgerCheck.reason, failedStages, {
+        candidate_path: candidatePath,
+        model_sha256: finalLedgerCheck.model_sha256 || modelSha,
+        baseline_path: baselinePath,
+        baseline_sha256: baselineSha,
+        consensus_path: consensusPath,
+        fix_rounds: fixRounds,
+        artifacts,
+        run_id: runId,
+      })
+    }
+    modelSha = finalLedgerCheck.model_sha256 || modelSha
   }
 
   return {
@@ -1837,7 +2162,7 @@ async function reviseModelForReport(ctx) {
     : ''
   const baseShaArg = currentModelSha ? ` --expected-baseline-sha256 "${currentModelSha}"` : ''
 
-  const fallbackOnCurrent = async (failedStagesList, reasonText, openIssueMsg) => {
+  const fallbackOnCurrent = async (failedStagesList, reasonText, openIssueMsg, expectedShaOverride = null) => {
     if (!currentModelPath) {
       return {
         ok: false,
@@ -1853,8 +2178,10 @@ async function reviseModelForReport(ctx) {
         runId,
       }
     }
+    const targetSha = _mValidSha(expectedShaOverride) || currentModelSha
     const fb = await writeFallbackLedger({
       workspaceDir: W,
+      workspaceRoot: serverRun.workspaceRoot,
       ticker: T,
       researchDir: R,
       progressPath,
@@ -1862,12 +2189,14 @@ async function reviseModelForReport(ctx) {
       mode: effMode,
       candidatePath: currentModelPath,
       baselinePath: currentModelPath,
+      expectedModelSha: targetSha,
       kind: 'report_revision',
       failedStages: failedStagesList,
       runId,
       reason: reasonText,
       phaseLabel,
     })
+    if (!runId && fb.run_id) runId = fb.run_id
     const arts = currentArtifacts.slice()
     for (const a of fb.artifacts) _mPushUnique(arts, a)
     if (!fb.ok || fb.final_status === 'failed_unusable') {
@@ -1875,28 +2204,28 @@ async function reviseModelForReport(ctx) {
         ok: false,
         changed: false,
         modelPath: currentModelPath,
-        modelSha256: fb.model_sha256 || currentModelSha,
+        modelSha256: fb.model_sha256 || targetSha,
         reportSha256: null,
         status: 'failed_unusable',
-        openIssues: [`${openIssueMsg}且降级账本未确认落盘`],
+        openIssues: [fb.reason || `${openIssueMsg}且降级账本未确认落盘`],
         artifacts: arts,
         failedStages: failedStagesList,
         remainingIssuesPath: fb.remaining_issues_path,
-        runId: fb.run_id || runId,
+        runId,
       }
     }
     return {
       ok: true,
       changed: false,
       modelPath: currentModelPath,
-      modelSha256: fb.model_sha256 || currentModelSha,
+      modelSha256: fb.model_sha256 || targetSha,
       reportSha256: null,
       status: fb.final_status,
       openIssues: [openIssueMsg],
       artifacts: arts,
       failedStages: failedStagesList,
       remainingIssuesPath: fb.remaining_issues_path,
-      runId: fb.run_id || runId,
+      runId,
     }
   }
 
@@ -2027,7 +2356,8 @@ async function reviseModelForReport(ctx) {
       return await fallbackOnCurrent(
         failedStages,
         '报告联动改模声称未改，但当前模型盘上哈希与改前不一致，已对当前可读模型补写降级账本',
-        '当前模型盘上哈希与改前不一致'
+        '当前模型盘上哈希与改前不一致',
+        curProbe.model_sha256
       )
     }
     return {
@@ -2180,6 +2510,7 @@ async function reviseModelForReport(ctx) {
     _mPushUnique(failedStages, 'check')
     const fb = await writeFallbackLedger({
       workspaceDir: W,
+      workspaceRoot: serverRun.workspaceRoot,
       ticker: T,
       researchDir: R,
       progressPath,
@@ -2187,14 +2518,14 @@ async function reviseModelForReport(ctx) {
       mode: effMode,
       candidatePath: nextPath,
       baselinePath: currentModelPath,
+      expectedModelSha: nextSha,
       kind: 'report_revision',
       failedStages,
       runId,
       reason: '报告联动改模检查超时或未确认账本落盘，已保留已落盘新候选并补写降级账本',
       phaseLabel,
     })
-    runId = fb.run_id || runId
-    nextSha = nextSha || fb.model_sha256
+    if (!runId && fb.run_id) runId = fb.run_id
     const arts = currentArtifacts.filter((p) => {
       const n = _mNormPath(p, W)
       if (n === _mNormPath(checkMdPath, W)) return false
@@ -2210,16 +2541,17 @@ async function reviseModelForReport(ctx) {
         ok: false,
         changed: true,
         modelPath: nextPath,
-        modelSha256: nextSha,
+        modelSha256: fb.model_sha256 || nextSha,
         reportSha256,
         status: 'failed_unusable',
-        openIssues: ['报告联动改模检查超时且降级账本未确认落盘'],
+        openIssues: [fb.reason || '报告联动改模检查超时且降级账本未确认落盘'],
         artifacts: arts,
         failedStages,
         remainingIssuesPath: fb.remaining_issues_path,
         runId,
       }
     }
+    nextSha = fb.model_sha256 || nextSha
     return {
       ok: true,
       changed: true,
@@ -2251,7 +2583,8 @@ async function reviseModelForReport(ctx) {
     }
   }
 
-  nextSha = nextSha || _mValidSha(chk.model_sha256)
+  const revChkSha = _mValidSha(chk.model_sha256)
+  const revChkRunId = typeof chk.run_id === 'string' && chk.run_id.trim() ? chk.run_id.trim() : null
   const arts = currentArtifacts.filter((p) => {
     const n = _mNormPath(p, W)
     if (!consMdOk && n === _mNormPath(consensusMdPath, W)) return false
@@ -2267,6 +2600,39 @@ async function reviseModelForReport(ctx) {
   const st = failedStages.length > 0 && chk.final_status === 'pass' ? 'delivered_with_open_issues' : chk.final_status
   const rem = st === 'delivered_with_open_issues' ? (_mNormPath(chk.remaining_issues_path, W) || (chkRemOk ? remPath : null)) : null
   if (rem && _mHasPath(chk.files, rem, W)) _mPushUnique(arts, rem)
+
+  if (st === 'pass' || st === 'delivered_with_open_issues') {
+    const revLedgerCheck = await _mVerifyTerminalLedgerOnDisk({
+      workspaceDir: W,
+      workspaceRoot: serverRun.workspaceRoot,
+      ledgerPath,
+      candidatePath: nextPath,
+      expectedModelSha: nextSha,
+      expectedRunId: runId,
+      expectedStatus: st,
+      remPath: rem || remPath,
+      reportedRunId: revChkRunId,
+      reportedModelSha: revChkSha,
+    })
+    if (!revLedgerCheck.ok) {
+      return {
+        ok: false,
+        changed: true,
+        modelPath: nextPath,
+        modelSha256: revLedgerCheck.model_sha256 || nextSha,
+        reportSha256,
+        status: 'failed_unusable',
+        openIssues: [revLedgerCheck.reason],
+        artifacts: arts,
+        failedStages: [...failedStages, 'check'],
+        remainingIssuesPath: rem,
+        runId,
+      }
+    }
+    nextSha = revLedgerCheck.model_sha256 || nextSha
+  } else {
+    nextSha = nextSha || revChkSha
+  }
 
   return {
     ok: st === 'pass' || st === 'delivered_with_open_issues',

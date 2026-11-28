@@ -9026,10 +9026,13 @@ async def test_p0b_r4_real_workflow_resume_after_snapshot_and_inplace_rework_pre
     await driver2.run()
 
     dispatched2_labels = [lbl for lbl, _ in dispatched2]
-    assert len(probe_results_run2) == 2
-    assert all(p["run_matched"] is True for p in probe_results_run2), probe_results_run2
-    assert probe_results_run2[0]["receipt_run_id"] == "run-r4-1"
-    assert probe_results_run2[-1]["model_sha256"] == state_box["h3"]
+    cand_probes_run2 = [p for p in probe_results_run2 if p.get("ledger_matched") is None]
+    ledger_probes_run2 = [p for p in probe_results_run2 if p.get("ledger_matched") is not None]
+    assert len(cand_probes_run2) == 2
+    assert all(p["run_matched"] is True for p in cand_probes_run2), cand_probes_run2
+    assert cand_probes_run2[0]["receipt_run_id"] == "run-r4-1"
+    assert cand_probes_run2[-1]["model_sha256"] == state_box["h3"]
+    assert len(ledger_probes_run2) >= 1 and ledger_probes_run2[-1]["ledger_matched"] is True
     assert "建模准备" not in dispatched2_labels, "Prep should replay"
     assert "模型构建与落盘" not in dispatched2_labels, "Stage 2a MUST replay via receipt chain!"
     assert "一致预期对照" in dispatched2_labels
@@ -11535,7 +11538,10 @@ async def test_p0b_r8_1_resume_chain_receipt_adoption_and_fresh_dispatch_strictn
     )
     await d3.run()
     assert "模型构建与落盘" not in disp3
-    assert probes_m[-1]["run_matched"] is True and probes_m[-1]["receipt_run_id"] == "run-r8-m1"
+    cand_probes_m = [p for p in probes_m if p.get("ledger_matched") is None]
+    ledger_probes_m = [p for p in probes_m if p.get("ledger_matched") is not None]
+    assert cand_probes_m[-1]["run_matched"] is True and cand_probes_m[-1]["receipt_run_id"] == "run-r8-m1"
+    assert len(ledger_probes_m) >= 1 and ledger_probes_m[-1]["ledger_matched"] is True
     res3 = json.loads((ws / ".agents/threads/88888888/workflows/run-r8-m3/result.json").read_text(encoding="utf-8"))
     assert res3["ok"] is True and res3["candidate_path"] == cand_rel
     vd3 = mchk.verify_done(
@@ -12419,8 +12425,11 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
     await asyncio.gather(drv_model_a.run(), drv_nomodel_b.run())
 
     assert "读取运行ID" not in disp_model_a
-    assert len(probes_a) == 2 and all(p["run_matched"] is True for p in probes_a)
-    assert probes_a[0]["receipt_run_id"] == "run-r9-model-A"
+    cand_probes_a = [p for p in probes_a if p.get("ledger_matched") is None]
+    ledger_probes_a = [p for p in probes_a if p.get("ledger_matched") is not None]
+    assert len(cand_probes_a) == 2 and all(p["run_matched"] is True for p in cand_probes_a)
+    assert cand_probes_a[0]["receipt_run_id"] == "run-r9-model-A"
+    assert len(ledger_probes_a) >= 1 and ledger_probes_a[-1]["ledger_matched"] is True
     prog_model_doc = json.loads((ws / shared_prog_rel).read_text(encoding="utf-8"))
     prog_nomodel_doc = json.loads((ws / nomodel_prog_rel).read_text(encoding="utf-8"))
     assert prog_model_doc["run_id"] == "run-r9-model-A" and prog_model_doc["status"] == "completed"
@@ -12520,8 +12529,11 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
 
     assert "模型构建与落盘" not in disp_model_res
     assert "读取运行ID" not in disp_model_res
-    assert len(probes_b) == 2 and all(p["run_matched"] is True for p in probes_b)
-    assert probes_b[0]["receipt_run_id"] == "run-r9-model-A"
+    cand_probes_b = [p for p in probes_b if p.get("ledger_matched") is None]
+    ledger_probes_b = [p for p in probes_b if p.get("ledger_matched") is not None]
+    assert len(cand_probes_b) == 2 and all(p["run_matched"] is True for p in cand_probes_b)
+    assert cand_probes_b[0]["receipt_run_id"] == "run-r9-model-A"
+    assert len(ledger_probes_b) >= 1 and ledger_probes_b[-1]["ledger_matched"] is True
     vd_b = mchk.verify_done(
         workspace_dir=ws,
         ticker="PDD",
@@ -13374,7 +13386,10 @@ async def test_p0b_r9_4_snapshot_receipt_crash_between_writes_and_resume_chain_v
     )
     await d2.run()
     assert "模型构建与落盘" not in disp_r2
-    assert len(probes_r2) == 2 and all(p["run_matched"] is True for p in probes_r2)
+    cand_probes_r2 = [p for p in probes_r2 if p.get("ledger_matched") is None]
+    ledger_probes_r2 = [p for p in probes_r2 if p.get("ledger_matched") is not None]
+    assert len(cand_probes_r2) == 2 and all(p["run_matched"] is True for p in cand_probes_r2)
+    assert len(ledger_probes_r2) >= 1 and ledger_probes_r2[-1]["ledger_matched"] is True
     rcpt_committed = json.loads(pub_rcpt_p.read_text(encoding="utf-8"))
     assert rcpt_committed["run_id"] == "run-r9-snap1"
     assert rcpt_committed["candidate_sha256"] == mfp.file_sha256(cand_p)

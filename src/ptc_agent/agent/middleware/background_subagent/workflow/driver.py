@@ -421,14 +421,20 @@ class WorkflowDriver:
                     terminal = _Terminal(error=lock_busy_error)
                 else:
                     # DALTON-HOOK(modeling-lock): start lease heartbeat, bind
-                    # server run identity, and run the script inside a task that
+                    # server run identity and workspace root, and run the script inside a task that
                     # heartbeat lease-loss can cancel immediately.
                     self._start_modeling_lock_heartbeat()
+                    ws_root = getattr(self.spec.backend, "workspace_dir", None)
                     script_args = bind_script_run_context(
                         self.spec.script_args,
                         run_id=self.wf_task_id,
                         run_dir=self.base_rel,
                         resumed_from=self.spec.journal_source,
+                        workspace_root=(
+                            ws_root.strip()
+                            if isinstance(ws_root, str) and ws_root.strip()
+                            else None
+                        ),
                     )
                     script_task = asyncio.create_task(
                         run_workflow_script(
@@ -654,7 +660,7 @@ class WorkflowDriver:
         from src.dalton.workflows.modeling_probe import probe_model_candidate
 
         raw_spec = dict(spec or {})
-        if raw_spec.get("require_receipt", True):
+        if raw_spec.get("require_receipt", True) or raw_spec.get("ledger_path"):
             raw_spec["expected_run_id"] = self.wf_task_id
             raw_spec["bound_run_dir"] = self.base_rel
             raw_spec["bound_resumed_from"] = self.spec.journal_source
