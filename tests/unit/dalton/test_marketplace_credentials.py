@@ -67,7 +67,11 @@ async def test_marketplace_single_revision_snapshot_and_cache_key_isolation(
     token_v2 = "ghp_secret_marketplace_token_v2_0002"
 
     fake_redis = _InMemoryCacheClient()
-    monkeypatch.setattr(plugin_marketplace, "get_cache_client", lambda: fake_redis)
+    monkeypatch.setattr(
+        plugin_marketplace,
+        "get_cache_client",
+        create_autospec(plugin_marketplace.get_cache_client, return_value=fake_redis),
+    )
 
     captured_calls: list[tuple[str, str | None]] = []
 
@@ -89,7 +93,7 @@ async def test_marketplace_single_revision_snapshot_and_cache_key_isolation(
         create_autospec(orig_fetch_catalog, side_effect=_fake_fetch_catalog),
     )
 
-    # Revision 1 -> cached under plugin-marketplace:v4:r1:<url_v1>
+    # Revision 1 -> cached under plugin-marketplace:v4:r1:<url_fp> (no URL plaintext in key)
     dc_snapshot.set_active_snapshot(
         dc_snapshot.build_snapshot(
             1,
@@ -101,9 +105,11 @@ async def test_marketplace_single_revision_snapshot_and_cache_key_isolation(
     assert snap_v1.url == url_v1
     assert snap_v1.token == token_v1
 
+    fp_v1 = dc_snapshot.marketplace_url_fingerprint(url_v1)
     res1 = await plugin_marketplace.load_marketplace(marketplace=snap_v1)
     assert res1 is not None
-    assert f"{plugin_marketplace._CACHE_PREFIX}r1:{url_v1}" in fake_redis.data
+    assert f"{plugin_marketplace._CACHE_PREFIX}r1:{fp_v1}" in fake_redis.data
+    assert all(url_v1 not in k for k in fake_redis.data)
 
     # Revision 2 with same URL uses a distinct revision-scoped cache key
     dc_snapshot.set_active_snapshot(
@@ -115,7 +121,7 @@ async def test_marketplace_single_revision_snapshot_and_cache_key_isolation(
     snap_v2 = dc_snapshot.get_marketplace_credentials()
     res2 = await plugin_marketplace.load_marketplace(marketplace=snap_v2)
     assert res2 is not None
-    assert f"{plugin_marketplace._CACHE_PREFIX}r2:{url_v1}" in fake_redis.data
+    assert f"{plugin_marketplace._CACHE_PREFIX}r2:{fp_v1}" in fake_redis.data
     assert captured_calls == [(url_v1, token_v1), (url_v1, token_v2)]
 
     # Verify resolve_url_source captures one snapshot and forwards it to lists_source + fetch_plugin_source
@@ -185,6 +191,7 @@ async def test_marketplace_single_revision_snapshot_and_cache_key_isolation(
         with pytest.raises(PluginFatal):
             await plugin_marketplace.load_marketplace(marketplace=snap_fail)
     assert "catalog.example.org" in caplog.text
+    assert dc_snapshot.marketplace_url_fingerprint(secret_path_url) in caplog.text
     assert "private-org" not in caplog.text
     assert "secret-repo" not in caplog.text
     assert token_v2 not in caplog.text
@@ -280,7 +287,9 @@ async def test_marketplace_and_fetch_map_exceptions_to_fixed_safe_messages_witho
     assert "github.com" in caplog.text
     assert "PluginFatal" in caplog.text
 
-    cached_entry = fake_redis.data[f"{plugin_marketplace._CACHE_PREFIX}r42:{catalog_url}"]
+    catalog_fp = dc_snapshot.marketplace_url_fingerprint(catalog_url)
+    cached_entry = fake_redis.data[f"{plugin_marketplace._CACHE_PREFIX}r42:{catalog_fp}"]
+    assert all(catalog_url not in k for k in fake_redis.data)
     assert cached_entry == {
         "error": "the plugin catalog could not be reached",
         "error_code": "network_error",
@@ -345,7 +354,11 @@ async def test_apns_client_retire_drains_inflight_forwards_on_rotation_and_termi
         return apns_mod._client
 
     monkeypatch.setattr(apns_mod, "_client", old_client)
-    monkeypatch.setattr(apns_mod, "get_apns_client", _get_active_apns)
+    monkeypatch.setattr(
+        apns_mod,
+        "get_apns_client",
+        create_autospec(apns_mod.get_apns_client, side_effect=_get_active_apns),
+    )
 
     async def _do_send(client: apns_mod.ApnsClient) -> apns_mod.ApnsResult:
         return await client.send(
@@ -410,8 +423,16 @@ def test_marketplace_fetch_uses_passed_snapshot_over_module_globals(
         fake_client.get.side_effect = _get
         yield fake_client
 
-    monkeypatch.setattr(plugin_fetch, "pin_public_url", _pin)
-    monkeypatch.setattr(plugin_fetch, "pinned_stream_client", _client)
+    monkeypatch.setattr(
+        plugin_fetch,
+        "pin_public_url",
+        create_autospec(plugin_fetch.pin_public_url, side_effect=_pin),
+    )
+    monkeypatch.setattr(
+        plugin_fetch,
+        "pinned_stream_client",
+        create_autospec(plugin_fetch.pinned_stream_client, side_effect=_client),
+    )
     monkeypatch.setattr(plugin_fetch, "PLUGIN_MARKETPLACE_URL", "")
     monkeypatch.setattr(plugin_fetch, "PLUGIN_MARKETPLACE_TOKEN", "")
 
@@ -433,3 +454,151 @@ def test_marketplace_fetch_uses_passed_snapshot_over_module_globals(
     assert hops[0][1].get("Authorization") == "Bearer ghp_snap_only_token_0001"
     # Redirect hop to codeload must NOT carry the GitHub token
     assert "Authorization" not in hops[1][1]
+
+
+@pytest.mark.asyncio
+async def test_signed_archive_marketplace_url_hides_signature_in_cache_logs_and_catalog_response(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Signed archive URLs never leak signatures into Redis keys, logs, or catalog responses,
+    while server-side downloads for listed plugins still use the server-held signed archive URL."""
+    import io
+    import json
+    import zipfile
+
+    import httpx2
+
+    from src.server.app import marketplace as mp_api
+    from src.server.services.plugins.errors import PluginFatal
+
+    sig = "SIG_TOP_SECRET_987654321"
+    frag_secret = "FRAG_SECRET_123456"
+    signed_url = f"https://cdn.example.com/private/catalog.tar.gz?X-Amz-Signature={sig}#{frag_secret}"
+    url_fp = dc_snapshot.marketplace_url_fingerprint(signed_url)
+
+    # Build a valid zip catalog archive with a relative-path plugin
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "marketplace.json",
+            json.dumps(
+                {
+                    "name": "signed-catalog",
+                    "plugins": [{"name": "wind", "source": "./plugins/wind"}],
+                }
+            ),
+        )
+        zf.writestr("plugins/wind/plugin.json", json.dumps({"name": "wind", "version": "1.0.0"}))
+    archive_bytes = buf.getvalue()
+
+    fake_redis = _InMemoryCacheClient()
+    monkeypatch.setattr(
+        plugin_marketplace,
+        "get_cache_client",
+        create_autospec(plugin_marketplace.get_cache_client, return_value=fake_redis),
+    )
+
+    fetched_urls: list[str] = []
+
+    async def _ok_pin(url: str) -> str:
+        return url
+
+    @asynccontextmanager
+    async def _ok_stream_client(target: Any, *, max_bytes: int):
+        _ = (target, max_bytes)
+
+        async def _get(url: str, headers: dict[str, str] | None = None) -> httpx.Response:
+            _ = headers
+            fetched_urls.append(url)
+            return httpx.Response(200, content=archive_bytes)
+
+        fake_http = create_autospec(httpx.AsyncClient, instance=True)
+        fake_http.get.side_effect = _get
+        yield fake_http
+
+    orig_pin = plugin_fetch.pin_public_url
+    orig_stream = plugin_fetch.pinned_stream_client
+    monkeypatch.setattr(plugin_fetch, "pin_public_url", create_autospec(orig_pin, side_effect=_ok_pin))
+    monkeypatch.setattr(
+        plugin_fetch,
+        "pinned_stream_client",
+        create_autospec(orig_stream, side_effect=_ok_stream_client),
+    )
+
+    dc_snapshot.set_active_snapshot(
+        dc_snapshot.build_snapshot(7, {"PLUGIN_MARKETPLACE_URL": signed_url})
+    )
+    monkeypatch.setattr(
+        mp_api,
+        "list_plugins",
+        create_autospec(mp_api.list_plugins, return_value=[]),
+    )
+    monkeypatch.setattr(
+        mp_api,
+        "source_icon_urls",
+        create_autospec(mp_api.source_icon_urls, return_value={}),
+    )
+
+    # 1. Catalog API response: entry source_url strips query and original fragment (no signature!)
+    api_resp = await mp_api.get_marketplace(user_id="user-1")
+    assert api_resp.configured is True
+    assert len(api_resp.entries) == 1
+    entry_source_url = api_resp.entries[0].source_url
+    assert sig not in entry_source_url
+    assert frag_secret not in entry_source_url
+    assert "?" not in entry_source_url
+    assert entry_source_url == "https://cdn.example.com/private/catalog.tar.gz#subdir=plugins/wind"
+    dumped_resp = api_resp.model_dump_json()
+    assert sig not in dumped_resp
+    assert frag_secret not in dumped_resp
+
+    # 2. Redis cache keys contain only the URL fingerprint, never URL plaintext or signature
+    expected_key = f"{plugin_marketplace._CACHE_PREFIX}r7:{url_fp}"
+    assert expected_key in fake_redis.data
+    for k in fake_redis.data:
+        assert sig not in k
+        assert frag_secret not in k
+        assert "cdn.example.com" not in k
+        assert "catalog.tar.gz" not in k
+
+    # 3. Installing the catalog entry resolves the server-held signed archive URL on the server side
+    #    while keeping the stored source_ref sanitized (without signature).
+    fetched_urls.clear()
+    pkg = await plugin_source.resolve_url_source(entry_source_url, None)
+    assert pkg.raw == archive_bytes
+    assert pkg.subdir == "plugins/wind"
+    assert pkg.source_ref == entry_source_url
+    assert sig not in (pkg.source_ref or "")
+    assert fetched_urls == [f"https://cdn.example.com/private/catalog.tar.gz?X-Amz-Signature={sig}"]
+
+    # 4. Failure logs print ONLY hostname and URL fingerprint (never path, query signature, or fragment)
+    @asynccontextmanager
+    async def _fail_stream_client(target: Any, *, max_bytes: int):
+        _ = (target, max_bytes)
+        fake_http = create_autospec(httpx.AsyncClient, instance=True)
+        fake_http.get.side_effect = httpx2.ConnectError(f"failed {signed_url}")
+        yield fake_http
+
+    monkeypatch.setattr(
+        plugin_fetch,
+        "pinned_stream_client",
+        create_autospec(orig_stream, side_effect=_fail_stream_client),
+    )
+    fake_redis.data.clear()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(PluginFatal) as exc_info:
+            await plugin_marketplace.load_marketplace(
+                marketplace=dc_snapshot.MarketplaceCredentialSnapshot(
+                    revision=8, url=signed_url, token=""
+                )
+            )
+    assert sig not in str(exc_info.value)
+    assert sig not in caplog.text
+    assert frag_secret not in caplog.text
+    assert "catalog.tar.gz" not in caplog.text
+    assert "cdn.example.com" in caplog.text
+    assert url_fp in caplog.text
+    assert f"{plugin_marketplace._CACHE_PREFIX}r8:{url_fp}" in fake_redis.data
+    assert all(sig not in k for k in fake_redis.data)

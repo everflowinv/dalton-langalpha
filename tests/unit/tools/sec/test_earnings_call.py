@@ -200,7 +200,8 @@ async def test_a_published_transcript_is_kept_for_good_and_call_dates_are_read_e
     assert first == second == EarningsCall("Operator: welcome.", 2024, 4, date(2024, 8, 6))
     assert client.get_earnings_call_dates.await_count == 2
     client.get_earnings_call_transcript.assert_awaited_once()
-    assert cache.ttls == {"sec:fmp:transcript:ACME:2024:4:2024-08-06": -1}
+    # DALTON-HOOK(deployment-credentials): transcript Redis cache is bucketed by FMP client key fingerprint
+    assert cache.ttls == {"sec:fmp:transcript:default:ACME:2024:4:2024-08-06": -1}
 
 
 @pytest.mark.asyncio

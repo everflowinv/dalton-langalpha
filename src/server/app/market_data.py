@@ -635,11 +635,15 @@ async def get_analyst_data(
         import asyncio
         from src.utils.cache.redis_cache import get_cache_client
         from src.data_client import get_financial_data_provider
+        # DALTON-HOOK(deployment-credentials): bucket analyst Redis cache by FMP key fingerprint; skip cache when key cleared
+        from src.data_client.fmp.fmp_client import fmp_key_fingerprint, resolve_fmp_api_key
 
         cache = get_cache_client()
-        cache_key = f"analyst:{symbol_upper}"
+        active_fmp_key = resolve_fmp_api_key()
+        active_key_fp = fmp_key_fingerprint(active_fmp_key) if active_fmp_key else None
+        cache_key = f"analyst:v2:{active_key_fp}:{symbol_upper}" if active_key_fp else None
 
-        cached = await cache.get(cache_key)
+        cached = await cache.get(cache_key) if cache_key is not None else None
         if cached is not None:
             return AnalystDataResponse(**{**cached, "symbol": _requested(symbol)})
 
@@ -651,20 +655,30 @@ async def get_analyst_data(
         # Grades: FMP-only (per-analyst records); the note states why the list
         # is empty rather than letting [] read as "no grades exist".
         # DALTON-HOOK(market-data-fallback)
-        async def _fetch_grades() -> tuple[list, str | None]:
+        # DALTON-HOOK(deployment-credentials): capture actual fetching FMP client fingerprint and retirement state
+        async def _fetch_grades() -> tuple[list, str | None, str | None, bool]:
+            fetched_fp: str | None = None
+            retired = False
             try:
                 from src.data_client.fmp.fmp_client import FMPClient
                 fmp_client = FMPClient()
+                raw_fp = getattr(fmp_client, "_key_fp", None)
+                if isinstance(raw_fp, str) and raw_fp:
+                    fetched_fp = raw_fp
+                elif isinstance(getattr(fmp_client, "api_key", None), str) and fmp_client.api_key.strip():
+                    fetched_fp = fmp_key_fingerprint(fmp_client.api_key.strip())
                 try:
-                    return await fmp_client.get_stock_grades(symbol_upper, limit=grade_limit), None
+                    grades_data = await fmp_client.get_stock_grades(symbol_upper, limit=grade_limit)
+                    retired = getattr(fmp_client, "_retired", False) is True
+                    return grades_data, None, fetched_fp, retired
                 finally:
                     await fmp_client.close()
             except FmpQuotaExhausted as exc:
                 logger.warning("Grade records unavailable for %s: FMP quota exhausted", symbol_upper)
-                return [], f"逐条评级记录暂不可用：FMP 当日额度已用完（{exc}）；一致预期价格目标仍来自 yfinance/FMP。"
+                return [], f"逐条评级记录暂不可用：FMP 当日额度已用完（{exc}）；一致预期价格目标仍来自 yfinance/FMP。", fetched_fp, retired
             except Exception:
                 logger.warning("Failed to fetch grades for %s", symbol_upper, exc_info=True)
-                return [], "逐条评级记录暂不可用（FMP 评级接口失败）；yfinance 只有一致预期计数，没有逐条评级。"
+                return [], "逐条评级记录暂不可用（FMP 评级接口失败）；yfinance 只有一致预期计数，没有逐条评级。", fetched_fp, retired
 
         gather_raw = await asyncio.gather(
             provider.financial.get_analyst_price_targets(symbol_upper),
@@ -673,9 +687,9 @@ async def get_analyst_data(
         )
         price_targets_raw = gather_raw[0]
         if isinstance(gather_raw[1], tuple):
-            grades_raw, grades_note = gather_raw[1]
+            grades_raw, grades_note, grades_fp, grades_retired = gather_raw[1]
         else:
-            grades_raw, grades_note = [], None
+            grades_raw, grades_note, grades_fp, grades_retired = [], None, None, False
 
         price_targets = None
         if isinstance(price_targets_raw, list) and len(price_targets_raw) > 0:
@@ -709,7 +723,12 @@ async def get_analyst_data(
             grades=grades,
             gradesNote=grades_note,
         )
-        await cache.set(cache_key, response.model_dump(), ttl=900)
+        # DALTON-HOOK(deployment-credentials): write only to fetching client's bucket while that key remains active
+        write_fp = grades_fp or active_key_fp
+        current_fmp_key = resolve_fmp_api_key()
+        current_key_fp = fmp_key_fingerprint(current_fmp_key) if current_fmp_key else None
+        if write_fp is not None and current_key_fp == write_fp and not grades_retired:
+            await cache.set(f"analyst:v2:{write_fp}:{symbol_upper}", response.model_dump(), ttl=900)
         return response
 
     except HTTPException:

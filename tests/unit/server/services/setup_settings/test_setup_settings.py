@@ -929,7 +929,11 @@ class TestDaltonDeploymentSettingsHooks:
             mcp=MCPConfig(servers=[], tool_discovery_enabled=False),
             search_api="tavily",
         )
-        monkeypatch.setattr(apply, "_current_config", lambda: cfg)
+        monkeypatch.setattr(
+            apply,
+            "_current_config",
+            create_autospec(apply._current_config, return_value=cfg),
+        )
         monkeypatch.setattr(
             apply,
             "_rebuild_config",
@@ -965,3 +969,138 @@ class TestDaltonDeploymentSettingsHooks:
         assert eff.get("APNS_TEAM_ID") is None
         assert eff.get("APNS_PRIVATE_KEY") is None
         assert eff.get("APNS_BUNDLE_IDS") is None
+
+    @pytest.mark.asyncio
+    async def test_boot_retains_saved_sandbox_secret_namespaces_with_platform_secrets_enabled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Existing DB rows for DAYTONA/E2B_SECRET_NAMESPACE survive batch filtering at boot
+        when sandbox.platform_secrets is enabled, while remaining operator-only (not web-writable)."""
+        from contextlib import asynccontextmanager
+        from typing import Any
+        from unittest.mock import create_autospec
+
+        from ptc_agent.config.core import (
+            CoreConfig,
+            FilesystemConfig,
+            LoggingConfig,
+            MCPConfig,
+            PlatformSecretDefinition,
+            SecurityConfig,
+        )
+        from ptc_agent.core.sandbox.platform_secrets import resolve_platform_secrets
+        from src.dalton.deployment_credentials import catalog as dc_catalog
+        from src.dalton.deployment_credentials import store as dc_store
+
+        monkeypatch.setenv("DALTON_ENABLED", "true")
+        monkeypatch.setenv("DAYTONA_API_KEY", "dtn-env-key-0001")
+        monkeypatch.setenv("E2B_API_KEY", "e2b-env-key-0001")
+        monkeypatch.setenv("FMP_API_KEY", "fmp-env-key-0001")
+        monkeypatch.setattr(environment, "_at_start", None)
+        environment.take_snapshot()
+
+        saved_db = {
+            "DAYTONA_SECRET_NAMESPACE": "dalton-prod-daytona",
+            "E2B_SECRET_NAMESPACE": "dalton-prod-e2b",
+            "BRAND_NAME": "Batch2Brand",
+        }
+
+        class _FakeCursor:
+            def __init__(self) -> None:
+                self._result: Any = None
+
+            async def __aenter__(self) -> "_FakeCursor":
+                return self
+
+            async def __aexit__(self, *args: object) -> bool:
+                return False
+
+            async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+                if "dalton_deployment_settings_meta" in sql:
+                    self._result = (4,)
+                elif "SELECT name, updated_at FROM deployment_settings" in sql:
+                    self._result = [(k, None) for k in sorted(saved_db)]
+                elif "pgp_sym_decrypt" in sql:
+                    name = params[1]
+                    self._result = (saved_db[name],) if name in saved_db else None
+                else:
+                    self._result = None
+
+            async def fetchone(self) -> Any:
+                return self._result
+
+            async def fetchall(self) -> Any:
+                return self._result
+
+        class _FakeConn:
+            @asynccontextmanager
+            async def transaction(self):
+                yield
+
+            def cursor(self) -> _FakeCursor:
+                return _FakeCursor()
+
+        monkeypatch.setattr(
+            dc_store,
+            "encryption_configured",
+            create_autospec(dc_store.encryption_configured, return_value=True),
+        )
+        monkeypatch.setattr(
+            dc_store,
+            "get_encryption_key",
+            create_autospec(dc_store.get_encryption_key, return_value="test-enc-key"),
+        )
+
+        # Verify across BOTH DEFAULT_MAX_BATCH=1 and DEFAULT_MAX_BATCH=2
+        for batch_level in (1, 2):
+            monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", batch_level)
+            key_specs.cache_clear()
+            for ns_key in ("DAYTONA_SECRET_NAMESPACE", "E2B_SECRET_NAMESPACE"):
+                monkeypatch.delenv(ns_key, raising=False)
+                assert ns_key not in dc_catalog.writable_field_names()
+                assert dc_catalog.get_field_spec(ns_key) is None
+
+            rev, snap_rows, _ts = await dc_store.read_settings_snapshot_detailed(conn=_FakeConn())
+            assert rev == 4
+            assert snap_rows["DAYTONA_SECRET_NAMESPACE"] == "dalton-prod-daytona"
+            assert snap_rows["E2B_SECRET_NAMESPACE"] == "dalton-prod-e2b"
+            if batch_level == 1:
+                assert "BRAND_NAME" not in snap_rows
+
+            environment.export(snap_rows)
+            assert os.environ["DAYTONA_SECRET_NAMESPACE"] == "dalton-prod-daytona"
+            assert os.environ["E2B_SECRET_NAMESPACE"] == "dalton-prod-e2b"
+
+            sandbox_cfg = create_sandbox_config(
+                {
+                    "sandbox": {
+                        "provider": "daytona",
+                        "offered_providers": ["daytona", "e2b"],
+                        "platform_secrets": [
+                            {
+                                "source_env_var": "FMP_API_KEY",
+                                "sandbox_env_var": "FMP_API_KEY",
+                                "name_suffix": "fmp_key",
+                                "description": "FMP market data key",
+                                "hosts": ["financialmodelingprep.com"],
+                            }
+                        ],
+                    }
+                },
+                autodetect=False,
+            )
+            assert sandbox_cfg.daytona.secret_namespace == "dalton-prod-daytona"
+            assert sandbox_cfg.e2b.secret_namespace == "dalton-prod-e2b"
+            core_cfg = CoreConfig(
+                sandbox=sandbox_cfg,
+                security=SecurityConfig(),
+                mcp=MCPConfig(),
+                logging=LoggingConfig(),
+                filesystem=FilesystemConfig(),
+            )
+            # Ensure platform_secrets resolution succeeds for both Daytona and E2B
+            assert isinstance(sandbox_cfg.platform_secrets[0], PlatformSecretDefinition)
+            daytona_secrets = resolve_platform_secrets(core_cfg, kind="daytona")
+            e2b_secrets = resolve_platform_secrets(core_cfg, kind="e2b")
+            assert len(daytona_secrets) == 1 and daytona_secrets[0].name.startswith("dalton-prod-daytona-")
+            assert len(e2b_secrets) == 1 and e2b_secrets[0].name.startswith("dalton-prod-e2b-")

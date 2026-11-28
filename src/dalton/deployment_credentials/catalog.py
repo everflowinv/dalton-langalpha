@@ -111,6 +111,13 @@ FIRECRAWL_WEB_POOL_KEYS: tuple[str, ...] = tuple(
 SANDBOX_PROVIDER_KEY = "SANDBOX_PROVIDER"
 DAYTONA_API_KEY = "DAYTONA_API_KEY"
 E2B_API_KEY = "E2B_API_KEY"
+# Operator-only internal sandbox platform-secret namespace rows (never exposed in web UI).
+DAYTONA_SECRET_NAMESPACE_KEY = "DAYTONA_SECRET_NAMESPACE"
+E2B_SECRET_NAMESPACE_KEY = "E2B_SECRET_NAMESPACE"
+SANDBOX_SECRET_NAMESPACE_KEYS: tuple[str, ...] = (
+    DAYTONA_SECRET_NAMESPACE_KEY,
+    E2B_SECRET_NAMESPACE_KEY,
+)
 
 BRAND_NAME_KEY = "BRAND_NAME"
 DALTON_TIMEZONE_KEY = "DALTON_TIMEZONE"
@@ -871,9 +878,13 @@ def allowed_db_setting_names(
     Used to filter persisted ``deployment_settings`` rows during snapshot load and
     ``environment.effective_values()`` so higher-batch rows stay silent when
     ``DEFAULT_MAX_BATCH`` is held at an earlier batch or rolled back (§2.1, §5.2.4).
+    Always retains operator-only sandbox platform-secret namespace keys
+    (``DAYTONA_SECRET_NAMESPACE``, ``E2B_SECRET_NAMESPACE``) without exposing them
+    in the web UI or ``writable_field_names()``.
     """
     eff_batch = DEFAULT_MAX_BATCH if max_batch is None else max_batch
     names = {spec.name for spec in get_field_specs(max_batch=eff_batch)}
+    names.update(SANDBOX_SECRET_NAMESPACE_KEYS)
     if eff_batch >= 2:
         names.update(FIRECRAWL_WEB_POOL_KEYS)
     return frozenset(names)

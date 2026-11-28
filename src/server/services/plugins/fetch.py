@@ -386,6 +386,53 @@ def _catalog_tree(
     return source
 
 
+def strip_url_query_and_fragment(url: str) -> str:
+    """Return ``url`` with userinfo, query string, and fragment stripped."""
+    # DALTON-HOOK(deployment-credentials): strip query, fragment, and userinfo from public source URLs
+    parts = urlsplit(url.strip())
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port is not None else host
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def _signed_catalog_archive_url(
+    url: str,
+    *,
+    marketplace: object | None = None,
+) -> str | None:
+    """Return the server-held signed archive URL when ``url`` is its sanitized form."""
+    # DALTON-HOOK(deployment-credentials): keep legacy signed archive URL server-side for listed installs
+    mp_cfg = _active_marketplace_snapshot(marketplace)
+    mp_raw = mp_cfg.url.strip()
+    if not mp_raw:
+        return None
+    mp_source = parse_forge_url(mp_raw)
+    if not isinstance(mp_source, ArchiveRef):
+        return None
+    mp_parts = urlsplit(mp_raw)
+    if not (mp_parts.query or mp_parts.username is not None or mp_parts.password is not None):
+        return None
+    req_source = parse_forge_url(url)
+    if not isinstance(req_source, ArchiveRef):
+        return None
+    if urlsplit(url.strip()).query:
+        return None
+    if strip_url_query_and_fragment(url).lower() != strip_url_query_and_fragment(mp_raw).lower():
+        return None
+    return mp_source.url
+
+
+def in_signed_catalog_archive(url: str, *, marketplace: object | None = None) -> bool:
+    # DALTON-HOOK(deployment-credentials): check whether url addresses the configured legacy signed archive
+    return _signed_catalog_archive_url(url, marketplace=marketplace) is not None
+
+
 def in_catalog_tree(url: str, *, marketplace: object | None = None) -> bool:
     return _catalog_tree(url, marketplace=marketplace) is not None
 
@@ -408,10 +455,14 @@ def _first_hop(
     once. The tarball is the whole repository, so a folder the catalog does
     not list (a draft, a package held back) is never fetched with it.
     """
-    # DALTON-HOOK(deployment-credentials): bind first-hop token to the same MarketplaceCredentialSnapshot
+    # DALTON-HOOK(deployment-credentials): bind first-hop token or legacy signed archive URL to the same MarketplaceCredentialSnapshot
     mp_cfg = _active_marketplace_snapshot(marketplace)
     tree = _catalog_tree(url, marketplace=mp_cfg) if listed else None
     if tree is None:
+        if listed:
+            signed_archive = _signed_catalog_archive_url(url, marketplace=mp_cfg)
+            if signed_archive is not None:
+                return signed_archive, None
         return archive, None
     repo, ref = tree
     return (
@@ -439,15 +490,20 @@ async def fetch_plugin_source(
     SSRF refusal, redirect chain, oversize, timeout, HTTP error.
     """
     # DALTON-HOOK(deployment-credentials): map fetch exceptions to fixed safe error codes without raw exception text
-    from src.dalton.deployment_credentials.snapshot import marketplace_url_host
+    from src.dalton.deployment_credentials.snapshot import (
+        marketplace_url_fingerprint,
+        marketplace_url_host,
+    )
 
     host_label = marketplace_url_host(url)
+    url_fp = marketplace_url_fingerprint(url)
     try:
         normalized, subdir = normalize_forge_url(url)
     except ValueError as e:
         logger.warning(
-            "[plugins.fetch] invalid source URL host=%s exc_type=%s",
+            "[plugins.fetch] invalid source URL host=%s url_fp=%s exc_type=%s",
             host_label,
+            url_fp,
             type(e).__name__,
         )
         raise PluginFatal(
@@ -475,8 +531,9 @@ async def fetch_plugin_source(
                         location = response.headers.get("location")
                         if not location:
                             logger.warning(
-                                "[plugins.fetch] redirect missing location host=%s status_code=%s",
+                                "[plugins.fetch] redirect missing location host=%s url_fp=%s status_code=%s",
                                 host_label,
+                                url_fp,
                                 response.status_code,
                             )
                             raise PluginFatal(
@@ -494,8 +551,9 @@ async def fetch_plugin_source(
                             # their package conflicts when the source is simply
                             # broken.
                             logger.warning(
-                                "[plugins.fetch] invalid redirect location host=%s exc_type=%s status_code=%s",
+                                "[plugins.fetch] invalid redirect location host=%s url_fp=%s exc_type=%s status_code=%s",
                                 host_label,
+                                url_fp,
                                 type(e).__name__,
                                 response.status_code,
                             )
@@ -507,8 +565,9 @@ async def fetch_plugin_source(
                         continue
                     if response.status_code != 200:
                         logger.warning(
-                            "[plugins.fetch] upstream HTTP error host=%s status_code=%s",
+                            "[plugins.fetch] upstream HTTP error host=%s url_fp=%s status_code=%s",
                             host_label,
+                            url_fp,
                             response.status_code,
                         )
                         raise PluginFatal(
@@ -517,15 +576,16 @@ async def fetch_plugin_source(
                             status_code=response.status_code,
                         )
                     return response.content, subdir
-            logger.warning("[plugins.fetch] too many redirects host=%s", host_label)
+            logger.warning("[plugins.fetch] too many redirects host=%s url_fp=%s", host_label, url_fp)
             raise PluginFatal(
                 f"source redirected more than {_MAX_REDIRECTS} times",
                 code="too_many_redirects",
             )
     except TimeoutError as e:
         logger.warning(
-            "[plugins.fetch] fetch timeout host=%s exc_type=%s",
+            "[plugins.fetch] fetch timeout host=%s url_fp=%s exc_type=%s",
             host_label,
+            url_fp,
             type(e).__name__,
         )
         raise PluginFatal(
@@ -535,8 +595,9 @@ async def fetch_plugin_source(
         ) from None
     except (EgressBlockedError, OAuthHopBlocked) as e:
         logger.warning(
-            "[plugins.fetch] egress blocked host=%s exc_type=%s",
+            "[plugins.fetch] egress blocked host=%s url_fp=%s exc_type=%s",
             host_label,
+            url_fp,
             type(e).__name__,
         )
         raise PluginFatal(
@@ -549,8 +610,9 @@ async def fetch_plugin_source(
         if not isinstance(status_code, int):
             status_code = None
         logger.warning(
-            "[plugins.fetch] transport error host=%s exc_type=%s status_code=%s",
+            "[plugins.fetch] transport error host=%s url_fp=%s exc_type=%s status_code=%s",
             host_label,
+            url_fp,
             type(e).__name__,
             status_code,
         )

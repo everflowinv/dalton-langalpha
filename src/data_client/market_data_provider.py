@@ -395,13 +395,25 @@ class MarketDataProvider:
             # DALTON-HOOK(deployment-credentials): bind one FMPClient fingerprint across preflight and request
             bound_fmp_token = None
             if entry.name == "fmp":
-                from .fmp import get_fmp_client
                 from .fmp.data_source import FMPDataSource, _bound_fmp_client
-                from .fmp.fmp_client import FmpQuotaExhausted, quota_marker_reset
+                from .fmp.fmp_client import (
+                    FmpQuotaExhausted,
+                    acquire_active_fmp_client_with_quota,
+                    quota_marker_reset,
+                )
 
                 if isinstance(entry.source, FMPDataSource):
                     try:
-                        fmp_client = await get_fmp_client()
+                        fmp_client = await acquire_active_fmp_client_with_quota()
+                    except FmpQuotaExhausted as exc:
+                        logger.warning(
+                            "market_data.fmp.quota_exhausted | symbol=%s reset_at=%s",
+                            symbol,
+                            exc.reset_at.isoformat(),
+                        )
+                        failures.append((entry.name, exc))
+                        first_miss = first_miss or exc
+                        continue
                     except Exception as exc:
                         logger.warning(
                             "market_data.fallback | source=%s symbol=%s error=%s",
@@ -409,31 +421,6 @@ class MarketDataProvider:
                             symbol,
                             exc,
                         )
-                        failures.append((entry.name, exc))
-                        first_miss = first_miss or exc
-                        continue
-                    reset_at = await quota_marker_reset(fmp_client._key_fp)
-                    if fmp_client._retired:
-                        try:
-                            fmp_client = await get_fmp_client()
-                        except Exception as exc:
-                            logger.warning(
-                                "market_data.fallback | source=%s symbol=%s error=%s",
-                                entry.name,
-                                symbol,
-                                exc,
-                            )
-                            failures.append((entry.name, exc))
-                            first_miss = first_miss or exc
-                            continue
-                        reset_at = await quota_marker_reset(fmp_client._key_fp)
-                    if reset_at is not None:
-                        logger.warning(
-                            "market_data.fmp.quota_exhausted | symbol=%s reset_at=%s",
-                            symbol,
-                            reset_at.isoformat(),
-                        )
-                        exc = FmpQuotaExhausted(reset_at)
                         failures.append((entry.name, exc))
                         first_miss = first_miss or exc
                         continue

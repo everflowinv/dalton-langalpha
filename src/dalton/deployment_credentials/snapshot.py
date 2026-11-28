@@ -11,6 +11,7 @@ consistency are guaranteed in one place.
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import logging
 import os
 from collections.abc import Mapping
@@ -322,6 +323,12 @@ def locked_env_key_for_group(
     spec = get_credential_group_spec(group_name)
     if spec is None:
         return None
+    if group_name == "sec_identity":
+        for key in spec.lock_keys:
+            cleaned, header_err = validate_sec_user_agent_header(env_map.get(key))
+            if cleaned is not None or header_err is not None:
+                return key
+        return None
     for key in spec.lock_keys:
         if _non_empty_trimmed(env_map, key):
             return key
@@ -590,7 +597,12 @@ def _evaluate_non_vault_source(
 ) -> CredentialGroupResult | None:
     """Resolve ``env`` or ``saved`` source for a group; return ``None`` when neither owns it."""
     eff_lock_keys = lock_keys or keys
-    if any(_non_empty_trimmed(at_start, key) for key in eff_lock_keys):
+    env_locked = (
+        locked_env_key_for_group(group_name, at_start) is not None
+        if group_name == "sec_identity"
+        else any(_non_empty_trimmed(at_start, key) for key in eff_lock_keys)
+    )
+    if env_locked:
         if group_name == "sec_identity":
             ready, values = _evaluate_sec_identity_from_env(at_start)
         elif group_name == "apns":
@@ -883,6 +895,13 @@ def marketplace_url_host(url: str) -> str:
     except ValueError:
         return "unknown"
     return host or "unknown"
+
+
+def marketplace_url_fingerprint(url: str) -> str:
+    """Return a 16-hex-character SHA-256 fingerprint of ``url`` for safe cache keys and logs."""
+    if not isinstance(url, str):
+        return "0" * 16
+    return hashlib.sha256(url.strip().encode("utf-8")).hexdigest()[:16]
 
 
 def resolve_fmp_api_key() -> str:

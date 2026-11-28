@@ -2287,8 +2287,14 @@ class TestBatch2DeploymentCredentials:
         @asynccontextmanager
         async def _fake_pinned_client(target: str, **kwargs: Any):
             _ = (target, kwargs)
+
+            @asynccontextmanager
+            async def _fake_stream(method: str, url: str, headers: dict[str, str] | None = None):
+                _ = (method, url, headers)
+                yield httpx.Response(200, content=b'{"plugins": []}')
+
             fake_http = create_autospec(httpx.AsyncClient, instance=True)
-            fake_http.get.return_value = httpx.Response(200, content=b'{"plugins": []}')
+            fake_http.stream.side_effect = _fake_stream
             yield fake_http
 
         monkeypatch.setattr(
@@ -2569,8 +2575,14 @@ class TestBatch2DeploymentCredentials:
         @asynccontextmanager
         async def _fake_pinned_client(target: str, **kwargs: Any):
             _ = (target, kwargs)
+
+            @asynccontextmanager
+            async def _fake_stream(method: str, url: str, headers: dict[str, str] | None = None):
+                _ = (method, url, headers)
+                yield httpx.Response(200, content=b'{"plugins": []}')
+
             fake_http = create_autospec(httpx.AsyncClient, instance=True)
-            fake_http.get.return_value = httpx.Response(200, content=b'{"plugins": []}')
+            fake_http.stream.side_effect = _fake_stream
             yield fake_http
 
         monkeypatch.setattr(
@@ -2597,3 +2609,213 @@ class TestBatch2DeploymentCredentials:
         )
         assert r_confirmed.status_code == 200
         assert r_confirmed.json()["ok"] is True
+
+    def test_sec_user_agent_put_rejects_leading_trailing_control_nbsp_and_control_only(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """PUT passes raw SEC_USER_AGENT into the shared validator before stripping plain spaces."""
+        client, _store = self._setup_batch2_env(monkeypatch, max_batch=2, rows={}, revision=1)
+
+        def _err_map(resp: Any) -> dict[str, str]:
+            body = resp.json()
+            errors = body.get("errors") or body.get("detail", {}).get("errors") or []
+            return {e["setting_name"]: e["reason"] for e in errors}
+
+        for bad_ctrl in (
+            "Acme contact@example.com\n",
+            "\rAcme contact@example.com",
+            "\tAcme contact@example.com",
+            "\r\n",
+            "\t",
+        ):
+            r = client.put(
+                ENDPOINT,
+                json={"expected_revision": 1, "values": {"SEC_USER_AGENT": bad_ctrl}},
+            )
+            assert r.status_code == 422, repr(bad_ctrl)
+            assert _err_map(r)["SEC_USER_AGENT"] == "non_printable", repr(bad_ctrl)
+
+        for bad_nbsp in (
+            "\u00a0Acme contact@example.com",
+            "Acme contact@example.com\u00a0",
+            "\u00a0",
+        ):
+            r = client.put(
+                ENDPOINT,
+                json={"expected_revision": 1, "values": {"SEC_USER_AGENT": bad_nbsp}},
+            )
+            assert r.status_code == 422, repr(bad_nbsp)
+            assert _err_map(r)["SEC_USER_AGENT"] == "non_ascii_header", repr(bad_nbsp)
+
+        # Plain ASCII leading/trailing spaces are normalized and saved cleanly
+        r_ok = client.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 1,
+                "values": {"SEC_USER_AGENT": "  AcmeResearch contact@example.com  "},
+            },
+        )
+        assert r_ok.status_code == 200
+
+    def test_marketplace_dns_hostname_and_github_only_token_rules_shared_across_put_and_probe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Invalid DNS hostnames and non-GitHub-repo URL+token combos are rejected identically by PUT (merged config) and probe."""
+        client, _store = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            rows={"PLUGIN_MARKETPLACE_URL": "https://gitlab.com/acme/plugins"},
+            revision=3,
+        )
+
+        def _err_map(resp: Any) -> dict[str, str]:
+            body = resp.json()
+            errors = body.get("errors") or body.get("detail", {}).get("errors") or []
+            return {e["setting_name"]: e["reason"] for e in errors}
+
+        # 1. Invalid DNS hostnames rejected by both PUT and probe
+        for bad_host_url in (
+            "https://bad..host/catalog.tar.gz",
+            "https://-bad.example.com/catalog.tar.gz",
+            "https://bad-.example.com/catalog.tar.gz",
+            "https://bad_host.example.com/catalog.tar.gz",
+            "https://localhost/catalog.tar.gz",
+            "https://127.0.0.1/catalog.tar.gz",
+        ):
+            r_put = client.put(
+                ENDPOINT,
+                json={"expected_revision": 3, "values": {"PLUGIN_MARKETPLACE_URL": bad_host_url}},
+            )
+            assert r_put.status_code == 422, bad_host_url
+            assert _err_map(r_put)["PLUGIN_MARKETPLACE_URL"] == "invalid_marketplace_url", bad_host_url
+
+            r_probe = client.post(
+                f"{ENDPOINT}/test",
+                json={
+                    "target": "plugin_marketplace",
+                    "values": {"PLUGIN_MARKETPLACE_URL": bad_host_url},
+                },
+            )
+            assert r_probe.status_code == 200, bad_host_url
+            assert r_probe.json()["verdict"] == "format_invalid", bad_host_url
+            assert r_probe.json()["detail_code"] == "invalid_marketplace_url", bad_host_url
+
+        # 2. Merged PUT adding a token onto an existing GitLab URL is rejected with token_requires_github_repo
+        r_merged = client.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 3,
+                "values": {"PLUGIN_MARKETPLACE_TOKEN": "ghp_bound_to_gitlab_0001"},
+            },
+        )
+        assert r_merged.status_code == 422
+        assert _err_map(r_merged)["PLUGIN_MARKETPLACE_TOKEN"] == "token_requires_github_repo"
+
+        # 3. Direct PUT and probe binding a token to GitLab repo or direct archive URL are both rejected
+        for non_gh_url in (
+            "https://gitlab.com/acme/plugins",
+            "https://cdn.example.com/catalog.tar.gz",
+        ):
+            r_put = client.put(
+                ENDPOINT,
+                json={
+                    "expected_revision": 3,
+                    "values": {
+                        "PLUGIN_MARKETPLACE_URL": non_gh_url,
+                        "PLUGIN_MARKETPLACE_TOKEN": "ghp_non_github_token_0001",
+                    },
+                },
+            )
+            assert r_put.status_code == 422, non_gh_url
+            assert _err_map(r_put)["PLUGIN_MARKETPLACE_TOKEN"] == "token_requires_github_repo"
+
+            r_probe = client.post(
+                f"{ENDPOINT}/test",
+                json={
+                    "target": "plugin_marketplace",
+                    "values": {
+                        "PLUGIN_MARKETPLACE_URL": non_gh_url,
+                        "PLUGIN_MARKETPLACE_TOKEN": "ghp_non_github_token_0001",
+                    },
+                },
+            )
+            assert r_probe.status_code == 200, non_gh_url
+            assert r_probe.json()["verdict"] == "format_invalid"
+            assert r_probe.json()["detail_code"] == "token_requires_github_repo"
+
+    def test_public_marketplace_probe_streams_first_hop_status_for_archive_larger_than_1mib(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A public archive larger than 1 MiB returning first-hop HTTP 200 succeeds without reading the body."""
+        import asyncio
+
+        import httpx2
+
+        from src.server.services.mcp_oauth.http import _CappedByteStream
+        from src.server.utils.egress_guard import PinnedTarget
+
+        body_read_chunks = 0
+        stream_closed = False
+
+        class _LargeArchiveStream(httpx2.AsyncByteStream):
+            async def __aiter__(self):
+                nonlocal body_read_chunks
+                for _ in range(32):  # 32 * 64 KiB = 2 MiB (> 1 MiB probe cap)
+                    body_read_chunks += 1
+                    yield b"x" * (64 * 1024)
+
+            async def aclose(self) -> None:
+                nonlocal stream_closed
+                stream_closed = True
+
+        def _handler(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(
+                200,
+                stream=_CappedByteStream(
+                    _LargeArchiveStream(),
+                    dc_probes._MARKETPLACE_PROBE_MAX_BYTES,
+                    "cdn.example.com",
+                ),
+                request=request,
+            )
+
+        pinned_target = PinnedTarget(
+            url="https://93.184.216.34/large-catalog.tar.gz",
+            host="cdn.example.com",
+            ip="93.184.216.34",
+            authority="cdn.example.com",
+        )
+
+        async def _fake_pin(url: str) -> PinnedTarget:
+            _ = url
+            return pinned_target
+
+        def _make_streaming_client(
+            target: PinnedTarget, *, max_bytes: int, headers: dict[str, str] | None = None
+        ) -> httpx2.AsyncClient:
+            _ = (target, max_bytes, headers)
+            return httpx2.AsyncClient(
+                transport=httpx2.MockTransport(_handler),
+                follow_redirects=False,
+                trust_env=False,
+            )
+
+        monkeypatch.setattr(
+            dc_probes,
+            "pin_public_url",
+            create_autospec(_ORIG_PIN_PUBLIC_URL, side_effect=_fake_pin),
+        )
+        monkeypatch.setattr(
+            dc_probes,
+            "pinned_stream_client",
+            create_autospec(_ORIG_PINNED_STREAM_CLIENT, side_effect=_make_streaming_client),
+        )
+
+        res = asyncio.run(
+            dc_probes.probe_plugin_marketplace("https://cdn.example.com/large-catalog.tar.gz")
+        )
+        assert res.ok is True
+        assert res.verdict == "valid"
+        assert res.detail_code == "marketplace_verified"
+        assert body_read_chunks == 0
+        assert stream_closed is True

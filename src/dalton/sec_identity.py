@@ -28,25 +28,30 @@ _warned_placeholder = False
 def validate_sec_user_agent_header(raw: str | None) -> tuple[str | None, str | None]:
     """Validate HTTP ``User-Agent`` header safety shared by save and runtime.
 
+    Checks the raw input BEFORE trimming plain ASCII spaces (``' '``) so
+    leading/trailing CR, LF, TAB, other control characters, or non-ASCII
+    whitespace (e.g. NBSP ``\\u00a0``) are rejected rather than silently stripped,
+    and control-character-only strings are never treated as blank.
+
     Returns ``(cleaned_or_none, error_reason_or_none)``:
-    - Missing or blank -> ``(None, None)``
-    - Exceeds 4096 chars -> ``(None, "value_too_long")``
+    - Missing or plain-space blank -> ``(None, None)``
     - Any ASCII control character (``< 0x20`` or ``0x7F``, including CR/LF/NUL/TAB)
       -> ``(None, "non_printable")``
     - Any non-ASCII character (``> 0x7E``, which fails HTTP header latin-1/ASCII encoding)
       -> ``(None, "non_ascii_header")``
+    - Exceeds 4096 chars -> ``(None, "value_too_long")``
     """
     if not isinstance(raw, str):
         return None, None
-    stripped = raw.strip()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return None, "non_printable"
+    if any(ord(ch) > 0x7E for ch in raw):
+        return None, "non_ascii_header"
+    stripped = raw.strip(" ")
     if not stripped:
         return None, None
     if len(stripped) > _MAX_SEC_USER_AGENT_LENGTH:
         return None, "value_too_long"
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
-        return None, "non_printable"
-    if any(ord(ch) > 0x7E for ch in stripped):
-        return None, "non_ascii_header"
     return stripped, None
 
 

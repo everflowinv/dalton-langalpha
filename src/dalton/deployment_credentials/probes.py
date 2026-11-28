@@ -49,6 +49,7 @@ from src.dalton.deployment_credentials.store import (
     DeploymentSettingValidationError,
     read_settings_snapshot,
     validate_marketplace_url,
+    validate_marketplace_url_and_token,
 )
 from src.dalton.integrations.constants import (
     GOOGLE_OAUTH_CALLBACK_PATH,
@@ -829,14 +830,14 @@ async def probe_plugin_marketplace(
 
     Logs only the parsed hostname (never full URL, query, fragment, or token).
     """
-    validated_url, url_err = validate_marketplace_url(url)
-    if url_err is not None or validated_url is None:
+    validated_url, _err_setting, combo_err = validate_marketplace_url_and_token(url, token)
+    if combo_err is not None or validated_url is None:
         return ProbeResult(
             ok=False,
             network_reachable=False,
             credentials_valid=None,
             verdict="format_invalid",
-            detail_code=url_err or "invalid_marketplace_url",
+            detail_code=combo_err or "invalid_marketplace_url",
         )
 
     host_label = marketplace_url_host(validated_url)
@@ -854,14 +855,7 @@ async def probe_plugin_marketplace(
     cleaned_token = (token or "").strip()
     if cleaned_token:
         repo_info = forge_repository(validated_url)
-        if repo_info is None or not repo_info[0].lower().startswith("https://github.com/"):
-            return ProbeResult(
-                ok=False,
-                network_reachable=False,
-                credentials_valid=None,
-                verdict="format_invalid",
-                detail_code="token_requires_github_repo",
-            )
+        assert repo_info is not None
         repo_url, ref = repo_info
         target_url = (
             f"https://api.github.com/repos{urlsplit(repo_url).path}"
@@ -895,13 +889,15 @@ async def probe_plugin_marketplace(
     try:
         async with asyncio.timeout(PROBE_TIMEOUT_SECONDS):
             if http_client is not None:
-                response = await http_client.get(target_url, headers=headers)
+                async with http_client.stream("GET", target_url, headers=headers) as response:
+                    status = response.status_code
             else:
                 async with pinned_stream_client(
                     pinned,
                     max_bytes=_MARKETPLACE_PROBE_MAX_BYTES,
                 ) as owned_client:
-                    response = await owned_client.get(target_url, headers=headers)
+                    async with owned_client.stream("GET", target_url, headers=headers) as response:
+                        status = response.status_code
     except (TimeoutError, httpx.TimeoutException, httpx2.TimeoutException) as exc:
         logger.info(
             "Deployment credential probe failed target=plugin_marketplace host=%s error=%s",
@@ -929,7 +925,6 @@ async def probe_plugin_marketplace(
             detail_code="network_error",
         )
 
-    status = response.status_code
     if status in (200, 301, 302) or (200 <= status < 300):
         result = ProbeResult(
             ok=True,

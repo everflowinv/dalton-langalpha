@@ -153,9 +153,22 @@ def _secret_fingerprint(enc_key: str, plaintext: str) -> str:
     ).hexdigest()[:12]
 
 
+def _is_valid_dns_hostname(hostname: str) -> bool:
+    """Validate an ASCII DNS hostname per RFC 1035 / RFC 1123 label rules."""
+    if not hostname:
+        return False
+    candidate = hostname.lower()
+    if len(candidate) > 253 or not _DOMAIN_RE.fullmatch(candidate):
+        return False
+    if candidate.rsplit(".", 1)[-1].isdigit():
+        return False
+    return True
+
+
 def validate_marketplace_url(raw_url: str) -> tuple[str | None, str | None]:
-    """Validate that a marketplace URL is pure HTTPS without userinfo, query, or fragment
-    and matches a forge repository or direct archive URL supported by the plugin fetcher (§2.3).
+    """Validate that a marketplace URL is pure HTTPS without userinfo, query, or fragment,
+    uses a valid DNS hostname, and matches a forge repository or direct archive URL
+    supported by the plugin fetcher (§2.3).
 
     Returns ``(normalized_url, error_reason)``.
     """
@@ -174,7 +187,7 @@ def validate_marketplace_url(raw_url: str) -> tuple[str | None, str | None]:
         return None, "invalid_marketplace_url"
     if parts.username is not None or parts.password is not None:
         return None, "url_contains_userinfo"
-    if parts.scheme.lower() != "https" or not parts.hostname:
+    if parts.scheme.lower() != "https" or not parts.hostname or not _is_valid_dns_hostname(parts.hostname):
         return None, "invalid_marketplace_url"
     try:
         port = parts.port
@@ -189,6 +202,41 @@ def validate_marketplace_url(raw_url: str) -> tuple[str | None, str | None]:
     except ValueError:
         return None, "invalid_marketplace_url"
     return stripped, None
+
+
+def validate_marketplace_url_and_token(
+    raw_url: str | None,
+    raw_token: str | None,
+) -> tuple[str | None, str | None, str | None]:
+    """Validate the combined plugin marketplace URL + optional token rules shared by PUT and probe.
+
+    Returns ``(validated_url, setting_name_on_error, error_reason)``:
+    - Token present without URL -> ``(None, PLUGIN_MARKETPLACE_URL_KEY, "incomplete_credential_group")``
+    - URL invalid -> ``(None, PLUGIN_MARKETPLACE_URL_KEY, url_err)``
+    - Token present with non-GitHub-repo URL (e.g. GitLab repo or direct archive)
+      -> ``(None, PLUGIN_MARKETPLACE_TOKEN_KEY, "token_requires_github_repo")``
+    - Valid -> ``(validated_url, None, None)``
+    """
+    from src.server.services.plugins.fetch import forge_repository
+
+    has_token = bool(isinstance(raw_token, str) and raw_token.strip())
+    has_url = bool(isinstance(raw_url, str) and raw_url.strip())
+
+    if has_token and not has_url:
+        return None, PLUGIN_MARKETPLACE_URL_KEY, "incomplete_credential_group"
+    if not has_url:
+        return None, None, None
+
+    validated_url, url_err = validate_marketplace_url(raw_url or "")
+    if url_err is not None or validated_url is None:
+        return None, PLUGIN_MARKETPLACE_URL_KEY, url_err or "invalid_marketplace_url"
+
+    if has_token:
+        repo_info = forge_repository(validated_url)
+        if repo_info is None or not repo_info[0].lower().startswith("https://github.com/"):
+            return None, PLUGIN_MARKETPLACE_TOKEN_KEY, "token_requires_github_repo"
+
+    return validated_url, None, None
 
 
 def _validate_apns_private_key_pem(pem_text: str) -> bool:
@@ -516,6 +564,9 @@ def _normalize_single_value(
             return None, "invalid_apns_private_key"
         return normalized_pem, None
 
+    if name == SEC_USER_AGENT_KEY:
+        return validate_sec_user_agent_value(raw)
+
     stripped = raw.strip()
     if not stripped:
         return None, None
@@ -525,9 +576,6 @@ def _normalize_single_value(
 
     if name == PLUGIN_MARKETPLACE_URL_KEY:
         return validate_marketplace_url(stripped)
-
-    if name == SEC_USER_AGENT_KEY:
-        return validate_sec_user_agent_value(stripped)
 
     if name == SANDBOX_PROVIDER_KEY:
         lowered = stripped.lower()
@@ -904,6 +952,8 @@ async def write_settings(
                 # 1. Token without URL is forbidden.
                 # 2. Changing URL when a token is already saved requires re-entering (or clearing)
                 #    the token AND passing confirm_url_rebind=True.
+                # 3. Merged URL + token must satisfy the shared URL/token rule (tokens are
+                #    only valid for GitHub repository URLs, never other forges or direct archives).
                 if "plugin_marketplace" in touched_groups:
                     old_url = existing_values.get(PLUGIN_MARKETPLACE_URL_KEY)
                     old_token = existing_values.get(PLUGIN_MARKETPLACE_TOKEN_KEY)
@@ -941,6 +991,18 @@ async def write_settings(
                                     }
                                 ]
                             )
+                    _, err_setting, err_reason = validate_marketplace_url_and_token(
+                        eff_url, eff_token
+                    )
+                    if err_reason is not None and err_setting is not None:
+                        raise DeploymentSettingValidationError(
+                            [
+                                {
+                                    "setting_name": err_setting,
+                                    "reason": err_reason,
+                                }
+                            ]
+                        )
 
                 # Build merged DB rows for cross-setting validations.
                 merged_rows = dict(existing_values)

@@ -62,7 +62,11 @@ def test_dalton_timezone_override_applies_to_both_profiles_and_clears_cache(
         cleared.append(True)
         orig_clear()
 
-    monkeypatch.setattr(dalton_settings.get_dalton_config, "cache_clear", _spy_clear)
+    monkeypatch.setattr(
+        dalton_settings.get_dalton_config,
+        "cache_clear",
+        create_autospec(orig_clear, side_effect=_spy_clear),
+    )
     import asyncio
 
     asyncio.run(dc_hooks.on_deployment_settings_refreshed({"DALTON_TIMEZONE"}, {"DALTON_TIMEZONE": "Asia/Tokyo"}, 2))

@@ -150,7 +150,11 @@ def test_edgar_ensure_syncs_lazily_and_consumers_read_unified_identity(
     fake_proxy_client.get.side_effect = _fake_proxy_get
     fake_proxy_client.__aenter__.return_value = fake_proxy_client
     fake_proxy_client.__aexit__.return_value = False
-    monkeypatch.setattr(sec_proxy.httpx, "AsyncClient", lambda **kwargs: fake_proxy_client)
+    monkeypatch.setattr(
+        sec_proxy.httpx,
+        "AsyncClient",
+        create_autospec(orig_async_client, return_value=fake_proxy_client),
+    )
     asyncio.run(
         sec_proxy.proxy_sec_document(
             url="https://www.sec.gov/Archives/edgar/data/320193/index.htm",
@@ -179,13 +183,18 @@ def test_edgar_ensure_syncs_lazily_and_consumers_read_unified_identity(
     fake_client.__aenter__.return_value = fake_client
     fake_client.__aexit__.return_value = False
 
-    def _capture_client(**kwargs: object):
+    def _capture_client(*args: object, **kwargs: object):
+        _ = args
         headers = kwargs.get("headers")
         if isinstance(headers, dict) and "User-Agent" in headers:
             captured.append(str(headers["User-Agent"]))
         return fake_client
 
-    monkeypatch.setattr(sec_probe.httpx, "AsyncClient", _capture_client)
+    monkeypatch.setattr(
+        sec_probe.httpx,
+        "AsyncClient",
+        create_autospec(orig_async_client, side_effect=_capture_client),
+    )
     monkeypatch.setattr(
         sec_probe,
         "_lookup_local_cik",
@@ -253,3 +262,53 @@ def test_sec_identity_shared_header_validation_rejects_control_and_non_ascii_in_
 
     monkeypatch.setenv("SEC_USER_AGENT", "SubprocessOrg sub@example.com")
     assert sec_identity.resolve_sec_user_agent() == ("SubprocessOrg sub@example.com", True)
+
+
+def test_sec_identity_rejects_leading_trailing_control_nbsp_and_control_only_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shared validator checks raw input BEFORE trimming plain ASCII spaces."""
+    # Leading/trailing CR, LF, TAB -> non_printable
+    for bad_ctrl in (
+        "Acme contact@example.com\n",
+        "Acme contact@example.com\r\n",
+        "\rAcme contact@example.com",
+        "\tAcme contact@example.com",
+        "Acme contact@example.com\t",
+    ):
+        assert sec_identity.validate_sec_user_agent_header(bad_ctrl) == (None, "non_printable")
+        assert sec_identity.validate_sec_user_agent_value(bad_ctrl) == (None, "non_printable")
+
+    # Control-character-only inputs -> non_printable (NEVER treated as blank!)
+    for ctrl_only in ("\r\n", "\n", "\r", "\t", " \t\n ", "\x00"):
+        assert sec_identity.validate_sec_user_agent_header(ctrl_only) == (None, "non_printable")
+        assert sec_identity.validate_sec_user_agent_value(ctrl_only) == (None, "non_printable")
+
+    # Leading/trailing or standalone non-breaking space (NBSP) -> non_ascii_header
+    for bad_nbsp in (
+        "\u00a0Acme contact@example.com",
+        "Acme contact@example.com\u00a0",
+        "\u00a0",
+    ):
+        assert sec_identity.validate_sec_user_agent_header(bad_nbsp) == (None, "non_ascii_header")
+        assert sec_identity.validate_sec_user_agent_value(bad_nbsp) == (None, "non_ascii_header")
+
+    # Plain ASCII spaces are normalized normally, and plain-space-only counts as blank
+    assert sec_identity.validate_sec_user_agent_header("   ") == (None, None)
+    assert sec_identity.validate_sec_user_agent_value("   ") == (None, None)
+    assert sec_identity.validate_sec_user_agent_value("  Acme contact@example.com  ") == (
+        "Acme contact@example.com",
+        None,
+    )
+
+    # Runtime backend resolution also rejects trailing newline / control-only env values
+    monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
+    monkeypatch.setattr(setup_env, "_at_start", {"SEC_USER_AGENT": "Acme contact@example.com\n"})
+    grp = dc_snapshot.get_credential_group("sec_identity")
+    assert grp.source == "env" and grp.ready is False
+    assert sec_identity.resolve_sec_user_agent() == (sec_identity.DEFAULT_SEC_USER_AGENT, False)
+
+    monkeypatch.setattr(setup_env, "_at_start", {"SEC_USER_AGENT": "\r\n"})
+    grp_ctrl = dc_snapshot.get_credential_group("sec_identity")
+    assert grp_ctrl.source == "env" and grp_ctrl.ready is False
+    assert sec_identity.resolve_sec_user_agent() == (sec_identity.DEFAULT_SEC_USER_AGENT, False)

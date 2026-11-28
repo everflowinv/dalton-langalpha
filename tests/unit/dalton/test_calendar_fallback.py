@@ -200,6 +200,9 @@ async def test_earnings_fmp_construction_failure_uses_yfinance(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_earnings_fmp_success_never_calls_yfinance(monkeypatch):
+    from src.data_client.fmp.fmp_client import fmp_key_fingerprint
+
+    monkeypatch.setenv("FMP_API_KEY", "test-fmp-cal-success-key")
     fmp_cache = _fmp_cache(monkeypatch)
     _yf_cache(monkeypatch)
     fmp_cls = _fmp(monkeypatch)
@@ -224,7 +227,9 @@ async def test_earnings_fmp_success_never_calls_yfinance(monkeypatch):
     assert resp.count == 1
     assert resp.data[0].revenueActual == 94930000000
     yf_fetch.assert_not_awaited()
-    fmp_cache.set.assert_awaited_once_with(fmp_rows, FROM, TO)
+    fmp_cache.set.assert_awaited_once_with(
+        fmp_rows, FROM, TO, key_fp=fmp_key_fingerprint("test-fmp-cal-success-key")
+    )
 
 
 @pytest.mark.asyncio
@@ -249,6 +254,7 @@ async def test_earnings_both_sources_fail_returns_empty_not_500(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_earnings_cached_fmp_answer_skips_everything(monkeypatch):
+    monkeypatch.setenv("FMP_API_KEY", "test-fmp-cal-cached-key")
     fmp_cache = _fmp_cache(monkeypatch)
     fmp_cache.get.return_value = YF_EARNINGS_ROWS
     yf_cold = _yf_cache(monkeypatch)

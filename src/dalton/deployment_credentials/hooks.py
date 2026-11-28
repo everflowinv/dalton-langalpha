@@ -187,10 +187,16 @@ def apply_dalton_effective_overrides(
         sec_env_locked = False
         for alias in SEC_IDENTITY_ENV_KEYS:
             raw = at_start.get(alias)
-            if isinstance(raw, str) and raw.strip():
+            if not isinstance(raw, str):
+                continue
+            cleaned, header_err = validate_sec_user_agent_header(raw)
+            if header_err is not None:
                 sec_env_locked = True
-                cleaned, header_err = validate_sec_user_agent_header(raw)
-                sec_env_val = cleaned if header_err is None else None
+                sec_env_val = None
+                break
+            if cleaned is not None:
+                sec_env_locked = True
+                sec_env_val = cleaned
                 break
         if sec_env_locked:
             values[SEC_USER_AGENT_KEY] = sec_env_val or DEFAULT_SEC_USER_AGENT
