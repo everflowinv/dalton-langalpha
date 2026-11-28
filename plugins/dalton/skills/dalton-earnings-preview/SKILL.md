@@ -39,7 +39,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 ### Step 2：优先级 1 —— Buyside Bogey 与高频数字 Color（投入最大检索精力）
 
-按 [`references/retrieval.md`](references/retrieval.md) <!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai -->必须分别检索内部研究库四个入口：**AlphaEngine、sales-notes、TMTB、FUNDA AI**（每个入口按公司名和 ticker 分别查）<!-- DALTON_CAP_ELSE -->通过 `web_search`、工作区历史笔记及公开市场/研究渠道，按公司名和 ticker 分别检索财报前瞻、一致预期修正与高频跟踪数据<!-- /DALTON_CAP -->：
+按 [`references/retrieval.md`](references/retrieval.md) <!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai -->必须分别检索已启用的内部研究库入口（<!-- DALTON_CAP:alphaengine -->**AlphaEngine**<!-- /DALTON_CAP --><!-- DALTON_CAP:alphaengine,sales_notes|alphaengine,tmtb|alphaengine,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->**sales-notes**<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb|sales_notes,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->**TMTB**<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->**FUNDA AI**<!-- /DALTON_CAP -->；每个入口按公司名和 ticker 分别查）<!-- DALTON_CAP_ELSE -->通过 `web_search`、工作区历史笔记及公开市场/研究渠道，按公司名和 ticker 分别检索财报前瞻、一致预期修正与高频跟踪数据<!-- /DALTON_CAP -->：
 
 - **检索关键词**：`bogey`、`whisper`、`hurdle`、`investor expectations`、`into the print`、`买方预期`、`业绩门槛`、`渠道跟踪`，以及与该公司业务直接相关的高频指标（`sell-through`、`bookings`、`shipments`、`traffic`、`价格`、`排产`）。
 - **真实门槛五分（严禁混同）**：
@@ -121,9 +121,9 @@ python3 .agents/skills/dalton-earnings-preview/scripts/predictions.py validate \
 1. **成稿落盘**：按 [`templates/preview.md`](templates/preview.md) 将中文前瞻写到 `drafts/<D>-preview-<季度>.md`。开头不超过 3 句话直接给核心判断（真实门槛、关键预期差、最需验证的判断）；每个数字首次出现带期间、单位/口径与来源身份（`（机构/身份 [引用N]）`）。
 2. **第 1 轮语言审查**：成稿后先调用 `check_language(draft_path="drafts/<D>-preview-<季度>.md", round=1)`（只标问题），读 `drafts/<D>-preview-<季度>.md.language.md` 清单并逐条修改草稿（只改语言表达，不动事实、数字、术语、引用编号与判断强度）。工具报错不算通过：重试或如实汇报未完成，不得跳过。
 3. **交付前自检清单**：
-   - [ ] <!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai -->AlphaEngine、sales-notes、TMTB、FUNDA AI 四个内部入口及行业前瞻<!-- DALTON_CAP_ELSE -->公开研究渠道、工作区笔记与行业前瞻<!-- /DALTON_CAP -->均已按公司名和 ticker 检索；
+   - [ ] <!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai -->已启用的内部研究入口（<!-- DALTON_CAP:alphaengine -->AlphaEngine<!-- /DALTON_CAP --><!-- DALTON_CAP:alphaengine,sales_notes|alphaengine,tmtb|alphaengine,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->sales-notes<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb|sales_notes,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->TMTB<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->FUNDA AI<!-- /DALTON_CAP -->）及行业前瞻<!-- DALTON_CAP_ELSE -->公开研究渠道、工作区笔记与行业前瞻<!-- /DALTON_CAP -->均已按公司名和 ticker 检索；
    - [ ] 关键引用均已读过正文全文（未仅凭搜索摘要引用）；
-   - [ ] 图片表格中的数字已回原图核对正负号、小数点、单位和期间（`description_verified=false` 的自动识图描述未直接用作数字证据）；
+   - [ ] 图片表格中的数字已回原图核对正负号、小数点、单位和期间（未经原图核验的自动识图描述未直接用作数字证据）；
    - [ ] 真实门槛五分清晰，buyside bogey 有明确来源或写明“本轮未找到有来源的买方数字门槛”；
    - [ ] 信息身份、期间、口径完整保留，同源转述已去重不重复计票；
    - [ ] 历史回测模式下确认零未来信息泄漏（所有来源日期 `<= as_of`）；

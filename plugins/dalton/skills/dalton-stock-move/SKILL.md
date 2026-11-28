@@ -149,7 +149,7 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
    2. <!-- DALTON_CAP:sales_notes|tmtb -->**卖方销售邮件与 TMTB**：
       同一时间窗口检索 `dalton_sales_notes.search(query=f"{COMPANY_NAME} {TICKER}", start=SEARCH_START, end=SEARCH_END, limit=10)` 与 `dalton_tmtb.search(query=f"{COMPANY_NAME} {TICKER}", start=SEARCH_START, end=SEARCH_END, limit=10)`，提取买方持仓、whisper、资金流或大行 desk 点评；**搜索命中后必须用 `dalton_tmtb.read(document=DOC_ID)` 或 `dalton_sales_notes.read(document=DOC_ID)` 完整读取正文**，不得只凭标题或摘要下判断。<!-- /DALTON_CAP -->
    3. <!-- DALTON_CAP:guidepoint -->**Guidepoint 专家访谈与一线反馈**：
-      同一时间窗口检索 `dalton_guidepoint.search_library(query=f"{COMPANY_NAME} {TICKER}", start=SEARCH_START, end=SEARCH_END, limit=10)`（或用 `dalton_research_all.search(query=f"{COMPANY_NAME} {TICKER}", ticker=TICKER, start=SEARCH_START, end=SEARCH_END, limit=10)` 一次联搜本地库、AlphaEngine 与 Guidepoint），核查供应链、渠道、客户或竞品的一线变化；引用时写访谈日期与专家身份（不写姓名），原文引用不超过 20 词，专家给出的经营数字标为“单一来源估计”。<!-- /DALTON_CAP -->
+      同一时间窗口检索 `dalton_guidepoint.search_library(query=f"{COMPANY_NAME} {TICKER}", start=SEARCH_START, end=SEARCH_END, limit=10)`（或用 `dalton_research_all.search(query=f"{COMPANY_NAME} {TICKER}", ticker=TICKER, start=SEARCH_START, end=SEARCH_END, limit=10)` 一次联搜本地库<!-- DALTON_CAP:alphaengine -->、AlphaEngine<!-- /DALTON_CAP --> 与 Guidepoint），核查供应链、渠道、客户或竞品的一线变化；引用时写访谈日期与专家身份（不写姓名），原文引用不超过 20 词，专家给出的经营数字标为“单一来源估计”。<!-- /DALTON_CAP -->
    4. **身份与状态纪律**：<!-- DALTON_CAP_ELSE -->3. **公开卖方观点与机构点评**：
    1. **公开卖方研报与评级变动**：使用 `WebSearch`（限定 `start_date=SEARCH_START, end_date=SEARCH_END`）与 `WebFetch` 检索主流券商与外资行针对本次异动的点评、评级与目标价调整、盈利预测修正及产业链一线反馈，并读取关键报道全文，不得只凭标题或摘要下判断。
    2. **身份与状态纪律**：<!-- /DALTON_CAP -->

@@ -1908,7 +1908,8 @@ def collect_internal(
     workspace: Path,
     run_dir: Path,
 ) -> dict[str, Any]:
-    if not _researchdata_bridge_capability_enabled(cfg):
+    effective_routes = _effective_internal_routes(cfg)
+    if not effective_routes:
         return {"status": {}, "new": {}, "irrelevant": {}, "pending": {}, "withheld": {}}
     pat = _aliases_pattern(cfg)
     excluded = {str(item) for item in cfg.get("excluded_documents") or []}
@@ -1920,7 +1921,7 @@ def collect_internal(
     status: dict[str, Any] = {}
     stop_reads = False
 
-    for route in _effective_internal_routes(cfg):
+    for route in effective_routes:
         route = str(route)
         if route == "company-wiki":
             fetched = _fetch_pages("dalton_company_wiki.list", lambda cursor: _wiki_args(since, cursor), MAX_INTERNAL_PAGES)
@@ -3731,7 +3732,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         snap_rel = Path("data") / "consensus" / f"{stamp}.json"
         snap_path = ensure_relative(workspace, snap_rel)
         previous = _previous_snapshot(workspace, paths["consensus"], snap_path, last_run.get("snapshot_file"))
-        internal_ran = bridge_cap_on and _source_enabled(cfg, "internal") and bool(_effective_internal_routes(cfg))
+        internal_ran = _source_enabled(cfg, "internal") and bool(_effective_internal_routes(cfg))
         if internal_ran:
             internal = collect_internal(cfg, internal_since, until, seen, workspace, run_dir)
         else:

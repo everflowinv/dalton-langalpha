@@ -50,7 +50,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 <!-- DALTON_CAP:funda_ai|tmtb -->- 同时间窗检索 <!-- DALTON_CAP:funda_ai -->`FUNDA AI`（`dalton_funda_ai.search`）<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai,tmtb -->与 <!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`TMTB`（`dalton_tmtb.search`）<!-- /DALTON_CAP -->：若有信息增量，在**卖方初评（反应分解）**下单独列为“**独立研究点评（仅有增量时）**”，标明来源身份，**绝不计入卖方一致预期或券商预测修正区间/中位数**。<!-- DALTON_CAP_ELSE -->- 同时间窗通过 `web_search` 检索高质量公开独立研究点评：若有信息增量，在**卖方初评（反应分解）**下单独列为“**独立研究点评（仅有增量时）**”，标明来源身份，**绝不计入卖方一致预期或券商预测修正区间/中位数**。<!-- /DALTON_CAP -->
 
 ### Step 5：Sales 与投资者反馈（严格时间窗与匿名纪律）
-<!-- DALTON_CAP:sales_notes -->- 调用 `dalton_sales_notes.search(query=..., start=..., end=..., params={"layer": "raw", "media": "all"})` 检索时间窗 **`[T0, 触发时刻)`**（或发布后 24 小时内，`T0` 为官方财报发布时间戳）。
+<!-- DALTON_CAP:sales_notes -->- 调用 `dalton_sales_notes.search(query=..., start=..., end=..., params={"layer": "raw"})` 检索时间窗 **`[T0, 触发时刻)`**（或发布后 24 小时内，`T0` 为官方财报发布时间戳）。
 - **合格标准**：只采纳包含机构销售台或买方客户真实反应、反复追问的问题、持仓/资金流观察、多空交锋、盈利质量看法的原始邮件；排除已在 AlphaEngine 覆盖的正式研报、纯新闻摘抄与会议通知。<!-- DALTON_CAP_ELSE -->- 通过 `web_search` 检索时间窗 **`[T0, 触发时刻)`**（或发布后 24 小时内，`T0` 为官方财报发布时间戳）内公开可查的机构点评与投资者讨论反馈。
 - **合格标准**：只采纳包含机构或投资者真实反应、高频追问、持仓观察、多空交锋与盈利质量看法的可靠来源；排除纯新闻复读与会议通知。<!-- /DALTON_CAP -->
 - **去重与匿名**：按邮件线程去重，**严禁点名终端买方客户身份**，统一注明为“单方反馈（非市场共识）”，不得升级为卖方共识。

@@ -214,6 +214,26 @@ def _alphaengine_capability_enabled(skill_cfg: dict[str, Any] | None = None) -> 
     return True
 
 
+def _enabled_internal_routes(skill_cfg: dict[str, Any] | None = None) -> list[str]:
+    """Return internal routes enabled by deployment capabilities.
+
+    Reads the backend-assembled allowlist ``_enabled_internal_routes`` (and
+    optional ``_skip_internal_routes``) from ``config/default-thresholds.json``.
+    """
+    cfg = _load_skill_default_thresholds() if skill_cfg is None else skill_cfg
+    routes = list(INTERNAL_ROUTES)
+    if isinstance(cfg, dict):
+        raw_enabled = cfg.get("_enabled_internal_routes")
+        if isinstance(raw_enabled, list):
+            allowed = {str(r).strip() for r in raw_enabled if str(r).strip()}
+            routes = [r for r in routes if r in allowed]
+        raw_skipped = cfg.get("_skip_internal_routes")
+        if isinstance(raw_skipped, list):
+            skipped = {str(r).strip() for r in raw_skipped if str(r).strip()}
+            routes = [r for r in routes if r not in skipped]
+    return routes
+
+
 def load_thresholds(workspace_dir: Path) -> dict[str, Any]:
     raw_base = load_json(DEFAULT_THRESHOLDS_PATH, {
         "eps_fy1_vs_last_pct": 1.0,
@@ -226,7 +246,7 @@ def load_thresholds(workspace_dir: Path) -> dict[str, Any]:
         "any_new_sec_filing": True,
     })
     base = (
-        {k: v for k, v in raw_base.items() if k != "_skip_sellside_library"}
+        {k: v for k, v in raw_base.items() if not str(k).startswith("_")}
         if isinstance(raw_base, dict)
         else {}
     )
@@ -2336,7 +2356,7 @@ def collect_internal_and_ae(
 
     pat = re.compile("|".join(re.escape(a) for a in meta["aliases"] if a), re.IGNORECASE)
 
-    for route in INTERNAL_ROUTES:
+    for route in _enabled_internal_routes():
         tool_name, req_args = build_internal_route_request(route, meta, since, until)
         res = call_bridge_jsonrpc(tool_name, req_args)
         data = res.get("data") if isinstance(res.get("data"), dict) else {}

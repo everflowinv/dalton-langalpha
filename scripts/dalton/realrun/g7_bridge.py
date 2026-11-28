@@ -213,21 +213,23 @@ def _run_real_content_long_reads(live_bridge_url: str, token: str) -> dict[str, 
         health_resp.raise_for_status()
         live_health = health_resp.json()
 
-    # 1. Real full-text read: company-wiki for GOOGL
-    wiki_status, wiki_elapsed_s, wiki_rpc, wiki_payload = _call_bridge_mcp(
+    # 1. Real research route read on bridge: alphaengine for GOOGL (unmigrated bridge route)
+    ae_status, ae_elapsed_s, ae_rpc, ae_payload = _call_bridge_mcp(
         base_url=live_bridge_url,
         token=token,
         tool_name="research",
         arguments={
-            "route": "company-wiki",
+            "route": "alphaengine",
+            "operation": "search_library",
             "query": "GOOGL",
+            "limit": 5,
         },
         timeout_s=300.0,
     )
-    wiki_keys = list(wiki_payload.keys())
-    wiki_declared = wiki_payload.get("_declared_sources") or []
-    wiki_sources = wiki_payload.get("_sources") or []
-    wiki_text_preview = json.dumps(wiki_payload.get("data") or wiki_payload, ensure_ascii=False)[:400]
+    ae_keys = list(ae_payload.keys())
+    ae_declared = ae_payload.get("_declared_sources") or []
+    ae_sources = ae_payload.get("_sources") or []
+    ae_text_preview = json.dumps(ae_payload.get("data") or ae_payload, ensure_ascii=False)[:400]
 
     # 2. Real SEC long read: sec:financials for GOOGL
     sec_status, sec_elapsed_s, sec_rpc, sec_payload = _call_bridge_mcp(
@@ -246,26 +248,31 @@ def _run_real_content_long_reads(live_bridge_url: str, token: str) -> dict[str, 
     sec_sources = sec_payload.get("_sources") or []
     sec_text_preview = json.dumps(sec_payload.get("data") or sec_payload, ensure_ascii=False)[:400]
 
-    assert wiki_status == 200 and len(wiki_declared) > 0 and len(wiki_sources) > 0
-    assert wiki_keys[:2] == ["_declared_sources", "_sources"]
+    assert ae_status == 200 and len(ae_declared) > 0 and len(ae_sources) > 0
+    assert ae_keys[:2] == ["_declared_sources", "_sources"]
     assert sec_status == 200 and len(sec_declared) > 0 and len(sec_sources) > 0
     assert sec_keys[:2] == ["_declared_sources", "_sources"]
 
     return {
         "live_bridge_url": live_bridge_url,
         "live_healthz": live_health,
-        "company_wiki_read": {
+        "alphaengine_read": {
             "tool": "research",
-            "arguments": {"route": "company-wiki", "query": "GOOGL"},
-            "http_status": wiki_status,
-            "elapsed_s": wiki_elapsed_s,
+            "arguments": {
+                "route": "alphaengine",
+                "operation": "search_library",
+                "query": "GOOGL",
+                "limit": 5,
+            },
+            "http_status": ae_status,
+            "elapsed_s": ae_elapsed_s,
             "timed_out": False,
-            "top_keys_prefix": wiki_keys[:6],
-            "declared_sources_count": len(wiki_declared),
-            "sources_count": len(wiki_sources),
-            "declared_sources": wiki_declared,
-            "sources": wiki_sources,
-            "content_preview": wiki_text_preview,
+            "top_keys_prefix": ae_keys[:6],
+            "declared_sources_count": len(ae_declared),
+            "sources_count": len(ae_sources),
+            "declared_sources": ae_declared,
+            "sources": ae_sources,
+            "content_preview": ae_text_preview,
         },
         "sec_financials_read": {
             "tool": "finance",
@@ -372,11 +379,11 @@ def main() -> int:
                 ),
             ),
             (
-                "调用 ② 真实内容长读 1 (`company-wiki:read` GOOGL, 关掉延迟开关)",
+                "调用 ② 真实内容长读 1 (`alphaengine:search_library` GOOGL, 关掉延迟开关)",
                 (
-                    f"elapsed_s={real_content_result['company_wiki_read']['elapsed_s']}s, "
-                    f"_declared_sources={real_content_result['company_wiki_read']['declared_sources_count']}, "
-                    f"_sources={real_content_result['company_wiki_read']['sources_count']}"
+                    f"elapsed_s={real_content_result['alphaengine_read']['elapsed_s']}s, "
+                    f"_declared_sources={real_content_result['alphaengine_read']['declared_sources_count']}, "
+                    f"_sources={real_content_result['alphaengine_read']['sources_count']}"
                 ),
             ),
             (
@@ -394,7 +401,7 @@ def main() -> int:
         ],
         notes=[
             "调用 ① 使用已入库的 `DALTON_BRIDGE_TEST_MODE=1` + `DALTON_BRIDGE_TEST_DELAY_S=245` 环境变量开关启动未改动的 `scripts/dalton/researchdata_bridge.py`，在默认超时 `240s` 之上、长读超时 `eff_timeout=600s` 之下真实跑满 `> 245s` 并成功返回，且在 `synthetic` 字段显式声明 `committed_test_hook`。",
-            "调用 ② 针对常驻桥接服务 `http://127.0.0.1:8960`（无延迟注入）真实执行 `company-wiki:read` 与 `sec:financials` 读取，返回 JSON 首两个键固定为 `_declared_sources` 与 `_sources` 且非空。",
+            "调用 ② 针对常驻桥接服务 `http://127.0.0.1:8960`（无延迟注入）真实执行 `alphaengine:search_library` 与 `sec:financials` 读取，返回 JSON 首两个键固定为 `_declared_sources` 与 `_sources` 且非空。",
         ],
         record=args.record,
     )
@@ -410,7 +417,7 @@ def main() -> int:
                 "summary_md": str(md_path),
                 "sha256": sha256_hex,
                 "call_1_elapsed_s": long_read_delay_result["elapsed_s"],
-                "call_2_wiki_sources": real_content_result["company_wiki_read"]["declared_sources_count"],
+                "call_2_alphaengine_sources": real_content_result["alphaengine_read"]["declared_sources_count"],
                 "call_2_sec_sources": real_content_result["sec_financials_read"]["declared_sources_count"],
             },
             ensure_ascii=False,

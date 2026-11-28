@@ -14,7 +14,7 @@ user-invocable: true
 
 旧搜索名称已从模型目录收起，只兼容转发新版文档检索；新调用统一用独立研究连接器（`dalton_sales_notes` / `dalton_tmtb` / `dalton_funda_ai` / `dalton_research_all`）或宿主机 `data_gateway`；`digest/index/backfill` 和 TMTB 同步脚本及 cron 不变。统一检索不会抓新邮件、打 Gmail 标签、回填或重新生成摘要。
 
-图片同样从新路由检索：`params.media="images"` 只搜图，默认 `all` 搜图文，`text` 仅正文。用 `read image:<id>` 获取实际图片和原文 ID；读邮件/TMTB 正文时，`images` 会列出关联图片。引用图中数字前须读图核对，不能从 embedding 分数推导数值。旧名称调用现在同样返回 `document_id/snippet`，通过 read 取正文，不再返回旧分块 JSON。
+主会话独立连接器（`dalton_sales_notes` / `dalton_tmtb` / `dalton_funda_ai`）当前提供文本检索与正文分页 `read`（暂不提供 `params.media="images"` 搜图、正文关联 `images` 列表或内联图片字节返回）。宿主机本地 `data_gateway` CLI 支持图片检索：`params.media="images"` 只搜图，默认 `all` 搜图文，`text` 仅正文，用 `read image:<id>` 获取本地预览与原件路径及原文 ID，读邮件/TMTB 正文时 `images` 列出关联图片。引用图中数字前须核对原图，不能从 embedding 分数推导数值。旧名称调用现在同样返回 `document_id/snippet`，通过 read 取正文，不再返回旧分块 JSON。
 
 `digest` 在打 Gmail 标签前持久保存图片任务，正文结果写好后再处理图片；TMTB 既有同步命令会保存原 HTML/PDF 并索引其中图片。图片失败留队，不抹掉正文；上游额度耗尽时暂停 TMTB 图片抓取。无需新增 cron 或改调用路径；新增耗时有界，检查 `image_ingestion`，不为图片重跑 digest。维护与覆盖边界见 [图片维护说明](../../references/research-images.md)。
 

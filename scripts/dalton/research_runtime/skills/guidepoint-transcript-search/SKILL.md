@@ -394,13 +394,13 @@ Load it when:
 本环境的 Guidepoint MCP 接入方式（vendor skill 上文描述的 `search_library` 工具通过以下链路提供）：
 
 - **调用入口**: 统一走独立连接器 `dalton_guidepoint`：`dalton_guidepoint.search_library(query=..., limit=..., start=..., end=..., params={"keywords": [...], "recency_bias": ...})`。活动报名类工具（search_events 等）仍在 `guidepoint__*`。
-- **MCP server**: `dalton_guidepoint` → `http://127.0.0.1:8951/mcp/guidepoint`（streamable-http，由 `dalton-research-host` 托管）。
-- **本地 proxy**: `scripts/guidepoint_mcp_proxy.py`，LaunchAgent `ai.openclaw.guidepoint-mcp-proxy` 常驻，自动刷新 Auth0 access_token（token 存 `config/guidepoint_mcp_tokens.json`）。代理服务将在下一批迁到 Dalton。
-- **CLI fallback**（工具表里没有 researchdata 时；同一入口：`python3 scripts/data_gateway.py fetch guidepoint --operation search_library --query "..." --params-json '{"keywords":["NVDA"]}'`）。直连 proxy 的旧命令仍可用，排障时用：
+- **MCP server**: `dalton_guidepoint` → `http://127.0.0.1:8951/mcp/guidepoint`（streamable-http，由宿主机 `dalton-research-host` 托管，token 存 `config/guidepoint_mcp_tokens.json` 并由宿主连接器自动刷新）。
+- **宿主机 CLI 备用入口**（工具表里没有 `dalton_guidepoint` 时，经宿主机本地 `data_gateway` 或直连脚本调用）：
   ```bash
+  python3 scripts/data_gateway.py fetch guidepoint --operation search_library --query "研究问题（英文效果最好）" --params-json '{"keywords":["NVDA"]}'
   bash skills/guidepoint-transcript-search/run.sh self-test
   bash skills/guidepoint-transcript-search/run.sh search --query "研究问题（英文效果最好）" --size 10
   bash skills/guidepoint-transcript-search/run.sh search --query "..." --keywords NVDA "data center" --start-date 2025-01-01 --json
   ```
-- **故障排查**: `self-test` 失败 → `launchctl kickstart -k gui/$UID/ai.openclaw.guidepoint-mcp-proxy`；仍失败（refresh_token 失效）→ 重跑 `scripts/guidepoint_mcp_oauth.py` 走一次浏览器 OAuth。
+- **故障排查**: 先核对宿主机 `dalton-research-host`（`:8951`）状态与 `/healthz`；若 `dalton_guidepoint` 报 token/刷新失败或本地 `self-test` 失败（`refresh_token` 失效）→ 重跑 `scripts/guidepoint_mcp_oauth.py` 走一次浏览器 OAuth，并确认 `config/guidepoint_mcp_tokens.json` 权限为 `0600`。
 - **query 语言**: 转录原文是英文，query 用英文；输出综述可用中文，但 verbatim quote 保留英文原文。

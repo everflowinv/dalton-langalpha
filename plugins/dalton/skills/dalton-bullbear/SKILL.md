@@ -35,7 +35,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
      若最近财年存在一次性税项，传入 `--tax <公司指引有效税率>`，得出一致预期隐含税前利润、隐含总费用空间（`implied_total_expenses_bn`）、每 100 亿美元费用的 EPS 敏感度（`eps_per_10bn_expense`）及每 1% 收入的 EPS 敏感度（`eps_per_1pct_revenue`）。
 
 <!-- DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai -->3. **研究库检索**
-   - 对已启用的研究连接器（<!-- DALTON_CAP:sales_notes -->`dalton_sales_notes.search`、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`dalton_tmtb.search`、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`dalton_funda_ai.search`、<!-- /DALTON_CAP --><!-- DALTON_CAP:company_wiki -->`dalton_company_wiki.search`<!-- /DALTON_CAP -->，也可先用 `dalton_research_all.search` 跨库初筛），分别用以下三组关键词各查一次（时间窗默认最近 92 天）：
+   - 对已启用的研究连接器（<!-- DALTON_CAP:sales_notes -->`dalton_sales_notes.search`<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb|sales_notes,funda_ai|sales_notes,company_wiki -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`dalton_tmtb.search`<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,funda_ai|tmtb,company_wiki -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`dalton_funda_ai.search`<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai,company_wiki -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:company_wiki -->`dalton_company_wiki.search`<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->，也可先用 `dalton_research_all.search` 跨库初筛<!-- /DALTON_CAP -->），分别用以下三组关键词各查一次（时间窗默认最近 92 天）：
      1. 公司名 / 股票代码
      2. 核心产品或核心业务名
      3. `"capex"` / `"费用"` / `"指引"` / `"预测"`<!-- DALTON_CAP:sales_notes -->

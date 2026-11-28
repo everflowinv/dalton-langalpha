@@ -37,7 +37,6 @@ from typing import Any
 from src.dalton.capabilities import (
     CapabilityId,
     effective_capabilities,
-    is_bridge_route_enabled,
     is_research_source_enabled,
 )
 
@@ -599,7 +598,6 @@ def assemble_json_text(
         internal_on = any(
             cap in active_caps
             for cap in (
-                CapabilityId.RESEARCHDATA_BRIDGE,
                 CapabilityId.COMPANY_WIKI,
                 CapabilityId.SALES_NOTES,
                 CapabilityId.TMTB,
@@ -627,7 +625,19 @@ def assemble_json_text(
     if path_str.endswith("dalton-thesis-delta/contract.json") or path_str.endswith(
         "dalton-sector-delta/contract.json"
     ):
-        if CapabilityId.RESEARCHDATA_BRIDGE in active_caps:
+        if path_str.endswith("dalton-sector-delta/contract.json"):
+            sector_sources_on = any(
+                cap in active_caps
+                for cap in (
+                    CapabilityId.SALES_NOTES,
+                    CapabilityId.TMTB,
+                    CapabilityId.FUNDA_AI,
+                    CapabilityId.GUIDEPOINT,
+                )
+            )
+            if sector_sources_on:
+                return text
+        elif CapabilityId.RESEARCHDATA_BRIDGE in active_caps:
             return text
         doc = json.loads(text)
         if path_str.endswith("dalton-thesis-delta/contract.json"):
@@ -697,63 +707,73 @@ def assemble_json_text(
             sources_copy = dict(sources) if isinstance(sources, dict) else {}
             changed = False
             if not bridge_on:
-                sources_copy["internal"] = False
                 sources_copy["alphaengine"] = False
                 sources_copy["sec"] = False
                 sources_copy["x"] = False
                 doc["_dalton_cap_researchdata_bridge"] = False
                 doc["_dalton_cap_alphaengine"] = False
                 changed = True
-            else:
-                if not ae_on:
-                    sources_copy["alphaengine"] = False
-                    doc["_dalton_cap_alphaengine"] = False
+            elif not ae_on:
+                sources_copy["alphaengine"] = False
+                doc["_dalton_cap_alphaengine"] = False
+                changed = True
+
+            # Internal library routes (`company-wiki`, `sales-notes`, `tmtb`, `funda-ai`)
+            # run on dedicated split connectors independently of `researchdata_bridge`.
+            disabled_internal_routes: list[str] = []
+            effective_routes_count: int | None = None
+            raw_routes = sources_copy.get("internal_routes")
+            if isinstance(raw_routes, list):
+                filtered_routes = [
+                    r
+                    for r in raw_routes
+                    if is_research_source_enabled(str(r), capabilities=active_caps)
+                ]
+                effective_routes_count = len(filtered_routes)
+                if len(filtered_routes) != len(raw_routes):
+                    for r in raw_routes:
+                        rs = str(r)
+                        if (
+                            not is_research_source_enabled(rs, capabilities=active_caps)
+                            and rs not in disabled_internal_routes
+                        ):
+                            disabled_internal_routes.append(rs)
+                    sources_copy["internal_routes"] = filtered_routes
                     changed = True
-                disabled_internal_routes: list[str] = []
-                raw_routes = sources_copy.get("internal_routes")
-                if isinstance(raw_routes, list):
-                    filtered_routes = [
-                        r
-                        for r in raw_routes
-                        if is_bridge_route_enabled(str(r), capabilities=active_caps)
-                        or is_research_source_enabled(str(r), capabilities=active_caps)
-                    ]
-                    if len(filtered_routes) != len(raw_routes):
-                        for r in raw_routes:
-                            rs = str(r)
-                            if (
-                                not (
-                                    is_bridge_route_enabled(rs, capabilities=active_caps)
-                                    or is_research_source_enabled(rs, capabilities=active_caps)
-                                )
-                                and rs not in disabled_internal_routes
-                            ):
-                                disabled_internal_routes.append(rs)
-                        sources_copy["internal_routes"] = filtered_routes
-                        changed = True
-                top_routes = doc.get("internal_routes")
-                if isinstance(top_routes, list):
-                    filtered_top = [
-                        r
-                        for r in top_routes
-                        if is_bridge_route_enabled(str(r), capabilities=active_caps)
-                        or is_research_source_enabled(str(r), capabilities=active_caps)
-                    ]
-                    if len(filtered_top) != len(top_routes):
-                        for r in top_routes:
-                            rs = str(r)
-                            if (
-                                not (
-                                    is_bridge_route_enabled(rs, capabilities=active_caps)
-                                    or is_research_source_enabled(rs, capabilities=active_caps)
-                                )
-                                and rs not in disabled_internal_routes
-                            ):
-                                disabled_internal_routes.append(rs)
-                        doc["internal_routes"] = filtered_top
-                        changed = True
-                if disabled_internal_routes:
-                    doc["_dalton_cap_disabled_internal_routes"] = disabled_internal_routes
+            top_routes = doc.get("internal_routes")
+            if isinstance(top_routes, list):
+                filtered_top = [
+                    r
+                    for r in top_routes
+                    if is_research_source_enabled(str(r), capabilities=active_caps)
+                ]
+                if effective_routes_count is None:
+                    effective_routes_count = len(filtered_top)
+                if len(filtered_top) != len(top_routes):
+                    for r in top_routes:
+                        rs = str(r)
+                        if (
+                            not is_research_source_enabled(rs, capabilities=active_caps)
+                            and rs not in disabled_internal_routes
+                        ):
+                            disabled_internal_routes.append(rs)
+                    doc["internal_routes"] = filtered_top
+                    changed = True
+            has_any_internal_cap = any(
+                cap in active_caps
+                for cap in (
+                    CapabilityId.COMPANY_WIKI,
+                    CapabilityId.SALES_NOTES,
+                    CapabilityId.TMTB,
+                    CapabilityId.FUNDA_AI,
+                )
+            )
+            if not has_any_internal_cap or effective_routes_count == 0:
+                if sources_copy.get("internal") is not False:
+                    sources_copy["internal"] = False
+                    changed = True
+            if disabled_internal_routes:
+                doc["_dalton_cap_disabled_internal_routes"] = disabled_internal_routes
             if not changed:
                 return text
             doc["sources"] = sources_copy
@@ -764,14 +784,22 @@ def assemble_json_text(
     ):
         bridge_on = CapabilityId.RESEARCHDATA_BRIDGE in active_caps
         ae_on = CapabilityId.ALPHAENGINE in active_caps
-        if bridge_on and ae_on:
+        all_internal_routes = ("company-wiki", "guidepoint", "funda-ai", "sales-notes", "tmtb")
+        enabled_internal_routes = [
+            r for r in all_internal_routes if is_research_source_enabled(r, capabilities=active_caps)
+        ]
+        all_internal_on = len(enabled_internal_routes) == len(all_internal_routes)
+        if bridge_on and ae_on and all_internal_on:
             return text
         doc = json.loads(text)
         if isinstance(doc, dict):
-            # Core-visible skill config must stay free of proprietary source names;
-            # inject a neutral boolean flag read by collect.py (same backend-assembled
-            # config channel as dalton-bullbear-tracker).
-            doc["_skip_sellside_library"] = True
+            # Core-visible skill config must stay free of proprietary source names:
+            # emit neutral `_skip_sellside_library` and an allowlist `_enabled_internal_routes`
+            # (never listing disabled proprietary names).
+            if not (bridge_on and ae_on):
+                doc["_skip_sellside_library"] = True
+            if not all_internal_on:
+                doc["_enabled_internal_routes"] = enabled_internal_routes
             return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
 
     return text
@@ -858,7 +886,7 @@ def filter_capabilities_by_discovered_servers(
             filtered.discard(cap)
 
     if CapabilityId.GUIDEPOINT in active_caps:
-        gp_usable = _discovered_server_usable(discovered_servers, "dalton_guidepoint") or has_legacy_bridge
+        gp_usable = _discovered_server_usable(discovered_servers, "dalton_guidepoint")
         if not gp_usable:
             filtered.discard(CapabilityId.GUIDEPOINT)
 
@@ -1128,8 +1156,6 @@ async def resolve_launch_discovered_mcp_servers(
     if workflow_name != "topic-research":
         return cleaned
     active_caps = effective_capabilities()
-    if CapabilityId.RESEARCHDATA_BRIDGE in active_caps:
-        return cleaned
 
     minimal_servers, discovery_status = build_minimal_discovered_mcp_servers(mcp_registry)
     decision = decide_topic_research_internal_memory(

@@ -1425,12 +1425,7 @@ def _apply_run_internal_memory_decision(
     """
     if contract.get("name") != "topic-research" or not isinstance(run_args, dict):
         return contract
-    from src.dalton.capabilities import CapabilityId, effective_capabilities
     from src.dalton.content_assembly import verify_topic_research_internal_memory_decision
-
-    active_caps = effective_capabilities()
-    if CapabilityId.RESEARCHDATA_BRIDGE in active_caps:
-        return contract
 
     dir_thread, dir_run = _parse_run_dir_identity(run_dir)
     if not dir_thread or not dir_run:
