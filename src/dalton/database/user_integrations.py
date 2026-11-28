@@ -2701,6 +2701,34 @@ async def list_user_purge_ledgers(
     return [_row_to_purge_ledger(dict(r)) for r in rows]
 
 
+async def is_integration_epoch_revoked(
+    user_id: str,
+    provider: str,
+    service: str,
+    auth_epoch: int,
+    *,
+    conn: Any = None,
+) -> bool:
+    """Return True if ``auth_epoch`` has been recorded in ``dalton_integration_purge_ledger``."""
+    async with get_db_connection(conn) as db_conn:
+        async with db_conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM dalton_integration_purge_ledger
+                    WHERE user_id = %s
+                      AND provider = %s
+                      AND (service = %s OR service IS NULL)
+                      AND auth_epoch_upto >= %s
+                )
+                """,
+                (user_id, provider, service, int(auth_epoch)),
+            )
+            row = await cur.fetchone()
+    return bool(row and row[0])
+
+
 async def has_user_any_integration_records(
     user_id: str,
     *,

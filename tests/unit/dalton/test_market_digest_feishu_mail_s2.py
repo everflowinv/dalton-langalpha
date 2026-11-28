@@ -1,0 +1,1526 @@
+"""Unit tests for Personal Mail Batch 2 Step 2 (market-digest / funda-ai / image ingest Feishu mail)
+plus regression tests for Step 1 r4 Codex prerequisite fixes (disconnect drain timeout & bridge fence).
+
+All external services use ``create_autospec`` test doubles. Zero tokens or mail bodies are logged.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from datetime import UTC, datetime, timedelta
+from email.message import EmailMessage
+import importlib.util
+import io
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import create_autospec, patch
+import uuid
+
+from fastapi import FastAPI
+import httpx
+from PIL import Image
+import pytest
+
+from src.dalton.app import market_digest_mail_router as md_mail_router
+from src.dalton.database import user_integrations as integrations_db
+from src.dalton.database.user_integrations import (
+    IntegrationRow,
+    IntegrationStatus,
+)
+from src.dalton.integrations import market_digest_mail as md_mail
+from src.dalton.integrations.constants import FEISHU_MAIL_READONLY_SCOPES
+from src.dalton.integrations.feishu_mail import (
+    FeishuPublicMailboxClientProtocol,
+    TenantAccessToken,
+)
+from src.dalton.services import user_integrations_lifecycle as lc
+from src.dalton.services.user_integrations_oauth import FreshAccessToken
+from src.dalton.settings import get_dalton_mail_ingest_backend
+from src.dalton.tools import market_digest_tools as md_tools
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+SCRIPTS_DIR = REPO_ROOT / "scripts" / "dalton"
+RUNTIME_SCRIPTS_DIR = SCRIPTS_DIR / "research_runtime" / "scripts"
+MD_CLI_PATH = (
+    SCRIPTS_DIR / "research_runtime" / "skills" / "market-digest" / "scripts" / "market_digest_cli.py"
+)
+
+
+def _load_module(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_eml_bytes(
+    *,
+    sender: str,
+    subject: str,
+    body_text: str,
+    message_id: str | None = "<msg-1@gs.com>",
+    date_hdr: str = "Thu, 26 Nov 2026 08:00:00 +0000",
+    x_original_from: str | None = None,
+    x_mailgun_vars: str | None = None,
+    html_body: str | None = None,
+    inline_png_cid: str | None = None,
+    inline_png_bytes: bytes | None = None,
+) -> bytes:
+    msg = EmailMessage()
+    msg["From"] = sender
+    msg["To"] = "research@everflowinv.com"
+    msg["Subject"] = subject
+    msg["Date"] = date_hdr
+    if message_id is not None:
+        msg["Message-ID"] = message_id
+    if x_original_from:
+        msg["X-Original-From"] = x_original_from
+    if x_mailgun_vars:
+        msg["X-Mailgun-Variables"] = x_mailgun_vars
+    msg.set_content(body_text)
+    if html_body:
+        msg.add_alternative(html_body, subtype="html")
+    if inline_png_cid and inline_png_bytes is not None:
+        msg.add_attachment(
+            inline_png_bytes,
+            maintype="image",
+            subtype="png",
+            cid=f"<{inline_png_cid}>",
+            filename="chart.png",
+        )
+    return msg.as_bytes()
+
+
+def _make_png_bytes(width: int = 200, height: int = 160) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), color=(40, 120, 200)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def _sample_owner_identity(owner_id: str, exec_id: str) -> dict[str, str]:
+    return {
+        "user_id": owner_id,
+        "workspace_id": str(uuid.uuid4()),
+        "thread_id": str(uuid.uuid4()),
+        "run_id": str(uuid.uuid4()),
+        "turn_origin_automation_id": str(uuid.uuid4()),
+        "automation_execution_id": exec_id,
+    }
+
+
+def _sample_feishu_conn_row(
+    owner_id: str,
+    *,
+    account_id: str = "ou_owner_feishu_1",
+    auth_epoch: int = 7,
+    token_generation: int = 3,
+    status: IntegrationStatus = IntegrationStatus.CONNECTED,
+) -> IntegrationRow:
+    now = datetime.now(UTC)
+    return IntegrationRow(
+        user_id=owner_id,
+        provider="feishu",
+        service="mail",
+        oauth_client_id="cli_feishu_app",
+        provider_account_id=account_id,
+        provider_union_id=None,
+        provider_email="owner@everflowinv.com",
+        granted_scopes=" ".join(sorted(FEISHU_MAIL_READONLY_SCOPES)),
+        auth_epoch=auth_epoch,
+        authorized_at=now - timedelta(days=1),
+        token_generation=token_generation,
+        status=status,
+        refresh_inflight_gen=None,
+        refresh_started_at=None,
+        expires_at=now + timedelta(hours=2),
+        last_refresh_at=now,
+        needs_reauth_at=None,
+        last_error_code=None,
+        reauth_notified_at=None,
+        preferences={},
+        has_access_token=True,
+        has_refresh_token=True,
+        created_at=now - timedelta(days=1),
+        updated_at=now,
+        access_token="u-at-init",
+        refresh_token="u-rt-init",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Settings & Backend Mail-Bundle Modes + Mail-Token Independent Refresh
+# ---------------------------------------------------------------------------
+
+
+def test_mail_ingest_backend_defaults_to_legacy_gws_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DALTON_MAIL_INGEST_BACKEND", raising=False)
+    assert get_dalton_mail_ingest_backend() == "legacy_gws"
+
+    for valid in (
+        "legacy_gws",
+        "shadow_compare",
+        "shadow_compare_user_only",
+        "feishu_user_only",
+        "feishu_user_prod_plus_public_shadow",
+        "feishu_mail",
+        "legacy_gws_plus_feishu_public",
+    ):
+        monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", valid)
+        assert get_dalton_mail_ingest_backend() == valid
+
+    monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", "unknown_mode")
+    with pytest.raises(ValueError, match="Unsupported DALTON_MAIL_INGEST_BACKEND"):
+        get_dalton_mail_ingest_backend()
+
+
+@pytest.mark.asyncio
+async def test_build_mail_bundle_all_seven_modes_and_prepare_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner_id = str(uuid.uuid4())
+    exec_id = str(uuid.uuid4())
+    monkeypatch.setenv("DALTON_MARKET_DIGEST_OWNER_ID", owner_id)
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "bridge-admin-secret-xyz")
+    monkeypatch.setenv("DALTON_FEISHU_PUBLIC_MAILBOX_ID", "funda@everflowinv.com")
+
+    now = datetime.now(UTC)
+    fresh_user = FreshAccessToken(
+        access_token="user-at-1",
+        provider="feishu",
+        service="mail",
+        oauth_client_id="cli_app",
+        provider_account_id="ou_owner_1",
+        auth_epoch=11,
+        token_generation=2,
+        granted_scopes=" ".join(sorted(FEISHU_MAIL_READONLY_SCOPES)),
+        expires_at=now + timedelta(seconds=7200),
+    )
+    pub_client = create_autospec(FeishuPublicMailboxClientProtocol, instance=True)
+    pub_client.mailbox_id = "funda@everflowinv.com"
+    pub_client.get_tenant_access_token.return_value = TenantAccessToken(
+        access_token="tenant-at-1",
+        expires_at=now + timedelta(seconds=2000),
+        expire_seconds=2000,
+        app_id="cli_app",
+    )
+
+    ident = _sample_owner_identity(owner_id, exec_id)
+
+    # Default legacy_gws -> returns None (legacy 2-key prepare request)
+    monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", "legacy_gws")
+    assert await md_mail.build_market_digest_mail_bundle(identity=ident, period="AM") is None
+
+    expected_matrix = {
+        "shadow_compare": ("dual_feishu", "shadow", "legacy_gws", "dual_feishu", True, True),
+        "shadow_compare_user_only": ("user_only", "shadow", "legacy_gws", "user_only", True, False),
+        "feishu_user_only": ("user_only", "production", "feishu_user_only", None, True, False),
+        "feishu_user_prod_plus_public_shadow": (
+            "dual_feishu",
+            "shadow",
+            "feishu_user_only",
+            "public_only",
+            True,
+            True,
+        ),
+        "feishu_mail": ("dual_feishu", "production", "feishu_mail", None, True, True),
+        "legacy_gws_plus_feishu_public": (
+            "public_only",
+            "production",
+            "legacy_gws_plus_feishu_public",
+            None,
+            False,
+            True,
+        ),
+    }
+
+    with (
+        patch.object(
+            md_mail,
+            "ensure_fresh_access_token",
+            create_autospec(md_mail.ensure_fresh_access_token, return_value=fresh_user),
+        ) as mock_fresh,
+        patch.object(
+            integrations_db,
+            "is_integration_epoch_revoked",
+            create_autospec(integrations_db.is_integration_epoch_revoked, return_value=False),
+        ),
+    ):
+        for backend_name, (
+            exp_mode,
+            exp_run_mode,
+            exp_prod,
+            exp_shadow,
+            has_user,
+            has_pub,
+        ) in expected_matrix.items():
+            mock_fresh.reset_mock()
+            monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", backend_name)
+            bundle = await md_mail.build_market_digest_mail_bundle(
+                identity=ident,
+                period="AM",
+                public_client=pub_client,
+            )
+            assert bundle is not None
+            assert bundle["mode"] == exp_mode
+            assert bundle["run_mode"] == exp_run_mode
+            assert bundle["production_source"] == exp_prod
+            assert bundle["shadow_source"] == exp_shadow
+            assert bundle["ingest_backend"] == backend_name
+            assert (bundle["user_mailbox"] is not None) is has_user
+            assert (bundle["public_mailbox"] is not None) is has_pub
+            if has_user:
+                assert mock_fresh.call_count == 1
+                assert bundle["user_mailbox"]["mailbox_id"] == "me"
+            else:
+                # public_only never touches user personal Feishu connection!
+                assert mock_fresh.call_count == 0
+
+            claims = md_mail.verify_mail_exchange_handle(bundle["mail_exchange_handle"])
+            assert claims["mode"] == exp_mode
+            assert claims["execution_id"] == exec_id
+            if has_user:
+                assert claims["bound_auth_epoch"] == 11
+                assert claims["bound_provider_account_id"] == "ou_owner_1"
+            else:
+                assert claims["bound_auth_epoch"] == 0
+                assert claims["bound_provider_account_id"] == ""
+
+
+@pytest.mark.asyncio
+async def test_mail_token_endpoint_independent_refresh_epoch_check_and_public_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner_id = str(uuid.uuid4())
+    exec_id = str(uuid.uuid4())
+    admin_tok = "bridge-admin-tok-999"
+    monkeypatch.setenv("DALTON_MARKET_DIGEST_OWNER_ID", owner_id)
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", admin_tok)
+    monkeypatch.setenv("DALTON_FEISHU_PUBLIC_MAILBOX_ID", "funda@everflowinv.com")
+
+    app = FastAPI()
+    app.include_router(md_mail_router.router)
+    app.dependency_overrides = {}
+
+    now = datetime.now(UTC)
+    ident = _sample_owner_identity(owner_id, exec_id)
+    conn_row = _sample_feishu_conn_row(owner_id, account_id="ou_owner_1", auth_epoch=5, token_generation=3)
+
+    dual_handle = md_mail.sign_mail_exchange_handle(
+        {
+            "mode": "dual_feishu",
+            "run_mode": "production",
+            "ingest_backend": "feishu_mail",
+            "user_id": owner_id,
+            "workspace_id": ident["workspace_id"],
+            "thread_id": ident["thread_id"],
+            "run_id": ident["run_id"],
+            "automation_id": ident["turn_origin_automation_id"],
+            "execution_id": exec_id,
+            "period": "AM",
+            "bound_provider_account_id": "ou_owner_1",
+            "bound_auth_epoch": 5,
+            "iat": int(now.timestamp()),
+            "exp": int(now.timestamp()) + 7500,
+        },
+        admin_token=admin_tok,
+    )
+    pub_only_handle = md_mail.sign_mail_exchange_handle(
+        {
+            "mode": "public_only",
+            "run_mode": "production",
+            "ingest_backend": "legacy_gws_plus_feishu_public",
+            "user_id": owner_id,
+            "workspace_id": ident["workspace_id"],
+            "thread_id": ident["thread_id"],
+            "run_id": ident["run_id"],
+            "automation_id": ident["turn_origin_automation_id"],
+            "execution_id": exec_id,
+            "period": "AM",
+            "bound_provider_account_id": "",
+            "bound_auth_epoch": 0,
+            "iat": int(now.timestamp()),
+            "exp": int(now.timestamp()) + 7500,
+        },
+        admin_token=admin_tok,
+    )
+
+    pub_client = create_autospec(FeishuPublicMailboxClientProtocol, instance=True)
+    pub_client.mailbox_id = "funda@everflowinv.com"
+    pub_client.get_tenant_access_token.return_value = TenantAccessToken(
+        access_token="tenant-at-refreshed",
+        expires_at=now + timedelta(seconds=7200),
+        expire_seconds=7200,
+        app_id="cli_app",
+    )
+    refreshed_user = FreshAccessToken(
+        access_token="user-at-refreshed",
+        provider="feishu",
+        service="mail",
+        oauth_client_id="cli_app",
+        provider_account_id="ou_owner_1",
+        auth_epoch=5,
+        token_generation=4,
+        granted_scopes=" ".join(sorted(FEISHU_MAIL_READONLY_SCOPES)),
+        expires_at=now + timedelta(seconds=7200),
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    with (
+        patch("src.dalton.capabilities.has_capability", autospec=True, return_value=True),
+        patch.object(
+            md_mail,
+            "authorize_market_digest_execution",
+            create_autospec(md_mail.authorize_market_digest_execution, return_value={"ok": True}),
+        ),
+        patch.object(
+            integrations_db,
+            "is_integration_epoch_revoked",
+            create_autospec(integrations_db.is_integration_epoch_revoked, return_value=False),
+        ),
+        patch.object(
+            integrations_db,
+            "get_connection",
+            create_autospec(integrations_db.get_connection, return_value=conn_row),
+        ) as mock_get_conn,
+        patch.object(
+            md_mail,
+            "ensure_fresh_access_token",
+            create_autospec(md_mail.ensure_fresh_access_token, return_value=refreshed_user),
+        ) as mock_fresh,
+        patch.object(
+            md_mail_router,
+            "get_router_public_mailbox_client",
+            create_autospec(md_mail_router.get_router_public_mailbox_client, return_value=pub_client),
+        ),
+    ):
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Refresh ONLY tenant token (independent of user token)
+            r1 = await client.post(
+                "/api/v1/dalton/internal/market-digest/mail-token",
+                headers={"X-Dalton-Bridge-Token": admin_tok},
+                json={
+                    "mail_exchange_handle": dual_handle,
+                    "refresh_user": False,
+                    "refresh_tenant": True,
+                    "check_only": False,
+                    "seen_auth_epoch": 5,
+                },
+            )
+            assert r1.status_code == 200
+            assert r1.headers.get("cache-control") == "no-store"
+            d1 = r1.json()
+            assert d1["ok"] is True
+            assert "user_mailbox" not in d1
+            assert d1["public_mailbox"]["tenant_access_token"] == "tenant-at-refreshed"
+            assert mock_fresh.call_count == 0
+
+            # 2. Refresh ONLY user token
+            r2 = await client.post(
+                "/api/v1/dalton/internal/market-digest/mail-token",
+                headers={"X-Dalton-Bridge-Token": admin_tok},
+                json={
+                    "mail_exchange_handle": dual_handle,
+                    "refresh_user": True,
+                    "refresh_tenant": False,
+                    "check_only": False,
+                    "seen_auth_epoch": 5,
+                    "seen_token_generation": 3,
+                },
+            )
+            assert r2.status_code == 200
+            d2 = r2.json()
+            assert d2["user_mailbox"]["access_token"] == "user-at-refreshed"
+            assert "public_mailbox" not in d2
+            assert mock_fresh.call_count == 1
+
+            # 3. Epoch rotated/disconnected -> 403 integration_epoch_revoked
+            mock_get_conn.return_value = _sample_feishu_conn_row(
+                owner_id, account_id="ou_owner_1", auth_epoch=6, status=IntegrationStatus.CONNECTED
+            )
+            r3 = await client.post(
+                "/api/v1/dalton/internal/market-digest/mail-token",
+                headers={"X-Dalton-Bridge-Token": admin_tok},
+                json={
+                    "mail_exchange_handle": dual_handle,
+                    "check_only": True,
+                    "seen_auth_epoch": 5,
+                },
+            )
+            assert r3.status_code == 403
+            assert r3.json()["code"] == "integration_epoch_revoked"
+
+            # 4. public_only works EVEN WHEN personal Feishu connection is disconnected!
+            mock_get_conn.return_value = None
+            r4 = await client.post(
+                "/api/v1/dalton/internal/market-digest/mail-token",
+                headers={"X-Dalton-Bridge-Token": admin_tok},
+                json={
+                    "mail_exchange_handle": pub_only_handle,
+                    "refresh_tenant": True,
+                    "check_only": False,
+                },
+            )
+            assert r4.status_code == 200
+            assert r4.json()["public_mailbox"]["tenant_access_token"] == "tenant-at-refreshed"
+
+            # 5. public_only refuses requesting user token
+            r5 = await client.post(
+                "/api/v1/dalton/internal/market-digest/mail-token",
+                headers={"X-Dalton-Bridge-Token": admin_tok},
+                json={
+                    "mail_exchange_handle": pub_only_handle,
+                    "refresh_user": True,
+                    "check_only": False,
+                },
+            )
+            assert r5.status_code == 403
+            assert r5.json()["code"] == "mode_forbids_user_token"
+
+
+# ---------------------------------------------------------------------------
+# 2. Parent UDS Read-Only Proxy: 403 write block, 7250s independent renewal,
+#    periodic epoch check, 1 req/s attachment rate limit, and _RUNTIME_KEYS strip
+# ---------------------------------------------------------------------------
+
+
+def test_uds_readonly_proxy_7250s_independent_refresh_write_block_and_epoch_wipe() -> None:
+    proxy_mod = _load_module(
+        "test_feishu_mail_uds_proxy_mod",
+        SCRIPTS_DIR / "feishu_mail_uds_proxy.py",
+    )
+    fake_now = [1_700_000_000.0]
+    slept: list[float] = []
+    backend_calls: list[dict[str, Any]] = []
+    feishu_calls: list[tuple[str, str, str]] = []
+
+    def _fake_http_json(
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        body: dict[str, Any] | None = None,
+        timeout: float = 25.0,
+    ) -> tuple[int, dict[str, Any]]:
+        if url.endswith("/mail-token"):
+            assert body is not None
+            backend_calls.append(dict(body))
+            if body.get("check_only") and fake_now[0] >= 1_700_008_000.0:
+                return 403, {"ok": False, "code": "integration_epoch_revoked"}
+            resp: dict[str, Any] = {"ok": True, "epoch_valid": True}
+            if body.get("refresh_tenant"):
+                resp["public_mailbox"] = {
+                    "tenant_access_token": f"tenant-new-{int(fake_now[0])}",
+                    "expires_at": fake_now[0] + 7200.0,
+                    "mailbox_id": "funda@everflowinv.com",
+                }
+            if body.get("refresh_user"):
+                resp["user_mailbox"] = {
+                    "access_token": f"user-new-{int(fake_now[0])}",
+                    "expires_at": fake_now[0] + 7200.0,
+                    "mailbox_id": "me",
+                    "auth_epoch": 5,
+                    "token_generation": 9,
+                }
+            return 200, resp
+        feishu_calls.append((method, url, headers.get("Authorization", "")))
+        return 200, {"code": 0, "data": {"items": [], "has_more": False}}
+
+    bundle = {
+        "mode": "dual_feishu",
+        "run_mode": "production",
+        "ingest_backend": "feishu_mail",
+        "production_source": "feishu_mail",
+        "shadow_source": None,
+        "mail_exchange_handle": "signed-handle-abc",
+        "user_mailbox": {
+            "access_token": "user-init-at",
+            "expires_at": fake_now[0] + 7200.0,
+            "mailbox_id": "me",
+            "auth_epoch": 5,
+            "token_generation": 1,
+        },
+        "public_mailbox": {
+            "tenant_access_token": "tenant-init-at",
+            "expires_at": fake_now[0] + 2000.0,  # 33 min initial remaining lifetime (§7.1(2) item 5)
+            "mailbox_id": "funda@everflowinv.com",
+        },
+    }
+
+    with proxy_mod.FeishuMailReadOnlyUdsProxy(
+        bundle,
+        backend_base_url="http://backend.local",
+        admin_token="adm-tok",
+        http_json_fn=_fake_http_json,
+        clock_fn=lambda: fake_now[0],
+        sleep_fn=lambda s: slept.append(s),
+    ) as proxy:
+        desc = proxy.child_descriptor()
+        # Verify 0600 UDS socket was created
+        sock_p = Path(desc["uds_socket_path"])
+        assert sock_p.exists()
+        assert (sock_p.stat().st_mode & 0o777) == 0o600
+        # Child descriptor contains ZERO tokens or admin secrets
+        dumped = json.dumps(desc)
+        assert "user-init-at" not in dumped
+        assert "tenant-init-at" not in dumped
+        assert "adm-tok" not in dumped
+        assert "signed-handle-abc" not in dumped
+
+        def _req(action: str, mailbox: str = "", params: dict[str, Any] | None = None) -> dict[str, Any]:
+            return proxy.handle_request(
+                {
+                    "session_secret": desc["session_secret"],
+                    "action": action,
+                    "mailbox": mailbox,
+                    "params": params or {},
+                }
+            )
+
+        # 1. Write / unknown action blocked with 403
+        for forbidden_action in ("send_message", "delete_message", "create_draft", "raw_post"):
+            r_write = _req(forbidden_action, mailbox="user")
+            assert r_write["ok"] is False and r_write["status"] == 403
+
+        # Mailbox override attempt blocked with 403
+        r_override = _req(
+            "list_messages",
+            mailbox="user",
+            params={"mailbox_id": "other@everflowinv.com"},
+        )
+        assert r_override["ok"] is False and r_override["status"] == 403
+
+        # 2. At t=+1750s (tenant remaining = 250s < 300s, user remaining = 5450s):
+        #    ONLY tenant refreshes!
+        fake_now[0] += 1750.0
+        r_pub = _req("list_messages", mailbox="public", params={"folder_id": "INBOX"})
+        assert r_pub["ok"] is True
+        assert any(c.get("refresh_tenant") is True and c.get("refresh_user") is False for c in backend_calls)
+        assert not any(c.get("refresh_user") is True for c in backend_calls)
+        assert "Bearer tenant-new-" in feishu_calls[-1][2]
+
+        # 3. At t=+7000s (user remaining = 200s < 300s, tenant remaining = 1950s):
+        #    ONLY user refreshes! (Covers > 7,200s shift seamlessly)
+        backend_calls.clear()
+        fake_now[0] += 5250.0
+        r_usr = _req("list_messages", mailbox="user", params={"folder_id": "INBOX"})
+        assert r_usr["ok"] is True
+        assert any(c.get("refresh_user") is True and c.get("refresh_tenant") is False for c in backend_calls)
+        assert "Bearer user-new-" in feishu_calls[-1][2]
+
+        # 4. At t=+7250s: still works with renewed tokens!
+        fake_now[0] += 250.0
+        r_still_ok = _req("list_folders", mailbox="user")
+        assert r_still_ok["ok"] is True
+
+        # 5. Attachment download URL enforces 1 req/s rate limit
+        _req("get_attachment_download_url", mailbox="user", params={"message_id": "m1", "attachment_ids": ["a1"]})
+        _req("get_attachment_download_url", mailbox="user", params={"message_id": "m1", "attachment_ids": ["a2"]})
+        assert any(s >= 0.9 for s in slept)
+
+        # 6. Epoch revocation wipes tokens and rejects all subsequent calls
+        fake_now[0] = 1_700_008_500.0
+        r_rev = _req("check_epoch")
+        assert r_rev["ok"] is False and r_rev["code"] == "integration_epoch_revoked"
+        assert proxy.is_revoked is True
+        assert proxy._user_token == "" and proxy._tenant_token == ""
+    assert not sock_p.exists()
+
+
+def test_market_digest_inputs_strips_mail_bundle_from_attempt_json(tmp_path: Path) -> None:
+    mdi = _load_module("test_market_digest_inputs_s2", SCRIPTS_DIR / "market_digest_inputs.py")
+    assert "mail_bundle" in mdi._RUNTIME_KEYS
+    attempt = {
+        "schema": mdi.SCHEMA,
+        "execution_id": uuid.uuid4().hex,
+        "period": "AM",
+        "started_hkt_date": "2026-11-28",
+        "mail_bundle": {
+            "user_mailbox": {"access_token": "SECRET_USER_TOK"},
+            "public_mailbox": {"tenant_access_token": "SECRET_TENANT_TOK"},
+        },
+    }
+    mdi._persist(tmp_path, attempt)
+    saved_file = tmp_path / "attempts" / "AM" / "2026-11-28.json"
+    raw_text = saved_file.read_text(encoding="utf-8")
+    assert "SECRET_USER_TOK" not in raw_text
+    assert "SECRET_TENANT_TOK" not in raw_text
+    assert "mail_bundle" not in raw_text
+    # Still restored in memory after persist
+    assert "mail_bundle" in attempt
+
+
+@pytest.mark.asyncio
+async def test_bridge_prepare_accepts_legacy_2key_and_v2_mail_bundle(tmp_path: Path) -> None:
+    bridge_mod = _load_module("test_bridge_s2_prepare", SCRIPTS_DIR / "researchdata_bridge.py")
+    cfg = SimpleNamespace(
+        admin_token="adm-tok-123",
+        backend_internal_url="http://backend.local",
+        market_digest_state_root=tmp_path,
+        market_digest_prepare_config=tmp_path / "prepare.json",
+    )
+    bridge = object.__new__(bridge_mod.ResearchDataBridge)
+    bridge.cfg = cfg
+
+    exec_id = str(uuid.uuid4())
+    loaded_cfg = SimpleNamespace(state_root=tmp_path)
+    captured_calls: list[dict[str, Any]] = []
+
+    def _fake_prepare(config: Any, period: str, execution_id: str, **kwargs: Any) -> dict[str, Any]:
+        captured_calls.append({"period": period, "execution_id": execution_id, **kwargs})
+        return {
+            "schema": 1,
+            "ok": True,
+            "usable": True,
+            "preparation_status": "ready",
+            "period": period,
+            "started_hkt_date": "2026-11-28",
+            "authoritative_date": "2026-11-28",
+            "execution_id": uuid.uuid4().hex,
+            "automation_execution_id": execution_id,
+        }
+
+    with (
+        patch.object(bridge_mod, "_load_market_digest_prepare_config", return_value=loaded_cfg),
+        patch.object(bridge_mod, "_call_prepare_execution_inputs", side_effect=_fake_prepare),
+    ):
+        # 1. Legacy 2-key request still accepted
+        st1, p1 = await bridge.handle_market_digest_prepare(
+            {"period": "AM", "automation_execution_id": exec_id}
+        )
+        assert st1 == 200 and p1["ok"] is True
+        assert "mail_bundle" not in captured_calls[-1]
+
+        # 2. v2 schema_version=2 request accepted & mail_bundle forwarded
+        v2_body = {
+            "schema_version": 2,
+            "period": "PM",
+            "automation_execution_id": exec_id,
+            "mail_bundle": {
+                "mode": "public_only",
+                "run_mode": "production",
+                "production_source": "legacy_gws_plus_feishu_public",
+                "shadow_source": None,
+                "ingest_backend": "legacy_gws_plus_feishu_public",
+                "mail_exchange_handle": "h.sig",
+                "user_mailbox": None,
+                "public_mailbox": {
+                    "tenant_access_token": "t-at",
+                    "expires_at": 1_800_000_000,
+                    "mailbox_id": "funda@everflowinv.com",
+                },
+            },
+        }
+        st2, p2 = await bridge.handle_market_digest_prepare(v2_body)
+        assert st2 == 200 and p2["ok"] is True
+        assert captured_calls[-1]["mail_bundle"]["mode"] == "public_only"
+        assert captured_calls[-1]["backend_base_url"] == "http://backend.local"
+
+        # 3. Unknown key rejected with 400
+        st3, p3 = await bridge.handle_market_digest_prepare({**v2_body, "extra": 1})
+        assert st3 == 400 and p3["code"] == "unknown_field"
+
+        # 4. Mismatched user_mailbox in public_only rejected with 400
+        bad_v2 = {
+            **v2_body,
+            "mail_bundle": {**v2_body["mail_bundle"], "user_mailbox": {"access_token": "x"}},
+        }
+        st4, p4 = await bridge.handle_market_digest_prepare(bad_v2)
+        assert st4 == 400 and p4["code"] == "invalid_mail_bundle"
+
+
+# ---------------------------------------------------------------------------
+# 3. Backfill Dedupe Keys, Min-of-3 Initial Watermark, Independent Page Budgets
+# ---------------------------------------------------------------------------
+
+
+def test_backfill_dedupe_keys_two_levels_and_idempotency(tmp_path: Path) -> None:
+    fmi = _load_module("test_fmi_backfill", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    db_path = tmp_path / "vectors.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE email_chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            date TEXT NOT NULL,
+            email_id TEXT,
+            message_id TEXT,
+            sender TEXT,
+            subject TEXT,
+            chunk_index INTEGER,
+            content TEXT NOT NULL,
+            embedding BLOB
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO email_chunks (date, email_id, message_id, sender, subject, chunk_index, content) VALUES (?,?,?,?,?,?,?)",
+        ("2026-11-25", "gmail-1", None, "gs@gs.com", "Note 1", 0, "From: gs@gs.com\nSubject: Note 1\n\nFirst para."),
+    )
+    conn.execute(
+        "INSERT INTO email_chunks (date, email_id, message_id, sender, subject, chunk_index, content) VALUES (?,?,?,?,?,?,?)",
+        ("2026-11-25", "gmail-2", None, "ms@ms.com", "Note 2", 0, "From: ms@ms.com\nSubject: Note 2\n\nBody without Message-ID."),
+    )
+    conn.commit()
+
+    def _fake_gws_meta(eid: str) -> dict[str, Any]:
+        if eid == "gmail-1":
+            return {"payload": {"headers": [{"name": "Message-ID", "value": " <ABC-123@GS.COM> "}]}}
+        raise RuntimeError("deleted in gmail")
+
+    r1 = fmi.backfill_dedupe_keys(conn, gws_get_metadata_fn=_fake_gws_meta)
+    assert r1["ok"] is True
+    assert r1["backfilled_rfc"] == 1
+    assert r1["backfilled_sha256"] == 1
+
+    # Verify email_chunks.message_id was backfilled for gmail-1
+    mid1 = conn.execute("SELECT message_id FROM email_chunks WHERE email_id='gmail-1'").fetchone()[0]
+    assert mid1 == "abc-123@gs.com"
+
+    # Verify lookup matches RFC for gmail-1 and canonical body SHA-256 for gmail-2
+    assert fmi.lookup_ingested_dedupe(conn, rfc_message_id="<ABC-123@gs.com>", body_sha256="irrelevant") is not None
+    expected_sha2 = fmi.canonical_body_sha256("Body without Message-ID.")
+    assert fmi.lookup_ingested_dedupe(conn, rfc_message_id="", body_sha256=expected_sha2) is not None
+
+    # Idempotent second run
+    r2 = fmi.backfill_dedupe_keys(conn, gws_get_metadata_fn=_fake_gws_meta)
+    assert r2["already_present"] == 2
+    assert r2["backfilled_rfc"] == 0
+    assert r2["backfilled_sha256"] == 0
+    conn.close()
+
+
+def test_initial_watermark_min_of_three_and_two_segment_independent_page_budgets(
+    tmp_path: Path,
+) -> None:
+    fmi = _load_module("test_fmi_scan", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    vec_conn = sqlite3.connect(str(tmp_path / "vectors.db"))
+    vec_conn.execute(
+        "CREATE TABLE email_chunks (id INTEGER PRIMARY KEY, date TEXT, created_at TEXT)"
+    )
+    fmi.ensure_dedupe_table(vec_conn)
+
+    now_ms = int(datetime(2026, 11, 28, 12, 0, tzinfo=UTC).timestamp() * 1000)
+    # Prod last batch was 5 days ago (e.g. market holiday / downtime), shadow had an unmerged Feishu-only mail 6 days ago!
+    prod_ts = datetime(2026, 11, 23, 12, 0, tzinfo=UTC)
+    shadow_only_ms = int(datetime(2026, 11, 22, 10, 0, tzinfo=UTC).timestamp() * 1000)
+    vec_conn.execute(
+        "INSERT INTO email_chunks (date, created_at) VALUES (?, ?)",
+        ("2026-11-23", prod_ts.isoformat()),
+    )
+    vec_conn.commit()
+
+    shadow_ledger = fmi.FeishuLedger(fmi.shadow_ledger_path(tmp_path))
+    shadow_ledger.upsert_message(
+        mailbox_key="user",
+        feishu_message_id="f-only-1",
+        source_type="sales-notes",
+        dedupe_key="rfc:feishu-only@gs.com",
+        rfc_message_id="feishu-only@gs.com",
+        internal_date_ms=shadow_only_ms,
+        status="shadow_recorded",
+    )
+
+    wm = fmi.compute_initial_production_watermark_ms(tmp_path, vec_conn, "user", now_ms=now_ms)
+    # Candidate 1: now - 48h (Nov 26 12:00)
+    # Candidate 2: prod_ts - 48h (Nov 21 12:00) -> EARLIEST!
+    # Candidate 3: shadow_only_ms - 1h (Nov 22 09:00)
+    assert wm == int(prod_ts.timestamp() * 1000) - fmi.OVERLAP_48H_MS
+
+    # If shadow_only is even earlier (Nov 20 10:00), shadow_only - 1h wins!
+    earlier_shadow_ms = int(datetime(2026, 11, 20, 10, 0, tzinfo=UTC).timestamp() * 1000)
+    shadow_ledger.upsert_message(
+        mailbox_key="user",
+        feishu_message_id="f-only-0",
+        source_type="sales-notes",
+        dedupe_key="rfc:feishu-earlier@gs.com",
+        rfc_message_id="feishu-earlier@gs.com",
+        internal_date_ms=earlier_shadow_ms,
+        status="shadow_recorded",
+    )
+    wm2 = fmi.compute_initial_production_watermark_ms(tmp_path, vec_conn, "user", now_ms=now_ms)
+    assert wm2 == earlier_shadow_ms - fmi.SHADOW_ONLY_LOOKBACK_1H_MS
+    vec_conn.close()
+
+    # ---- Two-segment independent page budgets (max_top_pages=2, max_backfill_pages=2) ----
+    prod_ledger = fmi.FeishuLedger(fmi.prod_ledger_path(tmp_path))
+    base_ms = 1_700_000_000_000
+    initial_wm = base_ms - 10 * 3600 * 1000  # floor = initial_wm - 48h = base_ms - 58h
+
+    # Construct 6 pages of backlog + newly arriving top mail on shift 2
+    pages_shift1 = {
+        None: (["m1", "m2"], "p2", True),
+        "p2": (["m3", "m4"], "p3", True),
+        "p3": (["m5", "m6"], "p4", True),
+        "p4": (["m7", "m8"], "p5", True),
+        "p5": (["m9", "m10"], "p6", True),
+        "p6": (["m11"], None, False),
+    }
+    ts_map = {
+        "m_new1": base_ms + 3600 * 1000,
+        "m1": base_ms,
+        "m2": base_ms - 1 * 3600 * 1000,
+        "m3": base_ms - 5 * 3600 * 1000,
+        "m4": base_ms - 10 * 3600 * 1000,
+        "m5": base_ms - 20 * 3600 * 1000,
+        "m6": base_ms - 30 * 3600 * 1000,
+        "m7": base_ms - 40 * 3600 * 1000,
+        "m8": base_ms - 50 * 3600 * 1000,
+        "m9": base_ms - 55 * 3600 * 1000,
+        "m10": base_ms - 60 * 3600 * 1000,  # crosses floor (base_ms - 58h)!
+        "m11": base_ms - 70 * 3600 * 1000,
+    }
+
+    fake_proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    current_pages = [pages_shift1]
+
+    def _list_msgs(_mb: str, *, folder_id: str = "INBOX", page_size: int = 20, page_token: str | None = None) -> dict[str, Any]:
+        items, nxt, has_more = current_pages[0][page_token]
+        return {"items": items, "page_token": nxt or "", "has_more": has_more}
+
+    fake_proxy.list_messages.side_effect = _list_msgs
+
+    seen_shift1: list[str] = []
+    res1 = fmi.scan_mailbox_folder(
+        proxy=fake_proxy,
+        ledger=prod_ledger,
+        mailbox_key="user",
+        folder_id="INBOX",
+        initial_watermark_ms=initial_wm,
+        max_top_pages=2,
+        max_backfill_pages=2,
+        on_message_id=lambda mid: (seen_shift1.append(mid) or ts_map[mid]),
+    )
+    # Shift 1: Segment 1 consumed 2 top pages (p1, p2) -> initialized backfill at p3;
+    # Segment 2 consumed 2 backfill pages (p3, p4) -> saved backfill cursor at p5!
+    assert res1["top_pages"] == 2
+    assert res1["backfill_pages"] == 2
+    assert res1["more_unfetched"] is True
+    cur1 = prod_ledger.get_cursor("user", "INBOX")
+    assert cur1 is not None
+    assert cur1["backfill_page_token"] == "p5"
+    assert cur1["candidate_new_watermark_ms"] == base_ms
+    assert cur1["watermark_internal_date_ms"] == initial_wm  # NOT advanced yet!
+
+    # Shift 2: New top mail arrived ("m_new1"), followed by m1 (reaches candidate - 10min junction!)
+    pages_shift2 = {
+        None: (["m_new1", "m2"], "p_top2", True),  # m2 is 1h before base_ms -> crosses junction!
+        "p5": (["m9", "m10"], "p6", True),  # m10 crosses backfill floor!
+        "p6": (["m11"], None, False),
+    }
+    current_pages[0] = pages_shift2
+    seen_shift2: list[str] = []
+    res2 = fmi.scan_mailbox_folder(
+        proxy=fake_proxy,
+        ledger=prod_ledger,
+        mailbox_key="user",
+        folder_id="INBOX",
+        initial_watermark_ms=initial_wm,
+        max_top_pages=2,
+        max_backfill_pages=2,
+        on_message_id=lambda mid: (seen_shift2.append(mid) or ts_map[mid]),
+    )
+    assert "m_new1" in seen_shift2
+    assert "m10" in seen_shift2
+    assert res2["more_unfetched"] is False
+    cur2 = prod_ledger.get_cursor("user", "INBOX")
+    assert cur2 is not None
+    # Both top junction & backfill floor reached -> watermark advances to m_new1 & cursors cleared!
+    assert cur2["watermark_internal_date_ms"] == ts_map["m_new1"]
+    assert cur2["top_resume_page_token"] is None
+    assert cur2["backfill_page_token"] is None
+    assert cur2["candidate_new_watermark_ms"] is None
+
+
+# ---------------------------------------------------------------------------
+# 4. 3-Stage Idempotent Commit (including STAGE_IMAGE_QUEUE crash replay),
+#    funda_ai.Store.index_pending backlog retry, shadow compare & rollback relabel
+# ---------------------------------------------------------------------------
+
+
+def test_3stage_commit_crash_replay_before_and_after_image_queue_and_index_pending(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+
+    cli = _load_module("test_md_cli_s2_3stage", MD_CLI_PATH)
+    cli.DATA_ROOT = tmp_path
+    cli.WORKSPACE = tmp_path
+    cli.DB_PATH = tmp_path / "skills" / "market-digest" / "vectors.db"
+    cli.DIGEST_OUTPUT_DIR = tmp_path / "skills" / "market-digest" / "output"
+    cli.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cli.DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    fmi = cli.feishu_ingest_helpers()
+    import funda_ai
+
+    png = _make_png_bytes()
+    sales_eml = _make_eml_bytes(
+        sender="analyst@gs.com",
+        subject="GS Semi Update",
+        body_text="AI server demand remains strong.",
+        message_id="<gs-semi-1@gs.com>",
+        html_body='<html><body><p>Chart:</p><img src="cid:chart1" width="400" height="300"/></body></html>',
+        inline_png_cid="chart1",
+        inline_png_bytes=png,
+    )
+    funda_eml = _make_eml_bytes(
+        sender="fundaai@substack.com",
+        subject="FUNDA AI Weekly Deep Dive",
+        body_text="Detailed analysis https://fundaai.substack.com/p/weekly-deep-dive",
+        message_id="<funda-1@substack.com>",
+        x_mailgun_vars='{"category":"post"}',
+        html_body='<html><body><a href="https://fundaai.substack.com/p/weekly-deep-dive">Read</a><img src="cid:fchart1" width="400" height="300"/></body></html>',
+        inline_png_cid="fchart1",
+        inline_png_bytes=png,
+    )
+
+    now_ms = int(datetime(2026, 11, 28, 10, 0, tzinfo=UTC).timestamp() * 1000)
+    details = {
+        ("user", "u-msg-1"): {
+            "message_id": "u-msg-1",
+            "internal_date": str(now_ms),
+            "raw": _make_b64url(sales_eml),
+            "attachments": [],
+        },
+        ("public", "p-msg-1"): {
+            "message_id": "p-msg-1",
+            "internal_date": str(now_ms + 1000),
+            "raw": _make_b64url(funda_eml),
+            "attachments": [],
+        },
+    }
+
+    fake_proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    fake_proxy.list_messages.side_effect = lambda mb, **_kw: {
+        "items": ["u-msg-1"] if mb == "user" else ["p-msg-1"],
+        "has_more": False,
+        "page_token": "",
+    }
+    fake_proxy.get_message.side_effect = lambda mb, mid: details[(mb, mid)]
+    fake_proxy.check_epoch.return_value = None
+
+    cfg = {
+        "email_sources": {"domains": ["gs.com"], "priority_senders": ["gs"]},
+        "embedding": {"model": "gemini-embedding-2-preview"},
+        "gmail": {"label_name": "MARKET-DIGEST", "label_id": "Label_1", "max_results": 50},
+    }
+    vec_conn = cli.init_db()
+    out_file = cli.DIGEST_OUTPUT_DIR / "digest_2026-11-28_AM.json"
+
+    fake_embed = lambda texts, _cfg: [[0.1] * funda_ai.DIMS for _ in texts]
+
+    # Inject crash BEFORE STAGE_IMAGE_QUEUE -> neither dedupe nor committed should be written!
+    def _fault_before_img(point: str) -> None:
+        if point == "before_stage_image_queue":
+            raise RuntimeError("injected crash before STAGE_IMAGE_QUEUE")
+
+    with patch.object(cli, "embed_texts", side_effect=fake_embed):
+        with pytest.raises(RuntimeError, match="injected crash before STAGE_IMAGE_QUEUE"):
+            cli._run_feishu_production_mailboxes(
+                proxy=fake_proxy,
+                mailboxes=["user"],
+                config=cfg,
+                date_str="2026-11-28",
+                period="AM",
+                out_file=out_file,
+                prior_emails=[],
+                prior_chunks=0,
+                vec_conn=vec_conn,
+                inject_fault_fn=_fault_before_img,
+            )
+
+    prod_ledger = fmi.FeishuLedger(fmi.prod_ledger_path(tmp_path))
+    rec_mid = prod_ledger.get_message("user", "u-msg-1")
+    assert rec_mid is not None
+    assert rec_mid["status"] == "in_progress"
+    assert rec_mid["stage_mask"] == fmi.STAGE_EMAIL_CHUNKS
+    assert fmi.lookup_ingested_dedupe(vec_conn, rfc_message_id="<gs-semi-1@gs.com>", body_sha256="") is None
+    assert list((tmp_path / "state" / "research-images" / "queue").glob("*.json")) == []
+
+    # Inject crash AFTER STAGE_IMAGE_QUEUE (before STAGE_DIGEST_SNAPSHOT) -> Step 0 replays stage 2, stops before 3
+    def _fault_after_img(point: str) -> None:
+        if point == "after_stage_image_queue":
+            raise RuntimeError("injected crash after STAGE_IMAGE_QUEUE")
+
+    with patch.object(cli, "embed_texts", side_effect=fake_embed):
+        with pytest.raises(RuntimeError, match="injected crash after STAGE_IMAGE_QUEUE"):
+            cli._run_feishu_production_mailboxes(
+                proxy=fake_proxy,
+                mailboxes=["user"],
+                config=cfg,
+                date_str="2026-11-28",
+                period="AM",
+                out_file=out_file,
+                prior_emails=[],
+                prior_chunks=0,
+                vec_conn=vec_conn,
+                inject_fault_fn=_fault_after_img,
+            )
+    # Queue JSON was durably persisted; still not marked committed yet!
+    assert len(list((tmp_path / "state" / "research-images" / "queue").glob("*.json"))) == 1
+    assert prod_ledger.get_message("user", "u-msg-1")["status"] == "in_progress"
+
+    # Next run with no fault: Step 0 completes u-msg-1 AND processes public p-msg-1 (funda-ai)!
+    with patch.object(cli, "embed_texts", side_effect=fake_embed):
+        res = cli._run_feishu_production_mailboxes(
+            proxy=fake_proxy,
+            mailboxes=["user", "public"],
+            config=cfg,
+            date_str="2026-11-28",
+            period="AM",
+            out_file=out_file,
+            prior_emails=[],
+            prior_chunks=0,
+            vec_conn=vec_conn,
+        )
+    assert len(res["emails"]) == 2
+    assert prod_ledger.get_message("user", "u-msg-1")["status"] == "committed"
+    assert prod_ledger.get_message("public", "p-msg-1")["status"] == "committed"
+    assert fmi.lookup_ingested_dedupe(vec_conn, rfc_message_id="<gs-semi-1@gs.com>", body_sha256="") is not None
+    assert fmi.lookup_ingested_dedupe(vec_conn, rfc_message_id="<funda-1@substack.com>", body_sha256="") is not None
+    # Both sales-notes and funda-ai image jobs persisted in queue
+    assert len(list((tmp_path / "state" / "research-images" / "queue").glob("*.json"))) == 2
+
+    # funda_ai.Store.index_pending: simulate transient embedding failure -> returns partial;
+    # next shift with 0 new emails still retries and completes indexing!
+    with patch.object(cli, "embed_texts", side_effect=RuntimeError("gemini 503")):
+        funda_fail = cli.run_funda_index_pending(cfg, received_count=1)
+    assert funda_fail["ok"] is False and funda_fail["status"] == "partial"
+
+    with patch.object(cli, "embed_texts", side_effect=fake_embed):
+        funda_retry = cli.run_funda_index_pending(cfg, received_count=0)
+    assert funda_retry["ok"] is True
+    assert funda_retry["status"] == "ok"
+    assert funda_retry["indexed_this_run"] == 1
+    vec_conn.close()
+
+
+def test_shadow_ledger_isolation_user_prod_plus_public_shadow_and_rollback_relabel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+
+    cli = _load_module("test_md_cli_s2_shadow", MD_CLI_PATH)
+    cli.DATA_ROOT = tmp_path
+    cli.WORKSPACE = tmp_path
+    cli.DB_PATH = tmp_path / "skills" / "market-digest" / "vectors.db"
+    cli.DIGEST_OUTPUT_DIR = tmp_path / "skills" / "market-digest" / "output"
+    cli.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cli.DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    fmi = cli.feishu_ingest_helpers()
+    funda_eml = _make_eml_bytes(
+        sender="fundaai@substack.com",
+        subject="FUNDA Note",
+        body_text="Research insight.",
+        message_id="<funda-shadow-1@substack.com>",
+    )
+    now_ms = int(datetime(2026, 11, 28, 10, 0, tzinfo=UTC).timestamp() * 1000)
+    fake_proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    fake_proxy.list_messages.return_value = {"items": ["pub-1"], "has_more": False, "page_token": ""}
+    fake_proxy.get_message.return_value = {
+        "message_id": "pub-1",
+        "internal_date": str(now_ms),
+        "raw": _make_b64url(funda_eml),
+        "attachments": [],
+    }
+    cfg = {"email_sources": {"domains": ["gs.com"], "priority_senders": ["gs"]}}
+
+    # Shadow run writes ONLY to feishu_shadow_ledger.sqlite, NOT feishu_ledger.sqlite!
+    shadow_sum = cli._run_feishu_shadow_mailboxes(
+        proxy=fake_proxy,
+        shadow_mailboxes=["public"],
+        config=cfg,
+        date_str="2026-11-28",
+        period="AM",
+        prod_compare_items=[
+            {
+                "id": "feishu:user:u1",
+                "source_type": "funda-ai",
+                "rfc_message_id": "funda-shadow-1@substack.com",
+                "body_sha256": fmi.canonical_body_sha256("Research insight."),
+                "image_count": 0,
+            },
+            {
+                "id": "feishu:user:u2",
+                "source_type": "sales-notes",
+                "rfc_message_id": "sales-only@gs.com",
+                "body_sha256": "abc",
+                "image_count": 0,
+            },
+        ],
+        ingest_backend="feishu_user_prod_plus_public_shadow",
+    )
+    assert shadow_sum["all_green"] is True
+    assert shadow_sum["matched_by_rfc"] == 1
+    assert shadow_sum["prod_only_count"] == 0  # sales-notes ignored when comparing public_only shadow
+    assert fmi.shadow_ledger_path(tmp_path).is_file()
+    assert not fmi.prod_ledger_path(tmp_path).exists()
+
+    # Rollback dedupe + relabel test: Gmail returns an email already in ingested_mail_dedupe
+    vec_conn = cli.init_db()
+    fmi.record_ingested_dedupe(
+        vec_conn,
+        dedupe_key="rfc:already-feishu@gs.com",
+        gmail_email_id=None,
+        rfc_message_id="already-feishu@gs.com",
+        body_sha256="deadbeef",
+        source_channel="feishu_user",
+        source_msg_id="user:u99",
+    )
+    gmail_batch = [
+        {
+            "id": "gm-dup-1",
+            "from": "a@gs.com",
+            "subject": "Dup",
+            "body": "Body",
+            "_mime_payload": {"payload": {"headers": [{"name": "Message-ID", "value": "<already-feishu@gs.com>"}]}},
+        },
+        {
+            "id": "gm-new-2",
+            "from": "a@gs.com",
+            "subject": "New",
+            "body": "Fresh body",
+            "_mime_payload": {"payload": {"headers": [{"name": "Message-ID", "value": "<brand-new@gs.com>"}]}},
+        },
+    ]
+    kept, relabel_ids = cli._filter_gmail_dedupe(gmail_batch, vec_conn)
+    assert [e["id"] for e in kept] == ["gm-new-2"]
+    assert relabel_ids == ["gm-dup-1"]
+    vec_conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. research_image_ingest: kind=='feishu' via UDS proxy & channel_paused
+# ---------------------------------------------------------------------------
+
+
+def test_research_image_ingest_feishu_proxy_and_channel_paused_preserves_attempts(
+    tmp_path: Path,
+) -> None:
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+    import research_images
+    import research_image_ingest
+
+    proxy_mod = _load_module("test_uds_proxy_img", SCRIPTS_DIR / "feishu_mail_uds_proxy.py")
+    png_bytes = _make_png_bytes()
+
+    store = research_images.ImageStore(tmp_path)
+    # Stub embedding so zero external network calls happen
+    import numpy as np
+
+    store.embed = lambda **_kw: np.ones(research_images.DIMS, dtype=np.float32)
+
+    feishu_job_payload = {
+        "mime_payload": {"payload": {"mimeType": "text/plain", "headers": [], "body": {}}},
+        "mailbox_key": "user",
+        "feishu_message_id": "fm-img-1",
+        "attachments": [
+            {"id": "att-1", "filename": "revenue_chart.png", "mime_type": "image/png", "cid": ""}
+        ],
+    }
+    enq = research_images.enqueue(
+        "sales-notes",
+        "feishu:user:fm-img-1",
+        "feishu",
+        feishu_job_payload,
+        {"title": "Chart Note", "date": "2026-11-28", "original_source": "gs@gs.com"},
+        root=tmp_path,
+    )
+    job_file = tmp_path / "state" / "research-images" / "queue" / f"{enq['job']}.json"
+
+    # 1. During rollback (proxy_ctx=None), kind=='feishu' marks channel_paused and preserves attempts == 0!
+    res_paused = research_image_ingest.process(store, source="sales-notes", proxy_ctx=None)
+    assert res_paused["ok"] is True
+    assert res_paused["paused"] == 1
+    assert res_paused["errors"] == 0
+    saved_job = json.loads(job_file.read_text(encoding="utf-8"))
+    assert saved_job["attempts"] == 0
+    assert saved_job["results"]["feishu_att:att-1"]["status"] == "channel_paused"
+
+    # 2. When Feishu proxy is active, downloads via parent UDS proxy in memory & indexes!
+    def _fake_http_json(method: str, url: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+        assert "attachments/download_url" in url
+        return 200, {"code": 0, "data": {"download_urls": [{"download_url": "https://feishu.cdn/signed"}]}}
+
+    def _fake_http_bytes(url: str, **_kw: Any) -> tuple[int, bytes]:
+        assert url == "https://feishu.cdn/signed"
+        return 200, png_bytes
+
+    bundle = {
+        "mode": "user_only",
+        "run_mode": "production",
+        "ingest_backend": "feishu_user_only",
+        "production_source": "feishu_user_only",
+        "shadow_source": None,
+        "mail_exchange_handle": "h",
+        "user_mailbox": {"access_token": "u-at", "expires_at": 9_999_999_999, "mailbox_id": "me"},
+        "public_mailbox": None,
+    }
+    proxy = proxy_mod.FeishuMailReadOnlyUdsProxy(
+        bundle,
+        http_json_fn=_fake_http_json,
+        http_bytes_fn=_fake_http_bytes,
+    )
+    desc = {
+        **proxy.child_descriptor(),
+        "uds_socket_path": "/tmp/inproc-test.sock",
+    }
+
+    def _inproc_proxy_fetch(
+        proxy_ctx: dict[str, Any], mailbox_key: str, feishu_message_id: str, attachment_id: str
+    ) -> bytes:
+        resp = proxy.handle_request(
+            {
+                "session_secret": proxy_ctx["session_secret"],
+                "action": "get_attachment_download_url",
+                "mailbox": mailbox_key,
+                "params": {
+                    "message_id": feishu_message_id,
+                    "attachment_ids": [attachment_id],
+                    "download_bytes": True,
+                },
+            }
+        )
+        assert resp["ok"] is True
+        return base64.b64decode(resp["data"]["content_b64"].encode("ascii"))
+
+    with patch.object(
+        research_image_ingest,
+        "_call_feishu_attachment_proxy",
+        create_autospec(
+            research_image_ingest._call_feishu_attachment_proxy,
+            side_effect=_inproc_proxy_fetch,
+        ),
+    ):
+        res_ok = research_image_ingest.process(
+            store,
+            source="sales-notes",
+            proxy_ctx=desc,
+        )
+    assert res_ok["ok"] is True
+    assert res_ok["indexed"] == 1
+    assert res_ok["pending_jobs"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 6. Step 1 r4 Codex Prerequisite #2 Regression:
+#    Disconnect drain timeout raises LegacyGwsDeleteDrainTimeoutError &
+#    Bridge refuses events delete when fence arrives while lease is in flight
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r4_codex_prereq2_disconnect_drain_timeout_and_inflight_lease_fence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bridge_mod = _load_module("test_bridge_prereq2_s2", SCRIPTS_DIR / "researchdata_bridge.py")
+    cal_id = "tracker-cal@group.calendar.google.com"
+    owner_id = str(uuid.uuid4())
+    monkeypatch.setenv("DALTON_TRACKER_CALENDAR_OWNER_ID", owner_id)
+    monkeypatch.setenv("DALTON_GCAL_CALENDAR_ID", cal_id)
+
+    # A. Disconnect flow raises LegacyGwsDeleteDrainTimeoutError when revoked leases do NOT drain
+    with (
+        patch.object(
+            lc,
+            "_drain_revoked_legacy_gws_deletes",
+            create_autospec(
+                lc._drain_revoked_legacy_gws_deletes,
+                return_value={"revoked_count": 1, "bridge_notified": True, "drained": False, "remaining": 1},
+            ),
+        ),
+        patch.object(
+            lc.db,
+            "get_purge_ledger",
+            create_autospec(
+                lc.db.get_purge_ledger,
+                return_value=SimpleNamespace(
+                    purge_id="purge-timeout-1",
+                    user_id=owner_id,
+                    provider="google",
+                    service="calendar",
+                    oauth_client_id="cid",
+                    provider_account_id="sub-1",
+                    auth_epoch_upto=1,
+                    trigger_reason=lc.TriggerReason.USER_DISCONNECT,
+                    local_purge_status=lc.LocalPurgeStatus.RUNNING,
+                    remote_revoke_status=lc.RemoteRevokeStatus.PENDING,
+                    tracker_calendar_id=cal_id,
+                ),
+            ),
+        ),
+        patch.object(
+            lc.db,
+            "count_inflight_tracker_calendar_delete_leases",
+            create_autospec(lc.db.count_inflight_tracker_calendar_delete_leases, return_value=1),
+        ),
+    ):
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def _fake_lock(_pid: str) -> Any:
+            yield True
+
+        with patch("src.dalton.services.integration_data_purge.try_purge_ledger_lock", _fake_lock):
+            with pytest.raises(lc.LegacyGwsDeleteDrainTimeoutError) as exc_info:
+                await lc.finish_disconnect_locked("purge-timeout-1")
+    assert exc_info.value.remaining == 1
+    assert exc_info.value.purge_id == "purge-timeout-1"
+
+    # B. Bridge refuses `events delete` when fence arrives while lease acquisition is still in flight
+    cfg = SimpleNamespace(
+        admin_token="adm-tok",
+        backend_internal_url="http://backend.local",
+    )
+    bridge = object.__new__(bridge_mod.ResearchDataBridge)
+    bridge.cfg = cfg
+    bridge._gcal_http = None
+    bridge._inflight_gcal_deletes = {}
+    bridge._revoked_gcal_delete_leases = bridge_mod.OrderedDict()
+    bridge._fenced_gcal_calendars = {}
+    bridge._fenced_gcal_all_ts = 0.0
+
+    lease_entered = asyncio.Event()
+    release_lease = asyncio.Event()
+    delete_invoked = False
+    released_leases: list[str] = []
+
+    async def _fake_gcal_invoke(argv: list[str], _timeout: float, **_kw: Any) -> tuple[Any, Any]:
+        nonlocal delete_invoked
+        if "get" in argv:
+            return {
+                "id": "evt-1",
+                "summary": "NVIDIA (NVDA) Earnings — Q3 FY27",
+                "description": "Created by Dalton earnings tracker",
+            }, None
+        if "delete" in argv:
+            delete_invoked = True
+            return {}, None
+        raise AssertionError(argv)
+
+    async def _slow_acquire(*_a: Any, **_kw: Any) -> tuple[str | None, Any]:
+        lease_entered.set()
+        await release_lease.wait()
+        return "lease-inflight-1", None
+
+    async def _fake_release(lid: str, *_a: Any, **_kw: Any) -> None:
+        released_leases.append(lid)
+
+    bridge._gcal_invoke = _fake_gcal_invoke
+    bridge._acquire_legacy_gws_delete_lease = _slow_acquire
+    bridge._release_legacy_gws_delete_lease = _fake_release
+
+    del_task = asyncio.create_task(
+        bridge._gcal_delete("gws", cal_id, {"event_id": "evt-1"}, 15.0, raw_caller_token="tok")
+    )
+    await asyncio.wait_for(lease_entered.wait(), timeout=5.0)
+    # Fence arrives for cal_id BEFORE the lease response returns!
+    fence_task = asyncio.create_task(
+        bridge.handle_tracker_calendar_legacy_gws_fence(
+            {"calendar_id": cal_id, "revoked_lease_ids": [], "drain_timeout_s": 2.0}
+        )
+    )
+    await asyncio.sleep(0.02)
+    release_lease.set()
+    del_res = await del_task
+    fence_status, fence_body = await fence_task
+
+    assert delete_invoked is False
+    assert del_res["ok"] is False
+    assert del_res["error_code"] == "tracker_reconcile_owner_disconnected"
+    assert released_leases == ["lease-inflight-1"]
+    assert fence_status == 200 and fence_body["drained"] is True
+
+
+@pytest.mark.asyncio
+async def test_market_digest_tools_prepare_legacy_vs_v2_and_read_epoch_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner_id = str(uuid.uuid4())
+    exec_id = str(uuid.uuid4())
+    monkeypatch.setenv("DALTON_MARKET_DIGEST_OWNER_ID", owner_id)
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "adm-secret-1")
+    monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", "legacy_gws")
+
+    posted: list[tuple[str, dict[str, Any]]] = []
+
+    async def _fake_post_json(path: str, body: dict[str, Any], timeout: float) -> tuple[int, dict[str, Any]]:
+        posted.append((path, dict(body)))
+        if path == md_tools._PREPARE_PATH:
+            return 200, {
+                "ok": True,
+                "usable": True,
+                "preparation_status": "ready",
+                "period": "AM",
+                "started_hkt_date": "2026-11-28",
+                "authoritative_date": "2026-11-28",
+                "execution_id": uuid.uuid4().hex,
+                "automation_execution_id": exec_id,
+                "batch_id": "AM/2026-11-28",
+                "hashes": {"input_sha256": "a" * 64},
+            }
+        return 200, {"ok": True}
+
+    tools = md_tools.create_market_digest_tools()
+    md_tool = tools[0]
+    ident = _sample_owner_identity(owner_id, exec_id)
+
+    with (
+        patch.object(md_tools, "_server_identity", create_autospec(md_tools._server_identity, return_value=ident)),
+        patch.object(md_tools, "is_internal_or_admin", create_autospec(md_tools.is_internal_or_admin, return_value=True)),
+        patch.object(
+            md_tools,
+            "authorize_market_digest_execution",
+            create_autospec(md_tools.authorize_market_digest_execution, return_value={"ok": True}),
+        ),
+        patch.object(md_tools, "_post_json", side_effect=_fake_post_json),
+    ):
+        # 1. Default legacy_gws sends exact 2-key body
+        out_raw = await md_tool.ainvoke(
+            {"period": "AM", "action": "prepare"},
+            config={"configurable": {}},
+        )
+        out = json.loads(out_raw)
+        assert out["ok"] is True
+        assert set(posted[-1][1]) == {"period", "automation_execution_id"}
+
+        # 2. If bound epoch is revoked before read, market_digest_inputs refuses with integration_epoch_revoked
+        with patch.object(
+            md_tools,
+            "verify_execution_bound_epoch_if_applicable",
+            create_autospec(
+                md_tools.verify_execution_bound_epoch_if_applicable,
+                side_effect=md_mail.MailExchangeError("integration_epoch_revoked", "Revoked."),
+            ),
+        ):
+            read_raw = await md_tool.ainvoke(
+                {"period": "AM", "action": "read"},
+                config={"configurable": {}},
+            )
+            read_out = json.loads(read_raw)
+            assert read_out["ok"] is False
+            assert read_out["code"] == "integration_epoch_revoked"
+

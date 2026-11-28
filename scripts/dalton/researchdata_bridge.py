@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import OrderedDict
 import copy
 import csv
 import difflib
@@ -8458,7 +8459,9 @@ class ResearchDataBridge:
         self._discord_http: Any = None
         self._gcal_http: Any = None
         self._inflight_gcal_deletes: dict[str, dict[str, dict[str, Any]]] = {}
-        self._revoked_gcal_delete_leases: set[str] = set()
+        self._revoked_gcal_delete_leases: OrderedDict[str, float] = OrderedDict()
+        self._fenced_gcal_calendars: dict[str, float] = {}
+        self._fenced_gcal_all_ts: float = 0.0
         self._discord_sleep: Any = asyncio.sleep
         self._alphaengine_cache: _ae_cache.AlphaEngineSearchCache | None = None
         self._inflight_searches: dict[str, dict[str, Any]] = {}
@@ -12485,32 +12488,38 @@ class ResearchDataBridge:
                 _GCAL_HINT_REFUSED,
                 "没有匹配",
             )
-        lease_id, lease_err = await self._acquire_legacy_gws_delete_lease(
-            timeout_s, raw_caller_token, calendar_id, event_id
-        )
-        if lease_err is not None:
-            return lease_err
-        entry_key = lease_id or f"local-{uuid.uuid4().hex}"
+        # Register pending delete entry BEFORE acquiring the lease so any disconnect
+        # fence arriving while the lease request is in flight (or immediately before
+        # spawn) marks this entry cancelled and refuses to issue `events delete`.
+        entry_key = f"pending-{uuid.uuid4().hex}"
+        lease_req_started = time.monotonic()
         entry: dict[str, Any] = {
-            "lease_id": lease_id or "",
+            "lease_id": "",
             "calendar_id": calendar_id,
             "event_id": event_id,
             "task": None,
             "cancelled": False,
             "done": asyncio.Event(),
         }
+        cal_bucket = self._inflight_gcal_deletes.setdefault(calendar_id, {})
+        cal_bucket[entry_key] = entry
+        lease_id: str | None = None
         try:
-            if lease_id and lease_id in self._revoked_gcal_delete_leases:
-                self._revoked_gcal_delete_leases.discard(lease_id)
-                return _gcal_failure(
-                    "tracker_reconcile_owner_disconnected",
-                    "tracker_reconcile_owner_disconnected",
-                    "财报属主已断开且尚未重连原日历，已中止旧通道删除日程。",
-                    "权限或额度",
-                )
-            cal_bucket = self._inflight_gcal_deletes.setdefault(calendar_id, {})
-            cal_bucket[entry_key] = entry
-            if entry["cancelled"]:
+            lease_id, lease_err = await self._acquire_legacy_gws_delete_lease(
+                timeout_s, raw_caller_token, calendar_id, event_id
+            )
+            if lease_err is not None:
+                return lease_err
+            entry["lease_id"] = lease_id or ""
+            fenced_ts = max(
+                self._fenced_gcal_all_ts,
+                self._fenced_gcal_calendars.get(calendar_id, 0.0),
+            )
+            if (
+                entry["cancelled"]
+                or (lease_id and lease_id in self._revoked_gcal_delete_leases)
+                or fenced_ts >= lease_req_started
+            ):
                 return _gcal_failure(
                     "tracker_reconcile_owner_disconnected",
                     "tracker_reconcile_owner_disconnected",
@@ -12547,17 +12556,18 @@ class ResearchDataBridge:
                 return delete_failure
             return {"ok": True, "status": "ok", "data": {"deleted": True, "id": event_id}}
         finally:
-            cal_bucket = self._inflight_gcal_deletes.get(calendar_id)
-            if cal_bucket is not None:
-                cal_bucket.pop(entry_key, None)
-                if not cal_bucket:
-                    self._inflight_gcal_deletes.pop(calendar_id, None)
-            entry["done"].set()
-            if lease_id:
-                self._revoked_gcal_delete_leases.discard(lease_id)
-                await self._release_legacy_gws_delete_lease(
-                    lease_id, raw_caller_token, calendar_id
-                )
+            try:
+                if lease_id:
+                    await self._release_legacy_gws_delete_lease(
+                        lease_id, raw_caller_token, calendar_id
+                    )
+            finally:
+                cur_bucket = self._inflight_gcal_deletes.get(calendar_id)
+                if cur_bucket is not None:
+                    cur_bucket.pop(entry_key, None)
+                    if not cur_bucket:
+                        self._inflight_gcal_deletes.pop(calendar_id, None)
+                entry["done"].set()
 
     async def _gcal_health_check(
         self,
@@ -12641,10 +12651,19 @@ class ResearchDataBridge:
         except (TypeError, ValueError):
             drain_timeout_s = 5.0
 
-        # Bound memory in case a lease was never observed locally.
-        if len(self._revoked_gcal_delete_leases) > 1024:
-            self._revoked_gcal_delete_leases.clear()
-        self._revoked_gcal_delete_leases.update(revoked_ids)
+        # Record fence timestamp per calendar (and bounded LRU of revoked lease IDs)
+        # so any delayed or concurrent lease response for this calendar refuses to
+        # spawn a new `events delete`.
+        now_mono = time.monotonic()
+        if calendar_id:
+            self._fenced_gcal_calendars[calendar_id] = now_mono
+        else:
+            self._fenced_gcal_all_ts = now_mono
+        for lid in revoked_ids:
+            self._revoked_gcal_delete_leases[lid] = now_mono
+            self._revoked_gcal_delete_leases.move_to_end(lid)
+        while len(self._revoked_gcal_delete_leases) > 2048:
+            self._revoked_gcal_delete_leases.popitem(last=False)
 
         matching_entries: list[dict[str, Any]] = []
         cancelled_keys: list[str] = []
@@ -21706,12 +21725,17 @@ class ResearchDataBridge:
     async def handle_market_digest_prepare(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Handle `POST /internal/market-digest/prepare`.
 
+        Accepts both the legacy two-key body (`period`, `automation_execution_id`) for
+        `legacy_gws` and the `schema_version: 2` body carrying `mail_bundle` (§4.1(2)).
         The admin token gate already ran. Config and state-root checks finish
         before a prepare thread starts. Cancelling this request leaves that
         thread running; it is not replaced and it does not kill the child.
         """
-        if set(body) != _PREPARE_REQUEST_KEYS:
-            if set(body) - _PREPARE_REQUEST_KEYS:
+        body_keys = set(body)
+        is_v2 = "schema_version" in body_keys or "mail_bundle" in body_keys
+        allowed_keys = _PREPARE_REQUEST_V2_KEYS if is_v2 else _PREPARE_REQUEST_KEYS
+        if body_keys != allowed_keys:
+            if body_keys - allowed_keys:
                 status, payload = _market_digest_reject(
                     400, "unknown_field", "Request keys are not allowed."
                 )
@@ -21719,10 +21743,27 @@ class ResearchDataBridge:
                 status, payload = _market_digest_reject(
                     400,
                     "invalid_request",
-                    "period and automation_execution_id are required.",
+                    (
+                        "schema_version, period, automation_execution_id, and mail_bundle are required."
+                        if is_v2
+                        else "period and automation_execution_id are required."
+                    ),
                 )
             _log_market_digest_prepare(status, payload)
             return status, payload
+        mail_bundle: dict[str, Any] | None = None
+        if is_v2:
+            raw_sv = body.get("schema_version")
+            if isinstance(raw_sv, bool) or raw_sv != 2:
+                status, payload = _market_digest_reject(
+                    400, "invalid_schema_version", "schema_version must be 2."
+                )
+                _log_market_digest_prepare(status, payload)
+                return status, payload
+            mail_bundle, mb_err = _validate_prepare_mail_bundle(body.get("mail_bundle"))
+            if mb_err is not None:
+                _log_market_digest_prepare(mb_err[0], mb_err[1])
+                return mb_err
         period = body.get("period")
         if period not in {"AM", "PM"}:
             status, payload = _market_digest_reject(
@@ -21778,12 +21819,23 @@ class ResearchDataBridge:
             _log_market_digest_prepare(status, payload)
             return status, payload
         try:
-            result = await asyncio.to_thread(
-                _call_prepare_execution_inputs,
-                loaded,
-                period,
-                execution_id,
-            )
+            if mail_bundle is None:
+                result = await asyncio.to_thread(
+                    _call_prepare_execution_inputs,
+                    loaded,
+                    period,
+                    execution_id,
+                )
+            else:
+                result = await asyncio.to_thread(
+                    _call_prepare_execution_inputs,
+                    loaded,
+                    period,
+                    execution_id,
+                    mail_bundle=mail_bundle,
+                    backend_base_url=str(getattr(self.cfg, "backend_internal_url", "") or ""),
+                    admin_token=str(getattr(self.cfg, "admin_token", "") or ""),
+                )
         except asyncio.CancelledError:
             # The worker keeps the saved attempt. Do not start a second prepare.
             raise
@@ -26507,6 +26559,109 @@ def _run_host_task_gate_cli(argv: list[str]) -> int:
 
 _PREPARE_DROP = object()
 _PREPARE_REQUEST_KEYS = frozenset({"period", "automation_execution_id"})
+_PREPARE_REQUEST_V2_KEYS = frozenset(
+    {"schema_version", "period", "automation_execution_id", "mail_bundle"}
+)
+_PREPARE_MAIL_BUNDLE_KEYS = frozenset(
+    {
+        "mode",
+        "run_mode",
+        "production_source",
+        "shadow_source",
+        "ingest_backend",
+        "mail_exchange_handle",
+        "user_mailbox",
+        "public_mailbox",
+    }
+)
+_PREPARE_MAIL_MODES = frozenset({"dual_feishu", "user_only", "public_only"})
+_PREPARE_MAIL_RUN_MODES = frozenset({"shadow", "production"})
+_PREPARE_MAIL_BACKENDS = frozenset(
+    {
+        "shadow_compare",
+        "shadow_compare_user_only",
+        "feishu_user_only",
+        "feishu_user_prod_plus_public_shadow",
+        "feishu_mail",
+        "legacy_gws_plus_feishu_public",
+    }
+)
+_PREPARE_MAIL_PROD_SOURCES = frozenset(
+    {
+        "legacy_gws",
+        "feishu_user_only",
+        "feishu_mail",
+        "legacy_gws_plus_feishu_public",
+    }
+)
+_PREPARE_MAIL_SHADOW_SOURCES = frozenset({"dual_feishu", "user_only", "public_only"})
+_USER_MAILBOX_KEYS = frozenset(
+    {"access_token", "expires_at", "mailbox_id", "auth_epoch", "token_generation"}
+)
+_PUBLIC_MAILBOX_KEYS = frozenset({"tenant_access_token", "expires_at", "mailbox_id"})
+
+
+def _validate_prepare_mail_bundle(
+    raw: object,
+) -> tuple[dict[str, Any] | None, tuple[int, dict[str, Any]] | None]:
+    if not isinstance(raw, dict):
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "mail_bundle must be an object.")
+    extra = set(raw) - _PREPARE_MAIL_BUNDLE_KEYS
+    if extra:
+        return None, _market_digest_reject(400, "unknown_field", "mail_bundle contains disallowed keys.")
+    if set(raw) != _PREPARE_MAIL_BUNDLE_KEYS:
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "mail_bundle is missing required keys.")
+    mode = raw.get("mode")
+    run_mode = raw.get("run_mode")
+    ingest_backend = raw.get("ingest_backend")
+    production_source = raw.get("production_source")
+    shadow_source = raw.get("shadow_source")
+    handle = raw.get("mail_exchange_handle")
+    if mode not in _PREPARE_MAIL_MODES:
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid mail_bundle.mode.")
+    if run_mode not in _PREPARE_MAIL_RUN_MODES:
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid mail_bundle.run_mode.")
+    if ingest_backend not in _PREPARE_MAIL_BACKENDS:
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid mail_bundle.ingest_backend.")
+    if production_source not in _PREPARE_MAIL_PROD_SOURCES:
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid mail_bundle.production_source.")
+    if shadow_source is not None and shadow_source not in _PREPARE_MAIL_SHADOW_SOURCES:
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid mail_bundle.shadow_source.")
+    if not isinstance(handle, str) or not handle.strip():
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "mail_exchange_handle is required.")
+
+    user_mb = raw.get("user_mailbox")
+    pub_mb = raw.get("public_mailbox")
+    if mode in ("dual_feishu", "user_only"):
+        if not isinstance(user_mb, dict) or (set(user_mb) - _USER_MAILBOX_KEYS):
+            return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid user_mailbox.")
+        if (
+            not isinstance(user_mb.get("access_token"), str)
+            or not user_mb["access_token"].strip()
+            or not isinstance(user_mb.get("expires_at"), (int, float))
+            or isinstance(user_mb.get("expires_at"), bool)
+            or str(user_mb.get("mailbox_id") or "me") != "me"
+        ):
+            return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid user_mailbox fields.")
+    elif user_mb is not None:
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "user_mailbox must be null in public_only mode.")
+
+    if mode in ("dual_feishu", "public_only"):
+        if not isinstance(pub_mb, dict) or (set(pub_mb) - _PUBLIC_MAILBOX_KEYS):
+            return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid public_mailbox.")
+        if (
+            not isinstance(pub_mb.get("tenant_access_token"), str)
+            or not pub_mb["tenant_access_token"].strip()
+            or not isinstance(pub_mb.get("expires_at"), (int, float))
+            or isinstance(pub_mb.get("expires_at"), bool)
+            or not isinstance(pub_mb.get("mailbox_id"), str)
+            or "@" not in pub_mb["mailbox_id"]
+        ):
+            return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid public_mailbox fields.")
+    elif pub_mb is not None:
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "public_mailbox must be null in user_only mode.")
+
+    return dict(raw), None
 _BOUND_READ_KEYS = frozenset({
     "period",
     "date",
@@ -26720,12 +26875,29 @@ def _load_market_digest_prepare_config(config_path: Path) -> Any:
     return load_prepare_config(config_path=config_path)
 
 
-def _call_prepare_execution_inputs(config: Any, period: str, execution_id: str) -> dict[str, Any]:
+def _call_prepare_execution_inputs(
+    config: Any,
+    period: str,
+    execution_id: str,
+    *,
+    mail_bundle: dict[str, Any] | None = None,
+    backend_base_url: str = "",
+    admin_token: str = "",
+) -> dict[str, Any]:
     try:
         from scripts.dalton.market_digest_inputs import prepare_execution_inputs
     except ImportError:
         from market_digest_inputs import prepare_execution_inputs
-    return prepare_execution_inputs(config, period, execution_id)
+    if mail_bundle is None:
+        return prepare_execution_inputs(config, period, execution_id)
+    return prepare_execution_inputs(
+        config,
+        period,
+        execution_id,
+        mail_bundle=mail_bundle,
+        backend_base_url=backend_base_url,
+        admin_token=admin_token,
+    )
 
 
 def _load_market_digest_binding(state_root: Path, execution_id: str) -> dict[str, Any]:

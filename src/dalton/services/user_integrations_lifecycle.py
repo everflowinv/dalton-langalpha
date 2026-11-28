@@ -267,6 +267,33 @@ async def _lock_and_register_phase1_tx(
 _LEGACY_GWS_FENCE_BRIDGE_PATH = "/internal/tracker-calendar/legacy-gws-fence"
 
 
+class LegacyGwsDeleteDrainTimeoutError(RuntimeError):
+    """Raised when in-flight ``legacy_gws`` calendar deletes did not finish before the drain timeout.
+
+    Phase 1 disconnect registration (thread lock, purge ledger creation, lease revocation)
+    has already committed; callers must not proceed with Phase 2 purge or thread unlock
+    until the in-flight deletes end or their leases expire, and may retry via the
+    background purge resume loop.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        purge_id: str | None = None,
+        purge_ids: list[str] | None = None,
+        calendar_id: str | None = None,
+        remaining: int = 0,
+        bridge_notified: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.purge_id = purge_id
+        self.purge_ids = list(purge_ids) if purge_ids is not None else ([purge_id] if purge_id else [])
+        self.calendar_id = calendar_id or ""
+        self.remaining = int(remaining)
+        self.bridge_notified = bool(bridge_notified)
+
+
 async def _drain_revoked_legacy_gws_deletes(
     *,
     owner_user_id: str,
@@ -275,6 +302,7 @@ async def _drain_revoked_legacy_gws_deletes(
     drain_timeout_s: float = 5.0,
     poll_interval_s: float = 0.05,
     bridge_http_client: Any = None,
+    force_calendar_fence: bool = False,
 ) -> dict[str, Any]:
     """Cancel & drain already-authorized in-flight ``legacy_gws`` deletes after Phase 1 commits.
 
@@ -288,8 +316,8 @@ async def _drain_revoked_legacy_gws_deletes(
         for item in revoked_leases
         if isinstance(item, Mapping) and str(item.get("lease_id") or "").strip()
     ]
-    if not lease_ids:
-        return {"revoked_count": 0, "bridge_notified": False, "drained": True}
+    if not lease_ids and not force_calendar_fence:
+        return {"revoked_count": 0, "bridge_notified": False, "drained": True, "remaining": 0}
 
     eff_cal = str(calendar_id or "").strip()
     bridge_notified = False
@@ -341,13 +369,13 @@ async def _drain_revoked_legacy_gws_deletes(
         )
 
     deadline = time.monotonic() + max(0.0, float(drain_timeout_s))
-    remaining = len(lease_ids)
+    remaining = max(1, len(lease_ids))
     while True:
         try:
             remaining = await db.count_inflight_tracker_calendar_delete_leases(
                 owner_user_id=owner_user_id,
                 calendar_id=eff_cal or None,
-                lease_ids=lease_ids,
+                lease_ids=lease_ids or None,
             )
         except Exception:
             break
@@ -852,11 +880,28 @@ async def begin_disconnect(
                     )
 
     if revoked_tracker_leases:
-        await _drain_revoked_legacy_gws_deletes(
+        drain_res = await _drain_revoked_legacy_gws_deletes(
             owner_user_id=user_id,
             calendar_id=eff_tracker_cal_id,
             revoked_leases=revoked_tracker_leases,
         )
+        if not drain_res.get("drained", False):
+            logger.warning(
+                "[integration-disconnect] legacy_gws delete drain timed out for purge_id=%s "
+                "owner=%s remaining=%s bridge_notified=%s",
+                purge_id,
+                user_id,
+                drain_res.get("remaining", 0),
+                drain_res.get("bridge_notified", False),
+            )
+            raise LegacyGwsDeleteDrainTimeoutError(
+                f"In-flight legacy_gws calendar deletes did not drain before timeout "
+                f"(purge_id={purge_id}, remaining={drain_res.get('remaining', 0)})",
+                purge_id=purge_id,
+                calendar_id=eff_tracker_cal_id,
+                remaining=int(drain_res.get("remaining", 0) or 0),
+                bridge_notified=bool(drain_res.get("bridge_notified", False)),
+            )
     return purge_id
 
 
@@ -1216,11 +1261,36 @@ async def begin_disconnect_all_services(
                 )
                 purge_ids.append(extra_pid)
 
+    timed_out_remaining = 0
+    timed_out_cal_id = ""
+    timed_out_notified = False
     for batch_cal_id, batch_revoked in revoked_tracker_batches:
-        await _drain_revoked_legacy_gws_deletes(
+        drain_res = await _drain_revoked_legacy_gws_deletes(
             owner_user_id=user_id,
             calendar_id=batch_cal_id,
             revoked_leases=batch_revoked,
+        )
+        if not drain_res.get("drained", False):
+            timed_out_remaining += int(drain_res.get("remaining", 0) or 0)
+            timed_out_cal_id = timed_out_cal_id or str(batch_cal_id or "")
+            timed_out_notified = timed_out_notified or bool(drain_res.get("bridge_notified", False))
+    if timed_out_remaining > 0:
+        logger.warning(
+            "[integration-disconnect] legacy_gws delete drain timed out for batch owner=%s "
+            "purge_ids=%s remaining=%s bridge_notified=%s",
+            user_id,
+            purge_ids,
+            timed_out_remaining,
+            timed_out_notified,
+        )
+        raise LegacyGwsDeleteDrainTimeoutError(
+            f"In-flight legacy_gws calendar deletes did not drain before timeout "
+            f"(remaining={timed_out_remaining})",
+            purge_id=purge_ids[0] if purge_ids else None,
+            purge_ids=purge_ids,
+            calendar_id=timed_out_cal_id,
+            remaining=timed_out_remaining,
+            bridge_notified=timed_out_notified,
         )
     return purge_ids
 
@@ -1856,82 +1926,117 @@ async def finish_disconnect_locked(
     # Hold try_purge_ledger_lock ONLY for the short PG claim & connection-delete phase;
     # release the dedicated PG session and advisory lock BEFORE running 2A purge (which
     # performs Redis cancel nudges & stream deletions) or remote revocation HTTP (§4.2(3)).
-    async with try_purge_ledger_lock(purge_id) as acquired:
-        if not acquired:
-            logger.debug(
-                "[integration-disconnect] purge_id=%s already locked by another worker; skipping",
-                purge_id,
-            )
-            return None
-        ledger = await db.get_purge_ledger(purge_id, decrypt_revoke_token=False)
-        if ledger is None:
-            raise LookupError(f"Purge ledger {purge_id} not found")
-
-        if ledger.local_purge_status == LocalPurgeStatus.RUNNING:
-            claimed_attempt_gen = await db.claim_local_purge_attempt(purge_id)
-            if claimed_attempt_gen is None:
+    for _drain_pass in range(2):
+        pending_drain_target: tuple[str, str | None] | None = None
+        async with try_purge_ledger_lock(purge_id) as acquired:
+            if not acquired:
                 logger.debug(
-                    "[integration-disconnect] purge_id=%s already claimed via active durable lease; skipping",
+                    "[integration-disconnect] purge_id=%s already locked by another worker; skipping",
                     purge_id,
                 )
                 return None
+            ledger = await db.get_purge_ledger(purge_id, decrypt_revoke_token=False)
+            if ledger is None:
+                raise LookupError(f"Purge ledger {purge_id} not found")
 
-            try:
-                await _drain_refresh_locks(
-                    user_id=ledger.user_id,
-                    provider=ledger.provider,
-                    service=ledger.service,
-                    oauth_client_id=ledger.oauth_client_id,
-                    provider_account_id=ledger.provider_account_id,
-                )
-
-                # Capture tracker owner's pre-deletion snapshot (calendar_id + token/scopes)
-                # ONLY on user-initiated disconnect (never on account switch or external revoke),
-                # and strictly verify oauth_client_id, provider_account_id, and auth_epoch <= auth_epoch_upto.
+            if ledger.local_purge_status == LocalPurgeStatus.RUNNING:
                 eff_expected_cal_id = (
                     expected_tracker_calendar_id.strip()
                     if isinstance(expected_tracker_calendar_id, str)
                     and expected_tracker_calendar_id.strip()
                     else ledger.tracker_calendar_id
                 )
-                configured_tracker_owner = get_tracker_calendar_owner_id()
-                if (
-                    ledger.trigger_reason == TriggerReason.USER_DISCONNECT
-                    and configured_tracker_owner
-                    and ledger.user_id.strip().lower() == configured_tracker_owner.lower()
-                    and ledger.provider == "google"
-                    and ledger.service in ("calendar", None)
+                if _should_protect_tracker_calendar_on_register(
+                    user_id=ledger.user_id,
+                    provider=ledger.provider,
+                    service=ledger.service,
+                    tracker_calendar_id=eff_expected_cal_id,
                 ):
-                    from src.dalton.integrations.tracker_calendar import (
-                        capture_tracker_purge_snapshot,
+                    inflight_cnt = await db.count_inflight_tracker_calendar_delete_leases(
+                        owner_user_id=ledger.user_id,
+                        calendar_id=eff_expected_cal_id or None,
                     )
+                    if inflight_cnt > 0:
+                        pending_drain_target = (ledger.user_id, eff_expected_cal_id)
 
-                    tracker_snapshot = await capture_tracker_purge_snapshot(
-                        ledger.user_id,
-                        expected_calendar_id=eff_expected_cal_id,
-                        expected_oauth_client_id=ledger.oauth_client_id,
-                        expected_provider_account_id=ledger.provider_account_id,
-                        auth_epoch_upto=ledger.auth_epoch_upto,
-                    )
+                if pending_drain_target is None:
+                    claimed_attempt_gen = await db.claim_local_purge_attempt(purge_id)
+                    if claimed_attempt_gen is None:
+                        logger.debug(
+                            "[integration-disconnect] purge_id=%s already claimed via active durable lease; skipping",
+                            purge_id,
+                        )
+                        return None
 
-                if ledger.trigger_reason != TriggerReason.ACCOUNT_SWITCH:
-                    deleted_connections = await db.delete_connection_upto_epoch(
-                        ledger.user_id,
-                        ledger.provider,
-                        ledger.service,
-                        ledger.auth_epoch_upto,
-                    )
-            except BaseException:
-                try:
-                    await db.release_local_purge_attempt(
-                        purge_id, expected_attempt_gen=claimed_attempt_gen
-                    )
-                except Exception:
-                    pass
-                raise
-        else:
-            local_status = ledger.local_purge_status
-            final_remote_status = ledger.remote_revoke_status
+                    try:
+                        await _drain_refresh_locks(
+                            user_id=ledger.user_id,
+                            provider=ledger.provider,
+                            service=ledger.service,
+                            oauth_client_id=ledger.oauth_client_id,
+                            provider_account_id=ledger.provider_account_id,
+                        )
+
+                        # Capture tracker owner's pre-deletion snapshot (calendar_id + token/scopes)
+                        # ONLY on user-initiated disconnect (never on account switch or external revoke),
+                        # and strictly verify oauth_client_id, provider_account_id, and auth_epoch <= auth_epoch_upto.
+                        configured_tracker_owner = get_tracker_calendar_owner_id()
+                        if (
+                            ledger.trigger_reason == TriggerReason.USER_DISCONNECT
+                            and configured_tracker_owner
+                            and ledger.user_id.strip().lower() == configured_tracker_owner.lower()
+                            and ledger.provider == "google"
+                            and ledger.service in ("calendar", None)
+                        ):
+                            from src.dalton.integrations.tracker_calendar import (
+                                capture_tracker_purge_snapshot,
+                            )
+
+                            tracker_snapshot = await capture_tracker_purge_snapshot(
+                                ledger.user_id,
+                                expected_calendar_id=eff_expected_cal_id,
+                                expected_oauth_client_id=ledger.oauth_client_id,
+                                expected_provider_account_id=ledger.provider_account_id,
+                                auth_epoch_upto=ledger.auth_epoch_upto,
+                            )
+
+                        if ledger.trigger_reason != TriggerReason.ACCOUNT_SWITCH:
+                            deleted_connections = await db.delete_connection_upto_epoch(
+                                ledger.user_id,
+                                ledger.provider,
+                                ledger.service,
+                                ledger.auth_epoch_upto,
+                            )
+                    except BaseException:
+                        try:
+                            await db.release_local_purge_attempt(
+                                purge_id, expected_attempt_gen=claimed_attempt_gen
+                            )
+                        except Exception:
+                            pass
+                        raise
+            else:
+                local_status = ledger.local_purge_status
+                final_remote_status = ledger.remote_revoke_status
+
+        if pending_drain_target is None:
+            break
+        drain_uid, drain_cal = pending_drain_target
+        drain_res = await _drain_revoked_legacy_gws_deletes(
+            owner_user_id=drain_uid,
+            calendar_id=drain_cal,
+            revoked_leases=[],
+            force_calendar_fence=True,
+        )
+        if not drain_res.get("drained", False) or _drain_pass > 0:
+            raise LegacyGwsDeleteDrainTimeoutError(
+                f"In-flight legacy_gws calendar deletes still active before Phase 2 purge "
+                f"(purge_id={purge_id}, remaining={drain_res.get('remaining', 0)})",
+                purge_id=purge_id,
+                calendar_id=drain_cal,
+                remaining=int(drain_res.get("remaining", 0) or 0),
+                bridge_notified=bool(drain_res.get("bridge_notified", False)),
+            )
 
     # Dedicated PG session and ledger advisory lock are now RELEASED.
     if claimed_attempt_gen is not None:

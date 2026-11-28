@@ -1,0 +1,1574 @@
+"""Feishu dual-mailbox ingest, physical shadow/prod ledgers, dedupe, and 3-stage commit (§3.2(3), §7.4).
+
+Used by ``market_digest_cli.py`` to support all 7 ``DALTON_MAIL_INGEST_BACKEND`` modes:
+- ``legacy_gws`` (default)
+- ``shadow_compare`` (prod=legacy_gws, shadow=dual_feishu -> feishu_shadow_ledger.sqlite)
+- ``shadow_compare_user_only`` (prod=legacy_gws, shadow=user_only -> feishu_shadow_ledger.sqlite)
+- ``feishu_user_only`` (prod=feishu_user_only -> feishu_ledger.sqlite)
+- ``feishu_user_prod_plus_public_shadow`` (prod=feishu_user_only -> feishu_ledger.sqlite,
+                                           shadow=public_only -> feishu_shadow_ledger.sqlite)
+- ``feishu_mail`` (prod=dual_feishu -> feishu_ledger.sqlite)
+- ``legacy_gws_plus_feishu_public`` (prod=legacy_gws sales + feishu public funda-ai -> feishu_ledger.sqlite)
+
+Never logs access tokens, refresh tokens, signed URLs, or mail bodies.
+"""
+
+from __future__ import annotations
+
+import base64
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+from email import policy, utils as email_utils
+from email.header import decode_header
+from email.parser import BytesParser
+import hashlib
+import html as html_mod
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sqlite3
+import time
+from typing import Any
+
+STAGE_PRIMARY_ARCHIVE = 1  # STAGE_FUNDA_CAPTURE (funda-ai) or STAGE_EMAIL_CHUNKS (sales-notes)
+STAGE_FUNDA_CAPTURE = STAGE_PRIMARY_ARCHIVE
+STAGE_EMAIL_CHUNKS = STAGE_PRIMARY_ARCHIVE
+STAGE_IMAGE_QUEUE = 2
+STAGE_DIGEST_SNAPSHOT = 4
+STAGE_ALL = STAGE_PRIMARY_ARCHIVE | STAGE_IMAGE_QUEUE | STAGE_DIGEST_SNAPSHOT
+
+OVERLAP_48H_MS = 48 * 3600 * 1000
+SHADOW_ONLY_LOOKBACK_1H_MS = 1 * 3600 * 1000
+TOP_JUNCTION_OVERLAP_10M_MS = 10 * 60 * 1000
+DEFAULT_MAX_TOP_PAGES = 25
+DEFAULT_MAX_BACKFILL_PAGES = 25
+
+# Feishu cursor/page_token expiration codes (plus generic invalid page_token detection)
+_EXPIRED_PAGE_TOKEN_CODES: frozenset[int] = frozenset({1230005, 1230010, 99992402})
+
+
+class EpochRevokedError(RuntimeError):
+    """Raised immediately when the backend reports ``integration_epoch_revoked``."""
+
+
+class RetryableMessageError(RuntimeError):
+    """Raised when a single Feishu message lacks parseable raw .eml, internal_date, or body."""
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def normalize_rfc_message_id(raw_mid: str | None) -> str:
+    """Normalize RFC 2822 Message-ID (strip whitespace and outer angle brackets, lowercase)."""
+    text = str(raw_mid or "").strip()
+    if not text:
+        return ""
+    while text.startswith("<") and text.endswith(">") and len(text) >= 2:
+        text = text[1:-1].strip()
+    return text.lower()
+
+
+def html_to_text_canonical(html_str: str) -> str:
+    """Identical HTML-to-text & whitespace folding shared by Gmail and Feishu paths (§3.2(3))."""
+    text = re.sub(r"<style[^>]*>.*?</style>", "", html_str, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"<script[^>]*>.*?</script>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"</(p|div|tr|li|h[1-6])>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"<(p|div|tr|li|h[1-6])[^>]*>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html_mod.unescape(text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n\n", text)
+    return text.strip()
+
+
+def canonicalize_body_for_hash(body_text: str) -> str:
+    """Canonicalize email body text for cross-channel SHA-256 fallback deduplication."""
+    text = str(body_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n\n", text)
+    return text.strip()
+
+
+def canonical_body_sha256(body_text: str) -> str:
+    return hashlib.sha256(canonicalize_body_for_hash(body_text).encode("utf-8")).hexdigest()
+
+
+def compute_mail_dedupe_key(
+    rfc_message_id: str | None, body_text: str
+) -> tuple[str, str, str]:
+    """Return ``(dedupe_key, normalized_rfc_id, body_sha256)`` per §3.2(3) item 2."""
+    norm_rfc = normalize_rfc_message_id(rfc_message_id)
+    body_sha = canonical_body_sha256(body_text)
+    if norm_rfc:
+        return f"rfc:{norm_rfc}", norm_rfc, body_sha
+    return f"sha256:{body_sha}", "", body_sha
+
+
+def strip_chunk_email_prefix(chunk_content: str) -> str:
+    """Strip ``chunk_email``'s ``From: ...\\nSubject: ...\\n\\n`` prefix to recover raw body text."""
+    return re.sub(r"^From: [^\n]*\nSubject: [^\n]*\n\n", "", str(chunk_content or ""), count=1)
+
+
+# ---------------------------------------------------------------------------
+# Cross-channel deduplication table in vectors.db
+# ---------------------------------------------------------------------------
+
+
+def ensure_dedupe_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ingested_mail_dedupe (
+            dedupe_key TEXT PRIMARY KEY,
+            gmail_email_id TEXT,
+            rfc_message_id TEXT,
+            body_sha256 TEXT,
+            source_channel TEXT NOT NULL,
+            source_msg_id TEXT,
+            ingested_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ingested_mail_dedupe_rfc ON ingested_mail_dedupe(rfc_message_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ingested_mail_dedupe_sha ON ingested_mail_dedupe(body_sha256)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ingested_mail_dedupe_gmail ON ingested_mail_dedupe(gmail_email_id)"
+    )
+    conn.commit()
+
+
+def lookup_ingested_dedupe(
+    conn: sqlite3.Connection,
+    *,
+    rfc_message_id: str | None,
+    body_sha256: str,
+) -> dict[str, Any] | None:
+    """Look up cross-channel dedupe entry: prefer ``rfc:<id>``, fall back to ``sha256:<hex>``."""
+    ensure_dedupe_table(conn)
+    norm_rfc = normalize_rfc_message_id(rfc_message_id)
+    if norm_rfc:
+        row = conn.execute(
+            "SELECT dedupe_key, gmail_email_id, rfc_message_id, body_sha256, source_channel, source_msg_id "
+            "FROM ingested_mail_dedupe WHERE dedupe_key = ?",
+            (f"rfc:{norm_rfc}",),
+        ).fetchone()
+        if row is not None:
+            return {
+                "dedupe_key": row[0],
+                "gmail_email_id": row[1],
+                "rfc_message_id": row[2],
+                "body_sha256": row[3],
+                "source_channel": row[4],
+                "source_msg_id": row[5],
+            }
+    if body_sha256:
+        row = conn.execute(
+            "SELECT dedupe_key, gmail_email_id, rfc_message_id, body_sha256, source_channel, source_msg_id "
+            "FROM ingested_mail_dedupe WHERE dedupe_key = ? OR (rfc_message_id = '' AND body_sha256 = ?)",
+            (f"sha256:{body_sha256}", body_sha256),
+        ).fetchone()
+        if row is not None:
+            return {
+                "dedupe_key": row[0],
+                "gmail_email_id": row[1],
+                "rfc_message_id": row[2],
+                "body_sha256": row[3],
+                "source_channel": row[4],
+                "source_msg_id": row[5],
+            }
+    return None
+
+
+def record_ingested_dedupe(
+    conn: sqlite3.Connection,
+    *,
+    dedupe_key: str,
+    gmail_email_id: str | None,
+    rfc_message_id: str,
+    body_sha256: str,
+    source_channel: str,
+    source_msg_id: str,
+) -> None:
+    ensure_dedupe_table(conn)
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO ingested_mail_dedupe (
+            dedupe_key, gmail_email_id, rfc_message_id, body_sha256,
+            source_channel, source_msg_id, ingested_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            dedupe_key,
+            gmail_email_id,
+            rfc_message_id,
+            body_sha256,
+            source_channel,
+            source_msg_id,
+            utc_now_iso(),
+        ),
+    )
+    conn.commit()
+
+
+def backfill_dedupe_keys(
+    conn: sqlite3.Connection,
+    *,
+    gws_get_metadata_fn: Callable[[str], Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Idempotent two-level backfill of ``ingested_mail_dedupe`` from existing ``email_chunks`` (§3.2(3) item 2).
+
+    Level 1: fetch RFC ``Message-ID`` via ``gws`` metadata get for each distinct ``email_id``,
+             backfill ``email_chunks.message_id``, and insert ``rfc:<normalized_id>``.
+    Level 2: when ``Message-ID`` is missing or the message is gone from Gmail, reconstruct
+             full body by stripping ``chunk_email``'s ``From:/Subject:`` prefix and insert
+             ``sha256:<canonical_body_sha256>``.
+    """
+    ensure_dedupe_table(conn)
+    rows = conn.execute(
+        """
+        SELECT DISTINCT email_id
+        FROM email_chunks
+        WHERE email_id IS NOT NULL AND TRIM(email_id) <> ''
+        ORDER BY email_id
+        """
+    ).fetchall()
+    total = len(rows)
+    already_present = 0
+    backfilled_rfc = 0
+    backfilled_sha256 = 0
+    errors = 0
+
+    for (email_id,) in rows:
+        eid = str(email_id).strip()
+        # Skip manual sales-notes doc_keys (not Gmail message IDs)
+        if eid.startswith("note:") or eid.startswith("feishu:") or eid.startswith("mbox-"):
+            continue
+        existing = conn.execute(
+            "SELECT 1 FROM ingested_mail_dedupe WHERE gmail_email_id = ? OR source_msg_id = ?",
+            (eid, eid),
+        ).fetchone()
+        if existing is not None:
+            already_present += 1
+            continue
+
+        # Check if email_chunks already has a normalized RFC Message-ID stored
+        chunk_rows = conn.execute(
+            "SELECT message_id, content FROM email_chunks WHERE email_id = ? ORDER BY chunk_index ASC, id ASC",
+            (eid,),
+        ).fetchall()
+        existing_mid = ""
+        body_parts: list[str] = []
+        for mid_val, content_val in chunk_rows:
+            if not existing_mid and mid_val:
+                existing_mid = normalize_rfc_message_id(str(mid_val))
+            body_parts.append(strip_chunk_email_prefix(str(content_val or "")))
+        reconstructed_body = "\n\n".join(p for p in body_parts if p)
+        body_sha = canonical_body_sha256(reconstructed_body)
+
+        norm_rfc = existing_mid
+        if not norm_rfc:
+            try:
+                meta = gws_get_metadata_fn(eid)
+                raw_headers = (
+                    (meta.get("payload") or {}).get("headers")
+                    if isinstance(meta, Mapping)
+                    else None
+                )
+                if isinstance(raw_headers, list):
+                    for h in raw_headers:
+                        if isinstance(h, Mapping) and str(h.get("name") or "").lower() == "message-id":
+                            norm_rfc = normalize_rfc_message_id(str(h.get("value") or ""))
+                            break
+            except Exception:
+                # Message physically deleted in Gmail or metadata unavailable -> Level 2 fallback
+                norm_rfc = ""
+
+        if norm_rfc:
+            conn.execute(
+                "UPDATE email_chunks SET message_id = ? WHERE email_id = ? AND (message_id IS NULL OR TRIM(message_id) = '')",
+                (norm_rfc, eid),
+            )
+            record_ingested_dedupe(
+                conn,
+                dedupe_key=f"rfc:{norm_rfc}",
+                gmail_email_id=eid,
+                rfc_message_id=norm_rfc,
+                body_sha256=body_sha,
+                source_channel="legacy_gws_backfill",
+                source_msg_id=eid,
+            )
+            backfilled_rfc += 1
+        elif reconstructed_body:
+            record_ingested_dedupe(
+                conn,
+                dedupe_key=f"sha256:{body_sha}",
+                gmail_email_id=eid,
+                rfc_message_id="",
+                body_sha256=body_sha,
+                source_channel="legacy_gws_backfill",
+                source_msg_id=eid,
+            )
+            backfilled_sha256 += 1
+        else:
+            errors += 1
+
+    return {
+        "ok": True,
+        "total_email_ids": total,
+        "already_present": already_present,
+        "backfilled_rfc": backfilled_rfc,
+        "backfilled_sha256": backfilled_sha256,
+        "errors": errors,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Physically separated Production vs Shadow Ledgers (§3.2(3) item 1)
+# ---------------------------------------------------------------------------
+
+
+def mail_ingest_state_dir(data_root: Path) -> Path:
+    return Path(data_root) / "state" / "mail-ingest"
+
+
+def prod_ledger_path(data_root: Path) -> Path:
+    return mail_ingest_state_dir(data_root) / "feishu_ledger.sqlite"
+
+
+def shadow_ledger_path(data_root: Path) -> Path:
+    return mail_ingest_state_dir(data_root) / "feishu_shadow_ledger.sqlite"
+
+
+class FeishuLedger:
+    """SQLite ledger for either production (``feishu_ledger.sqlite``) or shadow (``feishu_shadow_ledger.sqlite``)."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.db_path.parent, 0o700)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS feishu_ingested_messages (
+                    mailbox_key TEXT NOT NULL,
+                    feishu_message_id TEXT NOT NULL,
+                    source_type TEXT NOT NULL DEFAULT '',
+                    dedupe_key TEXT NOT NULL DEFAULT '',
+                    rfc_message_id TEXT NOT NULL DEFAULT '',
+                    internal_date_ms INTEGER NOT NULL DEFAULT 0,
+                    body_sha256 TEXT NOT NULL DEFAULT '',
+                    image_count INTEGER NOT NULL DEFAULT 0,
+                    stage_mask INTEGER NOT NULL DEFAULT 0,
+                    staged_payload_path TEXT,
+                    status TEXT NOT NULL DEFAULT 'in_progress',
+                    batch_id TEXT,
+                    committed_at TEXT,
+                    PRIMARY KEY (mailbox_key, feishu_message_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_feishu_ingested_status
+                    ON feishu_ingested_messages(mailbox_key, status);
+                CREATE INDEX IF NOT EXISTS idx_feishu_ingested_dedupe
+                    ON feishu_ingested_messages(dedupe_key);
+
+                CREATE TABLE IF NOT EXISTS feishu_folder_cursors (
+                    mailbox_key TEXT NOT NULL,
+                    folder_id TEXT NOT NULL,
+                    watermark_internal_date_ms INTEGER NOT NULL,
+                    top_resume_page_token TEXT,
+                    backfill_page_token TEXT,
+                    backfill_target_floor_ms INTEGER,
+                    candidate_new_watermark_ms INTEGER,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (mailbox_key, folder_id)
+                );
+                """
+            )
+            conn.commit()
+        if self.db_path.exists():
+            os.chmod(self.db_path, 0o600)
+
+    def get_cursor(self, mailbox_key: str, folder_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM feishu_folder_cursors WHERE mailbox_key = ? AND folder_id = ?",
+                (mailbox_key, folder_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def upsert_cursor(
+        self,
+        mailbox_key: str,
+        folder_id: str,
+        *,
+        watermark_internal_date_ms: int,
+        top_resume_page_token: str | None = None,
+        backfill_page_token: str | None = None,
+        backfill_target_floor_ms: int | None = None,
+        candidate_new_watermark_ms: int | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO feishu_folder_cursors (
+                    mailbox_key, folder_id, watermark_internal_date_ms,
+                    top_resume_page_token, backfill_page_token,
+                    backfill_target_floor_ms, candidate_new_watermark_ms, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mailbox_key, folder_id) DO UPDATE SET
+                    watermark_internal_date_ms = excluded.watermark_internal_date_ms,
+                    top_resume_page_token = excluded.top_resume_page_token,
+                    backfill_page_token = excluded.backfill_page_token,
+                    backfill_target_floor_ms = excluded.backfill_target_floor_ms,
+                    candidate_new_watermark_ms = excluded.candidate_new_watermark_ms,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    mailbox_key,
+                    folder_id,
+                    int(watermark_internal_date_ms),
+                    top_resume_page_token,
+                    backfill_page_token,
+                    int(backfill_target_floor_ms) if backfill_target_floor_ms is not None else None,
+                    int(candidate_new_watermark_ms) if candidate_new_watermark_ms is not None else None,
+                    now,
+                ),
+            )
+            conn.commit()
+        return {
+            "mailbox_key": mailbox_key,
+            "folder_id": folder_id,
+            "watermark_internal_date_ms": int(watermark_internal_date_ms),
+            "top_resume_page_token": top_resume_page_token,
+            "backfill_page_token": backfill_page_token,
+            "backfill_target_floor_ms": backfill_target_floor_ms,
+            "candidate_new_watermark_ms": candidate_new_watermark_ms,
+            "updated_at": now,
+        }
+
+    def get_message(self, mailbox_key: str, feishu_message_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM feishu_ingested_messages WHERE mailbox_key = ? AND feishu_message_id = ?",
+                (mailbox_key, feishu_message_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def is_committed(self, mailbox_key: str, feishu_message_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT status FROM feishu_ingested_messages WHERE mailbox_key = ? AND feishu_message_id = ?",
+                (mailbox_key, feishu_message_id),
+            ).fetchone()
+            return row is not None and row["status"] == "committed"
+
+    def list_incomplete_messages(self, mailbox_key: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM feishu_ingested_messages
+                WHERE mailbox_key = ? AND status IN ('in_progress', 'retryable_error')
+                ORDER BY internal_date_ms ASC, feishu_message_id ASC
+                """,
+                (mailbox_key,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_message(
+        self,
+        *,
+        mailbox_key: str,
+        feishu_message_id: str,
+        source_type: str,
+        dedupe_key: str,
+        rfc_message_id: str,
+        internal_date_ms: int,
+        body_sha256: str = "",
+        image_count: int = 0,
+        stage_mask: int = 0,
+        staged_payload_path: str | None = None,
+        status: str = "in_progress",
+        batch_id: str | None = None,
+        committed_at: str | None = None,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO feishu_ingested_messages (
+                    mailbox_key, feishu_message_id, source_type, dedupe_key, rfc_message_id,
+                    internal_date_ms, body_sha256, image_count, stage_mask,
+                    staged_payload_path, status, batch_id, committed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mailbox_key, feishu_message_id) DO UPDATE SET
+                    source_type = excluded.source_type,
+                    dedupe_key = excluded.dedupe_key,
+                    rfc_message_id = excluded.rfc_message_id,
+                    internal_date_ms = excluded.internal_date_ms,
+                    body_sha256 = excluded.body_sha256,
+                    image_count = excluded.image_count,
+                    stage_mask = excluded.stage_mask,
+                    staged_payload_path = excluded.staged_payload_path,
+                    status = excluded.status,
+                    batch_id = excluded.batch_id,
+                    committed_at = excluded.committed_at
+                """,
+                (
+                    mailbox_key,
+                    feishu_message_id,
+                    source_type,
+                    dedupe_key,
+                    rfc_message_id,
+                    int(internal_date_ms),
+                    body_sha256,
+                    int(image_count),
+                    int(stage_mask),
+                    staged_payload_path,
+                    status,
+                    batch_id,
+                    committed_at,
+                ),
+            )
+            conn.commit()
+
+    def update_stage_mask(self, mailbox_key: str, feishu_message_id: str, stage_mask: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE feishu_ingested_messages SET stage_mask = ? WHERE mailbox_key = ? AND feishu_message_id = ?",
+                (int(stage_mask), mailbox_key, feishu_message_id),
+            )
+            conn.commit()
+
+    def mark_committed(self, mailbox_key: str, feishu_message_id: str, *, stage_mask: int = STAGE_ALL) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE feishu_ingested_messages
+                SET stage_mask = ?, status = 'committed', staged_payload_path = NULL, committed_at = ?
+                WHERE mailbox_key = ? AND feishu_message_id = ?
+                """,
+                (int(stage_mask), utc_now_iso(), mailbox_key, feishu_message_id),
+            )
+            conn.commit()
+
+    def earliest_unmerged_internal_date_ms(
+        self,
+        mailbox_key: str,
+        *,
+        existing_dedupe_keys: set[str],
+    ) -> int | None:
+        """Return earliest ``internal_date_ms`` recorded in this ledger not yet in production."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT dedupe_key, internal_date_ms
+                FROM feishu_ingested_messages
+                WHERE mailbox_key = ? AND internal_date_ms > 0 AND dedupe_key <> ''
+                ORDER BY internal_date_ms ASC
+                """,
+                (mailbox_key,),
+            ).fetchall()
+        for row in rows:
+            if str(row["dedupe_key"]) not in existing_dedupe_keys:
+                return int(row["internal_date_ms"])
+        return None
+
+
+def _iso_or_date_to_ms(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            dt = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        else:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000)
+    except Exception:
+        return None
+
+
+def compute_initial_production_watermark_ms(
+    data_root: Path,
+    vec_conn: sqlite3.Connection,
+    mailbox_key: str,
+    *,
+    now_ms: int | None = None,
+) -> int:
+    """Compute initial production watermark via the Min-of-3 rule (§3.2(3), §7.4, §7.6).
+
+    ``MIN(
+        last_verified_prod_batch_start_ms - 48h,
+        earliest_unmerged_shadow_feishu_only_internal_date_ms - 1h,   # when any exist
+        cutover_now_ms - 48h,
+    )``
+    """
+    ref_now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    candidates: list[int] = [ref_now_ms - OVERLAP_48H_MS]
+
+    # 1. Last verified production output timestamp from vectors.db and state/funda-ai/index.sqlite
+    prod_timestamps: list[int] = []
+    try:
+        row = vec_conn.execute(
+            "SELECT MAX(created_at), MAX(date) FROM email_chunks"
+        ).fetchone()
+        if row is not None:
+            ts = _iso_or_date_to_ms(row[0]) or _iso_or_date_to_ms(row[1])
+            if ts is not None:
+                prod_timestamps.append(ts)
+    except sqlite3.Error:
+        pass
+
+    funda_db = Path(data_root) / "state" / "funda-ai" / "index.sqlite"
+    if funda_db.is_file():
+        try:
+            with sqlite3.connect(str(funda_db), timeout=15) as fconn:
+                row = fconn.execute(
+                    "SELECT MAX(created_at), MAX(published_at) FROM documents"
+                ).fetchone()
+                if row is not None:
+                    ts = _iso_or_date_to_ms(row[0]) or _iso_or_date_to_ms(row[1])
+                    if ts is not None:
+                        prod_timestamps.append(ts)
+        except sqlite3.Error:
+            pass
+
+    if prod_timestamps:
+        candidates.append(max(prod_timestamps) - OVERLAP_48H_MS)
+
+    # 2. Earliest unmerged Feishu-only message from feishu_shadow_ledger.sqlite
+    shadow_db = shadow_ledger_path(data_root)
+    if shadow_db.is_file():
+        ensure_dedupe_table(vec_conn)
+        existing_keys = {
+            str(r[0])
+            for r in vec_conn.execute("SELECT dedupe_key FROM ingested_mail_dedupe").fetchall()
+            if r[0]
+        }
+        if funda_db.is_file():
+            try:
+                with sqlite3.connect(str(funda_db), timeout=15) as fconn:
+                    for (alias_key,) in fconn.execute("SELECT key FROM aliases").fetchall():
+                        ak = str(alias_key or "")
+                        if ak.startswith("message:"):
+                            norm = normalize_rfc_message_id(ak[len("message:"):])
+                            if norm:
+                                existing_keys.add(f"rfc:{norm}")
+                        elif ak.startswith("body:"):
+                            existing_keys.add(f"sha256:{ak[len('body:'):]}")
+            except sqlite3.Error:
+                pass
+        shadow_ledger = FeishuLedger(shadow_db)
+        earliest_shadow = shadow_ledger.earliest_unmerged_internal_date_ms(
+            mailbox_key,
+            existing_dedupe_keys=existing_keys,
+        )
+        if earliest_shadow is not None:
+            candidates.append(earliest_shadow - SHADOW_ONLY_LOOKBACK_1H_MS)
+
+    return max(0, min(candidates))
+
+
+# ---------------------------------------------------------------------------
+# UDS Proxy Client wrapper for market_digest_cli.py
+# ---------------------------------------------------------------------------
+
+
+class FeishuMailProxyClient:
+    """Thin client talking to the parent's 0600 UDS read-only proxy."""
+
+    def __init__(self, descriptor: Mapping[str, Any]) -> None:
+        self.descriptor = dict(descriptor)
+        self.socket_path = str(descriptor.get("uds_socket_path") or "").strip()
+        self.session_secret = str(descriptor.get("session_secret") or "").strip()
+        self.ingest_backend = str(descriptor.get("ingest_backend") or "").strip()
+        self.mode = str(descriptor.get("mode") or "").strip()
+        self.run_mode = str(descriptor.get("run_mode") or "").strip()
+        self.production_source = str(descriptor.get("production_source") or "").strip()
+        raw_shadow = descriptor.get("shadow_source")
+        self.shadow_source = (
+            str(raw_shadow).strip() if isinstance(raw_shadow, str) and raw_shadow.strip() else None
+        )
+        self.has_user_mailbox = bool(descriptor.get("has_user_mailbox"))
+        self.has_public_mailbox = bool(descriptor.get("has_public_mailbox"))
+
+    def call(
+        self,
+        *,
+        action: str,
+        mailbox: str = "",
+        params: Mapping[str, Any] | None = None,
+        timeout: float = 35.0,
+    ) -> dict[str, Any]:
+        req = {
+            "session_secret": self.session_secret,
+            "action": action,
+            "mailbox": mailbox,
+            "params": dict(params) if params is not None else {},
+        }
+        raw_req = (json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(self.socket_path)
+            sock.sendall(raw_req)
+            buf = bytearray()
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if b"\n" in chunk:
+                    break
+        finally:
+            sock.close()
+        raw_line = bytes(buf).split(b"\n", 1)[0]
+        resp = json.loads(raw_line.decode("utf-8"))
+        if not isinstance(resp, dict):
+            raise RuntimeError("Invalid UDS proxy response")
+        if resp.get("code") == "integration_epoch_revoked":
+            raise EpochRevokedError("integration_epoch_revoked")
+        return resp
+
+    def check_epoch(self) -> None:
+        if not self.has_user_mailbox:
+            return
+        resp = self.call(action="check_epoch")
+        if resp.get("ok") is not True:
+            if resp.get("code") == "integration_epoch_revoked":
+                raise EpochRevokedError("integration_epoch_revoked")
+            raise RuntimeError(str(resp.get("code") or "epoch_check_failed"))
+
+    def list_folders(self, mailbox: str) -> list[dict[str, Any]]:
+        resp = self.call(action="list_folders", mailbox=mailbox)
+        if resp.get("ok") is not True:
+            raise RuntimeError(f"list_folders failed ({resp.get('code')})")
+        items = (resp.get("data") or {}).get("items") or []
+        return [i for i in items if isinstance(i, dict)]
+
+    def list_messages(
+        self,
+        mailbox: str,
+        *,
+        folder_id: str = "INBOX",
+        page_size: int = 20,
+        page_token: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"folder_id": folder_id, "page_size": page_size}
+        if page_token:
+            params["page_token"] = page_token
+        resp = self.call(action="list_messages", mailbox=mailbox, params=params)
+        if resp.get("ok") is not True:
+            fcode = resp.get("feishu_code")
+            if fcode in _EXPIRED_PAGE_TOKEN_CODES:
+                return {"_expired_page_token": True, "items": [], "has_more": False}
+            raise RuntimeError(f"list_messages failed ({resp.get('code')}, feishu_code={fcode})")
+        return dict(resp.get("data") or {})
+
+    def get_message(self, mailbox: str, message_id: str) -> dict[str, Any]:
+        resp = self.call(
+            action="get_message",
+            mailbox=mailbox,
+            params={"message_id": message_id},
+        )
+        if resp.get("ok") is not True:
+            raise RetryableMessageError(f"get_message failed ({resp.get('code')})")
+        data = resp.get("data") or {}
+        if isinstance(data.get("message"), dict):
+            return dict(data["message"])
+        return dict(data)
+
+
+# ---------------------------------------------------------------------------
+# Lossless raw (.eml) parsing & mail classification (§3.2(3) item 3)
+# ---------------------------------------------------------------------------
+
+
+def _decode_b64url(raw_b64url: str) -> bytes:
+    cleaned = "".join(str(raw_b64url or "").split())
+    if not cleaned:
+        return b""
+    pad = "=" * ((-len(cleaned)) % 4)
+    return base64.urlsafe_b64decode((cleaned + pad).encode("ascii"))
+
+
+def _parse_internal_date_ms(raw: Any) -> int | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if val <= 0:
+        return None
+    return val * 1000 if val < 10_000_000_000 else val
+
+
+def _decode_mime_header(value: str) -> str:
+    if not value:
+        return ""
+    try:
+        parts = decode_header(value)
+        out: list[str] = []
+        for part, enc in parts:
+            if isinstance(part, bytes):
+                out.append(part.decode(enc or "utf-8", errors="replace"))
+            else:
+                out.append(str(part))
+        return "".join(out)
+    except Exception:
+        return str(value)
+
+
+def _extract_body_from_mime_payload(payload: Mapping[str, Any]) -> str:
+    def _find(node: Mapping[str, Any], target_mime: str) -> str:
+        if node.get("mimeType") == target_mime:
+            data = (node.get("body") or {}).get("data")
+            if data:
+                return _decode_b64url(str(data)).decode("utf-8", errors="replace")
+        for child in node.get("parts") or []:
+            if isinstance(child, Mapping):
+                found = _find(child, target_mime)
+                if found:
+                    return found
+        return ""
+
+    plain = _find(payload, "text/plain")
+    if plain.strip():
+        return plain
+    html_part = _find(payload, "text/html")
+    if html_part.strip():
+        return html_to_text_canonical(html_part)
+    return ""
+
+
+def parse_feishu_raw_message(
+    detail: Mapping[str, Any],
+    *,
+    mailbox_key: str,
+    feishu_message_id: str,
+    mime_payload_fn: Callable[[Any], dict[str, Any]],
+) -> dict[str, Any]:
+    """Reconstruct lossless ``mail`` dict + ``_mime_payload`` from Feishu message detail ``raw``."""
+    internal_date_ms = _parse_internal_date_ms(detail.get("internal_date"))
+    if internal_date_ms is None:
+        raise RetryableMessageError("missing_internal_date")
+
+    raw_b64 = detail.get("raw")
+    if not isinstance(raw_b64, str) or not raw_b64.strip():
+        raise RetryableMessageError("missing_raw_eml")
+    try:
+        eml_bytes = _decode_b64url(raw_b64)
+    except Exception as exc:
+        raise RetryableMessageError("invalid_raw_base64url") from exc
+    if not eml_bytes:
+        raise RetryableMessageError("empty_raw_eml")
+
+    try:
+        msg = BytesParser(policy=policy.default).parsebytes(eml_bytes)
+        mime_tree = mime_payload_fn(msg)
+    except Exception as exc:
+        raise RetryableMessageError("eml_parse_failed") from exc
+
+    mime_wrapper = {
+        "id": f"feishu:{mailbox_key}:{feishu_message_id}",
+        "internalDate": str(internal_date_ms),
+        "payload": mime_tree,
+    }
+    headers = {
+        str(h.get("name") or "").lower(): str(h.get("value") or "")
+        for h in mime_tree.get("headers") or []
+        if isinstance(h, Mapping)
+    }
+
+    from_addr = _decode_mime_header(headers.get("from", ""))
+    subject = _decode_mime_header(headers.get("subject", ""))
+    date_header = headers.get("date", "").strip()
+    # Ensure RFC Date header has a timezone (funda_ai requires timezone-aware Date);
+    # preserve genuine RFC Date whenever valid, fall back to UTC internal_date_ms otherwise.
+    valid_date = False
+    if date_header:
+        try:
+            dt = email_utils.parsedate_to_datetime(date_header)
+            if dt is not None and dt.tzinfo is not None:
+                valid_date = True
+        except Exception:
+            valid_date = False
+    if not valid_date:
+        date_header = email_utils.format_datetime(
+            datetime.fromtimestamp(internal_date_ms / 1000.0, tz=timezone.utc)
+        )
+
+    body = _extract_body_from_mime_payload(mime_tree)
+    if not body.strip():
+        raise RetryableMessageError("empty_body")
+
+    rfc_mid_raw = headers.get("message-id", "").strip()
+    dedupe_key, norm_rfc, body_sha = compute_mail_dedupe_key(rfc_mid_raw, body)
+
+    raw_atts = detail.get("attachments")
+    attachments: list[dict[str, Any]] = []
+    if isinstance(raw_atts, list):
+        for att in raw_atts:
+            if isinstance(att, Mapping):
+                attachments.append(
+                    {
+                        "id": str(att.get("id") or att.get("attachment_id") or ""),
+                        "filename": str(att.get("filename") or ""),
+                        "cid": str(att.get("cid") or ""),
+                        "mime_type": str(att.get("mime_type") or ""),
+                        "is_inline": bool(att.get("is_inline", False)),
+                    }
+                )
+
+    return {
+        "id": f"feishu:{mailbox_key}:{feishu_message_id}",
+        "from": from_addr,
+        "subject": subject,
+        "date": date_header,
+        "body": body,
+        "rfc_message_id": norm_rfc,
+        "dedupe_key": dedupe_key,
+        "body_sha256": body_sha,
+        "internal_date_ms": internal_date_ms,
+        "_mime_payload": mime_wrapper,
+        "_raw_eml_bytes": eml_bytes,
+        "_feishu_mailbox_key": mailbox_key,
+        "_feishu_message_id": feishu_message_id,
+        "_feishu_attachments": attachments,
+        "_x_original_from": headers.get("x-original-from", ""),
+        "_reply_to": headers.get("reply-to", ""),
+    }
+
+
+def matches_sales_domains(mail: Mapping[str, Any], domains: Sequence[str]) -> bool:
+    """Match sell-side whitelist domains across ``From``, ``X-Original-From``, and ``Reply-To`` (§3.2(3))."""
+    lowered_domains = [str(d).strip().lower() for d in domains if str(d).strip()]
+    if not lowered_domains:
+        return True
+    candidates = [
+        str(mail.get("from") or "").lower(),
+        str(mail.get("_x_original_from") or "").lower(),
+        str(mail.get("_reply_to") or "").lower(),
+    ]
+    return any(dom in cand for cand in candidates for dom in lowered_domains)
+
+
+def classify_feishu_mail(
+    mail: Mapping[str, Any],
+    *,
+    mailbox_key: str,
+    domains: Sequence[str],
+    is_funda_fn: Callable[[Mapping[str, Any]], bool],
+) -> str | None:
+    """Return ``'funda-ai'``, ``'sales-notes'``, or ``None`` (ignore non-matching mail)."""
+    if is_funda_fn(mail):
+        return "funda-ai"
+    if mailbox_key == "user":
+        return "sales-notes" if matches_sales_domains(mail, domains) else None
+    # Public mailbox: accept funda-ai (handled above) or configured research domains if forwarded
+    if matches_sales_domains(mail, domains):
+        return "sales-notes"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Two-Segment Independent Page-Budget Resumable Scan (§3.2(3) item 1, §7.6)
+# ---------------------------------------------------------------------------
+
+
+def _extract_list_items(page: Mapping[str, Any]) -> tuple[list[str], str | None, bool]:
+    raw_items = page.get("items") or []
+    msg_ids: list[str] = []
+    for item in raw_items:
+        if isinstance(item, str) and item.strip():
+            msg_ids.append(item.strip())
+        elif isinstance(item, Mapping):
+            mid = str(item.get("message_id") or item.get("id") or "").strip()
+            if mid:
+                msg_ids.append(mid)
+    next_token = str(page.get("page_token") or "").strip() or None
+    has_more = bool(page.get("has_more")) and bool(next_token)
+    return msg_ids, next_token, has_more
+
+
+def scan_mailbox_folder(
+    *,
+    proxy: FeishuMailProxyClient,
+    ledger: FeishuLedger,
+    mailbox_key: str,
+    folder_id: str,
+    initial_watermark_ms: int,
+    max_top_pages: int = DEFAULT_MAX_TOP_PAGES,
+    max_backfill_pages: int = DEFAULT_MAX_BACKFILL_PAGES,
+    on_message_id: Callable[[str], int | None],
+) -> dict[str, Any]:
+    """Run Segment 1 (top new mail) and Segment 2 (deep backfill) with independent page budgets.
+
+    ``on_message_id(feishu_message_id)`` processes one message and returns its authoritative
+    ``internal_date_ms`` (or ``None`` if fetch failed/retryable).
+    """
+    cursor = ledger.get_cursor(mailbox_key, folder_id)
+    if cursor is None:
+        cursor = ledger.upsert_cursor(
+            mailbox_key,
+            folder_id,
+            watermark_internal_date_ms=initial_watermark_ms,
+        )
+
+    watermark_ms = int(cursor["watermark_internal_date_ms"])
+    top_resume_tok: str | None = cursor.get("top_resume_page_token") or None
+    backfill_tok: str | None = cursor.get("backfill_page_token") or None
+    backfill_floor_ms: int | None = (
+        int(cursor["backfill_target_floor_ms"])
+        if cursor.get("backfill_target_floor_ms") is not None
+        else None
+    )
+    candidate_wm_ms: int | None = (
+        int(cursor["candidate_new_watermark_ms"])
+        if cursor.get("candidate_new_watermark_ms") is not None
+        else None
+    )
+
+    top_pages_used = 0
+    backfill_pages_used = 0
+    listed_count = 0
+    more_unfetched = False
+    seen_ids: set[str] = set()
+
+    # ---- Segment 1: Top New Mail Scan (independent budget = max_top_pages) ----
+    if backfill_tok is None:
+        # Case A: No active deep backfill cursor
+        floor_ms = watermark_ms - OVERLAP_48H_MS
+        page_tok = top_resume_tok
+        reached_floor = False
+        last_next_tok: str | None = None
+        last_has_more = False
+
+        while top_pages_used < max_top_pages:
+            page = proxy.list_messages(
+                mailbox_key,
+                folder_id=folder_id,
+                page_size=20,
+                page_token=page_tok,
+            )
+            if page.get("_expired_page_token"):
+                # Restart from page 1 skipping committed IDs
+                page_tok = None
+                continue
+            top_pages_used += 1
+            msg_ids, next_tok, has_more = _extract_list_items(page)
+            last_next_tok = next_tok
+            last_has_more = has_more
+
+            for mid in msg_ids:
+                if mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+                listed_count += 1
+                msg_ts = on_message_id(mid)
+                if msg_ts is not None:
+                    if candidate_wm_ms is None or msg_ts > candidate_wm_ms:
+                        candidate_wm_ms = msg_ts
+                    if msg_ts < floor_ms:
+                        reached_floor = True
+
+            if reached_floor or not has_more:
+                reached_floor = True
+                break
+            page_tok = next_tok
+
+        if reached_floor:
+            if candidate_wm_ms is not None and candidate_wm_ms > watermark_ms:
+                watermark_ms = candidate_wm_ms
+            candidate_wm_ms = None
+            top_resume_tok = None
+            ledger.upsert_cursor(
+                mailbox_key,
+                folder_id,
+                watermark_internal_date_ms=watermark_ms,
+                top_resume_page_token=None,
+                backfill_page_token=None,
+                backfill_target_floor_ms=None,
+                candidate_new_watermark_ms=None,
+            )
+        else:
+            # Exhausted max_top_pages before reaching 48h overlap floor -> initialize deep backfill!
+            backfill_tok = last_next_tok if last_has_more else None
+            backfill_floor_ms = floor_ms if backfill_tok else None
+            top_resume_tok = None
+            more_unfetched = bool(backfill_tok)
+            ledger.upsert_cursor(
+                mailbox_key,
+                folder_id,
+                watermark_internal_date_ms=watermark_ms,
+                top_resume_page_token=None,
+                backfill_page_token=backfill_tok,
+                backfill_target_floor_ms=backfill_floor_ms,
+                candidate_new_watermark_ms=candidate_wm_ms,
+            )
+    else:
+        # Case B: Active deep backfill cursor exists -> top segment absorbs ONLY new mail
+        # down to (candidate_new_watermark_ms - 10 min) while keeping backfill_tok & floor UNCHANGED!
+        junction_base = candidate_wm_ms if candidate_wm_ms is not None else watermark_ms
+        junction_floor_ms = junction_base - TOP_JUNCTION_OVERLAP_10M_MS
+        page_tok = top_resume_tok
+        top_reached_junction = False
+        new_top_max = candidate_wm_ms
+        last_next_tok = None
+        last_has_more = False
+
+        while top_pages_used < max_top_pages:
+            page = proxy.list_messages(
+                mailbox_key,
+                folder_id=folder_id,
+                page_size=20,
+                page_token=page_tok,
+            )
+            if page.get("_expired_page_token"):
+                page_tok = None
+                continue
+            top_pages_used += 1
+            msg_ids, next_tok, has_more = _extract_list_items(page)
+            last_next_tok = next_tok
+            last_has_more = has_more
+
+            for mid in msg_ids:
+                if mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+                listed_count += 1
+                msg_ts = on_message_id(mid)
+                if msg_ts is not None:
+                    if new_top_max is None or msg_ts > new_top_max:
+                        new_top_max = msg_ts
+                    if msg_ts < junction_floor_ms:
+                        top_reached_junction = True
+
+            if top_reached_junction or not has_more:
+                top_reached_junction = True
+                break
+            page_tok = next_tok
+
+        candidate_wm_ms = new_top_max
+        if top_reached_junction:
+            # Reached junction boundary -> clear top_resume_page_token so next shift starts at page 1 (§7.6)
+            top_resume_tok = None
+        else:
+            top_resume_tok = last_next_tok if last_has_more else None
+            more_unfetched = True
+
+        # Preserve backfill_tok & backfill_floor_ms untouched!
+        ledger.upsert_cursor(
+            mailbox_key,
+            folder_id,
+            watermark_internal_date_ms=watermark_ms,
+            top_resume_page_token=top_resume_tok,
+            backfill_page_token=backfill_tok,
+            backfill_target_floor_ms=backfill_floor_ms,
+            candidate_new_watermark_ms=candidate_wm_ms,
+        )
+
+    # ---- Segment 2: Deep Backfill Scan (independent budget = max_backfill_pages) ----
+    if backfill_tok is not None:
+        effective_floor = (
+            backfill_floor_ms if backfill_floor_ms is not None else (watermark_ms - OVERLAP_48H_MS)
+        )
+        page_tok = backfill_tok
+        bf_reached_floor = False
+        fast_forward_mode = False
+
+        while backfill_pages_used < max_backfill_pages and page_tok is not None:
+            page = proxy.list_messages(
+                mailbox_key,
+                folder_id=folder_id,
+                page_size=20,
+                page_token=None if (fast_forward_mode and page_tok == "__FAST_FORWARD_START__") else page_tok,
+            )
+            if page.get("_expired_page_token"):
+                # Expired cursor -> fast-forward from page 1 skipping committed message IDs
+                fast_forward_mode = True
+                page_tok = "__FAST_FORWARD_START__"
+                continue
+            backfill_pages_used += 1
+            msg_ids, next_tok, has_more = _extract_list_items(page)
+
+            for mid in msg_ids:
+                if mid in seen_ids:
+                    continue
+                if fast_forward_mode and ledger.is_committed(mailbox_key, mid):
+                    continue
+                seen_ids.add(mid)
+                listed_count += 1
+                msg_ts = on_message_id(mid)
+                if msg_ts is not None and msg_ts < effective_floor:
+                    bf_reached_floor = True
+
+            if bf_reached_floor or not has_more:
+                bf_reached_floor = True
+                backfill_tok = None
+                break
+
+            page_tok = next_tok
+            backfill_tok = next_tok
+            # Persist backfill cursor after each durably processed page
+            ledger.upsert_cursor(
+                mailbox_key,
+                folder_id,
+                watermark_internal_date_ms=watermark_ms,
+                top_resume_page_token=top_resume_tok,
+                backfill_page_token=backfill_tok,
+                backfill_target_floor_ms=effective_floor,
+                candidate_new_watermark_ms=candidate_wm_ms,
+            )
+
+        if bf_reached_floor:
+            if top_resume_tok is None:
+                if candidate_wm_ms is not None and candidate_wm_ms > watermark_ms:
+                    watermark_ms = candidate_wm_ms
+                ledger.upsert_cursor(
+                    mailbox_key,
+                    folder_id,
+                    watermark_internal_date_ms=watermark_ms,
+                    top_resume_page_token=None,
+                    backfill_page_token=None,
+                    backfill_target_floor_ms=None,
+                    candidate_new_watermark_ms=None,
+                )
+            else:
+                # Top resume still pending; clear backfill cursor and hold watermark until top finishes
+                more_unfetched = True
+                ledger.upsert_cursor(
+                    mailbox_key,
+                    folder_id,
+                    watermark_internal_date_ms=watermark_ms,
+                    top_resume_page_token=top_resume_tok,
+                    backfill_page_token=None,
+                    backfill_target_floor_ms=None,
+                    candidate_new_watermark_ms=candidate_wm_ms,
+                )
+        else:
+            more_unfetched = True
+
+    return {
+        "mailbox_key": mailbox_key,
+        "folder_id": folder_id,
+        "top_pages": top_pages_used,
+        "backfill_pages": backfill_pages_used,
+        "pages": top_pages_used + backfill_pages_used,
+        "listed": listed_count,
+        "more_unfetched": more_unfetched,
+        "cursor": ledger.get_cursor(mailbox_key, folder_id),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Staged payload persistence & 3-stage idempotent commit (§3.2(3) item 3)
+# ---------------------------------------------------------------------------
+
+
+def _staged_dir(data_root: Path) -> Path:
+    d = mail_ingest_state_dir(data_root) / "staged"
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(d, 0o700)
+    return d
+
+
+def write_staged_payload(
+    data_root: Path,
+    mailbox_key: str,
+    feishu_message_id: str,
+    mail: Mapping[str, Any],
+) -> str:
+    """Persist staged message payload (0600, fsynced) for crash replay on Step 0."""
+    key_hash = hashlib.sha256(f"{mailbox_key}\0{feishu_message_id}".encode("utf-8")).hexdigest()[:24]
+    path = _staged_dir(data_root) / f"{key_hash}.json"
+    serializable = {
+        k: v
+        for k, v in mail.items()
+        if k != "_raw_eml_bytes"
+    }
+    raw_bytes = mail.get("_raw_eml_bytes")
+    if isinstance(raw_bytes, (bytes, bytearray)):
+        serializable["_raw_eml_b64"] = base64.b64encode(bytes(raw_bytes)).decode("ascii")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(serializable, fh, ensure_ascii=False)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    return str(path)
+
+
+def load_staged_payload(path_str: str) -> dict[str, Any] | None:
+    p = Path(path_str)
+    if not p.is_file():
+        return None
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        return None
+    b64 = data.pop("_raw_eml_b64", None)
+    if isinstance(b64, str) and b64:
+        data["_raw_eml_bytes"] = base64.b64decode(b64.encode("ascii"))
+    return data
+
+
+def remove_staged_payload(path_str: str | None) -> None:
+    if not path_str:
+        return
+    try:
+        Path(path_str).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def commit_staged_message(
+    *,
+    mail: dict[str, Any],
+    source_type: str,
+    mailbox_key: str,
+    feishu_message_id: str,
+    ledger: FeishuLedger,
+    vec_conn: sqlite3.Connection,
+    stage_primary_fn: Callable[[dict[str, Any], str], dict[str, Any]],
+    stage_image_queue_fn: Callable[[dict[str, Any], str, dict[str, Any]], Any],
+    stage_snapshot_fn: Callable[[dict[str, Any], str, dict[str, Any]], None],
+    check_epoch_fn: Callable[[], None] | None = None,
+    stage_mask: int = 0,
+    staged_payload_path: str | None = None,
+    inject_fault_fn: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Execute per-source 3-stage idempotent commit, writing dedupe & committed ONLY after all 3 stages."""
+    cur_mask = int(stage_mask)
+    primary_meta: dict[str, Any] = {}
+
+    # Stage 1: STAGE_FUNDA_CAPTURE (funda-ai) or STAGE_EMAIL_CHUNKS (sales-notes)
+    if not (cur_mask & STAGE_PRIMARY_ARCHIVE):
+        if inject_fault_fn is not None:
+            inject_fault_fn("before_stage_primary")
+        primary_meta = stage_primary_fn(mail, source_type) or {}
+        if inject_fault_fn is not None:
+            inject_fault_fn("after_stage_primary")
+        cur_mask |= STAGE_PRIMARY_ARCHIVE
+        ledger.update_stage_mask(mailbox_key, feishu_message_id, cur_mask)
+    else:
+        # Re-hydrate lightweight metadata if replaying after Stage 1 already finished
+        if source_type == "funda-ai":
+            primary_meta = stage_primary_fn(mail, source_type) or {}
+
+    # Stage 2: STAGE_IMAGE_QUEUE (idempotent queue json write + fsync; plain-text sets bit directly)
+    if not (cur_mask & STAGE_IMAGE_QUEUE):
+        if inject_fault_fn is not None:
+            inject_fault_fn("before_stage_image_queue")
+        img_job = stage_image_queue_fn(mail, source_type, primary_meta)
+        if img_job is not None:
+            mail["image_job"] = img_job
+        if inject_fault_fn is not None:
+            inject_fault_fn("after_stage_image_queue")
+        cur_mask |= STAGE_IMAGE_QUEUE
+        ledger.update_stage_mask(mailbox_key, feishu_message_id, cur_mask)
+
+    # Stage 3: STAGE_DIGEST_SNAPSHOT (atomic fsync + rename digest_{date}_{period}.json)
+    if not (cur_mask & STAGE_DIGEST_SNAPSHOT):
+        if inject_fault_fn is not None:
+            inject_fault_fn("before_stage_snapshot")
+        stage_snapshot_fn(mail, source_type, primary_meta)
+        if inject_fault_fn is not None:
+            inject_fault_fn("after_stage_snapshot")
+        cur_mask |= STAGE_DIGEST_SNAPSHOT
+        ledger.update_stage_mask(mailbox_key, feishu_message_id, cur_mask)
+
+    # Final pre-commit epoch check (§4.1(2) item 5)
+    if check_epoch_fn is not None:
+        check_epoch_fn()
+
+    # Final atomic commit: ONLY when all 3 stage bits are set!
+    assert (cur_mask & STAGE_ALL) == STAGE_ALL
+    record_ingested_dedupe(
+        vec_conn,
+        dedupe_key=str(mail["dedupe_key"]),
+        gmail_email_id=None,
+        rfc_message_id=str(mail.get("rfc_message_id") or ""),
+        body_sha256=str(mail.get("body_sha256") or ""),
+        source_channel=f"feishu_{mailbox_key}",
+        source_msg_id=f"{mailbox_key}:{feishu_message_id}",
+    )
+    ledger.mark_committed(mailbox_key, feishu_message_id, stage_mask=STAGE_ALL)
+    remove_staged_payload(staged_payload_path)
+    return {"ok": True, "stage_mask": cur_mask, "primary_meta": primary_meta}
+
+
+# ---------------------------------------------------------------------------
+# Shadow compare report (§3.2(3) items 1-2, §7.1(2) item 4)
+# ---------------------------------------------------------------------------
+
+
+def build_shadow_compare_report(
+    *,
+    shadow_items: Sequence[Mapping[str, Any]],
+    prod_items: Sequence[Mapping[str, Any]],
+    date_str: str,
+    period: str,
+    ingest_backend: str,
+) -> dict[str, Any]:
+    """Compare shadow-scanned Feishu messages against production messages without logging bodies."""
+    prod_by_rfc: dict[str, Mapping[str, Any]] = {}
+    prod_by_sha: dict[str, Mapping[str, Any]] = {}
+    for item in prod_items:
+        rfc = normalize_rfc_message_id(str(item.get("rfc_message_id") or ""))
+        bsha = str(item.get("body_sha256") or "")
+        if rfc:
+            prod_by_rfc[rfc] = item
+        if bsha:
+            prod_by_sha[bsha] = item
+
+    matched_by_rfc = 0
+    matched_by_sha256 = 0
+    hash_only_samples: list[dict[str, Any]] = []
+    body_hash_diff_samples: list[dict[str, Any]] = []
+    image_count_diffs: list[dict[str, Any]] = []
+    feishu_only: list[dict[str, Any]] = []
+    matched_prod_keys: set[str] = set()
+
+    for s in shadow_items:
+        s_rfc = normalize_rfc_message_id(str(s.get("rfc_message_id") or ""))
+        s_sha = str(s.get("body_sha256") or "")
+        s_img = int(s.get("image_count") or 0)
+        s_mid = str(s.get("feishu_message_id") or "")
+        s_mb = str(s.get("mailbox_key") or "")
+
+        if s_rfc and s_rfc in prod_by_rfc:
+            p = prod_by_rfc[s_rfc]
+            matched_by_rfc += 1
+            matched_prod_keys.add(f"rfc:{s_rfc}")
+            p_sha = str(p.get("body_sha256") or "")
+            if p_sha and s_sha and p_sha != s_sha:
+                body_hash_diff_samples.append(
+                    {
+                        "mailbox_key": s_mb,
+                        "feishu_message_id": s_mid,
+                        "rfc_message_id": s_rfc,
+                        "feishu_body_sha256": s_sha,
+                        "prod_body_sha256": p_sha,
+                    }
+                )
+            p_img = int(p.get("image_count") or 0)
+            if p_img != s_img:
+                image_count_diffs.append(
+                    {
+                        "mailbox_key": s_mb,
+                        "feishu_message_id": s_mid,
+                        "rfc_message_id": s_rfc,
+                        "feishu_images": s_img,
+                        "prod_images": p_img,
+                    }
+                )
+        elif s_sha and s_sha in prod_by_sha:
+            p = prod_by_sha[s_sha]
+            matched_by_sha256 += 1
+            matched_prod_keys.add(f"sha256:{s_sha}")
+            hash_only_samples.append(
+                {
+                    "mailbox_key": s_mb,
+                    "feishu_message_id": s_mid,
+                    "body_sha256": s_sha,
+                    "reason": "no_rfc_message_id_matched_by_hash",
+                }
+            )
+            p_img = int(p.get("image_count") or 0)
+            if p_img != s_img:
+                image_count_diffs.append(
+                    {
+                        "mailbox_key": s_mb,
+                        "feishu_message_id": s_mid,
+                        "body_sha256": s_sha,
+                        "feishu_images": s_img,
+                        "prod_images": p_img,
+                    }
+                )
+        else:
+            feishu_only.append(
+                {
+                    "mailbox_key": s_mb,
+                    "feishu_message_id": s_mid,
+                    "source_type": str(s.get("source_type") or ""),
+                    "dedupe_key": str(s.get("dedupe_key") or ""),
+                    "rfc_message_id": s_rfc,
+                    "internal_date_ms": int(s.get("internal_date_ms") or 0),
+                    "image_count": s_img,
+                }
+            )
+
+    prod_only: list[dict[str, Any]] = []
+    for p in prod_items:
+        p_rfc = normalize_rfc_message_id(str(p.get("rfc_message_id") or ""))
+        p_sha = str(p.get("body_sha256") or "")
+        key = f"rfc:{p_rfc}" if p_rfc else f"sha256:{p_sha}"
+        if key not in matched_prod_keys:
+            prod_only.append(
+                {
+                    "id": str(p.get("id") or ""),
+                    "source_type": str(p.get("source_type") or ""),
+                    "rfc_message_id": p_rfc,
+                    "body_sha256": p_sha,
+                }
+            )
+
+    all_green = (
+        not prod_only
+        and not body_hash_diff_samples
+        and not image_count_diffs
+    )
+    return {
+        "schema": 1,
+        "date": date_str,
+        "period": period,
+        "ingest_backend": ingest_backend,
+        "generated_at": utc_now_iso(),
+        "shadow_total": len(shadow_items),
+        "prod_total": len(prod_items),
+        "matched_by_rfc": matched_by_rfc,
+        "matched_by_sha256": matched_by_sha256,
+        "hash_only_samples": hash_only_samples,
+        "body_hash_diff_samples": body_hash_diff_samples,
+        "image_count_diffs": image_count_diffs,
+        "feishu_only_messages": feishu_only,
+        "prod_only_messages": prod_only,
+        "all_green": all_green,
+    }
+
+
+def write_shadow_compare_report(data_root: Path, report: Mapping[str, Any]) -> Path:
+    rep_dir = mail_ingest_state_dir(data_root) / "shadow_reports"
+    rep_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(rep_dir, 0o700)
+    date_str = str(report.get("date") or "unknown")
+    period = str(report.get("period") or "AM")
+    out = rep_dir / f"shadow_{date_str}_{period}.json"
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(dict(report), fh, ensure_ascii=False, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, out)
+    return out

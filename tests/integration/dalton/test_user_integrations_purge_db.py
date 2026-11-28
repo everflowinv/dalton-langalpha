@@ -2653,12 +2653,14 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
 async def test_r4_h2_drill_seed_and_post_purge_verify_real_pg_migrations(
     gws_live_pool,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Real PostgreSQL test covering migrations 001/017/018/115/d020/d064/d065:
     runs gws_migration_probe._seed_and_verify_drill_fixtures -> disconnect & purge ->
     _verify_drill_post_purge against actual uq_responses_in_progress_slot and
     trg_responses_lifecycle_guard.
     """
+    from deepagents.backends.protocol import ExecuteResponse, GlobResult, LsResult
     from scripts.dalton.ops import gws_migration_probe as probe
     from src.dalton.integrations import tracker_calendar as tc
     from src.dalton.integrations.google_calendar import GoogleCalendarMCPClient
@@ -2685,18 +2687,68 @@ async def test_r4_h2_drill_seed_and_post_purge_verify_real_pg_migrations(
         preferences={"tracker_calendar_id": test_cal},
     )
 
-    ws_files: dict[str, str] = {}
+    ws_root = tmp_path / "ws_drill_pg"
+    ws_root.mkdir(parents=True, exist_ok=True)
     ws_backend = create_autospec(SandboxBackend, instance=True)
 
+    def _norm(rel: str) -> str:
+        p = Path(rel)
+        return str(p) if p.is_absolute() else str(ws_root / rel)
+
     async def _aread(rel: str) -> str | None:
-        return ws_files.get(rel)
+        p = Path(_norm(rel))
+        if not p.is_file():
+            return None
+        return p.read_text(encoding="utf-8")
 
     async def _awrite(rel: str, txt: str) -> bool:
-        ws_files[rel] = txt
+        p = Path(_norm(rel))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(txt, encoding="utf-8")
         return True
 
+    async def _als(rel: str = ".") -> LsResult:
+        p = Path(_norm(rel))
+        if not p.exists():
+            return LsResult(error=f"No such file or directory: {rel}")
+        if not p.is_dir():
+            return LsResult(error=f"Not a directory: {rel}")
+        entries = [
+            {"path": str(child), "is_dir": child.is_dir()}
+            for child in sorted(p.iterdir())
+        ]
+        return LsResult(entries=entries)
+
+    async def _aglob(pattern: str, path: str = ".") -> GlobResult:
+        base = Path(_norm(path))
+        if not base.exists():
+            return GlobResult(error=f"No such file or directory: {path}")
+        matches = [
+            {"path": str(child), "is_dir": child.is_dir()}
+            for child in sorted(base.rglob(pattern))
+        ]
+        return GlobResult(matches=matches)
+
+    async def _aexec(cmd: str, *, timeout: int | None = None) -> ExecuteResponse:
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=str(ws_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout or 30)
+        return ExecuteResponse(
+            output=(out_b + err_b).decode("utf-8", errors="replace"),
+            exit_code=int(proc.returncode or 0),
+            truncated=False,
+        )
+
+    ws_backend.normalize_path.side_effect = _norm
     ws_backend.aread_text.side_effect = _aread
     ws_backend.awrite_text.side_effect = _awrite
+    ws_backend.als.side_effect = _als
+    ws_backend.aglob.side_effect = _aglob
+    ws_backend.aexecute.side_effect = _aexec
 
     remote_events: dict[str, dict[str, str]] = {}
     ev_seq = 0

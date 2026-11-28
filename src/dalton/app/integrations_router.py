@@ -89,6 +89,7 @@ from src.dalton.services.user_integrations_lifecycle import (
     DisconnectTargetMismatchError,
     IntegrationNotFoundError,
     MissingRefreshTokenOnAccountSwitchError,
+    LegacyGwsDeleteDrainTimeoutError,
     begin_disconnect,
     begin_disconnect_all_services,
     finish_disconnect,
@@ -852,20 +853,34 @@ async def disconnect_personal_integration_service_endpoint(
             )
 
     effective_mode = "local_only" if norm_provider == "feishu" else mode
-    purge_id = await begin_disconnect(
-        session.user_id,
-        norm_provider,
-        norm_service,
-        trigger_reason=TriggerReason.USER_DISCONNECT,
-        remote_mode=effective_mode,
-        expected_tracker_calendar_id=bound_cal_id,
-    )
-    revoker = get_router_remote_revoker() if norm_provider == "google" else None
-    finished = await finish_disconnect(
-        purge_id,
-        revoker=revoker,
-        expected_tracker_calendar_id=bound_cal_id,
-    )
+    try:
+        purge_id = await begin_disconnect(
+            session.user_id,
+            norm_provider,
+            norm_service,
+            trigger_reason=TriggerReason.USER_DISCONNECT,
+            remote_mode=effective_mode,
+            expected_tracker_calendar_id=bound_cal_id,
+        )
+        revoker = get_router_remote_revoker() if norm_provider == "google" else None
+        finished = await finish_disconnect(
+            purge_id,
+            revoker=revoker,
+            expected_tracker_calendar_id=bound_cal_id,
+        )
+    except LegacyGwsDeleteDrainTimeoutError as exc:
+        deferred_payload: dict[str, Any] = {
+            "local_disconnected": True,
+            "local_tokens_destroyed": False,
+            "provider": norm_provider,
+            "service": norm_service,
+            "purge_id": exc.purge_id,
+            "local_purge_status": "running",
+            "remote_revoke_status": "pending",
+            "drain_timed_out": True,
+            "remaining_inflight_deletes": exc.remaining,
+        }
+        return JSONResponse(status_code=202, content=deferred_payload, headers=_NO_STORE_HEADERS)
 
     payload: dict[str, Any] = {
         "local_disconnected": True,
@@ -900,12 +915,24 @@ async def disconnect_personal_integration_provider_endpoint(
     )
 
     effective_mode = "local_only" if norm_provider == "feishu" else mode
-    purge_ids = await begin_disconnect_all_services(
-        session.user_id,
-        norm_provider,
-        trigger_reason=TriggerReason.USER_DISCONNECT,
-        remote_mode=effective_mode,
-    )
+    try:
+        purge_ids = await begin_disconnect_all_services(
+            session.user_id,
+            norm_provider,
+            trigger_reason=TriggerReason.USER_DISCONNECT,
+            remote_mode=effective_mode,
+        )
+    except LegacyGwsDeleteDrainTimeoutError as exc:
+        deferred_batch: dict[str, Any] = {
+            "local_disconnected": True,
+            "local_tokens_destroyed": False,
+            "provider": norm_provider,
+            "purge_ids": exc.purge_ids,
+            "local_purge_status": "running",
+            "drain_timed_out": True,
+            "remaining_inflight_deletes": exc.remaining,
+        }
+        return JSONResponse(status_code=202, content=deferred_batch, headers=_NO_STORE_HEADERS)
     # Complete ALL local 2A purges first so shared threads unblock immediately,
     # then progress Google remote revocations independently in the background (§4.2(3)).
     # If any ledger is currently held by another worker (finished is None or still running),

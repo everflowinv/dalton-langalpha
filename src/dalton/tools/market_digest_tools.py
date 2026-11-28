@@ -20,6 +20,11 @@ from langchain_core.tools import BaseTool, tool
 
 from src.dalton.access_tiers import is_internal_or_admin
 from src.dalton.database.market_digest import authorize_market_digest_execution
+from src.dalton.integrations.market_digest_mail import (
+    MailExchangeError,
+    build_market_digest_mail_bundle,
+    verify_execution_bound_epoch_if_applicable,
+)
 from src.dalton.settings import (
     get_dalton_bridge_admin_token,
     get_dalton_bridge_base_url,
@@ -181,9 +186,60 @@ def create_market_digest_tools() -> list[BaseTool]:
                 message = _safe_text(authorized.get("error")) or message
             return _refuse(code, message)
         execution_id = identity["automation_execution_id"]
+        if parsed["action"] == "prepare":
+            try:
+                mail_bundle = await build_market_digest_mail_bundle(
+                    identity=identity,
+                    period=parsed["period"],
+                )
+            except asyncio.CancelledError:
+                raise
+            except MailExchangeError as exc:
+                logger.warning(
+                    "market_digest_inputs mail_bundle refused: code=%s",
+                    exc.code,
+                )
+                return _refuse(exc.code, exc.message)
+            except Exception as exc:
+                logger.warning(
+                    "market_digest_inputs mail_bundle failed: %s",
+                    type(exc).__name__,
+                )
+                return _refuse(
+                    "mail_bundle_unavailable",
+                    "Feishu mail credentials could not be prepared for this batch.",
+                )
+        else:
+            mail_bundle = None
+            try:
+                await verify_execution_bound_epoch_if_applicable(
+                    execution_id=execution_id,
+                    user_id=identity["user_id"],
+                )
+            except asyncio.CancelledError:
+                raise
+            except MailExchangeError as exc:
+                logger.warning(
+                    "market_digest_inputs read epoch check refused: code=%s",
+                    exc.code,
+                )
+                return _refuse(exc.code, exc.message)
+            except Exception as exc:
+                logger.warning(
+                    "market_digest_inputs read epoch check failed: %s",
+                    type(exc).__name__,
+                )
+                return _refuse(
+                    "read_unavailable",
+                    "The prepared batch could not be verified.",
+                )
         try:
             if parsed["action"] == "prepare":
-                status, payload = await _post_market_digest_prepare(parsed, execution_id)
+                status, payload = await _post_market_digest_prepare(
+                    parsed,
+                    execution_id,
+                    mail_bundle=mail_bundle,
+                )
             else:
                 status, payload = await _post_market_digest_read(parsed, execution_id)
         except asyncio.CancelledError:
@@ -195,6 +251,29 @@ def create_market_digest_tools() -> list[BaseTool]:
             )
             return _refuse("host_unavailable", "The prepared batch could not be read.")
         if parsed["action"] == "prepare":
+            if mail_bundle is not None and mail_bundle.get("mode") in ("dual_feishu", "user_only"):
+                try:
+                    await verify_execution_bound_epoch_if_applicable(
+                        execution_id=execution_id,
+                        user_id=identity["user_id"],
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except MailExchangeError as exc:
+                    logger.warning(
+                        "market_digest_inputs finish epoch check refused: code=%s",
+                        exc.code,
+                    )
+                    return _refuse(exc.code, exc.message)
+                except Exception as exc:
+                    logger.warning(
+                        "market_digest_inputs finish epoch check failed: %s",
+                        type(exc).__name__,
+                    )
+                    return _refuse(
+                        "read_unavailable",
+                        "The prepared batch could not be verified.",
+                    )
             return _finish_prepare(status, payload, parsed, execution_id)
         if status != 200 or not isinstance(payload, Mapping) or payload.get("ok") is not True:
             return _host_failure(payload, status)
@@ -248,11 +327,22 @@ def _parse_call(
 async def _post_market_digest_prepare(
     parsed: Mapping[str, Any],
     execution_id: str,
+    *,
+    mail_bundle: Mapping[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any] | None]:
-    body = {
-        "period": parsed["period"],
-        "automation_execution_id": execution_id,
-    }
+    if mail_bundle is None:
+        # Legacy two-key request body for DALTON_MAIL_INGEST_BACKEND=legacy_gws (§4.1(2))
+        body: dict[str, Any] = {
+            "period": parsed["period"],
+            "automation_execution_id": execution_id,
+        }
+    else:
+        body = {
+            "schema_version": 2,
+            "period": parsed["period"],
+            "automation_execution_id": execution_id,
+            "mail_bundle": dict(mail_bundle),
+        }
     try:
         return await _post_json(_PREPARE_PATH, body, _PREPARE_HTTP_TIMEOUT_S)
     except httpx.TimeoutException:
@@ -290,6 +380,7 @@ async def _post_json(
     url = f"{base_url}{path}"
     headers = {
         "Content-Type": "application/json",
+        "Cache-Control": "no-store",
         "Authorization": f"Bearer {token}",
         "X-Dalton-Bridge-Token": token,
     }

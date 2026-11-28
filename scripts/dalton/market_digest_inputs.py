@@ -82,6 +82,8 @@ _RUNTIME_KEYS = (
     "_tmtb_snapshot",
     "_tmtb_source",
     "_tmtb_meta",
+    "mail_bundle",
+    "_mail_proxy",
 )
 _TERMINAL_DIGEST_OUTCOMES = frozenset(
     {"emails_fetched", "reused_existing", DIGEST_EMPTY_STATUS, "recovered"}
@@ -1405,9 +1407,12 @@ def _child_env(config: PrepareConfig, env_builder: NonarchiveEnvBuilder) -> dict
     )
 
 
-def _digest_argv(config: PrepareConfig, period: str) -> list[str]:
+def _digest_argv(config: PrepareConfig, period: str, *, use_mail_proxy_stdin: bool = False) -> list[str]:
     script = (config.skill_dir / "scripts" / "market_digest_cli.py").resolve()
-    return [str(config.python_executable), str(script), "--json", "digest", "--period", period]
+    argv = [str(config.python_executable), str(script), "--json", "digest", "--period", period]
+    if use_mail_proxy_stdin:
+        argv.append("--mail-proxy-stdin")
+    return argv
 
 
 def _tmtb_argv(config: PrepareConfig, date_value: str, period: str) -> list[str]:
@@ -1533,15 +1538,19 @@ def _invoke(
     argv: list[str],
     child_env: Mapping[str, str],
     on_spawn: Callable[[int], None],
+    *,
+    input_bytes: bytes | None = None,
 ) -> ChildResult:
-    return runner(
-        argv,
-        env=dict(child_env),
-        timeout_seconds=config.timeout_seconds,
-        stdout_limit_bytes=config.stdout_limit_bytes,
-        stderr_limit_bytes=config.stderr_limit_bytes,
-        on_spawn=on_spawn,
-    )
+    kwargs: dict[str, Any] = {
+        "env": dict(child_env),
+        "timeout_seconds": config.timeout_seconds,
+        "stdout_limit_bytes": config.stdout_limit_bytes,
+        "stderr_limit_bytes": config.stderr_limit_bytes,
+        "on_spawn": on_spawn,
+    }
+    if input_bytes is not None:
+        kwargs["input_bytes"] = input_bytes
+    return runner(argv, **kwargs)
 
 
 def _capture_digest(
@@ -2477,6 +2486,27 @@ def _resume(
     )
 
 
+def _start_mail_uds_proxy(
+    mail_bundle: Mapping[str, Any],
+    *,
+    backend_base_url: str = "",
+    admin_token: str = "",
+) -> tuple[Any, bytes]:
+    try:
+        from scripts.dalton.feishu_mail_uds_proxy import FeishuMailReadOnlyUdsProxy
+    except ImportError:
+        from feishu_mail_uds_proxy import FeishuMailReadOnlyUdsProxy
+
+    proxy = FeishuMailReadOnlyUdsProxy(
+        mail_bundle,
+        backend_base_url=backend_base_url,
+        admin_token=admin_token,
+    )
+    descriptor = proxy.start()
+    stdin_bytes = (json.dumps(descriptor, ensure_ascii=False) + "\n").encode("utf-8")
+    return proxy, stdin_bytes
+
+
 def _begin(
     config: PrepareConfig,
     state_root: Path,
@@ -2486,20 +2516,36 @@ def _begin(
     env_builder: NonarchiveEnvBuilder,
     *,
     on_persisted: Callable[[dict[str, Any]], None] | None = None,
+    mail_bundle: Mapping[str, Any] | None = None,
+    backend_base_url: str = "",
+    admin_token: str = "",
 ) -> dict[str, Any]:
     child_env = _child_env(config, env_builder)
     attempt = _new_attempt(config, period, hong_kong_date(now), now)
     _attach_state(attempt, state_root)
+    if mail_bundle is not None:
+        attempt["mail_bundle"] = mail_bundle
     _persist(state_root, attempt)
     if on_persisted is not None:
         on_persisted(attempt)
+
+    mail_proxy: Any = None
+    stdin_bytes: bytes | None = None
     try:
+        if mail_bundle is not None:
+            mail_proxy, stdin_bytes = _start_mail_uds_proxy(
+                mail_bundle,
+                backend_base_url=backend_base_url,
+                admin_token=admin_token,
+            )
+            attempt["_mail_proxy"] = mail_proxy
         child = _invoke(
             config,
             runner,
-            _digest_argv(config, period),
+            _digest_argv(config, period, use_mail_proxy_stdin=(mail_bundle is not None)),
             child_env,
             lambda pid: _note_digest_spawn(state_root, attempt, pid),
+            input_bytes=stdin_bytes,
         )
     except Exception:
         _clear_dead_pid(attempt["digest"])
@@ -2509,6 +2555,26 @@ def _begin(
             _mark_unresolved(attempt, "digest_runner_exception", outcome="runner_exception")
         _persist(state_root, attempt)
         return _public_from_attempt(attempt, digest_invoked=True, tmtb_invoked=False, reused=False)
+    finally:
+        proxy_revoked = bool(getattr(mail_proxy, "is_revoked", False)) if mail_proxy is not None else False
+        if mail_proxy is not None:
+            try:
+                mail_proxy.stop()
+            except Exception:
+                pass
+        attempt.pop("mail_bundle", None)
+        attempt.pop("_mail_proxy", None)
+
+    if proxy_revoked:
+        _mark_unresolved(attempt, "integration_epoch_revoked", outcome="revoked")
+        _persist(state_root, attempt)
+        return _public_from_attempt(attempt, digest_invoked=True, tmtb_invoked=False, reused=False)
+    parsed_stdout = _parse_json_object(child.stdout)
+    if isinstance(parsed_stdout, dict) and parsed_stdout.get("code") == "integration_epoch_revoked":
+        _mark_unresolved(attempt, "integration_epoch_revoked", outcome="revoked")
+        _persist(state_root, attempt)
+        return _public_from_attempt(attempt, digest_invoked=True, tmtb_invoked=False, reused=False)
+
     if _capture_digest(config, state_root, attempt, child) != "ready":
         return _public_from_attempt(attempt, digest_invoked=True, tmtb_invoked=False, reused=False)
     finished = _finish_tmtb(
@@ -2973,6 +3039,9 @@ def prepare_execution_inputs(
     now: datetime | None = None,
     runner: JsonCommandRunner | None = None,
     env_builder: NonarchiveEnvBuilder | None = None,
+    mail_bundle: Mapping[str, Any] | None = None,
+    backend_base_url: str = "",
+    admin_token: str = "",
 ) -> dict[str, Any]:
     """Bind one automation execution to one prepared attempt, then prepare it.
 
@@ -3007,6 +3076,9 @@ def prepare_execution_inputs(
                     current,
                     command_runner,
                     builder,
+                    mail_bundle=mail_bundle,
+                    backend_base_url=backend_base_url,
+                    admin_token=admin_token,
                 )
     except (OSError, PrepareConfigError):
         return _execution_refusal(
@@ -3023,6 +3095,10 @@ def _prepare_bound_execution(
     now: datetime,
     runner: JsonCommandRunner,
     env_builder: NonarchiveEnvBuilder,
+    *,
+    mail_bundle: Mapping[str, Any] | None = None,
+    backend_base_url: str = "",
+    admin_token: str = "",
 ) -> dict[str, Any]:
     state_root = config.state_root
     binding, status = _load_binding(state_root, canonical_id)
@@ -3078,6 +3154,9 @@ def _prepare_bound_execution(
         runner,
         env_builder,
         on_persisted=on_persisted,
+        mail_bundle=mail_bundle,
+        backend_base_url=backend_base_url,
+        admin_token=admin_token,
     )
     _remember_binding(state_root, canonical_id, result)
     return _with_execution(result, canonical_id)

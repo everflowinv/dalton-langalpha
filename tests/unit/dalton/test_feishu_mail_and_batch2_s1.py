@@ -1117,6 +1117,12 @@ async def test_finish_disconnect_captures_tracker_snapshot_before_deleting_conne
     with (
         patch.object(purge_mod, "try_purge_ledger_lock", _lock_ok),
         patch.object(integrations_db, "get_purge_ledger", autospec=True, side_effect=[ledger, completed]),
+        patch.object(
+            integrations_db,
+            "count_inflight_tracker_calendar_delete_leases",
+            autospec=True,
+            return_value=0,
+        ),
         patch.object(integrations_db, "claim_local_purge_attempt", autospec=True, return_value=1),
         patch.object(lifecycle_mod, "_drain_refresh_locks", autospec=True, return_value=None),
         patch.object(tc, "capture_tracker_purge_snapshot", autospec=True, side_effect=_capture),
@@ -1912,6 +1918,12 @@ async def test_account_switch_never_captures_snapshot_or_deletes_remote_calendar
     with (
         patch.object(purge_mod, "try_purge_ledger_lock", _lock_ok),
         patch.object(integrations_db, "get_purge_ledger", autospec=True, side_effect=[switch_ledger, completed]),
+        patch.object(
+            integrations_db,
+            "count_inflight_tracker_calendar_delete_leases",
+            autospec=True,
+            return_value=0,
+        ),
         patch.object(integrations_db, "claim_local_purge_attempt", autospec=True, return_value=1),
         patch.object(lifecycle_mod, "_drain_refresh_locks", autospec=True, return_value=None),
         patch.object(tc, "capture_tracker_purge_snapshot", capture_spy),
@@ -2798,6 +2810,7 @@ async def test_google_callback_allows_sibling_persisted_write_scope_and_refresh_
 @pytest.mark.asyncio
 async def test_r3_h1_in_flight_stale_digest_writer_cannot_overwrite_or_resurrect_published_file(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Codex H1: Writer A passes verify_before_file_write() and stalls mid-write; Writer B
     takes over and publishes clean v2 (or deletes the file); Writer A then completes its
@@ -2808,6 +2821,9 @@ async def test_r3_h1_in_flight_stale_digest_writer_cannot_overwrite_or_resurrect
 
     ws_root = tmp_path / "ws_digest"
     ws_root.mkdir(parents=True)
+    stage_root = tmp_path / "backend_stage_r3"
+    stage_root.mkdir(parents=True)
+    monkeypatch.setattr(render_mod, "_DIGEST_STAGE_ROOT", str(stage_root))
 
     a_staged = asyncio.Event()
     release_a = asyncio.Event()
@@ -2831,26 +2847,15 @@ async def test_r3_h1_in_flight_stale_digest_writer_cannot_overwrite_or_resurrect
             output=(out_b + err_b).decode("utf-8", errors="replace"),
         )
 
-    async def _awrite_a(rel: str, text: str) -> bool:
-        p = Path(_norm(rel))
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text, encoding="utf-8")
+    async def _stalled_aexec_a(cmd: str) -> SimpleNamespace:
         a_staged.set()
         await release_a.wait()
-        return True
-
-    async def _awrite_b(rel: str, text: str) -> bool:
-        p = Path(_norm(rel))
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text, encoding="utf-8")
-        return True
+        return await _real_aexec(cmd)
 
     backend_a.normalize_path.side_effect = _norm
-    backend_a.awrite_text.side_effect = _awrite_a
-    backend_a.aexecute.side_effect = _real_aexec
+    backend_a.aexecute.side_effect = _stalled_aexec_a
 
     backend_b.normalize_path.side_effect = _norm
-    backend_b.awrite_text.side_effect = _awrite_b
     backend_b.aexecute.side_effect = _real_aexec
 
     def _make_guard(ver: int, gen: int) -> Any:
@@ -3988,29 +3993,41 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Codex R3 H1:
-    1. Staged digest bodies are written strictly OUTSIDE the workspace (never inside ws_root).
-       If Writer A (v1, g1) stages dirty content and exits before entering the publish script,
-       ZERO bytes of dirty content exist in ws_root, and Writer B (v2, g2) reaps A's leftover
-       staged file by writer generation.
-    2. Crash point 2a: Writer B (v2, g2) is hard-killed (os._exit) right AFTER committing
-       gen_path ('committing') and BEFORE replacing target -> delayed Writer A (v1, g1) rolls
-       B's clean v2 forward into target and is rejected with StaleDigestWriteError(file_dirty=False).
-    3. Crash point 2b: Writer B (v3, g3) is hard-killed right AFTER replacing target and BEFORE
-       marking gen_path 'committed' -> delayed Writer A (v2, g2) is STILL rejected and cannot
-       overwrite target.
-    4. Crash point 2c (remove): Writer C (v4, g4) is hard-killed right AFTER committing remove
-       intent and BEFORE unlinking target -> delayed Writer A (v3, g3) rolls remove forward
-       and is rejected without resurrecting target.
+    """Codex R4 H1:
+    1. Stage dir NEVER lives under sandbox-readable `/tmp` or inside `ws_root`
+       (prefers `<sandbox.layout.internal>/.dalton-digest-stage/...`, else `/var/tmp/...`).
+    2. For normal-size digests (inline payload), a stale Writer A arriving after purge
+       writes ZERO bytes anywhere on disk before `flock` rejects it with `StaleDigestWriteError`.
+    3. For huge (>64 KiB compressed) digests, staging lands strictly in the backend-only
+       stage dir (outside `ws_root` and `/tmp`) and Writer B reaps stale `stage.*` files.
+    4. Publish updates the formal `target` file FIRST and the version marker SECOND:
+       - Crashing right AFTER the 1st `os.replace` (write) ALREADY leaves the new clean body
+         in `target` (NO old dirty body readable).
+       - Crashing right AFTER `os.unlink(target)` (remove) ALREADY leaves `target` deleted
+         (NO old dirty body readable).
+       - Once both complete, delayed stale writers are rejected with
+         `StaleDigestWriteError(file_dirty=False)` without touching `target`.
     """
     import shlex
     import sys
 
+    from ptc_agent.core.paths import SandboxLayout
     from src.dalton.conversations import render as render_mod
 
     ws_root = tmp_path / "ws_r4_h1"
     ws_root.mkdir(parents=True)
-    stage_root = tmp_path / "outside_stage_root"
+
+    # Verify default stage dir NEVER lands in `/tmp` or `ws_root`
+    default_stage_no_be = render_mod._digest_stage_dir(str(ws_root / "conversations/2026-11-28.md"))
+    assert not default_stage_no_be.startswith("/tmp/")
+    assert not default_stage_no_be.startswith(str(ws_root))
+    be_with_layout = SimpleNamespace(sandbox=SimpleNamespace(layout=SandboxLayout("/home/workspace")))
+    default_stage_with_layout = render_mod._digest_stage_dir(
+        "/home/workspace/ws1/conversations/2026-11-28.md", backend=be_with_layout
+    )
+    assert default_stage_with_layout.startswith("/home/workspace/_internal/.dalton-digest-stage/")
+
+    stage_root = tmp_path / "backend_only_stage_root"
     stage_root.mkdir(parents=True)
     monkeypatch.setattr(render_mod, "_DIGEST_STAGE_ROOT", str(stage_root))
 
@@ -4030,28 +4047,47 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
             output=(out_b + err_b).decode("utf-8", errors="replace"),
         )
 
-    async def _run_crashing_aexec(cmd: str, *, crash_after_nth_replace: int) -> SimpleNamespace:
+    async def _run_crashing_aexec(
+        cmd: str,
+        *,
+        crash_after_nth_replace: int = 0,
+        crash_after_target_unlink: bool = False,
+    ) -> SimpleNamespace:
         """Execute the real _DIGEST_FENCE_SCRIPT in a subprocess, hard-killing via os._exit(99)
-        immediately after the Nth os.replace() call (simulating SIGKILL mid-publish).
+        immediately after the Nth os.replace() call or immediately after unlinking target.
         """
         argv = shlex.split(cmd)
-        # argv = ["python3", "-c", script, action, target, stage_dir, stage_path, ver, gen]
         assert argv[0] == "python3" and argv[1] == "-c"
         orig_script = argv[2]
-        wrapper = (
-            "import os\n"
-            "_orig_replace = os.replace\n"
-            f"_limit = {int(crash_after_nth_replace)}\n"
-            "_count = 0\n"
-            "def _faulty_replace(src, dst):\n"
-            "    global _count\n"
-            "    _orig_replace(src, dst)\n"
-            "    _count += 1\n"
-            "    if _count == _limit:\n"
-            "        os._exit(99)\n"
-            "os.replace = _faulty_replace\n"
-            + orig_script
-        )
+        wrapper_lines = ["import os"]
+        if crash_after_nth_replace > 0:
+            wrapper_lines.extend(
+                [
+                    "_orig_replace = os.replace",
+                    f"_limit = {int(crash_after_nth_replace)}",
+                    "_count = 0",
+                    "def _faulty_replace(src, dst):",
+                    "    global _count",
+                    "    _orig_replace(src, dst)",
+                    "    _count += 1",
+                    "    if _count == _limit:",
+                    "        os._exit(99)",
+                    "os.replace = _faulty_replace",
+                ]
+            )
+        if crash_after_target_unlink:
+            wrapper_lines.extend(
+                [
+                    "_orig_unlink = os.unlink",
+                    f"_target_to_watch = {argv[4]!r}",
+                    "def _faulty_unlink(p):",
+                    "    _orig_unlink(p)",
+                    "    if p == _target_to_watch:",
+                    "        os._exit(99)",
+                    "os.unlink = _faulty_unlink",
+                ]
+            )
+        wrapper = "\n".join(wrapper_lines) + "\n" + orig_script
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
             "-c",
@@ -4080,21 +4116,10 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
         guard.atomic_db_index_tx.side_effect = _tx
         return guard
 
-    def _make_backend(*, aexec_fn: Any = None, crash_before_exec: bool = False) -> Any:
+    def _make_backend(*, aexec_fn: Any = None) -> Any:
         be = create_autospec(SandboxBackend, instance=True)
         be.normalize_path.side_effect = _norm
-
-        async def _awrite(path: str, text: str) -> bool:
-            p = Path(_norm(path))
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text, encoding="utf-8")
-            return True
-
-        async def _aexec_abort(_cmd: str) -> SimpleNamespace:
-            raise RuntimeError("simulated Writer A crash right after staging")
-
-        be.awrite_text.side_effect = _awrite
-        be.aexecute.side_effect = _aexec_abort if crash_before_exec else (aexec_fn or _run_real_aexec)
+        be.aexecute.side_effect = aexec_fn or _run_real_aexec
         return be
 
     rel_path = "conversations/2026-11-28.md"
@@ -4116,21 +4141,8 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
         patch.object(render_mod, "bulk_upsert_files", upsert_spy),
         patch.object(render_mod, "delete_file_rows", del_spy),
     ):
-        # 1. Interruption Point 1: Writer A (1, 1) stages dirty digest and dies BEFORE publish script
-        with pytest.raises(RuntimeError, match="simulated Writer A crash"):
-            await render_mod.write_conversation_file_to_backend(
-                "ws-1",
-                rel_path,
-                "DIRTY_SECRET_SHOULD_NEVER_ENTER_WORKSPACE",
-                backend=_make_backend(crash_before_exec=True),
-                write_guard=_make_guard(1, 1),
-                date_et="2026-11-28",
-            )
-        # ZERO dirty bytes anywhere in ws_root (not even hidden temp files)!
-        assert "DIRTY_SECRET_SHOULD_NEVER_ENTER_WORKSPACE" not in _all_text_under(ws_root)
-        assert any(p.name.startswith("stage.1.1.") for p in stage_dir.iterdir())
-
-        # Writer B (2, 2) publishes clean v2 -> must reap A's leftover stage.1.1.* file!
+        # 1. Writer B (2, 2) publishes clean v2 first; then delayed stale Writer A (1, 1)
+        #    arrives AFTER purge -> inline payload writes ZERO dirty bytes anywhere on disk!
         await render_mod.write_conversation_file_to_backend(
             "ws-1",
             rel_path,
@@ -4140,61 +4152,85 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
             date_et="2026-11-28",
         )
         assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN_V2_BODY"
-        assert "DIRTY_SECRET_SHOULD_NEVER_ENTER_WORKSPACE" not in _all_text_under(ws_root)
-        assert "DIRTY_SECRET_SHOULD_NEVER_ENTER_WORKSPACE" not in _all_text_under(stage_dir)
-        assert list(stage_dir.glob("stage.*")) == []
 
-        def _make_crash_exec(n: int) -> Any:
-            async def _crash_exec(cmd: str) -> SimpleNamespace:
-                return await _run_crashing_aexec(cmd, crash_after_nth_replace=n)
-
-            return _crash_exec
-
-        # 2. Interruption Point 2a: Writer B2 (3, 3) crashes right AFTER writing committing gen_path
-        #    (1st os.replace) and BEFORE replacing target (2nd os.replace).
-        be_crash_2a = _make_backend(aexec_fn=_make_crash_exec(1))
-        with pytest.raises(RuntimeError, match="exit_code=99"):
+        with pytest.raises(render_mod.StaleDigestWriteError) as exc_stale:
             await render_mod.write_conversation_file_to_backend(
                 "ws-1",
                 rel_path,
-                "CLEAN_V3_BODY",
-                backend=be_crash_2a,
-                write_guard=_make_guard(3, 3),
+                "DIRTY_SECRET_SHOULD_NEVER_TOUCH_DISK",
+                backend=_make_backend(),
+                write_guard=_make_guard(1, 1),
                 date_et="2026-11-28",
             )
-        # Target wasn't replaced yet by B2, but gen_path already committed (3, 3).
-        assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN_V2_BODY"
+        assert exc_stale.value.file_dirty is False
+        assert "DIRTY_SECRET_SHOULD_NEVER_TOUCH_DISK" not in _all_text_under(ws_root)
+        assert "DIRTY_SECRET_SHOULD_NEVER_TOUCH_DISK" not in _all_text_under(stage_dir)
+        assert list(stage_dir.glob("stage.*")) == []
 
-        # Delayed stale Writer A2 (2, 2) arrives -> rolls B2's CLEAN_V3_BODY forward and gets rejected!
-        with pytest.raises(render_mod.StaleDigestWriteError) as exc_2a:
+        # 2. Large-payload (> inline limit) staging lands strictly in backend-only stage_dir
+        #    and leftover stage files are reaped by newer writers.
+        monkeypatch.setattr(render_mod, "_INLINE_DIGEST_B64_LIMIT", 8)
+        exec_calls = 0
+
+        async def _fail_on_second_exec(cmd: str) -> SimpleNamespace:
+            nonlocal exec_calls
+            exec_calls += 1
+            if exec_calls == 1:
+                return await _run_real_aexec(cmd)
+            raise RuntimeError("simulated crash after large stage write")
+
+        with pytest.raises(RuntimeError, match="simulated crash after large stage write"):
             await render_mod.write_conversation_file_to_backend(
                 "ws-1",
                 rel_path,
-                "STALE_V2_OVERWRITE_ATTEMPT",
-                backend=_make_backend(),
+                "LARGE_DIRTY_PAYLOAD_XYZ",
+                backend=_make_backend(aexec_fn=_fail_on_second_exec),
                 write_guard=_make_guard(2, 2),
                 date_et="2026-11-28",
             )
-        assert exc_2a.value.file_dirty is False
+        assert "LARGE_DIRTY_PAYLOAD_XYZ" not in _all_text_under(ws_root)
+        assert any(p.name.startswith("stage.2.2.") for p in stage_dir.iterdir())
+
+        monkeypatch.setattr(render_mod, "_INLINE_DIGEST_B64_LIMIT", 65536)
+        await render_mod.write_conversation_file_to_backend(
+            "ws-1",
+            rel_path,
+            "CLEAN_V3_BODY",
+            backend=_make_backend(),
+            write_guard=_make_guard(3, 3),
+            date_et="2026-11-28",
+        )
         assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN_V3_BODY"
+        assert "LARGE_DIRTY_PAYLOAD_XYZ" not in _all_text_under(stage_dir)
         assert list(stage_dir.glob("stage.*")) == []
 
-        # 3. Interruption Point 2b: Writer B3 (4, 4) crashes right AFTER replacing target
-        #    (2nd os.replace) and BEFORE marking gen_path 'committed' (3rd os.replace).
-        be_crash_2b = _make_backend(aexec_fn=_make_crash_exec(2))
+        # 3. Crash point during write: crash right AFTER 1st os.replace (formal target replaced)
+        #    and BEFORE 2nd os.replace (gen_path updated).
+        #    Target ALREADY holds CLEAN_V4_BODY -> ZERO old body readable!
+        async def _crash_after_target_replace(cmd: str) -> SimpleNamespace:
+            return await _run_crashing_aexec(cmd, crash_after_nth_replace=1)
+
         with pytest.raises(RuntimeError, match="exit_code=99"):
             await render_mod.write_conversation_file_to_backend(
                 "ws-1",
                 rel_path,
                 "CLEAN_V4_BODY",
-                backend=be_crash_2b,
+                backend=_make_backend(aexec_fn=_crash_after_target_replace),
                 write_guard=_make_guard(4, 4),
                 date_et="2026-11-28",
             )
         assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN_V4_BODY"
 
-        # Delayed stale Writer A3 (3, 3) arrives -> CANNOT overwrite CLEAN_V4_BODY!
-        with pytest.raises(render_mod.StaleDigestWriteError) as exc_2b:
+        # Retry completes both target and gen_path, then stale writer (3, 3) is rejected.
+        await render_mod.write_conversation_file_to_backend(
+            "ws-1",
+            rel_path,
+            "CLEAN_V4_BODY",
+            backend=_make_backend(),
+            write_guard=_make_guard(4, 4),
+            date_et="2026-11-28",
+        )
+        with pytest.raises(render_mod.StaleDigestWriteError) as exc_v3:
             await render_mod.write_conversation_file_to_backend(
                 "ws-1",
                 rel_path,
@@ -4203,32 +4239,42 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
                 write_guard=_make_guard(3, 3),
                 date_et="2026-11-28",
             )
-        assert exc_2b.value.file_dirty is False
+        assert exc_v3.value.file_dirty is False
         assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN_V4_BODY"
-        assert list(stage_dir.glob("stage.*")) == []
 
-        # 4. Interruption Point 2c (remove): Writer C (5, 5) crashes right AFTER committing
-        #    remove intent (1st os.replace) and BEFORE os.unlink(target).
-        be_crash_2c = _make_backend(aexec_fn=_make_crash_exec(1))
+        # 4. Crash point during remove: crash right AFTER os.unlink(target) and BEFORE gen_path update.
+        #    Target is ALREADY deleted -> ZERO old body readable!
+        async def _crash_after_unlink(cmd: str) -> SimpleNamespace:
+            return await _run_crashing_aexec(cmd, crash_after_target_unlink=True)
+
         with pytest.raises(RuntimeError, match="exit_code=99"):
             await render_mod.remove_conversation_file_from_backend(
                 "ws-1",
                 rel_path,
-                backend=be_crash_2c,
+                backend=_make_backend(aexec_fn=_crash_after_unlink),
                 write_guard=_make_guard(5, 5),
                 date_et="2026-11-28",
             )
-        # Delayed stale Writer A4 (4, 4) arrives -> rolls C's remove forward and is rejected!
-        with pytest.raises(render_mod.StaleDigestWriteError) as exc_2c:
+        assert not (ws_root / rel_path).exists()
+
+        # Retry completes remove & gen_path; stale writer (4, 4) cannot resurrect target!
+        await render_mod.remove_conversation_file_from_backend(
+            "ws-1",
+            rel_path,
+            backend=_make_backend(),
+            write_guard=_make_guard(5, 5),
+            date_et="2026-11-28",
+        )
+        with pytest.raises(render_mod.StaleDigestWriteError) as exc_v4:
             await render_mod.write_conversation_file_to_backend(
                 "ws-1",
                 rel_path,
-                "STALE_RESURRECT_AFTER_REMOVE_CRASH",
+                "STALE_RESURRECT_AFTER_REMOVE",
                 backend=_make_backend(),
                 write_guard=_make_guard(4, 4),
                 date_et="2026-11-28",
             )
-        assert exc_2c.value.file_dirty is False
+        assert exc_v4.value.file_dirty is False
         assert not (ws_root / rel_path).exists()
         assert list(stage_dir.glob("stage.*")) == []
 
