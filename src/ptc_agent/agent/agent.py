@@ -1051,6 +1051,14 @@ class PTCAgent:
                     logger.debug("[DALTON_TOOLS] check_language not bound to subagents: %s", e)
             subagents.extend(additional_subagents or [])
 
+        from ptc_agent.agent.middleware.model_resilience import build_fallback_pairs  # DALTON-HOOK(subagent-quota-fallback)
+
+        _subagent_fallback_pairs = build_fallback_pairs(self.config)  # DALTON-HOOK(subagent-quota-fallback)
+        _subagent_fallback_names = (  # DALTON-HOOK(subagent-quota-fallback)
+            list(getattr(self.config.llm, "fallback", None) or [])
+            if getattr(self.config, "llm", None) is not None
+            else []
+        )
         background_middleware = BackgroundSubagentMiddleware(
             timeout=background_timeout,
             subagent_types=frozenset(spec["name"] for spec in subagents),
@@ -1071,6 +1079,9 @@ class PTCAgent:
                 for spec in subagents
                 if "name" in spec and "model" in spec
             },
+            # DALTON-HOOK(subagent-quota-fallback): carry configured fallback chain
+            fallback_models=_subagent_fallback_names,
+            fallback_clients=_subagent_fallback_pairs,
         )
         main_only_middleware.append(background_middleware)
         if not disable_subagents:
@@ -1557,7 +1568,11 @@ class PTCAgent:
                     if claude_code_launcher_for is not None
                     else None
                 ),
-                compile_on=compile_on if self.config.task_models is not None else None,
+                compile_on=(
+                    compile_on
+                    if (self.config.task_models is not None or _subagent_fallback_pairs)  # DALTON-HOOK(subagent-quota-fallback)
+                    else None
+                ),
                 claude_code_on=claude_code_subagent if claude_code_launcher is not None else None,
             )
             if not disable_subagents and not tail_turn_no_new_work
@@ -1579,6 +1594,11 @@ class PTCAgent:
                 background_middleware,
                 subagent_task_middleware.subagent_graphs,
                 thread_id or "",
+                graph_on=(  # DALTON-HOOK(subagent-quota-fallback)
+                    subagent_task_middleware._graph_on
+                    if subagent_task_middleware._compile_on is not None
+                    else None
+                ),
             )
             run_workflow_tool = create_run_workflow_tool(
                 dispatcher=subagent_dispatcher,

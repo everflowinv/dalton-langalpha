@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import copy
+from datetime import datetime, timezone
 import errno
 import hashlib
 import importlib.util
@@ -1090,6 +1091,9 @@ def _merge_coord_maps(prior_cm: dict[str, Any], delta_cm: dict[str, Any]) -> dic
     merged["from_default_template"] = bool(prior_cm.get("from_default_template")) or bool(
         delta_cm.get("from_default_template")
     )
+    prior_temps = [str(p) for p in (prior_cm.get("round_temp_files") or ()) if str(p).strip()]
+    delta_temps = [str(p) for p in (delta_cm.get("round_temp_files") or ()) if str(p).strip()]
+    merged["round_temp_files"] = list(dict.fromkeys([*prior_temps, *delta_temps]))
     if prior_cm.get("mode"):
         merged["mode"] = prior_cm["mode"]
     return merged
@@ -1290,6 +1294,13 @@ def apply_edit_plan(
             if rep.get("status") != "success":
                 raise RuntimeError(f"insert.py failed on {op}: {rep}")
 
+    round_temp_files: list[str] = []
+    if not donor_out:
+        try:
+            round_temp_files.append(donor_path.relative_to(ws_root).as_posix())
+        except ValueError:
+            round_temp_files.append(str(donor_path))
+
     coord_map: dict[str, Any] = {
         "schema_version": 1,
         "engine": "openpyxl",
@@ -1299,6 +1310,7 @@ def apply_edit_plan(
         "baseline_sha256": base_sha,
         "candidate_path": str(cand),
         "cache_donor_path": str(donor_path),
+        "round_temp_files": round_temp_files,
         "ops": ops,
         "touched_cells": {},
         "touched_formula_cells": {},
@@ -1432,28 +1444,52 @@ def apply_edit_plan(
                     model_style.apply_cell_style(ncell, "source_note")
                     touched_cells[sh].add(f"{get_column_letter(nc_i)}{row_i}")
 
-        # Optional Changelog row append on README & Changelog / Change Log
+        # Changelog row append on README & Changelog / Change Log (auto-create per model-standards.md if missing)
         changelog = plan.get("changelog_entry")
         if isinstance(changelog, dict):
             rm_name = next(
                 (n for n in wb.sheetnames if "readme" in n.lower() or "change" in n.lower()),
                 None,
             )
-            if rm_name is not None:
+            if rm_name is None:
+                rm_name = "README & Changelog"
+                ws_rm = wb.create_sheet(rm_name, 0)
+                rm_headers = (
+                    "Version",
+                    "Date",
+                    "Baseline",
+                    "Scope",
+                    "Key Driver Changes & Rationale",
+                    "Consensus Diff Rationale",
+                )
+                rm_widths = (18.0, 14.0, 28.0, 42.0, 48.0, 42.0)
+                for h_idx, (h_text, h_width) in enumerate(zip(rm_headers, rm_widths), start=1):
+                    hdr_c = ws_rm.cell(1, h_idx, h_text)
+                    model_style.apply_cell_style(hdr_c, "header")
+                    hdr_c.alignment = openpyxl.styles.Alignment(horizontal="left", vertical="center")
+                    ws_rm.column_dimensions[get_column_letter(h_idx)].width = h_width
+                    touched_cells[rm_name].add(f"{get_column_letter(h_idx)}1")
+                ws_rm.freeze_panes = "A2"
+                next_r = 2
+            else:
                 ws_rm = wb[rm_name]
                 next_r = ws_rm.max_row + 1
-                vals_row = [
-                    changelog.get("version", cand.stem),
-                    changelog.get("date", ""),
-                    changelog.get("baseline", base.name),
-                    changelog.get("summary", ""),
-                    changelog.get("drivers", ""),
-                    changelog.get("consensus_rationale", ""),
-                ]
-                for idx, v in enumerate(vals_row, start=1):
-                    if v != "" or idx <= 4:
-                        ws_rm.cell(next_r, idx, v)
-                        touched_cells[rm_name].add(f"{get_column_letter(idx)}{next_r}")
+            entry_date = (
+                str(changelog.get("date") or "").strip()
+                or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            )
+            vals_row = [
+                changelog.get("version", cand.stem),
+                entry_date,
+                changelog.get("baseline", base.name),
+                changelog.get("summary", ""),
+                changelog.get("drivers", ""),
+                changelog.get("consensus_rationale", ""),
+            ]
+            for idx, v in enumerate(vals_row, start=1):
+                if v != "" or idx <= 4:
+                    ws_rm.cell(next_r, idx, v)
+                    touched_cells[rm_name].add(f"{get_column_letter(idx)}{next_r}")
 
         wb.save(editing_tmp)
     finally:
@@ -1740,6 +1776,154 @@ def apply_edit_plan(
     }
 
 
+_PRE_OPENPYXL_NAME_RE = re.compile(r"^\..+-pre-openpyxl-.+\.xlsx$", re.IGNORECASE)
+
+
+def cleanup_round_artifacts(
+    workspace_dir: str | Path,
+    research_dir: str | Path,
+) -> dict[str, Any]:
+    """Remove superseded intermediate versions and ``.<name>-pre-openpyxl-*.xlsx`` temp files from this round.
+
+    Safety invariants:
+    - Runs ONLY after delivery is confirmed (``model-verification.json`` has terminal
+      ``pass`` or ``delivered_with_open_issues`` and ``final_model_path`` exists on disk
+      with matching ``final_model_sha256``).
+    - Operates strictly inside ``<workspace_dir>/model/``.
+    - NEVER deletes ``final_model_path``, ``baseline_path``, or files belonging to other rounds.
+    """
+    ws = Path(workspace_dir).expanduser().resolve()
+    rdir = Path(research_dir).expanduser().resolve()
+    model_dir = (ws / "model").resolve()
+    dump_dir = rdir / "model_dump"
+    ledger_path = dump_dir / "model-verification.json"
+
+    if not ledger_path.is_file() or not model_dir.is_dir():
+        return {"status": "skipped", "cleaned": []}
+    try:
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"status": "skipped", "cleaned": []}
+    if not isinstance(ledger, dict):
+        return {"status": "skipped", "cleaned": []}
+
+    final_status = str(ledger.get("final_status") or "").strip()
+    if final_status not in ("pass", "delivered_with_open_issues"):
+        return {"status": "skipped", "cleaned": []}
+
+    def _resolve_in_ws(raw: Any) -> Path | None:
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        p = Path(raw.strip())
+        return p.resolve() if p.is_absolute() else (ws / p).resolve()
+
+    def _in_model_dir(p: Path) -> bool:
+        try:
+            p.relative_to(model_dir)
+            return p.parent == model_dir or model_dir in p.parents
+        except ValueError:
+            return False
+
+    final_p = _resolve_in_ws(ledger.get("final_model_path"))
+    final_sha = str(ledger.get("final_model_sha256") or "").strip().lower()
+    if final_p is None or not final_p.is_file() or not _in_model_dir(final_p):
+        return {"status": "skipped", "cleaned": []}
+    if final_sha and model_fingerprint.file_sha256(final_p).lower() != final_sha:
+        return {"status": "skipped", "cleaned": []}
+
+    protected: set[Path] = {final_p}
+    base_p = _resolve_in_ws(ledger.get("baseline_path"))
+    if base_p is not None:
+        protected.add(base_p)
+
+    # 1. Identify superseded intermediate candidate versions created in THIS round
+    superseded_candidates: set[Path] = set()
+    round_stems: set[str] = {final_p.stem}
+    ledger_run_id = str(ledger.get("run_id") or "").strip()
+
+    for rnd in ledger.get("rounds") or ():
+        if not isinstance(rnd, dict):
+            continue
+        rp = _resolve_in_ws(rnd.get("candidate_path"))
+        if rp is None or not _in_model_dir(rp):
+            continue
+        round_stems.add(rp.stem)
+        if rp not in protected:
+            superseded_candidates.add(rp)
+
+    # Also catch intermediate versions written under the SAME non-empty run_id
+    # (e.g. workflow wrote v02 with run_id=X, then manual continuation wrote v03 with run_id=X).
+    if ledger_run_id:
+        for rcpt in sorted(model_dir.glob(".*.publish-receipt.json")):
+            if not rcpt.is_file():
+                continue
+            try:
+                rdoc = json.loads(rcpt.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(rdoc, dict):
+                continue
+            if str(rdoc.get("run_id") or "").strip() != ledger_run_id:
+                continue
+            cand_raw = rdoc.get("candidate_path") or rdoc.get("candidate_abs_path")
+            cp = _resolve_in_ws(cand_raw)
+            if cp is not None and _in_model_dir(cp):
+                round_stems.add(cp.stem)
+                if cp not in protected:
+                    superseded_candidates.add(cp)
+
+    # 2. Identify .<name>-pre-openpyxl-*.xlsx temp files created in THIS round
+    temp_targets: set[Path] = set()
+    coord_map_path = dump_dir / "coord_map.json"
+    if coord_map_path.is_file():
+        try:
+            cm = json.loads(coord_map_path.read_text(encoding="utf-8"))
+        except Exception:
+            cm = None
+        if isinstance(cm, dict):
+            for raw_t in [*(cm.get("round_temp_files") or ()), cm.get("cache_donor_path")]:
+                tp = _resolve_in_ws(raw_t)
+                if (
+                    tp is not None
+                    and tp not in protected
+                    and _in_model_dir(tp)
+                    and _PRE_OPENPYXL_NAME_RE.match(tp.name)
+                ):
+                    temp_targets.add(tp)
+
+    for stem in round_stems:
+        for tp in model_dir.glob(f".*-pre-openpyxl-{stem}.*.xlsx"):
+            resolved_tp = tp.resolve()
+            if resolved_tp not in protected and _in_model_dir(resolved_tp):
+                temp_targets.add(resolved_tp)
+
+    # 3. Perform deletions strictly inside model/
+    cleaned: list[str] = []
+
+    def _unlink_safe(target: Path) -> None:
+        if target in protected or not _in_model_dir(target) or not target.is_file():
+            return
+        try:
+            target.unlink()
+            try:
+                cleaned.append(target.relative_to(ws).as_posix())
+            except ValueError:
+                cleaned.append(str(target))
+        except OSError:
+            pass
+
+    for tp in sorted(temp_targets):
+        _unlink_safe(tp)
+
+    for sc in sorted(superseded_candidates):
+        _unlink_safe(sc)
+        rcpt_p = publish_receipt_path(sc).resolve()
+        if rcpt_p != publish_receipt_path(final_p).resolve():
+            _unlink_safe(rcpt_p)
+
+    return {"status": "ok", "cleaned": sorted(set(cleaned))}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Controlled in-place Excel model editor (modeling v2 §5.1)."
@@ -1771,7 +1955,15 @@ def main(argv: list[str] | None = None) -> int:
     p_apply.add_argument("--run-id", default=None)
     p_apply.add_argument("--progress-path", default=None)
 
+    p_clean = sub.add_parser("cleanup", help="Clean up this round's temp and superseded model files after delivery")
+    p_clean.add_argument("--workspace-dir", required=True)
+    p_clean.add_argument("--research-dir", required=True)
+
     args = parser.parse_args(argv)
+    if args.cmd == "cleanup":
+        res = cleanup_round_artifacts(args.workspace_dir, args.research_dir)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
     if args.cmd == "next-path":
         out = next_model_output_path(
             args.workspace_dir,

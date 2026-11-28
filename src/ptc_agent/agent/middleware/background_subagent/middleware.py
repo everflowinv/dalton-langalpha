@@ -84,6 +84,10 @@ class BackgroundSubagentMiddleware(AgentMiddleware):
         # client each subagent runs on before admitting or spawning a task.
         default_model_client: Any = None,
         subagent_clients: Mapping[str, Any] | None = None,
+        # DALTON-HOOK(subagent-quota-fallback): ordered fallback chain used when
+        # a subagent's default model is in Redis quota cooldown at dispatch time.
+        fallback_models: Collection[str] | None = None,
+        fallback_clients: Collection[tuple[str, Any]] | None = None,
     ) -> None:
         """
         Args:
@@ -112,6 +116,8 @@ class BackgroundSubagentMiddleware(AgentMiddleware):
         self.task_models = task_models
         self.default_model_client = default_model_client  # DALTON-HOOK(quota-exhaustion)
         self.subagent_clients = dict(subagent_clients or {})  # DALTON-HOOK(quota-exhaustion)
+        self.fallback_models = tuple(fallback_models or ())  # DALTON-HOOK(subagent-quota-fallback)
+        self.fallback_clients = tuple(fallback_clients or ())  # DALTON-HOOK(subagent-quota-fallback)
         # Task ids with a resume mid-flight: the liveness check and the
         # writer spawn are separated by awaits, so two parallel resume calls
         # in one model step could otherwise both pass and double-spawn (the

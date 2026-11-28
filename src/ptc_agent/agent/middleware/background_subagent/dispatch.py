@@ -144,6 +144,7 @@ async def dispatch_background_subagent(
     base_configurable: dict[str, Any] | None = None,
     time_limit: float | None = None,
     workflow_driver_run_id: str | None = None,  # DALTON-HOOK(budget)
+    graph_on: Any = None,  # DALTON-HOOK(subagent-quota-fallback)
 ) -> BackgroundTask:
     """Register and spawn a background subagent without a Task tool call.
 
@@ -185,8 +186,34 @@ async def dispatch_background_subagent(
         quota_msg = await check_oauth_quota_cooldown(target_client, user_id=user_id)
     else:
         quota_msg = None
+    fallback_runs_on: Any = None  # DALTON-HOOK(subagent-quota-fallback)
     if quota_msg:
-        raise SpawnError(quota_msg)
+        # DALTON-HOOK(subagent-quota-fallback): switch to the next usable model
+        # in the configured fallback chain instead of failing on cooldown.
+        if callable(graph_on):
+            from src.dalton.llm.subagent_quota_fallback import (
+                resolve_subagent_quota_fallback,
+            )
+
+            model_name_for = getattr(mw, "model_name_for", None)
+            failed_model_name = (
+                model_name_for(subagent_type) if callable(model_name_for) else ""
+            )
+            fallback_tm, err_msg = await resolve_subagent_quota_fallback(
+                mw,
+                subagent_type,
+                failed_client=target_client,
+                failed_model_name=failed_model_name,
+                quota_msg=quota_msg,
+                user_id=user_id,
+            )
+            if fallback_tm is not None:
+                subagent_graph = graph_on(subagent_type, fallback_tm)
+                fallback_runs_on = fallback_tm
+            else:
+                raise SpawnError(err_msg)
+        else:
+            raise SpawnError(quota_msg)
 
     tool_call_id = tool_call_id or f"dispatch-{uuid.uuid4().hex[:12]}"
     task = await mw.registry.register(
@@ -197,6 +224,8 @@ async def dispatch_background_subagent(
         run_id=run_id,
         owner_task_id=owner_task_id,
     )
+    if fallback_runs_on is not None:  # DALTON-HOOK(subagent-quota-fallback)
+        task.runs_on = fallback_runs_on
 
     # The entry is returned only on success, so a raise from here on leaves one
     # nobody can name — this id was minted above rather than handed in.
@@ -290,10 +319,13 @@ class SubagentDispatcher:
         middleware: "BackgroundSubagentMiddleware",
         subagent_graphs: Mapping[str, Any],
         thread_id: str,
+        *,
+        graph_on: Any = None,  # DALTON-HOOK(subagent-quota-fallback)
     ) -> None:
         self.middleware = middleware
         self.subagent_graphs = subagent_graphs
         self.thread_id = thread_id
+        self._graph_on = graph_on  # DALTON-HOOK(subagent-quota-fallback)
 
     @property
     def registry(self) -> Any:
@@ -327,4 +359,5 @@ class SubagentDispatcher:
             base_configurable=base_configurable,
             time_limit=time_limit,
             workflow_driver_run_id=workflow_driver_run_id,  # DALTON-HOOK(budget)
+            graph_on=self._graph_on,  # DALTON-HOOK(subagent-quota-fallback)
         )

@@ -444,6 +444,9 @@ def write_consensus_snapshot(
     sheet_name: str = "vs Consensus",
     coord_map_path: str | Path | None = None,
     run_id: str | None = None,
+    skip_recalc: bool = False,
+    recalc_timeout: int = 120,
+    recalc_mod_override: Any = None,
 ) -> dict[str, Any]:
     """Write external consensus reference figures ONLY into the isolated snapshot sheet/zone.
 
@@ -735,6 +738,14 @@ def write_consensus_snapshot(
                             }
                         )
 
+            # Collect every formula coordinate on target_sh so post-snapshot recalc fills all
+            # formulas (including E2:E9 diff cells and C2:C9 cross-sheet House links).
+            all_target_formula_coords: set[str] = set(touched_formula_coords)
+            for _r, _c, _cell in model_style._iter_stored_cells(ws):
+                _v = _cell.value
+                if isinstance(_v, str) and _v.strip().startswith("="):
+                    all_target_formula_coords.add(f"{get_column_letter(_c)}{_r}".upper())
+
             wb.save(editing_copy)
             sheet_names = list(wb.sheetnames)
         finally:
@@ -746,18 +757,55 @@ def write_consensus_snapshot(
             donor_copy, editing_copy, editing_copy, modified_sheets={target_sh}
         )
         model_edit._preserve_calcpr_from_donor(editing_copy, donor_copy)
-        # Restore donor caches on ALL untouched sheets and untouched formulas, excluding updated diff formulas
+        # Restore donor caches on ALL untouched sheets and untouched formulas, excluding target_sh formulas
         spec = {
             "cache_donor_path": str(donor_copy),
+            "engine": "libreoffice",
+            "allow_external_links": True,
             "skip_sheets": [s for s in sheet_names if s != target_sh],
             "skip_cells": {},
             "touched_cells": {target_sh: sorted(set(touched_coords))},
-            "touched_formula_cells": {target_sh: sorted(set(touched_formula_coords))},
+            "touched_formula_cells": {target_sh: sorted(all_target_formula_coords)},
+            "recalc_target_cells": {target_sh: sorted(all_target_formula_coords)},
+            "backfill_empty_formulas": True,
+            "skip_error_writeback": True,
         }
         model_xlsx_hooks.restore_donor_cache(editing_copy, spec)
-        refreshed_diffs = _refresh_consensus_diff_caches(
-            editing_copy, target_sh, donor_copy, diff_targets
-        )
+        recalc_res: dict[str, Any]
+        if skip_recalc or not all_target_formula_coords:
+            recalc_res = {
+                "status": "skipped",
+                "engine": "libreoffice",
+                "written": False,
+            }
+            refreshed_diffs = _refresh_consensus_diff_caches(
+                editing_copy, target_sh, donor_copy, diff_targets
+            )
+        else:
+            recalc_mod = (
+                recalc_mod_override
+                if recalc_mod_override is not None
+                else model_edit._load_module(
+                    "_dalton_xlsx_recalc", model_edit._locate_xlsx_script("recalc.py")
+                )
+            )
+            recalc_res = model_xlsx_hooks.recalculate_keep_cache(
+                recalc_mod,
+                editing_copy,
+                int(recalc_timeout),
+                set(),
+                spec,
+            )
+            if recalc_res.get("status") in ("success", "errors_found") and recalc_res.get("written"):
+                refreshed_diffs = sorted(
+                    {str(t["diff_coord"]).upper() for t in diff_targets if t.get("diff_coord")}
+                )
+            else:
+                # Fallback when LibreOffice is unavailable or fails: still deterministically
+                # refresh simple diff & single-link House formula caches so E2:E9 stay populated.
+                refreshed_diffs = _refresh_consensus_diff_caches(
+                    editing_copy, target_sh, donor_copy, diff_targets
+                )
         new_sha = model_fingerprint.file_sha256(editing_copy)
         touched_sorted = sorted(set(touched_coords))
         snap_sorted = sorted(set(written_coords))
@@ -881,6 +929,8 @@ def write_consensus_snapshot(
         "consensus_snapshot_cells": {target_sh: snap_sorted},
         "touched_cells": {target_sh: touched_sorted},
         "refreshed_diff_cells": refreshed_diffs,
+        "recalc_status": recalc_res.get("status"),
+        "recalc_result": recalc_res,
         "written_count": len(written_coords),
         "receipt_path": str(receipt_path) if receipt_path is not None else None,
     }
@@ -1447,6 +1497,8 @@ def main(argv: list[str] | None = None) -> int:
     p_snap.add_argument("--sheet", default="vs Consensus")
     p_snap.add_argument("--coord-map", default=None, help="Optional coord_map.json to register written cells")
     p_snap.add_argument("--run-id", default=None, help="Optional workflow run_id for modeling lock verification")
+    p_snap.add_argument("--skip-recalc", action="store_true", help="Skip LibreOffice recalculation after writing snapshot")
+    p_snap.add_argument("--recalc-timeout", type=int, default=120, help="LibreOffice recalculation timeout in seconds")
 
     p_diff = sub.add_parser("diff", help="Generate <R>/model_dump/consensus-diff.{json,md}")
     p_diff.add_argument("--model", required=True)
@@ -1465,6 +1517,8 @@ def main(argv: list[str] | None = None) -> int:
                 sheet_name=args.sheet,
                 coord_map_path=args.coord_map,
                 run_id=args.run_id,
+                skip_recalc=args.skip_recalc,
+                recalc_timeout=args.recalc_timeout,
             )
         except ValueError as exc:
             print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)

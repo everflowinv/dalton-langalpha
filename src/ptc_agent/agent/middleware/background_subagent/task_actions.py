@@ -1117,10 +1117,33 @@ async def _handle_init(
         return _refusal(override.message, tool_call_id)
     # DALTON-HOOK(quota-exhaustion): refuse before registering/spawning when an
     # OAuth subscription model is already in Redis cooldown.
+    # DALTON-HOOK(subagent-quota-fallback): when no explicit model was pinned on
+    # this Task call, try the configured fallback chain before refusing.
     if quota_msg := await _check_pre_dispatch_quota(
         mw, request, subagent_type, override=override
     ):
-        return _refusal(quota_msg, tool_call_id)
+        if override is None and not ask.model:
+            from src.dalton.llm.subagent_quota_fallback import (
+                resolve_subagent_quota_fallback,
+            )
+
+            runtime_cfg = getattr(getattr(request, "runtime", None), "config", None) or {}
+            raw_user = (runtime_cfg.get("configurable") or {}).get("user_id")
+            user_id = str(raw_user).strip() or None if raw_user is not None else None
+            fallback_tm, err_msg = await resolve_subagent_quota_fallback(
+                mw,
+                subagent_type,
+                failed_client=mw.model_client_for(subagent_type),
+                failed_model_name=mw.model_name_for(subagent_type),
+                quota_msg=quota_msg,
+                user_id=user_id,
+            )
+            if fallback_tm is not None:
+                override = fallback_tm
+            else:
+                return _refusal(err_msg, tool_call_id)
+        else:
+            return _refusal(quota_msg, tool_call_id)
 
     # Register the task first to get the task_id. A checkpoint
     # re-execution of an already-spawned call raises TaskWriterLive

@@ -244,12 +244,83 @@ function _mHasPath(files, target, workspaceDir) {
   return files.some((f) => _mNormPath(typeof f === 'string' ? f.split('|', 1)[0] : null, workspaceDir) === want)
 }
 
+const _mLastErrorByLabel = {}
+
+function _mClassifyError(status, errText) {
+  const st = String(status || '').trim().toLowerCase()
+  const err = String(errText || '').trim().toLowerCase()
+  if (
+    err.includes('402') ||
+    err.includes('balance exhausted') ||
+    err.includes('usage balance exhausted') ||
+    err.includes('out_of_credit') ||
+    err.includes('insufficient_quota') ||
+    err.includes('quota_exceeded') ||
+    err.includes('quota exhausted') ||
+    err.includes('quota reached') ||
+    err.includes('plan_limit') ||
+    err.includes('credit balance') ||
+    err.includes('账户余额已用完') ||
+    err.includes('订阅额度已用完') ||
+    err.includes('配额已用完') ||
+    err.includes('额度耗尽') ||
+    err.includes('余额已用完')
+  ) {
+    return 'quota_exhausted'
+  }
+  if (st === 'timeout' || err.includes('timed out') || err.includes('timeout') || err.includes('time limit') || err.includes('超时')) {
+    return 'timeout'
+  }
+  return 'other'
+}
+
+function _mGetLastError(label) {
+  const key = String(label || '')
+  if (key && _mLastErrorByLabel[key]) {
+    return _mLastErrorByLabel[key]
+  }
+  if (key && typeof lastDispatchError === 'function') {
+    try {
+      const hostErr = lastDispatchError(key)
+      if (hostErr && typeof hostErr === 'object') {
+        const cat = hostErr.category || _mClassifyError(hostErr.status, hostErr.error)
+        return { status: hostErr.status || 'error', error: hostErr.error || '', category: cat }
+      }
+    } catch (_e) {
+      // ignore host lookup error
+    }
+  }
+  return null
+}
+
+function _mErrorCategoryLabel(category) {
+  if (category === 'quota_exhausted') return '模型额度耗尽'
+  if (category === 'timeout') return '超时'
+  return '执行失败'
+}
+
+function _mClipErrorDetail(errText) {
+  const s = String(errText || '').replace(/\s+/g, ' ').trim()
+  if (!s) return ''
+  return s.length > 160 ? `${s.slice(0, 160)}...` : s
+}
+
 async function _mSafeAgent(prompt, opts) {
+  const lbl = opts && opts.label ? String(opts.label) : ''
+  if (lbl) delete _mLastErrorByLabel[lbl]
   try {
     return await agent(prompt, opts)
   } catch (err) {
     if (err instanceof TypeError || err instanceof ReferenceError) throw err
-    log(`[modeling] 子任务异常（${opts && opts.label ? opts.label : 'unknown'}）：${String(err)}`)
+    const errText = String(err)
+    if (lbl) {
+      _mLastErrorByLabel[lbl] = {
+        status: 'error',
+        error: errText,
+        category: _mClassifyError('error', errText),
+      }
+    }
+    log(`[modeling] 子任务异常（${lbl || 'unknown'}）：${errText}`)
     return null
   }
 }
@@ -362,6 +433,62 @@ async function _mProbeCandidateOnDisk(
       model_sha256: null,
       run_matched: false,
       receipt_run_id: null,
+      error: 'missing_run_id',
+      error_category: 'other',
+      dispatch_error: dispLbl ? _mGetLastError(dispLbl) : null,
+    }
+  }
+  // 确定性宿主机盘面核验：直接读发布回执与文件哈希，不派 LLM 子任务，不受子任务模型额度冷却影响
+  if (typeof probeModelCandidate === 'function') {
+    try {
+      const hostRes = await probeModelCandidate({
+        workspace_dir: W,
+        candidate_path: norm,
+        expected_run_id: wantRunId || null,
+        require_receipt: Boolean(requireReceipt),
+        progress_path: progNorm || null,
+        dispatch_label: dispLbl || null,
+        bound_run_dir: runDirNorm || null,
+        bound_resumed_from: resumedFromNorm || null,
+        transition_receipt_path: trRcptNorm || null,
+      })
+      if (hostRes && typeof hostRes === 'object') {
+        const verified = Boolean(hostRes.verified)
+        const ex = Boolean(hostRes.exists)
+        const rd = ex && Boolean(hostRes.readable)
+        const sha = rd ? _mValidSha(hostRes.model_sha256) : null
+        const runMatched = Boolean(wantRunId && hostRes.run_matched === true)
+        return {
+          verified,
+          status: !verified ? 'unverified' : (!ex ? 'missing' : (rd && sha ? 'readable' : 'unreadable')),
+          exists: ex,
+          readable: rd && Boolean(sha),
+          model_sha256: sha,
+          run_matched: runMatched,
+          receipt_run_id:
+            typeof hostRes.receipt_run_id === 'string' && hostRes.receipt_run_id.trim()
+              ? hostRes.receipt_run_id.trim()
+              : null,
+          error: hostRes.error || null,
+          error_category: hostRes.error_category || (hostRes.error ? _mClassifyError(null, hostRes.error) : null),
+          dispatch_error: hostRes.dispatch_error || (dispLbl ? _mGetLastError(dispLbl) : null),
+        }
+      }
+    } catch (err) {
+      const errText = String(err)
+      log(`[modeling] 确定性候选核验异常（${label || '核验候选落盘'}）：${errText}`)
+      return {
+        verified: false,
+        status: 'unverified',
+        exists: false,
+        readable: false,
+        model_sha256: null,
+        run_matched: false,
+        receipt_run_id: null,
+        error: errText,
+        error_category: _mClassifyError('error', errText),
+        dispatch_error: dispLbl ? _mGetLastError(dispLbl) : null,
+      }
     }
   }
   const pyCode = [
@@ -524,11 +651,14 @@ async function _mProbeCandidateOnDisk(
     checkFiles: false,
   }
   let res = await _mSafeAgent(prompt, probeOpts)
-  if (!res || typeof res !== 'object') {
-    log(`[modeling] ${probeOpts.label}首次超时或无返回，重试一次`)
+  let probeErr = !res || typeof res !== 'object' ? _mGetLastError(probeOpts.label) : null
+  if ((!res || typeof res !== 'object') && (!probeErr || probeErr.category !== 'quota_exhausted')) {
+    log(`[modeling] ${probeOpts.label}首次失败或无返回，重试一次`)
     res = await _mSafeAgent(prompt, probeOpts)
+    probeErr = !res || typeof res !== 'object' ? _mGetLastError(probeOpts.label) : null
   }
   if (!res || typeof res !== 'object') {
+    const errCat = probeErr ? probeErr.category : 'timeout'
     return {
       verified: false,
       status: 'unverified',
@@ -537,6 +667,9 @@ async function _mProbeCandidateOnDisk(
       model_sha256: null,
       run_matched: false,
       receipt_run_id: null,
+      error: probeErr ? probeErr.error : null,
+      error_category: errCat,
+      dispatch_error: dispLbl ? _mGetLastError(dispLbl) : null,
     }
   }
   const ex = Boolean(res.exists)
@@ -551,6 +684,9 @@ async function _mProbeCandidateOnDisk(
     model_sha256: sha,
     run_matched: runMatched,
     receipt_run_id: typeof res.receipt_run_id === 'string' && res.receipt_run_id.trim() ? res.receipt_run_id.trim() : null,
+    error: null,
+    error_category: null,
+    dispatch_error: dispLbl ? _mGetLastError(dispLbl) : null,
   }
 }
 
@@ -991,6 +1127,7 @@ async function runModelingPipeline(ctx) {
     summary_10lines: reason,
     run_id: extra.run_id || null,
     failure_reason: reason,
+    failure_category: extra.failure_category || _mClassifyError(null, reason),
   })
 
   // -------------------------------------------------------------------------
@@ -1016,7 +1153,16 @@ async function runModelingPipeline(ctx) {
     schema: _MODEL_PREP_SCHEMA,
   })
   if (!prep) {
-    return failUnusable('建模准备阶段失败，未产出基线指纹与准备材料', ['prepare'])
+    const prepErr = _mGetLastError('建模准备')
+    const prepCat = prepErr ? prepErr.category : 'other'
+    const prepDetail = prepErr && prepErr.error ? `（${_mClipErrorDetail(prepErr.error)}）` : ''
+    const prepReason =
+      prepCat === 'quota_exhausted'
+        ? `建模准备阶段因模型额度耗尽失败${prepDetail}，未产出基线指纹与准备材料`
+        : prepCat === 'timeout'
+          ? `建模准备阶段超时${prepDetail}，未产出基线指纹与准备材料`
+          : `建模准备阶段失败${prepDetail}，未产出基线指纹与准备材料`
+    return failUnusable(prepReason, ['prepare'], { failure_category: prepCat })
   }
 
   const effMode = prep.mode === 'build' ? 'build' : 'update'
@@ -1091,7 +1237,8 @@ async function runModelingPipeline(ctx) {
   })
   let candidatePath = null
   let modelSha = null
-  // 无论子任务是否回传成功，更新 candidatePath 之前一律按预绑路径与本轮 run_id（或经日志复用的续跑链）独立核验盘上可读性、哈希与发布回执
+  // 无论子任务是否回传成功，更新 candidatePath 之前一律按预绑路径与本轮 run_id（或经日志复用的续跑链）确定性核验盘上可读性、哈希与发布回执
+  const stage2aErr = !stage2a ? _mGetLastError('模型构建与落盘') : null
   const diskProbe = await _mProbeCandidateOnDisk(
     plannedCandPath,
     W,
@@ -1100,11 +1247,12 @@ async function runModelingPipeline(ctx) {
     runId,
     true,
     progressPath,
-    stage2a ? '模型构建与落盘' : null,
+    '模型构建与落盘',
     serverRun.runDir,
     serverRun.resumedFrom,
     transitionReceiptPath
   )
+  const effectiveStage2aErr = stage2aErr || (diskProbe && diskProbe.dispatch_error) || null
   if (diskProbe.verified && diskProbe.readable && diskProbe.model_sha256 && diskProbe.run_matched) {
     candidatePath = plannedCandPath
     modelSha = diskProbe.model_sha256
@@ -1112,23 +1260,52 @@ async function runModelingPipeline(ctx) {
       _mPushUnique(failedStages, 'recalc')
     }
     if (!stage2a) {
-      log(`[modeling] 模型构建子任务未回传，但已绑定候选 ${candidatePath} 已由本轮落盘且可读，按 recalc 降级继续后续阶段`)
+      const errTag = effectiveStage2aErr ? _mErrorCategoryLabel(effectiveStage2aErr.category) : '未回传'
+      log(`[modeling] 模型构建子任务${errTag}，但已绑定候选 ${candidatePath} 已由本轮落盘且回执与哈希核验通过，按 recalc 降级继续后续阶段`)
     }
   }
   if (!candidatePath) {
-    const failReason = !diskProbe.verified
-      ? (runId
-          ? '模型构建与落盘阶段候选核验超时（未核验），不采纳候选模型'
-          : '缺少本轮 run_id，模型构建与落盘阶段候选按未核验处理，不采纳候选模型')
-      : (diskProbe.exists && !diskProbe.run_matched
-          ? '模型构建与落盘阶段预绑路径文件发布回执不匹配本轮 run_id，不采纳候选模型'
-          : '模型构建与落盘阶段未产出可读候选模型')
+    let failCategory = 'other'
+    let failReason = ''
+    if (!diskProbe.verified) {
+      if (!runId) {
+        failCategory = effectiveStage2aErr ? effectiveStage2aErr.category : 'other'
+        failReason = '缺少本轮 run_id，模型构建与落盘阶段候选按未核验处理，不采纳候选模型'
+      } else {
+        const probeCat = diskProbe.error_category || (effectiveStage2aErr && effectiveStage2aErr.category) || 'other'
+        failCategory = probeCat
+        const detail = _mClipErrorDetail(diskProbe.error || (effectiveStage2aErr && effectiveStage2aErr.error) || '')
+        const detailSuffix = detail ? `：${detail}` : ''
+        if (probeCat === 'quota_exhausted') {
+          failReason = `模型构建与落盘阶段候选核验因模型额度耗尽失败（未核验${detailSuffix}），不采纳候选模型`
+        } else if (probeCat === 'timeout') {
+          failReason = `模型构建与落盘阶段候选核验超时（未核验${detailSuffix}），不采纳候选模型`
+        } else {
+          failReason = `模型构建与落盘阶段候选核验失败（未核验${detailSuffix}），不采纳候选模型`
+        }
+      }
+    } else if (diskProbe.exists && !diskProbe.run_matched) {
+      failCategory = effectiveStage2aErr ? effectiveStage2aErr.category : 'other'
+      failReason = '模型构建与落盘阶段预绑路径文件发布回执不匹配本轮 run_id，不采纳候选模型'
+    } else {
+      failCategory = effectiveStage2aErr ? effectiveStage2aErr.category : 'other'
+      const detail = _mClipErrorDetail((effectiveStage2aErr && effectiveStage2aErr.error) || '')
+      const detailSuffix = detail ? `（${detail}）` : ''
+      if (failCategory === 'quota_exhausted') {
+        failReason = `模型构建与落盘阶段因模型额度耗尽中断且未产出可读候选模型${detailSuffix}`
+      } else if (failCategory === 'timeout') {
+        failReason = `模型构建与落盘阶段超时且未产出可读候选模型${detailSuffix}`
+      } else {
+        failReason = `模型构建与落盘阶段未产出可读候选模型${detailSuffix}`
+      }
+    }
     return failUnusable(failReason, [...failedStages, 'model'], {
       baseline_path: baselinePath,
       baseline_sha256: baselineSha,
       consensus_path: consensusPath,
       artifacts,
       run_id: runId,
+      failure_category: failCategory,
     })
   }
 
@@ -1342,10 +1519,16 @@ async function runModelingPipeline(ctx) {
       )
       if (!fixVerified) {
         _mPushUnique(failedStages, 'fix')
+        const fixErr = _mGetLastError(`模型修改 ${fixRounds}`) || (fixProbe && fixProbe.dispatch_error) || null
+        const fixErrLabel = fixErr ? _mErrorCategoryLabel(fixErr.category) : '超时或返回空'
+        const fixProbeLabel =
+          fixProbe && fixProbe.error_category
+            ? _mErrorCategoryLabel(fixProbe.error_category)
+            : '核验失败'
         const fixFailReason = !fixProbe
-          ? `第 ${fixRounds} 轮模型修改超时或返回空，已保留上一可读候选并降级交付`
+          ? `第 ${fixRounds} 轮模型修改${fixErrLabel}，已保留上一可读候选并降级交付`
           : (!fixProbe.verified
-              ? `第 ${fixRounds} 轮模型修改候选未核验（${runId ? '核验超时' : '缺少本轮 run_id'}），不采纳新候选，已保留上一可读候选并降级交付`
+              ? `第 ${fixRounds} 轮模型修改候选未核验（${runId ? `候选核验${fixProbeLabel}` : '缺少本轮 run_id'}），不采纳新候选，已保留上一可读候选并降级交付`
               : (fixProbe.exists && !fixProbe.run_matched
                   ? `第 ${fixRounds} 轮模型修改候选发布回执不匹配本轮 run_id，不采纳新候选，已保留上一可读候选并降级交付`
                   : `第 ${fixRounds} 轮模型修改未产出可读候选，已保留上一可读候选并降级交付`))
@@ -1670,27 +1853,29 @@ async function reviseModelForReport(ctx) {
       log(`[modeling] 报告联动改模回报 changed=false，但预绑新候选 ${nextPath} 已由本轮落盘且可读，按已确认新候选继续`)
     }
   } else if (!diskProbe.verified) {
-    // 核验子任务重试后仍无返回或缺少本轮 run_id：按「未核验」处理，交由降级账本命令自己读盘，不提前终止报告修订
+    // 核验未通过或缺少本轮 run_id：按「未核验」处理，交由降级账本命令自己读盘，不提前终止报告修订
     _mPushUnique(failedStages, 'report_revision')
+    const revProbeLabel = _mErrorCategoryLabel(diskProbe.error_category || 'other')
     return await fallbackOnCurrent(
       failedStages,
       runId
-        ? '报告联动改模新候选核验子任务超时未核验，保留当前模型并由降级账本命令直接读盘确认'
+        ? `报告联动改模新候选核验${revProbeLabel}（未核验），保留当前模型并由降级账本命令直接读盘确认`
         : '缺少本轮 run_id，报告联动改模新候选按未核验处理且不采纳，保留当前模型并由降级账本命令直接读盘确认',
       runId
-        ? '报告联动改模新候选核验子任务超时（未核验）'
+        ? `报告联动改模新候选核验${revProbeLabel}（未核验）`
         : '缺少本轮 run_id，报告联动改模新候选未核验'
     )
   } else if (editRes && !editRes.changed && (!diskProbe.exists || (diskProbe.readable && !diskProbe.run_matched))) {
     // 本轮未在预绑路径发布新候选且子任务声称未改：读盘实测当前模型可读性与哈希，绝不采用自报哈希
     const curProbe = await _mProbeCandidateOnDisk(currentModelPath, W, phaseLabel, '核验当前模型落盘', null, false)
     if (!curProbe.verified) {
-      // 核验当前模型的子任务重试后仍超时：按「未核验」处理，由降级账本命令直接读盘确认当前模型，不提前终止报告修订
+      // 核验当前模型失败：按「未核验」处理，由降级账本命令直接读盘确认当前模型，不提前终止报告修订
       _mPushUnique(failedStages, 'report_revision')
+      const curProbeLabel = _mErrorCategoryLabel(curProbe.error_category || 'other')
       return await fallbackOnCurrent(
         failedStages,
-        '报告联动改模声称未改但当前模型核验子任务超时（未核验），已交由降级账本命令直接读盘确认当前模型',
-        '当前模型核验子任务超时（未核验）'
+        `报告联动改模声称未改但当前模型核验${curProbeLabel}（未核验），已交由降级账本命令直接读盘确认当前模型`,
+        `当前模型核验${curProbeLabel}（未核验）`
       )
     }
     if (!curProbe.readable || !curProbe.model_sha256) {

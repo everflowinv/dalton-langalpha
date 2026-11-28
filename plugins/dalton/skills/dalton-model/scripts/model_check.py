@@ -2924,6 +2924,49 @@ def _carry_unrecovered_deep_note_failures(
     return out
 
 
+def _read_progress_run_id(
+    research_dir: Path,
+    *,
+    workflow: str | None = None,
+    progress_path: str | Path | None = None,
+) -> str | None:
+    """Read active workflow ``run_id`` from ``.progress.json`` when present and matching ``workflow``."""
+    prog_p = Path(progress_path).expanduser().resolve() if progress_path else (research_dir / ".progress.json")
+    if not prog_p.is_file():
+        return None
+    try:
+        doc = json.loads(prog_p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    rid = str(doc.get("run_id") or "").strip()
+    if not rid:
+        return None
+    prog_wf = str(doc.get("workflow") or "").strip()
+    want_wf = str(workflow or "").strip()
+    if want_wf and prog_wf and prog_wf != want_wf:
+        return None
+    return rid
+
+
+def _resolve_effective_run_id(
+    run_id: str | None,
+    existing: dict[str, Any] | None,
+    research_dir: Path,
+    *,
+    workflow: str | None = None,
+    progress_path: str | Path | None = None,
+) -> str | None:
+    """Resolve authoritative ledger ``run_id``: explicit > existing ledger > ``.progress.json`` > None."""
+    if isinstance(run_id, str) and run_id.strip():
+        return run_id.strip()
+    ex_rid = (existing or {}).get("run_id")
+    if isinstance(ex_rid, str) and ex_rid.strip():
+        return ex_rid.strip()
+    return _read_progress_run_id(research_dir, workflow=workflow, progress_path=progress_path)
+
+
 def write_check_and_ledger(
     *,
     workspace_dir: str | Path,
@@ -2934,6 +2977,7 @@ def write_check_and_ledger(
     fingerprint_path: str | Path | None = None,
     coord_map_path: str | Path | None = None,
     run_id: str | None = None,
+    progress_path: str | Path | None = None,
     workflow: str = "company-model",
     mode: str = "update",
     fix_round: int = 0,
@@ -3014,7 +3058,9 @@ def write_check_and_ledger(
 
     if existing is not None:
         f_stages = _carry_unrecovered_deep_note_failures(workflow, rdir, existing, f_stages)
-    eff_run_id = run_id if run_id is not None else (existing or {}).get("run_id")
+    eff_run_id = _resolve_effective_run_id(
+        run_id, existing, rdir, workflow=workflow, progress_path=progress_path
+    )
 
     check_md_path.write_text(_render_check_md(res, ticker, f_stages, run_id=eff_run_id), encoding="utf-8")
     summary_10 = _render_summary_10lines(res, ticker, cons_diff if cons_valid else None)
@@ -3086,7 +3132,7 @@ def write_check_and_ledger(
         "workflow": workflow,
         "mode": eff_mode,
         "ticker": ticker.strip().upper(),
-        "run_id": run_id if run_id is not None else (existing or {}).get("run_id"),
+        "run_id": eff_run_id,
         "baseline_path": _rel_or_str(Path(res["baseline_path"]), ws) if res.get("baseline_path") else None,
         "baseline_sha256": res.get("baseline_sha256"),
         "calc_engine": "libreoffice",
@@ -3126,6 +3172,7 @@ def write_fallback_ledger(
     kind: str = "modeling",
     failed_stages: list[str] | None = None,
     run_id: str | None = None,
+    progress_path: str | Path | None = None,
     workflow: str = "company-model",
     mode: str | None = None,
     baseline_path: str | Path | None = None,
@@ -3195,7 +3242,9 @@ def write_fallback_ledger(
         f_stages.append("consensus")
 
     # Never blindly label a stale or cross-run model-check.md as current-run evidence (Codex R2 #8)!
-    eff_run_id = run_id if run_id is not None else (existing or {}).get("run_id")
+    eff_run_id = _resolve_effective_run_id(
+        run_id, existing, rdir, workflow=eff_workflow, progress_path=progress_path
+    )
     check_md = dump_dir / "model-check.md"
     check_matched = False
     parsed_check_counts: dict[str, Any] | None = None
@@ -3268,7 +3317,7 @@ def write_fallback_ledger(
         "workflow": eff_workflow,
         "mode": eff_mode,
         "ticker": ticker.strip().upper(),
-        "run_id": run_id if run_id is not None else (existing or {}).get("run_id"),
+        "run_id": eff_run_id,
         "baseline_path": (
             _rel_or_str(base_p, ws) if base_p else (existing or {}).get("baseline_path")
         ),
@@ -3580,6 +3629,14 @@ def verify_done(
                             f"full-coverage ({fc_mode}) final model missing required worksheets on disk: {', '.join(fc_missing)}"
                         )
 
+    cleaned_files: list[str] = []
+    if len(errors) == 0:
+        try:
+            cleanup_res = model_edit.cleanup_round_artifacts(ws, rdir)
+            cleaned_files = list(cleanup_res.get("cleaned") or [])
+        except Exception:
+            cleaned_files = []
+
     return {
         "ok": len(errors) == 0,
         "final_status": final_status,
@@ -3587,6 +3644,7 @@ def verify_done(
         "final_model_path": final_model_raw,
         "final_model_sha256": final_model_sha,
         "failed_stages": ledger.get("failed_stages") or [],
+        "cleaned_files": cleaned_files,
         "errors": errors,
     }
 
@@ -3606,6 +3664,7 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--fingerprint", default=None)
     p_chk.add_argument("--coord-map", default=None)
     p_chk.add_argument("--run-id", default=None)
+    p_chk.add_argument("--progress-path", default=None)
     p_chk.add_argument("--workflow", default="company-model")
     p_chk.add_argument("--mode", default=None, choices=["build", "update", "auto"])
     p_chk.add_argument("--fix-round", type=int, default=0)
@@ -3622,6 +3681,7 @@ def main(argv: list[str] | None = None) -> int:
     p_wl.add_argument("--kind", default="modeling", choices=["modeling", "report_revision"])
     p_wl.add_argument("--failed-stages", required=True)
     p_wl.add_argument("--run-id", default=None)
+    p_wl.add_argument("--progress-path", default=None)
     p_wl.add_argument("--workflow", default="company-model")
     p_wl.add_argument("--mode", default=None, choices=["build", "update", "auto"])
     p_wl.add_argument("--baseline", default=None)
@@ -3655,6 +3715,7 @@ def main(argv: list[str] | None = None) -> int:
             fingerprint_path=args.fingerprint,
             coord_map_path=args.coord_map,
             run_id=args.run_id,
+            progress_path=args.progress_path,
             workflow=args.workflow,
             mode=args.mode,
             fix_round=args.fix_round,
@@ -3679,6 +3740,7 @@ def main(argv: list[str] | None = None) -> int:
             kind=args.kind,
             failed_stages=f_list,
             run_id=args.run_id,
+            progress_path=args.progress_path,
             workflow=args.workflow,
             mode=args.mode,
             baseline_path=args.baseline,

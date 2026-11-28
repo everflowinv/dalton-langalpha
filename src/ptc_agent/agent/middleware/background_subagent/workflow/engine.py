@@ -476,6 +476,30 @@ async def run_workflow_script(
         def _host_log(message: Any) -> None:
             host.log(str(message)[:_HOST_TEXT_LIMIT])
 
+        # DALTON-HOOK(modeling-probe): optional deterministic host-side disk probe
+        # and last-child error classifier (never dispatches an LLM subagent).
+        host_probe_fn = getattr(host, "probe_model_candidate", None)
+        host_last_err_fn = getattr(host, "last_dispatch_error", None)
+
+        async def _host_probe_model_candidate(spec: dict[str, Any] | None = None) -> Any:
+            future = asyncio.run_coroutine_threadsafe(
+                host_probe_fn(spec or {}), server_loop
+            )
+            try:
+                result = await asyncio.wrap_future(future)
+                return {"ok": True, "value": result}
+            except asyncio.CancelledError:
+                future.cancel()
+                raise
+            except Exception as error:
+                return {"ok": False, "error": str(error)}
+
+        def _host_last_dispatch_error(label: Any) -> Any:
+            try:
+                return host_last_err_fn(str(label or ""))
+            except Exception:
+                return None
+
         try:
             # On the worker thread and in its own context: the scan must agree
             # with the one compile_check ran, without spending this run's CPU
@@ -491,6 +515,18 @@ async def run_workflow_script(
             ctx.register("__host_agent", _host_agent, is_async=True)
             ctx.register("__host_phase", _host_phase, is_async=False)
             ctx.register("__host_log", _host_log, is_async=False)
+            if callable(host_probe_fn):  # DALTON-HOOK(modeling-probe)
+                ctx.register(
+                    "__host_probe_model_candidate",
+                    _host_probe_model_candidate,
+                    is_async=True,
+                )
+            if callable(host_last_err_fn):  # DALTON-HOOK(modeling-error-class)
+                ctx.register(
+                    "__host_last_dispatch_error",
+                    _host_last_dispatch_error,
+                    is_async=False,
+                )
             ctx.eval(f"{prelude}\nundefined;")
             ctx.globals["args"] = args
             handle = await ctx.eval_handle_async(wrapped, timeout=limits.cpu_budget_s)

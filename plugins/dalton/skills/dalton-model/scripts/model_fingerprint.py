@@ -10,7 +10,7 @@ Standalone script (stdlib + openpyxl + lxml only). Never mutates the input workb
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 import hashlib
@@ -116,10 +116,22 @@ _SUBTOTAL_KEYWORDS_RE = re.compile(
     re.IGNORECASE,
 )
 _RATIO_FMT_RE = re.compile(r"(?:%|\"?\s*x\"?|\\x|\bbps?\b|\"?\s*pp\"?)", re.IGNORECASE)
-_EPS_LABEL_RE = re.compile(r"(?:\beps\b|\bepads\b|每股收益|每份.*收益)", re.IGNORECASE)
+_RATIO_LABEL_RE = re.compile(r"(?:%|\bmargin\b|\bgrowth\b|\byoy\b|\bqoq\b|\brate\b|\bratio\b|占比|率|增速|倍数)", re.IGNORECASE)
+_EPS_LABEL_RE = re.compile(
+    r"(?:\beps\b|\bepads\b|\b(?:net\s+income|income|earnings|profit|loss)\s+per\s+(?:ordinary\s+|diluted\s+|basic\s+)?(?:share|ads)\b|\bper\s+(?:ordinary\s+)?(?:share|ads)\b|每股收益|每股盈利|每股净利|每份.*收益)",
+    re.IGNORECASE,
+)
 _BEGINNING_LABEL_RE = re.compile(r"(?:\bbeginning\b|期初)", re.IGNORECASE)
-_ENDING_LABEL_RE = re.compile(r"(?:\bending\b|期末|截止|\bshares\b|股本|股数)", re.IGNORECASE)
-_AVG_LABEL_RE = re.compile(r"(?:\baverage\b|\bavg\b|日均|月均|均值|\bmau\b|\bdau\b)", re.IGNORECASE)
+_ENDING_LABEL_RE = re.compile(
+    r"(?:\bending\b|期末|截止|\bshares\b|\bbasic\b|\bdiluted\b|股本|股数|基本股|稀释股|摊薄股)",
+    re.IGNORECASE,
+)
+_EXPLICIT_ENDING_RE = re.compile(r"(?:\bending\b|期末|截止)", re.IGNORECASE)
+_SHARE_COUNT_LABEL_RE = re.compile(r"(?:\bshares\b|\bbasic\b|\bdiluted\b|股本|股数|基本股|稀释股|摊薄股)", re.IGNORECASE)
+_AVG_LABEL_RE = re.compile(
+    r"(?:\baverage\b|\bavg\b|\bdaily\s+(?:volume|active|orders?|users?)\b|日均|月均|均值|\bmau\b|\bdau\b)",
+    re.IGNORECASE,
+)
 _DEDUP_KPI_RE = re.compile(r"(?:\bannual\s+active\b|\baac\b|去重|年度活跃)", re.IGNORECASE)
 
 
@@ -1295,21 +1307,53 @@ def build_fingerprint(
                 ):
                     current_section = sec_guess
 
-                # Gather row formulas & dominant number format for line_item_map and §8.4
+                # Gather row formulas & dominant number format (majority vote across period cols)
                 row_formulas: list[str] = []
                 row_num_fmt: str | None = None
+                fmt_counts_populated: Counter[str] = Counter()
+                fmt_counts_all: Counter[str] = Counter()
+                quarter_fmt_populated: Counter[str] = Counter()
                 has_summary_border = False
                 for c, cell in row_cells_grouped[r]:
                     col_l = get_column_letter(c)
-                    if col_l in columns_meta and columns_meta[col_l].get("kind") in ("annual", "quarter"):
+                    col_meta = columns_meta.get(col_l)
+                    if col_meta and col_meta.get("kind") in ("annual", "quarter"):
                         f_txt = _extract_formula_text(cell.value)
                         if f_txt:
                             row_formulas.append(f_txt)
-                        if row_num_fmt is None and cell.number_format and cell.number_format != "General":
-                            row_num_fmt = str(cell.number_format)
+                        if cell.number_format and cell.number_format != "General":
+                            nf = str(cell.number_format)
+                            fmt_counts_all[nf] += 1
+                            if cell.value is not None:
+                                fmt_counts_populated[nf] += 1
+                                if col_meta.get("kind") == "quarter":
+                                    quarter_fmt_populated[nf] += 1
                         bdr = getattr(cell, "border", None)
                         if bdr and getattr(bdr.top, "style", None) == "thin" and getattr(bdr.bottom, "style", None) == "double":
                             has_summary_border = True
+
+                def _pick_dominant_fmt(counts: Counter[str]) -> str | None:
+                    if not counts:
+                        return None
+                    # Majority vote; tie-break toward non-ratio format so stray '%' never wins a tie
+                    return max(
+                        counts.items(),
+                        key=lambda kv: (kv[1], 0 if _RATIO_FMT_RE.search(kv[0]) else 1),
+                    )[0]
+
+                row_num_fmt = _pick_dominant_fmt(fmt_counts_populated) or _pick_dominant_fmt(fmt_counts_all)
+                # Guard: if historical annual columns carry '%' format on a flow/amount row whose
+                # populated quarterly columns are predominantly non-ratio and the label has no ratio cue,
+                # do not misclassify the row as ratio.
+                if (
+                    row_num_fmt
+                    and _RATIO_FMT_RE.search(row_num_fmt)
+                    and quarter_fmt_populated
+                    and not _RATIO_LABEL_RE.search(lbl)
+                ):
+                    q_dom = _pick_dominant_fmt(quarter_fmt_populated)
+                    if q_dom and not _RATIO_FMT_RE.search(q_dom):
+                        row_num_fmt = q_dom
 
                 subtotal_or_ratio = is_subtotal_or_ratio_row(
                     lbl,
@@ -1413,6 +1457,13 @@ def build_fingerprint(
                         conflict_reason = (
                             f"semantic type {sem_type!r} conflicts with existing annual =SUM(quarters) formula"
                         )
+                    elif (
+                        sem_type == "ending_balance"
+                        and formula_hint_type == "average"
+                        and _SHARE_COUNT_LABEL_RE.search(lbl)
+                        and not _EXPLICIT_ENDING_RE.search(lbl)
+                    ):
+                        final_row_type = "average"
                     elif sem_type is not None:
                         final_row_type = sem_type
                     elif formula_hint_type in ("flow", "ending_balance", "average", "ratio"):

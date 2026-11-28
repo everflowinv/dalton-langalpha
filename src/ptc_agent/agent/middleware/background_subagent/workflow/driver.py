@@ -298,6 +298,9 @@ class WorkflowDriver:
         self._cancelled_child_tasks: list[BackgroundTask] = []
         self._children_cancelled = False
         self._skip_progress_on_finalize = False
+        # DALTON-HOOK(modeling-error-class): remember the most recent child error
+        # by label so workflow scripts can classify real failure causes accurately.
+        self._last_child_error_by_label: dict[str, dict[str, Any]] = {}
 
     def _start_modeling_lock_heartbeat(self) -> None:
         # DALTON-HOOK(modeling-lock): renew the short modeling lock lease while running.
@@ -623,6 +626,27 @@ class WorkflowDriver:
     def log(self, message: str) -> None:
         self._emitter.log(message)
 
+    def last_dispatch_error(self, label: str) -> dict[str, Any] | None:
+        # DALTON-HOOK(modeling-error-class): return the last recorded error for ``label``.
+        rec = self._last_child_error_by_label.get(str(label or ""))
+        return dict(rec) if isinstance(rec, dict) else None
+
+    async def probe_model_candidate(self, spec: dict[str, Any]) -> dict[str, Any]:
+        # DALTON-HOOK(modeling-probe): deterministic host-side candidate disk
+        # verification (reads publish receipt + SHA-256 + readability directly
+        # against the workspace backend without dispatching an LLM subagent).
+        if self._modeling_lock_lost_error is not None:
+            raise WorkflowHostError(self._modeling_lock_lost_error)
+        from src.dalton.workflows.modeling_probe import probe_model_candidate
+
+        disp_lbl = str((spec or {}).get("dispatch_label") or "").strip()
+        last_err = self.last_dispatch_error(disp_lbl) if disp_lbl else None
+        return await probe_model_candidate(
+            self.spec.backend,
+            spec or {},
+            last_dispatch_error=last_err,
+        )
+
     async def agent(self, prompt: str, opts: dict[str, Any]) -> Any:
         """Dispatch one subagent for the JavaScript ``agent()`` helper."""
         # DALTON-HOOK(modeling-lock): refuse any new step once modeling lock renewal fails.
@@ -662,6 +686,7 @@ class WorkflowDriver:
             label, rec["prompt"], subagent_type=rec["subagent_type"]  # DALTON-HOOK(reviewer-contract)
         )
         if replay_entry is not None:
+            self._last_child_error_by_label.pop(label, None)  # DALTON-HOOK(modeling-error-class)
             self._emitter.log(
                 f"[resume] 复用派发记录：{label}（产物哈希一致，未重新派发）"
             )
@@ -919,6 +944,19 @@ class WorkflowDriver:
             tokens_spent=self._tokens_spent,
         )
         await self._write_json(f"children/{seq:03d}.json", run.to_record())
+        # DALTON-HOOK(modeling-error-class): record non-ok child error with
+        # canonical category (quota_exhausted / timeout / other) by label.
+        if run.status == "ok" and not run.partial_artifacts:
+            self._last_child_error_by_label.pop(label, None)
+        else:
+            from src.dalton.workflows.modeling_probe import classify_workflow_error
+
+            sanitized_err = run.to_record().get("error")
+            self._last_child_error_by_label[label] = {
+                "status": run.status,
+                "error": sanitized_err,
+                "category": classify_workflow_error(run.status, sanitized_err),
+            }
         # DALTON-HOOK(workflow-journal): the outcome record replaces the
         # pending one, keyed by the logical call's prompt (rec["prompt"]), not a
         # schema-retry prompt, so resume finds a retried success too; only an ``ok`` entry with artifact digests is ever
