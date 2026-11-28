@@ -1,25 +1,44 @@
 """Process-local immutable credential snapshot and authoritative group read contract (§2.3).
 
 Every consumer (personal integrations, internal Feishu compatibility endpoint,
-channel gateway sync) reads deployment-level credentials through this module's
-``get_credential_group`` and ``resolve_credential_group`` APIs so source
-precedence (``env > saved > vault_readonly / vault_error > unset``) and
-single-revision consistency are guaranteed in one place.
+channel gateway sync, FMP market data, Firecrawl key pool, plugin marketplace,
+APNs push, SEC identity) reads deployment-level credentials through this module's
+authoritative read APIs so source precedence
+(``env > saved > vault_readonly / vault_error > unset``) and single-revision
+consistency are guaranteed in one place.
 """
 
 from __future__ import annotations
 
 import contextvars
 import logging
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal
+from urllib.parse import urlsplit
 
+from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials.catalog import (
+    APNS_BUNDLE_IDS_KEY,
+    APNS_KEY_ID_KEY,
+    APNS_PRIVATE_KEY_KEY,
+    APNS_PRIVATE_KEY_PATH_KEY,
+    APNS_TEAM_ID_KEY,
     FEISHU_APP_ID_KEY,
     FEISHU_APP_SECRET_KEY,
+    FIRECRAWL_API_KEY,
+    FMP_API_KEY,
+    MAX_FIRECRAWL_WEB_POOL_SIZE,
+    PLUGIN_MARKETPLACE_TOKEN_KEY,
+    PLUGIN_MARKETPLACE_URL_KEY,
+    SEC_IDENTITY_ENV_KEYS,
+    SEC_USER_AGENT_KEY,
+    firecrawl_slot_key,
     get_credential_group_spec,
+    is_firecrawl_pool_key,
+    parse_firecrawl_slot,
 )
 from src.dalton.deployment_credentials.redirect_uri import google_redirect_uri_eligible
 from src.dalton.services.channel_vault_credentials import (
@@ -62,6 +81,32 @@ class CredentialGroupResult:
     revision: int
     ready: bool
     values: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class FirecrawlKeyPoolSnapshot:
+    """Single-source ordered Firecrawl API key pool snapshot (§2.3)."""
+
+    source: Literal["env", "saved", "unset"]
+    revision: int
+    keys: tuple[str, ...]
+    slot_keys: tuple[str, ...]
+    readonly: bool
+    warning: str | None = None
+    env_exceeds_web_limit: bool = False
+
+    @property
+    def slot_count(self) -> int:
+        return len(self.keys)
+
+
+@dataclass(frozen=True)
+class MarketplaceCredentialSnapshot:
+    """Revision-bound plugin marketplace URL + optional read-only token snapshot (§2.3, §2.4)."""
+
+    revision: int
+    url: str
+    token: str
 
 
 _INITIAL_SNAPSHOT = CredentialSnapshot(
@@ -176,8 +221,15 @@ def consume_last_feishu_vault_error() -> ChannelVaultCredentialError | None:
     return err
 
 
+def _non_empty_trimmed(mapping: Mapping[str, str], key: str) -> str:
+    raw = mapping.get(key)
+    if not isinstance(raw, str):
+        return ""
+    return raw.strip()
+
+
 def _validate_credential_value(raw: str | None) -> tuple[str | None, bool]:
-    """Return ``(cleaned_value, is_invalid)``.
+    """Return ``(cleaned_value, is_invalid)`` for single-token credentials (no whitespace).
 
     Missing/blank returns ``(None, False)``. Values containing internal whitespace,
     NUL bytes, or non-printable characters return ``(None, True)``.
@@ -192,6 +244,29 @@ def _validate_credential_value(raw: str | None) -> tuple[str | None, bool]:
     return val, False
 
 
+def _validate_group_member_value(key: str, raw: str | None) -> tuple[str | None, bool]:
+    """Key-aware value validation supporting multiline PEM and space-bearing headers."""
+    if not isinstance(raw, str):
+        return None, False
+    if key == APNS_PRIVATE_KEY_KEY:
+        normalized = raw.replace("\\n", "\n").strip()
+        if not normalized:
+            return None, False
+        if "\x00" in normalized or any(
+            (not ch.isprintable() and ch not in ("\n", "\r", "\t")) for ch in normalized
+        ):
+            return None, True
+        return normalized, False
+    if key in (SEC_USER_AGENT_KEY, APNS_BUNDLE_IDS_KEY, APNS_PRIVATE_KEY_PATH_KEY):
+        val = raw.strip()
+        if not val:
+            return None, False
+        if "\x00" in val or not val.isprintable():
+            return None, True
+        return val, False
+    return _validate_credential_value(raw)
+
+
 def _evaluate_group_from_mapping(
     keys: tuple[str, ...],
     mapping: Mapping[str, str],
@@ -204,7 +279,7 @@ def _evaluate_group_from_mapping(
     invalid: list[str] = []
 
     for key in keys:
-        cleaned, is_invalid = _validate_credential_value(mapping.get(key))
+        cleaned, is_invalid = _validate_group_member_value(key, mapping.get(key))
         if is_invalid:
             invalid.append(key)
         elif cleaned is None:
@@ -219,6 +294,202 @@ def _evaluate_group_from_mapping(
     if not resolved:
         return False, _EMPTY_MAPPING
     return True, MappingProxyType(resolved)
+
+
+def locked_env_key_for_group(
+    group_name: str,
+    at_start: Mapping[str, str] | None = None,
+) -> str | None:
+    """Return the first non-empty (after strip) startup env key locking ``group_name``."""
+    env_map = setup_env._snapshot() if at_start is None else at_start
+    if group_name == "firecrawl_keys":
+        matched_slots: list[tuple[int, str]] = []
+        for k, v in env_map.items():
+            slot = parse_firecrawl_slot(k)
+            if slot is not None and isinstance(v, str) and v.strip():
+                matched_slots.append((slot, k))
+        if not matched_slots:
+            return None
+        matched_slots.sort(key=lambda item: item[0])
+        return matched_slots[0][1]
+
+    spec = get_credential_group_spec(group_name)
+    if spec is None:
+        return None
+    for key in spec.lock_keys:
+        if _non_empty_trimmed(env_map, key):
+            return key
+    return None
+
+
+def _evaluate_sec_identity_from_env(
+    at_start: Mapping[str, str],
+) -> tuple[bool, Mapping[str, str]]:
+    """Resolve ``SEC_USER_AGENT`` from the 4-key compatibility chain in ``at_start``."""
+    for key in SEC_IDENTITY_ENV_KEYS:
+        cleaned, is_invalid = _validate_group_member_value(SEC_USER_AGENT_KEY, at_start.get(key))
+        if is_invalid:
+            return False, _EMPTY_MAPPING
+        if cleaned is not None:
+            return True, MappingProxyType({SEC_USER_AGENT_KEY: cleaned})
+    return False, _EMPTY_MAPPING
+
+
+def _evaluate_apns_from_env(
+    at_start: Mapping[str, str],
+) -> tuple[bool, Mapping[str, str]]:
+    """Evaluate APNs from ``at_start``, accepting ``APNS_PRIVATE_KEY_PATH`` in place of inline PEM."""
+    resolved: dict[str, str] = {}
+    for key in (APNS_KEY_ID_KEY, APNS_TEAM_ID_KEY, APNS_BUNDLE_IDS_KEY):
+        cleaned, is_invalid = _validate_group_member_value(key, at_start.get(key))
+        if is_invalid or cleaned is None:
+            return False, _EMPTY_MAPPING
+        resolved[key] = cleaned
+
+    pem_val, pem_invalid = _validate_group_member_value(
+        APNS_PRIVATE_KEY_KEY, at_start.get(APNS_PRIVATE_KEY_KEY)
+    )
+    path_val, path_invalid = _validate_group_member_value(
+        APNS_PRIVATE_KEY_PATH_KEY, at_start.get(APNS_PRIVATE_KEY_PATH_KEY)
+    )
+    if pem_invalid or path_invalid:
+        return False, _EMPTY_MAPPING
+    if pem_val:
+        resolved[APNS_PRIVATE_KEY_KEY] = pem_val
+    if path_val:
+        resolved[APNS_PRIVATE_KEY_PATH_KEY] = path_val
+    if not pem_val and not path_val:
+        return False, _EMPTY_MAPPING
+    return True, MappingProxyType(resolved)
+
+
+def resolve_firecrawl_key_pool(
+    *,
+    environ_override: Mapping[str, str] | None = None,
+    saved_rows_override: Mapping[str, str] | None = None,
+    revision_override: int | None = None,
+) -> FirecrawlKeyPoolSnapshot:
+    """Resolve the single-source ordered Firecrawl API key pool (§2.3).
+
+    - Checks whether ANY ``FIRECRAWL_API_KEY`` / ``FIRECRAWL_API_KEY_k`` key in the
+      active environment mapping is non-empty after ``.strip()``. Blank/whitespace
+      placeholders (such as ``FIRECRAWL_API_KEY=`` copied from ``.env.core.example``)
+      count as unset.
+    - When any env pool key is non-empty after strip: entire pool locks to
+      ``source="env"``, ignoring saved DB pool rows, and walks contiguous non-empty
+      slots ``1, 2, 3, ...`` (preserving >16 slots for legacy ``.env``) stopping at
+      the first gap and deduplicating in order. If primary slot 1 is empty while a
+      backup slot is non-empty, returns ``keys=()`` and
+      ``warning="env_backup_without_primary"``.
+    - Otherwise uses saved DB pool slots ``1..16`` (when ``DEFAULT_MAX_BATCH >= 2``
+      or ``saved_rows_override`` is explicitly provided) stopping at the first gap
+      and deduplicating in order.
+    """
+    snap = get_active_snapshot()
+    revision = snap.revision if revision_override is None else int(revision_override)
+
+    if environ_override is not None:
+        env_map: Mapping[str, str] = environ_override
+        booted = True
+    elif setup_env._at_start is not None:
+        env_map = setup_env._at_start
+        booted = True
+    else:
+        env_map = os.environ
+        booted = False
+
+    has_non_empty_env = False
+    for key, val in env_map.items():
+        if is_firecrawl_pool_key(key) and isinstance(val, str) and val.strip():
+            has_non_empty_env = True
+            break
+
+    if has_non_empty_env:
+        first = _non_empty_trimmed(env_map, FIRECRAWL_API_KEY)
+        if not first:
+            return FirecrawlKeyPoolSnapshot(
+                source="env",
+                revision=revision,
+                keys=(),
+                slot_keys=(),
+                readonly=True,
+                warning="env_backup_without_primary",
+                env_exceeds_web_limit=False,
+            )
+        dedup_keys: list[str] = []
+        dedup_slot_keys: list[str] = []
+        seen_vals: set[str] = set()
+        idx = 1
+        while True:
+            slot_name = firecrawl_slot_key(idx)
+            val = _non_empty_trimmed(env_map, slot_name)
+            if not val:
+                break
+            if val not in seen_vals:
+                seen_vals.add(val)
+                dedup_keys.append(val)
+                dedup_slot_keys.append(slot_name)
+            idx += 1
+        return FirecrawlKeyPoolSnapshot(
+            source="env",
+            revision=revision,
+            keys=tuple(dedup_keys),
+            slot_keys=tuple(dedup_slot_keys),
+            readonly=True,
+            warning=None,
+            env_exceeds_web_limit=len(dedup_keys) > MAX_FIRECRAWL_WEB_POOL_SIZE,
+        )
+
+    if not booted and saved_rows_override is None:
+        return FirecrawlKeyPoolSnapshot(
+            source="unset",
+            revision=revision,
+            keys=(),
+            slot_keys=(),
+            readonly=False,
+            warning=None,
+            env_exceeds_web_limit=False,
+        )
+
+    if saved_rows_override is not None:
+        saved_map = saved_rows_override
+    elif dc_catalog.DEFAULT_MAX_BATCH >= 2:
+        saved_map = snap.values
+    else:
+        saved_map = _EMPTY_MAPPING
+
+    dedup_keys = []
+    dedup_slot_keys = []
+    seen_vals = set()
+    for idx in range(1, MAX_FIRECRAWL_WEB_POOL_SIZE + 1):
+        slot_name = firecrawl_slot_key(idx)
+        val = _non_empty_trimmed(saved_map, slot_name)
+        if not val:
+            break
+        if val not in seen_vals:
+            seen_vals.add(val)
+            dedup_keys.append(val)
+            dedup_slot_keys.append(slot_name)
+
+    if dedup_keys:
+        return FirecrawlKeyPoolSnapshot(
+            source="saved",
+            revision=revision,
+            keys=tuple(dedup_keys),
+            slot_keys=tuple(dedup_slot_keys),
+            readonly=False,
+            warning=None,
+            env_exceeds_web_limit=False,
+        )
+    return FirecrawlKeyPoolSnapshot(
+        source="unset",
+        revision=revision,
+        keys=(),
+        slot_keys=(),
+        readonly=False,
+        warning=None,
+        env_exceeds_web_limit=False,
+    )
 
 
 def inspect_feishu_app_incomplete(source: Literal["env", "saved"]) -> tuple[str, str, list[str]]:
@@ -308,12 +579,20 @@ def _evaluate_non_vault_source(
     pair_required: bool,
     snap: CredentialSnapshot,
     at_start: Mapping[str, str],
+    lock_keys: tuple[str, ...] | None = None,
+    group_batch: int = 1,
 ) -> CredentialGroupResult | None:
     """Resolve ``env`` or ``saved`` source for a group; return ``None`` when neither owns it."""
-    if any(setup_env.set_outside_app(key) for key in keys):
-        ready, values = _evaluate_group_from_mapping(
-            keys, at_start, pair_required=pair_required
-        )
+    eff_lock_keys = lock_keys or keys
+    if any(_non_empty_trimmed(at_start, key) for key in eff_lock_keys):
+        if group_name == "sec_identity":
+            ready, values = _evaluate_sec_identity_from_env(at_start)
+        elif group_name == "apns":
+            ready, values = _evaluate_apns_from_env(at_start)
+        else:
+            ready, values = _evaluate_group_from_mapping(
+                keys, at_start, pair_required=pair_required
+            )
         return CredentialGroupResult(
             group=group_name,
             source="env",
@@ -321,7 +600,9 @@ def _evaluate_non_vault_source(
             ready=ready,
             values=values,
         )
-    if any(key in snap.values for key in keys):
+    if group_batch <= dc_catalog.DEFAULT_MAX_BATCH and any(
+        key in snap.values for key in keys
+    ):
         ready, values = _evaluate_group_from_mapping(
             keys, snap.values, pair_required=pair_required
         )
@@ -385,6 +666,16 @@ def get_credential_group(group_name: str) -> CredentialGroupResult:
     if spec is None:
         raise ValueError(f"Unknown credential group: {group_name!r}")
 
+    if group_name == "firecrawl_keys":
+        pool = resolve_firecrawl_key_pool()
+        return CredentialGroupResult(
+            group="firecrawl_keys",
+            source=pool.source,
+            revision=pool.revision,
+            ready=bool(pool.keys),
+            values=MappingProxyType(dict(zip(pool.slot_keys, pool.keys))),
+        )
+
     snap = get_active_snapshot()
     at_start = setup_env._snapshot()
 
@@ -395,6 +686,8 @@ def get_credential_group(group_name: str) -> CredentialGroupResult:
         pair_required=spec.pair_required,
         snap=snap,
         at_start=at_start,
+        lock_keys=spec.lock_keys,
+        group_batch=spec.batch,
     )
     if non_vault is not None:
         return non_vault
@@ -434,6 +727,9 @@ async def resolve_credential_group(group_name: str) -> CredentialGroupResult:
     if spec is None:
         raise ValueError(f"Unknown credential group: {group_name!r}")
 
+    if group_name == "firecrawl_keys":
+        return get_credential_group(group_name)
+
     if spec.vault_fallback:
         _last_feishu_vault_error.set(None)
 
@@ -447,6 +743,8 @@ async def resolve_credential_group(group_name: str) -> CredentialGroupResult:
         pair_required=spec.pair_required,
         snap=snap,
         at_start=at_start,
+        lock_keys=spec.lock_keys,
+        group_batch=spec.batch,
     )
     if non_vault is not None:
         return non_vault
@@ -463,6 +761,8 @@ async def resolve_credential_group(group_name: str) -> CredentialGroupResult:
                 pair_required=spec.pair_required,
                 snap=current,
                 at_start=setup_env._snapshot(),
+                lock_keys=spec.lock_keys,
+                group_batch=spec.batch,
             )
             if non_vault is not None:
                 _last_feishu_vault_error.set(None)
@@ -501,6 +801,8 @@ async def resolve_credential_group(group_name: str) -> CredentialGroupResult:
                 pair_required=spec.pair_required,
                 snap=latest,
                 at_start=setup_env._snapshot(),
+                lock_keys=spec.lock_keys,
+                group_batch=spec.batch,
             )
             if non_vault is not None:
                 _last_feishu_vault_error.set(None)
@@ -545,6 +847,45 @@ def get_feishu_event_credentials() -> CredentialGroupResult:
     return get_credential_group("feishu_event")
 
 
+def get_marketplace_credentials() -> MarketplaceCredentialSnapshot:
+    """Return one revision-bound ``(revision, url, token)`` snapshot for the plugin marketplace.
+
+    Reads from the active deployment credential snapshot once ``setup_settings`` has
+    initialized its startup snapshot; otherwise falls back to ``os.environ``.
+    """
+    if setup_env._at_start is not None:
+        res = get_credential_group("plugin_marketplace")
+        return MarketplaceCredentialSnapshot(
+            revision=res.revision,
+            url=res.values.get(PLUGIN_MARKETPLACE_URL_KEY, ""),
+            token=res.values.get(PLUGIN_MARKETPLACE_TOKEN_KEY, ""),
+        )
+    return MarketplaceCredentialSnapshot(
+        revision=0,
+        url=os.getenv(PLUGIN_MARKETPLACE_URL_KEY, "").strip(),
+        token=os.getenv(PLUGIN_MARKETPLACE_TOKEN_KEY, "").strip(),
+    )
+
+
+def marketplace_url_host(url: str) -> str:
+    """Return only the hostname of ``url`` for safe operational logging (never path/query/fragment)."""
+    if not isinstance(url, str):
+        return "unknown"
+    try:
+        host = urlsplit(url.strip()).hostname
+    except ValueError:
+        return "unknown"
+    return host or "unknown"
+
+
+def resolve_fmp_api_key() -> str:
+    """Return the active ``FMP_API_KEY`` from the current revision snapshot, or ``os.environ`` pre-boot."""
+    if setup_env._at_start is not None:
+        res = get_credential_group("fmp")
+        return res.values.get(FMP_API_KEY, "")
+    return os.getenv(FMP_API_KEY, "").strip()
+
+
 def google_oauth_ready() -> bool:
     """Return True when ``google_oauth`` credentials are complete and the redirect URI is eligible."""
     if not get_credential_group("google_oauth").ready:
@@ -559,23 +900,33 @@ def feishu_app_ready() -> bool:
 
 
 def active_deployment_secret_values() -> tuple[tuple[str, str], ...]:
-    """Return ``(env_name, value)`` pairs for active deployment secrets (for redaction).
+    """Return ``(env_name, value)`` pairs for active pure-backend deployment secrets (for redaction).
 
-    Includes process environment, active saved snapshot rows, and the active Feishu
-    Vault slot (``DALTON_FEISHU_APP_SECRET``) so secrets from every active source are
-    scrubbed consistently.
+    Includes process environment, startup snapshot (if initialized), active saved
+    snapshot rows, dynamic ``FIRECRAWL_API_KEY_k`` slots (including ``k > 16``), and
+    the active Feishu Vault slot (``DALTON_FEISHU_APP_SECRET``). Deliberately excludes
+    ``FMP_API_KEY`` per §2.3 / §3.2.
     """
-    import os
-
     from src.dalton.deployment_credentials.catalog import DEPLOYMENT_SECRET_ENV_NAMES
 
     snap = get_active_snapshot()
+    at_start = setup_env._at_start or _EMPTY_MAPPING
     vault_pair = snap.feishu_vault_pair or _EMPTY_MAPPING
+
+    names: list[str] = list(DEPLOYMENT_SECRET_ENV_NAMES)
+    seen_names: set[str] = set(names)
+    for mapping in (os.environ, at_start, snap.values):
+        for key in mapping:
+            if is_firecrawl_pool_key(key) and key not in seen_names:
+                seen_names.add(key)
+                names.append(key)
+
     pairs: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
-    for name in DEPLOYMENT_SECRET_ENV_NAMES:
+    for name in names:
         sources = (
             os.environ.get(name),
+            at_start.get(name),
             snap.values.get(name),
             vault_pair.get(name) if name == FEISHU_APP_SECRET_KEY else None,
         )
@@ -606,6 +957,8 @@ __all__ = [
     "CredentialSnapshot",
     "CredentialSource",
     "DEDICATED_FEISHU_VAULT_KEYS",
+    "FirecrawlKeyPoolSnapshot",
+    "MarketplaceCredentialSnapshot",
     "active_deployment_secret_values",
     "build_snapshot",
     "consume_last_feishu_vault_error",
@@ -613,14 +966,19 @@ __all__ = [
     "get_active_snapshot",
     "get_credential_group",
     "get_feishu_event_credentials",
+    "get_marketplace_credentials",
     "google_oauth_ready",
     "inspect_feishu_app_incomplete",
+    "locked_env_key_for_group",
+    "marketplace_url_host",
     "preload_feishu_vault_pair",
     "query_feishu_vault_pair_strict",
     "redact_deployment_secrets",
     "reset_active_snapshot_for_test",
     "resolve_credential_group",
     "resolve_feishu_app_credentials",
+    "resolve_firecrawl_key_pool",
+    "resolve_fmp_api_key",
     "set_active_snapshot",
     "update_active_snapshot_vault",
 ]

@@ -7,21 +7,43 @@ that delegate all Dalton-specific logic here.
 from __future__ import annotations
 
 import logging
+import os
+import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
+from src.dalton.deployment_credentials.catalog import (
+    APNS_BUNDLE_IDS_KEY,
+    APNS_ENV_LOCK_KEYS,
+    APNS_KEY_ID_KEY,
+    APNS_PRIVATE_KEY_KEY,
+    APNS_PRIVATE_KEY_PATH_KEY,
+    APNS_TEAM_ID_KEY,
+    BRAND_NAME_KEY,
+    DALTON_TIMEZONE_KEY,
+    EDGAR_IDENTITY_KEY,
+    PLUGIN_MARKETPLACE_TOKEN_KEY,
+    PLUGIN_MARKETPLACE_URL_KEY,
+    SEC_USER_AGENT_KEY,
+)
 from src.dalton.deployment_credentials.snapshot import (
     build_snapshot,
+    get_credential_group,
+    get_marketplace_credentials,
     preload_feishu_vault_pair,
     set_active_snapshot,
 )
 from src.dalton.deployment_credentials.store import read_settings_snapshot
+from src.dalton.sec_identity import resolve_sec_user_agent
 from src.dalton.services.channel_vault_credentials import DEDICATED_FEISHU_VAULT_KEYS
-from src.dalton.settings import is_dalton_enabled
+from src.dalton.settings import get_dalton_config, is_dalton_enabled
 
 logger = logging.getLogger(__name__)
 
 _DEDICATED_FEISHU_KEY_SET = frozenset(DEDICATED_FEISHU_VAULT_KEYS)
+_APNS_KEYS = frozenset(APNS_ENV_LOCK_KEYS)
+_MARKETPLACE_KEYS = frozenset({PLUGIN_MARKETPLACE_URL_KEY, PLUGIN_MARKETPLACE_TOKEN_KEY})
+_DALTON_CONFIG_CACHE_KEYS = frozenset({DALTON_TIMEZONE_KEY, BRAND_NAME_KEY})
 
 
 @dataclass(frozen=True)
@@ -66,25 +88,215 @@ def commit_dalton_snapshot(state: DaltonReadState | None) -> None:
     )
 
 
+def sync_sec_identity_env() -> set[str]:
+    """Synchronize ``SEC_USER_AGENT`` and ``EDGAR_IDENTITY`` in ``os.environ`` from the active snapshot.
+
+    Invoked after ``export(rows)`` + ``commit_dalton_snapshot()`` and **before**
+    ``_rebuild_config()`` / ``clear_config_cache()`` expands ``plugins/dalton_sec/mcp.json``
+    so MCP configs and in-process EDGAR calls always observe the resolved identity (§2.1, §2.4).
+    """
+    if not is_dalton_enabled():
+        return set()
+    identity, _configured = resolve_sec_user_agent()
+    changed: set[str] = set()
+    for key in (SEC_USER_AGENT_KEY, EDGAR_IDENTITY_KEY):
+        if os.environ.get(key) != identity:
+            os.environ[key] = identity
+            changed.add(key)
+    return changed
+
+
+def collect_dalton_snapshot_names(base_names: Iterable[str]) -> tuple[str, ...]:
+    """Return startup env names to freeze in ``setup_settings.environment._at_start``.
+
+    In Dalton mode, adds all registered deployment credential fields, compatibility
+    aliases (SEC aliases, ``APNS_PRIVATE_KEY_PATH``), and any dynamic
+    ``FIRECRAWL_API_KEY_k`` currently present in ``os.environ``.
+    """
+    if not is_dalton_enabled():
+        return tuple(base_names)
+    from src.dalton.deployment_credentials.catalog import (
+        extra_snapshot_env_names,
+        is_firecrawl_pool_key,
+    )
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for name in (*base_names, *extra_snapshot_env_names()):
+        if name not in seen:
+            seen.add(name)
+            ordered.append(name)
+    for env_key in sorted(os.environ):
+        if is_firecrawl_pool_key(env_key) and env_key not in seen:
+            seen.add(env_key)
+            ordered.append(env_key)
+    return tuple(ordered)
+
+
+def filter_dalton_saved_rows(rows: Mapping[str, str]) -> Mapping[str, str]:
+    """Filter saved DB rows to ``batch <= DEFAULT_MAX_BATCH`` when Dalton mode is active."""
+    if not is_dalton_enabled():
+        return rows
+    from src.dalton.deployment_credentials.catalog import allowed_db_setting_names
+
+    allowed = allowed_db_setting_names()
+    return {k: v for k, v in rows.items() if k in allowed}
+
+
+def apply_dalton_effective_overrides(
+    values: dict[str, str | None],
+    rows: Mapping[str, str],
+    at_start: Mapping[str, str],
+) -> dict[str, str | None]:
+    """Apply Dalton group-level env locks and whole-pool rules to ``effective_values``."""
+    if not is_dalton_enabled():
+        return values
+
+    from src.dalton.deployment_credentials.catalog import (
+        APNS_ENV_LOCK_KEYS,
+        CREDENTIAL_GROUP_SPECS,
+        FIRECRAWL_WEB_POOL_KEYS,
+        SEC_IDENTITY_ENV_KEYS,
+        SEC_USER_AGENT_KEY,
+        is_firecrawl_pool_key,
+    )
+    from src.dalton.sec_identity import DEFAULT_SEC_USER_AGENT
+
+    # 1. Firecrawl whole-pool trimmed non-empty env lock (blank .env placeholders count as unset).
+    fc_env_locked = any(
+        is_firecrawl_pool_key(k) and isinstance(v, str) and v.strip()
+        for k, v in at_start.items()
+    )
+    for key in FIRECRAWL_WEB_POOL_KEYS:
+        if key not in values:
+            continue
+        if fc_env_locked:
+            raw_env = at_start.get(key)
+            cleaned = raw_env.strip() if isinstance(raw_env, str) else ""
+            values[key] = cleaned or None
+        else:
+            raw_db = rows.get(key)
+            cleaned_db = raw_db.strip() if isinstance(raw_db, str) else ""
+            values[key] = cleaned_db or None
+
+    # 2. SEC 4-alias env lock & derived value alignment with sync_sec_identity_env().
+    if SEC_USER_AGENT_KEY in values:
+        sec_env_val = ""
+        for alias in SEC_IDENTITY_ENV_KEYS:
+            raw = at_start.get(alias)
+            if isinstance(raw, str) and raw.strip():
+                sec_env_val = raw.strip()
+                break
+        if sec_env_val:
+            values[SEC_USER_AGENT_KEY] = sec_env_val
+        elif SEC_USER_AGENT_KEY in rows and str(rows[SEC_USER_AGENT_KEY]).strip():
+            values[SEC_USER_AGENT_KEY] = str(rows[SEC_USER_AGENT_KEY]).strip()
+        else:
+            values[SEC_USER_AGENT_KEY] = DEFAULT_SEC_USER_AGENT
+
+    # 3. APNs 5-key env lock (including APNS_PRIVATE_KEY_PATH).
+    if any(
+        isinstance(at_start.get(k), str) and at_start[k].strip()
+        for k in APNS_ENV_LOCK_KEYS
+    ):
+        for key in CREDENTIAL_GROUP_SPECS["apns"].keys:
+            if key in values:
+                raw_env = at_start.get(key)
+                values[key] = raw_env if (isinstance(raw_env, str) and raw_env.strip()) else None
+
+    # 4. General group env lock: if any key in a group is set in at_start, ignore DB rows for all members.
+    for group_name, spec in CREDENTIAL_GROUP_SPECS.items():
+        if group_name in ("firecrawl_keys", "sec_identity", "apns"):
+            continue
+        if any(
+            isinstance(at_start.get(k), str) and at_start[k].strip()
+            for k in spec.lock_keys
+        ):
+            for key in spec.keys:
+                if key in values:
+                    raw_env = at_start.get(key)
+                    values[key] = raw_env if (isinstance(raw_env, str) and raw_env.strip()) else None
+
+    return values
+
+
+def _sync_apns_env_mirrors() -> None:
+    """Refresh ``src.config.env`` APNs constants from the authoritative ``apns`` group."""
+    from src.config import env as config_env
+
+    apns = get_credential_group("apns")
+    if apns.source in ("env", "saved") and apns.ready:
+        vals = apns.values
+        key_id = vals.get(APNS_KEY_ID_KEY, "")
+        team_id = vals.get(APNS_TEAM_ID_KEY, "")
+        private_key = vals.get(APNS_PRIVATE_KEY_KEY, "")
+        private_key_path = vals.get(APNS_PRIVATE_KEY_PATH_KEY, "")
+        bundle_ids = tuple(
+            b.strip()
+            for b in vals.get(APNS_BUNDLE_IDS_KEY, "").split(",")
+            if b.strip()
+        )
+    else:
+        key_id = ""
+        team_id = ""
+        private_key = ""
+        private_key_path = ""
+        bundle_ids = ()
+
+    config_env.APNS_KEY_ID = key_id
+    config_env.APNS_TEAM_ID = team_id
+    config_env.APNS_PRIVATE_KEY = private_key
+    config_env.APNS_PRIVATE_KEY_PATH = private_key_path
+    config_env.APNS_BUNDLE_IDS = bundle_ids
+    config_env.APNS_ENABLED = bool(
+        key_id and team_id and (private_key or private_key_path) and bundle_ids
+    )
+
+
+def _sync_marketplace_env_mirrors() -> None:
+    """Refresh ``src.config.env`` and loaded plugin modules' marketplace constants."""
+    from src.config import env as config_env
+
+    mp = get_marketplace_credentials()
+    config_env.PLUGIN_MARKETPLACE_URL = mp.url
+    config_env.PLUGIN_MARKETPLACE_TOKEN = mp.token
+
+    mp_mod = sys.modules.get("src.server.services.plugins.marketplace")
+    if mp_mod is not None:
+        mp_mod.PLUGIN_MARKETPLACE_URL = mp.url
+    fetch_mod = sys.modules.get("src.server.services.plugins.fetch")
+    if fetch_mod is not None:
+        fetch_mod.PLUGIN_MARKETPLACE_URL = mp.url
+        fetch_mod.PLUGIN_MARKETPLACE_TOKEN = mp.token
+
+
 def on_deployment_settings_boot_loaded(
     exported: set[str],
     rows: Mapping[str, str],
     revision: int,
 ) -> None:
     """Post-boot hook invoked after ``export(rows)`` completes during ``load_at_boot()``."""
-    _ = (exported, rows, revision)
+    _ = (rows, revision)
+    if exported & _DALTON_CONFIG_CACHE_KEYS:
+        get_dalton_config.cache_clear()
+    if exported & _APNS_KEYS:
+        _sync_apns_env_mirrors()
+    if exported & _MARKETPLACE_KEYS:
+        _sync_marketplace_env_mirrors()
 
 
 def commit_and_notify_boot_loaded(
     state: DaltonReadState | None,
     exported: set[str],
     rows: Mapping[str, str],
-) -> None:
-    """Commit the boot snapshot and run the post-boot hook when Dalton mode is active."""
+) -> set[str]:
+    """Commit boot snapshot, sync SEC identity env before config load, and run post-boot hook."""
     if state is None:
-        return
+        return set()
     commit_dalton_snapshot(state)
-    on_deployment_settings_boot_loaded(exported, rows, state.revision)
+    sec_changed = sync_sec_identity_env()
+    on_deployment_settings_boot_loaded(exported | sec_changed, rows, state.revision)
+    return sec_changed
 
 
 async def on_deployment_settings_refreshed(
@@ -93,7 +305,16 @@ async def on_deployment_settings_refreshed(
     revision: int,
 ) -> None:
     """Post-refresh hook invoked before ``_unapplied`` is cleared in ``apply.refresh()``."""
-    _ = (changed, rows, revision)
+    _ = (rows, revision)
+    if changed & _DALTON_CONFIG_CACHE_KEYS:
+        get_dalton_config.cache_clear()
+    if changed & _APNS_KEYS:
+        _sync_apns_env_mirrors()
+        from src.server.services.push.apns import replace_apns_client
+
+        await replace_apns_client()
+    if changed & _MARKETPLACE_KEYS:
+        _sync_marketplace_env_mirrors()
 
 
 async def notify_dalton_refreshed(

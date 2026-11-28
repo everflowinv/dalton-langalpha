@@ -1,9 +1,11 @@
 """Administrator REST router for deployment-level integration credentials (§3.1, §3.2).
 
-Mounts ``GET /api/v1/dalton/deployment-settings`` and
-``PUT /api/v1/dalton/deployment-settings`` behind ``AdminSessionUserId`` and a
-custom ``APIRoute`` class that strips raw request inputs from all 422 / 4xx / 5xx
-responses so submitted secrets never echo back in error bodies or logs.
+Mounts ``GET /api/v1/dalton/deployment-settings``,
+``PUT /api/v1/dalton/deployment-settings``, and
+``POST /api/v1/dalton/deployment-settings/test`` behind ``AdminSessionUserId``
+and a custom ``APIRoute`` class that strips raw request inputs from all
+422 / 4xx / 5xx responses so submitted secrets never echo back in error bodies
+or logs.
 """
 
 from __future__ import annotations
@@ -20,8 +22,11 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.dalton.auth.sessions import extract_client_ip
+from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials.auth import AdminSessionUserId
 from src.dalton.deployment_credentials.catalog import (
+    MAX_FIRECRAWL_WEB_POOL_SIZE,
+    SEC_USER_AGENT_KEY,
     DaltonDeploymentFieldSpec,
     get_field_specs,
     group_keys,
@@ -30,12 +35,18 @@ from src.dalton.deployment_credentials.probes import ProbeTarget, run_credential
 from src.dalton.deployment_credentials.redirect_uri import google_redirect_uri_eligible
 from src.dalton.deployment_credentials.snapshot import (
     CredentialSource,
+    _evaluate_sec_identity_from_env,
+    locked_env_key_for_group,
     preload_feishu_vault_pair,
+    resolve_firecrawl_key_pool,
 )
 from src.dalton.deployment_credentials.store import (
     DeploymentSettingConflictError,
     DeploymentSettingEncryptionUnavailableError,
     DeploymentSettingValidationError,
+    _build_merged_env_for_validation,
+    compute_required_cloud_providers,
+    read_existing_cloud_computer_counts,
     read_settings_snapshot_detailed,
     write_settings,
 )
@@ -61,7 +72,17 @@ def _require_dalton_enabled() -> None:
         raise HTTPException(status_code=404, detail={"code": "dalton_disabled"})
 
 
-_REQUEST_MODEL_FIELDS: frozenset[str] = frozenset({"expected_revision", "values", "target"})
+_REQUEST_MODEL_FIELDS: frozenset[str] = frozenset(
+    {
+        "expected_revision",
+        "values",
+        "key_pools",
+        "confirm_url_rebind",
+        "confirm_cloud_key_rotation",
+        "target",
+        "slot",
+    }
+)
 
 
 def _sanitize_request_validation_error(exc: RequestValidationError) -> list[dict[str, str]]:
@@ -135,6 +156,8 @@ class RedactedDeploymentSettingsRoute(APIRoute):
                     payload["setting_name"] = exc.setting_name
                 if exc.current_revision is not None:
                     payload["current_revision"] = exc.current_revision
+                if exc.affected_computers is not None:
+                    payload["affected_computers"] = exc.affected_computers
                 return JSONResponse(
                     status_code=409,
                     content=payload,
@@ -169,6 +192,9 @@ class DeploymentSettingsUpdateRequest(BaseModel):
 
     expected_revision: int | None = None
     values: dict[str, Any] = Field(default_factory=dict)
+    key_pools: dict[str, Any] | None = None
+    confirm_url_rebind: bool = False
+    confirm_cloud_key_rotation: bool = False
 
 
 class DeploymentSettingsTestRequest(BaseModel):
@@ -178,6 +204,9 @@ class DeploymentSettingsTestRequest(BaseModel):
 
     target: ProbeTarget
     values: dict[str, Any] = Field(default_factory=dict)
+    expected_revision: int | None = None
+    slot: int | None = None
+    confirm_url_rebind: bool = False
 
 
 router = APIRouter(
@@ -191,6 +220,7 @@ router = APIRouter(
 def _resolve_field_view(
     spec: DaltonDeploymentFieldSpec,
     *,
+    revision: int,
     saved_rows: Mapping[str, str],
     updated_at_map: Mapping[str, datetime],
     feishu_vault_pair: Mapping[str, str] | None,
@@ -199,10 +229,60 @@ def _resolve_field_view(
     """Build the redacted API view for one deployment setting field."""
     at_start = setup_env._snapshot()
 
+    if spec.input_kind == "secret_list" and spec.credential_group == "firecrawl_keys":
+        pool = resolve_firecrawl_key_pool(
+            saved_rows_override=saved_rows,
+            revision_override=revision,
+        )
+        locked_key = (
+            locked_env_key_for_group("firecrawl_keys", at_start)
+            if pool.source == "env"
+            else None
+        )
+        ts = None
+        if pool.source == "saved":
+            pool_ts = [
+                updated_at_map[k]
+                for k in pool.slot_keys
+                if isinstance(updated_at_map.get(k), datetime)
+            ]
+            if pool_ts:
+                ts = max(pool_ts)
+        entry: dict[str, Any] = {
+            "name": spec.name,
+            "section": spec.section,
+            "label_zh": spec.label_zh,
+            "label_en": spec.label_en,
+            "secret": spec.secret,
+            "credential_group": spec.credential_group,
+            "pair_with": spec.pair_with,
+            "input_kind": spec.input_kind,
+            "requires_restart": spec.requires_restart,
+            "test_kind": spec.test_kind,
+            "batch": spec.batch,
+            "configured": pool.slot_count > 0,
+            "source": pool.source,
+            "readonly": pool.readonly,
+            "updated_at": ts.isoformat() if isinstance(ts, datetime) else None,
+            "slot_count": pool.slot_count,
+            "slots": [
+                {"slot": idx, "key": slot_key, "configured": True}
+                for idx, slot_key in enumerate(pool.slot_keys, start=1)
+            ],
+            "max_web_slots": MAX_FIRECRAWL_WEB_POOL_SIZE,
+            "env_exceeds_web_limit": pool.env_exceeds_web_limit,
+            "pool_warning": pool.warning,
+        }
+        if locked_key is not None:
+            entry["locked_by_env_key"] = locked_key
+        return entry
+
     source: CredentialSource
+    locked_key = None
     if spec.credential_group:
+        locked_key = locked_env_key_for_group(spec.credential_group, at_start)
         members = group_keys(spec.credential_group)
-        if any(setup_env.set_outside_app(k) for k in members):
+        if locked_key is not None:
             source = "env"
         elif any(k in saved_rows for k in members):
             source = "saved"
@@ -218,6 +298,7 @@ def _resolve_field_view(
     else:
         if setup_env.set_outside_app(spec.name):
             source = "env"
+            locked_key = spec.name
         elif spec.name in saved_rows:
             source = "saved"
         else:
@@ -227,8 +308,12 @@ def _resolve_field_view(
 
     effective_val: str | None = None
     if source == "env":
-        raw = at_start.get(spec.name)
-        effective_val = raw if raw else None
+        if spec.name == SEC_USER_AGENT_KEY:
+            _ready, sec_vals = _evaluate_sec_identity_from_env(at_start)
+            effective_val = sec_vals.get(SEC_USER_AGENT_KEY)
+        else:
+            raw = at_start.get(spec.name)
+            effective_val = raw.strip() if isinstance(raw, str) and raw.strip() else None
     elif source == "saved":
         effective_val = saved_rows.get(spec.name)
     elif source == "vault_readonly":
@@ -244,7 +329,7 @@ def _resolve_field_view(
     ts = updated_at_map.get(spec.name) if source == "saved" else None
     updated_at = ts.isoformat() if isinstance(ts, datetime) else None
 
-    entry: dict[str, Any] = {
+    entry = {
         "name": spec.name,
         "section": spec.section,
         "label_zh": spec.label_zh,
@@ -261,6 +346,8 @@ def _resolve_field_view(
         "readonly": readonly,
         "updated_at": updated_at,
     }
+    if locked_key is not None:
+        entry["locked_by_env_key"] = locked_key
     if not spec.secret:
         # Vault error hides empty/unknown App ID; vault_readonly echoes DALTON_FEISHU_APP_ID.
         entry["value"] = None if source == "vault_error" else effective_val
@@ -280,6 +367,7 @@ async def get_deployment_settings_endpoint(
     fields = [
         _resolve_field_view(
             spec,
+            revision=revision,
             saved_rows=saved_rows,
             updated_at_map=updated_at_map,
             feishu_vault_pair=feishu_vault_pair,
@@ -291,21 +379,33 @@ async def get_deployment_settings_endpoint(
     public_url = get_dalton_public_app_url()
     google_eligible, google_reason = google_redirect_uri_eligible(public_url)
 
+    content: dict[str, Any] = {
+        "profile": profile.value,
+        "revision": revision,
+        "encryption_configured": encryption_configured(),
+        "fields": fields,
+        "redirect_uris": {
+            "google": build_integration_redirect_uri("google"),
+            "feishu": build_integration_redirect_uri("feishu"),
+        },
+        "feishu_events_url": build_feishu_integration_events_url(),
+        "google_redirect_uri_eligible": google_eligible,
+        "google_redirect_uri_reason": google_reason,
+    }
+
+    if dc_catalog.DEFAULT_MAX_BATCH >= 2:
+        at_start = setup_env._snapshot()
+        current_env = _build_merged_env_for_validation(saved_rows, at_start)
+        content["required_cloud_providers"] = list(
+            compute_required_cloud_providers(current_env)
+        )
+        content["existing_cloud_computer_counts"] = (
+            await read_existing_cloud_computer_counts()
+        )
+
     return JSONResponse(
         status_code=200,
-        content={
-            "profile": profile.value,
-            "revision": revision,
-            "encryption_configured": encryption_configured(),
-            "fields": fields,
-            "redirect_uris": {
-                "google": build_integration_redirect_uri("google"),
-                "feishu": build_integration_redirect_uri("feishu"),
-            },
-            "feishu_events_url": build_feishu_integration_events_url(),
-            "google_redirect_uri_eligible": google_eligible,
-            "google_redirect_uri_reason": google_reason,
-        },
+        content=content,
         headers=_NO_STORE_HEADERS,
     )
 
@@ -323,6 +423,9 @@ async def put_deployment_settings_endpoint(
         actor_user_id=user_id,
         client_ip=extract_client_ip(request),
         profile=resolve_profile(),
+        key_pools=body.key_pools,
+        confirm_url_rebind=body.confirm_url_rebind,
+        confirm_cloud_key_rotation=body.confirm_cloud_key_rotation,
     )
     return JSONResponse(
         status_code=200,
@@ -347,6 +450,9 @@ async def test_deployment_settings_endpoint(
         body.target,
         body.values,
         profile=resolve_profile(),
+        expected_revision=body.expected_revision,
+        slot=body.slot,
+        confirm_url_rebind=body.confirm_url_rebind,
     )
     return JSONResponse(
         status_code=200,

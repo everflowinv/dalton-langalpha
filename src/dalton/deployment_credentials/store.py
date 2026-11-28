@@ -4,8 +4,10 @@ All writes to ``deployment_settings`` in Dalton go through ``write_settings()``,
 which runs on one database connection and one transaction under a transactional
 advisory lock, verifies ``expected_revision`` via ``FOR UPDATE``, validates
 allowlist / env locks / Batch 1 Feishu Vault read-only protection / group
-completeness, encrypts via ``pgcrypto``, bumps ``revision``, and appends to the
-append-only ``dalton_deployment_settings_audit`` table.
+completeness / Firecrawl key pool compaction / cloud sandbox provider keys &
+rotation confirmation / marketplace URL rebind / prerequisite capabilities,
+encrypts via ``pgcrypto``, bumps ``revision``, and appends to the append-only
+``dalton_deployment_settings_audit`` table.
 """
 
 from __future__ import annotations
@@ -13,25 +15,56 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from psycopg.errors import ExternalRoutineInvocationException
 
+from src.dalton.capabilities import CapabilityId, effective_capabilities
+from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials.catalog import (
+    APNS_BUNDLE_IDS_KEY,
+    APNS_KEY_ID_KEY,
+    APNS_PRIVATE_KEY_KEY,
+    APNS_TEAM_ID_KEY,
+    BRAND_NAME_KEY,
     CREDENTIAL_GROUP_SPECS,
+    DALTON_ASSIST_FALLBACK_MODEL_KEY,
+    DALTON_CAP_COLLEAGUE_SHARING_KEY,
+    DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
+    DALTON_DISABLED_PROVIDERS_KEY,
+    DALTON_INVITE_EMAIL_DOMAIN_KEY,
+    DALTON_TIMEZONE_KEY,
+    DAYTONA_API_KEY,
+    E2B_API_KEY,
     FEISHU_APP_ID_KEY,
     FEISHU_APP_SECRET_KEY,
+    FIRECRAWL_API_KEY,
+    MAX_FIRECRAWL_WEB_POOL_SIZE,
+    PLUGIN_MARKETPLACE_TOKEN_KEY,
+    PLUGIN_MARKETPLACE_URL_KEY,
+    SANDBOX_PROVIDER_KEY,
+    SEC_USER_AGENT_KEY,
     DaltonDeploymentFieldSpec,
+    allowed_db_setting_names,
+    firecrawl_slot_key,
     get_credential_group_spec,
     get_field_spec,
-    group_keys,
+    group_lock_keys,
+    is_firecrawl_pool_key,
+    parse_firecrawl_slot,
     writable_field_names,
 )
 from src.dalton.deployment_credentials.snapshot import (
     _validate_credential_value,
+    locked_env_key_for_group,
     query_feishu_vault_pair_strict,
 )
 from src.dalton.profile import DeploymentProfile, resolve_profile
@@ -42,8 +75,23 @@ from src.server.services.setup_settings import environment as setup_env
 logger = logging.getLogger(__name__)
 
 _MAX_VALUE_LENGTH = 4096
+_MAX_BRAND_NAME_LENGTH = 80
 _ADVISORY_LOCK_KEY = "dalton_deployment_settings"
 _FEISHU_APP_KEY_SET = frozenset({FEISHU_APP_ID_KEY, FEISHU_APP_SECRET_KEY})
+_CLOUD_SANDBOX_KEY_BY_PROVIDER: dict[str, str] = {
+    "daytona": DAYTONA_API_KEY,
+    "e2b": E2B_API_KEY,
+}
+_CLOUD_SANDBOX_PROVIDERS = frozenset(_CLOUD_SANDBOX_KEY_BY_PROVIDER.keys())
+_VALID_SANDBOX_PROVIDERS = frozenset({"docker", "daytona", "e2b"})
+
+_EMAIL_TOKEN_RE = re.compile(r"[^\s@<>()]+@[^\s@<>()]+\.[^\s@<>()]+")
+_DOMAIN_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+_PROVIDER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_APNS_ID_RE = re.compile(r"^[A-Za-z0-9]{10}$")
+_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
 
 
 class DeploymentSettingValidationError(ValueError):
@@ -55,7 +103,7 @@ class DeploymentSettingValidationError(ValueError):
 
 
 class DeploymentSettingConflictError(RuntimeError):
-    """Structured 409 conflict error (``revision_conflict`` / ``env_locked`` / ``feishu_bot_readonly_in_batch1``)."""
+    """Structured 409 conflict error (``revision_conflict`` / ``env_locked`` / ``feishu_bot_readonly_in_batch1`` / ``cloud_computers_reconnect_at_risk``)."""
 
     def __init__(
         self,
@@ -63,11 +111,13 @@ class DeploymentSettingConflictError(RuntimeError):
         *,
         setting_name: str | None = None,
         current_revision: int | None = None,
+        affected_computers: int | None = None,
     ) -> None:
         super().__init__(code)
         self.code = code
         self.setting_name = setting_name
         self.current_revision = current_revision
+        self.affected_computers = affected_computers
 
 
 class DeploymentSettingEncryptionUnavailableError(RuntimeError):
@@ -100,6 +150,67 @@ def _secret_fingerprint(enc_key: str, plaintext: str) -> str:
         plaintext.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()[:12]
+
+
+def validate_marketplace_url(raw_url: str) -> tuple[str | None, str | None]:
+    """Validate that a marketplace URL is pure HTTPS without userinfo, query, or fragment (§2.3).
+
+    Returns ``(normalized_url, error_reason)``.
+    """
+    stripped = raw_url.strip()
+    if not stripped:
+        return None, None
+    if len(stripped) > _MAX_VALUE_LENGTH:
+        return None, "value_too_long"
+    if any(ch.isspace() or ch == "\x00" for ch in stripped) or not stripped.isprintable():
+        return None, "non_printable"
+    try:
+        parts = urlsplit(stripped)
+    except ValueError:
+        return None, "invalid_marketplace_url"
+    if parts.username is not None or parts.password is not None:
+        return None, "url_contains_userinfo"
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        return None, "invalid_marketplace_url"
+    if parts.query or parts.fragment or "?" in stripped or "#" in stripped:
+        return None, "invalid_marketplace_url"
+    return stripped, None
+
+
+def _validate_apns_private_key_pem(pem_text: str) -> bool:
+    """Validate in-memory that ``pem_text`` is a valid ECDSA P-256 private key PEM."""
+    try:
+        key = serialization.load_pem_private_key(pem_text.encode("utf-8"), password=None)
+    except Exception:
+        return False
+    return isinstance(key, ec.EllipticCurvePrivateKey) and isinstance(key.curve, ec.SECP256R1)
+
+
+def _validate_assist_fallback_models(raw: str) -> tuple[str | None, str | None]:
+    """Validate comma-separated assist fallback models against non-contributor catalog entries."""
+    from src.dalton.llm.role_policy import is_forbidden_for_roles
+    from src.llms.llm import LLM
+
+    items = [m.strip() for m in raw.split(",") if m.strip()]
+    if not items:
+        return None, None
+
+    try:
+        catalog_models = LLM.get_model_config().llm_config
+    except Exception:
+        catalog_models = {}
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if is_forbidden_for_roles(item):
+            return None, "forbidden_model_variant"
+        if catalog_models and item not in catalog_models:
+            return None, "unknown_model"
+        if item not in seen:
+            seen.add(item)
+            deduped.append(item)
+    return ",".join(deduped), None
 
 
 def _drop_incomplete_failed_groups(
@@ -165,8 +276,14 @@ async def _decrypt_rows_in_transaction(
 async def read_settings_snapshot_detailed(
     *,
     conn: Any = None,
+    filter_active_batch: bool = True,
 ) -> tuple[int, dict[str, str], dict[str, datetime]]:
-    """Read ``(revision, decrypted_values, updated_at_by_name)`` in one REPEATABLE READ snapshot."""
+    """Read ``(revision, decrypted_values, updated_at_by_name)`` in one REPEATABLE READ snapshot.
+
+    When ``filter_active_batch`` is True (default), restricts returned rows to
+    ``allowed_db_setting_names()`` (``batch <= DEFAULT_MAX_BATCH``) so higher-batch
+    DB rows remain silent when ``DEFAULT_MAX_BATCH`` is held at an earlier batch.
+    """
 
     async def _run(db_conn: Any) -> tuple[int, dict[str, str], dict[str, datetime]]:
         async with db_conn.transaction():
@@ -184,17 +301,19 @@ async def read_settings_snapshot_detailed(
                     "SELECT name, updated_at FROM deployment_settings ORDER BY name"
                 )
                 name_rows = await cur.fetchall()
+                allowed = allowed_db_setting_names() if filter_active_batch else None
                 names: list[str] = []
                 updated_at_map: dict[str, datetime] = {}
                 for r in name_rows or ():
                     key = str(_col(r, 0, "name"))
+                    if allowed is not None and key not in allowed:
+                        continue
                     ts = _col(r, 1, "updated_at")
                     names.append(key)
                     if isinstance(ts, datetime):
                         updated_at_map[key] = ts
 
                 values, _failed = await _decrypt_rows_in_transaction(db_conn, cur, names)
-                # Only keep timestamps for rows that remain valid in the snapshot.
                 valid_timestamps = {k: v for k, v in updated_at_map.items() if k in values}
                 return revision, values, valid_timestamps
 
@@ -210,12 +329,125 @@ async def read_settings_snapshot(*, conn: Any = None) -> tuple[int, dict[str, st
     return revision, values
 
 
+async def query_existing_cloud_computer_counts(cur: Any) -> dict[str, int]:
+    """Count non-deleted Daytona and E2B computers with a bound ``provider_ref``."""
+    counts = {"daytona": 0, "e2b": 0}
+    await cur.execute(
+        """
+        SELECT kind, COUNT(*) AS cnt
+        FROM computers
+        WHERE kind IN ('daytona', 'e2b')
+          AND status <> 'deleted'
+          AND provider_ref IS NOT NULL
+        GROUP BY kind
+        """
+    )
+    rows = await cur.fetchall()
+    for row in rows or ():
+        kind = str(_col(row, 0, "kind") or "").strip().lower()
+        cnt = _col(row, 1, "cnt")
+        if kind in counts and isinstance(cnt, int):
+            counts[kind] = cnt
+    return counts
+
+
+async def read_existing_cloud_computer_counts(*, conn: Any = None) -> dict[str, int]:
+    """Read existing cloud computer counts outside a write transaction (for ``GET`` metadata)."""
+    async def _run(db_conn: Any) -> dict[str, int]:
+        async with db_conn.cursor() as cur:
+            return await query_existing_cloud_computer_counts(cur)
+
+    if conn is not None:
+        return await _run(conn)
+    async with get_db_connection() as owned:
+        return await _run(owned)
+
+
+def compute_required_cloud_providers(
+    merged_env: Mapping[str, str],
+    *,
+    config_data: dict[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Return cloud providers (``daytona``, ``e2b``) that are creatable under ``merged_env`` + YAML.
+
+    Covers both the effective default ``provider`` and every cloud provider explicitly
+    listed in YAML ``sandbox.offered_providers`` (zero existing instances included, §2.3).
+    """
+    from ptc_agent.config.core import KIND_NOT_OFFERED, kind_refusals
+    from ptc_agent.config.file_utils import load_agent_config
+    from ptc_agent.config.utils import resolve_sandbox_provider
+
+    cfg = load_agent_config() if config_data is None else config_data
+    provider = resolve_sandbox_provider(cfg, autodetect=False, environ=merged_env)
+    sandbox_section = cfg.get("sandbox") if isinstance(cfg, Mapping) else None
+    offered = (
+        tuple(sandbox_section.get("offered_providers") or ())
+        if isinstance(sandbox_section, Mapping)
+        else ()
+    )
+    refused = kind_refusals(merged_env)
+    creatable = tuple(
+        kind
+        for kind in dict.fromkeys((provider, *offered))
+        if refused.get(kind) != KIND_NOT_OFFERED
+    )
+    return tuple(kind for kind in creatable if kind in _CLOUD_SANDBOX_PROVIDERS)
+
+
+def _cloud_provider_has_key(
+    kind: str,
+    merged_env: Mapping[str, str],
+    config_data: dict[str, Any],
+) -> bool:
+    """Return True iff ``kind`` has a non-empty API key in ``merged_env`` or YAML."""
+    env_key = _CLOUD_SANDBOX_KEY_BY_PROVIDER[kind]
+    if str(merged_env.get(env_key) or "").strip():
+        return True
+    sandbox_section = config_data.get("sandbox") if isinstance(config_data, Mapping) else None
+    if isinstance(sandbox_section, Mapping):
+        kind_cfg = sandbox_section.get(kind)
+        if isinstance(kind_cfg, Mapping) and str(kind_cfg.get("api_key") or "").strip():
+            return True
+    elif kind == "daytona" and isinstance(config_data.get("daytona"), Mapping):
+        if str(config_data["daytona"].get("api_key") or "").strip():
+            return True
+    return False
+
+
+def _build_merged_env_for_validation(
+    merged_rows: Mapping[str, str],
+    at_start: Mapping[str, str],
+) -> dict[str, str]:
+    """Construct the merged environment snapshot for transactional validation without mutating ``os.environ``."""
+    eff = setup_env.effective_values(merged_rows)
+    # Preserve an explicitly chosen SANDBOX_PROVIDER in merged_rows even if its key is
+    # missing so our validator rejects switching to an unkeyed cloud provider with 422.
+    if not setup_env.set_outside_app(SANDBOX_PROVIDER_KEY):
+        if SANDBOX_PROVIDER_KEY in merged_rows:
+            eff[SANDBOX_PROVIDER_KEY] = merged_rows[SANDBOX_PROVIDER_KEY]
+        else:
+            eff[SANDBOX_PROVIDER_KEY] = at_start.get(SANDBOX_PROVIDER_KEY) or None
+    for key in (
+        DAYTONA_API_KEY,
+        E2B_API_KEY,
+        DALTON_CAP_COLLEAGUE_SHARING_KEY,
+        DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
+    ):
+        if setup_env.set_outside_app(key):
+            eff[key] = at_start.get(key)
+        elif key in merged_rows:
+            eff[key] = merged_rows[key]
+        else:
+            eff[key] = None
+    return setup_env.environ_with(eff)
+
+
 def _normalize_single_value(
     name: str,
     raw: Any,
     spec: DaltonDeploymentFieldSpec,
 ) -> tuple[str | None, str | None]:
-    """Normalize one submitted value according to ``spec.input_kind``.
+    """Normalize one submitted value according to ``spec.input_kind`` and field-specific rules.
 
     Returns ``(normalized_or_none, error_reason_or_none)``. Never echoes raw input.
     """
@@ -245,12 +477,113 @@ def _normalize_single_value(
     if not isinstance(raw, str):
         return None, "non_printable"
 
+    if name == APNS_PRIVATE_KEY_KEY:
+        normalized_pem = raw.replace("\\n", "\n").strip()
+        if not normalized_pem:
+            return None, None
+        if len(normalized_pem) > _MAX_VALUE_LENGTH:
+            return None, "value_too_long"
+        if "\x00" in normalized_pem or any(
+            (not ch.isprintable() and ch not in ("\n", "\r", "\t"))
+            for ch in normalized_pem
+        ):
+            return None, "non_printable"
+        if not _validate_apns_private_key_pem(normalized_pem):
+            return None, "invalid_apns_private_key"
+        return normalized_pem, None
+
     stripped = raw.strip()
     if not stripped:
         return None, None
 
     if len(stripped) > _MAX_VALUE_LENGTH:
         return None, "value_too_long"
+
+    if name == PLUGIN_MARKETPLACE_URL_KEY:
+        return validate_marketplace_url(stripped)
+
+    if name == SEC_USER_AGENT_KEY:
+        if "\x00" in stripped or not stripped.isprintable():
+            return None, "non_printable"
+        email_match = _EMAIL_TOKEN_RE.search(stripped)
+        remainder = (
+            stripped[: email_match.start()] + " " + stripped[email_match.end() :]
+            if email_match
+            else ""
+        ).strip()
+        if email_match is None or not remainder:
+            return None, "invalid_sec_user_agent"
+        return stripped, None
+
+    if name == SANDBOX_PROVIDER_KEY:
+        lowered = stripped.lower()
+        if lowered not in _VALID_SANDBOX_PROVIDERS:
+            return None, "invalid_sandbox_provider"
+        return lowered, None
+
+    if name == BRAND_NAME_KEY:
+        if "\x00" in stripped or not stripped.isprintable():
+            return None, "non_printable"
+        if len(stripped) > _MAX_BRAND_NAME_LENGTH:
+            return None, "value_too_long"
+        return stripped, None
+
+    if name == DALTON_TIMEZONE_KEY:
+        if "\x00" in stripped or not stripped.isprintable():
+            return None, "non_printable"
+        try:
+            ZoneInfo(stripped)
+        except (ZoneInfoNotFoundError, ValueError, KeyError):
+            return None, "invalid_timezone"
+        return stripped, None
+
+    if name == DALTON_INVITE_EMAIL_DOMAIN_KEY:
+        lowered = stripped.lower()
+        if len(lowered) > 253 or not _DOMAIN_RE.fullmatch(lowered):
+            return None, "invalid_domain"
+        return lowered, None
+
+    if name == DALTON_DISABLED_PROVIDERS_KEY:
+        if "\x00" in stripped or not stripped.isprintable():
+            return None, "non_printable"
+        tokens = [p.strip() for p in stripped.split(",") if p.strip()]
+        if not tokens:
+            return None, None
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for tok in tokens:
+            if not _PROVIDER_ID_RE.fullmatch(tok):
+                return None, "invalid_provider_id"
+            if tok not in seen:
+                seen.add(tok)
+                deduped.append(tok)
+        return ",".join(deduped), None
+
+    if name == DALTON_ASSIST_FALLBACK_MODEL_KEY:
+        if "\x00" in stripped or not stripped.isprintable():
+            return None, "non_printable"
+        return _validate_assist_fallback_models(stripped)
+
+    if name in (APNS_KEY_ID_KEY, APNS_TEAM_ID_KEY):
+        if not _APNS_ID_RE.fullmatch(stripped):
+            return None, "invalid_apns_id"
+        return stripped, None
+
+    if name == APNS_BUNDLE_IDS_KEY:
+        if "\x00" in stripped or not stripped.isprintable():
+            return None, "non_printable"
+        bundles = [b.strip() for b in stripped.split(",") if b.strip()]
+        if not bundles:
+            return None, None
+        deduped_bundles: list[str] = []
+        seen_bundles: set[str] = set()
+        for b in bundles:
+            if not _BUNDLE_ID_RE.fullmatch(b):
+                return None, "invalid_bundle_id"
+            if b not in seen_bundles:
+                seen_bundles.add(b)
+                deduped_bundles.append(b)
+        return ",".join(deduped_bundles), None
 
     if spec.credential_group:
         cleaned, is_invalid = _validate_credential_value(stripped)
@@ -281,6 +614,14 @@ def _validate_and_normalize_changes(
     normalized: dict[str, str | None] = {}
 
     for name, raw in changes.items():
+        if dc_catalog.DEFAULT_MAX_BATCH >= 2 and is_firecrawl_pool_key(name):
+            errors.append(
+                {
+                    "setting_name": FIRECRAWL_API_KEY,
+                    "reason": "use_key_pools_field",
+                }
+            )
+            continue
         if name not in allowed:
             errors.append({"setting_name": "_unknown", "reason": "unknown_setting"})
             continue
@@ -299,6 +640,112 @@ def _validate_and_normalize_changes(
     return normalized
 
 
+def _validate_key_pools_shape(
+    key_pools: Mapping[str, Any] | None,
+) -> list[dict[str, Any]] | None:
+    """Validate ``PUT.key_pools`` structure before entering the DB transaction.
+
+    Returns ``None`` when ``firecrawl_keys`` is not present, or a validated list of
+    slot descriptors ``({"keep_slot": int} | {"value": str})``.
+    """
+    if key_pools is None:
+        return None
+    if not isinstance(key_pools, Mapping):
+        raise DeploymentSettingValidationError(
+            [{"setting_name": "_body", "reason": "non_printable"}]
+        )
+    if not key_pools:
+        return None
+
+    errors: list[dict[str, str]] = []
+    for pool_name in key_pools:
+        if pool_name != "firecrawl_keys" or dc_catalog.DEFAULT_MAX_BATCH < 2:
+            errors.append({"setting_name": "_unknown", "reason": "unknown_setting"})
+    if errors:
+        raise DeploymentSettingValidationError(errors)
+
+    raw_pool = key_pools["firecrawl_keys"]
+    if raw_pool is None:
+        return []
+    if not isinstance(raw_pool, list):
+        raise DeploymentSettingValidationError(
+            [{"setting_name": FIRECRAWL_API_KEY, "reason": "non_printable"}]
+        )
+    if len(raw_pool) > MAX_FIRECRAWL_WEB_POOL_SIZE:
+        raise DeploymentSettingValidationError(
+            [{"setting_name": FIRECRAWL_API_KEY, "reason": "pool_size_exceeded"}]
+        )
+
+    parsed: list[dict[str, Any]] = []
+    for item in raw_pool:
+        if not isinstance(item, Mapping):
+            errors.append({"setting_name": FIRECRAWL_API_KEY, "reason": "non_printable"})
+            continue
+        has_keep = "keep_slot" in item and item.get("keep_slot") is not None
+        has_val = "value" in item and item.get("value") is not None
+        extra_keys = set(item.keys()) - {"keep_slot", "value"}
+        if extra_keys or (has_keep and has_val) or (not has_keep and not has_val):
+            errors.append({"setting_name": FIRECRAWL_API_KEY, "reason": "invalid_slot_reference"})
+            continue
+        if has_keep:
+            slot = item["keep_slot"]
+            if not isinstance(slot, int) or isinstance(slot, bool) or slot < 1 or slot > MAX_FIRECRAWL_WEB_POOL_SIZE:
+                errors.append({"setting_name": FIRECRAWL_API_KEY, "reason": "invalid_slot_reference"})
+                continue
+            parsed.append({"keep_slot": slot})
+        else:
+            raw_val = item["value"]
+            if not isinstance(raw_val, str):
+                errors.append({"setting_name": FIRECRAWL_API_KEY, "reason": "non_printable"})
+                continue
+            stripped = raw_val.strip()
+            if not stripped:
+                errors.append({"setting_name": FIRECRAWL_API_KEY, "reason": "non_printable"})
+                continue
+            if len(stripped) > _MAX_VALUE_LENGTH:
+                errors.append({"setting_name": FIRECRAWL_API_KEY, "reason": "value_too_long"})
+                continue
+            cleaned, is_invalid = _validate_credential_value(stripped)
+            if is_invalid or cleaned is None:
+                errors.append({"setting_name": FIRECRAWL_API_KEY, "reason": "non_printable"})
+                continue
+            parsed.append({"value": cleaned})
+
+    if errors:
+        raise DeploymentSettingValidationError(errors)
+    return parsed
+
+
+def _resolve_firecrawl_pool_in_tx(
+    pool_ops: list[dict[str, Any]],
+    existing_values: Mapping[str, str],
+) -> list[str]:
+    """Resolve ``keep_slot`` references against current saved contiguous slots and compact."""
+    existing_slots: list[str] = []
+    for idx in range(1, MAX_FIRECRAWL_WEB_POOL_SIZE + 1):
+        val = (existing_values.get(firecrawl_slot_key(idx)) or "").strip()
+        if not val:
+            break
+        existing_slots.append(val)
+
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for op in pool_ops:
+        if "keep_slot" in op:
+            slot = op["keep_slot"]
+            if slot < 1 or slot > len(existing_slots):
+                raise DeploymentSettingValidationError(
+                    [{"setting_name": FIRECRAWL_API_KEY, "reason": "invalid_slot_reference"}]
+                )
+            val = existing_slots[slot - 1]
+        else:
+            val = op["value"]
+        if val not in seen:
+            seen.add(val)
+            resolved.append(val)
+    return resolved
+
+
 async def write_settings(
     changes: Mapping[str, Any],
     *,
@@ -306,19 +753,25 @@ async def write_settings(
     actor_user_id: str,
     client_ip: str | None = None,
     profile: DeploymentProfile | None = None,
+    key_pools: Mapping[str, Any] | None = None,
+    confirm_url_rebind: bool = False,
+    confirm_cloud_key_rotation: bool = False,
 ) -> WriteResult:
     """Validate and commit deployment settings atomically on one DB connection and transaction.
 
     Follows §2.3 steps 1–6:
     1. Transactional advisory lock ``pg_advisory_xact_lock(hashtext('dalton_deployment_settings'))``
     2. ``FOR UPDATE`` lock on ``dalton_deployment_settings_meta`` + ``expected_revision`` check
-    3. ``env_locked`` / ``feishu_bot_readonly_in_batch1`` / ``incomplete_credential_group`` checks
+    3. ``env_locked`` / ``feishu_bot_readonly_in_batch1`` / ``incomplete_credential_group`` /
+       Firecrawl pool compaction / marketplace URL rebind / cloud sandbox key & rotation /
+       prerequisite capability checks
     4. Per-row encrypted upsert or ``DELETE``
     5. On substantive changes: ``revision + 1`` and same-transaction append to audit log
     6. Post-commit ``try/except/finally`` local ``apply.refresh()`` and ``follow.publish_changed()``
     """
     active_profile = resolve_profile() if profile is None else profile
     normalized = _validate_and_normalize_changes(changes, profile=active_profile)
+    firecrawl_pool_ops = _validate_key_pools_shape(key_pools)
 
     if not encryption_configured():
         raise DeploymentSettingEncryptionUnavailableError(
@@ -326,16 +779,21 @@ async def write_settings(
         )
     enc_key = get_encryption_key()
 
-    # Check env locks early as well as inside the transaction after reading DB state.
     def _assert_not_env_locked() -> None:
+        at_start = setup_env._snapshot()
         for name in normalized:
             spec = get_field_spec(name, profile=active_profile)
             if setup_env.set_outside_app(name):
                 raise DeploymentSettingConflictError("env_locked", setting_name=name)
             if spec is not None and spec.credential_group:
-                for member in group_keys(spec.credential_group):
+                for member in group_lock_keys(spec.credential_group):
                     if setup_env.set_outside_app(member):
                         raise DeploymentSettingConflictError("env_locked", setting_name=name)
+        if firecrawl_pool_ops is not None:
+            if locked_env_key_for_group("firecrawl_keys", at_start) is not None:
+                raise DeploymentSettingConflictError(
+                    "env_locked", setting_name=FIRECRAWL_API_KEY
+                )
 
     changed_names: list[str] = []
     new_revision = 0
@@ -429,17 +887,157 @@ async def write_settings(
                 if group_errors:
                     raise DeploymentSettingValidationError(group_errors)
 
+                # Plugin marketplace cross-key rules (§2.3):
+                # 1. Token without URL is forbidden.
+                # 2. Changing URL when a token is already saved requires re-entering (or clearing)
+                #    the token AND passing confirm_url_rebind=True.
+                if "plugin_marketplace" in touched_groups:
+                    old_url = existing_values.get(PLUGIN_MARKETPLACE_URL_KEY)
+                    old_token = existing_values.get(PLUGIN_MARKETPLACE_TOKEN_KEY)
+                    eff_url = (
+                        normalized[PLUGIN_MARKETPLACE_URL_KEY]
+                        if PLUGIN_MARKETPLACE_URL_KEY in normalized
+                        else old_url
+                    )
+                    eff_token = (
+                        normalized[PLUGIN_MARKETPLACE_TOKEN_KEY]
+                        if PLUGIN_MARKETPLACE_TOKEN_KEY in normalized
+                        else old_token
+                    )
+                    if eff_token and not eff_url:
+                        raise DeploymentSettingValidationError(
+                            [
+                                {
+                                    "setting_name": PLUGIN_MARKETPLACE_URL_KEY,
+                                    "reason": "incomplete_credential_group",
+                                }
+                            ]
+                        )
+                    url_changed = (
+                        PLUGIN_MARKETPLACE_URL_KEY in normalized
+                        and normalized[PLUGIN_MARKETPLACE_URL_KEY] is not None
+                        and normalized[PLUGIN_MARKETPLACE_URL_KEY] != old_url
+                    )
+                    if url_changed and old_token:
+                        if PLUGIN_MARKETPLACE_TOKEN_KEY not in normalized or not confirm_url_rebind:
+                            raise DeploymentSettingValidationError(
+                                [
+                                    {
+                                        "setting_name": PLUGIN_MARKETPLACE_TOKEN_KEY,
+                                        "reason": "token_reentry_required_on_url_change",
+                                    }
+                                ]
+                            )
+
+                # Build merged DB rows for cross-setting validations.
+                merged_rows = dict(existing_values)
+                for key, val in normalized.items():
+                    if val is None:
+                        merged_rows.pop(key, None)
+                    else:
+                        merged_rows[key] = val
+
+                # Cloud sandbox provider key completeness & existing-instance rotation confirmation (§2.3).
+                sandbox_keys_touched = {
+                    SANDBOX_PROVIDER_KEY,
+                    DAYTONA_API_KEY,
+                    E2B_API_KEY,
+                } & set(normalized.keys())
+                if sandbox_keys_touched:
+                    from ptc_agent.config.file_utils import load_agent_config
+
+                    at_start = setup_env._snapshot()
+                    merged_env = _build_merged_env_for_validation(merged_rows, at_start)
+                    agent_cfg = load_agent_config()
+                    required_cloud = compute_required_cloud_providers(
+                        merged_env, config_data=agent_cfg
+                    )
+                    missing_cloud_errors: list[dict[str, str]] = []
+                    for kind in required_cloud:
+                        if not _cloud_provider_has_key(kind, merged_env, agent_cfg):
+                            missing_cloud_errors.append(
+                                {
+                                    "setting_name": _CLOUD_SANDBOX_KEY_BY_PROVIDER[kind],
+                                    "reason": "active_sandbox_provider_key_required",
+                                    "provider": kind,
+                                }
+                            )
+                    if missing_cloud_errors:
+                        raise DeploymentSettingValidationError(missing_cloud_errors)
+
+                    cloud_key_mutated: list[tuple[str, str]] = []
+                    for kind, key_name in _CLOUD_SANDBOX_KEY_BY_PROVIDER.items():
+                        if key_name not in normalized:
+                            continue
+                        old_val = existing_values.get(key_name)
+                        new_val = normalized[key_name]
+                        if old_val and new_val != old_val:
+                            cloud_key_mutated.append((kind, key_name))
+                    if cloud_key_mutated and not confirm_cloud_key_rotation:
+                        counts = await query_existing_cloud_computer_counts(cur)
+                        for kind, key_name in cloud_key_mutated:
+                            if counts.get(kind, 0) > 0:
+                                raise DeploymentSettingConflictError(
+                                    "cloud_computers_reconnect_at_risk",
+                                    setting_name=key_name,
+                                    affected_computers=counts[kind],
+                                )
+
+                # Colleague dispatch prerequisite capability validation (§2.3).
+                colleague_keys_touched = {
+                    DALTON_CAP_COLLEAGUE_SHARING_KEY,
+                    DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
+                } & set(normalized.keys())
+                if colleague_keys_touched:
+                    at_start = setup_env._snapshot()
+                    merged_env = _build_merged_env_for_validation(merged_rows, at_start)
+                    raw_dispatch = merged_env.get(DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY)
+                    if raw_dispatch is not None:
+                        dispatch_on = raw_dispatch.strip().lower() in ("1", "true", "yes")
+                    else:
+                        from src.dalton.settings import get_profile_dalton_config
+
+                        dispatch_on = get_profile_dalton_config(
+                            active_profile
+                        ).colleague_dispatch.enabled
+                    if dispatch_on:
+                        caps = effective_capabilities(
+                            profile=active_profile, environ=merged_env
+                        )
+                        if CapabilityId.COLLEAGUE_SHARING not in caps:
+                            raise DeploymentSettingValidationError(
+                                [
+                                    {
+                                        "setting_name": DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
+                                        "reason": "prerequisite_capability_disabled",
+                                    }
+                                ]
+                            )
+
+                # Resolve Firecrawl key pool mutations inside the locked transaction (§2.3).
+                pool_writes: list[tuple[str, str | None, bool]] = []
+                if firecrawl_pool_ops is not None:
+                    compacted = _resolve_firecrawl_pool_in_tx(
+                        firecrawl_pool_ops, existing_values
+                    )
+                    for idx, val in enumerate(compacted, start=1):
+                        pool_writes.append((firecrawl_slot_key(idx), val, True))
+                    # Delete any existing pool slots strictly past len(compacted) (including >16 legacy rows).
+                    keep_count = len(compacted)
+                    for existing_key in sorted(existing_names):
+                        slot = parse_firecrawl_slot(existing_key)
+                        if slot is not None and slot > keep_count:
+                            pool_writes.append((existing_key, None, True))
+
                 # Step 4: apply substantive upserts and deletes, collecting audit rows.
                 audit_entries: list[tuple[str, str, str, str | None]] = []
-                for name, new_val in normalized.items():
-                    spec = get_field_spec(name, profile=active_profile)
-                    assert spec is not None
+
+                async def _apply_row(name: str, new_val: str | None, is_secret: bool) -> None:
                     had_row = name in existing_names
                     old_val = existing_values.get(name)
-
                     if new_val is None:
                         if not had_row:
-                            continue
+                            return
                         await cur.execute(
                             "DELETE FROM deployment_settings WHERE name = %s",
                             (name,),
@@ -448,7 +1046,7 @@ async def write_settings(
                         audit_entries.append((name, "clear", "saved", None))
                     else:
                         if had_row and old_val == new_val:
-                            continue
+                            return
                         await cur.execute(
                             """
                             INSERT INTO deployment_settings (name, value, updated_at)
@@ -463,10 +1061,18 @@ async def write_settings(
                         prev_source = "saved" if had_row else "unset"
                         fingerprint = (
                             _secret_fingerprint(enc_key, new_val)
-                            if spec.secret
+                            if is_secret
                             else new_val[:200]
                         )
                         audit_entries.append((name, action, prev_source, fingerprint))
+
+                for name, new_val in normalized.items():
+                    spec = get_field_spec(name, profile=active_profile)
+                    assert spec is not None
+                    await _apply_row(name, new_val, spec.secret)
+
+                for name, new_val, is_secret in pool_writes:
+                    await _apply_row(name, new_val, is_secret)
 
                 # Step 5: bump revision and append audit rows in the same transaction.
                 if audit_entries:

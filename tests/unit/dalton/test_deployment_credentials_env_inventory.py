@@ -16,7 +16,7 @@ import ast
 import re
 from pathlib import Path
 
-from src.dalton.deployment_credentials.catalog import BATCH1_FIELD_SPECS
+from src.dalton.deployment_credentials.catalog import BATCH1_FIELD_SPECS, BATCH2_FIELD_SPECS
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DESIGN_DOC = REPO_ROOT / "docs" / "dalton" / "features" / "deployment-credentials.md"
@@ -109,100 +109,13 @@ _POSIX_AND_TOOL_VARS: frozenset[str] = frozenset(
     }
 )
 
-# Runtime/sibling-branch keys present in src/ since the r7 §1 audit (tracked for Batch 2 §7 item 2).
-_PENDING_SRC_REVIEW_KEYS: frozenset[str] = frozenset(
-    {
-        # Standard python-dotenv disable switch checked in src/dalton/config_env.py
-        "PYTHON_DOTENV_DISABLED",
-        # Optional external connector bundle directory read in src/dalton/plugin_loader.py
-        "DALTON_EXTRA_PLUGINS_DIR",
-        # Sibling-branch runtime/ops keys merged in D6 (storage, share media, data jobs, personal calendar, maintenance, monitors, modeling, redis diag)
-        "DALTON_ASR_STORAGE_PUBLIC_URL_BASE",
-        "DALTON_CHAT_UPLOAD_STORAGE_PUBLIC_URL_BASE",
-        "DALTON_DATA_TASKS_CONFIG",
-        "DALTON_DATA_TASK_CONTAINER_HOME",
-        "DALTON_DATA_TASK_CONTAINER_WORKSPACE",
-        "DALTON_GCAL_BACKEND",
-        "DALTON_INTEGRATION_LOCK_HTTP_GUARD",
-        "DALTON_MAINTENANCE_ADMISSION_FILE",
-        "DALTON_MEDIA_SIGNING_SECRET",
-        "DALTON_MODEL_DEFAULT_TEMPLATE_PATH",
-        "DALTON_MONITOR_MULTI_BINDING_PUBLISH_MODE",
-        "DALTON_REDIS_DIAG_DIR",
-        "DALTON_STORAGE_OBJECT_ACL",
-        "DALTON_TRACKER_CALENDAR_AUTOMATION_ID",
-        "DALTON_TRACKER_CALENDAR_OWNER_ID",
-        "DALTON_TRUSTED_APP_ORIGINS",
-        "DALTON_UPLOADS_EXPIRE_DAYS",
-        "OSS_PUBLIC_URL_BASE",
-        "STORAGE_PROVIDER",
-    }
-)
 
-# Ops/upgrade shell-script tuning overrides deferred to §7 item 2 ("脚本变量归档统计").
-_OPS_SCRIPT_TUNING_PREFIXES: tuple[str, ...] = (
-    "DALTON_ALEMBIC_",
-    "DALTON_ARCHIVED_",
-    "DALTON_BACKEND_",
-    "DALTON_BACKUP_",
-    "DALTON_BRIDGE_",
-    "DALTON_CHANNEL_",
-    "DALTON_CHAT_UPLOAD_",
-    "DALTON_COLIMA_",
-    "DALTON_CONFIG_",
-    "DALTON_CONTAINER_",
-    "DALTON_DATA_",
-    "DALTON_DB_",
-    "DALTON_DEPLOY_",
-    "DALTON_DOCKER_",
-    "DALTON_DRAIN_",
-    "DALTON_DRIVE_",
-    "DALTON_EDGE_",
-    "DALTON_ENV_",
-    "DALTON_EXTERNAL_",
-    "DALTON_FK_",
-    "DALTON_GATEWAY_",
-    "DALTON_GIT_",
-    "DALTON_GUIDEPOINT_",
-    "DALTON_HEALTH_",
-    "DALTON_HOME",
-    "DALTON_HOMEBREW_",
-    "DALTON_LATEST_VERIFIED_",
-    "DALTON_LAUNCH",
-    "DALTON_LOGS_",
-    "DALTON_MIGRATE_",
-    "DALTON_MINIO_",
-    "DALTON_NODE_",
-    "DALTON_OFFSITE_",
-    "DALTON_OPS_",
-    "DALTON_PG_",
-    "DALTON_PORTWATCH_",
-    "DALTON_POSTGRES_",
-    "DALTON_POST_UPGRADE_",
-    "DALTON_PROD_",
-    "DALTON_PROJECT_",
-    "DALTON_PROXY_",
-    "DALTON_PRUNE_",
-    "DALTON_PUBLISH_LOCK_",
-    "DALTON_PYTHON_",
-    "DALTON_RCLONE_",
-    "DALTON_RECOVERY_",
-    "DALTON_REDIS_",
-    "DALTON_REPO_",
-    "DALTON_RH_",
-    "DALTON_ROLLBACK_",
-    "DALTON_SANDBOX_",
-    "DALTON_TIMING_",
-    "DALTON_TRANSCRIPTION_",
-    "DALTON_USAGE_",
-    "DALTON_USER_",
-    "DALTON_WAIT_",
-    "DALTON_WATCHDOG_",
-    "DALTON_WEEKLY_",
-    "DALTON_WORK_",
-    "DB_DRIVE_",
-    "RETAIN_",
-)
+def _extract_inline_env_keys(section_text: str) -> set[str]:
+    return {
+        tok
+        for tok in _INLINE_TOKEN_RE.findall(section_text)
+        if _ENV_NAME_RE.match(tok) and tok not in _POSIX_AND_TOOL_VARS
+    }
 
 
 def _parse_design_inventory() -> dict[str, set[str]]:
@@ -212,26 +125,50 @@ def _parse_design_inventory() -> dict[str, set[str]]:
     idx_c = doc.index("### 1.4 ")
     idx_d = doc.index("### 1.5 ")
     idx_16 = doc.index("### 1.6 ")
+    idx_17 = doc.index("### 1.7 ")
+    idx_172 = doc.index("#### 1.7.2 ")
+    idx_173 = doc.index("#### 1.7.3 ")
     idx_2 = doc.index("## 2. ")
     idx_7 = doc.index("## 7. ")
     idx_8 = doc.index("## 8. ")
 
     idx_b1 = doc.index("#### B1. ")
     idx_b2 = doc.index("#### B2. ")
+    idx_b5 = doc.index("#### B5. ")
+
+    sec_172 = doc[idx_172:idx_173]
+    idx_172_c3 = sec_172.index("2. **Everflow")
+    keys_172_a6 = _extract_inline_env_keys(sec_172[:idx_172_c3])
+    keys_172_c3 = _extract_inline_env_keys(sec_172[idx_172_c3:])
+    # §1.7.3 table: only parse the second column (变量名清单) so non-key tokens in column 3 (e.g. FRED/CSV) stay out.
+    keys_173: set[str] = set()
+    for line in doc[idx_173:idx_2].splitlines():
+        if not line.startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) >= 2 and cells[0].startswith("**"):
+            keys_173.update(_extract_inline_env_keys(cells[1]))
+
+    keys_17 = keys_172_a6 | keys_172_c3 | keys_173
 
     return {
         "A": set(_TABLE_KEY_RE.findall(doc[idx_a:idx_b])),
         "B": set(_TABLE_KEY_RE.findall(doc[idx_b:idx_c])),
         "B1": set(_TABLE_KEY_RE.findall(doc[idx_b1:idx_b2])),
+        "B2_B4": set(_TABLE_KEY_RE.findall(doc[idx_b2:idx_b5])),
         "C": set(_TABLE_KEY_RE.findall(doc[idx_c:idx_d])),
         "D": set(_TABLE_KEY_RE.findall(doc[idx_d:idx_16])),
-        "exempt_16": set(_INLINE_TOKEN_RE.findall(doc[idx_16:idx_2])),
+        "exempt_16": set(_INLINE_TOKEN_RE.findall(doc[idx_16:idx_17])),
+        "1_7_2_a6": keys_172_a6,
+        "1_7_2_c3": keys_172_c3,
+        "1_7_3": keys_173,
+        "1_7": keys_17,
         "pending_7": set(_INLINE_TOKEN_RE.findall(doc[idx_7:idx_8])),
     }
 
 
 def _is_in_inventory(key: str, inv: dict[str, set[str]]) -> bool:
-    all_tables = inv["A"] | inv["B"] | inv["C"] | inv["D"]
+    all_tables = inv["A"] | inv["B"] | inv["C"] | inv["D"] | inv["1_7"]
     if key in all_tables or key in inv["exempt_16"] or key in inv["pending_7"]:
         return True
     for token in inv["exempt_16"] | inv["pending_7"]:
@@ -342,7 +279,7 @@ def _scan_shell_env_keys() -> tuple[set[str], set[str]]:
     return standalone_env_keys, override_keys
 
 
-def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_fields() -> None:
+def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields() -> None:
     inv = _parse_design_inventory()
     categories = ("A", "B", "C", "D")
     for idx, left in enumerate(categories):
@@ -350,13 +287,32 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_fields() -> No
             overlap = inv[left] & inv[right]
             assert overlap == set(), f"Categories {left} and {right} overlap: {sorted(overlap)}"
 
-    total = sum(len(inv[c]) for c in categories)
-    assert total == 462, f"Expected 462 archived env keys across A/B/C/D, got {total}"
+    baseline_total = sum(len(inv[c]) for c in categories)
+    assert baseline_total == 462, f"Expected 462 baseline env keys across A/B/C/D, got {baseline_total}"
+
+    # §1.7 incremental ledger: 20 standalone A6 + 128 ops C3 + 22 src/plugin additions = 170
+    assert len(inv["1_7_2_a6"]) == 20, f"Expected 20 §1.7.2 A6 keys, got {len(inv['1_7_2_a6'])}"
+    assert len(inv["1_7_2_c3"]) == 128, f"Expected 128 §1.7.2 C3 keys, got {len(inv['1_7_2_c3'])}"
+    assert len(inv["1_7_3"]) == 22, f"Expected 22 §1.7.3 src/plugin keys, got {len(inv['1_7_3'])}"
+    assert inv["1_7_2_a6"] & inv["1_7_2_c3"] == set()
+    assert (inv["1_7_2_a6"] | inv["1_7_2_c3"]) & inv["1_7_3"] == set()
+    assert len(inv["1_7"]) == 170, f"Expected 170 §1.7 archived keys, got {len(inv['1_7'])}"
+
+    baseline_all = inv["A"] | inv["B"] | inv["C"] | inv["D"]
+    overlap_17 = baseline_all & inv["1_7"]
+    assert overlap_17 == set(), f"§1.7 overlaps §1.2-§1.5 baseline: {sorted(overlap_17)}"
+    assert len(baseline_all | inv["1_7"]) == 632
 
     b1_catalog_names = {spec.name for spec in BATCH1_FIELD_SPECS}
     assert len(b1_catalog_names) == 6
     assert b1_catalog_names == inv["B1"], (
         f"B1 catalog keys {sorted(b1_catalog_names)} differ from design §1.3 B1 {sorted(inv['B1'])}"
+    )
+
+    b2_catalog_names = {spec.name for spec in BATCH2_FIELD_SPECS}
+    assert len(b2_catalog_names) == 26
+    assert b2_catalog_names.issubset(inv["B2_B4"]), (
+        f"Batch 2 catalog keys missing from §1.3 B2-B4: {sorted(b2_catalog_names - inv['B2_B4'])}"
     )
 
 
@@ -378,20 +334,16 @@ def test_source_and_shell_env_reads_are_reconciled_with_design_inventory() -> No
     missing_web = sorted(k for k in web_keys if not _is_in_inventory(k, inv))
     assert missing_web == [], f"Unclassified web/src import.meta.env keys: {missing_web}"
 
-    # 2. Python src/ env reads
+    # 2. Python src/ env reads (100% reconciled across §1.2-§1.7 / §7)
     py_keys = _scan_python_src_env_keys()
     assert len(py_keys) >= 200
-    missing_py = sorted(
-        k
-        for k in py_keys
-        if not _is_in_inventory(k, inv) and k not in _PENDING_SRC_REVIEW_KEYS
-    )
+    missing_py = sorted(k for k in py_keys if not _is_in_inventory(k, inv))
     assert missing_py == [], (
-        "Unclassified Python src/ env keys (add to §1/§1.6/§7): "
+        "Unclassified Python src/ env keys (add to §1/§1.6/§1.7/§7): "
         + ", ".join(f"{k} ({py_keys[k][0]})" for k in missing_py)
     )
 
-    # 3. Standalone shell script .env manipulations (must be 100% in §1/§1.6/§7)
+    # 3. Standalone shell script .env manipulations (must be 100% in §1/§1.6/§1.7/§7)
     standalone_env_keys, override_keys = _scan_shell_env_keys()
     assert len(standalone_env_keys) >= 30
     missing_standalone = sorted(k for k in standalone_env_keys if not _is_in_inventory(k, inv))
@@ -399,13 +351,8 @@ def test_source_and_shell_env_reads_are_reconciled_with_design_inventory() -> No
         f"Unclassified scripts/standalone/*.sh .env keys: {missing_standalone}"
     )
 
-    # 4. Top-level shell overrides across scripts/standalone and scripts/dalton/ops
-    missing_overrides = sorted(
-        k
-        for k in override_keys
-        if not _is_in_inventory(k, inv)
-        and not k.startswith(_OPS_SCRIPT_TUNING_PREFIXES)
-    )
+    # 4. Top-level shell overrides across scripts/standalone and scripts/dalton/ops (100% in §1.2-§1.7)
+    missing_overrides = sorted(k for k in override_keys if not _is_in_inventory(k, inv))
     assert missing_overrides == [], (
-        f"Unclassified shell override env keys outside §1/§1.6/§7 ops family: {missing_overrides}"
+        f"Unclassified shell override env keys outside §1.2-§1.7/§7: {missing_overrides}"
     )

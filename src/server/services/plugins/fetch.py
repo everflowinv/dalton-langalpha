@@ -333,7 +333,32 @@ def forge_repository(url: str) -> tuple[str, str | None] | None:
     return source.repository, source.ref
 
 
-def _catalog_tree(url: str) -> tuple[str, str | None] | None:
+def _active_marketplace_snapshot(
+    marketplace: object | None = None,
+):
+    # DALTON-HOOK(deployment-credentials): resolve single-revision MarketplaceCredentialSnapshot
+    from src.dalton.deployment_credentials.snapshot import (
+        MarketplaceCredentialSnapshot,
+        get_marketplace_credentials,
+    )
+
+    if isinstance(marketplace, MarketplaceCredentialSnapshot):
+        return marketplace
+    snap = get_marketplace_credentials()
+    if snap.url or snap.token or snap.revision > 0:
+        return snap
+    return MarketplaceCredentialSnapshot(
+        revision=snap.revision,
+        url=PLUGIN_MARKETPLACE_URL.strip(),
+        token=PLUGIN_MARKETPLACE_TOKEN.strip(),
+    )
+
+
+def _catalog_tree(
+    url: str,
+    *,
+    marketplace: object | None = None,
+) -> tuple[str, str | None] | None:
     """(repository, ref) when ``url`` is in the marketplace's own github.com
     repository at the ref the catalog is read from, with a token to read it.
 
@@ -342,9 +367,11 @@ def _catalog_tree(url: str) -> tuple[str, str | None] | None:
     alone would read every other branch and commit of a private catalog on
     the deployment's token.
     """
-    if not PLUGIN_MARKETPLACE_TOKEN.strip():
+    # DALTON-HOOK(deployment-credentials): read marketplace URL and token from the same revision snapshot
+    mp_cfg = _active_marketplace_snapshot(marketplace)
+    if not mp_cfg.token:
         return None
-    home = forge_repository(PLUGIN_MARKETPLACE_URL)
+    home = forge_repository(mp_cfg.url)
     source = forge_repository(url)
     if home is None or source is None:
         return None
@@ -356,12 +383,16 @@ def _catalog_tree(url: str) -> tuple[str, str | None] | None:
     return source
 
 
-def in_catalog_tree(url: str) -> bool:
-    return _catalog_tree(url) is not None
+def in_catalog_tree(url: str, *, marketplace: object | None = None) -> bool:
+    return _catalog_tree(url, marketplace=marketplace) is not None
 
 
 def _first_hop(
-    url: str, archive: str, listed: bool
+    url: str,
+    archive: str,
+    listed: bool,
+    *,
+    marketplace: object | None = None,
 ) -> tuple[str, dict[str, str] | None]:
     """Where the first request goes, and the headers only it may carry.
 
@@ -374,7 +405,9 @@ def _first_hop(
     once. The tarball is the whole repository, so a folder the catalog does
     not list (a draft, a package held back) is never fetched with it.
     """
-    tree = _catalog_tree(url) if listed else None
+    # DALTON-HOOK(deployment-credentials): bind first-hop token to the same MarketplaceCredentialSnapshot
+    mp_cfg = _active_marketplace_snapshot(marketplace)
+    tree = _catalog_tree(url, marketplace=mp_cfg) if listed else None
     if tree is None:
         return archive, None
     repo, ref = tree
@@ -382,14 +415,17 @@ def _first_hop(
         f"https://api.github.com/repos{urlsplit(repo).path}/tarball/"
         f"{quote(ref or 'HEAD', safe='')}"
     ), {
-        "Authorization": f"Bearer {PLUGIN_MARKETPLACE_TOKEN.strip()}",
+        "Authorization": f"Bearer {mp_cfg.token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
 
 
 async def fetch_plugin_source(
-    url: str, *, listed: bool = False
+    url: str,
+    *,
+    listed: bool = False,
+    marketplace: object | None = None,
 ) -> tuple[bytes, str | None]:
     """Download a plugin package from a normalized source URL.
 
@@ -404,7 +440,8 @@ async def fetch_plugin_source(
     except ValueError as e:
         raise PluginFatal(str(e)) from e
 
-    current, hop_headers = _first_hop(url, normalized, listed)
+    # DALTON-HOOK(deployment-credentials): propagate same-revision marketplace snapshot into _first_hop
+    current, hop_headers = _first_hop(url, normalized, listed, marketplace=marketplace)
     try:
         async with asyncio.timeout(FETCH_DEADLINE_SECONDS):
             for _hop in range(_MAX_REDIRECTS + 1):

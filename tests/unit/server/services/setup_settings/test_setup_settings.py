@@ -69,6 +69,11 @@ class TestAllowlist:
 
 
 class TestEnvironmentPrecedence:
+    # DALTON-HOOK(deployment-credentials): pin upstream non-Dalton env precedence contract
+    @pytest.fixture(autouse=True)
+    def _upstream_non_dalton(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DALTON_ENABLED", "0")
+
     def test_a_value_set_outside_the_app_wins(self, monkeypatch):
         monkeypatch.setenv("TAVILY_API_KEY", "from-env")
         environment.export({"TAVILY_API_KEY": "saved"})
@@ -103,6 +108,11 @@ class TestEnvironmentPrecedence:
 
 
 class TestHotApply:
+    # DALTON-HOOK(deployment-credentials): pin upstream non-Dalton hot-apply contract
+    @pytest.fixture(autouse=True)
+    def _upstream_non_dalton(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DALTON_ENABLED", "0")
+
     def test_removal_takes_away_only_what_this_module_set(self, monkeypatch):
         monkeypatch.setenv("SERPER_API_KEY", "from-env")
         rows = {"TAVILY_API_KEY": "saved", "SERPER_API_KEY": "shadowed"}
@@ -192,6 +202,11 @@ class TestNeedsSetup:
 class TestStatusIsRead:
     """The status reads the table and writes nothing: not a row, not this
     worker's environment, not its config."""
+
+    # DALTON-HOOK(deployment-credentials): pin upstream non-Dalton status read contract
+    @pytest.fixture(autouse=True)
+    def _upstream_non_dalton(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DALTON_ENABLED", "0")
 
     @pytest.fixture(autouse=True)
     def no_daemon(self):
@@ -825,3 +840,128 @@ class TestDaltonDeploymentSettingsHooks:
         )
         await apply._rebuild_config(cfg, {}, set())
         assert captured == [False]
+
+    def test_default_max_batch_gates_batch2_projection_and_rollback_silence(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.dalton.deployment_credentials import catalog as dc_catalog
+
+        # Batch 1 default: Batch 2 keys (including FIRECRAWL_API_KEY_2..16) are NOT projected
+        # and persisted Batch 2 DB rows stay silent in effective_values().
+        assert dc_catalog.DEFAULT_MAX_BATCH == 1
+        key_specs.cache_clear()
+        names_b1 = {s.name for s in key_specs()}
+        assert "FIRECRAWL_API_KEY_2" not in names_b1
+        assert "BRAND_NAME" not in names_b1
+        assert "SANDBOX_PROVIDER" not in names_b1
+
+        monkeypatch.setattr(environment, "_at_start", {})
+        eff_b1 = environment.effective_values(
+            {"FMP_API_KEY": "fmp-saved-0001", "FIRECRAWL_API_KEY_2": "fc-saved-0002"}
+        )
+        assert eff_b1.get("FMP_API_KEY") is None
+        assert eff_b1.get("FIRECRAWL_API_KEY_2") is None
+
+        # Enable Batch 2: all Batch 2 fields + FIRECRAWL_API_KEY_2..16 project into key_specs(),
+        # SANDBOX_PROVIDER stays in PROVIDER_SETTING (never duplicated in key_specs()), and rows apply.
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
+        key_specs.cache_clear()
+        names_b2 = {s.name for s in key_specs()}
+        assert "FIRECRAWL_API_KEY_2" in names_b2
+        assert "FIRECRAWL_API_KEY_16" in names_b2
+        assert "BRAND_NAME" in names_b2
+        assert "SANDBOX_PROVIDER" not in names_b2
+
+        eff_b2 = environment.effective_values(
+            {"FMP_API_KEY": "fmp-saved-0001", "FIRECRAWL_API_KEY_2": "fc-saved-0002"}
+        )
+        assert eff_b2["FMP_API_KEY"] == "fmp-saved-0001"
+        assert eff_b2["FIRECRAWL_API_KEY_2"] == "fc-saved-0002"
+
+        # Rollback DEFAULT_MAX_BATCH 2 -> 1 silences persisted Batch 2 rows again
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 1)
+        key_specs.cache_clear()
+        eff_rb = environment.effective_values(
+            {"FMP_API_KEY": "fmp-saved-0001", "FIRECRAWL_API_KEY_2": "fc-saved-0002"}
+        )
+        assert eff_rb.get("FMP_API_KEY") is None
+        assert eff_rb.get("FIRECRAWL_API_KEY_2") is None
+
+    @pytest.mark.asyncio
+    async def test_refresh_syncs_sec_identity_before_rebuild_config(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import create_autospec
+
+        from ptc_agent.config.core import MCPConfig, SandboxConfig
+        from src.dalton.deployment_credentials import catalog as dc_catalog
+        from src.dalton.deployment_credentials import hooks, snapshot, store
+
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
+        key_specs.cache_clear()
+        for k in ("SEC_USER_AGENT", "EDGAR_IDENTITY", "DALTON_SEC_USER_AGENT", "DALTON_DATA_TASK_SEC_USER_AGENT"):
+            monkeypatch.delenv(k, raising=False)
+        monkeypatch.setattr(environment, "_at_start", {})
+        monkeypatch.setattr(
+            snapshot,
+            "query_feishu_vault_pair_strict",
+            create_autospec(snapshot.query_feishu_vault_pair_strict, return_value=(None, False, None)),
+        )
+        monkeypatch.setattr(
+            hooks,
+            "read_settings_snapshot",
+            create_autospec(
+                store.read_settings_snapshot,
+                return_value=(11, {"SEC_USER_AGENT": "RebuildCo sec@rebuild.example"}),
+            ),
+        )
+
+        observed_env_during_rebuild: dict[str, str | None] = {}
+
+        async def _spy_rebuild(config, rows, changed):
+            _ = (config, rows, changed)
+            observed_env_during_rebuild["SEC_USER_AGENT"] = os.environ.get("SEC_USER_AGENT")
+            observed_env_during_rebuild["EDGAR_IDENTITY"] = os.environ.get("EDGAR_IDENTITY")
+
+        cfg = SimpleNamespace(
+            sandbox=SandboxConfig(provider="docker"),
+            mcp=MCPConfig(servers=[], tool_discovery_enabled=False),
+            search_api="tavily",
+        )
+        monkeypatch.setattr(apply, "_current_config", lambda: cfg)
+        monkeypatch.setattr(
+            apply,
+            "_rebuild_config",
+            create_autospec(apply._rebuild_config, side_effect=_spy_rebuild),
+        )
+        await apply.refresh()
+        assert observed_env_during_rebuild == {
+            "SEC_USER_AGENT": "RebuildCo sec@rebuild.example",
+            "EDGAR_IDENTITY": "RebuildCo sec@rebuild.example",
+        }
+
+    def test_apns_private_key_path_locks_entire_apns_group(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.dalton.deployment_credentials import catalog as dc_catalog
+
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
+        key_specs.cache_clear()
+        monkeypatch.setattr(
+            environment,
+            "_at_start",
+            {"APNS_PRIVATE_KEY_PATH": "/etc/secrets/AuthKey.p8"},
+        )
+        eff = environment.effective_values(
+            {
+                "APNS_KEY_ID": "KEYID11111",
+                "APNS_TEAM_ID": "TEAMID1111",
+                "APNS_PRIVATE_KEY": "-----BEGIN PRIVATE KEY-----fake",
+                "APNS_BUNDLE_IDS": "com.example.app",
+            }
+        )
+        assert eff.get("APNS_KEY_ID") is None
+        assert eff.get("APNS_TEAM_ID") is None
+        assert eff.get("APNS_PRIVATE_KEY") is None
+        assert eff.get("APNS_BUNDLE_IDS") is None

@@ -94,13 +94,19 @@ async def resolve_url_source(source_url: str, subdir: str | None) -> PackageSour
     lands on the same plugin. Raises PluginFatal.
     """
     # Imported here: the catalog reads name_hint from this module.
-    from src.server.services.plugins.marketplace import lists_source
+    from src.server.services.plugins.marketplace import (
+        _resolve_marketplace_snapshot,
+        lists_source,
+    )
 
     source_ref = (
         compose_subdir_url(source_url, subdir) if subdir is not None else source_url
     )
+    # DALTON-HOOK(deployment-credentials): capture one MarketplaceCredentialSnapshot for lists_source and fetch_plugin_source
+    mp_cfg = _resolve_marketplace_snapshot()
+    is_listed = await lists_source(source_ref, marketplace=mp_cfg)
     raw, url_subdir = await fetch_plugin_source(
-        source_url, listed=await lists_source(source_ref)
+        source_url, listed=is_listed, marketplace=mp_cfg
     )
     chosen = subdir if subdir is not None else url_subdir
     return PackageSource(

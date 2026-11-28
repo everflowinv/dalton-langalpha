@@ -6,7 +6,6 @@ import asyncio
 import concurrent.futures
 import copy
 import logging
-import os
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -1580,10 +1579,11 @@ async def _lookup_via_yfinance(ticker: str) -> dict[str, Any] | None:
 
 async def _lookup_via_fmp_profile(ticker: str) -> dict[str, Any] | None:
     """Optional FMP profile supplement when `FMP_API_KEY` is configured. Never logs or returns the key."""
-    api_key = (os.getenv("FMP_API_KEY") or "").strip()
+    from src.data_client.fmp.fmp_client import FMPClient, resolve_fmp_api_key
+
+    api_key = resolve_fmp_api_key()
     if not api_key:
         return None
-    from src.data_client.fmp.fmp_client import FMPClient
 
     client = FMPClient(api_key=api_key)
     try:
@@ -1659,10 +1659,10 @@ async def validate_and_enrich_ticker(ticker: str) -> dict[str, Any] | None:
             exc.reason,
         )
 
+    from src.data_client.fmp.fmp_client import resolve_fmp_api_key
+
     if hit is not None:
-        if (not hit.get("name") or hit.get("name") == sym or not hit.get("sector")) and (
-            os.getenv("FMP_API_KEY") or ""
-        ).strip():
+        if (not hit.get("name") or hit.get("name") == sym or not hit.get("sector")) and resolve_fmp_api_key():
             try:
                 fmp_supp = await _lookup_via_fmp_profile(sym)
             except MarketDataUnavailable as exc:
@@ -1681,7 +1681,7 @@ async def validate_and_enrich_ticker(ticker: str) -> dict[str, Any] | None:
                     hit["industry"] = fmp_supp["industry"]
         return hit
 
-    if (os.getenv("FMP_API_KEY") or "").strip():
+    if resolve_fmp_api_key():
         try:
             fmp_hit = await _lookup_via_fmp_profile(sym)
             if fmp_hit is not None:
@@ -2423,11 +2423,12 @@ def _build_fmp_screener_filters(criteria: Mapping[str, Any]) -> dict[str, Any]:
 
 
 async def _fetch_fmp_screener_rows(filters: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Invoke `FMPClient.get_company_screener` using `FMP_API_KEY` from environment."""
-    api_key = (os.getenv("FMP_API_KEY") or "").strip()
+    """Invoke `FMPClient.get_company_screener` using `FMP_API_KEY` from active snapshot or env."""
+    from src.data_client.fmp.fmp_client import FMPClient, resolve_fmp_api_key
+
+    api_key = resolve_fmp_api_key()
     if not api_key:
         raise MarketDataUnavailable("fmp", "FMP_API_KEY is not configured")
-    from src.data_client.fmp.fmp_client import FMPClient
 
     client = FMPClient(api_key=api_key)
     try:
@@ -2461,7 +2462,9 @@ async def _fetch_screener_rows(criteria: Mapping[str, Any]) -> list[dict[str, An
         rows = await _fetch_yf_screener_rows(criteria)
         return _filter_mainboard_screener_rows(rows)
     except MarketDataUnavailable as yf_exc:
-        if (os.getenv("FMP_API_KEY") or "").strip():
+        from src.data_client.fmp.fmp_client import resolve_fmp_api_key
+
+        if resolve_fmp_api_key():
             try:
                 filters = _build_fmp_screener_filters(criteria)
                 return await _fetch_fmp_screener_rows(filters)

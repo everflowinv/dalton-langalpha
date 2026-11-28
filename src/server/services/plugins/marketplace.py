@@ -20,6 +20,7 @@ page view. Without Redis every call fetches live.
 """
 
 import asyncio
+import inspect  # DALTON-HOOK(deployment-credentials): check optional marketplace kwarg on monkeypatched callables
 import logging
 import re
 from collections.abc import Iterable, Mapping
@@ -556,14 +557,48 @@ def _extract_and_parse(url: str, raw: bytes, subdir: str | None) -> Catalog:
     return parse_catalog(url, files, subdir)
 
 
-async def _fetch_catalog(url: str) -> Catalog:
-    raw, subdir = await fetch_plugin_source(url, listed=True)
+def _resolve_marketplace_snapshot(marketplace: object | None = None):
+    # DALTON-HOOK(deployment-credentials): capture single-revision MarketplaceCredentialSnapshot
+    from src.dalton.deployment_credentials.snapshot import (
+        MarketplaceCredentialSnapshot,
+        get_marketplace_credentials,
+    )
+    from src.server.services.plugins import fetch as _fetch_mod
+
+    if isinstance(marketplace, MarketplaceCredentialSnapshot):
+        return marketplace
+    snap = get_marketplace_credentials()
+    if snap.url or snap.token or snap.revision > 0:
+        return snap
+    return MarketplaceCredentialSnapshot(
+        revision=snap.revision,
+        url=PLUGIN_MARKETPLACE_URL.strip() or _fetch_mod.PLUGIN_MARKETPLACE_URL.strip(),
+        token=_fetch_mod.PLUGIN_MARKETPLACE_TOKEN.strip(),
+    )
+
+
+def _accepts_marketplace_kwarg(fn: Any) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "marketplace" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+async def _fetch_catalog(url: str, *, marketplace: object | None = None) -> Catalog:
+    # DALTON-HOOK(deployment-credentials): pass same-revision marketplace snapshot when supported
+    if marketplace is not None and _accepts_marketplace_kwarg(fetch_plugin_source):
+        raw, subdir = await fetch_plugin_source(url, listed=True, marketplace=marketplace)
+    else:
+        raw, subdir = await fetch_plugin_source(url, listed=True)
     # Inflating the archive is CPU work bounded only by the archive caps: off
     # the event loop, as validate_package is.
     return await asyncio.to_thread(_extract_and_parse, url, raw, subdir)
 
 
-async def load_marketplace() -> Catalog | None:
+async def load_marketplace(*, marketplace: object | None = None) -> Catalog | None:
     """The configured catalog, normalized; None when Discover is off.
 
     Raises PluginFatal with a user-facing message when the catalog cannot be
@@ -571,11 +606,15 @@ async def load_marketplace() -> Catalog | None:
     afterwards, so every worker answers a broken catalog alike without each
     refetching it.
     """
-    url = PLUGIN_MARKETPLACE_URL.strip()
+    # DALTON-HOOK(deployment-credentials): bind cache key and fetch to one MarketplaceCredentialSnapshot and log hostname only
+    from src.dalton.deployment_credentials.snapshot import marketplace_url_host
+
+    mp_cfg = _resolve_marketplace_snapshot(marketplace)
+    url = mp_cfg.url.strip()
     if not url:
         return None
     cache = get_cache_client()
-    key = f"{_CACHE_PREFIX}{url}"
+    key = f"{_CACHE_PREFIX}r{mp_cfg.revision}:{url}"
     cached = await cache.get(key)
     if isinstance(cached, dict):
         if isinstance(cached.get("error"), str):
@@ -585,17 +624,22 @@ async def load_marketplace() -> Catalog | None:
         except ValidationError:
             pass  # A shape this build cannot read: fetch again and overwrite.
 
+    host_label = marketplace_url_host(url)
     try:
-        catalog = await _fetch_catalog(url)
+        # Keep compatibility with unit tests that monkeypatch fetch_plugin_source without kwargs
+        catalog = await _fetch_catalog(
+            url,
+            marketplace=mp_cfg if (mp_cfg.revision > 0 or marketplace is not None) else None,
+        )
     except Exception as e:
         # Remembered whatever broke: a catalog that fails a reader in a way no
         # rule foresaw fails it again on every view, and each would refetch it.
         message = "the plugin catalog could not be read"
         if isinstance(e, PluginFatal):
             message = f"{message}: {e}"
-            logger.warning("[marketplace] %s (%s)", message, url)
+            logger.warning("[marketplace] %s (host=%s)", message, host_label)
         else:
-            logger.exception("[marketplace] %s (%s)", message, url)
+            logger.exception("[marketplace] %s (host=%s)", message, host_label)
         await cache.set(key, {"error": message}, ttl=FAILURE_TTL_SECONDS)
         raise PluginFatal(message) from e
     await cache.set(
@@ -604,7 +648,7 @@ async def load_marketplace() -> Catalog | None:
     return catalog
 
 
-async def lists_source(url: str) -> bool:
+async def lists_source(url: str, *, marketplace: object | None = None) -> bool:
     """Whether the configured catalog offers ``url`` as one of its entries.
 
     What an install or update asks before fetching with the marketplace
@@ -612,10 +656,15 @@ async def lists_source(url: str) -> bool:
     name a source URL, and a folder the catalog does not list is not one it
     offers. A source outside the catalog's own tree never reads the catalog.
     """
-    if not in_catalog_tree(url) or (site := package_site(url)) is None:
+    # DALTON-HOOK(deployment-credentials): evaluate tree membership and catalog load against the same snapshot
+    mp_cfg = _resolve_marketplace_snapshot(marketplace)
+    if not in_catalog_tree(url, marketplace=mp_cfg) or (site := package_site(url)) is None:
         return False
     try:
-        catalog = await load_marketplace()
+        if _accepts_marketplace_kwarg(load_marketplace):
+            catalog = await load_marketplace(marketplace=mp_cfg)
+        else:
+            catalog = await load_marketplace()
     except PluginFatal:
         return False
     return catalog is not None and any(

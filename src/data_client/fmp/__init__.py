@@ -6,11 +6,23 @@ from typing import Optional
 import asyncio
 from contextlib import asynccontextmanager
 
-from .fmp_client import FMPClient, FMPRequestError
+# DALTON-HOOK(deployment-credentials): export FMP fingerprint and key resolution helpers
+from .fmp_client import (
+    FMPClient,
+    FMPRequestError,
+    fmp_key_fingerprint,
+    quota_marker_reset,
+    resolve_fmp_api_key,
+    trip_quota_marker,
+)
 
 __all__ = [
     "FMPClient",
     "FMPRequestError",
+    "fmp_key_fingerprint",
+    "quota_marker_reset",
+    "resolve_fmp_api_key",
+    "trip_quota_marker",
     "get_fmp_client",
     "close_fmp_client",
     "fmp_lifespan",

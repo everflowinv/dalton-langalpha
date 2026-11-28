@@ -10,7 +10,8 @@
         "plugins/dalton_sec/dalton_sec_mcp_server.py"
       ],
       "env": {
-        "SEC_USER_AGENT": "${SEC_USER_AGENT}"
+        "SEC_USER_AGENT": "${SEC_USER_AGENT}",
+        "EDGAR_IDENTITY": "${EDGAR_IDENTITY}"
       }
     }
   }

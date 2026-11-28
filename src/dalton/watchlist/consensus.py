@@ -21,7 +21,6 @@ import contextvars
 import json
 import logging
 import math
-import os
 import random
 import time
 import uuid
@@ -2737,7 +2736,9 @@ class WatchlistConsensusAdapter:
         return self._today_fn()
 
     def _has_fmp_configured(self) -> bool:
-        return self._fmp_client is not None or bool(os.environ.get("FMP_API_KEY", "").strip())
+        from src.data_client.fmp.fmp_client import resolve_fmp_api_key
+
+        return self._fmp_client is not None or bool(resolve_fmp_api_key())
 
     async def _fetch_from_yfinance(
         self,
@@ -2792,14 +2793,14 @@ class WatchlistConsensusAdapter:
         if injected_client is not None:
             client = injected_client
         else:
-            api_key = os.environ.get("FMP_API_KEY", "").strip()
+            from src.data_client.fmp.fmp_client import FMPClient, resolve_fmp_api_key
+
+            api_key = resolve_fmp_api_key()
             if not api_key:
                 return None, [], False
             if eff_timeout <= 0.0:
                 raise TimeoutError(f"Consensus fetch deadline exceeded before FMP call for {sym}")
             try:
-                from src.data_client.fmp.fmp_client import FMPClient
-
                 owned_client = FMPClient(api_key=api_key)
                 client = owned_client
             except Exception:

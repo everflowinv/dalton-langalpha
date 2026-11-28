@@ -174,9 +174,10 @@ async def refresh() -> dict[str, str]:
     async with _lock:
         rows, dalton_state = await _read_rows()
         changed = export(rows) | _unapplied
-        # DALTON-HOOK(deployment-credentials): atomically swap process CredentialSnapshot after export(rows)
+        # DALTON-HOOK(deployment-credentials): atomically swap process CredentialSnapshot and sync SEC env before _rebuild_config
         from src.dalton.deployment_credentials import hooks as dalton_hooks
         dalton_hooks.commit_dalton_snapshot(dalton_state)
+        changed = changed | dalton_hooks.sync_sec_identity_env()
         _unapplied = changed
         if FMP_KEY in changed:
             await _reset_market_data()
@@ -201,10 +202,10 @@ async def load_at_boot() -> ConfigReading:
         async with _lock:
             rows, dalton_state = await _read_rows()
             exported = export(rows)
-            # DALTON-HOOK(deployment-credentials): commit boot snapshot and invoke boot-loaded hook
+            # DALTON-HOOK(deployment-credentials): commit boot snapshot, sync SEC identity env, and invoke boot-loaded hook
             from src.dalton.deployment_credentials.hooks import commit_and_notify_boot_loaded
-            commit_and_notify_boot_loaded(dalton_state, exported, rows)
-            if exported:
+            sec_changed = commit_and_notify_boot_loaded(dalton_state, exported, rows)
+            if exported or sec_changed:
                 from ptc_agent.config.file_utils import clear_config_cache
 
                 # Reading the rows loaded the config, expanding ``${VAR}``
