@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 import hashlib
@@ -93,6 +94,37 @@ _SINGLE_COMPANY_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+-model-v\d+\.xlsx$", re.I
 _TICKER_SUFFIX_RE = re.compile(r"\s*[-–—]\s*([A-Z0-9]{1,10})\s*$")
 _SHARED_SHEET_KEYWORDS = ("readme", "changelog", "change log", "checks", "industry", "sector", "summary", "overview", "comp")
 _CONSENSUS_SHEET_KEYWORDS = ("vs consensus", "street vs house", "consensus")
+
+# Explicit changelog / README worksheet names (exact case-insensitive normalized match;
+# never substring-match "change" so sheets like "Exchange Rates" are never misidentified).
+CHANGELOG_SHEET_ALIASES: frozenset[str] = frozenset(
+    {
+        "readme & changelog",
+        "readme and changelog",
+        "readme & change log",
+        "readme and change log",
+        "readme",
+        "changelog",
+        "change log",
+        "变更记录",
+        "版本记录",
+        "说明与变更记录",
+    }
+)
+
+
+def is_changelog_sheet_name(sheet_name: str) -> bool:
+    """Return True iff ``sheet_name`` matches an explicit changelog/README sheet alias."""
+    norm = re.sub(r"\s+", " ", str(sheet_name or "").strip()).lower()
+    return norm in CHANGELOG_SHEET_ALIASES
+
+
+def find_changelog_sheet(sheet_names: Iterable[str]) -> str | None:
+    """Return the first exact-alias changelog/README sheet name in ``sheet_names``, if any."""
+    for name in sheet_names:
+        if is_changelog_sheet_name(name):
+            return name
+    return None
 
 _MONTH_MAP = {
     "jan": 1, "january": 1, "1月": 1,
@@ -1045,6 +1077,9 @@ def _detect_annual_quarter_map(columns: dict[str, dict[str, Any]], fy_end_month:
     return mapping
 
 
+_DIVISION_BY_REF_RE = re.compile(r"/[^,)]*[A-Z]{1,3}\d+")
+
+
 def _infer_formula_annual_hint(
     expr: str | None,
     q_cols: list[str],
@@ -1063,8 +1098,11 @@ def _infer_formula_annual_hint(
             return "average"
         if up == f"={q4}{row}":
             return "ending_balance"
-    if f"{ann_col.upper()}" in up and "/" in up:
-        return "ratio"
+    # Division by a cell/range reference (e.g. =H10/H25, =IFERROR(H40/AVERAGE(G80,H80),0),
+    # =SUM(J10:M10)/SUM(J11:M11)), excluding constant unit-scaling divisors like /1000.
+    if "/" in up and _DIVISION_BY_REF_RE.search(up):
+        if f"{ann_col.upper()}" in up or any(f"{q.upper()}" in up for q in q_cols):
+            return "ratio"
     return None
 
 
@@ -1422,6 +1460,7 @@ def build_fingerprint(
                 )
                 if r > (header_row or 1) and lbl and has_period_data:
                     sem_type: str | None = None
+                    section_default_flow = False
                     if _EPS_LABEL_RE.search(lbl):
                         sem_type = "eps"
                     elif row_num_fmt and _RATIO_FMT_RE.search(row_num_fmt):
@@ -1437,11 +1476,16 @@ def build_fingerprint(
                     elif _AVG_LABEL_RE.search(lbl):
                         sem_type = "average"
                     elif current_section in ("income_statement", "cash_flow", "segment_reporting"):
-                        sem_type = "flow"
+                        section_default_flow = True
 
-                    # Priority 2: check existing annual-sum column formulas
+                    # Priority 2: check existing annual column formulas (both 4Q-backed and standalone annual cols)
                     formula_hints: set[str] = set()
-                    for ann_col_l, q_cols in annual_sum_quarters.items():
+                    annual_cols_for_hint = list(annual_sum_quarters.keys())
+                    for col_l, col_meta in columns_meta.items():
+                        if col_meta.get("kind") == "annual" and col_l not in annual_sum_quarters:
+                            annual_cols_for_hint.append(col_l)
+                    for ann_col_l in annual_cols_for_hint:
+                        q_cols = annual_sum_quarters.get(ann_col_l, [])
                         ann_ci = column_index_from_string(ann_col_l)
                         ann_expr = _extract_formula_text(ws.cell(r, ann_ci).value)
                         hint = _infer_formula_annual_hint(ann_expr, q_cols, r, ann_col_l)
@@ -1466,6 +1510,13 @@ def build_fingerprint(
                         final_row_type = "average"
                     elif sem_type is not None:
                         final_row_type = sem_type
+                    elif formula_hint_type == "ratio":
+                        # Explicit annual division formula (e.g. ASP, AOV, Fulfilled cost per order,
+                        # ROIC, EV/EBITDA) takes precedence over section-default flow.
+                        final_row_type = "ratio"
+                    elif section_default_flow:
+                        sem_type = "flow"
+                        final_row_type = "flow"
                     elif formula_hint_type in ("flow", "ending_balance", "average", "ratio"):
                         final_row_type = formula_hint_type
                     else:
@@ -1481,7 +1532,7 @@ def build_fingerprint(
                         "conflict_reason": conflict_reason,
                         "unit_scale": unit_scale,
                         "num_fmt": row_num_fmt,
-                        "is_subtotal_or_ratio": subtotal_or_ratio,
+                        "is_subtotal_or_ratio": bool(subtotal_or_ratio or final_row_type == "ratio"),
                     }
 
                 # Cell-level inventory

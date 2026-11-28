@@ -65,6 +65,7 @@ from src.dalton.workflows.journal import (
 # Dalton; driver enforces acquisition for direct callers, runs short-lease
 # heartbeat, binds server run context, and confirms writer exit before release.
 from src.dalton.workflows.modeling_lock import (
+    MODELING_WORKFLOWS,
     ModelingLockBusy,
     ModelingLockHeartbeat,
     acquire_modeling_lock,
@@ -626,26 +627,47 @@ class WorkflowDriver:
     def log(self, message: str) -> None:
         self._emitter.log(message)
 
+    @property
+    def allow_modeling_host_calls(self) -> bool:
+        # DALTON-HOOK(modeling-probe): restrict modeling-only host bindings to
+        # supported built-in Dalton modeling workflows (never plain/custom runs).
+        return (
+            self.spec.meta.name in MODELING_WORKFLOWS
+            and self.spec.source in ("builtin", "prebuilt")
+        )
+
     def last_dispatch_error(self, label: str) -> dict[str, Any] | None:
         # DALTON-HOOK(modeling-error-class): return the last recorded error for ``label``.
         rec = self._last_child_error_by_label.get(str(label or ""))
-        return dict(rec) if isinstance(rec, dict) else None
+        return engine_safe(dict(rec)) if isinstance(rec, dict) else None
 
     async def probe_model_candidate(self, spec: dict[str, Any]) -> dict[str, Any]:
         # DALTON-HOOK(modeling-probe): deterministic host-side candidate disk
         # verification (reads publish receipt + SHA-256 + readability directly
         # against the workspace backend without dispatching an LLM subagent).
+        if not self.allow_modeling_host_calls:
+            raise WorkflowHostError(
+                "probe_model_candidate is only available to supported Dalton modeling workflows"
+            )
         if self._modeling_lock_lost_error is not None:
             raise WorkflowHostError(self._modeling_lock_lost_error)
         from src.dalton.workflows.modeling_probe import probe_model_candidate
 
-        disp_lbl = str((spec or {}).get("dispatch_label") or "").strip()
+        raw_spec = dict(spec or {})
+        if raw_spec.get("require_receipt", True):
+            raw_spec["expected_run_id"] = self.wf_task_id
+            raw_spec["bound_run_dir"] = self.base_rel
+            raw_spec["bound_resumed_from"] = self.spec.journal_source
+            if self.spec.progress_path:
+                raw_spec["progress_path"] = self.spec.progress_path
+        disp_lbl = str(raw_spec.get("dispatch_label") or "").strip()
         last_err = self.last_dispatch_error(disp_lbl) if disp_lbl else None
-        return await probe_model_candidate(
+        result = await probe_model_candidate(
             self.spec.backend,
-            spec or {},
+            raw_spec,
             last_dispatch_error=last_err,
         )
+        return engine_safe(result)
 
     async def agent(self, prompt: str, opts: dict[str, Any]) -> Any:
         """Dispatch one subagent for the JavaScript ``agent()`` helper."""
@@ -952,8 +974,10 @@ class WorkflowDriver:
             from src.dalton.workflows.modeling_probe import classify_workflow_error
 
             sanitized_err = run.to_record().get("error")
+            if sanitized_err == "":
+                sanitized_err = None
             self._last_child_error_by_label[label] = {
-                "status": run.status,
+                "status": run.status or "error",
                 "error": sanitized_err,
                 "category": classify_workflow_error(run.status, sanitized_err),
             }

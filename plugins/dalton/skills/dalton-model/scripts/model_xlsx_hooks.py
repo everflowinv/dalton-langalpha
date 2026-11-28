@@ -959,23 +959,51 @@ def _register_new_sheet_in_donor(
         rels_root, xml_declaration=True, encoding="UTF-8", standalone=True
     )
 
-    # Register in xl/workbook.xml (honoring insert_index so README & Changelog lands at index 0)
+    # Register in xl/workbook.xml and remap 0-based worksheet indices
+    # (definedName@localSheetId, workbookView@activeTab / @firstSheet) whenever a
+    # new worksheet is inserted before existing sheets.
     wb_root = etree.fromstring(donor_payload["xl/workbook.xml"], _XML)
     sheets_el = wb_root.find(f"{{{_SML}}}sheets")
     if sheets_el is None:
         sheets_el = etree.SubElement(wb_root, f"{{{_SML}}}sheets")
+    existing_sheets = sheets_el.findall(f"{{{_SML}}}sheet")
+    old_len = len(existing_sheets)
     used_sids = {
         int(s.get("sheetId"))
-        for s in sheets_el.findall(f"{{{_SML}}}sheet")
+        for s in existing_sheets
         if (s.get("sheetId") or "").isdigit()
     }
     new_sid = max(used_sids, default=0) + 1
     sh_el = etree.Element(f"{{{_SML}}}sheet", name=sheet_name, sheetId=str(new_sid))
     sh_el.set(_REL_ID, new_rid)
-    if insert_index is not None and 0 <= insert_index <= len(sheets_el):
-        sheets_el.insert(insert_index, sh_el)
+    if insert_index is not None and 0 <= insert_index <= old_len:
+        actual_idx = insert_index
+        sheets_el.insert(actual_idx, sh_el)
     else:
+        actual_idx = old_len
         sheets_el.append(sh_el)
+
+    if actual_idx < old_len:
+        for dn_el in wb_root.iter(f"{{{_SML}}}definedName"):
+            lsid = dn_el.get("localSheetId")
+            if lsid is not None and lsid.isdigit():
+                val = int(lsid)
+                if val >= actual_idx:
+                    dn_el.set("localSheetId", str(val + 1))
+        for wv_el in wb_root.iter(f"{{{_SML}}}workbookView"):
+            atab = wv_el.get("activeTab")
+            if atab is not None and atab.isdigit():
+                val = int(atab)
+                if val >= actual_idx:
+                    wv_el.set("activeTab", str(val + 1))
+            elif atab is None and actual_idx == 0 and old_len > 0:
+                wv_el.set("activeTab", "1")
+            fsh = wv_el.get("firstSheet")
+            if fsh is not None and fsh.isdigit():
+                val = int(fsh)
+                if val >= actual_idx:
+                    wv_el.set("firstSheet", str(val + 1))
+
     donor_payload["xl/workbook.xml"] = etree.tostring(
         wb_root, xml_declaration=True, encoding="UTF-8", standalone=True
     )

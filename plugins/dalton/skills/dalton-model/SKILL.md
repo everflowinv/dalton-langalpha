@@ -78,9 +78,11 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
      3) 按最新模型哈希重跑 `python3 .agents/skills/dalton-model/scripts/model_consensus.py diff --model <当前候选路径> --ticker <TICKER> --research-dir <R> --consensus <consensus.json>` 刷新 `consensus-diff.md/.json`，再用与本步首查同一组完整参数执行复查（仅递增 `--fix-round`）：`python3 .agents/skills/dalton-model/scripts/model_check.py check --workspace . --ticker <TICKER> --research-dir <R> --candidate <当前候选路径> --baseline <起点模型> --fingerprint <fingerprint.json> --coord-map <R>/model_dump/coord_map.json --workflow company-model --mode <build|update> --fix-round <1|2>`。
    - 凡盘上存在可读候选模型，无论零问题通过（`pass`）还是两轮后留有未决项或检查/复算超时降级（`delivered_with_open_issues`），均生成终态账本并顺畅交付。
 
-### 工作流关闭时的手动降级路径
+### 工作流关闭或中断后的手动降级与续做
 
-若当前环境关闭了 `workflow.enabled`（工具列表原本无 `RunWorkflow`），主智能体按上述 1–4 步顺序手动执行各脚本（第 2 步首次落盘用起点模型生成 `<当前候选路径>`；第 3 步一致预期返工与第 4 步最多两轮定点修改均使用第 4 步的增量 `model_edit.py apply` 命令对 `<当前候选路径>` 重提指纹、`--in-place`、`--prior-coord-map` 与 `--expected-baseline-sha256` 原地叠加并刷新差异表；若检查或复算异常，运行 `python3 .agents/skills/dalton-model/scripts/model_check.py write-ledger --workspace . --ticker <TICKER> --research-dir <R> --candidate <候选路径> --kind modeling --failed-stages <失败阶段列表，如 check,consensus> --workflow company-model --mode <build|update>`〔可按需补充 `--baseline <起点模型>`、`--reason "<原因>"`；若 `<R>/.progress.json` 已记录本轮工作流 `run_id`，`model_check.py` 会自动读取并写入账本以与完成核对口径一致；纯手动路径无 `.progress.json` 时账本 `run_id` 保持 `null`〕落盘降级账本与未决清单），并在收尾调用 `dalton_check_done` 时按情况传参：存在 `.progress.json` 的工作流续做传对应 `run_id`，无工作流运行的纯手动路径不传 `run_id` 并在 `params` 加 `"manual": true`。若 `workflow.enabled` 开启但工具列表暂未出现 `RunWorkflow`，先用 Read 工具读取 `.agents/skills/run-workflow/SKILL.md` 后重试。
+- **纯手动路径（工作流关闭且本线程无对应工作流运行）**：若当前环境关闭了 `workflow.enabled`（工具列表原本无 `RunWorkflow`）且本线程未启动过工作流（无 `<R>/.progress.json`），主智能体按上述 1–4 步顺序手动执行各脚本（第 2 步首次落盘用起点模型生成 `<当前候选路径>`；第 3 步一致预期返工与第 4 步最多两轮定点修改均使用第 4 步的增量 `model_edit.py apply` 命令对 `<当前候选路径>` 重提指纹、`--in-place`、`--prior-coord-map` 与 `--expected-baseline-sha256` 原地叠加并刷新差异表；若检查或复算异常，运行 `python3 .agents/skills/dalton-model/scripts/model_check.py write-ledger --workspace . --ticker <TICKER> --research-dir <R> --candidate <候选路径> --kind modeling --failed-stages <失败阶段列表，如 check,consensus> --workflow company-model --mode <build|update>`〔可按需补充 `--baseline <起点模型>`、`--reason "<原因>"`；纯手动路径无 `.progress.json` 时账本 `run_id` 保持 `null`〕落盘降级账本与未决清单）。收尾调用 `dalton_check_done` 时**不传 `run_id`**，在 `params` 中加 `"manual": true`。
+- **已有工作流运行的续做路径（`<R>/.progress.json` 已记录当前运行 `run_id`）**：优先使用 `RunWorkflow` 的 `resume` 续跑；若需手动补跑 `model_check.py check` 或 `write-ledger`，以当前 `<R>/.progress.json` 中经核实的 `run_id` 为准（可显式传入 `--run-id`，脚本亦会优先读取当前 `.progress.json` 而不是旧账本），收尾调用 `dalton_check_done` 时**必须传该经核实的 `run_id`**，不得用 `"manual": true` 绕过运行核对。
+- 若 `workflow.enabled` 开启但工具列表暂未出现 `RunWorkflow`，先用 Read 工具读取 `.agents/skills/run-workflow/SKILL.md` 后重试。
 
 ## 三、收尾登记、完成核对与回复格式
 
@@ -88,8 +90,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - 先调用 `knowledge_read(doc="models")` 取 `latest_version_no` 作为 `base_version`（尚无记录时传 `null`），再调用 `knowledge_update(doc="models", ...)` 登记本次最终模型路径、`id`（如 `v03`）、`created_at`、`reason`、`recalculated` 与关键输出单元格 `key_outputs`，并将 `current` 指向新版本。
    - `knowledge_update(doc="models", base_version=..., ops=[...])` 的常规追加形状：`[{"op": "append", "path": "/versions", "value": {"id": "v03", "path": "model/PDD-model-v03.xlsx", "created_at": "...", "reason": "...", "recalculated": true}}, {"op": "set", "path": "/current", "value": "v03"}]`；首次建档时用 `base_version=null` 与 `op="create"` 写入 `{"schema_version": 1, "versions": [...], "current": "v01"}`（完整语法见 `.agents/skills/dalton-knowledge/SKILL.md`）。
 2. **完成契约核对（汇报完成前必做）**：
-   - 工作流路径：调用 `dalton_check_done(workflow="company-model", run_id=<.progress.json 里的 run_id>, params={"ticker": "<TICKER>", "workspace_dir": ".", "as_of": "<YYYY-MM-DD>", "model_path": "<如有起点模型则传入>"})`。
-   - 手动降级路径：不传 `run_id`，在 `params` 中加 `"manual": true`。
+   - **工作流路径（含基于当前 `.progress.json` 已有运行的续做）**：调用 `dalton_check_done(workflow="company-model", run_id=<当前 .progress.json 中经核实的 run_id>, params={"ticker": "<TICKER>", "workspace_dir": ".", "as_of": "<YYYY-MM-DD>", "model_path": "<如有起点模型则传入>"})`。
+   - **纯手动路径（工作流关闭且本线程无对应工作流运行）**：不传 `run_id`，在 `params` 中加 `"manual": true`。
    - `<R>/model_dump/` 下的机器报告免语言审查，核对器直接按终态账本核验模型可读性、哈希与阶段证据。
 3. **回复用户的固定顺序**：
    - **当终态为「带问题交付」（`delivered_with_open_issues`）时，在回复最顶部原样列出 `<R>/model_dump/remaining-issues.md` 的全部条目**（未消的本轮可修项，或降级阶段名称与候选模型哈希前 12 位）。

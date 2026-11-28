@@ -674,7 +674,7 @@ def _missing_full_coverage_sheets(sheet_names: list[str], mode: str) -> list[str
     lowered = {s.strip().lower() for s in sheet_names}
     missing: list[str] = []
     if str(mode).strip().lower() == "build":
-        if not any("readme" in s or "change" in s for s in lowered):
+        if model_fingerprint.find_changelog_sheet(sheet_names) is None:
             missing.append("README & Changelog")
         required = _FC_BUILD_REQUIRED_SHEETS
     else:
@@ -843,7 +843,7 @@ def run_checks(
             )
 
     if not is_unchanged:
-        rm_sh = next((s for s in cand_order if "readme" in s.lower() or "change" in s.lower()), None)
+        rm_sh = model_fingerprint.find_changelog_sheet(cand_order)
         if rm_sh is None:
             _add_finding(findings, "C01", "actionable", "Missing README & Changelog / Change Log worksheet")
         else:
@@ -2958,13 +2958,16 @@ def _resolve_effective_run_id(
     workflow: str | None = None,
     progress_path: str | Path | None = None,
 ) -> str | None:
-    """Resolve authoritative ledger ``run_id``: explicit > existing ledger > ``.progress.json`` > None."""
+    """Resolve authoritative ledger ``run_id``: explicit > ``.progress.json`` > existing ledger > None."""
     if isinstance(run_id, str) and run_id.strip():
         return run_id.strip()
+    prog_rid = _read_progress_run_id(research_dir, workflow=workflow, progress_path=progress_path)
+    if prog_rid:
+        return prog_rid
     ex_rid = (existing or {}).get("run_id")
     if isinstance(ex_rid, str) and ex_rid.strip():
         return ex_rid.strip()
-    return _read_progress_run_id(research_dir, workflow=workflow, progress_path=progress_path)
+    return None
 
 
 def write_check_and_ledger(
@@ -3118,6 +3121,7 @@ def write_check_and_ledger(
     round_entry = {
         "round_index": len(rounds) + 1,
         "kind": kind,
+        "run_id": eff_run_id,
         "candidate_path": _rel_or_str(cand, ws),
         "model_sha256": res["candidate_sha256"],
         "failed_stages": f_stages,
@@ -3197,8 +3201,22 @@ def write_fallback_ledger(
 
     ledger_path = dump_dir / "model-verification.json"
     rem_path = dump_dir / "remaining-issues.md"
-    existing = _load_existing_ledger(ledger_path)
-    eff_workflow = workflow or (existing or {}).get("workflow") or "company-model"
+    raw_existing = _load_existing_ledger(ledger_path)
+    eff_workflow = workflow or (raw_existing or {}).get("workflow") or "company-model"
+    # Resolve effective run_id FIRST (explicit > .progress.json > existing ledger), and
+    # only carry forward prior ledger state/rounds when the existing ledger belongs to THIS run.
+    eff_run_id = _resolve_effective_run_id(
+        run_id, raw_existing, rdir, workflow=eff_workflow, progress_path=progress_path
+    )
+    existing_rid = str((raw_existing or {}).get("run_id") or "").strip() or None
+    existing = (
+        raw_existing
+        if (
+            raw_existing is not None
+            and (not eff_run_id or not existing_rid or existing_rid == eff_run_id)
+        )
+        else None
+    )
     existing_mode = str((existing or {}).get("mode") or "").strip().lower()
     eff_mode = str(mode or existing_mode or "").strip().lower()
     if eff_mode not in ("build", "update"):
@@ -3242,9 +3260,6 @@ def write_fallback_ledger(
         f_stages.append("consensus")
 
     # Never blindly label a stale or cross-run model-check.md as current-run evidence (Codex R2 #8)!
-    eff_run_id = _resolve_effective_run_id(
-        run_id, existing, rdir, workflow=eff_workflow, progress_path=progress_path
-    )
     check_md = dump_dir / "model-check.md"
     check_matched = False
     parsed_check_counts: dict[str, Any] | None = None
@@ -3273,6 +3288,7 @@ def write_fallback_ledger(
     round_entry = {
         "round_index": len(rounds) + 1,
         "kind": kind,
+        "run_id": eff_run_id,
         "candidate_path": _rel_or_str(cand, ws),
         "model_sha256": cand_sha,
         "failed_stages": f_stages,

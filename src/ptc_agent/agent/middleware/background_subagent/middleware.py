@@ -152,6 +152,31 @@ class BackgroundSubagentMiddleware(AgentMiddleware):
                 return str(run_on.claude_code_model)
         return ""
 
+    async def check_dispatch_quota_detail(  # DALTON-HOOK(subagent-quota-fallback)
+        self,
+        subagent_type: str,
+        *,
+        override: Any = None,
+        user_id: str | None = None,
+        client: Any = None,
+        model_name: str = "",
+    ) -> tuple[str | None, str | None]:
+        target_client = (
+            client if client is not None else self.model_client_for(subagent_type, override)
+        )
+        target_model = model_name or self.model_name_for(subagent_type, override)
+        if target_client is None:
+            return None, None
+        from ptc_agent.agent.middleware.model_resilience import (
+            check_oauth_quota_cooldown_info,
+        )
+
+        return await check_oauth_quota_cooldown_info(
+            target_client,
+            model_name=target_model,
+            user_id=user_id,
+        )
+
     async def check_dispatch_quota(  # DALTON-HOOK(quota-exhaustion)
         self,
         subagent_type: str,
@@ -161,19 +186,14 @@ class BackgroundSubagentMiddleware(AgentMiddleware):
         client: Any = None,
         model_name: str = "",
     ) -> str | None:
-        target_client = (
-            client if client is not None else self.model_client_for(subagent_type, override)
-        )
-        target_model = model_name or self.model_name_for(subagent_type, override)
-        if target_client is None:
-            return None
-        from ptc_agent.agent.middleware.model_resilience import check_oauth_quota_cooldown
-
-        return await check_oauth_quota_cooldown(
-            target_client,
-            model_name=target_model,
+        msg, _reason = await self.check_dispatch_quota_detail(
+            subagent_type,
+            override=override,
             user_id=user_id,
+            client=client,
+            model_name=model_name,
         )
+        return msg
 
     def wrap_tool_call(
         self,

@@ -246,8 +246,11 @@ def _write_publish_receipt(
     mode: str,
     in_place: bool,
     edit_uid: str,
+    coord_map_path: Path | None = None,
+    coord_map_sha256: str | None = None,
+    temp_files: list[str] | None = None,
 ) -> Path:
-    """Atomically write publish receipt binding ``run_id``, output path, and SHA-256."""
+    """Atomically write publish receipt binding ``run_id``, output path, SHA-256, and ``coord_map.json``."""
     mp = Path(model_path).expanduser().resolve()
     ws_root = Path(workspace_root).expanduser().resolve()
     try:
@@ -255,7 +258,7 @@ def _write_publish_receipt(
     except ValueError:
         rel_cand = mp.name
     rcpt = publish_receipt_path(mp)
-    doc = {
+    doc: dict[str, Any] = {
         "schema_version": 1,
         "run_id": run_id,
         "candidate_path": rel_cand,
@@ -265,6 +268,18 @@ def _write_publish_receipt(
         "mode": mode,
         "in_place": bool(in_place),
     }
+    if coord_map_path is not None:
+        cm_abs = Path(coord_map_path).expanduser().resolve()
+        try:
+            cm_rel = cm_abs.relative_to(ws_root).as_posix()
+        except ValueError:
+            cm_rel = cm_abs.name
+        doc["coord_map_path"] = cm_rel
+        doc["coord_map_abs_path"] = str(cm_abs)
+    if coord_map_sha256:
+        doc["coord_map_sha256"] = str(coord_map_sha256).strip().lower()
+    if temp_files:
+        doc["temp_files"] = list(dict.fromkeys(str(t) for t in temp_files if str(t).strip()))
     tmp = rcpt.with_name(f".{rcpt.name}.{edit_uid}.tmp")
     tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, rcpt)
@@ -1444,16 +1459,14 @@ def apply_edit_plan(
                     model_style.apply_cell_style(ncell, "source_note")
                     touched_cells[sh].add(f"{get_column_letter(nc_i)}{row_i}")
 
-        # Changelog row append on README & Changelog / Change Log (auto-create per model-standards.md if missing)
+        # Changelog row append on README & Changelog / Change Log (auto-create at END if missing
+        # so existing 0-based worksheet indices like localSheetId / activeTab never shift)
         changelog = plan.get("changelog_entry")
         if isinstance(changelog, dict):
-            rm_name = next(
-                (n for n in wb.sheetnames if "readme" in n.lower() or "change" in n.lower()),
-                None,
-            )
+            rm_name = model_fingerprint.find_changelog_sheet(wb.sheetnames)
             if rm_name is None:
                 rm_name = "README & Changelog"
-                ws_rm = wb.create_sheet(rm_name, 0)
+                ws_rm = wb.create_sheet(rm_name)
                 rm_headers = (
                     "Version",
                     "Date",
@@ -1556,7 +1569,10 @@ def apply_edit_plan(
         raise ValueError(f"staged candidate workbook unreadable before publish: {read_msg_tmp} ({cand})")
 
     pre_recalc_sha = model_fingerprint.file_sha256(editing_tmp)
+    pub_rcpt_expected = publish_receipt_path(cand)
+    coord_map["run_id"] = norm_run_id
     coord_map["candidate_sha256"] = pre_recalc_sha
+    coord_map["publish_receipt_path"] = str(pub_rcpt_expected)
     coord_map["donor_cache_restored"] = True
     coord_map["kept_cache_count"] = donor_restore_res.get("kept_cache_count", 0)
     coord_map["recalc_result"] = {"status": "pending"}
@@ -1569,6 +1585,7 @@ def apply_edit_plan(
     )
     pre_cm_text: str | None = None
     pre_recalc_cm_sha: str | None = None
+    pre_cm_temps: list[str] = list(coord_map.get("round_temp_files") or ())
     # Re-verify workspace modeling lock ownership right before writing receipts or
     # publishing the staged workbook so a run that lost its lease never writes.
     try:
@@ -1580,6 +1597,8 @@ def apply_edit_plan(
     if cp_resolved is not None:
         cp_resolved.parent.mkdir(parents=True, exist_ok=True)
         pre_cm = _merge_coord_maps(prior_coord_map, coord_map) if prior_coord_map is not None else coord_map
+        pre_cm["run_id"] = norm_run_id
+        pre_cm_temps = list(pre_cm.get("round_temp_files") or ())
         pre_cm_text = json.dumps(pre_cm, indent=2, ensure_ascii=False) + "\n"
         pre_recalc_cm_sha = _sha256_text(pre_cm_text)
         # Write transition receipt BEFORE swapping cand/coord_map on disk so any
@@ -1604,6 +1623,17 @@ def apply_edit_plan(
         expected_in_place_sha256=base_sha if in_place else None,
     )
 
+    ok_read, read_msg = model_readable.check_workbook_readable(cand)
+    if not ok_read:
+        raise ValueError(f"published candidate workbook unreadable before recalc: {read_msg} ({cand})")
+
+    # Atomically write this round's coord_map.json BEFORE writing the publish receipt,
+    # so a verified publish receipt guarantees both candidate and coord_map.json belong to this round.
+    if cp_resolved is not None and pre_cm_text is not None:
+        tmp_cm = cp_resolved.with_name(f".{cp_resolved.name}.{edit_uid}.tmp")
+        tmp_cm.write_text(pre_cm_text, encoding="utf-8")
+        os.replace(tmp_cm, cp_resolved)
+
     pub_rcpt = _write_publish_receipt(
         model_path=cand,
         workspace_root=ws_root,
@@ -1613,16 +1643,10 @@ def apply_edit_plan(
         mode=coord_map["mode"],
         in_place=in_place,
         edit_uid=edit_uid,
+        coord_map_path=cp_resolved,
+        coord_map_sha256=pre_recalc_cm_sha,
+        temp_files=pre_cm_temps,
     )
-
-    ok_read, read_msg = model_readable.check_workbook_readable(cand)
-    if not ok_read:
-        raise ValueError(f"published candidate workbook unreadable before recalc: {read_msg} ({cand})")
-
-    if cp_resolved is not None and pre_cm_text is not None:
-        tmp_cm = cp_resolved.with_name(f".{cp_resolved.name}.{edit_uid}.tmp")
-        tmp_cm.write_text(pre_cm_text, encoding="utf-8")
-        os.replace(tmp_cm, cp_resolved)
 
     # Step 4: Temp-copy LibreOffice recalculation & selective non-error merge
     full_calc_fallback = False
@@ -1718,18 +1742,9 @@ def apply_edit_plan(
             os.replace(staged_post, cand)
 
     cand_sha = model_fingerprint.file_sha256(cand)
-    pub_rcpt = _write_publish_receipt(
-        model_path=cand,
-        workspace_root=ws_root,
-        model_sha256=cand_sha,
-        run_id=norm_run_id,
-        ticker=tk,
-        mode=coord_map["mode"],
-        in_place=in_place,
-        edit_uid=edit_uid,
-    )
+    coord_map["run_id"] = norm_run_id
     coord_map["candidate_sha256"] = cand_sha
-    coord_map["publish_receipt_path"] = str(pub_rcpt)
+    coord_map["publish_receipt_path"] = str(pub_rcpt_expected)
     coord_map["donor_cache_restored"] = True
     coord_map["full_calc_on_load_enabled_on_recalc_failure"] = full_calc_fallback
     coord_map["full_calc_on_load_enabled_on_skip_recalc"] = bool(skip_recalc and full_calc_fallback)
@@ -1740,7 +1755,9 @@ def apply_edit_plan(
 
     if prior_coord_map is not None:
         coord_map = _merge_coord_maps(prior_coord_map, coord_map)
+        coord_map["run_id"] = norm_run_id
 
+    final_cm_sha: str | None = None
     if cp_resolved is not None:
         cp_resolved.parent.mkdir(parents=True, exist_ok=True)
         final_cm_text = json.dumps(coord_map, indent=2, ensure_ascii=False) + "\n"
@@ -1758,6 +1775,20 @@ def apply_edit_plan(
         tmp_cm = cp_resolved.with_name(f".{cp_resolved.name}.{edit_uid}.tmp")
         tmp_cm.write_text(final_cm_text, encoding="utf-8")
         os.replace(tmp_cm, cp_resolved)
+
+    pub_rcpt = _write_publish_receipt(
+        model_path=cand,
+        workspace_root=ws_root,
+        model_sha256=cand_sha,
+        run_id=norm_run_id,
+        ticker=tk,
+        mode=coord_map["mode"],
+        in_place=in_place,
+        edit_uid=edit_uid,
+        coord_map_path=cp_resolved,
+        coord_map_sha256=final_cm_sha,
+        temp_files=list(coord_map.get("round_temp_files") or ()),
+    )
 
     return {
         "status": "ok",
@@ -1826,9 +1857,9 @@ def cleanup_round_artifacts(
 
     final_p = _resolve_in_ws(ledger.get("final_model_path"))
     final_sha = str(ledger.get("final_model_sha256") or "").strip().lower()
-    if final_p is None or not final_p.is_file() or not _in_model_dir(final_p):
+    if final_p is None or not final_p.is_file() or not _in_model_dir(final_p) or not final_sha:
         return {"status": "skipped", "cleaned": []}
-    if final_sha and model_fingerprint.file_sha256(final_p).lower() != final_sha:
+    if model_fingerprint.file_sha256(final_p).lower() != final_sha:
         return {"status": "skipped", "cleaned": []}
 
     protected: set[Path] = {final_p}
@@ -1836,23 +1867,36 @@ def cleanup_round_artifacts(
     if base_p is not None:
         protected.add(base_p)
 
-    # 1. Identify superseded intermediate candidate versions created in THIS round
+    # 1. Identify superseded intermediate candidates strictly via verified THIS-run publish receipts
+    #    (never blindly delete legacy candidates carried in ledger["rounds"], and never fuzzy-glob).
     superseded_candidates: set[Path] = set()
-    round_stems: set[str] = {final_p.stem}
+    temp_targets: set[Path] = set()
     ledger_run_id = str(ledger.get("run_id") or "").strip()
 
-    for rnd in ledger.get("rounds") or ():
-        if not isinstance(rnd, dict):
-            continue
-        rp = _resolve_in_ws(rnd.get("candidate_path"))
-        if rp is None or not _in_model_dir(rp):
-            continue
-        round_stems.add(rp.stem)
-        if rp not in protected:
-            superseded_candidates.add(rp)
+    def _collect_registered_temps(raw_items: Any) -> None:
+        for raw_t in raw_items or ():
+            tp = _resolve_in_ws(raw_t)
+            if (
+                tp is not None
+                and tp not in protected
+                and _in_model_dir(tp)
+                and _PRE_OPENPYXL_NAME_RE.match(tp.name)
+            ):
+                temp_targets.add(tp)
 
-    # Also catch intermediate versions written under the SAME non-empty run_id
-    # (e.g. workflow wrote v02 with run_id=X, then manual continuation wrote v03 with run_id=X).
+    def _receipt_matches_file_sha(rdoc: dict[str, Any], target_sha: str) -> bool:
+        r_sha = str(rdoc.get("candidate_sha256") or "").strip().lower()
+        if r_sha == target_sha:
+            return True
+        pt = rdoc.get("pending_transition")
+        if (
+            isinstance(pt, dict)
+            and str(pt.get("pre_model_sha256") or "").strip().lower() == r_sha
+            and str(pt.get("post_model_sha256") or "").strip().lower() == target_sha
+        ):
+            return True
+        return False
+
     if ledger_run_id:
         for rcpt in sorted(model_dir.glob(".*.publish-receipt.json")):
             if not rcpt.is_file():
@@ -1867,13 +1911,19 @@ def cleanup_round_artifacts(
                 continue
             cand_raw = rdoc.get("candidate_path") or rdoc.get("candidate_abs_path")
             cp = _resolve_in_ws(cand_raw)
-            if cp is not None and _in_model_dir(cp):
-                round_stems.add(cp.stem)
-                if cp not in protected:
-                    superseded_candidates.add(cp)
+            if cp is None or not _in_model_dir(cp) or not cp.is_file():
+                continue
+            if publish_receipt_path(cp).resolve() != rcpt.resolve():
+                continue
+            actual_sha = model_fingerprint.file_sha256(cp).lower()
+            if not _receipt_matches_file_sha(rdoc, actual_sha):
+                continue
+            _collect_registered_temps(rdoc.get("temp_files"))
+            if cp not in protected:
+                superseded_candidates.add(cp)
 
-    # 2. Identify .<name>-pre-openpyxl-*.xlsx temp files created in THIS round
-    temp_targets: set[Path] = set()
+    # 2. Collect explicitly registered .<name>-pre-openpyxl-*.xlsx temp files ONLY from
+    #    this round's verified coord_map.json (no filename globbing!).
     coord_map_path = dump_dir / "coord_map.json"
     if coord_map_path.is_file():
         try:
@@ -1881,21 +1931,17 @@ def cleanup_round_artifacts(
         except Exception:
             cm = None
         if isinstance(cm, dict):
-            for raw_t in [*(cm.get("round_temp_files") or ()), cm.get("cache_donor_path")]:
-                tp = _resolve_in_ws(raw_t)
-                if (
-                    tp is not None
-                    and tp not in protected
-                    and _in_model_dir(tp)
-                    and _PRE_OPENPYXL_NAME_RE.match(tp.name)
-                ):
-                    temp_targets.add(tp)
-
-    for stem in round_stems:
-        for tp in model_dir.glob(f".*-pre-openpyxl-{stem}.*.xlsx"):
-            resolved_tp = tp.resolve()
-            if resolved_tp not in protected and _in_model_dir(resolved_tp):
-                temp_targets.add(resolved_tp)
+            cm_cand_sha = str(cm.get("candidate_sha256") or "").strip().lower()
+            cm_run_id = str(cm.get("run_id") or "").strip()
+            cm_belongs_to_round = (
+                cm_cand_sha == final_sha
+                and (
+                    (bool(ledger_run_id) and cm_run_id == ledger_run_id)
+                    or (not ledger_run_id and not cm_run_id)
+                )
+            )
+            if cm_belongs_to_round:
+                _collect_registered_temps([*(cm.get("round_temp_files") or ()), cm.get("cache_donor_path")])
 
     # 3. Perform deletions strictly inside model/
     cleaned: list[str] = []

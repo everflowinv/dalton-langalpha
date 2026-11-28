@@ -477,9 +477,16 @@ async def run_workflow_script(
             host.log(str(message)[:_HOST_TEXT_LIMIT])
 
         # DALTON-HOOK(modeling-probe): optional deterministic host-side disk probe
-        # and last-child error classifier (never dispatches an LLM subagent).
-        host_probe_fn = getattr(host, "probe_model_candidate", None)
-        host_last_err_fn = getattr(host, "last_dispatch_error", None)
+        # and last-child error classifier — registered ONLY for supported Dalton
+        # modeling workflows (host.allow_modeling_host_calls is True).
+        allow_modeling_host = bool(getattr(host, "allow_modeling_host_calls", False))
+        host_probe_fn = (
+            getattr(host, "probe_model_candidate", None) if allow_modeling_host else None
+        )
+        host_last_err_fn = (
+            getattr(host, "last_dispatch_error", None) if allow_modeling_host else None
+        )
+        from src.dalton.workflows.journal import engine_safe
 
         async def _host_probe_model_candidate(spec: dict[str, Any] | None = None) -> Any:
             future = asyncio.run_coroutine_threadsafe(
@@ -487,16 +494,18 @@ async def run_workflow_script(
             )
             try:
                 result = await asyncio.wrap_future(future)
-                return {"ok": True, "value": result}
+                return engine_safe({"ok": True, "value": result})
             except asyncio.CancelledError:
                 future.cancel()
                 raise
             except Exception as error:
-                return {"ok": False, "error": str(error)}
+                return engine_safe(
+                    {"ok": False, "error": str(error) or type(error).__name__}
+                )
 
         def _host_last_dispatch_error(label: Any) -> Any:
             try:
-                return host_last_err_fn(str(label or ""))
+                return engine_safe(host_last_err_fn(str(label or "")))
             except Exception:
                 return None
 

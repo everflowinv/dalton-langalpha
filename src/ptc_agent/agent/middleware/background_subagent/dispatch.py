@@ -173,27 +173,40 @@ async def dispatch_background_subagent(
     target_client = (
         model_client_for(subagent_type) if callable(model_client_for) else None
     ) or getattr(subagent_graph, "default_model", None)
+    check_quota_detail = getattr(mw, "check_dispatch_quota_detail", None)
     check_quota = getattr(mw, "check_dispatch_quota", None)
-    if callable(check_quota):
+    quota_reason: str | None = None
+    if callable(check_quota_detail) and "check_dispatch_quota" not in getattr(mw, "__dict__", {}):
+        quota_msg, quota_reason = await check_quota_detail(
+            subagent_type, user_id=user_id, client=target_client
+        )
+    elif callable(check_quota):
         quota_msg = await check_quota(
             subagent_type, user_id=user_id, client=target_client
         )
     elif target_client is not None:
         from ptc_agent.agent.middleware.model_resilience import (
-            check_oauth_quota_cooldown,
+            check_oauth_quota_cooldown_info,
         )
 
-        quota_msg = await check_oauth_quota_cooldown(target_client, user_id=user_id)
+        quota_msg, quota_reason = await check_oauth_quota_cooldown_info(
+            target_client, user_id=user_id
+        )
     else:
         quota_msg = None
     fallback_runs_on: Any = None  # DALTON-HOOK(subagent-quota-fallback)
     if quota_msg:
         # DALTON-HOOK(subagent-quota-fallback): switch to the next usable model
-        # in the configured fallback chain instead of failing on cooldown.
+        # in the configured fallback chain ONLY on explicit quota/balance
+        # exhaustion (never on ordinary rate_limited throttling).
         if callable(graph_on):
             from src.dalton.llm.subagent_quota_fallback import (
+                is_quota_fallback_eligible,
                 resolve_subagent_quota_fallback,
             )
+
+            if not is_quota_fallback_eligible(quota_reason, quota_msg):
+                raise SpawnError(quota_msg)
 
             model_name_for = getattr(mw, "model_name_for", None)
             failed_model_name = (
@@ -205,6 +218,7 @@ async def dispatch_background_subagent(
                 failed_client=target_client,
                 failed_model_name=failed_model_name,
                 quota_msg=quota_msg,
+                cooldown_reason=quota_reason,
                 user_id=user_id,
             )
             if fallback_tm is not None:

@@ -598,6 +598,11 @@ ALLOWED_HOOKS=(
   # Modeling v2 P0-b: per-workspace exclusive modeling lock at RunWorkflow / WorkflowDriver
   # entry for company-model, earnings-deep-update (with model_path), and full-coverage.
   "modeling-lock"
+  # Modeling v2 P0-b: deterministic host-side candidate disk probe (no LLM dispatch),
+  # canonical child dispatch error classification, and pre-dispatch subagent quota fallback.
+  "modeling-probe"
+  "modeling-error-class"
+  "subagent-quota-fallback"
   # Personal calendar & mail integrations Batch 1 (r1): START/HTTP/Fork purge gates,
   # FOR SHARE dual-generation writeback fences (replay, search, transcripts), closed-range
   # search guard & truncate/fork clipping, startup purge resume, and callback query redaction.

@@ -1,12 +1,13 @@
 """Pre-dispatch quota-cooldown fallback for background subagents.
 
-When a subagent's default model is in an active Redis quota cooldown (e.g. 402
-balance exhausted, 429 subscription plan limit, or rate-limit cooldown), walk
-the configured fallback chain (respecting ``TaskModelGate`` / team model
-catalog / policy / credentials) and pick the first usable candidate that is not
-itself in cooldown. Never silently retry the cooled-down model; when no usable
-fallback exists, return a clear error describing both the cooldown and the
-exhausted fallback chain.
+When a subagent's default model is in an active Redis quota/balance exhaustion
+cooldown (``out_of_credit``, ``quota_exceeded``, ``plan_limit``, ``plan_excludes``
+— never ordinary ``rate_limited`` throttling), walk the configured fallback chain
+(respecting ``TaskModelGate`` / team model catalog / policy / credentials) and
+pick the first usable candidate that is not itself in cooldown. Never silently
+retry the cooled-down model; when no usable fallback exists (including an empty
+fallback list), return a clear error describing both the cooldown and the
+absence/exhaustion of fallback models.
 """
 
 from __future__ import annotations
@@ -17,9 +18,38 @@ from typing import Any
 import structlog
 
 from ptc_agent.config.agent import TaskAsk, TaskModel, TaskModelRefused
+from src.dalton.workflows.modeling_probe import classify_workflow_error
 from src.llms.model_identity import api_model_id, catalog_model
 
 logger = structlog.get_logger(__name__)
+
+# Structured Redis refusal reasons that represent quota / balance exhaustion and
+# therefore qualify for pre-dispatch model fallback. Ordinary ``rate_limited``
+# throttling is intentionally excluded.
+QUOTA_FALLBACK_REASONS: frozenset[str] = frozenset(
+    {
+        "out_of_credit",
+        "quota_exceeded",
+        "plan_limit",
+        "plan_excludes",
+    }
+)
+
+
+def is_quota_fallback_eligible(
+    reason: str | None,
+    quota_msg: str | None = None,
+) -> bool:
+    """Return True iff the cooldown represents quota/balance exhaustion (not ordinary rate limiting)."""
+    if isinstance(reason, str) and reason.strip():
+        return reason.strip().lower() in QUOTA_FALLBACK_REASONS
+    text = str(quota_msg or "").strip()
+    if not text:
+        return False
+    low = text.lower()
+    if "请求频率限制" in text or "rate_limited" in low or "rate limit" in low:
+        return False
+    return classify_workflow_error(None, text) == "quota_exhausted"
 
 
 def _client_model_name(client: Any, fallback_name: str = "") -> str:
@@ -78,19 +108,23 @@ async def resolve_subagent_quota_fallback(
     failed_client: Any,
     failed_model_name: str,
     quota_msg: str,
+    cooldown_reason: str | None = None,
     user_id: str | None = None,
 ) -> tuple[TaskModel | None, str]:
     """Find the first non-cooled-down fallback ``TaskModel`` for a subagent dispatch.
 
     Returns ``(fallback_task_model, "")`` on success, or ``(None, error_message)``
-    when no usable fallback is configured or available.
+    when the cooldown is not eligible for fallback or no usable fallback is available.
     """
     from ptc_agent.agent.middleware.model_resilience import check_oauth_quota_cooldown
+
+    if not is_quota_fallback_eligible(cooldown_reason, quota_msg):
+        return None, quota_msg
 
     failed_name = _client_model_name(failed_client, failed_model_name)
     candidates, clients_by_name = _candidate_names_and_clients(mw, failed_name)
     if not candidates:
-        return None, quota_msg
+        return None, f"{quota_msg}（当前无可用回退模型）"
 
     task_models = getattr(mw, "task_models", None)
     tried_details: list[str] = []

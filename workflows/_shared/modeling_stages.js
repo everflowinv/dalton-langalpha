@@ -245,12 +245,13 @@ function _mHasPath(files, target, workspaceDir) {
 }
 
 const _mLastErrorByLabel = {}
+const _MODEL_HTTP_402_RE = /(?:(?:http|status(?:_code)?|error(?:[\s_]+code)?|code)\s*[:=#]?\s*402\b|\b402\s+payment\s+required\b)/i
 
 function _mClassifyError(status, errText) {
   const st = String(status || '').trim().toLowerCase()
   const err = String(errText || '').trim().toLowerCase()
   if (
-    err.includes('402') ||
+    _MODEL_HTTP_402_RE.test(err) ||
     err.includes('balance exhausted') ||
     err.includes('usage balance exhausted') ||
     err.includes('out_of_credit') ||
@@ -403,7 +404,8 @@ async function _mProbeCandidateOnDisk(
   dispatchLabel = null,
   boundRunDir = null,
   boundResumedFrom = null,
-  transitionReceiptPath = null
+  transitionReceiptPath = null,
+  coordMapPath = null
 ) {
   const norm = _mNormPath(candidatePath, W)
   const wantRunId = typeof expectedRunId === 'string' && expectedRunId.trim() ? expectedRunId.trim() : ''
@@ -412,6 +414,7 @@ async function _mProbeCandidateOnDisk(
   const runDirNorm = _mNormPath(boundRunDir, W) || ''
   const resumedFromNorm = _mNormPath(boundResumedFrom, W) || ''
   const trRcptNorm = _mNormPath(transitionReceiptPath, W) || ''
+  const cmNorm = _mNormPath(coordMapPath, W) || ''
   if (!norm) {
     return {
       verified: true,
@@ -451,6 +454,7 @@ async function _mProbeCandidateOnDisk(
         bound_run_dir: runDirNorm || null,
         bound_resumed_from: resumedFromNorm || null,
         transition_receipt_path: trRcptNorm || null,
+        coord_map_path: cmNorm || null,
       })
       if (hostRes && typeof hostRes === 'object') {
         const verified = Boolean(hostRes.verified)
@@ -492,7 +496,7 @@ async function _mProbeCandidateOnDisk(
     }
   }
   const pyCode = [
-    `import json, pathlib, re, sys`,
+    `import hashlib, json, pathlib, re, sys`,
     `sys.path.insert(0, '.agents/skills/dalton-model/scripts')`,
     `import model_readable, model_fingerprint, model_edit`,
     `p = pathlib.Path(sys.argv[1])`,
@@ -502,6 +506,7 @@ async function _mProbeCandidateOnDisk(
     `run_dir_arg = sys.argv[5].strip() if len(sys.argv) > 5 else ''`,
     `resumed_from_arg = sys.argv[6].strip() if len(sys.argv) > 6 else ''`,
     `tr_rcpt_arg = sys.argv[7].strip() if len(sys.argv) > 7 else ''`,
+    `cm_arg = sys.argv[8].strip() if len(sys.argv) > 8 else ''`,
     `ex = p.is_file()`,
     `ok, _msg = model_readable.check_workbook_readable(p) if ex else (False, 'missing')`,
     `sha = model_fingerprint.file_sha256(p) if ok else None`,
@@ -589,19 +594,41 @@ async function _mProbeCandidateOnDisk(
     `        rp = model_edit.publish_receipt_path(p)`,
     `        if rp.is_file():`,
     `            try:`,
+    `                ws_root_tr = pathlib.Path('.').resolve()`,
     `                rd = json.loads(rp.read_text(encoding='utf-8'))`,
     `                receipt_rid = rd.get('run_id') if isinstance(rd, dict) else None`,
     `                r_sha = str(rd.get('candidate_sha256') or '').strip().lower() if isinstance(rd, dict) else ''`,
     `                r_abs = rd.get('candidate_abs_path') if isinstance(rd, dict) else None`,
     `                r_rel = str(rd.get('candidate_path') or '').lstrip('./') if isinstance(rd, dict) else ''`,
     `                path_ok = (r_rel == sys.argv[1].lstrip('./')) or (isinstance(r_abs, str) and pathlib.Path(r_abs).resolve() == p.resolve())`,
-    `                sha_ok = (r_sha == sha.lower())`,
-    `                if not sha_ok and r_sha:`,
+    `                cm_sha = None`,
+    `                r_cm_sha = ''`,
+    `                cm_meta_ok = True`,
+    `                if cm_arg:`,
+    `                    cm_meta_ok = False`,
+    `                    cmp = pathlib.Path(cm_arg)`,
+    `                    if cmp.is_file() and cmp.resolve().is_relative_to(ws_root_tr):`,
+    `                        cm_raw = cmp.read_bytes()`,
+    `                        cm_sha = hashlib.sha256(cm_raw).hexdigest().lower()`,
+    `                        cm_doc = json.loads(cm_raw.decode('utf-8'))`,
+    `                        r_cm_sha = str(rd.get('coord_map_sha256') or '').strip().lower() if isinstance(rd, dict) else ''`,
+    `                        r_cm_rel = str(rd.get('coord_map_path') or '').lstrip('./') if isinstance(rd, dict) else ''`,
+    `                        r_cm_abs = rd.get('coord_map_abs_path') if isinstance(rd, dict) else None`,
+    `                        cm_path_ok = (r_cm_rel == cm_arg.lstrip('./')) or (isinstance(r_cm_abs, str) and pathlib.Path(r_cm_abs).resolve() == cmp.resolve())`,
+    `                        cm_rid = str(cm_doc.get('run_id') or '').strip() if isinstance(cm_doc, dict) else ''`,
+    `                        cm_meta_ok = bool(isinstance(cm_doc, dict) and cm_rid in allowed_rids and cm_path_ok and bool(re.fullmatch(r'[0-9a-f]{64}', r_cm_sha)))`,
+    `                sha_ok = (r_sha == sha.lower()) and (not cm_arg or (cm_meta_ok and r_cm_sha == cm_sha))`,
+    `                if not sha_ok and r_sha and (not cm_arg or cm_meta_ok):`,
     `                    pt = rd.get('pending_transition') if isinstance(rd, dict) else None`,
     `                    if isinstance(pt, dict) and str(pt.get('pre_model_sha256') or '').strip().lower() == r_sha and str(pt.get('post_model_sha256') or '').strip().lower() == sha.lower():`,
-    `                        sha_ok = True`,
-    `                if not sha_ok and r_sha:`,
-    `                    ws_root_tr = pathlib.Path('.').resolve()`,
+    `                        if not cm_arg:`,
+    `                            sha_ok = True`,
+    `                        else:`,
+    `                            pt_pre_cm = str(pt.get('pre_coord_map_sha256') or '').strip().lower()`,
+    `                            pt_post_cm = str(pt.get('post_coord_map_sha256') or '').strip().lower()`,
+    `                            if r_cm_sha == cm_sha or (pt_pre_cm == r_cm_sha and pt_post_cm == cm_sha):`,
+    `                                sha_ok = True`,
+    `                if not sha_ok and r_sha and (not cm_arg or cm_meta_ok):`,
     `                    tr_paths = []`,
     `                    if tr_rcpt_arg:`,
     `                        tr_paths.append(pathlib.Path(tr_rcpt_arg))`,
@@ -623,25 +650,47 @@ async function _mProbeCandidateOnDisk(
     `                            raw_trs = tr_doc.get('transitions')`,
     `                            trs = [t for t in raw_trs if isinstance(t, dict)] if isinstance(raw_trs, list) else []`,
     `                            if not trs and tr_doc.get('pre_snapshot_model_sha256') and tr_doc.get('post_snapshot_model_sha256'):`,
-    `                                trs = [{'pre_model_sha256': tr_doc.get('pre_snapshot_model_sha256'), 'post_model_sha256': tr_doc.get('post_snapshot_model_sha256')}]`,
-    `                            frontier = {r_sha}`,
-    `                            for t in trs:`,
-    `                                pre_m = str(t.get('pre_model_sha256') or '').strip().lower()`,
-    `                                post_m = str(t.get('post_model_sha256') or '').strip().lower()`,
-    `                                if pre_m and pre_m in frontier and post_m:`,
-    `                                    frontier.add(post_m)`,
-    `                            if sha.lower() in frontier:`,
-    `                                sha_ok = True`,
+    `                                trs = [{'pre_model_sha256': tr_doc.get('pre_snapshot_model_sha256'), 'post_model_sha256': tr_doc.get('post_snapshot_model_sha256'), 'pre_coord_map_sha256': tr_doc.get('pre_coord_map_sha256'), 'post_coord_map_sha256': tr_doc.get('post_coord_map_sha256')}]`,
+    `                            if cm_arg:`,
+    `                                frontier = {(r_sha, r_cm_sha)}`,
+    `                                for t in trs:`,
+    `                                    pre_m = str(t.get('pre_model_sha256') or '').strip().lower()`,
+    `                                    post_m = str(t.get('post_model_sha256') or '').strip().lower()`,
+    `                                    pre_cm = str(t.get('pre_coord_map_sha256') or '').strip().lower()`,
+    `                                    post_cm = str(t.get('post_coord_map_sha256') or '').strip().lower()`,
+    `                                    if not pre_m or not post_m:`,
+    `                                        continue`,
+    `                                    adds = set()`,
+    `                                    for fm, fcm in frontier:`,
+    `                                        if fm != pre_m:`,
+    `                                            continue`,
+    `                                        if pre_cm and post_cm:`,
+    `                                            if fcm == pre_cm:`,
+    `                                                adds.add((post_m, post_cm))`,
+    `                                        else:`,
+    `                                            adds.add((post_m, fcm))`,
+    `                                    frontier.update(adds)`,
+    `                                if (sha.lower(), cm_sha) in frontier:`,
+    `                                    sha_ok = True`,
+    `                            else:`,
+    `                                frontier = {r_sha}`,
+    `                                for t in trs:`,
+    `                                    pre_m = str(t.get('pre_model_sha256') or '').strip().lower()`,
+    `                                    post_m = str(t.get('post_model_sha256') or '').strip().lower()`,
+    `                                    if pre_m and pre_m in frontier and post_m:`,
+    `                                        frontier.add(post_m)`,
+    `                                if sha.lower() in frontier:`,
+    `                                    sha_ok = True`,
     `                        except Exception:`,
     `                            continue`,
-    `                run_matched = bool(receipt_rid in allowed_rids and sha_ok and path_ok)`,
+    `                run_matched = bool(receipt_rid in allowed_rids and sha_ok and path_ok and (not cm_arg or cm_meta_ok))`,
     `            except Exception:`,
     `                run_matched = False`,
     `print(json.dumps({'path': sys.argv[1], 'exists': ex, 'readable': bool(ok), 'model_sha256': sha, 'run_matched': run_matched, 'receipt_run_id': receipt_rid}))`,
   ].join('\n')
   const prompt = [
     `只读核验候选模型 ${norm} 是否已落盘、可读${wantRunId ? `且由本轮（run_id=${wantRunId}，或经日志复用的续跑链）发布` : ''}（不修改任何文件）。`,
-    `在 Bash 执行：\n\`\`\`bash\npython3 - "${norm}" "${wantRunId}" "${progNorm}" "${dispLbl}" "${runDirNorm}" "${resumedFromNorm}" "${trRcptNorm}" <<'PY'\n${pyCode}\nPY\n\`\`\`\n将输出 JSON 的 path、exists、readable、model_sha256、run_matched、receipt_run_id 字段原样回传。`,
+    `在 Bash 执行：\n\`\`\`bash\npython3 - "${norm}" "${wantRunId}" "${progNorm}" "${dispLbl}" "${runDirNorm}" "${resumedFromNorm}" "${trRcptNorm}" "${cmNorm}" <<'PY'\n${pyCode}\nPY\n\`\`\`\n将输出 JSON 的 path、exists、readable、model_sha256、run_matched、receipt_run_id 字段原样回传。`,
   ].join('\n')
   const probeOpts = {
     agentType: 'dalton-evidence',
@@ -1250,7 +1299,8 @@ async function runModelingPipeline(ctx) {
     '模型构建与落盘',
     serverRun.runDir,
     serverRun.resumedFrom,
-    transitionReceiptPath
+    transitionReceiptPath,
+    coordMapPath
   )
   const effectiveStage2aErr = stage2aErr || (diskProbe && diskProbe.dispatch_error) || null
   if (diskProbe.verified && diskProbe.readable && diskProbe.model_sha256 && diskProbe.run_matched) {
@@ -1331,14 +1381,45 @@ async function runModelingPipeline(ctx) {
   if (!stage2b) {
     _mPushUnique(failedStages, 'consensus')
   } else {
+    // 候选路径固定使用预先绑定的 candidatePath，绝不接受子任务自报路径或哈希替换；
+    // 一致预期快照/返工原地改动后重新确定性核验已绑定候选的发布回执、坐标映射与实测哈希。
     const s2bCand = _mNormPath(stage2b.candidate_path, W)
-    if (s2bCand && _mHasPath(stage2b.files, s2bCand, W)) {
-      candidatePath = s2bCand
+    const s2bPathMismatch = Boolean(s2bCand && s2bCand !== candidatePath)
+    if (s2bPathMismatch) {
+      log(`[modeling] 一致预期对照子任务自报路径 ${s2bCand} 与已绑定路径 ${candidatePath} 不一致，已忽略自报路径并按已绑定路径核验`)
+      _mPushUnique(failedStages, 'consensus')
     }
-    modelSha = _mValidSha(stage2b.model_sha256) || modelSha
+    const s2bProbe = await _mProbeCandidateOnDisk(
+      candidatePath,
+      W,
+      p2,
+      '核验候选落盘',
+      runId,
+      true,
+      progressPath,
+      '模型构建与落盘',
+      serverRun.runDir,
+      serverRun.resumedFrom,
+      transitionReceiptPath,
+      coordMapPath
+    )
+    if (s2bProbe.verified && s2bProbe.readable && s2bProbe.model_sha256 && s2bProbe.run_matched) {
+      modelSha = s2bProbe.model_sha256
+    } else if (s2bProbe.verified && !s2bProbe.readable) {
+      return failUnusable('一致预期对照后已绑定候选模型不可读，无法交付', [...failedStages, 'consensus'], {
+        baseline_path: baselinePath,
+        baseline_sha256: baselineSha,
+        consensus_path: consensusPath,
+        artifacts,
+        run_id: runId,
+      })
+    } else {
+      log(`[modeling] 一致预期对照后对已绑定候选 ${candidatePath} 重新核验未通过，保留原核验哈希并记 consensus 降级`)
+      _mPushUnique(failedStages, 'consensus')
+    }
     if (stage2b.recalc_status === 'recalc_failed') _mPushUnique(failedStages, 'recalc')
-    const consMdOk = _mHasPath(stage2b.files, consensusMdPath, W)
-    const consJsonOk = _mHasPath(stage2b.files, consensusJsonPath, W)
+    const consMdOk = !s2bPathMismatch && _mHasPath(stage2b.files, consensusMdPath, W)
+    const consJsonOk = !s2bPathMismatch && _mHasPath(stage2b.files, consensusJsonPath, W)
     if (stage2b.consensus_diff_generated === false || !consMdOk || !consJsonOk) {
       _mPushUnique(failedStages, 'consensus')
     }
@@ -1419,7 +1500,7 @@ async function runModelingPipeline(ctx) {
         phaseLabel: chkPhase,
       })
       runId = fb.run_id || runId
-      modelSha = fb.model_sha256 || modelSha
+      modelSha = modelSha || fb.model_sha256
       for (const a of fb.artifacts) _mPushUnique(artifacts, a)
       if (!fb.ok || fb.final_status === 'failed_unusable') {
         return failUnusable('降级账本与未决清单未确认落盘，无法判定可交付', failedStages, {
@@ -1449,7 +1530,7 @@ async function runModelingPipeline(ctx) {
       })
     }
 
-    modelSha = _mValidSha(chk.model_sha256) || modelSha
+    modelSha = modelSha || _mValidSha(chk.model_sha256)
     actionableIssues = Array.isArray(chk.actionable_issues) ? chk.actionable_issues : []
     openByClass = {
       actionable: actionableIssues,
@@ -1496,12 +1577,17 @@ async function runModelingPipeline(ctx) {
         schema: _MODEL_FIX_SCHEMA,
       })
 
+      // 候选路径始终固定为已绑定的 candidatePath，绝不接受修改子任务自报其他路径替换；
+      // 若子任务自报路径与已绑定路径不符则直接拒绝，否则仅对已绑定路径重新核验回执、坐标映射与实测哈希。
       const rawFixCand = fixRes ? _mNormPath(fixRes.candidate_path, W) : null
-      const fixCand = rawFixCand ? _mValidModelOutPath(rawFixCand, baselinePath, W) : null
+      const fixPathMismatch = Boolean(rawFixCand && rawFixCand !== candidatePath)
+      if (fixPathMismatch) {
+        log(`[modeling] 第 ${fixRounds} 轮模型修改自报路径 ${rawFixCand} 与已绑定路径 ${candidatePath} 不一致，拒绝替换候选`)
+      }
       const fixProbe =
-        fixRes && fixCand && _mHasPath(fixRes.files, fixCand, W)
+        fixRes && !fixPathMismatch
           ? await _mProbeCandidateOnDisk(
-              fixCand,
+              candidatePath,
               W,
               fixPhase,
               '核验候选落盘',
@@ -1511,7 +1597,8 @@ async function runModelingPipeline(ctx) {
               `模型修改 ${fixRounds}`,
               serverRun.runDir,
               serverRun.resumedFrom,
-              transitionReceiptPath
+              transitionReceiptPath,
+              coordMapPath
             )
           : null
       const fixVerified = Boolean(
@@ -1525,13 +1612,15 @@ async function runModelingPipeline(ctx) {
           fixProbe && fixProbe.error_category
             ? _mErrorCategoryLabel(fixProbe.error_category)
             : '核验失败'
-        const fixFailReason = !fixProbe
-          ? `第 ${fixRounds} 轮模型修改${fixErrLabel}，已保留上一可读候选并降级交付`
-          : (!fixProbe.verified
-              ? `第 ${fixRounds} 轮模型修改候选未核验（${runId ? `候选核验${fixProbeLabel}` : '缺少本轮 run_id'}），不采纳新候选，已保留上一可读候选并降级交付`
-              : (fixProbe.exists && !fixProbe.run_matched
-                  ? `第 ${fixRounds} 轮模型修改候选发布回执不匹配本轮 run_id，不采纳新候选，已保留上一可读候选并降级交付`
-                  : `第 ${fixRounds} 轮模型修改未产出可读候选，已保留上一可读候选并降级交付`))
+        const fixFailReason = fixPathMismatch
+          ? `第 ${fixRounds} 轮模型修改自报路径与已绑定路径不一致，已拒绝替换并保留已绑定候选降级交付`
+          : (!fixProbe
+              ? `第 ${fixRounds} 轮模型修改${fixErrLabel}，已保留上一可读候选并降级交付`
+              : (!fixProbe.verified
+                  ? `第 ${fixRounds} 轮模型修改候选未核验（${runId ? `候选核验${fixProbeLabel}` : '缺少本轮 run_id'}），不采纳新候选，已保留上一可读候选并降级交付`
+                  : (fixProbe.exists && !fixProbe.run_matched
+                      ? `第 ${fixRounds} 轮模型修改候选发布回执不匹配本轮 run_id，不采纳新候选，已保留上一可读候选并降级交付`
+                      : `第 ${fixRounds} 轮模型修改未产出可读候选，已保留上一可读候选并降级交付`)))
         const fb = await writeFallbackLedger({
           workspaceDir: W,
           ticker: T,
@@ -1549,7 +1638,7 @@ async function runModelingPipeline(ctx) {
           phaseLabel: fixPhase,
         })
         runId = fb.run_id || runId
-        modelSha = fb.model_sha256 || modelSha
+        modelSha = modelSha || fb.model_sha256
         for (const a of fb.artifacts) _mPushUnique(artifacts, a)
         if (!fb.ok || fb.final_status === 'failed_unusable') {
           return failUnusable('修改阶段超时且降级账本未确认落盘', failedStages, {
@@ -1568,7 +1657,6 @@ async function runModelingPipeline(ctx) {
         break
       }
 
-      candidatePath = fixCand
       modelSha = fixProbe.model_sha256
       if (fixRes.recalc_status === 'recalc_failed') _mPushUnique(failedStages, 'recalc')
       if (fixRes.consensus_diff_generated === false) _mPushUnique(failedStages, 'consensus')
@@ -1623,7 +1711,7 @@ async function runModelingPipeline(ctx) {
         phaseLabel: deltaPhase,
       })
       runId = fb.run_id || runId
-      modelSha = fb.model_sha256 || modelSha
+      modelSha = modelSha || fb.model_sha256
       for (const a of fb.artifacts) _mPushUnique(artifacts, a)
       if (!fb.ok || fb.final_status === 'failed_unusable') {
         return failUnusable('model-delta.md 缺失且降级账本未确认落盘', failedStages, {
@@ -1836,7 +1924,8 @@ async function reviseModelForReport(ctx) {
     editRes ? '模型联动修订' : null,
     serverRun.runDir,
     serverRun.resumedFrom,
-    transitionReceiptPath
+    transitionReceiptPath,
+    coordMapPath
   )
   if (diskProbe.verified && diskProbe.readable && diskProbe.model_sha256 && diskProbe.run_matched) {
     nextPath = plannedNextPath
@@ -2069,7 +2158,7 @@ async function reviseModelForReport(ctx) {
       phaseLabel,
     })
     runId = fb.run_id || runId
-    nextSha = fb.model_sha256 || nextSha
+    nextSha = nextSha || fb.model_sha256
     const arts = currentArtifacts.filter((p) => {
       const n = _mNormPath(p, W)
       if (n === _mNormPath(checkMdPath, W)) return false
@@ -2126,7 +2215,7 @@ async function reviseModelForReport(ctx) {
     }
   }
 
-  nextSha = _mValidSha(chk.model_sha256) || nextSha
+  nextSha = nextSha || _mValidSha(chk.model_sha256)
   const arts = currentArtifacts.filter((p) => {
     const n = _mNormPath(p, W)
     if (!consMdOk && n === _mNormPath(consensusMdPath, W)) return false

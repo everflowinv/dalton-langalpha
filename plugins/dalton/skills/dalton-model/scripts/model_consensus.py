@@ -880,11 +880,16 @@ def write_consensus_snapshot(
                         if not rcpt_trs or rcpt_trs[-1] != prior_tr_item:
                             rcpt_trs.append(prior_tr_item)
                         staged_rcpt_doc["candidate_sha256"] = pre_model_sha.lower()
+                        prior_post_cm = str(prior_pt.get("post_coord_map_sha256") or "").strip().lower()
+                        if prior_post_cm:
+                            staged_rcpt_doc["coord_map_sha256"] = prior_post_cm
                         staged_rcpt_doc["transitions"] = rcpt_trs
                     staged_rcpt_doc["pending_transition"] = {
                         "op": "write_snapshot",
                         "pre_model_sha256": pre_model_sha.lower(),
                         "post_model_sha256": new_sha.lower(),
+                        "pre_coord_map_sha256": pre_cm_sha.lower() if pre_cm_sha else None,
+                        "post_coord_map_sha256": post_cm_sha.lower() if post_cm_sha else None,
                         "transition_receipt_path": str(receipt_path) if receipt_path is not None else None,
                     }
                     tmp_pre_rcpt = pub_rcpt.with_name(f".{pub_rcpt.name}.{os.getpid()}.pre.tmp")
@@ -896,6 +901,16 @@ def write_consensus_snapshot(
 
                     committed_rcpt_doc = dict(staged_rcpt_doc)
                     committed_rcpt_doc["candidate_sha256"] = new_sha.lower()
+                    if post_cm_sha:
+                        committed_rcpt_doc["coord_map_sha256"] = post_cm_sha.lower()
+                    if cp_obj is not None:
+                        cm_abs = cp_obj.expanduser().resolve()
+                        if ws_root is not None:
+                            try:
+                                committed_rcpt_doc["coord_map_path"] = cm_abs.relative_to(ws_root).as_posix()
+                            except ValueError:
+                                committed_rcpt_doc["coord_map_path"] = cm_abs.name
+                        committed_rcpt_doc["coord_map_abs_path"] = str(cm_abs)
                     committed_rcpt_doc.pop("pending_transition", None)
                     tr_item = {
                         "op": "write_snapshot",
@@ -908,6 +923,12 @@ def write_consensus_snapshot(
                     committed_rcpt_doc["transitions"] = final_trs
 
         os.replace(editing_copy, mpath)
+        # Atomically persist coord_map.json BEFORE committing publish receipt so
+        # a committed receipt always guarantees both candidate and coord_map are in sync.
+        if cp_obj is not None and new_cm_text is not None:
+            tmp_cm = cp_obj.with_name(f".{cp_obj.name}.{os.getpid()}.tmp")
+            tmp_cm.write_text(new_cm_text, encoding="utf-8")
+            os.replace(tmp_cm, cp_obj)
         if committed_rcpt_doc is not None:
             tmp_rcpt = pub_rcpt.with_name(f".{pub_rcpt.name}.{os.getpid()}.tmp")
             tmp_rcpt.write_text(
@@ -915,10 +936,6 @@ def write_consensus_snapshot(
                 encoding="utf-8",
             )
             os.replace(tmp_rcpt, pub_rcpt)
-        if cp_obj is not None and new_cm_text is not None:
-            tmp_cm = cp_obj.with_name(f".{cp_obj.name}.{os.getpid()}.tmp")
-            tmp_cm.write_text(new_cm_text, encoding="utf-8")
-            os.replace(tmp_cm, cp_obj)
 
     return {
         "status": "ok",

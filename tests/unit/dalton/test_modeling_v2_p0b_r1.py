@@ -263,7 +263,15 @@ async def test_deterministic_candidate_probe_adopts_v02_after_402_without_llm_di
 
     run_id = "aPpOOQ"
     r_rel = "research/2026-11-28-model-PDD"
-    (ws / r_rel / "model_dump").mkdir(parents=True, exist_ok=True)
+    dump_dir = ws / r_rel / "model_dump"
+    dump_dir.mkdir(parents=True, exist_ok=True)
+    cm_path = dump_dir / "coord_map.json"
+    cm_text = json.dumps(
+        {"run_id": run_id, "candidate_sha256": cand_sha, "touched_cells": {}},
+        indent=2,
+    ) + "\n"
+    cm_path.write_text(cm_text, encoding="utf-8")
+    cm_sha = model_fingerprint.file_sha256(cm_path)
     # Write matching publish receipt on disk (exactly as model_edit.py does)
     rcpt_path = model_edit.publish_receipt_path(cand)
     rcpt_path.write_text(
@@ -273,6 +281,9 @@ async def test_deterministic_candidate_probe_adopts_v02_after_402_without_llm_di
                 "candidate_path": "model/ecom_20261008_v02.xlsx",
                 "candidate_abs_path": str(cand),
                 "candidate_sha256": cand_sha,
+                "coord_map_path": f"{r_rel}/model_dump/coord_map.json",
+                "coord_map_abs_path": str(cm_path),
+                "coord_map_sha256": cm_sha,
             }
         ),
         encoding="utf-8",
@@ -295,6 +306,8 @@ async def test_deterministic_candidate_probe_adopts_v02_after_402_without_llm_di
     last_errors: dict[str, dict[str, Any]] = {}
 
     class DeterministicHost:
+        allow_modeling_host_calls = True
+
         async def agent(self, prompt: str, opts: dict[str, Any]) -> Any:
             label = str(opts.get("label") or "")
             dispatched_labels.append(label)
@@ -424,6 +437,8 @@ async def test_failure_reason_reports_quota_exhausted_not_timeout_when_no_candid
     last_errors: dict[str, dict[str, Any]] = {}
 
     class QuotaFailHost:
+        allow_modeling_host_calls = True
+
         async def agent(self, prompt: str, opts: dict[str, Any]) -> Any:
             label = str(opts.get("label") or "")
             if label == "建模准备":
@@ -834,7 +849,7 @@ def test_model_edit_creates_readme_changelog_at_index_0_when_missing(tmp_path: P
 
     wb_out = openpyxl.load_workbook(out_p, data_only=False)
     try:
-        assert wb_out.sheetnames == ["README & Changelog", "Model - PDD", "Model - JD"]
+        assert wb_out.sheetnames == ["Model - PDD", "Model - JD", "README & Changelog"]
         ws_rm = wb_out["README & Changelog"]
         headers = [ws_rm.cell(1, c).value for c in range(1, 7)]
         assert headers == [
@@ -1003,6 +1018,8 @@ def test_cleanup_round_artifacts_removes_only_this_rounds_temp_and_superseded_fi
     (dump_dir / "coord_map.json").write_text(
         json.dumps(
             {
+                "run_id": "aPpOOQ",
+                "candidate_sha256": model_fingerprint.file_sha256(final_v03),
                 "cache_donor_path": str(tmp_v03),
                 "round_temp_files": [
                     "model/.PDD-pre-openpyxl-ecom_20261008_v02.abc123.xlsx",

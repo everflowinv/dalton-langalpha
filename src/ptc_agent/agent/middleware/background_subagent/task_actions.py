@@ -1079,6 +1079,25 @@ def _model_artifact(override: TaskModel | None) -> dict[str, str]:
     return {"model": override.name} if override is not None else {}
 
 
+async def _check_pre_dispatch_quota_detail(  # DALTON-HOOK(subagent-quota-fallback)
+    mw: "BackgroundSubagentMiddleware",
+    request: ToolCallRequest,
+    subagent_type: str,
+    *,
+    override: TaskModel | None = None,
+) -> tuple[str | None, str | None]:
+    check_quota_detail = getattr(mw, "check_dispatch_quota_detail", None)
+    check_quota = getattr(mw, "check_dispatch_quota", None)
+    runtime_cfg = getattr(getattr(request, "runtime", None), "config", None) or {}
+    raw_user = (runtime_cfg.get("configurable") or {}).get("user_id")
+    user_id = str(raw_user).strip() or None if raw_user is not None else None
+    if callable(check_quota_detail) and "check_dispatch_quota" not in getattr(mw, "__dict__", {}):
+        return await check_quota_detail(subagent_type, override=override, user_id=user_id)
+    if callable(check_quota):
+        return await check_quota(subagent_type, override=override, user_id=user_id), None
+    return None, None
+
+
 async def _check_pre_dispatch_quota(  # DALTON-HOOK(quota-exhaustion)
     mw: "BackgroundSubagentMiddleware",
     request: ToolCallRequest,
@@ -1086,13 +1105,10 @@ async def _check_pre_dispatch_quota(  # DALTON-HOOK(quota-exhaustion)
     *,
     override: TaskModel | None = None,
 ) -> str | None:
-    check_quota = getattr(mw, "check_dispatch_quota", None)
-    if not callable(check_quota):
-        return None
-    runtime_cfg = getattr(getattr(request, "runtime", None), "config", None) or {}
-    raw_user = (runtime_cfg.get("configurable") or {}).get("user_id")
-    user_id = str(raw_user).strip() or None if raw_user is not None else None
-    return await check_quota(subagent_type, override=override, user_id=user_id)
+    msg, _reason = await _check_pre_dispatch_quota_detail(
+        mw, request, subagent_type, override=override
+    )
+    return msg
 
 
 async def _handle_init(
@@ -1118,14 +1134,20 @@ async def _handle_init(
     # DALTON-HOOK(quota-exhaustion): refuse before registering/spawning when an
     # OAuth subscription model is already in Redis cooldown.
     # DALTON-HOOK(subagent-quota-fallback): when no explicit model was pinned on
-    # this Task call, try the configured fallback chain before refusing.
-    if quota_msg := await _check_pre_dispatch_quota(
+    # this Task call and the cooldown is explicit quota/balance exhaustion (not
+    # ordinary rate limiting), try the configured fallback chain before refusing.
+    quota_msg, quota_reason = await _check_pre_dispatch_quota_detail(
         mw, request, subagent_type, override=override
-    ):
+    )
+    if quota_msg:
         if override is None and not ask.model:
             from src.dalton.llm.subagent_quota_fallback import (
+                is_quota_fallback_eligible,
                 resolve_subagent_quota_fallback,
             )
+
+            if not is_quota_fallback_eligible(quota_reason, quota_msg):
+                return _refusal(quota_msg, tool_call_id)
 
             runtime_cfg = getattr(getattr(request, "runtime", None), "config", None) or {}
             raw_user = (runtime_cfg.get("configurable") or {}).get("user_id")
@@ -1136,6 +1158,7 @@ async def _handle_init(
                 failed_client=mw.model_client_for(subagent_type),
                 failed_model_name=mw.model_name_for(subagent_type),
                 quota_msg=quota_msg,
+                cooldown_reason=quota_reason,
                 user_id=user_id,
             )
             if fallback_tm is not None:

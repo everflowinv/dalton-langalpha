@@ -5171,6 +5171,7 @@ async def test_p0b_company_model_workflow_pass_two_fix_rounds_and_timeout_fallba
         "模型构建与落盘",
         "核验候选落盘",
         "一致预期对照",
+        "核验候选落盘",
         "模型本轮范围检查",
     ]
 
@@ -9023,10 +9024,10 @@ async def test_p0b_r4_real_workflow_resume_after_snapshot_and_inplace_rework_pre
     await driver2.run()
 
     dispatched2_labels = [lbl for lbl, _ in dispatched2]
-    assert len(probe_results_run2) == 1
-    assert probe_results_run2[0]["run_matched"] is True, probe_results_run2[0]
+    assert len(probe_results_run2) == 2
+    assert all(p["run_matched"] is True for p in probe_results_run2), probe_results_run2
     assert probe_results_run2[0]["receipt_run_id"] == "run-r4-1"
-    assert probe_results_run2[0]["model_sha256"] == state_box["h3"]
+    assert probe_results_run2[-1]["model_sha256"] == state_box["h3"]
     assert "建模准备" not in dispatched2_labels, "Prep should replay"
     assert "模型构建与落盘" not in dispatched2_labels, "Stage 2a MUST replay via receipt chain!"
     assert "一致预期对照" in dispatched2_labels
@@ -9968,6 +9969,7 @@ async def test_p0b_r6_1_per_edit_staging_and_run_id_bound_publish_receipt_blocks
                 output_path=v3,
                 workspace_dir=ws,
                 fingerprint=fp_v2,
+                coord_map_out=ws / r_rel / "model_dump" / "coord_map.json",
                 skip_recalc=True,
                 run_id="run-r6-A",
             )
@@ -10738,7 +10740,8 @@ async def test_p0b_r7_1_candidate_requires_current_run_receipt_and_run_id_retry(
     v1_sha = _write_simple_valid_model(v1)
     fp_v1 = mfp.build_fingerprint(v1, ticker="PDD")
 
-    # Run A legitimately publishes v02 with run_id="run-r7-A" (writes real .publish-receipt.json)
+    cm_r7 = ws / r_rel / "model_dump" / "coord_map.json"
+    # Run A legitimately publishes v02 with run_id="run-r7-A" (writes real .publish-receipt.json + coord_map.json)
     res_a = medit.apply_edit_plan(
         baseline_path=v1,
         ticker="PDD",
@@ -10746,10 +10749,12 @@ async def test_p0b_r7_1_candidate_requires_current_run_receipt_and_run_id_retry(
         output_path=v2,
         workspace_dir=ws,
         fingerprint=fp_v1,
+        coord_map_out=cm_r7,
         skip_recalc=True,
         run_id="run-r7-A",
     )
     v2_sha_a = res_a["candidate_sha256"]
+    cm_r7_a_bytes = cm_r7.read_bytes()
 
     # Run C legitimately publishes v03 with run_id="run-r7-C"
     res_c = medit.apply_edit_plan(
@@ -10759,6 +10764,7 @@ async def test_p0b_r7_1_candidate_requires_current_run_receipt_and_run_id_retry(
         output_path=v3,
         workspace_dir=ws,
         fingerprint=fp_v1,
+        coord_map_out=cm_r7,
         skip_recalc=True,
         run_id="run-r7-C",
     )
@@ -10910,13 +10916,13 @@ async def test_p0b_r7_1_candidate_requires_current_run_receipt_and_run_id_retry(
     out_c = await run_workflow_script(cm_script, cm_params, spec_host_c, WorkflowLimits(memory_limit_mb=64, cpu_budget_s=10.0))
     assert out_c.status == "completed", out_c.error
     assert len(probes_c) == 2
-    assert probes_c[0]["run_matched"] is True  # initial v03 matched run-r7-C
-    assert probes_c[1]["run_matched"] is False and probes_c[1]["receipt_run_id"] == "run-r7-A"  # fix v02 rejected
+    assert all(p["run_matched"] is True and p["path"] == "model/PDD-model-v03.xlsx" for p in probes_c)
     assert out_c.result["candidate_path"] == "model/PDD-model-v03.xlsx"
     assert "fix" in out_c.result["failed_stages"]
     assert fb_prompts_c and '--candidate "model/PDD-model-v03.xlsx"' in fb_prompts_c[0]
 
     # --- Case 3a: Reading run_id fails once then succeeds on retry -> adopts verified Run A candidate ---
+    cm_r7.write_bytes(cm_r7_a_bytes)
     rid_calls_retry = {"n": 0}
     spec_host_retry = create_autospec(WorkflowHost, instance=True)
 
@@ -12411,7 +12417,7 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
     await asyncio.gather(drv_model_a.run(), drv_nomodel_b.run())
 
     assert "读取运行ID" not in disp_model_a
-    assert len(probes_a) == 1 and probes_a[0]["run_matched"] is True
+    assert len(probes_a) == 2 and all(p["run_matched"] is True for p in probes_a)
     assert probes_a[0]["receipt_run_id"] == "run-r9-model-A"
     prog_model_doc = json.loads((ws / shared_prog_rel).read_text(encoding="utf-8"))
     prog_nomodel_doc = json.loads((ws / nomodel_prog_rel).read_text(encoding="utf-8"))
@@ -12512,7 +12518,7 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
 
     assert "模型构建与落盘" not in disp_model_res
     assert "读取运行ID" not in disp_model_res
-    assert len(probes_b) == 1 and probes_b[0]["run_matched"] is True
+    assert len(probes_b) == 2 and all(p["run_matched"] is True for p in probes_b)
     assert probes_b[0]["receipt_run_id"] == "run-r9-model-A"
     vd_b = mchk.verify_done(
         workspace_dir=ws,
@@ -13366,7 +13372,7 @@ async def test_p0b_r9_4_snapshot_receipt_crash_between_writes_and_resume_chain_v
     )
     await d2.run()
     assert "模型构建与落盘" not in disp_r2
-    assert len(probes_r2) == 1 and probes_r2[0]["run_matched"] is True
+    assert len(probes_r2) == 2 and all(p["run_matched"] is True for p in probes_r2)
     rcpt_committed = json.loads(pub_rcpt_p.read_text(encoding="utf-8"))
     assert rcpt_committed["run_id"] == "run-r9-snap1"
     assert rcpt_committed["candidate_sha256"] == mfp.file_sha256(cand_p)

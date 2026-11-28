@@ -22,8 +22,12 @@ logger = structlog.get_logger(__name__)
 
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
 
+_HTTP_402_RE = re.compile(
+    r"(?:(?:http|status(?:_code)?|error(?:[\s_]+code)?|code)\s*[:=#]?\s*402\b|\b402\s+payment\s+required\b)",
+    re.IGNORECASE,
+)
+
 _QUOTA_ERROR_PATTERNS = (
-    "402",
     "balance exhausted",
     "usage balance exhausted",
     "out_of_credit",
@@ -52,7 +56,7 @@ def classify_workflow_error(status: str | None, error: str | None) -> str:
     """Classify a workflow child/dispatch failure into ``quota_exhausted``, ``timeout``, or ``other``."""
     st = str(status or "").strip().lower()
     err = str(error or "").strip().lower()
-    if any(pat in err for pat in _QUOTA_ERROR_PATTERNS):
+    if _HTTP_402_RE.search(err) or any(pat in err for pat in _QUOTA_ERROR_PATTERNS):
         return "quota_exhausted"
     if st == "timeout" or any(pat in err for pat in _TIMEOUT_ERROR_PATTERNS):
         return "timeout"
@@ -119,6 +123,7 @@ disp_lbl = sys.argv[4].strip() if len(sys.argv) > 4 else ''
 run_dir_arg = sys.argv[5].strip() if len(sys.argv) > 5 else ''
 resumed_from_arg = sys.argv[6].strip() if len(sys.argv) > 6 else ''
 tr_rcpt_arg = sys.argv[7].strip() if len(sys.argv) > 7 else ''
+cm_arg = sys.argv[8].strip() if len(sys.argv) > 8 else ''
 
 ex = p.is_file()
 if ex:
@@ -230,6 +235,7 @@ if want_rid:
         except Exception:
             pass
     run_matched = False
+    coord_map_matched = None if not cm_arg else False
     if ok and sha:
         if model_edit is not None:
             rp = model_edit.publish_receipt_path(p)
@@ -237,23 +243,50 @@ if want_rid:
             rp = p.with_name(f'.{p.stem}.publish-receipt.json')
         if rp.is_file():
             try:
+                ws_root_tr = pathlib.Path('.').resolve()
                 rd = json.loads(rp.read_text(encoding='utf-8'))
                 receipt_rid = rd.get('run_id') if isinstance(rd, dict) else None
                 r_sha = str(rd.get('candidate_sha256') or '').strip().lower() if isinstance(rd, dict) else ''
                 r_abs = rd.get('candidate_abs_path') if isinstance(rd, dict) else None
                 r_rel = str(rd.get('candidate_path') or '').lstrip('./') if isinstance(rd, dict) else ''
                 path_ok = (r_rel == sys.argv[1].lstrip('./')) or (isinstance(r_abs, str) and pathlib.Path(r_abs).resolve() == p.resolve())
-                sha_ok = (r_sha == sha.lower())
-                if not sha_ok and r_sha:
+                cm_sha = None
+                r_cm_sha = ''
+                cm_meta_ok = True
+                if cm_arg:
+                    cm_meta_ok = False
+                    cmp = pathlib.Path(cm_arg)
+                    if cmp.is_file() and cmp.resolve().is_relative_to(ws_root_tr):
+                        cm_raw = cmp.read_bytes()
+                        cm_sha = hashlib.sha256(cm_raw).hexdigest().lower()
+                        cm_doc = json.loads(cm_raw.decode('utf-8'))
+                        r_cm_sha = str(rd.get('coord_map_sha256') or '').strip().lower() if isinstance(rd, dict) else ''
+                        r_cm_rel = str(rd.get('coord_map_path') or '').lstrip('./') if isinstance(rd, dict) else ''
+                        r_cm_abs = rd.get('coord_map_abs_path') if isinstance(rd, dict) else None
+                        cm_path_ok = (r_cm_rel == cm_arg.lstrip('./')) or (isinstance(r_cm_abs, str) and pathlib.Path(r_cm_abs).resolve() == cmp.resolve())
+                        cm_rid = str(cm_doc.get('run_id') or '').strip() if isinstance(cm_doc, dict) else ''
+                        cm_meta_ok = bool(
+                            isinstance(cm_doc, dict)
+                            and cm_rid in allowed_rids
+                            and cm_path_ok
+                            and bool(re.fullmatch(r'[0-9a-f]{64}', r_cm_sha))
+                        )
+                sha_ok = (r_sha == sha.lower()) and (not cm_arg or (cm_meta_ok and r_cm_sha == cm_sha))
+                if not sha_ok and r_sha and (not cm_arg or cm_meta_ok):
                     pt = rd.get('pending_transition') if isinstance(rd, dict) else None
                     if (
                         isinstance(pt, dict)
                         and str(pt.get('pre_model_sha256') or '').strip().lower() == r_sha
                         and str(pt.get('post_model_sha256') or '').strip().lower() == sha.lower()
                     ):
-                        sha_ok = True
-                if not sha_ok and r_sha:
-                    ws_root_tr = pathlib.Path('.').resolve()
+                        if not cm_arg:
+                            sha_ok = True
+                        else:
+                            pt_pre_cm = str(pt.get('pre_coord_map_sha256') or '').strip().lower()
+                            pt_post_cm = str(pt.get('post_coord_map_sha256') or '').strip().lower()
+                            if r_cm_sha == cm_sha or (pt_pre_cm == r_cm_sha and pt_post_cm == cm_sha):
+                                sha_ok = True
+                if not sha_ok and r_sha and (not cm_arg or cm_meta_ok):
                     tr_paths = []
                     if tr_rcpt_arg:
                         tr_paths.append(pathlib.Path(tr_rcpt_arg))
@@ -278,20 +311,50 @@ if want_rid:
                                 trs = [{
                                     'pre_model_sha256': tr_doc.get('pre_snapshot_model_sha256'),
                                     'post_model_sha256': tr_doc.get('post_snapshot_model_sha256'),
+                                    'pre_coord_map_sha256': tr_doc.get('pre_coord_map_sha256'),
+                                    'post_coord_map_sha256': tr_doc.get('post_coord_map_sha256'),
                                 }]
-                            frontier = {r_sha}
-                            for t in trs:
-                                pre_m = str(t.get('pre_model_sha256') or '').strip().lower()
-                                post_m = str(t.get('post_model_sha256') or '').strip().lower()
-                                if pre_m and pre_m in frontier and post_m:
-                                    frontier.add(post_m)
-                            if sha.lower() in frontier:
-                                sha_ok = True
+                            if cm_arg:
+                                frontier = {(r_sha, r_cm_sha)}
+                                for t in trs:
+                                    pre_m = str(t.get('pre_model_sha256') or '').strip().lower()
+                                    post_m = str(t.get('post_model_sha256') or '').strip().lower()
+                                    pre_cm = str(t.get('pre_coord_map_sha256') or '').strip().lower()
+                                    post_cm = str(t.get('post_coord_map_sha256') or '').strip().lower()
+                                    if not pre_m or not post_m:
+                                        continue
+                                    adds = set()
+                                    for fm, fcm in frontier:
+                                        if fm != pre_m:
+                                            continue
+                                        if pre_cm and post_cm:
+                                            if fcm == pre_cm:
+                                                adds.add((post_m, post_cm))
+                                        else:
+                                            adds.add((post_m, fcm))
+                                    frontier.update(adds)
+                                if (sha.lower(), cm_sha) in frontier:
+                                    sha_ok = True
+                            else:
+                                frontier = {r_sha}
+                                for t in trs:
+                                    pre_m = str(t.get('pre_model_sha256') or '').strip().lower()
+                                    post_m = str(t.get('post_model_sha256') or '').strip().lower()
+                                    if pre_m and pre_m in frontier and post_m:
+                                        frontier.add(post_m)
+                                if sha.lower() in frontier:
+                                    sha_ok = True
                         except Exception:
                             continue
-                run_matched = bool(receipt_rid in allowed_rids and sha_ok and path_ok)
+                if cm_arg:
+                    coord_map_matched = bool(cm_meta_ok and sha_ok)
+                run_matched = bool(receipt_rid in allowed_rids and sha_ok and path_ok and (not cm_arg or coord_map_matched))
             except Exception:
                 run_matched = False
+                if cm_arg:
+                    coord_map_matched = False
+else:
+    coord_map_matched = None
 
 print(json.dumps({
     'path': sys.argv[1],
@@ -300,6 +363,7 @@ print(json.dumps({
     'model_sha256': sha,
     'run_matched': run_matched,
     'receipt_run_id': receipt_rid,
+    'coord_map_matched': coord_map_matched,
 }))
 """.strip()
 
@@ -314,6 +378,7 @@ async def _probe_via_local_fs(
     run_dir_norm: str,
     resumed_from_norm: str,
     tr_rcpt_norm: str,
+    coord_map_norm: str = "",
 ) -> dict[str, Any]:
     """Direct local-filesystem fallback when ``backend`` exposes a local root without ``aexecute``."""
     import zipfile
@@ -420,6 +485,7 @@ async def _probe_via_local_fs(
                 pass
 
         rp = workspace_root / _publish_receipt_rel_path(norm)
+        coord_map_matched: bool | None = False if coord_map_norm else None
         if rp.is_file():
             try:
                 rd = json.loads(rp.read_text(encoding="utf-8"))
@@ -428,16 +494,59 @@ async def _probe_via_local_fs(
                 r_abs = rd.get("candidate_abs_path") if isinstance(rd, dict) else None
                 r_rel = str(rd.get("candidate_path") or "").lstrip("./") if isinstance(rd, dict) else ""
                 path_ok = (r_rel == norm) or (isinstance(r_abs, str) and Path(r_abs).resolve() == p)
-                sha_ok = r_sha == sha.lower()
+                cm_sha: str | None = None
+                r_cm_sha = ""
+                cm_meta_ok = True
+                if coord_map_norm:
+                    cm_meta_ok = False
+                    cmp = (workspace_root / coord_map_norm).resolve()
+                    if cmp.is_file() and cmp.is_relative_to(workspace_root):
+                        cm_raw = cmp.read_bytes()
+                        cm_sha = hashlib.sha256(cm_raw).hexdigest().lower()
+                        cm_doc = json.loads(cm_raw.decode("utf-8"))
+                        r_cm_sha = (
+                            str(rd.get("coord_map_sha256") or "").strip().lower()
+                            if isinstance(rd, dict)
+                            else ""
+                        )
+                        r_cm_rel = (
+                            str(rd.get("coord_map_path") or "").lstrip("./")
+                            if isinstance(rd, dict)
+                            else ""
+                        )
+                        r_cm_abs = rd.get("coord_map_abs_path") if isinstance(rd, dict) else None
+                        cm_path_ok = (r_cm_rel == coord_map_norm) or (
+                            isinstance(r_cm_abs, str) and Path(r_cm_abs).resolve() == cmp
+                        )
+                        cm_rid = (
+                            str(cm_doc.get("run_id") or "").strip()
+                            if isinstance(cm_doc, dict)
+                            else ""
+                        )
+                        cm_meta_ok = bool(
+                            isinstance(cm_doc, dict)
+                            and cm_rid in allowed_rids
+                            and cm_path_ok
+                            and _valid_sha(r_cm_sha) is not None
+                        )
+                sha_ok = (r_sha == sha.lower()) and (
+                    not coord_map_norm or (cm_meta_ok and r_cm_sha == cm_sha)
+                )
                 pt = rd.get("pending_transition") if isinstance(rd, dict) else None
-                if not sha_ok and r_sha:
+                if not sha_ok and r_sha and (not coord_map_norm or cm_meta_ok):
                     if (
                         isinstance(pt, dict)
                         and str(pt.get("pre_model_sha256") or "").strip().lower() == r_sha
                         and str(pt.get("post_model_sha256") or "").strip().lower() == sha.lower()
                     ):
-                        sha_ok = True
-                if not sha_ok and r_sha:
+                        if not coord_map_norm:
+                            sha_ok = True
+                        else:
+                            pt_pre_cm = str(pt.get("pre_coord_map_sha256") or "").strip().lower()
+                            pt_post_cm = str(pt.get("post_coord_map_sha256") or "").strip().lower()
+                            if r_cm_sha == cm_sha or (pt_pre_cm == r_cm_sha and pt_post_cm == cm_sha):
+                                sha_ok = True
+                if not sha_ok and r_sha and (not coord_map_norm or cm_meta_ok):
                     tr_paths: list[Path] = []
                     if tr_rcpt_norm:
                         tr_paths.append((workspace_root / tr_rcpt_norm).resolve())
@@ -469,19 +578,54 @@ async def _probe_via_local_fs(
                                 {
                                     "pre_model_sha256": tr_doc.get("pre_snapshot_model_sha256"),
                                     "post_model_sha256": tr_doc.get("post_snapshot_model_sha256"),
+                                    "pre_coord_map_sha256": tr_doc.get("pre_coord_map_sha256"),
+                                    "post_coord_map_sha256": tr_doc.get("post_coord_map_sha256"),
                                 }
                             ]
-                        frontier = {r_sha}
-                        for t in trs:
-                            pre_m = str(t.get("pre_model_sha256") or "").strip().lower()
-                            post_m = str(t.get("post_model_sha256") or "").strip().lower()
-                            if pre_m and pre_m in frontier and post_m:
-                                frontier.add(post_m)
-                        if sha.lower() in frontier:
-                            sha_ok = True
-                run_matched = bool(receipt_rid in allowed_rids and sha_ok and path_ok)
+                        if coord_map_norm:
+                            frontier_pairs = {(r_sha, r_cm_sha)}
+                            for t in trs:
+                                pre_m = str(t.get("pre_model_sha256") or "").strip().lower()
+                                post_m = str(t.get("post_model_sha256") or "").strip().lower()
+                                pre_cm = str(t.get("pre_coord_map_sha256") or "").strip().lower()
+                                post_cm = str(t.get("post_coord_map_sha256") or "").strip().lower()
+                                if not pre_m or not post_m:
+                                    continue
+                                adds: set[tuple[str, str]] = set()
+                                for fm, fcm in frontier_pairs:
+                                    if fm != pre_m:
+                                        continue
+                                    if pre_cm and post_cm:
+                                        if fcm == pre_cm:
+                                            adds.add((post_m, post_cm))
+                                    else:
+                                        adds.add((post_m, fcm))
+                                frontier_pairs.update(adds)
+                            if cm_sha is not None and (sha.lower(), cm_sha) in frontier_pairs:
+                                sha_ok = True
+                        else:
+                            frontier = {r_sha}
+                            for t in trs:
+                                pre_m = str(t.get("pre_model_sha256") or "").strip().lower()
+                                post_m = str(t.get("post_model_sha256") or "").strip().lower()
+                                if pre_m and pre_m in frontier and post_m:
+                                    frontier.add(post_m)
+                            if sha.lower() in frontier:
+                                sha_ok = True
+                if coord_map_norm:
+                    coord_map_matched = bool(cm_meta_ok and sha_ok)
+                run_matched = bool(
+                    receipt_rid in allowed_rids
+                    and sha_ok
+                    and path_ok
+                    and (not coord_map_norm or coord_map_matched)
+                )
             except Exception:
                 run_matched = False
+                if coord_map_norm:
+                    coord_map_matched = False
+    else:
+        coord_map_matched = False if (want_rid and coord_map_norm) else None
 
     return {
         "path": norm,
@@ -490,6 +634,7 @@ async def _probe_via_local_fs(
         "model_sha256": sha,
         "run_matched": run_matched if want_rid else None,
         "receipt_run_id": receipt_rid,
+        "coord_map_matched": coord_map_matched,
     }
 
 
@@ -513,6 +658,7 @@ async def probe_model_candidate(
     run_dir_norm = _norm_rel_path(spec.get("bound_run_dir"), workspace_dir) or ""
     resumed_from_norm = _norm_rel_path(spec.get("bound_resumed_from"), workspace_dir) or ""
     tr_rcpt_norm = _norm_rel_path(spec.get("transition_receipt_path"), workspace_dir) or ""
+    coord_map_norm = _norm_rel_path(spec.get("coord_map_path"), workspace_dir) or ""
 
     base_out: dict[str, Any] = {
         "verified": False,
@@ -523,6 +669,7 @@ async def probe_model_candidate(
         "model_sha256": None,
         "run_matched": False,
         "receipt_run_id": None,
+        "coord_map_matched": False if (require_receipt and coord_map_norm) else None,
         "error": None,
         "error_category": None,
         "dispatch_error": last_dispatch_error,
@@ -553,6 +700,7 @@ async def probe_model_candidate(
                 run_dir_norm,
                 resumed_from_norm,
                 tr_rcpt_norm,
+                coord_map_norm,
             )
         )
         cmd = f"{_workspace_cd(backend)}python3 -c {shlex.quote(_SANDBOX_PROBE_PY)} {cmd_args}"
@@ -593,6 +741,7 @@ async def probe_model_candidate(
                     run_dir_norm=run_dir_norm,
                     resumed_from_norm=resumed_from_norm,
                     tr_rcpt_norm=tr_rcpt_norm,
+                    coord_map_norm=coord_map_norm,
                 )
             except Exception as exc:
                 probe_error = f"{type(exc).__name__}: {exc}"
@@ -626,6 +775,7 @@ async def probe_model_candidate(
         "model_sha256": sha,
         "run_matched": run_matched,
         "receipt_run_id": receipt_rid,
+        "coord_map_matched": parsed.get("coord_map_matched"),
         "error": None,
         "error_category": None,
         "dispatch_error": last_dispatch_error,
