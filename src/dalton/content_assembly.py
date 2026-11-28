@@ -37,7 +37,6 @@ from typing import Any
 from src.dalton.capabilities import (
     CapabilityId,
     effective_capabilities,
-    has_any_research_connector_capability,
     is_bridge_route_enabled,
     is_research_source_enabled,
 )
@@ -875,9 +874,8 @@ def assemble_text(
 ) -> str:
     """Assemble *text* according to file suffix, active capabilities, and discovered MCP servers."""
     base_caps = effective_capabilities() if capabilities is None else capabilities
-    has_dedicated_discovered: bool | None = None
     if discovered_servers is not None:
-        effective_caps, has_dedicated_discovered, _ = filter_capabilities_by_discovered_servers(
+        effective_caps, _, _ = filter_capabilities_by_discovered_servers(
             base_caps,
             discovered_servers,
         )
@@ -886,29 +884,7 @@ def assemble_text(
 
     suffix = Path(path).suffix.lower() if path is not None else ".md"
     if suffix == ".js":
-        assembled = assemble_js_text(text, path=path, capabilities=effective_caps)
-        # When dedicated Batch 3 connectors are active alongside the legacy bridge
-        # (post-cutover Everflow), direct `topic-research/workflow.js` to the mounted
-        # dedicated research connectors rather than retired legacy bridge routes, while
-        # keeping pre-cutover Everflow output byte-for-byte identical.
-        path_norm = Path(path).as_posix() if path is not None else ""
-        if path_norm.endswith("topic-research/workflow.js"):
-            from src.dalton.capabilities import is_batch3_connectors_enabled
-            from src.dalton.settings import get_dalton_research_host_base_url
-
-            use_dedicated_wording = (
-                CapabilityId.RESEARCHDATA_BRIDGE in effective_caps
-                and is_batch3_connectors_enabled()
-                and bool(get_dalton_research_host_base_url())
-                and has_any_research_connector_capability(effective_caps)
-                and (has_dedicated_discovered is None or has_dedicated_discovered)
-            )
-            if use_dedicated_wording:
-                assembled = assembled.replace(
-                    "检索 researchdata 的 sales-notes、tmtb、funda-ai、company-wiki（只读）",
-                    "检索已启用的内部研究知识库连接器（只读）",
-                )
-        return assembled
+        return assemble_js_text(text, path=path, capabilities=effective_caps)
     if suffix == ".json":
         return assemble_json_text(text, path=path, capabilities=effective_caps)
     return assemble_markdown_text(text, path=path, capabilities=effective_caps)

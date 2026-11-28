@@ -47,11 +47,29 @@ def _run(
     return code, payload
 
 
+_DEDICATED_TOOL_MAP: dict[str, tuple[str, str]] = {
+    "dalton_company_wiki.list": ("company-wiki", "list"),
+    "dalton_sales_notes.search": ("sales-notes", "search"),
+    "dalton_tmtb.search": ("tmtb", "search"),
+    "dalton_funda_ai.search": ("funda-ai", "search"),
+    "dalton_research_all.read": ("all", "read"),
+}
+
+
 def _patch_bridge(monkeypatch: pytest.MonkeyPatch, fn) -> None:
+    def _adapted(tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
+        if tool_name in _DEDICATED_TOOL_MAP:
+            assert "route" not in arguments and "operation" not in arguments, (
+                f"Dedicated connector call {tool_name} must not pass legacy route/operation: {arguments}"
+            )
+            route, op = _DEDICATED_TOOL_MAP[tool_name]
+            return fn("research", {"route": route, "operation": op, **arguments}, timeout)
+        return fn(tool_name, arguments, timeout)
+
     monkeypatch.setattr(
         collect_mod,
         "call_bridge_jsonrpc",
-        create_autospec(_ORIG_BRIDGE, side_effect=fn),
+        create_autospec(_ORIG_BRIDGE, side_effect=_adapted),
     )
 
 
@@ -135,7 +153,36 @@ def _expected_origin_packet_with_ae_fresh(expected_json: str) -> str:
             if q_name in search_in_by_query:
                 req["params"]["search_in"] = search_in_by_query[q_name]
             req["params"]["fresh"] = True
+    # Batch 3b split connectors: internal requests no longer carry legacy `route`/`operation`.
+    for st in ((obj.get("internal") or {}).get("status") or {}).values():
+        req = st.get("request") if isinstance(st, dict) else None
+        if isinstance(req, dict):
+            req.pop("route", None)
+            req.pop("operation", None)
     return json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+
+
+def _expected_origin_md_for_split_connectors(expected_md: str) -> str:
+    """Strip legacy `route`/`operation` keys from internal status request JSON inside origin packet.md fixtures."""
+    out_lines: list[str] = []
+    prefix = "- 来源状态：`"
+    for line in expected_md.splitlines(keepends=True):
+        if line.startswith(prefix) and line.rstrip("\n").endswith("`"):
+            raw_json = line[len(prefix) : line.rfind("`")]
+            try:
+                parsed = json.loads(raw_json)
+            except json.JSONDecodeError:
+                out_lines.append(line)
+                continue
+            if isinstance(parsed, dict):
+                for st in parsed.values():
+                    req = st.get("request") if isinstance(st, dict) else None
+                    if isinstance(req, dict):
+                        req.pop("route", None)
+                        req.pop("operation", None)
+                line = f"{prefix}{json.dumps(parsed, ensure_ascii=False)}`\n"
+        out_lines.append(line)
+    return "".join(out_lines)
 
 
 def _ae_state(until: str, marker: str) -> dict[str, Any]:
@@ -2038,7 +2085,7 @@ def test_legacy_four_tickers_packet_matches_origin_fixtures(
     actual_json = (ws / "research" / "tracker" / "20261110-2250" / "packet.json").read_text(encoding="utf-8")
     actual_md = (ws / "research" / "tracker" / "20261110-2250" / "packet.md").read_text(encoding="utf-8")
     assert actual_json == _expected_origin_packet_with_ae_fresh(expected_json)
-    assert actual_md == expected_md
+    assert actual_md == _expected_origin_md_for_split_connectors(expected_md)
     assert "data_status" not in json.loads(actual_json)
     assert "财报日历" not in actual_md
 
@@ -2680,7 +2727,7 @@ def test_legacy_four_tickers_at_pool_matches_origin_fixtures(
     actual_json = (ws / "research" / "tracker" / "20261110-2250" / "packet.json").read_text(encoding="utf-8")
     actual_md = (ws / "research" / "tracker" / "20261110-2250" / "packet.md").read_text(encoding="utf-8")
     assert actual_json == _expected_origin_packet_with_ae_fresh(expected_json)
-    assert actual_md == expected_md
+    assert actual_md == _expected_origin_md_for_split_connectors(expected_md)
 
 
 def test_meta_news_off_preserves_legacy_packet_and_top_level_routes_fall_back(
@@ -3095,7 +3142,7 @@ def test_legacy_four_tickers_degraded_and_price_fail_match_origin_fixtures(
     actual_json = (ws / "research" / "tracker" / "20261110-2250" / "packet.json").read_text(encoding="utf-8")
     actual_md = (ws / "research" / "tracker" / "20261110-2250" / "packet.md").read_text(encoding="utf-8")
     assert actual_json == _expected_origin_packet_with_ae_fresh(expected_json)
-    assert actual_md == expected_md
+    assert actual_md == _expected_origin_md_for_split_connectors(expected_md)
 
 
 def test_commit_with_delivered_card_and_escaping_rules_symlink_succeeds(
@@ -4004,7 +4051,7 @@ def test_legacy_four_tickers_ignore_explicit_sources_price_switch(
     actual_json = (ws / "research" / "tracker" / "20261110-2250" / "packet.json").read_text(encoding="utf-8")
     actual_md = (ws / "research" / "tracker" / "20261110-2250" / "packet.md").read_text(encoding="utf-8")
     assert actual_json == _expected_origin_packet_with_ae_fresh(expected_json)
-    assert actual_md == expected_md
+    assert actual_md == _expected_origin_md_for_split_connectors(expected_md)
 
     # Verify request sequence with real _g.fetch_consensus_snapshot: Ticker consensus runs BEFORE download()
     monkeypatch.setattr(collect_mod, "fetch_consensus_snapshot", collect_mod._DEFAULT_FETCH_CONSENSUS)

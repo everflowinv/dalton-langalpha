@@ -251,7 +251,7 @@ def plugin_definition(
     # researchdata connector only on shipped bundled plugin subagents; user-installed plugins stay untouched.
     if not bundled:
         return defn
-    from src.dalton.capabilities import CapabilityId, has_capability
+    from src.dalton.capabilities import is_mcp_server_enabled_by_capability
     from src.dalton.content_assembly import assemble_markdown_text
 
     agent_path = f"agents/{defn.name}.md"
@@ -261,9 +261,9 @@ def plugin_definition(
         if defn.role_prompt
         else defn.role_prompt
     )
-    preferred = list(defn.preferred_connectors)
-    if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
-        preferred = [c for c in preferred if c != "researchdata"]
+    preferred = [
+        c for c in defn.preferred_connectors if is_mcp_server_enabled_by_capability(c)
+    ]
     return replace(
         defn,
         description=assembled_desc,

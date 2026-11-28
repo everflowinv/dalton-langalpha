@@ -70,7 +70,7 @@ def test_skill_tool_calls_and_refs_valid() -> None:
     tool_names = {c["tool_name"] for c in all_calls}
     assert "researchdata.finance" in tool_names
     assert "researchdata.community" in tool_names
-    assert "researchdata.research" in tool_names
+    assert "dalton_guidepoint.search_library" in tool_names
     assert "get_company_overview" in tool_names
     assert "web_search" in tool_names
     assert "WebFetch" in tool_names

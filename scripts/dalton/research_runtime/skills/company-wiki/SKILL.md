@@ -8,9 +8,9 @@ user-invocable: true
 
 ## 统一只读入口
 
-主会话查资料优先用 `researchdata.research(route="company-wiki", operation="search", query="...", params={"company":"NVDA"})`；支持 `company/sector/tag`、`start/end` 和 `limit`。搜索返回 `document_id="wiki:<id>"`，用 `operation="read", document="wiki:<id>"` 读取，正文按 `params.offset/max_chars` 分页；`list/topic` 也可从统一入口调用。
+主会话查资料优先用 `dalton_company_wiki.search(query="...", params={"company": "NVDA"})`；支持 `company/sector/tag`、`start/end` 和 `limit`。搜索返回 `document_id="wiki:<id>"`，用 `dalton_company_wiki.read(document="wiki:<id>")` 读取，正文按 `params.offset/max_chars` 分页；`dalton_company_wiki.list` 与 `dalton_company_wiki.topic` 同样直接调用。
 
-跨本地 wiki、卖方原邮件和 TMTB 查询用 `route="all"`。参数与来源口径见 workspace 的 `references/data-sources.md`。统一入口只读已有索引，不入库、不重建索引；下文原 CLI、目录命名、入库规则和 cron 调用继续有效。
+跨本地 wiki、卖方原邮件和 TMTB 查询用 `dalton_research_all.search(...)`（读取全文用 `dalton_research_all.read(document="...")`）。参数与来源口径见 workspace 的 `references/data-sources.md`。统一入口只读已有索引，不入库、不重建索引；下文原 CLI、目录命名、入库规则和 cron 调用继续有效。
 
 图片也走同一入口：`params.media="images"` 只搜图，默认 `all` 搜图文；`operation="read", document="image:<id>"` 返回预览和原件路径、原文 ID。正文 read 的 `images` 列出已关联图片。图向量固定使用 `gemini-embedding-2`（索引标签沿用 `gemini-embedding-2-preview`，2026-11-19 预览名下线后调用正式版，向量相同），与旧文本索引分开保存。原 CLI `search` 仍只搜原文本索引。
 

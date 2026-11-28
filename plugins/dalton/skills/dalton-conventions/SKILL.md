@@ -74,7 +74,7 @@ Dalton 继承 `.agents/skills/research-conventions/SKILL.md` 的通用投研纪�
 
 ## 5. 合规口径
 
-<!-- DALTON_CAP:guidepoint|alphaengine|researchdata_bridge -->> 专家访谈、管理层交流（包括转入基金 wiki 的材料）以及 Guidepoint 的检索结果，都已经过用户的合规流程，可以使用（2026-10-15 确认，2026-10-18 owner 再次确认范围包括 Guidepoint）。这包括以公司在职员工口吻发言的专家，以及高管小范围交流。照常使用，不要自行以"重大非公开信息"为由排除。
+<!-- DALTON_CAP:guidepoint|alphaengine -->> 专家访谈、管理层交流（包括转入基金 wiki 的材料）以及 Guidepoint 的检索结果，都已经过用户的合规流程，可以使用（2026-10-15 确认，2026-10-18 owner 再次确认范围包括 Guidepoint）。这包括以公司在职员工口吻发言的专家，以及高管小范围交流。照常使用，不要自行以"重大非公开信息"为由排除。
 >
 > 引用时写日期和专家身份（写身份，不写姓名），并注明可靠性（已证实、被反驳、互相矛盾）。专家给出的经营数字，标为"单一来源估计"，与公司披露和卖方数据分开写。
 >
@@ -84,7 +84,8 @@ Dalton 继承 `.agents/skills/research-conventions/SKILL.md` 的通用投研纪�
 
 ## 6. 数据入口速查
 
-<!-- DALTON_CAP:researchdata_bridge -->- **内部研究与另类数据（`researchdata`）**：各来源提供的证据与 `research` 路由选用规则，统一以 `<mcp-servers>` 中 `researchdata` 的说明与 `.agents/tools/docs/researchdata/research.md`（由 `scripts/dalton/researchdata_bridge.py` 的 `RESEARCH_EVIDENCE_AND_ROUTE_GUIDE` 单一来源生成，并在运行期结合 `catalog()` / `catalog(route=...)`）为准；此外，`finance` 工具支持 `sec`、`estimates`、`cn-hk`，`macro` 工具支持 `fred`、`treasury`、`market-regime`，`community` 工具支持 `xueqiu`、`employee`、`last30days`、`x-timeline`。**第一次调用某个 operation 前先查 `catalog(route=...)`，不要猜参数名或嵌套位置**；每次返回均带 `normalized_params` 展示实际生效的标准参数；遇到 `ok: false` 必须按 `hint` 处理或如实报告数据源取数失败，不得当成"没有数据"。<!-- DALTON_CAP_ELSE -->- **公开研究与网络检索（`web_search` / `web_fetch`）**：通过 `web_search` 与 `web_fetch` 检索公开财报电话会纪要、投资者日演示材料、监管公告、行业研究与权威媒体报道，关键事实优先回溯一手披露核实。<!-- /DALTON_CAP -->
+<!-- DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai|guidepoint -->- **研究连接器（独立 MCP 服务）**：已启用的研究库直接调用各自独立连接器（<!-- DALTON_CAP:company_wiki -->`dalton_company_wiki`（`search`/`read`/`list`/`topic`）、<!-- /DALTON_CAP --><!-- DALTON_CAP:guidepoint -->`dalton_guidepoint`（`search_library`）、<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->`dalton_sales_notes`（`search`/`read`/`list`）、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`dalton_tmtb`（`search`/`read`/`list`）、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`dalton_funda_ai`（`search`/`read`/`list`）、<!-- /DALTON_CAP -->跨库检索与按前缀读全文用 `dalton_research_all`（`search`/`read`/`list`/`get_document`））<!-- DALTON_CAP:researchdata_bridge -->，不在 `researchdata` 上调用这六个来源<!-- /DALTON_CAP -->。
+<!-- /DALTON_CAP --><!-- DALTON_CAP:researchdata_bridge -->- **其余研究与另类数据（`researchdata`）**：`alphaengine`、`transcript`、`tmeet`、`gcal`、`discord-history` 走 `researchdata.research`；`finance` 支持 `sec`、`estimates`、`cn-hk`，`macro` 支持 `fred`、`treasury`、`market-regime`，`community` 支持 `xueqiu`、`employee`、`last30days`、`x-timeline`。**第一次调用某个 operation 前先查 `catalog(route=...)`，不要猜参数名或嵌套位置**；每次返回均带 `normalized_params` 展示实际生效的标准参数；遇到 `ok: false` 必须按 `hint` 处理或如实报告数据源取数失败，不得当成"没有数据"。<!-- DALTON_CAP_ELSE -->- **公开研究与网络检索（`web_search` / `web_fetch`）**：通过 `web_search` 与 `web_fetch` 检索公开财报电话会纪要、投资者日演示材料、监管公告、行业研究与权威媒体报道，关键事实优先回溯一手披露核实。<!-- /DALTON_CAP -->
 - **一手 SEC 财报与核验（`dalton_sec`）**：美股使用 `get_company_facts`（提取 R1–R10 规范期间与衍生单季值）、`list_filings`（按 accession 列举申报文件并配合脚本核验）。
 <!-- DALTON_CAP:researchdata_bridge -->- **港股与 A 股公告及数据（`cn-hk`）**：调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=..., start=..., end=..., limit=...)` 获取巨潮资讯（cninfo）A 股/港股公告与 PDF 链接（港股传 5 位纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`；查不到，或者需要仅英文版的公告时，再用 `web_search` 查 `site:hkexnews.hk`）；调用 `researchdata.finance(route="cn-hk", operation="ask", query=..., limit=...)` 查询行情、资金流、两融、龙虎榜、股东、分红回购、AH 溢价及财务表初值（平台财务表属二手初值，核心财务数字必须回公告原文核实；回报与估值须核对复权、分红、拆股与交易/报表币种）。<!-- DALTON_CAP_ELSE -->- **港股与 A 股公告及数据**：通过 `web_search` 查披露易（`site:hkexnews.hk`）、巨潮资讯（cninfo）及交易所/公司 IR 官网获取定期报告与业绩公告原文；公开行情与财务汇总表仅作初值参考，核心财务数字必须回公告原文核实；回报与估值须核对复权、分红、拆股与交易/报表币种。<!-- /DALTON_CAP -->
 - **行情与历史估值（默认 `yfinance`）**：股价、复权收益率与相对表现默认使用 `yf_price`（配合 `.agents/skills/research-conventions/references/market-data-rules.md` 统一基准日）；历史估值倍数使用 `fundamentals.get_historical_valuation` 或 `yf_fundamentals`。
@@ -95,8 +96,8 @@ Dalton 继承 `.agents/skills/research-conventions/SKILL.md` 的通用投研纪�
 ## 7. 公司知识层读写约定
 
 - **知识层位置与结构**：每个公司工作区（如 `META/`）维护结构化知识文档 `data/{company,thesis,debate,drivers,management,lessons,agenda}.json` 与事件判断表 `dalton_verdicts`，由服务端自动渲染出根目录同名 `.md` 文件及 `verdicts.md`（详见 PK.1 文件布局与 PK.2 Schema）。
-- **受控写入**：修改认知必须调用 `knowledge_update` 或 `knowledge_append_verdict`（PK.4），不得直接手改渲染出的 `.md`（直接改会被记录为 `direct_edit` 并提示合入）；`agent.md` 中的 `<!-- dalton:summary:start (由 knowledge_update 维护，勿手改) -->` 至 `<!-- dalton:summary:end -->` 托管块（PK.6）由工具自动重写，切勿手动编辑。<!-- DALTON_CAP:researchdata_bridge -->
-- **基金 Wiki 默认只读**：`company-wiki` 默认只读，日常研究发现、论点演进与正式报告均写入本公司工作区知识层及 `published/` 目录；只有用户明确要求入库（"入库/存一下/加到 wiki"）时，按 [references/wiki-ingest.md](references/wiki-ingest.md) 的入库流程用 `ingest_company_wiki`。<!-- /DALTON_CAP -->
+- **受控写入**：修改认知必须调用 `knowledge_update` 或 `knowledge_append_verdict`（PK.4），不得直接手改渲染出的 `.md`（直接改会被记录为 `direct_edit` 并提示合入）；`agent.md` 中的 `<!-- dalton:summary:start (由 knowledge_update 维护，勿手改) -->` 至 `<!-- dalton:summary:end -->` 托管块（PK.6）由工具自动重写，切勿手动编辑。<!-- DALTON_CAP:company_wiki -->
+- **公司 Wiki 默认只读**：`dalton_company_wiki` 默认只读，日常研究发现、论点演进与正式报告均写入本公司工作区知识层及 `published/` 目录；只有用户明确要求入库（"入库/存一下/加到 wiki"）时，按 [references/wiki-ingest.md](references/wiki-ingest.md) 的入库流程用 `ingest_company_wiki`。<!-- /DALTON_CAP -->
 - **覆盖名单位置**：覆盖名单由系统按用户维护，通过 Chief of Staff 修改，自动渲染到用户 Home 下的 `../Home/dalton/coverage.yaml`（Home 工作区内为 `dalton/coverage.yaml`）。
 
 ## 8. 自动化推送稿与两轮语言审查约定

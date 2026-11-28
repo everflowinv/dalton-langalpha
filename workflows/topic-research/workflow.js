@@ -1,6 +1,6 @@
 export const meta = {
   name: 'topic-research',
-  description: 'Dalton 专题研究：规划 → 一手 → 分簇取证/* DALTON_CAP:researchdata_bridge */∥内部记忆/* /DALTON_CAP *//* DALTON_CAP:guidepoint */∥专家/* /DALTON_CAP */ → 交叉验证与盲区 → 写作 → 数字核验 → 独立审稿 → 修订',
+  description: 'Dalton 专题研究：规划 → 一手 → 分簇取证/* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */∥内部记忆/* /DALTON_CAP *//* DALTON_CAP:guidepoint */∥专家/* /DALTON_CAP */ → 交叉验证与盲区 → 写作 → 数字核验 → 独立审稿 → 修订',
 }
 
 const { topic, slug, horizon, workspace_dir: W, as_of: D } = args
@@ -14,7 +14,7 @@ const R = `${W}/research/${dateTag}-topic-${topicSlug}`
 const S = '.agents/skills/dalton-topic-research'
 const base = `先读 .agents/skills/dalton-conventions/SKILL.md 与 ${S}/SKILL.md、${S}/references/principles.md；专题：「${topic}」，时间范围：${
   horizon || '优先近 30 天（6 个月以上标日期，12 个月以上仅作背景）'
-}，相关公司：${related.join(', ') || '见规划'}。/* DALTON_CAP:company_wiki */基金 wiki 只读，任何阶段不回写 wiki。/* /DALTON_CAP */${
+}，相关公司：${related.join(', ') || '见规划'}。/* DALTON_CAP:company_wiki */公司 wiki 只读，任何阶段不回写 wiki。/* /DALTON_CAP */${
   isSector
     ? '本工作区是行业工作区（绑定 sector 覆盖单元）：行业认知从 data/sector.json 与 data/thesis.json、data/drivers.json、data/agenda.json 读（没有 management/company 文档，也不得创建）；成员清单以 data/sector.json 的 members 为准，不给行业编 ticker。'
     : ''
@@ -162,7 +162,7 @@ phase('一手材料')
 const primary = await agent(
   `${base} 阶段 0.5 一手材料：规划见 ${R}/plan.md。涉及上市公司（${
     related.join(', ') || '按规划'
-  }）时读最近定期报告与 8-K 附件、1–2 次电话会、近 6 个月卖方报告/* DALTON_CAP:alphaengine|researchdata_bridge */；行业/宏观题读 AlphaEngine 行业检索与内部库/* DALTON_CAP_ELSE */；行业/宏观题结合公开行业报告与宏观数据检索/* /DALTON_CAP */，写 ${R}/primary.md。若目标文件已存在，先读并核对，缺什么补什么，不必推倒重写。`,
+  }）时读最近定期报告与 8-K 附件、1–2 次电话会、近 6 个月卖方报告/* DALTON_CAP:alphaengine */；行业/宏观题读 AlphaEngine 行业检索/* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */与研究库/* /DALTON_CAP *//* DALTON_CAP_ELSE *//* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */；行业/宏观题结合研究库、公开行业报告与宏观数据检索/* DALTON_CAP_ELSE */；行业/宏观题结合公开行业报告与宏观数据检索/* /DALTON_CAP *//* /DALTON_CAP */，写 ${R}/primary.md。若目标文件已存在，先读并核对，缺什么补什么，不必推倒重写。`,
   { agentType: 'dalton-evidence', label: '一手材料', phase: '一手材料', schema: OUT }
 )
 
@@ -213,7 +213,7 @@ const _runInternalBranch =
   }),
 /* DALTON_CAP:researchdata_bridge */  () =>
     agent(
-      `${base} 阶段 2 内部记忆检索：检索 researchdata 的 sales-notes、tmtb、funda-ai、company-wiki（只读），英文与中文结合，写 ${R}/internal-memory.md。`,
+      `${base} 阶段 2 内部记忆检索：检索已启用的研究连接器（/* DALTON_CAP:sales_notes */dalton_sales_notes、/* /DALTON_CAP *//* DALTON_CAP:tmtb */dalton_tmtb、/* /DALTON_CAP *//* DALTON_CAP:funda_ai */dalton_funda_ai、/* /DALTON_CAP *//* DALTON_CAP:company_wiki */dalton_company_wiki（只读）/* /DALTON_CAP */，或 dalton_research_all 跨库检索），英文与中文结合，写 ${R}/internal-memory.md。`,
       { agentType: 'dalton-evidence', label: '内部记忆', phase: '分簇取证', schema: OUT }
     ),
 /* /DALTON_CAP *//* DALTON_CAP:!researchdata_bridge,company_wiki|!researchdata_bridge,sales_notes|!researchdata_bridge,tmtb|!researchdata_bridge,funda_ai */  ...(!_hasLegacyBridgeTask && _runInternalBranch
@@ -229,7 +229,7 @@ const _runInternalBranch =
     : []),
 /* /DALTON_CAP *//* DALTON_CAP:guidepoint */  () =>
     agent(
-      `${base} 阶段 2 专家纪要检索：用英文检索 Guidepoint 1–2 轮，标专家身份不写姓名，原话引用 ≤20 个英文词并带出处，写 ${R}/guidepoint.md。`,
+      `${base} 阶段 2 专家纪要检索：调用 dalton_guidepoint.search_library 用英文检索 Guidepoint 1–2 轮，标专家身份不写姓名，原话引用 ≤20 个英文词并带出处，写 ${R}/guidepoint.md。`,
       { agentType: 'dalton-evidence', label: '专家纪要', phase: '分簇取证', schema: OUT }
     ),
 /* /DALTON_CAP */]
@@ -504,12 +504,12 @@ let kp = null
 if (reviewPassed) {
   kp = await agent(
     isSector
-      ? `${base} 阶段 7 知识层草案（行业工作区）：按 PK.2 的 JSON Schema 把本行业的知识层修改建议写到 ${R}/knowledge-revision.json（/* DALTON_CAP:company_wiki */不回写基金 wiki，/* /DALTON_CAP */不直接改 data/）：行业论点进 thesis（支柱/阈值/证据，不写公司目标价）、行业指标进 drivers、行业问题与验证点进 agenda，可含 debate/lessons 与 sector 文档的成员、边界修订；涉及成员公司（${
+      ? `${base} 阶段 7 知识层草案（行业工作区）：按 PK.2 的 JSON Schema 把本行业的知识层修改建议写到 ${R}/knowledge-revision.json（/* DALTON_CAP:company_wiki */不回写公司 wiki，/* /DALTON_CAP */不直接改 data/）：行业论点进 thesis（支柱/阈值/证据，不写公司目标价）、行业指标进 drivers、行业问题与验证点进 agenda，可含 debate/lessons 与 sector 文档的成员、边界修订；涉及成员公司（${
           related.join(', ') || '见 data/sector.json 的 members'
         }）的修改列为跨公司提案，由 Home 转交对应公司分析师，不在本工作区写 company/management。`
       : `${base} 阶段 7 知识层草案：按 PK.2 的 JSON Schema 将对相关覆盖公司（${
           related.join(', ') || '报告涉及的覆盖公司'
-        }）的知识层修改建议（drivers、debate、lessons、agenda）写到 ${R}/knowledge-revision.json（/* DALTON_CAP:company_wiki */不回写基金 wiki，/* /DALTON_CAP */不直接改 data/）。`,
+        }）的知识层修改建议（drivers、debate、lessons、agenda）写到 ${R}/knowledge-revision.json（/* DALTON_CAP:company_wiki */不回写公司 wiki，/* /DALTON_CAP */不直接改 data/）。`,
     { agentType: 'general-purpose', label: '知识层草案', phase: '独立审稿与修订', schema: OUT }
   )
 }

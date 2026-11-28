@@ -393,8 +393,8 @@ Load it when:
 
 本环境的 Guidepoint MCP 接入方式（vendor skill 上文描述的 `search_library` 工具通过以下链路提供）：
 
-- **调用入口**: 统一走 researchdata：`research(route="guidepoint", operation="search_library", query=..., limit=..., start=..., params={"keywords": [...], "recency_bias": ...})`，Codex 下工具名 `openclaw__researchdata__research`。OpenClaw 的 `guidepoint` MCP 已用 toolFilter 隐藏 `search_library`，不要找 `guidepoint__search_library`；活动报名类工具（search_events 等）仍在 `guidepoint__*`。
-- **MCP server**: OpenClaw `mcp.servers.guidepoint` → `http://127.0.0.1:8943/mcp`（streamable-http），researchdata 转发到这里。
+- **调用入口**: 统一走独立连接器 `dalton_guidepoint`：`dalton_guidepoint.search_library(query=..., limit=..., start=..., end=..., params={"keywords": [...], "recency_bias": ...})`。活动报名类工具（search_events 等）仍在 `guidepoint__*`。
+- **MCP server**: `dalton_guidepoint` → `http://127.0.0.1:8951/mcp/guidepoint`（streamable-http，由 `dalton-research-host` 托管）。
 - **本地 proxy**: `scripts/guidepoint_mcp_proxy.py`，LaunchAgent `ai.openclaw.guidepoint-mcp-proxy` 常驻，自动刷新 Auth0 access_token（token 存 `config/guidepoint_mcp_tokens.json`）。代理服务将在下一批迁到 Dalton。
 - **CLI fallback**（工具表里没有 researchdata 时；同一入口：`python3 scripts/data_gateway.py fetch guidepoint --operation search_library --query "..." --params-json '{"keywords":["NVDA"]}'`）。直连 proxy 的旧命令仍可用，排障时用：
   ```bash

@@ -163,7 +163,7 @@ Guidepoint 只返回摘录，没有全文，也没有翻页游标。`ok: false` 
 
 ## 取数
 
-`research` 与 `finance` 只在 ExecuteCode 里调用：`from tools.researchdata import research`，`from tools.researchdata import finance`。`web_search`、`x_search`、`feishu_create_doc`、`automation_report` 是直接工具。
+`research` 与 `finance`（AlphaEngine、transcript、SEC）只在 ExecuteCode 里调用：`from tools.researchdata import research`，`from tools.researchdata import finance`；Guidepoint 在 ExecuteCode 里调用独立连接器：`from tools import dalton_guidepoint`（`dalton_guidepoint.search_library(...)`）。`web_search`、`x_search`、`feishu_create_doc`、`automation_report` 是直接工具。
 
 `web_search` 只传 `query`、`start_date`、`end_date`。日期用 `YYYY-MM-DD` 的具体日子。不要传 `date_after`、`date_before`、`freshness`、`country`、`language`、`domain_filter`、`count`、`time_range`、`topic`。
 
@@ -198,6 +198,7 @@ finance(
 `form` 必须写在顶层。不写时网关默认 10-Q。
 
 ```python
+from tools import dalton_guidepoint
 from tools.researchdata import research
 
 research(
@@ -219,9 +220,7 @@ research(
         "max_chars": 30000,
     },
 )
-research(
-    route="guidepoint",
-    operation="search_library",
+dalton_guidepoint.search_library(
     query="Enterprise adoption and budget for AI agents seat expansion usage-based pricing renewal",
     start="2026-11-07",
     end="2026-11-13",

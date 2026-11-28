@@ -1,14 +1,14 @@
-<!-- DALTON_CAP:researchdata_bridge --># Company Wiki 入库流程（`ingest_company_wiki`）
+<!-- DALTON_CAP:company_wiki --># Company Wiki 入库流程（`ingest_company_wiki`）
 
 `company-wiki` 默认只读。只有当用户明确要求入库（如“入库”、“存一下”、“加到 wiki”）时，才在 Chief of Staff（Home）或公司工作区（Analyst）中按本规范调用 `ingest_company_wiki`。
 
 ---
 
-## 1. 先分 sales notes 还是 wiki（卖方材料不进 wiki）
+## 1. <!-- DALTON_CAP:sales_notes -->先分 sales notes 还是 wiki（卖方材料不进 wiki）<!-- DALTON_CAP_ELSE -->入库材料范围（卖方材料不进 wiki）<!-- /DALTON_CAP -->
 
 入库前先判断材料性质：
 
-- **卖方材料（严禁进 wiki，请提示用户走 sales notes）**：
+- **卖方材料（严禁进 wiki<!-- DALTON_CAP:sales_notes -->，请提示用户走 sales notes<!-- /DALTON_CAP -->）**：
   - 券商研报、卖方深度/点评报告
   - 卖方 sales color、交易台观点汇总
   - 卖方分析师电话会纪要
@@ -38,7 +38,7 @@
   - 已有或预定义行业（`us-semiconductor`、`china-consumer`、`china-internet`、`us-software`、`us-financials`、`us-megtech`、`macro`）或匹配 `^[a-z][a-z0-9-]{0,39}$` 的小写连字符标识（如 `"china-robotics"`）。
 
 ### 2.2 允许的 `content_type` 列表
-`content_type` 必须取自以下允许值（传卖方类型会被直接拒绝并提示走 sales notes）：
+`content_type` 必须取自以下允许值（传卖方类型会被直接拒绝<!-- DALTON_CAP:sales_notes -->并提示走 sales notes<!-- /DALTON_CAP -->）：
 - `管理层会议纪要`
 - `专家访谈`
 - `季度研究笔记`
@@ -110,7 +110,7 @@
 
 `confirm=True` 返回 `doc_id`（即 `wiki:<doc_id>`）与 `filepath` 后，必须执行入库后核验：
 
-1. **回读核对**：在 `execute_code` 中调用 `researchdata.research(route="company-wiki", operation="read", document="wiki:<doc_id>")`，核对入库文档标题、日期、来源及正文内容完整无误。
+1. **回读核对**：在 `execute_code` 中调用 `dalton_company_wiki.read(document="wiki:<doc_id>")`，核对入库文档标题、日期、来源及正文内容完整无误。
 2. **检查自动标签**：检查入库返回及回读结果中的自动标签（`tags`、`related_companies`、`related_sectors`），并向用户汇报入库路径、`wiki:<doc_id>` 与自动生成的标签。<!-- DALTON_CAP_ELSE --># 研究笔记与知识归档流程
 
 日常研究发现、访谈纪要、论点演进与正式报告统一通过公司工作区知识层（`knowledge_update`、`knowledge_append_verdict`）与工作区 `published/` 目录归档管理。<!-- /DALTON_CAP -->

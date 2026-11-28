@@ -2044,14 +2044,17 @@ def test_pre_cutover_everflow_mcp_config_preserves_legacy_calls_and_nested_param
         {"operation": "read", "document": "mail:42", "params": {"max_chars": 2000}},
     )
 
-    # workflow.js keeps exact Everflow legacy wording pre-cutover, switches when Batch 3 connectors active
+    # workflow.js uses dedicated split research connectors (never legacy researchdata for the 6 routes)
     wf_path = REPO_ROOT / "workflows" / "topic-research" / "workflow.js"
     _clean_profile_env(monkeypatch, profile="everflow")
-    pre_wf = read_assembled_text(wf_path)
-    assert "检索 researchdata 的 sales-notes、tmtb、funda-ai、company-wiki（只读）" in pre_wf
+    ef_wf = read_assembled_text(wf_path)
+    assert "dalton_sales_notes" in ef_wf
+    assert "dalton_company_wiki" in ef_wf
+    assert "dalton_research_all" in ef_wf
+    assert "检索 researchdata 的 sales-notes" not in ef_wf
     monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://host.docker.internal:8951")
     post_wf = read_assembled_text(wf_path)
-    assert "检索已启用的内部研究知识库连接器（只读）" in post_wf
+    assert "dalton_company_wiki" in post_wf
     assert "检索 researchdata 的 sales-notes" not in post_wf
 
 
@@ -3924,15 +3927,16 @@ async def test_bz3_discovered_tool_selection_unimportable_wrapper_health_missing
     assert "internal-memory.md" not in wf_core_empty_tools
     compile_check(wf_core_empty_tools)
 
-    # 3c. Post-cutover Everflow (RESEARCHDATA_BRIDGE + COMPANY_WIKI + DALTON_RESEARCH_HOST_URL),
-    #     workspace only discovered `researchdata` with `research` tool (no dedicated connector) -> keeps researchdata fallback!
+    # 3c. Post-cutover Everflow (RESEARCHDATA_BRIDGE + COMPANY_WIKI + DALTON_RESEARCH_HOST_URL):
+    #     workflow.js never instructs legacy `researchdata` for the 6 migrated routes and compiles cleanly.
     _clean_profile_env(monkeypatch, profile="everflow")
     monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://host.docker.internal:8951")
     wf_ef_fallback = read_assembled_text(
         wf_path,
         discovered_servers={"researchdata": {"enabled": True, "tools": ["research"]}},
     )
-    assert "检索 researchdata 的 sales-notes、tmtb、funda-ai、company-wiki（只读）" in wf_ef_fallback
+    assert "检索 researchdata 的 sales-notes" not in wf_ef_fallback
+    assert "dalton_research_all" in wf_ef_fallback
     compile_check(wf_ef_fallback)
 
     # 3d. Name + enabled WITHOUT `tools` is NOT usable (in content_assembly and in workflow.js)

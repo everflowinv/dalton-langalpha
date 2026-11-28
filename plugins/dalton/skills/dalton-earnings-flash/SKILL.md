@@ -47,10 +47,10 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 <!-- DALTON_CAP:alphaengine -->- 调用 `researchdata.research(route="alphaengine", operation="search_library", ...)` 按公司名和 ticker 检索财报后报告（类别：`sell_side`、`sell_side_comment`、`sell_side_report`、`domestic_report`、`foreign_report`）。<!-- DALTON_CAP_ELSE -->- 使用 `web_search` 按公司名和 ticker 检索财报后主流卖方初评、大行观点摘要与权威财经报道。<!-- /DALTON_CAP -->
 - **时间窗严格限定为 `[官方发布时刻 T0, 触发时刻]`**，**严格排除财报前瞻（preview）**；记录每份采用报告的机构名、标题、发布日期与 `doc_id`。
 - **事后材料隔离铁律**：所有 `published_at >= t0` 或 `acquired_at >= t0` 的事后材料（卖方初评、sales 盘后反馈、独立研究点评）**只能进入“反应分解”（卖方初评与市场反应分解），严禁用来重构或冒充财报前的买方 bogey / 事前预期门槛**。
-<!-- DALTON_CAP:researchdata_bridge -->- 同时间窗检索 `FUNDA AI`（`route="funda-ai"`）与 `TMTB`（`route="tmtb"`）：若有信息增量，在**卖方初评（反应分解）**下单独列为“**独立研究点评（仅有增量时）**”，标明来源身份，**绝不计入卖方一致预期或券商预测修正区间/中位数**。<!-- DALTON_CAP_ELSE -->- 同时间窗通过 `web_search` 检索高质量公开独立研究点评：若有信息增量，在**卖方初评（反应分解）**下单独列为“**独立研究点评（仅有增量时）**”，标明来源身份，**绝不计入卖方一致预期或券商预测修正区间/中位数**。<!-- /DALTON_CAP -->
+<!-- DALTON_CAP:funda_ai|tmtb -->- 同时间窗检索 <!-- DALTON_CAP:funda_ai -->`FUNDA AI`（`dalton_funda_ai.search`）<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai,tmtb -->与 <!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`TMTB`（`dalton_tmtb.search`）<!-- /DALTON_CAP -->：若有信息增量，在**卖方初评（反应分解）**下单独列为“**独立研究点评（仅有增量时）**”，标明来源身份，**绝不计入卖方一致预期或券商预测修正区间/中位数**。<!-- DALTON_CAP_ELSE -->- 同时间窗通过 `web_search` 检索高质量公开独立研究点评：若有信息增量，在**卖方初评（反应分解）**下单独列为“**独立研究点评（仅有增量时）**”，标明来源身份，**绝不计入卖方一致预期或券商预测修正区间/中位数**。<!-- /DALTON_CAP -->
 
 ### Step 5：Sales 与投资者反馈（严格时间窗与匿名纪律）
-<!-- DALTON_CAP:researchdata_bridge -->- 调用 `researchdata.research(route="sales-notes", params={"layer": "raw", "media": "all"})` 检索时间窗 **`[T0, 触发时刻)`**（或发布后 24 小时内，`T0` 为官方财报发布时间戳）。
+<!-- DALTON_CAP:sales_notes -->- 调用 `dalton_sales_notes.search(query=..., start=..., end=..., params={"layer": "raw", "media": "all"})` 检索时间窗 **`[T0, 触发时刻)`**（或发布后 24 小时内，`T0` 为官方财报发布时间戳）。
 - **合格标准**：只采纳包含机构销售台或买方客户真实反应、反复追问的问题、持仓/资金流观察、多空交锋、盈利质量看法的原始邮件；排除已在 AlphaEngine 覆盖的正式研报、纯新闻摘抄与会议通知。<!-- DALTON_CAP_ELSE -->- 通过 `web_search` 检索时间窗 **`[T0, 触发时刻)`**（或发布后 24 小时内，`T0` 为官方财报发布时间戳）内公开可查的机构点评与投资者讨论反馈。
 - **合格标准**：只采纳包含机构或投资者真实反应、高频追问、持仓观察、多空交锋与盈利质量看法的可靠来源；排除纯新闻复读与会议通知。<!-- /DALTON_CAP -->
 - **去重与匿名**：按邮件线程去重，**严禁点名终端买方客户身份**，统一注明为“单方反馈（非市场共识）”，不得升级为卖方共识。
@@ -106,13 +106,13 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 5. [ ] **指引对比基准真实**：指引修正对比的是上一季真实发布的官方指引，而非分析师事后记忆；
 6. [ ] **Q&A 纯净度**：`Q&A takeaways` 全部来自电话会 Q&A 部分，未混入管理层开场白；
 7. [ ] **排除事前前瞻**：未将财报前发布的 preview 误标为财报后卖方初评；
-8. [ ] <!-- DALTON_CAP:researchdata_bridge -->**Sales 时间窗精确**：`sales-notes` 检索严格遵循 `[T0, 触发时刻)` 原始时间戳<!-- DALTON_CAP_ELSE -->**事后反馈时间窗精确**：财报后市场与投资者反馈检索严格遵循 `[T0, 触发时刻)` 时间戳<!-- /DALTON_CAP -->；
+8. [ ] <!-- DALTON_CAP:sales_notes -->**Sales 时间窗精确**：`dalton_sales_notes` 检索严格遵循 `[T0, 触发时刻)` 原始时间戳<!-- DALTON_CAP_ELSE -->**事后反馈时间窗精确**：财报后市场与投资者反馈检索严格遵循 `[T0, 触发时刻)` 时间戳<!-- /DALTON_CAP -->；
 9. [ ] **Sales 反馈合规**：凡纳入的 sales/投资者反馈均可追溯至本轮读取的原邮件、注明为“单方反馈（非市场共识）”、隐去了终端客户身份、未升级为市场共识；
 10. [ ] **无空反馈占位**：当 sales 检索无合格内容时，已完整省略该 bullet，未出现空的反馈行或“未找到”字样；
 11. [ ] **预测修正不混口径**：卖方盈利预测修正未混杂不同财年、不同币种或 GAAP 与 Adjusted 口径；
 12. [ ] **估值与价格核验**：最新股价（未复权常规收盘价）与远期 P/E 通过币种、ADR 换算比与股本类别核验；
 13. [ ] **缺失数据显式标注**：未披露或尚未入库的数据均已显式注明（如“未提供”、“卖方修正未出，次日深度点评补”），零脑补推断；
-14. [ ] **来源可追溯**：`## 来源` 节每行先写可读来源说明（来源类型、机构、标题、日期），直接 URL、SEC accession <!-- DALTON_CAP:researchdata_bridge -->或内部库 `doc_id` / `mail:ID` / `funda:ID` <!-- /DALTON_CAP -->放在该行末尾，正文段落里不写文档编号。
+14. [ ] **来源可追溯**：`## 来源` 节每行先写可读来源说明（来源类型、机构、标题、日期），直接 URL、SEC accession <!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai -->或内部库 `doc_id` / `mail:ID` / `funda:ID` <!-- /DALTON_CAP -->放在该行末尾，正文段落里不写文档编号。
 
 ### 收尾门禁：汇报完成前必须过完成契约（`dalton_check_done`）
 

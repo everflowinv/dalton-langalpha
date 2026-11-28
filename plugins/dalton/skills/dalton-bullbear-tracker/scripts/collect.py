@@ -1553,10 +1553,8 @@ def read_document(doc_id: str) -> dict[str, Any]:
     quota = False
     while pages < MAX_READ_PAGES:
         res = call_bridge_jsonrpc(
-            "research",
+            "dalton_research_all.read",
             {
-                "route": "all",
-                "operation": "read",
                 "document": doc_id,
                 "params": {"offset": offset, "max_chars": READ_CHARS},
             },
@@ -1683,13 +1681,20 @@ def _local_state(workspace: Path, name: str, default: Any) -> Any:
     return default
 
 
+INTERNAL_ROUTE_SERVERS: dict[str, str] = {
+    "company-wiki": "dalton_company_wiki",
+    "sales-notes": "dalton_sales_notes",
+    "tmtb": "dalton_tmtb",
+    "funda-ai": "dalton_funda_ai",
+}
+
+
 def _keyword_args(route: str, query: str, since: str, until: str, limit: int, cursor: str | None) -> dict[str, Any]:
+    del route
     params: dict[str, Any] = {"media": "text", "search_mode": "keyword"}
     if cursor:
         params["cursor"] = cursor
     return {
-        "route": route,
-        "operation": "search",
         "query": query,
         "start": since,
         "end": until,
@@ -1702,7 +1707,7 @@ def _wiki_args(since: str, cursor: str | None) -> dict[str, Any]:
     params: dict[str, Any] = {"indexed_since": since, "media": "text"}
     if cursor:
         params["cursor"] = cursor
-    return {"route": "company-wiki", "operation": "list", "limit": 100, "params": params}
+    return {"limit": 100, "params": params}
 
 
 def _fetch_pages(tool: str, build_args, page_cap: int) -> dict[str, Any]:
@@ -1918,11 +1923,12 @@ def collect_internal(
     for route in _effective_internal_routes(cfg):
         route = str(route)
         if route == "company-wiki":
-            fetched = _fetch_pages("research", lambda cursor: _wiki_args(since, cursor), MAX_INTERNAL_PAGES)
+            fetched = _fetch_pages("dalton_company_wiki.list", lambda cursor: _wiki_args(since, cursor), MAX_INTERNAL_PAGES)
             operation = "list"
         elif route in KEYWORD_ROUTES:
+            server_name = INTERNAL_ROUTE_SERVERS[route]
             fetched = _fetch_pages(
-                "research",
+                f"{server_name}.search",
                 lambda cursor, route=route: _keyword_args(route, query, since, until, limit, cursor),
                 MAX_INTERNAL_PAGES,
             )

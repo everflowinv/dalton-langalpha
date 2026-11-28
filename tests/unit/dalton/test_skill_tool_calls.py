@@ -178,6 +178,40 @@ def build_tool_signature_registry() -> dict[str, set[str]]:
         registry[f"researchdata.{tool_short}"] = set(params)
         registry[tool_short] = set(params)
 
+    # 7. Six Batch 3b split research connectors from their real MCP `list_tools()` schemas.
+    from src.dalton.capabilities import CapabilityId
+    from src.dalton.research_host.federated import FederatedResearchConnector
+    from src.dalton.research_host.connector_registry import ConnectorRegistry
+    from src.dalton.research_host.wiki_store import CompanyWikiConnector, OpenWikiStore
+
+    host_connectors_dir = REPO_ROOT / "scripts" / "dalton" / "research_runtime" / "host_connectors"
+    if str(host_connectors_dir) not in sys.path:
+        sys.path.insert(0, str(host_connectors_dir))
+    import guidepoint as gp_connector_mod
+    import library_connectors as lib_connectors_mod
+
+    all_caps = frozenset(CapabilityId)
+    split_connectors: list[tuple[str, list[dict[str, Any]]]] = [
+        ("dalton_company_wiki", object.__new__(CompanyWikiConnector).list_tools()),
+        ("dalton_guidepoint", object.__new__(gp_connector_mod.GuidepointConnector).list_tools()),
+        ("dalton_sales_notes", object.__new__(lib_connectors_mod.SalesNotesConnector).list_tools()),
+        ("dalton_tmtb", object.__new__(lib_connectors_mod.TmtbConnector).list_tools()),
+        ("dalton_funda_ai", object.__new__(lib_connectors_mod.FundaAiConnector).list_tools()),
+        (
+            "dalton_research_all",
+            FederatedResearchConnector(
+                ConnectorRegistry(), object.__new__(OpenWikiStore)
+            ).list_tools(active_caps=all_caps),
+        ),
+    ]
+    for server_name, tool_specs in split_connectors:
+        for spec in tool_specs:
+            t_name = str(spec.get("name") or "").strip()
+            schema = spec.get("inputSchema") or {}
+            props = schema.get("properties") if isinstance(schema, dict) else {}
+            if t_name and isinstance(props, dict):
+                registry[f"{server_name}.{t_name}"] = set(props.keys())
+
     return registry
 
 

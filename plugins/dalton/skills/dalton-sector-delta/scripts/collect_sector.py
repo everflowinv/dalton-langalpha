@@ -4,7 +4,8 @@ collect_sector.py — 行业覆盖单元的资料增量采集脚本（sector lay
 
 纯确定性代码，不调用大语言模型。与公司增量脚本
 `.agents/skills/dalton-thesis-delta/scripts/collect.py` 共用同一条
-researchdata 调用路与响应解析（import 复用，不复制传输层），
+独立研究连接器调用路（`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、
+`dalton_guidepoint`）与响应解析（import 复用，不复制传输层），
 但采集面按行业边界收敛：
 
   - 检索词来自 data/sector.json：行业名（name / name_zh）与成员公司名

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import sys
@@ -176,8 +177,31 @@ def is_quota_or_auth_error(resp: Any) -> bool:
     return any(msg in blob for msg in _QUOTA_MESSAGES)
 
 
+def _load_connector_transport() -> Any:
+    helper_path = (
+        Path(__file__).resolve().parents[2]
+        / "dalton-conventions"
+        / "scripts"
+        / "connector_transport.py"
+    )
+    if not helper_path.exists():
+        return None
+    spec = importlib.util.spec_from_file_location("_dalton_connector_transport_rcw", helper_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def call_bridge_jsonrpc(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """Invoke a ``researchdata`` tool (``research`` / ``community`` / ``finance`` / ...) synchronously."""
+    """Invoke a dedicated `<server>.<tool>` connector directly, or a legacy ``researchdata`` tool for unmigrated routes."""
+    if "." in tool_name:
+        server, mcp_tool = tool_name.split(".", 1)
+        ct = _load_connector_transport()
+        if ct is not None and hasattr(ct, "call_dedicated_connector"):
+            return unwrap_bridge_response(ct.call_dedicated_connector(server, mcp_tool, arguments))
+        raise RuntimeError(f"connector_transport helper missing; cannot call {server}.{mcp_tool}")
     kind, mod = resolve_researchdata_transport()
     if kind == "tools.researchdata":
         fn = getattr(mod, tool_name, None)
