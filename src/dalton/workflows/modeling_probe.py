@@ -265,10 +265,12 @@ if want_rid:
                         r_cm_abs = rd.get('coord_map_abs_path') if isinstance(rd, dict) else None
                         cm_path_ok = (r_cm_rel == cm_arg.lstrip('./')) or (isinstance(r_cm_abs, str) and pathlib.Path(r_cm_abs).resolve() == cmp.resolve())
                         cm_rid = str(cm_doc.get('run_id') or '').strip() if isinstance(cm_doc, dict) else ''
+                        cm_cand_sha = str(cm_doc.get('candidate_sha256') or '').strip().lower() if isinstance(cm_doc, dict) else ''
                         cm_meta_ok = bool(
                             isinstance(cm_doc, dict)
                             and cm_rid in allowed_rids
                             and cm_path_ok
+                            and cm_cand_sha == sha.lower()
                             and bool(re.fullmatch(r'[0-9a-f]{64}', r_cm_sha))
                         )
                 sha_ok = (r_sha == sha.lower()) and (not cm_arg or (cm_meta_ok and r_cm_sha == cm_sha))
@@ -284,7 +286,12 @@ if want_rid:
                         else:
                             pt_pre_cm = str(pt.get('pre_coord_map_sha256') or '').strip().lower()
                             pt_post_cm = str(pt.get('post_coord_map_sha256') or '').strip().lower()
-                            if r_cm_sha == cm_sha or (pt_pre_cm == r_cm_sha and pt_post_cm == cm_sha):
+                            if (
+                                bool(re.fullmatch(r'[0-9a-f]{64}', pt_pre_cm))
+                                and bool(re.fullmatch(r'[0-9a-f]{64}', pt_post_cm))
+                                and pt_pre_cm == r_cm_sha
+                                and pt_post_cm == cm_sha
+                            ):
                                 sha_ok = True
                 if not sha_ok and r_sha and (not cm_arg or cm_meta_ok):
                     tr_paths = []
@@ -311,8 +318,8 @@ if want_rid:
                                 trs = [{
                                     'pre_model_sha256': tr_doc.get('pre_snapshot_model_sha256'),
                                     'post_model_sha256': tr_doc.get('post_snapshot_model_sha256'),
-                                    'pre_coord_map_sha256': tr_doc.get('pre_coord_map_sha256'),
-                                    'post_coord_map_sha256': tr_doc.get('post_coord_map_sha256'),
+                                    'pre_coord_map_sha256': tr_doc.get('pre_snapshot_coord_map_sha256') or tr_doc.get('pre_coord_map_sha256'),
+                                    'post_coord_map_sha256': tr_doc.get('post_snapshot_coord_map_sha256') or tr_doc.get('post_coord_map_sha256'),
                                 }]
                             if cm_arg:
                                 frontier = {(r_sha, r_cm_sha)}
@@ -321,17 +328,12 @@ if want_rid:
                                     post_m = str(t.get('post_model_sha256') or '').strip().lower()
                                     pre_cm = str(t.get('pre_coord_map_sha256') or '').strip().lower()
                                     post_cm = str(t.get('post_coord_map_sha256') or '').strip().lower()
-                                    if not pre_m or not post_m:
+                                    if not pre_m or not post_m or not pre_cm or not post_cm:
                                         continue
                                     adds = set()
                                     for fm, fcm in frontier:
-                                        if fm != pre_m:
-                                            continue
-                                        if pre_cm and post_cm:
-                                            if fcm == pre_cm:
-                                                adds.add((post_m, post_cm))
-                                        else:
-                                            adds.add((post_m, fcm))
+                                        if fm == pre_m and fcm == pre_cm:
+                                            adds.add((post_m, post_cm))
                                     frontier.update(adds)
                                 if (sha.lower(), cm_sha) in frontier:
                                     sha_ok = True
@@ -523,10 +525,16 @@ async def _probe_via_local_fs(
                             if isinstance(cm_doc, dict)
                             else ""
                         )
+                        cm_cand_sha = (
+                            str(cm_doc.get("candidate_sha256") or "").strip().lower()
+                            if isinstance(cm_doc, dict)
+                            else ""
+                        )
                         cm_meta_ok = bool(
                             isinstance(cm_doc, dict)
                             and cm_rid in allowed_rids
                             and cm_path_ok
+                            and cm_cand_sha == sha.lower()
                             and _valid_sha(r_cm_sha) is not None
                         )
                 sha_ok = (r_sha == sha.lower()) and (
@@ -544,7 +552,12 @@ async def _probe_via_local_fs(
                         else:
                             pt_pre_cm = str(pt.get("pre_coord_map_sha256") or "").strip().lower()
                             pt_post_cm = str(pt.get("post_coord_map_sha256") or "").strip().lower()
-                            if r_cm_sha == cm_sha or (pt_pre_cm == r_cm_sha and pt_post_cm == cm_sha):
+                            if (
+                                _valid_sha(pt_pre_cm) is not None
+                                and _valid_sha(pt_post_cm) is not None
+                                and pt_pre_cm == r_cm_sha
+                                and pt_post_cm == cm_sha
+                            ):
                                 sha_ok = True
                 if not sha_ok and r_sha and (not coord_map_norm or cm_meta_ok):
                     tr_paths: list[Path] = []
@@ -578,8 +591,10 @@ async def _probe_via_local_fs(
                                 {
                                     "pre_model_sha256": tr_doc.get("pre_snapshot_model_sha256"),
                                     "post_model_sha256": tr_doc.get("post_snapshot_model_sha256"),
-                                    "pre_coord_map_sha256": tr_doc.get("pre_coord_map_sha256"),
-                                    "post_coord_map_sha256": tr_doc.get("post_coord_map_sha256"),
+                                    "pre_coord_map_sha256": tr_doc.get("pre_snapshot_coord_map_sha256")
+                                    or tr_doc.get("pre_coord_map_sha256"),
+                                    "post_coord_map_sha256": tr_doc.get("post_snapshot_coord_map_sha256")
+                                    or tr_doc.get("post_coord_map_sha256"),
                                 }
                             ]
                         if coord_map_norm:
@@ -589,17 +604,12 @@ async def _probe_via_local_fs(
                                 post_m = str(t.get("post_model_sha256") or "").strip().lower()
                                 pre_cm = str(t.get("pre_coord_map_sha256") or "").strip().lower()
                                 post_cm = str(t.get("post_coord_map_sha256") or "").strip().lower()
-                                if not pre_m or not post_m:
+                                if not pre_m or not post_m or not pre_cm or not post_cm:
                                     continue
                                 adds: set[tuple[str, str]] = set()
                                 for fm, fcm in frontier_pairs:
-                                    if fm != pre_m:
-                                        continue
-                                    if pre_cm and post_cm:
-                                        if fcm == pre_cm:
-                                            adds.add((post_m, post_cm))
-                                    else:
-                                        adds.add((post_m, fcm))
+                                    if fm == pre_m and fcm == pre_cm:
+                                        adds.add((post_m, post_cm))
                                 frontier_pairs.update(adds)
                             if cm_sha is not None and (sha.lower(), cm_sha) in frontier_pairs:
                                 sha_ok = True

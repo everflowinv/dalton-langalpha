@@ -861,13 +861,28 @@ def write_consensus_snapshot(
         if rcpt_doc is not None:
             if isinstance(rcpt_doc, dict):
                 rcpt_sha = str(rcpt_doc.get("candidate_sha256") or "").strip().lower()
+                rcpt_cm_sha = str(rcpt_doc.get("coord_map_sha256") or "").strip().lower()
                 prior_pt = rcpt_doc.get("pending_transition")
+                prior_pt_cm_ok = True
+                if cp_obj is not None and pre_cm_sha and isinstance(prior_pt, dict):
+                    pt_post_cm = str(prior_pt.get("post_coord_map_sha256") or "").strip().lower()
+                    if pt_post_cm:
+                        prior_pt_cm_ok = pt_post_cm == pre_cm_sha.lower()
                 prior_pt_matches = (
                     isinstance(prior_pt, dict)
                     and str(prior_pt.get("pre_model_sha256") or "").strip().lower() == rcpt_sha
                     and str(prior_pt.get("post_model_sha256") or "").strip().lower() == pre_model_sha.lower()
+                    and prior_pt_cm_ok
                 )
-                if rcpt_sha == pre_model_sha.lower() or prior_pt_matches:
+                rcpt_direct_matches = rcpt_sha == pre_model_sha.lower() and (
+                    cp_obj is None or not rcpt_cm_sha or not pre_cm_sha or rcpt_cm_sha == pre_cm_sha.lower()
+                )
+                if not (rcpt_direct_matches or prior_pt_matches):
+                    raise ValueError(
+                        f"Refusing write-snapshot: existing publish receipt {pub_rcpt} does not match "
+                        f"current workbook/coord_map (receipt_sha={rcpt_sha[:12]!r}, disk_sha={pre_model_sha[:12]!r})"
+                    )
+                if rcpt_direct_matches or prior_pt_matches:
                     staged_rcpt_doc = dict(rcpt_doc)
                     prev_trs = staged_rcpt_doc.get("transitions")
                     rcpt_trs = list(prev_trs) if isinstance(prev_trs, list) else []

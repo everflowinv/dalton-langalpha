@@ -149,6 +149,12 @@ _SUBTOTAL_KEYWORDS_RE = re.compile(
 )
 _RATIO_FMT_RE = re.compile(r"(?:%|\"?\s*x\"?|\\x|\bbps?\b|\"?\s*pp\"?)", re.IGNORECASE)
 _RATIO_LABEL_RE = re.compile(r"(?:%|\bmargin\b|\bgrowth\b|\byoy\b|\bqoq\b|\brate\b|\bratio\b|占比|率|增速|倍数)", re.IGNORECASE)
+_UNIT_METRIC_LABEL_RE = re.compile(
+    r"(?:\bper\s+(?:active\s+)?(?:user|buyer|order|unit|customer|subscriber|member|merchant|store|trip|ride|delivery|package|parcel|mau|dau|account|household|employee)\b"
+    r"|\barpu\b|\barppu\b|\baov\b|\basp\b|\bcpu\b|\bcac\b|\bltv\b"
+    r"|人均|单均|客单价|每单|每户|每用户|每买家|每活跃)",
+    re.IGNORECASE,
+)
 _EPS_LABEL_RE = re.compile(
     r"(?:\beps\b|\bepads\b|\b(?:net\s+income|income|earnings|profit|loss)\s+per\s+(?:ordinary\s+|diluted\s+|basic\s+)?(?:share|ads)\b|\bper\s+(?:ordinary\s+)?(?:share|ads)\b|每股收益|每股盈利|每股净利|每份.*收益)",
     re.IGNORECASE,
@@ -1373,11 +1379,15 @@ def build_fingerprint(
                 def _pick_dominant_fmt(counts: Counter[str]) -> str | None:
                     if not counts:
                         return None
-                    # Majority vote; tie-break toward non-ratio format so stray '%' never wins a tie
-                    return max(
-                        counts.items(),
-                        key=lambda kv: (kv[1], 0 if _RATIO_FMT_RE.search(kv[0]) else 1),
-                    )[0]
+                    # Aggregate votes by format category (ratio vs non-ratio) so mixed
+                    # percent precisions (e.g. 0.0% + 0.00%) pool their votes together;
+                    # tie-break toward non-ratio so stray '%' never wins a tie.
+                    ratio_items = [(fmt, cnt) for fmt, cnt in counts.items() if _RATIO_FMT_RE.search(fmt)]
+                    non_ratio_items = [(fmt, cnt) for fmt, cnt in counts.items() if not _RATIO_FMT_RE.search(fmt)]
+                    ratio_votes = sum(cnt for _, cnt in ratio_items)
+                    non_ratio_votes = sum(cnt for _, cnt in non_ratio_items)
+                    pool = ratio_items if ratio_votes > non_ratio_votes else (non_ratio_items or ratio_items)
+                    return max(pool, key=lambda kv: kv[1])[0]
 
                 row_num_fmt = _pick_dominant_fmt(fmt_counts_populated) or _pick_dominant_fmt(fmt_counts_all)
                 # Guard: if historical annual columns carry '%' format on a flow/amount row whose
@@ -1466,6 +1476,8 @@ def build_fingerprint(
                     elif row_num_fmt and _RATIO_FMT_RE.search(row_num_fmt):
                         sem_type = "ratio"
                     elif "%" in lbl or "margin" in low_lbl or "growth" in low_lbl or "yoy" in low_lbl or "rate" in low_lbl:
+                        sem_type = "ratio"
+                    elif _UNIT_METRIC_LABEL_RE.search(lbl):
                         sem_type = "ratio"
                     elif _BEGINNING_LABEL_RE.search(lbl):
                         sem_type = "not_applicable"

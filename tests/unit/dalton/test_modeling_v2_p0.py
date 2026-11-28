@@ -8944,9 +8944,11 @@ async def test_p0b_r4_real_workflow_resume_after_snapshot_and_inplace_rework_pre
 
     driver1, dispatched1 = _make_run_driver("run-r4-1", _run1_handler)
     await driver1.run()
-    assert len(probe_results_run1) == 1
+    assert len(probe_results_run1) == 2
     assert probe_results_run1[0]["run_matched"] is True
     assert probe_results_run1[0]["receipt_run_id"] == "run-r4-1"
+    assert probe_results_run1[1]["run_matched"] is True
+    assert probe_results_run1[1]["model_sha256"] == state_box["h3"]
     assert (ws / dump_rel / "consensus-snapshot-receipt.json").is_file()
     rcpt = json.loads((ws / dump_rel / "consensus-snapshot-receipt.json").read_text(encoding="utf-8"))
     assert rcpt["pre_snapshot_model_sha256"] == state_box["h1"]
@@ -10915,7 +10917,7 @@ async def test_p0b_r7_1_candidate_requires_current_run_receipt_and_run_id_retry(
     spec_host_c.log.side_effect = lambda _m: None
     out_c = await run_workflow_script(cm_script, cm_params, spec_host_c, WorkflowLimits(memory_limit_mb=64, cpu_budget_s=10.0))
     assert out_c.status == "completed", out_c.error
-    assert len(probes_c) == 2
+    assert len(probes_c) == 3
     assert all(p["run_matched"] is True and p["path"] == "model/PDD-model-v03.xlsx" for p in probes_c)
     assert out_c.result["candidate_path"] == "model/PDD-model-v03.xlsx"
     assert "fix" in out_c.result["failed_stages"]
@@ -13308,8 +13310,8 @@ async def test_p0b_r9_4_snapshot_receipt_crash_between_writes_and_resume_chain_v
     )
     await d_no_pt.run()
     assert "模型构建与落盘" not in disp_no_pt
-    assert len(probes_no_pt) == 1
-    assert probes_no_pt[0]["run_matched"] is True and probes_no_pt[0]["model_sha256"] == post_sha
+    assert len(probes_no_pt) == 2
+    assert all(p["run_matched"] is True and p["model_sha256"] == post_sha for p in probes_no_pt)
 
     # Restore pending_transition to test full resume + retryable write-snapshot commit + delivery!
     pub_rcpt_p.write_text(json.dumps(rcpt_after_crash, indent=2), encoding="utf-8")

@@ -3426,9 +3426,11 @@ def verify_done(
             errors.append(
                 f"run_id mismatch: expected {expected_run_id!r}, ledger has {ledger_run_id!r}"
             )
-    elif not manual and ledger_run_id is None:
-        # Allowed if no expected_run_id was enforced, unless caller specifically expects one
-        pass
+    elif manual:
+        if ledger_run_id is not None and str(ledger_run_id).strip() != "":
+            errors.append(
+                f"manual verify-done requires empty run_id in ledger, got {ledger_run_id!r}"
+            )
 
     # 4. fix_rounds (0..2 allowed) & final_status check
     fix_rounds = ledger.get("fix_rounds")
@@ -3645,14 +3647,8 @@ def verify_done(
                             f"full-coverage ({fc_mode}) final model missing required worksheets on disk: {', '.join(fc_missing)}"
                         )
 
-    cleaned_files: list[str] = []
-    if len(errors) == 0:
-        try:
-            cleanup_res = model_edit.cleanup_round_artifacts(ws, rdir)
-            cleaned_files = list(cleanup_res.get("cleaned") or [])
-        except Exception:
-            cleaned_files = []
-
+    # Keep verify-done strictly read-only: round artifact cleanup is triggered
+    # only after full delivery verification (dalton_check_done) passes.
     return {
         "ok": len(errors) == 0,
         "final_status": final_status,
@@ -3660,7 +3656,7 @@ def verify_done(
         "final_model_path": final_model_raw,
         "final_model_sha256": final_model_sha,
         "failed_stages": ledger.get("failed_stages") or [],
-        "cleaned_files": cleaned_files,
+        "cleaned_files": [],
         "errors": errors,
     }
 

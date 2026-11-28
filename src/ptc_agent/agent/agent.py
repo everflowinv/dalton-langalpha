@@ -1051,14 +1051,22 @@ class PTCAgent:
                     logger.debug("[DALTON_TOOLS] check_language not bound to subagents: %s", e)
             subagents.extend(additional_subagents or [])
 
-        from ptc_agent.agent.middleware.model_resilience import build_fallback_pairs  # DALTON-HOOK(subagent-quota-fallback)
+        # DALTON-HOOK(subagent-quota-fallback): wire configured fallback chain only when Dalton is enabled
+        from src.dalton.settings import is_dalton_enabled
 
-        _subagent_fallback_pairs = build_fallback_pairs(self.config)  # DALTON-HOOK(subagent-quota-fallback)
-        _subagent_fallback_names = (  # DALTON-HOOK(subagent-quota-fallback)
-            list(getattr(self.config.llm, "fallback", None) or [])
-            if getattr(self.config, "llm", None) is not None
-            else []
-        )
+        _dalton_fallback_on = is_dalton_enabled()
+        if _dalton_fallback_on:
+            from ptc_agent.agent.middleware.model_resilience import build_fallback_pairs
+
+            _subagent_fallback_pairs = build_fallback_pairs(self.config)
+            _subagent_fallback_names = (
+                list(getattr(self.config.llm, "fallback", None) or [])
+                if getattr(self.config, "llm", None) is not None
+                else []
+            )
+        else:
+            _subagent_fallback_pairs = []
+            _subagent_fallback_names = []
         background_middleware = BackgroundSubagentMiddleware(
             timeout=background_timeout,
             subagent_types=frozenset(spec["name"] for spec in subagents),
@@ -1596,7 +1604,7 @@ class PTCAgent:
                 thread_id or "",
                 graph_on=(  # DALTON-HOOK(subagent-quota-fallback)
                     subagent_task_middleware._graph_on
-                    if subagent_task_middleware._compile_on is not None
+                    if (_dalton_fallback_on and subagent_task_middleware._compile_on is not None)
                     else None
                 ),
             )

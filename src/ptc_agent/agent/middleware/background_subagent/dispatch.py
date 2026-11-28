@@ -200,6 +200,11 @@ async def dispatch_background_subagent(
         # in the configured fallback chain ONLY on explicit quota/balance
         # exhaustion (never on ordinary rate_limited throttling).
         if callable(graph_on):
+            # DALTON-HOOK(subagent-quota-fallback): gate automatic subagent fallback behind Dalton feature flag
+            from src.dalton.settings import is_dalton_enabled
+
+            if not is_dalton_enabled():
+                raise SpawnError(quota_msg)
             from src.dalton.llm.subagent_quota_fallback import (
                 is_quota_fallback_eligible,
                 resolve_subagent_quota_fallback,

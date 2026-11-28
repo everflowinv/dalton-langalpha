@@ -8,6 +8,7 @@ and inside sandboxes (stdlib + lxml + openpyxl only, no ``src.dalton`` import).
 
 from __future__ import annotations
 
+from collections import defaultdict
 import contextlib
 import io
 import json
@@ -1924,7 +1925,19 @@ def restore_donor_cache(
 
     charts_updated = 0
     if recalc_mod is not None and hasattr(recalc_mod, "refresh_charts"):
-        charts_updated, _ = recalc_mod.refresh_charts(payload)
+        donor_mod_cells: dict[str, set[str]] = defaultdict(set)
+        for sh, coords in touched_all.items():
+            if sh not in skip_sheets and coords:
+                donor_mod_cells[sh].update(coords)
+        for sh, coords in touched_formulas.items():
+            if sh not in skip_sheets and coords:
+                donor_mod_cells[sh].update(coords)
+        charts_updated, _ = _refresh_charts_scoped(
+            recalc_mod,
+            payload,
+            modified_cells=donor_mod_cells,
+            skip_sheets=skip_sheets,
+        )
 
     tmp = target.with_name(target.name + ".donor.tmp")
     with zipfile.ZipFile(tmp, "w") as zout:
@@ -1938,6 +1951,91 @@ def restore_donor_cache(
         "kept_cache_count": kept_cache_count,
         "charts_updated": charts_updated,
     }
+
+
+def _refresh_charts_scoped(
+    recalc_mod: Any,
+    payload: dict[str, bytes],
+    *,
+    modified_cells: dict[str, set[str]] | None,
+    skip_sheets: set[str] | None = None,
+) -> tuple[int, list[str]]:
+    """Refresh chart caches ONLY for series referencing cells in ``modified_cells``.
+
+    Charts that reference untouched sheets (e.g. ``Model - JD`` during a ``vs Consensus``
+    writeback) or untouched cells are left byte-for-byte identical.
+    """
+    chart_parts = sorted(
+        n for n in payload if n.startswith("xl/charts/") and n.endswith(".xml")
+    )
+    if not chart_parts:
+        return 0, []
+    if modified_cells is None:
+        return recalc_mod.refresh_charts(payload)
+
+    skip = set(skip_sheets or ())
+    scoped_cells: dict[str, set[str]] = {
+        str(sh): {str(c).upper() for c in coords}
+        for sh, coords in modified_cells.items()
+        if str(sh) not in skip and coords
+    }
+    if not scoped_cells:
+        return 0, []
+
+    if not all(
+        hasattr(recalc_mod, attr)
+        for attr in ("cell_index", "ref_cells", "write_cache", "CH")
+    ):
+        return recalc_mod.refresh_charts(payload)
+
+    index = recalc_mod.cell_index(payload)
+    sheets = set(index)
+    ch_ns = recalc_mod.CH
+    updated = 0
+    skipped: list[str] = []
+
+    for part in chart_parts:
+        root = etree.fromstring(payload[part], _XML)
+        changed = False
+        for ref in root.iter(f"{ch_ns}numRef", f"{ch_ns}strRef", f"{ch_ns}multiLvlStrRef"):
+            f = ref.find(f"{ch_ns}f")
+            if ref.tag == f"{ch_ns}multiLvlStrRef":
+                if f is not None and f.text:
+                    # Only report skipped multi-level refs if they mention a modified sheet
+                    f_txt = f.text
+                    if any(sh in f_txt for sh in scoped_cells):
+                        skipped.append(f_txt)
+                continue
+            target = recalc_mod.ref_cells(f.text if f is not None else None, sheets)
+            if target is None:
+                if f is not None and f.text and any(sh in f.text for sh in scoped_cells):
+                    skipped.append(f.text)
+                continue
+            sheet, refs = target
+            mod_for_sheet = scoped_cells.get(sheet)
+            if not mod_for_sheet or not any(str(coord).upper() in mod_for_sheet for coord in refs):
+                continue
+            numeric = ref.tag == f"{ch_ns}numRef"
+            points: list[tuple[int, str]] = []
+            for i, coord in enumerate(refs):
+                got = index[sheet].get(coord)
+                if got is None or (numeric and got[0] != "n"):
+                    continue
+                points.append((i, got[1]))
+            changed |= recalc_mod.write_cache(
+                ref,
+                f"{ch_ns}numCache" if numeric else f"{ch_ns}strCache",
+                len(refs),
+                points,
+            )
+        if changed:
+            fresh = etree.tostring(
+                root, xml_declaration=True, encoding="UTF-8", standalone=True
+            )
+            if fresh != payload[part]:
+                payload[part] = fresh
+                updated += 1
+    return updated, sorted(set(skipped))
 
 
 def _values_differ(cur_t: str | None, cur_v: str | None, new_t: str | None, new_v: str | None) -> bool:
@@ -1989,6 +2087,11 @@ def _transfer_values_selective(
     recalc_errors: list[dict[str, Any]] = []
     downstream_exempt_diffs: list[dict[str, Any]] = []
     unmatched_cells: list[dict[str, str]] = []
+    written_cells: dict[str, set[str]] = defaultdict(set)
+    touched_all_spec = {
+        str(sh): {str(coord).upper() for coord in (coords or ())}
+        for sh, coords in (spec.get("touched_cells") or {}).items()
+    }
 
     for name, part in recalc_mod.sheet_parts(payload).items():
         if part not in payload:
@@ -2097,6 +2200,7 @@ def _transfer_values_selective(
                     )
                     _apply_cached_value(c, t, text)
                     written += 1
+                    written_cells[name].add(ref_u)
                     changed = True
                 else:
                     recalc_errors.append(
@@ -2121,6 +2225,7 @@ def _transfer_values_selective(
 
             _apply_cached_value(c, t, text)
             written += 1
+            written_cells[name].add(ref_u)
             changed = True
 
         if changed:
@@ -2128,7 +2233,19 @@ def _transfer_values_selective(
                 root, xml_declaration=True, encoding="UTF-8", standalone=True
             )
 
-    charts_updated, chart_refs_skipped = recalc_mod.refresh_charts(payload)
+    chart_mod_cells: dict[str, set[str]] = defaultdict(set)
+    for sh, coords in written_cells.items():
+        if sh not in skip_sheets and coords:
+            chart_mod_cells[sh].update(coords)
+    for sh, coords in touched_all_spec.items():
+        if sh not in skip_sheets and coords:
+            chart_mod_cells[sh].update(coords)
+    charts_updated, chart_refs_skipped = _refresh_charts_scoped(
+        recalc_mod,
+        payload,
+        modified_cells=chart_mod_cells,
+        skip_sheets=skip_sheets,
+    )
     tmp = dst.with_name(dst.name + ".tmp")
     with zipfile.ZipFile(tmp, "w") as zout:
         for info in infos:
@@ -2154,6 +2271,7 @@ def recalculate_keep_cache(
     keep_cache_spec: dict[str, Any] | None,
     *,
     on_before_replace: Any = None,
+    on_after_replace: Any = None,
 ) -> dict[str, Any]:
     """Run Step 1 (donor cache restore) then Step 2 (temp-copy LibreOffice selective merge)."""
     spec = dict(keep_cache_spec or {})
@@ -2282,6 +2400,8 @@ def recalculate_keep_cache(
             if callable(on_before_replace):
                 on_before_replace(staged)
             os.replace(staged, src)
+            if callable(on_after_replace):
+                on_after_replace()
 
     non_exempt_errors = [e for e in recalc_errors if not e.get("exempt")]
     summary: dict[str, int] = {}

@@ -1050,8 +1050,15 @@ def test_cleanup_round_artifacts_removes_only_this_rounds_temp_and_superseded_fi
         expected_workflow="company-model",
     )
     assert vd["ok"] is True, vd["errors"]
+    # verify_done is strictly read-only: files are NOT deleted before full delivery check passes
+    assert tmp_v02.exists()
+    assert superseded_v02.exists()
 
-    # This round's temps and superseded v02 (+ its receipt) are removed
+    # Post-delivery cleanup removes this round's temps and superseded v02 (+ its receipt)
+    clean_res = model_edit.cleanup_round_artifacts(
+        ws, rdir, expected_run_id="aPpOOQ"
+    )
+    assert clean_res["status"] == "ok"
     assert not tmp_v02.exists()
     assert not tmp_v03.exists()
     assert not superseded_v02.exists()

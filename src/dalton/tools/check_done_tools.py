@@ -1155,7 +1155,12 @@ async def _latest_run_dir(
 
 
 async def _resolve_located_run_dir(
-    backend: Any, workflow: str, run_id: str | None, thread_id: str | None
+    backend: Any,
+    workflow: str,
+    run_id: str | None,
+    thread_id: str | None,
+    *,
+    allow_terminated_manual: bool = False,
 ) -> tuple[str | None, str | None]:
     """Locate the single authoritative run directory for ``(workflow, run_id, thread_id)``
     so ``status.json``, ``journal/*.json``, and ``args.json`` all resolve from the
@@ -1165,7 +1170,13 @@ async def _resolve_located_run_dir(
     the thread's ``status.json`` files fails or hits a corrupt status record.
     """
     if isinstance(run_id, str) and run_id.strip():
-        return await _verify_explicit_run_dir(backend, workflow, run_id.strip(), thread_id)
+        return await _verify_explicit_run_dir(
+            backend,
+            workflow,
+            run_id.strip(),
+            thread_id,
+            allow_terminated_manual=allow_terminated_manual,
+        )
     if not thread_id:
         return None, None
     latest = await _latest_run_dir(backend, workflow, thread_id)
@@ -2009,17 +2020,41 @@ async def _check_initial_coverage_structure(
         )
 
 
+_MODELING_WORKFLOWS: frozenset[str] = frozenset(
+    {"company-model", "earnings-deep-update", "full-coverage"}
+)
+
+_TERMINATED_MANUAL_STATUSES: frozenset[str] = frozenset(
+    {"completed", "finished", "ok", "failed", "cancelled", "timed_out", "error"}
+)
+
+
+def _allow_terminated_manual(
+    workflow: str, params: dict[str, Any], run_id: str | None
+) -> bool:
+    """Explicit manual continuation after a terminated modeling workflow run on this thread."""
+    return bool(
+        workflow in _MODELING_WORKFLOWS
+        and isinstance(run_id, str)
+        and run_id.strip()
+        and _is_manual(params)
+    )
+
+
 async def _verify_explicit_run_dir(
     backend: Any,
     workflow: str,
     run_id: str,
     thread_id: str | None,
+    *,
+    allow_terminated_manual: bool = False,
 ) -> tuple[str | None, str | None]:
     """Locate an explicitly named ``run_id`` on this thread and verify its terminal ``status.json``.
 
     Returns ``(run_dir, None)`` when the named run exists, belongs to ``workflow``,
-    and finished with a terminal completed status; otherwise ``(None, error_message)``.
-    Never falls back to the manual window.
+    and finished with a terminal completed status (or any terminal ended status when
+    ``allow_terminated_manual=True`` for explicit manual continuation); otherwise
+    ``(None, error_message)``. Never falls back to the manual window.
     """
     rid = run_id.strip()
     if not rid or "/" in rid or "\\" in rid or ".." in rid:
@@ -2070,7 +2105,14 @@ async def _verify_explicit_run_dir(
             f"指定 run_id（{rid}）对应的工作流为 {rec_name!r}，与当前核对的 {workflow!r} 不一致。",
         )
     rec_status = str(doc.get("status") or "").strip().lower()
-    if rec_status not in ("completed", "finished", "ok"):
+    if allow_terminated_manual:
+        if rec_status not in _TERMINATED_MANUAL_STATUSES:
+            return (
+                None,
+                f"指定 run_id（{rid}）的状态为 {rec_status or '未知'!r}（非已结束终态），"
+                "运行尚未终止，无法按手动续做通过核对。",
+            )
+    elif rec_status not in ("completed", "finished", "ok"):
         return (
             None,
             f"指定 run_id（{rid}）的最终状态为 {rec_status or '未知'!r}（非 completed），"
@@ -2089,7 +2131,10 @@ async def _resolve_model_ledger_run_context(
     """Resolve ``(expected_run_id, is_manual_path, errors)`` for ``model-verification.json`` (§3.2)."""
     if isinstance(run_id, str) and run_id.strip():
         rid = run_id.strip()
-        _run_dir, err = await _verify_explicit_run_dir(backend, workflow, rid, thread_id)
+        allow_term = _allow_terminated_manual(workflow, params, rid)
+        _run_dir, err = await _verify_explicit_run_dir(
+            backend, workflow, rid, thread_id, allow_terminated_manual=allow_term
+        )
         if err:
             return rid, False, [err]
         return rid, False, []
@@ -2168,13 +2213,26 @@ async def _resolve_full_coverage_expected_mode(
         ]
     if not expected_run_id:
         return None, []
+    allow_term = _allow_terminated_manual(workflow, params, expected_run_id)
     try:
         journals = await _locate_run_journals(
-            backend, workflow, expected_run_id, thread_id
+            backend,
+            workflow,
+            expected_run_id,
+            thread_id,
+            allow_terminated_manual=allow_term,
         )
     except _CannotVerify as error:
         return None, [f"无法读取完整覆盖本次运行的建模准备记录（{error}），无法核对建模模式。"]
     if not journals:
+        if allow_term:
+            raw_mode = params.get("mode")
+            if isinstance(raw_mode, str) and raw_mode.strip().lower() in ("build", "update"):
+                return raw_mode.strip().lower(), []
+            return None, [
+                "手动续做已终止的完整覆盖运行时缺少建模准备记录（journal/建模准备.json），"
+                "请在 params 中显式传入 mode（'build' 或 'update'）以核对终态建模模式。"
+            ]
         return None, [
             "完整覆盖本次运行缺少建模准备记录（journal/建模准备.json），无法核对终态建模模式。"
         ]
@@ -2313,6 +2371,8 @@ async def _check_stages(
     run_id: str | None,
     thread_id: str | None = None,
     since_epoch: int | None = None,
+    *,
+    post_done_cleanups: list[str] | None = None,
 ) -> tuple[list[str], list[str], str | None, dict[str, str]]:
     """(missing, warnings, draft, resolved): ``resolved`` maps each artifact's
     template-rendered path to the concrete file the stage check judged, for
@@ -2382,6 +2442,20 @@ async def _check_stages(
                     command = f"{command} --expected-run-id {shlex.quote(ledger_expected_run_id)}"
                 elif ledger_is_manual and "--manual" not in command:
                     command = f"{command} --manual"
+                if post_done_cleanups is not None and stage_ledger_path is not None:
+                    ws_arg = str(params.get("workspace_dir") or ".").strip() or "."
+                    rdir_arg = posixpath.dirname(posixpath.dirname(stage_ledger_path)) or "."
+                    cleanup_cmd = (
+                        "python3 .agents/skills/dalton-model/scripts/model_edit.py cleanup"
+                        f" --workspace-dir {shlex.quote(ws_arg)}"
+                        f" --research-dir {shlex.quote(rdir_arg)}"
+                    )
+                    if ledger_expected_run_id:
+                        cleanup_cmd = f"{cleanup_cmd} --expected-run-id {shlex.quote(ledger_expected_run_id)}"
+                    elif ledger_is_manual:
+                        cleanup_cmd = f"{cleanup_cmd} --manual"
+                    if cleanup_cmd not in post_done_cleanups:
+                        post_done_cleanups.append(cleanup_cmd)
             result = await _run_command(backend, command)
             if result is None:
                 missing.append(
@@ -2508,9 +2582,14 @@ async def _closing_since(
     manual window as the best-effort floor the remaining checks still run
     against.
     """
+    allow_term = _allow_terminated_manual(workflow, params, run_id)
     try:
         _files, run_start = await _collect_run_dispatch_files(
-            backend, workflow, run_id, thread_id
+            backend,
+            workflow,
+            run_id,
+            thread_id,
+            allow_terminated_manual=allow_term,
         )
     except _CannotVerify as error:
         manual_epoch, gap = await _manual_window_or_gap(
@@ -2878,6 +2957,8 @@ async def _locate_run_journals(
     workflow: str,
     run_id: str | None,
     thread_id: str | None,
+    *,
+    allow_terminated_manual: bool = False,
 ) -> list[str] | None:
     """This workflow's run journal files; ``None`` when no same-name run
     exists (the manual path). An explicit ``run_id`` MUST locate this thread's
@@ -2888,7 +2969,11 @@ async def _locate_run_journals(
         return None
     if isinstance(run_id, str) and run_id.strip():
         run_dir, err = await _verify_explicit_run_dir(
-            backend, workflow, run_id.strip(), thread_id
+            backend,
+            workflow,
+            run_id.strip(),
+            thread_id,
+            allow_terminated_manual=allow_terminated_manual,
         )
         if err or run_dir is None:
             raise _CannotVerify(err or f"找不到指定 run_id（{run_id}）的运行目录")
@@ -2896,6 +2981,8 @@ async def _locate_run_journals(
         if journals is None:
             raise _CannotVerify("无法扫描本次 run 的运行日志（journal）")
         if not journals:
+            if allow_terminated_manual:
+                return []
             raise _CannotVerify(
                 f"指定 run_id（{run_id.strip()}）的运行目录（{run_dir}）缺少运行日志（journal），不得退回手动窗口"
             )
@@ -2916,13 +3003,21 @@ async def _collect_run_dispatch_files(
     workflow: str,
     run_id: str | None,
     thread_id: str | None,
+    *,
+    allow_terminated_manual: bool = False,
 ) -> tuple[list[str] | None, float | None]:
     """(files, run_start): every file path this run's dispatches reported
     writing, as the dispatches themselves spelled them (``files`` entries; the
     evidence child's ``path|sha256`` strings included), plus the run's start
     (the earliest journal ``recorded_at``). ``(None, None)`` when this
     workflow has no run on the thread — the manual path."""
-    journals = await _locate_run_journals(backend, workflow, run_id, thread_id)
+    journals = await _locate_run_journals(
+        backend,
+        workflow,
+        run_id,
+        thread_id,
+        allow_terminated_manual=allow_terminated_manual,
+    )
     if not journals:
         return None, None
 
@@ -4431,9 +4526,14 @@ async def run_check_done(
             run_dir_err: str | None = None
             run_args: dict[str, Any] | None = None
             args_err: str | None = None
+            allow_term = _allow_terminated_manual(workflow, params, run_id)
             try:
                 located_run_dir, run_dir_err = await _resolve_located_run_dir(
-                    backend, workflow, run_id, thread_id
+                    backend,
+                    workflow,
+                    run_id,
+                    thread_id,
+                    allow_terminated_manual=allow_term,
                 )
             except _CannotVerify as exc:
                 run_dir_err = str(exc)
@@ -4556,6 +4656,7 @@ async def run_check_done(
         since, since_gaps = await _closing_since(
             backend, contract["name"], params, run_id, thread_id, conversation_run_id
         )
+        post_done_cleanups: list[str] = []
         stage_missing, stage_warnings, _draft, resolved = await _check_stages(
             contract,
             params,
@@ -4563,6 +4664,7 @@ async def run_check_done(
             run_id,
             thread_id,
             since_epoch=int(since.timestamp()),
+            post_done_cleanups=post_done_cleanups,
         )
         missing.extend(stage_missing)
         warnings.extend(stage_warnings)
@@ -4582,6 +4684,19 @@ async def run_check_done(
         missing.extend(close_missing)
         warnings.extend(close_warnings)
         checked["since"] = since_label
+        # Clean up this round's intermediate/temp modeling artifacts ONLY AFTER
+        # every stage, ledger, verify-done, knowledge registration, and closing
+        # gate has passed (done == True).
+        if not missing and post_done_cleanups:
+            for cleanup_cmd in post_done_cleanups:
+                try:
+                    await _run_command(backend, cleanup_cmd)
+                except Exception as cleanup_err:
+                    logger.debug(
+                        "post-check_done modeling cleanup skipped",
+                        workflow=workflow,
+                        error=str(cleanup_err),
+                    )
     except ContractError:
         missing.append(f"{workflow} 尚未定义完成契约")
     except Exception as error:

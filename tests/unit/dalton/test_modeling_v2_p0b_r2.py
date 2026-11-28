@@ -337,7 +337,10 @@ async def test_publish_receipt_written_after_coord_map_and_probe_verifies_all_th
         if dst_p == cm_path.resolve():
             replace_order.append("coord_map")
         elif dst_p == rcpt_path.resolve():
-            replace_order.append("publish_receipt")
+            if str(src).endswith(".pre.tmp"):
+                replace_order.append("publish_receipt_stage")
+            else:
+                replace_order.append("publish_receipt")
         elif dst_p == v02.resolve():
             replace_order.append("workbook")
         real_replace(src, dst)
@@ -444,8 +447,9 @@ def test_progress_run_id_beats_old_ledger_and_skill_md_is_consistent(tmp_path: P
         encoding="utf-8"
     )
     assert "已有工作流运行的续做路径" in skill_text
-    assert "纯手动路径（工作流关闭且本线程无对应工作流运行）" in skill_text
-    assert "工作流路径（含基于当前 `.progress.json` 已有运行的续做）" in skill_text
+    assert "纯手动路径（工作流关闭且本线程未启动过工作流运行）" in skill_text
+    assert "工作流已完成路径（含 `resume` 续跑完成）" in skill_text
+    assert "已终止工作流的手动续做路径" in skill_text
 
 
 # ---------------------------------------------------------------------------

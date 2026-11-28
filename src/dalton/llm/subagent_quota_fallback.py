@@ -1,13 +1,13 @@
 """Pre-dispatch quota-cooldown fallback for background subagents.
 
 When a subagent's default model is in an active Redis quota/balance exhaustion
-cooldown (``out_of_credit``, ``quota_exceeded``, ``plan_limit``, ``plan_excludes``
-— never ordinary ``rate_limited`` throttling), walk the configured fallback chain
-(respecting ``TaskModelGate`` / team model catalog / policy / credentials) and
-pick the first usable candidate that is not itself in cooldown. Never silently
-retry the cooled-down model; when no usable fallback exists (including an empty
-fallback list), return a clear error describing both the cooldown and the
-absence/exhaustion of fallback models.
+cooldown (``out_of_credit``, ``quota_exceeded``, ``plan_limit`` — never ordinary
+``rate_limited`` throttling or subscription entitlement ``plan_excludes``), walk
+the configured fallback chain (respecting ``TaskModelGate`` / team model catalog /
+policy / credentials) and pick the first usable candidate that is not itself in
+cooldown. Never silently retry the cooled-down model; when no usable fallback
+exists (including an empty fallback list), return a clear error describing both
+the cooldown and the absence/exhaustion of fallback models.
 """
 
 from __future__ import annotations
@@ -23,15 +23,15 @@ from src.llms.model_identity import api_model_id, catalog_model
 
 logger = structlog.get_logger(__name__)
 
-# Structured Redis refusal reasons that represent quota / balance exhaustion and
-# therefore qualify for pre-dispatch model fallback. Ordinary ``rate_limited``
-# throttling is intentionally excluded.
+# Structured Redis refusal reasons that represent explicit quota / balance
+# exhaustion and therefore qualify for pre-dispatch model fallback. Ordinary
+# ``rate_limited`` throttling and subscription entitlement ``plan_excludes``
+# are intentionally excluded.
 QUOTA_FALLBACK_REASONS: frozenset[str] = frozenset(
     {
         "out_of_credit",
         "quota_exceeded",
         "plan_limit",
-        "plan_excludes",
     }
 )
 
@@ -40,14 +40,20 @@ def is_quota_fallback_eligible(
     reason: str | None,
     quota_msg: str | None = None,
 ) -> bool:
-    """Return True iff the cooldown represents quota/balance exhaustion (not ordinary rate limiting)."""
+    """Return True iff the cooldown represents explicit quota/balance exhaustion."""
     if isinstance(reason, str) and reason.strip():
         return reason.strip().lower() in QUOTA_FALLBACK_REASONS
     text = str(quota_msg or "").strip()
     if not text:
         return False
     low = text.lower()
-    if "请求频率限制" in text or "rate_limited" in low or "rate limit" in low:
+    if (
+        "请求频率限制" in text
+        or "rate_limited" in low
+        or "rate limit" in low
+        or "plan_excludes" in low
+        or "不在当前订阅" in text
+    ):
         return False
     return classify_workflow_error(None, text) == "quota_exhausted"
 
