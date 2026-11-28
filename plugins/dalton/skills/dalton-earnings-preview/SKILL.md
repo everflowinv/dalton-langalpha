@@ -123,7 +123,7 @@ python3 .agents/skills/dalton-earnings-preview/scripts/predictions.py validate \
 3. **交付前自检清单**：
    - [ ] <!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai -->已启用的内部研究入口（<!-- DALTON_CAP:alphaengine -->AlphaEngine<!-- /DALTON_CAP --><!-- DALTON_CAP:alphaengine,sales_notes|alphaengine,tmtb|alphaengine,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->sales-notes<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb|sales_notes,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->TMTB<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->FUNDA AI<!-- /DALTON_CAP -->）及行业前瞻<!-- DALTON_CAP_ELSE -->公开研究渠道、工作区笔记与行业前瞻<!-- /DALTON_CAP -->均已按公司名和 ticker 检索；
    - [ ] 关键引用均已读过正文全文（未仅凭搜索摘要引用）；
-   - [ ] 图片表格中的数字已回原图核对正负号、小数点、单位和期间（未经原图核验的自动识图描述未直接用作数字证据）；
+   - [ ] 图片表格中的数字已回原图核对正负号、小数点、单位和期间（所有来自自动识图描述的数字均已回原图核验）；
    - [ ] 真实门槛五分清晰，buyside bogey 有明确来源或写明“本轮未找到有来源的买方数字门槛”；
    - [ ] 信息身份、期间、口径完整保留，同源转述已去重不重复计票；
    - [ ] 历史回测模式下确认零未来信息泄漏（所有来源日期 `<= as_of`）；

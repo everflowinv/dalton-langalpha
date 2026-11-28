@@ -779,7 +779,7 @@ Guidepoint 只返回摘录，没有全文，也没有翻页游标。`ok: false` 
 
 ## 取数
 
-`research` 与 `finance`（AlphaEngine、transcript、SEC）只在 ExecuteCode 里调用：`from tools.researchdata import research`，`from tools.researchdata import finance`；Guidepoint 在 ExecuteCode 里调用独立连接器：`from tools import dalton_guidepoint`（`dalton_guidepoint.search_library(...)`）。`web_search`、`x_search`、`feishu_create_doc`、`automation_report` 是直接工具。
+`research` 与 `finance`（AlphaEngine、业绩会转写 transcript、SEC）只在 ExecuteCode 里调用：`from tools.researchdata import research`，`from tools.researchdata import finance`；Guidepoint 在 ExecuteCode 里调用独立连接器：`from tools import dalton_guidepoint`（`dalton_guidepoint.search_library(...)`）。`web_search`、`x_search`、`feishu_create_doc`、`automation_report` 是直接工具。
 
 `web_search` 只传 `query`、`start_date`、`end_date`。日期用 `YYYY-MM-DD` 的具体日子。不要传 `date_after`、`date_before`、`freshness`、`country`、`language`、`domain_filter`、`count`、`time_range`、`topic`。
 
@@ -5956,7 +5956,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
      1. 公司名 / 股票代码
      2. 核心产品或核心业务名
      3. `"capex"` / `"费用"` / `"指引"` / `"预测"`
-   - **Sales color 专项规则**：按公司名和代码分别搜，邮件按 `canonical_id` 去重（未返回时依次按 `original_document_id`、`email_id` 去重）、研报按 `doc_id` 去重，再用对应连接器的 `read`（或 `dalton_research_all.read`）读正文（多票日报按 `next_offset` 翻页摘出本公司段落）。按正文里的 sales/trading 身份声明归类，不按数据库分类（如 `Sector Specialist Commentary`、`TECH SKETCH` 可能归在 `foreign_report` 下）。
+   - **Sales color 专项规则**：按公司名和代码分别检索，邮件按 `canonical_id` 去重（缺失时依次按 `original_document_id`、`email_id` 去重），研报按 `doc_id` 去重，再用对应连接器的 `read`（或 `dalton_research_all.read`）读取正文（多票日报按 `next_offset` 翻页摘出本公司段落）。按正文里的 sales/trading（销售/交易台）身份声明归类，而非数据库分类（如 `Sector Specialist Commentary`、`TECH SKETCH` 可能归在 `foreign_report` 下）。
 
 4. **AlphaEngine 卖方研报与机构会议检索**
    - 中英文 query 各搜一次（`researchdata.research(route="alphaengine", operation="search_library", query=..., start=..., end=..., params={"sort": "relevance"})`；若按文档类别过滤，可直接传 `params={"document_categories": [...], "sort": "relevance"}`，或显式调 `researchdata.research(route="alphaengine", operation="list_filters", params={"filter_type": "document_types", "document_code": "summary"})` 获取细粒度 `type_ids`——注意无参 `list_filters()` 只返回友好 `categories`，不会返回 `type_ids`；时间窗默认近 92 天）。
@@ -5975,7 +5975,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 **赔率卡**：三情景（bear 悲观 / base 基准 / bull 乐观）EPS × 倍数 = 价格带（单个价带宽度 `(hi−lo)/mid`〔（上沿−下沿）÷中点〕≤ 25%，三档中点严格递增，主判定取价带中点）＋ 所需胜率与裁决——按 `.agents/skills/dalton-conventions/references/risk-reward.md` §2 第 4 条计算（base 测试权重固定 25% / 50% 两行，注明"测试权重，不是预测"；多头算所需 bull 概率、空头算所需 bear 概率），裁决用中文四选一（显著高于门槛 / 在门槛附近 / 低于门槛 / 无法判断；英文枚举只写进 `thesis.underwriting.breakeven_verdict`），并写明方向、所用权重行与所依据分歧的具体内容（不写 `D1` 等编号或 `u_req(b)`/`d_req(b)` 符号）；不编造概率点值
 **三层保护与失效条件**：生存（资金链 / 融资需求）｜价值（机制与区间）｜路径（跌到价值区之间会发生什么），各一句，并写明保护在什么条件下失效；遵守 `risk-reward.md` §6 的硬规则——不输出单一"底价"、回购授权不算托底（只认实际股本缩减）、EPS × 倍数后不得再加全部净现金、SBC（股票期权报酬）只算一次、历史低谷倍数只作价值层输入并写明为何仍适用、融资需求可写"未知"但写未知不得宣称生存保护充分
 **非线性四问**（检查表见 `.agents/skills/dalton-conventions/references/nonlinear.md`）：倍数 regime（市场给这类资产的定价规则）变了吗｜driver（驱动变量）有没有非线性或凸性（斜率随变量增大而加大，或阈值 / 期权性质）机会｜拥挤持仓 + 催化剂怎么组合｜有没有反身性（股价反过来改变公司行为）——无信号时一行写明"本轮没有可承保的非线性机会"
-**投委会四问（含改判条件）、默认前提自检与来源**：投委会四问（每问 1–2 句）——① 什么在改变客户行为和公司的经济性？② 为什么这个解释比竞争解释更可信？③ 市场在哪个环节判断错了？④ 看到什么我会认错（改判条件：看到什么可观测证据或数字会升级 / 加仓或回补，看到什么会降级 / 减仓或加空，各至少一条）；默认前提自检——结论是否仅靠"默认会复苏 / 默认管理层会兑现 / 默认政策会好转 / 默认利润率会回到历史水平 / 默认新业务会成功"支撑，若是则降为低确信或补齐证据；来源——按信源类别（内部研究库 / 公司资料库 / 卖方研报与点评 / 专家访谈纪要 / 一手披露与一致预期）交代实际用了哪些材料（不写命中数或内部路由名）；未取得的数据按共用规则全文只说一次（会改变结论、确信度或行动的缺口在相关判断首次出现处用一句话写清影响，本节末尾不再重复；其余未取得的数据及原因只在本节末尾写一次，不贴工具报错原文）
+**投委会四问（含改判条件）、默认前提自检与来源**：投委会四问（每问 1–2 句）——① 什么在改变客户行为和公司的经济性？② 为什么这个解释比竞争解释更可信？③ 市场在哪个环节判断错了？④ 看到什么我会认错（改判条件：看到什么可观测证据或数字会升级 / 加仓或回补，看到什么会降级 / 减仓或加空，各至少一条）；默认前提自检——结论是否仅靠"默认会复苏 / 默认管理层会兑现 / 默认政策会好转 / 默认利润率会回到历史水平 / 默认新业务会成功"支撑，若是则降为低确信或补齐证据；来源——按信源类别（内部研究库 / 公司 Wiki / 卖方研报与点评 / 专家访谈纪要 / 一手披露与一致预期）交代实际用了哪些材料（不写命中数或内部路由名）；未取得的数据按共用规则全文只说一次（会改变结论、确信度或行动的缺口在相关判断首次出现处用一句话写清影响，本节末尾不再重复；其余未取得的数据及原因只在本节末尾写一次，不贴工具报错原文）
 ```
 
 7. **收尾：写知识层并询问是否转成稿**
@@ -6410,7 +6410,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 ## 3. 信源检索清单（主稿阶段必查）
 
-1. **研究库**：调用已启用的连接器（`dalton_sales_notes.search`、`dalton_tmtb.search`、`dalton_funda_ai.search`、`dalton_company_wiki.search`，或 `dalton_research_all.search` 跨库初筛）查公司名、核心产品、capex/费用/指引。Wiki 中的专家访谈与管理层交流已过合规，标明日期、专家身份（不写姓名）及可靠性后照常引用。
+1. **研究库**：调用已启用的连接器（`dalton_sales_notes.search`、`dalton_tmtb.search`、`dalton_funda_ai.search`、`dalton_company_wiki.search`，或 `dalton_research_all.search` 跨库初筛）查公司名、核心产品、capex/费用/指引。公司 Wiki 中的专家访谈与管理层交流已通过合规流程，标明日期、专家身份（隐去个人姓名）及可靠性后照常引用。
 2. **AlphaEngine**：卖方研报与纪要可用 `params={"document_categories": ["foreign_report", "sell_side_report", "sell_side_comment", "meeting_minutes"], "sort": "relevance"}` 调用 `researchdata.research(route="alphaengine", operation="search_library", query=..., start=..., end=..., params=...)`，本机构会议必须拆成独立调用 `researchdata.research(route="alphaengine", operation="search_library", query=..., start=..., end=..., params={"meeting_scope": "institution", "sort": "relevance"})`（`institution_meetings` / `personal_meetings` 与非会议分类同用会触发 `E_SCOPE_CONFLICT`）；若需细粒度 `type_ids`，必须显式调用 `researchdata.research(route="alphaengine", operation="list_filters", params={"filter_type": "document_types", "document_code": "summary"})`（无参 `list_filters()` 只返回友好 `categories`，不返回 `type_ids`）；重要结论调 `operation="get_document"` 读正文（保留完整字符串 `doc_id` 含 `_inst_` 后缀）。
 3. **Guidepoint**：英文检索（`dalton_guidepoint.search_library(query=..., start=..., end=...)`），原文引用 ≤20 个英文词并附出处。
 4. **一手披露**：`dalton_sec.list_filings` 与 `researchdata.finance(route="sec")` 读最新定期报告与电话会（`route="transcript"`）。
@@ -6801,7 +6801,7 @@ X 重点跟踪 Anthropic 官方账号（如 `@AnthropicAI`）及管理层账号�
 
 日常跟踪只改工作区 `research/tracker/thesis.md`。导入档案 `research/tracker/imported-<ticker小写>/thesis.md` 保持原字节。工作区根目录的财报 `thesis.md` 和 `data/thesis.json` 不是这份工作底稿，不覆盖，也不把工作底稿写进通用知识 JSON。
 
-网页检索与抓取用 WebSearch 与 WebFetch。内部研究（`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）用对应独立研究连接器，AlphaEngine 和 SEC 公告用现有研究数据工具（`researchdata`）；本公司规则里的 SEC 调用是 `finance`。卡片文件由 `scripts/render_card.py` 构造，发送由 `automation_report` 完成。
+网页检索与抓取用 WebSearch 与 WebFetch。内部研究（`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）调用对应的独立研究连接器，AlphaEngine 和 SEC 公告调用研究数据工具（`researchdata`）；本公司规则里的 SEC 调用是 `finance`。卡片文件由 `scripts/render_card.py` 构造，发送由 `automation_report` 完成。
 
 ## 工作底稿要保住的内容
 
@@ -10212,8 +10212,8 @@ Dalton 继承 `.agents/skills/research-conventions/SKILL.md` 的通用投研纪�
 
 ## 6. 数据入口速查
 
-- **研究连接器（独立 MCP 服务）**：已启用的研究库直接调用各自独立连接器（`dalton_company_wiki`（`search`/`read`/`list`/`topic`）、`dalton_guidepoint`（`search_library`）、`dalton_sales_notes`（`search`/`read`/`list`）、`dalton_tmtb`（`search`/`read`/`list`）、`dalton_funda_ai`（`search`/`read`/`list`）；跨库检索与按前缀读全文用 `dalton_research_all`（`search`/`read`/`list`/`get_document`）），不在 `researchdata` 上调用这六个来源。
-- **其余研究与另类数据（`researchdata`）**：`alphaengine`、`transcript`、`tmeet`、`gcal`、`discord-history` 走 `researchdata.research`；`finance` 支持 `sec`、`estimates`、`cn-hk`，`macro` 支持 `fred`、`treasury`、`market-regime`，`community` 支持 `xueqiu`、`employee`、`last30days`、`x-timeline`。**第一次调用某个 operation 前先查 `catalog(route=...)`，不要猜参数名或嵌套位置**；每次返回均带 `normalized_params` 展示实际生效的标准参数；遇到 `ok: false` 必须按 `hint` 处理或如实报告数据源取数失败，不得当成"没有数据"。
+- **研究连接器（独立 MCP 服务）**：已启用的研究库直接调用各自独立连接器（`dalton_company_wiki`（`search`/`read`/`list`/`topic`）、`dalton_guidepoint`（`search_library`）、`dalton_sales_notes`（`search`/`read`/`list`）、`dalton_tmtb`（`search`/`read`/`list`）、`dalton_funda_ai`（`search`/`read`/`list`）；跨库检索与按前缀读全文用 `dalton_research_all`（`search`/`read`/`list`/`get_document`）），这六个来源均直接通过独立连接器调用。
+- **其余研究与另类数据（`researchdata`）**：`alphaengine`、`transcript`、`tmeet`、`gcal`、`discord-history` 通过 `researchdata.research` 调用；`finance` 支持 `sec`、`estimates`、`cn-hk`，`macro` 支持 `fred`、`treasury`、`market-regime`，`community` 支持 `xueqiu`、`employee`、`last30days`、`x-timeline`。**第一次调用某个 operation（操作）前先查 `catalog(route=...)`，按返回的参数说明填写**；每次返回均带 `normalized_params` 展示实际生效的标准参数；遇到 `ok: false` 必须按 `hint` 处理或如实报告数据源取数失败，与“没有数据”明确区分。
 - **一手 SEC 财报与核验（`dalton_sec`）**：美股使用 `get_company_facts`（提取 R1–R10 规范期间与衍生单季值）、`list_filings`（按 accession 列举申报文件并配合脚本核验）。
 - **港股与 A 股公告及数据（`cn-hk`）**：调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=..., start=..., end=..., limit=...)` 获取巨潮资讯（cninfo）A 股/港股公告与 PDF 链接（港股传 5 位纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`；查不到，或者需要仅英文版的公告时，再用 `web_search` 查 `site:hkexnews.hk`）；调用 `researchdata.finance(route="cn-hk", operation="ask", query=..., limit=...)` 查询行情、资金流、两融、龙虎榜、股东、分红回购、AH 溢价及财务表初值（平台财务表属二手初值，核心财务数字必须回公告原文核实；回报与估值须核对复权、分红、拆股与交易/报表币种）。
 - **行情与历史估值（默认 `yfinance`）**：股价、复权收益率与相对表现默认使用 `yf_price`（配合 `.agents/skills/research-conventions/references/market-data-rules.md` 统一基准日）；历史估值倍数使用 `fundamentals.get_historical_valuation` 或 `yf_fundamentals`。
@@ -10482,13 +10482,13 @@ verdict（上文五词结论）描述的是论点本身的变化，动作要看 
 | 路由与操作（route / operation） | `document_id` 格式 | 实际返回的 `_sources.identity` 与原文归类 | `publisher`（发布方） | `as_of` 口径 |
 |---|---|---|---|---|
 | `alphaengine` (`search_library` / `get_document`；仅此两操作生成研究文档 `_sources`，`list_recording_tasks` / `get_recording_status` / `get_recording_task` / `get_document_info` / `list_attachments` / `list_filters` / `auth_status` 不生成研究文档来源) | `alphaengine:{doc_id}`（完整不透明字符串 ID，保留 `_inst_` 后缀） | 结合 `document_code` / `type_id` / `type_name` / `type_show_name` 映射：业绩说明会（`IND_SECOND_5FA442AE` / `SimultaneousInterpretation` / 业绩会）与公司公告（`companyAllAnnouncement`）→ `company`；专家库（`expert_summary` / 专家）→ `expert`；资讯（`news`）→ `news`；卖方研报与点评（`comment` / `chinaReport` / `foreignReport`，或细分类型明确为券商/卖方研报）→ `broker_report`；**`document_code="summary"` 且细分类型未确认为卖方的个人/机构会议、三方报告（`thirdReport`）、全球智库（`globalThinkTank`）及未知类型均保持 `unknown`（录制范围或资料大类本身不足以证明卖方身份，不默认判卖方）** | `sources[0]` 机构名 | `publish_time`（缺发布时间时留空、`as_of_basis="unknown"`，不用调用日期冒充；`rank_date` 是入库排序时间，非会议开始时间） |
-| `dalton_guidepoint` (`search_library`) | 直接使用 `_sources` 返回的 `document_id`（`guidepoint:<访谈ID>`，勿自行哈希构造） | `expert` | `"Guidepoint · {title}, {company}"`（**不写姓名**） | `date` (`call_date`) |
+| `dalton_guidepoint` (`search_library`) | 直接使用 `_sources` 返回的 `document_id`（`guidepoint:<访谈ID>`）原值 | `expert` | `"Guidepoint · {title}, {company}"`（**不写姓名**） | `date` (`call_date`) |
 | `transcript` (`transcript`) | `alphaengine:{doc_id}` | 公司电话会 → `_sources` 标 `company`，知识层 `source.type` 记 `transcript`（tier 2，含 AlphaEngine ASR 稿）；卖方回访 → `broker_report` / `transcript`（tier 3） | `sources` | `publish_time` |
 | `dalton_company_wiki` (`search` / `read` / `list` / `topic`) | `wiki:<id>` | 接口返回 `internal_note`；引用与入库按原文内容判断来源类型：专家访谈 → `expert`，管理层纪要 → `company`（知识层可记 `transcript`），券商研报/卖方交流/业绩点评 → `broker_report`，微信文章 → `news`，团队内部笔记 → `internal_note`（默认 tier 5） | `original_source`（缺省为 `"company-wiki"`） | `date` (`document_date`) |
 | `dalton_sales_notes` (`search` / `read` / `list`) | `mail:<id>` / `digest:<id>` | 接口返回 `internal_note`；引用与入库按原文判断来源类型：单封卖方/销售台邮件 → `broker_report`（盘面点评按 Track B 处理），汇总层 `layer=digest` 只作线索（非独立来源）：回溯到原始邮件后，按原件的来源类型引用和入库 | 发件方 `original_source`（缺省为 `"sales-notes"`） | `date` (`document_date`) |
 | `dalton_tmtb` (`search` / `read` / `list`) | `tmtb:<id>` | 接口返回 `internal_note`；引用与入库按原文判断为 `news`（第三方行业通讯，涉及财务或经营数字须回溯原始出处） | `original_source`（缺省为 `"tmtb"`） | `date` |
 | `dalton_funda_ai` (`search` / `read` / `list`) | `funda:<id>` | 接口返回 `internal_note`；第三方汇总摘要只作线索（非独立来源）：关键数字回溯到原件后，按原件的来源类型引用和入库 | `original_source`（缺省为 `"funda-ai"`） | `date`（或原文 `published_at`） |
-| `dalton_research_all` (`search` / `read` / `list` / `get_document` 跨库联搜已启用的研究源) | 保留各源 `document_id`，合并 `alternate_document_ids` | 保留所属原始连接器返回的 `_sources.identity`，再按上面对应源的规则结合原文判断来源类型 | 各源发布方 | 各源日期 |
+| `dalton_research_all` (`search` / `read` / `list` / `get_document` 跨库检索已启用的研究源) | 保留各源 `document_id`，合并 `alternate_document_ids` | 保留所属原始连接器返回的 `_sources.identity`，再按上面对应源的规则结合原文判断来源类型 | 各源发布方 | 各源日期 |
 | `sec` (`researchdata` 或 `dalton_sec`) | `sec:{accession}` | `filing` | `"SEC EDGAR"` | `filing_date` (`filed`) |
 | `estimates` (`consensus`) | `estimates:yahoo:{ticker}:{fetched_at}` | `_sources` 标 `street_estimate`；知识层 `source.type` 记 `consensus`（tier 3） | `"Yahoo Finance via yfinance"` | `fetched_at` |
 | `fred` / `treasury` | `fred:{series}` / `treasury:{dataset}` | `official_data` | `"FRED"` / `"US Treasury"` | `observation_date` |
@@ -11038,11 +11038,11 @@ Dalton 是基本面长仓导向（fundamental long-biased）基金。下表的�
 
 ---
 
-## 1. 先分 sales notes 还是 wiki（卖方材料不进 wiki）
+## 1. 区分 sales notes 与公司 Wiki（卖方材料归入 sales notes）
 
 入库前先判断材料性质：
 
-- **卖方材料（严禁进 wiki，请提示用户走 sales notes）**：
+- **卖方材料（不写入公司 Wiki，请提示用户归入 sales notes）**：
   - 券商研报、卖方深度/点评报告
   - 卖方 sales color、交易台观点汇总
   - 卖方分析师电话会纪要
@@ -11072,7 +11072,7 @@ Dalton 是基本面长仓导向（fundamental long-biased）基金。下表的�
   - 已有或预定义行业（`us-semiconductor`、`china-consumer`、`china-internet`、`us-software`、`us-financials`、`us-megtech`、`macro`）或匹配 `^[a-z][a-z0-9-]{0,39}$` 的小写连字符标识（如 `"china-robotics"`）。
 
 ### 2.2 允许的 `content_type` 列表
-`content_type` 必须取自以下允许值（传卖方类型会被直接拒绝并提示走 sales notes）：
+`content_type` 必须取自以下允许值（传入卖方类型会被直接拒绝，并提示改用 sales notes）：
 - `管理层会议纪要`
 - `专家访谈`
 - `季度研究笔记`
@@ -13016,7 +13016,7 @@ python3 .agents/skills/dalton-earnings-preview/scripts/predictions.py validate \
 3. **交付前自检清单**：
    - [ ] 已启用的内部研究入口（AlphaEngine、sales-notes、TMTB、FUNDA AI）及行业前瞻均已按公司名和 ticker 检索；
    - [ ] 关键引用均已读过正文全文（未仅凭搜索摘要引用）；
-   - [ ] 图片表格中的数字已回原图核对正负号、小数点、单位和期间（未经原图核验的自动识图描述未直接用作数字证据）；
+   - [ ] 图片表格中的数字已回原图核对正负号、小数点、单位和期间（所有来自自动识图描述的数字均已回原图核验）；
    - [ ] 真实门槛五分清晰，buyside bogey 有明确来源或写明“本轮未找到有来源的买方数字门槛”；
    - [ ] 信息身份、期间、口径完整保留，同源转述已去重不重复计票；
    - [ ] 历史回测模式下确认零未来信息泄漏（所有来源日期 `<= as_of`）；
@@ -13039,7 +13039,7 @@ python3 .agents/skills/dalton-earnings-preview/scripts/predictions.py validate \
 --- FILE: dalton-earnings-preview/references/retrieval.md ---
 # 财报前瞻检索与取证规程（`retrieval.md`）
 
-本文件定义 `dalton-earnings-preview`（PS.8）的证据记录字段、内部研究库四个必查入口、分阶段检索策略、图片核对硬规则、一轮公开 X 检索边界与停止降级规则。
+本文件定义 `dalton-earnings-preview`（PS.8）的证据记录字段、已启用的内部研究库必查入口、分阶段检索策略、图片核对硬规则、一轮公开 X 检索边界与停止降级规则。
 
 ---
 
@@ -13141,7 +13141,7 @@ researchdata.finance(route="estimates", ticker="<TICKER>")
 - **Sales Notes**：默认查原始邮件（排除 TMTB）；`layer="digest"` 仅作定位索引，引用前必须用 `dalton_sales_notes.read` 回读原始邮件 `mail:<ID>` 核实上下文与说话人身份。
 - **TMTB**：本地库代表已入库覆盖；若需补充最新几天的 TMTB，可在 AlphaEngine 中指定 `source_names: ["TMT Breakout"]` 补查，相同文档与本地缓存去重，不重复计票。非 TMT 行业公司若无覆盖如实标注即可，不强凑材料。
 - **FUNDA AI**：属于独立研究来源，观点署名 `FUNDA AI`，**不自动计为卖方一致预期、直接买方证言或公司一手披露**；若与其他卖方或独立研究引用同一份上游数据/研报，只算 **1 条来源链**。原邮件若仅含节选或通知，不得声称已读网页全文。
-- **融合检索辅助**：`dalton_research_all.search(query=..., params={"sources": [...]})` 可用于补充交叉召回，但**不能替代对各已启用入口的分别检索与覆盖核对**。
+- **跨库检索辅助**：`dalton_research_all.search(query=..., params={"sources": [...]})` 可用于补充交叉召回；**各已启用入口仍须分别检索并核对覆盖**。
 
 ---
 
@@ -13163,8 +13163,8 @@ researchdata.finance(route="estimates", ticker="<TICKER>")
 ## 四、图片与全文核对硬规则
 
 1. **图片与图表原图核验**：
-   - 当前独立研究连接器（`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`）返回文本检索与正文内容，不提供独立图片检索或内联图片字节；若关键表格位于公司演示稿 PDF、SEC 附件、公开网页图表或工作区本地图片中，必须打开对应原图逐项核对正负号、小数点、单位（百万/十亿/bps/%）与期间标签（FY/CY、Q/YTD）；
-   - **严禁直接采信未经原图核验的自动识图文字描述或二手摘要作为数字证据**；若原图不可得、模糊或附件缺失，必须标注缺口，不得盲信文本摘要中的二手数字。
+   - 当前独立研究连接器（`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`）仅返回文本检索结果与正文内容；若关键表格位于公司演示稿 PDF、SEC 附件、公开网页图表或工作区本地图片中，必须打开对应原图逐项核对正负号、小数点、单位（百万/十亿/bps/%）与期间标签（FY/CY、Q/YTD）；
+   - **所有来自自动识图描述或二手摘要的数字，必须回原图核验后方可作为数字证据**；若原图不可得、模糊或附件缺失，须如实标注缺口。
 2. **正文完整分页读取与 `content_field` 字段选择**：
    - 正文 `read` / `get_document` 遇到截断或 `next_offset` 时，必须继续分页读取直至 `complete=true` 或 `next_offset` 为空（`get_document` 返回 `metadata.doc_id`、`complete`、`next_offset`，无顶层 `doc_id` 与 `has_more`）；仅看到标题或搜索摘要出现公司名，绝不等于已读过该机构的观点。
    - AlphaEngine `get_document` 支持 `params={"doc_id": ..., "content_field": "auto"|"original_text"|"content"|"digest"|"digest_cn"|"main_point"|"question_answer", "offset": 0, "max_chars": 30000}` 按字段独立分页读取（`doc_id` 保留完整字符串含 `_inst_` 后缀；映射：摘要 → `digest`/`digest_cn`，要点 → `main_point`，问答 → `question_answer`，原文/转录 → `original_text`）：当所选字段为空并返回 `warning` 与 `available_content_fields`（字段→字符数映射）时，改传有字符数的合法 `content_field`（如 `original_text`、`digest` 或 `question_answer`）；同一分页序列必须固定同一 `content_field` 按 `next_offset` 续读直到 `complete=true` 或 `next_offset` 为空，并核对 `content_sha256` 一致。
@@ -13187,7 +13187,7 @@ researchdata.finance(route="estimates", ticker="<TICKER>")
 
 ## 六、停止与降级规则
 
-- 完成内部四入口分别检索、行业前瞻排查与一轮公开 X 后，即以已核实的证据成稿。
+- 完成已启用的内部研究入口分别检索、行业前瞻排查与一轮公开 X 后，即以已核实的证据成稿。
 - 若存在明确缺口，仅围绕该缺口用可用备用路径补查一次；遇到工具报错、凭证失效或配额告警时，如实记录到“来源与覆盖”章节（区分“无相关结果”与“渠道失败”；表格只登记状态，影响判断的缺口在正文相关判断处说明一次，表格不再重复写影响），不绕过权限、不编造替代数字。
 
 
@@ -14523,8 +14523,8 @@ Workflow 返回后，主智能体按以下 6 步完成收尾（完成契约在�
 - **过去 12 个月评级与目标价变化路径**：梳理过去一年主要外资行/大行何时上调或下调了评级与目标价、从多少调到多少、当时的核心理由是什么。
 - **最近一次集体预期修正的触发事件**：卖方最近一次普遍上修或下修盈利预测是由哪次财报、指引或行业事件触发的。
 
-### B3. 内部认知（跨库联搜与公司 Wiki）
-- 调用 `dalton_research_all.search(query="...", params={"layer": "all"})` 及 `dalton_company_wiki`（只列公司目录用 `dalton_company_wiki.list(params={"company": TICKER})`；按主题/关键词检索用 `dalton_company_wiki.search(query="...", params={"company": TICKER})`——`search` 必须带 `query`；若返回 `status="partial"` 或 `warnings` 提示列表有更多文档，需缩小筛选或提高合法 `limit`，不得将首批截断结果当成全部文档）。
+### B3. 内部认知（跨库检索与公司 Wiki）
+- 调用 `dalton_research_all.search(query="...", params={"layer": "all"})` 及 `dalton_company_wiki`（只列公司目录用 `dalton_company_wiki.list(params={"company": TICKER})`；按主题/关键词检索用 `dalton_company_wiki.search(query="...", params={"company": TICKER})`——`search` 必须带 `query`；若返回 `status="partial"` 或 `warnings` 提示列表有更多文档，需缩小筛选范围或调高合法 `limit`，确保读取完整文档列表）。
 - 命中后调用 `dalton_research_all.read(document="...")` 或对应连接器的 `read` 读取正文（多票日报如 TMTB、sales-notes 按 `next_offset` 翻页摘取本公司段落）。
 - **合规与去重纪律**：
   - 公司 Wiki 里的专家访谈与管理层小范围交流已通过合规流程，照常使用，注明日期、专家身份（不写姓名）及后续验证情况；
@@ -18387,9 +18387,9 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ## 8. 信源优先级与覆盖记录
 
 - 按以下优先级检索并在文末 `## 引用` 节列出 `[引用1]`…`[引用N]` 引用与信源覆盖说明（与正文 `[引用N]` 一一对应）：
-  1. **公司资料库行业认知（第一优先）**：`dalton_company_wiki.list(params={"sector": "<SECTOR>"})` 列行业目录，或 `dalton_company_wiki.search(query="<行业关键词>")` 按关键词检索；
+  1. **公司 Wiki 行业认知（第一优先）**：`dalton_company_wiki.list(params={"sector": "<SECTOR>"})` 列行业目录，或 `dalton_company_wiki.search(query="<行业关键词>")` 按关键词检索；
   2. **研究库与卖方行业深度**：`researchdata.research(route="alphaengine", ...)` 检索行业深度报告 `foreign_report`，并调用 `dalton_sales_notes.search`、`dalton_tmtb.search`、`dalton_funda_ai.search`；
-  3. **Guidepoint 专家纪要**：用英文检索（`dalton_guidepoint.search_library(query=...)`），了解行业竞争 win-loss、渠道真实返利与终端需求，原文直接引用 ≤20 个英文词并注明专家身份与日期；
+  3. **Guidepoint 专家纪要**：用英文检索（`dalton_guidepoint.search_library(query=...)`），了解行业竞争胜负率（win-loss）、渠道真实返利与终端需求，原文直接引用 ≤20 个英文词并注明专家身份与日期；
   4. **官方统计、行业协会数据与公开检索（`web_search`）**。
 - 数据接口若返回额度用尽或连接失败，必须如实写“额度用尽/渠道失败，本轮未覆盖”，严禁写成“无相关行业研究”。
 
@@ -19650,7 +19650,7 @@ python3 .agents/skills/dalton-mark-weekly-newenergy/scripts/mark_weekly.py \
 `plan` 不写文件。它给出：
 
 - `alphaengine`：35 家各两条，再加 11 条行业查询，共 81 条。公司 `limit` 为 8，行业 `limit` 为 10。卖方类目是 `sell_side_report`、`sell_side_comment`、`meeting_minutes`。新闻类目是 `news`、`announcement`。行业查询不传 `document_categories`。这些调用由下一步的 `collect` 执行。
-- `internal`：`handled_by` 为 `collect`。脚本先调用 `dalton_company_wiki.list`（企业维基，`limit` 100，`indexed_since` 用窗口的 `date_from`），再调用 `dalton_sales_notes.search`、`dalton_tmtb.search`、`dalton_funda_ai.search`（内部邮件与笔记库）按公司检索，读正文时用 `dalton_research_all.read`。
+- `internal`：`handled_by` 为 `collect`。脚本先调用 `dalton_company_wiki.list`（公司 Wiki，`limit` 100，`indexed_since` 用窗口的 `date_from`），再调用 `dalton_sales_notes.search`、`dalton_tmtb.search`、`dalton_funda_ai.search`（内部邮件与笔记库）按公司检索，读正文时用 `dalton_research_all.read`。
 - `WebSearch` 与 `get_document`：在 `assemble` 之后执行，见第 4 节末。
 
 `researchdata`（AlphaEngine）与独立研究连接器（`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）只能从 Python 调用。Bash 运行本技能脚本前会带上 `PYTHONPATH` 和 `PTC_WORKSPACE_CONFIG`，所以脚本里可以直接导入对应 `tools.*` 模块。`WebSearch`、`feishu_create_doc`、`automation_report` 是直接工具。
@@ -21694,7 +21694,7 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
    )
    ```
 
-2. **内部库（`dalton_sales_notes` 卖方销售邮件、`dalton_tmtb` TMT 行业资讯库、`dalton_funda_ai` 基本面研究库、`dalton_company_wiki` 公司研究知识库）**：
+2. **内部库（`dalton_sales_notes` 卖方销售邮件、`dalton_tmtb` TMT 行业资讯库、`dalton_funda_ai` 基本面研究库、`dalton_company_wiki` 公司 Wiki）**：
    - 运行沙箱脚本一次扫完全部 `targets.json`（内部通过对应独立研究连接器取数）：
 
    ```bash
@@ -22371,7 +22371,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 ## 目标与边界
 
-对行业覆盖单元（sector 单元）每周收一次"资料增量包"：以 `data/sector.json` 的行业名（`name` / `name_zh`）与成员公司名（`members[].name`）为检索词，扫已启用的内部研究来源（`dalton_sales_notes` / `dalton_tmtb` / `dalton_funda_ai` / `dalton_guidepoint`），判断相对现有行业知识层是否存在**重要变化（material change）**。
+对行业覆盖单元（sector 单元）每周收一次"资料增量包"：以 `data/sector.json` 的行业名（`name` / `name_zh`）与成员公司名（`members[].name`）为检索词，检索已启用的内部研究来源（`dalton_sales_notes` / `dalton_tmtb` / `dalton_funda_ai` / `dalton_guidepoint`），判断相对现有行业知识层是否存在**重要变化（material change）**。
 
 **行业不采集单公司证券数据**（见行业议程任务说明）：SEC filing、港 A 公告、财报窗口、一致预期与股价都不采集——成员公司的这类事件由**公司侧**的 `dalton-<t>-watch` / `dalton-<t>-delta` 发现一次，再经跨单元联动向本行业产生待复核/更新候选；本技能绝不为成员公司重复采集证券类材料。`alphaengine` 的“覆盖边界”窗口模型按单一公司查询词维护游标，行业多检索词无法复用该状态，暂不扫描（`packet` 的 `skipped` 有说明）。
 
@@ -22387,7 +22387,7 @@ python3 .agents/skills/dalton-sector-delta/scripts/collect_sector.py collect \
   --workspace-dir .
 ```
 
-脚本读取 `data/sector.json` 生成检索词（行业名 + 成员公司名，默认上限 6 个，`--max-terms` 调整），逐词通过已启用的独立研究连接器检索内部来源，写 `research/tracker/<run_id>/packet.json` 与 `packet.md`（未启用的连接器自动记入 `skipped` 跳过）。直接走工作区挂载的独立连接器包装模块（`tools.dalton_*`）；返回 `status` 为 `"researchdata_transport_unconfigured"` 时表示当前无可用独立研究连接器，本轮未采集任何来源：不要重试采集，按“所有来源取数失败”如实汇报并停下，严禁写成“本轮无新文档”。
+脚本读取 `data/sector.json` 生成检索词（行业名 + 成员公司名，默认上限 6 个，`--max-terms` 调整），逐词通过已启用的独立研究连接器检索内部来源，写 `research/tracker/<run_id>/packet.json` 与 `packet.md`（未启用的连接器自动记入 `skipped` 跳过）。脚本直接调用工作区内的独立连接器模块（`tools.dalton_*`）；返回 `status` 为 `"researchdata_transport_unconfigured"` 时表示当前无可用独立研究连接器，本轮未采集任何来源，此时直接按“所有来源取数失败”如实汇报并停止，区分为取数失败而非“本轮无新文档”。
 
 ### 第 2 步：短路判断（要求全部来源 ok 且 0 新增）
 
@@ -22990,9 +22990,9 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
       ```
       对解释本次异动最相关的研报或会议纪要调用 `research(route="alphaengine", operation="get_document", params={"doc_id": DOC_ID, "content_field": "auto", "offset": 0, "max_chars": 30000})` 读取正文（`DOC_ID` 原样保留完整字符串含 `_inst_` 后缀；`content_field` 仅接受 `"auto"|"original_text"|"content"|"digest"|"digest_cn"|"main_point"|"question_answer"`，若所选字段为空且返回 `available_content_fields`，改读 `original_text`、`digest` 或 `question_answer`，按 `next_offset` 续读直到 `complete=true` 或 `next_offset` 为空）。
    2. **卖方销售邮件与 TMTB**：
-      同一时间窗口检索 `dalton_sales_notes.search(query=f"{COMPANY_NAME} {TICKER}", start=SEARCH_START, end=SEARCH_END, limit=10)` 与 `dalton_tmtb.search(query=f"{COMPANY_NAME} {TICKER}", start=SEARCH_START, end=SEARCH_END, limit=10)`，提取买方持仓、whisper、资金流或大行 desk 点评；**搜索命中后必须用 `dalton_tmtb.read(document=DOC_ID)` 或 `dalton_sales_notes.read(document=DOC_ID)` 完整读取正文**，不得只凭标题或摘要下判断。
+      同一时间窗口检索 `dalton_sales_notes.search(query=f"{COMPANY_NAME} {TICKER}", start=SEARCH_START, end=SEARCH_END, limit=10)` 与 `dalton_tmtb.search(query=f"{COMPANY_NAME} {TICKER}", start=SEARCH_START, end=SEARCH_END, limit=10)`，提取买方持仓、买方预期（whisper）、资金流或大行销售台（desk）点评；**搜索命中后必须用 `dalton_tmtb.read(document=DOC_ID)` 或 `dalton_sales_notes.read(document=DOC_ID)` 完整读取正文，以正文全文为判断依据**。
    3. **Guidepoint 专家访谈与一线反馈**：
-      同一时间窗口检索 `dalton_guidepoint.search_library(query=f"{COMPANY_NAME} {TICKER}", start=SEARCH_START, end=SEARCH_END, limit=10)`（或用 `dalton_research_all.search(query=f"{COMPANY_NAME} {TICKER}", ticker=TICKER, start=SEARCH_START, end=SEARCH_END, limit=10)` 一次联搜本地库、AlphaEngine 与 Guidepoint），核查供应链、渠道、客户或竞品的一线变化；引用时写访谈日期与专家身份（不写姓名），原文引用不超过 20 词，专家给出的经营数字标为“单一来源估计”。
+      同一时间窗口检索 `dalton_guidepoint.search_library(query=f"{COMPANY_NAME} {TICKER}", start=SEARCH_START, end=SEARCH_END, limit=10)`（或用 `dalton_research_all.search(query=f"{COMPANY_NAME} {TICKER}", ticker=TICKER, start=SEARCH_START, end=SEARCH_END, limit=10)` 一次跨库检索本地库、AlphaEngine 与 Guidepoint），核查供应链、渠道、客户或竞品的一线变化；引用时写访谈日期与专家身份（不写姓名），原文引用不超过 20 词，专家给出的经营数字标为“单一来源估计”。
    4. **身份与状态纪律**：
       - 列出机构、日期、作者与标题，提炼评级/目标价变化与核心论点；`doc_id` 只放在文末 `## 引用` 或推送稿 `## 来源` 节对应行的末尾，正文段落里不写。
       - **卖方观点必须明确写成“卖方说法”（如“据 Morgan Stanley 2026-10-16 的研报 [引用N]……”），绝不当作已验证事实。**
@@ -23136,7 +23136,7 @@ python3 .agents/skills/dalton-stock-move/scripts/make_price_triggers.py \
 ## 3. 公司 Wiki 行业页（名单外公司第一回退）
 
 若目标公司不在 `coverage.yaml` 中：
-- 通过 `dalton_company_wiki.search(query=f"{ticker} peers 行业 可比公司")` 查询公司 wiki 是否已有该公司或所在细分行业的同组定义；
+- 通过 `dalton_company_wiki.search(query=f"{ticker} peers 行业 可比公司")` 查询公司 Wiki 是否已有该公司或所在细分行业的同组定义；
 - 若找到可比公司，通过 `--peers` 传给 `move_quant.py`。
 
 ## 4. 脚本内置同组表与 yfinance 行业回退（兜底）
@@ -23233,7 +23233,7 @@ python3 .agents/skills/dalton-thesis-delta/scripts/collect.py collect \
 1. 按 `.agents/skills/dalton-knowledge/SKILL.md` 读序先读本工作区 `agent.md` 托管块、`thesis.md`、`debate.md`、`drivers.md`、`agenda.md` 及最近 `verdicts.md`。
 2. 读取 `research/tracker/<run_id>/packet.md` 及关联的新文档摘段/原文（若存在 `ok: false` 的来源或 packet 写明某来源**本轮未扫完**或**跳过积压**〔如 AlphaEngine 翻页预算用完，未扫完的日期下一轮从覆盖边界继续；单日因翻页预算用完被越过时，该日剩余文档只可能在之后的 3 天回看中再次查到；积压超限跳过旧日期段时，须在 `commit --summary` 与笔记 `## 附注` 中写明跳过的日期范围〕，同步核实 `packet.md` / `internal_status` 中的原因并在机器记录 `verdict` 中如实登记，不得当作"本轮无新文档"或"没有新信息"；在给人读的增量笔记中，两类缺口均按影响只在一处说明——影响判断的已在相关判断首次出现处用一句话写清影响，就不再进笔记文末 `## 附注`；不影响判断的只写入笔记文末 `## 附注`）：
    - 一致预期（`deltas`）里的 `*_vs_last_pct` 已按真实财报期间（`period_end`）与上一份快照对齐：`period_alignment` 标 `rolled`（期间滚动，如 0q 从 3Q26 滚到 4Q26）或 `no_period_info` 的期间**不是**预期修正，不得当作上修/下修证据；标 `matched` 且带 `prev_key` 的是同一真实期间跨快照的真修正。
-   - 内部库新文档（`company-wiki`、`guidepoint`、`funda-ai`、`sales-notes`、`tmtb`）：先读摘段，必要时通过 PTC `dalton_research_all.read(document=...)`（或对应连接器 `dalton_company_wiki.read`、`dalton_sales_notes.read`、`dalton_tmtb.read`、`dalton_funda_ai.read`）读全文（**Guidepoint 例外：`dalton_guidepoint` 只有 `search_library` 问答检索，没有全文读取**——`read` / `get_document` 均不存在，不要调用；检索到的问答正文已在增量包该访谈条目的 `qa` 字段里，且检索到的问答不等于完整访谈；`internal_status["guidepoint"]` 标注 `scope: "摘录检索，非全量"`，当 Guidepoint 返回 0 条结果时只能表述为“本轮检索未命中”，不得写“Guidepoint 无新增”）；
+   - 内部库新文档（`company-wiki`、`guidepoint`、`funda-ai`、`sales-notes`、`tmtb`）：先读摘段，必要时通过 PTC `dalton_research_all.read(document=...)`（或对应连接器 `dalton_company_wiki.read`、`dalton_sales_notes.read`、`dalton_tmtb.read`、`dalton_funda_ai.read`）读全文（**Guidepoint 例外：`dalton_guidepoint` 仅提供 `search_library` 问答摘录检索，无全文读取接口**；检索到的问答正文已在增量包该访谈条目的 `qa` 字段里，属于摘录而非完整访谈；`internal_status["guidepoint"]` 标注 `scope: "摘录检索，非全量"`，返回 0 条结果时应表述为“本轮检索未命中”，而非“Guidepoint 无新增”）；
    - AlphaEngine 新研报与机构会议纪要：先看摘要，挑带新数字（盈利预测修正、capex/费用、目标价/评级变化、核心 KPI 调查）的文档调用 `researchdata.research(route="alphaengine", operation="get_document", params={"doc_id": ..., "content_field": "auto", "offset": 0, "max_chars": 30000})` 读全文（每轮最多 3 篇；`doc_id` 必须原样传入完整字符串如 `"290001790954279_inst_134249"`，不得转整数或截断 `_inst_` 后缀；`content_field` 仅接受 `"auto"|"original_text"|"content"|"digest"|"digest_cn"|"main_point"|"question_answer"` 七个值——映射：摘要 → `digest`/`digest_cn`，要点 → `main_point`，问答 → `question_answer`，原文/转录 → `original_text`；当所选字段为空但返回 `warning` 与 `available_content_fields` 时，改读有字符数的合法字段如 `original_text`、`digest` 或 `question_answer`，同一分页序列必须固定同一 `content_field` 并按 `next_offset` 续读直到 `complete=true` 或 `next_offset` 为空、核对 `content_sha256`；遇配额或未登录即停并记录状态）；
    - SEC / 港股与 A 股新公告：若当日 `dalton-filing-review` 或 `dalton-earnings-flash` 已经在 `verdicts.md` 写过同一份公告的结论，直接引用，不重复拆解；否则美股读取对应 SEC Item 或附件，港股与 A 股调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=..., end=..., limit=20)` 读取巨潮法定公告原文（港股未覆盖时用 `web_search` 查披露易 `site:hkexnews.hk` 原文链接），并可调用 `researchdata.finance(route="cn-hk", operation="ask", query=..., limit=20)` 辅助核查资金流、两融、回购或股东变动（平台财务表仅作初值，核心数字回公告核实）。
 3. 严格按 `.agents/skills/dalton-thesis-delta/references/materiality.md` 的十条标准判定本轮是否为**重要变化（`material=yes`）**：
@@ -25098,7 +25098,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 1. **先读现有知识层与公司 Wiki（只读）**：
    - 公司工作区：先读当前工作区的 `thesis.md`、`debate.md`、`drivers.md`、`management.md`、`lessons.md`；若涉及其他覆盖公司，跨目录读取 `../<TICKER>/thesis.md` 与 `drivers.md`。
    - 行业工作区（`subject_kind=sector`）：先读 `sector.md`（定义、边界与成员清单）、`thesis.md`、`debate.md`、`drivers.md`、`lessons.md`、`agenda.md`；涉及成员公司时按 `.agents/skills/dalton-knowledge/SKILL.md` 的读序跨目录读其公司知识（只读，修改走提案）。
-   - 用 `dalton_company_wiki.search(query="<专题关键词>")` 或 `dalton_company_wiki.list(params={"company": "<TICKER>"})` 查阅公司百科 `wiki/` 中已有的行业/技术/供应链条目（**wiki 默认只读，不自动写回 `wiki/`；只有用户明确要求入库〔"入库/存一下/加到 wiki"〕时，按入库流程用 `ingest_company_wiki`**）。
+   - 用 `dalton_company_wiki.search(query="<专题关键词>")` 或 `dalton_company_wiki.list(params={"company": "<TICKER>"})` 查阅公司 Wiki 中已有的行业/技术/供应链条目（**公司 Wiki 默认只读，仅在用户明确要求入库〔"入库/存一下/加到 wiki"〕时，按入库流程调用 `ingest_company_wiki` 写入**）。
 2. **拆解 3–6 个信息集群（Clusters）并写入 `research/<D>-topic-<slug>/plan.md`**：
    - 参考 [references/clusters-investment.md](references/clusters-investment.md)。
    - 为每个集群生成 **5–8 条中英文检索词**（含精确机构名、产品代号、供应链术语、时间限定词）。
@@ -25186,7 +25186,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - 调用 `knowledge_append_verdict`（`trigger.kind="agenda"`）记录本次专题对 thesis 的结论（行业工作区同样沿用五词结论），并通过 `agenda_ops` 关闭已完成的议程项、登记新发现的跟踪项。
 2. **跨工作区更新走提案机制**：
    - 若专题结论涉及其他覆盖公司或行业工作区的成员公司，**不直接跨目录修改其他工作区的 `data/*.json`**，在 `knowledge-revision.json` 中列出跨公司修改提案，并通过 `agenda_ops` 写入 `pm_handoffs`（或由 Home 研究总监通过 `delegate_to_analyst` / `dalton_agenda_note` 分发给对应公司分析师）。行业观点只把成员公司标"待复核"，不自动改公司论点。
-3. **公司 Wiki 默认只读，按需两步入库**：`dalton_company_wiki` 默认只读，不自动写回；只有用户明确要求入库（"入库/存一下/加到 wiki"）时，按两步入库流程调用 `ingest_company_wiki`（先 `confirm=False` 预览并由用户确认，再 `confirm=True` 正式写入；卖方材料不进 wiki）。
+3. **公司 Wiki 默认只读，按需两步入库**：`dalton_company_wiki` 默认只读，仅在用户明确要求入库（"入库/存一下/加到 wiki"）时，按两步入库流程调用 `ingest_company_wiki`（先 `confirm=False` 预览并由用户确认，再 `confirm=True` 正式写入；仅收录非卖方材料）。
 4. **汇报完成前必须过完成契约（`dalton_check_done`）**：
    - 调用 `dalton_check_done(workflow="topic-research", run_id=<`research/<D>-topic-<slug>/.progress.json` 里的 run_id>, params={"topic": "<专题名称>", "slug": "<kebab-case-slug>", "workspace_dir": "<当前工作区路径>", "as_of": "<D>"})`（与启动时的参数一致；行业产物按**工作区覆盖身份**核对——行业工作区加查 thesis/agenda/drivers 的本轮 source=tool 新版本，与 params 里是否带 subject_kind 无关，带了冲突值会被拒绝；未传 `as_of` 时用 `as_of="latest"`）；
    - 走手动降级路径（`workflow.enabled` 已关闭、没有 run）时不传 `run_id`，调用 `dalton_check_done(workflow="topic-research", params={"topic": "<专题名称>", "slug": "<kebab-case-slug>", "workspace_dir": "<当前工作区路径>", "as_of": "<D>", "manual": true})`，审稿结论按 `research/<D>-topic-<slug>/review.json` 核对；
@@ -26665,7 +26665,7 @@ $$w(t) = \text{clamp}\left(\frac{\text{本财年结束日} - t}{365}, \; 0.0, \;
 对命中的 Watch 公司，子智能体按以下固定顺序由轻到重检索：
 
 - **优先：研究库（零外部配额消耗）**：
-  - 先查已启用的研究连接器（`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_company_wiki`，或 `dalton_research_all.search`）在本周窗口内提及该公司的段落。许多二线标的的异动在卖方 sales desk 日报或 TMTB 中已有现成的一句话解释。
+  - 先查已启用的研究连接器（`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_company_wiki`，或 `dalton_research_all.search`）在本周窗口内提及该公司的段落。许多二线标的的异动在卖方销售台（sales desk）日报或 TMTB 中已有现成的一句话解释。
 - **异常交易日定向公告与新闻检索**：
   - 针对 `flags` 中标出的异常交易日，调用 `web_search`（带 `start_date`/`end_date`）检索 `"{公司名/TICKER} stock {异常日} why"`，结合 `dalton_sec` 核查美股新公告，定位业绩、指引或大行评级动作。
   - 若命中的 Watch 公司为**港股或 A 股标的**，同步调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=code_5_or_6, start=base_minus_1d, end=min(end_plus_1d, TODAY), limit=20)`（`end` 不得晚于当天 `TODAY`）检索巨潮法定公告（查不到，或者需要仅英文版的公告时，再用 `web_search` 查 `site:hkexnews.hk`），并按单一意图、带具体异常交易日分别调用 `researchdata.finance(route="cn-hk", operation="ask", ...)` 核查异动日资金流（如 `query="宁德时代 300750 2026-10-21 主力资金净流入和成交额"`）、龙虎榜（`query=f"{code_or_name} {异常日} 龙虎榜"`）、两融（`query=f"{code_or_name} {异常日} 两融"`）、回购（`query=f"{code_or_name} 回购"`）或 AH 溢价（`query="AH溢价"`）变化（不把多个意图拼入同一条 `ask`；读取返回 `summary` 与来源，若回退至同花顺即时口径须标明，拿不到历史日数据则写明缺口；平台财务表仅作初值，核心财务数字回公告核实）。

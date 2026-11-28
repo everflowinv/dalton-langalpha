@@ -24,8 +24,8 @@
 - **过去 12 个月评级与目标价变化路径**：梳理过去一年主要外资行/大行何时上调或下调了评级与目标价、从多少调到多少、当时的核心理由是什么。
 - **最近一次集体预期修正的触发事件**：卖方最近一次普遍上修或下修盈利预测是由哪次财报、指引或行业事件触发的。
 
-<!-- DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai -->### B3. <!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->内部认知（跨库联搜与公司 Wiki）<!-- DALTON_CAP_ELSE -->公司 Wiki 与既有认知<!-- /DALTON_CAP -->
-- 调用<!-- DALTON_CAP:sales_notes|tmtb|funda_ai --> `dalton_research_all.search(query="...", params={"layer": "all"})`<!-- DALTON_CAP:company_wiki --> 及 <!-- /DALTON_CAP --><!-- /DALTON_CAP --><!-- DALTON_CAP:company_wiki -->`dalton_company_wiki`（只列公司目录用 `dalton_company_wiki.list(params={"company": TICKER})`；按主题/关键词检索用 `dalton_company_wiki.search(query="...", params={"company": TICKER})`——`search` 必须带 `query`；若返回 `status="partial"` 或 `warnings` 提示列表有更多文档，需缩小筛选或提高合法 `limit`，不得将首批截断结果当成全部文档）<!-- /DALTON_CAP -->。
+<!-- DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai -->### B3. <!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->内部认知（跨库检索与公司 Wiki）<!-- DALTON_CAP_ELSE -->公司 Wiki 与既有认知<!-- /DALTON_CAP -->
+- 调用<!-- DALTON_CAP:sales_notes|tmtb|funda_ai --> `dalton_research_all.search(query="...", params={"layer": "all"})`<!-- DALTON_CAP:company_wiki --> 及 <!-- /DALTON_CAP --><!-- /DALTON_CAP --><!-- DALTON_CAP:company_wiki -->`dalton_company_wiki`（只列公司目录用 `dalton_company_wiki.list(params={"company": TICKER})`；按主题/关键词检索用 `dalton_company_wiki.search(query="...", params={"company": TICKER})`——`search` 必须带 `query`；若返回 `status="partial"` 或 `warnings` 提示列表有更多文档，需缩小筛选范围或调高合法 `limit`，确保读取完整文档列表）<!-- /DALTON_CAP -->。
 - 命中后调用<!-- DALTON_CAP:sales_notes|tmtb|funda_ai --> `dalton_research_all.read(document="...")` 或<!-- /DALTON_CAP -->对应连接器的 `read` 读取正文<!-- DALTON_CAP:sales_notes|tmtb -->（多票日报如 TMTB、sales-notes 按 `next_offset` 翻页摘取本公司段落）<!-- /DALTON_CAP -->。
 - **合规与去重纪律**：<!-- DALTON_CAP:company_wiki -->
   - 公司 Wiki 里的专家访谈与管理层小范围交流已通过合规流程，照常使用，注明日期、专家身份（不写姓名）及后续验证情况；<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->

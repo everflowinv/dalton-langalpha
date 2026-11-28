@@ -138,7 +138,7 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
    )
    ```
 
-2. **内部库（`dalton_sales_notes` 卖方销售邮件、`dalton_tmtb` TMT 行业资讯库、`dalton_funda_ai` 基本面研究库、`dalton_company_wiki` 公司研究知识库）**：
+2. **内部库（`dalton_sales_notes` 卖方销售邮件、`dalton_tmtb` TMT 行业资讯库、`dalton_funda_ai` 基本面研究库、`dalton_company_wiki` 公司 Wiki）**：
    - 运行沙箱脚本一次扫完全部 `targets.json`（内部通过对应独立研究连接器取数）：
 
    ```bash

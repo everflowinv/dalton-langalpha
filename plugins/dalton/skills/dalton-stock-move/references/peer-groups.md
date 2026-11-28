@@ -36,7 +36,7 @@
 <!-- DALTON_CAP:company_wiki -->## 3. 公司 Wiki 行业页（名单外公司第一回退）
 
 若目标公司不在 `coverage.yaml` 中：
-- 通过 `dalton_company_wiki.search(query=f"{ticker} peers 行业 可比公司")` 查询公司 wiki 是否已有该公司或所在细分行业的同组定义；
+- 通过 `dalton_company_wiki.search(query=f"{ticker} peers 行业 可比公司")` 查询公司 Wiki 是否已有该公司或所在细分行业的同组定义；
 - 若找到可比公司，通过 `--peers` 传给 `move_quant.py`。
 
 ## 4. <!-- DALTON_CAP_ELSE -->## 3. <!-- /DALTON_CAP -->脚本内置同组表与 yfinance 行业回退（兜底）

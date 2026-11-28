@@ -4,11 +4,11 @@
 
 ---
 
-## 1. <!-- DALTON_CAP:sales_notes -->先分 sales notes 还是 wiki（卖方材料不进 wiki）<!-- DALTON_CAP_ELSE -->入库材料范围（卖方材料不进 wiki）<!-- /DALTON_CAP -->
+## 1. <!-- DALTON_CAP:sales_notes -->区分 sales notes 与公司 Wiki（卖方材料归入 sales notes）<!-- DALTON_CAP_ELSE -->入库材料范围（仅收录非卖方材料）<!-- /DALTON_CAP -->
 
 入库前先判断材料性质：
 
-- **卖方材料（严禁进 wiki<!-- DALTON_CAP:sales_notes -->，请提示用户走 sales notes<!-- /DALTON_CAP -->）**：
+- **卖方材料（不写入公司 Wiki<!-- DALTON_CAP:sales_notes -->，请提示用户归入 sales notes<!-- /DALTON_CAP -->）**：
   - 券商研报、卖方深度/点评报告
   - 卖方 sales color、交易台观点汇总
   - 卖方分析师电话会纪要
@@ -38,7 +38,7 @@
   - 已有或预定义行业（`us-semiconductor`、`china-consumer`、`china-internet`、`us-software`、`us-financials`、`us-megtech`、`macro`）或匹配 `^[a-z][a-z0-9-]{0,39}$` 的小写连字符标识（如 `"china-robotics"`）。
 
 ### 2.2 允许的 `content_type` 列表
-`content_type` 必须取自以下允许值（传卖方类型会被直接拒绝<!-- DALTON_CAP:sales_notes -->并提示走 sales notes<!-- /DALTON_CAP -->）：
+`content_type` 必须取自以下允许值（传入卖方类型会被直接拒绝<!-- DALTON_CAP:sales_notes -->，并提示改用 sales notes<!-- /DALTON_CAP -->）：
 - `管理层会议纪要`
 - `专家访谈`
 - `季度研究笔记`

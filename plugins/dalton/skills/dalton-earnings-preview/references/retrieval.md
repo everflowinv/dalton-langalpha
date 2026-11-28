@@ -1,6 +1,6 @@
 # 财报前瞻检索与取证规程（`retrieval.md`）
 
-本文件定义 `dalton-earnings-preview`（PS.8）的证据记录字段、<!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai|research_all -->内部研究库四个必查入口<!-- DALTON_CAP_ELSE -->多源公开检索入口<!-- /DALTON_CAP -->、分阶段检索策略、图片核对硬规则、一轮公开 X 检索边界与停止降级规则。
+本文件定义 `dalton-earnings-preview`（PS.8）的证据记录字段、<!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai|research_all -->已启用的内部研究库必查入口<!-- DALTON_CAP_ELSE -->多源公开检索入口<!-- /DALTON_CAP -->、分阶段检索策略、图片核对硬规则、一轮公开 X 检索边界与停止降级规则。
 
 ---
 
@@ -38,7 +38,7 @@
 
 <!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai|research_all -->## 二、内部研究库入口与一致预期接口
 
-<!-- DALTON_CAP:alphaengine -->在 PTC 沙箱中调用 `researchdata`（AlphaEngine 与一致预期）前，本线程先调一次 `researchdata.catalog()`<!-- /DALTON_CAP --><!-- DALTON_CAP:alphaengine,sales_notes|alphaengine,tmtb|alphaengine,funda_ai|alphaengine,research_all -->；<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->已启用的独立研究库直接调用各自连接器（<!-- DALTON_CAP:sales_notes -->`dalton_sales_notes`<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb|sales_notes,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`dalton_tmtb`<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`dalton_funda_ai`<!-- /DALTON_CAP -->）<!-- /DALTON_CAP --><!-- DALTON_CAP:!sales_notes,!tmtb,!funda_ai,research_all -->当前仅发现跨库连接器时，直接调用 `dalton_research_all`<!-- /DALTON_CAP -->。
+<!-- DALTON_CAP:alphaengine -->在 PTC 沙箱中调用 `researchdata`（AlphaEngine 与一致预期）前，本线程先调一次 `researchdata.catalog()`<!-- /DALTON_CAP --><!-- DALTON_CAP:alphaengine,sales_notes|alphaengine,tmtb|alphaengine,funda_ai|alphaengine,research_all -->；<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->已启用的独立研究库直接调用各自连接器（<!-- DALTON_CAP:sales_notes -->`dalton_sales_notes`<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb|sales_notes,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`dalton_tmtb`<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`dalton_funda_ai`<!-- /DALTON_CAP -->）<!-- /DALTON_CAP --><!-- DALTON_CAP:!sales_notes,!tmtb,!funda_ai,research_all -->仅启用跨库研究连接器时，直接调用 `dalton_research_all`<!-- /DALTON_CAP -->。
 
 ```python
 <!-- DALTON_CAP:alphaengine --># AlphaEngine（卖方研报、专家纪要、行业前瞻）
@@ -91,7 +91,7 @@ dalton_funda_ai.read(
     document="<返回的 funda:ID>",
 )
 
-<!-- /DALTON_CAP --><!-- DALTON_CAP:!sales_notes,!tmtb,!funda_ai,research_all --># 跨库研究检索（未挂载单库连接器时使用）
+<!-- /DALTON_CAP --><!-- DALTON_CAP:!sales_notes,!tmtb,!funda_ai,research_all --># 跨库研究检索（仅启用跨库研究连接器时使用）
 dalton_research_all.search(
     query="<公司名或代码>",
     ticker="<TICKER>",
@@ -114,7 +114,7 @@ researchdata.finance(route="estimates", ticker="<TICKER>")
 - **Sales Notes**：默认查原始邮件（排除 TMTB）；`layer="digest"` 仅作定位索引，引用前必须用 `dalton_sales_notes.read` 回读原始邮件 `mail:<ID>` 核实上下文与说话人身份。<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->
 - **TMTB**：本地库代表已入库覆盖<!-- DALTON_CAP:alphaengine -->；若需补充最新几天的 TMTB，可在 AlphaEngine 中指定 `source_names: ["TMT Breakout"]` 补查，相同文档与本地缓存去重，不重复计票<!-- /DALTON_CAP -->。非 TMT 行业公司若无覆盖如实标注即可，不强凑材料。<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->
 - **FUNDA AI**：属于独立研究来源，观点署名 `FUNDA AI`，**不自动计为卖方一致预期、直接买方证言或公司一手披露**；若与其他卖方或独立研究引用同一份上游数据/研报，只算 **1 条来源链**。原邮件若仅含节选或通知，不得声称已读网页全文。<!-- /DALTON_CAP --><!-- DALTON_CAP:research_all -->
-- **融合检索辅助**：`dalton_research_all.search(query=..., params={"sources": [...]})` 可用于补充交叉召回，但**不能替代对各已启用入口的分别检索与覆盖核对**。<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->## 二、公开研究与一致预期检索入口
+- **跨库检索辅助**：`dalton_research_all.search(query=..., params={"sources": [...]})` 可用于补充交叉召回；**各已启用入口仍须分别检索并核对覆盖**。<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->## 二、公开研究与一致预期检索入口
 
 1. **监管披露与公司 IR（`dalton_sec` / `web_search`）**：美股使用 `dalton_sec.list_filings` 与 `dalton_sec.get_company_facts` 读取上季财报与最新指引原文；港股与 A 股使用 `web_search` 查披露易（`site:hkexnews.hk`）、巨潮资讯及公司 IR 官网。
 2. **卖方一致预期与历史财报反应（`estimates`）**：使用公开行情与一致预期工具（如 `yf_fundamentals`、`get_earnings_history`）获取一致预期快照并落盘到 `data/consensus/`。
@@ -140,8 +140,8 @@ researchdata.finance(route="estimates", ticker="<TICKER>")
 ## 四、图片与全文核对硬规则
 
 <!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai -->1. **图片与图表原图核验**：
-   - <!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->当前独立研究连接器（<!-- DALTON_CAP:sales_notes -->`dalton_sales_notes`<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb|sales_notes,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`dalton_tmtb`<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`dalton_funda_ai`<!-- /DALTON_CAP -->）返回文本检索与正文内容，不提供独立图片检索或内联图片字节；<!-- /DALTON_CAP -->若关键表格位于公司演示稿 PDF、SEC 附件、公开网页图表或工作区本地图片中，必须打开对应原图逐项核对正负号、小数点、单位（百万/十亿/bps/%）与期间标签（FY/CY、Q/YTD）；
-   - **严禁直接采信未经原图核验的自动识图文字描述或二手摘要作为数字证据**；若原图不可得、模糊或附件缺失，必须标注缺口，不得盲信文本摘要中的二手数字。
+   - <!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->当前独立研究连接器（<!-- DALTON_CAP:sales_notes -->`dalton_sales_notes`<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb|sales_notes,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`dalton_tmtb`<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`dalton_funda_ai`<!-- /DALTON_CAP -->）仅返回文本检索结果与正文内容；<!-- /DALTON_CAP -->若关键表格位于公司演示稿 PDF、SEC 附件、公开网页图表或工作区本地图片中，必须打开对应原图逐项核对正负号、小数点、单位（百万/十亿/bps/%）与期间标签（FY/CY、Q/YTD）；
+   - **所有来自自动识图描述或二手摘要的数字，必须回原图核验后方可作为数字证据**；若原图不可得、模糊或附件缺失，须如实标注缺口。
 2. **正文完整分页读取与 `content_field` 字段选择**：
    - 正文 `read` / `get_document` 遇到截断或 `next_offset` 时，必须继续分页读取直至 `complete=true` 或 `next_offset` 为空（`get_document` 返回 `metadata.doc_id`、`complete`、`next_offset`，无顶层 `doc_id` 与 `has_more`）；仅看到标题或搜索摘要出现公司名，绝不等于已读过该机构的观点。<!-- DALTON_CAP:alphaengine -->
    - AlphaEngine `get_document` 支持 `params={"doc_id": ..., "content_field": "auto"|"original_text"|"content"|"digest"|"digest_cn"|"main_point"|"question_answer", "offset": 0, "max_chars": 30000}` 按字段独立分页读取（`doc_id` 保留完整字符串含 `_inst_` 后缀；映射：摘要 → `digest`/`digest_cn`，要点 → `main_point`，问答 → `question_answer`，原文/转录 → `original_text`）：当所选字段为空并返回 `warning` 与 `available_content_fields`（字段→字符数映射）时，改传有字符数的合法 `content_field`（如 `original_text`、`digest` 或 `question_answer`）；同一分页序列必须固定同一 `content_field` 按 `next_offset` 续读直到 `complete=true` 或 `next_offset` 为空，并核对 `content_sha256` 一致。<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->1. **图表与附表原图核验**：
@@ -168,5 +168,5 @@ researchdata.finance(route="estimates", ticker="<TICKER>")
 
 ## 六、停止与降级规则
 
-- 完成<!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai -->内部四入口分别检索<!-- DALTON_CAP_ELSE -->核心公开渠道分别检索<!-- /DALTON_CAP -->、行业前瞻排查与一轮公开 X 后，即以已核实的证据成稿。
+- 完成<!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai -->已启用的内部研究入口分别检索<!-- DALTON_CAP_ELSE -->核心公开渠道分别检索<!-- /DALTON_CAP -->、行业前瞻排查与一轮公开 X 后，即以已核实的证据成稿。
 - 若存在明确缺口，仅围绕该缺口用可用备用路径补查一次；遇到工具报错、凭证失效或配额告警时，如实记录到“来源与覆盖”章节（区分“无相关结果”与“渠道失败”；表格只登记状态，影响判断的缺口在正文相关判断处说明一次，表格不再重复写影响），不绕过权限、不编造替代数字。

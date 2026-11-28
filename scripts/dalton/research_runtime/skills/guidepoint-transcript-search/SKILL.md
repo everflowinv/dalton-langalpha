@@ -382,18 +382,18 @@ Load it when:
 ## 当前公共库参数约定（2026-10-28 实测）
 
 - 以实时 `tools/list` 和实际校验为准；开发者网页静态示例有旧参数。`query` 必填，1–1000 字符；`params.keywords` 无法单独替代它。
-- 顶层 `limit` 为 1–30 的整数（省略时默认 3，超过 30 按 30 请求；不要传网页旧示例中的 50）。
+- 顶层 `limit` 为 1–30 的整数（省略时默认 3，超过 30 按 30 请求；按上限 30 以内传入，网页旧示例中的 50 已过期）。
 - `params.keywords` 最多 10 项；不同条目 OR、一个字符串内的词 AND。它先限定访谈范围，摘录本身可能没有关键词；无筛选时省略或传 `null`。
 - `params.recency_bias` 是 1–100 的整数；一般近期偏好可从 30 开始。它只影响排序，严格时间窗用顶层 UTC `start` / `end`。
-- 返回相关 Q&A，无公开库全文读取、游标或 offset；30 条不代表覆盖全部访谈。保留 `context`、`reference_url` 和 `source_attribution`，不拼接冒充全文。
+- 仅返回相关问答摘录（Q&A），不提供全文读取、游标或偏移量（offset）；30 条摘录代表按相关性排序的片段而非全部访谈。引用时保留 `context`、`reference_url` 和 `source_attribution`，以摘录形式呈现。
 - 公共活动目录已有独立 `guidepoint__search_events`；查未来公开活动应按实时 schema 调用该工具，上文“找项目经理”的旧建议仅适用于缺乏活动工具的环境。当前事件类型用显示名称（如 `Moderated Call`），没有 offset 参数；官网静态事件示例较旧。
-- 本次维护范围为公共访谈库和已有活动工具；个人项目、一对一访谈、My Network 和会议全文不加入独立研究连接器，不作为本用户工作流的新入口。
+- 当前独立研究连接器仅接入公共访谈库与已有活动工具，个人项目、一对一访谈、My Network 与会议全文维持原状。
 
 ## Local Setup (Eve workspace — appended, not part of vendor skill)
 
 本环境的 Guidepoint MCP 接入方式（vendor skill 上文描述的 `search_library` 工具通过以下链路提供）：
 
-- **调用入口**: 统一走独立连接器 `dalton_guidepoint`：`dalton_guidepoint.search_library(query=..., limit=..., start=..., end=..., params={"keywords": [...], "recency_bias": ...})`。活动报名类工具（search_events 等）仍在 `guidepoint__*`。
+- **调用入口**: 统一调用独立连接器 `dalton_guidepoint`：`dalton_guidepoint.search_library(query=..., limit=..., start=..., end=..., params={"keywords": [...], "recency_bias": ...})`。活动报名类工具（search_events 等）仍在 `guidepoint__*`。
 - **MCP server**: `dalton_guidepoint` → `http://127.0.0.1:8951/mcp/guidepoint`（streamable-http，由宿主机 `dalton-research-host` 托管，token 存 `config/guidepoint_mcp_tokens.json` 并由宿主连接器自动刷新）。
 - **宿主机 CLI 备用入口**（工具表里没有 `dalton_guidepoint` 时，经宿主机本地 `data_gateway` 或直连脚本调用）：
   ```bash
@@ -402,5 +402,5 @@ Load it when:
   bash skills/guidepoint-transcript-search/run.sh search --query "研究问题（英文效果最好）" --size 10
   bash skills/guidepoint-transcript-search/run.sh search --query "..." --keywords NVDA "data center" --start-date 2025-01-01 --json
   ```
-- **故障排查**: 先核对宿主机 `dalton-research-host`（`:8951`）状态与 `/healthz`；若 `dalton_guidepoint` 报 token/刷新失败或本地 `self-test` 失败（`refresh_token` 失效）→ 重跑 `scripts/guidepoint_mcp_oauth.py` 走一次浏览器 OAuth，并确认 `config/guidepoint_mcp_tokens.json` 权限为 `0600`。
+- **故障排查**: 先核对宿主机 `dalton-research-host`（`:8951`）状态与 `/healthz`；若 `dalton_guidepoint` 报 token/刷新失败或本地 `self-test` 失败（`refresh_token` 失效）→ 重新运行 `scripts/guidepoint_mcp_oauth.py` 完成一次浏览器 OAuth 授权，并确认 `config/guidepoint_mcp_tokens.json` 权限为 `0600`。
 - **query 语言**: 转录原文是英文，query 用英文；输出综述可用中文，但 verbatim quote 保留英文原文。
