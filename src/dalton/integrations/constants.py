@@ -69,6 +69,20 @@ def is_google_calendar_write_scope(scope: str) -> bool:
         and not cleaned.endswith(".readonly")
         and cleaned != "https://www.googleapis.com/auth/calendar.freebusy"
     )
+
+
+def is_google_mail_write_scope(scope: str) -> bool:
+    """Return True if ``scope`` is a Google Gmail write, compose, send, or full-access scope."""
+    cleaned = str(scope or "").strip()
+    if not cleaned:
+        return False
+    if cleaned.rstrip("/") == "https://mail.google.com":
+        return True
+    if cleaned.startswith("https://www.googleapis.com/auth/gmail."):
+        return not cleaned.endswith(".readonly") and cleaned != (
+            "https://www.googleapis.com/auth/gmail.metadata"
+        )
+    return False
 GOOGLE_GMAIL_MIN_SCOPES: tuple[str, ...] = (GOOGLE_SCOPE_GMAIL_READONLY,)
 GOOGLE_GMAIL_DRAFT_SCOPES: tuple[str, ...] = (
     GOOGLE_SCOPE_GMAIL_DRAFTS_CREATE,
@@ -314,5 +328,7 @@ __all__ = [
     "build_feishu_integration_events_url",
     "build_integration_redirect_uri",
     "get_connector_spec",
+    "is_google_calendar_write_scope",
+    "is_google_mail_write_scope",
     "scope_satisfied",
 ]

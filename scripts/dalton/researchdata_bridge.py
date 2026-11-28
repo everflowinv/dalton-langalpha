@@ -3248,7 +3248,14 @@ ROUTE_CONTRACT_SPECS: dict[str, dict[str, Any]] = {
     "gcal": {
         "tool": "research",
         "category": "research",
-        "operations": ["list_events", "insert_event", "delete_event", "health_check"],
+        "operations": [
+            "list_events",
+            "insert_event",
+            "delete_event",
+            "health_check",
+            "reconcile_status",
+            "reconcile_ack",
+        ],
         "default_operation": "list_events",
         "operation_aliases": {},
         "accepted_params": [
@@ -7112,6 +7119,8 @@ _GCAL_OP_KEYS = {
     "insert_event": {"summary", "description", "start", "end"},
     "delete_event": {"event_id"},
     "health_check": set(),
+    "reconcile_status": set(),
+    "reconcile_ack": set(),
 }
 
 GCAL_CATALOG_ENTRY: dict[str, Any] = {
@@ -7120,8 +7129,15 @@ GCAL_CATALOG_ENTRY: dict[str, Any] = {
     "category": "research",
     "kind": "bridge_calendar",
     "name": "Richard earnings calendar",
-    "description": "列、新建、删除与自检 Richard 财报日期事件。日历 ID 由服务端/宿主机配置。删除前必须取回事件并核对 tracker 标记。",
-    "operations": ["list_events", "insert_event", "delete_event", "health_check"],
+    "description": "列、新建、删除与自检 Richard 财报日期事件，以及查询和确认断开重连后的对账状态。日历 ID 由服务端/宿主机配置。删除前必须取回事件并核对 tracker 标记。",
+    "operations": [
+        "list_events",
+        "insert_event",
+        "delete_event",
+        "health_check",
+        "reconcile_status",
+        "reconcile_ack",
+    ],
     "rules": [
         "不并入 all。",
         "日历 ID 不由调用方传入。",
@@ -7616,9 +7632,11 @@ def _gcal_missing(operation: str, arguments: dict[str, Any]) -> str | None:
         "insert_event": ("summary", "description", "start", "end"),
         "delete_event": ("event_id",),
         "health_check": (),
+        "reconcile_status": (),
+        "reconcile_ack": (),
     }.get(operation)
     if required is None:
-        return "gcal 只提供 list_events、insert_event、delete_event、health_check。"
+        return "gcal 只提供 list_events、insert_event、delete_event、health_check、reconcile_status、reconcile_ack。"
     missing = [key for key in required if arguments.get(key) is None]
     if missing:
         return f"{operation} 需要 {'、'.join(missing)}。"
@@ -12706,6 +12724,69 @@ class ResearchDataBridge:
             return fail, calendar_id
         return payload, calendar_id
 
+    async def _gcal_forward_reconcile(
+        self,
+        operation: str,
+        eff_timeout: int,
+        raw_caller_token: str,
+    ) -> dict[str, Any]:
+        """Forward ``reconcile_status`` or ``reconcile_ack`` to backend tracker-calendar endpoints."""
+        total_timeout = min(max(float(eff_timeout), 1.0), 20.0)
+        base = self.cfg.backend_internal_url.rstrip("/")
+        path = (
+            "/api/v1/dalton/mcp/tracker-calendar/reconcile-status"
+            if operation == "reconcile_status"
+            else "/api/v1/dalton/mcp/tracker-calendar/reconcile-ack"
+        )
+        url = f"{base}{path}"
+        headers = {
+            "Content-Type": "application/json",
+            "X-Dalton-Bridge-Token": self.cfg.admin_token,
+            "X-Dalton-Caller-Scope": "per-request",
+            "X-Dalton-Caller-Token": raw_caller_token,
+        }
+        import httpx
+
+        timeout_cfg = httpx.Timeout(
+            connect=min(5.0, total_timeout),
+            read=total_timeout,
+            write=total_timeout,
+            pool=min(5.0, total_timeout),
+        )
+        client = self._gcal_http
+        if client is not None:
+            if operation == "reconcile_status":
+                resp = await client.get(url, headers=headers, timeout=timeout_cfg)
+            else:
+                resp = await client.post(url, json={}, headers=headers, timeout=timeout_cfg)
+        else:
+            async with httpx.AsyncClient(timeout=timeout_cfg, trust_env=False) as owned:
+                if operation == "reconcile_status":
+                    resp = await owned.get(url, headers=headers)
+                else:
+                    resp = await owned.post(url, json={}, headers=headers)
+        try:
+            parsed = resp.json()
+        except Exception:
+            return _gcal_failure(
+                "invalid_response",
+                "invalid_response",
+                "后端财报日历待核对接口返回了非 JSON 响应。",
+                "上游不可用",
+            )
+        if resp.status_code >= 400 or not isinstance(parsed, dict):
+            detail = parsed.get("detail") if isinstance(parsed, dict) else None
+            code = "not_authorized" if resp.status_code in (401, 403) else "upstream_error"
+            msg = "后端财报日历待核对接口拒绝了请求。"
+            if isinstance(detail, dict):
+                code = str(detail.get("code") or code)
+                msg = str(detail.get("message") or msg)
+            elif isinstance(detail, str) and detail.strip():
+                msg = detail.strip()
+            category = "权限或额度" if resp.status_code in (401, 403) else "上游不可用"
+            return _gcal_failure(code, code, msg, category)
+        return parsed
+
     async def _handle_gcal_call(
         self,
         req_id: Any,
@@ -12719,7 +12800,20 @@ class ResearchDataBridge:
         raw_backend = os.environ.get("DALTON_GCAL_BACKEND", "").strip().lower()
         backend_mode = raw_backend or "legacy_gws"
         try:
-            if backend_mode == "legacy_gws":
+            if operation in ("reconcile_status", "reconcile_ack"):
+                token = (raw_caller_token or "").strip()
+                if not token:
+                    payload = _gcal_failure(
+                        "invalid_caller_token",
+                        "invalid_caller_token",
+                        "待核对状态接口需要有效的调用者身份令牌。",
+                        "权限或额度",
+                    )
+                else:
+                    payload = await self._gcal_forward_reconcile(
+                        operation, eff_timeout, token
+                    )
+            elif backend_mode == "legacy_gws":
                 # Decision #1: regular legacy_gws calls run _gcal_run directly without
                 # touching the backend tracker-calendar gate or sending any HTTP.
                 payload = await self._gcal_run(arguments, operation, float(eff_timeout))

@@ -11,6 +11,7 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import inspect
 import logging
 import os
 import time
@@ -1523,6 +1524,7 @@ class _ConversationCardDigestPlan:
     card_ids: list[str]
     affected_dates: list[str]
     retracted_stubs: list[dict[str, Any]]
+    min_versions: dict[str, int] = field(default_factory=dict)
 
 
 async def _verify_purge_attempt_and_thread_blocked_tx(
@@ -1575,11 +1577,14 @@ async def _verify_purge_attempt_and_thread_blocked_tx(
 async def _collect_conversation_card_purge_plan(
     conn: Any,
     thread_id: str,
+    *,
+    user_id: str | None = None,
 ) -> _ConversationCardDigestPlan | None:
     """Register historical archived cards for ``thread_id`` as ``retracted`` inside the
-    thread transaction and return the digest locations to redraw AFTER releasing all
-    advisory locks and DB connections.
+    thread transaction, bump per-``(user_id, date_et)`` digest versions, and return the
+    digest locations to redraw AFTER releasing all advisory locks and DB connections.
     """
+    min_versions: dict[str, int] = {}
     async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute("SELECT to_regclass('public.dalton_conversation_cards') AS tbl")
         tbl = await cur.fetchone()
@@ -1614,6 +1619,33 @@ async def _collect_conversation_card_purge_plan(
             (card_ids,),
         )
 
+        # Bump per-(user_id, date_et) digest version inside the same transaction so
+        # concurrent purges for the same member coordinate redraws without overwriting
+        # newer snapshots with stale ones (Batch 1 leftover, migration d065).
+        if user_id and affected_dates:
+            await cur.execute(
+                "SELECT to_regclass('public.dalton_conversation_digest_versions') AS tbl"
+            )
+            vtbl = await cur.fetchone()
+            if vtbl and vtbl.get("tbl"):
+                for d_et in affected_dates:
+                    await cur.execute(
+                        """
+                        INSERT INTO dalton_conversation_digest_versions (
+                            user_id, date_et, version, rendered_version, writer_gen, updated_at
+                        )
+                        VALUES (%s, %s::date, 1, 0, 0, NOW())
+                        ON CONFLICT (user_id, date_et) DO UPDATE
+                        SET version = dalton_conversation_digest_versions.version + 1,
+                            updated_at = NOW()
+                        RETURNING version
+                        """,
+                        (user_id, d_et),
+                    )
+                    vrow = await cur.fetchone()
+                    if vrow and vrow.get("version") is not None:
+                        min_versions[d_et] = int(vrow["version"])
+
     retracted_stubs = [
         {
             "card_id": str(r["card_id"]),
@@ -1630,6 +1662,249 @@ async def _collect_conversation_card_purge_plan(
         card_ids=card_ids,
         affected_dates=affected_dates,
         retracted_stubs=retracted_stubs,
+        min_versions=min_versions,
+    )
+
+
+_CONVERSATION_CARDS_SELECT_COLS = """
+    card_id, source_type, agent, session_id, session_key, generation,
+    channel, chat_type, event_ids, seq_range, ts, date_et, speaker,
+    speaker_role, tickers, entities, sectors, topic_label, type, claim,
+    figures, quote, quote_event_id, cited_sources, confidence, status,
+    supersedes, extractor_model, prompt_version, content_hash,
+    search_text, rendered_locations, files_written_at, created_at
+"""
+
+
+async def _release_digest_writer_lease(
+    *,
+    user_id: str,
+    date_et: str,
+    writer_gen: int,
+) -> None:
+    try:
+        async with get_db_connection() as conn, conn.transaction():
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE dalton_conversation_digest_versions
+                    SET inflight_until = NULL,
+                        updated_at = NOW()
+                    WHERE user_id = %s
+                      AND date_et = %s::date
+                      AND writer_gen = %s
+                    """,
+                    (user_id, date_et, int(writer_gen)),
+                )
+    except Exception:
+        logger.warning(
+            "[purge] failed to release digest writer lease for user=%s date=%s",
+            user_id,
+            date_et,
+            exc_info=True,
+        )
+
+
+async def _redraw_single_digest_date_coordinated(
+    *,
+    plan: _ConversationCardDigestPlan,
+    user_id: str,
+    date_et: str,
+    render_fn: Any,
+    lease_seconds: int = 30,
+    max_wait_s: float = 60.0,
+    poll_interval_s: float = 0.05,
+    max_attempts: int = 8,
+) -> None:
+    """Coordinate lock-free sandbox digest redraw for one ``(user_id, date_et)`` using
+    ``dalton_conversation_digest_versions`` (durable lease + version CAS convergence).
+    """
+    seen_stubs: dict[str, dict[str, Any]] = {}
+    for stub in plan.retracted_stubs:
+        if str(stub.get("date_et") or "")[:10] == date_et:
+            cid = str(stub.get("card_id") or "")
+            if cid:
+                seen_stubs[cid] = dict(stub)
+
+    min_version = max(1, int(plan.min_versions.get(date_et, 1)))
+    loop = asyncio.get_running_loop()
+
+    for _attempt in range(max_attempts):
+        wait_deadline = loop.time() + max(0.05, float(max_wait_s))
+        snap_version = 0
+        my_writer_gen = 0
+        remaining: list[dict[str, Any]] = []
+
+        # Phase A: Short DB transaction — wait for peer lease if active, then claim
+        # durable lease and read consistent (version, remaining_cards) snapshot.
+        while True:
+            claimed = False
+            async with get_db_connection() as conn, conn.transaction():
+                async with conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        """
+                        INSERT INTO dalton_conversation_digest_versions (
+                            user_id, date_et, version, rendered_version, writer_gen, updated_at
+                        )
+                        VALUES (%s, %s::date, %s, 0, 0, NOW())
+                        ON CONFLICT (user_id, date_et) DO UPDATE
+                        SET version = GREATEST(dalton_conversation_digest_versions.version, EXCLUDED.version)
+                        """,
+                        (user_id, date_et, min_version),
+                    )
+                    await cur.execute(
+                        """
+                        SELECT version,
+                               rendered_version,
+                               writer_gen,
+                               (inflight_until IS NOT NULL AND inflight_until > NOW()) AS is_busy
+                        FROM dalton_conversation_digest_versions
+                        WHERE user_id = %s AND date_et = %s::date
+                        FOR UPDATE
+                        """,
+                        (user_id, date_et),
+                    )
+                    vrow = await cur.fetchone()
+                    assert vrow is not None
+                    if not bool(vrow.get("is_busy")):
+                        await cur.execute(
+                            """
+                            UPDATE dalton_conversation_digest_versions
+                            SET writer_gen = writer_gen + 1,
+                                inflight_until = NOW() + make_interval(secs => %s),
+                                updated_at = NOW()
+                            WHERE user_id = %s AND date_et = %s::date
+                            RETURNING version, writer_gen
+                            """,
+                            (int(lease_seconds), user_id, date_et),
+                        )
+                        crow = await cur.fetchone()
+                        assert crow is not None
+                        snap_version = int(crow["version"])
+                        my_writer_gen = int(crow["writer_gen"])
+                        await cur.execute(
+                            f"""
+                            SELECT {_CONVERSATION_CARDS_SELECT_COLS}
+                            FROM dalton_conversation_cards
+                            WHERE date_et::text = %s
+                              AND NOT (card_id = ANY(%s::text[]))
+                            """,
+                            (date_et, plan.card_ids),
+                        )
+                        remaining = [dict(r) for r in await cur.fetchall()]
+                        claimed = True
+
+            if claimed:
+                break
+            rem_wait = wait_deadline - loop.time()
+            if rem_wait <= 0:
+                raise RuntimeError(
+                    f"Timed out waiting for conversation digest writer lease on {date_et}"
+                )
+            await asyncio.sleep(min(max(0.01, float(poll_interval_s)), rem_wait))
+
+        # Track seen card locations so any retry after a peer deletes cards still removes stale files.
+        remaining_ids: set[str] = set()
+        for r in remaining:
+            cid = str(r.get("card_id") or "")
+            if cid:
+                remaining_ids.add(cid)
+                if r.get("rendered_locations"):
+                    seen_stubs.setdefault(
+                        cid,
+                        {
+                            "card_id": cid,
+                            "date_et": date_et,
+                            "status": "retracted",
+                            "tickers": list(r.get("tickers") or []),
+                            "rendered_locations": list(r.get("rendered_locations") or []),
+                        },
+                    )
+
+        effective_stubs = [
+            stub for cid, stub in seen_stubs.items() if cid not in remaining_ids
+        ]
+
+        # Phase B: Outside ALL DB locks and open connections — write digest to sandbox.
+        assert_no_advisory_lock_held("purge.render_conversation_digests")
+        try:
+            await render_fn(
+                [*remaining, *effective_stubs],
+                target_dates=[date_et],
+                user_id=user_id,
+                conn=None,
+            )
+        except BaseException:
+            with anyio.CancelScope(shield=True):
+                await _release_digest_writer_lease(
+                    user_id=user_id,
+                    date_et=date_et,
+                    writer_gen=my_writer_gen,
+                )
+            raise
+
+        # Phase C: Short DB transaction — verify version & writer_gen, commit rendered_version.
+        converged = False
+        async with get_db_connection() as conn, conn.transaction():
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    SELECT version, writer_gen
+                    FROM dalton_conversation_digest_versions
+                    WHERE user_id = %s AND date_et = %s::date
+                    FOR UPDATE
+                    """,
+                    (user_id, date_et),
+                )
+                after = await cur.fetchone()
+                cur_version = int(after["version"]) if after else snap_version
+                cur_writer_gen = int(after["writer_gen"]) if after else my_writer_gen
+
+                if cur_writer_gen == my_writer_gen and cur_version == snap_version:
+                    await cur.execute(
+                        """
+                        UPDATE dalton_conversation_digest_versions
+                        SET rendered_version = GREATEST(rendered_version, %s),
+                            inflight_until = NULL,
+                            updated_at = NOW()
+                        WHERE user_id = %s
+                          AND date_et = %s::date
+                          AND writer_gen = %s
+                        """,
+                        (snap_version, user_id, date_et, my_writer_gen),
+                    )
+                    converged = True
+                elif cur_writer_gen == my_writer_gen:
+                    # A concurrent purge retracted more cards while we were writing -> release and re-render.
+                    await cur.execute(
+                        """
+                        UPDATE dalton_conversation_digest_versions
+                        SET inflight_until = NULL,
+                            updated_at = NOW()
+                        WHERE user_id = %s
+                          AND date_et = %s::date
+                          AND writer_gen = %s
+                        """,
+                        (user_id, date_et, my_writer_gen),
+                    )
+                else:
+                    # Our lease expired during slow I/O and another writer took over.
+                    # Bump version so our late write is guaranteed overwritten by a fresh render.
+                    await cur.execute(
+                        """
+                        UPDATE dalton_conversation_digest_versions
+                        SET version = version + 1,
+                            updated_at = NOW()
+                        WHERE user_id = %s AND date_et = %s::date
+                        """,
+                        (user_id, date_et),
+                    )
+
+        if converged:
+            return
+
+    raise RuntimeError(
+        f"Conversation digest redraw did not converge after {max_attempts} attempts for date_et={date_et}"
     )
 
 
@@ -1637,34 +1912,63 @@ async def _execute_conversation_card_digest_redraw(
     plan: _ConversationCardDigestPlan,
     *,
     user_id: str,
+    lease_seconds: int = 30,
+    max_wait_s: float = 60.0,
+    poll_interval_s: float = 0.05,
+    max_attempts: int = 8,
 ) -> None:
     """Re-render / remove archived conversation Markdown digests strictly OUTSIDE all
     PostgreSQL advisory locks and open DB transactions.
+
+    When migration d065 (``dalton_conversation_digest_versions``) is present,
+    coordinates per-``(user_id, date_et)`` redraws via durable lease + version CAS
+    so concurrent purges for the same member never overwrite a newer clean digest
+    with a stale pre-retract snapshot.
     """
     assert_no_advisory_lock_held("purge.render_conversation_digests")
-    remaining: list[dict[str, Any]] = []
-    if plan.affected_dates:
-        async with get_db_connection() as conn:
-            async with conn.cursor(row_factory=dict_row) as cur:
-                await cur.execute(
-                    """
-                    SELECT card_id, source_type, agent, session_id, session_key, generation,
-                           channel, chat_type, event_ids, seq_range, ts, date_et, speaker,
-                           speaker_role, tickers, entities, sectors, topic_label, type, claim,
-                           figures, quote, quote_event_id, cited_sources, confidence, status,
-                           supersedes, extractor_model, prompt_version, content_hash,
-                           search_text, rendered_locations, files_written_at, created_at
-                    FROM dalton_conversation_cards
-                    WHERE date_et::text = ANY(%s::text[])
-                      AND NOT (card_id = ANY(%s::text[]))
-                    """,
-                    (plan.affected_dates, plan.card_ids),
-                )
-                remaining = [dict(r) for r in await cur.fetchall()]
+    if not plan.affected_dates:
+        return
 
     from src.dalton.conversations.render import (
         render_and_write_conversation_digests,
     )
+
+    has_version_table = False
+    async with get_db_connection() as check_conn:
+        async with check_conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                "SELECT to_regclass('public.dalton_conversation_digest_versions') AS tbl"
+            )
+            vtbl = await cur.fetchone()
+            has_version_table = bool(vtbl and vtbl.get("tbl"))
+
+    if has_version_table:
+        for date_et in sorted(plan.affected_dates):
+            await _redraw_single_digest_date_coordinated(
+                plan=plan,
+                user_id=user_id,
+                date_et=date_et,
+                render_fn=render_and_write_conversation_digests,
+                lease_seconds=lease_seconds,
+                max_wait_s=max_wait_s,
+                poll_interval_s=poll_interval_s,
+                max_attempts=max_attempts,
+            )
+        return
+
+    remaining: list[dict[str, Any]] = []
+    async with get_db_connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                f"""
+                SELECT {_CONVERSATION_CARDS_SELECT_COLS}
+                FROM dalton_conversation_cards
+                WHERE date_et::text = ANY(%s::text[])
+                  AND NOT (card_id = ANY(%s::text[]))
+                """,
+                (plan.affected_dates, plan.card_ids),
+            )
+            remaining = [dict(r) for r in await cur.fetchall()]
 
     # Pass conn=None so render.py acquires and releases its own short DB connections
     # and NEVER holds an open pool connection across sandbox I/O.
@@ -1801,6 +2105,8 @@ async def run_local_purge(
     _lock_held: bool = False,
     _claimed_attempt_gen: int | None = None,
     lease_seconds: int = 300,
+    tracker_snapshot: Any = None,
+    expected_tracker_calendar_id: str | None = None,
 ) -> LocalPurgeReport:
     """Execute the 6-layer Scheme 2A local online purge for ``purge_id`` (idempotent & re-entrant).
 
@@ -1835,6 +2141,8 @@ async def run_local_purge(
         cancel_drain_timeout_s=cancel_drain_timeout_s,
         claimed_attempt_gen=claimed_gen,
         lease_seconds=lease_seconds,
+        tracker_snapshot=tracker_snapshot,
+        expected_tracker_calendar_id=expected_tracker_calendar_id,
     )
 
 
@@ -2253,7 +2561,9 @@ async def _purge_single_thread_layers(
 
         # Layer 5a: dalton_conversation_cards fallback registration (sandbox digest redraw
         # runs strictly AFTER releasing thread advisory lock and DB connection)
-        card_plan = await _collect_conversation_card_purge_plan(conn, tid)
+        card_plan = await _collect_conversation_card_purge_plan(
+            conn, tid, user_id=user_id
+        )
         if card_plan is not None:
             card_digest_plans.append(card_plan)
 
@@ -2272,6 +2582,8 @@ async def _run_local_purge_body(
     cancel_drain_timeout_s: float = 120.0,
     claimed_attempt_gen: int | None = None,
     lease_seconds: int = 300,
+    tracker_snapshot: Any = None,
+    expected_tracker_calendar_id: str | None = None,
 ) -> LocalPurgeReport:
     report = LocalPurgeReport(purge_id=str(purge_id))
     completed_or_superseded = False
@@ -2466,12 +2778,18 @@ async def _run_local_purge_body(
                 conn=appr_conn,
             )
 
-        # Layer 6b: Tracker calendar extension point (Step 4) or reconcile flag
+        # Layer 6b: Tracker calendar extension point (workspace + remote cleanup) or reconcile flag
         tracker_reconcile_needed = False
         handler = get_tracker_purge_handler()
         if handler is not None:
             try:
-                handled = await handler(ledger)
+                sig = inspect.signature(handler)
+                kwargs: dict[str, Any] = {}
+                if "snapshot" in sig.parameters:
+                    kwargs["snapshot"] = tracker_snapshot
+                if "expected_calendar_id" in sig.parameters:
+                    kwargs["expected_calendar_id"] = expected_tracker_calendar_id
+                handled = await handler(ledger, **kwargs)
                 tracker_reconcile_needed = not bool(handled)
             except Exception:
                 logger.warning(

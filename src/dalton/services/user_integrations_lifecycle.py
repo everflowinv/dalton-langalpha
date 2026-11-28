@@ -1600,6 +1600,7 @@ async def finish_disconnect_locked(
     revoker: RemoteRevoker | None = None,
     cancel_drain_timeout_s: float = 120.0,
     run_remote_revoke: bool = True,
+    expected_tracker_calendar_id: str | None = None,
 ) -> FinishDisconnectResult | None:
     """Shared mutex-protected Phase 2 entry point for ``finish_disconnect`` and resume loops.
 
@@ -1612,11 +1613,13 @@ async def finish_disconnect_locked(
         run_local_purge,
         try_purge_ledger_lock,
     )
+    from src.dalton.settings import get_tracker_calendar_owner_id
 
     deleted_connections = 0
     local_status = LocalPurgeStatus.RUNNING
     final_remote_status = RemoteRevokeStatus.NOT_APPLICABLE
     claimed_attempt_gen: int | None = None
+    tracker_snapshot: Any = None
 
     # Hold try_purge_ledger_lock ONLY for the short PG claim & connection-delete phase;
     # release the dedicated PG session and advisory lock BEFORE running 2A purge (which
@@ -1650,6 +1653,25 @@ async def finish_disconnect_locked(
                     provider_account_id=ledger.provider_account_id,
                 )
 
+                # Capture tracker owner's pre-deletion snapshot (calendar_id + token/scopes)
+                # strictly BEFORE deleting the connection row so local_only and sibling-retained
+                # disconnects can still clean remote managed events when authorized.
+                configured_tracker_owner = get_tracker_calendar_owner_id()
+                if (
+                    configured_tracker_owner
+                    and ledger.user_id.strip().lower() == configured_tracker_owner.lower()
+                    and ledger.provider == "google"
+                    and ledger.service in ("calendar", None)
+                ):
+                    from src.dalton.integrations.tracker_calendar import (
+                        capture_tracker_purge_snapshot,
+                    )
+
+                    tracker_snapshot = await capture_tracker_purge_snapshot(
+                        ledger.user_id,
+                        expected_calendar_id=expected_tracker_calendar_id,
+                    )
+
                 if ledger.trigger_reason != TriggerReason.ACCOUNT_SWITCH:
                     deleted_connections = await db.delete_connection_upto_epoch(
                         ledger.user_id,
@@ -1676,6 +1698,8 @@ async def finish_disconnect_locked(
             cancel_drain_timeout_s=cancel_drain_timeout_s,
             _lock_held=True,
             _claimed_attempt_gen=claimed_attempt_gen,
+            tracker_snapshot=tracker_snapshot,
+            expected_tracker_calendar_id=expected_tracker_calendar_id,
         )
         refreshed = await db.get_purge_ledger(purge_id, decrypt_revoke_token=False)
         assert refreshed is not None
@@ -1705,6 +1729,7 @@ async def finish_disconnect(
     revoker: RemoteRevoker | None = None,
     cancel_drain_timeout_s: float = 120.0,
     run_remote_revoke: bool = True,
+    expected_tracker_calendar_id: str | None = None,
 ) -> FinishDisconnectResult | None:
     """Phase 2 finalization (§4.2(3) item 1), guarded by per-ledger advisory lock.
 
@@ -1716,4 +1741,5 @@ async def finish_disconnect(
         revoker=revoker,
         cancel_drain_timeout_s=cancel_drain_timeout_s,
         run_remote_revoke=run_remote_revoke,
+        expected_tracker_calendar_id=expected_tracker_calendar_id,
     )

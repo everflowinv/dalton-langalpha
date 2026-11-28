@@ -3679,6 +3679,7 @@ async def test_r4_item1_integration_db_guards_never_bypass_on_dsn(monkeypatch):
     - `tests/integration/conftest.py`'s `test_db_pool` checks the target DB name ends
       with `_test` BEFORE calling `psycopg.AsyncConnection.connect`."""
     import importlib.util
+    import os
     from pathlib import Path
 
     repo_root = Path(__file__).resolve().parents[3]
@@ -3688,7 +3689,15 @@ async def test_r4_item1_integration_db_guards_never_bypass_on_dsn(monkeypatch):
     spec_d = importlib.util.spec_from_file_location("_r4_dalton_int_conftest", dalton_conf_path)
     assert spec_d and spec_d.loader
     dalton_conf = importlib.util.module_from_spec(spec_d)
-    spec_d.loader.exec_module(dalton_conf)
+    had_dotenv_disabled = "PYTHON_DOTENV_DISABLED" in os.environ
+    prev_dotenv_disabled = os.environ.get("PYTHON_DOTENV_DISABLED")
+    try:
+        spec_d.loader.exec_module(dalton_conf)
+    finally:
+        if had_dotenv_disabled and prev_dotenv_disabled is not None:
+            os.environ["PYTHON_DOTENV_DISABLED"] = prev_dotenv_disabled
+        else:
+            os.environ.pop("PYTHON_DOTENV_DISABLED", None)
 
     monkeypatch.setenv("DALTON_TEST_PG_DSN", "postgresql://postgres:postgres@127.0.0.1:5432/postgres")
     monkeypatch.setenv("TEST_DB_NAME", "langalpha")

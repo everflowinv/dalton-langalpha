@@ -742,6 +742,7 @@ async def disconnect_personal_integration_service_endpoint(
     service: str,
     session: CurrentIntegrationSession,
     mode: Literal["remote_if_sole", "local_only"] = Query(default="remote_if_sole"),
+    expected_calendar_id: str | None = Query(default=None),
 ) -> JSONResponse:
     """Disconnect a single personal integration service and run Scheme 2A purge (mode='manage')."""
     norm_provider, norm_service = _validate_provider_service(provider, service)
@@ -760,7 +761,19 @@ async def disconnect_personal_integration_service_endpoint(
         remote_mode=effective_mode,
     )
     revoker = get_router_remote_revoker() if norm_provider == "google" else None
-    finished = await finish_disconnect(purge_id, revoker=revoker)
+    bound_cal_id = (
+        expected_calendar_id.strip()
+        if norm_provider == "google"
+        and norm_service == "calendar"
+        and isinstance(expected_calendar_id, str)
+        and expected_calendar_id.strip()
+        else None
+    )
+    finished = await finish_disconnect(
+        purge_id,
+        revoker=revoker,
+        expected_tracker_calendar_id=bound_cal_id,
+    )
 
     payload: dict[str, Any] = {
         "local_disconnected": True,

@@ -1245,6 +1245,14 @@ def get_tracker_calendar_automation_id() -> str | None:
         return raw
 
 
+def get_feishu_public_mailbox_id() -> str:
+    """Return ``DALTON_FEISHU_PUBLIC_MAILBOX_ID`` from deployment config (empty string if unset).
+
+    Read-only deployment configuration; never editable from the web UI (§3.2(2)).
+    """
+    return os.getenv("DALTON_FEISHU_PUBLIC_MAILBOX_ID", "").strip()
+
+
 def get_internal_service_token() -> str:
     """Return ``INTERNAL_SERVICE_TOKEN`` from environment (empty string if unset)."""
     return os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()

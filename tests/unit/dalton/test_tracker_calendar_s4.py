@@ -1167,21 +1167,26 @@ def test_richard_earnings_self_test_calls_health_check_and_preserves_universe_ok
     assert out["backend"] == "legacy_gws"
 
 
-def test_batch1_registers_no_tracker_purge_handler_and_no_reconcile_routes() -> None:
-    """Narrowed Batch 1 keeps Step 1's ledger flag convention (no registered purge handler)
-    and removes the extra reconcile endpoints.
+def test_batch2_registers_tracker_purge_handler_and_reconcile_routes() -> None:
+    """Batch 2 Step 1 registers the tracker calendar disconnect cleanup handler and
+    reconcile status/ack endpoints alongside the tracker calendar gate.
     """
-    assert get_tracker_purge_handler() is None
+    tc.register_default_tracker_purge_handler()
+    assert get_tracker_purge_handler() is tc.purge_tracker_calendar_on_disconnect
     route_paths = {route.path for route in tc_router.router.routes}
-    assert route_paths == {"/api/v1/dalton/mcp/tracker-calendar"}
+    assert route_paths == {
+        "/api/v1/dalton/mcp/tracker-calendar",
+        "/api/v1/dalton/mcp/tracker-calendar/reconcile-status",
+        "/api/v1/dalton/mcp/tracker-calendar/reconcile-ack",
+    }
 
 
 # ---------------------------------------------------------------------------
-# 5. Ops probe: prod-readonly-check, bridge runtime-info, DB name & mail/calendar drain
+# 5. Ops probe: calendar-purge-drill, prod-readonly-check, bridge runtime-info & drain
 # ---------------------------------------------------------------------------
 
 
-def test_probe_parser_exposes_only_prod_readonly_check_and_drain() -> None:
+def test_probe_parser_exposes_drill_prod_check_and_drain() -> None:
     probe = _load_probe_module()
     parser = probe.build_parser()
     subparsers_actions = [
@@ -1189,6 +1194,7 @@ def test_probe_parser_exposes_only_prod_readonly_check_and_drain() -> None:
     ]
     assert len(subparsers_actions) == 1
     assert set(subparsers_actions[0].choices.keys()) == {
+        "calendar-purge-drill",
         "prod-readonly-check",
         "calendar",
         "drain",

@@ -19,6 +19,7 @@ from src.dalton.capabilities import (
     require_capability,
     require_capability_dep,
 )
+from src.dalton.database import user_integrations as integrations_db
 from src.dalton.integrations.google_calendar import (
     GoogleCalendarClientProtocol,
     get_google_calendar_client,
@@ -238,6 +239,129 @@ async def tracker_calendar_mcp_endpoint(
     )
 
 
+@router.get("/tracker-calendar/reconcile-status")
+async def tracker_calendar_reconcile_status_endpoint(
+    request: Request,
+) -> JSONResponse:
+    """Read-only endpoint reporting whether the tracker owner has pending post-disconnect reconcile.
+
+    Available under both ``legacy_gws`` and ``official_mcp`` without altering regular
+    ``legacy_gws`` direct-host calendar calls. When ``DALTON_TRACKER_CALENDAR_OWNER_ID``
+    is unset, returns ``tracker_reconcile_needed: False`` so unconfigured deployments stay unblocked.
+    """
+    if not is_dalton_enabled():
+        raise HTTPException(status_code=404, detail="Dalton mode disabled")
+    require_capability(CapabilityId.FUND_AUTOMATIONS)
+
+    _verify_bridge_token(request)
+    claims = _verify_raw_caller_token(request)
+
+    owner_id = get_tracker_calendar_owner_id()
+    if not owner_id:
+        return JSONResponse(
+            status_code=200,
+            content={
+                "ok": True,
+                "status": "ok",
+                "data": {"tracker_reconcile_needed": False},
+            },
+            headers=_NO_STORE_HEADERS,
+        )
+    if claims["user"].strip().lower() != owner_id.lower():
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "tracker_owner_mismatch",
+                "message": "Caller is not the configured tracker calendar owner.",
+            },
+        )
+    needed = await integrations_db.has_pending_tracker_reconcile(owner_id)
+    return JSONResponse(
+        status_code=200,
+        content={
+            "ok": True,
+            "status": "ok",
+            "data": {"tracker_reconcile_needed": bool(needed)},
+        },
+        headers=_NO_STORE_HEADERS,
+    )
+
+
+@router.post("/tracker-calendar/reconcile-ack")
+async def tracker_calendar_reconcile_ack_endpoint(
+    request: Request,
+) -> JSONResponse:
+    """Acknowledge that the weekly scan completed post-disconnect calendar reconciliation.
+
+    Clears ``tracker_reconcile_needed`` in PostgreSQL using the exact same ledger predicate
+    as ``reconcile-status``. Requires a verified live tracker automation execution.
+    """
+    if not is_dalton_enabled():
+        raise HTTPException(status_code=404, detail="Dalton mode disabled")
+    require_capability(CapabilityId.FUND_AUTOMATIONS)
+
+    _verify_bridge_token(request)
+    claims = _verify_raw_caller_token(request)
+
+    owner_id = get_tracker_calendar_owner_id()
+    if not owner_id:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "tracker_owner_not_configured",
+                "message": "DALTON_TRACKER_CALENDAR_OWNER_ID is not configured.",
+            },
+        )
+    if claims["user"].strip().lower() != owner_id.lower():
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "tracker_owner_mismatch",
+                "message": "Caller is not the configured tracker calendar owner.",
+            },
+        )
+    if claims["run_origin"] != "automation":
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "not_automation_run",
+                "message": "Reconcile acknowledgement requires an active automation run.",
+            },
+        )
+    authz = await authorize_tracker_calendar_execution(
+        user_id=claims["user"],
+        workspace_id=claims["workspace"],
+        thread_id=claims["thread"],
+        run_id=claims["run_id"],
+        automation_id=claims["turn_origin_automation_id"],
+        execution_id=claims["automation_execution_id"],
+    )
+    if authz.get("ok") is not True:
+        err_code = str(authz.get("code") or "execution_not_authorized")
+        status_code = 503 if err_code == "tracker_automation_not_configured" else 403
+        raise HTTPException(
+            status_code=status_code,
+            detail={
+                "code": err_code,
+                "message": "Caller execution identity is not an active tracker automation run.",
+            },
+        )
+
+    cleared_count = await integrations_db.clear_pending_tracker_reconcile(owner_id)
+    return JSONResponse(
+        status_code=200,
+        content={
+            "ok": True,
+            "status": "ok",
+            "data": {
+                "tracker_reconcile_cleared": True,
+                "cleared_count": cleared_count,
+            },
+        },
+        headers=_NO_STORE_HEADERS,
+    )
+
+
 __all__ = [
     "TrackerCalendarRequest",
     "get_router_legacy_gws_http_client",
@@ -245,4 +369,6 @@ __all__ = [
     "get_router_tracker_oauth_client",
     "router",
     "tracker_calendar_mcp_endpoint",
+    "tracker_calendar_reconcile_ack_endpoint",
+    "tracker_calendar_reconcile_status_endpoint",
 ]

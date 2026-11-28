@@ -2,12 +2,17 @@
 """Everflow production operations probe for Google Workspace official MCP migration (§7.1(1), §7.4).
 
 Subcommands:
+  - ``calendar-purge-drill``: runs isolated-stack disconnect & 2A purge drill against a
+    running isolated test backend after verifying actual connected ``_test`` DB,
+    non-production owner (immutable prod owner constant), and registered test calendar ID
+    via ``resolve_tracker_calendar_target_id`` (bound as ``expected_calendar_id``).
   - ``prod-readonly-check`` (alias ``calendar``): verifies host ``gws`` account matches
     the owner's bound Google account and ``tracker_calendar_id == DALTON_GCAL_CALENDAR_ID``
     against the running research bridge BEFORE any MCP call, then runs read-only
-    ``health_check`` + 400-day EST/EDT ``list_events`` and skips write round-trip with
-    ``跳过：需要写权限`` under read-only grants.
-  - ``drain``: polls PostgreSQL ``automation_executions`` (and host prepare locks
+    ``health_check`` + 400-day UTC-bounded EST/EDT ``list_events`` and skips write
+    round-trip with ``跳过：需要写权限`` under read-only grants.
+  - ``drain``: polls PostgreSQL ``automation_executions`` (waiting on all unsettled
+    ``pending``, ``waiting``, and ``running`` executions, plus host prepare locks
     ``locks/prepare_<period>.lock`` + ``locks/execution_<id>.lock`` +
     ``state/research-images/worker.lock`` resolved from the host service config for
     ``--target mail``) until idle, exiting 2 on timeout and 1 if lock files or host
@@ -22,7 +27,7 @@ import argparse
 import asyncio
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 import fcntl
 import json
 import os
@@ -31,6 +36,7 @@ import stat
 import sys
 import time
 from typing import Any
+from urllib.parse import urlencode
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -40,10 +46,15 @@ if str(REPO_ROOT) not in sys.path:
 
 from psycopg.conninfo import conninfo_to_dict  # noqa: E402
 
+# Immutable Everflow production tracker calendar owner UUID (§1.2, §7.1(1)).
+# Never overridable via CLI flags so calendar-purge-drill cannot target production.
+PROD_TRACKER_CALENDAR_OWNER_ID = "991a99ad-8ff2-4bd8-bf08-e5963a248798"
+
 BRIDGE_RUNTIME_INFO_PATH = "/internal/tracker-calendar/runtime-info"
 DRAIN_TIMEOUT_EXIT_CODE = 2
 READONLY_SKIP_REASON = "跳过：需要写权限"
 _ET = ZoneInfo("America/New_York")
+_UNSETTLED_EXECUTION_STATUSES: tuple[str, ...] = ("pending", "waiting", "running")
 
 
 class MailLockCheckError(RuntimeError):
@@ -126,18 +137,12 @@ def _probe_flock_state(path: Path) -> bool:
         os.close(fd)
 
 
-def _read_bridge_env_file(path: Path) -> dict[str, str]:
-    """Read simple ``KEY=VALUE`` lines from a host bridge env file without following symlinks."""
-    try:
-        st = os.lstat(path)
-    except OSError as exc:
-        raise MailLockCheckError(f"cannot stat bridge env file {path}: {exc}") from exc
+def _read_simple_env_file(path: Path) -> dict[str, str]:
+    """Read simple ``KEY=VALUE`` lines from a regular env file without following symlinks."""
+    st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise MailLockCheckError(f"bridge env file is not a regular file: {path}")
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise MailLockCheckError(f"cannot read bridge env file {path}: {exc}") from exc
+        raise OSError(f"env file is not a regular file: {path}")
+    text = path.read_text(encoding="utf-8")
     out: dict[str, str] = {}
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -155,6 +160,47 @@ def _read_bridge_env_file(path: Path) -> dict[str, str]:
         if key:
             out[key] = val
     return out
+
+
+def load_deployment_env(
+    *,
+    env_file: Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Load deployment ``.env`` values into ``environ`` using ``setdefault`` semantics.
+
+    Already-exported process environment variables and explicit CLI flags always take
+    precedence over the deployment ``.env`` file (Batch 1 leftover fix).
+    """
+    target_env = os.environ if environ is None else environ
+    raw_explicit = (
+        str(env_file).strip()
+        if env_file is not None
+        else str(target_env.get("DALTON_ENV_FILE") or "").strip()
+    )
+    if raw_explicit:
+        candidate = Path(raw_explicit).expanduser()
+    else:
+        candidate = REPO_ROOT / ".env"
+
+    try:
+        loaded = _read_simple_env_file(candidate)
+    except OSError:
+        return {}
+    applied: dict[str, str] = {}
+    for key, val in loaded.items():
+        if key not in target_env or not str(target_env.get(key) or "").strip():
+            target_env[key] = val
+            applied[key] = val
+    return applied
+
+
+def _read_bridge_env_file(path: Path) -> dict[str, str]:
+    """Read simple ``KEY=VALUE`` lines from a host bridge env file without following symlinks."""
+    try:
+        return _read_simple_env_file(path)
+    except (OSError, UnicodeError) as exc:
+        raise MailLockCheckError(f"cannot read bridge env file {path}: {exc}") from exc
 
 
 def _load_host_bridge_env(*, bridge_env_file: Path | None = None) -> dict[str, str]:
@@ -420,9 +466,9 @@ async def _count_running_executions(
                 SELECT COUNT(*)::int AS running_count
                 FROM automation_executions
                 WHERE automation_id = ANY(%s::uuid[])
-                  AND status = 'running'
+                  AND status = ANY(%s::text[])
                 """,
-                (ids,),
+                (ids, list(_UNSETTLED_EXECUTION_STATUSES)),
             )
             row = await cur.fetchone()
             return int(row["running_count"]) if row else 0
@@ -637,8 +683,9 @@ async def run_prod_readonly_check(
         )
 
         # 2. Read-only 400-day list_events spanning EST & EDT transitions
+        # Compute 400-day endpoint in UTC first so DST transitions never add 1 extra hour.
         list_start = ref_now.replace(hour=0, minute=0, second=0, microsecond=0)
-        list_end = list_start + timedelta(days=400)
+        list_end = (list_start.astimezone(UTC) + timedelta(days=400)).astimezone(_ET)
         list_payload, _ = await execute_tracker_calendar_official_mcp(
             owner_id=cleaned_owner,
             operation="list_events",
@@ -882,11 +929,422 @@ def _resolve_drain_automation_ids(target: str, explicit: Sequence[str] | None) -
     return ids
 
 
+def _parse_allowed_test_calendar_ids(
+    cli_values: Sequence[str] | None,
+) -> set[str]:
+    out: set[str] = set()
+    for item in cli_values or ():
+        for part in str(item or "").split(","):
+            cleaned = part.strip()
+            if cleaned:
+                out.add(cleaned)
+    raw_env = os.getenv("DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS", "")
+    for part in raw_env.split(","):
+        cleaned = part.strip()
+        if cleaned:
+            out.add(cleaned)
+    return out
+
+
+async def _query_current_database(*, conn: Any = None) -> str:
+    from psycopg.rows import dict_row
+
+    from src.server.database.pool import get_db_connection
+
+    async with get_db_connection(conn) as owned:
+        async with owned.cursor(row_factory=dict_row) as cur:
+            await cur.execute("SELECT current_database() AS db")
+            row = await cur.fetchone()
+            return str(row["db"]).strip() if row and row.get("db") else ""
+
+
+async def _verify_drill_post_purge(
+    *,
+    owner_id: str,
+    purge_id: str,
+    conn: Any = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Verify ledger completion, workspace+remote reconcile clean, connection deleted, and threads unblocked."""
+    from psycopg.rows import dict_row
+
+    from src.dalton.database import user_integrations as integrations_db
+    from src.dalton.database.user_integrations import LocalPurgeStatus
+    from src.server.database.pool import get_db_connection
+
+    ledger = await integrations_db.get_purge_ledger(
+        purge_id, decrypt_revoke_token=False, conn=conn
+    )
+    if ledger is None:
+        return False, {"reason": "purge_ledger_not_found"}
+
+    conn_after = await integrations_db.get_connection(
+        owner_id, "google", "calendar", decrypt_tokens=False, conn=conn
+    )
+    connection_deleted = conn_after is None
+    local_completed = ledger.local_purge_status == LocalPurgeStatus.COMPLETED
+    tracker_cleaned = not bool(ledger.tracker_reconcile_needed)
+
+    affected_thread_ids = sorted(ledger.purged_max_turn_by_thread.keys())
+    blocked_threads: list[str] = []
+    if affected_thread_ids:
+        async with get_db_connection(conn) as owned:
+            async with owned.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    SELECT conversation_thread_id::text AS tid,
+                           personal_purge_in_progress,
+                           personal_purge_generation
+                    FROM conversation_threads
+                    WHERE conversation_thread_id = ANY(%s::uuid[])
+                    """,
+                    (affected_thread_ids,),
+                )
+                rows = [dict(r) for r in await cur.fetchall()]
+        for r in rows:
+            if bool(r.get("personal_purge_in_progress")):
+                blocked_threads.append(str(r["tid"]))
+
+    all_ok = (
+        local_completed
+        and tracker_cleaned
+        and connection_deleted
+        and not blocked_threads
+    )
+    return all_ok, {
+        "purge_id": purge_id,
+        "local_purge_status": ledger.local_purge_status.value,
+        "remote_revoke_status": ledger.remote_revoke_status.value,
+        "tracker_reconcile_needed": bool(ledger.tracker_reconcile_needed),
+        "connection_deleted": connection_deleted,
+        "affected_threads_count": len(affected_thread_ids),
+        "still_blocked_threads": blocked_threads,
+    }
+
+
+async def _call_isolated_backend_disconnect(
+    *,
+    backend_url: str,
+    disconnect_mode: str,
+    expected_calendar_id: str,
+    session_bearer: str | None = None,
+    session_cookie: str | None = None,
+    http_client: Any = None,
+    timeout_s: float = 120.0,
+) -> tuple[int, dict[str, Any]]:
+    """Invoke ``DELETE /api/v1/dalton/integrations/google/calendar`` on the running isolated test backend."""
+    import httpx
+
+    base = str(backend_url or "").strip().rstrip("/")
+    if not base:
+        return 0, {"error": "backend_url_required"}
+    qs = urlencode(
+        {
+            "mode": disconnect_mode,
+            "expected_calendar_id": expected_calendar_id,
+        }
+    )
+    url = f"{base}/api/v1/dalton/integrations/google/calendar?{qs}"
+    headers: dict[str, str] = {}
+    if session_bearer and str(session_bearer).strip():
+        headers["Authorization"] = f"Bearer {str(session_bearer).strip()}"
+    if session_cookie and str(session_cookie).strip():
+        headers["Cookie"] = str(session_cookie).strip()
+    timeout_cfg = httpx.Timeout(
+        connect=min(5.0, timeout_s),
+        read=timeout_s,
+        write=min(15.0, timeout_s),
+        pool=min(5.0, timeout_s),
+    )
+    try:
+        if http_client is not None:
+            resp = await http_client.delete(url, headers=headers, timeout=timeout_cfg)
+        else:
+            async with httpx.AsyncClient(timeout=timeout_cfg, trust_env=False) as owned:
+                resp = await owned.delete(url, headers=headers)
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {"raw_status": resp.status_code}
+        return resp.status_code, body if isinstance(body, dict) else {"body": body}
+    except Exception as exc:
+        return 0, {"error": type(exc).__name__}
+
+
+async def run_calendar_purge_drill(
+    *,
+    owner_id: str,
+    allowed_test_calendar_ids: Sequence[str],
+    expected_calendar_id: str | None = None,
+    database_url: str | None = None,
+    backend_url: str | None = None,
+    session_bearer: str | None = None,
+    session_cookie: str | None = None,
+    disconnect_mode: str = "remote_if_sole",
+    dry_run: bool = False,
+    http_client: Any = None,
+    disconnect_fn: Any = None,
+    verify_fn: Any = None,
+    current_db_fn: Any = None,
+    get_connection_fn: Any = None,
+) -> tuple[int, dict[str, Any]]:
+    """Run isolated-stack disconnect & 2A purge drill with strict non-production guards (§7.1(1)).
+
+    Safety invariants (checked identically for ``--dry-run`` and live execution, strictly
+    BEFORE any disconnect or mutation):
+      1. Actual pool database AND ``SELECT current_database()`` MUST end with ``_test``
+         and match ``--database-url`` (parsed via ``psycopg.conninfo.conninfo_to_dict``).
+      2. ``owner_id`` MUST be non-empty and MUST NOT equal the immutable production owner
+         constant ``PROD_TRACKER_CALENDAR_OWNER_ID`` (nor mismatch configured test owner).
+      3. Effective calendar ID resolved by ``resolve_tracker_calendar_target_id(conn_row)``
+         (the exact same resolver used by the cleaner; never falling back to CLI
+         ``--calendar-id``) MUST be non-empty, present in the registered test calendar
+         allowlist, and equal ``--calendar-id`` if supplied.
+      4. Live execution runs through the running isolated backend HTTP endpoint (with
+         ``expected_calendar_id`` bound) so Checkpointer, Redis, and WorkspaceManager are
+         active, and returns exit code 0 ONLY when session purge, workspace cleanup,
+         remote managed event cleanup (``tracker_reconcile_needed == False``), and
+         connection deletion all succeed.
+    """
+    from src.dalton.database import user_integrations as integrations_db
+    from src.dalton.integrations.tracker_calendar import resolve_tracker_calendar_target_id
+
+    reasons: list[str] = []
+
+    # Guard 1 (pre-connect): pool DB name & optional --database-url must both end with _test and match.
+    pool_db = _configured_pool_database_name()
+    if not pool_db or not pool_db.endswith("_test"):
+        reasons.append(f"pool database {pool_db!r} must end with '_test'")
+    if database_url and str(database_url).strip():
+        arg_db = extract_database_name(str(database_url))
+        if not arg_db or not arg_db.endswith("_test"):
+            reasons.append(f"--database-url database {arg_db!r} must end with '_test'")
+        elif pool_db and arg_db != pool_db:
+            reasons.append(
+                f"--database-url database {arg_db!r} does not match active pool database {pool_db!r}"
+            )
+
+    # Guard 2: immutable production owner rejection.
+    cleaned_owner = str(owner_id or "").strip()
+    if not cleaned_owner:
+        reasons.append("--owner-id is required")
+    elif cleaned_owner.lower() == PROD_TRACKER_CALENDAR_OWNER_ID.lower():
+        reasons.append(
+            "refusing calendar-purge-drill against immutable production tracker owner"
+        )
+    env_owner = os.getenv("DALTON_TRACKER_CALENDAR_OWNER_ID", "").strip()
+    if env_owner:
+        if env_owner.lower() == PROD_TRACKER_CALENDAR_OWNER_ID.lower():
+            reasons.append(
+                "process DALTON_TRACKER_CALENDAR_OWNER_ID points to production owner"
+            )
+        elif cleaned_owner and env_owner.lower() != cleaned_owner.lower():
+            reasons.append(
+                "process DALTON_TRACKER_CALENDAR_OWNER_ID does not match --owner-id"
+            )
+
+    # Guard 3 (static allowlist check): registered test calendar IDs must be explicitly supplied.
+    allowlist = _parse_allowed_test_calendar_ids(allowed_test_calendar_ids)
+    if not allowlist:
+        reasons.append(
+            "at least one registered test calendar ID must be provided via "
+            "--allowed-test-calendar-id or DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS"
+        )
+
+    if disconnect_mode not in ("remote_if_sole", "local_only"):
+        reasons.append(f"invalid disconnect_mode: {disconnect_mode!r}")
+
+    if reasons:
+        return 1, {
+            "ok": False,
+            "command": "calendar-purge-drill",
+            "dry_run": dry_run,
+            "database_name": pool_db,
+            "error": "guard_failed",
+            "reasons": reasons,
+        }
+
+    use_real_pool = current_db_fn is None or get_connection_fn is None or (
+        not dry_run and verify_fn is None
+    )
+
+    async def _run_with_db() -> tuple[int, dict[str, Any]]:
+        # Guard 1 (live): confirm SELECT current_database() matches pool_db and ends with _test.
+        live_db = (
+            await current_db_fn()
+            if current_db_fn is not None
+            else await _query_current_database()
+        )
+        live_reasons: list[str] = []
+        if not live_db or not live_db.endswith("_test"):
+            live_reasons.append(f"live current_database() {live_db!r} must end with '_test'")
+        elif pool_db and live_db != pool_db:
+            live_reasons.append(
+                f"live current_database() {live_db!r} does not match configured pool database {pool_db!r}"
+            )
+
+        # Guard 3 (live): resolve effective target calendar ID via the cleaner's exact resolver.
+        conn_row = (
+            await get_connection_fn(cleaned_owner, "google", "calendar")
+            if get_connection_fn is not None
+            else await integrations_db.get_connection(
+                cleaned_owner, "google", "calendar", decrypt_tokens=False
+            )
+        )
+        if conn_row is None:
+            live_reasons.append("test owner google/calendar connection not found")
+            effective_cal_id = ""
+        else:
+            effective_cal_id = resolve_tracker_calendar_target_id(conn_row)
+            if not effective_cal_id:
+                live_reasons.append(
+                    "effective tracker calendar ID is empty (set preferences.tracker_calendar_id or DALTON_GCAL_CALENDAR_ID)"
+                )
+            elif effective_cal_id not in allowlist:
+                live_reasons.append(
+                    "effective tracker calendar ID is not in the registered test calendar allowlist"
+                )
+            prod_cal = os.getenv("DALTON_PROD_GCAL_CALENDAR_ID", "").strip()
+            if prod_cal and effective_cal_id == prod_cal:
+                live_reasons.append(
+                    "effective tracker calendar ID matches DALTON_PROD_GCAL_CALENDAR_ID"
+                )
+            cli_expected = str(expected_calendar_id or "").strip()
+            if cli_expected and effective_cal_id and effective_cal_id != cli_expected:
+                live_reasons.append(
+                    "effective tracker calendar ID does not match --calendar-id"
+                )
+
+        if live_reasons:
+            return 1, {
+                "ok": False,
+                "command": "calendar-purge-drill",
+                "dry_run": dry_run,
+                "database_name": live_db or pool_db,
+                "owner_id": cleaned_owner,
+                "error": "guard_failed",
+                "reasons": live_reasons,
+            }
+
+        if dry_run:
+            return 0, {
+                "ok": True,
+                "command": "calendar-purge-drill",
+                "dry_run": True,
+                "database_name": live_db,
+                "owner_id": cleaned_owner,
+                "effective_calendar_id_registered": True,
+                "guards_passed": True,
+            }
+
+        if disconnect_fn is not None:
+            status_code, resp_body = await disconnect_fn(
+                expected_calendar_id=effective_cal_id,
+                disconnect_mode=disconnect_mode,
+            )
+        else:
+            eff_backend = str(
+                backend_url or os.getenv("DALTON_BACKEND_INTERNAL_URL") or ""
+            ).strip()
+            if not eff_backend:
+                return 1, {
+                    "ok": False,
+                    "command": "calendar-purge-drill",
+                    "dry_run": False,
+                    "database_name": live_db,
+                    "owner_id": cleaned_owner,
+                    "error": "backend_url_required",
+                    "reasons": [
+                        "running isolated test backend URL is required via --backend-url or DALTON_BACKEND_INTERNAL_URL"
+                    ],
+                }
+            status_code, resp_body = await _call_isolated_backend_disconnect(
+                backend_url=eff_backend,
+                disconnect_mode=disconnect_mode,
+                expected_calendar_id=effective_cal_id,
+                session_bearer=session_bearer,
+                session_cookie=session_cookie,
+                http_client=http_client,
+            )
+
+        purge_id = (
+            str(resp_body.get("purge_id") or "").strip()
+            if isinstance(resp_body, dict)
+            else ""
+        )
+        if status_code != 200 or not purge_id:
+            return 1, {
+                "ok": False,
+                "command": "calendar-purge-drill",
+                "dry_run": False,
+                "database_name": live_db,
+                "owner_id": cleaned_owner,
+                "error": "disconnect_failed",
+                "http_status": status_code,
+                "response": resp_body,
+            }
+
+        if verify_fn is not None:
+            verified_ok, verify_detail = await verify_fn(
+                owner_id=cleaned_owner, purge_id=purge_id
+            )
+        else:
+            verified_ok, verify_detail = await _verify_drill_post_purge(
+                owner_id=cleaned_owner, purge_id=purge_id
+            )
+
+        return (0 if verified_ok else 1), {
+            "ok": verified_ok,
+            "command": "calendar-purge-drill",
+            "dry_run": False,
+            "database_name": live_db,
+            "owner_id": cleaned_owner,
+            "effective_calendar_id_registered": True,
+            "verification": verify_detail,
+        }
+
+    if use_real_pool:
+        async with open_probe_db_pool():
+            return await _run_with_db()
+    return await _run_with_db()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Google Workspace official MCP migration probe & drain CLI (Everflow ops)."
+        description="Google Workspace official MCP migration probe, drill & drain CLI (Everflow ops)."
+    )
+    parser.add_argument(
+        "--env-file",
+        default="",
+        help="Optional deployment .env file to load before reading defaults (process env & CLI flags take precedence).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_drill = sub.add_parser(
+        "calendar-purge-drill",
+        help="Run isolated-stack disconnect & 2A purge drill with strict non-production guards.",
+    )
+    p_drill.add_argument(
+        "--owner-id", default=os.getenv("DALTON_TRACKER_CALENDAR_OWNER_ID", "")
+    )
+    p_drill.add_argument("--calendar-id", default="")
+    p_drill.add_argument(
+        "--allowed-test-calendar-id",
+        action="append",
+        default=[],
+        help="Registered test calendar ID allowed for drill cleanup (repeatable).",
+    )
+    p_drill.add_argument("--database-url", default="")
+    p_drill.add_argument(
+        "--backend-url", default=os.getenv("DALTON_BACKEND_INTERNAL_URL", "")
+    )
+    p_drill.add_argument("--session-bearer", default="")
+    p_drill.add_argument("--session-cookie", default="")
+    p_drill.add_argument(
+        "--disconnect-mode",
+        choices=("remote_if_sole", "local_only"),
+        default="remote_if_sole",
+    )
+    p_drill.add_argument("--dry-run", action="store_true")
 
     for name in ("prod-readonly-check", "calendar"):
         p_prod = sub.add_parser(
@@ -901,7 +1359,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_drain = sub.add_parser(
         "drain",
-        help="Poll until target automation executions and host locks finish (exits 2 on timeout).",
+        help="Poll until target automation executions (pending/waiting/running) and host locks finish (exits 2 on timeout).",
     )
     p_drain.add_argument("--target", choices=("calendar", "mail"), required=True)
     p_drain.add_argument("--wait-seconds", type=int, default=600)
@@ -917,11 +1375,41 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _extract_cli_env_file(argv: Sequence[str] | None) -> Path | None:
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    for idx, tok in enumerate(tokens):
+        if tok == "--env-file" and idx + 1 < len(tokens):
+            val = tokens[idx + 1].strip()
+            return Path(val).expanduser() if val else None
+        if tok.startswith("--env-file="):
+            val = tok.split("=", 1)[1].strip()
+            return Path(val).expanduser() if val else None
+    return None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    # Load shared deployment .env BEFORE parsing defaults so DALTON_TRACKER_CALENDAR_OWNER_ID,
+    # DALTON_TRACKER_CALENDAR_AUTOMATION_ID, DB_*, etc. are populated without overriding
+    # already-exported shell env vars or explicit CLI flags.
+    load_deployment_env(env_file=_extract_cli_env_file(argv))
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command in ("prod-readonly-check", "calendar"):
+    if args.command == "calendar-purge-drill":
+        code, payload = asyncio.run(
+            run_calendar_purge_drill(
+                owner_id=args.owner_id,
+                allowed_test_calendar_ids=args.allowed_test_calendar_id,
+                expected_calendar_id=args.calendar_id or None,
+                database_url=args.database_url or None,
+                backend_url=args.backend_url or None,
+                session_bearer=args.session_bearer or None,
+                session_cookie=args.session_cookie or None,
+                disconnect_mode=args.disconnect_mode,
+                dry_run=bool(args.dry_run),
+            )
+        )
+    elif args.command in ("prod-readonly-check", "calendar"):
         code, payload = asyncio.run(
             run_prod_readonly_check(
                 owner_id=args.owner_id,

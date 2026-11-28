@@ -75,6 +75,7 @@ from src.dalton.integrations.constants import (
     build_integration_redirect_uri,
     get_connector_spec,
     is_google_calendar_write_scope,
+    is_google_mail_write_scope,
     scope_satisfied,
 )
 from src.dalton.integrations.oauth_clients import (
@@ -587,6 +588,26 @@ def _missing_min_scopes(provider: str, service: str, granted: Collection[str]) -
     # Feishu v2 token responses may omit offline_access from returned scope string even when refresh_token was issued
     required = [s for s in spec.min_required_scopes if s != "offline_access"]
     return [s for s in required if not scope_satisfied(s, granted_set)]
+
+
+def _unexpected_google_write_scopes(
+    granted_scopes: Collection[str],
+    requested_scopes: Collection[str],
+) -> list[str]:
+    """Return any Google write/elevated scopes returned by OAuth that were not requested.
+
+    Prevents ``include_granted_scopes=true`` from silently merging previously granted
+    write scopes (e.g., ``calendar.events`` or ``gmail.modify``) into a read-only grant.
+    """
+    req_set = {str(s).strip() for s in requested_scopes if str(s).strip()}
+    unexpected: list[str] = []
+    for raw in granted_scopes:
+        scope = str(raw).strip()
+        if not scope or scope in req_set:
+            continue
+        if is_google_calendar_write_scope(scope) or is_google_mail_write_scope(scope):
+            unexpected.append(scope)
+    return sorted(set(unexpected))
 
 
 def _converge_preferences_for_scopes(
@@ -2151,6 +2172,29 @@ async def handle_oauth_callback(
             )
 
         requested_list = _parse_scopes(state_row.requested_scopes)
+        if norm_provider == "google":
+            unexpected_writes = _unexpected_google_write_scopes(
+                granted_list, requested_list
+            )
+            if unexpected_writes:
+                abandon_reason = "callback_unexpected_write_scopes"
+                logger.warning(
+                    "[integration-oauth] rejecting google/%s callback with unexpected write scopes (count=%d)",
+                    state_row.service,
+                    len(unexpected_writes),
+                )
+                return OAuthCallbackResult(
+                    status="error",
+                    provider=norm_provider,
+                    service=state_row.service,
+                    return_to=safe_return_to,
+                    error_code="unexpected_write_scopes",
+                    error_message=(
+                        "Google 返回了未请求的写入权限，为安全起见本次连接未保存；"
+                        "请先在 Google 账号权限页撤销旧授权后再重新连接。"
+                    ),
+                )
+
         service_prefs, partial_grant = _converge_preferences_for_scopes(
             norm_provider,
             state_row.service,

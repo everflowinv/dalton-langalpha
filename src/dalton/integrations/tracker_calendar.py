@@ -6,9 +6,12 @@ Never logs OAuth tokens, bridge tokens, calendar IDs, or event contents.
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+import json
 import logging
 import os
+from pathlib import PurePosixPath
 import re
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -18,6 +21,12 @@ from psycopg.rows import dict_row
 
 from src.dalton.capabilities import CapabilityId, has_capability
 from src.dalton.database import user_integrations as integrations_db
+from src.dalton.database.user_integrations import PurgeLedgerRow
+from src.dalton.deployment_credentials.catalog import (
+    GOOGLE_OAUTH_CLIENT_ID_KEY,
+    GOOGLE_OAUTH_CLIENT_SECRET_KEY,
+)
+from src.dalton.deployment_credentials.snapshot import get_credential_group
 from src.dalton.database.automation_reports import (
     _clean_identity,
     _early_identity_code,
@@ -41,6 +50,7 @@ from src.dalton.integrations.google_calendar import (
 from src.dalton.integrations.lock_guard import assert_no_advisory_lock_held
 from src.dalton.integrations.oauth_clients import (
     GoogleOAuthClientProtocol,
+    get_google_oauth_client,
 )
 from src.dalton.services.user_integrations_oauth import (
     PersonalIntegrationError,
@@ -50,6 +60,7 @@ from src.dalton.settings import (
     get_dalton_bridge_admin_token,
     get_dalton_bridge_base_url,
     get_tracker_calendar_automation_id,
+    get_tracker_calendar_owner_id,
 )
 from src.server.database.pool import get_db_connection
 
@@ -1003,6 +1014,646 @@ async def execute_tracker_calendar_legacy_gws(
     return dict(payload), calendar_id
 
 
+# ---------------------------------------------------------------------------
+# Disconnect cleanup: workspace event IDs + remote managed events (§4.5, §7.2(3))
+# ---------------------------------------------------------------------------
+
+TRACKER_STATE_DIR = "state/richard-earnings"
+TRACKER_WATCHLIST_REL_PATH = f"{TRACKER_STATE_DIR}/watchlist.json"
+TRACKER_SCANS_REL_DIR = f"{TRACKER_STATE_DIR}/scans"
+_TRACKER_EVENT_ID_KEYS: frozenset[str] = frozenset(
+    {"calendar_event_id", "event_id", "old_event_id"}
+)
+_NOT_FOUND_ERROR_HINTS: tuple[str, ...] = (
+    "no such file",
+    "not found",
+    "does not exist",
+    "file_not_found",
+    "enoent",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class TrackerPurgeSnapshot:
+    """Pre-deletion snapshot of the tracker owner's Google Calendar connection.
+
+    Captured inside ``finish_disconnect_locked`` BEFORE the connection row is deleted so
+    ``mode=local_only`` or sibling-retained disconnects still know the bound calendar ID
+    and writable token without re-reading a deleted row.
+    """
+
+    user_id: str
+    auth_epoch: int
+    calendar_id: str
+    granted_scopes: str
+    has_write_scope: bool
+    access_token: str | None = field(default=None, repr=False)
+    refresh_token: str | None = field(default=None, repr=False)
+    expires_at: datetime | None = None
+    oauth_client_id: str = ""
+    provider_account_id: str = ""
+    expected_calendar_id: str | None = None
+
+
+async def capture_tracker_purge_snapshot(
+    user_id: str,
+    *,
+    expected_calendar_id: str | None = None,
+    conn: Any = None,
+) -> TrackerPurgeSnapshot | None:
+    """Read the tracker owner's ``google/calendar`` row BEFORE deletion and build a snapshot."""
+    conn_row = await integrations_db.get_connection(
+        user_id, "google", "calendar", decrypt_tokens=True, conn=conn
+    )
+    if conn_row is None:
+        return None
+    calendar_id = resolve_tracker_calendar_target_id(conn_row)
+    return TrackerPurgeSnapshot(
+        user_id=conn_row.user_id,
+        auth_epoch=conn_row.auth_epoch,
+        calendar_id=calendar_id,
+        granted_scopes=conn_row.granted_scopes or "",
+        has_write_scope=has_tracker_write_scope(conn_row.granted_scopes),
+        access_token=conn_row.access_token,
+        refresh_token=conn_row.refresh_token,
+        expires_at=conn_row.expires_at,
+        oauth_client_id=conn_row.oauth_client_id,
+        provider_account_id=conn_row.provider_account_id,
+        expected_calendar_id=(
+            str(expected_calendar_id).strip()
+            if expected_calendar_id is not None and str(expected_calendar_id).strip()
+            else None
+        ),
+    )
+
+
+def _is_not_found_error_text(text: str | None) -> bool:
+    lowered = str(text or "").strip().lower()
+    if not lowered:
+        return False
+    return any(hint in lowered for hint in _NOT_FOUND_ERROR_HINTS)
+
+
+def _strip_event_ids_in_json(obj: Any) -> tuple[Any, bool]:
+    """Recursively clear tracker calendar event ID fields in JSON structures."""
+    if isinstance(obj, dict):
+        changed = False
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in _TRACKER_EVENT_ID_KEYS:
+                if v is not None:
+                    changed = True
+                out[k] = None
+            else:
+                new_v, sub_changed = _strip_event_ids_in_json(v)
+                if sub_changed:
+                    changed = True
+                out[k] = new_v
+        return out, changed
+    if isinstance(obj, list):
+        changed = False
+        out_list: list[Any] = []
+        for item in obj:
+            new_item, sub_changed = _strip_event_ids_in_json(item)
+            if sub_changed:
+                changed = True
+            out_list.append(new_item)
+        return out_list, changed
+    return obj, False
+
+
+def _is_path_strictly_within(candidate: str, root: str) -> bool:
+    """Return True iff ``candidate`` is a normalized POSIX path strictly under ``root``."""
+    raw_cand = str(candidate or "").strip()
+    raw_root = str(root or "").strip().rstrip("/")
+    if not raw_cand or not raw_root:
+        return False
+    cand_parts = PurePosixPath(raw_cand).parts
+    if ".." in cand_parts:
+        return False
+    norm_cand = str(PurePosixPath(raw_cand))
+    norm_root = str(PurePosixPath(raw_root))
+    return norm_cand.startswith(norm_root + "/")
+
+
+async def _resolve_tracker_workspace_id(
+    automation_id: str,
+    *,
+    conn: Any = None,
+) -> str | None:
+    if not is_valid_tracker_automation_id(automation_id):
+        return None
+    async with get_db_connection(conn) as owned:
+        async with owned.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT workspace_id
+                FROM automations
+                WHERE automation_id = %s::uuid
+                  AND deleted_at IS NULL
+                """,
+                (automation_id,),
+            )
+            row = await cur.fetchone()
+            if row is None or not row.get("workspace_id"):
+                return None
+            return str(row["workspace_id"])
+
+
+async def _resolve_tracker_workspace_backend(
+    workspace_id: str,
+    *,
+    user_id: str,
+) -> Any | None:
+    """Resolve the pinned ``SandboxBackend`` for the tracker automation's workspace."""
+    assert_no_advisory_lock_held("tracker_calendar.resolve_workspace_backend")
+    from ptc_agent.agent.backends.sandbox import SandboxBackend
+    from ptc_agent.core.paths import SandboxLayout
+    from src.server.database.workspace import get_workspace
+    from src.server.services.workspace_manager import WorkspaceManager
+
+    try:
+        workspace_manager = WorkspaceManager.get_instance()
+    except ValueError:
+        return None
+
+    session = await workspace_manager.get_session_for_workspace(
+        str(workspace_id), user_id=user_id
+    )
+    if not hasattr(session, "sandbox") or session.sandbox is None:
+        return None
+    row = await get_workspace(str(workspace_id)) or {}
+    dir_name = row.get("dir_name")
+    layout = SandboxLayout(session.sandbox.working_dir).for_workspace(dir_name)
+    return SandboxBackend(session.sandbox, layout.workspace)
+
+
+async def _backend_list_entries(backend: Any, rel_dir: str) -> tuple[bool, bool, list[str]]:
+    """List directory entries on ``backend``.
+
+    Returns ``(ok, exists, entry_names)`` distinguishing missing directory
+    ``(True, False, [])`` from real I/O errors ``(False, False, [])``.
+    """
+    if not hasattr(backend, "als"):
+        return True, True, []
+    try:
+        res = await backend.als(rel_dir)
+    except FileNotFoundError:
+        return True, False, []
+    except Exception as exc:
+        if _is_not_found_error_text(str(exc)):
+            return True, False, []
+        return False, False, []
+
+    err = getattr(res, "error", None)
+    if err:
+        if _is_not_found_error_text(str(err)):
+            return True, False, []
+        return False, False, []
+
+    raw_entries = getattr(res, "entries", None)
+    if raw_entries is None and isinstance(res, Mapping):
+        raw_entries = res.get("entries")
+    names: list[str] = []
+    for entry in raw_entries or []:
+        if isinstance(entry, Mapping):
+            raw_p = str(entry.get("path") or entry.get("name") or "").strip()
+        else:
+            raw_p = str(entry or "").strip()
+        if raw_p:
+            names.append(PurePosixPath(raw_p).name)
+    return True, True, names
+
+
+async def _enumerate_scan_json_files(backend: Any) -> tuple[bool, list[str]]:
+    """Enumerate ``state/richard-earnings/scans/*/apply.json`` and ``roll.json`` pinned to workspace root.
+
+    Distinguishes missing ``scans`` directory ``(True, [])`` from enumeration errors ``(False, [])``.
+    """
+    ls_ok, scans_exists, _ = await _backend_list_entries(backend, TRACKER_SCANS_REL_DIR)
+    if not ls_ok:
+        return False, []
+    if not scans_exists:
+        return True, []
+
+    pinned_scans_root = (
+        backend.normalize_path(TRACKER_SCANS_REL_DIR)
+        if hasattr(backend, "normalize_path")
+        else TRACKER_SCANS_REL_DIR
+    )
+    matched: list[str] = []
+    seen: set[str] = set()
+    if hasattr(backend, "aglob"):
+        for pattern in ("apply.json", "roll.json"):
+            try:
+                res = await backend.aglob(pattern, TRACKER_SCANS_REL_DIR)
+            except Exception as exc:
+                if _is_not_found_error_text(str(exc)):
+                    continue
+                return False, []
+            err = getattr(res, "error", None)
+            if err:
+                if _is_not_found_error_text(str(err)):
+                    continue
+                return False, []
+            raw_matches = getattr(res, "matches", None)
+            if raw_matches is None and isinstance(res, Mapping):
+                raw_matches = res.get("matches")
+            for item in raw_matches or []:
+                raw_p = (
+                    str(item.get("path") or "").strip()
+                    if isinstance(item, Mapping)
+                    else str(item or "").strip()
+                )
+                if not raw_p:
+                    continue
+                norm_p = (
+                    backend.normalize_path(raw_p)
+                    if hasattr(backend, "normalize_path") and not raw_p.startswith("/")
+                    else raw_p
+                )
+                if not _is_path_strictly_within(norm_p, pinned_scans_root):
+                    return False, []
+                if norm_p not in seen:
+                    seen.add(norm_p)
+                    matched.append(norm_p)
+        return True, sorted(matched)
+
+    # Fallback: enumerate subdirectories via als when backend has als but not aglob
+    ok_dirs, _, sub_names = await _backend_list_entries(backend, TRACKER_SCANS_REL_DIR)
+    if not ok_dirs:
+        return False, []
+    for sub in sorted(sub_names):
+        if ".." in sub or "/" in sub:
+            continue
+        sub_rel = f"{TRACKER_SCANS_REL_DIR}/{sub}"
+        sub_ok, sub_exists, files = await _backend_list_entries(backend, sub_rel)
+        if not sub_ok:
+            return False, []
+        if not sub_exists:
+            continue
+        for fname in ("apply.json", "roll.json"):
+            if fname in files:
+                full = f"{sub_rel}/{fname}"
+                if full not in seen:
+                    seen.add(full)
+                    matched.append(full)
+    return True, sorted(matched)
+
+
+async def _write_watchlist_reconcile_marker(backend: Any) -> bool:
+    """Best-effort set ``tracker_reconcile_needed=True`` + ``tracker_reconcile_source='backend'``."""
+    try:
+        raw_text = await backend.aread_text(TRACKER_WATCHLIST_REL_PATH)
+        if raw_text is None:
+            return False
+        parsed = json.loads(raw_text)
+        if not isinstance(parsed, dict):
+            return False
+        parsed["tracker_reconcile_needed"] = True
+        parsed["tracker_reconcile_source"] = "backend"
+        wrote = await backend.awrite_text(
+            TRACKER_WATCHLIST_REL_PATH,
+            json.dumps(parsed, ensure_ascii=False, indent=2) + "\n",
+        )
+        return wrote is not False
+    except Exception:
+        return False
+
+
+async def clear_tracker_workspace_event_ids(
+    *,
+    backend: Any,
+    mark_reconcile_needed: bool = False,
+) -> bool:
+    """Clear stored Google Calendar event IDs from ``watchlist.json`` and ``scans/*/{apply,roll}.json``.
+
+    Distinguishes missing files/directories (treated as clean) from read/list/parse/write
+    failures (returns ``False`` so remote deletion is skipped and ``tracker_reconcile_needed``
+    remains set).
+    """
+    assert_no_advisory_lock_held("tracker_calendar.clear_workspace_event_ids")
+
+    # 1. Inspect state/richard-earnings directory to distinguish missing vs unreadable watchlist.json
+    state_ok, state_exists, state_entries = await _backend_list_entries(
+        backend, TRACKER_STATE_DIR
+    )
+    if not state_ok:
+        return False
+
+    watchlist_listed = (not hasattr(backend, "als")) or ("watchlist.json" in state_entries)
+    if state_exists and watchlist_listed:
+        try:
+            wl_text = await backend.aread_text(TRACKER_WATCHLIST_REL_PATH)
+        except Exception:
+            return False
+        if wl_text is None:
+            # If als explicitly listed watchlist.json, None means read/decode failure!
+            if hasattr(backend, "als"):
+                return False
+        else:
+            try:
+                watchlist = json.loads(wl_text)
+            except (TypeError, ValueError):
+                return False
+            if not isinstance(watchlist, dict):
+                return False
+            for section_key in ("confirmed", "reported"):
+                rows = watchlist.get(section_key)
+                if isinstance(rows, list):
+                    for item in rows:
+                        if isinstance(item, dict) and "calendar_event_id" in item:
+                            item["calendar_event_id"] = None
+            watchlist["pending_delete_event_ids"] = []
+            if mark_reconcile_needed:
+                watchlist["tracker_reconcile_needed"] = True
+                watchlist["tracker_reconcile_source"] = "backend"
+            try:
+                wrote = await backend.awrite_text(
+                    TRACKER_WATCHLIST_REL_PATH,
+                    json.dumps(watchlist, ensure_ascii=False, indent=2) + "\n",
+                )
+            except Exception:
+                return False
+            if wrote is False:
+                return False
+
+    # 2. Enumerate & scrub scans/*/apply.json and scans/*/roll.json
+    scans_ok, scan_files = await _enumerate_scan_json_files(backend)
+    if not scans_ok:
+        return False
+
+    for path in scan_files:
+        try:
+            text = await backend.aread_text(path)
+        except Exception:
+            return False
+        if text is None:
+            return False
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return False
+        scrubbed, changed = _strip_event_ids_in_json(parsed)
+        if changed:
+            try:
+                wrote = await backend.awrite_text(
+                    path,
+                    json.dumps(scrubbed, ensure_ascii=False, indent=2) + "\n",
+                )
+            except Exception:
+                return False
+            if wrote is False:
+                return False
+
+    return True
+
+
+async def delete_tracker_remote_managed_events(
+    *,
+    snapshot: TrackerPurgeSnapshot,
+    google_client: GoogleCalendarClientProtocol | None = None,
+    oauth_client: GoogleOAuthClientProtocol | None = None,
+    now_et: datetime | None = None,
+) -> bool:
+    """Delete all managed earnings tracker events on the owner's dedicated Google calendar.
+
+    Matches events strictly via ``is_tracker_event`` (both new and legacy markers) so
+    non-tracker events are never touched. Returns ``True`` iff all pages and deletions
+    complete cleanly without truncation or errors.
+    """
+    assert_no_advisory_lock_held("tracker_calendar.delete_remote_managed_events")
+
+    calendar_id = str(snapshot.calendar_id or "").strip()
+    if not calendar_id:
+        return False
+    if snapshot.expected_calendar_id and calendar_id != snapshot.expected_calendar_id:
+        logger.warning(
+            "[tracker-purge] refusing remote delete: effective calendar_id != bound expected_calendar_id"
+        )
+        return False
+    if not snapshot.has_write_scope:
+        return False
+
+    now_utc = datetime.now(UTC)
+    access_token = snapshot.access_token
+    needs_refresh = (
+        not access_token
+        or snapshot.expires_at is None
+        or (snapshot.expires_at - now_utc).total_seconds() < 60.0
+    )
+    if needs_refresh:
+        if not snapshot.refresh_token:
+            return False
+        creds = get_credential_group("google_oauth")
+        cid = str(creds.values.get(GOOGLE_OAUTH_CLIENT_ID_KEY) or "").strip()
+        csec = str(creds.values.get(GOOGLE_OAUTH_CLIENT_SECRET_KEY) or "").strip()
+        if not creds.ready or not cid or not csec:
+            return False
+        if snapshot.oauth_client_id and snapshot.oauth_client_id != cid:
+            return False
+        o_client = oauth_client or get_google_oauth_client()
+        try:
+            refreshed = await o_client.refresh_token(
+                client_id=cid,
+                client_secret=csec,
+                refresh_token=snapshot.refresh_token,
+            )
+        except Exception:
+            return False
+        if refreshed.scope and not has_tracker_write_scope(refreshed.scope):
+            return False
+        access_token = refreshed.access_token
+
+    if not access_token:
+        return False
+
+    tz = ZoneInfo(TRACKER_DEFAULT_TIMEZONE)
+    ref_et = now_et.astimezone(tz) if now_et is not None and now_et.tzinfo else (
+        now_et.replace(tzinfo=tz) if now_et is not None else datetime.now(tz)
+    )
+    start_utc = ref_et.astimezone(UTC) - timedelta(days=30)
+    end_utc = ref_et.astimezone(UTC) + timedelta(days=365)
+    time_min = start_utc.astimezone(tz).isoformat()
+    time_max = end_utc.astimezone(tz).isoformat()
+
+    g_client = google_client or get_google_calendar_client()
+    managed_ids: list[str] = []
+    seen_ids: set[str] = set()
+    page_token: str | None = None
+    max_pages = 20
+
+    try:
+        for _ in range(max_pages):
+            mcp_args = build_google_list_events_args(
+                calendar_id=calendar_id,
+                time_min=time_min,
+                time_max=time_max,
+                tz_name=TRACKER_DEFAULT_TIMEZONE,
+                limit=250,
+                page_token=page_token,
+            )
+            raw_res = await g_client.call_mcp_tool(
+                access_token=access_token,
+                tool_name="list_events",
+                arguments=mcp_args,
+            )
+            raw_events, next_token = _extract_mcp_events(raw_res)
+            for ev in raw_events:
+                norm = normalize_tracker_event(ev)
+                if norm is not None and is_tracker_event(norm) and norm["id"] not in seen_ids:
+                    seen_ids.add(norm["id"])
+                    managed_ids.append(norm["id"])
+            if not next_token:
+                break
+            page_token = next_token
+        else:
+            if page_token:
+                # Truncated listing -> do not falsely report complete cleanup
+                return False
+
+        for ev_id in managed_ids:
+            try:
+                await g_client.call_mcp_tool(
+                    access_token=access_token,
+                    tool_name="delete_event",
+                    arguments={
+                        "calendarId": calendar_id,
+                        "eventId": ev_id,
+                        "notificationLevel": "NONE",
+                    },
+                )
+            except GoogleCalendarAPIError as exc:
+                if exc.status_code in (404, 410) or str(exc.error_code) in (
+                    "404",
+                    "410",
+                    "not_found",
+                ):
+                    continue
+                return False
+    except (GoogleMCPElicitationRequired, GoogleCalendarAPIError, Exception):
+        return False
+
+    return True
+
+
+async def purge_tracker_calendar_on_disconnect(
+    ledger: PurgeLedgerRow,
+    *,
+    snapshot: TrackerPurgeSnapshot | None = None,
+    expected_calendar_id: str | None = None,
+    workspace_backend_resolver: Any = None,
+    google_client: GoogleCalendarClientProtocol | None = None,
+    oauth_client: GoogleOAuthClientProtocol | None = None,
+    conn: Any = None,
+) -> bool:
+    """Layer 6b tracker calendar purge handler for ``integration_data_purge``.
+
+    Invariant order (per Batch 1 Step 4 reviews):
+      1. Non-owner or non-Google-calendar ledgers return ``True`` (no-op).
+      2. Validate bound ``expected_calendar_id`` if provided BEFORE touching workspace or remote.
+      3. Clear workspace event IDs FIRST (``watchlist.json``, ``scans/*/{apply,roll}.json``).
+         If the automation workspace is unavailable or any file read/parse/write fails,
+         SKIP remote deletion and return ``False`` so ``tracker_reconcile_needed`` stays set.
+      4. Delete remote managed events via ``is_tracker_event`` ONLY when workspace cleanup
+         succeeded AND the pre-delete snapshot carries write permission and a valid token.
+    """
+    configured_owner = get_tracker_calendar_owner_id()
+    if (
+        not configured_owner
+        or ledger.user_id.strip().lower() != configured_owner.lower()
+        or ledger.provider != "google"
+        or ledger.service not in ("calendar", None)
+    ):
+        return True
+
+    bound_expected = (
+        str(expected_calendar_id).strip()
+        if expected_calendar_id is not None and str(expected_calendar_id).strip()
+        else (snapshot.expected_calendar_id if snapshot is not None else None)
+    )
+    effective_cal_id = (
+        snapshot.calendar_id
+        if snapshot is not None and snapshot.calendar_id
+        else resolve_tracker_calendar_target_id(None)
+    )
+    if bound_expected and effective_cal_id != bound_expected:
+        logger.warning(
+            "[tracker-purge] calendar_id mismatch against bound expected_calendar_id for purge_id=%s",
+            ledger.purge_id,
+        )
+        return False
+
+    automation_id = get_tracker_calendar_automation_id()
+    if not is_valid_tracker_automation_id(automation_id):
+        return False
+    assert automation_id is not None
+
+    workspace_id = await _resolve_tracker_workspace_id(automation_id, conn=conn)
+    if not workspace_id:
+        return False
+
+    if workspace_backend_resolver is not None:
+        backend = await workspace_backend_resolver(workspace_id)
+    else:
+        backend = await _resolve_tracker_workspace_backend(
+            workspace_id, user_id=ledger.user_id
+        )
+    if backend is None:
+        return False
+
+    can_clean_remote = bool(
+        snapshot is not None
+        and snapshot.has_write_scope
+        and effective_cal_id
+        and (snapshot.access_token or snapshot.refresh_token)
+    )
+    ws_ok = await clear_tracker_workspace_event_ids(
+        backend=backend,
+        mark_reconcile_needed=not can_clean_remote,
+    )
+    if not ws_ok:
+        return False
+
+    if not can_clean_remote:
+        return False
+
+    assert snapshot is not None
+    eff_snapshot = (
+        snapshot
+        if snapshot.expected_calendar_id == bound_expected
+        else TrackerPurgeSnapshot(
+            user_id=snapshot.user_id,
+            auth_epoch=snapshot.auth_epoch,
+            calendar_id=effective_cal_id,
+            granted_scopes=snapshot.granted_scopes,
+            has_write_scope=snapshot.has_write_scope,
+            access_token=snapshot.access_token,
+            refresh_token=snapshot.refresh_token,
+            expires_at=snapshot.expires_at,
+            oauth_client_id=snapshot.oauth_client_id,
+            provider_account_id=snapshot.provider_account_id,
+            expected_calendar_id=bound_expected,
+        )
+    )
+    remote_ok = await delete_tracker_remote_managed_events(
+        snapshot=eff_snapshot,
+        google_client=google_client,
+        oauth_client=oauth_client,
+    )
+    if not remote_ok:
+        await _write_watchlist_reconcile_marker(backend)
+        return False
+    return True
+
+
+def register_default_tracker_purge_handler() -> None:
+    """Register ``purge_tracker_calendar_on_disconnect`` as the active Layer 6b handler."""
+    from src.dalton.services.integration_data_purge import register_tracker_purge_handler
+
+    register_tracker_purge_handler(purge_tracker_calendar_on_disconnect)
+
+
 __all__ = [
     "LEGACY_GWS_BRIDGE_PATH",
     "LEGACY_GWS_MAX_TIMEOUT_S",
@@ -1011,10 +1662,17 @@ __all__ = [
     "TRACKER_GCAL_MARKER",
     "TRACKER_GCAL_OLD_MARKERS",
     "TRACKER_GCAL_TRACKER_SUMMARY_RE",
+    "TRACKER_SCANS_REL_DIR",
+    "TRACKER_STATE_DIR",
+    "TRACKER_WATCHLIST_REL_PATH",
     "TRACKER_WRITE_OPERATIONS",
     "TRACKER_WRITE_SCOPE_MISSING_CODE",
     "TRACKER_WRITE_SCOPE_MISSING_MESSAGE",
+    "TrackerPurgeSnapshot",
     "authorize_tracker_calendar_execution",
+    "capture_tracker_purge_snapshot",
+    "clear_tracker_workspace_event_ids",
+    "delete_tracker_remote_managed_events",
     "execute_tracker_calendar_legacy_gws",
     "execute_tracker_calendar_official_mcp",
     "has_tracker_read_scope",
@@ -1023,6 +1681,8 @@ __all__ = [
     "is_valid_tracker_automation_id",
     "normalize_tracker_event",
     "parse_scope_tokens",
+    "purge_tracker_calendar_on_disconnect",
+    "register_default_tracker_purge_handler",
     "resolve_tracker_calendar_target_id",
     "with_tracker_marker",
 ]
