@@ -66,8 +66,10 @@ from src.dalton.deployment_credentials.snapshot import (
     _validate_credential_value,
     locked_env_key_for_group,
     query_feishu_vault_pair_strict,
+    resolve_firecrawl_key_pool,
 )
 from src.dalton.profile import DeploymentProfile, resolve_profile
+from src.dalton.sec_identity import validate_sec_user_agent_value
 from src.server.database.encryption import encryption_configured, get_encryption_key
 from src.server.database.pool import get_db_connection
 from src.server.services.setup_settings import environment as setup_env
@@ -85,7 +87,6 @@ _CLOUD_SANDBOX_KEY_BY_PROVIDER: dict[str, str] = {
 _CLOUD_SANDBOX_PROVIDERS = frozenset(_CLOUD_SANDBOX_KEY_BY_PROVIDER.keys())
 _VALID_SANDBOX_PROVIDERS = frozenset({"docker", "daytona", "e2b"})
 
-_EMAIL_TOKEN_RE = re.compile(r"[^\s@<>()]+@[^\s@<>()]+\.[^\s@<>()]+")
 _DOMAIN_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
@@ -153,10 +154,13 @@ def _secret_fingerprint(enc_key: str, plaintext: str) -> str:
 
 
 def validate_marketplace_url(raw_url: str) -> tuple[str | None, str | None]:
-    """Validate that a marketplace URL is pure HTTPS without userinfo, query, or fragment (§2.3).
+    """Validate that a marketplace URL is pure HTTPS without userinfo, query, or fragment
+    and matches a forge repository or direct archive URL supported by the plugin fetcher (§2.3).
 
     Returns ``(normalized_url, error_reason)``.
     """
+    from src.server.services.plugins.fetch import normalize_forge_url
+
     stripped = raw_url.strip()
     if not stripped:
         return None, None
@@ -172,7 +176,17 @@ def validate_marketplace_url(raw_url: str) -> tuple[str | None, str | None]:
         return None, "url_contains_userinfo"
     if parts.scheme.lower() != "https" or not parts.hostname:
         return None, "invalid_marketplace_url"
+    try:
+        port = parts.port
+    except ValueError:
+        return None, "invalid_marketplace_url"
+    if port is not None and not (1 <= port <= 65535):
+        return None, "invalid_marketplace_url"
     if parts.query or parts.fragment or "?" in stripped or "#" in stripped:
+        return None, "invalid_marketplace_url"
+    try:
+        normalize_forge_url(stripped)
+    except ValueError:
         return None, "invalid_marketplace_url"
     return stripped, None
 
@@ -363,6 +377,19 @@ async def read_existing_cloud_computer_counts(*, conn: Any = None) -> dict[str, 
         return await _run(owned)
 
 
+def _build_candidate_sandbox_config(
+    merged_env: Mapping[str, str],
+    *,
+    config_data: dict[str, Any] | None = None,
+) -> Any:
+    """Build a runtime-equivalent ``SandboxConfig`` against an explicit candidate ``merged_env``."""
+    from ptc_agent.config.file_utils import load_agent_config
+    from ptc_agent.config.utils import create_sandbox_config
+
+    cfg = load_agent_config() if config_data is None else config_data
+    return create_sandbox_config(cfg, autodetect=False, environ=merged_env)
+
+
 def compute_required_cloud_providers(
     merged_env: Mapping[str, str],
     *,
@@ -370,48 +397,45 @@ def compute_required_cloud_providers(
 ) -> tuple[str, ...]:
     """Return cloud providers (``daytona``, ``e2b``) that are creatable under ``merged_env`` + YAML.
 
-    Covers both the effective default ``provider`` and every cloud provider explicitly
-    listed in YAML ``sandbox.offered_providers`` (zero existing instances included, §2.3).
+    Uses the same ``create_sandbox_config`` + ``creatable_providers`` path as runtime so
+    both the effective default ``provider`` and every cloud provider listed in YAML
+    ``sandbox.offered_providers`` are evaluated identically (zero existing instances included, §2.3).
     """
-    from ptc_agent.config.core import KIND_NOT_OFFERED, kind_refusals
-    from ptc_agent.config.file_utils import load_agent_config
-    from ptc_agent.config.utils import resolve_sandbox_provider
-
-    cfg = load_agent_config() if config_data is None else config_data
-    provider = resolve_sandbox_provider(cfg, autodetect=False, environ=merged_env)
-    sandbox_section = cfg.get("sandbox") if isinstance(cfg, Mapping) else None
-    offered = (
-        tuple(sandbox_section.get("offered_providers") or ())
-        if isinstance(sandbox_section, Mapping)
-        else ()
-    )
-    refused = kind_refusals(merged_env)
-    creatable = tuple(
+    sandbox = _build_candidate_sandbox_config(merged_env, config_data=config_data)
+    return tuple(
         kind
-        for kind in dict.fromkeys((provider, *offered))
-        if refused.get(kind) != KIND_NOT_OFFERED
+        for kind in sandbox.creatable_providers(environ=merged_env)
+        if kind in _CLOUD_SANDBOX_PROVIDERS
     )
-    return tuple(kind for kind in creatable if kind in _CLOUD_SANDBOX_PROVIDERS)
 
 
-def _cloud_provider_has_key(
-    kind: str,
+def _missing_cloud_provider_key_errors(
     merged_env: Mapping[str, str],
-    config_data: dict[str, Any],
-) -> bool:
-    """Return True iff ``kind`` has a non-empty API key in ``merged_env`` or YAML."""
-    env_key = _CLOUD_SANDBOX_KEY_BY_PROVIDER[kind]
-    if str(merged_env.get(env_key) or "").strip():
-        return True
-    sandbox_section = config_data.get("sandbox") if isinstance(config_data, Mapping) else None
-    if isinstance(sandbox_section, Mapping):
-        kind_cfg = sandbox_section.get(kind)
-        if isinstance(kind_cfg, Mapping) and str(kind_cfg.get("api_key") or "").strip():
-            return True
-    elif kind == "daytona" and isinstance(config_data.get("daytona"), Mapping):
-        if str(config_data["daytona"].get("api_key") or "").strip():
-            return True
-    return False
+    *,
+    config_data: dict[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    """Run the runtime ``CredentialedSandboxConfig.require_api_key()`` check on all creatable cloud providers."""
+    from ptc_agent.config.core import CredentialedSandboxConfig
+
+    sandbox = _build_candidate_sandbox_config(merged_env, config_data=config_data)
+    errors: list[dict[str, str]] = []
+    for kind in sandbox.creatable_providers(environ=merged_env):
+        if kind not in _CLOUD_SANDBOX_PROVIDERS:
+            continue
+        settings = sandbox.settings_for(kind)
+        if not isinstance(settings, CredentialedSandboxConfig):
+            continue
+        try:
+            settings.require_api_key()
+        except ValueError:
+            errors.append(
+                {
+                    "setting_name": _CLOUD_SANDBOX_KEY_BY_PROVIDER[kind],
+                    "reason": "active_sandbox_provider_key_required",
+                    "provider": kind,
+                }
+            )
+    return errors
 
 
 def _build_merged_env_for_validation(
@@ -503,17 +527,7 @@ def _normalize_single_value(
         return validate_marketplace_url(stripped)
 
     if name == SEC_USER_AGENT_KEY:
-        if "\x00" in stripped or not stripped.isprintable():
-            return None, "non_printable"
-        email_match = _EMAIL_TOKEN_RE.search(stripped)
-        remainder = (
-            stripped[: email_match.start()] + " " + stripped[email_match.end() :]
-            if email_match
-            else ""
-        ).strip()
-        if email_match is None or not remainder:
-            return None, "invalid_sec_user_agent"
-        return stripped, None
+        return validate_sec_user_agent_value(stripped)
 
     if name == SANDBOX_PROVIDER_KEY:
         lowered = stripped.lower()
@@ -720,13 +734,12 @@ def _resolve_firecrawl_pool_in_tx(
     pool_ops: list[dict[str, Any]],
     existing_values: Mapping[str, str],
 ) -> list[str]:
-    """Resolve ``keep_slot`` references against current saved contiguous slots and compact."""
-    existing_slots: list[str] = []
-    for idx in range(1, MAX_FIRECRAWL_WEB_POOL_SIZE + 1):
-        val = (existing_values.get(firecrawl_slot_key(idx)) or "").strip()
-        if not val:
-            break
-        existing_slots.append(val)
+    """Resolve ``keep_slot`` references using the same deduplicated slot map as GET and probes."""
+    existing_pool = resolve_firecrawl_key_pool(
+        environ_override={},
+        saved_rows_override=existing_values,
+    )
+    existing_slots = list(existing_pool.keys)
 
     resolved: list[str] = []
     seen: set[str] = set()
@@ -949,19 +962,9 @@ async def write_settings(
                     at_start = setup_env._snapshot()
                     merged_env = _build_merged_env_for_validation(merged_rows, at_start)
                     agent_cfg = load_agent_config()
-                    required_cloud = compute_required_cloud_providers(
+                    missing_cloud_errors = _missing_cloud_provider_key_errors(
                         merged_env, config_data=agent_cfg
                     )
-                    missing_cloud_errors: list[dict[str, str]] = []
-                    for kind in required_cloud:
-                        if not _cloud_provider_has_key(kind, merged_env, agent_cfg):
-                            missing_cloud_errors.append(
-                                {
-                                    "setting_name": _CLOUD_SANDBOX_KEY_BY_PROVIDER[kind],
-                                    "reason": "active_sandbox_provider_key_required",
-                                    "provider": kind,
-                                }
-                            )
                     if missing_cloud_errors:
                         raise DeploymentSettingValidationError(missing_cloud_errors)
 

@@ -41,12 +41,13 @@ from src.dalton.deployment_credentials.catalog import (
     parse_firecrawl_slot,
 )
 from src.dalton.deployment_credentials.redirect_uri import google_redirect_uri_eligible
+from src.dalton.sec_identity import validate_sec_user_agent_header
 from src.dalton.services.channel_vault_credentials import (
     DEDICATED_FEISHU_VAULT_KEYS,
     ChannelVaultCredentialError,
     load_dedicated_feishu_vault_credentials,
 )
-from src.dalton.settings import get_dalton_public_app_url
+from src.dalton.settings import get_dalton_public_app_url, is_dalton_enabled
 from src.server.services.setup_settings import environment as setup_env
 
 logger = logging.getLogger(__name__)
@@ -257,7 +258,12 @@ def _validate_group_member_value(key: str, raw: str | None) -> tuple[str | None,
         ):
             return None, True
         return normalized, False
-    if key in (SEC_USER_AGENT_KEY, APNS_BUNDLE_IDS_KEY, APNS_PRIVATE_KEY_PATH_KEY):
+    if key == SEC_USER_AGENT_KEY:
+        cleaned, header_err = validate_sec_user_agent_header(raw)
+        if header_err is not None:
+            return None, True
+        return cleaned, False
+    if key in (APNS_BUNDLE_IDS_KEY, APNS_PRIVATE_KEY_PATH_KEY):
         val = raw.strip()
         if not val:
             return None, False
@@ -391,7 +397,7 @@ def resolve_firecrawl_key_pool(
     if environ_override is not None:
         env_map: Mapping[str, str] = environ_override
         booted = True
-    elif setup_env._at_start is not None:
+    elif is_dalton_enabled() and setup_env._at_start is not None:
         env_map = setup_env._at_start
         booted = True
     else:
@@ -850,10 +856,11 @@ def get_feishu_event_credentials() -> CredentialGroupResult:
 def get_marketplace_credentials() -> MarketplaceCredentialSnapshot:
     """Return one revision-bound ``(revision, url, token)`` snapshot for the plugin marketplace.
 
-    Reads from the active deployment credential snapshot once ``setup_settings`` has
-    initialized its startup snapshot; otherwise falls back to ``os.environ``.
+    Reads from the active deployment credential snapshot when Dalton is enabled and
+    ``setup_settings`` has initialized its startup snapshot; otherwise reads the runtime
+    process environment (preserving non-Dalton upstream wizard exports).
     """
-    if setup_env._at_start is not None:
+    if is_dalton_enabled() and setup_env._at_start is not None:
         res = get_credential_group("plugin_marketplace")
         return MarketplaceCredentialSnapshot(
             revision=res.revision,
@@ -879,8 +886,8 @@ def marketplace_url_host(url: str) -> str:
 
 
 def resolve_fmp_api_key() -> str:
-    """Return the active ``FMP_API_KEY`` from the current revision snapshot, or ``os.environ`` pre-boot."""
-    if setup_env._at_start is not None:
+    """Return the active ``FMP_API_KEY`` from the Dalton snapshot when enabled, or ``os.environ`` otherwise."""
+    if is_dalton_enabled() and setup_env._at_start is not None:
         res = get_credential_group("fmp")
         return res.values.get(FMP_API_KEY, "")
     return os.getenv(FMP_API_KEY, "").strip()

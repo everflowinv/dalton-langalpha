@@ -2972,11 +2972,19 @@ def test_workspace_computer_and_deployment_settings_are_registered():
     for kind in notif_kinds:
         discovered.add(f"desktop.notifications.{kind}")
 
+    from src.dalton.deployment_credentials.catalog import (
+        BATCH1_FIELD_SPECS,
+        BATCH2_FIELD_SPECS,
+    )
+
+    catalog.key_specs.cache_clear()
     for name in (
         catalog.PROVIDER_SETTING,
         catalog.INSTALL_GROUPS_SETTING,
         catalog.COMPLETED_SETTING,
         *(spec.name for spec in catalog.key_specs()),
+        *(spec.name for spec in BATCH1_FIELD_SPECS),
+        *(spec.name for spec in BATCH2_FIELD_SPECS),
     ):
         discovered.add(f"deployment_settings.{name}")
 

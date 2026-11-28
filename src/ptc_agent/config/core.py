@@ -131,8 +131,14 @@ class CredentialedSandboxConfig(ResourceTieredConfig):
     # sharing one provider account never reconcile one Secret.
     secret_namespace: str = ""
 
+    # DALTON-HOOK(deployment-credentials): accept explicit environ so candidate validation matches runtime construction
     @classmethod
-    def from_section(cls, data: Mapping[str, Any] | None = None) -> Self:
+    def from_section(
+        cls,
+        data: Mapping[str, Any] | None = None,
+        *,
+        environ: Mapping[str, str] | None = None,
+    ) -> Self:
         """Build from a YAML section with the environment laid over it.
 
         An ``ENV_FIELDS`` value in the YAML is never read, and an unknown key
@@ -144,7 +150,8 @@ class CredentialedSandboxConfig(ResourceTieredConfig):
             for key, value in (data or {}).items()
             if key in cls.model_fields and key not in cls.ENV_FIELDS
         }
-        env = {field: os.getenv(var, "") for field, var in cls.ENV_FIELDS.items()}
+        env_map = os.environ if environ is None else environ
+        env = {field: env_map.get(var, "") for field, var in cls.ENV_FIELDS.items()}
         return cls(**tunables, **env)
 
     def require_api_key(self) -> None:
@@ -189,8 +196,14 @@ class DaytonaConfig(CredentialedSandboxConfig):
     snapshot_name: str | None = None
     snapshot_auto_create: bool = True
 
+    # DALTON-HOOK(deployment-credentials): forward explicit environ to CredentialedSandboxConfig.from_section
     @classmethod
-    def from_section(cls, data: Mapping[str, Any] | None = None) -> Self:
+    def from_section(
+        cls,
+        data: Mapping[str, Any] | None = None,
+        *,
+        environ: Mapping[str, str] | None = None,
+    ) -> Self:
         """A section that is present must state the intervals and image it runs."""
         if data is not None:
             from ptc_agent.config.utils import (
@@ -199,7 +212,7 @@ class DaytonaConfig(CredentialedSandboxConfig):
             )
 
             validate_section_fields(data, DAYTONA_REQUIRED_FIELDS, "daytona")
-        return super().from_section(data)
+        return super().from_section(data, environ=environ)
 
 
 class E2BConfig(CredentialedSandboxConfig):
@@ -715,7 +728,10 @@ class SandboxConfig(BaseModel):
     local: LocalConfig = Field(default_factory=LocalConfig)
     platform_secrets: tuple[PlatformSecretDefinition, ...] = ()
 
-    def creatable_providers(self) -> tuple[str, ...]:
+    # DALTON-HOOK(deployment-credentials): accept explicit environ for candidate validation
+    def creatable_providers(
+        self, *, environ: Mapping[str, str] | None = None
+    ) -> tuple[str, ...]:
         """The kinds a new computer may be created on, the default first.
 
         Deduplicated because ``SANDBOX_PROVIDER`` can move the deployment onto
@@ -724,7 +740,7 @@ class SandboxConfig(BaseModel):
         own user, and a build that turned Docker off knows its containers could
         not reach this server.
         """
-        refused = kind_refusals()
+        refused = kind_refusals(environ)
         return tuple(
             kind
             for kind in dict.fromkeys((self.provider, *self.offered_providers))
@@ -881,7 +897,10 @@ class KindsInReach:
         )
 
 
-def validate_sandbox_api_keys(sandbox: SandboxConfig) -> None:
+# DALTON-HOOK(deployment-credentials): accept explicit environ for candidate validation
+def validate_sandbox_api_keys(
+    sandbox: SandboxConfig, *, environ: Mapping[str, str] | None = None
+) -> None:
     """Require the credentials of every kind a new computer may be created on.
 
     An offered kind without them would accept computers that can never start.
@@ -889,7 +908,7 @@ def validate_sandbox_api_keys(sandbox: SandboxConfig) -> None:
     Raises:
         ValueError: If a creatable kind's API key is missing
     """
-    for kind in sandbox.creatable_providers():
+    for kind in sandbox.creatable_providers(environ=environ):
         try:
             settings = sandbox.settings_for(kind)
         except ValueError:

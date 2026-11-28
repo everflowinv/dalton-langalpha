@@ -387,6 +387,28 @@ class FMPClient:
         cached_time = self._cache_timestamps[cache_key]
         return (datetime.now() - cached_time).total_seconds() < self.cache_ttl
 
+    async def _forward_retired_request(
+        self,
+        endpoint: str,
+        params: Optional[Dict[str, Any]],
+        version: Optional[str],
+        use_cache: bool,
+    ) -> Union[Dict, List]:
+        # DALTON-HOOK(deployment-credentials): forward post-retirement requests to active client (or fail if key cleared)
+        from . import get_fmp_client
+
+        try:
+            active = await get_fmp_client()
+        except ValueError as exc:
+            raise FMPRequestError(
+                "FMP API key is not configured", status_code=503
+            ) from exc
+        if active is not self:
+            return await active._make_request(
+                endpoint, params=params, version=version, use_cache=use_cache
+            )
+        raise FMPRequestError("FMP client has been retired", status_code=503)
+
     async def _make_request(
         self,
         endpoint: str,
@@ -396,20 +418,11 @@ class FMPClient:
     ) -> Union[Dict, List]:
         # DALTON-HOOK(deployment-credentials): forward post-retirement requests to active client (or fail if key cleared)
         if self._retired:
-            from . import get_fmp_client
+            return await self._forward_retired_request(
+                endpoint, params=params, version=version, use_cache=use_cache
+            )
 
-            try:
-                active = await get_fmp_client()
-            except ValueError as exc:
-                raise FMPRequestError(
-                    "FMP API key is not configured", status_code=503
-                ) from exc
-            if active is not self:
-                return await active._make_request(
-                    endpoint, params=params, version=version, use_cache=use_cache
-                )
-            raise FMPRequestError("FMP client has been retired", status_code=503)
-
+        raw_params = params
         params = _vendor_symbol_params(params or {})
 
         # DALTON-HOOK(deployment-credentials): scope in-memory cache key by key fingerprint and version
@@ -425,6 +438,11 @@ class FMPClient:
         # request, so it was served above before this check.
         # DALTON-HOOK(deployment-credentials): check quota marker for this client's key fingerprint
         reset_at = await quota_marker_reset(self._key_fp)
+        # DALTON-HOOK(deployment-credentials): re-check retirement after awaiting Redis quota lookup before starting HTTP
+        if self._retired:
+            return await self._forward_retired_request(
+                endpoint, params=raw_params, version=version, use_cache=use_cache
+            )
         if reset_at is not None:
             raise FmpQuotaExhausted(reset_at)
 

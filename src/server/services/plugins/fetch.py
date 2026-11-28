@@ -13,6 +13,7 @@ for a source the catalog lists (see ``_first_hop``).
 """
 
 import asyncio
+import logging  # DALTON-HOOK(deployment-credentials): safe hostname/type/status logging on fetch boundary
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -31,6 +32,8 @@ from src.server.services.mcp_oauth.http import (
 from src.server.services.plugins.errors import PluginFatal
 from src.server.services.plugins.paths import split_member
 from src.server.utils.egress_guard import EgressBlockedError, pin_public_url
+
+logger = logging.getLogger(__name__)  # DALTON-HOOK(deployment-credentials): safe fetch-boundary logger
 
 # Wire cap on a plugin package (upload and remote fetch alike); the archive
 # layer separately caps the uncompressed tree. Sized for marketplace repos,
@@ -435,10 +438,22 @@ async def fetch_plugin_source(
     PluginFatal with a user-facing message on every failure class — bad URL,
     SSRF refusal, redirect chain, oversize, timeout, HTTP error.
     """
+    # DALTON-HOOK(deployment-credentials): map fetch exceptions to fixed safe error codes without raw exception text
+    from src.dalton.deployment_credentials.snapshot import marketplace_url_host
+
+    host_label = marketplace_url_host(url)
     try:
         normalized, subdir = normalize_forge_url(url)
     except ValueError as e:
-        raise PluginFatal(str(e)) from e
+        logger.warning(
+            "[plugins.fetch] invalid source URL host=%s exc_type=%s",
+            host_label,
+            type(e).__name__,
+        )
+        raise PluginFatal(
+            "invalid plugin source URL",
+            code="invalid_source_url",
+        ) from None
 
     # DALTON-HOOK(deployment-credentials): propagate same-revision marketplace snapshot into _first_hop
     current, hop_headers = _first_hop(url, normalized, listed, marketplace=marketplace)
@@ -459,8 +474,15 @@ async def fetch_plugin_source(
                     if response.status_code in (301, 302, 303, 307, 308):
                         location = response.headers.get("location")
                         if not location:
+                            logger.warning(
+                                "[plugins.fetch] redirect missing location host=%s status_code=%s",
+                                host_label,
+                                response.status_code,
+                            )
                             raise PluginFatal(
-                                "source answered a redirect without a location"
+                                "source answered a redirect without a location",
+                                code="redirect_missing_location",
+                                status_code=response.status_code,
                             )
                         try:
                             current = urljoin(current, location)
@@ -471,24 +493,69 @@ async def fetch_plugin_source(
                             # generic handler would answer 409, telling the user
                             # their package conflicts when the source is simply
                             # broken.
+                            logger.warning(
+                                "[plugins.fetch] invalid redirect location host=%s exc_type=%s status_code=%s",
+                                host_label,
+                                type(e).__name__,
+                                response.status_code,
+                            )
                             raise PluginFatal(
-                                f"source returned an invalid redirect "
-                                f"location: {e}"
-                            ) from e
+                                "source returned an invalid redirect location",
+                                code="invalid_redirect_location",
+                                status_code=response.status_code,
+                            ) from None
                         continue
                     if response.status_code != 200:
+                        logger.warning(
+                            "[plugins.fetch] upstream HTTP error host=%s status_code=%s",
+                            host_label,
+                            response.status_code,
+                        )
                         raise PluginFatal(
-                            f"source answered HTTP {response.status_code}"
+                            f"source answered HTTP {response.status_code}",
+                            code="upstream_http_error",
+                            status_code=response.status_code,
                         )
                     return response.content, subdir
-            raise PluginFatal("source redirected more than "
-                              f"{_MAX_REDIRECTS} times")
-    except TimeoutError:
+            logger.warning("[plugins.fetch] too many redirects host=%s", host_label)
+            raise PluginFatal(
+                f"source redirected more than {_MAX_REDIRECTS} times",
+                code="too_many_redirects",
+            )
+    except TimeoutError as e:
+        logger.warning(
+            "[plugins.fetch] fetch timeout host=%s exc_type=%s",
+            host_label,
+            type(e).__name__,
+        )
         raise PluginFatal(
             f"fetching the plugin source took longer than "
-            f"{int(FETCH_DEADLINE_SECONDS)}s"
+            f"{int(FETCH_DEADLINE_SECONDS)}s",
+            code="fetch_timeout",
         ) from None
     except (EgressBlockedError, OAuthHopBlocked) as e:
-        raise PluginFatal(f"plugin source refused: {e}") from e
+        logger.warning(
+            "[plugins.fetch] egress blocked host=%s exc_type=%s",
+            host_label,
+            type(e).__name__,
+        )
+        raise PluginFatal(
+            "plugin source refused",
+            code="egress_blocked",
+        ) from None
     except (httpx2.HTTPError, OSError) as e:
-        raise PluginFatal(f"could not reach the plugin source: {e}") from e
+        resp = getattr(e, "response", None)
+        status_code = getattr(resp, "status_code", None)
+        if not isinstance(status_code, int):
+            status_code = None
+        logger.warning(
+            "[plugins.fetch] transport error host=%s exc_type=%s status_code=%s",
+            host_label,
+            type(e).__name__,
+            status_code,
+        )
+        raise PluginFatal(
+            "could not reach the plugin source",
+            code="network_error",
+            status_code=status_code,
+        ) from None

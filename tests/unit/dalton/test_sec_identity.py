@@ -202,3 +202,54 @@ def test_dalton_sec_mcp_json_passes_both_sec_user_agent_and_edgar_identity() -> 
     env_block = mcp_json["mcpServers"]["dalton_sec"]["env"]
     assert env_block["SEC_USER_AGENT"] == "${SEC_USER_AGENT}"
     assert env_block["EDGAR_IDENTITY"] == "${EDGAR_IDENTITY}"
+
+
+def test_sec_identity_shared_header_validation_rejects_control_and_non_ascii_in_backend_and_subprocess(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Shared header validator rejects control characters and non-ASCII with explicit codes
+    assert sec_identity.validate_sec_user_agent_header("Acme\r\nEvil a@b.com") == (
+        None,
+        "non_printable",
+    )
+    assert sec_identity.validate_sec_user_agent_header("测试机构 contact@example.com") == (
+        None,
+        "non_ascii_header",
+    )
+    assert sec_identity.validate_sec_user_agent_value("测试机构 contact@example.com") == (
+        None,
+        "non_ascii_header",
+    )
+    assert sec_identity.validate_sec_user_agent_value("Acme\x00Org contact@example.com") == (
+        None,
+        "non_printable",
+    )
+    assert sec_identity.validate_sec_user_agent_value("AcmeResearch contact@example.com") == (
+        "AcmeResearch contact@example.com",
+        None,
+    )
+
+    # Backend Dalton path routes through get_credential_group("sec_identity") and matches its validation
+    monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
+    monkeypatch.setattr(setup_env, "_at_start", {"EDGAR_IDENTITY": "Bad\r\nHeader a@b.com"})
+    group = dc_snapshot.get_credential_group("sec_identity")
+    assert group.source == "env"
+    assert group.ready is False
+    assert sec_identity.resolve_sec_user_agent() == (sec_identity.DEFAULT_SEC_USER_AGENT, False)
+
+    monkeypatch.setattr(setup_env, "_at_start", {"SEC_USER_AGENT": "中文机构 a@b.com"})
+    group_non_ascii = dc_snapshot.get_credential_group("sec_identity")
+    assert group_non_ascii.source == "env"
+    assert group_non_ascii.ready is False
+    assert sec_identity.resolve_sec_user_agent() == (sec_identity.DEFAULT_SEC_USER_AGENT, False)
+
+    # Standalone subprocess / pre-boot env fallback uses the exact same header validator
+    monkeypatch.setattr(setup_env, "_at_start", None)
+    monkeypatch.setenv("SEC_USER_AGENT", "Subprocess\nInjected a@b.com")
+    assert sec_identity.resolve_sec_user_agent() == (sec_identity.DEFAULT_SEC_USER_AGENT, False)
+
+    monkeypatch.setenv("SEC_USER_AGENT", "中文机构 sub@example.com")
+    assert sec_identity.resolve_sec_user_agent() == (sec_identity.DEFAULT_SEC_USER_AGENT, False)
+
+    monkeypatch.setenv("SEC_USER_AGENT", "SubprocessOrg sub@example.com")
+    assert sec_identity.resolve_sec_user_agent() == ("SubprocessOrg sub@example.com", True)

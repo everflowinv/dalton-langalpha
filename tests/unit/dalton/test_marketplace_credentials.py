@@ -191,6 +191,108 @@ async def test_marketplace_single_revision_snapshot_and_cache_key_isolation(
 
 
 @pytest.mark.asyncio
+async def test_marketplace_and_fetch_map_exceptions_to_fixed_safe_messages_without_leaking_raw_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import httpx2
+
+    from src.server.services.plugins.errors import PluginFatal
+    from src.server.utils.egress_guard import EgressBlockedError
+
+    secret_redirect_token = "sig_secret_redirect_token_987654"
+    secret_header_value = "Bearer ghp_leaked_header_secret_4321"
+    catalog_url = "https://github.com/acme/private-plugins"
+
+    fake_redis = _InMemoryCacheClient()
+    monkeypatch.setattr(
+        plugin_marketplace,
+        "get_cache_client",
+        create_autospec(plugin_marketplace.get_cache_client, return_value=fake_redis),
+    )
+
+    orig_pin_public_url = plugin_fetch.pin_public_url
+    orig_pinned_stream_client = plugin_fetch.pinned_stream_client
+
+    # 1. fetch_plugin_source maps EgressBlockedError with sensitive text to fixed safe code/message
+    async def _blocked_pin(url: str) -> Any:
+        _ = url
+        raise EgressBlockedError(
+            f"blocked https://internal.local/tar?token={secret_redirect_token} hdr={secret_header_value}"
+        )
+
+    monkeypatch.setattr(
+        plugin_fetch,
+        "pin_public_url",
+        create_autospec(orig_pin_public_url, side_effect=_blocked_pin),
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(PluginFatal) as exc_info:
+            await plugin_fetch.fetch_plugin_source(catalog_url, listed=True)
+    assert exc_info.value.code == "egress_blocked"
+    assert secret_redirect_token not in str(exc_info.value)
+    assert secret_header_value not in str(exc_info.value)
+    assert secret_redirect_token not in caplog.text
+    assert secret_header_value not in caplog.text
+    assert "github.com" in caplog.text
+    assert "EgressBlockedError" in caplog.text
+
+    # 2. load_marketplace caches and raises fixed safe message even on raw transport exception
+    async def _ok_pin(url: str) -> Any:
+        return url
+
+    @asynccontextmanager
+    async def _failing_stream_client(target: Any, *, max_bytes: int):
+        _ = (target, max_bytes)
+        fake_http = create_autospec(httpx.AsyncClient, instance=True)
+        fake_http.get.side_effect = httpx2.ConnectError(
+            f"connect failed https://secret-host.internal/x?token={secret_redirect_token} {secret_header_value}"
+        )
+        yield fake_http
+
+    monkeypatch.setattr(
+        plugin_fetch,
+        "pin_public_url",
+        create_autospec(orig_pin_public_url, side_effect=_ok_pin),
+    )
+    monkeypatch.setattr(
+        plugin_fetch,
+        "pinned_stream_client",
+        create_autospec(orig_pinned_stream_client, side_effect=_failing_stream_client),
+    )
+
+    snap = dc_snapshot.MarketplaceCredentialSnapshot(
+        revision=42, url=catalog_url, token="ghp_private_catalog_token_0042"
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(PluginFatal) as mp_exc:
+            await plugin_marketplace.load_marketplace(marketplace=snap)
+
+    assert mp_exc.value.code == "network_error"
+    assert str(mp_exc.value) == "the plugin catalog could not be reached"
+    assert secret_redirect_token not in str(mp_exc.value)
+    assert secret_header_value not in str(mp_exc.value)
+    assert secret_redirect_token not in caplog.text
+    assert secret_header_value not in caplog.text
+    assert "github.com" in caplog.text
+    assert "PluginFatal" in caplog.text
+
+    cached_entry = fake_redis.data[f"{plugin_marketplace._CACHE_PREFIX}r42:{catalog_url}"]
+    assert cached_entry == {
+        "error": "the plugin catalog could not be reached",
+        "error_code": "network_error",
+    }
+    # Replaying cached failure returns the same fixed safe message
+    with pytest.raises(PluginFatal) as replay_exc:
+        await plugin_marketplace.load_marketplace(marketplace=snap)
+    assert str(replay_exc.value) == "the plugin catalog could not be reached"
+    assert replay_exc.value.code == "network_error"
+
+
+@pytest.mark.asyncio
 async def test_apns_client_retire_drains_inflight_forwards_on_rotation_and_terminates_on_clear(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

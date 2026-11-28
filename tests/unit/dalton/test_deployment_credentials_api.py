@@ -48,9 +48,14 @@ from src.server.services.setup_settings import follow as setup_follow
 from src.server.services.setup_settings.catalog import key_specs
 from src.server.utils.secret_redactor import SecretRedactor
 
+from ptc_agent.config import file_utils as ptc_file_utils
+
 _ORIG_CREATE_PROBE_HTTP_CLIENT = dc_probes.create_probe_http_client
+_ORIG_PIN_PUBLIC_URL = dc_probes.pin_public_url
+_ORIG_PINNED_STREAM_CLIENT = dc_probes.pinned_stream_client
 _ORIG_SETUP_REFRESH = setup_apply.refresh
 _ORIG_PUBLISH_CHANGED = setup_follow.publish_changed
+_ORIG_LOAD_AGENT_CONFIG = ptc_file_utils.load_agent_config
 
 ENDPOINT = "/api/v1/dalton/deployment-settings"
 
@@ -1592,9 +1597,12 @@ class TestBatch2DeploymentCredentials:
         revision: int = 1,
         cloud_computers: dict[str, int] | None = None,
         yaml_sandbox: dict[str, Any] | None = None,
+        env_at_start: dict[str, str] | None = None,
     ) -> tuple[TestClient, _FakeEncryptedStore]:
         monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", max_batch)
         monkeypatch.setenv("DALTON_PROFILE", profile)
+        if env_at_start is not None:
+            monkeypatch.setattr(setup_env, "_at_start", dict(env_at_start))
         key_specs.cache_clear()
         _patch_local_admin(monkeypatch, is_admin=True)
         fake_store = _FakeEncryptedStore(
@@ -1614,8 +1622,12 @@ class TestBatch2DeploymentCredentials:
             create_autospec(_ORIG_PUBLISH_CHANGED, return_value=None),
         )
         monkeypatch.setattr(
-            "ptc_agent.config.file_utils.load_agent_config",
-            lambda: {"sandbox": dict(yaml_sandbox or {})},
+            ptc_file_utils,
+            "load_agent_config",
+            create_autospec(
+                _ORIG_LOAD_AGENT_CONFIG,
+                return_value={"sandbox": dict(yaml_sandbox or {})},
+            ),
         )
         return _make_client(), fake_store
 
@@ -2279,8 +2291,16 @@ class TestBatch2DeploymentCredentials:
             fake_http.get.return_value = httpx.Response(200, content=b'{"plugins": []}')
             yield fake_http
 
-        monkeypatch.setattr(dc_probes, "pin_public_url", _fake_pin)
-        monkeypatch.setattr(dc_probes, "pinned_stream_client", _fake_pinned_client)
+        monkeypatch.setattr(
+            dc_probes,
+            "pin_public_url",
+            create_autospec(_ORIG_PIN_PUBLIC_URL, side_effect=_fake_pin),
+        )
+        monkeypatch.setattr(
+            dc_probes,
+            "pinned_stream_client",
+            create_autospec(_ORIG_PINNED_STREAM_CLIENT, side_effect=_fake_pinned_client),
+        )
 
         caplog.clear()
         with caplog.at_level(logging.DEBUG):
@@ -2298,3 +2318,282 @@ class TestBatch2DeploymentCredentials:
         assert r_mp.json()["ok"] is True
         assert secret_mp_token not in r_mp.text
         assert secret_mp_token not in caplog.text
+
+    def test_get_redacts_invalid_marketplace_url_from_env_and_db_preserving_source_and_lock(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. Invalid URL with userinfo in startup env: preserve source='env', readonly=True, return error code only
+        secret_env_url = "https://admin:supersecret@github.com/acme/plugins"
+        client_env, _ = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            env_at_start={"PLUGIN_MARKETPLACE_URL": secret_env_url},
+        )
+        res_env = client_env.get(ENDPOINT)
+        assert res_env.status_code == 200
+        assert "supersecret" not in res_env.text
+        mp_env = next(
+            f for f in res_env.json()["fields"] if f["name"] == "PLUGIN_MARKETPLACE_URL"
+        )
+        assert mp_env["source"] == "env"
+        assert mp_env["readonly"] is True
+        assert mp_env["locked_by_env_key"] == "PLUGIN_MARKETPLACE_URL"
+        assert mp_env["value"] is None
+        assert mp_env["value_error"] == "url_contains_userinfo"
+
+        # 2. Invalid legacy DB URL with query token: preserve source='saved', readonly=False, return error code only
+        secret_db_url = "https://github.com/acme/plugins?sig=legacy_secret_sig_001"
+        client_db, _ = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            rows={"PLUGIN_MARKETPLACE_URL": secret_db_url},
+            env_at_start={},
+        )
+        res_db = client_db.get(ENDPOINT)
+        assert res_db.status_code == 200
+        assert "legacy_secret_sig_001" not in res_db.text
+        mp_db = next(
+            f for f in res_db.json()["fields"] if f["name"] == "PLUGIN_MARKETPLACE_URL"
+        )
+        assert mp_db["source"] == "saved"
+        assert mp_db["readonly"] is False
+        assert mp_db["value"] is None
+        assert mp_db["value_error"] == "invalid_marketplace_url"
+
+    def test_cloud_sandbox_clear_refuses_when_yaml_only_has_ignored_e2b_api_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # YAML e2b.api_key is ignored at runtime by E2BConfig.from_section; clearing the sole
+        # saved E2B_API_KEY must still be rejected with 422 active_sandbox_provider_key_required.
+        client, _ = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            rows={"SANDBOX_PROVIDER": "docker", "E2B_API_KEY": "e2b-only-saved-key-0001"},
+            revision=2,
+            cloud_computers={},
+            yaml_sandbox={
+                "provider": "docker",
+                "offered_providers": ["e2b"],
+                "e2b": {"api_key": "e2b-yaml-ignored-key-9999"},
+            },
+        )
+        res_clear = client.put(
+            ENDPOINT,
+            json={"expected_revision": 2, "values": {"E2B_API_KEY": None}},
+        )
+        assert res_clear.status_code == 422
+        errors = res_clear.json().get("errors") or res_clear.json()["detail"]["errors"]
+        err_map = {e["setting_name"]: e["reason"] for e in errors}
+        assert err_map["E2B_API_KEY"] == "active_sandbox_provider_key_required"
+
+    def test_sec_user_agent_put_rejects_non_ascii_and_control_characters(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client, _ = self._setup_batch2_env(monkeypatch, max_batch=2, revision=1)
+
+        r_cn = client.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 1,
+                "values": {"SEC_USER_AGENT": "测试研究机构 research@example.com"},
+            },
+        )
+        assert r_cn.status_code == 422
+        errors_cn = r_cn.json().get("errors") or r_cn.json()["detail"]["errors"]
+        assert {e["setting_name"]: e["reason"] for e in errors_cn}["SEC_USER_AGENT"] == "non_ascii_header"
+
+        r_ctrl = client.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 1,
+                "values": {"SEC_USER_AGENT": "Acme\r\nInjected research@example.com"},
+            },
+        )
+        assert r_ctrl.status_code == 422
+        errors_ctrl = r_ctrl.json().get("errors") or r_ctrl.json()["detail"]["errors"]
+        assert {e["setting_name"]: e["reason"] for e in errors_ctrl}["SEC_USER_AGENT"] == "non_printable"
+
+    def test_firecrawl_cleared_pool_probe_returns_409_and_duplicate_slots_align_across_get_probe_and_keep_slot(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. Pool was concurrently cleared (revision bumped from 4 -> 5, rows empty):
+        #    probing with stale expected_revision=4 must return 409 revision_conflict (not 200).
+        client_cleared, _ = self._setup_batch2_env(
+            monkeypatch, max_batch=2, rows={}, revision=5
+        )
+        res_409 = client_cleared.post(
+            f"{ENDPOINT}/test",
+            json={"target": "firecrawl_keys", "slot": 1, "expected_revision": 4},
+        )
+        assert res_409.status_code == 409
+        body_409 = res_409.json()
+        detail_409 = body_409.get("detail", body_409)
+        assert detail_409["code"] == "revision_conflict"
+        assert detail_409["current_revision"] == 5
+
+        # 2. Legacy DB has duplicate values in slot 1 & slot 2, distinct value in slot 3:
+        #    GET slot 2, probe slot 2, and PUT keep_slot=2 must all map to the deduplicated slot 2 ("fc-unique-0002").
+        client_dup, fake_store = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            rows={
+                "FIRECRAWL_API_KEY": "fc-dup-0001",
+                "FIRECRAWL_API_KEY_2": "fc-dup-0001",
+                "FIRECRAWL_API_KEY_3": "fc-unique-0002",
+            },
+            revision=7,
+        )
+        res_get = client_dup.get(ENDPOINT)
+        assert res_get.status_code == 200
+        fc_field = next(
+            f for f in res_get.json()["fields"] if f["name"] == "FIRECRAWL_API_KEY"
+        )
+        assert fc_field["slot_count"] == 2
+        assert [s["slot"] for s in fc_field["slots"]] == [1, 2]
+
+        import httpx
+
+        probed_auth: list[str] = []
+
+        async def _capture_probe_request(method: str, url: str, **kwargs: Any) -> httpx.Response:
+            _ = (method, url)
+            probed_auth.append(str((kwargs.get("headers") or {}).get("Authorization", "")))
+            return httpx.Response(200, json={"success": True})
+
+        fake_http = create_autospec(httpx.AsyncClient, instance=True)
+        fake_http.request.side_effect = _capture_probe_request
+        fake_http.__aenter__.return_value = fake_http
+        fake_http.__aexit__.return_value = False
+        monkeypatch.setattr(
+            dc_probes,
+            "create_probe_http_client",
+            create_autospec(_ORIG_CREATE_PROBE_HTTP_CLIENT, return_value=fake_http),
+        )
+        res_probe = client_dup.post(
+            f"{ENDPOINT}/test",
+            json={"target": "firecrawl_keys", "slot": 2, "expected_revision": 7},
+        )
+        assert res_probe.status_code == 200
+        assert res_probe.json()["ok"] is True
+        assert probed_auth == ["Bearer fc-unique-0002"]
+
+        res_put = client_dup.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 7,
+                "values": {},
+                "key_pools": {"firecrawl_keys": [{"keep_slot": 2}]},
+            },
+        )
+        assert res_put.status_code == 200
+        assert fake_store.rows["FIRECRAWL_API_KEY"] == "fc-unique-0002"
+        assert "FIRECRAWL_API_KEY_2" not in fake_store.rows
+        assert "FIRECRAWL_API_KEY_3" not in fake_store.rows
+
+    def test_marketplace_url_port_and_format_validation_and_complete_draft_probe_rebind_confirm(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client, _ = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            rows={
+                "PLUGIN_MARKETPLACE_URL": "https://github.com/acme/plugins",
+                "PLUGIN_MARKETPLACE_TOKEN": "ghp_existing_private_token_0001",
+            },
+            revision=8,
+        )
+
+        # 1. Invalid port and unsupported non-forge/non-archive URL rejected on PUT and /test
+        for bad_url in (
+            "https://github.com:99999/acme/plugins",
+            "https://github.com:notaport/acme/plugins",
+            "https://example.com/not-a-repo",
+            "https://github.com/only-owner",
+        ):
+            r_put = client.put(
+                ENDPOINT,
+                json={
+                    "expected_revision": 8,
+                    "values": {
+                        "PLUGIN_MARKETPLACE_URL": bad_url,
+                        "PLUGIN_MARKETPLACE_TOKEN": "ghp_new_tok_0002",
+                    },
+                    "confirm_url_rebind": True,
+                },
+            )
+            assert r_put.status_code == 422, bad_url
+            errors = r_put.json().get("errors") or r_put.json()["detail"]["errors"]
+            assert {e["setting_name"]: e["reason"] for e in errors}[
+                "PLUGIN_MARKETPLACE_URL"
+            ] == "invalid_marketplace_url"
+
+            r_test = client.post(
+                f"{ENDPOINT}/test",
+                json={
+                    "target": "plugin_marketplace",
+                    "values": {
+                        "PLUGIN_MARKETPLACE_URL": bad_url,
+                        "PLUGIN_MARKETPLACE_TOKEN": "ghp_new_tok_0002",
+                    },
+                    "expected_revision": 8,
+                    "confirm_url_rebind": True,
+                },
+            )
+            assert r_test.status_code == 200
+            assert r_test.json()["verdict"] == "format_invalid"
+            assert r_test.json()["detail_code"] == "invalid_marketplace_url"
+
+        # 2. Complete rebind draft (new URL + new token OR clear token) WITHOUT confirm_url_rebind is refused
+        for token_val in ("ghp_new_tok_0002", None):
+            r_no_confirm = client.post(
+                f"{ENDPOINT}/test",
+                json={
+                    "target": "plugin_marketplace",
+                    "values": {
+                        "PLUGIN_MARKETPLACE_URL": "https://github.com/other/plugins",
+                        "PLUGIN_MARKETPLACE_TOKEN": token_val,
+                    },
+                    "expected_revision": 8,
+                },
+            )
+            assert r_no_confirm.status_code == 200
+            assert r_no_confirm.json()["verdict"] == "format_invalid"
+            assert r_no_confirm.json()["detail_code"] == "token_reentry_required_on_url_change"
+
+        # 3. Same complete rebind draft WITH confirm_url_rebind=True proceeds to probe
+        import httpx
+
+        async def _fake_pin(url: str) -> str:
+            return url
+
+        @asynccontextmanager
+        async def _fake_pinned_client(target: str, **kwargs: Any):
+            _ = (target, kwargs)
+            fake_http = create_autospec(httpx.AsyncClient, instance=True)
+            fake_http.get.return_value = httpx.Response(200, content=b'{"plugins": []}')
+            yield fake_http
+
+        monkeypatch.setattr(
+            dc_probes,
+            "pin_public_url",
+            create_autospec(_ORIG_PIN_PUBLIC_URL, side_effect=_fake_pin),
+        )
+        monkeypatch.setattr(
+            dc_probes,
+            "pinned_stream_client",
+            create_autospec(_ORIG_PINNED_STREAM_CLIENT, side_effect=_fake_pinned_client),
+        )
+        r_confirmed = client.post(
+            f"{ENDPOINT}/test",
+            json={
+                "target": "plugin_marketplace",
+                "values": {
+                    "PLUGIN_MARKETPLACE_URL": "https://github.com/other/plugins",
+                    "PLUGIN_MARKETPLACE_TOKEN": "ghp_new_tok_0002",
+                },
+                "expected_revision": 8,
+                "confirm_url_rebind": True,
+            },
+        )
+        assert r_confirmed.status_code == 200
+        assert r_confirmed.json()["ok"] is True

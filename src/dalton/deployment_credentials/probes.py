@@ -185,11 +185,11 @@ async def _resolve_existing_group_values(
         )
 
     current_revision, saved_rows = await read_settings_snapshot()
+    if expected_revision is not None and expected_revision != current_revision:
+        raise DeploymentSettingConflictError(
+            "revision_conflict", current_revision=current_revision
+        )
     if any(k in saved_rows for k in keys):
-        if expected_revision is not None and expected_revision != current_revision:
-            raise DeploymentSettingConflictError(
-                "revision_conflict", current_revision=current_revision
-            )
         if require_revision_on_saved and expected_revision is None:
             raise DeploymentSettingConflictError(
                 "revision_conflict", current_revision=current_revision
@@ -1030,13 +1030,17 @@ async def _run_firecrawl_probe(
         )
 
     current_revision, saved_rows = await read_settings_snapshot()
+    if expected_revision is not None and expected_revision != current_revision:
+        raise DeploymentSettingConflictError(
+            "revision_conflict", current_revision=current_revision
+        )
     saved_pool = resolve_firecrawl_key_pool(
         environ_override={},
         saved_rows_override=saved_rows,
         revision_override=current_revision,
     )
     if saved_pool.source == "saved":
-        if expected_revision is None or expected_revision != current_revision:
+        if expected_revision is None:
             raise DeploymentSettingConflictError(
                 "revision_conflict", current_revision=current_revision
             )
@@ -1087,39 +1091,38 @@ async def _run_marketplace_probe(
             or PLUGIN_MARKETPLACE_TOKEN_KEY in cleared_keys
         )
     )
-    if all_draft_supplied:
-        eff_url = cleaned_draft[PLUGIN_MARKETPLACE_URL_KEY]
-        eff_token = cleaned_draft.get(PLUGIN_MARKETPLACE_TOKEN_KEY, "")
-    else:
-        existing, _vault_err = await _resolve_existing_group_values(
-            "plugin_marketplace",
-            expected_revision=expected_revision,
-            require_revision_on_saved=True,
+    # Always inspect current effective/saved marketplace config so complete-draft URL
+    # rebinds still enforce the same ``confirm_url_rebind`` check as ``PUT`` when a
+    # private token is already stored.
+    existing, _vault_err = await _resolve_existing_group_values(
+        "plugin_marketplace",
+        expected_revision=expected_revision,
+        require_revision_on_saved=not all_draft_supplied,
+    )
+    old_url = existing.get(PLUGIN_MARKETPLACE_URL_KEY, "")
+    old_token = existing.get(PLUGIN_MARKETPLACE_TOKEN_KEY, "")
+    draft_url = cleaned_draft.get(PLUGIN_MARKETPLACE_URL_KEY)
+    url_changed = draft_url is not None and draft_url != old_url
+    if url_changed and old_token:
+        token_addressed = (
+            PLUGIN_MARKETPLACE_TOKEN_KEY in cleaned_draft
+            or PLUGIN_MARKETPLACE_TOKEN_KEY in cleared_keys
         )
-        old_url = existing.get(PLUGIN_MARKETPLACE_URL_KEY, "")
-        old_token = existing.get(PLUGIN_MARKETPLACE_TOKEN_KEY, "")
-        draft_url = cleaned_draft.get(PLUGIN_MARKETPLACE_URL_KEY)
-        url_changed = draft_url is not None and draft_url != old_url
-        if url_changed and old_token:
-            token_addressed = (
-                PLUGIN_MARKETPLACE_TOKEN_KEY in cleaned_draft
-                or PLUGIN_MARKETPLACE_TOKEN_KEY in cleared_keys
+        if not token_addressed or not confirm_url_rebind:
+            return ProbeResult(
+                ok=False,
+                network_reachable=False,
+                credentials_valid=None,
+                verdict="format_invalid",
+                detail_code="token_reentry_required_on_url_change",
             )
-            if not token_addressed or not confirm_url_rebind:
-                return ProbeResult(
-                    ok=False,
-                    network_reachable=False,
-                    credentials_valid=None,
-                    verdict="format_invalid",
-                    detail_code="token_reentry_required_on_url_change",
-                )
-        eff_url = draft_url if draft_url is not None else old_url
-        if PLUGIN_MARKETPLACE_TOKEN_KEY in cleared_keys:
-            eff_token = ""
-        elif PLUGIN_MARKETPLACE_TOKEN_KEY in cleaned_draft:
-            eff_token = cleaned_draft[PLUGIN_MARKETPLACE_TOKEN_KEY]
-        else:
-            eff_token = old_token
+    eff_url = draft_url if draft_url is not None else old_url
+    if PLUGIN_MARKETPLACE_TOKEN_KEY in cleared_keys:
+        eff_token = ""
+    elif PLUGIN_MARKETPLACE_TOKEN_KEY in cleaned_draft:
+        eff_token = cleaned_draft[PLUGIN_MARKETPLACE_TOKEN_KEY]
+    else:
+        eff_token = old_token
 
     if not eff_url:
         return ProbeResult(

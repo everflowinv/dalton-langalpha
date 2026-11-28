@@ -26,6 +26,7 @@ from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials.auth import AdminSessionUserId
 from src.dalton.deployment_credentials.catalog import (
     MAX_FIRECRAWL_WEB_POOL_SIZE,
+    PLUGIN_MARKETPLACE_URL_KEY,
     SEC_USER_AGENT_KEY,
     DaltonDeploymentFieldSpec,
     get_field_specs,
@@ -48,6 +49,7 @@ from src.dalton.deployment_credentials.store import (
     compute_required_cloud_providers,
     read_existing_cloud_computer_counts,
     read_settings_snapshot_detailed,
+    validate_marketplace_url,
     write_settings,
 )
 from src.dalton.integrations.constants import (
@@ -319,10 +321,21 @@ def _resolve_field_view(
     elif source == "vault_readonly":
         effective_val = (feishu_vault_pair or {}).get(spec.name)
 
+    value_error: str | None = None
+    if spec.name == PLUGIN_MARKETPLACE_URL_KEY and effective_val:
+        validated_url, url_err = validate_marketplace_url(effective_val)
+        if url_err is not None or validated_url is None:
+            effective_val = None
+            value_error = url_err or "invalid_marketplace_url"
+        else:
+            effective_val = validated_url
+
     if spec.input_kind in ("boolean", "boolean_one") and source == "saved":
         configured = spec.name in saved_rows
     elif source == "vault_error":
         configured = False
+    elif value_error is not None:
+        configured = True
     else:
         configured = bool(effective_val)
 
@@ -348,9 +361,13 @@ def _resolve_field_view(
     }
     if locked_key is not None:
         entry["locked_by_env_key"] = locked_key
+    if value_error is not None:
+        entry["value_error"] = value_error
     if not spec.secret:
-        # Vault error hides empty/unknown App ID; vault_readonly echoes DALTON_FEISHU_APP_ID.
-        entry["value"] = None if source == "vault_error" else effective_val
+        # Vault error hides empty/unknown App ID; invalid marketplace URL hides raw value.
+        entry["value"] = (
+            None if (source == "vault_error" or value_error is not None) else effective_val
+        )
     return entry
 
 

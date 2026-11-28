@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 
 DEFAULT_SEC_USER_AGENT = "DaltonResearch sec-contact@example.com"
 SEC_IDENTITY_ENV_KEYS: tuple[str, ...] = (
@@ -18,49 +19,94 @@ SEC_IDENTITY_ENV_KEYS: tuple[str, ...] = (
     "DALTON_DATA_TASK_SEC_USER_AGENT",
 )
 
+_MAX_SEC_USER_AGENT_LENGTH = 4096
+_EMAIL_TOKEN_RE = re.compile(r"[^\s@<>()]+@[^\s@<>()]+\.[^\s@<>()]+")
+
 _warned_placeholder = False
 
 
+def validate_sec_user_agent_header(raw: str | None) -> tuple[str | None, str | None]:
+    """Validate HTTP ``User-Agent`` header safety shared by save and runtime.
+
+    Returns ``(cleaned_or_none, error_reason_or_none)``:
+    - Missing or blank -> ``(None, None)``
+    - Exceeds 4096 chars -> ``(None, "value_too_long")``
+    - Any ASCII control character (``< 0x20`` or ``0x7F``, including CR/LF/NUL/TAB)
+      -> ``(None, "non_printable")``
+    - Any non-ASCII character (``> 0x7E``, which fails HTTP header latin-1/ASCII encoding)
+      -> ``(None, "non_ascii_header")``
+    """
+    if not isinstance(raw, str):
+        return None, None
+    stripped = raw.strip()
+    if not stripped:
+        return None, None
+    if len(stripped) > _MAX_SEC_USER_AGENT_LENGTH:
+        return None, "value_too_long"
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
+        return None, "non_printable"
+    if any(ord(ch) > 0x7E for ch in stripped):
+        return None, "non_ascii_header"
+    return stripped, None
+
+
+def validate_sec_user_agent_value(raw: str | None) -> tuple[str | None, str | None]:
+    """Validate a saved ``SEC_USER_AGENT`` value (HTTP header safety + org & email format)."""
+    cleaned, header_err = validate_sec_user_agent_header(raw)
+    if header_err is not None or cleaned is None:
+        return None, header_err
+    email_match = _EMAIL_TOKEN_RE.search(cleaned)
+    remainder = (
+        cleaned[: email_match.start()] + " " + cleaned[email_match.end() :]
+        if email_match
+        else ""
+    ).strip()
+    if email_match is None or not remainder:
+        return None, "invalid_sec_user_agent"
+    return cleaned, None
+
+
 def resolve_sec_user_agent() -> tuple[str, bool]:
-    """Return ``(identity, is_configured)`` from startup env snapshot + saved snapshot.
+    """Return ``(identity, is_configured)`` from the authoritative credential group or env.
 
     Precedence (§2.4 ①):
     ``SEC_USER_AGENT`` > ``EDGAR_IDENTITY`` > ``DALTON_SEC_USER_AGENT`` >
     ``DALTON_DATA_TASK_SEC_USER_AGENT`` > ``DEFAULT_SEC_USER_AGENT``.
 
-    In backend workers after ``setup_settings`` has taken its startup snapshot,
-    evaluates strictly from frozen ``_at_start`` and committed ``_active_snapshot``
-    so web updates and clears take effect immediately without stale ``os.environ``
-    sticking. Standalone subprocesses and pre-boot callers fall back to ``os.environ``.
+    In Dalton backend workers after ``setup_settings`` has taken its startup snapshot,
+    resolves strictly via ``get_credential_group("sec_identity")`` so header validation,
+    env locks, and web updates/clears share one single source of truth. Non-Dalton
+    deployments, pre-boot callers, and standalone subprocesses fall back to ``os.environ``
+    using the same ``validate_sec_user_agent_header`` check.
     """
+    dalton_active = False
     try:
+        from src.dalton.settings import is_dalton_enabled
         from src.server.services.setup_settings import environment as setup_env
 
-        at_start = setup_env._at_start
+        dalton_active = bool(is_dalton_enabled()) and setup_env._at_start is not None
     except Exception:
-        at_start = None
+        dalton_active = False
 
-    if at_start is not None:
-        for key in SEC_IDENTITY_ENV_KEYS:
-            raw = at_start.get(key)
-            if isinstance(raw, str) and raw.strip():
-                return raw.strip(), True
+    if dalton_active:
         try:
-            from src.dalton.deployment_credentials import catalog as dc_catalog
-            from src.dalton.deployment_credentials.snapshot import get_active_snapshot
+            from src.dalton.deployment_credentials.snapshot import get_credential_group
 
-            if dc_catalog.DEFAULT_MAX_BATCH >= 2:
-                saved = get_active_snapshot().values.get("SEC_USER_AGENT")
-                if isinstance(saved, str) and saved.strip():
-                    return saved.strip(), True
+            res = get_credential_group("sec_identity")
+            if res.ready:
+                val = res.values.get("SEC_USER_AGENT", "")
+                if val:
+                    return val, True
+            return DEFAULT_SEC_USER_AGENT, False
         except Exception:
-            pass
-        return DEFAULT_SEC_USER_AGENT, False
+            return DEFAULT_SEC_USER_AGENT, False
 
     for key in SEC_IDENTITY_ENV_KEYS:
-        value = os.getenv(key, "").strip()
-        if value:
-            return value, True
+        cleaned, header_err = validate_sec_user_agent_header(os.getenv(key))
+        if header_err is not None:
+            return DEFAULT_SEC_USER_AGENT, False
+        if cleaned is not None:
+            return cleaned, True
     return DEFAULT_SEC_USER_AGENT, False
 
 

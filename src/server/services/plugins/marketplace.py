@@ -598,6 +598,35 @@ async def _fetch_catalog(url: str, *, marketplace: object | None = None) -> Cata
     return await asyncio.to_thread(_extract_and_parse, url, raw, subdir)
 
 
+_SAFE_CATALOG_ERROR_MESSAGES: dict[str, str] = {
+    "invalid_source_url": "the plugin catalog source URL is invalid",
+    "redirect_missing_location": "the plugin catalog redirect could not be followed",
+    "invalid_redirect_location": "the plugin catalog redirect could not be followed",
+    "too_many_redirects": "the plugin catalog redirect limit was exceeded",
+    "upstream_http_error": "the plugin catalog upstream returned an error",
+    "fetch_timeout": "the plugin catalog request timed out",
+    "egress_blocked": "the plugin catalog source was refused",
+    "network_error": "the plugin catalog could not be reached",
+    "catalog_unavailable": "the plugin catalog could not be read",
+}
+
+
+def _safe_marketplace_error(exc: Exception) -> tuple[str, str, int | None]:
+    # DALTON-HOOK(deployment-credentials): map catalog exceptions to fixed safe error code and message
+    raw_code = getattr(exc, "code", None)
+    error_code = (
+        raw_code
+        if isinstance(raw_code, str) and raw_code in _SAFE_CATALOG_ERROR_MESSAGES
+        else "catalog_unavailable"
+    )
+    status_code = getattr(exc, "status_code", None)
+    if not isinstance(status_code, int):
+        resp = getattr(exc, "response", None)
+        cand = getattr(resp, "status_code", None)
+        status_code = cand if isinstance(cand, int) else None
+    return error_code, _SAFE_CATALOG_ERROR_MESSAGES[error_code], status_code
+
+
 async def load_marketplace(*, marketplace: object | None = None) -> Catalog | None:
     """The configured catalog, normalized; None when Discover is off.
 
@@ -618,7 +647,17 @@ async def load_marketplace(*, marketplace: object | None = None) -> Catalog | No
     cached = await cache.get(key)
     if isinstance(cached, dict):
         if isinstance(cached.get("error"), str):
-            raise PluginFatal(cached["error"])
+            cached_code = cached.get("error_code")
+            safe_code = (
+                cached_code
+                if isinstance(cached_code, str)
+                and cached_code in _SAFE_CATALOG_ERROR_MESSAGES
+                else "catalog_unavailable"
+            )
+            raise PluginFatal(
+                _SAFE_CATALOG_ERROR_MESSAGES[safe_code],
+                code=safe_code,
+            )
         try:
             return Catalog.model_validate(cached.get("catalog"))
         except ValidationError:
@@ -634,14 +673,25 @@ async def load_marketplace(*, marketplace: object | None = None) -> Catalog | No
     except Exception as e:
         # Remembered whatever broke: a catalog that fails a reader in a way no
         # rule foresaw fails it again on every view, and each would refetch it.
-        message = "the plugin catalog could not be read"
-        if isinstance(e, PluginFatal):
-            message = f"{message}: {e}"
-            logger.warning("[marketplace] %s (host=%s)", message, host_label)
-        else:
-            logger.exception("[marketplace] %s (host=%s)", message, host_label)
-        await cache.set(key, {"error": message}, ttl=FAILURE_TTL_SECONDS)
-        raise PluginFatal(message) from e
+        # DALTON-HOOK(deployment-credentials): never log, cache, or return raw exception text
+        error_code, safe_message, status_code = _safe_marketplace_error(e)
+        logger.warning(
+            "[marketplace] catalog load failed host=%s error_code=%s exc_type=%s status_code=%s",
+            host_label,
+            error_code,
+            type(e).__name__,
+            status_code,
+        )
+        await cache.set(
+            key,
+            {"error": safe_message, "error_code": error_code},
+            ttl=FAILURE_TTL_SECONDS,
+        )
+        raise PluginFatal(
+            safe_message,
+            code=error_code,
+            status_code=status_code,
+        ) from None
     await cache.set(
         key, {"catalog": catalog.model_dump(mode="json")}, ttl=CACHE_TTL_SECONDS
     )

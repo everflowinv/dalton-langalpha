@@ -181,16 +181,26 @@ def apply_dalton_effective_overrides(
 
     # 2. SEC 4-alias env lock & derived value alignment with sync_sec_identity_env().
     if SEC_USER_AGENT_KEY in values:
-        sec_env_val = ""
+        from src.dalton.sec_identity import validate_sec_user_agent_header
+
+        sec_env_val: str | None = None
+        sec_env_locked = False
         for alias in SEC_IDENTITY_ENV_KEYS:
             raw = at_start.get(alias)
             if isinstance(raw, str) and raw.strip():
-                sec_env_val = raw.strip()
+                sec_env_locked = True
+                cleaned, header_err = validate_sec_user_agent_header(raw)
+                sec_env_val = cleaned if header_err is None else None
                 break
-        if sec_env_val:
-            values[SEC_USER_AGENT_KEY] = sec_env_val
-        elif SEC_USER_AGENT_KEY in rows and str(rows[SEC_USER_AGENT_KEY]).strip():
-            values[SEC_USER_AGENT_KEY] = str(rows[SEC_USER_AGENT_KEY]).strip()
+        if sec_env_locked:
+            values[SEC_USER_AGENT_KEY] = sec_env_val or DEFAULT_SEC_USER_AGENT
+        elif SEC_USER_AGENT_KEY in rows:
+            cleaned_saved, saved_err = validate_sec_user_agent_header(
+                rows[SEC_USER_AGENT_KEY]
+            )
+            values[SEC_USER_AGENT_KEY] = (
+                cleaned_saved if (saved_err is None and cleaned_saved) else DEFAULT_SEC_USER_AGENT
+            )
         else:
             values[SEC_USER_AGENT_KEY] = DEFAULT_SEC_USER_AGENT
 

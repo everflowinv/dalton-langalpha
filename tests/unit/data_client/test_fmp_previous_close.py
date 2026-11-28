@@ -189,7 +189,8 @@ async def test_daily_closes_are_cached_per_session():
     quote = _quote("^TWII", 36033.29, 40194.9, _stamp("2026-11-20 13:33", "Asia/Taipei"))
     first = _Client([quote], {"^TWII": TWII_HISTORY})
     await _snapshots(first, ["TWII"], cache)
-    assert cache.ttls == {"fmp:prior_closes:^TWII:2026-11-20": 600}
+    # DALTON-HOOK(deployment-credentials): prior_closes Redis cache is bucketed by client key fingerprint
+    assert cache.ttls == {"fmp:prior_closes:default:^TWII:2026-11-20": 600}
     second = _Client([quote], {"^TWII": TWII_HISTORY})
     snap = (await _snapshots(second, ["TWII"], cache))["TWII"]
     assert (snap["previous_close"], second.eod_calls) == (38426.89, [])
