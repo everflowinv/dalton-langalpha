@@ -461,21 +461,34 @@ def _extract_mcp_candidates(
                 f"{parsed.get('error') or parsed}"
             )
         nested_data = parsed.get("data")
-        sc_data = (
-            (nested_data.get("structuredContent") or {}).get("data")
-            if isinstance(nested_data, dict)
-            else None
-        )
+        sc_obj = nested_data.get("structuredContent") if isinstance(nested_data, dict) else None
+        sc_results = sc_obj.get("results") if isinstance(sc_obj, dict) else None
+        sc_data = sc_obj.get("data") if isinstance(sc_obj, dict) else None
+        nested_results = nested_data.get("results") if isinstance(nested_data, dict) else None
         candidates = (
             parsed.get("items")
             or parsed.get("results")
             or parsed.get("documents")
+            or sc_results
             or sc_data
+            or nested_results
             or (nested_data if isinstance(nested_data, list) else None)
             or []
         )
         if isinstance(candidates, list):
             for c in candidates:
+                if isinstance(c, dict):
+                    out.append(c)
+    if not out and isinstance(sc_root, dict):
+        root_candidates = (
+            sc_root.get("results")
+            or sc_root.get("items")
+            or sc_root.get("documents")
+            or (sc_root.get("data") if isinstance(sc_root.get("data"), list) else None)
+            or []
+        )
+        if isinstance(root_candidates, list):
+            for c in root_candidates:
                 if isinstance(c, dict):
                     out.append(c)
     return out
@@ -574,6 +587,7 @@ def _check_live_internal_literature_today(
                 for c in _extract_mcp_candidates(raw, label=label, ticker=ticker):
                     pub_dt = _parse_shanghai_datetime(
                         c.get("published_at")
+                        or c.get("publish_time")
                         or c.get("date")
                         or c.get("call_date")
                         or c.get("created_at")

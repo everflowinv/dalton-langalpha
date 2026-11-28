@@ -486,40 +486,27 @@ async def test_tools_list_lists_migrated_routes_and_annotates_only_after_cutover
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`tools/list` keeps all migrated routes and adds the research-host note only when cutover is active."""
+    """`tools/list` keeps compat routes working, directs models to split connectors,
+    never claims '本入口照常可用', and strips legacy Guidepoint/library hints from `research.params`."""
+    scripts_dir = str(
+        (Path(__file__).resolve().parents[3] / "scripts" / "dalton" / "research_runtime" / "scripts").resolve()
+    )
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import researchdata_mcp as rd_mcp
+
+    real_catalog = rd_mcp.tool_catalog()
     raw_tools_reply = [
         {
             "jsonrpc": "2.0",
             "id": 2,
             "result": {
-                "tools": [
-                    {
-                        "name": "research",
-                        "description": "Search research sources.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "route": {
-                                    "type": "string",
-                                    "enum": [
-                                        "all",
-                                        "alphaengine",
-                                        "guidepoint",
-                                        "company-wiki",
-                                        "sales-notes",
-                                        "tmtb",
-                                        "funda-ai",
-                                    ],
-                                }
-                            },
-                        },
-                    }
-                ]
+                "tools": real_catalog,
             },
         }
     ]
 
-    # Pre-cutover: no research-host note
+    # Pre-cutover
     (tmp_path / "pre").mkdir()
     _mod, pre_bridge = _make_bridge(
         tmp_path / "pre",
@@ -535,9 +522,10 @@ async def test_tools_list_lists_migrated_routes_and_annotates_only_after_cutover
 
     pre_tools = await pre_bridge.get_filtered_tools()
     pre_research = next(t for t in pre_tools if t["name"] == "research")
-    assert "已由研究宿主服务承载" not in pre_research["description"]
+    assert "这些数据源请用对应的独立连接器" in pre_research["description"]
+    assert "本入口照常可用" not in pre_research["description"]
 
-    # Post-cutover: keeps all routes in enum AND annotates description
+    # Post-cutover (compat forwarding enabled): full tool definition check
     (tmp_path / "post").mkdir()
     _mod2, post_bridge = _make_bridge(
         tmp_path / "post",
@@ -548,6 +536,7 @@ async def test_tools_list_lists_migrated_routes_and_annotates_only_after_cutover
             "DALTON_RESEARCH_HOST_URL=http://host.docker.internal:8951",
         ],
     )
+    assert post_bridge._is_research_host_forwarding_active() is True
     init_stub2 = create_autospec(post_bridge.ensure_initialized, spec_set=True)
     init_stub2.return_value = {"serverInfo": {"version": "1.0"}}
     stdio_stub2 = create_autospec(post_bridge._run_stdio_rpc, spec_set=True)
@@ -560,7 +549,31 @@ async def test_tools_list_lists_migrated_routes_and_annotates_only_after_cutover
     enum_routes = set(post_research["inputSchema"]["properties"]["route"]["enum"])
     for expected_r in ("all", "guidepoint", "company-wiki", "sales-notes", "tmtb", "funda-ai"):
         assert expected_r in enum_routes
-    assert "已由研究宿主服务承载" in post_research["description"]
+
+    # Model-facing description keeps only the split-connector pointer, no "本入口照常可用"
+    desc = post_research["description"]
+    assert "这些数据源请用对应的独立连接器" in desc
+    assert "本入口照常可用" not in desc
+    assert "自动透明转发" not in desc
+    assert "已由研究宿主服务承载" not in desc
+
+    # `research.params` description strips legacy Guidepoint `size` and internal-library params
+    params_desc = post_research["inputSchema"]["properties"]["params"]["description"]
+    assert "AlphaEngine" in params_desc
+    assert "分页范围：offset >= 0，max_chars 1–30000" in params_desc
+    for forbidden in (
+        "Guidepoint",
+        "size 1–30",
+        "size 1-30",
+        "recency_bias",
+        "内部库支持",
+        "media(all|text|images)",
+        "indexed_since",
+        "sales-notes",
+        "no_decay",
+        "image:<id>",
+    ):
+        assert forbidden not in params_desc, f"Unexpected legacy param doc {forbidden!r} in {params_desc!r}"
 
 
 @pytest.mark.asyncio

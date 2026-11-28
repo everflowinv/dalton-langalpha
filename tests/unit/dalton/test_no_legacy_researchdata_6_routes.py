@@ -6,12 +6,14 @@ Scans caller directories across the repository (asserting every scan root exists
   - scripts/dalton/research_runtime/skills/
   - scripts/dalton/research_runtime/scripts/
   - scripts/dalton/research_runtime/extra_plugins/
+  - scripts/dalton/research_runtime/host_connectors/
   - scripts/dalton/data_assets/
   - scripts/dalton/realrun/
   - scripts/dalton/monitor_feeds/
   - scripts/dalton/ai_finance/
   - scripts/dalton/ops/
   - src/dalton/data_jobs/
+  - src/dalton/data_map/
   - src/ptc_agent/agent/prompts/
 
 Migrated routes that MUST use their dedicated split connectors:
@@ -51,12 +53,14 @@ SCAN_ROOTS: tuple[Path, ...] = (
     REPO_ROOT / "scripts" / "dalton" / "research_runtime" / "skills",
     REPO_ROOT / "scripts" / "dalton" / "research_runtime" / "scripts",
     REPO_ROOT / "scripts" / "dalton" / "research_runtime" / "extra_plugins",
+    REPO_ROOT / "scripts" / "dalton" / "research_runtime" / "host_connectors",
     REPO_ROOT / "scripts" / "dalton" / "data_assets",
     REPO_ROOT / "scripts" / "dalton" / "realrun",
     REPO_ROOT / "scripts" / "dalton" / "monitor_feeds",
     REPO_ROOT / "scripts" / "dalton" / "ai_finance",
     REPO_ROOT / "scripts" / "dalton" / "ops",
     REPO_ROOT / "src" / "dalton" / "data_jobs",
+    REPO_ROOT / "src" / "dalton" / "data_map",
     REPO_ROOT / "src" / "ptc_agent" / "agent" / "prompts",
 )
 
@@ -76,8 +80,23 @@ _NON_CALLER_INFRA_FILES: frozenset[str] = frozenset(
     }
 )
 
+# Tightly scoped allowlist for pre-cutover compatibility probe specs whose runtime
+# dispatch after cutover is verified by dedicated dispatch tests below.
+# Entry format: (repo_relative_posix_path, violation_kind_prefix)
+_PRE_CUTOVER_COMPAT_ALLOWLIST: dict[tuple[str, str], str] = {
+    (
+        "src/dalton/data_map/health.py",
+        "dict:guidepoint",
+    ): (
+        "build_route_probe_spec('guidepoint', ...) holds the shared probe spec used as "
+        "pre-cutover bridge fallback when DALTON_RESEARCH_HOST_URL is unset; post-cutover "
+        "resolve_route_probe_target('guidepoint') dispatches directly to dalton-research-host "
+        "(/mcp/guidepoint), verified by test_data_map_health_probe_dispatches_to_research_host_after_cutover."
+    ),
+}
+
 SCAN_EXTENSIONS: frozenset[str] = frozenset(
-    {".md", ".mdx", ".py", ".js", ".ts", ".yaml", ".yml", ".json", ".sh", ".txt", ".j2"}
+    {".md", ".mdx", ".py", ".js", ".mjs", ".ts", ".yaml", ".yml", ".json", ".sh", ".txt", ".j2"}
 )
 
 _SKIP_DIR_NAMES: frozenset[str] = frozenset(
@@ -242,12 +261,19 @@ def _var_bound_to_migrated_routes(text: str, var_name: str, use_pos: int) -> lis
     return found
 
 
-def scan_text_for_legacy_6_route_calls(text: str, label: str = "<memory>") -> list[str]:
+def scan_text_for_legacy_6_route_calls(
+    text: str,
+    label: str = "<memory>",
+    *,
+    allowlist: dict[tuple[str, str], str] | None = None,
+) -> list[str]:
     """Return human-readable violation strings for any legacy 6-route `researchdata` call."""
     violations: list[str] = []
     seen_keys: set[tuple[int, str]] = set()
 
     def _add(line_no: int, kind: str, msg: str) -> None:
+        if allowlist and (label, kind) in allowlist:
+            return
         key = (line_no, kind)
         if key not in seen_keys:
             seen_keys.add(key)
@@ -375,7 +401,8 @@ def _iter_scanned_files() -> list[Path]:
 
 def test_no_legacy_researchdata_calls_for_migrated_6_routes() -> None:
     """Repository guard across all caller roots (plugins, workflows, runtime skills/scripts,
-    extra_plugins, data_assets, realrun, monitor_feeds, ai_finance, ops, data_jobs, prompts)."""
+    extra_plugins, host_connectors, data_assets, realrun, monitor_feeds, ai_finance, ops,
+    data_jobs, data_map, prompts) including `.mjs` scripts."""
     scanned = _iter_scanned_files()
     assert scanned, "Expected non-empty scan set across configured guard roots"
 
@@ -383,7 +410,11 @@ def test_no_legacy_researchdata_calls_for_migrated_6_routes() -> None:
     for path in scanned:
         rel = path.relative_to(REPO_ROOT).as_posix()
         text = path.read_text(encoding="utf-8", errors="replace")
-        all_violations.extend(scan_text_for_legacy_6_route_calls(text, label=rel))
+        all_violations.extend(
+            scan_text_for_legacy_6_route_calls(
+                text, label=rel, allowlist=_PRE_CUTOVER_COMPAT_ALLOWLIST
+            )
+        )
 
     assert not all_violations, (
         "Found forbidden legacy `researchdata` calls for the 6 Batch 3b migrated routes "
@@ -1235,3 +1266,458 @@ def test_g7_bridge_probes_dalton_company_wiki_via_research_host_sources(
             research_host_url="http://127.0.0.1:8951",
             research_host_token="host-tok",
         )
+
+
+@pytest.mark.asyncio
+async def test_check_bridge_sh_allows_bridge_community_routes_and_reaches_wiki_and_guidepoint_probes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Item 4: `check_bridge.sh` must accept bridge-served community routes
+    (`xueqiu`, `employee`, `last30days`, `x-timeline`), reject migrated routes in
+    `community.route.enum`, and actually reach the Wiki and Guidepoint probes
+    when given the real `get_filtered_tools()` `tools/list` shape."""
+    import urllib.error
+    import urllib.request
+    from io import BytesIO
+    from unittest.mock import create_autospec
+
+    # Build a realistic `tools/list` payload using the real `researchdata_bridge.get_filtered_tools()`
+    scripts_dir = str(
+        (REPO_ROOT / "scripts" / "dalton" / "research_runtime" / "scripts").resolve()
+    )
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import researchdata_mcp as rd_mcp
+
+    bridge_path = REPO_ROOT / "scripts" / "dalton" / "researchdata_bridge.py"
+    bridge_spec = importlib.util.spec_from_file_location("_rb_for_check_bridge", bridge_path)
+    assert bridge_spec is not None and bridge_spec.loader is not None
+    rb_mod = importlib.util.module_from_spec(bridge_spec)
+    bridge_spec.loader.exec_module(rb_mod)
+
+    bridge_env = tmp_path / "researchdata-bridge.env"
+    bridge_env.write_text(
+        "DALTON_BRIDGE_HOST=127.0.0.1\nDALTON_BRIDGE_PORT=8960\nDALTON_BRIDGE_TOKEN=tok-check\n",
+        encoding="utf-8",
+    )
+    host_env = tmp_path / "research-host.env"
+    host_env.write_text(
+        "DALTON_RESEARCH_HOST_URL=http://127.0.0.1:8951\nDALTON_RESEARCH_HOST_TOKEN=host-tok\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DALTON_BRIDGE_ENV_FILE", str(bridge_env))
+    monkeypatch.setenv("DALTON_PROFILE", "everflow")
+    monkeypatch.setenv("APP_ENV", "dalton")
+
+    bridge = rb_mod.ResearchDataBridge(rb_mod.BridgeConfig())
+    init_stub = create_autospec(bridge.ensure_initialized, spec_set=True)
+    init_stub.return_value = {"serverInfo": {"version": "1.0"}}
+    stdio_stub = create_autospec(bridge._run_stdio_rpc, spec_set=True)
+    stdio_stub.return_value = [{"jsonrpc": "2.0", "id": 2, "result": {"tools": rd_mcp.tool_catalog()}}]
+    monkeypatch.setattr(bridge, "ensure_initialized", init_stub)
+    monkeypatch.setattr(bridge, "_run_stdio_rpc", stdio_stub)
+
+    real_filtered_tools = await bridge.get_filtered_tools()
+    comm_tool = next(t for t in real_filtered_tools if t["name"] == "community")
+    assert set(comm_tool["inputSchema"]["properties"]["route"]["enum"]) == {
+        "xueqiu",
+        "employee",
+        "last30days",
+        "x-timeline",
+    }
+
+    # Extract embedded Python body from scripts/dalton/check_bridge.sh
+    sh_text = (REPO_ROOT / "scripts" / "dalton" / "check_bridge.sh").read_text(encoding="utf-8")
+    m_py = re.search(r"<<'PY'\n(.*?)\nPY\s*$", sh_text, re.DOTALL)
+    assert m_py is not None, "Could not locate embedded Python script in check_bridge.sh"
+    py_body = m_py.group(1)
+
+    class _FakeHttpResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> "_FakeHttpResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    orig_urlopen = urllib.request.urlopen
+
+    def _run_embedded(tools_payload: list[dict[str, Any]]) -> list[str]:
+        probed_urls: list[str] = []
+
+        def _fake_urlopen(req: Any, timeout: float | None = None) -> _FakeHttpResp:
+            del timeout
+            url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+            probed_urls.append(url)
+            if url.endswith("/healthz"):
+                return _FakeHttpResp({"ok": True, "server_version": "test", "max_inflight": 4})
+            if "/mcp/invalid-token-probe" in url:
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, BytesIO(b""))
+            body = json.loads((req.data or b"{}").decode("utf-8"))
+            method = body.get("method")
+            if method == "tools/list":
+                return _FakeHttpResp({"jsonrpc": "2.0", "id": 1, "result": {"tools": tools_payload}})
+            if url.endswith("/mcp/company-wiki"):
+                return _FakeHttpResp(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": {
+                            "isError": False,
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": json.dumps(
+                                        {
+                                            "ok": True,
+                                            "status": "ok",
+                                            "_sources": [
+                                                {"document_id": "wiki:1", "identity": "internal_note"}
+                                            ],
+                                        }
+                                    ),
+                                }
+                            ],
+                        },
+                    }
+                )
+            if url.endswith("/mcp/guidepoint"):
+                return _FakeHttpResp(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "result": {
+                            "isError": False,
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": json.dumps(
+                                        {
+                                            "ok": True,
+                                            "status": "ok",
+                                            "_sources": [
+                                                {
+                                                    "document_id": "guidepoint:1",
+                                                    "identity": "expert",
+                                                    "publisher": "Guidepoint",
+                                                }
+                                            ],
+                                        }
+                                    ),
+                                }
+                            ],
+                        },
+                    }
+                )
+            params = body.get("params") or {}
+            args = params.get("arguments") or {}
+            route = args.get("route")
+            if route == "alphaengine":
+                src = {"document_id": "alphaengine:1", "identity": "broker_report", "publisher": "MS"}
+            elif route == "sec":
+                src = {"document_id": "sec:0001", "identity": "filing", "publisher": "SEC EDGAR"}
+            elif route == "estimates":
+                src = {"document_id": "estimates:yahoo:META", "identity": "street_estimate", "publisher": "Yahoo"}
+            else:
+                raise AssertionError(f"Unexpected probe call: url={url} body={body}")
+            return _FakeHttpResp(
+                {
+                    "jsonrpc": "2.0",
+                    "id": body.get("id", 1),
+                    "result": {
+                        "isError": False,
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps(
+                                    {"ok": True, "status": "ok", "_declared_sources": [src]}
+                                ),
+                            }
+                        ],
+                    },
+                }
+            )
+
+        monkeypatch.setattr(
+            urllib.request,
+            "urlopen",
+            create_autospec(orig_urlopen, side_effect=_fake_urlopen),
+        )
+        monkeypatch.setattr(sys, "argv", ["check_bridge.py", str(bridge_env), str(host_env)])
+        exec(compile(py_body, "scripts/dalton/check_bridge.sh", "exec"), {"__name__": "__main__"})
+        return probed_urls
+
+    # 1. Real tools/list shape passes [1/6] and reaches BOTH /mcp/company-wiki and /mcp/guidepoint
+    probed = _run_embedded(real_filtered_tools)
+    out = capsys.readouterr().out
+    assert "http://127.0.0.1:8951/mcp/company-wiki" in probed
+    assert "http://127.0.0.1:8951/mcp/guidepoint" in probed
+    assert "ALL 6 BRIDGE CHECKS PASSED." in out
+
+    # 2. A migrated route leaking into `community.route.enum` MUST fail [1/6]
+    bad_tools = json.loads(json.dumps(real_filtered_tools))
+    bad_comm = next(t for t in bad_tools if t["name"] == "community")
+    bad_comm["inputSchema"]["properties"]["route"]["enum"].append("guidepoint")
+    with pytest.raises(AssertionError, match="guidepoint"):
+        _run_embedded(bad_tools)
+
+
+def test_g4_autonomy_alphaengine_only_today_extracts_structured_content_results_and_publish_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 5: G4 result extraction must support both split-connector top-level `results`
+    and AlphaEngine's `data.structuredContent.results` + `publish_time`, so a day whose
+    only new internal literature comes from AlphaEngine is counted and triggers the probe."""
+    from datetime import datetime
+    from unittest.mock import create_autospec
+
+    import httpx
+
+    from src.dalton.research_host.mcp_protocol import jsonrpc_result, mcp_tool_result
+
+    g4_path = REPO_ROOT / "scripts" / "dalton" / "realrun" / "g4_autonomy.py"
+    spec = importlib.util.spec_from_file_location("_g4_autonomy_r4_test", g4_path)
+    assert spec is not None and spec.loader is not None
+    g4_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(g4_mod)
+
+    today_str = datetime.now(g4_mod.SHANGHAI_TZ).date().isoformat()
+    today_ts = f"{today_str} 09:30:00"
+
+    # 1. Direct unit checks on `_extract_mcp_candidates` for both shapes
+    split_rpc = jsonrpc_result(
+        1,
+        mcp_tool_result({"ok": True, "results": [{"document_id": "mail:1", "date": today_str}]}),
+    )
+    assert len(g4_mod._extract_mcp_candidates(split_rpc, label="dalton_sales_notes", ticker="META")) == 1
+
+    ae_rpc = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+            "isError": False,
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        {
+                            "ok": True,
+                            "data": {
+                                "structuredContent": {
+                                    "results": [
+                                        {
+                                            "doc_id": "ae_doc_1",
+                                            "title": "Meta AI Capex Note",
+                                            "publish_time": today_ts,
+                                        }
+                                    ],
+                                    "has_more": False,
+                                }
+                            },
+                        }
+                    ),
+                }
+            ],
+        },
+    }
+    ae_rows = g4_mod._extract_mcp_candidates(ae_rpc, label="alphaengine", ticker="META")
+    assert len(ae_rows) == 1
+    assert ae_rows[0]["publish_time"] == today_ts
+
+    # 2. End-to-end `_check_live_internal_literature_today` when today's ONLY new doc is from AlphaEngine
+    class _FakeResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self.status_code = 200
+            self.text = json.dumps(body)
+            self._body = body
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    class _FakeHttpxClient:
+        def __enter__(self) -> "_FakeHttpxClient":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def post(self, url: str, json: dict[str, Any], headers: dict[str, str]) -> _FakeResp:
+            del headers
+            req_id = str(json.get("id") or "")
+            if "/mcp/sales-notes" in url or "/mcp/guidepoint" in url:
+                return _FakeResp(jsonrpc_result(req_id, mcp_tool_result({"ok": True, "results": []})))
+            if req_id == "g4-internal-alphaengine-META":
+                return _FakeResp(ae_rpc)
+            # GOOGL alphaengine has no new docs today
+            return _FakeResp(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "isError": False,
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json_module.dumps(
+                                    {"ok": True, "data": {"structuredContent": {"results": []}}}
+                                ),
+                            }
+                        ],
+                    },
+                }
+            )
+
+    json_module = json
+    monkeypatch.setattr(g4_mod, "_read_bridge_token", create_autospec(g4_mod._read_bridge_token, return_value="br-tok"))
+    monkeypatch.setattr(g4_mod, "_read_research_host_token", create_autospec(g4_mod._read_research_host_token, return_value="rh-tok"))
+    monkeypatch.setattr(g4_mod.httpx, "Client", create_autospec(httpx.Client, return_value=_FakeHttpxClient()))
+
+    class _FakeRealRunClient:
+        def request(self, method: str, path: str, **kwargs: Any) -> tuple[int, dict[str, Any]]:
+            del kwargs
+            assert method == "POST"
+            assert path == "/api/v1/automations/watch-meta/trigger"
+            return 200, {"execution_id": "exec-ae-1"}
+
+    fake_client = create_autospec(_FakeRealRunClient, instance=True)
+    fake_client.request.side_effect = _FakeRealRunClient().request
+    monkeypatch.setattr(
+        g4_mod,
+        "_wait_for_execution",
+        create_autospec(g4_mod._wait_for_execution, return_value={"status": "completed"}),
+    )
+    monkeypatch.setattr(
+        g4_mod,
+        "_query_preflight_and_signals",
+        create_autospec(
+            g4_mod._query_preflight_and_signals,
+            return_value={
+                "preflight_log": {"signals": [{"signal_key": "internal:meta:ae_doc_1"}]},
+                "signals": [
+                    {
+                        "probe": "internal",
+                        "signal_key": "internal:meta:ae_doc_1",
+                        "woken_execution_id": "exec-ae-1",
+                        "detected_at": datetime.now(g4_mod.SHANGHAI_TZ).isoformat(),
+                    }
+                ],
+            },
+        ),
+    )
+
+    summary = g4_mod._check_live_internal_literature_today(
+        fake_client,
+        meta_watch_id="watch-meta",
+        meta_ws_id="ws-meta",
+        googl_watch_id="watch-googl",
+        googl_ws_id="ws-googl",
+    )
+    assert summary["has_new_docs_today"] is True
+    assert summary["meta_new_docs_count"] == 1
+    assert summary["googl_new_docs_count"] == 0
+    assert summary["status"] == "completed"
+    assert len(summary["triggered_runs"]) == 1
+    assert summary["triggered_runs"][0]["ticker"] == "META"
+
+
+@pytest.mark.asyncio
+async def test_data_map_health_probe_dispatches_to_research_host_after_cutover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 7: Verify post-cutover `src/dalton/data_map/health.py` dispatches `guidepoint`
+    and local library routes (`company-wiki`, `sales-notes`, `tmtb`, `funda-ai`) to
+    `research_host_caller` and NEVER sends them to the legacy `call_bridge`."""
+    from unittest.mock import create_autospec
+
+    from src.dalton.data_map import health as dm_health
+
+    monkeypatch.setenv("DALTON_PROFILE", "everflow")
+    monkeypatch.setenv("APP_ENV", "dalton")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_TOKEN", "rh-tok")
+
+    for rid in ("guidepoint", "company-wiki", "sales-notes", "tmtb", "funda-ai"):
+        assert dm_health.resolve_route_probe_target(rid) == "research_host"
+    assert dm_health.resolve_route_probe_target("alphaengine") == "bridge"
+
+    bridge_calls: list[tuple[str, dict[str, Any]]] = []
+    rh_calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def _fake_bridge(tool_name: str, arguments: dict[str, Any], *, timeout_s: float = 60.0) -> dict[str, Any]:
+        del timeout_s
+        bridge_calls.append((tool_name, dict(arguments)))
+        if tool_name == "catalog":
+            return {
+                "ok": True,
+                "routes": [
+                    {"id": "guidepoint", "category": "research"},
+                    {"id": "company-wiki", "category": "research"},
+                    {"id": "sales-notes", "category": "research"},
+                    {"id": "tmtb", "category": "research"},
+                    {"id": "funda-ai", "category": "research"},
+                    {"id": "alphaengine", "category": "research"},
+                ],
+            }
+        return {"ok": True, "results": [{"date": "2026-11-28"}]}
+
+    async def _fake_rh(
+        route_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        timeout_s: float = 60.0,
+    ) -> dict[str, Any]:
+        del timeout_s
+        rh_calls.append((route_id, tool_name, dict(arguments)))
+        return {"ok": True, "results": [{"date": "2026-11-28"}]}
+
+    async def _noop_probe(**kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        return {"source_id": "noop", "category": "extra", "status": "ok", "latency_ms": 1, "latest_date": None, "error_type": None, "detail": {}}
+
+    monkeypatch.setattr(
+        dm_health,
+        "resolve_researchdata_endpoint_and_token",
+        create_autospec(
+            dm_health.resolve_researchdata_endpoint_and_token,
+            return_value=("http://127.0.0.1:8960/mcp/tok", "tok", set()),
+        ),
+    )
+
+    bridge_spy = create_autospec(_fake_bridge, side_effect=_fake_bridge)
+    rh_spy = create_autospec(_fake_rh, side_effect=_fake_rh)
+    noop_spy = create_autospec(_noop_probe, side_effect=_noop_probe)
+
+    await dm_health._execute_probes(
+        clamped_timeout=10.0,
+        clamped_concurrency=4,
+        call_bridge=bridge_spy,
+        probe_web=noop_spy,
+        probe_x=noop_spy,
+        probe_market=noop_spy,
+        probe_sec_filings=None,
+        probe_conv=noop_spy,
+        research_host_caller=rh_spy,
+    )
+
+    rh_routes = {r for r, _, _ in rh_calls}
+    assert rh_routes == {"guidepoint", "company-wiki", "sales-notes", "tmtb", "funda-ai"}
+    # Verify `route` and `operation` were stripped before hitting research-host
+    for r_id, op_name, args in rh_calls:
+        assert "route" not in args
+        assert "operation" not in args
+        if r_id == "guidepoint":
+            assert op_name == "search_library"
+
+    # Legacy bridge must ONLY receive catalog + unmigrated alphaengine, NEVER any of the 5 migrated routes
+    bridge_non_catalog_routes = {
+        args.get("route") for tool_name, args in bridge_calls if tool_name != "catalog"
+    }
+    assert bridge_non_catalog_routes == {"alphaengine"}

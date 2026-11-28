@@ -1756,10 +1756,10 @@ RESEARCH_HOST_FORWARD_INGEST_TARGETS: dict[str, str] = {
     "sales-notes": "sales-notes",
 }
 
-RESEARCH_HOST_FORWARD_DESCRIPTION_NOTE: str = (
-    "\n注：guidepoint、company-wiki、sales-notes、tmtb、funda-ai、all（及 sales-mail）"
-    "已由研究宿主服务承载，本入口照常可用并自动透明转发至研究宿主。"
-)
+# Model-facing `tools/list` description for `research` already directs migrated
+# routes to their dedicated split connectors via `RESEARCH_EVIDENCE_AND_ROUTE_GUIDE`;
+# do not append a competing "this entry still works" note when compat forwarding is on.
+RESEARCH_HOST_FORWARD_DESCRIPTION_NOTE: str = ""
 
 RESEARCH_HOST_FORWARD_CATALOG_RULE: str = (
     "已由研究宿主服务承载，经本入口自动透明转发至研究宿主。"
@@ -9882,6 +9882,7 @@ class ResearchDataBridge:
                     desc = desc + self.RESEARCH_DESCRIPTION_SUFFIX
                 if (
                     rh_forward_active
+                    and RESEARCH_HOST_FORWARD_DESCRIPTION_NOTE.strip()
                     and RESEARCH_HOST_FORWARD_DESCRIPTION_NOTE.strip() not in desc
                 ):
                     desc = desc + RESEARCH_HOST_FORWARD_DESCRIPTION_NOTE

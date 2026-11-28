@@ -5956,7 +5956,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
      1. 公司名 / 股票代码
      2. 核心产品或核心业务名
      3. `"capex"` / `"费用"` / `"指引"` / `"预测"`
-   - **Sales color 专项规则**：按公司名和代码分别搜，邮件按 `message_id`、研报按 `doc_id` 去重后用对应连接器的 `read`（或 `dalton_research_all.read`）读正文（多票日报按 `next_offset` 翻页摘出本公司段落）。按正文里的 sales/trading 身份声明归类，不按数据库分类（如 `Sector Specialist Commentary`、`TECH SKETCH` 可能归在 `foreign_report` 下）。
+   - **Sales color 专项规则**：按公司名和代码分别搜，邮件按 `canonical_id` 去重（未返回时依次按 `original_document_id`、`email_id` 去重）、研报按 `doc_id` 去重，再用对应连接器的 `read`（或 `dalton_research_all.read`）读正文（多票日报按 `next_offset` 翻页摘出本公司段落）。按正文里的 sales/trading 身份声明归类，不按数据库分类（如 `Sector Specialist Commentary`、`TECH SKETCH` 可能归在 `foreign_report` 下）。
 
 4. **AlphaEngine 卖方研报与机构会议检索**
    - 中英文 query 各搜一次（`researchdata.research(route="alphaengine", operation="search_library", query=..., start=..., end=..., params={"sort": "relevance"})`；若按文档类别过滤，可直接传 `params={"document_categories": [...], "sort": "relevance"}`，或显式调 `researchdata.research(route="alphaengine", operation="list_filters", params={"filter_type": "document_types", "document_code": "summary"})` 获取细粒度 `type_ids`——注意无参 `list_filters()` 只返回友好 `categories`，不会返回 `type_ids`；时间窗默认近 92 天）。
@@ -10477,18 +10477,18 @@ verdict（上文五词结论）描述的是论点本身的变化，动作要看 
 
 各来源提供的证据与 `research` 路由选用规则，统一以 `<mcp-servers>` 中 `researchdata` 的说明与 `.agents/tools/docs/researchdata/research.md`（由 `scripts/dalton/researchdata_bridge.py` 的 `RESEARCH_EVIDENCE_AND_ROUTE_GUIDE` 单一来源生成）为准，此处不再重复抄录。
 
-所有工具返回的 `_sources` 条目按以下规则映射来源身份（`identity`）：
+下表列明各数据源连接器实际返回的 `_sources.identity` 字段值，以及写作与知识层入库时结合原文判断来源类型的方法：
 
-| 路由与操作（route / operation） | `document_id` 格式 | `identity`（来源身份） | `publisher`（发布方） | `as_of` 口径 |
+| 路由与操作（route / operation） | `document_id` 格式 | 实际返回的 `_sources.identity` 与原文归类 | `publisher`（发布方） | `as_of` 口径 |
 |---|---|---|---|---|
 | `alphaengine` (`search_library` / `get_document`；仅此两操作生成研究文档 `_sources`，`list_recording_tasks` / `get_recording_status` / `get_recording_task` / `get_document_info` / `list_attachments` / `list_filters` / `auth_status` 不生成研究文档来源) | `alphaengine:{doc_id}`（完整不透明字符串 ID，保留 `_inst_` 后缀） | 结合 `document_code` / `type_id` / `type_name` / `type_show_name` 映射：业绩说明会（`IND_SECOND_5FA442AE` / `SimultaneousInterpretation` / 业绩会）与公司公告（`companyAllAnnouncement`）→ `company`；专家库（`expert_summary` / 专家）→ `expert`；资讯（`news`）→ `news`；卖方研报与点评（`comment` / `chinaReport` / `foreignReport`，或细分类型明确为券商/卖方研报）→ `broker_report`；**`document_code="summary"` 且细分类型未确认为卖方的个人/机构会议、三方报告（`thirdReport`）、全球智库（`globalThinkTank`）及未知类型均保持 `unknown`（录制范围或资料大类本身不足以证明卖方身份，不默认判卖方）** | `sources[0]` 机构名 | `publish_time`（缺发布时间时留空、`as_of_basis="unknown"`，不用调用日期冒充；`rank_date` 是入库排序时间，非会议开始时间） |
 | `dalton_guidepoint` (`search_library`) | 直接使用 `_sources` 返回的 `document_id`（`guidepoint:<访谈ID>`，勿自行哈希构造） | `expert` | `"Guidepoint · {title}, {company}"`（**不写姓名**） | `date` (`call_date`) |
 | `transcript` (`transcript`) | `alphaengine:{doc_id}` | 公司电话会 → `_sources` 标 `company`，知识层 `source.type` 记 `transcript`（tier 2，含 AlphaEngine ASR 稿）；卖方回访 → `broker_report` / `transcript`（tier 3） | `sources` | `publish_time` |
-| `dalton_company_wiki` (`search` / `read` / `list` / `topic`) | `wiki:<id>` | 专家访谈 → `expert`；管理层纪要 → `company`（或知识层 `transcript`）；券商研报/卖方交流/Earnings Update → `broker_report`；微信文章 → `news`；内部笔记 → `internal_note`（默认 tier 5） | frontmatter `source`（无则写`"公司 wiki"`） | `date` (`document_date`) |
-| `dalton_sales_notes` (`search` / `read` / `list`) | `mail:<id>` / `digest:<id>` | 单封邮件 → `broker_report`；汇总层 `layer=digest` → `derived` (`independent=false`) | 发件人 `original_source` | `date` (`document_date`) |
-| `dalton_tmtb` (`search` / `read` / `list`) | `tmtb:<id>` | `news`（第三方通讯） | `"TMTB"` | `date` |
-| `dalton_funda_ai` (`search` / `read` / `list`) | `funda:<id>` | `derived` (`independent=false`) | `"FUNDA AI"` | `published_at` |
-| `dalton_research_all` (`search` / `read` / `list` / `get_document` 跨库联搜已启用的研究源) | 保留各源 `document_id`，合并 `alternate_document_ids` | 按所属原始源规则映射 | 各源发布方 | 各源日期 |
+| `dalton_company_wiki` (`search` / `read` / `list` / `topic`) | `wiki:<id>` | 接口返回 `internal_note`；引用与入库按原文内容判断来源类型：专家访谈 → `expert`，管理层纪要 → `company`（知识层可记 `transcript`），券商研报/卖方交流/业绩点评 → `broker_report`，微信文章 → `news`，团队内部笔记 → `internal_note`（默认 tier 5） | `original_source`（缺省为 `"company-wiki"`） | `date` (`document_date`) |
+| `dalton_sales_notes` (`search` / `read` / `list`) | `mail:<id>` / `digest:<id>` | 接口返回 `internal_note`；引用与入库按原文判断来源类型：单封卖方/销售台邮件 → `broker_report`（盘面点评按 Track B 处理），汇总层 `layer=digest` → `derived`（非独立来源，须回溯原件） | 发件方 `original_source`（缺省为 `"sales-notes"`） | `date` (`document_date`) |
+| `dalton_tmtb` (`search` / `read` / `list`) | `tmtb:<id>` | 接口返回 `internal_note`；引用与入库按原文判断为 `news`（第三方行业通讯，涉及财务或经营数字须回溯原始出处） | `original_source`（缺省为 `"tmtb"`） | `date` |
+| `dalton_funda_ai` (`search` / `read` / `list`) | `funda:<id>` | 接口返回 `internal_note`；引用与入库按原文判断为 `derived`（第三方汇总摘要，非独立来源，关键数字须回溯原件） | `original_source`（缺省为 `"funda-ai"`） | `date`（或原文 `published_at`） |
+| `dalton_research_all` (`search` / `read` / `list` / `get_document` 跨库联搜已启用的研究源) | 保留各源 `document_id`，合并 `alternate_document_ids` | 保留所属原始连接器返回的 `_sources.identity`，再按上面对应源的规则结合原文判断来源类型 | 各源发布方 | 各源日期 |
 | `sec` (`researchdata` 或 `dalton_sec`) | `sec:{accession}` | `filing` | `"SEC EDGAR"` | `filing_date` (`filed`) |
 | `estimates` (`consensus`) | `estimates:yahoo:{ticker}:{fetched_at}` | `_sources` 标 `street_estimate`；知识层 `source.type` 记 `consensus`（tier 3） | `"Yahoo Finance via yfinance"` | `fetched_at` |
 | `fred` / `treasury` | `fred:{series}` / `treasury:{dataset}` | `official_data` | `"FRED"` / `"US Treasury"` | `observation_date` |

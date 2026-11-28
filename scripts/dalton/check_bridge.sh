@@ -105,15 +105,25 @@ def host_rpc(endpoint_path: str, method: str, params: dict, req_id: int = 1) -> 
     with urllib.request.urlopen(req, timeout=180) as r:
         return json.loads(r.read().decode("utf-8"))
 
-# 1. tools/list: 6 tools, news & community have 0 handoff routes
+# 1. tools/list: 6 tools, news stripped, community allows only bridge-served routes
 tl = rpc("tools/list", {}, 1)
 tools = {t["name"]: t for t in tl["result"]["tools"]}
 assert len(tools) == 6, f"Expected 6 tools, got {list(tools.keys())}"
 news_routes = tools["news"]["inputSchema"]["properties"]["route"]["enum"]
 comm_routes = tools["community"]["inputSchema"]["properties"]["route"]["enum"]
+allowed_comm_routes = {"xueqiu", "employee", "last30days", "x-timeline"}
+migrated_routes = {"guidepoint", "company-wiki", "sales-notes", "tmtb", "funda-ai", "all"}
 assert news_routes == [], f"Expected empty news route enum, got {news_routes}"
-assert comm_routes == [], f"Expected empty community route enum, got {comm_routes}"
-print(f"[1/6] tools/list OK: 6 tools ({', '.join(tools.keys())}); news/community handoff routes stripped")
+unexpected_comm = [
+    r for r in comm_routes if r not in allowed_comm_routes or r in migrated_routes
+]
+assert not unexpected_comm, (
+    f"Unexpected or migrated routes in community route enum: {unexpected_comm} (full={comm_routes})"
+)
+print(
+    f"[1/6] tools/list OK: 6 tools ({', '.join(tools.keys())}); "
+    f"news stripped, community routes={comm_routes}"
+)
 
 # 2. dalton_company_wiki search (via dalton-research-host)
 r2 = host_rpc(

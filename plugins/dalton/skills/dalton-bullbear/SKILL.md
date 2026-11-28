@@ -39,7 +39,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
      1. 公司名 / 股票代码
      2. 核心产品或核心业务名
      3. `"capex"` / `"费用"` / `"指引"` / `"预测"`<!-- DALTON_CAP:sales_notes -->
-   - **Sales color 专项规则**：按公司名和代码分别搜，邮件按 `message_id`、研报按 `doc_id` 去重后用对应连接器的 `read`（或 `dalton_research_all.read`）读正文（多票日报按 `next_offset` 翻页摘出本公司段落）。按正文里的 sales/trading 身份声明归类，不按数据库分类（如 `Sector Specialist Commentary`、`TECH SKETCH` 可能归在 `foreign_report` 下）。<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->3. **工作区资料与公开研究检索**
+   - **Sales color 专项规则**：按公司名和代码分别搜，邮件按 `canonical_id` 去重（未返回时依次按 `original_document_id`、`email_id` 去重）、研报按 `doc_id` 去重，再用对应连接器的 `read`（或 `dalton_research_all.read`）读正文（多票日报按 `next_offset` 翻页摘出本公司段落）。按正文里的 sales/trading 身份声明归类，不按数据库分类（如 `Sector Specialist Commentary`、`TECH SKETCH` 可能归在 `foreign_report` 下）。<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->3. **工作区资料与公开研究检索**
    - 检索工作区既有研究文档，并用 `web_search` 按以下三组关键词分别检索公开研究、行业评论与市场报道（时间窗默认最近 92 天）：
      1. 公司名 / 股票代码
      2. 核心产品或核心业务名

@@ -782,7 +782,10 @@ async def test_apply_locks_user_preferences_before_automations_and_is_retryable(
     r2 = _sample_row(
         "22222222-2222-2222-2222-222222222222",
         user_id="user-a",
-        instruction='from tools import dalton_tmtb\ndalton_tmtb.search(query="META")\n',
+        instruction=(
+            "from tools.researchdata import research\n"
+            'res = research(route="tmtb", query="META")\n'
+        ),
         config_version=2,
     )
 
@@ -803,19 +806,26 @@ async def test_apply_locks_user_preferences_before_automations_and_is_retryable(
         archive_check_hook=_check_archive_before_update,
         lock_events=lock_events,
     )
+    plan_file = tmp_path / "reviewed-plan.json"
+    plan = await mod.run_dry_run(conn=conn, out_path=plan_file)
+    assert plan["expected_count"] == 2
+    lock_events.clear()
+    state["tx_count"] = 0
+
     _patch_history_and_lock(monkeypatch, lock_events=lock_events)
 
     res1 = await mod.run_apply(
         conn=conn,
+        plan_path=plan_file,
         batch_id="batch-1",
         archive_file=archive_file,
     )
     assert archive_existed_before_update is True
     assert state["tx_count"] == 1
     assert state["committed"] is True
-    assert res1["expected_count"] == 1
-    assert res1["updated_count"] == 1
-    assert res1["skipped_count"] == 1
+    assert res1["expected_count"] == 2
+    assert res1["updated_count"] == 2
+    assert res1["skipped_count"] == 0
 
     # Verify lock ordering: user_preferences (sorted by user_id) BEFORE automations FOR UPDATE
     assert lock_events == [
@@ -852,6 +862,7 @@ async def test_apply_locks_user_preferences_before_automations_and_is_retryable(
     with pytest.raises(mod.OpsRefusalError, match="already exists"):
         await mod.run_apply(
             conn=conn,
+            plan_path=plan_file,
             batch_id="batch-1",
             archive_file=archive_file,
         )
@@ -862,6 +873,7 @@ async def test_apply_locks_user_preferences_before_automations_and_is_retryable(
     archive_file_2 = tmp_path / "archive-batch-2.json"
     res2 = await mod.run_apply(
         conn=conn,
+        plan_path=plan_file,
         batch_id="batch-2",
         archive_file=archive_file_2,
     )
@@ -958,10 +970,11 @@ async def test_apply_rolls_back_on_rowcount_mismatch(
         config_version=1,
     )
     conn, state = _make_fake_conn([r1, r2], fail_rowcount_on_id=r2["automation_id"])
+    plan = await mod.run_dry_run(conn=conn)
     _patch_history_and_lock(monkeypatch)
 
     with pytest.raises(mod.OpsRefusalError, match="Rowcount assertion failed"):
-        await mod.run_apply(conn=conn, batch_id="batch-fail", archive_dir=tmp_path)
+        await mod.run_apply(conn=conn, plan_data=plan, batch_id="batch-fail", archive_dir=tmp_path)
 
     assert state["rolled_back"] is True
     # Even row 1 must be rolled back (single transaction atomicity)
@@ -1006,18 +1019,289 @@ def test_cli_main_opens_and_closes_sync_pool_for_dry_run_and_apply(
     monkeypatch.setattr(mod, "get_db_connection", _fake_get_db_connection)
     _patch_history_and_lock(monkeypatch)
 
-    # 1. Dry-run CLI path
-    rc_dry = mod.main(["--json"])
+    # 1. Dry-run CLI path (saves reviewed plan)
+    plan_file = tmp_path / "cli-plan.json"
+    rc_dry = mod.main(["--json", "--out", str(plan_file)])
     assert rc_dry == 0
     dry_out = json.loads(capsys.readouterr().out)
     assert dry_out["expected_count"] == 1
+    assert plan_file.exists()
     assert events == ["get_or_create_pool", "pool.open", "pool.close"]
 
-    # 2. --apply CLI path
+    # 2. --apply CLI path WITH --plan
     events.clear()
     arch = tmp_path / "cli-apply-archive.json"
-    rc_apply = mod.main(["--apply", "--archive-file", str(arch), "--batch-id", "cli-b1"])
+    rc_apply = mod.main(
+        ["--apply", "--plan", str(plan_file), "--archive-file", str(arch), "--batch-id", "cli-b1"]
+    )
     assert rc_apply == 0
     apply_out = json.loads(capsys.readouterr().out)
     assert apply_out["updated_count"] == 1
     assert events == ["get_or_create_pool", "pool.open", "pool.close"]
+
+
+@pytest.mark.asyncio
+async def test_apply_without_plan_is_rejected_without_touching_db(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Item 1: `--apply` without `--plan` must exit with an error and never touch the DB."""
+    pool_called = False
+
+    def _forbid_pool() -> Any:
+        nonlocal pool_called
+        pool_called = True
+        raise AssertionError("DB pool must not be opened when --apply lacks --plan")
+
+    monkeypatch.setattr(
+        mod,
+        "get_or_create_pool",
+        create_autospec(mod.get_or_create_pool, side_effect=_forbid_pool),
+    )
+
+    rc = mod.main(["--apply"])
+    assert rc != 0
+    assert pool_called is False
+    err_text = capsys.readouterr().err
+    assert "先运行预览生成计划，审核后用 --plan 执行" in err_text
+
+    # Direct run_apply() without plan_path / plan_data must also refuse before touching DB
+    r1 = _sample_row(
+        "11111111-1111-1111-1111-111111111111",
+        instruction='from tools.researchdata import research\nresearch(route="sales-notes", query="NVDA")\n',
+    )
+    conn, state = _make_fake_conn([r1])
+    with pytest.raises(mod.OpsRefusalError, match="先运行预览生成计划，审核后用 --plan 执行"):
+        await mod.run_apply(conn=conn)
+    assert state["executed"] == []
+    assert state["tx_count"] == 0
+
+    # --help and module docstring both reflect the --plan requirement
+    help_text = mod._build_parser().format_help()
+    assert "--plan" in help_text
+    assert "required with `--apply`" in help_text
+    assert "--apply --plan <plan.json>" in (mod.__doc__ or "")
+
+
+def test_r4_conditional_import_preserves_block_verbatim_and_marks_manual() -> None:
+    """Item 2.1: Conditional import (`if`/`try`) in the same block -> whole block preserved & 需人工."""
+    samples = [
+        (
+            "from notices import research\n"
+            "if False:\n"
+            "    from tools.researchdata import research\n"
+            'res = research(route="all", query="alerts")\n'
+        ),
+        (
+            "try:\n"
+            "    from tools.researchdata import research\n"
+            "except ImportError:\n"
+            "    research = None\n"
+            'res = research(route="sales-notes", query="META")\n'
+        ),
+    ]
+    for sample in samples:
+        after, manual = mod.rewrite_research_calls_with_report(sample)
+        assert after == sample
+        assert len(manual) >= 1
+        assert any("条件导入" in item["reason"] for item in manual)
+
+
+def test_r4_rebound_research_or_connector_preserves_block_verbatim_and_marks_manual() -> None:
+    """Item 2.2: Rebinding `research` or target connector name in a function or before a call -> verbatim & 需人工."""
+    samples = [
+        # Rebound after def, before run() executes
+        (
+            "from tools.researchdata import research\n"
+            "def run():\n"
+            '    return research(route="sales-notes", query="META")\n'
+            "research = custom_fn\n"
+            "run()\n"
+        ),
+        # Rebound inside function
+        (
+            "from tools.researchdata import research\n"
+            "def run():\n"
+            "    research = custom_fn\n"
+            '    return research(route="sales-notes", query="META")\n'
+        ),
+        # Target connector name rebound as function parameter
+        (
+            "from tools.researchdata import research\n"
+            "def run(dalton_sales_notes):\n"
+            '    return research(route="sales-notes", query="META")\n'
+        ),
+        # Target connector name rebound by assignment before call
+        (
+            "from tools.researchdata import research\n"
+            "dalton_tmtb = object()\n"
+            'res = research(route="tmtb", query="NVDA")\n'
+        ),
+    ]
+    for sample in samples:
+        after, manual = mod.rewrite_research_calls_with_report(sample)
+        assert after == sample
+        assert len(manual) >= 1
+
+
+def test_r4_occupied_target_connector_name_preserves_block_verbatim_and_marks_manual() -> None:
+    """Item 2.3: Target connector name already occupied (e.g. aliased to another module) -> verbatim & 需人工."""
+    samples = [
+        (
+            "from tools.researchdata import research\n"
+            "import tools.dalton_company_wiki as dalton_research_all\n"
+            'res = research(route="all", query="NVDA")\n'
+        ),
+        (
+            "from tools.researchdata import research\n"
+            "from custom_pkg import dalton_sales_notes\n"
+            'res = research(route="sales-notes", query="META")\n'
+        ),
+    ]
+    for sample in samples:
+        after, manual = mod.rewrite_research_calls_with_report(sample)
+        assert after == sample
+        assert len(manual) >= 1
+        assert any("已被占用" in item["reason"] for item in manual)
+
+
+def test_r4_legacy_response_field_reads_preserve_block_verbatim_and_marks_manual() -> None:
+    """Item 2.4: Reading legacy bridge response fields (`["data"]`, `.get("data")`, `data.results`, `data.document`)."""
+    samples = [
+        (
+            "from tools.researchdata import research\n"
+            'r = research(route="all", query="NVDA")\n'
+            'print(r["data"]["results"])\n'
+        ),
+        (
+            "from tools.researchdata import research\n"
+            'r = research(route="company-wiki", operation="read", document="wiki:12")\n'
+            'doc = r.get("data", {}).get("document")\n'
+        ),
+        (
+            "from tools.researchdata import research\n"
+            'data = research(route="sales-notes", query="META")\n'
+            "rows = data.results\n"
+        ),
+        (
+            "from tools.researchdata import research\n"
+            'data = research(route="tmtb", operation="read", document="tmtb:7")\n'
+            "body = data.document\n"
+        ),
+    ]
+    for sample in samples:
+        after, manual = mod.rewrite_research_calls_with_report(sample)
+        assert after == sample
+        assert len(manual) >= 1
+        assert any("旧响应字段" in item["reason"] for item in manual)
+
+
+def test_r4_json_server_mismatch_or_extra_fields_preserved_verbatim_and_marks_manual() -> None:
+    """Item 2.5: JSON call with `server != researchdata` or extra envelope fields (e.g. `save_as`)."""
+    mismatch_text = (
+        'Call: {"server": "notices", "tool": "researchdata", '
+        '"arguments": {"route": "sales-notes", "query": "META"}}'
+    )
+    after_m, manual_m = mod.rewrite_research_calls_with_report(mismatch_text)
+    assert after_m == mismatch_text
+    assert len(manual_m) == 1
+    assert "server" in manual_m[0]["reason"]
+
+    extra_field_text = (
+        'Call: {"tool": "researchdata", "save_as": "notes.json", '
+        '"arguments": {"route": "sales-notes", "query": "META"}}'
+    )
+    after_e, manual_e = mod.rewrite_research_calls_with_report(extra_field_text)
+    assert after_e == extra_field_text
+    assert len(manual_e) == 1
+    assert "save_as" in manual_e[0]["reason"]
+
+    # Same guarantees inside additional_context JSONB dicts
+    ctx_mismatch = {
+        "server": "notices",
+        "tool": "researchdata",
+        "arguments": {"route": "sales-notes", "query": "META"},
+    }
+    after_cm, manual_cm = mod.rewrite_additional_context_with_report(ctx_mismatch)
+    assert after_cm == ctx_mismatch
+    assert len(manual_cm) == 1
+
+    ctx_extra = {
+        "tool": "researchdata",
+        "save_as": "out.json",
+        "arguments": {"route": "tmtb", "query": "NVDA"},
+    }
+    after_ce, manual_ce = mod.rewrite_additional_context_with_report(ctx_extra)
+    assert after_ce == ctx_extra
+    assert len(manual_ce) == 1
+
+
+def test_r4_python_constructed_jsonrpc_dict_preserves_block_verbatim_and_marks_manual() -> None:
+    """Item 2.6: JSON-RPC request dicts constructed in Python code -> verbatim & 需人工."""
+    samples = [
+        (
+            "payload = {\n"
+            '    "jsonrpc": "2.0",\n'
+            '    "id": 1,\n'
+            '    "method": "tools/call",\n'
+            '    "params": {\n'
+            '        "name": "research",\n'
+            '        "arguments": {"route": "sales-notes", "query": "META"},\n'
+            "    },\n"
+            "}\n"
+        ),
+        (
+            "from tools.researchdata import research\n"
+            "req = dict(\n"
+            '    jsonrpc="2.0",\n'
+            "    id=2,\n"
+            '    method="tools/call",\n'
+            '    params={"name": "researchdata.research", "arguments": {"route": "tmtb", "query": "NVDA"}},\n'
+            ")\n"
+            'res = research(route="tmtb", query="NVDA")\n'
+        ),
+    ]
+    for sample in samples:
+        after, manual = mod.rewrite_research_calls_with_report(sample)
+        assert after == sample
+        assert len(manual) >= 1
+        assert any("JSON-RPC" in item["reason"] for item in manual)
+
+
+def test_r4_image_variable_params_or_intent_never_both_rewrites_and_marks_manual() -> None:
+    """Item 2.7: Image params via variable or image-search intent -> whole block preserved verbatim & 需人工."""
+    samples = [
+        # Document ID passed via variable (Codex High 4 repro)
+        (
+            "from tools.researchdata import research\n"
+            'doc = "image:42"\n'
+            'res = research(route="tmtb", operation="read", document=doc)\n'
+        ),
+        # Non-literal document variable even without literal "image:" in block
+        (
+            "from tools.researchdata import research\n"
+            "def fetch_doc(doc_id_var):\n"
+            '    return research(route="tmtb", operation="read", document=doc_id_var)\n'
+        ),
+        # params passed via variable (may hold media="images")
+        (
+            "from tools.researchdata import research\n"
+            'p = {"media": "images"}\n'
+            'res = research(route="tmtb", query="rack", params=p)\n'
+        ),
+        # Image search comment alongside an otherwise clean call (no rewrite+manual contradiction)
+        (
+            "from tools.researchdata import research\n"
+            "# 搜图：拉取最新的机柜架构图\n"
+            'res = research(route="tmtb", query="NVDA rack")\n'
+        ),
+        # Prose with image-search intent alongside a JSON call (must NOT rewrite JSON while flagging)
+        (
+            '先搜图再调用：{"tool": "researchdata.research", "route": "tmtb", "query": "NVDA rack"}'
+        ),
+    ]
+    for sample in samples:
+        after, manual = mod.rewrite_research_calls_with_report(sample)
+        assert after == sample, f"Must preserve verbatim without rewriting: {sample!r} -> {after!r}"
+        assert len(manual) >= 1
+        assert any("图片" in item["reason"] for item in manual)
