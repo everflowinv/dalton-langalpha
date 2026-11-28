@@ -357,8 +357,7 @@ def _save_watchlist(workspace: Path, watchlist: dict[str, Any]) -> None:
                     watchlist["tracker_reconcile_source"] = disk_data["tracker_reconcile_source"]
                 if disk_data.get("tracker_reconcile_purge_id"):
                     watchlist["tracker_reconcile_purge_id"] = disk_data["tracker_reconcile_purge_id"]
-                if disk_data.get("tracker_reconcile_calendar_id"):
-                    watchlist["tracker_reconcile_calendar_id"] = disk_data["tracker_reconcile_calendar_id"]
+            watchlist.pop("tracker_reconcile_calendar_id", None)
 
         next_ver = max(disk_ver, base_ver, _int_version(watchlist)) + 1
         watchlist["watchlist_version"] = next_ver
@@ -848,16 +847,12 @@ def _sync_backend_reconcile_state(
     Returns a context dict with:
       - ``needed``: whether backend reports pending reconciliation
       - ``pending_purge_ids``: exact ``purge_id`` list observed at query time (passed to ``reconcile_ack``)
-      - ``pending_calendar_ids``: original calendar ID(s) bound to pending purge ledgers
-      - ``connected_calendar_id``: owner's currently connected Google calendar ID (if reconnected)
-      - ``can_ack``: True iff owner has reconnected to the same calendar ID
+      - ``can_ack``: True iff backend reports owner has reconnected to the same calendar ID
       - ``deletes_paused``: True while pending reconcile exists and owner has NOT reconnected to same calendar
     """
     default_ctx: dict[str, Any] = {
         "needed": bool(watchlist.get("tracker_reconcile_needed")),
         "pending_purge_ids": [],
-        "pending_calendar_ids": [],
-        "connected_calendar_id": None,
         "can_ack": watchlist.get("tracker_reconcile_source") != "backend",
         "deletes_paused": False,
     }
@@ -882,33 +877,13 @@ def _sync_backend_reconcile_state(
         for pid in (data.get("pending_purge_ids") or [])
         if str(pid).strip()
     ]
-    pending_calendar_ids = [
-        str(cid).strip()
-        for cid in (data.get("pending_calendar_ids") or [])
-        if str(cid).strip()
-    ]
-    connected_cal_id = (
-        str(data.get("connected_calendar_id")).strip() or None
-        if data.get("connected_calendar_id") is not None
-        else None
-    )
-    # Require explicit owner reconnect to the same calendar before allowing managed-event
-    # deletions or reconcile_ack under legacy_gws or official_mcp.
-    if "can_reconcile_and_ack" in data:
-        can_ack = bool(data.get("can_reconcile_and_ack"))
-    elif "owner_reconnected" in data:
-        can_ack = bool(data.get("owner_reconnected")) and (
-            not pending_calendar_ids
-            or (connected_cal_id is not None and all(c == connected_cal_id for c in pending_calendar_ids))
-        )
-    else:
-        can_ack = False
+    # Calendar IDs stay strictly on host/backend; rely on backend-computed can_reconcile_and_ack.
+    can_ack = bool(data.get("can_reconcile_and_ack"))
 
     already_active = bool(watchlist.get("tracker_reconcile_needed"))
     watchlist["tracker_reconcile_needed"] = True
     watchlist["tracker_reconcile_source"] = "backend"
-    if pending_calendar_ids:
-        watchlist["tracker_reconcile_calendar_id"] = pending_calendar_ids[0]
+    watchlist.pop("tracker_reconcile_calendar_id", None)
     if not already_active:
         # First scan observing backend reconcile flag: clear any uncleaned stale event IDs.
         # On subsequent retries after a partial scan, preserve newly re-linked event IDs.
@@ -930,14 +905,17 @@ def _sync_backend_reconcile_state(
     return {
         "needed": True,
         "pending_purge_ids": pending_purge_ids,
-        "pending_calendar_ids": pending_calendar_ids,
-        "connected_calendar_id": connected_cal_id,
         "can_ack": can_ack,
         "deletes_paused": not can_ack,
     }
 
 
-def _retry_pending_deletes(watchlist: dict[str, Any], errors: list[Any]) -> None:
+def _retry_pending_deletes(
+    watchlist: dict[str, Any],
+    errors: list[Any],
+    *,
+    only_ids: set[str] | None = None,
+) -> None:
     raw = watchlist.get("pending_delete_event_ids")
     if not isinstance(raw, list) or not raw:
         return
@@ -947,6 +925,10 @@ def _retry_pending_deletes(watchlist: dict[str, Any], errors: list[Any]) -> None
         if not isinstance(event_id, str) or not event_id:
             continue
         if event_id in current:
+            continue
+        if only_ids is not None and event_id not in only_ids:
+            if event_id not in kept:
+                kept.append(event_id)
             continue
         try:
             deleted = call_research(route="gcal", operation="delete_event", event_id=event_id)
@@ -1449,6 +1431,8 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
                 "old_event_id": old.get("calendar_event_id"),
             }
         )
+    if not deletes_paused:
+        _retry_pending_deletes(watchlist, errors)
     applied: list[dict[str, Any]] = []
     for item in plan:
         try:
@@ -1466,13 +1450,12 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
         if done is not None:
             applied.append(done)
 
-    # Retry orphaned reconcile slots and pending deletes STRICTLY AFTER computing & applying
-    # this run's confirmed schedule so resurrected slots are protected instead of deleted.
+    # Retry orphaned reconcile slots STRICTLY AFTER computing & applying this run's
+    # confirmed schedule so resurrected slots are protected instead of deleted.
     # While the owner is disconnected and has not reconnected to the original calendar,
     # skip managed-event deletions completely.
     if not deletes_paused:
         _retry_pending_reconcile_slots(watchlist, errors, protected_slots=protected_slots)
-        _retry_pending_deletes(watchlist, errors)
 
     # Clear tracker_reconcile_needed ONLY when every future confirmed ticker has an event ID,
     # no pending reconcile/delete queues remain, historical scans are scrubbed, the owner has
@@ -1508,34 +1491,33 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
         )
         if can_clear_reconcile:
             if watchlist.get("tracker_reconcile_source") == "backend":
-                ack_kwargs: dict[str, Any] = {
-                    "route": "gcal",
-                    "operation": "reconcile_ack",
-                }
                 seen_purge_ids = list(reconcile_ctx.get("pending_purge_ids") or [])
-                if seen_purge_ids:
-                    ack_kwargs["purge_ids"] = seen_purge_ids
-                if reconcile_ctx.get("connected_calendar_id"):
-                    ack_kwargs["calendar_id"] = reconcile_ctx["connected_calendar_id"]
-                try:
-                    ack = call_research(**ack_kwargs)
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(_public_error(exc))
+                if not seen_purge_ids:
+                    errors.append("missing_pending_purge_ids_for_reconcile_ack")
                 else:
-                    ack_data = ack.get("data") if isinstance(ack, dict) else None
-                    if (
-                        isinstance(ack, dict)
-                        and ack.get("ok") is True
-                        and isinstance(ack_data, dict)
-                        and ack_data.get("tracker_reconcile_cleared") is True
-                    ):
-                        watchlist["tracker_reconcile_needed"] = False
-                        watchlist.pop("tracker_reconcile_source", None)
-                        watchlist.pop("tracker_reconcile_scans_scrubbed", None)
-                        watchlist.pop("tracker_reconcile_purge_id", None)
-                        watchlist.pop("tracker_reconcile_calendar_id", None)
+                    try:
+                        ack = call_research(
+                            route="gcal",
+                            operation="reconcile_ack",
+                            purge_ids=seen_purge_ids,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(_public_error(exc))
                     else:
-                        errors.append(_research_error(ack))
+                        ack_data = ack.get("data") if isinstance(ack, dict) else None
+                        if (
+                            isinstance(ack, dict)
+                            and ack.get("ok") is True
+                            and isinstance(ack_data, dict)
+                            and ack_data.get("tracker_reconcile_cleared") is True
+                        ):
+                            watchlist["tracker_reconcile_needed"] = False
+                            watchlist.pop("tracker_reconcile_source", None)
+                            watchlist.pop("tracker_reconcile_scans_scrubbed", None)
+                            watchlist.pop("tracker_reconcile_purge_id", None)
+                            watchlist.pop("tracker_reconcile_calendar_id", None)
+                        else:
+                            errors.append(_research_error(ack))
             else:
                 watchlist["tracker_reconcile_needed"] = False
                 watchlist.pop("tracker_reconcile_source", None)

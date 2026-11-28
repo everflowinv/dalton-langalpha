@@ -23,6 +23,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import create_autospec, patch
 from uuid import uuid4
@@ -683,6 +684,9 @@ async def test_stale_digest_writer_rejected_before_file_and_db_index_write_and_h
             self.writes.append((rel_path, text))
             return True
 
+        async def aexecute(self, _cmd: str) -> SimpleNamespace:
+            return SimpleNamespace(exit_code=0, output="DIGEST_FENCE_OK\n")
+
     backend = _FakeBackend()
     upsert_spy = create_autospec(render_mod.bulk_upsert_files, return_value=None)
 
@@ -756,6 +760,7 @@ async def test_google_callback_rejects_unrequested_write_scopes_merged_by_includ
 ) -> None:
     monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_AUTH_MODE", "oss")
+    monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-key-feishu-r3")
 
     now = datetime.now(UTC)
     state_row = OAuthStateRow(
@@ -924,6 +929,7 @@ async def test_tracker_purge_skips_remote_delete_when_workspace_unavailable_or_c
 @pytest.mark.asyncio
 async def test_tracker_purge_happy_path_clears_workspace_then_deletes_only_managed_remote_events(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     owner_id = "11111111-2222-3333-4444-555555555555"
     auto_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -945,8 +951,12 @@ async def test_tracker_purge_happy_path_clears_workspace_then_deletes_only_manag
         expected_calendar_id=cal_id,
     )
 
-    files: dict[str, str] = {
-        "state/richard-earnings/watchlist.json": json.dumps(
+    ws_root = tmp_path / "ws1"
+    (ws_root / "state" / "richard-earnings" / "scans" / "2026-11-21").mkdir(parents=True)
+    wl_path = ws_root / "state" / "richard-earnings" / "watchlist.json"
+    apply_path = ws_root / "state" / "richard-earnings" / "scans" / "2026-11-21" / "apply.json"
+    wl_path.write_text(
+        json.dumps(
             {
                 "confirmed": [{"ticker": "NVDA", "calendar_event_id": "ev-new-1"}],
                 "pending": [],
@@ -954,29 +964,50 @@ async def test_tracker_purge_happy_path_clears_workspace_then_deletes_only_manag
                 "pending_delete_event_ids": ["ev-stale"],
             }
         ),
-        "/workspace/ws1/state/richard-earnings/scans/2026-11-21/apply.json": json.dumps(
+        encoding="utf-8",
+    )
+    apply_path.write_text(
+        json.dumps(
             {"applied": [{"ticker": "NVDA", "event_id": "ev-new-1", "old_event_id": "ev-prev"}]}
         ),
-    }
+        encoding="utf-8",
+    )
     backend = create_autospec(SandboxBackend, instance=True)
-    backend.normalize_path.side_effect = lambda p: p if p.startswith("/") else f"/workspace/ws1/{p}"
+    backend.normalize_path.side_effect = lambda p: p if p.startswith("/") else str(ws_root / p)
     backend.als.return_value = {"entries": [{"path": "watchlist.json"}]}
 
     async def _aglob(pattern: str, path: str = "/") -> dict[str, Any]:
         if pattern == "apply.json":
-            return {"matches": [{"path": "/workspace/ws1/state/richard-earnings/scans/2026-11-21/apply.json"}]}
+            return {"matches": [{"path": str(apply_path)}]}
         return {"matches": []}
 
     async def _aread(path: str) -> str | None:
-        return files.get(path)
+        p = Path(path) if path.startswith("/") else ws_root / path
+        return p.read_text(encoding="utf-8") if p.exists() else None
 
     async def _awrite(path: str, content: str) -> bool:
-        files[path] = content
+        p = Path(path) if path.startswith("/") else ws_root / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
         return True
+
+    async def _aexec(cmd: str) -> SimpleNamespace:
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=str(ws_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        return SimpleNamespace(
+            exit_code=int(proc.returncode or 0),
+            output=(out_b + err_b).decode("utf-8", errors="replace"),
+        )
 
     backend.aglob.side_effect = _aglob
     backend.aread_text.side_effect = _aread
     backend.awrite_text.side_effect = _awrite
+    backend.aexecute.side_effect = _aexec
 
     g_client = create_autospec(GoogleCalendarMCPClient, instance=True)
     deleted_ids: list[str] = []
@@ -1023,11 +1054,12 @@ async def test_tracker_purge_happy_path_clears_workspace_then_deletes_only_manag
 
     assert handled is True
     assert deleted_ids == ["ev-new-1", "ev-legacy-1"]
-    wl_after = json.loads(files["state/richard-earnings/watchlist.json"])
+    wl_after = json.loads(wl_path.read_text(encoding="utf-8"))
     assert wl_after["confirmed"][0]["calendar_event_id"] is None
     assert wl_after["reported"][0]["calendar_event_id"] is None
     assert wl_after["pending_delete_event_ids"] == []
-    apply_after = json.loads(files["/workspace/ws1/state/richard-earnings/scans/2026-11-21/apply.json"])
+    assert "tracker_reconcile_calendar_id" not in wl_after
+    apply_after = json.loads(apply_path.read_text(encoding="utf-8"))
     assert apply_after["applied"][0]["event_id"] is None
     assert apply_after["applied"][0]["old_event_id"] is None
 
@@ -1327,16 +1359,14 @@ def test_richard_earnings_weekly_recovery_resurrected_slot_pre_delete_and_ack(
                 "data": {
                     "tracker_reconcile_needed": True,
                     "pending_purge_ids": ["p-reconcile-1"],
-                    "pending_calendar_ids": ["cal-1"],
                     "owner_reconnected": True,
-                    "connected_calendar_id": "cal-1",
                     "can_reconcile_and_ack": True,
                 },
             }
         if op == "reconcile_ack":
             ack_called = True
             assert kwargs.get("purge_ids") == ["p-reconcile-1"]
-            assert kwargs.get("calendar_id") == "cal-1"
+            assert "calendar_id" not in kwargs
             return {"ok": True, "data": {"tracker_reconcile_cleared": True}}
         if op == "list_events":
             q = kwargs.get("query")
@@ -1811,6 +1841,7 @@ async def test_calendar_purge_drill_guards_and_live_verification(
             "apply_rel_path": "state/richard-earnings/scans/2026-11-28/apply.json",
         }
 
+    monkeypatch.setenv("DALTON_PROD_GCAL_CALENDAR_ID", prod_cal)
     with patch.object(probe, "_configured_pool_database_name", return_value="langalpha_test"):
         rc_dry, out_dry = await probe.run_calendar_purge_drill(
             owner_id=test_owner,
@@ -1845,6 +1876,7 @@ async def test_calendar_purge_drill_guards_and_live_verification(
 @pytest.mark.asyncio
 async def test_account_switch_never_captures_snapshot_or_deletes_remote_calendar_events(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Item #2: Account switch MUST NOT capture tracker snapshot or delete remote calendar events.
     Also snapshots with mismatched oauth_client_id, provider_account_id, or auth_epoch > auth_epoch_upto
@@ -1940,21 +1972,34 @@ async def test_account_switch_never_captures_snapshot_or_deletes_remote_calendar
 
     # Even if a snapshot is manually passed to purge_tracker_calendar_on_disconnect for
     # ACCOUNT_SWITCH or mismatched epoch/account, it ONLY clears workspace and NEVER calls Google!
-    files: dict[str, str] = {
-        "state/richard-earnings/watchlist.json": json.dumps(
+    ws_root = tmp_path / "ws_switch"
+    (ws_root / "state" / "richard-earnings").mkdir(parents=True)
+    wl_path = ws_root / "state" / "richard-earnings" / "watchlist.json"
+    wl_path.write_text(
+        json.dumps(
             {"confirmed": [{"ticker": "NVDA", "calendar_event_id": "ev-1"}], "pending": [], "reported": []}
-        )
-    }
+        ),
+        encoding="utf-8",
+    )
     backend = create_autospec(SandboxBackend, instance=True)
+    backend.normalize_path.side_effect = lambda p: p if p.startswith("/") else str(ws_root / p)
     backend.als.return_value = {"entries": [{"path": "watchlist.json"}]}
     backend.aglob.return_value = {"matches": []}
-    backend.aread_text.side_effect = lambda p: files.get(p)
 
-    async def _awrite(p: str, txt: str) -> bool:
-        files[p] = txt
-        return True
+    async def _aexec(cmd: str) -> SimpleNamespace:
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=str(ws_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        return SimpleNamespace(
+            exit_code=int(proc.returncode or 0),
+            output=(out_b + err_b).decode("utf-8", errors="replace"),
+        )
 
-    backend.awrite_text.side_effect = _awrite
+    backend.aexecute.side_effect = _aexec
     g_client = create_autospec(GoogleCalendarMCPClient, instance=True)
     wrong_snap = tc.TrackerPurgeSnapshot(
         user_id=owner_id,
@@ -1981,9 +2026,10 @@ async def test_account_switch_never_captures_snapshot_or_deletes_remote_calendar
 
     assert handled is False
     g_client.call_mcp_tool.assert_not_awaited()
-    wl_after = json.loads(files["state/richard-earnings/watchlist.json"])
+    wl_after = json.loads(wl_path.read_text(encoding="utf-8"))
     assert wl_after["confirmed"][0]["calendar_event_id"] is None
     assert wl_after["tracker_reconcile_needed"] is True
+    assert "tracker_reconcile_calendar_id" not in wl_after
 
 
 @pytest.mark.asyncio
@@ -2737,6 +2783,1194 @@ async def test_google_callback_allows_sibling_persisted_write_scope_and_refresh_
 
     assert reauth_exc.value.code == "unexpected_write_scopes"
     # Verify tokens & escalated scopes were NEVER saved; only status='needs_reauth' was written!
+    assert any("status = 'needs_reauth'" in s and "unexpected_write_scopes" in s for s in executed_sql)
+    assert not any("pgp_sym_encrypt" in s for s in executed_sql)
+    assert not any("granted_scopes =" in s for s in executed_sql)
+
+
+# ---------------------------------------------------------------------------
+# 8. Round 3 Review Fixes (Codex H1/H2/H3/M1/M3/M4/M5 & Carbon H1/H2/M1/L1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r3_h1_in_flight_stale_digest_writer_cannot_overwrite_or_resurrect_published_file(
+    tmp_path: Path,
+) -> None:
+    """Codex H1: Writer A passes verify_before_file_write() and stalls mid-write; Writer B
+    takes over and publishes clean v2 (or deletes the file); Writer A then completes its
+    delayed write and is ATOMICALLY rejected by the sandbox generation fence without touching
+    the published file (even if Writer A exits immediately afterward).
+    """
+    from src.dalton.conversations import render as render_mod
+
+    ws_root = tmp_path / "ws_digest"
+    ws_root.mkdir(parents=True)
+
+    a_staged = asyncio.Event()
+    release_a = asyncio.Event()
+
+    backend_a = create_autospec(SandboxBackend, instance=True)
+    backend_b = create_autospec(SandboxBackend, instance=True)
+
+    def _norm(rel: str) -> str:
+        return rel if rel.startswith("/") else str(ws_root / rel)
+
+    async def _real_aexec(cmd: str) -> SimpleNamespace:
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=str(ws_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        return SimpleNamespace(
+            exit_code=int(proc.returncode or 0),
+            output=(out_b + err_b).decode("utf-8", errors="replace"),
+        )
+
+    async def _awrite_a(rel: str, text: str) -> bool:
+        p = Path(_norm(rel))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        a_staged.set()
+        await release_a.wait()
+        return True
+
+    async def _awrite_b(rel: str, text: str) -> bool:
+        p = Path(_norm(rel))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        return True
+
+    backend_a.normalize_path.side_effect = _norm
+    backend_a.awrite_text.side_effect = _awrite_a
+    backend_a.aexecute.side_effect = _real_aexec
+
+    backend_b.normalize_path.side_effect = _norm
+    backend_b.awrite_text.side_effect = _awrite_b
+    backend_b.aexecute.side_effect = _real_aexec
+
+    def _make_guard(ver: int, gen: int) -> Any:
+        guard = create_autospec(purge_mod._DigestWriteGuard, instance=True)
+        guard.expected_version = ver
+        guard.writer_gen = gen
+        guard.verify_before_file_write.return_value = None
+
+        @asynccontextmanager
+        async def _tx(*, date_et: str = "") -> Any:
+            yield object()
+
+        guard.atomic_db_index_tx.side_effect = _tx
+        return guard
+
+    guard_a = _make_guard(1, 1)
+    guard_b = _make_guard(2, 2)
+    upsert_spy = create_autospec(render_mod.bulk_upsert_files, return_value=None)
+    del_spy = create_autospec(render_mod.delete_file_rows, return_value=None)
+
+    rel_path = "conversations/2026-11-28.md"
+    with (
+        patch.object(render_mod, "bulk_upsert_files", upsert_spy),
+        patch.object(render_mod, "delete_file_rows", del_spy),
+    ):
+        # 1. Start Writer A; it passes verify_before_file_write() and stages temp file, then stalls.
+        task_a = asyncio.create_task(
+            render_mod.write_conversation_file_to_backend(
+                "ws-1",
+                rel_path,
+                "STALE SECRET CONTENT FROM WRITER A",
+                backend=backend_a,
+                write_guard=guard_a,
+                date_et="2026-11-28",
+            )
+        )
+        await a_staged.wait()
+        assert not (ws_root / rel_path).exists()
+
+        # 2. Writer B takes over and publishes clean v2 while A is stalled mid-write.
+        await render_mod.write_conversation_file_to_backend(
+            "ws-1",
+            rel_path,
+            "CLEAN V2 CONTENT FROM WRITER B",
+            backend=backend_b,
+            write_guard=guard_b,
+            date_et="2026-11-28",
+        )
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN V2 CONTENT FROM WRITER B"
+
+        # 3. Writer A wakes up and finishes -> atomically rejected WITHOUT touching clean v2!
+        release_a.set()
+        with pytest.raises(render_mod.StaleDigestWriteError) as exc_a:
+            await task_a
+        assert exc_a.value.file_dirty is False
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN V2 CONTENT FROM WRITER B"
+        assert upsert_spy.await_count == 1  # only Writer B indexed
+
+        # 4. Writer C removes the file (v3, gen=3) while stale Writer A2 tries to resurrect (v2, gen=2)
+        guard_c = _make_guard(3, 3)
+        await render_mod.remove_conversation_file_from_backend(
+            "ws-1",
+            rel_path,
+            backend=backend_b,
+            write_guard=guard_c,
+            date_et="2026-11-28",
+        )
+        assert not (ws_root / rel_path).exists()
+
+        guard_stale_resurrect = _make_guard(2, 2)
+        with pytest.raises(render_mod.StaleDigestWriteError) as exc_res:
+            await render_mod.write_conversation_file_to_backend(
+                "ws-1",
+                rel_path,
+                "RESURRECTED STALE CONTENT",
+                backend=backend_b,
+                write_guard=guard_stale_resurrect,
+                date_et="2026-11-28",
+            )
+        assert exc_res.value.file_dirty is False
+        assert not (ws_root / rel_path).exists()
+
+
+@pytest.mark.asyncio
+async def test_r3_h2_drill_and_backend_disconnect_guards_fail_closed_on_empty_allowlist_or_prod_exclusion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex H2: Both backend DELETE /integrations/google/calendar?expected_calendar_id=...
+    and gws_migration_probe MUST reject when DALTON_PROD_GCAL_CALENDAR_ID is empty/missing,
+    when DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS is missing/comma-only, or when prod calendar
+    appears in the allowlist — strictly BEFORE creating test events or disconnecting.
+    """
+    from fastapi import FastAPI
+    from src.dalton.app import integrations_router as ir
+    from scripts.dalton.ops import gws_migration_probe as probe
+
+    monkeypatch.setenv("DALTON_ENABLED", "1")
+    monkeypatch.setenv("DALTON_AUTH_MODE", "oss")
+    monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-key-feishu-r3")
+    test_owner = "99999999-8888-7777-6666-555555555555"
+    test_cal = "test-cal-r3@group.calendar.google.com"
+    prod_cal = "prod-cal-r3@group.calendar.google.com"
+
+    app = FastAPI()
+    app.include_router(ir.router)
+    app.dependency_overrides[ir.require_integration_web_session] = lambda: ir.IntegrationSessionContext(
+        user_id=test_owner,
+        auth_mode="oss",
+        session_id=None,
+        user_email="tester@example.com",
+    )
+
+    begin_spy = create_autospec(ir.begin_disconnect)
+    with (
+        patch.object(ir, "require_personal_integration_capability", autospec=True, return_value=CapabilityId.GOOGLE_CALENDAR),
+        patch.object(ir.db, "has_user_any_integration_records", autospec=True, return_value=True),
+        patch.object(ir, "_query_backend_current_database", autospec=True, return_value="langalpha_test"),
+        patch.object(ir, "begin_disconnect", begin_spy),
+    ):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Missing DALTON_PROD_GCAL_CALENDAR_ID -> 403
+            monkeypatch.delenv("DALTON_PROD_GCAL_CALENDAR_ID", raising=False)
+            monkeypatch.setenv("DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS", test_cal)
+            r1 = await client.delete(
+                f"/api/v1/dalton/integrations/google/calendar?expected_calendar_id={test_cal}"
+            )
+            assert r1.status_code == 403
+            assert r1.json()["detail"]["code"] == "drill_prod_calendar_exclusion_required"
+
+            # 2. Missing or comma-only DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS -> 403
+            monkeypatch.setenv("DALTON_PROD_GCAL_CALENDAR_ID", prod_cal)
+            for bad_allow in ("", " , , "):
+                monkeypatch.setenv("DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS", bad_allow)
+                r2 = await client.delete(
+                    f"/api/v1/dalton/integrations/google/calendar?expected_calendar_id={test_cal}"
+                )
+                assert r2.status_code == 403
+                assert r2.json()["detail"]["code"] == "drill_allowlist_required"
+
+            # 3. Production calendar accidentally listed in allowlist -> 403
+            monkeypatch.setenv("DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS", f"{test_cal},{prod_cal}")
+            r3 = await client.delete(
+                f"/api/v1/dalton/integrations/google/calendar?expected_calendar_id={test_cal}"
+            )
+            assert r3.status_code == 403
+            assert r3.json()["detail"]["code"] == "drill_prod_calendar_in_allowlist"
+
+    begin_spy.assert_not_awaited()
+
+    # 4. Probe script & _seed_and_verify_drill_fixtures enforce the exact same policy BEFORE touching Google
+    g_client = create_autospec(GoogleCalendarMCPClient, instance=True)
+    monkeypatch.delenv("DALTON_PROD_GCAL_CALENDAR_ID", raising=False)
+    monkeypatch.setenv("DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS", test_cal)
+    with patch.object(probe, "_configured_pool_database_name", return_value="langalpha_test"):
+        rc_probe, out_probe = await probe.run_calendar_purge_drill(
+            owner_id=test_owner,
+            allowed_test_calendar_ids=[test_cal],
+            dry_run=True,
+        )
+    assert rc_probe == 1 and out_probe["error"] == "guard_failed"
+
+    ok_seed, seed_detail = await probe._seed_and_verify_drill_fixtures(
+        owner_id=test_owner,
+        conn_row=SimpleNamespace(access_token="tok", auth_epoch=1, provider_account_id="sub-1"),
+        effective_calendar_id=test_cal,
+        allowed_test_calendar_ids=[test_cal],
+        google_client=g_client,
+    )
+    assert ok_seed is False
+    assert seed_detail["reason"] == "drill_calendar_policy_failed"
+    g_client.call_mcp_tool.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_r3_carbon_h2_m1_drill_seed_and_verify_real_schema_order_and_cleanup_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Carbon H2 & Codex M1: _seed_and_verify_drill_fixtures resolves tracker workspace and
+    seeds DB using real PostgreSQL columns (current_status, dynamic thread_index, created_at,
+    conversation_responses in_progress->completed without content col, thread_search_turns
+    user_text/answer_text) BEFORE creating remote events, and cleans up created remote events
+    if workspace fixture write fails. _verify_drill_post_purge checks real schema columns too.
+    """
+    from scripts.dalton.ops import gws_migration_probe as probe
+    from src.dalton.integrations import tracker_calendar as tc
+
+    owner_id = "99999999-8888-7777-6666-555555555555"
+    auto_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    test_cal = "test-cal-schema@group.calendar.google.com"
+    prod_cal = "prod-cal-schema@group.calendar.google.com"
+    monkeypatch.setenv("DALTON_TRACKER_CALENDAR_AUTOMATION_ID", auto_id)
+    monkeypatch.setenv("DALTON_PROD_GCAL_CALENDAR_ID", prod_cal)
+    monkeypatch.setenv("DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS", test_cal)
+
+    events_order: list[str] = []
+    executed_sql: list[str] = []
+
+    class _FakeCur:
+        def __init__(self) -> None:
+            self._one: dict[str, Any] | None = None
+
+        async def __aenter__(self) -> _FakeCur:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def execute(self, sql: str, _params: Any = None) -> None:
+            norm = " ".join(sql.split())
+            executed_sql.append(norm)
+            if "FROM workspaces" in norm:
+                self._one = {"wid": "11111111-1111-1111-1111-111111111111"}
+            elif "MAX(thread_index)" in norm:
+                self._one = {"next_idx": 7}
+            elif "AS leaked_count" in norm:
+                self._one = {"leaked_count": 0}
+            elif "AS unpurged" in norm:
+                self._one = {"unpurged": 0}
+            else:
+                self._one = None
+
+        async def fetchone(self) -> dict[str, Any] | None:
+            return self._one
+
+        async def fetchall(self) -> list[dict[str, Any]]:
+            return []
+
+    class _FakeConn:
+        def cursor(self, **_kwargs: Any) -> _FakeCur:
+            return _FakeCur()
+
+        @asynccontextmanager
+        async def transaction(self) -> Any:
+            yield
+
+    @asynccontextmanager
+    async def _fake_db(_conn: Any = None) -> Any:
+        yield _FakeConn()
+
+    # Case 1: Workspace backend unavailable -> fails BEFORE creating any remote events!
+    g_client_1 = create_autospec(GoogleCalendarMCPClient, instance=True)
+
+    async def _no_backend(_ws_id: str) -> None:
+        events_order.append("resolve_ws_none")
+        return None
+
+    with (
+        patch.object(integrations_db, "get_connection", autospec=True, return_value=SimpleNamespace(access_token="tok-1")),
+        patch.object(tc, "_resolve_tracker_workspace_id", autospec=True, return_value="ws-1"),
+    ):
+        ok1, det1 = await probe._seed_and_verify_drill_fixtures(
+            owner_id=owner_id,
+            conn_row=SimpleNamespace(access_token="tok-1", auth_epoch=1, provider_account_id="sub-1"),
+            effective_calendar_id=test_cal,
+            allowed_test_calendar_ids=[test_cal],
+            google_client=g_client_1,
+            workspace_backend_resolver=_no_backend,
+        )
+    assert ok1 is False and det1["reason"] == "drill_tracker_workspace_backend_unavailable"
+    g_client_1.call_mcp_tool.assert_not_awaited()
+
+    # Case 2: Workspace write fails AFTER creating 2 remote events -> both remote events deleted!
+    backend_fail = create_autospec(SandboxBackend, instance=True)
+    backend_fail.aread_text.return_value = None
+    backend_fail.awrite_text.return_value = False
+
+    async def _ws_fail(_ws_id: str) -> Any:
+        events_order.append("resolve_ws_ok")
+        return backend_fail
+
+    deleted_on_rollback: list[str] = []
+    create_n = 0
+
+    async def _mcp_call(*, access_token: str, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        nonlocal create_n
+        events_order.append(f"mcp:{tool_name}")
+        if tool_name == "create_event":
+            create_n += 1
+            return {"event": {"id": f"ev-drill-{create_n}", "summary": arguments["summary"], "description": arguments["description"]}}
+        if tool_name == "list_events":
+            return {"events": [{"id": "ev-drill-1"}, {"id": "ev-drill-2"}]}
+        if tool_name == "delete_event":
+            deleted_on_rollback.append(arguments["eventId"])
+            return {"deleted": True}
+        raise AssertionError(tool_name)
+
+    g_client_2 = create_autospec(GoogleCalendarMCPClient, instance=True)
+    g_client_2.call_mcp_tool.side_effect = _mcp_call
+
+    with (
+        patch.object(integrations_db, "get_connection", autospec=True, return_value=SimpleNamespace(access_token="tok-1")),
+        patch.object(integrations_db, "record_touch", autospec=True, return_value=None),
+        patch.object(tc, "_resolve_tracker_workspace_id", autospec=True, return_value="ws-1"),
+        patch("src.server.database.pool.get_db_connection", _fake_db),
+    ):
+        ok2, det2 = await probe._seed_and_verify_drill_fixtures(
+            owner_id=owner_id,
+            conn_row=SimpleNamespace(access_token="tok-1", auth_epoch=1, provider_account_id="sub-1"),
+            effective_calendar_id=test_cal,
+            allowed_test_calendar_ids=[test_cal],
+            google_client=g_client_2,
+            workspace_backend_resolver=_ws_fail,
+        )
+    assert ok2 is False and det2["reason"] == "drill_workspace_fixture_write_failed"
+    assert deleted_on_rollback == ["ev-drill-1", "ev-drill-2"]
+    # Verify real PG schema SQL was used (no nonexistent columns or fixed thread_index=1)
+    all_seed_sql = "\n".join(executed_sql)
+    assert "current_status" in all_seed_sql
+    assert "MAX(thread_index)" in all_seed_sql
+    assert "in_progress" in all_seed_sql and "UPDATE conversation_responses SET status = 'completed'" in all_seed_sql
+    assert "user_text, answer_text" in all_seed_sql
+    assert "content_text" not in all_seed_sql
+
+    # Case 3: _verify_drill_post_purge queries real schema columns (metadata::text, user_text, answer_text)
+    executed_sql.clear()
+    now = datetime.now(UTC)
+    fake_ledger = PurgeLedgerRow(
+        purge_id=str(uuid4()),
+        user_id=owner_id,
+        provider="google",
+        service="calendar",
+        oauth_client_id="cid",
+        provider_account_id="sub-1",
+        auth_epoch_upto=1,
+        trigger_reason=TriggerReason.USER_DISCONNECT,
+        local_purge_status=LocalPurgeStatus.COMPLETED,
+        purged_max_turn_by_thread={"22222222-2222-2222-2222-222222222222": {"min_turn": 1, "max_turn": 1}},
+        tracker_reconcile_needed=False,
+        local_completed_at=now,
+        remote_revoke_status=RemoteRevokeStatus.SUCCEEDED,
+        retry_count=0,
+        next_retry_at=None,
+        last_remote_error=None,
+        remote_completed_at=now,
+        disconnected_at=now,
+        completed_at=now,
+        has_revoke_token=False,
+    )
+    backend_clean = create_autospec(SandboxBackend, instance=True)
+    backend_clean.aread_text.return_value = "{}"
+
+    async def _ws_clean(_ws_id: str) -> Any:
+        return backend_clean
+
+    async def _cal_ok(**_kwargs: Any) -> tuple[bool, bool]:
+        return True, True
+
+    async def _followup_ok(**_kwargs: Any) -> tuple[bool, dict[str, Any]]:
+        return True, {"http_status": 200}
+
+    with (
+        patch.object(integrations_db, "get_purge_ledger", autospec=True, return_value=fake_ledger),
+        patch.object(integrations_db, "get_connection", autospec=True, return_value=None),
+        patch("src.server.database.pool.get_db_connection", _fake_db),
+    ):
+        v_ok, _v_det = await probe._verify_drill_post_purge(
+            owner_id=owner_id,
+            purge_id=fake_ledger.purge_id,
+            fixtures={
+                "thread_id": "22222222-2222-2222-2222-222222222222",
+                "workspace_id": "ws-1",
+                "canary": "DRILL_CANARY_XYZ",
+                "managed_event_id": "ev-drill-1",
+                "kept_event_id": "ev-drill-2",
+                "apply_rel_path": "state/richard-earnings/scans/2026-11-28/apply.json",
+            },
+            effective_calendar_id=test_cal,
+            workspace_backend_resolver=_ws_clean,
+            calendar_check_fn=_cal_ok,
+            followup_fn=_followup_ok,
+        )
+    assert v_ok is True
+    verify_sql = "\n".join(executed_sql)
+    assert "metadata::text" in verify_sql
+    assert "user_text LIKE" in verify_sql and "answer_text LIKE" in verify_sql
+    assert "content_text" not in verify_sql
+
+
+@pytest.mark.asyncio
+async def test_r3_h3_disconnect_registration_protects_calendar_and_legacy_gws_fails_closed_all_entrypoints(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex H3:
+    1. Phase 1 disconnect registration immediately sets tracker_reconcile_needed=True.
+    2. bridge._handle_gcal_call (legacy_gws delete_event) fails closed on missing token, 403, 503,
+       or network error — NEVER executing gws delete.
+    3. bridge.handle_tracker_calendar_legacy_gws (admin callback) AND tracker_calendar_router
+       (legacy_gws branch) enforce the same fail-closed check before delete_event.
+    """
+    from fastapi import FastAPI
+    from scripts.dalton import researchdata_bridge as rb
+    from src.dalton.app import tracker_calendar_router as tc_router
+    from src.dalton.integrations import tracker_calendar as tc
+    from src.dalton.sandbox_caller_identity import sign_caller_token
+    from src.dalton.services import user_integrations_lifecycle as lc
+
+    owner_id = "11111111-2222-3333-4444-555555555555"
+    cal_id = "cal-protect-r3@group.calendar.google.com"
+    bridge_tok = "bridge-admin-r3-secret"
+    monkeypatch.setenv("DALTON_ENABLED", "1")
+    monkeypatch.setenv("DALTON_TRACKER_CALENDAR_OWNER_ID", owner_id)
+    monkeypatch.setenv("DALTON_TRACKER_CALENDAR_AUTOMATION_ID", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    monkeypatch.setenv("DALTON_GCAL_BACKEND", "legacy_gws")
+    monkeypatch.setenv("DALTON_GCAL_CALENDAR_ID", cal_id)
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", bridge_tok)
+    monkeypatch.setenv("DALTON_BACKEND_INTERNAL_URL", "http://127.0.0.1:8000")
+
+    # 1. Phase 1 registration immediately sets tracker_reconcile_needed=True
+    insert_spy = create_autospec(integrations_db.insert_purge_ledger)
+
+    class _NoTouchCur:
+        async def __aenter__(self) -> _NoTouchCur:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def execute(self, _sql: str, _params: Any = None) -> None:
+            return None
+
+        async def fetchall(self) -> list[Any]:
+            return []
+
+    class _NoTouchConn:
+        def cursor(self, **_kwargs: Any) -> _NoTouchCur:
+            return _NoTouchCur()
+
+    with patch.object(lc.db, "insert_purge_ledger", insert_spy):
+        await lc._lock_and_register_phase1_tx(
+            _NoTouchConn(),
+            user_id=owner_id,
+            provider="google",
+            service="calendar",
+            oauth_client_id="cid",
+            provider_account_id="sub-1",
+            auth_epoch_upto=1,
+            trigger_reason=TriggerReason.USER_DISCONNECT,
+            remote_revoke_status=RemoteRevokeStatus.PENDING,
+            encrypted_revoke_token=None,
+            tracker_calendar_id=cal_id,
+        )
+    insert_spy.assert_awaited_once()
+    assert insert_spy.await_args.kwargs["tracker_reconcile_needed"] is True
+    assert insert_spy.await_args.kwargs["tracker_calendar_id"] == cal_id
+
+    # 2. Bridge _handle_gcal_call & handle_tracker_calendar_legacy_gws fail closed on missing token / 403 / 503
+    monkeypatch.setenv("DALTON_BRIDGE_USAGE_FILE", str(tmp_path / "usage.json"))
+    empty_env = tmp_path / "bridge.env"
+    empty_env.write_text("", encoding="utf-8")
+    monkeypatch.setenv("DALTON_BRIDGE_ENV_FILE", str(empty_env))
+    bridge = rb.ResearchDataBridge(rb.BridgeConfig())
+    run_spy = create_autospec(bridge._gcal_run)
+    monkeypatch.setattr(bridge, "_gcal_run", run_spy)
+
+    # 2a. Missing caller token -> blocked!
+    resp_notok = await bridge._handle_gcal_call(
+        1, {"route": "gcal", "operation": "delete_event", "event_id": "evt-12345"}, 15, raw_caller_token=None
+    )
+    body_notok = json.loads(resp_notok["result"]["content"][0]["text"])
+    assert body_notok["ok"] is False
+    assert body_notok["error_code"] == "tracker_reconcile_status_unavailable"
+
+    # 2b. Backend returns 403 or 503 -> blocked!
+    for err_status in (403, 503):
+        http_err = create_autospec(httpx.AsyncClient, instance=True)
+        http_err.get.return_value = httpx.Response(err_status, json={"detail": {"code": f"err_{err_status}"}})
+        bridge._gcal_http = http_err
+        resp_err = await bridge._handle_gcal_call(
+            2,
+            {"route": "gcal", "operation": "delete_event", "event_id": "evt-12345"},
+            15,
+            raw_caller_token="signed-tok",
+        )
+        body_err = json.loads(resp_err["result"]["content"][0]["text"])
+        assert body_err["ok"] is False
+        assert body_err["error_code"] == f"err_{err_status}"
+
+        # Same check in admin callback handle_tracker_calendar_legacy_gws!
+        code_cb, payload_cb = await bridge.handle_tracker_calendar_legacy_gws(
+            {"operation": "delete_event", "arguments": {"event_id": "evt-12345"}, "raw_caller_token": "signed-tok"}
+        )
+        assert code_cb == 200
+        assert payload_cb["payload"]["ok"] is False
+
+    run_spy.assert_not_awaited()
+
+    # 3. Backend tracker_calendar_router legacy_gws branch blocks delete_event while disconnect is running
+    app = FastAPI()
+    app.include_router(tc_router.router)
+    raw_tok = sign_caller_token(
+        {
+            "user": owner_id,
+            "workspace": "ws-1",
+            "thread": "t-1",
+            "run_origin": "automation",
+            "run_id": "r-1",
+            "turn_origin_automation_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "automation_execution_id": "exec-1",
+        },
+        admin_token=bridge_tok,
+    )
+    assert raw_tok is not None
+    exec_legacy_spy = create_autospec(tc_router.execute_tracker_calendar_legacy_gws)
+    with (
+        patch.object(tc_router, "require_capability", autospec=True, return_value=None),
+        patch.object(tc_router, "authorize_tracker_calendar_execution", autospec=True, return_value={"ok": True}),
+        patch.object(
+            integrations_db,
+            "list_pending_tracker_reconcile_ledgers",
+            autospec=True,
+            return_value=[{"purge_id": "p-running", "tracker_calendar_id": cal_id, "local_purge_status": "running"}],
+        ),
+        patch.object(integrations_db, "get_connection", autospec=True, return_value=None),
+        patch.object(tc_router, "execute_tracker_calendar_legacy_gws", exec_legacy_spy),
+        patch.object(tc, "has_capability", autospec=True, return_value=True),
+    ):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r_del = await client.post(
+                "/api/v1/dalton/mcp/tracker-calendar",
+                json={"operation": "delete_event", "arguments": {"event_id": "evt-12345"}},
+                headers={
+                    "X-Dalton-Bridge-Token": bridge_tok,
+                    "X-Dalton-Caller-Scope": "per-request",
+                    "X-Dalton-Caller-Token": raw_tok,
+                },
+            )
+    assert r_del.status_code == 200
+    assert r_del.json()["payload"]["ok"] is False
+    assert r_del.json()["payload"]["error_code"] == "tracker_reconcile_owner_disconnected"
+    exec_legacy_spy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_r3_carbon_h1_m4_reconcile_full_chain_via_handle_tools_call_and_purge_ids_required(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Carbon H1 & Codex M4:
+    1. research MCP inputSchema declares purge_ids (array[string]) so PTC tool_generator binds it.
+    2. Real bridge.handle_tools_call('research', ...) passes ROUTE_CONTRACT_SPECS validation for
+       both reconcile_status and reconcile_ack(purge_ids=...).
+    3. reconcile_status strips pending_calendar_ids & connected_calendar_id so raw calendar ID
+       never leaks to sandbox and _gcal_redact never turns it into '[calendar]'.
+    4. End-to-end reconcile_ack with matching DALTON_GCAL_CALENDAR_ID returns 200 cleared;
+       omitting/emptying purge_ids returns 400 purge_ids_required; running purge returns 409.
+    """
+    from fastapi import FastAPI
+    from scripts.dalton import researchdata_bridge as rb
+    from src.dalton.app import tracker_calendar_router as tc_router
+    from src.dalton.sandbox_caller_identity import sign_caller_token
+
+    owner_id = "11111111-2222-3333-4444-555555555555"
+    auto_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    cal_id = "cal-secret-owner@group.calendar.google.com"
+    bridge_tok = "bridge-admin-h1-secret"
+    purge_id_done = str(uuid4())
+    purge_id_running = str(uuid4())
+
+    monkeypatch.setenv("DALTON_ENABLED", "1")
+    monkeypatch.setenv("DALTON_TRACKER_CALENDAR_OWNER_ID", owner_id)
+    monkeypatch.setenv("DALTON_TRACKER_CALENDAR_AUTOMATION_ID", auto_id)
+    monkeypatch.setenv("DALTON_GCAL_CALENDAR_ID", cal_id)
+    monkeypatch.setenv("DALTON_GCAL_BACKEND", "legacy_gws")
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", bridge_tok)
+    monkeypatch.setenv("DALTON_BACKEND_INTERNAL_URL", "http://test")
+    monkeypatch.setenv("DALTON_BRIDGE_USAGE_FILE", str(tmp_path / "usage.json"))
+    empty_env = tmp_path / "bridge.env"
+    empty_env.write_text("", encoding="utf-8")
+    monkeypatch.setenv("DALTON_BRIDGE_ENV_FILE", str(empty_env))
+
+    bridge = rb.ResearchDataBridge(rb.BridgeConfig())
+
+    # 1. Verify tools/list research inputSchema declares purge_ids (array[string])
+    with (
+        patch.object(bridge, "ensure_initialized", autospec=True, return_value={}),
+        patch.object(
+            bridge,
+            "_run_stdio_rpc",
+            autospec=True,
+            return_value=[
+                {
+                    "result": {
+                        "tools": [
+                            {
+                                "name": "research",
+                                "description": "research",
+                                "inputSchema": {"type": "object", "properties": {}},
+                            }
+                        ]
+                    }
+                }
+            ],
+        ),
+    ):
+        patched_tools = await bridge.get_filtered_tools()
+    research_props = patched_tools[0]["inputSchema"]["properties"]
+    assert research_props["purge_ids"]["type"] == "array"
+    assert research_props["purge_ids"]["items"] == {"type": "string"}
+    assert "calendar_id" not in research_props
+    assert "purge_ids" in rb.ROUTE_CONTRACT_SPECS["gcal"]["accepted_params"]
+    assert rb.ROUTE_CONTRACT_SPECS["gcal"]["required_params"]["reconcile_ack"] == ["purge_ids"]
+
+    # 2. Wire real FastAPI tracker_calendar_router behind bridge._gcal_http
+    app = FastAPI()
+    app.include_router(tc_router.router)
+    raw_tok = sign_caller_token(
+        {
+            "user": owner_id,
+            "workspace": "ws-1",
+            "thread": "t-1",
+            "run_origin": "automation",
+            "run_id": "r-1",
+            "turn_origin_automation_id": auto_id,
+            "automation_execution_id": "exec-1",
+        },
+        admin_token=bridge_tok,
+    )
+    assert raw_tok is not None
+
+    now = datetime.now(UTC)
+    reconnected_row = IntegrationRow(
+        user_id=owner_id,
+        provider="google",
+        service="calendar",
+        oauth_client_id="cid",
+        provider_account_id="sub-1",
+        provider_union_id=None,
+        provider_email="owner@example.com",
+        granted_scopes=f"{GOOGLE_SCOPE_CALENDAR_LIST_RO} {GOOGLE_SCOPE_CALENDAR_EVENTS}",
+        status=IntegrationStatus.CONNECTED,
+        auth_epoch=2,
+        authorized_at=now,
+        token_generation=1,
+        refresh_inflight_gen=None,
+        refresh_started_at=None,
+        expires_at=now + timedelta(hours=1),
+        last_refresh_at=now,
+        needs_reauth_at=None,
+        last_error_code=None,
+        reauth_notified_at=None,
+        preferences={"tracker_calendar_id": cal_id},
+        created_at=now,
+        updated_at=now,
+        has_access_token=True,
+        has_refresh_token=True,
+    )
+    clear_spy = create_autospec(integrations_db.clear_pending_tracker_reconcile, return_value=1)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as asgi_client:
+        bridge._gcal_http = asgi_client
+        with (
+            patch.object(tc_router, "require_capability", autospec=True, return_value=None),
+            patch.object(tc_router, "authorize_tracker_calendar_execution", autospec=True, return_value={"ok": True}),
+            patch.object(
+                integrations_db,
+                "list_pending_tracker_reconcile_ledgers",
+                autospec=True,
+                return_value=[
+                    {"purge_id": purge_id_done, "tracker_calendar_id": cal_id, "local_purge_status": "completed"}
+                ],
+            ),
+            patch.object(integrations_db, "get_connection", autospec=True, return_value=reconnected_row),
+            patch.object(integrations_db, "clear_pending_tracker_reconcile", clear_spy),
+        ):
+            # 2a. End-to-end handle_tools_call for reconcile_status
+            res_status = await bridge.handle_tools_call(
+                10,
+                {
+                    "name": "research",
+                    "arguments": {"route": "gcal", "operation": "reconcile_status"},
+                },
+                raw_caller_token=raw_tok,
+            )
+            status_body = json.loads(res_status["result"]["content"][0]["text"])
+            assert status_body["ok"] is True
+            s_data = status_body["data"]
+            assert s_data["tracker_reconcile_needed"] is True
+            assert s_data["pending_purge_ids"] == [purge_id_done]
+            assert s_data["can_reconcile_and_ack"] is True
+            # Calendar ID MUST be stripped before entering sandbox!
+            assert "pending_calendar_ids" not in s_data
+            assert "connected_calendar_id" not in s_data
+            assert cal_id not in json.dumps(status_body)
+            assert "[calendar]" not in json.dumps(status_body)
+
+            # 2b. End-to-end handle_tools_call for reconcile_ack with purge_ids -> succeeds (no 409 '[calendar]'!)
+            res_ack = await bridge.handle_tools_call(
+                11,
+                {
+                    "name": "research",
+                    "arguments": {
+                        "route": "gcal",
+                        "operation": "reconcile_ack",
+                        "purge_ids": [purge_id_done],
+                    },
+                },
+                raw_caller_token=raw_tok,
+            )
+            ack_body = json.loads(res_ack["result"]["content"][0]["text"])
+            assert ack_body["ok"] is True
+            assert ack_body["data"]["tracker_reconcile_cleared"] is True
+            clear_spy.assert_awaited_once_with(owner_id, purge_ids=[purge_id_done])
+
+            # 2c. Direct POST /reconcile-ack omitting purge_ids -> 400 purge_ids_required
+            r_empty = await asgi_client.post(
+                "/api/v1/dalton/mcp/tracker-calendar/reconcile-ack",
+                json={},
+                headers={
+                    "X-Dalton-Bridge-Token": bridge_tok,
+                    "X-Dalton-Caller-Scope": "per-request",
+                    "X-Dalton-Caller-Token": raw_tok,
+                },
+            )
+            assert r_empty.status_code == 400
+            assert r_empty.json()["detail"]["code"] == "purge_ids_required"
+
+        # 2d. Direct POST /reconcile-ack targeting still-running ledger -> 409 tracker_purge_still_running
+        with (
+            patch.object(tc_router, "require_capability", autospec=True, return_value=None),
+            patch.object(tc_router, "authorize_tracker_calendar_execution", autospec=True, return_value={"ok": True}),
+            patch.object(
+                integrations_db,
+                "list_pending_tracker_reconcile_ledgers",
+                autospec=True,
+                return_value=[
+                    {"purge_id": purge_id_running, "tracker_calendar_id": cal_id, "local_purge_status": "running"}
+                ],
+            ),
+            patch.object(integrations_db, "get_connection", autospec=True, return_value=reconnected_row),
+        ):
+            r_run = await asgi_client.post(
+                "/api/v1/dalton/mcp/tracker-calendar/reconcile-ack",
+                json={"purge_ids": [purge_id_running]},
+                headers={
+                    "X-Dalton-Bridge-Token": bridge_tok,
+                    "X-Dalton-Caller-Scope": "per-request",
+                    "X-Dalton-Caller-Token": raw_tok,
+                },
+            )
+            assert r_run.status_code == 409
+            assert r_run.json()["detail"]["code"] == "tracker_purge_still_running"
+
+
+@pytest.mark.asyncio
+async def test_r3_m4_watchlist_clear_shares_flock_and_never_writes_raw_calendar_id(
+    tmp_path: Path,
+) -> None:
+    """Codex M4 & Carbon H1: clear_tracker_workspace_event_ids acquires watchlist.json.lock
+    via aexecute (the same flock held by richard_earnings._save_watchlist), bumps
+    watchlist_version, and strips any tracker_reconcile_calendar_id so raw calendar ID never
+    enters the sandbox filesystem.
+    """
+    from src.dalton.integrations import tracker_calendar as tc
+
+    ws_root = tmp_path / "ws_flock"
+    (ws_root / "state" / "richard-earnings").mkdir(parents=True)
+    wl_path = ws_root / "state" / "richard-earnings" / "watchlist.json"
+    wl_path.write_text(
+        json.dumps(
+            {
+                "watchlist_version": 4,
+                "tracker_reconcile_calendar_id": "leaked-cal-id@group.calendar.google.com",
+                "confirmed": [{"ticker": "NVDA", "calendar_event_id": "ev-nvda-1"}],
+                "pending": [],
+                "reported": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    backend = create_autospec(SandboxBackend, instance=True)
+    backend.normalize_path.side_effect = lambda p: p if p.startswith("/") else str(ws_root / p)
+    backend.als.return_value = {"entries": [{"path": "watchlist.json"}]}
+    backend.aglob.return_value = {"matches": []}
+
+    executed_cmds: list[str] = []
+
+    async def _aexec(cmd: str) -> SimpleNamespace:
+        executed_cmds.append(cmd)
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=str(ws_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        return SimpleNamespace(
+            exit_code=int(proc.returncode or 0),
+            output=(out_b + err_b).decode("utf-8", errors="replace"),
+        )
+
+    backend.aexecute.side_effect = _aexec
+    ok = await tc.clear_tracker_workspace_event_ids(
+        backend=backend,
+        mark_reconcile_needed=True,
+        purge_id="purge-flock-1",
+        calendar_id="secret-cal-999@group.calendar.google.com",
+    )
+    assert ok is True
+    assert len(executed_cmds) == 1
+    assert "watchlist.json.lock" in executed_cmds[0]
+    assert (ws_root / "state" / "richard-earnings" / "watchlist.json.lock").exists()
+    saved_text = wl_path.read_text(encoding="utf-8")
+    assert "secret-cal-999" not in saved_text
+    assert "leaked-cal-id" not in saved_text
+    saved = json.loads(saved_text)
+    assert saved["watchlist_version"] == 5
+    assert saved["tracker_cleared_at_version"] == 5
+    assert saved["confirmed"][0]["calendar_event_id"] is None
+    assert saved["tracker_reconcile_needed"] is True
+    assert "tracker_reconcile_calendar_id" not in saved
+
+
+@pytest.mark.asyncio
+async def test_r3_m3_carbon_l1_remote_delete_cutoff_and_post_commit_revoke_deferral(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex M3 & Carbon L1:
+    1. delete_tracker_remote_managed_events(..., created_before=cutoff) deletes managed events
+       created at/before disconnect time and preserves managed events created AFTER disconnect.
+    2. run_local_purge commit SQL defers next_retry_at by 60 seconds for pending Google revokes
+       when run_post_commit_tracker_remote is True so the background revoke loop cannot revoke
+       the Google token mid-cleanup.
+    """
+    from src.dalton.integrations import tracker_calendar as tc
+
+    cutoff = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
+    cal_id = "cal-cutoff-r3@group.calendar.google.com"
+    snap = tc.TrackerPurgeSnapshot(
+        user_id="u-cutoff",
+        auth_epoch=1,
+        calendar_id=cal_id,
+        granted_scopes=f"{GOOGLE_SCOPE_CALENDAR_LIST_RO} {GOOGLE_SCOPE_CALENDAR_EVENTS}",
+        has_write_scope=True,
+        access_token="ya29.valid",
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+        oauth_client_id="cid",
+        provider_account_id="sub-1",
+    )
+
+    deleted_ids: list[str] = []
+    g_client = create_autospec(GoogleCalendarMCPClient, instance=True)
+
+    async def _mcp(*, access_token: str, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if tool_name == "list_events":
+            return {
+                "events": [
+                    {
+                        "id": "ev-before-disconnect",
+                        "summary": "NVIDIA (NVDA) Earnings — Q4 [AMC]",
+                        "description": f"old\n{tc.TRACKER_GCAL_MARKER}",
+                        "created": "2026-11-28T11:59:59Z",
+                    },
+                    {
+                        "id": "ev-after-disconnect",
+                        "summary": "Apple (AAPL) Earnings — Q1 [AMC]",
+                        "description": f"newly recreated\n{tc.TRACKER_GCAL_MARKER}",
+                        "created": "2026-11-28T12:00:05Z",
+                    },
+                ]
+            }
+        if tool_name == "delete_event":
+            deleted_ids.append(arguments["eventId"])
+            return {"deleted": True}
+        raise AssertionError(tool_name)
+
+    g_client.call_mcp_tool.side_effect = _mcp
+    ok = await tc.delete_tracker_remote_managed_events(
+        snapshot=snap,
+        google_client=g_client,
+        created_before=cutoff,
+    )
+    assert ok is True
+    assert deleted_ids == ["ev-before-disconnect"]
+
+    # Part 2: Verify run_local_purge commit SQL defers pending Google revoke next_retry_at by 60s
+    owner_id = "11111111-2222-3333-4444-555555555555"
+    monkeypatch.setenv("DALTON_TRACKER_CALENDAR_OWNER_ID", owner_id)
+    purge_id = str(uuid4())
+    ledger = PurgeLedgerRow(
+        purge_id=purge_id,
+        user_id=owner_id,
+        provider="google",
+        service="calendar",
+        oauth_client_id="cid",
+        provider_account_id="sub-1",
+        auth_epoch_upto=1,
+        trigger_reason=TriggerReason.USER_DISCONNECT,
+        local_purge_status=LocalPurgeStatus.RUNNING,
+        purged_max_turn_by_thread={},
+        tracker_reconcile_needed=True,
+        tracker_calendar_id=cal_id,
+        local_completed_at=None,
+        remote_revoke_status=RemoteRevokeStatus.PENDING,
+        retry_count=0,
+        next_retry_at=cutoff,
+        last_remote_error=None,
+        remote_completed_at=None,
+        disconnected_at=cutoff,
+        completed_at=None,
+        has_revoke_token=True,
+    )
+
+    executed_sql: list[tuple[str, Any]] = []
+
+    class _Cur:
+        async def __aenter__(self) -> _Cur:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def execute(self, sql: str, params: Any = None) -> None:
+            executed_sql.append((" ".join(sql.split()), params))
+
+        async def fetchone(self) -> dict[str, Any] | None:
+            return {"local_purge_status": "running", "local_purge_attempt_gen": 1}
+
+        async def fetchall(self) -> list[Any]:
+            return []
+
+    class _Conn:
+        def cursor(self, **_kwargs: Any) -> _Cur:
+            return _Cur()
+
+        @asynccontextmanager
+        async def transaction(self) -> Any:
+            yield
+
+    @asynccontextmanager
+    async def _db(_conn: Any = None) -> Any:
+        yield _Conn()
+
+    async def _local_handler(_ledger: Any, *, snapshot: Any = None, expected_calendar_id: Any = None, include_remote: bool = True) -> bool:
+        assert include_remote is False
+        return True
+
+    post_commit_spy = create_autospec(tc.run_tracker_remote_cleanup_post_commit, return_value=True)
+    with (
+        patch.object(purge_mod.db, "get_purge_ledger", autospec=True, return_value=ledger),
+        patch.object(purge_mod.db, "delete_approvals_for_disconnect", autospec=True, return_value=0),
+        patch.object(purge_mod, "_verify_purge_attempt_and_thread_blocked_tx", autospec=True, return_value=True),
+        patch.object(purge_mod, "get_tracker_purge_handler", autospec=True, return_value=_local_handler),
+        patch.object(purge_mod, "get_db_connection", _db),
+        patch.object(tc, "run_tracker_remote_cleanup_post_commit", post_commit_spy),
+    ):
+        rep = await purge_mod.run_local_purge(
+            purge_id,
+            _lock_held=True,
+            _claimed_attempt_gen=1,
+            tracker_snapshot=snap,
+            expected_tracker_calendar_id=cal_id,
+        )
+    assert rep.tracker_reconcile_needed is False
+    post_commit_spy.assert_awaited_once()
+    defer_updates = [
+        (sql, params)
+        for sql, params in executed_sql
+        if "INTERVAL '60 seconds'" in sql and "UPDATE dalton_integration_purge_ledger" in sql
+    ]
+    # Both the ledger's own commit UPDATE and sibling Google pending-revoke deferral ran!
+    assert len(defer_updates) == 2
+    assert defer_updates[0][1]["defer_revoke"] is True
+
+
+@pytest.mark.asyncio
+async def test_r3_m5_feishu_mail_callback_and_refresh_reject_send_write_scopes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex M5: Feishu personal mail OAuth callback and single-flight refresh MUST refuse
+    to save tokens containing send/write scopes (e.g. mail:user_mailbox.message:send),
+    transitioning refresh rows to needs_reauth with code='unexpected_write_scopes'.
+    """
+    from src.dalton.integrations.constants import (
+        FEISHU_MAIL_READONLY_SCOPES,
+        FEISHU_MAIL_SEND_SCOPE,
+        is_feishu_mail_write_scope,
+    )
+    from src.dalton.integrations.oauth_clients import FeishuOAuthClient
+
+    # 1. Scope classification
+    for ro in FEISHU_MAIL_READONLY_SCOPES:
+        assert is_feishu_mail_write_scope(ro) is False
+    assert is_feishu_mail_write_scope(FEISHU_MAIL_SEND_SCOPE) is True
+    assert is_feishu_mail_write_scope("mail:user_mailbox.folder:write") is True
+    assert is_feishu_mail_write_scope("mail:user_mailbox.message") is True
+
+    # 2. Callback rejects Feishu token containing mail:user_mailbox.message:send
+    monkeypatch.setenv("DALTON_ENABLED", "1")
+    monkeypatch.setenv("DALTON_AUTH_MODE", "oss")
+    monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-key-feishu-r3")
+    now = datetime.now(UTC)
+    ro_str = " ".join(FEISHU_MAIL_READONLY_SCOPES)
+    state_row = OAuthStateRow(
+        state_hash="hf1",
+        user_id="user-f1",
+        auth_mode="oss",
+        session_id=None,
+        user_email=None,
+        provider="feishu",
+        service="mail",
+        oauth_client_id="cli_feishu_mail_r3",
+        intent="connect",
+        code_verifier="verifier-f1",
+        requested_scopes=ro_str,
+        redirect_uri="https://dalton.example.com/api/v1/dalton/integrations/feishu/callback",
+        return_to="/settings?tab=integrations",
+        expires_at=now + timedelta(minutes=5),
+        created_at=now,
+    )
+    f_client = create_autospec(FeishuOAuthClient, instance=True)
+    f_client.exchange_code.return_value = OAuthTokenResponse(
+        access_token="u-feishu-send-at",
+        refresh_token="ur-feishu-send-rt",
+        expires_in=7200,
+        expires_at=now + timedelta(hours=2),
+        scope=f"{ro_str} {FEISHU_MAIL_SEND_SCOPE}",
+    )
+    f_client.get_user_info.return_value = SimpleNamespace(
+        open_id="ou_f1",
+        union_id="on_f1",
+        email="f1@example.com",
+    )
+    finalize_spy = create_autospec(oauth_mod._finalize_connection)
+    with (
+        patch.object(oauth_mod, "_claim_feishu_oauth_state_coordinated", autospec=True, return_value=(state_row, False)),
+        patch.object(oauth_mod, "require_personal_integration_capability", autospec=True, return_value=CapabilityId.FEISHU_MAIL),
+        patch.object(oauth_mod, "_load_provider_oauth_credentials", autospec=True, return_value=(state_row.oauth_client_id, "secret")),
+        patch.object(oauth_mod, "_verify_original_session_for_callback", autospec=True, return_value=None),
+        patch.object(integrations_db, "has_running_local_purge_for_service", autospec=True, return_value=False),
+        patch.object(integrations_db, "delete_oauth_state", autospec=True, return_value=None),
+        patch.object(oauth_mod, "_finalize_connection", finalize_spy),
+    ):
+        res = await oauth_mod.handle_oauth_callback(
+            provider="feishu",
+            code="feishu-code-1",
+            state="raw-state-f1",
+            feishu_client=f_client,
+        )
+    assert res.status == "error"
+    assert res.error_code == "unexpected_write_scopes"
+    finalize_spy.assert_not_awaited()
+
+    # 3. Refresh commit rejects Feishu mail token returning historical send scope -> needs_reauth, NO token saved
+    feishu_row = IntegrationRow(
+        user_id="user-f1",
+        provider="feishu",
+        service="mail",
+        oauth_client_id="cli_feishu_mail_r3",
+        provider_account_id="ou_f1",
+        provider_union_id="on_f1",
+        provider_email="f1@example.com",
+        granted_scopes=ro_str,
+        status=IntegrationStatus.CONNECTED,
+        auth_epoch=1,
+        authorized_at=now,
+        token_generation=2,
+        refresh_inflight_gen=None,
+        refresh_started_at=None,
+        expires_at=now + timedelta(minutes=5),
+        last_refresh_at=now,
+        needs_reauth_at=None,
+        last_error_code=None,
+        reauth_notified_at=None,
+        preferences={},
+        created_at=now,
+        updated_at=now,
+        has_access_token=True,
+        has_refresh_token=True,
+    )
+    executed_sql: list[str] = []
+
+    class _TxCur:
+        async def __aenter__(self) -> _TxCur:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def execute(self, sql: str, _params: Any = None) -> None:
+            executed_sql.append(" ".join(sql.split()))
+
+    class _TxConn:
+        def cursor(self, **_kwargs: Any) -> _TxCur:
+            return _TxCur()
+
+        @asynccontextmanager
+        async def transaction(self) -> Any:
+            yield
+
+    @asynccontextmanager
+    async def _fake_db(_conn: Any = None) -> Any:
+        yield _TxConn()
+
+    with (
+        patch.object(oauth_mod, "get_db_connection", _fake_db),
+        patch.object(integrations_db, "get_connection", autospec=True, return_value=feishu_row),
+    ):
+        with pytest.raises(oauth_mod.IntegrationNeedsReauthError) as reauth_exc:
+            await oauth_mod._commit_refresh_success_tx(
+                user_id="user-f1",
+                provider="feishu",
+                service="mail",
+                start_client_id=feishu_row.oauth_client_id,
+                start_sub=feishu_row.provider_account_id,
+                start_auth_epoch=feishu_row.auth_epoch,
+                start_token_gen=feishu_row.token_generation,
+                token_resp=OAuthTokenResponse(
+                    access_token="u-new-send-at",
+                    refresh_token="ur-new-send-rt",
+                    expires_in=7200,
+                    expires_at=now + timedelta(hours=2),
+                    scope=f"{ro_str} {FEISHU_MAIL_SEND_SCOPE}",
+                ),
+                required_scopes=None,
+            )
+
+    assert reauth_exc.value.code == "unexpected_write_scopes"
     assert any("status = 'needs_reauth'" in s and "unexpected_write_scopes" in s for s in executed_sql)
     assert not any("pgp_sym_encrypt" in s for s in executed_sql)
     assert not any("granted_scopes =" in s for s in executed_sql)

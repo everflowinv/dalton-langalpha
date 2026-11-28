@@ -17,8 +17,9 @@ import logging
 import os
 import shlex
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, runtime_checkable
+from uuid import uuid4
 
 from psycopg.rows import dict_row
 
@@ -48,6 +49,9 @@ class StaleDigestWriteError(RuntimeError):
 class DigestWriteGuard(Protocol):
     """Conditional publish fence checked before sandbox file writes and around DB index updates."""
 
+    expected_version: int
+    writer_gen: int
+
     async def verify_before_file_write(self, *, date_et: str) -> None: ...
 
     def mark_file_write_started(self, *, date_et: str) -> None: ...
@@ -55,6 +59,108 @@ class DigestWriteGuard(Protocol):
     def atomic_db_index_tx(
         self, *, date_et: str
     ) -> AbstractAsyncContextManager[Any]: ...
+
+
+_DIGEST_FENCE_STALE_EXIT = 42
+_DIGEST_FENCE_SCRIPT = (
+    "import fcntl, os, sys\n"
+    "action, target, tmp_path = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+    "my_ver, my_gen = int(sys.argv[4]), int(sys.argv[5])\n"
+    "parent = os.path.dirname(target) or '.'\n"
+    "base = os.path.basename(target)\n"
+    "os.makedirs(parent, exist_ok=True)\n"
+    "lock_path = os.path.join(parent, f'.{base}.digest-lock')\n"
+    "gen_path = os.path.join(parent, f'.{base}.digest-gen')\n"
+    "def _rm_tmp():\n"
+    "    if tmp_path:\n"
+    "        try:\n"
+    "            os.unlink(tmp_path)\n"
+    "        except FileNotFoundError:\n"
+    "            pass\n"
+    "with open(lock_path, 'a+', encoding='utf-8') as lfh:\n"
+    "    fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)\n"
+    "    try:\n"
+    "        cur_ver, cur_gen = 0, 0\n"
+    "        if os.path.exists(gen_path):\n"
+    "            try:\n"
+    "                parts = open(gen_path, 'r', encoding='utf-8').read().strip().split()\n"
+    "                if len(parts) >= 2:\n"
+    "                    cur_ver, cur_gen = int(parts[0]), int(parts[1])\n"
+    "            except Exception:\n"
+    "                cur_ver, cur_gen = 0, 0\n"
+    "        if my_ver < cur_ver or my_gen < cur_gen:\n"
+    "            _rm_tmp()\n"
+    "            sys.stdout.write('DIGEST_FENCE_STALE\\n')\n"
+    "            sys.exit(42)\n"
+    "        if action == 'write':\n"
+    "            os.replace(tmp_path, target)\n"
+    "        elif action == 'remove':\n"
+    "            try:\n"
+    "                os.unlink(target)\n"
+    "            except FileNotFoundError:\n"
+    "                pass\n"
+    "        else:\n"
+    "            raise ValueError(f'unknown action: {action}')\n"
+    "        gen_tmp = f'{gen_path}.tmp.{os.getpid()}'\n"
+    "        with open(gen_tmp, 'w', encoding='utf-8') as gfh:\n"
+    "            gfh.write(f'{my_ver} {my_gen}\\n')\n"
+    "            gfh.flush()\n"
+    "            os.fsync(gfh.fileno())\n"
+    "        os.replace(gen_tmp, gen_path)\n"
+    "        sys.stdout.write('DIGEST_FENCE_OK\\n')\n"
+    "    except SystemExit:\n"
+    "        raise\n"
+    "    except Exception:\n"
+    "        _rm_tmp()\n"
+    "        raise\n"
+    "    finally:\n"
+    "        fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)\n"
+)
+
+
+def _resolve_sandbox_target_path(backend: Any, rel_path: str) -> str:
+    if hasattr(backend, "normalize_path"):
+        norm = backend.normalize_path(rel_path)
+        if isinstance(norm, str) and norm:
+            return norm
+    return rel_path
+
+
+async def _atomic_fenced_publish_on_backend(
+    backend: Any,
+    *,
+    action: str,
+    target_path: str,
+    tmp_path: str,
+    expected_version: int,
+    writer_gen: int,
+    date_et: str,
+    rel_path: str,
+) -> None:
+    cmd = " ".join(
+        [
+            "python3",
+            "-c",
+            shlex.quote(_DIGEST_FENCE_SCRIPT),
+            shlex.quote(action),
+            shlex.quote(target_path),
+            shlex.quote(tmp_path),
+            str(int(expected_version)),
+            str(int(writer_gen)),
+        ]
+    )
+    res = await backend.aexecute(cmd)
+    exit_code = int(getattr(res, "exit_code", 1) or 0)
+    if exit_code == _DIGEST_FENCE_STALE_EXIT:
+        raise StaleDigestWriteError(
+            f"Aborted stale digest sandbox {action} for date_et={date_et} path={rel_path} "
+            f"(version={expected_version}, writer_gen={writer_gen})",
+            file_dirty=False,
+        )
+    if exit_code != 0:
+        raise RuntimeError(
+            f"Backend fenced digest {action} failed for {rel_path} (exit_code={exit_code})"
+        )
 
 
 def archive_owner_user_id() -> str:
@@ -271,21 +377,56 @@ async def write_conversation_file_to_backend(
     assert_no_advisory_lock_held("conversations.write_digest_sandbox")
     eff_date = str(date_et or "")
     if write_guard is not None:
+        if not hasattr(eff_backend, "aexecute"):
+            raise RuntimeError(
+                f"Backend {type(eff_backend).__name__} cannot atomically fence conversation digest "
+                f"{rel_path}: no synchronous exec"
+            )
         await write_guard.verify_before_file_write(date_et=eff_date)
-        write_guard.mark_file_write_started(date_et=eff_date)
-
-    if hasattr(eff_backend, "awrite_text"):
-        wrote = await eff_backend.awrite_text(rel_path, md_text)
-        if wrote is False:
-            raise RuntimeError(f"Backend awrite_text failed for {rel_path}")
-    elif hasattr(eff_backend, "awrite"):
-        await eff_backend.awrite(rel_path, md_text)
-    elif hasattr(eff_backend, "write"):
-        eff_backend.write(rel_path, md_text)
-    else:
-        raise RuntimeError(
-            f"Filesystem backend {type(eff_backend).__name__} does not support writing {rel_path}"
+        p = PurePosixPath(rel_path)
+        tmp_name = (
+            f".{p.name}.digest-tmp.{int(write_guard.expected_version)}."
+            f"{int(write_guard.writer_gen)}.{uuid4().hex[:8]}"
         )
+        tmp_rel_path = str(p.parent / tmp_name) if str(p.parent) not in ("", ".") else tmp_name
+        if hasattr(eff_backend, "awrite_text"):
+            wrote = await eff_backend.awrite_text(tmp_rel_path, md_text)
+            if wrote is False:
+                raise RuntimeError(f"Backend awrite_text failed for {tmp_rel_path}")
+        elif hasattr(eff_backend, "awrite"):
+            await eff_backend.awrite(tmp_rel_path, md_text)
+        elif hasattr(eff_backend, "write"):
+            eff_backend.write(tmp_rel_path, md_text)
+        else:
+            raise RuntimeError(
+                f"Filesystem backend {type(eff_backend).__name__} does not support writing {rel_path}"
+            )
+        target_path = _resolve_sandbox_target_path(eff_backend, rel_path)
+        tmp_target_path = _resolve_sandbox_target_path(eff_backend, tmp_rel_path)
+        await _atomic_fenced_publish_on_backend(
+            eff_backend,
+            action="write",
+            target_path=target_path,
+            tmp_path=tmp_target_path,
+            expected_version=int(write_guard.expected_version),
+            writer_gen=int(write_guard.writer_gen),
+            date_et=eff_date,
+            rel_path=rel_path,
+        )
+        write_guard.mark_file_write_started(date_et=eff_date)
+    else:
+        if hasattr(eff_backend, "awrite_text"):
+            wrote = await eff_backend.awrite_text(rel_path, md_text)
+            if wrote is False:
+                raise RuntimeError(f"Backend awrite_text failed for {rel_path}")
+        elif hasattr(eff_backend, "awrite"):
+            await eff_backend.awrite(rel_path, md_text)
+        elif hasattr(eff_backend, "write"):
+            eff_backend.write(rel_path, md_text)
+        else:
+            raise RuntimeError(
+                f"Filesystem backend {type(eff_backend).__name__} does not support writing {rel_path}"
+            )
 
     if workspace_id:
         md_bytes = md_text.encode("utf-8")
@@ -338,17 +479,24 @@ async def remove_conversation_file_from_backend(
     eff_date = str(date_et or "")
     if hasattr(eff_backend, "aexecute"):
         assert_no_advisory_lock_held("conversations.remove_digest_sandbox")
+        target_path = _resolve_sandbox_target_path(eff_backend, rel_path)
         if write_guard is not None:
             await write_guard.verify_before_file_write(date_et=eff_date)
+            await _atomic_fenced_publish_on_backend(
+                eff_backend,
+                action="remove",
+                target_path=target_path,
+                tmp_path="",
+                expected_version=int(write_guard.expected_version),
+                writer_gen=int(write_guard.writer_gen),
+                date_et=eff_date,
+                rel_path=rel_path,
+            )
             write_guard.mark_file_write_started(date_et=eff_date)
-        target_path = rel_path
-        if hasattr(eff_backend, "normalize_path"):
-            norm = eff_backend.normalize_path(rel_path)
-            if isinstance(norm, str) and norm:
-                target_path = norm
-        res = await eff_backend.aexecute(f"rm -f {shlex.quote(target_path)}")
-        if int(getattr(res, "exit_code", 1) or 0) != 0:
-            raise RuntimeError(f"Backend rm -f failed for {rel_path}")
+        else:
+            res = await eff_backend.aexecute(f"rm -f {shlex.quote(target_path)}")
+            if int(getattr(res, "exit_code", 1) or 0) != 0:
+                raise RuntimeError(f"Backend rm -f failed for {rel_path}")
     else:
         raise RuntimeError(
             f"Backend cannot delete conversation digest {rel_path}: no synchronous exec"

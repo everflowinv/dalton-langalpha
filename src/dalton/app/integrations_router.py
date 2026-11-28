@@ -808,7 +808,33 @@ async def disconnect_personal_integration_service_endpoint(
                 },
             )
         prod_cal = os.getenv("DALTON_PROD_GCAL_CALENDAR_ID", "").strip()
-        if prod_cal and bound_cal_id == prod_cal:
+        if not prod_cal:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "drill_prod_calendar_exclusion_required",
+                    "message": "必须配置 DALTON_PROD_GCAL_CALENDAR_ID 生产日历排除项后才允许执行演练断开。",
+                },
+            )
+        raw_allow = os.getenv("DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS", "").strip()
+        allowed_cals = {p.strip() for p in raw_allow.split(",") if p.strip()}
+        if not allowed_cals:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "drill_allowlist_required",
+                    "message": "必须配置非空的 DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS 测试日历白名单后才允许执行演练断开。",
+                },
+            )
+        if prod_cal in allowed_cals:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "drill_prod_calendar_in_allowlist",
+                    "message": "DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS 不得包含生产日历 ID。",
+                },
+            )
+        if bound_cal_id == prod_cal:
             raise HTTPException(
                 status_code=403,
                 detail={
@@ -816,17 +842,14 @@ async def disconnect_personal_integration_service_endpoint(
                     "message": "拒绝针对生产日历执行演练断开。",
                 },
             )
-        raw_allow = os.getenv("DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS", "").strip()
-        if raw_allow:
-            allowed_cals = {p.strip() for p in raw_allow.split(",") if p.strip()}
-            if allowed_cals and bound_cal_id not in allowed_cals:
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "code": "drill_calendar_not_in_allowlist",
-                        "message": "目标日历未登记在 DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS 白名单中。",
-                    },
-                )
+        if bound_cal_id not in allowed_cals:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "drill_calendar_not_in_allowlist",
+                    "message": "目标日历未登记在 DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS 白名单中。",
+                },
+            )
 
     effective_mode = "local_only" if norm_provider == "feishu" else mode
     purge_id = await begin_disconnect(

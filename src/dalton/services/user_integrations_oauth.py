@@ -74,6 +74,7 @@ from src.dalton.integrations.constants import (
     PENDING_CONFIRMATION_TTL_SECONDS,
     build_integration_redirect_uri,
     get_connector_spec,
+    is_feishu_mail_write_scope,
     is_google_calendar_write_scope,
     is_google_mail_write_scope,
     scope_satisfied,
@@ -620,6 +621,19 @@ def _allowed_google_scopes_for_account(
         for scope in _parse_scopes(row.granted_scopes):
             allowed.add(scope)
     return allowed
+
+
+def _unexpected_feishu_mail_write_scopes(
+    granted_scopes: Collection[str],
+) -> list[str]:
+    """Return any Feishu personal mail send/write/full-access scopes (forbidden in read-only Step 1)."""
+    return sorted(
+        {
+            str(raw).strip()
+            for raw in granted_scopes
+            if str(raw).strip() and is_feishu_mail_write_scope(str(raw).strip())
+        }
+    )
 
 
 def _unexpected_google_write_scopes(
@@ -2275,6 +2289,25 @@ async def handle_oauth_callback(
                         "请先在 Google 账号权限页撤销旧授权后再重新连接。"
                     ),
                 )
+        elif norm_provider == "feishu" and state_row.service == "mail":
+            unexpected_feishu_writes = _unexpected_feishu_mail_write_scopes(granted_list)
+            if unexpected_feishu_writes:
+                abandon_reason = "callback_unexpected_write_scopes"
+                logger.warning(
+                    "[integration-oauth] rejecting feishu/mail callback with unexpected write scopes (count=%d)",
+                    len(unexpected_feishu_writes),
+                )
+                return OAuthCallbackResult(
+                    status="error",
+                    provider=norm_provider,
+                    service=state_row.service,
+                    return_to=safe_return_to,
+                    error_code="unexpected_write_scopes",
+                    error_message=(
+                        "飞书返回了超出只读档位的发信/写入权限，为安全起见本次连接未保存；"
+                        "请先在飞书撤销旧授权后再重新连接只读权限。"
+                    ),
+                )
 
         service_prefs, partial_grant = _converge_preferences_for_scopes(
             norm_provider,
@@ -3301,6 +3334,63 @@ async def _commit_refresh_success_tx(
                         )
                 deferred_exc = IntegrationNeedsReauthError(
                     "Google 刷新返回了超出原授权范围的写入权限，已拒绝保存，请重新授权。",
+                    code="unexpected_write_scopes",
+                )
+                return
+
+        if provider == "feishu" and cur.service == "mail":
+            effective_feishu_scopes = (
+                _parse_scopes(token_resp.scope)
+                if token_resp.scope
+                else _parse_scopes(cur.granted_scopes)
+            )
+            unexpected_feishu_refresh = _unexpected_feishu_mail_write_scopes(
+                effective_feishu_scopes
+            )
+            if unexpected_feishu_refresh:
+                logger.warning(
+                    "[integration-oauth] rejecting feishu/mail refresh with unexpected write scopes (count=%d)",
+                    len(unexpected_feishu_refresh),
+                )
+                async with tx_conn.cursor() as cur_sql:
+                    for target, c_epoch, c_tok_gen, c_att_gen in rows_to_update:
+                        attempt_clause = (
+                            "AND refresh_attempt_gen = %(expected_attempt_gen)s"
+                            if c_att_gen is not None
+                            else ""
+                        )
+                        await cur_sql.execute(
+                            f"""
+                            UPDATE dalton_user_integrations
+                            SET refresh_inflight_gen = NULL,
+                                refresh_started_at = NULL,
+                                refresh_inflight_until = NULL,
+                                status = 'needs_reauth',
+                                needs_reauth_at = COALESCE(needs_reauth_at, NOW()),
+                                last_error_code = 'unexpected_write_scopes',
+                                updated_at = NOW()
+                            WHERE user_id = %(user_id)s
+                              AND provider = 'feishu'
+                              AND service = %(service)s
+                              AND oauth_client_id = %(client_id)s
+                              AND provider_account_id = %(sub)s
+                              AND auth_epoch = %(auth_epoch)s
+                              AND token_generation = %(token_gen)s
+                              AND status IN ('connected', 'refresh_ambiguous')
+                              {attempt_clause}
+                            """,
+                            {
+                                "user_id": user_id,
+                                "service": target.service,
+                                "client_id": target.oauth_client_id,
+                                "sub": target.provider_account_id,
+                                "auth_epoch": c_epoch,
+                                "token_gen": c_tok_gen,
+                                "expected_attempt_gen": c_att_gen,
+                            },
+                        )
+                deferred_exc = IntegrationNeedsReauthError(
+                    "飞书邮箱刷新返回了超出只读档位的发信/写入权限，已拒绝保存，请重新授权。",
                     code="unexpected_write_scopes",
                 )
                 return

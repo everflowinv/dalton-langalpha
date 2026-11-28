@@ -146,6 +146,18 @@ FEISHU_MAIL_READONLY_SCOPES: tuple[str, ...] = (
 )
 FEISHU_MAIL_SEND_SCOPE = "mail:user_mailbox.message:send"
 
+
+def is_feishu_mail_write_scope(scope: str) -> bool:
+    """Return True if ``scope`` is a Feishu personal mail send, write, or full-access scope."""
+    cleaned = str(scope or "").strip()
+    if not cleaned:
+        return False
+    if cleaned == FEISHU_MAIL_SEND_SCOPE:
+        return True
+    if cleaned.startswith("mail:user_mailbox"):
+        return not (cleaned.endswith(":read") or cleaned.endswith(":readonly"))
+    return False
+
 # Feishu refresh error code classification (§4.2(2) item 5)
 # Routine credential/token failures (including 20071 redirect_uri mismatch) transition to
 # needs_reauth so online conversation history is preserved.
@@ -328,6 +340,7 @@ __all__ = [
     "build_feishu_integration_events_url",
     "build_integration_redirect_uri",
     "get_connector_spec",
+    "is_feishu_mail_write_scope",
     "is_google_calendar_write_scope",
     "is_google_mail_write_scope",
     "scope_satisfied",

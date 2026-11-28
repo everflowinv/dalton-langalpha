@@ -224,6 +224,12 @@ async def _lock_and_register_phase1_tx(
             }
 
     purge_id = str(uuid4())
+    protect_tracker_cal = _should_protect_tracker_calendar_on_register(
+        user_id=user_id,
+        provider=provider,
+        service=service,
+        tracker_calendar_id=tracker_calendar_id,
+    )
     await db.insert_purge_ledger(
         purge_id=purge_id,
         user_id=user_id,
@@ -235,12 +241,31 @@ async def _lock_and_register_phase1_tx(
         trigger_reason=trigger_reason,
         local_purge_status=LocalPurgeStatus.RUNNING,
         purged_max_turn_by_thread=purged_ranges_by_thread,
+        tracker_reconcile_needed=protect_tracker_cal,
         remote_revoke_status=remote_revoke_status,
         encrypted_revoke_token=encrypted_revoke_token,
         tracker_calendar_id=tracker_calendar_id,
         conn=conn,
     )
     return purge_id, purged_ranges_by_thread
+
+
+def _should_protect_tracker_calendar_on_register(
+    *,
+    user_id: str,
+    provider: str,
+    service: str | None,
+    tracker_calendar_id: str | None,
+) -> bool:
+    """Return True iff registering this disconnect must immediately protect the tracker calendar."""
+    if provider != "google" or service not in ("calendar", None):
+        return False
+    if tracker_calendar_id and str(tracker_calendar_id).strip():
+        return True
+    from src.dalton.settings import get_tracker_calendar_owner_id
+
+    configured_owner = get_tracker_calendar_owner_id()
+    return bool(configured_owner and user_id.strip().lower() == configured_owner.lower())
 
 
 def _resolve_bound_tracker_calendar_id(
@@ -1012,6 +1037,12 @@ async def begin_disconnect_all_services(
                     service=svc,
                     preferences=r.get("preferences"),
                 )
+                row_protect_cal = _should_protect_tracker_calendar_on_register(
+                    user_id=user_id,
+                    provider=provider,
+                    service=svc,
+                    tracker_calendar_id=row_tracker_cal_id,
+                )
                 await db.insert_purge_ledger(
                     purge_id=pid,
                     user_id=user_id,
@@ -1023,6 +1054,7 @@ async def begin_disconnect_all_services(
                     trigger_reason=trigger_reason,
                     local_purge_status=LocalPurgeStatus.RUNNING,
                     purged_max_turn_by_thread=svc_ranges,
+                    tracker_reconcile_needed=row_protect_cal,
                     remote_revoke_status=row_remote_status,
                     encrypted_revoke_token=row_enc_token,
                     tracker_calendar_id=row_tracker_cal_id,

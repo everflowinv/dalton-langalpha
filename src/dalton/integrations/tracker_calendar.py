@@ -14,6 +14,7 @@ import logging
 import os
 from pathlib import PurePosixPath
 import re
+import shlex
 import time
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -892,6 +893,7 @@ async def execute_tracker_calendar_legacy_gws(
     arguments: Mapping[str, Any],
     eff_timeout: float = 25.0,
     http_client: Any = None,
+    raw_caller_token: str | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Forward a tracker calendar call back to the host bridge's ``legacy-gws`` endpoint."""
     assert_no_advisory_lock_held("tracker_calendar.legacy_gws")
@@ -927,11 +929,13 @@ async def execute_tracker_calendar_legacy_gws(
         "Authorization": f"Bearer {token}",
         "X-Dalton-Bridge-Token": token,
     }
-    body = {
+    body: dict[str, Any] = {
         "operation": operation,
         "arguments": dict(arguments),
         "timeout_s": clamped_timeout,
     }
+    if raw_caller_token and str(raw_caller_token).strip():
+        body["raw_caller_token"] = str(raw_caller_token).strip()
     timeout_cfg = httpx.Timeout(
         connect=min(5.0, clamped_timeout),
         read=clamped_timeout,
@@ -1361,6 +1365,91 @@ async def _enumerate_scan_json_files(backend: Any) -> tuple[bool, list[str]]:
     return True, sorted(matched)
 
 
+_WATCHLIST_LOCKED_MUTATE_SCRIPT = (
+    "import fcntl, json, os, sys\n"
+    "wl_path, mode, mark_rec, purge_id = sys.argv[1], sys.argv[2], sys.argv[3] == '1', sys.argv[4]\n"
+    "if not os.path.exists(wl_path):\n"
+    "    sys.exit(0 if mode == 'clear' else 3)\n"
+    "parent = os.path.dirname(wl_path) or '.'\n"
+    "lock_path = os.path.join(parent, 'watchlist.json.lock')\n"
+    "if os.path.islink(wl_path) or os.path.islink(lock_path):\n"
+    "    sys.exit(4)\n"
+    "with open(lock_path, 'a+', encoding='utf-8') as lfh:\n"
+    "    fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)\n"
+    "    try:\n"
+    "        if not os.path.exists(wl_path):\n"
+    "            sys.exit(0 if mode == 'clear' else 3)\n"
+    "        with open(wl_path, 'r', encoding='utf-8') as rf:\n"
+    "            data = json.load(rf)\n"
+    "        if not isinstance(data, dict):\n"
+    "            sys.exit(5)\n"
+    "        try:\n"
+    "            prev_ver = int(data.get('watchlist_version') or 0)\n"
+    "        except (TypeError, ValueError):\n"
+    "            prev_ver = 0\n"
+    "        next_ver = prev_ver + 1\n"
+    "        data['watchlist_version'] = next_ver\n"
+    "        data.pop('tracker_reconcile_calendar_id', None)\n"
+    "        if mode == 'clear':\n"
+    "            for sec in ('confirmed', 'reported'):\n"
+    "                rows = data.get(sec)\n"
+    "                if isinstance(rows, list):\n"
+    "                    for item in rows:\n"
+    "                        if isinstance(item, dict) and 'calendar_event_id' in item:\n"
+    "                            item['calendar_event_id'] = None\n"
+    "            data['pending_delete_event_ids'] = []\n"
+    "            data['tracker_cleared_at_version'] = next_ver\n"
+    "            if mark_rec:\n"
+    "                data['tracker_reconcile_needed'] = True\n"
+    "                data['tracker_reconcile_source'] = 'backend'\n"
+    "                if purge_id:\n"
+    "                    data['tracker_reconcile_purge_id'] = purge_id\n"
+    "        elif mode == 'mark_reconcile':\n"
+    "            data['tracker_reconcile_needed'] = True\n"
+    "            data['tracker_reconcile_source'] = 'backend'\n"
+    "            if purge_id:\n"
+    "                data['tracker_reconcile_purge_id'] = purge_id\n"
+    "        else:\n"
+    "            sys.exit(6)\n"
+    "        tmp_path = f'{wl_path}.tmp.{os.getpid()}'\n"
+    "        with open(tmp_path, 'w', encoding='utf-8') as wf:\n"
+    "            wf.write(json.dumps(data, ensure_ascii=False, indent=2) + '\\n')\n"
+    "            wf.flush()\n"
+    "            os.fsync(wf.fileno())\n"
+    "        os.replace(tmp_path, wl_path)\n"
+    "    finally:\n"
+    "        fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)\n"
+)
+
+
+async def _mutate_watchlist_with_flock(
+    backend: Any,
+    *,
+    mode: str,
+    mark_reconcile_needed: bool,
+    purge_id: str | None = None,
+) -> bool:
+    """Mutate ``watchlist.json`` under the shared ``watchlist.json.lock`` flock via ``aexecute``."""
+    target_path = (
+        backend.normalize_path(TRACKER_WATCHLIST_REL_PATH)
+        if hasattr(backend, "normalize_path")
+        else TRACKER_WATCHLIST_REL_PATH
+    )
+    cmd = " ".join(
+        [
+            "python3",
+            "-c",
+            shlex.quote(_WATCHLIST_LOCKED_MUTATE_SCRIPT),
+            shlex.quote(str(target_path)),
+            shlex.quote(mode),
+            "1" if mark_reconcile_needed else "0",
+            shlex.quote(str(purge_id or "")),
+        ]
+    )
+    res = await backend.aexecute(cmd)
+    return int(getattr(res, "exit_code", 1) or 0) == 0
+
+
 async def _write_watchlist_reconcile_marker(
     backend: Any,
     *,
@@ -1368,9 +1457,19 @@ async def _write_watchlist_reconcile_marker(
     calendar_id: str | None = None,
 ) -> bool:
     """Best-effort set ``tracker_reconcile_needed=True`` + ``tracker_reconcile_source='backend'``
-    while bumping ``watchlist_version`` so concurrent weekly-scan saves merge instead of clobbering.
+    under the shared ``watchlist.json.lock`` flock while bumping ``watchlist_version``.
+
+    Never writes raw ``calendar_id`` into the sandbox filesystem (calendar ID stays host-side).
     """
+    _ = calendar_id
     try:
+        if hasattr(backend, "aexecute"):
+            return await _mutate_watchlist_with_flock(
+                backend,
+                mode="mark_reconcile",
+                mark_reconcile_needed=True,
+                purge_id=purge_id,
+            )
         raw_text = await backend.aread_text(TRACKER_WATCHLIST_REL_PATH)
         if raw_text is None:
             return False
@@ -1381,8 +1480,7 @@ async def _write_watchlist_reconcile_marker(
         parsed["tracker_reconcile_source"] = "backend"
         if purge_id:
             parsed["tracker_reconcile_purge_id"] = str(purge_id)
-        if calendar_id:
-            parsed["tracker_reconcile_calendar_id"] = str(calendar_id)
+        parsed.pop("tracker_reconcile_calendar_id", None)
         try:
             prev_ver = int(parsed.get("watchlist_version") or 0)
         except (TypeError, ValueError):
@@ -1408,9 +1506,11 @@ async def clear_tracker_workspace_event_ids(
 
     Distinguishes missing files/directories (treated as clean) from read/list/parse/write
     failures (returns ``False`` so remote deletion is skipped and ``tracker_reconcile_needed``
-    remains set). Increments ``watchlist_version`` so any concurrent weekly-scan save merges
-    the cleared event IDs & reconcile marker rather than overwriting them.
+    remains set). Acquires ``watchlist.json.lock`` (the same flock held by ``richard_earnings.py``)
+    when ``backend`` supports ``aexecute``, increments ``watchlist_version``, and never writes raw
+    ``calendar_id`` into the sandbox filesystem.
     """
+    _ = calendar_id
     assert_no_advisory_lock_held("tracker_calendar.clear_workspace_event_ids")
 
     # 1. Inspect state/richard-earnings directory to distinguish missing vs unreadable watchlist.json
@@ -1422,50 +1522,62 @@ async def clear_tracker_workspace_event_ids(
 
     watchlist_listed = (not hasattr(backend, "als")) or ("watchlist.json" in state_entries)
     if state_exists and watchlist_listed:
-        try:
-            wl_text = await backend.aread_text(TRACKER_WATCHLIST_REL_PATH)
-        except Exception:
-            return False
-        if wl_text is None:
-            # If als explicitly listed watchlist.json, None means read/decode failure!
-            if hasattr(backend, "als"):
-                return False
-        else:
+        if hasattr(backend, "aexecute"):
             try:
-                watchlist = json.loads(wl_text)
-            except (TypeError, ValueError):
-                return False
-            if not isinstance(watchlist, dict):
-                return False
-            for section_key in ("confirmed", "reported"):
-                rows = watchlist.get(section_key)
-                if isinstance(rows, list):
-                    for item in rows:
-                        if isinstance(item, dict) and "calendar_event_id" in item:
-                            item["calendar_event_id"] = None
-            watchlist["pending_delete_event_ids"] = []
-            try:
-                prev_ver = int(watchlist.get("watchlist_version") or 0)
-            except (TypeError, ValueError):
-                prev_ver = 0
-            watchlist["watchlist_version"] = prev_ver + 1
-            watchlist["tracker_cleared_at_version"] = watchlist["watchlist_version"]
-            if mark_reconcile_needed:
-                watchlist["tracker_reconcile_needed"] = True
-                watchlist["tracker_reconcile_source"] = "backend"
-                if purge_id:
-                    watchlist["tracker_reconcile_purge_id"] = str(purge_id)
-                if calendar_id:
-                    watchlist["tracker_reconcile_calendar_id"] = str(calendar_id)
-            try:
-                wrote = await backend.awrite_text(
-                    TRACKER_WATCHLIST_REL_PATH,
-                    json.dumps(watchlist, ensure_ascii=False, indent=2) + "\n",
+                ok_locked = await _mutate_watchlist_with_flock(
+                    backend,
+                    mode="clear",
+                    mark_reconcile_needed=mark_reconcile_needed,
+                    purge_id=purge_id,
                 )
             except Exception:
                 return False
-            if wrote is False:
+            if not ok_locked:
                 return False
+        else:
+            try:
+                wl_text = await backend.aread_text(TRACKER_WATCHLIST_REL_PATH)
+            except Exception:
+                return False
+            if wl_text is None:
+                # If als explicitly listed watchlist.json, None means read/decode failure!
+                if hasattr(backend, "als"):
+                    return False
+            else:
+                try:
+                    watchlist = json.loads(wl_text)
+                except (TypeError, ValueError):
+                    return False
+                if not isinstance(watchlist, dict):
+                    return False
+                for section_key in ("confirmed", "reported"):
+                    rows = watchlist.get(section_key)
+                    if isinstance(rows, list):
+                        for item in rows:
+                            if isinstance(item, dict) and "calendar_event_id" in item:
+                                item["calendar_event_id"] = None
+                watchlist["pending_delete_event_ids"] = []
+                try:
+                    prev_ver = int(watchlist.get("watchlist_version") or 0)
+                except (TypeError, ValueError):
+                    prev_ver = 0
+                watchlist["watchlist_version"] = prev_ver + 1
+                watchlist["tracker_cleared_at_version"] = watchlist["watchlist_version"]
+                watchlist.pop("tracker_reconcile_calendar_id", None)
+                if mark_reconcile_needed:
+                    watchlist["tracker_reconcile_needed"] = True
+                    watchlist["tracker_reconcile_source"] = "backend"
+                    if purge_id:
+                        watchlist["tracker_reconcile_purge_id"] = str(purge_id)
+                try:
+                    wrote = await backend.awrite_text(
+                        TRACKER_WATCHLIST_REL_PATH,
+                        json.dumps(watchlist, ensure_ascii=False, indent=2) + "\n",
+                    )
+                except Exception:
+                    return False
+                if wrote is False:
+                    return False
 
     # 2. Enumerate & scrub scans/*/apply.json and scans/*/roll.json
     scans_ok, scan_files = await _enumerate_scan_json_files(backend)
@@ -1535,12 +1647,31 @@ async def _await_with_budget(
     raise TimeoutError("tracker remote cleanup retries exhausted")
 
 
+def _parse_event_created_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, Mapping):
+        return None
+    raw_ts = raw.get("created") or raw.get("createdTime")
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    text = raw_ts.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
 async def delete_tracker_remote_managed_events(
     *,
     snapshot: TrackerPurgeSnapshot,
     google_client: GoogleCalendarClientProtocol | None = None,
     oauth_client: GoogleOAuthClientProtocol | None = None,
     now_et: datetime | None = None,
+    created_before: datetime | None = None,
     total_timeout_s: float = TRACKER_REMOTE_CLEANUP_TOTAL_TIMEOUT_S,
     max_attempts: int = TRACKER_REMOTE_CLEANUP_MAX_ATTEMPTS,
     retry_backoff_s: float = 0.5,
@@ -1619,6 +1750,14 @@ async def delete_tracker_remote_managed_events(
     page_token: str | None = None
     max_pages = 20
 
+    cutoff_utc: datetime | None = None
+    if created_before is not None:
+        cutoff_utc = (
+            created_before.astimezone(UTC)
+            if created_before.tzinfo is not None
+            else created_before.replace(tzinfo=UTC)
+        )
+
     try:
         for _ in range(max_pages):
             mcp_args = build_google_list_events_args(
@@ -1643,6 +1782,10 @@ async def delete_tracker_remote_managed_events(
             for ev in raw_events:
                 norm = normalize_tracker_event(ev)
                 if norm is not None and is_tracker_event(norm) and norm["id"] not in seen_ids:
+                    if cutoff_utc is not None:
+                        ev_created = _parse_event_created_utc(ev)
+                        if ev_created is not None and ev_created > cutoff_utc:
+                            continue
                     seen_ids.add(norm["id"])
                     managed_ids.append(norm["id"])
             if not next_token:
@@ -1796,6 +1939,7 @@ async def purge_tracker_calendar_on_disconnect(
         snapshot=eff_snapshot,
         google_client=google_client,
         oauth_client=oauth_client,
+        created_before=ledger.disconnected_at,
         total_timeout_s=total_timeout_s,
         max_attempts=max_attempts,
     )
@@ -1880,6 +2024,7 @@ async def run_tracker_remote_cleanup_post_commit(
         snapshot=eff_snapshot,
         google_client=google_client,
         oauth_client=oauth_client,
+        created_before=ledger.disconnected_at,
         total_timeout_s=total_timeout_s,
         max_attempts=max_attempts,
     )

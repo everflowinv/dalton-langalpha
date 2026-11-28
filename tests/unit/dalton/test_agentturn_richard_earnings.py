@@ -82,6 +82,17 @@ def _prepare(module, responses: list[dict[str, Any]] | None = None) -> list[dict
     queue = list(responses)
 
     def _fake(**arguments: Any) -> dict[str, Any]:
+        if arguments.get("operation") == "reconcile_status":
+            return {
+                "ok": True,
+                "status": "ok",
+                "data": {
+                    "tracker_reconcile_needed": False,
+                    "pending_purge_ids": [],
+                    "owner_reconnected": True,
+                    "can_reconcile_and_ack": False,
+                },
+            }
         calls.append(arguments)
         if not queue:
             raise AssertionError("unexpected research call")

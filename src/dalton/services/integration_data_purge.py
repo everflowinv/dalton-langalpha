@@ -3117,7 +3117,12 @@ async def _run_local_purge_body(
                             SET local_purge_status = 'completed',
                                 local_completed_at = NOW(),
                                 local_purge_inflight_until = NULL,
-                                tracker_reconcile_needed = tracker_reconcile_needed OR %(tracker_reconcile)s,
+                                tracker_reconcile_needed = %(tracker_reconcile)s,
+                                next_retry_at = CASE
+                                    WHEN %(defer_revoke)s AND remote_revoke_status = 'pending'
+                                    THEN GREATEST(COALESCE(next_retry_at, NOW()), NOW() + INTERVAL '60 seconds')
+                                    ELSE next_retry_at
+                                END,
                                 completed_at = CASE
                                     WHEN remote_revoke_status IN ('succeeded', 'superseded', 'not_applicable')
                                     THEN COALESCE(completed_at, NOW())
@@ -3129,10 +3134,27 @@ async def _run_local_purge_body(
                             """,
                             {
                                 "tracker_reconcile": tracker_reconcile_needed,
+                                "defer_revoke": bool(run_post_commit_tracker_remote),
                                 "purge_id": str(purge_id),
                                 "expected_attempt_gen": claimed_attempt_gen,
                             },
                         )
+                        if run_post_commit_tracker_remote and ledger.provider == "google":
+                            await cur.execute(
+                                """
+                                UPDATE dalton_integration_purge_ledger
+                                SET next_retry_at = GREATEST(
+                                    COALESCE(next_retry_at, NOW()),
+                                    NOW() + INTERVAL '60 seconds'
+                                )
+                                WHERE user_id = %s
+                                  AND provider = 'google'
+                                  AND provider_account_id = %s
+                                  AND remote_revoke_status = 'pending'
+                                  AND purge_id <> %s::uuid
+                                """,
+                                (ledger.user_id, ledger.provider_account_id, str(purge_id)),
+                            )
 
         completed_or_superseded = True
         if superseded_before_commit:

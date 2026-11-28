@@ -3268,6 +3268,7 @@ ROUTE_CONTRACT_SPECS: dict[str, dict[str, Any]] = {
             "start",
             "end",
             "event_id",
+            "purge_ids",
         ],
         "accepted_nested_params": [],
         "required_params": {
@@ -3275,6 +3276,8 @@ ROUTE_CONTRACT_SPECS: dict[str, dict[str, Any]] = {
             "insert_event": ["summary", "description", "start", "end"],
             "delete_event": ["event_id"],
             "health_check": [],
+            "reconcile_status": [],
+            "reconcile_ack": ["purge_ids"],
         },
         "optional_params": ["query", "limit"],
         "param_formats": {
@@ -3287,6 +3290,7 @@ ROUTE_CONTRACT_SPECS: dict[str, dict[str, Any]] = {
             "start": '{"date": "YYYY-MM-DD"} 或 {"dateTime": "...", "timeZone": "..."}',
             "end": "与 start 同一种形状，且晚于 start",
             "event_id": "5-128 位字母、数字、_ 或 -",
+            "purge_ids": "reconcile_ack 必填：reconcile_status 返回的非空待核对 purge_id 字符串数组",
         },
         "return_shape": (
             "{\"ok\": true, \"status\": \"ok\", \"data\": {...}, \"_sources\": [...]}. "
@@ -8944,6 +8948,14 @@ class ResearchDataBridge:
                         {"type": "string", "description": "gcal insert_event description."},
                     )
                     props.setdefault(
+                        "purge_ids",
+                        {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "gcal reconcile_ack: pending purge_id list returned by reconcile_status.",
+                        },
+                    )
+                    props.setdefault(
                         "channel_id",
                         {
                             "type": "string",
@@ -12556,7 +12568,16 @@ class ResearchDataBridge:
             timeout_s = min(max(float(raw_timeout), 1.0), 30.0)
         except (TypeError, ValueError):
             timeout_s = 25.0
+        calendar_id = os.environ.get("DALTON_GCAL_CALENDAR_ID", "").strip()
         try:
+            if operation == "delete_event":
+                blocked = await self._check_legacy_gws_delete_allowed(
+                    timeout_s,
+                    str(body.get("raw_caller_token") or "").strip() or None,
+                    calendar_id,
+                )
+                if blocked is not None:
+                    return 200, {"payload": blocked, "calendar_id": calendar_id}
             payload = await self._gcal_run(arguments, operation, timeout_s)
         except asyncio.TimeoutError:
             payload = _gcal_failure("timeout", "timeout", _GCAL_HINT_TIMEOUT, "上游不可用")
@@ -12576,7 +12597,6 @@ class ResearchDataBridge:
             )
             if operation == "health_check":
                 payload["data"] = {"calendar_ok": False, "backend": "legacy_gws"}
-        calendar_id = os.environ.get("DALTON_GCAL_CALENDAR_ID", "").strip()
         return 200, {"payload": payload, "calendar_id": calendar_id}
 
     @staticmethod
@@ -12748,10 +12768,9 @@ class ResearchDataBridge:
         }
         ack_body: dict[str, Any] = {}
         if operation == "reconcile_ack" and isinstance(arguments, dict):
-            if arguments.get("purge_ids") is not None:
-                ack_body["purge_ids"] = list(arguments["purge_ids"])
-            if arguments.get("calendar_id"):
-                ack_body["calendar_id"] = str(arguments["calendar_id"]).strip()
+            raw_pids = arguments.get("purge_ids")
+            if isinstance(raw_pids, list):
+                ack_body["purge_ids"] = [str(p).strip() for p in raw_pids if str(p).strip()]
         import httpx
 
         timeout_cfg = httpx.Timeout(
@@ -12794,6 +12813,81 @@ class ResearchDataBridge:
             return _gcal_failure(code, code, msg, category)
         return parsed
 
+    @staticmethod
+    def _sanitize_reconcile_status_for_sandbox(payload: dict[str, Any]) -> dict[str, Any]:
+        """Strip host-only calendar IDs from ``reconcile_status`` before returning to the sandbox."""
+        if not isinstance(payload, dict):
+            return payload
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            return payload
+        sanitized_data = {
+            k: v
+            for k, v in data.items()
+            if k not in ("pending_calendar_ids", "connected_calendar_id")
+        }
+        return {**payload, "data": sanitized_data}
+
+    async def _check_legacy_gws_delete_allowed(
+        self,
+        eff_timeout: float,
+        raw_caller_token: str | None,
+        calendar_id: str,
+    ) -> dict[str, Any] | None:
+        """Fail-closed check before ANY ``legacy_gws`` ``delete_event``.
+
+        Returns ``None`` iff backend ``reconcile-status`` was successfully queried and allows
+        deletion; returns a ``_gcal_failure`` envelope on any missing auth/config, HTTP/network
+        error (401/403/503/timeout), or active disconnect awaiting owner reconnect.
+        """
+        token = (raw_caller_token or "").strip()
+        if not token or not self.cfg.backend_internal_url or not self.cfg.admin_token:
+            return _gcal_failure(
+                "tracker_reconcile_status_unavailable",
+                "tracker_reconcile_status_unavailable",
+                "无法核对财报属主断开状态（缺少调用者令牌或后端配置），已阻止旧通道删除日程。",
+                "权限或额度",
+            )
+        try:
+            rec = await self._gcal_forward_reconcile(
+                "reconcile_status", max(1, int(eff_timeout)), token
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _gcal_failure(
+                "tracker_reconcile_status_unavailable",
+                "tracker_reconcile_status_unavailable",
+                "核对财报属主断开状态失败，已阻止旧通道删除日程。",
+                "上游不可用",
+                error=type(exc).__name__,
+            )
+        if not isinstance(rec, dict) or rec.get("ok") is not True or not isinstance(rec.get("data"), dict):
+            if isinstance(rec, dict) and rec.get("ok") is False:
+                return rec
+            return _gcal_failure(
+                "tracker_reconcile_status_unavailable",
+                "tracker_reconcile_status_unavailable",
+                "后端待核对状态响应无效，已阻止旧通道删除日程。",
+                "上游不可用",
+            )
+        rec_data = rec["data"]
+        if (
+            rec_data.get("tracker_reconcile_needed") is True
+            and rec_data.get("can_reconcile_and_ack") is not True
+        ):
+            pending_cals = [
+                str(c).strip()
+                for c in (rec_data.get("pending_calendar_ids") or [])
+                if str(c).strip()
+            ]
+            if not pending_cals or not calendar_id or calendar_id in pending_cals:
+                return _gcal_failure(
+                    "tracker_reconcile_owner_disconnected",
+                    "tracker_reconcile_owner_disconnected",
+                    "财报属主已断开且尚未重连原日历，暂不删除该日历上的受管日程。",
+                    "权限或额度",
+                )
+        return None
+
     async def _handle_gcal_call(
         self,
         req_id: Any,
@@ -12816,42 +12910,37 @@ class ResearchDataBridge:
                         "待核对状态接口需要有效的调用者身份令牌。",
                         "权限或额度",
                     )
+                elif operation == "reconcile_ack":
+                    raw_pids = arguments.get("purge_ids")
+                    cleaned_pids = (
+                        [str(p).strip() for p in raw_pids if str(p).strip()]
+                        if isinstance(raw_pids, list)
+                        else []
+                    )
+                    if not cleaned_pids:
+                        payload = _gcal_param_error(
+                            "reconcile_ack 必须提供 reconcile_status 返回的非空 purge_ids 列表。"
+                        )
+                    else:
+                        payload = await self._gcal_forward_reconcile(
+                            operation,
+                            eff_timeout,
+                            token,
+                            arguments={"purge_ids": cleaned_pids},
+                        )
                 else:
-                    payload = await self._gcal_forward_reconcile(
+                    raw_status = await self._gcal_forward_reconcile(
                         operation, eff_timeout, token, arguments=arguments
                     )
+                    payload = self._sanitize_reconcile_status_for_sandbox(raw_status)
             elif backend_mode == "legacy_gws":
-                # Guard: while the tracker owner is disconnected and has not yet reconnected
-                # to the original calendar, legacy_gws MUST NOT delete managed events on it.
+                # Guard: fail-closed check before legacy_gws delete_event so neither a
+                # pending/running disconnect nor a reconcile-status query failure can delete.
                 blocked_payload: dict[str, Any] | None = None
-                token = (raw_caller_token or "").strip()
-                if (
-                    operation == "delete_event"
-                    and token
-                    and self.cfg.backend_internal_url
-                    and self.cfg.admin_token
-                ):
-                    rec = await self._gcal_forward_reconcile(
-                        "reconcile_status", eff_timeout, token
+                if operation == "delete_event":
+                    blocked_payload = await self._check_legacy_gws_delete_allowed(
+                        float(eff_timeout), raw_caller_token, calendar_id
                     )
-                    rec_data = rec.get("data") if isinstance(rec, dict) and rec.get("ok") is True else None
-                    if (
-                        isinstance(rec_data, dict)
-                        and rec_data.get("tracker_reconcile_needed") is True
-                        and rec_data.get("can_reconcile_and_ack") is not True
-                    ):
-                        pending_cals = [
-                            str(c).strip()
-                            for c in (rec_data.get("pending_calendar_ids") or [])
-                            if str(c).strip()
-                        ]
-                        if not pending_cals or not calendar_id or calendar_id in pending_cals:
-                            blocked_payload = _gcal_failure(
-                                "tracker_reconcile_owner_disconnected",
-                                "tracker_reconcile_owner_disconnected",
-                                "财报属主已断开且尚未重连原日历，暂不删除该日历上的受管日程。",
-                                "权限或额度",
-                            )
                 if blocked_payload is not None:
                     payload = blocked_payload
                 else:

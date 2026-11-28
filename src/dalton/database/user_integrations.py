@@ -1404,18 +1404,19 @@ async def list_pending_tracker_reconcile_ledgers(
     *,
     conn: Any = None,
 ) -> list[dict[str, Any]]:
-    """Return pending Google Calendar purge ledger IDs & bound calendar IDs awaiting reconcile."""
+    """Return pending or in-flight Google Calendar purge ledger IDs & bound calendar IDs."""
     async with get_db_connection(conn) as db_conn:
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 """
                 SELECT purge_id::text AS purge_id,
-                       tracker_calendar_id
+                       tracker_calendar_id,
+                       local_purge_status
                 FROM dalton_integration_purge_ledger
                 WHERE user_id = %s
                   AND provider = 'google'
                   AND (service = 'calendar' OR service IS NULL)
-                  AND tracker_reconcile_needed IS TRUE
+                  AND (tracker_reconcile_needed IS TRUE OR local_purge_status = 'running')
                 ORDER BY disconnected_at ASC
                 """,
                 (str(user_id),),
@@ -1429,6 +1430,7 @@ async def list_pending_tracker_reconcile_ledgers(
                         if r.get("tracker_calendar_id") is not None
                         else None
                     ),
+                    "local_purge_status": str(r.get("local_purge_status") or ""),
                 }
                 for r in rows
             ]
@@ -1439,7 +1441,7 @@ async def has_pending_tracker_reconcile(
     *,
     conn: Any = None,
 ) -> bool:
-    """Return True if ``user_id`` has any Google Calendar purge ledger awaiting weekly-scan reconcile."""
+    """Return True if ``user_id`` has any Google Calendar purge ledger awaiting weekly-scan reconcile or running."""
     async with get_db_connection(conn) as db_conn:
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
@@ -1450,7 +1452,7 @@ async def has_pending_tracker_reconcile(
                     WHERE user_id = %s
                       AND provider = 'google'
                       AND (service = 'calendar' OR service IS NULL)
-                      AND tracker_reconcile_needed IS TRUE
+                      AND (tracker_reconcile_needed IS TRUE OR local_purge_status = 'running')
                 ) AS needed
                 """,
                 (str(user_id),),
@@ -1465,10 +1467,11 @@ async def clear_pending_tracker_reconcile(
     purge_ids: Sequence[str] | None = None,
     conn: Any = None,
 ) -> int:
-    """Clear ``tracker_reconcile_needed`` on matching Google Calendar purge ledgers for ``user_id``.
+    """Clear ``tracker_reconcile_needed`` on completed Google Calendar purge ledgers for ``user_id``.
 
     When ``purge_ids`` is supplied, ONLY those specific ``purge_id`` rows are cleared so a new
     disconnect registered after ``reconcile-status`` was queried is never silently cleared.
+    Still-running disconnect purges are never cleared by ack.
     """
     if purge_ids is not None:
         cleaned_ids = [str(pid).strip() for pid in purge_ids if str(pid).strip()]
@@ -1483,6 +1486,7 @@ async def clear_pending_tracker_reconcile(
                     WHERE user_id = %s
                       AND provider = 'google'
                       AND (service = 'calendar' OR service IS NULL)
+                      AND local_purge_status IN ('completed', 'not_required')
                       AND tracker_reconcile_needed IS TRUE
                       AND purge_id = ANY(%s::uuid[])
                     """,
@@ -1499,6 +1503,7 @@ async def clear_pending_tracker_reconcile(
                 WHERE user_id = %s
                   AND provider = 'google'
                   AND (service = 'calendar' OR service IS NULL)
+                  AND local_purge_status IN ('completed', 'not_required')
                   AND tracker_reconcile_needed IS TRUE
                 """,
                 (str(user_id),),

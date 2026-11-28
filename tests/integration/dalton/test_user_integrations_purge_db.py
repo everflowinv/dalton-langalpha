@@ -2425,6 +2425,7 @@ async def test_concurrent_two_ledgers_same_thread_union_redaction_and_gen_plus_f
 @pytest.mark.asyncio
 async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reject_stale_writer(
     gws_live_pool,
+    tmp_path: Path,
 ):
     """Real PostgreSQL test for d065 ``dalton_conversation_digest_versions``:
     1. Two concurrent purges for the same member retract distinct cards on the same ``date_et``
@@ -2522,21 +2523,40 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
             ),
         )
 
-    class _MemBackend:
-        def __init__(self) -> None:
-            self.files: dict[str, str] = {}
+    class _LocalPosixBackend:
+        def __init__(self, root: Path) -> None:
+            self.root = root
+
+        def normalize_path(self, rel_path: str) -> str:
+            return str(self.root / rel_path)
 
         async def awrite_text(self, rel_path: str, text: str) -> bool:
             await asyncio.sleep(0.03)
-            self.files[rel_path] = text
+            p = self.root / rel_path
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
             return True
 
-        async def aexecute(self, _cmd: str) -> SimpleNamespace:
-            return SimpleNamespace(exit_code=0)
+        async def aexecute(self, cmd: str) -> SimpleNamespace:
+            proc = await asyncio.create_subprocess_shell(
+                cmd,
+                cwd=str(self.root),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out_b, err_b = await proc.communicate()
+            return SimpleNamespace(
+                exit_code=int(proc.returncode or 0),
+                output=(out_b + err_b).decode("utf-8", errors="replace"),
+            )
 
-    mem_backend = _MemBackend()
+        def read_rel(self, rel_path: str) -> str:
+            p = self.root / rel_path
+            return p.read_text(encoding="utf-8") if p.exists() else ""
 
-    async def _resolve_mem_backend(_ws_id: str, *, user_id: str | None = None) -> _MemBackend:
+    mem_backend = _LocalPosixBackend(tmp_path / "digest_sandbox")
+
+    async def _resolve_mem_backend(_ws_id: str, *, user_id: str | None = None) -> _LocalPosixBackend:
         return mem_backend
 
     p1 = await begin_disconnect(uid, "feishu", "calendar")
@@ -2556,7 +2576,7 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
     assert res2 is not None and res2.local_purge_status == LocalPurgeStatus.COMPLETED
 
     # Both sandbox file and workspace_files DB index must contain ONLY PUBLIC_KEEP_ONLY.
-    final_file = mem_backend.files.get(digest_path, "")
+    final_file = mem_backend.read_rel(digest_path)
     assert "PUBLIC_KEEP_ONLY" in final_file
     assert "SECRET_CAL_A" not in final_file
     assert "SECRET_MAIL_B" not in final_file
@@ -2610,7 +2630,7 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
             write_guard=stale_guard,
             date_et=today_str,
         )
-    assert "SECRET_CAL_A" not in mem_backend.files[digest_path]
+    assert "SECRET_CAL_A" not in mem_backend.read_rel(digest_path)
     async with gws_live_pool.connection() as conn:
         wf_after = await (
             await conn.execute(
