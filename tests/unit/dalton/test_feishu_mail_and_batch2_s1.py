@@ -399,7 +399,9 @@ def test_d065_migration_revisions_and_sql() -> None:
     with patch.object(d065_mod.op, "execute", side_effect=down_sql.append):
         d065_mod.downgrade()
     assert any("dalton_conversation_digest_versions" in s for s in up_sql)
+    assert any("dalton_tracker_calendar_delete_leases" in s for s in up_sql)
     assert any("DROP TABLE IF EXISTS dalton_conversation_digest_versions" in s for s in down_sql)
+    assert any("DROP TABLE IF EXISTS dalton_tracker_calendar_delete_leases" in s for s in down_sql)
 
 
 @pytest.mark.asyncio
@@ -3974,3 +3976,795 @@ async def test_r3_m5_feishu_mail_callback_and_refresh_reject_send_write_scopes(
     assert any("status = 'needs_reauth'" in s and "unexpected_write_scopes" in s for s in executed_sql)
     assert not any("pgp_sym_encrypt" in s for s in executed_sql)
     assert not any("granted_scopes =" in s for s in executed_sql)
+
+
+# ---------------------------------------------------------------------------
+# R4 Regression Tests (Codex 3 High items)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex R3 H1:
+    1. Staged digest bodies are written strictly OUTSIDE the workspace (never inside ws_root).
+       If Writer A (v1, g1) stages dirty content and exits before entering the publish script,
+       ZERO bytes of dirty content exist in ws_root, and Writer B (v2, g2) reaps A's leftover
+       staged file by writer generation.
+    2. Crash point 2a: Writer B (v2, g2) is hard-killed (os._exit) right AFTER committing
+       gen_path ('committing') and BEFORE replacing target -> delayed Writer A (v1, g1) rolls
+       B's clean v2 forward into target and is rejected with StaleDigestWriteError(file_dirty=False).
+    3. Crash point 2b: Writer B (v3, g3) is hard-killed right AFTER replacing target and BEFORE
+       marking gen_path 'committed' -> delayed Writer A (v2, g2) is STILL rejected and cannot
+       overwrite target.
+    4. Crash point 2c (remove): Writer C (v4, g4) is hard-killed right AFTER committing remove
+       intent and BEFORE unlinking target -> delayed Writer A (v3, g3) rolls remove forward
+       and is rejected without resurrecting target.
+    """
+    import shlex
+    import sys
+
+    from src.dalton.conversations import render as render_mod
+
+    ws_root = tmp_path / "ws_r4_h1"
+    ws_root.mkdir(parents=True)
+    stage_root = tmp_path / "outside_stage_root"
+    stage_root.mkdir(parents=True)
+    monkeypatch.setattr(render_mod, "_DIGEST_STAGE_ROOT", str(stage_root))
+
+    def _norm(rel: str) -> str:
+        return rel if rel.startswith("/") else str(ws_root / rel)
+
+    async def _run_real_aexec(cmd: str) -> SimpleNamespace:
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=str(ws_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        return SimpleNamespace(
+            exit_code=int(proc.returncode or 0),
+            output=(out_b + err_b).decode("utf-8", errors="replace"),
+        )
+
+    async def _run_crashing_aexec(cmd: str, *, crash_after_nth_replace: int) -> SimpleNamespace:
+        """Execute the real _DIGEST_FENCE_SCRIPT in a subprocess, hard-killing via os._exit(99)
+        immediately after the Nth os.replace() call (simulating SIGKILL mid-publish).
+        """
+        argv = shlex.split(cmd)
+        # argv = ["python3", "-c", script, action, target, stage_dir, stage_path, ver, gen]
+        assert argv[0] == "python3" and argv[1] == "-c"
+        orig_script = argv[2]
+        wrapper = (
+            "import os\n"
+            "_orig_replace = os.replace\n"
+            f"_limit = {int(crash_after_nth_replace)}\n"
+            "_count = 0\n"
+            "def _faulty_replace(src, dst):\n"
+            "    global _count\n"
+            "    _orig_replace(src, dst)\n"
+            "    _count += 1\n"
+            "    if _count == _limit:\n"
+            "        os._exit(99)\n"
+            "os.replace = _faulty_replace\n"
+            + orig_script
+        )
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            wrapper,
+            *argv[3:],
+            cwd=str(ws_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        return SimpleNamespace(
+            exit_code=int(proc.returncode or 0),
+            output=(out_b + err_b).decode("utf-8", errors="replace"),
+        )
+
+    def _make_guard(ver: int, gen: int) -> Any:
+        guard = create_autospec(purge_mod._DigestWriteGuard, instance=True)
+        guard.expected_version = ver
+        guard.writer_gen = gen
+        guard.verify_before_file_write.return_value = None
+
+        @asynccontextmanager
+        async def _tx(*, date_et: str = "") -> Any:
+            yield object()
+
+        guard.atomic_db_index_tx.side_effect = _tx
+        return guard
+
+    def _make_backend(*, aexec_fn: Any = None, crash_before_exec: bool = False) -> Any:
+        be = create_autospec(SandboxBackend, instance=True)
+        be.normalize_path.side_effect = _norm
+
+        async def _awrite(path: str, text: str) -> bool:
+            p = Path(_norm(path))
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+            return True
+
+        async def _aexec_abort(_cmd: str) -> SimpleNamespace:
+            raise RuntimeError("simulated Writer A crash right after staging")
+
+        be.awrite_text.side_effect = _awrite
+        be.aexecute.side_effect = _aexec_abort if crash_before_exec else (aexec_fn or _run_real_aexec)
+        return be
+
+    rel_path = "conversations/2026-11-28.md"
+    target_path = _norm(rel_path)
+    stage_dir = Path(render_mod._digest_stage_dir(target_path))
+    upsert_spy = create_autospec(render_mod.bulk_upsert_files, return_value=None)
+    del_spy = create_autospec(render_mod.delete_file_rows, return_value=None)
+
+    def _all_text_under(root: Path) -> str:
+        if not root.exists():
+            return ""
+        chunks: list[str] = []
+        for f in root.rglob("*"):
+            if f.is_file():
+                chunks.append(f.read_text(encoding="utf-8", errors="replace"))
+        return "\n".join(chunks)
+
+    with (
+        patch.object(render_mod, "bulk_upsert_files", upsert_spy),
+        patch.object(render_mod, "delete_file_rows", del_spy),
+    ):
+        # 1. Interruption Point 1: Writer A (1, 1) stages dirty digest and dies BEFORE publish script
+        with pytest.raises(RuntimeError, match="simulated Writer A crash"):
+            await render_mod.write_conversation_file_to_backend(
+                "ws-1",
+                rel_path,
+                "DIRTY_SECRET_SHOULD_NEVER_ENTER_WORKSPACE",
+                backend=_make_backend(crash_before_exec=True),
+                write_guard=_make_guard(1, 1),
+                date_et="2026-11-28",
+            )
+        # ZERO dirty bytes anywhere in ws_root (not even hidden temp files)!
+        assert "DIRTY_SECRET_SHOULD_NEVER_ENTER_WORKSPACE" not in _all_text_under(ws_root)
+        assert any(p.name.startswith("stage.1.1.") for p in stage_dir.iterdir())
+
+        # Writer B (2, 2) publishes clean v2 -> must reap A's leftover stage.1.1.* file!
+        await render_mod.write_conversation_file_to_backend(
+            "ws-1",
+            rel_path,
+            "CLEAN_V2_BODY",
+            backend=_make_backend(),
+            write_guard=_make_guard(2, 2),
+            date_et="2026-11-28",
+        )
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN_V2_BODY"
+        assert "DIRTY_SECRET_SHOULD_NEVER_ENTER_WORKSPACE" not in _all_text_under(ws_root)
+        assert "DIRTY_SECRET_SHOULD_NEVER_ENTER_WORKSPACE" not in _all_text_under(stage_dir)
+        assert list(stage_dir.glob("stage.*")) == []
+
+        def _make_crash_exec(n: int) -> Any:
+            async def _crash_exec(cmd: str) -> SimpleNamespace:
+                return await _run_crashing_aexec(cmd, crash_after_nth_replace=n)
+
+            return _crash_exec
+
+        # 2. Interruption Point 2a: Writer B2 (3, 3) crashes right AFTER writing committing gen_path
+        #    (1st os.replace) and BEFORE replacing target (2nd os.replace).
+        be_crash_2a = _make_backend(aexec_fn=_make_crash_exec(1))
+        with pytest.raises(RuntimeError, match="exit_code=99"):
+            await render_mod.write_conversation_file_to_backend(
+                "ws-1",
+                rel_path,
+                "CLEAN_V3_BODY",
+                backend=be_crash_2a,
+                write_guard=_make_guard(3, 3),
+                date_et="2026-11-28",
+            )
+        # Target wasn't replaced yet by B2, but gen_path already committed (3, 3).
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN_V2_BODY"
+
+        # Delayed stale Writer A2 (2, 2) arrives -> rolls B2's CLEAN_V3_BODY forward and gets rejected!
+        with pytest.raises(render_mod.StaleDigestWriteError) as exc_2a:
+            await render_mod.write_conversation_file_to_backend(
+                "ws-1",
+                rel_path,
+                "STALE_V2_OVERWRITE_ATTEMPT",
+                backend=_make_backend(),
+                write_guard=_make_guard(2, 2),
+                date_et="2026-11-28",
+            )
+        assert exc_2a.value.file_dirty is False
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN_V3_BODY"
+        assert list(stage_dir.glob("stage.*")) == []
+
+        # 3. Interruption Point 2b: Writer B3 (4, 4) crashes right AFTER replacing target
+        #    (2nd os.replace) and BEFORE marking gen_path 'committed' (3rd os.replace).
+        be_crash_2b = _make_backend(aexec_fn=_make_crash_exec(2))
+        with pytest.raises(RuntimeError, match="exit_code=99"):
+            await render_mod.write_conversation_file_to_backend(
+                "ws-1",
+                rel_path,
+                "CLEAN_V4_BODY",
+                backend=be_crash_2b,
+                write_guard=_make_guard(4, 4),
+                date_et="2026-11-28",
+            )
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN_V4_BODY"
+
+        # Delayed stale Writer A3 (3, 3) arrives -> CANNOT overwrite CLEAN_V4_BODY!
+        with pytest.raises(render_mod.StaleDigestWriteError) as exc_2b:
+            await render_mod.write_conversation_file_to_backend(
+                "ws-1",
+                rel_path,
+                "STALE_V3_OVERWRITE_ATTEMPT",
+                backend=_make_backend(),
+                write_guard=_make_guard(3, 3),
+                date_et="2026-11-28",
+            )
+        assert exc_2b.value.file_dirty is False
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN_V4_BODY"
+        assert list(stage_dir.glob("stage.*")) == []
+
+        # 4. Interruption Point 2c (remove): Writer C (5, 5) crashes right AFTER committing
+        #    remove intent (1st os.replace) and BEFORE os.unlink(target).
+        be_crash_2c = _make_backend(aexec_fn=_make_crash_exec(1))
+        with pytest.raises(RuntimeError, match="exit_code=99"):
+            await render_mod.remove_conversation_file_from_backend(
+                "ws-1",
+                rel_path,
+                backend=be_crash_2c,
+                write_guard=_make_guard(5, 5),
+                date_et="2026-11-28",
+            )
+        # Delayed stale Writer A4 (4, 4) arrives -> rolls C's remove forward and is rejected!
+        with pytest.raises(render_mod.StaleDigestWriteError) as exc_2c:
+            await render_mod.write_conversation_file_to_backend(
+                "ws-1",
+                rel_path,
+                "STALE_RESURRECT_AFTER_REMOVE_CRASH",
+                backend=_make_backend(),
+                write_guard=_make_guard(4, 4),
+                date_et="2026-11-28",
+            )
+        assert exc_2c.value.file_dirty is False
+        assert not (ws_root / rel_path).exists()
+        assert list(stage_dir.glob("stage.*")) == []
+
+
+@pytest.mark.asyncio
+async def test_r4_h2_drill_seed_respects_uq_responses_in_progress_slot_and_lifecycle_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex R3 H2: _seed_and_verify_drill_fixtures must insert & complete each turn's
+    conversation_responses row sequentially so uq_responses_in_progress_slot (at most one
+    in_progress row per thread) and trg_responses_lifecycle_guard (born in_progress, terminal
+    immutable) are NEVER violated under real PostgreSQL migrations 017 + 018.
+    """
+    from scripts.dalton.ops import gws_migration_probe as probe
+    from src.dalton.integrations import tracker_calendar as tc
+
+    owner_id = "99999999-8888-7777-6666-555555555555"
+    auto_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    test_cal = "test-cal-slot@group.calendar.google.com"
+    prod_cal = "prod-cal-slot@group.calendar.google.com"
+    monkeypatch.setenv("DALTON_TRACKER_CALENDAR_AUTOMATION_ID", auto_id)
+    monkeypatch.setenv("DALTON_PROD_GCAL_CALENDAR_ID", prod_cal)
+    monkeypatch.setenv("DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS", test_cal)
+
+    # Strict in-memory PostgreSQL constraint verifier reproducing migrations 001/017/018/115/d020/d064
+    responses_tbl: dict[str, dict[str, Any]] = {}
+    search_turns_tbl: list[dict[str, Any]] = []
+    max_concurrent_in_progress = 0
+    response_transitions: list[tuple[str, int, str]] = []
+
+    class _StrictPgCur:
+        def __init__(self) -> None:
+            self._one: dict[str, Any] | None = None
+
+        async def __aenter__(self) -> _StrictPgCur:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def execute(self, sql: str, params: Any = None) -> None:
+            nonlocal max_concurrent_in_progress
+            norm = " ".join(sql.split())
+            if "FROM workspaces" in norm:
+                self._one = {"wid": "11111111-1111-1111-1111-111111111111"}
+            elif "MAX(thread_index)" in norm:
+                self._one = {"next_idx": 3}
+            elif norm.startswith("INSERT INTO conversation_responses"):
+                assert "VALUES (%s::uuid, %s::uuid, %s, 1, 'in_progress'" in norm, (
+                    f"Expected single-row in_progress insert, got: {norm}"
+                )
+                resp_id, tid, turn_idx, req_key, meta = params
+                # Enforce uq_responses_in_progress_slot (migration 017:85)
+                in_prog_for_thread = [
+                    r
+                    for r in responses_tbl.values()
+                    if r["thread_id"] == tid and r["status"] == "in_progress"
+                ]
+                if in_prog_for_thread:
+                    raise AssertionError(
+                        f"uq_responses_in_progress_slot violated for thread {tid}: "
+                        f"existing in_progress={in_prog_for_thread}"
+                    )
+                # Enforce uq_responses_thread_turn_attempt & uq_responses_request_key
+                for r in responses_tbl.values():
+                    assert not (r["thread_id"] == tid and r["turn_index"] == turn_idx and r["attempt_no"] == 1)
+                    assert r["request_key"] != req_key
+                responses_tbl[resp_id] = {
+                    "thread_id": tid,
+                    "turn_index": int(turn_idx),
+                    "attempt_no": 1,
+                    "status": "in_progress",
+                    "request_key": req_key,
+                    "metadata": meta,
+                }
+                response_transitions.append(("insert", int(turn_idx), "in_progress"))
+                cur_in_prog = sum(
+                    1 for r in responses_tbl.values()
+                    if r["thread_id"] == tid and r["status"] == "in_progress"
+                )
+                max_concurrent_in_progress = max(max_concurrent_in_progress, cur_in_prog)
+                self._one = None
+            elif norm.startswith("UPDATE conversation_responses SET status = 'completed'"):
+                (resp_id,) = params
+                row = responses_tbl[resp_id]
+                # Enforce trg_responses_lifecycle_guard (migration 018:52)
+                assert row["status"] == "in_progress", f"Terminal status immutable: {row['status']}"
+                row["status"] = "completed"
+                response_transitions.append(("update", row["turn_index"], "completed"))
+                self._one = None
+            elif norm.startswith("INSERT INTO thread_search_turns"):
+                tid, resp_id, user_txt, ans_txt = params
+                assert resp_id in responses_tbl, "FK conversation_response_id missing"
+                assert responses_tbl[resp_id]["status"] == "completed"
+                search_turns_tbl.append(
+                    {"thread_id": tid, "response_id": resp_id, "user_text": user_txt, "answer_text": ans_txt}
+                )
+                self._one = None
+            elif "AS leaked_count" in norm:
+                self._one = {"leaked_count": 0}
+            elif "AS unpurged" in norm:
+                self._one = {"unpurged": 0}
+            else:
+                self._one = None
+
+        async def fetchone(self) -> dict[str, Any] | None:
+            return self._one
+
+        async def fetchall(self) -> list[dict[str, Any]]:
+            return []
+
+    class _StrictPgConn:
+        def cursor(self, **_kwargs: Any) -> _StrictPgCur:
+            return _StrictPgCur()
+
+        @asynccontextmanager
+        async def transaction(self) -> Any:
+            yield
+
+    @asynccontextmanager
+    async def _strict_db(_conn: Any = None) -> Any:
+        yield _StrictPgConn()
+
+    written_ws: dict[str, str] = {}
+    ws_be = create_autospec(SandboxBackend, instance=True)
+
+    async def _aread(rel: str) -> str | None:
+        return written_ws.get(rel)
+
+    async def _awrite(rel: str, txt: str) -> bool:
+        written_ws[rel] = txt
+        return True
+
+    ws_be.aread_text.side_effect = _aread
+    ws_be.awrite_text.side_effect = _awrite
+
+    create_n = 0
+
+    async def _mcp_ok(*, access_token: str, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        nonlocal create_n
+        if tool_name == "create_event":
+            create_n += 1
+            return {
+                "event": {
+                    "id": f"ev-slot-{create_n}",
+                    "summary": arguments["summary"],
+                    "description": arguments["description"],
+                }
+            }
+        if tool_name == "list_events":
+            return {"events": [{"id": "ev-slot-1"}, {"id": "ev-slot-2"}]}
+        raise AssertionError(tool_name)
+
+    g_client = create_autospec(GoogleCalendarMCPClient, instance=True)
+    g_client.call_mcp_tool.side_effect = _mcp_ok
+
+    async def _resolve_ws(_ws_id: str) -> Any:
+        return ws_be
+
+    with (
+        patch.object(integrations_db, "get_connection", autospec=True, return_value=SimpleNamespace(access_token="tok-slot")),
+        patch.object(integrations_db, "record_touch", autospec=True, return_value=None),
+        patch.object(tc, "_resolve_tracker_workspace_id", autospec=True, return_value="ws-slot"),
+        patch("src.server.database.pool.get_db_connection", _strict_db),
+    ):
+        ok, fixtures = await probe._seed_and_verify_drill_fixtures(
+            owner_id=owner_id,
+            conn_row=SimpleNamespace(access_token="tok-slot", auth_epoch=1, provider_account_id="sub-1"),
+            effective_calendar_id=test_cal,
+            allowed_test_calendar_ids=[test_cal],
+            google_client=g_client,
+            workspace_backend_resolver=_resolve_ws,
+        )
+
+    assert ok is True, fixtures
+    assert max_concurrent_in_progress == 1
+    assert response_transitions == [
+        ("insert", 0, "in_progress"),
+        ("update", 0, "completed"),
+        ("insert", 1, "in_progress"),
+        ("update", 1, "completed"),
+    ]
+    assert len(responses_tbl) == 2
+    assert all(r["status"] == "completed" for r in responses_tbl.values())
+    assert len(search_turns_tbl) == 1
+
+
+@pytest.mark.asyncio
+async def test_r4_h3_legacy_gws_delete_race_during_events_get_and_inflight_drain_on_disconnect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex R3 H3:
+    Case A: Weekly scan passes pre-read check and waits on `gws calendar events get`.
+            Owner registers disconnect while `events get` is in-flight.
+            When `events get` returns, `_gcal_delete` requests a coordinated delete lease
+            from the backend router, which atomically rejects it -> `gws events delete`
+            is NEVER executed.
+    Case B: Weekly scan already acquired an active delete lease and is executing
+            `gws calendar events delete` when disconnect registration revokes the lease
+            and calls bridge `/internal/tracker-calendar/legacy-gws-fence` -> bridge
+            cancels the in-flight delete task, releases the lease, and returns
+            `tracker_reconcile_owner_disconnected`; drain confirms 0 remaining leases.
+    Case C: Disconnect fence arrives with `revoked_lease_ids` BEFORE `_gcal_delete`
+            spawns `gws calendar events delete` -> aborts pre-spawn without invoking gws delete.
+    """
+    from fastapi import FastAPI
+    from scripts.dalton import researchdata_bridge as rb
+    from src.dalton.app import tracker_calendar_router as tc_router
+    from src.dalton.sandbox_caller_identity import sign_caller_token
+    from src.dalton.services import user_integrations_lifecycle as lc
+
+    owner_id = "11111111-2222-3333-4444-555555555555"
+    cal_id = "prod-cal-r4-h3@group.calendar.google.com"
+    bridge_tok = "bridge-admin-r4-h3-secret"
+    monkeypatch.setenv("DALTON_ENABLED", "1")
+    monkeypatch.setenv("DALTON_TRACKER_CALENDAR_OWNER_ID", owner_id)
+    monkeypatch.setenv("DALTON_TRACKER_CALENDAR_AUTOMATION_ID", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    monkeypatch.setenv("DALTON_GCAL_BACKEND", "legacy_gws")
+    monkeypatch.setenv("DALTON_GCAL_CALENDAR_ID", cal_id)
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", bridge_tok)
+    monkeypatch.setenv("DALTON_BRIDGE_URL", "http://bridge.local")
+    monkeypatch.setenv("DALTON_BACKEND_INTERNAL_URL", "http://backend.local")
+    monkeypatch.setenv("DALTON_BRIDGE_USAGE_FILE", str(tmp_path / "usage.json"))
+    empty_env = tmp_path / "bridge.env"
+    empty_env.write_text("", encoding="utf-8")
+    monkeypatch.setenv("DALTON_BRIDGE_ENV_FILE", str(empty_env))
+
+    fake_gws = tmp_path / "gws"
+    fake_gws.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_gws.chmod(0o755)
+
+    cfg = rb.BridgeConfig()
+    cfg.gws_bin = fake_gws
+    cfg.admin_token = bridge_tok
+    cfg.backend_internal_url = "http://backend.local"
+    bridge = rb.ResearchDataBridge(cfg)
+
+    caller_tok = sign_caller_token(
+        {
+            "user": owner_id,
+            "workspace": "ws-1",
+            "thread": "t-1",
+            "run_origin": "automation",
+            "run_id": "r-1",
+            "turn_origin_automation_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "automation_execution_id": "exec-1",
+        },
+        admin_token=bridge_tok,
+    )
+    assert caller_tok is not None
+
+    # Shared coordinated state between backend router and disconnect registration
+    coord_state: dict[str, Any] = {
+        "disconnected": False,
+        "leases": {},  # lease_id -> {calendar_id, status}
+    }
+
+    async def _sim_pending_ledgers(_uid: str, **_kw: Any) -> list[dict[str, Any]]:
+        if not coord_state["disconnected"]:
+            return []
+        return [{"purge_id": "p-r4-1", "tracker_calendar_id": cal_id, "local_purge_status": "running"}]
+
+    async def _sim_acquire_lease(
+        *, owner_user_id: str, calendar_id: str, event_id: str, ttl_seconds: float = 35.0, conn: Any = None
+    ) -> dict[str, Any]:
+        if coord_state["disconnected"]:
+            return {"allowed": False, "code": "tracker_reconcile_owner_disconnected", "lease_id": None}
+        lid = str(uuid4())
+        coord_state["leases"][lid] = {"calendar_id": calendar_id, "event_id": event_id, "status": "active"}
+        return {"allowed": True, "code": "ok", "lease_id": lid, "expires_at": None}
+
+    async def _sim_release_lease(*, lease_id: str, owner_user_id: str, conn: Any = None) -> bool:
+        row = coord_state["leases"].get(lease_id)
+        if row is not None and row["status"] in ("active", "revoked"):
+            row["status"] = "released"
+            return True
+        return False
+
+    async def _sim_count_inflight(
+        *, owner_user_id: str, calendar_id: str | None = None, lease_ids: Any = None, conn: Any = None
+    ) -> int:
+        ids = set(lease_ids or [])
+        return sum(
+            1
+            for lid, row in coord_state["leases"].items()
+            if row["status"] in ("active", "revoked") and (not ids or lid in ids)
+        )
+
+    app = FastAPI()
+    app.include_router(tc_router.router)
+
+    tracker_event_bytes = json.dumps(
+        {
+            "id": "evt-race-1",
+            "summary": "Nvidia (NVDA) Earnings — Q3 [AMC]",
+            "description": "Created by Dalton earnings tracker",
+            "start": {"date": "2026-11-28"},
+            "end": {"date": "2026-11-29"},
+        }
+    ).encode("utf-8")
+
+    # ---- Case A: Disconnect registered while `events get` is waiting -> `events delete` NEVER runs ----
+    get_entered = asyncio.Event()
+    release_get = asyncio.Event()
+    invoked_cmds_a: list[list[str]] = []
+
+    async def _exec_gws_case_a(argv: list[str], _timeout: float) -> tuple[int, bytes, bytes]:
+        invoked_cmds_a.append(list(argv))
+        if argv[1:4] == ["calendar", "events", "get"]:
+            get_entered.set()
+            await release_get.wait()
+            return 0, tracker_event_bytes, b""
+        raise AssertionError(f"events delete must NEVER be called after disconnect: {argv}")
+
+    transport = httpx.ASGITransport(app=app)
+    with (
+        patch.object(tc_router, "require_capability", autospec=True, return_value=None),
+        patch.object(integrations_db, "list_pending_tracker_reconcile_ledgers", autospec=True, side_effect=_sim_pending_ledgers),
+        patch.object(integrations_db, "get_connection", autospec=True, return_value=None),
+        patch.object(integrations_db, "acquire_tracker_calendar_delete_lease", autospec=True, side_effect=_sim_acquire_lease),
+        patch.object(integrations_db, "release_tracker_calendar_delete_lease", autospec=True, side_effect=_sim_release_lease),
+        patch.object(bridge, "_exec_gws", create_autospec(bridge._exec_gws, side_effect=_exec_gws_case_a)),
+    ):
+        async with httpx.AsyncClient(transport=transport, base_url="http://backend.local") as backend_client:
+            bridge._gcal_http = backend_client
+            scan_task = asyncio.create_task(
+                bridge._handle_gcal_call(
+                    10,
+                    {"route": "gcal", "operation": "delete_event", "event_id": "evt-race-1"},
+                    15,
+                    raw_caller_token=caller_tok,
+                )
+            )
+            await get_entered.wait()
+            # Owner registers disconnect WHILE `events get` is still waiting!
+            coord_state["disconnected"] = True
+            release_get.set()
+            resp_a = await scan_task
+
+    body_a = json.loads(resp_a["result"]["content"][0]["text"])
+    assert body_a["ok"] is False
+    assert body_a["error_code"] == "tracker_reconcile_owner_disconnected"
+    assert [c[1:4] for c in invoked_cmds_a] == [["calendar", "events", "get"]]
+
+    # ---- Case B: Lease already granted & `events delete` in-flight -> disconnect fence cancels & drains ----
+    coord_state["disconnected"] = False
+    coord_state["leases"].clear()
+    delete_started = asyncio.Event()
+    delete_cancelled = asyncio.Event()
+
+    async def _exec_gws_case_b(argv: list[str], _timeout: float) -> tuple[int, bytes, bytes]:
+        if argv[1:4] == ["calendar", "events", "get"]:
+            return 0, tracker_event_bytes, b""
+        if argv[1:4] == ["calendar", "events", "delete"]:
+            delete_started.set()
+            try:
+                await asyncio.sleep(30.0)
+            except asyncio.CancelledError:
+                delete_cancelled.set()
+                raise
+            return 0, b"", b""
+        raise AssertionError(argv)
+
+    bridge_fence_http = create_autospec(httpx.AsyncClient, instance=True)
+
+    async def _forward_fence_to_bridge(_url: str, *, json: dict[str, Any], **_kw: Any) -> httpx.Response:
+        status_code, payload = await bridge.handle_tracker_calendar_legacy_gws_fence(json)
+        return httpx.Response(status_code, json=payload)
+
+    bridge_fence_http.post.side_effect = _forward_fence_to_bridge
+
+    with (
+        patch.object(tc_router, "require_capability", autospec=True, return_value=None),
+        patch.object(integrations_db, "list_pending_tracker_reconcile_ledgers", autospec=True, side_effect=_sim_pending_ledgers),
+        patch.object(integrations_db, "get_connection", autospec=True, return_value=None),
+        patch.object(integrations_db, "acquire_tracker_calendar_delete_lease", autospec=True, side_effect=_sim_acquire_lease),
+        patch.object(integrations_db, "release_tracker_calendar_delete_lease", autospec=True, side_effect=_sim_release_lease),
+        patch.object(lc.db, "count_inflight_tracker_calendar_delete_leases", autospec=True, side_effect=_sim_count_inflight),
+        patch("src.dalton.capabilities.has_capability", autospec=True, return_value=True),
+        patch.object(bridge, "_exec_gws", create_autospec(bridge._exec_gws, side_effect=_exec_gws_case_b)),
+    ):
+        async with httpx.AsyncClient(transport=transport, base_url="http://backend.local") as backend_client:
+            bridge._gcal_http = backend_client
+            scan_task_b = asyncio.create_task(
+                bridge._handle_gcal_call(
+                    11,
+                    {"route": "gcal", "operation": "delete_event", "event_id": "evt-race-1"},
+                    15,
+                    raw_caller_token=caller_tok,
+                )
+            )
+            await delete_started.wait()
+            # Disconnect Phase 1 marks active lease revoked, then post-commit drains via bridge fence
+            coord_state["disconnected"] = True
+            revoked_rows = []
+            for lid, row in coord_state["leases"].items():
+                if row["status"] == "active":
+                    row["status"] = "revoked"
+                    revoked_rows.append({"lease_id": lid, "calendar_id": cal_id})
+            assert len(revoked_rows) == 1
+
+            drain_res = await lc._drain_revoked_legacy_gws_deletes(
+                owner_user_id=owner_id,
+                calendar_id=cal_id,
+                revoked_leases=revoked_rows,
+                drain_timeout_s=3.0,
+                poll_interval_s=0.01,
+                bridge_http_client=bridge_fence_http,
+            )
+            resp_b = await scan_task_b
+
+    assert delete_cancelled.is_set()
+    assert drain_res["bridge_notified"] is True
+    assert drain_res["drained"] is True
+    assert drain_res["remaining"] == 0
+    body_b = json.loads(resp_b["result"]["content"][0]["text"])
+    assert body_b["ok"] is False
+    assert body_b["error_code"] == "tracker_reconcile_owner_disconnected"
+    assert all(r["status"] == "released" for r in coord_state["leases"].values())
+
+    # ---- Case C: Fence arrives with revoked lease BEFORE `events delete` spawns -> aborted pre-spawn ----
+    coord_state["disconnected"] = False
+    coord_state["leases"].clear()
+    prespawn_lid = "22222222-3333-4444-5555-666666666666"
+    invoked_cmds_c: list[list[str]] = []
+
+    async def _exec_gws_case_c(argv: list[str], _timeout: float) -> tuple[int, bytes, bytes]:
+        invoked_cmds_c.append(list(argv))
+        if argv[1:4] == ["calendar", "events", "get"]:
+            return 0, tracker_event_bytes, b""
+        raise AssertionError(f"Pre-spawn revoked lease must NEVER invoke delete: {argv}")
+
+    async def _sim_acquire_and_fence(
+        *, owner_user_id: str, calendar_id: str, event_id: str, ttl_seconds: float = 35.0, conn: Any = None
+    ) -> dict[str, Any]:
+        coord_state["leases"][prespawn_lid] = {"calendar_id": calendar_id, "status": "revoked"}
+        # Simulate disconnect fence landing on the bridge right as the lease response returns
+        await bridge.handle_tracker_calendar_legacy_gws_fence(
+            {"calendar_id": calendar_id, "revoked_lease_ids": [prespawn_lid]}
+        )
+        return {"allowed": True, "code": "ok", "lease_id": prespawn_lid, "expires_at": None}
+
+    with (
+        patch.object(tc_router, "require_capability", autospec=True, return_value=None),
+        patch.object(integrations_db, "list_pending_tracker_reconcile_ledgers", autospec=True, return_value=[]),
+        patch.object(integrations_db, "get_connection", autospec=True, return_value=None),
+        patch.object(integrations_db, "acquire_tracker_calendar_delete_lease", autospec=True, side_effect=_sim_acquire_and_fence),
+        patch.object(integrations_db, "release_tracker_calendar_delete_lease", autospec=True, side_effect=_sim_release_lease),
+        patch.object(bridge, "_exec_gws", create_autospec(bridge._exec_gws, side_effect=_exec_gws_case_c)),
+    ):
+        async with httpx.AsyncClient(transport=transport, base_url="http://backend.local") as backend_client:
+            bridge._gcal_http = backend_client
+            resp_c = await bridge._handle_gcal_call(
+                12,
+                {"route": "gcal", "operation": "delete_event", "event_id": "evt-race-1"},
+                15,
+                raw_caller_token=caller_tok,
+            )
+
+    body_c = json.loads(resp_c["result"]["content"][0]["text"])
+    assert body_c["ok"] is False
+    assert body_c["error_code"] == "tracker_reconcile_owner_disconnected"
+    assert [c[1:4] for c in invoked_cmds_c] == [["calendar", "events", "get"]]
+    assert coord_state["leases"][prespawn_lid]["status"] == "released"
+
+    # ---- Case D: Verify real DB coordinator SQL uses the SAME per-owner lock key in both paths ----
+    expected_lock = integrations_db.tracker_calendar_delete_coord_lock_key(owner_id)
+    acquire_sql: list[tuple[str, Any]] = []
+
+    class _CoordCur:
+        def __init__(self, *, return_revoked: bool = False) -> None:
+            self._return_revoked = return_revoked
+            self._last_sql = ""
+
+        async def __aenter__(self) -> _CoordCur:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def execute(self, sql: str, params: Any = None) -> None:
+            self._last_sql = " ".join(sql.split())
+            acquire_sql.append((self._last_sql, params))
+
+        async def fetchone(self) -> dict[str, Any] | None:
+            if "INSERT INTO dalton_tracker_calendar_delete_leases" in self._last_sql:
+                return {"lease_id": "33333333-4444-5555-6666-777777777777", "expires_at": None}
+            return None
+
+        async def fetchall(self) -> list[dict[str, Any]]:
+            if self._return_revoked and "UPDATE dalton_tracker_calendar_delete_leases" in self._last_sql:
+                return [{"lease_id": "33333333-4444-5555-6666-777777777777", "calendar_id": cal_id, "event_id": "evt-1", "expires_at": None}]
+            return []
+
+    class _CoordConn:
+        def __init__(self, *, return_revoked: bool = False) -> None:
+            self._return_revoked = return_revoked
+
+        def cursor(self, **_kw: Any) -> _CoordCur:
+            return _CoordCur(return_revoked=self._return_revoked)
+
+    with patch.object(integrations_db, "list_pending_tracker_reconcile_ledgers", autospec=True, return_value=[]):
+        acq_res = await integrations_db.acquire_tracker_calendar_delete_lease(
+            owner_user_id=owner_id,
+            calendar_id=cal_id,
+            event_id="evt-1",
+            conn=_CoordConn(),
+        )
+    assert acq_res["allowed"] is True
+    assert acq_res["lease_id"] == "33333333-4444-5555-6666-777777777777"
+    assert any(
+        "pg_advisory_xact_lock" in sql and params == (expected_lock,)
+        for sql, params in acquire_sql
+    )
+
+    acquire_sql.clear()
+    revoked_out: list[dict[str, Any]] = []
+    with patch.object(lc.db, "insert_purge_ledger", create_autospec(integrations_db.insert_purge_ledger)):
+        await lc._lock_and_register_phase1_tx(
+            _CoordConn(return_revoked=True),
+            user_id=owner_id,
+            provider="google",
+            service="calendar",
+            oauth_client_id="cid",
+            provider_account_id="sub-1",
+            auth_epoch_upto=1,
+            trigger_reason=TriggerReason.USER_DISCONNECT,
+            remote_revoke_status=RemoteRevokeStatus.PENDING,
+            encrypted_revoke_token=None,
+            tracker_calendar_id=cal_id,
+            revoked_tracker_leases_out=revoked_out,
+        )
+    assert len(revoked_out) == 1
+    assert revoked_out[0]["lease_id"] == "33333333-4444-5555-6666-777777777777"
+    assert any(
+        "pg_advisory_xact_lock" in sql and params == (expected_lock,)
+        for sql, params in acquire_sql
+    )

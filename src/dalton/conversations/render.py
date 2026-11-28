@@ -17,7 +17,8 @@ import logging
 import os
 import shlex
 from datetime import date
-from pathlib import Path, PurePosixPath
+from pathlib import Path
+import posixpath
 from typing import Any, Protocol, runtime_checkable
 from uuid import uuid4
 
@@ -62,60 +63,160 @@ class DigestWriteGuard(Protocol):
 
 
 _DIGEST_FENCE_STALE_EXIT = 42
+_DIGEST_STAGE_ROOT = "/tmp/.dalton-digest-stage"
 _DIGEST_FENCE_SCRIPT = (
-    "import fcntl, os, sys\n"
-    "action, target, tmp_path = sys.argv[1], sys.argv[2], sys.argv[3]\n"
-    "my_ver, my_gen = int(sys.argv[4]), int(sys.argv[5])\n"
+    "import fcntl, json, os, shutil, sys\n"
+    "action, target, stage_dir, stage_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
+    "my_ver, my_gen = int(sys.argv[5]), int(sys.argv[6])\n"
     "parent = os.path.dirname(target) or '.'\n"
     "base = os.path.basename(target)\n"
     "os.makedirs(parent, exist_ok=True)\n"
+    "os.makedirs(stage_dir, mode=0o700, exist_ok=True)\n"
     "lock_path = os.path.join(parent, f'.{base}.digest-lock')\n"
     "gen_path = os.path.join(parent, f'.{base}.digest-gen')\n"
-    "def _rm_tmp():\n"
-    "    if tmp_path:\n"
+    "apply_prefix = f'.{base}.digest-apply.'\n"
+    "legacy_tmp_prefix = f'.{base}.digest-tmp.'\n"
+    "stage_dir_abs = os.path.abspath(stage_dir)\n"
+    "def _unlink_quiet(p):\n"
+    "    if not p:\n"
+    "        return\n"
+    "    try:\n"
+    "        os.unlink(p)\n"
+    "    except FileNotFoundError:\n"
+    "        pass\n"
+    "def _is_in_stage_dir(p):\n"
+    "    if not p:\n"
+    "        return False\n"
+    "    return os.path.dirname(os.path.abspath(p)) == stage_dir_abs\n"
+    "def _read_gen():\n"
+    "    if not os.path.exists(gen_path):\n"
+    "        return 0, 0, 'committed', '', ''\n"
+    "    try:\n"
+    "        raw = open(gen_path, 'r', encoding='utf-8').read().strip()\n"
+    "        if not raw:\n"
+    "            return 0, 0, 'committed', '', ''\n"
+    "        if raw.startswith('{'):\n"
+    "            obj = json.loads(raw)\n"
+    "            return (\n"
+    "                int(obj.get('ver', 0)),\n"
+    "                int(obj.get('gen', 0)),\n"
+    "                str(obj.get('status', 'committed')),\n"
+    "                str(obj.get('action', '')),\n"
+    "                str(obj.get('stage', '')),\n"
+    "            )\n"
+    "        parts = raw.split()\n"
+    "        if len(parts) >= 2:\n"
+    "            return int(parts[0]), int(parts[1]), 'committed', '', ''\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "    return 0, 0, 'committed', '', ''\n"
+    "def _write_gen(ver, gen, status, act, stg):\n"
+    "    gen_tmp = f'{gen_path}.tmp.{os.getpid()}'\n"
+    "    payload = json.dumps(\n"
+    "        {'ver': ver, 'gen': gen, 'status': status, 'action': act, 'stage': stg},\n"
+    "        separators=(',', ':'),\n"
+    "    )\n"
+    "    with open(gen_tmp, 'w', encoding='utf-8') as gfh:\n"
+    "        gfh.write(payload + '\\n')\n"
+    "        gfh.flush()\n"
+    "        os.fsync(gfh.fileno())\n"
+    "    os.replace(gen_tmp, gen_path)\n"
+    "def _materialize_write(src_stage, ver, gen):\n"
+    "    apply_tmp = os.path.join(parent, f'{apply_prefix}{ver}.{gen}.{os.getpid()}')\n"
+    "    try:\n"
+    "        with open(src_stage, 'rb') as sfh, open(apply_tmp, 'wb') as dfh:\n"
+    "            shutil.copyfileobj(sfh, dfh)\n"
+    "            dfh.flush()\n"
+    "            os.fsync(dfh.fileno())\n"
+    "        os.replace(apply_tmp, target)\n"
+    "    except Exception:\n"
+    "        _unlink_quiet(apply_tmp)\n"
+    "        raise\n"
+    "def _reap_old_files(floor_ver, floor_gen):\n"
+    "    try:\n"
+    "        names = os.listdir(stage_dir)\n"
+    "    except OSError:\n"
+    "        names = []\n"
+    "    for name in names:\n"
+    "        if not name.startswith('stage.'):\n"
+    "            continue\n"
+    "        parts = name.split('.')\n"
+    "        if len(parts) < 4:\n"
+    "            continue\n"
     "        try:\n"
-    "            os.unlink(tmp_path)\n"
-    "        except FileNotFoundError:\n"
-    "            pass\n"
+    "            f_ver, f_gen = int(parts[1]), int(parts[2])\n"
+    "        except ValueError:\n"
+    "            continue\n"
+    "        if f_ver < floor_ver or f_gen < floor_gen:\n"
+    "            _unlink_quiet(os.path.join(stage_dir, name))\n"
+    "    try:\n"
+    "        pnames = os.listdir(parent)\n"
+    "    except OSError:\n"
+    "        pnames = []\n"
+    "    for name in pnames:\n"
+    "        if name.startswith(apply_prefix):\n"
+    "            _unlink_quiet(os.path.join(parent, name))\n"
+    "        elif name.startswith(legacy_tmp_prefix):\n"
+    "            parts = name[len(legacy_tmp_prefix):].split('.')\n"
+    "            if len(parts) >= 2:\n"
+    "                try:\n"
+    "                    f_ver, f_gen = int(parts[0]), int(parts[1])\n"
+    "                    if f_ver <= floor_ver or f_gen <= floor_gen:\n"
+    "                        _unlink_quiet(os.path.join(parent, name))\n"
+    "                except ValueError:\n"
+    "                    pass\n"
+    "committed_intent = False\n"
     "with open(lock_path, 'a+', encoding='utf-8') as lfh:\n"
     "    fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)\n"
     "    try:\n"
-    "        cur_ver, cur_gen = 0, 0\n"
-    "        if os.path.exists(gen_path):\n"
-    "            try:\n"
-    "                parts = open(gen_path, 'r', encoding='utf-8').read().strip().split()\n"
-    "                if len(parts) >= 2:\n"
-    "                    cur_ver, cur_gen = int(parts[0]), int(parts[1])\n"
-    "            except Exception:\n"
-    "                cur_ver, cur_gen = 0, 0\n"
+    "        cur_ver, cur_gen, cur_status, cur_action, cur_stage = _read_gen()\n"
     "        if my_ver < cur_ver or my_gen < cur_gen:\n"
-    "            _rm_tmp()\n"
+    "            if cur_status == 'committing':\n"
+    "                if cur_action == 'write' and _is_in_stage_dir(cur_stage) and os.path.exists(cur_stage):\n"
+    "                    _materialize_write(cur_stage, cur_ver, cur_gen)\n"
+    "                elif cur_action == 'remove':\n"
+    "                    _unlink_quiet(target)\n"
+    "                _write_gen(cur_ver, cur_gen, 'committed', cur_action, '')\n"
+    "                if _is_in_stage_dir(cur_stage):\n"
+    "                    _unlink_quiet(cur_stage)\n"
+    "            _unlink_quiet(stage_path)\n"
+    "            _reap_old_files(cur_ver, cur_gen)\n"
     "            sys.stdout.write('DIGEST_FENCE_STALE\\n')\n"
     "            sys.exit(42)\n"
+    "        if cur_status == 'committing' and _is_in_stage_dir(cur_stage) and cur_stage != stage_path:\n"
+    "            _unlink_quiet(cur_stage)\n"
     "        if action == 'write':\n"
-    "            os.replace(tmp_path, target)\n"
+    "            if not stage_path or not os.path.exists(stage_path):\n"
+    "                raise FileNotFoundError(f'missing staged digest file: {stage_path}')\n"
+    "            _write_gen(my_ver, my_gen, 'committing', 'write', stage_path)\n"
+    "            committed_intent = True\n"
+    "            _materialize_write(stage_path, my_ver, my_gen)\n"
+    "            _write_gen(my_ver, my_gen, 'committed', 'write', '')\n"
+    "            _unlink_quiet(stage_path)\n"
     "        elif action == 'remove':\n"
-    "            try:\n"
-    "                os.unlink(target)\n"
-    "            except FileNotFoundError:\n"
-    "                pass\n"
+    "            _write_gen(my_ver, my_gen, 'committing', 'remove', '')\n"
+    "            committed_intent = True\n"
+    "            _unlink_quiet(target)\n"
+    "            _write_gen(my_ver, my_gen, 'committed', 'remove', '')\n"
     "        else:\n"
     "            raise ValueError(f'unknown action: {action}')\n"
-    "        gen_tmp = f'{gen_path}.tmp.{os.getpid()}'\n"
-    "        with open(gen_tmp, 'w', encoding='utf-8') as gfh:\n"
-    "            gfh.write(f'{my_ver} {my_gen}\\n')\n"
-    "            gfh.flush()\n"
-    "            os.fsync(gfh.fileno())\n"
-    "        os.replace(gen_tmp, gen_path)\n"
+    "        _reap_old_files(my_ver, my_gen)\n"
     "        sys.stdout.write('DIGEST_FENCE_OK\\n')\n"
     "    except SystemExit:\n"
     "        raise\n"
     "    except Exception:\n"
-    "        _rm_tmp()\n"
+    "        if not committed_intent:\n"
+    "            _unlink_quiet(stage_path)\n"
     "        raise\n"
     "    finally:\n"
     "        fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)\n"
 )
+
+
+def _digest_stage_dir(target_path: str) -> str:
+    norm = posixpath.normpath(target_path)
+    key = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
+    return f"{_DIGEST_STAGE_ROOT}/{key}"
 
 
 def _resolve_sandbox_target_path(backend: Any, rel_path: str) -> str:
@@ -131,7 +232,8 @@ async def _atomic_fenced_publish_on_backend(
     *,
     action: str,
     target_path: str,
-    tmp_path: str,
+    stage_dir: str,
+    stage_path: str,
     expected_version: int,
     writer_gen: int,
     date_et: str,
@@ -144,7 +246,8 @@ async def _atomic_fenced_publish_on_backend(
             shlex.quote(_DIGEST_FENCE_SCRIPT),
             shlex.quote(action),
             shlex.quote(target_path),
-            shlex.quote(tmp_path),
+            shlex.quote(stage_dir),
+            shlex.quote(stage_path),
             str(int(expected_version)),
             str(int(writer_gen)),
         ]
@@ -383,31 +486,31 @@ async def write_conversation_file_to_backend(
                 f"{rel_path}: no synchronous exec"
             )
         await write_guard.verify_before_file_write(date_et=eff_date)
-        p = PurePosixPath(rel_path)
-        tmp_name = (
-            f".{p.name}.digest-tmp.{int(write_guard.expected_version)}."
+        target_path = _resolve_sandbox_target_path(eff_backend, rel_path)
+        stage_dir = _digest_stage_dir(target_path)
+        stage_name = (
+            f"stage.{int(write_guard.expected_version)}."
             f"{int(write_guard.writer_gen)}.{uuid4().hex[:8]}"
         )
-        tmp_rel_path = str(p.parent / tmp_name) if str(p.parent) not in ("", ".") else tmp_name
+        stage_path = f"{stage_dir}/{stage_name}"
         if hasattr(eff_backend, "awrite_text"):
-            wrote = await eff_backend.awrite_text(tmp_rel_path, md_text)
+            wrote = await eff_backend.awrite_text(stage_path, md_text)
             if wrote is False:
-                raise RuntimeError(f"Backend awrite_text failed for {tmp_rel_path}")
+                raise RuntimeError(f"Backend awrite_text failed for {stage_path}")
         elif hasattr(eff_backend, "awrite"):
-            await eff_backend.awrite(tmp_rel_path, md_text)
+            await eff_backend.awrite(stage_path, md_text)
         elif hasattr(eff_backend, "write"):
-            eff_backend.write(tmp_rel_path, md_text)
+            eff_backend.write(stage_path, md_text)
         else:
             raise RuntimeError(
                 f"Filesystem backend {type(eff_backend).__name__} does not support writing {rel_path}"
             )
-        target_path = _resolve_sandbox_target_path(eff_backend, rel_path)
-        tmp_target_path = _resolve_sandbox_target_path(eff_backend, tmp_rel_path)
         await _atomic_fenced_publish_on_backend(
             eff_backend,
             action="write",
             target_path=target_path,
-            tmp_path=tmp_target_path,
+            stage_dir=stage_dir,
+            stage_path=stage_path,
             expected_version=int(write_guard.expected_version),
             writer_gen=int(write_guard.writer_gen),
             date_et=eff_date,
@@ -482,11 +585,13 @@ async def remove_conversation_file_from_backend(
         target_path = _resolve_sandbox_target_path(eff_backend, rel_path)
         if write_guard is not None:
             await write_guard.verify_before_file_write(date_et=eff_date)
+            stage_dir = _digest_stage_dir(target_path)
             await _atomic_fenced_publish_on_backend(
                 eff_backend,
                 action="remove",
                 target_path=target_path,
-                tmp_path="",
+                stage_dir=stage_dir,
+                stage_path="",
                 expected_version=int(write_guard.expected_version),
                 writer_gen=int(write_guard.writer_gen),
                 date_et=eff_date,

@@ -1267,35 +1267,41 @@ async def _seed_and_verify_drill_fixtures(
                 """,
                 (query_id_0, thread_id, query_id_1, thread_id, f"check calendar {canary}"),
             )
-            await cur.execute(
-                """
-                INSERT INTO conversation_responses (
-                    conversation_response_id, conversation_thread_id, turn_index,
-                    attempt_no, status, request_key, metadata, created_at
-                )
-                VALUES
-                  (%s::uuid, %s::uuid, 0, 1, 'in_progress', %s::uuid, %s, NOW()),
-                  (%s::uuid, %s::uuid, 1, 1, 'in_progress', %s::uuid, %s, NOW())
-                """,
+            # Insert and complete each turn's response sequentially so we never violate
+            # uq_responses_in_progress_slot (at most one in_progress response per thread)
+            # while still satisfying trg_responses_lifecycle_guard (born in_progress).
+            for resp_id, turn_idx, resp_meta in (
+                (resp_id_0, 0, {"drill_baseline": True}),
                 (
-                    resp_id_0,
-                    thread_id,
-                    str(uuid4()),
-                    Jsonb({"drill_baseline": True}),
                     resp_id_1,
-                    thread_id,
-                    str(uuid4()),
-                    Jsonb({"steering_inputs": [{"content": f"calendar result {canary}"}]}),
+                    1,
+                    {"steering_inputs": [{"content": f"calendar result {canary}"}]},
                 ),
-            )
-            await cur.execute(
-                """
-                UPDATE conversation_responses
-                SET status = 'completed'
-                WHERE conversation_response_id = ANY(%s::uuid[])
-                """,
-                ([resp_id_0, resp_id_1],),
-            )
+            ):
+                await cur.execute(
+                    """
+                    INSERT INTO conversation_responses (
+                        conversation_response_id, conversation_thread_id, turn_index,
+                        attempt_no, status, request_key, metadata, created_at
+                    )
+                    VALUES (%s::uuid, %s::uuid, %s, 1, 'in_progress', %s::uuid, %s, NOW())
+                    """,
+                    (
+                        resp_id,
+                        thread_id,
+                        turn_idx,
+                        str(uuid4()),
+                        Jsonb(resp_meta),
+                    ),
+                )
+                await cur.execute(
+                    """
+                    UPDATE conversation_responses
+                    SET status = 'completed'
+                    WHERE conversation_response_id = %s::uuid
+                    """,
+                    (resp_id,),
+                )
             await cur.execute(
                 """
                 INSERT INTO thread_search_turns (

@@ -156,6 +156,14 @@ def touch_user_lock_key(user_id: str) -> int:
     return advisory_key("dalton_integration_touch_user", str(user_id))
 
 
+def tracker_calendar_delete_coord_lock_key(owner_user_id: str) -> int:
+    """Leaf transaction advisory lock serializing disconnect registration with legacy_gws delete lease acquisition."""
+    return advisory_key(
+        "dalton_tracker_calendar_delete_coord",
+        str(owner_user_id).strip().lower(),
+    )
+
+
 def purge_thread_lock_key(thread_id: str | UUID) -> int:
     """Per-thread session advisory lock key serializing concurrent ledgers rewriting the same thread."""
     return advisory_key("dalton_integration_purge_thread", str(thread_id))
@@ -1509,6 +1517,223 @@ async def clear_pending_tracker_reconcile(
                 (str(user_id),),
             )
             return int(cur.rowcount or 0)
+
+
+async def acquire_tracker_calendar_delete_lease(
+    *,
+    owner_user_id: str,
+    calendar_id: str,
+    event_id: str,
+    ttl_seconds: float = 35.0,
+    conn: Any = None,
+) -> dict[str, Any]:
+    """Atomically verify no disconnect blocks ``calendar_id`` and record an active legacy_gws delete lease.
+
+    Serializes with Phase 1 disconnect registration on ``tracker_calendar_delete_coord_lock_key(owner_user_id)``
+    so a disconnect registered concurrently either blocks this lease before ``events delete`` runs or
+    observes and revokes/drains this lease immediately upon registration.
+    """
+    from src.dalton.integrations.tracker_calendar import resolve_tracker_calendar_target_id
+
+    eff_owner = str(owner_user_id).strip()
+    eff_cal = str(calendar_id or "").strip()
+    eff_event = str(event_id or "").strip()
+    clamped_ttl = min(max(float(ttl_seconds or 35.0), 5.0), 120.0)
+    lease_id = str(uuid4())
+
+    async def _run(db_conn: Any) -> dict[str, Any]:
+        async with db_conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                "SELECT pg_advisory_xact_lock(%s)",
+                (tracker_calendar_delete_coord_lock_key(eff_owner),),
+            )
+            pending_ledgers = await list_pending_tracker_reconcile_ledgers(
+                eff_owner, conn=db_conn
+            )
+            if pending_ledgers:
+                any_running = any(
+                    str(r.get("local_purge_status") or "").strip().lower() == "running"
+                    for r in pending_ledgers
+                )
+                pending_cals = sorted(
+                    {
+                        str(r["tracker_calendar_id"]).strip()
+                        for r in pending_ledgers
+                        if r.get("tracker_calendar_id")
+                    }
+                )
+                conn_row = await get_connection(
+                    eff_owner, "google", "calendar", decrypt_tokens=False, conn=db_conn
+                )
+                owner_connected = (
+                    conn_row is not None
+                    and conn_row.status == IntegrationStatus.CONNECTED
+                )
+                connected_cal_id = (
+                    resolve_tracker_calendar_target_id(conn_row)
+                    if owner_connected
+                    else ""
+                )
+                reconnected_same_cal = bool(
+                    owner_connected
+                    and connected_cal_id
+                    and (
+                        not pending_cals
+                        or all(cid == connected_cal_id for cid in pending_cals)
+                    )
+                )
+                can_reconcile = (not any_running) and reconnected_same_cal
+                if not can_reconcile and (
+                    not pending_cals or not eff_cal or eff_cal in pending_cals
+                ):
+                    return {
+                        "allowed": False,
+                        "code": "tracker_reconcile_owner_disconnected",
+                        "lease_id": None,
+                    }
+
+            await cur.execute(
+                """
+                INSERT INTO dalton_tracker_calendar_delete_leases (
+                    lease_id, calendar_id, owner_user_id, event_id,
+                    status, expires_at, created_at, updated_at
+                )
+                VALUES (
+                    %s::uuid, %s, %s, %s,
+                    'active', NOW() + make_interval(secs => %s), NOW(), NOW()
+                )
+                RETURNING lease_id::text AS lease_id, expires_at
+                """,
+                (lease_id, eff_cal, eff_owner, eff_event, clamped_ttl),
+            )
+            row = await cur.fetchone()
+            return {
+                "allowed": True,
+                "code": "ok",
+                "lease_id": str(row["lease_id"]) if row else lease_id,
+                "expires_at": (
+                    row["expires_at"].isoformat()
+                    if row and hasattr(row.get("expires_at"), "isoformat")
+                    else None
+                ),
+            }
+
+    if conn is not None:
+        return await _run(conn)
+    async with get_db_connection() as owned, owned.transaction():
+        return await _run(owned)
+
+
+async def revoke_tracker_calendar_delete_leases_tx(
+    conn: Any,
+    *,
+    owner_user_id: str,
+    calendar_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Inside Phase 1 disconnect tx, lock the calendar delete coordinator and revoke active leases.
+
+    Returns the list of active in-flight leases that were authorized before disconnect registration
+    so the caller can cancel/drain them immediately after Phase 1 commits.
+    """
+    eff_owner = str(owner_user_id).strip()
+    eff_cal = str(calendar_id or "").strip()
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            "SELECT pg_advisory_xact_lock(%s)",
+            (tracker_calendar_delete_coord_lock_key(eff_owner),),
+        )
+        await cur.execute(
+            """
+            UPDATE dalton_tracker_calendar_delete_leases
+            SET status = 'revoked',
+                updated_at = NOW()
+            WHERE owner_user_id = %s
+              AND status = 'active'
+              AND expires_at > NOW()
+              AND (%s = '' OR calendar_id = %s)
+            RETURNING lease_id::text AS lease_id, calendar_id, event_id, expires_at
+            """,
+            (eff_owner, eff_cal, eff_cal),
+        )
+        rows = await cur.fetchall()
+        return [
+            {
+                "lease_id": str(r["lease_id"]),
+                "calendar_id": str(r.get("calendar_id") or ""),
+                "event_id": str(r.get("event_id") or ""),
+                "expires_at": r.get("expires_at"),
+            }
+            for r in (rows or [])
+            if isinstance(r, dict) and r.get("lease_id")
+        ]
+
+
+async def release_tracker_calendar_delete_lease(
+    *,
+    lease_id: str,
+    owner_user_id: str,
+    conn: Any = None,
+) -> bool:
+    """Mark a legacy_gws delete lease released after ``gws delete`` finishes or aborts."""
+    eff_lease = str(lease_id or "").strip()
+    eff_owner = str(owner_user_id or "").strip()
+    if not eff_lease or not eff_owner:
+        return False
+    async with get_db_connection(conn) as db_conn:
+        async with db_conn.cursor() as cur:
+            await cur.execute(
+                """
+                UPDATE dalton_tracker_calendar_delete_leases
+                SET status = 'released',
+                    updated_at = NOW()
+                WHERE lease_id = %s::uuid
+                  AND owner_user_id = %s
+                  AND status IN ('active', 'revoked')
+                """,
+                (eff_lease, eff_owner),
+            )
+            return int(cur.rowcount or 0) > 0
+
+
+async def count_inflight_tracker_calendar_delete_leases(
+    *,
+    owner_user_id: str,
+    calendar_id: str | None = None,
+    lease_ids: Sequence[str] | None = None,
+    conn: Any = None,
+) -> int:
+    """Count still-inflight (unreleased and unexpired) legacy_gws delete leases."""
+    eff_owner = str(owner_user_id or "").strip()
+    eff_cal = str(calendar_id or "").strip()
+    cleaned_ids = [str(lid).strip() for lid in (lease_ids or []) if str(lid).strip()]
+    async with get_db_connection(conn) as db_conn:
+        async with db_conn.cursor(row_factory=dict_row) as cur:
+            if cleaned_ids:
+                await cur.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM dalton_tracker_calendar_delete_leases
+                    WHERE owner_user_id = %s
+                      AND status IN ('active', 'revoked')
+                      AND expires_at > NOW()
+                      AND lease_id = ANY(%s::uuid[])
+                    """,
+                    (eff_owner, cleaned_ids),
+                )
+            else:
+                await cur.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM dalton_tracker_calendar_delete_leases
+                    WHERE owner_user_id = %s
+                      AND status IN ('active', 'revoked')
+                      AND expires_at > NOW()
+                      AND (%s = '' OR calendar_id = %s)
+                    """,
+                    (eff_owner, eff_cal, eff_cal),
+                )
+            row = await cur.fetchone()
+            return int(row["cnt"]) if row and row.get("cnt") is not None else 0
 
 
 async def update_purge_ledger_remote_status(

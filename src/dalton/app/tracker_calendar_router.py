@@ -75,6 +75,21 @@ class ReconcileAckRequest(BaseModel):
     calendar_id: str | None = None
 
 
+class LegacyDeleteLeaseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    calendar_id: str = ""
+    event_id: str
+    ttl_s: float = Field(default=35.0, ge=5.0, le=120.0)
+
+
+class LegacyDeleteReleaseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lease_id: str
+    calendar_id: str = ""
+
+
 def get_router_tracker_google_client() -> GoogleCalendarClientProtocol:
     return get_google_calendar_client()
 
@@ -536,12 +551,126 @@ async def tracker_calendar_reconcile_ack_endpoint(
     )
 
 
+@router.post("/tracker-calendar/legacy-delete-lease")
+async def tracker_calendar_legacy_delete_lease_endpoint(
+    body: LegacyDeleteLeaseRequest,
+    request: Request,
+) -> JSONResponse:
+    """Atomically coordinate a ``legacy_gws`` ``events delete`` against disconnect registration.
+
+    Called by ``researchdata_bridge`` right after ``events get`` confirms a tracker event and
+    immediately before ``events delete``. Acquires the shared per-owner/per-calendar lock so
+    a disconnect registered concurrently either blocks this lease or revokes & drains it.
+    """
+    if not is_dalton_enabled():
+        raise HTTPException(status_code=404, detail="Dalton mode disabled")
+    require_capability(CapabilityId.FUND_AUTOMATIONS)
+
+    _verify_bridge_token(request)
+    claims = _verify_raw_caller_token(request)
+
+    owner_id = get_tracker_calendar_owner_id()
+    if not owner_id:
+        return JSONResponse(
+            status_code=200,
+            content={
+                "ok": True,
+                "status": "ok",
+                "data": {"allowed": True, "lease_id": None},
+            },
+            headers=_NO_STORE_HEADERS,
+        )
+    if claims["user"].strip().lower() != owner_id.lower():
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "tracker_owner_mismatch",
+                "message": "Caller is not the configured tracker calendar owner.",
+            },
+        )
+
+    res = await integrations_db.acquire_tracker_calendar_delete_lease(
+        owner_user_id=owner_id,
+        calendar_id=str(body.calendar_id or "").strip(),
+        event_id=str(body.event_id or "").strip(),
+        ttl_seconds=float(body.ttl_s),
+    )
+    if res.get("allowed") is not True:
+        return JSONResponse(
+            status_code=200,
+            content={
+                "ok": False,
+                "status": "tracker_reconcile_owner_disconnected",
+                "error_code": "tracker_reconcile_owner_disconnected",
+                "error_category": "权限或额度",
+                "error": "财报属主已断开且尚未重连原日历，暂不删除该日历上的受管日程。",
+            },
+            headers=_NO_STORE_HEADERS,
+        )
+    return JSONResponse(
+        status_code=200,
+        content={
+            "ok": True,
+            "status": "ok",
+            "data": {
+                "allowed": True,
+                "lease_id": res.get("lease_id"),
+                "expires_at": res.get("expires_at"),
+            },
+        },
+        headers=_NO_STORE_HEADERS,
+    )
+
+
+@router.post("/tracker-calendar/legacy-delete-release")
+async def tracker_calendar_legacy_delete_release_endpoint(
+    body: LegacyDeleteReleaseRequest,
+    request: Request,
+) -> JSONResponse:
+    """Release an active or revoked ``legacy_gws`` delete lease after ``events delete`` ends."""
+    if not is_dalton_enabled():
+        raise HTTPException(status_code=404, detail="Dalton mode disabled")
+    require_capability(CapabilityId.FUND_AUTOMATIONS)
+
+    _verify_bridge_token(request)
+    claims = _verify_raw_caller_token(request)
+
+    owner_id = get_tracker_calendar_owner_id()
+    if not owner_id:
+        return JSONResponse(
+            status_code=200,
+            content={"ok": True, "status": "ok", "data": {"released": False}},
+            headers=_NO_STORE_HEADERS,
+        )
+    if claims["user"].strip().lower() != owner_id.lower():
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "tracker_owner_mismatch",
+                "message": "Caller is not the configured tracker calendar owner.",
+            },
+        )
+    released = await integrations_db.release_tracker_calendar_delete_lease(
+        lease_id=str(body.lease_id or "").strip(),
+        owner_user_id=owner_id,
+    )
+    return JSONResponse(
+        status_code=200,
+        content={"ok": True, "status": "ok", "data": {"released": released}},
+        headers=_NO_STORE_HEADERS,
+    )
+
+
 __all__ = [
+    "LegacyDeleteLeaseRequest",
+    "LegacyDeleteReleaseRequest",
     "TrackerCalendarRequest",
     "get_router_legacy_gws_http_client",
     "get_router_tracker_google_client",
     "get_router_tracker_oauth_client",
     "router",
+    "tracker_calendar_legacy_delete_lease_endpoint",
+    "tracker_calendar_legacy_delete_release_endpoint",
     "tracker_calendar_mcp_endpoint",
     "tracker_calendar_reconcile_ack_endpoint",
     "tracker_calendar_reconcile_status_endpoint",

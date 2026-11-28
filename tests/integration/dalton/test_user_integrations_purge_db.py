@@ -240,6 +240,7 @@ async def _open_wired_live_pool(
             await conn.execute(
                 """
                 TRUNCATE TABLE
+                    dalton_tracker_calendar_delete_leases,
                     dalton_conversation_digest_versions,
                     dalton_conversation_cards,
                     dalton_integration_webhook_events,
@@ -542,6 +543,7 @@ def test_d064_migration_upgrade_head_and_downgrade_roundtrip(dalton_schema, test
             "dalton_integration_purge_ledger",
             "dalton_integration_webhook_events",
             "dalton_conversation_digest_versions",
+            "dalton_tracker_calendar_delete_leases",
         ):
             r = conn.execute("SELECT to_regclass(%s)", (f"public.{tbl}",)).fetchone()
             assert r is not None and r[0] is not None
@@ -2640,3 +2642,149 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
         ).fetchone()
         assert wf_after is not None
         assert "SECRET_CAL_A" not in str(wf_after[0])
+
+
+# ---------------------------------------------------------------------------
+# 17. Real PostgreSQL verification of gws_migration_probe drill seed & verify
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r4_h2_drill_seed_and_post_purge_verify_real_pg_migrations(
+    gws_live_pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real PostgreSQL test covering migrations 001/017/018/115/d020/d064/d065:
+    runs gws_migration_probe._seed_and_verify_drill_fixtures -> disconnect & purge ->
+    _verify_drill_post_purge against actual uq_responses_in_progress_slot and
+    trg_responses_lifecycle_guard.
+    """
+    from scripts.dalton.ops import gws_migration_probe as probe
+    from src.dalton.integrations import tracker_calendar as tc
+    from src.dalton.integrations.google_calendar import GoogleCalendarMCPClient
+    from ptc_agent.agent.backends.sandbox import SandboxBackend
+
+    uid, wid, _ = await _seed_user_ws_thread(gws_live_pool)
+    auto_id = str(uuid.uuid4())
+    test_cal = "drill-real-pg-test@group.calendar.google.com"
+    prod_cal = "drill-real-pg-prod@group.calendar.google.com"
+    monkeypatch.setenv("DALTON_TRACKER_CALENDAR_OWNER_ID", uid)
+    monkeypatch.setenv("DALTON_TRACKER_CALENDAR_AUTOMATION_ID", auto_id)
+    monkeypatch.setenv("DALTON_PROD_GCAL_CALENDAR_ID", prod_cal)
+    monkeypatch.setenv("DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS", test_cal)
+
+    conn_row = await ui_db.upsert_connection(
+        user_id=uid,
+        provider="google",
+        service="calendar",
+        oauth_client_id="123456-drill.apps.googleusercontent.com",
+        provider_account_id="sub-drill-pg",
+        granted_scopes="openid email https://www.googleapis.com/auth/calendar.events",
+        access_token="at-drill-pg",
+        refresh_token="rt-drill-pg",
+        preferences={"tracker_calendar_id": test_cal},
+    )
+
+    ws_files: dict[str, str] = {}
+    ws_backend = create_autospec(SandboxBackend, instance=True)
+
+    async def _aread(rel: str) -> str | None:
+        return ws_files.get(rel)
+
+    async def _awrite(rel: str, txt: str) -> bool:
+        ws_files[rel] = txt
+        return True
+
+    ws_backend.aread_text.side_effect = _aread
+    ws_backend.awrite_text.side_effect = _awrite
+
+    remote_events: dict[str, dict[str, str]] = {}
+    ev_seq = 0
+
+    async def _fake_gcal_mcp(
+        *, access_token: str, tool_name: str, arguments: dict[str, object]
+    ) -> dict[str, object]:
+        nonlocal ev_seq
+        if tool_name == "create_event":
+            ev_seq += 1
+            eid = f"ev-pg-{ev_seq}"
+            ev_obj = {
+                "id": eid,
+                "summary": str(arguments["summary"]),
+                "description": str(arguments["description"]),
+            }
+            remote_events[eid] = ev_obj
+            return {"event": ev_obj}
+        if tool_name == "list_events":
+            return {"events": list(remote_events.values())}
+        if tool_name == "delete_event":
+            remote_events.pop(str(arguments["eventId"]), None)
+            return {"deleted": True}
+        raise AssertionError(tool_name)
+
+    g_client = create_autospec(GoogleCalendarMCPClient, instance=True)
+    g_client.call_mcp_tool.side_effect = _fake_gcal_mcp
+
+    async def _resolve_ws(_ws_id: str) -> object:
+        return ws_backend
+
+    with patch.object(tc, "_resolve_tracker_workspace_id", autospec=True, return_value=wid):
+        ok_seed, fixtures = await probe._seed_and_verify_drill_fixtures(
+            owner_id=uid,
+            conn_row=conn_row,
+            effective_calendar_id=test_cal,
+            allowed_test_calendar_ids=[test_cal],
+            google_client=g_client,
+            workspace_backend_resolver=_resolve_ws,
+        )
+    assert ok_seed is True, fixtures
+
+    # Verify both response rows landed completed in real PostgreSQL
+    async with gws_live_pool.connection() as conn:
+        rows = await (
+            await conn.execute(
+                """
+                SELECT turn_index, status
+                FROM conversation_responses
+                WHERE conversation_thread_id = %s::uuid
+                ORDER BY turn_index ASC
+                """,
+                (fixtures["thread_id"],),
+            )
+        ).fetchall()
+    assert [(int(r[0]), str(r[1])) for r in rows] == [(0, "completed"), (1, "completed")]
+
+    # Disconnect & purge, then run _verify_drill_post_purge against real PostgreSQL
+    purge_id = await begin_disconnect(
+        uid,
+        "google",
+        "calendar",
+        expected_calendar_id=test_cal,
+    )
+    with (
+        patch.object(tc, "_resolve_tracker_workspace_id", autospec=True, return_value=wid),
+        patch.object(tc, "get_google_calendar_client", autospec=True, return_value=g_client),
+        patch.object(tc, "_resolve_tracker_workspace_backend", autospec=True, return_value=ws_backend),
+    ):
+        res = await finish_disconnect_locked(purge_id)
+    assert res is not None and res.local_purge_status == LocalPurgeStatus.COMPLETED
+
+    async def _cal_check(**_kw: object) -> tuple[bool, bool]:
+        return (
+            fixtures["managed_event_id"] not in remote_events,
+            fixtures["kept_event_id"] in remote_events,
+        )
+
+    async def _followup_ok(**_kw: object) -> tuple[bool, dict[str, object]]:
+        return True, {"http_status": 200}
+
+    ok_verify, verify_detail = await probe._verify_drill_post_purge(
+        owner_id=uid,
+        purge_id=purge_id,
+        fixtures=fixtures,
+        effective_calendar_id=test_cal,
+        workspace_backend_resolver=_resolve_ws,
+        calendar_check_fn=_cal_check,
+        followup_fn=_followup_ok,
+    )
+    assert ok_verify is True, verify_detail

@@ -1178,6 +1178,8 @@ def test_batch2_registers_tracker_purge_handler_and_reconcile_routes() -> None:
         "/api/v1/dalton/mcp/tracker-calendar",
         "/api/v1/dalton/mcp/tracker-calendar/reconcile-status",
         "/api/v1/dalton/mcp/tracker-calendar/reconcile-ack",
+        "/api/v1/dalton/mcp/tracker-calendar/legacy-delete-lease",
+        "/api/v1/dalton/mcp/tracker-calendar/legacy-delete-release",
     }
 
 

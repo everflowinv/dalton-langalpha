@@ -379,6 +379,23 @@ def _allow_legacy_delete(bridge: rb.ResearchDataBridge, monkeypatch: pytest.Monk
             },
         },
     )
+
+    async def _post_handler(url: str, **_kwargs: Any) -> httpx.Response:
+        if url.endswith("/legacy-delete-lease"):
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "status": "ok",
+                    "data": {"allowed": True, "lease_id": "11111111-1111-1111-1111-111111111111"},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"ok": True, "status": "ok", "data": {"released": True}},
+        )
+
+    http_client.post.side_effect = _post_handler
     bridge._gcal_http = http_client
     return "signed-caller-token-test"
 
