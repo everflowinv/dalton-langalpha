@@ -1516,6 +1516,11 @@ async def test_r4_earnings_deep_update_terminated_run_manual_continuation_end_to
         }),
         encoding="utf-8",
     )
+    now = int(time.time())
+    workflow_start = now - 3600
+    prior_turn_push_mtime = now - 1800
+    closing_turn_start = now - 60
+
     (failed_dir / "journal" / "建模准备.json").write_text(
         json.dumps({
             "dispatches": [
@@ -1523,7 +1528,7 @@ async def test_r4_earnings_deep_update_terminated_run_manual_continuation_end_to
                     "seq": 1,
                     "label": "建模准备",
                     "status": "ok",
-                    "recorded_at": time.time() - 60,
+                    "recorded_at": workflow_start,
                     "result": {"files": [f"{r_rel}/mapping.md"]},
                 }
             ]
@@ -1566,6 +1571,7 @@ async def test_r4_earnings_deep_update_terminated_run_manual_continuation_end_to
     )
     push_p = push_dir / "2026-11-28-earnings-deep-2026Q3.md"
     push_p.write_text("## 结论\nPDD 2026Q3 earnings push summary.\n" * 5, encoding="utf-8")
+    os.utime(push_p, (prior_turn_push_mtime, prior_turn_push_mtime))
     _write_two_round_language_sidecar(push_p)
 
     model_check.write_fallback_ledger(
@@ -1585,7 +1591,8 @@ async def test_r4_earnings_deep_update_terminated_run_manual_continuation_end_to
     kv_stub = create_autospec(check_done_tools._check_knowledge_versions, side_effect=lambda _w, docs, _s: {d: True for d in docs})
     verdict_stub = create_autospec(check_done_tools._check_verdicts, return_value=[{"word": "NO_CHANGE"}])
     draft_stub = create_autospec(check_done_tools._check_draft_sidecar, return_value="")
-    push_since_stub = create_autospec(check_done_tools._push_draft_since_epoch, return_value=int(time.time()) - 120)
+    # Closing conversation turn started AFTER push_p was written in the prior turn
+    push_since_stub = create_autospec(check_done_tools._push_draft_since_epoch, return_value=closing_turn_start)
     monkeypatch.setattr(check_done_tools, "_check_knowledge_versions", kv_stub)
     monkeypatch.setattr(check_done_tools, "_check_verdicts", verdict_stub)
     monkeypatch.setattr(check_done_tools, "_check_draft_sidecar", draft_stub)

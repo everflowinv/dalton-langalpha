@@ -2270,8 +2270,7 @@ async function runModelingPipeline(ctx) {
     serverRun.runDir,
     serverRun.resumedFrom,
     transitionReceiptPath,
-    coordMapPath,
-    verifiedPair
+    coordMapPath
   )
   if (s2bProbe.verified && s2bProbe.readable && s2bProbe.model_sha256 && s2bProbe.run_matched) {
     modelSha = s2bProbe.model_sha256
@@ -2963,25 +2962,98 @@ async function reviseModelForReport(ctx) {
       }
     }
     if (currentModelSha && curProbe.model_sha256 !== currentModelSha) {
+      // 哈希已变化：先核验当前路径在本轮的新发布证据，未通过则停下，绝不直接用新实测哈希覆盖原先核验过的哈希
       _mPushUnique(failedStages, 'report_revision')
+      const freshCurProbe = await _mProbeCandidateOnDisk(
+        currentModelPath,
+        W,
+        phaseLabel,
+        '核验当前模型发布证据',
+        runId,
+        true,
+        progressPath,
+        null,
+        serverRun.runDir,
+        serverRun.resumedFrom,
+        transitionReceiptPath,
+        coordMapPath
+      )
+      if (
+        !freshCurProbe.verified ||
+        !freshCurProbe.readable ||
+        !freshCurProbe.model_sha256 ||
+        !freshCurProbe.run_matched
+      ) {
+        return {
+          ok: false,
+          changed: false,
+          modelPath: currentModelPath,
+          modelSha256: freshCurProbe.model_sha256 || curProbe.model_sha256,
+          reportSha256: null,
+          status: 'failed_unusable',
+          openIssues: [
+            !freshCurProbe.verified
+              ? `当前模型盘上哈希已变化且发布证据核验失败（${_mErrorCategoryLabel(freshCurProbe.error_category || 'other')}），停止交付`
+              : '当前模型盘上哈希与联动前核验过的哈希不一致，且缺少本轮有效发布证据，停止交付',
+          ],
+          artifacts: currentArtifacts,
+          failedStages,
+          remainingIssuesPath: null,
+          runId,
+        }
+      }
       return await fallbackOnCurrent(
         failedStages,
-        '报告联动改模声称未改，但当前模型盘上哈希与改前不一致，已对当前可读模型补写降级账本',
-        '当前模型盘上哈希与改前不一致',
-        curProbe.model_sha256
+        '报告联动改模声称未改，但当前模型盘上哈希与改前不一致且已核验本轮发布证据，已按新实测哈希补写降级账本',
+        '当前模型盘上哈希与改前不一致（已核验本轮发布证据）',
+        freshCurProbe.model_sha256
       )
     }
+    // 模型哈希与联动前一致时，仍直接读取终态账本，核对服务端 run_id、绑定路径与联动前核验过的哈希
+    const expectedReuseSha = currentModelSha || curProbe.model_sha256
+    const expectedReuseStatus =
+      currentStatus === 'pass' || currentStatus === 'delivered_with_open_issues' ? currentStatus : null
+    const reuseRemPath = currentStatus === 'delivered_with_open_issues' ? remPath : null
+    const editReportedRunId =
+      typeof editRes.run_id === 'string' && editRes.run_id.trim() ? editRes.run_id.trim() : null
+    const reuseLedgerCheck = await _mVerifyTerminalLedgerOnDisk({
+      workspaceDir: W,
+      workspaceRoot: serverRun.workspaceRoot,
+      ledgerPath,
+      candidatePath: currentModelPath,
+      expectedModelSha: expectedReuseSha,
+      expectedRunId: runId,
+      expectedStatus: expectedReuseStatus,
+      remPath: reuseRemPath,
+      reportedRunId: editReportedRunId,
+    })
+    if (!reuseLedgerCheck.ok) {
+      return {
+        ok: false,
+        changed: false,
+        modelPath: currentModelPath,
+        modelSha256: reuseLedgerCheck.model_sha256 || expectedReuseSha,
+        reportSha256: null,
+        status: 'failed_unusable',
+        openIssues: [reuseLedgerCheck.reason],
+        artifacts: currentArtifacts,
+        failedStages: [...carriedNoteFailures, 'report_revision'],
+        remainingIssuesPath: reuseRemPath,
+        runId,
+      }
+    }
+    const confirmedStatus = reuseLedgerCheck.final_status || currentStatus
     return {
       ok: true,
       changed: false,
       modelPath: currentModelPath,
-      modelSha256: curProbe.model_sha256,
+      modelSha256: reuseLedgerCheck.model_sha256 || expectedReuseSha,
       reportSha256: null,
-      status: currentStatus,
+      status: confirmedStatus,
       openIssues: [],
       artifacts: currentArtifacts,
       failedStages: carriedNoteFailures,
-      remainingIssuesPath: currentStatus === 'delivered_with_open_issues' ? remPath : null,
+      remainingIssuesPath: confirmedStatus === 'delivered_with_open_issues' ? remPath : null,
       runId,
     }
   } else if (!editRes) {
@@ -5075,8 +5147,7 @@ async function runModelingPipeline(ctx) {
     serverRun.runDir,
     serverRun.resumedFrom,
     transitionReceiptPath,
-    coordMapPath,
-    verifiedPair
+    coordMapPath
   )
   if (s2bProbe.verified && s2bProbe.readable && s2bProbe.model_sha256 && s2bProbe.run_matched) {
     modelSha = s2bProbe.model_sha256
@@ -5768,25 +5839,98 @@ async function reviseModelForReport(ctx) {
       }
     }
     if (currentModelSha && curProbe.model_sha256 !== currentModelSha) {
+      // 哈希已变化：先核验当前路径在本轮的新发布证据，未通过则停下，绝不直接用新实测哈希覆盖原先核验过的哈希
       _mPushUnique(failedStages, 'report_revision')
+      const freshCurProbe = await _mProbeCandidateOnDisk(
+        currentModelPath,
+        W,
+        phaseLabel,
+        '核验当前模型发布证据',
+        runId,
+        true,
+        progressPath,
+        null,
+        serverRun.runDir,
+        serverRun.resumedFrom,
+        transitionReceiptPath,
+        coordMapPath
+      )
+      if (
+        !freshCurProbe.verified ||
+        !freshCurProbe.readable ||
+        !freshCurProbe.model_sha256 ||
+        !freshCurProbe.run_matched
+      ) {
+        return {
+          ok: false,
+          changed: false,
+          modelPath: currentModelPath,
+          modelSha256: freshCurProbe.model_sha256 || curProbe.model_sha256,
+          reportSha256: null,
+          status: 'failed_unusable',
+          openIssues: [
+            !freshCurProbe.verified
+              ? `当前模型盘上哈希已变化且发布证据核验失败（${_mErrorCategoryLabel(freshCurProbe.error_category || 'other')}），停止交付`
+              : '当前模型盘上哈希与联动前核验过的哈希不一致，且缺少本轮有效发布证据，停止交付',
+          ],
+          artifacts: currentArtifacts,
+          failedStages,
+          remainingIssuesPath: null,
+          runId,
+        }
+      }
       return await fallbackOnCurrent(
         failedStages,
-        '报告联动改模声称未改，但当前模型盘上哈希与改前不一致，已对当前可读模型补写降级账本',
-        '当前模型盘上哈希与改前不一致',
-        curProbe.model_sha256
+        '报告联动改模声称未改，但当前模型盘上哈希与改前不一致且已核验本轮发布证据，已按新实测哈希补写降级账本',
+        '当前模型盘上哈希与改前不一致（已核验本轮发布证据）',
+        freshCurProbe.model_sha256
       )
     }
+    // 模型哈希与联动前一致时，仍直接读取终态账本，核对服务端 run_id、绑定路径与联动前核验过的哈希
+    const expectedReuseSha = currentModelSha || curProbe.model_sha256
+    const expectedReuseStatus =
+      currentStatus === 'pass' || currentStatus === 'delivered_with_open_issues' ? currentStatus : null
+    const reuseRemPath = currentStatus === 'delivered_with_open_issues' ? remPath : null
+    const editReportedRunId =
+      typeof editRes.run_id === 'string' && editRes.run_id.trim() ? editRes.run_id.trim() : null
+    const reuseLedgerCheck = await _mVerifyTerminalLedgerOnDisk({
+      workspaceDir: W,
+      workspaceRoot: serverRun.workspaceRoot,
+      ledgerPath,
+      candidatePath: currentModelPath,
+      expectedModelSha: expectedReuseSha,
+      expectedRunId: runId,
+      expectedStatus: expectedReuseStatus,
+      remPath: reuseRemPath,
+      reportedRunId: editReportedRunId,
+    })
+    if (!reuseLedgerCheck.ok) {
+      return {
+        ok: false,
+        changed: false,
+        modelPath: currentModelPath,
+        modelSha256: reuseLedgerCheck.model_sha256 || expectedReuseSha,
+        reportSha256: null,
+        status: 'failed_unusable',
+        openIssues: [reuseLedgerCheck.reason],
+        artifacts: currentArtifacts,
+        failedStages: [...carriedNoteFailures, 'report_revision'],
+        remainingIssuesPath: reuseRemPath,
+        runId,
+      }
+    }
+    const confirmedStatus = reuseLedgerCheck.final_status || currentStatus
     return {
       ok: true,
       changed: false,
       modelPath: currentModelPath,
-      modelSha256: curProbe.model_sha256,
+      modelSha256: reuseLedgerCheck.model_sha256 || expectedReuseSha,
       reportSha256: null,
-      status: currentStatus,
+      status: confirmedStatus,
       openIssues: [],
       artifacts: currentArtifacts,
       failedStages: carriedNoteFailures,
-      remainingIssuesPath: currentStatus === 'delivered_with_open_issues' ? remPath : null,
+      remainingIssuesPath: confirmedStatus === 'delivered_with_open_issues' ? remPath : null,
       runId,
     }
   } else if (!editRes) {
@@ -8313,8 +8457,7 @@ async function runModelingPipeline(ctx) {
     serverRun.runDir,
     serverRun.resumedFrom,
     transitionReceiptPath,
-    coordMapPath,
-    verifiedPair
+    coordMapPath
   )
   if (s2bProbe.verified && s2bProbe.readable && s2bProbe.model_sha256 && s2bProbe.run_matched) {
     modelSha = s2bProbe.model_sha256
@@ -9006,25 +9149,98 @@ async function reviseModelForReport(ctx) {
       }
     }
     if (currentModelSha && curProbe.model_sha256 !== currentModelSha) {
+      // 哈希已变化：先核验当前路径在本轮的新发布证据，未通过则停下，绝不直接用新实测哈希覆盖原先核验过的哈希
       _mPushUnique(failedStages, 'report_revision')
+      const freshCurProbe = await _mProbeCandidateOnDisk(
+        currentModelPath,
+        W,
+        phaseLabel,
+        '核验当前模型发布证据',
+        runId,
+        true,
+        progressPath,
+        null,
+        serverRun.runDir,
+        serverRun.resumedFrom,
+        transitionReceiptPath,
+        coordMapPath
+      )
+      if (
+        !freshCurProbe.verified ||
+        !freshCurProbe.readable ||
+        !freshCurProbe.model_sha256 ||
+        !freshCurProbe.run_matched
+      ) {
+        return {
+          ok: false,
+          changed: false,
+          modelPath: currentModelPath,
+          modelSha256: freshCurProbe.model_sha256 || curProbe.model_sha256,
+          reportSha256: null,
+          status: 'failed_unusable',
+          openIssues: [
+            !freshCurProbe.verified
+              ? `当前模型盘上哈希已变化且发布证据核验失败（${_mErrorCategoryLabel(freshCurProbe.error_category || 'other')}），停止交付`
+              : '当前模型盘上哈希与联动前核验过的哈希不一致，且缺少本轮有效发布证据，停止交付',
+          ],
+          artifacts: currentArtifacts,
+          failedStages,
+          remainingIssuesPath: null,
+          runId,
+        }
+      }
       return await fallbackOnCurrent(
         failedStages,
-        '报告联动改模声称未改，但当前模型盘上哈希与改前不一致，已对当前可读模型补写降级账本',
-        '当前模型盘上哈希与改前不一致',
-        curProbe.model_sha256
+        '报告联动改模声称未改，但当前模型盘上哈希与改前不一致且已核验本轮发布证据，已按新实测哈希补写降级账本',
+        '当前模型盘上哈希与改前不一致（已核验本轮发布证据）',
+        freshCurProbe.model_sha256
       )
     }
+    // 模型哈希与联动前一致时，仍直接读取终态账本，核对服务端 run_id、绑定路径与联动前核验过的哈希
+    const expectedReuseSha = currentModelSha || curProbe.model_sha256
+    const expectedReuseStatus =
+      currentStatus === 'pass' || currentStatus === 'delivered_with_open_issues' ? currentStatus : null
+    const reuseRemPath = currentStatus === 'delivered_with_open_issues' ? remPath : null
+    const editReportedRunId =
+      typeof editRes.run_id === 'string' && editRes.run_id.trim() ? editRes.run_id.trim() : null
+    const reuseLedgerCheck = await _mVerifyTerminalLedgerOnDisk({
+      workspaceDir: W,
+      workspaceRoot: serverRun.workspaceRoot,
+      ledgerPath,
+      candidatePath: currentModelPath,
+      expectedModelSha: expectedReuseSha,
+      expectedRunId: runId,
+      expectedStatus: expectedReuseStatus,
+      remPath: reuseRemPath,
+      reportedRunId: editReportedRunId,
+    })
+    if (!reuseLedgerCheck.ok) {
+      return {
+        ok: false,
+        changed: false,
+        modelPath: currentModelPath,
+        modelSha256: reuseLedgerCheck.model_sha256 || expectedReuseSha,
+        reportSha256: null,
+        status: 'failed_unusable',
+        openIssues: [reuseLedgerCheck.reason],
+        artifacts: currentArtifacts,
+        failedStages: [...carriedNoteFailures, 'report_revision'],
+        remainingIssuesPath: reuseRemPath,
+        runId,
+      }
+    }
+    const confirmedStatus = reuseLedgerCheck.final_status || currentStatus
     return {
       ok: true,
       changed: false,
       modelPath: currentModelPath,
-      modelSha256: curProbe.model_sha256,
+      modelSha256: reuseLedgerCheck.model_sha256 || expectedReuseSha,
       reportSha256: null,
-      status: currentStatus,
+      status: confirmedStatus,
       openIssues: [],
       artifacts: currentArtifacts,
       failedStages: carriedNoteFailures,
-      remainingIssuesPath: currentStatus === 'delivered_with_open_issues' ? remPath : null,
+      remainingIssuesPath: confirmedStatus === 'delivered_with_open_issues' ? remPath : null,
       runId,
     }
   } else if (!editRes) {

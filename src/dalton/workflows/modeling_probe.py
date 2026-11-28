@@ -271,11 +271,11 @@ if want_rid:
             rfrom = ''
             this_dir = None
     resume_ancestors = _collect_resume_ancestors(rfrom) if rfrom else set()
+    was_replayed = False
     if disp_lbl and rfrom and this_dir is not None:
         try:
             safe_lbl = re.sub(r'[^0-9A-Za-z_\u4e00-\u9fff.-]+', '_', disp_lbl)[:80] or 'dispatch'
             jf = this_dir / 'journal' / f'{safe_lbl}.json'
-            was_replayed = False
             if jf.is_file() and jf.resolve().is_relative_to(ws_root):
                 jd = json.loads(jf.read_text(encoding='utf-8'))
                 ds = jd.get('dispatches') if isinstance(jd, dict) else None
@@ -286,27 +286,30 @@ if want_rid:
                         and isinstance(last.get('resumed_from'), str)
                         and last['resumed_from'].strip()
                     )
-            if was_replayed:
-                allowed_rids.update(resume_ancestors)
         except Exception:
-            pass
-    if (
-        ok
-        and sha
-        and prior_rid
-        and prior_rid in ({want_rid} | resume_ancestors)
-        and bool(re.fullmatch(r'[0-9a-f]{64}', prior_m_sha))
-        and sha.lower() == prior_m_sha
-        and (
-            not cm_arg
-            or (
-                bool(re.fullmatch(r'[0-9a-f]{64}', prior_cm_sha))
-                and live_cm_sha == prior_cm_sha
-            )
+            was_replayed = False
+    has_prior_pair = bool(prior_m_sha or prior_cm_sha or prior_rid)
+    if has_prior_pair:
+        # Post-edit probe: only allow ancestor receipts when BOTH workbook and coord_map
+        # hashes match the pre-edit recorded pair; any change requires current-run evidence.
+        pair_matches = bool(
+            ok
+            and sha
+            and bool(re.fullmatch(r'[0-9a-f]{64}', prior_m_sha))
+            and sha.lower() == prior_m_sha
+            and bool(cm_arg)
+            and bool(re.fullmatch(r'[0-9a-f]{64}', prior_cm_sha))
+            and live_cm_sha == prior_cm_sha
         )
-    ):
-        unchanged_prior_pair = True
-        allowed_rids.add(prior_rid)
+        if pair_matches:
+            if prior_rid and prior_rid in ({want_rid} | resume_ancestors):
+                unchanged_prior_pair = True
+                allowed_rids.add(prior_rid)
+            elif not prior_rid and was_replayed and resume_ancestors:
+                unchanged_prior_pair = True
+                allowed_rids.update(resume_ancestors)
+    elif was_replayed:
+        allowed_rids.update(resume_ancestors)
 
     run_matched = False
     coord_map_matched = None if not cm_arg else False
@@ -684,6 +687,7 @@ async def _probe_via_local_fs(
             except Exception:
                 pass
         resume_ancestors = _collect_ancestors(rfrom) if rfrom else set()
+        was_replayed = False
         if disp_lbl and rfrom and this_dir is not None:
             try:
                 safe_lbl = re.sub(r"[^0-9A-Za-z_\u4e00-\u9fff.-]+", "_", disp_lbl)[:80] or "dispatch"
@@ -699,24 +703,32 @@ async def _probe_via_local_fs(
                         and isinstance(ds[-1].get("resumed_from"), str)
                         and ds[-1]["resumed_from"].strip()
                     ):
-                        allowed_rids.update(resume_ancestors)
+                        was_replayed = True
             except Exception:
-                pass
+                was_replayed = False
         p_m = prior_model_sha256.strip().lower()
         p_cm = prior_coord_map_sha256.strip().lower()
         p_rid = prior_receipt_run_id.strip()
-        if (
-            p_rid
-            and p_rid in ({want_rid} | resume_ancestors)
-            and _valid_sha(p_m) is not None
-            and sha.lower() == p_m
-            and (
-                not coord_map_norm
-                or (_valid_sha(p_cm) is not None and live_cm_sha == p_cm)
+        has_prior_pair = bool(p_m or p_cm or p_rid)
+        if has_prior_pair:
+            # Post-edit probe: only allow ancestor receipts when BOTH workbook and coord_map
+            # hashes match the pre-edit recorded pair; any change requires current-run evidence.
+            pair_matches = bool(
+                _valid_sha(p_m) is not None
+                and sha.lower() == p_m
+                and bool(coord_map_norm)
+                and _valid_sha(p_cm) is not None
+                and live_cm_sha == p_cm
             )
-        ):
-            unchanged_prior_pair = True
-            allowed_rids.add(p_rid)
+            if pair_matches:
+                if p_rid and p_rid in ({want_rid} | resume_ancestors):
+                    unchanged_prior_pair = True
+                    allowed_rids.add(p_rid)
+                elif not p_rid and was_replayed and resume_ancestors:
+                    unchanged_prior_pair = True
+                    allowed_rids.update(resume_ancestors)
+        elif was_replayed:
+            allowed_rids.update(resume_ancestors)
 
         rp = workspace_root / _publish_receipt_rel_path(norm)
         coord_map_matched: bool | None = False if coord_map_norm else None

@@ -3912,7 +3912,32 @@ async def _check_push_draft(
             "内容定稿后再调用 `check_language(round=2)`。"
         ]
 
-    since_epoch = await _push_draft_since_epoch(conversation_run_id, thread_id)
+    allow_term = (
+        run_ctx.allow_terminated_manual
+        if run_ctx is not None
+        else _allow_terminated_manual(contract["name"], params, run_id)
+    )
+    if contract["name"] == "earnings-deep-update" and allow_term:
+        try:
+            _run_files, run_start = await _collect_run_dispatch_files(
+                backend,
+                contract["name"],
+                run_id,
+                thread_id,
+                allow_terminated_manual=True,
+                run_ctx=run_ctx,
+            )
+        except _CannotVerify as error:
+            return [
+                f"无法读取已核实运行（{run_id}）的时间窗口（{error}），"
+                f"无法核对推送稿 {path} 是否为本次运行写入，请重试。"
+            ]
+        if run_start is not None:
+            since_epoch: int | None = int(run_start)
+        else:
+            since_epoch = await _push_draft_since_epoch(conversation_run_id, thread_id)
+    else:
+        since_epoch = await _push_draft_since_epoch(conversation_run_id, thread_id)
     if since_epoch is None:
         return [
             f"无法读取本轮运行开始时间（run_id 与 thread_id 均未读到开始时间），"
@@ -3930,11 +3955,6 @@ async def _check_push_draft(
             f"非本轮新写{payoff_note}；下一步：用本轮内容重写 {path}，并重新完成 `check_language(round=1)` 与 `check_language(round=2)`。"
         ]
 
-    allow_term = (
-        run_ctx.allow_terminated_manual
-        if run_ctx is not None
-        else _allow_terminated_manual(contract["name"], params, run_id)
-    )
     gap = await _check_language_record(
         backend,
         path,
