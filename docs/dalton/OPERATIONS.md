@@ -56,7 +56,7 @@ DALTON_DEPLOY_LIB_ONLY=1 bash -c 'source scripts/dalton/ops/prod/deploy_main.sh 
 bash scripts/dalton/ops/prod/deploy_main.sh
 # 变更了 docker-compose*.yml 容器配置（如 mem_limit、环境变量注入或挂载）时：
 bash scripts/dalton/ops/prod/deploy_main.sh --recreate
-# 同步改动了 researchdata_bridge.py 或其依赖时：
+# 同步更新研究宿主（com.dalton.research-host）与研究数据桥（com.dalton.researchdata-bridge）时：
 bash scripts/dalton/ops/prod/deploy_main.sh --bridge
 # 包含 Dalton Alembic 迁移时校对目标版本号（自动先做新备份）：
 bash scripts/dalton/ops/prod/deploy_main.sh --expect-migration d044
@@ -71,7 +71,7 @@ bash scripts/dalton/ops/prod/deploy_main.sh --reuse-backup-minutes 60
 - **常用参数**：
   - `--recreate`：在 `docker-compose.yml` 或 `docker-compose.dalton.yml` 中调整了容器编排字段（如资源上限、环境变量、挂载路径）时传入，使用 `docker compose up -d --no-deps` 重建 `backend` 与 `crawler` 使配置生效；日常纯代码发布保持默认 `docker restart` 即可。每次部署开始时都会按文件名模式清理 `~/Library/Logs/Dalton/containers/<service>-<UTC时间戳>.log.gz` 中超过 14 天的旧归档；重建 `backend`、`crawler` 或 `edge` 容器前，脚本会自动将旧容器的 `docker logs --timestamps` 压缩保存至该目录（保存失败仅告警继续部署）。
   - **数据任务运行副本同步（ETF 月度资金流 / Token 用量周报 / Antigravity 系列快照）**：`scripts/dalton/data_assets/` 中的脚本与技能（含 `token_weekly_usage_tracker.py`、`cron_command_tasks.py`、`feishu_send_card.py` 等），以及 `src/dalton/llm/antigravity_series.py` 和导出的 `references/antigravity_series.json`，均由 `scripts/dalton/seed_openclaw_data.sh` 同步到运行目录（默认 `var/dalton/openclaw-data/`）。改过 `data_assets/` 或 Antigravity 模型系列配置后，需在常规 `deploy_main.sh` 之外单独执行：`bash scripts/dalton/seed_openclaw_data.sh --apply`（先可用 `--dry-run` 预览）。
-  - `--bridge`：本次发布包含 `scripts/dalton/researchdata_bridge.py` 或宿主机桥接逻辑改动时传入，在后端就绪后执行 `launchctl kickstart -k` 重启 `com.dalton.researchdata-bridge` 并查看服务列表状态。
+  - `--bridge`：同步更新宿主机研究宿主（`com.dalton.research-host`，`:8951`）与研究数据桥（`com.dalton.researchdata-bridge`，`:8960`）。快进代码并完成宿主机 `.venv` 同步（`uv sync --frozen`）后，脚本按两个服务各自 LaunchAgent plist 中的解释器、`PYTHONPATH` 与工作目录先执行离线导入与配置自检（`--self-test`；常规发布也会执行研究数据桥自检以保障后端 `/health` 依赖就绪）。重启阶段严格按「研究宿主 → 研究数据桥 → 后端健康检查」顺序执行：当 `com.dalton.research-host` 已加载到 `launchd` 时，先携带 `~/.config/dalton/research-host.env` 中的管理令牌向 `:8951/admin/drain` 发起排空并等待 `in_flight == 0`，再执行 `launchctl kickstart -k` 并等待 `:8951/healthz` 返回健康；如 `com.dalton.research-host` 处于未加载状态则打印说明并继续更新研究数据桥；随后重启 `com.dalton.researchdata-bridge` 并等待 `:8960/healthz` 返回健康，全部就绪后再完成后端重启与 `:8000/health` 校验。任一步（`.venv` 同步、自检、排空、重启或健康检查）异常时立即停止并触发自动回退，在恢复旧代码与 `.venv` 后按同样顺序重启已触动的宿主机研究服务并复核健康状态。
   - `--expect-migration dNNN`：本次发布附带 Dalton 数据库迁移时传入，解析参数时即校验 `dNNN` 格式（无效值以状态码 `2` 退出），并在后端就绪后核对 `alembic -c src/dalton/alembic.ini current` 输出的迁移版本前缀。
   - `--reuse-backup-minutes N`（正整数分钟）：脚本锁定本次 `TARGET` 后，核对部署前读取的数据库双链版本与 `TARGET` 的双链 head 完全一致、且 `dalton-pg-backup.log` 末行是 N 分钟内带 ` ok ` 的成功备份时，直接复用该备份跳过重新 dump；存在待执行迁移、数据库版本未能读取或缺少近期成功备份时，自动执行新备份。
 - **失败回滚与迁移保护**：脚本在快进前记录 `PRE_FF`。若快进后的 `HEAD` 校验或迁移判定、`pnpm install`、前端版本目录构建、重启前二次空闲等待、容器重启/重建（`backend`、`crawler`、`edge`）、后端 `/health`、Dalton `crawler:8100/health`、`edge` 就绪探测、前端符号链接切换或 `check_public_edge.sh` 任一步失败，会调用 `revert_deploy`：

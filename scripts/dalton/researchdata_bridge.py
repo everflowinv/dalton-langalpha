@@ -29469,9 +29469,18 @@ def _run_check_runtime_cli() -> int:
     return 0 if report.get("ok") else 1
 
 
+def _run_self_test_cli() -> int:
+    """Offline import and configuration self-test (no network calls, no data writes)."""
+    cfg = BridgeConfig()
+    print(f"researchdata-bridge self-test ok (host={cfg.host}, port={cfg.port})")
+    return 0
+
+
 if __name__ == "__main__":
     if HOST_TASK_GATE_FLAG in sys.argv:
         sys.exit(_run_host_task_gate_cli(sys.argv))
+    if "--self-test" in sys.argv:
+        sys.exit(_run_self_test_cli())
     if "--check-runtime" in sys.argv:
         sys.exit(_run_check_runtime_cli())
     try:
