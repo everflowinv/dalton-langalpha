@@ -1019,4 +1019,122 @@ describe('PersonalIntegrationsCard', () => {
       ),
     );
   });
+
+  it('renders Feishu Mail card with connect/disconnect/status parity and stays available when LangSmith tracing is active', async () => {
+    h.capabilities = new Set<CapabilityId>(['google_calendar', 'feishu_calendar', 'feishu_mail']);
+    h.apiGet.mockResolvedValue({
+      data: {
+        connectors: [
+          makeConnector('google', 'calendar', {
+            ready: false,
+            langsmith_tracing_enabled: true,
+          }),
+          makeConnector('feishu', 'calendar', {
+            ready: false,
+            langsmith_tracing_enabled: true,
+          }),
+          makeConnector('feishu', 'mail', {
+            ready: true,
+            credentials_ready: true,
+            langsmith_tracing_enabled: false,
+          }),
+        ],
+        connections: [],
+        active_purges: [],
+        has_personal_integrations: false,
+      },
+    });
+    h.apiPost.mockResolvedValueOnce({
+      data: { authorize_url: '', provider: 'feishu', service: 'mail', intent: 'connect', expires_in: 600 },
+    });
+
+    renderCard();
+
+    const mailRow = await screen.findByTestId('personal-integration-row-feishu-mail');
+    expect(mailRow).toHaveTextContent('飞书邮箱');
+    expect(mailRow).toHaveTextContent('当前为只读授权');
+    expect(mailRow).toHaveTextContent('可连接');
+    expect(mailRow).not.toHaveTextContent('允许在对话中发送');
+    expect(screen.getByText('授权连接你的个人日历或飞书邮箱，管理连接与授权状态。')).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain('在私密对话中查看日程与只读邮件');
+
+    const connectBtn = mailRow.querySelector('button');
+    expect(connectBtn).not.toBeDisabled();
+    fireEvent.click(connectBtn!);
+
+    await waitFor(() =>
+      expect(h.apiPost).toHaveBeenCalledWith(
+        '/api/v1/dalton/integrations/feishu/mail/authorize',
+        expect.objectContaining({
+          switch_account: false,
+          return_to: '/settings?tab=integrations',
+        }),
+      ),
+    );
+  });
+
+  it('supports disconnecting Feishu Mail with Scheme 2A banner and handles unexpected_write_scopes callback error', async () => {
+    h.capabilities = new Set<CapabilityId>(['feishu_mail']);
+    window.history.replaceState(
+      null,
+      '',
+      '/settings?tab=integrations&integration_status=error&provider=google&service=calendar&error_code=unexpected_write_scopes',
+    );
+    h.apiGet.mockResolvedValue({
+      data: {
+        connectors: [makeConnector('feishu', 'mail')],
+        connections: [
+          makeConnection('feishu', 'mail', {
+            provider_email: 'alice@everflow.cn',
+            granted_scopes: [
+              'offline_access',
+              'mail:user_mailbox.folder:read',
+              'mail:user_mailbox.message:readonly',
+            ],
+          }),
+        ],
+        active_purges: [],
+        has_personal_integrations: true,
+      },
+    });
+    h.apiDelete.mockResolvedValueOnce({
+      data: {
+        local_disconnected: true,
+        local_tokens_destroyed: true,
+        provider: 'feishu',
+        service: 'mail',
+        purge_id: 'purge-feishu-mail-1',
+        local_purge_status: 'completed',
+        remote_revoke_status: 'not_applicable',
+        remote_revocation_mode: 'manual_or_ttl',
+        remote_access_token_max_ttl_seconds: 7200,
+      },
+    });
+
+    renderCard();
+
+    expect(await screen.findByTestId('personal-integrations-banner')).toHaveTextContent(
+      'Google 返回了未请求的写入权限，为安全起见本次连接未保存',
+    );
+    const mailRow = await screen.findByTestId('personal-integration-row-feishu-mail');
+    expect(mailRow).toHaveTextContent('已连接');
+    expect(mailRow).toHaveTextContent('alice@everflow.cn');
+
+    fireEvent.click(screen.getByRole('button', { name: '断开连接' }));
+    expect(await screen.findByTestId('disconnect-integration-dialog')).toHaveTextContent(
+      '断开 飞书邮箱',
+    );
+    fireEvent.click(screen.getByRole('button', { name: '确认断开' }));
+
+    await waitFor(() =>
+      expect(h.apiDelete).toHaveBeenCalledWith(
+        '/api/v1/dalton/integrations/feishu/mail?mode=local_only',
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId('personal-integrations-banner')).toHaveTextContent(
+        '已在本地断开飞书连接，相关对话个人数据已清理完成。',
+      ),
+    );
+  });
 });
