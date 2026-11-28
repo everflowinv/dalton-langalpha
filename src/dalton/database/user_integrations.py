@@ -11,6 +11,7 @@ and ``repr()`` never print plaintext or raw ciphertext tokens.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -230,6 +231,7 @@ class PurgeLedgerRow:
     revoke_inflight_until: datetime | None = None
     local_purge_attempt_gen: int = 0
     local_purge_inflight_until: datetime | None = None
+    tracker_calendar_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -352,6 +354,11 @@ def _row_to_purge_ledger(r: dict[str, Any]) -> PurgeLedgerRow:
         revoke_inflight_until=r.get("revoke_inflight_until"),
         local_purge_attempt_gen=int(r.get("local_purge_attempt_gen") or 0),
         local_purge_inflight_until=r.get("local_purge_inflight_until"),
+        tracker_calendar_id=(
+            str(r["tracker_calendar_id"]).strip() or None
+            if r.get("tracker_calendar_id") is not None
+            else None
+        ),
     )
 
 
@@ -372,7 +379,7 @@ _PURGE_LEDGER_META_COLS = """
     purge_id, user_id, provider, service, oauth_client_id, provider_account_id,
     auth_epoch_upto, trigger_reason, local_purge_status,
     local_purge_attempt_gen, local_purge_inflight_until,
-    purged_max_turn_by_thread, tracker_reconcile_needed, local_completed_at,
+    purged_max_turn_by_thread, tracker_reconcile_needed, tracker_calendar_id, local_completed_at,
     remote_revoke_status,
     (encrypted_revoke_token IS NOT NULL) AS has_revoke_token,
     revoke_attempt_gen, revoke_inflight_until,
@@ -873,12 +880,18 @@ async def insert_purge_ledger(
     encrypted_revoke_token: bytes | None = None,
     revoke_token_plaintext: str | None = None,
     tracker_reconcile_needed: bool = False,
+    tracker_calendar_id: str | None = None,
     conn: Any = None,
 ) -> PurgeLedgerRow:
     """Insert a purge ledger row (optionally encrypting plaintext revoke token or copying ciphertext)."""
     pid = str(purge_id or uuid4())
     local_val = str(LocalPurgeStatus(local_purge_status))
     remote_val = str(RemoteRevokeStatus(remote_revoke_status))
+    cleaned_cal_id = (
+        str(tracker_calendar_id).strip() or None
+        if tracker_calendar_id is not None
+        else None
+    )
 
     token_sql = "%(encrypted_revoke_token)s"
     params: dict[str, Any] = {
@@ -893,6 +906,7 @@ async def insert_purge_ledger(
         "local_purge_status": local_val,
         "purged_max_turn_by_thread": Jsonb(purged_max_turn_by_thread),
         "tracker_reconcile_needed": bool(tracker_reconcile_needed),
+        "tracker_calendar_id": cleaned_cal_id,
         "remote_revoke_status": remote_val,
         "encrypted_revoke_token": encrypted_revoke_token,
     }
@@ -928,7 +942,7 @@ async def insert_purge_ledger(
                     purge_id, user_id, provider, service,
                     oauth_client_id, provider_account_id, auth_epoch_upto,
                     trigger_reason, local_purge_status, purged_max_turn_by_thread,
-                    tracker_reconcile_needed, local_completed_at,
+                    tracker_reconcile_needed, tracker_calendar_id, local_completed_at,
                     remote_revoke_status, encrypted_revoke_token,
                     retry_count, next_retry_at, last_remote_error,
                     remote_completed_at, disconnected_at, completed_at
@@ -937,7 +951,7 @@ async def insert_purge_ledger(
                     %(purge_id)s::uuid, %(user_id)s, %(provider)s, %(service)s,
                     %(oauth_client_id)s, %(provider_account_id)s, %(auth_epoch_upto)s,
                     %(trigger_reason)s, %(local_purge_status)s, %(purged_max_turn_by_thread)s,
-                    %(tracker_reconcile_needed)s, {local_completed_sql},
+                    %(tracker_reconcile_needed)s, %(tracker_calendar_id)s, {local_completed_sql},
                     %(remote_revoke_status)s, {token_sql},
                     0, {next_retry_sql}, NULL,
                     {remote_completed_sql}, NOW(), {completed_sql}
@@ -1385,6 +1399,41 @@ async def mark_tracker_reconcile_needed(
             )
 
 
+async def list_pending_tracker_reconcile_ledgers(
+    user_id: str,
+    *,
+    conn: Any = None,
+) -> list[dict[str, Any]]:
+    """Return pending Google Calendar purge ledger IDs & bound calendar IDs awaiting reconcile."""
+    async with get_db_connection(conn) as db_conn:
+        async with db_conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT purge_id::text AS purge_id,
+                       tracker_calendar_id
+                FROM dalton_integration_purge_ledger
+                WHERE user_id = %s
+                  AND provider = 'google'
+                  AND (service = 'calendar' OR service IS NULL)
+                  AND tracker_reconcile_needed IS TRUE
+                ORDER BY disconnected_at ASC
+                """,
+                (str(user_id),),
+            )
+            rows = await cur.fetchall()
+            return [
+                {
+                    "purge_id": str(r["purge_id"]),
+                    "tracker_calendar_id": (
+                        str(r["tracker_calendar_id"]).strip() or None
+                        if r.get("tracker_calendar_id") is not None
+                        else None
+                    ),
+                }
+                for r in rows
+            ]
+
+
 async def has_pending_tracker_reconcile(
     user_id: str,
     *,
@@ -1413,12 +1462,34 @@ async def has_pending_tracker_reconcile(
 async def clear_pending_tracker_reconcile(
     user_id: str,
     *,
+    purge_ids: Sequence[str] | None = None,
     conn: Any = None,
 ) -> int:
-    """Clear ``tracker_reconcile_needed`` on all matching Google Calendar purge ledgers for ``user_id``.
+    """Clear ``tracker_reconcile_needed`` on matching Google Calendar purge ledgers for ``user_id``.
 
-    Uses the exact same WHERE clause as ``has_pending_tracker_reconcile``.
+    When ``purge_ids`` is supplied, ONLY those specific ``purge_id`` rows are cleared so a new
+    disconnect registered after ``reconcile-status`` was queried is never silently cleared.
     """
+    if purge_ids is not None:
+        cleaned_ids = [str(pid).strip() for pid in purge_ids if str(pid).strip()]
+        if not cleaned_ids:
+            return 0
+        async with get_db_connection(conn) as db_conn:
+            async with db_conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE dalton_integration_purge_ledger
+                    SET tracker_reconcile_needed = FALSE
+                    WHERE user_id = %s
+                      AND provider = 'google'
+                      AND (service = 'calendar' OR service IS NULL)
+                      AND tracker_reconcile_needed IS TRUE
+                      AND purge_id = ANY(%s::uuid[])
+                    """,
+                    (str(user_id), cleaned_ids),
+                )
+                return int(cur.rowcount or 0)
+
     async with get_db_connection(conn) as db_conn:
         async with db_conn.cursor() as cur:
             await cur.execute(

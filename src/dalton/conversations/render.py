@@ -11,13 +11,14 @@ Rules:
 
 from __future__ import annotations
 
+from contextlib import AbstractAsyncContextManager
 import hashlib
 import logging
 import os
 import shlex
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from psycopg.rows import dict_row
 
@@ -28,6 +29,32 @@ from src.server.database.pool import get_db_connection
 from src.server.database.workspace_file import bulk_upsert_files, delete_file_rows
 
 logger = logging.getLogger(__name__)
+
+
+class StaleDigestWriteError(RuntimeError):
+    """Raised when a digest file/index publish is aborted because its version or lease is stale."""
+
+    def __init__(
+        self,
+        message: str = "Conversation digest version or writer lease is stale",
+        *,
+        file_dirty: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.file_dirty = bool(file_dirty)
+
+
+@runtime_checkable
+class DigestWriteGuard(Protocol):
+    """Conditional publish fence checked before sandbox file writes and around DB index updates."""
+
+    async def verify_before_file_write(self, *, date_et: str) -> None: ...
+
+    def mark_file_write_started(self, *, date_et: str) -> None: ...
+
+    def atomic_db_index_tx(
+        self, *, date_et: str
+    ) -> AbstractAsyncContextManager[Any]: ...
 
 
 def archive_owner_user_id() -> str:
@@ -222,12 +249,16 @@ async def write_conversation_file_to_backend(
     backend: Any = None,
     user_id: str | None = None,
     conn: Any = None,
+    write_guard: DigestWriteGuard | None = None,
+    date_et: str | None = None,
 ) -> str:
     """Write a rendered conversation Markdown file to `backend` and mirror to `workspace_files`,
     following `write_version_files_to_backend` in `src/dalton/knowledge/service.py`.
 
     Both the backend write and `workspace_files` upsert must succeed; failures raise so the
-    caller can retry on the next run.
+    caller can retry on the next run. When ``write_guard`` is supplied, version/lease ownership
+    is atomically verified before touching the file and atomically fenced inside the DB index
+    transaction so stale writers never overwrite a newer digest.
     """
     eff_backend = backend
     if eff_backend is None and workspace_id:
@@ -238,6 +269,11 @@ async def write_conversation_file_to_backend(
         )
 
     assert_no_advisory_lock_held("conversations.write_digest_sandbox")
+    eff_date = str(date_et or "")
+    if write_guard is not None:
+        await write_guard.verify_before_file_write(date_et=eff_date)
+        write_guard.mark_file_write_started(date_et=eff_date)
+
     if hasattr(eff_backend, "awrite_text"):
         wrote = await eff_backend.awrite_text(rel_path, md_text)
         if wrote is False:
@@ -255,22 +291,23 @@ async def write_conversation_file_to_backend(
         md_bytes = md_text.encode("utf-8")
         md_sha = hashlib.sha256(md_bytes).hexdigest()
         file_name = Path(rel_path).name
-        await bulk_upsert_files(
-            str(workspace_id),
-            [
-                {
-                    "file_path": rel_path,
-                    "file_name": file_name,
-                    "file_size": len(md_bytes),
-                    "content_hash": md_sha,
-                    "content_text": md_text,
-                    "mime_type": "text/markdown",
-                    "is_binary": False,
-                    "kind": "file",
-                }
-            ],
-            conn=conn,
-        )
+        file_rows = [
+            {
+                "file_path": rel_path,
+                "file_name": file_name,
+                "file_size": len(md_bytes),
+                "content_hash": md_sha,
+                "content_text": md_text,
+                "mime_type": "text/markdown",
+                "is_binary": False,
+                "kind": "file",
+            }
+        ]
+        if write_guard is not None:
+            async with write_guard.atomic_db_index_tx(date_et=eff_date) as tx_conn:
+                await bulk_upsert_files(str(workspace_id), file_rows, conn=tx_conn)
+        else:
+            await bulk_upsert_files(str(workspace_id), file_rows, conn=conn)
 
     return rel_path
 
@@ -282,6 +319,8 @@ async def remove_conversation_file_from_backend(
     backend: Any = None,
     user_id: str | None = None,
     conn: Any = None,
+    write_guard: DigestWriteGuard | None = None,
+    date_et: str | None = None,
 ) -> str:
     """Remove a stale conversation Markdown file from `backend` and delete its row in `workspace_files`."""
     eff_backend = backend
@@ -296,8 +335,12 @@ async def remove_conversation_file_from_backend(
     # exec surface; `rm -f` deletes the digest file. The old `awrite_text("")`
     # fallback emptied the file while its row was deleted — a stale empty file
     # is worse than a failed delete, so no backend means an error.
+    eff_date = str(date_et or "")
     if hasattr(eff_backend, "aexecute"):
         assert_no_advisory_lock_held("conversations.remove_digest_sandbox")
+        if write_guard is not None:
+            await write_guard.verify_before_file_write(date_et=eff_date)
+            write_guard.mark_file_write_started(date_et=eff_date)
         target_path = rel_path
         if hasattr(eff_backend, "normalize_path"):
             norm = eff_backend.normalize_path(rel_path)
@@ -312,7 +355,11 @@ async def remove_conversation_file_from_backend(
         )
 
     if workspace_id:
-        await delete_file_rows(str(workspace_id), [rel_path], conn=conn)
+        if write_guard is not None:
+            async with write_guard.atomic_db_index_tx(date_et=eff_date) as tx_conn:
+                await delete_file_rows(str(workspace_id), [rel_path], conn=tx_conn)
+        else:
+            await delete_file_rows(str(workspace_id), [rel_path], conn=conn)
 
     return rel_path
 
@@ -375,6 +422,7 @@ async def render_and_write_conversation_digests(
     ticker_to_workspace_id: dict[str, str] | None = None,
     home_workspace_id: str | None = None,
     conn: Any = None,
+    write_guard: DigestWriteGuard | None = None,
 ) -> dict[str, Any]:
     """Group `cards` by `(ticker, date_et)` and industry topics, render Markdown, and write to workspaces.
 
@@ -522,6 +570,8 @@ async def render_and_write_conversation_digests(
                 backend=backend,
                 user_id=eff_user_id,
                 conn=conn,
+                write_guard=write_guard,
+                date_et=date_et,
             )
             new_locations_by_key[_loc_key(ws_id, rel_path, "company", ticker)] = {
                 "target": "company",
@@ -558,6 +608,8 @@ async def render_and_write_conversation_digests(
                 backend=eff_home_backend,
                 user_id=eff_user_id,
                 conn=conn,
+                write_guard=write_guard,
+                date_et=date_et,
             )
             new_locations_by_key[_loc_key(home_workspace_id, rel_path, "home", None)] = {
                 "target": "home",
@@ -684,6 +736,8 @@ async def render_and_write_conversation_digests(
                 backend=stale_backend,
                 user_id=eff_user_id,
                 conn=conn,
+                write_guard=write_guard,
+                date_et=date_et,
             )
             rem_entry: dict[str, Any] = {
                 "workspace_id": stale_ws_id,

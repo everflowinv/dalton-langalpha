@@ -7120,7 +7120,7 @@ _GCAL_OP_KEYS = {
     "delete_event": {"event_id"},
     "health_check": set(),
     "reconcile_status": set(),
-    "reconcile_ack": set(),
+    "reconcile_ack": {"purge_ids", "calendar_id"},
 }
 
 GCAL_CATALOG_ENTRY: dict[str, Any] = {
@@ -12729,6 +12729,7 @@ class ResearchDataBridge:
         operation: str,
         eff_timeout: int,
         raw_caller_token: str,
+        arguments: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Forward ``reconcile_status`` or ``reconcile_ack`` to backend tracker-calendar endpoints."""
         total_timeout = min(max(float(eff_timeout), 1.0), 20.0)
@@ -12745,6 +12746,12 @@ class ResearchDataBridge:
             "X-Dalton-Caller-Scope": "per-request",
             "X-Dalton-Caller-Token": raw_caller_token,
         }
+        ack_body: dict[str, Any] = {}
+        if operation == "reconcile_ack" and isinstance(arguments, dict):
+            if arguments.get("purge_ids") is not None:
+                ack_body["purge_ids"] = list(arguments["purge_ids"])
+            if arguments.get("calendar_id"):
+                ack_body["calendar_id"] = str(arguments["calendar_id"]).strip()
         import httpx
 
         timeout_cfg = httpx.Timeout(
@@ -12758,13 +12765,13 @@ class ResearchDataBridge:
             if operation == "reconcile_status":
                 resp = await client.get(url, headers=headers, timeout=timeout_cfg)
             else:
-                resp = await client.post(url, json={}, headers=headers, timeout=timeout_cfg)
+                resp = await client.post(url, json=ack_body, headers=headers, timeout=timeout_cfg)
         else:
             async with httpx.AsyncClient(timeout=timeout_cfg, trust_env=False) as owned:
                 if operation == "reconcile_status":
                     resp = await owned.get(url, headers=headers)
                 else:
-                    resp = await owned.post(url, json={}, headers=headers)
+                    resp = await owned.post(url, json=ack_body, headers=headers)
         try:
             parsed = resp.json()
         except Exception:
@@ -12811,12 +12818,46 @@ class ResearchDataBridge:
                     )
                 else:
                     payload = await self._gcal_forward_reconcile(
-                        operation, eff_timeout, token
+                        operation, eff_timeout, token, arguments=arguments
                     )
             elif backend_mode == "legacy_gws":
-                # Decision #1: regular legacy_gws calls run _gcal_run directly without
-                # touching the backend tracker-calendar gate or sending any HTTP.
-                payload = await self._gcal_run(arguments, operation, float(eff_timeout))
+                # Guard: while the tracker owner is disconnected and has not yet reconnected
+                # to the original calendar, legacy_gws MUST NOT delete managed events on it.
+                blocked_payload: dict[str, Any] | None = None
+                token = (raw_caller_token or "").strip()
+                if (
+                    operation == "delete_event"
+                    and token
+                    and self.cfg.backend_internal_url
+                    and self.cfg.admin_token
+                ):
+                    rec = await self._gcal_forward_reconcile(
+                        "reconcile_status", eff_timeout, token
+                    )
+                    rec_data = rec.get("data") if isinstance(rec, dict) and rec.get("ok") is True else None
+                    if (
+                        isinstance(rec_data, dict)
+                        and rec_data.get("tracker_reconcile_needed") is True
+                        and rec_data.get("can_reconcile_and_ack") is not True
+                    ):
+                        pending_cals = [
+                            str(c).strip()
+                            for c in (rec_data.get("pending_calendar_ids") or [])
+                            if str(c).strip()
+                        ]
+                        if not pending_cals or not calendar_id or calendar_id in pending_cals:
+                            blocked_payload = _gcal_failure(
+                                "tracker_reconcile_owner_disconnected",
+                                "tracker_reconcile_owner_disconnected",
+                                "财报属主已断开且尚未重连原日历，暂不删除该日历上的受管日程。",
+                                "权限或额度",
+                            )
+                if blocked_payload is not None:
+                    payload = blocked_payload
+                else:
+                    # Decision #1: regular legacy_gws calls run _gcal_run directly without
+                    # touching the backend tracker-calendar gate or sending any HTTP.
+                    payload = await self._gcal_run(arguments, operation, float(eff_timeout))
             elif backend_mode == "official_mcp":
                 token = (raw_caller_token or "").strip()
                 if not token:

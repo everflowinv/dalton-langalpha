@@ -125,6 +125,7 @@ async def _lock_and_register_phase1_tx(
     trigger_reason: str,
     remote_revoke_status: RemoteRevokeStatus,
     encrypted_revoke_token: bytes | None,
+    tracker_calendar_id: str | None = None,
 ) -> tuple[str, dict[str, dict[str, int]]]:
     """Shared Phase 1 registration inside the caller's open transaction.
 
@@ -236,9 +237,36 @@ async def _lock_and_register_phase1_tx(
         purged_max_turn_by_thread=purged_ranges_by_thread,
         remote_revoke_status=remote_revoke_status,
         encrypted_revoke_token=encrypted_revoke_token,
+        tracker_calendar_id=tracker_calendar_id,
         conn=conn,
     )
     return purge_id, purged_ranges_by_thread
+
+
+def _resolve_bound_tracker_calendar_id(
+    *,
+    user_id: str,
+    provider: str,
+    service: str | None,
+    preferences: Any,
+    always_resolve: bool = False,
+) -> str | None:
+    """Resolve the tracker calendar ID bound to a Google Calendar connection row."""
+    if provider != "google" or service not in ("calendar", None):
+        return None
+    from types import SimpleNamespace
+
+    from src.dalton.integrations.tracker_calendar import resolve_tracker_calendar_target_id
+    from src.dalton.settings import get_tracker_calendar_owner_id
+
+    if not always_resolve:
+        configured_owner = get_tracker_calendar_owner_id()
+        if not configured_owner or user_id.strip().lower() != configured_owner.lower():
+            return None
+    cal_id = resolve_tracker_calendar_target_id(
+        SimpleNamespace(preferences=preferences if isinstance(preferences, dict) else {})
+    )
+    return cal_id or None
 
 
 def _parse_scope_tokens(scope_str: str | None) -> list[str]:
@@ -395,6 +423,7 @@ async def begin_disconnect(
     expected_provider_account_id: str | None = None,
     expected_auth_epoch: int | None = None,
     expected_token_generation: int | None = None,
+    expected_tracker_calendar_id: str | None = None,
     last_error_code: str | None = None,
     clear_tokens: bool = False,
     skip_if_running_ledger: bool = False,
@@ -476,7 +505,7 @@ async def begin_disconnect(
                     """
                     SELECT user_id, provider, service, oauth_client_id,
                            provider_account_id, auth_epoch, token_generation,
-                           access_token, refresh_token, status
+                           access_token, refresh_token, status, preferences
                     FROM dalton_user_integrations
                     WHERE user_id = %s
                       AND provider = %s
@@ -491,6 +520,24 @@ async def begin_disconnect(
                         f"No connection found for user={user_id} provider={provider} service={service}"
                     )
                 target_row = dict(target)
+
+                bound_expected_cal = (
+                    str(expected_tracker_calendar_id).strip()
+                    if expected_tracker_calendar_id is not None
+                    and str(expected_tracker_calendar_id).strip()
+                    else None
+                )
+                resolved_tracker_cal_id = _resolve_bound_tracker_calendar_id(
+                    user_id=user_id,
+                    provider=provider,
+                    service=service,
+                    preferences=target_row.get("preferences"),
+                    always_resolve=bound_expected_cal is not None,
+                )
+                if bound_expected_cal is not None and resolved_tracker_cal_id != bound_expected_cal:
+                    raise DisconnectTargetMismatchError(
+                        "Tracker calendar ID on connection does not match expected_calendar_id."
+                    )
 
                 if (
                     (
@@ -640,6 +687,7 @@ async def begin_disconnect(
                 trigger_reason=trigger_reason,
                 remote_revoke_status=remote_status,
                 encrypted_revoke_token=enc_revoke_token,
+                tracker_calendar_id=bound_expected_cal or resolved_tracker_cal_id,
             )
             for pcid, psub, ptok in extra_pending_revokes:
                 pproj = extract_google_project(pcid)
@@ -743,7 +791,7 @@ async def begin_disconnect_all_services(
                     """
                     SELECT user_id, provider, service, oauth_client_id,
                            provider_account_id, auth_epoch,
-                           access_token, refresh_token, status
+                           access_token, refresh_token, status, preferences
                     FROM dalton_user_integrations
                     WHERE user_id = %s
                       AND provider = %s
@@ -958,6 +1006,12 @@ async def begin_disconnect_all_services(
                         }
 
                 pid = str(uuid4())
+                row_tracker_cal_id = _resolve_bound_tracker_calendar_id(
+                    user_id=user_id,
+                    provider=provider,
+                    service=svc,
+                    preferences=r.get("preferences"),
+                )
                 await db.insert_purge_ledger(
                     purge_id=pid,
                     user_id=user_id,
@@ -971,6 +1025,7 @@ async def begin_disconnect_all_services(
                     purged_max_turn_by_thread=svc_ranges,
                     remote_revoke_status=row_remote_status,
                     encrypted_revoke_token=row_enc_token,
+                    tracker_calendar_id=row_tracker_cal_id,
                     conn=tx_conn,
                 )
                 purge_ids.append(pid)
@@ -1378,7 +1433,7 @@ async def replace_connection_for_account_switch(
                     """
                     SELECT user_id, provider, service, oauth_client_id,
                            provider_account_id, auth_epoch,
-                           access_token, refresh_token, status
+                           access_token, refresh_token, status, preferences
                     FROM dalton_user_integrations
                     WHERE user_id = %s
                       AND provider = %s
@@ -1396,6 +1451,12 @@ async def replace_connection_for_account_switch(
                 old_sub = str(existing["provider_account_id"])
                 old_auth_epoch = int(existing["auth_epoch"])
                 old_status = str(existing["status"])
+                old_tracker_cal_id = _resolve_bound_tracker_calendar_id(
+                    user_id=user_id,
+                    provider=provider,
+                    service=service,
+                    preferences=existing.get("preferences"),
+                )
                 if (
                     old_status in (
                         IntegrationStatus.DISCONNECT_PENDING.value,
@@ -1464,6 +1525,7 @@ async def replace_connection_for_account_switch(
                 trigger_reason=TriggerReason.ACCOUNT_SWITCH,
                 remote_revoke_status=remote_status,
                 encrypted_revoke_token=enc_revoke_token,
+                tracker_calendar_id=old_tracker_cal_id,
             )
 
             # In-place replacement of the connection row in the SAME transaction
@@ -1654,11 +1716,18 @@ async def finish_disconnect_locked(
                 )
 
                 # Capture tracker owner's pre-deletion snapshot (calendar_id + token/scopes)
-                # strictly BEFORE deleting the connection row so local_only and sibling-retained
-                # disconnects can still clean remote managed events when authorized.
+                # ONLY on user-initiated disconnect (never on account switch or external revoke),
+                # and strictly verify oauth_client_id, provider_account_id, and auth_epoch <= auth_epoch_upto.
+                eff_expected_cal_id = (
+                    expected_tracker_calendar_id.strip()
+                    if isinstance(expected_tracker_calendar_id, str)
+                    and expected_tracker_calendar_id.strip()
+                    else ledger.tracker_calendar_id
+                )
                 configured_tracker_owner = get_tracker_calendar_owner_id()
                 if (
-                    configured_tracker_owner
+                    ledger.trigger_reason == TriggerReason.USER_DISCONNECT
+                    and configured_tracker_owner
                     and ledger.user_id.strip().lower() == configured_tracker_owner.lower()
                     and ledger.provider == "google"
                     and ledger.service in ("calendar", None)
@@ -1669,7 +1738,10 @@ async def finish_disconnect_locked(
 
                     tracker_snapshot = await capture_tracker_purge_snapshot(
                         ledger.user_id,
-                        expected_calendar_id=expected_tracker_calendar_id,
+                        expected_calendar_id=eff_expected_cal_id,
+                        expected_oauth_client_id=ledger.oauth_client_id,
+                        expected_provider_account_id=ledger.provider_account_id,
+                        auth_epoch_upto=ledger.auth_epoch_upto,
                     )
 
                 if ledger.trigger_reason != TriggerReason.ACCOUNT_SWITCH:
@@ -1693,13 +1765,19 @@ async def finish_disconnect_locked(
 
     # Dedicated PG session and ledger advisory lock are now RELEASED.
     if claimed_attempt_gen is not None:
+        eff_cal_arg = (
+            expected_tracker_calendar_id.strip()
+            if isinstance(expected_tracker_calendar_id, str)
+            and expected_tracker_calendar_id.strip()
+            else ledger.tracker_calendar_id
+        )
         await run_local_purge(
             purge_id,
             cancel_drain_timeout_s=cancel_drain_timeout_s,
             _lock_held=True,
             _claimed_attempt_gen=claimed_attempt_gen,
             tracker_snapshot=tracker_snapshot,
-            expected_tracker_calendar_id=expected_tracker_calendar_id,
+            expected_tracker_calendar_id=eff_cal_arg,
         )
         refreshed = await db.get_purge_ledger(purge_id, decrypt_revoke_token=False)
         assert refreshed is not None

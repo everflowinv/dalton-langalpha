@@ -78,7 +78,7 @@ const SERVICE_META: Record<
   },
   'feishu:mail': {
     title: '飞书邮箱',
-    subtitle: '连接本人飞书邮箱（当前为只读授权，用于本人私密邮件读取）。',
+    subtitle: '连接本人飞书邮箱并查看授权状态（当前为只读授权）。',
     capability: 'feishu_mail',
   },
   'google:mail': {
@@ -838,9 +838,9 @@ export function PersonalIntegrationsCard() {
     (row) => row.provider === 'google' && row.service === 'mail',
   );
   const cardDescription = hasVisibleGoogleMail
-    ? '授权连接你的个人日历或邮箱，在私密对话中查看日程与邮件。'
+    ? '授权连接你的个人日历或邮箱，查看连接与授权状态。'
     : hasVisibleFeishuMail
-      ? '授权连接你的个人日历或飞书邮箱，在私密对话中查看日程与只读邮件。'
+      ? '授权连接你的个人日历或飞书邮箱，管理连接与授权状态。'
       : '授权连接你的个人 Google 日历或飞书日历，在私密对话中查看日程和空闲时间。';
 
   if (!anyCapEnabled && !hasExistingHistory && !displayBanner && !isLoading) {

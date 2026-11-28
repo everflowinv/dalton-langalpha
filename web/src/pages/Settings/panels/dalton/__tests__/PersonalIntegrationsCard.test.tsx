@@ -937,6 +937,8 @@ describe('PersonalIntegrationsCard', () => {
     expect(mailRow).toHaveTextContent('当前为只读授权');
     expect(mailRow).toHaveTextContent('可连接');
     expect(mailRow).not.toHaveTextContent('允许在对话中发送');
+    expect(screen.getByText('授权连接你的个人日历或飞书邮箱，管理连接与授权状态。')).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain('在私密对话中查看日程与只读邮件');
 
     const connectBtn = mailRow.querySelector('button');
     expect(connectBtn).not.toBeDisabled();

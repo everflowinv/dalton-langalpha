@@ -234,8 +234,15 @@ def normalize_feishu_send_status(
     *,
     message_id: str,
 ) -> dict[str, Any]:
-    """Normalize Feishu Mail v1 ``send_status`` response into per-recipient entries (§5.2)."""
-    raw_items = raw.get("send_status_list")
+    """Normalize Feishu Mail v1 ``send_status`` response into per-recipient entries (§5.2).
+
+    Follows Feishu's official Mail v1 SDK response shape (``data.details[]`` with
+    object-form ``recipient: {"mail_address": ..., "name": ..., "user_id": ...}``)
+    while retaining fallback parsing for flat legacy shapes.
+    """
+    raw_items = raw.get("details")
+    if not isinstance(raw_items, list):
+        raw_items = raw.get("send_status_list")
     if not isinstance(raw_items, list):
         raw_items = raw.get("items")
     if not isinstance(raw_items, list):
@@ -262,20 +269,41 @@ def normalize_feishu_send_status(
         )
         if status_code in (3, 6):
             has_bounce_or_reject = True
-        recipients.append(
-            {
-                "mail_address": str(
-                    entry.get("mail_address")
-                    or entry.get("recipient")
-                    or entry.get("email")
-                    or ""
-                ),
-                "user_id": str(entry.get("user_id") or "") or None,
-                "status_code": status_code,
-                "status": status_key,
-                "status_label": status_label,
-            }
-        )
+
+        recipient_obj = entry.get("recipient")
+        if isinstance(recipient_obj, Mapping):
+            mail_address = str(
+                recipient_obj.get("mail_address")
+                or recipient_obj.get("email")
+                or entry.get("mail_address")
+                or entry.get("email")
+                or ""
+            ).strip()
+            user_id = (
+                str(recipient_obj.get("user_id") or entry.get("user_id") or "").strip()
+                or None
+            )
+            recipient_name = str(recipient_obj.get("name") or "").strip() or None
+        else:
+            mail_address = str(
+                entry.get("mail_address")
+                or (recipient_obj if isinstance(recipient_obj, str) else "")
+                or entry.get("email")
+                or ""
+            ).strip()
+            user_id = str(entry.get("user_id") or "").strip() or None
+            recipient_name = str(entry.get("name") or "").strip() or None
+
+        rec: dict[str, Any] = {
+            "mail_address": mail_address,
+            "user_id": user_id,
+            "status_code": status_code,
+            "status": status_key,
+            "status_label": status_label,
+        }
+        if recipient_name is not None:
+            rec["name"] = recipient_name
+        recipients.append(rec)
     return {
         "message_id": message_id,
         "recipients": recipients,
@@ -345,12 +373,9 @@ async def _feishu_mail_http_request(
             code_int = None
 
     if resp.status_code >= 400 or (code_int is not None and code_int != 0):
-        msg = (
-            str(payload.get("msg") if isinstance(payload, Mapping) else "").strip()
-            or f"Feishu Mail API error (HTTP {resp.status_code})"
-        )
+        code_part = f" code={code_int}" if code_int is not None else ""
         raise FeishuMailAPIError(
-            msg,
+            f"Feishu Mail API error (op={operation} status={resp.status_code}{code_part})",
             status_code=resp.status_code,
             code=code_int,
         )
@@ -740,11 +765,12 @@ class FeishuPublicMailboxClient:
                     code_int = None
 
             if resp.status_code >= 400 or (code_int is not None and code_int != 0):
-                msg = (
-                    str(payload.get("msg") if isinstance(payload, Mapping) else "").strip()
-                    or f"Feishu tenant_access_token error (HTTP {resp.status_code})"
+                code_part = f" code={code_int}" if code_int is not None else ""
+                raise FeishuMailAPIError(
+                    f"Feishu API error (op=tenant_access_token status={resp.status_code}{code_part})",
+                    status_code=resp.status_code,
+                    code=code_int,
                 )
-                raise FeishuMailAPIError(msg, status_code=resp.status_code, code=code_int)
 
             token_str = str(payload.get("tenant_access_token") or "").strip()
             if not token_str:

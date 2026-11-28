@@ -5,6 +5,7 @@ Never logs OAuth tokens, bridge tokens, calendar IDs, or event contents.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -13,6 +14,7 @@ import logging
 import os
 from pathlib import PurePosixPath
 import re
+import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -21,7 +23,7 @@ from psycopg.rows import dict_row
 
 from src.dalton.capabilities import CapabilityId, has_capability
 from src.dalton.database import user_integrations as integrations_db
-from src.dalton.database.user_integrations import PurgeLedgerRow
+from src.dalton.database.user_integrations import PurgeLedgerRow, TriggerReason
 from src.dalton.deployment_credentials.catalog import (
     GOOGLE_OAUTH_CLIENT_ID_KEY,
     GOOGLE_OAUTH_CLIENT_SECRET_KEY,
@@ -1059,13 +1061,33 @@ async def capture_tracker_purge_snapshot(
     user_id: str,
     *,
     expected_calendar_id: str | None = None,
+    expected_oauth_client_id: str | None = None,
+    expected_provider_account_id: str | None = None,
+    auth_epoch_upto: int | None = None,
     conn: Any = None,
 ) -> TrackerPurgeSnapshot | None:
-    """Read the tracker owner's ``google/calendar`` row BEFORE deletion and build a snapshot."""
+    """Read the tracker owner's ``google/calendar`` row BEFORE deletion and build a snapshot.
+
+    Returns ``None`` if the connection row does not match the purge ledger's
+    ``oauth_client_id``, ``provider_account_id``, or ``auth_epoch <= auth_epoch_upto``
+    (e.g., after an account switch or reconnect replaced the row in place).
+    """
     conn_row = await integrations_db.get_connection(
         user_id, "google", "calendar", decrypt_tokens=True, conn=conn
     )
     if conn_row is None:
+        return None
+    if (
+        expected_oauth_client_id is not None
+        and conn_row.oauth_client_id != expected_oauth_client_id
+    ):
+        return None
+    if (
+        expected_provider_account_id is not None
+        and conn_row.provider_account_id != expected_provider_account_id
+    ):
+        return None
+    if auth_epoch_upto is not None and int(conn_row.auth_epoch) > int(auth_epoch_upto):
         return None
     calendar_id = resolve_tracker_calendar_target_id(conn_row)
     return TrackerPurgeSnapshot(
@@ -1085,6 +1107,44 @@ async def capture_tracker_purge_snapshot(
             else None
         ),
     )
+
+
+def is_tracker_owner_calendar_ledger(ledger: PurgeLedgerRow) -> bool:
+    """Return True iff ``ledger`` targets the configured tracker calendar owner's Google Calendar."""
+    configured_owner = get_tracker_calendar_owner_id()
+    return bool(
+        configured_owner
+        and ledger.user_id.strip().lower() == configured_owner.lower()
+        and ledger.provider == "google"
+        and ledger.service in ("calendar", None)
+    )
+
+
+def snapshot_matches_purge_ledger(
+    snapshot: TrackerPurgeSnapshot | None,
+    ledger: PurgeLedgerRow,
+) -> bool:
+    """Return True iff ``snapshot`` belongs to ``ledger`` on a user-initiated disconnect.
+
+    Account switches and mismatched ``(oauth_client_id, provider_account_id, auth_epoch)``
+    snapshots MUST NEVER be used to delete remote calendar events.
+    """
+    if snapshot is None:
+        return False
+    if str(ledger.trigger_reason) != TriggerReason.USER_DISCONNECT:
+        return False
+    if snapshot.user_id.strip().lower() != ledger.user_id.strip().lower():
+        return False
+    if not snapshot.oauth_client_id or snapshot.oauth_client_id != ledger.oauth_client_id:
+        return False
+    if (
+        not snapshot.provider_account_id
+        or snapshot.provider_account_id != ledger.provider_account_id
+    ):
+        return False
+    if int(snapshot.auth_epoch) > int(ledger.auth_epoch_upto):
+        return False
+    return True
 
 
 def _is_not_found_error_text(text: str | None) -> bool:
@@ -1301,8 +1361,15 @@ async def _enumerate_scan_json_files(backend: Any) -> tuple[bool, list[str]]:
     return True, sorted(matched)
 
 
-async def _write_watchlist_reconcile_marker(backend: Any) -> bool:
-    """Best-effort set ``tracker_reconcile_needed=True`` + ``tracker_reconcile_source='backend'``."""
+async def _write_watchlist_reconcile_marker(
+    backend: Any,
+    *,
+    purge_id: str | None = None,
+    calendar_id: str | None = None,
+) -> bool:
+    """Best-effort set ``tracker_reconcile_needed=True`` + ``tracker_reconcile_source='backend'``
+    while bumping ``watchlist_version`` so concurrent weekly-scan saves merge instead of clobbering.
+    """
     try:
         raw_text = await backend.aread_text(TRACKER_WATCHLIST_REL_PATH)
         if raw_text is None:
@@ -1312,6 +1379,15 @@ async def _write_watchlist_reconcile_marker(backend: Any) -> bool:
             return False
         parsed["tracker_reconcile_needed"] = True
         parsed["tracker_reconcile_source"] = "backend"
+        if purge_id:
+            parsed["tracker_reconcile_purge_id"] = str(purge_id)
+        if calendar_id:
+            parsed["tracker_reconcile_calendar_id"] = str(calendar_id)
+        try:
+            prev_ver = int(parsed.get("watchlist_version") or 0)
+        except (TypeError, ValueError):
+            prev_ver = 0
+        parsed["watchlist_version"] = prev_ver + 1
         wrote = await backend.awrite_text(
             TRACKER_WATCHLIST_REL_PATH,
             json.dumps(parsed, ensure_ascii=False, indent=2) + "\n",
@@ -1325,12 +1401,15 @@ async def clear_tracker_workspace_event_ids(
     *,
     backend: Any,
     mark_reconcile_needed: bool = False,
+    purge_id: str | None = None,
+    calendar_id: str | None = None,
 ) -> bool:
     """Clear stored Google Calendar event IDs from ``watchlist.json`` and ``scans/*/{apply,roll}.json``.
 
     Distinguishes missing files/directories (treated as clean) from read/list/parse/write
     failures (returns ``False`` so remote deletion is skipped and ``tracker_reconcile_needed``
-    remains set).
+    remains set). Increments ``watchlist_version`` so any concurrent weekly-scan save merges
+    the cleared event IDs & reconcile marker rather than overwriting them.
     """
     assert_no_advisory_lock_held("tracker_calendar.clear_workspace_event_ids")
 
@@ -1365,9 +1444,19 @@ async def clear_tracker_workspace_event_ids(
                         if isinstance(item, dict) and "calendar_event_id" in item:
                             item["calendar_event_id"] = None
             watchlist["pending_delete_event_ids"] = []
+            try:
+                prev_ver = int(watchlist.get("watchlist_version") or 0)
+            except (TypeError, ValueError):
+                prev_ver = 0
+            watchlist["watchlist_version"] = prev_ver + 1
+            watchlist["tracker_cleared_at_version"] = watchlist["watchlist_version"]
             if mark_reconcile_needed:
                 watchlist["tracker_reconcile_needed"] = True
                 watchlist["tracker_reconcile_source"] = "backend"
+                if purge_id:
+                    watchlist["tracker_reconcile_purge_id"] = str(purge_id)
+                if calendar_id:
+                    watchlist["tracker_reconcile_calendar_id"] = str(calendar_id)
             try:
                 wrote = await backend.awrite_text(
                     TRACKER_WATCHLIST_REL_PATH,
@@ -1409,18 +1498,59 @@ async def clear_tracker_workspace_event_ids(
     return True
 
 
+TRACKER_REMOTE_CLEANUP_TOTAL_TIMEOUT_S = 45.0
+TRACKER_REMOTE_CLEANUP_MAX_ATTEMPTS = 3
+
+
+def _is_retryable_google_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, httpx.HTTPError)):
+        return True
+    if isinstance(exc, GoogleCalendarAPIError):
+        return exc.status_code in (408, 429, 500, 502, 503, 504)
+    return False
+
+
+async def _await_with_budget(
+    coro_factory: Any,
+    *,
+    deadline: float,
+    max_attempts: int = TRACKER_REMOTE_CLEANUP_MAX_ATTEMPTS,
+    retry_backoff_s: float = 0.5,
+) -> Any:
+    """Execute ``coro_factory()`` within remaining total ``deadline``, retrying transient errors."""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(1, attempts + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("tracker remote cleanup total timeout exceeded")
+        try:
+            return await asyncio.wait_for(coro_factory(), timeout=remaining)
+        except Exception as exc:
+            if attempt >= attempts or not _is_retryable_google_error(exc):
+                raise
+            rem_after = deadline - time.monotonic()
+            if rem_after <= 0.05:
+                raise TimeoutError("tracker remote cleanup total timeout exceeded") from exc
+            await asyncio.sleep(min(retry_backoff_s * attempt, rem_after * 0.5))
+    raise TimeoutError("tracker remote cleanup retries exhausted")
+
+
 async def delete_tracker_remote_managed_events(
     *,
     snapshot: TrackerPurgeSnapshot,
     google_client: GoogleCalendarClientProtocol | None = None,
     oauth_client: GoogleOAuthClientProtocol | None = None,
     now_et: datetime | None = None,
+    total_timeout_s: float = TRACKER_REMOTE_CLEANUP_TOTAL_TIMEOUT_S,
+    max_attempts: int = TRACKER_REMOTE_CLEANUP_MAX_ATTEMPTS,
+    retry_backoff_s: float = 0.5,
 ) -> bool:
     """Delete all managed earnings tracker events on the owner's dedicated Google calendar.
 
     Matches events strictly via ``is_tracker_event`` (both new and legacy markers) so
-    non-tracker events are never touched. Returns ``True`` iff all pages and deletions
-    complete cleanly without truncation or errors.
+    non-tracker events are never touched. Enforces a strict total wall-clock budget
+    (``total_timeout_s``) with bounded retries on transient upstream failures. Returns
+    ``True`` iff all pages and deletions complete cleanly without truncation or errors.
     """
     assert_no_advisory_lock_held("tracker_calendar.delete_remote_managed_events")
 
@@ -1435,6 +1565,7 @@ async def delete_tracker_remote_managed_events(
     if not snapshot.has_write_scope:
         return False
 
+    deadline = time.monotonic() + max(0.05, float(total_timeout_s))
     now_utc = datetime.now(UTC)
     access_token = snapshot.access_token
     needs_refresh = (
@@ -1454,10 +1585,15 @@ async def delete_tracker_remote_managed_events(
             return False
         o_client = oauth_client or get_google_oauth_client()
         try:
-            refreshed = await o_client.refresh_token(
-                client_id=cid,
-                client_secret=csec,
-                refresh_token=snapshot.refresh_token,
+            refreshed = await _await_with_budget(
+                lambda: o_client.refresh_token(
+                    client_id=cid,
+                    client_secret=csec,
+                    refresh_token=snapshot.refresh_token or "",
+                ),
+                deadline=deadline,
+                max_attempts=max_attempts,
+                retry_backoff_s=retry_backoff_s,
             )
         except Exception:
             return False
@@ -1493,10 +1629,15 @@ async def delete_tracker_remote_managed_events(
                 limit=250,
                 page_token=page_token,
             )
-            raw_res = await g_client.call_mcp_tool(
-                access_token=access_token,
-                tool_name="list_events",
-                arguments=mcp_args,
+            raw_res = await _await_with_budget(
+                lambda args=mcp_args: g_client.call_mcp_tool(
+                    access_token=access_token,
+                    tool_name="list_events",
+                    arguments=args,
+                ),
+                deadline=deadline,
+                max_attempts=max_attempts,
+                retry_backoff_s=retry_backoff_s,
             )
             raw_events, next_token = _extract_mcp_events(raw_res)
             for ev in raw_events:
@@ -1514,14 +1655,19 @@ async def delete_tracker_remote_managed_events(
 
         for ev_id in managed_ids:
             try:
-                await g_client.call_mcp_tool(
-                    access_token=access_token,
-                    tool_name="delete_event",
-                    arguments={
-                        "calendarId": calendar_id,
-                        "eventId": ev_id,
-                        "notificationLevel": "NONE",
-                    },
+                await _await_with_budget(
+                    lambda eid=ev_id: g_client.call_mcp_tool(
+                        access_token=access_token,
+                        tool_name="delete_event",
+                        arguments={
+                            "calendarId": calendar_id,
+                            "eventId": eid,
+                            "notificationLevel": "NONE",
+                        },
+                    ),
+                    deadline=deadline,
+                    max_attempts=max_attempts,
+                    retry_backoff_s=retry_backoff_s,
                 )
             except GoogleCalendarAPIError as exc:
                 if exc.status_code in (404, 410) or str(exc.error_code) in (
@@ -1531,7 +1677,7 @@ async def delete_tracker_remote_managed_events(
                 ):
                     continue
                 return False
-    except (GoogleMCPElicitationRequired, GoogleCalendarAPIError, Exception):
+    except (GoogleMCPElicitationRequired, GoogleCalendarAPIError, TimeoutError, Exception):
         return False
 
     return True
@@ -1546,36 +1692,40 @@ async def purge_tracker_calendar_on_disconnect(
     google_client: GoogleCalendarClientProtocol | None = None,
     oauth_client: GoogleOAuthClientProtocol | None = None,
     conn: Any = None,
+    include_remote: bool = True,
+    total_timeout_s: float = TRACKER_REMOTE_CLEANUP_TOTAL_TIMEOUT_S,
+    max_attempts: int = TRACKER_REMOTE_CLEANUP_MAX_ATTEMPTS,
 ) -> bool:
     """Layer 6b tracker calendar purge handler for ``integration_data_purge``.
 
-    Invariant order (per Batch 1 Step 4 reviews):
+    Invariant order:
       1. Non-owner or non-Google-calendar ledgers return ``True`` (no-op).
-      2. Validate bound ``expected_calendar_id`` if provided BEFORE touching workspace or remote.
+      2. Validate bound ``expected_calendar_id`` (or ``ledger.tracker_calendar_id``) BEFORE
+         touching workspace or remote.
       3. Clear workspace event IDs FIRST (``watchlist.json``, ``scans/*/{apply,roll}.json``).
          If the automation workspace is unavailable or any file read/parse/write fails,
          SKIP remote deletion and return ``False`` so ``tracker_reconcile_needed`` stays set.
-      4. Delete remote managed events via ``is_tracker_event`` ONLY when workspace cleanup
-         succeeded AND the pre-delete snapshot carries write permission and a valid token.
+      4. When ``include_remote=False`` (called BEFORE local purge commit unblocks threads),
+         stop after local workspace cleanup so Google HTTP never delays thread unblocking.
+      5. Remote managed-event deletion runs ONLY when ``snapshot_matches_purge_ledger`` is True
+         (user-initiated disconnect with matching ``oauth_client_id``, ``provider_account_id``,
+         and ``auth_epoch <= auth_epoch_upto``) and the snapshot has write scope & token.
     """
-    configured_owner = get_tracker_calendar_owner_id()
-    if (
-        not configured_owner
-        or ledger.user_id.strip().lower() != configured_owner.lower()
-        or ledger.provider != "google"
-        or ledger.service not in ("calendar", None)
-    ):
+    if not is_tracker_owner_calendar_ledger(ledger):
         return True
 
     bound_expected = (
         str(expected_calendar_id).strip()
         if expected_calendar_id is not None and str(expected_calendar_id).strip()
-        else (snapshot.expected_calendar_id if snapshot is not None else None)
+        else (
+            ledger.tracker_calendar_id
+            or (snapshot.expected_calendar_id if snapshot is not None else None)
+        )
     )
     effective_cal_id = (
         snapshot.calendar_id
         if snapshot is not None and snapshot.calendar_id
-        else resolve_tracker_calendar_target_id(None)
+        else (ledger.tracker_calendar_id or resolve_tracker_calendar_target_id(None))
     )
     if bound_expected and effective_cal_id != bound_expected:
         logger.warning(
@@ -1603,7 +1753,8 @@ async def purge_tracker_calendar_on_disconnect(
         return False
 
     can_clean_remote = bool(
-        snapshot is not None
+        snapshot_matches_purge_ledger(snapshot, ledger)
+        and snapshot is not None
         and snapshot.has_write_scope
         and effective_cal_id
         and (snapshot.access_token or snapshot.refresh_token)
@@ -1611,9 +1762,14 @@ async def purge_tracker_calendar_on_disconnect(
     ws_ok = await clear_tracker_workspace_event_ids(
         backend=backend,
         mark_reconcile_needed=not can_clean_remote,
+        purge_id=ledger.purge_id,
+        calendar_id=effective_cal_id,
     )
     if not ws_ok:
         return False
+
+    if not include_remote:
+        return True
 
     if not can_clean_remote:
         return False
@@ -1640,11 +1796,127 @@ async def purge_tracker_calendar_on_disconnect(
         snapshot=eff_snapshot,
         google_client=google_client,
         oauth_client=oauth_client,
+        total_timeout_s=total_timeout_s,
+        max_attempts=max_attempts,
     )
     if not remote_ok:
-        await _write_watchlist_reconcile_marker(backend)
+        await _write_watchlist_reconcile_marker(
+            backend, purge_id=ledger.purge_id, calendar_id=effective_cal_id
+        )
         return False
     return True
+
+
+async def run_tracker_remote_cleanup_post_commit(
+    ledger: PurgeLedgerRow,
+    *,
+    snapshot: TrackerPurgeSnapshot | None = None,
+    expected_calendar_id: str | None = None,
+    workspace_backend_resolver: Any = None,
+    google_client: GoogleCalendarClientProtocol | None = None,
+    oauth_client: GoogleOAuthClientProtocol | None = None,
+    total_timeout_s: float = TRACKER_REMOTE_CLEANUP_TOTAL_TIMEOUT_S,
+    max_attempts: int = TRACKER_REMOTE_CLEANUP_MAX_ATTEMPTS,
+) -> bool:
+    """Execute remote Google Calendar managed-event cleanup STRICTLY AFTER the local purge
+    transaction has committed and unblocked all threads.
+
+    On full success, clears ``tracker_reconcile_needed = FALSE`` for this specific ``purge_id``.
+    On timeout, failure, or skipped snapshot (e.g. account switch / missing write scope), leaves
+    ``tracker_reconcile_needed = TRUE`` in PostgreSQL and writes the reconcile marker to
+    ``watchlist.json`` so the operation remains safely retryable.
+    """
+    if not is_tracker_owner_calendar_ledger(ledger):
+        return True
+
+    bound_expected = (
+        str(expected_calendar_id).strip()
+        if expected_calendar_id is not None and str(expected_calendar_id).strip()
+        else (
+            ledger.tracker_calendar_id
+            or (snapshot.expected_calendar_id if snapshot is not None else None)
+        )
+    )
+    effective_cal_id = (
+        snapshot.calendar_id
+        if snapshot is not None and snapshot.calendar_id
+        else (ledger.tracker_calendar_id or resolve_tracker_calendar_target_id(None))
+    )
+    if bound_expected and effective_cal_id != bound_expected:
+        logger.warning(
+            "[tracker-purge] post-commit remote delete refused: calendar_id mismatch for purge_id=%s",
+            ledger.purge_id,
+        )
+        return False
+
+    if not (
+        snapshot_matches_purge_ledger(snapshot, ledger)
+        and snapshot is not None
+        and snapshot.has_write_scope
+        and effective_cal_id
+        and (snapshot.access_token or snapshot.refresh_token)
+    ):
+        return False
+
+    eff_snapshot = (
+        snapshot
+        if snapshot.expected_calendar_id == bound_expected
+        else TrackerPurgeSnapshot(
+            user_id=snapshot.user_id,
+            auth_epoch=snapshot.auth_epoch,
+            calendar_id=effective_cal_id,
+            granted_scopes=snapshot.granted_scopes,
+            has_write_scope=snapshot.has_write_scope,
+            access_token=snapshot.access_token,
+            refresh_token=snapshot.refresh_token,
+            expires_at=snapshot.expires_at,
+            oauth_client_id=snapshot.oauth_client_id,
+            provider_account_id=snapshot.provider_account_id,
+            expected_calendar_id=bound_expected,
+        )
+    )
+
+    remote_ok = await delete_tracker_remote_managed_events(
+        snapshot=eff_snapshot,
+        google_client=google_client,
+        oauth_client=oauth_client,
+        total_timeout_s=total_timeout_s,
+        max_attempts=max_attempts,
+    )
+    if remote_ok:
+        await integrations_db.mark_tracker_reconcile_needed(
+            ledger.purge_id, needed=False
+        )
+        return True
+
+    # Remote cleanup failed or timed out -> keep tracker_reconcile_needed=True in DB and
+    # best-effort stamp watchlist.json so it remains visible and retryable.
+    try:
+        automation_id = get_tracker_calendar_automation_id()
+        if is_valid_tracker_automation_id(automation_id):
+            assert automation_id is not None
+            workspace_id = await _resolve_tracker_workspace_id(automation_id)
+            if workspace_id:
+                backend = (
+                    await workspace_backend_resolver(workspace_id)
+                    if workspace_backend_resolver is not None
+                    else await _resolve_tracker_workspace_backend(
+                        workspace_id, user_id=ledger.user_id
+                    )
+                )
+                if backend is not None:
+                    await _write_watchlist_reconcile_marker(
+                        backend,
+                        purge_id=ledger.purge_id,
+                        calendar_id=effective_cal_id,
+                    )
+    except Exception:
+        logger.warning(
+            "[tracker-purge] failed to stamp watchlist reconcile marker after remote cleanup failure for purge_id=%s",
+            ledger.purge_id,
+            exc_info=True,
+        )
+    return False
 
 
 def register_default_tracker_purge_handler() -> None:
@@ -1662,6 +1934,8 @@ __all__ = [
     "TRACKER_GCAL_MARKER",
     "TRACKER_GCAL_OLD_MARKERS",
     "TRACKER_GCAL_TRACKER_SUMMARY_RE",
+    "TRACKER_REMOTE_CLEANUP_MAX_ATTEMPTS",
+    "TRACKER_REMOTE_CLEANUP_TOTAL_TIMEOUT_S",
     "TRACKER_SCANS_REL_DIR",
     "TRACKER_STATE_DIR",
     "TRACKER_WATCHLIST_REL_PATH",
@@ -1678,11 +1952,14 @@ __all__ = [
     "has_tracker_read_scope",
     "has_tracker_write_scope",
     "is_tracker_event",
+    "is_tracker_owner_calendar_ledger",
     "is_valid_tracker_automation_id",
     "normalize_tracker_event",
     "parse_scope_tokens",
     "purge_tracker_calendar_on_disconnect",
     "register_default_tracker_purge_handler",
     "resolve_tracker_calendar_target_id",
+    "run_tracker_remote_cleanup_post_commit",
+    "snapshot_matches_purge_ledger",
     "with_tracker_marker",
 ]

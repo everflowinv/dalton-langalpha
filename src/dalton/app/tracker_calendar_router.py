@@ -20,6 +20,7 @@ from src.dalton.capabilities import (
     require_capability_dep,
 )
 from src.dalton.database import user_integrations as integrations_db
+from src.dalton.database.user_integrations import IntegrationStatus
 from src.dalton.integrations.google_calendar import (
     GoogleCalendarClientProtocol,
     get_google_calendar_client,
@@ -34,6 +35,7 @@ from src.dalton.integrations.tracker_calendar import (
     execute_tracker_calendar_legacy_gws,
     execute_tracker_calendar_official_mcp,
     is_valid_tracker_automation_id,
+    resolve_tracker_calendar_target_id,
 )
 from src.dalton.sandbox_caller_identity import verify_caller_token
 from src.dalton.settings import (
@@ -64,6 +66,13 @@ class TrackerCalendarRequest(BaseModel):
     operation: str
     arguments: dict[str, Any] = Field(default_factory=dict)
     timeout_s: float = Field(default=25.0, ge=1.0, le=300.0)
+
+
+class ReconcileAckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    purge_ids: list[str] | None = None
+    calendar_id: str | None = None
 
 
 def get_router_tracker_google_client() -> GoogleCalendarClientProtocol:
@@ -263,7 +272,14 @@ async def tracker_calendar_reconcile_status_endpoint(
             content={
                 "ok": True,
                 "status": "ok",
-                "data": {"tracker_reconcile_needed": False},
+                "data": {
+                    "tracker_reconcile_needed": False,
+                    "pending_purge_ids": [],
+                    "pending_calendar_ids": [],
+                    "owner_reconnected": False,
+                    "connected_calendar_id": None,
+                    "can_reconcile_and_ack": False,
+                },
             },
             headers=_NO_STORE_HEADERS,
         )
@@ -275,13 +291,46 @@ async def tracker_calendar_reconcile_status_endpoint(
                 "message": "Caller is not the configured tracker calendar owner.",
             },
         )
-    needed = await integrations_db.has_pending_tracker_reconcile(owner_id)
+    pending_ledgers = await integrations_db.list_pending_tracker_reconcile_ledgers(owner_id)
+    pending_purge_ids = [r["purge_id"] for r in pending_ledgers]
+    pending_calendar_ids = sorted(
+        {
+            str(r["tracker_calendar_id"]).strip()
+            for r in pending_ledgers
+            if r.get("tracker_calendar_id")
+        }
+    )
+    conn_row = await integrations_db.get_connection(
+        owner_id, "google", "calendar", decrypt_tokens=False
+    )
+    owner_connected = (
+        conn_row is not None and conn_row.status == IntegrationStatus.CONNECTED
+    )
+    connected_cal_id = (
+        resolve_tracker_calendar_target_id(conn_row) if owner_connected else ""
+    )
+    reconnected_same_calendar = bool(
+        owner_connected
+        and connected_cal_id
+        and (
+            not pending_calendar_ids
+            or all(cid == connected_cal_id for cid in pending_calendar_ids)
+        )
+    )
+    needed = bool(pending_purge_ids)
     return JSONResponse(
         status_code=200,
         content={
             "ok": True,
             "status": "ok",
-            "data": {"tracker_reconcile_needed": bool(needed)},
+            "data": {
+                "tracker_reconcile_needed": needed,
+                "pending_purge_ids": pending_purge_ids,
+                "pending_calendar_ids": pending_calendar_ids,
+                "owner_reconnected": owner_connected,
+                "connected_calendar_id": connected_cal_id or None,
+                "can_reconcile_and_ack": needed and reconnected_same_calendar,
+            },
         },
         headers=_NO_STORE_HEADERS,
     )
@@ -290,11 +339,13 @@ async def tracker_calendar_reconcile_status_endpoint(
 @router.post("/tracker-calendar/reconcile-ack")
 async def tracker_calendar_reconcile_ack_endpoint(
     request: Request,
+    body: ReconcileAckRequest | None = None,
 ) -> JSONResponse:
     """Acknowledge that the weekly scan completed post-disconnect calendar reconciliation.
 
-    Clears ``tracker_reconcile_needed`` in PostgreSQL using the exact same ledger predicate
-    as ``reconcile-status``. Requires a verified live tracker automation execution.
+    Requires the tracker owner to be actively reconnected to the same Google Calendar ID
+    bound on the pending purge ledger(s), and clears ONLY the ``purge_ids`` observed when
+    ``reconcile-status`` was queried (when provided) so newer disconnects are never dropped.
     """
     if not is_dalton_enabled():
         raise HTTPException(status_code=404, detail="Dalton mode disabled")
@@ -347,7 +398,72 @@ async def tracker_calendar_reconcile_ack_endpoint(
             },
         )
 
-    cleared_count = await integrations_db.clear_pending_tracker_reconcile(owner_id)
+    conn_row = await integrations_db.get_connection(
+        owner_id, "google", "calendar", decrypt_tokens=False
+    )
+    owner_connected = (
+        conn_row is not None and conn_row.status == IntegrationStatus.CONNECTED
+    )
+    connected_cal_id = (
+        resolve_tracker_calendar_target_id(conn_row) if owner_connected else ""
+    )
+    if not owner_connected or not connected_cal_id:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "tracker_owner_not_reconnected",
+                "message": "财报属主尚未重新连接原 Google 日历，暂不能确认清理完成。",
+            },
+        )
+
+    req_cal_id = (
+        str(body.calendar_id).strip()
+        if body is not None and body.calendar_id is not None and str(body.calendar_id).strip()
+        else None
+    )
+    if req_cal_id and req_cal_id != connected_cal_id:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "tracker_calendar_mismatch",
+                "message": "当前重连的日历与待核对的原日历不一致，暂不能确认清理完成。",
+            },
+        )
+
+    pending_ledgers = await integrations_db.list_pending_tracker_reconcile_ledgers(owner_id)
+    req_purge_ids = (
+        {str(pid).strip() for pid in body.purge_ids if str(pid).strip()}
+        if body is not None and body.purge_ids is not None
+        else None
+    )
+    candidate_ledgers = (
+        [r for r in pending_ledgers if r["purge_id"] in req_purge_ids]
+        if req_purge_ids is not None
+        else list(pending_ledgers)
+    )
+    mismatched = [
+        r
+        for r in candidate_ledgers
+        if r.get("tracker_calendar_id") and r["tracker_calendar_id"] != connected_cal_id
+    ]
+    eligible_ids = [
+        r["purge_id"]
+        for r in candidate_ledgers
+        if not r.get("tracker_calendar_id") or r["tracker_calendar_id"] == connected_cal_id
+    ]
+    if mismatched and not eligible_ids:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "tracker_calendar_mismatch",
+                "message": "待核对记录绑定的原日历与当前重连日历不一致，暂不能确认清理完成。",
+            },
+        )
+
+    cleared_count = await integrations_db.clear_pending_tracker_reconcile(
+        owner_id,
+        purge_ids=eligible_ids,
+    )
     return JSONResponse(
         status_code=200,
         content={
@@ -356,6 +472,7 @@ async def tracker_calendar_reconcile_ack_endpoint(
             "data": {
                 "tracker_reconcile_cleared": True,
                 "cleared_count": cleared_count,
+                "cleared_purge_ids": eligible_ids,
             },
         },
         headers=_NO_STORE_HEADERS,

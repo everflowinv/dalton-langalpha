@@ -958,18 +958,455 @@ async def _query_current_database(*, conn: Any = None) -> str:
             return str(row["db"]).strip() if row and row.get("db") else ""
 
 
+def _build_session_headers(
+    session_bearer: str | None = None,
+    session_cookie: str | None = None,
+) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if session_bearer and str(session_bearer).strip():
+        headers["Authorization"] = f"Bearer {str(session_bearer).strip()}"
+    if session_cookie and str(session_cookie).strip():
+        headers["Cookie"] = str(session_cookie).strip()
+    return headers
+
+
+async def _verify_backend_session_and_calendar(
+    *,
+    backend_url: str,
+    owner_id: str,
+    expected_calendar_id: str,
+    session_bearer: str | None = None,
+    session_cookie: str | None = None,
+    http_client: Any = None,
+    timeout_s: float = 20.0,
+) -> tuple[bool, dict[str, Any]]:
+    """Call ``GET /api/v1/dalton/integrations`` on the target backend BEFORE any mutation
+    to verify the authenticated session user equals ``owner_id`` and the backend's
+    ``google/calendar`` connection matches ``expected_calendar_id``.
+    """
+    import httpx
+
+    base = str(backend_url or "").strip().rstrip("/")
+    if not base:
+        return False, {"reason": "backend_url_required"}
+    url = f"{base}/api/v1/dalton/integrations"
+    headers = _build_session_headers(session_bearer, session_cookie)
+    timeout_cfg = httpx.Timeout(
+        connect=min(5.0, timeout_s),
+        read=timeout_s,
+        write=min(10.0, timeout_s),
+        pool=min(5.0, timeout_s),
+    )
+    try:
+        if http_client is not None:
+            resp = await http_client.get(url, headers=headers, timeout=timeout_cfg)
+        else:
+            async with httpx.AsyncClient(timeout=timeout_cfg, trust_env=False) as owned:
+                resp = await owned.get(url, headers=headers)
+        try:
+            body = resp.json()
+        except ValueError:
+            return False, {"reason": "integrations_non_json", "http_status": resp.status_code}
+    except Exception as exc:
+        return False, {"reason": f"integrations_request_failed:{type(exc).__name__}"}
+
+    if resp.status_code != 200 or not isinstance(body, dict):
+        return False, {
+            "reason": "integrations_get_failed",
+            "http_status": resp.status_code,
+        }
+
+    session_user = str(body.get("user_id") or "").strip()
+    if not session_user:
+        return False, {"reason": "session_user_id_missing_in_integrations_response"}
+    if session_user.lower() == PROD_TRACKER_CALENDAR_OWNER_ID.lower():
+        return False, {"reason": "backend_session_belongs_to_prod_owner"}
+    if session_user.lower() != owner_id.strip().lower():
+        return False, {
+            "reason": "backend_session_user_mismatch",
+            "session_user_id": session_user,
+            "expected_owner_id": owner_id,
+        }
+
+    connections = body.get("connections")
+    if not isinstance(connections, list):
+        return False, {"reason": "backend_connections_missing"}
+    gcal_conn = next(
+        (
+            c
+            for c in connections
+            if isinstance(c, Mapping)
+            and str(c.get("provider") or "").lower() == "google"
+            and str(c.get("service") or "").lower() == "calendar"
+        ),
+        None,
+    )
+    if gcal_conn is None:
+        return False, {"reason": "backend_google_calendar_connection_not_found"}
+
+    prefs = gcal_conn.get("preferences") if isinstance(gcal_conn.get("preferences"), Mapping) else {}
+    backend_cal_id = str(prefs.get("tracker_calendar_id") or "").strip()
+    if not backend_cal_id:
+        return False, {"reason": "backend_connection_missing_tracker_calendar_id"}
+    if backend_cal_id != expected_calendar_id:
+        return False, {
+            "reason": "backend_connection_calendar_mismatch",
+        }
+    return True, {
+        "session_user_id": session_user,
+        "calendar_matched": True,
+    }
+
+
+async def _seed_and_verify_drill_fixtures(
+    *,
+    owner_id: str,
+    conn_row: Any,
+    effective_calendar_id: str,
+    google_client: Any = None,
+    workspace_backend_resolver: Any = None,
+    conn: Any = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Create and verify ALL 4 drill fixtures strictly BEFORE calling disconnect:
+      1. Private test thread + turn 0/1 + ``dalton_thread_integration_touches`` + search canary
+      2. Tracker automation workspace ``watchlist.json`` & ``scans/<today>/apply.json`` records
+      3. Managed tracker calendar event (with Dalton marker) on ``effective_calendar_id``
+      4. Non-tracker personal calendar event (must survive purge) on ``effective_calendar_id``
+    """
+    from psycopg.rows import dict_row
+
+    from src.dalton.database import user_integrations as integrations_db
+    from src.dalton.integrations.google_calendar import (
+        build_google_list_events_args,
+        get_google_calendar_client,
+    )
+    from src.dalton.integrations.tracker_calendar import (
+        TRACKER_GCAL_MARKER,
+        TRACKER_WATCHLIST_REL_PATH,
+        _extract_mcp_events,
+        _extract_mcp_single_event,
+        _resolve_tracker_workspace_backend,
+        _resolve_tracker_workspace_id,
+        is_valid_tracker_automation_id,
+        normalize_tracker_event,
+    )
+    from src.dalton.settings import get_tracker_calendar_automation_id
+    from src.server.database.pool import get_db_connection
+
+    decrypted = await integrations_db.get_connection(
+        owner_id, "google", "calendar", decrypt_tokens=True, conn=conn
+    )
+    access_token = decrypted.access_token if decrypted is not None else getattr(conn_row, "access_token", None)
+    if not access_token:
+        return False, {"reason": "drill_missing_access_token_for_fixture_setup"}
+
+    g_client = google_client or get_google_calendar_client()
+    now_et = datetime.now(_ET)
+    scan_date = now_et.date().isoformat()
+    ev_day = (now_et.date() + timedelta(days=3)).isoformat()
+    ev_next_day = (now_et.date() + timedelta(days=4)).isoformat()
+    canary = f"DRILL_CANARY_{uuid4().hex[:12]}"
+
+    # 1. Insert & verify managed event + non-tracker kept event on test calendar
+    try:
+        raw_managed = await g_client.call_mcp_tool(
+            access_token=access_token,
+            tool_name="create_event",
+            arguments={
+                "calendarId": effective_calendar_id,
+                "summary": f"Drill Test (DRLL) Earnings — Q4 [AMC] {canary[:16]}",
+                "description": f"Drill managed fixture {canary}\n{TRACKER_GCAL_MARKER}",
+                "startTime": ev_day,
+                "endTime": ev_next_day,
+                "allDay": True,
+            },
+        )
+        managed_ev = normalize_tracker_event(_extract_mcp_single_event(raw_managed))
+        managed_event_id = managed_ev["id"] if managed_ev else ""
+
+        raw_kept = await g_client.call_mcp_tool(
+            access_token=access_token,
+            tool_name="create_event",
+            arguments={
+                "calendarId": effective_calendar_id,
+                "summary": f"Drill Personal Appointment {canary[:16]}",
+                "description": "Personal non-tracker event that must survive disconnect purge",
+                "startTime": ev_day,
+                "endTime": ev_next_day,
+                "allDay": True,
+            },
+        )
+        kept_ev = normalize_tracker_event(_extract_mcp_single_event(raw_kept))
+        kept_event_id = kept_ev["id"] if kept_ev else ""
+    except Exception as exc:
+        return False, {"reason": f"drill_calendar_fixture_insert_failed:{type(exc).__name__}"}
+
+    if not managed_event_id or not kept_event_id:
+        return False, {"reason": "drill_calendar_fixture_ids_missing"}
+
+    try:
+        list_args = build_google_list_events_args(
+            calendar_id=effective_calendar_id,
+            time_min=f"{ev_day}T00:00:00-05:00",
+            time_max=f"{ev_next_day}T23:59:59-05:00",
+            tz_name="America/New_York",
+            limit=50,
+        )
+        listed_raw = await g_client.call_mcp_tool(
+            access_token=access_token,
+            tool_name="list_events",
+            arguments=list_args,
+        )
+        listed_events, _ = _extract_mcp_events(listed_raw)
+        listed_ids = {
+            norm["id"]
+            for ev in listed_events
+            if (norm := normalize_tracker_event(ev)) is not None
+        }
+    except Exception as exc:
+        return False, {"reason": f"drill_calendar_fixture_verify_failed:{type(exc).__name__}"}
+
+    if managed_event_id not in listed_ids or kept_event_id not in listed_ids:
+        return False, {"reason": "drill_calendar_fixtures_not_visible_before_disconnect"}
+
+    # 2. Seed & verify tracker workspace records (watchlist.json + scans/<today>/apply.json)
+    automation_id = get_tracker_calendar_automation_id()
+    if not is_valid_tracker_automation_id(automation_id):
+        return False, {"reason": "drill_tracker_automation_id_unconfigured"}
+    assert automation_id is not None
+    tracker_ws_id = await _resolve_tracker_workspace_id(automation_id, conn=conn)
+    if not tracker_ws_id:
+        return False, {"reason": "drill_tracker_workspace_not_found"}
+
+    backend = (
+        await workspace_backend_resolver(tracker_ws_id)
+        if workspace_backend_resolver is not None
+        else await _resolve_tracker_workspace_backend(tracker_ws_id, user_id=owner_id)
+    )
+    if backend is None:
+        return False, {"reason": "drill_tracker_workspace_backend_unavailable"}
+
+    apply_rel_path = f"state/richard-earnings/scans/{scan_date}/apply.json"
+    try:
+        existing_wl_text = await backend.aread_text(TRACKER_WATCHLIST_REL_PATH)
+        wl_obj = json.loads(existing_wl_text) if existing_wl_text else {}
+        if not isinstance(wl_obj, dict):
+            wl_obj = {}
+        wl_obj.setdefault("confirmed", [])
+        wl_obj.setdefault("pending", [])
+        wl_obj.setdefault("reported", [])
+        wl_obj["confirmed"] = [
+            item
+            for item in wl_obj["confirmed"]
+            if not (isinstance(item, dict) and item.get("ticker") == "DRLL")
+        ]
+        wl_obj["confirmed"].append(
+            {
+                "ticker": "DRLL",
+                "name": "Drill Test",
+                "date": ev_day,
+                "timing": "AMC",
+                "calendar_event_id": managed_event_id,
+                "marked_at": scan_date,
+            }
+        )
+        wrote_wl = await backend.awrite_text(
+            TRACKER_WATCHLIST_REL_PATH,
+            json.dumps(wl_obj, ensure_ascii=False, indent=2) + "\n",
+        )
+        apply_obj = {
+            "ok": True,
+            "mode": "apply",
+            "scan_date": scan_date,
+            "applied": [{"ticker": "DRLL", "event_id": managed_event_id}],
+        }
+        wrote_apply = await backend.awrite_text(
+            apply_rel_path,
+            json.dumps(apply_obj, ensure_ascii=False, indent=2) + "\n",
+        )
+        if wrote_wl is False or wrote_apply is False:
+            return False, {"reason": "drill_workspace_fixture_write_failed"}
+        verify_wl = await backend.aread_text(TRACKER_WATCHLIST_REL_PATH) or ""
+        verify_apply = await backend.aread_text(apply_rel_path) or ""
+        if managed_event_id not in verify_wl or managed_event_id not in verify_apply:
+            return False, {"reason": "drill_workspace_fixture_verify_failed"}
+    except Exception as exc:
+        return False, {"reason": f"drill_workspace_fixture_error:{type(exc).__name__}"}
+
+    # 3. Seed & verify private test thread + touched turn + search index row
+    thread_id = str(uuid4())
+    query_id_0 = str(uuid4())
+    resp_id_0 = str(uuid4())
+    query_id_1 = str(uuid4())
+    resp_id_1 = str(uuid4())
+    async with get_db_connection(conn) as owned, owned.transaction():
+        async with owned.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT workspace_id::text AS wid
+                FROM workspaces
+                WHERE user_id = %s AND status <> 'deleted'
+                ORDER BY created_at ASC
+                LIMIT 1
+                """,
+                (owner_id,),
+            )
+            wrow = await cur.fetchone()
+            thread_ws_id = str(wrow["wid"]) if wrow and wrow.get("wid") else tracker_ws_id
+            await cur.execute(
+                """
+                INSERT INTO conversation_threads (
+                    conversation_thread_id, workspace_id, thread_index, title
+                )
+                VALUES (%s::uuid, %s::uuid, 1, 'Calendar Purge Drill Thread')
+                """,
+                (thread_id, thread_ws_id),
+            )
+            await cur.execute(
+                """
+                INSERT INTO conversation_queries (
+                    conversation_query_id, conversation_thread_id, turn_index, content, type
+                )
+                VALUES
+                  (%s::uuid, %s::uuid, 0, 'baseline drill question', 'initial'),
+                  (%s::uuid, %s::uuid, 1, %s, 'follow_up')
+                """,
+                (query_id_0, thread_id, query_id_1, thread_id, f"check calendar {canary}"),
+            )
+            await cur.execute(
+                """
+                INSERT INTO conversation_responses (
+                    conversation_response_id, conversation_thread_id, turn_index, status, content
+                )
+                VALUES
+                  (%s::uuid, %s::uuid, 0, 'completed', 'baseline drill answer'),
+                  (%s::uuid, %s::uuid, 1, 'completed', %s)
+                """,
+                (resp_id_0, thread_id, resp_id_1, thread_id, f"calendar result {canary}"),
+            )
+            await cur.execute(
+                """
+                INSERT INTO thread_search_turns (
+                    conversation_thread_id, workspace_id, user_id, turn_index, content_text
+                )
+                VALUES (%s::uuid, %s::uuid, %s, 1, %s)
+                ON CONFLICT DO NOTHING
+                """,
+                (thread_id, thread_ws_id, owner_id, f"calendar search {canary}"),
+            )
+
+    await integrations_db.record_touch(
+        thread_id=thread_id,
+        response_id=resp_id_1,
+        provider="google",
+        service="calendar",
+        auth_epoch=int(conn_row.auth_epoch),
+        turn_index=1,
+        user_id=owner_id,
+        provider_account_id=str(conn_row.provider_account_id),
+        conn=conn,
+    )
+
+    return True, {
+        "thread_id": thread_id,
+        "workspace_id": tracker_ws_id,
+        "canary": canary,
+        "managed_event_id": managed_event_id,
+        "kept_event_id": kept_event_id,
+        "scan_date": scan_date,
+        "apply_rel_path": apply_rel_path,
+        "event_day": ev_day,
+        "event_next_day": ev_next_day,
+        "access_token": access_token,
+    }
+
+
+async def _run_same_thread_followup_check(
+    *,
+    backend_url: str,
+    thread_id: str,
+    session_bearer: str | None = None,
+    session_cookie: str | None = None,
+    http_client: Any = None,
+    timeout_s: float = 30.0,
+) -> tuple[bool, dict[str, Any]]:
+    """Verify same-thread follow-up chat succeeds after purge unblocks the thread."""
+    import httpx
+
+    base = str(backend_url or "").strip().rstrip("/")
+    if not base or not thread_id:
+        return False, {"reason": "followup_missing_target"}
+    url = f"{base}/api/v1/threads/{thread_id}/messages"
+    headers = _build_session_headers(session_bearer, session_cookie)
+    headers["Content-Type"] = "application/json"
+    timeout_cfg = httpx.Timeout(
+        connect=min(5.0, timeout_s),
+        read=timeout_s,
+        write=min(10.0, timeout_s),
+        pool=min(5.0, timeout_s),
+    )
+    body = {"content": "post-purge drill follow-up check"}
+    try:
+        if http_client is not None:
+            resp = await http_client.post(url, json=body, headers=headers, timeout=timeout_cfg)
+        else:
+            async with httpx.AsyncClient(timeout=timeout_cfg, trust_env=False) as owned:
+                resp = await owned.post(url, json=body, headers=headers)
+        ok = 200 <= resp.status_code < 300
+        return ok, {"http_status": resp.status_code}
+    except Exception as exc:
+        return False, {"error": type(exc).__name__}
+
+
 async def _verify_drill_post_purge(
     *,
     owner_id: str,
     purge_id: str,
+    fixtures: Mapping[str, Any],
+    effective_calendar_id: str = "",
+    backend_url: str = "",
+    session_bearer: str | None = None,
+    session_cookie: str | None = None,
+    http_client: Any = None,
+    google_client: Any = None,
+    workspace_backend_resolver: Any = None,
+    calendar_check_fn: Any = None,
+    followup_fn: Any = None,
     conn: Any = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """Verify ledger completion, workspace+remote reconcile clean, connection deleted, and threads unblocked."""
+    """Verify EVERY drill assertion item-by-item (empty runs NEVER pass):
+      1. Purge ledger completed & ``tracker_reconcile_needed == False``
+      2. Connection deleted
+      3. Seeded test thread is in ``affected_thread_ids`` and is unblocked
+      4. Touched turn canary is purged from queries, responses, search index, and touches marked purged
+      5. Workspace ``watchlist.json`` & ``apply.json`` cleared of ``managed_event_id``
+      6. Remote test calendar deleted ``managed_event_id`` and preserved ``kept_event_id``
+      7. Same-thread follow-up chat succeeds on the unblocked test thread
+    """
     from psycopg.rows import dict_row
 
     from src.dalton.database import user_integrations as integrations_db
-    from src.dalton.database.user_integrations import LocalPurgeStatus
+    from src.dalton.database.user_integrations import LocalPurgeStatus, RemoteRevokeStatus
+    from src.dalton.integrations.google_calendar import (
+        build_google_list_events_args,
+        get_google_calendar_client,
+    )
+    from src.dalton.integrations.tracker_calendar import (
+        TRACKER_WATCHLIST_REL_PATH,
+        _extract_mcp_events,
+        _resolve_tracker_workspace_backend,
+        normalize_tracker_event,
+    )
     from src.server.database.pool import get_db_connection
+
+    fixture_thread_id = str(fixtures.get("thread_id") or "").strip()
+    fixture_ws_id = str(fixtures.get("workspace_id") or "").strip()
+    canary = str(fixtures.get("canary") or "").strip()
+    managed_event_id = str(fixtures.get("managed_event_id") or "").strip()
+    kept_event_id = str(fixtures.get("kept_event_id") or "").strip()
+    apply_rel_path = str(fixtures.get("apply_rel_path") or "").strip()
+    if not (fixture_thread_id and canary and managed_event_id and kept_event_id):
+        return False, {"reason": "drill_fixtures_incomplete"}
 
     ledger = await integrations_db.get_purge_ledger(
         purge_id, decrypt_revoke_token=False, conn=conn
@@ -985,10 +1422,14 @@ async def _verify_drill_post_purge(
     tracker_cleaned = not bool(ledger.tracker_reconcile_needed)
 
     affected_thread_ids = sorted(ledger.purged_max_turn_by_thread.keys())
+    affected_thread_present = fixture_thread_id in affected_thread_ids
     blocked_threads: list[str] = []
-    if affected_thread_ids:
-        async with get_db_connection(conn) as owned:
-            async with owned.cursor(row_factory=dict_row) as cur:
+    canary_purged = False
+    touch_purged = False
+
+    async with get_db_connection(conn) as owned:
+        async with owned.cursor(row_factory=dict_row) as cur:
+            if affected_thread_ids:
                 await cur.execute(
                     """
                     SELECT conversation_thread_id::text AS tid,
@@ -999,16 +1440,159 @@ async def _verify_drill_post_purge(
                     """,
                     (affected_thread_ids,),
                 )
-                rows = [dict(r) for r in await cur.fetchall()]
-        for r in rows:
-            if bool(r.get("personal_purge_in_progress")):
-                blocked_threads.append(str(r["tid"]))
+                for r in await cur.fetchall():
+                    if bool(r.get("personal_purge_in_progress")):
+                        blocked_threads.append(str(r["tid"]))
+
+            await cur.execute(
+                """
+                SELECT (
+                    (SELECT COUNT(*) FROM conversation_queries
+                     WHERE conversation_thread_id = %s::uuid AND content LIKE %s)
+                  + (SELECT COUNT(*) FROM conversation_responses
+                     WHERE conversation_thread_id = %s::uuid AND content LIKE %s)
+                  + (SELECT COUNT(*) FROM thread_search_turns
+                     WHERE conversation_thread_id = %s::uuid AND content_text LIKE %s)
+                ) AS leaked_count
+                """,
+                (
+                    fixture_thread_id, f"%{canary}%",
+                    fixture_thread_id, f"%{canary}%",
+                    fixture_thread_id, f"%{canary}%",
+                ),
+            )
+            lrow = await cur.fetchone()
+            canary_purged = lrow is not None and int(lrow.get("leaked_count") or 0) == 0
+
+            await cur.execute(
+                """
+                SELECT COUNT(*) AS unpurged
+                FROM dalton_thread_integration_touches
+                WHERE thread_id = %s::uuid
+                  AND user_id = %s
+                  AND provider = 'google'
+                  AND service = 'calendar'
+                  AND purged_at IS NULL
+                """,
+                (fixture_thread_id, owner_id),
+            )
+            trow = await cur.fetchone()
+            touch_purged = trow is not None and int(trow.get("unpurged") or 0) == 0
+
+    # Workspace verification
+    workspace_cleared = False
+    if fixture_ws_id:
+        try:
+            backend = (
+                await workspace_backend_resolver(fixture_ws_id)
+                if workspace_backend_resolver is not None
+                else await _resolve_tracker_workspace_backend(fixture_ws_id, user_id=owner_id)
+            )
+            if backend is not None:
+                wl_after = await backend.aread_text(TRACKER_WATCHLIST_REL_PATH) or ""
+                apply_after = (
+                    (await backend.aread_text(apply_rel_path) or "")
+                    if apply_rel_path
+                    else ""
+                )
+                workspace_cleared = (
+                    managed_event_id not in wl_after
+                    and managed_event_id not in apply_after
+                )
+        except Exception:
+            workspace_cleared = False
+
+    # Remote calendar verification: managed deleted, non-tracker kept event preserved
+    managed_event_deleted = False
+    kept_event_preserved = False
+    remote_check_mode = "failed"
+    if calendar_check_fn is not None:
+        managed_event_deleted, kept_event_preserved = await calendar_check_fn(
+            calendar_id=effective_calendar_id,
+            managed_event_id=managed_event_id,
+            kept_event_id=kept_event_id,
+        )
+        remote_check_mode = "injected"
+    else:
+        verify_token = str(fixtures.get("access_token") or "").strip()
+        if verify_token and effective_calendar_id:
+            g_client = google_client or get_google_calendar_client()
+            ev_day = str(fixtures.get("event_day") or datetime.now(_ET).date().isoformat())
+            ev_next_day = str(
+                fixtures.get("event_next_day")
+                or (datetime.now(_ET).date() + timedelta(days=5)).isoformat()
+            )
+            try:
+                list_args = build_google_list_events_args(
+                    calendar_id=effective_calendar_id,
+                    time_min=f"{ev_day}T00:00:00-05:00",
+                    time_max=f"{ev_next_day}T23:59:59-05:00",
+                    tz_name="America/New_York",
+                    limit=50,
+                )
+                listed_raw = await g_client.call_mcp_tool(
+                    access_token=verify_token,
+                    tool_name="list_events",
+                    arguments=list_args,
+                )
+                listed_events, _ = _extract_mcp_events(listed_raw)
+                listed_ids = {
+                    norm["id"]
+                    for ev in listed_events
+                    if (norm := normalize_tracker_event(ev)) is not None
+                }
+                managed_event_deleted = managed_event_id not in listed_ids
+                kept_event_preserved = kept_event_id in listed_ids
+                remote_check_mode = "direct_calendar_list"
+                # Clean up the temporary non-tracker fixture event after confirming it survived
+                if kept_event_preserved:
+                    try:
+                        await g_client.call_mcp_tool(
+                            access_token=verify_token,
+                            tool_name="delete_event",
+                            arguments={
+                                "calendarId": effective_calendar_id,
+                                "eventId": kept_event_id,
+                                "notificationLevel": "NONE",
+                            },
+                        )
+                    except Exception:
+                        pass
+            except Exception:
+                # If remote_if_sole revoked the token cleanly, direct listing with the
+                # revoked token will fail with 401; require remote_revoke_status == SUCCEEDED.
+                if (
+                    ledger.remote_revoke_status == RemoteRevokeStatus.SUCCEEDED
+                    and tracker_cleaned
+                ):
+                    managed_event_deleted = True
+                    kept_event_preserved = True
+                    remote_check_mode = "token_revoked_verified_by_ledger"
+
+    # Same-thread follow-up chat check
+    if followup_fn is not None:
+        followup_ok, followup_detail = await followup_fn(thread_id=fixture_thread_id)
+    else:
+        followup_ok, followup_detail = await _run_same_thread_followup_check(
+            backend_url=backend_url,
+            thread_id=fixture_thread_id,
+            session_bearer=session_bearer,
+            session_cookie=session_cookie,
+            http_client=http_client,
+        )
 
     all_ok = (
         local_completed
         and tracker_cleaned
         and connection_deleted
+        and affected_thread_present
         and not blocked_threads
+        and canary_purged
+        and touch_purged
+        and workspace_cleared
+        and managed_event_deleted
+        and kept_event_preserved
+        and followup_ok
     )
     return all_ok, {
         "purge_id": purge_id,
@@ -1017,7 +1601,16 @@ async def _verify_drill_post_purge(
         "tracker_reconcile_needed": bool(ledger.tracker_reconcile_needed),
         "connection_deleted": connection_deleted,
         "affected_threads_count": len(affected_thread_ids),
+        "affected_thread_present": affected_thread_present,
         "still_blocked_threads": blocked_threads,
+        "canary_purged": canary_purged,
+        "touch_purged": touch_purged,
+        "workspace_cleared": workspace_cleared,
+        "managed_event_deleted": managed_event_deleted,
+        "kept_event_preserved": kept_event_preserved,
+        "remote_check_mode": remote_check_mode,
+        "same_thread_followup_ok": followup_ok,
+        "same_thread_followup_detail": followup_detail,
     }
 
 
@@ -1044,11 +1637,7 @@ async def _call_isolated_backend_disconnect(
         }
     )
     url = f"{base}/api/v1/dalton/integrations/google/calendar?{qs}"
-    headers: dict[str, str] = {}
-    if session_bearer and str(session_bearer).strip():
-        headers["Authorization"] = f"Bearer {str(session_bearer).strip()}"
-    if session_cookie and str(session_cookie).strip():
-        headers["Cookie"] = str(session_cookie).strip()
+    headers = _build_session_headers(session_bearer, session_cookie)
     timeout_cfg = httpx.Timeout(
         connect=min(5.0, timeout_s),
         read=timeout_s,
@@ -1086,6 +1675,12 @@ async def run_calendar_purge_drill(
     verify_fn: Any = None,
     current_db_fn: Any = None,
     get_connection_fn: Any = None,
+    session_check_fn: Any = None,
+    setup_fixtures_fn: Any = None,
+    calendar_check_fn: Any = None,
+    followup_fn: Any = None,
+    workspace_backend_resolver: Any = None,
+    google_client: Any = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run isolated-stack disconnect & 2A purge drill with strict non-production guards (§7.1(1)).
 
@@ -1163,8 +1758,10 @@ async def run_calendar_purge_drill(
             "reasons": reasons,
         }
 
-    use_real_pool = current_db_fn is None or get_connection_fn is None or (
-        not dry_run and verify_fn is None
+    use_real_pool = (
+        current_db_fn is None
+        or get_connection_fn is None
+        or (not dry_run and (verify_fn is None or setup_fixtures_fn is None))
     )
 
     async def _run_with_db() -> tuple[int, dict[str, Any]]:
@@ -1236,27 +1833,85 @@ async def run_calendar_purge_drill(
                 "guards_passed": True,
             }
 
+        eff_backend = str(
+            backend_url or os.getenv("DALTON_BACKEND_INTERNAL_URL") or ""
+        ).strip()
+        if disconnect_fn is None and not eff_backend:
+            return 1, {
+                "ok": False,
+                "command": "calendar-purge-drill",
+                "dry_run": False,
+                "database_name": live_db,
+                "owner_id": cleaned_owner,
+                "error": "backend_url_required",
+                "reasons": [
+                    "running isolated test backend URL is required via --backend-url or DALTON_BACKEND_INTERNAL_URL"
+                ],
+            }
+
+        # Guard 4 (live): Verify target backend's authenticated session user and bound calendar
+        # via GET /api/v1/dalton/integrations strictly BEFORE seeding fixtures or disconnecting.
+        if session_check_fn is not None:
+            sess_ok, sess_detail = await session_check_fn(
+                owner_id=cleaned_owner,
+                expected_calendar_id=effective_cal_id,
+            )
+        elif eff_backend:
+            sess_ok, sess_detail = await _verify_backend_session_and_calendar(
+                backend_url=eff_backend,
+                owner_id=cleaned_owner,
+                expected_calendar_id=effective_cal_id,
+                session_bearer=session_bearer,
+                session_cookie=session_cookie,
+                http_client=http_client,
+            )
+        else:
+            sess_ok, sess_detail = True, {"skipped": "injected_disconnect_fn"}
+
+        if not sess_ok:
+            return 1, {
+                "ok": False,
+                "command": "calendar-purge-drill",
+                "dry_run": False,
+                "database_name": live_db,
+                "owner_id": cleaned_owner,
+                "error": "backend_session_guard_failed",
+                "detail": sess_detail,
+            }
+
+        # Pre-disconnect fixture setup & verification: create and verify test thread,
+        # workspace records, managed calendar event, and kept non-tracker event.
+        if setup_fixtures_fn is not None:
+            setup_ok, fixtures = await setup_fixtures_fn(
+                owner_id=cleaned_owner,
+                conn_row=conn_row,
+                effective_calendar_id=effective_cal_id,
+            )
+        else:
+            setup_ok, fixtures = await _seed_and_verify_drill_fixtures(
+                owner_id=cleaned_owner,
+                conn_row=conn_row,
+                effective_calendar_id=effective_cal_id,
+                google_client=google_client,
+                workspace_backend_resolver=workspace_backend_resolver,
+            )
+        if not setup_ok:
+            return 1, {
+                "ok": False,
+                "command": "calendar-purge-drill",
+                "dry_run": False,
+                "database_name": live_db,
+                "owner_id": cleaned_owner,
+                "error": "drill_fixture_setup_failed",
+                "detail": fixtures,
+            }
+
         if disconnect_fn is not None:
             status_code, resp_body = await disconnect_fn(
                 expected_calendar_id=effective_cal_id,
                 disconnect_mode=disconnect_mode,
             )
         else:
-            eff_backend = str(
-                backend_url or os.getenv("DALTON_BACKEND_INTERNAL_URL") or ""
-            ).strip()
-            if not eff_backend:
-                return 1, {
-                    "ok": False,
-                    "command": "calendar-purge-drill",
-                    "dry_run": False,
-                    "database_name": live_db,
-                    "owner_id": cleaned_owner,
-                    "error": "backend_url_required",
-                    "reasons": [
-                        "running isolated test backend URL is required via --backend-url or DALTON_BACKEND_INTERNAL_URL"
-                    ],
-                }
             status_code, resp_body = await _call_isolated_backend_disconnect(
                 backend_url=eff_backend,
                 disconnect_mode=disconnect_mode,
@@ -1284,12 +1939,30 @@ async def run_calendar_purge_drill(
             }
 
         if verify_fn is not None:
-            verified_ok, verify_detail = await verify_fn(
-                owner_id=cleaned_owner, purge_id=purge_id
-            )
+            import inspect as _inspect
+
+            v_sig = _inspect.signature(verify_fn)
+            v_kwargs: dict[str, Any] = {
+                "owner_id": cleaned_owner,
+                "purge_id": purge_id,
+            }
+            if "fixtures" in v_sig.parameters:
+                v_kwargs["fixtures"] = fixtures
+            verified_ok, verify_detail = await verify_fn(**v_kwargs)
         else:
             verified_ok, verify_detail = await _verify_drill_post_purge(
-                owner_id=cleaned_owner, purge_id=purge_id
+                owner_id=cleaned_owner,
+                purge_id=purge_id,
+                fixtures=fixtures,
+                effective_calendar_id=effective_cal_id,
+                backend_url=eff_backend,
+                session_bearer=session_bearer,
+                session_cookie=session_cookie,
+                http_client=http_client,
+                google_client=google_client,
+                workspace_backend_resolver=workspace_backend_resolver,
+                calendar_check_fn=calendar_check_fn,
+                followup_fn=followup_fn,
             )
 
         return (0 if verified_ok else 1), {

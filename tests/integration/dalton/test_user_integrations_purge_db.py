@@ -240,6 +240,8 @@ async def _open_wired_live_pool(
             await conn.execute(
                 """
                 TRUNCATE TABLE
+                    dalton_conversation_digest_versions,
+                    dalton_conversation_cards,
                     dalton_integration_webhook_events,
                     dalton_integration_purge_ledger,
                     dalton_thread_integration_touches,
@@ -2413,3 +2415,208 @@ async def test_concurrent_two_ledgers_same_thread_union_redaction_and_gen_plus_f
         assert msgs_v2["ca0"].content == "public answer t0"
         for mid in ("cm1", "ca1", "cm2", "ca2"):
             assert msgs_v2[mid].content == PURGED_PLACEHOLDER
+
+
+# ---------------------------------------------------------------------------
+# 16. Real PostgreSQL concurrent same-member purges + digest version/lease fencing (d065)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reject_stale_writer(
+    gws_live_pool,
+):
+    """Real PostgreSQL test for d065 ``dalton_conversation_digest_versions``:
+    1. Two concurrent purges for the same member retract distinct cards on the same ``date_et``
+       and run real ``render_and_write_conversation_digests`` with ``_DigestWriteGuard`` against
+       a shared fake sandbox backend and real ``workspace_files`` table; final sandbox file and
+       ``workspace_files`` row contain ONLY the surviving card and ``rendered_version == version``.
+    2. A stale writer whose lease expired and was superseded by a newer clean write is atomically
+       rejected BEFORE writing the sandbox file or updating ``workspace_files``.
+    """
+    from src.dalton.conversations import render as render_mod
+
+    uid, wid_home, tid_a = await _seed_user_ws_thread(gws_live_pool)
+    tid_b = str(uuid.uuid4())
+    tid_keep = str(uuid.uuid4())
+    async with gws_live_pool.connection() as conn:
+        await conn.execute(
+            "UPDATE workspaces SET name = 'Home', layout_origin = 'home' WHERE workspace_id = %s::uuid",
+            (wid_home,),
+        )
+        for tid_extra in (tid_b, tid_keep):
+            await conn.execute(
+                """
+                INSERT INTO conversation_threads (conversation_thread_id, workspace_id, thread_index)
+                VALUES (%s::uuid, %s::uuid, 1)
+                """,
+                (tid_extra, wid_home),
+            )
+        today_row = await (await conn.execute("SELECT CURRENT_DATE::text")).fetchone()
+        today_str = str(today_row[0])
+
+    r_a = await _seed_turn(gws_live_pool, thread_id=tid_a, turn_index=0, user_text="cal touch")
+    r_b = await _seed_turn(gws_live_pool, thread_id=tid_b, turn_index=0, user_text="mail touch")
+
+    cal = await ui_db.upsert_connection(
+        user_id=uid,
+        provider="feishu",
+        service="calendar",
+        oauth_client_id="cli_d065_cal",
+        provider_account_id="ou-d065-1",
+        granted_scopes="offline_access",
+        access_token="at-d065-cal",
+        refresh_token="rt-d065-cal",
+    )
+    mail = await ui_db.upsert_connection(
+        user_id=uid,
+        provider="feishu",
+        service="mail",
+        oauth_client_id="cli_d065_mail",
+        provider_account_id="ou-d065-1",
+        granted_scopes="offline_access",
+        access_token="at-d065-mail",
+        refresh_token="rt-d065-mail",
+    )
+    await ui_db.record_touch(
+        thread_id=tid_a,
+        response_id=r_a,
+        provider="feishu",
+        service="calendar",
+        auth_epoch=cal.auth_epoch,
+        turn_index=0,
+        user_id=uid,
+        provider_account_id="ou-d065-1",
+    )
+    await ui_db.record_touch(
+        thread_id=tid_b,
+        response_id=r_b,
+        provider="feishu",
+        service="mail",
+        auth_epoch=mail.auth_epoch,
+        turn_index=0,
+        user_id=uid,
+        provider_account_id="ou-d065-1",
+    )
+
+    digest_path = render_mod.topic_conversation_path(today_str)
+    await _seed_conversation_card(
+        gws_live_pool, card_id="card-d065-a", thread_id=tid_a, workspace_id=wid_home, claim="SECRET_CAL_A"
+    )
+    await _seed_conversation_card(
+        gws_live_pool, card_id="card-d065-b", thread_id=tid_b, workspace_id=wid_home, claim="SECRET_MAIL_B"
+    )
+    await _seed_conversation_card(
+        gws_live_pool, card_id="card-d065-keep", thread_id=tid_keep, workspace_id=wid_home, claim="PUBLIC_KEEP_ONLY"
+    )
+    async with gws_live_pool.connection() as conn:
+        await conn.execute(
+            """
+            UPDATE dalton_conversation_cards
+            SET rendered_locations = %s
+            WHERE card_id = ANY(%s::text[])
+            """,
+            (
+                Jsonb([{"target": "home", "workspace_id": wid_home, "path": digest_path}]),
+                ["card-d065-a", "card-d065-b", "card-d065-keep"],
+            ),
+        )
+
+    class _MemBackend:
+        def __init__(self) -> None:
+            self.files: dict[str, str] = {}
+
+        async def awrite_text(self, rel_path: str, text: str) -> bool:
+            await asyncio.sleep(0.03)
+            self.files[rel_path] = text
+            return True
+
+        async def aexecute(self, _cmd: str) -> SimpleNamespace:
+            return SimpleNamespace(exit_code=0)
+
+    mem_backend = _MemBackend()
+
+    async def _resolve_mem_backend(_ws_id: str, *, user_id: str | None = None) -> _MemBackend:
+        return mem_backend
+
+    p1 = await begin_disconnect(uid, "feishu", "calendar")
+    p2 = await begin_disconnect(uid, "feishu", "mail")
+
+    with patch.object(
+        render_mod,
+        "_resolve_workspace_backend",
+        create_autospec(render_mod._resolve_workspace_backend, side_effect=_resolve_mem_backend),
+    ):
+        res1, res2 = await asyncio.gather(
+            finish_disconnect_locked(p1),
+            finish_disconnect_locked(p2),
+        )
+
+    assert res1 is not None and res1.local_purge_status == LocalPurgeStatus.COMPLETED
+    assert res2 is not None and res2.local_purge_status == LocalPurgeStatus.COMPLETED
+
+    # Both sandbox file and workspace_files DB index must contain ONLY PUBLIC_KEEP_ONLY.
+    final_file = mem_backend.files.get(digest_path, "")
+    assert "PUBLIC_KEEP_ONLY" in final_file
+    assert "SECRET_CAL_A" not in final_file
+    assert "SECRET_MAIL_B" not in final_file
+
+    async with gws_live_pool.connection() as conn:
+        wf_row = await (
+            await conn.execute(
+                """
+                SELECT content_text
+                FROM workspace_files
+                WHERE workspace_id = %s::uuid AND file_path = %s
+                """,
+                (wid_home, digest_path),
+            )
+        ).fetchone()
+        assert wf_row is not None
+        assert "PUBLIC_KEEP_ONLY" in str(wf_row[0])
+        assert "SECRET_CAL_A" not in str(wf_row[0])
+        assert "SECRET_MAIL_B" not in str(wf_row[0])
+
+        ver_row = await (
+            await conn.execute(
+                """
+                SELECT version, rendered_version, writer_gen, inflight_until
+                FROM dalton_conversation_digest_versions
+                WHERE user_id = %s AND date_et = %s::date
+                """,
+                (uid, today_str),
+            )
+        ).fetchone()
+        assert ver_row is not None
+        cur_ver, cur_rendered, cur_wg, cur_inflight = ver_row
+        assert int(cur_ver) >= 2
+        assert int(cur_rendered) == int(cur_ver)
+        assert cur_inflight is None
+
+    # Part 2: Prove stale writer cannot overwrite newer clean digest after lease takeover
+    stale_guard = purge_mod._DigestWriteGuard(
+        user_id=uid,
+        date_et=today_str,
+        expected_version=int(cur_ver) - 1,
+        writer_gen=max(1, int(cur_wg) - 1),
+        lease_seconds=30,
+    )
+    with pytest.raises(render_mod.StaleDigestWriteError):
+        await render_mod.write_conversation_file_to_backend(
+            wid_home,
+            digest_path,
+            "STALE OVERWRITE WITH SECRET_CAL_A",
+            backend=mem_backend,
+            write_guard=stale_guard,
+            date_et=today_str,
+        )
+    assert "SECRET_CAL_A" not in mem_backend.files[digest_path]
+    async with gws_live_pool.connection() as conn:
+        wf_after = await (
+            await conn.execute(
+                "SELECT content_text FROM workspace_files WHERE workspace_id = %s::uuid AND file_path = %s",
+                (wid_home, digest_path),
+            )
+        ).fetchone()
+        assert wf_after is not None
+        assert "SECRET_CAL_A" not in str(wf_after[0])

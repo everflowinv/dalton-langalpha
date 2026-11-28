@@ -22,6 +22,7 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from datetime import datetime
 import logging
+import os
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -58,7 +59,6 @@ from src.dalton.deployment_credentials.catalog import (
 from src.dalton.deployment_credentials.snapshot import get_credential_group
 from src.dalton.integrations.constants import (
     DEFAULT_INTEGRATIONS_RETURN_TO,
-    FEISHU_MAIL_SEND_SCOPE,
     GOOGLE_GMAIL_DRAFT_SCOPES,
     OAUTH_STATE_TTL_SECONDS,
     PERSONAL_INTEGRATION_CONNECTOR_SPECS,
@@ -86,6 +86,7 @@ from src.dalton.services.integration_revoke import (
     schedule_background_remote_revokes,
 )
 from src.dalton.services.user_integrations_lifecycle import (
+    DisconnectTargetMismatchError,
     IntegrationNotFoundError,
     MissingRefreshTokenOnAccountSwitchError,
     begin_disconnect,
@@ -257,6 +258,15 @@ class RedactedIntegrationsRoute(APIRoute):
                     content={
                         "code": "missing_refresh_token_on_account_switch",
                         "message": "切换账号时未获得新的刷新令牌，已保留原账号连接不变。",
+                    },
+                    headers=_NO_STORE_HEADERS,
+                )
+            except DisconnectTargetMismatchError:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "code": "disconnect_target_mismatch",
+                        "message": "Integration target identity or calendar ID did not match.",
                     },
                     headers=_NO_STORE_HEADERS,
                 )
@@ -497,6 +507,7 @@ async def list_personal_integrations_endpoint(
     return JSONResponse(
         status_code=200,
         content={
+            "user_id": session.user_id,
             "connectors": connectors,
             "connections": [_serialize_connection(c) for c in connections],
             "active_purges": [_serialize_purge_ledger(p) for p in active_purges],
@@ -522,6 +533,12 @@ async def authorize_personal_integration_endpoint(
         norm_provider, norm_service, mode="connect"
     )
     req = body or AuthorizeIntegrationRequest()
+    if req.allow_send_mail:
+        raise PersonalIntegrationError(
+            "当前阶段飞书邮箱仅支持只读授权，暂不开放发信权限。",
+            code="feishu_mail_send_not_enabled",
+            status_code=400,
+        )
     started = await start_oauth_authorization(
         user_id=session.user_id,
         provider=norm_provider,
@@ -707,17 +724,11 @@ async def update_personal_integration_preferences_endpoint(
                 status_code=400,
             )
     if patch.get("allow_send_mail") is True:
-        if norm_provider != "feishu" or norm_service != "mail":
-            raise PersonalIntegrationError(
-                "allow_send_mail only applies to feishu/mail.",
-                code="invalid_preference",
-            )
-        if FEISHU_MAIL_SEND_SCOPE not in granted_set:
-            raise PersonalIntegrationError(
-                "Current Feishu mail grant does not include send scope; please re-authorize.",
-                code="missing_required_scopes",
-                status_code=400,
-            )
+        raise PersonalIntegrationError(
+            "当前阶段飞书邮箱仅支持只读授权，暂不开放发信权限。",
+            code="feishu_mail_send_not_enabled",
+            status_code=400,
+        )
 
     merged = dict(row.preferences or {})
     for k, v in patch.items():
@@ -736,6 +747,21 @@ async def update_personal_integration_preferences_endpoint(
     )
 
 
+_PROD_TRACKER_CALENDAR_OWNER_ID = "991a99ad-8ff2-4bd8-bf08-e5963a248798"
+
+
+async def _query_backend_current_database() -> str:
+    from psycopg.rows import dict_row
+
+    from src.server.database.pool import get_db_connection
+
+    async with get_db_connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute("SELECT current_database() AS db")
+            row = await cur.fetchone()
+            return str(row["db"]).strip() if row and row.get("db") else ""
+
+
 @router.delete("/{provider}/{service}")
 async def disconnect_personal_integration_service_endpoint(
     provider: str,
@@ -752,15 +778,6 @@ async def disconnect_personal_integration_service_endpoint(
         norm_provider, norm_service, mode="manage", has_existing_records=has_existing
     )
 
-    effective_mode = "local_only" if norm_provider == "feishu" else mode
-    purge_id = await begin_disconnect(
-        session.user_id,
-        norm_provider,
-        norm_service,
-        trigger_reason=TriggerReason.USER_DISCONNECT,
-        remote_mode=effective_mode,
-    )
-    revoker = get_router_remote_revoker() if norm_provider == "google" else None
     bound_cal_id = (
         expected_calendar_id.strip()
         if norm_provider == "google"
@@ -769,6 +786,58 @@ async def disconnect_personal_integration_service_endpoint(
         and expected_calendar_id.strip()
         else None
     )
+    if bound_cal_id is not None:
+        # Drill-bound disconnect guard: verify backend DB is *_test, session is not the
+        # immutable production tracker owner, and target calendar is allowed BEFORE any
+        # connection mutation or purge ledger registration.
+        live_db = await _query_backend_current_database()
+        if not live_db or not live_db.endswith("_test"):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "drill_requires_test_database",
+                    "message": "expected_calendar_id 演练断开仅允许在测试库（*_test）上执行。",
+                },
+            )
+        if session.user_id.strip().lower() == _PROD_TRACKER_CALENDAR_OWNER_ID.lower():
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "drill_refuses_prod_owner",
+                    "message": "拒绝在生产财报属主会话上执行演练断开。",
+                },
+            )
+        prod_cal = os.getenv("DALTON_PROD_GCAL_CALENDAR_ID", "").strip()
+        if prod_cal and bound_cal_id == prod_cal:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "drill_refuses_prod_calendar",
+                    "message": "拒绝针对生产日历执行演练断开。",
+                },
+            )
+        raw_allow = os.getenv("DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS", "").strip()
+        if raw_allow:
+            allowed_cals = {p.strip() for p in raw_allow.split(",") if p.strip()}
+            if allowed_cals and bound_cal_id not in allowed_cals:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "drill_calendar_not_in_allowlist",
+                        "message": "目标日历未登记在 DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS 白名单中。",
+                    },
+                )
+
+    effective_mode = "local_only" if norm_provider == "feishu" else mode
+    purge_id = await begin_disconnect(
+        session.user_id,
+        norm_provider,
+        norm_service,
+        trigger_reason=TriggerReason.USER_DISCONNECT,
+        remote_mode=effective_mode,
+        expected_tracker_calendar_id=bound_cal_id,
+    )
+    revoker = get_router_remote_revoker() if norm_provider == "google" else None
     finished = await finish_disconnect(
         purge_id,
         revoker=revoker,

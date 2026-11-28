@@ -37,8 +37,20 @@ def upgrade() -> None:
         )
         """
     )
+    op.execute(
+        """
+        ALTER TABLE dalton_integration_purge_ledger
+        ADD COLUMN IF NOT EXISTS tracker_calendar_id TEXT NULL
+        """
+    )
 
 
 def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
+    op.execute(
+        """
+        ALTER TABLE dalton_integration_purge_ledger
+        DROP COLUMN IF EXISTS tracker_calendar_id
+        """
+    )
     op.execute("DROP TABLE IF EXISTS dalton_conversation_digest_versions")
