@@ -11,6 +11,7 @@ and ``repr()`` never print plaintext or raw ciphertext tokens.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -30,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 VALID_PROVIDERS: frozenset[str] = frozenset({"google", "feishu"})
 VALID_SERVICES: frozenset[str] = frozenset({"calendar", "mail"})
+TRACKER_CONTEXT_LEDGER_KEY = "_tracker_context"
 
 _GOOGLE_PROJECT_PREFIX_RE = re.compile(r"^(\d+)-")
 
@@ -230,6 +232,15 @@ class PurgeLedgerRow:
     revoke_inflight_until: datetime | None = None
     local_purge_attempt_gen: int = 0
     local_purge_inflight_until: datetime | None = None
+
+    @property
+    def tracker_calendar_id(self) -> str | None:
+        """Historical ``tracker_calendar_id`` bound on the disconnected connection row, if recorded."""
+        ctx = (self.purged_max_turn_by_thread or {}).get(TRACKER_CONTEXT_LEDGER_KEY)
+        if isinstance(ctx, Mapping):
+            val = str(ctx.get("tracker_calendar_id") or "").strip()
+            return val or None
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2522,6 +2533,59 @@ async def update_connection_preferences(
                 RETURNING {_INTEGRATION_META_COLS}
                 """,
                 (Jsonb(preferences), user_id, provider, service),
+            )
+            row = await cur.fetchone()
+    return _row_to_integration(dict(row)) if row is not None else None
+
+
+async def patch_connection_preferences(
+    user_id: str,
+    provider: str,
+    service: str,
+    *,
+    patch: dict[str, Any],
+    expected_auth_epoch: int | None = None,
+    expected_oauth_client_id: str | None = None,
+    expected_provider_account_id: str | None = None,
+    conn: Any = None,
+) -> IntegrationRow | None:
+    """Atomically merge ONLY the keys in ``patch`` into ``preferences`` via PostgreSQL JSONB ``||``.
+
+    Never reads and rewrites unrelated preference keys (so concurrent downgrades of
+    ``tracker_calendar_write_authorized`` or scope-converged flags are never clobbered).
+    Optionally fences the update on ``(oauth_client_id, provider_account_id, auth_epoch)``.
+    """
+    clauses = [
+        "user_id = %(user_id)s",
+        "provider = %(provider)s",
+        "service = %(service)s",
+    ]
+    params: dict[str, Any] = {
+        "patch": Jsonb(patch),
+        "user_id": user_id,
+        "provider": provider,
+        "service": service,
+    }
+    if expected_auth_epoch is not None:
+        clauses.append("auth_epoch = %(expected_auth_epoch)s")
+        params["expected_auth_epoch"] = int(expected_auth_epoch)
+    if expected_oauth_client_id is not None:
+        clauses.append("oauth_client_id = %(expected_oauth_client_id)s")
+        params["expected_oauth_client_id"] = str(expected_oauth_client_id)
+    if expected_provider_account_id is not None:
+        clauses.append("provider_account_id = %(expected_provider_account_id)s")
+        params["expected_provider_account_id"] = str(expected_provider_account_id)
+    async with get_db_connection(conn) as db_conn:
+        async with db_conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                f"""
+                UPDATE dalton_user_integrations
+                SET preferences = COALESCE(preferences, '{{}}'::jsonb) || %(patch)s::jsonb,
+                    updated_at = NOW()
+                WHERE {' AND '.join(clauses)}
+                RETURNING {_INTEGRATION_META_COLS}
+                """,
+                params,
             )
             row = await cur.fetchone()
     return _row_to_integration(dict(row)) if row is not None else None

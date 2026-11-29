@@ -301,7 +301,7 @@ def test_forged_pat_oauth_and_cli_tokens_are_401_in_supabase_mode(
     monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
     monkeypatch.setattr(api_utils, "HOST_MODE", "oss")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-    monkeypatch.setattr(pats, "AUTH_SERVICE_URL", "")
+    monkeypatch.setattr(pats, "PLATFORM_SERVICE_URL", "")
     monkeypatch.setattr(oauth_resource, "OAUTH_RESOURCE_ISSUER", ISSUER)
     monkeypatch.setattr(oauth_resource, "OAUTH_RESOURCE_JWKS_URL", JWKS_URL)
     monkeypatch.setattr(oauth_resource, "OAUTH_RESOURCE_AUDIENCES", (AUDIENCE,))

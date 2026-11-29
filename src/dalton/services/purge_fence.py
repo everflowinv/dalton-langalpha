@@ -508,6 +508,48 @@ async def read_thread_purge_state(
     )
 
 
+async def is_thread_purging_for_read(
+    thread_id: str,
+    *,
+    conn: Any = None,
+) -> bool:
+    """Return True if ``thread_id`` is currently undergoing a personal integration purge.
+
+    Used by lazy fork task-lane reads/copies (``CarriedLane.readable``) to avoid
+    reading unpurged personal data from a source thread mid-purge. Gracefully
+    returns False when Dalton is disabled, ``conn`` is a test double, or the DB
+    pool is uninitialized.
+    """
+    if not is_dalton_enabled():
+        return False
+    if conn is not None and _is_scripted_mock_conn(conn):
+        return False
+    tid = normalize_uuid(thread_id)
+    if tid is None:
+        return False
+    try:
+        async with get_db_connection(conn) as db_conn:
+            async with db_conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    SELECT personal_purge_in_progress
+                    FROM conversation_threads
+                    WHERE conversation_thread_id = %s::uuid
+                    """,
+                    (tid,),
+                )
+                row = await cur.fetchone()
+            if row is None:
+                return False
+            return bool(row["personal_purge_in_progress"]) or await _has_running_purge_touch(
+                db_conn, tid
+            )
+    except RuntimeError as exc:
+        if _is_uninitialized_pool_error(exc):
+            return False
+        raise
+
+
 async def read_expected_purge_generation(
     thread_id: str,
     *,

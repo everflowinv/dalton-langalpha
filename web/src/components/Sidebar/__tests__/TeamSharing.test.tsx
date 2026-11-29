@@ -889,6 +889,7 @@ describe('Dalton Team Sharing', () => {
         setScopeDir: vi.fn(),
         onTargetHandled,
         teamReadOnly: panelResult.current.panelAccess.teamReadOnly,
+        drive: false,
       }),
     );
 
@@ -975,6 +976,7 @@ describe('Dalton Team Sharing', () => {
         setScopeDir: vi.fn(),
         onTargetHandled,
         teamReadOnly: true,
+        drive: false,
       }),
     );
 
@@ -1046,6 +1048,7 @@ describe('Dalton Team Sharing', () => {
         setScopeDir: vi.fn(),
         onTargetMemoHandled,
         teamReadOnly: true,
+        drive: false,
       }),
     );
     expect(openMemoTab).not.toHaveBeenCalled();

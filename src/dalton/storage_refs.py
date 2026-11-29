@@ -56,6 +56,7 @@ from src.dalton.storage_bucket_rules import (
     RULE_ID_TRANSCRIPTION_AUDIO_EXPIRE,
     TRANSCRIPTION_AUDIO_EXPIRE_DAYS,
     is_key_covered_by_transcription_audio_expire_rule,
+    managed_transcription_audio_expire_prefix,
 )
 from src.dalton.storage_keys import storage_user_id
 from src.server.database.pool import get_db_connection, open_session_connection
@@ -2616,9 +2617,11 @@ class ExpiredByRuleObject:
     consumer: str
     rule_id: str = RULE_ID_TRANSCRIPTION_AUDIO_EXPIRE
     row_id: str = ""
+    expected_size: int | None = None
+    expected_sha256: str | None = None
 
-    def to_dict(self) -> dict[str, str]:
-        out = {
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
             "bucket": self.bucket,
             "key": self.key,
             "consumer": self.consumer,
@@ -2626,16 +2629,28 @@ class ExpiredByRuleObject:
         }
         if self.row_id:
             out["row_id"] = self.row_id
+        if self.expected_size is not None:
+            out["expected_size"] = int(self.expected_size)
+        if self.expected_sha256 is not None:
+            out["expected_sha256"] = str(self.expected_sha256).strip().lower()
         return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ExpiredByRuleObject:
+        raw_size = data.get("expected_size")
+        raw_sha = data.get("expected_sha256")
         return cls(
             bucket=str(data.get("bucket") or "").strip(),
             key=str(data.get("key") or "").strip().lstrip("/"),
             consumer=str(data.get("consumer") or "").strip(),
             rule_id=str(data.get("rule_id") or RULE_ID_TRANSCRIPTION_AUDIO_EXPIRE).strip(),
             row_id=str(data.get("row_id") or "").strip(),
+            expected_size=int(raw_size) if raw_size is not None else None,
+            expected_sha256=(
+                str(raw_sha).strip().lower()
+                if isinstance(raw_sha, str) and raw_sha.strip()
+                else None
+            ),
         )
 
 
@@ -2767,6 +2782,11 @@ class ReconcileIssue:
         }
 
 
+OFFLINE_REFS_JSON_NO_EXPIRED_EXEMPTION_NOTE = (
+    "离线校验不做过期豁免，需要豁免时请用连接恢复后数据库的校验方式"
+)
+
+
 @dataclass(frozen=True)
 class ReconcileReport:
     """Outcome of reconciling a snapshot reference inventory against archived objects & ASR jobs."""
@@ -2779,6 +2799,7 @@ class ReconcileReport:
     skipped_pending: dict[str, int] = field(default_factory=dict)
     known_missing: tuple[ReconcileIssue, ...] = ()
     expired_by_rule: tuple[ReconcileIssue, ...] = ()
+    notes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2790,6 +2811,7 @@ class ReconcileReport:
             "known_missing_count": len(self.known_missing),
             "expired_by_rule_count": len(self.expired_by_rule),
             "skipped_pending": dict(self.skipped_pending),
+            "notes": list(self.notes),
             "errors": [e.to_dict() for e in self.errors],
             "warnings": [w.to_dict() for w in self.warnings],
             "known_missing": [k.to_dict() for k in self.known_missing],
@@ -3655,6 +3677,12 @@ async def enumerate_snapshot_refs(
                                 consumer="dalton_transcription_jobs",
                                 rule_id=RULE_ID_TRANSCRIPTION_AUDIO_EXPIRE,
                                 row_id=jid_s,
+                                expected_size=int(sz) if sz is not None else None,
+                                expected_sha256=(
+                                    str(sha).strip().lower()
+                                    if isinstance(sha, str) and sha.strip()
+                                    else None
+                                ),
                             )
                         )
                         continue
@@ -4027,10 +4055,70 @@ def _is_sdk_exception(exc: BaseException) -> bool:
     return isinstance(getattr(exc, "response", None), Mapping)
 
 
+_MANAGED_EXPIRED_BY_RULE_CONSUMERS: dict[str, str] = {
+    RULE_ID_TRANSCRIPTION_AUDIO_EXPIRE: "dalton_transcription_jobs",
+}
+
+
+def _is_eligible_expired_by_rule_entry(
+    *,
+    bucket: str,
+    key: str,
+    consumer: str,
+    row_id: str,
+    rule_id: str,
+    bucket_targets: Mapping[str, tuple[str, str]] | None = None,
+) -> bool:
+    """Return True iff an ``expired_by_rule_objects`` entry is covered by a managed expiration rule.
+
+    Validates all four invariants:
+    1. Managed expiration rule ID (currently ``dalton-transcription-audio-expire``).
+    2. Reference identity: expected ``consumer`` and non-empty ``row_id``.
+    3. Bucket role: must match the configured secondary ``asr`` bucket and never ``main``.
+    4. Key prefix: must sit under ``<asr_prefix>transcriptions/<non-empty>``.
+    """
+    if not bucket or not key:
+        return False
+    expected_consumer = _MANAGED_EXPIRED_BY_RULE_CONSUMERS.get(rule_id)
+    if expected_consumer is None:
+        return False
+    if consumer != expected_consumer or not row_id:
+        return False
+    if rule_id == RULE_ID_TRANSCRIPTION_AUDIO_EXPIRE:
+        if bucket_targets is not None:
+            main_target = bucket_targets.get("main")
+            main_bucket = main_target[0].strip() if main_target and main_target[0] else ""
+            if main_bucket and bucket == main_bucket:
+                return False
+            asr_target = bucket_targets.get("asr")
+            if asr_target is None or not asr_target[0] or bucket != asr_target[0].strip():
+                return False
+            asr_prefix = asr_target[1]
+            rule_prefix = managed_transcription_audio_expire_prefix(asr_prefix)
+            if not (key.startswith(rule_prefix) and len(key) > len(rule_prefix)):
+                return False
+            return is_key_covered_by_transcription_audio_expire_rule(
+                key,
+                bucket_role=ROLE_SECONDARY,
+                key_prefix=asr_prefix,
+            )
+        parts = key.split("/")
+        return "transcriptions" in parts[:-1] and bool(parts[-1])
+    return False
+
+
 def _index_expired_by_rule_objects(
     expired_by_rule_objects: Sequence[Any] | None,
+    *,
+    bucket_targets: Mapping[str, tuple[str, str]] | None = None,
+    require_eligible: bool = True,
 ) -> dict[tuple[str, str], list[tuple[str, str, str]]]:
-    """Index expired-by-rule entries by ``(bucket, key) -> [(consumer, row_id, rule_id), ...]``."""
+    """Index expired-by-rule entries by ``(bucket, key) -> [(consumer, row_id, rule_id), ...]``.
+
+    When ``require_eligible=True`` (the default), only entries passing
+    :func:`_is_eligible_expired_by_rule_entry` (managed rule ID, secondary bucket role,
+    managed key prefix, and row-level reference identity) are included in the exemption index.
+    """
     out: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
     if not expired_by_rule_objects:
         return out
@@ -4039,24 +4127,129 @@ def _index_expired_by_rule_objects(
         key = ""
         consumer = ""
         row_id = ""
-        rule_id = RULE_ID_TRANSCRIPTION_AUDIO_EXPIRE
+        rule_id = ""
         if isinstance(item, Mapping):
             bucket = str(item.get("bucket") or "").strip()
             key = str(item.get("key") or "").strip().lstrip("/")
             consumer = str(item.get("consumer") or "").strip()
             row_id = str(item.get("row_id") or "").strip()
-            rule_id = str(item.get("rule_id") or RULE_ID_TRANSCRIPTION_AUDIO_EXPIRE).strip()
+            rule_id = str(item.get("rule_id") or "").strip()
         elif hasattr(item, "bucket") and hasattr(item, "key"):
             bucket = str(getattr(item, "bucket") or "").strip()
             key = str(getattr(item, "key") or "").strip().lstrip("/")
             consumer = str(getattr(item, "consumer", "") or "").strip()
             row_id = str(getattr(item, "row_id", "") or "").strip()
-            rule_id = str(
-                getattr(item, "rule_id", RULE_ID_TRANSCRIPTION_AUDIO_EXPIRE)
-                or RULE_ID_TRANSCRIPTION_AUDIO_EXPIRE
-            ).strip()
-        if bucket and key:
-            out.setdefault((bucket, key), []).append((consumer, row_id, rule_id))
+            rule_id = str(getattr(item, "rule_id", "") or "").strip()
+        if not bucket or not key:
+            continue
+        if require_eligible and not _is_eligible_expired_by_rule_entry(
+            bucket=bucket,
+            key=key,
+            consumer=consumer,
+            row_id=row_id,
+            rule_id=rule_id,
+            bucket_targets=bucket_targets,
+        ):
+            continue
+        rec = (consumer, row_id, rule_id)
+        bucket_entries = out.setdefault((bucket, key), [])
+        if rec not in bucket_entries:
+            bucket_entries.append(rec)
+    return out
+
+
+def _find_matching_expired_registration(
+    expired_by_rule_index: Mapping[tuple[str, str], Sequence[tuple[str, str, str]]],
+    *,
+    bucket: str,
+    key: str,
+    consumer: str = "",
+    row_id: str = "",
+    rule_id: str = "",
+) -> tuple[str, str, str, str, str] | None:
+    """Return canonical matched registration ``(bucket, key, consumer, row_id, rule_id)``.
+
+    Never treats a missing ``consumer`` or ``row_id`` in the registration as a wildcard.
+    """
+    entries = expired_by_rule_index.get((bucket, key))
+    if not entries:
+        return None
+    for exp_consumer, exp_row_id, exp_rule_id in entries:
+        if not exp_consumer or not exp_row_id or not exp_rule_id:
+            continue
+        if consumer != exp_consumer:
+            continue
+        if row_id != exp_row_id:
+            continue
+        if rule_id and rule_id != exp_rule_id:
+            continue
+        return (bucket, key, exp_consumer, exp_row_id, exp_rule_id)
+    return None
+
+
+def _find_matching_expired_rule_id(
+    expired_by_rule_index: Mapping[tuple[str, str], Sequence[tuple[str, str, str]]],
+    *,
+    bucket: str,
+    key: str,
+    consumer: str = "",
+    row_id: str = "",
+    rule_id: str = "",
+) -> str | None:
+    """Return the matched managed ``rule_id`` if ``(bucket, key)`` matches a registered expired entry."""
+    matched = _find_matching_expired_registration(
+        expired_by_rule_index,
+        bucket=bucket,
+        key=key,
+        consumer=consumer,
+        row_id=row_id,
+        rule_id=rule_id,
+    )
+    return matched[4] if matched is not None else None
+
+
+def _index_expired_by_rule_expectations(
+    expired_by_rule_objects: Sequence[Any] | None,
+) -> dict[tuple[str, str, str, str, str], tuple[int | None, str | None]]:
+    """Map ``(bucket, key, consumer, row_id, rule_id) -> (expected_size, expected_sha256)``."""
+    out: dict[tuple[str, str, str, str, str], tuple[int | None, str | None]] = {}
+    if not expired_by_rule_objects:
+        return out
+    for item in expired_by_rule_objects:
+        if isinstance(item, Mapping):
+            bucket = str(item.get("bucket") or "").strip()
+            key = str(item.get("key") or "").strip().lstrip("/")
+            consumer = str(item.get("consumer") or "").strip()
+            row_id = str(item.get("row_id") or "").strip()
+            rule_id = str(item.get("rule_id") or "").strip()
+            raw_size = item.get("expected_size")
+            raw_sha = item.get("expected_sha256")
+        elif hasattr(item, "bucket") and hasattr(item, "key"):
+            bucket = str(getattr(item, "bucket") or "").strip()
+            key = str(getattr(item, "key") or "").strip().lstrip("/")
+            consumer = str(getattr(item, "consumer", "") or "").strip()
+            row_id = str(getattr(item, "row_id", "") or "").strip()
+            rule_id = str(getattr(item, "rule_id", "") or "").strip()
+            raw_size = getattr(item, "expected_size", None)
+            raw_sha = getattr(item, "expected_sha256", None)
+        else:
+            continue
+        if not (bucket and key and consumer and row_id and rule_id):
+            continue
+        exp_size = int(raw_size) if raw_size is not None else None
+        exp_sha = (
+            str(raw_sha).strip().lower()
+            if isinstance(raw_sha, str) and raw_sha.strip()
+            else None
+        )
+        if exp_size is None and exp_sha is None:
+            continue
+        ident = (bucket, key, consumer, row_id, rule_id)
+        prev_size, prev_sha = out.get(ident, (None, None))
+        out[ident] = (
+            exp_size if exp_size is not None else prev_size,
+            exp_sha if exp_sha is not None else prev_sha,
+        )
     return out
 
 
@@ -4065,27 +4258,19 @@ def _validate_and_extract_expired_by_rule(
     manifest_path: Path,
     manifest_data: Mapping[str, Any],
     backup_set_path: Path | None = None,
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     """Return expired-by-rule objects strictly from this backup set's manifest.
 
-    Excludes any object actually present in ``manifest_data['objects']`` and verifies
-    that ``backup_set_path`` (when provided) does not inject extra foreign entries.
+    Entries in ``expired_by_rule_objects`` are allowed to overlap with
+    ``manifest_data['objects']`` (an audio object eligible under the 7-day
+    lifecycle rule may still be present in MinIO when the backup runs, and is
+    treated as expired / allowed to be absent during restore verification).
+    Verifies that ``backup_set_path`` (when provided) does not inject extra
+    foreign entries that are absent from the manifest's ``expired_by_rule_objects``.
     """
-    raw_manifest_objects = manifest_data.get("objects")
-    manifest_present_pairs: set[tuple[str, str]] = set()
-    if isinstance(raw_manifest_objects, list):
-        for entry in raw_manifest_objects:
-            if not isinstance(entry, Mapping):
-                continue
-            b = str(entry.get("bucket") or "").strip()
-            k = str(entry.get("key") or "").strip().lstrip("/")
-            if b and k:
-                manifest_present_pairs.add((b, k))
-
     raw_manifest_exp = manifest_data.get("expired_by_rule_objects")
-    manifest_exp_list: list[dict[str, str]] = []
-    manifest_exp_seen: set[tuple[str, str, str, str]] = set()
-    manifest_exp_pairs: set[tuple[str, str]] = set()
+    manifest_exp_list: list[dict[str, Any]] = []
+    manifest_exp_seen: set[tuple[str, str, str, str, str]] = set()
     if isinstance(raw_manifest_exp, list):
         for item in raw_manifest_exp:
             if not isinstance(item, Mapping):
@@ -4094,18 +4279,21 @@ def _validate_and_extract_expired_by_rule(
             k = str(item.get("key") or "").strip().lstrip("/")
             c = str(item.get("consumer") or "").strip()
             rid = str(item.get("row_id") or "").strip()
-            rule_id = str(item.get("rule_id") or RULE_ID_TRANSCRIPTION_AUDIO_EXPIRE).strip()
+            rule_id = str(item.get("rule_id") or "").strip()
+            raw_size = item.get("expected_size")
+            raw_sha = item.get("expected_sha256")
             if not b or not k:
                 continue
-            if (b, k) in manifest_present_pairs:
-                continue
-            dedup = (b, k, c, rid)
+            dedup = (b, k, c, rid, rule_id)
             if dedup not in manifest_exp_seen:
                 manifest_exp_seen.add(dedup)
-                manifest_exp_pairs.add((b, k))
-                rec = {"bucket": b, "key": k, "consumer": c, "rule_id": rule_id}
+                rec: dict[str, Any] = {"bucket": b, "key": k, "consumer": c, "rule_id": rule_id}
                 if rid:
                     rec["row_id"] = rid
+                if raw_size is not None:
+                    rec["expected_size"] = int(raw_size)
+                if isinstance(raw_sha, str) and raw_sha.strip():
+                    rec["expected_sha256"] = raw_sha.strip().lower()
                 manifest_exp_list.append(rec)
 
     if backup_set_path is not None:
@@ -4114,16 +4302,201 @@ def _validate_and_extract_expired_by_rule(
             raise ValueError("backup-set JSON must be an object")
         raw_set_exp = set_data.get("expired_by_rule_objects")
         if isinstance(raw_set_exp, list):
-            set_exp_pairs = _index_known_missing_objects(raw_set_exp)
-            extra_in_set = sorted(set_exp_pairs - manifest_exp_pairs)
+            manifest_exact_by_identity: dict[tuple[str, str, str, str], set[str]] = {}
+            for rec in manifest_exp_list:
+                ident = (rec["bucket"], rec["key"], rec["consumer"], rec.get("row_id", ""))
+                manifest_exact_by_identity.setdefault(ident, set()).add(rec["rule_id"])
+            extra_in_set: list[str] = []
+            for item in raw_set_exp:
+                if not isinstance(item, Mapping):
+                    continue
+                b = str(item.get("bucket") or "").strip()
+                k = str(item.get("key") or "").strip().lstrip("/")
+                c = str(item.get("consumer") or "").strip()
+                rid = str(item.get("row_id") or "").strip()
+                rule_id = str(item.get("rule_id") or "").strip()
+                if not b or not k:
+                    continue
+                reg_rules = manifest_exact_by_identity.get((b, k, c, rid))
+                matched = bool(reg_rules) and (
+                    not rule_id or rule_id in reg_rules
+                )
+                if not matched:
+                    label = f"{b}/{k}" + (f" (row_id={rid})" if rid else "")
+                    if label not in extra_in_set:
+                        extra_in_set.append(label)
             if extra_in_set:
-                sample = ", ".join(f"{b}/{k}" for b, k in extra_in_set[:5])
+                sample = ", ".join(sorted(extra_in_set)[:5])
                 raise ValueError(
                     "backup-set expired_by_rule_objects contains entries not registered in "
                     f"manifest: {sample}"
                 )
 
     return manifest_exp_list
+
+
+def _validate_refs_json_expired_by_rule(
+    inventory: SnapshotRefInventory,
+    registered_expired_by_rule: Sequence[Mapping[str, Any]],
+    *,
+    bucket_targets: Mapping[str, tuple[str, str]] | None = None,
+) -> None:
+    """Validate that every expired item declared in ``--refs-json`` is registered in backup set metadata.
+
+    Prevents ``--refs-json`` from silently skipping references by marking them as expired
+    (via ``expired_by_rule_objects`` or ``skipped_expired``) when the backup set's own
+    metadata did not record an eligible row-level registration in ``expired_by_rule_objects``.
+    Deduplicates strictly by the matched canonical manifest registration so an entry lacking
+    row-level identity (``consumer``, ``row_id``) can never justify multiple row-level exemptions.
+    """
+    reg_index = _index_expired_by_rule_objects(
+        registered_expired_by_rule,
+        bucket_targets=bucket_targets,
+        require_eligible=True,
+    )
+    unregistered: list[str] = []
+    verified_regs_by_consumer: dict[str, set[tuple[str, str, str, str, str]]] = {}
+
+    for item in inventory.expired_by_rule_objects:
+        b = str(item.bucket or "").strip()
+        k = str(item.key or "").strip().lstrip("/")
+        c = str(item.consumer or "").strip()
+        rid = str(item.row_id or "").strip()
+        rule_id = str(item.rule_id or "").strip()
+        matched_reg = (
+            _find_matching_expired_registration(
+                reg_index,
+                bucket=b,
+                key=k,
+                consumer=c,
+                row_id=rid,
+                rule_id=rule_id,
+            )
+            if (b and k and c and rid)
+            else None
+        )
+        if matched_reg is None:
+            label = f"{b}/{k}" if (b and k) else f"<invalid:{b!r}/{k!r}>"
+            if rid:
+                label = f"{label} (row_id={rid})"
+            unregistered.append(label)
+        else:
+            matched_consumer = matched_reg[2]
+            verified_regs_by_consumer.setdefault(matched_consumer, set()).add(matched_reg)
+
+    if unregistered:
+        sample = ", ".join(sorted(set(unregistered))[:5])
+        raise ValueError(
+            "--refs-json expired_by_rule_objects contains entries not registered in "
+            f"backup set metadata: {sample}"
+        )
+
+    for consumer, raw_count in sorted(inventory.skipped_expired.items()):
+        count = int(raw_count)
+        if count <= 0:
+            continue
+        clean_consumer = str(consumer or "").strip()
+        listed = len(verified_regs_by_consumer.get(clean_consumer, ()))
+        if listed < count:
+            raise ValueError(
+                f"--refs-json skipped_expired[{clean_consumer!r}]={count} exceeds verified "
+                f"expired_by_rule_objects entries ({listed}); all skipped expired items must "
+                "be registered in backup set metadata"
+            )
+
+
+def _index_verified_row_references(
+    row_references: Sequence[ObjectReference | ExpiredByRuleObject | Mapping[str, Any]] | None,
+    *,
+    bucket_targets: Mapping[str, tuple[str, str]],
+) -> tuple[
+    dict[tuple[str, str, str, str], tuple[int | None, str | None]],
+    dict[tuple[str, str], set[tuple[str, str]]],
+]:
+    """Index independent row-level references into verified ``(consumer, row_id, bucket, full_key)`` bindings.
+
+    Returns ``(exemptable_bindings, all_row_keys)`` where:
+    - ``exemptable_bindings`` maps ``(consumer, row_id, bucket, full_key) -> (expected_size, expected_sha256)``
+      for non-invalid, non-``require_present`` rows that can confirm an expired-by-rule exemption.
+    - ``all_row_keys`` maps ``(consumer, row_id) -> {(bucket, full_key), ...}`` across ALL valid rows
+      (including ``require_present=True`` rows) so cross-row misbinding conflicts are detected.
+    """
+    bindings: dict[tuple[str, str, str, str], tuple[int | None, str | None]] = {}
+    row_keys: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    if not row_references:
+        return bindings, row_keys
+
+    for item in row_references:
+        consumer = ""
+        row_id = ""
+        bucket = ""
+        full_key = ""
+        expected_size: int | None = None
+        expected_sha256: str | None = None
+        require_present = False
+        check_mode = "strict"
+
+        if isinstance(item, ObjectReference):
+            if item.check_mode == "invalid":
+                continue
+            target = bucket_targets.get(item.bucket_role)
+            if target is None or not target[0]:
+                continue
+            consumer = str(item.consumer or "").strip()
+            row_id = str(item.row_id or "").strip()
+            bucket = str(target[0]).strip()
+            full_key = _apply_bucket_prefix(item.object_key, target[1])
+            expected_size = int(item.expected_size) if item.expected_size is not None else None
+            expected_sha256 = (
+                str(item.expected_sha256).strip().lower()
+                if isinstance(item.expected_sha256, str) and item.expected_sha256.strip()
+                else None
+            )
+            require_present = bool(item.require_present)
+            check_mode = item.check_mode
+        elif isinstance(item, ExpiredByRuleObject):
+            consumer = str(item.consumer or "").strip()
+            row_id = str(item.row_id or "").strip()
+            bucket = str(item.bucket or "").strip()
+            full_key = str(item.key or "").strip().lstrip("/")
+            expected_size = int(item.expected_size) if item.expected_size is not None else None
+            expected_sha256 = (
+                str(item.expected_sha256).strip().lower()
+                if isinstance(item.expected_sha256, str) and item.expected_sha256.strip()
+                else None
+            )
+        elif isinstance(item, Mapping):
+            check_mode = str(item.get("check_mode") or "strict").strip()
+            if check_mode == "invalid":
+                continue
+            consumer = str(item.get("consumer") or "").strip()
+            row_id = str(item.get("row_id") or "").strip()
+            if item.get("bucket") and (item.get("key") or item.get("object_key")):
+                bucket = str(item.get("bucket") or "").strip()
+                full_key = str(item.get("key") or item.get("object_key") or "").strip().lstrip("/")
+            elif item.get("bucket_role") and item.get("object_key"):
+                target = bucket_targets.get(str(item.get("bucket_role") or "").strip())
+                if target is None or not target[0]:
+                    continue
+                bucket = str(target[0]).strip()
+                full_key = _apply_bucket_prefix(str(item.get("object_key") or ""), target[1])
+            raw_size = item.get("expected_size")
+            raw_sha = item.get("expected_sha256")
+            expected_size = int(raw_size) if raw_size is not None else None
+            expected_sha256 = (
+                str(raw_sha).strip().lower()
+                if isinstance(raw_sha, str) and raw_sha.strip()
+                else None
+            )
+            require_present = bool(item.get("require_present", False))
+
+        if not (consumer and row_id and bucket and full_key):
+            continue
+        row_keys.setdefault((consumer, row_id), set()).add((bucket, full_key))
+        if not require_present and check_mode != "invalid":
+            bindings[(consumer, row_id, bucket, full_key)] = (expected_size, expected_sha256)
+
+    return bindings, row_keys
 
 
 def reconcile_inventory_against_manifest(
@@ -4137,9 +4510,11 @@ def reconcile_inventory_against_manifest(
     require_raw_response_job_ids: set[str] | frozenset[str] | None = None,
     known_missing_objects: Sequence[Any] | None = None,
     expired_by_rule_objects: Sequence[Any] | None = None,
+    row_references: Sequence[ObjectReference | ExpiredByRuleObject | Mapping[str, Any]] | None = None,
     target_s3_clients: Mapping[str, Any] | None = None,
     target_bucket_objects: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
     verify_target_buckets: bool = False,
+    allow_expired_exemption: bool = True,
     target_logger: logging.Logger | None = None,
 ) -> ReconcileReport:
     """Reconcile all snapshot consumer references against the archived object manifest & ASR jobs archive.
@@ -4155,22 +4530,87 @@ def reconcile_inventory_against_manifest(
       warnings rather than reconciliation errors.
     - When ``verify_target_buckets=True`` (or ``target_s3_clients`` / ``target_bucket_objects``
       is supplied), also queries the restore target bucket(s) and fails if ANY object present
-      in ``manifest_objects`` is missing or size-mismatched in the target bucket.
+      in ``manifest_objects`` is missing or size-mismatched in the target bucket unless
+      ``allow_expired_exemption=True`` AND a verified row-level binding from the DB snapshot
+      (``inventory.references``, ``inventory.expired_by_rule_objects``, or ``row_references``)
+      confirms the exact ``(consumer, row_id, bucket, full_key)`` matches a managed expiration
+      registration. Offline ``--refs-json`` verification sets ``allow_expired_exemption=False``
+      because it does not query the restored database and cannot prove row-level correspondence.
     """
     log = target_logger or logger
     index, duplicate_pairs = _index_manifest_objects_with_duplicates(manifest_objects)
-    # Only actual missing objects (not present in manifest_objects) can ever count as known missing
+    # Only actual missing objects (not present in manifest_objects) can ever count as known missing.
+    # Expired-by-rule objects ARE allowed to overlap with manifest_objects (still present in MinIO
+    # at snapshot time, yet covered by lifecycle expiration and allowed to be absent on restore).
     known_missing_set = _index_known_missing_objects(known_missing_objects) - set(index.keys())
-    expired_by_rule_index = {
-        pair: entries
-        for pair, entries in _index_expired_by_rule_objects(expired_by_rule_objects).items()
-        if pair not in index
-    }
+    expired_by_rule_index = _index_expired_by_rule_objects(
+        expired_by_rule_objects,
+        bucket_targets=bucket_targets,
+        require_eligible=True,
+    )
+    expired_manifest_expectations = _index_expired_by_rule_expectations(expired_by_rule_objects)
+    verified_extra_row_bindings, ref_keys_by_row = _index_verified_row_references(
+        row_references,
+        bucket_targets=bucket_targets,
+    )
+    for ref in inventory.references:
+        if ref.check_mode == "invalid":
+            continue
+        target = bucket_targets.get(ref.bucket_role)
+        if target is None or not target[0]:
+            continue
+        c = str(ref.consumer or "").strip()
+        rid = str(ref.row_id or "").strip()
+        b = str(target[0]).strip()
+        fk = _apply_bucket_prefix(ref.object_key, target[1])
+        if c and rid and b and fk:
+            ref_keys_by_row.setdefault((c, rid), set()).add((b, fk))
     errors: list[ReconcileIssue] = []
     warnings: list[ReconcileIssue] = []
     known_missing_issues: list[ReconcileIssue] = []
     expired_by_rule_issues: list[ReconcileIssue] = []
+    notes: list[str] = []
+    if not allow_expired_exemption:
+        notes.append(OFFLINE_REFS_JSON_NO_EXPIRED_EXEMPTION_NOTE)
     checked_refs = 0
+
+    def _verify_archived_size_and_sha(
+        *,
+        consumer: str,
+        row_id: str,
+        bucket_name: str,
+        full_key: str,
+        entry: Mapping[str, Any],
+        expected_size: int | None,
+        expected_sha256: str | None,
+    ) -> None:
+        actual_size = entry.get("size")
+        actual_sha = str(entry.get("archived_sha256") or entry.get("sha256") or "").strip().lower()
+        if expected_size is not None:
+            if actual_size is None or int(actual_size) != int(expected_size):
+                errors.append(
+                    ReconcileIssue(
+                        consumer=consumer,
+                        code="size_mismatch",
+                        row_id=row_id,
+                        object_key=f"{bucket_name}/{full_key}",
+                        detail=f"Object size mismatch (manifest={actual_size}, expected={expected_size})",
+                    )
+                )
+        if expected_sha256 is not None:
+            if actual_sha != expected_sha256.lower():
+                errors.append(
+                    ReconcileIssue(
+                        consumer=consumer,
+                        code="sha256_mismatch",
+                        row_id=row_id,
+                        object_key=f"{bucket_name}/{full_key}",
+                        detail=(
+                            f"Object SHA-256 mismatch "
+                            f"(archived_sha256={actual_sha!r}, expected={expected_sha256.lower()!r})"
+                        ),
+                    )
+                )
 
     for dup_bucket, dup_key in duplicate_pairs:
         errors.append(
@@ -4253,6 +4693,7 @@ def reconcile_inventory_against_manifest(
                     target_present[(tb, lk)] = lsz
 
     checked_target_pairs: set[tuple[str, str]] = set()
+    checked_ref_identities: set[tuple[str, str, str, str]] = set()
     for ref in inventory.references:
         checked_refs += 1
         if ref.check_mode == "invalid":
@@ -4298,17 +4739,17 @@ def reconcile_inventory_against_manifest(
                 warnings.append(km_issue)
                 known_missing_issues.append(km_issue)
                 continue
-            if not ref.require_present and (bucket_name, full_key) in expired_by_rule_index:
-                matched_rule_id = next(
-                    (
-                        exp_rule_id
-                        for exp_consumer, exp_row_id, exp_rule_id in expired_by_rule_index[
-                            (bucket_name, full_key)
-                        ]
-                        if (not exp_consumer or exp_consumer == ref.consumer)
-                        and (not exp_row_id or exp_row_id == ref.row_id)
-                    ),
-                    None,
+            if (
+                allow_expired_exemption
+                and not ref.require_present
+                and (bucket_name, full_key) in expired_by_rule_index
+            ):
+                matched_rule_id = _find_matching_expired_rule_id(
+                    expired_by_rule_index,
+                    bucket=bucket_name,
+                    key=full_key,
+                    consumer=ref.consumer,
+                    row_id=ref.row_id,
                 )
                 if matched_rule_id is not None:
                     expired_by_rule_issues.append(
@@ -4324,13 +4765,16 @@ def reconcile_inventory_against_manifest(
                         )
                     )
                     continue
+            missing_detail = "Referenced object is missing from backup manifest"
+            if not allow_expired_exemption:
+                missing_detail = f"{missing_detail} ({OFFLINE_REFS_JSON_NO_EXPIRED_EXEMPTION_NOTE})"
             errors.append(
                 ReconcileIssue(
                     consumer=ref.consumer,
                     code="missing_object",
                     row_id=ref.row_id,
                     object_key=f"{bucket_name}/{full_key}",
-                    detail="Referenced object is missing from backup manifest",
+                    detail=missing_detail,
                 )
             )
             continue
@@ -4338,18 +4782,49 @@ def reconcile_inventory_against_manifest(
         if check_target_buckets and bucket_name not in errored_target_buckets:
             checked_target_pairs.add((bucket_name, full_key))
             if (bucket_name, full_key) not in target_present:
-                errors.append(
-                    ReconcileIssue(
+                matched_rule_id = (
+                    _find_matching_expired_rule_id(
+                        expired_by_rule_index,
+                        bucket=bucket_name,
+                        key=full_key,
                         consumer=ref.consumer,
-                        code="missing_in_target_bucket",
                         row_id=ref.row_id,
-                        object_key=f"{bucket_name}/{full_key}",
-                        detail=(
-                            "Referenced object is present in backup manifest but missing "
-                            "from restore target bucket"
-                        ),
                     )
+                    if allow_expired_exemption and not ref.require_present
+                    else None
                 )
+                if matched_rule_id is not None:
+                    expired_by_rule_issues.append(
+                        ReconcileIssue(
+                            consumer=ref.consumer,
+                            code="expired_by_rule_object",
+                            row_id=ref.row_id,
+                            object_key=f"{bucket_name}/{full_key}",
+                            detail=(
+                                f"Referenced object was archived in manifest but is covered by "
+                                f"managed rule {matched_rule_id!r} (registered in manifest "
+                                "expired_by_rule_objects; allowed to be absent in restore target bucket)"
+                            ),
+                        )
+                    )
+                else:
+                    target_missing_detail = (
+                        "Referenced object is present in backup manifest but missing "
+                        "from restore target bucket"
+                    )
+                    if not allow_expired_exemption:
+                        target_missing_detail = (
+                            f"{target_missing_detail} ({OFFLINE_REFS_JSON_NO_EXPIRED_EXEMPTION_NOTE})"
+                        )
+                    errors.append(
+                        ReconcileIssue(
+                            consumer=ref.consumer,
+                            code="missing_in_target_bucket",
+                            row_id=ref.row_id,
+                            object_key=f"{bucket_name}/{full_key}",
+                            detail=target_missing_detail,
+                        )
+                    )
             elif (
                 ref.check_mode == "strict"
                 and entry.get("size") is not None
@@ -4372,10 +4847,8 @@ def reconcile_inventory_against_manifest(
         if ref.check_mode == "exists_only":
             continue
 
-        actual_size = entry.get("size")
-        actual_sha = str(entry.get("archived_sha256") or entry.get("sha256") or "").strip().lower()
-
         if ref.check_mode == "exists_warn_size":
+            actual_size = entry.get("size")
             if (
                 ref.expected_size is not None
                 and actual_size is not None
@@ -4402,46 +4875,233 @@ def reconcile_inventory_against_manifest(
             continue
 
         # Strict mode
-        if ref.expected_size is not None:
-            if actual_size is None or int(actual_size) != int(ref.expected_size):
-                errors.append(
-                    ReconcileIssue(
-                        consumer=ref.consumer,
-                        code="size_mismatch",
-                        row_id=ref.row_id,
-                        object_key=f"{bucket_name}/{full_key}",
-                        detail=f"Object size mismatch (manifest={actual_size}, expected={ref.expected_size})",
-                    )
+        checked_ref_identities.add((ref.consumer, ref.row_id, bucket_name, full_key))
+        _verify_archived_size_and_sha(
+            consumer=ref.consumer,
+            row_id=ref.row_id,
+            bucket_name=bucket_name,
+            full_key=full_key,
+            entry=entry,
+            expected_size=ref.expected_size,
+            expected_sha256=ref.expected_sha256,
+        )
+
+    # Reconcile snapshot-enumerated expired_by_rule_objects (e.g., from backup-time
+    # enumerate_snapshot_refs(..., skip_expired_asr=True) / --refs-json) whenever they
+    # overlap with archived manifest objects: verify exact row-level correspondence for
+    # target-bucket exemption AND still verify archived size & SHA-256.
+    for inv_exp in inventory.expired_by_rule_objects:
+        eb = str(inv_exp.bucket or "").strip()
+        ek = str(inv_exp.key or "").strip().lstrip("/")
+        ec = str(inv_exp.consumer or "").strip()
+        erid = str(inv_exp.row_id or "").strip()
+        erule = str(inv_exp.rule_id or "").strip()
+        if not (eb and ek):
+            continue
+        entry = index.get((eb, ek))
+        if entry is None:
+            continue
+        row_known_keys = ref_keys_by_row.get((ec, erid))
+        if row_known_keys is not None and (eb, ek) not in row_known_keys:
+            continue
+        checked_refs += 1
+        manifest_exp_size, manifest_exp_sha = (None, None)
+        matched_reg = None
+        if ec and erid and _is_eligible_expired_by_rule_entry(
+            bucket=eb,
+            key=ek,
+            consumer=ec,
+            row_id=erid,
+            rule_id=erule,
+            bucket_targets=bucket_targets,
+        ):
+            matched_reg = _find_matching_expired_registration(
+                expired_by_rule_index,
+                bucket=eb,
+                key=ek,
+                consumer=ec,
+                row_id=erid,
+                rule_id=erule,
+            )
+            if matched_reg is not None:
+                manifest_exp_size, manifest_exp_sha = expired_manifest_expectations.get(
+                    matched_reg, (None, None)
                 )
-        if ref.expected_sha256 is not None:
-            if actual_sha != ref.expected_sha256.lower():
-                errors.append(
-                    ReconcileIssue(
-                        consumer=ref.consumer,
-                        code="sha256_mismatch",
-                        row_id=ref.row_id,
-                        object_key=f"{bucket_name}/{full_key}",
-                        detail=(
-                            f"Object SHA-256 mismatch "
-                            f"(archived_sha256={actual_sha!r}, expected={ref.expected_sha256.lower()!r})"
-                        ),
+
+        if (
+            check_target_buckets
+            and eb not in errored_target_buckets
+            and (eb, ek) not in checked_target_pairs
+        ):
+            if (eb, ek) not in target_present:
+                if allow_expired_exemption and matched_reg is not None:
+                    checked_target_pairs.add((eb, ek))
+                    expired_by_rule_issues.append(
+                        ReconcileIssue(
+                            consumer=ec,
+                            code="expired_by_rule_object",
+                            row_id=erid,
+                            object_key=f"{eb}/{ek}",
+                            detail=(
+                                f"Snapshot expired object was archived in manifest and is covered by "
+                                f"managed rule {matched_reg[4]!r} (registered in manifest "
+                                "expired_by_rule_objects; allowed to be absent in restore target bucket)"
+                            ),
+                        )
                     )
+                elif not allow_expired_exemption:
+                    checked_target_pairs.add((eb, ek))
+                    errors.append(
+                        ReconcileIssue(
+                            consumer=ec or "restore_target_bucket",
+                            code="missing_in_target_bucket",
+                            row_id=erid or f"{eb}/{ek}",
+                            object_key=f"{eb}/{ek}",
+                            detail=(
+                                "Object present in backup manifest is missing from restore target bucket "
+                                f"({OFFLINE_REFS_JSON_NO_EXPIRED_EXEMPTION_NOTE})"
+                            ),
+                        )
+                    )
+            else:
+                checked_target_pairs.add((eb, ek))
+                if (
+                    entry.get("size") is not None
+                    and target_present[(eb, ek)] is not None
+                    and int(target_present[(eb, ek)]) != int(entry["size"])
+                ):
+                    errors.append(
+                        ReconcileIssue(
+                            consumer=ec or "restore_target_bucket",
+                            code="target_size_mismatch",
+                            row_id=erid or f"{eb}/{ek}",
+                            object_key=f"{eb}/{ek}",
+                            detail=(
+                                "Restore target bucket object size mismatch "
+                                f"(target={target_present[(eb, ek)]}, manifest={entry['size']})"
+                            ),
+                        )
+                    )
+
+        if (ec, erid, eb, ek) not in checked_ref_identities:
+            checked_ref_identities.add((ec, erid, eb, ek))
+            exp_size = (
+                inv_exp.expected_size if inv_exp.expected_size is not None else manifest_exp_size
+            )
+            exp_sha = (
+                inv_exp.expected_sha256
+                if inv_exp.expected_sha256 is not None
+                else manifest_exp_sha
+            )
+            _verify_archived_size_and_sha(
+                consumer=ec or "expired_by_rule_objects",
+                row_id=erid or f"{eb}/{ek}",
+                bucket_name=eb,
+                full_key=ek,
+                entry=entry,
+                expected_size=exp_size,
+                expected_sha256=exp_sha,
+            )
+            if (
+                inv_exp.expected_size is not None
+                and manifest_exp_size is not None
+                and int(inv_exp.expected_size) != int(manifest_exp_size)
+            ):
+                _verify_archived_size_and_sha(
+                    consumer=ec or "expired_by_rule_objects",
+                    row_id=erid or f"{eb}/{ek}",
+                    bucket_name=eb,
+                    full_key=ek,
+                    entry=entry,
+                    expected_size=manifest_exp_size,
+                    expected_sha256=None,
+                )
+            if (
+                inv_exp.expected_sha256 is not None
+                and manifest_exp_sha is not None
+                and inv_exp.expected_sha256.lower() != manifest_exp_sha.lower()
+            ):
+                _verify_archived_size_and_sha(
+                    consumer=ec or "expired_by_rule_objects",
+                    row_id=erid or f"{eb}/{ek}",
+                    bucket_name=eb,
+                    full_key=ek,
+                    entry=entry,
+                    expected_size=None,
+                    expected_sha256=manifest_exp_sha,
                 )
 
     # When verifying restore target buckets, ALSO check any manifest objects that were not
-    # directly covered by inventory.references (every object in the manifest MUST be restored).
+    # directly covered by inventory.references or inventory.expired_by_rule_objects.
+    # An expired-by-rule exemption is ONLY granted when independent row-level references
+    # confirm the exact (consumer, row_id, bucket, full_key) without cross-row conflict;
+    # whenever row-level correspondence cannot be confirmed, keep target-bucket existence check.
     if check_target_buckets:
         for (mb, mk), entry in sorted(index.items()):
             if mb in errored_target_buckets or (mb, mk) in checked_target_pairs:
                 continue
             if (mb, mk) not in target_present:
+                verified_match: tuple[str, str, str, int | None, str | None] | None = None
+                exp_entries = expired_by_rule_index.get((mb, mk))
+                if allow_expired_exemption and exp_entries:
+                    for exp_consumer, exp_row_id, exp_rule_id in exp_entries:
+                        row_known_keys = ref_keys_by_row.get((exp_consumer, exp_row_id))
+                        if row_known_keys is not None and (mb, mk) not in row_known_keys:
+                            continue
+                        binding_key = (exp_consumer, exp_row_id, mb, mk)
+                        if binding_key in verified_extra_row_bindings:
+                            b_size, b_sha = verified_extra_row_bindings[binding_key]
+                            m_size, m_sha = expired_manifest_expectations.get(
+                                (mb, mk, exp_consumer, exp_row_id, exp_rule_id),
+                                (None, None),
+                            )
+                            verified_match = (
+                                exp_consumer,
+                                exp_row_id,
+                                exp_rule_id,
+                                b_size if b_size is not None else m_size,
+                                b_sha if b_sha is not None else m_sha,
+                            )
+                            break
+                if verified_match is not None:
+                    exp_consumer, exp_row_id, exp_rule_id, exp_size, exp_sha = verified_match
+                    expired_by_rule_issues.append(
+                        ReconcileIssue(
+                            consumer=exp_consumer,
+                            code="expired_by_rule_object",
+                            row_id=exp_row_id,
+                            object_key=f"{mb}/{mk}",
+                            detail=(
+                                f"Manifest object is covered by managed expiration rule "
+                                f"{exp_rule_id!r} (verified row binding {exp_consumer}:{exp_row_id}; "
+                                "allowed to be absent in restore target bucket)"
+                            ),
+                        )
+                    )
+                    _verify_archived_size_and_sha(
+                        consumer=exp_consumer,
+                        row_id=exp_row_id,
+                        bucket_name=mb,
+                        full_key=mk,
+                        entry=entry,
+                        expected_size=exp_size,
+                        expected_sha256=exp_sha,
+                    )
+                    continue
+                fallback_missing_detail = (
+                    "Object present in backup manifest is missing from restore target bucket"
+                )
+                if not allow_expired_exemption:
+                    fallback_missing_detail = (
+                        f"{fallback_missing_detail} ({OFFLINE_REFS_JSON_NO_EXPIRED_EXEMPTION_NOTE})"
+                    )
                 errors.append(
                     ReconcileIssue(
                         consumer="restore_target_bucket",
                         code="missing_in_target_bucket",
                         row_id=f"{mb}/{mk}",
                         object_key=f"{mb}/{mk}",
-                        detail="Object present in backup manifest is missing from restore target bucket",
+                        detail=fallback_missing_detail,
                     )
                 )
             elif (
@@ -4620,6 +5280,7 @@ def reconcile_inventory_against_manifest(
         skipped_pending=dict(inventory.skipped_pending),
         known_missing=tuple(known_missing_issues),
         expired_by_rule=tuple(expired_by_rule_issues),
+        notes=tuple(notes),
     )
 
 
@@ -4929,7 +5590,7 @@ def main(argv: list[str] | None = None) -> int:
                 inventory = asyncio.run(_enum())
 
             known_missing_entries: list[dict[str, str]] = []
-            expired_by_rule_entries: list[dict[str, str]] = []
+            expired_by_rule_entries: list[dict[str, Any]] = []
             if isinstance(manifest_data, dict):
                 known_missing_entries = _validate_and_extract_known_missing(
                     manifest_path=manifest_path,
@@ -4943,6 +5604,13 @@ def main(argv: list[str] | None = None) -> int:
                 )
             elif args.backup_set:
                 raise ValueError("--backup-set requires a dict manifest JSON from the same backup set")
+
+            if args.refs_json:
+                _validate_refs_json_expired_by_rule(
+                    inventory,
+                    expired_by_rule_entries,
+                    bucket_targets=targets,
+                )
 
             target_clients: dict[str, Any] | None = None
             if args.verify_target_buckets:
@@ -4964,6 +5632,7 @@ def main(argv: list[str] | None = None) -> int:
                 expired_by_rule_objects=expired_by_rule_entries,
                 target_s3_clients=target_clients,
                 verify_target_buckets=bool(args.verify_target_buckets),
+                allow_expired_exemption=not bool(args.refs_json),
             )
             print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
             return EXIT_CLEAN if report.ok else EXIT_REFERENCES_FOUND

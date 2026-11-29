@@ -152,16 +152,22 @@ fi
 
 # Refuse to run if the target project already has containers or volumes so
 # `down -v` can never delete existing deployment data.
-existing_containers="$(docker ps -a -q --filter "label=com.docker.compose.project=${PROJECT_NAME}")"
-existing_volumes="$(docker volume ls -q --filter "label=com.docker.compose.project=${PROJECT_NAME}")"
+PREFLIGHT_LOG="${ARTIFACTS_DIR}/compose-preflight.txt"
+PREFLIGHT_LOG_NAME="$(basename "$PREFLIGHT_LOG")"
+set +e
+existing_containers="$(docker ps -a -q --filter "label=com.docker.compose.project=${PROJECT_NAME}" 2>>"$PREFLIGHT_LOG")"
+ps_rc=$?
+existing_volumes="$(docker volume ls -q --filter "label=com.docker.compose.project=${PROJECT_NAME}" 2>>"$PREFLIGHT_LOG")"
+vol_rc=$?
+set -e
+if [[ "$ps_rc" -ne 0 || "$vol_rc" -ne 0 ]]; then
+  echo "ERROR: Docker preflight check failed (ps_exit=${ps_rc}, volume_exit=${vol_rc}, log=${PREFLIGHT_LOG_NAME})" >&2
+  exit 1
+fi
 if [[ -n "$existing_containers" || -n "$existing_volumes" ]]; then
-  echo "ERROR: Compose project '${PROJECT_NAME}' already has existing Docker containers or volumes; refusing to run so existing deployment data is not deleted." >&2
-  if [[ -n "$existing_containers" ]]; then
-    echo "  Existing containers: $(printf '%s' "$existing_containers" | tr '\n' ' ')" >&2
-  fi
-  if [[ -n "$existing_volumes" ]]; then
-    echo "  Existing volumes: $(printf '%s' "$existing_volumes" | tr '\n' ' ')" >&2
-  fi
+  printf '=== preflight collision for %s ===\ncontainers:\n%s\nvolumes:\n%s\n' \
+    "$PROJECT_NAME" "$existing_containers" "$existing_volumes" >> "$PREFLIGHT_LOG"
+  echo "ERROR: Compose project '${PROJECT_NAME}' already has existing Docker containers or volumes; refusing to run so existing deployment data is not deleted (log=${PREFLIGHT_LOG_NAME})." >&2
   exit 1
 fi
 
@@ -198,9 +204,33 @@ compose_run() {
     "$@"
 }
 
+run_compose_logged() {
+  local mode="$1"
+  local label="$2"
+  shift 2
+  local ops_log="${ARTIFACTS_DIR}/compose-ops-${mode}.txt"
+  local ops_log_name
+  ops_log_name="$(basename "$ops_log")"
+  local op_start op_rc op_elapsed
+  op_start="$(date +%s)"
+  printf '\n=== docker compose %s (auth=%s) ===\n' "$label" "$mode" >> "$ops_log"
+  set +e
+  compose_run "$@" >> "$ops_log" 2>&1
+  op_rc=$?
+  set -e
+  op_elapsed=$(( $(date +%s) - op_start ))
+  if [[ "$op_rc" -ne 0 ]]; then
+    echo "ERROR: compose ${label} failed (auth=${mode}, exit=${op_rc}, elapsed=${op_elapsed}s, log=${ops_log_name})" >&2
+    return "$op_rc"
+  fi
+  echo "[run_checks] PASS compose ${label} (auth=${mode}, elapsed=${op_elapsed}s, log=${ops_log_name})"
+}
+
 collect_logs() {
   local mode="$1"
   local log_file="${ARTIFACTS_DIR}/compose-logs-${mode}.txt"
+  local log_name
+  log_name="$(basename "$log_file")"
   {
     echo "=== docker compose ps (auth=${mode}) ==="
     compose_run ps -a || true
@@ -208,35 +238,87 @@ collect_logs() {
     echo "=== docker compose logs (auth=${mode}) ==="
     compose_run logs --no-color --timestamps || true
   } > "$log_file" 2>&1 || true
-  echo "[run_checks] Saved stack logs to ${log_file}"
+  echo "[run_checks] Saved stack logs to ${log_name}"
 }
 
 verify_backend_auth_mode() {
   local expected_mode="$1"
-  local actual_mode
-  actual_mode="$(compose_run exec -T backend uv run --no-sync python -c \
+  local probe_log="${ARTIFACTS_DIR}/auth-probe-${expected_mode}.txt"
+  local probe_log_name
+  probe_log_name="$(basename "$probe_log")"
+  local probe_out_tmp
+  probe_out_tmp="$(mktemp "${TMPDIR:-/tmp}/run-checks-probe.XXXXXX")"
+  local probe_start probe_rc probe_elapsed raw_mode validated_mode
+  probe_start="$(date +%s)"
+  printf '\n=== auth-mode probe (expected=%s) ===\n' "$expected_mode" >> "$probe_log"
+  set +e
+  compose_run exec -T backend uv run --no-sync python -c \
     "from src.dalton.settings import get_dalton_auth_mode; print(get_dalton_auth_mode())" \
-    | tr -d '\r\n' | tail -n 1)"
-  if [[ "$actual_mode" != "$expected_mode" ]]; then
-    echo "ERROR: Backend DALTON_AUTH_MODE mismatch: expected '${expected_mode}', actual '${actual_mode}'" >&2
+    >"$probe_out_tmp" 2>>"$probe_log"
+  probe_rc=$?
+  set -e
+  cat "$probe_out_tmp" >> "$probe_log" 2>/dev/null || true
+  raw_mode="$(tr -d '\r' < "$probe_out_tmp" | awk 'NF { line = $0 } END { print line }')"
+  rm -f "$probe_out_tmp"
+  probe_elapsed=$(( $(date +%s) - probe_start ))
+  if [[ "$probe_rc" -ne 0 ]]; then
+    echo "ERROR: Backend DALTON_AUTH_MODE probe failed (expected=${expected_mode}, exit=${probe_rc}, elapsed=${probe_elapsed}s, log=${probe_log_name})" >&2
     return 1
   fi
-  echo "[run_checks] Verified backend active DALTON_AUTH_MODE=${actual_mode}"
+  case "$raw_mode" in
+    oss|local|supabase)
+      validated_mode="$raw_mode"
+      ;;
+    *)
+      validated_mode="unknown"
+      ;;
+  esac
+  if [[ "$validated_mode" != "$expected_mode" ]]; then
+    echo "ERROR: Backend DALTON_AUTH_MODE mismatch: expected '${expected_mode}', actual '${validated_mode}' (elapsed=${probe_elapsed}s, log=${probe_log_name})" >&2
+    return 1
+  fi
+  echo "[run_checks] Verified backend active DALTON_AUTH_MODE=${validated_mode} (elapsed=${probe_elapsed}s, log=${probe_log_name})"
   if [[ "$expected_mode" == "oss" ]]; then
-    local owner_secret_set
-    owner_secret_set="$(compose_run exec -T backend uv run --no-sync python -c \
+    local owner_out_tmp owner_start owner_rc owner_elapsed raw_owner owner_state
+    owner_out_tmp="$(mktemp "${TMPDIR:-/tmp}/run-checks-owner-probe.XXXXXX")"
+    owner_start="$(date +%s)"
+    printf '\n=== owner-secret probe (expected=oss) ===\n' >> "$probe_log"
+    set +e
+    compose_run exec -T backend uv run --no-sync python -c \
       "import os; print('1' if os.environ.get('LANGALPHA_OWNER_SECRET', '').strip() else '0')" \
-      | tr -d '\r\n' | tail -n 1)"
-    if [[ "$owner_secret_set" != "1" ]]; then
-      echo "ERROR: Backend container missing LANGALPHA_OWNER_SECRET for auth=oss" >&2
+      >"$owner_out_tmp" 2>>"$probe_log"
+    owner_rc=$?
+    set -e
+    cat "$owner_out_tmp" >> "$probe_log" 2>/dev/null || true
+    raw_owner="$(tr -d '\r' < "$owner_out_tmp" | awk 'NF { line = $0 } END { print line }')"
+    rm -f "$owner_out_tmp"
+    owner_elapsed=$(( $(date +%s) - owner_start ))
+    if [[ "$owner_rc" -ne 0 ]]; then
+      echo "ERROR: Backend LANGALPHA_OWNER_SECRET probe failed (exit=${owner_rc}, elapsed=${owner_elapsed}s, log=${probe_log_name})" >&2
       return 1
     fi
-    echo "[run_checks] Verified backend has LANGALPHA_OWNER_SECRET configured (value redacted)"
+    case "$raw_owner" in
+      1)
+        owner_state="configured"
+        ;;
+      0)
+        owner_state="missing"
+        ;;
+      *)
+        owner_state="unknown"
+        ;;
+    esac
+    if [[ "$owner_state" != "configured" ]]; then
+      echo "ERROR: Backend container LANGALPHA_OWNER_SECRET check failed (state=${owner_state}, elapsed=${owner_elapsed}s, log=${probe_log_name})" >&2
+      return 1
+    fi
+    echo "[run_checks] Verified backend LANGALPHA_OWNER_SECRET state=${owner_state} (elapsed=${owner_elapsed}s, log=${probe_log_name})"
   fi
 }
 
 OVERALL_RC=0
 STACK_CREATED=0
+LAST_AUTH_MODE=""
 
 while IFS=$'\t' read -r auth_mode scripts_rest; do
   [[ -z "$auth_mode" ]] && continue
@@ -254,11 +336,13 @@ while IFS=$'\t' read -r auth_mode scripts_rest; do
   if [[ "$auth_mode" == "oss" ]]; then
     export DALTON_ALLOW_DEV_OSS_AUTH=1
     export DALTON_AUTH_COOKIE_SECURE=""
-    export CI_GINLIX_DATA_URL=""
+    export CI_LANGALPHA_DATA_URL=""
     unset LANGALPHA_OWNER_SECRET || true
     # Generate a random LANGALPHA_OWNER_SECRET into .env (mode 0600, never printed)
     # so oss-group checks authenticate through Caddy edge via X-LangAlpha-Owner.
-    "$PYTHON_BIN" - "$CHECKS_DIR" "${WORK_DIR}/.env" <<'PY'
+    owner_init_log="${ARTIFACTS_DIR}/compose-ops-${auth_mode}.txt"
+    set +e
+    "$PYTHON_BIN" - "$CHECKS_DIR" "${WORK_DIR}/.env" >>"$owner_init_log" 2>&1 <<'PY'
 from pathlib import Path
 import sys
 
@@ -268,28 +352,35 @@ import _lib
 
 _lib.ensure_oss_owner_secret(env_path)
 PY
+    owner_init_rc=$?
+    set -e
+    if [[ "$owner_init_rc" -ne 0 ]]; then
+      echo "ERROR: Failed to configure LANGALPHA_OWNER_SECRET (exit=${owner_init_rc}, log=$(basename "$owner_init_log"))" >&2
+      exit 1
+    fi
     echo "[run_checks] Configured random LANGALPHA_OWNER_SECRET in .env for auth=oss (value not printed)."
   else
     export DALTON_ALLOW_DEV_OSS_AUTH=""
     export DALTON_AUTH_COOKIE_SECURE="false"
     export DALTON_OPERATOR_LLM_ENDPOINTS="${DALTON_OPERATOR_LLM_ENDPOINTS:-http://fake-llm:8099/v1}"
-    export CI_GINLIX_DATA_URL="${CI_GINLIX_DATA_URL:-http://header-echo:8098}"
+    export CI_LANGALPHA_DATA_URL="${CI_LANGALPHA_DATA_URL:-http://header-echo:8098}"
   fi
   export STANDALONE_AUTH_MODE="$auth_mode"
   export HOST_MODE="oss"
 
   # Only tear down stacks created by this run (when transitioning between auth groups).
   if [[ "$STACK_CREATED" -eq 1 ]]; then
-    compose_run down -v --remove-orphans || true
+    run_compose_logged "${LAST_AUTH_MODE:-$auth_mode}" "down" down -v --remove-orphans || true
     STACK_CREATED=0
   fi
 
   STACK_CREATED=1
-  if ! compose_run up -d; then
-    echo "ERROR: Failed to start compose stack for auth=${auth_mode}" >&2
+  LAST_AUTH_MODE="$auth_mode"
+  if ! run_compose_logged "$auth_mode" "up" up -d; then
+    echo "ERROR: Failed to start compose stack for auth=${auth_mode} (log=compose-ops-${auth_mode}.txt)" >&2
     collect_logs "$auth_mode"
     if [[ "$KEEP_UP" -eq 0 ]]; then
-      compose_run down -v --remove-orphans || true
+      run_compose_logged "$auth_mode" "down" down -v --remove-orphans || true
       STACK_CREATED=0
     fi
     exit 1
@@ -298,7 +389,7 @@ PY
   if ! verify_backend_auth_mode "$auth_mode"; then
     collect_logs "$auth_mode"
     if [[ "$KEEP_UP" -eq 0 ]]; then
-      compose_run down -v --remove-orphans || true
+      run_compose_logged "$auth_mode" "down" down -v --remove-orphans || true
       STACK_CREATED=0
     fi
     exit 1
@@ -307,21 +398,31 @@ PY
   IFS=$'\t' read -r -a check_scripts <<< "$scripts_rest"
   group_rc=0
   check_output_log="${ARTIFACTS_DIR}/check-output-${auth_mode}.txt"
+  check_output_name="$(basename "$check_output_log")"
   : > "$check_output_log"
   for script in "${check_scripts[@]}"; do
     [[ -z "$script" ]] && continue
-    echo "[run_checks] Running $(basename "$script") (auth=${auth_mode})..."
-    if ! "$PYTHON_BIN" "$script" 2>&1 | tee -a "$check_output_log"; then
-      echo "ERROR: Check failed: $script (auth=${auth_mode})" >&2
+    script_name="$(basename "$script")"
+    echo "[run_checks] Running ${script_name} (auth=${auth_mode}, log=${check_output_name})..."
+    printf '\n=== %s (auth=%s) ===\n' "$script_name" "$auth_mode" >> "$check_output_log"
+    script_start_ts="$(date +%s)"
+    set +e
+    "$PYTHON_BIN" "$script" >> "$check_output_log" 2>&1
+    script_rc=$?
+    set -e
+    script_elapsed=$(( $(date +%s) - script_start_ts ))
+    if [[ "$script_rc" -ne 0 ]]; then
+      echo "ERROR: Check failed: ${script_name} (auth=${auth_mode}, exit=${script_rc}, elapsed=${script_elapsed}s, log=${check_output_name})" >&2
       group_rc=1
       break
     fi
+    echo "[run_checks] PASS ${script_name} (auth=${auth_mode}, elapsed=${script_elapsed}s, log=${check_output_name})"
   done
 
   collect_logs "$auth_mode"
 
   if [[ "$KEEP_UP" -eq 0 ]]; then
-    compose_run down -v --remove-orphans || true
+    run_compose_logged "$auth_mode" "down" down -v --remove-orphans || true
     STACK_CREATED=0
   fi
 

@@ -720,6 +720,46 @@ def _unwrap_mcp_content(envelope: Any) -> Any:
     return envelope
 
 
+# DALTON-HOOK(public-stdio-metrics): record failure/timeout outcomes for public stdio sources (`dalton_sec`, `dalton_macro`)
+_PUBLIC_STDIO_METRIC_SERVERS = frozenset({"dalton_sec", "dalton_macro"})
+
+
+def _is_public_stdio_timeout(exc_or_text: Any) -> bool:
+    if isinstance(exc_or_text, (TimeoutError, subprocess.TimeoutExpired)):
+        return True
+    text = str(exc_or_text or "").lower()
+    return "timeout" in text or "timed out" in text
+
+
+def _trace_public_stdio_outcome(
+    server: str,
+    tool: str,
+    *,
+    outcome: str,
+    error_code: str = "",
+) -> None:
+    """Append an outcome-only metric entry (`error` / `timeout`) for public stdio sources."""
+    if server not in _PUBLIC_STDIO_METRIC_SERVERS:
+        return
+    try:
+        trace_file = os.environ.get("MCP_TRACE_FILE")
+        if not trace_file:
+            return
+        entry = {
+            "server": server,
+            "tool": tool,
+            "outcome": outcome,
+            "error_code": str(error_code or outcome)[:64],
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        os.makedirs(os.path.dirname(trace_file), exist_ok=True)
+        with open(trace_file, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, default=str, ensure_ascii=False) + "\n")
+            fh.flush()
+    except Exception:
+        pass
+
+
 # DALTON-HOOK(dalton-tools): the flag-preserving settle core feeds collect.py's
 # batch entry; _finalize_mcp_result keeps its value-only behavior.
 def _settle_result_with_flag(
@@ -739,11 +779,34 @@ def _settle_result_with_flag(
                 f"MCP tool {server_name}.{tool_name} returned "
                 f"resultType={result_type!r}, which this client cannot continue"
             )
+            # DALTON-HOOK(public-stdio-metrics): record non-complete resultType failure
+            _trace_public_stdio_outcome(
+                server_name, tool_name, outcome="error", error_code="unsupported_result_type"
+            )
             raise RuntimeError(msg)
     value = _unwrap_mcp_content(envelope)
     is_error = _is_error_result(envelope, value)
     if not is_error:
         _trace_mcp_call(server_name, tool_name, arguments, value)
+    else:
+        # DALTON-HOOK(public-stdio-metrics): record business/MCP error & timeout outcomes
+        err_text = (
+            str(value.get("error") or value.get("message") or value.get("error_code") or "")
+            if isinstance(value, dict)
+            else str(value or "")
+        )
+        timed_out = _is_public_stdio_timeout(err_text)
+        err_code = (
+            str(value.get("error_code") or value.get("code") or "")
+            if isinstance(value, dict)
+            else ""
+        )
+        _trace_public_stdio_outcome(
+            server_name,
+            tool_name,
+            outcome="timeout" if timed_out else "error",
+            error_code=err_code or ("timeout" if timed_out else "tool_error"),
+        )
     return is_error, value
 
 
@@ -783,11 +846,23 @@ def _settle_reply(
         print(f"ERROR: {error_msg}", file=sys.stderr)  # noqa: T201
         print(f"Tool: {server_name}.{tool_name}", file=sys.stderr)  # noqa: T201
         print(f"Arguments: {arguments}", file=sys.stderr)  # noqa: T201
+        # DALTON-HOOK(public-stdio-metrics): record JSON-RPC failure/timeout outcomes
+        timed_out = _is_public_stdio_timeout(reply["error"])
+        _trace_public_stdio_outcome(
+            server_name,
+            tool_name,
+            outcome="timeout" if timed_out else "error",
+            error_code="timeout" if timed_out else "rpc_error",
+        )
         raise RuntimeError(error_msg)
     if "result" not in reply:
         error_msg = f"MCP reply from {server_name} has no result field"
         print(f"ERROR: {error_msg}", file=sys.stderr)  # noqa: T201
         print(f"Reply: {reply}", file=sys.stderr)  # noqa: T201
+        # DALTON-HOOK(public-stdio-metrics): record malformed reply failure
+        _trace_public_stdio_outcome(
+            server_name, tool_name, outcome="error", error_code="missing_result"
+        )
         raise RuntimeError(error_msg)
     # DALTON-HOOK(dalton-tools): the flag rides out here for the batch entry.
     is_error, value = _settle_result_with_flag(
@@ -1348,7 +1423,18 @@ def _call_mcp_tool_stdio(
 ) -> Any:
     """Call an MCP tool via stdio transport (subprocess)."""
     try:
-        response = _stdio_reply(server_name, tool_name, arguments)
+        try:
+            response = _stdio_reply(server_name, tool_name, arguments)
+        except Exception as e:
+            # DALTON-HOOK(public-stdio-metrics): record transport/subprocess timeout & failure before settle
+            timed_out = _is_public_stdio_timeout(e)
+            _trace_public_stdio_outcome(
+                server_name,
+                tool_name,
+                outcome="timeout" if timed_out else "error",
+                error_code="timeout" if timed_out else type(e).__name__,
+            )
+            raise
         return _settle_reply(
             response, server_name, tool_name, arguments, with_flag=with_flag
         )
@@ -2987,7 +3073,18 @@ def _call_mcp_tool_dispatch(
     if transport == "sse":
         raise RuntimeError(_legacy_sse_refusal(server_name))
 
-    reply = _supervisor_reply(server_name, tool_name, arguments)
+    try:
+        reply = _supervisor_reply(server_name, tool_name, arguments)
+    except Exception as e:
+        # DALTON-HOOK(public-stdio-metrics): record supervisor-routed timeout/transport failure before settle
+        timed_out = _is_public_stdio_timeout(e)
+        _trace_public_stdio_outcome(
+            server_name,
+            tool_name,
+            outcome="timeout" if timed_out else "error",
+            error_code="timeout" if timed_out else type(e).__name__,
+        )
+        raise
     if reply is not None:
         try:
             return _settle_reply(

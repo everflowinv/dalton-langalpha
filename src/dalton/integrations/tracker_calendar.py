@@ -6,6 +6,7 @@ Never logs OAuth tokens, bridge tokens, calendar IDs, or event contents.
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 import logging
 import os
@@ -16,8 +17,14 @@ from zoneinfo import ZoneInfo
 import httpx
 from psycopg.rows import dict_row
 
-from src.dalton.capabilities import CapabilityId, has_capability
+from src.dalton.capabilities import (
+    CapabilityId,
+    ConnectorCutoverState,
+    has_capability,
+    resolve_connector_cutover_state,
+)
 from src.dalton.database import user_integrations as integrations_db
+from src.dalton.database.user_integrations import IntegrationStatus
 from src.dalton.database.automation_reports import (
     _clean_identity,
     _early_identity_code,
@@ -26,8 +33,8 @@ from src.dalton.database.automation_reports import (
 )
 from src.dalton.integrations.constants import (
     GOOGLE_CALENDAR_MIN_SCOPES,
-    GOOGLE_CALENDAR_WRITE_SCOPES,
-    is_google_calendar_write_scope,
+    has_google_calendar_event_write_scope,
+    parse_oauth_scope_tokens,
     scope_satisfied,
 )
 from src.dalton.integrations.google_calendar import (
@@ -45,10 +52,14 @@ from src.dalton.integrations.oauth_clients import (
 from src.dalton.services.user_integrations_oauth import (
     PersonalIntegrationError,
     ensure_fresh_access_token,
+    is_tracker_calendar_owner,
+    is_tracker_calendar_write_authorized,
 )
 from src.dalton.settings import (
     get_dalton_bridge_admin_token,
     get_dalton_bridge_base_url,
+    get_dalton_research_admin_token,
+    get_dalton_research_host_base_url,
     get_tracker_calendar_automation_id,
 )
 from src.server.database.pool import get_db_connection
@@ -61,9 +72,19 @@ TRACKER_ALLOWED_OPERATIONS: frozenset[str] = frozenset(
 )
 TRACKER_WRITE_OPERATIONS: frozenset[str] = frozenset({"insert_event", "delete_event"})
 
+
+@dataclass(frozen=True, slots=True)
+class PinnedTrackerTarget:
+    """Explicit connection identity, auth epoch, and sub-calendar pinned across a multi-step flow."""
+
+    oauth_client_id: str
+    provider_account_id: str
+    auth_epoch: int
+    calendar_id: str
+
 TRACKER_WRITE_SCOPE_MISSING_CODE = "tracker_calendar_write_scope_missing"
 TRACKER_WRITE_SCOPE_MISSING_MESSAGE = (
-    "财报日历写入需要日历写权限，会随第 2 批开放；当前请保持 legacy_gws"
+    "财报日历写入需要财报日历属主在「设置 → 集成 → Google 日历」额外授予财报日历写入权限；未授予前请保持 legacy_gws"
 )
 
 TRACKER_GCAL_MARKER = "Created by Dalton earnings tracker"
@@ -212,29 +233,12 @@ def normalize_tracker_event(raw: Any) -> dict[str, Any] | None:
 
 
 def parse_scope_tokens(scopes: str | Collection[str] | None) -> list[str]:
-    if not scopes:
-        return []
-    if isinstance(scopes, str):
-        raw_items = scopes.replace(",", " ").split()
-    else:
-        raw_items = [str(s) for s in scopes]
-    seen: set[str] = set()
-    out: list[str] = []
-    for item in raw_items:
-        cleaned = item.strip()
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
-            out.append(cleaned)
-    return out
+    return parse_oauth_scope_tokens(scopes)
 
 
 def has_tracker_write_scope(scopes: str | Collection[str] | None) -> bool:
-    """Return True if granted scopes include Google Calendar write permission."""
-    tokens = parse_scope_tokens(scopes)
-    return any(
-        s in GOOGLE_CALENDAR_WRITE_SCOPES or is_google_calendar_write_scope(s)
-        for s in tokens
-    )
+    """Return True if granted scopes include Google Calendar event write permission."""
+    return has_google_calendar_event_write_scope(scopes)
 
 
 def resolve_tracker_calendar_target_id(
@@ -440,6 +444,23 @@ def _extract_mcp_single_event(raw: Mapping[str, Any]) -> Mapping[str, Any] | Non
     return None
 
 
+def _pinned_target_matches(
+    pinned: PinnedTrackerTarget,
+    *,
+    oauth_client_id: str | None,
+    provider_account_id: str | None,
+    auth_epoch: int | None,
+    calendar_id: str | None,
+) -> bool:
+    return (
+        str(oauth_client_id or "").strip() == str(pinned.oauth_client_id).strip()
+        and str(provider_account_id or "").strip() == str(pinned.provider_account_id).strip()
+        and auth_epoch is not None
+        and int(auth_epoch) == int(pinned.auth_epoch)
+        and str(calendar_id or "").strip() == str(pinned.calendar_id).strip()
+    )
+
+
 async def execute_tracker_calendar_official_mcp(
     *,
     owner_id: str,
@@ -448,10 +469,17 @@ async def execute_tracker_calendar_official_mcp(
     google_client: GoogleCalendarClientProtocol | None = None,
     oauth_client: GoogleOAuthClientProtocol | None = None,
     now_et: datetime | None = None,
+    pinned_target: PinnedTrackerTarget | None = None,
+    preserve_legacy_description: bool = False,
+    expected_summary_marker: str | None = None,
+    expected_description_marker: str | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Execute one tracker calendar operation via Google official Calendar MCP.
 
     Returns ``(payload, calendar_id)`` where ``payload`` matches ``_gcal_run``'s contract.
+    When ``pinned_target`` is supplied, the executor rejects execution before any token
+    refresh or MCP call if the active connection identity, ``auth_epoch``, or resolved
+    sub-calendar differs from the pinned target.
     """
     if operation not in TRACKER_ALLOWED_OPERATIONS:
         return (
@@ -500,10 +528,43 @@ async def execute_tracker_calendar_official_mcp(
     except Exception:
         tz_name = TRACKER_DEFAULT_TIMEZONE
 
-    # Decision #2: write operations under official_mcp MUST be rejected at entry when
-    # the owner's granted scopes do not include Google Calendar write permission.
-    if operation in TRACKER_WRITE_OPERATIONS and not has_tracker_write_scope(
-        conn_row.granted_scopes
+    if pinned_target is not None and (
+        conn_row.status
+        in (
+            IntegrationStatus.DISCONNECT_PENDING,
+            IntegrationStatus.REVOKED_PURGING,
+            IntegrationStatus.NEEDS_REAUTH,
+        )
+        or not _pinned_target_matches(
+            pinned_target,
+            oauth_client_id=conn_row.oauth_client_id,
+            provider_account_id=conn_row.provider_account_id,
+            auth_epoch=conn_row.auth_epoch,
+            calendar_id=calendar_id,
+        )
+    ):
+        err_data = (
+            {"calendar_ok": False, "backend": "official_mcp"}
+            if operation == "health_check"
+            else None
+        )
+        return (
+            _gcal_failure(
+                "pinned_target_mismatch",
+                "pinned_target_mismatch",
+                "财报日历当前连接、授权代次或目标子日历与固定目标不一致，已拒绝执行。",
+                "权限或额度",
+                data=err_data,
+            ),
+            "",
+        )
+
+    # Decision #2 & Round 2 Item 7/8: write operations under official_mcp MUST be rejected
+    # at entry when running under core profile, when caller is no longer the owner, when
+    # write permission was not explicitly authorized (even if historical write scopes came
+    # back via include_granted_scopes=true / sibling rows), or when write scope is absent.
+    if operation in TRACKER_WRITE_OPERATIONS and not is_tracker_calendar_write_authorized(
+        conn_row, user_id=owner_id
     ):
         return (
             _gcal_failure(
@@ -560,9 +621,112 @@ async def execute_tracker_calendar_official_mcp(
             )
         return _gcal_failure(exc.code, exc.code, str(exc), "权限或额度"), calendar_id
 
-    # Re-verify write scope after potential refresh (in case scope narrowed on refresh).
-    if operation in TRACKER_WRITE_OPERATIONS and not has_tracker_write_scope(
-        fresh.granted_scopes
+    # Bind token, explicit write authorization bit, scopes, and target sub-calendar
+    # strictly to the SAME (oauth_client_id, provider_account_id, auth_epoch) snapshot.
+    # Never mix pre-refresh conn_row preferences or calendar_id with a post-refresh token.
+    bound_row = await integrations_db.get_connection(
+        owner_id, "google", "calendar", decrypt_tokens=False
+    )
+    if (
+        bound_row is None
+        or bound_row.oauth_client_id != fresh.oauth_client_id
+        or bound_row.provider_account_id != fresh.provider_account_id
+        or bound_row.auth_epoch != fresh.auth_epoch
+        or bound_row.status
+        in (
+            IntegrationStatus.DISCONNECT_PENDING,
+            IntegrationStatus.REVOKED_PURGING,
+            IntegrationStatus.NEEDS_REAUTH,
+        )
+    ):
+        err_data = (
+            {"calendar_ok": False, "backend": "official_mcp"}
+            if operation == "health_check"
+            else None
+        )
+        return (
+            _gcal_failure(
+                "integration_epoch_revoked",
+                "integration_epoch_revoked",
+                "财报日历连接身份或授权代次已变更，请重试。",
+                "权限或额度",
+                data=err_data,
+            ),
+            "",
+        )
+
+    bound_prefs = dict(bound_row.preferences or {})
+    calendar_id = resolve_tracker_calendar_target_id(bound_row)
+    tz_name = (
+        str(bound_prefs.get("tracker_calendar_time_zone") or "").strip()
+        or TRACKER_DEFAULT_TIMEZONE
+    )
+    try:
+        ZoneInfo(tz_name)
+    except Exception:
+        tz_name = TRACKER_DEFAULT_TIMEZONE
+
+    if not calendar_id:
+        if operation == "health_check":
+            return (
+                _gcal_failure(
+                    "source_missing",
+                    "source_missing",
+                    _HINT_CALENDAR_UNCONFIGURED,
+                    "上游不可用",
+                    data={"calendar_ok": False, "backend": "official_mcp"},
+                ),
+                "",
+            )
+        return (
+            _gcal_failure("source_missing", "source_missing", _HINT_CALENDAR_UNCONFIGURED, "上游不可用"),
+            "",
+        )
+
+    if pinned_target is not None and not (
+        _pinned_target_matches(
+            pinned_target,
+            oauth_client_id=bound_row.oauth_client_id,
+            provider_account_id=bound_row.provider_account_id,
+            auth_epoch=bound_row.auth_epoch,
+            calendar_id=calendar_id,
+        )
+        and _pinned_target_matches(
+            pinned_target,
+            oauth_client_id=fresh.oauth_client_id,
+            provider_account_id=fresh.provider_account_id,
+            auth_epoch=fresh.auth_epoch,
+            calendar_id=calendar_id,
+        )
+    ):
+        err_data = (
+            {"calendar_ok": False, "backend": "official_mcp"}
+            if operation == "health_check"
+            else None
+        )
+        return (
+            _gcal_failure(
+                "pinned_target_mismatch",
+                "pinned_target_mismatch",
+                "财报日历当前连接、授权代次或目标子日历与固定目标不一致，已拒绝执行。",
+                "权限或额度",
+                data=err_data,
+            ),
+            "",
+        )
+
+    # Re-verify explicit write authorization & scope on the bound connection row AND the
+    # token snapshot's preferences (if present) so concurrent read-only re-auth, account
+    # switch, or sibling downgrade immediately blocks writes.
+    fresh_prefs_write_ok = (
+        fresh.preferences is None
+        or fresh.preferences.get("tracker_calendar_write_authorized") is True
+    )
+    if operation in TRACKER_WRITE_OPERATIONS and not (
+        fresh_prefs_write_ok
+        and is_tracker_calendar_write_authorized(
+            bound_row, user_id=owner_id, granted_scopes=fresh.granted_scopes
+        )
     ):
         return (
             _gcal_failure(
@@ -654,7 +818,19 @@ async def execute_tracker_calendar_official_mcp(
         if operation == "insert_event":
             start_obj: dict[str, str] = validated["start"]
             end_obj: dict[str, str] = validated["end"]
-            marked_desc = with_tracker_marker(validated["description"])
+            if preserve_legacy_description:
+                raw_desc = validated["description"]
+                if not is_tracker_event({"summary": validated["summary"], "description": raw_desc}):
+                    return (
+                        _gcal_param_error(
+                            "历史标记写入样本必须已包含合法财报标题与历史受管标记。",
+                            error_code="invalid_tracker_marker",
+                        ),
+                        calendar_id,
+                    )
+                marked_desc = raw_desc
+            else:
+                marked_desc = with_tracker_marker(validated["description"])
             create_args: dict[str, Any] = {
                 "calendarId": calendar_id,
                 "summary": validated["summary"],
@@ -692,7 +868,7 @@ async def execute_tracker_calendar_official_mcp(
                     ),
                     calendar_id,
                 )
-            if TRACKER_GCAL_MARKER not in event["description"]:
+            if not preserve_legacy_description and TRACKER_GCAL_MARKER not in event["description"]:
                 event["description"] = with_tracker_marker(event["description"])
             return {"ok": True, "status": "ok", "data": event}, calendar_id
 
@@ -727,6 +903,76 @@ async def execute_tracker_calendar_official_mcp(
                     "没有匹配",
                 ),
                 calendar_id,
+            )
+        existing_id = str(existing.get("id") or existing.get("eventId") or "").strip()
+        if existing_id != event_id:
+            return (
+                _gcal_failure(
+                    "refused_event_id_mismatch",
+                    "refused_event_id_mismatch",
+                    "读回事件 ID 与请求删除的 ID 不一致，已拒绝删除。",
+                    "上游不可用",
+                ),
+                calendar_id,
+            )
+        if expected_summary_marker and expected_summary_marker not in str(existing.get("summary") or ""):
+            return (
+                _gcal_failure(
+                    "refused_marker_mismatch",
+                    "refused_marker_mismatch",
+                    "读回事件标题标记与预期不一致，已拒绝删除。",
+                    "没有匹配",
+                ),
+                calendar_id,
+            )
+        if expected_description_marker and expected_description_marker not in str(existing.get("description") or ""):
+            return (
+                _gcal_failure(
+                    "refused_marker_mismatch",
+                    "refused_marker_mismatch",
+                    "读回事件正文标记与预期不一致，已拒绝删除。",
+                    "没有匹配",
+                ),
+                calendar_id,
+            )
+
+        # Re-read the live connection right before issuing delete_event so any
+        # disconnect, rebind, auth_epoch change, calendar switch, status change,
+        # or write-permission revocation during get_event aborts with zero delete.
+        latest_row = await integrations_db.get_connection(
+            owner_id, "google", "calendar", decrypt_tokens=False
+        )
+        latest_calendar_id = (
+            resolve_tracker_calendar_target_id(latest_row) if latest_row is not None else ""
+        )
+        if (
+            latest_row is None
+            or latest_row.status != IntegrationStatus.CONNECTED
+            or latest_row.oauth_client_id != fresh.oauth_client_id
+            or latest_row.provider_account_id != fresh.provider_account_id
+            or latest_row.auth_epoch != fresh.auth_epoch
+            or not latest_calendar_id
+            or latest_calendar_id != calendar_id
+            or (
+                pinned_target is not None
+                and not _pinned_target_matches(
+                    pinned_target,
+                    oauth_client_id=latest_row.oauth_client_id,
+                    provider_account_id=latest_row.provider_account_id,
+                    auth_epoch=latest_row.auth_epoch,
+                    calendar_id=latest_calendar_id,
+                )
+            )
+            or not is_tracker_calendar_write_authorized(latest_row, user_id=owner_id)
+        ):
+            return (
+                _gcal_failure(
+                    "connection_changed",
+                    "connection_changed",
+                    "删除前复核发现财报日历连接已变化，已拒绝删除。",
+                    "权限或额度",
+                ),
+                "",
             )
 
         await client.call_mcp_tool(
@@ -880,27 +1126,59 @@ async def execute_tracker_calendar_legacy_gws(
     eff_timeout: float = 25.0,
     http_client: Any = None,
 ) -> tuple[dict[str, Any], str]:
-    """Forward a tracker calendar call back to the host bridge's ``legacy-gws`` endpoint."""
+    """Forward a tracker calendar call to host `legacy-gws` (`:8951` in Batch 4, `:8960` in b3b_steady/rollback)."""
     assert_no_advisory_lock_held("tracker_calendar.legacy_gws")
-    if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
-        return (
-            _gcal_failure(
-                "capability_disabled",
-                "capability_disabled",
-                "研究数据桥能力未启用。",
-                "上游不可用",
-                data={"calendar_ok": False} if operation == "health_check" else None,
-            ),
-            "",
+    cutover_state = resolve_connector_cutover_state()
+    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+        conflict_payload = _gcal_failure(
+            "cutover_mode_conflict",
+            "cutover_mode_conflict",
+            "研究桥切换配置冲突（DALTON_BATCH4_CONNECTORS_ENABLED 与 DALTON_BRIDGE_MCP_MODE 不一致）。",
+            "上游不可用",
+            data={"calendar_ok": False} if operation == "health_check" else None,
         )
-    base_url = get_dalton_bridge_base_url().rstrip("/")
-    token = get_dalton_bridge_admin_token()
+        conflict_payload["http_status"] = 503
+        return (conflict_payload, "")
+    use_research_host = cutover_state in (
+        ConnectorCutoverState.B4_FORWARDING,
+        ConnectorCutoverState.B4_DISCORD_ONLY,
+    )
+    if use_research_host:
+        if not has_capability(CapabilityId.FUND_AUTOMATIONS):
+            return (
+                _gcal_failure(
+                    "capability_disabled",
+                    "capability_disabled",
+                    "基金自动化能力未启用。",
+                    "上游不可用",
+                    data={"calendar_ok": False} if operation == "health_check" else None,
+                ),
+                "",
+            )
+        base_url = get_dalton_research_host_base_url().rstrip("/")
+        token = get_dalton_research_admin_token()
+        missing_msg = "DALTON_RESEARCH_HOST_URL 或 DALTON_RESEARCH_ADMIN_TOKEN 未配置。"
+    else:
+        if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
+            return (
+                _gcal_failure(
+                    "capability_disabled",
+                    "capability_disabled",
+                    "研究数据桥能力未启用。",
+                    "上游不可用",
+                    data={"calendar_ok": False} if operation == "health_check" else None,
+                ),
+                "",
+            )
+        base_url = get_dalton_bridge_base_url().rstrip("/")
+        token = get_dalton_bridge_admin_token()
+        missing_msg = "DALTON_BRIDGE_URL 或 DALTON_BRIDGE_ADMIN_TOKEN 未配置。"
     if not base_url or not token:
         return (
             _gcal_failure(
                 "bridge_not_configured",
                 "bridge_not_configured",
-                "DALTON_BRIDGE_URL 或 DALTON_BRIDGE_ADMIN_TOKEN 未配置。",
+                missing_msg,
                 "上游不可用",
                 data={"calendar_ok": False} if operation == "health_check" else None,
             ),
@@ -914,6 +1192,8 @@ async def execute_tracker_calendar_legacy_gws(
         "Authorization": f"Bearer {token}",
         "X-Dalton-Bridge-Token": token,
     }
+    if use_research_host:
+        headers["X-Dalton-Research-Admin-Token"] = token
     body = {
         "operation": operation,
         "arguments": dict(arguments),
@@ -970,6 +1250,35 @@ async def execute_tracker_calendar_legacy_gws(
             "",
         )
 
+    if resp.status_code == 503 and isinstance(parsed, Mapping):
+        detail_map = parsed.get("detail") if isinstance(parsed.get("detail"), Mapping) else {}
+        remote_code = str(
+            parsed.get("error_code")
+            or parsed.get("code")
+            or parsed.get("status")
+            or detail_map.get("error_code")
+            or detail_map.get("code")
+            or detail_map.get("status")
+            or ""
+        ).strip()
+        if remote_code == "cutover_mode_conflict":
+            err_msg = str(
+                parsed.get("error")
+                or parsed.get("message")
+                or detail_map.get("message")
+                or detail_map.get("error")
+                or "研究桥切换配置冲突（cutover_mode_conflict），拒绝执行日历回调。"
+            )
+            conflict_payload = _gcal_failure(
+                "cutover_mode_conflict",
+                "cutover_mode_conflict",
+                err_msg,
+                "上游不可用",
+                data={"calendar_ok": False} if operation == "health_check" else None,
+            )
+            conflict_payload["http_status"] = 503
+            return (conflict_payload, "")
+
     if resp.status_code >= 400 or not isinstance(parsed, Mapping):
         err_msg = (
             str(parsed.get("error") or "legacy_gws 桥接返回错误。")
@@ -1006,6 +1315,7 @@ async def execute_tracker_calendar_legacy_gws(
 __all__ = [
     "LEGACY_GWS_BRIDGE_PATH",
     "LEGACY_GWS_MAX_TIMEOUT_S",
+    "PinnedTrackerTarget",
     "TRACKER_ALLOWED_OPERATIONS",
     "TRACKER_DEFAULT_TIMEZONE",
     "TRACKER_GCAL_MARKER",
@@ -1019,6 +1329,8 @@ __all__ = [
     "execute_tracker_calendar_official_mcp",
     "has_tracker_read_scope",
     "has_tracker_write_scope",
+    "is_tracker_calendar_owner",
+    "is_tracker_calendar_write_authorized",
     "is_tracker_event",
     "is_valid_tracker_automation_id",
     "normalize_tracker_event",

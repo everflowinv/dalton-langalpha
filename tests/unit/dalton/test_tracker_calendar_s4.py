@@ -107,8 +107,12 @@ def _make_integration_row(
     calendar_id: str = CALENDAR_ID,
     access_token: str | None = "ya29.test-access-token",
     refresh_token: str | None = "1//test-refresh-token",
+    write_authorized: bool | None = None,
 ) -> IntegrationRow:
     now = datetime.now(UTC)
+    effective_write_auth = (
+        tc.has_tracker_write_scope(scopes) if write_authorized is None else bool(write_authorized)
+    )
     return IntegrationRow(
         user_id=user_id,
         provider="google",
@@ -129,7 +133,10 @@ def _make_integration_row(
         needs_reauth_at=None,
         last_error_code=None,
         reauth_notified_at=None,
-        preferences={"tracker_calendar_id": calendar_id},
+        preferences={
+            "tracker_calendar_id": calendar_id,
+            "tracker_calendar_write_authorized": effective_write_auth,
+        },
         has_access_token=bool(access_token),
         has_refresh_token=bool(refresh_token),
         created_at=now,
@@ -1191,6 +1198,7 @@ def test_probe_parser_exposes_only_prod_readonly_check_and_drain() -> None:
     assert set(subparsers_actions[0].choices.keys()) == {
         "prod-readonly-check",
         "calendar",
+        "prod-write-roundtrip",
         "drain",
     }
 
@@ -1291,7 +1299,7 @@ async def test_probe_prod_readonly_check_skips_write_roundtrip_when_readonly(
     assert payload["list_events_400d"]["ok"] is True
     assert payload["write_roundtrip"] == {
         "status": "skipped",
-        "reason": "跳过：需要写权限",
+        "reason": probe.READONLY_SKIP_REASON,
     }
     assert mcp_client.call_mcp_tool.call_count == 2
 

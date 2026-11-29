@@ -1,4 +1,8 @@
 {
+  "edgeBlock": {
+    "content": "服务器前的防火墙拦下了这个请求，多半是因为其中的内容。",
+    "challenge": "服务器前的防火墙暂时拦下了这个请求，刷新页面后再试。"
+  },
   "common": {
     "submit": "提交",
     "staleBuild": {
@@ -1006,6 +1010,11 @@
     "failedDeleteThread": "删除对话失败，请重试。",
     "forkCountNote_other": "这个对话有 {{count}} 个分叉。删除后它们仍可继续使用，但不再显示分叉之前的对话内容。",
     "failedRenameThread": "重命名对话失败，请重试。",
+    "renameThread": "重命名对话",
+    "deleteThread": "删除对话",
+    "titlePlaceholder": "输入对话标题",
+    "titleLength": "{{length}}/{{max}} 个字符",
+    "renaming": "正在重命名...",
     "viewAll": "查看全部",
     "shared": "已分享",
     "archive": "归档",
@@ -1170,6 +1179,8 @@
     "forkedFrom": "分叉自 {{title}}",
     "forkedFromDeleted": "分叉自已删除的对话",
     "forkFailed": "没能从这里开启新对话，请重试。",
+    "requestFailed": "请求处理失败",
+    "steeringNotEditable": "引导消息无法编辑",
     "forkTitle": "{{title}}（分叉）",
     "forkDivider": {
       "shown": "分叉自 {{title}}",
@@ -1225,6 +1236,7 @@
         "failed": "上传失败",
         "sendFailed": "文件没能发出去，请检查网络连接。",
         "tooLarge": "文件太大，无法添加。",
+        "blocked": "文件被防火墙拦下，多半是因为文件内容。请压缩成 zip 后重试。",
         "uploadingLabel": "{{name}}，正在上传，{{percent}}%",
         "failedLabel": "{{name}} 上传失败：{{error}}",
         "holdUploading_one": "还有 {{count}} 个文件在上传…",
@@ -1294,6 +1306,8 @@
     "busyRunningSend": "此对话中另一条回复仍在进行，此消息未发送。请在其完成后重试。",
     "reconnectFailed": "无法重新连接到此回复。请刷新查看最新进度。",
     "reconnectSignedOut": "您已退出登录。请重新登录以继续查看此回复。",
+    "sendBlocked": "这条消息被防火墙拦下了，多半是因为其中的内容，比如粘贴的代码或 HTML。",
+    "sendChallenged": "防火墙暂时拦下了这条消息，刷新页面后再发送。",
     "historyLoadFailed": "无法加载此对话，请刷新后重试。",
     "editReplacesLater": "此消息之后的内容将被替换，且无法恢复。",
     "errorHintApiKey": "请确认 API 密钥正确且未被撤销。",
@@ -1368,7 +1382,11 @@
       "regenerate": "重新生成回复",
       "retry": "重试",
       "forkFromHere": "从这里分叉",
-      "forking": "正在创建分叉…"
+      "forking": "正在创建分叉…",
+      "sendNow": "立即发送",
+      "sendingNow": "正在立即发送…",
+      "sentNow": "已立即发送",
+      "sendNowHint": "将 Agent 正在运行的命令转到后台，让它立即读到这条消息"
     },
     "turnFiles": {
       "open": "打开",
@@ -1483,6 +1501,9 @@
       "titleFallback": "子 Agent 任务"
     },
     "subagentRun": {
+      "stepWithMore": "{{step}}，另有 {{count}} 个正在运行",
+      "thinking": "思考中",
+      "writing": "正在撰写",
       "starting": "正在启动",
       "couldntStart": "未能启动",
       "subagentsOff": "此对话已关闭子 Agent",
@@ -1498,8 +1519,10 @@
         "resumed": "{{count}} 已恢复"
       },
       "finishedIn": "已完成，用时 {{duration}}",
-      "finished": "已完成",
-      "model": "模型：{{model}}"
+      "finished": "已完成"
+    },
+    "runModel": {
+      "withEffort": "{{model}}，推理强度：{{effort}}"
     },
     "subagentBar": {
       "completedWithTools_one": "已完成（{{count}} 次工具调用）",
@@ -4225,6 +4248,7 @@
   },
   "linkMenu": {
     "openInBrowser": "在 Agent 浏览器中打开",
+    "openInDrive": "在 Drive 中打开",
     "openInNewTab": "在新标签页中打开",
     "copyLink": "复制链接"
   },

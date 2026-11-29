@@ -475,6 +475,12 @@ settings:
     cos: excluded:服务端特性门控与内部授权覆盖，由服务端接口控制
     profiles: [everflow, core]
 
+  - key: user_preferences.other_preference.feature_overrides.page_tabs
+    stored_in: user_preferences.other_preference.feature_overrides.page_tabs（通过 PUT /api/v1/features/page_tabs 写入）
+    web_entry: 设置 → 通用与外观 → 显示 → 顶部页面标签
+    cos: excluded:前端界面顶部标签栏布局偏好，由用户在设置页调整
+    profiles: [everflow, core]
+
   - key: user_preferences.other_preference.account_setup_completed_at
     stored_in: user_preferences.other_preference.account_setup_completed_at
     web_entry: 托管引导完成时间（服务端只读标记）

@@ -1117,7 +1117,12 @@ main() {
   fi
   set_env_if_empty "HOST_MODE" "oss" || true
   set_env_if_empty "SANDBOX_PROVIDER" "docker" || true
-  set_env_if_empty "EGRESS_RELAY_BASE_URL" "http://backend:8000" || true
+  migrate_renamed_env_keys "$ENV_FILE" >/dev/null
+  # The rename migration can skip a file it cannot rewrite safely; a kept former name
+  # then supplies the value, so do not write a default that would conflict with it.
+  if [[ -z "$(get_env_value "EGRESS_RELAY_BASE_URL")" ]]; then
+    set_env_if_empty "SERVER_SANDBOX_URL" "http://backend:8000" || true
+  fi
   set_env_if_empty "BRAND_NAME" "Dalton" || true
   set_env_if_empty "VITE_BRAND_NAME" "Dalton" || true
   set_env_if_empty "VITE_BRAND_MARK" "langalpha" || true

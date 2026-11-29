@@ -171,7 +171,6 @@ def _fallback_quote(ticker: str, market: str = None) -> dict:
 def _fallback_hist(ticker: str, days: int = 120, market: str = None) -> dict:
     """Fetch historical OHLCV with AkShare → Tencent → Sina fallback."""
     import akshare as ak
-    import pandas as pd
     if market is None:
         market = _detect_market(ticker)
 
@@ -1150,12 +1149,26 @@ def _route_via_score(question: str, max_rows: int = 50):
     }
 
 
+def _classify_intent_error_code(raw_err: str) -> str:
+    """Map raw exception text to a fixed diagnostic code without exposing credentials/URLs."""
+    text = str(raw_err or "").lower()
+    if any(tok in text for tok in ("timeout", "timed out", "deadline")):
+        return "upstream_timeout"
+    if any(tok in text for tok in ("429", "rate limit", "too many requests", "quota")):
+        return "upstream_rate_limited"
+    if any(tok in text for tok in ("401", "403", "unauthorized", "forbidden", "proxyauthentication", "auth")):
+        return "upstream_auth_error"
+    if any(tok in text for tok in ("404", "not found", "no data")):
+        return "upstream_not_found"
+    if any(tok in text for tok in ("proxy", "connection", "ssl", "dns", "refused", "reset", "network", "http")):
+        return "upstream_network_error"
+    return "upstream_error"
+
+
 # ---------------------------------------------------------------------------
 # Main ask entry point
 # ---------------------------------------------------------------------------
 def run_ask_akshare(question: str, max_rows: int = 50):
-    import akshare as ak
-
     # 1) Specialized handlers
     if ("60" in question) and any(k in question for k in ["差异", "比较", "对比"]):
         try:
@@ -1212,7 +1225,6 @@ def run_ask_akshare(question: str, max_rows: int = 50):
     # 3) Registry-based intent matching (try top candidates, market-aware)
     candidates = _match_multi_intents(question, min_score=3, max_intents=6, ticker=ticker)
 
-    last_error = None
     failed_intents = []
     for entry, score in candidates:
         if not _is_market_compatible(entry, ticker):
@@ -1243,9 +1255,13 @@ def run_ask_akshare(question: str, max_rows: int = 50):
                 "data": {"columns": cols, "rows": rows, "csv": _rows_to_csv(cols, rows)},
             }
         except Exception as e:
-            last_error = str(e)
-            failed_intents.append({"module": entry["id"], "function": entry["function"],
-                                   "error": str(e)[:240]})
+            diag_code = _classify_intent_error_code(str(e))
+            failed_intents.append({
+                "module": entry["id"],
+                "function": entry["function"],
+                "error_code": diag_code,
+                "error": diag_code,
+            })
             continue  # try next candidate
 
     if ticker and _detect_market(ticker) in ("hk", "us"):
@@ -1262,11 +1278,20 @@ def run_ask_akshare(question: str, max_rows: int = 50):
     try:
         result = _route_via_score(question, max_rows)
         if failed_intents:
+            first_failed = failed_intents[0]
+            diag_code = (
+                first_failed.get("error_code")
+                or _classify_intent_error_code(first_failed.get("error", ""))
+            )
             result["degraded"] = True
+            result["degraded_code"] = diag_code
             result["failed_intents"] = failed_intents
-            result["summary"] = (f"⚠️ 命中的 intent 全部取数失败（{failed_intents[0]['module']}: "
-                                 f"{failed_intents[0]['error'][:80]}），以下为通用路由的近似结果，"
-                                 f"未必回答了原问题｜" + str(result.get("summary", "")))
+            fallback_summary = str(result.get("summary", ""))
+            result["summary"] = (
+                f"⚠️ 命中的 intent 全部取数失败（{first_failed['module']}: {diag_code}），"
+                f"请检查数据源可用性或改用明确指标查询；以下为通用路由的近似结果，"
+                f"未必回答了原问题｜{fallback_summary}"
+            )
         return result
     except Exception as e:
         return {"ok": False, "mode": "ask", "backend": "akshare", "question": question,
@@ -1352,7 +1377,7 @@ def run_self_test(python_bin: str, legacy_script: str):
         checks.append({"name": "legacy.runtime", "ok": False, "error": str(e), "hint": error_hint(str(e))})
 
     try:
-        import akshare as ak
+        import akshare as ak  # noqa: F401
         checks.append({"name": "akshare.import", "ok": True})
     except Exception as e:
         checks.append({"name": "akshare.import", "ok": False, "error": str(e), "hint": error_hint(str(e))})

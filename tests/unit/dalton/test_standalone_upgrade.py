@@ -4435,3 +4435,805 @@ release_publish_lock
         out_e2e / ".dalton-backup.lock.flock",
         label="after 2 concurrent end-to-end backups",
     )
+
+
+def test_standalone_upgrade_env_rename_rollback_restores_exact_bytes(
+    tmp_path: Path,
+) -> None:
+    """sync15a r2 #1: upgrade.sh saves original .env (0600) in the upgrade snapshot before
+    rewriting .env for #896 renames, and both auto-rollback and manual rollback restore
+    original .env BEFORE restoring old compose files and images.
+    """
+    # Part A: Auto-rollback (pure d049 failure after #896 rename) restores .env byte-for-byte.
+    auto_root = tmp_path / "auto"
+    auto_root.mkdir()
+    work_a, release_a, fake_bin_a, _trace_a = _make_fake_env(
+        auto_root,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d046",
+        migrate_rc=1,
+        new_upstream_head="148",
+        new_dalton_head="d049",
+        drain_counts=("0",),
+    )
+    env_a = work_a / ".env"
+    with env_a.open("a", encoding="utf-8") as fh:
+        fh.write(
+            "# Custom relay override before #896\n"
+            "EGRESS_RELAY_BASE_URL=http://custom-relay.internal:9443\n"
+            "GINLIX_DATA_SEC_ENABLED=\n"
+        )
+    env_a.chmod(0o600)
+    orig_bytes_a = env_a.read_bytes()
+
+    res_a = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(work_a),
+            "--release-dir",
+            str(release_a),
+            "--skip-build",
+        ],
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin_a}:/usr/bin:/bin",
+            "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "3",
+            "DALTON_RECOVERY_HEALTH_RETRIES": "2",
+            "DALTON_RECOVERY_HEALTH_SLEEP_S": "0",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_a.returncode == 1
+    # sync15a r5: upgrade no longer rewrites former setting names; it only reports them.
+    assert "Migrated renamed env key(s)" not in res_a.stdout, res_a.stdout
+    assert "ALREADY restored the pre-upgrade release files" in res_a.stderr, res_a.stderr
+    assert env_a.read_bytes() == orig_bytes_a
+    assert (env_a.stat().st_mode & 0o777) == 0o600
+    assert (work_a / "release_marker.txt").read_text(encoding="utf-8").strip() == "old-v1"
+
+    snaps_a = list((work_a / ".upgrade-backup").iterdir())
+    assert len(snaps_a) == 1
+    snap_env_a = snaps_a[0] / ".env"
+    assert snap_env_a.is_file()
+    assert (snap_env_a.stat().st_mode & 0o777) == 0o600
+    assert snap_env_a.read_bytes() == orig_bytes_a
+
+    # Part B: Manual rollback guide prints .env restore BEFORE rsync and docker tag.
+    manual_root = tmp_path / "manual"
+    manual_root.mkdir()
+    work_b, release_b, fake_bin_b, _trace_b = _make_fake_env(
+        manual_root,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d042",
+        post_up="148",
+        post_da="d042",
+        migrate_rc=1,
+        new_upstream_head="148",
+        new_dalton_head="d049",
+        drain_counts=("0",),
+    )
+    env_b = work_b / ".env"
+    with env_b.open("a", encoding="utf-8") as fh:
+        fh.write("EGRESS_RELAY_BASE_URL=http://custom-relay.internal:9443\n")
+    env_b.chmod(0o600)
+    orig_bytes_b = env_b.read_bytes()
+
+    res_b = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(work_b),
+            "--release-dir",
+            str(release_b),
+            "--skip-build",
+        ],
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin_b}:/usr/bin:/bin",
+            "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "3",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_b.returncode == 1
+    snaps_b = list((work_b / ".upgrade-backup").iterdir())
+    assert len(snaps_b) == 1
+    snap_env_b = snaps_b[0] / ".env"
+    assert snap_env_b.is_file()
+    assert (snap_env_b.stat().st_mode & 0o777) == 0o600
+    assert snap_env_b.read_bytes() == orig_bytes_b
+
+    env_step_idx = res_b.stderr.find("Restore the pre-upgrade .env")
+    rsync_step_idx = res_b.stderr.find("Restore the previous release files")
+    tag_step_idx = res_b.stderr.find("Restore the pre-upgrade container image tags")
+    assert env_step_idx != -1, res_b.stderr
+    assert rsync_step_idx != -1, res_b.stderr
+    assert tag_step_idx != -1, res_b.stderr
+    assert env_step_idx < rsync_step_idx < tag_step_idx, res_b.stderr
+    assert "chmod 600" in res_b.stderr
+
+
+def test_env_tokens_migrate_renamed_keys_semantics_and_conflicts(
+    tmp_path: Path,
+) -> None:
+    """sync15a r2 #3: migrate_renamed_env_keys preserves meaningful blank values
+    (GINLIX_DATA_SEC_ENABLED=), emits each target key once without later blank overrides,
+    and aborts with a clear conflict error when distinct legacy keys disagree.
+    """
+    env_tokens_sh = _REPO_ROOT / "scripts" / "standalone" / "env_tokens.sh"
+
+    def _run_migrate(env_file: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1" && migrate_renamed_env_keys "$2"',
+                "_",
+                str(env_tokens_sh),
+                str(env_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # Case 1: Meaningful blank GINLIX_DATA_SEC_ENABLED= migrates to blank LANGALPHA_DATA_SEC_ENABLED=,
+    # while blank URL key GINLIX_DATA_URL= is dropped (unset per upstream semantics).
+    env1 = tmp_path / "case1.env"
+    env1.write_text(
+        "DOMAIN=example.com\n"
+        "GINLIX_DATA_SEC_ENABLED=\n"
+        "GINLIX_DATA_URL=\n",
+        encoding="utf-8",
+    )
+    env1.chmod(0o600)
+    r1 = _run_migrate(env1)
+    assert r1.returncode == 0, f"stderr={r1.stderr}"
+    lines1 = env1.read_text(encoding="utf-8").splitlines()
+    assert lines1.count("LANGALPHA_DATA_SEC_ENABLED=") == 1, lines1
+    assert not any(ln.startswith("GINLIX_DATA_SEC_ENABLED=") for ln in lines1), lines1
+    assert not any("GINLIX_DATA_URL" in ln or "LANGALPHA_DATA_URL" in ln for ln in lines1), lines1
+
+    # Case 2: Target key written once — trailing blank SERVER_SANDBOX_URL= must NOT shadow
+    # migrated EGRESS_RELAY_BASE_URL, and repeated legacy key uses last effective assignment.
+    env2 = tmp_path / "case2.env"
+    env2.write_text(
+        "EGRESS_RELAY_BASE_URL=http://first.internal:8000\n"
+        "EGRESS_RELAY_BASE_URL=http://effective.internal:9443\n"
+        "SERVER_SANDBOX_URL=\n"
+        "GINLIXFLOW_BASE_URL=http://127.0.0.1:8000\n"
+        "PDF_RENDER_INTERNAL_BASE=http://127.0.0.1:8000\n",
+        encoding="utf-8",
+    )
+    env2.chmod(0o600)
+    r2 = _run_migrate(env2)
+    assert r2.returncode == 0, f"stderr={r2.stderr}"
+    lines2 = env2.read_text(encoding="utf-8").splitlines()
+    sandbox_lines = [ln for ln in lines2 if ln.startswith("SERVER_SANDBOX_URL=")]
+    loopback_lines = [ln for ln in lines2 if ln.startswith("SERVER_LOOPBACK_URL=")]
+    assert sandbox_lines == ["SERVER_SANDBOX_URL=http://effective.internal:9443"], lines2
+    assert loopback_lines == ["SERVER_LOOPBACK_URL=http://127.0.0.1:8000"], lines2
+    assert not any(
+        ln.startswith(("EGRESS_RELAY_BASE_URL=", "GINLIXFLOW_BASE_URL=", "PDF_RENDER_INTERNAL_BASE="))
+        for ln in lines2
+    ), lines2
+
+    # Case 3: Distinct legacy keys with different values mapping to the same target key -> conflict & stop.
+    env3 = tmp_path / "case3.env"
+    orig3 = (
+        "DOMAIN=example.com\n"
+        "GINLIXFLOW_BASE_URL=http://127.0.0.1:8000\n"
+        "PDF_RENDER_INTERNAL_BASE=http://127.0.0.1:9000\n"
+    )
+    env3.write_text(orig3, encoding="utf-8")
+    env3.chmod(0o600)
+    r3 = _run_migrate(env3)
+    assert r3.returncode != 0, f"expected conflict failure, got stdout={r3.stdout!r}"
+    assert "SERVER_LOOPBACK_URL" in r3.stderr, r3.stderr
+    assert "GINLIXFLOW_BASE_URL" in r3.stderr, r3.stderr
+    assert "PDF_RENDER_INTERNAL_BASE" in r3.stderr, r3.stderr
+    assert env3.read_text(encoding="utf-8") == orig3
+
+
+def test_standalone_upgrade_keeps_legacy_env_and_hints_when_legacy_keys_remain(
+    tmp_path: Path,
+) -> None:
+    """sync15a r5: upgrade.sh neither refuses nor rewrites former .env keys. Directory, tar and
+    multiline installs all keep EGRESS_RELAY_BASE_URL and its value as-is, write no
+    SERVER_SANDBOX_URL, and end with a hint naming only top-level former keys.
+    """
+    import tarfile
+
+    env_tokens_src = _REPO_ROOT / "scripts/standalone/env_tokens.sh"
+    compose_env_src = _REPO_ROOT / "scripts/standalone/_compose_env.sh"
+
+    def _setup_baseline_work(root: Path, *, extra_env: str = "") -> tuple[Path, Path, Path]:
+        root.mkdir(parents=True, exist_ok=True)
+        work_dir, release_dir, fake_bin, _trace = _make_fake_env(
+            root,
+            compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+            pre_up="148",
+            pre_da="d046",
+            post_up="148",
+            post_da="d049",
+            migrate_rc=0,
+            new_upstream_head="148",
+            new_dalton_head="d049",
+            drain_counts=("0",),
+        )
+        env_file = work_dir / ".env"
+        with env_file.open("a", encoding="utf-8") as fh:
+            fh.write("EGRESS_RELAY_BASE_URL=http://backend:8000\n")
+            if extra_env:
+                fh.write(extra_env)
+        env_file.chmod(0o600)
+
+        shutil.copy2(_UPGRADE_SCRIPT, work_dir / "scripts/standalone/upgrade.sh")
+        shutil.copy2(compose_env_src, work_dir / "scripts/standalone/_compose_env.sh")
+        shutil.copy2(env_tokens_src, work_dir / "scripts/standalone/env_tokens.sh")
+
+        shutil.copy2(_UPGRADE_SCRIPT, release_dir / "scripts/standalone/upgrade.sh")
+        shutil.copy2(env_tokens_src, release_dir / "scripts/standalone/env_tokens.sh")
+        shutil.copy2(compose_env_src, release_dir / "scripts/standalone/_compose_env.sh")
+        return work_dir, release_dir, fake_bin
+
+    # Build a release tarball with single top-level directory (matching package_release.sh)
+    work_dir_clean, release_src, fake_bin_clean = _setup_baseline_work(tmp_path / "clean")
+    release_tar = tmp_path / "dalton-core-new.tar.gz"
+    with tarfile.open(release_tar, "w:gz") as tf:
+        tf.add(release_src, arcname="dalton-core-new")
+
+    unpacked_new = tmp_path / "unpacked-new"
+    unpacked_new.mkdir()
+    with tarfile.open(release_tar, "r:gz") as tf:
+        for member in tf.getmembers():
+            parts = Path(member.name).parts
+            if len(parts) <= 1:
+                continue
+            member.name = str(Path(*parts[1:]))
+            tf.extract(member, unpacked_new)
+
+    # Subtest A: unpacked NEW upgrade.sh with --work-dir & --release-dir migrates cleanly
+    res_new_dir = subprocess.run(
+        [
+            "bash",
+            str(unpacked_new / "scripts/standalone/upgrade.sh"),
+            "--work-dir",
+            str(work_dir_clean),
+            "--release-dir",
+            str(unpacked_new),
+            "--skip-build",
+        ],
+        cwd=str(unpacked_new),
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin_clean}:/usr/bin:/bin",
+            "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "3",
+            "DALTON_POST_UPGRADE_HEALTH_RETRIES": "2",
+            "DALTON_POST_UPGRADE_HEALTH_SLEEP_S": "0",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_new_dir.returncode == 0, f"stdout={res_new_dir.stdout}\nstderr={res_new_dir.stderr}"
+    env_after_dir = (work_dir_clean / ".env").read_text(encoding="utf-8")
+    assert [ln for ln in env_after_dir.splitlines() if ln.startswith("EGRESS_RELAY_BASE_URL=")] == [
+        "EGRESS_RELAY_BASE_URL=http://backend:8000"
+    ], env_after_dir
+    assert "SERVER_SANDBOX_URL" not in env_after_dir, env_after_dir
+    assert "检测到旧配置名" in res_new_dir.stdout, res_new_dir.stdout
+    assert "EGRESS_RELAY_BASE_URL" in res_new_dir.stdout, res_new_dir.stdout
+
+    # Subtest B: unpacked NEW upgrade.sh with --work-dir & --release-tar against a fresh baseline
+    work_tar, _rel_unused, fake_bin_tar = _setup_baseline_work(tmp_path / "tar_mode")
+    res_new_tar = subprocess.run(
+        [
+            "bash",
+            str(unpacked_new / "scripts/standalone/upgrade.sh"),
+            "--work-dir",
+            str(work_tar),
+            "--release-tar",
+            str(release_tar),
+            "--skip-build",
+        ],
+        cwd=str(unpacked_new),
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin_tar}:/usr/bin:/bin",
+            "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "3",
+            "DALTON_POST_UPGRADE_HEALTH_RETRIES": "2",
+            "DALTON_POST_UPGRADE_HEALTH_SLEEP_S": "0",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_new_tar.returncode == 0, f"stdout={res_new_tar.stdout}\nstderr={res_new_tar.stderr}"
+    env_after_tar = (work_tar / ".env").read_text(encoding="utf-8")
+    assert [ln for ln in env_after_tar.splitlines() if ln.startswith("EGRESS_RELAY_BASE_URL=")] == [
+        "EGRESS_RELAY_BASE_URL=http://backend:8000"
+    ], env_after_tar
+    assert "SERVER_SANDBOX_URL" not in env_after_tar, env_after_tar
+    assert "检测到旧配置名" in res_new_tar.stdout, res_new_tar.stdout
+
+    # Subtest C: a multiline .env is left untouched too; the hint lists only top-level former keys.
+    multiline_block = "MULTILINE_NOTE='line1\nGINLIX_DATA_URL=http://literal-inside.invalid\nline3'\n"
+    work_multi, _rel_multi, fake_bin_multi = _setup_baseline_work(
+        tmp_path / "multiline_mode", extra_env=multiline_block
+    )
+    res_multi = subprocess.run(
+        [
+            "bash",
+            str(unpacked_new / "scripts/standalone/upgrade.sh"),
+            "--work-dir",
+            str(work_multi),
+            "--release-dir",
+            str(unpacked_new),
+            "--skip-build",
+        ],
+        cwd=str(unpacked_new),
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin_multi}:/usr/bin:/bin",
+            "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "3",
+            "DALTON_POST_UPGRADE_HEALTH_RETRIES": "2",
+            "DALTON_POST_UPGRADE_HEALTH_SLEEP_S": "0",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_multi.returncode == 0, f"stdout={res_multi.stdout}\nstderr={res_multi.stderr}"
+    assert "NOTICE: migrate_renamed_env_keys skipped" not in res_multi.stderr, res_multi.stderr
+    assert "SERVER_SANDBOX_URL" not in (work_multi / ".env").read_text(encoding="utf-8")
+    env_after_multi = (work_multi / ".env").read_text(encoding="utf-8")
+    assert [ln for ln in env_after_multi.splitlines() if ln.startswith("EGRESS_RELAY_BASE_URL=")] == [
+        "EGRESS_RELAY_BASE_URL=http://backend:8000"
+    ], env_after_multi
+    assert "GINLIX_DATA_URL=http://literal-inside.invalid" in env_after_multi, env_after_multi
+    assert "检测到旧配置名" in res_multi.stdout, res_multi.stdout
+    assert "EGRESS_RELAY_BASE_URL" in res_multi.stdout, res_multi.stdout
+    assert "GINLIX_DATA_URL" not in res_multi.stdout, res_multi.stdout
+    assert "env_tokens.sh" in res_multi.stdout, res_multi.stdout
+
+
+def test_env_tokens_migrate_renamed_keys_compose_interpolation_and_colon_syntax(
+    tmp_path: Path,
+) -> None:
+    """sync15a r3 #3: migrate_renamed_env_keys follows Compose effective assignment and
+    interpolation semantics (`KEY=val`, `KEY: val`, `$VAR`, `${VAR}`), rewrites references
+    to renamed old keys, avoids false conflicts on equivalent interpolated values, and
+    preserves every key's effective value before and after migration.
+    """
+    import re
+
+    env_tokens_sh = _REPO_ROOT / "scripts" / "standalone" / "env_tokens.sh"
+
+    def _run_migrate(env_file: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1" && migrate_renamed_env_keys "$2"',
+                "_",
+                str(env_tokens_sh),
+                str(env_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def _compose_eval_env(text: str) -> dict[str, str]:
+        """Independent top-to-bottom Compose .env evaluator for test verification."""
+        line_pat = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[=:](.*)$")
+        env: dict[str, str] = {}
+
+        def _subst(val: str, dq: bool) -> str:
+            out: list[str] = []
+            i = 0
+            while i < len(val):
+                if dq and val[i] == "\\" and i + 1 < len(val):
+                    esc = {'"': '"', "\\": "\\", "n": "\n", "r": "\r", "t": "\t", "$": "$"}
+                    out.append(esc.get(val[i + 1], "\\" + val[i + 1]))
+                    i += 2
+                    continue
+                if val[i] == "$":
+                    if i + 1 < len(val) and val[i + 1] == "$":
+                        out.append("$")
+                        i += 2
+                        continue
+                    if i + 1 < len(val) and val[i + 1] == "{":
+                        end = val.find("}", i + 2)
+                        if end != -1:
+                            inner = val[i + 2 : end]
+                            if ":-" in inner:
+                                k, default = inner.split(":-", 1)
+                                out.append(env[k] if env.get(k) else _subst(default, dq))
+                            elif "-" in inner:
+                                k, default = inner.split("-", 1)
+                                out.append(env[k] if k in env else _subst(default, dq))
+                            else:
+                                out.append(env.get(inner, ""))
+                            i = end + 1
+                            continue
+                    m_var = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", val[i + 1 :])
+                    if m_var:
+                        out.append(env.get(m_var.group(1), ""))
+                        i += 1 + len(m_var.group(1))
+                        continue
+                out.append(val[i])
+                i += 1
+            return "".join(out)
+
+        for raw in text.splitlines():
+            s = raw.strip()
+            if not s or s.startswith("#"):
+                continue
+            m = line_pat.match(raw)
+            if not m:
+                continue
+            key = m.group(1)
+            rhs = m.group(2).strip()
+            if rhs.startswith("'") and rhs.endswith("'") and len(rhs) >= 2:
+                env[key] = rhs[1:-1]
+            elif rhs.startswith('"') and rhs.endswith('"') and len(rhs) >= 2:
+                env[key] = _subst(rhs[1:-1], True)
+            else:
+                rhs = re.split(r"\s+#", rhs, maxsplit=1)[0].strip()
+                env[key] = _subst(rhs, False)
+        return env
+
+    # Case 1: Old-key references, equivalent interpolation across aliases, colon syntax,
+    # single-quoted literal, and target referencing a removed legacy key.
+    env_interp = tmp_path / "interp.env"
+    orig_interp = (
+        "DATA_HOST=data.internal\n"
+        "LOOPBACK_HOST: 127.0.0.1\n"
+        "GINLIX_DATA_URL: http://${DATA_HOST}:8080\n"
+        "PUBLIC_API_BASE_URL=${GINLIX_DATA_URL}/sandbox\n"
+        "CUSTOM_HEALTH_URL=${PUBLIC_API_BASE_URL}/health\n"
+        "GINLIXFLOW_BASE_URL=http://127.0.0.1:8000\n"
+        "PDF_RENDER_INTERNAL_BASE=http://${LOOPBACK_HOST}:8000\n"
+        "EGRESS_RELAY_LOOPBACK_URL=${GINLIXFLOW_BASE_URL}\n"
+        "EGRESS_RELAY_BASE_URL: http://relay.internal:9443\n"
+        "SERVER_SANDBOX_URL=${EGRESS_RELAY_BASE_URL}\n"
+        "GINLIX_DATA_SEC_ENABLED:\n"
+        "LITERAL_TEMPLATE='${GINLIX_DATA_URL}/literal'\n"
+    )
+    env_interp.write_text(orig_interp, encoding="utf-8")
+    env_interp.chmod(0o600)
+    before_eff = _compose_eval_env(orig_interp)
+
+    res = _run_migrate(env_interp)
+    assert res.returncode == 0, f"stderr={res.stderr}"
+    after_text = env_interp.read_text(encoding="utf-8")
+    after_eff = _compose_eval_env(after_text)
+
+    # No legacy keys left in assignments
+    for old_key in (
+        "GINLIX_DATA_URL",
+        "PUBLIC_API_BASE_URL",
+        "GINLIXFLOW_BASE_URL",
+        "PDF_RENDER_INTERNAL_BASE",
+        "EGRESS_RELAY_LOOPBACK_URL",
+        "EGRESS_RELAY_BASE_URL",
+        "GINLIX_DATA_SEC_ENABLED",
+    ):
+        assert old_key not in after_eff, f"legacy key {old_key} remained:\n{after_text}"
+
+    # Reference rewritten cleanly for PUBLIC_API_BASE_URL -> LANGALPHA_DATA_SANDBOX_URL
+    assert "LANGALPHA_DATA_SANDBOX_URL=${LANGALPHA_DATA_URL}/sandbox" in after_text, after_text
+    assert "CUSTOM_HEALTH_URL=${LANGALPHA_DATA_SANDBOX_URL}/health" in after_text, after_text
+
+    # Every key's effective value before and after matches identically
+    assert after_eff["LANGALPHA_DATA_URL"] == before_eff["GINLIX_DATA_URL"] == "http://data.internal:8080"
+    assert after_eff["LANGALPHA_DATA_SANDBOX_URL"] == before_eff["PUBLIC_API_BASE_URL"] == "http://data.internal:8080/sandbox"
+    assert after_eff["CUSTOM_HEALTH_URL"] == before_eff["CUSTOM_HEALTH_URL"] == "http://data.internal:8080/sandbox/health"
+    assert after_eff["SERVER_LOOPBACK_URL"] == before_eff["GINLIXFLOW_BASE_URL"] == "http://127.0.0.1:8000"
+    assert after_eff["SERVER_SANDBOX_URL"] == before_eff["SERVER_SANDBOX_URL"] == "http://relay.internal:9443"
+    assert after_eff["LANGALPHA_DATA_SEC_ENABLED"] == before_eff["GINLIX_DATA_SEC_ENABLED"] == ""
+    assert after_eff["LITERAL_TEMPLATE"] == before_eff["LITERAL_TEMPLATE"] == "${GINLIX_DATA_URL}/literal"
+
+    # Case 2: Distinct interpolated values that truly conflict -> abort and leave .env untouched
+    env_conflict = tmp_path / "interp_conflict.env"
+    orig_conflict = (
+        "HOST_A: 127.0.0.1\n"
+        "HOST_B: 127.0.0.2\n"
+        "GINLIXFLOW_BASE_URL=http://${HOST_A}:8000\n"
+        "PDF_RENDER_INTERNAL_BASE: http://${HOST_B}:8000\n"
+    )
+    env_conflict.write_text(orig_conflict, encoding="utf-8")
+    env_conflict.chmod(0o600)
+    res_conflict = _run_migrate(env_conflict)
+    assert res_conflict.returncode != 0, f"expected conflict, stdout={res_conflict.stdout!r}"
+    assert "SERVER_LOOPBACK_URL" in res_conflict.stderr, res_conflict.stderr
+    assert env_conflict.read_text(encoding="utf-8") == orig_conflict
+
+
+def test_dockerignore_excludes_upgrade_backup_directory() -> None:
+    """sync15a r3 #5: .dockerignore excludes .upgrade-backup/ (which retains plaintext
+    0600 .env snapshots for local rollback) from Docker build contexts.
+    """
+    dockerignore_lines = [
+        ln.strip()
+        for ln in (_REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    assert any(
+        ln in (".upgrade-backup", ".upgrade-backup/", "**/.upgrade-backup", "**/.upgrade-backup/")
+        for ln in dockerignore_lines
+    ), dockerignore_lines
+
+
+def test_env_tokens_migrate_skips_multiline_single_quoted_value_with_notice(
+    tmp_path: Path,
+) -> None:
+    """sync15a r4 #3: when .env contains a multiline single-quoted value whose interior line
+    resembles a legacy key assignment (e.g. GINLIX_DATA_URL=...), migrate_renamed_env_keys
+    skips rewriting, leaves the file byte-for-byte unchanged, prints a clear notice, and
+    exits 0 (backend compatibility keeps boot working).
+    """
+    env_tokens_sh = _REPO_ROOT / "scripts" / "standalone" / "env_tokens.sh"
+
+    def _run_fn(fn_name: str, env_file: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'source "$1" && {fn_name} "$2"',
+                "_",
+                str(env_tokens_sh),
+                str(env_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # Case 1: Multiline single-quoted value containing a line looking like a legacy key
+    env_sq = tmp_path / "multiline_single.env"
+    orig_sq = (
+        "DOMAIN=example.com\n"
+        "MULTILINE_CERT='line1\n"
+        "GINLIX_DATA_URL=http://inside-single-quote.invalid:8080\n"
+        "line3'\n"
+    )
+    env_sq.write_text(orig_sq, encoding="utf-8")
+    env_sq.chmod(0o600)
+
+    r_sq = _run_fn("migrate_renamed_env_keys", env_sq)
+    assert r_sq.returncode == 0, f"stderr={r_sq.stderr}"
+    assert r_sq.stdout.strip() == "", f"expected no migrated keys, stdout={r_sq.stdout!r}"
+    assert "skipped" in r_sq.stderr.lower(), r_sq.stderr
+    assert "single-quoted" in r_sq.stderr.lower(), r_sq.stderr
+    assert env_sq.read_text(encoding="utf-8") == orig_sq
+
+    # detect_renamed_env_keys must not false-positive on text inside multiline single quotes
+    d_sq = _run_fn("detect_renamed_env_keys", env_sq)
+    assert d_sq.returncode == 0
+    assert d_sq.stdout.strip() == "", f"unexpected detection: {d_sq.stdout!r}"
+
+    # Case 2: Both a real top-level legacy key and a multiline single-quoted block -> still skip rewrite
+    env_mixed = tmp_path / "multiline_mixed.env"
+    orig_mixed = (
+        "EGRESS_RELAY_BASE_URL=http://backend:8000\n"
+        "MULTILINE_NOTE='header\n"
+        "GINLIX_DATA_URL=http://inside-note.invalid\n"
+        "footer'\n"
+    )
+    env_mixed.write_text(orig_mixed, encoding="utf-8")
+    env_mixed.chmod(0o600)
+
+    r_mixed = _run_fn("migrate_renamed_env_keys", env_mixed)
+    assert r_mixed.returncode == 0, f"stderr={r_mixed.stderr}"
+    assert r_mixed.stdout.strip() == ""
+    assert "skipped" in r_mixed.stderr.lower(), r_mixed.stderr
+    assert env_mixed.read_text(encoding="utf-8") == orig_mixed
+
+    d_mixed = _run_fn("detect_renamed_env_keys", env_mixed)
+    assert d_mixed.returncode == 0
+    assert d_mixed.stdout.strip().split() == ["EGRESS_RELAY_BASE_URL"]
+
+    # Case 3: Multiline double-quoted value also skips rewrite with notice
+    env_dq = tmp_path / "multiline_double.env"
+    orig_dq = (
+        'APNS_PRIVATE_KEY="-----BEGIN KEY-----\n'
+        "GINLIX_DATA_URL=http://inside-dq.invalid\n"
+        '-----END KEY-----"\n'
+    )
+    env_dq.write_text(orig_dq, encoding="utf-8")
+    env_dq.chmod(0o600)
+
+    r_dq = _run_fn("migrate_renamed_env_keys", env_dq)
+    assert r_dq.returncode == 0, f"stderr={r_dq.stderr}"
+    assert r_dq.stdout.strip() == ""
+    assert "skipped" in r_dq.stderr.lower(), r_dq.stderr
+    assert env_dq.read_text(encoding="utf-8") == orig_dq
+
+
+def test_standalone_restore_hints_legacy_env_keys_on_completion(tmp_path: Path) -> None:
+    """sync15a r4 #2: restore.sh accepts an older .env with renamed legacy keys without
+    refusing restore, leaves the restored .env intact (backend compatibility handles boot),
+    and prints a completion hint advising `env_tokens.sh` rename migration.
+    """
+    import hashlib
+    import json
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    (work_dir / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    (work_dir / "docker-compose.core.yml").write_text("services: {}\n", encoding="utf-8")
+    sql_dir = work_dir / "scripts/dalton/sql"
+    sql_dir.mkdir(parents=True)
+    shutil.copy2(
+        _REPO_ROOT / "scripts/dalton/sql/personal_integrations_restore_reset.sql",
+        sql_dir / "personal_integrations_restore_reset.sql",
+    )
+    scripts_dir = work_dir / "scripts/standalone"
+    scripts_dir.mkdir(parents=True)
+    for fname in ("restore.sh", "env_tokens.sh", "storage_config.py"):
+        shutil.copy2(_REPO_ROOT / "scripts/standalone" / fname, scripts_dir / fname)
+
+    env_text = (
+        "COMPOSE_PROJECT_NAME=dalton-restore-hint-test\n"
+        "DOMAIN=localhost\n"
+        "DALTON_TLS_MODE=loopback\n"
+        "DALTON_EDGE_PORT=8088\n"
+        "DB_HOST=postgres\n"
+        "DB_USER=postgres\n"
+        "DB_PASSWORD=testpass\n"
+        "DB_NAME=postgres\n"
+        "EGRESS_RELAY_BASE_URL=http://backend:8000\n"
+    )
+    env_file = work_dir / ".env"
+    env_file.write_text(env_text, encoding="utf-8")
+    env_file.chmod(0o600)
+
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+    dump_bytes = b"PGDMP-FAKE-BACKUP"
+    (backup_dir / "postgres.dump").write_bytes(dump_bytes)
+    manifest = {
+        "schema_version": 1,
+        "db_name": "postgres",
+        "alembic_upstream": "148",
+        "alembic_dalton": "d049",
+        "minio_included": False,
+        "caddy_included": False,
+    }
+    manifest_bytes = json.dumps(manifest).encode("utf-8")
+    (backup_dir / "manifest.json").write_bytes(manifest_bytes)
+    sums = (
+        f"{hashlib.sha256(dump_bytes).hexdigest()}  postgres.dump\n"
+        f"{hashlib.sha256(manifest_bytes).hexdigest()}  manifest.json\n"
+    )
+    (backup_dir / "SHA256SUMS").write_text(sums, encoding="utf-8")
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+
+args = sys.argv[1:]
+if not args or args[0] != "compose":
+    sys.exit(0)
+
+i = 1
+while i < len(args):
+    if args[i] in ("-p", "-f", "--env-file", "--project-directory", "--profile"):
+        i += 2
+    else:
+        break
+sub = args[i] if i < len(args) else ""
+rest = args[i + 1 :]
+
+if sub == "config":
+    if "--services" in rest:
+        sys.stdout.write("postgres\\nredis\\nbackend\\nedge\\n")
+        sys.exit(0)
+    if "--format" in rest and "json" in rest:
+        cfg = {
+            "services": {
+                "backend": {
+                    "environment": {
+                        "DB_HOST": "postgres",
+                        "DB_USER": "postgres",
+                        "DB_PASSWORD": "testpass",
+                        "DB_NAME": "postgres",
+                    }
+                }
+            }
+        }
+        sys.stdout.write(json.dumps(cfg))
+        sys.exit(0)
+    sys.exit(0)
+
+if sub == "ps":
+    sys.stdout.write("postgres\\nredis\\nbackend\\nedge\\n")
+    sys.exit(0)
+
+if sub in ("up", "build", "stop", "run"):
+    sys.exit(0)
+
+if sub == "port":
+    sys.stdout.write("127.0.0.1:8088\\n")
+    sys.exit(0)
+
+if sub == "exec":
+    joined = " ".join(rest)
+    if "pg_isready" in rest:
+        sys.exit(0)
+    if "pg_restore" in rest:
+        if "--list" in rest:
+            sys.stdout.write("1; 0 0 TABLE public users postgres\\n")
+        sys.exit(0)
+    if "postgres" in rest and "psql" in joined:
+        if "is_superuser" in joined or "rolsuper" in joined:
+            sys.stdout.write("on\\n")
+        elif "pg_database" in joined:
+            sys.stdout.write("postgres\\n")
+        elif "pg_class" in joined:
+            sys.stdout.write("0\\t0\\t0\\n")
+        elif "to_regclass" in joined:
+            sys.stdout.write("\\n")
+        elif "uploading" in joined:
+            sys.stdout.write("0\\n")
+        elif "alembic_version_dalton" in joined:
+            sys.stdout.write("d049\\n")
+        elif "alembic_version" in joined:
+            sys.stdout.write("148\\n")
+        sys.exit(0)
+    sys.exit(0)
+
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+
+    fake_curl = fake_bin / "curl"
+    fake_curl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_curl.chmod(0o755)
+
+    res = subprocess.run(
+        [
+            "bash",
+            str(_REPO_ROOT / "scripts/standalone/restore.sh"),
+            "--work-dir",
+            str(work_dir),
+            "--backup-dir",
+            str(backup_dir),
+            "--skip-minio",
+            "--skip-caddy",
+            "--skip-edge-build",
+        ],
+        cwd=str(work_dir),
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "PYTHONPATH": str(_REPO_ROOT),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert "EGRESS_RELAY_BASE_URL=http://backend:8000" in env_file.read_text(encoding="utf-8")
+    assert "检测到旧配置名" in res.stdout, res.stdout
+    assert "EGRESS_RELAY_BASE_URL" in res.stdout, res.stdout
+    assert "env_tokens.sh" in res.stdout, res.stdout
+    assert "migrate_renamed_env_keys" in res.stdout, res.stdout

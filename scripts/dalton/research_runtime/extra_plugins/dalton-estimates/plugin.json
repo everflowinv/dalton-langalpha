@@ -1,0 +1,19 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "dalton-estimates",
+  "version": "0.1.0",
+  "description": "Sell-side consensus estimates and implied valuation model snapshot connector (commercial).",
+  "author": { "name": "Dalton" },
+  "license": "Proprietary",
+  "extensions": {
+    "ai.langalpha": {
+      "servers": {
+        "dalton_estimates": {
+          "description": "Sell-side consensus estimates (`consensus` with optional params.shares_bn and params.tax).",
+          "tool_exposure_mode": "summary",
+          "instruction": "Use `consensus(ticker=..., params={'shares_bn': ..., 'tax': ...})` to retrieve earnings/revenue estimates, EPS revisions, price targets, and implied_model snapshot."
+        }
+      }
+    }
+  }
+}

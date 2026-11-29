@@ -313,7 +313,7 @@ class TestCoreAndEverflowOverlayParity:
         role_cfg_dalton = _load_default_agent_config()
 
         assert [p.name for p in infra_dalton.market_data.providers] == [
-            "ginlix-data",
+            "langalpha-data",
             "tushare",
             "yfinance",
             "yfinance",
@@ -335,7 +335,7 @@ class TestCoreAndEverflowOverlayParity:
         role_cfg_empty = _load_default_agent_config()
 
         assert [p.name for p in infra_empty.market_data.providers] == [
-            "ginlix-data",
+            "langalpha-data",
             "tushare",
             "yfinance",
             "fmp",

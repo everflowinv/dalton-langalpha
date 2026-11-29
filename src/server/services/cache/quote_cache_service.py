@@ -66,7 +66,8 @@ _NO_DATA = {"__no_data__": True}
 # v11: DALTON-HOOK(extended-hours-quotes) yfinance snapshots carry extended-hours fields.
 # v12: DALTON-HOOK(extended-hours-quotes) yfinance rows fetched once Yahoo marks
 # the market CLOSED keep the session's after-hours print.
-_QUOTE_SCHEMA_VERSION = 12  # DALTON-HOOK(extended-hours-quotes)
+# v13: LangAlpha Data rows carry ``source`` ``langalpha-data`` (upstream v11).
+_QUOTE_SCHEMA_VERSION = 13  # DALTON-HOOK(extended-hours-quotes)
 
 
 def _closed_recently(cal: MarketCalendar, now: datetime, window: timedelta) -> bool:

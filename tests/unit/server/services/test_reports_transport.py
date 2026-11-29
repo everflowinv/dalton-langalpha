@@ -75,7 +75,7 @@ async def test_problem_reports_default_off_even_with_platform_and_auth_url(monke
 
     monkeypatch.delenv("DALTON_PROBLEM_REPORTS_ENABLED", raising=False)
     monkeypatch.setattr(reports, "HOST_MODE", "platform")
-    monkeypatch.setattr(reports, "AUTH_SERVICE_URL", "https://auth.example.test")
+    monkeypatch.setattr(reports, "PLATFORM_SERVICE_URL", "https://auth.example.test")
     dalton_settings.get_dalton_config.cache_clear()
 
     assert reports.reports_enabled() is False

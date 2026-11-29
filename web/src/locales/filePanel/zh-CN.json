@@ -3,6 +3,9 @@
     "files": "工作区",
     "memory": "记忆",
     "memo": "备忘录",
+    "drive": "Drive",
+    "driveMemos": "备忘录",
+    "driveTrash": "回收站",
     "status": "状态"
   },
   "sourcesTab": "来源（{{count}}）",
@@ -39,6 +42,7 @@
   "noFilesYet": "暂无文件",
   "noTypeMatches": "没有 {{type}} 文件",
   "openFile": "打开文件",
+  "driveUnavailable": "Drive 暂时无法使用。",
   "files": "文件",
   "dropToUploadHint": "将文件拖放到此处上传。",
   "openFiles": "已打开的标签页",
@@ -154,6 +158,7 @@
   "uploadFile": "上传文件",
   "cancelUpload": "取消上传",
   "uploadSendFailed": "文件未能发送。请检查网络连接后重试。",
+  "uploadBlocked": "文件被防火墙拦下，多半是因为文件内容。请压缩成 zip 后重试。",
   "away": {
     "retryMac": "现在连不上你的 Mac，请等它唤醒并联网后再试。",
     "retryNamed": "现在连不上 {{name}}，请等它开机并联网后再试。",

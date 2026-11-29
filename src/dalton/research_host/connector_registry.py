@@ -47,6 +47,8 @@ FanoutProvider = Callable[
 ]
 ReadHandler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 LockHandoffHandler = Callable[[dict[str, Any]], Awaitable[tuple[int, dict[str, Any]] | dict[str, Any]] | tuple[int, dict[str, Any]] | dict[str, Any]]
+LockPrepareHandoffHandler = Callable[..., Awaitable[tuple[int, dict[str, Any]] | dict[str, Any]] | tuple[int, dict[str, Any]] | dict[str, Any]]
+InternalRouteHandler = Callable[..., Awaitable[tuple[int, dict[str, Any]] | dict[str, Any]] | tuple[int, dict[str, Any]] | dict[str, Any]]
 HealthFieldProvider = Callable[[frozenset[CapabilityId]], Any]
 
 
@@ -87,6 +89,14 @@ class ConnectorRegistry:
     health_fields: dict[str, tuple[CapabilityId | None, HealthFieldProvider]] = field(default_factory=dict)
     # Generic admin lock-handoff handlers for `POST /admin/{connector_id}/acquire-lock`
     lock_handoff_handlers: dict[str, tuple[CapabilityId | None, LockHandoffHandler]] = field(default_factory=dict)
+    # Generic admin lock prepare-handoff handlers for `GET/POST /admin/{connector_id}/prepare-handoff`
+    lock_prepare_handoff_handlers: dict[str, tuple[CapabilityId | None, LockPrepareHandoffHandler]] = field(
+        default_factory=dict
+    )
+    # Generic admin-authenticated internal HTTP routes mounted at `/internal/{subpath}`
+    internal_routes: dict[tuple[str, str], tuple[CapabilityId | None, InternalRouteHandler]] = field(
+        default_factory=dict
+    )
     # Optional shutdown hooks (e.g., releasing exclusive file locks)
     shutdown_hooks: list[Callable[[], Awaitable[None] | None]] = field(default_factory=list)
 
@@ -164,6 +174,29 @@ class ConnectorRegistry:
     ) -> None:
         """Register an admin lock-acquisition callback for ``POST /admin/{connector_id}/acquire-lock``."""
         self.lock_handoff_handlers[str(connector_id).strip()] = (capability, acquire_fn)
+
+    def register_lock_prepare_handoff(
+        self,
+        connector_id: str,
+        capability: CapabilityId | None,
+        prepare_fn: LockPrepareHandoffHandler,
+    ) -> None:
+        """Register an admin prepare-handoff callback for ``GET/POST /admin/{connector_id}/prepare-handoff``."""
+        self.lock_prepare_handoff_handlers[str(connector_id).strip()] = (capability, prepare_fn)
+
+    def register_internal_route(
+        self,
+        method: str,
+        subpath: str,
+        capability: CapabilityId | None,
+        handler: InternalRouteHandler,
+    ) -> None:
+        """Register an admin-authenticated internal HTTP route mounted under ``/internal/{subpath}``."""
+        norm_method = str(method or "POST").strip().upper()
+        norm_subpath = str(subpath or "").strip().lstrip("/")
+        if not norm_subpath:
+            raise ValueError("internal route subpath must be non-empty")
+        self.internal_routes[(norm_method, norm_subpath)] = (capability, handler)
 
     def register_caller_admin_secret(self, secret: str) -> None:
         cleaned = str(secret or "").strip()

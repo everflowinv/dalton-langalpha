@@ -731,7 +731,7 @@
         "markets": [
           "us"
         ],
-        "name": "ginlix-data",
+        "name": "langalpha-data",
         "snapshot_markets": null
       },
       {
@@ -781,7 +781,7 @@
         "markets": [
           "all"
         ],
-        "name": "ginlix-data",
+        "name": "langalpha-data",
         "snapshot_markets": null
       },
       {
@@ -1062,7 +1062,7 @@
       "enabled": true,
       "env_keys": [
         "FMP_API_KEY",
-        "GINLIX_DATA_URL"
+        "LANGALPHA_DATA_URL"
       ],
       "header_keys": [],
       "name": "price_data",
@@ -1082,7 +1082,7 @@
       "enabled": true,
       "env_keys": [
         "FMP_API_KEY",
-        "GINLIX_DATA_URL"
+        "LANGALPHA_DATA_URL"
       ],
       "header_keys": [],
       "name": "fundamentals",
@@ -1120,7 +1120,7 @@
       "command": "uv",
       "enabled": true,
       "env_keys": [
-        "GINLIX_DATA_URL"
+        "LANGALPHA_DATA_URL"
       ],
       "header_keys": [],
       "name": "options",

@@ -50,6 +50,7 @@ from datetime import UTC, datetime, timedelta, timezone
 import fcntl
 import http.client
 import json
+import logging
 import os
 from pathlib import Path
 import plistlib
@@ -70,6 +71,20 @@ DEFAULT_REDIS_SERVER_SAMPLE_INTERVAL_SECONDS = 30
 DEFAULT_REDIS_SERVER_STALE_SECONDS = DEFAULT_REDIS_SERVER_SAMPLE_INTERVAL_SECONDS * 3
 DEFAULT_REDIS_ALERT_COOLDOWN_SECONDS = 1800
 DEFAULT_GATEWAY_URL = "http://127.0.0.1:8962"
+DEFAULT_RESEARCH_HOST_HEALTH_URL = "http://127.0.0.1:8951/healthz"
+DEFAULT_LEGACY_BRIDGE_HEALTH_URL = "http://127.0.0.1:8960/healthz"
+SHORT_OBS_SCHEMA_VERSION = 1
+SHORT_OBS_MAX_GAP_SECONDS = 300.0
+_RESEARCH_HOST_REQUIRED_COUNTER_FIELDS: tuple[str, ...] = (
+    "connector_metrics",
+    "ingest_metrics",
+)
+_LEGACY_BRIDGE_REQUIRED_COUNTER_FIELDS: tuple[str, ...] = (
+    "route_metrics",
+    "legacy_forwarded_calls_by_route",
+    "legacy_forwarded_ingests_by_target",
+)
+PUBLIC_STDIO_SOURCE_IDS: tuple[str, ...] = ("dalton_sec", "dalton_macro")
 DEFAULT_GATEWAY_ALERT_TIMEOUT_SECONDS = 30.0  # Matches Feishu DEFAULT_FEISHU_HTTP_TIMEOUT_MS (30s)
 REDIS_DIAG_LARGE_PAYLOAD_BYTES = 512 * 1024
 REDIS_DIAG_P2_RECOVERED_THRESHOLD = 5
@@ -80,9 +95,46 @@ REDIS_DIAG_P2_SLOWLOG_US_THRESHOLD = 100_000
 
 _LOCAL_PATH_RE = re.compile(r"/(?:Users|private|opt|tmp|var)/[^\s,;:\"')\]>]+")
 
+logger = logging.getLogger(__name__)
+
 
 def _repo_root_default() -> Path:
     return Path(__file__).resolve().parents[4]
+
+
+def _ensure_repo_root_on_sys_path() -> Path:
+    """Ensure the repository root is on ``sys.path`` when invoked directly via LaunchAgent."""
+    repo_root = _repo_root_default()
+    repo_str = str(repo_root)
+    if repo_str not in sys.path:
+        sys.path.insert(0, repo_str)
+    return repo_root
+
+
+_ensure_repo_root_on_sys_path()
+
+
+def _import_public_stdio_metrics() -> Any:
+    """Import ``src.dalton.public_stdio_metrics`` safely from direct script execution."""
+    _ensure_repo_root_on_sys_path()
+    from src.dalton import public_stdio_metrics
+
+    return public_stdio_metrics
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _scrub_local_paths(text: Any) -> str:
@@ -1107,6 +1159,587 @@ def dispatch_redis_diag_alerts(
     return dispatched
 
 
+def _fetch_health_json(url: str, timeout_s: float = 3.0) -> tuple[int | None, dict[str, Any] | None]:
+    """Fetch a local `/healthz` JSON payload without using outbound proxies."""
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        return None, None
+    req = urllib.request.Request(cleaned, headers={"Accept": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            status = int(getattr(resp, "status", 200))
+            body = resp.read().decode("utf-8", errors="replace")
+            parsed = json.loads(body)
+            return status, parsed if isinstance(parsed, dict) else None
+    except urllib.error.HTTPError as exc:
+        try:
+            parsed = json.loads(exc.read().decode("utf-8", errors="replace"))
+        except Exception:
+            parsed = None
+        return int(exc.code), parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None, None
+
+
+def _accumulate_nested_counter_map(
+    accumulated: dict[str, dict[str, int]],
+    prev_raw: dict[str, dict[str, int]],
+    curr_raw: dict[str, Any],
+    *,
+    boot_changed: bool,
+) -> dict[str, dict[str, int]]:
+    """Compute restart-aware monotonic deltas (`cur - prev` on same boot_id, `cur` on boot_id change)."""
+    next_raw: dict[str, dict[str, int]] = {}
+    if not isinstance(curr_raw, dict):
+        return next_raw
+    for key, val in curr_raw.items():
+        if not isinstance(val, dict):
+            continue
+        k_str = str(key)
+        acc_bucket = accumulated.setdefault(k_str, {})
+        prev_bucket = {} if boot_changed else prev_raw.get(k_str, {})
+        cur_clean: dict[str, int] = {}
+        for metric_k, metric_v in val.items():
+            if isinstance(metric_v, bool) or not isinstance(metric_v, (int, float)):
+                continue
+            cur_int = max(0, int(metric_v))
+            cur_clean[str(metric_k)] = cur_int
+            prev_int = max(0, int(prev_bucket.get(str(metric_k), 0)))
+            delta = cur_int if boot_changed else max(0, cur_int - prev_int)
+            acc_bucket[str(metric_k)] = int(acc_bucket.get(str(metric_k), 0)) + delta
+        next_raw[k_str] = cur_clean
+    return next_raw
+
+
+def _is_valid_metrics_health(
+    http_status: int | None,
+    health: dict[str, Any] | None,
+    required_counter_fields: tuple[str, ...],
+) -> bool:
+    """Return True iff health is HTTP 200, `ok=True`, non-conflict, non-empty `boot_id`, `draining is False`, and all required counter dicts."""
+    if http_status != 200 or not isinstance(health, dict):
+        return False
+    if health.get("ok") is not True:
+        return False
+    if str(health.get("status") or "").strip().lower() == "cutover_mode_conflict":
+        return False
+    if str(health.get("bridge_mcp_mode") or "").strip().lower() == "conflict":
+        return False
+    if str(health.get("cutover_state") or "").strip().lower() == "cutover_mode_conflict":
+        return False
+    raw_boot = health.get("boot_id")
+    if not isinstance(raw_boot, str) or not raw_boot.strip():
+        return False
+    if health.get("draining") is not False:
+        return False
+    for field_name in required_counter_fields:
+        if not isinstance(health.get(field_name), dict):
+            return False
+    return True
+
+
+def record_public_stdio_sample(
+    path: Path,
+    source_id: str,
+    *,
+    ok: bool,
+    timed_out: bool = False,
+    error_code: str = "",
+    boot_id: str | None = None,
+    now: datetime | None = None,
+    kind: str = "real",
+) -> dict[str, Any]:
+    """Atomically increment persisted public stdio counters (`dalton_sec`, `dalton_macro`).
+
+    Delegates to `src.dalton.public_stdio_metrics.record_public_stdio_call` so real tool calls
+    (`kind="real"` -> `sources`) and data-map probes (`kind="probe"` -> `probes`) stay strictly separated.
+    """
+    metrics_mod = _import_public_stdio_metrics()
+
+    doc = metrics_mod.record_public_stdio_call(
+        source_id,
+        ok=ok,
+        timed_out=timed_out,
+        error_code=error_code,
+        kind=kind,
+        path=path,
+        boot_id=boot_id,
+        now=now,
+    )
+    return doc if isinstance(doc, dict) else {}
+
+
+def _load_public_stdio_metrics_file(path: Path | None) -> dict[str, Any] | None:
+    metrics_mod = _import_public_stdio_metrics()
+
+    sources, _probes = metrics_mod.load_public_stdio_metrics_document(path)
+    return sources
+
+
+def _load_public_stdio_metrics_and_probes(
+    path: Path | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    metrics_mod = _import_public_stdio_metrics()
+
+    return metrics_mod.load_public_stdio_metrics_document(path)
+
+
+def _accumulate_public_stdio_section(
+    section_state: dict[str, Any],
+    raw_section: dict[str, Any],
+    *,
+    seed_known_sources: bool = False,
+    t_metrics_live_dt: datetime | None = None,
+    just_went_live: bool = False,
+) -> None:
+    """Update a tracked public stdio state section (`public_stdio_sources` or `public_stdio_probes`)."""
+    metrics_mod = _import_public_stdio_metrics()
+
+    keys_to_process: list[str] = list(raw_section.keys())
+    if seed_known_sources:
+        for known in sorted(metrics_mod.PUBLIC_STDIO_SOURCES):
+            if known not in raw_section and known not in section_state:
+                section_state[known] = {
+                    "baseline_established": True,
+                    "last_boot_id": None,
+                    "boot_changes": 0,
+                    "last_raw": {"requests": 0, "ok": 0, "failures": 0, "timeouts": 0},
+                    "last_workers": {},
+                    "accumulated": {"requests": 0, "ok": 0, "failures": 0, "timeouts": 0},
+                    "last_ok_at": None,
+                    "last_status": None,
+                    "last_error_code": None,
+                    "last_sample_at": None,
+                }
+    for src_id in keys_to_process:
+        raw_src = raw_section.get(src_id)
+        if not isinstance(raw_src, dict):
+            continue
+        src_key = str(src_id).strip()
+        if not src_key:
+            continue
+        entry = section_state.setdefault(
+            src_key,
+            {
+                "baseline_established": False,
+                "last_boot_id": None,
+                "boot_changes": 0,
+                "last_raw": {},
+                "last_workers": {},
+                "accumulated": {"requests": 0, "ok": 0, "failures": 0, "timeouts": 0},
+                "last_ok_at": None,
+                "last_status": None,
+                "last_error_code": None,
+                "last_sample_at": None,
+            },
+        )
+        if "baseline_established" in entry:
+            was_baselined = bool(entry.get("baseline_established"))
+        else:
+            was_baselined = bool(
+                entry.get("last_boot_id") or entry.get("last_raw") or entry.get("last_workers")
+            )
+        # If the source bucket was first created AT/AFTER `t_metrics_live` (and we are past the
+        # opening baseline tick), every sample in `raw_src` happened inside the live observation
+        # window, so accumulate from a zero baseline rather than swallowing the first real call.
+        started_in_window = False
+        if not was_baselined and not just_went_live and t_metrics_live_dt is not None:
+            first_dt = _parse_iso_utc(raw_src.get("first_sample_at"))
+            if first_dt is not None and first_dt >= t_metrics_live_dt:
+                started_in_window = True
+        should_accumulate = was_baselined or started_in_window
+        cur_series = str(raw_src.get("series_id") or raw_src.get("boot_id") or "").strip() or None
+        prev_series = entry.get("last_boot_id")
+        series_changed = bool(was_baselined and cur_series and prev_series and cur_series != prev_series)
+        if series_changed:
+            entry["boot_changes"] = int(entry.get("boot_changes", 0)) + 1
+        if cur_series:
+            entry["last_boot_id"] = cur_series
+        raw_workers = raw_src.get("workers")
+        acc_src = entry.setdefault("accumulated", {"requests": 0, "ok": 0, "failures": 0, "timeouts": 0})
+        if isinstance(raw_workers, dict) and raw_workers:
+            prev_workers = {} if (series_changed or started_in_window) else (entry.get("last_workers") or {})
+            next_workers: dict[str, dict[str, int]] = {}
+            for wid, w_raw in raw_workers.items():
+                if not isinstance(w_raw, dict):
+                    continue
+                wid_s = str(wid)
+                prev_w = prev_workers.get(wid_s) if isinstance(prev_workers.get(wid_s), dict) else {}
+                cur_w: dict[str, int] = {}
+                for m_key in ("requests", "ok", "failures", "timeouts"):
+                    m_val = w_raw.get(m_key, 0)
+                    cur_int = max(0, int(m_val)) if isinstance(m_val, (int, float)) and not isinstance(m_val, bool) else 0
+                    cur_w[m_key] = cur_int
+                    if should_accumulate:
+                        prev_int = max(0, int(prev_w.get(m_key, 0)))
+                        delta = cur_int if cur_int < prev_int else (cur_int - prev_int)
+                        acc_src[m_key] = int(acc_src.get(m_key, 0)) + delta
+                next_workers[wid_s] = cur_w
+            entry["last_workers"] = next_workers
+            entry["last_raw"] = {
+                m_key: sum(w.get(m_key, 0) for w in next_workers.values())
+                for m_key in ("requests", "ok", "failures", "timeouts")
+            }
+        else:
+            prev_raw = {} if (series_changed or started_in_window) else (entry.get("last_raw") or {})
+            next_raw: dict[str, int] = {}
+            for m_key in ("requests", "ok", "failures", "timeouts"):
+                m_val = raw_src.get(m_key, 0)
+                cur_int = max(0, int(m_val)) if isinstance(m_val, (int, float)) and not isinstance(m_val, bool) else 0
+                next_raw[m_key] = cur_int
+                if should_accumulate:
+                    prev_int = max(0, int(prev_raw.get(m_key, 0)))
+                    delta = cur_int if (series_changed or cur_int < prev_int) else (cur_int - prev_int)
+                    acc_src[m_key] = int(acc_src.get(m_key, 0)) + delta
+            entry["last_raw"] = next_raw
+        entry["baseline_established"] = True
+        if raw_src.get("last_ok_at"):
+            entry["last_ok_at"] = raw_src.get("last_ok_at")
+        if raw_src.get("last_status") is not None:
+            entry["last_status"] = raw_src.get("last_status")
+        entry["last_error_code"] = raw_src.get("last_error_code")
+        if raw_src.get("last_sample_at"):
+            entry["last_sample_at"] = raw_src.get("last_sample_at")
+
+
+def update_short_observation_state(
+    state: dict[str, Any] | None,
+    *,
+    research_host_status: int | None,
+    research_host_health: dict[str, Any] | None,
+    legacy_bridge_status: int | None,
+    legacy_bridge_health: dict[str, Any] | None,
+    public_stdio_metrics: dict[str, Any] | None = None,
+    public_stdio_probes: dict[str, Any] | None = None,
+    now: datetime | None = None,
+    max_gap_seconds: float = SHORT_OBS_MAX_GAP_SECONDS,
+) -> dict[str, Any]:
+    """Advance short-observation persisted metrics by one sample (`boot_id`-aware, §6.5 (1) #1).
+
+    Timing (`t_metrics_live`, `effective_observation_seconds`) starts ONLY once BOTH `:8951`
+    and `:8960` report HTTP 200 with non-empty `boot_id`, required metric counter maps, and
+    `draining == False`.
+    """
+    ts = (now or datetime.now(UTC)).astimezone(UTC)
+    ts_iso = ts.isoformat()
+    ts_epoch = ts.timestamp()
+
+    out: dict[str, Any] = (
+        json.loads(json.dumps(state))
+        if isinstance(state, dict) and state.get("schema_version") == SHORT_OBS_SCHEMA_VERSION
+        else {
+            "schema_version": SHORT_OBS_SCHEMA_VERSION,
+            "t_metrics_live": None,
+            "last_sample_at": None,
+            "last_sample_epoch": None,
+            "last_sample_valid": False,
+            "total_samples": 0,
+            "pre_live_samples": 0,
+            "effective_observation_seconds": 0.0,
+            "unobserved_seconds": 0.0,
+            "unobserved_windows": [],
+            "services": {},
+            "public_stdio_baseline_established": False,
+            "public_stdio_sources": {},
+            "public_stdio_probes": {},
+            "guidepoint": {
+                "first_refresh_success_count": None,
+                "latest_refresh_success_count": 0,
+                "refresh_success_delta": 0,
+                "first_post_refresh_search_ok_count": None,
+                "latest_post_refresh_search_ok_count": 0,
+                "post_refresh_search_ok_delta": 0,
+                "refresh_error_count": 0,
+                "last_refresh_at": None,
+                "owner_lock_held": None,
+                "standby": None,
+                "tmp_files_count": 0,
+                "owner_lock_violation_samples": 0,
+            },
+            "alphaengine": {
+                "legacy_owner_lock_held": None,
+                "research_host_owner_lock_held": None,
+                "research_host_standby": None,
+            },
+        }
+    )
+
+    rh_live = _is_valid_metrics_health(
+        research_host_status,
+        research_host_health,
+        _RESEARCH_HOST_REQUIRED_COUNTER_FIELDS,
+    )
+    lb_live = _is_valid_metrics_health(
+        legacy_bridge_status,
+        legacy_bridge_health,
+        _LEGACY_BRIDGE_REQUIRED_COUNTER_FIELDS,
+    )
+    both_live = rh_live and lb_live
+
+    was_live = out.get("t_metrics_live") is not None
+    just_went_live = False
+    if not was_live:
+        if both_live:
+            out["t_metrics_live"] = ts_iso
+            out["last_sample_at"] = ts_iso
+            out["last_sample_epoch"] = ts_epoch
+            out["last_sample_valid"] = True
+            just_went_live = True
+        else:
+            out["pre_live_samples"] = int(out.get("pre_live_samples", 0)) + 1
+            out["last_sample_valid"] = False
+    else:
+        prev_epoch = out.get("last_sample_epoch")
+        prev_valid = out.get("last_sample_valid", True) is True
+        if isinstance(prev_epoch, (int, float)):
+            gap_s = max(0.0, ts_epoch - float(prev_epoch))
+            if gap_s > float(max_gap_seconds) or not both_live or not prev_valid:
+                out["unobserved_seconds"] = round(float(out.get("unobserved_seconds", 0.0)) + gap_s, 3)
+                windows = list(out.get("unobserved_windows") or [])
+                if gap_s > float(max_gap_seconds):
+                    reason = "gap_exceeded"
+                elif not both_live:
+                    reason = "service_not_live"
+                else:
+                    reason = "recovered_from_invalid_sample"
+                windows.append(
+                    {
+                        "start": out.get("last_sample_at"),
+                        "end": ts_iso,
+                        "duration_seconds": round(gap_s, 3),
+                        "reason": reason,
+                    }
+                )
+                out["unobserved_windows"] = windows[-200:]
+            else:
+                out["effective_observation_seconds"] = round(
+                    float(out.get("effective_observation_seconds", 0.0)) + gap_s, 3
+                )
+        out["last_sample_at"] = ts_iso
+        out["last_sample_epoch"] = ts_epoch
+        out["last_sample_valid"] = bool(both_live)
+    out["total_samples"] = int(out.get("total_samples", 0)) + 1
+
+    is_live_now = out.get("t_metrics_live") is not None
+    services = out.setdefault("services", {})
+
+    def _snapshot_counter_map(cur_map: dict[str, Any]) -> dict[str, dict[str, int]]:
+        snap: dict[str, dict[str, int]] = {}
+        for k, raw_bucket in cur_map.items():
+            if not isinstance(raw_bucket, dict):
+                continue
+            clean_b: dict[str, int] = {}
+            for mk, mv in raw_bucket.items():
+                if isinstance(mv, (int, float)) and not isinstance(mv, bool):
+                    clean_b[str(mk)] = max(0, int(mv))
+            snap[str(k)] = clean_b
+        return snap
+
+    def _update_service(
+        svc_key: str,
+        http_status: int | None,
+        health: dict[str, Any] | None,
+        counter_fields: tuple[str, ...],
+        *,
+        svc_valid: bool,
+    ) -> None:
+        svc = services.setdefault(
+            svc_key,
+            {
+                "last_boot_id": None,
+                "boot_changes": 0,
+                "http_200_samples": 0,
+                "non_200_samples": 0,
+                "draining_true_samples": 0,
+                "last_http_status": None,
+                "last_draining": None,
+                "last_raw_counters": {},
+                "accumulated": {},
+            },
+        )
+        svc["last_http_status"] = http_status
+        if http_status == 200 and isinstance(health, dict):
+            svc["http_200_samples"] = int(svc.get("http_200_samples", 0)) + 1
+            raw_draining = health.get("draining")
+            draining = raw_draining is True
+            svc["last_draining"] = raw_draining if isinstance(raw_draining, bool) else None
+            if draining:
+                svc["draining_true_samples"] = int(svc.get("draining_true_samples", 0)) + 1
+            if not is_live_now:
+                # Never accumulate counters before t_metrics_live baseline is established.
+                return
+            cur_boot = str(health.get("boot_id") or "").strip() or None
+            if just_went_live:
+                # Establish baseline snapshot at t_metrics_live without counting pre-baseline traffic.
+                if cur_boot:
+                    svc["last_boot_id"] = cur_boot
+                last_raw = svc.setdefault("last_raw_counters", {})
+                for field_name in counter_fields:
+                    cur_map = health.get(field_name)
+                    if isinstance(cur_map, dict):
+                        last_raw[field_name] = _snapshot_counter_map(cur_map)
+                return
+            if not svc_valid:
+                return
+            prev_boot = svc.get("last_boot_id")
+            boot_changed = bool(cur_boot and prev_boot and cur_boot != prev_boot)
+            if boot_changed:
+                svc["boot_changes"] = int(svc.get("boot_changes", 0)) + 1
+            if cur_boot:
+                svc["last_boot_id"] = cur_boot
+            acc = svc.setdefault("accumulated", {})
+            last_raw = svc.setdefault("last_raw_counters", {})
+            for field_name in counter_fields:
+                cur_map = health.get(field_name)
+                if isinstance(cur_map, dict):
+                    next_raw = _accumulate_nested_counter_map(
+                        acc.setdefault(field_name, {}),
+                        last_raw.get(field_name, {}),
+                        cur_map,
+                        boot_changed=boot_changed,
+                    )
+                    last_raw[field_name] = next_raw
+        else:
+            svc["non_200_samples"] = int(svc.get("non_200_samples", 0)) + 1
+
+    _update_service(
+        "research_host_8951",
+        research_host_status,
+        research_host_health,
+        _RESEARCH_HOST_REQUIRED_COUNTER_FIELDS,
+        svc_valid=rh_live,
+    )
+    _update_service(
+        "legacy_bridge_8960",
+        legacy_bridge_status,
+        legacy_bridge_health,
+        _LEGACY_BRIDGE_REQUIRED_COUNTER_FIELDS,
+        svc_valid=lb_live,
+    )
+
+    # Public stdio sources (`dalton_sec`, `dalton_macro`) REAL tool-call sampling.
+    # Accumulate ONLY once t_metrics_live is established AND each source has established its own baseline;
+    # if the public stdio file is unreadable when observation opens, its first valid reading ONLY
+    # establishes the baseline without counting pre-existing historical totals into the observation window.
+    # Data-map probes are recorded separately under `public_stdio_probes` and NEVER inflate real samples.
+    t_metrics_live_dt = _parse_iso_utc(out.get("t_metrics_live"))
+    stdio_state = out.setdefault("public_stdio_sources", {})
+    if is_live_now and isinstance(public_stdio_metrics, dict):
+        _accumulate_public_stdio_section(
+            stdio_state,
+            public_stdio_metrics,
+            seed_known_sources=True,
+            t_metrics_live_dt=t_metrics_live_dt,
+            just_went_live=just_went_live,
+        )
+    out["public_stdio_baseline_established"] = any(
+        isinstance(e, dict) and bool(e.get("baseline_established"))
+        for e in stdio_state.values()
+    )
+    probes_state = out.setdefault("public_stdio_probes", {})
+    if is_live_now and isinstance(public_stdio_probes, dict):
+        _accumulate_public_stdio_section(
+            probes_state,
+            public_stdio_probes,
+            seed_known_sources=False,
+            t_metrics_live_dt=t_metrics_live_dt,
+            just_went_live=just_went_live,
+        )
+
+    # Guidepoint persisted refresh metrics from `:8951/healthz` -> `probes.guidepoint` (only after baseline opens)
+    if is_live_now and rh_live and isinstance(research_host_health, dict):
+        probes = research_host_health.get("probes") if isinstance(research_host_health.get("probes"), dict) else {}
+        gp_probe = probes.get("guidepoint")
+        if isinstance(gp_probe, dict):
+            gp_state = out.setdefault("guidepoint", {})
+            ref_ok = max(0, int(gp_probe.get("refresh_success_count", 0) or 0))
+            post_ok = max(0, int(gp_probe.get("post_refresh_search_ok_count", 0) or 0))
+            ref_err = max(0, int(gp_probe.get("refresh_error_count", 0) or 0))
+            if gp_state.get("first_refresh_success_count") is None:
+                gp_state["first_refresh_success_count"] = ref_ok
+            if gp_state.get("first_post_refresh_search_ok_count") is None:
+                gp_state["first_post_refresh_search_ok_count"] = post_ok
+            gp_state["latest_refresh_success_count"] = ref_ok
+            gp_state["refresh_success_delta"] = max(
+                0, ref_ok - int(gp_state["first_refresh_success_count"] or 0)
+            )
+            gp_state["latest_post_refresh_search_ok_count"] = post_ok
+            gp_state["post_refresh_search_ok_delta"] = max(
+                0, post_ok - int(gp_state["first_post_refresh_search_ok_count"] or 0)
+            )
+            gp_state["refresh_error_count"] = ref_err
+            gp_state["last_refresh_at"] = gp_probe.get("last_refresh_at")
+            gp_state["owner_lock_held"] = bool(gp_probe.get("owner_lock_held", False))
+            gp_state["standby"] = bool(gp_probe.get("standby", True))
+            gp_state["tmp_files_count"] = max(0, int(gp_probe.get("tmp_files_count", 0) or 0))
+            if not gp_state["owner_lock_held"] or gp_state["standby"]:
+                gp_state["owner_lock_violation_samples"] = (
+                    int(gp_state.get("owner_lock_violation_samples", 0)) + 1
+                )
+
+        ae_probe = probes.get("alphaengine")
+        if isinstance(ae_probe, dict):
+            ae_state = out.setdefault("alphaengine", {})
+            ae_state["research_host_owner_lock_held"] = bool(ae_probe.get("owner_lock_held", False))
+            ae_state["research_host_standby"] = bool(ae_probe.get("standby", True))
+
+    if legacy_bridge_status == 200 and isinstance(legacy_bridge_health, dict):
+        ae_legacy = legacy_bridge_health.get("alphaengine")
+        if isinstance(ae_legacy, dict):
+            ae_state = out.setdefault("alphaengine", {})
+            ae_state["legacy_owner_lock_held"] = bool(ae_legacy.get("owner_lock_held", False))
+
+    return out
+
+
+def sample_short_observation_metrics(
+    output_path: Path,
+    *,
+    research_host_health_url: str = DEFAULT_RESEARCH_HOST_HEALTH_URL,
+    legacy_bridge_health_url: str = DEFAULT_LEGACY_BRIDGE_HEALTH_URL,
+    public_stdio_metrics_path: Path | None = None,
+    public_stdio_metrics: dict[str, Any] | None = None,
+    now: datetime | None = None,
+    max_gap_seconds: float = SHORT_OBS_MAX_GAP_SECONDS,
+    fetcher: Callable[[str], tuple[int | None, dict[str, Any] | None]] | None = None,
+) -> dict[str, Any]:
+    """Sample `:8951/healthz`, `:8960/healthz`, and public stdio metrics and atomically persist `short_observation_metrics.json`."""
+    prev_state: dict[str, Any] | None = None
+    if output_path.is_file():
+        try:
+            loaded = json.loads(output_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prev_state = loaded
+        except (OSError, ValueError):
+            prev_state = None
+    fetch_fn = fetcher or _fetch_health_json
+    rh_status, rh_health = fetch_fn(research_host_health_url)
+    lb_status, lb_health = fetch_fn(legacy_bridge_health_url)
+    if public_stdio_metrics is not None:
+        eff_stdio: dict[str, Any] | None = public_stdio_metrics
+        eff_probes: dict[str, Any] | None = None
+    else:
+        if public_stdio_metrics_path is not None:
+            p_stdio = Path(public_stdio_metrics_path).expanduser()
+            if not p_stdio.exists():
+                _import_public_stdio_metrics().ensure_public_stdio_metrics_file(p_stdio, now=now)
+        eff_stdio, eff_probes = _load_public_stdio_metrics_and_probes(public_stdio_metrics_path)
+    updated = update_short_observation_state(
+        prev_state,
+        research_host_status=rh_status,
+        research_host_health=rh_health,
+        legacy_bridge_status=lb_status,
+        legacy_bridge_health=lb_health,
+        public_stdio_metrics=eff_stdio,
+        public_stdio_probes=eff_probes,
+        now=now,
+        max_gap_seconds=max_gap_seconds,
+    )
+    write_ops_status_atomic(output_path, updated)
+    return updated
+
+
 def write_ops_status_atomic(path: Path, payload: dict[str, Any]) -> None:
     """Atomically write ``ops_jobs_status.json`` (mode 0644) under an exclusive file lock."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1184,6 +1817,18 @@ def resolve_default_paths() -> dict[str, Path]:
                 os.path.expanduser("~/.config/dalton/channel-gateway.env"),
             )
         ).expanduser(),
+        "short_observation_metrics": Path(
+            os.environ.get(
+                "DALTON_SHORT_OBSERVATION_METRICS_FILE",
+                str(repo_root / "var" / "dalton" / "short_observation_metrics.json"),
+            )
+        ).expanduser(),
+        "public_stdio_metrics": Path(
+            os.environ.get(
+                "DALTON_PUBLIC_STDIO_METRICS_FILE",
+                str(repo_root / "var" / "dalton" / "public_stdio_metrics.json"),
+            )
+        ).expanduser(),
     }
 
 
@@ -1205,6 +1850,11 @@ def export_once(
     service_token: str = "",
     gateway_env_file: Path | None = None,
     alert_sender: Callable[[str, str], tuple[bool, int | None, str | None]] | None = None,
+    short_obs_output_path: Path | None = None,
+    public_stdio_metrics_path: Path | None = None,
+    research_host_health_url: str = DEFAULT_RESEARCH_HOST_HEALTH_URL,
+    legacy_bridge_health_url: str = DEFAULT_LEGACY_BRIDGE_HEALTH_URL,
+    health_fetcher: Callable[[str], tuple[int | None, dict[str, Any] | None]] | None = None,
 ) -> dict[str, Any]:
     """Collect host ops job states and write ``ops_jobs_status.json`` atomically."""
     jobs = collect_ops_jobs(
@@ -1250,6 +1900,27 @@ def export_once(
         redis_diagnostics=redis_diag_summary,
     )
     write_ops_status_atomic(output_path, payload)
+    if short_obs_output_path is not None:
+        try:
+            sample_short_observation_metrics(
+                short_obs_output_path,
+                research_host_health_url=research_host_health_url,
+                legacy_bridge_health_url=legacy_bridge_health_url,
+                public_stdio_metrics_path=public_stdio_metrics_path,
+                now=now,
+                fetcher=health_fetcher,
+            )
+        except Exception as exc:
+            err_msg = (
+                f"[export_ops_status] short_observation sampling failed: "
+                f"{type(exc).__name__}"
+            )
+            logger.warning("%s", err_msg)
+            try:
+                sys.stderr.write(err_msg + "\n")
+                sys.stderr.flush()
+            except OSError:
+                pass
     return payload
 
 
@@ -1278,6 +1949,28 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--redis-alert-state", type=Path, default=defaults["redis_alert_state"])
     parser.add_argument("--gateway-url", type=str, default=os.environ.get("DALTON_CHANNEL_GATEWAY_URL", ""))
     parser.add_argument("--gateway-env-file", type=Path, default=defaults["gateway_env_file"])
+    parser.add_argument(
+        "--short-obs-output",
+        type=Path,
+        default=defaults["short_observation_metrics"],
+        help="Destination path for short_observation_metrics.json",
+    )
+    parser.add_argument(
+        "--public-stdio-metrics",
+        type=Path,
+        default=defaults["public_stdio_metrics"],
+        help="Path to persisted public stdio metrics (dalton_sec, dalton_macro)",
+    )
+    parser.add_argument(
+        "--research-host-health-url",
+        type=str,
+        default=os.environ.get("DALTON_RESEARCH_HOST_HEALTH_URL", DEFAULT_RESEARCH_HOST_HEALTH_URL),
+    )
+    parser.add_argument(
+        "--legacy-bridge-health-url",
+        type=str,
+        default=os.environ.get("DALTON_LEGACY_BRIDGE_HEALTH_URL", DEFAULT_LEGACY_BRIDGE_HEALTH_URL),
+    )
     parser.add_argument("--print-json", action="store_true", help="Also print the exported JSON to stdout")
     return parser
 
@@ -1295,6 +1988,10 @@ def main(argv: list[str] | None = None) -> int:
         redis_alert_state_file=args.redis_alert_state.expanduser(),
         gateway_url=str(args.gateway_url or "").strip(),
         gateway_env_file=args.gateway_env_file.expanduser(),
+        short_obs_output_path=args.short_obs_output.expanduser(),
+        public_stdio_metrics_path=args.public_stdio_metrics.expanduser(),
+        research_host_health_url=str(args.research_host_health_url or "").strip(),
+        legacy_bridge_health_url=str(args.legacy_bridge_health_url or "").strip(),
     )
     if args.print_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))

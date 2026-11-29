@@ -569,7 +569,7 @@ class TestPlaceRowProfileRoutingAndTransferHeaders:
         _clear_signing_env(monkeypatch)
         monkeypatch.setenv("APP_ENV", "core")
         monkeypatch.delenv("DALTON_PROFILE", raising=False)
-        monkeypatch.setenv("EGRESS_RELAY_BASE_URL", "http://backend:8000")
+        monkeypatch.setenv("SERVER_SANDBOX_URL", "http://backend:8000")
         monkeypatch.setenv(
             "DALTON_CHAT_UPLOAD_SIGNING_SECRET", "core-relay-secret-0123456789abcdef"
         )
@@ -719,7 +719,7 @@ class TestSandboxNetworkAndInitScript:
 
         import src.config.env as env_mod
 
-        monkeypatch.setattr(env_mod, "EGRESS_RELAY_BASE_URL", "http://backend:8000")
+        monkeypatch.setattr(env_mod, "SERVER_SANDBOX_URL", "http://backend:8000")
         assert egress_reachability.effective_relay_base_url("docker") == "http://backend:8000"
 
         # Verify DockerProvider passes SANDBOX_DOCKER_NETWORK into HostConfig["NetworkMode"]
@@ -929,7 +929,7 @@ class TestSandboxNetworkAndInitScript:
         assert first["DOMAIN"] == "localhost"
         assert first["COMPOSE_PROJECT_NAME"] == "my-core-inst"
         assert first["SANDBOX_DOCKER_NETWORK"] == "my-core-inst_sandbox"
-        assert first["EGRESS_RELAY_BASE_URL"] == "http://backend:8000"
+        assert first["SERVER_SANDBOX_URL"] == "http://backend:8000"
         assert first["DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL"] == "http://minio:9000"
         assert first["DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME"] == "chat-uploads"
 
