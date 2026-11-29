@@ -590,78 +590,64 @@ async def _fetch_export_metrics_bounded(
             custom_column_slugs=custom_column_slugs,
         )
 
-    metrics_res: dict[str, Any] = {
-        "ok": True,
-        "items": {},
-        "custom_columns": [],
-        "pending_symbols": list(export_symbols),
-        "snapshot_pending_symbols": list(export_symbols),
-        "pending_valuation_symbols": list(export_symbols) if include_valuation else [],
-        "pending_custom_column_symbols": list(export_symbols) if include_custom_columns else [],
-        "pending_benchmark_symbols": [],
-    }
+    try:
+        remaining = max(0.05, deadline - time.monotonic())
+        metrics_res: dict[str, Any] = dict(
+            await asyncio.wait_for(_call_metrics(export_symbols), timeout=remaining)
+        )
+    except TimeoutError:
+        return {
+            "ok": True,
+            "items": {},
+            "custom_columns": [],
+            "pending_symbols": list(export_symbols),
+            "snapshot_pending_symbols": list(export_symbols),
+            "pending_valuation_symbols": list(export_symbols) if include_valuation else [],
+            "pending_custom_column_symbols": list(export_symbols) if include_custom_columns else [],
+            "pending_benchmark_symbols": [],
+        }
 
-    pending_syms: list[str] = list(export_symbols)
-    attempted_syms: set[str] = set()
+    pending_syms = _collect_export_pending_symbols(
+        metrics_res,
+        export_symbols=export_symbols,
+        include_valuation=include_valuation,
+        include_custom_columns=include_custom_columns,
+    )
     batch_limit: int | None = None
-    first_iteration = True
+    while pending_syms and time.monotonic() < deadline:
+        is_cc_timeout = (
+            metrics_res.get("custom_columns_error_code") == "eval_timeout"
+            or (
+                bool(metrics_res.get("custom_columns_error"))
+                and bool(metrics_res.get("pending_custom_column_symbols"))
+            )
+        )
+        if is_cc_timeout and len(pending_syms) > 1:
+            if batch_limit is None or batch_limit >= len(pending_syms):
+                batch_limit = max(1, len(pending_syms) // 2)
 
-    while pending_syms:
+        sleep_s = min(
+            max(0.0, float(EXPORT_POLL_INTERVAL_SECONDS)),
+            max(0.0, deadline - time.monotonic()),
+        )
+        if sleep_s > 0:
+            await asyncio.sleep(sleep_s)
         remaining = deadline - time.monotonic()
-        if not first_iteration and remaining <= 0.05:
+        if remaining <= 0.05:
             break
 
         poll_batch = (
             pending_syms[:batch_limit]
             if batch_limit is not None and len(pending_syms) > batch_limit
-            else list(pending_syms)
+            else pending_syms
         )
-
-        # Sleep only before re-polling already-attempted symbols; do not sleep
-        # on the first call or when advancing to unpolled halves after a split.
-        if not first_iteration and any(sym in attempted_syms for sym in poll_batch):
-            sleep_s = min(
-                max(0.0, float(EXPORT_POLL_INTERVAL_SECONDS)),
-                max(0.0, deadline - time.monotonic()),
-            )
-            if sleep_s > 0:
-                await asyncio.sleep(sleep_s)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.05:
-                break
-
-        first_iteration = False
-        remaining = max(0.05, deadline - time.monotonic())
-        # Cap each multi-symbol or partial batch to half the remaining budget so
-        # a timed-out call leaves room to halve and merge completed subsets.
-        call_timeout = (
-            max(0.05, remaining * 0.5)
-            if (len(poll_batch) > 1 or len(poll_batch) < len(pending_syms)) and remaining > 0.10
-            else remaining
-        )
-
         try:
-            subset = await asyncio.wait_for(_call_metrics(poll_batch), timeout=call_timeout)
+            subset = await asyncio.wait_for(_call_metrics(poll_batch), timeout=remaining)
         except TimeoutError:
             if len(poll_batch) > 1:
                 batch_limit = max(1, len(poll_batch) // 2)
                 continue
-            if len(pending_syms) > 1:
-                timed_out_sym = poll_batch[0]
-                attempted_syms.add(timed_out_sym)
-                pending_syms = [s for s in pending_syms if s != timed_out_sym] + [timed_out_sym]
-                continue
             break
-
-        attempted_syms.update(poll_batch)
-        metrics_res = _merge_export_metrics_subset(metrics_res, subset, poll_batch)
-
-        pending_syms = _collect_export_pending_symbols(
-            metrics_res,
-            export_symbols=export_symbols,
-            include_valuation=include_valuation,
-            include_custom_columns=include_custom_columns,
-        )
 
         subset_timed_out = (
             subset.get("custom_columns_error_code") == "eval_timeout"
@@ -670,11 +656,16 @@ async def _fetch_export_metrics_bounded(
                 and bool(subset.get("pending_custom_column_symbols"))
             )
         )
-        if subset_timed_out and len(pending_syms) > 1:
-            if batch_limit is None or batch_limit >= len(pending_syms):
-                batch_limit = max(1, len(pending_syms) // 2)
-            elif len(poll_batch) > 1:
-                batch_limit = min(batch_limit, max(1, len(poll_batch) // 2))
+        if subset_timed_out and len(poll_batch) > 1:
+            batch_limit = max(1, len(poll_batch) // 2)
+
+        metrics_res = _merge_export_metrics_subset(metrics_res, subset, poll_batch)
+        pending_syms = _collect_export_pending_symbols(
+            metrics_res,
+            export_symbols=export_symbols,
+            include_valuation=include_valuation,
+            include_custom_columns=include_custom_columns,
+        )
 
     return metrics_res
 
