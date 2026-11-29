@@ -2137,6 +2137,83 @@ async def run_calendar_purge_drill(
     return await _run_with_db()
 
 
+async def run_mail_shadow_streak_check(
+    *,
+    required: int = 6,
+    ingest_backend: str | None = None,
+    as_of: datetime | None = None,
+    holiday_dates: Sequence[str] = (),
+    research_home: Path | None = None,
+    bridge_env_file: Path | None = None,
+    conn: Any = None,
+) -> tuple[int, dict[str, Any]]:
+    """Evaluate consecutive green shadow shifts using live DB cron schedules & execution outcomes."""
+    from datetime import timedelta as _timedelta
+
+    from src.dalton.database.market_digest import (
+        load_market_digest_shift_schedules_and_outcomes,
+    )
+
+    eff_as_of = as_of if as_of is not None else datetime.now(UTC)
+    if eff_as_of.tzinfo is None:
+        eff_as_of = eff_as_of.replace(tzinfo=UTC)
+    data_root = resolve_mail_research_home(
+        research_home=research_home,
+        bridge_env_file=bridge_env_file,
+    )
+    lookback_since = eff_as_of - _timedelta(days=max(28, int(required) * 5))
+
+    async def _query() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        return await load_market_digest_shift_schedules_and_outcomes(
+            since=lookback_since,
+            conn=conn,
+        )
+
+    if conn is None:
+        async with open_probe_db_pool():
+            schedules, outcomes = await _query()
+    else:
+        schedules, outcomes = await _query()
+
+    if not schedules:
+        return 1, {
+            "ok": False,
+            "error": "no_active_market_digest_schedules",
+            "data_root": str(data_root),
+            "as_of": eff_as_of.isoformat(),
+            "consecutive_green": 0,
+            "required": int(required),
+            "ready_for_cutover": False,
+            "schedules": [],
+            "shifts": [],
+        }
+
+    runtime_scripts = str(
+        (Path(__file__).resolve().parents[3] / "scripts" / "dalton" / "research_runtime" / "scripts").resolve()
+    )
+    if runtime_scripts not in sys.path:
+        sys.path.insert(0, runtime_scripts)
+    import feishu_mail_ingest as fmi
+
+    streak = fmi.count_consecutive_green_shadow_shifts(
+        data_root,
+        required=int(required),
+        schedules=schedules,
+        as_of=eff_as_of,
+        holiday_dates=list(holiday_dates),
+        execution_outcomes=outcomes,
+        ingest_backend=(str(ingest_backend).strip() or None) if ingest_backend else None,
+    )
+    payload = {
+        "ok": True,
+        "data_root": str(data_root),
+        "as_of": eff_as_of.isoformat(),
+        "schedules": schedules,
+        **streak,
+    }
+    return (0 if streak.get("ready_for_cutover") else 2), payload
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Google Workspace official MCP migration probe, drill & drain CLI (Everflow ops)."
@@ -2201,6 +2278,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--bridge-env-file", default=os.getenv("DALTON_BRIDGE_ENV_FILE", "")
     )
 
+    p_streak = sub.add_parser(
+        "mail-shadow-streak",
+        help="Account consecutive green market-digest shadow shifts against live cron schedules and execution terminal states (exits 0 when ready, 2 when not yet ready).",
+    )
+    p_streak.add_argument("--required", type=int, default=6)
+    p_streak.add_argument("--backend", default="")
+    p_streak.add_argument("--as-of", default="", help="Optional ISO-8601 timestamp (defaults to now UTC).")
+    p_streak.add_argument("--holiday", action="append", default=[], help="Off-day date YYYY-MM-DD (repeatable).")
+    p_streak.add_argument("--research-home", default="")
+    p_streak.add_argument(
+        "--bridge-env-file", default=os.getenv("DALTON_BRIDGE_ENV_FILE", "")
+    )
+
     return parser
 
 
@@ -2260,6 +2350,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 poll_interval=args.poll_interval,
                 prepare_config_path=prep_cfg,
                 state_root=sr,
+                research_home=home,
+                bridge_env_file=benv,
+            )
+        )
+    elif args.command == "mail-shadow-streak":
+        home = Path(args.research_home).expanduser() if args.research_home else None
+        benv = Path(args.bridge_env_file).expanduser() if args.bridge_env_file else None
+        as_of_dt: datetime | None = None
+        if str(args.as_of or "").strip():
+            as_of_dt = datetime.fromisoformat(str(args.as_of).strip().replace("Z", "+00:00"))
+        code, payload = asyncio.run(
+            run_mail_shadow_streak_check(
+                required=int(args.required),
+                ingest_backend=str(args.backend or "").strip() or None,
+                as_of=as_of_dt,
+                holiday_dates=list(args.holiday or []),
                 research_home=home,
                 bridge_env_file=benv,
             )

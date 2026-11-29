@@ -41,7 +41,6 @@ import logging
 import os
 from pathlib import Path
 import select
-import shutil
 import signal
 import sqlite3
 import subprocess
@@ -1242,9 +1241,6 @@ def _public_from_attempt(
         "hashes": stored.get("hashes"),
         "batch_id": stored.get("batch_id"),
     }
-    mb = _validate_mail_epoch_binding(attempt.get("mail_epoch_binding"))
-    if mb is not None:
-        payload["mail_epoch_binding"] = mb
     return payload
 
 
@@ -1284,426 +1280,34 @@ def _confirmed_digest_stdout(child: ChildResult, period: str) -> dict[str, Any] 
     return {"date": date_value, "status": str(status), "doc": doc}
 
 
-def _extract_mail_epoch_binding(mail_bundle: Mapping[str, Any]) -> dict[str, Any]:
-    """Extract non-secret original account & auth-epoch binding metadata from ``mail_bundle``."""
-    mode = str(mail_bundle.get("mode") or "").strip()
-    run_mode = str(mail_bundle.get("run_mode") or "").strip()
-    ingest_backend = str(mail_bundle.get("ingest_backend") or "").strip()
-    user_mb = mail_bundle.get("user_mailbox")
-    bound_epoch = 0
-    bound_acct = ""
-    if isinstance(user_mb, Mapping):
-        try:
-            bound_epoch = int(user_mb.get("auth_epoch") or 0)
-        except (TypeError, ValueError):
-            bound_epoch = 0
-        bound_acct = str(user_mb.get("provider_account_id") or "").strip()
-    handle = str(mail_bundle.get("mail_exchange_handle") or "").strip()
-    if handle and (bound_epoch <= 0 or not bound_acct):
-        try:
-            import base64 as _b64
-
-            body_b64 = handle.split(".", 1)[0]
-            pad = "=" * ((-len(body_b64)) % 4)
-            claims = json.loads(_b64.urlsafe_b64decode((body_b64 + pad).encode("ascii")).decode("utf-8"))
-            if isinstance(claims, Mapping):
-                if bound_epoch <= 0:
-                    bound_epoch = int(claims.get("bound_auth_epoch") or 0)
-                if not bound_acct:
-                    bound_acct = str(claims.get("bound_provider_account_id") or "").strip()
-        except Exception:
-            pass
-    return {
-        "mode": mode,
-        "run_mode": run_mode,
-        "ingest_backend": ingest_backend,
-        "bound_provider_account_id": bound_acct,
-        "bound_auth_epoch": bound_epoch,
-    }
-
-
-def _validate_mail_epoch_binding(raw: object) -> dict[str, Any] | None:
-    if raw is None:
-        return None
-    if not isinstance(raw, Mapping):
-        return None
-    mode = str(raw.get("mode") or "").strip()
-    run_mode = str(raw.get("run_mode") or "").strip()
-    ingest_backend = str(raw.get("ingest_backend") or "").strip()
-    if mode not in ("dual_feishu", "user_only", "public_only"):
-        return None
-    if run_mode not in ("shadow", "production"):
-        return None
-    if not ingest_backend:
-        return None
-    raw_epoch = raw.get("bound_auth_epoch")
-    if isinstance(raw_epoch, bool) or not isinstance(raw_epoch, int) or raw_epoch < 0:
-        return None
-    raw_acct = raw.get("bound_provider_account_id")
-    if not isinstance(raw_acct, str):
-        return None
-    return {
-        "mode": mode,
-        "run_mode": run_mode,
-        "ingest_backend": ingest_backend,
-        "bound_provider_account_id": raw_acct.strip(),
-        "bound_auth_epoch": raw_epoch,
-    }
-
-
-def _binding_uses_feishu_personal_mail(binding: Mapping[str, Any] | None) -> bool:
-    """Return True iff a validated mail epoch binding involves a personal Feishu mailbox."""
-    if not isinstance(binding, Mapping):
-        return False
-    mode = str(binding.get("mode") or "").strip()
-    ingest_backend = str(binding.get("ingest_backend") or "").strip()
-    if mode in ("dual_feishu", "user_only"):
-        return True
-    if ingest_backend in (
+_FEISHU_PRODUCTION_SOURCES = frozenset(
+    {
         "feishu_mail",
         "feishu_user_only",
-        "shadow_compare",
-        "shadow_compare_user_only",
-        "feishu_user_prod_plus_public_shadow",
-    ):
-        return True
-    try:
-        if int(binding.get("bound_auth_epoch") or 0) > 0:
-            return True
-    except (TypeError, ValueError):
-        pass
-    if str(binding.get("bound_provider_account_id") or "").strip():
-        return True
-    return False
-
-
-def _emails_contain_feishu_personal_mail(emails: object) -> bool:
-    """Return True iff a snapshot's email entries include any personal Feishu mailbox item."""
-    if not isinstance(emails, list):
-        return False
-    for item in emails:
-        if not isinstance(item, Mapping):
-            continue
-        if str(item.get("mailbox_key") or "").strip().lower() == "user":
-            return True
-        if str(item.get("source_channel") or "").strip().lower() == "feishu_user":
-            return True
-        eid = str(item.get("id") or "").strip()
-        if eid.startswith("feishu:user:"):
-            return True
-        try:
-            if int(item.get("bound_auth_epoch") or 0) > 0:
-                return True
-        except (TypeError, ValueError):
-            pass
-    return False
-
-
-def _snapshot_contains_feishu_personal_mail(state_root: Path, attempt: Mapping[str, Any]) -> bool:
-    """Inspect a saved batch's ``emails.json`` (if present) for personal Feishu mail items."""
-    authoritative = _valid_date(attempt.get("authoritative_date"))
-    period = str(attempt.get("period") or "").strip()
-    if not authoritative or period not in {"AM", "PM"}:
-        return False
-    try:
-        emails_path = _batch_dir(state_root, period, authoritative) / "emails.json"
-        if not emails_path.exists():
-            return False
-        raw = _read_regular_bytes(emails_path, MAX_JSON_BYTES)
-        emails = json.loads(raw.decode("utf-8"))
-        return _emails_contain_feishu_personal_mail(emails)
-    except Exception:
-        return False
-
-
-def _attempt_uses_feishu_personal_mail(state_root: Path, attempt: Mapping[str, Any]) -> bool:
-    mb = _validate_mail_epoch_binding(attempt.get("mail_epoch_binding"))
-    if _binding_uses_feishu_personal_mail(mb):
-        return True
-    return _snapshot_contains_feishu_personal_mail(state_root, attempt)
-
-
-def _purged_accounts_path(state_root: Path) -> Path:
-    return state_root / ".purged-personal-mail-accounts.json"
-
-
-def _load_purged_accounts(state_root: Path) -> dict[str, dict[str, Any]]:
-    path = _purged_accounts_path(state_root)
-    if not path.is_file():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-    accounts = raw.get("accounts") if isinstance(raw, dict) else None
-    if not isinstance(accounts, dict):
-        return {}
-    return {
-        str(k).strip(): dict(v)
-        for k, v in accounts.items()
-        if str(k).strip() and isinstance(v, dict)
+        "legacy_gws_plus_feishu_public",
     }
+)
 
 
-def _save_purged_accounts(state_root: Path, accounts: Mapping[str, Mapping[str, Any]]) -> None:
-    _atomic_json(
-        _purged_accounts_path(state_root),
-        {"version": 1, "accounts": dict(accounts)},
-    )
+def _mail_production_source(mail_bundle: Mapping[str, Any] | None) -> str:
+    """Resolve the formal production source from ``mail_bundle`` (never from shadow config)."""
+    if not isinstance(mail_bundle, Mapping):
+        return "legacy_gws"
+    prod = str(mail_bundle.get("production_source") or "").strip()
+    if prod:
+        return prod
+    backend = str(mail_bundle.get("ingest_backend") or "").strip()
+    if backend in ("shadow_compare", "shadow_compare_user_only", "legacy_gws", ""):
+        return "legacy_gws"
+    if backend == "feishu_user_prod_plus_public_shadow":
+        return "feishu_user_only"
+    return backend
 
 
-def record_state_root_purge_state(
-    state_root: Path,
-    provider_account_id: str,
-    *,
-    auth_epoch_upto: int | None = None,
-    status: str = "pending",
-    failed_paths: Iterable[str] = (),
-) -> dict[str, Any]:
-    acct = str(provider_account_id or "").strip()
-    if not acct:
-        raise ValueError("provider_account_id is required")
-    accounts = _load_purged_accounts(state_root)
-    prev = accounts.get(acct) or {}
-    prev_epoch = int(prev.get("auth_epoch_upto") or 0)
-    eff_epoch = max(prev_epoch, int(auth_epoch_upto or 0)) if auth_epoch_upto is not None else prev_epoch
-    rec = {
-        "provider_account_id": acct,
-        "auth_epoch_upto": eff_epoch,
-        "status": str(status),
-        "failed_paths": [str(p) for p in failed_paths],
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-    }
-    accounts[acct] = rec
-    _save_purged_accounts(state_root, accounts)
-    return rec
-
-
-def _is_state_root_account_purged(
-    state_root: Path,
-    provider_account_id: str,
-    *,
-    auth_epoch: int | None = None,
-) -> bool:
-    acct = str(provider_account_id or "").strip()
-    if not acct:
-        return False
-    rec = _load_purged_accounts(state_root).get(acct)
-    if not isinstance(rec, dict):
-        return False
-    upto = int(rec.get("auth_epoch_upto") or 0)
-    if auth_epoch is None or upto <= 0:
-        return True
-    try:
-        ep = int(auth_epoch)
-    except (TypeError, ValueError):
-        return True
-    if ep <= 0 or ep <= upto:
-        return True
-    return str(rec.get("status") or "") == "failed"
-
-
-def _attempt_personal_account_and_epoch(
-    attempt: Mapping[str, Any] | None,
-    emails: object = None,
-) -> tuple[str, int]:
-    acct = ""
-    epoch = 0
-    if isinstance(attempt, Mapping):
-        mb = _validate_mail_epoch_binding(attempt.get("mail_epoch_binding"))
-        if mb is not None:
-            acct = str(mb.get("bound_provider_account_id") or "").strip()
-            epoch = int(mb.get("bound_auth_epoch") or 0)
-    if (not acct or epoch <= 0) and isinstance(emails, list):
-        for item in emails:
-            if not isinstance(item, Mapping):
-                continue
-            if (
-                str(item.get("mailbox_key") or "").strip().lower() == "user"
-                or str(item.get("source_channel") or "").strip().lower() == "feishu_user"
-                or str(item.get("id") or "").strip().startswith("feishu:user:")
-            ):
-                if not acct:
-                    acct = str(item.get("bound_provider_account_id") or "").strip()
-                if epoch <= 0:
-                    try:
-                        epoch = int(item.get("bound_auth_epoch") or 0)
-                    except (TypeError, ValueError):
-                        epoch = 0
-                if acct and epoch > 0:
-                    break
-    return acct, epoch
-
-
-def purge_personal_feishu_mail_state_root(
-    state_root: Path,
-    *,
-    provider_account_id: str,
-    auth_epoch_upto: int | None = None,
-) -> dict[str, Any]:
-    """Delete all personal Feishu mail snapshots, attempts, indexes, and bindings for ``provider_account_id``.
-
-    Persists a tombstone before deletion; if any deletion fails, logs an ALARM and preserves
-    ``status='failed'`` so subsequent reads continue rejecting.
-    """
-    acct = str(provider_account_id or "").strip()
-    if not acct:
-        raise ValueError("provider_account_id is required")
-    root = Path(state_root)
-    if not root.exists():
-        return {
-            "ok": True,
-            "provider_account_id": acct,
-            "deleted_batches": 0,
-            "deleted_attempts": 0,
-            "deleted_bindings": 0,
-            "errors": [],
-            "failed_paths": [],
-        }
-
-    record_state_root_purge_state(
-        root,
-        acct,
-        auth_epoch_upto=auth_epoch_upto,
-        status="pending",
-    )
-    deleted_batches = 0
-    deleted_attempts = 0
-    deleted_bindings = 0
-    errors: list[str] = []
-    failed_paths: list[str] = []
-    purged_batch_keys: set[tuple[str, str]] = set()
-    purged_exec_ids: set[str] = set()
-
-    for period in ("AM", "PM"):
-        attempts_dir = root / "attempts" / period
-        if attempts_dir.is_dir():
-            for att_path in sorted(attempts_dir.glob("*.json")):
-                try:
-                    att = json.loads(att_path.read_text(encoding="utf-8"))
-                except Exception as exc:
-                    errors.append(f"attempt_read:{att_path.name}:{type(exc).__name__}")
-                    failed_paths.append(str(att_path))
-                    continue
-                if not isinstance(att, Mapping):
-                    continue
-                if not _attempt_uses_feishu_personal_mail(root, att):
-                    continue
-                att_acct, _att_ep = _attempt_personal_account_and_epoch(att)
-                if att_acct and att_acct != acct:
-                    continue
-                started_d = str(att.get("started_hkt_date") or att_path.stem).strip()
-                auth_d = str(att.get("authoritative_date") or started_d).strip()
-                purged_batch_keys.add((period, started_d))
-                if auth_d:
-                    purged_batch_keys.add((period, auth_d))
-                if att.get("execution_id"):
-                    purged_exec_ids.add(str(att["execution_id"]))
-                if att.get("owner_automation_execution_id"):
-                    purged_exec_ids.add(str(att["owner_automation_execution_id"]))
-                try:
-                    att_path.unlink()
-                    deleted_attempts += 1
-                except OSError as exc:
-                    errors.append(f"attempt_unlink:{att_path.name}:{type(exc).__name__}")
-                    failed_paths.append(str(att_path))
-
-        batches_dir = root / "batches" / period
-        if batches_dir.is_dir():
-            for bdir in sorted(batches_dir.iterdir()):
-                if not bdir.is_dir():
-                    continue
-                should_delete = (period, bdir.name) in purged_batch_keys
-                if not should_delete:
-                    ep = bdir / "emails.json"
-                    if ep.is_file():
-                        try:
-                            emails = json.loads(ep.read_text(encoding="utf-8"))
-                        except Exception as exc:
-                            errors.append(f"batch_emails_read:{period}/{bdir.name}:{type(exc).__name__}")
-                            failed_paths.append(str(ep))
-                            continue
-                        if _emails_contain_feishu_personal_mail(emails):
-                            b_acct, _ = _attempt_personal_account_and_epoch(None, emails)
-                            if not b_acct or b_acct == acct:
-                                should_delete = True
-                                purged_batch_keys.add((period, bdir.name))
-                if should_delete:
-                    try:
-                        shutil.rmtree(bdir)
-                        deleted_batches += 1
-                    except OSError as exc:
-                        errors.append(f"batch_rmtree:{period}/{bdir.name}:{type(exc).__name__}")
-                        failed_paths.append(str(bdir))
-
-        for sub in ("index", "associations"):
-            sub_dir = root / sub / period
-            if not sub_dir.is_dir():
-                continue
-            for p_date in sorted({d for p, d in purged_batch_keys if p == period}):
-                fp = sub_dir / f"{p_date}.json"
-                if fp.exists():
-                    try:
-                        fp.unlink()
-                    except OSError as exc:
-                        errors.append(f"{sub}_unlink:{period}/{fp.name}:{type(exc).__name__}")
-                        failed_paths.append(str(fp))
-
-    exec_dir = root / "executions"
-    if exec_dir.is_dir():
-        for bpath in sorted(exec_dir.glob("*.json")):
-            try:
-                bdoc = json.loads(bpath.read_text(encoding="utf-8"))
-            except Exception as exc:
-                errors.append(f"binding_read:{bpath.name}:{type(exc).__name__}")
-                failed_paths.append(str(bpath))
-                continue
-            if not isinstance(bdoc, Mapping):
-                continue
-            b_mb = _validate_mail_epoch_binding(bdoc.get("mail_epoch_binding"))
-            b_uses_personal = _binding_uses_feishu_personal_mail(b_mb)
-            b_acct = str(b_mb.get("bound_provider_account_id") or "").strip() if b_mb else ""
-            matches_purged_ref = (
-                str(bdoc.get("prepared_execution_id") or "") in purged_exec_ids
-                or str(bdoc.get("automation_execution_id") or "") in purged_exec_ids
-                or (
-                    str(bdoc.get("period") or ""),
-                    str(bdoc.get("authoritative_date") or bdoc.get("started_hkt_date") or ""),
-                )
-                in purged_batch_keys
-            )
-            if matches_purged_ref or (b_uses_personal and (not b_acct or b_acct == acct)):
-                try:
-                    bpath.unlink()
-                    deleted_bindings += 1
-                except OSError as exc:
-                    errors.append(f"binding_unlink:{bpath.name}:{type(exc).__name__}")
-                    failed_paths.append(str(bpath))
-
-    ok = not errors
-    if not ok:
-        logger.error(
-            "ALARM: State-root personal Feishu mail purge failed for account=%s (errors=%d): %s",
-            acct,
-            len(errors),
-            "; ".join(errors[:10]),
-        )
-    record_state_root_purge_state(
-        root,
-        acct,
-        auth_epoch_upto=auth_epoch_upto,
-        status="completed" if ok else "failed",
-        failed_paths=failed_paths,
-    )
-    return {
-        "ok": ok,
-        "provider_account_id": acct,
-        "deleted_batches": deleted_batches,
-        "deleted_attempts": deleted_attempts,
-        "deleted_bindings": deleted_bindings,
-        "errors": errors,
-        "failed_paths": failed_paths,
-    }
+def _attempt_uses_feishu_production(attempt: Mapping[str, Any]) -> bool:
+    """True only when the formal production output itself comes from Feishu (not Gmail shadow)."""
+    prod = str(attempt.get("mail_production_source") or "").strip()
+    return prod in _FEISHU_PRODUCTION_SOURCES
 
 
 def _vectors_db_path_for_config(config: PrepareConfig) -> Path:
@@ -1712,16 +1316,18 @@ def _vectors_db_path_for_config(config: PrepareConfig) -> Path:
     return config.skill_dir / "vectors.db"
 
 
+def _doc_requires_batch_commit(attempt: Mapping[str, Any], doc: Mapping[str, Any]) -> bool:
+    return _attempt_uses_feishu_production(attempt) or isinstance(doc.get("mail_commit"), Mapping)
+
+
 def _batch_commit_verified(
     config: PrepareConfig,
     doc: Mapping[str, Any],
-    binding: Mapping[str, Any],
-    *,
-    expected_execution_id: str = "",
 ) -> bool:
     """Verify a digest file against the SINGLE persisted ``email_batch_commits`` record in SQLite.
 
-    Does NOT rely on any ``committed`` boolean inside the formal JSON file.
+    Does NOT rely on any ``committed`` boolean inside the formal JSON file, and does NOT
+    enforce per-execution or personal-account epoch binding on stored research artifacts.
     """
     commit = doc.get("mail_commit")
     if not isinstance(commit, Mapping):
@@ -1733,7 +1339,6 @@ def _batch_commit_verified(
     db_path = _vectors_db_path_for_config(config)
     if not db_path.is_file():
         return False
-    row: tuple[Any, ...] | None = None
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
         try:
@@ -1743,55 +1348,15 @@ def _batch_commit_verified(
             }
             if not cols:
                 return False
-            if "execution_id" in cols:
-                row = conn.execute(
-                    """
-                    SELECT ingest_backend, bound_provider_account_id,
-                           bound_auth_epoch, execution_id, date_str, period
-                    FROM email_batch_commits
-                    WHERE batch_id = ?
-                    """,
-                    (batch_id,),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    """
-                    SELECT ingest_backend, bound_provider_account_id,
-                           bound_auth_epoch, '' AS execution_id, date_str, period
-                    FROM email_batch_commits
-                    WHERE batch_id = ?
-                    """,
-                    (batch_id,),
-                ).fetchone()
+            row = conn.execute(
+                "SELECT 1 FROM email_batch_commits WHERE batch_id = ?",
+                (batch_id,),
+            ).fetchone()
+            return row is not None
         finally:
             conn.close()
     except sqlite3.Error:
         return False
-
-    if row is None:
-        return False
-
-    row_backend = str(row[0] or "").strip()
-    row_acct = str(row[1] or "").strip()
-    try:
-        row_epoch = int(row[2] or 0)
-    except (TypeError, ValueError):
-        row_epoch = 0
-    row_exec_id = str(row[3] or "").strip()
-    if row_backend != str(binding.get("ingest_backend") or "").strip():
-        return False
-    uses_user = _binding_uses_feishu_personal_mail(binding)
-    if uses_user:
-        exp_epoch = int(binding.get("bound_auth_epoch") or 0)
-        exp_acct = str(binding.get("bound_provider_account_id") or "").strip()
-        if exp_epoch <= 0 or row_epoch != exp_epoch:
-            return False
-        if not exp_acct or row_acct != exp_acct:
-            return False
-        exp_exec = str(expected_execution_id or "").strip()
-        if exp_exec and row_exec_id and row_exec_id != exp_exec:
-            return False
-    return True
 
 
 def _select_digest(
@@ -1802,8 +1367,6 @@ def _select_digest(
     """Return ``(doc, raw, kind, error)``. ``kind`` is file, empty, or error."""
 
     period = str(attempt["period"])
-    mail_binding = _validate_mail_epoch_binding(attempt.get("mail_epoch_binding"))
-    expected_exec_id = str(attempt.get("owner_automation_execution_id") or attempt.get("execution_id") or "").strip()
     if confirmed is not None:
         if confirmed["status"] in DIGEST_FILE_STATUSES:
             directory = config.digest_output_dir
@@ -1822,9 +1385,7 @@ def _select_digest(
         emails = doc.get("emails")
         if confirmed["status"] == DIGEST_EMPTY_STATUS and isinstance(emails, list) and not emails:
             return doc, raw, "empty", None
-        if mail_binding is not None and not _batch_commit_verified(
-            config, doc, mail_binding, expected_execution_id=expected_exec_id
-        ):
+        if _doc_requires_batch_commit(attempt, doc) and not _batch_commit_verified(config, doc):
             return None, None, "error", "uncommitted_mail_batch"
         return doc, raw, "file", None
     started = str(attempt["started_hkt_date"])
@@ -1845,9 +1406,7 @@ def _select_digest(
             and sec_path is not None
             and _is_fresh(sec_path, float(attempt["started_unix"]))
         ):
-            if mail_binding is not None and not _batch_commit_verified(
-                config, sec_doc, mail_binding, expected_execution_id=expected_exec_id
-            ):
+            if _doc_requires_batch_commit(attempt, sec_doc) and not _batch_commit_verified(config, sec_doc):
                 uncommitted_seen = True
             else:
                 secondary = (sec_doc, sec_raw)
@@ -1859,9 +1418,7 @@ def _select_digest(
         and primary_path is not None
         and _is_fresh(primary_path, float(attempt["started_unix"]))
     ):
-        if mail_binding is not None and not _batch_commit_verified(
-            config, primary_doc, mail_binding, expected_execution_id=expected_exec_id
-        ):
+        if _doc_requires_batch_commit(attempt, primary_doc) and not _batch_commit_verified(config, primary_doc):
             uncommitted_seen = True
         else:
             primary = (primary_doc, primary_raw)
@@ -2001,10 +1558,8 @@ def _new_attempt(
     period: str,
     started: str,
     now: datetime,
-    *,
-    owner_automation_execution_id: str | None = None,
 ) -> dict[str, Any]:
-    out: dict[str, Any] = {
+    return {
         "schema": SCHEMA,
         "execution_id": uuid.uuid4().hex,
         "period": period,
@@ -2032,9 +1587,6 @@ def _new_attempt(
         "mail": None,
         "result": None,
     }
-    if owner_automation_execution_id:
-        out["owner_automation_execution_id"] = str(owner_automation_execution_id).strip()
-    return out
 
 
 def _covering_attempt(state_root: Path, period: str, started: str) -> dict[str, Any] | None:
@@ -2724,7 +2276,6 @@ def _write_snapshots(state_root: Path, attempt: dict[str, Any]) -> dict[str, Any
     manifest = {
         "schema": SCHEMA,
         "execution_id": attempt["execution_id"],
-        "owner_automation_execution_id": attempt.get("owner_automation_execution_id"),
         "period": period,
         "started_hkt_date": attempt["started_hkt_date"],
         "authoritative_date": authoritative,
@@ -3037,38 +2588,20 @@ def _resume(
     digest_invoked = False
     if not _mail_terminal(attempt):
         if not _recover_digest_file(config, state_root, attempt):
-            existing_mail_binding = _validate_mail_epoch_binding(attempt.get("mail_epoch_binding"))
             can_resume_feishu = (
-                existing_mail_binding is not None
+                _attempt_uses_feishu_production(attempt)
                 and mail_bundle is not None
                 and attempt.get("digest", {}).get("outcome") != "revoked"
             )
             if not can_resume_feishu:
                 return _public_from_attempt(attempt, digest_invoked=False, tmtb_invoked=False, reused=False)
-            assert existing_mail_binding is not None
             assert mail_bundle is not None
-            incoming_binding = _extract_mail_epoch_binding(mail_bundle)
-            if _binding_uses_feishu_personal_mail(existing_mail_binding):
-                exp_acct = str(existing_mail_binding.get("bound_provider_account_id") or "").strip()
-                exp_ep = int(existing_mail_binding.get("bound_auth_epoch") or 0)
-                inc_acct = str(incoming_binding.get("bound_provider_account_id") or "").strip()
-                inc_ep = int(incoming_binding.get("bound_auth_epoch") or 0)
-                if (
-                    not exp_acct
-                    or exp_ep <= 0
-                    or inc_acct != exp_acct
-                    or inc_ep != exp_ep
-                    or _is_state_root_account_purged(state_root, exp_acct, auth_epoch=exp_ep)
-                ):
-                    _mark_unresolved(attempt, "integration_epoch_revoked", outcome="revoked")
-                    _persist(state_root, attempt)
-                    return _public_from_attempt(attempt, digest_invoked=False, tmtb_invoked=False, reused=False)
             digest_invoked = True
             child_env = _child_env(config, env_builder)
             attempt["mail_bundle"] = mail_bundle
             mail_proxy: Any = None
             stdin_bytes: bytes | None = None
-            exec_ident = str(attempt.get("owner_automation_execution_id") or attempt.get("execution_id") or "").strip()
+            exec_ident = str(attempt.get("execution_id") or "").strip()
             try:
                 mail_proxy, stdin_bytes = _start_mail_uds_proxy(
                     mail_bundle,
@@ -3103,11 +2636,19 @@ def _resume(
                 attempt.pop("mail_bundle", None)
                 attempt.pop("_mail_proxy", None)
             if proxy_revoked:
+                logger.error(
+                    "ALARM: Market-digest resume fetch stopped due to revoked/invalid Feishu authorization (period=%s)",
+                    attempt.get("period"),
+                )
                 _mark_unresolved(attempt, "integration_epoch_revoked", outcome="revoked")
                 _persist(state_root, attempt)
                 return _public_from_attempt(attempt, digest_invoked=True, tmtb_invoked=False, reused=False)
             parsed_stdout = _parse_json_object(child.stdout)
             if isinstance(parsed_stdout, dict) and parsed_stdout.get("code") == "integration_epoch_revoked":
+                logger.error(
+                    "ALARM: Market-digest resume child stopped due to revoked/invalid Feishu authorization (period=%s)",
+                    attempt.get("period"),
+                )
                 _mark_unresolved(attempt, "integration_epoch_revoked", outcome="revoked")
                 _persist(state_root, attempt)
                 return _public_from_attempt(attempt, digest_invoked=True, tmtb_invoked=False, reused=False)
@@ -3165,7 +2706,7 @@ def _begin(
     mail_bundle: Mapping[str, Any] | None = None,
     backend_base_url: str = "",
     admin_token: str = "",
-    owner_automation_execution_id: str | None = None,
+    automation_execution_id: str | None = None,
 ) -> dict[str, Any]:
     child_env = _child_env(config, env_builder)
     attempt = _new_attempt(
@@ -3173,11 +2714,12 @@ def _begin(
         period,
         hong_kong_date(now),
         now,
-        owner_automation_execution_id=owner_automation_execution_id,
     )
     _attach_state(attempt, state_root)
     if mail_bundle is not None:
-        attempt["mail_epoch_binding"] = _extract_mail_epoch_binding(mail_bundle)
+        prod_src = _mail_production_source(mail_bundle)
+        if prod_src in _FEISHU_PRODUCTION_SOURCES:
+            attempt["mail_production_source"] = prod_src
         attempt["mail_bundle"] = mail_bundle
     _persist(state_root, attempt)
     if on_persisted is not None:
@@ -3185,7 +2727,7 @@ def _begin(
 
     mail_proxy: Any = None
     stdin_bytes: bytes | None = None
-    exec_ident = str(owner_automation_execution_id or attempt.get("execution_id") or "").strip()
+    exec_ident = str(automation_execution_id or attempt.get("execution_id") or "").strip()
     try:
         if mail_bundle is not None:
             mail_proxy, stdin_bytes = _start_mail_uds_proxy(
@@ -3222,11 +2764,19 @@ def _begin(
         attempt.pop("_mail_proxy", None)
 
     if proxy_revoked:
+        logger.error(
+            "ALARM: Market-digest fetch stopped due to revoked/invalid Feishu authorization (period=%s)",
+            period,
+        )
         _mark_unresolved(attempt, "integration_epoch_revoked", outcome="revoked")
         _persist(state_root, attempt)
         return _public_from_attempt(attempt, digest_invoked=True, tmtb_invoked=False, reused=False)
     parsed_stdout = _parse_json_object(child.stdout)
     if isinstance(parsed_stdout, dict) and parsed_stdout.get("code") == "integration_epoch_revoked":
+        logger.error(
+            "ALARM: Market-digest child stopped due to revoked/invalid Feishu authorization (period=%s)",
+            period,
+        )
         _mark_unresolved(attempt, "integration_epoch_revoked", outcome="revoked")
         _persist(state_root, attempt)
         return _public_from_attempt(attempt, digest_invoked=True, tmtb_invoked=False, reused=False)
@@ -3473,15 +3023,11 @@ def _binding_refusal(code: str, automation_execution_id: str | None) -> dict[str
     }
 
 
-_OPTIONAL_BINDING_KEYS = frozenset({"mail_epoch_binding"})
-
-
 def _validated_binding(
     document: Mapping[str, Any],
     canonical_id: str,
 ) -> dict[str, Any] | None:
-    doc_keys = set(document)
-    if not _BINDING_KEYS.issubset(doc_keys) or not doc_keys.issubset(_BINDING_KEYS | _OPTIONAL_BINDING_KEYS):
+    if set(document) != _BINDING_KEYS:
         return None
     schema = document.get("schema")
     if schema != SCHEMA or isinstance(schema, bool):
@@ -3521,7 +3067,7 @@ def _validated_binding(
         hashes = _copy_hashes(raw_hashes)
         if hashes is None:
             return None
-    out: dict[str, Any] = {
+    return {
         "schema": SCHEMA,
         "automation_execution_id": canonical_id,
         "period": period,
@@ -3531,12 +3077,6 @@ def _validated_binding(
         "batch_id": batch_id,
         "hashes": hashes,
     }
-    if "mail_epoch_binding" in document:
-        validated_mb = _validate_mail_epoch_binding(document.get("mail_epoch_binding"))
-        if validated_mb is None:
-            return None
-        out["mail_epoch_binding"] = validated_mb
-    return out
 
 
 def _load_binding(
@@ -3578,7 +3118,7 @@ def _binding_from_attempt(
     batch_id = None
     if authoritative is not None and result.get("batch_id") == f"{period}/{authoritative}":
         batch_id = f"{period}/{authoritative}"
-    out: dict[str, Any] = {
+    return {
         "schema": SCHEMA,
         "automation_execution_id": automation_execution_id,
         "period": period,
@@ -3588,10 +3128,6 @@ def _binding_from_attempt(
         "batch_id": batch_id,
         "hashes": _copy_hashes(result.get("hashes")),
     }
-    mb = _validate_mail_epoch_binding(attempt.get("mail_epoch_binding"))
-    if mb is not None:
-        out["mail_epoch_binding"] = mb
-    return out
 
 
 def _merge_binding_metadata(
@@ -3792,52 +3328,6 @@ def _prepare_bound_execution(
                 period=period,
                 automation_execution_id=canonical_id,
             )
-        bound_mail = _validate_mail_epoch_binding(
-            binding.get("mail_epoch_binding") or attempt.get("mail_epoch_binding")
-        )
-        attempt_uses_personal = _attempt_uses_feishu_personal_mail(state_root, attempt) or _binding_uses_feishu_personal_mail(bound_mail)
-        if attempt_uses_personal:
-            owner_exec = str(attempt.get("owner_automation_execution_id") or "").strip()
-            if owner_exec and owner_exec != canonical_id:
-                return _execution_refusal(
-                    "personal_mail_no_cross_execution_reuse",
-                    period=period,
-                    automation_execution_id=canonical_id,
-                )
-            att_acct, att_ep = _attempt_personal_account_and_epoch(attempt)
-            if not att_acct and bound_mail is not None:
-                att_acct = str(bound_mail.get("bound_provider_account_id") or "").strip()
-                att_ep = int(bound_mail.get("bound_auth_epoch") or 0)
-            if att_acct and _is_state_root_account_purged(state_root, att_acct, auth_epoch=att_ep or None):
-                return _execution_refusal(
-                    "personal_mail_purged",
-                    period=period,
-                    automation_execution_id=canonical_id,
-                )
-            if bound_mail is None or mail_bundle is None:
-                return _execution_refusal(
-                    "integration_epoch_revoked",
-                    period=period,
-                    automation_execution_id=canonical_id,
-                )
-            incoming_mail = _extract_mail_epoch_binding(mail_bundle)
-            if (
-                str(bound_mail.get("bound_provider_account_id") or "").strip()
-                != str(incoming_mail.get("bound_provider_account_id") or "").strip()
-                or int(bound_mail.get("bound_auth_epoch") or 0) <= 0
-                or int(bound_mail.get("bound_auth_epoch") or 0)
-                != int(incoming_mail.get("bound_auth_epoch") or 0)
-            ):
-                return _execution_refusal(
-                    "integration_epoch_revoked",
-                    period=period,
-                    automation_execution_id=canonical_id,
-                )
-            if attempt.get("mail_epoch_binding") is None:
-                attempt["mail_epoch_binding"] = bound_mail
-        elif bound_mail is not None:
-            if attempt.get("mail_epoch_binding") is None:
-                attempt["mail_epoch_binding"] = bound_mail
         if mail_bundle is None:
             result = _resume(config, state_root, attempt, runner, env_builder)
         else:
@@ -3856,20 +3346,8 @@ def _prepare_bound_execution(
 
     blocked = _reconcile_running_digests(state_root, period)
     if blocked is not None:
-        blocked_mb = _validate_mail_epoch_binding(blocked.get("mail_epoch_binding"))
-        if _binding_uses_feishu_personal_mail(blocked_mb):
-            logger.info(
-                "Skipping cross-execution binding to running personal-mail batch for execution=%s",
-                canonical_id,
-            )
-            return _execution_refusal(
-                "personal_mail_no_cross_execution_reuse",
-                period=period,
-                automation_execution_id=canonical_id,
-            )
         _bind_blocked_attempt(state_root, canonical_id, period, blocked)
         return _with_execution(blocked, canonical_id)
-    skipped_personal_reuse_reason: str | None = None
     existing = _covering_attempt(state_root, period, hong_kong_date(now))
     if existing is not None:
         if not _attempt_identity_ok(existing, period):
@@ -3878,31 +3356,22 @@ def _prepare_bound_execution(
                 period=period,
                 automation_execution_id=canonical_id,
             )
-        if _attempt_uses_feishu_personal_mail(state_root, existing):
-            # Personal Feishu mail batches are NEVER reused across executions: skip and start fresh.
-            skipped_personal_reuse_reason = "personal_mail_no_cross_execution_reuse"
-            logger.info(
-                "Skipping same-shift personal Feishu mail batch reuse for new execution=%s (%s)",
-                canonical_id,
-                skipped_personal_reuse_reason,
-            )
+        _bind_attempt(state_root, canonical_id, period, existing)
+        if mail_bundle is None:
+            result = _resume(config, state_root, existing, runner, env_builder)
         else:
-            _bind_attempt(state_root, canonical_id, period, existing)
-            if mail_bundle is None:
-                result = _resume(config, state_root, existing, runner, env_builder)
-            else:
-                result = _resume(
-                    config,
-                    state_root,
-                    existing,
-                    runner,
-                    env_builder,
-                    mail_bundle=mail_bundle,
-                    backend_base_url=backend_base_url,
-                    admin_token=admin_token,
-                )
-            _remember_binding(state_root, canonical_id, result)
-            return _with_execution(result, canonical_id)
+            result = _resume(
+                config,
+                state_root,
+                existing,
+                runner,
+                env_builder,
+                mail_bundle=mail_bundle,
+                backend_base_url=backend_base_url,
+                admin_token=admin_token,
+            )
+        _remember_binding(state_root, canonical_id, result)
+        return _with_execution(result, canonical_id)
 
     def on_persisted(attempt: dict[str, Any]) -> None:
         _bind_attempt(state_root, canonical_id, period, attempt)
@@ -3918,10 +3387,8 @@ def _prepare_bound_execution(
         mail_bundle=mail_bundle,
         backend_base_url=backend_base_url,
         admin_token=admin_token,
-        owner_automation_execution_id=canonical_id,
+        automation_execution_id=canonical_id,
     )
-    if skipped_personal_reuse_reason is not None:
-        result["skipped_prior_reason"] = skipped_personal_reuse_reason
     _remember_binding(state_root, canonical_id, result)
     return _with_execution(result, canonical_id)
 
@@ -4025,16 +3492,8 @@ def read_inputs(
     date: str | None = None,
     now: datetime | None = None,
     max_bytes: int = DEFAULT_READ_MAX_BYTES,
-    automation_execution_id: str | None = None,
 ) -> dict[str, Any]:
-    """Return one saved batch. ``max_bytes`` bounds the pretty JSON ``_emit`` writes.
-
-    Batches involving Feishu personal mail can ONLY be read by the exact same
-    ``automation_execution_id`` that produced them (date/shift reads without a
-    matching execution ID are refused), and are refused whenever that personal
-    account has been disconnected/purged. Pure Gmail and Feishu public-mailbox
-    batches retain normal date/shift reading.
-    """
+    """Return one saved batch. ``max_bytes`` bounds the pretty JSON ``_emit`` writes."""
 
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not 1 <= max_bytes <= HARD_READ_MAX_BYTES:
         raise PrepareConfigError("max_bytes is outside 1..67108864")
@@ -4087,52 +3546,6 @@ def read_inputs(
         public["pending_snippets"] = None
         public["truncated"] = False
         return public
-    attempt_row = _lookup_attempt(root, str(public["period"]), authoritative)
-    pub_mb = _validate_mail_epoch_binding(public.get("mail_epoch_binding"))
-    involves_personal = (
-        _emails_contain_feishu_personal_mail(emails)
-        or _binding_uses_feishu_personal_mail(pub_mb)
-    )
-    if involves_personal:
-        acct, ep = _attempt_personal_account_and_epoch(attempt_row, emails)
-        if not acct and pub_mb is not None:
-            acct = str(pub_mb.get("bound_provider_account_id") or "").strip()
-            ep = int(pub_mb.get("bound_auth_epoch") or 0)
-        if acct and _is_state_root_account_purged(root, acct, auth_epoch=ep or None):
-            public["ok"] = False
-            public["usable"] = False
-            public["preparation_status"] = "unresolved"
-            public["reason"] = "personal_mail_purged"
-            public["emails"] = None
-            public["tmtb_docs"] = None
-            public["pending_snippets"] = None
-            public["truncated"] = False
-            return public
-        req_exec = _canonical_automation_id(automation_execution_id) if automation_execution_id is not None else None
-        owner_exec = (
-            str(attempt_row.get("owner_automation_execution_id") or "").strip()
-            if isinstance(attempt_row, Mapping)
-            else ""
-        )
-        if not owner_exec:
-            manifest_path = directory / "manifest.json"
-            if manifest_path.is_file():
-                try:
-                    m_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-                    if isinstance(m_doc, Mapping):
-                        owner_exec = str(m_doc.get("owner_automation_execution_id") or "").strip()
-                except Exception:
-                    owner_exec = ""
-        if req_exec is None or not owner_exec or req_exec != owner_exec:
-            public["ok"] = False
-            public["usable"] = False
-            public["preparation_status"] = "unresolved"
-            public["reason"] = "personal_mail_requires_same_execution"
-            public["emails"] = None
-            public["tmtb_docs"] = None
-            public["pending_snippets"] = None
-            public["truncated"] = False
-            return public
     docs = tmtb_doc.get("docs")
     pending = tmtb_doc.get("pending_snippets")
     payload = dict(public)

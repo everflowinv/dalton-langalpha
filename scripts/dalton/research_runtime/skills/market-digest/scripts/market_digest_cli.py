@@ -389,17 +389,26 @@ def init_db():
         conn.execute("ALTER TABLE email_chunks ADD COLUMN batch_id TEXT")
     except sqlite3.OperationalError:
         pass  # column already exists
+    try:
+        conn.execute("ALTER TABLE email_chunks ADD COLUMN source_account_id TEXT NOT NULL DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass  # column already exists
     conn.execute("""
         CREATE TABLE IF NOT EXISTS email_batch_commits (
             batch_id TEXT PRIMARY KEY,
             ingest_backend TEXT NOT NULL,
             bound_provider_account_id TEXT NOT NULL DEFAULT '',
             bound_auth_epoch INTEGER NOT NULL DEFAULT 0,
+            execution_id TEXT NOT NULL DEFAULT '',
             date_str TEXT NOT NULL DEFAULT '',
             period TEXT NOT NULL DEFAULT '',
             committed_at TEXT NOT NULL
         )
     """)
+    try:
+        conn.execute("ALTER TABLE email_batch_commits ADD COLUMN execution_id TEXT NOT NULL DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass  # column already exists
     conn.execute("""
         CREATE TABLE IF NOT EXISTS ingested_mail_dedupe (
             dedupe_key TEXT PRIMARY KEY,
@@ -497,27 +506,48 @@ def chunk_email(email, date_str, max_chunk_chars=1500):
     return chunks
 
 
-def store_email_chunks(conn, chunks, embeddings, *, batch_id=None, commit=True):
+def store_email_chunks(conn, chunks, embeddings, *, batch_id=None, source_account_id="", commit=True):
     """Store raw email chunks with embeddings into email_chunks table."""
     import numpy as np
 
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(email_chunks)").fetchall()}
+    has_src_acct = "source_account_id" in cols
     for chunk, emb in zip(chunks, embeddings):
         emb_blob = np.array(emb, dtype=np.float32).tobytes()
-        conn.execute(
-            """INSERT INTO email_chunks (date, email_id, message_id, sender, subject, chunk_index, content, embedding, batch_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                chunk["date"],
-                chunk.get("email_id"),
-                chunk.get("message_id"),
-                chunk.get("sender"),
-                chunk.get("subject"),
-                chunk.get("chunk_index", 0),
-                chunk["content"],
-                emb_blob,
-                batch_id,
+        eff_acct = str(source_account_id or chunk.get("source_account_id") or "").strip()
+        if has_src_acct:
+            conn.execute(
+                """INSERT INTO email_chunks (date, email_id, message_id, sender, subject, chunk_index, content, embedding, batch_id, source_account_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    chunk["date"],
+                    chunk.get("email_id"),
+                    chunk.get("message_id"),
+                    chunk.get("sender"),
+                    chunk.get("subject"),
+                    chunk.get("chunk_index", 0),
+                    chunk["content"],
+                    emb_blob,
+                    batch_id,
+                    eff_acct,
+                )
             )
-        )
+        else:
+            conn.execute(
+                """INSERT INTO email_chunks (date, email_id, message_id, sender, subject, chunk_index, content, embedding, batch_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    chunk["date"],
+                    chunk.get("email_id"),
+                    chunk.get("message_id"),
+                    chunk.get("sender"),
+                    chunk.get("subject"),
+                    chunk.get("chunk_index", 0),
+                    chunk["content"],
+                    emb_blob,
+                    batch_id,
+                )
+            )
     if commit:
         conn.commit()
 
@@ -678,19 +708,20 @@ def queue_email_images(email, date_str):
         "date_basis": "继承邮件入库批次日期", "gmail_message_id": email["id"]}, root=DATA_ROOT)
 
 
-def queue_feishu_sales_images(email, date_str, *, execution_id=""):
+def queue_feishu_sales_images(email, date_str):
     """Persist research-images queue job for a Feishu sales-notes email with fsync (§3.2(3))."""
     if not email.get("_mime_payload"):
         return {"status": "no_images"}
     helper = image_helpers()
     from research_image_ingest import feishu_items
     mb_key = str(email.get("_feishu_mailbox_key") or email.get("mailbox_key") or "").strip()
-    eff_exec = str(execution_id or email.get("execution_id") or email.get("_execution_id") or "").strip()
-    eff_acct = str(email.get("bound_provider_account_id") or email.get("_bound_provider_account_id") or "").strip()
-    try:
-        eff_ep = int(email.get("bound_auth_epoch") or email.get("_bound_auth_epoch") or 0)
-    except (TypeError, ValueError):
-        eff_ep = 0
+    src_acct = str(
+        email.get("source_account_id")
+        or email.get("_source_account_id")
+        or email.get("bound_provider_account_id")
+        or email.get("_bound_provider_account_id")
+        or ""
+    ).strip()
     feishu_payload = {
         "mime_payload": email["_mime_payload"],
         "mailbox_key": mb_key,
@@ -708,15 +739,9 @@ def queue_feishu_sales_images(email, date_str, *, execution_id=""):
     if mb_key == "user":
         feishu_payload["source_channel"] = "feishu_user"
         meta["source_channel"] = "feishu_user"
-        if eff_exec:
-            feishu_payload["execution_id"] = eff_exec
-            meta["execution_id"] = eff_exec
-        if eff_acct:
-            feishu_payload["bound_provider_account_id"] = eff_acct
-            meta["bound_provider_account_id"] = eff_acct
-        if eff_ep > 0:
-            feishu_payload["bound_auth_epoch"] = eff_ep
-            meta["bound_auth_epoch"] = eff_ep
+        if src_acct:
+            feishu_payload["source_account_id"] = src_acct
+            meta["source_account_id"] = src_acct
     if not feishu_items(feishu_payload):
         return {"status": "no_images"}
     return helper.enqueue(
@@ -729,19 +754,32 @@ def queue_feishu_sales_images(email, date_str, *, execution_id=""):
     )
 
 
-def _read_mail_proxy_descriptor_stdin(use_stdin):
+def _read_mail_proxy_descriptor_stdin_safe(use_stdin):
+    """Parse ``--mail-proxy-stdin`` without calling ``fail()``, returning ``(desc, error_code)``."""
     if not use_stdin:
-        return None
-    raw = sys.stdin.readline().strip()
+        return None, None
+    try:
+        raw = sys.stdin.readline().strip()
+    except Exception:
+        return None, "malformed_mail_proxy_descriptor"
     if not raw:
-        fail("Missing mail proxy descriptor on stdin")
+        return None, "missing_mail_proxy_descriptor"
     try:
         desc = json.loads(raw)
-        if not isinstance(desc, dict) or not desc.get("uds_socket_path"):
-            raise ValueError("invalid descriptor")
-        return desc
+        if not isinstance(desc, dict) or not str(desc.get("uds_socket_path") or "").strip():
+            return None, "malformed_mail_proxy_descriptor"
+        return desc, None
     except Exception:
+        return None, "malformed_mail_proxy_descriptor"
+
+
+def _read_mail_proxy_descriptor_stdin(use_stdin):
+    desc, err = _read_mail_proxy_descriptor_stdin_safe(use_stdin)
+    if err == "missing_mail_proxy_descriptor":
+        fail("Missing mail proxy descriptor on stdin")
+    if err is not None:
         fail("Malformed mail proxy descriptor on stdin")
+    return desc
 
 
 def _extract_gmail_rfc_message_id(mail):
@@ -772,119 +810,47 @@ def _build_email_summary_entry(e):
         entry["mailbox_key"] = mb
         entry["source_channel"] = f"feishu_{mb}"
     if mb == "user":
-        acct = str(e.get("bound_provider_account_id") or e.get("_bound_provider_account_id") or "").strip()
-        exec_id = str(e.get("execution_id") or e.get("_execution_id") or "").strip()
-        try:
-            ep = int(e.get("bound_auth_epoch") or e.get("_bound_auth_epoch") or 0)
-        except (TypeError, ValueError):
-            ep = 0
-        if acct:
-            entry["bound_provider_account_id"] = acct
-        if ep > 0:
-            entry["bound_auth_epoch"] = ep
-        if exec_id:
-            entry["execution_id"] = exec_id
+        src_acct = str(
+            e.get("source_account_id")
+            or e.get("_source_account_id")
+            or e.get("bound_provider_account_id")
+            or e.get("_bound_provider_account_id")
+            or ""
+        ).strip()
+        if src_acct:
+            entry["source_account_id"] = src_acct
     return entry
 
 
-def _email_entry_is_personal_feishu(item):
-    if not isinstance(item, dict):
-        return False
-    if str(item.get("mailbox_key") or "").strip().lower() == "user":
-        return True
-    if str(item.get("source_channel") or "").strip().lower() == "feishu_user":
-        return True
-    if str(item.get("id") or "").strip().startswith("feishu:user:"):
-        return True
+def _load_committed_prior_snapshot(out_file, vec_conn):
+    """Load prior formal digest JSON for merge ONLY when its batch commit record exists.
+
+    - Pure Gmail snapshots (without ``mail_commit``) are accepted as before.
+    - Feishu snapshots (with ``mail_commit``) are accepted ONLY when ``mail_commit.batch_id``
+      is present in SQLite ``email_batch_commits``.
+    - Stored sell-side emails from Feishu personal mailbox are treated identically to
+      Gmail / public-mailbox research data and reused normally.
+    """
+    if not out_file.exists():
+        return [], 0, None
     try:
-        if int(item.get("bound_auth_epoch") or 0) > 0:
-            return True
-    except (TypeError, ValueError):
-        pass
-    return False
-
-
-def _prior_snapshot_involves_personal_feishu_mail(prior):
+        with open(out_file, encoding="utf-8") as f:
+            prior = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        log(f"Existing {out_file.name} unreadable ({e}); treating as empty")
+        return [], 0, "unreadable"
     if not isinstance(prior, dict):
-        return False
+        return [], 0, "invalid"
     commit = prior.get("mail_commit")
     if isinstance(commit, dict):
-        mode = str(commit.get("mode") or "").strip()
-        ib = str(commit.get("ingest_backend") or "").strip()
-        if mode in ("dual_feishu", "user_only") or ib in (
-            "feishu_mail",
-            "feishu_user_only",
-            "shadow_compare",
-            "shadow_compare_user_only",
-            "feishu_user_prod_plus_public_shadow",
-        ):
-            return True
-        try:
-            if int(commit.get("bound_auth_epoch") or 0) > 0:
-                return True
-        except (TypeError, ValueError):
-            pass
-        if str(commit.get("bound_provider_account_id") or "").strip():
-            return True
-    emails = prior.get("emails")
-    if isinstance(emails, list):
-        for item in emails:
-            if _email_entry_is_personal_feishu(item):
-                return True
-    return False
-
-
-def _filter_prior_snapshot_for_merge(prior, *, current_execution_id="", allow_personal=False):
-    """Filter prior snapshot emails for merge under the single-execution-only rule.
-
-    - Pure Gmail and Feishu public-mailbox entries retain normal reuse/merge behavior.
-    - Personal Feishu mail entries are NEVER reused across executions: they are skipped
-      with a recorded reason unless ``allow_personal=True``, ``current_execution_id`` is
-      non-empty and matches BOTH the snapshot and item ``execution_id``, and the account
-      is not purged/disconnected.
-    """
-    if not isinstance(prior, dict):
-        return [], 0, ["invalid_prior"]
-    fmi = feishu_ingest_helpers()
-    cur_exec = str(current_execution_id or "").strip()
-    prior_emails = list(prior.get("emails") or [])
+        bid = str(commit.get("batch_id") or "").strip()
+        fmi = feishu_ingest_helpers()
+        if not bid or fmi.get_batch_commit(vec_conn, bid) is None:
+            log(f"Skipping uncommitted prior snapshot {out_file.name} (batch_id={bid or 'missing'})")
+            return [], 0, "uncommitted_mail_batch"
+    prior_emails = [e for e in (prior.get("emails") or []) if isinstance(e, dict)]
     prior_chunks = int(prior.get("raw_chunks_indexed") or 0)
-    commit = prior.get("mail_commit") if isinstance(prior.get("mail_commit"), dict) else {}
-    snap_exec = str(prior.get("execution_id") or commit.get("execution_id") or "").strip()
-    snap_acct = str(commit.get("bound_provider_account_id") or "").strip()
-    try:
-        snap_ep = int(commit.get("bound_auth_epoch") or 0)
-    except (TypeError, ValueError):
-        snap_ep = 0
-
-    kept = []
-    skip_reasons = []
-    skipped_any_personal = False
-    for item in prior_emails:
-        if not isinstance(item, dict):
-            continue
-        if _email_entry_is_personal_feishu(item):
-            item_acct = str(item.get("bound_provider_account_id") or snap_acct).strip()
-            try:
-                item_ep = int(item.get("bound_auth_epoch") or snap_ep or 0)
-            except (TypeError, ValueError):
-                item_ep = snap_ep
-            if item_acct and fmi.is_personal_account_purged(DATA_ROOT, item_acct, auth_epoch=item_ep or None):
-                skipped_any_personal = True
-                if "personal_mail_purged" not in skip_reasons:
-                    skip_reasons.append("personal_mail_purged")
-                continue
-            item_exec = str(item.get("execution_id") or snap_exec).strip()
-            if not allow_personal or not cur_exec or not item_exec or item_exec != cur_exec or (snap_exec and snap_exec != cur_exec):
-                skipped_any_personal = True
-                if "personal_mail_no_cross_execution_reuse" not in skip_reasons:
-                    skip_reasons.append("personal_mail_no_cross_execution_reuse")
-                continue
-        kept.append(item)
-
-    if skipped_any_personal and not kept:
-        prior_chunks = 0
-    return kept, prior_chunks, skip_reasons
+    return prior_emails, prior_chunks, None
 
 
 def _merge_digest_snapshot(
@@ -899,7 +865,6 @@ def _merge_digest_snapshot(
     mail_fetch,
     image_ingestion=None,
     mail_commit=None,
-    execution_id="",
 ):
     seen = set()
     merged = []
@@ -922,25 +887,18 @@ def _merge_digest_snapshot(
         "mail_fetch": mail_fetch,
         "emails": merged,
     }
-    eff_exec = str(execution_id or (mail_commit.get("execution_id") if isinstance(mail_commit, dict) else "") or "").strip()
-    if eff_exec:
-        result_data["execution_id"] = eff_exec
     if mail_commit is not None:
         result_data["mail_commit"] = dict(mail_commit)
     image_helpers().atomic_json(out_file, result_data)
     return merged, result_data
 
 
-def _build_mail_commit_record(proxy, *, date_str, period, batch_id=None, execution_id=""):
+def _build_mail_commit_record(proxy, *, date_str, period, batch_id=None):
     """Build snapshot batch reference metadata (commit truth lives ONLY in SQLite ``email_batch_commits``)."""
-    eff_exec = str(execution_id or getattr(proxy, "execution_id", "") or "").strip()
     return {
         "ingest_backend": str(getattr(proxy, "ingest_backend", "") or ""),
         "mode": str(getattr(proxy, "mode", "") or ""),
         "run_mode": str(getattr(proxy, "run_mode", "") or ""),
-        "bound_provider_account_id": str(getattr(proxy, "bound_provider_account_id", "") or ""),
-        "bound_auth_epoch": int(getattr(proxy, "bound_auth_epoch", 0) or 0),
-        "execution_id": eff_exec,
         "batch_id": str(batch_id or f"{date_str}_{period}"),
     }
 
@@ -1005,13 +963,17 @@ def _commit_feishu_production_batch(
 ):
     """Commit a staged Feishu production batch with a single durable SQLite commit record.
 
-    - Writes ``email_chunks`` + ``ingested_mail_dedupe`` in SQLite, writes formal JSON
-      (when ``write_snapshot=True``), commits the SQLite data transaction, and ONLY AFTER
-      that transaction commits writes the single persisted ``email_batch_commits`` record
-      shared by recovery and readers (formal JSON ``committed`` is never used as truth).
-    - Publishes ``funda_ai`` and live image queue items, updates formal JSON if needed,
-      and ONLY AFTER formal snapshot & all stage artifacts are durable (``finalize_staging=True``)
-      marks messages ``committed`` and removes staged payloads & artifacts.
+    Strict crash-safe ordering:
+      1. Live authorization check via UDS proxy (stops & alarms if auth revoked/invalid);
+      2. Write ``email_chunks`` (tagged with ``batch_id`` & ``source_account_id``) +
+         ``ingested_mail_dedupe`` and commit SQLite data tx (chunks remain reader-invisible
+         until step 5 writes ``email_batch_commits``);
+      3. Publish ``funda-ai`` archive and live ``research-images`` queue (idempotent);
+      4. Write final formal JSON snapshot ``out_file`` (when ``write_snapshot=True``);
+      5. ONLY AFTER all stage artifacts & formal snapshot are durable, write the single
+         persisted ``email_batch_commits`` record shared by readers, merge, and recovery;
+      6. ONLY AFTER step 5 succeeds (when ``finalize_staging=True``), mark staged messages
+         ``committed`` and remove staged payloads & artifacts.
     """
     import uuid as _uuid
 
@@ -1028,28 +990,11 @@ def _commit_feishu_production_batch(
     staged_items = list(prod_res.get("staged_items") or [])
     prior_emails = list(prod_res.get("prior_emails") or [])
     prior_chunks = int(prod_res.get("prior_chunks") or 0)
-    mailboxes = list(prod_res.get("mailboxes") or [])
-    cur_exec = str(prod_res.get("execution_id") or getattr(proxy, "execution_id", "") or "").strip()
     cur_acct = str(getattr(proxy, "bound_provider_account_id", "") or "").strip()
-    try:
-        cur_epoch = int(getattr(proxy, "bound_auth_epoch", 0) or 0)
-    except (TypeError, ValueError):
-        cur_epoch = 0
 
-    uses_user = (
-        "user" in mailboxes
-        or any(it.get("mailbox_key") == "user" for it in staged_items)
-        or str(getattr(proxy, "mode", "") or "") in ("dual_feishu", "user_only")
-    )
     if inject_fault_fn is not None:
         inject_fault_fn("before_batch_epoch_check")
-    if uses_user:
-        if not cur_acct or cur_epoch <= 0:
-            raise fmi.EpochRevokedError("missing_personal_mail_epoch_binding")
-        if fmi.is_personal_account_purged(DATA_ROOT, cur_acct, auth_epoch=cur_epoch):
-            raise fmi.EpochRevokedError("personal_mail_purged")
-        proxy.check_epoch()
-    elif proxy is not None and hasattr(proxy, "check_epoch"):
+    if proxy is not None and hasattr(proxy, "check_epoch"):
         proxy.check_epoch()
 
     if not staged_items:
@@ -1065,25 +1010,28 @@ def _commit_feishu_production_batch(
         date_str=date_str,
         period=period,
         batch_id=commit_batch_id,
-        execution_id=cur_exec,
     )
 
     chunks_added = 0
-    prepared_summaries = []
-    # Step 1a: Verify single-execution ownership for personal mail & write SQLite data rows
+    # Step 1: Write SQLite email_chunks (invisible until email_batch_commits) + dedupe
     try:
         for item in staged_items:
             mb = item["mailbox_key"]
             fmsg_id = item["feishu_message_id"]
             stype = item["source_type"]
             m = item["mail"]
+            src_acct = (
+                str(
+                    m.get("source_account_id")
+                    or m.get("_source_account_id")
+                    or m.get("bound_provider_account_id")
+                    or (cur_acct if mb == "user" else "")
+                ).strip()
+                if mb == "user"
+                else ""
+            )
             staged_primary = fmi.load_staged_artifact(DATA_ROOT, mb, fmsg_id, "primary")
             staged_snap = fmi.load_staged_artifact(DATA_ROOT, mb, fmsg_id, "snapshot_entry")
-            if mb == "user":
-                if staged_primary is None or not cur_exec or str(staged_primary.get("execution_id") or "").strip() != cur_exec:
-                    raise fmi.EpochRevokedError("staged_primary_execution_mismatch")
-                if staged_snap is None or not cur_exec or str(staged_snap.get("execution_id") or "").strip() != cur_exec:
-                    raise fmi.EpochRevokedError("staged_snapshot_execution_mismatch")
 
             if stype != "funda-ai":
                 if (
@@ -1100,6 +1048,7 @@ def _commit_feishu_production_batch(
                             chunks,
                             embeddings,
                             batch_id=commit_batch_id,
+                            source_account_id=src_acct,
                             commit=False,
                         )
                     chunks_added += len(chunks)
@@ -1116,6 +1065,7 @@ def _commit_feishu_production_batch(
                             chunks,
                             embeddings,
                             batch_id=commit_batch_id,
+                            source_account_id=src_acct,
                             commit=False,
                         )
                     chunks_added += len(chunks)
@@ -1137,38 +1087,7 @@ def _commit_feishu_production_batch(
                 else _build_email_summary_entry(m)
             )
             item["summary"] = summary
-            prepared_summaries.append(summary)
 
-        total_chunks = prior_chunks + chunks_added
-        if write_snapshot and out_file is not None:
-            merged_emails, result_data = _merge_digest_snapshot(
-                out_file,
-                prior_emails,
-                prepared_summaries,
-                date_str=date_str,
-                period=period,
-                total_chunks=total_chunks,
-                funda_ingestion=funda_ingestion or {"status": "pending"},
-                mail_fetch=prod_res.get("coverage"),
-                image_ingestion=image_ingestion,
-                mail_commit=mail_commit,
-                execution_id=cur_exec,
-            )
-        else:
-            seen_ids = set()
-            merged_emails = []
-            for e in prior_emails + prepared_summaries:
-                eid = e.get("id")
-                if eid in seen_ids:
-                    continue
-                seen_ids.add(eid)
-                merged_emails.append(e)
-            result_data = None
-
-        if inject_fault_fn is not None:
-            inject_fault_fn("after_snapshot_rename_before_db_commit")
-
-        # Step 1b: Commit SQLite data transaction (chunks + dedupe remain invisible until Step 1c!)
         vec_conn.commit()
     except Exception:
         try:
@@ -1177,28 +1096,10 @@ def _commit_feishu_production_batch(
             pass
         raise
 
+    # Step 2: Publish funda-ai archive & live image queue BEFORE writing batch commit record
     if inject_fault_fn is not None:
-        inject_fault_fn("after_db_commit_before_batch_commit_record")
-
-    # Step 1c: Write the SINGLE persisted batch commit record ONLY AFTER SQLite data tx committed!
-    if write_batch_commit_record:
-        fmi.record_batch_commit(
-            vec_conn,
-            batch_id=commit_batch_id,
-            ingest_backend=mail_commit["ingest_backend"],
-            bound_provider_account_id=mail_commit["bound_provider_account_id"],
-            bound_auth_epoch=mail_commit["bound_auth_epoch"],
-            execution_id=cur_exec,
-            date_str=date_str,
-            period=period,
-            commit=True,
-        )
-
-    # Step 2: Publish funda_ai & live image queue (idempotent)
-    summary_updated = False
+        inject_fault_fn("before_stage_publish")
     for item in staged_items:
-        mb = item["mailbox_key"]
-        fmsg_id = item["feishu_message_id"]
         stype = item["source_type"]
         m = item["mail"]
         if stype == "funda-ai":
@@ -1227,42 +1128,58 @@ def _commit_feishu_production_batch(
                 if img_job is not None:
                     m["image_job"] = img_job
             item["summary"] = _build_email_summary_entry(m)
-            summary_updated = True
         else:
-            img_job = queue_feishu_sales_images(m, date_str, execution_id=cur_exec)
+            img_job = queue_feishu_sales_images(m, date_str)
             if img_job is not None:
                 m["image_job"] = img_job
                 item["summary"]["image_job"] = img_job
-                summary_updated = True
 
-    if summary_updated:
-        final_summaries = [item["summary"] for item in staged_items]
-        if write_snapshot and out_file is not None:
-            merged_emails, result_data = _merge_digest_snapshot(
-                out_file,
-                prior_emails,
-                final_summaries,
-                date_str=date_str,
-                period=period,
-                total_chunks=total_chunks,
-                funda_ingestion=funda_ingestion or {"status": "pending"},
-                mail_fetch=prod_res.get("coverage"),
-                image_ingestion=image_ingestion,
-                mail_commit=mail_commit,
-                execution_id=cur_exec,
-            )
-        else:
-            seen_ids = set()
-            merged_emails = []
-            for e in prior_emails + final_summaries:
-                eid = e.get("id")
-                if eid in seen_ids:
-                    continue
-                seen_ids.add(eid)
-                merged_emails.append(e)
+    total_chunks = prior_chunks + chunks_added
+    final_summaries = [item["summary"] for item in staged_items]
+    # Step 3: Write final formal JSON snapshot (still uncommitted until step 4!)
+    if write_snapshot and out_file is not None:
+        merged_emails, result_data = _merge_digest_snapshot(
+            out_file,
+            prior_emails,
+            final_summaries,
+            date_str=date_str,
+            period=period,
+            total_chunks=total_chunks,
+            funda_ingestion=funda_ingestion or {"status": "pending"},
+            mail_fetch=prod_res.get("coverage"),
+            image_ingestion=image_ingestion,
+            mail_commit=mail_commit,
+        )
+    else:
+        seen_ids = set()
+        merged_emails = []
+        for e in prior_emails + final_summaries:
+            eid = e.get("id")
+            if eid in seen_ids:
+                continue
+            seen_ids.add(eid)
+            merged_emails.append(e)
+        result_data = None
 
-    # Step 3: ONLY AFTER formal snapshot, commit record, and all stage artifacts are durable
-    # & recoverable (`finalize_staging=True`), mark messages committed and remove staging!
+    if inject_fault_fn is not None:
+        inject_fault_fn("after_snapshot_rename_before_db_commit")
+        inject_fault_fn("after_db_commit_before_batch_commit_record")
+        inject_fault_fn("after_stage_publish_before_batch_commit_record")
+
+    # Step 4: Write SINGLE persisted batch commit record ONLY AFTER email_chunks, funda-ai,
+    # live image queue, and formal JSON snapshot are ALL durably persisted!
+    if write_batch_commit_record:
+        fmi.record_batch_commit(
+            vec_conn,
+            batch_id=commit_batch_id,
+            ingest_backend=mail_commit["ingest_backend"],
+            bound_provider_account_id=cur_acct if any(it.get("mailbox_key") == "user" for it in staged_items) else "",
+            date_str=date_str,
+            period=period,
+            commit=True,
+        )
+
+    # Step 5: ONLY AFTER commit record succeeded (`finalize_staging=True`), finalize staging!
     if finalize_staging:
         _finalize_staged_feishu_messages(staged_items, ledger, fmi)
 
@@ -1291,16 +1208,12 @@ def _run_feishu_production_mailboxes(
     write_snapshot=True,
     finalize_staging=True,
     write_batch_commit_record=True,
-    execution_id="",
 ):
     """Scan & 3-stage stage production Feishu mailboxes using ``feishu_ledger.sqlite``.
 
-    Personal Feishu mailbox (``mailbox_key == 'user'``) staged payloads, stage artifacts,
-    and incomplete ledger rows are strictly scoped to the generating ``execution_id`` and
-    are NEVER replayed across executions. Public mailbox retains cross-run replay.
+    Personal and public Feishu mailboxes share the same recovery and commit semantics
+    (stored sell-side mail is company research data).
     """
-    import uuid as _uuid
-
     if str(CODE_ROOT / "scripts") not in sys.path:
         sys.path.insert(0, str(CODE_ROOT / "scripts"))
     from funda_ai import is_funda, mime_payload as funda_mime_payload
@@ -1314,19 +1227,7 @@ def _run_feishu_production_mailboxes(
     priority_names = [n.lower() for n in config["email_sources"]["priority_senders"]]
     max_top_pages, max_bf_pages = _feishu_page_budgets(config)
 
-    cur_exec = str(execution_id or getattr(proxy, "execution_id", "") or "").strip()
-    if not cur_exec:
-        cur_exec = f"run-{_uuid.uuid4().hex}"
     cur_acct = str(getattr(proxy, "bound_provider_account_id", "") or "").strip()
-    try:
-        cur_epoch = int(getattr(proxy, "bound_auth_epoch", 0) or 0)
-    except (TypeError, ValueError):
-        cur_epoch = 0
-    if "user" in mailboxes:
-        if not cur_acct or cur_epoch <= 0:
-            raise fmi.EpochRevokedError("missing_personal_mail_epoch_binding")
-        if fmi.is_personal_account_purged(DATA_ROOT, cur_acct, auth_epoch=cur_epoch):
-            raise fmi.EpochRevokedError("personal_mail_purged")
 
     batch_id = f"{date_str}_{period}"
     staged_emails = []
@@ -1338,24 +1239,22 @@ def _run_feishu_production_mailboxes(
     running_summaries = list(prior_emails)
     running_chunks = int(prior_chunks)
 
-    def _msg_binding_for(mailbox_key):
+    def _source_account_for(mailbox_key, fallback=""):
         if mailbox_key == "user":
-            return cur_acct, cur_epoch, cur_exec
-        return "", 0, cur_exec
+            return str(fallback or cur_acct).strip()
+        return ""
 
-    def _run_3stage_stage_only(mail, source_type, mailbox_key, fmsg_id, cur_mask, staged_path):
+    def _run_3stage_stage_only(mail, source_type, mailbox_key, fmsg_id, cur_mask, staged_path, source_account_id=""):
         nonlocal funda_received, running_summaries
 
-        mb_acct, mb_epoch, mb_exec = _msg_binding_for(mailbox_key)
+        mb_acct = _source_account_for(mailbox_key, source_account_id)
         from_lower = mail["from"].lower()
         mail["is_priority"] = any(name in from_lower for name in priority_names)
         mail["source"] = source_type
         mail.setdefault("research_eligible", True)
         mail["mailbox_key"] = mailbox_key
-        if mailbox_key == "user":
-            mail["bound_provider_account_id"] = mb_acct
-            mail["bound_auth_epoch"] = mb_epoch
-            mail["execution_id"] = mb_exec
+        if mailbox_key == "user" and mb_acct:
+            mail["source_account_id"] = mb_acct
 
         def _stage_primary(m, stype):
             if stype == "funda-ai":
@@ -1368,9 +1267,7 @@ def _run_feishu_production_mailboxes(
                         "source_type": "funda-ai",
                         "received_at": str(m.get("internal_date_ms") or ""),
                     },
-                    execution_id=mb_exec,
-                    bound_provider_account_id=mb_acct,
-                    bound_auth_epoch=mb_epoch,
+                    source_account_id=mb_acct,
                 )
                 return {"staged": True, "source_type": "funda-ai"}
             chunks = chunk_email(m, date_str)
@@ -1388,9 +1285,7 @@ def _run_feishu_production_mailboxes(
                     "chunks": chunks,
                     "embeddings": [list(vec) for vec in embeddings],
                 },
-                execution_id=mb_exec,
-                bound_provider_account_id=mb_acct,
-                bound_auth_epoch=mb_epoch,
+                source_account_id=mb_acct,
             )
             return {"staged": True, "chunks_count": len(chunks)}
 
@@ -1413,9 +1308,7 @@ def _run_feishu_production_mailboxes(
                     "image_count": len(items),
                     "has_images": bool(items),
                 },
-                execution_id=mb_exec,
-                bound_provider_account_id=mb_acct,
-                bound_auth_epoch=mb_epoch,
+                source_account_id=mb_acct,
             )
             return {"staged": True, "image_count": len(items)} if items else None
 
@@ -1432,9 +1325,7 @@ def _run_feishu_production_mailboxes(
                     "period": period,
                     "summary": summary,
                 },
-                execution_id=mb_exec,
-                bound_provider_account_id=mb_acct,
-                bound_auth_epoch=mb_epoch,
+                source_account_id=mb_acct,
             )
 
         fmi.commit_staged_message(
@@ -1496,55 +1387,16 @@ def _run_feishu_production_mailboxes(
         })
 
     for mailbox_key in mailboxes:
-        mb_acct, mb_epoch, mb_exec = _msg_binding_for(mailbox_key)
-        # Step 0: Replay in_progress and retryable_error rows.
-        # Personal mailbox (`user`) staging is ONLY replayed by the exact same execution_id;
-        # any staging from another execution (or purged account) is skipped & deleted.
+        mb_acct = _source_account_for(mailbox_key)
+        # Step 0: Replay in_progress and retryable_error rows uniformly for both mailboxes.
         for rec in ledger.list_incomplete_messages(mailbox_key):
             fmsg_id = str(rec["feishu_message_id"])
             status = str(rec["status"])
             staged_path = rec.get("staged_payload_path")
-            if mailbox_key == "user":
-                rec_exec = str(rec.get("execution_id") or "").strip()
-                if not rec_exec or rec_exec != mb_exec:
-                    log(
-                        f"Skipping cross-execution {status} personal-mail staging for user:{fmsg_id} "
-                        f"(personal_mail_no_cross_execution_reuse)"
-                    )
-                    fmi.remove_staged_payload(staged_path)
-                    fmi.remove_staged_artifacts(DATA_ROOT, mailbox_key, fmsg_id)
-                    ledger.mark_rejected(mailbox_key, fmsg_id, status="cross_execution_rejected")
-                    continue
+            rec_acct = _source_account_for(mailbox_key, str(rec.get("bound_provider_account_id") or ""))
 
             if status == "in_progress":
                 staged_mail = fmi.load_staged_payload(staged_path) if staged_path else None
-                if staged_mail is not None and mailbox_key == "user":
-                    payload_exec = str(staged_mail.get("_execution_id") or "").strip()
-                    if not payload_exec or payload_exec != mb_exec:
-                        log(
-                            f"Skipping cross-execution staged payload for user:{fmsg_id} "
-                            f"(personal_mail_no_cross_execution_reuse)"
-                        )
-                        fmi.remove_staged_payload(staged_path)
-                        fmi.remove_staged_artifacts(DATA_ROOT, mailbox_key, fmsg_id)
-                        ledger.mark_rejected(mailbox_key, fmsg_id, status="cross_execution_rejected")
-                        continue
-                if mailbox_key == "user":
-                    artifact_mismatch = False
-                    for art_name in ("primary", "image_job", "snapshot_entry"):
-                        art = fmi.load_staged_artifact(DATA_ROOT, mailbox_key, fmsg_id, art_name)
-                        if art is not None and str(art.get("execution_id") or "").strip() != mb_exec:
-                            artifact_mismatch = True
-                            break
-                    if artifact_mismatch:
-                        log(
-                            f"Skipping cross-execution staged artifacts for user:{fmsg_id} "
-                            f"(personal_mail_no_cross_execution_reuse)"
-                        )
-                        fmi.remove_staged_payload(staged_path)
-                        fmi.remove_staged_artifacts(DATA_ROOT, mailbox_key, fmsg_id)
-                        ledger.mark_rejected(mailbox_key, fmsg_id, status="cross_execution_rejected")
-                        continue
                 if staged_mail is None:
                     try:
                         detail = proxy.get_message(mailbox_key, fmsg_id)
@@ -1559,9 +1411,7 @@ def _run_feishu_production_mailboxes(
                             mailbox_key,
                             fmsg_id,
                             staged_mail,
-                            execution_id=mb_exec,
-                            bound_provider_account_id=mb_acct,
-                            bound_auth_epoch=mb_epoch,
+                            source_account_id=rec_acct,
                         )
                     except fmi.RetryableMessageError:
                         coverage["failed_reads"] += 1
@@ -1577,7 +1427,7 @@ def _run_feishu_production_mailboxes(
                     cur_mask &= ~fmi.STAGE_IMAGE_QUEUE
                 if (cur_mask & fmi.STAGE_DIGEST_SNAPSHOT) and fmi.load_staged_artifact(DATA_ROOT, mailbox_key, fmsg_id, "snapshot_entry") is None:
                     cur_mask &= ~fmi.STAGE_DIGEST_SNAPSHOT
-                _run_3stage_stage_only(staged_mail, stype, mailbox_key, fmsg_id, cur_mask, staged_path)
+                _run_3stage_stage_only(staged_mail, stype, mailbox_key, fmsg_id, cur_mask, staged_path, source_account_id=rec_acct)
             elif status == "retryable_error":
                 try:
                     detail = proxy.get_message(mailbox_key, fmsg_id)
@@ -1602,9 +1452,7 @@ def _run_feishu_production_mailboxes(
                     mailbox_key,
                     fmsg_id,
                     mail,
-                    execution_id=mb_exec,
-                    bound_provider_account_id=mb_acct,
-                    bound_auth_epoch=mb_epoch,
+                    source_account_id=rec_acct,
                 )
                 ledger.upsert_message(
                     mailbox_key=mailbox_key,
@@ -1618,16 +1466,14 @@ def _run_feishu_production_mailboxes(
                     staged_payload_path=staged_path,
                     status="in_progress",
                     batch_id=batch_id,
-                    execution_id=mb_exec,
-                    bound_provider_account_id=mb_acct,
-                    bound_auth_epoch=mb_epoch,
+                    bound_provider_account_id=rec_acct,
                 )
-                _run_3stage_stage_only(mail, stype, mailbox_key, fmsg_id, 0, staged_path)
+                _run_3stage_stage_only(mail, stype, mailbox_key, fmsg_id, 0, staged_path, source_account_id=rec_acct)
 
         initial_wm = fmi.compute_initial_production_watermark_ms(DATA_ROOT, vec_conn, mailbox_key)
         mb_cov = {"pages": 0, "listed": 0, "more_unfetched": False}
 
-        def _handle_one_prod_id(fmsg_id, _mb=mailbox_key, _acct=mb_acct, _epoch=mb_epoch, _exec=mb_exec):
+        def _handle_one_prod_id(fmsg_id, _mb=mailbox_key, _acct=mb_acct):
             already = staged_id_map.get((_mb, fmsg_id))
             if already is not None:
                 return int(already.get("internal_date_ms") or 0) or None
@@ -1655,9 +1501,7 @@ def _run_feishu_production_mailboxes(
                     staged_payload_path=None,
                     status="retryable_error",
                     batch_id=batch_id,
-                    execution_id=_exec,
                     bound_provider_account_id=_acct,
-                    bound_auth_epoch=_epoch,
                 )
                 return None
 
@@ -1675,9 +1519,7 @@ def _run_feishu_production_mailboxes(
                     stage_mask=fmi.STAGE_ALL,
                     status="committed",
                     batch_id=batch_id,
-                    execution_id=_exec,
                     bound_provider_account_id=_acct,
-                    bound_auth_epoch=_epoch,
                     committed_at=fmi.utc_now_iso(),
                 )
                 return internal_ms
@@ -1694,9 +1536,7 @@ def _run_feishu_production_mailboxes(
                     stage_mask=fmi.STAGE_ALL,
                     status="committed",
                     batch_id=batch_id,
-                    execution_id=_exec,
                     bound_provider_account_id=_acct,
-                    bound_auth_epoch=_epoch,
                     committed_at=fmi.utc_now_iso(),
                 )
                 return internal_ms
@@ -1706,9 +1546,7 @@ def _run_feishu_production_mailboxes(
                 _mb,
                 fmsg_id,
                 mail,
-                execution_id=_exec,
-                bound_provider_account_id=_acct,
-                bound_auth_epoch=_epoch,
+                source_account_id=_acct,
             )
             ledger.upsert_message(
                 mailbox_key=_mb,
@@ -1722,11 +1560,9 @@ def _run_feishu_production_mailboxes(
                 staged_payload_path=staged_path,
                 status="in_progress",
                 batch_id=batch_id,
-                execution_id=_exec,
                 bound_provider_account_id=_acct,
-                bound_auth_epoch=_epoch,
             )
-            _run_3stage_stage_only(mail, stype, _mb, fmsg_id, 0, staged_path)
+            _run_3stage_stage_only(mail, stype, _mb, fmsg_id, 0, staged_path, source_account_id=_acct)
             return internal_ms
 
         for folder_id in _feishu_folders_for_mailbox(config, mailbox_key):
@@ -1750,7 +1586,6 @@ def _run_feishu_production_mailboxes(
         coverage["more_unfetched"] = coverage["more_unfetched"] or mb_cov["more_unfetched"]
 
     prod_res = {
-        "execution_id": cur_exec,
         "emails": staged_emails,
         "staged_items": staged_items,
         "mailboxes": list(mailboxes),
@@ -1979,8 +1814,6 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
         if proxy is not None
         else ""
     ) or str(os.environ.get("DALTON_MARKET_DIGEST_EXECUTION_ID", "")).strip() or f"run-{_uuid.uuid4().hex}"
-    if proxy_desc is not None and not str(proxy_desc.get("execution_id") or "").strip():
-        proxy_desc = {**proxy_desc, "execution_id": current_execution_id}
 
     hkt = timezone(timedelta(hours=8))
     now = datetime.now(hkt)
@@ -1990,30 +1823,13 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
 
     DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     out_file = DIGEST_OUTPUT_DIR / f"digest_{date_str}_{period}.json"
-    prior_emails = []
-    prior_chunks = 0
-    prior_skip_reasons = []
-    if out_file.exists():
-        try:
-            with open(out_file) as f:
-                prior = json.load(f)
-            prior_emails, prior_chunks, prior_skip_reasons = _filter_prior_snapshot_for_merge(
-                prior,
-                current_execution_id=current_execution_id,
-                allow_personal=(production_source in ("feishu_mail", "feishu_user_only")),
-            )
-            if prior_skip_reasons:
-                log(
-                    f"Skipped prior personal-mail entries in {out_file.name} "
-                    f"(reasons={','.join(prior_skip_reasons)})"
-                )
-            if prior_emails:
-                log(f"Found existing {out_file.name} with {len(prior_emails)} reusable email(s); will merge")
-        except (json.JSONDecodeError, OSError) as e:
-            log(f"Existing {out_file.name} unreadable ({e}); treating as empty")
 
     vec_conn = init_db()
     try:
+        prior_emails, prior_chunks, _prior_skip = _load_committed_prior_snapshot(out_file, vec_conn)
+        if prior_emails:
+            log(f"Found existing committed {out_file.name} with {len(prior_emails)} email(s); will merge")
+
         # ---- Pure Feishu production modes: feishu_mail | feishu_user_only | feishu_user_prod_plus_public_shadow ----
         if production_source in ("feishu_mail", "feishu_user_only"):
             assert proxy is not None
@@ -2029,7 +1845,6 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
                 prior_chunks=prior_chunks,
                 vec_conn=vec_conn,
                 commit_batch=False,
-                execution_id=current_execution_id,
                 inject_fault_fn=inject_fault_fn,
             )
             shadow_summary = None
@@ -2052,7 +1867,7 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
                     execution_id=current_execution_id,
                 )
                 pending_shadow_report = shadow_summary.pop("_report", None)
-            # Atomic batch-level epoch check + SQLite commit + durable batch commit record
+            # Atomic batch-level auth check + SQLite commit + stage publish + durable batch commit record
             _commit_feishu_production_batch(
                 prod_res,
                 proxy=proxy,
@@ -2117,8 +1932,7 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
                 funda_ingestion=funda_ingestion,
                 mail_fetch=prod_res["coverage"],
                 image_ingestion=images,
-                mail_commit=prod_res.get("mail_commit") or _build_mail_commit_record(proxy, date_str=date_str, period=period, execution_id=current_execution_id),
-                execution_id=current_execution_id,
+                mail_commit=prod_res.get("mail_commit") or _build_mail_commit_record(proxy, date_str=date_str, period=period),
             )
             if pending_shadow_report is not None:
                 fmi.write_shadow_compare_report(
@@ -2169,7 +1983,6 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
                 write_snapshot=False,
                 finalize_staging=False,
                 write_batch_commit_record=False,
-                execution_id=current_execution_id,
                 inject_fault_fn=inject_fault_fn,
             )
             if inject_fault_fn is not None:
@@ -2304,6 +2117,10 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
 
         if proxy is not None:
             proxy.check_epoch()
+
+        # In shadow_compare / shadow_compare_user_only, formal output is 100% Gmail (`production_source == "legacy_gws"`).
+        # Only stamp a Feishu `mail_commit` when Feishu actually contributed to formal production.
+        if proxy is not None and production_source != "legacy_gws":
             mixed_batch_id = (
                 str((feishu_pub_res.get("mail_commit") or {}).get("batch_id") or "").strip()
                 if feishu_pub_res is not None
@@ -2314,7 +2131,6 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
                 date_str=date_str,
                 period=period,
                 batch_id=mixed_batch_id,
-                execution_id=current_execution_id,
             )
         else:
             mail_commit_rec = None
@@ -2329,7 +2145,6 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
             funda_ingestion=funda_ingestion,
             mail_fetch=config.get("_fetch_coverage"),
             mail_commit=mail_commit_rec,
-            execution_id=current_execution_id,
         )
 
         # Record newly ingested Gmail messages in ingested_mail_dedupe before labelling
@@ -2353,9 +2168,6 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
                 vec_conn,
                 batch_id=mail_commit_rec["batch_id"],
                 ingest_backend=mail_commit_rec["ingest_backend"],
-                bound_provider_account_id=mail_commit_rec["bound_provider_account_id"],
-                bound_auth_epoch=mail_commit_rec["bound_auth_epoch"],
-                execution_id=current_execution_id,
                 date_str=date_str,
                 period=period,
                 commit=True,
@@ -2400,6 +2212,10 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
             out_payload["shadow_compare"] = shadow_summary
         output(out_payload)
     except fmi.EpochRevokedError:
+        print(
+            "ALARM: Feishu mail authorization invalid, disconnected, or switched; stopping digest fetch.",
+            file=sys.stderr,
+        )
         output({
             "ok": False,
             "code": "integration_epoch_revoked",
@@ -2442,11 +2258,8 @@ def cmd_backfill_dedupe_keys(args, config):
 def cmd_catchup_feishu(args, config):
     """Catch up Feishu-only messages from saved ``feishu_ledger.sqlite`` watermarks after rollback (§7.4).
 
-    Never accepts or merges personal Feishu mail artifacts from prior snapshots (only pure
-    Gmail / public-mailbox entries retain merge behavior).
+    Merges prior formal JSON only when its batch commit record exists in ``email_batch_commits``.
     """
-    import uuid as _uuid
-
     period = args.period.upper()
     if period not in ("AM", "PM"):
         fail("Period must be AM or PM")
@@ -2455,9 +2268,6 @@ def cmd_catchup_feishu(args, config):
         fail("catchup-feishu requires --mail-proxy-stdin")
     fmi = feishu_ingest_helpers()
     proxy = fmi.FeishuMailProxyClient(proxy_desc)
-    catchup_exec_id = str(getattr(proxy, "execution_id", "") or "").strip() or f"catchup-{_uuid.uuid4().hex}"
-    if not str(proxy_desc.get("execution_id") or "").strip():
-        proxy_desc = {**proxy_desc, "execution_id": catchup_exec_id}
     mailboxes = []
     if proxy.has_user_mailbox:
         mailboxes.append("user")
@@ -2469,26 +2279,9 @@ def cmd_catchup_feishu(args, config):
     date_str = datetime.now(hkt).strftime("%Y-%m-%d")
     DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     out_file = DIGEST_OUTPUT_DIR / f"digest_{date_str}_{period}.json"
-    prior_emails = []
-    prior_chunks = 0
-    prior_skip_reasons = []
-    if out_file.exists():
-        try:
-            prior = json.loads(out_file.read_text(encoding="utf-8"))
-            prior_emails, prior_chunks, prior_skip_reasons = _filter_prior_snapshot_for_merge(
-                prior,
-                current_execution_id=catchup_exec_id,
-                allow_personal=False,
-            )
-            if prior_skip_reasons:
-                log(
-                    f"catchup-feishu skipped prior personal-mail snapshot entries in {out_file.name} "
-                    f"(reasons={','.join(prior_skip_reasons)})"
-                )
-        except Exception:
-            pass
     vec_conn = init_db()
     try:
+        prior_emails, prior_chunks, prior_skip_reason = _load_committed_prior_snapshot(out_file, vec_conn)
         res = _run_feishu_production_mailboxes(
             proxy=proxy,
             mailboxes=mailboxes,
@@ -2499,7 +2292,6 @@ def cmd_catchup_feishu(args, config):
             prior_emails=prior_emails,
             prior_chunks=prior_chunks,
             vec_conn=vec_conn,
-            execution_id=catchup_exec_id,
         )
         funda_ingestion = run_funda_index_pending(config, received_count=res["funda_received"])
         images = process_image_queue(proxy_ctx=proxy_desc)
@@ -2514,10 +2306,14 @@ def cmd_catchup_feishu(args, config):
             "image_ingestion": images,
             "mail_fetch": res["coverage"],
         }
-        if prior_skip_reasons:
-            out_payload["skipped_prior_reasons"] = prior_skip_reasons
+        if prior_skip_reason:
+            out_payload["skipped_prior_reason"] = prior_skip_reason
         output(out_payload)
     except fmi.EpochRevokedError:
+        print(
+            "ALARM: Feishu mail authorization invalid, disconnected, or switched; stopping catchup fetch.",
+            file=sys.stderr,
+        )
         output({
             "ok": False,
             "code": "integration_epoch_revoked",
@@ -2526,6 +2322,35 @@ def cmd_catchup_feishu(args, config):
         sys.exit(1)
     finally:
         vec_conn.close()
+
+
+def cmd_purge_account(args):
+    """Admin-initiated preview (default) or ``--apply`` deletion of one Feishu account's research-library items."""
+    account_id = str(getattr(args, "account", "") or "").strip()
+    if not account_id:
+        fail("--account is required")
+    fmi = feishu_ingest_helpers()
+    res = fmi.purge_research_library_by_account(
+        DATA_ROOT,
+        provider_account_id=account_id,
+        apply=bool(getattr(args, "apply", False)),
+        digest_output_dir=DIGEST_OUTPUT_DIR,
+    )
+    if JSON_MODE:
+        output(res)
+    else:
+        print(f"mode: {res['mode']}")
+        print(f"provider_account_id: {res['provider_account_id']}")
+        print(f"ok: {res['ok']}")
+        for k, v in sorted((res.get("counts") or {}).items()):
+            print(f"  {k}: {v}")
+        print(f"email_ids ({len(res.get('email_ids') or [])}):")
+        for eid in res.get("email_ids") or []:
+            print(f"  - {eid}")
+        if res.get("errors"):
+            print(f"errors: {len(res['errors'])}")
+    if not res.get("ok"):
+        sys.exit(1)
 
 
 def cmd_search(args, config):
@@ -3074,22 +2899,68 @@ def _stable_self_test_error_code(exc, *, default):
     return default
 
 
-def cmd_self_test(args, config):
+def _validate_self_test_config(cfg):
+    if not isinstance(cfg, dict):
+        return None, "config_invalid_schema"
+    es = cfg.get("email_sources")
+    emb = cfg.get("embedding")
+    if (
+        not isinstance(es, dict)
+        or not isinstance(es.get("domains"), list)
+        or not isinstance(es.get("priority_senders"), list)
+        or not isinstance(emb, dict)
+        or not isinstance(emb.get("model"), str)
+        or not emb.get("model", "").strip()
+    ):
+        return None, "config_invalid_schema"
+    return cfg, None
+
+
+def _load_config_safe():
+    """Load config.json without calling ``fail()`` or raising uncaught JSON/IO errors."""
+    if not CONFIG_PATH.exists():
+        return None, "config_not_found"
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except json.JSONDecodeError:
+        return None, "config_invalid_json"
+    except OSError:
+        return None, "config_unreadable"
+    return _validate_self_test_config(cfg)
+
+
+def cmd_self_test(args, config=None):
     """Verify all dependencies and connectivity (channel-aware for legacy_gws / shadow / feishu).
 
+    All failures (including empty/malformed proxy descriptor, corrupt config JSON, and
+    unsupported backend) go through ONE unified JSON/text output and non-zero exit path.
     Outputs only check status and stable error codes — never key prefixes or raw SDK exception text.
     """
     results = {}
-    proxy_desc = _read_mail_proxy_descriptor_stdin(getattr(args, "mail_proxy_stdin", False))
+    proxy_desc, proxy_err = _read_mail_proxy_descriptor_stdin_safe(
+        getattr(args, "mail_proxy_stdin", False)
+    )
+    if config is None:
+        eff_config, cfg_err = _load_config_safe()
+    else:
+        eff_config, cfg_err = _validate_self_test_config(config)
+
     backend = (
         str(proxy_desc.get("ingest_backend") or "").strip().lower()
         if proxy_desc is not None
         else (os.environ.get("DALTON_MAIL_INGEST_BACKEND", "").strip().lower() or "legacy_gws")
     )
+
+    if proxy_err is not None:
+        results["mail_proxy_descriptor"] = {"ok": False, "error_code": proxy_err}
+    if cfg_err is not None:
+        results["config"] = {"ok": False, "error_code": cfg_err}
+
     spec = _SELF_TEST_BACKEND_SPEC.get(backend)
     if spec is None:
         results["backend"] = {"ok": False, "error_code": "unsupported_backend"}
-    else:
+    elif proxy_err is None:
         uses_gws, required_feishu_mailboxes = spec
         uses_feishu = bool(required_feishu_mailboxes)
 
@@ -3172,24 +3043,26 @@ def cmd_self_test(args, config):
             results["gemini_api_key"] = {"ok": False, "error_code": "gemini_api_key_missing"}
 
         # 4. Check Gemini embedding (never emit raw SDK exception text)
-        if api_key:
+        if api_key and eff_config is not None:
             try:
                 from google import genai
                 client = genai.Client(api_key=api_key)
                 r = client.models.embed_content(
-                    model=api_model(config["embedding"]["model"]),
+                    model=api_model(eff_config["embedding"]["model"]),
                     contents="test",
                     config={"task_type": "RETRIEVAL_QUERY"}
                 )
                 dim = len(r.embeddings[0].values)
-                results["gemini_embedding"] = {"ok": True, "model": config["embedding"]["model"], "dimensions": dim}
+                results["gemini_embedding"] = {"ok": True, "model": eff_config["embedding"]["model"], "dimensions": dim}
             except Exception as e:
                 results["gemini_embedding"] = {
                     "ok": False,
                     "error_code": _stable_self_test_error_code(e, default="gemini_embedding_failed"),
                 }
-        else:
+        elif not api_key:
             results["gemini_embedding"] = {"ok": False, "error_code": "gemini_api_key_missing"}
+        else:
+            results["gemini_embedding"] = {"ok": False, "error_code": cfg_err or "config_invalid_schema"}
 
         # 5. Check SQLite (vectors.db + ingested_mail_dedupe)
         try:
@@ -3205,12 +3078,13 @@ def cmd_self_test(args, config):
             }
 
         # 6. Check config
-        results["config"] = {
-            "ok": True,
-            "domains": len(config["email_sources"]["domains"]),
-            "priority_senders": len(config["email_sources"]["priority_senders"]),
-            "sections": len(config.get("sections", []))
-        }
+        if eff_config is not None:
+            results["config"] = {
+                "ok": True,
+                "domains": len(eff_config["email_sources"]["domains"]),
+                "priority_senders": len(eff_config["email_sources"]["priority_senders"]),
+                "sections": len(eff_config.get("sections", []))
+            }
 
     all_ok = bool(results) and all(v.get("ok", False) for v in results.values())
     payload = {"ok": all_ok, "backend": backend, "checks": results}
@@ -3301,6 +3175,14 @@ def main():
     p_st = sub.add_parser("self-test", help="Verify connectivity")
     p_st.add_argument("--mail-proxy-stdin", action="store_true", help="Read Feishu UDS proxy descriptor JSON from stdin")
 
+    # purge-account (admin-initiated; read-only preview by default, --apply executes deletion)
+    p_purge = sub.add_parser(
+        "purge-account",
+        help="Admin-initiated preview (default) or --apply deletion of research-library mail from one Feishu account",
+    )
+    p_purge.add_argument("--account", required=True, help="Feishu provider_account_id to preview/purge")
+    p_purge.add_argument("--apply", action="store_true", help="Execute deletion (default is read-only preview)")
+
     args = parser.parse_args()
     JSON_MODE = args.json
     VERBOSE = args.verbose
@@ -3308,6 +3190,13 @@ def main():
     if not args.command:
         parser.print_help()
         sys.exit(0)
+
+    if args.command == "self-test":
+        cmd_self_test(args, None)
+        return
+    if args.command == "purge-account":
+        cmd_purge_account(args)
+        return
 
     config = load_config()
 
@@ -3325,8 +3214,6 @@ def main():
         cmd_backfill(args, config)
     elif args.command == "add-note":
         cmd_add_note(args, config)
-    elif args.command == "self-test":
-        cmd_self_test(args, config)
     else:
         parser.print_help()
 

@@ -4072,14 +4072,16 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
             wrapper_lines.extend(
                 [
                     "_orig_replace = os.replace",
+                    f"_target_replace_dst = {argv[3]!r}",
                     f"_limit = {int(crash_after_nth_replace)}",
                     "_count = 0",
                     "def _faulty_replace(src, dst):",
                     "    global _count",
                     "    _orig_replace(src, dst)",
-                    "    _count += 1",
-                    "    if _count == _limit:",
-                    "        os._exit(99)",
+                    "    if dst == _target_replace_dst:",
+                    "        _count += 1",
+                    "        if _count == _limit:",
+                    "            os._exit(99)",
                     "os.replace = _faulty_replace",
                 ]
             )
@@ -4758,6 +4760,236 @@ async def test_s2_r4_item2_delayed_old_publish_and_remove_commands_cannot_overwr
         assert "DIGEST_STALE_VERSION" in (out_v5 + err_v5).decode("utf-8", errors="replace")
         assert not (ws_root / rel_path).exists()
         assert list((ws_root / "conversations").iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_s2_r5_item3c_sandbox_intent_fence_survives_crash_after_file_mutation_before_ver_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S2 R5 Item 3c: When a newer sandbox publish or remove mutates the formal file
+    (``os.replace`` / ``os.unlink``) and is killed BEFORE ``ver.json`` is written, the
+    persisted ``intent.json`` written under the same flock BEFORE file mutation MUST block
+    any late older sandbox command (exit 42 / ``DIGEST_STALE_VERSION``) from overwriting the
+    new file or resurrecting the deleted file.
+    """
+    import hashlib
+    import json
+    import os
+    import shlex
+    import sys
+    import tempfile
+
+    from src.dalton.conversations import render as render_mod
+
+    ws_root = tmp_path / "ws_intent_crash"
+    ws_root.mkdir(parents=True)
+    stage_root = tmp_path / "backend_stage_intent_crash"
+    stage_root.mkdir(parents=True)
+    monkeypatch.setattr(render_mod, "_DIGEST_STAGE_ROOT", str(stage_root))
+
+    def _norm(rel: str) -> str:
+        return rel if rel.startswith("/") else str(ws_root / rel)
+
+    async def _run_real(cmd: str) -> SimpleNamespace:
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=str(ws_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        return SimpleNamespace(
+            exit_code=int(proc.returncode or 0),
+            output=(out_b + err_b).decode("utf-8", errors="replace"),
+        )
+
+    captured_cmds: list[str] = []
+
+    async def _capture_and_timeout(cmd: str) -> SimpleNamespace:
+        captured_cmds.append(cmd)
+        return SimpleNamespace(exit_code=-1, output="timeout")
+
+    async def _crash_right_after_target_replace(cmd: str) -> SimpleNamespace:
+        argv = shlex.split(cmd)
+        target_arg = argv[3]
+        wrapper = (
+            "import os\n"
+            "_orig_replace = os.replace\n"
+            f"_watch_dst = {target_arg!r}\n"
+            "def _faulty_replace(src, dst):\n"
+            "    _orig_replace(src, dst)\n"
+            "    if dst == _watch_dst:\n"
+            "        os._exit(99)\n"
+            "os.replace = _faulty_replace\n"
+            + argv[2]
+        )
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            wrapper,
+            *argv[3:],
+            cwd=str(ws_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        return SimpleNamespace(
+            exit_code=int(proc.returncode or 0),
+            output=(out_b + err_b).decode("utf-8", errors="replace"),
+        )
+
+    async def _crash_right_after_target_unlink(cmd: str) -> SimpleNamespace:
+        argv = shlex.split(cmd)
+        target_arg = argv[3]
+        wrapper = (
+            "import os\n"
+            "_orig_unlink = os.unlink\n"
+            f"_watch_target = {target_arg!r}\n"
+            "def _faulty_unlink(p):\n"
+            "    _orig_unlink(p)\n"
+            "    if p == _watch_target:\n"
+            "        os._exit(99)\n"
+            "os.unlink = _faulty_unlink\n"
+            + argv[2]
+        )
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            wrapper,
+            *argv[3:],
+            cwd=str(ws_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        return SimpleNamespace(
+            exit_code=int(proc.returncode or 0),
+            output=(out_b + err_b).decode("utf-8", errors="replace"),
+        )
+
+    def _make_guard(ver: int, gen: int) -> Any:
+        guard = create_autospec(purge_mod._DigestWriteGuard, instance=True)
+        guard.expected_version = ver
+        guard.writer_gen = gen
+        guard.verify_before_file_write.return_value = None
+
+        @asynccontextmanager
+        async def _tx(*, date_et: str = "") -> Any:
+            yield object()
+
+        guard.atomic_db_index_tx.side_effect = _tx
+        return guard
+
+    def _make_be(fn: Any = None) -> Any:
+        be = create_autospec(SandboxBackend, instance=True)
+        be.normalize_path.side_effect = _norm
+        be.aexecute.side_effect = fn or _run_real
+        return be
+
+    rel_path = "conversations/2026-11-28.md"
+    target_abs = _norm(rel_path)
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    fence_key = hashlib.sha256(os.path.abspath(target_abs).encode("utf-8")).hexdigest()[:24]
+    fence_dir = Path(tempfile.gettempdir()) / f".dalton-digest-fence-{uid}" / fence_key
+
+    upsert_spy = create_autospec(render_mod.bulk_upsert_files, return_value=None)
+    del_spy = create_autospec(render_mod.delete_file_rows, return_value=None)
+
+    with (
+        patch.object(render_mod, "bulk_upsert_files", upsert_spy),
+        patch.object(render_mod, "delete_file_rows", del_spy),
+    ):
+        # 1. Baseline v1 completes so ver.json holds (1, 1)
+        await render_mod.write_conversation_file_to_backend(
+            "ws-intent",
+            rel_path,
+            "V1_BASELINE",
+            backend=_make_be(),
+            write_guard=_make_guard(1, 1),
+            date_et="2026-11-28",
+        )
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "V1_BASELINE"
+
+        # 2. Capture a stalled v1 publish command (1, 1) and a stalled v1 remove command (1, 1)
+        with pytest.raises(RuntimeError, match="exit_code=-1"):
+            await render_mod.write_conversation_file_to_backend(
+                "ws-intent",
+                rel_path,
+                "STALE_V1_OVERWRITE",
+                backend=_make_be(_capture_and_timeout),
+                write_guard=_make_guard(1, 1),
+                date_et="2026-11-28",
+            )
+        stale_v1_publish_cmd = captured_cmds.pop()
+
+        with pytest.raises(RuntimeError, match="exit_code=-1"):
+            await render_mod.remove_conversation_file_from_backend(
+                "ws-intent",
+                rel_path,
+                backend=_make_be(_capture_and_timeout),
+                write_guard=_make_guard(1, 1),
+                date_et="2026-11-28",
+            )
+        stale_v1_remove_cmd = captured_cmds.pop()
+
+        # 3. Gen 2 publish mutates formal target to V2_NEW_BODY and crashes BEFORE ver.json updates!
+        with pytest.raises(RuntimeError, match="exit_code=99"):
+            await render_mod.write_conversation_file_to_backend(
+                "ws-intent",
+                rel_path,
+                "V2_NEW_BODY",
+                backend=_make_be(_crash_right_after_target_replace),
+                write_guard=_make_guard(2, 2),
+                date_et="2026-11-28",
+            )
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "V2_NEW_BODY"
+        # ver.json is STILL at (1, 1), while intent.json persisted (2, 2, 'publish')!
+        assert json.loads((fence_dir / "ver.json").read_text(encoding="utf-8"))["ver"] == 1
+        intent_doc = json.loads((fence_dir / "intent.json").read_text(encoding="utf-8"))
+        assert intent_doc["ver"] == 2 and intent_doc["gen"] == 2 and intent_doc["op"] == "publish"
+
+        # 4. Late stalled v1 publish AND v1 remove arrive BEFORE any v2 retry -> BOTH must exit 42!
+        res_pub = await _run_real(stale_v1_publish_cmd)
+        assert res_pub.exit_code == render_mod._SANDBOX_FENCE_EXIT_STALE
+        assert "DIGEST_STALE_VERSION" in res_pub.output
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "V2_NEW_BODY"
+
+        res_rem = await _run_real(stale_v1_remove_cmd)
+        assert res_rem.exit_code == render_mod._SANDBOX_FENCE_EXIT_STALE
+        assert "DIGEST_STALE_VERSION" in res_rem.output
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "V2_NEW_BODY"
+
+        # 5. Capture stalled v2 publish, then Gen 3 remove unlinks target and crashes BEFORE ver.json updates!
+        with pytest.raises(RuntimeError, match="exit_code=-1"):
+            await render_mod.write_conversation_file_to_backend(
+                "ws-intent",
+                rel_path,
+                "STALE_V2_RESURRECT",
+                backend=_make_be(_capture_and_timeout),
+                write_guard=_make_guard(2, 2),
+                date_et="2026-11-28",
+            )
+        stale_v2_publish_cmd = captured_cmds.pop()
+
+        with pytest.raises(RuntimeError, match="exit_code=99"):
+            await render_mod.remove_conversation_file_from_backend(
+                "ws-intent",
+                rel_path,
+                backend=_make_be(_crash_right_after_target_unlink),
+                write_guard=_make_guard(3, 3),
+                date_et="2026-11-28",
+            )
+        assert not (ws_root / rel_path).exists()
+        assert json.loads((fence_dir / "ver.json").read_text(encoding="utf-8"))["ver"] == 1
+        intent_rem = json.loads((fence_dir / "intent.json").read_text(encoding="utf-8"))
+        assert intent_rem["ver"] == 3 and intent_rem["gen"] == 3 and intent_rem["op"] == "remove"
+
+        # 6. Late stalled v2 publish arrives BEFORE v3 retry -> MUST exit 42 and NOT resurrect target!
+        res_resurrect = await _run_real(stale_v2_publish_cmd)
+        assert res_resurrect.exit_code == render_mod._SANDBOX_FENCE_EXIT_STALE
+        assert "DIGEST_STALE_VERSION" in res_resurrect.output
+        assert not (ws_root / rel_path).exists()
 
 
 @pytest.mark.asyncio

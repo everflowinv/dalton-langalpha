@@ -23,7 +23,6 @@ from src.dalton.database.market_digest import authorize_market_digest_execution
 from src.dalton.integrations.market_digest_mail import (
     MailExchangeError,
     build_market_digest_mail_bundle,
-    verify_execution_bound_epoch_if_applicable,
 )
 from src.dalton.settings import (
     get_dalton_bridge_admin_token,
@@ -195,8 +194,8 @@ def create_market_digest_tools() -> list[BaseTool]:
             except asyncio.CancelledError:
                 raise
             except MailExchangeError as exc:
-                logger.warning(
-                    "market_digest_inputs mail_bundle refused: code=%s",
+                logger.error(
+                    "ALARM: market_digest_inputs mail_bundle refused: code=%s",
                     exc.code,
                 )
                 return _refuse(exc.code, exc.message)
@@ -211,28 +210,6 @@ def create_market_digest_tools() -> list[BaseTool]:
                 )
         else:
             mail_bundle = None
-            try:
-                await verify_execution_bound_epoch_if_applicable(
-                    execution_id=execution_id,
-                    user_id=identity["user_id"],
-                )
-            except asyncio.CancelledError:
-                raise
-            except MailExchangeError as exc:
-                logger.warning(
-                    "market_digest_inputs read epoch check refused: code=%s",
-                    exc.code,
-                )
-                return _refuse(exc.code, exc.message)
-            except Exception as exc:
-                logger.warning(
-                    "market_digest_inputs read epoch check failed: %s",
-                    type(exc).__name__,
-                )
-                return _refuse(
-                    "read_unavailable",
-                    "The prepared batch could not be verified.",
-                )
         try:
             if parsed["action"] == "prepare":
                 status, payload = await _post_market_digest_prepare(
@@ -251,53 +228,9 @@ def create_market_digest_tools() -> list[BaseTool]:
             )
             return _refuse("host_unavailable", "The prepared batch could not be read.")
         if parsed["action"] == "prepare":
-            try:
-                await verify_execution_bound_epoch_if_applicable(
-                    execution_id=execution_id,
-                    user_id=identity["user_id"],
-                )
-            except asyncio.CancelledError:
-                raise
-            except MailExchangeError as exc:
-                logger.warning(
-                    "market_digest_inputs finish epoch check refused: code=%s",
-                    exc.code,
-                )
-                return _refuse(exc.code, exc.message)
-            except Exception as exc:
-                logger.warning(
-                    "market_digest_inputs finish epoch check failed: %s",
-                    type(exc).__name__,
-                )
-                return _refuse(
-                    "read_unavailable",
-                    "The prepared batch could not be verified.",
-                )
             return _finish_prepare(status, payload, parsed, execution_id)
         if status != 200 or not isinstance(payload, Mapping) or payload.get("ok") is not True:
             return _host_failure(payload, status)
-        try:
-            await verify_execution_bound_epoch_if_applicable(
-                execution_id=execution_id,
-                user_id=identity["user_id"],
-            )
-        except asyncio.CancelledError:
-            raise
-        except MailExchangeError as exc:
-            logger.warning(
-                "market_digest_inputs post-read epoch check refused: code=%s",
-                exc.code,
-            )
-            return _refuse(exc.code, exc.message)
-        except Exception as exc:
-            logger.warning(
-                "market_digest_inputs post-read epoch check failed: %s",
-                type(exc).__name__,
-            )
-            return _refuse(
-                "read_unavailable",
-                "The prepared batch could not be verified.",
-            )
         accepted = _accept_page(payload, parsed)
         if accepted is None:
             return _refuse(

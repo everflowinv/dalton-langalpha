@@ -23652,14 +23652,12 @@ class ResearchDataBridge:
             return status, payload
         page_body = body
         expected_hash: str | None = None
-        bound_execution_id: str | None = None
         if "automation_execution_id" in body:
             bound, rejection = _bound_read_target(body)
             if rejection is not None:
                 _log_market_digest_read(rejection[0], rejection[1])
                 return rejection
             assert bound is not None
-            bound_execution_id = bound["execution_id"]
             try:
                 binding = await asyncio.to_thread(
                     _load_market_digest_binding,
@@ -23681,7 +23679,6 @@ class ResearchDataBridge:
                 _log_market_digest_read(rejection[0], rejection[1])
                 return rejection
             assert page_body is not None
-        exec_tok = _MARKET_DIGEST_READ_EXEC_ID.set(bound_execution_id)
         try:
             result = await asyncio.to_thread(
                 _read_market_digest_page,
@@ -23698,8 +23695,6 @@ class ResearchDataBridge:
             )
             _log_market_digest_read(status, payload)
             return status, payload
-        finally:
-            _MARKET_DIGEST_READ_EXEC_ID.reset(exec_tok)
         status, payload = _market_digest_read_response(result)
         if expected_hash is not None and payload.get("ok") is True:
             if _page_input_hash(payload) != expected_hash:
@@ -23710,114 +23705,6 @@ class ResearchDataBridge:
                 )
         _log_market_digest_read(status, payload)
         return status, payload
-
-    async def handle_market_digest_purge_personal_mail(
-        self,
-        body: dict[str, Any],
-    ) -> tuple[int, dict[str, Any]]:
-        """Handle `POST /internal/market-digest/purge-personal-mail`.
-
-        Deletes all personal Feishu mail snapshots, per-message staged payloads,
-        stage artifacts, image queue items, and ledger rows for ``provider_account_id``
-        upon disconnect or account switch. On any deletion failure, logs an ALARM,
-        leaves the durable tombstone in ``failed`` state so future reads continue
-        rejecting, and returns HTTP 500.
-        """
-        if not isinstance(body, dict):
-            return 400, {"ok": False, "code": "invalid_request", "error": "Request body must be a JSON object."}
-        acct = str(body.get("provider_account_id") or "").strip()
-        if not acct:
-            return 400, {"ok": False, "code": "invalid_request", "error": "provider_account_id is required."}
-        raw_epoch = body.get("auth_epoch_upto")
-        epoch_upto: int | None = None
-        if raw_epoch is not None:
-            if isinstance(raw_epoch, bool) or not isinstance(raw_epoch, int) or raw_epoch < 0:
-                return 400, {"ok": False, "code": "invalid_request", "error": "auth_epoch_upto must be a nonnegative int."}
-            epoch_upto = int(raw_epoch)
-
-        def _run_purge() -> dict[str, Any]:
-            all_errors: list[str] = []
-            state_res: dict[str, Any] | None = None
-            data_res: dict[str, Any] | None = None
-
-            state_root = getattr(self.cfg, "market_digest_state_root", None)
-            if state_root is not None:
-                try:
-                    from scripts.dalton.market_digest_inputs import (
-                        purge_personal_feishu_mail_state_root,
-                    )
-                except ImportError:
-                    from market_digest_inputs import purge_personal_feishu_mail_state_root
-                state_res = purge_personal_feishu_mail_state_root(
-                    Path(state_root),
-                    provider_account_id=acct,
-                    auth_epoch_upto=epoch_upto,
-                )
-                if not state_res.get("ok"):
-                    all_errors.extend(state_res.get("errors") or ["state_root_purge_failed"])
-
-            data_root = (
-                getattr(self.cfg, "market_digest_data_root", None)
-                or getattr(self.cfg, "data_tasks_data_root", None)
-                or getattr(self.cfg, "research_home", None)
-            )
-            digest_out = getattr(self.cfg, "market_digest_output_dir", None)
-            if data_root is not None or digest_out is not None:
-                eff_data_root = (
-                    Path(data_root)
-                    if data_root is not None
-                    else Path(digest_out).resolve().parents[2]
-                )
-                runtime_scripts = str(
-                    (Path(__file__).resolve().parents[2] / "scripts" / "dalton" / "research_runtime" / "scripts").resolve()
-                )
-                if runtime_scripts not in sys.path:
-                    sys.path.insert(0, runtime_scripts)
-                import feishu_mail_ingest as _fmi
-
-                data_res = _fmi.purge_personal_feishu_mail_data_root(
-                    eff_data_root,
-                    provider_account_id=acct,
-                    auth_epoch_upto=epoch_upto,
-                    digest_output_dir=Path(digest_out) if digest_out is not None else None,
-                )
-                if not data_res.get("ok"):
-                    all_errors.extend(data_res.get("errors") or ["data_root_purge_failed"])
-
-            return {
-                "ok": not all_errors,
-                "provider_account_id": acct,
-                "state_root": state_res,
-                "data_root": data_res,
-                "errors": all_errors,
-            }
-
-        try:
-            res = await asyncio.to_thread(_run_purge)
-        except Exception as exc:  # noqa: BLE001
-            logger.error(
-                "ALARM: Unexpected failure purging personal Feishu mail for account=%s: %s",
-                acct,
-                type(exc).__name__,
-            )
-            return 500, {
-                "ok": False,
-                "code": "personal_mail_purge_failed",
-                "error": f"Personal mail purge failed ({type(exc).__name__}).",
-            }
-        if not res.get("ok"):
-            logger.error(
-                "ALARM: Personal Feishu mail purge incomplete for account=%s (errors=%s)",
-                acct,
-                res.get("errors"),
-            )
-            return 500, {
-                "ok": False,
-                "code": "personal_mail_purge_failed",
-                "error": "One or more personal Feishu mail artifacts could not be deleted.",
-                **res,
-            }
-        return 200, res
 
     async def handle_market_digest_output(
         self,
@@ -28594,7 +28481,6 @@ _PREPARE_PUBLIC_KEYS = (
     "hashes",
     "batch_id",
     "automation_execution_id",
-    "mail_epoch_binding",
 )
 _MARKET_DIGEST_DOCUMENT_KEYS = (
     "text",
@@ -28638,11 +28524,7 @@ def _market_digest_http_status(result: Mapping[str, Any]) -> int:
     if result.get("ok") is True:
         return 200
     code = result.get("code")
-    if code in {
-        "integration_epoch_revoked",
-        "personal_mail_requires_same_execution",
-        "personal_mail_purged",
-    }:
+    if code == "integration_epoch_revoked":
         return 403
     if code in _MARKET_DIGEST_BAD_REQUEST:
         return 400
@@ -28818,31 +28700,15 @@ def _load_market_digest_binding(state_root: Path, execution_id: str) -> dict[str
     return get_execution_binding(state_root, execution_id)
 
 
-_MARKET_DIGEST_READ_EXEC_ID: ContextVar[str | None] = ContextVar(
-    "_MARKET_DIGEST_READ_EXEC_ID", default=None
-)
-
-
 def _read_market_digest_page(
     state_root: Path,
     body: Mapping[str, Any],
-    *,
-    automation_execution_id: str | None = None,
 ) -> dict[str, Any]:
     try:
         from scripts.dalton import market_digest_access as helper
     except ImportError:
         import market_digest_access as helper
-    eff_exec = (
-        automation_execution_id
-        if automation_execution_id is not None
-        else _MARKET_DIGEST_READ_EXEC_ID.get()
-    )
-    return helper.read_market_digest_page(
-        state_root,
-        body,
-        automation_execution_id=eff_exec,
-    )
+    return helper.read_market_digest_page(state_root, body)
 
 
 def _bound_read_target(
@@ -30217,37 +30083,6 @@ async def _handle_client(
                 405: "Method Not Allowed",
                 409: "Conflict",
                 503: "Service Unavailable",
-            }.get(code, "Bad Gateway")
-            await _send_http(writer, code, status_label, payload)
-            return
-
-        # POST /internal/market-digest/purge-personal-mail. Admin token only; called
-        # by backend disconnect/account-switch purge for Feishu personal mail.
-        if path == "/internal/market-digest/purge-personal-mail":
-            if method != "POST":
-                await _send_http(
-                    writer,
-                    405,
-                    "Method Not Allowed",
-                    {"ok": False, "error": "Method Not Allowed"},
-                )
-                return
-            try:
-                purge_body = json.loads(body_bytes.decode("utf-8"))
-                if not isinstance(purge_body, dict):
-                    raise ValueError("Expected JSON object")
-            except Exception:
-                await _send_http(
-                    writer, 400, "Bad Request", {"ok": False, "error": "Parse error"}
-                )
-                return
-            code, payload = await bridge.handle_market_digest_purge_personal_mail(purge_body)
-            status_label = {
-                200: "OK",
-                400: "Bad Request",
-                403: "Forbidden",
-                405: "Method Not Allowed",
-                500: "Internal Server Error",
             }.get(code, "Bad Gateway")
             await _send_http(writer, code, status_label, payload)
             return

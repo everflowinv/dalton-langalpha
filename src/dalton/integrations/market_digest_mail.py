@@ -19,11 +19,7 @@ import time
 from typing import Any
 
 from src.dalton.database import user_integrations as integrations_db
-from src.dalton.database.market_digest import (
-    authorize_market_digest_execution,
-    bind_market_digest_execution_epoch,
-    get_market_digest_execution_epoch_binding,
-)
+from src.dalton.database.market_digest import authorize_market_digest_execution
 from src.dalton.database.user_integrations import IntegrationStatus
 from src.dalton.integrations.constants import FEISHU_MAIL_READONLY_SCOPES
 from src.dalton.integrations.feishu_mail import (
@@ -121,15 +117,6 @@ class MailExchangeError(RuntimeError):
         self.code = code
         self.message = message
         self.status_code = int(status_code)
-
-
-def _binding_uses_user_mailbox(binding: Mapping[str, Any]) -> bool:
-    mode = str(binding.get("mode") or "").strip()
-    try:
-        epoch = int(binding.get("bound_auth_epoch") or 0)
-    except (TypeError, ValueError):
-        epoch = 0
-    return mode in ("dual_feishu", "user_only") or epoch > 0
 
 
 def _derive_hkdf_sha256_subkey(secret: str, *, info: bytes = _HKDF_INFO, length: int = 32) -> bytes:
@@ -320,6 +307,11 @@ async def verify_bound_feishu_mail_epoch(
     if await integrations_db.is_integration_epoch_revoked(
         user_id, "feishu", "mail", int(bound_auth_epoch)
     ):
+        logger.error(
+            "ALARM: Feishu mail fetch stopped because authorization epoch was revoked (user_id=%s, epoch=%s)",
+            user_id,
+            bound_auth_epoch,
+        )
         raise MailExchangeError(
             "integration_epoch_revoked",
             "Feishu mail authorization epoch has been revoked.",
@@ -334,70 +326,17 @@ async def verify_bound_feishu_mail_epoch(
         or row.provider_account_id != bound_provider_account_id
         or int(row.auth_epoch) != int(bound_auth_epoch)
     ):
+        logger.error(
+            "ALARM: Feishu mail fetch stopped because authorization is disconnected, invalid, or switched (user_id=%s, expected_epoch=%s)",
+            user_id,
+            bound_auth_epoch,
+        )
         raise MailExchangeError(
             "integration_epoch_revoked",
             "Feishu mail connection is disconnected or rotated to a new auth epoch.",
             status_code=403,
         )
     return row
-
-
-async def verify_execution_bound_epoch_if_applicable(
-    *,
-    execution_id: str,
-    user_id: str,
-) -> None:
-    """Re-verify the persisted original account & auth epoch on prepare finish, retry & read (§4.1(2) item 5).
-
-    Reads the durable binding from ``dalton_market_digest_epoch_bindings`` (never worker memory)
-    and enforces live revocation for this execution whenever a user mailbox is involved.
-    Personal mail artifacts are never reused across executions, so no cross-execution snapshot
-    binding matching is performed here.
-    """
-    persisted = await get_market_digest_execution_epoch_binding(execution_id)
-    backend = get_dalton_mail_ingest_backend()
-    spec = MAIL_INGEST_BACKEND_SPECS.get(backend)
-
-    if persisted is None:
-        if spec is not None and spec.uses_user_mailbox:
-            raise MailExchangeError(
-                "integration_epoch_revoked",
-                "Missing persistent Feishu mail epoch binding for this execution.",
-                status_code=403,
-            )
-        return
-
-    bound_uid = str(persisted.get("user_id") or "").strip().lower()
-    if bound_uid != user_id.strip().lower():
-        raise MailExchangeError(
-            "integration_epoch_revoked",
-            "Execution user does not match persisted Feishu mail owner binding.",
-            status_code=403,
-        )
-
-    if _binding_uses_user_mailbox(persisted):
-        bound_acct = str(persisted.get("bound_provider_account_id") or "").strip()
-        try:
-            bound_epoch = int(persisted.get("bound_auth_epoch") or 0)
-        except (TypeError, ValueError):
-            bound_epoch = 0
-        if not bound_acct or bound_epoch <= 0:
-            raise MailExchangeError(
-                "integration_epoch_revoked",
-                "Persisted Feishu mail epoch binding is incomplete.",
-                status_code=403,
-            )
-        await verify_bound_feishu_mail_epoch(
-            user_id=user_id,
-            bound_provider_account_id=bound_acct,
-            bound_auth_epoch=bound_epoch,
-        )
-    elif spec is not None and spec.uses_user_mailbox:
-        raise MailExchangeError(
-            "integration_epoch_revoked",
-            "Persisted execution binding does not authorize user-mailbox access.",
-            status_code=403,
-        )
 
 
 async def build_market_digest_mail_bundle(
@@ -443,6 +382,11 @@ async def build_market_digest_mail_bundle(
                 feishu_client=feishu_oauth_client,
             )
         except PersonalIntegrationError as exc:
+            logger.error(
+                "ALARM: Market-digest Feishu personal mail authorization unavailable (user_id=%s, code=%s)",
+                user_id,
+                exc.code or "feishu_mail_auth_unavailable",
+            )
             raise MailExchangeError(
                 exc.code or "feishu_mail_auth_unavailable",
                 "Feishu personal mail authorization is not ready.",
@@ -451,6 +395,11 @@ async def build_market_digest_mail_bundle(
         if await integrations_db.is_integration_epoch_revoked(
             user_id, "feishu", "mail", int(fresh.auth_epoch)
         ):
+            logger.error(
+                "ALARM: Market-digest Feishu personal mail epoch revoked before fetch (user_id=%s, epoch=%s)",
+                user_id,
+                fresh.auth_epoch,
+            )
             raise MailExchangeError(
                 "integration_epoch_revoked",
                 "Feishu personal mail epoch is revoked.",
@@ -484,51 +433,7 @@ async def build_market_digest_mail_bundle(
             "mailbox_id": mailbox_id,
         }
 
-    # Immutably bind this execution's original account & auth epoch in DB.
-    # Retrying `prepare` MUST NEVER overwrite an existing binding; if the original
-    # binding differs from the current account/epoch or has been revoked, refuse.
     execution_id = str(identity["automation_execution_id"])
-    persisted = await bind_market_digest_execution_epoch(
-        execution_id=execution_id,
-        user_id=user_id,
-        ingest_backend=spec.ingest_backend,
-        mode=spec.mode,
-        run_mode=spec.run_mode,
-        bound_provider_account_id=bound_provider_account_id,
-        bound_auth_epoch=bound_auth_epoch,
-    )
-    persisted_uid = str(persisted.get("user_id") or "").strip().lower()
-    if persisted_uid != user_id.lower():
-        raise MailExchangeError(
-            "integration_epoch_revoked",
-            "Existing execution binding belongs to a different owner.",
-            status_code=403,
-        )
-    if _binding_uses_user_mailbox(persisted):
-        orig_acct = str(persisted.get("bound_provider_account_id") or "").strip()
-        orig_epoch = int(persisted.get("bound_auth_epoch") or 0)
-        if (
-            not spec.uses_user_mailbox
-            or orig_acct != bound_provider_account_id
-            or orig_epoch != bound_auth_epoch
-        ):
-            raise MailExchangeError(
-                "integration_epoch_revoked",
-                "Feishu mail account or auth epoch changed since this execution was first bound.",
-                status_code=403,
-            )
-        await verify_bound_feishu_mail_epoch(
-            user_id=user_id,
-            bound_provider_account_id=orig_acct,
-            bound_auth_epoch=orig_epoch,
-        )
-    elif spec.uses_user_mailbox:
-        raise MailExchangeError(
-            "integration_epoch_revoked",
-            "Execution was originally bound without a personal Feishu mail epoch.",
-            status_code=403,
-        )
-
     ref_now = int(time.time() if now_ts is None else now_ts)
     handle_claims = {
         "mode": spec.mode,

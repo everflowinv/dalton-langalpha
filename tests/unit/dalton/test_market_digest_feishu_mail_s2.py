@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 import importlib.util
@@ -246,32 +247,6 @@ async def test_build_mail_bundle_all_seven_modes_and_prepare_body(
         ),
     }
 
-    bound_store: dict[str, dict[str, Any]] = {}
-
-    async def _fake_bind(
-        *,
-        execution_id: str,
-        user_id: str,
-        ingest_backend: str,
-        mode: str,
-        run_mode: str,
-        bound_provider_account_id: str,
-        bound_auth_epoch: int,
-        conn: Any = None,
-    ) -> dict[str, Any]:
-        _ = conn
-        if execution_id not in bound_store:
-            bound_store[execution_id] = {
-                "execution_id": execution_id,
-                "user_id": user_id,
-                "ingest_backend": ingest_backend,
-                "mode": mode,
-                "run_mode": run_mode,
-                "bound_provider_account_id": bound_provider_account_id,
-                "bound_auth_epoch": int(bound_auth_epoch),
-            }
-        return dict(bound_store[execution_id])
-
     with (
         patch.object(
             md_mail,
@@ -282,11 +257,6 @@ async def test_build_mail_bundle_all_seven_modes_and_prepare_body(
             integrations_db,
             "is_integration_epoch_revoked",
             create_autospec(integrations_db.is_integration_epoch_revoked, return_value=False),
-        ),
-        patch.object(
-            md_mail,
-            "bind_market_digest_execution_epoch",
-            create_autospec(md_mail.bind_market_digest_execution_epoch, side_effect=_fake_bind),
         ),
         patch.object(
             md_mail,
@@ -1573,6 +1543,25 @@ async def test_market_digest_tools_prepare_legacy_vs_v2_and_read_epoch_check(
                 "batch_id": "AM/2026-11-28",
                 "hashes": {"input_sha256": "a" * 64},
             }
+        if path == md_tools._READ_PATH:
+            return 200, {
+                "ok": True,
+                "usable": True,
+                "truncated": False,
+                "period": "AM",
+                "date": "2026-11-28",
+                "authoritative_date": "2026-11-28",
+                "batch_id": "AM/2026-11-28",
+                "preparation_status": "ready",
+                "degraded": False,
+                "content_sha256": "b" * 64,
+                "hashes": {"input_sha256": "a" * 64},
+                "offset": 0,
+                "max_chars": 16000,
+                "total_chars": 12,
+                "next_offset": None,
+                "text": "stored-batch",
+            }
         return 200, {"ok": True}
 
     tools = md_tools.create_market_digest_tools()
@@ -1592,11 +1581,6 @@ async def test_market_digest_tools_prepare_legacy_vs_v2_and_read_epoch_check(
             "_post_json",
             create_autospec(md_tools._post_json, side_effect=_fake_post_json),
         ),
-        patch.object(
-            md_mail,
-            "get_market_digest_execution_epoch_binding",
-            create_autospec(md_mail.get_market_digest_execution_epoch_binding, return_value=None),
-        ),
     ):
         # 1. Default legacy_gws sends exact 2-key body
         out_raw = await md_tool.ainvoke(
@@ -1607,22 +1591,31 @@ async def test_market_digest_tools_prepare_legacy_vs_v2_and_read_epoch_check(
         assert out["ok"] is True
         assert set(posted[-1][1]) == {"period", "automation_execution_id"}
 
-        # 2. If bound epoch is revoked before read, market_digest_inputs refuses with integration_epoch_revoked
+        # 2. Under Feishu backend, if live auth fails during prepare, tool refuses with error code
+        monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", "feishu_user_only")
         with patch.object(
             md_tools,
-            "verify_execution_bound_epoch_if_applicable",
+            "build_market_digest_mail_bundle",
             create_autospec(
-                md_tools.verify_execution_bound_epoch_if_applicable,
+                md_tools.build_market_digest_mail_bundle,
                 side_effect=md_mail.MailExchangeError("integration_epoch_revoked", "Revoked."),
             ),
         ):
-            read_raw = await md_tool.ainvoke(
-                {"period": "AM", "action": "read"},
+            prep_fail_raw = await md_tool.ainvoke(
+                {"period": "AM", "action": "prepare"},
                 config={"configurable": {}},
             )
-            read_out = json.loads(read_raw)
-            assert read_out["ok"] is False
-            assert read_out["code"] == "integration_epoch_revoked"
+            prep_fail_out = json.loads(prep_fail_raw)
+            assert prep_fail_out["ok"] is False
+            assert prep_fail_out["code"] == "integration_epoch_revoked"
+
+        # 3. Reading already-stored research batches succeeds normally without auth-epoch gating
+        read_raw = await md_tool.ainvoke(
+            {"period": "AM", "action": "read"},
+            config={"configurable": {}},
+        )
+        read_out = json.loads(read_raw)
+        assert read_out["ok"] is True
 
 
 
@@ -1769,47 +1762,21 @@ async def test_s2_r2_item2_calendar_lease_atomic_start_expires_at_and_bridge_dra
 
 
 @pytest.mark.asyncio
-async def test_s2_r2_item3_persistent_epoch_binding_across_workers_shadow_and_retry(
+async def test_s2_r2_item3_live_fetch_auth_validation_and_alarm_on_disconnect_or_switch(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Item 3: Original account & auth epoch persist in DB (not worker memory);
-    missing/mismatched binding refused in BOTH production & shadow modes; retry prepare never overwrites."""
+    """Item 3 (updated for 2026-11-28 decision):
+    Live fetching always uses the current valid authorization; mid-shift disconnect, revocation,
+    or account/epoch switch immediately stops the shift's token exchange and logs ALARM."""
+    import logging
+
     owner_id = str(uuid.uuid4())
     exec_id = str(uuid.uuid4())
     monkeypatch.setenv("DALTON_MARKET_DIGEST_OWNER_ID", owner_id)
     monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "adm-secret-item3")
     monkeypatch.setenv("DALTON_FEISHU_PUBLIC_MAILBOX_ID", "funda@everflowinv.com")
-
-    db_bindings: dict[str, dict[str, Any]] = {}
-
-    async def _db_bind(
-        *,
-        execution_id: str,
-        user_id: str,
-        ingest_backend: str,
-        mode: str,
-        run_mode: str,
-        bound_provider_account_id: str,
-        bound_auth_epoch: int,
-        conn: Any = None,
-    ) -> dict[str, Any]:
-        _ = conn
-        if execution_id not in db_bindings:
-            db_bindings[execution_id] = {
-                "execution_id": execution_id,
-                "user_id": user_id,
-                "ingest_backend": ingest_backend,
-                "mode": mode,
-                "run_mode": run_mode,
-                "bound_provider_account_id": bound_provider_account_id,
-                "bound_auth_epoch": int(bound_auth_epoch),
-            }
-        return dict(db_bindings[execution_id])
-
-    async def _db_get(execution_id: str, *, conn: Any = None) -> dict[str, Any] | None:
-        _ = conn
-        row = db_bindings.get(execution_id)
-        return dict(row) if row is not None else None
+    monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", "feishu_user_only")
 
     now = datetime.now(UTC)
     fresh_ep1 = FreshAccessToken(
@@ -1828,32 +1795,17 @@ async def test_s2_r2_item3_persistent_epoch_binding_across_workers_shadow_and_re
         provider="feishu",
         service="mail",
         oauth_client_id="cli_app",
-        provider_account_id="ou_acct_1",
+        provider_account_id="ou_acct_2",
         auth_epoch=2,
         token_generation=1,
         granted_scopes=" ".join(sorted(FEISHU_MAIL_READONLY_SCOPES)),
         expires_at=now + timedelta(seconds=3600),
     )
     conn_ep1 = _sample_feishu_conn_row(owner_id, account_id="ou_acct_1", auth_epoch=1)
-    conn_ep2 = _sample_feishu_conn_row(owner_id, account_id="ou_acct_1", auth_epoch=2)
-
+    conn_ep2 = _sample_feishu_conn_row(owner_id, account_id="ou_acct_2", auth_epoch=2)
     ident = _sample_owner_identity(owner_id, exec_id)
 
-    # 1. Shadow mode (`shadow_compare_user_only`): missing binding on read MUST refuse!
-    monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", "shadow_compare_user_only")
-    with patch.object(
-        md_mail,
-        "get_market_digest_execution_epoch_binding",
-        create_autospec(md_mail.get_market_digest_execution_epoch_binding, side_effect=_db_get),
-    ):
-        with pytest.raises(md_mail.MailExchangeError) as exc_missing:
-            await md_mail.verify_execution_bound_epoch_if_applicable(
-                execution_id=exec_id,
-                user_id=owner_id,
-            )
-    assert exc_missing.value.code == "integration_epoch_revoked"
-
-    # 2. First prepare in shadow_compare_user_only binds (ou_acct_1, epoch=1) durably.
+    # 1. Active shift starts with current valid auth (ou_acct_1, epoch 1)
     with (
         patch.object(
             md_mail,
@@ -1870,19 +1822,43 @@ async def test_s2_r2_item3_persistent_epoch_binding_across_workers_shadow_and_re
             "get_connection",
             create_autospec(integrations_db.get_connection, return_value=conn_ep1),
         ),
-        patch.object(
-            md_mail,
-            "bind_market_digest_execution_epoch",
-            create_autospec(md_mail.bind_market_digest_execution_epoch, side_effect=_db_bind),
-        ),
     ):
         b1 = await md_mail.build_market_digest_mail_bundle(identity=ident, period="AM")
     assert b1 is not None
-    assert db_bindings[exec_id]["bound_auth_epoch"] == 1
+    assert b1["user_mailbox"]["provider_account_id"] == "ou_acct_1"
+    assert b1["user_mailbox"]["auth_epoch"] == 1
+    handle_ep1 = b1["mail_exchange_handle"]
 
-    # 3. User disconnects & reconnects to auth_epoch=2:
-    #    - Retry prepare for SAME execution_id MUST fail and MUST NOT overwrite epoch=1!
-    #    - Read on another worker in shadow mode MUST also reject because original epoch=1 != 2!
+    # 2. Mid-shift account switch / disconnect: exchanging old handle MUST fail & emit ALARM
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        with (
+            patch.object(
+                md_mail,
+                "authorize_market_digest_execution",
+                create_autospec(md_mail.authorize_market_digest_execution, return_value={"ok": True}),
+            ),
+            patch.object(
+                integrations_db,
+                "is_integration_epoch_revoked",
+                create_autospec(integrations_db.is_integration_epoch_revoked, return_value=False),
+            ),
+            patch.object(
+                integrations_db,
+                "get_connection",
+                create_autospec(integrations_db.get_connection, return_value=conn_ep2),
+            ),
+        ):
+            with pytest.raises(md_mail.MailExchangeError) as exc_switch:
+                await md_mail.exchange_market_digest_mail_token(
+                    mail_exchange_handle=handle_ep1,
+                    check_only=True,
+                )
+    assert exc_switch.value.code == "integration_epoch_revoked"
+    assert any("ALARM:" in rec.message for rec in caplog.records)
+
+    # 3. Next shift can start cleanly using the newly active account/epoch (ou_acct_2, epoch 2)
+    ident_next = _sample_owner_identity(owner_id, str(uuid.uuid4()))
     with (
         patch.object(
             md_mail,
@@ -1899,28 +1875,11 @@ async def test_s2_r2_item3_persistent_epoch_binding_across_workers_shadow_and_re
             "get_connection",
             create_autospec(integrations_db.get_connection, return_value=conn_ep2),
         ),
-        patch.object(
-            md_mail,
-            "bind_market_digest_execution_epoch",
-            create_autospec(md_mail.bind_market_digest_execution_epoch, side_effect=_db_bind),
-        ),
-        patch.object(
-            md_mail,
-            "get_market_digest_execution_epoch_binding",
-            create_autospec(md_mail.get_market_digest_execution_epoch_binding, side_effect=_db_get),
-        ),
     ):
-        with pytest.raises(md_mail.MailExchangeError) as exc_retry:
-            await md_mail.build_market_digest_mail_bundle(identity=ident, period="AM")
-        assert exc_retry.value.code == "integration_epoch_revoked"
-        assert db_bindings[exec_id]["bound_auth_epoch"] == 1
-
-        with pytest.raises(md_mail.MailExchangeError) as exc_read:
-            await md_mail.verify_execution_bound_epoch_if_applicable(
-                execution_id=exec_id,
-                user_id=owner_id,
-            )
-        assert exc_read.value.code == "integration_epoch_revoked"
+        b2 = await md_mail.build_market_digest_mail_bundle(identity=ident_next, period="PM")
+    assert b2 is not None
+    assert b2["user_mailbox"]["provider_account_id"] == "ou_acct_2"
+    assert b2["user_mailbox"]["auth_epoch"] == 2
 
 
 def test_s2_r2_item4_staged_invisible_on_epoch_fail_and_parent_rejects_uncommitted_batch(
@@ -2027,18 +1986,12 @@ def test_s2_r2_item4_staged_invisible_on_epoch_fail_and_parent_rejects_uncommitt
         "started_hkt_date": "2026-11-28",
         "started_unix": 0.0,
         "may_cross_midnight": False,
-        "mail_epoch_binding": {
-            "mode": "user_only",
-            "run_mode": "production",
-            "ingest_backend": "feishu_user_only",
-            "bound_provider_account_id": "ou_1",
-            "bound_auth_epoch": 7,
-        },
+        "mail_production_source": "feishu_user_only",
     }
     doc, _raw, kind, err = mdi._select_digest(prepare_cfg, attempt, None)
     assert doc is None and kind == "error" and err == "uncommitted_mail_batch"
 
-    # Wrong epoch in mail_commit is also rejected
+    # Snapshot with missing batch_id in mail_commit is also rejected
     snap_path.write_text(
         json.dumps(
             {
@@ -2050,8 +2003,6 @@ def test_s2_r2_item4_staged_invisible_on_epoch_fail_and_parent_rejects_uncommitt
                 "mail_commit": {
                     "committed": True,
                     "ingest_backend": "feishu_user_only",
-                    "bound_provider_account_id": "ou_1",
-                    "bound_auth_epoch": 8,
                 },
             }
         ),
@@ -2073,8 +2024,6 @@ def test_s2_r2_item4_staged_invisible_on_epoch_fail_and_parent_rejects_uncommitt
                     "committed": True,
                     "batch_id": "batch-ok-r2-item4",
                     "ingest_backend": "feishu_user_only",
-                    "bound_provider_account_id": "ou_1",
-                    "bound_auth_epoch": 7,
                 },
             }
         ),
@@ -2668,16 +2617,16 @@ async def test_s2_r3_item2_calendar_lease_release_retry_non2xx_timeout_and_bridg
 
 
 @pytest.mark.asyncio
-async def test_s2_r3_item3_legacy_gws_fallback_refuses_feishu_personal_reuse_and_page_read(
+async def test_s2_r3_item3_legacy_gws_fallback_reuses_and_reads_stored_feishu_personal_research(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """S2 R3 Item 3: After a Feishu personal-mailbox batch finishes, disconnecting and falling back
-    to `legacy_gws` with a new execution_id MUST refuse:
-    1. Host `prepare_execution_inputs` reusing the Feishu personal-mailbox batch when `mail_bundle=None`;
-    2. Host `handle_market_digest_read` serving pages when execution binding does not match snapshot binding;
-    3. Backend `verify_execution_bound_epoch_if_applicable` even under `DALTON_MAIL_INGEST_BACKEND=legacy_gws`.
-    """
+    """S2 R3 Item 3 (updated for 2026-11-28 decision):
+    Sell-side research mail already stored from the owner's Feishu personal mailbox is company
+    research data, identical to Gmail: after disconnecting / falling back to `legacy_gws`,
+    1. Host `prepare_execution_inputs` reuses the completed same-shift batch cleanly;
+    2. Host `handle_market_digest_read` serves pages both by execution_id and by date/period."""
+    _ = monkeypatch
     mdi = _load_module("test_mdi_s2_r3_item3", SCRIPTS_DIR / "market_digest_inputs.py")
     bridge_mod = _load_module("test_bridge_s2_r3_item3", SCRIPTS_DIR / "researchdata_bridge.py")
 
@@ -2692,12 +2641,11 @@ async def test_s2_r3_item3_legacy_gws_fallback_refuses_feishu_personal_reuse_and
             {
                 "id": "feishu:user:u-1",
                 "from": "analyst@gs.com",
-                "subject": "Private Feishu Note",
-                "body": "Confidential research",
+                "subject": "Sell-Side Research Note",
+                "body": "Stored company research body",
                 "mailbox_key": "user",
                 "source_channel": "feishu_user",
-                "bound_provider_account_id": "ou_orig_acct",
-                "bound_auth_epoch": 5,
+                "source_account_id": "ou_orig_acct",
             }
         ],
         ensure_ascii=False,
@@ -2709,26 +2657,17 @@ async def test_s2_r3_item3_legacy_gws_fallback_refuses_feishu_personal_reuse_and
     emails_sha = mdi._sha256_bytes(emails_bytes)
     tmtb_sha = mdi._sha256_bytes(tmtb_bytes)
     input_sha = mdi._combined_hash([("emails", emails_bytes), ("tmtb", tmtb_bytes)])
-    feishu_binding = {
-        "mode": "dual_feishu",
-        "run_mode": "production",
-        "ingest_backend": "feishu_mail",
-        "bound_provider_account_id": "ou_orig_acct",
-        "bound_auth_epoch": 5,
-    }
     prep_id = uuid.uuid4().hex
-    orig_exec_id = str(uuid.uuid4())
     attempt_doc = {
         "schema": mdi.SCHEMA,
         "execution_id": prep_id,
-        "owner_automation_execution_id": orig_exec_id,
         "period": "AM",
         "started_hkt_date": "2026-11-28",
         "started_unix": 1732752000.0,
         "may_cross_midnight": False,
         "authoritative_date": "2026-11-28",
         "phase": "complete",
-        "mail_epoch_binding": feishu_binding,
+        "mail_production_source": "feishu_mail",
         "digest": {"claimed": True, "spawned": True, "still_running": False, "pid": None, "outcome": "emails_fetched"},
         "tmtb": {"claimed": True, "spawned": True, "still_running": False, "pid": None, "outcome": "ok"},
         "mail": {"emails_count": 1, "priority_senders": []},
@@ -2758,8 +2697,6 @@ async def test_s2_r3_item3_legacy_gws_fallback_refuses_feishu_personal_reuse_and
         json.dumps(attempt_doc), encoding="utf-8"
     )
 
-    # 1. Host prepare under legacy_gws (`mail_bundle=None`) with a NEW execution_id MUST skip reusing
-    #    the personal Feishu batch (records `skipped_prior_reason`) and start a fresh run instead!
     from datetime import timezone as _tz
 
     new_exec_id = str(uuid.uuid4())
@@ -2778,7 +2715,17 @@ async def test_s2_r3_item3_legacy_gws_fallback_refuses_feishu_personal_reuse_and
     now_hkt = datetime(2026, 11, 28, 9, 0, tzinfo=_tz(timedelta(hours=8)))
     invoked_argvs: list[list[str]] = []
 
-    def _stub_runner(argv: list[str], **_kw: Any) -> Any:
+    def _stub_runner(
+        argv: list[str],
+        *,
+        env: Mapping[str, str],
+        timeout_seconds: float,
+        stdout_limit_bytes: int,
+        stderr_limit_bytes: int,
+        on_spawn: Any = None,
+        input_bytes: bytes | None = None,
+    ) -> Any:
+        _ = (env, timeout_seconds, stdout_limit_bytes, stderr_limit_bytes, on_spawn, input_bytes)
         invoked_argvs.append(list(argv))
         return mdi.ChildResult(
             returncode=0,
@@ -2791,6 +2738,7 @@ async def test_s2_r3_item3_legacy_gws_fallback_refuses_feishu_personal_reuse_and
             still_running=False,
         )
 
+    # 1. Host prepare under legacy_gws (`mail_bundle=None`) with a new execution_id REUSES the stored batch!
     res = mdi.prepare_execution_inputs(
         cfg,
         "AM",
@@ -2799,40 +2747,12 @@ async def test_s2_r3_item3_legacy_gws_fallback_refuses_feishu_personal_reuse_and
         runner=_stub_runner,
         mail_bundle=None,
     )
-    assert res["reused"] is False
-    assert res["digest_invoked"] is True
-    assert res["skipped_prior_reason"] == "personal_mail_no_cross_execution_reuse"
-    assert res["execution_id"] != prep_id
+    assert res["reused"] is True
+    assert res["digest_invoked"] is False
+    assert res["execution_id"] == prep_id
+    assert invoked_argvs == []
 
-    # Restore original personal batch & attempt for read-path assertions
-    (state_root / "attempts" / "AM" / "2026-11-28.json").write_text(
-        json.dumps(attempt_doc), encoding="utf-8"
-    )
-    (batch_dir / "emails.json").write_bytes(emails_bytes)
-    (batch_dir / "tmtb.json").write_bytes(tmtb_bytes)
-
-    # 2. Host read: a different execution binding OR date-only read MUST refuse 403!
-    (state_root / "executions" / f"{new_exec_id}.json").write_text(
-        json.dumps(
-            {
-                "schema": mdi.SCHEMA,
-                "automation_execution_id": new_exec_id,
-                "period": "AM",
-                "prepared_execution_id": prep_id,
-                "started_hkt_date": "2026-11-28",
-                "authoritative_date": "2026-11-28",
-                "batch_id": "AM/2026-11-28",
-                "hashes": {
-                    "input_sha256": input_sha,
-                    "emails_sha256": emails_sha,
-                    "tmtb_sha256": tmtb_sha,
-                    "digest_source_sha256": None,
-                    "tmtb_source_sha256": None,
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
+    # 2. Host read by new execution_id AND by date-only (no execution_id) BOTH succeed!
     bridge = object.__new__(bridge_mod.ResearchDataBridge)
     bridge.cfg = SimpleNamespace(market_digest_state_root=state_root)
     read_status, read_payload = await bridge.handle_market_digest_read(
@@ -2844,12 +2764,9 @@ async def test_s2_r3_item3_legacy_gws_fallback_refuses_feishu_personal_reuse_and
             "max_chars": 4000,
         }
     )
-    assert read_status == 403
-    assert read_payload["ok"] is False
-    assert read_payload["code"] == "personal_mail_requires_same_execution"
-    assert "text" not in read_payload
+    assert read_status == 200 and read_payload["ok"] is True
+    assert "Stored company research body" in read_payload["text"]
 
-    # 3. Date-only read (no automation_execution_id) MUST ALSO refuse 403 for personal mail!
     date_status, date_payload = await bridge.handle_market_digest_read(
         {
             "period": "AM",
@@ -2858,23 +2775,19 @@ async def test_s2_r3_item3_legacy_gws_fallback_refuses_feishu_personal_reuse_and
             "max_chars": 4000,
         }
     )
-    assert date_status == 403
-    assert date_payload["ok"] is False
-    assert date_payload["code"] == "personal_mail_requires_same_execution"
-    assert "text" not in date_payload
+    assert date_status == 200 and date_payload["ok"] is True
+    assert "Stored company research body" in date_payload["text"]
 
 
-def test_s2_r3_item4_snapshot_merge_and_pending_replay_verify_original_account_and_epoch(
+def test_s2_r3_item4_snapshot_merge_requires_batch_commit_and_pending_replay_recovers_uniformly(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """S2 R3 Item 4:
-    1. Existing formal snapshot merge rejects prior snapshots whose persisted account/epoch is
-       missing or differs from the current execution (including `legacy_gws` fallback).
-    2. Pending `in_progress` replay in Step 0 rejects records from an older epoch (or missing binding),
-       deletes stale staged payloads/artifacts, marks them `epoch_mismatch_rejected`, and never
-       merges stale bodies into the new epoch's committed batch.
-    """
+    """S2 R3 Item 4 (updated for 2026-11-28 decision + R5 Item 3d):
+    1. `_load_committed_prior_snapshot` accepts committed Feishu batches (regardless of execution/epoch)
+       and pure Gmail snapshots, and rejects uncommitted Feishu JSON lacking an `email_batch_commits` row.
+    2. Step 0 pending `in_progress` replay resumes unfinished staged research mail uniformly across
+       executions without rejecting by prior execution/epoch."""
     monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
     monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
     if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
@@ -2891,121 +2804,132 @@ def test_s2_r3_item4_snapshot_merge_and_pending_replay_verify_original_account_a
     fmi = cli.feishu_ingest_helpers()
     import funda_ai
 
-    # Part A: Existing formal snapshot merge checks
-    old_epoch_snapshot = {
+    vec_conn = cli.init_db()
+    snap_path = cli.DIGEST_OUTPUT_DIR / "digest_2026-11-28_AM.json"
+
+    # Part A: `_load_committed_prior_snapshot`
+    # A1. Uncommitted Feishu snapshot (missing email_batch_commits row) -> rejected (returns empty)
+    uncommitted_snap = {
         "ok": True,
         "status": "emails_fetched",
         "date": "2026-11-28",
         "period": "AM",
+        "raw_chunks_indexed": 3,
         "emails": [
             {
-                "id": "feishu:user:old-1",
+                "id": "feishu:user:uncommitted-1",
                 "from": "analyst@gs.com",
-                "subject": "Old Epoch Secret",
-                "body": "STALE_EPOCH1_BODY",
+                "subject": "Uncommitted Note",
+                "body": "UNCOMMITTED_BODY",
                 "mailbox_key": "user",
                 "source_channel": "feishu_user",
-                "bound_provider_account_id": "ou_acct_1",
-                "bound_auth_epoch": 1,
             }
         ],
         "mail_commit": {
-            "committed": True,
             "ingest_backend": "feishu_mail",
-            "mode": "dual_feishu",
-            "run_mode": "production",
-            "bound_provider_account_id": "ou_acct_1",
-            "bound_auth_epoch": 1,
-            "batch_id": "2026-11-28_AM_old",
+            "batch_id": "batch_missing_in_db",
         },
     }
-    proxy_epoch2 = create_autospec(fmi.FeishuMailProxyClient, instance=True)
-    proxy_epoch2.execution_id = "exec-run-2"
-    proxy_epoch2.bound_provider_account_id = "ou_acct_1"
-    proxy_epoch2.bound_auth_epoch = 2
-    proxy_epoch2.ingest_backend = "feishu_mail"
-    proxy_epoch2.mode = "dual_feishu"
-    proxy_epoch2.run_mode = "production"
-    proxy_epoch2.check_epoch.return_value = None
+    snap_path.write_text(json.dumps(uncommitted_snap), encoding="utf-8")
+    p_emails, p_chunks, p_reason = cli._load_committed_prior_snapshot(snap_path, vec_conn)
+    assert p_emails == []
+    assert p_chunks == 0
+    assert p_reason == "uncommitted_mail_batch"
 
-    # Any other execution MUST skip merging prior personal Feishu snapshot!
-    kept_ep2, _c2, reasons_ep2 = cli._filter_prior_snapshot_for_merge(
-        old_epoch_snapshot, current_execution_id="exec-run-2", allow_personal=True
+    # A2. Once batch_id is committed in SQLite, personal Feishu + Gmail entries are BOTH merged!
+    fmi.record_batch_commit(
+        vec_conn,
+        batch_id="batch_committed_ok",
+        ingest_backend="feishu_mail",
+        bound_provider_account_id="ou_acct_1",
+        bound_auth_epoch=1,
+        date_str="2026-11-28",
+        period="AM",
+        commit=True,
     )
-    assert kept_ep2 == []
-    assert "personal_mail_no_cross_execution_reuse" in reasons_ep2
-
-    # Fallback to legacy_gws MUST also skip personal Feishu entries while keeping Gmail/public entries!
-    mixed_snapshot = {
-        **old_epoch_snapshot,
+    committed_snap = {
+        **uncommitted_snap,
         "emails": [
-            old_epoch_snapshot["emails"][0],
+            {
+                "id": "feishu:user:committed-1",
+                "from": "analyst@gs.com",
+                "subject": "Committed Personal Research",
+                "body": "COMMITTED_PERSONAL_BODY",
+                "mailbox_key": "user",
+                "source_channel": "feishu_user",
+                "source_account_id": "ou_acct_1",
+            },
             {"id": "gmail-1", "from": "analyst@gs.com", "subject": "Gmail Note", "body": "GMAIL_OK"},
         ],
+        "mail_commit": {"ingest_backend": "feishu_mail", "batch_id": "batch_committed_ok"},
     }
-    kept_gws, _cg, reasons_gws = cli._filter_prior_snapshot_for_merge(
-        mixed_snapshot, current_execution_id="exec-gws-3", allow_personal=False
-    )
-    assert [e["id"] for e in kept_gws] == ["gmail-1"]
-    assert "personal_mail_no_cross_execution_reuse" in reasons_gws
+    snap_path.write_text(json.dumps(committed_snap), encoding="utf-8")
+    p_emails2, p_chunks2, p_reason2 = cli._load_committed_prior_snapshot(snap_path, vec_conn)
+    assert [e["id"] for e in p_emails2] == ["feishu:user:committed-1", "gmail-1"]
+    assert p_chunks2 == 3
+    assert p_reason2 is None
 
-    # Part B: Pending `in_progress` replay under new execution rejects stale prior-execution staged message!
+    # Part B: Step 0 pending `in_progress` replay resumes prior staged research mail uniformly!
     ledger = fmi.FeishuLedger(fmi.prod_ledger_path(tmp_path))
     now_ms = int(datetime(2026, 11, 28, 10, 0, tzinfo=UTC).timestamp() * 1000)
-    old_mail = {
-        "id": "feishu:user:stale-msg-1",
+    pending_mail = {
+        "id": "feishu:user:pending-msg-1",
         "from": "analyst@gs.com",
-        "subject": "Old Exec Staged",
+        "subject": "Pending Staged Research",
         "date": "2026-11-28",
-        "body": "STALE_REPLAY_BODY_FROM_EPOCH_1",
-        "rfc_message_id": "<stale-ep1@gs.com>",
-        "dedupe_key": "rfc:<stale-ep1@gs.com>",
-        "body_sha256": fmi.canonical_body_sha256("STALE_REPLAY_BODY_FROM_EPOCH_1"),
+        "body": "PENDING_RESEARCH_BODY_REPLAYED",
+        "rfc_message_id": "<pending-1@gs.com>",
+        "dedupe_key": "rfc:<pending-1@gs.com>",
+        "body_sha256": fmi.canonical_body_sha256("PENDING_RESEARCH_BODY_REPLAYED"),
         "internal_date_ms": now_ms - 5000,
         "_mime_payload": {},
         "_feishu_attachments": [],
     }
-    stale_stage_path = fmi.write_staged_payload(
+    staged_path = fmi.write_staged_payload(
         tmp_path,
         "user",
-        "stale-msg-1",
-        old_mail,
-        execution_id="exec-run-1",
-        bound_provider_account_id="ou_acct_1",
-        bound_auth_epoch=1,
+        "pending-msg-1",
+        pending_mail,
+        source_account_id="ou_acct_1",
     )
     ledger.upsert_message(
         mailbox_key="user",
-        feishu_message_id="stale-msg-1",
+        feishu_message_id="pending-msg-1",
         source_type="sales-notes",
-        dedupe_key=old_mail["dedupe_key"],
-        rfc_message_id=old_mail["rfc_message_id"],
-        internal_date_ms=old_mail["internal_date_ms"],
-        body_sha256=old_mail["body_sha256"],
-        stage_mask=fmi.STAGE_EMAIL_CHUNKS,
-        staged_payload_path=stale_stage_path,
+        dedupe_key=pending_mail["dedupe_key"],
+        rfc_message_id=pending_mail["rfc_message_id"],
+        internal_date_ms=pending_mail["internal_date_ms"],
+        body_sha256=pending_mail["body_sha256"],
+        stage_mask=0,
+        staged_payload_path=staged_path,
         status="in_progress",
         batch_id="2026-11-28_AM",
-        execution_id="exec-run-1",
         bound_provider_account_id="ou_acct_1",
         bound_auth_epoch=1,
     )
 
     new_eml = _make_eml_bytes(
         sender="analyst@gs.com",
-        subject="Fresh Epoch 2 Note",
-        body_text="FRESH_EPOCH_2_BODY_ONLY",
-        message_id="<fresh-ep2@gs.com>",
+        subject="Fresh Note",
+        body_text="FRESH_RESEARCH_BODY",
+        message_id="<fresh-2@gs.com>",
     )
-    proxy_epoch2.list_messages.return_value = {"items": ["fresh-msg-2"], "has_more": False, "page_token": ""}
-    proxy_epoch2.get_message.return_value = {
+    proxy_next = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy_next.execution_id = "exec-run-2"
+    proxy_next.bound_provider_account_id = "ou_acct_1"
+    proxy_next.bound_auth_epoch = 2
+    proxy_next.ingest_backend = "feishu_mail"
+    proxy_next.mode = "dual_feishu"
+    proxy_next.run_mode = "production"
+    proxy_next.check_epoch.return_value = None
+    proxy_next.list_messages.return_value = {"items": ["fresh-msg-2"], "has_more": False, "page_token": ""}
+    proxy_next.get_message.return_value = {
         "message_id": "fresh-msg-2",
         "internal_date": str(now_ms),
         "raw": _make_b64url(new_eml),
         "attachments": [],
     }
-    vec_conn = cli.init_db()
-    out_file = cli.DIGEST_OUTPUT_DIR / "digest_2026-11-28_AM.json"
+    out_file = cli.DIGEST_OUTPUT_DIR / "digest_2026-11-28_PM.json"
     cfg = {
         "email_sources": {"domains": ["gs.com"], "priority_senders": ["gs"]},
         "embedding": {"model": "gemini-embedding-2-preview"},
@@ -3016,27 +2940,21 @@ def test_s2_r3_item4_snapshot_merge_and_pending_replay_verify_original_account_a
 
     with patch.object(cli, "embed_texts", create_autospec(cli.embed_texts, side_effect=_fake_embed)):
         res = cli._run_feishu_production_mailboxes(
-            proxy=proxy_epoch2,
+            proxy=proxy_next,
             mailboxes=["user"],
             config=cfg,
             date_str="2026-11-28",
-            period="AM",
+            period="PM",
             out_file=out_file,
             prior_emails=[],
             prior_chunks=0,
             vec_conn=vec_conn,
         )
 
-    assert len(res["emails"]) == 1
-    assert res["emails"][0]["id"] == "feishu:user:fresh-msg-2"
-    # Stale prior-execution staged record MUST be rejected and deleted, NEVER committed or merged!
-    stale_rec = ledger.get_message("user", "stale-msg-1")
-    assert stale_rec is not None and stale_rec["status"] == "cross_execution_rejected"
-    assert not Path(stale_stage_path).exists()
-    snap = json.loads(out_file.read_text(encoding="utf-8"))
-    assert [e["id"] for e in snap["emails"]] == ["feishu:user:fresh-msg-2"]
-    assert "STALE_REPLAY_BODY_FROM_EPOCH_1" not in out_file.read_text(encoding="utf-8")
-    assert snap["mail_commit"]["bound_auth_epoch"] == 2
+    assert sorted(e["id"] for e in res["emails"]) == ["feishu:user:fresh-msg-2", "feishu:user:pending-msg-1"]
+    pending_rec = ledger.get_message("user", "pending-msg-1")
+    assert pending_rec is not None and pending_rec["status"] == "committed"
+    assert not Path(staged_path).exists()
     vec_conn.close()
 
 
@@ -3193,7 +3111,6 @@ def test_s2_r3_item5_per_message_invisible_until_batch_commit_and_recovery_rebui
     assert sorted(e["id"] for e in snap["emails"]) == ["feishu:user:u-b1", "feishu:user:u-b2"]
     assert "committed" not in snap["mail_commit"]
     assert fmi.get_batch_commit(vec_conn, snap["mail_commit"]["batch_id"]) is not None
-    assert snap["mail_commit"]["bound_auth_epoch"] == 4
     # Committed batch is NOW visible to research_library reader!
     vis_search = lib.mail("sales-notes", "search", "UNIQUE_MSG_ONE_ALPHA", None, None, None, 10, {"search_mode": "keyword"})
     assert len(vis_search["results"]) == 1
@@ -3476,21 +3393,18 @@ def test_s2_r3_item8_gmail_backfill_only_structured_404_or_valid_headers_trigger
 
 
 @pytest.mark.asyncio
-async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_public_reuse(
+async def test_s2_r5_item1_four_paths_reuse_personal_mail_identically_to_gmail(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """S2 R4 Item 1 (4 non-reuse paths):
-    1. New execution reusing same-shift batch skips personal Feishu mail (reused=False,
-       skipped_prior_reason='personal_mail_no_cross_execution_reuse'), while pure Gmail reuses!
-    2. Reading by date/shift (no automation_execution_id) rejects personal Feishu mail with 403
-       `personal_mail_requires_same_execution`, while SAME execution succeeds AND pure Gmail succeeds!
-    3. `catchup-feishu` skips personal Feishu mail from prior snapshots while retaining pure Gmail/public!
-    4. Cross-shift image queue skips personal Feishu mail jobs (including inline images!) when
-       execution_id differs or is absent, while keeping Gmail & Feishu public-mailbox replay and
-       same-execution personal mail indexing!
-    """
+    """S2 R5 Item 1 (2026-11-28 decision: personal sell-side mail = company research data):
+    All 4 paths treat stored Feishu personal-mailbox research identically to Gmail/public:
+    1. New execution reusing same-shift batch reuses personal Feishu batch cleanly;
+    2. Reading by date/shift (no automation_execution_id) succeeds for personal Feishu batch;
+    3. `catchup-feishu` merges committed prior personal Feishu + Gmail snapshots;
+    4. Cross-shift image queue processes personal Feishu mail jobs (including inline images)
+       without execution-ID restriction."""
     monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
     monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
     if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
@@ -3502,9 +3416,9 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
     import research_image_ingest
     import research_images
 
-    mdi = _load_module("test_mdi_s2_r4_item1", SCRIPTS_DIR / "market_digest_inputs.py")
-    bridge_mod = _load_module("test_bridge_s2_r4_item1", SCRIPTS_DIR / "researchdata_bridge.py")
-    cli = _load_module("test_cli_s2_r4_item1", MD_CLI_PATH)
+    mdi = _load_module("test_mdi_s2_r5_item1", SCRIPTS_DIR / "market_digest_inputs.py")
+    bridge_mod = _load_module("test_bridge_s2_r5_item1", SCRIPTS_DIR / "researchdata_bridge.py")
+    cli = _load_module("test_cli_s2_r5_item1", MD_CLI_PATH)
     cli.DATA_ROOT = tmp_path
     cli.WORKSPACE = tmp_path
     cli.DB_PATH = tmp_path / "skills" / "market-digest" / "vectors.db"
@@ -3513,7 +3427,6 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
     cli.DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     fmi = cli.feishu_ingest_helpers()
 
-    # ---- Helper to seed a completed batch under state_root ----
     def _seed_batch(
         state_root: Path,
         *,
@@ -3521,7 +3434,7 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
         date_str: str,
         owner_exec_id: str,
         emails: list[dict[str, Any]],
-        mail_binding: dict[str, Any] | None,
+        mail_production_source: str,
     ) -> tuple[str, str]:
         (state_root / "attempts" / period).mkdir(parents=True, exist_ok=True)
         (state_root / "executions").mkdir(parents=True, exist_ok=True)
@@ -3538,13 +3451,13 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
         att = {
             "schema": mdi.SCHEMA,
             "execution_id": prep_id,
-            "owner_automation_execution_id": owner_exec_id,
             "period": period,
             "started_hkt_date": date_str,
             "started_unix": 1732752000.0,
             "may_cross_midnight": False,
             "authoritative_date": date_str,
             "phase": "complete",
+            "mail_production_source": mail_production_source,
             "digest": {"claimed": True, "spawned": True, "still_running": False, "pid": None, "outcome": "emails_fetched"},
             "tmtb": {"claimed": True, "spawned": True, "still_running": False, "pid": None, "outcome": "ok"},
             "mail": {"emails_count": len(emails), "priority_senders": []},
@@ -3570,8 +3483,6 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
                 "batch_id": f"{period}/{date_str}",
             },
         }
-        if mail_binding is not None:
-            att["mail_epoch_binding"] = mail_binding
         (state_root / "attempts" / period / f"{date_str}.json").write_text(json.dumps(att), encoding="utf-8")
         (state_root / "executions" / f"{owner_exec_id}.json").write_text(
             json.dumps(
@@ -3584,7 +3495,6 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
                     "authoritative_date": date_str,
                     "batch_id": f"{period}/{date_str}",
                     "hashes": att["result"]["hashes"],
-                    **({"mail_epoch_binding": mail_binding} if mail_binding else {}),
                 }
             ),
             encoding="utf-8",
@@ -3596,13 +3506,6 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
     exec_personal_2 = str(uuid.uuid4())
     exec_gmail_1 = str(uuid.uuid4())
     exec_gmail_2 = str(uuid.uuid4())
-    personal_binding = {
-        "mode": "dual_feishu",
-        "run_mode": "production",
-        "ingest_backend": "feishu_mail",
-        "bound_provider_account_id": "ou_personal_r4",
-        "bound_auth_epoch": 3,
-    }
     prep_p1, _ = _seed_batch(
         state_root,
         period="AM",
@@ -3612,16 +3515,14 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
             {
                 "id": "feishu:user:p1",
                 "from": "analyst@gs.com",
-                "subject": "Personal Note",
-                "body": "PERSONAL_BODY_1",
+                "subject": "Personal Research Note",
+                "body": "PERSONAL_RESEARCH_BODY_1",
                 "mailbox_key": "user",
                 "source_channel": "feishu_user",
-                "bound_provider_account_id": "ou_personal_r4",
-                "bound_auth_epoch": 3,
-                "execution_id": exec_personal_1,
+                "source_account_id": "ou_personal_r5",
             }
         ],
-        mail_binding=personal_binding,
+        mail_production_source="feishu_mail",
     )
     prep_g1, _ = _seed_batch(
         state_root,
@@ -3636,32 +3537,18 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
                 "body": "GMAIL_PM_BODY",
             }
         ],
-        mail_binding=None,
+        mail_production_source="legacy_gws",
     )
 
     bridge = object.__new__(bridge_mod.ResearchDataBridge)
     bridge.cfg = SimpleNamespace(market_digest_state_root=state_root)
 
-    # Path 2: Date/shift read (no automation_execution_id) REJECTS personal mail (403)
-    #         while SAME execution succeeds AND pure Gmail date/shift read succeeds!
+    # Path 2: Date/shift read (no automation_execution_id) SUCCEEDS for BOTH personal Feishu and Gmail!
     st_date_p, body_date_p = await bridge.handle_market_digest_read(
         {"period": "AM", "date": "2026-11-28", "offset": 0, "max_chars": 4000}
     )
-    assert st_date_p == 403
-    assert body_date_p["code"] == "personal_mail_requires_same_execution"
-    assert "text" not in body_date_p
-
-    st_same_p, body_same_p = await bridge.handle_market_digest_read(
-        {
-            "automation_execution_id": exec_personal_1,
-            "period": "AM",
-            "date": "2026-11-28",
-            "offset": 0,
-            "max_chars": 4000,
-        }
-    )
-    assert st_same_p == 200 and body_same_p["ok"] is True
-    assert "PERSONAL_BODY_1" in body_same_p["text"]
+    assert st_date_p == 200 and body_date_p["ok"] is True
+    assert "PERSONAL_RESEARCH_BODY_1" in body_date_p["text"]
 
     st_date_g, body_date_g = await bridge.handle_market_digest_read(
         {"period": "PM", "date": "2026-11-28", "offset": 0, "max_chars": 4000}
@@ -3669,8 +3556,7 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
     assert st_date_g == 200 and body_date_g["ok"] is True
     assert "GMAIL_PM_BODY" in body_date_g["text"]
 
-    # Path 1: New execution reusing same-shift batch skips personal mail (runs fresh),
-    #         while pure Gmail batch IS still reused!
+    # Path 1: New execution reusing same-shift batch reuses BOTH personal Feishu and Gmail identically!
     skill_dir = tmp_path / "skill"
     (skill_dir / "scripts").mkdir(parents=True)
     (skill_dir / "scripts" / "market_digest_cli.py").write_text("# stub\n", encoding="utf-8")
@@ -3685,25 +3571,25 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
     )
     now_hkt = datetime(2026, 11, 28, 9, 0, tzinfo=_tz(timedelta(hours=8)))
 
-    def _fresh_empty_runner(argv: list[str], **_kw: Any) -> Any:
-        return mdi.ChildResult(
-            returncode=0,
-            stdout=json.dumps({"ok": True, "status": "no_new_emails", "date": "2026-11-28", "period": "AM"}),
-            stdout_truncated=False,
-            stderr_byte_count=0,
-            stderr_truncated=False,
-            timed_out=False,
-            pid=None,
-            still_running=False,
-        )
+    def _fresh_empty_runner(
+        argv: list[str],
+        *,
+        env: Mapping[str, str],
+        timeout_seconds: float,
+        stdout_limit_bytes: int,
+        stderr_limit_bytes: int,
+        on_spawn: Any = None,
+        input_bytes: bytes | None = None,
+    ) -> Any:
+        _ = (env, timeout_seconds, stdout_limit_bytes, stderr_limit_bytes, on_spawn, input_bytes)
+        raise AssertionError(f"Should have reused existing batch, not invoked {argv}")
 
     res_new_p = mdi.prepare_execution_inputs(
         cfg, "AM", exec_personal_2, now=now_hkt, runner=_fresh_empty_runner, mail_bundle=None
     )
-    assert res_new_p["reused"] is False
-    assert res_new_p["digest_invoked"] is True
-    assert res_new_p["skipped_prior_reason"] == "personal_mail_no_cross_execution_reuse"
-    assert res_new_p["execution_id"] != prep_p1
+    assert res_new_p["reused"] is True
+    assert res_new_p["digest_invoked"] is False
+    assert res_new_p["execution_id"] == prep_p1
 
     res_new_g = mdi.prepare_execution_inputs(
         cfg, "PM", exec_gmail_2, now=now_hkt, runner=_fresh_empty_runner, mail_bundle=None
@@ -3712,9 +3598,21 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
     assert res_new_g["digest_invoked"] is False
     assert res_new_g["execution_id"] == prep_g1
 
-    # Path 3: `catchup-feishu` skips personal Feishu mail in existing snapshot, retains Gmail/public!
+    # Path 3: `catchup-feishu` merges committed prior personal Feishu + Gmail snapshots!
     today_hkt = datetime.now(_tz(timedelta(hours=8))).strftime("%Y-%m-%d")
     prior_file = cli.DIGEST_OUTPUT_DIR / f"digest_{today_hkt}_AM.json"
+    vconn = cli.init_db()
+    fmi.record_batch_commit(
+        vconn,
+        batch_id="committed_prior_r5",
+        ingest_backend="feishu_mail",
+        bound_provider_account_id="ou_personal_r5",
+        bound_auth_epoch=3,
+        date_str=today_hkt,
+        period="AM",
+        commit=True,
+    )
+    vconn.close()
     prior_file.write_text(
         json.dumps(
             {
@@ -3722,19 +3620,17 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
                 "status": "emails_fetched",
                 "date": today_hkt,
                 "period": "AM",
-                "execution_id": exec_personal_1,
                 "raw_chunks_indexed": 2,
+                "mail_commit": {"ingest_backend": "feishu_mail", "batch_id": "committed_prior_r5"},
                 "emails": [
                     {
                         "id": "feishu:user:prior-personal",
                         "from": "a@gs.com",
                         "subject": "Prior Personal",
-                        "body": "SECRET_PRIOR_PERSONAL_BODY",
+                        "body": "KEEP_PRIOR_PERSONAL_BODY",
                         "mailbox_key": "user",
                         "source_channel": "feishu_user",
-                        "bound_provider_account_id": "ou_personal_r4",
-                        "bound_auth_epoch": 3,
-                        "execution_id": exec_personal_1,
+                        "source_account_id": "ou_personal_r5",
                     },
                     {
                         "id": "gmail-prior-keep",
@@ -3759,14 +3655,14 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
         "session_secret": "s",
         "has_user_mailbox": True,
         "has_public_mailbox": False,
-        "bound_provider_account_id": "ou_personal_r4",
+        "bound_provider_account_id": "ou_personal_r5",
         "bound_auth_epoch": 3,
     }
     catchup_proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
     catchup_proxy.execution_id = catchup_desc["execution_id"]
     catchup_proxy.has_user_mailbox = True
     catchup_proxy.has_public_mailbox = False
-    catchup_proxy.bound_provider_account_id = "ou_personal_r4"
+    catchup_proxy.bound_provider_account_id = "ou_personal_r5"
     catchup_proxy.bound_auth_epoch = 3
     catchup_proxy.ingest_backend = "feishu_mail"
     catchup_proxy.mode = "dual_feishu"
@@ -3803,18 +3699,21 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
         cli.cmd_catchup_feishu(SimpleNamespace(period="AM", mail_proxy_stdin=True), cli_cfg)
     cu_out = json.loads(capsys.readouterr().out)
     assert cu_out["ok"] is True
-    assert "personal_mail_no_cross_execution_reuse" in cu_out.get("skipped_prior_reasons", [])
     cu_snap = json.loads(prior_file.read_text(encoding="utf-8"))
     cu_ids = [e["id"] for e in cu_snap["emails"]]
-    assert "feishu:user:prior-personal" not in cu_ids
+    assert "feishu:user:prior-personal" in cu_ids
     assert "gmail-prior-keep" in cu_ids
     assert "feishu:user:cu-1" in cu_ids
 
-    # Path 4: Cross-shift image queue skips personal Feishu mail jobs (INCLUDING inline images!)
-    #         while replaying Gmail & public-mailbox jobs AND same-execution personal mail!
-    img_root = tmp_path / "img_r4"
+    # Path 4: Cross-shift image queue processes personal Feishu mail inline images identically to Gmail!
+    img_root = tmp_path / "img_r5"
     store = research_images.ImageStore(img_root)
-    store.embed = create_autospec(store.embed, side_effect=lambda *_a, **_k: np.ones(research_images.DIMS, dtype=np.float32))
+
+    def _fake_store_embed(*, data: Any = None, mime: Any = None, query: Any = None) -> Any:
+        _ = (data, mime, query)
+        return np.ones(research_images.DIMS, dtype=np.float32)
+
+    store.embed = create_autospec(store.embed, side_effect=_fake_store_embed)
     png = _make_png_bytes()
     b64_png = _make_b64url(png)
 
@@ -3837,9 +3736,7 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
             "mailbox_key": "user",
             "source_channel": "feishu_user",
             "feishu_message_id": "img-p1",
-            "execution_id": exec_personal_1,
-            "bound_provider_account_id": "ou_personal_r4",
-            "bound_auth_epoch": 3,
+            "source_account_id": "ou_personal_r5",
             "attachments": [],
         },
         {
@@ -3849,9 +3746,7 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
             "mailbox_key": "user",
             "source_channel": "feishu_user",
             "feishu_message_id": "img-p1",
-            "execution_id": exec_personal_1,
-            "bound_provider_account_id": "ou_personal_r4",
-            "bound_auth_epoch": 3,
+            "source_account_id": "ou_personal_r5",
         },
         root=img_root,
     )
@@ -3863,319 +3758,308 @@ async def test_s2_r4_item1_four_paths_reject_personal_mail_and_preserve_gmail_pu
         {"title": "Gmail Inline Chart", "date": "2026-11-28", "original_source": "a@gs.com", "gmail_message_id": "gmail-img-1"},
         root=img_root,
     )
-    # Different execution drains queue -> MUST skip personal inline job, MUST index Gmail job!
-    res_other = research_image_ingest.process(
-        store, source="sales-notes", proxy_ctx={"execution_id": exec_personal_2}
-    )
-    assert res_other["indexed"] == 1
-    assert any(
-        j["doc_key"] == "feishu:user:img-p1"
-        and j["status"] == "skipped"
-        and j["reason"] == "personal_mail_no_cross_execution_reuse"
-        for j in res_other["jobs"]
-    )
-    # Same execution drains queue -> personal inline job IS indexed!
-    res_same = research_image_ingest.process(
-        store, source="sales-notes", proxy_ctx={"execution_id": exec_personal_1}
-    )
-    assert res_same["indexed"] == 1
+    res_cross_shift = research_image_ingest.process(store, source="sales-notes", proxy_ctx=None)
+    assert res_cross_shift["indexed"] == 2
+    assert res_cross_shift["errors"] == 0
 
 
-@pytest.mark.asyncio
-async def test_s2_r4_item1_disconnect_purges_all_personal_mail_artifacts_and_alarms_on_failure(
+def test_s2_r5_item2_admin_purge_by_account_preview_and_apply_no_body_leak(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """S2 R4 Item 1 (disconnect/account-switch purge + failure alarm & persistent refusal):
-    1. Disconnect deletes ALL personal mail snapshots (state_root + digest_*.json), per-message
-       staged payloads, stage artifacts, image queue items, and user ledger rows of that account,
-       while leaving pure Gmail and Feishu public-mailbox artifacts intact.
-    2. When deletion fails (OSError), logs an ALARM, returns HTTP 500, persists a failed tombstone,
-       and subsequent reads across state_root / image queue / snapshot merge continue rejecting!
-    """
+    """S2 R5 Item 2: Admin account-scoped purge tool (`purge_research_library_by_account`,
+    `scripts/dalton/ops/purge_feishu_mail_account.py`, and `market_digest_cli.py purge-account`):
+    1. Default mode is read-only preview (nothing deleted).
+    2. `--apply` deletes ONLY emails/vectors/dedupe/ledger/queue/unshared image assets/funda-ai
+       entries attributed to the target account, preserving Gmail, public mailbox, another Feishu
+       account, and shared image assets referenced by other emails.
+    3. Both JSON and text outputs contain ONLY counts and email IDs (zero body/subject/sender)."""
     monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
     monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
     if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
 
-    import logging
-    import shutil
-    import research_image_ingest
+    import funda_ai
+    import numpy as np
     import research_images
 
-    mdi = _load_module("test_mdi_s2_r4_purge", SCRIPTS_DIR / "market_digest_inputs.py")
-    bridge_mod = _load_module("test_bridge_s2_r4_purge", SCRIPTS_DIR / "researchdata_bridge.py")
-    fmi = _load_module("test_fmi_s2_r4_purge", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    fmi = _load_module("test_fmi_s2_r5_purge", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    cli = _load_module("test_cli_s2_r5_purge", MD_CLI_PATH)
+    ops_purge = _load_module("test_ops_purge_s2_r5", REPO_ROOT / "scripts" / "dalton" / "ops" / "purge_feishu_mail_account.py")
+    cli.DATA_ROOT = tmp_path
+    cli.WORKSPACE = tmp_path
+    cli.DB_PATH = tmp_path / "skills" / "market-digest" / "vectors.db"
+    cli.DIGEST_OUTPUT_DIR = tmp_path / "skills" / "market-digest" / "output"
+    cli.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cli.DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    data_root = tmp_path / "data_root"
-    state_root = tmp_path / "state_root"
-    digest_out = data_root / "skills" / "market-digest" / "output"
-    digest_out.mkdir(parents=True, exist_ok=True)
-    acct = "ou_disconnect_acct_1"
-    exec_id = str(uuid.uuid4())
+    target_acct = "ou_target_acct_purge"
+    other_acct = "ou_other_acct_keep"
+    secret_body = "CONFIDENTIAL_SECRET_BODY_DO_NOT_PRINT_999"
+    secret_subj = "SECRET_SUBJECT_DO_NOT_PRINT_888"
 
-    # Seed ALL personal-mail artifact types for `acct`
-    # (a) state_root batch + attempt + execution binding
-    (state_root / "attempts" / "AM").mkdir(parents=True)
-    (state_root / "executions").mkdir(parents=True)
-    p_bdir = state_root / "batches" / "AM" / "2026-11-28"
-    p_bdir.mkdir(parents=True)
-    p_emails = [
-        {
-            "id": "feishu:user:disc-1",
-            "from": "a@gs.com",
-            "subject": "Personal",
-            "body": "PERSONAL_DATA",
-            "mailbox_key": "user",
-            "source_channel": "feishu_user",
-            "bound_provider_account_id": acct,
-            "bound_auth_epoch": 5,
-            "execution_id": exec_id,
-        }
-    ]
-    e_b = json.dumps(p_emails).encode("utf-8")
-    t_b = json.dumps({"docs": [], "pending_snippets": []}).encode("utf-8")
-    (p_bdir / "emails.json").write_bytes(e_b)
-    (p_bdir / "tmtb.json").write_bytes(t_b)
-    p_in_sha = mdi._combined_hash([("emails", e_b), ("tmtb", t_b)])
-    p_att = {
-        "schema": mdi.SCHEMA,
-        "execution_id": uuid.uuid4().hex,
-        "owner_automation_execution_id": exec_id,
-        "period": "AM",
-        "started_hkt_date": "2026-11-28",
-        "started_unix": 1732752000.0,
-        "may_cross_midnight": False,
-        "authoritative_date": "2026-11-28",
-        "phase": "complete",
-        "mail_epoch_binding": {
-            "mode": "dual_feishu",
-            "run_mode": "production",
-            "ingest_backend": "feishu_mail",
-            "bound_provider_account_id": acct,
-            "bound_auth_epoch": 5,
-        },
-        "digest": {"claimed": True, "spawned": True, "still_running": False, "pid": None, "outcome": "emails_fetched"},
-        "tmtb": {"claimed": True, "spawned": True, "still_running": False, "pid": None, "outcome": "ok"},
-        "mail": {"emails_count": 1, "priority_senders": []},
-        "result": {
-            "ok": True,
-            "usable": True,
-            "preparation_status": "ready",
-            "reason": None,
-            "authoritative_date": "2026-11-28",
-            "digest_outcome": "emails_fetched",
-            "emails_count": 1,
-            "priority_senders": [],
-            "hashes": {
-                "input_sha256": p_in_sha,
-                "emails_sha256": mdi._sha256_bytes(e_b),
-                "tmtb_sha256": mdi._sha256_bytes(t_b),
-                "digest_source_sha256": None,
-                "tmtb_source_sha256": None,
-            },
-            "batch_id": "AM/2026-11-28",
-        },
-    }
-    (state_root / "attempts" / "AM" / "2026-11-28.json").write_text(json.dumps(p_att), encoding="utf-8")
-    (state_root / "executions" / f"{exec_id}.json").write_text(
+    # 1. Seed prod + shadow ledgers
+    prod_ledger = fmi.FeishuLedger(fmi.prod_ledger_path(tmp_path))
+    prod_ledger.upsert_message(
+        mailbox_key="user",
+        feishu_message_id="t-msg-1",
+        source_type="sales-notes",
+        dedupe_key="rfc:<t1@gs.com>",
+        rfc_message_id="<t1@gs.com>",
+        internal_date_ms=1000,
+        status="committed",
+        batch_id="batch_target_only",
+        bound_provider_account_id=target_acct,
+        bound_auth_epoch=2,
+    )
+    prod_ledger.upsert_message(
+        mailbox_key="user",
+        feishu_message_id="o-msg-1",
+        source_type="sales-notes",
+        dedupe_key="rfc:<o1@gs.com>",
+        rfc_message_id="<o1@gs.com>",
+        internal_date_ms=2000,
+        status="committed",
+        batch_id="batch_other",
+        bound_provider_account_id=other_acct,
+        bound_auth_epoch=1,
+    )
+    prod_ledger.upsert_message(
+        mailbox_key="public",
+        feishu_message_id="pub-msg-1",
+        source_type="funda-ai",
+        dedupe_key="rfc:<pub1@substack.com>",
+        rfc_message_id="<pub1@substack.com>",
+        internal_date_ms=3000,
+        status="committed",
+        batch_id="batch_pub",
+    )
+    shadow_ledger = fmi.FeishuLedger(fmi.shadow_ledger_path(tmp_path))
+    shadow_ledger.upsert_message(
+        mailbox_key="user",
+        feishu_message_id="t-sh-1",
+        source_type="sales-notes",
+        dedupe_key="rfc:<tsh1@gs.com>",
+        rfc_message_id="<tsh1@gs.com>",
+        internal_date_ms=1500,
+        status="committed",
+        bound_provider_account_id=target_acct,
+        bound_auth_epoch=2,
+    )
+
+    # 2. Seed vectors.db (email_chunks + ingested_mail_dedupe + email_batch_commits)
+    vec_conn = cli.init_db()
+    cli.store_email_chunks(
+        vec_conn,
+        [
+            {
+                "date": "2026-11-28",
+                "email_id": "feishu:user:t-msg-1",
+                "message_id": "<t1@gs.com>",
+                "sender": "secret-sender@gs.com",
+                "subject": secret_subj,
+                "chunk_index": 0,
+                "content": secret_body,
+            }
+        ],
+        [[0.1] * funda_ai.DIMS],
+        batch_id="batch_target_only",
+        source_account_id=target_acct,
+        commit=True,
+    )
+    cli.store_email_chunks(
+        vec_conn,
+        [
+            {
+                "date": "2026-11-28",
+                "email_id": "feishu:user:o-msg-1",
+                "message_id": "<o1@gs.com>",
+                "sender": "keep@gs.com",
+                "subject": "Keep Other Account",
+                "chunk_index": 0,
+                "content": "OTHER_ACCOUNT_BODY",
+            }
+        ],
+        [[0.2] * funda_ai.DIMS],
+        batch_id="batch_other",
+        source_account_id=other_acct,
+        commit=True,
+    )
+    cli.store_email_chunks(
+        vec_conn,
+        [
+            {
+                "date": "2026-11-28",
+                "email_id": "gmail-keep-1",
+                "message_id": "<gm1@gs.com>",
+                "sender": "gmail@gs.com",
+                "subject": "Keep Gmail",
+                "chunk_index": 0,
+                "content": "GMAIL_KEEP_BODY",
+            }
+        ],
+        [[0.3] * funda_ai.DIMS],
+        batch_id="",
+        commit=True,
+    )
+    fmi.record_ingested_dedupe(
+        vec_conn,
+        dedupe_key="rfc:<t1@gs.com>",
+        gmail_email_id=None,
+        rfc_message_id="<t1@gs.com>",
+        body_sha256="sha-t1",
+        source_channel="feishu_user",
+        source_msg_id="user:t-msg-1",
+        commit=True,
+    )
+    fmi.record_ingested_dedupe(
+        vec_conn,
+        dedupe_key="rfc:<o1@gs.com>",
+        gmail_email_id=None,
+        rfc_message_id="<o1@gs.com>",
+        body_sha256="sha-o1",
+        source_channel="feishu_user",
+        source_msg_id="user:o-msg-1",
+        commit=True,
+    )
+    fmi.record_ingested_dedupe(
+        vec_conn,
+        dedupe_key="rfc:<gm1@gs.com>",
+        gmail_email_id="gmail-keep-1",
+        rfc_message_id="<gm1@gs.com>",
+        body_sha256="sha-gm1",
+        source_channel="gmail",
+        source_msg_id="gmail-keep-1",
+        commit=True,
+    )
+    fmi.record_batch_commit(vec_conn, batch_id="batch_target_only", ingest_backend="feishu_user_only", bound_provider_account_id=target_acct, bound_auth_epoch=2, date_str="2026-11-28", period="AM", commit=True)
+    fmi.record_batch_commit(vec_conn, batch_id="batch_other", ingest_backend="feishu_user_only", bound_provider_account_id=other_acct, bound_auth_epoch=1, date_str="2026-11-28", period="PM", commit=True)
+    vec_conn.close()
+
+    # 3. Seed research-images: one asset exclusive to target, one SHARED with gmail-keep-1, plus queue jobs
+    img_store = research_images.ImageStore(tmp_path)
+
+    def _fake_img_embed(*, data: Any = None, mime: Any = None, query: Any = None) -> Any:
+        _ = (data, mime, query)
+        return np.ones(research_images.DIMS, dtype=np.float32)
+
+    img_store.embed = create_autospec(img_store.embed, side_effect=_fake_img_embed)
+    excl_png = _make_png_bytes()
+    shared_png = _make_png_bytes() + b"SHARED"
+    excl_asset = img_store.add(excl_png, "sales-notes", "feishu:user:t-msg-1", "excl.png", {"title": secret_subj, "date": "2026-11-28"})
+    shared_asset = img_store.add(shared_png, "sales-notes", "feishu:user:t-msg-1", "shared.png", {"title": secret_subj, "date": "2026-11-28"})
+    img_store.add(shared_png, "sales-notes", "gmail-keep-1", "shared.png", {"title": "Keep Gmail", "date": "2026-11-28"})
+    q_target = research_images.enqueue(
+        "sales-notes", "feishu:user:t-msg-1", "feishu",
+        {"mailbox_key": "user", "source_account_id": target_acct, "mime_payload": {}},
+        {"mailbox_key": "user", "source_account_id": target_acct, "title": secret_subj},
+        root=tmp_path,
+    )
+    q_other = research_images.enqueue(
+        "sales-notes", "feishu:user:o-msg-1", "feishu",
+        {"mailbox_key": "user", "source_account_id": other_acct, "mime_payload": {}},
+        {"mailbox_key": "user", "source_account_id": other_acct},
+        root=tmp_path,
+    )
+    q_target_file = tmp_path / "state" / "research-images" / "queue" / f"{q_target['job']}.json"
+    q_other_file = tmp_path / "state" / "research-images" / "queue" / f"{q_other['job']}.json"
+
+    # 4. Seed staged payload + formal digest JSON snapshot (mixed target + gmail)
+    st_target = fmi.write_staged_payload(tmp_path, "user", "t-msg-1", {"id": "feishu:user:t-msg-1", "body": secret_body}, source_account_id=target_acct)
+    snap_path = cli.DIGEST_OUTPUT_DIR / "digest_2026-11-28_AM.json"
+    snap_path.write_text(
         json.dumps(
             {
-                "schema": mdi.SCHEMA,
-                "automation_execution_id": exec_id,
+                "ok": True,
+                "date": "2026-11-28",
                 "period": "AM",
-                "prepared_execution_id": p_att["execution_id"],
-                "started_hkt_date": "2026-11-28",
-                "authoritative_date": "2026-11-28",
-                "batch_id": "AM/2026-11-28",
-                "hashes": p_att["result"]["hashes"],
-                "mail_epoch_binding": p_att["mail_epoch_binding"],
+                "emails": [
+                    {"id": "feishu:user:t-msg-1", "subject": secret_subj, "body": secret_body, "source_account_id": target_acct},
+                    {"id": "gmail-keep-1", "subject": "Keep Gmail", "body": "GMAIL_KEEP_BODY"},
+                ],
             }
         ),
         encoding="utf-8",
     )
 
-    # Also seed a pure Gmail PM batch that MUST NOT be touched by personal mail purge!
-    (state_root / "attempts" / "PM").mkdir(parents=True)
-    g_bdir = state_root / "batches" / "PM" / "2026-11-28"
-    g_bdir.mkdir(parents=True)
-    (g_bdir / "emails.json").write_text(json.dumps([{"id": "gm-keep", "body": "KEEP"}]), encoding="utf-8")
-    (state_root / "attempts" / "PM" / "2026-11-28.json").write_text(
-        json.dumps({"period": "PM", "started_hkt_date": "2026-11-28", "authoritative_date": "2026-11-28"}),
-        encoding="utf-8",
-    )
+    # ---- Step A: Default preview via ops script (MUST be read-only & leak ZERO body/subject/sender) ----
+    rc_prev = ops_purge.main(["--account", target_acct, "--data-root", str(tmp_path), "--json"])
+    assert rc_prev == 0
+    prev_raw = capsys.readouterr().out
+    assert secret_body not in prev_raw
+    assert secret_subj not in prev_raw
+    assert "secret-sender@gs.com" not in prev_raw
+    prev_json = json.loads(prev_raw)
+    assert prev_json["ok"] is True
+    assert prev_json["mode"] == "preview"
+    assert "feishu:user:t-msg-1" in prev_json["email_ids"]
+    assert "feishu:user:o-msg-1" not in prev_json["email_ids"]
+    assert "gmail-keep-1" not in prev_json["email_ids"]
+    assert prev_json["counts"]["email_chunks"] == 1
+    assert prev_json["counts"]["image_refs"] == 2
+    assert prev_json["counts"]["orphaned_image_assets"] == 1
+    assert prev_json["counts"]["image_queue_jobs"] == 1
+    # Verify nothing was modified in preview mode!
+    assert prod_ledger.get_message("user", "t-msg-1") is not None
+    assert q_target_file.exists()
+    assert Path(st_target).exists()
+    assert len(json.loads(snap_path.read_text(encoding="utf-8"))["emails"]) == 2
 
-    # (b) formal digest JSON snapshot
-    snap_personal = digest_out / "digest_2026-11-28_AM.json"
-    snap_personal.write_text(json.dumps({"ok": True, "emails": p_emails}), encoding="utf-8")
-    snap_gmail = digest_out / "digest_2026-11-28_PM.json"
-    snap_gmail.write_text(json.dumps({"ok": True, "emails": [{"id": "gm-keep", "body": "KEEP"}]}), encoding="utf-8")
+    # Also test text output via `market_digest_cli.py purge-account` preview -> no body/subject leak
+    cli.JSON_MODE = False
+    cli.cmd_purge_account(SimpleNamespace(account=target_acct, apply=False, data_root=str(tmp_path), digest_output_dir=None))
+    txt_prev = capsys.readouterr().out
+    assert "mode: preview" in txt_prev
+    assert "feishu:user:t-msg-1" in txt_prev
+    assert secret_body not in txt_prev
+    assert secret_subj not in txt_prev
 
-    # (c) per-message staged payload & stage artifacts (personal + public)
-    st_user = fmi.write_staged_payload(
-        data_root, "user", "u-st-1", {"id": "feishu:user:u-st-1", "body": "B"}, execution_id=exec_id, bound_provider_account_id=acct, bound_auth_epoch=5
-    )
-    st_pub = fmi.write_staged_payload(data_root, "public", "pub-st-1", {"id": "feishu:public:pub-st-1", "body": "P"})
-    art_user = fmi.write_staged_artifact(
-        data_root, "user", "u-st-1", "snapshot_entry", {"summary": p_emails[0]}, execution_id=exec_id, bound_provider_account_id=acct, bound_auth_epoch=5
-    )
-    art_pub = fmi.write_staged_artifact(data_root, "public", "pub-st-1", "snapshot_entry", {"summary": {"id": "feishu:public:pub-st-1"}})
+    # ---- Step B: Execute `--apply` via ops script ----
+    rc_apply = ops_purge.main(["--account", target_acct, "--data-root", str(tmp_path), "--apply", "--json"])
+    assert rc_apply == 0
+    apply_raw = capsys.readouterr().out
+    assert secret_body not in apply_raw
+    assert secret_subj not in apply_raw
+    apply_json = json.loads(apply_raw)
+    assert apply_json["ok"] is True
+    assert apply_json["mode"] == "applied"
+    assert apply_json["counts"]["email_chunks"] == 1
+    assert apply_json["counts"]["orphaned_image_assets"] == 1
 
-    # (d) image queue items (personal + public)
-    q_user = research_images.enqueue(
-        "sales-notes",
-        "feishu:user:u-st-1",
-        "feishu",
-        {"mailbox_key": "user", "bound_provider_account_id": acct, "bound_auth_epoch": 5, "execution_id": exec_id, "mime_payload": {}},
-        {"mailbox_key": "user", "bound_provider_account_id": acct, "bound_auth_epoch": 5, "execution_id": exec_id},
-        root=data_root,
-    )
-    q_pub = research_images.enqueue(
-        "sales-notes",
-        "feishu:public:pub-st-1",
-        "feishu",
-        {"mailbox_key": "public", "mime_payload": {}},
-        {"mailbox_key": "public"},
-        root=data_root,
-    )
-    q_user_file = data_root / "state" / "research-images" / "queue" / f"{q_user['job']}.json"
-    q_pub_file = data_root / "state" / "research-images" / "queue" / f"{q_pub['job']}.json"
+    # Verify target artifacts deleted while other account, public mailbox, Gmail, and shared asset remain!
+    assert prod_ledger.get_message("user", "t-msg-1") is None
+    assert shadow_ledger.get_message("user", "t-sh-1") is None
+    assert prod_ledger.get_message("user", "o-msg-1") is not None
+    assert prod_ledger.get_message("public", "pub-msg-1") is not None
+    assert not q_target_file.exists()
+    assert q_other_file.exists()
+    assert not Path(st_target).exists()
 
-    # (e) ledger rows (user + public)
-    ledger = fmi.FeishuLedger(fmi.prod_ledger_path(data_root))
-    ledger.upsert_message(
-        mailbox_key="user", feishu_message_id="u-st-1", source_type="sales-notes", dedupe_key="d1",
-        rfc_message_id="r1", internal_date_ms=1000, status="in_progress", execution_id=exec_id,
-        bound_provider_account_id=acct, bound_auth_epoch=5,
-    )
-    ledger.upsert_message(
-        mailbox_key="public", feishu_message_id="pub-st-1", source_type="funda-ai", dedupe_key="d2",
-        rfc_message_id="r2", internal_date_ms=1000, status="in_progress",
-    )
+    vec_check = sqlite3.connect(str(cli.DB_PATH))
+    remaining_eids = [r[0] for r in vec_check.execute("SELECT email_id FROM email_chunks ORDER BY email_id").fetchall()]
+    assert remaining_eids == ["feishu:user:o-msg-1", "gmail-keep-1"]
+    remaining_dedupe = [r[0] for r in vec_check.execute("SELECT dedupe_key FROM ingested_mail_dedupe ORDER BY dedupe_key").fetchall()]
+    assert remaining_dedupe == ["rfc:<gm1@gs.com>", "rfc:<o1@gs.com>"]
+    assert fmi.get_batch_commit(vec_check, "batch_target_only") is None
+    assert fmi.get_batch_commit(vec_check, "batch_other") is not None
+    vec_check.close()
 
-    bridge = object.__new__(bridge_mod.ResearchDataBridge)
-    bridge.cfg = SimpleNamespace(
-        market_digest_state_root=state_root,
-        market_digest_data_root=data_root,
-        market_digest_output_dir=digest_out,
-    )
+    # Exclusive image asset & file deleted; shared image asset preserved for gmail-keep-1!
+    excl_sha = excl_asset["asset_sha256"]
+    shared_sha = shared_asset["asset_sha256"]
+    img_check = sqlite3.connect(str(tmp_path / "state" / "research-images" / "index.sqlite"))
+    assert img_check.execute("SELECT COUNT(*) FROM assets WHERE sha = ?", (excl_sha,)).fetchone()[0] == 0
+    assert img_check.execute("SELECT COUNT(*) FROM assets WHERE sha = ?", (shared_sha,)).fetchone()[0] == 1
+    assert img_check.execute("SELECT COUNT(*) FROM refs WHERE doc_key = 'feishu:user:t-msg-1'").fetchone()[0] == 0
+    assert img_check.execute("SELECT COUNT(*) FROM refs WHERE doc_key = 'gmail-keep-1'").fetchone()[0] == 1
+    img_check.close()
+    assert not (tmp_path / "state" / "research-images" / "assets" / excl_sha[:2] / f"{excl_sha}.png").exists()
+    assert (tmp_path / "state" / "research-images" / "assets" / shared_sha[:2] / f"{shared_sha}.png").exists()
 
-    # 1. Disconnect purge deletes ALL personal mail artifacts and preserves Gmail/public!
-    code, res = await bridge.handle_market_digest_purge_personal_mail(
-        {"provider_account_id": acct, "auth_epoch_upto": 5}
-    )
-    assert code == 200 and res["ok"] is True
-    assert not p_bdir.exists()
-    assert not (state_root / "attempts" / "AM" / "2026-11-28.json").exists()
-    assert not (state_root / "executions" / f"{exec_id}.json").exists()
-    assert not snap_personal.exists()
-    assert not Path(st_user).exists()
-    assert not art_user.exists()
-    assert not q_user_file.exists()
-    assert ledger.get_message("user", "u-st-1") is None
-    # Gmail & public artifacts MUST remain intact!
-    assert g_bdir.exists()
-    assert snap_gmail.exists()
-    assert Path(st_pub).exists()
-    assert art_pub.exists()
-    assert q_pub_file.exists()
-    assert ledger.get_message("public", "pub-st-1") is not None
-
-    # 2. Failure path: if deletion fails -> ALARM logged, HTTP 500, AND next read continues rejecting!
-    acct_fail = "ou_fail_purge_acct"
-    exec_fail = str(uuid.uuid4())
-    p_att_fail = dict(p_att)
-    p_att_fail["owner_automation_execution_id"] = exec_fail
-    p_att_fail["mail_epoch_binding"] = {**p_att["mail_epoch_binding"], "bound_provider_account_id": acct_fail}
-    p_emails_fail = [{**p_emails[0], "bound_provider_account_id": acct_fail, "execution_id": exec_fail}]
-    e_fb = json.dumps(p_emails_fail).encode("utf-8")
-    p_bdir.mkdir(parents=True, exist_ok=True)
-    (p_bdir / "emails.json").write_bytes(e_fb)
-    (p_bdir / "tmtb.json").write_bytes(t_b)
-    p_att_fail["result"] = {
-        **p_att["result"],
-        "hashes": {
-            "input_sha256": mdi._combined_hash([("emails", e_fb), ("tmtb", t_b)]),
-            "emails_sha256": mdi._sha256_bytes(e_fb),
-            "tmtb_sha256": mdi._sha256_bytes(t_b),
-            "digest_source_sha256": None,
-            "tmtb_source_sha256": None,
-        },
-    }
-    (state_root / "attempts" / "AM" / "2026-11-28.json").write_text(json.dumps(p_att_fail), encoding="utf-8")
-    (state_root / "executions" / f"{exec_fail}.json").write_text(
-        json.dumps(
-            {
-                "schema": mdi.SCHEMA,
-                "automation_execution_id": exec_fail,
-                "period": "AM",
-                "prepared_execution_id": p_att_fail["execution_id"],
-                "started_hkt_date": "2026-11-28",
-                "authoritative_date": "2026-11-28",
-                "batch_id": "AM/2026-11-28",
-                "hashes": p_att_fail["result"]["hashes"],
-                "mail_epoch_binding": p_att_fail["mail_epoch_binding"],
-            }
-        ),
-        encoding="utf-8",
-    )
-    q_fail = research_images.enqueue(
-        "sales-notes",
-        "feishu:user:fail-img",
-        "feishu",
-        {"mailbox_key": "user", "bound_provider_account_id": acct_fail, "bound_auth_epoch": 5, "execution_id": exec_fail, "mime_payload": {}},
-        {"mailbox_key": "user", "bound_provider_account_id": acct_fail, "bound_auth_epoch": 5, "execution_id": exec_fail},
-        root=data_root,
-    )
-    q_fail_file = data_root / "state" / "research-images" / "queue" / f"{q_fail['job']}.json"
-
-    orig_unlink = Path.unlink
-    orig_rmtree = shutil.rmtree
-
-    def _fail_some_unlinks(self_p: Path, *a: Any, **k: Any) -> None:
-        if self_p.name in ("2026-11-28.json", f"{exec_fail}.json", q_fail_file.name):
-            raise PermissionError("simulated immutable file")
-        return orig_unlink(self_p, *a, **k)
-
-    def _fail_batch_rmtree(p: Any, *a: Any, **k: Any) -> None:
-        if Path(p) == p_bdir:
-            raise PermissionError("simulated immutable batch dir")
-        return orig_rmtree(p, *a, **k)
-
-    caplog.clear()
-    with caplog.at_level(logging.ERROR):
-        with patch.object(Path, "unlink", _fail_some_unlinks), patch.object(shutil, "rmtree", _fail_batch_rmtree):
-            fail_code, fail_res = await bridge.handle_market_digest_purge_personal_mail(
-                {"provider_account_id": acct_fail, "auth_epoch_upto": 5}
-            )
-    assert fail_code == 500
-    assert fail_res["ok"] is False
-    assert any("ALARM:" in rec.message for rec in caplog.records)
-
-    # Even for the SAME execution_id, next read MUST continue rejecting because purge failed/tombstoned!
-    st_after, body_after = await bridge.handle_market_digest_read(
-        {
-            "automation_execution_id": exec_fail,
-            "period": "AM",
-            "date": "2026-11-28",
-            "offset": 0,
-            "max_chars": 4000,
-        }
-    )
-    assert st_after == 403
-    assert body_after["code"] == "personal_mail_purged"
-    assert "text" not in body_after
-
-    # Image queue ALSO refuses the surviving job for that failed-purge account even with same execution_id!
-    store_fail = research_images.ImageStore(data_root)
-    img_res = research_image_ingest.process(
-        store_fail, source="sales-notes", proxy_ctx={"execution_id": exec_fail}
-    )
-    assert any(
-        j["doc_key"] == "feishu:user:fail-img" and j["reason"] == "personal_mail_purged"
-        for j in img_res["jobs"]
-    )
+    # Digest snapshot filtered to keep only gmail-keep-1
+    snap_after = json.loads(snap_path.read_text(encoding="utf-8"))
+    assert [e["id"] for e in snap_after["emails"]] == ["gmail-keep-1"]
 
 
 @pytest.mark.asyncio
@@ -4453,14 +4337,7 @@ def test_s2_r4_item4_crash_windows_json_before_db_commit_and_public_commit_befor
         "started_unix": 0.0,
         "may_cross_midnight": False,
         "execution_id": exec_a,
-        "owner_automation_execution_id": exec_a,
-        "mail_epoch_binding": {
-            "mode": "user_only",
-            "run_mode": "production",
-            "ingest_backend": "feishu_user_only",
-            "bound_provider_account_id": "ou_win_a",
-            "bound_auth_epoch": 9,
-        },
+        "mail_production_source": "feishu_user_only",
     }
     doc_pre, _r, kind_pre, err_pre = mdi._select_digest(prep_cfg, att_a, None)
     assert doc_pre is None and kind_pre == "error" and err_pre == "uncommitted_mail_batch"
@@ -4950,3 +4827,732 @@ def test_s2_r4_item7_self_test_unsupported_backend_exits_nonzero_json_and_text(
     out_proxy = capsys.readouterr().out
     assert "backend: bogus_proxy_mode" in out_proxy
     assert "[FAIL] backend: unsupported_backend" in out_proxy
+
+
+# ---------------------------------------------------------------------------
+# 10. Step 2 Round 5 Regression Tests (2026-11-28 decision + Items 3a/3b/3d/3e/3f)
+# ---------------------------------------------------------------------------
+
+
+def test_s2_r5_item3a_prepare_to_save_get_finalize_end_to_end_personal_mail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S2 R5 Item 3a: Full flow prepare -> output/save -> output/get -> output/finalize
+    succeeds cleanly for a Feishu personal-mailbox batch because `_bound_inputs` reads by date
+    without execution-ID restrictions."""
+    from datetime import timezone as _tz
+
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+
+    mdi = _load_module("test_mdi_s2_r5_item3a", SCRIPTS_DIR / "market_digest_inputs.py")
+    mdo = _load_module("test_mdo_s2_r5_item3a", SCRIPTS_DIR / "market_digest_outputs.py")
+    cli = _load_module("test_cli_s2_r5_item3a", MD_CLI_PATH)
+    cli.DATA_ROOT = tmp_path
+    cli.WORKSPACE = tmp_path
+    cli.DB_PATH = tmp_path / "skills" / "market-digest" / "vectors.db"
+    cli.DIGEST_OUTPUT_DIR = tmp_path / "skills" / "market-digest" / "output"
+    cli.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cli.DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    fmi = cli.feishu_ingest_helpers()
+
+    # Initialize vectors.db (provides `chunks` + `email_batch_commits`)
+    vconn = cli.init_db()
+    batch_id = "batch_r5_3a_ok"
+    fmi.record_batch_commit(
+        vconn,
+        batch_id=batch_id,
+        ingest_backend="feishu_user_only",
+        bound_provider_account_id="ou_r5_3a",
+        bound_auth_epoch=2,
+        date_str="2026-11-28",
+        period="AM",
+        commit=True,
+    )
+    vconn.close()
+
+    state_root = tmp_path / "input_state"
+    body_root = tmp_path / "body_state"
+    memory_dir = tmp_path / "market_memory"
+    skill_dir = tmp_path / "skills" / "market-digest"
+    (skill_dir / "scripts").mkdir(parents=True, exist_ok=True)
+    (skill_dir / "scripts" / "market_digest_cli.py").write_text("# stub\n", encoding="utf-8")
+    tmtb_script = tmp_path / "tmtb_fetch.py"
+    tmtb_script.write_text("# stub\n", encoding="utf-8")
+
+    # Write committed formal digest JSON produced by a Feishu personal-mailbox shift
+    digest_json = cli.DIGEST_OUTPUT_DIR / "digest_2026-11-28_AM.json"
+    digest_json.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "status": "emails_fetched",
+                "date": "2026-11-28",
+                "period": "AM",
+                "mail_commit": {"ingest_backend": "feishu_user_only", "batch_id": batch_id},
+                "emails": [
+                    {
+                        "id": "feishu:user:r5-3a-1",
+                        "from": "analyst@gs.com",
+                        "subject": "GS Semi Morning Note",
+                        "body": "HBM4 ramp on schedule for 2H26.",
+                        "mailbox_key": "user",
+                        "source_channel": "feishu_user",
+                        "source_account_id": "ou_r5_3a",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    prep_cfg = mdi.PrepareConfig(
+        state_root=state_root,
+        skill_dir=skill_dir,
+        tmtb_script=tmtb_script,
+        python_executable=Path(sys.executable),
+        repo_root=REPO_ROOT,
+        digest_output_dir=cli.DIGEST_OUTPUT_DIR,
+    )
+    now_hkt = datetime(2026, 11, 28, 9, 0, tzinfo=_tz(timedelta(hours=8)))
+    exec_id = str(uuid.uuid4())
+
+    def _stub_runner(
+        argv: list[str],
+        *,
+        env: Mapping[str, str],
+        timeout_seconds: float,
+        stdout_limit_bytes: int,
+        stderr_limit_bytes: int,
+        on_spawn: Any = None,
+        input_bytes: bytes | None = None,
+    ) -> Any:
+        _ = (env, timeout_seconds, stdout_limit_bytes, stderr_limit_bytes, on_spawn, input_bytes)
+        if any("tmtb" in str(a) for a in argv):
+            return mdi.ChildResult(
+                returncode=0,
+                stdout=json.dumps({"ok": True, "count": 0, "new_count": 0, "docs": [], "pending_snippets": []}),
+                stdout_truncated=False,
+                stderr_byte_count=0,
+                stderr_truncated=False,
+                timed_out=False,
+                pid=None,
+                still_running=False,
+            )
+        return mdi.ChildResult(
+            returncode=0,
+            stdout=digest_json.read_text(encoding="utf-8"),
+            stdout_truncated=False,
+            stderr_byte_count=0,
+            stderr_truncated=False,
+            timed_out=False,
+            pid=None,
+            still_running=False,
+        )
+
+    # 1. Prepare binds execution_id to the Feishu personal-mail batch
+    prep_res = mdi.prepare_execution_inputs(
+        prep_cfg,
+        "AM",
+        exec_id,
+        now=now_hkt,
+        runner=_stub_runner,
+        mail_bundle=None,
+    )
+    assert prep_res["ok"] is True
+    assert prep_res["preparation_status"] in ("ready", "ready_degraded")
+    assert prep_res["authoritative_date"] == "2026-11-28"
+
+    # 2. output/save -> output/get -> output/finalize all succeed through `_bound_inputs`!
+    out_cfg = mdo.OutputConfig(
+        input_state_root=state_root,
+        body_state_root=body_root,
+        market_memory_dir=memory_dir,
+        index_db_path=cli.DB_PATH,
+        embedding_model="gemini-embedding-2-preview",
+    )
+    md_body = (
+        "# \U0001f4ca \u5e02\u573a\u6668\u62a5 \u2014 2026-11-28\n\n"
+        "## \U0001f525 \u6838\u5fc3\u89c2\u70b9\n"
+        "- GS: HBM4 ramp on schedule for 2H26.\n\n"
+        "## \U0001f4dd \u6765\u6e90\n"
+        "- GS Semi Morning Note (analyst@gs.com)\n"
+    )
+    saved = mdo.save_output(out_cfg, exec_id, "AM", md_body)
+    assert saved["ok"] is True, saved
+    body_sha = saved["body_sha256"]
+
+    fetched = mdo.get_output(out_cfg, exec_id, "AM", include_body=True)
+    assert fetched["ok"] is True, fetched
+    assert fetched["body_sha256"] == body_sha
+    assert "HBM4 ramp" in fetched["markdown"]
+
+    def _embedder(texts: list[str], _model: str) -> list[list[float]]:
+        return [[0.25, 0.5, 0.75] for _ in texts]
+
+    finalized = mdo.finalize_output(out_cfg, exec_id, "AM", body_sha, embedder=_embedder)
+    assert finalized["ok"] is True, finalized
+    assert finalized["code"] == "finalized"
+    assert (memory_dir / "2026-11-28.md").is_file()
+
+
+def test_s2_r5_item3b_shadow_compare_formal_gmail_output_has_no_feishu_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """S2 R5 Item 3b: Under `shadow_compare` / `shadow_compare_user_only`, formal digest output
+    comes purely from Gmail (`production_source='legacy_gws'`), so the formal snapshot carries NO
+    Feishu `mail_commit` and `_select_digest` treats it as a pure Gmail artifact."""
+    from datetime import timezone as _tz
+    import io
+
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+
+    mdi = _load_module("test_mdi_s2_r5_item3b", SCRIPTS_DIR / "market_digest_inputs.py")
+    cli = _load_module("test_cli_s2_r5_item3b", MD_CLI_PATH)
+    cli.DATA_ROOT = tmp_path
+    cli.WORKSPACE = tmp_path
+    cli.DB_PATH = tmp_path / "skills" / "market-digest" / "vectors.db"
+    cli.DIGEST_OUTPUT_DIR = tmp_path / "skills" / "market-digest" / "output"
+    cli.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cli.DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    fmi = cli.feishu_ingest_helpers()
+    import funda_ai
+
+    today_hkt = datetime.now(_tz(timedelta(hours=8))).strftime("%Y-%m-%d")
+    shadow_desc = {
+        "schema_version": 2,
+        "execution_id": str(uuid.uuid4()),
+        "ingest_backend": "shadow_compare_user_only",
+        "mode": "user_only",
+        "run_mode": "shadow",
+        "production_source": "legacy_gws",
+        "shadow_source": "feishu_user_only",
+        "uds_socket_path": "/tmp/fake-shadow-3b.sock",
+        "session_secret": "s",
+        "has_user_mailbox": True,
+        "has_public_mailbox": False,
+        "bound_provider_account_id": "ou_shadow_3b",
+        "bound_auth_epoch": 1,
+    }
+    fake_proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    fake_proxy.execution_id = shadow_desc["execution_id"]
+    fake_proxy.ingest_backend = "shadow_compare_user_only"
+    fake_proxy.mode = "user_only"
+    fake_proxy.run_mode = "shadow"
+    fake_proxy.production_source = "legacy_gws"
+    fake_proxy.shadow_source = "feishu_user_only"
+    fake_proxy.has_user_mailbox = True
+    fake_proxy.has_public_mailbox = False
+    fake_proxy.bound_provider_account_id = "ou_shadow_3b"
+    fake_proxy.bound_auth_epoch = 1
+    fake_proxy.check_epoch.return_value = None
+    fake_proxy.list_messages.return_value = {"items": [], "has_more": False, "page_token": ""}
+
+    gmail_email = {
+        "id": "gm-shadow-3b",
+        "from": "analyst@gs.com",
+        "subject": "Pure Gmail Formal Note",
+        "date": today_hkt,
+        "body": "GMAIL_FORMAL_BODY_3B",
+        "_mime_payload": {"payload": {"headers": [{"name": "Message-ID", "value": "<gm-3b@gs.com>"}]}},
+    }
+    cli.JSON_MODE = True
+    cfg = {
+        "gmail": {"label_id": "Label_MarketDigest"},
+        "email_sources": {"domains": ["gs.com"], "priority_senders": ["gs"]},
+        "embedding": {"model": "gemini-embedding-2-preview"},
+    }
+    with (
+        patch.object(sys, "stdin", io.StringIO(json.dumps(shadow_desc) + "\n")),
+        patch.object(fmi, "FeishuMailProxyClient", create_autospec(fmi.FeishuMailProxyClient, return_value=fake_proxy)),
+        patch.object(cli, "fetch_new_emails", create_autospec(cli.fetch_new_emails, return_value=[gmail_email])),
+        patch.object(cli, "label_emails", create_autospec(cli.label_emails, return_value=None)),
+        patch.object(cli, "embed_texts", create_autospec(cli.embed_texts, side_effect=lambda texts, _c: [[0.1] * funda_ai.DIMS for _ in texts])),
+        patch.object(cli, "process_image_queue", create_autospec(cli.process_image_queue, return_value={"ok": True, "status": "ok"})),
+        patch.object(cli, "run_funda_index_pending", create_autospec(cli.run_funda_index_pending, return_value={"ok": True, "status": "ok"})),
+    ):
+        cli.cmd_digest(SimpleNamespace(period="AM", hours=12, no_index=False, mail_proxy_stdin=True), cfg)
+
+    out_payload = json.loads(capsys.readouterr().out)
+    assert out_payload["ok"] is True
+    assert "mail_commit" not in out_payload
+    snap_path = cli.DIGEST_OUTPUT_DIR / f"digest_{today_hkt}_AM.json"
+    snap = json.loads(snap_path.read_text(encoding="utf-8"))
+    assert "mail_commit" not in snap
+    assert [e["id"] for e in snap["emails"]] == ["gm-shadow-3b"]
+
+    # Host `_select_digest` classifies `shadow_compare_user_only` formal output as `legacy_gws`
+    # and accepts it WITHOUT requiring a Feishu `email_batch_commits` row!
+    prep_cfg = SimpleNamespace(digest_output_dir=cli.DIGEST_OUTPUT_DIR)
+    att = {
+        "period": "AM",
+        "started_hkt_date": today_hkt,
+        "started_unix": 0.0,
+        "may_cross_midnight": False,
+        "mail_production_source": mdi._mail_production_source(shadow_desc),
+    }
+    assert att["mail_production_source"] == "legacy_gws"
+    doc, _raw, kind, err = mdi._select_digest(prep_cfg, att, None)
+    assert doc is not None and kind == "file" and err is None
+
+
+def test_s2_r5_item3d_commit_after_funda_and_image_queue_and_uncommitted_json_not_merged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """S2 R5 Item 3d:
+    1. `email_batch_commits` is written strictly AFTER `funda-ai` archiving and live image queue
+       publishing (if crash happens right before `record_batch_commit`, `email_batch_commits` is
+       empty while `funda-ai`/queue/JSON may exist, and readers see 0 committed rows).
+    2. Both `cmd_digest` and `cmd_catchup_feishu` refuse to merge an uncommitted prior JSON whose
+       `mail_commit.batch_id` is absent from `email_batch_commits`."""
+    from datetime import timezone as _tz
+    import io
+
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+
+    cli = _load_module("test_cli_s2_r5_item3d", MD_CLI_PATH)
+    cli.DATA_ROOT = tmp_path
+    cli.WORKSPACE = tmp_path
+    cli.DB_PATH = tmp_path / "skills" / "market-digest" / "vectors.db"
+    cli.DIGEST_OUTPUT_DIR = tmp_path / "skills" / "market-digest" / "output"
+    cli.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cli.DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    fmi = cli.feishu_ingest_helpers()
+    import funda_ai
+
+    today_hkt = datetime.now(_tz(timedelta(hours=8))).strftime("%Y-%m-%d")
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+
+    # Part 1: Verify exact ordering via event trace inside `_commit_feishu_production_batch`
+    events: list[str] = []
+    orig_capture = funda_ai.Store.capture
+    orig_queue = cli.queue_feishu_sales_images
+    orig_record_commit = fmi.record_batch_commit
+
+    def _traced_capture(
+        self_store: Any,
+        mail: Any,
+        raw: Any = None,
+        received_at: Any = None,
+        *,
+        enqueue_images: bool = True,
+    ) -> Any:
+        events.append("funda_archive")
+        return orig_capture(self_store, mail, raw=raw, received_at=received_at, enqueue_images=enqueue_images)
+
+    def _traced_queue(email: Any, date_str: str) -> Any:
+        events.append("image_queue_publish")
+        return orig_queue(email, date_str)
+
+    def _traced_commit(
+        conn: sqlite3.Connection,
+        *,
+        batch_id: str,
+        ingest_backend: str,
+        bound_provider_account_id: str = "",
+        bound_auth_epoch: int = 0,
+        execution_id: str = "",
+        date_str: str = "",
+        period: str = "",
+        commit: bool = True,
+    ) -> None:
+        events.append("batch_commit_record")
+        return orig_record_commit(
+            conn,
+            batch_id=batch_id,
+            ingest_backend=ingest_backend,
+            bound_provider_account_id=bound_provider_account_id,
+            bound_auth_epoch=bound_auth_epoch,
+            execution_id=execution_id,
+            date_str=date_str,
+            period=period,
+            commit=commit,
+        )
+
+    funda_eml = _make_eml_bytes(
+        sender="fundaai@substack.com",
+        subject="Funda Order Test",
+        body_text="FUNDA_ORDER_BODY_3D macro view",
+        message_id="<funda-order-3d@substack.com>",
+    )
+    sales_eml = _make_eml_bytes(
+        sender="analyst@gs.com",
+        subject="Sales Order Test",
+        body_text="SALES_ORDER_BODY_3D semi check",
+        message_id="<sales-order-3d@gs.com>",
+        html_body='<html><body><img src="cid:ord1" width="300" height="200"/></body></html>',
+        inline_png_cid="ord1",
+        inline_png_bytes=_make_png_bytes(),
+    )
+    proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy.execution_id = str(uuid.uuid4())
+    proxy.ingest_backend = "feishu_user_only"
+    proxy.mode = "user_only"
+    proxy.run_mode = "production"
+    proxy.bound_provider_account_id = "ou_3d"
+    proxy.bound_auth_epoch = 1
+    proxy.check_epoch.return_value = None
+    proxy.list_messages.return_value = {"items": ["m-funda", "m-sales"], "has_more": False, "page_token": ""}
+    proxy.get_message.side_effect = lambda _mb, mid: {
+        "message_id": mid,
+        "internal_date": str(now_ms),
+        "raw": _make_b64url(funda_eml if mid == "m-funda" else sales_eml),
+        "attachments": [],
+    }
+
+    vec_conn = cli.init_db()
+    out_file = cli.DIGEST_OUTPUT_DIR / f"digest_{today_hkt}_AM.json"
+    cfg = {
+        "email_sources": {"domains": ["gs.com", "substack.com"], "priority_senders": ["gs"]},
+        "embedding": {"model": "gemini-embedding-2-preview"},
+    }
+    with (
+        patch.object(cli, "embed_texts", create_autospec(cli.embed_texts, side_effect=lambda texts, _c: [[0.1] * funda_ai.DIMS for _ in texts])),
+        patch.object(funda_ai.Store, "capture", create_autospec(funda_ai.Store.capture, side_effect=_traced_capture)),
+        patch.object(cli, "queue_feishu_sales_images", create_autospec(cli.queue_feishu_sales_images, side_effect=_traced_queue)),
+        patch.object(fmi, "record_batch_commit", create_autospec(fmi.record_batch_commit, side_effect=_traced_commit)),
+    ):
+        cli._run_feishu_production_mailboxes(
+            proxy=proxy,
+            mailboxes=["user"],
+            config=cfg,
+            date_str=today_hkt,
+            period="AM",
+            out_file=out_file,
+            prior_emails=[],
+            prior_chunks=0,
+            vec_conn=vec_conn,
+        )
+    assert "funda_archive" in events
+    assert "image_queue_publish" in events
+    assert "batch_commit_record" in events
+    assert events.index("funda_archive") < events.index("batch_commit_record")
+    assert events.index("image_queue_publish") < events.index("batch_commit_record")
+    vec_conn.close()
+
+    # Part 2: Uncommitted prior JSON is ignored by BOTH `cmd_digest` AND `cmd_catchup_feishu`!
+    pm_file = cli.DIGEST_OUTPUT_DIR / f"digest_{today_hkt}_PM.json"
+    uncommitted_pm = {
+        "ok": True,
+        "status": "emails_fetched",
+        "date": today_hkt,
+        "period": "PM",
+        "raw_chunks_indexed": 5,
+        "mail_commit": {"ingest_backend": "feishu_user_only", "batch_id": "never_committed_batch_3d"},
+        "emails": [
+            {"id": "feishu:user:ghost-uncommitted", "from": "a@gs.com", "subject": "Ghost", "body": "DO_NOT_MERGE_GHOST"}
+        ],
+    }
+    pm_file.write_text(json.dumps(uncommitted_pm), encoding="utf-8")
+    desc = {
+        "schema_version": 2,
+        "execution_id": str(uuid.uuid4()),
+        "ingest_backend": "feishu_user_only",
+        "mode": "user_only",
+        "run_mode": "production",
+        "production_source": "feishu_user_only",
+        "shadow_source": None,
+        "uds_socket_path": "/tmp/fake-3d.sock",
+        "session_secret": "s",
+        "has_user_mailbox": True,
+        "has_public_mailbox": False,
+        "bound_provider_account_id": "ou_3d",
+        "bound_auth_epoch": 1,
+    }
+    fresh_proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    fresh_proxy.execution_id = desc["execution_id"]
+    fresh_proxy.ingest_backend = "feishu_user_only"
+    fresh_proxy.mode = "user_only"
+    fresh_proxy.run_mode = "production"
+    fresh_proxy.production_source = "feishu_user_only"
+    fresh_proxy.shadow_source = None
+    fresh_proxy.has_user_mailbox = True
+    fresh_proxy.has_public_mailbox = False
+    fresh_proxy.bound_provider_account_id = "ou_3d"
+    fresh_proxy.bound_auth_epoch = 1
+    fresh_proxy.check_epoch.return_value = None
+    fresh_proxy.list_messages.return_value = {"items": [], "has_more": False, "page_token": ""}
+
+    cli.JSON_MODE = True
+    with (
+        patch.object(sys, "stdin", io.StringIO(json.dumps(desc) + "\n")),
+        patch.object(fmi, "FeishuMailProxyClient", create_autospec(fmi.FeishuMailProxyClient, return_value=fresh_proxy)),
+        patch.object(cli, "process_image_queue", create_autospec(cli.process_image_queue, return_value={"ok": True, "status": "ok"})),
+        patch.object(cli, "run_funda_index_pending", create_autospec(cli.run_funda_index_pending, return_value={"ok": True, "status": "ok"})),
+    ):
+        cli.cmd_catchup_feishu(SimpleNamespace(period="PM", mail_proxy_stdin=True), cfg)
+    cu_res = json.loads(capsys.readouterr().out)
+    assert cu_res.get("skipped_prior_reason") == "uncommitted_mail_batch"
+    assert cu_res["caught_up_count"] == 0
+
+    # Also verify `cmd_digest` with a fresh email does NOT merge the uncommitted ghost entry!
+    fresh_pm_eml = _make_eml_bytes(
+        sender="analyst@gs.com",
+        subject="Fresh PM Note",
+        body_text="FRESH_PM_ONLY_3D",
+        message_id="<fresh-pm-3d@gs.com>",
+    )
+    fresh_proxy.list_messages.return_value = {"items": ["pm-fresh-1"], "has_more": False, "page_token": ""}
+    fresh_proxy.get_message.return_value = {
+        "message_id": "pm-fresh-1",
+        "internal_date": str(now_ms + 5000),
+        "raw": _make_b64url(fresh_pm_eml),
+        "attachments": [],
+    }
+    with (
+        patch.object(sys, "stdin", io.StringIO(json.dumps(desc) + "\n")),
+        patch.object(fmi, "FeishuMailProxyClient", create_autospec(fmi.FeishuMailProxyClient, return_value=fresh_proxy)),
+        patch.object(cli, "embed_texts", create_autospec(cli.embed_texts, side_effect=lambda texts, _c: [[0.1] * funda_ai.DIMS for _ in texts])),
+        patch.object(cli, "process_image_queue", create_autospec(cli.process_image_queue, return_value={"ok": True, "status": "ok"})),
+        patch.object(cli, "run_funda_index_pending", create_autospec(cli.run_funda_index_pending, return_value={"ok": True, "status": "ok"})),
+    ):
+        cli.cmd_digest(SimpleNamespace(period="PM", hours=12, no_index=False, mail_proxy_stdin=True), cfg)
+    dig_res = json.loads(capsys.readouterr().out)
+    assert dig_res["ok"] is True
+    pm_after = json.loads(pm_file.read_text(encoding="utf-8"))
+    assert [e["id"] for e in pm_after["emails"]] == ["feishu:user:pm-fresh-1"]
+    assert "DO_NOT_MERGE_GHOST" not in pm_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_s2_r5_item3e_ops_mail_shadow_streak_wires_cron_and_execution_id_outcomes(
+    tmp_path: Path,
+) -> None:
+    """S2 R5 Item 3e: `gws_migration_probe.run_mail_shadow_streak_check` calls
+    `load_market_digest_shift_schedules_and_outcomes` to wire real cron, timezone, and execution
+    terminal states, verifying each shadow report's `execution_id` against DB terminal status."""
+    from contextlib import asynccontextmanager
+
+    probe = _load_module("test_probe_s2_r5_3e", REPO_ROOT / "scripts" / "dalton" / "ops" / "gws_migration_probe.py")
+    fmi = _load_module("test_fmi_s2_r5_3e", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    from src.dalton.database import market_digest as md_db
+
+    # Mon–Fri AM/PM cron schedule in Asia/Shanghai (no Sat/Sun shifts)
+    schedules = [
+        {"period": "AM", "cron_expression": "30 8 * * 1-5", "timezone": "Asia/Shanghai"},
+        {"period": "PM", "cron_expression": "0 17 * * 1-5", "timezone": "Asia/Shanghai"},
+    ]
+    # Mon 2026-11-30 18:00 HKT -> expected recent shifts (newest first):
+    # (2026-11-30 PM, AM), (2026-11-27 PM, AM), (2026-11-26 PM, AM) -> skips Sat/Sun 11-28/11-29!
+    as_of_utc = datetime(2026, 11, 30, 10, 0, tzinfo=UTC)  # 18:00 HKT
+    expected_shifts = [
+        ("2026-11-26", "AM", "exec-1"),
+        ("2026-11-26", "PM", "exec-2"),
+        ("2026-11-27", "AM", "exec-3"),
+        ("2026-11-27", "PM", "exec-4"),
+        ("2026-11-30", "AM", "exec-5"),
+        ("2026-11-30", "PM", "exec-6"),
+    ]
+    rep_dir = fmi.mail_ingest_state_dir(tmp_path) / "shadow_reports"
+    rep_dir.mkdir(parents=True, exist_ok=True)
+    for d, p, eid in expected_shifts:
+        (rep_dir / f"shadow_{d}_{p}.json").write_text(
+            json.dumps(
+                {
+                    "date": d,
+                    "period": p,
+                    "ingest_backend": "shadow_compare",
+                    "execution_id": eid,
+                    "all_green": True,
+                    "shift_succeeded": True,
+                    "shadow_scan_complete": True,
+                    "prod_scan_complete": True,
+                    "failed_reads": 0,
+                    "prod_failed_reads": 0,
+                    "prod_coverage": {"explicit": True, "more_unfetched": False},
+                    "shadow_coverage": {"explicit": True, "more_unfetched": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    outcomes_all_ok = [
+        {"date": d, "period": p, "execution_id": eid, "status": "completed"}
+        for d, p, eid in expected_shifts
+    ]
+
+    @asynccontextmanager
+    async def _noop_pool():
+        yield
+
+    # 1. All 6 cron shifts have matching completed execution_id -> ready_for_cutover=True, exit 0!
+    with (
+        patch.object(probe, "open_probe_db_pool", _noop_pool),
+        patch.object(
+            md_db,
+            "load_market_digest_shift_schedules_and_outcomes",
+            create_autospec(
+                md_db.load_market_digest_shift_schedules_and_outcomes,
+                return_value=(schedules, outcomes_all_ok),
+            ),
+        ) as mock_loader,
+    ):
+        code_ok, payload_ok = await probe.run_mail_shadow_streak_check(
+            required=6,
+            ingest_backend="shadow_compare",
+            as_of=as_of_utc,
+            research_home=tmp_path,
+        )
+    assert mock_loader.call_count == 1
+    assert code_ok == 0, payload_ok
+    assert payload_ok["ready_for_cutover"] is True
+    assert payload_ok["consecutive_green"] == 6
+
+    # 2. If latest shift's execution_id actually FAILED after digest finished, streak MUST break (0, exit 2)!
+    outcomes_latest_failed = [
+        *outcomes_all_ok[:-1],
+        {"date": "2026-11-30", "period": "PM", "execution_id": "exec-6", "status": "failed"},
+    ]
+    with (
+        patch.object(probe, "open_probe_db_pool", _noop_pool),
+        patch.object(
+            md_db,
+            "load_market_digest_shift_schedules_and_outcomes",
+            create_autospec(
+                md_db.load_market_digest_shift_schedules_and_outcomes,
+                return_value=(schedules, outcomes_latest_failed),
+            ),
+        ),
+    ):
+        code_fail, payload_fail = await probe.run_mail_shadow_streak_check(
+            required=6,
+            ingest_backend="shadow_compare",
+            as_of=as_of_utc,
+            research_home=tmp_path,
+        )
+    assert code_fail == 2
+    assert payload_fail["ready_for_cutover"] is False
+    assert payload_fail["consecutive_green"] == 0
+    assert payload_fail["shifts"][-1]["reasons"] == ["execution_failed"]
+
+    # 3. If report's execution_id mismatches the completed DB execution_id -> rejected!
+    outcomes_mismatch = [
+        *outcomes_all_ok[:-1],
+        {"date": "2026-11-30", "period": "PM", "execution_id": "exec-other-999", "status": "completed"},
+    ]
+    with (
+        patch.object(probe, "open_probe_db_pool", _noop_pool),
+        patch.object(
+            md_db,
+            "load_market_digest_shift_schedules_and_outcomes",
+            create_autospec(
+                md_db.load_market_digest_shift_schedules_and_outcomes,
+                return_value=(schedules, outcomes_mismatch),
+            ),
+        ),
+    ):
+        code_mis, payload_mis = await probe.run_mail_shadow_streak_check(
+            required=6,
+            ingest_backend="shadow_compare",
+            as_of=as_of_utc,
+            research_home=tmp_path,
+        )
+    assert code_mis == 2
+    assert payload_mis["consecutive_green"] == 0
+    assert payload_mis["shifts"][-1]["reasons"] == ["execution_id_mismatch"]
+
+
+def test_s2_r5_item3f_self_test_empty_bad_proxy_and_corrupt_config_unified_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """S2 R5 Item 3f: `self-test` routes empty proxy descriptor stdin, invalid proxy descriptor
+    JSON, AND corrupt `config.json` through the unified JSON/text output path with non-zero exit."""
+    import io
+
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    monkeypatch.delenv("DALTON_MAIL_INGEST_BACKEND", raising=False)
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+
+    cli = _load_module("test_cli_s2_r5_item3f", MD_CLI_PATH)
+    cli.DATA_ROOT = tmp_path
+    cli.WORKSPACE = tmp_path
+    cli.CONFIG_PATH = tmp_path / "config.json"
+
+    # Case 1: Corrupt config.json via `main()` in JSON and text modes
+    cli.CONFIG_PATH.write_text("{corrupt json!!!", encoding="utf-8")
+    with patch.object(sys, "argv", ["market_digest_cli.py", "--json", "self-test"]):
+        with pytest.raises(SystemExit) as exc_cfg_json:
+            cli.main()
+    assert exc_cfg_json.value.code == 1
+    out_cfg_json = json.loads(capsys.readouterr().out)
+    assert out_cfg_json["ok"] is False
+    assert out_cfg_json["checks"]["config"]["error_code"] == "config_invalid_json"
+
+    with patch.object(sys, "argv", ["market_digest_cli.py", "self-test"]):
+        with pytest.raises(SystemExit) as exc_cfg_txt:
+            cli.main()
+    assert exc_cfg_txt.value.code == 1
+    out_cfg_txt = capsys.readouterr().out
+    assert "[FAIL] config: config_invalid_json" in out_cfg_txt
+
+    # Write valid config.json for proxy descriptor tests
+    cli.CONFIG_PATH.write_text(
+        json.dumps(
+            {
+                "email_sources": {"domains": ["gs.com"], "priority_senders": ["gs"]},
+                "embedding": {"model": "gemini-embedding-2-preview"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Case 2: Empty `--mail-proxy-stdin` (JSON & text)
+    with (
+        patch.object(sys, "argv", ["market_digest_cli.py", "--json", "self-test", "--mail-proxy-stdin"]),
+        patch.object(sys, "stdin", io.StringIO("")),
+    ):
+        with pytest.raises(SystemExit) as exc_empty_json:
+            cli.main()
+    assert exc_empty_json.value.code == 1
+    out_empty_json = json.loads(capsys.readouterr().out)
+    assert out_empty_json["ok"] is False
+    assert out_empty_json["checks"]["mail_proxy_descriptor"]["error_code"] == "missing_mail_proxy_descriptor"
+
+    with (
+        patch.object(sys, "argv", ["market_digest_cli.py", "self-test", "--mail-proxy-stdin"]),
+        patch.object(sys, "stdin", io.StringIO("   \n")),
+    ):
+        with pytest.raises(SystemExit) as exc_empty_txt:
+            cli.main()
+    assert exc_empty_txt.value.code == 1
+    assert "[FAIL] mail_proxy_descriptor: missing_mail_proxy_descriptor" in capsys.readouterr().out
+
+    # Case 3: Malformed JSON in `--mail-proxy-stdin` (JSON & text)
+    with (
+        patch.object(sys, "argv", ["market_digest_cli.py", "--json", "self-test", "--mail-proxy-stdin"]),
+        patch.object(sys, "stdin", io.StringIO("{bad-proxy-json\n")),
+    ):
+        with pytest.raises(SystemExit) as exc_bad_json:
+            cli.main()
+    assert exc_bad_json.value.code == 1
+    out_bad_json = json.loads(capsys.readouterr().out)
+    assert out_bad_json["ok"] is False
+    assert out_bad_json["checks"]["mail_proxy_descriptor"]["error_code"] == "malformed_mail_proxy_descriptor"
+
+    with (
+        patch.object(sys, "argv", ["market_digest_cli.py", "self-test", "--mail-proxy-stdin"]),
+        patch.object(sys, "stdin", io.StringIO("[1, 2, 3]\n")),
+    ):
+        with pytest.raises(SystemExit) as exc_bad_txt:
+            cli.main()
+    assert exc_bad_txt.value.code == 1
+    assert "[FAIL] mail_proxy_descriptor: malformed_mail_proxy_descriptor" in capsys.readouterr().out

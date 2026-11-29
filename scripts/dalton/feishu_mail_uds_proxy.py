@@ -284,11 +284,18 @@ class FeishuMailReadOnlyUdsProxy:
             self._handle = ""
             self._admin_token = ""
 
-    def _mark_revoked(self) -> None:
+    def _mark_revoked(self, reason: str = "integration_epoch_revoked") -> None:
         with self._state_lock:
+            already = self._revoked
             self._revoked = True
             self._user_token = ""
             self._tenant_token = ""
+        if not already:
+            logger.error(
+                "ALARM: Feishu mail UDS proxy stopped fetch because personal authorization is no longer valid (reason=%s, backend=%s)",
+                reason,
+                self._ingest_backend,
+            )
 
     def _serve_loop(self) -> None:
         srv = self._server_sock

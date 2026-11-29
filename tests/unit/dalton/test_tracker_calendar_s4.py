@@ -1200,6 +1200,7 @@ def test_probe_parser_exposes_drill_prod_check_and_drain() -> None:
         "prod-readonly-check",
         "calendar",
         "drain",
+        "mail-shadow-streak",
     }
 
 

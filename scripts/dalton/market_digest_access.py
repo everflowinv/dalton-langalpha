@@ -64,8 +64,6 @@ _DOCUMENT_KEYS = ("text", "emails", "tmtb_docs", "pending_snippets", "body", "co
 def read_market_digest_page(
     state_root: Path,
     body: Mapping[str, Any],
-    *,
-    automation_execution_id: str | None = None,
 ) -> dict[str, Any]:
     """Return one Unicode page, or a whole-body error with no document text.
 
@@ -87,7 +85,6 @@ def read_market_digest_page(
             parsed["period"],
             date=parsed["date"],
             max_bytes=SOURCE_READ_MAX_BYTES,
-            automation_execution_id=automation_execution_id,
         )
     except PrepareConfigError:
         return _error("config_invalid", "state_root must be an absolute existing directory.")
@@ -217,12 +214,8 @@ def _usable(public: Mapping[str, Any]) -> bool:
 def _failure_code(public: Mapping[str, Any]) -> str:
     status = public.get("preparation_status")
     reason = public.get("reason")
-    if reason in {
-        "integration_epoch_revoked",
-        "personal_mail_requires_same_execution",
-        "personal_mail_purged",
-    }:
-        return str(reason)
+    if reason == "integration_epoch_revoked":
+        return "integration_epoch_revoked"
     if public.get("truncated") is True or status == "content_exceeds_bound":
         return "source_oversize"
     if status == "snapshot_hash_mismatch" or reason in {
@@ -377,31 +370,6 @@ def _metadata(public: Mapping[str, Any], *, period: str, date: str) -> dict[str,
     hashes = _copy_hashes(public.get("hashes"))
     if hashes is not None:
         meta["hashes"] = hashes
-    raw_mb = public.get("mail_epoch_binding")
-    if isinstance(raw_mb, Mapping):
-        mb_mode = _short(raw_mb.get("mode"))
-        mb_run_mode = _short(raw_mb.get("run_mode"))
-        mb_backend = _short(raw_mb.get("ingest_backend"))
-        mb_acct = raw_mb.get("bound_provider_account_id")
-        mb_epoch = raw_mb.get("bound_auth_epoch")
-        if (
-            mb_mode in {"dual_feishu", "user_only", "public_only"}
-            and mb_run_mode in {"shadow", "production"}
-            and mb_backend is not None
-            and isinstance(mb_acct, str)
-            and not _pathlike(mb_acct)
-            and len(mb_acct) <= 200
-            and isinstance(mb_epoch, int)
-            and not isinstance(mb_epoch, bool)
-            and mb_epoch >= 0
-        ):
-            meta["mail_epoch_binding"] = {
-                "mode": mb_mode,
-                "run_mode": mb_run_mode,
-                "ingest_backend": mb_backend,
-                "bound_provider_account_id": mb_acct.strip(),
-                "bound_auth_epoch": mb_epoch,
-            }
     usable = public.get("usable")
     if isinstance(usable, bool):
         meta["usable"] = usable
