@@ -6,11 +6,19 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.dalton.company_identity import reject_company_system_auth
 from src.dalton.coverage import CoverageDataSourceError, list_user_coverage_summary
 from src.dalton.settings import get_dalton_settings
+from src.dalton.watchlist.custom_columns import (
+    CustomColumnNotFoundError,
+    CustomColumnValidationError,
+    create_custom_column,
+    delete_custom_column,
+    list_custom_columns,
+    update_custom_column,
+)
 from src.dalton.watchlist.metrics import WatchlistMetricsService
 from src.dalton.watchlist.policies import (
     DEFAULT_TIER_POLICIES,
@@ -116,6 +124,27 @@ class WatchlistReconcileRequest(BaseModel):
     sync_home: bool = True
 
 
+class CustomColumnCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    slug: str
+    label: str
+    formula_spec: dict[str, Any]
+    description: str | None = None
+    format_type: str = "number"
+    decimals: int = 2
+
+
+class CustomColumnUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str | None = None
+    description: str | None = None
+    format_type: str | None = None
+    decimals: int | None = None
+    formula_spec: dict[str, Any] | None = None
+
+
 @router.get("")
 @handle_api_exceptions("get personal watchlist", logger)
 async def get_watchlist_endpoint(
@@ -129,9 +158,14 @@ async def get_watchlist_endpoint(
         unfinished_jobs = await list_unfinished_reconcile_jobs(uid)
     except Exception:
         unfinished_jobs = []
+    try:
+        custom_cols = await list_custom_columns(uid)
+    except Exception:
+        custom_cols = []
     return {
         **summary,
         "tier_policies": {t: p.to_dict() for t, p in policies.items()},
+        "custom_columns": custom_cols,
         "pending_reconcile_count": len(unfinished_jobs),
     }
 
@@ -141,6 +175,14 @@ async def get_watchlist_endpoint(
 async def get_watchlist_metrics_endpoint(
     user_id: CurrentUserId,
     symbols: str | None = Query(default=None, description="Optional comma-separated ticker filter"),
+    include_custom_columns: bool = Query(
+        default=True,
+        description="Whether to evaluate and include the caller's personal custom columns",
+    ),
+    custom_columns: str | None = Query(
+        default=None,
+        description="Optional comma-separated custom column slugs to evaluate",
+    ),
 ) -> dict[str, Any]:
     uid = str(user_id).strip()
     reject_company_system_auth(uid)
@@ -149,7 +191,116 @@ async def get_watchlist_metrics_endpoint(
         if symbols
         else None
     )
-    return await WatchlistMetricsService().get_metrics_for_user(uid, symbols=sym_list)
+    slug_list = (
+        [s.strip() for s in custom_columns.split(",") if s.strip()]
+        if custom_columns
+        else None
+    )
+    return await WatchlistMetricsService().get_metrics_for_user(
+        uid,
+        symbols=sym_list,
+        include_custom_columns=include_custom_columns,
+        custom_column_slugs=slug_list,
+    )
+
+
+@router.get("/custom-columns")
+@handle_api_exceptions("list personal watchlist custom columns", logger)
+async def list_watchlist_custom_columns_endpoint(
+    user_id: CurrentUserId,
+) -> dict[str, Any]:
+    uid = str(user_id).strip()
+    reject_company_system_auth(uid)
+    cols = await list_custom_columns(uid)
+    return {
+        "ok": True,
+        "user_id": uid,
+        "columns": cols,
+        "count": len(cols),
+    }
+
+
+@router.post("/custom-columns")
+@handle_api_exceptions("create personal watchlist custom column", logger)
+async def create_watchlist_custom_column_endpoint(
+    body: CustomColumnCreateRequest,
+    user_id: CurrentUserId,
+) -> dict[str, Any]:
+    uid = str(user_id).strip()
+    reject_company_system_auth(uid)
+    try:
+        col = await create_custom_column(
+            uid,
+            slug=body.slug,
+            label=body.label,
+            formula_spec=body.formula_spec,
+            description=body.description,
+            format_type=body.format_type,
+            decimals=body.decimals,
+        )
+    except CustomColumnValidationError as exc:
+        status_code = 409 if exc.code == "duplicate_slug" else 400
+        raise HTTPException(
+            status_code=status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    return {"ok": True, "column": col}
+
+
+@router.patch("/custom-columns/{column_id}")
+@handle_api_exceptions("update personal watchlist custom column", logger)
+async def update_watchlist_custom_column_endpoint(
+    column_id: str,
+    body: CustomColumnUpdateRequest,
+    user_id: CurrentUserId,
+) -> dict[str, Any]:
+    uid = str(user_id).strip()
+    reject_company_system_auth(uid)
+    try:
+        col = await update_custom_column(
+            uid,
+            column_id,
+            label=body.label,
+            description=body.description,
+            description_set="description" in body.model_fields_set,
+            format_type=body.format_type,
+            decimals=body.decimals,
+            formula_spec=body.formula_spec,
+        )
+    except CustomColumnNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    except CustomColumnValidationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    return {"ok": True, "column": col}
+
+
+@router.delete("/custom-columns/{column_id}")
+@handle_api_exceptions("delete personal watchlist custom column", logger)
+async def delete_watchlist_custom_column_endpoint(
+    column_id: str,
+    user_id: CurrentUserId,
+) -> dict[str, Any]:
+    uid = str(user_id).strip()
+    reject_company_system_auth(uid)
+    try:
+        return await delete_custom_column(uid, column_id)
+    except CustomColumnNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    except CustomColumnValidationError as exc:
+        status_code = 409 if exc.code == "column_in_use" else 400
+        raise HTTPException(
+            status_code=status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
 
 
 @router.get("/tier-policies")

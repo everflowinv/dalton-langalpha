@@ -1878,9 +1878,13 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("workspace_file_download.py", "download_workspace_file_with_ticket"): CORE_CAPABILITY,  # one-time ticket from download-url
         ("chat_uploads.py", "get_chat_upload_endpoint"): CORE_CAPABILITY,
         ("chat_uploads.py", "cancel_chat_upload_endpoint"): CORE_CAPABILITY,
-        # --- watchlist.py (Personal Watchlist three-tier & outbox reconciler) ---
+        # --- watchlist.py (Personal Watchlist three-tier, custom columns & outbox reconciler) ---
         ("watchlist.py", "get_watchlist_endpoint"): CORE_CAPABILITY,
         ("watchlist.py", "get_watchlist_metrics_endpoint"): CORE_CAPABILITY,
+        ("watchlist.py", "list_watchlist_custom_columns_endpoint"): CORE_CAPABILITY,
+        ("watchlist.py", "create_watchlist_custom_column_endpoint"): CORE_CAPABILITY,
+        ("watchlist.py", "update_watchlist_custom_column_endpoint"): CORE_CAPABILITY,
+        ("watchlist.py", "delete_watchlist_custom_column_endpoint"): CORE_CAPABILITY,
         ("watchlist.py", "get_watchlist_tier_policies_endpoint"): CORE_CAPABILITY,
         ("watchlist.py", "preview_watchlist_tier_policy_endpoint"): CORE_CAPABILITY,
         ("watchlist.py", "update_watchlist_tier_policy_endpoint"): CORE_CAPABILITY,

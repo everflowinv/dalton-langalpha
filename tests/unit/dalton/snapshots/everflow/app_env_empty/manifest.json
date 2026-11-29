@@ -886,7 +886,10 @@
     "report_issue",
     "schedule_wakeup",
     "screen_stocks",
-    "switch_thread_model"
+    "switch_thread_model",
+    "watchlist_apply_table_state",
+    "watchlist_create_custom_column",
+    "watchlist_query_metrics"
   ],
   "main_tools_chief_of_staff": [
     "AskUserQuestion",
@@ -964,7 +967,10 @@
     "report_issue",
     "schedule_wakeup",
     "screen_stocks",
-    "switch_thread_model"
+    "switch_thread_model",
+    "watchlist_apply_table_state",
+    "watchlist_create_custom_column",
+    "watchlist_query_metrics"
   ],
   "mcp_servers": [
     {

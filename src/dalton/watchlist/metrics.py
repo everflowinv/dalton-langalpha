@@ -17,6 +17,15 @@ from src.dalton.watchlist.consensus import (
     WatchlistConsensusAdapter,
     _clear_consensus_cache_for_tests,
 )
+from src.dalton.watchlist.custom_columns import (
+    CustomColumnTimeoutError,
+    CustomColumnValidationError,
+    _clear_custom_column_cache_for_tests,
+    _extract_custom_refs_from_raw,
+    evaluate_custom_columns_async,
+    inspect_columns_requirements,
+    list_custom_columns,
+)
 from src.dalton.watchlist.indicators import compute_symbol_metrics
 
 logger = logging.getLogger(__name__)
@@ -83,9 +92,10 @@ def _get_mcap_semaphore() -> asyncio.Semaphore:
 
 def _clear_metrics_cache_for_tests() -> None:
     global _SNAPSHOT_SEMAPHORE, _SLOW_SNAPSHOT_SEMAPHORE, _BARS_SEMAPHORE, _MCAP_SEMAPHORE
-    for task in list(_INFLIGHT_SNAPSHOTS.values()):
-        if not task.done():
-            task.cancel()
+    for mapping in (_INFLIGHT_SNAPSHOTS, _INFLIGHT_BARS, _INFLIGHT_MCAP):
+        for task in list(mapping.values()):
+            if not task.done():
+                task.cancel()
     _BARS_CACHE.clear()
     _MARKET_CAP_CACHE.clear()
     _SNAPSHOT_CACHE.clear()
@@ -100,6 +110,7 @@ def _clear_metrics_cache_for_tests() -> None:
     _BARS_SEMAPHORE = None
     _MCAP_SEMAPHORE = None
     _clear_consensus_cache_for_tests()
+    _clear_custom_column_cache_for_tests()
 
 
 def _bars_cache_key(
@@ -107,10 +118,14 @@ def _bars_cache_key(
     *,
     provider_name: str = "default",
     split_adjusted: bool = True,
+    min_calendar_days: int = 420,
 ) -> str:
     sym = str(symbol or "").strip().upper()
     prov = str(provider_name or "default").strip().lower()
-    return f"dalton:watchlist:bars:v1:{prov}:adj={int(bool(split_adjusted))}:{sym}"
+    base = f"dalton:watchlist:bars:v1:{prov}:adj={int(bool(split_adjusted))}:{sym}"
+    if min_calendar_days > 420:
+        return f"{base}:days={int(min_calendar_days)}"
+    return base
 
 
 async def _get_redis_cache_client() -> Any:
@@ -157,6 +172,7 @@ async def _read_bars_batch_from_cache(
     *,
     provider_name: str,
     split_adjusted: bool,
+    min_calendar_days: int = 420,
 ) -> dict[str, list[dict[str, Any]]]:
     """Read cached daily bars for many symbols using one pipelined Redis MGET."""
     out: dict[str, list[dict[str, Any]]] = {}
@@ -169,6 +185,7 @@ async def _read_bars_batch_from_cache(
             sym,
             provider_name=provider_name,
             split_adjusted=split_adjusted,
+            min_calendar_days=min_calendar_days,
         )
         mem = _BARS_CACHE.get(ck)
         if mem is not None and (now - mem[0]) < DAILY_BARS_CACHE_TTL_SECONDS and mem[1]:
@@ -301,11 +318,14 @@ async def _fetch_daily_bars_singleflight(
     provider: Any = None,
     provider_name: str = "default",
     split_adjusted: bool = True,
+    min_calendar_days: int = 420,
 ) -> list[dict[str, Any]]:
+    eff_days = max(420, int(min_calendar_days))
     cache_key = _bars_cache_key(
         symbol,
         provider_name=provider_name,
         split_adjusted=split_adjusted,
+        min_calendar_days=eff_days,
     )
     cached = await _read_bars_from_cache(cache_key)
     if cached is not None:
@@ -321,7 +341,7 @@ async def _fetch_daily_bars_singleflight(
             eff_provider = provider
             if eff_provider is None:
                 eff_provider, _, _ = await _resolve_provider_and_key()
-            from_dt = (date.today() - timedelta(days=420)).isoformat()
+            from_dt = (date.today() - timedelta(days=eff_days)).isoformat()
             to_dt = date.today().isoformat()
             bars = await eff_provider.get_daily(
                 symbol,
@@ -353,16 +373,19 @@ def _schedule_bars_warmup(
     provider: Any = None,
     provider_name: str = "default",
     split_adjusted: bool = True,
+    min_calendar_days: int = 420,
 ) -> bool:
     """Kick off bounded background bar warm-up without blocking the HTTP response.
 
     Returns True if warm-up is running (already in flight or newly scheduled),
     False if skipped due to consecutive-failure cooldown.
     """
+    eff_days = max(420, int(min_calendar_days))
     cache_key = _bars_cache_key(
         symbol,
         provider_name=provider_name,
         split_adjusted=split_adjusted,
+        min_calendar_days=eff_days,
     )
     existing_task = _INFLIGHT_BARS.get(cache_key)
     if existing_task is not None and not existing_task.done():
@@ -383,7 +406,7 @@ def _schedule_bars_warmup(
                 eff_provider = provider
                 if eff_provider is None:
                     eff_provider, _, _ = await _resolve_provider_and_key()
-                from_dt = (date.today() - timedelta(days=420)).isoformat()
+                from_dt = (date.today() - timedelta(days=eff_days)).isoformat()
                 to_dt = date.today().isoformat()
                 bars = await eff_provider.get_daily(
                     symbol,
@@ -733,9 +756,14 @@ async def _await_shared_quote_inflight(sym: str, timeout: float) -> dict[str, An
         from src.server.services.cache.quote_cache_service import QuoteCacheService
 
         fut = QuoteCacheService.get_instance()._inflight.get(qkey)
-        if fut is None or fut.done():
+        if fut is None:
             return None
-        row = await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
+        if fut.done():
+            if fut.cancelled() or fut.exception() is not None:
+                return None
+            row = fut.result()
+        else:
+            row = await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
         if isinstance(row, dict) and not row.get("__no_data__"):
             return _pick_valid_snapshot([row], sym)
     except Exception:
@@ -1055,15 +1083,67 @@ class WatchlistMetricsService:
         symbols: Sequence[str] | None = None,
         wait_for_cold: bool = False,
         include_valuation: bool = True,
+        include_custom_columns: bool = True,
+        custom_column_slugs: Sequence[str] | None = None,
+        custom_columns_override: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
         uid = str(user_id or "").strip()
         if not uid:
             raise ValueError("user_id is required")
 
-        rows, mirror_row = await asyncio.gather(
+        async def _safe_load_custom_columns() -> list[dict[str, Any]]:
+            if not include_custom_columns:
+                return []
+            if custom_columns_override is not None:
+                return [dict(c) for c in custom_columns_override]
+            try:
+                return await list_custom_columns(uid)
+            except Exception as exc:
+                logger.debug(
+                    "[WATCHLIST_METRICS] custom columns load skipped for %s: %s",
+                    uid,
+                    exc,
+                )
+                return []
+
+        rows, mirror_row, all_custom_columns = await asyncio.gather(
             coverage_db.list_coverage_rows(uid),
             coverage_db.get_earnings_calendar_mirror(uid),
+            _safe_load_custom_columns(),
         )
+
+        # Select requested custom columns plus any transitive dependencies
+        eval_custom_columns = all_custom_columns
+        output_custom_slugs: list[str] = [
+            str(c["slug"]) for c in all_custom_columns if c.get("slug")
+        ]
+        if custom_column_slugs is not None and all_custom_columns:
+            req_slugs = list(
+                dict.fromkeys(str(s).strip() for s in custom_column_slugs if str(s).strip())
+            )
+            by_slug = {
+                str(c["slug"]): c for c in all_custom_columns if isinstance(c, dict) and c.get("slug")
+            }
+            needed: set[str] = set()
+            stack = [s for s in req_slugs if s in by_slug]
+            while stack:
+                cur_s = stack.pop()
+                if cur_s in needed:
+                    continue
+                needed.add(cur_s)
+                for dep in _extract_custom_refs_from_raw(by_slug[cur_s].get("formula_spec")):
+                    if dep in by_slug and dep not in needed:
+                        stack.append(dep)
+            eval_custom_columns = [c for c in all_custom_columns if c.get("slug") in needed]
+            output_custom_slugs = [s for s in req_slugs if s in by_slug]
+
+        benchmark_syms_set, max_custom_window = inspect_columns_requirements(eval_custom_columns)
+        min_calendar_days = (
+            420
+            if max_custom_window <= 252
+            else max(420, int(max_custom_window * 1.55) + 30)
+        )
+
         rows_by_ticker = {
             str(r["ticker"]).strip().upper(): r
             for r in rows
@@ -1119,6 +1199,7 @@ class WatchlistMetricsService:
                     "pe_fy2": None,
                     "eps_growth_fy2": None,
                     "valuation": unlisted_val,
+                    "custom_columns": {slug: None for slug in output_custom_slugs},
                 }
             else:
                 listed_symbols.append(sym)
@@ -1153,18 +1234,27 @@ class WatchlistMetricsService:
 
         cached_snaps, _ = await _read_shared_snapshots_from_cache(listed_symbols)
         bars_by_sym: dict[str, list[dict[str, Any]]] = {}
+        benchmark_bars_by_sym: dict[str, list[dict[str, Any]]] = {}
+        pending_benchmark_set: set[str] = set()
         bars_warming_set: set[str] = set()
         mcap_warming_set: set[str] = set()
         pending_set: set[str] = set()
         pending_valuation_set: set[str] = set()
+        extra_benchmarks = sorted(benchmark_syms_set - set(listed_symbols))
 
         if not wait_for_cold:
             # Read warm bars caches in one batched MGET and kick off daily-bars &
             # market-cap warmups IMMEDIATELY without waiting for slow snapshots.
+            all_bar_syms = (
+                list(dict.fromkeys([*listed_symbols, *extra_benchmarks]))
+                if extra_benchmarks
+                else listed_symbols
+            )
             bars_by_sym = await _read_bars_batch_from_cache(
-                listed_symbols,
+                all_bar_syms,
                 provider_name=provider_name,
                 split_adjusted=split_adjusted,
+                min_calendar_days=min_calendar_days,
             )
             now_m = time.monotonic()
             for sym in listed_symbols:
@@ -1176,6 +1266,7 @@ class WatchlistMetricsService:
                             provider=provider,
                             provider_name=provider_name,
                             split_adjusted=split_adjusted,
+                            min_calendar_days=min_calendar_days,
                         ):
                             bars_warming_set.add(sym)
                     else:
@@ -1199,6 +1290,22 @@ class WatchlistMetricsService:
                                 user_id=uid,
                             ):
                                 mcap_warming_set.add(sym)
+
+            for b_sym in extra_benchmarks:
+                if b_sym in bars_by_sym:
+                    benchmark_bars_by_sym[b_sym] = bars_by_sym[b_sym]
+                elif provider is not None:
+                    if _schedule_bars_warmup(
+                        b_sym,
+                        user_id=uid,
+                        provider=provider,
+                        provider_name=provider_name,
+                        split_adjusted=split_adjusted,
+                        min_calendar_days=min_calendar_days,
+                    ):
+                        pending_benchmark_set.add(b_sym)
+                else:
+                    pending_benchmark_set.add(b_sym)
 
         snaps, snapshot_pending_set = await _fetch_snapshots_per_symbol(
             listed_symbols,
@@ -1299,6 +1406,8 @@ class WatchlistMetricsService:
                 "valuation": valuation,
             }
 
+        resolved_bars_by_sym: dict[str, list[dict[str, Any]]] = {}
+
         if not wait_for_cold:
             now_post = time.monotonic()
             warm_args: list[tuple[str, list[dict[str, Any]], float | None, str | None]] = []
@@ -1310,6 +1419,7 @@ class WatchlistMetricsService:
                     sym,
                     provider_name=provider_name,
                     split_adjusted=split_adjusted,
+                    min_calendar_days=min_calendar_days,
                 )
                 bars: list[dict[str, Any]] = []
                 if sym in bars_by_sym:
@@ -1324,6 +1434,8 @@ class WatchlistMetricsService:
                         bars = mem_b[1]
                     elif sym in bars_warming_set:
                         pending_set.add(sym)
+
+                resolved_bars_by_sym[sym] = bars
 
                 mcap = (
                     _positive_float(snap.get("market_cap"))
@@ -1344,6 +1456,24 @@ class WatchlistMetricsService:
                         pending_set.add(sym)
 
                 warm_args.append((sym, bars, mcap, mcap_currency))
+
+            for b_sym in extra_benchmarks:
+                if b_sym not in benchmark_bars_by_sym:
+                    b_ck = _bars_cache_key(
+                        b_sym,
+                        provider_name=provider_name,
+                        split_adjusted=split_adjusted,
+                        min_calendar_days=min_calendar_days,
+                    )
+                    mem_b = _BARS_CACHE.get(b_ck)
+                    if (
+                        mem_b is not None
+                        and (now_post - mem_b[0]) < DAILY_BARS_CACHE_TTL_SECONDS
+                        and mem_b[1]
+                    ):
+                        benchmark_bars_by_sym[b_sym] = mem_b[1]
+                        pending_benchmark_set.discard(b_sym)
+
             for sym, payload in await asyncio.gather(
                 *(_assemble_item(*args) for args in warm_args)
             ):
@@ -1357,6 +1487,7 @@ class WatchlistMetricsService:
                     sym,
                     provider_name=provider_name,
                     split_adjusted=split_adjusted,
+                    min_calendar_days=min_calendar_days,
                 )
                 cached_bars = await _read_bars_from_cache(cache_key)
                 if cached_bars is not None:
@@ -1369,11 +1500,14 @@ class WatchlistMetricsService:
                             provider=provider,
                             provider_name=provider_name,
                             split_adjusted=split_adjusted,
+                            min_calendar_days=min_calendar_days,
                         )
                     except Exception as exc:
                         logger.debug("[WATCHLIST_METRICS] bars failed for %s: %s", sym, exc)
                         bars = []
                         pending_set.add(sym)
+
+                resolved_bars_by_sym[sym] = bars
 
                 mcap = (
                     _positive_float(snap.get("market_cap"))
@@ -1400,20 +1534,96 @@ class WatchlistMetricsService:
 
                 return await _assemble_item(sym, bars, mcap, mcap_currency)
 
-            results = await asyncio.gather(*(_compute_one_cold(sym) for sym in listed_symbols))
+            async def _fetch_one_benchmark_cold(b_sym: str) -> tuple[str, list[dict[str, Any]]]:
+                b_ck = _bars_cache_key(
+                    b_sym,
+                    provider_name=provider_name,
+                    split_adjusted=split_adjusted,
+                    min_calendar_days=min_calendar_days,
+                )
+                cached_b = await _read_bars_from_cache(b_ck)
+                if cached_b is not None:
+                    return b_sym, cached_b
+                try:
+                    bars = await _fetch_daily_bars_singleflight(
+                        b_sym,
+                        user_id=uid,
+                        provider=provider,
+                        provider_name=provider_name,
+                        split_adjusted=split_adjusted,
+                        min_calendar_days=min_calendar_days,
+                    )
+                    return b_sym, bars
+                except Exception as exc:
+                    logger.debug("[WATCHLIST_METRICS] benchmark bars failed for %s: %s", b_sym, exc)
+                    pending_benchmark_set.add(b_sym)
+                    return b_sym, []
+
+            results, bench_results = await asyncio.gather(
+                asyncio.gather(*(_compute_one_cold(sym) for sym in listed_symbols)),
+                asyncio.gather(*(_fetch_one_benchmark_cold(b_sym) for b_sym in extra_benchmarks)),
+            )
             for sym, payload in results:
                 items[sym] = payload
+            for b_sym, b_bars in bench_results:
+                if b_bars:
+                    benchmark_bars_by_sym[b_sym] = b_bars
+
+        # Evaluate personal custom columns (strict AST + DAG + 2s timeout + cache isolation)
+        custom_columns_error: str | None = None
+        if eval_custom_columns and listed_symbols:
+            try:
+                # Include benchmark bars from listed_symbols if a benchmark is also in the user's watchlist
+                for b_sym in benchmark_syms_set:
+                    if b_sym not in benchmark_bars_by_sym and b_sym in resolved_bars_by_sym:
+                        benchmark_bars_by_sym[b_sym] = resolved_bars_by_sym[b_sym]
+
+                evaluated = await evaluate_custom_columns_async(
+                    user_id=uid,
+                    columns=eval_custom_columns,
+                    symbols=listed_symbols,
+                    bars_by_symbol=resolved_bars_by_sym,
+                    metrics_by_symbol=items,
+                    benchmark_bars=benchmark_bars_by_sym,
+                    provider_name=provider_name,
+                    price_treatment="split_adjusted" if split_adjusted else "raw",
+                )
+                for sym in listed_symbols:
+                    sym_vals = evaluated.get(sym) or {}
+                    items[sym]["custom_columns"] = {
+                        slug: sym_vals.get(slug) for slug in output_custom_slugs
+                    }
+            except (CustomColumnValidationError, CustomColumnTimeoutError) as exc:
+                custom_columns_error = str(exc)
+                logger.warning(
+                    "[WATCHLIST_METRICS] custom column evaluation skipped for %s: %s",
+                    uid,
+                    exc,
+                )
+                for sym in listed_symbols:
+                    items[sym]["custom_columns"] = {slug: None for slug in output_custom_slugs}
+        else:
+            for sym in listed_symbols:
+                items[sym]["custom_columns"] = {slug: None for slug in output_custom_slugs}
 
         pending_symbols = [sym for sym in listed_symbols if sym in pending_set]
         snapshot_pending_symbols = [sym for sym in listed_symbols if sym in snapshot_pending_set]
         pending_valuation_symbols = [sym for sym in listed_symbols if sym in pending_valuation_set]
+        pending_benchmark_symbols = sorted(pending_benchmark_set)
+
+        out_custom_meta = [
+            c for c in all_custom_columns if c.get("slug") in set(output_custom_slugs)
+        ]
 
         return {
             "ok": True,
             "items": items,
+            "custom_columns": out_custom_meta,
+            "custom_columns_error": custom_columns_error,
             "pending_symbols": pending_symbols,
             "snapshot_pending_symbols": snapshot_pending_symbols,
             "pending_valuation_symbols": pending_valuation_symbols,
+            "pending_benchmark_symbols": pending_benchmark_symbols,
             "summary": _build_full_roster_summary(items, rows_by_ticker),
             "as_of": datetime.now(timezone.utc).isoformat(),
         }

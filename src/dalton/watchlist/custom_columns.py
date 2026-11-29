@@ -1,0 +1,1743 @@
+"""Strongly-typed closed JSON AST engine and per-user CRUD store for Personal Watchlist custom columns (§6.4).
+
+Design invariants:
+- Accepts ONLY the closed Pydantic strict-mode AST union (`series_op`, `col_ref`, `const`, `binary_op`)
+  with `extra="forbid"`. Zero string formula parsing, zero `eval`/`exec`, zero dynamic imports or
+  attribute reflection, zero file or network access inside the interpreter.
+- Hard resource & complexity limits (§6.4 #2):
+  - AST nodes <= 15
+  - AST nesting depth <= 4
+  - `window_days` in [2, 756]
+  - Distinct external benchmarks per formula <= 3
+  - Custom columns per user <= 25
+  - Symbols per evaluation batch <= 500
+  - Total evaluation timeout <= 2.0 seconds
+- Strict per-user isolation: all CRUD, DAG cycle detection, and evaluation filter by `user_id`.
+- Cache key privacy boundary (§6.4 #3):
+  - `is_pure_market_spec == True` -> cross-user shared cache key
+    `(spec_hash, symbol, provider, price_treatment, bar_date)`.
+  - References to custom columns or user-row-enriched columns (`is_pure_market_spec == False`) ->
+    strictly user-bound private cache key `(user_id, effective_spec_hash, symbol, provider, price_treatment, bar_date)`
+    or in-memory synthesis.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import math
+import re
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from typing import Annotated, Any, Literal, Union
+
+import numpy as np
+from psycopg.rows import dict_row
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+from src.dalton.company_identity import is_company_system_user
+from src.dalton.watchlist.indicators import (
+    _bar_close,
+    _bar_date,
+    _bar_high,
+    _bar_low,
+    _bar_volume,
+    _to_float,
+    exchange_timezone_for_symbol,
+    wilder_rsi,
+)
+from src.server.database.pool import get_db_connection
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Hard resource & complexity limits (§6.4 #2)
+# ---------------------------------------------------------------------------
+MAX_AST_NODES = 15
+MAX_AST_DEPTH = 4
+MIN_WINDOW_DAYS = 2
+MAX_WINDOW_DAYS = 756
+MAX_BENCHMARKS_PER_FORMULA = 3
+MAX_CUSTOM_COLUMNS_PER_USER = 25
+MAX_SYMBOLS_PER_EVAL = 500
+MAX_EVAL_TIMEOUT_SECONDS = 2.0
+CONST_ABS_LIMIT = 1e12
+DIV_ZERO_EPSILON = 1e-12
+CUSTOM_COL_CACHE_TTL_SECONDS = 4 * 3600  # 4 hours (aligned with daily bars TTL)
+
+# ---------------------------------------------------------------------------
+# Closed whitelists
+# ---------------------------------------------------------------------------
+BENCHMARK_SERIES_OPS: frozenset[str] = frozenset(
+    {
+        "rolling_corr",
+        "rolling_beta",
+        "relative_return",
+        "relative_rsi",
+    }
+)
+SINGLE_SERIES_OPS: frozenset[str] = frozenset(
+    {
+        "sma_deviation",
+        "ema_deviation",
+        "drawdown_from_high",
+        "rebound_from_low",
+        "realized_volatility",
+        "volume_ratio",
+    }
+)
+ALLOWED_SERIES_OPS: frozenset[str] = BENCHMARK_SERIES_OPS | SINGLE_SERIES_OPS
+ALLOWED_BINARY_OPS: frozenset[str] = frozenset({"add", "sub", "mul", "div"})
+ALLOWED_FORMAT_TYPES: frozenset[str] = frozenset(
+    {"number", "percent", "ratio", "multiple", "currency"}
+)
+
+# Built-in numeric columns strictly derived from public market quotes/bars.
+PURE_MARKET_BUILTIN_COLUMNS: frozenset[str] = frozenset(
+    {
+        "price",
+        "chg_1d",
+        "chg_1w",
+        "chg_1m",
+        "chg_3m",
+        "chg_ytd",
+        "chg_1y",
+        "high_52w",
+        "low_52w",
+        "position_52w",
+        "rsi_14d",
+        "rsi_30d",
+        "vol_ratio_5_20",
+    }
+)
+# Built-in numeric columns that may incorporate user-row overrides (e.g. aliases.adr_ratio / extra.market_cap).
+USER_ENRICHED_BUILTIN_COLUMNS: frozenset[str] = frozenset(
+    {
+        "market_cap",
+        "pe_fy1",
+        "pe_fy2",
+        "eps_growth_fy2",
+    }
+)
+BUILTIN_NUMERIC_COLUMNS: frozenset[str] = (
+    PURE_MARKET_BUILTIN_COLUMNS | USER_ENRICHED_BUILTIN_COLUMNS
+)
+
+CUSTOM_REF_PREFIX = "custom:"
+_SLUG_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_BENCHMARK_RE = re.compile(r"^[A-Z0-9^][A-Z0-9._^-]{0,19}$")
+
+# In-process TTL cache for evaluated custom column values: cache_key -> (monotonic_ts, float_val)
+_CUSTOM_COL_VALUE_CACHE: dict[str, tuple[float, float]] = {}
+
+
+def _clear_custom_column_cache_for_tests() -> None:
+    _CUSTOM_COL_VALUE_CACHE.clear()
+
+
+# ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
+class CustomColumnValidationError(ValueError):
+    """Structured validation error with machine code and actionable Chinese message."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class CustomColumnNotFoundError(LookupError):
+    """Raised when a custom column does not exist under the caller's `user_id`."""
+
+    def __init__(self, message: str = "未找到对应的自定义指标列。") -> None:
+        super().__init__(message)
+        self.code = "column_not_found"
+        self.message = message
+
+
+class CustomColumnTimeoutError(TimeoutError):
+    """Raised when evaluating custom columns exceeds the 2.0-second hard budget."""
+
+    def __init__(self, message: str = "自定义指标列计算超过 2.0 秒超时上限。") -> None:
+        super().__init__(message)
+        self.code = "evaluation_timeout"
+        self.message = message
+
+
+# ---------------------------------------------------------------------------
+# Closed Pydantic strict-mode AST (§6.4 #1)
+# ---------------------------------------------------------------------------
+class SeriesOpNode(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    kind: Literal["series_op"]
+    op: Literal[
+        "rolling_corr",
+        "rolling_beta",
+        "relative_return",
+        "relative_rsi",
+        "sma_deviation",
+        "ema_deviation",
+        "drawdown_from_high",
+        "rebound_from_low",
+        "realized_volatility",
+        "volume_ratio",
+    ]
+    window_days: int
+    benchmark: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_series_op(self) -> SeriesOpNode:
+        if not (MIN_WINDOW_DAYS <= self.window_days <= MAX_WINDOW_DAYS):
+            raise ValueError(
+                f"window_days 必须在 {MIN_WINDOW_DAYS}..{MAX_WINDOW_DAYS} 之间，当前为 {self.window_days}。"
+            )
+        if self.op in BENCHMARK_SERIES_OPS:
+            raw_b = (self.benchmark or "").strip().upper()
+            if not raw_b:
+                raise ValueError(
+                    f"算子 `{self.op}` 必须指定外部基准标的 `benchmark`（例如 `\"TLT\"` 或 `\"SPY\"`）。"
+                )
+            if not _BENCHMARK_RE.match(raw_b):
+                raise ValueError(
+                    f"基准标的 `{self.benchmark}` 格式不合法，仅允许大写字母、数字及 `.` `_` `-` `^`（长度 1..20）。"
+                )
+            self.benchmark = raw_b
+        else:
+            if self.benchmark is not None:
+                raise ValueError(
+                    f"算子 `{self.op}` 不接受外部基准参数 `benchmark`，请省略该字段或设为 null。"
+                )
+        return self
+
+
+class ColRefNode(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    kind: Literal["col_ref"]
+    ref: str
+
+    @model_validator(mode="after")
+    def _validate_col_ref(self) -> ColRefNode:
+        cleaned = self.ref.strip()
+        if not cleaned:
+            raise ValueError("col_ref 的 `ref` 不能为空。")
+        if cleaned in BUILTIN_NUMERIC_COLUMNS:
+            self.ref = cleaned
+            return self
+        if cleaned.startswith(CUSTOM_REF_PREFIX):
+            slug = cleaned[len(CUSTOM_REF_PREFIX) :]
+            if ":" in slug or "/" in slug:
+                raise ValueError(
+                    f"不允许跨用户或带路径前缀的列引用 `{cleaned}`，自定义列引用格式必须为 `custom:<slug>`。"
+                )
+            if not _SLUG_RE.match(slug):
+                raise ValueError(
+                    f"自定义列引用 `{cleaned}` 中的标识 `{slug}` 不合法，须以小写字母开头，仅含小写字母、数字与下划线。"
+                )
+            self.ref = f"{CUSTOM_REF_PREFIX}{slug}"
+            return self
+        raise ValueError(
+            f"不允许引用列 `{cleaned}`。仅支持内置数值列（{', '.join(sorted(BUILTIN_NUMERIC_COLUMNS))}）"
+            "或本人已创建的自定义列 `custom:<slug>`。"
+        )
+
+
+class ConstNode(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    kind: Literal["const"]
+    value: float | int
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def _reject_bool(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("const 节点的 `value` 必须为有限数字，不能为布尔值。")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_const(self) -> ConstNode:
+        num = float(self.value)
+        if not math.isfinite(num):
+            raise ValueError("const 节点的 `value` 必须为有限浮点数（不能为 NaN 或无穷大）。")
+        if abs(num) > CONST_ABS_LIMIT:
+            raise ValueError(
+                f"const 节点的 `value` 超出允许范围 [{-CONST_ABS_LIMIT:g}, {CONST_ABS_LIMIT:g}]。"
+            )
+        self.value = num
+        return self
+
+
+class BinaryOpNode(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    kind: Literal["binary_op"]
+    op: Literal["add", "sub", "mul", "div"]
+    left: ExprNode
+    right: ExprNode
+
+
+ExprNode = Annotated[
+    Union[SeriesOpNode, ColRefNode, ConstNode, BinaryOpNode],
+    Field(discriminator="kind"),
+]
+
+BinaryOpNode.model_rebuild()
+_EXPR_NODE_ADAPTER: TypeAdapter[ExprNode] = TypeAdapter(ExprNode)
+
+
+# ---------------------------------------------------------------------------
+# Metadata validators
+# ---------------------------------------------------------------------------
+def validate_slug(raw_slug: Any) -> str:
+    if not isinstance(raw_slug, str):
+        raise CustomColumnValidationError("invalid_slug", "自定义列标识 `slug` 必须为字符串。")
+    slug = raw_slug.strip()
+    if not _SLUG_RE.match(slug):
+        raise CustomColumnValidationError(
+            "invalid_slug",
+            f"自定义列标识 `{slug}` 不合法：须以小写字母开头，仅含小写字母、数字和下划线，长度 1..64。",
+        )
+    return slug
+
+
+def validate_label(raw_label: Any) -> str:
+    if not isinstance(raw_label, str):
+        raise CustomColumnValidationError("invalid_label", "自定义列显示名称 `label` 必须为字符串。")
+    label = raw_label.strip()
+    if not label or len(label) > 64:
+        raise CustomColumnValidationError(
+            "invalid_label",
+            "自定义列显示名称 `label` 长度须在 1..64 个字符之间。",
+        )
+    return label
+
+
+def validate_format_type(raw_format: Any) -> str:
+    if not isinstance(raw_format, str):
+        raise CustomColumnValidationError(
+            "invalid_format_type",
+            f"format_type 必须为以下值之一：{', '.join(sorted(ALLOWED_FORMAT_TYPES))}。",
+        )
+    fmt = raw_format.strip().lower()
+    if fmt not in ALLOWED_FORMAT_TYPES:
+        raise CustomColumnValidationError(
+            "invalid_format_type",
+            f"不支持的 format_type `{raw_format}`，可选值：{', '.join(sorted(ALLOWED_FORMAT_TYPES))}。",
+        )
+    return fmt
+
+
+def validate_decimals(raw_decimals: Any) -> int:
+    if isinstance(raw_decimals, bool) or not isinstance(raw_decimals, int):
+        raise CustomColumnValidationError("invalid_decimals", "decimals 必须为 0..4 之间的整数。")
+    if not (0 <= raw_decimals <= 4):
+        raise CustomColumnValidationError(
+            "invalid_decimals",
+            f"decimals 必须在 0..4 之间，当前为 {raw_decimals}。",
+        )
+    return raw_decimals
+
+
+def validate_description(raw_desc: Any) -> str | None:
+    if raw_desc is None:
+        return None
+    if not isinstance(raw_desc, str):
+        raise CustomColumnValidationError("invalid_description", "description 必须为字符串或 null。")
+    text = raw_desc.strip()
+    if len(text) > 500:
+        raise CustomColumnValidationError("invalid_description", "description 长度不能超过 500 个字符。")
+    return text or None
+
+
+# ---------------------------------------------------------------------------
+# Parsed AST metadata & cache key construction (§6.4 #3)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ParsedFormulaSpec:
+    ast: ExprNode
+    canonical_spec: dict[str, Any]
+    spec_hash: str
+    node_count: int
+    depth: int
+    benchmarks: tuple[str, ...]
+    max_window_days: int
+    builtin_refs: tuple[str, ...]
+    custom_refs: tuple[str, ...]
+    is_pure_market_spec: bool
+
+
+_RAW_RECURSION_GUARD_DEPTH = 64
+
+
+def _check_raw_nesting_depth(raw: Any, max_depth: int = _RAW_RECURSION_GUARD_DEPTH) -> None:
+    """Iterative pre-check against adversarially deep payloads before Pydantic recursion."""
+    if not isinstance(raw, Mapping):
+        raise CustomColumnValidationError(
+            "invalid_spec",
+            "formula_spec 必须为 JSON 对象（包含 kind 字段的表达式节点）。",
+        )
+    stack: list[tuple[Any, int]] = [(raw, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > max_depth:
+            raise CustomColumnValidationError(
+                "ast_too_deep",
+                f"表达式树嵌套深度超过上限 {MAX_AST_DEPTH} 层。",
+            )
+        if isinstance(node, Mapping):
+            for child_key in ("left", "right"):
+                if child_key in node and isinstance(node[child_key], Mapping):
+                    stack.append((node[child_key], depth + 1))
+
+
+def _format_pydantic_error(exc: ValidationError) -> CustomColumnValidationError:
+    errors = exc.errors()
+    if not errors:
+        return CustomColumnValidationError("invalid_spec", "formula_spec 校验失败。")
+    first = errors[0]
+    err_type = str(first.get("type") or "")
+    loc_parts = [str(p) for p in (first.get("loc") or ())]
+    loc = ".".join(loc_parts)
+    msg = str(first.get("msg") or "格式不合法")
+    if err_type == "extra_forbidden":
+        return CustomColumnValidationError(
+            "invalid_spec",
+            f"formula_spec 包含未允许的未知字段 `{loc}`（仅允许封闭节点字段）。",
+        )
+    if "window_days" in loc_parts or "window_days" in msg:
+        return CustomColumnValidationError("invalid_window_days", msg.removeprefix("Value error, "))
+    if "benchmark" in loc_parts or "benchmark" in msg:
+        return CustomColumnValidationError("invalid_benchmark", msg.removeprefix("Value error, "))
+    if "跨用户" in msg:
+        return CustomColumnValidationError(
+            "cross_user_or_unknown_col_ref", msg.removeprefix("Value error, ")
+        )
+    if "ref" in loc_parts or "col_ref" in msg:
+        return CustomColumnValidationError("invalid_col_ref", msg.removeprefix("Value error, "))
+    clean_msg = msg.removeprefix("Value error, ")
+    detail = f"字段 `{loc}` 校验失败：{clean_msg}" if loc else f"formula_spec 校验失败：{clean_msg}"
+    return CustomColumnValidationError("invalid_spec", detail)
+
+
+def _walk_ast(
+    node: ExprNode,
+) -> tuple[int, int, set[str], int, set[str], set[str]]:
+    """Return (node_count, depth, benchmarks, max_window_days, builtin_refs, custom_refs)."""
+    if isinstance(node, SeriesOpNode):
+        benchmarks = {node.benchmark} if node.benchmark else set()
+        return 1, 1, benchmarks, node.window_days, set(), set()
+    if isinstance(node, ColRefNode):
+        if node.ref.startswith(CUSTOM_REF_PREFIX):
+            return 1, 1, set(), 0, set(), {node.ref[len(CUSTOM_REF_PREFIX) :]}
+        return 1, 1, set(), 0, {node.ref}, set()
+    if isinstance(node, ConstNode):
+        return 1, 1, set(), 0, set(), set()
+    if isinstance(node, BinaryOpNode):
+        lc, ld, lb, lw, lbi, lcu = _walk_ast(node.left)
+        rc, rd, rb, rw, rbi, rcu = _walk_ast(node.right)
+        return (
+            1 + lc + rc,
+            1 + max(ld, rd),
+            lb | rb,
+            max(lw, rw),
+            lbi | rbi,
+            lcu | rcu,
+        )
+    raise CustomColumnValidationError("invalid_spec", "未知表达式节点类型。")
+
+
+def _extract_custom_refs_from_raw(raw_spec: Any) -> set[str]:
+    """Best-effort extract `custom:<slug>` refs from an already-stored spec dict."""
+    refs: set[str] = set()
+    stack: list[Any] = [raw_spec]
+    while stack:
+        cur = stack.pop()
+        if not isinstance(cur, Mapping):
+            continue
+        if cur.get("kind") == "col_ref":
+            r = str(cur.get("ref") or "").strip()
+            if r.startswith(CUSTOM_REF_PREFIX):
+                refs.add(r[len(CUSTOM_REF_PREFIX) :])
+        if "left" in cur:
+            stack.append(cur["left"])
+        if "right" in cur:
+            stack.append(cur["right"])
+    return refs
+
+
+def detect_dag_and_toposort(
+    deps_by_slug: Mapping[str, Sequence[str] | set[str]],
+) -> list[str]:
+    """Validate DAG acyclicity and return topological evaluation order (dependencies first).
+
+    Raises ``CustomColumnValidationError("circular_reference", ...)`` if any cycle exists.
+    """
+    state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=visited
+    order: list[str] = []
+    path: list[str] = []
+
+    def _dfs(node: str) -> None:
+        st = state.get(node, 0)
+        if st == 2:
+            return
+        if st == 1:
+            idx = path.index(node) if node in path else 0
+            cycle = path[idx:] + [node]
+            raise CustomColumnValidationError(
+                "circular_reference",
+                f"检测到自定义列循环引用：{' -> '.join(cycle)}。",
+            )
+        state[node] = 1
+        path.append(node)
+        for dep in sorted(deps_by_slug.get(node, ())):
+            if dep in deps_by_slug:
+                _dfs(dep)
+        path.pop()
+        state[node] = 2
+        order.append(node)
+
+    for slug in sorted(deps_by_slug.keys()):
+        if state.get(slug, 0) == 0:
+            _dfs(slug)
+    return order
+
+
+def build_custom_column_cache_key(
+    *,
+    spec_hash: str,
+    symbol: str,
+    provider: str = "default",
+    price_treatment: str = "split_adjusted",
+    bar_date: str,
+    is_pure_market_spec: bool,
+    user_id: str | None = None,
+) -> str:
+    """Build Redis/memory cache key enforcing §6.4 #3 privacy isolation.
+
+    - Pure public market spec (`is_pure_market_spec=True`): cross-user shared key
+      `dalton:watchlist:custom_col:public:v1:{spec_hash}:{symbol}:{provider}:{price_treatment}:{bar_date}`.
+    - Private/user-dependent spec (`is_pure_market_spec=False`): strictly user-scoped key
+      `dalton:watchlist:custom_col:private:v1:{user_id}:{spec_hash}:{symbol}:{provider}:{price_treatment}:{bar_date}`.
+    """
+    sym = str(symbol or "").strip().upper()
+    prov = str(provider or "default").strip().lower()
+    pt = str(price_treatment or "split_adjusted").strip().lower()
+    bdate = str(bar_date or "none").strip()
+    sh = str(spec_hash or "").strip().lower()
+    if not sh or not sym:
+        raise ValueError("spec_hash and symbol are required to build custom column cache key")
+    if is_pure_market_spec:
+        return f"dalton:watchlist:custom_col:public:v1:{sh}:{sym}:{prov}:{pt}:{bdate}"
+    uid = str(user_id or "").strip()
+    if not uid:
+        raise ValueError("user_id is required for private custom column cache key")
+    return f"dalton:watchlist:custom_col:private:v1:{uid}:{sh}:{sym}:{prov}:{pt}:{bdate}"
+
+
+# ---------------------------------------------------------------------------
+# Parsed bar series & pure Python/NumPy indicator functions (§6.4 #1)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class _ParsedBarSeries:
+    dates: tuple[date | None, ...]
+    closes: np.ndarray
+    highs: np.ndarray
+    lows: np.ndarray
+    volumes: np.ndarray
+    date_to_index: dict[date, int]
+    bar_date_iso: str
+
+
+def _quick_bar_date_iso(
+    bars: Sequence[Mapping[str, Any]],
+    *,
+    symbol: str | None = None,
+) -> str:
+    """O(1) extraction of the latest bar's trade date tag for fast cache-key lookup."""
+    if not bars:
+        return "none"
+    tz = exchange_timezone_for_symbol(symbol)
+    for bar in reversed(bars):
+        c = _bar_close(bar)
+        if c is None or c <= 0:
+            continue
+        dt = _bar_date(bar, tz=tz)
+        if dt is not None:
+            return dt.isoformat()
+        return f"len{len(bars)}"
+    return "none"
+
+
+def _parse_bar_series(
+    bars: Sequence[Mapping[str, Any]],
+    *,
+    symbol: str | None = None,
+    latest_price: float | None = None,
+    day_high: float | None = None,
+    day_low: float | None = None,
+) -> _ParsedBarSeries:
+    tz = exchange_timezone_for_symbol(symbol)
+    raw_rows: list[tuple[date | None, float, float, float, float]] = []
+    for bar in bars or ():
+        c = _bar_close(bar)
+        if c is None or c <= 0:
+            continue
+        dt = _bar_date(bar, tz=tz)
+        h = _bar_high(bar)
+        lo = _bar_low(bar)
+        v = _bar_volume(bar)
+        raw_rows.append(
+            (
+                dt,
+                c,
+                h if (h is not None and h > 0) else c,
+                lo if (lo is not None and lo > 0) else c,
+                v if (v is not None and v >= 0) else math.nan,
+            )
+        )
+
+    if raw_rows and all(r[0] is not None for r in raw_rows):
+        by_dt: dict[date, tuple[date | None, float, float, float, float]] = {}
+        for r in raw_rows:
+            assert r[0] is not None
+            by_dt[r[0]] = r
+        parsed = [by_dt[d] for d in sorted(by_dt.keys())]
+    else:
+        parsed = raw_rows
+
+    if not parsed:
+        empty = np.empty(0, dtype=np.float64)
+        return _ParsedBarSeries(
+            dates=(),
+            closes=empty,
+            highs=empty,
+            lows=empty,
+            volumes=empty,
+            date_to_index={},
+            bar_date_iso="none",
+        )
+
+    dates = tuple(r[0] for r in parsed)
+    closes = np.array([r[1] for r in parsed], dtype=np.float64)
+    highs = np.array([r[2] for r in parsed], dtype=np.float64)
+    lows = np.array([r[3] for r in parsed], dtype=np.float64)
+    volumes = np.array([r[4] for r in parsed], dtype=np.float64)
+
+    lp = _to_float(latest_price)
+    if lp is not None and lp > 0:
+        closes[-1] = lp
+    dh = _to_float(day_high)
+    if dh is not None and dh > highs[-1]:
+        highs[-1] = dh
+    dl = _to_float(day_low)
+    if dl is not None and dl > 0 and dl < lows[-1]:
+        lows[-1] = dl
+
+    d2i: dict[date, int] = {}
+    for idx, d in enumerate(dates):
+        if d is not None:
+            d2i[d] = idx
+
+    last_dt = dates[-1]
+    bar_date_iso = last_dt.isoformat() if last_dt is not None else f"len{len(parsed)}"
+    return _ParsedBarSeries(
+        dates=dates,
+        closes=closes,
+        highs=highs,
+        lows=lows,
+        volumes=volumes,
+        date_to_index=d2i,
+        bar_date_iso=bar_date_iso,
+    )
+
+
+def _align_closes(
+    sym_series: _ParsedBarSeries,
+    bench_series: _ParsedBarSeries | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Align symbol and benchmark positive close series by common trade date."""
+    if bench_series is None or len(sym_series.closes) == 0 or len(bench_series.closes) == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty
+
+    if sym_series.date_to_index and bench_series.date_to_index:
+        common_dates = sorted(
+            set(sym_series.date_to_index.keys()) & set(bench_series.date_to_index.keys())
+        )
+        if not common_dates:
+            empty = np.empty(0, dtype=np.float64)
+            return empty, empty
+        s_idx = [sym_series.date_to_index[d] for d in common_dates]
+        b_idx = [bench_series.date_to_index[d] for d in common_dates]
+        return sym_series.closes[s_idx], bench_series.closes[b_idx]
+
+    # Fallback when synthetic bars have no dates: align tails by length
+    n = min(len(sym_series.closes), len(bench_series.closes))
+    return sym_series.closes[-n:], bench_series.closes[-n:]
+
+
+def _finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _op_rolling_corr(
+    sym_series: _ParsedBarSeries,
+    window_days: int,
+    bench_series: _ParsedBarSeries | None,
+) -> float | None:
+    sc, bc = _align_closes(sym_series, bench_series)
+    if len(sc) < window_days + 1:
+        return None
+    sc_w = sc[-(window_days + 1) :]
+    bc_w = bc[-(window_days + 1) :]
+    if np.any(sc_w <= 0) or np.any(bc_w <= 0):
+        return None
+    rs = np.diff(sc_w) / sc_w[:-1]
+    rb = np.diff(bc_w) / bc_w[:-1]
+    rs_c = rs - np.mean(rs)
+    rb_c = rb - np.mean(rb)
+    denom = float(np.sqrt(np.sum(rs_c * rs_c) * np.sum(rb_c * rb_c)))
+    if denom < DIV_ZERO_EPSILON or not math.isfinite(denom):
+        return None
+    corr = float(np.sum(rs_c * rb_c)) / denom
+    if not math.isfinite(corr):
+        return None
+    return max(-1.0, min(1.0, corr))
+
+
+def _op_rolling_beta(
+    sym_series: _ParsedBarSeries,
+    window_days: int,
+    bench_series: _ParsedBarSeries | None,
+) -> float | None:
+    sc, bc = _align_closes(sym_series, bench_series)
+    if len(sc) < window_days + 1:
+        return None
+    sc_w = sc[-(window_days + 1) :]
+    bc_w = bc[-(window_days + 1) :]
+    if np.any(sc_w <= 0) or np.any(bc_w <= 0):
+        return None
+    rs = np.diff(sc_w) / sc_w[:-1]
+    rb = np.diff(bc_w) / bc_w[:-1]
+    rb_c = rb - np.mean(rb)
+    var_b = float(np.sum(rb_c * rb_c))
+    if var_b < DIV_ZERO_EPSILON or not math.isfinite(var_b):
+        return None
+    rs_c = rs - np.mean(rs)
+    return _finite_float(float(np.sum(rs_c * rb_c)) / var_b)
+
+
+def _op_relative_return(
+    sym_series: _ParsedBarSeries,
+    window_days: int,
+    bench_series: _ParsedBarSeries | None,
+) -> float | None:
+    sc, bc = _align_closes(sym_series, bench_series)
+    if len(sc) < window_days + 1:
+        return None
+    s_base = float(sc[-(window_days + 1)])
+    b_base = float(bc[-(window_days + 1)])
+    if s_base <= 0 or b_base <= 0:
+        return None
+    sym_ret = (float(sc[-1]) / s_base) - 1.0
+    bench_ret = (float(bc[-1]) / b_base) - 1.0
+    return _finite_float((sym_ret - bench_ret) * 100.0)
+
+
+def _op_relative_rsi(
+    sym_series: _ParsedBarSeries,
+    window_days: int,
+    bench_series: _ParsedBarSeries | None,
+) -> float | None:
+    """Wilder RSI of the aligned relative-strength ratio series ``symbol_close / benchmark_close``."""
+    sc, bc = _align_closes(sym_series, bench_series)
+    if len(sc) < window_days + 1:
+        return None
+    if np.any(bc <= 0):
+        return None
+    ratio = sc / bc
+    return _finite_float(wilder_rsi(ratio.tolist(), window_days))
+
+
+def _op_sma_deviation(
+    sym_series: _ParsedBarSeries,
+    window_days: int,
+    _bench_series: _ParsedBarSeries | None,
+) -> float | None:
+    closes = sym_series.closes
+    if len(closes) < window_days:
+        return None
+    sma = float(np.mean(closes[-window_days:]))
+    if sma < DIV_ZERO_EPSILON or not math.isfinite(sma):
+        return None
+    return _finite_float(((float(closes[-1]) / sma) - 1.0) * 100.0)
+
+
+def _op_ema_deviation(
+    sym_series: _ParsedBarSeries,
+    window_days: int,
+    _bench_series: _ParsedBarSeries | None,
+) -> float | None:
+    closes = sym_series.closes
+    if len(closes) < window_days:
+        return None
+    alpha = 2.0 / (window_days + 1.0)
+    ema = float(np.mean(closes[:window_days]))
+    for val in closes[window_days:]:
+        ema = alpha * float(val) + (1.0 - alpha) * ema
+    if ema < DIV_ZERO_EPSILON or not math.isfinite(ema):
+        return None
+    return _finite_float(((float(closes[-1]) / ema) - 1.0) * 100.0)
+
+
+def _op_drawdown_from_high(
+    sym_series: _ParsedBarSeries,
+    window_days: int,
+    _bench_series: _ParsedBarSeries | None,
+) -> float | None:
+    if len(sym_series.closes) < 2:
+        return None
+    window_highs = sym_series.highs[-window_days:]
+    peak = float(np.max(window_highs))
+    if peak < DIV_ZERO_EPSILON or not math.isfinite(peak):
+        return None
+    current = float(sym_series.closes[-1])
+    return _finite_float(((current / peak) - 1.0) * 100.0)
+
+
+def _op_rebound_from_low(
+    sym_series: _ParsedBarSeries,
+    window_days: int,
+    _bench_series: _ParsedBarSeries | None,
+) -> float | None:
+    if len(sym_series.closes) < 2:
+        return None
+    window_lows = sym_series.lows[-window_days:]
+    trough = float(np.min(window_lows))
+    if trough < DIV_ZERO_EPSILON or not math.isfinite(trough):
+        return None
+    current = float(sym_series.closes[-1])
+    return _finite_float(((current / trough) - 1.0) * 100.0)
+
+
+def _op_realized_volatility(
+    sym_series: _ParsedBarSeries,
+    window_days: int,
+    _bench_series: _ParsedBarSeries | None,
+) -> float | None:
+    closes = sym_series.closes
+    if len(closes) < window_days + 1:
+        return None
+    tail = closes[-(window_days + 1) :]
+    if np.any(tail <= 0):
+        return None
+    log_rets = np.diff(np.log(tail))
+    std = float(np.std(log_rets, ddof=1))
+    return _finite_float(std * math.sqrt(252.0) * 100.0)
+
+
+def _op_volume_ratio(
+    sym_series: _ParsedBarSeries,
+    window_days: int,
+    _bench_series: _ParsedBarSeries | None,
+) -> float | None:
+    vols = sym_series.volumes
+    valid = vols[np.isfinite(vols) & (vols >= 0)]
+    if len(valid) < window_days:
+        return None
+    short_w = max(1, min(5, window_days // 4))
+    long_avg = float(np.mean(valid[-window_days:]))
+    if long_avg < DIV_ZERO_EPSILON or not math.isfinite(long_avg):
+        return None
+    short_avg = float(np.mean(valid[-short_w:]))
+    return _finite_float(short_avg / long_avg)
+
+
+# Fixed pure-function dispatch tables (zero reflection / eval / dynamic import)
+_SERIES_OP_TABLE: dict[
+    str,
+    Callable[[_ParsedBarSeries, int, _ParsedBarSeries | None], float | None],
+] = {
+    "rolling_corr": _op_rolling_corr,
+    "rolling_beta": _op_rolling_beta,
+    "relative_return": _op_relative_return,
+    "relative_rsi": _op_relative_rsi,
+    "sma_deviation": _op_sma_deviation,
+    "ema_deviation": _op_ema_deviation,
+    "drawdown_from_high": _op_drawdown_from_high,
+    "rebound_from_low": _op_rebound_from_low,
+    "realized_volatility": _op_realized_volatility,
+    "volume_ratio": _op_volume_ratio,
+}
+
+
+def _bin_add(a: float, b: float) -> float | None:
+    return _finite_float(a + b)
+
+
+def _bin_sub(a: float, b: float) -> float | None:
+    return _finite_float(a - b)
+
+
+def _bin_mul(a: float, b: float) -> float | None:
+    return _finite_float(a * b)
+
+
+def _bin_div(a: float, b: float) -> float | None:
+    if not math.isfinite(b) or abs(b) < DIV_ZERO_EPSILON:
+        return None
+    return _finite_float(a / b)
+
+
+_BINARY_OP_TABLE: dict[str, Callable[[float, float], float | None]] = {
+    "add": _bin_add,
+    "sub": _bin_sub,
+    "mul": _bin_mul,
+    "div": _bin_div,
+}
+
+
+# ---------------------------------------------------------------------------
+# CustomColumnEngine
+# ---------------------------------------------------------------------------
+class CustomColumnEngine:
+    """Strict AST validator, DAG checker, and pure-function evaluator for custom columns (§6.4)."""
+
+    @staticmethod
+    def validate_spec(
+        raw_spec: Any,
+        *,
+        user_id: str | None = None,
+        existing_columns: Sequence[Mapping[str, Any]] | None = None,
+        self_slug: str | None = None,
+    ) -> ParsedFormulaSpec:
+        """Strictly validate ``raw_spec`` against closed JSON AST, resource limits, and per-user DAG."""
+        _check_raw_nesting_depth(raw_spec, _RAW_RECURSION_GUARD_DEPTH)
+        try:
+            ast = _EXPR_NODE_ADAPTER.validate_python(raw_spec)
+        except ValidationError as exc:
+            raise _format_pydantic_error(exc) from exc
+
+        node_count, depth, benchmarks, max_window_days, builtin_refs, custom_refs = _walk_ast(ast)
+
+        if node_count > MAX_AST_NODES:
+            raise CustomColumnValidationError(
+                "ast_too_many_nodes",
+                f"表达式节点总数为 {node_count}，超过上限 {MAX_AST_NODES} 个。",
+            )
+        if depth > MAX_AST_DEPTH:
+            raise CustomColumnValidationError(
+                "ast_too_deep",
+                f"表达式嵌套深度为 {depth}，超过上限 {MAX_AST_DEPTH} 层。",
+            )
+        if len(benchmarks) > MAX_BENCHMARKS_PER_FORMULA:
+            raise CustomColumnValidationError(
+                "too_many_benchmarks",
+                f"单公式引用的外部基准标的数为 {len(benchmarks)}（{', '.join(sorted(benchmarks))}），"
+                f"超过上限 {MAX_BENCHMARKS_PER_FORMULA} 个。",
+            )
+
+        uid = str(user_id or "").strip()
+        if existing_columns is not None:
+            by_slug: dict[str, Mapping[str, Any]] = {}
+            for col in existing_columns:
+                col_uid = str(col.get("user_id") or "").strip()
+                if uid and col_uid and col_uid != uid:
+                    raise CustomColumnValidationError(
+                        "cross_user_or_unknown_col_ref",
+                        "不允许跨用户访问或引用其他成员的自定义指标列。",
+                    )
+                c_slug = str(col.get("slug") or "").strip()
+                if c_slug:
+                    by_slug[c_slug] = col
+
+            if self_slug and self_slug in custom_refs:
+                raise CustomColumnValidationError(
+                    "circular_reference",
+                    f"自定义列 `{self_slug}` 不能引用自身。",
+                )
+            for dep_slug in sorted(custom_refs):
+                if dep_slug not in by_slug:
+                    raise CustomColumnValidationError(
+                        "cross_user_or_unknown_col_ref",
+                        f"引用的自定义列 `custom:{dep_slug}` 不存在或不属于当前用户。",
+                    )
+
+            deps_graph: dict[str, set[str]] = {
+                s: _extract_custom_refs_from_raw(c.get("formula_spec"))
+                for s, c in by_slug.items()
+            }
+            target_key = self_slug or "__candidate__"
+            deps_graph[target_key] = set(custom_refs)
+            detect_dag_and_toposort(deps_graph)
+        elif self_slug and self_slug in custom_refs:
+            raise CustomColumnValidationError(
+                "circular_reference",
+                f"自定义列 `{self_slug}` 不能引用自身。",
+            )
+
+        canonical_spec = ast.model_dump(mode="json")
+        canonical_json = json.dumps(
+            canonical_spec,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        spec_hash = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+        is_pure = (not custom_refs) and all(
+            ref in PURE_MARKET_BUILTIN_COLUMNS for ref in builtin_refs
+        )
+
+        return ParsedFormulaSpec(
+            ast=ast,
+            canonical_spec=canonical_spec,
+            spec_hash=spec_hash,
+            node_count=node_count,
+            depth=depth,
+            benchmarks=tuple(sorted(benchmarks)),
+            max_window_days=max_window_days,
+            builtin_refs=tuple(sorted(builtin_refs)),
+            custom_refs=tuple(sorted(custom_refs)),
+            is_pure_market_spec=is_pure,
+        )
+
+    @classmethod
+    def _eval_node(
+        cls,
+        node: ExprNode,
+        *,
+        sym_series: _ParsedBarSeries,
+        benchmark_series: Mapping[str, _ParsedBarSeries],
+        builtin_values: Mapping[str, Any],
+        custom_values: Mapping[str, float | None],
+        deadline: float,
+    ) -> float | None:
+        if time.monotonic() > deadline:
+            raise CustomColumnTimeoutError()
+
+        if isinstance(node, ConstNode):
+            return float(node.value)
+
+        if isinstance(node, ColRefNode):
+            if node.ref.startswith(CUSTOM_REF_PREFIX):
+                slug = node.ref[len(CUSTOM_REF_PREFIX) :]
+                return _finite_float(custom_values.get(slug))
+            return _finite_float(builtin_values.get(node.ref))
+
+        if isinstance(node, SeriesOpNode):
+            fn = _SERIES_OP_TABLE[node.op]
+            b_series = benchmark_series.get(node.benchmark) if node.benchmark else None
+            return fn(sym_series, node.window_days, b_series)
+
+        if isinstance(node, BinaryOpNode):
+            left_val = cls._eval_node(
+                node.left,
+                sym_series=sym_series,
+                benchmark_series=benchmark_series,
+                builtin_values=builtin_values,
+                custom_values=custom_values,
+                deadline=deadline,
+            )
+            if left_val is None:
+                return None
+            right_val = cls._eval_node(
+                node.right,
+                sym_series=sym_series,
+                benchmark_series=benchmark_series,
+                builtin_values=builtin_values,
+                custom_values=custom_values,
+                deadline=deadline,
+            )
+            if right_val is None:
+                return None
+            return _BINARY_OP_TABLE[node.op](left_val, right_val)
+
+        return None
+
+    @classmethod
+    def evaluate_columns(
+        cls,
+        *,
+        user_id: str,
+        columns: Sequence[Mapping[str, Any]],
+        symbols: Sequence[str],
+        bars_by_symbol: Mapping[str, Sequence[Mapping[str, Any]]],
+        metrics_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
+        benchmark_bars: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+        provider_name: str = "default",
+        price_treatment: str = "split_adjusted",
+        timeout_seconds: float = MAX_EVAL_TIMEOUT_SECONDS,
+        use_cache: bool = True,
+        preloaded_cache: Mapping[str, float] | None = None,
+        cache_writes_out: dict[str, float] | None = None,
+    ) -> dict[str, dict[str, float | None]]:
+        """Evaluate a user's custom columns across ``symbols`` in DAG topological order.
+
+        Returns ``{symbol: {slug: rounded_float_or_None}}``.
+        Raises:
+            CustomColumnValidationError: on >500 symbols, invalid AST, cycle, or cross-user column.
+            CustomColumnTimeoutError: if wall-clock evaluation exceeds ``timeout_seconds`` (capped at 2.0s).
+        """
+        uid = str(user_id or "").strip()
+        if not uid:
+            raise CustomColumnValidationError("invalid_user", "user_id 不能为空。")
+
+        deduped_symbols = list(
+            dict.fromkeys(str(s).strip().upper() for s in symbols if str(s).strip())
+        )
+        if len(deduped_symbols) > MAX_SYMBOLS_PER_EVAL:
+            raise CustomColumnValidationError(
+                "too_many_symbols",
+                f"单次计算标的数为 {len(deduped_symbols)}，超过上限 {MAX_SYMBOLS_PER_EVAL} 只。",
+            )
+        if not columns or not deduped_symbols:
+            return {sym: {} for sym in deduped_symbols}
+
+        effective_timeout = min(max(0.001, float(timeout_seconds)), MAX_EVAL_TIMEOUT_SECONDS)
+        deadline = time.monotonic() + effective_timeout
+
+        # Validate ownership, ASTs, and DAG topological order
+        parsed_by_slug: dict[str, ParsedFormulaSpec] = {}
+        meta_by_slug: dict[str, Mapping[str, Any]] = {}
+        deps_graph: dict[str, set[str]] = {}
+        needed_benchmarks: set[str] = set()
+
+        for col in columns:
+            col_uid = str(col.get("user_id") or "").strip()
+            if col_uid and col_uid != uid:
+                raise CustomColumnValidationError(
+                    "cross_user_or_unknown_col_ref",
+                    "不允许执行属于其他用户的自定义指标列。",
+                )
+            slug = validate_slug(col.get("slug"))
+            parsed = cls.validate_spec(
+                col.get("formula_spec"),
+                user_id=uid,
+                existing_columns=columns,
+                self_slug=slug,
+            )
+            parsed_by_slug[slug] = parsed
+            meta_by_slug[slug] = col
+            deps_graph[slug] = set(parsed.custom_refs)
+            needed_benchmarks.update(parsed.benchmarks)
+
+        topo_order = detect_dag_and_toposort(deps_graph)
+
+        # Compute transitive effective_spec_hash so private cache keys auto-invalidate if a dependency changes
+        effective_hash_by_slug: dict[str, str] = {}
+        for slug in topo_order:
+            p = parsed_by_slug[slug]
+            if not p.custom_refs:
+                effective_hash_by_slug[slug] = p.spec_hash
+            else:
+                dep_sig = [
+                    (dep, effective_hash_by_slug.get(dep, "")) for dep in sorted(p.custom_refs)
+                ]
+                combo = json.dumps(
+                    {"self": p.spec_hash, "deps": dep_sig},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                effective_hash_by_slug[slug] = hashlib.sha256(combo.encode("utf-8")).hexdigest()
+
+        # Pre-compute benchmark date tags in O(1); parse benchmark arrays lazily on first cache miss
+        bench_raw_map: dict[str, Sequence[Mapping[str, Any]]] = {}
+        bench_date_map: dict[str, str] = {}
+        bench_parsed_map: dict[str, _ParsedBarSeries] = {}
+        all_bench_bars = benchmark_bars or {}
+        for b_sym in sorted(needed_benchmarks):
+            if time.monotonic() > deadline:
+                raise CustomColumnTimeoutError()
+            raw_b = all_bench_bars.get(b_sym)
+            if raw_b is None:
+                raw_b = bars_by_symbol.get(b_sym)
+            if raw_b:
+                bench_raw_map[b_sym] = raw_b
+                bench_date_map[b_sym] = _quick_bar_date_iso(raw_b, symbol=b_sym)
+            else:
+                bench_date_map[b_sym] = "none"
+
+        def _get_bench_series() -> dict[str, _ParsedBarSeries]:
+            for b_sym, raw_b in bench_raw_map.items():
+                if b_sym not in bench_parsed_map:
+                    bench_parsed_map[b_sym] = _parse_bar_series(raw_b, symbol=b_sym)
+            return bench_parsed_map
+
+        metrics_map = metrics_by_symbol or {}
+        now_m = time.monotonic()
+        results: dict[str, dict[str, float | None]] = {}
+
+        for sym in deduped_symbols:
+            if time.monotonic() > deadline:
+                raise CustomColumnTimeoutError()
+
+            sym_metrics = metrics_map.get(sym) or {}
+            if sym_metrics.get("is_private"):
+                results[sym] = {slug: None for slug in topo_order}
+                continue
+
+            raw_bars = bars_by_symbol.get(sym) or ()
+            sym_bar_date_iso = _quick_bar_date_iso(raw_bars, symbol=sym)
+            sym_series: _ParsedBarSeries | None = None
+
+            sym_custom_vals: dict[str, float | None] = {}
+            for slug in topo_order:
+                if time.monotonic() > deadline:
+                    raise CustomColumnTimeoutError()
+                parsed = parsed_by_slug[slug]
+                col_meta = meta_by_slug[slug]
+                decimals = int(col_meta.get("decimals", 2))
+
+                # Determine bar_date tag for cache key (include benchmark latest bar_date if benchmarks used)
+                if parsed.benchmarks:
+                    b_dates = ",".join(
+                        f"{b}:{bench_date_map.get(b, 'none')}" for b in parsed.benchmarks
+                    )
+                    eff_bar_date = f"{sym_bar_date_iso}|{b_dates}"
+                else:
+                    eff_bar_date = sym_bar_date_iso
+
+                cache_key: str | None = None
+                if use_cache and sym_bar_date_iso != "none":
+                    cache_key = build_custom_column_cache_key(
+                        spec_hash=effective_hash_by_slug[slug],
+                        symbol=sym,
+                        provider=provider_name,
+                        price_treatment=price_treatment,
+                        bar_date=eff_bar_date,
+                        is_pure_market_spec=parsed.is_pure_market_spec,
+                        user_id=None if parsed.is_pure_market_spec else uid,
+                    )
+                    if preloaded_cache is not None and cache_key in preloaded_cache:
+                        sym_custom_vals[slug] = round(preloaded_cache[cache_key], decimals)
+                        continue
+                    mem_hit = _CUSTOM_COL_VALUE_CACHE.get(cache_key)
+                    if mem_hit is not None and (now_m - mem_hit[0]) < CUSTOM_COL_CACHE_TTL_SECONDS:
+                        sym_custom_vals[slug] = round(mem_hit[1], decimals)
+                        continue
+
+                if sym_series is None:
+                    sym_series = _parse_bar_series(
+                        raw_bars,
+                        symbol=sym,
+                        latest_price=sym_metrics.get("price"),
+                        day_high=sym_metrics.get("day_high"),
+                        day_low=sym_metrics.get("day_low"),
+                    )
+
+                val = cls._eval_node(
+                    parsed.ast,
+                    sym_series=sym_series,
+                    benchmark_series=_get_bench_series() if parsed.benchmarks else bench_parsed_map,
+                    builtin_values=sym_metrics,
+                    custom_values=sym_custom_vals,
+                    deadline=deadline,
+                )
+                if val is not None and math.isfinite(val):
+                    rounded = round(val, decimals)
+                    sym_custom_vals[slug] = rounded
+                    if cache_key is not None:
+                        _CUSTOM_COL_VALUE_CACHE[cache_key] = (now_m, val)
+                        if cache_writes_out is not None:
+                            cache_writes_out[cache_key] = val
+                else:
+                    sym_custom_vals[slug] = None
+
+            results[sym] = sym_custom_vals
+
+        return results
+
+
+# ---------------------------------------------------------------------------
+# Async Redis cache helpers + async evaluator wrapper
+# ---------------------------------------------------------------------------
+async def _get_redis_cache_client() -> Any:
+    try:
+        from src.utils.cache.redis_cache import get_cache_client
+
+        client = get_cache_client()
+        if client is not None and getattr(client, "enabled", False):
+            return client
+    except Exception:
+        pass
+    return None
+
+
+async def evaluate_custom_columns_async(
+    *,
+    user_id: str,
+    columns: Sequence[Mapping[str, Any]],
+    symbols: Sequence[str],
+    bars_by_symbol: Mapping[str, Sequence[Mapping[str, Any]]],
+    metrics_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
+    benchmark_bars: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    provider_name: str = "default",
+    price_treatment: str = "split_adjusted",
+    timeout_seconds: float = MAX_EVAL_TIMEOUT_SECONDS,
+    use_cache: bool = True,
+) -> dict[str, dict[str, float | None]]:
+    """Async wrapper over :meth:`CustomColumnEngine.evaluate_columns` with best-effort Redis write-through."""
+    cache_writes: dict[str, float] = {}
+    out = CustomColumnEngine.evaluate_columns(
+        user_id=user_id,
+        columns=columns,
+        symbols=symbols,
+        bars_by_symbol=bars_by_symbol,
+        metrics_by_symbol=metrics_by_symbol,
+        benchmark_bars=benchmark_bars,
+        provider_name=provider_name,
+        price_treatment=price_treatment,
+        timeout_seconds=timeout_seconds,
+        use_cache=use_cache,
+        cache_writes_out=cache_writes if use_cache else None,
+    )
+    if use_cache and cache_writes:
+        redis_client = await _get_redis_cache_client()
+        if redis_client is not None:
+            try:
+                # Best-effort bounded write-through; never fail evaluation on Redis errors
+                await asyncio.gather(
+                    *(
+                        redis_client.set(k, str(v), ttl=CUSTOM_COL_CACHE_TTL_SECONDS)
+                        for k, v in list(cache_writes.items())[:1000]
+                    ),
+                    return_exceptions=True,
+                )
+            except Exception:
+                pass
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Collect required benchmarks & max lookback across a user's custom columns
+# ---------------------------------------------------------------------------
+def inspect_columns_requirements(
+    columns: Sequence[Mapping[str, Any]],
+) -> tuple[set[str], int]:
+    """Return ``(benchmark_symbols, max_window_days)`` needed to evaluate ``columns``."""
+    benchmarks: set[str] = set()
+    max_window = 0
+    for col in columns:
+        try:
+            parsed = CustomColumnEngine.validate_spec(col.get("formula_spec"))
+            benchmarks.update(parsed.benchmarks)
+            if parsed.max_window_days > max_window:
+                max_window = parsed.max_window_days
+        except CustomColumnValidationError:
+            continue
+    return benchmarks, max_window
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL CRUD Service for `dalton_watchlist_custom_columns` (per-user isolated)
+# ---------------------------------------------------------------------------
+def _normalize_column_row(row: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    out = dict(row)
+    if out.get("column_id") is not None:
+        out["column_id"] = str(out["column_id"])
+    raw_spec = out.get("formula_spec")
+    if isinstance(raw_spec, str):
+        try:
+            out["formula_spec"] = json.loads(raw_spec)
+        except Exception:
+            out["formula_spec"] = {}
+    out["decimals"] = int(out.get("decimals", 2))
+    out["is_pure_market_spec"] = bool(out.get("is_pure_market_spec", True))
+    for ts_key in ("created_at", "updated_at"):
+        val = out.get(ts_key)
+        if isinstance(val, datetime):
+            out[ts_key] = val.isoformat()
+    return out
+
+
+async def _acquire_custom_columns_lock(conn: Any, user_id: str) -> None:
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('dalton_watchlist_custom_columns'), hashtext(%s))",
+            (user_id,),
+        )
+
+
+def _require_human_user(user_id: str) -> str:
+    uid = str(user_id or "").strip()
+    if not uid:
+        raise CustomColumnValidationError("invalid_user", "user_id 不能为空。")
+    if is_company_system_user(uid):
+        raise CustomColumnValidationError(
+            "company_system_forbidden",
+            "自定义指标列仅限用户本人读写。",
+        )
+    return uid
+
+
+async def list_custom_columns(
+    user_id: str,
+    *,
+    conn: Any = None,
+) -> list[dict[str, Any]]:
+    """List all personal custom columns owned by ``user_id``."""
+    uid = _require_human_user(user_id)
+    async with get_db_connection(conn) as c:
+        async with c.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT column_id::text AS column_id, user_id, slug, label, description,
+                       format_type, decimals, formula_spec, spec_hash, is_pure_market_spec,
+                       created_at, updated_at
+                FROM dalton_watchlist_custom_columns
+                WHERE user_id = %s
+                ORDER BY created_at ASC, slug ASC
+                """,
+                (uid,),
+            )
+            rows = await cur.fetchall()
+            return [_normalize_column_row(r) for r in rows if r is not None]  # type: ignore[misc]
+
+
+async def get_custom_column(
+    user_id: str,
+    *,
+    column_id: str | None = None,
+    slug: str | None = None,
+    conn: Any = None,
+) -> dict[str, Any] | None:
+    """Fetch a single custom column owned by ``user_id`` (strictly user-isolated)."""
+    uid = _require_human_user(user_id)
+    if not column_id and not slug:
+        return None
+    async with get_db_connection(conn) as c:
+        async with c.cursor(row_factory=dict_row) as cur:
+            if column_id:
+                try:
+                    cid = str(uuid.UUID(str(column_id).strip()))
+                except ValueError:
+                    return None
+                await cur.execute(
+                    """
+                    SELECT column_id::text AS column_id, user_id, slug, label, description,
+                           format_type, decimals, formula_spec, spec_hash, is_pure_market_spec,
+                           created_at, updated_at
+                    FROM dalton_watchlist_custom_columns
+                    WHERE user_id = %s AND column_id = %s::uuid
+                    """,
+                    (uid, cid),
+                )
+            else:
+                await cur.execute(
+                    """
+                    SELECT column_id::text AS column_id, user_id, slug, label, description,
+                           format_type, decimals, formula_spec, spec_hash, is_pure_market_spec,
+                           created_at, updated_at
+                    FROM dalton_watchlist_custom_columns
+                    WHERE user_id = %s AND slug = %s
+                    """,
+                    (uid, str(slug).strip()),
+                )
+            return _normalize_column_row(await cur.fetchone())
+
+
+async def create_custom_column(
+    user_id: str,
+    *,
+    slug: str,
+    label: str,
+    formula_spec: Any,
+    description: str | None = None,
+    format_type: str = "number",
+    decimals: int = 2,
+    conn: Any = None,
+) -> dict[str, Any]:
+    """Validate and create a new personal custom column for ``user_id``."""
+    uid = _require_human_user(user_id)
+    clean_slug = validate_slug(slug)
+    clean_label = validate_label(label)
+    clean_desc = validate_description(description)
+    clean_fmt = validate_format_type(format_type)
+    clean_dec = validate_decimals(decimals)
+
+    async with get_db_connection(conn) as c:
+        await _acquire_custom_columns_lock(c, uid)
+        existing = await list_custom_columns(uid, conn=c)
+        if len(existing) >= MAX_CUSTOM_COLUMNS_PER_USER:
+            raise CustomColumnValidationError(
+                "max_columns_exceeded",
+                f"每位用户最多保存 {MAX_CUSTOM_COLUMNS_PER_USER} 个自定义指标列，请先删除不再使用的列。",
+            )
+        if any(row.get("slug") == clean_slug for row in existing):
+            raise CustomColumnValidationError(
+                "duplicate_slug",
+                f"标识为 `{clean_slug}` 的自定义列已存在，请更换其他 slug。",
+            )
+
+        parsed = CustomColumnEngine.validate_spec(
+            formula_spec,
+            user_id=uid,
+            existing_columns=existing,
+            self_slug=clean_slug,
+        )
+
+        col_id = str(uuid.uuid4())
+        now_utc = datetime.now(timezone.utc)
+        async with c.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                INSERT INTO dalton_watchlist_custom_columns (
+                    column_id, user_id, slug, label, description,
+                    format_type, decimals, formula_spec, spec_hash, is_pure_market_spec,
+                    created_at, updated_at
+                )
+                VALUES (
+                    %s::uuid, %s, %s, %s, %s,
+                    %s, %s, %s::jsonb, %s, %s,
+                    %s, %s
+                )
+                RETURNING column_id::text AS column_id, user_id, slug, label, description,
+                          format_type, decimals, formula_spec, spec_hash, is_pure_market_spec,
+                          created_at, updated_at
+                """,
+                (
+                    col_id,
+                    uid,
+                    clean_slug,
+                    clean_label,
+                    clean_desc,
+                    clean_fmt,
+                    clean_dec,
+                    json.dumps(parsed.canonical_spec, ensure_ascii=False),
+                    parsed.spec_hash,
+                    parsed.is_pure_market_spec,
+                    now_utc,
+                    now_utc,
+                ),
+            )
+            inserted = await cur.fetchone()
+            return _normalize_column_row(inserted) or {
+                "column_id": col_id,
+                "user_id": uid,
+                "slug": clean_slug,
+                "label": clean_label,
+                "description": clean_desc,
+                "format_type": clean_fmt,
+                "decimals": clean_dec,
+                "formula_spec": parsed.canonical_spec,
+                "spec_hash": parsed.spec_hash,
+                "is_pure_market_spec": parsed.is_pure_market_spec,
+                "created_at": now_utc.isoformat(),
+                "updated_at": now_utc.isoformat(),
+            }
+
+
+async def update_custom_column(
+    user_id: str,
+    column_id: str,
+    *,
+    label: str | None = None,
+    description: str | None = None,
+    description_set: bool = False,
+    format_type: str | None = None,
+    decimals: int | None = None,
+    formula_spec: Any = None,
+    conn: Any = None,
+) -> dict[str, Any]:
+    """Rename or update a personal custom column owned by ``user_id`` (re-checks AST & DAG)."""
+    uid = _require_human_user(user_id)
+    try:
+        cid = str(uuid.UUID(str(column_id).strip()))
+    except ValueError as exc:
+        raise CustomColumnNotFoundError("自定义列 ID 格式无效。") from exc
+
+    async with get_db_connection(conn) as c:
+        await _acquire_custom_columns_lock(c, uid)
+        existing = await list_custom_columns(uid, conn=c)
+        target = next((row for row in existing if row.get("column_id") == cid), None)
+        if target is None:
+            raise CustomColumnNotFoundError("未找到对应的自定义指标列。")
+
+        new_label = validate_label(label) if label is not None else str(target["label"])
+        new_desc = (
+            validate_description(description)
+            if (description is not None or description_set)
+            else target.get("description")
+        )
+        new_fmt = (
+            validate_format_type(format_type)
+            if format_type is not None
+            else str(target.get("format_type") or "number")
+        )
+        new_dec = (
+            validate_decimals(decimals)
+            if decimals is not None
+            else int(target.get("decimals", 2))
+        )
+
+        new_spec = target["formula_spec"]
+        new_hash = str(target["spec_hash"])
+        new_pure = bool(target.get("is_pure_market_spec", True))
+        if formula_spec is not None:
+            parsed = CustomColumnEngine.validate_spec(
+                formula_spec,
+                user_id=uid,
+                existing_columns=existing,
+                self_slug=str(target["slug"]),
+            )
+            new_spec = parsed.canonical_spec
+            new_hash = parsed.spec_hash
+            new_pure = parsed.is_pure_market_spec
+
+        now_utc = datetime.now(timezone.utc)
+        async with c.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                UPDATE dalton_watchlist_custom_columns
+                SET label = %s,
+                    description = %s,
+                    format_type = %s,
+                    decimals = %s,
+                    formula_spec = %s::jsonb,
+                    spec_hash = %s,
+                    is_pure_market_spec = %s,
+                    updated_at = %s
+                WHERE user_id = %s AND column_id = %s::uuid
+                RETURNING column_id::text AS column_id, user_id, slug, label, description,
+                          format_type, decimals, formula_spec, spec_hash, is_pure_market_spec,
+                          created_at, updated_at
+                """,
+                (
+                    new_label,
+                    new_desc,
+                    new_fmt,
+                    new_dec,
+                    json.dumps(new_spec, ensure_ascii=False),
+                    new_hash,
+                    new_pure,
+                    now_utc,
+                    uid,
+                    cid,
+                ),
+            )
+            updated = await cur.fetchone()
+            if updated is None:
+                raise CustomColumnNotFoundError("未找到对应的自定义指标列。")
+            return _normalize_column_row(updated)  # type: ignore[return-value]
+
+
+async def delete_custom_column(
+    user_id: str,
+    column_id: str,
+    *,
+    conn: Any = None,
+) -> dict[str, Any]:
+    """Delete a personal custom column owned by ``user_id`` unless referenced by other columns."""
+    uid = _require_human_user(user_id)
+    try:
+        cid = str(uuid.UUID(str(column_id).strip()))
+    except ValueError as exc:
+        raise CustomColumnNotFoundError("自定义列 ID 格式无效。") from exc
+
+    async with get_db_connection(conn) as c:
+        await _acquire_custom_columns_lock(c, uid)
+        existing = await list_custom_columns(uid, conn=c)
+        target = next((row for row in existing if row.get("column_id") == cid), None)
+        if target is None:
+            raise CustomColumnNotFoundError("未找到对应的自定义指标列。")
+
+        target_slug = str(target["slug"])
+        dependents = sorted(
+            str(row["slug"])
+            for row in existing
+            if row.get("column_id") != cid
+            and target_slug in _extract_custom_refs_from_raw(row.get("formula_spec"))
+        )
+        if dependents:
+            raise CustomColumnValidationError(
+                "column_in_use",
+                f"无法删除自定义列 `{target_slug}`，以下自定义列正在引用它：{', '.join(dependents)}。请先修改或删除这些依赖列。",
+            )
+
+        async with c.cursor() as cur:
+            await cur.execute(
+                """
+                DELETE FROM dalton_watchlist_custom_columns
+                WHERE user_id = %s AND column_id = %s::uuid
+                """,
+                (uid, cid),
+            )
+        return {
+            "ok": True,
+            "deleted": True,
+            "column_id": cid,
+            "slug": target_slug,
+        }
+
+
+__all__ = [
+    "ALLOWED_BINARY_OPS",
+    "ALLOWED_FORMAT_TYPES",
+    "ALLOWED_SERIES_OPS",
+    "BENCHMARK_SERIES_OPS",
+    "BUILTIN_NUMERIC_COLUMNS",
+    "CONST_ABS_LIMIT",
+    "CUSTOM_COL_CACHE_TTL_SECONDS",
+    "CUSTOM_REF_PREFIX",
+    "BinaryOpNode",
+    "ColRefNode",
+    "ConstNode",
+    "CustomColumnEngine",
+    "CustomColumnNotFoundError",
+    "CustomColumnTimeoutError",
+    "CustomColumnValidationError",
+    "DIV_ZERO_EPSILON",
+    "ExprNode",
+    "MAX_AST_DEPTH",
+    "MAX_AST_NODES",
+    "MAX_BENCHMARKS_PER_FORMULA",
+    "MAX_CUSTOM_COLUMNS_PER_USER",
+    "MAX_EVAL_TIMEOUT_SECONDS",
+    "MAX_SYMBOLS_PER_EVAL",
+    "MAX_WINDOW_DAYS",
+    "MIN_WINDOW_DAYS",
+    "PURE_MARKET_BUILTIN_COLUMNS",
+    "ParsedFormulaSpec",
+    "SINGLE_SERIES_OPS",
+    "SeriesOpNode",
+    "USER_ENRICHED_BUILTIN_COLUMNS",
+    "_clear_custom_column_cache_for_tests",
+    "build_custom_column_cache_key",
+    "create_custom_column",
+    "delete_custom_column",
+    "detect_dag_and_toposort",
+    "evaluate_custom_columns_async",
+    "get_custom_column",
+    "inspect_columns_requirements",
+    "list_custom_columns",
+    "update_custom_column",
+    "validate_decimals",
+    "validate_description",
+    "validate_format_type",
+    "validate_label",
+    "validate_slug",
+]
