@@ -78,6 +78,8 @@ def _setup_bridge_deploy_env(
     bare_tokens_to_emit: list[str] | None = None,
     host_kickstart_fail: bool = False,
     host_kickstart_no_pid_change: bool = False,
+    host_pid_missing_after_ks_polls: int = 0,
+    host_pid_missing_keep_draining: bool = False,
     busy_after_bridge: bool = False,
     wait_idle_fail_after_bridge: bool = False,
     bridge_healthz_uninitialized: bool = False,
@@ -406,6 +408,8 @@ exec /bin/date "$@"
     drain_poll_count.write_text("0")
     drain_state_file = tmp_path / "host_draining.state"
     drain_state_file.write_text("0")
+    host_pid_poll_count = tmp_path / "host_pid_poll.count"
+    host_pid_poll_count.write_text("0")
     post_bridge_busy_file = tmp_path / "post_bridge_busy.state"
     post_bridge_busy_file.write_text("1" if busy_after_bridge else "0")
 
@@ -426,6 +430,14 @@ case "${{1:-}}" in
   print)
     if [[ "$*" == *"com.dalton.research-host"* ]]; then
       if [ "{1 if research_host_loaded else 0}" = "1" ]; then
+        if [ "$(cat "{host_ks_count}")" -ge 1 ] && [ "{host_pid_missing_after_ks_polls}" -gt 0 ]; then
+          pp=$(( $(cat "{host_pid_poll_count}") + 1 ))
+          echo "$pp" > "{host_pid_poll_count}"
+          if [ "$pp" -le "{host_pid_missing_after_ks_polls}" ]; then
+            echo "state = spawning"
+            exit 0
+          fi
+        fi
         echo "state = running"
         echo "pid = $(cat "{host_pid_file}")"
         exit 0
@@ -473,7 +485,9 @@ case "${{1:-}}" in
       fi
       cur_pid=$(cat "{host_pid_file}")
       echo $((cur_pid + 1)) > "{host_pid_file}"
-      echo "0" > "{drain_state_file}"
+      if [ "{1 if host_pid_missing_keep_draining else 0}" != "1" ]; then
+        echo "0" > "{drain_state_file}"
+      fi
       exit 0
     elif [[ "$*" == *"com.dalton.researchdata-bridge"* ]]; then
       c=$(( $(cat "{bridge_ks_count}") + 1 ))
@@ -485,7 +499,11 @@ case "${{1:-}}" in
   list)
     echo "123 0 com.dalton.researchdata-bridge"
     if [ "{1 if research_host_loaded else 0}" = "1" ]; then
-      echo "$(cat "{host_pid_file}") 0 com.dalton.research-host"
+      if [ "$(cat "{host_ks_count}")" -ge 1 ] && [ "{host_pid_missing_after_ks_polls}" -gt 0 ] && [ "$(cat "{host_pid_poll_count}")" -le "{host_pid_missing_after_ks_polls}" ]; then
+        echo "- 0 com.dalton.research-host"
+      else
+        echo "$(cat "{host_pid_file}") 0 com.dalton.research-host"
+      fi
     fi
     exit 0
     ;;
@@ -629,7 +647,9 @@ if [[ "$*" == *":8951/admin/drain"* ]]; then
       echo "ready" > "{tmp_path}/drain_started.marker"
       /bin/sleep 0.4
     fi
-    if [ "{1 if drain_timeout else 0}" = "1" ]; then
+    if [ "$(cat "{drain_state_file}")" = "0" ]; then
+      body='{{"ok":true,"draining":false,"in_flight":0}}'
+    elif [ "{1 if drain_timeout else 0}" = "1" ]; then
       body='{{"ok":true,"draining":true,"in_flight":2}}'
     elif [ "$p" -ge "{drain_polls_before_zero}" ]; then
       body='{{"ok":true,"draining":true,"in_flight":0}}'
@@ -1783,26 +1803,25 @@ def test_launchagent_relative_paths_tilde_home_and_bridge_literal_dollar_secret_
     assert res_tilde.returncode == 0, res_tilde.stdout + res_tilde.stderr
     assert f"TOK={tilde_admin_tok}" in res_tilde.stdout
 
-    # Case 3: Bridge env with literal ${...} token loaded through bridge's REAL _read_env_file_dict
-    # under plist HOME (~) and WorkingDirectory; failing self-test emits the actual parsed bare token
-    # and redactor masks it completely without corrupting ${...}.
+    # Case 3: Bridge env with literal ${...} token loaded through REAL BridgeConfig()
+    # under plist HOME (~) and WorkingDirectory; failing self-test emits cfg.token bare
+    # and deploy_main.sh (sharing resolve_bridge_env_file_path) masks it completely.
     literal_dollar_token = "br_${LITERAL_KEEP}_secret9988"
     (plist_home / "bridge-cfg").mkdir(parents=True)
     (plist_home / "bridge-cfg/bridge.env").write_text(
         f"DALTON_BRIDGE_TOKEN={literal_dollar_token}\n",
         encoding="utf-8",
     )
-    # Create a tiny failing runner that imports the REAL bridge _read_env_file_dict & prints its parsed token bare
+    # Create a tiny failing runner that instantiates REAL BridgeConfig() & prints cfg.token bare
     failing_bridge_runner = tmp_path / "fail_bridge_runner.py"
     failing_bridge_runner.write_text(
-        "import importlib.util, os, sys\n"
-        "from pathlib import Path\n"
+        "import importlib.util, sys\n"
         f"spec = importlib.util.spec_from_file_location('real_bridge', {str(stage_repo / 'scripts/dalton/researchdata_bridge.py')!r})\n"
         "mod = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(mod)\n"
-        "env_p = Path(os.path.expanduser(os.environ['DALTON_BRIDGE_ENV_FILE']))\n"
-        "parsed = mod._read_env_file_dict(env_p)\n"
-        "print('bridge-fatal-crash ' + parsed['DALTON_BRIDGE_TOKEN'], file=sys.stderr)\n"
+        "cfg = mod.BridgeConfig()\n"
+        "assert cfg.token == " + repr(literal_dollar_token) + ", f'unexpected cfg.token={cfg.token!r}'\n"
+        "print('bridge-fatal-crash ' + cfg.token, file=sys.stderr)\n"
         "sys.exit(1)\n",
         encoding="utf-8",
     )
@@ -1947,3 +1966,253 @@ def test_bridge_health_rejects_http_200_ok_true_when_mcp_init_failed_server_vers
     assert subprocess.check_output(["git", "-C", str(ctx["repo"]), "rev-parse", "HEAD"], text=True).strip() == ctx["v1"]
     events = Path(ctx["events_trace"]).read_text().splitlines()
     assert not any(e.startswith("docker:restart") or e.startswith("docker:compose_up") for e in events)
+
+
+def test_research_host_pid_temporarily_missing_then_appears_and_permanently_missing_undrains(
+    tmp_path: Path,
+) -> None:
+    """PID replacement confirmation and drain=false recovery when launchctl PID is missing:
+    Case 1: kickstart exits 0, launchctl print/list temporarily omits PID for 2 polls, then
+            returns new PID -> waits within budget, confirms replaced=1, and succeeds.
+    Case 2: kickstart exits 0, launchctl print/list never returns a PID within budget while
+            old process stays draining on :8951 (under migration protection) -> marks unknown
+            (NOT replaced), queries /admin/drain, sends drain:false, verifies /healthz, and
+            never calls revert kickstart.
+    Case 3: kickstart exits non-zero AND launchctl print/list has no PID while old process
+            stays draining on :8951 (under migration protection) -> marks unknown (NOT replaced),
+            sends drain:false, verifies /healthz, and never calls revert kickstart."""
+    # Case 1: PID missing for 2 polls after kickstart, appears on poll 3 -> succeeds
+    c1 = tmp_path / "pid_temp_missing_ok"
+    c1.mkdir()
+    ctx1 = _setup_bridge_deploy_env(
+        c1,
+        research_host_loaded=True,
+        host_pid_missing_after_ks_polls=2,
+        bridge_clock_step_s=1,
+    )
+    res1 = _run_deploy(ctx1, c1, args=["--bridge"])
+    assert res1.returncode == 0, res1.stdout + res1.stderr
+    assert "research_host_replaced=1" in res1.stdout
+    assert "research_host_replacement_state=replaced" in res1.stdout
+
+    # Case 2: kickstart returns 0, PID stays missing while :8951/admin/drain shows draining=true
+    c2 = tmp_path / "pid_missing_ks0_migrating"
+    c2.mkdir()
+    ctx2 = _setup_bridge_deploy_env(
+        c2,
+        research_host_loaded=True,
+        host_pid_missing_after_ks_polls=99,
+        host_pid_missing_keep_draining=True,
+        with_migration_change=True,
+        bridge_clock_step_s=1,
+    )
+    res2 = _run_deploy(ctx2, c2, args=["--bridge"])
+    assert res2.returncode != 0
+    _assert_no_test_tokens(res2)
+    assert "could not confirm a new PID" in res2.stderr
+    assert "state=unknown" in res2.stderr
+    assert "research_host_replaced=0" in res2.stdout
+    assert "research_host_replacement_state=unknown" in res2.stdout
+    assert "research-host undrained and accepting requests" in res2.stdout
+    assert "AUTO-REVERT ABORTED" in res2.stdout
+    assert Path(ctx2["drain_state_file"]).read_text().strip() == "0"
+    events2 = Path(ctx2["events_trace"]).read_text().splitlines()
+    idx_ks2 = events2.index("launchctl:kickstart:research-host:#1")
+    idx_undrain2 = events2.index("curl:research_host_undrain_post")
+    idx_hz2 = next(i for i, e in enumerate(events2) if i > idx_undrain2 and e == "curl:research_host_healthz")
+    assert idx_ks2 < idx_undrain2 < idx_hz2
+    assert "launchctl:kickstart:research-host:#2" not in events2
+
+    # Case 3: kickstart fails AND PID is unqueryable while :8951/admin/drain shows draining=true
+    c3 = tmp_path / "pid_missing_ks_fail_migrating"
+    c3.mkdir()
+    ctx3 = _setup_bridge_deploy_env(
+        c3,
+        research_host_loaded=True,
+        host_kickstart_fail=True,
+        host_pid_missing_after_ks_polls=99,
+        with_migration_change=True,
+        bridge_clock_step_s=1,
+    )
+    res3 = _run_deploy(ctx3, c3, args=["--bridge"])
+    assert res3.returncode != 0
+    _assert_no_test_tokens(res3)
+    assert "research-host kickstart failed" in res3.stderr
+    assert "replaced=0, state=unknown" in res3.stderr
+    assert "research_host_replaced=0" in res3.stdout
+    assert "research_host_replacement_state=unknown" in res3.stdout
+    assert "research-host undrained and accepting requests" in res3.stdout
+    assert Path(ctx3["drain_state_file"]).read_text().strip() == "0"
+    events3 = Path(ctx3["events_trace"]).read_text().splitlines()
+    assert "curl:research_host_undrain_post" in events3
+    assert "launchctl:kickstart:research-host:#2" not in events3
+
+
+def test_real_bridge_config_expands_tilde_with_process_home_and_preserves_literal_dollar_token(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Real BridgeConfig and resolve_bridge_env_file_path expand ~ in DALTON_BRIDGE_ENV_FILE
+    using the process HOME and preserve literal ${...} tokens via KEY=VALUE loading."""
+    import importlib.util
+
+    bridge_path = _REPO_ROOT / "scripts/dalton/researchdata_bridge.py"
+    spec = importlib.util.spec_from_file_location("_test_real_bridge_cfg_mod", bridge_path)
+    assert spec is not None and spec.loader is not None
+    bridge_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bridge_mod)
+
+    proc_home = tmp_path / "proc_home"
+    other_home = tmp_path / "other_home"
+    (proc_home / "bridge-cfg").mkdir(parents=True)
+    (other_home / "bridge-cfg").mkdir(parents=True)
+
+    expected_token = "br_${KEEP_LITERAL}_tok5566"
+    (proc_home / "bridge-cfg/bridge.env").write_text(
+        f"DALTON_BRIDGE_TOKEN={expected_token}\n"
+        f"DALTON_BRIDGE_ADMIN_TOKEN=adm_${{ALSO_LITERAL}}_7788\n",
+        encoding="utf-8",
+    )
+    (other_home / "bridge-cfg/bridge.env").write_text(
+        "DALTON_BRIDGE_TOKEN=WRONG_OTHER_HOME_TOKEN\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("HOME", str(proc_home))
+    monkeypatch.setenv("DALTON_BRIDGE_ENV_FILE", "~/bridge-cfg/bridge.env")
+    monkeypatch.delenv("DALTON_BRIDGE_TOKEN", raising=False)
+    monkeypatch.delenv("DALTON_BRIDGE_ADMIN_TOKEN", raising=False)
+
+    resolved = bridge_mod.resolve_bridge_env_file_path(environ=os.environ)
+    assert resolved == Path(os.path.abspath(str(proc_home / "bridge-cfg/bridge.env")))
+
+    cfg = bridge_mod.BridgeConfig()
+    assert cfg.env_path == resolved
+    assert cfg.token == expected_token
+    assert cfg.admin_token == "adm_${ALSO_LITERAL}_7788"
+
+
+def test_guidepoint_ownership_legacy_proxy_forward_and_revert_checks(tmp_path: Path) -> None:
+    """When expected Guidepoint ownership is pinned to legacy_proxy_8943:
+    Case 1 (forward positive): /healthz reports target_owner=legacy_proxy_8943, owner_lock_held=false,
+            standby=true -> deploy succeeds.
+    Case 2 (forward reject - wrong owner/lock held): after kickstart /healthz reports
+            research_host_8951 with owner_lock_held=true, standby=false -> rejected & reverted.
+    Case 3 (forward reject - missing Guidepoint probe): after kickstart /healthz lacks
+            probes.guidepoint -> rejected & reverted.
+    Case 4 (revert positive): forward succeeds with legacy_proxy_8943 standby, backend fails ->
+            reverted host returns legacy_proxy_8943 standby -> POST-REVERT research-host health OK.
+    Case 5 (revert reject): forward succeeds with legacy_proxy_8943 standby, backend fails ->
+            reverted host returns research_host_8951 lock held (or missing probe) ->
+            POST-REVERT research-host health FAILED."""
+    legacy_standby_body = json.dumps(
+        {
+            "ok": True,
+            "draining": False,
+            "in_flight": 0,
+            "probes": {
+                "guidepoint": {
+                    "owner_lock_held": False,
+                    "standby": True,
+                    "target_owner": "legacy_proxy_8943",
+                }
+            },
+        }
+    )
+    host_locked_body = json.dumps(
+        {
+            "ok": True,
+            "draining": False,
+            "in_flight": 0,
+            "probes": {
+                "guidepoint": {
+                    "owner_lock_held": True,
+                    "standby": False,
+                    "target_owner": "research_host_8951",
+                }
+            },
+        }
+    )
+    missing_probe_body = json.dumps({"ok": True, "draining": False, "in_flight": 0, "probes": {}})
+
+    # Case 1: forward positive
+    c1 = tmp_path / "legacy_fwd_ok"
+    c1.mkdir()
+    ctx1 = _setup_bridge_deploy_env(
+        c1,
+        research_host_loaded=True,
+        handoff_target_owner="legacy_proxy_8943",
+        research_host_healthz_json=legacy_standby_body,
+        research_host_healthz_after_ks_json=legacy_standby_body,
+    )
+    res1 = _run_deploy(ctx1, c1, args=["--bridge"])
+    assert res1.returncode == 0, res1.stdout + res1.stderr
+    assert "expected_guidepoint_owner=legacy_proxy_8943" in res1.stdout
+    assert "research-host health ok" in res1.stdout
+
+    # Case 2: forward reject when restarted host reports research_host_8951 + owner_lock_held=true
+    c2 = tmp_path / "legacy_fwd_wrong_owner"
+    c2.mkdir()
+    ctx2 = _setup_bridge_deploy_env(
+        c2,
+        research_host_loaded=True,
+        handoff_target_owner="legacy_proxy_8943",
+        research_host_healthz_json=legacy_standby_body,
+        research_host_healthz_after_ks_json=host_locked_body,
+        research_host_healthz_revert_json=legacy_standby_body,
+    )
+    res2 = _run_deploy(ctx2, c2, args=["--bridge"])
+    assert res2.returncode != 0
+    assert "research-host health check failed" in res2.stderr
+    assert "POST-REVERT CHECK: research-host health OK" in res2.stdout
+    assert subprocess.check_output(["git", "-C", str(ctx2["repo"]), "rev-parse", "HEAD"], text=True).strip() == ctx2["v1"]
+
+    # Case 3: forward reject when restarted host omits probes.guidepoint
+    c3 = tmp_path / "legacy_fwd_missing_probe"
+    c3.mkdir()
+    ctx3 = _setup_bridge_deploy_env(
+        c3,
+        research_host_loaded=True,
+        handoff_target_owner="legacy_proxy_8943",
+        research_host_healthz_json=legacy_standby_body,
+        research_host_healthz_after_ks_json=missing_probe_body,
+        research_host_healthz_revert_json=legacy_standby_body,
+    )
+    res3 = _run_deploy(ctx3, c3, args=["--bridge"])
+    assert res3.returncode != 0
+    assert "research-host health check failed" in res3.stderr
+    assert "POST-REVERT CHECK: research-host health OK" in res3.stdout
+
+    # Case 4: revert positive for legacy_proxy_8943
+    c4 = tmp_path / "legacy_rev_ok"
+    c4.mkdir()
+    ctx4 = _setup_bridge_deploy_env(
+        c4,
+        research_host_loaded=True,
+        handoff_target_owner="legacy_proxy_8943",
+        backend_health_fail=True,
+        research_host_healthz_json=legacy_standby_body,
+        research_host_healthz_after_ks_json=legacy_standby_body,
+        research_host_healthz_revert_json=legacy_standby_body,
+    )
+    res4 = _run_deploy(ctx4, c4, args=["--bridge"])
+    assert res4.returncode != 0
+    assert "POST-REVERT CHECK: research-host health OK" in res4.stdout
+
+    # Case 5: revert reject when reverted host switches to research_host_8951 or drops probe
+    for sub, bad_revert_body in (("wrong_owner", host_locked_body), ("missing_probe", missing_probe_body)):
+        c5 = tmp_path / f"legacy_rev_fail_{sub}"
+        c5.mkdir()
+        ctx5 = _setup_bridge_deploy_env(
+            c5,
+            research_host_loaded=True,
+            handoff_target_owner="legacy_proxy_8943",
+            backend_health_fail=True,
+            research_host_healthz_json=legacy_standby_body,
+            research_host_healthz_after_ks_json=legacy_standby_body,
+            research_host_healthz_revert_json=bad_revert_body,
+        )
+        res5 = _run_deploy(ctx5, c5, args=["--bridge"])
+        assert res5.returncode != 0
+        assert "POST-REVERT CHECK: research-host health FAILED" in res5.stdout
+        assert "research_host_health" in res5.stdout

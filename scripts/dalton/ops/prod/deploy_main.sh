@@ -1,19 +1,22 @@
 #!/bin/bash
-# Deploy origin/dalton/main: acquire exclusive flock, wait idle, fetch once and pin
-# TARGET=origin/dalton/main, backup (fresh unless reused), ff to TARGET, re-exec if updated,
-# sync host .venv, run offline -B --self-test for bridge (and research-host with --bridge),
-# auto-rebuild backend candidate-<TARGET[:12]> when Python/Dockerfile/chart-render inputs change
-# (pending state in <lock-dir>/deploy_pending_image.state, rollback-<PRE_FF[:12]>, 45m/2m timeouts,
-# explicit -f docker-compose.yml -f docker-compose.dalton.yml config check & force-recreate),
-# build web/releases/<build-id>/ & gateway, restart services, verify /health & /version.json.
+# Deploy origin/dalton/main: acquire exclusive flock, reject if pending image state exists,
+# wait idle, fetch once and pin TARGET=origin/dalton/main, backup (fresh unless reused),
+# persist pending image state before ff when image build inputs change, ff to TARGET,
+# re-exec if updated, sync host .venv, run offline -B --self-test for bridge (and
+# research-host with --bridge), auto-rebuild backend candidate-<TARGET[:12]> when
+# Python/Dockerfile/chart-render inputs change (state in <lock-dir>/deploy_pending_image.state,
+# rollback-<PRE_FF[:12]>, 45m/2m timeouts, explicit -f docker-compose.yml -f docker-compose.dalton.yml
+# JSON config check via stdin & force-recreate), build web/releases/<build-id>/ & gateway,
+# restart services, verify /health & /version.json, then clear pending image state.
 # Usage: deploy_main.sh [--bridge] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
 # --reuse-backup-minutes N: reuse ' ok ' dump <= N min old when both migration chains match
 #             TARGET heads; otherwise take a fresh backup.
 # --recreate: recreate backend/crawler containers with explicit Compose files after config check.
 # --bridge:   update com.dalton.research-host (:8951: -B --self-test, pin Guidepoint owner, drain,
-#             kickstart + PID replacement check, :8951/healthz) then com.dalton.researchdata-bridge
-#             (:8960: -B --self-test, kickstart, :8960/healthz ok:true & server_version!=unknown,
-#             35s/req, 120s budget), then re-check backend idle before backend restart/health.
+#             kickstart + new-PID check, :8951/healthz matching pinned owner) then
+#             com.dalton.researchdata-bridge (:8960: -B --self-test, kickstart, :8960/healthz
+#             ok:true & server_version!=unknown, 35s/req, 120s budget), then re-check backend
+#             idle before backend restart/health.
 # --gateway:  build integrations/dalton-channel-gateway/ inside .deploy-releases/<id>/
 #             before backend restart, atomically switch .deploy-current (symlinking dist
 #             and node_modules), verify import, kickstart com.dalton.channel-gateway,
@@ -45,6 +48,7 @@ BRIDGE_POLL_INTERVAL="${DALTON_BRIDGE_POLL_INTERVAL:-1}"
 RESEARCH_HOST_PORT="${DALTON_RESEARCH_HOST_PORT:-8951}"
 RESEARCH_HOST_DRAIN_TIMEOUT="${DALTON_RESEARCH_HOST_DRAIN_TIMEOUT:-30}"
 RESEARCH_HOST_WAIT_TIMEOUT="${DALTON_RESEARCH_HOST_WAIT_TIMEOUT:-30}"
+RESEARCH_HOST_PID_WAIT_TIMEOUT="${DALTON_RESEARCH_HOST_PID_WAIT_TIMEOUT:-5}"
 RESEARCH_HOST_POLL_INTERVAL="${DALTON_RESEARCH_HOST_POLL_INTERVAL:-1}"
 SELF_TEST_TIMEOUT_S="${DALTON_SELF_TEST_TIMEOUT_S:-30}"
 BACKEND_IMAGE_REPO="${DALTON_BACKEND_IMAGE_REPO:-dalton-langalpha-backend}"
@@ -71,20 +75,25 @@ Usage: deploy_main.sh [--bridge] [--gateway] [--recreate] [--expect-migration dN
   When pyproject.toml, uv.lock, scripts/dalton/Dockerfile.dalton, or Dockerfile build inputs
   (libs/*/pyproject.toml, web/package.json, web/pnpm-lock.yaml, web/pnpm-workspace.yaml,
   web/patches/, web/chart-render.html, web/vite.chart-render.config.js, web/postcss.config.js,
-  web/tsconfig*.json, web/scripts/react-plugins.ts) change between PRE_FF and HEAD (or when
-  <lock-dir>/deploy_pending_image.state is present from a prior interrupted/failed run),
-  automatically persists PRE_FF/TARGET/candidate tag in <lock-dir>/deploy_pending_image.state,
-  tags dalton-langalpha-backend:rollback-<PRE_FF[:12]>, builds candidate image
-  dalton-langalpha-backend:candidate-<TARGET[:12]> sequentially via docker_build_backend.sh
-  --build-only --tag (about 3-10 minutes, 45m timeout), verifies backend/crawler imports on
-  the candidate (2m timeout) using the same explicit -f docker-compose.yml -f docker-compose.dalton.yml
-  project, promotes the verified candidate to :latest, verifies backend & crawler resolved images
-  via docker compose config, force-recreates backend and crawler containers, and removes the
-  pending state file. Regular frontend source edits under web/src/ reuse the existing image.
-  On pre-container build/check failure, :latest stays intact; when both live DB migration chains
-  match PRE_FF, code reverts cleanly to PRE_FF; otherwise the pending state file stays on disk
-  so retrying deploy_main.sh resumes verification or rebuild automatically. Post-recreate rollback
-  restores the rollback tag to :latest and force-recreates backend and crawler containers.
+  web/tsconfig*.json, web/scripts/react-plugins.ts) change between PRE_FF and TARGET,
+  persists PRE_FF/TARGET/candidate tag/started time in <lock-dir>/deploy_pending_image.state
+  BEFORE fast-forwarding, tags dalton-langalpha-backend:rollback-<PRE_FF[:12]>, builds
+  candidate image dalton-langalpha-backend:candidate-<TARGET[:12]> sequentially via
+  docker_build_backend.sh --build-only --tag (about 3-10 minutes, 45m timeout), verifies
+  backend/crawler imports on the candidate in a named container (2m timeout) using the same
+  explicit -f docker-compose.yml -f docker-compose.dalton.yml project, promotes the verified
+  candidate to :latest inside a signal-deferred critical section, verifies backend & crawler
+  resolved images via docker compose config --format json (stdin only), force-recreates
+  backend and crawler containers, and removes the state file once backend and crawler pass
+  health checks and deployment completes. Regular frontend source edits under web/src/ reuse
+  the existing image.
+  On pre-container build/check failure, :latest stays intact; when both live DB migration
+  chains match PRE_FF and containers are untouched, code reverts to PRE_FF and the state file
+  is removed; in all other failure or interrupt cases, the state file is preserved and the
+  script exits non-zero. If <lock-dir>/deploy_pending_image.state is present at startup,
+  deploy_main.sh refuses to deploy, prints the state file contents and manual recovery steps,
+  and exits non-zero. Post-recreate rollback restores the rollback tag to :latest and
+  force-recreates backend and crawler containers.
   Builds integrations/dalton-channel-gateway/ in .deploy-releases/<id>/ before backend restart,
   then atomically switches .deploy-current (with dist and node_modules symlinked to
   .deploy-current/*), verifies import, restarts com.dalton.channel-gateway, checks /health
@@ -95,10 +104,10 @@ Usage: deploy_main.sh [--bridge] [--gateway] [--recreate] [--expect-migration dN
   --expect-migration dNNN   Verify post-deploy dalton migration starts with dNNN.
   --recreate                Recreate backend/crawler containers using explicit Compose files after config check.
   --bridge                  Update com.dalton.research-host (pin expected Guidepoint ownership + drain + kickstart
-                            with PID replacement check + /healthz with Guidepoint lock check when expected owner is
-                            research_host_8951) and com.dalton.researchdata-bridge (kickstart + /healthz with 35s/req,
-                            120s total budget requiring ok:true and initialized server_version), then re-check backend
-                            idle before touching backend.
+                            with confirmed new-PID check + /healthz matching pinned owner/lock/standby for both
+                            research_host_8951 and legacy_proxy_8943) and com.dalton.researchdata-bridge (kickstart
+                            + /healthz with 35s/req, 120s total budget requiring ok:true and initialized server_version),
+                            then re-check backend idle before touching backend.
   --gateway                 Force build and restart of com.dalton.channel-gateway (auto when integrations/dalton-channel-gateway/ changes).
   --first-releases-rollout [--pre-ff <sha>]
                             One-time first rollout from legacy web/dist to web/releases/current after fast-forward.
@@ -1143,6 +1152,7 @@ save_container_logs() {
 BACKEND_COMPOSE_ARGS=()
 BACKEND_COMPOSE_PROJECT=""
 ACTIVE_CANDIDATE_OVERRIDE_FILE=""
+ACTIVE_IMPORT_CHECK_CONTAINER=""
 
 _pending_backend_image_state_file() {
   if [ -n "${DALTON_DEPLOY_PENDING_IMAGE_FILE:-}" ]; then
@@ -1153,8 +1163,11 @@ _pending_backend_image_state_file() {
 }
 
 _write_pending_backend_image_state() {
-  local pre_ff="${1:-}" target="${2:-}" candidate="${3:-}" rollback="${4:-}" stage="${5:-building}"
+  local pre_ff="${1:-}" target="${2:-}" candidate="${3:-}" rollback="${4:-}" started_at="${5:-}" stage="${6:-pre_ff}"
   local state_file="" state_dir="" tmp_file=""
+  if [ -z "$started_at" ]; then
+    started_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  fi
   state_file=$(_pending_backend_image_state_file)
   state_dir=$(dirname "$state_file")
   mkdir -p "$state_dir" 2>/dev/null || return 1
@@ -1164,58 +1177,93 @@ _write_pending_backend_image_state() {
     printf 'PENDING_TARGET=%s\n' "$target"
     printf 'PENDING_CANDIDATE_TAG=%s\n' "$candidate"
     printf 'PENDING_ROLLBACK_TAG=%s\n' "$rollback"
+    printf 'PENDING_STARTED_AT=%s\n' "$started_at"
     printf 'PENDING_STAGE=%s\n' "$stage"
   } > "$tmp_file" || { rm -f "$tmp_file"; return 1; }
   mv -f "$tmp_file" "$state_file" || { rm -f "$tmp_file"; return 1; }
   return 0
 }
 
-_load_pending_backend_image_state() {
-  local state_file="" line="" key="" val=""
-  HAS_PENDING_IMAGE_STATE=0
-  PENDING_IMAGE_PRE_FF=""
-  PENDING_IMAGE_TARGET=""
-  PENDING_IMAGE_CANDIDATE_TAG=""
-  PENDING_IMAGE_ROLLBACK_TAG=""
-  PENDING_IMAGE_STAGE=""
+_read_pending_backend_image_started_at() {
+  local state_file="" line=""
   state_file=$(_pending_backend_image_state_file)
-  if [ ! -e "$state_file" ]; then
-    return 1
-  fi
   if [ ! -f "$state_file" ] || [ -L "$state_file" ] || [ ! -r "$state_file" ]; then
-    echo "WARN: pending image state file ${state_file} is unreadable; forcing rebuild" >&2
-    HAS_PENDING_IMAGE_STATE=1
-    PENDING_IMAGE_STAGE="building"
-    return 0
+    return 1
   fi
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
-    [ -n "$line" ] || continue
     case "$line" in
-      *=*) ;;
-      *) continue ;;
-    esac
-    key="${line%%=*}"
-    val="${line#*=}"
-    case "$key" in
-      PENDING_PRE_FF) PENDING_IMAGE_PRE_FF="$val" ;;
-      PENDING_TARGET) PENDING_IMAGE_TARGET="$val" ;;
-      PENDING_CANDIDATE_TAG) PENDING_IMAGE_CANDIDATE_TAG="$val" ;;
-      PENDING_ROLLBACK_TAG) PENDING_IMAGE_ROLLBACK_TAG="$val" ;;
-      PENDING_STAGE) PENDING_IMAGE_STAGE="$val" ;;
+      PENDING_STARTED_AT=*)
+        printf '%s' "${line#PENDING_STARTED_AT=}"
+        return 0
+        ;;
     esac
   done < "$state_file"
-  HAS_PENDING_IMAGE_STATE=1
-  if [ -z "$PENDING_IMAGE_STAGE" ]; then
-    PENDING_IMAGE_STAGE="building"
-  fi
-  return 0
+  return 1
 }
 
 _clear_pending_backend_image_state() {
   local state_file=""
   state_file=$(_pending_backend_image_state_file)
   rm -f "$state_file" 2>/dev/null || true
+}
+
+_reject_if_pending_backend_image_state_exists() {
+  local state_file="" line="" key="" val=""
+  local st_pre_ff="" st_target="" st_cand="" st_rb=""
+  local image_ref="${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG}"
+  state_file=$(_pending_backend_image_state_file)
+  if [ ! -e "$state_file" ] && [ ! -L "$state_file" ]; then
+    return 0
+  fi
+  echo "ERROR: pending backend image deploy state file exists at ${state_file}; refusing to deploy until resolved manually." >&2
+  if [ -f "$state_file" ] && [ ! -L "$state_file" ] && [ -r "$state_file" ]; then
+    echo "--- state file contents (${state_file}) ---" >&2
+    cat "$state_file" >&2
+    echo "--- end state file ---" >&2
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%$'\r'}"
+      case "$line" in
+        *=*) ;;
+        *) continue ;;
+      esac
+      key="${line%%=*}"
+      val="${line#*=}"
+      case "$key" in
+        PENDING_PRE_FF) st_pre_ff="$val" ;;
+        PENDING_TARGET) st_target="$val" ;;
+        PENDING_CANDIDATE_TAG) st_cand="$val" ;;
+        PENDING_ROLLBACK_TAG) st_rb="$val" ;;
+      esac
+    done < "$state_file"
+  else
+    echo "ERROR: state file ${state_file} is unreadable or not a regular file; inspect permissions/type before removing." >&2
+  fi
+  st_pre_ff="${st_pre_ff:-<PRE_FF>}"
+  st_target="${st_target:-<TARGET>}"
+  st_cand="${st_cand:-${BACKEND_IMAGE_REPO}:candidate-<TARGET[:12]>}"
+  st_rb="${st_rb:-${BACKEND_IMAGE_REPO}:rollback-<PRE_FF[:12]>}"
+  cat >&2 <<EOF
+人工恢复步骤（在部署检出根目录执行: cd ${REPO_ROOT}）：
+1. 核对当前代码提交：
+     git rev-parse HEAD
+2. 核对数据库两条 Alembic 迁移链版本（Dalton 链与上游链）：
+     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc "SELECT version_num FROM alembic_version_dalton"
+     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc "SELECT version_num FROM alembic_version"
+3. 核对当前 ${image_ref}、回退标签与候选标签指向的镜像：
+     docker image inspect --format '{{.Id}} {{.RepoTags}}' "${image_ref}" "${st_rb}" "${st_cand}"
+4. 按核对结果二选一恢复镜像标签并重建 backend 与 crawler：
+   - 恢复旧版本（代码与双链迁移版本均匹配 PRE_FF=${st_pre_ff}）：
+       git reset --keep "${st_pre_ff}"
+       docker tag "${st_rb}" "${image_ref}"
+       docker compose -f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps --force-recreate backend crawler
+   - 切到候选版本（代码与双链迁移版本均匹配 TARGET=${st_target} 且候选镜像已验证）：
+       docker tag "${st_cand}" "${image_ref}"
+       docker compose -f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps --force-recreate backend crawler
+5. 核验 backend (/health) 与 crawler (:8100/health) 均健康后，删除状态文件再重新执行部署：
+     rm -f "${state_file}"
+EOF
+  return 1
 }
 
 _backend_compose_project_name() {
@@ -1265,32 +1313,30 @@ _populate_backend_compose_args() {
   return 0
 }
 
-# Verify via `docker compose config` (using the exact same project & explicit files as build)
-# that both `backend` and `crawler` resolve to the expected image (default dalton-langalpha-backend:latest).
-# Fails closed on config parse error or missing/mismatched service image.
+# Verify via `docker compose config --format json` piped over stdin (never shell vars or argv,
+# keeping credentials out of process args and `bash -x` traces) that both `backend` and `crawler`
+# resolve to the expected image (default dalton-langalpha-backend:latest).
+# Extracts and prints ONLY project name, service names, and image fields in diagnostics.
 _verify_backend_crawler_compose_config() {
   local expected_img="${1:-${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG}}"
-  local cfg="" cfg_rc=0 py=""
+  local py="" rc_file="" compose_rc=0 py_rc=0
   _populate_backend_compose_args || return 1
-  cfg=$(docker compose "${BACKEND_COMPOSE_ARGS[@]}" config 2>&1) || cfg_rc=$?
-  if [ "$cfg_rc" -ne 0 ] || [ -z "$cfg" ]; then
-    echo "ERROR: docker compose config failed before container recreate (exit=${cfg_rc}):" >&2
-    if [ -n "$cfg" ]; then
-      printf '%s\n' "$cfg" | tail -20 >&2
-    fi
-    return 1
-  fi
   py=$(_resolve_deploy_python) || return 1
-  "$py" -B - "$expected_img" "$BACKEND_COMPOSE_PROJECT" "$REPO_ROOT" "$cfg" <<'PY'
+  rc_file=$(mktemp "${TMPDIR:-/tmp}/dalton-compose-cfg-rc.XXXXXX") || return 1
+  {
+    local _c_rc=0
+    docker compose "${BACKEND_COMPOSE_ARGS[@]}" config --format json 2>/dev/null || _c_rc=$?
+    printf '%s\n' "$_c_rc" >"$rc_file"
+  } | "$py" -B -c '
+import json
 import os
-import re
 import sys
 
-expected_raw, cli_proj, repo_root, cfg_text = sys.argv[1:5]
+expected_raw, cli_proj, repo_root = sys.argv[1:4]
 
 def norm_image(ref: str) -> str:
     s = str(ref or "").strip()
-    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in (chr(39), chr(34)):
         s = s[1:-1].strip()
     if not s:
         return ""
@@ -1303,80 +1349,51 @@ def norm_image(ref: str) -> str:
     return f"{s}:latest"
 
 expected_img = norm_image(expected_raw)
+raw_stdin = sys.stdin.read()
+if not raw_stdin.strip():
+    sys.exit(2)
 
-parsed = None
 try:
-    import yaml  # type: ignore
-    loaded = yaml.safe_load(cfg_text)
-    if isinstance(loaded, dict):
-        parsed = loaded
+    parsed = json.loads(raw_stdin)
 except Exception:
-    parsed = None
+    proj_hint = cli_proj or os.path.basename(os.path.abspath(repo_root))
+    print(
+        f"ERROR: compose config verification failed (project={proj_hint}): invalid JSON output",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
-if parsed is not None:
-    proj_name = str(parsed.get("name") or cli_proj or os.path.basename(os.path.abspath(repo_root))).strip()
-    services = parsed.get("services")
-    if not isinstance(services, dict):
-        print("ERROR: docker compose config output has no services mapping", file=sys.stderr)
-        sys.exit(1)
-    svc_info: dict[str, dict[str, object]] = {}
-    for sname in ("backend", "crawler"):
-        sdata = services.get(sname)
-        if isinstance(sdata, dict):
-            svc_info[sname] = {
-                "image": str(sdata.get("image") or "").strip(),
-                "has_build": bool(sdata.get("build")),
-            }
-else:
-    # Minimal stdlib indentation parser fallback when PyYAML is unavailable.
-    proj_name = cli_proj or os.path.basename(os.path.abspath(repo_root))
-    svc_info = {}
-    in_services = False
-    services_indent = -1
-    cur_svc = ""
-    cur_svc_indent = -1
-    for raw in cfg_text.splitlines():
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        ind = len(raw) - len(raw.lstrip(" "))
-        if ind == 0:
-            m_name = re.match(r"^name:\s*(.+?)\s*(?:#.*)?$", stripped)
-            if m_name:
-                proj_name = m_name.group(1).strip().strip('"').strip("'")
-                in_services = False
-                cur_svc = ""
-                continue
-            if re.match(r"^services:\s*(?:#.*)?$", stripped):
-                in_services = True
-                services_indent = ind
-                cur_svc = ""
-                cur_svc_indent = -1
-                continue
-            in_services = False
-            cur_svc = ""
-            continue
-        if not in_services:
-            continue
-        if cur_svc_indent < 0 or ind == cur_svc_indent:
-            m_svc = re.match(r"^([A-Za-z0-9_.-]+):\s*(?:#.*)?$", stripped)
-            if m_svc:
-                cur_svc = m_svc.group(1)
-                cur_svc_indent = ind
-                if cur_svc in ("backend", "crawler"):
-                    svc_info.setdefault(cur_svc, {"image": "", "has_build": False})
-                continue
-        if cur_svc in ("backend", "crawler") and ind > cur_svc_indent:
-            m_img = re.match(r"^image:\s*(.+?)\s*(?:#.*)?$", stripped)
-            if m_img:
-                svc_info[cur_svc]["image"] = m_img.group(1).strip()
-            elif re.match(r"^build:\s*(?:#.*)?$", stripped) or stripped.startswith("build:"):
-                svc_info[cur_svc]["has_build"] = True
+if not isinstance(parsed, dict):
+    proj_hint = cli_proj or os.path.basename(os.path.abspath(repo_root))
+    print(
+        f"ERROR: compose config verification failed (project={proj_hint}): top-level JSON is not an object",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
-errors: list[str] = []
+proj_name = str(parsed.get("name") or cli_proj or os.path.basename(os.path.abspath(repo_root))).strip()
+services = parsed.get("services")
+if not isinstance(services, dict):
+    print(
+        f"ERROR: compose config verification failed (project={proj_name}): missing services mapping",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+service_names = sorted(str(k) for k in services.keys())
+svc_info = {}
+for sname in ("backend", "crawler"):
+    sdata = services.get(sname)
+    if isinstance(sdata, dict):
+        svc_info[sname] = {
+            "image": str(sdata.get("image") or "").strip(),
+            "has_build": bool(sdata.get("build")),
+        }
+
+errors = []
 for sname in ("backend", "crawler"):
     if sname not in svc_info:
-        errors.append(f"service '{sname}' missing from resolved docker compose config")
+        errors.append(f"service {sname} missing (services={service_names})")
         continue
     raw_img = str(svc_info[sname].get("image") or "").strip()
     has_build = bool(svc_info[sname].get("has_build"))
@@ -1387,16 +1404,36 @@ for sname in ("backend", "crawler"):
     else:
         resolved_img = ""
     if resolved_img != expected_img:
+        img_display = resolved_img or "<unset>"
         errors.append(
-            f"service '{sname}' resolves to image '{resolved_img or '<unset>'}', expected '{expected_img}'"
+            f"service {sname} resolves to image {img_display}, expected {expected_img}"
         )
 
 if errors:
     for err in errors:
-        print(f"ERROR: compose config verification failed: {err}", file=sys.stderr)
+        print(
+            f"ERROR: compose config verification failed (project={proj_name}, services={service_names}): {err}",
+            file=sys.stderr,
+        )
     sys.exit(1)
 sys.exit(0)
-PY
+' "$expected_img" "$BACKEND_COMPOSE_PROJECT" "$REPO_ROOT" || py_rc=$?
+  compose_rc=$(tr -d '[:space:]' <"$rc_file" 2>/dev/null || echo 1)
+  rm -f "$rc_file"
+  if ! [[ "$compose_rc" =~ ^[0-9]+$ ]]; then
+    compose_rc=1
+  fi
+  if [ "$compose_rc" -ne 0 ]; then
+    echo "ERROR: docker compose config failed before container recreate (project=${BACKEND_COMPOSE_PROJECT:-<default>}, exit=${compose_rc})" >&2
+    return 1
+  fi
+  if [ "$py_rc" -ne 0 ]; then
+    if [ "$py_rc" -eq 2 ]; then
+      echo "ERROR: docker compose config returned empty JSON output (project=${BACKEND_COMPOSE_PROJECT:-<default>})" >&2
+    fi
+    return 1
+  fi
+  return 0
 }
 
 # Returns: 0 = crawler present, 1 = crawler not present, 2 = compose config error (must abort!).
@@ -1509,141 +1546,104 @@ recreate_backend_and_crawler() {
   return "$rc"
 }
 
-_ensure_pending_backend_image_recorded_after_ff() {
-  local diff_rc=0 eff_pre_ff="" eff_target="" short_pre_ff="" short_target="" cand_tag="" rb_tag=""
-  _load_pending_backend_image_state || true
-  _backend_image_inputs_changed "${PRE_FF:-}" HEAD || diff_rc=$?
-  if [ "$diff_rc" -eq 2 ]; then
-    echo "ERROR: git diff failed while checking backend image build inputs after fast-forward (exit=${diff_rc})" >&2
-    return 1
-  fi
-  if [ "$diff_rc" -eq 1 ] && [ "${HAS_PENDING_IMAGE_STATE:-0}" != "1" ]; then
+_cleanup_import_check_container() {
+  local cname="${1:-${ACTIVE_IMPORT_CHECK_CONTAINER:-}}" state=""
+  [ -n "$cname" ] || return 0
+  if ! docker inspect "$cname" >/dev/null 2>&1; then
     return 0
   fi
-  eff_target=$(git rev-parse HEAD 2>/dev/null || printf '%s' "${TARGET:-}")
-  if [ "${HAS_PENDING_IMAGE_STATE:-0}" = "1" ] && [ -n "${PENDING_IMAGE_PRE_FF:-}" ]; then
-    eff_pre_ff="$PENDING_IMAGE_PRE_FF"
-  else
-    eff_pre_ff="${PRE_FF:-}"
+  docker stop -t 2 "$cname" >/dev/null 2>&1 || true
+  docker rm -f "$cname" >/dev/null 2>&1 || true
+  if docker inspect "$cname" >/dev/null 2>&1; then
+    docker kill "$cname" >/dev/null 2>&1 || true
+    docker rm -f "$cname" >/dev/null 2>&1 || true
   fi
-  short_pre_ff="${eff_pre_ff:0:12}"
-  short_target="${eff_target:0:12}"
-  [ -n "$short_pre_ff" ] && [ -n "$short_target" ] || return 0
-  cand_tag="${BACKEND_IMAGE_REPO}:candidate-${short_target}"
-  rb_tag="${PENDING_IMAGE_ROLLBACK_TAG:-${BACKEND_IMAGE_REPO}:rollback-${short_pre_ff}}"
-  if [ "${HAS_PENDING_IMAGE_STATE:-0}" = "1" ] && [ "${PENDING_IMAGE_TARGET:-}" = "$eff_target" ] && [ -n "${PENDING_IMAGE_STAGE:-}" ]; then
-    return 0
-  fi
-  _write_pending_backend_image_state "$eff_pre_ff" "$eff_target" "$cand_tag" "$rb_tag" "building" || {
-    echo "ERROR: failed to persist pending backend image state file $(_pending_backend_image_state_file)" >&2
+  if docker inspect "$cname" >/dev/null 2>&1; then
+    state=$(docker inspect -f '{{.State.Status}}' "$cname" 2>/dev/null || echo "exists")
+    echo "WARN: import check container ${cname} still present after cleanup attempt (state=${state})" >&2
     return 1
-  }
-  HAS_PENDING_IMAGE_STATE=1
-  PENDING_IMAGE_PRE_FF="$eff_pre_ff"
-  PENDING_IMAGE_TARGET="$eff_target"
-  PENDING_IMAGE_CANDIDATE_TAG="$cand_tag"
-  PENDING_IMAGE_ROLLBACK_TAG="$rb_tag"
-  PENDING_IMAGE_STAGE="building"
+  fi
   return 0
 }
 
 _rebuild_backend_image_if_needed() {
   local diff_rc=0 eff_pre_ff="" eff_target="" short_pre_ff="" short_target="" image_ref=""
   local build_out_file="" build_rc=0 out="" check_out_file="" check_rc=0 check_out=""
-  local candidate_override_file="" skip_build=0
+  local candidate_override_file="" import_container_name="" promote_rc=0 deferred_sig=""
   local -a build_args=()
 
-  _load_pending_backend_image_state || true
   _backend_image_inputs_changed "${PRE_FF:-}" HEAD || diff_rc=$?
   if [ "$diff_rc" -eq 2 ]; then
     echo "ERROR: git diff failed while checking backend image build inputs (exit=${diff_rc})" >&2
     return 1
   fi
-  if [ "$diff_rc" -eq 1 ] && [ "${HAS_PENDING_IMAGE_STATE:-0}" != "1" ]; then
+  if [ "$diff_rc" -eq 1 ]; then
     IMAGE_REBUILD_NEEDED=0
     IMAGE_REBUILT=0
     return 0
   fi
 
   IMAGE_REBUILD_NEEDED=1
+  eff_pre_ff="${PRE_FF:-}"
   eff_target=$(git rev-parse HEAD 2>/dev/null || printf '%s' "${TARGET:-}")
-  if [ "${HAS_PENDING_IMAGE_STATE:-0}" = "1" ] && [ -n "${PENDING_IMAGE_PRE_FF:-}" ]; then
-    eff_pre_ff="$PENDING_IMAGE_PRE_FF"
-  else
-    eff_pre_ff="${PRE_FF:-}"
-  fi
   short_pre_ff="${eff_pre_ff:0:12}"
   short_target="${eff_target:0:12}"
   if [ -z "$short_pre_ff" ] || [ -z "$short_target" ]; then
     echo "ERROR: PRE_FF or TARGET is empty; cannot compute backend image candidate/rollback tags" >&2
     return 1
   fi
+  if [ -z "${IMAGE_BUILD_STARTED_AT:-}" ]; then
+    IMAGE_BUILD_STARTED_AT=$(_read_pending_backend_image_started_at || date -u '+%Y-%m-%dT%H:%M:%SZ')
+  fi
   image_ref="${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG}"
   IMAGE_CANDIDATE_TAG="${BACKEND_IMAGE_REPO}:candidate-${short_target}"
-  IMAGE_ROLLBACK_TAG="${PENDING_IMAGE_ROLLBACK_TAG:-${BACKEND_IMAGE_REPO}:rollback-${short_pre_ff}}"
+  IMAGE_ROLLBACK_TAG="${BACKEND_IMAGE_REPO}:rollback-${short_pre_ff}"
 
   _populate_backend_compose_args || return 1
 
-  if [ "${HAS_PENDING_IMAGE_STATE:-0}" = "1" ] && [ -n "${PENDING_IMAGE_ROLLBACK_TAG:-}" ] \
-     && docker image inspect "$IMAGE_ROLLBACK_TAG" >/dev/null 2>&1; then
-    echo "$(date '+%T') resuming pending backend image deploy (stage=${PENDING_IMAGE_STAGE:-building}, rollback=${IMAGE_ROLLBACK_TAG} preserved)"
-    IMAGE_ROLLBACK_TAG_CREATED=1
-  else
-    echo "$(date '+%T') backend image build inputs changed; tagging ${image_ref} -> ${IMAGE_ROLLBACK_TAG}"
-    if ! docker tag "$image_ref" "$IMAGE_ROLLBACK_TAG"; then
-      echo "ERROR: failed to tag rollback image ${IMAGE_ROLLBACK_TAG} from ${image_ref}" >&2
-      return 1
-    fi
-    IMAGE_ROLLBACK_TAG_CREATED=1
+  echo "$(date '+%T') backend image build inputs changed; tagging ${image_ref} -> ${IMAGE_ROLLBACK_TAG}"
+  if ! docker tag "$image_ref" "$IMAGE_ROLLBACK_TAG"; then
+    echo "ERROR: failed to tag rollback image ${IMAGE_ROLLBACK_TAG} from ${image_ref}" >&2
+    return 1
   fi
+  IMAGE_ROLLBACK_TAG_CREATED=1
 
-  if [ "${HAS_PENDING_IMAGE_STATE:-0}" = "1" ] \
-     && [ "${PENDING_IMAGE_TARGET:-}" = "$eff_target" ] \
-     && [ "${PENDING_IMAGE_CANDIDATE_TAG:-}" = "$IMAGE_CANDIDATE_TAG" ] \
-     && { [ "${PENDING_IMAGE_STAGE:-}" = "checking" ] || [ "${PENDING_IMAGE_STAGE:-}" = "promoted" ]; } \
-     && docker image inspect "$IMAGE_CANDIDATE_TAG" >/dev/null 2>&1; then
-    skip_build=1
-    echo "$(date '+%T') reusing built candidate image ${IMAGE_CANDIDATE_TAG} from pending state; running import check"
+  if ! _write_pending_backend_image_state "$eff_pre_ff" "$eff_target" "$IMAGE_CANDIDATE_TAG" "$IMAGE_ROLLBACK_TAG" "$IMAGE_BUILD_STARTED_AT" "building"; then
+    echo "ERROR: failed to write pending backend image state file $(_pending_backend_image_state_file)" >&2
+    return 1
   fi
-
-  if [ "$skip_build" != "1" ]; then
-    if ! _write_pending_backend_image_state "$eff_pre_ff" "$eff_target" "$IMAGE_CANDIDATE_TAG" "$IMAGE_ROLLBACK_TAG" "building"; then
-      echo "ERROR: failed to write pending backend image state file $(_pending_backend_image_state_file)" >&2
-      return 1
-    fi
-    build_out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-img-build.XXXXXX") || {
-      echo "ERROR: failed to create temp output file for backend image build" >&2
-      return 1
-    }
-    build_args=(--build-only --tag "$IMAGE_CANDIDATE_TAG")
-    if [ -n "$BACKEND_COMPOSE_PROJECT" ]; then
-      build_args+=(--project-name "$BACKEND_COMPOSE_PROJECT")
-    fi
-    echo "$(date '+%T') rebuilding backend candidate image ${IMAGE_CANDIDATE_TAG} sequentially via ${BACKEND_IMAGE_BUILD_SCRIPT} (timeout=${BACKEND_IMAGE_BUILD_TIMEOUT}s)"
-    _run_cmd_in_pgid_with_timeout "$BACKEND_IMAGE_BUILD_TIMEOUT" 0 "$build_out_file" bash "$BACKEND_IMAGE_BUILD_SCRIPT" "${build_args[@]}" || build_rc=$?
-    out=$(cat "$build_out_file" 2>/dev/null || true)
-    rm -f "$build_out_file"
-    if [ "$build_rc" -eq 124 ]; then
-      echo "ERROR: backend image build timed out after ${BACKEND_IMAGE_BUILD_TIMEOUT}s (${IMAGE_CANDIDATE_TAG})" >&2
-      if [ -n "$out" ]; then
-        printf '%s\n' "$out" | tail -20 >&2
-      fi
-      return 1
-    fi
-    if [ "$build_rc" -ne 0 ]; then
-      echo "ERROR: backend image build failed (exit=${build_rc}):" >&2
-      if [ -n "$out" ]; then
-        printf '%s\n' "$out" | tail -20 >&2
-      fi
-      return 1
-    fi
+  build_out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-img-build.XXXXXX") || {
+    echo "ERROR: failed to create temp output file for backend image build" >&2
+    return 1
+  }
+  build_args=(--build-only --tag "$IMAGE_CANDIDATE_TAG")
+  if [ -n "$BACKEND_COMPOSE_PROJECT" ]; then
+    build_args+=(--project-name "$BACKEND_COMPOSE_PROJECT")
+  fi
+  echo "$(date '+%T') rebuilding backend candidate image ${IMAGE_CANDIDATE_TAG} sequentially via ${BACKEND_IMAGE_BUILD_SCRIPT} (timeout=${BACKEND_IMAGE_BUILD_TIMEOUT}s)"
+  _run_cmd_in_pgid_with_timeout "$BACKEND_IMAGE_BUILD_TIMEOUT" 0 "$build_out_file" bash "$BACKEND_IMAGE_BUILD_SCRIPT" "${build_args[@]}" || build_rc=$?
+  out=$(cat "$build_out_file" 2>/dev/null || true)
+  rm -f "$build_out_file"
+  if [ "$build_rc" -eq 124 ]; then
+    echo "ERROR: backend image build timed out after ${BACKEND_IMAGE_BUILD_TIMEOUT}s (${IMAGE_CANDIDATE_TAG})" >&2
     if [ -n "$out" ]; then
-      printf '%s\n' "$out" | tail -5
+      printf '%s\n' "$out" | tail -20 >&2
     fi
-    if ! _write_pending_backend_image_state "$eff_pre_ff" "$eff_target" "$IMAGE_CANDIDATE_TAG" "$IMAGE_ROLLBACK_TAG" "checking"; then
-      echo "ERROR: failed to update pending backend image state file to checking" >&2
-      return 1
+    return 1
+  fi
+  if [ "$build_rc" -ne 0 ]; then
+    echo "ERROR: backend image build failed (exit=${build_rc}):" >&2
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" | tail -20 >&2
     fi
+    return 1
+  fi
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out" | tail -5
+  fi
+  if ! _write_pending_backend_image_state "$eff_pre_ff" "$eff_target" "$IMAGE_CANDIDATE_TAG" "$IMAGE_ROLLBACK_TAG" "$IMAGE_BUILD_STARTED_AT" "checking"; then
+    echo "ERROR: failed to update pending backend image state file to checking" >&2
+    return 1
   fi
 
   check_out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-img-check.XXXXXX") || {
@@ -1657,10 +1657,14 @@ _rebuild_backend_image_if_needed() {
   }
   printf 'services:\n  backend:\n    image: "%s"\n' "$IMAGE_CANDIDATE_TAG" > "$candidate_override_file"
   ACTIVE_CANDIDATE_OVERRIDE_FILE="$candidate_override_file"
-  echo "$(date '+%T') verifying Python imports inside candidate image ${IMAGE_CANDIDATE_TAG} (timeout=${BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT}s)"
+  import_container_name="dalton-import-check-$$"
+  ACTIVE_IMPORT_CHECK_CONTAINER="$import_container_name"
+  echo "$(date '+%T') verifying Python imports inside candidate image ${IMAGE_CANDIDATE_TAG} (container=${import_container_name}, timeout=${BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT}s)"
   _run_cmd_in_pgid_with_timeout "$BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT" 0 "$check_out_file" \
     docker compose "${BACKEND_COMPOSE_ARGS[@]}" -f "$candidate_override_file" \
-    run --rm --no-deps -T --entrypoint "" backend /app/.venv/bin/python -B -c "$BACKEND_IMAGE_IMPORT_CHECK_CODE" || check_rc=$?
+    run --rm --no-deps -T --name "$import_container_name" --entrypoint "" backend /app/.venv/bin/python -B -c "$BACKEND_IMAGE_IMPORT_CHECK_CODE" || check_rc=$?
+  _cleanup_import_check_container "$import_container_name" || true
+  ACTIVE_IMPORT_CHECK_CONTAINER=""
   check_out=$(cat "$check_out_file" 2>/dev/null || true)
   rm -f "$check_out_file" "$candidate_override_file"
   ACTIVE_CANDIDATE_OVERRIDE_FILE=""
@@ -1679,14 +1683,34 @@ _rebuild_backend_image_if_needed() {
     return 1
   fi
 
-  echo "$(date '+%T') promoting verified candidate ${IMAGE_CANDIDATE_TAG} -> ${image_ref}"
-  if ! docker tag "$IMAGE_CANDIDATE_TAG" "$image_ref"; then
-    echo "ERROR: failed to promote ${IMAGE_CANDIDATE_TAG} to ${image_ref}" >&2
+  # Persist "promoting" before touching :latest, and defer INT/TERM across tag promotion +
+  # setting IMAGE_REBUILT=1 so a signal cannot leave :latest promoted with IMAGE_REBUILT=0.
+  if ! _write_pending_backend_image_state "$eff_pre_ff" "$eff_target" "$IMAGE_CANDIDATE_TAG" "$IMAGE_ROLLBACK_TAG" "$IMAGE_BUILD_STARTED_AT" "promoting"; then
+    echo "ERROR: failed to update pending backend image state file to promoting" >&2
     return 1
   fi
-  IMAGE_REBUILT=1
-  if ! _write_pending_backend_image_state "$eff_pre_ff" "$eff_target" "$IMAGE_CANDIDATE_TAG" "$IMAGE_ROLLBACK_TAG" "promoted"; then
-    echo "WARN: failed to update pending backend image state file to promoted" >&2
+  echo "$(date '+%T') promoting verified candidate ${IMAGE_CANDIDATE_TAG} -> ${image_ref}"
+  DEFERRED_SIGNAL=""
+  trap '_record_deferred_signal INT' INT
+  trap '_record_deferred_signal TERM' TERM
+  promote_rc=0
+  docker tag "$IMAGE_CANDIDATE_TAG" "$image_ref" || promote_rc=$?
+  if [ "$promote_rc" -eq 0 ]; then
+    IMAGE_REBUILT=1
+    if ! _write_pending_backend_image_state "$eff_pre_ff" "$eff_target" "$IMAGE_CANDIDATE_TAG" "$IMAGE_ROLLBACK_TAG" "$IMAGE_BUILD_STARTED_AT" "promoted"; then
+      echo "WARN: failed to update pending backend image state file to promoted" >&2
+    fi
+  fi
+  deferred_sig="${DEFERRED_SIGNAL:-}"
+  DEFERRED_SIGNAL=""
+  trap '_on_deploy_interrupt_signal INT' INT
+  trap '_on_deploy_interrupt_signal TERM' TERM
+  if [ -n "$deferred_sig" ]; then
+    _on_deploy_interrupt_signal "$deferred_sig"
+  fi
+  if [ "$promote_rc" -ne 0 ]; then
+    echo "ERROR: failed to promote ${IMAGE_CANDIDATE_TAG} to ${image_ref}" >&2
+    return 1
   fi
   echo "backend image rebuilt and import check ok (${IMAGE_CANDIDATE_TAG} -> ${image_ref}, rollback=${IMAGE_ROLLBACK_TAG})"
   return 0
@@ -2923,6 +2947,10 @@ _on_deploy_interrupt_signal() {
     ACTIVE_STEP_CHILD_PID=""
     ACTIVE_STEP_PGID=""
   fi
+  if [ -n "${ACTIVE_IMPORT_CHECK_CONTAINER:-}" ]; then
+    _cleanup_import_check_container "${ACTIVE_IMPORT_CHECK_CONTAINER}" || true
+    ACTIVE_IMPORT_CHECK_CONTAINER=""
+  fi
   if [ -n "${ACTIVE_STEP_OUT_FILE:-}" ] && [ -e "${ACTIVE_STEP_OUT_FILE}" ]; then
     rm -f "${ACTIVE_STEP_OUT_FILE}" 2>/dev/null || true
     ACTIVE_STEP_OUT_FILE=""
@@ -2931,9 +2959,9 @@ _on_deploy_interrupt_signal() {
     rm -f "${ACTIVE_CANDIDATE_OVERRIDE_FILE}" 2>/dev/null || true
     ACTIVE_CANDIDATE_OVERRIDE_FILE=""
   fi
-  if [ "${RESEARCH_HOST_DRAINED:-0}" = "1" ] && [ "${RESEARCH_HOST_REPLACED:-0}" = "0" ]; then
-    if _research_host_old_pid_still_running "${RESEARCH_HOST_PRE_RESTART_PID:-}"; then
-      echo "WARN: deploy interrupted by SIG${sig} after research-host drain started (old process still running); restoring drain=false" >&2
+  if [ "${RESEARCH_HOST_DRAINED:-0}" = "1" ] || [ "${RESEARCH_HOST_RESTART_INITIATED:-0}" = "1" ]; then
+    if _research_host_is_draining; then
+      echo "WARN: deploy interrupted by SIG${sig} while research-host :${RESEARCH_HOST_PORT}/admin/drain reports draining=true; restoring drain=false" >&2
       if undrain_research_host; then
         echo "research-host restored to accepting requests after SIG${sig}" >&2
       else
@@ -2942,16 +2970,17 @@ _on_deploy_interrupt_signal() {
     fi
   fi
   if [ "${IMAGE_REBUILT:-0}" = "1" ] && [ "${BACKEND_TOUCHED:-0}" = "0" ] && [ "${CRAWLER_TOUCHED:-0}" = "0" ] && [ "${IMAGE_ROLLBACK_TAG_CREATED:-0}" = "1" ]; then
-    echo "WARN: deploy interrupted by SIG${sig} after backend image promotion (before container recreate); restoring ${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG} from ${IMAGE_ROLLBACK_TAG} and keeping pending image state" >&2
+    echo "WARN: deploy interrupted by SIG${sig} after backend image promotion (before container recreate); restoring ${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG} from ${IMAGE_ROLLBACK_TAG} and preserving pending image state" >&2
     if _restore_backend_image_tag; then
       IMAGE_REBUILT=0
       if [ -n "${IMAGE_CANDIDATE_TAG:-}" ]; then
         _write_pending_backend_image_state \
-          "${PENDING_IMAGE_PRE_FF:-${PRE_FF:-}}" \
-          "${PENDING_IMAGE_TARGET:-${TARGET:-}}" \
+          "${PRE_FF:-}" \
+          "${TARGET:-}" \
           "${IMAGE_CANDIDATE_TAG}" \
           "${IMAGE_ROLLBACK_TAG}" \
-          "checking" 2>/dev/null || true
+          "${IMAGE_BUILD_STARTED_AT:-}" \
+          "interrupted_latest_restored" 2>/dev/null || true
       fi
     else
       echo "ERROR: failed to restore ${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG} from ${IMAGE_ROLLBACK_TAG} after SIG${sig}" >&2
@@ -3895,17 +3924,76 @@ _get_launchd_service_pid() {
   return 1
 }
 
-_research_host_old_pid_still_running() {
-  local old_pid="${1:-}" cur_pid=""
-  cur_pid=$(_get_launchd_service_pid "com.dalton.research-host" || true)
-  if [ -n "$old_pid" ]; then
-    [ -n "$cur_pid" ] && [ "$cur_pid" = "$old_pid" ]
-    return $?
+# Wait within a bounded budget for a non-empty PID strictly different from old_pid.
+# Prints confirmed new PID and returns 0 ONLY when BOTH old_pid and cur_pid are non-empty
+# and cur_pid != old_pid.
+# Returns 1 when cur_pid stays equal to old_pid; returns 2 when PID is unqueryable / old_pid unknown.
+_wait_research_host_new_pid() {
+  local old_pid="${1:-}" timeout="${2:-$RESEARCH_HOST_PID_WAIT_TIMEOUT}"
+  local deadline=0 now=0 cur_pid="" last_seen_pid=""
+  if ! [[ "$timeout" =~ ^[0-9]+$ ]]; then
+    timeout=5
   fi
-  if [ -n "$cur_pid" ]; then
-    return 0
+  deadline=$(( $(date +%s) + timeout ))
+  while :; do
+    cur_pid=$(_get_launchd_service_pid "com.dalton.research-host" || true)
+    if [ -n "$cur_pid" ]; then
+      last_seen_pid="$cur_pid"
+      if [ -n "$old_pid" ] && [ "$cur_pid" != "$old_pid" ]; then
+        printf '%s' "$cur_pid"
+        return 0
+      fi
+    fi
+    now=$(date +%s)
+    if [ "$now" -ge "$deadline" ]; then
+      break
+    fi
+    sleep 0.2 2>/dev/null || sleep 1
+  done
+  if [ -n "$old_pid" ] && [ -n "$last_seen_pid" ] && [ "$last_seen_pid" = "$old_pid" ]; then
+    return 1
   fi
-  _is_research_host_loaded
+  return 2
+}
+
+# Query GET :8951/admin/drain; returns 0 iff HTTP 200 and JSON has draining == true.
+_research_host_is_draining() {
+  local _xtrace_was_on=0 rc=0 token="" raw_resp="" body="" http_code="" py=""
+  case "$-" in
+    *x*) _xtrace_was_on=1; set +x ;;
+  esac
+  if ! token=$(_read_research_host_admin_token); then
+    token=""
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  raw_resp=$(curl -q -sS --max-time 5 --noproxy '*' -w '\n%{http_code}' -H @- "http://127.0.0.1:${RESEARCH_HOST_PORT}/admin/drain" <<<"Authorization: Bearer ${token}" 2>/dev/null) || rc=$?
+  token=""
+  if [ "$rc" -ne 0 ]; then
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  _split_curl_body_and_code "$raw_resp"
+  body="$CURL_RESP_BODY"
+  http_code="$CURL_RESP_CODE"
+  if [ "$http_code" != "200" ] || [ -z "$body" ]; then
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  py=$(_resolve_deploy_python 2>/dev/null || true)
+  if [ -z "$py" ]; then
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  rc=0
+  "$py" -B -c 'import json, sys
+try:
+    data = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(1)
+sys.exit(0 if (isinstance(data, dict) and data.get("draining") is True) else 1)' <<<"$body" || rc=$?
+  if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+  return "$rc"
 }
 
 _service_uses_repo_venv() {
@@ -4124,9 +4212,12 @@ def _extract_cli_opt(args: list[str], opt: str) -> str:
             return tok[len(prefix):].strip()
     return ""
 
-def _parse_bridge_kv_file(path: str) -> dict[str, str]:
-    """Match scripts/dalton/researchdata_bridge.py:_read_env_file_dict (literal KEY=VALUE, no ${...} expansion)."""
-    # Reuse bridge's own _read_env_file_dict when present and importable without side effects.
+_BRIDGE_MOD_CACHE = {"loaded": False, "mod": None}
+
+def _load_bridge_module():
+    if _BRIDGE_MOD_CACHE["loaded"]:
+        return _BRIDGE_MOD_CACHE["mod"]
+    _BRIDGE_MOD_CACHE["loaded"] = True
     bridge_script = os.path.join(repo_root, "scripts", "dalton", "researchdata_bridge.py")
     if os.path.isfile(bridge_script):
         try:
@@ -4137,11 +4228,22 @@ def _parse_bridge_kv_file(path: str) -> dict[str, str]:
                 if spec is not None and spec.loader is not None:
                     mod = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(mod)
-                    reader = getattr(mod, "_read_env_file_dict", None)
-                    if callable(reader):
-                        res = reader(Path(path))
-                        if isinstance(res, dict):
-                            return {str(k): str(v) for k, v in res.items()}
+                    _BRIDGE_MOD_CACHE["mod"] = mod
+                    return mod
+        except BaseException:
+            pass
+    return None
+
+def _parse_bridge_kv_file(path: str) -> dict[str, str]:
+    """Match scripts/dalton/researchdata_bridge.py:_read_env_file_dict (literal KEY=VALUE, no ${...} expansion)."""
+    mod = _load_bridge_module()
+    if mod is not None:
+        try:
+            reader = getattr(mod, "_read_env_file_dict", None)
+            if callable(reader):
+                res = reader(Path(path))
+                if isinstance(res, dict):
+                    return {str(k): str(v) for k, v in res.items()}
         except BaseException:
             pass
     out: dict[str, str] = {}
@@ -4255,11 +4357,17 @@ def collect_secret_literals() -> list[str]:
                 sys.path.insert(0, p)
 
         if service == "bridge":
-            # Bridge loads shared repo .env via dotenv/capabilities and service env via _read_env_file_dict (KEY=VALUE, no ${...} expansion).
-            bridge_env_raw = str(child_env.get("DALTON_BRIDGE_ENV_FILE") or "").strip() or os.path.join(
-                effective_home or os.path.expanduser("~"), ".config", "dalton", "researchdata-bridge.env"
-            )
-            bridge_env_path = _resolve_service_path(bridge_env_raw, workdir, effective_home)
+            # Bridge loads shared repo .env via dotenv/capabilities and service env via
+            # resolve_bridge_env_file_path + _read_env_file_dict (KEY=VALUE, no ${...} expansion).
+            bridge_mod = _load_bridge_module()
+            path_resolver = getattr(bridge_mod, "resolve_bridge_env_file_path", None) if bridge_mod is not None else None
+            if callable(path_resolver):
+                bridge_env_path = str(path_resolver(environ=child_env, working_dir=workdir))
+            else:
+                bridge_env_raw = str(child_env.get("DALTON_BRIDGE_ENV_FILE") or "").strip() or os.path.join(
+                    effective_home or os.path.expanduser("~"), ".config", "dalton", "researchdata-bridge.env"
+                )
+                bridge_env_path = _resolve_service_path(bridge_env_raw, workdir, effective_home)
             if os.path.isfile(bridge_env_path):
                 _add_secrets_from_mapping(found, _parse_bridge_kv_file(bridge_env_path))
                 _add_secrets_from_mapping(found, _parse_dotenv_file(bridge_env_path, dict(child_env)))
@@ -4975,16 +5083,26 @@ probes = data.get("probes")
 gp_probe = probes.get("guidepoint") if isinstance(probes, dict) else None
 probe_owner = str(gp_probe.get("target_owner") or "").strip() if isinstance(gp_probe, dict) else ""
 
-need_lock = (effective_target_owner == "research_host_8951") or (probe_owner == "research_host_8951")
-if need_lock:
+if effective_target_owner in VALID_OWNERS:
+    # Both production Guidepoint ownerships require an explicit Guidepoint probe matching
+    # target_owner, owner_lock_held, and standby; responses lacking probes.guidepoint are not ready.
     if not isinstance(gp_probe, dict):
         sys.exit(1)
-    if gp_probe.get("target_owner") != "research_host_8951":
+    if probe_owner != effective_target_owner:
         sys.exit(1)
-    if gp_probe.get("owner_lock_held") is not True:
-        sys.exit(1)
-    if gp_probe.get("standby") is not False:
-        sys.exit(1)
+    if effective_target_owner == "research_host_8951":
+        if gp_probe.get("owner_lock_held") is not True or gp_probe.get("standby") is not False:
+            sys.exit(1)
+    elif effective_target_owner == "legacy_proxy_8943":
+        if gp_probe.get("owner_lock_held") is not False or gp_probe.get("standby") is not True:
+            sys.exit(1)
+elif isinstance(gp_probe, dict) and probe_owner in VALID_OWNERS:
+    if probe_owner == "research_host_8951":
+        if gp_probe.get("owner_lock_held") is not True or gp_probe.get("standby") is not False:
+            sys.exit(1)
+    elif probe_owner == "legacy_proxy_8943":
+        if gp_probe.get("owner_lock_held") is not False or gp_probe.get("standby") is not True:
+            sys.exit(1)
 
 sys.exit(0)
 PY
@@ -5260,7 +5378,7 @@ wait_bridge_health() {
 _format_deploy_record() {
   local cur_head="${1:-unknown}" extra="${2:-}"
   local target_ref="${TARGET:-$cur_head}"
-  local rec="部署记录: PRE_FF=${PRE_FF:-未知}, TARGET=${target_ref:-未知}, HEAD=${cur_head}, backend_touched=${BACKEND_TOUCHED}, crawler_touched=${CRAWLER_TOUCHED}, edge_touched=${EDGE_TOUCHED}, bridge_touched=${BRIDGE_TOUCHED}, research_host_touched=${RESEARCH_HOST_TOUCHED}, research_host_drained=${RESEARCH_HOST_DRAINED}, research_host_restart_initiated=${RESEARCH_HOST_RESTART_INITIATED:-0}, research_host_replaced=${RESEARCH_HOST_REPLACED:-0}, research_host_restarted=${RESEARCH_HOST_RESTARTED}, image_rebuilt=${IMAGE_REBUILT}, gateway_switched=${GATEWAY_SWITCHED}"
+  local rec="部署记录: PRE_FF=${PRE_FF:-未知}, TARGET=${target_ref:-未知}, HEAD=${cur_head}, backend_touched=${BACKEND_TOUCHED}, crawler_touched=${CRAWLER_TOUCHED}, edge_touched=${EDGE_TOUCHED}, bridge_touched=${BRIDGE_TOUCHED}, research_host_touched=${RESEARCH_HOST_TOUCHED}, research_host_drained=${RESEARCH_HOST_DRAINED}, research_host_restart_initiated=${RESEARCH_HOST_RESTART_INITIATED:-0}, research_host_replaced=${RESEARCH_HOST_REPLACED:-0}, research_host_replacement_state=${RESEARCH_HOST_REPLACEMENT_STATE:-none}, research_host_restarted=${RESEARCH_HOST_RESTARTED}, image_rebuilt=${IMAGE_REBUILT}, gateway_switched=${GATEWAY_SWITCHED}"
   if [ -n "$extra" ]; then
     rec="${rec}, ${extra}"
   fi
@@ -5671,7 +5789,7 @@ _print_manual_revert_instructions() {
     echo "     docker tag ${IMAGE_ROLLBACK_TAG} ${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG}"
   fi
   if [ -f "$(_pending_backend_image_state_file)" ]; then
-    echo "   待完成镜像状态文件保留于: $(_pending_backend_image_state_file)（下次执行 deploy_main.sh 会自动继续校验或构建目标镜像并重建容器；如已手工完成复位与重建后再清理该文件）。"
+    echo "   待完成镜像状态文件保留于: $(_pending_backend_image_state_file)（再次运行 deploy_main.sh 会拒绝部署并打印人工恢复步骤；按上述步骤核对并完成镜像与容器恢复后再删除该文件）。"
   fi
   echo "     docker compose -f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps --force-recreate backend crawler edge"
   echo "9. 【方案 B】恢复宿主机服务与看门狗，并验证："
@@ -5688,10 +5806,10 @@ _print_manual_revert_instructions() {
 }
 
 # Auto-revert is safe when:
-# 1) the deploy had no pending migrations (MIGRATING_DEPLOY=0) and PRE_FF's two migration heads
-#    both equal the pre-deploy DB revisions; OR
-# 2) backend image build or import check failed BEFORE any container was touched, AND both live
-#    DB migration chains are confirmed still at PRE_FF's migration heads.
+# 1) backend image build or import check failed BEFORE any container or :latest was touched,
+#    AND BOTH live DB migration chains are confirmed in real time still at PRE_FF's heads; OR
+# 2) (non-image-pre-container path) the deploy had no pending migrations (MIGRATING_DEPLOY=0)
+#    and PRE_FF's two migration heads both equal the pre-deploy DB revisions.
 _can_auto_revert_to_pre_ff() {
   local pre_ff_heads="" pre_ff_dalton="" pre_ff_upstream=""
   local live_dalton="" live_upstream=""
@@ -5701,21 +5819,11 @@ _can_auto_revert_to_pre_ff() {
     return 1
   fi
   IFS=' ' read -r pre_ff_dalton pre_ff_upstream <<<"$pre_ff_heads"
-  if [ "$MIGRATING_DEPLOY" = "0" ]; then
-    if [ -z "${PRE_FF_DALTON_REV:-}" ] || [ -z "${PRE_FF_UPSTREAM_REV:-}" ]; then
-      echo "WARN: auto-revert blocked: pre-deploy DB version unreadable (dalton=${PRE_FF_DALTON_REV:-未能读取}, upstream=${PRE_FF_UPSTREAM_REV:-未能读取})" >&2
+  if [ "${IMAGE_PRE_CONTAINER_FAILURE:-0}" = "1" ]; then
+    if [ "${BACKEND_TOUCHED:-0}" != "0" ] || [ "${CRAWLER_TOUCHED:-0}" != "0" ] || [ "${EDGE_TOUCHED:-0}" != "0" ] || [ "${IMAGE_REBUILT:-0}" != "0" ]; then
+      echo "WARN: auto-revert blocked after image failure: containers or :latest were already touched; preserving pending image state file" >&2
       return 1
     fi
-    if [ "$PRE_FF_DALTON_REV" != "$pre_ff_dalton" ] || [ "$PRE_FF_UPSTREAM_REV" != "$pre_ff_upstream" ]; then
-      echo "WARN: auto-revert blocked: PRE_FF (${PRE_FF}) heads (${pre_ff_dalton}/${pre_ff_upstream}) differ from pre-deploy DB revisions (${PRE_FF_DALTON_REV}/${PRE_FF_UPSTREAM_REV})" >&2
-      return 1
-    fi
-    return 0
-  fi
-  if [ "${IMAGE_PRE_CONTAINER_FAILURE:-0}" = "1" ] \
-     && [ "${BACKEND_TOUCHED:-0}" = "0" ] \
-     && [ "${CRAWLER_TOUCHED:-0}" = "0" ] \
-     && [ "${EDGE_TOUCHED:-0}" = "0" ]; then
     live_dalton=$(get_dalton_alembic_version || true)
     live_upstream=$(get_upstream_alembic_version || true)
     if [ -z "$live_dalton" ] || [ -z "$live_upstream" ]; then
@@ -5727,6 +5835,17 @@ _can_auto_revert_to_pre_ff() {
       return 1
     fi
     echo "pre-container image failure: both DB migration chains confirmed at PRE_FF (${live_dalton}/${live_upstream}) and containers untouched; reverting code to ${PRE_FF}"
+    return 0
+  fi
+  if [ "$MIGRATING_DEPLOY" = "0" ]; then
+    if [ -z "${PRE_FF_DALTON_REV:-}" ] || [ -z "${PRE_FF_UPSTREAM_REV:-}" ]; then
+      echo "WARN: auto-revert blocked: pre-deploy DB version unreadable (dalton=${PRE_FF_DALTON_REV:-未能读取}, upstream=${PRE_FF_UPSTREAM_REV:-未能读取})" >&2
+      return 1
+    fi
+    if [ "$PRE_FF_DALTON_REV" != "$pre_ff_dalton" ] || [ "$PRE_FF_UPSTREAM_REV" != "$pre_ff_upstream" ]; then
+      echo "WARN: auto-revert blocked: PRE_FF (${PRE_FF}) heads (${pre_ff_dalton}/${pre_ff_upstream}) differ from pre-deploy DB revisions (${PRE_FF_DALTON_REV}/${PRE_FF_UPSTREAM_REV})" >&2
+      return 1
+    fi
     return 0
   fi
   return 1
@@ -5798,12 +5917,12 @@ revert_deploy() {
     fi
   fi
 
-  # If research-host drain was initiated and the old process was NOT confirmed replaced
-  # (e.g. drain timed out, kickstart failed while old PID is still alive, or PID did not change),
-  # restore drain=false on the still-running old process BEFORE migration-protection checks.
-  if [ "$RESEARCH_HOST_DRAINED" = "1" ] && [ "${RESEARCH_HOST_REPLACED:-0}" = "0" ]; then
-    if _research_host_old_pid_still_running "${RESEARCH_HOST_PRE_RESTART_PID:-}"; then
-      echo "$(date '+%T') restoring research-host drain=false (old process still running)"
+  # Whenever research-host drain or restart was initiated and :8951/admin/drain still reports
+  # draining=true (including failed kickstart, unchanged PID, unknown/unqueryable PID, or
+  # migration-protected deploys), restore drain=false and verify /healthz BEFORE migration checks.
+  if [ "$RESEARCH_HOST_DRAINED" = "1" ] || [ "${RESEARCH_HOST_RESTART_INITIATED:-0}" = "1" ]; then
+    if _research_host_is_draining; then
+      echo "$(date '+%T') research-host :${RESEARCH_HOST_PORT}/admin/drain reports draining=true (replaced=${RESEARCH_HOST_REPLACED:-0}, state=${RESEARCH_HOST_REPLACEMENT_STATE:-unknown}); restoring drain=false"
       if undrain_research_host; then
         RESEARCH_HOST_UNDRAIN_STATE="ok"
       else
@@ -5823,11 +5942,12 @@ revert_deploy() {
     if _restore_backend_image_tag; then
       if [ -f "$(_pending_backend_image_state_file)" ] && [ -n "${IMAGE_CANDIDATE_TAG:-}" ]; then
         _write_pending_backend_image_state \
-          "${PENDING_IMAGE_PRE_FF:-${PRE_FF:-}}" \
-          "${PENDING_IMAGE_TARGET:-${TARGET:-}}" \
+          "${PRE_FF:-}" \
+          "${TARGET:-}" \
           "${IMAGE_CANDIDATE_TAG}" \
           "${IMAGE_ROLLBACK_TAG}" \
-          "checking" 2>/dev/null || true
+          "${IMAGE_BUILD_STARTED_AT:-}" \
+          "reverted_latest_before_recreate" 2>/dev/null || true
       fi
     else
       echo "WARN: failed to restore ${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG} from ${IMAGE_ROLLBACK_TAG}"
@@ -5869,12 +5989,18 @@ revert_deploy() {
     echo "CODE REVERT FAILED — 代码未能恢复，需人工处理 (HEAD=${cur_head}, PRE_FF=${PRE_FF})"
     return 1
   fi
-  # Clear pending image state only when code actually moved off the pending target commit
-  # (if HEAD is still at PENDING_IMAGE_TARGET, keep the state file so the next deploy retries).
-  if [ -f "$(_pending_backend_image_state_file)" ]; then
-    if [ -n "${PENDING_IMAGE_TARGET:-}" ] && [ "$cur_head" != "$PENDING_IMAGE_TARGET" ]; then
-      _clear_pending_backend_image_state
-    fi
+  # Remove the pending image state file on failure ONLY when build or import check failed
+  # before touching :latest or any container, both live DB migration chains were confirmed
+  # still at PRE_FF, and HEAD was successfully reverted to PRE_FF. All other failure cases
+  # preserve the state file for operator inspection.
+  if [ -f "$(_pending_backend_image_state_file)" ] \
+     && [ "${IMAGE_PRE_CONTAINER_FAILURE:-0}" = "1" ] \
+     && [ "${IMAGE_REBUILT:-0}" = "0" ] \
+     && [ "${BACKEND_TOUCHED:-0}" = "0" ] \
+     && [ "${CRAWLER_TOUCHED:-0}" = "0" ] \
+     && [ "${EDGE_TOUCHED:-0}" = "0" ] \
+     && [ "$cur_head" = "$PRE_FF" ]; then
+    _clear_pending_backend_image_state
   fi
   if ! uv sync --frozen -q >/dev/null 2>&1; then
     echo "WARN: host venv re-sync failed"
@@ -5970,20 +6096,31 @@ revert_deploy() {
       failed_steps+=("image_tag_revert")
     fi
   else
-    if [ "$BACKEND_TOUCHED" = "1" ]; then
-      echo "$(date '+%T') reverting backend"
-      if ! apply_backend; then
-        echo "WARN: backend revert failed"
+    local _revert_recreate_cfg_ok=1
+    if [ "$RECREATE" = "1" ] && { [ "$BACKEND_TOUCHED" = "1" ] || [ "$CRAWLER_TOUCHED" = "1" ]; }; then
+      if ! _verify_backend_crawler_compose_config "${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG}"; then
+        echo "WARN: compose config verification failed on reverted commit before --recreate; skipping backend/crawler container recreate" >&2
+        _revert_recreate_cfg_ok=0
         post_ok=0
-        failed_steps+=("backend_revert")
+        failed_steps+=("compose_config_revert")
       fi
     fi
-    if [ "$CRAWLER_TOUCHED" = "1" ]; then
-      echo "$(date '+%T') reverting crawler"
-      if ! apply_crawler; then
-        echo "WARN: crawler revert failed"
-        post_ok=0
-        failed_steps+=("crawler_revert")
+    if [ "$_revert_recreate_cfg_ok" = "1" ]; then
+      if [ "$BACKEND_TOUCHED" = "1" ]; then
+        echo "$(date '+%T') reverting backend"
+        if ! apply_backend; then
+          echo "WARN: backend revert failed"
+          post_ok=0
+          failed_steps+=("backend_revert")
+        fi
+      fi
+      if [ "$CRAWLER_TOUCHED" = "1" ]; then
+        echo "$(date '+%T') reverting crawler"
+        if ! apply_crawler; then
+          echo "WARN: crawler revert failed"
+          post_ok=0
+          failed_steps+=("crawler_revert")
+        fi
       fi
     fi
   fi
@@ -7159,6 +7296,7 @@ run_deploy_main() {
     RESEARCH_HOST_DRAINED=0
     RESEARCH_HOST_RESTART_INITIATED=0
     RESEARCH_HOST_REPLACED=0
+    RESEARCH_HOST_REPLACEMENT_STATE="none"
     RESEARCH_HOST_RESTARTED=0
     RESEARCH_HOST_PRE_RESTART_PID=""
     RESEARCH_HOST_UNDRAIN_STATE="none"
@@ -7169,12 +7307,8 @@ run_deploy_main() {
     IMAGE_ROLLBACK_TAG=""
     IMAGE_ROLLBACK_TAG_CREATED=0
     IMAGE_PRE_CONTAINER_FAILURE=0
-    HAS_PENDING_IMAGE_STATE=0
-    PENDING_IMAGE_PRE_FF=""
-    PENDING_IMAGE_TARGET=""
-    PENDING_IMAGE_CANDIDATE_TAG=""
-    PENDING_IMAGE_ROLLBACK_TAG=""
-    PENDING_IMAGE_STAGE=""
+    IMAGE_BUILD_STARTED_AT=""
+    ACTIVE_IMPORT_CHECK_CONTAINER=""
     GATEWAY_SWITCHED=0
     GATEWAY_BUILD_FAILED=0
     GATEWAY_REVERT_STATE="not_switched"
@@ -7185,6 +7319,11 @@ run_deploy_main() {
     echo "$(date '+%T') resumed re-executed deploy script for ${TARGET} (protocol=${DEPLOY_RESUME_PROTOCOL}, PRE_FF=${PRE_FF}, backup=${DEPLOY_BACKUP_STATUS:-done})"
   else
     _acquire_deploy_lock || exit 1
+    if ! _reject_if_pending_backend_image_state_exists; then
+      release_deploy_lock || true
+      trap - INT TERM
+      exit 1
+    fi
     if [ -f "$SCRIPT_FILE" ]; then
       if ! running_deploy_sha=$(_file_sha256 "$SCRIPT_FILE"); then
         echo "ERROR: failed to compute startup sha256 for ${SCRIPT_FILE}" >&2
@@ -7424,6 +7563,7 @@ run_deploy_main() {
     RESEARCH_HOST_DRAINED=0
     RESEARCH_HOST_RESTART_INITIATED=0
     RESEARCH_HOST_REPLACED=0
+    RESEARCH_HOST_REPLACEMENT_STATE="none"
     RESEARCH_HOST_RESTARTED=0
     RESEARCH_HOST_PRE_RESTART_PID=""
     RESEARCH_HOST_UNDRAIN_STATE="none"
@@ -7434,12 +7574,8 @@ run_deploy_main() {
     IMAGE_ROLLBACK_TAG=""
     IMAGE_ROLLBACK_TAG_CREATED=0
     IMAGE_PRE_CONTAINER_FAILURE=0
-    HAS_PENDING_IMAGE_STATE=0
-    PENDING_IMAGE_PRE_FF=""
-    PENDING_IMAGE_TARGET=""
-    PENDING_IMAGE_CANDIDATE_TAG=""
-    PENDING_IMAGE_ROLLBACK_TAG=""
-    PENDING_IMAGE_STAGE=""
+    IMAGE_BUILD_STARTED_AT=""
+    ACTIVE_IMPORT_CHECK_CONTAINER=""
     GATEWAY_SWITCHED=0
     GATEWAY_BUILD_FAILED=0
     GATEWAY_REVERT_STATE="not_switched"
@@ -7503,7 +7639,41 @@ run_deploy_main() {
         PREV_DEPLOYED_GATEWAY_TREE="$PRE_FF_GATEWAY_TREE"
       fi
     fi
-    git merge -q --ff-only "$TARGET" || { echo "ff failed, abort"; release_deploy_lock || true; exit 1; }
+    # Determine whether backend image rebuild is needed BEFORE fast-forwarding so we persist the
+    # state file (PRE_FF, TARGET, candidate tag, rollback tag, started time) ahead of git merge.
+    local img_diff_rc=0 _pre_ff_short="" _target_short=""
+    _backend_image_inputs_changed "$PRE_FF" "$TARGET" || img_diff_rc=$?
+    if [ "$img_diff_rc" -eq 2 ]; then
+      echo "ERROR: git diff failed while checking backend image build inputs (exit=${img_diff_rc}): aborting before fast-forward (backend not restarted)" >&2
+      release_deploy_lock || true
+      exit 1
+    fi
+    if [ "$img_diff_rc" -eq 0 ]; then
+      IMAGE_REBUILD_NEEDED=1
+      _pre_ff_short="${PRE_FF:0:12}"
+      _target_short="${TARGET:0:12}"
+      if [ -z "$_pre_ff_short" ] || [ -z "$_target_short" ]; then
+        echo "ERROR: PRE_FF or TARGET is empty; cannot compute backend image tags before fast-forward" >&2
+        release_deploy_lock || true
+        exit 1
+      fi
+      IMAGE_CANDIDATE_TAG="${BACKEND_IMAGE_REPO}:candidate-${_target_short}"
+      IMAGE_ROLLBACK_TAG="${BACKEND_IMAGE_REPO}:rollback-${_pre_ff_short}"
+      IMAGE_BUILD_STARTED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+      if ! _write_pending_backend_image_state "$PRE_FF" "$TARGET" "$IMAGE_CANDIDATE_TAG" "$IMAGE_ROLLBACK_TAG" "$IMAGE_BUILD_STARTED_AT" "pre_ff"; then
+        echo "ERROR: failed to write pending backend image state file $(_pending_backend_image_state_file): aborting before fast-forward (backend not restarted)" >&2
+        release_deploy_lock || true
+        exit 1
+      fi
+    fi
+    if ! git merge -q --ff-only "$TARGET"; then
+      echo "ff failed, abort"
+      if [ "${IMAGE_REBUILD_NEEDED:-0}" = "1" ] && [ "$(git rev-parse HEAD 2>/dev/null || true)" = "$PRE_FF" ]; then
+        _clear_pending_backend_image_state
+      fi
+      release_deploy_lock || true
+      exit 1
+    fi
     post_ff_head=$(git rev-parse HEAD 2>/dev/null || true)
     if [ "$post_ff_head" != "$TARGET" ]; then
       echo "ERROR: post-ff HEAD (${post_ff_head:-unknown}) does not match TARGET (${TARGET}): reverting" >&2
@@ -7625,13 +7795,6 @@ run_deploy_main() {
   if ! compute_migrating_deploy; then
     echo "ERROR: failed to determine migrating_deploy for HEAD; treating as migrating deploy" >&2
     MIGRATING_DEPLOY=1
-    revert_deploy
-    release_deploy_lock || true
-    exit 1
-  fi
-  if ! _ensure_pending_backend_image_recorded_after_ff; then
-    echo "ERROR: failed to persist pending backend image state after fast-forward: reverting (backend not restarted)" >&2
-    IMAGE_PRE_CONTAINER_FAILURE=1
     revert_deploy
     release_deploy_lock || true
     exit 1
@@ -7851,26 +8014,45 @@ run_deploy_main() {
       fi
       RESEARCH_HOST_RESTART_INITIATED=1
       RESEARCH_HOST_TOUCHED=1
-      local _ks_rc=0 _post_ks_pid=""
+      local _ks_rc=0 _post_ks_pid="" _pid_wait_rc=0
       launchctl kickstart -k "gui/$(id -u)/com.dalton.research-host" || _ks_rc=$?
       if [ "$_ks_rc" -ne 0 ]; then
-        if ! _research_host_old_pid_still_running "$RESEARCH_HOST_PRE_RESTART_PID"; then
+        _post_ks_pid=$(_get_launchd_service_pid "com.dalton.research-host" || true)
+        if [ -n "$RESEARCH_HOST_PRE_RESTART_PID" ] && [ -n "$_post_ks_pid" ] && [ "$_post_ks_pid" != "$RESEARCH_HOST_PRE_RESTART_PID" ]; then
           RESEARCH_HOST_REPLACED=1
+          RESEARCH_HOST_REPLACEMENT_STATE="replaced"
           RESEARCH_HOST_RESTARTED=1
+        elif [ -n "$RESEARCH_HOST_PRE_RESTART_PID" ] && [ "$_post_ks_pid" = "$RESEARCH_HOST_PRE_RESTART_PID" ]; then
+          RESEARCH_HOST_REPLACED=0
+          RESEARCH_HOST_REPLACEMENT_STATE="unchanged"
+        else
+          RESEARCH_HOST_REPLACED=0
+          RESEARCH_HOST_REPLACEMENT_STATE="unknown"
         fi
-        echo "ERROR: research-host kickstart failed (exit=${_ks_rc}, replaced=${RESEARCH_HOST_REPLACED}): reverting" >&2
+        echo "ERROR: research-host kickstart failed (exit=${_ks_rc}, replaced=${RESEARCH_HOST_REPLACED}, state=${RESEARCH_HOST_REPLACEMENT_STATE}): reverting" >&2
         revert_deploy
         release_deploy_lock || true
         exit 1
       fi
-      _post_ks_pid=$(_get_launchd_service_pid "com.dalton.research-host" || true)
-      if [ -n "$RESEARCH_HOST_PRE_RESTART_PID" ] && [ "$_post_ks_pid" = "$RESEARCH_HOST_PRE_RESTART_PID" ]; then
-        echo "ERROR: research-host kickstart returned 0 but process PID did not change (still ${_post_ks_pid}): reverting" >&2
+      _pid_wait_rc=0
+      _post_ks_pid=$(_wait_research_host_new_pid "$RESEARCH_HOST_PRE_RESTART_PID") || _pid_wait_rc=$?
+      if [ "$_pid_wait_rc" -eq 1 ]; then
+        RESEARCH_HOST_REPLACED=0
+        RESEARCH_HOST_REPLACEMENT_STATE="unchanged"
+        echo "ERROR: research-host kickstart returned 0 but process PID did not change (still ${RESEARCH_HOST_PRE_RESTART_PID}): reverting" >&2
+        revert_deploy
+        release_deploy_lock || true
+        exit 1
+      elif [ "$_pid_wait_rc" -ne 0 ] || [ -z "$_post_ks_pid" ]; then
+        RESEARCH_HOST_REPLACED=0
+        RESEARCH_HOST_REPLACEMENT_STATE="unknown"
+        echo "ERROR: research-host kickstart returned 0 but could not confirm a new PID (pre_pid=${RESEARCH_HOST_PRE_RESTART_PID:-unknown}, state=unknown): reverting" >&2
         revert_deploy
         release_deploy_lock || true
         exit 1
       fi
       RESEARCH_HOST_REPLACED=1
+      RESEARCH_HOST_REPLACEMENT_STATE="replaced"
       RESEARCH_HOST_RESTARTED=1
       RESEARCH_HOST_DRAINED=0
       if ! wait_research_host_health; then
@@ -7923,7 +8105,6 @@ run_deploy_main() {
       release_deploy_lock || true
       exit 1
     fi
-    _clear_pending_backend_image_state
   else
     local _crawler_svc_rc=0
     _compose_has_crawler_strict || _crawler_svc_rc=$?
@@ -8104,6 +8285,9 @@ run_deploy_main() {
     if ! _clear_gateway_pending; then
       echo "WARN: failed to remove $(_gateway_pending_file)" >&2
     fi
+  fi
+  if [ "${IMAGE_REBUILT:-0}" = "1" ]; then
+    _clear_pending_backend_image_state
   fi
   _format_deploy_record "$(git rev-parse HEAD 2>/dev/null || echo unknown)"
   release_deploy_lock || true
