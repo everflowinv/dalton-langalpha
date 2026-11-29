@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import json
 import sys
 from pathlib import Path
@@ -104,6 +105,9 @@ def _bridge_with_usage_file(tmp_path: Path) -> rb.ResearchDataBridge:
     bridge = rb.ResearchDataBridge.__new__(rb.ResearchDataBridge)
     bridge.cfg = cfg
     bridge._usage_lock = asyncio.Lock()
+    # Research bridge batch 4 step 1 counts in-flight ledger writes under a thread lock.
+    bridge._usage_jsonl_write_lock = threading.Lock()
+    bridge._usage_jsonl_write_threads = 0
     return bridge
 
 

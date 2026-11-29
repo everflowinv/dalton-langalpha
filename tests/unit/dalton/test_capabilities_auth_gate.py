@@ -1275,7 +1275,8 @@ class TestCustomerSmokeWorkflowContract:
         assert proc.returncode == 0, f"customer-smoke bash -n failed: {proc.stderr}"
 
         # 2. Inline Python syntax check
-        match = re.search(r"python3 - <<'PY'\n(.*?)\nPY\b", run_script, flags=re.S)
+        # Lane 129 sends the smoke output to a log file (`python3 - >"$LOG" 2>&1 <<'PY'`).
+        match = re.search(r"python3 -[^\n]*<<'PY'\n(.*?)\nPY\b", run_script, flags=re.S)
         assert match is not None, "Expected inline python3 - <<'PY' block in customer-smoke"
         py_src = match.group(1)
         compile(py_src, "customer-smoke-inline.py", "exec")
