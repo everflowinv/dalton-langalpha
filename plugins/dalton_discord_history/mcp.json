@@ -1,0 +1,12 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "dalton_discord_history": {
+      "type": "streamable-http",
+      "url": "${DALTON_DISCORD_BRIDGE_MCP_URL}",
+      "headers": {
+        "Authorization": "Bearer ${DALTON_BRIDGE_TOKEN}"
+      }
+    }
+  }
+}

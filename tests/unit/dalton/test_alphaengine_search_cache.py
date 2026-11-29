@@ -1132,7 +1132,12 @@ async def test_bash_tool_binds_caller_identity(tmp_path: Path) -> None:
     captured_caller_env: dict[str, str] = {}
 
     async def _fake_start_bash(
-        command: str, *, working_dir: str | None = None, wait_s: float = 0.0, context: Any = None
+        command: str,
+        *,
+        working_dir: str | None = None,
+        wait_s: float = 0.0,
+        context: Any = None,
+        until: Any = None,
     ) -> JobOutcome:
         captured_caller_env.update(caller_env())
         return Ended(JobHandle("cmd-1", 0), 0, "ok", [])

@@ -137,10 +137,13 @@ def _yf_cache(monkeypatch) -> Any:
 
 
 def _fmp(monkeypatch) -> Any:
-    """FMPClient replaced by an autospec; returns the class mock."""
-    fmp_cls = create_autospec(FMPClient)
-    monkeypatch.setattr(calendar_mod, "FMPClient", fmp_cls)
-    return fmp_cls
+    """get_fmp_client replaced by an autospec returning an FMPClient instance mock."""
+    from src.data_client import fmp as fmp_pkg
+
+    client = create_autospec(FMPClient, instance=True)
+    getter = create_autospec(fmp_pkg.get_fmp_client, return_value=client)
+    monkeypatch.setattr(calendar_mod, "get_fmp_client", getter)
+    return getter
 
 
 def _yf_fetch(monkeypatch, rows: list[dict[str, Any]] | None, error: Any | None = None):
@@ -176,7 +179,7 @@ async def test_earnings_quota_exhausted_falls_back_to_yfinance(monkeypatch):
     assert resp.count == 2
     assert resp.data == [EarningsEvent(**r) for r in YF_EARNINGS_ROWS]
     yf_fetch.assert_awaited_once_with(FROM, TO)
-    fmp_cls.return_value.close.assert_awaited_once()
+    fmp_cls.return_value.close.assert_not_awaited()
     # The fallback's answer goes to yfinance's own 1h cache, never FMP's 24h.
     yf_store.assert_awaited_once_with(YF_EARNINGS_ROWS, FROM, TO)
     fmp_cache.set.assert_not_awaited()
@@ -200,6 +203,9 @@ async def test_earnings_fmp_construction_failure_uses_yfinance(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_earnings_fmp_success_never_calls_yfinance(monkeypatch):
+    from src.data_client.fmp.fmp_client import fmp_key_fingerprint
+
+    monkeypatch.setenv("FMP_API_KEY", "test-fmp-cal-success-key")
     fmp_cache = _fmp_cache(monkeypatch)
     _yf_cache(monkeypatch)
     fmp_cls = _fmp(monkeypatch)
@@ -224,7 +230,9 @@ async def test_earnings_fmp_success_never_calls_yfinance(monkeypatch):
     assert resp.count == 1
     assert resp.data[0].revenueActual == 94930000000
     yf_fetch.assert_not_awaited()
-    fmp_cache.set.assert_awaited_once_with(fmp_rows, FROM, TO)
+    fmp_cache.set.assert_awaited_once_with(
+        fmp_rows, FROM, TO, key_fp=fmp_key_fingerprint("test-fmp-cal-success-key")
+    )
 
 
 @pytest.mark.asyncio
@@ -249,6 +257,7 @@ async def test_earnings_both_sources_fail_returns_empty_not_500(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_earnings_cached_fmp_answer_skips_everything(monkeypatch):
+    monkeypatch.setenv("FMP_API_KEY", "test-fmp-cal-cached-key")
     fmp_cache = _fmp_cache(monkeypatch)
     fmp_cache.get.return_value = YF_EARNINGS_ROWS
     yf_cold = _yf_cache(monkeypatch)
@@ -604,7 +613,7 @@ async def test_economic_quota_exhausted_falls_back_to_yfinance(monkeypatch):
     assert resp.count == 1
     assert resp.data == [EconomicEvent(**r) for r in YF_ECONOMIC_ROWS]
     yf_econ.assert_awaited_once_with(FROM, TO)
-    fmp_cls.return_value.close.assert_awaited_once()
+    fmp_cls.return_value.close.assert_not_awaited()
 
 
 @pytest.mark.asyncio

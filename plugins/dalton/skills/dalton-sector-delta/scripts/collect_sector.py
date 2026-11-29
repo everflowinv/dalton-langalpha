@@ -4,7 +4,8 @@ collect_sector.py — 行业覆盖单元的资料增量采集脚本（sector lay
 
 纯确定性代码，不调用大语言模型。与公司增量脚本
 `.agents/skills/dalton-thesis-delta/scripts/collect.py` 共用同一条
-researchdata 调用路与响应解析（import 复用，不复制传输层），
+独立研究连接器调用路（`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、
+`dalton_guidepoint`）与响应解析（import 复用，不复制传输层），
 但采集面按行业边界收敛：
 
   - 检索词来自 data/sector.json：行业名（name / name_zh）与成员公司名
@@ -35,6 +36,7 @@ import importlib.util
 import json
 import re
 import sys
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -47,6 +49,18 @@ THESIS_DELTA_COLLECT = (
 )
 
 SECTOR_ROUTES = ("sales-notes", "tmtb", "funda-ai", "guidepoint")
+SECTOR_ROUTE_SERVERS: dict[str, str] = {
+    "sales-notes": "dalton_sales_notes",
+    "tmtb": "dalton_tmtb",
+    "funda-ai": "dalton_funda_ai",
+    "guidepoint": "dalton_guidepoint",
+}
+SECTOR_ROUTE_DEFAULT_TOOLS: dict[str, str] = {
+    "sales-notes": "search",
+    "tmtb": "search",
+    "funda-ai": "search",
+    "guidepoint": "search_library",
+}
 SKIPPED_SOURCES = [
     {"source": "sec", "reason": "行业不采集证券类事件：公司侧发现一次，经跨单元联动进入行业"},
     {"source": "cnhk", "reason": "行业不采集证券类事件：公司侧发现一次，经跨单元联动进入行业"},
@@ -152,13 +166,92 @@ def _term_meta(term: str) -> dict[str, Any]:
     return {"ticker": "", "name": term, "aliases": [term]}
 
 
+def resolve_enabled_sector_routes(
+    routes: Sequence[str] = SECTOR_ROUTES,
+) -> tuple[list[str], list[dict[str, str]], str]:
+    """Resolve currently enabled sector connector routes without requiring `researchdata_bridge`.
+
+    Checks workspace MCP config (`connector_transport.load_mcp_servers_config`) and
+    per-connector availability (`tools.<server>`). Returns ``(enabled_routes,
+    disabled_entries, error_if_none)``.
+    """
+    loader = getattr(_base, "_load_connector_transport_helper", None)
+    ct = loader() if callable(loader) else None
+    enabled: list[str] = []
+    disabled: list[dict[str, str]] = []
+    servers_cfg: dict[str, Any] | None = None
+    cfg_err = ""
+    if ct is not None and hasattr(ct, "load_mcp_servers_config"):
+        servers_cfg, cfg_err = ct.load_mcp_servers_config()
+
+    if servers_cfg is not None:
+        for route in routes:
+            srv = SECTOR_ROUTE_SERVERS.get(route)
+            if not srv:
+                continue
+            entry = servers_cfg.get(srv)
+            if srv in servers_cfg and not (isinstance(entry, dict) and entry.get("enabled") is False):
+                enabled.append(route)
+            else:
+                disabled.append(
+                    {
+                        "source": route,
+                        "reason": f"连接器 {srv} 当前未启用，按部署能力跳过",
+                    }
+                )
+        if not enabled:
+            return (
+                [],
+                disabled,
+                "工作区未启用任何行业研究独立连接器（dalton_sales_notes / dalton_tmtb / dalton_funda_ai / dalton_guidepoint）",
+            )
+        return enabled, disabled, ""
+
+    # Fallback when mcp_client_config.json is absent: probe importable sandbox wrappers directly
+    for route in routes:
+        srv = SECTOR_ROUTE_SERVERS.get(route)
+        tool = SECTOR_ROUTE_DEFAULT_TOOLS.get(route, "search")
+        if not srv:
+            continue
+        ok = False
+        if ct is not None and hasattr(ct, "_check_wrapper_tool_signature"):
+            verdict = ct._check_wrapper_tool_signature(srv, tool, set())
+            ok = verdict is True
+        else:
+            try:
+                mod = __import__(f"tools.{srv}", fromlist=[tool])
+                ok = callable(getattr(mod, tool, None))
+            except Exception:
+                ok = False
+        if ok:
+            enabled.append(route)
+        else:
+            disabled.append(
+                {
+                    "source": route,
+                    "reason": f"连接器 {srv} 当前不可用，跳过",
+                }
+            )
+
+    if not enabled:
+        return (
+            [],
+            disabled,
+            cfg_err
+            or "沙箱内未找到任何可用的行业研究独立连接器包装模块（tools.dalton_sales_notes / tools.dalton_tmtb / tools.dalton_funda_ai / tools.dalton_guidepoint）",
+        )
+    return enabled, disabled, ""
+
+
 def collect_sector_sources(
     terms: list[str],
     since: str,
     until: str,
     seen: set[str],
+    *,
+    routes: Sequence[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """逐词检索四个内部来源，返回 (packet 片段, 状态)。
+    """逐词检索已启用的内部行业来源，返回 (packet 片段, 状态)。
 
     新文档按来源文档 id 去重（guidepoint 归一化为 guidepoint:<id>），
     并记录命中的检索词；同一文档被多个检索词命中只保留一条，guidepoint
@@ -169,6 +262,7 @@ def collect_sector_sources(
     `has_more=true` 等未扫完信号让该次查询记 `incomplete`，来源聚合
     `ok=false`，最终 `all_sources_ok=false`、不允许短路成"无新增"。
     """
+    active_routes = tuple(routes) if routes is not None else SECTOR_ROUTES
     new_docs: dict[str, dict[str, Any]] = {}
     status: dict[str, dict[str, Any]] = {}
     # (doc_id, qa 键)：同一访谈被第二个检索词再次返回时，问答只留一份
@@ -176,7 +270,7 @@ def collect_sector_sources(
 
     for term in terms:
         meta = _term_meta(term)
-        for route in SECTOR_ROUTES:
+        for route in active_routes:
             tool_name, req_args = build_internal_route_request(route, meta, since, until)
             st_key = f"{route}:{term}"
             res = call_bridge_jsonrpc(tool_name, req_args)
@@ -373,19 +467,19 @@ def cmd_collect(args: argparse.Namespace) -> int:
     ws_dir = Path(args.workspace_dir).resolve()
     P = sector_tracker_paths(ws_dir)
 
-    transport = resolve_researchdata_transport()
-    if transport["mode"] is None:
+    enabled_routes, disabled_route_entries, transport_err = resolve_enabled_sector_routes()
+    if not enabled_routes:
         print(
             json.dumps(
                 {
                     "ok": False,
                     "status": RESEARCHDATA_TRANSPORT_UNCONFIGURED,
                     "subject_kind": "sector",
-                    "error": transport["error"],
+                    "error": transport_err,
                     "hint": (
-                        "沙箱内应经 PTC 包装模块（tools.researchdata）调用，或设 "
-                        "DALTON_RESEARCHDATA_URL 走 HTTP 桥；两者皆不可用，本轮未采集任何来源，"
-                        "按取数失败如实汇报，不要当成“本轮无新文档”"
+                        "沙箱内应至少挂载一个行业研究独立连接器（dalton_sales_notes / "
+                        "dalton_tmtb / dalton_funda_ai / dalton_guidepoint）；当前均不可用，"
+                        "本轮未采集任何来源，按取数失败如实汇报，不要当成“本轮无新文档”"
                     ),
                 },
                 ensure_ascii=False,
@@ -445,12 +539,13 @@ def cmd_collect(args: argparse.Namespace) -> int:
     run_dir = P["tracker"] / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    packet_frag, _ = collect_sector_sources(terms, since, until, seen)
+    packet_frag, _ = collect_sector_sources(terms, since, until, seen, routes=enabled_routes)
     failed_sources = summarize_sector_failures(packet_frag["status"])
     all_sources_ok = len(failed_sources) == 0
     short_circuit_eligible = all_sources_ok and len(packet_frag["new"]) == 0
 
     sector_name = str(sector_doc.get("name_zh") or sector_doc.get("name") or "").strip()
+    all_skipped = [*SKIPPED_SOURCES, *disabled_route_entries]
     packet = {
         "subject_kind": "sector",
         "sector": sector_name,
@@ -459,12 +554,13 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "since": since,
         "until": until,
         "terms": terms,
+        "enabled_routes": enabled_routes,
         "all_sources_ok": all_sources_ok,
         "failed_sources": failed_sources,
         "short_circuit_eligible": short_circuit_eligible,
         "internal_status": packet_frag["status"],
         "internal": packet_frag,
-        "skipped": SKIPPED_SOURCES,
+        "skipped": all_skipped,
     }
 
     pkt_json_path = run_dir / "packet.json"
@@ -481,13 +577,14 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "since": since,
         "until": until,
         "terms": terms,
+        "enabled_routes": enabled_routes,
         "failed_sources": failed_sources,
         "short_circuit_eligible": short_circuit_eligible,
         "packet_json": str(pkt_json_path.relative_to(ws_dir)),
         "packet_md": str(pkt_md_path.relative_to(ws_dir)),
         "internal_status": packet_frag["status"],
         "counts": {"internal": len(packet_frag["new"])},
-        "skipped": [s["source"] for s in SKIPPED_SOURCES],
+        "skipped": [s["source"] for s in all_skipped],
         "next": (
             f"python3 .agents/skills/dalton-sector-delta/scripts/collect_sector.py commit "
             f"--workspace-dir {ws_dir} --run-id {run_id} --material yes|no --summary '...'"

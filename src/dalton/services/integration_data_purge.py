@@ -2210,9 +2210,11 @@ async def _resolve_thread_ranges(
     """Compute ``{thread_id: (min_turn, max_turn)}`` from ledger snapshot + unpurged touches."""
     ranges: dict[str, tuple[int, int]] = {}
     for tid, val in (ledger.purged_max_turn_by_thread or {}).items():
+        if str(tid).startswith("_"):
+            continue
         if isinstance(val, Mapping) and "min_turn" in val and "max_turn" in val:
             ranges[str(tid)] = (int(val["min_turn"]), int(val["max_turn"]))
-        elif isinstance(val, int):
+        elif isinstance(val, int) and not isinstance(val, bool):
             ranges[str(tid)] = (0, int(val))
 
     # Fill in min_turn from unpurged touches if any entry only stored an int max_turn
@@ -2299,8 +2301,6 @@ async def run_local_purge(
     _lock_held: bool = False,
     _claimed_attempt_gen: int | None = None,
     lease_seconds: int = 300,
-    tracker_snapshot: Any = None,
-    expected_tracker_calendar_id: str | None = None,
 ) -> LocalPurgeReport:
     """Execute the 6-layer Scheme 2A local online purge for ``purge_id`` (idempotent & re-entrant).
 
@@ -2335,8 +2335,6 @@ async def run_local_purge(
         cancel_drain_timeout_s=cancel_drain_timeout_s,
         claimed_attempt_gen=claimed_gen,
         lease_seconds=lease_seconds,
-        tracker_snapshot=tracker_snapshot,
-        expected_tracker_calendar_id=expected_tracker_calendar_id,
     )
 
 
@@ -2776,8 +2774,6 @@ async def _run_local_purge_body(
     cancel_drain_timeout_s: float = 120.0,
     claimed_attempt_gen: int | None = None,
     lease_seconds: int = 300,
-    tracker_snapshot: Any = None,
-    expected_tracker_calendar_id: str | None = None,
 ) -> LocalPurgeReport:
     report = LocalPurgeReport(purge_id=str(purge_id))
     completed_or_superseded = False
@@ -2972,43 +2968,13 @@ async def _run_local_purge_body(
                 conn=appr_conn,
             )
 
-        # Layer 6b (local phase): Clear local tracker workspace event IDs BEFORE committing
-        # local purge, NEVER waiting on remote Google HTTP before unblocking threads.
-        # Remote Google managed-event deletion executes strictly AFTER local commit unblocks
-        # threads so slow/failing upstream calls cannot delay thread unblocking.
+        # Layer 6b: Tracker calendar extension point (Step 4) or reconcile flag
         tracker_reconcile_needed = False
-        run_post_commit_tracker_remote = False
-        eff_expected_cal_id = (
-            expected_tracker_calendar_id
-            if expected_tracker_calendar_id
-            else ledger.tracker_calendar_id
-        )
         handler = get_tracker_purge_handler()
         if handler is not None:
             try:
-                sig = inspect.signature(handler)
-                kwargs: dict[str, Any] = {}
-                if "snapshot" in sig.parameters:
-                    kwargs["snapshot"] = tracker_snapshot
-                if "expected_calendar_id" in sig.parameters:
-                    kwargs["expected_calendar_id"] = eff_expected_cal_id
-                if "include_remote" in sig.parameters:
-                    from src.dalton.integrations.tracker_calendar import (
-                        is_tracker_owner_calendar_ledger,
-                    )
-
-                    if is_tracker_owner_calendar_ledger(ledger):
-                        kwargs["include_remote"] = False
-                        ws_ok = bool(await handler(ledger, **kwargs))
-                        # Commit tracker_reconcile_needed=True atomically with thread unblock;
-                        # post-commit remote cleanup clears it iff Google cleanup finishes cleanly.
-                        tracker_reconcile_needed = True
-                        run_post_commit_tracker_remote = ws_ok
-                    else:
-                        tracker_reconcile_needed = False
-                else:
-                    handled = await handler(ledger, **kwargs)
-                    tracker_reconcile_needed = not bool(handled)
+                handled = await handler(ledger)
+                tracker_reconcile_needed = not bool(handled)
             except Exception:
                 logger.warning(
                     "[purge] tracker purge handler raised for purge_id=%s; marking tracker_reconcile_needed",
@@ -3117,12 +3083,7 @@ async def _run_local_purge_body(
                             SET local_purge_status = 'completed',
                                 local_completed_at = NOW(),
                                 local_purge_inflight_until = NULL,
-                                tracker_reconcile_needed = %(tracker_reconcile)s,
-                                next_retry_at = CASE
-                                    WHEN %(defer_revoke)s AND remote_revoke_status = 'pending'
-                                    THEN GREATEST(COALESCE(next_retry_at, NOW()), NOW() + INTERVAL '60 seconds')
-                                    ELSE next_retry_at
-                                END,
+                                tracker_reconcile_needed = tracker_reconcile_needed OR %(tracker_reconcile)s,
                                 completed_at = CASE
                                     WHEN remote_revoke_status IN ('succeeded', 'superseded', 'not_applicable')
                                     THEN COALESCE(completed_at, NOW())
@@ -3134,54 +3095,15 @@ async def _run_local_purge_body(
                             """,
                             {
                                 "tracker_reconcile": tracker_reconcile_needed,
-                                "defer_revoke": bool(run_post_commit_tracker_remote),
                                 "purge_id": str(purge_id),
                                 "expected_attempt_gen": claimed_attempt_gen,
                             },
                         )
-                        if run_post_commit_tracker_remote and ledger.provider == "google":
-                            await cur.execute(
-                                """
-                                UPDATE dalton_integration_purge_ledger
-                                SET next_retry_at = GREATEST(
-                                    COALESCE(next_retry_at, NOW()),
-                                    NOW() + INTERVAL '60 seconds'
-                                )
-                                WHERE user_id = %s
-                                  AND provider = 'google'
-                                  AND provider_account_id = %s
-                                  AND remote_revoke_status = 'pending'
-                                  AND purge_id <> %s::uuid
-                                """,
-                                (ledger.user_id, ledger.provider_account_id, str(purge_id)),
-                            )
 
         completed_or_superseded = True
         if superseded_before_commit:
             report.skipped = True
             return report
-
-        # Layer 6b (remote phase): Execute bounded, retryable remote Google Calendar
-        # managed-event cleanup STRICTLY AFTER local purge has committed and unblocked threads.
-        if run_post_commit_tracker_remote:
-            try:
-                from src.dalton.integrations.tracker_calendar import (
-                    run_tracker_remote_cleanup_post_commit,
-                )
-
-                remote_ok = await run_tracker_remote_cleanup_post_commit(
-                    ledger,
-                    snapshot=tracker_snapshot,
-                    expected_calendar_id=eff_expected_cal_id,
-                )
-                report.tracker_reconcile_needed = not bool(remote_ok)
-            except Exception:
-                logger.warning(
-                    "[purge] post-commit remote tracker cleanup failed for purge_id=%s; keeping tracker_reconcile_needed=True",
-                    purge_id,
-                    exc_info=True,
-                )
-                report.tracker_reconcile_needed = True
 
         # Layer 3c: Schedule re-export of redacted transcripts AFTER commit unblocks threads
         try:

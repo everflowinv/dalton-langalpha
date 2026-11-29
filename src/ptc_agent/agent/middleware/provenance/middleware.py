@@ -64,6 +64,10 @@ from ptc_agent.agent.provenance.trace import (
     sources_from_trace,
 )
 from src.dalton.provenance.declared_sources import expand_declared_sources  # DALTON-HOOK(provenance-declared)
+from src.dalton.public_stdio_metrics import (  # DALTON-HOOK(public-stdio-metrics): record real dalton_sec/dalton_macro tool outcomes
+    record_public_stdio_direct_call,
+    record_public_stdio_trace_outcomes,
+)
 from ptc_agent.core.paths import (
     AGENT_HISTORY_DIRS,
     LEGACY_ROOT_TOOLS_DIR,
@@ -383,7 +387,24 @@ class ProvenanceMiddleware(AgentMiddleware):
         handler: Callable[[Any], Awaitable[Any]],
     ) -> Any:
         """Run the tool, then emit provenance events for its accessed sources."""
-        result = await handler(request)
+        # DALTON-HOOK(public-stdio-metrics): capture direct-bound dalton_sec/dalton_macro call exceptions/timeouts
+        direct_stamp = direct_tool_meta(getattr(request, "tool", None))
+        try:
+            result = await handler(request)
+        except Exception as exc:
+            if direct_stamp:
+                direct_srv = str(direct_stamp.get("server") or "").strip()
+                if direct_srv:
+                    is_to = isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or (
+                        "timeout" in str(exc).lower() or "timed out" in str(exc).lower()
+                    )
+                    record_public_stdio_direct_call(
+                        direct_srv,
+                        ok=False,
+                        timed_out=is_to,
+                        error_code="timeout" if is_to else type(exc).__name__,
+                    )
+            raise
 
         try:
             tool_call = request.tool_call
@@ -397,10 +418,26 @@ class ProvenanceMiddleware(AgentMiddleware):
                 # it can never be a key here. It carries its identity on the tool
                 # instead, which is also the only recoverable copy once the name
                 # has had to fall back to a digest.
-                if direct_tool_meta(getattr(request, "tool", None)):
+                if direct_stamp:
                     extractor = self._extract_direct_mcp
                 else:
                     return result
+
+            # DALTON-HOOK(public-stdio-metrics): record real direct-bound dalton_sec/dalton_macro call results (ok/fail/timeout)
+            if direct_stamp:
+                direct_srv = str(direct_stamp.get("server") or "").strip()
+                if direct_srv:
+                    direct_failed = _is_error_result(result)
+                    content_str = str(getattr(result, "content", result) or "")
+                    direct_to = direct_failed and (
+                        "timeout" in content_str.lower() or "timed out" in content_str.lower()
+                    )
+                    record_public_stdio_direct_call(
+                        direct_srv,
+                        ok=not direct_failed,
+                        timed_out=direct_to,
+                        error_code="timeout" if direct_to else ("tool_error" if direct_failed else ""),
+                    )
 
             # Don't attest a source the tool never actually returned. The
             # MCP-trace tools (ExecuteCode/Bash) are exempt: the code/command may
@@ -410,6 +447,12 @@ class ProvenanceMiddleware(AgentMiddleware):
                 return result
 
             try:
+                # DALTON-HOOK(public-stdio-metrics): record real in-sandbox dalton_sec/dalton_macro calls from mcp_trace before strip
+                if tool_name in _MCP_TRACE_TOOLS:
+                    artifact_obj = getattr(result, "artifact", None)
+                    raw_trace = artifact_obj.get("mcp_trace") if isinstance(artifact_obj, dict) else None
+                    if raw_trace:
+                        await asyncio.to_thread(record_public_stdio_trace_outcomes, raw_trace)
                 # DALTON-HOOK(heavy-compute-isolation): a large result (whole
                 # page, fat mcp_trace) extracts off the loop; small ones stay
                 # inline — this runs after every tool call.

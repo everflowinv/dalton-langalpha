@@ -71,6 +71,7 @@ describe('Settings sections & search capability gating', () => {
     // Core settings remain searchable.
     expect(coreAnchors.has('dalton-providers')).toBe(true);
     expect(coreAnchors.has('dalton-budget')).toBe(true);
+    expect(coreAnchors.has('page-tabs')).toBe(true);
     // DALTON-HOOK(watchlist): Personal tier monitoring policies are always visible in Coverage, while team coverage units require colleague_sharing
     expect(sectionShown('coverage', { ...coreAdminCtx, coverageUnitsEnabled: false })).toBe(true);
     expect(coreAnchors.has('dalton-tier-policies')).toBe(true);
@@ -103,6 +104,7 @@ describe('Settings sections & search capability gating', () => {
     expect(efAnchors.has('dalton-feishu-groups')).toBe(true);
     expect(efAnchors.has('dalton-discord-channels')).toBe(true);
     expect(efAnchors.has('dalton-system-jobs')).toBe(true);
+    expect(efAnchors.has('page-tabs')).toBe(true);
   });
 
   it('re-enables specific entries and channel keywords when individual capabilities are turned on', () => {

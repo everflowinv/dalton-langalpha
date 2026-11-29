@@ -241,6 +241,7 @@ ALLOWLIST_OPTIONAL=(
   "plugins/dalton_macro"
   "plugins/dalton_company_wiki"
   "plugins/dalton_research_all"
+  "plugins/dalton_discord_history"
 )
 
 # Exported only when `--include-ci` is explicitly passed so customer release

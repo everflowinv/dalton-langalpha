@@ -581,19 +581,17 @@ def _load_base_dalton_config() -> DaltonConfig:
 
 def get_dalton_config() -> DaltonConfig:
     """Return DaltonConfig for the active profile with runtime env overrides applied (L39)."""
-    profile = resolve_profile()
     base = _load_base_dalton_config()
     updates: dict[str, Any] = {}
     env_pm = _parse_env_pm_user_ids()
     if env_pm is not None:
         updates["pm_user_ids"] = env_pm
         updates["configured_pm_user_ids"] = env_pm
-    if profile is DeploymentProfile.CORE:
-        env_tz = os.getenv("DALTON_TIMEZONE", "").strip()
-        if env_tz:
-            updates["timezone"] = env_tz
-            updates["budget"] = base.budget.model_copy(update={"timezone": env_tz})
-            updates["autonomy"] = base.autonomy.model_copy(update={"timezone": env_tz})
+    env_tz = os.getenv("DALTON_TIMEZONE", "").strip()
+    if env_tz:
+        updates["timezone"] = env_tz
+        updates["budget"] = base.budget.model_copy(update={"timezone": env_tz})
+        updates["autonomy"] = base.autonomy.model_copy(update={"timezone": env_tz})
     if updates:
         return base.model_copy(update=updates)
     return base
@@ -624,7 +622,15 @@ def is_dalton_enabled() -> bool:
 
 
 def is_colleague_dispatch_enabled() -> bool:
-    """Whether colleague workspace task dispatch & questioning (d020) is enabled."""
+    """Whether colleague workspace task dispatch & questioning (d020) is enabled.
+
+    Requires ``CapabilityId.COLLEAGUE_SHARING`` to be active in addition to the
+    dispatch toggle (§2.3, §5.2.4).
+    """
+    from src.dalton.capabilities import CapabilityId, has_capability
+
+    if not has_capability(CapabilityId.COLLEAGUE_SHARING):
+        return False
     env_flag = os.getenv("DALTON_COLLEAGUE_DISPATCH_ENABLED")
     if env_flag is not None:
         return env_flag.strip().lower() in ("1", "true", "yes")
@@ -1351,10 +1357,20 @@ SERVER_ONLY_CREDENTIAL_ENV_NAMES: frozenset[str] = frozenset(
         "DALTON_FEISHU_APP_SECRET",
         "DALTON_FEISHU_ENCRYPT_KEY",
         "DALTON_FEISHU_VERIFICATION_TOKEN",
+        "TAVILY_API_KEY",
+        "SERPER_API_KEY",
+        "EXA_API_KEY",
+        "BOCHA_API_KEY",
+        "PARALLEL_API_KEY",
+        "FIRECRAWL_API_KEY",
+        "DAYTONA_API_KEY",
+        "E2B_API_KEY",
         "DALTON_DISCORD_BOT_TOKEN",
         "AUTOMATION_WEBHOOK_SECRET",
         "PLUGIN_MARKETPLACE_TOKEN",
         "APNS_PRIVATE_KEY",
+        "SENTRY_DSN",
+        "LANGSMITH_API_KEY",
         "BYOK_ENCRYPTION_KEY",
         "JWT_SIGNING_SECRET",
         "BOOTSTRAP_SETUP_TOKEN",
@@ -1365,10 +1381,17 @@ SERVER_ONLY_SECRET_MIN_SUBSTRING_LEN: int = 16
 
 
 def is_server_only_credential_env_name(name: str) -> bool:
-    """Return True when ``name`` matches a server-only credential env var."""
+    """Return True when ``name`` matches a server-only credential env var (including ``FIRECRAWL_API_KEY_2..N``)."""
     if not isinstance(name, str):
         return False
-    return name.strip() in SERVER_ONLY_CREDENTIAL_ENV_NAMES
+    cleaned = name.strip()
+    if cleaned in SERVER_ONLY_CREDENTIAL_ENV_NAMES:
+        return True
+    if cleaned.startswith("FIRECRAWL_API_KEY_"):
+        suffix = cleaned[len("FIRECRAWL_API_KEY_") :]
+        if suffix.isdigit() and int(suffix) >= 2 and not suffix.startswith("0"):
+            return True
+    return False
 
 
 def managed_secret_token_values() -> tuple[str, ...]:
@@ -1691,10 +1714,11 @@ def resolve_connector_env_defaults(
 ) -> dict[str, str]:
     """Return deployment-profile default service URLs for split connector services.
 
-    - ``DeploymentProfile.CORE``: standalone Compose service DNS names on ``core_internal`` / ``sandbox-net``.
+    - ``DeploymentProfile.CORE``: standalone Compose service DNS names on ``core_internal`` / ``sandbox-net``,
+      and empty ``DALTON_DISCORD_BRIDGE_MCP_URL`` (Core runs without the host legacy bridge until Phase 3).
     - ``DeploymentProfile.EVERFLOW``: keeps legacy bridge defaults until explicit cutover sets
       ``DALTON_TRANSCRIPTION_SERVICE_URL`` / ``DALTON_RESEARCH_HOST_URL`` in ``.env`` (never hardcodes
-      ``:8951`` in Everflow).
+      ``:8951`` in Everflow), and defaults ``DALTON_DISCORD_BRIDGE_MCP_URL`` to the host bridge ``/mcp``.
     """
     active = resolve_profile() if profile is None else profile
     if active is DeploymentProfile.CORE:
@@ -1702,10 +1726,49 @@ def resolve_connector_env_defaults(
             "DALTON_TRANSCRIPTION_SERVICE_URL": "http://transcription:8965",
             "DALTON_RESEARCH_HOST_URL": "http://research-host:8951",
             "DALTON_RESEARCH_HOST_BASE_URL": "http://research-host:8951",
+            "DALTON_DISCORD_BRIDGE_MCP_URL": "",
         }
     return {
         "DALTON_TRANSCRIPTION_SERVICE_URL": "http://host.docker.internal:8960",
+        "DALTON_DISCORD_BRIDGE_MCP_URL": "http://host.docker.internal:8960/mcp",
     }
+
+
+def is_valid_http_url(raw_url: str | None) -> bool:
+    """Return True iff ``raw_url`` is a non-empty ``http://`` or ``https://`` URL with a hostname."""
+    from urllib.parse import urlparse
+
+    cleaned = str(raw_url or "").strip()
+    if not cleaned or (cleaned.startswith("${") and cleaned.endswith("}")):
+        return False
+    parsed = urlparse(cleaned)
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
+
+
+def get_dalton_discord_bridge_mcp_url(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Return effective ``DALTON_DISCORD_BRIDGE_MCP_URL`` merged with profile defaults.
+
+    - Explicit non-empty ``DALTON_DISCORD_BRIDGE_MCP_URL`` in env wins (trimmed).
+    - If unset/empty: Everflow defaults to ``http://host.docker.internal:8960/mcp``;
+      Standalone Core defaults to ``""`` (disabling the transition history plugin).
+    """
+    env = os.environ if environ is None else environ
+    active = (
+        resolve_profile(
+            app_env=env.get("APP_ENV", "") if environ is not None else None,
+            dalton_profile=env.get("DALTON_PROFILE", "") if environ is not None else None,
+        )
+        if profile is None
+        else profile
+    )
+    explicit = str(env.get("DALTON_DISCORD_BRIDGE_MCP_URL") or "").strip()
+    if explicit and not (explicit.startswith("${") and explicit.endswith("}")):
+        return explicit
+    return resolve_connector_env_defaults(active).get("DALTON_DISCORD_BRIDGE_MCP_URL", "")
 
 
 def get_dalton_research_host_base_url(host: str | None = None) -> str:

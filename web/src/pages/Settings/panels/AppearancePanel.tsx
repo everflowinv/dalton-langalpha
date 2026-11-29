@@ -3,10 +3,13 @@ import { Sun, Moon, Monitor } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ThemePreference } from '@/contexts/ThemeContext';
 import { useAppearance } from '@/hooks/useAppearance';
+// DALTON-HOOK(settings-reorg): expose page_tabs preference toggle under General > Display
+import { useFeatures, useSetFeatureOverride } from '@/hooks/useFeatures';
+import { PAGE_TABS_FEATURE } from '@/components/PageTabs/pageTabsContext';
 import { FONT_SCALES, getFontScale, setFontScale, type FontScale } from '@/lib/fontScale';
 import { CARD_STYLES, type CardStyle } from '@/lib/cardStyle';
 import { OptionCard, OptionGroup } from '@/components/ui/option-card';
-import { SegmentedRow, SettingsCardBody, SettingsGroup } from '../components/SettingsLayout';
+import { SegmentedRow, SettingsCardBody, SettingsGroup, ToggleRow } from '../components/SettingsLayout';
 import { useSettingCopy } from '../components/useSettingCopy';
 import { useSaveFailureToast } from './usePreferenceWrite';
 import { SETTINGS } from '../sections';
@@ -53,6 +56,13 @@ export function AppearancePanel() {
   const copy = useSettingCopy();
   const reportFailure = useSaveFailureToast();
   const { cardStyle, theme, pickStyle, pickTheme } = useAppearance();
+  // DALTON-HOOK(settings-reorg): surface page_tabs toggle under General > Display via existing feature override API
+  const { data: features } = useFeatures();
+  const setFeatureOverride = useSetFeatureOverride();
+  const pageTabsFeature = features?.find((f) => f.key === PAGE_TABS_FEATURE);
+  const pageTabsOverridable = pageTabsFeature != null
+    && !pageTabsFeature.set_by_organization
+    && (pageTabsFeature.gate === 'opt_in' || pageTabsFeature.gate === 'opt_out');
   const [fontScale, setFontScaleState] = useState(getFontScale);
   const styleLabelId = useId();
   const styleCopy = copy(SETTINGS.cardStyle);
@@ -94,6 +104,21 @@ export function AppearancePanel() {
           onChange={(v) => { const next = Number(v) as FontScale; setFontScale(next); setFontScaleState(next); }}
           options={FONT_SCALES.map((scale) => ({ value: String(scale), label: `${Math.round(scale * 100)}%` }))}
         />
+        {/* DALTON-HOOK(settings-reorg): standalone Top page tabs toggle reusing PUT /api/v1/features/page_tabs */}
+        {pageTabsOverridable && (
+          <ToggleRow
+            {...copy(SETTINGS.pageTabs)}
+            checked={pageTabsFeature.enabled}
+            onChange={() => {
+              void reportFailure(
+                setFeatureOverride.mutateAsync({
+                  key: PAGE_TABS_FEATURE,
+                  enabled: !pageTabsFeature.enabled,
+                }),
+              );
+            }}
+          />
+        )}
       </SettingsGroup>
     </>
   );

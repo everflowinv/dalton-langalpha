@@ -905,7 +905,7 @@ def _check_external_member_permissions(
         resp = _lib.http_request(method, f"{base}{path}", headers=ext_headers, json_body=body)
         _assert(
             resp.status == 404,
-            f"{label}: expected 404, got {resp.status}: {resp.text}",
+            f"{label}: expected 404, got status={resp.status}, fields={_lib.response_fields(resp)}",
         )
 
     own_read = _lib.http_request("GET", f"{base}/api/v1/threads/{ext_tid}", headers=ext_headers)
@@ -935,6 +935,7 @@ def _check_external_member_permissions(
     # carrying permissions={"audience": "organization"} and verify:
     # (a) is_shared becomes False, (b) share link returns 404, (c) original audience="public" is kept.
     ext_share_token = f"b4ext{secrets.token_hex(8)}"
+    _lib.record_runtime_secret("LOCAL_SHARE_TOKEN", ext_share_token)
     ctx.psql_exec(
         f"""
         UPDATE conversation_threads
@@ -949,7 +950,7 @@ def _check_external_member_permissions(
     _assert(
         public_before.status == 200 and public_before.json().get("thread_id") == ext_tid,
         f"Expected seeded external shared link to be accessible (200) before stop, "
-        f"got {public_before.status}: {public_before.text}",
+        f"got status={public_before.status}, fields={_lib.response_fields(public_before)}",
     )
 
     own_share_off = _lib.http_request(
@@ -958,28 +959,46 @@ def _check_external_member_permissions(
         headers=ext_headers,
         json_body={"is_shared": False, "permissions": {"audience": "organization"}},
     )
+    if own_share_off.status == 200:
+        try:
+            _share_off_probe = own_share_off.json()
+        except Exception:
+            _share_off_probe = {}
+        if isinstance(_share_off_probe, dict) and _share_off_probe.get("share_token"):
+            _lib.record_runtime_secret("LOCAL_SHARE_TOKEN", str(_share_off_probe["share_token"]))
     _assert(
         own_share_off.status == 200,
-        f"Expected 200 stopping own thread share, got {own_share_off.status}: {own_share_off.text}",
+        f"Expected 200 stopping own thread share, got status={own_share_off.status}, "
+        f"fields={_lib.response_fields(own_share_off)}",
     )
     share_off_data = own_share_off.json()
     _assert(
         share_off_data.get("is_shared") is False
         and share_off_data.get("share_token") is None
         and (share_off_data.get("permissions") or {}).get("audience") == "public",
-        f"Unexpected stop-share response payload (expected is_shared=False & audience='public'): "
-        f"{share_off_data}",
+        f"Unexpected stop-share response payload (expected is_shared=False, share_token=None, "
+        f"audience='public'): is_shared={share_off_data.get('is_shared')!r}, "
+        f"has_share_token={share_off_data.get('share_token') is not None}, "
+        f"audience={(share_off_data.get('permissions') or {}).get('audience')!r}, "
+        f"fields={_lib.response_field_names(share_off_data)}",
     )
 
     share_after_get = _lib.http_request(
         "GET", f"{base}/api/v1/threads/{ext_tid}/share", headers=ext_headers
     )
+    if share_after_get.status == 200:
+        try:
+            _share_after_probe = share_after_get.json()
+        except Exception:
+            _share_after_probe = {}
+        if isinstance(_share_after_probe, dict) and _share_after_probe.get("share_token"):
+            _lib.record_runtime_secret("LOCAL_SHARE_TOKEN", str(_share_after_probe["share_token"]))
     _assert(
         share_after_get.status == 200
         and share_after_get.json().get("is_shared") is False
         and (share_after_get.json().get("permissions") or {}).get("audience") == "public",
         f"Expected persisted is_shared=False & audience='public' after stop, "
-        f"got {share_after_get.status}: {share_after_get.text}",
+        f"got status={share_after_get.status}, fields={_lib.response_fields(share_after_get)}",
     )
     stored_audience = ctx.psql_query(
         f"SELECT COALESCE(share_permissions->>'audience', '<missing>') FROM conversation_threads "
@@ -992,7 +1011,8 @@ def _check_external_member_permissions(
     public_after = _lib.http_request("GET", f"{base}/api/v1/public/shared/{ext_share_token}")
     _assert(
         public_after.status == 404,
-        f"Expected stopped external share link to return 404, got {public_after.status}: {public_after.text}",
+        f"Expected stopped external share link to return 404, got status={public_after.status}, "
+        f"fields={_lib.response_fields(public_after)}",
     )
 
     # 5. User settings: neutral 200 on /sharing/user-settings (colleague_sharing off); 404 on disabled writes & /user-settings

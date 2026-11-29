@@ -49,7 +49,7 @@ guidepoint:
     fallback: 最近 2 周内，须标访谈日期并降级为「背景，非本周增量」
     beyond: 超过 2 周写「本周无相关新增访谈」，不拿更旧的稿凑
   call: >
-    research(route="guidepoint", operation="search_library", query=..., start=..., end=...,
+    dalton_guidepoint.search_library(query=..., start=..., end=...,
     limit=30, params={"keywords": ["..."], "recency_bias": 50})
   constraints:
     - 逐字引用不超过 20 个英文词，必须紧跟 source_attribution 原文

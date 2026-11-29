@@ -108,6 +108,10 @@ class FakeLedger:
     async def mark_result_delivered(self, task_run_id: str) -> bool:
         return True
 
+    # DALTON-HOOK(colleague-dispatch): SubagentRunCoordinator (the sole real run_ledger) defines carry_task_lane (upstream f379c5438); mirror it on FakeLedger
+    async def carry_task_lane(self, task_id: str, fence=None) -> None:
+        return None
+
 
 class _Request(SimpleNamespace):
     def override(self, **changes) -> "_Request":

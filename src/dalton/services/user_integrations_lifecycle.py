@@ -8,13 +8,11 @@ Follows unidirectional lock ordering (§4.2(2)(3)):
 
 from __future__ import annotations
 
-import asyncio
 from contextlib import ExitStack
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import logging
-import time
 from typing import Any
 from uuid import uuid4
 
@@ -23,6 +21,7 @@ from psycopg.types.json import Jsonb
 
 from src.dalton.database import user_integrations as db
 from src.dalton.database.user_integrations import (
+    TRACKER_CONTEXT_LEDGER_KEY,
     IntegrationRow,
     IntegrationStatus,
     LocalPurgeStatus,
@@ -37,12 +36,10 @@ from src.dalton.database.user_integrations import (
 from src.dalton.integrations.constants import (
     GOOGLE_GMAIL_DRAFT_SCOPES,
     get_connector_spec,
+    has_google_calendar_event_write_scope,
     scope_satisfied,
 )
-from src.dalton.integrations.lock_guard import (
-    assert_no_advisory_lock_held,
-    track_advisory_lock,
-)
+from src.dalton.integrations.lock_guard import track_advisory_lock
 from src.dalton.services.integration_revoke import RemoteRevoker, process_revoke
 from src.dalton.services.purge_fence import merge_turn_range
 from src.server.database.encryption import get_encryption_key
@@ -118,6 +115,36 @@ def _fork_borrowed_max_turn(metadata: Any) -> int:
     return -1
 
 
+def _extract_disconnected_tracker_calendar_id(
+    *,
+    provider: str,
+    service: str | None,
+    preferences: Any,
+) -> str | None:
+    """Return the explicit ``tracker_calendar_id`` bound on the disconnected Google Calendar row.
+
+    Reads strictly from the disconnected connection's persisted ``preferences`` (never from
+    current ``.env``) so manual cleanup verifies the historical sub-calendar binding.
+    """
+    if provider != "google" or service not in ("calendar", None):
+        return None
+    if not isinstance(preferences, Mapping):
+        return None
+    cal_id = str(preferences.get("tracker_calendar_id") or "").strip()
+    return cal_id or None
+
+
+def _with_tracker_context(
+    purged_ranges: Mapping[str, Any],
+    tracker_calendar_id: str | None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = dict(purged_ranges)
+    cleaned = str(tracker_calendar_id or "").strip()
+    if cleaned:
+        payload[TRACKER_CONTEXT_LEDGER_KEY] = {"tracker_calendar_id": cleaned}
+    return payload
+
+
 async def _lock_and_register_phase1_tx(
     conn: Any,
     *,
@@ -131,7 +158,6 @@ async def _lock_and_register_phase1_tx(
     remote_revoke_status: RemoteRevokeStatus,
     encrypted_revoke_token: bytes | None,
     tracker_calendar_id: str | None = None,
-    revoked_tracker_leases_out: list[dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, dict[str, int]]]:
     """Shared Phase 1 registration inside the caller's open transaction.
 
@@ -230,12 +256,7 @@ async def _lock_and_register_phase1_tx(
             }
 
     purge_id = str(uuid4())
-    protect_tracker_cal = _should_protect_tracker_calendar_on_register(
-        user_id=user_id,
-        provider=provider,
-        service=service,
-        tracker_calendar_id=tracker_calendar_id,
-    )
+    ledger_ranges = _with_tracker_context(purged_ranges_by_thread, tracker_calendar_id)
     await db.insert_purge_ledger(
         purge_id=purge_id,
         user_id=user_id,
@@ -246,247 +267,12 @@ async def _lock_and_register_phase1_tx(
         auth_epoch_upto=auth_epoch_upto,
         trigger_reason=trigger_reason,
         local_purge_status=LocalPurgeStatus.RUNNING,
-        purged_max_turn_by_thread=purged_ranges_by_thread,
-        tracker_reconcile_needed=protect_tracker_cal,
+        purged_max_turn_by_thread=ledger_ranges,
         remote_revoke_status=remote_revoke_status,
         encrypted_revoke_token=encrypted_revoke_token,
-        tracker_calendar_id=tracker_calendar_id,
         conn=conn,
     )
-    if protect_tracker_cal:
-        revoked_leases = await db.revoke_tracker_calendar_delete_leases_tx(
-            conn,
-            owner_user_id=user_id,
-            calendar_id=tracker_calendar_id,
-        )
-        if revoked_tracker_leases_out is not None and revoked_leases:
-            revoked_tracker_leases_out.extend(revoked_leases)
     return purge_id, purged_ranges_by_thread
-
-
-_LEGACY_GWS_FENCE_BRIDGE_PATH = "/internal/tracker-calendar/legacy-gws-fence"
-
-
-class LegacyGwsDeleteDrainTimeoutError(RuntimeError):
-    """Raised when in-flight ``legacy_gws`` calendar deletes did not finish before the drain timeout.
-
-    Phase 1 disconnect registration (thread lock, purge ledger creation, lease revocation)
-    has already committed; callers must not proceed with Phase 2 purge or thread unlock
-    until the in-flight deletes end or their leases expire, and may retry via the
-    background purge resume loop.
-    """
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        purge_id: str | None = None,
-        purge_ids: list[str] | None = None,
-        calendar_id: str | None = None,
-        remaining: int = 0,
-        bridge_notified: bool = False,
-    ) -> None:
-        super().__init__(message)
-        self.purge_id = purge_id
-        self.purge_ids = list(purge_ids) if purge_ids is not None else ([purge_id] if purge_id else [])
-        self.calendar_id = calendar_id or ""
-        self.remaining = int(remaining)
-        self.bridge_notified = bool(bridge_notified)
-
-
-async def _drain_revoked_legacy_gws_deletes(
-    *,
-    owner_user_id: str,
-    calendar_id: str | None,
-    revoked_leases: Sequence[Mapping[str, Any]],
-    drain_timeout_s: float = 5.0,
-    poll_interval_s: float = 0.05,
-    bridge_http_client: Any = None,
-    force_calendar_fence: bool = False,
-) -> dict[str, Any]:
-    """Cancel & drain already-authorized in-flight ``legacy_gws`` deletes after Phase 1 commits.
-
-    Runs strictly OUTSIDE any PostgreSQL advisory lock. Sends the bridge fence request so any
-    in-flight ``gws events delete`` subprocess for ``calendar_id`` is aborted immediately, then
-    waits briefly until the revoked leases transition to ``released`` in the shared table.
-    """
-    assert_no_advisory_lock_held("lifecycle.drain_revoked_legacy_gws_deletes")
-    lease_ids = [
-        str(item.get("lease_id") or "").strip()
-        for item in revoked_leases
-        if isinstance(item, Mapping) and str(item.get("lease_id") or "").strip()
-    ]
-    if not lease_ids and not force_calendar_fence:
-        return {"revoked_count": 0, "bridge_notified": False, "drained": True, "remaining": 0}
-
-    eff_cal = str(calendar_id or "").strip()
-    bridge_notified = False
-    bridge_drained = False
-    bridge_fence_required = False
-    bridge_url = ""
-    bridge_headers: dict[str, str] = {}
-
-    from src.dalton.capabilities import CapabilityId, has_capability
-    from src.dalton.settings import (
-        get_dalton_bridge_admin_token,
-        get_dalton_bridge_base_url,
-    )
-
-    if bridge_http_client is not None:
-        bridge_fence_required = True
-        base_url = (get_dalton_bridge_base_url() or "http://127.0.0.1:8960").rstrip("/")
-        admin_tok = get_dalton_bridge_admin_token() or "test-bridge-token"
-        bridge_url = f"{base_url}{_LEGACY_GWS_FENCE_BRIDGE_PATH}"
-        bridge_headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {admin_tok}",
-            "X-Dalton-Bridge-Token": admin_tok,
-        }
-    elif has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
-        base_url = get_dalton_bridge_base_url().rstrip("/")
-        admin_tok = get_dalton_bridge_admin_token()
-        if base_url and admin_tok:
-            bridge_fence_required = True
-            bridge_url = f"{base_url}{_LEGACY_GWS_FENCE_BRIDGE_PATH}"
-            bridge_headers = {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {admin_tok}",
-                "X-Dalton-Bridge-Token": admin_tok,
-            }
-
-    async def _probe_bridge_fence(budget_s: float) -> tuple[bool, bool]:
-        """Send fence request to bridge and return ``(http_ok, executor_confirmed_drained)``."""
-        if not bridge_fence_required or not bridge_url:
-            return False, True
-        try:
-            import httpx
-
-            eff_budget = max(0.1, float(budget_s))
-            body = {
-                "calendar_id": eff_cal,
-                "revoked_lease_ids": lease_ids,
-                "drain_timeout_s": max(0.1, eff_budget),
-            }
-            timeout_cfg = httpx.Timeout(
-                connect=min(2.0, eff_budget),
-                read=max(0.5, eff_budget + 1.0),
-                write=min(2.0, eff_budget),
-                pool=min(2.0, eff_budget),
-            )
-            if bridge_http_client is not None:
-                resp = await bridge_http_client.post(
-                    bridge_url, json=body, headers=bridge_headers, timeout=timeout_cfg
-                )
-            else:
-                async with httpx.AsyncClient(
-                    timeout=timeout_cfg, trust_env=False
-                ) as owned:
-                    resp = await owned.post(bridge_url, json=body, headers=bridge_headers)
-            http_ok = 200 <= getattr(resp, "status_code", 500) < 300
-            if not http_ok:
-                return False, False
-            parsed: Any = None
-            try:
-                parsed = resp.json()
-            except Exception:
-                parsed = None
-            confirmed_drained = (
-                isinstance(parsed, Mapping)
-                and parsed.get("ok") is True
-                and parsed.get("drained") is True
-            )
-            return True, confirmed_drained
-        except Exception:
-            logger.warning(
-                "[lifecycle] bridge legacy_gws fence notification failed for owner=%s",
-                owner_user_id,
-                exc_info=True,
-            )
-            return False, False
-
-    deadline = time.monotonic() + max(0.0, float(drain_timeout_s))
-    if bridge_fence_required:
-        bridge_notified, bridge_drained = await _probe_bridge_fence(max(0.1, drain_timeout_s))
-    else:
-        bridge_drained = True
-
-    remaining = max(1, len(lease_ids))
-    while True:
-        try:
-            remaining = await db.count_inflight_tracker_calendar_delete_leases(
-                owner_user_id=owner_user_id,
-                calendar_id=eff_cal or None,
-                lease_ids=lease_ids or None,
-            )
-        except Exception:
-            remaining = max(1, len(lease_ids))
-            break
-        if remaining <= 0 and (not bridge_fence_required or bridge_drained):
-            break
-        left_s = deadline - time.monotonic()
-        if left_s <= 0:
-            break
-        await asyncio.sleep(min(max(0.01, float(poll_interval_s)), left_s))
-        if bridge_fence_required and not bridge_drained:
-            left_after_sleep = deadline - time.monotonic()
-            if left_after_sleep <= 0:
-                break
-            notified_now, drained_now = await _probe_bridge_fence(left_after_sleep)
-            bridge_notified = bridge_notified or notified_now
-            bridge_drained = bridge_drained or drained_now
-
-    fully_drained = (remaining <= 0) and (not bridge_fence_required or bridge_drained)
-    return {
-        "revoked_count": len(lease_ids),
-        "bridge_notified": bridge_notified,
-        "bridge_drained": bridge_drained,
-        "drained": fully_drained,
-        "remaining": max(0, remaining),
-    }
-
-
-def _should_protect_tracker_calendar_on_register(
-    *,
-    user_id: str,
-    provider: str,
-    service: str | None,
-    tracker_calendar_id: str | None,
-) -> bool:
-    """Return True iff registering this disconnect must immediately protect the tracker calendar."""
-    if provider != "google" or service not in ("calendar", None):
-        return False
-    if tracker_calendar_id and str(tracker_calendar_id).strip():
-        return True
-    from src.dalton.settings import get_tracker_calendar_owner_id
-
-    configured_owner = get_tracker_calendar_owner_id()
-    return bool(configured_owner and user_id.strip().lower() == configured_owner.lower())
-
-
-def _resolve_bound_tracker_calendar_id(
-    *,
-    user_id: str,
-    provider: str,
-    service: str | None,
-    preferences: Any,
-    always_resolve: bool = False,
-) -> str | None:
-    """Resolve the tracker calendar ID bound to a Google Calendar connection row."""
-    if provider != "google" or service not in ("calendar", None):
-        return None
-    from types import SimpleNamespace
-
-    from src.dalton.integrations.tracker_calendar import resolve_tracker_calendar_target_id
-    from src.dalton.settings import get_tracker_calendar_owner_id
-
-    if not always_resolve:
-        configured_owner = get_tracker_calendar_owner_id()
-        if not configured_owner or user_id.strip().lower() != configured_owner.lower():
-            return None
-    cal_id = resolve_tracker_calendar_target_id(
-        SimpleNamespace(preferences=preferences if isinstance(preferences, dict) else {})
-    )
-    return cal_id or None
 
 
 def _parse_scope_tokens(scope_str: str | None) -> list[str]:
@@ -539,6 +325,15 @@ async def sync_google_sibling_rows_tx(
                 has_draft = any(s in actual_granted_set for s in GOOGLE_GMAIL_DRAFT_SCOPES)
                 if not has_draft:
                     sib_prefs["allow_create_draft"] = False
+            elif sib.service == "calendar":
+                from src.dalton.services.user_integrations_oauth import is_tracker_calendar_owner
+
+                has_cal_write = has_google_calendar_event_write_scope(actual_granted_set)
+                if sib_prefs.get("tracker_calendar_write_authorized") is True:
+                    if not has_cal_write or not is_tracker_calendar_owner(user_id):
+                        sib_prefs["tracker_calendar_write_authorized"] = False
+                else:
+                    sib_prefs["tracker_calendar_write_authorized"] = False
 
             spec = get_connector_spec("google", sib.service)
             sib_missing = (
@@ -643,7 +438,6 @@ async def begin_disconnect(
     expected_provider_account_id: str | None = None,
     expected_auth_epoch: int | None = None,
     expected_token_generation: int | None = None,
-    expected_tracker_calendar_id: str | None = None,
     last_error_code: str | None = None,
     clear_tokens: bool = False,
     skip_if_running_ledger: bool = False,
@@ -740,24 +534,6 @@ async def begin_disconnect(
                         f"No connection found for user={user_id} provider={provider} service={service}"
                     )
                 target_row = dict(target)
-
-                bound_expected_cal = (
-                    str(expected_tracker_calendar_id).strip()
-                    if expected_tracker_calendar_id is not None
-                    and str(expected_tracker_calendar_id).strip()
-                    else None
-                )
-                resolved_tracker_cal_id = _resolve_bound_tracker_calendar_id(
-                    user_id=user_id,
-                    provider=provider,
-                    service=service,
-                    preferences=target_row.get("preferences"),
-                    always_resolve=bound_expected_cal is not None,
-                )
-                if bound_expected_cal is not None and resolved_tracker_cal_id != bound_expected_cal:
-                    raise DisconnectTargetMismatchError(
-                        "Tracker calendar ID on connection does not match expected_calendar_id."
-                    )
 
                 if (
                     (
@@ -896,8 +672,6 @@ async def begin_disconnect(
                     raw_access_token=target_row.get("access_token"),
                 )
 
-            revoked_tracker_leases: list[dict[str, Any]] = []
-            eff_tracker_cal_id = bound_expected_cal or resolved_tracker_cal_id
             purge_id, _ = await _lock_and_register_phase1_tx(
                 tx_conn,
                 user_id=user_id,
@@ -909,8 +683,11 @@ async def begin_disconnect(
                 trigger_reason=trigger_reason,
                 remote_revoke_status=remote_status,
                 encrypted_revoke_token=enc_revoke_token,
-                tracker_calendar_id=eff_tracker_cal_id,
-                revoked_tracker_leases_out=revoked_tracker_leases,
+                tracker_calendar_id=_extract_disconnected_tracker_calendar_id(
+                    provider=provider,
+                    service=service,
+                    preferences=target_row.get("preferences"),
+                ),
             )
             for pcid, psub, ptok in extra_pending_revokes:
                 pproj = extract_google_project(pcid)
@@ -932,31 +709,7 @@ async def begin_disconnect(
                         encrypted_revoke_token=ptok,
                         conn=tx_conn,
                     )
-
-    if revoked_tracker_leases:
-        drain_res = await _drain_revoked_legacy_gws_deletes(
-            owner_user_id=user_id,
-            calendar_id=eff_tracker_cal_id,
-            revoked_leases=revoked_tracker_leases,
-        )
-        if not drain_res.get("drained", False):
-            logger.warning(
-                "[integration-disconnect] legacy_gws delete drain timed out for purge_id=%s "
-                "owner=%s remaining=%s bridge_notified=%s",
-                purge_id,
-                user_id,
-                drain_res.get("remaining", 0),
-                drain_res.get("bridge_notified", False),
-            )
-            raise LegacyGwsDeleteDrainTimeoutError(
-                f"In-flight legacy_gws calendar deletes did not drain before timeout "
-                f"(purge_id={purge_id}, remaining={drain_res.get('remaining', 0)})",
-                purge_id=purge_id,
-                calendar_id=eff_tracker_cal_id,
-                remaining=int(drain_res.get("remaining", 0) or 0),
-                bridge_notified=bool(drain_res.get("bridge_notified", False)),
-            )
-    return purge_id
+            return purge_id
 
 
 async def begin_disconnect_all_services(
@@ -1226,7 +979,6 @@ async def begin_disconnect_all_services(
                 group_revoke_assignment[gkey] = (owner_service, g_status, g_token)
 
             purge_ids: list[str] = []
-            revoked_tracker_batches: list[tuple[str | None, list[dict[str, Any]]]] = []
             for r in targets:
                 svc = str(r["service"])
                 cid = str(r["oauth_client_id"])
@@ -1253,19 +1005,12 @@ async def begin_disconnect_all_services(
                             "max_turn": thread_purge_max[tid],
                         }
 
-                pid = str(uuid4())
-                row_tracker_cal_id = _resolve_bound_tracker_calendar_id(
-                    user_id=user_id,
+                row_tracker_cal_id = _extract_disconnected_tracker_calendar_id(
                     provider=provider,
                     service=svc,
                     preferences=r.get("preferences"),
                 )
-                row_protect_cal = _should_protect_tracker_calendar_on_register(
-                    user_id=user_id,
-                    provider=provider,
-                    service=svc,
-                    tracker_calendar_id=row_tracker_cal_id,
-                )
+                pid = str(uuid4())
                 await db.insert_purge_ledger(
                     purge_id=pid,
                     user_id=user_id,
@@ -1276,21 +1021,13 @@ async def begin_disconnect_all_services(
                     auth_epoch_upto=epoch,
                     trigger_reason=trigger_reason,
                     local_purge_status=LocalPurgeStatus.RUNNING,
-                    purged_max_turn_by_thread=svc_ranges,
-                    tracker_reconcile_needed=row_protect_cal,
+                    purged_max_turn_by_thread=_with_tracker_context(
+                        svc_ranges, row_tracker_cal_id
+                    ),
                     remote_revoke_status=row_remote_status,
                     encrypted_revoke_token=row_enc_token,
-                    tracker_calendar_id=row_tracker_cal_id,
                     conn=tx_conn,
                 )
-                if row_protect_cal:
-                    row_revoked = await db.revoke_tracker_calendar_delete_leases_tx(
-                        tx_conn,
-                        owner_user_id=user_id,
-                        calendar_id=row_tracker_cal_id,
-                    )
-                    if row_revoked:
-                        revoked_tracker_batches.append((row_tracker_cal_id, row_revoked))
                 purge_ids.append(pid)
 
             # Enqueue revocations for any voided Google pending confirmations targeting other (project, sub)
@@ -1315,40 +1052,7 @@ async def begin_disconnect_all_services(
                 )
                 purge_ids.append(extra_pid)
 
-    any_drain_timed_out = False
-    timed_out_remaining = 0
-    timed_out_cal_id = ""
-    timed_out_notified = False
-    for batch_cal_id, batch_revoked in revoked_tracker_batches:
-        drain_res = await _drain_revoked_legacy_gws_deletes(
-            owner_user_id=user_id,
-            calendar_id=batch_cal_id,
-            revoked_leases=batch_revoked,
-        )
-        if not drain_res.get("drained", False):
-            any_drain_timed_out = True
-            timed_out_remaining += int(drain_res.get("remaining", 0) or 0)
-            timed_out_cal_id = timed_out_cal_id or str(batch_cal_id or "")
-            timed_out_notified = timed_out_notified or bool(drain_res.get("bridge_notified", False))
-    if any_drain_timed_out:
-        logger.warning(
-            "[integration-disconnect] legacy_gws delete drain timed out for batch owner=%s "
-            "purge_ids=%s remaining=%s bridge_notified=%s",
-            user_id,
-            purge_ids,
-            timed_out_remaining,
-            timed_out_notified,
-        )
-        raise LegacyGwsDeleteDrainTimeoutError(
-            f"In-flight legacy_gws calendar deletes did not drain before timeout "
-            f"(remaining={timed_out_remaining})",
-            purge_id=purge_ids[0] if purge_ids else None,
-            purge_ids=purge_ids,
-            calendar_id=timed_out_cal_id,
-            remaining=timed_out_remaining,
-            bridge_notified=timed_out_notified,
-        )
-    return purge_ids
+            return purge_ids
 
 
 async def begin_feishu_webhook_revocation_batch(
@@ -1747,12 +1451,6 @@ async def replace_connection_for_account_switch(
                 old_sub = str(existing["provider_account_id"])
                 old_auth_epoch = int(existing["auth_epoch"])
                 old_status = str(existing["status"])
-                old_tracker_cal_id = _resolve_bound_tracker_calendar_id(
-                    user_id=user_id,
-                    provider=provider,
-                    service=service,
-                    preferences=existing.get("preferences"),
-                )
                 if (
                     old_status in (
                         IntegrationStatus.DISCONNECT_PENDING.value,
@@ -1821,7 +1519,11 @@ async def replace_connection_for_account_switch(
                 trigger_reason=TriggerReason.ACCOUNT_SWITCH,
                 remote_revoke_status=remote_status,
                 encrypted_revoke_token=enc_revoke_token,
-                tracker_calendar_id=old_tracker_cal_id,
+                tracker_calendar_id=_extract_disconnected_tracker_calendar_id(
+                    provider=provider,
+                    service=service,
+                    preferences=existing.get("preferences"),
+                ),
             )
 
             # In-place replacement of the connection row in the SAME transaction
@@ -1958,7 +1660,6 @@ async def finish_disconnect_locked(
     revoker: RemoteRevoker | None = None,
     cancel_drain_timeout_s: float = 120.0,
     run_remote_revoke: bool = True,
-    expected_tracker_calendar_id: str | None = None,
 ) -> FinishDisconnectResult | None:
     """Shared mutex-protected Phase 2 entry point for ``finish_disconnect`` and resume loops.
 
@@ -1971,158 +1672,70 @@ async def finish_disconnect_locked(
         run_local_purge,
         try_purge_ledger_lock,
     )
-    from src.dalton.settings import get_tracker_calendar_owner_id
 
     deleted_connections = 0
     local_status = LocalPurgeStatus.RUNNING
     final_remote_status = RemoteRevokeStatus.NOT_APPLICABLE
     claimed_attempt_gen: int | None = None
-    tracker_snapshot: Any = None
 
     # Hold try_purge_ledger_lock ONLY for the short PG claim & connection-delete phase;
     # release the dedicated PG session and advisory lock BEFORE running 2A purge (which
     # performs Redis cancel nudges & stream deletions) or remote revocation HTTP (§4.2(3)).
-    for _drain_pass in range(2):
-        pending_drain_target: tuple[str, str | None] | None = None
-        async with try_purge_ledger_lock(purge_id) as acquired:
-            if not acquired:
+    async with try_purge_ledger_lock(purge_id) as acquired:
+        if not acquired:
+            logger.debug(
+                "[integration-disconnect] purge_id=%s already locked by another worker; skipping",
+                purge_id,
+            )
+            return None
+        ledger = await db.get_purge_ledger(purge_id, decrypt_revoke_token=False)
+        if ledger is None:
+            raise LookupError(f"Purge ledger {purge_id} not found")
+
+        if ledger.local_purge_status == LocalPurgeStatus.RUNNING:
+            claimed_attempt_gen = await db.claim_local_purge_attempt(purge_id)
+            if claimed_attempt_gen is None:
                 logger.debug(
-                    "[integration-disconnect] purge_id=%s already locked by another worker; skipping",
+                    "[integration-disconnect] purge_id=%s already claimed via active durable lease; skipping",
                     purge_id,
                 )
                 return None
-            ledger = await db.get_purge_ledger(purge_id, decrypt_revoke_token=False)
-            if ledger is None:
-                raise LookupError(f"Purge ledger {purge_id} not found")
 
-            if ledger.local_purge_status == LocalPurgeStatus.RUNNING:
-                eff_expected_cal_id = (
-                    expected_tracker_calendar_id.strip()
-                    if isinstance(expected_tracker_calendar_id, str)
-                    and expected_tracker_calendar_id.strip()
-                    else ledger.tracker_calendar_id
-                )
-                if _should_protect_tracker_calendar_on_register(
+            try:
+                await _drain_refresh_locks(
                     user_id=ledger.user_id,
                     provider=ledger.provider,
                     service=ledger.service,
-                    tracker_calendar_id=eff_expected_cal_id,
-                ):
-                    inflight_cnt = await db.count_inflight_tracker_calendar_delete_leases(
-                        owner_user_id=ledger.user_id,
-                        calendar_id=eff_expected_cal_id or None,
+                    oauth_client_id=ledger.oauth_client_id,
+                    provider_account_id=ledger.provider_account_id,
+                )
+
+                if ledger.trigger_reason != TriggerReason.ACCOUNT_SWITCH:
+                    deleted_connections = await db.delete_connection_upto_epoch(
+                        ledger.user_id,
+                        ledger.provider,
+                        ledger.service,
+                        ledger.auth_epoch_upto,
                     )
-                    need_bridge_confirm = False
-                    if _drain_pass == 0:
-                        from src.dalton.capabilities import CapabilityId, has_capability
-                        from src.dalton.settings import (
-                            get_dalton_bridge_admin_token,
-                            get_dalton_bridge_base_url,
-                        )
-
-                        if (
-                            has_capability(CapabilityId.RESEARCHDATA_BRIDGE)
-                            and bool(get_dalton_bridge_base_url().strip())
-                            and bool(get_dalton_bridge_admin_token().strip())
-                        ):
-                            need_bridge_confirm = True
-                    if inflight_cnt > 0 or need_bridge_confirm:
-                        pending_drain_target = (ledger.user_id, eff_expected_cal_id)
-
-                if pending_drain_target is None:
-                    claimed_attempt_gen = await db.claim_local_purge_attempt(purge_id)
-                    if claimed_attempt_gen is None:
-                        logger.debug(
-                            "[integration-disconnect] purge_id=%s already claimed via active durable lease; skipping",
-                            purge_id,
-                        )
-                        return None
-
-                    try:
-                        await _drain_refresh_locks(
-                            user_id=ledger.user_id,
-                            provider=ledger.provider,
-                            service=ledger.service,
-                            oauth_client_id=ledger.oauth_client_id,
-                            provider_account_id=ledger.provider_account_id,
-                        )
-
-                        # Capture tracker owner's pre-deletion snapshot (calendar_id + token/scopes)
-                        # ONLY on user-initiated disconnect (never on account switch or external revoke),
-                        # and strictly verify oauth_client_id, provider_account_id, and auth_epoch <= auth_epoch_upto.
-                        configured_tracker_owner = get_tracker_calendar_owner_id()
-                        if (
-                            ledger.trigger_reason == TriggerReason.USER_DISCONNECT
-                            and configured_tracker_owner
-                            and ledger.user_id.strip().lower() == configured_tracker_owner.lower()
-                            and ledger.provider == "google"
-                            and ledger.service in ("calendar", None)
-                        ):
-                            from src.dalton.integrations.tracker_calendar import (
-                                capture_tracker_purge_snapshot,
-                            )
-
-                            tracker_snapshot = await capture_tracker_purge_snapshot(
-                                ledger.user_id,
-                                expected_calendar_id=eff_expected_cal_id,
-                                expected_oauth_client_id=ledger.oauth_client_id,
-                                expected_provider_account_id=ledger.provider_account_id,
-                                auth_epoch_upto=ledger.auth_epoch_upto,
-                            )
-
-                        if ledger.trigger_reason != TriggerReason.ACCOUNT_SWITCH:
-                            deleted_connections = await db.delete_connection_upto_epoch(
-                                ledger.user_id,
-                                ledger.provider,
-                                ledger.service,
-                                ledger.auth_epoch_upto,
-                            )
-                    except BaseException:
-                        try:
-                            await db.release_local_purge_attempt(
-                                purge_id, expected_attempt_gen=claimed_attempt_gen
-                            )
-                        except Exception:
-                            pass
-                        raise
-            else:
-                local_status = ledger.local_purge_status
-                final_remote_status = ledger.remote_revoke_status
-
-        if pending_drain_target is None:
-            break
-        drain_uid, drain_cal = pending_drain_target
-        drain_res = await _drain_revoked_legacy_gws_deletes(
-            owner_user_id=drain_uid,
-            calendar_id=drain_cal,
-            revoked_leases=[],
-            force_calendar_fence=True,
-        )
-        if not drain_res.get("drained", False) or _drain_pass > 0:
-            raise LegacyGwsDeleteDrainTimeoutError(
-                f"In-flight legacy_gws calendar deletes still active before Phase 2 purge "
-                f"(purge_id={purge_id}, remaining={drain_res.get('remaining', 0)})",
-                purge_id=purge_id,
-                calendar_id=drain_cal,
-                remaining=int(drain_res.get("remaining", 0) or 0),
-                bridge_notified=bool(drain_res.get("bridge_notified", False)),
-            )
+            except BaseException:
+                try:
+                    await db.release_local_purge_attempt(
+                        purge_id, expected_attempt_gen=claimed_attempt_gen
+                    )
+                except Exception:
+                    pass
+                raise
+        else:
+            local_status = ledger.local_purge_status
+            final_remote_status = ledger.remote_revoke_status
 
     # Dedicated PG session and ledger advisory lock are now RELEASED.
     if claimed_attempt_gen is not None:
-        eff_cal_arg = (
-            expected_tracker_calendar_id.strip()
-            if isinstance(expected_tracker_calendar_id, str)
-            and expected_tracker_calendar_id.strip()
-            else ledger.tracker_calendar_id
-        )
         await run_local_purge(
             purge_id,
             cancel_drain_timeout_s=cancel_drain_timeout_s,
             _lock_held=True,
             _claimed_attempt_gen=claimed_attempt_gen,
-            tracker_snapshot=tracker_snapshot,
-            expected_tracker_calendar_id=eff_cal_arg,
         )
         refreshed = await db.get_purge_ledger(purge_id, decrypt_revoke_token=False)
         assert refreshed is not None
@@ -2152,7 +1765,6 @@ async def finish_disconnect(
     revoker: RemoteRevoker | None = None,
     cancel_drain_timeout_s: float = 120.0,
     run_remote_revoke: bool = True,
-    expected_tracker_calendar_id: str | None = None,
 ) -> FinishDisconnectResult | None:
     """Phase 2 finalization (§4.2(3) item 1), guarded by per-ledger advisory lock.
 
@@ -2164,5 +1776,4 @@ async def finish_disconnect(
         revoker=revoker,
         cancel_drain_timeout_s=cancel_drain_timeout_s,
         run_remote_revoke=run_remote_revoke,
-        expected_tracker_calendar_id=expected_tracker_calendar_id,
     )

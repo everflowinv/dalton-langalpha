@@ -32,6 +32,10 @@ export const CAPABILITY_IDS = [
   'transcription',
   'colleague_sharing',
   'fund_automations',
+  'problem_reports',
+  'estimates',
+  'cn_hk',
+  'community_sources',
   // DALTON-HOOK(personal-integrations): personal Google & Feishu calendar/mail capabilities
   'google_calendar',
   'feishu_calendar',
@@ -71,6 +75,9 @@ export const EVERFLOW_DEFAULT_CAPABILITIES: readonly CapabilityId[] = [
   'native_oauth_sync',
   'colleague_sharing',
   'fund_automations',
+  'estimates',
+  'cn_hk',
+  'community_sources',
   // DALTON-HOOK(personal-integrations): enabled by default in Everflow builds
   'google_calendar',
   'feishu_calendar',

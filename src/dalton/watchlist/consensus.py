@@ -21,7 +21,6 @@ import contextvars
 import json
 import logging
 import math
-import os
 import random
 import time
 import uuid
@@ -2737,7 +2736,9 @@ class WatchlistConsensusAdapter:
         return self._today_fn()
 
     def _has_fmp_configured(self) -> bool:
-        return self._fmp_client is not None or bool(os.environ.get("FMP_API_KEY", "").strip())
+        from src.data_client.fmp.fmp_client import resolve_fmp_api_key
+
+        return self._fmp_client is not None or bool(resolve_fmp_api_key())
 
     async def _fetch_from_yfinance(
         self,
@@ -2788,21 +2789,21 @@ class WatchlistConsensusAdapter:
             else min(CONSENSUS_FETCH_TIMEOUT_SECONDS, max(0.0, timeout))
         )
         injected_client = self._fmp_client
-        owned_client: Any = None
+        resolve_active_key: Callable[[], str] | None = None
         if injected_client is not None:
             client = injected_client
         else:
-            api_key = os.environ.get("FMP_API_KEY", "").strip()
-            if not api_key:
+            from src.data_client.fmp import get_fmp_client
+            from src.data_client.fmp.fmp_client import resolve_fmp_api_key
+
+            resolve_active_key = resolve_fmp_api_key
+            if not resolve_fmp_api_key():
                 return None, [], False
             if eff_timeout <= 0.0:
                 raise TimeoutError(f"Consensus fetch deadline exceeded before FMP call for {sym}")
             try:
-                from src.data_client.fmp.fmp_client import FMPClient
-
-                owned_client = FMPClient(api_key=api_key)
-                client = owned_client
-            except Exception:
+                client = await get_fmp_client()
+            except ValueError:
                 return None, [], False
         if eff_timeout <= 0.0:
             raise TimeoutError(f"Consensus fetch deadline exceeded before FMP call for {sym}")
@@ -2838,6 +2839,8 @@ class WatchlistConsensusAdapter:
                 except Exception as exc:
                     if _is_rate_limit_exception(exc):
                         raise ConsensusRateLimitError(str(exc)) from exc
+                    if resolve_active_key is not None and not resolve_active_key():
+                        raise
 
             eligible_rows = _filter_fmp_eligible_estimates(
                 estimates,
@@ -2881,6 +2884,8 @@ class WatchlistConsensusAdapter:
                 except Exception as exc:
                     if _is_rate_limit_exception(exc):
                         raise ConsensusRateLimitError(str(exc)) from exc
+                    if resolve_active_key is not None and not resolve_active_key():
+                        raise
 
             rec = RawConsensusRecord(
                 symbol=sym,
@@ -2900,17 +2905,10 @@ class WatchlistConsensusAdapter:
             )
             return rec, eligible_rows, False
 
-        try:
-            return await asyncio.wait_for(
-                _run_fmp_calls(),
-                timeout=eff_timeout,
-            )
-        finally:
-            if owned_client is not None:
-                try:
-                    await owned_client.close()
-                except Exception:
-                    pass
+        return await asyncio.wait_for(
+            _run_fmp_calls(),
+            timeout=eff_timeout,
+        )
 
     async def _fetch_from_fmp(
         self,

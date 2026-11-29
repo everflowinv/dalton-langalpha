@@ -28,7 +28,9 @@ import {
   disconnectPersonalIntegrationProvider,
   disconnectPersonalIntegrationService,
   retryPersonalIntegrationRevoke,
+  updatePersonalIntegrationPreferences,
   usePersonalIntegrationsQuery,
+  type AuthorizePersonalIntegrationRequest,
   type PersonalIntegrationConnection,
   type PersonalIntegrationConnectorInfo,
   type PersonalIntegrationProvider,
@@ -260,6 +262,20 @@ function statusBadgeMeta(
   return { label: '可连接', tone: 'neutral' };
 }
 
+const GOOGLE_CALENDAR_WRITE_SCOPES = new Set([
+  'https://www.googleapis.com/auth/calendar.events',
+  'https://www.googleapis.com/auth/calendar.events.owned',
+  'https://www.googleapis.com/auth/calendar',
+]);
+
+function hasTrackerCalendarWriteScope(conn: PersonalIntegrationConnection | undefined): boolean {
+  if (!conn || conn.provider !== 'google' || conn.service !== 'calendar') return false;
+  if (typeof conn.has_tracker_write_scope === 'boolean') {
+    return conn.has_tracker_write_scope;
+  }
+  return (conn.granted_scopes ?? []).some((s) => GOOGLE_CALENDAR_WRITE_SCOPES.has(s));
+}
+
 function isGmailPartialGrant(conn: PersonalIntegrationConnection): boolean {
   if (conn.provider !== 'google' || conn.service !== 'mail') return false;
   const scopes = new Set(conn.granted_scopes);
@@ -308,6 +324,8 @@ export function PersonalIntegrationsCard() {
   } | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<PendingAccountSwitchState | null>(null);
   const [disconnectDialog, setDisconnectDialog] = useState<DisconnectDialogState | null>(null);
+  const [grantTrackerWrite, setGrantTrackerWrite] = useState(false);
+  const [trackerCalendarInput, setTrackerCalendarInput] = useState<string | null>(null);
   const [isRedirecting, setIsRedirecting] = useState(false);
   const callbackHandledRef = useRef(false);
   const authorizeSeqRef = useRef(0);
@@ -456,17 +474,46 @@ export function PersonalIntegrationsCard() {
     }
   }, []);
 
+  const saveTrackerCalendarMutation = useMutation({
+    mutationFn: async (calendarId: string) => {
+      return updatePersonalIntegrationPreferences('google', 'calendar', {
+        tracker_calendar_id: calendarId.trim(),
+      });
+    },
+    onSuccess: (res) => {
+      setTrackerCalendarInput(res.connection.preferences.tracker_calendar_id ?? '');
+      setBanner({
+        tone: 'success',
+        text: '已更新专用财报子日历绑定配置。',
+      });
+      invalidate();
+    },
+    onError: (err: unknown) => {
+      const dataObj = extractApiErrorData(err);
+      const message =
+        typeof dataObj?.message === 'string'
+          ? dataObj.message
+          : '保存财报子日历 ID 失败，请稍后重试。';
+      setBanner({ tone: 'error', text: message });
+    },
+  });
+
   const authorizeMutation = useMutation({
     onMutate: () => ({ seq: ++authorizeSeqRef.current }),
     mutationFn: async (vars: {
       provider: PersonalIntegrationProvider;
       service: PersonalIntegrationService;
       switchAccount?: boolean;
+      allowTrackerCalendarWrite?: boolean;
     }) => {
-      const res = await authorizePersonalIntegration(vars.provider, vars.service, {
+      const payload: AuthorizePersonalIntegrationRequest = {
         switch_account: Boolean(vars.switchAccount),
         return_to: '/settings?tab=integrations',
-      });
+      };
+      if (vars.allowTrackerCalendarWrite) {
+        payload.allow_tracker_calendar_write = true;
+      }
+      const res = await authorizePersonalIntegration(vars.provider, vars.service, payload);
       return res;
     },
     onSuccess: (res, _vars, onMutateResult) => {
@@ -996,6 +1043,33 @@ export function PersonalIntegrationsCard() {
                   conn.client_rotated ||
                   isGmailPartialGrant(conn)),
             );
+            const trackerWriteEligible = Boolean(
+              profile !== 'core' &&
+                row.provider === 'google' &&
+                row.service === 'calendar' &&
+                row.capOn &&
+                hasCapability('fund_automations') &&
+                row.connector?.tracker_calendar_write_eligible,
+            );
+            const trackerWriteGranted =
+              trackerWriteEligible && hasTrackerCalendarWriteScope(conn);
+            const currentTrackerCalId =
+              trackerCalendarInput !== null
+                ? trackerCalendarInput
+                : (conn?.preferences?.tracker_calendar_id ?? '');
+            const showTrackerCalendarBinding = Boolean(
+              trackerWriteEligible && conn && conn.status === 'connected',
+            );
+            const showTrackerWriteCheckbox = Boolean(
+              trackerWriteEligible && (!conn || showReauth),
+            );
+            const showTrackerWriteGrantBtn = Boolean(
+              trackerWriteEligible &&
+                conn &&
+                conn.status === 'connected' &&
+                !conn.client_rotated &&
+                !trackerWriteGranted,
+            );
             const showSwitch = Boolean(
               conn && row.capOn && row.provider === 'google' && conn.status === 'connected',
             );
@@ -1004,14 +1078,17 @@ export function PersonalIntegrationsCard() {
                 conn.status !== 'disconnect_pending' &&
                 conn.status !== 'revoked_purging',
             );
-            const hasActions = showConnect || showReauth || showSwitch || showDisconnect;
+            const hasActions =
+              showConnect || showReauth || showTrackerWriteGrantBtn || showSwitch || showDisconnect;
             const showLangsmithNote = Boolean(
               row.connector?.langsmith_tracing_enabled && row.service === 'calendar',
             );
             const showNotReadyNote = Boolean(
               !conn && !isReady && row.capOn && !row.connector?.langsmith_tracing_enabled,
             );
-            const hasMeta = Boolean(conn || showLangsmithNote || showNotReadyNote);
+            const hasMeta = Boolean(
+              conn || showLangsmithNote || showNotReadyNote || trackerWriteEligible,
+            );
 
             return (
               <DaltonItemRow
@@ -1023,6 +1100,9 @@ export function PersonalIntegrationsCard() {
                     <DaltonStatusBadge tone={badge.tone} label={badge.label} />
                     {!row.capOn && conn && (
                       <DaltonStatusBadge tone="neutral" label="历史连接" />
+                    )}
+                    {trackerWriteGranted && (
+                      <DaltonStatusBadge tone="success" label="已授财报写入权限" />
                     )}
                     {conn && isGmailPartialGrant(conn) && (
                       <DaltonStatusBadge tone="accent" label="只读授权" />
@@ -1065,6 +1145,76 @@ export function PersonalIntegrationsCard() {
                           当前为只读授权，如需创建邮件草稿可重新授权并勾选草稿权限。
                         </span>
                       )}
+                      {showTrackerWriteCheckbox && (
+                        <label
+                          className="mt-1.5 flex items-start gap-2 text-xs text-(--color-text-secondary) cursor-pointer"
+                          data-testid="tracker-calendar-write-option"
+                        >
+                          <input
+                            type="checkbox"
+                            className="mt-0.5 h-3.5 w-3.5 rounded border-(--color-border-muted)"
+                            checked={grantTrackerWrite}
+                            disabled={!canConnect || isBusy}
+                            onChange={(e) => setGrantTrackerWrite(e.target.checked)}
+                          />
+                          <span>
+                            <span className="font-medium text-(--color-text-primary)">
+                              额外授予财报日历写入权限
+                            </span>
+                            <span className="block text-(--color-text-tertiary)">
+                              供财报同步任务维护跟踪日程，连接时一并申请 Google 日历事件写入权限。
+                            </span>
+                          </span>
+                        </label>
+                      )}
+                      {showTrackerWriteGrantBtn && (
+                        <span
+                          className="block text-(--color-text-secondary)"
+                          data-testid="tracker-calendar-write-hint"
+                        >
+                          当前为只读连接，点击「额外授予财报日历写入权限」可为财报同步任务补充写入权限。
+                        </span>
+                      )}
+                      {trackerWriteGranted && conn?.status === 'connected' && (
+                        <span
+                          className="block text-(--color-text-secondary)"
+                          data-testid="tracker-calendar-write-granted"
+                        >
+                          已包含财报日历写入权限，供财报同步任务维护跟踪日程；断开连接即可同步撤销该权限。
+                        </span>
+                      )}
+                      {showTrackerCalendarBinding && (
+                        <div
+                          className="mt-2 flex flex-wrap items-center gap-2"
+                          data-testid="tracker-calendar-id-binding"
+                        >
+                          <label className="text-xs text-(--color-text-secondary)">
+                            专用财报子日历 ID：
+                          </label>
+                          <input
+                            type="text"
+                            value={currentTrackerCalId}
+                            onChange={(e) => setTrackerCalendarInput(e.target.value)}
+                            placeholder="例如 xxx@group.calendar.google.com"
+                            className="h-7 min-w-[240px] flex-1 rounded border border-(--color-border-muted) bg-transparent px-2 text-xs text-(--color-text-primary)"
+                            data-testid="tracker-calendar-id-input"
+                            disabled={saveTrackerCalendarMutation.isPending}
+                          />
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-7 px-2 text-xs"
+                            disabled={saveTrackerCalendarMutation.isPending}
+                            onClick={() =>
+                              saveTrackerCalendarMutation.mutate(currentTrackerCalId)
+                            }
+                            data-testid="tracker-calendar-id-save"
+                          >
+                            {saveTrackerCalendarMutation.isPending ? '保存中...' : '保存子日历'}
+                          </Button>
+                        </div>
+                      )}
                       {showLangsmithNote && (
                         <span className="block text-(--color-warning)">
                           当前部署开启了调用追踪，个人日历不可用
@@ -1093,6 +1243,8 @@ export function PersonalIntegrationsCard() {
                             authorizeMutation.mutate({
                               provider: row.provider,
                               service: row.service,
+                              allowTrackerCalendarWrite:
+                                showTrackerWriteCheckbox && grantTrackerWrite,
                             })
                           }
                         >
@@ -1110,10 +1262,31 @@ export function PersonalIntegrationsCard() {
                             authorizeMutation.mutate({
                               provider: row.provider,
                               service: row.service,
+                              allowTrackerCalendarWrite:
+                                showTrackerWriteCheckbox && grantTrackerWrite,
                             })
                           }
                         >
                           重新授权
+                        </Button>
+                      )}
+
+                      {showTrackerWriteGrantBtn && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-8 px-2 text-xs"
+                          disabled={!canConnect || isBusy}
+                          onClick={() =>
+                            authorizeMutation.mutate({
+                              provider: row.provider,
+                              service: row.service,
+                              allowTrackerCalendarWrite: true,
+                            })
+                          }
+                        >
+                          额外授予财报日历写入权限
                         </Button>
                       )}
 

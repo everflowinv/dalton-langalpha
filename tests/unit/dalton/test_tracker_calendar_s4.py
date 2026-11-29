@@ -107,8 +107,12 @@ def _make_integration_row(
     calendar_id: str = CALENDAR_ID,
     access_token: str | None = "ya29.test-access-token",
     refresh_token: str | None = "1//test-refresh-token",
+    write_authorized: bool | None = None,
 ) -> IntegrationRow:
     now = datetime.now(UTC)
+    effective_write_auth = (
+        tc.has_tracker_write_scope(scopes) if write_authorized is None else bool(write_authorized)
+    )
     return IntegrationRow(
         user_id=user_id,
         provider="google",
@@ -129,7 +133,10 @@ def _make_integration_row(
         needs_reauth_at=None,
         last_error_code=None,
         reauth_notified_at=None,
-        preferences={"tracker_calendar_id": calendar_id},
+        preferences={
+            "tracker_calendar_id": calendar_id,
+            "tracker_calendar_write_authorized": effective_write_auth,
+        },
         has_access_token=bool(access_token),
         has_refresh_token=bool(refresh_token),
         created_at=now,
@@ -1167,28 +1174,21 @@ def test_richard_earnings_self_test_calls_health_check_and_preserves_universe_ok
     assert out["backend"] == "legacy_gws"
 
 
-def test_batch2_registers_tracker_purge_handler_and_reconcile_routes() -> None:
-    """Batch 2 Step 1 registers the tracker calendar disconnect cleanup handler and
-    reconcile status/ack endpoints alongside the tracker calendar gate.
+def test_batch1_registers_no_tracker_purge_handler_and_no_reconcile_routes() -> None:
+    """Lane 130 keeps Step 1's manual cleanup ledger flag convention (no registered
+    auto-purge handler) and exposes only the tracker calendar gate route.
     """
-    tc.register_default_tracker_purge_handler()
-    assert get_tracker_purge_handler() is tc.purge_tracker_calendar_on_disconnect
+    assert get_tracker_purge_handler() is None
     route_paths = {route.path for route in tc_router.router.routes}
-    assert route_paths == {
-        "/api/v1/dalton/mcp/tracker-calendar",
-        "/api/v1/dalton/mcp/tracker-calendar/reconcile-status",
-        "/api/v1/dalton/mcp/tracker-calendar/reconcile-ack",
-        "/api/v1/dalton/mcp/tracker-calendar/legacy-delete-lease",
-        "/api/v1/dalton/mcp/tracker-calendar/legacy-delete-release",
-    }
+    assert route_paths == {"/api/v1/dalton/mcp/tracker-calendar"}
 
 
 # ---------------------------------------------------------------------------
-# 5. Ops probe: calendar-purge-drill, prod-readonly-check, bridge runtime-info & drain
+# 5. Ops probe: prod-readonly-check, prod-write-roundtrip, bridge runtime-info, drain & mail-shadow-streak
 # ---------------------------------------------------------------------------
 
 
-def test_probe_parser_exposes_drill_prod_check_and_drain() -> None:
+def test_probe_parser_exposes_only_prod_readonly_check_and_drain() -> None:
     probe = _load_probe_module()
     parser = probe.build_parser()
     subparsers_actions = [
@@ -1196,9 +1196,9 @@ def test_probe_parser_exposes_drill_prod_check_and_drain() -> None:
     ]
     assert len(subparsers_actions) == 1
     assert set(subparsers_actions[0].choices.keys()) == {
-        "calendar-purge-drill",
         "prod-readonly-check",
         "calendar",
+        "prod-write-roundtrip",
         "drain",
         "mail-shadow-streak",
     }
@@ -1300,7 +1300,7 @@ async def test_probe_prod_readonly_check_skips_write_roundtrip_when_readonly(
     assert payload["list_events_400d"]["ok"] is True
     assert payload["write_roundtrip"] == {
         "status": "skipped",
-        "reason": "跳过：需要写权限",
+        "reason": probe.READONLY_SKIP_REASON,
     }
     assert mcp_client.call_mcp_tool.call_count == 2
 

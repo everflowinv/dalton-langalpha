@@ -611,7 +611,7 @@ def _extract_selected_price_trade_ts(
     - ``live_tick_at`` stamps a WS tick directly for ``price``.
     - ``regular_as_of`` stamps ``regular_close`` on extended-hours enriched rows
       (``regular_only is False``) where ``as_of`` reflects extended hours.
-    - On Ginlix rows (``source == "ginlix-data"``), composite ``as_of`` can
+    - On LangAlpha Data rows (``source in ("langalpha-data", "ginlix-data")``), composite ``as_of`` can
       advance from bid/ask ``last_quote`` updates while ``price`` is an earlier
       ``session.close``. Only use ``last_trade_at`` when ``last_trade_price`` is
       absent or matches ``selected_price``; never promote bid/ask ``as_of`` as a
@@ -630,7 +630,7 @@ def _extract_selected_price_trade_ts(
     if snap.get("regular_only") is True and regular_as_of is not None:
         return regular_as_of
 
-    is_ginlix = str(snap.get("source") or "").strip().lower() == "ginlix-data"
+    is_ginlix = str(snap.get("source") or "").strip().lower() in ("langalpha-data", "ginlix-data")
     if is_ginlix:
         last_trade_at = snap.get("last_trade_at")
         last_trade_price = _positive_float(snap.get("last_trade_price"))

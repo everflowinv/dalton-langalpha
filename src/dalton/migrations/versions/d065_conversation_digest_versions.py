@@ -37,45 +37,8 @@ def upgrade() -> None:
         )
         """
     )
-    op.execute(
-        """
-        ALTER TABLE dalton_integration_purge_ledger
-        ADD COLUMN IF NOT EXISTS tracker_calendar_id TEXT NULL
-        """
-    )
-    op.execute(
-        """
-        CREATE TABLE IF NOT EXISTS dalton_tracker_calendar_delete_leases (
-            lease_id UUID PRIMARY KEY,
-            calendar_id TEXT NOT NULL,
-            owner_user_id TEXT NOT NULL,
-            event_id TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'active'
-                CHECK (status IN ('active', 'executing', 'revoked', 'released')),
-            started_at TIMESTAMPTZ NULL,
-            expires_at TIMESTAMPTZ NOT NULL,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )
-        """
-    )
-    op.execute(
-        """
-        CREATE INDEX IF NOT EXISTS idx_tracker_cal_delete_leases_active
-        ON dalton_tracker_calendar_delete_leases (owner_user_id, calendar_id, expires_at)
-        WHERE status IN ('active', 'executing', 'revoked')
-        """
-    )
 
 
 def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
-    op.execute("DROP INDEX IF EXISTS idx_tracker_cal_delete_leases_active")
-    op.execute("DROP TABLE IF EXISTS dalton_tracker_calendar_delete_leases")
-    op.execute(
-        """
-        ALTER TABLE dalton_integration_purge_ledger
-        DROP COLUMN IF EXISTS tracker_calendar_id
-        """
-    )
     op.execute("DROP TABLE IF EXISTS dalton_conversation_digest_versions")

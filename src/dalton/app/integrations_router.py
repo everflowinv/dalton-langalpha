@@ -22,7 +22,6 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from datetime import datetime
 import logging
-import os
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -86,10 +85,8 @@ from src.dalton.services.integration_revoke import (
     schedule_background_remote_revokes,
 )
 from src.dalton.services.user_integrations_lifecycle import (
-    DisconnectTargetMismatchError,
     IntegrationNotFoundError,
     MissingRefreshTokenOnAccountSwitchError,
-    LegacyGwsDeleteDrainTimeoutError,
     begin_disconnect,
     begin_disconnect_all_services,
     finish_disconnect,
@@ -99,6 +96,8 @@ from src.dalton.services.user_integrations_oauth import (
     PersonalIntegrationError,
     confirm_pending_integration,
     handle_oauth_callback,
+    is_tracker_calendar_owner,
+    is_tracker_calendar_write_authorized,
     sanitize_return_to,
     start_oauth_authorization,
     validate_callback_location,
@@ -262,15 +261,6 @@ class RedactedIntegrationsRoute(APIRoute):
                     },
                     headers=_NO_STORE_HEADERS,
                 )
-            except DisconnectTargetMismatchError:
-                return JSONResponse(
-                    status_code=409,
-                    content={
-                        "code": "disconnect_target_mismatch",
-                        "message": "Integration target identity or calendar ID did not match.",
-                    },
-                    headers=_NO_STORE_HEADERS,
-                )
             except IntegrationNotFoundError:
                 return JSONResponse(
                     status_code=404,
@@ -329,6 +319,7 @@ class AuthorizeIntegrationRequest(BaseModel):
     switch_account: bool = False
     allow_create_draft: bool = False
     allow_send_mail: bool = False
+    allow_tracker_calendar_write: bool = False
     return_to: str | None = None
 
 
@@ -380,6 +371,7 @@ def _serialize_connection(row: IntegrationRow) -> dict[str, Any]:
         "needs_reauth_at": _iso(row.needs_reauth_at),
         "last_error_code": row.last_error_code,
         "client_rotated": client_rotated,
+        "has_tracker_write_scope": is_tracker_calendar_write_authorized(row),
         "preferences": dict(row.preferences or {}),
         "updated_at": _iso(row.updated_at),
     }
@@ -478,6 +470,7 @@ async def list_personal_integrations_endpoint(
 
     active_caps = effective_capabilities()
     provider_summary = get_connector_providers_summary()
+    owner_write_eligible = is_tracker_calendar_owner(session.user_id)
 
     connectors: list[dict[str, Any]] = []
     for spec in PERSONAL_INTEGRATION_CONNECTOR_SPECS:
@@ -496,6 +489,11 @@ async def list_personal_integrations_endpoint(
                 "ready": is_connector_service_ready(p_info, spec.service),
                 "credentials_ready": bool(p_info.get("credentials_ready")),
                 "langsmith_tracing_enabled": tracing_blocked,
+                "tracker_calendar_write_eligible": bool(
+                    owner_write_eligible
+                    and spec.provider == "google"
+                    and spec.service == "calendar"
+                ),
                 "callback_url": build_integration_redirect_uri(spec.provider),
                 "events_url": (
                     build_feishu_integration_events_url()
@@ -550,6 +548,7 @@ async def authorize_personal_integration_endpoint(
         switch_account=req.switch_account,
         allow_create_draft=req.allow_create_draft,
         allow_send_mail=req.allow_send_mail,
+        allow_tracker_calendar_write=req.allow_tracker_calendar_write,
         return_to=req.return_to,
         revoker=get_router_remote_revoker() if norm_provider == "google" else None,
     )
@@ -712,6 +711,19 @@ async def update_personal_integration_preferences_endpoint(
 
     patch = body.model_dump(exclude_none=True)
     granted_set = set(row.granted_scopes.split()) if row.granted_scopes else set()
+    if "tracker_calendar_id" in patch:
+        if norm_provider != "google" or norm_service != "calendar":
+            raise PersonalIntegrationError(
+                "tracker_calendar_id only applies to google/calendar.",
+                code="invalid_preference",
+            )
+        if not is_tracker_calendar_owner(session.user_id):
+            raise PersonalIntegrationError(
+                "财报日历子日历绑定仅对财报日历属主开放。",
+                code="tracker_calendar_write_owner_only",
+                status_code=403,
+            )
+        patch["tracker_calendar_id"] = str(patch["tracker_calendar_id"]).strip()
     if patch.get("allow_create_draft") is True:
         if norm_provider != "google" or norm_service != "mail":
             raise PersonalIntegrationError(
@@ -731,36 +743,40 @@ async def update_personal_integration_preferences_endpoint(
             status_code=400,
         )
 
-    merged = dict(row.preferences or {})
-    for k, v in patch.items():
-        if k in _ALLOWED_PREFERENCE_KEYS:
-            merged[k] = v
+    filtered_patch = {k: v for k, v in patch.items() if k in _ALLOWED_PREFERENCE_KEYS}
+    if not filtered_patch:
+        return JSONResponse(
+            status_code=200,
+            content={"connection": _serialize_connection(row)},
+            headers=_NO_STORE_HEADERS,
+        )
 
-    updated = await db.update_connection_preferences(
-        session.user_id, norm_provider, norm_service, preferences=merged
+    # Atomic partial-field JSONB update fenced on (oauth_client_id, provider_account_id,
+    # auth_epoch): never reads and rewrites unrelated preference flags such as
+    # tracker_calendar_write_authorized, preventing lost updates on concurrent downgrade.
+    updated = await db.patch_connection_preferences(
+        session.user_id,
+        norm_provider,
+        norm_service,
+        patch=filtered_patch,
+        expected_auth_epoch=row.auth_epoch,
+        expected_oauth_client_id=row.oauth_client_id,
+        expected_provider_account_id=row.provider_account_id,
     )
     if updated is None:
-        raise IntegrationNotFoundError("Integration connection not found.")
+        latest = await db.get_connection(session.user_id, norm_provider, norm_service)
+        if latest is None:
+            raise IntegrationNotFoundError("Integration connection not found.")
+        raise PersonalIntegrationError(
+            "连接身份或授权代次已变更，请刷新后重试。",
+            code="integration_epoch_revoked",
+            status_code=409,
+        )
     return JSONResponse(
         status_code=200,
         content={"connection": _serialize_connection(updated)},
         headers=_NO_STORE_HEADERS,
     )
-
-
-_PROD_TRACKER_CALENDAR_OWNER_ID = "991a99ad-8ff2-4bd8-bf08-e5963a248798"
-
-
-async def _query_backend_current_database() -> str:
-    from psycopg.rows import dict_row
-
-    from src.server.database.pool import get_db_connection
-
-    async with get_db_connection() as conn:
-        async with conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute("SELECT current_database() AS db")
-            row = await cur.fetchone()
-            return str(row["db"]).strip() if row and row.get("db") else ""
 
 
 @router.delete("/{provider}/{service}")
@@ -769,7 +785,6 @@ async def disconnect_personal_integration_service_endpoint(
     service: str,
     session: CurrentIntegrationSession,
     mode: Literal["remote_if_sole", "local_only"] = Query(default="remote_if_sole"),
-    expected_calendar_id: str | None = Query(default=None),
 ) -> JSONResponse:
     """Disconnect a single personal integration service and run Scheme 2A purge (mode='manage')."""
     norm_provider, norm_service = _validate_provider_service(provider, service)
@@ -779,108 +794,16 @@ async def disconnect_personal_integration_service_endpoint(
         norm_provider, norm_service, mode="manage", has_existing_records=has_existing
     )
 
-    bound_cal_id = (
-        expected_calendar_id.strip()
-        if norm_provider == "google"
-        and norm_service == "calendar"
-        and isinstance(expected_calendar_id, str)
-        and expected_calendar_id.strip()
-        else None
-    )
-    if bound_cal_id is not None:
-        # Drill-bound disconnect guard: verify backend DB is *_test, session is not the
-        # immutable production tracker owner, and target calendar is allowed BEFORE any
-        # connection mutation or purge ledger registration.
-        live_db = await _query_backend_current_database()
-        if not live_db or not live_db.endswith("_test"):
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "drill_requires_test_database",
-                    "message": "expected_calendar_id 演练断开仅允许在测试库（*_test）上执行。",
-                },
-            )
-        if session.user_id.strip().lower() == _PROD_TRACKER_CALENDAR_OWNER_ID.lower():
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "drill_refuses_prod_owner",
-                    "message": "拒绝在生产财报属主会话上执行演练断开。",
-                },
-            )
-        prod_cal = os.getenv("DALTON_PROD_GCAL_CALENDAR_ID", "").strip()
-        if not prod_cal:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "drill_prod_calendar_exclusion_required",
-                    "message": "必须配置 DALTON_PROD_GCAL_CALENDAR_ID 生产日历排除项后才允许执行演练断开。",
-                },
-            )
-        raw_allow = os.getenv("DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS", "").strip()
-        allowed_cals = {p.strip() for p in raw_allow.split(",") if p.strip()}
-        if not allowed_cals:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "drill_allowlist_required",
-                    "message": "必须配置非空的 DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS 测试日历白名单后才允许执行演练断开。",
-                },
-            )
-        if prod_cal in allowed_cals:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "drill_prod_calendar_in_allowlist",
-                    "message": "DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS 不得包含生产日历 ID。",
-                },
-            )
-        if bound_cal_id == prod_cal:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "drill_refuses_prod_calendar",
-                    "message": "拒绝针对生产日历执行演练断开。",
-                },
-            )
-        if bound_cal_id not in allowed_cals:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "drill_calendar_not_in_allowlist",
-                    "message": "目标日历未登记在 DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS 白名单中。",
-                },
-            )
-
     effective_mode = "local_only" if norm_provider == "feishu" else mode
-    try:
-        purge_id = await begin_disconnect(
-            session.user_id,
-            norm_provider,
-            norm_service,
-            trigger_reason=TriggerReason.USER_DISCONNECT,
-            remote_mode=effective_mode,
-            expected_tracker_calendar_id=bound_cal_id,
-        )
-        revoker = get_router_remote_revoker() if norm_provider == "google" else None
-        finished = await finish_disconnect(
-            purge_id,
-            revoker=revoker,
-            expected_tracker_calendar_id=bound_cal_id,
-        )
-    except LegacyGwsDeleteDrainTimeoutError as exc:
-        deferred_payload: dict[str, Any] = {
-            "local_disconnected": True,
-            "local_tokens_destroyed": False,
-            "provider": norm_provider,
-            "service": norm_service,
-            "purge_id": exc.purge_id,
-            "local_purge_status": "running",
-            "remote_revoke_status": "pending",
-            "drain_timed_out": True,
-            "remaining_inflight_deletes": exc.remaining,
-        }
-        return JSONResponse(status_code=202, content=deferred_payload, headers=_NO_STORE_HEADERS)
+    purge_id = await begin_disconnect(
+        session.user_id,
+        norm_provider,
+        norm_service,
+        trigger_reason=TriggerReason.USER_DISCONNECT,
+        remote_mode=effective_mode,
+    )
+    revoker = get_router_remote_revoker() if norm_provider == "google" else None
+    finished = await finish_disconnect(purge_id, revoker=revoker)
 
     payload: dict[str, Any] = {
         "local_disconnected": True,
@@ -915,24 +838,12 @@ async def disconnect_personal_integration_provider_endpoint(
     )
 
     effective_mode = "local_only" if norm_provider == "feishu" else mode
-    try:
-        purge_ids = await begin_disconnect_all_services(
-            session.user_id,
-            norm_provider,
-            trigger_reason=TriggerReason.USER_DISCONNECT,
-            remote_mode=effective_mode,
-        )
-    except LegacyGwsDeleteDrainTimeoutError as exc:
-        deferred_batch: dict[str, Any] = {
-            "local_disconnected": True,
-            "local_tokens_destroyed": False,
-            "provider": norm_provider,
-            "purge_ids": exc.purge_ids,
-            "local_purge_status": "running",
-            "drain_timed_out": True,
-            "remaining_inflight_deletes": exc.remaining,
-        }
-        return JSONResponse(status_code=202, content=deferred_batch, headers=_NO_STORE_HEADERS)
+    purge_ids = await begin_disconnect_all_services(
+        session.user_id,
+        norm_provider,
+        trigger_reason=TriggerReason.USER_DISCONNECT,
+        remote_mode=effective_mode,
+    )
     # Complete ALL local 2A purges first so shared threads unblock immediately,
     # then progress Google remote revocations independently in the background (§4.2(3)).
     # If any ledger is currently held by another worker (finished is None or still running),

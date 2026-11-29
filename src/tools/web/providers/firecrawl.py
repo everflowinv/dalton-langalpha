@@ -96,6 +96,13 @@ _pinned_request_key_fp: ContextVar[Optional[str]] = ContextVar(
 def load_firecrawl_api_keys() -> List[str]:
     """Load Firecrawl API keys in priority order: FIRECRAWL_API_KEY, then
     FIRECRAWL_API_KEY_2, FIRECRAWL_API_KEY_3, ... stopping at the first gap."""
+    # DALTON-HOOK(deployment-credentials): read single-source Firecrawl key pool snapshot
+    try:
+        from src.dalton.deployment_credentials.snapshot import resolve_firecrawl_key_pool
+
+        return list(resolve_firecrawl_key_pool().keys)
+    except Exception:
+        pass
     keys: List[str] = []
     first = (os.getenv("FIRECRAWL_API_KEY") or "").strip()
     if not first:

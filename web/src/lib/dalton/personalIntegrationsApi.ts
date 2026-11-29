@@ -21,6 +21,7 @@ export interface PersonalIntegrationConnectorInfo {
   ready: boolean;
   credentials_ready: boolean;
   langsmith_tracing_enabled?: boolean;
+  tracker_calendar_write_eligible?: boolean;
   callback_url: string;
   events_url: string | null;
 }
@@ -39,6 +40,7 @@ export interface PersonalIntegrationConnection {
   needs_reauth_at: string | null;
   last_error_code: string | null;
   client_rotated: boolean;
+  has_tracker_write_scope?: boolean;
   preferences: {
     primary_calendar_id?: string | null;
     tracker_calendar_id?: string | null;
@@ -82,6 +84,7 @@ export interface AuthorizePersonalIntegrationRequest {
   switch_account?: boolean;
   allow_create_draft?: boolean;
   allow_send_mail?: boolean;
+  allow_tracker_calendar_write?: boolean;
   return_to?: string;
 }
 

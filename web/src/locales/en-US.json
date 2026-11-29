@@ -1,4 +1,8 @@
 {
+  "edgeBlock": {
+    "content": "A firewall in front of the server blocked this request, most likely because of what it contains.",
+    "challenge": "A firewall in front of the server stopped this request until the page is reloaded. Reload it and try again."
+  },
   "common": {
     "submit": "Submit",
     "staleBuild": {
@@ -1011,6 +1015,11 @@
     "forkCountNote_one": "This chat has {{count}} fork. It'll keep working, but will no longer show the conversation before it was forked.",
     "forkCountNote_other": "This chat has {{count}} forks. They'll keep working, but will no longer show the conversation before they were forked.",
     "failedRenameThread": "Failed to rename thread. Please try again.",
+    "renameThread": "Rename thread",
+    "deleteThread": "Delete thread",
+    "titlePlaceholder": "Enter thread title",
+    "titleLength": "{{length}}/{{max}} characters",
+    "renaming": "Renaming...",
     "viewAll": "View all",
     "shared": "Shared",
     "archive": "Archive",
@@ -1180,6 +1189,8 @@
     "forkedFrom": "Forked from {{title}}",
     "forkedFromDeleted": "Forked from a deleted chat",
     "forkFailed": "Couldn't open a new chat from here. Try again.",
+    "requestFailed": "Failed to process request",
+    "steeringNotEditable": "Steering messages can't be edited",
     "forkTitle": "{{title}} (fork)",
     "forkDivider": {
       "shown": "Forked from {{title}}",
@@ -1235,6 +1246,7 @@
         "failed": "Upload failed",
         "sendFailed": "Couldn't send the file. Check your connection.",
         "tooLarge": "This file is too large to attach.",
+        "blocked": "Blocked by a firewall, most likely because of what the file contains. Zip it and try again.",
         "uploadingLabel": "{{name}}, uploading, {{percent}}%",
         "failedLabel": "{{name}}, upload failed: {{error}}",
         "holdUploading_one": "Uploading {{count}} file…",
@@ -1304,6 +1316,8 @@
     "busyRunningSend": "Another reply was still running in this chat, so this message wasn't sent. Retry once it finishes.",
     "reconnectFailed": "Couldn't reconnect to this reply. Refresh to see where it stands.",
     "reconnectSignedOut": "You've been signed out. Sign in again to keep following this reply.",
+    "sendBlocked": "A firewall blocked this message, most likely because of something in it, such as pasted code or HTML.",
+    "sendChallenged": "A firewall stopped this message until the page is reloaded. Reload it and send again.",
     "historyLoadFailed": "This chat couldn't be loaded. Refresh to try again.",
     "editReplacesLater": "Messages after this one will be replaced and can't be recovered.",
     "errorHintApiKey": "Check that your API key is correct and hasn't been revoked.",
@@ -1379,7 +1393,11 @@
       "regenerate": "Regenerate response",
       "retry": "Retry",
       "forkFromHere": "Fork from here",
-      "forking": "Making the fork…"
+      "forking": "Making the fork…",
+      "sendNow": "Send now",
+      "sendingNow": "Sending now…",
+      "sentNow": "Sent now",
+      "sendNowHint": "Moves the agent's running command to the background so it reads this now"
     },
     "turnFiles": {
       "open": "Open",
@@ -1495,6 +1513,9 @@
       "titleFallback": "Subagent Task"
     },
     "subagentRun": {
+      "stepWithMore": "{{step}}, and {{count}} more running",
+      "thinking": "Thinking",
+      "writing": "Writing",
       "starting": "Starting up",
       "couldntStart": "Couldn't start",
       "subagentsOff": "Subagents are off for this chat",
@@ -1510,8 +1531,10 @@
         "resumed": "{{count}} resumed"
       },
       "finishedIn": "Finished in {{duration}}",
-      "finished": "Finished",
-      "model": "Model: {{model}}"
+      "finished": "Finished"
+    },
+    "runModel": {
+      "withEffort": "{{model}}, {{effort}} effort"
     },
     "subagentBar": {
       "completedWithTools_one": "Completed ({{count}} tool call)",
@@ -4247,6 +4270,7 @@
   },
   "linkMenu": {
     "openInBrowser": "Open in agent browser",
+    "openInDrive": "Open in Drive",
     "openInNewTab": "Open in new tab",
     "copyLink": "Copy link"
   },

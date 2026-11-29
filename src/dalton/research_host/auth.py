@@ -26,6 +26,9 @@ from fastapi import Request
 
 _CALLER_TOKEN_HKDF_INFO = b"dalton-bridge-caller-v1"
 CURRENT_CALLER_HEADERS: ContextVar[dict[str, str]] = ContextVar("dalton_caller_headers", default={})
+CURRENT_CALLER_IDENTITY: ContextVar[CallerIdentity | None] = ContextVar(
+    "dalton_caller_identity", default=None
+)
 
 
 @dataclass(frozen=True)

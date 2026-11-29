@@ -814,7 +814,11 @@ class TestStandaloneOssOwnerSecretHelpers:
             check=False,
         )
         assert proc.returncode == 0, f"run_checks.sh failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        assert "b1_stub_ok" in proc.stdout
+        assert "[run_checks] PASS b1_stub.py" in proc.stdout
+        assert "check-output-oss.txt" in proc.stdout
+        assert "b1_stub_ok" not in proc.stdout
+        check_output_text = (artifacts_dir / "check-output-oss.txt").read_text(encoding="utf-8")
+        assert "b1_stub_ok" in check_output_text
 
         parsed = standalone_lib.load_env_file(env_file)
         owner_secret = parsed.get("LANGALPHA_OWNER_SECRET", "")
@@ -824,6 +828,124 @@ class TestStandaloneOssOwnerSecretHelpers:
         assert (env_file.stat().st_mode & 0o777) == 0o600
         assert owner_secret not in proc.stdout
         assert owner_secret not in proc.stderr
+
+    def test_run_checks_redirects_compose_up_down_and_sanitizes_auth_probe_failures(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """R3 Item 2: compose up/down/exec raw output must stay inside artifact log files
+        (never public stdout/stderr), and auth-mode probe failures must only print validated
+        fixed enum values (never raw container output)."""
+
+        def _setup_case(case_dir: Path, docker_body: str) -> tuple[Path, Path, Path, Path]:
+            work_dir = case_dir / "work"
+            checks_dir = case_dir / "checks"
+            artifacts_dir = case_dir / "artifacts"
+            fake_bin = case_dir / "bin"
+            for d in (work_dir, checks_dir, artifacts_dir, fake_bin):
+                d.mkdir(parents=True)
+            for name in ("docker-compose.yml", "docker-compose.core.yml", "docker-compose.ci.yml"):
+                (work_dir / name).write_text("services: {}\n", encoding="utf-8")
+            (work_dir / ".env").write_text("APP_ENV=core\nDALTON_AUTH_MODE=oss\n", encoding="utf-8")
+            (checks_dir / "_lib.py").write_text(
+                (REPO_ROOT / "tests/standalone/checks/_lib.py").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (checks_dir / "b1_stub.py").write_text("# auth: oss\nprint('ok')\n", encoding="utf-8")
+            fake_docker = fake_bin / "docker"
+            fake_docker.write_text(docker_body, encoding="utf-8")
+            fake_docker.chmod(0o755)
+            return work_dir, checks_dir, artifacts_dir, fake_bin
+
+        def _run_case(
+            work_dir: Path, checks_dir: Path, artifacts_dir: Path, fake_bin: Path, proj: str
+        ) -> subprocess.CompletedProcess[str]:
+            env = dict(os.environ)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            return subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "tests/standalone/run_checks.sh"),
+                    "--auth",
+                    "oss",
+                    "--work-dir",
+                    str(work_dir),
+                    "--checks-dir",
+                    str(checks_dir),
+                    "--ci-compose",
+                    str(work_dir / "docker-compose.ci.yml"),
+                    "--artifacts-dir",
+                    str(artifacts_dir),
+                    "--project-name",
+                    proj,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+
+        up_secret = "COMPOSE_UP_SECRET_DIAG_99887766"
+        down_secret = "COMPOSE_DOWN_SECRET_DIAG_55443322"
+        probe_secret = "AUTH_PROBE_LEAKED_TOKEN_11223344"
+
+        # Case A: `compose up -d` fails with secret diagnostic on stdout/stderr, and `down` emits secret
+        wd_up, cd_up, ad_up, fb_up = _setup_case(
+            tmp_path / "case-up-fail",
+            "#!/usr/bin/env bash\n"
+            'if [[ "$1" == "ps" || "$1" == "volume" ]]; then exit 0; fi\n'
+            'if [[ "$1" == "compose" ]]; then\n'
+            f'  if [[ "$*" == *" up -d"* ]]; then echo "RAW_UP_OUT {up_secret}"; echo "RAW_UP_ERR {up_secret}" >&2; exit 1; fi\n'
+            f'  if [[ "$*" == *" down "* ]]; then echo "RAW_DOWN_OUT {down_secret}"; exit 0; fi\n'
+            "fi\n"
+            "exit 0\n",
+        )
+        proc_up = _run_case(wd_up, cd_up, ad_up, fb_up, "unit-up-fail-test")
+        assert proc_up.returncode != 0
+        assert up_secret not in proc_up.stdout and up_secret not in proc_up.stderr
+        assert down_secret not in proc_up.stdout and down_secret not in proc_up.stderr
+        assert "compose-ops-oss.txt" in proc_up.stderr
+        ops_log_up = (ad_up / "compose-ops-oss.txt").read_text(encoding="utf-8")
+        assert up_secret in ops_log_up
+        assert down_secret in ops_log_up
+
+        # Case B: Auth probe returns unvalidated text containing a secret -> Job stderr must print
+        #         ONLY fixed enum `actual 'unknown'`, never the raw probe output or secret!
+        wd_pr, cd_pr, ad_pr, fb_pr = _setup_case(
+            tmp_path / "case-probe-bogus",
+            "#!/usr/bin/env bash\n"
+            'if [[ "$1" == "ps" || "$1" == "volume" ]]; then exit 0; fi\n'
+            'if [[ "$1" == "compose" ]]; then\n'
+            f'  if [[ "$*" == *"get_dalton_auth_mode"* ]]; then echo "ERR_TOKEN={probe_secret}"; echo "STDERR_DIAG={probe_secret}" >&2; exit 0; fi\n'
+            f'  if [[ "$*" == *" down "* ]]; then echo "RAW_DOWN_OUT {down_secret}"; exit 0; fi\n'
+            "fi\n"
+            "exit 0\n",
+        )
+        proc_probe = _run_case(wd_pr, cd_pr, ad_pr, fb_pr, "unit-probe-bogus-test")
+        assert proc_probe.returncode != 0
+        assert probe_secret not in proc_probe.stdout and probe_secret not in proc_probe.stderr
+        assert down_secret not in proc_probe.stdout and down_secret not in proc_probe.stderr
+        assert "actual 'unknown'" in proc_probe.stderr
+        assert "auth-probe-oss.txt" in proc_probe.stderr
+        probe_log_text = (ad_pr / "auth-probe-oss.txt").read_text(encoding="utf-8")
+        assert probe_secret in probe_log_text
+
+        # Case C: Auth probe exits non-zero with secret stderr -> Job stderr reports status & log name only
+        wd_pe, cd_pe, ad_pe, fb_pe = _setup_case(
+            tmp_path / "case-probe-exit",
+            "#!/usr/bin/env bash\n"
+            'if [[ "$1" == "ps" || "$1" == "volume" ]]; then exit 0; fi\n'
+            'if [[ "$1" == "compose" ]]; then\n'
+            f'  if [[ "$*" == *"get_dalton_auth_mode"* ]]; then echo "CRASH {probe_secret}" >&2; exit 2; fi\n'
+            "fi\n"
+            "exit 0\n",
+        )
+        proc_pe = _run_case(wd_pe, cd_pe, ad_pe, fb_pe, "unit-probe-exit-test")
+        assert proc_pe.returncode != 0
+        assert probe_secret not in proc_pe.stdout and probe_secret not in proc_pe.stderr
+        assert "auth-probe-oss.txt" in proc_pe.stderr
+        assert probe_secret in (ad_pe / "auth-probe-oss.txt").read_text(encoding="utf-8")
 
 
 class TestB1AndB6OwnerHeaderAndEnvContracts:

@@ -188,6 +188,7 @@ from ptc_agent.core.mcp_registry import MCPRegistry
 from ptc_agent.core.sandbox import PTCSandbox
 from ptc_agent.core.sandbox.livefs_mount import CallContext, HistoryFiles
 from ptc_agent.agent.tools.command_handoff import HandOff
+from ptc_agent.agent.tools.command_wake import TaskWake, ThreadWake
 
 from ptc_agent.agent.turn import build_model_resilience_middleware, turn_model
 
@@ -637,6 +638,26 @@ class PTCAgent:
             else None
         )
 
+        _bg_registry = background_registry or BackgroundTaskRegistry()
+
+        # What the main agent's next model call takes in. Without subagents
+        # there is no TaskOutput to read a task report's result with, nor a
+        # task to resume, so only steers are taken in. A Claude Code turn
+        # takes the other reports in either way (a command's end, a wakeup,
+        # an alert), which its tool hook hands Claude mid-turn, and resumes
+        # only as it opens.
+        steer_kinds = (
+            ("report", "steer") if claude_code and disable_subagents
+            else ("steer",) if disable_subagents
+            else ("report", "steer", "resume")
+        )
+        # What cuts a command's wait short for each: what its next model call
+        # would take in.
+        main_wake = (
+            ThreadWake(_bg_registry, thread_id, steer_kinds) if thread_id else None
+        )
+        task_wake = TaskWake(_bg_registry)
+
         # Create the execute_code tool for MCP invocation. The builders are
         # kept for the subagents, which get their own: theirs wait until a run
         # ends, and one limited to some servers gets a copy of its own.
@@ -649,7 +670,7 @@ class PTCAgent:
             call_context=call_context,
             file_tools_only=file_tools_only,
         )
-        execute_code_tool = code_tool(hand_off=hand_off)
+        execute_code_tool = code_tool(hand_off=hand_off, wake=main_wake)
 
         # Create the Bash tool for shell command execution
         shell_tool = partial(
@@ -660,12 +681,12 @@ class PTCAgent:
             call_context=call_context,
             file_tools_only=file_tools_only,
         )
-        bash_tool = shell_tool(hand_off=hand_off)
+        bash_tool = shell_tool(hand_off=hand_off, wake=main_wake)
         # A subagent already runs in the background, so its calls wait for
         # their commands instead of handing them off: nothing reports back to
         # a subagent that may have finished.
-        sub_code_tool = code_tool()
-        sub_bash_tool = shell_tool()
+        sub_code_tool = code_tool(wake=task_wake)
+        sub_bash_tool = shell_tool(wake=task_wake)
 
         # Create the preview URL tool for sandbox service previews
         workspace_id = project.workspace_id if project else ""
@@ -939,23 +960,11 @@ class PTCAgent:
         # --- Build main-only middleware (NOT passed to subagents) ---
         main_only_middleware: list[Any] = []
 
-        _bg_registry = background_registry or BackgroundTaskRegistry()
-
         # Must be first: steering context must be visible before any other
         # middleware, and its tool hook must wrap the Task interceptor so a
-        # resume it calls settles on that call's result. Without subagents
-        # there is no TaskOutput to read a task report's result with, nor a
-        # task to resume, so only steers are taken in. A Claude Code turn
-        # takes the other reports in either way (a command's end, a wakeup,
-        # an alert), which its tool hook hands Claude mid-turn, and resumes
-        # only as it opens.
+        # resume it calls settles on that call's result.
         steering = SteeringMiddleware(
-            report_inbox=_bg_registry.report_inbox,
-            kinds=(
-                ("report", "steer") if claude_code and disable_subagents
-                else ("steer",) if disable_subagents
-                else ("report", "steer", "resume")
-            ),
+            report_inbox=_bg_registry.report_inbox, kinds=steer_kinds
         )
         main_only_middleware.append(steering)
 
@@ -1005,9 +1014,9 @@ class PTCAgent:
                 finance=finance_tools,
                 # DALTON-HOOK(standalone-core): disable subagent search override builder when WebSearch is unavailable
                 search_tool=search_tool if web_search_tool is not None else None,
-                sandbox_tools=lambda allowed: [
-                    code_tool(allowed_servers=allowed),
-                    shell_tool(allowed_servers=allowed),
+                sandbox_tools=lambda allowed, *, sets_aside: [
+                    code_tool(allowed_servers=allowed, wake=task_wake if sets_aside else None),
+                    shell_tool(allowed_servers=allowed, wake=task_wake),
                 ],
                 turn_context=turn_context,
                 user_profile=user_profile,
@@ -1056,6 +1065,22 @@ class PTCAgent:
                     logger.debug("[DALTON_TOOLS] check_language not bound to subagents: %s", e)
             subagents.extend(additional_subagents or [])
 
+        # DALTON-HOOK(subagent-quota-fallback): wire configured fallback chain only when Dalton is enabled
+        from src.dalton.settings import is_dalton_enabled
+
+        _dalton_fallback_on = is_dalton_enabled()
+        if _dalton_fallback_on:
+            from ptc_agent.agent.middleware.model_resilience import build_fallback_pairs
+
+            _subagent_fallback_pairs = build_fallback_pairs(self.config)
+            _subagent_fallback_names = (
+                list(getattr(self.config.llm, "fallback", None) or [])
+                if getattr(self.config, "llm", None) is not None
+                else []
+            )
+        else:
+            _subagent_fallback_pairs = []
+            _subagent_fallback_names = []
         background_middleware = BackgroundSubagentMiddleware(
             timeout=background_timeout,
             subagent_types=frozenset(spec["name"] for spec in subagents),
@@ -1076,6 +1101,9 @@ class PTCAgent:
                 for spec in subagents
                 if "name" in spec and "model" in spec
             },
+            # DALTON-HOOK(subagent-quota-fallback): carry configured fallback chain
+            fallback_models=_subagent_fallback_names,
+            fallback_clients=_subagent_fallback_pairs,
         )
         main_only_middleware.append(background_middleware)
         if not disable_subagents:
@@ -1144,6 +1172,7 @@ class PTCAgent:
                     if hand_off is not None
                     else None
                 ),
+                "wake": main_wake,
             }
             built = [
                 create_execute_code_tool(there, mcp_registry, **machine),
@@ -1562,7 +1591,11 @@ class PTCAgent:
                     if claude_code_launcher_for is not None
                     else None
                 ),
-                compile_on=compile_on if self.config.task_models is not None else None,
+                compile_on=(
+                    compile_on
+                    if (self.config.task_models is not None or _subagent_fallback_pairs)  # DALTON-HOOK(subagent-quota-fallback)
+                    else None
+                ),
                 claude_code_on=claude_code_subagent if claude_code_launcher is not None else None,
             )
             if not disable_subagents and not tail_turn_no_new_work
@@ -1584,6 +1617,11 @@ class PTCAgent:
                 background_middleware,
                 subagent_task_middleware.subagent_graphs,
                 thread_id or "",
+                graph_on=(  # DALTON-HOOK(subagent-quota-fallback)
+                    subagent_task_middleware._graph_on
+                    if (_dalton_fallback_on and subagent_task_middleware._compile_on is not None)
+                    else None
+                ),
             )
             run_workflow_tool = create_run_workflow_tool(
                 dispatcher=subagent_dispatcher,

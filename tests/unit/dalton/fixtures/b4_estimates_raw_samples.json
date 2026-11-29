@@ -1,0 +1,27 @@
+{
+  "partial_consensus_with_secret_error": {
+    "ticker": "NVDA",
+    "fetched_at": "2026-11-28T10:00:00-05:00",
+    "source": "Yahoo Finance via yfinance",
+    "yfinance_version": "1.2.2",
+    "earnings_estimate": {
+      "0q": {"avg": 0.85, "low": 0.78, "high": 0.92, "numberOfAnalysts": 38}
+    },
+    "revenue_estimate": {
+      "0q": {"avg": 38500000000, "low": 37000000000, "high": 40100000000}
+    },
+    "price_targets": {
+      "error": "HTTPSConnectionPool(host='query2.finance.yahoo.com'): Authorization: Bearer SECRET_CANARY_EST_8822 429 Too Many Requests"
+    },
+    "price": {
+      "as_of": "2026-11-27",
+      "close": 142.5,
+      "chg_1d_pct": 1.85
+    }
+  },
+  "failed_consensus_with_secret_error": {
+    "ok": false,
+    "error": "ProxyError: https://svc:SECRET_CANARY_EST_8822@proxy.example.invalid/feed connection refused",
+    "detail": "Bearer SECRET_CANARY_EST_8822"
+  }
+}

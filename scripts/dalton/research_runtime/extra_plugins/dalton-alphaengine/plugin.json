@@ -1,0 +1,19 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "dalton-alphaengine",
+  "version": "0.1.0",
+  "description": "AlphaEngine sell-side research, meeting transcripts, and earnings call transcript connector (commercial, macOS host).",
+  "author": { "name": "Dalton" },
+  "license": "Proprietary",
+  "extensions": {
+    "ai.langalpha": {
+      "servers": {
+        "dalton_alphaengine": {
+          "description": "AlphaEngine library search (9 ops: search_library, get_document, get_document_info, list_attachments, list_recording_tasks, get_recording_status, get_recording_task, list_filters, auth_status) + earnings call `transcript`.",
+          "tool_exposure_mode": "summary",
+          "instruction": "Use `search_library` for sell-side reports and meeting notes (default limit 3; pass explicit limit up to 50), `get_document` with doc_id and offset/max_chars paging to read text, `list_filters` for filter dictionaries, and `transcript(ticker=...)` for earnings call lists."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "dalton-discord-history",
+  "version": "0.1.0",
+  "description": "Read-only Discord channel message history pagination and attachment URL refresh connector.",
+  "author": {
+    "name": "Dalton"
+  },
+  "license": "Apache-2.0",
+  "extensions": {
+    "ai.langalpha": {
+      "servers": {
+        "dalton_discord_history": {
+          "description": "Read-only Discord channel history (`research(route='discord-history', operation='list_messages', channel_id=..., after=..., limit=...)`).",
+          "tool_exposure_mode": "summary",
+          "instruction": "Read-only Discord channel history for allowlisted channels. Use `research(route='discord-history', operation='list_messages', channel_id='...', after='...', limit=100)` to paginate messages or refresh expired attachment URLs."
+        }
+      }
+    }
+  }
+}

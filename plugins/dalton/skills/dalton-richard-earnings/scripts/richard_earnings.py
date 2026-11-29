@@ -7,13 +7,10 @@ not import the watchlist. Calendar ids stay on the host.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
-import fcntl
 import importlib.util
 import json
 import re
 import sys
-from collections.abc import Iterator
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -249,55 +246,13 @@ def _next_note(label: str, earnings_date: str) -> str:
     return f"下一期 {shown}".strip()
 
 
-@contextmanager
-def _watchlist_lock(workspace: Path) -> Iterator[None]:
-    """Acquire an advisory flock around ``watchlist.json`` read-modify-write."""
-    wl_path = workspace_file(workspace, WATCHLIST_REL)
-    wl_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = wl_path.parent / "watchlist.json.lock"
-    if lock_path.is_symlink():
-        raise ValueError("refusing symlink")
-    with lock_path.open("a+", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-
-
-def _int_version(obj: dict[str, Any] | None) -> int:
-    if not isinstance(obj, dict):
-        return 0
-    try:
-        return int(obj.get("watchlist_version") or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _snapshot_event_ids(watchlist: dict[str, Any]) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for section in ("confirmed", "reported"):
-        rows = watchlist.get(section)
-        if not isinstance(rows, list):
-            continue
-        for item in rows:
-            if not isinstance(item, dict):
-                continue
-            ticker = str(item.get("ticker") or "").strip()
-            ev_id = item.get("calendar_event_id")
-            if ticker and isinstance(ev_id, str) and ev_id.strip():
-                out[f"{section}:{ticker}"] = ev_id.strip()
-    return out
-
-
 def _load_watchlist(workspace: Path) -> dict[str, Any] | None:
     path = workspace_file(workspace, WATCHLIST_REL)
     if not path.exists():
         return None
     if path.is_symlink() or not path.is_file():
         raise ValueError("refusing symlink")
-    with _watchlist_lock(workspace):
-        data = _read_json_file(path)
+    data = _read_json_file(path)
     if not isinstance(data, dict):
         raise ValueError("watchlist_unreadable")
     for key in ("confirmed", "pending", "reported"):
@@ -305,66 +260,11 @@ def _load_watchlist(workspace: Path) -> dict[str, Any] | None:
             data[key] = []
         if not isinstance(data[key], list):
             raise ValueError("watchlist_unreadable")
-    data["_base_watchlist_version"] = _int_version(data)
-    data["_base_event_ids"] = _snapshot_event_ids(data)
     return data
 
 
 def _save_watchlist(workspace: Path, watchlist: dict[str, Any]) -> None:
-    """Save ``watchlist.json`` under advisory flock with versioned merge against concurrent backend clears."""
-    path = workspace_file(workspace, WATCHLIST_REL)
-    with _watchlist_lock(workspace):
-        base_ver = int(watchlist.get("_base_watchlist_version") or 0)
-        base_ids = watchlist.get("_base_event_ids")
-        if not isinstance(base_ids, dict):
-            base_ids = {}
-        disk_data: dict[str, Any] | None = None
-        if path.exists() and not path.is_symlink() and path.is_file():
-            try:
-                loaded_disk = _read_json_file(path)
-                if isinstance(loaded_disk, dict):
-                    disk_data = loaded_disk
-            except Exception:  # noqa: BLE001
-                disk_data = None
-
-        disk_ver = _int_version(disk_data)
-        if disk_data is not None and disk_ver > base_ver:
-            # Another writer (e.g. backend disconnect cleanup) updated watchlist.json while
-            # this scan was in progress -> merge its reconcile marker & cleared event IDs
-            # instead of clobbering them with a stale full-file write.
-            disk_cleared_ver = int(disk_data.get("tracker_cleared_at_version") or 0)
-            if disk_cleared_ver > base_ver:
-                for section in ("confirmed", "reported"):
-                    rows = watchlist.get(section)
-                    if not isinstance(rows, list):
-                        continue
-                    for item in rows:
-                        if not isinstance(item, dict):
-                            continue
-                        ticker = str(item.get("ticker") or "").strip()
-                        cur_id = item.get("calendar_event_id")
-                        if (
-                            ticker
-                            and isinstance(cur_id, str)
-                            and cur_id.strip()
-                            and base_ids.get(f"{section}:{ticker}") == cur_id.strip()
-                        ):
-                            item["calendar_event_id"] = None
-                watchlist["tracker_cleared_at_version"] = disk_cleared_ver
-            if disk_data.get("tracker_reconcile_needed") is True:
-                watchlist["tracker_reconcile_needed"] = True
-                if disk_data.get("tracker_reconcile_source"):
-                    watchlist["tracker_reconcile_source"] = disk_data["tracker_reconcile_source"]
-                if disk_data.get("tracker_reconcile_purge_id"):
-                    watchlist["tracker_reconcile_purge_id"] = disk_data["tracker_reconcile_purge_id"]
-            watchlist.pop("tracker_reconcile_calendar_id", None)
-
-        next_ver = max(disk_ver, base_ver, _int_version(watchlist)) + 1
-        watchlist["watchlist_version"] = next_ver
-        payload = {k: v for k, v in watchlist.items() if not str(k).startswith("_")}
-        _write_json(workspace, WATCHLIST_REL, payload)
-        watchlist["_base_watchlist_version"] = next_ver
-        watchlist["_base_event_ids"] = _snapshot_event_ids(watchlist)
+    _write_json(workspace, WATCHLIST_REL, watchlist)
 
 
 def _ticker_map(rows: list[Any]) -> dict[str, dict[str, Any]]:
@@ -651,271 +551,7 @@ def _remember_pending_delete(watchlist: dict[str, Any], event_id: str) -> None:
     watchlist["pending_delete_event_ids"] = found
 
 
-def _forget_pending_delete(watchlist: dict[str, Any], event_id: str) -> None:
-    raw = watchlist.get("pending_delete_event_ids")
-    if not isinstance(raw, list):
-        return
-    watchlist["pending_delete_event_ids"] = [
-        item for item in raw if isinstance(item, str) and item and item != event_id
-    ]
-
-
-def _remember_pending_reconcile_slot(
-    watchlist: dict[str, Any],
-    *,
-    ticker: str,
-    earnings_date: str,
-    timing: str,
-) -> None:
-    clean_ticker = str(ticker or "").strip()
-    clean_date = str(earnings_date or "").strip()
-    clean_timing = str(timing or "unknown").strip() or "unknown"
-    if not clean_ticker or parse_iso_date(clean_date) is None:
-        return
-    raw = watchlist.get("pending_reconcile_slots")
-    items = [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
-    for existing in items:
-        if (
-            existing.get("ticker") == clean_ticker
-            and existing.get("date") == clean_date
-            and (existing.get("timing") or "unknown") == clean_timing
-        ):
-            watchlist["pending_reconcile_slots"] = items
-            return
-    items.append({"ticker": clean_ticker, "date": clean_date, "timing": clean_timing})
-    watchlist["pending_reconcile_slots"] = items
-
-
-def _slot_matches_confirmed(
-    slot: dict[str, Any],
-    confirmed_by_ticker: dict[str, dict[str, Any]],
-    protected_slots: set[tuple[str, str, str]] | None = None,
-) -> bool:
-    """Return True if ``slot`` matches the ticker's current confirmed or planned schedule."""
-    ticker = str(slot.get("ticker") or "").strip()
-    slot_date = str(slot.get("date") or "").strip()
-    slot_timing = str(slot.get("timing") or "unknown").strip() or "unknown"
-    if protected_slots and (ticker, slot_date, slot_timing) in protected_slots:
-        return True
-    entry = confirmed_by_ticker.get(ticker)
-    if not isinstance(entry, dict):
-        return False
-    entry_date = str(entry.get("date") or "").strip()
-    entry_timing = str(entry.get("timing") or "unknown").strip() or "unknown"
-    return entry_date == slot_date and entry_timing == slot_timing
-
-
-def _retry_pending_reconcile_slots(
-    watchlist: dict[str, Any],
-    errors: list[Any],
-    *,
-    protected_slots: set[tuple[str, str, str]] | None = None,
-) -> None:
-    """Retry cleaning up orphaned remote calendar events for rescheduled post-disconnect slots.
-
-    Never deletes an event currently referenced by ``watchlist['confirmed']`` and revokes any
-    slot whose ``(ticker, date, timing)`` has become the active confirmed/planned schedule again.
-    """
-    raw = watchlist.get("pending_reconcile_slots")
-    if not isinstance(raw, list) or not raw:
-        return
-    confirmed_by = _ticker_map(watchlist["confirmed"])
-    current_ids = _current_event_ids(watchlist)
-    kept: list[dict[str, Any]] = []
-    for slot in raw:
-        if not isinstance(slot, dict):
-            continue
-        ticker = str(slot.get("ticker") or "").strip()
-        slot_date = str(slot.get("date") or "").strip()
-        slot_timing = str(slot.get("timing") or "unknown").strip() or "unknown"
-        parsed_day = parse_iso_date(slot_date)
-        if not ticker or parsed_day is None:
-            continue
-        if _slot_matches_confirmed(slot, confirmed_by, protected_slots):
-            # Slot became valid again -> revoke pending cleanup without deleting
-            continue
-        start, end = _day_bounds(parsed_day)
-        try:
-            listed = call_research(
-                route="gcal",
-                operation="list_events",
-                query=ticker,
-                time_min=start,
-                time_max=end,
-                limit=50,
-            )
-        except Exception as exc:  # noqa: BLE001
-            errors.append(_public_error(exc))
-            kept.append(slot)
-            continue
-        events = _events_from(listed)
-        if events is None:
-            errors.append(_research_error(listed))
-            kept.append(slot)
-            continue
-        slot_failed = False
-        for ev in events:
-            summary = ev.get("summary") if isinstance(ev.get("summary"), str) else ""
-            candidate = ev.get("id").strip() if isinstance(ev.get("id"), str) else ""
-            if f"({ticker})" not in summary or not candidate or candidate in current_ids:
-                continue
-            if not _slot_matches(ev, slot_date, slot_timing):
-                continue
-            try:
-                deleted = call_research(route="gcal", operation="delete_event", event_id=candidate)
-            except Exception as exc:  # noqa: BLE001
-                errors.append(_public_error(exc))
-                slot_failed = True
-                continue
-            if _delete_is_refused(deleted):
-                errors.append(_research_error(deleted))
-                continue
-            if _delete_is_fatal(deleted):
-                errors.append(_research_error(deleted))
-                slot_failed = True
-        if slot_failed:
-            kept.append(slot)
-    watchlist["pending_reconcile_slots"] = kept
-
-
-def _scrub_event_ids_obj(obj: Any) -> tuple[Any, bool]:
-    if isinstance(obj, dict):
-        changed = False
-        out: dict[str, Any] = {}
-        for k, v in obj.items():
-            if k in ("calendar_event_id", "event_id", "old_event_id"):
-                if v is not None:
-                    changed = True
-                out[k] = None
-            else:
-                new_v, sub_changed = _scrub_event_ids_obj(v)
-                if sub_changed:
-                    changed = True
-                out[k] = new_v
-        return out, changed
-    if isinstance(obj, list):
-        changed = False
-        out_list: list[Any] = []
-        for item in obj:
-            new_item, sub_changed = _scrub_event_ids_obj(item)
-            if sub_changed:
-                changed = True
-            out_list.append(new_item)
-        return out_list, changed
-    return obj, False
-
-
-def _scrub_historical_scan_event_ids(workspace: Path, *, exclude_date: str | None = None) -> bool:
-    """Clear stale calendar event IDs from historical ``scans/*/{apply,roll}.json`` files."""
-    scans_root = workspace_file(workspace, WATCHLIST_REL).parent / "scans"
-    if not scans_root.exists():
-        return True
-    if not scans_root.is_dir() or scans_root.is_symlink():
-        return False
-    ok = True
-    try:
-        entries = sorted(scans_root.iterdir(), key=lambda p: p.name)
-    except OSError:
-        return False
-    for day_dir in entries:
-        if day_dir.is_symlink() or not day_dir.is_dir():
-            continue
-        if exclude_date and day_dir.name == exclude_date:
-            continue
-        for fname in ("apply.json", "roll.json"):
-            fpath = day_dir / fname
-            if not fpath.exists():
-                continue
-            if fpath.is_symlink() or not fpath.is_file():
-                ok = False
-                continue
-            try:
-                raw = _read_json_file(fpath)
-                scrubbed, changed = _scrub_event_ids_obj(raw)
-                if changed:
-                    _write_json(workspace, _scan_rel(day_dir.name, fname), scrubbed)
-            except Exception:  # noqa: BLE001
-                ok = False
-    return ok
-
-
-def _sync_backend_reconcile_state(
-    workspace: Path, watchlist: dict[str, Any], scan_date: str
-) -> dict[str, Any]:
-    """Pull ``tracker_reconcile_needed`` & reconnect state from backend.
-
-    Returns a context dict with:
-      - ``needed``: whether backend reports pending reconciliation
-      - ``pending_purge_ids``: exact ``purge_id`` list observed at query time (passed to ``reconcile_ack``)
-      - ``can_ack``: True iff backend reports owner has reconnected to the same calendar ID
-      - ``deletes_paused``: True while pending reconcile exists and owner has NOT reconnected to same calendar
-    """
-    default_ctx: dict[str, Any] = {
-        "needed": bool(watchlist.get("tracker_reconcile_needed")),
-        "pending_purge_ids": [],
-        "can_ack": watchlist.get("tracker_reconcile_source") != "backend",
-        "deletes_paused": False,
-    }
-    try:
-        status_res = call_research(route="gcal", operation="reconcile_status")
-    except Exception:  # noqa: BLE001
-        if watchlist.get("tracker_reconcile_needed") and watchlist.get("tracker_reconcile_source") == "backend":
-            default_ctx["can_ack"] = False
-            default_ctx["deletes_paused"] = True
-        return default_ctx
-    if not isinstance(status_res, dict) or status_res.get("ok") is not True:
-        if watchlist.get("tracker_reconcile_needed") and watchlist.get("tracker_reconcile_source") == "backend":
-            default_ctx["can_ack"] = False
-            default_ctx["deletes_paused"] = True
-        return default_ctx
-    data = status_res.get("data")
-    if not isinstance(data, dict) or data.get("tracker_reconcile_needed") is not True:
-        return default_ctx
-
-    pending_purge_ids = [
-        str(pid).strip()
-        for pid in (data.get("pending_purge_ids") or [])
-        if str(pid).strip()
-    ]
-    # Calendar IDs stay strictly on host/backend; rely on backend-computed can_reconcile_and_ack.
-    can_ack = bool(data.get("can_reconcile_and_ack"))
-
-    already_active = bool(watchlist.get("tracker_reconcile_needed"))
-    watchlist["tracker_reconcile_needed"] = True
-    watchlist["tracker_reconcile_source"] = "backend"
-    watchlist.pop("tracker_reconcile_calendar_id", None)
-    if not already_active:
-        # First scan observing backend reconcile flag: clear any uncleaned stale event IDs.
-        # On subsequent retries after a partial scan, preserve newly re-linked event IDs.
-        for section_key in ("confirmed", "reported"):
-            rows = watchlist.get(section_key)
-            if isinstance(rows, list):
-                for item in rows:
-                    if isinstance(item, dict) and item.get("calendar_event_id"):
-                        item["calendar_event_id"] = None
-        watchlist["pending_delete_event_ids"] = []
-        watchlist["tracker_reconcile_scans_scrubbed"] = _scrub_historical_scan_event_ids(
-            workspace, exclude_date=scan_date
-        )
-    elif not watchlist.get("tracker_reconcile_scans_scrubbed"):
-        watchlist["tracker_reconcile_scans_scrubbed"] = _scrub_historical_scan_event_ids(
-            workspace, exclude_date=scan_date
-        )
-    _save_watchlist(workspace, watchlist)
-    return {
-        "needed": True,
-        "pending_purge_ids": pending_purge_ids,
-        "can_ack": can_ack,
-        "deletes_paused": not can_ack,
-    }
-
-
-def _retry_pending_deletes(
-    watchlist: dict[str, Any],
-    errors: list[Any],
-    *,
-    only_ids: set[str] | None = None,
-) -> None:
+def _retry_pending_deletes(watchlist: dict[str, Any], errors: list[Any]) -> None:
     raw = watchlist.get("pending_delete_event_ids")
     if not isinstance(raw, list) or not raw:
         return
@@ -926,17 +562,7 @@ def _retry_pending_deletes(
             continue
         if event_id in current:
             continue
-        if only_ids is not None and event_id not in only_ids:
-            if event_id not in kept:
-                kept.append(event_id)
-            continue
-        try:
-            deleted = call_research(route="gcal", operation="delete_event", event_id=event_id)
-        except Exception as exc:  # noqa: BLE001
-            errors.append(_public_error(exc))
-            if event_id not in kept:
-                kept.append(event_id)
-            continue
+        deleted = call_research(route="gcal", operation="delete_event", event_id=event_id)
         if _delete_is_refused(deleted):
             errors.append(_research_error(deleted))
             continue
@@ -986,8 +612,12 @@ def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
     except (OSError, ValueError):
         universe_ok = False
         universe_count = 0
+    expected_backend = getattr(args, "expect_backend", None)
+    backend_matched = True
+    if expected_backend:
+        backend_matched = gcal_backend == expected_backend
     out: dict[str, Any] = {
-        "ok": calendar_ok and universe_ok,
+        "ok": calendar_ok and universe_ok and backend_matched,
         "calendar_ok": calendar_ok,
         "universe_ok": universe_ok,
         "universe_count": universe_count,
@@ -997,6 +627,97 @@ def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
     }
     if gcal_backend is not None:
         out["backend"] = gcal_backend
+    if expected_backend:
+        out["expected_backend"] = expected_backend
+        out["backend_matched"] = backend_matched
+    return out
+
+
+def cmd_dry_run(args: argparse.Namespace) -> dict[str, Any]:
+    """Read-only end-to-end channel drill inside an automation sandbox.
+
+    Verifies:
+      1. ``health_check`` through ``call_research(route="gcal", operation="health_check")``
+      2. Non-health ``list_events`` (24h window, limit=1) through the full automation
+         execution gate and ``_gcal_finish`` wrapper (never creates or deletes events)
+      3. Local watchlist universe integrity (``universe_ok``)
+    """
+    workspace = require_workspace(args.workspace_dir)
+    day = today_et()
+    health_ok = False
+    gcal_backend: str | None = None
+    health_error: Any = None
+    try:
+        health_res = call_research(route="gcal", operation="health_check")
+        h_data = health_res.get("data") if isinstance(health_res, dict) else None
+        health_ok = (
+            isinstance(health_res, dict)
+            and health_res.get("ok") is True
+            and isinstance(h_data, dict)
+            and h_data.get("calendar_ok") is True
+        )
+        if isinstance(h_data, dict):
+            raw_b = h_data.get("backend")
+            if isinstance(raw_b, str) and raw_b.strip():
+                gcal_backend = raw_b.strip()
+        if not health_ok:
+            health_error = _research_error(health_res) if isinstance(health_res, dict) else "health_check_failed"
+    except Exception:  # noqa: BLE001
+        health_ok = False
+        health_error = "health_check_exception"
+
+    start, end = _day_bounds(day)
+    list_ok = False
+    list_event_count = 0
+    list_error: Any = None
+    declared_sources_present = False
+    try:
+        listed = call_research(
+            route="gcal",
+            operation="list_events",
+            time_min=start,
+            time_max=end,
+            limit=1,
+        )
+        events = _events_from(listed) if isinstance(listed, dict) else None
+        list_ok = events is not None
+        if events is not None:
+            list_event_count = len(events)
+        else:
+            list_error = _research_error(listed) if isinstance(listed, dict) else "list_events_failed"
+        if isinstance(listed, dict) and isinstance(listed.get("_declared_sources"), list):
+            declared_sources_present = True
+    except Exception:  # noqa: BLE001
+        list_ok = False
+        list_error = "list_events_exception"
+
+    try:
+        rows = load_universe()
+        universe_ok = _universe_ok(rows)
+        universe_count = len(rows)
+    except (OSError, ValueError):
+        universe_ok = False
+        universe_count = 0
+
+    out: dict[str, Any] = {
+        "ok": health_ok and list_ok and universe_ok,
+        "mode": "dry_run",
+        "calendar_ok": health_ok,
+        "list_events_ok": list_ok,
+        "list_event_count": list_event_count,
+        "declared_sources_present": declared_sources_present,
+        "universe_ok": universe_ok,
+        "universe_count": universe_count,
+        "watchlist_exists": _watchlist_exists(workspace),
+        "report_run_id": report_run_id(day),
+        "date": day.isoformat(),
+    }
+    if gcal_backend is not None:
+        out["backend"] = gcal_backend
+    if health_error is not None:
+        out["health_error"] = health_error
+    if list_error is not None:
+        out["list_error"] = list_error
     return out
 
 
@@ -1182,8 +903,6 @@ def _apply_one(
     plan: dict[str, Any],
     scan_date: str,
     errors: list[Any],
-    *,
-    deletes_paused: bool = False,
 ) -> dict[str, Any] | None:
     ticker = plan["ticker"]
     start, end = _day_bounds(date.fromisoformat(str(plan["date"])))
@@ -1221,6 +940,16 @@ def _apply_one(
         if event_id is None:
             errors.append(_research_error(inserted))
             return None
+    delete_failed = False
+    if plan["action"] == "replace" and old_id and old_id != event_id:
+        deleted = call_research(route="gcal", operation="delete_event", event_id=old_id)
+        if _delete_is_refused(deleted):
+            errors.append(_research_error(deleted))
+            delete_failed = True
+        elif _delete_is_fatal(deleted):
+            errors.append(_research_error(deleted))
+            _remember_pending_delete(watchlist, old_id)
+            delete_failed = True
     entry = {
         "ticker": ticker,
         "name": plan["name"],
@@ -1237,60 +966,29 @@ def _apply_one(
     watchlist["confirmed"].append(entry)
     watchlist["confirmed"].sort(key=lambda item: str(item.get("date") or "") if isinstance(item, dict) else "")
     watchlist["updated"] = scan_date
-
-    # Register old event ID or old reschedule slot BEFORE calling delete_event so an
-    # unexpected exception during delete never loses track of the orphaned remote event.
-    need_delete_old = plan["action"] == "replace" and bool(old_id) and old_id != event_id
-    if need_delete_old:
-        _remember_pending_delete(watchlist, old_id)
-    elif plan["action"] == "replace" and not old_id and plan.get("old_date"):
-        _remember_pending_reconcile_slot(
-            watchlist,
-            ticker=ticker,
-            earnings_date=str(plan["old_date"]),
-            timing=str(plan.get("old_timing") or "unknown"),
-        )
     _save_watchlist(workspace, watchlist)
-
-    delete_failed = False
-    if need_delete_old and not deletes_paused:
-        try:
-            deleted = call_research(route="gcal", operation="delete_event", event_id=old_id)
-        except Exception as exc:  # noqa: BLE001 - old_id already persisted in pending_delete_event_ids
-            errors.append(_public_error(exc))
-            delete_failed = True
-        else:
-            if _delete_is_refused(deleted):
-                errors.append(_research_error(deleted))
-                _forget_pending_delete(watchlist, old_id)
-                _save_watchlist(workspace, watchlist)
-                delete_failed = True
-            elif _delete_is_fatal(deleted):
-                errors.append(_research_error(deleted))
-                delete_failed = True
-            else:
-                _forget_pending_delete(watchlist, old_id)
-                _save_watchlist(workspace, watchlist)
     if delete_failed:
         return None
     return {**plan, "event_id": event_id}
 
 
 def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(getattr(args, "dry_run", False))
     workspace = require_workspace(args.workspace_dir)
     scan_date = today_et().isoformat()
     recs, bad = _load_scans(workspace, scan_date)
     try:
         watchlist = _load_watchlist(workspace)
     except ValueError as exc:
-        result = _fail(str(exc), mode="apply", scan_date=scan_date, errors=[str(exc)])
-        _write_json(workspace, _scan_rel(scan_date, "apply.json"), result)
+        result = _fail(str(exc), mode="dry_run" if dry_run else "apply", scan_date=scan_date, errors=[str(exc)])
+        if not dry_run:
+            _write_json(workspace, _scan_rel(scan_date, "apply.json"), result)
         return result
     if watchlist is None:
         if not recs:
             result = _fail(
                 "no scan records",
-                mode="apply",
+                mode="dry_run" if dry_run else "apply",
                 scan_date=scan_date,
                 errors=_apply_scan_errors(bad, recs),
                 applied=[],
@@ -1299,38 +997,37 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
         else:
             result = _fail(
                 "watchlist_missing",
-                mode="apply",
+                mode="dry_run" if dry_run else "apply",
                 scan_date=scan_date,
                 errors=["watchlist_missing"],
                 applied=[],
                 skipped=[],
             )
-        _write_json(workspace, _scan_rel(scan_date, "apply.json"), result)
+        if not dry_run:
+            _write_json(workspace, _scan_rel(scan_date, "apply.json"), result)
         return result
     errors = _apply_scan_errors(bad, recs)
-    reconcile_ctx = _sync_backend_reconcile_state(workspace, watchlist, scan_date)
-    deletes_paused = bool(reconcile_ctx.get("deletes_paused"))
+    if not dry_run:
+        _retry_pending_deletes(watchlist, errors)
     if not recs:
-        if not deletes_paused:
-            _retry_pending_reconcile_slots(watchlist, errors)
-            _retry_pending_deletes(watchlist, errors)
-        _save_watchlist(workspace, watchlist)
+        if not dry_run:
+            _save_watchlist(workspace, watchlist)
         result = _fail(
             "no scan records",
-            mode="apply",
+            mode="dry_run" if dry_run else "apply",
             scan_date=scan_date,
             errors=errors,
             applied=[],
             skipped=[],
         )
-        _write_json(workspace, _scan_rel(scan_date, "apply.json"), result)
+        if not dry_run:
+            _write_json(workspace, _scan_rel(scan_date, "apply.json"), result)
         return result
     pending = _ticker_map(watchlist["pending"])
     confirmed = _ticker_map(watchlist["confirmed"])
     universe = set(pending) | set(confirmed)
     plan: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
-    protected_slots: set[tuple[str, str, str]] = set()
     for ticker in sorted(recs):
         row = recs[ticker]
         if ticker not in universe:
@@ -1359,7 +1056,6 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
             )
             continue
         if ticker in pending:
-            protected_slots.add((ticker, earnings_date, timing))
             plan.append(
                 {
                     "action": "create",
@@ -1375,32 +1071,9 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
             continue
         old = confirmed[ticker]
         old_timing = old.get("timing") or "unknown"
-        old_event_id = (
-            old.get("calendar_event_id").strip()
-            if isinstance(old.get("calendar_event_id"), str)
-            else ""
-        )
-        same_slot = (old.get("date") == earnings_date and old_timing == timing) or (
-            old.get("date") == earnings_date and timing == "unknown"
-        )
-        if same_slot:
-            eff_timing = old_timing if timing == "unknown" else timing
-            protected_slots.add((ticker, earnings_date, eff_timing))
-            if old_event_id:
-                continue
-            # Event ID cleared by post-disconnect cleanup -> reconcile/reuse matching remote slot
-            plan.append(
-                {
-                    "action": "reconcile",
-                    "ticker": ticker,
-                    "name": old.get("name") or ticker,
-                    "quarter": old.get("quarter") or row.get("quarter_label") or "",
-                    "date": earnings_date,
-                    "timing": eff_timing,
-                    "confidence": old.get("confidence") or confidence,
-                    "source": old.get("source") or row.get("source_url") or "",
-                }
-            )
+        if old.get("date") == earnings_date and old_timing == timing:
+            continue
+        if old.get("date") == earnings_date and timing == "unknown":
             continue
         old_rank = CONF_RANK.get(old.get("confidence"), 0)
         if CONF_RANK[confidence] < old_rank:
@@ -1415,7 +1088,6 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
             )
             continue
         quarter = old.get("quarter") or row.get("quarter_label") or ""
-        protected_slots.add((ticker, earnings_date, timing))
         plan.append(
             {
                 "action": "replace",
@@ -1431,102 +1103,30 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
                 "old_event_id": old.get("calendar_event_id"),
             }
         )
-    if not deletes_paused:
-        _retry_pending_deletes(watchlist, errors)
     applied: list[dict[str, Any]] = []
-    for item in plan:
-        try:
-            done = _apply_one(
-                workspace,
-                watchlist,
-                item,
-                scan_date,
-                errors,
-                deletes_paused=deletes_paused,
-            )
-        except Exception as exc:  # noqa: BLE001 - keep going, report at end
-            errors.append(_public_error(exc))
-            continue
-        if done is not None:
-            applied.append(done)
-
-    # Retry orphaned reconcile slots STRICTLY AFTER computing & applying this run's
-    # confirmed schedule so resurrected slots are protected instead of deleted.
-    # While the owner is disconnected and has not reconnected to the original calendar,
-    # skip managed-event deletions completely.
-    if not deletes_paused:
-        _retry_pending_reconcile_slots(watchlist, errors, protected_slots=protected_slots)
-
-    # Clear tracker_reconcile_needed ONLY when every future confirmed ticker has an event ID,
-    # no pending reconcile/delete queues remain, historical scans are scrubbed, the owner has
-    # reconnected to the original calendar, and backend reconcile_ack succeeds for the exact
-    # purge_ids observed at query time.
-    if watchlist.get("tracker_reconcile_needed"):
-        scan_day = parse_iso_date(scan_date)
-        all_future_confirmed_linked = all(
-            isinstance(item.get("calendar_event_id"), str)
-            and bool(item.get("calendar_event_id").strip())
-            for item in watchlist.get("confirmed") or []
-            if isinstance(item, dict)
-            and (
-                scan_day is None
-                or parse_iso_date(item.get("date")) is None
-                or parse_iso_date(item.get("date")) >= scan_day
-            )
+    if dry_run:
+        # Read-only verification via non-health list_events without mutating calendar or watchlist
+        start_d, end_d = _day_bounds(today_et())
+        listed = call_research(
+            route="gcal",
+            operation="list_events",
+            time_min=start_d,
+            time_max=end_d,
+            limit=1,
         )
-        scans_scrubbed = watchlist.get("tracker_reconcile_scans_scrubbed", True)
-        if not scans_scrubbed:
-            scans_scrubbed = _scrub_historical_scan_event_ids(
-                workspace, exclude_date=scan_date
-            )
-            watchlist["tracker_reconcile_scans_scrubbed"] = scans_scrubbed
-        can_clear_reconcile = (
-            not errors
-            and not deletes_paused
-            and bool(reconcile_ctx.get("can_ack"))
-            and not watchlist.get("pending_reconcile_slots")
-            and not watchlist.get("pending_delete_event_ids")
-            and all_future_confirmed_linked
-            and bool(scans_scrubbed)
-        )
-        if can_clear_reconcile:
-            if watchlist.get("tracker_reconcile_source") == "backend":
-                seen_purge_ids = list(reconcile_ctx.get("pending_purge_ids") or [])
-                if not seen_purge_ids:
-                    errors.append("missing_pending_purge_ids_for_reconcile_ack")
-                else:
-                    try:
-                        ack = call_research(
-                            route="gcal",
-                            operation="reconcile_ack",
-                            purge_ids=seen_purge_ids,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        errors.append(_public_error(exc))
-                    else:
-                        ack_data = ack.get("data") if isinstance(ack, dict) else None
-                        if (
-                            isinstance(ack, dict)
-                            and ack.get("ok") is True
-                            and isinstance(ack_data, dict)
-                            and ack_data.get("tracker_reconcile_cleared") is True
-                        ):
-                            watchlist["tracker_reconcile_needed"] = False
-                            watchlist.pop("tracker_reconcile_source", None)
-                            watchlist.pop("tracker_reconcile_scans_scrubbed", None)
-                            watchlist.pop("tracker_reconcile_purge_id", None)
-                            watchlist.pop("tracker_reconcile_calendar_id", None)
-                        else:
-                            errors.append(_research_error(ack))
-            else:
-                watchlist["tracker_reconcile_needed"] = False
-                watchlist.pop("tracker_reconcile_source", None)
-                watchlist.pop("tracker_reconcile_scans_scrubbed", None)
-                watchlist.pop("tracker_reconcile_purge_id", None)
-                watchlist.pop("tracker_reconcile_calendar_id", None)
-
-    watchlist["updated"] = scan_date
-    _save_watchlist(workspace, watchlist)
+        if _events_from(listed) is None:
+            errors.append(_research_error(listed))
+    else:
+        for item in plan:
+            try:
+                done = _apply_one(workspace, watchlist, item, scan_date, errors)
+            except Exception as exc:  # noqa: BLE001 - keep going, report at end
+                errors.append(_public_error(exc))
+                continue
+            if done is not None:
+                applied.append(done)
+        watchlist["updated"] = scan_date
+        _save_watchlist(workspace, watchlist)
     confirmed_ids = set(_ticker_map(watchlist["confirmed"]))
     pending_ids = set(_ticker_map(watchlist["pending"]))
     status_counts: dict[str, int] = {}
@@ -1535,7 +1135,7 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
         status_counts[status] = status_counts.get(status, 0) + 1
     result = {
         "ok": not errors,
-        "mode": "apply",
+        "mode": "dry_run" if dry_run else "apply",
         "scan_date": scan_date,
         "scanned_unique": len(recs),
         "status_counts": status_counts,
@@ -1548,7 +1148,8 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
         "union": len(confirmed_ids | pending_ids),
         "overlap": sorted(confirmed_ids & pending_ids),
     }
-    _write_json(workspace, _scan_rel(scan_date, "apply.json"), result)
+    if not dry_run:
+        _write_json(workspace, _scan_rel(scan_date, "apply.json"), result)
     return result
 
 
@@ -1686,7 +1287,15 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     probe = sub.add_parser("self-test", parents=[shared])
+    probe.add_argument(
+        "--expect-backend",
+        choices=("official_mcp", "legacy_gws"),
+        default=None,
+    )
     probe.set_defaults(func=cmd_self_test)
+
+    dry = sub.add_parser("dry-run", parents=[shared])
+    dry.set_defaults(func=cmd_dry_run)
 
     listed = sub.add_parser("list", parents=[shared])
     listed.set_defaults(func=cmd_list)
@@ -1702,6 +1311,7 @@ def _build_parser() -> argparse.ArgumentParser:
     progress.set_defaults(func=cmd_progress)
 
     apply = sub.add_parser("apply", parents=[shared])
+    apply.add_argument("--dry-run", action="store_true", default=False)
     apply.set_defaults(func=cmd_apply)
 
     summary = sub.add_parser("summary", parents=[shared])

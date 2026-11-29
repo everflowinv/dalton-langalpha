@@ -2,23 +2,38 @@
 """Everflow production operations probe for Google Workspace official MCP migration (§7.1(1), §7.4).
 
 Subcommands:
-  - ``calendar-purge-drill``: runs isolated-stack disconnect & 2A purge drill against a
-    running isolated test backend after verifying actual connected ``_test`` DB,
-    non-production owner (immutable prod owner constant), and registered test calendar ID
-    via ``resolve_tracker_calendar_target_id`` (bound as ``expected_calendar_id``).
-  - ``prod-readonly-check`` (alias ``calendar``): verifies host ``gws`` account matches
-    the owner's bound Google account and ``tracker_calendar_id == DALTON_GCAL_CALENDAR_ID``
-    against the running research bridge BEFORE any MCP call, then runs read-only
-    ``health_check`` + 400-day UTC-bounded EST/EDT ``list_events`` and skips write
-    round-trip with ``跳过：需要写权限`` under read-only grants.
+  - ``prod-readonly-check`` (alias ``calendar``, Probe ① Stage B1): ALWAYS strictly
+    read-only. Verifies host ``gws`` account and target calendar ID against the running
+    research bridge BEFORE any MCP call, computes the EST/EDT query window in UTC within
+    the executor's 400-day cap (safe across DST transitions), validates actual emitted
+    MCP request timezone and local timestamps, strictly validates raw response structure
+    (requiring key event fields: id, summary, start, end), verifies page-2 pagination
+    directly with the first response's ``nextPageToken`` (failing for manual verification
+    if a full first batch lacks a cursor), and supports ``--legacy-only`` for standalone
+    rollback self-checks of ``legacy_gws`` without depending on official MCP availability.
+    Never creates or deletes any calendar event.
+  - ``prod-write-roundtrip`` (Probe ① Stage B2): explicit write probe for cutover
+    sign-off. Requires owner write authorization (exits non-zero when missing). Pins the
+    precheck-verified connection identity, ``auth_epoch``, and target sub-calendar and
+    passes that pinned target explicitly to the executor for ALL three samples (canonical
+    and both legacy markers ``"Scanned "`` / ``"扫描日期："``); performs full paginated
+    marker recovery and ``get_event`` read-back verification for every hit before
+    deletion; performs bounded repeated read-backs on create timeout/uncertainty before
+    concluding "not created"; verifies cross-channel read-back via the running research
+    bridge's restricted ``gws`` subprocess; confirms every deleted event is gone via
+    explicit HTTP 404/410 on ``get_event`` plus complete paginated ``list_events``
+    read-back; and exits non-zero with sanitized ``recovery_info`` whenever any step is
+    uncertain.
   - ``drain``: polls PostgreSQL ``automation_executions`` (waiting on all unsettled
     ``pending``, ``waiting``, and ``running`` executions, plus host prepare locks
     ``locks/prepare_<period>.lock`` + ``locks/execution_<id>.lock`` +
-    ``state/research-images/worker.lock`` resolved from the host service config for
-    ``--target mail``) until idle, exiting 2 on timeout and 1 if lock files or host
-    config cannot be read.
+    ``state/research-images/worker.lock`` for ``--target mail``) until idle, exiting 2
+    on timeout and 1 if lock files or host config cannot be read.
+  - ``mail-shadow-streak``: accounts consecutive green market-digest shadow shifts
+    against live cron schedules and execution terminal states.
 
-Never prints or logs OAuth tokens, refresh tokens, or full calendar event contents.
+Never prints or logs OAuth tokens, refresh tokens, client secrets, raw full calendar IDs,
+or full event contents.
 """
 
 from __future__ import annotations
@@ -27,6 +42,7 @@ import argparse
 import asyncio
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 import fcntl
 import json
@@ -35,8 +51,7 @@ from pathlib import Path
 import stat
 import sys
 import time
-from typing import Any
-from urllib.parse import urlencode
+from typing import Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -46,15 +61,49 @@ if str(REPO_ROOT) not in sys.path:
 
 from psycopg.conninfo import conninfo_to_dict  # noqa: E402
 
-# Immutable Everflow production tracker calendar owner UUID (§1.2, §7.1(1)).
-# Never overridable via CLI flags so calendar-purge-drill cannot target production.
-PROD_TRACKER_CALENDAR_OWNER_ID = "991a99ad-8ff2-4bd8-bf08-e5963a248798"
-
 BRIDGE_RUNTIME_INFO_PATH = "/internal/tracker-calendar/runtime-info"
+BRIDGE_LEGACY_GWS_PATH = "/internal/tracker-calendar/legacy-gws"
 DRAIN_TIMEOUT_EXIT_CODE = 2
-READONLY_SKIP_REASON = "跳过：需要写权限"
+READONLY_SKIP_REASON = "跳过：只读核验不执行写入往返（请显式运行 prod-write-roundtrip）"
 _ET = ZoneInfo("America/New_York")
 _UNSETTLED_EXECUTION_STATUSES: tuple[str, ...] = ("pending", "waiting", "running")
+
+# UTC query window span for B1: 399 days in UTC is strictly <= TRACKER_GCAL_MAX_WINDOW (400d)
+# across every EST/EDT DST transition and strictly > 366d so it always spans both EST and EDT.
+B1_UTC_WINDOW_DAYS = 399
+B1_FIRST_PAGE_LIMIT = 10
+
+B2_RECOVERY_MAX_PAGES = 20
+B2_RECOVERY_PAGE_SIZE = 50
+B2_UNCERTAIN_CREATE_READBACK_ATTEMPTS = 3
+B2_UNCERTAIN_CREATE_RETRY_DELAY_S = 2.0
+
+
+def _mask_calendar_id(calendar_id: str | None) -> str:
+    cleaned = str(calendar_id or "").strip()
+    if not cleaned:
+        return "<unset>"
+    if len(cleaned) <= 8:
+        return "***"
+    return f"***{cleaned[-6:]}"
+
+
+def _make_check(
+    name: str,
+    status: Literal["passed", "failed", "skipped"],
+    reason: str,
+    **details: Any,
+) -> dict[str, Any]:
+    """Build a uniform probe sub-check entry (never includes secrets or raw calendar IDs)."""
+    entry: dict[str, Any] = {
+        "name": name,
+        "status": status,
+        "ok": status != "failed",
+        "reason": reason,
+    }
+    if details:
+        entry["details"] = details
+    return entry
 
 
 class MailLockCheckError(RuntimeError):
@@ -101,11 +150,7 @@ def _configured_pool_database_name() -> str:
 
 
 def _probe_flock_state(path: Path) -> bool:
-    """Return True if an exclusive flock is currently held on ``path``.
-
-    Raises ``MailLockCheckError`` if ``path`` exists (or is a symlink) and cannot be
-    opened/read safely.
-    """
+    """Return True if an exclusive flock is currently held on ``path``."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -305,8 +350,6 @@ def resolve_mail_prepare_state_root(
             loaded = load_prepare_config(config_path=cfg_path)
             resolved_from_cfg = Path(loaded.state_root)
         except Exception:
-            # Fallback to direct JSON parsing of state_root if sibling tool paths are absent
-            # on a control host, still validating absolute path and rejecting symlinks/bad JSON.
             try:
                 parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
             except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -343,15 +386,7 @@ def resolve_mail_research_home(
     research_home: Path | None = None,
     bridge_env_file: Path | None = None,
 ) -> Path:
-    """Resolve ``DALTON_RESEARCH_HOME`` from actual host service config for ``worker.lock`` checks.
-
-    Priority matches ``scripts/dalton/researchdata_bridge.py`` and
-    ``scripts/dalton/ops/host_services_switch.sh``:
-      1. Explicit ``--research-home``
-      2. ``DALTON_RESEARCH_HOME`` from ``DALTON_BRIDGE_ENV_FILE`` (default
-         ``~/.config/dalton/researchdata-bridge.env``) and/or process env
-      3. Canonical host default ``~/Library/Application Support/Everflow/research``
-    """
+    """Resolve ``DALTON_RESEARCH_HOME`` from actual host service config for ``worker.lock`` checks."""
     if research_home is not None:
         explicit = Path(research_home).expanduser()
         if explicit.is_symlink():
@@ -381,13 +416,7 @@ def check_mail_host_locks(
     research_home: Path | None = None,
     bridge_env_file: Path | None = None,
 ) -> list[str]:
-    """Return names of currently held mail prepare/execution and image worker lock files.
-
-    Inspects ``<state_root>/locks/prepare_<period>.lock``,
-    ``<state_root>/locks/execution_<id>.lock``, AND ALWAYS checks
-    ``<research_home>/state/research-images/worker.lock``. Raises
-    ``MailLockCheckError`` if any lock directory or lock file cannot be read.
-    """
+    """Return names of currently held mail prepare/execution and image worker lock files."""
     if state_root.is_symlink():
         raise MailLockCheckError("state_root must not be a symlink")
 
@@ -481,18 +510,36 @@ async def fetch_bridge_tracker_runtime_info(
     http_client: Any = None,
     timeout_s: float = 20.0,
 ) -> dict[str, Any] | None:
-    """Query the running researchdata bridge's ``GET /internal/tracker-calendar/runtime-info``.
-
-    Returns the bridge's live ``host_gws_account``, ``calendar_id``, ``gcal_backend``,
-    and ``research_home`` so ``prod-readonly-check`` verifies against the actual running
-    bridge rather than the current shell's PATH or CLI overrides.
-    """
+    """Query the running researchdata bridge's ``GET /internal/tracker-calendar/runtime-info``."""
     import httpx
 
-    from src.dalton.settings import get_dalton_bridge_admin_token, get_dalton_bridge_base_url
+    from src.dalton.capabilities import ConnectorCutoverState, resolve_connector_cutover_state
+    from src.dalton.settings import (
+        get_dalton_bridge_admin_token,
+        get_dalton_bridge_base_url,
+        get_dalton_research_admin_token,
+        get_dalton_research_host_base_url,
+    )
 
-    base = str(bridge_url or get_dalton_bridge_base_url() or "").strip().rstrip("/")
-    token = str(admin_token or get_dalton_bridge_admin_token() or "").strip()
+    cutover_state = resolve_connector_cutover_state()
+    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+        return None
+    use_research_host = cutover_state in (
+        ConnectorCutoverState.B4_FORWARDING,
+        ConnectorCutoverState.B4_DISCORD_ONLY,
+    )
+    default_base = (
+        get_dalton_research_host_base_url()
+        if use_research_host
+        else get_dalton_bridge_base_url()
+    )
+    default_token = (
+        get_dalton_research_admin_token()
+        if use_research_host
+        else get_dalton_bridge_admin_token()
+    )
+    base = str(bridge_url or default_base or "").strip().rstrip("/")
+    token = str(admin_token or default_token or "").strip()
     if not base or not token:
         return None
     url = f"{base}{BRIDGE_RUNTIME_INFO_PATH}"
@@ -500,6 +547,8 @@ async def fetch_bridge_tracker_runtime_info(
         "Authorization": f"Bearer {token}",
         "X-Dalton-Bridge-Token": token,
     }
+    if use_research_host:
+        headers["X-Dalton-Research-Admin-Token"] = token
     timeout_cfg = httpx.Timeout(
         connect=min(5.0, timeout_s),
         read=timeout_s,
@@ -535,6 +584,596 @@ def _account_matches_connection(host_account: str | None, conn_row: Any) -> bool
     return False
 
 
+async def fetch_bridge_legacy_gws_event(
+    *,
+    event_id: str,
+    bridge_url: str | None = None,
+    admin_token: str | None = None,
+    http_client: Any = None,
+    timeout_s: float = 15.0,
+) -> dict[str, Any] | None:
+    """Read a single calendar event by ID via the running research bridge's restricted ``gws``
+    subprocess (``POST /internal/tracker-calendar/legacy-gws`` with ``operation='get_event'``).
+
+    Never invokes ``gws`` directly from the current shell environment.
+    """
+    import httpx
+
+    from src.dalton.settings import get_dalton_bridge_admin_token, get_dalton_bridge_base_url
+
+    base = str(bridge_url or get_dalton_bridge_base_url() or "").strip().rstrip("/")
+    token = str(admin_token or get_dalton_bridge_admin_token() or "").strip()
+    if not base or not token or not str(event_id or "").strip():
+        return None
+    url = f"{base}{BRIDGE_LEGACY_GWS_PATH}"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
+        "X-Dalton-Bridge-Token": token,
+    }
+    req_body = {
+        "operation": "get_event",
+        "arguments": {"event_id": str(event_id).strip()},
+        "timeout_s": min(max(float(timeout_s), 1.0), 25.0),
+    }
+    timeout_cfg = httpx.Timeout(
+        connect=min(5.0, timeout_s),
+        read=timeout_s,
+        write=timeout_s,
+        pool=min(5.0, timeout_s),
+    )
+    try:
+        if http_client is not None:
+            resp = await http_client.post(url, json=req_body, headers=headers, timeout=timeout_cfg)
+        else:
+            async with httpx.AsyncClient(timeout=timeout_cfg, trust_env=False) as owned:
+                resp = await owned.post(url, json=req_body, headers=headers)
+        if resp.status_code != 200:
+            return None
+        parsed = resp.json()
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    payload = parsed.get("payload")
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return None
+    data = payload.get("data")
+    return dict(data) if isinstance(data, Mapping) else None
+
+
+async def fetch_bridge_legacy_gws_health(
+    *,
+    bridge_url: str | None = None,
+    admin_token: str | None = None,
+    http_client: Any = None,
+    timeout_s: float = 20.0,
+) -> dict[str, Any] | None:
+    """Invoke ``POST /internal/tracker-calendar/legacy-gws`` with ``health_check``."""
+    import httpx
+
+    from src.dalton.settings import get_dalton_bridge_admin_token, get_dalton_bridge_base_url
+
+    base = str(bridge_url or get_dalton_bridge_base_url() or "").strip().rstrip("/")
+    token = str(admin_token or get_dalton_bridge_admin_token() or "").strip()
+    if not base or not token:
+        return None
+    url = f"{base}{BRIDGE_LEGACY_GWS_PATH}"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
+        "X-Dalton-Bridge-Token": token,
+    }
+    req_body = {"operation": "health_check", "arguments": {}, "timeout_s": min(timeout_s, 25.0)}
+    timeout_cfg = httpx.Timeout(
+        connect=min(5.0, timeout_s),
+        read=timeout_s,
+        write=timeout_s,
+        pool=min(5.0, timeout_s),
+    )
+    try:
+        if http_client is not None:
+            resp = await http_client.post(url, json=req_body, headers=headers, timeout=timeout_cfg)
+        else:
+            async with httpx.AsyncClient(timeout=timeout_cfg, trust_env=False) as owned:
+                resp = await owned.post(url, json=req_body, headers=headers)
+        if resp.status_code != 200:
+            return None
+        parsed = resp.json()
+    except Exception:
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("payload"), dict):
+        return None
+    return parsed["payload"]
+
+
+def _window_spans_est_and_edt(start_et: datetime, end_et: datetime) -> tuple[bool, list[str]]:
+    """Verify the given ET window crosses both EST (-05:00) and EDT (-04:00) offsets."""
+    offsets: set[str] = set()
+    cursor = start_et.astimezone(_ET)
+    end_tz = end_et.astimezone(_ET)
+    while cursor <= end_tz:
+        off = cursor.utcoffset()
+        if off is not None:
+            total_min = int(off.total_seconds() // 60)
+            sign = "+" if total_min >= 0 else "-"
+            h, m = divmod(abs(total_min), 60)
+            offsets.add(f"{sign}{h:02d}:{m:02d}")
+        cursor = (cursor + timedelta(days=30)).astimezone(_ET)
+    end_off = end_tz.utcoffset()
+    if end_off is not None:
+        total_min = int(end_off.total_seconds() // 60)
+        sign = "+" if total_min >= 0 else "-"
+        h, m = divmod(abs(total_min), 60)
+        offsets.add(f"{sign}{h:02d}:{m:02d}")
+    sorted_offsets = sorted(offsets)
+    return ("-05:00" in offsets and "-04:00" in offsets), sorted_offsets
+
+
+def _compute_utc_bounded_est_edt_window(ref_now: datetime) -> tuple[datetime, datetime]:
+    """Compute a query window in UTC strictly within ``TRACKER_GCAL_MAX_WINDOW`` (400 days)
+    even across EST/EDT DST transitions, while spanning both EST (-05:00) and EDT (-04:00).
+    """
+    ref_utc = ref_now.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+    end_utc = ref_utc + timedelta(days=B1_UTC_WINDOW_DAYS)
+    return ref_utc.astimezone(_ET), end_utc.astimezone(_ET)
+
+
+# ---------------------------------------------------------------------------
+# Recording MCP wrapper & strict response validators for Stage B1 / B2
+# ---------------------------------------------------------------------------
+
+
+class _RecordingGoogleMCPClient:
+    """Thin wrapper around a ``GoogleCalendarClientProtocol`` that records exact MCP calls
+    and raw responses so B1 can verify real ``timeZone`` arguments, raw schema, and pagination.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.calls: list[dict[str, Any]] = []
+
+    async def call_mcp_tool(
+        self,
+        *,
+        access_token: str,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        rec: dict[str, Any] = {
+            "tool_name": tool_name,
+            "arguments": dict(arguments),
+            "raw_response": None,
+            "error": None,
+        }
+        self.calls.append(rec)
+        try:
+            res = await self._inner.call_mcp_tool(
+                access_token=access_token,
+                tool_name=tool_name,
+                arguments=arguments,
+                **kwargs,
+            )
+            rec["raw_response"] = res
+            return res
+        except Exception as exc:
+            rec["error"] = type(exc).__name__
+            raise
+
+
+def _has_valid_event_bound(item: Mapping[str, Any], *, obj_key: str, flat_key: str) -> bool:
+    obj = item.get(obj_key)
+    if isinstance(obj, Mapping):
+        d = obj.get("date")
+        dt = obj.get("dateTime")
+        if (isinstance(d, str) and d.strip()) or (isinstance(dt, str) and dt.strip()):
+            return True
+    flat = item.get(flat_key)
+    return isinstance(flat, str) and bool(flat.strip())
+
+
+def _validate_raw_list_events_response(raw: Any) -> tuple[bool, int, str | None, str]:
+    """Strictly verify a raw Google Calendar MCP ``list_events`` response structure.
+
+    Requires:
+      - ``raw`` is a Mapping containing an explicit ``events`` or ``items`` list
+      - Every item is a Mapping carrying key event fields:
+        non-empty ``id``/``eventId``, string ``summary``, valid ``start``/``startTime``,
+        and valid ``end``/``endTime``
+      - Optional ``nextPageToken`` is a string when present
+    """
+    if not isinstance(raw, Mapping):
+        return False, 0, None, "raw_response_not_mapping"
+    items_key = None
+    if "events" in raw:
+        items_key = "events"
+    elif "items" in raw:
+        items_key = "items"
+    if items_key is None or not isinstance(raw.get(items_key), list):
+        return False, 0, None, "missing_events_or_items_list"
+    items = raw[items_key]
+    for idx, item in enumerate(items):
+        if not isinstance(item, Mapping):
+            return False, len(items), None, f"event_item_{idx}_not_mapping"
+        eid = item.get("id") or item.get("eventId")
+        if not isinstance(eid, str) or not eid.strip():
+            return False, len(items), None, f"event_item_{idx}_missing_id"
+        if not isinstance(item.get("summary"), str):
+            return False, len(items), None, f"event_item_{idx}_missing_summary"
+        if not _has_valid_event_bound(item, obj_key="start", flat_key="startTime"):
+            return False, len(items), None, f"event_item_{idx}_missing_start"
+        if not _has_valid_event_bound(item, obj_key="end", flat_key="endTime"):
+            return False, len(items), None, f"event_item_{idx}_missing_end"
+    next_token_raw = raw.get("nextPageToken")
+    if next_token_raw is not None and not isinstance(next_token_raw, str):
+        return False, len(items), None, "invalid_next_page_token_type"
+    next_token = (
+        next_token_raw.strip()
+        if isinstance(next_token_raw, str) and next_token_raw.strip()
+        else None
+    )
+    return True, len(items), next_token, "ok"
+
+
+def _is_offset_free_local_iso(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if len(text) != 19 or text[10] != "T":
+        return False
+    if text.endswith("Z") or "+" in text[10:] or "-" in text[10:]:
+        return False
+    try:
+        datetime.fromisoformat(text)
+        return True
+    except ValueError:
+        return False
+
+
+async def _run_prod_bridge_precheck(
+    *,
+    command_name: str,
+    owner_id: str,
+    expected_calendar_id: str | None,
+    bridge_url: str | None,
+    bridge_admin_token: str | None,
+    bridge_runtime_resolver: Any,
+    http_client: Any,
+) -> tuple[bool, dict[str, Any]]:
+    """Shared Stage B1/B2 precheck against PostgreSQL and the running research bridge."""
+    from src.dalton.database import user_integrations as integrations_db
+    from src.dalton.integrations.tracker_calendar import has_tracker_read_scope
+    from src.dalton.services.user_integrations_oauth import is_tracker_calendar_write_authorized
+
+    cleaned_owner = str(owner_id or "").strip()
+    if not cleaned_owner:
+        return False, {
+            "ok": False,
+            "command": command_name,
+            "error": "DALTON_TRACKER_CALENDAR_OWNER_ID is not configured",
+            "checks": [
+                _make_check("owner_configured", "failed", "未配置 DALTON_TRACKER_CALENDAR_OWNER_ID")
+            ],
+        }
+
+    db_name = _configured_pool_database_name()
+    conn_row = await integrations_db.get_connection(
+        cleaned_owner, "google", "calendar", decrypt_tokens=False
+    )
+    if conn_row is None:
+        return False, {
+            "ok": False,
+            "command": command_name,
+            "database_name": db_name,
+            "error": "owner google/calendar connection not found",
+            "checks": [
+                _make_check("owner_connection", "failed", "未找到财报属主的 Google 日历连接记录")
+            ],
+        }
+
+    if bridge_runtime_resolver is not None:
+        bridge_info = await bridge_runtime_resolver()
+    else:
+        bridge_info = await fetch_bridge_tracker_runtime_info(
+            bridge_url=bridge_url,
+            admin_token=bridge_admin_token,
+            http_client=http_client,
+        )
+
+    bridge_reachable = isinstance(bridge_info, dict) and bridge_info.get("ok") is True
+    host_gws_account = (
+        str(bridge_info.get("host_gws_account") or "").strip() if bridge_reachable else ""
+    )
+    bridge_cal_id = (
+        str(bridge_info.get("calendar_id") or "").strip() if bridge_reachable else ""
+    )
+    bridge_gcal_backend = (
+        str(bridge_info.get("gcal_backend") or "").strip() if bridge_reachable else ""
+    )
+
+    account_matched = bridge_reachable and _account_matches_connection(host_gws_account, conn_row)
+    prefs = dict(conn_row.preferences or {})
+    configured_cal_id = str(prefs.get("tracker_calendar_id") or "").strip()
+    cli_cal_id = str(expected_calendar_id or "").strip()
+    calendar_id_matched = bool(
+        bridge_reachable
+        and configured_cal_id
+        and bridge_cal_id
+        and configured_cal_id == bridge_cal_id
+        and (not cli_cal_id or cli_cal_id == bridge_cal_id)
+    )
+
+    if not bridge_reachable or not account_matched or not calendar_id_matched:
+        mismatch_reasons: list[str] = []
+        if not bridge_reachable:
+            mismatch_reasons.append(
+                "running researchdata bridge runtime-info could not be queried"
+            )
+        else:
+            if not account_matched:
+                mismatch_reasons.append(
+                    "running bridge gws account does not match owner connection account"
+                )
+            if not calendar_id_matched:
+                if cli_cal_id and bridge_cal_id and cli_cal_id != bridge_cal_id:
+                    mismatch_reasons.append(
+                        "--calendar-id does not match running bridge target calendar ID"
+                    )
+                else:
+                    mismatch_reasons.append(
+                        "owner tracker_calendar_id does not match running bridge target calendar ID"
+                    )
+        return False, {
+            "ok": False,
+            "command": command_name,
+            "database_name": db_name,
+            "owner_id": cleaned_owner,
+            "provider_account_bound": bool(conn_row.provider_account_id),
+            "bridge_reachable": bridge_reachable,
+            "account_matched": account_matched,
+            "calendar_id_matched": calendar_id_matched,
+            "error": "precheck_failed",
+            "reasons": mismatch_reasons,
+            "checks": [
+                _make_check(
+                    "bridge_precheck",
+                    "failed",
+                    "；".join(mismatch_reasons),
+                    bridge_reachable=bridge_reachable,
+                    account_matched=account_matched,
+                    calendar_id_matched=calendar_id_matched,
+                )
+            ],
+        }
+
+    return True, {
+        "db_name": db_name,
+        "cleaned_owner": cleaned_owner,
+        "conn_row": conn_row,
+        "bridge_reachable": True,
+        "bridge_cal_id": bridge_cal_id,
+        "bridge_gcal_backend": bridge_gcal_backend,
+        "has_read": has_tracker_read_scope(conn_row.granted_scopes),
+        "has_write": is_tracker_calendar_write_authorized(conn_row, user_id=cleaned_owner),
+    }
+
+
+async def _acquire_pinned_probe_token(
+    *,
+    owner_id: str,
+    pinned_target: Any,
+    oauth_client: Any,
+) -> tuple[Any | None, str]:
+    """Acquire a fresh access token strictly bound to ``pinned_target`` (connection identity,
+    ``auth_epoch``, active status, and target sub-calendar) before and after token refresh.
+    """
+    from src.dalton.database import user_integrations as integrations_db
+    from src.dalton.database.user_integrations import IntegrationStatus
+    from src.dalton.integrations import tracker_calendar as tc_mod
+    from src.dalton.integrations.tracker_calendar import (
+        _pinned_target_matches,
+        resolve_tracker_calendar_target_id,
+    )
+
+    inactive_statuses = (
+        IntegrationStatus.DISCONNECT_PENDING,
+        IntegrationStatus.REVOKED_PURGING,
+        IntegrationStatus.NEEDS_REAUTH,
+    )
+    pre_row = await integrations_db.get_connection(
+        owner_id, "google", "calendar", decrypt_tokens=False
+    )
+    if (
+        pre_row is None
+        or pre_row.status in inactive_statuses
+        or not _pinned_target_matches(
+            pinned_target,
+            oauth_client_id=pre_row.oauth_client_id,
+            provider_account_id=pre_row.provider_account_id,
+            auth_epoch=pre_row.auth_epoch,
+            calendar_id=resolve_tracker_calendar_target_id(pre_row),
+        )
+    ):
+        return None, "pinned_target_mismatch"
+
+    try:
+        fresh = await tc_mod.ensure_fresh_access_token(
+            owner_id,
+            "google",
+            "calendar",
+            google_client=oauth_client,
+        )
+    except Exception as exc:
+        return None, f"token_error:{type(exc).__name__}"
+
+    bound_row = await integrations_db.get_connection(
+        owner_id, "google", "calendar", decrypt_tokens=False
+    )
+    bound_cal = resolve_tracker_calendar_target_id(bound_row) if bound_row is not None else ""
+    if (
+        bound_row is None
+        or bound_row.status in inactive_statuses
+        or not _pinned_target_matches(
+            pinned_target,
+            oauth_client_id=bound_row.oauth_client_id,
+            provider_account_id=bound_row.provider_account_id,
+            auth_epoch=bound_row.auth_epoch,
+            calendar_id=bound_cal,
+        )
+        or not _pinned_target_matches(
+            pinned_target,
+            oauth_client_id=fresh.oauth_client_id,
+            provider_account_id=fresh.provider_account_id,
+            auth_epoch=fresh.auth_epoch,
+            calendar_id=bound_cal,
+        )
+    ):
+        return None, "pinned_target_mismatch"
+    return fresh, "ok"
+
+
+async def _run_legacy_only_readonly_check(
+    *,
+    expected_calendar_id: str | None,
+    bridge_url: str | None,
+    bridge_admin_token: str | None,
+    bridge_runtime_resolver: Any,
+    http_client: Any,
+) -> tuple[int, dict[str, Any]]:
+    """Standalone read-only rollback self-check for ``legacy_gws`` ONLY.
+
+    Completely independent of official Calendar MCP or Google OAuth connection availability.
+    Verifies:
+      1. Running research bridge runtime-info is reachable, reports ``gcal_backend == 'legacy_gws'``,
+         and has a non-empty target calendar ID matching ``--calendar-id`` when supplied.
+      2. ``POST /internal/tracker-calendar/legacy-gws`` ``health_check`` returns
+         ``ok=True``, ``data.calendar_ok=True``, and ``data.backend='legacy_gws'``.
+    """
+    if bridge_runtime_resolver is not None:
+        bridge_info = await bridge_runtime_resolver()
+    else:
+        bridge_info = await fetch_bridge_tracker_runtime_info(
+            bridge_url=bridge_url,
+            admin_token=bridge_admin_token,
+            http_client=http_client,
+        )
+
+    bridge_reachable = isinstance(bridge_info, dict) and bridge_info.get("ok") is True
+    bridge_cal_id = (
+        str(bridge_info.get("calendar_id") or "").strip() if bridge_reachable else ""
+    )
+    bridge_gcal_backend = (
+        str(bridge_info.get("gcal_backend") or "").strip() if bridge_reachable else ""
+    )
+    cli_cal_id = str(expected_calendar_id or "").strip()
+    calendar_ok_match = bool(bridge_cal_id and (not cli_cal_id or cli_cal_id == bridge_cal_id))
+    backend_is_legacy = bridge_reachable and bridge_gcal_backend == "legacy_gws"
+
+    checks: list[dict[str, Any]] = []
+    if not bridge_reachable:
+        checks.append(
+            _make_check(
+                "bridge_legacy_runtime",
+                "failed",
+                "运行中研究桥 runtime-info 不可达，无法完成 legacy_gws 回退自检",
+                bridge_reachable=False,
+            )
+        )
+    elif not backend_is_legacy:
+        checks.append(
+            _make_check(
+                "bridge_legacy_runtime",
+                "failed",
+                f"研究桥当前通道为 {bridge_gcal_backend or '<unset>'}，期望为 legacy_gws",
+                bridge_reachable=True,
+                bridge_gcal_backend=bridge_gcal_backend,
+            )
+        )
+    elif not calendar_ok_match:
+        checks.append(
+            _make_check(
+                "bridge_legacy_runtime",
+                "failed",
+                "研究桥目标子日历未配置或与 --calendar-id 不一致",
+                bridge_reachable=True,
+                bridge_gcal_backend=bridge_gcal_backend,
+                calendar_id_matched=False,
+            )
+        )
+    else:
+        checks.append(
+            _make_check(
+                "bridge_legacy_runtime",
+                "passed",
+                "运行中研究桥可达，当前通道已切回 legacy_gws 且目标子日历就绪",
+                bridge_reachable=True,
+                bridge_gcal_backend="legacy_gws",
+                calendar_id_matched=True,
+            )
+        )
+
+    legacy_payload = await fetch_bridge_legacy_gws_health(
+        bridge_url=bridge_url,
+        admin_token=bridge_admin_token,
+        http_client=http_client,
+    )
+    legacy_health_ok = (
+        isinstance(legacy_payload, Mapping)
+        and legacy_payload.get("ok") is True
+        and isinstance(legacy_payload.get("data"), Mapping)
+        and legacy_payload["data"].get("calendar_ok") is True
+        and legacy_payload["data"].get("backend") == "legacy_gws"
+    )
+    legacy_health_result = {
+        "ok": legacy_health_ok,
+        "status": legacy_payload.get("status") if isinstance(legacy_payload, Mapping) else None,
+        "backend": (
+            legacy_payload["data"].get("backend")
+            if isinstance(legacy_payload, Mapping)
+            and isinstance(legacy_payload.get("data"), Mapping)
+            else None
+        ),
+    }
+    checks.append(
+        _make_check(
+            "legacy_gws_health_check",
+            "passed" if legacy_health_ok else "failed",
+            "回退通道 legacy_gws health_check (list_events limit=1) 通过"
+            if legacy_health_ok
+            else "回退通道 legacy_gws health_check 未通过",
+        )
+    )
+
+    overall_ok = (
+        bridge_reachable
+        and backend_is_legacy
+        and calendar_ok_match
+        and legacy_health_ok
+        and all(c["ok"] for c in checks)
+    )
+    return (0 if overall_ok else 1), {
+        "ok": overall_ok,
+        "command": "prod-readonly-check",
+        "mode": "legacy_only",
+        "readonly": True,
+        "bridge_reachable": bridge_reachable,
+        "bridge_gcal_backend": bridge_gcal_backend,
+        "calendar_hint": _mask_calendar_id(bridge_cal_id),
+        "legacy_gws_health_check": legacy_health_result,
+        "official_mcp": {
+            "status": "skipped",
+            "reason": "回退自检模式（--legacy-only）仅核验 legacy_gws 通道，独立于官方 MCP 可用性",
+        },
+        "checks": checks,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stage B1: ALWAYS-READONLY production check (prod-readonly-check / calendar)
+# ---------------------------------------------------------------------------
+
+
 async def run_prod_readonly_check(
     *,
     owner_id: str,
@@ -546,120 +1185,105 @@ async def run_prod_readonly_check(
     google_client: Any = None,
     oauth_client: Any = None,
     now_et: datetime | None = None,
+    require_write: bool = False,
+    check_legacy_health: bool = False,
+    legacy_only: bool = False,
 ) -> tuple[int, dict[str, Any]]:
-    """Verify production tracker owner account + calendar match the RUNNING research bridge
-    BEFORE any MCP call, then run read-only ``health_check`` + 400-day EST/EDT ``list_events``.
+    """Probe ① Stage B1: ALWAYS strictly read-only production check.
+
+    Never creates or deletes any calendar event.
+    When ``legacy_only=True``, runs a standalone read-only rollback self-check for
+    ``legacy_gws`` without touching official Calendar MCP or OAuth state.
+    Otherwise validates:
+      1. Running research bridge account & ``tracker_calendar_id`` match
+      2. Official Calendar MCP ``health_check`` (``pageSize=1``, ``timeZone="America/New_York"``)
+      3. UTC-bounded EST/EDT ``list_events`` (399d UTC <= 400d cap across DST transitions):
+         verifies emitted local ``startTime``/``endTime`` and ``timeZone="America/New_York"``,
+         strict raw event structure (id, summary, start, end), and direct page-2 ``pageToken``
+         pagination (failing for manual verification when a full first batch lacks a cursor)
+      4. Optional ``--require-write`` sign-off check (fails non-zero if write authorization is
+         absent, still strictly read-only)
+      5. Optional ``--check-legacy-health`` rollback bridge ``health_check``
     """
-    from src.dalton.database import user_integrations as integrations_db
+    if legacy_only:
+        if require_write:
+            return 1, {
+                "ok": False,
+                "command": "prod-readonly-check",
+                "mode": "legacy_only",
+                "readonly": True,
+                "error": "conflicting_flags",
+                "checks": [
+                    _make_check(
+                        "cli_flags",
+                        "failed",
+                        "--legacy-only 仅用于回退至 legacy_gws 后的只读自检，请单独使用",
+                    )
+                ],
+            }
+        return await _run_legacy_only_readonly_check(
+            expected_calendar_id=expected_calendar_id,
+            bridge_url=bridge_url,
+            bridge_admin_token=bridge_admin_token,
+            bridge_runtime_resolver=bridge_runtime_resolver,
+            http_client=http_client,
+        )
+
+    from src.dalton.integrations.google_calendar import (
+        build_google_list_events_args,
+        format_local_datetime_for_tz,
+        get_google_calendar_client,
+    )
     from src.dalton.integrations.tracker_calendar import (
-        TRACKER_GCAL_MARKER,
+        TRACKER_GCAL_MAX_WINDOW,
+        PinnedTrackerTarget,
         execute_tracker_calendar_official_mcp,
-        has_tracker_read_scope,
-        has_tracker_write_scope,
-        is_tracker_event,
     )
 
-    cleaned_owner = str(owner_id or "").strip()
-    if not cleaned_owner:
-        return 1, {
-            "ok": False,
-            "command": "prod-readonly-check",
-            "error": "DALTON_TRACKER_CALENDAR_OWNER_ID is not configured",
-        }
-
-    db_name = _configured_pool_database_name()
     async with open_probe_db_pool():
-        conn_row = await integrations_db.get_connection(
-            cleaned_owner, "google", "calendar", decrypt_tokens=False
+        pre_ok, pre = await _run_prod_bridge_precheck(
+            command_name="prod-readonly-check",
+            owner_id=owner_id,
+            expected_calendar_id=expected_calendar_id,
+            bridge_url=bridge_url,
+            bridge_admin_token=bridge_admin_token,
+            bridge_runtime_resolver=bridge_runtime_resolver,
+            http_client=http_client,
         )
-        if conn_row is None:
-            return 1, {
-                "ok": False,
-                "command": "prod-readonly-check",
-                "database_name": db_name,
-                "error": "owner google/calendar connection not found",
-            }
+        if not pre_ok:
+            return 1, pre
 
-        # Fetch actual host gws account and target calendar ID from the RUNNING research bridge.
-        if bridge_runtime_resolver is not None:
-            bridge_info = await bridge_runtime_resolver()
-        else:
-            bridge_info = await fetch_bridge_tracker_runtime_info(
-                bridge_url=bridge_url,
-                admin_token=bridge_admin_token,
-                http_client=http_client,
-            )
-
-        bridge_reachable = isinstance(bridge_info, dict) and bridge_info.get("ok") is True
-        host_gws_account = (
-            str(bridge_info.get("host_gws_account") or "").strip()
-            if bridge_reachable
-            else ""
-        )
-        bridge_cal_id = (
-            str(bridge_info.get("calendar_id") or "").strip()
-            if bridge_reachable
-            else ""
-        )
-        bridge_gcal_backend = (
-            str(bridge_info.get("gcal_backend") or "").strip()
-            if bridge_reachable
-            else ""
+        db_name = pre["db_name"]
+        cleaned_owner = pre["cleaned_owner"]
+        conn_row = pre["conn_row"]
+        bridge_cal_id = pre["bridge_cal_id"]
+        bridge_gcal_backend = pre["bridge_gcal_backend"]
+        has_read = pre["has_read"]
+        has_write = pre["has_write"]
+        pinned_target = PinnedTrackerTarget(
+            oauth_client_id=conn_row.oauth_client_id,
+            provider_account_id=conn_row.provider_account_id,
+            auth_epoch=conn_row.auth_epoch,
+            calendar_id=bridge_cal_id,
         )
 
-        # Pre-call check 1: owner's bound Google account MUST match the running bridge's gws account.
-        account_matched = bridge_reachable and _account_matches_connection(
-            host_gws_account, conn_row
-        )
-
-        # Pre-call check 2: owner's tracker_calendar_id MUST match the running bridge's target
-        # calendar ID (and any optional CLI --calendar-id cross-check if supplied).
-        prefs = dict(conn_row.preferences or {})
-        configured_cal_id = str(prefs.get("tracker_calendar_id") or "").strip()
-        cli_cal_id = str(expected_calendar_id or "").strip()
-        calendar_id_matched = bool(
-            bridge_reachable
-            and configured_cal_id
-            and bridge_cal_id
-            and configured_cal_id == bridge_cal_id
-            and (not cli_cal_id or cli_cal_id == bridge_cal_id)
-        )
-
-        if not bridge_reachable or not account_matched or not calendar_id_matched:
-            mismatch_reasons: list[str] = []
-            if not bridge_reachable:
-                mismatch_reasons.append(
-                    "running researchdata bridge runtime-info could not be queried"
-                )
-            else:
-                if not account_matched:
-                    mismatch_reasons.append(
-                        "running bridge gws account does not match owner connection account"
-                    )
-                if not calendar_id_matched:
-                    if cli_cal_id and bridge_cal_id and cli_cal_id != bridge_cal_id:
-                        mismatch_reasons.append(
-                            "--calendar-id does not match running bridge target calendar ID"
-                        )
-                    else:
-                        mismatch_reasons.append(
-                            "owner tracker_calendar_id does not match running bridge target calendar ID"
-                        )
-            return 1, {
-                "ok": False,
-                "command": "prod-readonly-check",
-                "database_name": db_name,
-                "owner_id": cleaned_owner,
-                "provider_account_bound": bool(conn_row.provider_account_id),
-                "bridge_reachable": bridge_reachable,
-                "account_matched": account_matched,
-                "calendar_id_matched": calendar_id_matched,
-                "error": "precheck_failed",
-                "reasons": mismatch_reasons,
-            }
-
-        has_read = has_tracker_read_scope(conn_row.granted_scopes)
-        has_write = has_tracker_write_scope(conn_row.granted_scopes)
+        checks: list[dict[str, Any]] = [
+            _make_check(
+                "bridge_precheck",
+                "passed",
+                "运行中研究桥可达，属主绑定账号与目标财报子日历均核对一致",
+                bridge_reachable=True,
+                account_matched=True,
+                calendar_id_matched=True,
+            ),
+            _make_check(
+                "owner_read_scope",
+                "passed" if has_read else "failed",
+                "属主连接已具备 Google 日历只读权限"
+                if has_read
+                else "属主连接缺少 Google 日历基础只读权限",
+            ),
+        ]
 
         ref_now = now_et or datetime.now(_ET)
         if ref_now.tzinfo is None:
@@ -667,116 +1291,311 @@ async def run_prod_readonly_check(
         else:
             ref_now = ref_now.astimezone(_ET)
 
-        # 1. Read-only health_check (pageSize=1)
+        inner_client = google_client or get_google_calendar_client()
+        recorder = _RecordingGoogleMCPClient(inner_client)
+
+        # 1. Read-only health_check (pageSize=1, timeZone=America/New_York)
         health_payload, _ = await execute_tracker_calendar_official_mcp(
             owner_id=cleaned_owner,
             operation="health_check",
             arguments={},
-            google_client=google_client,
+            google_client=recorder,
             oauth_client=oauth_client,
             now_et=ref_now,
+            pinned_target=pinned_target,
+        )
+        health_call = recorder.calls[-1] if recorder.calls else None
+        health_tz_ok = (
+            health_call is not None
+            and health_call["tool_name"] == "list_events"
+            and health_call["arguments"].get("timeZone") == "America/New_York"
+            and health_call["arguments"].get("pageSize") == 1
+            and _is_offset_free_local_iso(health_call["arguments"].get("startTime"))
+            and _is_offset_free_local_iso(health_call["arguments"].get("endTime"))
+        )
+        health_schema_ok, _, _, health_schema_reason = _validate_raw_list_events_response(
+            health_call["raw_response"] if health_call is not None else None
         )
         health_ok = (
             health_payload.get("ok") is True
             and isinstance(health_payload.get("data"), dict)
             and health_payload["data"].get("calendar_ok") is True
+            and health_tz_ok
+            and health_schema_ok
+        )
+        if health_ok:
+            health_reason = "官方 Calendar MCP health_check (pageSize=1, America/New_York) 连通且结构核验通过"
+        elif health_payload.get("status") == "elicitation_required":
+            health_reason = "官方 Calendar MCP health_check 触发交互确认拦截（请评估启动预案 A）"
+        elif not health_tz_ok:
+            health_reason = "health_check 实际 MCP 请求缺少 America/New_York 本地时间参数或 pageSize=1"
+        elif not health_schema_ok:
+            health_reason = f"health_check 原始 MCP 响应结构不符合预期（{health_schema_reason}）"
+        else:
+            health_reason = f"官方 Calendar MCP health_check 失败（status={health_payload.get('status')}）"
+        checks.append(
+            _make_check(
+                "health_check",
+                "passed" if health_ok else "failed",
+                health_reason,
+                operation_status=health_payload.get("status"),
+                timezone_verified=health_tz_ok,
+                response_schema_ok=health_schema_ok,
+            )
         )
 
-        # 2. Read-only 400-day list_events spanning EST & EDT transitions
-        # Compute 400-day endpoint in UTC first so DST transitions never add 1 extra hour.
-        list_start = ref_now.replace(hour=0, minute=0, second=0, microsecond=0)
-        list_end = (list_start.astimezone(UTC) + timedelta(days=400)).astimezone(_ET)
+        # 2. Read-only UTC-bounded EST/EDT list_events + exact emitted local bounds, strict schema & pagination
+        list_start, list_end = _compute_utc_bounded_est_edt_window(ref_now)
+        utc_span = list_end.astimezone(UTC) - list_start.astimezone(UTC)
+        window_within_cap = timedelta(0) < utc_span <= TRACKER_GCAL_MAX_WINDOW
+        spans_est_edt, offsets_covered = _window_spans_est_and_edt(list_start, list_end)
+        expected_local_start = format_local_datetime_for_tz(
+            list_start.isoformat(), "America/New_York"
+        )
+        expected_local_end = format_local_datetime_for_tz(
+            list_end.isoformat(), "America/New_York"
+        )
+
+        calls_before_list = len(recorder.calls)
         list_payload, _ = await execute_tracker_calendar_official_mcp(
             owner_id=cleaned_owner,
             operation="list_events",
             arguments={
                 "time_min": list_start.isoformat(),
                 "time_max": list_end.isoformat(),
-                "limit": 10,
+                "limit": B1_FIRST_PAGE_LIMIT,
             },
-            google_client=google_client,
+            google_client=recorder,
             oauth_client=oauth_client,
             now_et=ref_now,
+            pinned_target=pinned_target,
         )
-        list_ok = list_payload.get("ok") is True
+        list_calls = recorder.calls[calls_before_list:]
+        first_call = list_calls[0] if list_calls else None
+        mcp_tz_verified = (
+            first_call is not None
+            and first_call["tool_name"] == "list_events"
+            and first_call["arguments"].get("timeZone") == "America/New_York"
+            and first_call["arguments"].get("orderBy") == "startTime"
+            and first_call["arguments"].get("startTime") == expected_local_start
+            and first_call["arguments"].get("endTime") == expected_local_end
+            and _is_offset_free_local_iso(first_call["arguments"].get("startTime"))
+            and _is_offset_free_local_iso(first_call["arguments"].get("endTime"))
+        )
+        schema_ok = bool(list_calls)
+        schema_reason = "no_mcp_call"
+        first_page_count = 0
+        first_next_token: str | None = None
+        for idx, lc in enumerate(list_calls):
+            ok_i, cnt_i, nxt_i, rsn_i = _validate_raw_list_events_response(lc["raw_response"])
+            if idx == 0:
+                first_page_count = cnt_i
+                first_next_token = nxt_i
+            if not ok_i:
+                schema_ok = False
+                schema_reason = rsn_i
+                break
+
+        # Pagination verification (Item 8): when first batch hits limit (10) or returns
+        # nextPageToken, verify page 2 directly using the first response's nextPageToken!
+        pagination_checked = False
+        pagination_ok = True
+        pagination_reason = "首批不足 10 条且无 nextPageToken，无需翻页"
+        needs_page2 = (
+            list_payload.get("ok") is True
+            and schema_ok
+            and (
+                first_next_token is not None
+                or first_page_count >= B1_FIRST_PAGE_LIMIT
+                or bool(
+                    isinstance(list_payload.get("data"), dict)
+                    and list_payload["data"].get("truncated")
+                )
+            )
+        )
+        if needs_page2:
+            pagination_checked = True
+            already_paged = any(
+                bool(c["arguments"].get("pageToken")) for c in list_calls[1:]
+            )
+            if already_paged:
+                pagination_ok = True
+                pagination_reason = "已验证携带 pageToken 的第二页翻页请求与响应结构"
+            elif first_next_token is not None:
+                # Directly request page 2 using the exact cursor returned by page 1
+                # (same pageSize and window, avoiding cursor invalidation from resizing).
+                try:
+                    fresh_p2, tok_rsn = await _acquire_pinned_probe_token(
+                        owner_id=cleaned_owner,
+                        pinned_target=pinned_target,
+                        oauth_client=oauth_client,
+                    )
+                    if fresh_p2 is None:
+                        pagination_ok = False
+                        pagination_reason = f"第二页翻页前目标连接或子日历核对未通过（{tok_rsn}）"
+                    else:
+                        p2_args = build_google_list_events_args(
+                            calendar_id=bridge_cal_id,
+                            time_min=list_start.isoformat(),
+                            time_max=list_end.isoformat(),
+                            tz_name="America/New_York",
+                            limit=B1_FIRST_PAGE_LIMIT,
+                            page_token=first_next_token,
+                        )
+                        raw_p2 = await recorder.call_mcp_tool(
+                            access_token=fresh_p2.access_token,
+                            tool_name="list_events",
+                            arguments=p2_args,
+                        )
+                        p2_call = recorder.calls[-1]
+                        p2_schema_ok, _, _, p2_schema_rsn = _validate_raw_list_events_response(raw_p2)
+                        p2_args_ok = (
+                            p2_call["arguments"].get("pageToken") == first_next_token
+                            and p2_call["arguments"].get("timeZone") == "America/New_York"
+                            and p2_call["arguments"].get("startTime") == expected_local_start
+                            and p2_call["arguments"].get("endTime") == expected_local_end
+                        )
+                        pagination_ok = p2_schema_ok and p2_args_ok
+                        pagination_reason = (
+                            "首批返回 nextPageToken，已直接携带首个游标完成第二页翻页与结构核验"
+                            if pagination_ok
+                            else f"第二页翻页校验未通过（{p2_schema_rsn}）"
+                        )
+                except Exception as exc:
+                    pagination_ok = False
+                    pagination_reason = f"携带首个游标请求第二页异常：{type(exc).__name__}"
+            else:
+                # Full first batch without nextPageToken: fail closed and require manual check
+                # (do NOT re-query with limit=11 and mark passed).
+                pagination_ok = False
+                pagination_reason = (
+                    f"首批返回满额 {first_page_count} 条且缺少 nextPageToken，无法确认是否存在后续页；"
+                    "验收未通过，请人工核对目标子日历实际日程总数与上游翻页行为"
+                )
+
+        list_ok = (
+            list_payload.get("ok") is True
+            and window_within_cap
+            and spans_est_edt
+            and mcp_tz_verified
+            and schema_ok
+            and pagination_ok
+        )
         event_count = (
             int(list_payload["data"].get("event_count", 0))
-            if list_ok and isinstance(list_payload.get("data"), dict)
+            if list_payload.get("ok") is True and isinstance(list_payload.get("data"), dict)
             else 0
         )
-
-        # 3. Scoped [PROBE-<uuid>] write round-trip (skipped honestly when read-only;
-        # cross-channel gws read-back deferred to Batch 2 when write scope opens)
-        write_roundtrip: dict[str, Any]
-        write_ok = True
-        if not has_write:
-            write_roundtrip = {
-                "status": "skipped",
-                "reason": READONLY_SKIP_REASON,
-            }
+        if list_ok:
+            list_reason = (
+                f"UTC {B1_UTC_WINDOW_DAYS} 天（<=400 天上限）America/New_York list_events 连通、"
+                f"请求时区、响应结构与翻页均通过（偏移 {offsets_covered}，首批 {event_count} 条）"
+            )
+        elif list_payload.get("status") == "elicitation_required":
+            list_reason = "官方 Calendar MCP list_events 触发交互确认拦截（请评估启动预案 A）"
+        elif not window_within_cap:
+            list_reason = "查询时窗超过执行器 400 天 UTC 上限"
+        elif not spans_est_edt:
+            list_reason = f"查询窗口未同时覆盖 EST/EDT 偏移（{offsets_covered}）"
+        elif not mcp_tz_verified:
+            list_reason = "实际 MCP list_events 请求未按契约传入 America/New_York 与精确本地起止时间"
+        elif not schema_ok:
+            list_reason = f"实际 MCP list_events 响应结构缺少关键字段（{schema_reason}）"
+        elif not pagination_ok:
+            list_reason = pagination_reason
         else:
-            probe_tag = f"[PROBE-{uuid4().hex[:12]}]"
-            probe_day = (ref_now.date() + timedelta(days=2)).isoformat()
-            insert_payload, _ = await execute_tracker_calendar_official_mcp(
-                owner_id=cleaned_owner,
-                operation="insert_event",
-                arguments={
-                    "summary": f"Dalton Probe (PROBE) Earnings — {probe_tag} [BMO]",
-                    "description": f"https://probe.local/{probe_tag}\nScanned {ref_now.date().isoformat()}",
-                    "start": {"dateTime": f"{probe_day}T08:00:00", "timeZone": "America/New_York"},
-                    "end": {"dateTime": f"{probe_day}T08:30:00", "timeZone": "America/New_York"},
-                },
-                google_client=google_client,
-                oauth_client=oauth_client,
-                now_et=ref_now,
+            list_reason = f"list_events 失败（status={list_payload.get('status')}）"
+        checks.append(
+            _make_check(
+                "list_events_400d_est_edt",
+                "passed" if list_ok else "failed",
+                list_reason,
+                event_count=event_count,
+                utc_window_hours=int(utc_span.total_seconds() // 3600),
+                window_within_cap=window_within_cap,
+                spans_est_and_edt=spans_est_edt,
+                offsets_covered=offsets_covered,
+                mcp_timezone_verified=mcp_tz_verified,
+                response_schema_ok=schema_ok,
+                pagination_checked=pagination_checked,
+                pagination_ok=pagination_ok,
+                pagination_reason=pagination_reason,
             )
-            created = insert_payload.get("data") if insert_payload.get("ok") is True else None
-            created_id = (
-                str(created.get("id") or "").strip() if isinstance(created, dict) else ""
-            )
-            marker_ok = (
-                isinstance(created, dict)
-                and is_tracker_event(created)
-                and TRACKER_GCAL_MARKER in str(created.get("description") or "")
-            )
-            deleted_ok = False
-            if created_id:
-                del_payload, _ = await execute_tracker_calendar_official_mcp(
-                    owner_id=cleaned_owner,
-                    operation="delete_event",
-                    arguments={"event_id": created_id},
-                    google_client=google_client,
-                    oauth_client=oauth_client,
-                    now_et=ref_now,
+        )
+
+        # 3. Read-only contract: NEVER create, delete, or reconcile events in prod-readonly-check!
+        write_gate_ok = True
+        if require_write:
+            write_gate_ok = bool(has_write)
+            checks.append(
+                _make_check(
+                    "owner_write_authorized",
+                    "passed" if write_gate_ok else "failed",
+                    "属主已显式获授财报日历写入权限（只读核验未写入生产；请运行 prod-write-roundtrip 执行 B2 往返）"
+                    if write_gate_ok
+                    else "财报日历属主尚未显式授予写入权限，切流签核未通过（请先在设置页授权后再执行 prod-write-roundtrip）",
                 )
-                deleted_ok = del_payload.get("ok") is True
-            write_ok = bool(created_id) and marker_ok and deleted_ok
-            write_roundtrip = {
-                "status": "passed" if write_ok else "failed",
-                "probe_tag": probe_tag,
-                "created": bool(created_id),
-                "tracker_marker_ok": marker_ok,
-                "deleted": deleted_ok,
+            )
+        write_roundtrip = {
+            "status": "skipped",
+            "reason": READONLY_SKIP_REASON,
+        }
+
+        # 4. Optional legacy_gws rollback health_check parity
+        legacy_health_result: dict[str, Any] | None = None
+        legacy_health_ok = True
+        if check_legacy_health:
+            legacy_payload = await fetch_bridge_legacy_gws_health(
+                bridge_url=bridge_url,
+                admin_token=bridge_admin_token,
+                http_client=http_client,
+            )
+            legacy_health_ok = (
+                isinstance(legacy_payload, Mapping)
+                and legacy_payload.get("ok") is True
+                and isinstance(legacy_payload.get("data"), Mapping)
+                and legacy_payload["data"].get("calendar_ok") is True
+                and legacy_payload["data"].get("backend") == "legacy_gws"
+            )
+            legacy_health_result = {
+                "ok": legacy_health_ok,
+                "status": legacy_payload.get("status") if isinstance(legacy_payload, Mapping) else None,
+                "backend": (
+                    legacy_payload["data"].get("backend")
+                    if isinstance(legacy_payload, Mapping)
+                    and isinstance(legacy_payload.get("data"), Mapping)
+                    else None
+                ),
             }
+            checks.append(
+                _make_check(
+                    "legacy_gws_health_check",
+                    "passed" if legacy_health_ok else "failed",
+                    "回退通道 legacy_gws health_check (list_events limit=1) 通过"
+                    if legacy_health_ok
+                    else "回退通道 legacy_gws health_check 未通过",
+                )
+            )
 
         overall_ok = (
-            account_matched
-            and calendar_id_matched
-            and has_read
+            has_read
             and health_ok
             and list_ok
-            and write_ok
+            and write_gate_ok
+            and legacy_health_ok
+            and all(c["ok"] for c in checks)
         )
-        return (0 if overall_ok else 1), {
+        out_payload: dict[str, Any] = {
             "ok": overall_ok,
             "command": "prod-readonly-check",
+            "readonly": True,
             "database_name": db_name,
             "owner_id": cleaned_owner,
             "provider_account_bound": bool(conn_row.provider_account_id),
-            "bridge_reachable": bridge_reachable,
+            "bridge_reachable": True,
             "bridge_gcal_backend": bridge_gcal_backend,
-            "account_matched": account_matched,
-            "calendar_id_matched": calendar_id_matched,
+            "account_matched": True,
+            "calendar_id_matched": True,
             "has_read_scope": has_read,
             "has_write_scope": has_write,
             "health_check": {
@@ -787,14 +1606,956 @@ async def run_prod_readonly_check(
                     if isinstance(health_payload.get("data"), dict)
                     else None
                 ),
+                "timezone_verified": health_tz_ok,
+                "response_schema_ok": health_schema_ok,
             },
             "list_events_400d": {
                 "ok": list_ok,
                 "event_count": event_count,
                 "status": list_payload.get("status"),
+                "utc_window_hours": int(utc_span.total_seconds() // 3600),
+                "window_within_cap": window_within_cap,
+                "spans_est_and_edt": spans_est_edt,
+                "offsets_covered": offsets_covered,
+                "mcp_timezone_verified": mcp_tz_verified,
+                "response_schema_ok": schema_ok,
+                "pagination_checked": pagination_checked,
+                "pagination_ok": pagination_ok,
             },
             "write_roundtrip": write_roundtrip,
+            "checks": checks,
         }
+        if legacy_health_result is not None:
+            out_payload["legacy_gws_health_check"] = legacy_health_result
+        return (0 if overall_ok else 1), out_payload
+
+
+# ---------------------------------------------------------------------------
+# Stage B2: Explicit scoped [PROBE-<uuid>] write round-trip (prod-write-roundtrip)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _ProbeEventRecord:
+    label: str
+    probe_token: str
+    probe_tag: str
+    expected_desc_marker: str
+    calendar_id: str
+    calendar_hint: str
+    event_id: str = ""
+    verified_event_ids: list[str] = field(default_factory=list)
+    create_attempted: bool = False
+    create_uncertain: bool = False
+    verified_id: bool = False
+    delete_confirmed_gone: bool = False
+    last_status: str = ""
+
+
+async def _readback_verify_probe_event(
+    *,
+    owner_id: str,
+    pinned_target: Any,
+    event_id: str,
+    probe_tag: str,
+    expected_desc_marker: str,
+    google_client: Any,
+    oauth_client: Any,
+) -> tuple[bool, str]:
+    """Read back an event by ID on the PINNED ``calendar_id`` and verify its exact event ID,
+    probe marker, description marker, and ``is_tracker_event`` signature BEFORE permitting deletion.
+    """
+    from src.dalton.integrations.google_calendar import (
+        GoogleCalendarAPIError,
+        get_google_calendar_client,
+    )
+    from src.dalton.integrations.tracker_calendar import _extract_mcp_single_event, is_tracker_event
+
+    eid = str(event_id or "").strip()
+    if not eid:
+        return False, "empty_event_id"
+
+    fresh, tok_rsn = await _acquire_pinned_probe_token(
+        owner_id=owner_id,
+        pinned_target=pinned_target,
+        oauth_client=oauth_client,
+    )
+    if fresh is None:
+        return False, tok_rsn
+
+    try:
+        eff_google = google_client or get_google_calendar_client()
+        raw = await eff_google.call_mcp_tool(
+            access_token=fresh.access_token,
+            tool_name="get_event",
+            arguments={"calendarId": pinned_target.calendar_id, "eventId": eid},
+        )
+    except GoogleCalendarAPIError as exc:
+        if exc.status_code in (404, 410) or str(exc.error_code) in ("404", "410"):
+            return False, "not_found"
+        return False, f"get_event_error:{exc.status_code or exc.error_code or 'api'}"
+    except Exception as exc:
+        return False, f"get_event_exception:{type(exc).__name__}"
+
+    ev = _extract_mcp_single_event(raw) if isinstance(raw, Mapping) else None
+    if not isinstance(ev, Mapping):
+        return False, "invalid_get_event_response"
+    actual_id = str(ev.get("id") or ev.get("eventId") or "").strip()
+    if actual_id != eid:
+        return False, "event_id_mismatch"
+    if str(ev.get("status") or "").strip().lower() == "cancelled":
+        return False, "cancelled"
+    summary = str(ev.get("summary") or "")
+    desc = str(ev.get("description") or "")
+    if probe_tag not in summary:
+        return False, "probe_tag_mismatch"
+    if expected_desc_marker and expected_desc_marker not in desc:
+        return False, "description_marker_mismatch"
+    if not is_tracker_event(ev):
+        return False, "not_tracker_event"
+    return True, "verified"
+
+
+async def _recover_probe_event_ids_by_marker(
+    *,
+    owner_id: str,
+    pinned_target: Any,
+    probe_token: str,
+    probe_tag: str,
+    window_start: str,
+    window_end: str,
+    google_client: Any,
+    oauth_client: Any,
+    max_pages: int = B2_RECOVERY_MAX_PAGES,
+) -> tuple[bool, list[str], bool]:
+    """Paginate ``list_events`` directly on the PINNED ``calendar_id`` to find ALL exact matches
+    for ``probe_tag`` & ``is_tracker_event``, explicitly surfacing truncation.
+
+    Returns ``(search_complete, matched_ids, truncated)``.
+    ``search_complete`` is False whenever target pinning fails, any page fails, returns invalid
+    schema, or is truncated.
+    """
+    from src.dalton.integrations.google_calendar import (
+        build_google_list_events_args,
+        get_google_calendar_client,
+    )
+    from src.dalton.integrations.tracker_calendar import is_tracker_event
+
+    fresh, _ = await _acquire_pinned_probe_token(
+        owner_id=owner_id,
+        pinned_target=pinned_target,
+        oauth_client=oauth_client,
+    )
+    if fresh is None:
+        return False, [], False
+
+    eff_google = google_client or get_google_calendar_client()
+    matched: list[str] = []
+    seen: set[str] = set()
+    page_token: str | None = None
+    truncated = False
+
+    for _ in range(max_pages):
+        mcp_args = build_google_list_events_args(
+            calendar_id=pinned_target.calendar_id,
+            time_min=window_start,
+            time_max=window_end,
+            tz_name="America/New_York",
+            query=probe_token,
+            limit=B2_RECOVERY_PAGE_SIZE,
+            page_token=page_token,
+        )
+        try:
+            raw_res = await eff_google.call_mcp_tool(
+                access_token=fresh.access_token,
+                tool_name="list_events",
+                arguments=mcp_args,
+            )
+        except Exception:
+            return False, matched, False
+
+        ok_schema, _, next_token, _ = _validate_raw_list_events_response(raw_res)
+        if not ok_schema:
+            return False, matched, False
+        raw_items = raw_res.get("events") if "events" in raw_res else raw_res.get("items")
+        assert isinstance(raw_items, list)
+        for ev in raw_items:
+            eid = str(ev.get("id") or ev.get("eventId") or "").strip()
+            summary = str(ev.get("summary") or "")
+            if eid and probe_tag in summary and is_tracker_event(ev):
+                if eid not in seen:
+                    seen.add(eid)
+                    matched.append(eid)
+        if not next_token:
+            break
+        page_token = next_token
+    else:
+        if page_token:
+            truncated = True
+
+    return (not truncated), matched, truncated
+
+
+async def _confirm_probe_events_gone(
+    *,
+    owner_id: str,
+    pinned_target: Any,
+    event_ids: Sequence[str],
+    probe_token: str,
+    probe_tag: str,
+    window_start: str,
+    window_end: str,
+    google_client: Any,
+    oauth_client: Any,
+) -> tuple[bool, str]:
+    """Confirm ALL deleted event IDs are gone via BOTH explicit HTTP 404/410 on ``get_event``
+    AND a complete, non-truncated paginated ``list_events`` read-back returning 0 hits.
+
+    Any non-404/410 ``get_event`` response (including ``status == 'cancelled'`` or a different
+    returned event ID) is rejected as anomalous/unconfirmed.
+    """
+    from src.dalton.integrations.google_calendar import (
+        GoogleCalendarAPIError,
+        get_google_calendar_client,
+    )
+    from src.dalton.integrations.tracker_calendar import _extract_mcp_single_event
+
+    fresh, tok_rsn = await _acquire_pinned_probe_token(
+        owner_id=owner_id,
+        pinned_target=pinned_target,
+        oauth_client=oauth_client,
+    )
+    if fresh is None:
+        return False, tok_rsn
+
+    eff_google = google_client or get_google_calendar_client()
+
+    # 1. Verify each deleted ID individually via get_event on pinned calendar_id:
+    #    ONLY explicit 404 / 410 counts as deleted!
+    for eid in event_ids:
+        cleaned = str(eid or "").strip()
+        if not cleaned:
+            continue
+        try:
+            raw = await eff_google.call_mcp_tool(
+                access_token=fresh.access_token,
+                tool_name="get_event",
+                arguments={"calendarId": pinned_target.calendar_id, "eventId": cleaned},
+            )
+        except GoogleCalendarAPIError as exc:
+            if exc.status_code in (404, 410) or str(exc.error_code) in ("404", "410"):
+                continue
+            return False, f"get_event_error:{exc.status_code or exc.error_code or 'api'}"
+        except Exception as exc:
+            return False, f"get_event_exception:{type(exc).__name__}"
+
+        ev = _extract_mcp_single_event(raw) if isinstance(raw, Mapping) else None
+        if not isinstance(ev, Mapping):
+            return False, "invalid_get_event_response"
+        actual_id = str(ev.get("id") or ev.get("eventId") or "").strip()
+        if actual_id != cleaned:
+            return False, "get_event_id_mismatch"
+        if str(ev.get("status") or "").strip().lower() == "cancelled":
+            return False, "cancelled_not_404_410"
+        return False, "still_present_in_get_event"
+
+    # 2. Full paginated list_events read-back confirming 0 remaining hits & zero truncation
+    search_complete, remaining_ids, truncated = await _recover_probe_event_ids_by_marker(
+        owner_id=owner_id,
+        pinned_target=pinned_target,
+        probe_token=probe_token,
+        probe_tag=probe_tag,
+        window_start=window_start,
+        window_end=window_end,
+        google_client=google_client,
+        oauth_client=oauth_client,
+    )
+    if truncated:
+        return False, "readback_list_truncated"
+    if not search_complete:
+        return False, "readback_list_failed"
+    if remaining_ids:
+        return False, "still_present_in_list_events"
+    return True, "confirmed_gone"
+
+
+async def run_prod_write_roundtrip(
+    *,
+    owner_id: str,
+    expected_calendar_id: str | None = None,
+    bridge_url: str | None = None,
+    bridge_admin_token: str | None = None,
+    bridge_runtime_resolver: Any = None,
+    http_client: Any = None,
+    google_client: Any = None,
+    oauth_client: Any = None,
+    now_et: datetime | None = None,
+    bridge_get_event_fn: Any = None,
+    uncertain_create_readback_attempts: int = B2_UNCERTAIN_CREATE_READBACK_ATTEMPTS,
+    uncertain_create_retry_delay_s: float = B2_UNCERTAIN_CREATE_RETRY_DELAY_S,
+) -> tuple[int, dict[str, Any]]:
+    """Probe ① Stage B2: explicit scoped ``[PROBE-<uuid>]`` write round-trip.
+
+    Guarantees:
+      - Requires explicit owner write authorization (exits non-zero if missing).
+      - Pins the precheck-verified connection identity, ``auth_epoch``, and target
+        sub-calendar and passes ``pinned_target`` explicitly to the executor on EVERY
+        create, delete, and read-back step (refusing execution if the active connection
+        or sub-calendar changes mid-roundtrip).
+      - Creates canonical marker + TWO SEPARATE legacy-marker events (``"Scanned "`` and
+        ``"扫描日期："``) ALL through the SAME ``execute_tracker_calendar_official_mcp``
+        executor.
+      - Performs full paginated marker recovery and ``get_event`` read-back verification
+        of EVERY hit for ALL three samples before deletion.
+      - On create timeout / uncertainty, performs bounded repeated read-backs before
+        concluding "not created" (and still exits non-zero).
+      - Cross-channel read-back goes through the running research bridge's restricted
+        ``gws`` subprocess (never spawning ``gws`` directly in the current shell).
+      - Confirms every deleted event is gone via explicit HTTP 404/410 on ``get_event``
+        plus complete paginated ``list_events``; rejects mismatched returned IDs or
+        non-404/410 responses; exits non-zero with sanitized ``recovery_info`` whenever
+        any step is uncertain.
+    """
+    from src.dalton.integrations.tracker_calendar import (
+        TRACKER_GCAL_MARKER,
+        PinnedTrackerTarget,
+        execute_tracker_calendar_official_mcp,
+    )
+
+    async with open_probe_db_pool():
+        pre_ok, pre = await _run_prod_bridge_precheck(
+            command_name="prod-write-roundtrip",
+            owner_id=owner_id,
+            expected_calendar_id=expected_calendar_id,
+            bridge_url=bridge_url,
+            bridge_admin_token=bridge_admin_token,
+            bridge_runtime_resolver=bridge_runtime_resolver,
+            http_client=http_client,
+        )
+        if not pre_ok:
+            return 1, pre
+
+        db_name = pre["db_name"]
+        cleaned_owner = pre["cleaned_owner"]
+        conn_row = pre["conn_row"]
+        bridge_cal_id = pre["bridge_cal_id"]
+        bridge_gcal_backend = pre["bridge_gcal_backend"]
+        has_read = pre["has_read"]
+        has_write = pre["has_write"]
+        cal_hint = _mask_calendar_id(bridge_cal_id)
+        pinned_target = PinnedTrackerTarget(
+            oauth_client_id=conn_row.oauth_client_id,
+            provider_account_id=conn_row.provider_account_id,
+            auth_epoch=conn_row.auth_epoch,
+            calendar_id=bridge_cal_id,
+        )
+
+        checks: list[dict[str, Any]] = [
+            _make_check(
+                "bridge_precheck",
+                "passed",
+                "运行中研究桥可达，属主绑定账号与目标财报子日历均核对一致",
+                bridge_reachable=True,
+                account_matched=True,
+                calendar_id_matched=True,
+            ),
+            _make_check(
+                "owner_read_scope",
+                "passed" if has_read else "failed",
+                "属主连接已具备 Google 日历只读权限"
+                if has_read
+                else "属主连接缺少 Google 日历基础只读权限",
+            ),
+        ]
+
+        if not has_write:
+            missing_reason = (
+                "财报日历属主尚未显式授予日历写入权限，请在「设置 → 集成 → Google 日历」"
+                "额外授予财报日历写入权限后再运行 prod-write-roundtrip"
+            )
+            checks.append(_make_check("owner_write_authorized", "failed", missing_reason))
+            return 1, {
+                "ok": False,
+                "command": "prod-write-roundtrip",
+                "database_name": db_name,
+                "owner_id": cleaned_owner,
+                "calendar_hint": cal_hint,
+                "has_read_scope": has_read,
+                "has_write_scope": False,
+                "error": "tracker_calendar_write_scope_missing",
+                "checks": checks,
+            }
+
+        checks.append(
+            _make_check(
+                "owner_write_authorized",
+                "passed",
+                "属主连接已显式获授财报日历写入权限",
+            )
+        )
+
+        ref_now = now_et or datetime.now(_ET)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=_ET)
+        else:
+            ref_now = ref_now.astimezone(_ET)
+
+        run_hex = uuid4().hex[:10]
+        probe_day = (ref_now.date() + timedelta(days=2)).isoformat()
+        window_start = f"{(ref_now.date() + timedelta(days=1)).isoformat()}T00:00:00Z"
+        window_end = f"{(ref_now.date() + timedelta(days=4)).isoformat()}T23:59:59Z"
+
+        # Record unique markers & fixed target calendar BEFORE any create call (Item 5)
+        rec_new = _ProbeEventRecord(
+            label="new_marker",
+            probe_token=f"PROBE-{run_hex}-NEW",
+            probe_tag=f"[PROBE-{run_hex}-NEW]",
+            expected_desc_marker=TRACKER_GCAL_MARKER,
+            calendar_id=bridge_cal_id,
+            calendar_hint=cal_hint,
+        )
+        rec_legacy_en = _ProbeEventRecord(
+            label="legacy_scanned_en",
+            probe_token=f"PROBE-{run_hex}-LEN",
+            probe_tag=f"[PROBE-{run_hex}-LEN]",
+            expected_desc_marker="Scanned ",
+            calendar_id=bridge_cal_id,
+            calendar_hint=cal_hint,
+        )
+        rec_legacy_zh = _ProbeEventRecord(
+            label="legacy_scanned_zh",
+            probe_token=f"PROBE-{run_hex}-LZH",
+            probe_tag=f"[PROBE-{run_hex}-LZH]",
+            expected_desc_marker="扫描日期：",
+            calendar_id=bridge_cal_id,
+            calendar_hint=cal_hint,
+        )
+        all_records = [rec_new, rec_legacy_en, rec_legacy_zh]
+
+        eff_attempts = max(1, int(uncertain_create_readback_attempts))
+        eff_delay = max(0.0, float(uncertain_create_retry_delay_s))
+
+        def _record_verified_id(rec: _ProbeEventRecord, eid: str) -> None:
+            if eid not in rec.verified_event_ids:
+                rec.verified_event_ids.append(eid)
+            if not rec.event_id:
+                rec.event_id = eid
+            rec.verified_id = True
+
+        async def _discover_and_verify_all_hits(
+            rec: _ProbeEventRecord, *, attempts: int = 1
+        ) -> tuple[bool, list[str], str]:
+            """Run bounded paginated marker recovery and verify EVERY candidate via ``get_event``."""
+            for attempt in range(max(1, attempts)):
+                complete, found_ids, truncated = await _recover_probe_event_ids_by_marker(
+                    owner_id=cleaned_owner,
+                    pinned_target=pinned_target,
+                    probe_token=rec.probe_token,
+                    probe_tag=rec.probe_tag,
+                    window_start=window_start,
+                    window_end=window_end,
+                    google_client=google_client,
+                    oauth_client=oauth_client,
+                )
+                if truncated:
+                    rec.last_status = "recovery_search_truncated"
+                    return False, [], "按标记找回时发生翻页截断，无法确认是否存在残留"
+                if not complete:
+                    rec.last_status = "recovery_search_failed"
+                    return False, [], "按完整标记检索失败或固定目标已变更，无法确认是否存在残留"
+                if found_ids:
+                    verified_hits: list[str] = []
+                    for cid in found_ids:
+                        v_ok, v_rsn = await _readback_verify_probe_event(
+                            owner_id=cleaned_owner,
+                            pinned_target=pinned_target,
+                            event_id=cid,
+                            probe_tag=rec.probe_tag,
+                            expected_desc_marker=rec.expected_desc_marker,
+                            google_client=google_client,
+                            oauth_client=oauth_client,
+                        )
+                        if v_ok:
+                            _record_verified_id(rec, cid)
+                            verified_hits.append(cid)
+                        elif v_rsn != "not_found":
+                            rec.last_status = f"readback_verify_failed:{v_rsn}"
+                            return False, verified_hits, f"命中事件读回核对未通过（{v_rsn}）"
+                    if verified_hits:
+                        return True, verified_hits, "recovered_and_verified"
+                if attempt + 1 < max(1, attempts) and eff_delay > 0:
+                    await asyncio.sleep(eff_delay)
+            return True, [], "not_found_after_bounded_readbacks"
+
+        async def _verify_and_delete_all(rec: _ProbeEventRecord) -> tuple[bool, str]:
+            """Always run full paginated marker recovery + per-hit ``get_event`` verification
+            for every sample (canonical, legacy EN, legacy ZH, and cleanup retries), delete
+            ALL readback-verified event IDs through the pinned executor, and confirm
+            disappearance via explicit 404/410 on ``get_event`` + paginated ``list_events``.
+            """
+            attempts = eff_attempts if (rec.create_uncertain and not rec.verified_event_ids) else 1
+            disc_ok, _, disc_rsn = await _discover_and_verify_all_hits(
+                rec, attempts=attempts
+            )
+            if not disc_ok:
+                return False, disc_rsn
+            if not rec.verified_event_ids:
+                if rec.create_uncertain:
+                    rec.delete_confirmed_gone = True
+                    rec.last_status = f"not_created_after_{attempts}_readbacks"
+                    return True, f"经 {attempts} 次完整读回核验确认未创建临时日程"
+                rec.last_status = "unverified_event_id"
+                return False, "事件 ID 未通过读回标记核对，已拒绝删除"
+
+            if not rec.verified_id or not rec.verified_event_ids:
+                rec.last_status = "unverified_event_id"
+                return False, "事件 ID 未通过读回标记核对，已拒绝删除"
+
+            # Delete EVERY readback-verified event ID through the SAME pinned official MCP executor
+            for eid in list(rec.verified_event_ids):
+                del_payload, del_cal = await execute_tracker_calendar_official_mcp(
+                    owner_id=cleaned_owner,
+                    operation="delete_event",
+                    arguments={"event_id": eid},
+                    google_client=google_client,
+                    oauth_client=oauth_client,
+                    now_et=ref_now,
+                    pinned_target=pinned_target,
+                    expected_summary_marker=rec.probe_tag,
+                    expected_description_marker=rec.expected_desc_marker,
+                )
+                del_status = str(del_payload.get("status") or "")
+                if del_status == "connection_changed":
+                    rec.last_status = "connection_changed_during_delete"
+                    return False, "删除前复核发现财报日历连接已变化，已拒绝删除"
+                if del_status == "pinned_target_mismatch":
+                    rec.last_status = "pinned_target_mismatch_during_delete"
+                    return False, "删除前固定目标（连接、授权代次或子日历）已发生变化，已拒绝删除"
+                if del_cal and del_cal != rec.calendar_id:
+                    rec.last_status = "target_calendar_changed_during_delete"
+                    return False, "删除阶段目标子日历发生变化，结果不确定"
+                if del_payload.get("ok") is not True and del_status != "event_not_found":
+                    rec.last_status = f"delete_failed:{del_status}"
+                    return False, f"删除失败（status={del_status}）"
+
+            gone_ok, gone_rsn = await _confirm_probe_events_gone(
+                owner_id=cleaned_owner,
+                pinned_target=pinned_target,
+                event_ids=rec.verified_event_ids,
+                probe_token=rec.probe_token,
+                probe_tag=rec.probe_tag,
+                window_start=window_start,
+                window_end=window_end,
+                google_client=google_client,
+                oauth_client=oauth_client,
+            )
+            if not gone_ok:
+                rec.last_status = f"still_present_or_uncertain:{gone_rsn}"
+                return False, f"删除后读回核验未确认彻底消失（{gone_rsn}）"
+            rec.delete_confirmed_gone = True
+            rec.last_status = "deleted_and_confirmed_gone"
+            return True, f"已删除 {len(rec.verified_event_ids)} 条核对过的测试日程并经读回确认彻底消失"
+
+        create_ok = False
+        list_query_ok = False
+        bridge_readback_ok = False
+        delete_new_ok = False
+        legacy_en_delete_ok = False
+        legacy_zh_delete_ok = False
+
+        try:
+            # B2.1: Create canonical-marker event via pinned official MCP executor, then READ BACK by ID!
+            rec_new.create_attempted = True
+            try:
+                insert_payload, insert_cal = await execute_tracker_calendar_official_mcp(
+                    owner_id=cleaned_owner,
+                    operation="insert_event",
+                    arguments={
+                        "summary": f"Dalton Probe (PROBE) Earnings — {rec_new.probe_tag} [BMO]",
+                        "description": f"https://probe.local/{rec_new.probe_tag}",
+                        "start": {"dateTime": f"{probe_day}T08:00:00", "timeZone": "America/New_York"},
+                        "end": {"dateTime": f"{probe_day}T08:30:00", "timeZone": "America/New_York"},
+                    },
+                    google_client=google_client,
+                    oauth_client=oauth_client,
+                    now_et=ref_now,
+                    pinned_target=pinned_target,
+                )
+            except Exception as exc:
+                insert_payload = {"ok": False, "status": f"exception:{type(exc).__name__}"}
+                insert_cal = ""
+                rec_new.create_uncertain = True
+
+            created = insert_payload.get("data") if insert_payload.get("ok") is True else None
+            raw_cid = str(created.get("id") or "").strip() if isinstance(created, Mapping) else ""
+            if raw_cid and (not insert_cal or insert_cal == rec_new.calendar_id):
+                rb_ok, rb_rsn = await _readback_verify_probe_event(
+                    owner_id=cleaned_owner,
+                    pinned_target=pinned_target,
+                    event_id=raw_cid,
+                    probe_tag=rec_new.probe_tag,
+                    expected_desc_marker=rec_new.expected_desc_marker,
+                    google_client=google_client,
+                    oauth_client=oauth_client,
+                )
+                if rb_ok:
+                    _record_verified_id(rec_new, raw_cid)
+                    create_ok = True
+                    create_reason = (
+                        f"已通过官方 MCP 创建限定测试日程 {rec_new.probe_tag} 并经 get_event 读回核对一致"
+                    )
+                else:
+                    rec_new.create_uncertain = True
+                    create_reason = f"创建返回 ID 经 get_event 读回核对未通过（{rb_rsn}），拒绝按未核对 ID 删除"
+            else:
+                rec_new.create_uncertain = True
+                if insert_payload.get("status") == "elicitation_required":
+                    create_reason = "官方 MCP create_event 触发交互确认拦截（请评估启动预案 A）"
+                elif insert_payload.get("status") == "pinned_target_mismatch":
+                    create_reason = "创建前固定目标（连接、授权代次或子日历）已发生变化，执行器已拒绝写入"
+                else:
+                    create_reason = (
+                        f"创建限定测试日程失败或结果不明（status={insert_payload.get('status')}）"
+                    )
+
+            checks.append(
+                _make_check(
+                    "write_roundtrip_create",
+                    "passed" if create_ok else "failed",
+                    create_reason,
+                    probe_tag=rec_new.probe_tag,
+                    calendar_hint=cal_hint,
+                    readback_verified=rec_new.verified_id,
+                )
+            )
+
+            # B2.2: Paginated list_events(fullText) match on pinned target calendar
+            if create_ok and rec_new.event_id:
+                ok_q, found_q, trunc_q = await _recover_probe_event_ids_by_marker(
+                    owner_id=cleaned_owner,
+                    pinned_target=pinned_target,
+                    probe_token=rec_new.probe_token,
+                    probe_tag=rec_new.probe_tag,
+                    window_start=window_start,
+                    window_end=window_end,
+                    google_client=google_client,
+                    oauth_client=oauth_client,
+                )
+                for extra_id in found_q:
+                    if extra_id not in rec_new.verified_event_ids:
+                        v_ok, _ = await _readback_verify_probe_event(
+                            owner_id=cleaned_owner,
+                            pinned_target=pinned_target,
+                            event_id=extra_id,
+                            probe_tag=rec_new.probe_tag,
+                            expected_desc_marker=rec_new.expected_desc_marker,
+                            google_client=google_client,
+                            oauth_client=oauth_client,
+                        )
+                        if v_ok:
+                            _record_verified_id(rec_new, extra_id)
+                list_query_ok = ok_q and (not trunc_q) and (rec_new.event_id in found_q)
+                checks.append(
+                    _make_check(
+                        "write_roundtrip_list_query",
+                        "passed" if list_query_ok else "failed",
+                        "官方 MCP list_events(fullText) 精确查回临时测试日程"
+                        if list_query_ok
+                        else "list_events(fullText) 未完整命中临时测试日程",
+                    )
+                )
+            else:
+                checks.append(
+                    _make_check(
+                        "write_roundtrip_list_query",
+                        "failed",
+                        "前置创建或读回核对未通过，跳过 fullText 查回",
+                    )
+                )
+
+            # B2.3: Cross-channel read-back via RUNNING research bridge restricted gws env
+            if create_ok and rec_new.event_id:
+                readback_reason = ""
+                try:
+                    if bridge_get_event_fn is not None:
+                        bridge_ev = await bridge_get_event_fn(event_id=rec_new.event_id)
+                    else:
+                        bridge_ev = await fetch_bridge_legacy_gws_event(
+                            event_id=rec_new.event_id,
+                            bridge_url=bridge_url,
+                            admin_token=bridge_admin_token,
+                            http_client=http_client,
+                        )
+                except Exception as exc:
+                    bridge_ev = None
+                    readback_reason = f"运行中研究桥 gws 读回异常：{type(exc).__name__}"
+
+                if isinstance(bridge_ev, Mapping):
+                    b_id = str(bridge_ev.get("id") or "").strip()
+                    b_summary = str(bridge_ev.get("summary") or "")
+                    b_desc = str(bridge_ev.get("description") or "")
+                    bridge_readback_ok = (
+                        b_id == rec_new.event_id
+                        and rec_new.probe_tag in b_summary
+                        and TRACKER_GCAL_MARKER in b_desc
+                    )
+                    readback_reason = (
+                        "运行中研究桥（受限 gws 子进程环境）按同一 Event.id 精确读回测试日程且标题与标记一致"
+                        if bridge_readback_ok
+                        else "运行中研究桥读回内容与官方 MCP 创建结果不一致"
+                    )
+                elif not readback_reason:
+                    readback_reason = "运行中研究桥 POST /internal/tracker-calendar/legacy-gws (get_event) 读回失败"
+                checks.append(
+                    _make_check(
+                        "cross_channel_bridge_gws_readback",
+                        "passed" if bridge_readback_ok else "failed",
+                        readback_reason,
+                    )
+                )
+            else:
+                checks.append(
+                    _make_check(
+                        "cross_channel_bridge_gws_readback",
+                        "failed",
+                        "前置创建或读回核对未通过，跳过运行中研究桥跨通道读回",
+                    )
+                )
+
+            # B2.4: Delete verified canonical-marker event(s) and confirm gone via read-back
+            if rec_new.verified_event_ids or rec_new.create_uncertain:
+                delete_new_ok, del_new_reason = await _verify_and_delete_all(rec_new)
+                if not create_ok:
+                    delete_new_ok = False
+                checks.append(
+                    _make_check(
+                        "write_roundtrip_delete_new_marker",
+                        "passed" if delete_new_ok else "failed",
+                        f"新标记测试日程：{del_new_reason}",
+                    )
+                )
+            else:
+                checks.append(
+                    _make_check(
+                        "write_roundtrip_delete_new_marker",
+                        "failed",
+                        "未获得经读回核对的测试日程 ID，无法验证新标记删除",
+                    )
+                )
+
+            # B2.5a & B2.5b: TWO SEPARATE legacy-marker test events ("Scanned " & "扫描日期：")
+            # Created through the EXACT SAME pinned execute_tracker_calendar_official_mcp executor!
+            async def _run_legacy_marker_case(
+                rec: _ProbeEventRecord,
+                *,
+                check_name: str,
+                description: str,
+                start_hm: str,
+                end_hm: str,
+                desc_label: str,
+            ) -> bool:
+                rec.create_attempted = True
+                try:
+                    ins_payload, ins_cal = await execute_tracker_calendar_official_mcp(
+                        owner_id=cleaned_owner,
+                        operation="insert_event",
+                        arguments={
+                            "summary": f"Dalton Probe (PROBE) Earnings — {rec.probe_tag} [BMO]",
+                            "description": description,
+                            "start": {
+                                "dateTime": f"{probe_day}T{start_hm}:00",
+                                "timeZone": "America/New_York",
+                            },
+                            "end": {
+                                "dateTime": f"{probe_day}T{end_hm}:00",
+                                "timeZone": "America/New_York",
+                            },
+                        },
+                        google_client=google_client,
+                        oauth_client=oauth_client,
+                        now_et=ref_now,
+                        pinned_target=pinned_target,
+                        preserve_legacy_description=True,
+                    )
+                except Exception as exc:
+                    ins_payload = {"ok": False, "status": f"exception:{type(exc).__name__}"}
+                    ins_cal = ""
+                    rec.create_uncertain = True
+
+                ins_status = str(ins_payload.get("status") or "")
+                ins_data = ins_payload.get("data") if ins_payload.get("ok") is True else None
+                raw_returned_id = (
+                    str(ins_data.get("id") or "").strip()
+                    if isinstance(ins_data, Mapping)
+                    else ""
+                )
+
+                if ins_status == "elicitation_required":
+                    rec.create_uncertain = True
+                    checks.append(
+                        _make_check(
+                            check_name,
+                            "failed",
+                            f"创建历史标记（{desc_label}）测试日程触发交互确认拦截（请评估启动预案 A）",
+                        )
+                    )
+                    return False
+                if ins_status == "pinned_target_mismatch":
+                    rec.create_uncertain = True
+                    checks.append(
+                        _make_check(
+                            check_name,
+                            "failed",
+                            f"历史标记（{desc_label}）创建前固定目标已变更，执行器已拒绝写入",
+                        )
+                    )
+                    return False
+
+                # ALWAYS read back by ID on pinned target calendar before accepting the event ID!
+                if raw_returned_id and (not ins_cal or ins_cal == rec.calendar_id):
+                    rb_ok, rb_rsn = await _readback_verify_probe_event(
+                        owner_id=cleaned_owner,
+                        pinned_target=pinned_target,
+                        event_id=raw_returned_id,
+                        probe_tag=rec.probe_tag,
+                        expected_desc_marker=rec.expected_desc_marker,
+                        google_client=google_client,
+                        oauth_client=oauth_client,
+                    )
+                    if rb_ok:
+                        _record_verified_id(rec, raw_returned_id)
+                    else:
+                        rec.create_uncertain = True
+                        checks.append(
+                            _make_check(
+                                check_name,
+                                "failed",
+                                f"历史标记（{desc_label}）创建返回 ID 经读回核对未通过（{rb_rsn}），已拒绝直接删除",
+                            )
+                        )
+                        return False
+                else:
+                    rec.create_uncertain = True
+                    checks.append(
+                        _make_check(
+                            check_name,
+                            "failed",
+                            f"创建历史标记（{desc_label}）测试日程失败或未返回有效事件 ID（status={ins_status}）",
+                        )
+                    )
+                    return False
+
+                del_ok, del_reason = await _verify_and_delete_all(rec)
+                checks.append(
+                    _make_check(
+                        check_name,
+                        "passed" if del_ok else "failed",
+                        f"历史标记（{desc_label}）独立测试日程：{del_reason}",
+                    )
+                )
+                return del_ok
+
+            legacy_en_delete_ok = await _run_legacy_marker_case(
+                rec_legacy_en,
+                check_name="write_roundtrip_legacy_marker_en_delete",
+                description=f"https://probe.local/{rec_legacy_en.probe_tag}\nScanned {ref_now.date().isoformat()}",
+                start_hm="08:30",
+                end_hm="09:00",
+                desc_label="Scanned ",
+            )
+            legacy_zh_delete_ok = await _run_legacy_marker_case(
+                rec_legacy_zh,
+                check_name="write_roundtrip_legacy_marker_zh_delete",
+                description=f"来源：IR\n扫描日期：{ref_now.date().isoformat()}",
+                start_hm="09:00",
+                end_hm="09:30",
+                desc_label="扫描日期：",
+            )
+        finally:
+            # Guaranteed fail-closed cleanup & recovery pass for EVERY attempted probe record
+            uncleaned: list[dict[str, Any]] = []
+            for rec in all_records:
+                if not rec.create_attempted or rec.delete_confirmed_gone:
+                    continue
+                try:
+                    ok_c, reason_c = await _verify_and_delete_all(rec)
+                except Exception as exc:
+                    ok_c = False
+                    reason_c = f"cleanup_exception:{type(exc).__name__}"
+                if not ok_c or not rec.delete_confirmed_gone:
+                    uncleaned.append(
+                        {
+                            "label": rec.label,
+                            "marker": rec.probe_tag,
+                            "event_ids": (
+                                list(rec.verified_event_ids)
+                                if rec.verified_event_ids
+                                else ["<unknown: search by marker>"]
+                            ),
+                            "event_id": rec.event_id or "<unknown: search by marker>",
+                            "calendar_hint": rec.calendar_hint,
+                            "status": rec.last_status or reason_c,
+                            "recovery_action": (
+                                f"在目标财报子日历（尾号 {rec.calendar_hint}）按完整标题标记 {rec.probe_tag} "
+                                "核对并手工删除该测试日程"
+                            ),
+                        }
+                    )
+
+        cleanup_verified = len(uncleaned) == 0
+        checks.append(
+            _make_check(
+                "write_roundtrip_cleanup_verified",
+                "passed" if cleanup_verified else "failed",
+                "全部临时测试日程已删除并经读回确认零残留"
+                if cleanup_verified
+                else f"存在 {len(uncleaned)} 条测试日程未确认清理干净，请按 recovery_info 排查",
+                uncleaned_count=len(uncleaned),
+            )
+        )
+
+        write_ok = (
+            has_read
+            and has_write
+            and create_ok
+            and list_query_ok
+            and bridge_readback_ok
+            and delete_new_ok
+            and legacy_en_delete_ok
+            and legacy_zh_delete_ok
+            and cleanup_verified
+            and all(c["ok"] for c in checks)
+        )
+
+        out_payload: dict[str, Any] = {
+            "ok": write_ok,
+            "command": "prod-write-roundtrip",
+            "database_name": db_name,
+            "owner_id": cleaned_owner,
+            "calendar_hint": cal_hint,
+            "bridge_gcal_backend": bridge_gcal_backend,
+            "has_read_scope": has_read,
+            "has_write_scope": has_write,
+            "write_roundtrip": {
+                "ok": write_ok,
+                "create_ok": create_ok,
+                "list_query_ok": list_query_ok,
+                "bridge_readback_ok": bridge_readback_ok,
+                "delete_new_ok": delete_new_ok,
+                "legacy_en_delete_ok": legacy_en_delete_ok,
+                "legacy_zh_delete_ok": legacy_zh_delete_ok,
+                "cleanup_verified": cleanup_verified,
+            },
+            "checks": checks,
+        }
+        if uncleaned:
+            out_payload["recovery_info"] = uncleaned
+        return (0 if write_ok else 1), out_payload
+
+
+# ---------------------------------------------------------------------------
+# Switchover drain (drain)
+# ---------------------------------------------------------------------------
 
 
 async def run_drain(
@@ -812,7 +2573,12 @@ async def run_drain(
 ) -> tuple[int, dict[str, Any]]:
     """Poll until target automation executions (and mail prepare + image worker locks) drain, or exit 2 on timeout."""
     if target not in ("calendar", "mail"):
-        return 1, {"ok": False, "command": "drain", "error": f"invalid target: {target}"}
+        return 1, {
+            "ok": False,
+            "command": "drain",
+            "error": f"invalid target: {target}",
+            "checks": [_make_check("drain_target", "failed", f"不支持的排空目标：{target}")],
+        }
 
     ids = [str(aid).strip() for aid in automation_ids if str(aid).strip()]
     if not ids:
@@ -821,6 +2587,9 @@ async def run_drain(
             "command": "drain",
             "target": target,
             "error": "no target automation IDs configured",
+            "checks": [
+                _make_check("drain_automation_ids", "failed", "未配置目标自动化任务 ID")
+            ],
         }
 
     db_name = _configured_pool_database_name()
@@ -845,6 +2614,9 @@ async def run_drain(
                 "database_name": db_name,
                 "drained": False,
                 "error": str(exc),
+                "checks": [
+                    _make_check("host_mail_locks_idle", "failed", f"宿主机锁配置不可读：{exc}")
+                ],
             }
 
     counter = count_running_fn or _count_running_executions
@@ -852,6 +2624,30 @@ async def run_drain(
     sleep_s = max(0.05, float(poll_interval))
     running_count = 0
     active_locks: list[str] = []
+
+    def _build_drain_checks(rc_count: int, locks: list[str]) -> list[dict[str, Any]]:
+        out = [
+            _make_check(
+                "automation_executions_idle",
+                "passed" if rc_count == 0 else "failed",
+                "在途自动化执行已全部结案（running=0）"
+                if rc_count == 0
+                else f"排空超时，仍有 {rc_count} 条自动化执行处于 running 状态",
+                running_count=rc_count,
+            )
+        ]
+        if target == "mail":
+            out.append(
+                _make_check(
+                    "host_mail_locks_idle",
+                    "passed" if not locks else "failed",
+                    "宿主机晨晚报准备锁与图片工作锁均已空闲"
+                    if not locks
+                    else f"排空超时，仍有活跃宿主机锁：{', '.join(locks)}",
+                    active_locks=list(locks),
+                )
+            )
+        return out
 
     async def _poll_loop() -> tuple[int, dict[str, Any]]:
         nonlocal running_count, active_locks
@@ -879,6 +2675,21 @@ async def run_drain(
                         "database_name": db_name,
                         "drained": False,
                         "error": str(exc),
+                        "checks": [
+                            _make_check(
+                                "automation_executions_idle",
+                                "passed" if running_count == 0 else "failed",
+                                "在途自动化执行已全部结案（running=0）"
+                                if running_count == 0
+                                else f"当前仍有 {running_count} 条自动化执行运行中",
+                                running_count=running_count,
+                            ),
+                            _make_check(
+                                "host_mail_locks_idle",
+                                "failed",
+                                f"宿主机锁文件检查失败：{exc}",
+                            ),
+                        ],
                     }
             else:
                 active_locks = []
@@ -892,6 +2703,7 @@ async def run_drain(
                     "drained": True,
                     "running_count": 0,
                     "active_locks": [],
+                    "checks": _build_drain_checks(0, []),
                 }
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -903,6 +2715,7 @@ async def run_drain(
                     "drained": False,
                     "running_count": running_count,
                     "active_locks": active_locks,
+                    "checks": _build_drain_checks(running_count, active_locks),
                 }
             await asyncio.sleep(min(sleep_s, remaining))
 
@@ -927,1214 +2740,6 @@ def _resolve_drain_automation_ids(target: str, explicit: Sequence[str] | None) -
         if val:
             ids.append(val)
     return ids
-
-
-def _parse_allowed_test_calendar_ids(
-    cli_values: Sequence[str] | None,
-) -> set[str]:
-    out: set[str] = set()
-    for item in cli_values or ():
-        for part in str(item or "").split(","):
-            cleaned = part.strip()
-            if cleaned:
-                out.add(cleaned)
-    raw_env = os.getenv("DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS", "")
-    for part in raw_env.split(","):
-        cleaned = part.strip()
-        if cleaned:
-            out.add(cleaned)
-    return out
-
-
-async def _query_current_database(*, conn: Any = None) -> str:
-    from psycopg.rows import dict_row
-
-    from src.server.database.pool import get_db_connection
-
-    async with get_db_connection(conn) as owned:
-        async with owned.cursor(row_factory=dict_row) as cur:
-            await cur.execute("SELECT current_database() AS db")
-            row = await cur.fetchone()
-            return str(row["db"]).strip() if row and row.get("db") else ""
-
-
-def _build_session_headers(
-    session_bearer: str | None = None,
-    session_cookie: str | None = None,
-) -> dict[str, str]:
-    headers: dict[str, str] = {}
-    if session_bearer and str(session_bearer).strip():
-        headers["Authorization"] = f"Bearer {str(session_bearer).strip()}"
-    if session_cookie and str(session_cookie).strip():
-        headers["Cookie"] = str(session_cookie).strip()
-    return headers
-
-
-async def _verify_backend_session_and_calendar(
-    *,
-    backend_url: str,
-    owner_id: str,
-    expected_calendar_id: str,
-    session_bearer: str | None = None,
-    session_cookie: str | None = None,
-    http_client: Any = None,
-    timeout_s: float = 20.0,
-) -> tuple[bool, dict[str, Any]]:
-    """Call ``GET /api/v1/dalton/integrations`` on the target backend BEFORE any mutation
-    to verify the authenticated session user equals ``owner_id`` and the backend's
-    ``google/calendar`` connection matches ``expected_calendar_id``.
-    """
-    import httpx
-
-    base = str(backend_url or "").strip().rstrip("/")
-    if not base:
-        return False, {"reason": "backend_url_required"}
-    url = f"{base}/api/v1/dalton/integrations"
-    headers = _build_session_headers(session_bearer, session_cookie)
-    timeout_cfg = httpx.Timeout(
-        connect=min(5.0, timeout_s),
-        read=timeout_s,
-        write=min(10.0, timeout_s),
-        pool=min(5.0, timeout_s),
-    )
-    try:
-        if http_client is not None:
-            resp = await http_client.get(url, headers=headers, timeout=timeout_cfg)
-        else:
-            async with httpx.AsyncClient(timeout=timeout_cfg, trust_env=False) as owned:
-                resp = await owned.get(url, headers=headers)
-        try:
-            body = resp.json()
-        except ValueError:
-            return False, {"reason": "integrations_non_json", "http_status": resp.status_code}
-    except Exception as exc:
-        return False, {"reason": f"integrations_request_failed:{type(exc).__name__}"}
-
-    if resp.status_code != 200 or not isinstance(body, dict):
-        return False, {
-            "reason": "integrations_get_failed",
-            "http_status": resp.status_code,
-        }
-
-    session_user = str(body.get("user_id") or "").strip()
-    if not session_user:
-        return False, {"reason": "session_user_id_missing_in_integrations_response"}
-    if session_user.lower() == PROD_TRACKER_CALENDAR_OWNER_ID.lower():
-        return False, {"reason": "backend_session_belongs_to_prod_owner"}
-    if session_user.lower() != owner_id.strip().lower():
-        return False, {
-            "reason": "backend_session_user_mismatch",
-            "session_user_id": session_user,
-            "expected_owner_id": owner_id,
-        }
-
-    connections = body.get("connections")
-    if not isinstance(connections, list):
-        return False, {"reason": "backend_connections_missing"}
-    gcal_conn = next(
-        (
-            c
-            for c in connections
-            if isinstance(c, Mapping)
-            and str(c.get("provider") or "").lower() == "google"
-            and str(c.get("service") or "").lower() == "calendar"
-        ),
-        None,
-    )
-    if gcal_conn is None:
-        return False, {"reason": "backend_google_calendar_connection_not_found"}
-
-    prefs = gcal_conn.get("preferences") if isinstance(gcal_conn.get("preferences"), Mapping) else {}
-    backend_cal_id = str(prefs.get("tracker_calendar_id") or "").strip()
-    if not backend_cal_id:
-        return False, {"reason": "backend_connection_missing_tracker_calendar_id"}
-    if backend_cal_id != expected_calendar_id:
-        return False, {
-            "reason": "backend_connection_calendar_mismatch",
-        }
-    return True, {
-        "session_user_id": session_user,
-        "calendar_matched": True,
-    }
-
-
-def _validate_drill_calendar_policy(
-    *,
-    allowed_test_calendar_ids: Sequence[str] | None,
-    target_calendar_id: str | None = None,
-) -> list[str]:
-    """Fail-closed validation shared across drill pre-checks, fixture setup, and backend guard."""
-    reasons: list[str] = []
-    prod_cal = os.getenv("DALTON_PROD_GCAL_CALENDAR_ID", "").strip()
-    if not prod_cal:
-        reasons.append(
-            "DALTON_PROD_GCAL_CALENDAR_ID must be configured to exclude the production calendar"
-        )
-    if allowed_test_calendar_ids is None:
-        raw_env = os.getenv("DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS", "")
-        allowlist = _parse_allowed_test_calendar_ids([raw_env])
-    else:
-        allowlist = _parse_allowed_test_calendar_ids(allowed_test_calendar_ids)
-    if not allowlist:
-        reasons.append(
-            "at least one registered test calendar ID must be provided via "
-            "--allowed-test-calendar-id or DALTON_DRILL_ALLOWED_TEST_CALENDAR_IDS"
-        )
-    if prod_cal and prod_cal in allowlist:
-        reasons.append(
-            "DALTON_PROD_GCAL_CALENDAR_ID must not appear in the test calendar allowlist"
-        )
-    if target_calendar_id is not None:
-        cleaned = str(target_calendar_id or "").strip()
-        if not cleaned:
-            reasons.append(
-                "effective tracker calendar ID is empty (set preferences.tracker_calendar_id or DALTON_GCAL_CALENDAR_ID)"
-            )
-        else:
-            if prod_cal and cleaned == prod_cal:
-                reasons.append(
-                    "effective tracker calendar ID matches DALTON_PROD_GCAL_CALENDAR_ID"
-                )
-            if allowlist and cleaned not in allowlist:
-                reasons.append(
-                    "effective tracker calendar ID is not in the registered test calendar allowlist"
-                )
-    return reasons
-
-
-async def _resolve_drill_workspace_backend(
-    workspace_id: str,
-    *,
-    user_id: str,
-) -> Any | None:
-    """Resolve the tracker workspace ``SandboxBackend``, initializing ``WorkspaceManager`` if needed."""
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.core.paths import SandboxLayout
-    from src.server.database.workspace import get_workspace
-    from src.server.services.workspace_manager import WorkspaceManager
-
-    try:
-        workspace_manager = WorkspaceManager.get_instance()
-    except ValueError:
-        from ptc_agent.config import ConfigContext, load_from_files
-        from scripts.dalton import bridge_subprocess_env
-
-        pre_load_env = dict(os.environ)
-        try:
-            agent_config = await load_from_files(context=ConfigContext.SDK)
-        finally:
-            bridge_subprocess_env.scrub_post_dotenv_import_env(
-                os.environ,
-                pre_load_env,
-                extra_preserve_keys=frozenset(pre_load_env.keys()),
-            )
-        workspace_manager = WorkspaceManager.get_instance(config=agent_config)
-
-    session = await workspace_manager.get_session_for_workspace(
-        str(workspace_id), user_id=user_id
-    )
-    if not hasattr(session, "sandbox") or session.sandbox is None:
-        return None
-    row = await get_workspace(str(workspace_id)) or {}
-    dir_name = row.get("dir_name")
-    layout = SandboxLayout(session.sandbox.working_dir).for_workspace(dir_name)
-    return SandboxBackend(session.sandbox, layout.workspace)
-
-
-async def _seed_and_verify_drill_fixtures(
-    *,
-    owner_id: str,
-    conn_row: Any,
-    effective_calendar_id: str,
-    allowed_test_calendar_ids: Sequence[str] | None = None,
-    google_client: Any = None,
-    workspace_backend_resolver: Any = None,
-    conn: Any = None,
-) -> tuple[bool, dict[str, Any]]:
-    """Create and verify ALL 4 drill fixtures strictly BEFORE calling disconnect:
-      1. Validate calendar isolation policy + resolve automation workspace & backend FIRST
-      2. Seed private test thread + turn 0/1 + ``thread_search_turns`` + ``dalton_thread_integration_touches``
-      3. Create & verify managed tracker calendar event + non-tracker kept event on ``effective_calendar_id``
-      4. Seed & verify tracker workspace ``watchlist.json`` & ``scans/<today>/apply.json`` (cleaning up
-         created remote events on any post-creation failure so no orphan test events remain).
-    """
-    from psycopg.rows import dict_row
-    from psycopg.types.json import Jsonb
-
-    from src.dalton.database import user_integrations as integrations_db
-    from src.dalton.integrations.google_calendar import (
-        build_google_list_events_args,
-        get_google_calendar_client,
-    )
-    from src.dalton.integrations.tracker_calendar import (
-        TRACKER_GCAL_MARKER,
-        TRACKER_WATCHLIST_REL_PATH,
-        _extract_mcp_events,
-        _extract_mcp_single_event,
-        _resolve_tracker_workspace_id,
-        is_valid_tracker_automation_id,
-        normalize_tracker_event,
-    )
-    from src.dalton.settings import get_tracker_calendar_automation_id
-    from src.server.database.pool import get_db_connection
-
-    policy_errors = _validate_drill_calendar_policy(
-        allowed_test_calendar_ids=allowed_test_calendar_ids,
-        target_calendar_id=effective_calendar_id,
-    )
-    if policy_errors:
-        return False, {"reason": "drill_calendar_policy_failed", "reasons": policy_errors}
-
-    decrypted = await integrations_db.get_connection(
-        owner_id, "google", "calendar", decrypt_tokens=True, conn=conn
-    )
-    access_token = decrypted.access_token if decrypted is not None else getattr(conn_row, "access_token", None)
-    if not access_token:
-        return False, {"reason": "drill_missing_access_token_for_fixture_setup"}
-
-    # Step 1: Resolve tracker workspace & backend BEFORE creating any remote events.
-    automation_id = get_tracker_calendar_automation_id()
-    if not is_valid_tracker_automation_id(automation_id):
-        return False, {"reason": "drill_tracker_automation_id_unconfigured"}
-    assert automation_id is not None
-    tracker_ws_id = await _resolve_tracker_workspace_id(automation_id, conn=conn)
-    if not tracker_ws_id:
-        return False, {"reason": "drill_tracker_workspace_not_found"}
-
-    backend = (
-        await workspace_backend_resolver(tracker_ws_id)
-        if workspace_backend_resolver is not None
-        else await _resolve_drill_workspace_backend(tracker_ws_id, user_id=owner_id)
-    )
-    if backend is None:
-        return False, {"reason": "drill_tracker_workspace_backend_unavailable"}
-
-    g_client = google_client or get_google_calendar_client()
-    now_et = datetime.now(_ET)
-    scan_date = now_et.date().isoformat()
-    ev_day = (now_et.date() + timedelta(days=3)).isoformat()
-    ev_next_day = (now_et.date() + timedelta(days=4)).isoformat()
-    canary = f"DRILL_CANARY_{uuid4().hex[:12]}"
-
-    # Step 2: Seed & verify private test thread + touched turn + search index row using real PG schema.
-    thread_id = str(uuid4())
-    query_id_0 = str(uuid4())
-    resp_id_0 = str(uuid4())
-    query_id_1 = str(uuid4())
-    resp_id_1 = str(uuid4())
-    async with get_db_connection(conn) as owned, owned.transaction():
-        async with owned.cursor(row_factory=dict_row) as cur:
-            await cur.execute(
-                """
-                SELECT workspace_id::text AS wid
-                FROM workspaces
-                WHERE user_id = %s AND status <> 'deleted'
-                ORDER BY created_at ASC
-                LIMIT 1
-                """,
-                (owner_id,),
-            )
-            wrow = await cur.fetchone()
-            thread_ws_id = str(wrow["wid"]) if wrow and wrow.get("wid") else tracker_ws_id
-            await cur.execute(
-                """
-                SELECT COALESCE(MAX(thread_index) + 1, 0) AS next_idx
-                FROM conversation_threads
-                WHERE workspace_id = %s::uuid
-                """,
-                (thread_ws_id,),
-            )
-            idx_row = await cur.fetchone()
-            next_thread_index = int(idx_row["next_idx"]) if idx_row and idx_row.get("next_idx") is not None else 0
-            await cur.execute(
-                """
-                INSERT INTO conversation_threads (
-                    conversation_thread_id, workspace_id, user_id, current_status,
-                    msg_type, thread_index, title, created_at, updated_at
-                )
-                VALUES (%s::uuid, %s::uuid, %s, 'completed', 'ptc', %s, 'Calendar Purge Drill Thread', NOW(), NOW())
-                """,
-                (thread_id, thread_ws_id, owner_id, next_thread_index),
-            )
-            await cur.execute(
-                """
-                INSERT INTO conversation_queries (
-                    conversation_query_id, conversation_thread_id, turn_index, content, type, created_at
-                )
-                VALUES
-                  (%s::uuid, %s::uuid, 0, 'baseline drill question', 'initial', NOW()),
-                  (%s::uuid, %s::uuid, 1, %s, 'follow_up', NOW())
-                """,
-                (query_id_0, thread_id, query_id_1, thread_id, f"check calendar {canary}"),
-            )
-            # Insert and complete each turn's response sequentially so we never violate
-            # uq_responses_in_progress_slot (at most one in_progress response per thread)
-            # while still satisfying trg_responses_lifecycle_guard (born in_progress).
-            for resp_id, turn_idx, resp_meta in (
-                (resp_id_0, 0, {"drill_baseline": True}),
-                (
-                    resp_id_1,
-                    1,
-                    {"steering_inputs": [{"content": f"calendar result {canary}"}]},
-                ),
-            ):
-                await cur.execute(
-                    """
-                    INSERT INTO conversation_responses (
-                        conversation_response_id, conversation_thread_id, turn_index,
-                        attempt_no, status, request_key, metadata, created_at
-                    )
-                    VALUES (%s::uuid, %s::uuid, %s, 1, 'in_progress', %s::uuid, %s, NOW())
-                    """,
-                    (
-                        resp_id,
-                        thread_id,
-                        turn_idx,
-                        str(uuid4()),
-                        Jsonb(resp_meta),
-                    ),
-                )
-                await cur.execute(
-                    """
-                    UPDATE conversation_responses
-                    SET status = 'completed'
-                    WHERE conversation_response_id = %s::uuid
-                    """,
-                    (resp_id,),
-                )
-            await cur.execute(
-                """
-                INSERT INTO thread_search_turns (
-                    conversation_thread_id, turn_index, conversation_response_id,
-                    attempt_no, user_text, answer_text, answer_read, read_failures,
-                    turn_at, read_at
-                )
-                VALUES (%s::uuid, 1, %s::uuid, 1, %s, %s, TRUE, 0, NOW(), NOW())
-                ON CONFLICT (conversation_thread_id, turn_index) DO NOTHING
-                """,
-                (
-                    thread_id,
-                    resp_id_1,
-                    f"check calendar {canary}",
-                    f"calendar search {canary}",
-                ),
-            )
-
-    await integrations_db.record_touch(
-        thread_id=thread_id,
-        response_id=resp_id_1,
-        provider="google",
-        service="calendar",
-        auth_epoch=int(conn_row.auth_epoch),
-        turn_index=1,
-        user_id=owner_id,
-        provider_account_id=str(conn_row.provider_account_id),
-        conn=conn,
-    )
-
-    # Step 3: Insert & verify managed event + non-tracker kept event on test calendar.
-    created_remote_ids: list[str] = []
-
-    async def _cleanup_created_events() -> None:
-        for ev_id in created_remote_ids:
-            try:
-                await g_client.call_mcp_tool(
-                    access_token=access_token,
-                    tool_name="delete_event",
-                    arguments={
-                        "calendarId": effective_calendar_id,
-                        "eventId": ev_id,
-                        "notificationLevel": "NONE",
-                    },
-                )
-            except Exception:
-                pass
-
-    try:
-        raw_managed = await g_client.call_mcp_tool(
-            access_token=access_token,
-            tool_name="create_event",
-            arguments={
-                "calendarId": effective_calendar_id,
-                "summary": f"Drill Test (DRLL) Earnings — Q4 [AMC] {canary[:16]}",
-                "description": f"Drill managed fixture {canary}\n{TRACKER_GCAL_MARKER}",
-                "startTime": ev_day,
-                "endTime": ev_next_day,
-                "allDay": True,
-            },
-        )
-        managed_ev = normalize_tracker_event(_extract_mcp_single_event(raw_managed))
-        managed_event_id = managed_ev["id"] if managed_ev else ""
-        if managed_event_id:
-            created_remote_ids.append(managed_event_id)
-
-        raw_kept = await g_client.call_mcp_tool(
-            access_token=access_token,
-            tool_name="create_event",
-            arguments={
-                "calendarId": effective_calendar_id,
-                "summary": f"Drill Personal Appointment {canary[:16]}",
-                "description": "Personal non-tracker event that must survive disconnect purge",
-                "startTime": ev_day,
-                "endTime": ev_next_day,
-                "allDay": True,
-            },
-        )
-        kept_ev = normalize_tracker_event(_extract_mcp_single_event(raw_kept))
-        kept_event_id = kept_ev["id"] if kept_ev else ""
-        if kept_event_id:
-            created_remote_ids.append(kept_event_id)
-    except Exception as exc:
-        await _cleanup_created_events()
-        return False, {"reason": f"drill_calendar_fixture_insert_failed:{type(exc).__name__}"}
-
-    if not managed_event_id or not kept_event_id:
-        await _cleanup_created_events()
-        return False, {"reason": "drill_calendar_fixture_ids_missing"}
-
-    try:
-        list_args = build_google_list_events_args(
-            calendar_id=effective_calendar_id,
-            time_min=f"{ev_day}T00:00:00-05:00",
-            time_max=f"{ev_next_day}T23:59:59-05:00",
-            tz_name="America/New_York",
-            limit=50,
-        )
-        listed_raw = await g_client.call_mcp_tool(
-            access_token=access_token,
-            tool_name="list_events",
-            arguments=list_args,
-        )
-        listed_events, _ = _extract_mcp_events(listed_raw)
-        listed_ids = {
-            norm["id"]
-            for ev in listed_events
-            if (norm := normalize_tracker_event(ev)) is not None
-        }
-    except Exception as exc:
-        await _cleanup_created_events()
-        return False, {"reason": f"drill_calendar_fixture_verify_failed:{type(exc).__name__}"}
-
-    if managed_event_id not in listed_ids or kept_event_id not in listed_ids:
-        await _cleanup_created_events()
-        return False, {"reason": "drill_calendar_fixtures_not_visible_before_disconnect"}
-
-    # Step 4: Seed & verify tracker workspace records (watchlist.json + scans/<today>/apply.json)
-    apply_rel_path = f"state/richard-earnings/scans/{scan_date}/apply.json"
-    try:
-        existing_wl_text = await backend.aread_text(TRACKER_WATCHLIST_REL_PATH)
-        wl_obj = json.loads(existing_wl_text) if existing_wl_text else {}
-        if not isinstance(wl_obj, dict):
-            wl_obj = {}
-        wl_obj.setdefault("confirmed", [])
-        wl_obj.setdefault("pending", [])
-        wl_obj.setdefault("reported", [])
-        wl_obj["confirmed"] = [
-            item
-            for item in wl_obj["confirmed"]
-            if not (isinstance(item, dict) and item.get("ticker") == "DRLL")
-        ]
-        wl_obj["confirmed"].append(
-            {
-                "ticker": "DRLL",
-                "name": "Drill Test",
-                "date": ev_day,
-                "timing": "AMC",
-                "calendar_event_id": managed_event_id,
-                "marked_at": scan_date,
-            }
-        )
-        wrote_wl = await backend.awrite_text(
-            TRACKER_WATCHLIST_REL_PATH,
-            json.dumps(wl_obj, ensure_ascii=False, indent=2) + "\n",
-        )
-        apply_obj = {
-            "ok": True,
-            "mode": "apply",
-            "scan_date": scan_date,
-            "applied": [{"ticker": "DRLL", "event_id": managed_event_id}],
-        }
-        wrote_apply = await backend.awrite_text(
-            apply_rel_path,
-            json.dumps(apply_obj, ensure_ascii=False, indent=2) + "\n",
-        )
-        if wrote_wl is False or wrote_apply is False:
-            await _cleanup_created_events()
-            return False, {"reason": "drill_workspace_fixture_write_failed"}
-        verify_wl = await backend.aread_text(TRACKER_WATCHLIST_REL_PATH) or ""
-        verify_apply = await backend.aread_text(apply_rel_path) or ""
-        if managed_event_id not in verify_wl or managed_event_id not in verify_apply:
-            await _cleanup_created_events()
-            return False, {"reason": "drill_workspace_fixture_verify_failed"}
-    except Exception as exc:
-        await _cleanup_created_events()
-        return False, {"reason": f"drill_workspace_fixture_error:{type(exc).__name__}"}
-
-    return True, {
-        "thread_id": thread_id,
-        "workspace_id": tracker_ws_id,
-        "canary": canary,
-        "managed_event_id": managed_event_id,
-        "kept_event_id": kept_event_id,
-        "scan_date": scan_date,
-        "apply_rel_path": apply_rel_path,
-        "event_day": ev_day,
-        "event_next_day": ev_next_day,
-        "access_token": access_token,
-    }
-
-
-async def _run_same_thread_followup_check(
-    *,
-    backend_url: str,
-    thread_id: str,
-    session_bearer: str | None = None,
-    session_cookie: str | None = None,
-    http_client: Any = None,
-    timeout_s: float = 30.0,
-) -> tuple[bool, dict[str, Any]]:
-    """Verify same-thread follow-up chat succeeds after purge unblocks the thread."""
-    import httpx
-
-    base = str(backend_url or "").strip().rstrip("/")
-    if not base or not thread_id:
-        return False, {"reason": "followup_missing_target"}
-    url = f"{base}/api/v1/threads/{thread_id}/messages"
-    headers = _build_session_headers(session_bearer, session_cookie)
-    headers["Content-Type"] = "application/json"
-    timeout_cfg = httpx.Timeout(
-        connect=min(5.0, timeout_s),
-        read=timeout_s,
-        write=min(10.0, timeout_s),
-        pool=min(5.0, timeout_s),
-    )
-    body = {"content": "post-purge drill follow-up check"}
-    try:
-        if http_client is not None:
-            resp = await http_client.post(url, json=body, headers=headers, timeout=timeout_cfg)
-        else:
-            async with httpx.AsyncClient(timeout=timeout_cfg, trust_env=False) as owned:
-                resp = await owned.post(url, json=body, headers=headers)
-        ok = 200 <= resp.status_code < 300
-        return ok, {"http_status": resp.status_code}
-    except Exception as exc:
-        return False, {"error": type(exc).__name__}
-
-
-async def _verify_drill_post_purge(
-    *,
-    owner_id: str,
-    purge_id: str,
-    fixtures: Mapping[str, Any],
-    effective_calendar_id: str = "",
-    backend_url: str = "",
-    session_bearer: str | None = None,
-    session_cookie: str | None = None,
-    http_client: Any = None,
-    google_client: Any = None,
-    workspace_backend_resolver: Any = None,
-    calendar_check_fn: Any = None,
-    followup_fn: Any = None,
-    conn: Any = None,
-) -> tuple[bool, dict[str, Any]]:
-    """Verify EVERY drill assertion item-by-item (empty runs NEVER pass):
-      1. Purge ledger completed & ``tracker_reconcile_needed == False``
-      2. Connection deleted
-      3. Seeded test thread is in ``affected_thread_ids`` and is unblocked
-      4. Touched turn canary is purged from queries, responses, search index, and touches marked purged
-      5. Workspace ``watchlist.json`` & ``apply.json`` cleared of ``managed_event_id``
-      6. Remote test calendar deleted ``managed_event_id`` and preserved ``kept_event_id``
-      7. Same-thread follow-up chat succeeds on the unblocked test thread
-    """
-    from psycopg.rows import dict_row
-
-    from src.dalton.database import user_integrations as integrations_db
-    from src.dalton.database.user_integrations import LocalPurgeStatus, RemoteRevokeStatus
-    from src.dalton.integrations.google_calendar import (
-        build_google_list_events_args,
-        get_google_calendar_client,
-    )
-    from src.dalton.integrations.tracker_calendar import (
-        TRACKER_WATCHLIST_REL_PATH,
-        _extract_mcp_events,
-        normalize_tracker_event,
-    )
-    from src.server.database.pool import get_db_connection
-
-    fixture_thread_id = str(fixtures.get("thread_id") or "").strip()
-    fixture_ws_id = str(fixtures.get("workspace_id") or "").strip()
-    canary = str(fixtures.get("canary") or "").strip()
-    managed_event_id = str(fixtures.get("managed_event_id") or "").strip()
-    kept_event_id = str(fixtures.get("kept_event_id") or "").strip()
-    apply_rel_path = str(fixtures.get("apply_rel_path") or "").strip()
-    if not (fixture_thread_id and canary and managed_event_id and kept_event_id):
-        return False, {"reason": "drill_fixtures_incomplete"}
-
-    ledger = await integrations_db.get_purge_ledger(
-        purge_id, decrypt_revoke_token=False, conn=conn
-    )
-    if ledger is None:
-        return False, {"reason": "purge_ledger_not_found"}
-
-    conn_after = await integrations_db.get_connection(
-        owner_id, "google", "calendar", decrypt_tokens=False, conn=conn
-    )
-    connection_deleted = conn_after is None
-    local_completed = ledger.local_purge_status == LocalPurgeStatus.COMPLETED
-    tracker_cleaned = not bool(ledger.tracker_reconcile_needed)
-
-    affected_thread_ids = sorted(ledger.purged_max_turn_by_thread.keys())
-    affected_thread_present = fixture_thread_id in affected_thread_ids
-    blocked_threads: list[str] = []
-    canary_purged = False
-    touch_purged = False
-
-    async with get_db_connection(conn) as owned:
-        async with owned.cursor(row_factory=dict_row) as cur:
-            if affected_thread_ids:
-                await cur.execute(
-                    """
-                    SELECT conversation_thread_id::text AS tid,
-                           personal_purge_in_progress,
-                           personal_purge_generation
-                    FROM conversation_threads
-                    WHERE conversation_thread_id = ANY(%s::uuid[])
-                    """,
-                    (affected_thread_ids,),
-                )
-                for r in await cur.fetchall():
-                    if bool(r.get("personal_purge_in_progress")):
-                        blocked_threads.append(str(r["tid"]))
-
-            await cur.execute(
-                """
-                SELECT (
-                    (SELECT COUNT(*) FROM conversation_queries
-                     WHERE conversation_thread_id = %s::uuid AND content LIKE %s)
-                  + (SELECT COUNT(*) FROM conversation_responses
-                     WHERE conversation_thread_id = %s::uuid AND COALESCE(metadata::text, '') LIKE %s)
-                  + (SELECT COUNT(*) FROM thread_search_turns
-                     WHERE conversation_thread_id = %s::uuid
-                       AND (user_text LIKE %s OR answer_text LIKE %s))
-                ) AS leaked_count
-                """,
-                (
-                    fixture_thread_id, f"%{canary}%",
-                    fixture_thread_id, f"%{canary}%",
-                    fixture_thread_id, f"%{canary}%", f"%{canary}%",
-                ),
-            )
-            lrow = await cur.fetchone()
-            canary_purged = lrow is not None and int(lrow.get("leaked_count") or 0) == 0
-
-            await cur.execute(
-                """
-                SELECT COUNT(*) AS unpurged
-                FROM dalton_thread_integration_touches
-                WHERE thread_id = %s::uuid
-                  AND user_id = %s
-                  AND provider = 'google'
-                  AND service = 'calendar'
-                  AND purged_at IS NULL
-                """,
-                (fixture_thread_id, owner_id),
-            )
-            trow = await cur.fetchone()
-            touch_purged = trow is not None and int(trow.get("unpurged") or 0) == 0
-
-    # Workspace verification
-    workspace_cleared = False
-    if fixture_ws_id:
-        try:
-            backend = (
-                await workspace_backend_resolver(fixture_ws_id)
-                if workspace_backend_resolver is not None
-                else await _resolve_drill_workspace_backend(fixture_ws_id, user_id=owner_id)
-            )
-            if backend is not None:
-                wl_after = await backend.aread_text(TRACKER_WATCHLIST_REL_PATH) or ""
-                apply_after = (
-                    (await backend.aread_text(apply_rel_path) or "")
-                    if apply_rel_path
-                    else ""
-                )
-                workspace_cleared = (
-                    managed_event_id not in wl_after
-                    and managed_event_id not in apply_after
-                )
-        except Exception:
-            workspace_cleared = False
-
-    # Remote calendar verification: managed deleted, non-tracker kept event preserved
-    managed_event_deleted = False
-    kept_event_preserved = False
-    remote_check_mode = "failed"
-    if calendar_check_fn is not None:
-        managed_event_deleted, kept_event_preserved = await calendar_check_fn(
-            calendar_id=effective_calendar_id,
-            managed_event_id=managed_event_id,
-            kept_event_id=kept_event_id,
-        )
-        remote_check_mode = "injected"
-    else:
-        verify_token = str(fixtures.get("access_token") or "").strip()
-        if verify_token and effective_calendar_id:
-            g_client = google_client or get_google_calendar_client()
-            ev_day = str(fixtures.get("event_day") or datetime.now(_ET).date().isoformat())
-            ev_next_day = str(
-                fixtures.get("event_next_day")
-                or (datetime.now(_ET).date() + timedelta(days=5)).isoformat()
-            )
-            try:
-                list_args = build_google_list_events_args(
-                    calendar_id=effective_calendar_id,
-                    time_min=f"{ev_day}T00:00:00-05:00",
-                    time_max=f"{ev_next_day}T23:59:59-05:00",
-                    tz_name="America/New_York",
-                    limit=50,
-                )
-                listed_raw = await g_client.call_mcp_tool(
-                    access_token=verify_token,
-                    tool_name="list_events",
-                    arguments=list_args,
-                )
-                listed_events, _ = _extract_mcp_events(listed_raw)
-                listed_ids = {
-                    norm["id"]
-                    for ev in listed_events
-                    if (norm := normalize_tracker_event(ev)) is not None
-                }
-                managed_event_deleted = managed_event_id not in listed_ids
-                kept_event_preserved = kept_event_id in listed_ids
-                remote_check_mode = "direct_calendar_list"
-                # Clean up the temporary non-tracker fixture event after confirming it survived
-                if kept_event_preserved:
-                    try:
-                        await g_client.call_mcp_tool(
-                            access_token=verify_token,
-                            tool_name="delete_event",
-                            arguments={
-                                "calendarId": effective_calendar_id,
-                                "eventId": kept_event_id,
-                                "notificationLevel": "NONE",
-                            },
-                        )
-                    except Exception:
-                        pass
-            except Exception:
-                # If remote_if_sole revoked the token cleanly, direct listing with the
-                # revoked token will fail with 401; require remote_revoke_status == SUCCEEDED.
-                if (
-                    ledger.remote_revoke_status == RemoteRevokeStatus.SUCCEEDED
-                    and tracker_cleaned
-                ):
-                    managed_event_deleted = True
-                    kept_event_preserved = True
-                    remote_check_mode = "token_revoked_verified_by_ledger"
-
-    # Same-thread follow-up chat check
-    if followup_fn is not None:
-        followup_ok, followup_detail = await followup_fn(thread_id=fixture_thread_id)
-    else:
-        followup_ok, followup_detail = await _run_same_thread_followup_check(
-            backend_url=backend_url,
-            thread_id=fixture_thread_id,
-            session_bearer=session_bearer,
-            session_cookie=session_cookie,
-            http_client=http_client,
-        )
-
-    all_ok = (
-        local_completed
-        and tracker_cleaned
-        and connection_deleted
-        and affected_thread_present
-        and not blocked_threads
-        and canary_purged
-        and touch_purged
-        and workspace_cleared
-        and managed_event_deleted
-        and kept_event_preserved
-        and followup_ok
-    )
-    return all_ok, {
-        "purge_id": purge_id,
-        "local_purge_status": ledger.local_purge_status.value,
-        "remote_revoke_status": ledger.remote_revoke_status.value,
-        "tracker_reconcile_needed": bool(ledger.tracker_reconcile_needed),
-        "connection_deleted": connection_deleted,
-        "affected_threads_count": len(affected_thread_ids),
-        "affected_thread_present": affected_thread_present,
-        "still_blocked_threads": blocked_threads,
-        "canary_purged": canary_purged,
-        "touch_purged": touch_purged,
-        "workspace_cleared": workspace_cleared,
-        "managed_event_deleted": managed_event_deleted,
-        "kept_event_preserved": kept_event_preserved,
-        "remote_check_mode": remote_check_mode,
-        "same_thread_followup_ok": followup_ok,
-        "same_thread_followup_detail": followup_detail,
-    }
-
-
-async def _call_isolated_backend_disconnect(
-    *,
-    backend_url: str,
-    disconnect_mode: str,
-    expected_calendar_id: str,
-    session_bearer: str | None = None,
-    session_cookie: str | None = None,
-    http_client: Any = None,
-    timeout_s: float = 120.0,
-) -> tuple[int, dict[str, Any]]:
-    """Invoke ``DELETE /api/v1/dalton/integrations/google/calendar`` on the running isolated test backend."""
-    import httpx
-
-    base = str(backend_url or "").strip().rstrip("/")
-    if not base:
-        return 0, {"error": "backend_url_required"}
-    qs = urlencode(
-        {
-            "mode": disconnect_mode,
-            "expected_calendar_id": expected_calendar_id,
-        }
-    )
-    url = f"{base}/api/v1/dalton/integrations/google/calendar?{qs}"
-    headers = _build_session_headers(session_bearer, session_cookie)
-    timeout_cfg = httpx.Timeout(
-        connect=min(5.0, timeout_s),
-        read=timeout_s,
-        write=min(15.0, timeout_s),
-        pool=min(5.0, timeout_s),
-    )
-    try:
-        if http_client is not None:
-            resp = await http_client.delete(url, headers=headers, timeout=timeout_cfg)
-        else:
-            async with httpx.AsyncClient(timeout=timeout_cfg, trust_env=False) as owned:
-                resp = await owned.delete(url, headers=headers)
-        try:
-            body = resp.json()
-        except ValueError:
-            body = {"raw_status": resp.status_code}
-        return resp.status_code, body if isinstance(body, dict) else {"body": body}
-    except Exception as exc:
-        return 0, {"error": type(exc).__name__}
-
-
-async def run_calendar_purge_drill(
-    *,
-    owner_id: str,
-    allowed_test_calendar_ids: Sequence[str],
-    expected_calendar_id: str | None = None,
-    database_url: str | None = None,
-    backend_url: str | None = None,
-    session_bearer: str | None = None,
-    session_cookie: str | None = None,
-    disconnect_mode: str = "remote_if_sole",
-    dry_run: bool = False,
-    http_client: Any = None,
-    disconnect_fn: Any = None,
-    verify_fn: Any = None,
-    current_db_fn: Any = None,
-    get_connection_fn: Any = None,
-    session_check_fn: Any = None,
-    setup_fixtures_fn: Any = None,
-    calendar_check_fn: Any = None,
-    followup_fn: Any = None,
-    workspace_backend_resolver: Any = None,
-    google_client: Any = None,
-) -> tuple[int, dict[str, Any]]:
-    """Run isolated-stack disconnect & 2A purge drill with strict non-production guards (§7.1(1)).
-
-    Safety invariants (checked identically for ``--dry-run`` and live execution, strictly
-    BEFORE any disconnect or mutation):
-      1. Actual pool database AND ``SELECT current_database()`` MUST end with ``_test``
-         and match ``--database-url`` (parsed via ``psycopg.conninfo.conninfo_to_dict``).
-      2. ``owner_id`` MUST be non-empty and MUST NOT equal the immutable production owner
-         constant ``PROD_TRACKER_CALENDAR_OWNER_ID`` (nor mismatch configured test owner).
-      3. Effective calendar ID resolved by ``resolve_tracker_calendar_target_id(conn_row)``
-         (the exact same resolver used by the cleaner; never falling back to CLI
-         ``--calendar-id``) MUST be non-empty, present in the registered test calendar
-         allowlist, and equal ``--calendar-id`` if supplied.
-      4. Live execution runs through the running isolated backend HTTP endpoint (with
-         ``expected_calendar_id`` bound) so Checkpointer, Redis, and WorkspaceManager are
-         active, and returns exit code 0 ONLY when session purge, workspace cleanup,
-         remote managed event cleanup (``tracker_reconcile_needed == False``), and
-         connection deletion all succeed.
-    """
-    from src.dalton.database import user_integrations as integrations_db
-    from src.dalton.integrations.tracker_calendar import resolve_tracker_calendar_target_id
-
-    reasons: list[str] = []
-
-    # Guard 1 (pre-connect): pool DB name & optional --database-url must both end with _test and match.
-    pool_db = _configured_pool_database_name()
-    if not pool_db or not pool_db.endswith("_test"):
-        reasons.append(f"pool database {pool_db!r} must end with '_test'")
-    if database_url and str(database_url).strip():
-        arg_db = extract_database_name(str(database_url))
-        if not arg_db or not arg_db.endswith("_test"):
-            reasons.append(f"--database-url database {arg_db!r} must end with '_test'")
-        elif pool_db and arg_db != pool_db:
-            reasons.append(
-                f"--database-url database {arg_db!r} does not match active pool database {pool_db!r}"
-            )
-
-    # Guard 2: immutable production owner rejection.
-    cleaned_owner = str(owner_id or "").strip()
-    if not cleaned_owner:
-        reasons.append("--owner-id is required")
-    elif cleaned_owner.lower() == PROD_TRACKER_CALENDAR_OWNER_ID.lower():
-        reasons.append(
-            "refusing calendar-purge-drill against immutable production tracker owner"
-        )
-    env_owner = os.getenv("DALTON_TRACKER_CALENDAR_OWNER_ID", "").strip()
-    if env_owner:
-        if env_owner.lower() == PROD_TRACKER_CALENDAR_OWNER_ID.lower():
-            reasons.append(
-                "process DALTON_TRACKER_CALENDAR_OWNER_ID points to production owner"
-            )
-        elif cleaned_owner and env_owner.lower() != cleaned_owner.lower():
-            reasons.append(
-                "process DALTON_TRACKER_CALENDAR_OWNER_ID does not match --owner-id"
-            )
-
-    # Guard 3 (static allowlist & prod exclusion check): both must be explicitly configured.
-    reasons.extend(
-        _validate_drill_calendar_policy(
-            allowed_test_calendar_ids=allowed_test_calendar_ids,
-        )
-    )
-
-    if disconnect_mode not in ("remote_if_sole", "local_only"):
-        reasons.append(f"invalid disconnect_mode: {disconnect_mode!r}")
-
-    if reasons:
-        return 1, {
-            "ok": False,
-            "command": "calendar-purge-drill",
-            "dry_run": dry_run,
-            "database_name": pool_db,
-            "error": "guard_failed",
-            "reasons": reasons,
-        }
-
-    use_real_pool = (
-        current_db_fn is None
-        or get_connection_fn is None
-        or (not dry_run and (verify_fn is None or setup_fixtures_fn is None))
-    )
-
-    async def _run_with_db() -> tuple[int, dict[str, Any]]:
-        # Guard 1 (live): confirm SELECT current_database() matches pool_db and ends with _test.
-        live_db = (
-            await current_db_fn()
-            if current_db_fn is not None
-            else await _query_current_database()
-        )
-        live_reasons: list[str] = []
-        if not live_db or not live_db.endswith("_test"):
-            live_reasons.append(f"live current_database() {live_db!r} must end with '_test'")
-        elif pool_db and live_db != pool_db:
-            live_reasons.append(
-                f"live current_database() {live_db!r} does not match configured pool database {pool_db!r}"
-            )
-
-        # Guard 3 (live): resolve effective target calendar ID via the cleaner's exact resolver.
-        conn_row = (
-            await get_connection_fn(cleaned_owner, "google", "calendar")
-            if get_connection_fn is not None
-            else await integrations_db.get_connection(
-                cleaned_owner, "google", "calendar", decrypt_tokens=False
-            )
-        )
-        if conn_row is None:
-            live_reasons.append("test owner google/calendar connection not found")
-            effective_cal_id = ""
-        else:
-            effective_cal_id = resolve_tracker_calendar_target_id(conn_row)
-            live_reasons.extend(
-                _validate_drill_calendar_policy(
-                    allowed_test_calendar_ids=allowed_test_calendar_ids,
-                    target_calendar_id=effective_cal_id,
-                )
-            )
-            cli_expected = str(expected_calendar_id or "").strip()
-            if cli_expected and effective_cal_id and effective_cal_id != cli_expected:
-                live_reasons.append(
-                    "effective tracker calendar ID does not match --calendar-id"
-                )
-
-        if live_reasons:
-            return 1, {
-                "ok": False,
-                "command": "calendar-purge-drill",
-                "dry_run": dry_run,
-                "database_name": live_db or pool_db,
-                "owner_id": cleaned_owner,
-                "error": "guard_failed",
-                "reasons": live_reasons,
-            }
-
-        if dry_run:
-            return 0, {
-                "ok": True,
-                "command": "calendar-purge-drill",
-                "dry_run": True,
-                "database_name": live_db,
-                "owner_id": cleaned_owner,
-                "effective_calendar_id_registered": True,
-                "guards_passed": True,
-            }
-
-        eff_backend = str(
-            backend_url or os.getenv("DALTON_BACKEND_INTERNAL_URL") or ""
-        ).strip()
-        if disconnect_fn is None and not eff_backend:
-            return 1, {
-                "ok": False,
-                "command": "calendar-purge-drill",
-                "dry_run": False,
-                "database_name": live_db,
-                "owner_id": cleaned_owner,
-                "error": "backend_url_required",
-                "reasons": [
-                    "running isolated test backend URL is required via --backend-url or DALTON_BACKEND_INTERNAL_URL"
-                ],
-            }
-
-        # Guard 4 (live): Verify target backend's authenticated session user and bound calendar
-        # via GET /api/v1/dalton/integrations strictly BEFORE seeding fixtures or disconnecting.
-        if session_check_fn is not None:
-            sess_ok, sess_detail = await session_check_fn(
-                owner_id=cleaned_owner,
-                expected_calendar_id=effective_cal_id,
-            )
-        elif eff_backend:
-            sess_ok, sess_detail = await _verify_backend_session_and_calendar(
-                backend_url=eff_backend,
-                owner_id=cleaned_owner,
-                expected_calendar_id=effective_cal_id,
-                session_bearer=session_bearer,
-                session_cookie=session_cookie,
-                http_client=http_client,
-            )
-        else:
-            sess_ok, sess_detail = True, {"skipped": "injected_disconnect_fn"}
-
-        if not sess_ok:
-            return 1, {
-                "ok": False,
-                "command": "calendar-purge-drill",
-                "dry_run": False,
-                "database_name": live_db,
-                "owner_id": cleaned_owner,
-                "error": "backend_session_guard_failed",
-                "detail": sess_detail,
-            }
-
-        # Pre-disconnect fixture setup & verification: create and verify test thread,
-        # workspace records, managed calendar event, and kept non-tracker event.
-        if setup_fixtures_fn is not None:
-            setup_ok, fixtures = await setup_fixtures_fn(
-                owner_id=cleaned_owner,
-                conn_row=conn_row,
-                effective_calendar_id=effective_cal_id,
-            )
-        else:
-            setup_ok, fixtures = await _seed_and_verify_drill_fixtures(
-                owner_id=cleaned_owner,
-                conn_row=conn_row,
-                effective_calendar_id=effective_cal_id,
-                allowed_test_calendar_ids=allowed_test_calendar_ids,
-                google_client=google_client,
-                workspace_backend_resolver=workspace_backend_resolver,
-            )
-        if not setup_ok:
-            return 1, {
-                "ok": False,
-                "command": "calendar-purge-drill",
-                "dry_run": False,
-                "database_name": live_db,
-                "owner_id": cleaned_owner,
-                "error": "drill_fixture_setup_failed",
-                "detail": fixtures,
-            }
-
-        if disconnect_fn is not None:
-            status_code, resp_body = await disconnect_fn(
-                expected_calendar_id=effective_cal_id,
-                disconnect_mode=disconnect_mode,
-            )
-        else:
-            status_code, resp_body = await _call_isolated_backend_disconnect(
-                backend_url=eff_backend,
-                disconnect_mode=disconnect_mode,
-                expected_calendar_id=effective_cal_id,
-                session_bearer=session_bearer,
-                session_cookie=session_cookie,
-                http_client=http_client,
-            )
-
-        purge_id = (
-            str(resp_body.get("purge_id") or "").strip()
-            if isinstance(resp_body, dict)
-            else ""
-        )
-        if status_code != 200 or not purge_id:
-            return 1, {
-                "ok": False,
-                "command": "calendar-purge-drill",
-                "dry_run": False,
-                "database_name": live_db,
-                "owner_id": cleaned_owner,
-                "error": "disconnect_failed",
-                "http_status": status_code,
-                "response": resp_body,
-            }
-
-        if verify_fn is not None:
-            import inspect as _inspect
-
-            v_sig = _inspect.signature(verify_fn)
-            v_kwargs: dict[str, Any] = {
-                "owner_id": cleaned_owner,
-                "purge_id": purge_id,
-            }
-            if "fixtures" in v_sig.parameters:
-                v_kwargs["fixtures"] = fixtures
-            verified_ok, verify_detail = await verify_fn(**v_kwargs)
-        else:
-            verified_ok, verify_detail = await _verify_drill_post_purge(
-                owner_id=cleaned_owner,
-                purge_id=purge_id,
-                fixtures=fixtures,
-                effective_calendar_id=effective_cal_id,
-                backend_url=eff_backend,
-                session_bearer=session_bearer,
-                session_cookie=session_cookie,
-                http_client=http_client,
-                google_client=google_client,
-                workspace_backend_resolver=workspace_backend_resolver,
-                calendar_check_fn=calendar_check_fn,
-                followup_fn=followup_fn,
-            )
-
-        return (0 if verified_ok else 1), {
-            "ok": verified_ok,
-            "command": "calendar-purge-drill",
-            "dry_run": False,
-            "database_name": live_db,
-            "owner_id": cleaned_owner,
-            "effective_calendar_id_registered": True,
-            "verification": verify_detail,
-        }
-
-    if use_real_pool:
-        async with open_probe_db_pool():
-            return await _run_with_db()
-    return await _run_with_db()
 
 
 async def run_mail_shadow_streak_check(
@@ -2225,43 +2830,41 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_drill = sub.add_parser(
-        "calendar-purge-drill",
-        help="Run isolated-stack disconnect & 2A purge drill with strict non-production guards.",
-    )
-    p_drill.add_argument(
-        "--owner-id", default=os.getenv("DALTON_TRACKER_CALENDAR_OWNER_ID", "")
-    )
-    p_drill.add_argument("--calendar-id", default="")
-    p_drill.add_argument(
-        "--allowed-test-calendar-id",
-        action="append",
-        default=[],
-        help="Registered test calendar ID allowed for drill cleanup (repeatable).",
-    )
-    p_drill.add_argument("--database-url", default="")
-    p_drill.add_argument(
-        "--backend-url", default=os.getenv("DALTON_BACKEND_INTERNAL_URL", "")
-    )
-    p_drill.add_argument("--session-bearer", default="")
-    p_drill.add_argument("--session-cookie", default="")
-    p_drill.add_argument(
-        "--disconnect-mode",
-        choices=("remote_if_sole", "local_only"),
-        default="remote_if_sole",
-    )
-    p_drill.add_argument("--dry-run", action="store_true")
-
     for name in ("prod-readonly-check", "calendar"):
         p_prod = sub.add_parser(
             name,
-            help="Verify production tracker calendar account/calendar match against running bridge and read-only connectivity.",
+            help="Probe ① Stage B1 (ALWAYS read-only): verify production tracker account/calendar against running bridge, UTC-bounded EST/EDT window, MCP timezone, strict response schema & pagination.",
         )
         p_prod.add_argument(
             "--owner-id", default=os.getenv("DALTON_TRACKER_CALENDAR_OWNER_ID", "")
         )
         p_prod.add_argument("--calendar-id", default="")
         p_prod.add_argument("--bridge-url", default=os.getenv("DALTON_BRIDGE_URL", ""))
+        p_prod.add_argument(
+            "--require-write",
+            action="store_true",
+            help="Fail non-zero if owner has not explicitly granted write permission (still strictly read-only).",
+        )
+        p_prod.add_argument(
+            "--check-legacy-health",
+            action="store_true",
+            help="Also verify rollback channel POST /internal/tracker-calendar/legacy-gws health_check.",
+        )
+        p_prod.add_argument(
+            "--legacy-only",
+            action="store_true",
+            help="Standalone read-only rollback self-check for legacy_gws only (independent of official MCP availability).",
+        )
+
+    p_write = sub.add_parser(
+        "prod-write-roundtrip",
+        help="Probe ① Stage B2 (EXPLICIT write probe): scoped [PROBE-<uuid>] create, get_event read-back verify, fullText query, running-bridge cross-channel read-back, canonical & dual legacy-marker delete + read-back confirmation.",
+    )
+    p_write.add_argument(
+        "--owner-id", default=os.getenv("DALTON_TRACKER_CALENDAR_OWNER_ID", "")
+    )
+    p_write.add_argument("--calendar-id", default="")
+    p_write.add_argument("--bridge-url", default=os.getenv("DALTON_BRIDGE_URL", ""))
 
     p_drain = sub.add_parser(
         "drain",
@@ -2314,23 +2917,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "calendar-purge-drill":
-        code, payload = asyncio.run(
-            run_calendar_purge_drill(
-                owner_id=args.owner_id,
-                allowed_test_calendar_ids=args.allowed_test_calendar_id,
-                expected_calendar_id=args.calendar_id or None,
-                database_url=args.database_url or None,
-                backend_url=args.backend_url or None,
-                session_bearer=args.session_bearer or None,
-                session_cookie=args.session_cookie or None,
-                disconnect_mode=args.disconnect_mode,
-                dry_run=bool(args.dry_run),
-            )
-        )
-    elif args.command in ("prod-readonly-check", "calendar"):
+    if args.command in ("prod-readonly-check", "calendar"):
         code, payload = asyncio.run(
             run_prod_readonly_check(
+                owner_id=args.owner_id,
+                expected_calendar_id=args.calendar_id or None,
+                bridge_url=args.bridge_url or None,
+                require_write=bool(args.require_write),
+                check_legacy_health=bool(args.check_legacy_health),
+                legacy_only=bool(args.legacy_only),
+            )
+        )
+    elif args.command == "prod-write-roundtrip":
+        code, payload = asyncio.run(
+            run_prod_write_roundtrip(
                 owner_id=args.owner_id,
                 expected_calendar_id=args.calendar_id or None,
                 bridge_url=args.bridge_url or None,

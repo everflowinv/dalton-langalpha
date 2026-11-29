@@ -10,7 +10,8 @@ Standalone script (stdlib + openpyxl + lxml only). Never mutates the input workb
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
+from collections.abc import Iterable
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 import hashlib
@@ -94,6 +95,37 @@ _TICKER_SUFFIX_RE = re.compile(r"\s*[-–—]\s*([A-Z0-9]{1,10})\s*$")
 _SHARED_SHEET_KEYWORDS = ("readme", "changelog", "change log", "checks", "industry", "sector", "summary", "overview", "comp")
 _CONSENSUS_SHEET_KEYWORDS = ("vs consensus", "street vs house", "consensus")
 
+# Explicit changelog / README worksheet names (exact case-insensitive normalized match;
+# never substring-match "change" so sheets like "Exchange Rates" are never misidentified).
+CHANGELOG_SHEET_ALIASES: frozenset[str] = frozenset(
+    {
+        "readme & changelog",
+        "readme and changelog",
+        "readme & change log",
+        "readme and change log",
+        "readme",
+        "changelog",
+        "change log",
+        "变更记录",
+        "版本记录",
+        "说明与变更记录",
+    }
+)
+
+
+def is_changelog_sheet_name(sheet_name: str) -> bool:
+    """Return True iff ``sheet_name`` matches an explicit changelog/README sheet alias."""
+    norm = re.sub(r"\s+", " ", str(sheet_name or "").strip()).lower()
+    return norm in CHANGELOG_SHEET_ALIASES
+
+
+def find_changelog_sheet(sheet_names: Iterable[str]) -> str | None:
+    """Return the first exact-alias changelog/README sheet name in ``sheet_names``, if any."""
+    for name in sheet_names:
+        if is_changelog_sheet_name(name):
+            return name
+    return None
+
 _MONTH_MAP = {
     "jan": 1, "january": 1, "1月": 1,
     "feb": 2, "february": 2, "2月": 2,
@@ -116,10 +148,28 @@ _SUBTOTAL_KEYWORDS_RE = re.compile(
     re.IGNORECASE,
 )
 _RATIO_FMT_RE = re.compile(r"(?:%|\"?\s*x\"?|\\x|\bbps?\b|\"?\s*pp\"?)", re.IGNORECASE)
-_EPS_LABEL_RE = re.compile(r"(?:\beps\b|\bepads\b|每股收益|每份.*收益)", re.IGNORECASE)
+_RATIO_LABEL_RE = re.compile(r"(?:%|\bmargin\b|\bgrowth\b|\byoy\b|\bqoq\b|\brate\b|\bratio\b|占比|率|增速|倍数)", re.IGNORECASE)
+_UNIT_METRIC_LABEL_RE = re.compile(
+    r"(?:\bper\s+(?:active\s+)?(?:user|buyer|order|unit|customer|subscriber|member|merchant|store|trip|ride|delivery|package|parcel|mau|dau|account|household|employee)\b"
+    r"|\barpu\b|\barppu\b|\baov\b|\basp\b|\bcpu\b|\bcac\b|\bltv\b"
+    r"|人均|单均|客单价|每单|每户|每用户|每买家|每活跃)",
+    re.IGNORECASE,
+)
+_EPS_LABEL_RE = re.compile(
+    r"(?:\beps\b|\bepads\b|\b(?:net\s+income|income|earnings|profit|loss)\s+per\s+(?:ordinary\s+|diluted\s+|basic\s+)?(?:share|ads)\b|\bper\s+(?:ordinary\s+)?(?:share|ads)\b|每股收益|每股盈利|每股净利|每份.*收益)",
+    re.IGNORECASE,
+)
 _BEGINNING_LABEL_RE = re.compile(r"(?:\bbeginning\b|期初)", re.IGNORECASE)
-_ENDING_LABEL_RE = re.compile(r"(?:\bending\b|期末|截止|\bshares\b|股本|股数)", re.IGNORECASE)
-_AVG_LABEL_RE = re.compile(r"(?:\baverage\b|\bavg\b|日均|月均|均值|\bmau\b|\bdau\b)", re.IGNORECASE)
+_ENDING_LABEL_RE = re.compile(
+    r"(?:\bending\b|期末|截止|\bshares\b|\bbasic\b|\bdiluted\b|股本|股数|基本股|稀释股|摊薄股)",
+    re.IGNORECASE,
+)
+_EXPLICIT_ENDING_RE = re.compile(r"(?:\bending\b|期末|截止)", re.IGNORECASE)
+_SHARE_COUNT_LABEL_RE = re.compile(r"(?:\bshares\b|\bbasic\b|\bdiluted\b|股本|股数|基本股|稀释股|摊薄股)", re.IGNORECASE)
+_AVG_LABEL_RE = re.compile(
+    r"(?:\baverage\b|\bavg\b|\bdaily\s+(?:volume|active|orders?|users?)\b|日均|月均|均值|\bmau\b|\bdau\b)",
+    re.IGNORECASE,
+)
 _DEDUP_KPI_RE = re.compile(r"(?:\bannual\s+active\b|\baac\b|去重|年度活跃)", re.IGNORECASE)
 
 
@@ -1033,6 +1083,9 @@ def _detect_annual_quarter_map(columns: dict[str, dict[str, Any]], fy_end_month:
     return mapping
 
 
+_DIVISION_BY_REF_RE = re.compile(r"/[^,)]*[A-Z]{1,3}\d+")
+
+
 def _infer_formula_annual_hint(
     expr: str | None,
     q_cols: list[str],
@@ -1051,8 +1104,11 @@ def _infer_formula_annual_hint(
             return "average"
         if up == f"={q4}{row}":
             return "ending_balance"
-    if f"{ann_col.upper()}" in up and "/" in up:
-        return "ratio"
+    # Division by a cell/range reference (e.g. =H10/H25, =IFERROR(H40/AVERAGE(G80,H80),0),
+    # =SUM(J10:M10)/SUM(J11:M11)), excluding constant unit-scaling divisors like /1000.
+    if "/" in up and _DIVISION_BY_REF_RE.search(up):
+        if f"{ann_col.upper()}" in up or any(f"{q.upper()}" in up for q in q_cols):
+            return "ratio"
     return None
 
 
@@ -1295,21 +1351,57 @@ def build_fingerprint(
                 ):
                     current_section = sec_guess
 
-                # Gather row formulas & dominant number format for line_item_map and §8.4
+                # Gather row formulas & dominant number format (majority vote across period cols)
                 row_formulas: list[str] = []
                 row_num_fmt: str | None = None
+                fmt_counts_populated: Counter[str] = Counter()
+                fmt_counts_all: Counter[str] = Counter()
+                quarter_fmt_populated: Counter[str] = Counter()
                 has_summary_border = False
                 for c, cell in row_cells_grouped[r]:
                     col_l = get_column_letter(c)
-                    if col_l in columns_meta and columns_meta[col_l].get("kind") in ("annual", "quarter"):
+                    col_meta = columns_meta.get(col_l)
+                    if col_meta and col_meta.get("kind") in ("annual", "quarter"):
                         f_txt = _extract_formula_text(cell.value)
                         if f_txt:
                             row_formulas.append(f_txt)
-                        if row_num_fmt is None and cell.number_format and cell.number_format != "General":
-                            row_num_fmt = str(cell.number_format)
+                        if cell.number_format and cell.number_format != "General":
+                            nf = str(cell.number_format)
+                            fmt_counts_all[nf] += 1
+                            if cell.value is not None:
+                                fmt_counts_populated[nf] += 1
+                                if col_meta.get("kind") == "quarter":
+                                    quarter_fmt_populated[nf] += 1
                         bdr = getattr(cell, "border", None)
                         if bdr and getattr(bdr.top, "style", None) == "thin" and getattr(bdr.bottom, "style", None) == "double":
                             has_summary_border = True
+
+                def _pick_dominant_fmt(counts: Counter[str]) -> str | None:
+                    if not counts:
+                        return None
+                    # Aggregate votes by format category (ratio vs non-ratio) so mixed
+                    # percent precisions (e.g. 0.0% + 0.00%) pool their votes together;
+                    # tie-break toward non-ratio so stray '%' never wins a tie.
+                    ratio_items = [(fmt, cnt) for fmt, cnt in counts.items() if _RATIO_FMT_RE.search(fmt)]
+                    non_ratio_items = [(fmt, cnt) for fmt, cnt in counts.items() if not _RATIO_FMT_RE.search(fmt)]
+                    ratio_votes = sum(cnt for _, cnt in ratio_items)
+                    non_ratio_votes = sum(cnt for _, cnt in non_ratio_items)
+                    pool = ratio_items if ratio_votes > non_ratio_votes else (non_ratio_items or ratio_items)
+                    return max(pool, key=lambda kv: kv[1])[0]
+
+                row_num_fmt = _pick_dominant_fmt(fmt_counts_populated) or _pick_dominant_fmt(fmt_counts_all)
+                # Guard: if historical annual columns carry '%' format on a flow/amount row whose
+                # populated quarterly columns are predominantly non-ratio and the label has no ratio cue,
+                # do not misclassify the row as ratio.
+                if (
+                    row_num_fmt
+                    and _RATIO_FMT_RE.search(row_num_fmt)
+                    and quarter_fmt_populated
+                    and not _RATIO_LABEL_RE.search(lbl)
+                ):
+                    q_dom = _pick_dominant_fmt(quarter_fmt_populated)
+                    if q_dom and not _RATIO_FMT_RE.search(q_dom):
+                        row_num_fmt = q_dom
 
                 subtotal_or_ratio = is_subtotal_or_ratio_row(
                     lbl,
@@ -1378,11 +1470,14 @@ def build_fingerprint(
                 )
                 if r > (header_row or 1) and lbl and has_period_data:
                     sem_type: str | None = None
+                    section_default_flow = False
                     if _EPS_LABEL_RE.search(lbl):
                         sem_type = "eps"
                     elif row_num_fmt and _RATIO_FMT_RE.search(row_num_fmt):
                         sem_type = "ratio"
                     elif "%" in lbl or "margin" in low_lbl or "growth" in low_lbl or "yoy" in low_lbl or "rate" in low_lbl:
+                        sem_type = "ratio"
+                    elif _UNIT_METRIC_LABEL_RE.search(lbl):
                         sem_type = "ratio"
                     elif _BEGINNING_LABEL_RE.search(lbl):
                         sem_type = "not_applicable"
@@ -1393,11 +1488,16 @@ def build_fingerprint(
                     elif _AVG_LABEL_RE.search(lbl):
                         sem_type = "average"
                     elif current_section in ("income_statement", "cash_flow", "segment_reporting"):
-                        sem_type = "flow"
+                        section_default_flow = True
 
-                    # Priority 2: check existing annual-sum column formulas
+                    # Priority 2: check existing annual column formulas (both 4Q-backed and standalone annual cols)
                     formula_hints: set[str] = set()
-                    for ann_col_l, q_cols in annual_sum_quarters.items():
+                    annual_cols_for_hint = list(annual_sum_quarters.keys())
+                    for col_l, col_meta in columns_meta.items():
+                        if col_meta.get("kind") == "annual" and col_l not in annual_sum_quarters:
+                            annual_cols_for_hint.append(col_l)
+                    for ann_col_l in annual_cols_for_hint:
+                        q_cols = annual_sum_quarters.get(ann_col_l, [])
                         ann_ci = column_index_from_string(ann_col_l)
                         ann_expr = _extract_formula_text(ws.cell(r, ann_ci).value)
                         hint = _infer_formula_annual_hint(ann_expr, q_cols, r, ann_col_l)
@@ -1413,8 +1513,22 @@ def build_fingerprint(
                         conflict_reason = (
                             f"semantic type {sem_type!r} conflicts with existing annual =SUM(quarters) formula"
                         )
+                    elif (
+                        sem_type == "ending_balance"
+                        and formula_hint_type == "average"
+                        and _SHARE_COUNT_LABEL_RE.search(lbl)
+                        and not _EXPLICIT_ENDING_RE.search(lbl)
+                    ):
+                        final_row_type = "average"
                     elif sem_type is not None:
                         final_row_type = sem_type
+                    elif formula_hint_type == "ratio":
+                        # Explicit annual division formula (e.g. ASP, AOV, Fulfilled cost per order,
+                        # ROIC, EV/EBITDA) takes precedence over section-default flow.
+                        final_row_type = "ratio"
+                    elif section_default_flow:
+                        sem_type = "flow"
+                        final_row_type = "flow"
                     elif formula_hint_type in ("flow", "ending_balance", "average", "ratio"):
                         final_row_type = formula_hint_type
                     else:
@@ -1430,7 +1544,7 @@ def build_fingerprint(
                         "conflict_reason": conflict_reason,
                         "unit_scale": unit_scale,
                         "num_fmt": row_num_fmt,
-                        "is_subtotal_or_ratio": subtotal_or_ratio,
+                        "is_subtotal_or_ratio": bool(subtotal_or_ratio or final_row_type == "ratio"),
                     }
 
                 # Cell-level inventory

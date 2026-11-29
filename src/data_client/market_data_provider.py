@@ -392,20 +392,51 @@ class MarketDataProvider:
             # DALTON-HOOK(market-data-fallback): the shared quota marker means
             # every FMP request fails without a network call, so skip the fmp
             # entry up front; a later provider may still answer.
+            # DALTON-HOOK(deployment-credentials): bind one FMPClient fingerprint across preflight and request
+            bound_fmp_token = None
             if entry.name == "fmp":
-                from .fmp.fmp_client import FmpQuotaExhausted, quota_marker_reset
+                from .fmp.data_source import FMPDataSource, _bound_fmp_client
+                from .fmp.fmp_client import (
+                    FmpQuotaExhausted,
+                    acquire_active_fmp_client_with_quota,
+                    quota_marker_reset,
+                )
 
-                reset_at = await quota_marker_reset()
-                if reset_at is not None:
-                    logger.warning(
-                        "market_data.fmp.quota_exhausted | symbol=%s reset_at=%s",
-                        symbol,
-                        reset_at.isoformat(),
-                    )
-                    exc = FmpQuotaExhausted(reset_at)
-                    failures.append((entry.name, exc))
-                    first_miss = first_miss or exc
-                    continue
+                if isinstance(entry.source, FMPDataSource):
+                    try:
+                        fmp_client = await acquire_active_fmp_client_with_quota()
+                    except FmpQuotaExhausted as exc:
+                        logger.warning(
+                            "market_data.fmp.quota_exhausted | symbol=%s reset_at=%s",
+                            symbol,
+                            exc.reset_at.isoformat(),
+                        )
+                        failures.append((entry.name, exc))
+                        first_miss = first_miss or exc
+                        continue
+                    except Exception as exc:
+                        logger.warning(
+                            "market_data.fallback | source=%s symbol=%s error=%s",
+                            entry.name,
+                            symbol,
+                            exc,
+                        )
+                        failures.append((entry.name, exc))
+                        first_miss = first_miss or exc
+                        continue
+                    bound_fmp_token = _bound_fmp_client.set(fmp_client)
+                else:
+                    reset_at = await quota_marker_reset()
+                    if reset_at is not None:
+                        logger.warning(
+                            "market_data.fmp.quota_exhausted | symbol=%s reset_at=%s",
+                            symbol,
+                            reset_at.isoformat(),
+                        )
+                        exc = FmpQuotaExhausted(reset_at)
+                        failures.append((entry.name, exc))
+                        first_miss = first_miss or exc
+                        continue
             try:
                 result = await getattr(entry.source, method)(symbol=symbol, **kwargs)
             except IntervalNotSupported as exc:
@@ -422,6 +453,11 @@ class MarketDataProvider:
                 failures.append((entry.name, exc))
                 first_miss = first_miss or exc
                 continue
+            finally:
+                if bound_fmp_token is not None:
+                    from .fmp.data_source import _bound_fmp_client
+
+                    _bound_fmp_client.reset(bound_fmp_token)
             if isinstance(result, FetchResult):
                 bars, truncated = result.bars, result.truncated
             else:

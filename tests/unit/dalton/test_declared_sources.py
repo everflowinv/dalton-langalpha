@@ -1186,14 +1186,15 @@ class TestToolsListResearchDescription:
         assert "各来源提供什么证据：" in desc
         assert "何时选用哪个路由（按研究情境，基于 catalog）：" in desc
         assert "→ alphaengine（先 search_library 再 get_document）" in desc
-        assert "→ guidepoint；" in desc
         assert "→ transcript（AlphaEngine 业绩会转写；无匹配时用 | 分隔中英文公司名重试或扩大 start/end）" in desc
+        assert "这些数据源请用对应的独立连接器" in desc
         assert "roic" not in desc.lower()
-        assert "→ company-wiki（只读，params.company=TICKER）" in desc
-        assert "→ sales-notes；" in desc
-        assert "→ tmtb；" in desc
-        assert "→ funda-ai；" in desc
-        assert "→ all（company-wiki + sales-notes + tmtb + funda-ai，并行检索 AlphaEngine 与 Guidepoint；不含 transcript）" in desc
+        assert "→ guidepoint" not in desc
+        assert "→ company-wiki" not in desc
+        assert "→ sales-notes" not in desc
+        assert "→ tmtb" not in desc
+        assert "→ funda-ai" not in desc
+        assert "→ all（" not in desc
         assert "ok: false` 不等于“没有数据”" in desc
 
         assert "employee" not in research_tool["inputSchema"]["properties"]["route"]["enum"]

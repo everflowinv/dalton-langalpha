@@ -47,7 +47,7 @@ B 和 C 入库要带 `--cross-check`。本周没有印证就传 `none`，这条�
 
 AlphaEngine：`research(route="alphaengine", operation="search_library", query=..., start=..., end=..., limit=20, params={"sort": "relevance", "industry_names": [...]})`，再 `get_document`。带 query 时 sort 只用 `relevance`。纪要和点评只取最近 2 周，更旧的标「背景，非本周增量」。
 
-Guidepoint：`research(route="guidepoint", operation="search_library", query=..., start=..., end=..., limit=30, params={"keywords": [...], "recency_bias": 50})`。三个角度：价格与批价、单店与单位经济性、渠道与竞争。优先本周，否则最近 2 周并标背景，再没有就写「本周无相关新增访谈」。逐字引用不超过 20 个英文词，并附 source attribution。不写专家姓名。
+Guidepoint：`dalton_guidepoint.search_library(query=..., start=..., end=..., limit=30, params={"keywords": [...], "recency_bias": 50})`。三个角度：价格与批价、单店与单位经济性、渠道与竞争。优先本周，否则最近 2 周并标背景，再没有就写「本周无相关新增访谈」。逐字引用不超过 20 个英文词，并附 source attribution。不写专家姓名。
 
 网页：`web_search(query, start_date=START, end_date=END, time_range="week")`。`topic` 可以不传。
 

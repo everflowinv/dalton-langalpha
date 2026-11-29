@@ -30,6 +30,7 @@ from src.server.services.plugins.errors import (
 )
 from src.server.services.plugins.fetch import (
     ARCHIVE_SUFFIXES,
+    canonical_catalog_archive_ref,  # DALTON-HOOK(deployment-credentials): normalize legacy signed catalog archive refs on update
     compose_subdir_url,
     fetch_plugin_source,
     package_site,
@@ -94,13 +95,19 @@ async def resolve_url_source(source_url: str, subdir: str | None) -> PackageSour
     lands on the same plugin. Raises PluginFatal.
     """
     # Imported here: the catalog reads name_hint from this module.
-    from src.server.services.plugins.marketplace import lists_source
+    from src.server.services.plugins.marketplace import (
+        _resolve_marketplace_snapshot,
+        lists_source,
+    )
 
     source_ref = (
         compose_subdir_url(source_url, subdir) if subdir is not None else source_url
     )
+    # DALTON-HOOK(deployment-credentials): capture one MarketplaceCredentialSnapshot for lists_source and fetch_plugin_source
+    mp_cfg = _resolve_marketplace_snapshot()
+    is_listed = await lists_source(source_ref, marketplace=mp_cfg)
     raw, url_subdir = await fetch_plugin_source(
-        source_url, listed=await lists_source(source_ref)
+        source_url, listed=is_listed, marketplace=mp_cfg
     )
     chosen = subdir if subdir is not None else url_subdir
     return PackageSource(
@@ -125,13 +132,38 @@ async def resolve_update_source(stored: str, source_url: str | None) -> PackageS
     """
     if source_url is not None:
         site, held = package_site(source_url), package_site(stored)
-        if site is None or held is None or site.place != held.place:
+        same_place = site is not None and held is not None and site.place == held.place
+        target = source_url
+        if not same_place:
+            # DALTON-HOOK(deployment-credentials): compare query-stripped archive identity only when confirmed to belong to the current catalog archive
+            from src.server.services.plugins.marketplace import (
+                _resolve_marketplace_snapshot,
+                lists_source,
+            )
+
+            mp_cfg = _resolve_marketplace_snapshot()
+            canon_source = canonical_catalog_archive_ref(source_url, marketplace=mp_cfg)
+            canon_stored = canonical_catalog_archive_ref(stored, marketplace=mp_cfg)
+            if canon_source is not None and canon_stored is not None:
+                c_site, c_held = package_site(canon_source), package_site(canon_stored)
+                if (
+                    c_site is not None
+                    and c_held is not None
+                    and c_site.place == c_held.place
+                    and await lists_source(canon_source, marketplace=mp_cfg)
+                ):
+                    same_place = True
+                    target = canon_source
+        if not same_place:
             raise PluginRefused(
                 "plugin_source_mismatch",
                 "an update can only move this plugin to another revision of "
                 "the repository and folder it was installed from",
             )
-    return await resolve_url_source(source_url or stored, None)
+    else:
+        # DALTON-HOOK(deployment-credentials): canonicalize legacy signed archive source_ref so server resolves current signed URL
+        target = canonical_catalog_archive_ref(stored) or stored
+    return await resolve_url_source(target, None)
 
 
 def resolve_upload_source(

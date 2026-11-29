@@ -1141,7 +1141,7 @@ def cmd_plan(args):
               "跑 earnings --lookback 10 --days 21，先用已披露的财报解释本周，再给待验证写到期日",
               "跑 names --subsector <key> 取 ae_query，按顺序试，中文名只来自这份输出",
               "web_search(query, start_date, end_date)；点名公司的卖方用 research(route=\"alphaengine\", operation=\"search_library\", query=中文名, start, end, limit, params={\"sort\": \"relevance\", \"document_categories\": [\"foreign_report\"]})，再 get_document。主题检索才传 industry_names。带 query 时 sort 只用 relevance",
-              "research(route=\"guidepoint\", operation=\"search_library\", query, start, end, limit=30, params={\"keywords\": [...], \"recency_bias\": 50})",
+              "dalton_guidepoint.search_library(query=..., start=..., end=..., limit=30, params={\"keywords\": [...], \"recency_bias\": 50})",
               "community(route=\"last30days\", operation=\"search\", query, days=7, plan={\"subqueries\": [{\"search_query\": ..., \"ranking_query\": ...}]})",
               "日股披露跑 jp-disclosures；标题没有数字的 guidance 与 monthly_sales 用 WebFetch 打开 PDF",
               "美股公告用 finance(route=\"sec\", operation=\"list-filings\", ticker, form)",

@@ -475,6 +475,12 @@ settings:
     cos: excluded:服务端特性门控与内部授权覆盖，由服务端接口控制
     profiles: [everflow, core]
 
+  - key: user_preferences.other_preference.feature_overrides.page_tabs
+    stored_in: user_preferences.other_preference.feature_overrides.page_tabs（通过 PUT /api/v1/features/page_tabs 写入）
+    web_entry: 设置 → 通用与外观 → 显示 → 顶部页面标签
+    cos: excluded:前端界面顶部标签栏布局偏好，由用户在设置页调整
+    profiles: [everflow, core]
+
   - key: user_preferences.other_preference.account_setup_completed_at
     stored_in: user_preferences.other_preference.account_setup_completed_at
     web_entry: 托管引导完成时间（服务端只读标记）
@@ -1491,6 +1497,7 @@ settings:
       - PUT /api/v1/dalton/deployment-settings
     route_fields:
       - values
+      - key_pools
 
   - key: deployment_settings.DALTON_GOOGLE_OAUTH_CLIENT_SECRET
     stored_in: deployment_settings（name = 'DALTON_GOOGLE_OAUTH_CLIENT_SECRET'，pgcrypto 加密）
@@ -1528,6 +1535,102 @@ settings:
     cos: excluded:部署级邮件采集通道切换与回退开关，由运维在部署环境 .env 维护
     profiles: [everflow]
     capability: fund_automations
+
+  - key: deployment_settings.SEC_USER_AGENT
+    stored_in: deployment_settings（name = 'SEC_USER_AGENT'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ SEC EDGAR 合规身份
+    cos: excluded:admin_session_only（部署级集成凭据，由管理员在集成凭据页配置）
+    profiles: [everflow, core]
+
+  - key: deployment_settings.BRAND_NAME
+    stored_in: deployment_settings（name = 'BRAND_NAME'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 系统显示品牌名称
+    cos: excluded:admin_session_only（部署级品牌配置，由管理员在集成凭据页配置）
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_TIMEZONE
+    stored_in: deployment_settings（name = 'DALTON_TIMEZONE'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 部署默认时区
+    cos: excluded:admin_session_only（部署级默认时区配置，由管理员在集成凭据页配置）
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_INVITE_EMAIL_DOMAIN
+    stored_in: deployment_settings（name = 'DALTON_INVITE_EMAIL_DOMAIN'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 本地账号默认内部邮箱域名后缀
+    cos: excluded:admin_session_only（部署级本地账号配置，由管理员在集成凭据页配置）
+    profiles: [core]
+
+  - key: deployment_settings.DALTON_DISABLED_PROVIDERS
+    stored_in: deployment_settings（name = 'DALTON_DISABLED_PROVIDERS'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 全局熔断禁用模型供应商列表
+    cos: excluded:admin_session_only（部署级模型熔断策略，由管理员在集成凭据页配置）
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_ASSIST_FALLBACK_MODEL
+    stored_in: deployment_settings（name = 'DALTON_ASSIST_FALLBACK_MODEL'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 辅助任务兜底模型列表
+    cos: excluded:admin_session_only（部署级辅助模型兜底策略，由管理员在集成凭据页配置）
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_BUDGET_GATE
+    stored_in: deployment_settings（name = 'DALTON_BUDGET_GATE'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 团队每日费用硬门禁开关
+    cos: excluded:admin_session_only（部署级团队预算门禁开关，由管理员在集成凭据页配置）
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_ARTIFACT_PUBLISHING_ENABLED
+    stored_in: deployment_settings（name = 'DALTON_ARTIFACT_PUBLISHING_ENABLED'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 产物发布、版本与划词评论总开关
+    cos: excluded:admin_session_only（部署级产物发布总开关，由管理员在集成凭据页配置）
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_CAP_COLLEAGUE_SHARING
+    stored_in: deployment_settings（name = 'DALTON_CAP_COLLEAGUE_SHARING'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 同事工作区共享与跨区访问能力
+    cos: excluded:admin_session_only（部署级团队协作能力开关，由管理员在集成凭据页配置）
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_COLLEAGUE_DISPATCH_ENABLED
+    stored_in: deployment_settings（name = 'DALTON_COLLEAGUE_DISPATCH_ENABLED'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 研究总监向同事工作区派活开关
+    cos: excluded:admin_session_only（部署级团队协作派活开关，由管理员在集成凭据页配置）
+    profiles: [everflow, core]
+
+  - key: deployment_settings.PLUGIN_MARKETPLACE_URL
+    stored_in: deployment_settings（name = 'PLUGIN_MARKETPLACE_URL'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 外部插件市场目录地址
+    cos: excluded:admin_session_only（部署级外部插件市场配置，由管理员在集成凭据页配置）
+    profiles: [everflow, core]
+
+  - key: deployment_settings.PLUGIN_MARKETPLACE_TOKEN
+    stored_in: deployment_settings（name = 'PLUGIN_MARKETPLACE_TOKEN'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 私有插件市场只读令牌
+    cos: excluded:admin_session_only（部署级外部插件市场密钥，由管理员在集成凭据页配置）
+    profiles: [everflow, core]
+
+  - key: deployment_settings.APNS_KEY_ID
+    stored_in: deployment_settings（name = 'APNS_KEY_ID'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ APNs 密钥标识（Key ID）
+    cos: excluded:admin_session_only（部署级移动推送凭据，由管理员在集成凭据页配置）
+    profiles: [everflow, core]
+
+  - key: deployment_settings.APNS_TEAM_ID
+    stored_in: deployment_settings（name = 'APNS_TEAM_ID'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Apple 开发者团队 ID（Team ID）
+    cos: excluded:admin_session_only（部署级移动推送凭据，由管理员在集成凭据页配置）
+    profiles: [everflow, core]
+
+  - key: deployment_settings.APNS_PRIVATE_KEY
+    stored_in: deployment_settings（name = 'APNS_PRIVATE_KEY'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ APNs .p8 私钥（PEM）
+    cos: excluded:admin_session_only（部署级移动推送密钥，由管理员在集成凭据页配置）
+    profiles: [everflow, core]
+
+  - key: deployment_settings.APNS_BUNDLE_IDS
+    stored_in: deployment_settings（name = 'APNS_BUNDLE_IDS'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 允许推送的客户端 Bundle ID 列表
+    cos: excluded:admin_session_only（部署级移动推送配置，由管理员在集成凭据页配置）
+    profiles: [everflow, core]
 
   - key: integration.preferences
     stored_in: dalton_user_integrations（primary_calendar_id / tracker_calendar_id / allow_create_draft / allow_send_mail）

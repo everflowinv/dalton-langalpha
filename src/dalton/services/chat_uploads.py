@@ -344,7 +344,7 @@ def build_sandbox_object_relay_request(
     """
     provider = _sandbox_provider_name(sandbox)
     base_url = (
-        (os.getenv("EGRESS_RELAY_BASE_URL") or "").strip().rstrip("/")
+        (os.getenv("SERVER_SANDBOX_URL") or "").strip().rstrip("/")
         or effective_relay_base_url(provider).rstrip("/")
     )
     if not base_url:

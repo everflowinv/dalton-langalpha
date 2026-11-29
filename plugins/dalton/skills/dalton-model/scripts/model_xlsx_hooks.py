@@ -8,6 +8,7 @@ and inside sandboxes (stdlib + lxml + openpyxl only, no ``src.dalton`` import).
 
 from __future__ import annotations
 
+from collections import defaultdict
 import contextlib
 import io
 import json
@@ -928,6 +929,8 @@ def _register_new_sheet_in_donor(
     donor_infos: list[zipfile.ZipInfo],
     donor_payload: dict[str, bytes],
     sheet_name: str,
+    *,
+    insert_index: int | None = None,
 ) -> str:
     """Register a newly created worksheet part in donor's workbook.xml, workbook.xml.rels, and [Content_Types].xml."""
     existing_parts = set(donor_payload)
@@ -957,19 +960,51 @@ def _register_new_sheet_in_donor(
         rels_root, xml_declaration=True, encoding="UTF-8", standalone=True
     )
 
-    # Register in xl/workbook.xml
+    # Register in xl/workbook.xml and remap 0-based worksheet indices
+    # (definedName@localSheetId, workbookView@activeTab / @firstSheet) whenever a
+    # new worksheet is inserted before existing sheets.
     wb_root = etree.fromstring(donor_payload["xl/workbook.xml"], _XML)
     sheets_el = wb_root.find(f"{{{_SML}}}sheets")
     if sheets_el is None:
         sheets_el = etree.SubElement(wb_root, f"{{{_SML}}}sheets")
+    existing_sheets = sheets_el.findall(f"{{{_SML}}}sheet")
+    old_len = len(existing_sheets)
     used_sids = {
         int(s.get("sheetId"))
-        for s in sheets_el.findall(f"{{{_SML}}}sheet")
+        for s in existing_sheets
         if (s.get("sheetId") or "").isdigit()
     }
     new_sid = max(used_sids, default=0) + 1
-    sh_el = etree.SubElement(sheets_el, f"{{{_SML}}}sheet", name=sheet_name, sheetId=str(new_sid))
+    sh_el = etree.Element(f"{{{_SML}}}sheet", name=sheet_name, sheetId=str(new_sid))
     sh_el.set(_REL_ID, new_rid)
+    if insert_index is not None and 0 <= insert_index <= old_len:
+        actual_idx = insert_index
+        sheets_el.insert(actual_idx, sh_el)
+    else:
+        actual_idx = old_len
+        sheets_el.append(sh_el)
+
+    if actual_idx < old_len:
+        for dn_el in wb_root.iter(f"{{{_SML}}}definedName"):
+            lsid = dn_el.get("localSheetId")
+            if lsid is not None and lsid.isdigit():
+                val = int(lsid)
+                if val >= actual_idx:
+                    dn_el.set("localSheetId", str(val + 1))
+        for wv_el in wb_root.iter(f"{{{_SML}}}workbookView"):
+            atab = wv_el.get("activeTab")
+            if atab is not None and atab.isdigit():
+                val = int(atab)
+                if val >= actual_idx:
+                    wv_el.set("activeTab", str(val + 1))
+            elif atab is None and actual_idx == 0 and old_len > 0:
+                wv_el.set("activeTab", "1")
+            fsh = wv_el.get("firstSheet")
+            if fsh is not None and fsh.isdigit():
+                val = int(fsh)
+                if val >= actual_idx:
+                    wv_el.set("firstSheet", str(val + 1))
+
     donor_payload["xl/workbook.xml"] = etree.tostring(
         wb_root, xml_declaration=True, encoding="UTF-8", standalone=True
     )
@@ -1070,6 +1105,13 @@ def merge_edited_sheets_into_donor(
 
     donor_parts = _sheet_parts(donor_payload)
     edited_parts = _sheet_parts(edited_payload)
+    edited_wb_root = etree.fromstring(edited_payload["xl/workbook.xml"], _XML)
+    edited_sheet_order = [
+        str(s.get("name") or "")
+        for s in edited_wb_root.iter(f"{{{_SML}}}sheet")
+        if s.get("name")
+    ]
+    edited_sheet_idx = {name: idx for idx, name in enumerate(edited_sheet_order)}
 
     styles_mut = _StylesMutator(donor_infos, donor_payload)
     xf_map, dxf_map = styles_mut.build_remappers(edited_payload.get("xl/styles.xml"))
@@ -1083,14 +1125,23 @@ def merge_edited_sheets_into_donor(
 
     merged_sheets: list[str] = []
     imported_part_map: dict[str, str] = {}
-    for sh_name in sorted(set(modified_sheets)):
+    ordered_modified = sorted(
+        set(modified_sheets),
+        key=lambda s: (edited_sheet_idx.get(s, 10**9), s),
+    )
+    for sh_name in ordered_modified:
         ed_part = edited_parts.get(sh_name)
         if not ed_part or ed_part not in edited_payload:
             continue
         is_new_sheet = sh_name not in donor_parts
         d_part = donor_parts.get(sh_name)
         if d_part is None:
-            d_part = _register_new_sheet_in_donor(donor_infos, donor_payload, sh_name)
+            d_part = _register_new_sheet_in_donor(
+                donor_infos,
+                donor_payload,
+                sh_name,
+                insert_index=edited_sheet_idx.get(sh_name),
+            )
             donor_parts[sh_name] = d_part
         orig_donor_sh_bytes = None if is_new_sheet else donor_payload.get(d_part)
 
@@ -1874,7 +1925,19 @@ def restore_donor_cache(
 
     charts_updated = 0
     if recalc_mod is not None and hasattr(recalc_mod, "refresh_charts"):
-        charts_updated, _ = recalc_mod.refresh_charts(payload)
+        donor_mod_cells: dict[str, set[str]] = defaultdict(set)
+        for sh, coords in touched_all.items():
+            if sh not in skip_sheets and coords:
+                donor_mod_cells[sh].update(coords)
+        for sh, coords in touched_formulas.items():
+            if sh not in skip_sheets and coords:
+                donor_mod_cells[sh].update(coords)
+        charts_updated, _ = _refresh_charts_scoped(
+            recalc_mod,
+            payload,
+            modified_cells=donor_mod_cells,
+            skip_sheets=skip_sheets,
+        )
 
     tmp = target.with_name(target.name + ".donor.tmp")
     with zipfile.ZipFile(tmp, "w") as zout:
@@ -1888,6 +1951,91 @@ def restore_donor_cache(
         "kept_cache_count": kept_cache_count,
         "charts_updated": charts_updated,
     }
+
+
+def _refresh_charts_scoped(
+    recalc_mod: Any,
+    payload: dict[str, bytes],
+    *,
+    modified_cells: dict[str, set[str]] | None,
+    skip_sheets: set[str] | None = None,
+) -> tuple[int, list[str]]:
+    """Refresh chart caches ONLY for series referencing cells in ``modified_cells``.
+
+    Charts that reference untouched sheets (e.g. ``Model - JD`` during a ``vs Consensus``
+    writeback) or untouched cells are left byte-for-byte identical.
+    """
+    chart_parts = sorted(
+        n for n in payload if n.startswith("xl/charts/") and n.endswith(".xml")
+    )
+    if not chart_parts:
+        return 0, []
+    if modified_cells is None:
+        return recalc_mod.refresh_charts(payload)
+
+    skip = set(skip_sheets or ())
+    scoped_cells: dict[str, set[str]] = {
+        str(sh): {str(c).upper() for c in coords}
+        for sh, coords in modified_cells.items()
+        if str(sh) not in skip and coords
+    }
+    if not scoped_cells:
+        return 0, []
+
+    if not all(
+        hasattr(recalc_mod, attr)
+        for attr in ("cell_index", "ref_cells", "write_cache", "CH")
+    ):
+        return recalc_mod.refresh_charts(payload)
+
+    index = recalc_mod.cell_index(payload)
+    sheets = set(index)
+    ch_ns = recalc_mod.CH
+    updated = 0
+    skipped: list[str] = []
+
+    for part in chart_parts:
+        root = etree.fromstring(payload[part], _XML)
+        changed = False
+        for ref in root.iter(f"{ch_ns}numRef", f"{ch_ns}strRef", f"{ch_ns}multiLvlStrRef"):
+            f = ref.find(f"{ch_ns}f")
+            if ref.tag == f"{ch_ns}multiLvlStrRef":
+                if f is not None and f.text:
+                    # Only report skipped multi-level refs if they mention a modified sheet
+                    f_txt = f.text
+                    if any(sh in f_txt for sh in scoped_cells):
+                        skipped.append(f_txt)
+                continue
+            target = recalc_mod.ref_cells(f.text if f is not None else None, sheets)
+            if target is None:
+                if f is not None and f.text and any(sh in f.text for sh in scoped_cells):
+                    skipped.append(f.text)
+                continue
+            sheet, refs = target
+            mod_for_sheet = scoped_cells.get(sheet)
+            if not mod_for_sheet or not any(str(coord).upper() in mod_for_sheet for coord in refs):
+                continue
+            numeric = ref.tag == f"{ch_ns}numRef"
+            points: list[tuple[int, str]] = []
+            for i, coord in enumerate(refs):
+                got = index[sheet].get(coord)
+                if got is None or (numeric and got[0] != "n"):
+                    continue
+                points.append((i, got[1]))
+            changed |= recalc_mod.write_cache(
+                ref,
+                f"{ch_ns}numCache" if numeric else f"{ch_ns}strCache",
+                len(refs),
+                points,
+            )
+        if changed:
+            fresh = etree.tostring(
+                root, xml_declaration=True, encoding="UTF-8", standalone=True
+            )
+            if fresh != payload[part]:
+                payload[part] = fresh
+                updated += 1
+    return updated, sorted(set(skipped))
 
 
 def _values_differ(cur_t: str | None, cur_v: str | None, new_t: str | None, new_v: str | None) -> bool:
@@ -1939,6 +2087,11 @@ def _transfer_values_selective(
     recalc_errors: list[dict[str, Any]] = []
     downstream_exempt_diffs: list[dict[str, Any]] = []
     unmatched_cells: list[dict[str, str]] = []
+    written_cells: dict[str, set[str]] = defaultdict(set)
+    touched_all_spec = {
+        str(sh): {str(coord).upper() for coord in (coords or ())}
+        for sh, coords in (spec.get("touched_cells") or {}).items()
+    }
 
     for name, part in recalc_mod.sheet_parts(payload).items():
         if part not in payload:
@@ -2047,6 +2200,7 @@ def _transfer_values_selective(
                     )
                     _apply_cached_value(c, t, text)
                     written += 1
+                    written_cells[name].add(ref_u)
                     changed = True
                 else:
                     recalc_errors.append(
@@ -2071,6 +2225,7 @@ def _transfer_values_selective(
 
             _apply_cached_value(c, t, text)
             written += 1
+            written_cells[name].add(ref_u)
             changed = True
 
         if changed:
@@ -2078,7 +2233,19 @@ def _transfer_values_selective(
                 root, xml_declaration=True, encoding="UTF-8", standalone=True
             )
 
-    charts_updated, chart_refs_skipped = recalc_mod.refresh_charts(payload)
+    chart_mod_cells: dict[str, set[str]] = defaultdict(set)
+    for sh, coords in written_cells.items():
+        if sh not in skip_sheets and coords:
+            chart_mod_cells[sh].update(coords)
+    for sh, coords in touched_all_spec.items():
+        if sh not in skip_sheets and coords:
+            chart_mod_cells[sh].update(coords)
+    charts_updated, chart_refs_skipped = _refresh_charts_scoped(
+        recalc_mod,
+        payload,
+        modified_cells=chart_mod_cells,
+        skip_sheets=skip_sheets,
+    )
     tmp = dst.with_name(dst.name + ".tmp")
     with zipfile.ZipFile(tmp, "w") as zout:
         for info in infos:
@@ -2104,51 +2271,71 @@ def recalculate_keep_cache(
     keep_cache_spec: dict[str, Any] | None,
     *,
     on_before_replace: Any = None,
+    on_after_replace: Any = None,
 ) -> dict[str, Any]:
-    """Run Step 1 (donor cache restore) then Step 2 (temp-copy LibreOffice selective merge)."""
+    """Run Step 1 (donor cache restore) then Step 2 (temp-copy LibreOffice selective merge).
+
+    Both donor cache restore and recalculation run strictly on temporary copies
+    inside a TemporaryDirectory; ``src`` on disk is never modified until the
+    final staged workbook is ready and ``on_before_replace`` has staged the
+    paired ``coord_map.json`` and ``pending_transition`` receipt.
+    """
     spec = dict(keep_cache_spec or {})
     kept_cache_count = 0
     donor_restored = False
-    if spec.get("cache_donor_path") and "--check-only" not in flags:
-        res = restore_donor_cache(src, spec, recalc_mod=recalc_mod)
-        kept_cache_count = int(res.get("kept_cache_count", 0))
-        donor_restored = bool(res.get("donor_cache_restored", True))
-
-    if "--restore-donor-only" in flags:
-        return {
-            "status": "success",
-            "file": str(src),
-            "engine": "donor_only",
-            "donor_cache_restored": donor_restored,
-            "kept_cache_count": kept_cache_count,
-            "written": "--check-only" not in flags,
-        }
-
-    formulas, names, linked_part = recalc_mod.collect_formulas(src)
-    linked_cells = recalc_mod.external_references(formulas)
-    linked_names = recalc_mod.external_names(names)
-    has_external = linked_part or bool(linked_cells) or bool(linked_names)
-    allow_external = bool(spec.get("allow_external_links", True)) or ("--force" in flags)
-    if has_external and not allow_external:
-        return {
-            "status": "recalc_failed",
-            "file": str(src),
-            "engine": str(spec.get("engine") or "libreoffice"),
-            "donor_cache_restored": donor_restored,
-            "kept_cache_count": kept_cache_count,
-            "reason": "workbook has external links and allow_external_links is false",
-            "external_links": True,
-            "written": False,
-        }
-
-    engine = str(spec.get("engine") or "libreoffice").strip().lower()
-    if engine not in ("libreoffice", "auto"):
-        engine = "libreoffice"
+    written_back = "--check-only" not in flags
 
     with tempfile.TemporaryDirectory(prefix="recalc_kc_") as tmp:
         tmp_dir = Path(tmp)
+        base_copy = tmp_dir / ("base_" + src.name)
+        shutil.copyfile(src, base_copy)
+
+        if spec.get("cache_donor_path") and written_back:
+            res = restore_donor_cache(base_copy, spec, recalc_mod=recalc_mod)
+            kept_cache_count = int(res.get("kept_cache_count", 0))
+            donor_restored = bool(res.get("donor_cache_restored", True))
+
+        if "--restore-donor-only" in flags:
+            if written_back and donor_restored:
+                staged = src.with_name(src.name + ".recalc.tmp")
+                shutil.copyfile(base_copy, staged)
+                if callable(on_before_replace):
+                    on_before_replace(staged)
+                os.replace(staged, src)
+                if callable(on_after_replace):
+                    on_after_replace()
+            return {
+                "status": "success",
+                "file": str(src),
+                "engine": "donor_only",
+                "donor_cache_restored": donor_restored,
+                "kept_cache_count": kept_cache_count,
+                "written": written_back,
+            }
+
+        formulas, names, linked_part = recalc_mod.collect_formulas(base_copy)
+        linked_cells = recalc_mod.external_references(formulas)
+        linked_names = recalc_mod.external_names(names)
+        has_external = linked_part or bool(linked_cells) or bool(linked_names)
+        allow_external = bool(spec.get("allow_external_links", True)) or ("--force" in flags)
+        if has_external and not allow_external:
+            return {
+                "status": "recalc_failed",
+                "file": str(src),
+                "engine": str(spec.get("engine") or "libreoffice"),
+                "donor_cache_restored": donor_restored,
+                "kept_cache_count": kept_cache_count,
+                "reason": "workbook has external links and allow_external_links is false",
+                "external_links": True,
+                "written": False,
+            }
+
+        engine = str(spec.get("engine") or "libreoffice").strip().lower()
+        if engine not in ("libreoffice", "auto"):
+            engine = "libreoffice"
+
         work = tmp_dir / src.name
-        shutil.copyfile(src, work)
+        shutil.copyfile(base_copy, work)
 
         values = None
         used_engine = "libreoffice"
@@ -2171,7 +2358,7 @@ def recalculate_keep_cache(
                     "external_links": bool(has_external),
                     "written": False,
                 }
-            shutil.copyfile(src, work)
+            shutil.copyfile(base_copy, work)
             captured_out = io.StringIO()
             try:
                 with contextlib.redirect_stdout(captured_out):
@@ -2222,16 +2409,17 @@ def recalculate_keep_cache(
             recalc_errors,
             downstream_exempt_diffs,
             unmatched_cells,
-        ) = _transfer_values_selective(recalc_mod, src, patched, values, formulas, spec)
+        ) = _transfer_values_selective(recalc_mod, base_copy, patched, values, formulas, spec)
         kept_cache_count += kept_on_error
 
-        written_back = "--check-only" not in flags
         if written_back:
             staged = src.with_name(src.name + ".recalc.tmp")
             shutil.copyfile(patched, staged)
             if callable(on_before_replace):
                 on_before_replace(staged)
             os.replace(staged, src)
+            if callable(on_after_replace):
+                on_after_replace()
 
     non_exempt_errors = [e for e in recalc_errors if not e.get("exempt")]
     summary: dict[str, int] = {}

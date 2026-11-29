@@ -105,7 +105,48 @@
     }));
   };
 
+  // DALTON-HOOK(modeling-probe): capture optional deterministic host probe &
+  // last-dispatch error classifier when the host provides them, and drop raw globals.
+  const hostProbeModelCandidate =
+    typeof globalThis.__host_probe_model_candidate === "function"
+      ? globalThis.__host_probe_model_candidate
+      : null;
+  if (hostProbeModelCandidate !== null) {
+    delete globalThis.__host_probe_model_candidate;
+  }
+  const hostLastDispatchError =
+    typeof globalThis.__host_last_dispatch_error === "function"
+      ? globalThis.__host_last_dispatch_error
+      : null;
+  if (hostLastDispatchError !== null) {
+    delete globalThis.__host_last_dispatch_error;
+  }
+
   for (const k of ["agent", "phase", "log", "parallel", "pipeline"]) {
     Object.defineProperty(globalThis, k, { writable: false, configurable: false });
+  }
+  if (hostProbeModelCandidate !== null) {
+    globalThis.probeModelCandidate = async function probeModelCandidate(spec) {
+      if (spec !== undefined && (typeof spec !== "object" || spec === null || Array.isArray(spec)))
+        throw new NativeTypeError("probeModelCandidate(spec): spec must be a plain object");
+      const response = await hostProbeModelCandidate(spec ?? {});
+      if (!response || !response.ok) {
+        throw new Error((response && response.error) || "probeModelCandidate failed");
+      }
+      return response.value;
+    };
+    Object.defineProperty(globalThis, "probeModelCandidate", {
+      writable: false,
+      configurable: false,
+    });
+  }
+  if (hostLastDispatchError !== null) {
+    globalThis.lastDispatchError = function lastDispatchError(label) {
+      return hostLastDispatchError(String(label ?? ""));
+    };
+    Object.defineProperty(globalThis, "lastDispatchError", {
+      writable: false,
+      configurable: false,
+    });
   }
 })();

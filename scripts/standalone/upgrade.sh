@@ -19,18 +19,20 @@
 # the preserved `pre-upgrade-<timestamp>` image tags, release snapshot, backup
 # directory, and exact `--compose-files`.
 #
-# Usage:
-#   bash scripts/standalone/upgrade.sh --release-tar /path/to/dalton-core-v1.2.0.tar.gz
-#   bash scripts/standalone/upgrade.sh --release-dir /tmp/dalton-core-next --backup-dir /var/backups/dalton
+# Usage (always run upgrade.sh from the unpacked NEW release with --work-dir):
+#   mkdir -p /tmp/dalton-core-next && tar -xzf /path/to/dalton-core-v1.2.0.tar.gz --strip-components=1 -C /tmp/dalton-core-next
+#   bash /tmp/dalton-core-next/scripts/standalone/upgrade.sh --work-dir /opt/dalton --release-dir /tmp/dalton-core-next --backup-dir /var/backups/dalton
+#   bash /tmp/dalton-core-next/scripts/standalone/upgrade.sh --work-dir /opt/dalton --release-tar /path/to/dalton-core-v1.2.0.tar.gz --backup-dir /var/backups/dalton
 set -euo pipefail
 umask 077
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck source=scripts/standalone/env_tokens.sh
 source "${SCRIPT_DIR}/env_tokens.sh"
 # shellcheck source=scripts/standalone/_compose_env.sh
 source "${SCRIPT_DIR}/_compose_env.sh"
-WORK_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+SCRIPT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd -P)"
+WORK_DIR="$SCRIPT_ROOT"
 RELEASE_TAR=""
 RELEASE_DIR=""
 BACKUP_OUTPUT_DIR=""
@@ -236,7 +238,7 @@ if [[ -n "$CA_FILE" && ( ! -r "$CA_FILE" || ! -s "$CA_FILE" ) ]]; then
   exit 1
 fi
 
-WORK_DIR="$(cd "$WORK_DIR" && pwd)"
+WORK_DIR="$(cd "$WORK_DIR" && pwd -P)"
 ENV_FILE="${WORK_DIR}/.env"
 if [[ ! -f "$ENV_FILE" ]]; then
   err "Missing ${ENV_FILE}. Run scripts/standalone/init.sh first or pass --work-dir."
@@ -351,6 +353,9 @@ EDGE_REPO="${EDGE_IMAGE%:*}"
 PRE_BACKEND_TAG=""
 PRE_EDGE_TAG=""
 PRE_CRAWLER_TAG=""
+ENV_SNAPSHOT_FILE="${SNAPSHOT_DIR}/.env"
+ENV_SNAPSHOT_SAVED=0
+ENV_MODIFIED=0
 SNAPSHOT_CREATED=0
 FILES_REPLACED=0
 IMAGES_BUILT=0
@@ -387,10 +392,10 @@ print_rollback_steps() {
       printf "  Upgrade aborted BEFORE database migrations started (database was not modified).\n" >&2
     fi
     if [[ "$AUTO_UP_RC" -eq 0 && "$AUTO_HEALTH_OK" -eq 1 ]]; then
-      printf "  upgrade.sh has ALREADY restored the pre-upgrade release files, container image tags,\n" >&2
+      printf "  upgrade.sh has ALREADY restored the pre-upgrade release files, .env, container image tags,\n" >&2
       printf "  and restarted the previous services (%s) — backend /health passed.\n" "${STOPPED_SERVICES[*]:-backend crawler}" >&2
     else
-      printf "  WARNING: Pre-upgrade release files and container image tags WERE restored, but\n" >&2
+      printf "  WARNING: Pre-upgrade .env, release files, and container image tags WERE restored, but\n" >&2
       printf "           previous services (%s) did NOT start cleanly or failed /health\n" "${STOPPED_SERVICES[*]:-backend crawler}" >&2
       printf "           (compose up exit=%s, health_ok=%s). Do NOT wipe volumes or restore data.\n" "$AUTO_UP_RC" "$AUTO_HEALTH_OK" >&2
       printf "  Manually restart and inspect the restored previous services:\n" >&2
@@ -408,7 +413,7 @@ print_rollback_steps() {
     printf "=========================================================================\n" >&2
     return 0
   fi
-  if [[ "$FILES_REPLACED" -eq 0 && "$IMAGES_BUILT" -eq 0 && "$MIGRATION_STATE" == "before" ]]; then
+  if [[ "$FILES_REPLACED" -eq 0 && "$ENV_MODIFIED" -eq 0 && "$IMAGES_BUILT" -eq 0 && "$MIGRATION_STATE" == "before" ]]; then
     printf "  Failure occurred BEFORE release files, container images, or the database were modified.\n" >&2
     if [[ -n "$PRE_UPGRADE_BACKUP" && -d "$PRE_UPGRADE_BACKUP" ]]; then
       printf "  Pre-upgrade backup : %s (no data restore required)\n" "$PRE_UPGRADE_BACKUP" >&2
@@ -449,6 +454,11 @@ print_rollback_steps() {
 
   printf "  To roll back safely:\n" >&2
   local step_no=1
+  if [[ "$ENV_MODIFIED" -eq 1 && "$ENV_SNAPSHOT_SAVED" -eq 1 && -f "$ENV_SNAPSHOT_FILE" ]]; then
+    printf "    %d. Restore the pre-upgrade .env (before restoring release files and images):\n" "$step_no" >&2
+    printf "         %s && %s\n" "$(fmt_cmd cp "$ENV_SNAPSHOT_FILE" "$ENV_FILE")" "$(fmt_cmd chmod 600 "$ENV_FILE")" >&2
+    step_no=$(( step_no + 1 ))
+  fi
   if [[ "$FILES_REPLACED" -eq 1 && "$SNAPSHOT_CREATED" -eq 1 && -d "$SNAPSHOT_DIR" ]]; then
     local rsync_cmd=(
       rsync -a --delete
@@ -536,20 +546,20 @@ if [[ -n "$RELEASE_TAR" ]]; then
   STAGE_RELEASE="$(mktemp -d)"
   tar -xzf "$RELEASE_TAR" -C "$STAGE_RELEASE"
   if [[ -f "${STAGE_RELEASE}/docker-compose.core.yml" ]]; then
-    RELEASE_SRC="$STAGE_RELEASE"
+    RELEASE_SRC="$(cd "$STAGE_RELEASE" && pwd -P)"
   else
     shopt -s nullglob
     top_dirs=("${STAGE_RELEASE}"/*/)
     shopt -u nullglob
     if [[ "${#top_dirs[@]}" -eq 1 && -f "${top_dirs[0]}docker-compose.core.yml" ]]; then
-      RELEASE_SRC="${top_dirs[0]%/}"
+      RELEASE_SRC="$(cd "${top_dirs[0]%/}" && pwd -P)"
     else
       err "Invalid release tarball: docker-compose.core.yml not found at archive root."
       exit 1
     fi
   fi
 else
-  RELEASE_SRC="$(cd "$RELEASE_DIR" && pwd)"
+  RELEASE_SRC="$(cd "$RELEASE_DIR" && pwd -P)"
 fi
 
 for req in docker-compose.yml docker-compose.core.yml scripts/standalone/migrate.sh scripts/standalone/backup.sh scripts/standalone/restore.sh deploy/standalone/Caddyfile; do
@@ -638,8 +648,14 @@ chmod 700 "$SNAPSHOT_DIR"
     --exclude='deploy/standalone/extra' \
     .
 ) | tar -xf - -C "$SNAPSHOT_DIR"
+# Save original .env into the protected snapshot (mode 0600) before any in-place
+# .env rewrites so automatic and manual rollback can restore it byte-for-byte
+# before restoring release files and images. (umask 077 is active at script top.)
+cp "$ENV_FILE" "$ENV_SNAPSHOT_FILE"
+chmod 600 "$ENV_SNAPSHOT_FILE"
+ENV_SNAPSHOT_SAVED=1
 SNAPSHOT_CREATED=1
-ok "Snapshotted previous release files to ${SNAPSHOT_DIR}."
+ok "Snapshotted previous release files and .env (0600) to ${SNAPSHOT_DIR}."
 
 # Step 3: Replace release files in WORK_DIR from validated RELEASE_SRC
 info "3/4 Applying validated new release files to ${WORK_DIR}..."
@@ -672,12 +688,22 @@ else
   info "Release directory is already ${WORK_DIR}; continuing in place."
 fi
 
+# Reload the target release's env_tokens.sh after release files are applied so
+# token backfill, rename migration, and legacy-key detection use the new rules.
+if [[ -f "${WORK_DIR}/scripts/standalone/env_tokens.sh" ]]; then
+  # shellcheck source=scripts/standalone/env_tokens.sh
+  source "${WORK_DIR}/scripts/standalone/env_tokens.sh"
+fi
+
 # Ensure research-host auth tokens exist in .env for upgrades from pre-Batch-3a installs
 # (shared helper in scripts/standalone/env_tokens.sh: fills missing keys only, mode 600).
 added_rh_tokens="$(ensure_research_host_tokens "$ENV_FILE")"
 if [[ -n "$added_rh_tokens" ]]; then
+  ENV_MODIFIED=1
   ok "Generated missing research-host token(s) in ${ENV_FILE}: ${added_rh_tokens} (existing values preserved)."
 fi
+# Former setting names are left as they are: the backend accepts them with a warning,
+# and the end of the upgrade tells the operator how to rename them (env_tokens.sh).
 
 NEW_RELEASE_SHA=""
 if [[ -f "${WORK_DIR}/.release_git_sha" ]]; then
@@ -803,8 +829,57 @@ else:
 PY
 }
 
+restore_pre_upgrade_env() {
+  if [[ "$ENV_MODIFIED" -eq 1 && "$ENV_SNAPSHOT_SAVED" -eq 1 && -f "$ENV_SNAPSHOT_FILE" ]]; then
+    python3 - "$ENV_SNAPSHOT_FILE" "$ENV_FILE" <<'PY' || return 1
+import os
+import shutil
+import stat
+import sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+orig_mode = 0o600
+orig_gid = None
+try:
+    st_info = os.stat(dst_path)
+    orig_mode = stat.S_IMODE(st_info.st_mode)
+    orig_gid = st_info.st_gid
+except OSError:
+    pass
+target_mode = 0o600 if (orig_mode & 0o027) else orig_mode
+tmp_path = f"{dst_path}.tmp-restore-env-{os.getpid()}"
+fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    with os.fdopen(fd, "wb") as out, open(src_path, "rb") as inp:
+        shutil.copyfileobj(inp, out)
+        out.flush()
+        os.fsync(out.fileno())
+    if orig_gid is not None:
+        group_preserved = False
+        try:
+            os.chown(tmp_path, -1, orig_gid)
+            group_preserved = os.stat(tmp_path).st_gid == orig_gid
+        except OSError:
+            group_preserved = False
+        if not group_preserved:
+            target_mode = 0o600
+    os.chmod(tmp_path, target_mode)
+    os.replace(tmp_path, dst_path)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+PY
+  fi
+  return 0
+}
+
 restore_pre_upgrade_files_and_images() {
   # Explicit per-step exit checks so failures propagate even when invoked under `set +e`.
+  # Restore original .env BEFORE restoring old compose files and image tags.
+  restore_pre_upgrade_env || return 1
   if [[ "$FILES_REPLACED" -eq 1 && "$SNAPSHOT_CREATED" -eq 1 && -d "$SNAPSHOT_DIR" ]]; then
     if command -v rsync >/dev/null 2>&1; then
       rsync -aI --delete \
@@ -1332,6 +1407,17 @@ printf "  Edge TLS mode    : %s\n" "$TLS_MODE"
 printf "\n  Next steps:\n"
 printf "  - Verify running containers: %s\n" "$(fmt_cmd docker compose "${COMPOSE_PRINT_ARGS[@]}" ps)"
 printf "  - Keep %s and %s until you confirm normal operation.\n" "$PRE_UPGRADE_BACKUP" "$SNAPSHOT_DIR"
+if declare -F detect_renamed_env_keys >/dev/null 2>&1; then
+  REMAINING_LEGACY_KEYS="$(detect_renamed_env_keys "$ENV_FILE" 2>/dev/null || true)"
+  if [[ -n "$REMAINING_LEGACY_KEYS" ]]; then
+    ENV_TOKENS_HINT="${WORK_DIR}/scripts/standalone/env_tokens.sh"
+    if [[ ! -f "$ENV_TOKENS_HINT" ]]; then
+      ENV_TOKENS_HINT="${SCRIPT_DIR}/env_tokens.sh"
+    fi
+    printf "  - 检测到旧配置名（%s），后端已兼容读取；建议运行 env_tokens.sh 的改名迁移清理配置：\n" "$REMAINING_LEGACY_KEYS"
+    printf "      %s\n" "$(fmt_cmd bash -c 'source "$1" && migrate_renamed_env_keys "$2"' _ "$ENV_TOKENS_HINT" "$ENV_FILE")"
+  fi
+fi
 
 UPGRADED_AUTH_MODE="$(read_env_file_var "$ENV_FILE" "DALTON_AUTH_MODE" "")"
 UPGRADED_OWNER_SECRET="$(read_env_file_var "$ENV_FILE" "LANGALPHA_OWNER_SECRET" "")"

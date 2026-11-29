@@ -24,6 +24,7 @@ import { useNavigate, useParams, useLocation } from 'react-router';
 import { useTranslation } from 'react-i18next';
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { queryKeys } from '../../../lib/queryKeys';
+import { apiErrorReason } from '@/api/errors';
 import { patchThreadTitle } from '@/lib/threadListCache';
 import { threadGalleryQuery } from '../utils/threadGalleryQuery';
 import { useWorkspace } from '../../../hooks/useWorkspace';
@@ -44,10 +45,12 @@ import SandboxSettingsPanel from './SandboxSettingsPanel';
 import { updateThreadTitle } from '../utils/api';
 import { isValidUuid } from '../utils/uuid';
 import { WorkspaceProvider } from '../contexts/WorkspaceContext';
+import { LinkActionsContext, NO_LINK_ACTIONS } from '../contexts/LinkActionsContext';
+import { useFeatureEnabled } from '@/hooks/useFeatures';
 import { useComputerFolders } from '../hooks/useComputerFolders';
 import { useComputerFoldersReady } from '../hooks/useComputerFoldersReady'; // DALTON-HOOK(channel-links): wait for folder queries before consuming rooted ?file= deep links
 import { usePanelFiles } from './chatView/usePanelFiles';
-import { usePanelAsks, usePanelLinkOpen } from './chatView/usePanelLinks';
+import { usePanelAsks, usePanelLinkOpen, usePanelOpen } from './chatView/usePanelLinks';
 import { useFileDeepLink } from './chatView/useFileDeepLink';
 import { saveChatSession } from '../hooks/utils/chatSessionRestore';
 import iconComputerLight from '../../../assets/img/icon-computer.svg';
@@ -316,14 +319,17 @@ function ThreadGallery({ workspaceId, onBack, onThreadSelect }: ThreadGalleryPro
     handleFilesLeaveGuardChange,
     leaveFiles,
   } = usePanelAsks();
-  const handleOpenFile = usePanelLinkOpen({
+  const openInPanel = usePanelOpen({
     workspaceId,
-    folders,
     override: panelOverride,
     setOverride: setPanelOverride,
     land: askPanel,
     leave: leaveFiles,
   });
+  const handleOpenFile = usePanelLinkOpen(openInPanel, folders);
+  // The panel's documents read Drive links as the chat's replies do: text where the person has no Drive.
+  const driveOn = useFeatureEnabled('drive');
+  const panelLinks = useMemo(() => ({ ...NO_LINK_ACTIONS, drive: driveOn }), [driveOn]);
   // The gallery stays mounted from one workspace to the next, and a sibling
   // the last one's panel showed need not be a sibling of this one.
   useEffect(() => {
@@ -565,10 +571,9 @@ function ThreadGallery({ workspaceId, onBack, onThreadSelect }: ThreadGalleryPro
 
       // Close modal
       setRenameModal({ isOpen: false, thread: null });
-    } catch (err: any) { // TODO: type properly
+    } catch (err: unknown) {
       console.error('Error renaming thread:', err);
-      const errorMessage = err.response?.data?.detail || err.message || t('thread.failedRenameThread');
-      setRenameError(errorMessage);
+      setRenameError(apiErrorReason(err) ?? t('thread.failedRenameThread'));
       // Keep modal open so user can see the error
     } finally {
       setIsRenaming(false);
@@ -653,14 +658,16 @@ function ThreadGallery({ workspaceId, onBack, onThreadSelect }: ThreadGalleryPro
    */
   const handleToggleFilePanel = useCallback(() => {
     if (showFilePanel) {
-      setShowFilePanel(false);
+      // Closing unmounts the panel and the drafts it holds, so it asks as the
+      // panel's own close does.
+      leaveFiles(() => setShowFilePanel(false));
     } else {
       // The card is the workspace's own files; a sibling shown before the
       // panel closed was reached through a link.
       setPanelOverride(null);
       openFilePanel();
     }
-  }, [showFilePanel, openFilePanel, setPanelOverride]);
+  }, [showFilePanel, openFilePanel, setPanelOverride, leaveFiles]);
 
   /**
    * Handle drag panel width
@@ -1083,6 +1090,7 @@ function ThreadGallery({ workspaceId, onBack, onThreadSelect }: ThreadGalleryPro
               style={panelExpanded ? undefined : { width: isMobile ? '100%' : filePanelWidth }}
             >
               <WorkspaceProvider workspaceId={shownWorkspaceId} downloadFile={null} folders={panelFolders}>
+              <LinkActionsContext value={panelLinks}>
               <FilePanel
                 workspaceId={shownWorkspaceId ?? workspaceId}
                 onClose={() => setShowFilePanel(false)}
@@ -1120,6 +1128,7 @@ function ThreadGallery({ workspaceId, onBack, onThreadSelect }: ThreadGalleryPro
                 returnLabel={panelAccess.returnLabel}
                 browserView={browserViewFor(shownWorkspaceId ?? workspaceId)}
               />
+              </LinkActionsContext>
               </WorkspaceProvider>
             </div>
           </motion.div>

@@ -24,18 +24,18 @@
 - **过去 12 个月评级与目标价变化路径**：梳理过去一年主要外资行/大行何时上调或下调了评级与目标价、从多少调到多少、当时的核心理由是什么。
 - **最近一次集体预期修正的触发事件**：卖方最近一次普遍上修或下修盈利预测是由哪次财报、指引或行业事件触发的。
 
-<!-- DALTON_CAP:researchdata_bridge -->### B3. 基金内部认知（四库联搜与 `company-wiki`）
-- 调用 `researchdata.research(route="all", operation="search", query="...", params={"layer": "all", "media": "all"})` 及 `route="company-wiki"`（只列公司目录用 `operation="list", params={"company": TICKER}`；按主题/关键词检索用 `operation="search", query="...", params={"company": TICKER}`——`company-wiki` 的 `search` 必须带 `query`；若返回 `status="partial"` 或 `warnings` 提示列表有更多文档，需缩小筛选或提高合法 `limit`，不得将首批截断结果当成全部文档）。
-- 命中后调用 `operation="read"` 读取正文（多票日报如 TMTB、sales-notes 按 `next_offset` 翻页摘取本公司段落）。
-- **合规与去重纪律**：
-  - 基金 `company-wiki` 里的专家访谈与管理层小范围交流已通过合规流程，照常使用，注明日期、专家身份（不写姓名）及后续验证情况；
-  - FUNDA AI、TMTB、销售邮件若转述同一份卖方研报，只算一条来源链，不重复计票；
-  - 梳理基金内部过去一年对该公司的历史观点演进，作为判断“市场共识与我们自身认知如何变化”的锚点。<!-- DALTON_CAP_ELSE -->### B3. 工作区既有认知与历史观点演进
+<!-- DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai -->### B3. <!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->内部认知（跨库检索与公司 Wiki）<!-- DALTON_CAP_ELSE -->公司 Wiki 与既有认知<!-- /DALTON_CAP -->
+- 调用<!-- DALTON_CAP:sales_notes|tmtb|funda_ai --> `dalton_research_all.search(query="...", params={"layer": "all"})`<!-- DALTON_CAP:company_wiki --> 及 <!-- /DALTON_CAP --><!-- /DALTON_CAP --><!-- DALTON_CAP:company_wiki -->`dalton_company_wiki`（只列公司目录用 `dalton_company_wiki.list(params={"company": TICKER})`；按主题/关键词检索用 `dalton_company_wiki.search(query="...", params={"company": TICKER})`——`search` 必须带 `query`；若返回 `status="partial"` 或 `warnings` 提示列表有更多文档，需缩小筛选范围或调高合法 `limit`，确保读取完整文档列表）<!-- /DALTON_CAP -->。
+- 命中后调用<!-- DALTON_CAP:sales_notes|tmtb|funda_ai --> `dalton_research_all.read(document="...")` 或<!-- /DALTON_CAP -->对应连接器的 `read` 读取正文<!-- DALTON_CAP:sales_notes|tmtb -->（多票日报如 TMTB、sales-notes 按 `next_offset` 翻页摘取本公司段落）<!-- /DALTON_CAP -->。
+- **合规与去重纪律**：<!-- DALTON_CAP:company_wiki -->
+  - 公司 Wiki 里的专家访谈与管理层小范围交流已通过合规流程，照常使用，注明日期、专家身份（不写姓名）及后续验证情况；<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->
+  - FUNDA AI、TMTB、销售邮件若转述同一份卖方研报，只算一条来源链，不重复计票；<!-- /DALTON_CAP -->
+  - 梳理过去一年对该公司的历史观点演进，作为判断“市场共识与我们自身认知如何变化”的锚点。<!-- DALTON_CAP_ELSE -->### B3. 工作区既有认知与历史观点演进
 - 检索当前工作区知识层（`thesis.md`、`debate.md`、`verdicts.md` 与 `research/` 历史底稿）及相关同业工作区笔记，梳理过去一年对该公司的历史观点演进，作为判断“市场共识与我们自身认知如何变化”的锚点。
 - **去重纪律**：多家媒体或卖方点评转述同一份研报或事件时，只算一条来源链，不重复计票。<!-- /DALTON_CAP -->
 
 <!-- DALTON_CAP:guidepoint -->### B4. Guidepoint 专家访谈
-- 调用 `researchdata.research(route="guidepoint", operation="search_library", query="<英文研究问题>", params={"keywords": ["<Company Name>", "<TICKER>"]})`（`query` 为 1–1000 字符的英文研究问题；`params.keywords` 放公司常用名与 ticker，1–10 个非空字符串，多项之间 OR、词组内部 AND，先筛访谈再按 `query` 排问答摘录；可按需加 `params.recency_bias=30` 偏好近期访谈；注意仅返回问答摘录、无全文接口、无 cursor 翻页）。
+- 调用 `dalton_guidepoint.search_library(query="<英文研究问题>", params={"keywords": ["<Company Name>", "<TICKER>"]})`（`query` 为 1–1000 字符的英文研究问题；`params.keywords` 放公司常用名与 ticker，1–10 个非空字符串，多项之间 OR、词组内部 AND，先筛访谈再按 `query` 排问答摘录；可按需加 `params.recency_bias=30` 偏好近期访谈；注意仅返回问答摘录、无全文接口、无 cursor 翻页）。
 - **英文构造检索词**，围绕以下五个一线维度检索：
   1. 客户真实采用率、续费与流失原因（Adoption & Churn）；
   2. 竞争对手赢单/输单真实反馈（Win/Loss Dynamics）；
@@ -60,4 +60,4 @@
 - 按 `references/branch-common.md` 第四节格式，汇总 Q3、Q4、Q5、Q7、Q8、Q9、Q10、Q12 的支持证据、最强反证与未决缺口。
 
 ### B7. 引用与完成标记
-- 在文末 `## 引用` 节按 `[引用1]`…`[引用N]` 顺序列出全部引用<!-- DALTON_CAP:researchdata_bridge -->（研报带 `doc_id`，专家访谈带 transcript ID 与身份，内部库带 `document_id`，与正文一一对应）<!-- DALTON_CAP_ELSE -->（研报与公开访谈写明机构/身份、日期与原始 URL，与正文一一对应）<!-- /DALTON_CAP -->，末行写 `<!-- 完成 -->`。
+- 在文末 `## 引用` 节按 `[引用1]`…`[引用N]` 顺序列出全部引用<!-- DALTON_CAP:alphaengine|guidepoint|company_wiki|sales_notes|tmtb|funda_ai -->（<!-- DALTON_CAP:alphaengine -->研报带 `doc_id`，<!-- /DALTON_CAP --><!-- DALTON_CAP:guidepoint -->专家访谈带 transcript ID 与身份，<!-- /DALTON_CAP --><!-- DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai -->研究库带 `document_id`，<!-- /DALTON_CAP -->公开材料写明来源与 URL，与正文一一对应）<!-- DALTON_CAP_ELSE -->（研报与公开访谈写明机构/身份、日期与原始 URL，与正文一一对应）<!-- /DALTON_CAP -->，末行写 `<!-- 完成 -->`。

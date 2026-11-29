@@ -186,7 +186,8 @@ class Seat:
         )
 
 
-async def caller_seat(caller: str) -> Optional[Seat]:
+# DALTON-HOOK(colleague-dispatch): allow callers holding a transaction connection to reuse it through shared_access
+async def caller_seat(caller: str, *, conn: Any = None) -> Optional[Seat]:
     """``caller``'s :class:`Seat`: an active member with the feature on.
     None otherwise, reading nothing more with the ``teams`` door shut. A
     suspended caller is refused as every route refuses one; an unknown
@@ -194,7 +195,11 @@ async def caller_seat(caller: str) -> Optional[Seat]:
     if not membership.teams_door_open():
         return None
     (await account.read_standing(caller)).refuse_if_suspended()
-    member = await features.org_member(caller, FEATURE)
+    member = (
+        await features.org_member(caller, FEATURE, conn=conn)
+        if conn is not None
+        else await features.org_member(caller, FEATURE)
+    )
     if member is None:
         return None
     return Seat(member.org.id, member.account.teams)
@@ -203,48 +208,91 @@ async def caller_seat(caller: str) -> Optional[Seat]:
 async def shared_access(
     workspace_id: str, holder_id: str, caller: str, *, manage: bool = False,
     noun: str = "Workspace",
+    # DALTON-HOOK(colleague-dispatch): reuse caller's transaction connection when provided
+    conn: Any = None,
 ) -> Access:
     """The caller's access to a shared workspace they reach. One they do not
     reach answers as no ``noun`` at all, so its id says nothing of whether
     it exists."""
-    row = await db.get_shared_workspace(workspace_id)
+    row = (
+        await db.get_shared_workspace(workspace_id, conn=conn)
+        if conn is not None
+        else await db.get_shared_workspace(workspace_id)
+    )
     if row is None or row.holder_id != holder_id:
         raise _not_found(noun)
-    seat = await caller_seat(caller)
+    seat = (
+        await caller_seat(caller, conn=conn)
+        if conn is not None
+        else await caller_seat(caller)
+    )
     if seat is None or seat.org_id != row.org_id:
         raise _not_found(noun)
-    role = await db.get_member_role(workspace_id, caller)
+    role = (
+        await db.get_member_role(workspace_id, caller, conn=conn)
+        if conn is not None
+        else await db.get_member_role(workspace_id, caller)
+    )
     if not seat.reaches(row, role):
         raise _not_found(noun)
     shared = seat.access(row, caller, role)
-    return Access(holder_id, await _as_manager(shared) if manage else shared)
+    return Access(
+        holder_id,
+        (
+            await _as_manager(shared, conn=conn)
+            if conn is not None
+            else await _as_manager(shared)
+        )
+        if manage
+        else shared,
+    )
 
 
-async def _as_manager(shared: SharedAccess) -> SharedAccess:
+async def _as_manager(shared: SharedAccess, *, conn: Any = None) -> SharedAccess:
     """``shared`` acting as a manager, or the refusal where only one may act."""
     if shared.may_manage:
         return shared
-    if not await acts_as_manager(shared):
+    allowed = (
+        await acts_as_manager(shared, conn=conn)
+        if conn is not None
+        else await acts_as_manager(shared)
+    )
+    if not allowed:
         raise manager_only()
     return replace(shared, acting_manager=True)
 
 
-async def acts_as_manager(shared: SharedAccess) -> bool:
+async def acts_as_manager(shared: SharedAccess, *, conn: Any = None) -> bool:
     """Whether the caller may do what a manager does: a manager, or any
     member while no listed manager is active, so a workspace is never left
     with no one to run it."""
     if shared.may_manage:
         return True
-    return not await has_active_manager(shared.workspace_id, shared.org_id)
+    active = (
+        await has_active_manager(shared.workspace_id, shared.org_id, conn=conn)
+        if conn is not None
+        else await has_active_manager(shared.workspace_id, shared.org_id)
+    )
+    return not active
 
 
 async def has_active_manager(
-    workspace_id: str, org_id: str, *, excluding: Optional[str] = None
+    workspace_id: str,
+    org_id: str,
+    *,
+    excluding: Optional[str] = None,
+    # DALTON-HOOK(colleague-dispatch): reuse caller's transaction connection when provided
+    conn: Any = None,
 ) -> bool:
     """Whether a listed manager other than ``excluding`` is an active member
     of the organization. Unknown counts as active, so an outage never hands
     a member a manager's rights."""
-    for manager in await db.manager_ids(workspace_id):
+    managers = (
+        await db.manager_ids(workspace_id, conn=conn)
+        if conn is not None
+        else await db.manager_ids(workspace_id)
+    )
+    for manager in managers:
         if manager != excluding and await account.active_in(manager, org_id) is not False:
             return True
     return False
@@ -370,14 +418,32 @@ async def thread_access(
     if not is_holder(owner):
         raise _forbidden()
     try:
-        access = await shared_access(str(meta["workspace_id"]), owner, caller)
+        # DALTON-HOOK(colleague-dispatch): pass caller's transaction connection into shared_access and thread_reach.hidden
+        access = (
+            await shared_access(str(meta["workspace_id"]), owner, caller, conn=conn)
+            if conn is not None
+            else await shared_access(str(meta["workspace_id"]), owner, caller)
+        )
     except NoAccess:
         raise _not_found("Thread") from None
-    if await thread_reach.hidden([thread_id], caller):
+    if (
+        await thread_reach.hidden([thread_id], caller, conn=conn)
+        if conn is not None
+        else await thread_reach.hidden([thread_id], caller)
+    ):
         raise _not_found("Thread")
     # Asked only once the thread is known to be theirs to see, so a refusal
     # to a member says nothing of a thread they do not reach.
-    return Access(owner, await _as_manager(access.shared)) if manage else access
+    return (
+        Access(
+            owner,
+            await _as_manager(access.shared, conn=conn)
+            if conn is not None
+            else await _as_manager(access.shared),
+        )
+        if manage
+        else access
+    )
 
 
 async def thread_titles(caller: str, thread_ids: Iterable[Optional[str]]) -> dict[str, Optional[str]]:

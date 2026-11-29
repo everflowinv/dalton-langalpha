@@ -328,8 +328,18 @@ def resolve_platform_secrets(
             f"{namespace_var} must match ^[A-Za-z_][A-Za-z0-9_-]*$"
         )
 
+    # DALTON-HOOK(deployment-credentials): refuse binding server-only backend secrets as sandbox platform secrets
+    from src.dalton.settings import is_server_only_credential_env_name
+
     resolved: list[ResolvedPlatformSecret] = []
     for definition in catalog:
+        if is_server_only_credential_env_name(definition.source_env_var) or is_server_only_credential_env_name(
+            definition.sandbox_env_var
+        ):
+            raise PlatformSecretConfigurationError(
+                f"Server-only credential {definition.source_env_var!r} / {definition.sandbox_env_var!r} "
+                "cannot be mounted as a sandbox platform Secret"
+            )
         value = env.get(definition.source_env_var, "")
         if not value:
             raise PlatformSecretConfigurationError(

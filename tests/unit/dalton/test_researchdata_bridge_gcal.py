@@ -356,56 +356,11 @@ async def test_insert_object_times_append_marker_and_drop_organizer(
     assert sent["start"]["dateTime"] == "2026-11-20T08:00:00"
 
 
-def _allow_legacy_delete(bridge: rb.ResearchDataBridge, monkeypatch: pytest.MonkeyPatch) -> str:
-    import httpx
-
-    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "test-bridge-admin-tok")
-    monkeypatch.setenv("DALTON_BACKEND_INTERNAL_URL", "http://127.0.0.1:8000")
-    bridge.cfg.admin_token = "test-bridge-admin-tok"
-    bridge.cfg.backend_internal_url = "http://127.0.0.1:8000"
-    http_client = create_autospec(httpx.AsyncClient, instance=True)
-    http_client.get.return_value = httpx.Response(
-        200,
-        json={
-            "ok": True,
-            "status": "ok",
-            "data": {
-                "tracker_reconcile_needed": False,
-                "pending_purge_ids": [],
-                "pending_calendar_ids": [],
-                "owner_reconnected": True,
-                "connected_calendar_id": CALENDAR_ID,
-                "can_reconcile_and_ack": False,
-            },
-        },
-    )
-
-    async def _post_handler(url: str, **_kwargs: Any) -> httpx.Response:
-        if url.endswith("/legacy-delete-lease"):
-            return httpx.Response(
-                200,
-                json={
-                    "ok": True,
-                    "status": "ok",
-                    "data": {"allowed": True, "lease_id": "11111111-1111-1111-1111-111111111111"},
-                },
-            )
-        return httpx.Response(
-            200,
-            json={"ok": True, "status": "ok", "data": {"released": True}},
-        )
-
-    http_client.post.side_effect = _post_handler
-    bridge._gcal_http = http_client
-    return "signed-caller-token-test"
-
-
 @pytest.mark.asyncio
 async def test_delete_refuses_non_tracker_without_calling_delete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bridge = _make_bridge(tmp_path, monkeypatch)
-    caller_tok = _allow_legacy_delete(bridge, monkeypatch)
     foreign = {
         "id": "evt-foreign-1",
         "summary": "Affirm (AFRM) Earnings — Q1 2027 [BMO]",
@@ -414,13 +369,7 @@ async def test_delete_refuses_non_tracker_without_calling_delete(
         "end": {"date": "2026-11-21"},
     }
     calls = _install_exec(monkeypatch, [_json_out(foreign)])
-    resp = await bridge._handle_gcal_call(
-        1,
-        {"route": "gcal", "operation": "delete_event", "event_id": "evt-foreign-1"},
-        25,
-        raw_caller_token=caller_tok,
-    )
-    body = json.loads(resp["result"]["content"][0]["text"])
+    body = await _call(bridge, {"operation": "delete_event", "event_id": "evt-foreign-1"})
     dumped = json.dumps(body, ensure_ascii=False)
     assert body["ok"] is False
     assert body["status"] == "refused_not_tracker_event"
@@ -444,16 +393,9 @@ async def test_delete_allows_old_and_new_tracker_markers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, description: str
 ) -> None:
     bridge = _make_bridge(tmp_path, monkeypatch)
-    caller_tok = _allow_legacy_delete(bridge, monkeypatch)
     event = _tracker_event(description=description, event_id="evt-old-1")
     calls = _install_exec(monkeypatch, [_json_out(event), (b"", b"", 0)])
-    resp = await bridge._handle_gcal_call(
-        1,
-        {"route": "gcal", "operation": "delete_event", "event_id": "evt-old-1"},
-        25,
-        raw_caller_token=caller_tok,
-    )
-    body = json.loads(resp["result"]["content"][0]["text"])
+    body = await _call(bridge, {"operation": "delete_event", "event_id": "evt-old-1"})
     assert body["ok"] is True
     assert body["data"] == {"deleted": True, "id": "evt-old-1"}
     assert [cmd[1:4] for cmd, _kwargs in calls] == [

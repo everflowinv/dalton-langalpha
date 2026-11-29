@@ -1,0 +1,19 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "dalton-cnhk",
+  "version": "0.1.0",
+  "description": "China A-share and Hong Kong filings, AkShare financial Q&A, and fallback quote connector (commercial).",
+  "author": { "name": "Dalton" },
+  "license": "Proprietary",
+  "extensions": {
+    "ai.langalpha": {
+      "servers": {
+        "dalton_cnhk": {
+          "description": "CN/HK exchange filings (`filings`), AkShare financial Q&A (`ask`), and fallback quote (`quote`).",
+          "tool_exposure_mode": "summary",
+          "instruction": "Use 5-digit HK tickers (e.g. 00700) or 6-digit A-share tickers (e.g. 600519) for `filings` and `quote`; use natural language questions for `ask`."
+        }
+      }
+    }
+  }
+}

@@ -262,7 +262,7 @@ _EMPTY_RESEARCH = {
 
 
 def _fresh_empty(tool_name: str, arguments: dict, timeout: int = 120) -> dict:
-    assert tool_name == "research"
+    assert tool_name == "research" or tool_name.startswith("dalton_")
     assert isinstance(arguments, dict)
     assert timeout == 120
     return json.loads(json.dumps(_EMPTY_RESEARCH))
@@ -451,16 +451,16 @@ def test_plan_window_and_tool_params(tmp_path: Path) -> None:
     assert internal["search_limit"] == 100
     assert internal["per_company"] == 5
     assert internal["read"] == {
-        "route": "all",
-        "operation": "read",
-        "params": {"offset": 0, "max_chars": 30000},
+        "server": "dalton_research_all",
+        "tool": "read",
+        "arguments": {"params": {"offset": 0, "max_chars": 30000}},
     }
     assert "fallback_routes" not in internal
     wiki = internal["wiki_list"]
-    assert wiki["route"] == "company-wiki"
-    assert wiki["operation"] == "list"
-    assert wiki["limit"] == 100
-    assert wiki["params"] == {"indexed_since": "2026-10-31", "media": "text"}
+    assert wiki["server"] == "dalton_company_wiki"
+    assert wiki["tool"] == "list"
+    assert wiki["arguments"]["limit"] == 100
+    assert wiki["arguments"]["params"] == {"indexed_since": "2026-10-31", "media": "text"}
     ningde_internal = next(item for item in internal["companies"] if item["company"] == "宁德时代")
     assert ningde_internal == {"company": "宁德时代", "key": "宁德时代|internal"}
     assert len(internal["companies"]) == 35
@@ -1094,12 +1094,12 @@ def test_collect_raw_retries_budget_and_transport(tmp_path: Path, monkeypatch: p
     assert module.AE_WORKERS == 4
     workspace = tmp_path / "success"
     workspace.mkdir()
-    seen: list[dict] = []
+    seen: list[tuple[str, dict]] = []
 
     def _record(tool_name: str, arguments: dict, timeout: int = 120) -> dict:
-        assert tool_name == "research"
+        assert tool_name == "research" or tool_name.startswith("dalton_")
         assert timeout == 120
-        seen.append(arguments)
+        seen.append((tool_name, arguments))
         return json.loads(json.dumps(_EMPTY_RESEARCH))
 
     _install_research(monkeypatch, module, responder=_record)
@@ -1109,12 +1109,11 @@ def test_collect_raw_retries_budget_and_transport(tmp_path: Path, monkeypatch: p
     assert payload["exhausted_keys"] == 0
     assert payload["failed"] == 0
     assert len(seen) == 187
-    assert len([item for item in seen if item.get("route") == "alphaengine"]) == 81
-    wiki_calls = [item for item in seen if item.get("operation") == "list"]
+    assert len([a for t, a in seen if t == "research" and a.get("route") == "alphaengine"]) == 81
+    wiki_calls = [a for t, a in seen if t == "dalton_company_wiki.list"]
     assert len(wiki_calls) == 1
-    assert wiki_calls[0]["route"] == "company-wiki"
     assert wiki_calls[0]["limit"] == 100
-    assert len([item for item in seen if item.get("route") in {"sales-notes", "tmtb", "funda-ai"}]) == 105
+    assert len([t for t, _a in seen if t in {"dalton_sales_notes.search", "dalton_tmtb.search", "dalton_funda_ai.search"}]) == 105
     raw_path = workspace / payload["raw"]
     stored = json.loads(raw_path.read_text(encoding="utf-8"))
     assert len(stored) == 117
@@ -1128,7 +1127,7 @@ def test_collect_raw_retries_budget_and_transport(tmp_path: Path, monkeypatch: p
     fail = {"sell": True}
 
     def _fail_sell(tool_name: str, arguments: dict, timeout: int = 120) -> dict:
-        assert tool_name == "research"
+        assert tool_name == "research" or tool_name.startswith("dalton_")
         assert timeout == 120
         retry_seen.append(arguments)
         if fail["sell"] and _is_ningde_sell(arguments):
@@ -1164,7 +1163,7 @@ def test_collect_raw_retries_budget_and_transport(tmp_path: Path, monkeypatch: p
     exhaust_seen: list[dict] = []
 
     def _always_fail_sell(tool_name: str, arguments: dict, timeout: int = 120) -> dict:
-        assert tool_name == "research"
+        assert tool_name == "research" or tool_name.startswith("dalton_")
         assert timeout == 120
         exhaust_seen.append(arguments)
         if _is_ningde_sell(arguments):
@@ -1319,8 +1318,9 @@ def test_envelopes_and_wiki_excerpts(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def _caller(arguments: dict) -> dict:
         calls.append(arguments)
-        if arguments.get("operation") == "read":
-            document = arguments["document"]
+        call_args = arguments.get("arguments") or {}
+        if arguments.get("server") == "dalton_research_all" and arguments.get("tool") == "read":
+            document = call_args["document"]
             if document == "wiki:once":
                 return _read_body("只提一次宁德时代。")
             if document == "wiki:own":
@@ -1330,7 +1330,7 @@ def test_envelopes_and_wiki_excerpts(monkeypatch: pytest.MonkeyPatch) -> None:
             if document == "wiki:code":
                 return _read_body("正文里宁德时代只出现一次。")
             return _read_body("邮件里写了宁德时代本周订单。")
-        if arguments.get("route") == "sales-notes":
+        if arguments.get("server") == "dalton_sales_notes":
             return _search_rows(
                 [
                     {
@@ -1358,26 +1358,26 @@ def test_envelopes_and_wiki_excerpts(monkeypatch: pytest.MonkeyPatch) -> None:
     assert [item["document_id"] for item in scanned["picks"]] == ["mail:1001", "wiki:twice", "wiki:code", "wiki:own"]
     assert "宁德时代" in scanned["picks"][0]["excerpt"]
     assert scanned["picks"][0]["source"] == "sales-notes"
-    reads = [item["document"] for item in calls if item.get("operation") == "read"]
+    reads = [item["arguments"]["document"] for item in calls if item.get("tool") == "read"]
     assert reads == ["mail:1001", "wiki:own", "wiki:once", "wiki:twice", "wiki:code"]
-    read_call = next(item for item in calls if item.get("operation") == "read")
-    assert read_call["route"] == "all"
-    assert read_call["params"] == {"offset": 0, "max_chars": 30000}
-    search_call = next(item for item in calls if item.get("route") == "sales-notes")
-    assert search_call["operation"] == "search"
-    assert search_call["start"] == "2026-10-31"
-    assert search_call["end"] == "2026-11-08"
-    assert search_call["limit"] == 100
-    assert search_call["params"] == {"search_mode": "keyword", "media": "text"}
-    assert "宁德时代" in search_call["query"]
+    read_call = next(item for item in calls if item.get("tool") == "read")
+    assert read_call["server"] == "dalton_research_all"
+    assert read_call["arguments"]["params"] == {"offset": 0, "max_chars": 30000}
+    search_call = next(item for item in calls if item.get("server") == "dalton_sales_notes")
+    assert search_call["tool"] == "search"
+    assert search_call["arguments"]["start"] == "2026-10-31"
+    assert search_call["arguments"]["end"] == "2026-11-08"
+    assert search_call["arguments"]["limit"] == 100
+    assert search_call["arguments"]["params"] == {"search_mode": "keyword", "media": "text"}
+    assert "宁德时代" in search_call["arguments"]["query"]
     before = len(calls)
     module.scan_company(company, wiki_docs, window, caller, cache)
-    assert not any(item.get("operation") == "read" for item in calls[before:])
+    assert not any(item.get("tool") == "read" for item in calls[before:])
 
     def _raise_read(arguments: dict) -> dict:
-        if arguments.get("operation") == "read":
+        if arguments.get("tool") == "read":
             raise RuntimeError("read failed")
-        if arguments.get("route") == "sales-notes":
+        if arguments.get("server") == "dalton_sales_notes":
             return _search_rows([{"document_id": "mail:bad", "title": "x", "date": "2026-11-01"}])
         return _search_rows([])
 
@@ -1397,7 +1397,7 @@ def test_envelopes_and_wiki_excerpts(monkeypatch: pytest.MonkeyPatch) -> None:
     assert failed_cache == {}
 
     def _mail_down(arguments: dict) -> dict:
-        if arguments.get("operation") == "read":
+        if arguments.get("tool") == "read":
             return _read_body("目录页。")
         return {"ok": False, "status": "error", "error": "timeout"}
 
@@ -1415,7 +1415,7 @@ def test_envelopes_and_wiki_excerpts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(module, "SEARCH_LIMIT", 1)
 
     def _full(arguments: dict) -> dict:
-        if arguments.get("operation") == "read":
+        if arguments.get("tool") == "read":
             return _read_body("宁德时代。")
         return _search_rows([{"document_id": "mail:9", "title": "宁德时代", "date": "2026-11-02"}])
 
@@ -1491,10 +1491,10 @@ def test_partial_internal_retries_until_attempt_cap(tmp_path: Path, monkeypatch:
         f"state/mark-weekly-news/runs/{END}/collect-state.json",
         {"attempts": {"宁德时代|internal": 1}},
     )
-    seen: list[dict] = []
+    seen: list[str] = []
 
     def _record(tool_name: str, arguments: dict, timeout: int = 120) -> dict:
-        seen.append(arguments)
+        seen.append(tool_name)
         return _fresh_empty(tool_name, arguments, timeout)
 
     _install_research(monkeypatch, module, responder=_record)
@@ -1503,7 +1503,7 @@ def test_partial_internal_retries_until_attempt_cap(tmp_path: Path, monkeypatch:
     assert payload["remaining_keys"] == 0
     assert payload["exhausted_keys"] == 0
     assert len(seen) == 3
-    assert {item["route"] for item in seen} == {"sales-notes", "tmtb", "funda-ai"}
+    assert set(seen) == {"dalton_sales_notes.search", "dalton_tmtb.search", "dalton_funda_ai.search"}
     stored = json.loads((retry_ws / payload["raw"]).read_text(encoding="utf-8"))
     assert stored["宁德时代|internal"]["ok"] is True
     assert stored["宁德时代|internal"].get("partial") is not True
@@ -1615,13 +1615,13 @@ def test_wiki_list_failure_is_written_after_two_attempts(tmp_path: Path, monkeyp
     raw = {job["key"]: {"ok": True, "data": {"results": []}} for job in plan["alphaengine"]}
     run = f"state/mark-weekly-news/runs/{END}"
     _write_json(workspace, f"{run}/raw.json", raw)
-    seen: list[dict] = []
+    seen: list[tuple[str, dict]] = []
 
     def _fail_list(tool_name: str, arguments: dict, timeout: int = 120) -> dict:
-        assert tool_name == "research"
+        assert tool_name == "research" or tool_name.startswith("dalton_")
         assert timeout == 120
-        seen.append(arguments)
-        if arguments.get("operation") == "list":
+        seen.append((tool_name, arguments))
+        if tool_name == "dalton_company_wiki.list":
             return {"ok": False, "status": "error", "error": "wiki_down", "data": None}
         return _fresh_empty(tool_name, arguments, timeout)
 
@@ -1636,8 +1636,8 @@ def test_wiki_list_failure_is_written_after_two_attempts(tmp_path: Path, monkeyp
     assert code == 1 and second["remaining_keys"] == 0
     assert second["exhausted_keys"] == 1
     assert json.loads(state_path.read_text(encoding="utf-8"))["attempts"][module.WIKI_LIST_KEY] == 2
-    assert len([item for item in seen[listed:] if item.get("operation") == "list"]) == 1
-    assert len([item for item in seen[listed:] if item.get("operation") == "search"]) == 105
+    assert len([t for t, _a in seen[listed:] if t == "dalton_company_wiki.list"]) == 1
+    assert len([t for t, _a in seen[listed:] if t.endswith(".search")]) == 105
     stored = json.loads((workspace / f"{run}/raw.json").read_text(encoding="utf-8"))
     assert stored["宁德时代|internal"]["ok"] is True
     _seed_prices_and_earnings(workspace)
@@ -1726,9 +1726,9 @@ def test_empty_document_is_a_read_error() -> None:
     window = {"date_from": "2026-10-31", "date_to": "2026-11-08"}
 
     def _blank(arguments: dict) -> dict:
-        if arguments.get("operation") == "read":
+        if arguments.get("tool") == "read":
             return {"ok": True, "status": "ok", "data": {"document": {}}}
-        if arguments.get("route") == "sales-notes":
+        if arguments.get("server") == "dalton_sales_notes":
             return _search_rows(
                 [{"document_id": "mail:empty", "title": "空", "date": "2026-11-01"}]
             )
@@ -1762,7 +1762,7 @@ def test_failed_continuation_page_is_a_read_error(second_page: dict) -> None:
     first["data"]["structuredContent"]["complete"] = False
 
     def _paged(arguments: dict) -> dict:
-        offset = arguments["params"]["offset"]
+        offset = arguments["arguments"]["params"]["offset"]
         return json.loads(json.dumps(first if offset == 0 else second_page))
 
     caller = create_autospec(module._call_research, side_effect=_paged)

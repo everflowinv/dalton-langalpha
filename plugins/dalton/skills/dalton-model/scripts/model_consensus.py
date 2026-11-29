@@ -444,6 +444,9 @@ def write_consensus_snapshot(
     sheet_name: str = "vs Consensus",
     coord_map_path: str | Path | None = None,
     run_id: str | None = None,
+    skip_recalc: bool = False,
+    recalc_timeout: int = 120,
+    recalc_mod_override: Any = None,
 ) -> dict[str, Any]:
     """Write external consensus reference figures ONLY into the isolated snapshot sheet/zone.
 
@@ -735,6 +738,14 @@ def write_consensus_snapshot(
                             }
                         )
 
+            # Collect every formula coordinate on target_sh so post-snapshot recalc fills all
+            # formulas (including E2:E9 diff cells and C2:C9 cross-sheet House links).
+            all_target_formula_coords: set[str] = set(touched_formula_coords)
+            for _r, _c, _cell in model_style._iter_stored_cells(ws):
+                _v = _cell.value
+                if isinstance(_v, str) and _v.strip().startswith("="):
+                    all_target_formula_coords.add(f"{get_column_letter(_c)}{_r}".upper())
+
             wb.save(editing_copy)
             sheet_names = list(wb.sheetnames)
         finally:
@@ -746,18 +757,55 @@ def write_consensus_snapshot(
             donor_copy, editing_copy, editing_copy, modified_sheets={target_sh}
         )
         model_edit._preserve_calcpr_from_donor(editing_copy, donor_copy)
-        # Restore donor caches on ALL untouched sheets and untouched formulas, excluding updated diff formulas
+        # Restore donor caches on ALL untouched sheets and untouched formulas, excluding target_sh formulas
         spec = {
             "cache_donor_path": str(donor_copy),
+            "engine": "libreoffice",
+            "allow_external_links": True,
             "skip_sheets": [s for s in sheet_names if s != target_sh],
             "skip_cells": {},
             "touched_cells": {target_sh: sorted(set(touched_coords))},
-            "touched_formula_cells": {target_sh: sorted(set(touched_formula_coords))},
+            "touched_formula_cells": {target_sh: sorted(all_target_formula_coords)},
+            "recalc_target_cells": {target_sh: sorted(all_target_formula_coords)},
+            "backfill_empty_formulas": True,
+            "skip_error_writeback": True,
         }
         model_xlsx_hooks.restore_donor_cache(editing_copy, spec)
-        refreshed_diffs = _refresh_consensus_diff_caches(
-            editing_copy, target_sh, donor_copy, diff_targets
-        )
+        recalc_res: dict[str, Any]
+        if skip_recalc or not all_target_formula_coords:
+            recalc_res = {
+                "status": "skipped",
+                "engine": "libreoffice",
+                "written": False,
+            }
+            refreshed_diffs = _refresh_consensus_diff_caches(
+                editing_copy, target_sh, donor_copy, diff_targets
+            )
+        else:
+            recalc_mod = (
+                recalc_mod_override
+                if recalc_mod_override is not None
+                else model_edit._load_module(
+                    "_dalton_xlsx_recalc", model_edit._locate_xlsx_script("recalc.py")
+                )
+            )
+            recalc_res = model_xlsx_hooks.recalculate_keep_cache(
+                recalc_mod,
+                editing_copy,
+                int(recalc_timeout),
+                set(),
+                spec,
+            )
+            if recalc_res.get("status") in ("success", "errors_found") and recalc_res.get("written"):
+                refreshed_diffs = sorted(
+                    {str(t["diff_coord"]).upper() for t in diff_targets if t.get("diff_coord")}
+                )
+            else:
+                # Fallback when LibreOffice is unavailable or fails: still deterministically
+                # refresh simple diff & single-link House formula caches so E2:E9 stay populated.
+                refreshed_diffs = _refresh_consensus_diff_caches(
+                    editing_copy, target_sh, donor_copy, diff_targets
+                )
         new_sha = model_fingerprint.file_sha256(editing_copy)
         touched_sorted = sorted(set(touched_coords))
         snap_sorted = sorted(set(written_coords))
@@ -813,13 +861,28 @@ def write_consensus_snapshot(
         if rcpt_doc is not None:
             if isinstance(rcpt_doc, dict):
                 rcpt_sha = str(rcpt_doc.get("candidate_sha256") or "").strip().lower()
+                rcpt_cm_sha = str(rcpt_doc.get("coord_map_sha256") or "").strip().lower()
                 prior_pt = rcpt_doc.get("pending_transition")
+                prior_pt_cm_ok = True
+                if cp_obj is not None and pre_cm_sha and isinstance(prior_pt, dict):
+                    pt_post_cm = str(prior_pt.get("post_coord_map_sha256") or "").strip().lower()
+                    if pt_post_cm:
+                        prior_pt_cm_ok = pt_post_cm == pre_cm_sha.lower()
                 prior_pt_matches = (
                     isinstance(prior_pt, dict)
                     and str(prior_pt.get("pre_model_sha256") or "").strip().lower() == rcpt_sha
                     and str(prior_pt.get("post_model_sha256") or "").strip().lower() == pre_model_sha.lower()
+                    and prior_pt_cm_ok
                 )
-                if rcpt_sha == pre_model_sha.lower() or prior_pt_matches:
+                rcpt_direct_matches = rcpt_sha == pre_model_sha.lower() and (
+                    cp_obj is None or not rcpt_cm_sha or not pre_cm_sha or rcpt_cm_sha == pre_cm_sha.lower()
+                )
+                if not (rcpt_direct_matches or prior_pt_matches):
+                    raise ValueError(
+                        f"Refusing write-snapshot: existing publish receipt {pub_rcpt} does not match "
+                        f"current workbook/coord_map (receipt_sha={rcpt_sha[:12]!r}, disk_sha={pre_model_sha[:12]!r})"
+                    )
+                if rcpt_direct_matches or prior_pt_matches:
                     staged_rcpt_doc = dict(rcpt_doc)
                     prev_trs = staged_rcpt_doc.get("transitions")
                     rcpt_trs = list(prev_trs) if isinstance(prev_trs, list) else []
@@ -832,11 +895,16 @@ def write_consensus_snapshot(
                         if not rcpt_trs or rcpt_trs[-1] != prior_tr_item:
                             rcpt_trs.append(prior_tr_item)
                         staged_rcpt_doc["candidate_sha256"] = pre_model_sha.lower()
+                        prior_post_cm = str(prior_pt.get("post_coord_map_sha256") or "").strip().lower()
+                        if prior_post_cm:
+                            staged_rcpt_doc["coord_map_sha256"] = prior_post_cm
                         staged_rcpt_doc["transitions"] = rcpt_trs
                     staged_rcpt_doc["pending_transition"] = {
                         "op": "write_snapshot",
                         "pre_model_sha256": pre_model_sha.lower(),
                         "post_model_sha256": new_sha.lower(),
+                        "pre_coord_map_sha256": pre_cm_sha.lower() if pre_cm_sha else None,
+                        "post_coord_map_sha256": post_cm_sha.lower() if post_cm_sha else None,
                         "transition_receipt_path": str(receipt_path) if receipt_path is not None else None,
                     }
                     tmp_pre_rcpt = pub_rcpt.with_name(f".{pub_rcpt.name}.{os.getpid()}.pre.tmp")
@@ -848,6 +916,16 @@ def write_consensus_snapshot(
 
                     committed_rcpt_doc = dict(staged_rcpt_doc)
                     committed_rcpt_doc["candidate_sha256"] = new_sha.lower()
+                    if post_cm_sha:
+                        committed_rcpt_doc["coord_map_sha256"] = post_cm_sha.lower()
+                    if cp_obj is not None:
+                        cm_abs = cp_obj.expanduser().resolve()
+                        if ws_root is not None:
+                            try:
+                                committed_rcpt_doc["coord_map_path"] = cm_abs.relative_to(ws_root).as_posix()
+                            except ValueError:
+                                committed_rcpt_doc["coord_map_path"] = cm_abs.name
+                        committed_rcpt_doc["coord_map_abs_path"] = str(cm_abs)
                     committed_rcpt_doc.pop("pending_transition", None)
                     tr_item = {
                         "op": "write_snapshot",
@@ -860,6 +938,12 @@ def write_consensus_snapshot(
                     committed_rcpt_doc["transitions"] = final_trs
 
         os.replace(editing_copy, mpath)
+        # Atomically persist coord_map.json BEFORE committing publish receipt so
+        # a committed receipt always guarantees both candidate and coord_map are in sync.
+        if cp_obj is not None and new_cm_text is not None:
+            tmp_cm = cp_obj.with_name(f".{cp_obj.name}.{os.getpid()}.tmp")
+            tmp_cm.write_text(new_cm_text, encoding="utf-8")
+            os.replace(tmp_cm, cp_obj)
         if committed_rcpt_doc is not None:
             tmp_rcpt = pub_rcpt.with_name(f".{pub_rcpt.name}.{os.getpid()}.tmp")
             tmp_rcpt.write_text(
@@ -867,10 +951,6 @@ def write_consensus_snapshot(
                 encoding="utf-8",
             )
             os.replace(tmp_rcpt, pub_rcpt)
-        if cp_obj is not None and new_cm_text is not None:
-            tmp_cm = cp_obj.with_name(f".{cp_obj.name}.{os.getpid()}.tmp")
-            tmp_cm.write_text(new_cm_text, encoding="utf-8")
-            os.replace(tmp_cm, cp_obj)
 
     return {
         "status": "ok",
@@ -881,6 +961,8 @@ def write_consensus_snapshot(
         "consensus_snapshot_cells": {target_sh: snap_sorted},
         "touched_cells": {target_sh: touched_sorted},
         "refreshed_diff_cells": refreshed_diffs,
+        "recalc_status": recalc_res.get("status"),
+        "recalc_result": recalc_res,
         "written_count": len(written_coords),
         "receipt_path": str(receipt_path) if receipt_path is not None else None,
     }
@@ -1447,6 +1529,8 @@ def main(argv: list[str] | None = None) -> int:
     p_snap.add_argument("--sheet", default="vs Consensus")
     p_snap.add_argument("--coord-map", default=None, help="Optional coord_map.json to register written cells")
     p_snap.add_argument("--run-id", default=None, help="Optional workflow run_id for modeling lock verification")
+    p_snap.add_argument("--skip-recalc", action="store_true", help="Skip LibreOffice recalculation after writing snapshot")
+    p_snap.add_argument("--recalc-timeout", type=int, default=120, help="LibreOffice recalculation timeout in seconds")
 
     p_diff = sub.add_parser("diff", help="Generate <R>/model_dump/consensus-diff.{json,md}")
     p_diff.add_argument("--model", required=True)
@@ -1465,6 +1549,8 @@ def main(argv: list[str] | None = None) -> int:
                 sheet_name=args.sheet,
                 coord_map_path=args.coord_map,
                 run_id=args.run_id,
+                skip_recalc=args.skip_recalc,
+                recalc_timeout=args.recalc_timeout,
             )
         except ValueError as exc:
             print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)

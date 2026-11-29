@@ -83,11 +83,12 @@ MACRO_OPERATION_TO_TOOL: dict[str, str] = {
     "list_macro_catalog": "list_macro_catalog",
 }
 
-# Research connectors whose MCP tools take top-level `(query, document, start, end, limit, params)`
+# Research connectors whose MCP tools take top-level `(query, ticker, document, start, end, limit, timeout, params)`
 # rather than flattened filter kwargs.
 _NESTED_PARAMS_SERVERS: frozenset[str] = frozenset(
     {
         "dalton_company_wiki",
+        "dalton_guidepoint",
         "dalton_sales_notes",
         "dalton_tmtb",
         "dalton_funda_ai",
@@ -96,8 +97,17 @@ _NESTED_PARAMS_SERVERS: frozenset[str] = frozenset(
 )
 
 _RESEARCH_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
-    {"query", "ticker", "document", "start", "end", "limit"}
+    {"query", "ticker", "document", "start", "end", "limit", "timeout"}
 )
+
+MIGRATED_RESEARCH_CONNECTORS: dict[str, str] = {
+    "company-wiki": "dalton_company_wiki",
+    "guidepoint": "dalton_guidepoint",
+    "sales-notes": "dalton_sales_notes",
+    "tmtb": "dalton_tmtb",
+    "funda-ai": "dalton_funda_ai",
+    "all": "dalton_research_all",
+}
 
 LEGACY_SERVER = "researchdata"
 
@@ -458,6 +468,28 @@ def call_connector_tool(
     return _normalize_wrapper_output(raw)
 
 
+def call_dedicated_connector(
+    server_name: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    config_path: str | None = None,
+) -> dict[str, Any]:
+    """Call a dedicated Batch 3b MCP connector directly without falling back to `researchdata`."""
+    servers_cfg, cfg_err = load_mcp_servers_config(config_path=config_path)
+    if servers_cfg is None:
+        return {"ok": False, "status": "unconfigured", "error": cfg_err}
+    supported, support_err = _diagnose_server_tool_support(
+        server_name,
+        tool_name,
+        required_params=set(arguments.keys()),
+        servers_cfg=servers_cfg,
+    )
+    if not supported:
+        return {"ok": False, "status": "unconfigured", "error": support_err}
+    return call_connector_tool(server_name, tool_name, arguments)
+
+
 def _prepare_sec_dedicated_args(operation: str, arguments: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     tool_name = SEC_OPERATION_TO_TOOL.get(operation, operation)
     args: dict[str, Any] = {}
@@ -506,7 +538,6 @@ def _prepare_research_dedicated_args(
             call_args["params"] = nested
         return server_name, tool_name, call_args
 
-    # Guidepoint uses flat kwargs (`query`, `start_date`, `end_date`, `size`, etc.)
     flat_args: dict[str, Any] = {}
     raw_nested = arguments.get("params")
     if isinstance(raw_nested, dict):
@@ -517,13 +548,6 @@ def _prepare_research_dedicated_args(
         if key in ("route", "operation", "params") or value is None:
             continue
         flat_args[key] = value
-    if route == "guidepoint":
-        if "start" in flat_args and "start_date" not in flat_args:
-            flat_args["start_date"] = flat_args.pop("start")
-        if "end" in flat_args and "end_date" not in flat_args:
-            flat_args["end_date"] = flat_args.pop("end")
-        if "limit" in flat_args and "size" not in flat_args:
-            flat_args["size"] = flat_args.pop("limit")
     return server_name, tool_name, flat_args
 
 

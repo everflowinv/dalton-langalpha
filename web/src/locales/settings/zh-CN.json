@@ -184,7 +184,7 @@
   "composerTrayAbove": "上方",
   "composerTrayInside": "内部",
   "toolCallLayout": "工具调用",
-  "toolCallLayoutDesc": "每个步骤显示为一行，或试用新的状态行：只用一行显示当前步骤。",
+  "toolCallLayoutDesc": "只用一行显示当前步骤，或把每个步骤显示为一行。",
   "toolCallLayoutRows": "逐行",
   "toolCallLayoutStatus": "状态行",
   "tradingPermission": {
@@ -473,6 +473,8 @@
   "displayGroup": "显示",
   "themeDesc": "浅色或深色。自动则跟随系统设置。",
   "fontSizeDesc": "在此设备上缩放整个应用的文字。",
+  "pageTabs": "顶部页面标签",
+  "pageTabsDesc": "在窗口顶部以标签栏展示已打开的页面，方便在对话、行情和仪表盘之间切换。",
   "repliesGroup": "Agent 回复时",
   "composerGroup": "输入框",
   "artifacts": {

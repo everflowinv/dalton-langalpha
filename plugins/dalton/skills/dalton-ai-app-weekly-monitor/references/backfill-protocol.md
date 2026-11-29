@@ -140,7 +140,7 @@ python3 .agents/skills/dalton-ai-app-weekly-monitor/scripts/ai_application_weekl
 
 每家每期做三步：
 
-1. 用 `research(route="guidepoint", operation="search_library")` 按公司名和产品名检索该季度前后的访谈，query 优先英文。
+1. 用 `dalton_guidepoint.search_library(query=..., start=..., end=...)` 按公司名和产品名检索该季度前后的访谈，query 优先英文。
 2. 逐份读，把讲到这家 AI 业务的主张抽出来。判据跟管理层原话一致：有对象才收，只有立场不收。
 3. `add-expert` 入库，逐条判 `--alignment`：跟同期管理层怎么说的对一遍。
 

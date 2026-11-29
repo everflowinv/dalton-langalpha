@@ -91,7 +91,7 @@ research(route="alphaengine", operation="get_document", params={"doc_id": "DOC_I
 
 `content_field` 可用 `original_text`、`question_answer` 或 `content`。卖方长文另一次 `get_document`，类别用 `sell_side_report`。纪要和点评只取最近 2 周；更旧的标发布日期，并写「背景，非本周增量」。纪要走 AlphaEngine。回退到 roic.ai 禁止。AlphaEngine 不可用时，纪要和卖方点评写「未取到」，缺口进卡片「⚠️ 本期缺口」。公告数字留在业绩栏，不拿公告顶替纪要或卖方。
 
-Guidepoint 不是每周必扫。只有需要专家库时才用：`research(route="guidepoint", operation="search_library", query=..., start=..., end=..., limit=30, params={"keywords": [...], "recency_bias": 50})`。逐字引用不超过 20 个英文词，并写来源属性。不写专家姓名。
+Guidepoint 不是每周必扫。只有需要专家库时才用：`dalton_guidepoint.search_library(query=..., start=..., end=..., limit=30, params={"keywords": [...], "recency_bias": 50})`。逐字引用不超过 20 个英文词，并写来源属性。不写专家姓名。
 
 网页：`WebSearch(query=QUERY, start_date=START, end_date=END, time_range="week")`。不传 `country`、`language`、`domain_filter`。用来补财报日历、目标价新闻和池外亮点。
 
