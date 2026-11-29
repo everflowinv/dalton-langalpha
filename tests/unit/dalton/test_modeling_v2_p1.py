@@ -5641,3 +5641,15 @@ def test_confirm_fy_quarterly_metric_and_second_cutoff(text, expected):
 
 def test_confirm_month_abbreviation_ticker_not_stripped():
     assert _mat_r6._quote_contains_value("MAR 12025 million USD", 12025) is True
+
+
+@_pytest_r6.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("截至2025年12月31日止年度，累计至2025年6月30日实现营业收入30亿元。", False),
+        ("截至2025年12月31日止年度，1-9月累计实现营业收入30亿元。", False),
+        ("截至2025年12月31日止年度，累计实现营业收入100亿元", True),
+    ],
+)
+def test_confirm_qualified_cumulative_needs_single_full_date(text, expected):
+    assert _mat_r6._period_matches_text("FY2025", "FY2025", text) is expected
