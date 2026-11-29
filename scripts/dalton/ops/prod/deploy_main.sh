@@ -1740,7 +1740,10 @@ _rebuild_backend_image_if_needed() {
     build_args+=(--project-name "$BACKEND_COMPOSE_PROJECT")
   fi
   echo "$(date '+%T') rebuilding backend candidate image ${IMAGE_CANDIDATE_TAG} sequentially via ${BACKEND_IMAGE_BUILD_SCRIPT} (timeout=${BACKEND_IMAGE_BUILD_TIMEOUT}s)"
-  _run_cmd_in_pgid_with_timeout "$BACKEND_IMAGE_BUILD_TIMEOUT" 0 "$build_out_file" bash "$BACKEND_IMAGE_BUILD_SCRIPT" "${build_args[@]}" || build_rc=$?
+  _run_cmd_in_pgid_with_timeout "$BACKEND_IMAGE_BUILD_TIMEOUT" 0 "$build_out_file" \
+    env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy \
+    DALTON_PYPI_MIRROR="${DALTON_PYPI_MIRROR-https://pypi.tuna.tsinghua.edu.cn/simple}" \
+    bash "$BACKEND_IMAGE_BUILD_SCRIPT" "${build_args[@]}" || build_rc=$?
   out=$(cat "$build_out_file" 2>/dev/null || true)
   rm -f "$build_out_file"
   if [ "$build_rc" -eq 124 ]; then

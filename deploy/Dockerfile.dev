@@ -52,10 +52,26 @@ COPY libs/edgar-engine/ libs/edgar-engine/
 # Install dependencies (frozen = use lockfile exactly).
 ARG INSTALL_OBSERVABILITY=false
 ARG INSTALL_CLAUDE_CODE=false
-RUN extras=""; \
+# DALTON-HOOK(backend-build-speed): BuildKit uv download cache (UV_LINK_MODE=copy) and optional
+# PyPI mirror (empty by default = upstream PyPI; when set, exports locked SHA-256 hashes without
+# modifying uv.lock, installs PyPI packages with --require-hashes from the mirror, then runs
+# uv sync --frozen for local editable packages).
+ARG DALTON_PYPI_MIRROR=""
+RUN --mount=type=cache,id=dalton-uv-cache,target=/root/.cache/uv \
+    set -e; \
+    export UV_LINK_MODE=copy; \
+    extras=""; \
     if [ "$INSTALL_OBSERVABILITY" = "true" ]; then extras="$extras --extra observability"; fi; \
     if [ "$INSTALL_CLAUDE_CODE" = "true" ]; then extras="$extras --extra claude-code"; fi; \
-    uv sync --frozen --no-dev $extras
+    if [ -n "$DALTON_PYPI_MIRROR" ]; then \
+        uv venv /app/.venv \
+        && uv export --frozen --no-dev $extras --no-emit-workspace --no-emit-local --no-header --no-annotate -o /tmp/requirements.lock.txt \
+        && uv pip install --python /app/.venv/bin/python --require-hashes --no-deps --default-index "$DALTON_PYPI_MIRROR" -r /tmp/requirements.lock.txt \
+        && rm -f /tmp/requirements.lock.txt \
+        && uv sync --frozen --no-dev $extras --default-index "$DALTON_PYPI_MIRROR"; \
+    else \
+        uv sync --frozen --no-dev $extras; \
+    fi
 
 # Install browsers for Scrapling crawling (--with-deps pulls OS libraries)
 # patchright: Chromium for DynamicFetcher (Tier 2)
@@ -63,9 +79,15 @@ RUN extras=""; \
 # Playwright's own headless shell too, for the PDF and widget renders: it is
 # what a plain Playwright launch looks for, and patchright pins its revision
 # apart from Playwright's, so the two need not match. A no-op when they do.
-RUN uv run patchright install --with-deps chromium \
-    && uv run playwright install --only-shell chromium \
-    && uv run scrapling install
+# DALTON-HOOK(backend-build-speed): BuildKit browser cache mount for Patchright/Playwright/Scrapling
+# (installed into /tmp/playwright-cache with --no-sync and copied to /root/.cache/ms-playwright
+# so the image runtime layout stays identical to upstream without re-downloading browsers).
+RUN --mount=type=cache,id=dalton-playwright-cache,target=/tmp/playwright-cache \
+    PLAYWRIGHT_BROWSERS_PATH=/tmp/playwright-cache uv run --no-sync patchright install --with-deps chromium \
+    && PLAYWRIGHT_BROWSERS_PATH=/tmp/playwright-cache uv run --no-sync playwright install --only-shell chromium \
+    && PLAYWRIGHT_BROWSERS_PATH=/tmp/playwright-cache uv run --no-sync scrapling install \
+    && mkdir -p /root/.cache/ms-playwright \
+    && cp -a /tmp/playwright-cache/. /root/.cache/ms-playwright/
 
 # Copy application source (will be overridden by volume mounts in dev).
 # ./libs/chartkit is mounted too, which hides the render page copied into it,

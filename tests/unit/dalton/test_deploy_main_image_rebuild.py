@@ -490,7 +490,7 @@ case "${{1:-}}" in
     fi
     ;;
   compose)
-    if [[ "$*" == *" build backend"* ]]; then
+    if [[ "$*" == *" build "* ]] && [[ "$*" == *" backend" ]]; then
       # Extract candidate image from the temporary override file passed via -f
       cand_img=""
       prev=""
@@ -768,6 +768,13 @@ def test_image_rebuilt_for_python_and_chart_render_inputs_with_candidate_tag_and
             if e.startswith("docker:compose_build:")
             and f"cand={candidate_tag}" in e
             and "-p dalton-langalpha -f docker-compose.yml -f docker-compose.dalton.yml" in e
+            and "--build-arg HTTP_PROXY=" in e
+            and "--build-arg HTTPS_PROXY=" in e
+            and "--build-arg http_proxy=" in e
+            and "--build-arg https_proxy=" in e
+            and "--build-arg ALL_PROXY=" in e
+            and "--build-arg all_proxy=" in e
+            and "--build-arg DALTON_PYPI_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple" in e
             and f"sha={v2[:8]}:" in e
         )
         idx_run = next(

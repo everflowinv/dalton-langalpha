@@ -9,9 +9,8 @@ WORKDIR /web
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 COPY web/patches/ patches/
 RUN npm install -g "$(node -p 'require("./package.json").packageManager')"
-# Plain install, no BuildKit cache mount: the production host builds with the classic builder
-# (no buildx), which rejects `RUN --mount`.
-RUN pnpm install --frozen-lockfile
+RUN --mount=type=cache,id=langalpha-web-pnpm-store,target=/pnpm-store \
+    pnpm install --frozen-lockfile --store-dir /pnpm-store
 COPY web/chart-render.html web/vite.chart-render.config.js web/postcss.config.js web/tsconfig*.json ./
 COPY web/scripts/react-plugins.ts scripts/react-plugins.ts
 COPY web/src/ src/
@@ -43,16 +42,29 @@ COPY libs/edgar-engine/ libs/edgar-engine/
 
 ARG INSTALL_OBSERVABILITY=false
 ARG UV_CONCURRENT_DOWNLOADS=4
-RUN if [ "$INSTALL_OBSERVABILITY" = "true" ]; then \
-        uv sync --frozen --no-dev --extra observability; \
+ARG DALTON_PYPI_MIRROR=""
+RUN --mount=type=cache,id=dalton-uv-cache,target=/root/.cache/uv \
+    set -e; \
+    export UV_LINK_MODE=copy; \
+    extras=""; \
+    if [ "$INSTALL_OBSERVABILITY" = "true" ]; then extras="$extras --extra observability"; fi; \
+    if [ -n "$DALTON_PYPI_MIRROR" ]; then \
+        uv venv /app/.venv \
+        && uv export --frozen --no-dev $extras --no-emit-workspace --no-emit-local --no-header --no-annotate -o /tmp/requirements.lock.txt \
+        && uv pip install --python /app/.venv/bin/python --require-hashes --no-deps --default-index "$DALTON_PYPI_MIRROR" -r /tmp/requirements.lock.txt \
+        && rm -f /tmp/requirements.lock.txt \
+        && uv sync --frozen --no-dev $extras --default-index "$DALTON_PYPI_MIRROR"; \
     else \
-        uv sync --frozen --no-dev; \
+        uv sync --frozen --no-dev $extras; \
     fi
 
 ARG INSTALL_BROWSER_CRAWLER=true
-RUN if [ "$INSTALL_BROWSER_CRAWLER" = "true" ]; then \
-        uv run patchright install --with-deps chromium \
-        && uv run scrapling install; \
+RUN --mount=type=cache,id=dalton-playwright-cache,target=/tmp/playwright-cache \
+    if [ "$INSTALL_BROWSER_CRAWLER" = "true" ]; then \
+        PLAYWRIGHT_BROWSERS_PATH=/tmp/playwright-cache uv run --no-sync patchright install --with-deps chromium \
+        && PLAYWRIGHT_BROWSERS_PATH=/tmp/playwright-cache uv run --no-sync scrapling install \
+        && mkdir -p /root/.cache/ms-playwright \
+        && cp -a /tmp/playwright-cache/. /root/.cache/ms-playwright/; \
     fi
 
 # Install git + OC-1 data-task APT packages (poppler-utils, fonts-noto-cjk) + ffmpeg/ffprobe for transcription service

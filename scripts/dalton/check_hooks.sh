@@ -626,6 +626,10 @@ ALLOWED_HOOKS=(
   # (success, failure, timeout) across mcp_client_runtime, ProvenanceMiddleware, trace.py,
   # and command settle separately from data-map probes.
   "public-stdio-metrics"
+  # Backend image rebuild speedup (lane 126 r6): BuildKit uv/Playwright cache mounts,
+  # UV_LINK_MODE=copy, --no-sync browser install, and optional DALTON_PYPI_MIRROR
+  # (empty by default = upstream PyPI) in deploy/Dockerfile.dev.
+  "backend-build-speed"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

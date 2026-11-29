@@ -6,6 +6,11 @@
 #     --tag <image:tag>        Build and tag only the specified candidate image via a temporary Compose override
 #                              file (keeps dalton-langalpha-backend:latest intact until promoted).
 #     --project-name <name>    Explicit Docker Compose project name (same as -p).
+# Environment:
+#   DALTON_PYPI_MIRROR         PyPI mirror URL for Everflow production builds (defaults to
+#                              https://pypi.tuna.tsinghua.edu.cn/simple; pass empty string to use official PyPI).
+#   Proxy variables (HTTP_PROXY/HTTPS_PROXY/http_proxy/https_proxy/ALL_PROXY/all_proxy) are cleared and passed
+#   as empty build args so image builds connect directly.
 
 set -euo pipefail
 
@@ -70,6 +75,21 @@ fi
 
 export BUILD_GIT_SHA
 export BUILD_GIT_DIRTY
+export DOCKER_BUILDKIT=1
+export COMPOSE_DOCKER_CLI_BUILD=1
+
+DALTON_PYPI_MIRROR="${DALTON_PYPI_MIRROR-https://pypi.tuna.tsinghua.edu.cn/simple}"
+export DALTON_PYPI_MIRROR
+
+BUILD_ARG_FLAGS=(
+  --build-arg "HTTP_PROXY="
+  --build-arg "HTTPS_PROXY="
+  --build-arg "http_proxy="
+  --build-arg "https_proxy="
+  --build-arg "ALL_PROXY="
+  --build-arg "all_proxy="
+  --build-arg "DALTON_PYPI_MIRROR=${DALTON_PYPI_MIRROR}"
+)
 
 COMPOSE_ARGS=()
 if [ -n "$PROJECT_NAME" ]; then
@@ -93,13 +113,13 @@ if [ -n "$TAG_OVERRIDE" ]; then
   TMP_TAG_OVERRIDE="$(mktemp "${TMPDIR:-/tmp}/dalton-build-tag.XXXXXX")"
   printf 'services:\n  backend:\n    image: "%s"\n' "$TAG_OVERRIDE" > "$TMP_TAG_OVERRIDE"
   COMPOSE_ARGS+=(-f "$TMP_TAG_OVERRIDE")
-  echo "[docker_build_backend] Building backend candidate ${TAG_OVERRIDE} with BUILD_GIT_SHA=${BUILD_GIT_SHA} BUILD_GIT_DIRTY=${BUILD_GIT_DIRTY}"
+  echo "[docker_build_backend] Building backend candidate ${TAG_OVERRIDE} with BUILD_GIT_SHA=${BUILD_GIT_SHA} BUILD_GIT_DIRTY=${BUILD_GIT_DIRTY} DALTON_PYPI_MIRROR=${DALTON_PYPI_MIRROR:-<pypi>}"
 else
-  echo "[docker_build_backend] Building backend with BUILD_GIT_SHA=${BUILD_GIT_SHA} BUILD_GIT_DIRTY=${BUILD_GIT_DIRTY}"
+  echo "[docker_build_backend] Building backend with BUILD_GIT_SHA=${BUILD_GIT_SHA} BUILD_GIT_DIRTY=${BUILD_GIT_DIRTY} DALTON_PYPI_MIRROR=${DALTON_PYPI_MIRROR:-<pypi>}"
 fi
 
-if [ "$BUILD_ONLY" = "1" ]; then
-  docker compose "${COMPOSE_ARGS[@]}" build backend
-else
-  docker compose "${COMPOSE_ARGS[@]}" up -d --build backend
+env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy \
+  docker compose "${COMPOSE_ARGS[@]}" build "${BUILD_ARG_FLAGS[@]}" backend
+if [ "$BUILD_ONLY" != "1" ]; then
+  docker compose "${COMPOSE_ARGS[@]}" up -d --no-build backend
 fi

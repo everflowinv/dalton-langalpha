@@ -19,6 +19,13 @@ services:
       args:
         BUILD_GIT_SHA: ${BUILD_GIT_SHA:-}
         BUILD_GIT_DIRTY: ${BUILD_GIT_DIRTY:-}
+        HTTP_PROXY: ""
+        HTTPS_PROXY: ""
+        http_proxy: ""
+        https_proxy: ""
+        ALL_PROXY: ""
+        all_proxy: ""
+        DALTON_PYPI_MIRROR: ${DALTON_PYPI_MIRROR:-}
     # sync3 B9 (#656): upstream's backend waits on the `cli` build service
     # (`service_completed_successfully`); Dalton does not build or ship the
     # `la` CLI, and the service below is parked on a profile nothing enables,
