@@ -371,6 +371,7 @@ ENV_PRE_UNLOCK_SAVED=0
 ENV_UNLOCK_ATTEMPTED=0
 ENV_REWRITE_SKIPPED=0
 MISSING_RH_TOKENS_MANUAL=""
+CONFIG_SERVICES_LIST=""
 ENV_AUTO_RESTORED=0
 UNLOCKED_WEB_KEYS=""
 ENV_MODIFIED=0
@@ -827,18 +828,21 @@ LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[=:](.*)$")
 MARKER_RE = re.compile(r"#\s*generated-by:\s*dalton-init-default(?:\s|$)")
 
 
-def _scan_quoted_line(text: str, start: int, quote_char: str) -> tuple[int, bool]:
+def _scan_quoted_line(text: str, start: int, quote_char: str) -> tuple[int, bool, bool]:
     """Scan inside a Compose single- or double-quoted value starting at ``start``.
 
-    Single-quoted values are literal under Docker Compose dotenv rules (backslashes
-    have no special meaning; the next ``'`` closes the value), matching ``init.sh``
-    and ``env_tokens.sh``. Double-quoted values honor backslash escapes (``\\"``,
-    ``\\\\``, etc.).
-    Returns ``(close_idx, trailing_backslash)`` where ``close_idx == -1`` means
-    the quoted value continues onto the next line.
+    Returns ``(close_idx, trailing_backslash, ambiguous_sq_escape)`` where
+    ``close_idx == -1`` means the quoted value continues onto the next line.
+    Any ``\\'`` inside a single-quoted value is flagged as ``ambiguous_sq_escape``
+    so the caller treats the file as not safely parseable and leaves ``.env``
+    unchanged with a NOTICE. Double-quoted values honor backslash escapes
+    (``\\"``, ``\\\\``, etc.).
     """
     if quote_char == "'":
-        return text.find("'", start), False
+        close_idx = text.find("'", start)
+        if close_idx > start and text[close_idx - 1] == "\\":
+            return -1, False, True
+        return close_idx, False, False
     i = start
     n = len(text)
     while i < n:
@@ -847,11 +851,11 @@ def _scan_quoted_line(text: str, start: int, quote_char: str) -> tuple[int, bool
             if i + 1 < n:
                 i += 2
                 continue
-            return -1, True
+            return -1, True, False
         if ch == quote_char:
-            return i, False
+            return i, False, False
         i += 1
-    return -1, False
+    return -1, False, False
 
 
 def _line_ending(raw: str) -> str:
@@ -885,10 +889,22 @@ unsupported_reason: str | None = None
 for idx, raw in enumerate(lines):
     body = raw.rstrip("\r\n")
     if in_quote is not None:
-        close_idx, trailing_bs = _scan_quoted_line(body, 0, in_quote)
+        close_idx, trailing_bs, ambiguous_sq = _scan_quoted_line(body, 0, in_quote)
+        if ambiguous_sq:
+            unsupported_reason = (
+                f"line {idx + 1}: backslash before single quote (\\') inside single-quoted value"
+            )
+            break
         if trailing_bs:
             unsupported_reason = f"line {idx + 1}: trailing backslash inside quoted value"
             break
+        if pending_span is not None and pending_span[1] in TARGET_SET:
+            seg = body[:close_idx] if close_idx >= 0 else body
+            if "\\'" in seg:
+                unsupported_reason = (
+                    f"line {idx + 1}: backslash before single quote (\\') in {pending_span[1]} assignment"
+                )
+                break
         if close_idx >= 0:
             tail = body[close_idx + 1 :]
             tail_stripped = tail.lstrip(" \t")
@@ -920,10 +936,22 @@ for idx, raw in enumerate(lines):
         continue
     if rest[0] in ("'", '"'):
         quote_char = rest[0]
-        close_idx, trailing_bs = _scan_quoted_line(rest, 1, quote_char)
+        close_idx, trailing_bs, ambiguous_sq = _scan_quoted_line(rest, 1, quote_char)
+        if ambiguous_sq:
+            unsupported_reason = (
+                f"line {idx + 1}: backslash before single quote (\\') inside single-quoted value"
+            )
+            break
         if trailing_bs:
             unsupported_reason = f"line {idx + 1}: trailing backslash inside quoted value"
             break
+        if key in TARGET_SET:
+            seg = rest[1:close_idx] if close_idx >= 0 else rest[1:]
+            if "\\'" in seg:
+                unsupported_reason = (
+                    f"line {idx + 1}: backslash before single quote (\\') in {key} assignment"
+                )
+                break
         if close_idx >= 0:
             tail = rest[close_idx + 1 :]
             tail_stripped = tail.lstrip(" \t")
@@ -952,6 +980,11 @@ for idx, raw in enumerate(lines):
             else:
                 val_part = rest
                 tail = ""
+        if key in TARGET_SET and "\\'" in val_part:
+            unsupported_reason = (
+                f"line {idx + 1}: backslash before single quote (\\') in {key} assignment"
+            )
+            break
         trimmed = val_part.rstrip(" \t")
         bs_count = len(trimmed) - len(trimmed.rstrip("\\"))
         if bs_count % 2 == 1:
@@ -1052,87 +1085,417 @@ print(" ".join(unlocked_keys))
 PY
 }
 
-detect_missing_research_host_tokens() {
-  local env_path="$1"
-  python3 - "$env_path" <<'PY'
+eval_compose_env_query() {
+  local env_path="$1" mode="$2" key_arg="${3:-}"
+  env "${ENV_UNSET_ARGS[@]}" python3 - "$env_path" "$mode" "$key_arg" <<'PY'
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
 
-env_path = sys.argv[1]
+env_path, mode, key_arg = sys.argv[1], sys.argv[2], sys.argv[3]
 PLACEHOLDER_VALUES = {"langalpha-local-dev-encryption-key"}
 TARGET_KEYS = ("DALTON_RESEARCH_HOST_TOKEN", "DALTON_RESEARCH_ADMIN_TOKEN")
+TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+FALSY_VALUES = frozenset({"0", "false", "no", "off"})
 LINE_RE = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)(\s*[=:])(.*)$")
+BARE_KEY_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:#.*)?$")
+IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
-raw_text = Path(env_path).read_bytes().decode("utf-8", errors="replace")
-existing: dict[str, str] = {}
-in_quote: str | None = None
 
-for raw in raw_text.splitlines():
-    if in_quote is not None:
-        if in_quote == "'":
-            if "'" in raw:
-                in_quote = None
-        else:
-            i = 0
-            while i < len(raw):
-                if raw[i] == "\\" and i + 1 < len(raw):
-                    i += 2
-                    continue
-                if raw[i] == '"':
-                    in_quote = None
-                    break
-                i += 1
-        continue
+def _find_matching_brace(text: str, open_idx: int, *, double_quoted: bool) -> int:
+    depth = 1
+    i = open_idx + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if double_quoted and ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "$":
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "{":
+            depth += 1
+            i += 2
+            continue
+        if ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
 
-    stripped = raw.strip()
-    if not stripped or stripped.startswith("#"):
-        continue
-    m = LINE_RE.match(raw)
+
+def _split_brace_expr(inner: str) -> tuple[str, str, str] | None:
+    m = IDENT_RE.match(inner)
     if not m:
-        continue
-    key = m.group(2)
-    rest = m.group(4).lstrip(" \t")
+        return None
+    name = m.group(0)
+    rest = inner[m.end() :]
     if not rest:
-        val = ""
-    elif rest[0] == "'":
-        end = rest.find("'", 1)
-        if end < 0:
-            in_quote = "'"
-            val = rest[1:]
-        else:
-            val = rest[1:end]
-    elif rest[0] == '"':
-        i = 1
-        closed_at = -1
-        while i < len(rest):
-            ch = rest[i]
-            if ch == "\\" and i + 1 < len(rest):
+        return name, "", ""
+    for op in (":-", "-", ":+", "+", ":?", "?"):
+        if rest.startswith(op):
+            return name, op, rest[len(op) :]
+    return None
+
+
+def _eval_template(
+    text: str,
+    lookup_env: dict[str, str],
+    unconfirmable: set[str],
+    *,
+    double_quoted: bool,
+) -> tuple[str, bool]:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if double_quoted and ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            esc_map = {'"': '"', "\\": "\\", "n": "\n", "r": "\r", "t": "\t", "$": "$"}
+            out.append(esc_map.get(nxt, "\\" + nxt))
+            i += 2
+            continue
+        if ch == "$":
+            if i + 1 < n and text[i + 1] == "$":
+                out.append("$")
                 i += 2
                 continue
-            if ch == '"':
-                closed_at = i
-                break
-            i += 1
-        if closed_at < 0:
-            in_quote = '"'
-            val = rest[1:]
-        else:
-            val = rest[1:closed_at]
-    elif rest.startswith("#"):
-        val = ""
-    else:
-        val = re.split(r"[ \t]+#", rest, maxsplit=1)[0].rstrip(" \t")
-    if key in TARGET_KEYS:
-        existing[key] = val
+            if i + 1 < n and text[i + 1] == "{":
+                close_idx = _find_matching_brace(text, i + 1, double_quoted=double_quoted)
+                if close_idx == -1:
+                    return "", False
+                inner = text[i + 2 : close_idx]
+                parsed = _split_brace_expr(inner)
+                if parsed is None:
+                    return "", False
+                name, op, arg = parsed
+                if name in unconfirmable:
+                    return "", False
+                is_set = name in lookup_env
+                val = lookup_env.get(name, "")
+                if op == "":
+                    out.append(val)
+                elif op == ":-":
+                    if is_set and val != "":
+                        out.append(val)
+                    else:
+                        arg_val, ok = _eval_template(
+                            arg, lookup_env, unconfirmable, double_quoted=double_quoted
+                        )
+                        if not ok:
+                            return "", False
+                        out.append(arg_val)
+                elif op == "-":
+                    if is_set:
+                        out.append(val)
+                    else:
+                        arg_val, ok = _eval_template(
+                            arg, lookup_env, unconfirmable, double_quoted=double_quoted
+                        )
+                        if not ok:
+                            return "", False
+                        out.append(arg_val)
+                elif op == ":+":
+                    if is_set and val != "":
+                        arg_val, ok = _eval_template(
+                            arg, lookup_env, unconfirmable, double_quoted=double_quoted
+                        )
+                        if not ok:
+                            return "", False
+                        out.append(arg_val)
+                elif op == "+":
+                    if is_set:
+                        arg_val, ok = _eval_template(
+                            arg, lookup_env, unconfirmable, double_quoted=double_quoted
+                        )
+                        if not ok:
+                            return "", False
+                        out.append(arg_val)
+                elif op == ":?":
+                    if is_set and val != "":
+                        out.append(val)
+                    else:
+                        return "", False
+                elif op == "?":
+                    if is_set:
+                        out.append(val)
+                    else:
+                        return "", False
+                i = close_idx + 1
+                continue
+            elif i + 1 < n:
+                m = IDENT_RE.match(text, i + 1)
+                if m:
+                    name = m.group(0)
+                    if name in unconfirmable:
+                        return "", False
+                    out.append(lookup_env.get(name, ""))
+                    i = m.end()
+                    continue
+        out.append(ch)
+        i += 1
+    return "".join(out), True
 
-missing = [
-    key for key in TARGET_KEYS if not existing.get(key) or existing[key] in PLACEHOLDER_VALUES
-]
-print(" ".join(missing))
+
+def _find_sq_close(text: str, start: int, *, sq_escape: bool) -> tuple[int, bool]:
+    saw_bs_sq = False
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] == "'":
+            saw_bs_sq = True
+            if sq_escape:
+                i += 2
+                continue
+        if ch == "'":
+            return i, saw_bs_sq
+        i += 1
+    return -1, saw_bs_sq
+
+
+def _find_dq_close(text: str, start: int) -> tuple[int, bool]:
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 < n:
+                i += 2
+                continue
+            return -1, True
+        if ch == '"':
+            return i, False
+        i += 1
+    return -1, False
+
+
+def _eval_dotenv(
+    lines: list[str],
+    base_env: dict[str, str],
+    *,
+    sq_escape: bool,
+) -> tuple[dict[str, str], set[str], bool]:
+    lookup_env = dict(base_env)
+    file_env: dict[str, str] = {}
+    unconfirmable: set[str] = set()
+    saw_bs_sq = False
+    in_quote: str | None = None
+    pending_key: str | None = None
+    pending_parts: list[str] = []
+    pending_unconfirmable = False
+
+    def _commit(key: str, val: str, ok: bool) -> None:
+        if ok:
+            file_env[key] = val
+            lookup_env[key] = val
+            unconfirmable.discard(key)
+        else:
+            file_env.pop(key, None)
+            lookup_env.pop(key, None)
+            unconfirmable.add(key)
+
+    for raw in lines:
+        if in_quote is not None:
+            if in_quote == "'":
+                close_idx, line_bs_sq = _find_sq_close(raw, 0, sq_escape=sq_escape)
+                saw_bs_sq = saw_bs_sq or line_bs_sq
+                if close_idx >= 0:
+                    pending_parts.append(raw[:close_idx])
+                    tail = raw[close_idx + 1 :].lstrip(" \t")
+                    ok = (not pending_unconfirmable) and (not tail or tail.startswith("#"))
+                    if pending_key is not None:
+                        _commit(pending_key, "\n".join(pending_parts), ok)
+                    in_quote = None
+                    pending_key = None
+                    pending_parts = []
+                    pending_unconfirmable = False
+                else:
+                    pending_parts.append(raw)
+            else:
+                close_idx, trailing_bs = _find_dq_close(raw, 0)
+                if trailing_bs:
+                    pending_unconfirmable = True
+                if close_idx >= 0:
+                    pending_parts.append(raw[:close_idx])
+                    tail = raw[close_idx + 1 :].lstrip(" \t")
+                    if pending_unconfirmable or (tail and not tail.startswith("#")):
+                        val, ok = "", False
+                    else:
+                        val, ok = _eval_template(
+                            "\n".join(pending_parts),
+                            lookup_env,
+                            unconfirmable,
+                            double_quoted=True,
+                        )
+                    if pending_key is not None:
+                        _commit(pending_key, val, ok)
+                    in_quote = None
+                    pending_key = None
+                    pending_parts = []
+                    pending_unconfirmable = False
+                else:
+                    pending_parts.append(raw)
+            continue
+
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = LINE_RE.match(raw)
+        if not m:
+            bm = BARE_KEY_RE.match(raw)
+            if bm:
+                bkey = bm.group(1)
+                if bkey in base_env:
+                    _commit(bkey, base_env[bkey], True)
+            continue
+        key = m.group(2)
+        rest = m.group(4).lstrip(" \t")
+        if not rest:
+            _commit(key, "", True)
+        elif rest[0] == "'":
+            close_idx, line_bs_sq = _find_sq_close(rest, 1, sq_escape=sq_escape)
+            saw_bs_sq = saw_bs_sq or line_bs_sq
+            if close_idx < 0:
+                in_quote = "'"
+                pending_key = key
+                pending_parts = [rest[1:]]
+                pending_unconfirmable = False
+            else:
+                tail = rest[close_idx + 1 :].lstrip(" \t")
+                ok = not tail or tail.startswith("#")
+                _commit(key, rest[1:close_idx], ok)
+        elif rest[0] == '"':
+            close_idx, trailing_bs = _find_dq_close(rest, 1)
+            if close_idx < 0:
+                in_quote = '"'
+                pending_key = key
+                pending_parts = [rest[1:]]
+                pending_unconfirmable = trailing_bs
+            else:
+                tail = rest[close_idx + 1 :].lstrip(" \t")
+                if trailing_bs or (tail and not tail.startswith("#")):
+                    _commit(key, "", False)
+                else:
+                    val, ok = _eval_template(
+                        rest[1:close_idx],
+                        lookup_env,
+                        unconfirmable,
+                        double_quoted=True,
+                    )
+                    _commit(key, val, ok)
+        elif rest[0] == "`":
+            _commit(key, "", False)
+        elif rest.startswith("#"):
+            _commit(key, "", True)
+        else:
+            val_part = re.split(r"[ \t]+#", rest, maxsplit=1)[0].rstrip(" \t")
+            bs_count = len(val_part) - len(val_part.rstrip("\\"))
+            if bs_count % 2 == 1:
+                _commit(key, "", False)
+            else:
+                val, ok = _eval_template(
+                    val_part,
+                    lookup_env,
+                    unconfirmable,
+                    double_quoted=False,
+                )
+                _commit(key, val, ok)
+
+    if in_quote is not None and pending_key is not None:
+        _commit(pending_key, "", False)
+
+    return file_env, unconfirmable, saw_bs_sq
+
+
+raw_bytes = Path(env_path).read_bytes()
+try:
+    raw_text = raw_bytes.decode("utf-8")
+except UnicodeDecodeError:
+    if mode == "missing-rh-tokens":
+        print(" ".join(TARGET_KEYS))
+    elif mode == "wiki-enabled":
+        print("enabled")
+    sys.exit(0)
+
+base_env = dict(os.environ)
+lines = raw_text.splitlines()
+env_lit, unc_lit, saw_bs_sq = _eval_dotenv(lines, base_env, sq_escape=False)
+passes = [(env_lit, unc_lit)]
+if saw_bs_sq:
+    env_esc, unc_esc, _ = _eval_dotenv(lines, base_env, sq_escape=True)
+    passes.append((env_esc, unc_esc))
+
+if mode == "missing-rh-tokens":
+    missing: list[str] = []
+    for key in TARGET_KEYS:
+        is_missing = False
+        for f_env, f_unc in passes:
+            if key in f_unc:
+                is_missing = True
+                break
+            val = (f_env.get(key) or "").strip()
+            if not val or val in PLACEHOLDER_VALUES:
+                is_missing = True
+                break
+        if is_missing:
+            missing.append(key)
+    print(" ".join(missing))
+elif mode == "wiki-enabled":
+    def _pass_wiki_enabled(f_env: dict[str, str], f_unc: set[str]) -> bool:
+        if "DALTON_ENABLED" in f_unc or "DALTON_CAP_COMPANY_WIKI" in f_unc:
+            return True
+        if "DALTON_ENABLED" in f_env:
+            if f_env["DALTON_ENABLED"].strip().lower() not in ("1", "true", "yes"):
+                return False
+        if "DALTON_CAP_COMPANY_WIKI" in f_env:
+            cleaned = f_env["DALTON_CAP_COMPANY_WIKI"].strip().lower()
+            if cleaned:
+                if cleaned in TRUTHY_VALUES:
+                    return True
+                if cleaned in FALSY_VALUES:
+                    return False
+                return False
+        return True
+
+    enabled = any(_pass_wiki_enabled(f_env, f_unc) for f_env, f_unc in passes)
+    print("enabled" if enabled else "disabled")
+elif mode == "get-var" and key_arg:
+    vals: list[str] = []
+    ok_all = True
+    for f_env, f_unc in passes:
+        if key_arg in f_unc:
+            ok_all = False
+            break
+        vals.append((f_env.get(key_arg) or "").strip())
+    if ok_all and vals and len(set(vals)) == 1 and vals[0]:
+        sys.stdout.write(vals[0])
 PY
+}
+
+detect_missing_research_host_tokens() {
+  eval_compose_env_query "$1" "missing-rh-tokens"
+}
+
+detect_company_wiki_enabled() {
+  eval_compose_env_query "$1" "wiki-enabled"
+}
+
+resolve_compose_env_var() {
+  local env_path="$1" key="$2" default_val="${3:-}"
+  local val
+  val="$(eval_compose_env_query "$env_path" "get-var" "$key" 2>/dev/null || true)"
+  if [[ -n "$val" ]]; then
+    printf '%s' "$val"
+  else
+    printf '%s' "$default_val"
+  fi
 }
 
 ENV_UNLOCK_ATTEMPTED=1
@@ -1154,11 +1517,28 @@ fi
 # Ensure research-host auth tokens exist in .env for upgrades from pre-Batch-3a installs
 # (shared helper in scripts/standalone/env_tokens.sh: fills missing keys only, mode 600).
 # When unlock_web_settings_env kept .env untouched due to unsupported syntax, skip all
-# .env rewrites for this upgrade and report any missing token names at the end.
+# .env rewrites for this upgrade; if the target deployment includes `research-host` with
+# company-wiki enabled and required token(s) are missing, abort BEFORE stopping services
+# or migrating the database so the operator can add them manually first.
 if [[ "$ENV_REWRITE_SKIPPED" -eq 1 ]]; then
   MISSING_RH_TOKENS_MANUAL="$(detect_missing_research_host_tokens "$ENV_FILE" 2>/dev/null || printf 'DALTON_RESEARCH_HOST_TOKEN DALTON_RESEARCH_ADMIN_TOKEN')"
   if [[ -n "$MISSING_RH_TOKENS_MANUAL" ]]; then
-    warn "Skipped automatic .env token backfill because ${ENV_FILE} was left unchanged; manually add missing token(s): ${MISSING_RH_TOKENS_MANUAL}."
+    CONFIG_SERVICES_LIST="$(compose_cmd config --services 2>/dev/null || true)"
+    if grep -qx "research-host" <<<"$CONFIG_SERVICES_LIST"; then
+      RH_WIKI_PREFLIGHT="$(detect_company_wiki_enabled "$ENV_FILE" 2>/dev/null || printf 'enabled')"
+      if [[ "$RH_WIKI_PREFLIGHT" == "disabled" ]]; then
+        warn "Skipped automatic .env token backfill because ${ENV_FILE} was left unchanged (company-wiki is disabled; continuing upgrade); manually add missing token(s) if you enable company-wiki later: ${MISSING_RH_TOKENS_MANUAL}."
+      else
+        err "Upgrade aborted BEFORE stopping services or migrating the database: target deployment includes 'research-host' with company-wiki enabled, ${ENV_FILE} was left unchanged due to unrecognized syntax, and required research-host token(s) are missing or unconfirmable: ${MISSING_RH_TOKENS_MANUAL}."
+        err "Manually generate a 64-char hex secret for each missing key (e.g. 'openssl rand -hex 32' or 'python3 -c \"import secrets; print(secrets.token_hex(32))\"'), append '<KEY>=<token>' to ${ENV_FILE} (chmod 600), and re-run upgrade.sh:"
+        for _missing_tok in $MISSING_RH_TOKENS_MANUAL; do
+          err "  ${_missing_tok}=<64-char-hex-token>"
+        done
+        exit 1
+      fi
+    else
+      warn "Skipped automatic .env token backfill because ${ENV_FILE} was left unchanged; manually add missing token(s): ${MISSING_RH_TOKENS_MANUAL}."
+    fi
   else
     info "Skipped automatic .env token backfill because ${ENV_FILE} was left unchanged."
   fi
@@ -1443,7 +1823,7 @@ probe_service_health_once() {
       local rh_port rh_token rh_wiki_state
       rh_port="$(read_env_file_var "$ENV_FILE" "DALTON_RESEARCH_HOST_PORT" "8951")"
       if [[ ! "$rh_port" =~ ^[0-9]+$ ]]; then rh_port=8951; fi
-      rh_token="$(read_env_file_var "$ENV_FILE" "DALTON_RESEARCH_HOST_TOKEN" "")"
+      rh_token="$(resolve_compose_env_var "$ENV_FILE" "DALTON_RESEARCH_HOST_TOKEN" "")"
       # Query the running research-host `/healthz` for its actual effective capability state
       # (never self-parse `DALTON_CAP_*` in bash); run authenticated MCP tools/list ONLY when
       # `company-wiki` is enabled by the running service.
@@ -1551,7 +1931,9 @@ recover_previous_services_after_abort() {
 info "Stopping application services before database migrations (prevents lock contention on hot tables)..."
 MIG_DB_USER="$(read_env_file_var "$ENV_FILE" "DB_USER" "postgres")"
 MIG_DB_NAME="$(read_env_file_var "$ENV_FILE" "DB_NAME" "postgres")"
-CONFIG_SERVICES_LIST="$(compose_cmd config --services 2>/dev/null || true)"
+if [[ -z "$CONFIG_SERVICES_LIST" ]]; then
+  CONFIG_SERVICES_LIST="$(compose_cmd config --services 2>/dev/null || true)"
+fi
 STOP_BEFORE_MIGRATE_SERVICES=()
 for candidate_svc in channel-gateway backend crawler; do
   if grep -qx "$candidate_svc" <<<"$CONFIG_SERVICES_LIST"; then
