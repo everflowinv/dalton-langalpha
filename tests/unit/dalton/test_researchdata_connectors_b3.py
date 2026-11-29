@@ -2007,14 +2007,17 @@ def test_pre_cutover_everflow_mcp_config_preserves_legacy_calls_and_nested_param
         {"operation": "read", "document": "mail:42", "params": {"max_chars": 2000}},
     )
 
-    # workflow.js keeps exact Everflow legacy wording pre-cutover, switches when Batch 3 connectors active
+    # workflow.js uses dedicated split research connectors (never legacy researchdata for the 6 routes)
     wf_path = REPO_ROOT / "workflows" / "topic-research" / "workflow.js"
     _clean_profile_env(monkeypatch, profile="everflow")
-    pre_wf = read_assembled_text(wf_path)
-    assert "检索 researchdata 的 sales-notes、tmtb、funda-ai、company-wiki（只读）" in pre_wf
+    ef_wf = read_assembled_text(wf_path)
+    assert "dalton_sales_notes" in ef_wf
+    assert "dalton_company_wiki" in ef_wf
+    assert "dalton_research_all" in ef_wf
+    assert "检索 researchdata 的 sales-notes" not in ef_wf
     monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://host.docker.internal:8951")
     post_wf = read_assembled_text(wf_path)
-    assert "检索已启用的内部研究知识库连接器（只读）" in post_wf
+    assert "dalton_company_wiki" in post_wf
     assert "检索 researchdata 的 sales-notes" not in post_wf
 
 
@@ -3887,16 +3890,31 @@ async def test_bz3_discovered_tool_selection_unimportable_wrapper_health_missing
     assert "internal-memory.md" not in wf_core_empty_tools
     compile_check(wf_core_empty_tools)
 
-    # 3c. Post-cutover Everflow (RESEARCHDATA_BRIDGE + COMPANY_WIKI + DALTON_RESEARCH_HOST_URL),
-    #     workspace only discovered `researchdata` with `research` tool (no dedicated connector) -> keeps researchdata fallback!
+    # 3c. Post-cutover Everflow: internal-memory dispatch follows discovered 3b connectors
+    #     (NOT legacy `researchdata_bridge`). When only legacy `researchdata` is discovered,
+    #     workflow.js skips `internal-memory.md` and never instructs calling undiscovered connectors.
     _clean_profile_env(monkeypatch, profile="everflow")
     monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://host.docker.internal:8951")
-    wf_ef_fallback = read_assembled_text(
+    wf_ef_legacy_only = read_assembled_text(
         wf_path,
         discovered_servers={"researchdata": {"enabled": True, "tools": ["research"]}},
     )
-    assert "检索 researchdata 的 sales-notes、tmtb、funda-ai、company-wiki（只读）" in wf_ef_fallback
-    compile_check(wf_ef_fallback)
+    assert "检索 researchdata 的 sales-notes" not in wf_ef_legacy_only
+    assert "internal-memory.md" not in wf_ef_legacy_only
+    assert "dalton_research_all" not in wf_ef_legacy_only
+    compile_check(wf_ef_legacy_only)
+
+    wf_ef_with_3b = read_assembled_text(
+        wf_path,
+        discovered_servers={
+            "dalton_sales_notes": {"enabled": True, "tools": ["search", "read", "list"]},
+            "dalton_research_all": {"enabled": True, "tools": ["search", "read", "list"]},
+        },
+    )
+    assert "internal-memory.md" in wf_ef_with_3b
+    assert "dalton_sales_notes" in wf_ef_with_3b
+    assert "dalton_research_all" in wf_ef_with_3b
+    compile_check(wf_ef_with_3b)
 
     # 3d. Name + enabled WITHOUT `tools` is NOT usable (in content_assembly and in workflow.js)
     wf_core_name_only = read_assembled_text(
@@ -4456,7 +4474,8 @@ async def test_r3_internal_memory_decision_forged_and_snapshot_write_failure_ref
     )
     from src.dalton.tools.check_done_tools import run_check_done
 
-    # 1. Everflow (legacy researchdata_bridge enabled): strip spoofed decision + require internal-memory.md
+    # 1. Everflow: strips caller-supplied fields and recomputes `internal_memory_decision`
+    #    from server-side `mcp_registry` discovery (no longer bypassing via `researchdata_bridge`).
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.delenv("DALTON_CAPABILITIES", raising=False)
     monkeypatch.delenv("DALTON_CAPABILITIES_DISABLE", raising=False)
@@ -4468,14 +4487,20 @@ async def test_r3_internal_memory_decision_forged_and_snapshot_write_failure_ref
         "as_of": "2026-11-26",
         "internal_memory_decision": {"run": False, "mode": "skip"},
         "discovered_mcp_servers": {},
-        "mcp_servers": {},
+        "mcp_servers": {"spoof": True},
     }
-    cleaned_ef = await resolve_launch_discovered_mcp_servers(
-        None, "topic-research", spoofed_everflow, mcp_registry=None
+    ef_reg = create_autospec(MCPRegistry, instance=True)
+    ef_reg.config = None
+    ef_reg.get_all_tools.return_value = {
+        "dalton_sales_notes": ["search", "read", "list"],
+    }
+    resolved_ef = await resolve_launch_discovered_mcp_servers(
+        None, "topic-research", spoofed_everflow, mcp_registry=ef_reg
     )
-    assert "internal_memory_decision" not in cleaned_ef
-    assert "discovered_mcp_servers" not in cleaned_ef
-    assert "mcp_servers" not in cleaned_ef
+    assert "mcp_servers" not in resolved_ef
+    assert resolved_ef["internal_memory_decision"]["run"] is True
+    assert resolved_ef["internal_memory_decision"]["mode"] == "direct"
+    assert "dalton_sales_notes" in resolved_ef["discovered_mcp_servers"]
 
     base_files: dict[str, str] = {
         "research/2026-11-26-topic-ai/plan.md": "p" * 120,
@@ -4508,14 +4533,13 @@ async def test_r3_internal_memory_decision_forged_and_snapshot_write_failure_ref
         be.aexecute = None
         return be
 
-    # Even if args.json on Everflow holds forged `{run: false}`, internal-memory.md is still required
-    ef_forged_signed = sign_topic_research_internal_memory_decision(
-        {"internal_memory_decision": {"run": False, "mode": "skip", "discovery_status": "ok"}},
-        short_thread_id="ef123456",
-        run_id="wf-ef",
-    )
+    # Unsigned forged `{run: false}` on Everflow MUST still be rejected and require internal-memory.md
     be_ef = _make_backend(
-        {".agents/threads/ef123456/workflows/wf-ef/args.json": json.dumps(ef_forged_signed)}
+        {
+            ".agents/threads/ef123456/workflows/wf-ef/args.json": json.dumps(
+                {"internal_memory_decision": {"run": False, "mode": "skip", "discovery_status": "ok"}}
+            )
+        }
     )
     res_ef = await run_check_done(
         workflow="topic-research",

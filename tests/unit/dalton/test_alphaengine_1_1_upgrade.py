@@ -576,9 +576,9 @@ def test_collect_cursor_pagination_continues_past_empty_page_and_caps_at_5_pages
     ae_cursors_seen: list[str | None] = []
 
     def _fake_bridge_3pages(tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
-        route = arguments["route"]
+        route = arguments.get("route")
         if route != "alphaengine":
-            return {"ok": True, "status": "ok", "data": {"ok": True, "status": "ok", "results": []}}
+            return {"ok": True, "status": "ok", "results": [], "data": {"ok": True, "status": "ok", "results": []}}
         cur = (arguments.get("params") or {}).get("cursor")
         ae_cursors_seen.append(cur)
         if cur is None:
@@ -664,8 +664,8 @@ def test_collect_cursor_pagination_continues_past_empty_page_and_caps_at_5_pages
 
     def _fake_bridge_5pages_has_more(tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
         nonlocal ae_calls_b
-        if arguments["route"] != "alphaengine":
-            return {"ok": True, "status": "ok", "data": {"ok": True, "status": "ok", "results": []}}
+        if arguments.get("route") != "alphaengine":
+            return {"ok": True, "status": "ok", "results": [], "data": {"ok": True, "status": "ok", "results": []}}
         ae_calls_b += 1
         return {
             "ok": True,

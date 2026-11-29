@@ -149,7 +149,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
   - Tier 2：`company_release`（公司官方公告/新闻稿/IR 演示文稿）、`transcript`（电话会/业绩会转写<!-- DALTON_CAP:alphaengine -->，包括 AlphaEngine ASR 稿<!-- /DALTON_CAP -->；若为卖方回访转写可记 tier 3）
   - Tier 3：`broker_report`（署名卖方研报）、`consensus`（一致预期，如 Yahoo Finance / Visible Alpha / 彭博一致预期，直接记 `consensus` 而不必硬塞进 `broker_report`）
   - Tier 4：`official_data`（官方/行业协会统计）
-  - Tier 5：`expert`（专家访谈，**只写身份如"前 Meta 广告产品总监"，严禁写个人姓名**）、`internal_note`（团队内部对话或纪要，默认 tier 5，视引述内容可记 3–5）、`market_color`（市场预期观察，如 <!-- DALTON_CAP:researchdata_bridge -->sales color / TMTB / 买方 bogey<!-- DALTON_CAP_ELSE -->卖方市场点评 / 买方 bogey<!-- /DALTON_CAP -->，默认 tier 5，用于回答"市场在交易什么"，不可单独支撑核心支柱的经营事实）
+  - Tier 5：`expert`（专家访谈，**只写身份如"前 Meta 广告产品总监"，严禁写个人姓名**）、`internal_note`（团队内部对话或纪要，默认 tier 5，视引述内容可记 3–5）、`market_color`（市场预期观察，如 <!-- DALTON_CAP:sales_notes|tmtb -->sales color / TMTB / 买方 bogey<!-- DALTON_CAP_ELSE -->卖方市场点评 / 买方 bogey<!-- /DALTON_CAP -->，默认 tier 5，用于回答"市场在交易什么"，不可单独支撑核心支柱的经营事实）
   - Tier 6：`news`（新闻报道，仅作线索）
   - 特殊类型：`model`（本方模型推导，默认 tier 2–3，**必须引用模型单元格 `source.ref.kind="model_cell"` 且禁止标 tier 1**）、`legacy_thesis`（历史迁移论点，旧数据兼容，tier 3–5）。
 - **严谨表述**：本轮未取到某项数据，只能写"本轮未取得"，严禁推断为"公司未披露"。

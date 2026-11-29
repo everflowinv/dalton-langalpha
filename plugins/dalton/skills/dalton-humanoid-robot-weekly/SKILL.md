@@ -89,9 +89,7 @@ web_search(query=QUERY, start_date=START_DATE, end_date=END_DATE, topic="news")
 分三次原子检索，不要把所有词堆进一条 query。`limit` 用 30。`start` 和 `end` 是窗口。`recency_bias` 只是排序权重，不代替日期窗口。`keywords` 用公司、产品或主题词，最多 10 个。query 写研究问题。
 
 ```python
-research(
-    route="guidepoint",
-    operation="search_library",
+dalton_guidepoint.search_library(
     query=QUERY,
     start=START_DATE,
     end=END_DATE,

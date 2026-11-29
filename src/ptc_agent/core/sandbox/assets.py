@@ -306,6 +306,19 @@ def _compute_user_mcp_config_hash(sandbox: "PTCSandbox") -> str:
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()
 
 
+# DALTON-HOOK(standalone-core): pass discovered MCP servers into skill hashing and upload assembly
+def _discovered_servers_for_skills(
+    sandbox: "PTCSandbox",
+) -> dict[str, dict[str, Any]] | None:
+    registry = sync_registry(sandbox)
+    if registry is None:
+        return None
+    from src.dalton.content_assembly import build_minimal_discovered_mcp_servers
+
+    discovered, status = build_minimal_discovered_mcp_servers(registry)
+    return discovered if status == "ok" else None
+
+
 async def _compute_skills_module(
     sandbox: "PTCSandbox",
     skill_roots: list[str],
@@ -327,6 +340,8 @@ async def _compute_skills_module(
     disabled = _resolve_disabled_skills(disabled)
 
     skills_base = SandboxLayout(sandbox._work_dir).skills
+    # DALTON-HOOK(standalone-core): resolve discovered MCP servers once for manifest hashing
+    discovered_servers = _discovered_servers_for_skills(sandbox)
 
     def build() -> dict[str, Any]:
         from ptc_agent.agent.middleware.skills import skills_outside_sandbox
@@ -374,11 +389,16 @@ async def _compute_skills_module(
                     if "__pycache__" in fp.parts or fp.name == "LICENSE.txt":
                         continue
                     rel = f"{skill_name}/{fp.relative_to(skill_dir)}"
-                    files[rel] = sha256_assembled_file(fp)
+                    files[rel] = sha256_assembled_file(
+                        fp, discovered_servers=discovered_servers
+                    )
 
                 # Parse SKILL.md frontmatter
                 try:
-                    content = read_assembled_text(skill_dir / "SKILL.md")
+                    content = read_assembled_text(
+                        skill_dir / "SKILL.md",
+                        discovered_servers=discovered_servers,
+                    )
                 except (OSError, UnicodeDecodeError):
                     continue
                 sandbox_path = f"{skills_base}/{skill_name}/SKILL.md"
@@ -391,7 +411,9 @@ async def _compute_skills_module(
                     build_lock_entry,
                 )
 
-                content_hash = f"sha256:{sha256_assembled_file(skill_dir / 'SKILL.md')}"
+                content_hash = (
+                    f"sha256:{sha256_assembled_file(skill_dir / 'SKILL.md', discovered_servers=discovered_servers)}"
+                )
                 if is_managed_root:
                     lock_entry = build_lock_entry(
                         meta,
@@ -1787,10 +1809,15 @@ async def _upload_skills(
         # DALTON-HOOK(standalone-core): upload capability-assembled skill bytes into sandbox
         from src.dalton.content_assembly import assemble_file_bytes
 
+        discovered_servers = _discovered_servers_for_skills(sandbox)
+
         await upload_tree(
             sandbox,
             [
-                (assemble_file_bytes(fp), f"{staging}/{name}/{rel}")
+                (
+                    assemble_file_bytes(fp, discovered_servers=discovered_servers),
+                    f"{staging}/{name}/{rel}",
+                )
                 for name, plan in final_skills.items()
                 for fp, rel in plan.files
             ],

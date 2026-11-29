@@ -147,8 +147,8 @@ def build_plan(as_of: str | None, days: int) -> dict[str, Any]:
     ]
     guidepoint_calls = [
         {
-            "route": "guidepoint",
-            "operation": "search_library",
+            "connector": "dalton_guidepoint",
+            "tool": "search_library",
             "query": item["query"],
             "start": start,
             "end": end,

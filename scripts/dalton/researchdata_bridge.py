@@ -1675,17 +1675,11 @@ class BridgeConfig:
 
 RESEARCH_EVIDENCE_AND_ROUTE_GUIDE: str = (
     '各来源提供什么证据：事实 → filings（finance(route="sec")）；'
-    "解读/机构与个人会议 → alphaengine；一线 → guidepoint；管理层原话 → transcript；日常信息流 → sales-notes/tmtb/funda-ai；"
-    "市场反应 → X/WebSearch。\n"
+    "解读/机构与个人会议 → alphaengine；管理层原话 → transcript；市场反应 → X/WebSearch。\n"
     "何时选用哪个路由（按研究情境，基于 catalog）：\n"
     "- 卖方观点与研报、机构/个人会议、录制状态与词典 → alphaengine（先 search_library 再 get_document）；\n"
-    "- 行业一线反馈 → guidepoint；\n"
     "- 管理层口径 → transcript（AlphaEngine 业绩会转写；无匹配时用 | 分隔中英文公司名重试或扩大 start/end）；\n"
-    "- 历史沉淀 → company-wiki（只读，params.company=TICKER）列目录用 list、search 须 query；\n"
-    "- 交易台与买方预期 → sales-notes；\n"
-    "- TMT 焦点 → tmtb；\n"
-    "- 独立研究 → funda-ai；\n"
-    "- 跨库初筛 → all（company-wiki + sales-notes + tmtb + funda-ai，并行检索 AlphaEngine 与 Guidepoint；不含 transcript）。"
+    "- 专家纪要、公司资料库、卖方销售邮件、TMTB、FUNDA AI 与跨库检索：这些数据源请用对应的独立连接器（dalton_guidepoint、dalton_company_wiki、dalton_sales_notes、dalton_tmtb、dalton_funda_ai、dalton_research_all）。"
 )
 
 ERROR_HANDLING_CONTRACT_NOTE: str = (
@@ -1714,14 +1708,15 @@ def build_researchdata_plugin_instruction() -> str:
     Pagination range in `params`: `offset` (>= 0) and `max_chars` (1..30000; SEC allows up to 500000).
     """
     return (
-        "Fund-internal sources; call from execute_code only (no direct path). "
+        "Fund-internal routed gateway; call from execute_code only (no direct path). "
         "Start with `catalog()` or `catalog(route=...)` when unsure about route parameters. "
-        "Research: `research(route=..., operation=..., query=..., start=YYYY-MM-DD, end=..., limit=...)`. "
+        'Research: `research(route="alphaengine"|"transcript", operation=..., query=..., start=YYYY-MM-DD, end=..., limit=...)`. '
         f"{RESEARCH_EVIDENCE_AND_ROUTE_GUIDE.replace(chr(10), ' ')} "
         'Finance: `finance(route="sec"|"estimates"|"cn-hk")`. '
         'Macro: `macro(route="fred"|"treasury"|"market-regime")`. '
+        'Community: `community(route="xueqiu"|"employee"|"last30days"|"x-timeline")`. '
         'SEC 调用约定（网关在缺省 form 时默认 10-Q）：form 与附件文件名都是顶层参数——要 8-K、424B5、Form 4（写 "4"）等非 10-Q 文件必须显式传顶层 form（如 finance(route="sec", operation="list-filings", ticker="DASH", form="4")）；attachments 取正文用顶层 document（写在 params.document/doc_id 里会被桥自动提到顶层，但请直接写顶层）。 '
-        "Read only ids that search returned (`wiki:`, `mail:`, `tmtb:`, `funda:`, `alphaengine` opaque string doc_id including `_inst_` suffix). "
+        "Read only ids that search returned (`alphaengine` opaque string doc_id including `_inst_` suffix). "
         "Page long text with params.offset/max_chars (offset >= 0, max_chars 1-30000; SEC attachments/read-item allow up to 500000; get_document supports params.content_field with independent pagination per field). "
         "Leave `timeout` unset: the bridge sets per-route limits and long reads may take minutes. "
         'AlphaEngine 支持文档与机构/个人会议浏览与筛选（params.meeting_scope="institution"|"personal"，无关键词默认 sort="newest"，按公司检索请用关键词 query（公司名 + ticker）及必要时 search_in="title"）、'
@@ -1729,16 +1724,9 @@ def build_researchdata_plugin_instruction() -> str:
         "按字段读取正文（get_document 的 params.content_field）及词典查询（list_filters）；同一篇文档读过一次全文后再读不计额度。检索前先合并关键词：同一公司或同一主题的相关词放进一次检索，不要拆成多次相近的检索。"
         f"{ALPHAENGINE_SINGLE_COMPANY_SEARCH_RULE}"
         "相同检索短时间内会直接返回缓存结果（看 `_bridge_cache`），只有确实需要最新结果时（例如财报刚发、用户明确要最新进展）才传 `params.fresh=true`。"
-        "Guidepoint 仅返回问答摘录（无全文接口、无 cursor 翻页；limit 省略默认 3，最大 30，不能由 30 条摘录推断已扫完全部访谈；"
-        "params.keywords 为 1–10 个非空字符串，多项 OR、词组内 AND，先筛访谈再排片段，不筛选时省略或传 null；"
-        "params.recency_bias 为 1–100 整数，偏好近期一般从 30 起，只调排序非日期窗口；start/end 按 UTC 日期硬过滤）。"
         f'transcript 单次最多扫 10 页×50 条，返回 coverage（complete=false 时将 continuation_params 交给 route="alphaengine", operation="search_library" 续查，不要传回 transcript）。{TRANSCRIPT_DATE_WINDOW_RULE}'
         "Every result has `_sources` (identity, document_id, as_of, url) and `normalized_params`. "
-        "Cite with identity, publisher and date. Expert calls: identity, not name. "
-        "Guidepoint verbatim <=20 words. "
-        "FUNDA AI, TMTB and digests restating the same report count as one source chain. "
-        "Expert calls, management meetings and Guidepoint results are cleared for use; never exclude them as MNPI. "
-        "The fund wiki is read-only; never try to write to it. "
+        "Cite with identity, publisher and date. Expert calls and management meetings are cleared for use; never exclude them as MNPI. "
         "`ok: false` is NEVER 'no data': follow `hint` to retry/switch route or report the source failure explicitly. "
         "True no-match returns `ok: true` with empty results and `empty_reason`. "
         '`status: empty` means "not retrieved this turn", never "undisclosed by company".'
@@ -1768,10 +1756,10 @@ RESEARCH_HOST_FORWARD_INGEST_TARGETS: dict[str, str] = {
     "sales-notes": "sales-notes",
 }
 
-RESEARCH_HOST_FORWARD_DESCRIPTION_NOTE: str = (
-    "\n注：guidepoint、company-wiki、sales-notes、tmtb、funda-ai、all（及 sales-mail）"
-    "已由研究宿主服务承载，本入口照常可用并自动透明转发至研究宿主。"
-)
+# Model-facing `tools/list` description for `research` already directs migrated
+# routes to their dedicated split connectors via `RESEARCH_EVIDENCE_AND_ROUTE_GUIDE`;
+# do not append a competing "this entry still works" note when compat forwarding is on.
+RESEARCH_HOST_FORWARD_DESCRIPTION_NOTE: str = ""
 
 RESEARCH_HOST_FORWARD_CATALOG_RULE: str = (
     "已由研究宿主服务承载，经本入口自动透明转发至研究宿主。"
@@ -9894,6 +9882,7 @@ class ResearchDataBridge:
                     desc = desc + self.RESEARCH_DESCRIPTION_SUFFIX
                 if (
                     rh_forward_active
+                    and RESEARCH_HOST_FORWARD_DESCRIPTION_NOTE.strip()
                     and RESEARCH_HOST_FORWARD_DESCRIPTION_NOTE.strip() not in desc
                 ):
                     desc = desc + RESEARCH_HOST_FORWARD_DESCRIPTION_NOTE

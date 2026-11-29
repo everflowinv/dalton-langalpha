@@ -1215,9 +1215,16 @@ def test_sector_collector_dedupes_and_marks_matched_terms(monkeypatch: pytest.Mo
 
     calls: list[tuple[str, dict[str, Any]]] = []
 
+    _TOOL_TO_ROUTE = {
+        "dalton_sales_notes.search": "sales-notes",
+        "dalton_tmtb.search": "tmtb",
+        "dalton_funda_ai.search": "funda-ai",
+        "dalton_guidepoint.search_library": "guidepoint",
+    }
+
     def _bridge(tool: str, args: dict[str, Any], timeout: int = 120):
         calls.append((tool, dict(args)))
-        route = args.get("route")
+        route = _TOOL_TO_ROUTE.get(tool)
         if route in ("sales-notes", "tmtb", "funda-ai"):
             return {
                 "ok": True,
@@ -1251,8 +1258,8 @@ def test_sector_collector_dedupes_and_marks_matched_terms(monkeypatch: pytest.Mo
     assert set(new.keys()) == {"doc-1", "doc-2", "guidepoint:gp-9"}
     assert new["doc-1"]["route"] == "sales-notes"
     assert new["guidepoint:gp-9"]["qa"] == [{"question": "capex?", "answer": "上行"}]
-    # 行业边界：不发任何证券/一致预期请求
-    assert all(args.get("route") in mod.SECTOR_ROUTES for _, args in calls)
+    # 行业边界：只调用四个独立研究连接器，不发任何证券/一致预期请求
+    assert all(_TOOL_TO_ROUTE.get(tool) in mod.SECTOR_ROUTES for tool, _ in calls)
     # 已 seen 的文档不再出现
     frag2, _ = mod.collect_sector_sources(
         ["AI Infrastructure"], "2026-10-23", "2026-10-30", seen={"doc-1", "doc-2", "guidepoint:gp-9"}
@@ -1264,7 +1271,8 @@ def test_sector_collector_failure_summary_and_skip_list(monkeypatch: pytest.Monk
     mod = _load_sector_collector()
 
     def _bridge(tool: str, args: dict[str, Any], timeout: int = 120):
-        if args.get("route") == "tmtb":
+        del args, timeout
+        if tool == "dalton_tmtb.search":
             return {"ok": False, "status": "exception", "error": "timeout"}
         return {"ok": True, "status": "ok", "data": {"results": []}}
 
@@ -1531,8 +1539,17 @@ async def test_preflight_lookup_failure_skips_without_side_effects(
 
 
 def _bridge_returning(route: str, *, status: str = "ok", has_more: bool = False) -> Any:
+    _route_to_tool = {
+        "sales-notes": "dalton_sales_notes.search",
+        "tmtb": "dalton_tmtb.search",
+        "funda-ai": "dalton_funda_ai.search",
+        "guidepoint": "dalton_guidepoint.search_library",
+    }
+    wanted_tool = _route_to_tool[route]
+
     def _bridge(tool: str, args: dict[str, Any], timeout: int = 120):
-        if args.get("route") != route:
+        del args, timeout
+        if tool != wanted_tool:
             return {"ok": True, "status": "ok", "data": {"results": []}}
         data: dict[str, Any] = {
             "results": [
@@ -1652,8 +1669,9 @@ def test_collect_merges_guidepoint_qas_and_terms(monkeypatch: pytest.MonkeyPatch
     calls: list[str] = []
 
     def _bridge(tool: str, args: dict[str, Any], timeout: int = 120):
-        calls.append(args.get("route") or "")
-        if args.get("route") == "guidepoint":
+        del args, timeout
+        calls.append(tool)
+        if tool == "dalton_guidepoint.search_library":
             return {"ok": True, "status": "ok", "data": {"results": list(gp_rows)}}
         return {"ok": True, "status": "ok", "data": {"results": []}}
 
@@ -1667,7 +1685,7 @@ def test_collect_merges_guidepoint_qas_and_terms(monkeypatch: pytest.MonkeyPatch
     assert [qa["question"] for qa in entry["qa"]] == ["capex 趋势?", "供给瓶颈?", "价格?"]
     assert entry["matched_terms"] == ["AI Infrastructure", "Mega Tech"]
     # guidepoint 被两个检索词各查了一次
-    assert calls.count("guidepoint") == 2
+    assert calls.count("dalton_guidepoint.search_library") == 2
 
     md = mod.render_packet_md(
         {

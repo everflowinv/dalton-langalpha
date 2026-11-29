@@ -588,18 +588,20 @@ def build_plan(end: dt.date) -> dict[str, Any]:
         "internal": {
             "handled_by": "collect",
             "wiki_list": {
-                "route": "company-wiki",
-                "operation": "list",
-                "limit": WIKI_LIST_LIMIT,
-                "params": {"indexed_since": window["date_from"], "media": "text"},
+                "server": "dalton_company_wiki",
+                "tool": "list",
+                "arguments": {
+                    "limit": WIKI_LIST_LIMIT,
+                    "params": {"indexed_since": window["date_from"], "media": "text"},
+                },
             },
             "mail_sources": list(MAIL_SOURCES),
             "search_limit": SEARCH_LIMIT,
             "per_company": PER_COMPANY,
             "read": {
-                "route": "all",
-                "operation": "read",
-                "params": {"offset": 0, "max_chars": READ_CHARS},
+                "server": "dalton_research_all",
+                "tool": "read",
+                "arguments": {"params": {"offset": 0, "max_chars": READ_CHARS}},
             },
             "companies": internal_companies,
         },
@@ -1915,8 +1917,25 @@ def _short_error(value: Any, fallback: str = "检索失败") -> str:
     return text[:200]
 
 
+MAIL_SOURCE_SERVERS: dict[str, str] = {
+    "sales-notes": "dalton_sales_notes",
+    "tmtb": "dalton_tmtb",
+    "funda-ai": "dalton_funda_ai",
+}
+
+
 def _call_research(arguments: dict[str, Any]) -> dict[str, Any]:
-    result = _rd().call_bridge_jsonrpc("research", arguments, timeout=120)
+    server = arguments.get("server")
+    tool = arguments.get("tool")
+    if isinstance(server, str) and server and isinstance(tool, str) and tool:
+        call_args = arguments.get("arguments")
+        result = _rd().call_bridge_jsonrpc(
+            f"{server}.{tool}",
+            call_args if isinstance(call_args, dict) else {},
+            timeout=120,
+        )
+    else:
+        result = _rd().call_bridge_jsonrpc("research", arguments, timeout=120)
     if not isinstance(result, dict):
         raise TypeError("research transport returned a non-dict")
     return result
@@ -2054,10 +2073,12 @@ def read_full(document_id: str, caller: Any, cache: dict[str, str], expired: Any
             raise _BudgetExpired()
         result = caller(
             {
-                "route": "all",
-                "operation": "read",
-                "document": document_id,
-                "params": {"offset": offset, "max_chars": READ_CHARS},
+                "server": "dalton_research_all",
+                "tool": "read",
+                "arguments": {
+                    "document": document_id,
+                    "params": {"offset": offset, "max_chars": READ_CHARS},
+                },
             }
         )
         if not isinstance(result, dict):
@@ -2092,13 +2113,15 @@ def wiki_record_from_call(result: dict[str, Any]) -> dict[str, Any]:
 
 def _search_args(route: str, query: str, window: dict[str, str]) -> dict[str, Any]:
     return {
-        "route": route,
-        "operation": "search",
-        "query": query,
-        "start": window["date_from"],
-        "end": window["date_to"],
-        "limit": SEARCH_LIMIT,
-        "params": {"search_mode": "keyword", "media": "text"},
+        "server": MAIL_SOURCE_SERVERS[route],
+        "tool": "search",
+        "arguments": {
+            "query": query,
+            "start": window["date_from"],
+            "end": window["date_to"],
+            "limit": SEARCH_LIMIT,
+            "params": {"search_mode": "keyword", "media": "text"},
+        },
     }
 
 
@@ -2409,10 +2432,12 @@ def collect_raw(workspace: Path, end: dt.date, budget_seconds: float) -> dict[st
             try:
                 listed = _call_research(
                     {
-                        "route": "company-wiki",
-                        "operation": "list",
-                        "limit": WIKI_LIST_LIMIT,
-                        "params": {"indexed_since": window["date_from"], "media": "text"},
+                        "server": "dalton_company_wiki",
+                        "tool": "list",
+                        "arguments": {
+                            "limit": WIKI_LIST_LIMIT,
+                            "params": {"indexed_since": window["date_from"], "media": "text"},
+                        },
                     }
                 )
                 record = wiki_record_from_call(listed)

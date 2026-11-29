@@ -8,13 +8,13 @@ user-invocable: true
 
 ## 统一只读入口
 
-主会话查原邮件优先用 `researchdata.research(route="sales-notes", operation="search", query="...", start="YYYY-MM-DD", end="YYYY-MM-DD")`；TMTB 用 `route="tmtb"`，FUNDA AI 用 `route="funda-ai"`；`route="all"` 联搜 wiki、原邮件、TMTB 与 FUNDA AI。`sales-notes` 默认只查原邮件且排除 TMTB，FUNDA AI 单独存库；摘要需显式传 `params.layer="digest"` 或 `"all"`，摘要不算第二份独立证据。
+主会话查原邮件优先用 `dalton_sales_notes.search(query="...", start="YYYY-MM-DD", end="YYYY-MM-DD")`；TMTB 用 `dalton_tmtb.search(...)`，FUNDA AI 用 `dalton_funda_ai.search(...)`；跨库检索公司 Wiki、原邮件、TMTB 与 FUNDA AI 用 `dalton_research_all.search(...)`。`dalton_sales_notes` 默认只查原邮件且排除 TMTB，FUNDA AI 单独存库；摘要需显式传 `params.layer="digest"` 或 `"all"`，摘要不算第二份独立证据。
 
-新路由按文档返回，使用 `document_id` 调 `operation="read", document="..."`，正文按 `params.offset/max_chars` 分页。邮件/TMTB 读取全部已存分块，但历史导入可能截断；原始邮件完整性不能由缓存推定。详见 workspace 的 `references/data-sources.md`。
+各连接器按文档返回，使用 `document_id` 调对应连接器的 `read(document="...")`（或 `dalton_research_all.read(document="...")`），正文按 `params.offset/max_chars` 分页。邮件/TMTB 读取全部已存分块，但历史导入可能截断；原始邮件完整性不能由缓存推定。详见 workspace 的 `references/data-sources.md`。
 
-旧搜索名称已从模型目录收起，只兼容转发新版文档检索；新调用统一用下文 researchdata／data_gateway；`digest/index/backfill` 和 TMTB 同步脚本及 cron 不变。统一检索不会抓新邮件、打 Gmail 标签、回填或重新生成摘要。
+旧搜索名称已从模型目录收起，只兼容转发新版文档检索；新调用统一用独立研究连接器（`dalton_sales_notes` / `dalton_tmtb` / `dalton_funda_ai` / `dalton_research_all`）或宿主机 `data_gateway`；`digest/index/backfill` 和 TMTB 同步脚本及 cron 不变。统一检索不会抓新邮件、打 Gmail 标签、回填或重新生成摘要。
 
-图片同样从新路由检索：`params.media="images"` 只搜图，默认 `all` 搜图文，`text` 仅正文。用 `read image:<id>` 获取实际图片和原文 ID；读邮件/TMTB 正文时，`images` 会列出关联图片。引用图中数字前须读图核对，不能从 embedding 分数推导数值。旧名称调用现在同样返回 `document_id/snippet`，通过 read 取正文，不再返回旧分块 JSON。
+主会话独立连接器（`dalton_sales_notes` / `dalton_tmtb` / `dalton_funda_ai`）当前提供文本检索与正文分页读取（`read`）；图片检索（`params.media="images"`）、正文关联图片列表（`images`）及图片原件读取通过宿主机本地 `data_gateway` CLI 提供。在宿主机本地 `data_gateway` CLI 中，`params.media="images"` 只搜图，默认 `all` 搜图文，`text` 仅正文，用 `read image:<id>` 获取本地预览、原件路径与原文 ID，读邮件/TMTB 正文时 `images` 列出关联图片。引用图中数字前须核对原图，不从 embedding（向量相似度）分数推导数值。旧名称调用现在同样返回 `document_id/snippet`，通过 `read` 取正文。
 
 `digest` 在打 Gmail 标签前持久保存图片任务，正文结果写好后再处理图片；TMTB 既有同步命令会保存原 HTML/PDF 并索引其中图片。图片失败留队，不抹掉正文；上游额度耗尽时暂停 TMTB 图片抓取。无需新增 cron 或改调用路径；新增耗时有界，检查 `image_ingestion`，不为图片重跑 digest。维护与覆盖边界见 [图片维护说明](../../references/research-images.md)。
 
@@ -73,7 +73,7 @@ bash skills/market-digest/run.sh --json digest --period PM
 
 `reused_existing` 和 `no_new_emails` 必须区别对待。把 `reused_existing` 当成"没邮件"会让已消耗的邮件永久丢失。
 
-### 只读检索：统一 researchdata / data_gateway
+### 只读检索：宿主机 `data_gateway` CLI（主会话改用独立研究连接器）
 
 ```bash
 # 只查销售原邮件
@@ -90,7 +90,7 @@ python3 scripts/data_gateway.py fetch all --operation read --document 'mail:<返
 
 ### 手动入库：`add-note`
 
-用户转发的卖方研报、点评、卖方电话会纪要、sales color 进 sales notes（分库标准见 workspace AGENTS.md「转发资料入库：先分 sales notes 还是 wiki」）。写入的是同一张 `email_chunks`，同一个 embedding 模型，所以 `route="sales-notes"` 和联搜 `all` 直接能搜到，`params.sender` 按机构名筛。
+用户转发的卖方研报、点评、卖方电话会纪要、sales color 进 sales notes（分库标准见 workspace AGENTS.md「转发资料入库：先分 sales notes 还是 wiki」）。写入的是同一张 `email_chunks`，同一个 embedding 模型，所以 `dalton_sales_notes.search` 和跨库 `dalton_research_all.search` 直接能搜到，`params.sender` 按机构名筛。
 
 ```bash
 # PDF / DOCX：正文由 company-wiki 的 extract 提取（它的 venv 有 pymupdf / python-docx）

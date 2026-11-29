@@ -43,6 +43,7 @@ from scripts.dalton.realrun._common import (  # noqa: E402
 
 BRIDGE_SCRIPT = REPO_ROOT / "scripts" / "dalton" / "researchdata_bridge.py"
 BRIDGE_ENV_FILE = Path.home() / ".config" / "dalton" / "researchdata-bridge.env"
+RESEARCH_HOST_ENV_FILE = Path.home() / ".config" / "dalton" / "research-host.env"
 
 
 def _read_bridge_token() -> str:
@@ -55,6 +56,65 @@ def _read_bridge_token() -> str:
     if not token:
         raise RuntimeError("DALTON_BRIDGE_TOKEN not found in ~/.config/dalton/researchdata-bridge.env")
     return token
+
+
+def _read_research_host_token(fallback_token: str = "") -> str:
+    tok = os.environ.get("DALTON_RESEARCH_HOST_TOKEN", "").strip()
+    if tok:
+        return tok
+    for env_path in (RESEARCH_HOST_ENV_FILE, BRIDGE_ENV_FILE):
+        if env_path.is_file():
+            for line in env_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("DALTON_RESEARCH_HOST_TOKEN="):
+                    val = line.split("=", 1)[1].strip().strip("'").strip('"')
+                    if val:
+                        return val
+    return fallback_token
+
+
+def _call_research_host_mcp(
+    base_url: str,
+    token: str,
+    endpoint_path: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+    timeout_s: float = 300.0,
+) -> tuple[int, float, dict[str, Any], dict[str, Any]]:
+    """Send JSON-RPC `tools/call` to a `dalton-research-host` MCP endpoint and parse inner payload."""
+    t0 = time.monotonic()
+    with httpx.Client(timeout=timeout_s, trust_env=False) as client:
+        resp = client.post(
+            f"{base_url.rstrip('/')}{endpoint_path}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": int(time.time() * 1000) % 1000000,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": arguments,
+                },
+            },
+        )
+    elapsed_s = round(time.monotonic() - t0, 3)
+    rpc_body = resp.json()
+    result_obj = rpc_body.get("result") if isinstance(rpc_body, dict) else {}
+    blocks = result_obj.get("content") if isinstance(result_obj, dict) else []
+    inner_payload: dict[str, Any] = {}
+    if isinstance(blocks, list) and blocks and isinstance(blocks[0], dict):
+        raw_text = blocks[0].get("text")
+        if isinstance(raw_text, str):
+            try:
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, dict):
+                    inner_payload = parsed
+            except Exception:
+                pass
+    return resp.status_code, elapsed_s, rpc_body, inner_payload
 
 
 def _call_bridge_mcp(
@@ -206,30 +266,55 @@ def _run_long_read_with_delay_hook(
     )
 
 
-def _run_real_content_long_reads(live_bridge_url: str, token: str) -> dict[str, Any]:
-    """Call live bridge (`http://127.0.0.1:8960`) with delay hook off on real long-read routes."""
+def _run_real_content_long_reads(
+    live_bridge_url: str,
+    token: str,
+    *,
+    research_host_url: str = "http://127.0.0.1:8951",
+    research_host_token: str | None = None,
+) -> dict[str, Any]:
+    """Call live research-host (`dalton_company_wiki`) and live bridge (`alphaengine`, `sec:financials`)."""
     with httpx.Client(timeout=10.0, trust_env=False) as hc:
         health_resp = hc.get(f"{live_bridge_url.rstrip('/')}/healthz")
         health_resp.raise_for_status()
         live_health = health_resp.json()
 
-    # 1. Real full-text read: company-wiki for GOOGL
-    wiki_status, wiki_elapsed_s, wiki_rpc, wiki_payload = _call_bridge_mcp(
+    host_tok = research_host_token or _read_research_host_token(fallback_token=token)
+
+    # 1. Dedicated connector probe on research-host: dalton_company_wiki.search for GOOGL
+    wiki_status, wiki_elapsed_s, wiki_rpc, wiki_payload = _call_research_host_mcp(
+        base_url=research_host_url,
+        token=host_tok,
+        endpoint_path="/mcp/company-wiki",
+        tool_name="search",
+        arguments={"query": "GOOGL", "limit": 5},
+        timeout_s=300.0,
+    )
+    wiki_result_obj = wiki_rpc.get("result") if isinstance(wiki_rpc, dict) else {}
+    wiki_is_error = bool(isinstance(wiki_result_obj, dict) and wiki_result_obj.get("isError") is True)
+    wiki_keys = list(wiki_payload.keys())
+    wiki_sources = wiki_payload.get("_sources") or []
+    wiki_text_preview = json.dumps(wiki_payload.get("results") or wiki_payload, ensure_ascii=False)[:400]
+
+    # 2. Extra bridge research route read: alphaengine for GOOGL (unmigrated bridge route)
+    ae_status, ae_elapsed_s, ae_rpc, ae_payload = _call_bridge_mcp(
         base_url=live_bridge_url,
         token=token,
         tool_name="research",
         arguments={
-            "route": "company-wiki",
+            "route": "alphaengine",
+            "operation": "search_library",
             "query": "GOOGL",
+            "limit": 5,
         },
         timeout_s=300.0,
     )
-    wiki_keys = list(wiki_payload.keys())
-    wiki_declared = wiki_payload.get("_declared_sources") or []
-    wiki_sources = wiki_payload.get("_sources") or []
-    wiki_text_preview = json.dumps(wiki_payload.get("data") or wiki_payload, ensure_ascii=False)[:400]
+    ae_keys = list(ae_payload.keys())
+    ae_declared = ae_payload.get("_declared_sources") or []
+    ae_sources = ae_payload.get("_sources") or []
+    ae_text_preview = json.dumps(ae_payload.get("data") or ae_payload, ensure_ascii=False)[:400]
 
-    # 2. Real SEC long read: sec:financials for GOOGL
+    # 3. Real SEC long read on bridge: sec:financials for GOOGL
     sec_status, sec_elapsed_s, sec_rpc, sec_payload = _call_bridge_mcp(
         base_url=live_bridge_url,
         token=token,
@@ -246,26 +331,52 @@ def _run_real_content_long_reads(live_bridge_url: str, token: str) -> dict[str, 
     sec_sources = sec_payload.get("_sources") or []
     sec_text_preview = json.dumps(sec_payload.get("data") or sec_payload, ensure_ascii=False)[:400]
 
-    assert wiki_status == 200 and len(wiki_declared) > 0 and len(wiki_sources) > 0
-    assert wiki_keys[:2] == ["_declared_sources", "_sources"]
+    assert (
+        wiki_status == 200
+        and "error" not in wiki_rpc
+        and not wiki_is_error
+        and wiki_payload.get("ok") is not False
+        and len(wiki_sources) > 0
+    ), f"dalton_company_wiki probe failed: status={wiki_status} rpc={wiki_rpc}"
+    assert ae_status == 200 and len(ae_declared) > 0 and len(ae_sources) > 0
+    assert ae_keys[:2] == ["_declared_sources", "_sources"]
     assert sec_status == 200 and len(sec_declared) > 0 and len(sec_sources) > 0
     assert sec_keys[:2] == ["_declared_sources", "_sources"]
 
     return {
         "live_bridge_url": live_bridge_url,
+        "live_research_host_url": research_host_url,
         "live_healthz": live_health,
         "company_wiki_read": {
-            "tool": "research",
-            "arguments": {"route": "company-wiki", "query": "GOOGL"},
+            "server": "dalton_company_wiki",
+            "endpoint": "/mcp/company-wiki",
+            "tool": "search",
+            "arguments": {"query": "GOOGL", "limit": 5},
             "http_status": wiki_status,
             "elapsed_s": wiki_elapsed_s,
             "timed_out": False,
             "top_keys_prefix": wiki_keys[:6],
-            "declared_sources_count": len(wiki_declared),
             "sources_count": len(wiki_sources),
-            "declared_sources": wiki_declared,
             "sources": wiki_sources,
             "content_preview": wiki_text_preview,
+        },
+        "alphaengine_read": {
+            "tool": "research",
+            "arguments": {
+                "route": "alphaengine",
+                "operation": "search_library",
+                "query": "GOOGL",
+                "limit": 5,
+            },
+            "http_status": ae_status,
+            "elapsed_s": ae_elapsed_s,
+            "timed_out": False,
+            "top_keys_prefix": ae_keys[:6],
+            "declared_sources_count": len(ae_declared),
+            "sources_count": len(ae_sources),
+            "declared_sources": ae_declared,
+            "sources": ae_sources,
+            "content_preview": ae_text_preview,
         },
         "sec_financials_read": {
             "tool": "finance",
@@ -288,6 +399,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run G7 ResearchData Bridge real-run verification.")
     parser.add_argument("--backend", default="http://127.0.0.1:8000", help="Backend base URL")
     parser.add_argument("--bridge", default="http://127.0.0.1:8960", help="Live bridge base URL")
+    parser.add_argument(
+        "--research-host",
+        default=os.environ.get("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951"),
+        help="Live dalton-research-host base URL",
+    )
     parser.add_argument("--delay-s", type=int, default=245, help="Long-read delay seconds (>240)")
     parser.add_argument("--date", default=default_shanghai_date(), help="Evidence date folder YYYYMMDD")
     parser.add_argument(
@@ -314,7 +430,11 @@ def main() -> int:
     long_read_delay_result, delay_log_text = _run_long_read_with_delay_hook(
         token=token, delay_s=args.delay_s
     )
-    real_content_result = _run_real_content_long_reads(live_bridge_url=args.bridge, token=token)
+    real_content_result = _run_real_content_long_reads(
+        live_bridge_url=args.bridge,
+        token=token,
+        research_host_url=args.research_host,
+    )
 
     ended_at = now_utc_iso()
     synthetic = [
@@ -372,15 +492,22 @@ def main() -> int:
                 ),
             ),
             (
-                "调用 ② 真实内容长读 1 (`company-wiki:read` GOOGL, 关掉延迟开关)",
+                "调用 ② 真实内容长读 1 (`dalton_company_wiki.search` GOOGL, 宿主机研究连接器)",
                 (
                     f"elapsed_s={real_content_result['company_wiki_read']['elapsed_s']}s, "
-                    f"_declared_sources={real_content_result['company_wiki_read']['declared_sources_count']}, "
                     f"_sources={real_content_result['company_wiki_read']['sources_count']}"
                 ),
             ),
             (
-                "调用 ② 真实内容长读 2 (`sec:financials` GOOGL, 关掉延迟开关)",
+                "调用 ② 真实内容长读 2 (`alphaengine:search_library` GOOGL, 关掉延迟开关)",
+                (
+                    f"elapsed_s={real_content_result['alphaengine_read']['elapsed_s']}s, "
+                    f"_declared_sources={real_content_result['alphaengine_read']['declared_sources_count']}, "
+                    f"_sources={real_content_result['alphaengine_read']['sources_count']}"
+                ),
+            ),
+            (
+                "调用 ② 真实内容长读 3 (`sec:financials` GOOGL, 关掉延迟开关)",
                 (
                     f"elapsed_s={real_content_result['sec_financials_read']['elapsed_s']}s, "
                     f"_declared_sources={real_content_result['sec_financials_read']['declared_sources_count']}, "
@@ -394,7 +521,7 @@ def main() -> int:
         ],
         notes=[
             "调用 ① 使用已入库的 `DALTON_BRIDGE_TEST_MODE=1` + `DALTON_BRIDGE_TEST_DELAY_S=245` 环境变量开关启动未改动的 `scripts/dalton/researchdata_bridge.py`，在默认超时 `240s` 之上、长读超时 `eff_timeout=600s` 之下真实跑满 `> 245s` 并成功返回，且在 `synthetic` 字段显式声明 `committed_test_hook`。",
-            "调用 ② 针对常驻桥接服务 `http://127.0.0.1:8960`（无延迟注入）真实执行 `company-wiki:read` 与 `sec:financials` 读取，返回 JSON 首两个键固定为 `_declared_sources` 与 `_sources` 且非空。",
+            "调用 ② 针对宿主机研究服务（`/mcp/company-wiki`）验证 `dalton_company_wiki.search` 返回非空 `_sources`，并针对常驻桥接服务 `http://127.0.0.1:8960`（无延迟注入）真实执行 `alphaengine:search_library` 与 `sec:financials` 读取，返回 JSON 首两个键固定为 `_declared_sources` 与 `_sources` 且非空。",
         ],
         record=args.record,
     )
@@ -410,7 +537,8 @@ def main() -> int:
                 "summary_md": str(md_path),
                 "sha256": sha256_hex,
                 "call_1_elapsed_s": long_read_delay_result["elapsed_s"],
-                "call_2_wiki_sources": real_content_result["company_wiki_read"]["declared_sources_count"],
+                "call_2_company_wiki_sources": real_content_result["company_wiki_read"]["sources_count"],
+                "call_2_alphaengine_sources": real_content_result["alphaengine_read"]["declared_sources_count"],
                 "call_2_sec_sources": real_content_result["sec_financials_read"]["declared_sources_count"],
             },
             ensure_ascii=False,

@@ -346,9 +346,10 @@ def test_sales_notes_search_keyword_precision_tiers_cap_and_limit_hit() -> None:
     ]
 
     def fake_research(arguments: dict) -> dict:
-        route = arguments.get("route")
-        op = arguments.get("operation")
-        if route == "company-wiki" and op == "list":
+        server = arguments.get("server")
+        tool = arguments.get("tool")
+        call_args = arguments.get("arguments") or {}
+        if server == "dalton_company_wiki" and tool == "list":
             return {
                 "ok": True,
                 "results": [
@@ -357,8 +358,8 @@ def test_sales_notes_search_keyword_precision_tiers_cap_and_limit_hit() -> None:
                     {"document_id": "wiki:w_echo_own", "company": "ECHO", "date": "2026-10-15", "title": "EchoStar own folder summary"},
                 ],
             }
-        if route == "all" and op == "read":
-            did = arguments["document"]
+        if server == "dalton_research_all" and tool == "read":
+            did = call_args["document"]
             doc = docs_content.get(
                 did,
                 {
@@ -369,20 +370,20 @@ def test_sales_notes_search_keyword_precision_tiers_cap_and_limit_hit() -> None:
                 },
             )
             return {"ok": True, "document": doc}
-        if route == "sales-notes" and op == "search":
-            q = arguments.get("query", "")
+        if server == "dalton_sales_notes" and tool == "search":
+            q = call_args.get("query", "")
             if "echostar" in q.lower() or "echo" in q.lower():
                 return {"ok": True, "results": overflow_rows}
             return {"ok": True, "results": dash_search_hits}
-        if route == "tmtb" and op == "search":
-            if "dash" in arguments.get("query", "").lower() or "doordash" in arguments.get("query", "").lower():
+        if server == "dalton_tmtb" and tool == "search":
+            if "dash" in call_args.get("query", "").lower() or "doordash" in call_args.get("query", "").lower():
                 return {"ok": True, "results": tmtb_hits}
             return {"ok": True, "results": []}
-        if route == "funda-ai" and op == "search":
-            if "doordash" in arguments.get("query", "").lower():
+        if server == "dalton_funda_ai" and tool == "search":
+            if "doordash" in call_args.get("query", "").lower():
                 return {"ok": True, "results": [{"document_id": "funda:f1", "date": "2026-10-16", "title": "FUNDA DoorDash review"}]}
             return {"ok": True, "results": []}
-        return {"ok": False, "error": f"unhandled route={route}"}
+        return {"ok": False, "error": f"unhandled server={server} tool={tool}"}
 
     caller.side_effect = fake_research
 
@@ -952,8 +953,8 @@ def test_targets_excludes_uncovered_peers_and_wiki_matches_canonical_folders(tmp
     caller = create_autospec(_caller_sig, spec_set=True)
 
     def fake_research(arguments: dict) -> dict:
-        route, op = arguments.get("route"), arguments.get("operation")
-        if route == "company-wiki" and op == "list":
+        server, tool = arguments.get("server"), arguments.get("tool")
+        if server == "dalton_company_wiki" and tool == "list":
             return {
                 "ok": True,
                 "data": {
@@ -966,7 +967,7 @@ def test_targets_excludes_uncovered_peers_and_wiki_matches_canonical_folders(tmp
                     }
                 },
             }
-        if route == "all" and op == "read":
+        if server == "dalton_research_all" and tool == "read":
             return {"ok": True, "document": {"title": "Own archive", "date": "2026-10-15", "original_source": "company-wiki", "content": "Checklist without ticker token."}}
         return {"ok": True, "results": []}
 

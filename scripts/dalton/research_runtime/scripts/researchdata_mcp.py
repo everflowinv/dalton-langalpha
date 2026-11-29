@@ -46,7 +46,7 @@ def tool_catalog():
         properties.update({key: {"type": "string"} for key in STRING_FIELDS})
         properties.update({"limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 3},
                            "timeout": {"type": "integer", "minimum": 1, "maximum": 600, "default": 180},
-                           "params": {"type": "object", "description": "SEC：attachments 用 accession/document_type/max_chars；financials 用 statement；search-text 用 window/max_matches；read-item 用 max_chars。estimates：shares_bn/tax。AlphaEngine：meeting_scope=all|institution|personal；空 query 可 sort=newest；list_recording_tasks 用 page/states，list_filters 用 filter_type/offset；Guidepoint：query必填；size 1–30、keywords 1–10项（OR）、recency_bias 1–100整数；日期为UTC；内部库支持 media(all|text|images)、company/sector/tag、indexed_since（wiki 按入库时间筛，YYYY-MM-DD 或 UTC ISO）、sender、layer(raw|digest|all；联搜 all 只给 sales-notes 加摘要)、sources、search_mode(hybrid|keyword)、no_decay；read 用 document（含 image:<id>），文本分页用 offset/max_chars。"}})
+                           "params": {"type": "object", "description": "SEC：attachments 用 accession/document_type/max_chars；financials 用 statement；search-text 用 window/max_matches；read-item 用 max_chars。estimates：shares_bn/tax。AlphaEngine：meeting_scope=all|institution|personal；空 query 可 sort=newest；list_recording_tasks 用 page/states，list_filters 用 filter_type/offset；文本分页用 offset/max_chars。"}})
         tools.append({"name": category, "description": label +
                       "。fetch 实际执行已接通路由；handoff_required 表示仍须当前 agent 按返回说明调用原工具，尚未取数。先 catalog 查看路由和口径。",
                       "inputSchema": {"type": "object", "properties": properties,
