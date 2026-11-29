@@ -8,7 +8,7 @@
 
 ## 一页摘要（结论先行）
 
-1. **核心结论**：将全仓基线 **460 个**配置类环境变量划分为四类治理边界——**A 类（220 项）**基础设施、密码学根密钥、独立进程启动及内部服务连接参数与可选外部对象存储底座保留在环境配置文件（`.env`）及容器编排层，核心必需项由安装脚本 `scripts/standalone/init.sh` 自动生成；**B 类（118 项，含现有代码/生产已用键 116 项 + 第 1 批新增飞书事件验签凭据 2 项；第 2 批对 B2–B4 共 49 项逐项定稿后，开放 26 个网页字段/密钥池控件、合并 2 个 SEC 兼容别名、将 21 个决定全实例数据外发去向、归属宿主机边界或个人密钥库的项保留在 `.env` / 个人密钥库维护）**第三方集成凭据、通用业务配置与可选能力开关收敛至管理员网页填写；**C 类（95 项）**Everflow 宿主机私有桥接、Supabase（托管身份认证后端服务）准入白名单与托管平台专属配置留在生产环境 `.env` 及宿主机配置文件；**D 类（27 项）**前端 Vite（前端构建工具）构建期变量中 **12 项**保留构建期确定、**12 项**改为运行期从后端读取、**3 项**按历史遗留与上游平台边界归档。同时在 **§1.7** 完成 r7 之后脚本覆写变量（`scripts/standalone/*.sh` 20 项归 A6、`scripts/dalton/ops/**/*.sh` 129 项归 C3）与 D6 合入 `src/` 增量变量（21 项）及插件预留键（1 项）共 **171 项**的全量归档对账（全仓累计归档 **631 项**：A 类 256 + B 类 118 + C 类 230 + D 类 27）。
+1. **核心结论**：将全仓基线 **460 个**配置类环境变量划分为四类治理边界——**A 类（219 项）**基础设施、密码学根密钥、独立进程启动及内部服务连接参数与可选外部对象存储底座保留在环境配置文件（`.env`）及容器编排层，核心必需项由安装脚本 `scripts/standalone/init.sh` 自动生成；**B 类（118 项，含现有代码/生产已用键 116 项 + 第 1 批新增飞书事件验签凭据 2 项；第 2 批对 B2–B4 共 49 项逐项定稿后，开放 26 个网页字段/密钥池控件、合并 2 个 SEC 兼容别名、将 21 个决定全实例数据外发去向、归属宿主机边界或个人密钥库的项保留在 `.env` / 个人密钥库维护）**第三方集成凭据、通用业务配置与可选能力开关收敛至管理员网页填写；**C 类（95 项）**Everflow 宿主机私有桥接、Supabase（托管身份认证后端服务）准入白名单与托管平台专属配置留在生产环境 `.env` 及宿主机配置文件；**D 类（27 项）**前端 Vite（前端构建工具）构建期变量中 **12 项**保留构建期确定、**12 项**改为运行期从后端读取、**3 项**按历史遗留与上游平台边界归档。同时在 **§1.7** 完成 r7 之后脚本覆写变量（`scripts/standalone/*.sh` 20 项归 A6、`scripts/dalton/ops/**/*.sh` 129 项归 C3）与 D6 合入 `src/` 增量变量（21 项）及插件预留键（1 项）共 **171 项**的全量归档对账（全仓累计归档 **631 项**：A 类 256 + B 类 118 + C 类 230 + D 类 27）。
 2. **存储、唯一读取契约、网关实时换钥兼容与热同步底座**：直接沿用上游迁移 `148_deployment_settings.py` 的 PostgreSQL（关系型数据库）逐键加密配置表 `deployment_settings`（每行一个 `name` 主键与 `BYTEA`〔二进制字节数组〕密文，经 `pgcrypto`〔PostgreSQL 内置密码学扩展〕对称加密并绑定 `BYOK_ENCRYPTION_KEY`）。新增 Dalton 迁移 `d0XX_deployment_settings_audit.py` 建立单行修订元数据表 `dalton_deployment_settings_meta`、挂载语句级防删改清空触发器的仅追加写入（Append-Only）审计表 `dalton_deployment_settings_audit` 及存量沙箱飞书密钥清理状态表 `dalton_sandbox_feishu_vault_scrub`；写入按凭据组（`credential_group`）整组校验，与乐观锁版本核对、审计追加在同一数据库连接同一事务内串行提交，提交成功后即使本进程热更新回调出现异常也照常发出 Redis（内存键值与发布订阅中间件）`setup_settings:changed` 通知并返回已提交 `revision` 与待应用标记。读取在单个 `REPEATABLE READ`（可重复读事务隔离级别）快照内同时读取修订号 `revision` 与全表密文行（逐行配合 `SAVEPOINT`〔事务保存点〕隔离坏密文容错），并在各工作进程内原子切换不可变凭据快照引用；本文 §2.3 唯一定义对外读取接口 `get_credential_group(group_name)` 与异步 `resolve_credential_group(group_name)`（返回 `CredentialGroupResult`，覆盖 `"google_oauth"`、`"feishu_app"`、`"feishu_event"` 三组及唯一环境变量键名清单），按 **「启动环境值（`env`）> 数据库已保存值（`saved`）> 第 1 批飞书主管理员 Vault〔用户加密凭据保险箱〕只读回退成对值（`vault_readonly`）」** 为每组选定唯一来源，个人连接、内部兼容端点与渠道网关等全部消费者统一通过这组接口读取。当 `"feishu_app"` 生效来源为 Vault 时，`resolve_credential_group("feishu_app")` 与内部兼容端点 `POST .../feishu-credentials` 实时读取主管理员 Vault 并同步刷新本进程槽位，且 Vault 更新专用飞书凭据提交后同步触发设置快照失效广播，确保按现网规程「Vault 换钥后立即重启网关」时新网关进程拿到最新密钥（原样保持 `200 + {credentials: ...}` 响应包络与鉴权契约）。飞书事件验签双键归属独立凭据组 `"feishu_event"`，按 `env > saved > unset` 从同一修订号快照选定唯一来源，与 `"feishu_app"` 的 `vault_readonly` 写锁相互独立。布尔开关统一采用三态存储（网页开启写 `"true"`、网页关闭写显式 `"false"`、点击「恢复默认」执行 `DELETE`〔数据库删行语句〕删行）。在上游 `src/server/services/setup_settings/` 放置 3 处薄钩子并在沙箱/Vault 同步点配齐 `DALTON-HOOK(deployment-credentials)`：启用 `loads_saved_settings()`、维持 Dalton 沙箱 `autodetect=False`（固定沙箱策略）、按 `KeySpec(name, group, provider)` 合并字段目录、接入一致性快照与热更新回调；表单元数据与写入白名单全部自持于 `src/dalton/deployment_credentials/`。
 3. **管理员界面展示、五态来源徽标与跨设计引用边界**：核心安装与 Everflow 共用同一管理面板 **「设置 → 团队管理 → 集成凭据」**（路由参数 `?tab=deploymentCredentials`，采用 `React.lazy`〔React 组件异步懒加载机制〕按需加载）。已由真实进程环境或 `.env` 提供的变量通过启动快照识别为整组只读锁定；页面展示的 Google 与飞书 Redirect URI（授权回调地址）由后端读取个人连接设计（`docs/dalton/features/google-workspace-official.md`）导出的回调路由代码常量与 `PUBLIC_APP_URL` 动态拼接生成；个人连接器的能力开关名称、各形态默认值、成员「设置 → 外部集成」入口与交付批次统一引用个人连接设计。Google 个人授权要求回调地址具备公网可达的公共顶级域名后缀（Public Suffix）`https://` 地址或采用 Google 允许的本机回环地址（`http://localhost` / `http://127.0.0.1`），前置条件未满足时页面展示原因说明并置灰 Google 开关。第 1 批对主管理员 Vault 保持只读：回退命中 Vault 成对飞书应用凭据时标为 `vault_readonly` 只读回显 `App ID`（标明 **「第 3 批迁移后可在此修改」**），Vault 查询或解密失败时标为独立 `vault_error` 只读告警状态，飞书事件验签双键在此期间仍可在网页保存更新。
 4. **可验证登录会话鉴权、全响应脱敏、沙箱三层隔离与存量在线清理、真实凭据探测**：保持上游免用户登录向导 `/api/v1/setup/*` 关闭，新增专用网页会话管理员依赖守卫 `/api/v1/dalton/deployment-settings`，仅在「可验证的网页登录会话（`local` 或 `supabase`）+ 管理员角色」下开放读写与探测；对服务令牌（`X-Service-Token`）及核心版免密回退身份（`DALTON_AUTH_MODE=oss`）统一返回 `403 Forbidden`（禁止访问），免密模式下前端放行展示纯静态「请先启用管理员登录模式」提示页（与架构决策 AD5 一致）。携带 `INTERNAL_SERVICE_TOKEN` 的内部网关地址 `CHANNEL_GATEWAY_URL` 归入 A 类基础设施环境。所有接口响应（含正常返回、请求体校验错误、`/test` 探测响应）与服务端日志统一执行密钥脱敏；连通性测试严格区分「网络可达」与「客户端凭据有效」（Google 直接请求官方令牌端点核验客户端密钥）。服务端专属密钥与专用飞书应用凭据通过三层机制加一次性在线清理与工作区沙箱隔离：环境变量按目标键名与源变量名双检拒载、按高熵值子串擦除、在沙箱 Vault 文件同步链路（`src/server/services/computer_manager/_mcp.py` 与 `src/ptc_agent/core/sandbox/assets.py`）前置剔除专用飞书凭据键，并在第 1 批上线时由后台清理器 `SandboxFeishuVaultScrubber` 与沙箱启动钩子对已运行及下次启动的存量沙箱执行已落盘 Vault 文件在线清理（失败自动重试并在 `dalton_sandbox_feishu_vault_scrub` 记录完成状态；后端与网关受控读取保持原状）。成员 OAuth 回调核销、原会话检查、回调查询串脱敏与个人令牌管理统一参见 `docs/dalton/features/google-workspace-official.md`。
@@ -24,15 +24,15 @@
 
 | 分类 | 定位与治理方式 | 基线子分组构成（§1.2–§1.5） | 基线数量 | 增量归档（§1.7） | 合并总数 | 核心安装是否需要 |
 |---|---|---|---:|---:|---:|---|
-| **A 类：基础设施、进程启动配置与可选外部存储底座** | 保留在 `.env` 与容器编排层；核心必需项由 `scripts/standalone/init.sh` 自动生成，网关/转写连接与启动参数及可选外部云存储底座按需配置 | A1 网络域名与证书（17）+ A2 认证与密码学根密钥（15）+ A3 PostgreSQL 数据库（16）+ A4 Redis 缓存（8）+ A5 对象存储底座（67）+ A6 沙箱、中继、网关连接与容器编排（97） | **220** | **+36**（独立核心脚本覆写 20 + D6 基础设施/存储/诊断 15 + 插件预留 1） | **256** | 核心必需子集由 `init.sh` 自动生成；外部云存储/SSH 网关/渠道网关/转写底座按需配置 |
+| **A 类：基础设施、进程启动配置与可选外部存储底座** | 保留在 `.env` 与容器编排层；核心必需项由 `scripts/standalone/init.sh` 自动生成，网关/转写连接与启动参数及可选外部云存储底座按需配置 | A1 网络域名与证书（17）+ A2 认证与密码学根密钥（15）+ A3 PostgreSQL 数据库（16）+ A4 Redis 缓存（8）+ A5 对象存储底座（67）+ A6 沙箱、中继、网关连接与容器编排（97） | **219** | **+37**（独立核心脚本覆写 20 + D6 基础设施/存储/诊断 15 + 插件预留 1 + 研究桥第 4 批 1） | **256** | 核心必需子集由 `init.sh` 自动生成；外部云存储/SSH 网关/渠道网关/转写底座按需配置 |
 | **B 类：第三方集成凭据与业务开关** | 收敛至管理员网页「设置 → 团队管理 → 集成凭据」逐键加密存储，成组原子读取，布尔开关显式存 `true`/`false`，支持 `.env` 显式赋值时优先锁定只读（B2–B4 中决定全实例数据去向、归属宿主机边界或个人密钥库的 21 项明确留归 `.env` / 个人密钥库，见 §5.2.2） | B1 Google OAuth 与飞书应用及事件验签凭据（6）+ B2 公开金融与 SEC（6）+ B3 搜索与抓取（8，含 `FIRECRAWL_API_KEY_2…N` 动态密钥池）+ B4 通用显示、监控与外部扩展（35）+ B5 多渠道机器人凭据与运行期开关（19）+ B6 兜底 LLM / Embedding / 转写（44） | **118** | **+0**（动态密钥池复用 `FIRECRAWL_API_KEY` 主项归档） | **118** | 网页开放项全部按需选填；标准登录模式新装直接通过网页管理 |
-| **C 类：Everflow 生产与托管平台专属** | 留在 Everflow 生产 `.env` / `~/.config/dalton/*.env` 或上游云平台配置，核心安装默认关闭并隐去 | C1 宿主机研究桥与专有能力开关（37）+ C2 Supabase 团队认证准入与私有连接器（28）+ C3 Mac 宿主机守护与灾备（16）+ C4 上游 Ginlix 托管平台专属（14） | **95** | **+135**（D6 内部数据任务/日历自动化 6 + Everflow 运维发布备份脚本覆写 129） | **230** | 否（核心安装默认关闭并隐去） |
+| **C 类：Everflow 生产与托管平台专属** | 留在 Everflow 生产 `.env` / `~/.config/dalton/*.env` 或上游云平台配置，核心安装默认关闭并隐去 | C1 宿主机研究桥与专有能力开关（37）+ C2 Supabase 团队认证准入与私有连接器（28）+ C3 Mac 宿主机守护与灾备（16）+ C4 上游 Ginlix 托管平台专属（14） | **96** | **+149**（D6 内部数据任务/日历自动化 6 + Everflow 运维发布备份脚本覆写 129 + 研究桥第 4 批 14） | **245** | 否（核心安装默认关闭并隐去） |
 | **D 类：前端构建期变量（`VITE_*` 及构建插件变量）** | 区分构建期静态打包与符号表上传项、以及可收敛至后端运行期读取项 | D1 保留在构建期确定（12）+ D2 改为运行期从后端读取（12）+ D3 历史遗留与上游平台专属（3） | **27** | **+0** | **27** | 核心前端构建由 `Dockerfile.edge` 自动注入默认值 |
-| **合计** | **全仓已归档配置环境变量（四类互斥；§1.2–§1.5 基线 460 项 + §1.7 增量账本 171 项）** | **19 个业务子表 + §1.7 增量归档表** | **460** | **+171** | **631** | — |
+| **合计** | **全仓已归档配置环境变量（四类互斥；§1.2–§1.5 基线 460 项 + §1.7 增量账本 186 项）** | **19 个业务子表 + §1.7 增量归档表** | **460** | **+186** | **646** | — |
 
 ---
 
-### 1.2 A 类：基础设施、进程启动配置与可选外部存储底座（保留在 `.env`，共 220 项）
+### 1.2 A 类：基础设施、进程启动配置与可选外部存储底座（保留在 `.env`，共 219 项）
 
 > **治理准则**：A 类变量包含三部分：① 数据库连接、加密根密钥（用于解密数据库中的 B 类凭据）、容器网络与反向代理端口，必须在后端连接数据库前就绪，由 `scripts/standalone/init.sh` 自动生成；② 渠道网关与语音转写等独立服务连接后端或后端附带内部服务令牌回拨网关所需的拓扑与启动参数（监听地址、内部服务连接地址、环境文件路径）；③ 可选外部对象存储底座（核心版默认使用内置 MinIO；替换外部 S3 兼容存储或 Cloudflare R2 时配置 `STORAGE_*`〔回退 `AWS_*` / `S3_*`〕，替换阿里云对象存储时配置 `OSS_*`，均在存储客户端启动初始化时读取一次）。  
 > **运维生效约定**：修改 `.env` 中的容器环境变量后须执行 `docker compose up -d <service>` **重建容器**以注入新环境（单纯 `docker compose restart` 会沿用旧容器创建时的环境快照）；修改镜像构建参数须执行 `docker compose build <service> && docker compose up -d <service>` **重新构建镜像并重建容器**；宿主机原生守护进程修改配置后执行 `launchctl kickstart -k` **重启守护进程**。
@@ -48,8 +48,9 @@
 | `DALTON_HOST_PLATFORM` | `.env.core.example`, `src/dalton/settings.py` | 标识宿主机操作系统类型（`linux` 或 `macos`）以控制默认桥接行为 | `src/dalton/settings.py`, `scripts/dalton/ops/` | 每次使用 | 重建 `backend` 容器 | 是（`init.sh` 按宿主机写入） |
 | `DOMAIN` | `.env.core.example`, `scripts/standalone/init.sh` | 部署实例主域名，用于合成访问地址与自动申请证书 | `scripts/standalone/init.sh`, `deploy/standalone/Caddyfile` | 安装生成期 / Caddy（边缘反向代理与自动证书服务器）启动一次 | 重跑 `init.sh --domain` 同步 `PUBLIC_APP_URL` 并重建 `edge` 与 `backend` 容器 | 是（`init.sh --domain` 写入） |
 | `PUBLIC_APP_URL` | `.env.core.example`, `.env.example`, `src/config/env.py` | 浏览器访问前端应用的公开根地址（用于构造分享链接与 OAuth 回调地址） | `src/config/env.py`, `docker-compose.core.yml`, `docs-site` | 启动一次 | 重建 `backend` 与 `edge` 容器 | 是（`init.sh` 自动合成） |
-| `PUBLIC_API_BASE_URL` | `src/config/env.py` | 外部客户端访问后端接口的公开根地址（前后端分离域名时使用） | `src/config/env.py`, `src/server/app/oauth_provider.py` | 启动一次 | 重建 `backend` 容器 | 否（同源反代留空） |
 | `SERVER_BASE_URL` | `.env.core.example`, `.env.example`, `src/config/env.py` | 服务端对外基准地址（用于拼接回调与内部元数据链接） | `src/config/env.py`, `src/dalton/settings.py` | 启动一次 | 重建 `backend` 容器 | 是（`init.sh` 自动合成） |
+| `LANGALPHA_LISTEN_URL` | `server.py`, `src/config/env.py` | 由主进程 `server.py` 注入给工作进程的本机监听地址（作为 `SERVER_LOOPBACK_URL` 缺省回退） | `src/config/env.py` | 启动一次 | 重启后端主进程 | 否（由启动器自动设置） |
+| `LANGALPHA_STARTUP_REFUSALS` | `server.py`, `src/server/app/setup.py` | 多工作进程启动自检拒启信号文件路径（子进程启动失败时通知主进程停止反复拉起） | `src/server/app/setup.py` | 启动一次 | 重启后端主进程 | 否（由启动器自动设置） |
 | `HOST_IP` | `src/config/env.py` | 本机开发模式下宿主机局域网地址覆盖 | `src/config/env.py` | 启动一次 | 重启本机开发后端进程 | 否 |
 | `DALTON_TLS_MODE` | `.env.core.example`, `docker-compose.core.yml` | 边缘网关证书模式（`loopback` / `auto`〔ACME 自动证书管理环境〕/ `internal` / `custom`） | `scripts/standalone/init.sh`, `deploy/standalone/Caddyfile` | `edge` 容器启动一次 | 重建 `edge` 容器 | 是（`init.sh` 按参数生成） |
 | `DALTON_EDGE_PORT` | `.env.core.example`, `docker-compose.core.yml` | HTTP 明文回环模式或外层反代回源监听端口 | `docker-compose.core.yml`, `docker-compose.dalton.yml` | 容器编排启动一次 | 执行 `docker compose up -d edge` 重建容器端口映射 | 是（默认 `8088`） |
@@ -210,11 +211,10 @@
 | `DOCKER_SANDBOX_HOST_DIR` | `src/ptc_agent/config/utils.py` | 沙箱开发模式下宿主机仓库根目录路径 | `src/ptc_agent/config/utils.py` | 启动加载配置时 | 重建 `backend` 容器 | 否 |
 | `DOCKER_SANDBOX_VOLUMES` | `src/ptc_agent/config/utils.py` | 附加挂载进本地 Docker 沙箱的额外卷声明 | `src/ptc_agent/config/utils.py` | 启动加载配置时 | 重建 `backend` 与工作区沙箱容器 | 否 |
 | `LANGALPHA_DOCKER_COMPUTERS` | `src/ptc_agent/config/core.py` | 强制开启或关闭本地 Docker 计算机提供商 | `src/ptc_agent/config/core.py` | 启动加载配置时 | 重建 `backend` 容器 | 选填 |
-| `EGRESS_RELAY_BASE_URL` | `.env.core.example`, `.env.example`, `src/config/env.py` | 受控出站中继服务内部地址（阻断沙箱与自定义接口探测内网） | `src/config/env.py`, `docker-compose.core.yml` | 启动一次 | 重建 `backend` 容器 | 是（核心编排默认 `http://backend:8000`） |
-| `EGRESS_RELAY_LOOPBACK_URL` | `src/config/env.py` | 单容器或本机回环出站中继地址覆盖 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 选填 |
+| `SERVER_SANDBOX_URL` | `.env.core.example`, `.env.example`, `src/config/env.py` | 沙箱访问本服务端（受控出站中继、LiveFS 与大文件下载中继）的内部根地址（原 `EGRESS_RELAY_BASE_URL`） | `src/config/env.py`, `docker-compose.core.yml`, `src/dalton/services/chat_uploads.py` | 启动一次 | 重建 `backend` 容器 | 是（核心编排默认 `http://backend:8000`） |
+| `SERVER_LOOPBACK_URL` | `.env.example`, `src/config/env.py` | 服务端进程内回环调用自身（幕僚长跨线程派活、通知回合、出站中继回环与 PDF 渲染）的本机基准地址（原 `GINLIXFLOW_BASE_URL` / `EGRESS_RELAY_LOOPBACK_URL` / `PDF_RENDER_INTERNAL_BASE`） | `src/config/env.py`, `src/tools/secretary/dispatch.py`, `src/server/services/report_back/notify_turn.py` | 启动一次 | 重建 `backend` 容器 | 选填（默认取本机监听地址） |
 | `PREVIEW_PROXY_BASE_URL` | `.env.example`, `src/config/env.py` | 沙箱内网页服务与远程浏览器预览反向代理根地址 | `src/config/env.py`, `src/server/services/browser_view.py` | 启动一次 | 重建 `backend` 容器 | 选填（核心版由边缘同源承载） |
 | `PREVIEW_PROXY_FRAME_ANCESTORS` | `.env.example`, `src/config/env.py` | 预览内嵌框架允许的父页面 CSP（内容安全策略）来源列表 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 选填 |
-| `PDF_RENDER_INTERNAL_BASE` | `src/config/env.py` | 服务端导出打印级文档内部渲染基础地址 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 选填 |
 | `CRAWL_SERVICE_PORT` | `src/dalton/crawl_service/__main__.py` | 独立网页渲染抓取微服务监听端口 | `src/dalton/crawl_service/__main__.py` | 容器启动一次 | 重建 `crawler` 容器 | 选填（默认端口内置） |
 | `SSH_GATEWAY_ADDRESS` | `.env.example`, `src/server/ssh_gateway/` | 后端连接 SSH 反向隧道网关的内部地址（启用自带机器反向连接） | `src/config/settings.py`, `src/server/ssh_gateway/` | 启动一次 | 重建 `backend` 与 `ssh-gateway` 容器 | 选填（启用自带机器隧道时配置） |
 | `SSH_GATEWAY_PUBLIC_ADDRESS` | `.env.example`, `src/server/ssh_gateway/` | 用户桌面端 `langalpha-helper` 外呼连接的公网网关地址 | `src/server/ssh_gateway/` | 启动一次 | 重建 `backend` 与 `ssh-gateway` 容器 | 选填 |
@@ -287,7 +287,6 @@
 | `RESULT_LOG_ENABLED` | `src/llms/result_logger.py` | 是否将模型调用结果摘要写入本地调试日志（默认 `true`） | `src/llms/result_logger.py` | 构造日志器时读取 | 重建 `backend` 容器 | 选填 |
 | `RESULT_LOG_DIR` | `src/llms/result_logger.py` | 模型调用结果本地调试日志目录路径 | `src/llms/result_logger.py` | 构造日志器时读取 | 重建 `backend` 容器 | 选填 |
 | `LANGALPHA_WEB_DIST` | `src/server/app/web_dist.py` | 单体/桌面模式下由 FastAPI（Python 异步网页框架）直接托管的前端构建产物目录 | `src/server/app/web_dist.py` | 启动挂载路由时读取 | 重启本机或桌面后端进程 | 否（核心版由 Caddy 托管前端） |
-| `GINLIXFLOW_BASE_URL` | `src/tools/secretary/dispatch.py`, `notify_turn.py` | 幕僚长（Chief of Staff）跨线程派活与通知回合自回调的本机基准地址 | `src/tools/secretary/dispatch.py`, `src/server/services/report_back/notify_turn.py` | 每次内部派发时读取 | 重建 `backend` 容器 | 选填（默认 `http://localhost:8000`） |
 
 ---
 
@@ -451,7 +450,7 @@
 
 ---
 
-### 1.4 C 类：Everflow 生产与托管平台专属（留在生产 `.env` / 宿主机配置，共 95 项）
+### 1.4 C 类：Everflow 生产与托管平台专属（留在生产 `.env` / 宿主机配置，共 96 项）
 
 > **治理准则**：C 类变量绑定在 Everflow 单机宿主机 `researchdata_bridge.py`、私有商业数据授权、Supabase 托管认证准入、宿主机 `launchd`（macOS 系统守护进程管理器）运维脚本或上游 Ginlix 多租户云平台上。核心安装（`DALTON_PROFILE=core`）通过 `src.dalton.profile` 与 `src.dalton.capabilities` 默认关闭并隐去，这些变量继续留在 Everflow 生产 `.env` 与 `~/.config/dalton/*.env`。
 
@@ -555,10 +554,11 @@
 
 | 变量名 | 来源 | 用途 | 谁读取 | 读取时机 | 改动后生效方式 | 核心安装是否需要 |
 |---|---|---|---|---|---|---|
-| `AUTH_SERVICE_URL` | `src/config/env.py` | 上游云平台独立账号计费微服务地址 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否（Dalton 固定 `HOST_MODE=oss`） |
-| `GINLIX_DATA_URL` | `src/config/env.py`, `plugins/langalpha_market_data/mcp.json` | 上游托管行情聚合网关 HTTP 地址 | `src/config/env.py`, `langalpha_market_data` | 启动一次 | 重建 `backend` 容器 | 否 |
-| `GINLIX_DATA_WS_URL` | `src/config/env.py` | 上游托管行情实时推送 WebSocket 地址 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否 |
-| `GINLIX_DATA_SEC_ENABLED` | `src/config/env.py` | 是否经上游托管行情网关转发 SEC 披露查询 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否（Dalton 使用开源 `dalton_sec`） |
+| `PLATFORM_SERVICE_URL` | `src/config/env.py` | 上游云平台独立账号计费微服务地址（原 `AUTH_SERVICE_URL`） | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否（Dalton 固定 `HOST_MODE=oss`） |
+| `LANGALPHA_DATA_URL` | `src/config/env.py`, `plugins/langalpha_market_data/mcp.json` | 上游托管行情聚合网关 HTTP 地址（原 `GINLIX_DATA_URL`） | `src/config/env.py`, `langalpha_market_data` | 启动一次 | 重建 `backend` 容器 | 否 |
+| `LANGALPHA_DATA_WS_URL` | `src/config/env.py` | 上游托管行情实时推送 WebSocket 地址（原 `GINLIX_DATA_WS_URL`） | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否 |
+| `LANGALPHA_DATA_SEC_ENABLED` | `src/config/env.py` | 是否经上游托管行情网关转发 SEC 披露查询（原 `GINLIX_DATA_SEC_ENABLED`） | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否（Dalton 使用开源 `dalton_sec`） |
+| `LANGALPHA_DATA_SANDBOX_URL` | `src/config/env.py` | 远端沙箱访问上游托管行情服务的公开地址（原 `PUBLIC_API_BASE_URL`，未设时回退 `LANGALPHA_DATA_URL`） | `src/config/env.py`, `src/ptc_agent/core/sandbox/` | 启动一次 | 重建 `backend` 容器 | 否 |
 | `FIRECRAWL_PARTNER_BASE_URL` | `.env.example`, `src/config/env.py` | 上游云平台自动为租户开通子账号的 Firecrawl 合作伙伴接口地址 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否 |
 | `FIRECRAWL_PLATFORM_KEY` | `.env.example`, `src/config/env.py` | 上游云平台 Firecrawl 合作伙伴主密钥 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否 |
 | `FIRECRAWL_ACCOUNT_EMAIL_DOMAIN` | `.env.example`, `src/config/env.py` | 上游云平台自动派生抓取子账号的邮箱域名 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否 |
@@ -628,10 +628,11 @@
 2. **沙箱、MCP 与宿主机桥接内部子进程传递字段**：`PTC_WORKSPACE_CONFIG`、`PTC_ALLOWED_SERVERS`、`PTC_CONFIG_FILE`、`MCP_SUPERVISOR`、`MCP_SUPERVISOR_ROOT`、`MCP_SUPERVISOR_IDLE_S`、`MCP_TRACE_FILE`、`GINLIX_TOKEN_FILE`、`FUSE_LIBRARY_NAME`、`FUSE_LIBRARY_PATH`、`MFUSEPY_CHECK_OVERRIDES`、`AGENT_BROWSER_USER_AGENT`、`CHARTKIT_RENDER_DIR`、`LANGALPHA_LOCAL_COMPUTER`、`LANGALPHA_OWNER_SECRET`、`LANGALPHA_DESKTOP_APP`、`LANGALPHA_RELOAD`、`LANGALPHA_STDIO_OWN_PYTHON`、`GOOGLE_GENAI_HTTP_CLIENT`；以及宿主机 `researchdata_bridge` 与定时数据脚本在拉起子任务时内部注入的路径/上下文变量（`DALTON_RUN_ID`、`DALTON_RUN_DIR`、`DALTON_OUTBOX_FILE`、`DALTON_SECRETS_DIR`、`DALTON_OCW_*`、`DALTON_RESEARCH_*`、`DALTON_WIKI_*`、`DALTON_MARKET_DIGEST_*`、桥接脚本内兼容别名 `FEISHU_APP_ID` / `FEISHU_APP_SECRET`）。
 3. **沙箱镜像配方构建常量与本机多工作树调试路径**：`Dockerfile.sandbox` 内部构建版本锁（`NODE_VERSION`、`PLAYWRIGHT_VERSION`、`AGENT_BROWSER_VERSION`、`AGENT_BROWSER_SHA256_*`、`SANDBOX_CPUS`）及本机并行调试 `.env` 路径钩子（`DALTON_DOTENV_PATH`、`DALTON_REPO_ENV_FILE`）。
 4. **测试与 CI（持续集成）专用超时及故障注入钩子**：`PYTEST_CURRENT_TEST`、`CODE_RUN_SLOT_TTL`、`CODE_RUN_QUEUE_TIMEOUT`、`BURST_COUNTER_TTL`、`WSFILES_TEST_PAUSE_*`、`DALTON_ASR_FAKE_*`、`DALTON_BRIDGE_TEST_*`、`FAKE_LLM_*`、`E2E_*`、`PERF_*`、`KTP_*`——仅在 `pytest` 或 Playwright 测试夹具中注入。
+5. **改名前的旧配置名（只读兼容）**：`EGRESS_RELAY_BASE_URL`（现名 `SERVER_SANDBOX_URL`，见 §1 表）。后端启动时把旧名的值当作新名使用并记录弃用警告，新旧两名同时设置且值不同时拒绝启动；`scripts/standalone/init.sh` 先尝试改名迁移，迁移跳过而旧名仍有值时，不写入新名的默认值。
 
 ---
 
-### 1.7 脚本覆写变量与 D6 合入增量变量归档账本（第 2 批复核定稿，共 171 项）
+### 1.7 脚本覆写变量与 D6 合入增量变量归档账本（第 2 批复核定稿，共 186 项）
 
 针对 §7 复核项 2 与静态对账单测 `tests/unit/dalton/test_deployment_credentials_env_inventory.py` 中的待复核集合，本节完成全仓 `scripts/standalone/*.sh`、`scripts/dalton/ops/**/*.sh`、`src/` 增量代码及插件 `mcp.json` 的逐项清点归档（本节独立列于 §1.6 之后，使基线表 §1.2–§1.5 的 460 项与单测保持一致，开发步骤 2a 将本账本合入静态单测的正式计数断言，全仓合计 631 项）。
 
@@ -654,7 +655,7 @@
    - 宿主机本地与异地备份恢复（`_common.sh`、`prod/backup.sh`、`prod/data_backup.sh`、`prod/db_offsite.sh`、`prod/upload_frozen_backup_set.sh`、`prod/recover_baseline_model.sh`、`prod/generate_minio_inline_fixture.sh`、`dalton_config_git_backup.sh`）：`DALTON_BACKUP_ALERTS_FILE`、`DALTON_BACKUP_COMPOSE_FILES`、`DALTON_BACKUP_DETAIL_LOG`、`DALTON_BACKUP_DIR`、`DALTON_BACKUP_LOAD_ENV`、`DALTON_BACKUP_ROOT`、`DALTON_BACKUP_SCRIPTS_DIR`、`DALTON_BACKUP_SCRIPTS_GLOBS`、`DALTON_BACKUP_SETS_DIR`、`DALTON_BACKUP_SET_MODE`、`DALTON_BACKUP_TAG`、`DALTON_BACKUP_WEEKDAY`、`DALTON_CHANNEL_GATEWAY_URL`、`DALTON_COLIMA_DIR`、`DALTON_CONFIG_BACKUP_REPO_DIR`、`DALTON_CONFIG_COLIMA_EXCLUDES`、`DALTON_CONFIG_MAX_FILE_MB`、`DALTON_CONFIG_PROD_OVERRIDE_PATTERNS`、`DALTON_CONFIG_USER_EXCLUDES`、`DALTON_CONFIG_VAR_EXCLUDES`、`DALTON_DATA_BACKUP_LOAD_PROD_ENV`、`DALTON_DATA_VAR_EXCLUDES`、`DALTON_DB_DRIVE_RETAIN`、`DALTON_DB_OFFSITE_ALLOW_STALE`、`DALTON_DB_OFFSITE_LEGACY_ONLY`、`DALTON_DB_RETAIN_COUNT`、`DALTON_DOCKER_HELPER_IMAGE`、`DALTON_DRIVE_RETAIN_WEEKS`、`DALTON_EXTERNAL_MOUNT_ROOT`、`DALTON_EXTERNAL_TMP_ROOT`、`DALTON_FROZEN_PACK_SPACE_MULTIPLIER`（运维专用，默认 `1.1`，仅在冷冻备份上传工具打包前检查外置盘可用空间时读取）、`DALTON_GIT_PUSH_RETRY_DELAY_SEC`、`DALTON_LATEST_VERIFIED_SET`、`DALTON_LAUNCHAGENTS_DIR`、`DALTON_LAUNCHAGENTS_GLOBS`、`DALTON_MINIO_BUCKET`、`DALTON_MINIO_FIXTURE_PORT`、`DALTON_MINIO_MC_ALIAS`、`DALTON_MINIO_MIRROR_OBJECTS_DIR`、`DALTON_MINIO_VOLUME`、`DALTON_OFFSITE_BACKUP_LOG_FILE`、`DALTON_PG_BACKUP_ACTIVE_ID_FILE`、`DALTON_PG_BACKUP_DIR`、`DALTON_PG_BACKUP_LOG`、`DALTON_PG_BACKUP_NEXT_ID_FILE`、`DALTON_PG_BACKUP_TAG_FILE`、`DALTON_PG_RESTORE_COMPOSE_SERVICE`、`DALTON_PG_RESTORE_DOCKER_IMAGE`、`DALTON_PROD_CHECKOUT_DIR`、`DALTON_PROD_VAR_DIR`、`DALTON_PRUNE_SCRIPT`、`DALTON_RCLONE_BIN`、`DALTON_RCLONE_CACHE_DIR`、`DALTON_RCLONE_LOG_DIR`、`DALTON_REDIS_CONTAINER`、`DALTON_REPO_PYTHON`、`DALTON_REPO_ROOT`、`DALTON_SANDBOX_CONTAINER_PREFIX`、`DALTON_SANDBOX_MAX_SIZE_GB`、`DALTON_USER_CONFIG_DIR`、`DALTON_WEEKLY_BACKUP_ROOT`、`DALTON_WEEKLY_MINIO_MODE`；
    - 研究宿主、转写与守护服务切换回滚及看门狗（`host_services_switch.sh`、`research_runtime_migrate.sh`、`usage_collector_*.sh`、`prod/switch_*.sh`、`prod/rollback_research_host.sh`、`prod/_research_host_handoff_lib.sh`、`prod/colima_launch.sh`、`prod/portwatch.sh`、`prod/watchdog.sh`）：`DALTON_ARCHIVED_PLIST_DIR`、`DALTON_BACKEND_CONTAINER`、`DALTON_BRIDGE_LOCAL_URL`、`DALTON_BRIDGE_PLIST`、`DALTON_COLIMA_WAIT_DIR`、`DALTON_DRAIN_POLL_INTERVAL_S`、`DALTON_EDGE_URL`、`DALTON_GUIDEPOINT_OWNERSHIP_FILE`、`DALTON_HEALTH_POLL_ATTEMPTS`、`DALTON_HEALTH_POLL_INTERVAL_S`、`DALTON_HOME`、`DALTON_HOMEBREW_PYTHON_312`、`DALTON_LAUNCHD_DOMAIN`、`DALTON_LAUNCHD_UID`、`DALTON_LAUNCH_AGENTS_DIR`、`DALTON_LOGS_DIR`、`DALTON_MIGRATE_MIN_FREE_KB`、`DALTON_MIGRATE_PS_BIN`、`DALTON_MIGRATE_STRICT_WRITER_CHECK`、`DALTON_NODE_BIN`、`DALTON_OPS_LOCK_OWNER_PID`、`DALTON_OPS_STATE_DIR`、`DALTON_PORTWATCH_DIR`、`DALTON_PROXY_URL`、`DALTON_PYTHON_BIN`、`DALTON_RECOVERY_SOURCE_COMMIT`、`DALTON_ROLLBACK_BRIDGE_DRAIN_TIMEOUT_S`、`DALTON_ROLLBACK_GATE_CLOSE_LOCK_TIMEOUT_S`、`DALTON_ROLLBACK_GATE_VERIFY_TIMEOUT_S`、`DALTON_ROLLBACK_IDLE_WAIT_S`、`DALTON_ROLLBACK_PROBE_RETRIES`、`DALTON_ROLLBACK_PROBE_RETRY_DELAY_S`、`DALTON_ROLLBACK_PROBE_TIMEOUT_S`、`DALTON_ROLLBACK_SERVICE_TIMEOUT_S`、`DALTON_TIMING_BUDGETS_FILE`、`DALTON_TRANSCRIPTION_LOCAL_URL`、`DALTON_TRANSCRIPTION_PLIST`、`DALTON_TRANSCRIPTION_PYTHON_BIN`、`DALTON_USAGE_NEW_LABEL`、`DALTON_USAGE_OLD_LABEL`、`DALTON_USAGE_PYTHON`、`DALTON_USAGE_SKILL_DIR`、`DALTON_USAGE_SRC_STATE_DIR`、`DALTON_USAGE_STATE_DIR`、`DALTON_USAGE_STATE_POINTER_FILE`、`DALTON_WATCHDOG_ALERT_AFTER_S`、`DALTON_WATCHDOG_LOG_FILE`、`DALTON_WATCHDOG_STATE_FILE`。
 
-#### 1.7.3 r7 之后合入 `src/` 与 `plugins/` 的增量环境变量定类表（共 22 项）
+#### 1.7.3 r7 之后合入 `src/` 与 `plugins/` 的增量环境变量定类表（共 37 项）
 
 | 归档子表 | 变量名清单 | 代码读取位置与归档理由 |
 |---|---|---|
@@ -664,6 +665,8 @@
 | **A5**（+6） | `DALTON_ASR_STORAGE_PUBLIC_URL_BASE`、`DALTON_CHAT_UPLOAD_STORAGE_PUBLIC_URL_BASE`、`OSS_PUBLIC_URL_BASE`、`STORAGE_PROVIDER`、`DALTON_STORAGE_OBJECT_ACL`、`DALTON_UPLOADS_EXPIRE_DAYS` | `src/dalton/share_media.py`、`src/dalton/storage_bucket_rules.py`：对象存储桶策略、生命周期过期天数（`1` 或 `2` 天）与媒体回源基础地址 |
 | **A6**（+7） | `DALTON_EXTRA_PLUGINS_DIR`、`DALTON_MAINTENANCE_ADMISSION_FILE`、`DALTON_MODEL_DEFAULT_TEMPLATE_PATH`、`DALTON_REDIS_DIAG_DIR`、`DALTON_MONITOR_MULTI_BINDING_PUBLISH_MODE`、`DALTON_INTEGRATION_LOCK_HTTP_GUARD`、`FRED_API_KEY` | `src/dalton/{plugin_loader,maintenance_gate,settings}.py`、`integrations/lock_guard.py`、`plugins/dalton_macro/mcp.json`：宿主机挂载路径、维护门禁状态文件、咨询锁调试开关，以及 `dalton_macro` 的 `mcp.json` 预留键（`dalton_macro_mcp_server.py` 现行直连 FRED/ALFRED 免密钥公开 CSV 接口，零密钥依赖） |
 | **C2**（+6） | `DALTON_DATA_TASKS_CONFIG`、`DALTON_DATA_TASK_CONTAINER_HOME`、`DALTON_DATA_TASK_CONTAINER_WORKSPACE`、`DALTON_GCAL_BACKEND`、`DALTON_TRACKER_CALENDAR_AUTOMATION_ID`、`DALTON_TRACKER_CALENDAR_OWNER_ID` | `src/dalton/data_jobs/`、`src/dalton/settings.py`：Everflow 内部确定性数据任务容器挂载路径与内部财报日历自动化通道绑定 |
+| **A5**（+1，研究桥第 4 批） | `DALTON_PUBLIC_STDIO_METRICS_FILE` | `src/dalton/data_map/health.py`：公开 stdio 数据源（SEC、宏观）成功样本采样落盘路径，供第 4 批短观察统计 |
+| **C1**（+14，研究桥第 4 批） | `DALTON_BATCH4_CONNECTORS_ENABLED`、`DALTON_BRIDGE_MCP_MODE`、`DALTON_DISCORD_BRIDGE_MCP_URL`、`DALTON_CAP_ESTIMATES`、`DALTON_CAP_CN_HK`、`DALTON_CAP_COMMUNITY_SOURCES`、`DALTON_ALPHAENGINE_OWNERSHIP_FILE`、`DALTON_ALPHAENGINE_MCP_URL`、`DALTON_COMMUNITY_PYTHON`、`DALTON_SHORT_OBSERVATION_METRICS_FILE`、`DALTON_RESEARCH_HOST_HEALTH_URL`、`DALTON_LEGACY_BRIDGE_HEALTH_URL`、`DALTON_RESEARCH_TOKEN`、`DALTON_OPS_CONTROLLED_PROBE` | `src/dalton/capabilities.py`、`src/dalton/research_host/`、`scripts/dalton/researchdata_bridge.py`、`scripts/dalton/research_runtime/`、`scripts/dalton/ops/prod/export_ops_status.py`：第 4 批连接器切换状态、能力开关、AlphaEngine 锁交接与短观察 |
 
 ---
 

@@ -655,8 +655,8 @@ v1 的 `scripts/standalone/restore.sh` **只恢复到空的目标实例**（不�
 
 1. 先在临时目录解压并校验新版本发行包（不修改部署目录）；
 2. 调用**旧版** `scripts/standalone/backup.sh` 完成全量在线备份（若从早期 Batch 1 / `#480` 首次升级且旧目录尚无 `backup.sh`，则自动调用新发行包内的 `backup.sh` 备份旧栈）；
-3. 为旧版 `backend`、`edge`、`crawler` 镜像打上 `pre-upgrade-<时间戳>` 标签，并将旧版发行文件快照保存到 `.upgrade-backup/<时间戳>/`；
-4. 替换部署目录中的发行文件（保留 `.env`、`backups/`、`.upgrade-backup/`、`.restore-backup/`、`deploy/standalone/certs/` 与 `deploy/standalone/extra/`），构建新镜像、执行 `migrate` 与 `minio-init`、滚动替换 `backend`（等待 `/health` 通过）、`crawler` 与 `edge`，最后执行一次普通 `docker compose -p <项目名> -f <文件>... --env-file .env up -d` 收敛全部服务，并完成健康探测与双链版本核验。
+3. 为旧版 `backend`、`edge`、`crawler` 镜像打上 `pre-upgrade-<时间戳>` 标签，并将旧版发行文件与原始 `.env`（权限 `0600`）快照保存到 `.upgrade-backup/<时间戳>/`；
+4. 替换部署目录中的发行文件（保留 `.env`、`backups/`、`.upgrade-backup/`、`.restore-backup/`、`deploy/standalone/certs/` 与 `deploy/standalone/extra/`），自动补齐缺失令牌（改名前的旧配置键原样保留，结束时提示如何改名），构建新镜像、执行 `migrate` 与 `minio-init`、滚动替换 `backend`（等待 `/health` 通过）、`crawler` 与 `edge`，最后执行一次普通 `docker compose -p <项目名> -f <文件>... --env-file .env up -d` 收敛全部服务，并完成健康探测与双链版本核验。
 
 #### 从 `#480`（Batch 1）首次升级与 Redis 7.4 → Valkey 8 卷迁移
 
@@ -708,11 +708,24 @@ bash scripts/standalone/upgrade.sh \
 
 > 若您在同一个 Redis 实例中额外存放了自定义持久键且需要保留，切勿直接拷贝 `dump.rdb`，请在停机前使用逻辑迁移工具（如 `RedisShake` 或客户端 `SCAN` 导出后导入新 Valkey 8 实例）完成数据迁移。
 
-执行常规升级（已完成首次升级、部署目录已有 `upgrade.sh` 时）：
+执行常规升级时，先将新版本发行包解包到临时目录，再从**解包后的新版** `scripts/standalone/upgrade.sh` 启动，并通过 `--work-dir` 指向现有部署目录（以确保执行新版的令牌补齐、旧配置名提示与快照回滚逻辑）：
 
 ```bash
-cd /opt/dalton
+# 1. 解压新版本发行包到临时目录
+rm -rf /tmp/dalton-core-new && mkdir -p /tmp/dalton-core-new
+tar -xzf /tmp/dalton-core-<new-version>.tar.gz --strip-components=1 -C /tmp/dalton-core-new
+
+# 2. 从解包后的新版脚本启动升级，用 --work-dir 指向现有部署目录
+cd /tmp/dalton-core-new
 bash scripts/standalone/upgrade.sh \
+  --work-dir /opt/dalton \
+  --release-dir /tmp/dalton-core-new \
+  --backup-dir /var/backups/dalton \
+  --env-passphrase-file /etc/dalton/backup.pass
+
+# 如需继续传入原压缩包（--release-tar），同样从解包后的新版脚本启动并指定 --work-dir：
+bash /tmp/dalton-core-new/scripts/standalone/upgrade.sh \
+  --work-dir /opt/dalton \
   --release-tar /tmp/dalton-core-<new-version>.tar.gz \
   --backup-dir /var/backups/dalton \
   --env-passphrase-file /etc/dalton/backup.pass
@@ -724,13 +737,19 @@ bash scripts/standalone/upgrade.sh \
 
 #### 升级失败回滚与双链迁移条件
 
-当任意步骤失败或升级后需主动回退时，脚本输出的所有 `docker compose` 命令均显式携带 `-p <项目名> -f <文件>... --env-file <.env>`，**所有回退动作均以两条迁移链（上游 `alembic_version` 与 Dalton `alembic_version_dalton`）的实际执行结果为条件**：
-- **迁移尚未开始就失败**（备份、解压、文件替换或镜像构建阶段失败）：两条迁移链均未运行，数据库表结构未被改动，不需要动数据（避免丢弃备份后的新写入）；脚本仅提示使用 `rsync -a --delete`（排除 `.env`、`backups/`、`.upgrade-backup/`、`.restore-backup/`、`certs/`、`extra/`）还原旧发行文件、恢复 `pre-upgrade-<时间戳>` 镜像标签并重启服务；
-- **迁移之后失败或升级后回退（已确认至少一条迁移链版本已变化，即 `MIGRATION_STATE="migrated"`）**：
-  - **情形 A：上游链已推进（含“上游迁移成功、Dalton 迁移如 `d049` 随后失败”的半程失败，或“两条迁移链均成功”）**：即使新版尚未产生业务写入，也不能仅执行 Dalton `downgrade d046`（否则上游已提交的变更仍留在库中）；必须还原旧版发行文件与 `pre-upgrade-<时间戳>` 镜像标签后，按上文 §6.2「在已有实例上覆盖恢复（含升级迁移后回滚）」的人工步骤执行全量备份恢复（先核验升级前备份，确认本项目卷清单后 `down -v`，再用 `scripts/standalone/restore.sh --skip-edge-build` 恢复到空实例）；
-  - **情形 B：可明确确认上游链未变化（`alembic_version` 与升级前及旧版 head 完全一致）、仅推进了可逆 Dalton 迁移（如 `d046 -> d049`）且新版尚未产生业务写入**：停止 `channel-gateway`（若启用）、`backend`、`crawler` 后，先按需导出新增审计表，再在维护容器执行 `alembic -c src/dalton/alembic.ini downgrade d046`，核对双链版本与旧版完全一致后，使用 `rsync -a --delete`（带上述排除项）还原 `.upgrade-backup/<时间戳>/`、通过 `docker tag <镜像>:pre-upgrade-<时间戳> <镜像>:local` 恢复旧镜像并 `docker compose ... up -d` 即可无损回到与升级前逐行一致的状态；若新版已产生业务写入，仍按情形 A 使用 `restore.sh` 从升级前备份恢复；
-- **迁移状态不确定（`migrate` 已启动后，迁移前或迁移后未能读到两条链的版本号，或者两条链版本号均未变化）**：由于部分上游迁移会在 `autocommit_block()` 前提交 DDL，版本号未变化也不足以保证表结构完全未改动；仅当可明确确认本次升级无需运行任何上游迁移（`PRE_MIGRATE_UP` 已等于新包上游 `head`）、仅尝试执行了纯事务性 Dalton 迁移（如 `d049`）且失败后完整回滚、双链版本号与升级前完全一致时，才可直接还原旧发行文件与 `pre-upgrade-<时间戳>` 镜像并重新 `up -d`；其余所有情况一律维持 `MIGRATION_STATE="unknown"`，先人工查询当前 `alembic_version` / `alembic_version_dalton` 及表结构并与升级前备份的 `manifest.json` 核对，确认无不兼容改动则只还原文件与镜像，否则按 §6.2 人工步骤执行 `restore.sh` 恢复。
-- **多账号微信迁移（`d049`）升级后外键校验**：`d049` 对热表新增外键采用 `NOT VALID` 以避免停机长锁；升级完成、服务健康后执行 `bash scripts/standalone/validate_d049_fks.sh` 在独立短事务中逐条执行 `VALIDATE CONSTRAINT` 并确认 `pg_constraint.convalidated = true`。
+当任意步骤失败或升级后需主动回退时，脚本输出的所有回滚命令与 `docker compose` 命令均使用部署目录的**绝对路径**（下以 `<部署目录>`，例如 `/opt/dalton` 表示，避免操作者停留在 `/tmp/dalton-core-new` 等解包目录时因相对路径找错文件），并显式携带 `-p <项目名> -f <部署目录>/<文件>... --env-file <部署目录>/.env --project-directory <部署目录>`。请按**快照是否已创建、部署是否已被修改**以及**两条迁移链（上游 `alembic_version` 与 Dalton `alembic_version_dalton`）的实际执行结果**选择对应回滚路径：
+
+- **快照尚未创建、部署尚未被修改（新包解压校验或升级前备份阶段失败）**：此时尚未生成 `<部署目录>/.upgrade-backup/<时间戳>/`，部署目录中的发行文件、`.env`、镜像标签与数据卷均保持原状，排查失败原因后直接重新执行升级命令即可；
+- **快照已创建、迁移尚未开始（打标签与快照之后，在文件替换、`.env` 改写、镜像构建或停服排空阶段失败）**：两条迁移链尚未运行，数据库表结构与数据卷保持原状（保留现有数据卷以留住备份后的新写入）。按实际已变更项，使用部署目录绝对路径依次执行回滚（与脚本打印的回滚指引一致）：
+  1. 若 `.env` 已被改写且快照已包含 `<部署目录>/.upgrade-backup/<时间戳>/.env`，先恢复原始 `.env`：`cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env`；
+  2. 若发行文件已被替换且快照目录 `<部署目录>/.upgrade-backup/<时间戳>/` 已创建，再用 `rsync -a --delete`（排除 `/.env`、`/backups`、`/.upgrade-backup`、`/.restore-backup`、`/ci-artifacts`、`/.git`、`/deploy/standalone/certs`、`/deploy/standalone/extra`）将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/`；
+  3. 若旧镜像已打上 `pre-upgrade-<时间戳>` 标签，通过 `docker tag` 恢复旧镜像标签，再用携带部署目录绝对路径参数的 `docker compose ... up -d` 重启服务；
+- **快照已创建、部署已被修改且迁移之后失败或升级后回退（已确认至少一条迁移链版本已变化，即 `MIGRATION_STATE="migrated"`）**：
+  - **情形 A：上游链已推进（含“上游迁移成功、Dalton 迁移如 `d049` 随后失败”的半程失败，或“两条迁移链均成功”）**：即使新版尚未产生业务写入，也须执行完整恢复（仅回退 Dalton 迁移会遗留上游已提交的表结构变更）：先执行 `cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env` 从同一升级快照还原 `.env`，再使用 `rsync -a --delete`（带上述排除项）将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/` 并恢复 `pre-upgrade-<时间戳>` 镜像标签，最后按上文 §6.2「在已有实例上覆盖恢复（含升级迁移后回滚）」的人工步骤执行全量备份恢复（先核验升级前备份，确认本项目卷清单后 `down -v`，再用 `bash <部署目录>/scripts/standalone/restore.sh --work-dir <部署目录> --skip-edge-build ...` 恢复到空实例）；
+  - **情形 B：可明确确认上游链未变化（`alembic_version` 与升级前及旧版 head 完全一致）、仅推进了可逆 Dalton 迁移（如 `d046 -> d049`）且新版尚未产生业务写入**：停止 `channel-gateway`（若启用）、`backend`、`crawler` 后，先按需导出新增审计表，再在维护容器执行 `alembic -c src/dalton/alembic.ini downgrade d046`；核对双链版本与旧版完全一致后，依次执行 `cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env` 从同一升级快照还原 `.env`，使用 `rsync -a --delete`（带上述排除项）将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/`，通过 `docker tag <镜像>:pre-upgrade-<时间戳> <镜像>:local` 恢复旧镜像并执行 `docker compose ... up -d`，即可无损回到与升级前逐行一致的状态；若新版已产生业务写入，则按情形 A 依次以部署目录绝对路径还原 `.env`、旧发行文件与旧镜像后使用 `restore.sh` 从升级前备份恢复；
+- **快照已创建、部署已被修改且迁移状态不确定（`migrate` 已启动后，迁移前或迁移后未能读到两条链的版本号，或者两条链版本号均未变化）**：由于部分上游迁移会在 `autocommit_block()` 前提交 DDL，版本号未变化仍可能存在表结构改动；仅当可明确确认本次升级无需运行任何上游迁移（`PRE_MIGRATE_UP` 已等于新包上游 `head`）、仅尝试执行了纯事务性 Dalton 迁移（如 `d049`）且失败后完整回滚、双链版本号与升级前完全一致时，直接依次以部署目录绝对路径从同一升级快照还原 `.env`（`cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env`）、将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/`、恢复 `pre-upgrade-<时间戳>` 镜像并重新 `up -d`；其余所有情况一律维持 `MIGRATION_STATE="unknown"`，先人工查询当前 `alembic_version` / `alembic_version_dalton` 及表结构并与升级前备份的 `manifest.json` 核对，确认表结构兼容时依次以绝对路径从同一升级快照还原 `.env`、旧发行文件与旧镜像并 `up -d`，存在表结构差异时依次还原 `.env`、旧发行文件与旧镜像后按 §6.2 人工步骤执行 `restore.sh` 恢复；
+- **旧配置名兼容与后续清理**：后端在启动时会自动兼容读取改名前的旧配置名并记录弃用警告（仅记录键名）；若升级或恢复完成后输出提示检测到旧配置名，可按提示运行 `scripts/standalone/env_tokens.sh` 中的 `migrate_renamed_env_keys`（含多行值等复杂语法时按提示手动更新）将 `.env` 清理为新名称。
+- **多账号微信迁移（`d049`）升级后外键校验**：`d049` 对热表新增外键采用 `NOT VALID` 以避免停机长锁；升级完成、服务健康后执行 `bash <部署目录>/scripts/standalone/validate_d049_fks.sh` 在独立短事务中逐条执行 `VALIDATE CONSTRAINT` 并确认 `pg_constraint.convalidated = true`。
 
 ---
 

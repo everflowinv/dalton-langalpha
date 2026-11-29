@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 import unicodedata
@@ -797,16 +798,51 @@ def strip_cursor(payload: dict[str, Any], *, op: str) -> dict[str, Any]:
             text_block["text"] = json.dumps(container, ensure_ascii=False)
     if more:
         out["cursor_unavailable"] = "stale"
+        if isinstance(out.get("warnings"), list) and (
+            any(_is_paging_instruction_warning(w) for w in out["warnings"])
+            or op == OP_TRANSCRIPT
+        ):
+            out["warnings"] = _sanitize_stale_warnings(out["warnings"], append_note=True)
     return out
 
 
+_PAGING_WARNING_MARKERS: tuple[str, ...] = (
+    "通过 alphaengine cursor 继续检索",
+    "cursor 继续检索",
+    "continuation_params",
+)
+
+
+def _is_paging_instruction_warning(text: Any) -> bool:
+    s = str(text or "")
+    return any(marker in s for marker in _PAGING_WARNING_MARKERS)
+
+
+def _sanitize_stale_warnings(warnings: list[Any], *, append_note: bool) -> list[Any]:
+    kept = [
+        w
+        for w in warnings
+        if not _is_paging_instruction_warning(w) and str(w) != STALE_CONTINUATION_NOTE
+    ]
+    if append_note:
+        kept.append(STALE_CONTINUATION_NOTE)
+    return kept
+
+
 def _drop_continuations(obj: Any, more: bool) -> None:
-    """Remove transcript ``continuation_params``; add the stale note beside them."""
+    """Remove transcript ``continuation_params``; replace cursor-paging warnings with the stale note."""
     if isinstance(obj, dict):
         if "continuation_params" in obj:
             obj.pop("continuation_params", None)
             if more and isinstance(obj.get("warnings"), list):
-                obj["warnings"].append(STALE_CONTINUATION_NOTE)
+                obj["warnings"] = _sanitize_stale_warnings(obj["warnings"], append_note=True)
+        elif (
+            more
+            and obj.get("complete") is False
+            and isinstance(obj.get("warnings"), list)
+            and any(_is_paging_instruction_warning(w) for w in obj["warnings"])
+        ):
+            obj["warnings"] = _sanitize_stale_warnings(obj["warnings"], append_note=True)
         for value in obj.values():
             _drop_continuations(value, more)
     elif isinstance(obj, list):
@@ -913,6 +949,100 @@ def slice_cached_payload(
     return out
 
 
+class AlphaEngineCacheSealedError(RuntimeError):
+    """Raised when a write is attempted on a sealed AlphaEngineSearchCache during handoff."""
+
+
+def _fsync_parent_dir(dir_path: Path) -> None:
+    try:
+        dir_fd = os.open(str(dir_path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
+def _normalize_usage_day_entry(raw: Any) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        return {
+            "calls": 0,
+            "first_open_calls": 0,
+            "repeat_calls": 0,
+            "total_calls": 0,
+            "chars": 0,
+        }
+    calls = max(0, int(raw.get("calls", 0) or 0))
+    first_open = max(0, int(raw.get("first_open_calls", calls) if raw.get("first_open_calls") is not None else calls))
+    repeat_calls = max(0, int(raw.get("repeat_calls", 0) or 0))
+    total_raw = raw.get("total_calls")
+    total_calls = (
+        max(0, int(total_raw))
+        if total_raw is not None
+        else (calls + repeat_calls)
+    )
+    chars = max(0, int(raw.get("chars", 0) or 0))
+    return {
+        "calls": calls,
+        "first_open_calls": first_open,
+        "repeat_calls": repeat_calls,
+        "total_calls": total_calls,
+        "chars": chars,
+    }
+
+
+def _write_usage_json_atomic(usage_file: Path, data: dict[str, Any]) -> None:
+    usage_file.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(usage_file.parent),
+        prefix=f".{usage_file.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, usage_file)
+        _fsync_parent_dir(usage_file.parent)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _cleanup_usage_tmp_files(usage_file: Path) -> int:
+    removed = 0
+    if not usage_file.parent.is_dir():
+        return 0
+    legacy_tmp = usage_file.with_suffix(".tmp")
+    prefixes = (f".{usage_file.name}.", f"{usage_file.stem}.")
+    for child in list(usage_file.parent.iterdir()):
+        if child == legacy_tmp or (
+            child.name.endswith(".tmp")
+            and any(child.name.startswith(p) for p in prefixes)
+        ):
+            try:
+                child.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 class AlphaEngineSearchCache:
     """SQLite-backed exact search cache for AlphaEngine `search_library` and `transcript`."""
 
@@ -924,15 +1054,65 @@ class AlphaEngineSearchCache:
         cleanup_every_writes: int = CLEANUP_EVERY_WRITES,
         today_fn: Callable[[], str] | None = None,
         now_fn: Callable[[], float] | None = None,
+        lock_check_fn: Callable[[], bool] | None = None,
     ) -> None:
         self.db_path = Path(db_path).expanduser()
         self._max_rows = max(1, int(max_rows))
         self._cleanup_every_writes = max(1, int(cleanup_every_writes))
         self._today_fn = today_fn or default_bridge_today
         self._now_fn = now_fn or time.time
+        self._lock_check_fn = lock_check_fn
         self._lock = threading.Lock()
+        self._usage_sync_lock = threading.Lock()
+        self._write_threads_lock = threading.Lock()
+        self._active_write_threads: int = 0
+        self._published_seq_by_date: dict[str, int] = {}
+        self._sealed: bool = False
         self._write_count = 0
         self._degraded_warned = False
+
+    def set_lock_check(self, lock_check_fn: Callable[[], bool] | None) -> None:
+        self._lock_check_fn = lock_check_fn
+
+    def _is_lock_held(self) -> bool:
+        return True if self._lock_check_fn is None else bool(self._lock_check_fn())
+
+    def _assert_lock_held(self, action: str) -> None:
+        if not self._is_lock_held():
+            raise RuntimeError(f"AlphaEngine owner lock not held for {action}")
+
+    async def _run_in_write_thread(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Run a SQLite write helper in a worker thread, tracking the counter only while running.
+
+        Incrementing inside the worker guarantees the counter returns to 0 on normal completion,
+        exception, and cancellation while still queued in the executor.
+        """
+
+        def _wrapped() -> Any:
+            self._begin_write_thread()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                self._end_write_thread()
+
+        return await asyncio.to_thread(_wrapped)
+
+    @property
+    def sealed(self) -> bool:
+        return self._sealed
+
+    @property
+    def active_write_threads(self) -> int:
+        with self._write_threads_lock:
+            return self._active_write_threads
+
+    def _begin_write_thread(self) -> None:
+        with self._write_threads_lock:
+            self._active_write_threads += 1
+
+    def _end_write_thread(self) -> None:
+        with self._write_threads_lock:
+            self._active_write_threads = max(0, self._active_write_threads - 1)
 
     def _warn_degraded(self, action: str, exc: BaseException) -> None:
         if not self._degraded_warned:
@@ -990,6 +1170,21 @@ class AlphaEngineSearchCache:
                 first_read_at REAL NOT NULL,
                 last_read_at REAL NOT NULL,
                 read_count INTEGER NOT NULL DEFAULT 1
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ae_daily_usage (
+                utc_date TEXT PRIMARY KEY,
+                seq INTEGER NOT NULL DEFAULT 0,
+                calls INTEGER NOT NULL DEFAULT 0,
+                first_open_calls INTEGER NOT NULL DEFAULT 0,
+                repeat_calls INTEGER NOT NULL DEFAULT 0,
+                total_calls INTEGER NOT NULL DEFAULT 0,
+                chars INTEGER NOT NULL DEFAULT 0,
+                baseline_imported INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL DEFAULT 0
             )
             """
         )
@@ -1131,129 +1326,138 @@ class AlphaEngineSearchCache:
         legacy_base_key: str = "",
     ) -> tuple[CacheHit | None, bool]:
         """Look up exact or limit-sliced cache hit (v4 first, v3 fallback with v4 write-back)."""
-        with self._lock:
-            conn: sqlite3.Connection | None = None
-            try:
-                if not self.db_path.exists():
+        self._begin_write_thread()
+        try:
+            with self._lock:
+                if self._sealed or not self._is_lock_held():
                     return None, False
-                conn = self._open_conn()
-                now = self._now_fn()
-
-                row, used_slice_fallback, sliced_from, hit_key = self._lookup_valid_row(
-                    conn, now, cache_key, base_key, req_limit, op=op
-                )
-                migrated_from_v3 = False
-                if row is None and legacy_cache_key and legacy_cache_key != cache_key:
-                    row, used_slice_fallback, sliced_from, hit_key = self._lookup_valid_row(
-                        conn,
-                        now,
-                        legacy_cache_key,
-                        legacy_base_key,
-                        req_limit,
-                        op=op,
-                    )
-                    if row is not None:
-                        migrated_from_v3 = True
-
-                if row is None:
-                    return None, False
-
-                payload_raw = json.loads(row[0])
-                if not isinstance(payload_raw, dict):
-                    return None, False
-
-                hit_note = ""
-                if used_slice_fallback and req_limit is not None:
-                    payload = slice_cached_payload(
-                        payload_raw, op=op, target_limit=req_limit
-                    )
-                    hit_note = SLICED_CACHE_NOTE
-                else:
-                    payload = copy.deepcopy(payload_raw)
-
-                # Judged on what would be returned: slicing already clears a large
-                # page's cursor, so only a page that still carries one is refreshed.
-                if now - float(row[1]) >= CURSOR_SAFE_AGE_S and payload_has_live_cursor(payload, op=op):
-                    return None, False
-
-                conn.execute("BEGIN IMMEDIATE")
+                conn: sqlite3.Connection | None = None
                 try:
-                    conn.execute(
-                        """
-                        UPDATE ae_search_cache
-                        SET hit_count = hit_count + 1, last_accessed_at = ?
-                        WHERE cache_key = ?
-                        """,
-                        (now, hit_key),
+                    if not self.db_path.exists():
+                        return None, False
+                    conn = self._open_conn()
+                    now = self._now_fn()
+
+                    row, used_slice_fallback, sliced_from, hit_key = self._lookup_valid_row(
+                        conn, now, cache_key, base_key, req_limit, op=op
                     )
-                    if migrated_from_v3:
-                        # Write a v4 copy preserving the original fetched_at/expires_at/retain_until.
-                        mig_payload = payload if used_slice_fallback else payload_raw
-                        mig_count, mig_has_more = extract_result_metrics(mig_payload, op=op)
-                        mig_limit = (
-                            req_limit
-                            if used_slice_fallback
-                            else (int(row[3]) if row[3] is not None else None)
+                    migrated_from_v3 = False
+                    if row is None and legacy_cache_key and legacy_cache_key != cache_key:
+                        row, used_slice_fallback, sliced_from, hit_key = self._lookup_valid_row(
+                            conn,
+                            now,
+                            legacy_cache_key,
+                            legacy_base_key,
+                            req_limit,
+                            op=op,
                         )
-                        mig_has_more_int = (
-                            1
-                            if (mig_has_more if used_slice_fallback else bool(row[6]))
-                            else 0
+                        if row is not None:
+                            migrated_from_v3 = True
+
+                    if row is None:
+                        return None, False
+
+                    payload_raw = json.loads(row[0])
+                    if not isinstance(payload_raw, dict):
+                        return None, False
+
+                    hit_note = ""
+                    if used_slice_fallback and req_limit is not None:
+                        payload = slice_cached_payload(
+                            payload_raw, op=op, target_limit=req_limit
                         )
-                        mig_result_count = (
-                            mig_count
-                            if used_slice_fallback
-                            else int(row[4] if row[4] is not None else mig_count)
-                        )
+                        hit_note = SLICED_CACHE_NOTE
+                    else:
+                        payload = copy.deepcopy(payload_raw)
+
+                    # Judged on what would be returned: slicing already clears a large
+                    # page's cursor, so only a page that still carries one is refreshed.
+                    if now - float(row[1]) >= CURSOR_SAFE_AGE_S and payload_has_live_cursor(payload, op=op):
+                        return None, False
+
+                    if self._sealed or not self._is_lock_held():
+                        return None, False
+
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
                         conn.execute(
                             """
-                            INSERT OR REPLACE INTO ae_search_cache (
-                                cache_key, base_key, op, user_scope, req_limit,
-                                result_count, has_more, payload_json,
-                                fetched_at, expires_at, retain_until,
-                                hit_count, last_accessed_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                            UPDATE ae_search_cache
+                            SET hit_count = hit_count + 1, last_accessed_at = ?
+                            WHERE cache_key = ?
                             """,
-                            (
-                                cache_key,
-                                base_key,
-                                op,
-                                str(row[7] or "team"),
-                                mig_limit,
-                                mig_result_count,
-                                mig_has_more_int,
-                                json.dumps(mig_payload, ensure_ascii=False),
-                                float(row[1]),
-                                float(row[2]),
-                                float(row[5]),
-                                now,
-                            ),
+                            (now, hit_key),
                         )
-                    conn.execute("COMMIT")
-                except Exception:
-                    conn.execute("ROLLBACK")
-                    raise
+                        if migrated_from_v3:
+                            # Write a v4 copy preserving the original fetched_at/expires_at/retain_until.
+                            mig_payload = payload if used_slice_fallback else payload_raw
+                            mig_count, mig_has_more = extract_result_metrics(mig_payload, op=op)
+                            mig_limit = (
+                                req_limit
+                                if used_slice_fallback
+                                else (int(row[3]) if row[3] is not None else None)
+                            )
+                            mig_has_more_int = (
+                                1
+                                if (mig_has_more if used_slice_fallback else bool(row[6]))
+                                else 0
+                            )
+                            mig_result_count = (
+                                mig_count
+                                if used_slice_fallback
+                                else int(row[4] if row[4] is not None else mig_count)
+                            )
+                            conn.execute(
+                                """
+                                INSERT OR REPLACE INTO ae_search_cache (
+                                    cache_key, base_key, op, user_scope, req_limit,
+                                    result_count, has_more, payload_json,
+                                    fetched_at, expires_at, retain_until,
+                                    hit_count, last_accessed_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                                """,
+                                (
+                                    cache_key,
+                                    base_key,
+                                    op,
+                                    str(row[7] or "team"),
+                                    mig_limit,
+                                    mig_result_count,
+                                    mig_has_more_int,
+                                    json.dumps(mig_payload, ensure_ascii=False),
+                                    float(row[1]),
+                                    float(row[2]),
+                                    float(row[5]),
+                                    now,
+                                ),
+                            )
+                        conn.execute("COMMIT")
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
 
-                return (
-                    CacheHit(
-                        payload=payload,
-                        fetched_at=float(row[1]),
-                        expires_at=float(row[2]),
-                        req_limit=int(row[3]) if row[3] is not None else None,
-                        sliced_from_limit=sliced_from,
-                        note=hit_note,
-                    ),
-                    False,
-                )
-            except (sqlite3.Error, OSError, ValueError) as exc:
-                self._warn_degraded("get", exc)
-                return None, True
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except sqlite3.Error:
-                        pass
+                    return (
+                        CacheHit(
+                            payload=payload,
+                            fetched_at=float(row[1]),
+                            expires_at=float(row[2]),
+                            req_limit=int(row[3]) if row[3] is not None else None,
+                            sliced_from_limit=sliced_from,
+                            note=hit_note,
+                        ),
+                        False,
+                    )
+                except (sqlite3.Error, OSError, ValueError) as exc:
+                    self._warn_degraded("get", exc)
+                    return None, True
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except sqlite3.Error:
+                            pass
+        finally:
+            self._end_write_thread()
 
     async def get(
         self,
@@ -1265,7 +1469,7 @@ class AlphaEngineSearchCache:
         legacy_cache_key: str = "",
         legacy_base_key: str = "",
     ) -> tuple[CacheHit | None, bool]:
-        return await asyncio.to_thread(
+        return await self._run_in_write_thread(
             self.get_sync,
             cache_key,
             base_key,
@@ -1284,6 +1488,8 @@ class AlphaEngineSearchCache:
     ) -> CacheHit | None:
         """Look up a same-key row within the 7-day retention window for failure/breaker fallback."""
         with self._lock:
+            if self._sealed or not self._is_lock_held():
+                return None
             conn: sqlite3.Connection | None = None
             try:
                 if not self.db_path.exists():
@@ -1356,65 +1562,72 @@ class AlphaEngineSearchCache:
         date_to: str,
     ) -> tuple[float, float] | None:
         """Persist a successful search payload. Returns `(fetched_at, expires_at)` or None on DB failure."""
-        with self._lock:
-            conn: sqlite3.Connection | None = None
-            try:
-                conn = self._open_conn()
-                now = self._now_fn()
-                today_str = self._today_fn()
-                ttl = compute_ttl_seconds(
-                    date_to, result_count=result_count, today_str=today_str
-                )
-                fetched_at = now
-                expires_at = now + ttl
-                retain_until = expires_at + STALE_RETENTION_S
-                payload_json = json.dumps(payload, ensure_ascii=False)
-
-                conn.execute("BEGIN IMMEDIATE")
+        self._begin_write_thread()
+        try:
+            with self._lock:
+                self._assert_lock_held("put_sync")
+                if self._sealed:
+                    return None
+                conn: sqlite3.Connection | None = None
                 try:
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO ae_search_cache (
-                            cache_key, base_key, op, user_scope, req_limit,
-                            result_count, has_more, payload_json,
-                            fetched_at, expires_at, retain_until,
-                            hit_count, last_accessed_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                        """,
-                        (
-                            cache_key,
-                            base_key,
-                            op,
-                            user_scope,
-                            req_limit,
-                            int(result_count),
-                            1 if has_more else 0,
-                            payload_json,
-                            fetched_at,
-                            expires_at,
-                            retain_until,
-                            now,
-                        ),
+                    conn = self._open_conn()
+                    now = self._now_fn()
+                    today_str = self._today_fn()
+                    ttl = compute_ttl_seconds(
+                        date_to, result_count=result_count, today_str=today_str
                     )
-                    conn.execute("COMMIT")
-                except Exception:
-                    conn.execute("ROLLBACK")
-                    raise
+                    fetched_at = now
+                    expires_at = now + ttl
+                    retain_until = expires_at + STALE_RETENTION_S
+                    payload_json = json.dumps(payload, ensure_ascii=False)
 
-                self._write_count += 1
-                if self._write_count % self._cleanup_every_writes == 0:
-                    self._cleanup_conn(conn, now)
-                self._chmod_secure()
-                return fetched_at, expires_at
-            except (sqlite3.Error, OSError, ValueError) as exc:
-                self._warn_degraded("put", exc)
-                return None
-            finally:
-                if conn is not None:
+                    conn.execute("BEGIN IMMEDIATE")
                     try:
-                        conn.close()
-                    except sqlite3.Error:
-                        pass
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO ae_search_cache (
+                                cache_key, base_key, op, user_scope, req_limit,
+                                result_count, has_more, payload_json,
+                                fetched_at, expires_at, retain_until,
+                                hit_count, last_accessed_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                            """,
+                            (
+                                cache_key,
+                                base_key,
+                                op,
+                                user_scope,
+                                req_limit,
+                                int(result_count),
+                                1 if has_more else 0,
+                                payload_json,
+                                fetched_at,
+                                expires_at,
+                                retain_until,
+                                now,
+                            ),
+                        )
+                        conn.execute("COMMIT")
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
+
+                    self._write_count += 1
+                    if self._write_count % self._cleanup_every_writes == 0:
+                        self._cleanup_conn(conn, now)
+                    self._chmod_secure()
+                    return fetched_at, expires_at
+                except (sqlite3.Error, OSError, ValueError) as exc:
+                    self._warn_degraded("put", exc)
+                    return None
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except sqlite3.Error:
+                            pass
+        finally:
+            self._end_write_thread()
 
     async def put(
         self,
@@ -1429,7 +1642,7 @@ class AlphaEngineSearchCache:
         payload: dict[str, Any],
         date_to: str,
     ) -> tuple[float, float] | None:
-        return await asyncio.to_thread(
+        return await self._run_in_write_thread(
             self.put_sync,
             cache_key=cache_key,
             base_key=base_key,
@@ -1447,54 +1660,635 @@ class AlphaEngineSearchCache:
         clean_id = str(doc_id or "").strip()
         if not clean_id:
             return True
+        self._begin_write_thread()
+        try:
+            with self._lock:
+                self._assert_lock_held("record_doc_read_sync")
+                if self._sealed:
+                    raise AlphaEngineCacheSealedError("AlphaEngineSearchCache is sealed for handoff")
+                conn: sqlite3.Connection | None = None
+                try:
+                    conn = self._open_conn()
+                    now = self._now_fn()
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        row = conn.execute(
+                            "SELECT first_read_at FROM ae_read_docs WHERE doc_id = ?",
+                            (clean_id,),
+                        ).fetchone()
+                        if row is None:
+                            conn.execute(
+                                """
+                                INSERT INTO ae_read_docs (doc_id, first_read_at, last_read_at, read_count)
+                                VALUES (?, ?, ?, 1)
+                                """,
+                                (clean_id, now, now),
+                            )
+                            is_first = True
+                        else:
+                            conn.execute(
+                                """
+                                UPDATE ae_read_docs
+                                SET last_read_at = ?, read_count = read_count + 1
+                                WHERE doc_id = ?
+                                """,
+                                (now, clean_id),
+                            )
+                            is_first = False
+                        conn.execute("COMMIT")
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
+                    self._chmod_secure()
+                    return is_first
+                except (sqlite3.Error, OSError, ValueError) as exc:
+                    self._warn_degraded("record_doc_read", exc)
+                    return True
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except sqlite3.Error:
+                            pass
+        finally:
+            self._end_write_thread()
+
+    async def record_doc_read(self, doc_id: str) -> bool:
+        return await self._run_in_write_thread(self.record_doc_read_sync, doc_id)
+
+    @staticmethod
+    def _read_usage_json_unlocked(usage_file: Path) -> dict[str, dict[str, int]]:
+        if not usage_file.is_file():
+            return {}
+        try:
+            raw = json.loads(usage_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, dict[str, int]] = {}
+        for key, val in raw.items():
+            if isinstance(key, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", key.strip()) and isinstance(val, dict):
+                out[key.strip()] = _normalize_usage_day_entry(val)
+        return out
+
+    def _load_all_daily_usage_rows(self, conn: sqlite3.Connection) -> dict[str, tuple[int, dict[str, int], int]]:
+        rows = conn.execute(
+            """
+            SELECT utc_date, seq, calls, first_open_calls, repeat_calls, total_calls, chars, baseline_imported
+            FROM ae_daily_usage
+            """
+        ).fetchall()
+        out: dict[str, tuple[int, dict[str, int], int]] = {}
+        for row in rows:
+            day = str(row[0]).strip()
+            seq = int(row[1] or 0)
+            entry = {
+                "calls": int(row[2] or 0),
+                "first_open_calls": int(row[3] or 0),
+                "repeat_calls": int(row[4] or 0),
+                "total_calls": int(row[5] or 0),
+                "chars": int(row[6] or 0),
+            }
+            baseline_imported = int(row[7] or 0)
+            out[day] = (seq, entry, baseline_imported)
+        return out
+
+    def _publish_usage_snapshot_locked(
+        self,
+        usage_file: Path,
+        *,
+        day_updates: dict[str, tuple[int, dict[str, int]]],
+        force_rewrite: bool = False,
+    ) -> bool:
+        """Atomically publish committed 5-field snapshots to `bridge-usage.json`.
+
+        Caller MUST hold `self._usage_sync_lock`. Rejects out-of-order updates with
+        `seq <= self._published_seq_by_date[day]` unless `force_rewrite=True`.
+        """
+        current_json = self._read_usage_json_unlocked(usage_file)
+        merged: dict[str, dict[str, int]] = dict(current_json)
+        changed = False
+        for day, (seq, snap) in sorted(day_updates.items()):
+            prev_seq = self._published_seq_by_date.get(day, 0)
+            if not force_rewrite and seq > 0 and seq <= prev_seq:
+                continue
+            if force_rewrite or merged.get(day) != snap:
+                merged[day] = dict(snap)
+                changed = True
+            if seq > prev_seq:
+                self._published_seq_by_date[day] = seq
+        if changed or (force_rewrite and not usage_file.is_file() and merged):
+            _write_usage_json_atomic(usage_file, merged)
+            return True
+        return False
+
+    def sync_usage_ledger_on_startup_sync(self, usage_file: Path | str | None) -> dict[str, Any]:
+        """Import first-run JSON baseline and reconcile SQLite `ae_daily_usage` <-> `bridge-usage.json` (§6.5 (3) #3)."""
+        self._assert_lock_held("sync_usage_ledger_on_startup_sync")
+        if usage_file is None:
+            return {"ok": True, "days_synced": 0, "repaired": False, "tmp_removed": 0}
+        u_path = Path(usage_file).expanduser()
+        self._begin_write_thread()
+        try:
+            with self._usage_sync_lock:
+                tmp_removed = _cleanup_usage_tmp_files(u_path)
+                json_days = self._read_usage_json_unlocked(u_path)
+                now = self._now_fn()
+                with self._lock:
+                    if self._sealed:
+                        raise AlphaEngineCacheSealedError("AlphaEngineSearchCache is sealed")
+                    conn: sqlite3.Connection | None = None
+                    try:
+                        conn = self._open_conn()
+                        conn.execute("BEGIN IMMEDIATE")
+                        try:
+                            db_rows = self._load_all_daily_usage_rows(conn)
+                            all_dates = sorted(set(db_rows.keys()) | set(json_days.keys()))
+                            authoritative: dict[str, tuple[int, dict[str, int]]] = {}
+                            for day in all_dates:
+                                j_entry = json_days.get(day)
+                                if day not in db_rows:
+                                    # First-run baseline import from JSON
+                                    base = _normalize_usage_day_entry(j_entry)
+                                    seq_val = 1
+                                    conn.execute(
+                                        """
+                                        INSERT INTO ae_daily_usage (
+                                            utc_date, seq, calls, first_open_calls, repeat_calls,
+                                            total_calls, chars, baseline_imported, updated_at
+                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+                                        """,
+                                        (
+                                            day,
+                                            seq_val,
+                                            base["calls"],
+                                            base["first_open_calls"],
+                                            base["repeat_calls"],
+                                            base["total_calls"],
+                                            base["chars"],
+                                            now,
+                                        ),
+                                    )
+                                    authoritative[day] = (seq_val, base)
+                                else:
+                                    seq_val, db_entry, baseline_flag = db_rows[day]
+                                    if baseline_flag == 1:
+                                        authoritative[day] = (seq_val, db_entry)
+                                    else:
+                                        j_norm = _normalize_usage_day_entry(j_entry)
+                                        merged_calls = max(db_entry["calls"], j_norm["calls"])
+                                        merged_first = max(db_entry["first_open_calls"], j_norm["first_open_calls"])
+                                        merged_repeat = max(db_entry["repeat_calls"], j_norm["repeat_calls"])
+                                        merged_total = max(
+                                            db_entry["total_calls"],
+                                            j_norm["total_calls"],
+                                            merged_calls + merged_repeat,
+                                        )
+                                        merged_chars = max(db_entry["chars"], j_norm["chars"])
+                                        new_seq = max(seq_val, 1)
+                                        merged_entry = {
+                                            "calls": merged_calls,
+                                            "first_open_calls": merged_first,
+                                            "repeat_calls": merged_repeat,
+                                            "total_calls": merged_total,
+                                            "chars": merged_chars,
+                                        }
+                                        conn.execute(
+                                            """
+                                            UPDATE ae_daily_usage
+                                            SET seq = ?, calls = ?, first_open_calls = ?, repeat_calls = ?,
+                                                total_calls = ?, chars = ?, baseline_imported = 1, updated_at = ?
+                                            WHERE utc_date = ?
+                                            """,
+                                            (
+                                                new_seq,
+                                                merged_calls,
+                                                merged_first,
+                                                merged_repeat,
+                                                merged_total,
+                                                merged_chars,
+                                                now,
+                                                day,
+                                            ),
+                                        )
+                                        authoritative[day] = (new_seq, merged_entry)
+                            conn.execute("COMMIT")
+                        except Exception:
+                            conn.execute("ROLLBACK")
+                            raise
+                        self._chmod_secure()
+                    finally:
+                        if conn is not None:
+                            try:
+                                conn.close()
+                            except sqlite3.Error:
+                                pass
+
+                # Check if JSON file is missing any date or has any field < SQLite committed value or differs
+                needs_rewrite = False
+                for day, (_seq_val, auth_entry) in authoritative.items():
+                    if json_days.get(day) != auth_entry:
+                        needs_rewrite = True
+                        break
+                repaired = False
+                if needs_rewrite and authoritative:
+                    repaired = self._publish_usage_snapshot_locked(
+                        u_path,
+                        day_updates=authoritative,
+                        force_rewrite=True,
+                    )
+                else:
+                    for day, (seq_val, _auth_entry) in authoritative.items():
+                        self._published_seq_by_date[day] = max(
+                            self._published_seq_by_date.get(day, 0), seq_val
+                        )
+                return {
+                    "ok": True,
+                    "days_synced": len(authoritative),
+                    "repaired": repaired,
+                    "tmp_removed": tmp_removed,
+                }
+        finally:
+            self._end_write_thread()
+
+    async def sync_usage_ledger_on_startup(self, usage_file: Path | str | None) -> dict[str, Any]:
+        return await asyncio.to_thread(self.sync_usage_ledger_on_startup_sync, usage_file)
+
+    def record_doc_read_and_publish_sync(
+        self,
+        doc_id: str,
+        chars: int,
+        usage_file: Path | str | None = None,
+        *,
+        now: float | None = None,
+        _on_after_sqlite_commit: Callable[[int, dict[str, int]], None] | None = None,
+    ) -> tuple[bool, dict[str, int]]:
+        """Atomically record doc read + increment `ae_daily_usage` and publish `bridge-usage.json` under `_usage_sync_lock`."""
+        self._assert_lock_held("record_doc_read_and_publish_sync")
+        clean_id = str(doc_id or "").strip()
+        eff_chars = max(0, int(chars or 0))
+        u_path = Path(usage_file).expanduser() if usage_file is not None else None
+        self._begin_write_thread()
+        try:
+            with self._usage_sync_lock:
+                ts = self._now_fn() if now is None else float(now)
+                utc_date = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+                is_first = True
+                committed_seq = 1
+                committed_entry = {
+                    "calls": 1,
+                    "first_open_calls": 1,
+                    "repeat_calls": 0,
+                    "total_calls": 1,
+                    "chars": eff_chars,
+                }
+                with self._lock:
+                    self._assert_lock_held("record_doc_read_and_publish_sync")
+                    if self._sealed:
+                        raise AlphaEngineCacheSealedError("AlphaEngineSearchCache is sealed for handoff")
+                    conn: sqlite3.Connection | None = None
+                    try:
+                        conn = self._open_conn()
+                        conn.execute("BEGIN IMMEDIATE")
+                        try:
+                            if clean_id:
+                                row = conn.execute(
+                                    "SELECT first_read_at FROM ae_read_docs WHERE doc_id = ?",
+                                    (clean_id,),
+                                ).fetchone()
+                                if row is None:
+                                    conn.execute(
+                                        """
+                                        INSERT INTO ae_read_docs (doc_id, first_read_at, last_read_at, read_count)
+                                        VALUES (?, ?, ?, 1)
+                                        """,
+                                        (clean_id, ts, ts),
+                                    )
+                                    is_first = True
+                                else:
+                                    conn.execute(
+                                        """
+                                        UPDATE ae_read_docs
+                                        SET last_read_at = ?, read_count = read_count + 1
+                                        WHERE doc_id = ?
+                                        """,
+                                        (ts, clean_id),
+                                    )
+                                    is_first = False
+                            else:
+                                is_first = True
+
+                            u_row = conn.execute(
+                                """
+                                SELECT seq, calls, first_open_calls, repeat_calls, total_calls, chars, baseline_imported
+                                FROM ae_daily_usage
+                                WHERE utc_date = ?
+                                """,
+                                (utc_date,),
+                            ).fetchone()
+                            if u_row is None:
+                                # Import any pre-existing baseline for this day from JSON if present
+                                base_entry = (
+                                    self._read_usage_json_unlocked(u_path).get(utc_date)
+                                    if u_path is not None
+                                    else None
+                                )
+                                norm_base = _normalize_usage_day_entry(base_entry)
+                                cur_seq = 0
+                                cur_calls = norm_base["calls"]
+                                cur_first = norm_base["first_open_calls"]
+                                cur_repeat = norm_base["repeat_calls"]
+                                cur_chars = norm_base["chars"]
+                            else:
+                                cur_seq = int(u_row[0] or 0)
+                                cur_calls = int(u_row[1] or 0)
+                                cur_first = int(u_row[2] or 0)
+                                cur_repeat = int(u_row[3] or 0)
+                                cur_chars = int(u_row[5] or 0)
+
+                            new_seq = cur_seq + 1
+                            if is_first:
+                                new_calls = cur_calls + 1
+                                new_first = cur_first + 1
+                                new_repeat = cur_repeat
+                            else:
+                                new_calls = cur_calls
+                                new_first = cur_first
+                                new_repeat = cur_repeat + 1
+                            new_total = new_calls + new_repeat
+                            new_chars = cur_chars + eff_chars
+
+                            conn.execute(
+                                """
+                                INSERT INTO ae_daily_usage (
+                                    utc_date, seq, calls, first_open_calls, repeat_calls,
+                                    total_calls, chars, baseline_imported, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+                                ON CONFLICT(utc_date) DO UPDATE SET
+                                    seq = excluded.seq,
+                                    calls = excluded.calls,
+                                    first_open_calls = excluded.first_open_calls,
+                                    repeat_calls = excluded.repeat_calls,
+                                    total_calls = excluded.total_calls,
+                                    chars = excluded.chars,
+                                    baseline_imported = 1,
+                                    updated_at = excluded.updated_at
+                                """,
+                                (
+                                    utc_date,
+                                    new_seq,
+                                    new_calls,
+                                    new_first,
+                                    new_repeat,
+                                    new_total,
+                                    new_chars,
+                                    ts,
+                                ),
+                            )
+                            conn.execute("COMMIT")
+                            committed_seq = new_seq
+                            committed_entry = {
+                                "calls": new_calls,
+                                "first_open_calls": new_first,
+                                "repeat_calls": new_repeat,
+                                "total_calls": new_total,
+                                "chars": new_chars,
+                            }
+                        except Exception:
+                            conn.execute("ROLLBACK")
+                            raise
+                        self._chmod_secure()
+                    finally:
+                        if conn is not None:
+                            try:
+                                conn.close()
+                            except sqlite3.Error:
+                                pass
+
+                if callable(_on_after_sqlite_commit):
+                    _on_after_sqlite_commit(committed_seq, dict(committed_entry))
+
+                # Step 2 (STILL holding _usage_sync_lock): atomically publish the committed snapshot
+                if u_path is not None:
+                    self._publish_usage_snapshot_locked(
+                        u_path,
+                        day_updates={utc_date: (committed_seq, committed_entry)},
+                        force_rewrite=False,
+                    )
+                return is_first, committed_entry
+        finally:
+            self._end_write_thread()
+
+    async def record_doc_read_and_publish(
+        self,
+        doc_id: str,
+        chars: int,
+        usage_file: Path | str | None = None,
+        *,
+        now: float | None = None,
+    ) -> tuple[bool, dict[str, int]]:
+        return await self._run_in_write_thread(
+            self.record_doc_read_and_publish_sync,
+            doc_id,
+            chars,
+            usage_file,
+            now=now,
+        )
+
+    def read_daily_usage_today_from_json_sync(
+        self,
+        usage_file: Path | str | None = None,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Standby-safe JSON-only reader: never opens SQLite; returns `not_ready` when today's key is absent."""
+        ts = self._now_fn() if now is None else float(now)
+        today = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+        if usage_file is not None:
+            u_path = Path(usage_file).expanduser()
+            j_days = self._read_usage_json_unlocked(u_path)
+            if today in j_days:
+                return {
+                    "ready": True,
+                    "status": "ok",
+                    "utc_date": today,
+                    **dict(j_days[today]),
+                }
+        return {
+            "ready": False,
+            "status": "not_ready",
+            "utc_date": today,
+        }
+
+    def read_daily_usage_today_sync(
+        self,
+        usage_file: Path | str | None = None,
+        *,
+        now: float | None = None,
+        json_only: bool = False,
+    ) -> dict[str, Any]:
+        if json_only:
+            return self.read_daily_usage_today_from_json_sync(usage_file, now=now)
+        ts = self._now_fn() if now is None else float(now)
+        today = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+        if usage_file is not None:
+            u_path = Path(usage_file).expanduser()
+            j_days = self._read_usage_json_unlocked(u_path)
+            if today in j_days:
+                return dict(j_days[today])
         with self._lock:
+            if not self.db_path.exists():
+                return _normalize_usage_day_entry(None)
             conn: sqlite3.Connection | None = None
             try:
                 conn = self._open_conn()
-                now = self._now_fn()
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    row = conn.execute(
-                        "SELECT first_read_at FROM ae_read_docs WHERE doc_id = ?",
-                        (clean_id,),
-                    ).fetchone()
-                    if row is None:
-                        conn.execute(
-                            """
-                            INSERT INTO ae_read_docs (doc_id, first_read_at, last_read_at, read_count)
-                            VALUES (?, ?, ?, 1)
-                            """,
-                            (clean_id, now, now),
-                        )
-                        is_first = True
-                    else:
-                        conn.execute(
-                            """
-                            UPDATE ae_read_docs
-                            SET last_read_at = ?, read_count = read_count + 1
-                            WHERE doc_id = ?
-                            """,
-                            (now, clean_id),
-                        )
-                        is_first = False
-                    conn.execute("COMMIT")
-                except Exception:
-                    conn.execute("ROLLBACK")
-                    raise
-                self._chmod_secure()
-                return is_first
-            except (sqlite3.Error, OSError, ValueError) as exc:
-                self._warn_degraded("record_doc_read", exc)
-                return True
+                row = conn.execute(
+                    """
+                    SELECT calls, first_open_calls, repeat_calls, total_calls, chars
+                    FROM ae_daily_usage
+                    WHERE utc_date = ?
+                    """,
+                    (today,),
+                ).fetchone()
+                if row is not None:
+                    return {
+                        "calls": int(row[0] or 0),
+                        "first_open_calls": int(row[1] or 0),
+                        "repeat_calls": int(row[2] or 0),
+                        "total_calls": int(row[3] or 0),
+                        "chars": int(row[4] or 0),
+                    }
+            except (sqlite3.Error, OSError):
+                pass
             finally:
                 if conn is not None:
                     try:
                         conn.close()
                     except sqlite3.Error:
                         pass
+        return _normalize_usage_day_entry(None)
 
-    async def record_doc_read(self, doc_id: str) -> bool:
-        return await asyncio.to_thread(self.record_doc_read_sync, doc_id)
+    def verify_and_sync_usage_sync(self, usage_file: Path | str | None) -> dict[str, Any]:
+        """Under `_usage_sync_lock`, verify all 5 daily usage fields match SQLite; repair atomically if needed."""
+        self._assert_lock_held("verify_and_sync_usage_sync")
+        if usage_file is None:
+            return {"usage_synced": True, "repaired": False, "days_checked": 0}
+        u_path = Path(usage_file).expanduser()
+        self._begin_write_thread()
+        try:
+            with self._usage_sync_lock:
+                _cleanup_usage_tmp_files(u_path)
+                with self._lock:
+                    conn: sqlite3.Connection | None = None
+                    try:
+                        if not self.db_path.exists():
+                            return {"usage_synced": True, "repaired": False, "days_checked": 0}
+                        conn = self._open_conn()
+                        db_rows = self._load_all_daily_usage_rows(conn)
+                    finally:
+                        if conn is not None:
+                            try:
+                                conn.close()
+                            except sqlite3.Error:
+                                pass
+                json_days = self._read_usage_json_unlocked(u_path)
+                updates: dict[str, tuple[int, dict[str, int]]] = {}
+                repaired = False
+                for day, (seq_val, db_entry, _flag) in db_rows.items():
+                    updates[day] = (seq_val, db_entry)
+                    if json_days.get(day) != db_entry:
+                        repaired = True
+                if repaired and updates:
+                    self._publish_usage_snapshot_locked(u_path, day_updates=updates, force_rewrite=True)
+                return {
+                    "usage_synced": True,
+                    "repaired": repaired,
+                    "days_checked": len(db_rows),
+                }
+        finally:
+            self._end_write_thread()
+
+    def seal_and_checkpoint_sync(self) -> dict[str, Any]:
+        """Seal cache against further writes and run `PRAGMA wal_checkpoint(TRUNCATE)` verifying `busy == 0`."""
+        self._assert_lock_held("seal_and_checkpoint_sync")
+        self._begin_write_thread()
+        try:
+            with self._lock:
+                self._sealed = True
+                if not self.db_path.exists():
+                    return {
+                        "ok": True,
+                        "sealed": True,
+                        "wal_checkpoint_busy": 0,
+                        "wal_checkpoint_log": 0,
+                        "wal_checkpoint_checkpointed": 0,
+                    }
+                conn: sqlite3.Connection | None = None
+                try:
+                    conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+                    conn.execute("PRAGMA busy_timeout=5000;")
+                    row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+                    busy = int(row[0]) if row and row[0] is not None else 1
+                    log_frames = int(row[1]) if row and len(row) > 1 and row[1] is not None else 0
+                    ckpt_frames = int(row[2]) if row and len(row) > 2 and row[2] is not None else 0
+                    ok = busy == 0 and (log_frames <= 0 or ckpt_frames == log_frames)
+                    return {
+                        "ok": ok,
+                        "sealed": True,
+                        "wal_checkpoint_busy": busy,
+                        "wal_checkpoint_log": log_frames,
+                        "wal_checkpoint_checkpointed": ckpt_frames,
+                    }
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except sqlite3.Error:
+                            pass
+        finally:
+            self._end_write_thread()
+
+    async def seal_and_checkpoint(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self.seal_and_checkpoint_sync)
+
+    def wal_recover_and_check_sync(self) -> dict[str, Any]:
+        """Open SQLite preserving WAL/SHM, run `PRAGMA quick_check(1)` and `PRAGMA wal_checkpoint(TRUNCATE)`."""
+        self._assert_lock_held("wal_recover_and_check_sync")
+        self._begin_write_thread()
+        try:
+            with self._lock:
+                self._sealed = False
+                conn: sqlite3.Connection | None = None
+                try:
+                    conn = self._open_conn()
+                    qc_row = conn.execute("PRAGMA quick_check(1);").fetchone()
+                    qc_val = str(qc_row[0]).strip().lower() if qc_row and qc_row[0] is not None else ""
+                    ck_row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+                    busy = int(ck_row[0]) if ck_row and ck_row[0] is not None else 1
+                    log_frames = int(ck_row[1]) if ck_row and len(ck_row) > 1 and ck_row[1] is not None else 0
+                    ckpt_frames = int(ck_row[2]) if ck_row and len(ck_row) > 2 and ck_row[2] is not None else 0
+                    ok = qc_val == "ok" and busy == 0 and (log_frames <= 0 or ckpt_frames == log_frames)
+                    if not ok:
+                        self._sealed = True
+                    return {
+                        "ok": ok,
+                        "quick_check": qc_val,
+                        "wal_checkpoint_busy": busy,
+                        "wal_checkpoint_log": log_frames,
+                        "wal_checkpoint_checkpointed": ckpt_frames,
+                    }
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except sqlite3.Error:
+                            pass
+        finally:
+            self._end_write_thread()
+
+    async def wal_recover_and_check(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self.wal_recover_and_check_sync)
 
 
 class AlphaEngineSearchCircuitBreaker:
@@ -2472,12 +3266,57 @@ class AlphaEngineTeamQueryLogger:
         retention_days: int = QUERY_LOG_RETENTION_DAYS,
         today_fn: Callable[[], str] | None = None,
         now_fn: Callable[[], float] | None = None,
+        lock_check_fn: Callable[[], bool] | None = None,
+        sealed_check_fn: Callable[[], bool] | None = None,
     ) -> None:
         self.log_dir = Path(log_dir).expanduser()
         self._retention_days = max(1, int(retention_days))
         self._today_fn = today_fn or default_bridge_today
         self._now_fn = now_fn or time.time
+        self._lock_check_fn = lock_check_fn
+        self._sealed_check_fn = sealed_check_fn
         self._lock = threading.Lock()
+        self._write_threads_lock = threading.Lock()
+        self._active_write_threads: int = 0
+
+    def set_write_guards(
+        self,
+        *,
+        lock_check_fn: Callable[[], bool] | None = None,
+        sealed_check_fn: Callable[[], bool] | None = None,
+    ) -> None:
+        self._lock_check_fn = lock_check_fn
+        self._sealed_check_fn = sealed_check_fn
+
+    def _can_write_locked(self) -> bool:
+        if self._lock_check_fn is not None and not bool(self._lock_check_fn()):
+            return False
+        if self._sealed_check_fn is not None and bool(self._sealed_check_fn()):
+            return False
+        return True
+
+    @property
+    def active_write_threads(self) -> int:
+        with self._write_threads_lock:
+            return self._active_write_threads
+
+    def fsync_all_sync(self) -> None:
+        """Flush existing daily query log files and directory metadata to disk."""
+        with self._lock:
+            if not self.log_dir.is_dir():
+                return
+            for child in self.log_dir.iterdir():
+                if not _QUERY_LOG_FILENAME_RE.fullmatch(child.name):
+                    continue
+                try:
+                    fd = os.open(str(child), os.O_RDONLY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    pass
+            _fsync_parent_dir(self.log_dir)
 
     def _cleanup_old_files(self, today_str: str) -> None:
         try:
@@ -2502,36 +3341,45 @@ class AlphaEngineTeamQueryLogger:
                     pass
 
     def log_sync(self, entry: dict[str, Any]) -> bool:
-        with self._lock:
-            try:
-                today_str = str(entry.get("day") or self._today_fn()).strip()
-                payload = dict(entry)
-                payload["day"] = today_str
-                self.log_dir.mkdir(parents=True, exist_ok=True)
+        with self._write_threads_lock:
+            self._active_write_threads += 1
+        try:
+            with self._lock:
+                if not self._can_write_locked():
+                    return False
                 try:
-                    os.chmod(self.log_dir, 0o700)
-                except OSError:
-                    pass
-                log_file = self.log_dir / f"{today_str}.jsonl"
-                line = json.dumps(payload, ensure_ascii=False) + "\n"
-                fd = os.open(
-                    str(log_file),
-                    os.O_WRONLY | os.O_CREAT | os.O_APPEND,
-                    0o600,
-                )
-                try:
-                    os.write(fd, line.encode("utf-8"))
-                finally:
-                    os.close(fd)
-                try:
-                    os.chmod(log_file, 0o600)
-                except OSError:
-                    pass
-                self._cleanup_old_files(today_str)
-                return True
-            except (OSError, TypeError, ValueError) as exc:
-                logger.warning("Failed to write alphaengine query log: %s", type(exc).__name__)
-                return False
+                    today_str = str(entry.get("day") or self._today_fn()).strip()
+                    payload = dict(entry)
+                    payload["day"] = today_str
+                    self.log_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        os.chmod(self.log_dir, 0o700)
+                    except OSError:
+                        pass
+                    log_file = self.log_dir / f"{today_str}.jsonl"
+                    line = json.dumps(payload, ensure_ascii=False) + "\n"
+                    fd = os.open(
+                        str(log_file),
+                        os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                        0o600,
+                    )
+                    try:
+                        os.write(fd, line.encode("utf-8"))
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    try:
+                        os.chmod(log_file, 0o600)
+                    except OSError:
+                        pass
+                    self._cleanup_old_files(today_str)
+                    return True
+                except (OSError, TypeError, ValueError) as exc:
+                    logger.warning("Failed to write alphaengine query log: %s", type(exc).__name__)
+                    return False
+        finally:
+            with self._write_threads_lock:
+                self._active_write_threads = max(0, self._active_write_threads - 1)
 
     async def log(self, entry: dict[str, Any]) -> bool:
         return await asyncio.to_thread(self.log_sync, entry)

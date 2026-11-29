@@ -1,0 +1,19 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "dalton-community",
+  "version": "0.1.0",
+  "description": "Community research connector for Xueqiu, employee reviews, last30days synthesis, and X timeline (commercial).",
+  "author": { "name": "Dalton" },
+  "license": "Proprietary",
+  "extensions": {
+    "ai.langalpha": {
+      "servers": {
+        "dalton_community": {
+          "description": "Community sources (`xueqiu`, `employee`, `last30days`, `x_timeline`).",
+          "tool_exposure_mode": "summary",
+          "instruction": "Use `xueqiu`, `employee` (pass allow_paid=True only when explicitly needed for indeed/glassdoor), `last30days`, and `x_timeline` for community sentiment and threads."
+        }
+      }
+    }
+  }
+}

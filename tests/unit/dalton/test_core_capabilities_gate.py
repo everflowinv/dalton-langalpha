@@ -377,7 +377,6 @@ class TestCapabilityRegistry:
         monkeypatch.setenv("DALTON_HOST_PLATFORM", "macos")
 
         bridge_children = (
-            CapabilityId.ALPHAENGINE,
             CapabilityId.FEISHU_DOCS,
         )
         decoupled_research_caps = (
@@ -386,6 +385,10 @@ class TestCapabilityRegistry:
             CapabilityId.SALES_NOTES,
             CapabilityId.TMTB,
             CapabilityId.FUNDA_AI,
+            CapabilityId.ALPHAENGINE,
+            CapabilityId.ESTIMATES,
+            CapabilityId.CN_HK,
+            CapabilityId.COMMUNITY_SOURCES,
         )
         for child in bridge_children:
             monkeypatch.setenv(CAPABILITY_SPECS[child].env_var, "true")
@@ -399,13 +402,12 @@ class TestCapabilityRegistry:
         )
         assert effective_capabilities() == frozenset({CapabilityId.COMPANY_WIKI})
 
-        # Batch 3: five research connector capabilities are decoupled from RESEARCHDATA_BRIDGE
+        # Batch 3 + Batch 4: decoupled research connector capabilities run without RESEARCHDATA_BRIDGE
         for cap in decoupled_research_caps:
             monkeypatch.setenv(CAPABILITY_SPECS[cap].env_var, "true")
         caps_research_only = effective_capabilities()
         assert CapabilityId.RESEARCHDATA_BRIDGE not in caps_research_only
         assert set(decoupled_research_caps).issubset(caps_research_only)
-        assert CapabilityId.ALPHAENGINE not in caps_research_only
         assert CapabilityId.FEISHU_DOCS not in caps_research_only
         for cap in decoupled_research_caps:
             monkeypatch.delenv(CAPABILITY_SPECS[cap].env_var, raising=False)
@@ -433,7 +435,7 @@ class TestCapabilityRegistry:
         )
         caps_no_storage = effective_capabilities()
         assert CapabilityId.TRANSCRIPTION not in caps_no_storage
-        assert CapabilityId.ALPHAENGINE in caps_no_storage
+        assert CapabilityId.FEISHU_DOCS in caps_no_storage
 
         for ch in (
             CapabilityId.CHANNEL_FEISHU,

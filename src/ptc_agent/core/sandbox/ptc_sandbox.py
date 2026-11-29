@@ -24,6 +24,7 @@ from ptc_agent.core.sandbox.platform_secrets import (
 from ptc_agent.core.sandbox.providers import create_provider
 from ptc_agent.core.sandbox.providers._image_recipe import builtin_mcp_packages
 from ptc_agent.core.sandbox.jobs import (
+    Arrival,
     Ended,
     Failed,
     JobContext,
@@ -145,12 +146,9 @@ class PTCSandbox:
         self._tool_refresh_lock = asyncio.Lock()
         self._download_semaphore = asyncio.Semaphore(4)
 
-        # Per-port sessions for preview servers (port → (session_id, cmd_id))
-        self._preview_sessions: dict[int, tuple[str, str]] = {}
-        # The workspace that started each locally tracked preview. A computer
-        # serves several workspaces, so a sibling must not inherit or replace
-        # the process merely because it asked for the same port.
-        self._preview_owners: dict[int, str] = {}
+        # The preview session this process started on each port, for its logs
+        # and its stop. Whose a port is, the machine's session list says.
+        self._preview_sessions: dict[int, str] = {}
         # Per-port locks to serialize start_and_get_preview_url (avoids races)
         self._preview_locks: dict[int, asyncio.Lock] = {}
 
@@ -1107,7 +1105,7 @@ class PTCSandbox:
         try:
             if self.runtime:
                 # Clean up preview sessions; deleting the sandbox ends the rest
-                for sid in dict.fromkeys(sid for sid, _ in self._preview_sessions.values()):
+                for sid in dict.fromkeys(self._preview_sessions.values()):
                     try:
                         await self._runtime_call(
                             self.runtime.delete_session, sid,
@@ -1116,7 +1114,6 @@ class PTCSandbox:
                     except Exception:
                         logger.debug("Failed to delete session", session_id=sid)
                 self._preview_sessions.clear()
-                self._preview_owners.clear()
 
                 if self._kept_for_salvage:
                     logger.info(
@@ -1359,6 +1356,7 @@ class PTCSandbox:
         working_dir: str | None = None,
         wait_s: float | None,
         context: JobContext = JobContext(),
+        until: Arrival | None = None,
     ) -> JobOutcome:
         return await _execution.start_bash_job(
             self,
@@ -1366,6 +1364,7 @@ class PTCSandbox:
             working_dir=working_dir,
             wait_s=wait_s,
             context=context,
+            until=until,
         )
 
     async def run_foreground(self, spec: JobSpec, timeout: int) -> Ended | Failed:
@@ -1377,16 +1376,23 @@ class PTCSandbox:
         *,
         wait_s: float | None,
         context: JobContext = JobContext(),
+        until: Arrival | None = None,
     ) -> JobOutcome:
         return await _execution.start_code_job(
             self,
             code,
             wait_s=wait_s,
             context=context,
+            until=until,
         )
 
-    async def continue_job(self, outcome: Running, wait_s: float | None) -> JobOutcome:
-        return await _execution.continue_job(self, outcome, wait_s)
+    async def continue_job(
+        self, outcome: Running, wait_s: float | None, *, until: Arrival | None = None
+    ) -> JobOutcome:
+        return await _execution.continue_job(self, outcome, wait_s, until=until)
+
+    async def watch_job(self, outcome: Running) -> None:
+        await _execution.watch_job(self, outcome)
 
     async def read_ended_job(self, outcome: Running) -> JobOutcome:
         return await _execution.read_ended_job(self, outcome)

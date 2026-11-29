@@ -48,6 +48,11 @@ COVERED_BRIDGE_CALLER_FILES: set[str] = {
 }
 
 DOCUMENTED_TOOLS_CALL_EXCEPTIONS: dict[str, str] = {
+    "scripts/dalton/research_runtime/host_connectors/alphaengine.py": (
+        "Research host AlphaEngine connector (research bridge batch 4) forwarding native "
+        "AlphaEngine MCP tools to the local upstream server; it serves the host route "
+        "/mcp/alphaengine and is not an external caller of the bridge route contract."
+    ),
     "scripts/dalton/ai_finance/alphaengine_earnings_ai_scan.py": (
         "Optional explicit-URL transport calls native AlphaEngine MCP tools "
         "auth_status/search_library/get_document, without bridge route arguments. "

@@ -18,7 +18,7 @@ import type { Computer, ComputersResponse, Workspace, WorkspacesResponse } from 
 import { useComputerFolders } from '@/pages/ChatAgent/hooks/useComputerFolders';
 import { useComputerFoldersReady } from '@/pages/ChatAgent/hooks/useComputerFoldersReady';
 import { useFileDeepLink } from '@/pages/ChatAgent/components/chatView/useFileDeepLink';
-import { usePanelLinkOpen } from '@/pages/ChatAgent/components/chatView/usePanelLinks';
+import { usePanelLinkOpen, usePanelOpen } from '@/pages/ChatAgent/components/chatView/usePanelLinks';
 import type { UnsequencedTarget } from '@/pages/ChatAgent/components/filePanel/types';
 import { normalizeAgentPath } from '@/pages/ChatAgent/utils/agentPaths';
 
@@ -99,14 +99,14 @@ function DeepLinkHarness({
   const [override, setOverride] = useState<string | null>(null);
   const [target, setTarget] = useState<UnsequencedTarget | null>(null);
 
-  const openFile = usePanelLinkOpen({
+  const openPanel = usePanelOpen({
     workspaceId,
-    folders,
     override,
     setOverride,
     land: setTarget,
     leave: (go) => go(),
   });
+  const openFile = usePanelLinkOpen(openPanel, folders);
 
   useFileDeepLink(true, workspaceId, openFile, foldersReady);
 

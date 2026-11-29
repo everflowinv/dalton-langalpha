@@ -19,6 +19,31 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 _DEFAULT_CODE_ROOT = Path(__file__).resolve().parent.parent
+_LEGACY_SHARED_MOD = None
+
+
+def _get_legacy_shared():
+    global _LEGACY_SHARED_MOD
+    if _LEGACY_SHARED_MOD is not None:
+        return _LEGACY_SHARED_MOD
+    candidates = [
+        _DEFAULT_CODE_ROOT,
+        Path(os.environ["DALTON_RESEARCH_CODE"]).expanduser().resolve()
+        if os.environ.get("DALTON_RESEARCH_CODE", "").strip()
+        else None,
+        Path.cwd() / "scripts" / "dalton" / "research_runtime",
+    ]
+    for cand in candidates:
+        if cand is not None and (cand / "legacy_shared.py").is_file():
+            if str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+            break
+    try:
+        from scripts.dalton.research_runtime import legacy_shared as mod
+    except ImportError:
+        import legacy_shared as mod  # type: ignore[no-redef]
+    _LEGACY_SHARED_MOD = mod
+    return mod
 
 
 def _resolve_research_roots(default_code_root: Path = _DEFAULT_CODE_ROOT) -> tuple[Path, Path]:
@@ -494,8 +519,50 @@ def native_request(route, args, execute_request=False):
         if "error" in message:
             return {"ok": False, "status": "error", "error": message["error"], **result}
         payload = message["result"]
+        if rid == "alphaengine":
+            verdict = _get_legacy_shared().inspect_alphaengine_upstream_result(payload)
+            if not verdict["ok"]:
+                err_out = {
+                    "ok": False,
+                    "status": verdict["status"] or "error",
+                    "error_code": verdict["error_code"],
+                    "error": verdict["error_message"],
+                    "data": payload,
+                    **result,
+                }
+                if verdict.get("status_code") is not None:
+                    err_out["status_code"] = verdict["status_code"]
+                if verdict.get("breaker_reason"):
+                    err_out["breaker_reason"] = verdict["breaker_reason"]
+                return err_out
+            return {"ok": True, "status": "ok", "data": payload, **result}
         ok = not payload.get("isError", False)
         return {"ok": ok, "status": "ok" if ok else "error", "data": payload, **result}
+    except urllib.error.HTTPError as exc:
+        if rid == "alphaengine":
+            raw_err = ""
+            try:
+                raw_err = exc.read().decode("utf-8", errors="replace")
+            except OSError:
+                pass
+            verdict = _get_legacy_shared().inspect_alphaengine_upstream_result(
+                None,
+                http_status_code=exc.code,
+                raw_text=raw_err,
+            )
+            err_http = {
+                "ok": False,
+                "status": verdict["status"] or "error",
+                "error_code": verdict["error_code"],
+                "error": verdict["error_message"],
+                "status_code": exc.code,
+                **result,
+            }
+            if verdict.get("breaker_reason"):
+                err_http["breaker_reason"] = verdict["breaker_reason"]
+            return err_http
+        return {"ok": False, "status": "error", "error": type(exc).__name__,
+                "hint": "检查原有本地 MCP 服务及登录状态；本入口未切换数据源。", **result}
     except (OSError, ValueError, KeyError, IndexError, http.client.HTTPException) as exc:
         return {"ok": False, "status": "error", "error": type(exc).__name__,
                 "hint": "检查原有本地 MCP 服务及登录状态；本入口未切换数据源。", **result}
@@ -503,34 +570,12 @@ def native_request(route, args, execute_request=False):
 
 def _name_variants(name):
     """公司全称 → 去掉法律后缀的名称和核心名（Amazon.com, Inc. → Amazon.com / Amazon）。"""
-    legal = re.sub(r"(?:[,.]?\s+(?:Corporation|Corp|Incorporated|Inc|Ltd|Limited|Co|Company|PLC|S\.?A|N\.?V|AG|SE)\.?)+$",
-                   "", name, flags=re.I).strip(" ,.")
-    core = re.sub(r"(?:\.com|\s+(?:Holdings?|Group|Platforms|Technologies|Technology)\b.*)$", "", legal, flags=re.I).strip()
-    return [n for n in dict.fromkeys((legal, core)) if n]
+    return _get_legacy_shared().name_variants(name)
 
 
 def _ticker_company_name(ticker):
     """ticker → 公司名：先 yfinance（12 秒上限），再 13F 名称表；都没有返回 None。"""
-    from concurrent.futures import ThreadPoolExecutor
-    def lookup():
-        import yfinance as yf
-        info = yf.Ticker(ticker).get_info()
-        return info.get("longName") or info.get("shortName")
-    pool = ThreadPoolExecutor(max_workers=1)
-    try:
-        name = pool.submit(lookup).result(timeout=12)
-        if name:
-            return name
-    except Exception:
-        pass
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
-    try:
-        table = json.loads((ROOT / "skills/13f-tracker/scripts/name_to_ticker.json").read_text())
-        hits = [k for k, v in table.items() if v == ticker.upper()]
-        return min(hits, key=len).title() if hits else None
-    except (OSError, ValueError):
-        return None
+    return _get_legacy_shared().ticker_company_name(ticker, code_root=ROOT)
 
 
 def _page_error_text(raw):
@@ -561,23 +606,42 @@ def _page_error_text(raw):
 def fetch_transcripts(reg, args, fallback_cmd):
     """只用 AlphaEngine 业绩会稿（roic.ai 已停用）；只返回清单，正文按 doc_id 另行读取。"""
     ae_route = next(r for r in reg["routes"] if r["id"] == "alphaengine")
-    query_names = [n.strip() for n in re.split(r"[|,，/]", args.query or "") if n.strip()]
-    names = [args.ticker] + query_names
     # 稿件标题多写公司英文名（GOOGL 的稿叫 Alphabet Q2 2026，腾讯的叫 Tencent Q2 2026），
-    # 只按 ticker 或中文名比对标题会漏掉，所以总是补上解析出的公司名。
-    resolved = _ticker_company_name(args.ticker)
-    if resolved:
-        names += [n for n in _name_variants(resolved) if n.upper() not in {x.upper() for x in names}]
+    # 只按 ticker 或中文名比对标题会漏掉，所以总是补上解析出的公司名（yfinance 优先、13F 兜底，默认检索词沿用 names[-1]）。
+    names, search_query = _get_legacy_shared().resolve_transcript_names_and_query(
+        args.ticker,
+        args.query or "",
+        code_root=ROOT,
+        company_name_resolver=_ticker_company_name,
+    )
     # 不给窗口时默认近 400 天：按相关性排序会把旧季度排在前面（GOOGL 曾只返回 2024 年的稿）。
     end = args.end or latest_today().isoformat()
     start = args.start or date.fromordinal(date.fromisoformat(end).toordinal() - 400).isoformat()
-    ae_args = argparse.Namespace(operation="search_library", query=" ".join(query_names) or names[-1],
+    ae_args = argparse.Namespace(operation="search_library", query=search_query,
                                  start=start, end=end, limit=50, timeout=args.timeout,
                                  params_json=json.dumps({"type_ids": [TRANSCRIPT_TYPE_ID], "include_snippets": False}))
     items, cursors, warnings, page_errors = [], set(), [], []
+    pages_succeeded = 0
+    cursor = None
+    last_page_cursor = None
     for page in range(10):
         primary = native_request(ae_route, ae_args, True)
+        if primary.get("ok") and isinstance(primary.get("data"), dict):
+            verdict = _get_legacy_shared().inspect_alphaengine_upstream_result(primary["data"])
+            if not verdict["ok"]:
+                primary = {
+                    **primary,
+                    "ok": False,
+                    "status": verdict["status"] or "error",
+                    "error_code": verdict["error_code"],
+                    "error": primary.get("error") or verdict["error_message"],
+                }
+                if verdict.get("status_code") is not None:
+                    primary["status_code"] = verdict["status_code"]
+                if verdict.get("breaker_reason"):
+                    primary["breaker_reason"] = verdict["breaker_reason"]
         if not primary.get("ok"):
+            last_page_cursor = None
             page_err = primary.get("error") or "".join(
                 c.get("text", "") for c in (primary.get("data") or {}).get("content", [])
             )
@@ -597,31 +661,41 @@ def fetch_transcripts(reg, args, fallback_cmd):
                     "error": str(page_err or primary.get("status") or "alphaengine_error"),
                 }
             )
-            if items:
+            if items or pages_succeeded > 0:
                 warnings.append("后续检索页失败，当前结果不完整")
             break
+        pages_succeeded += 1
         payload = (primary.get("data") or {}).get("structuredContent") or {}
         items.extend(payload.get("results") or [])
+        nxt_cursor = payload.get("cursor")
+        last_page_cursor = str(nxt_cursor) if isinstance(nxt_cursor, str) and nxt_cursor else None
         if not payload.get("has_more"):
             break
-        cursor = payload.get("cursor")
-        if not cursor or cursor in cursors or page == 9:
+        if not nxt_cursor or nxt_cursor in cursors or page == 9:
             warnings.append("检索尚有后续页；请缩小日期窗口或通过 alphaengine cursor 继续检索")
             break
-        cursors.add(cursor)
+        cursors.add(nxt_cursor)
+        cursor = nxt_cursor
         params = json.loads(ae_args.params_json)
-        params["cursor"] = cursor
+        params["cursor"] = nxt_cursor
         ae_args.params_json = json.dumps(params)
-    coverage = {"pages_scanned": page + 1, "records_scanned": len(items),
-                "complete": not warnings and bool(primary.get("ok")), "warnings": warnings}
-    if page_errors:
-        coverage["page_errors"] = page_errors
-    if warnings:
-        continuation = json.loads(ae_args.params_json)
-        if primary.get("ok") and payload.get("cursor"):
-            continuation["cursor"] = payload["cursor"]
-        coverage["continuation_params"] = {**continuation, "query": ae_args.query,
-                                            "date_from": start, "date_to": end, "sort": "relevance", "limit": 50}
+    coverage = _get_legacy_shared().build_transcript_coverage(
+        pages_scanned=page + 1,
+        pages_succeeded=pages_succeeded,
+        records_scanned=len(items),
+        last_ok=bool(primary.get("ok")),
+        warnings=warnings,
+        page_errors=page_errors,
+        query=ae_args.query,
+        date_from=start,
+        date_to=end,
+        cursor=cursor,
+        last_page_cursor=last_page_cursor,
+        type_id=TRANSCRIPT_TYPE_ID,
+        limit=50,
+        base_continuation=json.loads(ae_args.params_json),
+    )
+    warnings = list(coverage.get("warnings") or [])
     # 标题须含名称；只看 companies 标签会把错标的他家电话会（如 SEA 标成 Meta）带进来。
     # 名称后紧跟季度/年份/业绩字样算紧匹配；有紧匹配就丢掉宽松匹配（Apple Hospitality REIT、Tencent Music）。
     alt = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
@@ -665,12 +739,33 @@ def fetch_transcripts(reg, args, fallback_cmd):
         c.get("text", "") for c in (primary.get("data") or {}).get("content", []))[:300] or None
     # roic.ai 自 2026-08 整站 403，已停用兜底：AlphaEngine 无结果就如实返回。
     reason = "alphaengine_no_match" if primary.get("ok") else "alphaengine_error"
-    return {"ok": False, "status": "no_match" if primary.get("ok") else "error", "data": {
-        "ok": False, "source": "alphaengine", "reason": reason, "alphaengine_error": error_text,
-        "names_tried": names, "coverage": coverage}, "hint": "AlphaEngine 无匹配：query 传公司全称或中文名（可用 | 分隔多个）重试，扩大 start/end，或改查 IR webcast / 8-K Ex-99。"}
+    data_fail = {
+        "ok": False,
+        "source": "alphaengine",
+        "reason": reason,
+        "alphaengine_error": error_text,
+        "names_tried": names,
+        "coverage": coverage,
+    }
+    if page_errors:
+        data_fail["page_errors"] = page_errors
+    out_fail = {
+        "ok": False,
+        "status": "no_match" if primary.get("ok") else "error",
+        "coverage": coverage,
+        "data": data_fail,
+        "hint": (
+            "后续检索页失败，未能扫完全量；请将 coverage.continuation_params 交给 research(route='alphaengine', operation='search_library', ...) 重试续查。"
+            if (not primary.get("ok") and pages_succeeded > 0 and coverage.get("continuation_params"))
+            else "AlphaEngine 无匹配：query 传公司全称或中文名（可用 | 分隔多个）重试，扩大 start/end，或改查 IR webcast / 8-K Ex-99。"
+        ),
+    }
+    if page_errors:
+        out_fail["page_errors"] = page_errors
+    return out_fail
 
 
-def execute(cmd, timeout):
+def execute(cmd, timeout, *, route_id=None, ticker=""):
     eff_timeout = _effective_timeout_s(timeout)
     internal_call = _is_bridge_internal_call()
     proc = subprocess.Popen(
@@ -704,6 +799,13 @@ def execute(cmd, timeout):
                     pass
                 proc.communicate()
         return {"ok": False, "status": "timeout", "error": f"超过 {eff_timeout:.1f} 秒，已停止取数进程组", "hint": "缩小窗口或按底层 skill 的 self-test 排查。"}
+    if route_id in ("cn-hk", "estimates"):
+        return _get_legacy_shared().normalize_financial_script_output(
+            proc.returncode,
+            out,
+            route=route_id,
+            ticker=str(ticker or ""),
+        )
     try:
         payload = json.loads(out)
     except json.JSONDecodeError:
@@ -829,7 +931,10 @@ def main(argv=None):
                             exec_timeout = min(exec_timeout, rem_s + 5.0)
                         elif extra_p.get("deadline_s") is not None:
                             exec_timeout = min(exec_timeout, float(extra_p["deadline_s"]) + 5.0)
-                result.update(execute(cmd, exec_timeout), executed=True)
+                result.update(
+                    execute(cmd, exec_timeout, route_id=route["id"], ticker=str(args.ticker or "")),
+                    executed=True,
+                )
             elif route["id"] in NATIVE_SOURCES:
                 result.update(native_request(route, args, args.command == "fetch"), executed=args.command == "fetch")
             elif not cmd and route["id"] != "transcript":

@@ -1,6 +1,6 @@
 """Extended-hours quote enrichment and formatting helpers for Dalton (extended-hours-quotes).
 
-Populates ginlix-data-compatible extended-hours fields on yfinance snapshots
+Populates langalpha-data-compatible extended-hours fields on yfinance snapshots
 from ``ticker.info`` when our own exchange calendar places the US equity in
 pre-market or between the regular close and the next pre-market open (with
 strict trade-time validation and graceful fallback to regular-only on any
@@ -191,7 +191,7 @@ def enrich_yfinance_snapshot_extended_hours(
             # In pre-market, Yahoo's fast_info.lastPrice (price) is the most
             # recent regular close (yesterday's close). Align previous_close,
             # price, and regular_close to that close so early_trading_change is
-            # anchored against previous_close identically to ginlix-data.
+            # anchored against previous_close identically to langalpha-data.
             settled_close = price
             early_change = pre_price - settled_close
             early_pct = (early_change / settled_close) * 100.0

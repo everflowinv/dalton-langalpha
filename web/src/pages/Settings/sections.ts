@@ -227,6 +227,8 @@ export const SETTINGS = {
   guides: { section: 'general', anchor: 'guides', labelKey: 'onboarding.settings.sectionTitle', descKey: 'onboarding.settings.description' },
   theme: { section: 'general', anchor: 'theme', labelKey: 'settings:themeMode', descKey: 'settings:themeDesc', alsoKeys: ['settings:theme'] },
   fontSize: { section: 'general', anchor: 'font-size', labelKey: 'settings:fontSize', descKey: 'settings:fontSizeDesc' },
+  // DALTON-HOOK(settings-reorg): surface page_tabs toggle in General > Display while Experiments stays hidden
+  pageTabs: { section: 'general', anchor: 'page-tabs', labelKey: 'settings:pageTabs', descKey: 'settings:pageTabsDesc', keywords: '顶部页面标签 页面标签 标签栏 page tabs top tabs' },
   cardStyle: { section: 'general', anchor: 'card-style', labelKey: 'settings:cardStyle', descKey: 'settings:cardStyleDesc', keywords: '卡片样式 card style' },
   notifyTurn: { section: 'general', anchor: 'notify-turn', labelKey: 'settings:desktop.notifyTurn', descKey: 'settings:desktop.notifyTurnDesc', desktopOnly: true, alsoKeys: ['settings:desktop.notificationsGroup'] },
   notifyNeedsInput: { section: 'general', anchor: 'notify-needs-input', labelKey: 'settings:desktop.notifyNeedsInput', descKey: 'settings:desktop.notifyNeedsInputDesc', desktopOnly: true, alsoKeys: ['settings:desktop.notificationsGroup'] },

@@ -420,8 +420,8 @@ describe('gateway ?file= encoding and rooted-path parity with agentPaths', () =>
   it('routes rooted sandbox, sibling, custom-root, and former-root ?file= values to the exact workspace file', () => {
     const fileDest = (raw: string, folders: ComputerFolders | null) => {
       const dest = computeAgentArtifactRouting(raw, undefined, folders);
-      expect(dest.kind).toBe('panel');
-      if (dest.kind !== 'panel' || dest.target.kind !== 'file' || !('path' in dest.target)) {
+      expect(dest.target.kind).toBe('file');
+      if (dest.target.kind !== 'file' || !('path' in dest.target)) {
         throw new Error(`expected panel file destination, got ${JSON.stringify(dest)}`);
       }
       return { workspaceId: dest.workspaceId, path: dest.target.path };

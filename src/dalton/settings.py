@@ -1729,10 +1729,11 @@ def resolve_connector_env_defaults(
 ) -> dict[str, str]:
     """Return deployment-profile default service URLs for split connector services.
 
-    - ``DeploymentProfile.CORE``: standalone Compose service DNS names on ``core_internal`` / ``sandbox-net``.
+    - ``DeploymentProfile.CORE``: standalone Compose service DNS names on ``core_internal`` / ``sandbox-net``,
+      and empty ``DALTON_DISCORD_BRIDGE_MCP_URL`` (Core runs without the host legacy bridge until Phase 3).
     - ``DeploymentProfile.EVERFLOW``: keeps legacy bridge defaults until explicit cutover sets
       ``DALTON_TRANSCRIPTION_SERVICE_URL`` / ``DALTON_RESEARCH_HOST_URL`` in ``.env`` (never hardcodes
-      ``:8951`` in Everflow).
+      ``:8951`` in Everflow), and defaults ``DALTON_DISCORD_BRIDGE_MCP_URL`` to the host bridge ``/mcp``.
     """
     active = resolve_profile() if profile is None else profile
     if active is DeploymentProfile.CORE:
@@ -1740,10 +1741,49 @@ def resolve_connector_env_defaults(
             "DALTON_TRANSCRIPTION_SERVICE_URL": "http://transcription:8965",
             "DALTON_RESEARCH_HOST_URL": "http://research-host:8951",
             "DALTON_RESEARCH_HOST_BASE_URL": "http://research-host:8951",
+            "DALTON_DISCORD_BRIDGE_MCP_URL": "",
         }
     return {
         "DALTON_TRANSCRIPTION_SERVICE_URL": "http://host.docker.internal:8960",
+        "DALTON_DISCORD_BRIDGE_MCP_URL": "http://host.docker.internal:8960/mcp",
     }
+
+
+def is_valid_http_url(raw_url: str | None) -> bool:
+    """Return True iff ``raw_url`` is a non-empty ``http://`` or ``https://`` URL with a hostname."""
+    from urllib.parse import urlparse
+
+    cleaned = str(raw_url or "").strip()
+    if not cleaned or (cleaned.startswith("${") and cleaned.endswith("}")):
+        return False
+    parsed = urlparse(cleaned)
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
+
+
+def get_dalton_discord_bridge_mcp_url(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Return effective ``DALTON_DISCORD_BRIDGE_MCP_URL`` merged with profile defaults.
+
+    - Explicit non-empty ``DALTON_DISCORD_BRIDGE_MCP_URL`` in env wins (trimmed).
+    - If unset/empty: Everflow defaults to ``http://host.docker.internal:8960/mcp``;
+      Standalone Core defaults to ``""`` (disabling the transition history plugin).
+    """
+    env = os.environ if environ is None else environ
+    active = (
+        resolve_profile(
+            app_env=env.get("APP_ENV", "") if environ is not None else None,
+            dalton_profile=env.get("DALTON_PROFILE", "") if environ is not None else None,
+        )
+        if profile is None
+        else profile
+    )
+    explicit = str(env.get("DALTON_DISCORD_BRIDGE_MCP_URL") or "").strip()
+    if explicit and not (explicit.startswith("${") and explicit.endswith("}")):
+        return explicit
+    return resolve_connector_env_defaults(active).get("DALTON_DISCORD_BRIDGE_MCP_URL", "")
 
 
 def get_dalton_research_host_base_url(host: str | None = None) -> str:

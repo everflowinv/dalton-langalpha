@@ -716,6 +716,7 @@ def check_loopback_ports_caddy_adapt_and_custom_tls(ctx: _lib.ComposeContext) ->
         _lib.oss_owner_headers(ctx).get(_lib.OWNER_HEADER_NAME)
         or secrets.token_hex(32)
     )
+    _lib.record_runtime_secret("B6_GUARD_OWNER_SECRET", guard_owner_secret)
     guard_redact_env = {**ctx.env, _lib.OWNER_SECRET_ENV_KEY: guard_owner_secret}
     guard_shell_env = os.environ.copy()
     guard_shell_env["DALTON_EDGE_TLS_BIND"] = "0.0.0.0"
@@ -2805,7 +2806,9 @@ def main() -> int:
             btmp_path = Path(btmp)
             backups_root = btmp_path / "backups"
             passphrase_file = btmp_path / "backup.pass"
-            passphrase_file.write_text("b6-ci-ephemeral-passphrase-0123456789\n", encoding="utf-8")
+            b6_passphrase = "b6-ci-ephemeral-passphrase-0123456789"
+            _lib.record_runtime_secret("B6_BACKUP_PASSPHRASE", b6_passphrase)
+            passphrase_file.write_text(f"{b6_passphrase}\n", encoding="utf-8")
             os.chmod(passphrase_file, 0o600)
 
             latest_backup = check_backup_script(ctx, backups_root, passphrase_file, ca_pem)

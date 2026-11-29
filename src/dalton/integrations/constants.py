@@ -35,6 +35,9 @@ GOOGLE_SCOPE_CALENDAR_EVENTS_RO = (
     "https://www.googleapis.com/auth/calendar.events.readonly"
 )
 GOOGLE_SCOPE_CALENDAR_EVENTS = "https://www.googleapis.com/auth/calendar.events"
+GOOGLE_SCOPE_CALENDAR_EVENTS_OWNED = (
+    "https://www.googleapis.com/auth/calendar.events.owned"
+)
 GOOGLE_SCOPE_CALENDAR_READONLY = (
     "https://www.googleapis.com/auth/calendar.readonly"
 )
@@ -54,13 +57,38 @@ GOOGLE_CALENDAR_MIN_SCOPES: tuple[str, ...] = (
 GOOGLE_CALENDAR_WRITE_SCOPES: frozenset[str] = frozenset(
     {
         GOOGLE_SCOPE_CALENDAR_EVENTS,
+        GOOGLE_SCOPE_CALENDAR_EVENTS_OWNED,
         GOOGLE_SCOPE_CALENDAR_FULL,
     }
 )
 
 
+def parse_oauth_scope_tokens(scopes: str | Collection[str] | None) -> list[str]:
+    """Normalize a space/comma-delimited scope string or collection into unique tokens."""
+    if not scopes:
+        return []
+    if isinstance(scopes, str):
+        raw_items = scopes.replace(",", " ").split()
+    else:
+        raw_items = [str(s) for s in scopes]
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw_items:
+        cleaned = item.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
+
+
+def has_google_calendar_event_write_scope(scopes: str | Collection[str] | None) -> bool:
+    """Return True if ``scopes`` includes a Google Calendar event write scope."""
+    tokens = parse_oauth_scope_tokens(scopes)
+    return any(s in GOOGLE_CALENDAR_WRITE_SCOPES for s in tokens)
+
+
 def is_google_calendar_write_scope(scope: str) -> bool:
-    """Return True if ``scope`` is a Google Calendar write or full-access scope."""
+    """Return True if ``scope`` is any non-readonly Google Calendar scope (used for stripping)."""
     cleaned = str(scope or "").strip()
     if cleaned in GOOGLE_CALENDAR_WRITE_SCOPES:
         return True
@@ -89,6 +117,7 @@ SCOPE_EQUIVALENTS: dict[str, frozenset[str]] = {
         {
             GOOGLE_SCOPE_CALENDAR_EVENTS_RO,
             GOOGLE_SCOPE_CALENDAR_EVENTS,
+            GOOGLE_SCOPE_CALENDAR_EVENTS_OWNED,
             GOOGLE_SCOPE_CALENDAR_READONLY,
             GOOGLE_SCOPE_CALENDAR_FULL,
         }
@@ -193,7 +222,7 @@ PERSONAL_INTEGRATION_CONNECTOR_SPECS: tuple[PersonalIntegrationConnectorSpec, ..
         callback_path=GOOGLE_OAUTH_CALLBACK_PATH,
         min_required_scopes=GOOGLE_CALENDAR_MIN_SCOPES,
         default_scopes=GOOGLE_IDENTITY_SCOPES + GOOGLE_CALENDAR_MIN_SCOPES,
-        optional_scopes=(),
+        optional_scopes=(GOOGLE_SCOPE_CALENDAR_EVENTS,),
         events_path=None,
     ),
     PersonalIntegrationConnectorSpec(
@@ -291,11 +320,13 @@ __all__ = [
     "FEISHU_REVOKED_EVENT_TYPE",
     "FEISHU_SCOPE_OFFLINE_ACCESS",
     "GOOGLE_CALENDAR_MIN_SCOPES",
+    "GOOGLE_CALENDAR_WRITE_SCOPES",
     "GOOGLE_GMAIL_DRAFT_SCOPES",
     "GOOGLE_GMAIL_MIN_SCOPES",
     "GOOGLE_IDENTITY_SCOPES",
     "GOOGLE_OAUTH_CALLBACK_PATH",
     "GOOGLE_SCOPE_CALENDAR_EVENTS",
+    "GOOGLE_SCOPE_CALENDAR_EVENTS_OWNED",
     "GOOGLE_SCOPE_CALENDAR_EVENTS_RO",
     "GOOGLE_SCOPE_CALENDAR_FULL",
     "GOOGLE_SCOPE_CALENDAR_LIST_RO",
@@ -314,5 +345,8 @@ __all__ = [
     "build_feishu_integration_events_url",
     "build_integration_redirect_uri",
     "get_connector_spec",
+    "has_google_calendar_event_write_scope",
+    "is_google_calendar_write_scope",
+    "parse_oauth_scope_tokens",
     "scope_satisfied",
 ]

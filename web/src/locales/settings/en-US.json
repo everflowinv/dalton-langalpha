@@ -90,7 +90,7 @@
   "composerTrayAbove": "Above",
   "composerTrayInside": "Inside",
   "toolCallLayout": "Tool calls",
-  "toolCallLayoutDesc": "Show each step as a row, or try the new status line: one line that names the current step.",
+  "toolCallLayoutDesc": "Show one line that names the current step, or each step as a row.",
   "toolCallLayoutRows": "Rows",
   "toolCallLayoutStatus": "Status line",
   "tradingPermission": {
@@ -381,6 +381,8 @@
   "displayGroup": "Display",
   "themeDesc": "Light or dark. Auto follows your system setting.",
   "fontSizeDesc": "Scales the text across the app on this device.",
+  "pageTabs": "Top page tabs",
+  "pageTabsDesc": "Show open pages as tabs along the top of the window for switching between chats, market views, and the dashboard.",
   "repliesGroup": "While the agent replies",
   "composerGroup": "Composer",
   "artifacts": {

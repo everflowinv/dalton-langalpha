@@ -7,12 +7,13 @@ from uuid import UUID, uuid4
 
 import asyncio
 
-from fastapi import Depends, Header, HTTPException, Query, Request  # DALTON-HOOK(share-redaction)
+from fastapi import Depends, Header, HTTPException, Path, Query, Request  # DALTON-HOOK(share-redaction)
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from ptc_agent.config.agent import RunModel
 from src.config.settings import get_sse_keepalive_interval
 from src.dalton.llm.run_model import adopted_run_llm_model  # DALTON-HOOK(antigravity-series)
-from src.llms.model_identity import client_effort
+from src.server.services.llm.subagents import run_effort
 from src.server.utils.api import (
     CurrentUserId,
     database_unavailable,
@@ -52,6 +53,7 @@ from src.server.dependencies.principal import (
     Principal,
     ReadUserId,
     RunPrincipal,
+    RunUserId,
     stamp_origin,
 )
 from src.server.services.platform_client import quota_service_unavailable
@@ -1257,7 +1259,8 @@ async def _handle_send_message(
         user_id=user_id,
         workspace_id=workspace_id,
         model=_model,
-        effort=client_effort(getattr(config, "llm_client", None)),
+        effort=run_effort(getattr(config, "llm_client", None), _model),
+        runs_on=getattr(config, "runs_on", None),
         # DALTON-HOOK(chat-large-upload): release preclaimed uploads if priming exits early
         upload_claim_key=upload_claim_key,
     )
@@ -1274,13 +1277,15 @@ async def _prime_dispatch(
     workspace_id: str,
     model: str,
     effort: str | None = None,
+    runs_on: RunModel | None = None,
     # DALTON-HOOK(chat-large-upload): release preclaimed uploads if priming exits before entering gen
     upload_claim_key: str | None = None,
 ) -> JSONResponse:
     """Drive a background dispatch's turn to its START, answer with the run,
     the workspace, the model and the level it sends that the turn resolved
     to (None for a model with no levels: the ladder may have stepped a named
-    effort down), then drain ``gen`` in the background.
+    effort down), then drain ``gen`` in the background. ``runs_on`` is the
+    turn's model as a run's card names it, for the hand-off's card.
 
     Every exit that does not hand ``gen`` to that drain releases ``scope``'s
     slot.
@@ -1517,6 +1522,7 @@ async def _prime_dispatch(
         "workspace_id": workspace_id,
         "llm_model": model,
         "reasoning_effort": effort,
+        "runs_on": runs_on,
     })
 
 
@@ -2202,6 +2208,29 @@ async def cancel_thread(
     if principal.computer_id is not None:
         return await cancel_workflow(thread_id, target, by="agent")
     return await cancel_workflow(thread_id, target)
+
+
+@router.post("/{thread_id}/steers/{request_key}/send-now")
+async def send_steer_now(
+    thread_id: str,
+    request_key: Annotated[str, Path(pattern=r"^[A-Za-z0-9_-]{1,64}$")],
+    x_user_id: RunUserId,
+):
+    """Send a queued message now: a command the agent waits on moves to the
+    background, however busy it is, and nothing is stopped. ``sent_now`` is
+    false once the message was read or settled, which leaves nothing to do."""
+    # DALTON-HOOK(colleague-dispatch): verify current workspace write permission before updating queued steer
+    meta = await get_thread_auth_meta(thread_id)
+    if meta is not None and meta["user_id"] != x_user_id:
+        await _authorize_foreign_thread_write(thread_id, x_user_id, meta)
+    else:
+        await thread_access(thread_id, x_user_id, meta=meta)
+        from src.server.services.forks.service import check_colleague_workspace_write
+
+        await check_colleague_workspace_write(meta, x_user_id)
+    from src.server.services.runs.admission import send_steer_now as mark_send_now
+
+    return {"sent_now": await mark_send_now(thread_id, request_key, x_user_id)}
 
 
 @router.post("/{thread_id}/summarize", status_code=200)

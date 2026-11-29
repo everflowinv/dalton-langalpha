@@ -1712,9 +1712,11 @@ async def _resolve_thread_ranges(
     """Compute ``{thread_id: (min_turn, max_turn)}`` from ledger snapshot + unpurged touches."""
     ranges: dict[str, tuple[int, int]] = {}
     for tid, val in (ledger.purged_max_turn_by_thread or {}).items():
+        if str(tid).startswith("_"):
+            continue
         if isinstance(val, Mapping) and "min_turn" in val and "max_turn" in val:
             ranges[str(tid)] = (int(val["min_turn"]), int(val["max_turn"]))
-        elif isinstance(val, int):
+        elif isinstance(val, int) and not isinstance(val, bool):
             ranges[str(tid)] = (0, int(val))
 
     # Fill in min_turn from unpurged touches if any entry only stored an int max_turn

@@ -3475,3 +3475,17 @@ def test_guard_fails_on_unregistered_desktop_notification_kind(tmp_path: Path):
             source="fake desktopSettings.js",
         )
     assert "desktop.notifications.unregistered_desktop_alert" in str(exc_info.value)
+
+
+def test_page_tabs_setting_registered_for_both_profiles():
+    """sync15a r2 #2: Top page tabs toggle in General settings is registered in
+    ``settings_registry.yaml`` for both everflow and core profiles."""
+    items = _load_registry()
+    entry = next(
+        (item for item in items if item["key"] == "user_preferences.other_preference.feature_overrides.page_tabs"),
+        None,
+    )
+    assert entry is not None, "page_tabs setting must be registered in settings_registry.yaml"
+    assert set(entry["profiles"]) == {"everflow", "core"}
+    assert "顶部页面标签" in str(entry["web_entry"])
+    assert "PUT /api/v1/features/page_tabs" in str(entry["stored_in"])

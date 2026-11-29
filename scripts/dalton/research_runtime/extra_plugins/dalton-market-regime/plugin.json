@@ -1,0 +1,19 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "dalton-market-regime",
+  "version": "0.1.0",
+  "description": "Market regime sentiment, US top/bottom frameworks, A-share crowding, and leverage unwind connector (commercial).",
+  "author": { "name": "Dalton" },
+  "license": "Proprietary",
+  "extensions": {
+    "ai.langalpha": {
+      "servers": {
+        "dalton_market_regime": {
+          "description": "Market regime indicators (`snapshot`, `us_topbottom`, `crowding`, `cn_leverage`).",
+          "tool_exposure_mode": "summary",
+          "instruction": "Use `snapshot`, `us_topbottom`, `crowding(top=10, order='high'|'low')`, and `cn_leverage` to read latest scheduled market-regime data."
+        }
+      }
+    }
+  }
+}

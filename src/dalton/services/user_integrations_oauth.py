@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -69,11 +69,13 @@ from src.dalton.integrations.constants import (
     GOOGLE_GMAIL_DRAFT_SCOPES,
     GOOGLE_GMAIL_MIN_SCOPES,
     GOOGLE_IDENTITY_SCOPES,
+    GOOGLE_SCOPE_CALENDAR_EVENTS,
     GOOGLE_SCOPE_GMAIL_DRAFTS_CREATE,
     OAUTH_STATE_TTL_SECONDS,
     PENDING_CONFIRMATION_TTL_SECONDS,
     build_integration_redirect_uri,
     get_connector_spec,
+    has_google_calendar_event_write_scope,
     is_google_calendar_write_scope,
     scope_satisfied,
 )
@@ -90,6 +92,7 @@ from src.dalton.integrations.oauth_clients import (
     get_google_remote_revoker,
 )
 from src.dalton.invites import is_team_member
+from src.dalton.profile import is_core_profile
 from src.dalton.services.integration_revoke import (
     RemoteRevoker,
     process_revoke,
@@ -107,7 +110,11 @@ from src.dalton.services.user_integrations_lifecycle import (
     replace_connection_for_account_switch,
     sync_google_sibling_rows_tx,
 )
-from src.dalton.settings import get_dalton_auth_mode, get_dalton_public_app_url
+from src.dalton.settings import (
+    get_dalton_auth_mode,
+    get_dalton_public_app_url,
+    get_tracker_calendar_owner_id,
+)
 from src.server.database.encryption import encryption_configured, get_encryption_key
 from src.server.database.pool import get_db_connection
 
@@ -331,6 +338,7 @@ class FreshAccessToken:
     token_generation: int
     granted_scopes: str
     expires_at: datetime | None
+    preferences: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -589,6 +597,62 @@ def _missing_min_scopes(provider: str, service: str, granted: Collection[str]) -
     return [s for s in required if not scope_satisfied(s, granted_set)]
 
 
+def is_tracker_calendar_owner(user_id: str | None) -> bool:
+    """Return True iff non-core profile, ``FUND_AUTOMATIONS`` is enabled, and ``user_id`` is the configured tracker calendar owner."""
+    if is_core_profile():
+        return False
+    if not has_capability(CapabilityId.FUND_AUTOMATIONS):
+        return False
+    owner_id = get_tracker_calendar_owner_id()
+    cleaned_user = str(user_id or "").strip()
+    if not owner_id or not cleaned_user:
+        return False
+    return cleaned_user.lower() == owner_id.strip().lower()
+
+
+def is_tracker_calendar_write_authorized(
+    conn_row: Any | None,
+    *,
+    user_id: str | None = None,
+    granted_scopes: str | Collection[str] | None = None,
+) -> bool:
+    """Return True iff the connection is actively authorized for tracker calendar writes.
+
+    Requires ALL of:
+    1. Non-core profile + ``FUND_AUTOMATIONS`` enabled + caller is the current tracker owner.
+    2. Connection is ``google/calendar``.
+    3. Write permission was explicitly requested and authorized
+       (``preferences["tracker_calendar_write_authorized"] is True``).
+    4. Effective ``granted_scopes`` include Google Calendar event write scope.
+
+    Historical write scopes carried back by Google via ``include_granted_scopes=true``
+    or sibling rows without explicit authorization never satisfy this check.
+    """
+    if conn_row is None:
+        return False
+    if (
+        str(getattr(conn_row, "provider", "") or "").strip().lower() != "google"
+        or str(getattr(conn_row, "service", "") or "").strip().lower() != "calendar"
+    ):
+        return False
+    eff_user = (
+        str(user_id).strip()
+        if user_id is not None
+        else str(getattr(conn_row, "user_id", "") or "").strip()
+    )
+    if not is_tracker_calendar_owner(eff_user):
+        return False
+    prefs = getattr(conn_row, "preferences", None)
+    if not isinstance(prefs, Mapping) or prefs.get("tracker_calendar_write_authorized") is not True:
+        return False
+    scopes = (
+        granted_scopes
+        if granted_scopes is not None
+        else getattr(conn_row, "granted_scopes", None)
+    )
+    return has_google_calendar_event_write_scope(scopes)
+
+
 def _converge_preferences_for_scopes(
     provider: str,
     service: str,
@@ -596,6 +660,8 @@ def _converge_preferences_for_scopes(
     base_preferences: dict[str, Any] | None = None,
     *,
     requested_scopes: Collection[str] | None = None,
+    user_id: str | None = None,
+    explicit_write_requested: bool | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Converge optional capability preferences to match actually granted scopes (§3.3, §4.2(1)).
 
@@ -606,7 +672,34 @@ def _converge_preferences_for_scopes(
     req_set = set(requested_scopes or ())
     partial_grant = False
 
-    if provider == "google" and service == "mail":
+    if provider == "google" and service == "calendar":
+        has_write = has_google_calendar_event_write_scope(granted_set)
+        owner_eligible = is_tracker_calendar_owner(user_id) if user_id is not None else False
+        if explicit_write_requested is not None:
+            requested_write = bool(explicit_write_requested)
+            if requested_write and owner_eligible and has_write:
+                prefs["tracker_calendar_write_authorized"] = True
+            else:
+                prefs["tracker_calendar_write_authorized"] = False
+                if requested_write and not has_write:
+                    partial_grant = True
+        elif requested_scopes is not None:
+            requested_write = has_google_calendar_event_write_scope(req_set)
+            if requested_write and not has_write:
+                partial_grant = True
+            if requested_write and (user_id is None or owner_eligible) and has_write:
+                prefs["tracker_calendar_write_authorized"] = True
+            elif not requested_write or not has_write or (user_id is not None and not owner_eligible):
+                prefs["tracker_calendar_write_authorized"] = False
+        else:
+            # Refresh / sibling sync path: never upgrade to True from historical scopes,
+            # and immediately downgrade to False if write scope disappeared or owner changed.
+            if prefs.get("tracker_calendar_write_authorized") is True:
+                if not has_write or (user_id is not None and not owner_eligible):
+                    prefs["tracker_calendar_write_authorized"] = False
+            else:
+                prefs["tracker_calendar_write_authorized"] = False
+    elif provider == "google" and service == "mail":
         has_draft_scope = any(s in granted_set for s in GOOGLE_GMAIL_DRAFT_SCOPES)
         requested_draft = any(s in req_set for s in GOOGLE_GMAIL_DRAFT_SCOPES)
         if has_draft_scope:
@@ -789,6 +882,7 @@ async def start_oauth_authorization(
     switch_account: bool = False,
     allow_create_draft: bool = False,
     allow_send_mail: bool = False,
+    allow_tracker_calendar_write: bool = False,
     return_to: str | None = None,
     revoker: RemoteRevoker | None = None,
 ) -> StartAuthorizationResult:
@@ -801,6 +895,31 @@ async def start_oauth_authorization(
             code="unsupported_integration",
             status_code=404,
         )
+    if allow_tracker_calendar_write:
+        if norm_provider != "google" or norm_service != "calendar":
+            raise PersonalIntegrationError(
+                "财报日历写入权限仅适用于 Google 日历连接。",
+                code="invalid_scope_request",
+                status_code=400,
+            )
+        if is_core_profile():
+            raise PersonalIntegrationError(
+                "独立核心安装不支持财报日历写入授权。",
+                code="tracker_calendar_write_not_allowed",
+                status_code=403,
+            )
+        if not has_capability(CapabilityId.FUND_AUTOMATIONS):
+            raise PersonalIntegrationError(
+                "当前部署未启用财报日历写入能力。",
+                code="tracker_calendar_write_not_allowed",
+                status_code=403,
+            )
+        if not is_tracker_calendar_owner(user_id):
+            raise PersonalIntegrationError(
+                "财报日历写入权限仅对财报日历属主开放。",
+                code="tracker_calendar_write_owner_only",
+                status_code=403,
+            )
     if norm_service == "calendar" and is_langsmith_tracing_active():
         raise IntegrationCredentialsNotReadyError(
             "当前部署开启了调用追踪，个人日历不可用。",
@@ -835,6 +954,8 @@ async def start_oauth_authorization(
         target_scopes: list[str] = list(GOOGLE_IDENTITY_SCOPES)
         if norm_service == "calendar":
             target_scopes.extend(GOOGLE_CALENDAR_MIN_SCOPES)
+            if allow_tracker_calendar_write:
+                target_scopes.append(GOOGLE_SCOPE_CALENDAR_EVENTS)
         else:
             target_scopes.extend(GOOGLE_GMAIL_MIN_SCOPES)
             if allow_create_draft:
@@ -2151,12 +2272,19 @@ async def handle_oauth_callback(
             )
 
         requested_list = _parse_scopes(state_row.requested_scopes)
+        explicit_tracker_write_requested: bool | None = (
+            has_google_calendar_event_write_scope(requested_list)
+            if norm_provider == "google" and state_row.service == "calendar"
+            else None
+        )
         service_prefs, partial_grant = _converge_preferences_for_scopes(
             norm_provider,
             state_row.service,
             granted_list,
             {},
             requested_scopes=requested_list,
+            user_id=state_row.user_id,
+            explicit_write_requested=explicit_tracker_write_requested,
         )
         granted_scopes_str = _format_scopes(granted_list)
 
@@ -2207,6 +2335,8 @@ async def handle_oauth_callback(
                 "_account_switch_previous_email": prev_email,
                 "_account_switch_previous_account_id": prev_sub,
             }
+            if explicit_tracker_write_requested is not None:
+                staged_prefs["_tracker_write_requested"] = bool(explicit_tracker_write_requested)
             try:
                 await _stage_pending_confirmation(
                     confirmation_hash=confirm_hash,
@@ -2272,6 +2402,11 @@ async def handle_oauth_callback(
             confirm_expires = datetime.now(UTC) + timedelta(
                 seconds=PENDING_CONFIRMATION_TTL_SECONDS
             )
+            staged_confirm_prefs = dict(service_prefs)
+            if explicit_tracker_write_requested is not None:
+                staged_confirm_prefs["_tracker_write_requested"] = bool(
+                    explicit_tracker_write_requested
+                )
             try:
                 await _stage_pending_confirmation(
                     confirmation_hash=confirm_hash,
@@ -2287,7 +2422,7 @@ async def handle_oauth_callback(
                     refresh_token=token_resp.refresh_token,
                     expires_at=token_resp.expires_at,
                     intent=state_row.intent,
-                    preferences=service_prefs,
+                    preferences=staged_confirm_prefs,
                     confirm_expires_at=confirm_expires,
                     expected_old_oauth_client_id=expected_old_cid,
                     expected_old_provider_account_id=expected_old_sub,
@@ -2660,9 +2795,23 @@ async def confirm_pending_integration(
                 status_code=503,
             )
 
+    raw_staged_prefs = dict(preview.preferences or {})
     clean_prefs = {
-        k: v for k, v in (preview.preferences or {}).items() if not k.startswith("_")
+        k: v for k, v in raw_staged_prefs.items() if not k.startswith("_")
     }
+    if preview.provider == "google" and preview.service == "calendar":
+        explicit_req = raw_staged_prefs.get("_tracker_write_requested")
+        if explicit_req is None:
+            # Fail closed if ticket did not record an explicit write request
+            explicit_req = bool(clean_prefs.get("tracker_calendar_write_authorized") is True)
+        clean_prefs, _ = _converge_preferences_for_scopes(
+            "google",
+            "calendar",
+            _parse_scopes(preview.granted_scopes),
+            clean_prefs,
+            user_id=user_id,
+            explicit_write_requested=bool(explicit_req),
+        )
     eff_revoker = (
         revoker
         if revoker is not None
@@ -2761,6 +2910,7 @@ def _to_fresh_token(row: IntegrationRow) -> FreshAccessToken:
         token_generation=row.token_generation,
         granted_scopes=row.granted_scopes,
         expires_at=row.expires_at,
+        preferences=dict(row.preferences or {}),
     )
 
 
@@ -2960,6 +3110,7 @@ async def _commit_refresh_success_tx(
                             sib.service,
                             sib_scope_list,
                             sib.preferences,
+                            user_id=user_id,
                         )
                         sib_missing = _missing_min_scopes(
                             "google", sib.service, sib_scope_list
@@ -3077,6 +3228,7 @@ async def _commit_refresh_success_tx(
                     target.service,
                     _parse_scopes(updated_scopes),
                     target.preferences,
+                    user_id=user_id,
                 )
                 missing_min = _missing_min_scopes(
                     provider, target.service, _parse_scopes(updated_scopes)
@@ -4045,6 +4197,8 @@ __all__ = [
     "confirm_pending_integration",
     "ensure_fresh_access_token",
     "handle_oauth_callback",
+    "is_tracker_calendar_owner",
+    "is_tracker_calendar_write_authorized",
     "sanitize_return_to",
     "start_oauth_authorization",
     "validate_callback_location",

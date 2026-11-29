@@ -16,8 +16,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from src.dalton.capabilities import (
     CapabilityId,
+    ConnectorCutoverState,
     require_capability,
     require_capability_dep,
+    resolve_connector_cutover_state,
 )
 from src.dalton.integrations.google_calendar import (
     GoogleCalendarClientProtocol,
@@ -34,10 +36,12 @@ from src.dalton.integrations.tracker_calendar import (
     execute_tracker_calendar_official_mcp,
     is_valid_tracker_automation_id,
 )
+from src.dalton.profile import is_core_profile
 from src.dalton.sandbox_caller_identity import verify_caller_token
 from src.dalton.settings import (
     get_dalton_bridge_admin_token,
     get_dalton_gcal_backend,
+    get_dalton_research_admin_token,
     get_tracker_calendar_automation_id,
     get_tracker_calendar_owner_id,
     is_dalton_enabled,
@@ -77,7 +81,51 @@ def get_router_legacy_gws_http_client() -> Any:
     return None
 
 
+def _extract_admin_header_token(request: Request) -> str:
+    for hdr in ("x-dalton-research-admin-token", "x-dalton-bridge-token"):
+        val = str(request.headers.get(hdr) or "").strip()
+        if val:
+            return val
+    auth = str(request.headers.get("authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
 def _verify_bridge_token(request: Request) -> None:
+    cutover_state = resolve_connector_cutover_state()
+    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "cutover_mode_conflict",
+                "error_code": "cutover_mode_conflict",
+                "message": "Conflicting research bridge cutover configuration (cutover_mode_conflict).",
+            },
+        )
+    if cutover_state in (
+        ConnectorCutoverState.B4_FORWARDING,
+        ConnectorCutoverState.B4_DISCORD_ONLY,
+    ):
+        expected = get_dalton_research_admin_token()
+        if not expected:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "research_admin_token_not_configured",
+                    "message": "DALTON_RESEARCH_ADMIN_TOKEN is not configured.",
+                },
+            )
+        supplied = _extract_admin_header_token(request)
+        if not supplied or not hmac.compare_digest(supplied, expected):
+            raise HTTPException(
+                status_code=401,
+                detail={
+                    "code": "invalid_bridge_token",
+                    "message": "Invalid or missing research admin token.",
+                },
+            )
+        return
     expected = get_dalton_bridge_admin_token()
     if not expected:
         raise HTTPException(
@@ -87,7 +135,7 @@ def _verify_bridge_token(request: Request) -> None:
                 "message": "DALTON_BRIDGE_ADMIN_TOKEN is not configured.",
             },
         )
-    supplied = str(request.headers.get("x-dalton-bridge-token") or "").strip()
+    supplied = _extract_admin_header_token(request)
     if not supplied or not hmac.compare_digest(supplied, expected):
         raise HTTPException(
             status_code=401,
@@ -129,6 +177,14 @@ async def tracker_calendar_mcp_endpoint(
     """Server-side gate for Richard earnings tracker calendar calls (§5.3)."""
     if not is_dalton_enabled():
         raise HTTPException(status_code=404, detail="Dalton mode disabled")
+    if is_core_profile():
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "tracker_calendar_write_not_allowed",
+                "message": "Standalone core profile does not enable tracker calendar automation routing.",
+            },
+        )
     require_capability(CapabilityId.FUND_AUTOMATIONS)
 
     _verify_bridge_token(request)
@@ -230,6 +286,22 @@ async def tracker_calendar_mcp_endpoint(
             eff_timeout=body.timeout_s,
             http_client=get_router_legacy_gws_http_client(),
         )
+        if isinstance(payload, dict) and (
+            payload.get("error_code") == "cutover_mode_conflict"
+            or payload.get("status") == "cutover_mode_conflict"
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "cutover_mode_conflict",
+                    "error_code": "cutover_mode_conflict",
+                    "message": str(
+                        payload.get("hint")
+                        or payload.get("error")
+                        or "Conflicting research bridge cutover configuration (cutover_mode_conflict)."
+                    ),
+                },
+            )
 
     return JSONResponse(
         status_code=200,
