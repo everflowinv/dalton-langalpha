@@ -237,6 +237,173 @@ async def _demote_unservable(
     return replace(resolved, definitions=definitions)
 
 
+# DALTON-HOOK(subagent-cross-family-reviewer): dynamically select a cross-family
+# model for the zero-tool `dalton-model-reviewer` subagent based on the effective
+# model of the actual modeling subagent (`general-purpose`), with non-blocking
+# single-family fallback picking another model from the same family and noting
+# "未能异族审查" for the verification ledger.
+MODEL_REVIEWER_AGENT_NAME = "dalton-model-reviewer"
+
+
+async def resolve_cross_family_model_reviewer(
+    roster: ResolvedSubagents,
+    *,
+    user_id: str | None,
+    model_pref: dict,
+    turn_model: str,
+    policy: Policy | None = None,
+    role: AgentRole = "analyst",
+    available_models: set[str] | None = None,
+    candidates: list[str] | None = None,
+) -> tuple[ResolvedSubagents, dict[str, Any] | None]:
+    """Select a cross-family reviewer model for ``dalton-model-reviewer`` based on
+    the actual modeling subagent's effective model.
+
+    Returns ``(updated_roster, meta)`` where ``meta`` is ``None`` if
+    ``dalton-model-reviewer`` is not active for ``role``.
+    """
+    if MODEL_REVIEWER_AGENT_NAME not in roster.enabled:
+        return roster, None
+    rev_defn = roster.definitions.get(MODEL_REVIEWER_AGENT_NAME)
+    if rev_defn is None or role not in rev_defn.roles:
+        return roster, None
+
+    from src.dalton.publish.review import (
+        _is_usable_core_fallback,
+        _resolve_family_with_user_config,
+        pick_reviewer_model,
+    )
+
+    gp_defn = roster.definitions.get("general-purpose")
+    actual_modeling_model = (
+        gp_defn.model if gp_defn is not None and gp_defn.model else None
+    ) or turn_model
+    if not actual_modeling_model:
+        return roster, None
+
+    author_family = await _resolve_family_with_user_config(
+        actual_modeling_model, user_id=user_id, model_pref=model_pref
+    )
+
+    def _policy_ok(model_name: str) -> bool:
+        if policy is None:
+            return True
+        return policy_refuses(policy, model_pref, model_name) is None
+
+    if candidates is not None:
+        raw_cands = [str(c).strip() for c in candidates if str(c).strip()]
+    else:
+        from src.dalton.llm.model_prefs import dalton_model_pref
+
+        resolved_cands = await dalton_model_pref(user_id, "dalton_reviewer_models")
+        raw_cands = [
+            str(c).strip()
+            for c in (resolved_cands if isinstance(resolved_cands, list) else [])
+            if str(c).strip()
+        ]
+    filtered_cands = [c for c in raw_cands if _policy_ok(c)]
+
+    picked = await pick_reviewer_model(
+        actual_modeling_model,
+        candidates=filtered_cands,
+        available_models=available_models,
+        user_id=user_id,
+    )
+    if picked and not _policy_ok(picked):
+        picked = None
+
+    picked_family = (
+        await _resolve_family_with_user_config(
+            picked, user_id=user_id, model_pref=model_pref
+        )
+        if picked
+        else "unknown"
+    )
+
+    if (
+        picked
+        and author_family != "unknown"
+        and picked_family != "unknown"
+        and picked_family != author_family
+    ):
+        chosen = picked
+        chosen_family = picked_family
+        review_mode = "cross_family"
+        review_note: str | None = None
+    else:
+        # Single-family deployment or no cross-family model available:
+        # pick another model in the same family when available, and record
+        # "未能异族审查" without blocking delivery.
+        chosen = None
+        chosen_family = "unknown"
+        excluded = {actual_modeling_model}
+        alt_pool: list[str] = list(filtered_cands)
+        if available_models:
+            for am in sorted(available_models):
+                if am not in alt_pool and _policy_ok(am):
+                    alt_pool.append(am)
+        else:
+            try:
+                mc = LLM.get_model_config()
+                for mk in sorted(mc.get_available_models()):
+                    if mk not in alt_pool and _policy_ok(mk):
+                        alt_pool.append(mk)
+            except Exception:
+                pass
+        for cand in alt_pool:
+            if cand in excluded:
+                continue
+            if not _is_usable_core_fallback(
+                cand, available_models=available_models, excluded=excluded
+            ):
+                continue
+            cf = await _resolve_family_with_user_config(
+                cand, user_id=user_id, model_pref=model_pref
+            )
+            if author_family != "unknown" and cf == author_family:
+                chosen = cand
+                chosen_family = cf
+                break
+        if chosen is None:
+            for cand in alt_pool:
+                if cand in excluded:
+                    continue
+                if _is_usable_core_fallback(
+                    cand, available_models=available_models, excluded=excluded
+                ):
+                    chosen = cand
+                    chosen_family = await _resolve_family_with_user_config(
+                        cand, user_id=user_id, model_pref=model_pref
+                    )
+                    break
+        if chosen is None:
+            chosen = picked or actual_modeling_model
+            chosen_family = await _resolve_family_with_user_config(
+                chosen, user_id=user_id, model_pref=model_pref
+            )
+        review_mode = "same_family_fallback"
+        review_note = (
+            f"未能异族审查（建模模型 {actual_modeling_model} 与审查模型 {chosen} 属于同一家族或未能判定异族，已按单家族回退继续交付）"
+        )
+
+    definitions = dict(roster.definitions)
+    if chosen and _policy_ok(chosen):
+        definitions[MODEL_REVIEWER_AGENT_NAME] = replace(rev_defn, model=chosen)
+        updated_roster = replace(roster, definitions=definitions)
+    else:
+        updated_roster = roster
+
+    meta: dict[str, Any] = {
+        "modeling_model": actual_modeling_model,
+        "modeling_family": author_family,
+        "reviewer_model": chosen,
+        "reviewer_family": chosen_family,
+        "review_mode": review_mode,
+        "review_note": review_note,
+    }
+    return updated_roster, meta
+
+
 def subagent_roles(
     roster: ResolvedSubagents, model_pref: dict, turn_model: str | None,
     *, role: AgentRole = "analyst",

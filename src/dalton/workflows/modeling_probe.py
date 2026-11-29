@@ -1001,6 +1001,194 @@ async def _probe_via_local_fs(
     }
 
 
+async def _run_modeling_helper_action(
+    backend: Any,
+    spec: dict[str, Any],
+) -> dict[str, Any]:
+    """Handle deterministic P1 host actions (cleanup_temp_files, check_hist_touched, update_p1)."""
+    action = str(spec.get("action") or "").strip()
+    workspace_dir = str(spec.get("workspace_dir") or ".")
+    execute = getattr(backend, "aexecute", None)
+    ws_root_raw = getattr(backend, "workspace_dir", None) or getattr(backend, "root_dir", None)
+
+    if action == "cleanup_temp_files":
+        norm = _norm_rel_path(spec.get("candidate_path") or spec.get("path"), workspace_dir)
+        want_rid = str(spec.get("expected_run_id") or "").strip()
+        if not norm:
+            return {"ok": False, "status": "skipped", "cleaned": []}
+        if callable(execute):
+            parts = [
+                f"{_workspace_cd(backend)}python3 .agents/skills/dalton-model/scripts/model_edit.py cleanup-temp-files",
+                f"--model {shlex.quote(norm)}",
+                "--workspace-dir .",
+            ]
+            if want_rid:
+                parts.append(f"--expected-run-id {shlex.quote(want_rid)}")
+            try:
+                resp = await execute(" ".join(parts))
+                output = str(getattr(resp, "output", "") or "").strip()
+                if int(getattr(resp, "exit_code", 1)) == 0 and output:
+                    data = json.loads(output)
+                    return {"ok": True, **data}
+            except Exception as exc:
+                return {"ok": False, "status": "error", "error": str(exc), "cleaned": []}
+            return {"ok": False, "status": "error", "cleaned": []}
+        if ws_root_raw:
+            import sys as _sys
+
+            scripts_dir = str(
+                Path(__file__).resolve().parents[3]
+                / "plugins"
+                / "dalton"
+                / "skills"
+                / "dalton-model"
+                / "scripts"
+            )
+            if scripts_dir not in _sys.path:
+                _sys.path.insert(0, scripts_dir)
+            import model_edit  # type: ignore[import-not-found]
+
+            ws_p = Path(str(ws_root_raw)).expanduser().resolve()
+            res = model_edit.cleanup_receipt_temp_files(
+                ws_p / norm,
+                workspace_dir=ws_p,
+                expected_run_id=want_rid or None,
+            )
+            return {"ok": True, **res}
+        return {"ok": False, "status": "skipped", "cleaned": []}
+
+    if action == "check_hist_touched":
+        norm = _norm_rel_path(spec.get("candidate_path") or spec.get("path"), workspace_dir)
+        cm_norm = _norm_rel_path(spec.get("coord_map_path"), workspace_dir)
+        tk = str(spec.get("ticker") or "").strip().upper()
+        if not norm or not cm_norm:
+            return {"ok": False, "touched_historical": True, "cells": []}
+        if callable(execute):
+            cmd = (
+                f"{_workspace_cd(backend)}python3 .agents/skills/dalton-model/scripts/model_check.py check-hist-touched "
+                f"--candidate {shlex.quote(norm)} --coord-map {shlex.quote(cm_norm)} --ticker {shlex.quote(tk)}"
+            )
+            try:
+                resp = await execute(cmd)
+                output = str(getattr(resp, "output", "") or "").strip()
+                if int(getattr(resp, "exit_code", 1)) == 0 and output:
+                    data = json.loads(output)
+                    return {"ok": True, **data}
+            except Exception as exc:
+                return {"ok": False, "touched_historical": True, "cells": [], "error": str(exc)}
+            return {"ok": False, "touched_historical": True, "cells": []}
+        if ws_root_raw:
+            import sys as _sys
+
+            scripts_dir = str(
+                Path(__file__).resolve().parents[3]
+                / "plugins"
+                / "dalton"
+                / "skills"
+                / "dalton-model"
+                / "scripts"
+            )
+            if scripts_dir not in _sys.path:
+                _sys.path.insert(0, scripts_dir)
+            import model_check  # type: ignore[import-not-found]
+
+            ws_p = Path(str(ws_root_raw)).expanduser().resolve()
+            cm_p = ws_p / cm_norm
+            cm_d = json.loads(cm_p.read_text(encoding="utf-8")) if cm_p.is_file() else {}
+            cells = model_check._coord_map_touched_historical_cells(ws_p / norm, cm_d, ticker=tk)
+            return {"ok": True, "touched_historical": bool(cells), "cells": cells}
+        return {"ok": False, "touched_historical": True, "cells": []}
+
+    if action == "update_p1":
+        norm = _norm_rel_path(spec.get("candidate_path") or spec.get("path"), workspace_dir)
+        rdir_norm = _norm_rel_path(spec.get("research_dir"), workspace_dir)
+        tk = str(spec.get("ticker") or "").strip().upper()
+        en_stages = spec.get("enabled_stages") or ["check", "consensus", "audit", "review"]
+        audit_failed = bool(spec.get("audit_failed"))
+        audit_reused_sha = _valid_sha(spec.get("audit_reused_sha"))
+        review_result = spec.get("review_result") if isinstance(spec.get("review_result"), dict) else None
+        review_failed = bool(spec.get("review_failed"))
+        review_mode = str(spec.get("review_mode") or "").strip() or None
+        review_note = str(spec.get("review_note") or "").strip() or None
+        modeling_model = str(spec.get("modeling_model") or "").strip() or None
+        reviewer_model = str(spec.get("reviewer_model") or "").strip() or None
+        want_rid = str(spec.get("expected_run_id") or "").strip() or None
+        if not norm or not rdir_norm:
+            return {"ok": False, "error": "missing candidate_path or research_dir"}
+        if callable(execute):
+            parts = [
+                f"{_workspace_cd(backend)}python3 .agents/skills/dalton-model/scripts/model_check.py update-p1",
+                "--workspace .",
+                f"--ticker {shlex.quote(tk)}",
+                f"--research-dir {shlex.quote(rdir_norm)}",
+                f"--candidate {shlex.quote(norm)}",
+                f"--enabled-stages {shlex.quote(','.join(str(s) for s in en_stages))}",
+            ]
+            if audit_failed:
+                parts.append("--audit-failed")
+            if audit_reused_sha:
+                parts.append(f"--audit-reused-sha {shlex.quote(audit_reused_sha)}")
+            if review_failed:
+                parts.append("--review-failed")
+            elif review_result is not None:
+                parts.append(f"--review-json {shlex.quote(json.dumps(review_result, ensure_ascii=False))}")
+            if review_mode:
+                parts.append(f"--review-mode {shlex.quote(review_mode)}")
+            if review_note:
+                parts.append(f"--review-note {shlex.quote(review_note)}")
+            if modeling_model:
+                parts.append(f"--modeling-model {shlex.quote(modeling_model)}")
+            if reviewer_model:
+                parts.append(f"--reviewer-model {shlex.quote(reviewer_model)}")
+            if want_rid:
+                parts.append(f"--run-id {shlex.quote(want_rid)}")
+            try:
+                resp = await execute(" ".join(parts))
+                output = str(getattr(resp, "output", "") or "").strip()
+                if int(getattr(resp, "exit_code", 1)) == 0 and output:
+                    data = json.loads(output)
+                    return {"ok": True, **data}
+                return {"ok": False, "error": output[:300]}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        if ws_root_raw:
+            import sys as _sys
+
+            scripts_dir = str(
+                Path(__file__).resolve().parents[3]
+                / "plugins"
+                / "dalton"
+                / "skills"
+                / "dalton-model"
+                / "scripts"
+            )
+            if scripts_dir not in _sys.path:
+                _sys.path.insert(0, scripts_dir)
+            import model_check  # type: ignore[import-not-found]
+
+            ws_p = Path(str(ws_root_raw)).expanduser().resolve()
+            res = model_check.update_p1_ledger(
+                workspace_dir=ws_p,
+                ticker=tk,
+                research_dir=ws_p / rdir_norm,
+                candidate_path=ws_p / norm,
+                enabled_stages=[str(s) for s in en_stages],
+                audit_failed=audit_failed,
+                audit_reused_sha=audit_reused_sha,
+                review_result=review_result,
+                review_failed=review_failed,
+                review_mode=review_mode,
+                review_note=review_note,
+                modeling_model=modeling_model,
+                reviewer_model=reviewer_model,
+                run_id=want_rid,
+            )
+            return {"ok": True, **{k: v for k, v in res.items() if k != "ledger"}}
+        return {"ok": False, "error": "backend supports neither aexecute nor local workspace root"}
+
+    return {"ok": False, "error": f"unknown action: {action}"}
+
+
 async def probe_model_candidate(
     backend: Any,
     spec: dict[str, Any],
@@ -1012,8 +1200,15 @@ async def probe_model_candidate(
     Checks file existence, workbook readability, SHA-256 digest, and (when
     ``require_receipt`` is true) matching publish receipt ``run_id`` + SHA-256
     (+ optional ``coord_map.json`` triple-binding and optional terminal
-    ``model-verification.json`` ledger verification).
+    ``model-verification.json`` ledger verification). Also serves deterministic
+    P1 helper actions (``cleanup_temp_files``, ``check_hist_touched``, ``update_p1``).
     """
+    if isinstance(spec, dict) and spec.get("action") in (
+        "cleanup_temp_files",
+        "check_hist_touched",
+        "update_p1",
+    ):
+        return await _run_modeling_helper_action(backend, spec)
     workspace_dir = str(spec.get("workspace_dir") or ".")
     norm = _norm_rel_path(spec.get("candidate_path"), workspace_dir)
     want_rid = str(spec.get("expected_run_id") or "").strip()

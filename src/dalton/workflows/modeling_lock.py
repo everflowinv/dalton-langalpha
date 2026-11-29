@@ -237,8 +237,9 @@ def bind_script_run_context(
     run_dir: str,
     resumed_from: str | None = None,
     workspace_root: str | None = None,
+    model_reviewer_meta: dict[str, Any] | None = None,
 ) -> Any:
-    """Attach server-bound run identity and workspace root to QuickJS ``args`` without mutating caller params."""
+    """Attach server-bound run identity, workspace root, and reviewer meta to QuickJS ``args``."""
     if not isinstance(script_args, dict):
         return script_args
     bound = dict(script_args)
@@ -247,6 +248,8 @@ def bind_script_run_context(
     bound["__resumed_from"] = resumed_from
     if isinstance(workspace_root, str) and workspace_root.strip():
         bound["__workspace_root"] = workspace_root.strip()
+    if isinstance(model_reviewer_meta, dict) and model_reviewer_meta:
+        bound["__model_reviewer_meta"] = dict(model_reviewer_meta)
     return bound
 
 

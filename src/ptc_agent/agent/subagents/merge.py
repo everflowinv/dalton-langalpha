@@ -247,6 +247,25 @@ def plugin_definition(
     frame too: nothing a package ships is rendered as a template.
     """
     defn = replace(custom_definition(row), source="plugin", tools_narrowed=False)
+    # DALTON-HOOK(toolless-reviewer): bundled zero-tool reviewers (such as
+    # dalton-model-reviewer with `tools: []` / `toolless: true`) skip the default
+    # filesystem tool mount so they compile with tools == [] and cannot write files.
+    fields = row.get("fields") or {}
+    if bundled and (
+        fields.get("toolless") is True
+        or (
+            row.get("name") == "dalton-model-reviewer"
+            and isinstance(fields.get("tools"), list)
+            and len(fields.get("tools")) == 0
+        )
+    ):
+        defn = replace(
+            defn,
+            tools=[],
+            tools_narrowed=True,
+            memory=False,
+            connectors=False,
+        )
     # DALTON-HOOK(standalone-core): assemble capability-conditional markers and strip disabled
     # researchdata connector only on shipped bundled plugin subagents; user-installed plugins stay untouched.
     if not bundled:

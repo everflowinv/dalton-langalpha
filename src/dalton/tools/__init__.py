@@ -357,6 +357,18 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         setting_gate="publish",
     ),
     DaltonToolRegistration(
+        id="model_audit_tools_analyst",
+        module="src.dalton.tools.model_audit_tools",
+        builder_name="create_model_audit_tools",
+        tool_names=("check_model_numbers",),
+        roles=_ANALYST_ONLY,
+        min_tier="any",
+        capability=CORE_CAPABILITY,
+        description="核心：财务模型历史实际值与累计拆单季服务端数字核验",
+        kwarg_mode="filesystem",
+        setting_gate="dalton_enabled",
+    ),
+    DaltonToolRegistration(
         id="director_tools_analyst",
         module="src.dalton.tools.director_tools",
         builder_name="build_director_tools",

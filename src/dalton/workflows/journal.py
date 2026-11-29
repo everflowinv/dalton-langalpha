@@ -626,7 +626,20 @@ class WorkflowJournal:
             # The current dispatch's own type is authoritative (a custom
             # workflow may label its reviewer "review"); the label pattern only
             # covers records written before the type was passed.
-            if (
+            # Toolless model reviewer (`dalton-model-reviewer`) uses its own
+            # `{verdict, summary, must_fix, notes}` contract, NOT dalton-reviewer's
+            # 1..9 report checks.
+            is_model_reviewer = (
+                subagent_type == "dalton-model-reviewer"
+                or entry.get("subagent_type") == "dalton-model-reviewer"
+            )
+            if is_model_reviewer:
+                if not isinstance(result, dict) or result.get("verdict") not in (
+                    "pass",
+                    "revise",
+                ):
+                    continue
+            elif (
                 subagent_type == "dalton-reviewer"
                 or entry.get("review_draft")
                 or REVIEWER_LABEL_RE.search(str(entry.get("label") or ""))
@@ -635,6 +648,29 @@ class WorkflowJournal:
 
                 if reviewer_reply_error(result) is not None:
                     continue
+            # If the dispatch injected read-only attached_files, verify each
+            # attached file's digest still matches disk before replaying.
+            attached_meta = entry.get("attached_files")
+            if isinstance(attached_meta, list) and attached_meta:
+                att_paths = [
+                    str(a.get("path") or "").strip()
+                    for a in attached_meta
+                    if isinstance(a, dict) and str(a.get("path") or "").strip()
+                ]
+                if att_paths:
+                    cur_att = await digest_paths(self.backend, att_paths)
+                    att_mismatch = False
+                    for a in attached_meta:
+                        if not isinstance(a, dict):
+                            continue
+                        ap = str(a.get("path") or "").strip()
+                        if not ap:
+                            continue
+                        if cur_att.get(ap) != a.get("sha256"):
+                            att_mismatch = True
+                            break
+                    if att_mismatch:
+                        continue
             # The same empty-artifact & live-state-query guards as ``artifact_records``,
             # applied at read time so journals written before those guards never replay
             # stale live queries (such as old ``run_id`` readings).

@@ -107,6 +107,152 @@ def _candidate_names_and_clients(
     return ordered_names, clients_by_name
 
 
+async def resolve_subscription_pool_fallback(
+    mw: Any,
+    subagent_type: str,
+    *,
+    failed_client: Any = None,
+    failed_model_name: str = "",
+    quota_msg: str = "",
+    user_id: str | None = None,
+    excluded_models: Sequence[str] | None = None,
+    allowed_pool: Sequence[str] | None = None,
+    availability_fn: Any = None,
+    acquire_fn: Any = None,
+) -> tuple[TaskModel | None, str]:
+    """Select the next usable model from the authorized ``$0`` subscription pool.
+
+    Reuses lane 104's ``unattended_fallback`` pool resolution and structured cooldown
+    probing (``resolve_unattended_fallback_chain``, ``inspect_subscription_availability``,
+    and ``acquire_fallback_candidate_live``).
+    """
+    from ptc_agent.agent.middleware.model_resilience import check_oauth_quota_cooldown
+    from src.dalton.llm.unattended_fallback import (
+        acquire_fallback_candidate_live,
+        inspect_subscription_availability,
+        resolve_unattended_fallback_chain,
+    )
+
+    failed_name = _client_model_name(failed_client, failed_model_name)
+    excluded = {str(m).strip() for m in (excluded_models or ()) if str(m).strip()}
+    if failed_name:
+        excluded.add(failed_name)
+
+    skip_keys: list[str] = []
+    _avail_probe = availability_fn or inspect_subscription_availability
+    if user_id and failed_name:
+        try:
+            primary_avail = await _avail_probe(
+                str(user_id),
+                failed_name,
+                client=failed_client,
+                ignore_custom_models=True,
+                include_any_cooldown=True,
+            )
+            if primary_avail.cooldown_key:
+                skip_keys.append(primary_avail.cooldown_key)
+        except Exception:
+            pass
+
+    pool_candidates = resolve_unattended_fallback_chain(
+        primary_model=failed_name or None,
+        allowed_pool=allowed_pool,
+        skip_cooldown_keys=skip_keys,
+        user_id=user_id,
+    )
+    pool_candidates = [c for c in pool_candidates if c not in excluded]
+    if not pool_candidates:
+        return None, f"{quota_msg}（已授权 $0 订阅池无其他可用模型）" if quota_msg else "已授权 $0 订阅池无其他可用模型"
+
+    _, clients_by_name = _candidate_names_and_clients(mw, failed_name)
+    task_models = getattr(mw, "task_models", None)
+    _acquire = acquire_fn or acquire_fallback_candidate_live
+    tried_details: list[str] = []
+
+    for cand_name in pool_candidates:
+        if user_id:
+            try:
+                admission = await _acquire(
+                    subject_user_id=str(user_id),
+                    candidate_model=cand_name,
+                    allowed_pool=allowed_pool,
+                    availability_fn=availability_fn,
+                )
+                if not admission.admitted:
+                    tried_details.append(f"{cand_name}({admission.reason or '未通过准入'})")
+                    continue
+            except Exception as exc:
+                logger.warning(
+                    "[SubagentQuotaFallback] Subscription pool admission check failed; skipping",
+                    subagent_type=subagent_type,
+                    candidate=cand_name,
+                    error=str(exc),
+                )
+                tried_details.append(f"{cand_name}(准入检查异常)")
+                continue
+
+        picked: TaskModel | None = None
+        if task_models is not None and callable(getattr(task_models, "resolve", None)):
+            try:
+                resolved = await task_models.resolve(
+                    TaskAsk(model=cand_name), subagent_type
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[SubagentQuotaFallback] Subscription pool candidate resolution raised; skipping",
+                    subagent_type=subagent_type,
+                    candidate=cand_name,
+                    error=str(exc),
+                )
+                tried_details.append(f"{cand_name}(解析异常)")
+                continue
+            if resolved is None:
+                tried_details.append(f"{cand_name}(与原模型相同)")
+                continue
+            if isinstance(resolved, TaskModelRefused):
+                reason = getattr(resolved, "reason", None) or "不可用"
+                tried_details.append(f"{cand_name}({reason})")
+                continue
+            picked = resolved
+        else:
+            cand_client = clients_by_name.get(cand_name)
+            if cand_client is None:
+                tried_details.append(f"{cand_name}(无可用客户端)")
+                continue
+            picked = TaskModel(
+                name=cand_name,
+                display_name=cand_name,
+                client=cand_client,
+                guidance=None,
+                model=None,
+            )
+
+        cand_cooldown = await check_oauth_quota_cooldown(
+            picked.client,
+            model_name=picked.name,
+            user_id=user_id,
+        )
+        if cand_cooldown:
+            tried_details.append(f"{picked.name}(额度冷却中)")
+            continue
+
+        logger.warning(
+            "[SubagentQuotaFallback] Switching subagent to $0 subscription pool model",
+            subagent_type=subagent_type,
+            from_model=failed_name or "default",
+            to_model=picked.name,
+        )
+        return picked, ""
+
+    detail_str = "、".join(tried_details[:6])
+    suffix = (
+        f"（已尝试 $0 订阅池 {detail_str}，均不可用或处于额度冷却）"
+        if detail_str
+        else "（已授权 $0 订阅池无可用模型）"
+    )
+    return None, f"{quota_msg}{suffix}" if quota_msg else suffix.strip("（）")
+
+
 async def resolve_subagent_quota_fallback(
     mw: Any,
     subagent_type: str,
@@ -116,6 +262,7 @@ async def resolve_subagent_quota_fallback(
     quota_msg: str,
     cooldown_reason: str | None = None,
     user_id: str | None = None,
+    include_subscription_pool: bool = True,
 ) -> tuple[TaskModel | None, str]:
     """Find the first non-cooled-down fallback ``TaskModel`` for a subagent dispatch.
 
@@ -129,9 +276,6 @@ async def resolve_subagent_quota_fallback(
 
     failed_name = _client_model_name(failed_client, failed_model_name)
     candidates, clients_by_name = _candidate_names_and_clients(mw, failed_name)
-    if not candidates:
-        return None, f"{quota_msg}（当前无可用回退模型）"
-
     task_models = getattr(mw, "task_models", None)
     tried_details: list[str] = []
 
@@ -190,6 +334,26 @@ async def resolve_subagent_quota_fallback(
             cooldown_reason=quota_msg[:200],
         )
         return picked, ""
+
+    # Fall back to the authorized $0 subscription pool (lane 104) when the
+    # configured fallback list is empty or exhausted.
+    if include_subscription_pool:
+        pool_tm, pool_err = await resolve_subscription_pool_fallback(
+            mw,
+            subagent_type,
+            failed_client=failed_client,
+            failed_model_name=failed_name,
+            quota_msg=quota_msg,
+            user_id=user_id,
+            excluded_models=candidates,
+        )
+        if pool_tm is not None:
+            return pool_tm, ""
+        if not candidates and pool_err:
+            return None, pool_err
+
+    if not candidates:
+        return None, f"{quota_msg}（当前无可用回退模型）"
 
     detail_str = "、".join(tried_details[:6])
     suffix = (

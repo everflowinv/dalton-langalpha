@@ -278,8 +278,22 @@ def _write_publish_receipt(
         doc["coord_map_abs_path"] = str(cm_abs)
     if coord_map_sha256:
         doc["coord_map_sha256"] = str(coord_map_sha256).strip().lower()
+    merged_temps: list[str] = []
+    if rcpt.is_file():
+        try:
+            prev_doc = json.loads(rcpt.read_text(encoding="utf-8"))
+        except Exception:
+            prev_doc = None
+        if isinstance(prev_doc, dict) and _norm_opt_run_id(prev_doc.get("run_id")) == _norm_opt_run_id(run_id):
+            for prev_t in prev_doc.get("temp_files") or ():
+                if isinstance(prev_t, str) and prev_t.strip():
+                    merged_temps.append(prev_t.strip())
     if temp_files:
-        doc["temp_files"] = list(dict.fromkeys(str(t) for t in temp_files if str(t).strip()))
+        for t in temp_files:
+            if str(t).strip():
+                merged_temps.append(str(t).strip())
+    if merged_temps:
+        doc["temp_files"] = list(dict.fromkeys(merged_temps))
     tmp = rcpt.with_name(f".{rcpt.name}.{edit_uid}.tmp")
     tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, rcpt)
@@ -2245,6 +2259,71 @@ def apply_edit_plan(
 _PRE_OPENPYXL_NAME_RE = re.compile(r"^\..+-pre-openpyxl-.+\.xlsx$", re.IGNORECASE)
 
 
+def cleanup_receipt_temp_files(
+    model_path: str | Path,
+    *,
+    workspace_dir: str | Path | None = None,
+    expected_run_id: str | None = None,
+) -> dict[str, Any]:
+    """Delete ONLY ``model/.<TICKER>-pre-openpyxl-*.xlsx`` files listed in ``model_path``'s publish receipt ``temp_files`` that still exist.
+
+    Safe to call right before delivery: never deletes ``model_path`` itself, never scans ``model/``
+    for unlisted files, and leaves nonexistent entries cleanly ignored.
+    """
+    mp = Path(model_path).expanduser().resolve()
+    ws = Path(workspace_dir).expanduser().resolve() if workspace_dir else mp.parent.parent.resolve()
+    model_dir = (ws / "model").resolve()
+    rcpt = publish_receipt_path(mp)
+    if not rcpt.is_file():
+        return {"status": "skipped", "reason": "no_publish_receipt", "cleaned": []}
+    try:
+        rdoc = json.loads(rcpt.read_text(encoding="utf-8"))
+    except Exception:
+        return {"status": "skipped", "reason": "unreadable_receipt", "cleaned": []}
+    if not isinstance(rdoc, dict):
+        return {"status": "skipped", "reason": "invalid_receipt", "cleaned": []}
+
+    want_rid = _norm_opt_run_id(expected_run_id)
+    rcpt_rid = _norm_opt_run_id(rdoc.get("run_id"))
+    if want_rid is not None and rcpt_rid is not None and rcpt_rid != want_rid:
+        return {"status": "skipped", "reason": "run_id_mismatch", "cleaned": []}
+
+    raw_temps = rdoc.get("temp_files")
+    if not isinstance(raw_temps, list) or not raw_temps:
+        return {"status": "ok", "cleaned": []}
+
+    def _in_model_dir(p: Path) -> bool:
+        try:
+            p.relative_to(model_dir)
+            return p.parent == model_dir or model_dir in p.parents
+        except ValueError:
+            return False
+
+    cleaned: list[str] = []
+    for raw_t in raw_temps:
+        raw_p = raw_t.get("path") if isinstance(raw_t, dict) else raw_t
+        if not isinstance(raw_p, str) or not raw_p.strip():
+            continue
+        tp = Path(raw_p.strip())
+        tp = tp.resolve() if tp.is_absolute() else (ws / tp).resolve()
+        if tp == mp or not _in_model_dir(tp):
+            continue
+        if not _PRE_OPENPYXL_NAME_RE.match(tp.name):
+            continue
+        if not tp.is_file():
+            continue
+        try:
+            tp.unlink()
+            try:
+                cleaned.append(tp.relative_to(ws).as_posix())
+            except ValueError:
+                cleaned.append(str(tp))
+        except OSError:
+            pass
+
+    return {"status": "ok", "cleaned": sorted(set(cleaned))}
+
+
 def cleanup_round_artifacts(
     workspace_dir: str | Path,
     research_dir: str | Path,
@@ -2526,6 +2605,14 @@ def main(argv: list[str] | None = None) -> int:
     p_clean.add_argument("--expected-run-id", default=None)
     p_clean.add_argument("--manual", action="store_true")
 
+    p_clean_tmp = sub.add_parser(
+        "cleanup-temp-files",
+        help="Delete only pre-openpyxl temp files listed in the candidate publish receipt temp_files",
+    )
+    p_clean_tmp.add_argument("--model", required=True)
+    p_clean_tmp.add_argument("--workspace-dir", required=True)
+    p_clean_tmp.add_argument("--expected-run-id", default=None)
+
     p_rec = sub.add_parser("recover", help="Recover an interrupted workbook/coord_map pair replacement")
     p_rec.add_argument("--model", required=True)
     p_rec.add_argument("--coord-map", default=None)
@@ -2540,6 +2627,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("status") != "unrecoverable" else 1
+    if args.cmd == "cleanup-temp-files":
+        res = cleanup_receipt_temp_files(
+            args.model,
+            workspace_dir=args.workspace_dir,
+            expected_run_id=args.expected_run_id,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
     if args.cmd == "cleanup":
         res = cleanup_round_artifacts(
             args.workspace_dir,

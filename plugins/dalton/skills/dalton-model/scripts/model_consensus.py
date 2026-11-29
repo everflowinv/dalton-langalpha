@@ -1030,6 +1030,11 @@ def _extract_house_values_from_model(
             "diluted_eps": anchors.get("eps_row"),
         }
         lim = sh_data.get("line_item_map") or {}
+        eps_row_idx = anchor_rows.get("diluted_eps")
+        if eps_row_idx is not None:
+            eps_lbl = str((lim.get(str(eps_row_idx)) or {}).get("label") or "").lower()
+            if any(tok in eps_lbl for tok in ("ads", "epads", "每ads", "每 ads")):
+                model_basis["share_basis"] = "ads"
         for row_s, rmeta in lim.items():
             lbl = str(rmeta.get("label") or "").strip()
             if not lbl:
@@ -1037,6 +1042,11 @@ def _extract_house_values_from_model(
             r_mkey = _normalize_metric_key(lbl)
             if r_mkey and r_mkey not in anchor_rows:
                 anchor_rows[r_mkey] = int(row_s)
+            low_lbl = lbl.lower()
+            if any(tok in low_lbl for tok in ("epads", "per ads", "每ads", "每 ads")) and "diluted_eps_ads" not in anchor_rows:
+                anchor_rows["diluted_eps_ads"] = int(row_s)
+            elif any(tok in low_lbl for tok in ("eps", "per share", "每股")) and "ads" not in low_lbl and "diluted_eps_ordinary" not in anchor_rows:
+                anchor_rows["diluted_eps_ordinary"] = int(row_s)
         cells = sh_data.get("cells") or {}
         cols = p_axis.get("columns") or {}
 
@@ -1121,6 +1131,78 @@ def _is_monetary_amount_metric(mkey: str, cat: str) -> bool:
     if cat == "opex_ratio" or any(k in mkey for k in ("margin", "ratio", "pct", "eps", "epads", "per_share")):
         return False
     return cat in ("revenue", "segment_revenue", "profit_eps")
+
+
+def _is_eps_metric(mkey: str, label: str = "") -> bool:
+    low = f"{mkey} {label}".lower()
+    return any(tok in low for tok in ("eps", "epads", "per share", "per ads", "每股收益", "每股盈利", "每ads", "每 ads"))
+
+
+def _detect_eps_share_basis(
+    metric_lbl: str,
+    item_obj: dict[str, Any],
+    c_basis: dict[str, Any],
+    model_basis: dict[str, Any],
+) -> tuple[str, str]:
+    """Return ``(share_basis_code, unit_zh)`` where code is ``'ads'`` or ``'ordinary'`` and unit_zh is ``'每 ADS'`` or ``'每股'``."""
+    raw_fields = " ".join(
+        str(x or "")
+        for x in (
+            item_obj.get("share_basis"),
+            item_obj.get("unit"),
+            item_obj.get("unit_text"),
+            (item_obj.get("basis") or {}).get("share_basis") if isinstance(item_obj.get("basis"), dict) else None,
+            metric_lbl,
+        )
+    ).lower()
+    if any(tok in raw_fields for tok in ("ads", "epads", "每ads", "每 ads")):
+        return "ads", "每 ADS"
+    if any(tok in raw_fields for tok in ("ordinary", "per share", "per_share", "每普通股", "每股")):
+        return "ordinary", "每股"
+    top_sb = str(c_basis.get("share_basis") or model_basis.get("share_basis") or "ordinary").strip().lower()
+    if "ads" in top_sb:
+        return "ads", "每 ADS"
+    return "ordinary", "每股"
+
+
+def _format_eps_metric_with_unit(metric_lbl: str, unit_zh: str) -> str:
+    clean = str(metric_lbl or "EPS").strip()
+    low = clean.lower()
+    if unit_zh == "每 ADS" and ("每 ads" in low or "每ads" in low):
+        return clean
+    if unit_zh == "每股" and ("每股" in clean and "每股收益" not in clean.replace("（每股）", "").replace("(每股)", "")):
+        return clean
+    if f"（{unit_zh}）" in clean or f"({unit_zh})" in clean:
+        return clean
+    return f"{clean}（{unit_zh}）"
+
+
+def _format_item_unit(
+    mkey: str,
+    cat: str,
+    metric_lbl: str,
+    item_obj: dict[str, Any],
+    c_basis: dict[str, Any],
+    model_basis: dict[str, Any],
+) -> tuple[str, str | None]:
+    """Return ``(display_unit, eps_share_basis)`` for a consensus diff row."""
+    item_basis_dict = item_obj.get("basis") if isinstance(item_obj.get("basis"), dict) else {}
+    curr = str(
+        item_obj.get("currency")
+        or item_basis_dict.get("currency")
+        or c_basis.get("currency")
+        or model_basis.get("currency")
+        or ""
+    ).strip()
+    if _is_eps_metric(mkey, metric_lbl):
+        sb_code, unit_zh = _detect_eps_share_basis(metric_lbl, item_obj, c_basis, model_basis)
+        return (f"{curr}/{unit_zh}" if curr else unit_zh), sb_code
+    if cat == "opex_ratio" or any(tok in mkey for tok in ("margin", "ratio", "rate", "pct")):
+        return "%", None
+    u_txt = str(model_basis.get("unit_text") or item_obj.get("unit_text") or item_obj.get("unit") or "").strip()
+    if u_txt:
+        return u_txt, None
+    return curr or "-", None
 
 
 def compute_consensus_diff(
@@ -1321,10 +1403,30 @@ def compute_consensus_diff(
             continue
         cons_raw_f = float(cons_val)
         cat = _metric_category(mkey, item.get("category"))
+        is_eps = _is_eps_metric(mkey, metric_lbl)
+        row_unit, eps_sb = _format_item_unit(mkey, cat, metric_lbl, item, c_basis, model_basis)
+        eps_unit_zh = "每 ADS" if eps_sb == "ads" else ("每股" if eps_sb == "ordinary" else None)
+        display_metric = (
+            _format_eps_metric_with_unit(metric_lbl, eps_unit_zh)
+            if (is_eps and eps_unit_zh)
+            else metric_lbl
+        )
 
         p_up = period.upper()
-        p_norm = (model_fingerprint.parse_period_header(period) or {}).get("normalized", p_up).upper()
-        h_entry = house_map.get((p_up, mkey)) or house_map.get((p_norm, mkey))
+        p_parsed = model_fingerprint.parse_period_header(period) or {}
+        p_norm = p_parsed.get("normalized", p_up).upper()
+        p_kind = str(p_parsed.get("kind") or ("quarter" if "Q" in p_up else "annual"))
+        eps_lookup_key = (
+            "diluted_eps_ads"
+            if (is_eps and eps_sb == "ads")
+            else ("diluted_eps_ordinary" if (is_eps and eps_sb == "ordinary") else mkey)
+        )
+        h_entry = (
+            house_map.get((p_up, eps_lookup_key))
+            or house_map.get((p_norm, eps_lookup_key))
+            or house_map.get((p_up, mkey))
+            or house_map.get((p_norm, mkey))
+        )
         house_val = float(item["house"]) if item.get("house") is not None else (
             h_entry["value"] if h_entry else None
         )
@@ -1333,7 +1435,25 @@ def compute_consensus_diff(
             h_entry.get("margin") if h_entry else None
         )
 
-        item_warns, cons_f, scale_factor = _item_basis_and_scale(item, mkey, cat, house_val, cons_raw_f)
+        # For EPS items with explicit item-level share_basis, only flag mismatch when
+        # the model has no separate row matching that basis AND item basis != model basis.
+        item_for_basis = dict(item)
+        if is_eps and eps_sb and item_for_basis.get("share_basis") is None:
+            item_for_basis["share_basis"] = eps_sb
+        item_warns, cons_f, scale_factor = _item_basis_and_scale(item_for_basis, mkey, cat, house_val, cons_raw_f)
+        if is_eps and eps_sb and house_map.get((p_up, eps_lookup_key)) is not None:
+            # Model itself contains a dedicated row for this exact EPS share basis (e.g., separate EPS vs EPADS rows)
+            item_warns = [w for w in item_warns if not w.startswith("share_basis mismatch")]
+        elif is_eps and eps_sb and item.get("house") is not None:
+            # Explicit item-level house & consensus supplied in the same declared share_basis
+            item_sb_explicit = bool(
+                item.get("share_basis")
+                or (isinstance(item.get("basis"), dict) and item["basis"].get("share_basis"))
+                or any(tok in str(item.get("unit") or item.get("unit_text") or metric_lbl).lower() for tok in ("ads", "epads", "per share", "每股", "每ads", "每 ads"))
+            )
+            if item_sb_explicit:
+                item_warns = [w for w in item_warns if not w.startswith("share_basis mismatch")]
+
         cons_margin = item.get("consensus_margin")
         if cons_margin is None and h_entry and h_entry.get("revenue") and mkey in ("operating_income", "net_income"):
             cons_margin = cons_f / h_entry["revenue"]
@@ -1347,8 +1467,11 @@ def compute_consensus_diff(
             diff_rows.append(
                 {
                     "period": period,
-                    "metric": metric_lbl,
+                    "period_kind": p_kind,
+                    "metric": display_metric,
                     "metric_key": mkey,
+                    "unit": row_unit,
+                    "share_basis": eps_sb,
                     "category": cat,
                     "status": "missing_evidence",
                     "basis_aligned": False,
@@ -1437,8 +1560,11 @@ def compute_consensus_diff(
         diff_rows.append(
             {
                 "period": period,
-                "metric": metric_lbl,
+                "period_kind": p_kind,
+                "metric": display_metric,
                 "metric_key": mkey,
+                "unit": row_unit,
+                "share_basis": eps_sb,
                 "category": cat,
                 "status": "ok",
                 "basis_aligned": True,
@@ -1460,6 +1586,24 @@ def compute_consensus_diff(
             }
         )
 
+    # Guard against mixing per-share (每股) and per-ADS (每 ADS) EPS across quarterly vs annual rows:
+    # when both bases appear, assign distinct metric keys & labels so they render as two separate rows/series.
+    eps_bases_seen = {
+        r["share_basis"]
+        for r in diff_rows
+        if r.get("share_basis") in ("ads", "ordinary")
+    }
+    eps_basis_split = len(eps_bases_seen) > 1
+    if eps_basis_split:
+        for r in diff_rows:
+            sb = r.get("share_basis")
+            if sb == "ads":
+                r["metric_key"] = "diluted_eps_ads"
+                r["metric"] = _format_eps_metric_with_unit("Diluted EPADS", "每 ADS")
+            elif sb == "ordinary":
+                r["metric_key"] = "diluted_eps_ordinary"
+                r["metric"] = _format_eps_metric_with_unit("Diluted EPS", "每股")
+
     all_unaligned = bool(diff_rows) and (unaligned_count == len(diff_rows))
     report = {
         "schema_version": 1,
@@ -1475,6 +1619,8 @@ def compute_consensus_diff(
             "checks": checks,
             "warnings": basis_warnings,
             "unaligned_count": unaligned_count,
+            "eps_basis_split": eps_basis_split,
+            "eps_share_bases": sorted(eps_bases_seen),
         },
         "thresholds": eff_thresholds,
         "items": diff_rows,
@@ -1485,20 +1631,29 @@ def compute_consensus_diff(
 
     json_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    # Render Markdown table
+    # Render Markdown table with explicit Unit column (making 每股 vs 每 ADS explicit)
     lines = [
         f"# House vs Consensus Diff ({ticker.strip().upper()})",
         "",
         f"- **Model**: `{mpath.name}` (`sha256: {model_sha}`)",
         f"- **Basis alignment**: {'ALIGNED' if not basis_warnings and unaligned_count == 0 else 'UNALIGNED (missing_evidence): ' + '; '.join(basis_warnings or ['item-level basis mismatch'])}",
         f"- **Exceeds threshold**: {exceeds_count} | **Missing rationale**: {missing_rationale_count} | **Unaligned (missing_evidence)**: {unaligned_count}",
-        "",
-        "| Period | Metric | House | Consensus | Diff | Threshold | Flag | Rationale |",
-        "|---|---|---:|---:|---:|---|---|---|",
     ]
+    if eps_basis_split:
+        lines.append(
+            "- **每股收益口径说明**：季度与年度每股收益存在不同股本口径，已按「每股」与「每 ADS」拆分为两行分别列示，不混用单位。"
+        )
+    lines.extend(
+        [
+            "",
+            "| Period | Metric | Unit | House | Consensus | Diff | Threshold | Flag | Rationale |",
+            "|---|---|---|---:|---:|---:|---|---|---|",
+        ]
+    )
     for row in diff_rows:
         h_s = f"{row['house']:,.2f}" if row["house"] is not None else "N/A"
         c_s = f"{row['consensus']:,.2f}"
+        u_s = str(row.get("unit") or "-")
         if not row.get("basis_aligned", True):
             d_s = "N/A"
             flag = "MISSING_EVIDENCE (UNALIGNED)"
@@ -1513,7 +1668,7 @@ def compute_consensus_diff(
             flag = "EXCEEDS" if row["exceeds_threshold"] else "OK"
         rat_s = row["rationale"] or ("*(missing rationale)*" if row["missing_rationale"] else "-")
         lines.append(
-            f"| {row['period']} | {row['metric']} | {h_s} | {c_s} | {d_s} | {row['threshold']} | {flag} | {rat_s} |"
+            f"| {row['period']} | {row['metric']} | {u_s} | {h_s} | {c_s} | {d_s} | {row['threshold']} | {flag} | {rat_s} |"
         )
     md_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return report

@@ -1008,6 +1008,20 @@ async def resolve_llm_config(
     )
 
     # Only a PTC build compiles subagents, so only it builds their clients.
+    # DALTON-HOOK(subagent-cross-family-reviewer): dynamically pick a cross-family
+    # model for `dalton-model-reviewer` based on the actual modeling subagent's
+    # effective model (with non-blocking single-family fallback).
+    if slot == "primary" and config.subagents.resolved is not None:
+        from .subagents import resolve_cross_family_model_reviewer
+
+        config.subagents.resolved, _ = await resolve_cross_family_model_reviewer(
+            config.subagents.resolved,
+            user_id=user_id,
+            model_pref=model_pref,
+            turn_model=selection.effective_model,
+            policy=policy,
+            role=role,
+        )
     # DALTON-HOOK(antigravity-series): forward policy so mapped Antigravity variants respect models.allowed.
     roles = (
         subagent_roles(

@@ -114,6 +114,59 @@ def validate_dispatch(
             "opts.reviewDraft must be a non-empty path string (≤512 chars)"
         )
 
+    # DALTON-HOOK(workflow-attach-files): validate optional read-only workspace
+    # attachments to be injected by the driver before prompt cap & replay digest.
+    raw_attach = opts.get("attachFiles")
+    attach_files: list[str] = []
+    if raw_attach is not None:
+        if not isinstance(raw_attach, list) or not raw_attach:
+            raise DispatchValidationError(
+                "opts.attachFiles must be a non-empty array of relative paths"
+            )
+        if len(raw_attach) > 10:
+            raise DispatchValidationError(
+                "opts.attachFiles supports at most 10 files per dispatch"
+            )
+        seen_attach: set[str] = set()
+        for idx, item in enumerate(raw_attach):
+            if not isinstance(item, str) or not item.strip():
+                raise DispatchValidationError(
+                    f"opts.attachFiles[{idx}] must be a non-empty relative path string"
+                )
+            if len(item) > 512:
+                raise DispatchValidationError(
+                    f"opts.attachFiles[{idx}] exceeds 512 characters"
+                )
+            if "\x00" in item:
+                raise DispatchValidationError(
+                    f"opts.attachFiles[{idx}] contains invalid NUL byte"
+                )
+            cleaned = item.strip().replace("\\", "/")
+            if cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":"):
+                raise DispatchValidationError(
+                    f"opts.attachFiles[{idx}] must be a workspace-relative path: {item!r}"
+                )
+            parts: list[str] = []
+            for seg in cleaned.split("/"):
+                if not seg or seg == ".":
+                    continue
+                if seg == "..":
+                    if not parts:
+                        raise DispatchValidationError(
+                            f"opts.attachFiles[{idx}] escapes workspace root: {item!r}"
+                        )
+                    parts.pop()
+                    continue
+                parts.append(seg)
+            if not parts:
+                raise DispatchValidationError(
+                    f"opts.attachFiles[{idx}] resolves to empty path: {item!r}"
+                )
+            norm_path = "/".join(parts)
+            if norm_path not in seen_attach:
+                seen_attach.add(norm_path)
+                attach_files.append(norm_path)
+
     # DALTON-HOOK(workflow-journal): a read-only probe dispatch (branch
     # verification, the deliverables hash check) reports files that may
     # legitimately not exist — it opts out of the declared-artifact check.
@@ -122,11 +175,14 @@ def validate_dispatch(
         raise DispatchValidationError("opts.checkFiles must be a boolean")
 
     effective_prompt = compose_child_prompt(prompt, schema)
-    check_prompt_cap(effective_prompt, caps)
+    if not attach_files:
+        check_prompt_cap(effective_prompt, caps)
 
     return {
         "subagent_type": subagent_type,
         "prompt": effective_prompt,
+        "raw_prompt": prompt,  # DALTON-HOOK(workflow-attach-files)
+        "attach_files": attach_files,  # DALTON-HOOK(workflow-attach-files)
         "label": normalized_label,
         "phase": normalized_phase,
         "schema": schema,
