@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
+from collections.abc import Mapping
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -13,6 +16,7 @@ from src.dalton.company_identity import reject_company_system_auth
 from src.dalton.coverage import CoverageDataSourceError, list_user_coverage_summary
 from src.dalton.settings import get_dalton_settings
 from src.dalton.watchlist.custom_columns import (
+    CUSTOM_REF_PREFIX,
     CustomColumnNotFoundError,
     CustomColumnValidationError,
     create_custom_column,
@@ -32,13 +36,14 @@ from src.dalton.watchlist.service import (
     WatchlistMutationService,
     WatchlistScopeChangedError,
 )
+from src.dalton.watchlist.table_state import TABLE_COLUMN_ALIASES, VALID_TIER_FILTERS
 from src.dalton.watchlist.views import (
     WatchlistViewNotFoundError,
     WatchlistViewValidationError,
     create_watchlist_view,
     delete_watchlist_view,
     list_watchlist_views,
-    render_watchlist_csv,
+    render_watchlist_csv_with_stats,
     update_watchlist_view,
 )
 from src.server.utils.api import CurrentUserId, handle_api_exceptions
@@ -421,6 +426,250 @@ async def delete_watchlist_view_endpoint(
         ) from exc
 
 
+EXPORT_MAX_WAIT_SECONDS = 5.0
+EXPORT_POLL_INTERVAL_SECONDS = 0.5
+_EXPORT_VALUATION_COLS = frozenset({"pe_fy1", "pe_fy2", "eps_growth_fy2"})
+_EXPORT_STATIC_COLS = frozenset({"symbol_name", "tier", "peer_group", "tags"})
+
+
+def _merge_export_pending_list(
+    prev_list: list[str],
+    next_list: list[str],
+    polled_set: set[str],
+) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for sym in prev_list:
+        up = str(sym).strip().upper()
+        if up and up not in polled_set and up not in seen:
+            seen.add(up)
+            merged.append(up)
+    for sym in next_list:
+        up = str(sym).strip().upper()
+        if up and up not in seen:
+            seen.add(up)
+            merged.append(up)
+    return merged
+
+
+def _merge_export_metrics_subset(
+    base: dict[str, Any],
+    subset: Mapping[str, Any],
+    polled_symbols: list[str],
+) -> dict[str, Any]:
+    polled_set = {s.upper() for s in polled_symbols}
+    merged_items: dict[str, dict[str, Any]] = {
+        k: dict(v) for k, v in (base.get("items") or {}).items() if isinstance(v, Mapping)
+    }
+    for sym, raw_row in (subset.get("items") or {}).items():
+        if not isinstance(raw_row, Mapping):
+            continue
+        prev_row = merged_items.get(sym)
+        if prev_row is None:
+            merged_items[sym] = dict(raw_row)
+            continue
+        combined = dict(prev_row)
+        for field, val in raw_row.items():
+            if field == "custom_columns" and isinstance(val, Mapping):
+                prev_cc = dict(prev_row.get("custom_columns") or {})
+                for slug, cc_val in val.items():
+                    if cc_val is not None or slug not in prev_cc:
+                        prev_cc[slug] = cc_val
+                combined["custom_columns"] = prev_cc
+            elif val is not None or combined.get(field) is None:
+                combined[field] = val
+        merged_items[sym] = combined
+
+    next_pending = _merge_export_pending_list(
+        list(base.get("pending_symbols") or []),
+        list(subset.get("pending_symbols") or []),
+        polled_set,
+    )
+    next_snap = _merge_export_pending_list(
+        list(base.get("snapshot_pending_symbols") or []),
+        list(subset.get("snapshot_pending_symbols") or []),
+        polled_set,
+    )
+    next_val = _merge_export_pending_list(
+        list(base.get("pending_valuation_symbols") or []),
+        list(subset.get("pending_valuation_symbols") or []),
+        polled_set,
+    )
+    next_custom = _merge_export_pending_list(
+        list(base.get("pending_custom_column_symbols") or []),
+        list(subset.get("pending_custom_column_symbols") or []),
+        polled_set,
+    )
+    next_benchmarks = (
+        list(subset.get("pending_benchmark_symbols") or [])
+        if "pending_benchmark_symbols" in subset
+        else list(base.get("pending_benchmark_symbols") or [])
+    )
+    return {
+        **base,
+        "items": merged_items,
+        "custom_columns": subset.get("custom_columns") or base.get("custom_columns") or [],
+        "custom_columns_error": (
+            subset.get("custom_columns_error")
+            if not next_custom
+            else (subset.get("custom_columns_error") or base.get("custom_columns_error"))
+        ),
+        "custom_columns_error_code": (
+            subset.get("custom_columns_error_code")
+            if not next_custom
+            else (subset.get("custom_columns_error_code") or base.get("custom_columns_error_code"))
+        ),
+        "pending_symbols": next_pending,
+        "snapshot_pending_symbols": next_snap,
+        "pending_valuation_symbols": next_val,
+        "pending_custom_column_symbols": next_custom,
+        "pending_benchmark_symbols": next_benchmarks,
+    }
+
+
+def _collect_export_pending_symbols(
+    res: Mapping[str, Any],
+    *,
+    export_symbols: list[str],
+    include_valuation: bool,
+    include_custom_columns: bool,
+) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    sources: list[Any] = [
+        res.get("pending_symbols") or [],
+        res.get("snapshot_pending_symbols") or [],
+    ]
+    if include_valuation:
+        sources.append(res.get("pending_valuation_symbols") or [])
+    if include_custom_columns:
+        sources.append(res.get("pending_custom_column_symbols") or [])
+    for bucket in sources:
+        for sym in bucket:
+            up = str(sym).strip().upper()
+            if up and up not in seen:
+                seen.add(up)
+                out.append(up)
+    if include_custom_columns and (res.get("pending_benchmark_symbols") or []):
+        for sym in export_symbols:
+            if sym not in seen:
+                seen.add(sym)
+                out.append(sym)
+    return out
+
+
+async def _fetch_export_metrics_bounded(
+    uid: str,
+    *,
+    export_symbols: list[str],
+    include_valuation: bool,
+    include_custom_columns: bool,
+    custom_column_slugs: list[str] | None,
+) -> dict[str, Any]:
+    if not export_symbols:
+        return {
+            "ok": True,
+            "items": {},
+            "custom_columns": [],
+            "pending_symbols": [],
+            "snapshot_pending_symbols": [],
+            "pending_valuation_symbols": [],
+            "pending_custom_column_symbols": [],
+            "pending_benchmark_symbols": [],
+        }
+
+    svc = WatchlistMetricsService()
+    deadline = time.monotonic() + max(0.05, float(EXPORT_MAX_WAIT_SECONDS))
+
+    def _call_metrics(batch: list[str]) -> Any:
+        return svc.get_metrics_for_user(
+            uid,
+            symbols=batch,
+            include_valuation=include_valuation,
+            include_custom_columns=include_custom_columns,
+            custom_column_slugs=custom_column_slugs,
+        )
+
+    try:
+        remaining = max(0.05, deadline - time.monotonic())
+        metrics_res: dict[str, Any] = dict(
+            await asyncio.wait_for(_call_metrics(export_symbols), timeout=remaining)
+        )
+    except TimeoutError:
+        return {
+            "ok": True,
+            "items": {},
+            "custom_columns": [],
+            "pending_symbols": list(export_symbols),
+            "snapshot_pending_symbols": list(export_symbols),
+            "pending_valuation_symbols": list(export_symbols) if include_valuation else [],
+            "pending_custom_column_symbols": list(export_symbols) if include_custom_columns else [],
+            "pending_benchmark_symbols": [],
+        }
+
+    pending_syms = _collect_export_pending_symbols(
+        metrics_res,
+        export_symbols=export_symbols,
+        include_valuation=include_valuation,
+        include_custom_columns=include_custom_columns,
+    )
+    batch_limit: int | None = None
+    while pending_syms and time.monotonic() < deadline:
+        is_cc_timeout = (
+            metrics_res.get("custom_columns_error_code") == "eval_timeout"
+            or (
+                bool(metrics_res.get("custom_columns_error"))
+                and bool(metrics_res.get("pending_custom_column_symbols"))
+            )
+        )
+        if is_cc_timeout and len(pending_syms) > 1:
+            if batch_limit is None or batch_limit >= len(pending_syms):
+                batch_limit = max(1, len(pending_syms) // 2)
+
+        sleep_s = min(
+            max(0.0, float(EXPORT_POLL_INTERVAL_SECONDS)),
+            max(0.0, deadline - time.monotonic()),
+        )
+        if sleep_s > 0:
+            await asyncio.sleep(sleep_s)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            break
+
+        poll_batch = (
+            pending_syms[:batch_limit]
+            if batch_limit is not None and len(pending_syms) > batch_limit
+            else pending_syms
+        )
+        try:
+            subset = await asyncio.wait_for(_call_metrics(poll_batch), timeout=remaining)
+        except TimeoutError:
+            if len(poll_batch) > 1:
+                batch_limit = max(1, len(poll_batch) // 2)
+                continue
+            break
+
+        subset_timed_out = (
+            subset.get("custom_columns_error_code") == "eval_timeout"
+            or (
+                bool(subset.get("custom_columns_error"))
+                and bool(subset.get("pending_custom_column_symbols"))
+            )
+        )
+        if subset_timed_out and len(poll_batch) > 1:
+            batch_limit = max(1, len(poll_batch) // 2)
+
+        metrics_res = _merge_export_metrics_subset(metrics_res, subset, poll_batch)
+        pending_syms = _collect_export_pending_symbols(
+            metrics_res,
+            export_symbols=export_symbols,
+            include_valuation=include_valuation,
+            include_custom_columns=include_custom_columns,
+        )
+
+    return metrics_res
+
+
 @router.get("/export")
 @handle_api_exceptions("export personal watchlist csv", logger)
 async def export_watchlist_csv_endpoint(
@@ -431,31 +680,121 @@ async def export_watchlist_csv_endpoint(
         default=True,
         description="Whether to include the user's personal custom columns",
     ),
+    locale: str | None = Query(
+        default=None,
+        description="Optional UI locale (e.g. zh-CN or en-US) for pending placeholder text",
+    ),
+    accept_language: str | None = Header(default=None, alias="Accept-Language"),
 ) -> Response:
     uid = str(user_id).strip()
     reject_company_system_auth(uid)
+    norm_tier: str | None = None
+    if tier is not None and str(tier).strip():
+        tf = str(tier).strip().lower()
+        if tf not in VALID_TIER_FILTERS:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "invalid_tier",
+                    "message": f"分档参数仅支持 all / core / watch / radar，当前为 `{tier}`。",
+                },
+            )
+        norm_tier = None if tf == "all" else tf
+
     summary = await list_user_coverage_summary(uid)
     companies = [
         *(summary.get("core") or []),
         *(summary.get("watch") or []),
         *(summary.get("radar") or []),
     ]
+    filtered_companies = [
+        c
+        for c in companies
+        if norm_tier is None or str(c.get("tier") or "").strip().lower() == norm_tier
+    ]
+    export_symbols = list(
+        dict.fromkeys(
+            str(c.get("ticker") or "").strip().upper()
+            for c in filtered_companies
+            if not c.get("is_private") and str(c.get("ticker") or "").strip()
+        )
+    )
+
     col_list = (
         [c.strip() for c in columns.split(",") if c.strip()]
         if columns
         else None
     )
-    metrics_res = await WatchlistMetricsService().get_metrics_for_user(
-        uid,
-        include_custom_columns=include_custom_columns,
-    )
+    if col_list is not None:
+        canon_cols = [TABLE_COLUMN_ALIASES.get(c, c) for c in col_list]
+        selected_custom_slugs = list(
+            dict.fromkeys(
+                c[len(CUSTOM_REF_PREFIX) :]
+                for c in canon_cols
+                if c.startswith(CUSTOM_REF_PREFIX) and c[len(CUSTOM_REF_PREFIX) :]
+            )
+        )
+        effective_include_custom = bool(include_custom_columns and selected_custom_slugs)
+        needs_valuation = effective_include_custom or bool(
+            set(canon_cols) & _EXPORT_VALUATION_COLS
+        )
+        needs_any_metrics = effective_include_custom or needs_valuation or bool(
+            set(canon_cols) - _EXPORT_STATIC_COLS
+        )
+    else:
+        selected_custom_slugs = None
+        effective_include_custom = include_custom_columns
+        needs_valuation = True
+        needs_any_metrics = True
+
+    if needs_any_metrics:
+        metrics_res = await _fetch_export_metrics_bounded(
+            uid,
+            export_symbols=export_symbols,
+            include_valuation=needs_valuation,
+            include_custom_columns=effective_include_custom,
+            custom_column_slugs=selected_custom_slugs,
+        )
+    else:
+        metrics_res = {
+            "ok": True,
+            "items": {},
+            "custom_columns": [],
+            "pending_symbols": [],
+            "snapshot_pending_symbols": [],
+            "pending_valuation_symbols": [],
+            "pending_custom_column_symbols": [],
+            "pending_benchmark_symbols": [],
+        }
+
+    lang_hint = str(locale or accept_language or "").strip().lower()
+    pending_placeholder = "pending" if lang_hint.startswith("en") else "待更新"
+
+    custom_columns_meta = list(metrics_res.get("custom_columns") or [])
+    if effective_include_custom and not custom_columns_meta:
+        try:
+            all_owned_cc = await list_custom_columns(uid)
+            if selected_custom_slugs is not None:
+                wanted = set(selected_custom_slugs)
+                custom_columns_meta = [c for c in all_owned_cc if c.get("slug") in wanted]
+            else:
+                custom_columns_meta = all_owned_cc
+        except Exception:
+            custom_columns_meta = []
+
     try:
-        csv_text = render_watchlist_csv(
+        csv_text, pending_cell_count = render_watchlist_csv_with_stats(
             companies=companies,
             metrics_by_ticker=metrics_res.get("items") or {},
-            custom_columns=metrics_res.get("custom_columns") or [],
+            custom_columns=custom_columns_meta,
             columns=col_list,
             tier_filter=tier,
+            pending_symbols=metrics_res.get("pending_symbols") or (),
+            pending_valuation_symbols=metrics_res.get("pending_valuation_symbols") or (),
+            pending_custom_column_symbols=metrics_res.get("pending_custom_column_symbols") or (),
+            snapshot_pending_symbols=metrics_res.get("snapshot_pending_symbols") or (),
+            pending_benchmark_symbols=metrics_res.get("pending_benchmark_symbols") or (),
+            pending_placeholder=pending_placeholder,
         )
     except WatchlistViewValidationError as exc:
         raise HTTPException(
@@ -465,7 +804,11 @@ async def export_watchlist_csv_endpoint(
     return Response(
         content=csv_text.encode("utf-8-sig"),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": 'attachment; filename="watchlist.csv"'},
+        headers={
+            "Content-Disposition": 'attachment; filename="watchlist.csv"',
+            "X-Watchlist-Export-Pending-Count": str(pending_cell_count),
+            "Access-Control-Expose-Headers": "Content-Disposition, X-Watchlist-Export-Pending-Count",
+        },
     )
 
 

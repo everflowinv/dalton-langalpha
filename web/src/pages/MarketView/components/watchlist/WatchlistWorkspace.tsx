@@ -11,7 +11,7 @@ import { useIsMobile } from '@/hooks/useIsMobile';
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { portfolioHoldingsQuery } from '@/hooks/membershipQueries';
 import { queryKeys } from '@/lib/queryKeys';
-import { apiErrorDetailMessage, apiErrorStatus } from '@/api/errors';
+import { apiErrorDetailMessage, apiErrorObject, apiErrorStatus } from '@/api/errors';
 import { useQuotes } from '@/lib/quotes';
 import { useMarketStatus } from '@/lib/quotes/useMarketStatus';
 import {
@@ -22,11 +22,14 @@ import {
   canonicalizeWatchlistColumnKey,
   createWatchlistView,
   customColumnKey,
+  customColumnSlug,
   deleteWatchlistCustomColumn,
   deleteWatchlistView,
   exportWatchlistCsv,
   flattenWatchlistCompanies,
+  isBuiltinWatchlistColumn,
   isCustomColumnKey,
+  isSortableWatchlistColumn,
   mergeQuotesIntoWatchlistMetrics,
   mutateWatchlist,
   previewWatchlistMutation,
@@ -39,11 +42,14 @@ import {
   type PersonalWatchlistCompany,
   type WatchlistAnyColumnKey,
   type WatchlistChatToolEvent,
+  type WatchlistColumnKey,
   type WatchlistCustomColumn,
   type WatchlistCustomColumnsResponse,
   type WatchlistPreviewResponse,
+  type WatchlistTableStateDirective,
   type WatchlistTier,
   type WatchlistViewPreset,
+  type WatchlistViewsResponse,
 } from '@/lib/dalton/watchlist';
 import { useTeamReadOnly } from '../../../ChatAgent/components/dalton/TeamSharing';
 import { buildMarketViewUrl } from '../../utils/marketRoute';
@@ -163,6 +169,132 @@ const TIER_LABEL_KEY: Record<WatchlistTier, string> = {
   radar: 'marketView:watchlist.tiers.radar',
 };
 
+const COLUMN_LABEL_KEY: Record<WatchlistColumnKey, string> = {
+  tier: 'marketView:watchlist.columns.tier',
+  price: 'marketView:watchlist.columns.price',
+  chg_1d: 'marketView:watchlist.columns.chg_1d',
+  chg_1w: 'marketView:watchlist.columns.chg_1w',
+  chg_1m: 'marketView:watchlist.columns.chg_1m',
+  chg_3m: 'marketView:watchlist.columns.chg_3m',
+  chg_ytd: 'marketView:watchlist.columns.chg_ytd',
+  chg_1y: 'marketView:watchlist.columns.chg_1y',
+  pe_fy1: 'marketView:watchlist.columns.pe_fy1',
+  pe_fy2: 'marketView:watchlist.columns.pe_fy2',
+  eps_growth_fy2: 'marketView:watchlist.columns.eps_growth_fy2',
+  range_52w: 'marketView:watchlist.columns.range_52w',
+  rsi_14d: 'marketView:watchlist.columns.rsi_14d',
+  rsi_30d: 'marketView:watchlist.columns.rsi_30d',
+  vol_ratio_5_20: 'marketView:watchlist.columns.vol_ratio_5_20',
+  market_cap: 'marketView:watchlist.columns.market_cap',
+  next_earnings: 'marketView:watchlist.columns.next_earnings',
+  peer_group: 'marketView:watchlist.columns.peer_group',
+  tags: 'marketView:watchlist.columns.tags',
+};
+
+type TranslateFn = (key: string, opts?: Record<string, unknown>) => string;
+
+function resolveColumnDisplayLabel(
+  rawCol: string,
+  customColumns: readonly WatchlistCustomColumn[],
+  t: TranslateFn,
+): string {
+  const trimmed = rawCol.trim();
+  if (trimmed === 'symbol_name' || trimmed === 'ticker') {
+    return t('marketView:watchlist.columns.symbolName');
+  }
+  const canon = canonicalizeWatchlistColumnKey(trimmed);
+  if (canon && isBuiltinWatchlistColumn(canon)) {
+    return t(COLUMN_LABEL_KEY[canon]);
+  }
+  const slug = canon ? customColumnSlug(canon) : customColumnSlug(trimmed);
+  if (slug) {
+    const found = customColumns.find((c) => c.slug === slug);
+    return found?.label || slug;
+  }
+  return trimmed;
+}
+
+function formatTableStateDirectiveToast(
+  directive: WatchlistTableStateDirective,
+  customColumns: readonly WatchlistCustomColumn[],
+  t: TranslateFn,
+): string {
+  const parts: string[] = [];
+  if (directive.reset) {
+    parts.push(t('marketView:watchlist.tableState.reset'));
+  }
+  if (
+    directive.tier_filter === 'all' ||
+    directive.tier_filter === 'core' ||
+    directive.tier_filter === 'watch' ||
+    directive.tier_filter === 'radar'
+  ) {
+    const tierLabel =
+      directive.tier_filter === 'all'
+        ? t('marketView:watchlist.tiers.all')
+        : t(TIER_LABEL_KEY[directive.tier_filter]);
+    parts.push(t('marketView:watchlist.tableState.filterTier', { tier: tierLabel }));
+  }
+  if (Array.isArray(directive.show_columns) && directive.show_columns.length > 0) {
+    const labels = directive.show_columns.map((c) => resolveColumnDisplayLabel(c, customColumns, t));
+    parts.push(t('marketView:watchlist.tableState.showColumns', { columns: labels.join(', ') }));
+  }
+  if (Array.isArray(directive.hide_columns) && directive.hide_columns.length > 0) {
+    const labels = directive.hide_columns.map((c) => resolveColumnDisplayLabel(c, customColumns, t));
+    parts.push(t('marketView:watchlist.tableState.hideColumns', { columns: labels.join(', ') }));
+  }
+  if (directive.sort && typeof directive.sort.column === 'string' && directive.sort.column.trim()) {
+    const colLabel = resolveColumnDisplayLabel(directive.sort.column, customColumns, t);
+    const dirLabel =
+      directive.sort.direction === 'asc'
+        ? t('marketView:watchlist.tableState.sortAsc')
+        : t('marketView:watchlist.tableState.sortDesc');
+    parts.push(
+      t('marketView:watchlist.tableState.sortBy', { column: colLabel, direction: dirLabel }),
+    );
+  }
+  if (parts.length === 0) {
+    return t('marketView:watchlist.tableState.updated');
+  }
+  return parts.join(t('marketView:watchlist.tableState.separator'));
+}
+
+function resolvePresetErrorMessage(err: unknown, t: TranslateFn): string {
+  const code = apiErrorObject(err)?.code;
+  const status = apiErrorStatus(err);
+  if (code === 'duplicate_name' || status === 409) {
+    return t('marketView:watchlist.presets.errors.duplicateName');
+  }
+  if (code === 'max_views_exceeded') {
+    return t('marketView:watchlist.presets.errors.maxViewsExceeded');
+  }
+  if (code === 'invalid_name') {
+    return t('marketView:watchlist.presets.errors.invalidName');
+  }
+  if (code === 'unknown_custom_column') {
+    return t('marketView:watchlist.presets.errors.unknownCustomColumn');
+  }
+  if (code === 'invalid_columns' || code === 'invalid_view_state') {
+    return t('marketView:watchlist.presets.errors.invalidConfig');
+  }
+  if (code === 'not_found' || status === 404) {
+    return t('marketView:watchlist.presets.errors.notFound');
+  }
+  return t('marketView:watchlist.errors.mutateFailed');
+}
+
+function resolveCustomColumnDeleteErrorMessage(err: unknown, t: TranslateFn): string {
+  const code = apiErrorObject(err)?.code;
+  const status = apiErrorStatus(err);
+  if (code === 'column_in_use') {
+    return t('marketView:watchlist.customColumns.errors.inUse');
+  }
+  if (code === 'not_found' || status === 404) {
+    return t('marketView:watchlist.customColumns.errors.notFound');
+  }
+  return t('marketView:watchlist.errors.mutateFailed');
+}
+
 export function WatchlistWorkspace({
   scope,
   onScopeChange,
@@ -175,7 +307,7 @@ export function WatchlistWorkspace({
   onDragStart,
   onJumpToChart,
 }: WatchlistWorkspaceProps): React.ReactElement {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { toast } = useToast();
@@ -354,6 +486,11 @@ export function WatchlistWorkspace({
     listedSymbols,
   ]);
 
+  const validCustomColumnKeys = useMemo(
+    () => new Set<string>(customColumns.map((col) => customColumnKey(col.slug))),
+    [customColumns],
+  );
+
   const handleWatchlistToolResult = useCallback(
     (evt: WatchlistChatToolEvent) => {
       if (evt.type === 'watchlist_table_state') {
@@ -364,9 +501,9 @@ export function WatchlistWorkspace({
         setSortField(next.sortField);
         setSortDir(next.sortDir);
         setTierFilter(next.tierFilter);
-        if (evt.summary) {
-          toast({ title: evt.summary });
-        }
+        toast({
+          title: formatTableStateDirectiveToast(evt.table_state, customColumns, t),
+        });
         return;
       }
 
@@ -399,7 +536,7 @@ export function WatchlistWorkspace({
         });
       }
     },
-    [persistVisibleColumns, queryClient, toast, t],
+    [customColumns, persistVisibleColumns, queryClient, toast, t],
   );
 
   const handleDeleteCustomColumn = useCallback(
@@ -412,8 +549,30 @@ export function WatchlistWorkspace({
         if (tableStateRef.current.sortField === colKey) {
           setSortField(null);
         }
+        queryClient.setQueryData<WatchlistViewsResponse>(
+          queryKeys.dalton.watchlistViews(),
+          (prev) => {
+            if (!prev?.views) return prev;
+            return {
+              ...prev,
+              views: prev.views.map((view) => {
+                const cleanedCols = (view.columns ?? []).filter((c) => c !== colKey);
+                const nextState = view.view_state ? { ...view.view_state } : {};
+                if (nextState.sort_field === colKey || nextState.sort_field === col.slug) {
+                  nextState.sort_field = null;
+                }
+                return {
+                  ...view,
+                  columns: cleanedCols.length > 0 ? cleanedCols : [...DEFAULT_WATCHLIST_COLUMNS],
+                  view_state: nextState,
+                };
+              }),
+            };
+          },
+        );
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistCustomColumns() }),
+          queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistViews() }),
           queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistMetricsAll() }),
           queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlist() }),
         ]);
@@ -423,7 +582,7 @@ export function WatchlistWorkspace({
       } catch (err) {
         toast({
           variant: 'destructive',
-          title: apiErrorDetailMessage(err) || t('marketView:watchlist.errors.mutateFailed'),
+          title: resolveCustomColumnDeleteErrorMessage(err, t),
         });
       }
     },
@@ -434,7 +593,11 @@ export function WatchlistWorkspace({
     (view: WatchlistViewPreset) => {
       const nextCols = (view.columns ?? [])
         .map((c) => canonicalizeWatchlistColumnKey(c))
-        .filter((c): c is WatchlistAnyColumnKey => c !== null);
+        .filter((c): c is WatchlistAnyColumnKey => {
+          if (c === null) return false;
+          if (isCustomColumnKey(c)) return validCustomColumnKeys.has(c);
+          return isBuiltinWatchlistColumn(c);
+        });
       persistVisibleColumns(nextCols.length > 0 ? nextCols : [...DEFAULT_WATCHLIST_COLUMNS]);
       const st = view.view_state ?? {};
       if (st.tier_filter === 'all' || st.tier_filter === 'core' || st.tier_filter === 'watch' || st.tier_filter === 'radar') {
@@ -447,7 +610,11 @@ export function WatchlistWorkspace({
           setSortField('ticker');
         } else {
           const canonSort = canonicalizeWatchlistColumnKey(st.sort_field);
-          setSortField(canonSort);
+          const sortValid =
+            canonSort !== null &&
+            isSortableWatchlistColumn(canonSort) &&
+            (!isCustomColumnKey(canonSort) || validCustomColumnKeys.has(canonSort));
+          setSortField(sortValid ? canonSort : null);
         }
       }
       if (st.sort_dir === 'asc' || st.sort_dir === 'desc') {
@@ -462,7 +629,7 @@ export function WatchlistWorkspace({
       setActiveViewId(view.view_id);
       toast({ title: t('marketView:watchlist.presets.switchedToast', { name: view.name }) });
     },
-    [persistVisibleColumns, toast, t],
+    [persistVisibleColumns, validCustomColumnKeys, toast, t],
   );
 
   const handleCreateViewPreset = useCallback(
@@ -487,7 +654,7 @@ export function WatchlistWorkspace({
       } catch (err) {
         toast({
           variant: 'destructive',
-          title: apiErrorDetailMessage(err) || t('marketView:watchlist.errors.mutateFailed'),
+          title: resolvePresetErrorMessage(err, t),
         });
         return false;
       } finally {
@@ -516,7 +683,7 @@ export function WatchlistWorkspace({
     } catch (err) {
       toast({
         variant: 'destructive',
-        title: apiErrorDetailMessage(err) || t('marketView:watchlist.errors.mutateFailed'),
+        title: resolvePresetErrorMessage(err, t),
       });
     } finally {
       setPresetBusy(false);
@@ -536,7 +703,7 @@ export function WatchlistWorkspace({
       } catch (err) {
         toast({
           variant: 'destructive',
-          title: apiErrorDetailMessage(err) || t('marketView:watchlist.errors.mutateFailed'),
+          title: resolvePresetErrorMessage(err, t),
         });
       } finally {
         setPresetBusy(false);
@@ -548,11 +715,17 @@ export function WatchlistWorkspace({
   const handleExportCsv = useCallback(async () => {
     setExportingCsv(true);
     try {
-      const { blob, filename } = await exportWatchlistCsv({
+      const { blob, filename, pendingCount = 0 } = await exportWatchlistCsv({
         tier: tierFilter,
         columns: visibleColumns,
         includeCustomColumns: true,
+        locale: i18n?.language,
       });
+      if (pendingCount > 0) {
+        toast({
+          title: t('marketView:watchlist.export.partialNotice', { count: pendingCount }),
+        });
+      }
       const url = URL.createObjectURL(blob);
       try {
         const a = document.createElement('a');
@@ -564,15 +737,15 @@ export function WatchlistWorkspace({
       } finally {
         URL.revokeObjectURL(url);
       }
-    } catch (err) {
+    } catch {
       toast({
         variant: 'destructive',
-        title: apiErrorDetailMessage(err) || t('marketView:watchlist.export.failed'),
+        title: t('marketView:watchlist.export.failed'),
       });
     } finally {
       setExportingCsv(false);
     }
-  }, [tierFilter, visibleColumns, toast, t]);
+  }, [tierFilter, visibleColumns, i18n?.language, toast, t]);
 
   // Privacy boundary: ONLY inject personal watchlist context in private sessions
   // (Chief of Staff Home scope === 'all', or the user's own non-shared workspace).
@@ -960,6 +1133,7 @@ export function WatchlistWorkspace({
             customColumns={customColumns}
             pendingCustomColumnSymbols={pendingCustomColumnSymbols}
             customColumnsError={metricsData?.custom_columns_error ?? null}
+            customColumnsErrorCode={metricsData?.custom_columns_error_code ?? null}
             groupedByTier={groupedByTier}
             holdingSymbols={holdingSymbols}
             sortField={sortField}

@@ -412,6 +412,7 @@ def make_new_company_dict(
     market: str | None = None,
     peer_group: str = "",
     has_active_workspace: bool = False,
+    workspace_id: str | None = None,
     extra_fields: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Construct a complete `coverage.yaml`-compatible company dict for newly added tickers."""
@@ -425,7 +426,18 @@ def make_new_company_dict(
         if candidate and candidate not in search_names:
             search_names.append(candidate)
 
-    ws_status = "active" if has_active_workspace else ("planned" if resolved_market == "US" else "none")
+    ws_id_clean = str(workspace_id or "").strip() or None
+    ws_status = (
+        "active"
+        if (has_active_workspace or ws_id_clean)
+        else ("planned" if resolved_market == "US" else "none")
+    )
+    ws_obj: dict[str, Any] = {
+        "name": sym,
+        "status": ws_status,
+    }
+    if ws_id_clean:
+        ws_obj["workspace_id"] = ws_id_clean
     company: dict[str, Any] = {
         "ticker": sym,
         "name": display_name,
@@ -444,10 +456,7 @@ def make_new_company_dict(
             "group": TIER_EARNINGS_GROUPS[norm_tier],
             "ir_url": None,
         },
-        "workspace": {
-            "name": sym,
-            "status": ws_status,
-        },
+        "workspace": ws_obj,
         "coverage_stage": "none",
         "note": None,
     }

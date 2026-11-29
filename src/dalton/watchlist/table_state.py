@@ -65,6 +65,7 @@ TABLE_SORTABLE_BUILTIN_COLUMNS: frozenset[str] = frozenset(
         "eps_growth_fy2",
         "next_earnings",
         "peer_group",
+        "tags",
     }
 )
 

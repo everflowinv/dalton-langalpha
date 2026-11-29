@@ -313,9 +313,28 @@
       "sectionTitle": "Custom columns",
       "pending": "Rechecking",
       "pendingTooltip": "Calculating in the background; values will update automatically",
+      "timeoutPendingTooltip": "Calculation timed out; retrying in smaller batches automatically",
+      "timeoutTooltip": "Calculation timed out; will retry automatically",
+      "maxSymbolsTooltip": "Too many symbols to evaluate at once; narrow your filter and try again",
+      "errorTooltip": "Custom column temporarily unavailable",
       "deleteAria": "Delete custom column {{label}}",
       "createdToast": "Added custom column \"{{label}}\"",
-      "deletedToast": "Deleted custom column \"{{label}}\""
+      "deletedToast": "Deleted custom column \"{{label}}\"",
+      "errors": {
+        "inUse": "This custom column is referenced by another column. Update or delete dependent columns first.",
+        "notFound": "Custom column not found"
+      }
+    },
+    "tableState": {
+      "updated": "Updated table view",
+      "reset": "Reset table columns and filters",
+      "filterTier": "Filtered to {{tier}}",
+      "showColumns": "Shown columns: {{columns}}",
+      "hideColumns": "Hidden columns: {{columns}}",
+      "sortBy": "Sorted by {{column}} ({{direction}})",
+      "sortAsc": "ascending",
+      "sortDesc": "descending",
+      "separator": "; "
     },
     "presets": {
       "button": "Presets",
@@ -328,12 +347,21 @@
       "savedToast": "Saved preset \"{{name}}\"",
       "updatedToast": "Updated preset \"{{name}}\"",
       "deletedToast": "Deleted preset \"{{name}}\"",
-      "switchedToast": "Switched to preset \"{{name}}\""
+      "switchedToast": "Switched to preset \"{{name}}\"",
+      "errors": {
+        "duplicateName": "A preset with this name already exists. Choose a different name or update the existing preset.",
+        "maxViewsExceeded": "Preset limit reached. Delete an unused preset first.",
+        "invalidName": "Invalid preset name",
+        "unknownCustomColumn": "Includes a removed custom column. Refresh and try again.",
+        "invalidConfig": "Invalid preset columns or sort settings",
+        "notFound": "Preset not found"
+      }
     },
     "export": {
       "button": "Export CSV",
       "exporting": "Exporting…",
-      "failed": "Failed to export CSV"
+      "failed": "Failed to export CSV",
+      "partialNotice": "{{count}} metric value(s) were still updating and are marked as \"pending\" in the exported CSV"
     },
     "valuation": {
       "fyEnd": "FY end {{date}}",
@@ -352,6 +380,8 @@
       "tickersLabel": "Ticker symbols (one per line, or comma/space separated)",
       "tickersPlaceholder": "Paste one ticker per line, or separate by comma/space, e.g.\nNVDA\nTSM\n0700.HK",
       "parsedCount": "{{count}} ticker(s) detected",
+      "batchPreviewSummary": "Confirm adding the following {{count}} ticker(s) to {{tier}}",
+      "notFoundTickers": "Unrecognized tickers (skipped): {{tickers}}",
       "tierLabel": "Target tier",
       "submit": "Add"
     },

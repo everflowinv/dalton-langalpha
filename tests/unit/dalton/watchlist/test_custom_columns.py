@@ -100,6 +100,7 @@ class _TransactionalAutospecDbStore:
 
     def __init__(self) -> None:
         self.rows: dict[str, dict[str, Any]] = {}  # column_id -> row
+        self.view_rows: dict[str, dict[str, Any]] = {}  # view_id -> row
         self.coverage_rows: dict[str, list[dict[str, Any]]] = {}  # user_id -> rows
         self._locks: dict[str, asyncio.Lock] = {}
         self.tx_count = 0
@@ -264,6 +265,22 @@ class _TransactionalAutospecDbStore:
                     row = store.rows.get(cid)
                     if row is not None and row["user_id"] == uid:
                         del store.rows[cid]
+                    result_box[0] = []
+                    return
+
+                if q.startswith("SELECT") and "FROM dalton_watchlist_views" in q:
+                    uid = str(params[0])
+                    vrows = [dict(r) for r in store.view_rows.values() if r["user_id"] == uid]
+                    result_box[0] = vrows
+                    return
+
+                if q.startswith("UPDATE dalton_watchlist_views"):
+                    cols_json, state_json, updated_at, uid, vid = params
+                    vrow = store.view_rows.get(str(vid))
+                    if vrow is not None and vrow["user_id"] == str(uid):
+                        vrow["columns"] = json.loads(cols_json) if isinstance(cols_json, str) else cols_json
+                        vrow["view_state"] = json.loads(state_json) if isinstance(state_json, str) else state_json
+                        vrow["updated_at"] = updated_at
                     result_box[0] = []
                     return
 

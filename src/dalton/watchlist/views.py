@@ -6,7 +6,7 @@ import csv
 import io
 import json
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
@@ -264,10 +264,125 @@ def _normalize_view_row(row: Mapping[str, Any] | None) -> dict[str, Any] | None:
     }
 
 
+def _sanitize_view_against_custom_slugs(
+    view: dict[str, Any],
+    *,
+    owned_custom_slugs: set[str],
+) -> tuple[dict[str, Any], bool]:
+    """Filter out deleted/unknown custom column references from a preset's columns and sort_field."""
+    changed = False
+    raw_cols = view.get("columns")
+    cleaned_cols: list[str] = []
+    seen: set[str] = set()
+    if isinstance(raw_cols, list):
+        for raw_c in raw_cols:
+            c = TABLE_COLUMN_ALIASES.get(str(raw_c or "").strip(), str(raw_c or "").strip())
+            if not c or c in seen:
+                changed = True
+                continue
+            if c in VIEW_BUILTIN_COLUMNS:
+                seen.add(c)
+                cleaned_cols.append(c)
+            elif c.startswith(CUSTOM_REF_PREFIX):
+                slug = c[len(CUSTOM_REF_PREFIX) :]
+                if slug in owned_custom_slugs:
+                    seen.add(c)
+                    cleaned_cols.append(c)
+                else:
+                    changed = True
+            else:
+                changed = True
+    if not cleaned_cols:
+        cleaned_cols = list(DEFAULT_EXPORT_COLUMNS)
+        changed = True
+    elif cleaned_cols != raw_cols:
+        changed = True
+
+    raw_state = view.get("view_state")
+    cleaned_state = dict(raw_state) if isinstance(raw_state, Mapping) else {}
+    sf = cleaned_state.get("sort_field")
+    if isinstance(sf, str) and sf.strip().startswith(CUSTOM_REF_PREFIX):
+        slug = sf.strip()[len(CUSTOM_REF_PREFIX) :]
+        if slug not in owned_custom_slugs:
+            cleaned_state["sort_field"] = None
+            changed = True
+
+    if not changed:
+        return view, False
+    return {**view, "columns": cleaned_cols, "view_state": cleaned_state}, True
+
+
+async def cleanup_custom_column_from_views(
+    user_id: str,
+    slug: str,
+    *,
+    conn: Any,
+) -> int:
+    """Remove references to a deleted custom column from all of `user_id`'s view presets."""
+    uid = _require_human_user(user_id)
+    target_key = f"{CUSTOM_REF_PREFIX}{str(slug).strip()}"
+    if not slug or not str(slug).strip():
+        return 0
+
+    await _acquire_views_lock(conn, uid)
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT view_id::text AS view_id, user_id, name, is_default,
+                   columns, view_state, created_at, updated_at
+            FROM dalton_watchlist_views
+            WHERE user_id = %s
+            ORDER BY is_default DESC, created_at ASC, view_id ASC
+            """,
+            (uid,),
+        )
+        rows = await cur.fetchall()
+
+    updated_count = 0
+    now_utc = datetime.now(timezone.utc)
+    for row in rows or []:
+        norm = _normalize_view_row(row)
+        if norm is None:
+            continue
+        cols = list(norm.get("columns") or [])
+        state = dict(norm.get("view_state") or {})
+        new_cols = [c for c in cols if c != target_key]
+        cols_changed = len(new_cols) != len(cols)
+        if cols_changed and not new_cols:
+            new_cols = list(DEFAULT_EXPORT_COLUMNS)
+
+        state_changed = False
+        if state.get("sort_field") in (target_key, str(slug).strip()):
+            state["sort_field"] = None
+            state_changed = True
+
+        if cols_changed or state_changed:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE dalton_watchlist_views
+                    SET columns = %s::jsonb,
+                        view_state = %s::jsonb,
+                        updated_at = %s
+                    WHERE user_id = %s AND view_id = %s::uuid
+                    """,
+                    (
+                        json.dumps(new_cols, ensure_ascii=False),
+                        json.dumps(state, ensure_ascii=False),
+                        now_utc,
+                        uid,
+                        norm["view_id"],
+                    ),
+                )
+            updated_count += 1
+    return updated_count
+
+
 async def list_watchlist_views(
     user_id: str,
     *,
     conn: Any = None,
+    sanitize: bool = True,
 ) -> list[dict[str, Any]]:
     """List personal watchlist column view presets owned by ``user_id``."""
     uid = _require_human_user(user_id)
@@ -285,10 +400,18 @@ async def list_watchlist_views(
                 (uid,),
             )
             rows = await cur.fetchall()
+        owned_slugs: set[str] | None = None
+        if sanitize and rows:
+            owned_cols = await list_custom_columns(uid, conn=c)
+            owned_slugs = {str(col["slug"]) for col in owned_cols if col.get("slug")}
         out: list[dict[str, Any]] = []
         for r in rows or []:
             norm = _normalize_view_row(r)
             if norm is not None:
+                if owned_slugs is not None:
+                    norm, _ = _sanitize_view_against_custom_slugs(
+                        norm, owned_custom_slugs=owned_slugs
+                    )
                 out.append(norm)
         return out
 
@@ -313,7 +436,7 @@ async def create_watchlist_view(
 
     async def _run(c: Any) -> dict[str, Any]:
         await _acquire_views_lock(c, uid)
-        existing = await list_watchlist_views(uid, conn=c)
+        existing = await list_watchlist_views(uid, conn=c, sanitize=False)
         if len(existing) >= MAX_WATCHLIST_VIEWS_PER_USER:
             raise WatchlistViewValidationError(
                 "max_views_exceeded",
@@ -403,7 +526,7 @@ async def update_watchlist_view(
 
     async def _run(c: Any) -> dict[str, Any]:
         await _acquire_views_lock(c, uid)
-        existing = await list_watchlist_views(uid, conn=c)
+        existing = await list_watchlist_views(uid, conn=c, sanitize=False)
         target = next((row for row in existing if row.get("view_id") == vid), None)
         if target is None:
             raise WatchlistViewNotFoundError()
@@ -417,16 +540,19 @@ async def update_watchlist_view(
 
         owned_cols = await list_custom_columns(uid, conn=c)
         owned_slugs = {str(col["slug"]) for col in owned_cols if col.get("slug")}
+        sanitized_target, _ = _sanitize_view_against_custom_slugs(
+            target, owned_custom_slugs=owned_slugs
+        )
 
         new_columns = (
             validate_view_columns(columns, owned_custom_slugs=owned_slugs)
             if columns is not None
-            else list(target.get("columns") or [])
+            else list(sanitized_target.get("columns") or [])
         )
         new_state = (
             validate_view_state(view_state, owned_custom_slugs=owned_slugs)
             if view_state is not None
-            else dict(target.get("view_state") or {})
+            else dict(sanitized_target.get("view_state") or {})
         )
         new_default = bool(is_default) if is_default is not None else bool(target.get("is_default"))
 
@@ -531,66 +657,105 @@ def _format_custom_csv_value(val: Any, col_meta: Mapping[str, Any] | None) -> st
     return f"{val:.{decimals}f}"
 
 
+_VALUATION_EXPORT_COLS: frozenset[str] = frozenset({"pe_fy1", "pe_fy2", "eps_growth_fy2"})
+_SNAPSHOT_EXPORT_COLS: frozenset[str] = frozenset({"price", "chg_1d"})
+_BARS_EXPORT_COLS: frozenset[str] = frozenset(
+    {
+        "chg_1w",
+        "chg_1m",
+        "chg_3m",
+        "chg_ytd",
+        "chg_1y",
+        "range_52w",
+        "rsi_14d",
+        "rsi_30d",
+        "vol_ratio_5_20",
+        "market_cap",
+    }
+)
+
+
 def _format_builtin_csv_cell(
     col: str,
     company: Mapping[str, Any],
     metric: Mapping[str, Any] | None,
-) -> str:
+    *,
+    is_pending: bool = False,
+    pending_placeholder: str = "待更新",
+) -> tuple[str, bool]:
     is_private = bool(company.get("is_private") or (metric or {}).get("is_private"))
     if col == "tier":
-        return str(company.get("tier") or "")
+        return str(company.get("tier") or ""), False
     if col == "peer_group":
-        return _safe_csv_text(company.get("peer_group") or "")
+        return _safe_csv_text(company.get("peer_group") or ""), False
     if col == "tags":
         raw_tags = company.get("tags") or []
-        return _safe_csv_text("; ".join(str(t) for t in raw_tags if str(t).strip()))
+        return _safe_csv_text("; ".join(str(t) for t in raw_tags if str(t).strip())), False
     if is_private:
-        return "Unlisted" if col in ("price", "pe_fy1", "pe_fy2", "eps_growth_fy2") else ""
+        return ("Unlisted" if col in ("price", "pe_fy1", "pe_fy2", "eps_growth_fy2") else ""), False
+    if col == "next_earnings":
+        return str((metric or {}).get("next_earnings") or ""), False
     if not metric:
-        return ""
+        return (pending_placeholder, True) if is_pending else ("", False)
     if col == "price":
         v = metric.get("price")
-        return "" if v is None else f"{float(v):.2f}"
+        if v is None:
+            return (pending_placeholder, True) if is_pending else ("", False)
+        return f"{float(v):.2f}", False
     if col in ("chg_1d", "chg_1w", "chg_1m", "chg_3m", "chg_ytd", "chg_1y"):
         v = metric.get(col)
-        return "" if v is None else f"{float(v):.2f}%"
+        if v is None:
+            return (pending_placeholder, True) if is_pending else ("", False)
+        return f"{float(v):.2f}%", False
     if col in ("pe_fy1", "pe_fy2", "eps_growth_fy2"):
         val_meta = metric.get("valuation") if isinstance(metric.get("valuation"), Mapping) else {}
         status = val_meta.get(f"{col}_status") or val_meta.get("status")
         if status == "loss":
-            return "NM"
+            return "NM", False
         if status == "unlisted":
-            return "Unlisted"
+            return "Unlisted", False
         v = metric.get(col)
         if v is None:
-            return ""
-        return f"{float(v):.2f}%" if col == "eps_growth_fy2" else f"{float(v):.1f}x"
+            return (pending_placeholder, True) if is_pending else ("", False)
+        return (f"{float(v):.2f}%" if col == "eps_growth_fy2" else f"{float(v):.1f}x"), False
     if col == "range_52w":
         v = metric.get("position_52w")
-        return "" if v is None else f"{float(v):.1f}%"
+        if v is None:
+            return (pending_placeholder, True) if is_pending else ("", False)
+        return f"{float(v):.1f}%", False
     if col in ("rsi_14d", "rsi_30d"):
         v = metric.get(col)
-        return "" if v is None else f"{float(v):.1f}"
+        if v is None:
+            return (pending_placeholder, True) if is_pending else ("", False)
+        return f"{float(v):.1f}", False
     if col == "vol_ratio_5_20":
         v = metric.get("vol_ratio_5_20")
-        return "" if v is None else f"{float(v):.2f}"
+        if v is None:
+            return (pending_placeholder, True) if is_pending else ("", False)
+        return f"{float(v):.2f}", False
     if col == "market_cap":
         v = metric.get("market_cap")
-        return "" if v is None else f"{float(v):.0f}"
-    if col == "next_earnings":
-        return str(metric.get("next_earnings") or "")
-    return ""
+        if v is None:
+            return (pending_placeholder, True) if is_pending else ("", False)
+        return f"{float(v):.0f}", False
+    return "", False
 
 
-def render_watchlist_csv(
+def render_watchlist_csv_with_stats(
     *,
     companies: Sequence[Mapping[str, Any]],
     metrics_by_ticker: Mapping[str, Mapping[str, Any]],
     custom_columns: Sequence[Mapping[str, Any]] = (),
     columns: Sequence[str] | None = None,
     tier_filter: str | None = None,
-) -> str:
-    """Render the user's personal watchlist and metrics into a UTF-8 CSV string."""
+    pending_symbols: Collection[str] = (),
+    pending_valuation_symbols: Collection[str] = (),
+    pending_custom_column_symbols: Collection[str] = (),
+    snapshot_pending_symbols: Collection[str] = (),
+    pending_benchmark_symbols: Collection[str] = (),
+    pending_placeholder: str = "待更新",
+) -> tuple[str, int]:
+    """Render the user's personal watchlist and metrics into a UTF-8 CSV string and pending cell count."""
     norm_tier: str | None = None
     if tier_filter is not None and str(tier_filter).strip():
         tf = str(tier_filter).strip().lower()
@@ -600,6 +765,16 @@ def render_watchlist_csv(
                 f"分档参数仅支持 all / core / watch / radar，当前为 `{tier_filter}`。",
             )
         norm_tier = None if tf == "all" else tf
+
+    pending_set = {str(s).strip().upper() for s in pending_symbols if str(s).strip()}
+    pending_val_set = {str(s).strip().upper() for s in pending_valuation_symbols if str(s).strip()}
+    pending_custom_set = {
+        str(s).strip().upper() for s in pending_custom_column_symbols if str(s).strip()
+    }
+    snapshot_pending_set = {
+        str(s).strip().upper() for s in snapshot_pending_symbols if str(s).strip()
+    }
+    has_pending_benchmarks = any(str(s).strip() for s in pending_benchmark_symbols)
 
     custom_by_slug = {
         str(c["slug"]): c for c in custom_columns if isinstance(c, Mapping) and c.get("slug")
@@ -640,6 +815,7 @@ def render_watchlist_csv(
     writer = csv.writer(buf, lineterminator="\r\n")
     writer.writerow(headers)
 
+    pending_cell_count = 0
     for comp in companies:
         if norm_tier is not None and str(comp.get("tier") or "").strip().lower() != norm_tier:
             continue
@@ -647,23 +823,81 @@ def render_watchlist_csv(
         name = str(comp.get("name") or ticker)
         metric = metrics_by_ticker.get(ticker)
         row_cells = [_safe_csv_text(ticker), _safe_csv_text(name)]
+        is_priv = bool(comp.get("is_private") or (metric or {}).get("is_private"))
         for col in selected_cols:
             if col.startswith(CUSTOM_REF_PREFIX):
                 slug = col[len(CUSTOM_REF_PREFIX) :]
-                is_priv = bool(comp.get("is_private") or (metric or {}).get("is_private"))
-                if is_priv or not metric:
+                if is_priv:
                     row_cells.append("")
                 else:
-                    custom_vals = metric.get("custom_columns")
+                    custom_vals = metric.get("custom_columns") if isinstance(metric, Mapping) else None
                     raw_val = (
                         custom_vals.get(slug) if isinstance(custom_vals, Mapping) else None
                     )
-                    row_cells.append(_format_custom_csv_value(raw_val, custom_by_slug.get(slug)))
+                    formatted = _format_custom_csv_value(raw_val, custom_by_slug.get(slug))
+                    custom_is_pending = (
+                        ticker in pending_custom_set
+                        or ticker in pending_set
+                        or has_pending_benchmarks
+                    )
+                    if not formatted and custom_is_pending:
+                        row_cells.append(pending_placeholder)
+                        pending_cell_count += 1
+                    else:
+                        row_cells.append(formatted)
             else:
-                row_cells.append(_format_builtin_csv_cell(col, comp, metric))
+                if col in _VALUATION_EXPORT_COLS:
+                    col_pending = ticker in pending_val_set or ticker in pending_set
+                elif col in _SNAPSHOT_EXPORT_COLS:
+                    col_pending = ticker in snapshot_pending_set or ticker in pending_set
+                elif col in _BARS_EXPORT_COLS:
+                    col_pending = ticker in pending_set
+                else:
+                    col_pending = False
+                cell_text, was_pending = _format_builtin_csv_cell(
+                    col,
+                    comp,
+                    metric,
+                    is_pending=col_pending,
+                    pending_placeholder=pending_placeholder,
+                )
+                row_cells.append(cell_text)
+                if was_pending:
+                    pending_cell_count += 1
         writer.writerow(row_cells)
 
-    return buf.getvalue()
+    return buf.getvalue(), pending_cell_count
+
+
+def render_watchlist_csv(
+    *,
+    companies: Sequence[Mapping[str, Any]],
+    metrics_by_ticker: Mapping[str, Mapping[str, Any]],
+    custom_columns: Sequence[Mapping[str, Any]] = (),
+    columns: Sequence[str] | None = None,
+    tier_filter: str | None = None,
+    pending_symbols: Collection[str] = (),
+    pending_valuation_symbols: Collection[str] = (),
+    pending_custom_column_symbols: Collection[str] = (),
+    snapshot_pending_symbols: Collection[str] = (),
+    pending_benchmark_symbols: Collection[str] = (),
+    pending_placeholder: str = "待更新",
+) -> str:
+    """Render the user's personal watchlist and metrics into a UTF-8 CSV string."""
+    csv_text, _ = render_watchlist_csv_with_stats(
+        companies=companies,
+        metrics_by_ticker=metrics_by_ticker,
+        custom_columns=custom_columns,
+        columns=columns,
+        tier_filter=tier_filter,
+        pending_symbols=pending_symbols,
+        pending_valuation_symbols=pending_valuation_symbols,
+        pending_custom_column_symbols=pending_custom_column_symbols,
+        snapshot_pending_symbols=snapshot_pending_symbols,
+        pending_benchmark_symbols=pending_benchmark_symbols,
+        pending_placeholder=pending_placeholder,
+    )
+    return csv_text
 
 
 __all__ = [
@@ -674,10 +908,12 @@ __all__ = [
     "VIEW_BUILTIN_COLUMNS",
     "WatchlistViewNotFoundError",
     "WatchlistViewValidationError",
+    "cleanup_custom_column_from_views",
     "create_watchlist_view",
     "delete_watchlist_view",
     "list_watchlist_views",
     "render_watchlist_csv",
+    "render_watchlist_csv_with_stats",
     "update_watchlist_view",
     "validate_view_columns",
     "validate_view_name",

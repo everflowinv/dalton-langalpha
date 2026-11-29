@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useQuery, useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { api } from '@/api/client';
 import { queryKeys } from '@/lib/queryKeys';
@@ -308,6 +308,7 @@ export interface WatchlistMetricsResponse {
   items: Record<string, WatchlistMetricRow>;
   custom_columns?: WatchlistCustomColumn[];
   custom_columns_error?: string | null;
+  custom_columns_error_code?: string | null;
   pending_symbols: string[];
   pending_valuation_symbols?: string[];
   snapshot_pending_symbols?: string[];
@@ -464,7 +465,14 @@ export const ALL_WATCHLIST_COLUMNS: readonly WatchlistColumnKey[] = [
 /** Kept as alias for backwards compatibility with Batch-1 imports. */
 export const BATCH1_WATCHLIST_COLUMNS: readonly WatchlistColumnKey[] = ALL_WATCHLIST_COLUMNS;
 
+/** Built-in sortable columns aligned 1:1 with backend `TABLE_SORTABLE_BUILTIN_COLUMNS` (includes `tags`). */
+export const SORTABLE_BUILTIN_WATCHLIST_COLUMNS: readonly ('ticker' | WatchlistColumnKey)[] = [
+  'ticker',
+  ...ALL_WATCHLIST_COLUMNS,
+] as const;
+
 const BUILTIN_COLUMN_SET = new Set<string>(ALL_WATCHLIST_COLUMNS);
+const SORTABLE_BUILTIN_COLUMN_SET = new Set<string>(SORTABLE_BUILTIN_WATCHLIST_COLUMNS);
 const COLUMN_ALIASES: Record<string, string> = {
   position_52w: 'range_52w',
 };
@@ -485,6 +493,14 @@ export function customColumnKey(slug: string): WatchlistCustomColumnKey {
 
 export function isBuiltinWatchlistColumn(key: string): key is WatchlistColumnKey {
   return BUILTIN_COLUMN_SET.has(key);
+}
+
+export function isSortableWatchlistColumn(key: string): boolean {
+  const trimmed = key.trim();
+  if (!trimmed) return false;
+  if (trimmed === 'symbol_name' || trimmed === 'ticker') return true;
+  const aliased = COLUMN_ALIASES[trimmed] ?? trimmed;
+  return SORTABLE_BUILTIN_COLUMN_SET.has(aliased) || isCustomColumnKey(aliased);
 }
 
 export function canonicalizeWatchlistColumnKey(raw: string): WatchlistAnyColumnKey | null {
@@ -795,12 +811,16 @@ export async function exportWatchlistCsv(options: {
   tier?: WatchlistTier | 'all';
   columns?: readonly string[];
   includeCustomColumns?: boolean;
-} = {}): Promise<{ blob: Blob; filename: string }> {
+  locale?: string;
+} = {}): Promise<{ blob: Blob; filename: string; pendingCount: number }> {
   const params: Record<string, string | boolean> = {};
   if (options.tier && options.tier !== 'all') params.tier = options.tier;
   if (options.columns && options.columns.length > 0) params.columns = options.columns.join(',');
   if (options.includeCustomColumns !== undefined) {
     params.include_custom_columns = options.includeCustomColumns;
+  }
+  if (options.locale) {
+    params.locale = options.locale;
   }
   const resp = await api.get<Blob>('/api/v1/dalton/watchlist/export', {
     params,
@@ -808,9 +828,13 @@ export async function exportWatchlistCsv(options: {
   });
   const blob = resp.data instanceof Blob ? resp.data : new Blob([String(resp.data ?? '')], { type: 'text/csv;charset=utf-8' });
   const headers = resp.headers as Record<string, unknown> | undefined;
-  const disposition = String(headers?.['content-disposition'] ?? '');
+  const disposition = String(headers?.['content-disposition'] ?? headers?.['Content-Disposition'] ?? '');
   const match = /filename="?([^";]+)"?/i.exec(disposition);
-  return { blob, filename: match?.[1] || 'watchlist.csv' };
+  const rawPendingCount = Number(
+    headers?.['x-watchlist-export-pending-count'] ?? headers?.['X-Watchlist-Export-Pending-Count'] ?? 0,
+  );
+  const pendingCount = Number.isFinite(rawPendingCount) && rawPendingCount > 0 ? Math.floor(rawPendingCount) : 0;
+  return { blob, filename: match?.[1] || 'watchlist.csv', pendingCount };
 }
 
 export function flattenWatchlistCompanies(
@@ -1057,6 +1081,18 @@ function collectPendingSubsetSymbols(data: WatchlistMetricsResponse | undefined)
   return out;
 }
 
+function isCustomColumnTimeoutResponse(data: WatchlistMetricsResponse | undefined): boolean {
+  if (!data) return false;
+  if (data.custom_columns_error_code === 'eval_timeout') return true;
+  if (
+    Boolean(data.custom_columns_error) &&
+    ((data.pending_custom_column_symbols?.length ?? 0) > 0 || (data.pending_symbols?.length ?? 0) > 0)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /** Merge a pending-only subset poll response into the full cached metrics response without clobbering existing values with nulls. */
 export function mergeWatchlistMetricsResponse(
   prev: WatchlistMetricsResponse,
@@ -1085,10 +1121,19 @@ export function mergeWatchlistMetricsResponse(
     subset.pending_benchmark_symbols !== undefined
       ? subset.pending_benchmark_symbols
       : prev.pending_benchmark_symbols;
-  const nextCustomColumnsError =
-    subset.custom_columns_error !== undefined
+  const hasRemainingPendingCustom = (nextPendingCustomColumns?.length ?? 0) > 0;
+  const nextCustomColumnsError = hasRemainingPendingCustom
+    ? (subset.custom_columns_error ?? prev.custom_columns_error ?? null)
+    : subset.custom_columns_error !== undefined
       ? subset.custom_columns_error
       : prev.custom_columns_error;
+  const nextCustomColumnsErrorCode = hasRemainingPendingCustom
+    ? (subset.custom_columns_error_code ?? prev.custom_columns_error_code ?? null)
+    : subset.custom_columns_error_code !== undefined
+      ? subset.custom_columns_error_code
+      : subset.custom_columns_error === null
+        ? null
+        : prev.custom_columns_error_code;
   const nextCustomColumns =
     subset.custom_columns !== undefined ? subset.custom_columns : prev.custom_columns;
   return {
@@ -1104,6 +1149,9 @@ export function mergeWatchlistMetricsResponse(
       : {}),
     ...(nextPendingBenchmarks !== undefined ? { pending_benchmark_symbols: nextPendingBenchmarks } : {}),
     ...(nextCustomColumnsError !== undefined ? { custom_columns_error: nextCustomColumnsError } : {}),
+    ...(nextCustomColumnsErrorCode !== undefined
+      ? { custom_columns_error_code: nextCustomColumnsErrorCode }
+      : {}),
     summary: recomputeSummaryFromItems(prev.summary ?? subset.summary, mergedItems),
     as_of: subset.as_of || prev.as_of,
   };
@@ -1295,13 +1343,30 @@ export function usePersonalWatchlistMetrics(
   });
 
   const pendingKey = collectPendingSubsetSymbols(query.data).join(',');
+  const pollBatchLimitRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (!isEnabled || !pendingKey) return;
+    pollBatchLimitRef.current = null;
+  }, [normalizedKey]);
+
+  useEffect(() => {
+    if (!isEnabled || !pendingKey) {
+      pollBatchLimitRef.current = null;
+      return;
+    }
     let cancelled = false;
     let timerId: ReturnType<typeof setTimeout> | null = null;
     let currentPending = pendingKey.split(',').filter(Boolean);
     const key = queryKeys.dalton.watchlistMetrics(normalizedKey);
+
+    const initialData = queryClient.getQueryData<WatchlistMetricsResponse>(key);
+    if (
+      isCustomColumnTimeoutResponse(initialData) &&
+      currentPending.length > 1 &&
+      (pollBatchLimitRef.current === null || pollBatchLimitRef.current >= currentPending.length)
+    ) {
+      pollBatchLimitRef.current = Math.max(1, Math.floor(currentPending.length / 2));
+    }
 
     const scheduleNext = () => {
       if (cancelled || currentPending.length === 0) return;
@@ -1311,7 +1376,11 @@ export function usePersonalWatchlistMetrics(
           scheduleNext();
           return;
         }
-        const batch = currentPending;
+        const limit = pollBatchLimitRef.current;
+        const batch =
+          limit !== null && currentPending.length > limit
+            ? currentPending.slice(0, limit)
+            : currentPending;
         const state = getMetricsOrderState(queryClient, normalizedKey);
         const gen = ++state.nextGen;
         try {
@@ -1326,6 +1395,13 @@ export function usePersonalWatchlistMetrics(
             return;
           }
           state.appliedGen = gen;
+          const subsetTimedOut =
+            isCustomColumnTimeoutResponse(subset) &&
+            ((subset.pending_custom_column_symbols?.length ?? 0) > 0 ||
+              (subset.pending_symbols?.length ?? 0) > 0);
+          if (subsetTimedOut && batch.length > 1) {
+            pollBatchLimitRef.current = Math.max(1, Math.floor(batch.length / 2));
+          }
           let mergedPending: string[] = collectPendingSubsetSymbols(subset);
           queryClient.setQueryData<WatchlistMetricsResponse>(key, (prev) => {
             const merged = prev ? mergeWatchlistMetricsResponse(prev, subset, batch) : subset;
@@ -1333,7 +1409,9 @@ export function usePersonalWatchlistMetrics(
             return merged;
           });
           currentPending = mergedPending;
-          if (currentPending.length > 0 && currentPending.join(',') === pendingKey) {
+          if (currentPending.length === 0) {
+            pollBatchLimitRef.current = null;
+          } else if (currentPending.join(',') === pendingKey) {
             scheduleNext();
           }
         } catch {

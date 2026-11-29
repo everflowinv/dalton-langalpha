@@ -614,6 +614,8 @@ export function useChatMessages(
   // Set by handleApprovePTCAgent, consumed by tool_call_result handler in the stream processor.
   // Maps tool_call_id → proposalId for exact matching (safe under concurrent dispatches).
   const pendingPTCBackfillRef = useRef<Map<string, string>>(new Map());
+  // DALTON-HOOK(watchlist): track applied (run, tool_call_id) keys so reconnected watchlist tool results apply once per turn
+  const appliedWatchlistToolCallIdsRef = useRef<Set<string>>(new Set());
 
   // Track the last received SSE event ID for reconnection
   const lastEventIdRef = useRef<number | string | null>(null);
@@ -929,6 +931,8 @@ export function useChatMessages(
     lastEventIdRef,
     renderedInterruptIdsRef,
     pendingPTCBackfillRef,
+    // DALTON-HOOK(watchlist): expose applied watchlist tool-call dedup ref on StreamRuntime
+    appliedWatchlistToolCallIdsRef,
     historyLoadingRef,
     historyLoadedKeyRef,
     historyHasUnresolvedInterruptRef,

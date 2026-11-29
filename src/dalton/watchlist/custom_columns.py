@@ -2326,11 +2326,15 @@ async def delete_custom_column(
                 """,
                 (uid, cid),
             )
+        from src.dalton.watchlist.views import cleanup_custom_column_from_views
+
+        cleaned_views = await cleanup_custom_column_from_views(uid, target_slug, conn=c)
         return {
             "ok": True,
             "deleted": True,
             "column_id": cid,
             "slug": target_slug,
+            "cleaned_views": cleaned_views,
         }
 
     if conn is not None:

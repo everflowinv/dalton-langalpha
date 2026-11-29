@@ -196,6 +196,8 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
 
   // Those calls still to answer, by call id.
   const pendingRefreshCalls = new Map<string, RefreshOnResult>();
+  // DALTON-HOOK(watchlist): fallback per-processor dedup set when runtime ref is omitted
+  const localAppliedWatchlistCalls = new Set<string>();
 
   const browserUse = new BrowserUseWatch();
 
@@ -1324,17 +1326,39 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
         } catch { /* not JSON, ignore */ }
       }
 
-      // DALTON-HOOK(watchlist): forward live watchlist_apply_table_state / watchlist_create_custom_column results and invalidate custom-column caches
-      if (event.content != null) {
+      // DALTON-HOOK(watchlist): forward live & reconnected watchlist tool results once per (run, tool_call_id) and invalidate custom-column caches
+      if (event.content != null && event._replay !== true) {
         const wlEvent = parseWatchlistToolResultEvent(event.content);
         if (wlEvent) {
-          if (wlEvent.type === 'watchlist_custom_column_created' && rt.queryClient) {
-            void rt.queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistCustomColumns() });
-            void rt.queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistMetricsAll() });
-            void rt.queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlist() });
-          }
-          if (rt.onWatchlistToolResult && !refs.isReconnect && event._replay !== true) {
-            rt.onWatchlistToolResult(wlEvent);
+          const appliedSet = rt.appliedWatchlistToolCallIdsRef?.current ?? localAppliedWatchlistCalls;
+          const runKey = String(
+            event.run_id ||
+              rt.currentRunIdRef?.current ||
+              rt.latestRunIdRef?.current ||
+              assistantMessageId ||
+              'turn',
+          );
+          const callKey = String(
+            toolCallId ||
+              event.tool_call_id ||
+              event.id ||
+              `${wlEvent.type}:${typeof event.content === 'string' ? event.content : ''}`,
+          );
+          const dedupKey = `${runKey}::${callKey}`;
+          if (!appliedSet.has(dedupKey)) {
+            if (appliedSet.size >= 256) {
+              const oldest = appliedSet.values().next().value;
+              if (oldest !== undefined) appliedSet.delete(oldest);
+            }
+            appliedSet.add(dedupKey);
+            if (wlEvent.type === 'watchlist_custom_column_created' && rt.queryClient) {
+              void rt.queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistCustomColumns() });
+              void rt.queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistMetricsAll() });
+              void rt.queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlist() });
+            }
+            if (rt.onWatchlistToolResult) {
+              rt.onWatchlistToolResult(wlEvent);
+            }
           }
         }
       }

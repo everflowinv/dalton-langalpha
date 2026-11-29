@@ -2399,11 +2399,13 @@ describe('MarketView personal watchlist route & deep-link navigation', () => {
       // Export CSV via toolbar button
       fireEvent.click(screen.getByTestId('watchlist-export-csv-btn'));
       await waitFor(() => {
-        expect(mocks.exportWatchlistCsvMock).toHaveBeenCalledWith({
-          tier: 'core',
-          columns: ['tier', 'price', 'pe_fy1', 'pe_fy2'],
-          includeCustomColumns: true,
-        });
+        expect(mocks.exportWatchlistCsvMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            tier: 'core',
+            columns: ['tier', 'price', 'pe_fy1', 'pe_fy2'],
+            includeCustomColumns: true,
+          }),
+        );
         expect(createUrlSpy).toHaveBeenCalledTimes(1);
         expect(revokeUrlSpy).toHaveBeenCalledWith('blob:watchlist-csv');
       });
@@ -2467,6 +2469,212 @@ describe('MarketView personal watchlist route & deep-link navigation', () => {
       expect(mocks.mutateWatchlistMock).toHaveBeenCalledWith({
         action: 'add',
         snapshot_id: 'snap-radar-6',
+      });
+      expect(onSuccess).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('r9 items 1, 2, 3, 4, 8: opens matched workspace from table, filters deleted preset columns, saves tags sort, localizes notices, and warns before CSV download when values are pending', async () => {
+    const keepCol: WatchlistCustomColumn = {
+      column_id: 'col-keep',
+      slug: 'keep_metric',
+      label: 'Keep Metric',
+      format_type: 'number',
+      decimals: 2,
+    };
+    mocks.customColumnsList = [keepCol];
+    mocks.metricsOverride = {
+      data: {
+        ...mocks.watchlistMetrics,
+        custom_columns: [keepCol],
+        custom_columns_error: '服务端中文超时原文不应该直接展示',
+        custom_columns_error_code: 'eval_timeout',
+        pending_symbols: ['NVDA'],
+        pending_custom_column_symbols: ['NVDA'],
+        items: {
+          ...mocks.watchlistMetrics.items,
+          NVDA: {
+            ...mocks.watchlistMetrics.items.NVDA,
+            custom_columns: { keep_metric: null },
+          },
+        },
+      },
+      isLoading: false,
+      isError: false,
+      isSuccess: true,
+    };
+
+    const stalePreset: WatchlistViewPreset = {
+      view_id: 'view-stale',
+      name: '含已删列预设',
+      is_default: false,
+      columns: ['tier', 'price', 'tags', 'custom:removed_col', 'custom:keep_metric'],
+      view_state: {
+        tier_filter: 'all',
+        sort_field: 'custom:removed_col',
+        sort_dir: 'desc',
+      },
+    };
+    mocks.savedViewsList = [stalePreset];
+    mocks.createWatchlistViewMock.mockRejectedValueOnce({
+      response: {
+        status: 409,
+        data: { detail: { code: 'duplicate_name', message: '服务端中文重名原文' } },
+      },
+    });
+    mocks.createWatchlistViewMock.mockResolvedValueOnce({
+      ok: true,
+      view: {
+        view_id: 'view-tags',
+        name: '标签排序',
+        is_default: false,
+        columns: ['tier', 'price', 'tags', 'custom:keep_metric'],
+        view_state: { tier_filter: 'all', sort_field: 'tags', sort_dir: 'desc' },
+      },
+    });
+    const callOrder: string[] = [];
+    mocks.toast.mockImplementation((arg: { title?: string }) => {
+      if (arg?.title) callOrder.push(`toast:${arg.title}`);
+    });
+    mocks.exportWatchlistCsvMock.mockResolvedValue({
+      blob: new Blob(['Ticker,Name,Price\nNVDA,NVIDIA Corp,pending\n'], { type: 'text/csv;charset=utf-8' }),
+      filename: 'watchlist.csv',
+      pendingCount: 2,
+    });
+
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => {
+      callOrder.push('download:createObjectURL');
+      return 'blob:watchlist-r9';
+    });
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      renderAt(['/market']);
+      expect(await screen.findByTestId('watchlist-workspace')).toBeTruthy();
+
+      // Item 2: Selecting a preset containing a deleted custom column filters it out and clears stale sort
+      fireEvent.click(screen.getByTestId('watchlist-presets-button'));
+      fireEvent.click(await screen.findByTestId('watchlist-preset-item-view-stale'));
+      await waitFor(() => {
+        expect(document.querySelector('th[data-column-key="custom:removed_col"]')).toBeNull();
+        expect(document.querySelector('th[data-column-key="custom:keep_metric"]')).toBeTruthy();
+        expect(document.querySelector('th[data-column-key="tags"]')).toBeTruthy();
+      });
+
+      // Item 4: Timeout cell tooltip uses localized marketView text, NEVER raw server string
+      const nvdaRow = screen.getByTestId('watchlist-row-NVDA');
+      const keepCell = nvdaRow.querySelector('td[data-column-key="custom:keep_metric"]');
+      expect(keepCell?.getAttribute('data-custom-column-status')).toBe('pending');
+      expect(keepCell?.getAttribute('title')).not.toContain('服务端中文超时原文');
+
+      // Item 4: Table-state directive toast is generated from directive fields, NEVER raw server summary
+      const onToolResult = mocks.capturedChatProps.at(-1)?.onWatchlistToolResult;
+      act(() => {
+        onToolResult?.({
+          type: 'watchlist_table_state',
+          version: 1,
+          table_state: { sort: { column: 'tags', direction: 'asc' }, reset: false },
+          summary: '服务端中文调表原文不应该出现',
+        });
+      });
+      await waitFor(() => {
+        const lastToast = mocks.toast.mock.calls.at(-1)?.[0] as { title?: string } | undefined;
+        expect(lastToast?.title).toBeTruthy();
+        expect(lastToast?.title).not.toContain('服务端中文调表原文');
+      });
+
+      // Item 3 & 4: Sort by tags and save preset -> first attempt gets duplicate_name 409 localized without server text
+      fireEvent.click(document.querySelector('th[data-column-key="tags"]')!);
+      fireEvent.click(screen.getByTestId('watchlist-presets-button'));
+      const presetInput = await screen.findByTestId('watchlist-preset-name-input');
+      fireEvent.change(presetInput, { target: { value: '含已删列预设' } });
+      fireEvent.click(screen.getByTestId('watchlist-preset-save-btn'));
+      await waitFor(() => {
+        const errToast = mocks.toast.mock.calls.at(-1)?.[0] as { title?: string; variant?: string } | undefined;
+        expect(errToast?.variant).toBe('destructive');
+        expect(errToast?.title).not.toContain('服务端中文重名原文');
+      });
+
+      // Second save succeeds with sort_field: 'tags'
+      fireEvent.change(presetInput, { target: { value: '标签排序' } });
+      fireEvent.click(screen.getByTestId('watchlist-preset-save-btn'));
+      await waitFor(() => {
+        expect(mocks.createWatchlistViewMock).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            name: '标签排序',
+            view_state: expect.objectContaining({ sort_field: 'tags' }),
+          }),
+        );
+      });
+
+      // Item 8: Export CSV with pendingCount=2 shows partial notice toast BEFORE download starts
+      callOrder.length = 0;
+      fireEvent.click(screen.getByTestId('watchlist-export-csv-btn'));
+      await waitFor(() => {
+        expect(callOrder.some((e) => e.startsWith('toast:'))).toBe(true);
+        expect(callOrder.includes('download:createObjectURL')).toBe(true);
+      });
+      const toastIdx = callOrder.findIndex((e) => e.startsWith('toast:'));
+      const downloadIdx = callOrder.indexOf('download:createObjectURL');
+      expect(toastIdx).toBeGreaterThanOrEqual(0);
+      expect(toastIdx).toBeLessThan(downloadIdx);
+
+      // Item 1: Clicking matched workspace icon on NVDA navigates to /chat/ws-nvda
+      fireEvent.click(screen.getByTestId('watchlist-open-workspace-NVDA'));
+      await waitFor(() => {
+        expect(screen.getByTestId('loc-display').textContent).toBe('/chat/ws-nvda');
+      });
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it('r9 item 7: WatchlistAddModal always shows preview and waits for confirmation on small 2-5 multiline batch and submits raw params when exempt', async () => {
+    mocks.previewMutateMock.mockReset();
+    mocks.mutateWatchlistMock.mockReset();
+
+    mocks.previewMutateMock.mockResolvedValueOnce({
+      ok: true,
+      action: null,
+      raw_action: 'add',
+      snapshot_id: null,
+      requires_confirmation: false,
+      target_tickers: ['NVDA', 'TSM', '0700.HK'],
+      target_tier: 'radar',
+      affected_tickers: [
+        { ticker: 'NVDA', new_tier: 'radar' },
+        { ticker: 'TSM', new_tier: 'radar' },
+        { ticker: '0700.HK', new_tier: 'radar' },
+      ],
+      affected_workspaces: [],
+      task_summary: {},
+      card_title: '',
+      card_description: '',
+    });
+    mocks.mutateWatchlistMock.mockResolvedValueOnce({ ok: true, added_tickers: ['NVDA', 'TSM', '0700.HK'] });
+
+    const onClose = vi.fn();
+    const onSuccess = vi.fn();
+    render(<WatchlistAddModal open={true} onClose={onClose} onSuccess={onSuccess} />);
+
+    const textarea = screen.getByTestId('watchlist-add-tickers-textarea') as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: 'NVDA\nTSM\n0700.HK' } });
+    fireEvent.click(screen.getByRole('button', { name: /雷达|Radar/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^添加$|^Add$/i }));
+
+    // Must NOT auto-write; must display preview and wait for user click on confirm
+    const confirmBtn = await screen.findByRole('button', { name: /确认执行|Confirm/i });
+    expect(mocks.mutateWatchlistMock).not.toHaveBeenCalled();
+
+    fireEvent.click(confirmBtn);
+    await waitFor(() => {
+      expect(mocks.mutateWatchlistMock).toHaveBeenCalledWith({
+        action: 'add',
+        tickers: ['NVDA', 'TSM', '0700.HK'],
+        tier: 'radar',
       });
       expect(onSuccess).toHaveBeenCalledTimes(1);
     });

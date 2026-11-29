@@ -44,6 +44,7 @@ export function WatchlistAddModal({
         .filter(Boolean),
     ),
   );
+  const isBatchInput = /[\r\n]/.test(tickersInput) || parsedTickers.length > 1;
 
   const resetAndClose = () => {
     setTickersInput('');
@@ -68,11 +69,11 @@ export function WatchlistAddModal({
         setErrorMsg(prev.precheck_error || t('marketView:watchlist.errors.previewFailed'));
         return;
       }
-      if (prev.requires_confirmation) {
+      if (prev.requires_confirmation || isBatchInput) {
         setPreview(prev);
         return;
       }
-      // Exempt add (<=5 net-new tickers, no pause override): submit raw request without snapshot_id
+      // Exempt single-ticker add: submit raw request without snapshot_id
       await mutateWatchlist({
         action: 'add',
         tickers: prev.target_tickers.length > 0 ? prev.target_tickers : parsedTickers,
@@ -99,10 +100,18 @@ export function WatchlistAddModal({
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      await mutateWatchlist({
-        action: 'add',
-        snapshot_id: preview.snapshot_id ?? undefined,
-      });
+      const payload =
+        preview.requires_confirmation && preview.snapshot_id
+          ? {
+              action: 'add' as const,
+              snapshot_id: preview.snapshot_id,
+            }
+          : {
+              action: 'add' as const,
+              tickers: preview.target_tickers.length > 0 ? preview.target_tickers : parsedTickers,
+              tier,
+            };
+      await mutateWatchlist(payload);
       onSuccess();
       resetAndClose();
     } catch (err) {
@@ -254,10 +263,23 @@ export function WatchlistAddModal({
             <div className="text-sm font-medium" style={{ color: 'var(--color-text-primary)' }}>
               {preview.card_title || t('marketView:watchlist.confirmModal.title')}
             </div>
-            {preview.card_description && (
-              <p className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
-                {preview.card_description}
-              </p>
+            <p className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+              {preview.card_description ||
+                t('marketView:watchlist.addModal.batchPreviewSummary', {
+                  count: preview.target_tickers.length || parsedTickers.length,
+                  tier: t(TIER_KEY_MAP[tier]),
+                })}
+            </p>
+            {preview.not_found && preview.not_found.length > 0 && (
+              <div
+                data-testid="watchlist-add-preview-not-found"
+                className="text-xs"
+                style={{ color: 'var(--color-warning)' }}
+              >
+                {t('marketView:watchlist.addModal.notFoundTickers', {
+                  tickers: preview.not_found.join(', '),
+                })}
+              </div>
             )}
             <div className="rounded-md border p-2.5 space-y-1.5 max-h-48 overflow-y-auto" style={{ borderColor: 'var(--color-border-muted)' }}>
               {preview.affected_tickers.map((item) => (

@@ -337,6 +337,10 @@ def build_watchlist_tools() -> list[BaseTool]:
                     return row_obj.get("ticker")
                 if sort_builtin_col == "range_52w":
                     return row_obj.get("position_52w")
+                if sort_builtin_col == "tags":
+                    raw_tags = row_obj.get("tags") or []
+                    joined = ", ".join(str(t) for t in raw_tags if str(t).strip())
+                    return joined or None
                 return row_obj.get(sort_builtin_col or "")
 
             non_null: list[tuple[Any, str, dict[str, Any]]] = []

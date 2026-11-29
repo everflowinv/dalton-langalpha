@@ -21,6 +21,8 @@ import {
   type WatchlistMetricRow,
   type WatchlistMetricsResponse,
 } from '../watchlist';
+import { createStreamEventProcessor } from '@/pages/ChatAgent/session/stream/processStreamEvent';
+import type { SSEEvent } from '@/pages/ChatAgent/session/types';
 
 vi.mock('@/config/brand', () => ({
   DALTON_PROFILE: 'core',
@@ -1420,8 +1422,7 @@ describe('watchlist pending-only subset polling', () => {
     });
 
     await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(10);
     });
     expect(result.current.data?.custom_columns_error).toBe('自定义指标计算超时，已跳过本次结果。');
     expect(result.current.data?.items.NVDA?.custom_columns?.corr_tlt_60).toBeNull();
@@ -1438,7 +1439,101 @@ describe('watchlist pending-only subset polling', () => {
     expect(result.current.data?.items.NVDA?.custom_columns?.corr_tlt_60).toBe(0.42);
 
     unmount();
-    vi.useRealTimers();
+  });
+
+  it('halves timed-out custom-column batches on short poll, merges successes, and shrinks pending set until empty', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const allSyms = ['AAPL', 'MSFT', 'NVDA', 'TSM'];
+    const resolvedVal: Record<string, number> = {
+      AAPL: 0.11,
+      MSFT: 0.22,
+      NVDA: 0.33,
+      TSM: 0.44,
+    };
+    const requestedBatches: string[][] = [];
+
+    const getSpy = vi.spyOn(api, 'get') as unknown as ReturnType<typeof vi.fn<typeof api.get>>;
+    getSpy.mockImplementation((async (_url: string, config?: { params?: { symbols?: string } }) => {
+      const syms = String(config?.params?.symbols ?? '').split(',').filter(Boolean);
+      requestedBatches.push(syms);
+      // Full batch (4) and size-2 batches keep timing out; size-1 batches succeed
+      if (syms.length > 1) {
+        const items: Record<string, WatchlistMetricRow> = {};
+        for (const s of syms) {
+          items[s] = makeRow(s, { custom_columns: { corr_tlt_60: null } });
+        }
+        return {
+          data: {
+            ok: true,
+            items,
+            custom_columns_error: '自定义指标计算超时，已跳过本次结果。',
+            custom_columns_error_code: 'eval_timeout',
+            pending_symbols: syms,
+            pending_custom_column_symbols: syms,
+            pending_benchmark_symbols: [],
+            as_of: '2026-11-29T10:00:00Z',
+          } satisfies WatchlistMetricsResponse,
+        } as Awaited<ReturnType<typeof api.get>>;
+      }
+      const s = syms[0];
+      return {
+        data: {
+          ok: true,
+          items: {
+            [s]: makeRow(s, { custom_columns: { corr_tlt_60: resolvedVal[s] } }),
+          },
+          custom_columns_error: null,
+          custom_columns_error_code: null,
+          pending_symbols: [],
+          pending_custom_column_symbols: [],
+          pending_benchmark_symbols: [],
+          as_of: '2026-11-29T10:00:05Z',
+        } satisfies WatchlistMetricsResponse,
+      } as Awaited<ReturnType<typeof api.get>>;
+    }) as typeof api.get);
+
+    const { result, unmount } = renderHook(() => usePersonalWatchlistMetrics(allSyms, true), {
+      wrapper,
+    });
+
+    // Initial full load (4 symbols) times out
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(requestedBatches[0]).toEqual(['AAPL', 'MSFT', 'NVDA', 'TSM']);
+    expect(result.current.data?.pending_custom_column_symbols).toEqual(allSyms);
+
+    // First retry halves 4 -> 2 (['AAPL', 'MSFT']), still times out and halves 2 -> 1
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_010);
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(requestedBatches[1]).toEqual(['AAPL', 'MSFT']);
+    expect(result.current.data?.pending_custom_column_symbols).toEqual(allSyms);
+
+    // Next 4 retries run single-symbol batches and progressively shrink pending set
+    for (let i = 0; i < 4; i++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_010);
+        await vi.advanceTimersByTimeAsync(10);
+      });
+    }
+    expect(requestedBatches.slice(2)).toEqual([['AAPL'], ['MSFT'], ['NVDA'], ['TSM']]);
+    expect(result.current.data?.pending_symbols).toEqual([]);
+    expect(result.current.data?.pending_custom_column_symbols).toEqual([]);
+    expect(result.current.data?.custom_columns_error).toBeNull();
+    expect(result.current.data?.custom_columns_error_code).toBeNull();
+    for (const sym of allSyms) {
+      expect(result.current.data?.items[sym]?.custom_columns?.corr_tlt_60).toBe(resolvedVal[sym]);
+    }
+
+    unmount();
   });
 
   it('recovers custom column values on short poll after timeout even when bars and benchmarks are warm', async () => {
@@ -1556,5 +1651,125 @@ describe('watchlist pending-only subset polling', () => {
     expect(resetState.tierFilter).toBe('all');
     expect(resetState.sortField).toBeNull();
     expect(resetState.visibleColumns).toEqual([...DEFAULT_WATCHLIST_COLUMNS]);
+  });
+
+  it('applies reconnected watchlist tool results once per (run, tool_call_id) and deduplicates repeats', () => {
+    type ProcParams = Parameters<typeof createStreamEventProcessor>;
+    const onWatchlistToolResult = vi.fn();
+    const invalidateQueries = vi.fn().mockResolvedValue(undefined);
+    const appliedWatchlistToolCallIdsRef = { current: new Set<string>() };
+
+    const makeProcessor = (isReconnect: boolean, runId: string) => {
+      const rt = {
+        setMessages: vi.fn(),
+        queueMessages: vi.fn(),
+        flushMessages: vi.fn(),
+        updateSubagentCard: vi.fn(),
+        onWatchlistToolResult,
+        queryClient: { invalidateQueries },
+        lastEventIdRef: { current: null },
+        currentRunIdRef: { current: runId },
+        latestRunIdRef: { current: runId },
+        latestRunEpochRef: { current: 1 },
+        currentMessageRef: { current: 'a1' },
+        threadIdRef: { current: 'thread-wl-1' },
+        pendingPTCBackfillRef: { current: new Map() },
+        appliedWatchlistToolCallIdsRef,
+      };
+      const deps = {
+        clearModelStatus: () => {},
+        armReportBack: vi.fn(),
+        refreshWorkspaces: vi.fn(),
+        refreshWakeups: vi.fn(),
+        refreshWorkspaceFolder: null,
+        refreshCommands: vi.fn(),
+      };
+      const refs = {
+        contentOrderCounterRef: { current: 0 },
+        currentReasoningIdRef: { current: null },
+        currentToolCallIdRef: { current: null },
+        subagentStateRefs: {},
+        steeringAtOrderRef: { current: null },
+        isReconnect,
+      };
+      return createStreamEventProcessor(
+        rt as unknown as ProcParams[0],
+        deps as unknown as ProcParams[1],
+        'a1',
+        refs as unknown as ProcParams[3],
+        () => null,
+      );
+    };
+
+    const tableDirectiveContent = JSON.stringify({
+      ok: true,
+      type: 'watchlist_table_state',
+      version: 1,
+      table_state: { sort: { column: 'tags', direction: 'asc' }, reset: false },
+    });
+    const createdColContent = JSON.stringify({
+      ok: true,
+      column_key: 'custom:ret_20d',
+      column: {
+        column_id: 'col-20d',
+        slug: 'ret_20d',
+        label: '20D Return',
+        format_type: 'percent',
+        decimals: 2,
+      },
+    });
+
+    // 1. Reconnect backlog delivers missed tool results (refs.isReconnect === true) -> applied on first receipt
+    const reconnectProc1 = makeProcessor(true, 'run-100');
+    reconnectProc1({
+      event: 'tool_call_result',
+      tool_call_id: 'tc-table-1',
+      content: tableDirectiveContent,
+    } as SSEEvent);
+    reconnectProc1({
+      event: 'tool_call_result',
+      tool_call_id: 'tc-col-1',
+      content: createdColContent,
+    } as SSEEvent);
+    expect(onWatchlistToolResult).toHaveBeenCalledTimes(2);
+    expect(onWatchlistToolResult).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ type: 'watchlist_table_state' }),
+    );
+    expect(onWatchlistToolResult).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ type: 'watchlist_custom_column_created', column_key: 'custom:ret_20d' }),
+    );
+    expect(invalidateQueries).toHaveBeenCalledTimes(3);
+
+    // 2. Second reconnect replays the same (run-100, tc-table-1 / tc-col-1) -> deduplicated, not re-applied
+    const reconnectProc2 = makeProcessor(true, 'run-100');
+    reconnectProc2({
+      event: 'tool_call_result',
+      tool_call_id: 'tc-table-1',
+      content: tableDirectiveContent,
+    } as SSEEvent);
+    reconnectProc2({
+      event: 'tool_call_result',
+      tool_call_id: 'tc-col-1',
+      content: createdColContent,
+    } as SSEEvent);
+    expect(onWatchlistToolResult).toHaveBeenCalledTimes(2);
+
+    // 3. A different tool_call_id in the same run OR a new run applies cleanly
+    reconnectProc2({
+      event: 'tool_call_result',
+      tool_call_id: 'tc-table-2',
+      content: tableDirectiveContent,
+    } as SSEEvent);
+    expect(onWatchlistToolResult).toHaveBeenCalledTimes(3);
+
+    const nextTurnProc = makeProcessor(false, 'run-101');
+    nextTurnProc({
+      event: 'tool_call_result',
+      tool_call_id: 'tc-table-1',
+      content: tableDirectiveContent,
+    } as SSEEvent);
+    expect(onWatchlistToolResult).toHaveBeenCalledTimes(4);
   });
 });

@@ -1200,6 +1200,7 @@ class WatchlistMetricsService:
 
         # Guard symbol count & empty batches BEFORE planning any custom fetches (benchmarks / long bars)
         custom_columns_error: str | None = None
+        custom_columns_error_code: str | None = None
         std_benchmarks_set: set[str] = set()
         long_benchmarks_set: set[str] = set()
         long_calendar_days: int | None = None
@@ -1212,6 +1213,7 @@ class WatchlistMetricsService:
                 custom_columns_error = (
                     f"单次计算标的数为 {len(listed_symbols)}，超过上限 {MAX_SYMBOLS_PER_EVAL} 只。"
                 )
+                custom_columns_error_code = "max_symbols_exceeded"
                 logger.warning(
                     "[WATCHLIST_METRICS] custom column plan refused before fetch for %s: %s",
                     uid,
@@ -1238,9 +1240,11 @@ class WatchlistMetricsService:
                 "items": items,
                 "custom_columns": out_custom_meta,
                 "custom_columns_error": custom_columns_error,
+                "custom_columns_error_code": custom_columns_error_code,
                 "pending_symbols": [],
                 "snapshot_pending_symbols": [],
                 "pending_valuation_symbols": [],
+                "pending_custom_column_symbols": [],
                 "pending_benchmark_symbols": [],
                 "summary": _build_full_roster_summary(items, rows_by_ticker),
                 "as_of": datetime.now(timezone.utc).isoformat(),
@@ -1749,47 +1753,96 @@ class WatchlistMetricsService:
         # Evaluate personal custom columns (strict AST + DAG + 2s timeout + worker thread)
         pending_custom_column_set: set[str] = set()
         if eval_custom_columns and listed_symbols:
-            try:
-                for b_sym in std_benchmarks_set:
-                    if b_sym not in std_benchmark_bars_by_sym and b_sym in resolved_bars_by_sym:
-                        std_benchmark_bars_by_sym[b_sym] = resolved_bars_by_sym[b_sym]
-                if long_calendar_days is not None:
-                    for b_sym in long_benchmarks_set:
-                        if b_sym not in long_benchmark_bars_by_sym and b_sym in long_bars_by_sym:
-                            long_benchmark_bars_by_sym[b_sym] = long_bars_by_sym[b_sym]
+            for b_sym in std_benchmarks_set:
+                if b_sym not in std_benchmark_bars_by_sym and b_sym in resolved_bars_by_sym:
+                    std_benchmark_bars_by_sym[b_sym] = resolved_bars_by_sym[b_sym]
+            if long_calendar_days is not None:
+                for b_sym in long_benchmarks_set:
+                    if b_sym not in long_benchmark_bars_by_sym and b_sym in long_bars_by_sym:
+                        long_benchmark_bars_by_sym[b_sym] = long_bars_by_sym[b_sym]
 
-                evaluated = await evaluate_custom_columns_async(
-                    user_id=uid,
-                    columns=eval_custom_columns,
-                    symbols=listed_symbols,
-                    bars_by_symbol=resolved_bars_by_sym,
-                    metrics_by_symbol=items,
-                    benchmark_bars=std_benchmark_bars_by_sym,
-                    long_bars_by_symbol=long_bars_by_sym if long_calendar_days is not None else None,
-                    long_benchmark_bars=(
+            async def _eval_custom_subset(
+                subset_syms: list[str], *, timeout_seconds: float | None = None
+            ) -> dict[str, dict[str, float | None]]:
+                eval_kwargs: dict[str, Any] = {
+                    "user_id": uid,
+                    "columns": eval_custom_columns,
+                    "symbols": subset_syms,
+                    "bars_by_symbol": {
+                        s: resolved_bars_by_sym[s]
+                        for s in subset_syms
+                        if s in resolved_bars_by_sym
+                    },
+                    "metrics_by_symbol": {s: items[s] for s in subset_syms if s in items},
+                    "benchmark_bars": std_benchmark_bars_by_sym,
+                    "long_bars_by_symbol": (
+                        {s: long_bars_by_sym[s] for s in subset_syms if s in long_bars_by_sym}
+                        if long_calendar_days is not None
+                        else None
+                    ),
+                    "long_benchmark_bars": (
                         long_benchmark_bars_by_sym if long_calendar_days is not None else None
                     ),
-                    provider_name=provider_name,
-                    price_treatment="split_adjusted" if split_adjusted else "raw",
-                )
+                    "provider_name": provider_name,
+                    "price_treatment": "split_adjusted" if split_adjusted else "raw",
+                }
+                if timeout_seconds is not None:
+                    eval_kwargs["timeout_seconds"] = timeout_seconds
+                return await evaluate_custom_columns_async(**eval_kwargs)
+
+            try:
+                evaluated = await _eval_custom_subset(listed_symbols)
                 for sym in listed_symbols:
                     sym_vals = evaluated.get(sym) or {}
                     items[sym]["custom_columns"] = {
                         slug: sym_vals.get(slug) for slug in output_custom_slugs
                     }
             except CustomColumnTimeoutError as exc:
-                custom_columns_error = str(exc)
                 logger.warning(
-                    "[WATCHLIST_METRICS] custom column evaluation timed out for %s: %s",
+                    "[WATCHLIST_METRICS] custom column evaluation timed out for %s (n=%d): %s",
                     uid,
+                    len(listed_symbols),
                     exc,
                 )
-                pending_set.update(listed_symbols)
-                pending_custom_column_set.update(listed_symbols)
+                evaluated_partial: dict[str, dict[str, float | None]] = {}
+                timed_out_syms: list[str] = []
+                if len(listed_symbols) > 1:
+                    mid = max(1, len(listed_symbols) // 2)
+                    for half in (listed_symbols[:mid], listed_symbols[mid:]):
+                        if not half:
+                            continue
+                        try:
+                            sub_eval = await _eval_custom_subset(half, timeout_seconds=1.0)
+                            evaluated_partial.update(sub_eval)
+                        except CustomColumnTimeoutError:
+                            timed_out_syms.extend(half)
+                        except CustomColumnValidationError as val_exc:
+                            custom_columns_error = str(val_exc)
+                            custom_columns_error_code = val_exc.code or "validation_error"
+                            timed_out_syms.clear()
+                            break
+                else:
+                    timed_out_syms = list(listed_symbols)
+
                 for sym in listed_symbols:
-                    items[sym]["custom_columns"] = {slug: None for slug in output_custom_slugs}
+                    if sym in evaluated_partial:
+                        sym_vals = evaluated_partial[sym]
+                        items[sym]["custom_columns"] = {
+                            slug: sym_vals.get(slug) for slug in output_custom_slugs
+                        }
+                    else:
+                        items[sym]["custom_columns"] = {
+                            slug: None for slug in output_custom_slugs
+                        }
+
+                if timed_out_syms:
+                    custom_columns_error = str(exc)
+                    custom_columns_error_code = "eval_timeout"
+                    pending_set.update(timed_out_syms)
+                    pending_custom_column_set.update(timed_out_syms)
             except CustomColumnValidationError as exc:
                 custom_columns_error = str(exc)
+                custom_columns_error_code = exc.code or "validation_error"
                 logger.warning(
                     "[WATCHLIST_METRICS] custom column evaluation skipped for %s: %s",
                     uid,
@@ -1819,6 +1872,7 @@ class WatchlistMetricsService:
             "items": items,
             "custom_columns": out_custom_meta,
             "custom_columns_error": custom_columns_error,
+            "custom_columns_error_code": custom_columns_error_code,
             "pending_symbols": pending_symbols,
             "snapshot_pending_symbols": snapshot_pending_symbols,
             "pending_valuation_symbols": pending_valuation_symbols,

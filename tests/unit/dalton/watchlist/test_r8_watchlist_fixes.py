@@ -450,13 +450,24 @@ async def test_add_ticker_with_existing_owned_same_name_workspace_attaches_works
     assert result["ok"] is True
     assert result["added_tickers"] == ["NVDA", "AMD"]
     stored_by_ticker = {r["ticker"]: r for r in existing_rows}
-    assert stored_by_ticker["NVDA"]["extra"]["workspace"] == {"name": "NVDA", "status": "active"}
+    assert stored_by_ticker["NVDA"]["extra"]["workspace"] == {
+        "name": "NVDA",
+        "status": "active",
+        "workspace_id": "ws-nvda-1",
+    }
     assert stored_by_ticker["AMD"]["extra"]["workspace"]["status"] != "active"
+    assert "workspace_id" not in stored_by_ticker["AMD"]["extra"]["workspace"]
 
     summary = await cov_svc.list_user_coverage_summary(uid)
     watch_by_ticker = {c["ticker"]: c for c in summary["watch"]}
-    assert watch_by_ticker["NVDA"]["workspace"] == {"name": "NVDA", "status": "active"}
+    assert watch_by_ticker["NVDA"]["workspace"] == {
+        "name": "NVDA",
+        "status": "active",
+        "workspace_id": "ws-nvda-1",
+    }
+    assert watch_by_ticker["NVDA"]["workspace_id"] == "ws-nvda-1"
     assert watch_by_ticker["AMD"]["workspace"]["status"] != "active"
+    assert watch_by_ticker["AMD"]["workspace_id"] is None
 
 
 # ---------------------------------------------------------------------------

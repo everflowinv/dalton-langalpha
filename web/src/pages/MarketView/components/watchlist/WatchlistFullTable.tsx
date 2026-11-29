@@ -22,6 +22,7 @@ import {
   WATCHLIST_TIERS,
   customColumnSlug,
   isCustomColumnKey,
+  isSortableWatchlistColumn,
   type PersonalWatchlistCompany,
   type ValuationStatus,
   type WatchlistAnyColumnKey,
@@ -43,6 +44,7 @@ export interface WatchlistFullTableProps {
   customColumns?: readonly WatchlistCustomColumn[];
   pendingCustomColumnSymbols?: ReadonlySet<string>;
   customColumnsError?: string | null;
+  customColumnsErrorCode?: string | null;
   groupedByTier: boolean;
   holdingSymbols: ReadonlySet<string>;
   sortField?: WatchlistSortField | null;
@@ -132,6 +134,7 @@ export function WatchlistFullTable({
   customColumns = [],
   pendingCustomColumnSymbols,
   customColumnsError = null,
+  customColumnsErrorCode = null,
   groupedByTier,
   holdingSymbols,
   sortField: controlledSortField,
@@ -170,6 +173,7 @@ export function WatchlistFullTable({
   }, [initialScrollTop, companies.length]);
 
   const toggleSort = (field: WatchlistSortField) => {
+    if (!isSortableWatchlistColumn(field)) return;
     let nextField: WatchlistSortField | null = field;
     let nextDir: 'asc' | 'desc';
     if (sortField === field) {
@@ -349,13 +353,20 @@ export function WatchlistFullTable({
       const rawVal = m?.custom_columns?.[slug];
       const numVal = typeof rawVal === 'number' && Number.isFinite(rawVal) ? rawVal : null;
       const isPending = numVal == null && Boolean(pendingCustomColumnSymbols?.has(company.ticker.toUpperCase()));
+      const hasCustomError = Boolean(customColumnsErrorCode || customColumnsError);
+      const isTimeoutError =
+        customColumnsErrorCode === 'eval_timeout' ||
+        (!customColumnsErrorCode && Boolean(customColumnsError) && isPending);
       if (isPending) {
+        const pendingTitle = isTimeoutError
+          ? t('marketView:watchlist.customColumns.timeoutPendingTooltip')
+          : t('marketView:watchlist.customColumns.pendingTooltip');
         return (
           <td
             key={col}
             data-column-key={col}
             data-custom-column-status="pending"
-            title={customColumnsError || t('marketView:watchlist.customColumns.pendingTooltip')}
+            title={pendingTitle}
             className="px-2.5 py-2 text-right text-xs tabular-nums whitespace-nowrap"
             style={{ color: 'var(--color-text-tertiary)' }}
           >
@@ -367,12 +378,20 @@ export function WatchlistFullTable({
         );
       }
       if (numVal == null) {
+        let emptyTitle: string | undefined = colDef?.description || undefined;
+        if (customColumnsErrorCode === 'eval_timeout') {
+          emptyTitle = t('marketView:watchlist.customColumns.timeoutTooltip');
+        } else if (customColumnsErrorCode === 'max_symbols_exceeded') {
+          emptyTitle = t('marketView:watchlist.customColumns.maxSymbolsTooltip');
+        } else if (hasCustomError) {
+          emptyTitle = t('marketView:watchlist.customColumns.errorTooltip');
+        }
         return (
           <td
             key={col}
             data-column-key={col}
-            data-custom-column-status={customColumnsError ? 'error' : 'empty'}
-            title={customColumnsError || colDef?.description || undefined}
+            data-custom-column-status={hasCustomError ? 'error' : 'empty'}
+            title={emptyTitle}
             className="px-2.5 py-2 text-right text-xs tabular-nums whitespace-nowrap"
             style={{ color: 'var(--color-text-tertiary)' }}
           >
@@ -905,6 +924,8 @@ export function WatchlistFullTable({
                             {company.workspace_id ? (
                               <button
                                 type="button"
+                                data-testid={`watchlist-open-workspace-${company.ticker}`}
+                                aria-label={t('marketView:watchlist.openWorkspace')}
                                 title={t('marketView:watchlist.openWorkspace')}
                                 onClick={(e) => {
                                   e.stopPropagation();
