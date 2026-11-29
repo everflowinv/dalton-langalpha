@@ -195,6 +195,8 @@ export function asksAttention(comment: Pick<ArtifactComment, 'unread'>, look: Pi
 export interface CardMoves {
   /** The ✓ and the ⋯ menu's moves; null where the card only reads, which offers neither. */
   menu: CardAction[] | null;
+  // DALTON-HOOK(artifact-publishing-off): whether the ✓ resolve/reopen button is offered (false on cleanup-only surfaces)
+  resolve?: boolean;
   /** Send now on a queued card's face: ready, held while where it goes is not known, or not offered. */
   sendNow: 'ready' | 'waiting' | null;
   /** A reply box under the open card. */
@@ -208,11 +210,15 @@ export interface CardMoves {
  */
 export function cardMoves(
   look: Pick<CommentLook, 'state' | 'pending' | 'canReply'>,
-  { writes, canSend, canQueue, canEdit }: { writes: boolean; canSend: boolean; canQueue: boolean; canEdit: boolean },
+  { writes, canDelete = false, canSend, canQueue, canEdit }: { writes: boolean; canDelete?: boolean; canSend: boolean; canQueue: boolean; canEdit: boolean },
 ): CardMoves {
-  if (!writes) return { menu: null, sendNow: null, reply: false };
+  if (!writes) {
+    // DALTON-HOOK(artifact-publishing-off): allow delete cleanup when writes are disabled by deployment switch
+    return { menu: canDelete ? ['delete'] : null, resolve: false, sendNow: null, reply: false };
+  }
   return {
     menu: cardActions(look.state, { canSend, canQueue, canEdit: canEdit && !look.pending }),
+    resolve: true,
     sendNow: canSend ? 'ready' : 'waiting',
     reply: look.canReply,
   };

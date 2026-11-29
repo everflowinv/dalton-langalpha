@@ -389,28 +389,49 @@ async def get_proposed_insider_sales(
 TOOLS = (get_institutional_holders, get_manager_holdings, get_mutual_fund_holders, get_insider_roster, get_ownership_breakdown, get_proposed_insider_sales)
 
 # DALTON-HOOK(standalone-core): the three ownership tools backed exclusively by
-# LangAlpha Data's hosted SEC store are hidden at server startup when
-# LANGALPHA_DATA_URL is not configured (pure stdlib / data_client, no src.dalton).
+# LangAlpha Data's hosted SEC store are hidden at server startup unless hosted
+# access is completely configured (endpoint URL plus deployment token issuance
+# or a sandbox token file carrying an access_token; pure stdlib / data_client,
+# no src.dalton).
 HOSTED_SEC_STORE_TOOLS = (
     get_mutual_fund_holders,
     get_insider_roster,
     get_ownership_breakdown,
 )
+HOSTED_ACCESS_ENV = "LANGALPHA_DATA_HOSTED_ACCESS"
 
 
-def _is_configured_url(value: str | None) -> bool:
+def _is_configured_value(value: str | None) -> bool:
     cleaned = (value or "").strip()
     return bool(cleaned) and not (cleaned.startswith("${") and cleaned.endswith("}"))
 
 
+def _has_deployment_hosted_access() -> bool:
+    """Whether this process has complete deployment hosted-data configuration:
+    a configured LANGALPHA_DATA_URL plus either the host-propagated
+    LANGALPHA_DATA_HOSTED_ACCESS=1 flag (from data_tokens.configured()) or
+    direct PLATFORM_SERVICE_URL + INTERNAL_SERVICE_TOKEN."""
+    if not _is_configured_value(os.getenv("LANGALPHA_DATA_URL")):
+        return False
+    if (os.getenv(HOSTED_ACCESS_ENV) or "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    return _is_configured_value(os.getenv("PLATFORM_SERVICE_URL")) and _is_configured_value(
+        os.getenv("INTERNAL_SERVICE_TOKEN")
+    )
+
+
 def has_hosted_sec_store() -> bool:
-    """Whether a hosted LangAlpha Data SEC store URL is configured for this process."""
-    if _is_configured_url(os.getenv("LANGALPHA_DATA_URL")):
+    """Whether hosted LangAlpha Data SEC store access is completely configured
+    for this process (endpoint URL and token source / token issuance)."""
+    if _has_deployment_hosted_access():
         return True
     try:
         from data_client.ginlix_data.mcp_client import _load_tokens
 
-        return _is_configured_url(_load_tokens().get("ginlix_data_url"))
+        tokens = _load_tokens()
+        url = tokens.get("ginlix_data_url") or os.getenv("LANGALPHA_DATA_URL")
+        access_token = tokens.get("access_token")
+        return _is_configured_value(url) and _is_configured_value(access_token)
     except Exception:  # noqa: BLE001
         return False
 

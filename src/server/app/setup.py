@@ -269,6 +269,23 @@ _dalton_team_catalog_follow_task: asyncio.Task | None = None
 _dalton_watchlist_reconcile_startup_task: asyncio.Task | None = None
 
 
+# DALTON-HOOK(standalone-core): boot deployment credentials and unconditionally normalize
+# EDGAR_IDENTITY (SEC_USER_AGENT precedence, whitespace and ${...} placeholder cleanup)
+# before load_from_files expands MCP configs, covering snapshot-read fallback to env vars.
+async def _boot_credentials_and_normalize_sec_identity():
+    from src.data_client.edgar_access import edgar_identity
+    from src.server.services import setup_settings
+
+    config_reading = await setup_settings.boot()
+    before = os.environ.get("EDGAR_IDENTITY")
+    edgar_identity()
+    if before != os.environ.get("EDGAR_IDENTITY"):
+        from ptc_agent.config.file_utils import clear_config_cache
+
+        clear_config_cache()
+    return config_reading
+
+
 async def _close_db_pools() -> None:
     """Close the writer-guard, checkpointer and database pools.
 
@@ -543,13 +560,9 @@ async def _lifespan(app: FastAPI):
     # environment value, so they have to be there before config is loaded.
     from src.server.services import setup_settings
 
-    config_reading = await setup_settings.boot()
-    # DALTON-HOOK(standalone-core): ensure EDGAR_IDENTITY is populated (from SEC_USER_AGENT
-    # when set) before load_from_files expands plugins/langalpha_market_data/mcp.json.
-    if not os.environ.get("EDGAR_IDENTITY"):
-        from src.data_client.edgar_access import edgar_identity
-
-        edgar_identity()
+    # DALTON-HOOK(standalone-core): boot credentials and unconditionally normalize
+    # EDGAR_IDENTITY before load_from_files expands plugins/langalpha_market_data/mcp.json.
+    config_reading = await _boot_credentials_and_normalize_sec_identity()
 
     # Initialize PTC Agent configuration and session service
     try:

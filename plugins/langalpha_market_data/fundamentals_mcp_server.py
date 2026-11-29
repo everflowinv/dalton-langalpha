@@ -1626,6 +1626,6 @@ async def get_technical_indicator(
 
 
 if __name__ == "__main__":
-    # DALTON-HOOK(standalone-core): hide hosted-SEC-store-only ownership tools when LANGALPHA_DATA_URL is unset
+    # DALTON-HOOK(standalone-core): hide hosted-SEC-store-only ownership tools unless hosted access is completely configured
     prune_hosted_only_tools(mcp)
     mcp.run(transport="stdio")

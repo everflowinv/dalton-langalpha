@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, create_autospec, patch
 
 import pytest
@@ -13,14 +15,22 @@ from fastapi import HTTPException
 from mcp.server.mcpserver import MCPServer
 
 from mcp_servers._ownership_tools import (
+    HOSTED_ACCESS_ENV,
     HOSTED_SEC_STORE_TOOLS,
     has_hosted_sec_store,
     prune_hosted_only_tools,
     register as register_ownership_tools,
 )
+from data_client.ginlix_data import mcp_client as ginlix_mcp_client
+from ptc_agent.config.core import MCPServerConfig
+from ptc_agent.core.mcp_registry import MCPServerConnector
+from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
 from src.data_client.edgar_access import DEFAULT_IDENTITY, edgar_identity
+from src.server.app import setup as server_setup
 from src.server.app.artifacts import comments as comments_router
 from src.server.app.artifacts.models import EditCommentMessageRequest
+from src.server.services import data_tokens
+from src.server.services.setup_settings import apply as setup_settings_apply
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -50,16 +60,86 @@ class TestEdgarIdentityCompat:
 
         assert edgar_identity() == DEFAULT_IDENTITY
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("sec_ua", "raw_edgar", "expected"),
+        [
+            (
+                "Everflow Research research@everflow.ai",
+                "Legacy old@example.com",
+                "Everflow Research research@everflow.ai",
+            ),
+            (
+                "Everflow Research research@everflow.ai",
+                "${EDGAR_IDENTITY}",
+                "Everflow Research research@everflow.ai",
+            ),
+            (
+                None,
+                "   ",
+                DEFAULT_IDENTITY,
+            ),
+            (
+                "${SEC_USER_AGENT}",
+                "${EDGAR_IDENTITY}",
+                DEFAULT_IDENTITY,
+            ),
+        ],
+    )
+    async def test_boot_fallback_normalizes_sec_identity_before_config_load(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        sec_ua: str | None,
+        raw_edgar: str,
+        expected: str,
+    ) -> None:
+        if sec_ua is None:
+            monkeypatch.delenv("SEC_USER_AGENT", raising=False)
+        else:
+            monkeypatch.setenv("SEC_USER_AGENT", sec_ua)
+        monkeypatch.setenv("EDGAR_IDENTITY", raw_edgar)
+
+        async def _fail_read_rows() -> tuple[dict[str, str], None]:
+            raise RuntimeError("db unavailable at boot")
+
+        monkeypatch.setattr(setup_settings_apply, "_read_rows", _fail_read_rows)
+        clear_cache_mock = create_autospec(
+            lambda: None,
+            return_value=None,
+        )
+        monkeypatch.setattr(
+            "ptc_agent.config.file_utils.clear_config_cache",
+            clear_cache_mock,
+        )
+
+        await server_setup._boot_credentials_and_normalize_sec_identity()
+
+        assert os.environ["EDGAR_IDENTITY"] == expected
+        clear_cache_mock.assert_called_once_with()
+
 
 class TestHostedSecStoreToolPruning:
+    def _clear_hosted_env(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> Path:
+        for key in (
+            "LANGALPHA_DATA_URL",
+            "PLATFORM_SERVICE_URL",
+            "INTERNAL_SERVICE_TOKEN",
+            HOSTED_ACCESS_ENV,
+        ):
+            monkeypatch.delenv(key, raising=False)
+        token_file = tmp_path / ".mcp_tokens.json"
+        monkeypatch.setattr(ginlix_mcp_client, "TOKEN_FILE", token_file)
+        return token_file
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("raw_url", [None, "", "   ", "${LANGALPHA_DATA_URL}"])
     async def test_prunes_hosted_only_tools_when_unconfigured(
-        self, monkeypatch: pytest.MonkeyPatch, raw_url: str | None
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw_url: str | None
     ) -> None:
-        if raw_url is None:
-            monkeypatch.delenv("LANGALPHA_DATA_URL", raising=False)
-        else:
+        self._clear_hosted_env(monkeypatch, tmp_path)
+        if raw_url is not None:
             monkeypatch.setenv("LANGALPHA_DATA_URL", raw_url)
 
         assert has_hosted_sec_store() is False
@@ -82,10 +162,40 @@ class TestHostedSecStoreToolPruning:
         }.issubset(after)
 
     @pytest.mark.asyncio
-    async def test_keeps_hosted_only_tools_when_configured(
-        self, monkeypatch: pytest.MonkeyPatch
+    async def test_prunes_hosted_only_tools_when_only_url_is_set(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
+        token_file = self._clear_hosted_env(monkeypatch, tmp_path)
         monkeypatch.setenv("LANGALPHA_DATA_URL", "https://data.langalpha.example")
+
+        assert has_hosted_sec_store() is False
+
+        # Even a token file containing only ginlix_data_url without access_token stays hidden.
+        token_file.write_text(
+            json.dumps({"ginlix_data_url": "https://data.langalpha.example"}),
+            encoding="utf-8",
+        )
+        assert has_hosted_sec_store() is False
+
+        # Partial deployment token issuance (missing INTERNAL_SERVICE_TOKEN) also stays hidden.
+        monkeypatch.setenv("PLATFORM_SERVICE_URL", "https://platform.langalpha.example")
+        assert has_hosted_sec_store() is False
+
+        mcp = MCPServer("test-fundamentals")
+        register_ownership_tools(mcp)
+        hosted_names = {t.__name__ for t in HOSTED_SEC_STORE_TOOLS}
+        removed = prune_hosted_only_tools(mcp)
+        assert set(removed) == hosted_names
+        after = {t.name for t in await mcp.list_tools()}
+        assert after.isdisjoint(hosted_names)
+
+    @pytest.mark.asyncio
+    async def test_keeps_hosted_only_tools_when_deployment_hosted_access_is_complete(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        self._clear_hosted_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("LANGALPHA_DATA_URL", "https://data.langalpha.example")
+        monkeypatch.setenv(HOSTED_ACCESS_ENV, "1")
 
         assert has_hosted_sec_store() is True
         mcp = MCPServer("test-fundamentals")
@@ -97,6 +207,66 @@ class TestHostedSecStoreToolPruning:
         hosted_names = {t.__name__ for t in HOSTED_SEC_STORE_TOOLS}
         after = {t.name for t in await mcp.list_tools()}
         assert hosted_names.issubset(after)
+
+    def test_keeps_hosted_only_tools_when_token_file_has_url_and_access_token(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        token_file = self._clear_hosted_env(monkeypatch, tmp_path)
+        token_file.write_text(
+            json.dumps(
+                {
+                    "ginlix_data_url": "https://data.langalpha.example",
+                    "access_token": "tok-live-123",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        assert has_hosted_sec_store() is True
+
+    def test_server_discovery_and_sandbox_env_share_hosted_access_predicate(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LANGALPHA_DATA_URL", "https://data.langalpha.example")
+        monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "svc-secret-must-not-leak-0123456789")
+
+        cfg = MCPServerConfig(
+            name="fundamentals",
+            transport="stdio",
+            command="uv",
+            args=["run", "python", "plugins/langalpha_market_data/fundamentals_mcp_server.py"],
+            env={"LANGALPHA_DATA_URL": "${LANGALPHA_DATA_URL}"},
+        )
+        connector = MCPServerConnector(cfg)
+
+        class _FakeProvider:
+            @classmethod
+            def trusted_host(cls, _sandbox_cfg: object) -> bool:
+                return False
+
+        sandbox = object.__new__(PTCSandbox)
+        sandbox._work_dir = "/home/workspace"
+        sandbox.provider = _FakeProvider()
+        sandbox.config = SimpleNamespace(sandbox=object())
+        sandbox._builtin_servers = lambda: []
+
+        # URL only (data_tokens.configured() == False): neither discovery nor sandbox sets flag.
+        monkeypatch.setattr(data_tokens, "configured", lambda: False)
+        disc_env_off = connector._prepare_env()
+        sbx_env_off = sandbox._build_sandbox_env_vars({})
+        assert HOSTED_ACCESS_ENV not in disc_env_off
+        assert HOSTED_ACCESS_ENV not in sbx_env_off
+        assert "INTERNAL_SERVICE_TOKEN" not in disc_env_off
+        assert "INTERNAL_SERVICE_TOKEN" not in sbx_env_off
+
+        # Complete deployment config (data_tokens.configured() == True): both set flag, no secret leak.
+        monkeypatch.setattr(data_tokens, "configured", lambda: True)
+        disc_env_on = connector._prepare_env()
+        sbx_env_on = sandbox._build_sandbox_env_vars({})
+        assert disc_env_on.get(HOSTED_ACCESS_ENV) == "1"
+        assert sbx_env_on.get(HOSTED_ACCESS_ENV) == "1"
+        assert "INTERNAL_SERVICE_TOKEN" not in disc_env_on
+        assert "INTERNAL_SERVICE_TOKEN" not in sbx_env_on
 
     def test_sandbox_sec_modules_do_not_import_src_dalton(self) -> None:
         sandbox_files = [

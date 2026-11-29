@@ -358,8 +358,11 @@ export function CommentTools({
   tabId, workspaceId, target, ui, variant = 'crumb', modeDisabled: modeOff = false, modeTitle,
 }: CommentToolsProps): React.ReactElement {
   const { t } = useTranslation();
-  const { readOnly, shows } = useCommentSurface();
+  const { readOnly, allowCleanup, shows } = useCommentSurface();
   const modeDisabled = modeOff || readOnly;
+  // DALTON-HOOK(artifact-publishing-off): hide the point-and-click mode entry on deployment-disabled
+  // cleanup-only surfaces while keeping the historical comment list button visible.
+  const hideModeButton = readOnly === true && allowCleanup === true;
   const rootDir = useWorkspaceFolders()?.rootDir;
   const opened = targetFor(target.kind, target.path, rootDir);
   const doc: ArtifactTarget = { kind: opened.kind, path: ui.docOf(tabId, opened.path) };
@@ -404,18 +407,20 @@ export function CommentTools({
     // with no chat beside (a phone).
     return (
       <>
-        <button
-          type="button"
-          onClick={() => ui.setMode(tabId, !mode)}
-          disabled={modeDisabled}
-          className={cn('chart-tool-btn', mode && 'chart-tool-btn-active')}
-          aria-pressed={mode}
-          aria-keyshortcuts="C"
-          aria-label={t('pageViewer:comments.comment')}
-          title={modeTitle ?? t('pageViewer:comments.modeTitle')}
-        >
-          <MessageSquarePlus size={14} />
-        </button>
+        {!hideModeButton && (
+          <button
+            type="button"
+            onClick={() => ui.setMode(tabId, !mode)}
+            disabled={modeDisabled}
+            className={cn('chart-tool-btn', mode && 'chart-tool-btn-active')}
+            aria-pressed={mode}
+            aria-keyshortcuts="C"
+            aria-label={t('pageViewer:comments.comment')}
+            title={modeTitle ?? t('pageViewer:comments.modeTitle')}
+          >
+            <MessageSquarePlus size={14} />
+          </button>
+        )}
         <button
           type="button"
           onClick={() => ui.setList(tabId, !listOpen)}
@@ -437,22 +442,24 @@ export function CommentTools({
     // mode's label folds away like theirs.
     return (
       <>
-        <Button
-          type="button"
-          variant={mode ? 'default' : 'outline'}
-          size="sm"
-          onClick={() => ui.setMode(tabId, !mode)}
-          disabled={modeDisabled}
-          // Its own edge while on, so the button keeps its size as it toggles.
-          className={cn(BAR_BUTTON, mode && 'border border-(--color-btn-primary-bg)')}
-          aria-pressed={mode}
-          aria-keyshortcuts="C"
-          aria-label={t('pageViewer:comments.comment')}
-          title={modeTitle ?? t('pageViewer:comments.modeTitle')}
-        >
-          <MessageSquarePlus className="h-3.5 w-3.5" />
-          <span className="hidden sm:inline">{t('pageViewer:comments.comment')}</span>
-        </Button>
+        {!hideModeButton && (
+          <Button
+            type="button"
+            variant={mode ? 'default' : 'outline'}
+            size="sm"
+            onClick={() => ui.setMode(tabId, !mode)}
+            disabled={modeDisabled}
+            // Its own edge while on, so the button keeps its size as it toggles.
+            className={cn(BAR_BUTTON, mode && 'border border-(--color-btn-primary-bg)')}
+            aria-pressed={mode}
+            aria-keyshortcuts="C"
+            aria-label={t('pageViewer:comments.comment')}
+            title={modeTitle ?? t('pageViewer:comments.modeTitle')}
+          >
+            <MessageSquarePlus className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">{t('pageViewer:comments.comment')}</span>
+          </Button>
+        )}
         <Button
           type="button"
           variant="outline"
@@ -474,21 +481,23 @@ export function CommentTools({
 
   return (
     <>
-      <button
-        type="button"
-        onClick={() => ui.setMode(tabId, !mode)}
-        disabled={modeDisabled}
-        // DALTON-HOOK(mobile-web): expand coarse-pointer touch target on comment mode button
-        className={cn('page-comment-mode-btn tap-target press shrink-0', mode && 'is-on')}
-        aria-pressed={mode}
-        aria-keyshortcuts="C"
-        // DALTON-HOOK(mobile-web): preserve accessible name when the text label hides on narrow phones
-        aria-label={t('pageViewer:comments.comment')}
-        title={modeTitle ?? t('pageViewer:comments.modeTitle')}
-      >
-        <MessageSquarePlus className="h-3.5 w-3.5" />
-        <span>{t('pageViewer:comments.comment')}</span>
-      </button>
+      {!hideModeButton && (
+        <button
+          type="button"
+          onClick={() => ui.setMode(tabId, !mode)}
+          disabled={modeDisabled}
+          // DALTON-HOOK(mobile-web): expand coarse-pointer touch target on comment mode button
+          className={cn('page-comment-mode-btn tap-target press shrink-0', mode && 'is-on')}
+          aria-pressed={mode}
+          aria-keyshortcuts="C"
+          // DALTON-HOOK(mobile-web): preserve accessible name when the text label hides on narrow phones
+          aria-label={t('pageViewer:comments.comment')}
+          title={modeTitle ?? t('pageViewer:comments.modeTitle')}
+        >
+          <MessageSquarePlus className="h-3.5 w-3.5" />
+          <span>{t('pageViewer:comments.comment')}</span>
+        </button>
+      )}
       <button
         type="button"
         onClick={() => ui.setList(tabId, !listOpen)}

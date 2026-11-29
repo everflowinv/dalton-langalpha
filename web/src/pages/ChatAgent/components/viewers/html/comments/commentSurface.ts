@@ -25,6 +25,9 @@ export interface CommentSurface {
    * opening one still reads it.
    */
   readOnly?: boolean;
+  // DALTON-HOOK(artifact-publishing-off): on a deployment-disabled read-only surface, hide
+  // write/pick entry controls while keeping historical comment deletion (cleanup) available.
+  allowCleanup?: boolean;
   /** Only these of the record's comments are drawn, listed and counted. Kept stable, as it filters on every render. */
   shows?: (comment: ArtifactComment) => boolean;
   /** Where a comment the file no longer shows can be seen as it was made: an earlier version, named. */

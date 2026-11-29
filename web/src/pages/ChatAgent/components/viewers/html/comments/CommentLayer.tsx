@@ -159,7 +159,8 @@ export default function CommentLayer({
   const mode = setMode !== null && ui.modeTab === tabId;
   // A chart is looked at far more often than commented on: its record is
   // made once comment mode is on, and only read until then.
-  const record = useCommentRecord(workspaceId, held, { ensure: held.kind === 'file' || mode });
+  // DALTON-HOOK(artifact-publishing-off): read-only surfaces inspect existing records without creating new ones
+  const record = useCommentRecord(workspaceId, held, { ensure: !readOnly && (held.kind === 'file' || mode) });
   const { artifact, loaded } = record;
   const artifactId = artifact?.artifact_id ?? null;
   const commentsQuery = useArtifactComments(artifactId);

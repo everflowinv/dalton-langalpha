@@ -33,6 +33,8 @@ import FileHeaderActions from './FileHeaderActions';
 import { useDownloadState, workspaceDownloadKey } from '../utils/downloadNotice';
 import { withCopy } from '@/i18n'; // DALTON-HOOK(monitors)
 import { useCallerIdentity } from '@/hooks/useCallerIdentity'; // DALTON-HOOK(external-share-guard)
+import { useCapabilities } from '@/hooks/useCapabilities'; // DALTON-HOOK(artifact-publishing-off)
+import { CommentSurfaceContext, type CommentSurface } from './viewers/html/comments/commentSurface'; // DALTON-HOOK(artifact-publishing-off)
 import './FilePanel.css';
 
 const ExportPreviewModal = React.lazy(() => import('./ExportPreviewModal'));
@@ -381,6 +383,18 @@ function FilePanel({
     if (isActive === false) setContextMenu(null);
   }, [isActive, setContextMenu]);
   const commentUi = useCommentUi(onAddContext ? askAboutWords : null);
+  // DALTON-HOOK(artifact-publishing-off): gate file comment write/pick entries and point-and-click
+  // mode on deployment artifact_publishing while preserving historical comment reads and delete cleanup.
+  const daltonCapabilities = useCapabilities();
+  const artifactCommentsEnabled = daltonCapabilities.artifactCommentsEnabled !== false;
+  const commentSurface = useMemo<CommentSurface>(
+    () => (artifactCommentsEnabled ? {} : { readOnly: true, allowCleanup: true }),
+    [artifactCommentsEnabled],
+  );
+  const { modeTab: commentModeTab, setMode: setCommentMode } = commentUi;
+  useEffect(() => {
+    if (!artifactCommentsEnabled && commentModeTab) setCommentMode(commentModeTab, false);
+  }, [artifactCommentsEnabled, commentModeTab, setCommentMode]);
   // DALTON-HOOK(team-sharing): no comment layer, docked comment box or publish
   // entry beside a read-only thread (teamReadOnly covers a colleague's
   // workspace; threadReadOnly a colleague's dispatched thread in it).
@@ -992,6 +1006,8 @@ function FilePanel({
 
   return (
     <RouteLeaveGuardContext value={guardLeave}>
+    {/* DALTON-HOOK(artifact-publishing-off): propagate cleanup-only comment surface when artifact_publishing is disabled */}
+    <CommentSurfaceContext value={commentSurface}>
     <div className={cn('file-panel', expanded && 'is-expanded')} ref={panelRef} onKeyDown={tree.onEscape}>
       <TabStrip
         tabs={tabs.tabs}
@@ -1193,7 +1209,8 @@ function FilePanel({
             {/* font-content only while reading a file: the tree stays on the UI font. */}
             <div className={`file-panel-content${selectedFile ? ' font-content' : ''}`} ref={contentWrapperRef}>
               {/* DALTON-HOOK(mobile-web): tag portaled ImageReply and SelectionQuote with mobileOverlayActive so only this active mobile FilePanel's overlays elevate */}
-              <ImageReply surfaceRef={contentWrapperRef} enabled={!!onAddContext && isActive !== false} paused={!!selectionTooltip || commentUi.modeTab === activeTab.id} mobileOverlay={mobileOverlayActive} agentName={agentName} onAddContext={onAddContext} />
+              {/* DALTON-HOOK(artifact-publishing-off): comment mode cannot pause ImageReply when artifact comments are disabled */}
+              <ImageReply surfaceRef={contentWrapperRef} enabled={!!onAddContext && isActive !== false} paused={!!selectionTooltip || (artifactCommentsEnabled && commentUi.modeTab === activeTab.id)} mobileOverlay={mobileOverlayActive} agentName={agentName} onAddContext={onAddContext} />
               {selectionTooltip && selectedFile && (
                 <SelectionQuote
                   key={selectionTooltip.id}
@@ -1388,6 +1405,7 @@ function FilePanel({
     {/* Outside the panel's root: its key handler would otherwise read the
         dialog's Escape, which React bubbles out of the portal, as its own. */}
     {confirmDialog}
+    </CommentSurfaceContext>
     </RouteLeaveGuardContext>
   );
 }

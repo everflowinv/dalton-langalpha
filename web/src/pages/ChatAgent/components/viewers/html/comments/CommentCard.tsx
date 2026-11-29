@@ -149,7 +149,7 @@ function CardBody({ comment, outdated, onDeleted, open, place }: CommentCardProp
   const { user } = useUser();
   const me = user?.user_id ?? null;
   const { actions, besideThreadId, destinations } = useCommentLayer();
-  const { readOnly, outdatedLink } = useCommentSurface();
+  const { readOnly, allowCleanup, outdatedLink } = useCommentSurface(); // DALTON-HOOK(artifact-publishing-off)
   const look = useCommentLook(comment);
   const { state, working, reached, pending, refusal, needsRetry } = look;
   // Words no send has taken can still change; a send taking them meanwhile ends the edit.
@@ -180,7 +180,14 @@ function CardBody({ comment, outdated, onDeleted, open, place }: CommentCardProp
   const sendNow = () => {
     if (sendRoute?.kind === 'send') actions.send(comment, sendRoute.to);
   };
-  const moves = cardMoves(look, { writes: !readOnly, canSend: sendRoute !== null, canQueue: queueRoute !== null, canEdit: editable !== null });
+  const moves = cardMoves(look, {
+    writes: !readOnly,
+    // DALTON-HOOK(artifact-publishing-off): allow deleting historical comments on cleanup-only surfaces
+    canDelete: readOnly === true && allowCleanup === true,
+    canSend: sendRoute !== null,
+    canQueue: queueRoute !== null,
+    canEdit: editable !== null,
+  });
   const resolved = comment.status === 'resolved';
   const queued = state === 'queued';
   // Kept while its fold closes, once the comment has gone or been sent again.
@@ -284,16 +291,19 @@ function CardBody({ comment, outdated, onDeleted, open, place }: CommentCardProp
         {/* Read only, a card has no moves: only its thread to read. */}
         {moves.menu && (
           <span className="page-comment-card-over flex shrink-0 items-center">
-            <button
-              type="button"
-              className="page-comment-icon-btn"
-              disabled={busy}
-              aria-label={resolved ? t('pageViewer:comments.reopen') : t('pageViewer:comments.resolve')}
-              title={resolved ? t('pageViewer:comments.reopen') : t('pageViewer:comments.resolve')}
-              onClick={() => void run(() => actions.setStatus(comment, resolved ? 'open' : 'resolved'))}
-            >
-              <InPlaceSwap scale swapped={resolved} from={<Check className="h-[15px] w-[15px]" />} to={<RotateCcw className="h-3.5 w-3.5" />} />
-            </button>
+            {/* DALTON-HOOK(artifact-publishing-off): hide resolve/reopen quick button on cleanup-only surfaces */}
+            {moves.resolve !== false && (
+              <button
+                type="button"
+                className="page-comment-icon-btn"
+                disabled={busy}
+                aria-label={resolved ? t('pageViewer:comments.reopen') : t('pageViewer:comments.resolve')}
+                title={resolved ? t('pageViewer:comments.reopen') : t('pageViewer:comments.resolve')}
+                onClick={() => void run(() => actions.setStatus(comment, resolved ? 'open' : 'resolved'))}
+              >
+                <InPlaceSwap scale swapped={resolved} from={<Check className="h-[15px] w-[15px]" />} to={<RotateCcw className="h-3.5 w-3.5" />} />
+              </button>
+            )}
             <DropdownMenu modal={false}>
               <DropdownMenuTrigger asChild>
                 <button
