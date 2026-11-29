@@ -510,7 +510,15 @@ async def resolve_subagent_quota_fallback(
         if pool_tm is not None:
             return pool_tm, ""
         if not candidates and pool_err:
-            return None, pool_err
+            # Keep the stable "no fallback available" wording users and tests rely on, and append
+            # what the $0 subscription pool tried.
+            pool_detail = (
+                pool_err[len(quota_msg):].strip().strip("（）")
+                if quota_msg and pool_err.startswith(quota_msg)
+                else pool_err.strip().strip("（）")
+            )
+            detail = f"；{pool_detail}" if pool_detail else ""
+            return None, f"{quota_msg}（当前无可用回退模型{detail}）"
 
     if not candidates:
         return None, f"{quota_msg}（当前无可用回退模型）"
