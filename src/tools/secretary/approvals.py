@@ -543,16 +543,43 @@ _WATCHLIST_CONFIRMABLE_ACTIONS: frozenset[str] = frozenset(
 )
 
 
+def _resolve_watchlist_run_config(runtime: Any) -> dict[str, Any] | None:
+    """Resolve the active LangGraph RunnableConfig from ``runtime`` or ambient ``get_config()``."""
+    from collections.abc import Mapping
+
+    rt_cfg = getattr(runtime, "config", None)
+    if isinstance(rt_cfg, Mapping) and rt_cfg:
+        return dict(rt_cfg)
+    try:
+        from langgraph.config import get_config
+
+        cfg = get_config()
+        if isinstance(cfg, Mapping) and cfg:
+            return dict(cfg)
+    except RuntimeError:
+        pass
+    return None
+
+
 async def build_watchlist_confirmation_snapshot(
-    user_id: str, call: dict[str, Any]
+    user_id: str,
+    call: dict[str, Any],
+    *,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Build and freeze the read-only confirmation snapshot for ``dalton_coverage``.
 
     Runs once in ``StandingApprovalMiddleware.aafter_model`` before the tool
-    runs or pauses on ``interrupt()``. Returns ``None`` when the proposed call
-    is exempt from confirmation (e.g. ``add`` of ≤5 net-new tickers).
+    runs or pauses on ``interrupt()``. Verifies private-session ownership,
+    persists ``personal_watchlist_start_turn``, and reads the user's watchlist
+    and tier policies inside one database transaction on the same connection so
+    the middleware's first read is atomically serialized with thread sharing.
+    Returns ``None`` when the proposed call is exempt from confirmation (e.g.
+    ``add`` of ≤5 net-new tickers).
     """
     from src.dalton.coverage.service import CoverageDataSourceError
+    from src.dalton.watchlist import privacy as watchlist_privacy
+    from src.dalton.watchlist.privacy import WatchlistPrivateSessionDeniedError
     from src.dalton.watchlist.service import WatchlistMutationService
 
     args = call.get("args")
@@ -562,23 +589,44 @@ async def build_watchlist_confirmation_snapshot(
     if raw_action not in _WATCHLIST_CONFIRMABLE_ACTIONS:
         return None
     call_id = str(call.get("id") or "")
+    eff_config = config if config is not None else _resolve_watchlist_run_config(None)
 
     try:
-        preview = await WatchlistMutationService().preview_mutation(
-            user_id,
-            action=raw_action,
-            tickers=args.get("tickers"),
-            tier=args.get("tier"),
-            policy=args.get("policy") if isinstance(args.get("policy"), dict) else None,
-            label=args.get("label"),
-            criteria=args.get("criteria") if isinstance(args.get("criteria"), dict) else None,
-            default_tier=args.get("default_tier"),
-            auto_refresh=bool(args.get("auto_refresh", True)),
-            group_id=args.get("group_id"),
-            tags=args.get("tags") if isinstance(args.get("tags"), list) else None,
-            override_user_pause=bool(args.get("override_user_pause", False)),
-            tool_call_id=call_id,
-        )
+        async with watchlist_privacy.get_db_connection() as db_conn, db_conn.transaction():
+            verified_uid, _thread_id = await watchlist_privacy.verify_personal_watchlist_thread_tx(
+                db_conn, config=eff_config, mark_turn=True
+            )
+            if str(verified_uid) != str(user_id):
+                raise WatchlistPrivateSessionDeniedError(
+                    "private_session_required",
+                    "当前会话或工作区不属于你本人，已拒绝访问个人关注列表。",
+                )
+            preview = await WatchlistMutationService().preview_mutation(
+                verified_uid,
+                action=raw_action,
+                tickers=args.get("tickers"),
+                tier=args.get("tier"),
+                policy=args.get("policy") if isinstance(args.get("policy"), dict) else None,
+                label=args.get("label"),
+                criteria=args.get("criteria") if isinstance(args.get("criteria"), dict) else None,
+                default_tier=args.get("default_tier"),
+                auto_refresh=bool(args.get("auto_refresh", True)),
+                group_id=args.get("group_id"),
+                tags=args.get("tags") if isinstance(args.get("tags"), list) else None,
+                override_user_pause=bool(args.get("override_user_pause", False)),
+                tool_call_id=call_id,
+                conn=db_conn,
+            )
+    except WatchlistPrivateSessionDeniedError as exc:
+        return {
+            "action": None,
+            "raw_action": raw_action,
+            "tool_call_id": call_id,
+            "owner_user_id": str(user_id),
+            "requires_confirmation": False,
+            "precheck_error": exc.message,
+            "precheck_error_code": exc.code,
+        }
     except CoverageDataSourceError as exc:
         return {
             "action": None,
@@ -778,12 +826,15 @@ class StandingApprovalMiddleware(AgentMiddleware):
             if snapshot is not None:
                 approval_snapshots[call_id] = snapshot
         # DALTON-HOOK(watchlist): freeze confirmation snapshots for personal watchlist mutations
+        run_config = _resolve_watchlist_run_config(runtime) if watchlist_calls else None
         for call_id, call in watchlist_calls.items():
             prev_snap = existing_snapshots.get(call_id)
             snapshot = (
                 dict(prev_snap)
                 if isinstance(prev_snap, dict)
-                else await build_watchlist_confirmation_snapshot(self._user_id, call)
+                else await build_watchlist_confirmation_snapshot(
+                    self._user_id, call, config=run_config
+                )
             )
             if snapshot is not None:
                 approval_snapshots[call_id] = snapshot

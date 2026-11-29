@@ -702,8 +702,8 @@ def _wire_coverage_store(monkeypatch: pytest.MonkeyPatch, store: _InMemoryCovera
     async def _proxy_ensure_cal(uid: str):
         return await coverage_svc.ensure_user_earnings_calendar_automation(uid)
 
-    async def _proxy_user_ws(uid: str):
-        return await coverage_svc._user_workspace_tickers(uid)
+    async def _proxy_user_ws(uid: str, *, conn: Any = None):
+        return await coverage_svc._user_workspace_tickers(uid, conn=conn)
 
     monkeypatch.setattr(
         wl_service_mod,

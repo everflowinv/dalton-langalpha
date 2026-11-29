@@ -197,30 +197,95 @@ def _cache_get(cache_key: str, now_m: float) -> float | None:
         return val
 
 
+class _PublishDecisionGate:
+    """Single shared commit-vs-timeout decision gate between worker cache publish and async timeout.
+
+    Guarantees mutual exclusion on the outcome of an async custom-column evaluation:
+    - If ``try_commit`` wins first (``pending -> committed``), the batch is written to
+      ``_CUSTOM_COL_VALUE_CACHE`` and the async caller returns the committed result
+      (never raising ``CustomColumnTimeoutError``).
+    - If ``try_timeout`` wins first (``pending -> timed_out``), the worker is strictly
+      forbidden from writing any entry to ``_CUSTOM_COL_VALUE_CACHE`` and the async caller
+      raises ``CustomColumnTimeoutError``.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state: str = "pending"
+
+    def try_timeout(self) -> bool:
+        """Attempt to claim timeout. Returns True iff timeout won (blocking future commits)."""
+        with self._lock:
+            if self._state == "pending":
+                self._state = "timed_out"
+                return True
+            return self._state == "timed_out"
+
+    def is_timed_out(self) -> bool:
+        with self._lock:
+            return self._state == "timed_out"
+
+    def try_commit(self, *, deadline: float | None = None) -> tuple[bool, float]:
+        """Atomically evaluate deadline and claim commit. Returns ``(won, commit_now)``."""
+        with self._lock:
+            commit_now = time.monotonic()
+            if self._state == "timed_out":
+                return False, commit_now
+            if self._state == "committed":
+                return True, commit_now
+            if deadline is not None and commit_now > deadline:
+                self._state = "timed_out"
+                return False, commit_now
+            self._state = "committed"
+            return True, commit_now
+
+
+def _consume_background_worker_exception(task: asyncio.Future[Any]) -> None:
+    """Silently retrieve any exception from an abandoned timed-out worker task."""
+    if task.cancelled():
+        return
+    try:
+        task.exception()
+    except Exception:
+        pass
+
+
 def _cache_put_many(
     entries: Mapping[str, float],
     now_m: float | None = None,
     *,
     deadline: float | None = None,
+    publish_gate: _PublishDecisionGate | None = None,
 ) -> None:
-    """Atomically verify deadline and publish an entire batch under ``_CUSTOM_COL_CACHE_LOCK``.
+    """Atomically verify deadline/gate and publish an entire batch under ``_CUSTOM_COL_CACHE_LOCK``.
 
     All eviction and staging occur BEFORE the single commit-or-timeout decision so a timeout
     guarantees strictly zero entries from ``entries`` are written to ``_CUSTOM_COL_VALUE_CACHE``.
+    When ``publish_gate`` is supplied, the commit-vs-timeout decision is shared with the async
+    caller so commit-wins always returns the result and timeout-wins strictly forbids writes.
     """
     if not entries:
         return
     with _CUSTOM_COL_CACHE_LOCK:
         locked_now = time.monotonic()
-        if deadline is not None and locked_now > deadline:
+        if (publish_gate is not None and publish_gate.is_timed_out()) or (
+            deadline is not None and locked_now > deadline
+        ):
+            if publish_gate is not None:
+                publish_gate.try_timeout()
             raise CustomColumnTimeoutError()
         eff_now = locked_now if now_m is None else now_m
         _evict_expired_cache_entries_locked(eff_now)
         staged = [(k, (eff_now, v)) for k, v in entries.items()]
-        # Single atomic commit decision after eviction & staging, before mutating the shared cache
-        commit_now = time.monotonic()
-        if deadline is not None and commit_now > deadline:
-            raise CustomColumnTimeoutError()
+        # Single atomic commit-or-timeout decision after eviction & staging, before mutating cache
+        if publish_gate is not None:
+            committed, commit_now = publish_gate.try_commit(deadline=deadline)
+            if not committed:
+                raise CustomColumnTimeoutError()
+        else:
+            commit_now = time.monotonic()
+            if deadline is not None and commit_now > deadline:
+                raise CustomColumnTimeoutError()
         if now_m is None:
             eff_now = commit_now
             staged = [(k, (eff_now, v)) for k, (_ts, v) in staged]
@@ -1390,6 +1455,7 @@ class CustomColumnEngine:
         deadline: float | None = None,
         use_cache: bool = True,
         preloaded_cache: Mapping[str, float] | None = None,
+        _publish_gate: _PublishDecisionGate | None = None,
     ) -> dict[str, dict[str, float | None]]:
         """Evaluate a user's custom columns across ``symbols`` in DAG topological order.
 
@@ -1415,7 +1481,9 @@ class CustomColumnEngine:
         eff_deadline = (
             computed_deadline if deadline is None else min(float(deadline), computed_deadline)
         )
-        if now_entry > eff_deadline:
+        if (_publish_gate is not None and _publish_gate.is_timed_out()) or now_entry > eff_deadline:
+            if _publish_gate is not None:
+                _publish_gate.try_timeout()
             raise CustomColumnTimeoutError()
 
         uid = str(user_id or "").strip()
@@ -1586,7 +1654,9 @@ class CustomColumnEngine:
         pending_cache_writes: dict[str, float] = {}
 
         for sym in deduped_symbols:
-            if time.monotonic() > eff_deadline:
+            if (_publish_gate is not None and _publish_gate.is_timed_out()) or time.monotonic() > eff_deadline:
+                if _publish_gate is not None:
+                    _publish_gate.try_timeout()
                 raise CustomColumnTimeoutError()
 
             sym_metrics = metrics_map.get(sym) or {}
@@ -1624,7 +1694,9 @@ class CustomColumnEngine:
             sym_out_vals: dict[str, float | None] = {}
 
             for slug in topo_order:
-                if time.monotonic() > eff_deadline:
+                if (_publish_gate is not None and _publish_gate.is_timed_out()) or time.monotonic() > eff_deadline:
+                    if _publish_gate is not None:
+                        _publish_gate.try_timeout()
                     raise CustomColumnTimeoutError()
                 parsed = parsed_by_slug[slug]
                 col_meta = meta_by_slug[slug]
@@ -1747,11 +1819,22 @@ class CustomColumnEngine:
 
             results[sym] = sym_out_vals
 
-        # Single atomic publish step: timeout check & cache commit happen together inside
-        # `_cache_put_many` so a timeout guarantees zero entries written and a committed
-        # publish never subsequently raises a timeout error.
+        # Single atomic publish step: timeout check & cache commit share `_publish_gate`
+        # with the async waiter so a timeout guarantees zero entries written and a committed
+        # publish always returns its result without raising timeout.
         if pending_cache_writes:
-            _cache_put_many(pending_cache_writes, deadline=eff_deadline)
+            if _publish_gate is not None:
+                _cache_put_many(
+                    pending_cache_writes,
+                    deadline=eff_deadline,
+                    publish_gate=_publish_gate,
+                )
+            else:
+                _cache_put_many(pending_cache_writes, deadline=eff_deadline)
+        elif _publish_gate is not None:
+            committed, _ = _publish_gate.try_commit(deadline=eff_deadline)
+            if not committed:
+                raise CustomColumnTimeoutError()
         elif time.monotonic() > eff_deadline:
             raise CustomColumnTimeoutError()
 
@@ -1776,7 +1859,7 @@ async def evaluate_custom_columns_async(
     timeout_seconds: float = MAX_EVAL_TIMEOUT_SECONDS,
     use_cache: bool = True,
 ) -> dict[str, dict[str, float | None]]:
-    """Run :meth:`CustomColumnEngine.evaluate_columns` in a worker thread with a shared pre-submission deadline."""
+    """Run :meth:`CustomColumnEngine.evaluate_columns` in a worker thread with a shared publish-vs-timeout gate."""
     effective_timeout = min(max(0.001, float(timeout_seconds)), MAX_EVAL_TIMEOUT_SECONDS)
     deadline = time.monotonic() + effective_timeout
 
@@ -1791,29 +1874,47 @@ async def evaluate_custom_columns_async(
     if remaining <= 0:
         raise CustomColumnTimeoutError()
 
-    try:
-        return await asyncio.wait_for(
-            asyncio.to_thread(
-                CustomColumnEngine.evaluate_columns,
-                user_id=user_id,
-                columns=columns,
-                symbols=symbols,
-                bars_by_symbol=bars_by_symbol,
-                metrics_by_symbol=metrics_by_symbol,
-                benchmark_bars=benchmark_bars,
-                long_bars_by_symbol=long_bars_by_symbol,
-                long_benchmark_bars=long_benchmark_bars,
-                tz_by_symbol=tz_by_symbol,
-                provider_name=provider_name,
-                price_treatment=price_treatment,
-                timeout_seconds=effective_timeout,
-                deadline=deadline,
-                use_cache=use_cache,
-            ),
-            timeout=remaining,
+    gate = _PublishDecisionGate()
+    worker_task = asyncio.ensure_future(
+        asyncio.to_thread(
+            CustomColumnEngine.evaluate_columns,
+            user_id=user_id,
+            columns=columns,
+            symbols=symbols,
+            bars_by_symbol=bars_by_symbol,
+            metrics_by_symbol=metrics_by_symbol,
+            benchmark_bars=benchmark_bars,
+            long_bars_by_symbol=long_bars_by_symbol,
+            long_benchmark_bars=long_benchmark_bars,
+            tz_by_symbol=tz_by_symbol,
+            provider_name=provider_name,
+            price_treatment=price_treatment,
+            timeout_seconds=effective_timeout,
+            deadline=deadline,
+            use_cache=use_cache,
+            _publish_gate=gate,
         )
-    except (TimeoutError, asyncio.TimeoutError) as exc:
-        raise CustomColumnTimeoutError() from exc
+    )
+
+    try:
+        done, _pending = await asyncio.wait({worker_task}, timeout=remaining)
+    except asyncio.CancelledError:
+        gate.try_timeout()
+        worker_task.add_done_callback(_consume_background_worker_exception)
+        raise
+
+    if done:
+        return await worker_task
+
+    # Async wait timed out before worker_task resolved on the event loop:
+    # resolve the race on the single shared decision gate.
+    if gate.try_timeout():
+        # Timeout won: worker is forbidden from writing to cache.
+        worker_task.add_done_callback(_consume_background_worker_exception)
+        raise CustomColumnTimeoutError()
+
+    # Commit already won before timeout: await and return the committed result.
+    return await worker_task
 
 
 # ---------------------------------------------------------------------------

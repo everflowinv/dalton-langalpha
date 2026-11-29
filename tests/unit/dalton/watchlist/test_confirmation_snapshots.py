@@ -346,6 +346,14 @@ def _wire_in_memory_watchlist(
         create_autospec(cov_tools_mod.verify_personal_watchlist_thread_tx, side_effect=_fake_verify_tx),
     )
     monkeypatch.setattr(
+        cov_tools_mod.watchlist_privacy,
+        "verify_personal_watchlist_thread_tx",
+        create_autospec(
+            cov_tools_mod.watchlist_privacy.verify_personal_watchlist_thread_tx,
+            side_effect=_fake_verify_tx,
+        ),
+    )
+    monkeypatch.setattr(
         coverage_db,
         "acquire_coverage_advisory_lock",
         create_autospec(coverage_db.acquire_coverage_advisory_lock, side_effect=_noop_lock),
@@ -525,6 +533,9 @@ async def test_exempt_vs_confirmable_actions_and_middleware_snapshot(
     )
 
     mw = StandingApprovalMiddleware(USER_ALICE)
+    mw_runtime = SimpleNamespace(
+        config={"configurable": {"user_id": USER_ALICE, "thread_id": str(uuid.uuid4())}}
+    )
 
     # 1. Exempt: add <= 5 net-new tickers -> middleware returns None, tool runs without hitl_confirm
     exempt_msg = AIMessage(
@@ -537,7 +548,7 @@ async def test_exempt_vs_confirmable_actions_and_middleware_snapshot(
             }
         ],
     )
-    assert await mw.aafter_model({"messages": [exempt_msg]}, None) is None
+    assert await mw.aafter_model({"messages": [exempt_msg]}, mw_runtime) is None
 
     forbid_hitl = create_autospec(
         sec_commands.hitl_confirm,
@@ -578,7 +589,7 @@ async def test_exempt_vs_confirmable_actions_and_middleware_snapshot(
             }
         ],
     )
-    batch_upd = await mw.aafter_model({"messages": [batch_msg]}, None)
+    batch_upd = await mw.aafter_model({"messages": [batch_msg]}, mw_runtime)
     assert batch_upd is not None
     snap_batch = batch_upd["approval_snapshots"]["call-batch-6"]
     assert snap_batch["action"] == "watchlist_batch_add"
@@ -597,7 +608,7 @@ async def test_exempt_vs_confirmable_actions_and_middleware_snapshot(
             }
         ],
     )
-    tier_upd = await mw.aafter_model({"messages": [tier_msg]}, None)
+    tier_upd = await mw.aafter_model({"messages": [tier_msg]}, mw_runtime)
     assert tier_upd is not None
     snap_tier = tier_upd["approval_snapshots"]["call-tier-1"]
     assert snap_tier["action"] == "watchlist_set_tier"
@@ -621,12 +632,15 @@ async def test_scope_changed_aborts_with_zero_db_writes(
         monkeypatch, initial_rows=initial, workspaces={"NVDA": "ws-nvda"}
     )
     mw = StandingApprovalMiddleware(USER_ALICE)
+    mw_runtime = SimpleNamespace(
+        config={"configurable": {"user_id": USER_ALICE, "thread_id": str(uuid.uuid4())}}
+    )
     call = {
         "id": "call-drift-1",
         "name": "dalton_coverage",
         "args": {"action": "set_tier", "tickers": ["NVDA"], "tier": "radar"},
     }
-    upd = await mw.aafter_model({"messages": [AIMessage(content="", tool_calls=[call])]}, None)
+    upd = await mw.aafter_model({"messages": [AIMessage(content="", tool_calls=[call])]}, mw_runtime)
     assert upd is not None
     frozen_snap = upd["approval_snapshots"]["call-drift-1"]
 

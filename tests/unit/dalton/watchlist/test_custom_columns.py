@@ -106,10 +106,13 @@ class _TransactionalAutospecDbStore:
         self.workspaces: dict[str, dict[str, Any]] = {}  # ws_id -> {workspace_id, ws_owner, ws_config}
         self.coverage_rows: dict[str, list[dict[str, Any]]] = {}  # user_id -> rows
         self.coverage_groups: dict[str, list[dict[str, Any]]] = {}  # user_id -> groups
+        self.tier_policies: dict[str, list[dict[str, Any]]] = {}  # user_id -> policy rows
+        self.user_roster_state: dict[str, dict[str, int]] = {}  # user_id -> {roster_revision, ...}
+        self.confirm_snapshots: dict[str, dict[str, Any]] = {}  # snapshot_id -> row
         self.shared_workspaces: set[str] = set()
         self.workspace_sharing: dict[str, dict[str, Any]] = {}  # ws_id -> {cos_access, web_access}
         self.user_sharing: dict[str, dict[str, Any]] = {}  # user_id -> {cos_rw_enabled}
-        self.responses: dict[str, dict[str, Any]] = {}  # response_id -> {turn_index, metadata}
+        self.responses: dict[str, dict[str, Any]] = {}  # response_id -> {thread_id, turn_index, metadata}
         self._locks: dict[str, asyncio.Lock] = {}
         self._pool_sem: asyncio.Semaphore | None = (
             asyncio.Semaphore(max_connections) if max_connections is not None else None
@@ -119,6 +122,8 @@ class _TransactionalAutospecDbStore:
         self.thread_for_update_calls = 0
         self.connection_checkouts = 0
         self.coverage_select_calls = 0
+        self.tier_policy_select_calls = 0
+        self.query_conn_log: list[tuple[str, int]] = []
         self.on_thread_lock_acquired: Any = None
 
     def register_thread(
@@ -232,6 +237,30 @@ class _TransactionalAutospecDbStore:
                     result_box[0] = [dict(w_row)] if w_row is not None else []
                     return
 
+                if "FROM workspaces WHERE user_id =" in q:
+                    uid = str(params[0])
+                    store.query_conn_log.append(("workspaces_user", id(mock_conn)))
+                    result_box[0] = [
+                        {
+                            "workspace_id": w["workspace_id"],
+                            "name": w.get("name", ""),
+                            "status": w.get("status", "active"),
+                        }
+                        for w in store.workspaces.values()
+                        if str(w.get("ws_owner") or "") == uid
+                    ]
+                    return
+
+                if "FROM conversation_threads WHERE conversation_thread_id =" in q and "SELECT metadata" in q:
+                    tid = str(uuid.UUID(str(params[0])))
+                    row = store.threads.get(tid)
+                    result_box[0] = (
+                        [{"metadata": dict(row.get("thread_metadata") or {})}]
+                        if row is not None
+                        else []
+                    )
+                    return
+
                 if "FROM conversation_threads t" in q and ("FOR UPDATE OF t" in q or "FOR SHARE OF t" in q):
                     assert state["in_tx"], "Row lock on conversation_threads MUST run inside explicit transaction()"
                     tid = str(uuid.UUID(str(params[0])))
@@ -241,10 +270,25 @@ class _TransactionalAutospecDbStore:
                         state["held_locks"].append(lk)
                     if "FOR UPDATE OF t" in q:
                         store.thread_for_update_calls += 1
+                        store.query_conn_log.append(("thread_for_update", id(mock_conn)))
                         if store.on_thread_lock_acquired is not None:
                             await store.on_thread_lock_acquired(tid)
                     row = store.threads.get(tid)
                     result_box[0] = [dict(row)] if row is not None else []
+                    return
+
+                if "MIN(turn_index) AS min_touched_turn" in q and "FROM conversation_responses" in q:
+                    tid = str(uuid.UUID(str(params[0])))
+                    max_turn = int(params[1])
+                    matched = [
+                        int(r["turn_index"])
+                        for r in store.responses.values()
+                        if str(r.get("thread_id") or "") == tid
+                        and r.get("turn_index") is not None
+                        and int(r["turn_index"]) <= max_turn
+                        and bool((r.get("metadata") or {}).get("personal_watchlist_touched"))
+                    ]
+                    result_box[0] = [{"min_touched_turn": min(matched) if matched else None}]
                     return
 
                 if "FROM shared_workspaces" in q:
@@ -319,6 +363,7 @@ class _TransactionalAutospecDbStore:
 
                 if q.startswith("SELECT") and "FROM dalton_coverage_groups" in q:
                     uid = str(params[0])
+                    store.query_conn_log.append(("coverage_groups", id(mock_conn)))
                     result_box[0] = [dict(r) for r in store.coverage_groups.get(uid, [])]
                     return
 
@@ -326,9 +371,44 @@ class _TransactionalAutospecDbStore:
                     result_box[0] = []
                     return
 
+                if q.startswith("SELECT") and "FROM dalton_watchlist_tier_policies" in q:
+                    uid = str(params[0])
+                    store.tier_policy_select_calls += 1
+                    store.query_conn_log.append(("tier_policies", id(mock_conn)))
+                    result_box[0] = [dict(r) for r in store.tier_policies.get(uid, [])]
+                    return
+
+                if q.startswith("SELECT") and "FROM dalton_watchlist_user_state" in q:
+                    uid = str(params[0])
+                    store.query_conn_log.append(("user_roster_state", id(mock_conn)))
+                    st = store.user_roster_state.get(uid)
+                    result_box[0] = [dict(st)] if st is not None else []
+                    return
+
+                if q.startswith("INSERT INTO dalton_watchlist_confirm_snapshots"):
+                    sid, uid, payload_json = str(params[0]), str(params[1]), params[2]
+                    store.query_conn_log.append(("insert_confirm_snapshot", id(mock_conn)))
+                    store.confirm_snapshots[sid] = {
+                        "snapshot_id": sid,
+                        "user_id": uid,
+                        "payload": (
+                            json.loads(payload_json)
+                            if isinstance(payload_json, str)
+                            else payload_json
+                        ),
+                    }
+                    result_box[0] = [{"snapshot_id": sid}]
+                    return
+
+                if q.startswith("SELECT") and "FROM automations" in q:
+                    store.query_conn_log.append(("automations", id(mock_conn)))
+                    result_box[0] = []
+                    return
+
                 if q.startswith("SELECT") and "FROM dalton_coverage" in q:
                     uid = str(params[0])
                     store.coverage_select_calls += 1
+                    store.query_conn_log.append(("coverage_rows", id(mock_conn)))
                     result_box[0] = [dict(r) for r in store.coverage_rows.get(uid, [])]
                     return
 
@@ -1630,6 +1710,7 @@ async def test_watchlist_chat_tools_privacy_validation_range52w_and_rich_share_r
         {
             "event": "user_message",
             "data": {
+                "turn_index": 0,
                 "query_type": "user",
                 "content": "帮我创建相关性列并查一下关注列表",
                 "metadata": {
@@ -1646,6 +1727,7 @@ async def test_watchlist_chat_tools_privacy_validation_range52w_and_rich_share_r
         {
             "event": "tool_calls",
             "data": {
+                "turn_index": 0,
                 "id": "msg-1",
                 "tool_calls": [
                     {"id": "tc-create", "name": "watchlist_create_custom_column", "args": create_args},
@@ -1661,6 +1743,7 @@ async def test_watchlist_chat_tools_privacy_validation_range52w_and_rich_share_r
         {
             "event": "tool_call_result",
             "data": {
+                "turn_index": 0,
                 "tool_call_id": "tc-create",
                 "content": create_raw_out,
                 "artifact": {"user_id": "alice", "formula_spec": create_args["formula_spec"]},
@@ -1669,6 +1752,7 @@ async def test_watchlist_chat_tools_privacy_validation_range52w_and_rich_share_r
         {
             "event": "tool_call_result",
             "data": {
+                "turn_index": 0,
                 "tool_call_id": "tc-query",
                 "content": query_raw_out,
                 "artifact": {"tags": ["secret-conviction-tag"]},
@@ -1677,13 +1761,16 @@ async def test_watchlist_chat_tools_privacy_validation_range52w_and_rich_share_r
         {
             "event": "tool_call_result",
             "data": {
+                "turn_index": 0,
                 "tool_call_id": "tc-table",
                 "content": json.dumps(ts_range, ensure_ascii=False),
             },
         },
     ]
 
-    redaction = ShareRedaction(replay_events)
+    persisted_start = store.threads[alice_tid]["thread_metadata"]["personal_watchlist_start_turn"]
+    assert persisted_start == 0
+    redaction = ShareRedaction(replay_events, watchlist_start_turn=persisted_start)
     redacted_stream: list[dict[str, Any]] = []
     for ev in replay_events:
         if ev["event"] == "user_message":
@@ -4277,4 +4364,1284 @@ async def test_r4_item5_timeout_during_benchmark_warmup_populates_pending_and_re
     assert res_recovered["pending_benchmark_symbols"] == []
     assert isinstance(res_recovered["items"]["NVDA"]["custom_columns"]["corr_tlt_60"], float)
     metrics_mod._clear_metrics_cache_for_tests()
+    cc_mod._clear_custom_column_cache_for_tests()
+
+
+# ---------------------------------------------------------------------------
+# 21. Round 5 Item 1 (Codex Row 2): Fork inherits persisted private watchlist
+#     start turn clipped by cut; all 3 replays read the fork's persisted marker
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_r5_item1_fork_inherits_persisted_watchlist_start_turn_and_three_replays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 Item 1 (Codex Row 2):
+    - Creating a fork persists `personal_watchlist_start_turn` clipped to the cut boundary:
+      1. Cut at/after source's start turn (`ThroughTurn(1)` when source start=1):
+         fork persists `personal_watchlist_start_turn=1`. Even when pagination returns ONLY
+         the fork's own turns (no borrowed ancestor part on the page), all 3 replays
+         (public rich, public no-files, colleague normal) hide the fork's turns and leak zero
+         private watchlist data.
+      2. Cut strictly before source's start turn (`ThroughTurn(1)` and `BeforeTurn(2)` when
+         source start=2): fork persists NO `personal_watchlist_start_turn`. All 3 replays show
+         both the borrowed turns (0..1) and the fork's own turn (2) without false redaction,
+         even though the borrowed source thread has `personal_watchlist_start_turn=2` and
+         `responses_by_turn[2].metadata.personal_watchlist_touched=True`.
+    """
+    import httpx
+
+    from src.dalton import settings as dalton_settings_mod
+    from src.dalton import share_media as share_media_mod
+    from src.dalton import share_redaction as dalton_share_mod
+    from src.dalton import sharing as dalton_sharing_mod
+    from src.dalton.services import purge_fence as purge_fence_mod
+    from src.server.app import public as public_app
+    from src.server.app import threads as threads_pkg
+    from src.server.app.threads import messaging as messaging_mod
+    from src.server.database import thread_fork
+    from src.server.database.conversation import threads_read
+    from src.server.database.conversation.replay_rows import ThreadRows
+    from src.server.services import writer_guard
+    from src.server.services.forks import materialize as fork_materialize
+    from src.server.services.forks import service as fork_service
+    from src.server.services.forks.model import (
+        BeforeTurn,
+        ForkRequest,
+        ThroughTurn,
+    )
+    from src.server.services.forks.snapshot import Snapshot
+    from src.server.services.history import replay as replay_mod
+    from src.server.services.history.replay import line_of
+    from src.server.services.history.replay import borrowed as borrowed_mod
+    from src.server.services.history.replay.borrowed import PagePart, ThreadPage
+    from src.server.services.shared_workspaces import access as sw_access
+    from src.server.utils.api import get_current_user_id
+
+    store = _TransactionalAutospecDbStore()
+    ws_id = str(uuid.uuid4())
+
+    # Source A: touched watchlist at turn 1
+    src_a_tid = store.register_thread(
+        str(uuid.uuid4()),
+        owner_id="alice",
+        workspace_id=ws_id,
+        thread_metadata={
+            "personal_watchlist_start_turn": 1,
+            "personal_watchlist_turns": [1],
+        },
+    )
+    # Source B: touched watchlist at turn 2 (AFTER a ThroughTurn(1) / BeforeTurn(2) cut!)
+    src_b_tid = store.register_thread(
+        str(uuid.uuid4()),
+        owner_id="alice",
+        workspace_id=ws_id,
+        thread_metadata={
+            "personal_watchlist_start_turn": 2,
+            "personal_watchlist_turns": [2],
+        },
+    )
+    store.responses[str(uuid.uuid4())] = {
+        "thread_id": src_b_tid,
+        "turn_index": 2,
+        "metadata": {"personal_watchlist_touched": True},
+    }
+
+    created_threads: dict[str, dict[str, Any]] = {}
+
+    async def _capture_create_thread(
+        *,
+        conversation_thread_id: str,
+        workspace_id: str,
+        metadata: dict[str, Any] | None = None,
+        **_kw: Any,
+    ) -> None:
+        created_threads[conversation_thread_id] = {
+            "conversation_thread_id": conversation_thread_id,
+            "workspace_id": workspace_id,
+            "metadata": dict(metadata or {}),
+        }
+
+    def _auth_meta_for(tid: str) -> dict[str, Any]:
+        return {
+            "conversation_thread_id": tid,
+            "workspace_id": ws_id,
+            "user_id": "alice",
+            "workspace_owner_id": "alice",
+            "title": "Source Thread",
+            "msg_type": "ptc",
+        }
+
+    monkeypatch.setattr(fork_service, "get_db_connection", store.connection)
+    monkeypatch.setattr(
+        threads_read,
+        "get_thread_auth_meta",
+        create_autospec(
+            threads_read.get_thread_auth_meta,
+            side_effect=lambda tid, conn=None: _auth_meta_for(str(tid)),
+        ),
+    )
+    monkeypatch.setattr(
+        threads_read,
+        "read_thread_subagents_allowed",
+        create_autospec(threads_read.read_thread_subagents_allowed, return_value=True),
+    )
+    monkeypatch.setattr(
+        fork_service,
+        "thread_access",
+        create_autospec(fork_service.thread_access, return_value=None),
+    )
+    monkeypatch.setattr(
+        sw_access,
+        "thread_access",
+        create_autospec(sw_access.thread_access, return_value=None),
+    )
+    monkeypatch.setattr(
+        purge_fence_mod,
+        "read_expected_purge_generation",
+        create_autospec(purge_fence_mod.read_expected_purge_generation, return_value=0),
+    )
+    monkeypatch.setattr(
+        purge_fence_mod,
+        "assert_fork_source_not_purging_tx",
+        create_autospec(purge_fence_mod.assert_fork_source_not_purging_tx, return_value=None),
+    )
+    monkeypatch.setattr(
+        purge_fence_mod,
+        "copy_personal_integration_state_for_fork_tx",
+        create_autospec(
+            purge_fence_mod.copy_personal_integration_state_for_fork_tx, return_value=None
+        ),
+    )
+    monkeypatch.setattr(
+        writer_guard,
+        "guard_enabled",
+        create_autospec(writer_guard.guard_enabled, return_value=True),
+    )
+    monkeypatch.setattr(
+        fork_service,
+        "_hold_source",
+        create_autospec(fork_service._hold_source, return_value=None),
+    )
+    monkeypatch.setattr(
+        thread_fork,
+        "check_source",
+        create_autospec(thread_fork.check_source, return_value=None),
+    )
+    monkeypatch.setattr(
+        fork_service,
+        "_write_checkpoints",
+        create_autospec(fork_service._write_checkpoints, return_value=None),
+    )
+    monkeypatch.setattr(
+        fork_service,
+        "create_thread",
+        create_autospec(fork_service.create_thread, side_effect=_capture_create_thread),
+    )
+    monkeypatch.setattr(
+        thread_fork,
+        "write_tasks",
+        create_autospec(thread_fork.write_tasks, return_value=None),
+    )
+    monkeypatch.setattr(
+        thread_fork,
+        "finish_thread",
+        create_autospec(thread_fork.finish_thread, return_value=None),
+    )
+    monkeypatch.setattr(
+        thread_fork,
+        "hold_thread_row",
+        create_autospec(thread_fork.hold_thread_row, return_value=None),
+    )
+    monkeypatch.setattr(
+        fork_materialize,
+        "read_cut",
+        create_autospec(fork_materialize.read_cut, return_value=None),
+    )
+
+    orig_take_snapshot = fork_service.take_snapshot
+    orig_plan = fork_service._plan
+
+    async def _run_fork(source_tid: str, cut: Any, kept_turns: tuple[int, ...]) -> tuple[str, dict[str, Any]]:
+        snap = Snapshot(
+            source_thread_id=source_tid,
+            checkpoint_id="cp-cut",
+            turn_indexes=kept_turns,
+            read_through=max(kept_turns, default=0),
+            run_horizon=len(kept_turns),
+            tip_read="cp-cut",
+            prefill=None,
+        )
+        plan = thread_fork.LedgerPlan(
+            source_thread_id=source_tid,
+            response_id=str(uuid.uuid4()),
+        )
+        monkeypatch.setattr(
+            fork_service,
+            "take_snapshot",
+            create_autospec(orig_take_snapshot, return_value=snap),
+        )
+        monkeypatch.setattr(
+            fork_service,
+            "_plan",
+            create_autospec(orig_plan, return_value=plan),
+        )
+        res = await fork_service.fork_thread(
+            ForkRequest(source_thread_id=source_tid, cut=cut, user_id="alice", platform="web")
+        )
+        return res.thread_id, created_threads[res.thread_id]["metadata"]
+
+    # 1. Fork A at ThroughTurn(1) (cut >= source start_turn 1) -> inherits & persists start_turn=1
+    fork_a_tid, fork_a_meta = await _run_fork(src_a_tid, ThroughTurn(1), (0, 1))
+    assert fork_a_meta["personal_watchlist_start_turn"] == 1
+    assert fork_a_meta["personal_watchlist_turns"] == [1]
+
+    # 2. Fork B1 at ThroughTurn(1) and Fork B2 at BeforeTurn(2) (both cut BEFORE source start_turn 2)
+    fork_b1_tid, fork_b1_meta = await _run_fork(src_b_tid, ThroughTurn(1), (0, 1))
+    assert "personal_watchlist_start_turn" not in fork_b1_meta
+    assert "personal_watchlist_turns" not in fork_b1_meta
+
+    fork_b2_tid, fork_b2_meta = await _run_fork(src_b_tid, BeforeTurn(2), (0, 1))
+    assert "personal_watchlist_start_turn" not in fork_b2_meta
+    assert "personal_watchlist_turns" not in fork_b2_meta
+
+    # --- Wire all 3 replay endpoints and verify BOTH scenarios ---
+    monkeypatch.setattr(
+        replay_mod,
+        "finish_lines",
+        create_autospec(replay_mod.finish_lines, return_value=None),
+    )
+    monkeypatch.setattr(
+        share_media_mod,
+        "resolve_thread_media_bindings",
+        create_autospec(share_media_mod.resolve_thread_media_bindings, return_value=None),
+    )
+    monkeypatch.setattr(
+        dalton_settings_mod,
+        "is_dalton_multiuser_auth_enabled",
+        create_autospec(dalton_settings_mod.is_dalton_multiuser_auth_enabled, return_value=True),
+    )
+    monkeypatch.setattr(
+        dalton_sharing_mod,
+        "require_thread_access",
+        create_autospec(dalton_sharing_mod.require_thread_access, return_value=None),
+    )
+
+    async def _passthrough_media(
+        request: Any,
+        rows_arg: Any,
+        lines_arg: Any,
+        *,
+        thread_id: str,
+        viewer_id: str,
+        page: Any = None,
+    ):
+        _ = (request, rows_arg, thread_id, viewer_id, page)
+        return lines_arg, []
+
+    monkeypatch.setattr(
+        share_media_mod,
+        "prepare_owner_replay_media",
+        create_autospec(share_media_mod.prepare_owner_replay_media, side_effect=_passthrough_media),
+    )
+
+    public_app_inst = create_test_app(public_app.router)
+    bob_app_inst = create_test_app(threads_pkg.router)
+    bob_app_inst.dependency_overrides[get_current_user_id] = lambda: "bob"
+
+    orig_get_shared = public_app.get_shared_thread
+    orig_get_replay_pub = public_app.get_replay_thread_data
+    orig_get_replay_msg = messaging_mod.get_replay_thread_data
+    orig_resolve_eff = dalton_share_mod.resolve_effective_share_permissions
+    orig_read_thread_page = borrowed_mod.read_thread_page
+    orig_load_threads_red = dalton_share_mod._load_threads_for_redaction
+    orig_resolve_borrowed_perm = dalton_share_mod._resolve_borrowed_source_permissions
+
+    # === Scenario 1: Pagination returns ONLY Fork A's own turns (turns 2 & 3, NO borrowed ancestor part) ===
+    fork_a_own_lines = [
+        line_of({"event": "user_message", "data": {"turn_index": 2, "content": "接着说说刚才名单里的标的", "metadata": {}}}),
+        line_of({
+            "event": "message_chunk",
+            "data": {
+                "turn_index": 2,
+                "agent": "main",
+                "id": "fa-2",
+                "role": "assistant",
+                "content_type": "text",
+                "content": "你个人名单里的 NVDA 属于核心档，带标签 secret-fork-tag。",
+                "finish_reason": "stop",
+            },
+        }),
+        line_of({"event": "user_message", "data": {"turn_index": 3, "content": "还有别的补充吗？", "metadata": {}}}),
+        line_of({
+            "event": "message_chunk",
+            "data": {
+                "turn_index": 3,
+                "agent": "main",
+                "id": "fa-3",
+                "role": "assistant",
+                "content_type": "text",
+                "content": "TSM 同样在你的观察名单里。",
+                "finish_reason": "stop",
+            },
+        }),
+    ]
+    fork_a_rows = ThreadRows(
+        thread_id=fork_a_tid,
+        owner_id="alice",
+        workspace_owner_id="alice",
+        thread={
+            "conversation_thread_id": fork_a_tid,
+            "workspace_id": ws_id,
+            "latest_run_id": None,
+            "fork": fork_a_meta["fork"],
+            "personal_watchlist_start_turn": fork_a_meta["personal_watchlist_start_turn"],
+            "personal_watchlist_turns": fork_a_meta["personal_watchlist_turns"],
+        },
+        queries=[],
+        responses_by_turn={2: {"status": "completed"}, 3: {"status": "completed"}},
+        usages=[],
+        provenance=[],
+        run_facts=[],
+        open_runs={},
+    )
+    # Page has ONLY fork A's own part (has_more=True, ZERO borrowed ancestor parts!)
+    fork_a_own_only_page = ThreadPage(
+        parts=[PagePart(thread_id=fork_a_tid, owner_id="alice", lines=list(fork_a_own_lines), rows=fork_a_rows)],
+        divider=None,
+        first_turn_index=2,
+        has_more=True,
+        source="checkpoint",
+    )
+
+    monkeypatch.setattr(
+        borrowed_mod,
+        "read_thread_page",
+        create_autospec(orig_read_thread_page, return_value=fork_a_own_only_page),
+    )
+    monkeypatch.setattr(
+        public_app,
+        "get_replay_thread_data",
+        create_autospec(orig_get_replay_pub, return_value=fork_a_rows),
+    )
+    monkeypatch.setattr(
+        messaging_mod,
+        "get_replay_thread_data",
+        create_autospec(orig_get_replay_msg, return_value=fork_a_rows),
+    )
+
+    for allow_files in (True, False):
+        thread_stub = {
+            "conversation_thread_id": fork_a_tid,
+            "workspace_id": ws_id,
+            "user_id": "alice",
+            "is_shared": True,
+            "share_permissions": {"allow_files": allow_files, "allow_download": False},
+            "metadata": dict(fork_a_meta),
+        }
+        monkeypatch.setattr(
+            public_app,
+            "get_shared_thread",
+            create_autospec(orig_get_shared, return_value=thread_stub),
+        )
+        monkeypatch.setattr(
+            dalton_share_mod,
+            "resolve_effective_share_permissions",
+            create_autospec(
+                orig_resolve_eff,
+                return_value=dalton_share_mod.EffectiveSharePermissions(
+                    allow_files=allow_files, allow_download=False
+                ),
+            ),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=public_app_inst), base_url="http://test"
+        ) as client:
+            resp = await client.get(f"/api/v1/public/shared/tok-fork-a-{allow_files}/replay")
+        assert resp.status_code == 200
+        assert "NVDA" not in resp.text
+        assert "TSM" not in resp.text
+        assert "secret-fork-tag" not in resp.text
+        frames = _parse_sse_frames(resp.text)
+        for ti in (2, 3):
+            chunks = [
+                f["data"]["content"]
+                for f in frames
+                if f["event"] == "message_chunk" and f["data"].get("turn_index") == ti
+            ]
+            assert chunks == [privacy_mod.PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE]
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=bob_app_inst), base_url="http://test"
+    ) as client:
+        bob_resp_a = await client.get(f"/api/v1/threads/{fork_a_tid}/messages/replay")
+    assert bob_resp_a.status_code == 200
+    assert "NVDA" not in bob_resp_a.text
+    assert "TSM" not in bob_resp_a.text
+    assert "secret-fork-tag" not in bob_resp_a.text
+    bob_frames_a = _parse_sse_frames(bob_resp_a.text)
+    for ti in (2, 3):
+        chunks = [
+            f["data"]["content"]
+            for f in bob_frames_a
+            if f["event"] == "message_chunk" and f["data"].get("turn_index") == ti
+        ]
+        assert chunks == [privacy_mod.PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE]
+
+    # === Scenario 2: Fork B1 cut BEFORE source B's start turn (cut=1 < source start=2) ===
+    # Borrowed source rows carry source B's POST-CUT start_turn=2 and responses_by_turn[2] touched=True!
+    src_b_rows = ThreadRows(
+        thread_id=src_b_tid,
+        owner_id="alice",
+        workspace_owner_id="alice",
+        thread={
+            "conversation_thread_id": src_b_tid,
+            "workspace_id": ws_id,
+            "latest_run_id": None,
+            "personal_watchlist_start_turn": 2,
+            "personal_watchlist_turns": [2],
+        },
+        queries=[],
+        responses_by_turn={
+            0: {"status": "completed"},
+            1: {"status": "completed"},
+            2: {"status": "completed", "metadata": {"personal_watchlist_touched": True}},
+        },
+        usages=[],
+        provenance=[],
+        run_facts=[],
+        open_runs={},
+    )
+    src_b_borrowed_lines = [
+        line_of({"event": "user_message", "data": {"turn_index": 0, "content": "公开问题0", "metadata": {}}}),
+        line_of({
+            "event": "message_chunk",
+            "data": {
+                "turn_index": 0,
+                "agent": "main",
+                "id": "sb-0",
+                "role": "assistant",
+                "content_type": "text",
+                "content": "借用公开回答零",
+                "finish_reason": "stop",
+            },
+        }),
+        line_of({"event": "user_message", "data": {"turn_index": 1, "content": "公开问题1", "metadata": {}}}),
+        line_of({
+            "event": "message_chunk",
+            "data": {
+                "turn_index": 1,
+                "agent": "main",
+                "id": "sb-1",
+                "role": "assistant",
+                "content_type": "text",
+                "content": "借用公开回答一",
+                "finish_reason": "stop",
+            },
+        }),
+    ]
+    fork_b1_own_lines = [
+        line_of({"event": "user_message", "data": {"turn_index": 2, "content": "在分叉里问公开宏观问题", "metadata": {}}}),
+        line_of({
+            "event": "message_chunk",
+            "data": {
+                "turn_index": 2,
+                "agent": "main",
+                "id": "fb-2",
+                "role": "assistant",
+                "content_type": "text",
+                "content": "分叉公开分析结论：全球算力投资持续扩张。",
+                "finish_reason": "stop",
+            },
+        }),
+    ]
+    fork_b1_rows = ThreadRows(
+        thread_id=fork_b1_tid,
+        owner_id="alice",
+        workspace_owner_id="alice",
+        thread={
+            "conversation_thread_id": fork_b1_tid,
+            "workspace_id": ws_id,
+            "latest_run_id": None,
+            "fork": fork_b1_meta["fork"],
+            "personal_watchlist_start_turn": None,
+            "personal_watchlist_turns": None,
+        },
+        queries=[],
+        responses_by_turn={2: {"status": "completed"}},
+        usages=[],
+        provenance=[],
+        run_facts=[],
+        open_runs={},
+    )
+    fork_b1_page = ThreadPage(
+        parts=[
+            PagePart(thread_id=src_b_tid, owner_id="alice", lines=list(src_b_borrowed_lines), rows=src_b_rows),
+            PagePart(thread_id=fork_b1_tid, owner_id="alice", lines=list(fork_b1_own_lines), rows=fork_b1_rows),
+        ],
+        divider=None,
+        first_turn_index=0,
+        has_more=False,
+        source="checkpoint",
+    )
+
+    monkeypatch.setattr(
+        borrowed_mod,
+        "read_thread_page",
+        create_autospec(orig_read_thread_page, return_value=fork_b1_page),
+    )
+    monkeypatch.setattr(
+        public_app,
+        "get_replay_thread_data",
+        create_autospec(orig_get_replay_pub, return_value=fork_b1_rows),
+    )
+    monkeypatch.setattr(
+        messaging_mod,
+        "get_replay_thread_data",
+        create_autospec(orig_get_replay_msg, return_value=fork_b1_rows),
+    )
+    monkeypatch.setattr(
+        dalton_share_mod,
+        "_load_threads_for_redaction",
+        create_autospec(
+            orig_load_threads_red,
+            return_value={
+                src_b_tid: {
+                    "conversation_thread_id": src_b_tid,
+                    "workspace_id": ws_id,
+                    "workspace_status": "active",
+                    "owner_user_id": "alice",
+                    "metadata": {
+                        "personal_watchlist_start_turn": 2,
+                        "personal_watchlist_turns": [2],
+                    },
+                }
+            },
+        ),
+    )
+
+    for allow_files in (True, False):
+        eff_perm = dalton_share_mod.EffectiveSharePermissions(
+            allow_files=allow_files, allow_download=False
+        )
+        thread_stub = {
+            "conversation_thread_id": fork_b1_tid,
+            "workspace_id": ws_id,
+            "user_id": "alice",
+            "is_shared": True,
+            "share_permissions": {"allow_files": allow_files, "allow_download": False},
+            "metadata": dict(fork_b1_meta),
+        }
+        monkeypatch.setattr(
+            public_app,
+            "get_shared_thread",
+            create_autospec(orig_get_shared, return_value=thread_stub),
+        )
+        monkeypatch.setattr(
+            dalton_share_mod,
+            "resolve_effective_share_permissions",
+            create_autospec(orig_resolve_eff, return_value=eff_perm),
+        )
+        monkeypatch.setattr(
+            dalton_share_mod,
+            "_resolve_borrowed_source_permissions",
+            create_autospec(orig_resolve_borrowed_perm, return_value=eff_perm),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=public_app_inst), base_url="http://test"
+        ) as client:
+            resp = await client.get(f"/api/v1/public/shared/tok-fork-b-{allow_files}/replay")
+        assert resp.status_code == 200
+        assert privacy_mod.PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE not in resp.text
+        assert "借用公开回答零" in resp.text
+        assert "借用公开回答一" in resp.text
+        assert "分叉公开分析结论：全球算力投资持续扩张。" in resp.text
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=bob_app_inst), base_url="http://test"
+    ) as client:
+        bob_resp_b = await client.get(f"/api/v1/threads/{fork_b1_tid}/messages/replay")
+    assert bob_resp_b.status_code == 200
+    assert privacy_mod.PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE not in bob_resp_b.text
+    assert "借用公开回答零" in bob_resp_b.text
+    assert "借用公开回答一" in bob_resp_b.text
+    assert "分叉公开分析结论：全球算力投资持续扩张。" in bob_resp_b.text
+
+
+# ---------------------------------------------------------------------------
+# 22. Round 5 Item 2 (Codex Row 5): No tool-name inference for private start
+#     turn — `preview_group` and denied calls keep replies visible after share
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_r5_item2_no_tool_name_inference_preview_group_and_denied_tool_visible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 Item 2 (Codex Row 5):
+    - Private start turn comes ONLY from server-persisted records, never inferred from tool names.
+    - Case A: Private session runs `dalton_coverage(action="preview_group")` (public screener only,
+      never reads personal roster) -> no `personal_watchlist_start_turn` persisted -> after sharing,
+      all 3 replays keep the assistant reply visible (not replaced by hidden notice).
+    - Case B: Watchlist tool call is refused (`private_session_required`) -> no start turn persisted
+      -> all 3 replays keep the assistant reply visible.
+    """
+    import httpx
+
+    from src.dalton import settings as dalton_settings_mod
+    from src.dalton import share_media as share_media_mod
+    from src.dalton import share_redaction as dalton_share_mod
+    from src.dalton import sharing as dalton_sharing_mod
+    from src.dalton.tools import coverage_tools as cov_tools_mod
+    from src.server.app import public as public_app
+    from src.server.app import threads as threads_pkg
+    from src.server.app.threads import messaging as messaging_mod
+    from src.server.database.conversation.replay_rows import ThreadRows
+    from src.server.services.history import replay as replay_mod
+    from src.server.services.history.replay import ReplayPage, line_of
+    from src.server.services.history.replay import borrowed as borrowed_mod
+    from src.server.services.history.replay.borrowed import PagePart, ThreadPage
+    from src.server.utils.api import get_current_user_id
+
+    store = _TransactionalAutospecDbStore()
+    monkeypatch.setattr(privacy_mod, "get_db_connection", store.connection)
+    monkeypatch.setattr(coverage_db, "get_db_connection", store.connection)
+
+    ws_id = str(uuid.uuid4())
+    tid_preview = store.register_thread(
+        str(uuid.uuid4()), owner_id="alice", workspace_id=ws_id, is_shared=False
+    )
+    tid_denied = store.register_thread(
+        str(uuid.uuid4()), owner_id="alice", workspace_id=ws_id, is_shared=True
+    )
+
+    monkeypatch.setattr(
+        cov_tools_mod,
+        "preview_coverage_group",
+        create_autospec(
+            cov_tools_mod.preview_coverage_group,
+            return_value={
+                "label": "美股半导体",
+                "companies": [{"ticker": "AMD", "name": "AMD"}, {"ticker": "AVGO", "name": "Broadcom"}],
+                "matched_count": 2,
+            },
+        ),
+    )
+
+    cov_tool = cov_tools_mod.build_coverage_tools(role="chief_of_staff")[0]
+    wl_tools = {t.name: t for t in wl_tools_mod.build_watchlist_tools()}
+
+    # Case A: Execute real `dalton_coverage(action="preview_group")` in a private thread
+    preview_cmd = await cov_tool.ainvoke(
+        {
+            "name": "dalton_coverage",
+            "id": "tc-preview-1",
+            "type": "tool_call",
+            "args": {"action": "preview_group", "label": "美股半导体", "criteria": {"sector": "Semiconductors"}},
+        },
+        config={"configurable": {"user_id": "alice", "thread_id": tid_preview, "turn_index": 0}},
+    )
+    preview_payload = json.loads(preview_cmd.update["messages"][0].content)
+    assert preview_payload["success"] is True
+    assert preview_payload["matched_count"] == 2
+    assert "personal_watchlist_start_turn" not in store.threads[tid_preview]["thread_metadata"]
+    assert "personal_watchlist_turns" not in store.threads[tid_preview]["thread_metadata"]
+
+    # Case B: Execute real tools on a shared thread -> both refused, zero start turn persisted
+    denied_cov_cmd = await cov_tool.ainvoke(
+        {
+            "name": "dalton_coverage",
+            "id": "tc-denied-cov",
+            "type": "tool_call",
+            "args": {"action": "list"},
+        },
+        config={"configurable": {"user_id": "alice", "thread_id": tid_denied, "turn_index": 0}},
+    )
+    denied_cov_payload = json.loads(denied_cov_cmd.update["messages"][0].content)
+    assert denied_cov_payload["ok"] is False
+    assert denied_cov_payload["code"] == "private_session_required"
+
+    denied_wl_res = json.loads(
+        await wl_tools["watchlist_query_metrics"].ainvoke(
+            {"tier": "all"},
+            config={"configurable": {"user_id": "alice", "thread_id": tid_denied, "turn_index": 1}},
+        )
+    )
+    assert denied_wl_res["ok"] is False
+    assert denied_wl_res["code"] == "private_session_required"
+    assert "personal_watchlist_start_turn" not in store.threads[tid_denied]["thread_metadata"]
+
+    # Wire 3 replay endpoints
+    monkeypatch.setattr(
+        replay_mod,
+        "finish_lines",
+        create_autospec(replay_mod.finish_lines, return_value=None),
+    )
+    monkeypatch.setattr(
+        share_media_mod,
+        "resolve_thread_media_bindings",
+        create_autospec(share_media_mod.resolve_thread_media_bindings, return_value=None),
+    )
+    monkeypatch.setattr(
+        dalton_settings_mod,
+        "is_dalton_multiuser_auth_enabled",
+        create_autospec(dalton_settings_mod.is_dalton_multiuser_auth_enabled, return_value=True),
+    )
+    monkeypatch.setattr(
+        dalton_sharing_mod,
+        "require_thread_access",
+        create_autospec(dalton_sharing_mod.require_thread_access, return_value=None),
+    )
+
+    async def _passthrough_media(
+        request: Any,
+        rows_arg: Any,
+        lines_arg: Any,
+        *,
+        thread_id: str,
+        viewer_id: str,
+        page: Any = None,
+    ):
+        _ = (request, rows_arg, thread_id, viewer_id, page)
+        return lines_arg, []
+
+    monkeypatch.setattr(
+        share_media_mod,
+        "prepare_owner_replay_media",
+        create_autospec(share_media_mod.prepare_owner_replay_media, side_effect=_passthrough_media),
+    )
+
+    pub_app = create_test_app(public_app.router)
+    bob_app = create_test_app(threads_pkg.router)
+    bob_app.dependency_overrides[get_current_user_id] = lambda: "bob"
+
+    orig_get_shared = public_app.get_shared_thread
+    orig_get_replay_pub = public_app.get_replay_thread_data
+    orig_get_replay_msg = messaging_mod.get_replay_thread_data
+    orig_read_replay_page = replay_mod.read_replay_page
+    orig_read_strict = dalton_share_mod.read_strict_public_replay_page
+    orig_read_thread_page = borrowed_mod.read_thread_page
+    orig_resolve_eff = dalton_share_mod.resolve_effective_share_permissions
+
+    cases = [
+        (
+            "preview_group",
+            tid_preview,
+            [
+                line_of({"event": "user_message", "data": {"turn_index": 0, "content": "预览美股半导体规则组", "metadata": {}}}),
+                line_of({
+                    "event": "tool_calls",
+                    "data": {
+                        "turn_index": 0,
+                        "agent": "main",
+                        "id": "ai-prev-tc",
+                        "tool_calls": [
+                            {
+                                "id": "tc-preview-1",
+                                "name": "dalton_coverage",
+                                "args": {"action": "preview_group", "label": "美股半导体"},
+                            }
+                        ],
+                    },
+                }),
+                line_of({
+                    "event": "tool_call_result",
+                    "data": {
+                        "turn_index": 0,
+                        "agent": "main",
+                        "tool_call_id": "tc-preview-1",
+                        "content": json.dumps(preview_payload, ensure_ascii=False),
+                    },
+                }),
+                line_of({
+                    "event": "message_chunk",
+                    "data": {
+                        "turn_index": 0,
+                        "agent": "main",
+                        "id": "ai-prev-txt",
+                        "role": "assistant",
+                        "content_type": "text",
+                        "content": "公开规则组预览命中 2 只半导体标的：AMD 与 AVGO。",
+                        "finish_reason": "stop",
+                    },
+                }),
+            ],
+            "公开规则组预览命中 2 只半导体标的：AMD 与 AVGO。",
+        ),
+        (
+            "denied_tools",
+            tid_denied,
+            [
+                line_of({"event": "user_message", "data": {"turn_index": 0, "content": "看看我的名单", "metadata": {}}}),
+                line_of({
+                    "event": "tool_calls",
+                    "data": {
+                        "turn_index": 0,
+                        "agent": "main",
+                        "id": "ai-den-tc",
+                        "tool_calls": [
+                            {"id": "tc-denied-cov", "name": "dalton_coverage", "args": {"action": "list"}},
+                            {"id": "tc-denied-wl", "name": "watchlist_query_metrics", "args": {"tier": "all"}},
+                        ],
+                    },
+                }),
+                line_of({
+                    "event": "tool_call_result",
+                    "data": {
+                        "turn_index": 0,
+                        "agent": "main",
+                        "tool_call_id": "tc-denied-cov",
+                        "content": json.dumps(denied_cov_payload, ensure_ascii=False),
+                    },
+                }),
+                line_of({
+                    "event": "tool_call_result",
+                    "data": {
+                        "turn_index": 0,
+                        "agent": "main",
+                        "tool_call_id": "tc-denied-wl",
+                        "content": json.dumps(denied_wl_res, ensure_ascii=False),
+                    },
+                }),
+                line_of({
+                    "event": "message_chunk",
+                    "data": {
+                        "turn_index": 0,
+                        "agent": "main",
+                        "id": "ai-den-txt",
+                        "role": "assistant",
+                        "content_type": "text",
+                        "content": "当前共享会话不可读取个人名单，以下仅基于公开数据回答。",
+                        "finish_reason": "stop",
+                    },
+                }),
+            ],
+            "当前共享会话不可读取个人名单，以下仅基于公开数据回答。",
+        ),
+    ]
+
+    for name, tid_case, lines_case, expected_visible in cases:
+        rows_case = ThreadRows(
+            thread_id=tid_case,
+            owner_id="alice",
+            workspace_owner_id="alice",
+            thread={
+                "conversation_thread_id": tid_case,
+                "workspace_id": ws_id,
+                "latest_run_id": None,
+                "personal_watchlist_start_turn": None,
+                "personal_watchlist_turns": None,
+            },
+            queries=[],
+            responses_by_turn={0: {"status": "completed"}},
+            usages=[],
+            provenance=[],
+            run_facts=[],
+            open_runs={},
+        )
+        r_page = ReplayPage(
+            lines=list(lines_case),
+            turns=1,
+            first_turn_index=0,
+            has_more=False,
+        )
+        t_page = ThreadPage(
+            parts=[PagePart(thread_id=tid_case, owner_id="alice", lines=list(lines_case), rows=rows_case)],
+            divider=None,
+            first_turn_index=0,
+            has_more=False,
+            source="checkpoint",
+        )
+        monkeypatch.setattr(
+            public_app,
+            "get_replay_thread_data",
+            create_autospec(orig_get_replay_pub, return_value=rows_case),
+        )
+        monkeypatch.setattr(
+            messaging_mod,
+            "get_replay_thread_data",
+            create_autospec(orig_get_replay_msg, return_value=rows_case),
+        )
+        monkeypatch.setattr(
+            replay_mod,
+            "read_replay_page",
+            create_autospec(orig_read_replay_page, return_value=(r_page, "checkpoint")),
+        )
+        monkeypatch.setattr(
+            dalton_share_mod,
+            "read_strict_public_replay_page",
+            create_autospec(orig_read_strict, return_value=(r_page, None)),
+        )
+        monkeypatch.setattr(
+            borrowed_mod,
+            "read_thread_page",
+            create_autospec(orig_read_thread_page, return_value=t_page),
+        )
+
+        # 1 & 2: Public rich replay + Public no-files replay
+        for allow_files in (True, False):
+            monkeypatch.setattr(
+                public_app,
+                "get_shared_thread",
+                create_autospec(
+                    orig_get_shared,
+                    return_value={
+                        "conversation_thread_id": tid_case,
+                        "workspace_id": ws_id,
+                        "user_id": "alice",
+                        "is_shared": True,
+                        "share_permissions": {"allow_files": allow_files, "allow_download": False},
+                        "metadata": {},
+                    },
+                ),
+            )
+            monkeypatch.setattr(
+                dalton_share_mod,
+                "resolve_effective_share_permissions",
+                create_autospec(
+                    orig_resolve_eff,
+                    return_value=dalton_share_mod.EffectiveSharePermissions(
+                        allow_files=allow_files, allow_download=False
+                    ),
+                ),
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=pub_app), base_url="http://test"
+            ) as client:
+                resp = await client.get(f"/api/v1/public/shared/tok-{name}-{allow_files}/replay")
+            assert resp.status_code == 200
+            assert expected_visible in resp.text, f"[{name} allow_files={allow_files}] reply was wrongly hidden!"
+            assert privacy_mod.PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE not in resp.text
+
+        # 3: Colleague normal thread replay
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=bob_app), base_url="http://test"
+        ) as client:
+            bob_resp = await client.get(f"/api/v1/threads/{tid_case}/messages/replay")
+        assert bob_resp.status_code == 200
+        assert expected_visible in bob_resp.text, f"[{name} colleague] reply was wrongly hidden!"
+        assert privacy_mod.PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE not in bob_resp.text
+
+
+# ---------------------------------------------------------------------------
+# 23. Round 5 Item 3 (Codex Row 4): StandingApprovalMiddleware snapshot first
+#     read runs in the same privacy-check + start-turn transaction & connection
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_r5_item3_approval_middleware_first_read_in_tx_both_lock_orders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 Item 3 (Codex Row 4):
+    - Confirmation middleware's first read (`build_watchlist_confirmation_snapshot`) runs
+      privacy verification, start-turn persistence, and watchlist/policy preview inside ONE
+      transaction on the SAME DB connection.
+    - Lock Order 1 (Share commits FIRST -> Middleware snapshot runs):
+      Middleware sees `is_shared=True`, refuses with `private_session_required`, performs
+      ZERO reads of `dalton_coverage` / `dalton_tier_policies`, inserts ZERO snapshot rows,
+      and writes NO `personal_watchlist_start_turn`.
+    - Lock Order 2 (Middleware acquires `FOR UPDATE` FIRST -> concurrent Share waits):
+      Middleware persists `personal_watchlist_start_turn` and runs all preview queries on
+      the exact same `db_conn` inside one transaction BEFORE Share can acquire `FOR UPDATE`;
+      once Share commits `is_shared=True`, subsequent `dalton_coverage` tool call refuses
+      with `private_session_required`.
+    """
+    from types import SimpleNamespace
+
+    from langchain_core.messages import AIMessage
+
+    from src.dalton.autonomy import schedule as schedule_mod
+    from src.dalton.tools import coverage_tools as cov_tools_mod
+    from src.dalton.watchlist import policies as policies_mod
+    from src.dalton.watchlist import reconciler as reconciler_mod
+    from src.dalton.watchlist import service as service_mod
+    from src.tools.secretary.approvals import StandingApprovalMiddleware
+
+    store = _TransactionalAutospecDbStore()
+    monkeypatch.setattr(privacy_mod, "get_db_connection", store.connection)
+    monkeypatch.setattr(coverage_db, "get_db_connection", store.connection)
+    monkeypatch.setattr(policies_mod, "get_db_connection", store.connection)
+    monkeypatch.setattr(schedule_mod, "get_db_connection", store.connection)
+    monkeypatch.setattr(
+        service_mod,
+        "resolve_company_workspace_id",
+        create_autospec(reconciler_mod.resolve_company_workspace_id, return_value=None),
+    )
+
+    store.coverage_rows["alice"] = [
+        {
+            "user_id": "alice",
+            "ticker": "NVDA",
+            "name": "NVIDIA",
+            "tier": "core",
+            "tags": ["alpha-mw"],
+            "is_private": False,
+        }
+    ]
+    store.user_roster_state["alice"] = {"roster_revision": 3, "last_yaml_synced_revision": 3}
+
+    mw = StandingApprovalMiddleware("alice")
+    cov_tool = cov_tools_mod.build_coverage_tools(role="chief_of_staff")[0]
+
+    # --- Lock Order 1: Share commits FIRST -> Middleware runs ---
+    tid_a = store.register_thread(str(uuid.uuid4()), owner_id="alice", is_shared=False)
+    async with store.connection() as s_conn, s_conn.transaction():
+        async with s_conn.cursor() as cur:
+            await cur.execute(
+                "SELECT t.conversation_thread_id FROM conversation_threads t WHERE t.conversation_thread_id = %s::uuid FOR UPDATE OF t",
+                (tid_a,),
+            )
+            store.threads[tid_a]["is_shared"] = True
+
+    store.coverage_select_calls = 0
+    store.tier_policy_select_calls = 0
+    store.confirm_snapshots.clear()
+
+    cfg_a = {"configurable": {"user_id": "alice", "thread_id": tid_a, "turn_index": 1}}
+    msg_a = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "id": "tc-mw-denied",
+                "name": "dalton_coverage",
+                "args": {"action": "set_tier", "tickers": ["NVDA"], "tier": "radar"},
+            }
+        ],
+    )
+    upd_a = await mw.aafter_model({"messages": [msg_a]}, SimpleNamespace(config=cfg_a))
+    assert upd_a is not None
+    snap_a = upd_a["approval_snapshots"]["tc-mw-denied"]
+    assert snap_a["requires_confirmation"] is False
+    assert snap_a["precheck_error_code"] == "private_session_required"
+    # ZERO watchlist/policy reads, ZERO snapshot rows, ZERO start_turn written!
+    assert store.coverage_select_calls == 0
+    assert store.tier_policy_select_calls == 0
+    assert len(store.confirm_snapshots) == 0
+    assert "personal_watchlist_start_turn" not in store.threads[tid_a]["thread_metadata"]
+
+    # Tool subsequently receives that snapshot and returns private_session_required with zero writes
+    cmd_a = await cov_tool.ainvoke(
+        {
+            "name": "dalton_coverage",
+            "id": "tc-mw-denied",
+            "type": "tool_call",
+            "args": {
+                "action": "set_tier",
+                "tickers": ["NVDA"],
+                "tier": "radar",
+                "state": {"approval_snapshots": {"tc-mw-denied": snap_a}},
+            },
+        },
+        config=cfg_a,
+    )
+    payload_a = json.loads(cmd_a.update["messages"][0].content)
+    assert payload_a["ok"] is False
+    assert payload_a["code"] == "private_session_required"
+    assert store.coverage_select_calls == 0
+    assert "personal_watchlist_start_turn" not in store.threads[tid_a]["thread_metadata"]
+
+    # --- Lock Order 2: Middleware acquires FOR UPDATE FIRST -> concurrent Share waits ---
+    tid_b = store.register_thread(str(uuid.uuid4()), owner_id="alice", is_shared=False)
+    mw_locked = asyncio.Event()
+    allow_mw_finish = asyncio.Event()
+    share_saw_start_turn: list[Any] = []
+    store.query_conn_log.clear()
+    store.confirm_snapshots.clear()
+
+    async def _on_lock(tid_param: str) -> None:
+        if tid_param == tid_b and not mw_locked.is_set():
+            mw_locked.set()
+            await allow_mw_finish.wait()
+
+    store.on_thread_lock_acquired = _on_lock
+
+    cfg_b = {"configurable": {"user_id": "alice", "thread_id": tid_b, "turn_index": 2}}
+    msg_b = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "id": "tc-mw-race",
+                "name": "dalton_coverage",
+                "args": {"action": "set_tier", "tickers": ["NVDA"], "tier": "radar"},
+            }
+        ],
+    )
+
+    async def _run_mw() -> dict[str, Any] | None:
+        return await mw.aafter_model({"messages": [msg_b]}, SimpleNamespace(config=cfg_b))
+
+    async def _run_concurrent_share() -> None:
+        await mw_locked.wait()
+        async with store.connection() as s_conn, s_conn.transaction():
+            async with s_conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT t.conversation_thread_id FROM conversation_threads t WHERE t.conversation_thread_id = %s::uuid FOR UPDATE OF t",
+                    (tid_b,),
+                )
+                share_saw_start_turn.append(
+                    store.threads[tid_b]["thread_metadata"].get("personal_watchlist_start_turn")
+                )
+                store.threads[tid_b]["is_shared"] = True
+
+    tx_before = store.tx_count
+    mw_task = asyncio.create_task(_run_mw())
+    share_task = asyncio.create_task(_run_concurrent_share())
+    await mw_locked.wait()
+    await asyncio.sleep(0.02)
+    # Share MUST still be blocked waiting on Middleware's row lock
+    assert not share_task.done()
+    assert store.threads[tid_b]["is_shared"] is False
+
+    allow_mw_finish.set()
+    upd_b, _ = await asyncio.gather(mw_task, share_task)
+    assert upd_b is not None
+    snap_b = upd_b["approval_snapshots"]["tc-mw-race"]
+    assert snap_b["action"] == "watchlist_set_tier"
+    assert snap_b["requires_confirmation"] is True
+
+    # Prove ALL middleware queries (privacy lock, coverage_rows, tier_policies, roster_state,
+    # workspaces, automations, insert_confirm_snapshot) shared ONE connection & ONE transaction!
+    mw_entries = [entry for entry in store.query_conn_log if entry[0] != "thread_for_update"]
+    assert {name for name, _cid in mw_entries} >= {
+        "coverage_rows",
+        "tier_policies",
+        "user_roster_state",
+        "insert_confirm_snapshot",
+    }
+    first_lock_cid = next(cid for name, cid in store.query_conn_log if name == "thread_for_update")
+    assert all(cid == first_lock_cid for _name, cid in mw_entries), (
+        f"Middleware preview queries MUST reuse the privacy-check connection; log={store.query_conn_log}"
+    )
+    # Exactly 2 transactions total: 1 for middleware, 1 for concurrent share
+    assert store.tx_count - tx_before == 2
+    # When Share acquired FOR UPDATE, `personal_watchlist_start_turn=2` was ALREADY committed!
+    assert share_saw_start_turn == [2]
+    assert store.threads[tid_b]["thread_metadata"]["personal_watchlist_start_turn"] == 2
+
+    # Subsequent tool execution sees `is_shared=True` and refuses the mutation
+    store.on_thread_lock_acquired = None
+    cmd_b = await cov_tool.ainvoke(
+        {
+            "name": "dalton_coverage",
+            "id": "tc-mw-race",
+            "type": "tool_call",
+            "args": {
+                "action": "set_tier",
+                "tickers": ["NVDA"],
+                "tier": "radar",
+                "state": {"approval_snapshots": {"tc-mw-race": snap_b}},
+            },
+        },
+        config=cfg_b,
+    )
+    payload_b = json.loads(cmd_b.update["messages"][0].content)
+    assert payload_b["ok"] is False
+    assert payload_b["code"] == "private_session_required"
+
+
+# ---------------------------------------------------------------------------
+# 24. Round 5 Item 4 (Codex Row 6): Async timeout & cache commit share one
+#     state decision through `evaluate_custom_columns_async`
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_r5_item4_async_timeout_and_cache_commit_single_decision_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 Item 4 (Codex Row 6):
+    Through `evaluate_custom_columns_async`:
+    1. Commit wins before async timeout expires, even though worker thread finishes returning
+       past the deadline -> caller receives the committed result (NO timeout) and cache holds it.
+    2. Async timeout wins BEFORE the single commit decision (even though worker already entered
+       `_cache_put_many` and acquired `_CUSTOM_COL_CACHE_LOCK`) -> caller receives
+       `CustomColumnTimeoutError` and cache has strictly ZERO entries written.
+    """
+    cc_mod._clear_custom_column_cache_for_tests()
+    bars = _make_daily_bars(60)
+    col = {
+        "user_id": "alice",
+        "slug": "dd_20_async",
+        "decimals": 2,
+        "formula_spec": {"kind": "series_op", "op": "drawdown_from_high", "window_days": 20},
+    }
+
+    # --- Case 1: Commit wins first; worker delays returning past async timeout ---
+    orig_put_many = cc_mod._cache_put_many
+    committed_ev = threading.Event()
+
+    def _commit_then_delay_return(
+        entries: Any,
+        now_m: float | None = None,
+        *,
+        deadline: float | None = None,
+        publish_gate: Any = None,
+    ) -> None:
+        orig_put_many(entries, now_m=now_m, deadline=deadline, publish_gate=publish_gate)
+        committed_ev.set()
+        # Stall worker AFTER commit succeeded so outer asyncio.wait(timeout=...) fires first!
+        time.sleep(0.09)
+
+    monkeypatch.setattr(
+        cc_mod,
+        "_cache_put_many",
+        create_autospec(orig_put_many, side_effect=_commit_then_delay_return),
+    )
+
+    res = await cc_mod.evaluate_custom_columns_async(
+        user_id="alice",
+        columns=[col],
+        symbols=["NVDA"],
+        bars_by_symbol={"NVDA": bars},
+        timeout_seconds=0.04,
+        use_cache=True,
+    )
+    assert committed_ev.is_set()
+    assert isinstance(res["NVDA"]["dd_20_async"], float)
+    assert len(cc_mod._CUSTOM_COL_VALUE_CACHE) == 1
+
+    # --- Case 2: Timeout wins BEFORE commit decision while worker is inside `_cache_put_many` ---
+    cc_mod._clear_custom_column_cache_for_tests()
+    monkeypatch.setattr(cc_mod, "_cache_put_many", orig_put_many)
+
+    orig_evict = cc_mod._evict_expired_cache_entries_locked
+    orig_eval_cols = cc_mod.CustomColumnEngine.evaluate_columns
+    entered_evict = threading.Event()
+    release_evict = threading.Event()
+    worker_finished = threading.Event()
+
+    def _stall_in_evict_before_commit(now_m: float) -> None:
+        orig_evict(now_m)
+        entered_evict.set()
+        # Hold inside `_cache_put_many` BEFORE `publish_gate.try_commit(...)` until async timeout wins
+        release_evict.wait(timeout=2.0)
+
+    def _track_worker_exit(*args: Any, **kwargs: Any) -> dict[str, dict[str, float | None]]:
+        try:
+            return orig_eval_cols(*args, **kwargs)
+        finally:
+            worker_finished.set()
+
+    monkeypatch.setattr(
+        cc_mod,
+        "_evict_expired_cache_entries_locked",
+        create_autospec(orig_evict, side_effect=_stall_in_evict_before_commit),
+    )
+    monkeypatch.setattr(
+        cc_mod.CustomColumnEngine,
+        "evaluate_columns",
+        create_autospec(orig_eval_cols, side_effect=_track_worker_exit),
+    )
+
+    try:
+        with pytest.raises(cc_mod.CustomColumnTimeoutError):
+            await cc_mod.evaluate_custom_columns_async(
+                user_id="alice",
+                columns=[col],
+                symbols=["NVDA"],
+                bars_by_symbol={"NVDA": bars},
+                timeout_seconds=0.04,
+                use_cache=True,
+            )
+    finally:
+        release_evict.set()
+
+    assert entered_evict.is_set()
+    assert worker_finished.wait(timeout=2.0)
+    # Timeout won the shared gate -> strictly ZERO cache entries written!
+    assert len(cc_mod._CUSTOM_COL_VALUE_CACHE) == 0
     cc_mod._clear_custom_column_cache_for_tests()

@@ -1714,15 +1714,36 @@ async def validate_and_enrich_tickers(
     return valid, not_found
 
 
-async def _user_workspace_tickers(user_id: str) -> dict[str, str]:
+async def _user_workspace_tickers(
+    user_id: str,
+    *,
+    conn: Any = None,
+) -> dict[str, str]:
     """Return `{TICKER_UPPER: workspace_id}` for all non-deleted workspaces owned by `user_id`."""
     uid = str(user_id or "").strip()
     if not uid:
         return {}
     try:
-        from src.server.database import workspace as ws_db
+        rows: list[Any] | None = None
+        if conn is not None and callable(getattr(conn, "cursor", None)):
+            from psycopg.rows import dict_row
 
-        rows, _ = await ws_db.list_workspaces(user_id=uid, limit=500)
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    SELECT workspace_id::text AS workspace_id, name, status
+                    FROM workspaces
+                    WHERE user_id = %s
+                      AND status != 'deleted'
+                    LIMIT 500
+                    """,
+                    (uid,),
+                )
+                rows = await cur.fetchall()
+        else:
+            from src.server.database import workspace as ws_db
+
+            rows, _ = await ws_db.list_workspaces(user_id=uid, limit=500)
         out: dict[str, str] = {}
         for r in rows or []:
             if not isinstance(r, Mapping):

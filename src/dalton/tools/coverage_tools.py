@@ -194,10 +194,6 @@ def build_coverage_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
                 )
                 return success_command(_json_safe({**res, "success": True}), tool_call_id)
 
-            user_id, _thread_id = await verify_personal_watchlist_session(
-                config, mark_turn=True
-            )
-
             if act == "update_tags":
                 norm_tickers = _normalize_tickers_arg(tickers)
                 if not norm_tickers:
@@ -207,6 +203,9 @@ def build_coverage_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
                         ok=False,
                         code="missing_tickers",
                     )
+                user_id, _thread_id = await verify_personal_watchlist_session(
+                    config, mark_turn=True
+                )
                 res = await service.execute_mutation(
                     user_id,
                     action="update_tags",
@@ -216,12 +215,30 @@ def build_coverage_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
                 )
                 return success_command(_json_safe({**res, "success": True}), tool_call_id)
 
-            # Mutating actions: add, remove, set_tier, add_group, remove_group
+            # Mutating actions: add, remove, set_tier, add_group, remove_group, set_tier_policy, reset_tier_policy
             # Read persisted snapshot from StandingApprovalMiddleware if present;
             # never re-resolve on interrupt resume.
             snap = approval_snapshot(state, tool_call_id)
-            if snap is None:
-                # Validate basic required args cleanly before preview
+            if snap is not None:
+                if snap.get("precheck_error"):
+                    payload = snap.get("precheck_error_payload")
+                    if isinstance(payload, dict):
+                        return error_command(
+                            str(snap["precheck_error"]),
+                            tool_call_id,
+                            **payload,
+                        )
+                    return error_command(
+                        str(snap["precheck_error"]),
+                        tool_call_id,
+                        ok=False,
+                        code=str(snap.get("precheck_error_code") or snap.get("error") or "precheck_failed"),
+                    )
+                user_id, _thread_id = await verify_personal_watchlist_session(
+                    config, mark_turn=True
+                )
+            else:
+                # Validate basic required args cleanly before transactional privacy check + preview
                 if act in ("add", "remove", "set_tier") and not _normalize_tickers_arg(tickers):
                     return error_command(
                         f"执行 {act} 时必须提供 tickers。",
@@ -250,34 +267,39 @@ def build_coverage_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
                         ok=False,
                         code="missing_policy",
                     )
-                snap = await service.preview_mutation(
-                    user_id,
-                    action=act,
-                    tickers=tickers,
-                    tier=tier,
-                    policy=policy,
-                    label=label,
-                    criteria=criteria,
-                    default_tier=default_tier,
-                    group_id=group_id,
-                    override_user_pause=override_user_pause,
-                    tool_call_id=tool_call_id,
-                )
+                async with watchlist_privacy.get_db_connection() as db_conn, db_conn.transaction():
+                    user_id, _thread_id = await verify_personal_watchlist_thread_tx(
+                        db_conn, config=config, mark_turn=True
+                    )
+                    snap = await service.preview_mutation(
+                        user_id,
+                        action=act,
+                        tickers=tickers,
+                        tier=tier,
+                        policy=policy,
+                        label=label,
+                        criteria=criteria,
+                        default_tier=default_tier,
+                        group_id=group_id,
+                        override_user_pause=override_user_pause,
+                        tool_call_id=tool_call_id,
+                        conn=db_conn,
+                    )
 
-            if snap.get("precheck_error"):
-                payload = snap.get("precheck_error_payload")
-                if isinstance(payload, dict):
+                if snap.get("precheck_error"):
+                    payload = snap.get("precheck_error_payload")
+                    if isinstance(payload, dict):
+                        return error_command(
+                            str(snap["precheck_error"]),
+                            tool_call_id,
+                            **payload,
+                        )
                     return error_command(
                         str(snap["precheck_error"]),
                         tool_call_id,
-                        **payload,
+                        ok=False,
+                        code=str(snap.get("precheck_error_code") or snap.get("error") or "precheck_failed"),
                     )
-                return error_command(
-                    str(snap["precheck_error"]),
-                    tool_call_id,
-                    ok=False,
-                    code=str(snap.get("precheck_error_code") or snap.get("error") or "precheck_failed"),
-                )
 
             # Handle empty set_tier / remove (all requested tickers missing from roster)
             if act == "set_tier" and not (snap.get("target_tickers") or []):

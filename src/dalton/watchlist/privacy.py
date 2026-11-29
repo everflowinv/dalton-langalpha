@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 import json
 from typing import Any
 
@@ -782,6 +782,97 @@ def extract_personal_watchlist_start_turn(
     return min(candidates) if candidates else None
 
 
+async def resolve_fork_watchlist_metadata_tx(
+    conn: Any,
+    *,
+    source_thread_id: str,
+    cut: Any,
+    kept_turn_indexes: Sequence[int] = (),
+    lineage: Any = None,
+) -> dict[str, Any]:
+    """Resolve personal watchlist privacy metadata inherited by a fork, clipped to the cut.
+
+    Reads the source thread's persisted ``metadata`` (with ``FOR SHARE``) and any legacy
+    ``conversation_responses`` touch markers up to the fork's inclusive cut bound on ``conn``.
+    If the cut is strictly before the source's private start turn (or keeps no turns),
+    returns ``{}`` so the fork does not inherit a private start turn.
+    """
+    from src.dalton.services.purge_fence import fork_max_inclusive_turn
+
+    if not callable(getattr(conn, "cursor", None)):
+        return {}
+    src_id = normalize_uuid(source_thread_id)
+    if src_id is None:
+        return {}
+
+    max_turn = fork_max_inclusive_turn(cut, kept_turn_indexes, lineage=lineage)
+    if max_turn is None or max_turn < 0:
+        return {}
+
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT metadata
+            FROM conversation_threads
+            WHERE conversation_thread_id = %s::uuid
+            FOR SHARE
+            """,
+            (src_id,),
+        )
+        src_row = await cur.fetchone()
+        if not isinstance(src_row, Mapping):
+            return {}
+
+        src_meta = src_row.get("metadata")
+        candidates: list[int] = []
+        clipped_turns: list[int] = []
+
+        if isinstance(src_meta, Mapping):
+            raw_start = _coerce_turn_int(
+                src_meta.get(PERSONAL_WATCHLIST_START_TURN_METADATA_KEY)
+            )
+            if raw_start is not None and raw_start <= max_turn:
+                candidates.append(raw_start)
+            raw_turns = src_meta.get(PERSONAL_WATCHLIST_TURNS_METADATA_KEY)
+            if isinstance(raw_turns, (list, tuple, set, frozenset)):
+                clipped_turns = sorted(
+                    {
+                        ti
+                        for item in raw_turns
+                        if (ti := _coerce_turn_int(item)) is not None and ti <= max_turn
+                    }
+                )
+                if clipped_turns:
+                    candidates.append(clipped_turns[0])
+
+        await cur.execute(
+            """
+            SELECT MIN(turn_index) AS min_touched_turn
+            FROM conversation_responses
+            WHERE conversation_thread_id = %s::uuid
+              AND turn_index <= %s
+              AND metadata->>'personal_watchlist_touched' = 'true'
+            """,
+            (src_id, max_turn),
+        )
+        resp_row = await cur.fetchone()
+        if isinstance(resp_row, Mapping):
+            min_touched = _coerce_turn_int(resp_row.get("min_touched_turn"))
+            if min_touched is not None and min_touched <= max_turn:
+                candidates.append(min_touched)
+
+    if not candidates:
+        return {}
+
+    inherited_start = min(candidates)
+    out: dict[str, Any] = {
+        PERSONAL_WATCHLIST_START_TURN_METADATA_KEY: inherited_start,
+    }
+    if clipped_turns:
+        out[PERSONAL_WATCHLIST_TURNS_METADATA_KEY] = clipped_turns
+    return out
+
+
 def build_hidden_watchlist_turn_chunk(
     turn_index: int,
     *,
@@ -822,8 +913,10 @@ def redact_non_owner_watchlist_replay_lines(
     rows: Any = None,
     page: Any = None,
 ) -> list[Any]:
-    """Hide turns from the thread's private watchlist start turn onward on non-owner normal replay.
+    """Hide turns from the thread's persisted private watchlist start turn onward on non-owner replay.
 
+    The private start turn is determined strictly from server-persisted metadata on the replayed
+    thread (never inferred from tool names or borrowed ancestor rows outside the cut).
     Turns strictly before ``start_turn`` are left untouched. From ``start_turn`` onward, only
     sanitized ``user_message`` frames (and ``fork_divider`` framing) are kept; all assistant text,
     reasoning, tool calls/results, artifacts, steering, and subagent events are suppressed and
@@ -831,29 +924,18 @@ def redact_non_owner_watchlist_replay_lines(
     """
     from src.server.services.history.replay.lines import Line
 
-    start_candidates: list[int] = []
+    _ = page
+    start_turn: int | None = None
     if rows is not None:
-        st = extract_personal_watchlist_start_turn(
+        start_turn = extract_personal_watchlist_start_turn(
             getattr(rows, "thread", None),
             getattr(rows, "responses_by_turn", None),
         )
-        if st is not None:
-            start_candidates.append(st)
-    parts = getattr(page, "parts", None)
-    if isinstance(parts, Iterable):
-        for part in parts:
-            part_rows = getattr(part, "rows", None)
-            if part_rows is not None:
-                st = extract_personal_watchlist_start_turn(
-                    getattr(part_rows, "thread", None),
-                    getattr(part_rows, "responses_by_turn", None),
-                )
-                if st is not None:
-                    start_candidates.append(st)
+
+    if start_turn is None:
+        return list(replay_lines)
 
     parsed_items: list[tuple[Any, str, dict[str, Any] | None]] = []
-    has_unindexed_watchlist_hit = False
-    last_turn: int | None = None
     for line in replay_lines:
         ev = getattr(line, "event", "")
         raw_json = getattr(line, "data_json", "")
@@ -864,28 +946,7 @@ def redact_non_owner_watchlist_replay_lines(
         if not isinstance(data, dict):
             parsed_items.append((line, ev, None))
             continue
-        ti = _coerce_turn_int(data.get("turn_index"))
-        if ti is not None:
-            last_turn = ti
-        else:
-            ti = last_turn
-        if ev == "tool_calls" and isinstance(data.get("tool_calls"), list):
-            for call in data["tool_calls"]:
-                if isinstance(call, Mapping) and call.get("name") in PERSONAL_WATCHLIST_TOOL_NAMES:
-                    if ti is not None:
-                        start_candidates.append(ti)
-                    else:
-                        has_unindexed_watchlist_hit = True
-        elif ev == "user_message" and _user_meta_has_personal_watchlist(data.get("metadata")):
-            if ti is not None:
-                start_candidates.append(ti)
-            else:
-                has_unindexed_watchlist_hit = True
         parsed_items.append((line, ev, data))
-
-    start_turn: int | None = min(start_candidates) if start_candidates else None
-    if start_turn is None and not has_unindexed_watchlist_hit:
-        return list(replay_lines)
 
     thread_id_fallback = getattr(rows, "thread_id", None) if rows is not None else None
     notice_emitted: set[int] = set()
@@ -909,7 +970,7 @@ def redact_non_owner_watchlist_replay_lines(
 
     for line, ev, data in parsed_items:
         if data is None:
-            if start_turn is None or (cur_turn is not None and cur_turn < start_turn):
+            if cur_turn is not None and cur_turn < start_turn:
                 out_lines.append(line)
             continue
 
@@ -921,9 +982,7 @@ def redact_non_owner_watchlist_replay_lines(
         else:
             ti = cur_turn
 
-        is_hidden = has_unindexed_watchlist_hit or (
-            start_turn is not None and ti is not None and ti >= start_turn
-        )
+        is_hidden = ti is not None and ti >= start_turn
         if not is_hidden:
             out_lines.append(line)
             continue
@@ -1008,6 +1067,7 @@ __all__ = [
     "extract_personal_watchlist_start_turn",
     "extract_personal_watchlist_turns",
     "get_db_connection",
+    "resolve_fork_watchlist_metadata_tx",
     "is_personal_watchlist_context_item",
     "is_personal_watchlist_turn_allowed",
     "is_thread_shared",

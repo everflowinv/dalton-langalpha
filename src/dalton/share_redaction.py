@@ -3414,10 +3414,7 @@ class StrictNoFilesShareRedactor:
         watchlist_turns: Iterable[int] = (),
         watchlist_start_turn: int | None = None,
     ) -> None:
-        from src.dalton.watchlist.privacy import (
-            _coerce_turn_int,
-            extract_personal_watchlist_start_turn,
-        )
+        from src.dalton.watchlist.privacy import _coerce_turn_int
 
         self._thread_id = str(thread_id)
         self._responses_by_turn = dict(responses_by_turn or {})
@@ -3432,25 +3429,9 @@ class StrictNoFilesShareRedactor:
             ti = _coerce_turn_int(t)
             if ti is not None:
                 start_candidates.append(ti)
-        resp_st = extract_personal_watchlist_start_turn(
-            responses_by_turn=self._responses_by_turn
-        )
-        if resp_st is not None:
-            start_candidates.append(resp_st)
         self._watchlist_start_turn: int | None = (
             min(start_candidates) if start_candidates else None
         )
-
-    def _record_watchlist_start_turn(self, raw_turn: Any) -> None:
-        from src.dalton.watchlist.privacy import _coerce_turn_int
-
-        ti_int = _coerce_turn_int(raw_turn)
-        if ti_int is not None:
-            self._watchlist_start_turn = (
-                ti_int
-                if self._watchlist_start_turn is None
-                else min(self._watchlist_start_turn, ti_int)
-            )
 
     def iter_redacted_events(
         self, lines: Iterable[Line | Mapping[str, Any]]
@@ -3491,21 +3472,6 @@ class StrictNoFilesShareRedactor:
                 if not _is_main_channel(agent):
                     return None
                 eff_ti = ti if ti is not None else fallback_turn
-                if ev == "tool_calls":
-                    from src.dalton.watchlist.privacy import PERSONAL_WATCHLIST_TOOL_NAMES
-
-                    if any(f'"{tname}"' in raw.data_json for tname in PERSONAL_WATCHLIST_TOOL_NAMES):
-                        try:
-                            tc_obj = json.loads(raw.data_json)
-                        except Exception:
-                            tc_obj = None
-                        if isinstance(tc_obj, Mapping) and isinstance(tc_obj.get("tool_calls"), list):
-                            if any(
-                                isinstance(c, Mapping)
-                                and c.get("name") in PERSONAL_WATCHLIST_TOOL_NAMES
-                                for c in tc_obj["tool_calls"]
-                            ):
-                                self._record_watchlist_start_turn(eff_ti)
                 return ("tool_boundary", eff_ti, None)
             if ev == "message_chunk":
                 if _REASONING_CONTENT_TYPE_RE.search(raw.data_json):
@@ -3529,14 +3495,6 @@ class StrictNoFilesShareRedactor:
                     return None
                 ti = data.get("turn_index")
                 eff_ti = ti if ti is not None else fallback_turn
-                if ev == "tool_calls" and isinstance(data.get("tool_calls"), list):
-                    from src.dalton.watchlist.privacy import PERSONAL_WATCHLIST_TOOL_NAMES
-
-                    if any(
-                        isinstance(c, Mapping) and c.get("name") in PERSONAL_WATCHLIST_TOOL_NAMES
-                        for c in data["tool_calls"]
-                    ):
-                        self._record_watchlist_start_turn(eff_ti)
                 return ("tool_boundary", eff_ti, None)
 
         if not isinstance(data, Mapping):
@@ -3574,10 +3532,6 @@ class StrictNoFilesShareRedactor:
             return ("message_chunk", ti, dict(data))
 
         if ev == "user_message":
-            from src.dalton.watchlist.privacy import _user_meta_has_personal_watchlist
-
-            if _user_meta_has_personal_watchlist(data.get("metadata")):
-                self._record_watchlist_start_turn(ti)
             return ("user_message", ti, dict(data))
 
         if ev == "steering_delivered":
@@ -4456,9 +4410,25 @@ async def _build_borrowed_fork_public_replay(
             )
             source_meta_failed = True
 
+    from src.dalton.watchlist.privacy import extract_personal_watchlist_start_turn
+
+    fork_start_candidates = [
+        st
+        for st in (
+            extract_personal_watchlist_start_turn(
+                getattr(rows, "thread", None),
+                getattr(rows, "responses_by_turn", None),
+            ),
+            extract_personal_watchlist_start_turn(thread),
+        )
+        if st is not None
+    ]
+    thread_watchlist_start_turn: int | None = (
+        min(fork_start_candidates) if fork_start_candidates else None
+    )
+
     emitted_events: list[dict[str, Any]] = []
     dropped_sources: dict[str, str] = {}
-    session_watchlist_start_turn: int | None = None
 
     for part in thread_page.parts:
         if not part.lines:
@@ -4482,26 +4452,6 @@ async def _build_borrowed_fork_public_replay(
             part_allow_files = eff.allow_files
             part_thread_meta = thread
 
-        from src.dalton.watchlist.privacy import extract_personal_watchlist_start_turn
-
-        part_start_candidates = [
-            st
-            for st in (
-                session_watchlist_start_turn,
-                extract_personal_watchlist_start_turn(
-                    part_rows.thread if part_rows is not None else part_thread_meta,
-                    part_rows.responses_by_turn if part_rows is not None else None,
-                ),
-                extract_personal_watchlist_start_turn(part_thread_meta),
-            )
-            if st is not None
-        ]
-        part_watchlist_start_turn = (
-            min(part_start_candidates) if part_start_candidates else None
-        )
-        if part_watchlist_start_turn is not None:
-            session_watchlist_start_turn = part_watchlist_start_turn
-
         if not part_allow_files:
             strict = StrictNoFilesShareRedactor(
                 thread_id=thread_id,
@@ -4519,15 +4469,9 @@ async def _build_borrowed_fork_public_replay(
                     if part_rows is not None
                     else ()
                 ),
-                watchlist_start_turn=part_watchlist_start_turn,
+                watchlist_start_turn=thread_watchlist_start_turn,
             )
             emitted_events.extend(strict.iter_redacted_events(part.lines))
-            if strict._watchlist_start_turn is not None:
-                session_watchlist_start_turn = (
-                    strict._watchlist_start_turn
-                    if session_watchlist_start_turn is None
-                    else min(session_watchlist_start_turn, strict._watchlist_start_turn)
-                )
             continue
 
         # Rich mode (part_allow_files=True): stamp task status/widgets against the owning thread,
@@ -4573,18 +4517,9 @@ async def _build_borrowed_fork_public_replay(
                 thread_id=thread_id,
                 shared_user_message_fn=shared_user_message_fn,
                 share_redaction_cls=share_redaction_cls,
-                watchlist_start_turn=part_watchlist_start_turn,
+                watchlist_start_turn=thread_watchlist_start_turn,
             )
         )
-        from src.server.services.share_redaction import _watchlist_start_turn_from_events
-
-        ev_st, _ = _watchlist_start_turn_from_events(part_items)
-        if ev_st is not None:
-            session_watchlist_start_turn = (
-                ev_st
-                if session_watchlist_start_turn is None
-                else min(session_watchlist_start_turn, ev_st)
-            )
 
     divider_payload: dict[str, Any] | None = None
     if thread_page.divider is not None:

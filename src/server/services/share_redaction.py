@@ -260,41 +260,6 @@ def _without_user_id_pairs(text: str) -> str:
     return _USER_ID_PAIR_LAST.sub("", _USER_ID_PAIR_FIRST.sub("", text))
 
 
-# DALTON-HOOK(watchlist): detect earliest turn touching personal watchlist tools or context for session-level hiding
-def _watchlist_start_turn_from_events(
-    events: list[dict[str, Any]],
-) -> tuple[int | None, bool]:
-    from src.dalton.watchlist.privacy import _user_meta_has_personal_watchlist
-
-    start_turn: int | None = None
-    has_unindexed = False
-    last_turn: int | None = None
-    for item in events:
-        data = item.get("data")
-        if not isinstance(data, dict):
-            continue
-        raw_ti = data.get("turn_index")
-        if isinstance(raw_ti, int) and not isinstance(raw_ti, bool):
-            last_turn = raw_ti
-        elif isinstance(raw_ti, str) and raw_ti.strip().isdigit():
-            last_turn = int(raw_ti.strip())
-        ev = item.get("event")
-        touched = False
-        if ev == "tool_calls" and isinstance(data.get("tool_calls"), list):
-            for call in data["tool_calls"]:
-                if isinstance(call, dict) and call.get("name") in _PERSONAL_WATCHLIST_TOOL_NAMES:
-                    touched = True
-                    break
-        elif ev == "user_message" and _user_meta_has_personal_watchlist(data.get("metadata")):
-            touched = True
-        if touched:
-            if last_turn is not None:
-                start_turn = last_turn if start_turn is None else min(start_turn, last_turn)
-            else:
-                has_unindexed = True
-    return start_turn, has_unindexed
-
-
 class ShareRedaction:
     """One shared thread's queries and replayed events as a viewer may read them.
 
@@ -318,20 +283,16 @@ class ShareRedaction:
         # repeat later, so this follows the stream rather than reading the
         # thread up front.
         self._call_names: dict[str, str | None] = {}
-        # DALTON-HOOK(watchlist): thread-level private start turn & once-per-turn notice guard
+        # DALTON-HOOK(watchlist): thread-level persisted private start turn & once-per-turn notice guard
         start_candidates: list[int] = []
         if isinstance(watchlist_start_turn, int) and not isinstance(watchlist_start_turn, bool):
             start_candidates.append(int(watchlist_start_turn))
         for t in watchlist_turns or ():
             if isinstance(t, int) and not isinstance(t, bool):
                 start_candidates.append(int(t))
-        ev_start_turn, ev_unindexed = _watchlist_start_turn_from_events(events)
-        if ev_start_turn is not None:
-            start_candidates.append(ev_start_turn)
         self._watchlist_start_turn: int | None = (
             min(start_candidates) if start_candidates else None
         )
-        self._watchlist_all_hidden: bool = bool(ev_unindexed)
         self._watchlist_notice_emitted: set[int] = set()
         self._last_turn_index: int | None = None
 
@@ -346,10 +307,8 @@ class ShareRedaction:
             return parsed
         return self._last_turn_index
 
-    # DALTON-HOOK(watchlist): return True iff turn_index is at or after the thread's private watchlist start turn
+    # DALTON-HOOK(watchlist): return True iff turn_index is at or after the thread's persisted private watchlist start turn
     def is_turn_watchlist_hidden(self, turn_index: int | None) -> bool:
-        if self._watchlist_all_hidden:
-            return True
         if self._watchlist_start_turn is None or turn_index is None:
             return False
         return turn_index >= self._watchlist_start_turn
