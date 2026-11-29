@@ -3300,6 +3300,36 @@ def prepare_execution_inputs(
         )
 
 
+def _attempt_needs_mail_fetch(
+    config: PrepareConfig,
+    attempt: dict[str, Any],
+) -> bool:
+    """Return True only when resuming ``attempt`` still needs fresh mail credentials.
+
+    An attempt whose mail phase already persisted (``phase == "complete"``,
+    ``_mail_terminal(attempt)`` such as ``digest_finished`` / ``tmtb_claimed``
+    waiting only on TMTB, or a fresh committed digest file already on disk)
+    can finish/reuse via ``_resume`` without fetching Feishu mail tokens.
+    """
+    if attempt.get("phase") == "complete":
+        return False
+    digest_obj = attempt.get("digest")
+    if isinstance(digest_obj, dict) and digest_obj.get("still_running"):
+        _clear_dead_pid(digest_obj)
+        if digest_obj.get("still_running"):
+            return False
+    if _mail_terminal(attempt):
+        return False
+    doc, _raw, kind, _error = _select_digest(config, attempt, None)
+    if kind == "file" and doc is not None:
+        return False
+    if not _attempt_uses_feishu_production(attempt):
+        return False
+    if isinstance(digest_obj, dict) and digest_obj.get("outcome") == "revoked":
+        return False
+    return True
+
+
 def _prepare_bound_execution(
     config: PrepareConfig,
     period: str,
@@ -3335,14 +3365,7 @@ def _prepare_bound_execution(
                 period=period,
                 automation_execution_id=canonical_id,
             )
-        if reuse_only and attempt.get("phase") != "complete":
-            digest_obj = attempt.get("digest")
-            if isinstance(digest_obj, dict) and digest_obj.get("still_running"):
-                _clear_dead_pid(digest_obj)
-                if digest_obj.get("still_running"):
-                    result = _resume(config, state_root, attempt, runner, env_builder)
-                    _remember_binding(state_root, canonical_id, result)
-                    return _with_execution(result, canonical_id)
+        if reuse_only and _attempt_needs_mail_fetch(config, attempt):
             return _execution_refusal(
                 "mail_fetch_required",
                 period=period,
@@ -3377,7 +3400,7 @@ def _prepare_bound_execution(
                 period=period,
                 automation_execution_id=canonical_id,
             )
-        if reuse_only and existing.get("phase") != "complete":
+        if reuse_only and _attempt_needs_mail_fetch(config, existing):
             return _execution_refusal(
                 "mail_fetch_required",
                 period=period,

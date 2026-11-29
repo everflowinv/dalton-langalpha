@@ -782,6 +782,106 @@ def _committed_snapshot_backup_path(out_file):
     return out_file.with_name(f".{out_file.name}.last_committed.json")
 
 
+def _batch_commit_order(vec_conn, batch_id):
+    """Return monotonic ``(rowid, committed_at)`` for a committed ``batch_id``, or ``None``."""
+    bid = str(batch_id or "").strip()
+    if not bid or vec_conn is None:
+        return None
+    try:
+        cols = {
+            str(r[1])
+            for r in vec_conn.execute("PRAGMA table_info(email_batch_commits)").fetchall()
+        }
+        if not cols:
+            return None
+        row = vec_conn.execute(
+            "SELECT rowid, committed_at FROM email_batch_commits WHERE batch_id = ?",
+            (bid,),
+        ).fetchone()
+    except Exception:
+        return None
+    if row is None:
+        return None
+    return (int(row[0]), str(row[1] or ""))
+
+
+def _fsync_dir_quiet(dir_path):
+    try:
+        dfd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def _recover_committed_candidate_snapshots(out_file, vec_conn):
+    """Promote any committed candidate snapshot left behind before replacing ``out_file``.
+
+    When a run commits SQLite state (including Gmail dedupe + ``email_batch_commits``) and
+    crashes before ``os.replace(cand_path, out_file)``, the committed candidate snapshot
+    remains on disk. Recovering and promoting the newest committed candidate before reading
+    prior state ensures zero emails are lost on rerun.
+    """
+    parent = out_file.parent
+    if not parent.is_dir():
+        return False
+    pattern = f".{out_file.name}.candidate.*.tmp"
+    cand_paths = sorted(parent.glob(pattern))
+    if not cand_paths:
+        return False
+
+    out_order = None
+    if out_file.exists():
+        try:
+            with open(out_file, encoding="utf-8") as fh:
+                out_doc = json.load(fh)
+        except (json.JSONDecodeError, OSError):
+            out_doc = None
+        if isinstance(out_doc, dict):
+            out_commit = out_doc.get("mail_commit")
+            if isinstance(out_commit, dict):
+                out_order = _batch_commit_order(vec_conn, out_commit.get("batch_id"))
+
+    committed_candidates = []
+    for cp in cand_paths:
+        try:
+            with open(cp, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (json.JSONDecodeError, OSError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        commit = doc.get("mail_commit")
+        if not isinstance(commit, dict):
+            continue
+        order = _batch_commit_order(vec_conn, commit.get("batch_id"))
+        if order is not None:
+            committed_candidates.append((order, cp.name, cp, doc))
+
+    if not committed_candidates:
+        return False
+
+    committed_candidates.sort(key=lambda item: (item[0], item[1]))
+    best_order, _best_name, best_cp, best_doc = committed_candidates[-1]
+    promoted = False
+    if out_order is None or best_order > out_order:
+        _preserve_committed_snapshot_backup(out_file, vec_conn)
+        _promote_candidate_snapshot(best_cp, out_file, result_data=best_doc)
+        log(f"Recovered committed candidate snapshot {best_cp.name} -> {out_file.name}")
+        promoted = True
+
+    for _order, _name, cp, _doc in committed_candidates:
+        if promoted and cp == best_cp:
+            continue
+        try:
+            cp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return promoted
+
+
 def _snapshot_is_committed(doc, vec_conn):
     if not isinstance(doc, dict):
         return False
@@ -809,6 +909,8 @@ def _preserve_committed_snapshot_backup(out_file, vec_conn):
 def _load_committed_prior_snapshot(out_file, vec_conn):
     """Load prior formal digest JSON for merge ONLY when its batch commit record exists.
 
+    - Recovers and promotes any committed candidate snapshot left behind before replacing
+      ``out_file`` so committed batches are never lost on rerun.
     - Pure Gmail snapshots (without ``mail_commit``) are accepted as before.
     - Feishu snapshots (with ``mail_commit``) are accepted ONLY when ``mail_commit.batch_id``
       is present in SQLite ``email_batch_commits``.
@@ -818,6 +920,8 @@ def _load_committed_prior_snapshot(out_file, vec_conn):
     - Stored sell-side emails from Feishu personal mailbox are treated identically to
       Gmail / public-mailbox research data and reused normally.
     """
+    _recover_committed_candidate_snapshots(out_file, vec_conn)
+
     def _read_if_committed(path):
         if not path.exists():
             return None, 0, None
@@ -901,6 +1005,7 @@ def _write_candidate_snapshot(out_file, result_data, *, batch_id):
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
+        _fsync_dir_quiet(out_file.parent)
     except Exception:
         try:
             cand_path.unlink(missing_ok=True)
@@ -913,14 +1018,7 @@ def _write_candidate_snapshot(out_file, result_data, *, batch_id):
 def _promote_candidate_snapshot(cand_path, out_file, result_data=None):
     """Atomically replace ``out_file`` from ``cand_path`` after batch commit succeeded."""
     os.replace(cand_path, out_file)
-    try:
-        dfd = os.open(str(out_file.parent), os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except OSError:
-        pass
+    _fsync_dir_quiet(out_file.parent)
     if isinstance(result_data, dict):
         image_helpers().atomic_json(_committed_snapshot_backup_path(out_file), result_data)
 
@@ -1212,12 +1310,15 @@ def _commit_feishu_production_batch(
             merged_emails.append(e)
         result_data = None
 
+    db_committed = False
     try:
         if inject_fault_fn is not None:
-            inject_fault_fn("after_candidate_snapshot_before_batch_commit")
-            inject_fault_fn("after_snapshot_rename_before_db_commit")
-            inject_fault_fn("after_db_commit_before_batch_commit_record")
-            inject_fault_fn("after_stage_publish_before_batch_commit_record")
+            if write_snapshot and cand_path is not None:
+                inject_fault_fn("after_candidate_snapshot_before_batch_commit")
+                inject_fault_fn("after_snapshot_rename_before_db_commit")
+            if write_batch_commit_record:
+                inject_fault_fn("after_db_commit_before_batch_commit_record")
+                inject_fault_fn("after_stage_publish_before_batch_commit_record")
 
         # Step 4: Write SINGLE persisted batch commit record ONLY AFTER email_chunks, funda-ai,
         # live image queue, and candidate JSON snapshot are ALL durably persisted!
@@ -1230,8 +1331,9 @@ def _commit_feishu_production_batch(
                 period=period,
                 commit=True,
             )
+            db_committed = True
 
-        if inject_fault_fn is not None:
+        if inject_fault_fn is not None and db_committed and cand_path is not None:
             inject_fault_fn("after_batch_commit_before_snapshot_replace")
 
         # Step 5: Atomically replace formal ``out_file`` ONLY AFTER commit record succeeded!
@@ -1239,7 +1341,7 @@ def _commit_feishu_production_batch(
             _promote_candidate_snapshot(cand_path, out_file, result_data=result_data)
             cand_path = None
     except Exception:
-        if cand_path is not None:
+        if not db_committed and cand_path is not None:
             try:
                 cand_path.unlink(missing_ok=True)
             except OSError:
@@ -1467,11 +1569,51 @@ def _run_feishu_production_mailboxes(
                     except fmi.RetryableMessageError:
                         coverage["failed_reads"] += 1
                         continue
-                stype = str(rec.get("source_type") or "") or (
-                    fmi.classify_feishu_mail(staged_mail, mailbox_key=mailbox_key, domains=domains, is_funda_fn=is_funda)
-                    or "sales-notes"
+                # Always re-classify in_progress messages against the CURRENT whitelist and funda-ai rules;
+                # never reuse a stale ledger source_type or force-fallback to "sales-notes".
+                stype = fmi.classify_feishu_mail(
+                    staged_mail,
+                    mailbox_key=mailbox_key,
+                    domains=domains,
+                    is_funda_fn=is_funda,
                 )
+                if stype is None:
+                    fmi.remove_staged_payload(staged_path)
+                    fmi.remove_staged_artifacts(DATA_ROOT, mailbox_key, fmsg_id)
+                    ledger.upsert_message(
+                        mailbox_key=mailbox_key,
+                        feishu_message_id=fmsg_id,
+                        source_type="ignored",
+                        dedupe_key=str(staged_mail.get("dedupe_key") or rec.get("dedupe_key") or ""),
+                        rfc_message_id=str(staged_mail.get("rfc_message_id") or rec.get("rfc_message_id") or ""),
+                        internal_date_ms=int(staged_mail.get("internal_date_ms") or rec.get("internal_date_ms") or 0),
+                        body_sha256=str(staged_mail.get("body_sha256") or rec.get("body_sha256") or ""),
+                        stage_mask=fmi.STAGE_ALL,
+                        staged_payload_path=None,
+                        status="committed",
+                        batch_id=batch_id,
+                        committed_at=fmi.utc_now_iso(),
+                    )
+                    continue
+                old_stype = str(rec.get("source_type") or "")
                 cur_mask = int(rec.get("stage_mask") or 0)
+                if old_stype != stype:
+                    if old_stype:
+                        fmi.remove_staged_artifacts(DATA_ROOT, mailbox_key, fmsg_id)
+                        cur_mask = 0
+                    ledger.upsert_message(
+                        mailbox_key=mailbox_key,
+                        feishu_message_id=fmsg_id,
+                        source_type=stype,
+                        dedupe_key=str(staged_mail.get("dedupe_key") or rec.get("dedupe_key") or ""),
+                        rfc_message_id=str(staged_mail.get("rfc_message_id") or rec.get("rfc_message_id") or ""),
+                        internal_date_ms=int(staged_mail.get("internal_date_ms") or rec.get("internal_date_ms") or 0),
+                        body_sha256=str(staged_mail.get("body_sha256") or rec.get("body_sha256") or ""),
+                        stage_mask=cur_mask,
+                        staged_payload_path=staged_path,
+                        status="in_progress",
+                        batch_id=batch_id,
+                    )
                 if (cur_mask & fmi.STAGE_PRIMARY_ARCHIVE) and fmi.load_staged_artifact(DATA_ROOT, mailbox_key, fmsg_id, "primary") is None:
                     cur_mask &= ~fmi.STAGE_PRIMARY_ARCHIVE
                 if (cur_mask & fmi.STAGE_IMAGE_QUEUE) and fmi.load_staged_artifact(DATA_ROOT, mailbox_key, fmsg_id, "image_job") is None:
@@ -2194,8 +2336,11 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
             mixed_cand = _write_candidate_snapshot(
                 out_file, result_data, batch_id=mail_commit_rec["batch_id"]
             )
+            fmi.ensure_dedupe_table(vec_conn)
+            fmi.ensure_batch_commit_table(vec_conn)
+            db_committed = False
             try:
-                # Record newly ingested Gmail messages in ingested_mail_dedupe before labelling
+                # Commit newly ingested Gmail dedupe rows AND batch commit record in ONE atomic SQLite tx
                 for e in emails:
                     fmi.record_ingested_dedupe(
                         vec_conn,
@@ -2207,27 +2352,35 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
                         source_msg_id=e["id"],
                         commit=False,
                     )
-                if inject_fault_fn is not None:
-                    inject_fault_fn("after_candidate_snapshot_before_batch_commit")
-                    inject_fault_fn("after_snapshot_rename_before_db_commit")
-                vec_conn.commit()
-                fmi.ensure_batch_commit_table(vec_conn)
                 fmi.record_batch_commit(
                     vec_conn,
                     batch_id=mail_commit_rec["batch_id"],
                     ingest_backend=mail_commit_rec["ingest_backend"],
                     date_str=date_str,
                     period=period,
-                    commit=True,
+                    commit=False,
                 )
+                if inject_fault_fn is not None:
+                    inject_fault_fn("after_candidate_snapshot_before_batch_commit")
+                    inject_fault_fn("after_snapshot_rename_before_db_commit")
+                vec_conn.commit()
+                db_committed = True
+                if inject_fault_fn is not None:
+                    inject_fault_fn("after_batch_commit_before_snapshot_replace")
                 _promote_candidate_snapshot(mixed_cand, out_file, result_data=result_data)
                 mixed_cand = None
             except Exception:
-                if mixed_cand is not None:
+                if not db_committed:
                     try:
-                        mixed_cand.unlink(missing_ok=True)
-                    except OSError:
+                        vec_conn.rollback()
+                    except Exception:
                         pass
+                    if mixed_cand is not None:
+                        try:
+                            mixed_cand.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                # Once db_committed is True, preserve mixed_cand so rerun recovers & promotes it
                 raise
         else:
             merged_emails, result_data = _merge_digest_snapshot(

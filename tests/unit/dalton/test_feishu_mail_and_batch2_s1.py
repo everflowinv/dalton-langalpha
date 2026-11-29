@@ -1738,10 +1738,20 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
         guard.atomic_db_index_tx.side_effect = _tx
         return guard
 
-    def _make_backend(*, aexec_fn: Any = None) -> Any:
+    async def _upload_real(files: list[tuple[str, bytes]]) -> list[SimpleNamespace]:
+        out: list[SimpleNamespace] = []
+        for p, data in files:
+            dst = Path(_norm(p))
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+            out.append(SimpleNamespace(path=p, error=None))
+        return out
+
+    def _make_backend(*, aexec_fn: Any = None, upload_fn: Any = None) -> Any:
         be = create_autospec(SandboxBackend, instance=True)
         be.normalize_path.side_effect = _norm
         be.aexecute.side_effect = aexec_fn or _run_real_aexec
+        be.aupload_files.side_effect = upload_fn or _upload_real
         return be
 
     rel_path = "conversations/2026-11-28.md"
@@ -1794,9 +1804,8 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
         assert list(stage_dir.glob("stage.*")) == []
 
         # 2. Large-payload (> inline limit) staging lands strictly in backend-private stage_dir,
-        #    and publish writes ONLY final bytes to a unique hidden temp file in parent + os.replace.
+        #    and publish delegates final bytes to isolated aupload_files with zero workspace temp files.
         monkeypatch.setattr(render_mod, "_INLINE_DIGEST_B64_LIMIT", 8)
-        monkeypatch.setattr(render_mod, "_PUBLISH_CHUNK_RAW_LIMIT", 8)
         await render_mod.write_conversation_file_to_backend(
             "ws-1",
             rel_path,
@@ -1809,7 +1818,6 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
         assert [p.name for p in (ws_root / "conversations").iterdir()] == ["2026-11-28.md"]
         assert list(stage_dir.glob("stage.*")) == []
         monkeypatch.setattr(render_mod, "_INLINE_DIGEST_B64_LIMIT", 65536)
-        monkeypatch.setattr(render_mod, "_PUBLISH_CHUNK_RAW_LIMIT", 36864)
 
         # 3a. Crash point A: backend killed after writing pending .digest-gen and before sandbox publish.
         #     - Stale writer (3, 3) arriving BEFORE retry is STILL rejected!
@@ -1939,9 +1947,6 @@ async def test_s2_r3_item1_digest_killed_during_copy_leaves_formal_file_intact(
     (never empty/truncated/partial), keep stale older writers fenced, and clean up orphaned temp
     files on retry.
     """
-    import shlex
-    import sys
-
     from src.dalton.conversations import render as render_mod
 
     ws_root = tmp_path / "ws_kill_copy"
@@ -1966,39 +1971,6 @@ async def test_s2_r3_item1_digest_killed_during_copy_leaves_formal_file_intact(
             output=(out_b + err_b).decode("utf-8", errors="replace"),
         )
 
-    chunk_call_count = 0
-
-    async def _kill_mid_chunk_copy(cmd: str) -> SimpleNamespace:
-        nonlocal chunk_call_count
-        chunk_call_count += 1
-        argv = shlex.split(cmd)
-        assert argv[0] == "python3" and argv[1] == "-c"
-        if chunk_call_count == 2:
-            # Simulate hard kill mid-copy while writing chunk 2 into the hidden temp file
-            wrapper = (
-                "import os\n"
-                "_orig_fsync = os.fsync\n"
-                "def _kill_on_fsync(fd):\n"
-                "    os._exit(137)\n"
-                "os.fsync = _kill_on_fsync\n"
-                + argv[2]
-            )
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-c",
-                wrapper,
-                *argv[3:],
-                cwd=str(ws_root),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            out_b, err_b = await proc.communicate()
-            return SimpleNamespace(
-                exit_code=int(proc.returncode or 0),
-                output=(out_b + err_b).decode("utf-8", errors="replace"),
-            )
-        return await _run_real(cmd)
-
     def _make_guard(ver: int, gen: int) -> Any:
         guard = create_autospec(purge_mod._DigestWriteGuard, instance=True)
         guard.expected_version = ver
@@ -2012,10 +1984,23 @@ async def test_s2_r3_item1_digest_killed_during_copy_leaves_formal_file_intact(
         guard.atomic_db_index_tx.side_effect = _tx
         return guard
 
-    def _make_be(fn: Any = None) -> Any:
+    async def _upload_real(files: list[tuple[str, bytes]]) -> list[SimpleNamespace]:
+        out: list[SimpleNamespace] = []
+        for p, data in files:
+            dst = Path(_norm(p))
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+            out.append(SimpleNamespace(path=p, error=None))
+        return out
+
+    async def _fail_isolated_upload(files: list[tuple[str, bytes]]) -> list[SimpleNamespace]:
+        return [SimpleNamespace(path=p, error="write_failed: killed mid-upload") for p, _ in files]
+
+    def _make_be(fn: Any = None, upload_fn: Any = None) -> Any:
         be = create_autospec(SandboxBackend, instance=True)
         be.normalize_path.side_effect = _norm
         be.aexecute.side_effect = fn or _run_real
+        be.aupload_files.side_effect = upload_fn or _upload_real
         return be
 
     rel_path = "conversations/2026-11-28.md"
@@ -2032,22 +2017,22 @@ async def test_s2_r3_item1_digest_killed_during_copy_leaves_formal_file_intact(
         )
         assert (ws_root / rel_path).read_text(encoding="utf-8") == "FORMAL_V1_INTACT_CONTENT"
 
-        # Force multi-chunk publish and kill mid-copy on chunk 2
+        # Force large-payload isolated publish and fail during upload
         monkeypatch.setattr(render_mod, "_INLINE_DIGEST_B64_LIMIT", 4)
-        monkeypatch.setattr(render_mod, "_PUBLISH_CHUNK_RAW_LIMIT", 6)
-        with pytest.raises(RuntimeError, match="exit_code=137"):
+        with pytest.raises(RuntimeError, match="write_failed: killed mid-upload"):
             await render_mod.write_conversation_file_to_backend(
                 "ws-kill",
                 rel_path,
                 "NEW_V2_LONG_CONTENT_SHOULD_NOT_PARTIALLY_APPEAR",
-                backend=_make_be(_kill_mid_chunk_copy),
+                backend=_make_be(upload_fn=_fail_isolated_upload),
                 write_guard=_make_guard(2, 2),
                 date_et="2026-11-28",
             )
 
         # Formal file MUST remain completely untouched (still full V1 content, never truncated/partial)
         assert (ws_root / rel_path).read_text(encoding="utf-8") == "FORMAL_V1_INTACT_CONTENT"
-        # Retry of (2, 2) succeeds atomically and reaps orphaned hidden temp file
+        assert [p.name for p in (ws_root / "conversations").iterdir()] == ["2026-11-28.md"]
+        # Retry of (2, 2) succeeds cleanly via isolated publish
         await render_mod.write_conversation_file_to_backend(
             "ws-kill",
             rel_path,
@@ -2614,12 +2599,13 @@ async def test_s2_r6_item6_chunked_publish_locked_and_no_readable_sandbox_temp_b
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """S2 R6 Item 6:
-    1. Chunked publish performs version check AND chunk write under the SAME `fcntl.flock`.
-    2. Unpublished body stays in backend private staging; chunked transfer NEVER creates a
-       readable plaintext temp body file in the sandbox workspace or fence dir before commit.
-    3. A delayed stale chunk command arriving AFTER a newer `remove` completed is rejected
-       with exit 42 (`DIGEST_STALE_VERSION`) and creates ZERO files in workspace or fence dir.
+    """S2 R6 Item 6 + Cutover Item 4:
+    1. Large-payload publish performs target fence checks under `fcntl.flock` and never writes
+       workspace plaintext temp files or sandbox-side chunk files.
+    2. Unpublished body stays in backend private staging; interrupted publish leaves zero
+       plaintext temp body files in the workspace or sandbox fence dir.
+    3. Delayed stale begin/commit fence commands arriving AFTER a newer `remove` completed are
+       rejected with exit 42 (`DIGEST_STALE_VERSION`) and create ZERO files.
     """
     import hashlib
     import os
@@ -2627,10 +2613,15 @@ async def test_s2_r6_item6_chunked_publish_locked_and_no_readable_sandbox_temp_b
 
     from src.dalton.conversations import render as render_mod
 
-    # Structural invariant: chunk write happens strictly BEFORE flock unlock in chunk script
-    chunk_src = render_mod._SANDBOX_PUBLISH_CHUNK_SCRIPT
-    assert chunk_src.index("fcntl.flock(lfd, fcntl.LOCK_EX)") < chunk_src.index("os.open(stage_path")
-    assert chunk_src.index("os.fsync(fh.fileno())") < chunk_src.index("fcntl.flock(lfd, fcntl.LOCK_UN)")
+    # Structural invariants: both fence begin and commit scripts check version under flock
+    # and NEVER create workspace plaintext temp files (`tmp_path` / `os.open(tmp_path`).
+    for script in (
+        render_mod._SANDBOX_PUBLISH_FENCE_BEGIN_SCRIPT,
+        render_mod._SANDBOX_PUBLISH_FENCE_COMMIT_SCRIPT,
+    ):
+        assert script.index("fcntl.flock(lfd, fcntl.LOCK_EX)") < script.index("cur_ver, cur_gen = _read_fence_watermark")
+        assert script.index("cur_ver, cur_gen = _read_fence_watermark") < script.index("fcntl.flock(lfd, fcntl.LOCK_UN)")
+        assert "tmp_path" not in script
 
     ws_root = tmp_path / "ws_chunk_r6"
     ws_root.mkdir(parents=True)
@@ -2638,7 +2629,6 @@ async def test_s2_r6_item6_chunked_publish_locked_and_no_readable_sandbox_temp_b
     stage_root.mkdir(parents=True)
     monkeypatch.setattr(render_mod, "_DIGEST_STAGE_ROOT", str(stage_root))
     monkeypatch.setattr(render_mod, "_INLINE_DIGEST_B64_LIMIT", 4)
-    monkeypatch.setattr(render_mod, "_PUBLISH_CHUNK_RAW_LIMIT", 8)
 
     def _norm(rel: str) -> str:
         return rel if rel.startswith("/") else str(ws_root / rel)
@@ -2669,10 +2659,23 @@ async def test_s2_r6_item6_chunked_publish_locked_and_no_readable_sandbox_temp_b
         guard.atomic_db_index_tx.side_effect = _tx
         return guard
 
-    def _make_be(fn: Any = None) -> Any:
+    async def _upload_real(files: list[tuple[str, bytes]]) -> list[SimpleNamespace]:
+        out: list[SimpleNamespace] = []
+        for p, data in files:
+            dst = Path(_norm(p))
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+            out.append(SimpleNamespace(path=p, error=None))
+        return out
+
+    async def _abort_upload(files: list[tuple[str, bytes]]) -> list[SimpleNamespace]:
+        return [SimpleNamespace(path=p, error="aborted_before_write") for p, _ in files]
+
+    def _make_be(fn: Any = None, upload_fn: Any = None) -> Any:
         be = create_autospec(SandboxBackend, instance=True)
         be.normalize_path.side_effect = _norm
         be.aexecute.side_effect = fn or _run_real
+        be.aupload_files.side_effect = upload_fn or _upload_real
         return be
 
     rel_path = "conversations/2026-11-29.md"
@@ -2682,16 +2685,11 @@ async def test_s2_r6_item6_chunked_publish_locked_and_no_readable_sandbox_temp_b
     fence_dir = Path(tempfile.gettempdir()) / f".dalton-digest-fence-{uid}" / fence_key
 
     secret_body = "TOP_SECRET_UNPUBLISHED_CHUNKED_BODY_R6_ITEM6_UNIQUE_999"
-    captured_chunk_cmds: list[str] = []
-    call_idx = 0
+    captured_cmds: list[str] = []
 
-    async def _interrupt_after_chunk_1(cmd: str) -> SimpleNamespace:
-        nonlocal call_idx
-        call_idx += 1
-        captured_chunk_cmds.append(cmd)
-        if call_idx == 1:
-            return await _run_real(cmd)
-        return SimpleNamespace(exit_code=137, output="killed mid-chunk")
+    async def _record_and_run(cmd: str) -> SimpleNamespace:
+        captured_cmds.append(cmd)
+        return await _run_real(cmd)
 
     upsert_spy = create_autospec(render_mod.bulk_upsert_files, return_value=None)
     del_spy = create_autospec(render_mod.delete_file_rows, return_value=None)
@@ -2700,13 +2698,13 @@ async def test_s2_r6_item6_chunked_publish_locked_and_no_readable_sandbox_temp_b
         patch.object(render_mod, "bulk_upsert_files", upsert_spy),
         patch.object(render_mod, "delete_file_rows", del_spy),
     ):
-        # 1. Interrupted chunked publish at v2: chunk 1 ran, chunk 2 was killed
-        with pytest.raises(RuntimeError, match="exit_code=137"):
+        # 1. Interrupted large publish at v2: fence_begin ran, isolated upload aborted
+        with pytest.raises(RuntimeError, match="aborted_before_write"):
             await render_mod.write_conversation_file_to_backend(
                 "ws-chunk-r6",
                 rel_path,
                 secret_body,
-                backend=_make_be(_interrupt_after_chunk_1),
+                backend=_make_be(_record_and_run, _abort_upload),
                 write_guard=_make_guard(2, 2),
                 date_et="2026-11-29",
             )
@@ -2718,8 +2716,10 @@ async def test_s2_r6_item6_chunked_publish_locked_and_no_readable_sandbox_temp_b
                 raw_bytes = p.read_bytes()
                 assert b"TOP_SECRET_UNPUBLISHED" not in raw_bytes
                 assert b"CHUNKED_BODY_R6" not in raw_bytes
+        for cmd in captured_cmds:
+            assert "TOP_SECRET_UNPUBLISHED" not in cmd
 
-        # 2. Newer remove (v3, g3) completes and reaps older staged ciphertext in fence_dir
+        # 2. Newer remove (v3, g3) completes
         await render_mod.remove_conversation_file_from_backend(
             "ws-chunk-r6",
             rel_path,
@@ -2729,15 +2729,134 @@ async def test_s2_r6_item6_chunked_publish_locked_and_no_readable_sandbox_temp_b
         )
         assert list(fence_dir.glob(".stage.*")) == []
 
-        # 3. Replay the delayed stale chunk 1 & chunk 2 commands (v2, g2) AFTER v3 remove ->
-        #    BOTH must be rejected under the lock with exit 42 and create ZERO files!
-        assert len(captured_chunk_cmds) >= 2
-        for stale_cmd in captured_chunk_cmds[:2]:
+        # 3. Replay delayed stale v2 fence command AFTER v3 remove ->
+        #    MUST be rejected under the lock with exit 42 and create ZERO files!
+        assert len(captured_cmds) >= 1
+        for stale_cmd in captured_cmds:
             res = await _run_real(stale_cmd)
             assert res.exit_code == render_mod._SANDBOX_FENCE_EXIT_STALE
             assert "DIGEST_STALE_VERSION" in res.output
         assert not (ws_root / rel_path).exists()
         assert list(fence_dir.glob(".stage.*")) == []
+
+
+@pytest.mark.asyncio
+async def test_cutover_item4_large_publish_isolated_no_workspace_temp_plaintext(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cutover Item 4 (`render.py`): large-payload publish delegates final-file placement to the
+    sandbox-isolated publish interface (`backend.aupload_files`) instead of writing a plaintext
+    temp file inside the workspace and renaming it; only the final file ever appears in workspace."""
+    import hashlib
+    import os
+    import tempfile
+
+    from src.dalton.conversations import render as render_mod
+
+    ws_root = tmp_path / "ws_isolated_publish"
+    ws_root.mkdir(parents=True)
+    stage_root = tmp_path / "backend_stage_isolated_publish"
+    stage_root.mkdir(parents=True)
+    monkeypatch.setattr(render_mod, "_DIGEST_STAGE_ROOT", str(stage_root))
+    monkeypatch.setattr(render_mod, "_INLINE_DIGEST_B64_LIMIT", 4)
+
+    rel_path = "conversations/2026-11-29.md"
+    target_abs = str(ws_root / rel_path)
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    fence_key = hashlib.sha256(os.path.abspath(target_abs).encode("utf-8")).hexdigest()[:24]
+    fence_dir = Path(tempfile.gettempdir()) / f".dalton-digest-fence-{uid}" / fence_key
+
+    def _norm(rel: str) -> str:
+        return rel if rel.startswith("/") else str(ws_root / rel)
+
+    observed_ws_entries: list[list[str]] = []
+    executed_cmds: list[str] = []
+    upload_calls: list[list[tuple[str, bytes]]] = []
+
+    def _snapshot_ws() -> list[str]:
+        if not ws_root.exists():
+            return []
+        return sorted(str(p.relative_to(ws_root)) for p in ws_root.rglob("*") if p.is_file())
+
+    async def _run_real_monitored(cmd: str) -> SimpleNamespace:
+        executed_cmds.append(cmd)
+        observed_ws_entries.append(_snapshot_ws())
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=str(ws_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        observed_ws_entries.append(_snapshot_ws())
+        return SimpleNamespace(
+            exit_code=int(proc.returncode or 0),
+            output=(out_b + err_b).decode("utf-8", errors="replace"),
+        )
+
+    async def _isolated_upload(files: list[tuple[str, bytes]]) -> list[SimpleNamespace]:
+        observed_ws_entries.append(_snapshot_ws())
+        upload_calls.append([(p, bytes(data)) for p, data in files])
+        res: list[SimpleNamespace] = []
+        for p, data in files:
+            dst = Path(_norm(p))
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+            res.append(SimpleNamespace(path=p, error=None))
+        observed_ws_entries.append(_snapshot_ws())
+        return res
+
+    guard = create_autospec(purge_mod._DigestWriteGuard, instance=True)
+    guard.expected_version = 1
+    guard.writer_gen = 1
+    guard.verify_before_file_write.return_value = None
+
+    @asynccontextmanager
+    async def _tx(*, date_et: str = "") -> Any:
+        yield object()
+
+    guard.atomic_db_index_tx.side_effect = _tx
+
+    be = create_autospec(SandboxBackend, instance=True)
+    be.normalize_path.side_effect = _norm
+    be.aexecute.side_effect = _run_real_monitored
+    be.aupload_files.side_effect = _isolated_upload
+
+    body = "# 对话历史纪要\n\nUNIQUE_ISOLATED_PUBLISH_PLAINTEXT_MARKER_42\n" * 4
+    upsert_spy = create_autospec(render_mod.bulk_upsert_files, return_value=None)
+
+    with patch.object(render_mod, "bulk_upsert_files", upsert_spy):
+        await render_mod.write_conversation_file_to_backend(
+            "ws-isolated",
+            rel_path,
+            body,
+            backend=be,
+            write_guard=guard,
+            date_et="2026-11-29",
+        )
+
+    # 1. Isolated upload interface was called once with ONLY the final target path & bytes
+    assert upload_calls == [[(rel_path, body.encode("utf-8"))]]
+
+    # 2. At NO point during publish did ANY temp file appear inside the workspace!
+    for snap in observed_ws_entries:
+        for entry in snap:
+            assert entry == rel_path, f"Unexpected temporary workspace file appeared: {entry}"
+            assert ".digest-publish." not in entry
+            assert ".stage." not in entry
+
+    # 3. Sandbox shell commands and fence dir NEVER carried or stored plaintext body bytes
+    for cmd in executed_cmds:
+        assert "UNIQUE_ISOLATED_PUBLISH_PLAINTEXT_MARKER_42" not in cmd
+    if fence_dir.exists():
+        for p in fence_dir.rglob("*"):
+            if p.is_file():
+                assert b"UNIQUE_ISOLATED_PUBLISH_PLAINTEXT_MARKER_42" not in p.read_bytes()
+
+    # 4. Only the final file exists in workspace with exact content
+    assert _snapshot_ws() == [rel_path]
+    assert (ws_root / rel_path).read_text(encoding="utf-8") == body
 
 
 def test_probe_parser_rejects_abbreviated_env_file_option() -> None:

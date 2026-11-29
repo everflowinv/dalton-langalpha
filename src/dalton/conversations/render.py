@@ -69,7 +69,6 @@ class DigestWriteGuard(Protocol):
 
 
 _INLINE_DIGEST_B64_LIMIT = 65536
-_PUBLISH_CHUNK_RAW_LIMIT = 36864
 # Optional override (used by tests); default None resolves to a private directory
 # under backend-controlled `var/dalton/digest-stage` (0o700, unreachable by any
 # sandbox container/runtime even when sandbox commands run as root).
@@ -80,44 +79,8 @@ _DIGEST_ASYNC_LOCKS: weakref.WeakKeyDictionary[
 
 _SANDBOX_FENCE_EXIT_STALE = 42
 
-def _xor_stream(data: bytes, key: bytes) -> bytes:
-    """Symmetric CTR-mode SHA-256 stream mask used so chunked transfers never write plaintext
-    bytes to disk in the sandbox before the locked atomic commit step."""
-    if not data:
-        return b""
-    out = bytearray()
-    pos = 0
-    ctr = 0
-    total = len(data)
-    while pos < total:
-        blk = hashlib.sha256(key + ctr.to_bytes(8, "big")).digest()
-        chunk = data[pos : pos + 32]
-        n = len(chunk)
-        x = int.from_bytes(chunk, "big") ^ int.from_bytes(blk[:n], "big")
-        out.extend(x.to_bytes(n, "big"))
-        pos += n
-        ctr += 1
-    return bytes(out)
-
-
 _SANDBOX_FENCE_HELPERS = (
     "import fcntl, hashlib, json, os, sys, tempfile\n"
-    "def _xor_stream(data, key):\n"
-    "    if not data:\n"
-    "        return b''\n"
-    "    out = bytearray()\n"
-    "    pos = 0\n"
-    "    ctr = 0\n"
-    "    total = len(data)\n"
-    "    while pos < total:\n"
-    "        blk = hashlib.sha256(key + ctr.to_bytes(8, 'big')).digest()\n"
-    "        chunk = data[pos:pos + 32]\n"
-    "        n = len(chunk)\n"
-    "        x = int.from_bytes(chunk, 'big') ^ int.from_bytes(blk[:n], 'big')\n"
-    "        out.extend(x.to_bytes(n, 'big'))\n"
-    "        pos += n\n"
-    "        ctr += 1\n"
-    "    return bytes(out)\n"
     "def _unlink_quiet(p):\n"
     "    try:\n"
     "        os.unlink(p)\n"
@@ -255,80 +218,54 @@ _SANDBOX_PUBLISH_INLINE_SCRIPT = (
     "sys.stdout.write('DIGEST_PUBLISH_OK\\n')\n"
 )
 
-_SANDBOX_PUBLISH_CHUNK_SCRIPT = (
-    "import base64\n"
-    + _SANDBOX_FENCE_HELPERS
-    + "target, stage_name, mode_flag, b64_cchunk = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
-    "my_ver, my_gen = int(sys.argv[5]), int(sys.argv[6])\n"
+_SANDBOX_PUBLISH_FENCE_BEGIN_SCRIPT = (
+    _SANDBOX_FENCE_HELPERS
+    + "target = sys.argv[1]\n"
+    "my_ver, my_gen = int(sys.argv[2]), int(sys.argv[3])\n"
+    "parent = os.path.dirname(target) or '.'\n"
+    "base = os.path.basename(target)\n"
     "fdir, lock_path, ver_path, intent_path = _fence_paths(target)\n"
-    "stage_path = os.path.join(fdir, stage_name)\n"
-    "cchunk = base64.b64decode(b64_cchunk.encode('ascii'))\n"
     "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
     "try:\n"
     "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
     "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
     "    if my_ver < cur_ver or my_gen < cur_gen:\n"
-    "        _unlink_quiet(stage_path)\n"
     "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
     "        sys.exit(42)\n"
-    "    flags = os.O_WRONLY | ((os.O_CREAT | os.O_EXCL) if mode_flag == 'first' else os.O_APPEND)\n"
-    "    fd = os.open(stage_path, flags, 0o600)\n"
-    "    with os.fdopen(fd, 'wb') as fh:\n"
-    "        fh.write(cchunk)\n"
-    "        fh.flush()\n"
-    "        os.fsync(fh.fileno())\n"
+    "    os.makedirs(parent, exist_ok=True)\n"
+    "    _write_fence_intent(fdir, intent_path, my_ver, my_gen, 'publish')\n"
+    "    _reap_older_tmps(parent, base, my_ver, my_gen)\n"
+    "    _reap_older_staged(fdir, my_ver, my_gen)\n"
     "finally:\n"
     "    try:\n"
     "        fcntl.flock(lfd, fcntl.LOCK_UN)\n"
     "    finally:\n"
     "        os.close(lfd)\n"
+    "sys.stdout.write('DIGEST_FENCE_BEGIN_OK\\n')\n"
 )
 
-_SANDBOX_PUBLISH_COMMIT_SCRIPT = (
-    "import base64\n"
-    + _SANDBOX_FENCE_HELPERS
-    + "target, stage_name, tmp_name, expected_sha, b64_key = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]\n"
-    "my_ver, my_gen = int(sys.argv[6]), int(sys.argv[7])\n"
+_SANDBOX_PUBLISH_FENCE_COMMIT_SCRIPT = (
+    _SANDBOX_FENCE_HELPERS
+    + "target, expected_sha = sys.argv[1], sys.argv[2]\n"
+    "my_ver, my_gen = int(sys.argv[3]), int(sys.argv[4])\n"
     "parent = os.path.dirname(target) or '.'\n"
     "base = os.path.basename(target)\n"
-    "tmp_path = os.path.join(parent, tmp_name)\n"
     "fdir, lock_path, ver_path, intent_path = _fence_paths(target)\n"
-    "stage_path = os.path.join(fdir, stage_name)\n"
-    "enc_key = base64.b64decode(b64_key.encode('ascii'))\n"
     "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
     "try:\n"
     "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
     "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
     "    if my_ver < cur_ver or my_gen < cur_gen:\n"
-    "        _unlink_quiet(stage_path)\n"
-    "        _unlink_quiet(tmp_path)\n"
     "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
     "        sys.exit(42)\n"
-    "    with open(stage_path, 'rb') as sfh:\n"
-    "        cipher_bytes = sfh.read()\n"
-    "    raw = _xor_stream(cipher_bytes, enc_key)\n"
+    "    with open(target, 'rb') as tfh:\n"
+    "        raw = tfh.read()\n"
     "    if hashlib.sha256(raw).hexdigest() != expected_sha:\n"
-    "        raise ValueError('digest staged temp checksum mismatch')\n"
-    "    os.makedirs(parent, exist_ok=True)\n"
-    "    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\n"
-    "    with os.fdopen(fd, 'wb') as fh:\n"
-    "        fh.write(raw)\n"
-    "        fh.flush()\n"
-    "        os.fsync(fh.fileno())\n"
-    "    _write_fence_intent(fdir, intent_path, my_ver, my_gen, 'publish')\n"
-    "    os.chmod(tmp_path, 0o644)\n"
-    "    os.replace(tmp_path, target)\n"
+    "        raise ValueError('digest published file checksum mismatch')\n"
     "    _fsync_dir(parent)\n"
     "    _commit_fence_ver(fdir, ver_path, intent_path, my_ver, my_gen, 'publish')\n"
-    "    _unlink_quiet(stage_path)\n"
-    "    _reap_older_tmps(parent, base, my_ver, my_gen, keep_name=tmp_name)\n"
+    "    _reap_older_tmps(parent, base, my_ver, my_gen)\n"
     "    _reap_older_staged(fdir, my_ver, my_gen)\n"
-    "except SystemExit:\n"
-    "    raise\n"
-    "except Exception:\n"
-    "    _unlink_quiet(tmp_path)\n"
-    "    _unlink_quiet(stage_path)\n"
-    "    raise\n"
     "finally:\n"
     "    try:\n"
     "        fcntl.flock(lfd, fcntl.LOCK_UN)\n"
@@ -580,6 +517,31 @@ async def _exec_digest_sandbox_cmd(backend: Any, cmd: str) -> tuple[int, str]:
     return exit_code, output
 
 
+async def _upload_final_bytes_isolated(
+    backend: Any,
+    *,
+    rel_path: str,
+    md_bytes: bytes,
+) -> None:
+    """Publish final digest bytes directly to ``rel_path`` via the existing backend/host
+    isolated upload interface (``SandboxBackend.aupload_files`` -> ``runtime.upload_file``),
+    without staging or writing plaintext temporary files inside the workspace."""
+    upload_fn = getattr(backend, "aupload_files", None)
+    if not callable(upload_fn):
+        raise RuntimeError(
+            f"Backend {type(backend).__name__} has no isolated publish interface (aupload_files) for {rel_path}"
+        )
+    responses = await upload_fn([(rel_path, md_bytes)])
+    if not isinstance(responses, (list, tuple)) or not responses:
+        raise RuntimeError(
+            f"Isolated digest publish returned no upload result for {rel_path}"
+        )
+    first = responses[0]
+    err = first.get("error") if isinstance(first, dict) else getattr(first, "error", None)
+    if err:
+        raise RuntimeError(f"Isolated digest publish failed for {rel_path}: {err}")
+
+
 async def _publish_final_bytes_to_sandbox(
     backend: Any,
     *,
@@ -589,11 +551,14 @@ async def _publish_final_bytes_to_sandbox(
     writer_gen: int,
     rel_path: str,
 ) -> None:
-    """Publish ONLY the final digest content to a unique hidden temp file in the target's
-    directory (same filesystem) and atomically rename it via ``os.replace``.
+    """Publish ONLY the final digest content with target-side version fencing.
 
-    Never truncates or modifies the formal target file in place; if ``os.replace`` fails
-    (including ``EXDEV``), the hidden temp file is removed and the old formal file remains untouched.
+    - Small inline payloads fit inside one locked atomic sandbox command.
+    - Payloads above ``_INLINE_DIGEST_B64_LIMIT`` never stage chunks or write plaintext
+      temporary files in the workspace: target-side version fencing persists ``intent.json``
+      under ``fcntl.flock``, then the backend's isolated upload interface (``aupload_files``)
+      publishes the final file directly, and the locked commit fence verifies SHA-256 and
+      advances ``ver.json``.
     """
     base = posixpath.basename(target_path) or "digest.md"
     tmp_name = f".{base}.digest-publish.{int(expected_version)}.{int(writer_gen)}.{uuid4().hex[:8]}.tmp"
@@ -628,56 +593,46 @@ async def _publish_final_bytes_to_sandbox(
             )
         return
 
-    # Chunked transfer: mask payload with an ephemeral key kept strictly in backend memory
-    # so zero plaintext bytes or workspace temp files exist in the sandbox until the locked
-    # atomic commit step.
-    enc_key = os.urandom(32)
-    cipher_bytes = _xor_stream(md_bytes, enc_key)
-    stage_name = f".stage.{int(expected_version)}.{int(writer_gen)}.{uuid4().hex[:8]}.bin"
-    chunks = [
-        cipher_bytes[i : i + _PUBLISH_CHUNK_RAW_LIMIT]
-        for i in range(0, len(cipher_bytes), _PUBLISH_CHUNK_RAW_LIMIT)
-    ] or [b""]
-    for idx, raw_chunk in enumerate(chunks):
-        mode_flag = "first" if idx == 0 else "append"
-        b64_cchunk = base64.b64encode(raw_chunk).decode("ascii")
-        chunk_cmd = " ".join(
-            [
-                "python3",
-                "-c",
-                shlex.quote(_SANDBOX_PUBLISH_CHUNK_SCRIPT),
-                shlex.quote(target_path),
-                shlex.quote(stage_name),
-                shlex.quote(mode_flag),
-                shlex.quote(b64_cchunk),
-                shlex.quote(ver_arg),
-                shlex.quote(gen_arg),
-            ]
+    # Large-payload publish: NEVER write plaintext temp files or encrypted chunks in the sandbox.
+    # 1. Lock target fence and persist intent.json (zero body bytes sent to sandbox shell).
+    begin_cmd = " ".join(
+        [
+            "python3",
+            "-c",
+            shlex.quote(_SANDBOX_PUBLISH_FENCE_BEGIN_SCRIPT),
+            shlex.quote(target_path),
+            shlex.quote(ver_arg),
+            shlex.quote(gen_arg),
+        ]
+    )
+    exit_code, output = await _exec_digest_sandbox_cmd(backend, begin_cmd)
+    if exit_code == _SANDBOX_FENCE_EXIT_STALE or "DIGEST_STALE_VERSION" in output:
+        raise StaleDigestWriteError(
+            f"Sandbox target-side fence rejected stale digest publish begin for {rel_path} "
+            f"(version={expected_version}, writer_gen={writer_gen})",
+            file_dirty=False,
         )
-        exit_code, output = await _exec_digest_sandbox_cmd(backend, chunk_cmd)
-        if exit_code == _SANDBOX_FENCE_EXIT_STALE or "DIGEST_STALE_VERSION" in output:
-            raise StaleDigestWriteError(
-                f"Sandbox target-side fence rejected stale digest publish chunk {idx} for {rel_path} "
-                f"(version={expected_version}, writer_gen={writer_gen})",
-                file_dirty=False,
-            )
-        if exit_code != 0:
-            raise RuntimeError(
-                f"Atomic digest publish chunk {idx} failed for {rel_path} "
-                f"(exit_code={exit_code}): {output.strip()[:300]}"
-            )
+    if exit_code != 0:
+        raise RuntimeError(
+            f"Atomic digest publish fence begin failed for {rel_path} "
+            f"(exit_code={exit_code}): {output.strip()[:300]}"
+        )
 
-    b64_key = base64.b64encode(enc_key).decode("ascii")
+    # 2. Publish ONLY the final file directly via the backend/host isolated publish interface.
+    await _upload_final_bytes_isolated(
+        backend,
+        rel_path=rel_path,
+        md_bytes=md_bytes,
+    )
+
+    # 3. Verify final file SHA-256 and commit target fence version under flock.
     commit_cmd = " ".join(
         [
             "python3",
             "-c",
-            shlex.quote(_SANDBOX_PUBLISH_COMMIT_SCRIPT),
+            shlex.quote(_SANDBOX_PUBLISH_FENCE_COMMIT_SCRIPT),
             shlex.quote(target_path),
-            shlex.quote(stage_name),
-            shlex.quote(tmp_name),
             shlex.quote(expected_sha),
-            shlex.quote(b64_key),
             shlex.quote(ver_arg),
             shlex.quote(gen_arg),
         ]
