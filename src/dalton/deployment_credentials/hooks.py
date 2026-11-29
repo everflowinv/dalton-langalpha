@@ -30,6 +30,7 @@ from src.dalton.deployment_credentials.snapshot import (
     build_snapshot,
     get_credential_group,
     get_marketplace_credentials,
+    mark_applied_revision,
     preload_feishu_vault_pair,
     set_active_snapshot,
 )
@@ -312,6 +313,7 @@ def commit_and_notify_boot_loaded(
     commit_dalton_snapshot(state)
     sec_changed = sync_sec_identity_env()
     on_deployment_settings_boot_loaded(exported | sec_changed, rows, state.revision)
+    mark_applied_revision(state.revision)
     return sec_changed
 
 
@@ -342,6 +344,7 @@ async def notify_dalton_refreshed(
     if state is None:
         return
     await on_deployment_settings_refreshed(changed, rows, state.revision)
+    mark_applied_revision(state.revision)
 
 
 async def on_vault_secrets_changed(secret_names: Iterable[str]) -> None:

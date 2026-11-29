@@ -3040,3 +3040,344 @@ class TestBatch2DeploymentCredentials:
             assert res.detail_code == "marketplace_verified"
         else:
             assert res.verdict == "invalid_credentials"
+
+    def test_firecrawl_keep_slot_revision_mismatch_returns_409_instead_of_positional_apply(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Concurrent [A,B,C] -> [B,C,D] rejects stale keep_slot bound to old revision with 409."""
+        client, fake_store = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            rows={
+                "FIRECRAWL_API_KEY": "fc-key-A-0001",
+                "FIRECRAWL_API_KEY_2": "fc-key-B-0002",
+                "FIRECRAWL_API_KEY_3": "fc-key-C-0003",
+            },
+            revision=1,
+        )
+
+        # Initial GET binds slots to revision 1
+        res_get1 = client.get(ENDPOINT)
+        assert res_get1.status_code == 200
+        fc1 = next(f for f in res_get1.json()["fields"] if f["name"] == "FIRECRAWL_API_KEY")
+        assert [(s["slot"], s["revision"]) for s in fc1["slots"]] == [(1, 1), (2, 1), (3, 1)]
+
+        # Admin 2 concurrently updates [A, B, C] -> [B, C, D] at revision 2
+        res_concurrent = client.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 1,
+                "values": {},
+                "key_pools": {
+                    "firecrawl_keys": [
+                        {"keep_slot": 2, "source_revision": 1},
+                        {"keep_slot": 3, "source_revision": 1},
+                        {"value": "fc-key-D-0004"},
+                    ]
+                },
+            },
+        )
+        assert res_concurrent.status_code == 200
+        assert res_concurrent.json()["revision"] == 2
+        assert fake_store.rows["FIRECRAWL_API_KEY"] == "fc-key-B-0002"
+        assert fake_store.rows["FIRECRAWL_API_KEY_2"] == "fc-key-C-0003"
+        assert fake_store.rows["FIRECRAWL_API_KEY_3"] == "fc-key-D-0004"
+
+        # Stale draft attempts to submit rev-1 keep_slot references against rev-2 -> 409 conflict
+        res_stale = client.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 2,
+                "values": {},
+                "key_pools": {
+                    "firecrawl_keys": [
+                        {"keep_slot": 2, "source_revision": 1},
+                        {"keep_slot": 3, "source_revision": 1},
+                        {"value": "fc-key-E-0005"},
+                    ]
+                },
+            },
+        )
+        assert res_stale.status_code == 409
+        body_409 = res_stale.json()
+        assert body_409["code"] == "revision_conflict"
+        assert body_409["setting_name"] == "FIRECRAWL_API_KEY"
+        assert body_409["current_revision"] == 2
+        # Pool in DB must remain untouched [B, C, D]
+        assert fake_store.rows["FIRECRAWL_API_KEY"] == "fc-key-B-0002"
+        assert fake_store.rows["FIRECRAWL_API_KEY_2"] == "fc-key-C-0003"
+        assert fake_store.rows["FIRECRAWL_API_KEY_3"] == "fc-key-D-0004"
+
+        # Re-selecting against current revision 2 succeeds cleanly
+        res_ok = client.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 2,
+                "values": {},
+                "key_pools": {
+                    "firecrawl_keys": [
+                        {"keep_slot": 1, "source_revision": 2},
+                        {"value": "fc-key-E-0005"},
+                    ]
+                },
+            },
+        )
+        assert res_ok.status_code == 200
+        assert res_ok.json()["revision"] == 3
+        assert fake_store.rows["FIRECRAWL_API_KEY"] == "fc-key-B-0002"
+        assert fake_store.rows["FIRECRAWL_API_KEY_2"] == "fc-key-E-0005"
+        assert "FIRECRAWL_API_KEY_3" not in fake_store.rows
+
+    def test_get_search_routing_bocha_and_exa_only_and_custom_search_api(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """GET returns backend-resolved primary search provider (manifest order & custom search_api)."""
+        from src.config import tool_settings
+
+        orig_get_search_api = tool_settings.get_search_api
+
+        # 1. Core default search_api='tavily' with only Bocha and Exa configured -> Bocha wins (manifest order)
+        monkeypatch.setattr(
+            tool_settings,
+            "get_search_api",
+            create_autospec(orig_get_search_api, return_value="tavily"),
+        )
+        client, _ = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            profile="core",
+            rows={
+                "BOCHA_API_KEY": "bocha-test-key-0001",
+                "EXA_API_KEY": "exa-test-key-0001",
+            },
+            revision=2,
+        )
+        res = client.get(ENDPOINT)
+        assert res.status_code == 200
+        routing = res.json()["search_routing"]
+        assert routing["configured_search_api"] == "tavily"
+        assert routing["primary_provider"] == "bocha"
+        assert routing["primary_display_name"] == "Bocha"
+        assert routing["providers"]["bocha"]["status"] == "primary"
+        assert routing["providers"]["bocha"]["primary"] is True
+        assert routing["providers"]["bocha"]["selectable"] is True
+        assert routing["providers"]["exa"]["status"] == "selectable"
+        assert routing["providers"]["exa"]["primary"] is False
+        assert routing["providers"]["exa"]["selectable"] is True
+        assert routing["providers"]["tavily"]["status"] == "standby"
+        assert routing["providers"]["serper"]["status"] == "standby"
+        assert routing["providers"]["parallel"]["status"] == "standby"
+
+        # 2. Custom search_api='exa' with Bocha and Exa configured -> Exa wins
+        monkeypatch.setattr(
+            tool_settings,
+            "get_search_api",
+            create_autospec(orig_get_search_api, return_value="exa"),
+        )
+        res_custom = client.get(ENDPOINT)
+        assert res_custom.status_code == 200
+        routing_custom = res_custom.json()["search_routing"]
+        assert routing_custom["configured_search_api"] == "exa"
+        assert routing_custom["primary_provider"] == "exa"
+        assert routing_custom["providers"]["exa"]["status"] == "primary"
+        assert routing_custom["providers"]["bocha"]["status"] == "selectable"
+
+        # 3. Core with no search keys configured -> primary_provider is None and all standby
+        monkeypatch.setattr(
+            tool_settings,
+            "get_search_api",
+            create_autospec(orig_get_search_api, return_value="tavily"),
+        )
+        client_empty, _ = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            profile="core",
+            rows={},
+            revision=0,
+        )
+        res_empty = client_empty.get(ENDPOINT)
+        assert res_empty.status_code == 200
+        routing_empty = res_empty.json()["search_routing"]
+        assert routing_empty["primary_provider"] is None
+        for p in ("tavily", "serper", "bocha", "exa", "parallel"):
+            assert routing_empty["providers"][p]["status"] == "standby"
+
+    def test_cloud_sandbox_first_web_write_with_existing_computers_requires_rotation_confirm(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Any substantive cloud key write (including .env -> web first write) requires confirmation when cloud computers exist."""
+        client, fake_store = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            profile="core",
+            rows={"SANDBOX_PROVIDER": "docker"},
+            revision=4,
+            cloud_computers={"daytona": 2},
+            yaml_sandbox={"provider": "docker"},
+        )
+
+        # First write to DAYTONA_API_KEY (previously unset in DB, e.g. migrating from .env) -> 409
+        res_409 = client.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 4,
+                "values": {"DAYTONA_API_KEY": "daytona-migrated-key-0001"},
+            },
+        )
+        assert res_409.status_code == 409
+        body_409 = res_409.json()
+        assert body_409["code"] == "cloud_computers_reconnect_at_risk"
+        assert body_409["setting_name"] == "DAYTONA_API_KEY"
+        assert body_409["affected_computers"] == 2
+        assert "DAYTONA_API_KEY" not in fake_store.rows
+
+        # Confirming succeeds and writes the key
+        res_ok = client.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 4,
+                "values": {"DAYTONA_API_KEY": "daytona-migrated-key-0001"},
+                "confirm_cloud_key_rotation": True,
+            },
+        )
+        assert res_ok.status_code == 200
+        assert res_ok.json()["revision"] == 5
+        assert fake_store.rows["DAYTONA_API_KEY"] == "daytona-migrated-key-0001"
+
+        # No-op re-submit of identical value is not a substantive mutation -> succeeds without confirm
+        res_noop = client.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 5,
+                "values": {"DAYTONA_API_KEY": "daytona-migrated-key-0001"},
+            },
+        )
+        assert res_noop.status_code == 200
+        assert res_noop.json()["revision"] == 5
+
+    def test_card_d_boolean_effective_values_core_vs_everflow_defaults_and_env_truthy_forms(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Card D switches return backend-resolved effective_value for Core/Everflow defaults and env truthy forms."""
+        # 1. Core profile defaults (all unset)
+        client_core, _ = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            profile="core",
+            rows={},
+            revision=0,
+        )
+        res_core = client_core.get(ENDPOINT)
+        assert res_core.status_code == 200
+        core_by_name = {f["name"]: f for f in res_core.json()["fields"]}
+        assert core_by_name["DALTON_ARTIFACT_PUBLISHING_ENABLED"]["source"] == "unset"
+        assert core_by_name["DALTON_ARTIFACT_PUBLISHING_ENABLED"]["effective_value"] is True
+        assert core_by_name["DALTON_CAP_COLLEAGUE_SHARING"]["source"] == "unset"
+        assert core_by_name["DALTON_CAP_COLLEAGUE_SHARING"]["effective_value"] is False
+        assert core_by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["source"] == "unset"
+        assert core_by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["effective_value"] is False
+        assert core_by_name["DALTON_BUDGET_GATE"]["source"] == "unset"
+        assert core_by_name["DALTON_BUDGET_GATE"]["effective_value"] is False
+
+        # 2. Everflow profile defaults (all unset)
+        client_ef, _ = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            profile="everflow",
+            rows={},
+            revision=0,
+        )
+        res_ef = client_ef.get(ENDPOINT)
+        assert res_ef.status_code == 200
+        ef_by_name = {f["name"]: f for f in res_ef.json()["fields"]}
+        assert ef_by_name["DALTON_ARTIFACT_PUBLISHING_ENABLED"]["source"] == "unset"
+        assert ef_by_name["DALTON_ARTIFACT_PUBLISHING_ENABLED"]["effective_value"] is False
+        assert ef_by_name["DALTON_CAP_COLLEAGUE_SHARING"]["source"] == "unset"
+        assert ef_by_name["DALTON_CAP_COLLEAGUE_SHARING"]["effective_value"] is True
+        assert ef_by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["source"] == "unset"
+        assert ef_by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["effective_value"] is False
+        assert ef_by_name["DALTON_BUDGET_GATE"]["source"] == "unset"
+        assert ef_by_name["DALTON_BUDGET_GATE"]["effective_value"] is False
+
+        # 3. Non-canonical env truthy forms (ON / YES / yes / 1) resolve to effective_value=True
+        client_env, _ = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            profile="core",
+            env_at_start={
+                "DALTON_CAP_COLLEAGUE_SHARING": "ON",
+                "DALTON_ARTIFACT_PUBLISHING_ENABLED": "YES",
+                "DALTON_COLLEAGUE_DISPATCH_ENABLED": "yes",
+                "DALTON_BUDGET_GATE": "1",
+            },
+            rows={},
+            revision=0,
+        )
+        res_env = client_env.get(ENDPOINT)
+        assert res_env.status_code == 200
+        env_by_name = {f["name"]: f for f in res_env.json()["fields"]}
+        for key in (
+            "DALTON_CAP_COLLEAGUE_SHARING",
+            "DALTON_ARTIFACT_PUBLISHING_ENABLED",
+            "DALTON_COLLEAGUE_DISPATCH_ENABLED",
+            "DALTON_BUDGET_GATE",
+        ):
+            assert env_by_name[key]["source"] == "env"
+            assert env_by_name[key]["readonly"] is True
+            assert env_by_name[key]["effective_value"] is True
+
+    def test_get_reports_pending_apply_and_applied_revision_until_runtime_refresh_confirms(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """GET keeps pending_apply=True and applied_revision<revision until runtime apply finishes."""
+        import asyncio
+
+        client, fake_store = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            profile="core",
+            rows={},
+            revision=0,
+        )
+        # Initial state: rev 0 applied
+        get0 = client.get(ENDPOINT)
+        assert get0.status_code == 200
+        assert get0.json()["revision"] == 0
+        assert get0.json()["applied_revision"] == 0
+        assert get0.json()["pending_apply"] is False
+
+        # Save succeeds in DB but local refresh fails -> PUT returns pending_apply=True
+        monkeypatch.setattr(
+            setup_apply,
+            "refresh",
+            create_autospec(_ORIG_SETUP_REFRESH, side_effect=RuntimeError("deferred")),
+        )
+        put1 = client.put(
+            ENDPOINT,
+            json={"expected_revision": 0, "values": {"BRAND_NAME": "AcmeCore"}},
+        )
+        assert put1.status_code == 200
+        assert put1.json()["revision"] == 1
+        assert put1.json()["pending_apply"] is True
+
+        # Subsequent GET before runtime finishes applying still reports pending_apply=True
+        get1 = client.get(ENDPOINT)
+        assert get1.status_code == 200
+        assert get1.json()["revision"] == 1
+        assert get1.json()["applied_revision"] == 0
+        assert get1.json()["pending_apply"] is True
+
+        # Once runtime refresh hook completes for revision 1, GET clears pending_apply
+        state = dc_hooks.DaltonReadState(
+            revision=1,
+            rows=dict(fake_store.rows),
+            feishu_vault_pair=None,
+            feishu_vault_error=False,
+        )
+        asyncio.run(dc_hooks.notify_dalton_refreshed(state, {"BRAND_NAME"}, fake_store.rows))
+
+        get2 = client.get(ENDPOINT)
+        assert get2.status_code == 200
+        assert get2.json()["revision"] == 1
+        assert get2.json()["applied_revision"] == 1
+        assert get2.json()["pending_apply"] is False

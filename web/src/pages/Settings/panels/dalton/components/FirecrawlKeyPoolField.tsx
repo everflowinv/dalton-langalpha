@@ -24,6 +24,7 @@ const DEFAULT_MAX_WEB_SLOTS = 16;
 interface EditablePoolRow {
   rowId: string;
   keepSlot: number | null;
+  keepSlotRevision: number | null;
   draftValue: string;
 }
 
@@ -71,6 +72,7 @@ function buildRowsFromField(
     return slots.map((s) => ({
       rowId: `saved-${s.slot}-r${revision}-s${seq}`,
       keepSlot: s.slot,
+      keepSlotRevision: s.revision ?? revision,
       draftValue: '',
     }));
   }
@@ -78,6 +80,7 @@ function buildRowsFromField(
     {
       rowId: `empty-1-r${revision}-s${seq}`,
       keepSlot: null,
+      keepSlotRevision: null,
       draftValue: '',
     },
   ];
@@ -105,6 +108,7 @@ export function FirecrawlKeyPoolField({
     buildRowsFromField(field, revision, snapshotSeq),
   );
   const [dirtyBaseRevision, setDirtyBaseRevision] = useState<number | null>(null);
+  const [rebasedNoticeRevision, setRebasedNoticeRevision] = useState<number | null>(null);
   const [probingSlotKey, setProbingSlotKey] = useState<string | null>(null);
   const [probeOutcomes, setProbeOutcomes] = useState<Record<string, SlotProbeOutcome>>({});
   const probeEpochRef = useRef<Record<string, number>>({});
@@ -134,6 +138,7 @@ export function FirecrawlKeyPoolField({
     if (lastPoolSaveSeqRef.current === poolSaveSuccessSeq) return;
     lastPoolSaveSeqRef.current = poolSaveSuccessSeq;
     setDirtyBaseRevision(null);
+    setRebasedNoticeRevision(null);
   }, [poolSaveSuccessSeq]);
 
   // Re-sync rows when a fresh snapshot arrives and there are no pending local edits (or when server is env-locked).
@@ -144,6 +149,7 @@ export function FirecrawlKeyPoolField({
     if (dirtyBaseRevision === null || isEnvLocked) {
       setRows(buildRowsFromField(field, revision, snapshotSeq));
       setDirtyBaseRevision(null);
+      setRebasedNoticeRevision(null);
     }
   }, [snapshotSeq, revision, field, dirtyBaseRevision, isEnvLocked]);
 
@@ -167,17 +173,56 @@ export function FirecrawlKeyPoolField({
     setDirtyBaseRevision((prev) => (prev === null ? revision : prev));
   };
 
-  const isStaleDraft = dirtyBaseRevision !== null && dirtyBaseRevision !== revision;
+  const hasStaleSlotRef = rows.some(
+    (row) => row.keepSlot !== null && row.keepSlotRevision !== revision,
+  );
+  const isStaleDraft =
+    (dirtyBaseRevision !== null && dirtyBaseRevision !== revision) || hasStaleSlotRef;
 
   const handleDiscardDraft = () => {
     abortAllSlotProbes();
     setRows(buildRowsFromField(field, revision, snapshotSeq));
     setDirtyBaseRevision(null);
+    setRebasedNoticeRevision(null);
   };
 
+  // Never remap stale slot references across concurrent pool revisions:
+  // keep only newly entered plaintext keys from the old draft and reset all slot
+  // keep/replace/delete choices to the latest server slots so the admin re-selects explicitly.
   const handleRebaseDraft = () => {
     abortAllSlotProbes();
-    setDirtyBaseRevision(revision);
+    const preservedPlaintextKeys = rows
+      .map((row) => row.draftValue.trim())
+      .filter((val) => val.length > 0);
+    const latestServerRows: EditablePoolRow[] = (field.slots ?? []).map((s) => ({
+      rowId: `saved-${s.slot}-r${revision}-s${snapshotSeq}`,
+      keepSlot: s.slot,
+      keepSlotRevision: s.revision ?? revision,
+      draftValue: '',
+    }));
+    const preservedRows: EditablePoolRow[] = preservedPlaintextKeys.map((val) => {
+      rowCounterRef.current += 1;
+      return {
+        rowId: `preserved-${rowCounterRef.current}-r${revision}`,
+        keepSlot: null,
+        keepSlotRevision: null,
+        draftValue: val,
+      };
+    });
+    const nextRows =
+      latestServerRows.length === 0 && preservedRows.length === 0
+        ? [
+            {
+              rowId: `empty-rebase-r${revision}-s${snapshotSeq}`,
+              keepSlot: null,
+              keepSlotRevision: null,
+              draftValue: '',
+            },
+          ]
+        : [...latestServerRows, ...preservedRows];
+    setRows(nextRows);
+    setDirtyBaseRevision(preservedRows.length > 0 ? revision : null);
+    setRebasedNoticeRevision(revision);
   };
 
   const handleDraftChange = (rowId: string, value: string) => {
@@ -197,6 +242,7 @@ export function FirecrawlKeyPoolField({
       {
         rowId: `added-${rowCounterRef.current}`,
         keepSlot: null,
+        keepSlotRevision: null,
         draftValue: '',
       },
     ]);
@@ -213,6 +259,7 @@ export function FirecrawlKeyPoolField({
           {
             rowId: `empty-${rowCounterRef.current}`,
             keepSlot: null,
+            keepSlotRevision: null,
             draftValue: '',
           },
         ];
@@ -227,20 +274,23 @@ export function FirecrawlKeyPoolField({
       const trimmed = row.draftValue.trim();
       if (trimmed) {
         items.push({ value: trimmed });
-      } else if (row.keepSlot !== null) {
-        items.push({ keep_slot: row.keepSlot });
+      } else if (row.keepSlot !== null && row.keepSlotRevision === revision) {
+        items.push({ keep_slot: row.keepSlot, source_revision: row.keepSlotRevision });
       }
     }
     return items;
   };
 
   const handleSave = () => {
+    if (isStaleDraft) return;
     const items = buildPoolPayload();
+    if (items.length > maxWebSlots) return;
     const targetRev = dirtyBaseRevision ?? revision;
     onSavePool(items, targetRev);
   };
 
   const handleClearAll = () => {
+    if (isStaleDraft) return;
     abortAllSlotProbes();
     const targetRev = dirtyBaseRevision ?? revision;
     onSavePool(null, targetRev);
@@ -248,9 +298,15 @@ export function FirecrawlKeyPoolField({
 
   const handleProbeSlot = async (
     slotKey: string,
-    opts: { savedSlot: number | null; draftValue?: string },
+    opts: { savedSlot: number | null; savedSlotRevision?: number | null; draftValue?: string },
   ) => {
-    const reqRev = dirtyBaseRevision ?? revision;
+    const trimmedDraft = (opts.draftValue ?? '').trim();
+    if (!trimmedDraft && opts.savedSlotRevision !== undefined && opts.savedSlotRevision !== null && opts.savedSlotRevision !== revision) {
+      return;
+    }
+    const reqRev = !trimmedDraft
+      ? (opts.savedSlotRevision ?? revision)
+      : (dirtyBaseRevision ?? revision);
     const reqSeq = snapshotSeq;
     const runEpoch = (probeEpochRef.current[slotKey] ?? 0) + 1;
     probeEpochRef.current[slotKey] = runEpoch;
@@ -270,7 +326,6 @@ export function FirecrawlKeyPoolField({
       probeEpochRef.current[slotKey] === runEpoch && lastSyncSeqRef.current === reqSeq;
 
     try {
-      const trimmedDraft = (opts.draftValue ?? '').trim();
       const res = trimmedDraft
         ? await testDeploymentCredentials(
             'firecrawl_keys',
@@ -323,12 +378,16 @@ export function FirecrawlKeyPoolField({
         ? t('settings:dalton.deploymentCredentials.sourceSaved')
         : t('settings:dalton.deploymentCredentials.sourceUnset');
 
+  const payloadItems = buildPoolPayload();
+  const exceedsWebSlotLimit = payloadItems.length > maxWebSlots;
+
   const canSaveEditable =
     !isEnvLocked &&
     !isStaleDraft &&
+    !exceedsWebSlotLimit &&
     !busy &&
     probingSlotKey === null &&
-    (dirtyBaseRevision !== null || buildPoolPayload().length > 0);
+    (dirtyBaseRevision !== null || payloadItems.length > 0);
 
   return (
     <div className="space-y-3" data-testid="firecrawl-key-pool-section">
@@ -376,9 +435,9 @@ export function FirecrawlKeyPoolField({
         <DaltonInlineNotice tone="warning" testId="firecrawl_keys-stale-draft-notice">
           <div className="space-y-2">
             <div>
-              {t('settings:dalton.deploymentCredentials.staleDraftNotice', {
+              {t('settings:dalton.deploymentCredentials.firecrawlStaleDraftNotice', {
                 current: revision,
-                base: dirtyBaseRevision,
+                base: dirtyBaseRevision ?? revision,
               })}
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -400,12 +459,26 @@ export function FirecrawlKeyPoolField({
                 data-testid="firecrawl_keys-rebase-draft-btn"
                 onClick={handleRebaseDraft}
               >
-                {t('settings:dalton.deploymentCredentials.confirmDraftRebase', {
+                {t('settings:dalton.deploymentCredentials.firecrawlKeepPlaintextDraft', {
                   revision,
                 })}
               </Button>
             </div>
           </div>
+        </DaltonInlineNotice>
+      )}
+
+      {!isEnvLocked && !isStaleDraft && rebasedNoticeRevision !== null && (
+        <DaltonInlineNotice tone="info" testId="firecrawl_keys-rebased-slots-notice">
+          {t('settings:dalton.deploymentCredentials.firecrawlRebasedSlotsNotice', {
+            revision: rebasedNoticeRevision,
+          })}
+        </DaltonInlineNotice>
+      )}
+
+      {!isEnvLocked && exceedsWebSlotLimit && (
+        <DaltonInlineNotice tone="warning" testId="firecrawl_keys-pool-limit-notice">
+          {t('settings:dalton.deploymentCredentials.errPoolSizeExceeded')}
         </DaltonInlineNotice>
       )}
 
@@ -544,6 +617,7 @@ export function FirecrawlKeyPoolField({
                     onClick={() => {
                       void handleProbeSlot(row.rowId, {
                         savedSlot: row.keepSlot,
+                        savedSlotRevision: row.keepSlotRevision,
                         draftValue: row.draftValue,
                       });
                     }}

@@ -331,6 +331,7 @@ describe('DaltonDeploymentCredentialsPanel', () => {
         readonly: false,
         updated_at: null,
         value: 'false',
+        effective_value: false,
       },
     ];
     mocks.fetchMock.mockResolvedValueOnce(
@@ -1140,6 +1141,7 @@ function makeBatch2Fields(
       readonly: false,
       updated_at: null,
       value: null,
+      effective_value: false,
     },
     {
       name: 'DALTON_ARTIFACT_PUBLISHING_ENABLED',
@@ -1158,6 +1160,7 @@ function makeBatch2Fields(
       readonly: false,
       updated_at: null,
       value: null,
+      effective_value: true,
     },
     {
       name: 'DALTON_CAP_COLLEAGUE_SHARING',
@@ -1176,6 +1179,7 @@ function makeBatch2Fields(
       readonly: false,
       updated_at: null,
       value: null,
+      effective_value: false,
     },
     {
       name: 'DALTON_COLLEAGUE_DISPATCH_ENABLED',
@@ -1194,6 +1198,7 @@ function makeBatch2Fields(
       readonly: false,
       updated_at: null,
       value: null,
+      effective_value: false,
     },
     {
       name: 'PLUGIN_MARKETPLACE_URL',
@@ -1482,7 +1487,10 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
         expected_revision: 15,
         values: {},
         key_pools: {
-          firecrawl_keys: [{ keep_slot: 2 }, { value: 'fc-new-key-0003' }],
+          firecrawl_keys: [
+            { keep_slot: 2, source_revision: 15 },
+            { value: 'fc-new-key-0003' },
+          ],
         },
       });
     });
@@ -1641,5 +1649,412 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
         confirm_url_rebind: true,
       });
     });
+  });
+
+  it('Card B Firecrawl pool clears stale slot selections on concurrent [A,B,C]->[B,C,D] change and keeps only newly entered plaintext keys', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const rev10Response = makeResponse({
+      revision: 10,
+      applied_revision: 10,
+      pending_apply: false,
+      fields: makeBatch2Fields({
+        FIRECRAWL_API_KEY: {
+          source: 'saved',
+          readonly: false,
+          configured: true,
+          slot_count: 3,
+          slots: [
+            { slot: 1, key: 'FIRECRAWL_API_KEY', configured: true, revision: 10 },
+            { slot: 2, key: 'FIRECRAWL_API_KEY_2', configured: true, revision: 10 },
+            { slot: 3, key: 'FIRECRAWL_API_KEY_3', configured: true, revision: 10 },
+          ],
+          max_web_slots: 16,
+          env_exceeds_web_limit: false,
+          pool_warning: null,
+        },
+      }),
+    });
+    const rev11Response = makeResponse({
+      revision: 11,
+      applied_revision: 11,
+      pending_apply: false,
+      fields: makeBatch2Fields({
+        FIRECRAWL_API_KEY: {
+          source: 'saved',
+          readonly: false,
+          configured: true,
+          slot_count: 3,
+          slots: [
+            { slot: 1, key: 'FIRECRAWL_API_KEY', configured: true, revision: 11 },
+            { slot: 2, key: 'FIRECRAWL_API_KEY_2', configured: true, revision: 11 },
+            { slot: 3, key: 'FIRECRAWL_API_KEY_3', configured: true, revision: 11 },
+          ],
+          max_web_slots: 16,
+          env_exceeds_web_limit: false,
+          pool_warning: null,
+        },
+      }),
+    });
+    mocks.fetchMock.mockResolvedValueOnce(rev10Response).mockResolvedValue(rev11Response);
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 12,
+      changed: ['FIRECRAWL_API_KEY', 'FIRECRAWL_API_KEY_2', 'FIRECRAWL_API_KEY_3'],
+      pending_apply: false,
+      warnings: [],
+    });
+
+    renderPanel();
+    await screen.findByTestId('firecrawl-key-pool-section');
+
+    // Admin edits based on rev 10 ([A,B,C]): remove slot #1 (A), replace slot #2 with plaintext, add extra plaintext
+    fireEvent.click(screen.getByTestId('firecrawl-remove-slot-1'));
+    fireEvent.change(screen.getByTestId('firecrawl-slot-input-1'), {
+      target: { value: 'fc-replaced-plaintext-01' },
+    });
+    fireEvent.click(screen.getByTestId('firecrawl-add-slot-btn'));
+    fireEvent.change(screen.getByTestId('firecrawl-slot-input-3'), {
+      target: { value: 'fc-added-plaintext-02' },
+    });
+
+    // Server concurrently moved to rev 11 ([B,C,D]); admin refreshes
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await screen.findByTestId('firecrawl_keys-stale-draft-notice');
+    expect(screen.getByTestId('firecrawl-save-pool-btn')).toBeDisabled();
+
+    // Keep draft: clears all rev-10 keep/replace/delete selections, reloads rev-11 slots (#1..#3),
+    // preserves only the 2 newly entered plaintext keys as rows #4 and #5, and shows re-select prompt
+    fireEvent.click(screen.getByTestId('firecrawl_keys-rebase-draft-btn'));
+    await screen.findByTestId('firecrawl_keys-rebased-slots-notice');
+
+    expect(screen.getByTestId('firecrawl-slot-input-1')).toHaveValue('');
+    expect(screen.getByTestId('firecrawl-slot-input-2')).toHaveValue('');
+    expect(screen.getByTestId('firecrawl-slot-input-3')).toHaveValue('');
+    expect(screen.getByTestId('firecrawl-slot-input-4')).toHaveValue('fc-replaced-plaintext-01');
+    expect(screen.getByTestId('firecrawl-slot-input-5')).toHaveValue('fc-added-plaintext-02');
+
+    // Re-select on rev 11 (drop latest slot #3) and save -> every keep_slot binds strictly to rev 11
+    fireEvent.click(screen.getByTestId('firecrawl-remove-slot-3'));
+    fireEvent.click(screen.getByTestId('firecrawl-save-pool-btn'));
+
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 11,
+        values: {},
+        key_pools: {
+          firecrawl_keys: [
+            { keep_slot: 1, source_revision: 11 },
+            { keep_slot: 2, source_revision: 11 },
+            { value: 'fc-replaced-plaintext-01' },
+            { value: 'fc-added-plaintext-02' },
+          ],
+        },
+      });
+    });
+  });
+
+  it('Card B renders backend-resolved primary search provider and member selectability (Bocha + Exa only)', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.fetchMock.mockResolvedValueOnce(
+      makeResponse({
+        revision: 14,
+        fields: makeBatch2Fields({
+          BOCHA_API_KEY: { source: 'saved', configured: true },
+          EXA_API_KEY: { source: 'saved', configured: true },
+        }),
+        search_routing: {
+          configured_search_api: 'tavily',
+          primary_provider: 'bocha',
+          primary_display_name: 'Bocha',
+          providers: {
+            tavily: { display_name: 'Tavily', primary: false, selectable: false, status: 'standby' },
+            serper: { display_name: 'Serper', primary: false, selectable: false, status: 'standby' },
+            bocha: { display_name: 'Bocha', primary: true, selectable: true, status: 'primary' },
+            exa: { display_name: 'Exa', primary: false, selectable: true, status: 'selectable' },
+            parallel: { display_name: 'Parallel', primary: false, selectable: false, status: 'standby' },
+          },
+        },
+      }),
+    );
+
+    renderPanel();
+    await screen.findByTestId('web-search-card');
+
+    expect(screen.getByTestId('web-search-routing-hint')).toHaveTextContent('Bocha');
+    expect(screen.getByTestId('web-search-routing-hint')).toHaveTextContent('tavily');
+    // Bocha is primary per backend manifest resolver even though Exa appears earlier in the form list
+    expect(screen.getByTestId('search-route-badge-BOCHA_API_KEY')).toHaveTextContent('当前默认主搜索');
+    expect(screen.getByTestId('search-route-badge-EXA_API_KEY')).toHaveTextContent('成员可选');
+    expect(screen.getByTestId('search-route-badge-TAVILY_API_KEY')).toHaveTextContent('待配置');
+  });
+
+  it('Card C opens rotation confirmation dialog on first web write when existing cloud computers exist (migrating from .env)', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.fetchMock.mockResolvedValue(
+      makeResponse({
+        revision: 16,
+        existing_cloud_computer_counts: { daytona: 2, e2b: 0 },
+        fields: makeBatch2Fields({
+          DAYTONA_API_KEY: {
+            source: 'unset',
+            readonly: false,
+            configured: false,
+          },
+        }),
+      }),
+    );
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 17,
+      changed: ['DAYTONA_API_KEY'],
+      pending_apply: false,
+      warnings: [],
+    });
+
+    renderPanel();
+    await screen.findByTestId('sandbox-card');
+
+    fireEvent.change(screen.getByTestId('input-DAYTONA_API_KEY'), {
+      target: { value: 'daytona-first-web-write-0001' },
+    });
+    fireEvent.click(screen.getByTestId('save-DAYTONA_API_KEY-btn'));
+
+    const dialog = await screen.findByTestId('cloud-key-rotation-dialog');
+    expect(dialog).toHaveTextContent('2');
+    expect(mocks.updateMock).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId('confirm-cloud-rotation-btn'));
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 16,
+        values: { DAYTONA_API_KEY: 'daytona-first-web-write-0001' },
+        confirm_cloud_key_rotation: true,
+      });
+    });
+  });
+
+  it('Card D renders backend-resolved effective_value across Core/Everflow defaults and env truthy forms while source controls restore-default', async () => {
+    await i18n.changeLanguage('zh-CN');
+    // Core defaults: artifact publishing ON (unset), colleague sharing OFF (unset), budget gate env '1' -> ON
+    mocks.profile = 'core';
+    mocks.fetchMock.mockResolvedValueOnce(
+      makeResponse({
+        profile: 'core',
+        revision: 18,
+        fields: makeBatch2Fields({
+          DALTON_ARTIFACT_PUBLISHING_ENABLED: {
+            source: 'unset',
+            readonly: false,
+            configured: false,
+            value: null,
+            effective_value: true,
+          },
+          DALTON_CAP_COLLEAGUE_SHARING: {
+            source: 'unset',
+            readonly: false,
+            configured: false,
+            value: null,
+            effective_value: false,
+          },
+          DALTON_BUDGET_GATE: {
+            source: 'env',
+            readonly: true,
+            configured: true,
+            value: '1',
+            effective_value: true,
+          },
+        }),
+      }),
+    );
+
+    const { unmount } = renderPanel();
+    await screen.findByTestId('general-policy-card');
+
+    const artifactSwitchCore = screen
+      .getByTestId('switch-row-DALTON_ARTIFACT_PUBLISHING_ENABLED')
+      .querySelector('button[role="switch"]');
+    expect(artifactSwitchCore).toHaveAttribute('aria-checked', 'true');
+    expect(screen.queryByTestId('reset-switch-DALTON_ARTIFACT_PUBLISHING_ENABLED')).not.toBeInTheDocument();
+
+    const sharingSwitchCore = screen
+      .getByTestId('switch-row-DALTON_CAP_COLLEAGUE_SHARING')
+      .querySelector('button[role="switch"]');
+    expect(sharingSwitchCore).toHaveAttribute('aria-checked', 'false');
+
+    const budgetSwitchCore = screen
+      .getByTestId('switch-row-DALTON_BUDGET_GATE')
+      .querySelector('button[role="switch"]');
+    expect(budgetSwitchCore).toHaveAttribute('aria-checked', 'true');
+    expect(budgetSwitchCore).toBeDisabled();
+    expect(screen.queryByTestId('reset-switch-DALTON_BUDGET_GATE')).not.toBeInTheDocument();
+
+    unmount();
+
+    // Everflow defaults: colleague sharing ON (unset), artifact publishing OFF (unset), env 'YES' -> ON, saved -> shows restore-default
+    mocks.profile = 'everflow';
+    mocks.fetchMock.mockResolvedValueOnce(
+      makeResponse({
+        profile: 'everflow',
+        revision: 19,
+        fields: makeBatch2Fields({
+          DALTON_ARTIFACT_PUBLISHING_ENABLED: {
+            source: 'unset',
+            readonly: false,
+            configured: false,
+            value: null,
+            effective_value: false,
+          },
+          DALTON_CAP_COLLEAGUE_SHARING: {
+            source: 'unset',
+            readonly: false,
+            configured: false,
+            value: null,
+            effective_value: true,
+          },
+          DALTON_COLLEAGUE_DISPATCH_ENABLED: {
+            source: 'saved',
+            readonly: false,
+            configured: true,
+            value: 'true',
+            effective_value: true,
+          },
+        }),
+      }),
+    );
+
+    renderPanel();
+    await screen.findByTestId('general-policy-card');
+
+    const artifactSwitchEf = screen
+      .getByTestId('switch-row-DALTON_ARTIFACT_PUBLISHING_ENABLED')
+      .querySelector('button[role="switch"]');
+    expect(artifactSwitchEf).toHaveAttribute('aria-checked', 'false');
+
+    const sharingSwitchEf = screen
+      .getByTestId('switch-row-DALTON_CAP_COLLEAGUE_SHARING')
+      .querySelector('button[role="switch"]');
+    expect(sharingSwitchEf).toHaveAttribute('aria-checked', 'true');
+    expect(screen.queryByTestId('reset-switch-DALTON_CAP_COLLEAGUE_SHARING')).not.toBeInTheDocument();
+
+    const dispatchSwitchEf = screen
+      .getByTestId('switch-row-DALTON_COLLEAGUE_DISPATCH_ENABLED')
+      .querySelector('button[role="switch"]');
+    expect(dispatchSwitchEf).toHaveAttribute('aria-checked', 'true');
+    expect(dispatchSwitchEf).not.toBeDisabled();
+    expect(screen.getByTestId('reset-switch-DALTON_COLLEAGUE_DISPATCH_ENABLED')).toBeInTheDocument();
+  });
+
+  it('keeps pending-apply banner across manual refresh until GET confirms applied_revision reaches target revision', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const initialRes = makeResponse({
+      revision: 24,
+      applied_revision: 24,
+      pending_apply: false,
+      fields: makeBatch2Fields(),
+    });
+    const pendingRes = makeResponse({
+      revision: 25,
+      applied_revision: 24,
+      pending_apply: true,
+      fields: makeBatch2Fields({ BRAND_NAME: { source: 'saved', configured: true, value: 'Acme' } }),
+    });
+    const appliedRes = makeResponse({
+      revision: 25,
+      applied_revision: 25,
+      pending_apply: false,
+      fields: makeBatch2Fields({ BRAND_NAME: { source: 'saved', configured: true, value: 'Acme' } }),
+    });
+    mocks.fetchMock
+      .mockResolvedValueOnce(initialRes)
+      .mockResolvedValueOnce(pendingRes)
+      .mockResolvedValueOnce(pendingRes)
+      .mockResolvedValue(appliedRes);
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 25,
+      changed: ['BRAND_NAME'],
+      pending_apply: true,
+      warnings: ['local_refresh_deferred'],
+    });
+
+    renderPanel();
+    await screen.findByTestId('general-policy-card');
+    expect(screen.queryByTestId('deployment-credentials-pending-apply-banner')).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId('input-BRAND_NAME'), { target: { value: 'Acme' } });
+    fireEvent.click(screen.getByTestId('save-BRAND_NAME-btn'));
+
+    await screen.findByTestId('deployment-credentials-pending-apply-banner');
+    expect(screen.getByTestId('deployment-credentials-pending-apply-badge')).toBeInTheDocument();
+
+    // First manual refresh: server still at applied_revision=24 (< 25) -> banner MUST persist
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await waitFor(() => {
+      expect(mocks.fetchMock).toHaveBeenCalledTimes(3);
+    });
+    expect(screen.getByTestId('deployment-credentials-pending-apply-banner')).toBeInTheDocument();
+    expect(screen.getByTestId('deployment-credentials-pending-apply-badge')).toBeInTheDocument();
+
+    // Second manual refresh: server confirms applied_revision=25 and pending_apply=false -> banner clears
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('deployment-credentials-pending-apply-banner')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('deployment-credentials-pending-apply-badge')).not.toBeInTheDocument();
+  });
+
+  it('Card E APNs private key uses default-masked multiline input, preserves PEM newlines, and clears draft after save', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.fetchMock.mockResolvedValue(
+      makeResponse({
+        revision: 30,
+        applied_revision: 30,
+        pending_apply: false,
+        fields: makeBatch2Fields(),
+      }),
+    );
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 31,
+      changed: ['APNS_KEY_ID', 'APNS_TEAM_ID', 'APNS_PRIVATE_KEY', 'APNS_BUNDLE_IDS'],
+      pending_apply: false,
+      warnings: [],
+    });
+
+    renderPanel();
+    await screen.findByTestId('extensions-push-card');
+
+    fireEvent.click(screen.getByTestId('toggle-apns-section'));
+    const pemInput = screen.getByTestId('input-APNS_PRIVATE_KEY');
+    expect(pemInput.tagName).toBe('TEXTAREA');
+    expect(pemInput).toHaveAttribute('data-masked', 'true');
+
+    // Toggle visibility reveals and hides again
+    fireEvent.click(screen.getByTestId('toggle-apns-private-key-visibility'));
+    expect(pemInput).toHaveAttribute('data-masked', 'false');
+
+    const samplePem =
+      '-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEH\n-----END PRIVATE KEY-----';
+    fireEvent.change(screen.getByTestId('input-APNS_KEY_ID'), { target: { value: 'AB12CD34EF' } });
+    fireEvent.change(screen.getByTestId('input-APNS_TEAM_ID'), { target: { value: '9876543210' } });
+    fireEvent.change(pemInput, { target: { value: samplePem } });
+    fireEvent.change(screen.getByTestId('input-APNS_BUNDLE_IDS'), {
+      target: { value: 'com.example.app' },
+    });
+
+    fireEvent.click(screen.getByTestId('save-apns-btn'));
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 30,
+        values: {
+          APNS_KEY_ID: 'AB12CD34EF',
+          APNS_TEAM_ID: '9876543210',
+          APNS_PRIVATE_KEY: samplePem,
+          APNS_BUNDLE_IDS: 'com.example.app',
+        },
+      });
+    });
+
+    // After save success, draft is cleared and input reverts to masked
+    await waitFor(() => {
+      expect(screen.getByTestId('input-APNS_PRIVATE_KEY')).toHaveValue('');
+    });
+    expect(screen.getByTestId('input-APNS_PRIVATE_KEY')).toHaveAttribute('data-masked', 'true');
   });
 });

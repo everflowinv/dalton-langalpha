@@ -121,6 +121,8 @@ _INITIAL_SNAPSHOT = CredentialSnapshot(
 
 # Single module-level immutable reference replaced atomically after export(rows) or Vault refresh.
 _active_snapshot: CredentialSnapshot = _INITIAL_SNAPSHOT
+# Highest revision that completed boot load or refresh() without error in this worker.
+_applied_revision: int = 0
 
 # Request-scoped detail for the internal Feishu compatibility endpoint so it preserves
 # exact ChannelVaultCredentialError codes without issuing a second Vault DB query.
@@ -132,6 +134,19 @@ _last_feishu_vault_error: contextvars.ContextVar[ChannelVaultCredentialError | N
 def get_active_snapshot() -> CredentialSnapshot:
     """Return the worker's current immutable ``CredentialSnapshot``."""
     return _active_snapshot
+
+
+def get_applied_revision() -> int:
+    """Return the highest deployment settings revision fully applied in this worker."""
+    return _applied_revision
+
+
+def mark_applied_revision(revision: int) -> None:
+    """Record that this worker has completely applied ``revision`` without error."""
+    global _applied_revision
+    rev = int(revision)
+    if rev > _applied_revision:
+        _applied_revision = rev
 
 
 def set_active_snapshot(snapshot: CredentialSnapshot) -> None:
@@ -212,7 +227,9 @@ def update_active_snapshot_vault(
 
 def reset_active_snapshot_for_test() -> None:
     """Reset the worker snapshot to its empty initial state (test helper)."""
+    global _applied_revision
     set_active_snapshot(_INITIAL_SNAPSHOT)
+    _applied_revision = 0
     _last_feishu_vault_error.set(None)
 
 

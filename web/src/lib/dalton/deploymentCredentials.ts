@@ -24,15 +24,31 @@ export type DeploymentRestartKind =
 
 export type CloudSandboxProvider = 'daytona' | 'e2b';
 export type SandboxProviderOption = 'docker' | CloudSandboxProvider;
+export type SearchProviderRouteStatus = 'primary' | 'selectable' | 'standby';
+
+export interface SearchProviderRouteInfo {
+  display_name: string;
+  primary: boolean;
+  selectable: boolean;
+  status: SearchProviderRouteStatus;
+}
+
+export interface SearchRoutingStatus {
+  configured_search_api: string;
+  primary_provider: string | null;
+  primary_display_name: string | null;
+  providers: Record<string, SearchProviderRouteInfo>;
+}
 
 export interface FirecrawlPoolSlotInfo {
   slot: number;
   key: string;
   configured: boolean;
+  revision?: number;
 }
 
 export type FirecrawlKeyPoolItem =
-  | { keep_slot: number }
+  | { keep_slot: number; source_revision?: number }
   | { value: string };
 
 export interface DeploymentSettingField {
@@ -52,6 +68,7 @@ export interface DeploymentSettingField {
   readonly: boolean;
   updated_at: string | null;
   value?: string | null;
+  effective_value?: boolean;
   locked_by_env_key?: string | null;
   value_error?: string | null;
   slot_count?: number;
@@ -64,6 +81,8 @@ export interface DeploymentSettingField {
 export interface DeploymentSettingsResponse {
   profile: DaltonProfile;
   revision: number;
+  applied_revision?: number;
+  pending_apply?: boolean;
   encryption_configured: boolean;
   fields: DeploymentSettingField[];
   redirect_uris: {
@@ -75,6 +94,7 @@ export interface DeploymentSettingsResponse {
   google_redirect_uri_reason: string | null;
   required_cloud_providers?: CloudSandboxProvider[];
   existing_cloud_computer_counts?: Partial<Record<CloudSandboxProvider, number>>;
+  search_routing?: SearchRoutingStatus;
 }
 
 export interface DeploymentSettingsKeyPoolsPayload {

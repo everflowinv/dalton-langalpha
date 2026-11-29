@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState, type CSSProperties } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Check,
@@ -6,6 +6,8 @@ import {
   ChevronRight,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   FlaskConical,
   Monitor,
   ShieldAlert,
@@ -52,6 +54,7 @@ import {
   type ParsedDeploymentSettingsError,
   type ProbeTarget,
   type SandboxProviderOption,
+  type SearchProviderRouteStatus,
 } from '@/lib/dalton/deploymentCredentials';
 import { queryKeys } from '@/lib/queryKeys';
 import { openComputersPanel } from '@/pages/ChatAgent/hooks/computerPanelStore';
@@ -257,6 +260,10 @@ const GOOGLE_CONNECTOR_SWITCH_KEYS: ReadonlySet<string> = new Set([
 function isGoogleConnectorSwitch(field: DeploymentSettingField): boolean {
   return GOOGLE_CONNECTOR_SWITCH_KEYS.has(field.name) || field.section === 'calendar_mail';
 }
+
+const MASKED_TEXTAREA_STYLE: CSSProperties & { WebkitTextSecurity: string } = {
+  WebkitTextSecurity: 'disc',
+};
 
 const SOURCE_TONE: Record<CredentialSource, DaltonStatusTone> = {
   env: 'accent',
@@ -859,6 +866,7 @@ export default function DaltonDeploymentCredentialsPanel() {
   // Card E collapsible groups: plugin_marketplace expanded by default, apns collapsed by default (§5.2.1).
   const [marketplaceOpen, setMarketplaceOpen] = useState(true);
   const [apnsOpen, setApnsOpen] = useState(false);
+  const [apnsPrivateKeyRevealed, setApnsPrivateKeyRevealed] = useState(false);
   const [marketplaceClearTokenOnRebind, setMarketplaceClearTokenOnRebind] = useState(false);
 
   // Confirmation dialogs for cloud sandbox key rotation & plugin marketplace URL rebind.
@@ -942,6 +950,19 @@ export default function DaltonDeploymentCredentialsPanel() {
     retry: false,
   });
 
+  useEffect(() => {
+    if (pendingApplyRevision === null || !settingsQuery.data) return;
+    const appliedRev = settingsQuery.data.applied_revision;
+    const serverPending = settingsQuery.data.pending_apply;
+    if (typeof appliedRev === 'number') {
+      if (appliedRev >= pendingApplyRevision && !serverPending) {
+        setPendingApplyRevision(null);
+      }
+    } else if (serverPending === false) {
+      setPendingApplyRevision(null);
+    }
+  }, [pendingApplyRevision, settingsQuery.data]);
+
   const saveMutation = useMutation({
     mutationFn: (payload: DeploymentSettingsUpdatePayload) =>
       updateDeploymentSettings(payload),
@@ -954,10 +975,18 @@ export default function DaltonDeploymentCredentialsPanel() {
           const grp = FIELD_TO_GROUP[key];
           if (grp) touchedGroups.add(grp);
         }
+        if (touchedGroups.has('apns')) {
+          for (const apnsKey of GROUP_FIELDS.apns) {
+            delete next[apnsKey];
+          }
+        }
         return next;
       });
       if (touchedGroups.has('plugin_marketplace')) {
         setMarketplaceClearTokenOnRebind(false);
+      }
+      if (touchedGroups.has('apns')) {
+        setApnsPrivateKeyRevealed(false);
       }
       if (touchedGroups.size > 0) {
         setDraftBaseRevisions((prev) => {
@@ -1103,10 +1132,7 @@ export default function DaltonDeploymentCredentialsPanel() {
 
   // Batch 2 Card B fields
   const firecrawlField = findField(fields, FIRECRAWL_API_KEY);
-  const firstConfiguredCoreSearchKey =
-    profile === 'core'
-      ? (SEARCH_ENGINE_ITEMS.find((item) => findField(fields, item.key)?.configured)?.key ?? null)
-      : null;
+  const searchRouting = data.search_routing;
 
   // Batch 2 Card C fields
   const sandboxProviderField = findField(fields, SANDBOX_PROVIDER_KEY);
@@ -1122,11 +1148,9 @@ export default function DaltonDeploymentCredentialsPanel() {
   // Batch 2 Card D fields
   const colleagueSharingField = findField(fields, DALTON_CAP_COLLEAGUE_SHARING_KEY);
   const colleagueSharingReady =
-    colleagueSharingField?.value === 'false'
-      ? false
-      : colleagueSharingField?.value === 'true'
-        ? true
-        : hasCapability('colleague_sharing');
+    typeof colleagueSharingField?.effective_value === 'boolean'
+      ? colleagueSharingField.effective_value
+      : hasCapability('colleague_sharing');
 
   // Batch 2 Card E fields
   const marketplaceUrlField = findField(fields, PLUGIN_MARKETPLACE_URL_KEY);
@@ -1190,6 +1214,9 @@ export default function DaltonDeploymentCredentialsPanel() {
     });
     if (group === 'plugin_marketplace') {
       setMarketplaceClearTokenOnRebind(false);
+    }
+    if (group === 'apns') {
+      setApnsPrivateKeyRevealed(false);
     }
     invalidateProbeForGroup(group);
   };
@@ -1434,13 +1461,12 @@ export default function DaltonDeploymentCredentialsPanel() {
     setStatusNotice(null);
     const trimmed = getDraftValue(key).trim();
     if (!trimmed) return;
-    const field = findField(fields, key);
     const existingCount = data.existing_cloud_computer_counts?.[provider] ?? 0;
     const payload: DeploymentSettingsUpdatePayload = {
       expected_revision: draftBaseRevisions[provider] ?? data.revision,
       values: { [key]: trimmed },
     };
-    if (field?.configured && existingCount > 0) {
+    if (existingCount > 0) {
       setPendingCloudRotation({
         provider,
         count: existingCount,
@@ -1661,8 +1687,16 @@ export default function DaltonDeploymentCredentialsPanel() {
   const marketplaceProbe = getProbeResult('plugin_marketplace');
   const marketplaceProbeError = getProbeError('plugin_marketplace');
 
-  const showPendingApplyBanner =
-    pendingApplyRevision !== null && data.revision <= pendingApplyRevision;
+  const serverPendingApply =
+    Boolean(data.pending_apply) ||
+    (typeof data.applied_revision === 'number' && data.applied_revision < data.revision);
+  const localPendingApply =
+    pendingApplyRevision !== null &&
+    (typeof data.applied_revision === 'number'
+      ? data.applied_revision < pendingApplyRevision || Boolean(data.pending_apply)
+      : data.pending_apply !== false);
+  const showPendingApplyBanner = serverPendingApply || localPendingApply;
+  const pendingBannerRevision = Math.max(pendingApplyRevision ?? 0, data.revision);
 
   const renderStaleDraftBanner = (group: EditableGroup) => {
     const baseRev = draftBaseRevisions[group];
@@ -1763,7 +1797,6 @@ export default function DaltonDeploymentCredentialsPanel() {
             <DaltonRefreshButton
               onClick={() => {
                 setStatusNotice(null);
-                setPendingApplyRevision(null);
                 invalidateAllProbes();
                 void settingsQuery.refetch();
               }}
@@ -1810,7 +1843,7 @@ export default function DaltonDeploymentCredentialsPanel() {
               testId="deployment-credentials-pending-apply-banner"
             >
               {t('settings:dalton.deploymentCredentials.pendingApplyBanner', {
-                revision: pendingApplyRevision,
+                revision: pendingBannerRevision,
               })}
             </DaltonInlineNotice>
           </div>
@@ -2356,7 +2389,7 @@ export default function DaltonDeploymentCredentialsPanel() {
           connectorBooleanFields.map((field) => {
             const googleBlocked =
               isGoogleConnectorSwitch(field) && !data.google_redirect_uri_eligible;
-            const checked = field.value === 'true' || field.value === '1';
+            const checked = Boolean(field.effective_value);
             const disabled = field.readonly || googleBlocked || saveMutation.isPending;
             const label = isZh ? field.label_zh : field.label_en;
             return (
@@ -2701,9 +2734,19 @@ export default function DaltonDeploymentCredentialsPanel() {
         >
           <div className="space-y-5">
             <DaltonInlineNotice tone="info" testId="web-search-routing-hint">
-              {profile === 'core'
-                ? t('settings:dalton.deploymentCredentials.searchRoutingHintCore')
-                : t('settings:dalton.deploymentCredentials.searchRoutingHintEverflow')}
+              {searchRouting
+                ? searchRouting.primary_provider
+                  ? t('settings:dalton.deploymentCredentials.searchRoutingHintResolved', {
+                      primary:
+                        searchRouting.primary_display_name || searchRouting.primary_provider,
+                      configured: searchRouting.configured_search_api,
+                    })
+                  : t('settings:dalton.deploymentCredentials.searchRoutingHintNone', {
+                      configured: searchRouting.configured_search_api,
+                    })
+                : profile === 'core'
+                  ? t('settings:dalton.deploymentCredentials.searchRoutingHintCore')
+                  : t('settings:dalton.deploymentCredentials.searchRoutingHintEverflow')}
             </DaltonInlineNotice>
 
             <div className="space-y-4">
@@ -2714,18 +2757,20 @@ export default function DaltonDeploymentCredentialsPanel() {
                 const isProbing = probingTarget === target;
                 const probeRes = getProbeResult(target);
                 const probeErr = getProbeError(target);
-                const isDefaultPrimary =
-                  profile === 'core' && firstConfiguredCoreSearchKey === key;
-                const routeTone: DaltonStatusTone = isDefaultPrimary
-                  ? 'success'
-                  : field.configured
-                    ? 'accent'
-                    : 'neutral';
-                const routeLabel = isDefaultPrimary
-                  ? t('settings:dalton.deploymentCredentials.searchRouteDefaultPrimary')
-                  : field.configured
-                    ? t('settings:dalton.deploymentCredentials.searchRouteSelectable')
-                    : t('settings:dalton.deploymentCredentials.searchRouteStandby');
+                const routeStatus: SearchProviderRouteStatus =
+                  searchRouting?.providers?.[target]?.status ?? 'standby';
+                const routeTone: DaltonStatusTone =
+                  routeStatus === 'primary'
+                    ? 'success'
+                    : routeStatus === 'selectable'
+                      ? 'accent'
+                      : 'neutral';
+                const routeLabel =
+                  routeStatus === 'primary'
+                    ? t('settings:dalton.deploymentCredentials.searchRouteDefaultPrimary')
+                    : routeStatus === 'selectable'
+                      ? t('settings:dalton.deploymentCredentials.searchRouteSelectable')
+                      : t('settings:dalton.deploymentCredentials.searchRouteStandby');
 
                 return (
                   <div
@@ -3211,7 +3256,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                 const field = findField(fields, key);
                 if (!field) return null;
                 const label = isZh ? field.label_zh : field.label_en;
-                const checked = field.value === 'true' || field.value === '1';
+                const checked = Boolean(field.effective_value);
                 const dispatchBlocked =
                   key === DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY && !colleagueSharingReady;
                 const disabled = field.readonly || dispatchBlocked || saveMutation.isPending;
@@ -3534,7 +3579,12 @@ export default function DaltonDeploymentCredentialsPanel() {
               >
                 <button
                   type="button"
-                  onClick={() => setApnsOpen((open) => !open)}
+                  onClick={() =>
+                    setApnsOpen((open) => {
+                      if (open) setApnsPrivateKeyRevealed(false);
+                      return !open;
+                    })
+                  }
                   aria-expanded={apnsOpen}
                   data-testid="toggle-apns-section"
                   className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left"
@@ -3641,10 +3691,40 @@ export default function DaltonDeploymentCredentialsPanel() {
                             ? (apnsPrivateKeyField?.label_zh ?? 'APNs .p8 私钥（PEM）')
                             : (apnsPrivateKeyField?.label_en ?? 'APNs .p8 Private Key (PEM)')}
                         </label>
-                        <FieldStatusBadge
-                          field={apnsPrivateKeyField}
-                          testId={`field-status-${APNS_PRIVATE_KEY_KEY}`}
-                        />
+                        <div className="flex items-center gap-1.5">
+                          {!apnsReadonly && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              disabled={saveMutation.isPending}
+                              onClick={() => setApnsPrivateKeyRevealed((v) => !v)}
+                              aria-pressed={apnsPrivateKeyRevealed}
+                              aria-label={
+                                apnsPrivateKeyRevealed
+                                  ? t('settings:dalton.deploymentCredentials.hideSecret')
+                                  : t('settings:dalton.deploymentCredentials.showSecret')
+                              }
+                              data-testid="toggle-apns-private-key-visibility"
+                              className="h-6 gap-1 px-1.5 text-xs text-[var(--color-text-tertiary)]"
+                            >
+                              {apnsPrivateKeyRevealed ? (
+                                <EyeOff className="h-3.5 w-3.5" />
+                              ) : (
+                                <Eye className="h-3.5 w-3.5" />
+                              )}
+                              <span>
+                                {apnsPrivateKeyRevealed
+                                  ? t('settings:dalton.deploymentCredentials.hideSecret')
+                                  : t('settings:dalton.deploymentCredentials.showSecret')}
+                              </span>
+                            </Button>
+                          )}
+                          <FieldStatusBadge
+                            field={apnsPrivateKeyField}
+                            testId={`field-status-${APNS_PRIVATE_KEY_KEY}`}
+                          />
+                        </div>
                       </div>
                       <Textarea
                         id={`${baseId}-apns-private-key`}
@@ -3659,6 +3739,10 @@ export default function DaltonDeploymentCredentialsPanel() {
                             '-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----',
                           t,
                         })}
+                        autoComplete="off"
+                        spellCheck={false}
+                        style={apnsPrivateKeyRevealed ? undefined : MASKED_TEXTAREA_STYLE}
+                        data-masked={apnsPrivateKeyRevealed ? 'false' : 'true'}
                         className="font-mono text-xs"
                         data-testid="input-APNS_PRIVATE_KEY"
                       />
