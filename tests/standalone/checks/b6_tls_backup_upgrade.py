@@ -355,7 +355,6 @@ def check_init_tls_modes(ctx: _lib.ComposeContext) -> None:
                 "DALTON_EDGE_HTTPS_PORT": "18443",
                 "COMPOSE_FILE": "docker-compose.yml:docker-compose.core.yml:deploy/standalone/docker-compose.tls.yml",
                 "PUBLIC_APP_URL": "https://localhost:18443",
-                "DALTON_INVITE_EMAIL_DOMAIN": "team.dalton.local",
             },
         ),
         (

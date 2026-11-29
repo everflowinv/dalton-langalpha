@@ -5,12 +5,51 @@ export type CredentialSource = 'env' | 'saved' | 'vault_readonly' | 'vault_error
 
 export type DeploymentFieldInputKind =
   | 'secret'
+  | 'secret_list'
   | 'text'
   | 'url'
   | 'boolean'
   | 'boolean_one'
   | 'select'
   | 'textarea';
+
+export type DeploymentRestartKind =
+  | 'none'
+  | 'next_turn'
+  | 'new_sandbox'
+  | 'rebuild_edge'
+  | 'sandbox_hint'
+  | 'gateway_hint'
+  | 'transcription_hint';
+
+export type CloudSandboxProvider = 'daytona' | 'e2b';
+export type SandboxProviderOption = 'docker' | CloudSandboxProvider;
+export type SearchProviderRouteStatus = 'primary' | 'selectable' | 'standby';
+
+export interface SearchProviderRouteInfo {
+  display_name: string;
+  primary: boolean;
+  selectable: boolean;
+  status: SearchProviderRouteStatus;
+}
+
+export interface SearchRoutingStatus {
+  configured_search_api: string;
+  primary_provider: string | null;
+  primary_display_name: string | null;
+  providers: Record<string, SearchProviderRouteInfo>;
+}
+
+export interface FirecrawlPoolSlotInfo {
+  slot: number;
+  key: string;
+  configured: boolean;
+  revision?: number;
+}
+
+export type FirecrawlKeyPoolItem =
+  | { keep_slot: number; source_revision: number }
+  | { value: string };
 
 export interface DeploymentSettingField {
   name: string;
@@ -21,7 +60,7 @@ export interface DeploymentSettingField {
   credential_group: string | null;
   pair_with: string | null;
   input_kind: DeploymentFieldInputKind;
-  requires_restart: string;
+  requires_restart: DeploymentRestartKind | string;
   test_kind: string | null;
   batch: number;
   configured: boolean;
@@ -29,11 +68,21 @@ export interface DeploymentSettingField {
   readonly: boolean;
   updated_at: string | null;
   value?: string | null;
+  effective_value?: boolean;
+  locked_by_env_key?: string | null;
+  value_error?: string | null;
+  slot_count?: number;
+  slots?: FirecrawlPoolSlotInfo[];
+  max_web_slots?: number;
+  env_exceeds_web_limit?: boolean;
+  pool_warning?: string | null;
 }
 
 export interface DeploymentSettingsResponse {
   profile: DaltonProfile;
   revision: number;
+  applied_revision?: number;
+  pending_apply?: boolean;
   encryption_configured: boolean;
   fields: DeploymentSettingField[];
   redirect_uris: {
@@ -43,11 +92,21 @@ export interface DeploymentSettingsResponse {
   feishu_events_url: string;
   google_redirect_uri_eligible: boolean;
   google_redirect_uri_reason: string | null;
+  required_cloud_providers?: CloudSandboxProvider[];
+  existing_cloud_computer_counts?: Partial<Record<CloudSandboxProvider, number>>;
+  search_routing?: SearchRoutingStatus;
+}
+
+export interface DeploymentSettingsKeyPoolsPayload {
+  firecrawl_keys?: FirecrawlKeyPoolItem[] | null;
 }
 
 export interface DeploymentSettingsUpdatePayload {
   expected_revision: number;
   values: Record<string, string | boolean | null>;
+  key_pools?: DeploymentSettingsKeyPoolsPayload;
+  confirm_url_rebind?: boolean;
+  confirm_cloud_key_rotation?: boolean;
 }
 
 export interface DeploymentSettingsUpdateResponse {
@@ -57,7 +116,19 @@ export interface DeploymentSettingsUpdateResponse {
   warnings: string[];
 }
 
-export type ProbeTarget = 'google_oauth' | 'feishu_app';
+export type ProbeTarget =
+  | 'google_oauth'
+  | 'feishu_app'
+  | 'fmp'
+  | 'tavily'
+  | 'serper'
+  | 'exa'
+  | 'bocha'
+  | 'parallel'
+  | 'firecrawl_keys'
+  | 'daytona'
+  | 'e2b'
+  | 'plugin_marketplace';
 
 export type ProbeVerdict =
   | 'valid'
@@ -74,14 +145,30 @@ export interface DeploymentCredentialProbeResponse {
   detail_code: string;
 }
 
+export interface DeploymentValidationErrorItem {
+  setting_name: string;
+  reason: string;
+  provider?: string;
+}
+
 export interface ParsedDeploymentSettingsError {
   status: number | null;
   code: string | null;
   currentRevision?: number;
   settingName?: string;
+  affectedComputers?: number;
   reasons: string[];
+  errors: DeploymentValidationErrorItem[];
   isTimeout: boolean;
   isNetworkError: boolean;
+}
+
+export interface TestDeploymentCredentialsOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  expectedRevision?: number;
+  slot?: number;
+  confirmUrlRebind?: boolean;
 }
 
 export const DEPLOYMENT_SETTINGS_ENDPOINT = '/api/v1/dalton/deployment-settings';
@@ -107,7 +194,7 @@ export async function updateDeploymentSettings(
 export async function testDeploymentCredentials(
   target: ProbeTarget,
   values: Record<string, string | null> = {},
-  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  options: TestDeploymentCredentialsOptions = {},
 ): Promise<DeploymentCredentialProbeResponse> {
   const timeoutMs = options.timeoutMs ?? PROBE_REQUEST_TIMEOUT_MS;
   const ctrl = new AbortController();
@@ -150,10 +237,21 @@ export async function testDeploymentCredentials(
     }, timeoutMs);
   }
 
+  const requestBody: Record<string, unknown> = { target, values };
+  if (options.expectedRevision !== undefined) {
+    requestBody.expected_revision = options.expectedRevision;
+  }
+  if (options.slot !== undefined) {
+    requestBody.slot = options.slot;
+  }
+  if (options.confirmUrlRebind) {
+    requestBody.confirm_url_rebind = true;
+  }
+
   // Share the abort controller so `api.post` cancels active HTTP sends and suppresses late 401 replays.
   const requestPromise = api.post<DeploymentCredentialProbeResponse>(
     `${DEPLOYMENT_SETTINGS_ENDPOINT}/test`,
-    { target, values },
+    requestBody,
     {
       timeout: timeoutMs,
       signal: ctrl.signal,
@@ -183,6 +281,7 @@ export function parseDeploymentSettingsError(err: unknown): ParsedDeploymentSett
       status: null,
       code: null,
       reasons: [],
+      errors: [],
       isTimeout: false,
       isNetworkError: false,
     };
@@ -194,6 +293,7 @@ export function parseDeploymentSettingsError(err: unknown): ParsedDeploymentSett
       status: null,
       code: null,
       reasons: [],
+      errors: [],
       isTimeout,
       isNetworkError,
     };
@@ -213,12 +313,24 @@ export function parseDeploymentSettingsError(err: unknown): ParsedDeploymentSett
   const currentRevision =
     typeof body.current_revision === 'number' ? body.current_revision : undefined;
   const settingName = typeof body.setting_name === 'string' ? body.setting_name : undefined;
+  const affectedComputers =
+    typeof body.affected_computers === 'number' ? body.affected_computers : undefined;
 
   const rawErrors = Array.isArray(body.errors) ? body.errors : [];
   const reasons: string[] = [];
+  const errors: DeploymentValidationErrorItem[] = [];
   for (const item of rawErrors) {
-    if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).reason === 'string') {
-      reasons.push(String((item as Record<string, unknown>).reason));
+    if (item && typeof item === 'object') {
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.reason === 'string') {
+        const reason = String(rec.reason);
+        reasons.push(reason);
+        errors.push({
+          setting_name: typeof rec.setting_name === 'string' ? rec.setting_name : '_body',
+          reason,
+          ...(typeof rec.provider === 'string' ? { provider: rec.provider } : {}),
+        });
+      }
     }
   }
 
@@ -227,7 +339,9 @@ export function parseDeploymentSettingsError(err: unknown): ParsedDeploymentSett
     code,
     currentRevision,
     settingName,
+    affectedComputers,
     reasons,
+    errors,
     isTimeout,
     isNetworkError,
   };

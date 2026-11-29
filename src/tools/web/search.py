@@ -5,14 +5,15 @@ from typing import Optional
 from src.config.tool_settings import get_search_api
 from src.dalton.web_search_spec import (  # DALTON-HOOK(web-search-gemini)
     has_available_search_provider as _dalton_has_available_search_provider,  # DALTON-HOOK(standalone-core)
+    normalize_search_provider_name as _dalton_normalize_search_provider_name,  # DALTON-HOOK(web-search-gemini)
     register_gemini_grounding_search_builder,
     resolve_available_search_provider as _dalton_resolve_available_search_provider,  # DALTON-HOOK(standalone-core)
+    resolve_registered_search_provider as _dalton_resolve_registered_search_provider,  # DALTON-HOOK(web-search-gemini)
 )
 from src.observability import TOOL_PROVIDER
 from src.tools.decorators import create_logged_tool
 from src.tools.web.manifest import (
     CAPABILITY_SEARCH,
-    get_capability,
     providers_with_capability,
 )
 
@@ -89,22 +90,27 @@ def get_web_search_tool(
         depth: Depth level name from the provider's manifest entry. Falls back
             to the provider's default_depth when unset or not offered.
     """
-    default = get_search_api()
-    engine = provider or default
+    default = _dalton_normalize_search_provider_name(get_search_api())  # DALTON-HOOK(web-search-gemini)
+    engine = _dalton_normalize_search_provider_name(provider) or default  # DALTON-HOOK(web-search-gemini)
     # User overrides degrade gracefully — including a manifest entry with no
     # builder yet (e.g. a deployment-edited manifest ahead of the module).
     # A bad deployment default still fails fast below.
-    if engine != default and (
-        get_capability(engine, CAPABILITY_SEARCH) is None
-        or engine not in _PROVIDER_BUILDERS
+    if (  # DALTON-HOOK(web-search-gemini): share provider normalization and runtime registry check with admin GET
+        engine != default
+        and _dalton_resolve_registered_search_provider(
+            engine, builders=_PROVIDER_BUILDERS
+        )[1]
+        is None
     ):
         logger.warning(
             "Unknown search provider %r; falling back to default %r", engine, default
         )
         engine = default
 
-    cap = get_capability(engine, CAPABILITY_SEARCH)
-    if cap is None or engine not in _PROVIDER_BUILDERS:
+    engine, cap = _dalton_resolve_registered_search_provider(  # DALTON-HOOK(web-search-gemini)
+        engine, builders=_PROVIDER_BUILDERS
+    )
+    if cap is None:
         raise ValueError(
             f"Unsupported search engine: {engine}. "
             f"Supported engines: "

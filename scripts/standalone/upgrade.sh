@@ -44,6 +44,7 @@ PROJECT_NAME_ARG=""
 PROJECT_NAME_EXPLICIT=0
 CA_FILE=""
 SKIP_BUILD=0
+UNLOCK_WEB_SETTINGS=0
 BUILD_ARGS=()
 
 usage() {
@@ -64,6 +65,10 @@ Options:
   --ca-file <path>            CA certificate PEM file used to verify HTTPS in custom/auto mode.
   --build-arg <KEY=VAL>       Extra --build-arg passed to `docker compose build` (repeatable).
   --skip-build                Skip `docker compose build` (use when new images are already loaded).
+  --unlock-web-settings       Comment out SANDBOX_PROVIDER, BRAND_NAME, VITE_BRAND_NAME, and
+                              DALTON_TIMEZONE in .env (including unmarked entries) so they can
+                              be managed in the web UI; writes a 0600 backup to
+                              .upgrade-backup/.env.pre-unlock-<timestamp> before rewriting .env.
   -h, --help                  Show this help message.
 EOF
 }
@@ -162,6 +167,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-build)
       SKIP_BUILD=1
+      shift
+      ;;
+    --unlock-web-settings)
+      UNLOCK_WEB_SETTINGS=1
       shift
       ;;
     -h|--help)
@@ -296,6 +305,8 @@ for key in (
     "DB_NAME",
     "DALTON_RESEARCH_HOST_TOKEN",
     "DALTON_RESEARCH_ADMIN_TOKEN",
+    "SANDBOX_PROVIDER",
+    "DALTON_TIMEZONE",
 ):
     seen.add(key)
     print(key)
@@ -355,6 +366,14 @@ PRE_EDGE_TAG=""
 PRE_CRAWLER_TAG=""
 ENV_SNAPSHOT_FILE="${SNAPSHOT_DIR}/.env"
 ENV_SNAPSHOT_SAVED=0
+ENV_PRE_UNLOCK_FILE="${WORK_DIR}/.upgrade-backup/.env.pre-unlock-${UPGRADE_TS}"
+ENV_PRE_UNLOCK_SAVED=0
+ENV_UNLOCK_ATTEMPTED=0
+ENV_REWRITE_SKIPPED=0
+MISSING_RH_TOKENS_MANUAL=""
+CONFIG_SERVICES_LIST=""
+ENV_AUTO_RESTORED=0
+UNLOCKED_WEB_KEYS=""
 ENV_MODIFIED=0
 SNAPSHOT_CREATED=0
 FILES_REPLACED=0
@@ -431,6 +450,9 @@ print_rollback_steps() {
   if [[ "$SNAPSHOT_CREATED" -eq 1 && -d "$SNAPSHOT_DIR" ]]; then
     printf "  Release snapshot   : %s\n" "$SNAPSHOT_DIR" >&2
   fi
+  if [[ "$ENV_AUTO_RESTORED" -eq 1 && -f "$ENV_PRE_UNLOCK_FILE" ]]; then
+    printf "  Pre-unlock .env    : %s (already automatically restored to %s)\n" "$ENV_PRE_UNLOCK_FILE" "$ENV_FILE" >&2
+  fi
 
   if [[ "$MIGRATION_STATE" == "migrated" ]]; then
     printf "  NOTE: Database schema versions changed during migration\n" >&2
@@ -454,10 +476,18 @@ print_rollback_steps() {
 
   printf "  To roll back safely:\n" >&2
   local step_no=1
-  if [[ "$ENV_MODIFIED" -eq 1 && "$ENV_SNAPSHOT_SAVED" -eq 1 && -f "$ENV_SNAPSHOT_FILE" ]]; then
-    printf "    %d. Restore the pre-upgrade .env (before restoring release files and images):\n" "$step_no" >&2
-    printf "         %s && %s\n" "$(fmt_cmd cp "$ENV_SNAPSHOT_FILE" "$ENV_FILE")" "$(fmt_cmd chmod 600 "$ENV_FILE")" >&2
-    step_no=$(( step_no + 1 ))
+  if [[ "$ENV_MODIFIED" -eq 1 && "$ENV_AUTO_RESTORED" -ne 1 ]]; then
+    local manual_env_src=""
+    if [[ "$ENV_PRE_UNLOCK_SAVED" -eq 1 && -f "$ENV_PRE_UNLOCK_FILE" ]]; then
+      manual_env_src="$ENV_PRE_UNLOCK_FILE"
+    elif [[ "$ENV_SNAPSHOT_SAVED" -eq 1 && -f "$ENV_SNAPSHOT_FILE" ]]; then
+      manual_env_src="$ENV_SNAPSHOT_FILE"
+    fi
+    if [[ -n "$manual_env_src" ]]; then
+      printf "    %d. Restore the pre-upgrade .env (before restoring release files and images):\n" "$step_no" >&2
+      printf "         %s && %s\n" "$(fmt_cmd cp "$manual_env_src" "$ENV_FILE")" "$(fmt_cmd chmod 600 "$ENV_FILE")" >&2
+      step_no=$(( step_no + 1 ))
+    fi
   fi
   if [[ "$FILES_REPLACED" -eq 1 && "$SNAPSHOT_CREATED" -eq 1 && -d "$SNAPSHOT_DIR" ]]; then
     local rsync_cmd=(
@@ -527,14 +557,85 @@ print_rollback_steps() {
   printf "=========================================================================\n" >&2
 }
 
+restore_pre_upgrade_env() {
+  local restore_src=""
+  if [[ ( "$ENV_PRE_UNLOCK_SAVED" -eq 1 || "$ENV_UNLOCK_ATTEMPTED" -eq 1 ) && -f "$ENV_PRE_UNLOCK_FILE" ]]; then
+    restore_src="$ENV_PRE_UNLOCK_FILE"
+  elif [[ "$ENV_MODIFIED" -eq 1 && "$ENV_SNAPSHOT_SAVED" -eq 1 && -f "$ENV_SNAPSHOT_FILE" ]]; then
+    restore_src="$ENV_SNAPSHOT_FILE"
+  fi
+  if [[ -n "$restore_src" ]]; then
+    python3 - "$restore_src" "$ENV_FILE" <<'PY' || return 1
+import os
+import shutil
+import stat
+import sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+orig_mode = 0o600
+orig_gid = None
+try:
+    st_info = os.stat(dst_path)
+    orig_mode = stat.S_IMODE(st_info.st_mode)
+    orig_gid = st_info.st_gid
+except OSError:
+    pass
+target_mode = 0o600 if (orig_mode & 0o027) else orig_mode
+tmp_path = f"{dst_path}.tmp-restore-env-{os.getpid()}"
+fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    with os.fdopen(fd, "wb") as out, open(src_path, "rb") as inp:
+        shutil.copyfileobj(inp, out)
+        out.flush()
+        os.fsync(out.fileno())
+    if orig_gid is not None:
+        group_preserved = False
+        try:
+            os.chown(tmp_path, -1, orig_gid)
+            group_preserved = os.stat(tmp_path).st_gid == orig_gid
+        except OSError:
+            group_preserved = False
+        if not group_preserved:
+            target_mode = 0o600
+    os.chmod(tmp_path, target_mode)
+    os.replace(tmp_path, dst_path)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+PY
+    ENV_AUTO_RESTORED=1
+  fi
+  return 0
+}
+
 cleanup() {
   local rc=$?
+  set +e
+  if [[ "$rc" -ne 0 && "$UPGRADE_SUCCEEDED" -ne 1 ]]; then
+    if [[ "$ENV_AUTO_RESTORED" -ne 1 && ( "$ENV_PRE_UNLOCK_SAVED" -eq 1 || ( "$ENV_UNLOCK_ATTEMPTED" -eq 1 && -f "$ENV_PRE_UNLOCK_FILE" ) ) ]]; then
+      restore_pre_upgrade_env
+      local env_restore_rc=$?
+      if [[ "$env_restore_rc" -eq 0 ]]; then
+        warn "Automatically restored ${ENV_FILE} from ${ENV_PRE_UNLOCK_FILE} after upgrade failure."
+      else
+        err "Failed to automatically restore ${ENV_FILE} from ${ENV_PRE_UNLOCK_FILE} (exit ${env_restore_rc}); follow the manual rollback steps below."
+      fi
+    fi
+  fi
   if [[ -n "$STAGE_RELEASE" && -d "$STAGE_RELEASE" ]]; then
     rm -rf "$STAGE_RELEASE"
+    local stage_rm_rc=$?
+    if [[ "$stage_rm_rc" -ne 0 ]]; then
+      warn "Failed to remove temporary staging directory ${STAGE_RELEASE} (exit ${stage_rm_rc}); remove it manually."
+    fi
   fi
   if [[ "$rc" -ne 0 && "$UPGRADE_SUCCEEDED" -ne 1 ]]; then
     print_rollback_steps
   fi
+  return "$rc"
 }
 trap cleanup EXIT
 
@@ -695,12 +796,758 @@ if [[ -f "${WORK_DIR}/scripts/standalone/env_tokens.sh" ]]; then
   source "${WORK_DIR}/scripts/standalone/env_tokens.sh"
 fi
 
+# Release installer-default (or explicitly requested `--unlock-web-settings`) entries for
+# SANDBOX_PROVIDER, BRAND_NAME, VITE_BRAND_NAME, and DALTON_TIMEZONE so they can be
+# managed in the web UI. Always preserves unmarked operator entries in default mode,
+# always preserves all DALTON_INVITE_EMAIL_DOMAIN entries, skips rewriting with a notice
+# when `.env` contains syntax that cannot be parsed safely under Compose quoting/escape
+# rules, and writes a 0600 backup to `.upgrade-backup/.env.pre-unlock-<timestamp>`
+# before rewriting `.env`.
+unlock_web_settings_env() {
+  local env_path="$1" pre_unlock_path="$2" unlock_all="$3"
+  python3 - "$env_path" "$pre_unlock_path" "$unlock_all" <<'PY'
+from __future__ import annotations
+
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+env_path, pre_unlock_path, unlock_all_raw = sys.argv[1], sys.argv[2], sys.argv[3]
+unlock_all = unlock_all_raw == "1"
+
+TARGET_KEYS = (
+    "SANDBOX_PROVIDER",
+    "BRAND_NAME",
+    "VITE_BRAND_NAME",
+    "DALTON_TIMEZONE",
+)
+TARGET_SET = frozenset(TARGET_KEYS)
+LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[=:](.*)$")
+MARKER_RE = re.compile(r"#\s*generated-by:\s*dalton-init-default(?:\s|$)")
+
+
+def _scan_quoted_line(text: str, start: int, quote_char: str) -> tuple[int, bool, bool]:
+    """Scan inside a Compose single- or double-quoted value starting at ``start``.
+
+    Returns ``(close_idx, trailing_backslash, ambiguous_sq_escape)`` where
+    ``close_idx == -1`` means the quoted value continues onto the next line.
+    Any ``\\'`` inside a single-quoted value is flagged as ``ambiguous_sq_escape``
+    so the caller treats the file as not safely parseable and leaves ``.env``
+    unchanged with a NOTICE. Double-quoted values honor backslash escapes
+    (``\\"``, ``\\\\``, etc.).
+    """
+    if quote_char == "'":
+        close_idx = text.find("'", start)
+        if close_idx > start and text[close_idx - 1] == "\\":
+            return -1, False, True
+        return close_idx, False, False
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 < n:
+                i += 2
+                continue
+            return -1, True, False
+        if ch == quote_char:
+            return i, False, False
+        i += 1
+    return -1, False, False
+
+
+def _line_ending(raw: str) -> str:
+    if raw.endswith("\r\n"):
+        return "\r\n"
+    if raw.endswith("\n"):
+        return "\n"
+    return ""
+
+
+orig_bytes = Path(env_path).read_bytes()
+try:
+    text = orig_bytes.decode("utf-8")
+except UnicodeDecodeError:
+    print(
+        f"NOTICE: unlock_web_settings_env skipped {env_path} (file is not valid UTF-8); "
+        "file left unchanged. Manage SANDBOX_PROVIDER, BRAND_NAME, VITE_BRAND_NAME, "
+        "or DALTON_TIMEZONE manually if needed.",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+lines = text.splitlines(keepends=True)
+
+# Collect top-level assignment spans: key -> list of (start_idx, end_idx, has_marker)
+key_spans: dict[str, list[tuple[int, int, bool]]] = {}
+in_quote: str | None = None
+pending_span: tuple[int, str] | None = None
+unsupported_reason: str | None = None
+
+for idx, raw in enumerate(lines):
+    body = raw.rstrip("\r\n")
+    if in_quote is not None:
+        close_idx, trailing_bs, ambiguous_sq = _scan_quoted_line(body, 0, in_quote)
+        if ambiguous_sq:
+            unsupported_reason = (
+                f"line {idx + 1}: backslash before single quote (\\') inside single-quoted value"
+            )
+            break
+        if trailing_bs:
+            unsupported_reason = f"line {idx + 1}: trailing backslash inside quoted value"
+            break
+        if pending_span is not None and pending_span[1] in TARGET_SET:
+            seg = body[:close_idx] if close_idx >= 0 else body
+            if "\\'" in seg:
+                unsupported_reason = (
+                    f"line {idx + 1}: backslash before single quote (\\') in {pending_span[1]} assignment"
+                )
+                break
+        if close_idx >= 0:
+            tail = body[close_idx + 1 :]
+            tail_stripped = tail.lstrip(" \t")
+            if tail_stripped and not tail_stripped.startswith("#"):
+                unsupported_reason = f"line {idx + 1}: trailing content after closing quote"
+                break
+            in_quote = None
+            if pending_span is not None:
+                start_idx, p_key = pending_span
+                if p_key in TARGET_SET:
+                    key_spans.setdefault(p_key, []).append(
+                        (start_idx, idx, bool(MARKER_RE.search(tail)))
+                    )
+                pending_span = None
+        continue
+
+    stripped = body.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    m = LINE_RE.match(body)
+    if not m:
+        unsupported_reason = f"line {idx + 1}: non-assignment or unexpected continuation line"
+        break
+    key, raw_rhs = m.group(1), m.group(2)
+    rest = raw_rhs.lstrip(" \t")
+    if not rest:
+        if key in TARGET_SET:
+            key_spans.setdefault(key, []).append((idx, idx, False))
+        continue
+    if rest[0] in ("'", '"'):
+        quote_char = rest[0]
+        close_idx, trailing_bs, ambiguous_sq = _scan_quoted_line(rest, 1, quote_char)
+        if ambiguous_sq:
+            unsupported_reason = (
+                f"line {idx + 1}: backslash before single quote (\\') inside single-quoted value"
+            )
+            break
+        if trailing_bs:
+            unsupported_reason = f"line {idx + 1}: trailing backslash inside quoted value"
+            break
+        if key in TARGET_SET:
+            seg = rest[1:close_idx] if close_idx >= 0 else rest[1:]
+            if "\\'" in seg:
+                unsupported_reason = (
+                    f"line {idx + 1}: backslash before single quote (\\') in {key} assignment"
+                )
+                break
+        if close_idx >= 0:
+            tail = rest[close_idx + 1 :]
+            tail_stripped = tail.lstrip(" \t")
+            if tail_stripped and not tail_stripped.startswith("#"):
+                unsupported_reason = f"line {idx + 1}: trailing content after closing quote"
+                break
+            if key in TARGET_SET:
+                key_spans.setdefault(key, []).append(
+                    (idx, idx, bool(MARKER_RE.search(tail)))
+                )
+        else:
+            in_quote = quote_char
+            pending_span = (idx, key)
+    elif rest[0] == "`":
+        unsupported_reason = f"line {idx + 1}: backtick-quoted value"
+        break
+    else:
+        if rest.startswith("#"):
+            val_part = ""
+            tail = rest
+        else:
+            m_comment = re.search(r"[ \t]+#", rest)
+            if m_comment:
+                val_part = rest[: m_comment.start()]
+                tail = rest[m_comment.start() :]
+            else:
+                val_part = rest
+                tail = ""
+        if key in TARGET_SET and "\\'" in val_part:
+            unsupported_reason = (
+                f"line {idx + 1}: backslash before single quote (\\') in {key} assignment"
+            )
+            break
+        trimmed = val_part.rstrip(" \t")
+        bs_count = len(trimmed) - len(trimmed.rstrip("\\"))
+        if bs_count % 2 == 1:
+            unsupported_reason = f"line {idx + 1}: trailing backslash line continuation"
+            break
+        if key in TARGET_SET:
+            key_spans.setdefault(key, []).append(
+                (idx, idx, bool(MARKER_RE.search(tail)))
+            )
+
+if unsupported_reason is None and in_quote is not None:
+    start_line = (pending_span[0] + 1) if pending_span is not None else len(lines)
+    unsupported_reason = f"line {start_line}: unclosed {in_quote}-quoted value"
+
+if unsupported_reason is not None:
+    print(
+        f"NOTICE: unlock_web_settings_env skipped {env_path} ({unsupported_reason}); "
+        "file left unchanged. Manage SANDBOX_PROVIDER, BRAND_NAME, VITE_BRAND_NAME, "
+        "or DALTON_TIMEZONE manually if needed.",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+unlocked_keys: list[str] = []
+comment_indices: set[int] = set()
+for key in TARGET_KEYS:
+    spans = key_spans.get(key)
+    if not spans:
+        continue
+    if unlock_all or all(has_marker for _, _, has_marker in spans):
+        unlocked_keys.append(key)
+        for start_idx, end_idx, _ in spans:
+            for line_idx in range(start_idx, end_idx + 1):
+                comment_indices.add(line_idx)
+
+if not unlocked_keys:
+    sys.exit(0)
+
+# 1. Write 0600 pre-unlock backup atomically BEFORE touching .env.
+bak_dir = os.path.dirname(pre_unlock_path)
+if bak_dir:
+    os.makedirs(bak_dir, mode=0o700, exist_ok=True)
+tmp_bak = f"{pre_unlock_path}.tmp-{os.getpid()}"
+fd_bak = os.open(tmp_bak, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    with os.fdopen(fd_bak, "wb") as out:
+        out.write(orig_bytes)
+        out.flush()
+        os.fsync(out.fileno())
+    os.chmod(tmp_bak, 0o600)
+    os.replace(tmp_bak, pre_unlock_path)
+except Exception:
+    try:
+        os.unlink(tmp_bak)
+    except OSError:
+        pass
+    raise
+
+# 2. Rewrite .env atomically commenting out only the released lines.
+new_lines: list[str] = []
+for idx, raw in enumerate(lines):
+    if idx in comment_indices:
+        nl = _line_ending(raw)
+        body = raw[: len(raw) - len(nl)] if nl else raw
+        new_lines.append(f"# unlocked-for-web-settings: {body}{nl}")
+    else:
+        new_lines.append(raw)
+
+st_info = os.stat(env_path)
+orig_mode = stat.S_IMODE(st_info.st_mode)
+orig_gid = st_info.st_gid
+target_mode = 0o600 if (orig_mode & 0o027) else orig_mode
+tmp_env = f"{env_path}.tmp-unlock-{os.getpid()}"
+fd_env = os.open(tmp_env, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    with os.fdopen(fd_env, "w", encoding="utf-8") as out:
+        out.writelines(new_lines)
+        out.flush()
+        os.fsync(out.fileno())
+    group_preserved = False
+    try:
+        os.chown(tmp_env, -1, orig_gid)
+        group_preserved = os.stat(tmp_env).st_gid == orig_gid
+    except OSError:
+        group_preserved = False
+    if not group_preserved:
+        target_mode = 0o600
+    os.chmod(tmp_env, target_mode)
+    os.replace(tmp_env, env_path)
+except Exception:
+    try:
+        os.unlink(tmp_env)
+    except OSError:
+        pass
+    raise
+
+print(" ".join(unlocked_keys))
+PY
+}
+
+eval_compose_env_query() {
+  local env_path="$1" mode="$2" key_arg="${3:-}"
+  env "${ENV_UNSET_ARGS[@]}" python3 - "$env_path" "$mode" "$key_arg" <<'PY'
+from __future__ import annotations
+
+import os
+import re
+import sys
+from pathlib import Path
+
+env_path, mode, key_arg = sys.argv[1], sys.argv[2], sys.argv[3]
+PLACEHOLDER_VALUES = {"langalpha-local-dev-encryption-key"}
+TARGET_KEYS = ("DALTON_RESEARCH_HOST_TOKEN", "DALTON_RESEARCH_ADMIN_TOKEN")
+TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+FALSY_VALUES = frozenset({"0", "false", "no", "off"})
+LINE_RE = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)(\s*[=:])(.*)$")
+BARE_KEY_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:#.*)?$")
+IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _find_matching_brace(text: str, open_idx: int, *, double_quoted: bool) -> int:
+    depth = 1
+    i = open_idx + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if double_quoted and ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "$":
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "{":
+            depth += 1
+            i += 2
+            continue
+        if ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _split_brace_expr(inner: str) -> tuple[str, str, str] | None:
+    m = IDENT_RE.match(inner)
+    if not m:
+        return None
+    name = m.group(0)
+    rest = inner[m.end() :]
+    if not rest:
+        return name, "", ""
+    for op in (":-", "-", ":+", "+", ":?", "?"):
+        if rest.startswith(op):
+            return name, op, rest[len(op) :]
+    return None
+
+
+def _eval_template(
+    text: str,
+    lookup_env: dict[str, str],
+    unconfirmable: set[str],
+    *,
+    double_quoted: bool,
+) -> tuple[str, bool]:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if double_quoted and ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            esc_map = {'"': '"', "\\": "\\", "n": "\n", "r": "\r", "t": "\t", "$": "$"}
+            out.append(esc_map.get(nxt, "\\" + nxt))
+            i += 2
+            continue
+        if ch == "$":
+            if i + 1 < n and text[i + 1] == "$":
+                out.append("$")
+                i += 2
+                continue
+            if i + 1 < n and text[i + 1] == "{":
+                close_idx = _find_matching_brace(text, i + 1, double_quoted=double_quoted)
+                if close_idx == -1:
+                    return "", False
+                inner = text[i + 2 : close_idx]
+                parsed = _split_brace_expr(inner)
+                if parsed is None:
+                    return "", False
+                name, op, arg = parsed
+                if name in unconfirmable:
+                    return "", False
+                is_set = name in lookup_env
+                val = lookup_env.get(name, "")
+                if op == "":
+                    out.append(val)
+                elif op == ":-":
+                    if is_set and val != "":
+                        out.append(val)
+                    else:
+                        arg_val, ok = _eval_template(
+                            arg, lookup_env, unconfirmable, double_quoted=double_quoted
+                        )
+                        if not ok:
+                            return "", False
+                        out.append(arg_val)
+                elif op == "-":
+                    if is_set:
+                        out.append(val)
+                    else:
+                        arg_val, ok = _eval_template(
+                            arg, lookup_env, unconfirmable, double_quoted=double_quoted
+                        )
+                        if not ok:
+                            return "", False
+                        out.append(arg_val)
+                elif op == ":+":
+                    if is_set and val != "":
+                        arg_val, ok = _eval_template(
+                            arg, lookup_env, unconfirmable, double_quoted=double_quoted
+                        )
+                        if not ok:
+                            return "", False
+                        out.append(arg_val)
+                elif op == "+":
+                    if is_set:
+                        arg_val, ok = _eval_template(
+                            arg, lookup_env, unconfirmable, double_quoted=double_quoted
+                        )
+                        if not ok:
+                            return "", False
+                        out.append(arg_val)
+                elif op == ":?":
+                    if is_set and val != "":
+                        out.append(val)
+                    else:
+                        return "", False
+                elif op == "?":
+                    if is_set:
+                        out.append(val)
+                    else:
+                        return "", False
+                i = close_idx + 1
+                continue
+            elif i + 1 < n:
+                m = IDENT_RE.match(text, i + 1)
+                if m:
+                    name = m.group(0)
+                    if name in unconfirmable:
+                        return "", False
+                    out.append(lookup_env.get(name, ""))
+                    i = m.end()
+                    continue
+        out.append(ch)
+        i += 1
+    return "".join(out), True
+
+
+def _find_sq_close(text: str, start: int, *, sq_escape: bool) -> tuple[int, bool]:
+    saw_bs_sq = False
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] == "'":
+            saw_bs_sq = True
+            if sq_escape:
+                i += 2
+                continue
+        if ch == "'":
+            return i, saw_bs_sq
+        i += 1
+    return -1, saw_bs_sq
+
+
+def _find_dq_close(text: str, start: int) -> tuple[int, bool]:
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 < n:
+                i += 2
+                continue
+            return -1, True
+        if ch == '"':
+            return i, False
+        i += 1
+    return -1, False
+
+
+def _eval_dotenv(
+    lines: list[str],
+    base_env: dict[str, str],
+    *,
+    sq_escape: bool,
+) -> tuple[dict[str, str], set[str], bool]:
+    lookup_env = dict(base_env)
+    file_env: dict[str, str] = {}
+    unconfirmable: set[str] = set()
+    saw_bs_sq = False
+    in_quote: str | None = None
+    pending_key: str | None = None
+    pending_parts: list[str] = []
+    pending_unconfirmable = False
+
+    def _commit(key: str, val: str, ok: bool) -> None:
+        if ok:
+            file_env[key] = val
+            lookup_env[key] = val
+            unconfirmable.discard(key)
+        else:
+            file_env.pop(key, None)
+            lookup_env.pop(key, None)
+            unconfirmable.add(key)
+
+    for raw in lines:
+        if in_quote is not None:
+            if in_quote == "'":
+                close_idx, line_bs_sq = _find_sq_close(raw, 0, sq_escape=sq_escape)
+                saw_bs_sq = saw_bs_sq or line_bs_sq
+                if close_idx >= 0:
+                    pending_parts.append(raw[:close_idx])
+                    tail = raw[close_idx + 1 :].lstrip(" \t")
+                    ok = (not pending_unconfirmable) and (not tail or tail.startswith("#"))
+                    if pending_key is not None:
+                        _commit(pending_key, "\n".join(pending_parts), ok)
+                    in_quote = None
+                    pending_key = None
+                    pending_parts = []
+                    pending_unconfirmable = False
+                else:
+                    pending_parts.append(raw)
+            else:
+                close_idx, trailing_bs = _find_dq_close(raw, 0)
+                if trailing_bs:
+                    pending_unconfirmable = True
+                if close_idx >= 0:
+                    pending_parts.append(raw[:close_idx])
+                    tail = raw[close_idx + 1 :].lstrip(" \t")
+                    if pending_unconfirmable or (tail and not tail.startswith("#")):
+                        val, ok = "", False
+                    else:
+                        val, ok = _eval_template(
+                            "\n".join(pending_parts),
+                            lookup_env,
+                            unconfirmable,
+                            double_quoted=True,
+                        )
+                    if pending_key is not None:
+                        _commit(pending_key, val, ok)
+                    in_quote = None
+                    pending_key = None
+                    pending_parts = []
+                    pending_unconfirmable = False
+                else:
+                    pending_parts.append(raw)
+            continue
+
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = LINE_RE.match(raw)
+        if not m:
+            bm = BARE_KEY_RE.match(raw)
+            if bm:
+                bkey = bm.group(1)
+                if bkey in base_env:
+                    _commit(bkey, base_env[bkey], True)
+            continue
+        key = m.group(2)
+        rest = m.group(4).lstrip(" \t")
+        if not rest:
+            _commit(key, "", True)
+        elif rest[0] == "'":
+            close_idx, line_bs_sq = _find_sq_close(rest, 1, sq_escape=sq_escape)
+            saw_bs_sq = saw_bs_sq or line_bs_sq
+            if close_idx < 0:
+                in_quote = "'"
+                pending_key = key
+                pending_parts = [rest[1:]]
+                pending_unconfirmable = False
+            else:
+                tail = rest[close_idx + 1 :].lstrip(" \t")
+                ok = not tail or tail.startswith("#")
+                _commit(key, rest[1:close_idx], ok)
+        elif rest[0] == '"':
+            close_idx, trailing_bs = _find_dq_close(rest, 1)
+            if close_idx < 0:
+                in_quote = '"'
+                pending_key = key
+                pending_parts = [rest[1:]]
+                pending_unconfirmable = trailing_bs
+            else:
+                tail = rest[close_idx + 1 :].lstrip(" \t")
+                if trailing_bs or (tail and not tail.startswith("#")):
+                    _commit(key, "", False)
+                else:
+                    val, ok = _eval_template(
+                        rest[1:close_idx],
+                        lookup_env,
+                        unconfirmable,
+                        double_quoted=True,
+                    )
+                    _commit(key, val, ok)
+        elif rest[0] == "`":
+            _commit(key, "", False)
+        elif rest.startswith("#"):
+            _commit(key, "", True)
+        else:
+            val_part = re.split(r"[ \t]+#", rest, maxsplit=1)[0].rstrip(" \t")
+            bs_count = len(val_part) - len(val_part.rstrip("\\"))
+            if bs_count % 2 == 1:
+                _commit(key, "", False)
+            else:
+                val, ok = _eval_template(
+                    val_part,
+                    lookup_env,
+                    unconfirmable,
+                    double_quoted=False,
+                )
+                _commit(key, val, ok)
+
+    if in_quote is not None and pending_key is not None:
+        _commit(pending_key, "", False)
+
+    return file_env, unconfirmable, saw_bs_sq
+
+
+raw_bytes = Path(env_path).read_bytes()
+try:
+    raw_text = raw_bytes.decode("utf-8")
+except UnicodeDecodeError:
+    if mode == "missing-rh-tokens":
+        print(" ".join(TARGET_KEYS))
+    elif mode == "wiki-enabled":
+        print("enabled")
+    sys.exit(0)
+
+base_env = dict(os.environ)
+lines = raw_text.splitlines()
+env_lit, unc_lit, saw_bs_sq = _eval_dotenv(lines, base_env, sq_escape=False)
+passes = [(env_lit, unc_lit)]
+if saw_bs_sq:
+    env_esc, unc_esc, _ = _eval_dotenv(lines, base_env, sq_escape=True)
+    passes.append((env_esc, unc_esc))
+
+if mode == "missing-rh-tokens":
+    missing: list[str] = []
+    for key in TARGET_KEYS:
+        is_missing = False
+        for f_env, f_unc in passes:
+            if key in f_unc:
+                is_missing = True
+                break
+            val = (f_env.get(key) or "").strip()
+            if not val or val in PLACEHOLDER_VALUES:
+                is_missing = True
+                break
+        if is_missing:
+            missing.append(key)
+    print(" ".join(missing))
+elif mode == "wiki-enabled":
+    def _pass_wiki_enabled(f_env: dict[str, str], f_unc: set[str]) -> bool:
+        if "DALTON_ENABLED" in f_unc or "DALTON_CAP_COMPANY_WIKI" in f_unc:
+            return True
+        if "DALTON_ENABLED" in f_env:
+            if f_env["DALTON_ENABLED"].strip().lower() not in ("1", "true", "yes"):
+                return False
+        if "DALTON_CAP_COMPANY_WIKI" in f_env:
+            cleaned = f_env["DALTON_CAP_COMPANY_WIKI"].strip().lower()
+            if cleaned:
+                if cleaned in TRUTHY_VALUES:
+                    return True
+                if cleaned in FALSY_VALUES:
+                    return False
+                return False
+        return True
+
+    enabled = any(_pass_wiki_enabled(f_env, f_unc) for f_env, f_unc in passes)
+    print("enabled" if enabled else "disabled")
+elif mode == "get-var" and key_arg:
+    vals: list[str] = []
+    ok_all = True
+    for f_env, f_unc in passes:
+        if key_arg in f_unc:
+            ok_all = False
+            break
+        vals.append((f_env.get(key_arg) or "").strip())
+    if ok_all and vals and len(set(vals)) == 1 and vals[0]:
+        sys.stdout.write(vals[0])
+PY
+}
+
+detect_missing_research_host_tokens() {
+  eval_compose_env_query "$1" "missing-rh-tokens"
+}
+
+detect_company_wiki_enabled() {
+  eval_compose_env_query "$1" "wiki-enabled"
+}
+
+resolve_compose_env_var() {
+  local env_path="$1" key="$2" default_val="${3:-}"
+  local val
+  val="$(eval_compose_env_query "$env_path" "get-var" "$key" 2>/dev/null || true)"
+  if [[ -n "$val" ]]; then
+    printf '%s' "$val"
+  else
+    printf '%s' "$default_val"
+  fi
+}
+
+ENV_UNLOCK_ATTEMPTED=1
+set +e
+unlocked_web_keys="$(unlock_web_settings_env "$ENV_FILE" "$ENV_PRE_UNLOCK_FILE" "$UNLOCK_WEB_SETTINGS")"
+unlock_rc=$?
+set -e
+if [[ "$unlock_rc" -eq 2 ]]; then
+  ENV_REWRITE_SKIPPED=1
+elif [[ "$unlock_rc" -ne 0 ]]; then
+  exit "$unlock_rc"
+elif [[ -n "$unlocked_web_keys" ]]; then
+  ENV_PRE_UNLOCK_SAVED=1
+  ENV_MODIFIED=1
+  UNLOCKED_WEB_KEYS="$unlocked_web_keys"
+  ok "Released web-managed .env setting(s): ${UNLOCKED_WEB_KEYS} (pre-unlock backup saved to ${ENV_PRE_UNLOCK_FILE}, mode 0600)."
+fi
+
 # Ensure research-host auth tokens exist in .env for upgrades from pre-Batch-3a installs
 # (shared helper in scripts/standalone/env_tokens.sh: fills missing keys only, mode 600).
-added_rh_tokens="$(ensure_research_host_tokens "$ENV_FILE")"
-if [[ -n "$added_rh_tokens" ]]; then
-  ENV_MODIFIED=1
-  ok "Generated missing research-host token(s) in ${ENV_FILE}: ${added_rh_tokens} (existing values preserved)."
+# When unlock_web_settings_env kept .env untouched due to unsupported syntax, skip all
+# .env rewrites for this upgrade; if the target deployment includes `research-host` with
+# company-wiki enabled and required token(s) are missing, abort BEFORE stopping services
+# or migrating the database so the operator can add them manually first.
+if [[ "$ENV_REWRITE_SKIPPED" -eq 1 ]]; then
+  MISSING_RH_TOKENS_MANUAL="$(detect_missing_research_host_tokens "$ENV_FILE" 2>/dev/null || printf 'DALTON_RESEARCH_HOST_TOKEN DALTON_RESEARCH_ADMIN_TOKEN')"
+  if [[ -n "$MISSING_RH_TOKENS_MANUAL" ]]; then
+    CONFIG_SERVICES_LIST="$(compose_cmd config --services 2>/dev/null || true)"
+    if grep -qx "research-host" <<<"$CONFIG_SERVICES_LIST"; then
+      RH_WIKI_PREFLIGHT="$(detect_company_wiki_enabled "$ENV_FILE" 2>/dev/null || printf 'enabled')"
+      if [[ "$RH_WIKI_PREFLIGHT" == "disabled" ]]; then
+        warn "Skipped automatic .env token backfill because ${ENV_FILE} was left unchanged (company-wiki is disabled; continuing upgrade); manually add missing token(s) if you enable company-wiki later: ${MISSING_RH_TOKENS_MANUAL}."
+      else
+        err "Upgrade aborted BEFORE stopping services or migrating the database: target deployment includes 'research-host' with company-wiki enabled, ${ENV_FILE} was left unchanged due to unrecognized syntax, and required research-host token(s) are missing or unconfirmable: ${MISSING_RH_TOKENS_MANUAL}."
+        err "Manually generate a 64-char hex secret for each missing key (e.g. 'openssl rand -hex 32' or 'python3 -c \"import secrets; print(secrets.token_hex(32))\"'), append '<KEY>=<token>' to ${ENV_FILE} (chmod 600), and re-run upgrade.sh:"
+        for _missing_tok in $MISSING_RH_TOKENS_MANUAL; do
+          err "  ${_missing_tok}=<64-char-hex-token>"
+        done
+        exit 1
+      fi
+    else
+      warn "Skipped automatic .env token backfill because ${ENV_FILE} was left unchanged; manually add missing token(s): ${MISSING_RH_TOKENS_MANUAL}."
+    fi
+  else
+    info "Skipped automatic .env token backfill because ${ENV_FILE} was left unchanged."
+  fi
+else
+  added_rh_tokens="$(ensure_research_host_tokens "$ENV_FILE")"
+  if [[ -n "$added_rh_tokens" ]]; then
+    ENV_MODIFIED=1
+    ok "Generated missing research-host token(s) in ${ENV_FILE}: ${added_rh_tokens} (existing values preserved)."
+  fi
 fi
 # Former setting names are left as they are: the backend accepts them with a warning,
 # and the end of the upgrade tells the operator how to rename them (env_tokens.sh).
@@ -827,53 +1674,6 @@ if len(heads) == 1:
 else:
     sys.exit(1)
 PY
-}
-
-restore_pre_upgrade_env() {
-  if [[ "$ENV_MODIFIED" -eq 1 && "$ENV_SNAPSHOT_SAVED" -eq 1 && -f "$ENV_SNAPSHOT_FILE" ]]; then
-    python3 - "$ENV_SNAPSHOT_FILE" "$ENV_FILE" <<'PY' || return 1
-import os
-import shutil
-import stat
-import sys
-
-src_path, dst_path = sys.argv[1], sys.argv[2]
-orig_mode = 0o600
-orig_gid = None
-try:
-    st_info = os.stat(dst_path)
-    orig_mode = stat.S_IMODE(st_info.st_mode)
-    orig_gid = st_info.st_gid
-except OSError:
-    pass
-target_mode = 0o600 if (orig_mode & 0o027) else orig_mode
-tmp_path = f"{dst_path}.tmp-restore-env-{os.getpid()}"
-fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-try:
-    with os.fdopen(fd, "wb") as out, open(src_path, "rb") as inp:
-        shutil.copyfileobj(inp, out)
-        out.flush()
-        os.fsync(out.fileno())
-    if orig_gid is not None:
-        group_preserved = False
-        try:
-            os.chown(tmp_path, -1, orig_gid)
-            group_preserved = os.stat(tmp_path).st_gid == orig_gid
-        except OSError:
-            group_preserved = False
-        if not group_preserved:
-            target_mode = 0o600
-    os.chmod(tmp_path, target_mode)
-    os.replace(tmp_path, dst_path)
-except Exception:
-    try:
-        os.unlink(tmp_path)
-    except OSError:
-        pass
-    raise
-PY
-  fi
-  return 0
 }
 
 restore_pre_upgrade_files_and_images() {
@@ -1023,7 +1823,7 @@ probe_service_health_once() {
       local rh_port rh_token rh_wiki_state
       rh_port="$(read_env_file_var "$ENV_FILE" "DALTON_RESEARCH_HOST_PORT" "8951")"
       if [[ ! "$rh_port" =~ ^[0-9]+$ ]]; then rh_port=8951; fi
-      rh_token="$(read_env_file_var "$ENV_FILE" "DALTON_RESEARCH_HOST_TOKEN" "")"
+      rh_token="$(resolve_compose_env_var "$ENV_FILE" "DALTON_RESEARCH_HOST_TOKEN" "")"
       # Query the running research-host `/healthz` for its actual effective capability state
       # (never self-parse `DALTON_CAP_*` in bash); run authenticated MCP tools/list ONLY when
       # `company-wiki` is enabled by the running service.
@@ -1131,7 +1931,9 @@ recover_previous_services_after_abort() {
 info "Stopping application services before database migrations (prevents lock contention on hot tables)..."
 MIG_DB_USER="$(read_env_file_var "$ENV_FILE" "DB_USER" "postgres")"
 MIG_DB_NAME="$(read_env_file_var "$ENV_FILE" "DB_NAME" "postgres")"
-CONFIG_SERVICES_LIST="$(compose_cmd config --services 2>/dev/null || true)"
+if [[ -z "$CONFIG_SERVICES_LIST" ]]; then
+  CONFIG_SERVICES_LIST="$(compose_cmd config --services 2>/dev/null || true)"
+fi
 STOP_BEFORE_MIGRATE_SERVICES=()
 for candidate_svc in channel-gateway backend crawler; do
   if grep -qx "$candidate_svc" <<<"$CONFIG_SERVICES_LIST"; then
@@ -1400,6 +2202,9 @@ printf "\n== Upgrade Complete ==\n"
 printf "  Release SHA      : %s -> %s\n" "${PREV_RELEASE_SHA:-unknown}" "${NEW_RELEASE_SHA:-unknown}"
 printf "  Pre-upgrade bak  : %s\n" "$PRE_UPGRADE_BACKUP"
 printf "  Release snapshot : %s\n" "$SNAPSHOT_DIR"
+if [[ "$ENV_PRE_UNLOCK_SAVED" -eq 1 ]]; then
+  printf "  Pre-unlock .env  : %s\n" "$ENV_PRE_UNLOCK_FILE"
+fi
 printf "  Pre-upgrade tags : backend=%s edge=%s crawler=%s\n" \
   "${PRE_BACKEND_TAG:-none}" "${PRE_EDGE_TAG:-none}" "${PRE_CRAWLER_TAG:-none}"
 printf "  Schema versions  : upstream=%s, dalton=%s\n" "$UPSTREAM_VER" "$DALTON_VER"
@@ -1407,6 +2212,12 @@ printf "  Edge TLS mode    : %s\n" "$TLS_MODE"
 printf "\n  Next steps:\n"
 printf "  - Verify running containers: %s\n" "$(fmt_cmd docker compose "${COMPOSE_PRINT_ARGS[@]}" ps)"
 printf "  - Keep %s and %s until you confirm normal operation.\n" "$PRE_UPGRADE_BACKUP" "$SNAPSHOT_DIR"
+if [[ "$ENV_PRE_UNLOCK_SAVED" -eq 1 ]]; then
+  printf "  - Released .env keys (%s) for web UI management; pre-unlock backup kept at %s (mode 0600) for manual rollback.\n" "$UNLOCKED_WEB_KEYS" "$ENV_PRE_UNLOCK_FILE"
+fi
+if [[ "$ENV_REWRITE_SKIPPED" -eq 1 && -n "$MISSING_RH_TOKENS_MANUAL" ]]; then
+  printf "  - %s was left unchanged due to unsupported syntax; manually add missing token(s): %s\n" "$ENV_FILE" "$MISSING_RH_TOKENS_MANUAL"
+fi
 if declare -F detect_renamed_env_keys >/dev/null 2>&1; then
   REMAINING_LEGACY_KEYS="$(detect_renamed_env_keys "$ENV_FILE" 2>/dev/null || true)"
   if [[ -n "$REMAINING_LEGACY_KEYS" ]]; then

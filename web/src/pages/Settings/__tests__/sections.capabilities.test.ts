@@ -333,6 +333,9 @@ describe('Settings sections & search capability gating', () => {
     const coreCredText = settingSearchText(credEntry!, tZh, coreAdminCtx).toLowerCase();
     expect(coreCredText).toContain('google');
     expect(coreCredText).toContain('集成凭据');
+    expect(coreCredText).toContain('firecrawl');
+    expect(coreCredText).toContain('daytona');
+    expect(coreCredText).toContain('插件市场');
     for (const forbidden of ['飞书', 'feishu', '微信', 'weixin', 'wechat', 'discord', 'everflow']) {
       expect(coreCredText).not.toContain(forbidden);
     }

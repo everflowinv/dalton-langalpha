@@ -37,6 +37,7 @@ from src.dalton.deployment_credentials.redirect_uri import google_redirect_uri_e
 from src.dalton.deployment_credentials.snapshot import (
     CredentialSource,
     _evaluate_sec_identity_from_env,
+    get_applied_revision,
     locked_env_key_for_group,
     preload_feishu_vault_pair,
     resolve_firecrawl_key_pool,
@@ -52,13 +53,20 @@ from src.dalton.deployment_credentials.store import (
     validate_marketplace_url,
     write_settings,
 )
+from src.dalton.deployment_credentials.worker_status import aggregate_worker_applied_state
 from src.dalton.integrations.constants import (
     build_feishu_integration_events_url,
     build_integration_redirect_uri,
 )
-from src.dalton.profile import resolve_profile
-from src.dalton.settings import get_dalton_public_app_url, is_dalton_enabled
+from src.dalton.profile import DeploymentProfile, resolve_profile
+from src.dalton.settings import (
+    get_dalton_public_app_url,
+    is_dalton_enabled,
+    resolve_runtime_boolean_setting,
+)
+from src.dalton.web_search_spec import resolve_deployment_search_routing
 from src.server.database.encryption import encryption_configured
+from src.server.services.setup_settings import apply as setup_apply
 from src.server.services.setup_settings import environment as setup_env
 
 logger = logging.getLogger(__name__)
@@ -227,6 +235,7 @@ def _resolve_field_view(
     updated_at_map: Mapping[str, datetime],
     feishu_vault_pair: Mapping[str, str] | None,
     feishu_vault_error: bool,
+    profile: DeploymentProfile,
 ) -> dict[str, Any]:
     """Build the redacted API view for one deployment setting field."""
     at_start = setup_env._snapshot()
@@ -268,7 +277,7 @@ def _resolve_field_view(
             "updated_at": ts.isoformat() if isinstance(ts, datetime) else None,
             "slot_count": pool.slot_count,
             "slots": [
-                {"slot": idx, "key": slot_key, "configured": True}
+                {"slot": idx, "key": slot_key, "configured": True, "revision": revision}
                 for idx, slot_key in enumerate(pool.slot_keys, start=1)
             ],
             "max_web_slots": MAX_FIRECRAWL_WEB_POOL_SIZE,
@@ -368,6 +377,12 @@ def _resolve_field_view(
         entry["value"] = (
             None if (source == "vault_error" or value_error is not None) else effective_val
         )
+    if spec.input_kind in ("boolean", "boolean_one"):
+        entry["effective_value"] = resolve_runtime_boolean_setting(
+            spec.name,
+            input_kind=spec.input_kind,
+            profile=profile,
+        )
     return entry
 
 
@@ -380,6 +395,8 @@ async def get_deployment_settings_endpoint(
     profile = resolve_profile()
     revision, saved_rows, updated_at_map = await read_settings_snapshot_detailed()
     feishu_vault_pair, feishu_vault_error = await preload_feishu_vault_pair(saved_rows)
+    at_start = setup_env._snapshot()
+    current_env = _build_merged_env_for_validation(saved_rows, at_start)
 
     fields = [
         _resolve_field_view(
@@ -389,16 +406,24 @@ async def get_deployment_settings_endpoint(
             updated_at_map=updated_at_map,
             feishu_vault_pair=feishu_vault_pair,
             feishu_vault_error=feishu_vault_error,
+            profile=profile,
         )
         for spec in get_field_specs(profile=profile)
     ]
 
     public_url = get_dalton_public_app_url()
     google_eligible, google_reason = google_redirect_uri_eligible(public_url)
+    applied_revision, any_worker_unapplied = await aggregate_worker_applied_state(
+        local_applied_revision=get_applied_revision(),
+        local_unapplied=bool(setup_apply._unapplied),
+    )
+    pending_apply = bool(applied_revision < revision or any_worker_unapplied)
 
     content: dict[str, Any] = {
         "profile": profile.value,
         "revision": revision,
+        "applied_revision": applied_revision,
+        "pending_apply": pending_apply,
         "encryption_configured": encryption_configured(),
         "fields": fields,
         "redirect_uris": {
@@ -411,13 +436,14 @@ async def get_deployment_settings_endpoint(
     }
 
     if dc_catalog.DEFAULT_MAX_BATCH >= 2:
-        at_start = setup_env._snapshot()
-        current_env = _build_merged_env_for_validation(saved_rows, at_start)
         content["required_cloud_providers"] = list(
             compute_required_cloud_providers(current_env)
         )
         content["existing_cloud_computer_counts"] = (
             await read_existing_cloud_computer_counts()
+        )
+        content["search_routing"] = resolve_deployment_search_routing(
+            profile=profile,
         )
 
     return JSONResponse(

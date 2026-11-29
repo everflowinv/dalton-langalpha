@@ -846,9 +846,10 @@ class TestDaltonDeploymentSettingsHooks:
     ) -> None:
         from src.dalton.deployment_credentials import catalog as dc_catalog
 
-        # Batch 1 default: Batch 2 keys (including FIRECRAWL_API_KEY_2..16) are NOT projected
-        # and persisted Batch 2 DB rows stay silent in effective_values().
-        assert dc_catalog.DEFAULT_MAX_BATCH == 1
+        # Step 2b opens Batch 2 by default; verify Batch 1 gating, Batch 2 projection,
+        # and rollback 2 -> 1 silence.
+        assert dc_catalog.DEFAULT_MAX_BATCH == 2
+        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 1)
         key_specs.cache_clear()
         names_b1 = {s.name for s in key_specs()}
         assert "FIRECRAWL_API_KEY_2" not in names_b1
