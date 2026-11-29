@@ -3,6 +3,19 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
+import { splitTextByLimit } from "../src/channels/adapter.js";
+import {
+  chunkDiscordText,
+  renderDiscordMarkdown,
+} from "../src/channels/discord/index.js";
+import {
+  buildStructuredCard,
+  chunkFeishuOutboundText,
+  countMarkdownTables,
+  parseFeishuMarkdown,
+  shouldUseFeishuCard,
+} from "../src/channels/feishu/index.js";
+import { filterWeixinMarkdown } from "../src/channels/weixin/index.js";
 import { DeliveryService } from "../src/delivery-service.js";
 import {
   CHANNEL_EMPTY_AFTER_TOOLS_NOTICE,
@@ -12,6 +25,7 @@ import {
   computeSendPayloadDigest,
   containsUnresolvedSandboxImagePath,
   extractDeliverableTextFromEvents,
+  prependChannelFallbackNotice,
   resolveChannelFallbackText,
   resolveDeliveryImageUrls,
 } from "../src/shared/deliverable-text.js";
@@ -1239,5 +1253,94 @@ describe("R5 fixes: named tool_calls + MALFORMED preserves text, per-delivery tw
         },
       }),
     ).toEqual({});
+  });
+});
+
+describe("channel fallback notice standalone plain-text block across adapters", () => {
+  const NOTICE =
+    "（注：Claude Opus 5.5 订阅额度冷却中，预计 14:30 恢复，本条由 Gemini 4 Hydrogen High 代答）";
+  const HR_BODY = "---\n核心结论：三季度营收同比增长 12%。";
+  const TABLE_BODY = "| 指标 | 数值 |\n| --- | --- |\n| 营收 | 100 亿 |";
+
+  it("separates notice from body with a blank line and stays idempotent", () => {
+    const withHr = prependChannelFallbackNotice(NOTICE, HR_BODY);
+    expect(withHr).toBe(`${NOTICE}\n\n${HR_BODY}`);
+    expect(prependChannelFallbackNotice(NOTICE, withHr)).toBe(withHr);
+
+    const withTable = resolveChannelFallbackText({
+      extractedText: TABLE_BODY,
+      sawBusinessToolCall: false,
+      sentToCurrentCount: 0,
+      channelFallbackNotice: NOTICE,
+    });
+    expect(withTable).toBe(`${NOTICE}\n\n${TABLE_BODY}`);
+    expect(prependChannelFallbackNotice(NOTICE, withTable)).toBe(withTable);
+  });
+
+  it("Feishu adapter preserves leading --- (no Setext H2) and leading Markdown table", () => {
+    const withHr = prependChannelFallbackNotice(NOTICE, HR_BODY);
+    const hrAst = parseFeishuMarkdown(withHr);
+    const hrTypes = (hrAst.children ?? []).map((node) => node.type);
+    expect(hrTypes).toEqual(["paragraph", "thematicBreak", "paragraph"]);
+    expect(hrTypes).not.toContain("heading");
+
+    const hrCard = buildStructuredCard(withHr);
+    expect(hrCard.body.elements.map((el) => el.tag)).toEqual([
+      "markdown",
+      "hr",
+      "markdown",
+    ]);
+    expect(hrCard.body.elements[0]?.content).toBe(NOTICE);
+    expect(hrCard.body.elements[2]?.content).toBe("核心结论：三季度营收同比增长 12%。");
+
+    const hrChunks = chunkFeishuOutboundText(withHr);
+    expect(hrChunks.length).toBeGreaterThanOrEqual(1);
+    expect(hrChunks[0]?.startsWith(`${NOTICE}\n\n---`)).toBe(true);
+
+    const withTable = prependChannelFallbackNotice(NOTICE, TABLE_BODY);
+    expect(countMarkdownTables(withTable)).toBe(1);
+    expect(shouldUseFeishuCard(withTable)).toBe(true);
+    const tableAst = parseFeishuMarkdown(withTable);
+    expect((tableAst.children ?? []).map((node) => node.type)).toEqual([
+      "paragraph",
+      "table",
+    ]);
+
+    const tableChunks = chunkFeishuOutboundText(withTable);
+    expect(tableChunks.length).toBeGreaterThanOrEqual(1);
+    expect(tableChunks[0]?.startsWith(`${NOTICE}\n\n| 指标 | 数值 |`)).toBe(true);
+    expect(countMarkdownTables(tableChunks.join("\n\n"))).toBe(1);
+  });
+
+  it("Weixin adapter preserves standalone notice block before leading --- and Markdown table", () => {
+    const withHr = prependChannelFallbackNotice(NOTICE, HR_BODY);
+    const filteredHr = filterWeixinMarkdown(withHr);
+    expect(filteredHr).toBe(`${NOTICE}\n\n${HR_BODY}`);
+    const hrChunks = splitTextByLimit(filteredHr, 2000);
+    expect(hrChunks).toEqual([`${NOTICE}\n\n${HR_BODY}`]);
+
+    const withTable = prependChannelFallbackNotice(NOTICE, TABLE_BODY);
+    const filteredTable = filterWeixinMarkdown(withTable);
+    expect(filteredTable).toBe(`${NOTICE}\n\n${TABLE_BODY}`);
+    const tableChunks = splitTextByLimit(filteredTable, 2000);
+    expect(tableChunks).toEqual([`${NOTICE}\n\n${TABLE_BODY}`]);
+  });
+
+  it("Discord adapter preserves leading --- and renders leading Markdown table cleanly", () => {
+    const withHr = prependChannelFallbackNotice(NOTICE, HR_BODY);
+    const renderedHr = renderDiscordMarkdown(withHr);
+    expect(renderedHr).toBe(`${NOTICE}\n\n${HR_BODY}`);
+    const hrChunks = chunkDiscordText(withHr, { maxChars: 2000 });
+    expect(hrChunks).toEqual([`${NOTICE}\n\n${HR_BODY}`]);
+
+    const withTable = prependChannelFallbackNotice(NOTICE, TABLE_BODY);
+    const renderedTable = renderDiscordMarkdown(withTable);
+    expect(renderedTable.startsWith(`${NOTICE}\n\n\`\`\``)).toBe(true);
+    expect(renderedTable).toContain("营收");
+    expect(renderedTable).toContain("100 亿");
+
+    const tableChunks = chunkDiscordText(withTable, { maxChars: 2000 });
+    expect(tableChunks.length).toBe(1);
+    expect(tableChunks[0]?.startsWith(`${NOTICE}\n\n\`\`\``)).toBe(true);
   });
 });

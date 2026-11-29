@@ -645,10 +645,15 @@ async def _handle_send_message(
             raw_request and raw_request.headers.get("X-Dispatch") == "background"
         )
         # DALTON-HOOK(standalone-core): reuse unified strict service-token check for from_service and is_server_retry
-        from src.dalton.auth.dispatch import resolve_messaging_service_flags
+        # DALTON-HOOK(quota-exhaustion): compute strict service_token_verified separately from from_service for channel chat fallback gating
+        from src.dalton.auth.dispatch import (
+            is_verified_service_token_request,
+            resolve_messaging_service_flags,
+        )
         from_service, is_server_retry = resolve_messaging_service_flags(
             is_internal=is_internal, is_dispatch=is_dispatch, sent_token=_req_token, configured_token=_svc_token
         )
+        service_token_verified = is_verified_service_token_request(_req_token, _svc_token)
 
         flagged_subscription: tuple[object, str | None] | None = None
         needs_plan = HOST_MODE == "platform" and not auth.is_byok and not auth.has_oauth
@@ -665,24 +670,22 @@ async def _handle_send_message(
             subscription = SUBSCRIPTIONS.get(flagged["provider"]) if flagged else None
             if subscription is not None:
                 # DALTON-HOOK(automation-subscription-fallback): defer flagged-subscription gate for automation notification turns
-                # DALTON-HOOK(quota-exhaustion): also defer flagged-subscription gate for eligible channel human chat turns
+                # DALTON-HOOK(quota-exhaustion): also defer flagged-subscription gate for eligible channel human chat turns (strictly service-token verified)
                 from src.dalton.llm.unattended_fallback import (
-                    extract_channel_chat_platform,
-                    is_channel_chat_turn,
+                    resolve_eligible_channel_quota_fallback_platform,
                 )
                 from src.dalton.services.automation_thread_model import (
                     is_automation_notification_turn,
                 )
-                from src.dalton.settings import is_channel_quota_fallback_enabled
 
                 _is_channel_fallback_turn = (
                     (not is_dispatch or is_internal)
-                    and not retry_of_run_id
-                    and not getattr(request, "hitl_response", None)
-                    and is_channel_chat_turn(request, from_service=from_service)
-                    and is_channel_quota_fallback_enabled(
-                        platform=extract_channel_chat_platform(request)
+                    and resolve_eligible_channel_quota_fallback_platform(
+                        request,
+                        service_token_verified=service_token_verified,
+                        retry_of_run_id=retry_of_run_id,
                     )
+                    is not None
                 )
                 if _is_channel_fallback_turn or (
                     (not is_dispatch or is_internal)
@@ -1055,6 +1058,7 @@ async def _handle_send_message(
                 requested_model=requested_model,
                 held_model=held_model,
                 from_service=from_service,
+                service_token_verified=service_token_verified,  # DALTON-HOOK(quota-exhaustion)
                 is_server_retry=is_server_retry,
                 retry_of_run_id=retry_of_run_id,
                 # DALTON-HOOK(quota-exhaustion): pass payer_user_id for pre-dispatch unattended fallback admission
@@ -1223,6 +1227,7 @@ async def _handle_send_message(
         config=config,
         dispatched=is_dispatch,
         from_server=is_internal,
+        service_token_verified=service_token_verified,  # DALTON-HOOK(quota-exhaustion)
         named_model=named_model,
         # A report-back summary owes its pair's watch clear, so its finalize
         # must see the pair.

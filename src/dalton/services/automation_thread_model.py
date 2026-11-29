@@ -1207,6 +1207,7 @@ async def resolve_turn_config_with_automation_inheritance(
     requested_model: str | None,
     held_model: str | None,
     from_service: bool,
+    service_token_verified: bool = False,
     is_server_retry: bool = False,
     retry_of_run_id: str | None = None,
     retry_source_execution_id: str | None = None,
@@ -1321,20 +1322,16 @@ async def resolve_turn_config_with_automation_inheritance(
     from src.dalton.llm.unattended_fallback import (
         ChannelTurnQuotaFallbackController,
         acquire_fallback_candidate_live,
-        extract_channel_chat_platform,
         format_channel_quota_fallback_notice,
         format_unattended_quota_notice,
         inspect_subscription_availability,
-        is_channel_chat_turn,
         is_terminal_auth_http_error,
         is_unattended_turn,
+        resolve_eligible_channel_quota_fallback_platform,
         resolve_unattended_fallback_chain,
         route_fingerprint_to_dict,
     )
-    from src.dalton.settings import (
-        is_channel_quota_fallback_enabled,
-        is_unattended_quota_fallback_enabled,
-    )
+    from src.dalton.settings import is_unattended_quota_fallback_enabled
 
     eff_payer_id = payer_user_id or user_id
     unattended_quota_on = (
@@ -1346,17 +1343,13 @@ async def resolve_turn_config_with_automation_inheritance(
             from_service=from_service,
         )
     )
-    channel_platform = extract_channel_chat_platform(request)
-    channel_quota_on = (
-        not unattended_quota_on
-        and not retry_of_run_id
-        and not getattr(request, "hitl_response", None)
-        and is_channel_chat_turn(
-            request,
-            from_service=from_service,
-        )
-        and is_channel_quota_fallback_enabled(platform=channel_platform)
+    channel_platform = resolve_eligible_channel_quota_fallback_platform(
+        request,
+        service_token_verified=service_token_verified,
+        retry_of_run_id=retry_of_run_id,
+        unattended_eligible=unattended_quota_on,
     )
+    channel_quota_on = channel_platform is not None
     quota_fallback_on = unattended_quota_on or channel_quota_on
 
     # Once a continuation is linked to an automation execution, its model and

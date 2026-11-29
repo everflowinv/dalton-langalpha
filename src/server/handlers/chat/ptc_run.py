@@ -238,6 +238,7 @@ async def astream_ptc_workflow(
     config=None,
     dispatched: bool = False,
     from_server: bool = False,
+    service_token_verified: bool = False,  # DALTON-HOOK(quota-exhaustion)
     steerable: bool = True,
     run_metadata: dict | None = None,
     extra_configurable: dict | None = None,
@@ -593,7 +594,7 @@ async def astream_ptc_workflow(
                         config, run_metadata = await resolve_ptc_turn_llm_config(
                             setup.agent_config, user_id, request, is_byok=is_byok, thread_id=thread_id,
                             workspace_id=workspace_id, identity=identity, role=route.role, run_metadata=run_metadata,
-                            from_server=from_server,  # DALTON-HOOK(quota-exhaustion)
+                            service_token_verified=service_token_verified,  # DALTON-HOOK(quota-exhaustion)
                         )
 
                 # Persist query start

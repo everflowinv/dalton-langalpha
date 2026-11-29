@@ -59,6 +59,7 @@ from src.llms.error_classification import (
     is_stalled_stream,
     quota_exhaustion_seconds,  # DALTON-HOOK(quota-exhaustion)
     refuses_input,
+    sdk_status_code,  # DALTON-HOOK(quota-exhaustion)
 )
 from src.llms.provider_errors import is_terminal_refusal
 from src.llms.input_transformations import (
@@ -1375,6 +1376,12 @@ class ModelResilienceMiddleware(AgentMiddleware):
         """
         from src.llms import provider_errors as _pe
 
+        # DALTON-HOOK(quota-exhaustion): real HTTP 5xx is always a transient upstream error,
+        # never a quota cooldown, even if response headers/body mention quota strings.
+        real_status = sdk_status_code(exc)
+        if isinstance(real_status, int) and 500 <= real_status < 600:
+            return None, None, None
+
         now = time.time() if now_epoch is None else now_epoch
         pe_now = _pe.datetime.now(timezone.utc)
         orig_refusal = _pe.read_refusal(exc)
@@ -2000,6 +2007,11 @@ class ModelResilienceMiddleware(AgentMiddleware):
 
     def _classify(self, exc: Exception) -> tuple[int | None, bool]:
         status = extract_status_code(exc)
+        # DALTON-HOOK(quota-exhaustion): real HTTP 5xx is always a transient upstream error
+        # and stays retryable on the primary model even if headers/body contain quota hints.
+        real_status = sdk_status_code(exc)
+        if isinstance(real_status, int) and 500 <= real_status < 600:
+            return status, is_retryable_error(exc, status)
         # A used-up plan or balance arrives as a 429 like any burst limit, but
         # no retry in the next seconds gets past it: move on to the fallback.
         return status, not is_terminal_refusal(exc) and is_retryable_error(exc, status)
@@ -2341,11 +2353,13 @@ class ModelResilienceMiddleware(AgentMiddleware):
 
         tried_models: set[str] = set(initial_tried or ())
         tried_models.add(primary_name)
+        current_name = primary_name
+        current_client = primary_client
         trigger_exc: BaseException = primary_exc
         while True:
             resolved = await controller.resolve_mid_turn_fallback(
-                primary_name=primary_name,
-                primary_client=primary_client,
+                primary_name=current_name,
+                primary_client=current_client,
                 exc=trigger_exc,
                 tried_models=tried_models,
             )
@@ -2354,6 +2368,14 @@ class ModelResilienceMiddleware(AgentMiddleware):
             cand_name, cand_client, fb_record = resolved
             tried_models.add(cand_name)
             if await self._aquota_skipped(cand_name, cand_client):
+                cand_scope = self._quota_scope_key(cand_name, cand_client)
+                remembered = self._quota_exhausted.get(cand_scope)
+                current_name = cand_name
+                current_client = cand_client
+                if remembered is not None:
+                    benched_exc, _ = self._build_benched_refusal(cand_name, remembered)
+                    if is_quota_or_auth_switch_trigger(benched_exc):
+                        trigger_exc = benched_exc
                 continue
             ans, failed_rec = await self._acall_single_candidate(
                 request=request,
@@ -2370,15 +2392,15 @@ class ModelResilienceMiddleware(AgentMiddleware):
                 )
                 self._emit_fallback_once(
                     _AttemptRecord(
-                        primary_name,
-                        primary_exc,
-                        extract_status_code(primary_exc),
+                        current_name,
+                        trigger_exc if isinstance(trigger_exc, Exception) else primary_exc,
+                        extract_status_code(trigger_exc),
                         records[0].attempts if records else 0,
                     ),
                     cand_name,
                     cand_client,
                     request,
-                    from_is_primary=True,
+                    from_is_primary=current_name == primary_name,
                 )
                 return ans
             if failed_rec is not None:
@@ -2386,6 +2408,8 @@ class ModelResilienceMiddleware(AgentMiddleware):
                 if self._credit_gate_exhausted() or self._hands_up(failed_rec.exc):
                     return None
                 if is_quota_or_auth_switch_trigger(failed_rec.exc):
+                    current_name = cand_name
+                    current_client = cand_client
                     trigger_exc = failed_rec.exc
                     continue
                 return None
@@ -2414,7 +2438,21 @@ class ModelResilienceMiddleware(AgentMiddleware):
         )
         if _channel_fb_eligible and self._channel_quota_fallback.active_candidate is not None:
             active_name, active_client = self._channel_quota_fallback.active_candidate
-            if not await self._aquota_skipped(active_name, active_client):
+            active_exc: Exception | None = None
+            if await self._aquota_skipped(active_name, active_client):
+                active_scope = self._quota_scope_key(active_name, active_client)
+                remembered = self._quota_exhausted.get(active_scope)
+                if remembered is not None:
+                    active_exc, _ = self._build_benched_refusal(active_name, remembered)
+                else:
+                    from src.llms.provider_errors import ProviderRefusal
+
+                    active_exc = _RemoteQuotaExhaustedError(
+                        f"{active_name} 订阅额度冷却中",
+                        429,
+                        provider_refusal=ProviderRefusal("plan_limit"),
+                    )
+            else:
                 ans, failed_rec = await self._acall_single_candidate(
                     request=request,
                     handler=handler,
@@ -2423,26 +2461,37 @@ class ModelResilienceMiddleware(AgentMiddleware):
                     index=1,
                 )
                 if ans is not None:
+                    self._channel_quota_fallback.record_model_answered(active_name)
                     return ans
                 if failed_rec is not None:
                     records.append(failed_rec)
-                    if not self._hands_up(failed_rec.exc) and not self._credit_gate_exhausted():
-                        switched = await self._try_channel_quota_fallback(
-                            request,
-                            handler,
-                            primary_name=candidates[0][0],
-                            primary_client=(
-                                request.model if candidates[0][1] is None else candidates[0][1]
-                            ),
-                            primary_exc=failed_rec.exc,
-                            records=records,
-                            initial_tried={active_name},
+                    active_exc = failed_rec.exc
+
+            if active_exc is not None:
+                if not self._hands_up(active_exc) and not self._credit_gate_exhausted():
+                    switched = await self._try_channel_quota_fallback(
+                        request,
+                        handler,
+                        primary_name=active_name,
+                        primary_client=active_client,
+                        primary_exc=active_exc,
+                        records=records,
+                        initial_tried={active_name},
+                    )
+                    if switched is not None:
+                        return switched
+                if self._hands_up(active_exc):
+                    self._raise_overflow(records, active_exc)
+                if not records:
+                    records.append(
+                        _AttemptRecord(
+                            active_name,
+                            active_exc,
+                            extract_status_code(active_exc),
+                            0,
                         )
-                        if switched is not None:
-                            return switched
-                    if self._hands_up(failed_rec.exc):
-                        self._raise_overflow(records, failed_rec.exc)
-                    return self._raise_run_exhausted(records, candidates, request)
+                    )
+                return self._raise_run_exhausted(records, candidates, request)
 
         tried_any = False
         primary_skipped = False
@@ -2483,6 +2532,8 @@ class ModelResilienceMiddleware(AgentMiddleware):
                     with _answering(index):
                         response = await handler(req)
                     _refuse_unfinished(response)
+                    if _channel_fb_eligible:  # DALTON-HOOK(quota-exhaustion)
+                        self._channel_quota_fallback.record_model_answered(name)
                     return self._answered(response, name, index, request, stripped)
                 except Exception as exc:
                     if not oauth_refreshed and extract_status_code(exc) == 401:

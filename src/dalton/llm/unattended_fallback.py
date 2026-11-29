@@ -26,6 +26,7 @@ from src.dalton.services.team_model_catalog.snapshot import (
     RouteFingerprint,
     resolve_live_route_fingerprint,
 )
+from src.llms.error_classification import sdk_status_code
 from src.llms.provider_errors import read_refusal
 from src.server.contracts.turn_kinds import (
     UNWATCHED_RUN_META,
@@ -126,21 +127,22 @@ def is_channel_chat_turn(
     run_row: Mapping[str, Any] | None = None,
     query_type: str | None = None,
     platform: str | None = None,
-    from_service: bool | None = None,
+    service_token_verified: bool | None = None,
 ) -> bool:
-    """Return True strictly for server-authenticated Feishu/WeChat/Discord human chat turns.
+    """Return True strictly for service-token-verified Feishu/WeChat/Discord human chat turns.
 
     Trusted source provenance:
-    - ``from_service`` MUST be explicitly ``True`` (derived from ``X-Service-Token``
-      verification in ``src/server/app/threads/messaging.py:_is_service_request`` and
-      ``src/dalton/auth/dispatch.py:resolve_messaging_service_flags``). A browser/web
-      client forging ``platform="feishu"`` in JSON body always has ``from_service=False``
-      and is rejected.
+    - ``service_token_verified`` MUST be explicitly ``True`` (derived strictly from
+      ``src.dalton.auth.dispatch.is_verified_service_token_request`` — an actual
+      ``X-Service-Token`` match against a configured ``INTERNAL_SERVICE_TOKEN``).
+      Browser/web clients forging ``platform="feishu"`` and unkeyed OSS local requests
+      declaring ``X-Dispatch: background`` + ``platform="feishu"`` always have
+      ``service_token_verified=False`` and are rejected.
     - ``platform`` must normalize to ``feishu``, ``weixin``, or ``discord``.
     - Unattended / server-notification / automation turns return ``False`` here (they
       are handled by ``is_unattended_turn`` under ``DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED``).
     """
-    if from_service is not True:
+    if service_token_verified is not True:
         return False
 
     chan_platform = extract_channel_chat_platform(
@@ -164,6 +166,57 @@ def is_channel_chat_turn(
     return True
 
 
+def resolve_eligible_channel_quota_fallback_platform(
+    request: Any = None,
+    *,
+    run_metadata: Mapping[str, Any] | None = None,
+    run_row: Mapping[str, Any] | None = None,
+    query_type: str | None = None,
+    platform: str | None = None,
+    service_token_verified: bool | None = None,
+    retry_of_run_id: str | None = None,
+    unattended_eligible: bool = False,
+) -> str | None:
+    """Single canonical predicate for channel-chat single-turn quota fallback eligibility.
+
+    Shared by ``messaging.py`` (flagged-subscription gate),
+    ``automation_thread_model.resolve_turn_config_with_automation_inheritance``, and
+    ``automation_subscription_fallback.resolve_ptc_turn_llm_config``.
+
+    Returns normalized platform (``"feishu"`` / ``"weixin"`` / ``"discord"``) when the
+    turn is eligible and the channel fallback switch + capabilities are enabled;
+    otherwise returns ``None``.
+    """
+    if unattended_eligible:
+        return None
+    eff_retry = (
+        retry_of_run_id
+        if retry_of_run_id is not None
+        else getattr(request, "retry_of_run_id", None)
+    )
+    if eff_retry or getattr(request, "hitl_response", None):
+        return None
+    if not is_channel_chat_turn(
+        request,
+        run_metadata=run_metadata,
+        run_row=run_row,
+        query_type=query_type,
+        platform=platform,
+        service_token_verified=service_token_verified,
+    ):
+        return None
+    chan_platform = extract_channel_chat_platform(
+        request,
+        run_metadata=run_metadata,
+        platform=platform,
+    )
+    if chan_platform is None:
+        return None
+    from src.dalton.settings import is_channel_quota_fallback_enabled
+
+    return chan_platform if is_channel_quota_fallback_enabled(platform=chan_platform) else None
+
+
 def resolve_quota_fallback_scope(
     request: Any = None,
     *,
@@ -172,20 +225,18 @@ def resolve_quota_fallback_scope(
     query_type: str | None = None,
     platform: str | None = None,
     from_service: bool | None = None,
+    service_token_verified: bool | None = None,
     internal_endpoint: bool = False,
     assist_call: bool = False,
 ) -> Literal["unattended", "channel_chat"] | None:
     """Return which quota-fallback scope applies to this turn, or ``None``.
 
     - ``"unattended"`` when ``is_unattended_turn`` and ``is_unattended_quota_fallback_enabled()``.
-    - ``"channel_chat"`` when ``is_channel_chat_turn`` and
-      ``is_channel_quota_fallback_enabled(platform=...)``.
-    - ``None`` for web human turns, spoofed clients, or disabled switches.
+    - ``"channel_chat"`` when ``resolve_eligible_channel_quota_fallback_platform`` returns
+      a channel platform (strictly gated on ``service_token_verified is True``).
+    - ``None`` for web human turns, spoofed clients, unkeyed OSS local requests, or disabled switches.
     """
-    from src.dalton.settings import (
-        is_channel_quota_fallback_enabled,
-        is_unattended_quota_fallback_enabled,
-    )
+    from src.dalton.settings import is_unattended_quota_fallback_enabled
 
     if is_unattended_turn(
         request,
@@ -199,24 +250,18 @@ def resolve_quota_fallback_scope(
     ):
         return "unattended" if is_unattended_quota_fallback_enabled() else None
 
-    if is_channel_chat_turn(
-        request,
-        run_metadata=run_metadata,
-        run_row=run_row,
-        query_type=query_type,
-        platform=platform,
-        from_service=from_service,
-    ):
-        chan_platform = extract_channel_chat_platform(
+    if (
+        resolve_eligible_channel_quota_fallback_platform(
             request,
             run_metadata=run_metadata,
+            run_row=run_row,
+            query_type=query_type,
             platform=platform,
+            service_token_verified=service_token_verified,
         )
-        return (
-            "channel_chat"
-            if is_channel_quota_fallback_enabled(platform=chan_platform)
-            else None
-        )
+        is not None
+    ):
+        return "channel_chat"
 
     return None
 
@@ -710,6 +755,14 @@ def resolve_unattended_fallback_chain(
 # ---------------------------------------------------------------------------
 
 
+def _is_real_http_5xx(exc: BaseException | None) -> bool:
+    """Return True when ``exc`` carries a real SDK/HTTP 5xx status code (never parsed from prose)."""
+    if exc is None:
+        return False
+    status = sdk_status_code(exc)
+    return isinstance(status, int) and 500 <= status < 600
+
+
 def is_terminal_auth_http_error(exc: BaseException | None) -> bool:
     """Return True only for confirmed terminal OAuth HTTP refusals (never ``oauth_refresh_unavailable``)."""
     return (
@@ -726,6 +779,10 @@ def is_quota_or_auth_switch_trigger(exc: BaseException | None) -> bool:
     ``OAuthRefreshUnavailable`` / ``oauth_refresh_unavailable`` return ``False``.
     """
     if exc is None:
+        return False
+
+    # Real HTTP 5xx is always a transient upstream error, even if headers/body mention quota.
+    if _is_real_http_5xx(exc):
         return False
 
     from src.dalton.llm.oauth_refresh import get_transient_oauth_refresh_error
@@ -1103,7 +1160,7 @@ def format_channel_quota_fallback_notice(
 
 
 def prepend_channel_fallback_notice(notice: str | None, text: str | None) -> str:
-    """Prepend plain-text *notice* as the very first line of *text* (idempotent)."""
+    """Prepend plain-text *notice* as a standalone first block separated by a blank line (idempotent)."""
     clean_notice = notice.strip() if isinstance(notice, str) else ""
     raw_text = text if isinstance(text, str) else ""
     if not clean_notice:
@@ -1112,7 +1169,7 @@ def prepend_channel_fallback_notice(notice: str | None, text: str | None) -> str
         return raw_text
     if raw_text.lstrip().startswith(clean_notice):
         return raw_text
-    return f"{clean_notice}\n{raw_text}"
+    return f"{clean_notice}\n\n{raw_text}"
 
 
 def extract_reset_at_from_exception(exc: BaseException | None) -> datetime | None:
@@ -1204,6 +1261,16 @@ class ChannelTurnQuotaFallbackController:
         )
         self.active_candidate: tuple[str, Any] | None = None
         self.send_message_notice_emitted: bool = False
+        self.cleared_by_original_model: bool = False
+        self.tried_models: set[str] = set()
+        if self.original_model:
+            self.tried_models.add(self.original_model)
+        if isinstance(self.active_record, Mapping):
+            for _k in ("original_model", "fallback_model"):
+                _v = str(self.active_record.get(_k) or "").strip()
+                if _v:
+                    self.tried_models.add(_v)
+        self.failed_cooldown_keys: list[str] = []
         self._acquire_candidate_fn = acquire_candidate_fn
         self._resolve_client_fn = resolve_client_fn
 
@@ -1276,6 +1343,8 @@ class ChannelTurnQuotaFallbackController:
         Returns ``(candidate_name, candidate_client, record)`` or ``None`` if the failure is
         not a terminal quota/auth trigger or no ``$0`` subscription candidate is available.
         """
+        if _is_real_http_5xx(exc):
+            return None
         if not is_quota_or_auth_switch_trigger(exc):
             return None
 
@@ -1285,22 +1354,25 @@ class ChannelTurnQuotaFallbackController:
         if primary_billing is None and not is_verified_system_subscription_model(primary_name):
             return None
 
-        tried = {str(m).strip() for m in tried_models if str(m).strip()}
+        tried = set(self.tried_models)
+        tried.update(str(m).strip() for m in tried_models if str(m).strip())
         if primary_name:
-            tried.add(str(primary_name).strip())
+            clean_primary = str(primary_name).strip()
+            tried.add(clean_primary)
+            self.tried_models.add(clean_primary)
         if self.original_model:
             tried.add(self.original_model)
 
-        skip_keys: list[str] = []
         if primary_client is not None and primary_name:
             try:
                 from src.ptc_agent.agent.middleware.model_resilience import quota_redis_key
 
                 ckey = quota_redis_key(primary_name, primary_client, user_id=self.user_id)
-                if ckey:
-                    skip_keys.append(ckey)
+                if ckey and ckey not in self.failed_cooldown_keys:
+                    self.failed_cooldown_keys.append(ckey)
             except Exception:
                 pass
+        skip_keys = list(self.failed_cooldown_keys)
 
         candidates = resolve_unattended_fallback_chain(
             primary_model=primary_name,
@@ -1321,7 +1393,15 @@ class ChannelTurnQuotaFallbackController:
             if refusal is not None and getattr(refusal, "reason", None)
             else kind
         )
-        orig_model = self.original_model or primary_name
+        orig_model = (
+            (
+                str(self.active_record.get("original_model") or "").strip()
+                if isinstance(self.active_record, Mapping)
+                else ""
+            )
+            or self.original_model
+            or primary_name
+        )
 
         for cand in candidates:
             if cand in tried:
@@ -1388,20 +1468,33 @@ class ChannelTurnQuotaFallbackController:
         record: Mapping[str, Any],
     ) -> dict[str, Any]:
         """Record a successful mid-turn switch onto ``(cand_name, cand_client)``."""
+        self.cleared_by_original_model = False
         self.active_candidate = (cand_name, cand_client)
+        self.tried_models.add(str(cand_name).strip())
         merged = dict(record)
+        merged["fallback_model"] = cand_name
         if self.active_record is not None:
-            # Preserve the user's true original model and recovery time if an earlier
-            # pre-dispatch switch also occurred on this turn.
+            # Preserve the user's true original model, failure reason, and recovery time
+            # when chaining from an earlier pre-dispatch or mid-turn fallback switch.
             orig = str(self.active_record.get("original_model") or merged.get("original_model") or "")
             orig_reset = _parse_iso_or_epoch(self.active_record.get("reset_at"))
+            orig_reason = self.active_record.get("reason")
             merged["original_model"] = orig
-            if orig_reset is not None and merged.get("reset_at") is None:
+            if orig_reset is not None:
                 merged["reset_at"] = orig_reset.isoformat()
+            if orig_reason:
+                merged["reason"] = orig_reason
             eff_reset = _parse_iso_or_epoch(merged.get("reset_at"))
             kind = (
                 "oauth_auth_unavailable"
-                if merged.get("reason") in ("oauth_reauth_required", "oauth_required", "oauth_plan_no_api_access", "invalid_key", "oauth_auth_unavailable")
+                if merged.get("reason")
+                in (
+                    "oauth_reauth_required",
+                    "oauth_required",
+                    "oauth_plan_no_api_access",
+                    "invalid_key",
+                    "oauth_auth_unavailable",
+                )
                 else "subscription_quota_exhausted"
             )
             merged["notice"] = format_channel_quota_fallback_notice(
@@ -1420,3 +1513,50 @@ class ChannelTurnQuotaFallbackController:
             merged.get("reason"),
         )
         return merged
+
+    def record_model_answered(self, model_name: str | None) -> None:
+        """Align the active notice with the model that actually completed the answer.
+
+        If the user's original model recovered and completed the answer, clear the
+        fallback record and remove the notice. If a different fallback model completed
+        the answer, update the notice to reflect that model.
+        """
+        ans_model = str(model_name or "").strip()
+        if not ans_model:
+            return
+        true_orig = (
+            (
+                str(self.active_record.get("original_model") or "").strip()
+                if isinstance(self.active_record, Mapping)
+                else ""
+            )
+            or self.original_model
+        )
+        if true_orig and ans_model == true_orig:
+            self.active_record = None
+            self.active_candidate = None
+            self.cleared_by_original_model = True
+            return
+        if isinstance(self.active_record, Mapping) and self.active_record.get("fallback_model") != ans_model:
+            updated = dict(self.active_record)
+            updated["fallback_model"] = ans_model
+            eff_reset = _parse_iso_or_epoch(updated.get("reset_at"))
+            kind = (
+                "oauth_auth_unavailable"
+                if updated.get("reason")
+                in (
+                    "oauth_reauth_required",
+                    "oauth_required",
+                    "oauth_plan_no_api_access",
+                    "invalid_key",
+                    "oauth_auth_unavailable",
+                )
+                else "subscription_quota_exhausted"
+            )
+            updated["notice"] = format_channel_quota_fallback_notice(
+                original_model=true_orig or ans_model,
+                fallback_model=ans_model,
+                kind=kind,
+                reset_at=eff_reset,
+            )
+            self.active_record = updated

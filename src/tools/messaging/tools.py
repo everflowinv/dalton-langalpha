@@ -614,27 +614,30 @@ async def _send(
         "reply": bool(reply),
         "new_thread": bool(new_thread),
     }
-    # DALTON-HOOK(quota-exhaustion): prepend plain-text first-line notice on first current-chat send_message after channel fallback
+    # DALTON-HOOK(empty-turn-guard): attach payload digest and durable retry-send idempotency metadata
+    from src.dalton.llm.near_empty_reply import aattach_retry_send_dedup
+    body = await aattach_retry_send_dedup(
+        body, run_id=turn["run_id"], tool_call_id=tool_call_id, thread_id=turn["thread_id"]
+    )
+    # DALTON-HOOK(quota-exhaustion): render plain-text notice AFTER dedup digest so notice changes never alter payload_digest/idempotency_key; also attach notice line on files-only sends
     _ch_fb_ctrl = (config.get("configurable") or {}).get("dalton_channel_quota_fallback")
     _prepended_ch_fb_notice = False
     if (
         _ch_fb_ctrl is not None
         and not getattr(_ch_fb_ctrl, "send_message_notice_emitted", False)
         and body["target"] is None
-        and isinstance(body["text"], str)
-        and body["text"].strip()
     ):
         _ch_notice = _ch_fb_ctrl.current_notice()
         if _ch_notice:
-            from src.dalton.llm.unattended_fallback import prepend_channel_fallback_notice
+            _has_text = isinstance(body["text"], str) and bool(body["text"].strip())
+            if _has_text:
+                from src.dalton.llm.unattended_fallback import prepend_channel_fallback_notice
 
-            body["text"] = prepend_channel_fallback_notice(_ch_notice, body["text"])
-            _prepended_ch_fb_notice = True
-    # DALTON-HOOK(empty-turn-guard): attach payload digest and durable retry-send idempotency metadata
-    from src.dalton.llm.near_empty_reply import aattach_retry_send_dedup
-    body = await aattach_retry_send_dedup(
-        body, run_id=turn["run_id"], tool_call_id=tool_call_id, thread_id=turn["thread_id"]
-    )
+                body["text"] = prepend_channel_fallback_notice(_ch_notice, body["text"])
+                _prepended_ch_fb_notice = True
+            elif body["files"]:
+                body["text"] = _ch_notice
+                _prepended_ch_fb_notice = True
     # An automation's turn names its run, so the send may reach the run's targets.
     execution_id = _sends_for(config, body["target"])
     if execution_id:
@@ -657,7 +660,11 @@ async def _send(
                 shown=f"{e.message} {UNKNOWN_SHOWN}",
             )
         return _refusal("failed", "unavailable", f"{e.message} Nothing was sent.")
-    if _prepended_ch_fb_notice and _ch_fb_ctrl is not None:  # DALTON-HOOK(quota-exhaustion)
+    # DALTON-HOOK(quota-exhaustion): record notice visibility only when gateway response confirms sent/partial delivery
+    _send_status = (
+        str(data.get("status") or "").strip().lower() if isinstance(data, dict) else ""
+    )
+    if _prepended_ch_fb_notice and _ch_fb_ctrl is not None and _send_status in ("sent", "partial"):
         _ch_fb_ctrl.send_message_notice_emitted = True
     return format_send_result(_as_named(data, named)), send_artifact(data)
 

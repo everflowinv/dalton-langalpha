@@ -789,7 +789,7 @@ export function prependChannelFallbackNotice(
   if (text.trimStart().startsWith(cleanNotice)) {
     return text;
   }
-  return `${cleanNotice}\n${text}`;
+  return `${cleanNotice}\n\n${text}`;
 }
 
 export function resolveChannelFallbackText(params: {

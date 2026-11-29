@@ -570,6 +570,25 @@ def resolve_messaging_service_flags(
     return (matched or is_dispatch), (matched or is_dispatch)
 
 
+def is_verified_service_token_request(sent_token: str, configured_token: str) -> bool:
+    """Return True strictly when ``sent_token`` matches a configured internal service token.
+
+    Unlike ``from_service`` / ``_is_service_request``, this never trusts unkeyed OSS
+    loopback requests or ``X-Dispatch: background`` headers without a real matching
+    ``X-Service-Token``. Used to gate channel-gateway-only features such as single-turn
+    channel quota fallback.
+    """
+    from src.config.settings import HOST_MODE
+    from src.dalton import auth as dalton_auth
+    from src.server.utils.api import service_token_matches
+
+    if dalton_auth.is_dalton_supabase_auth_enabled() or is_dalton_local_auth_enabled():
+        return dalton_auth.is_dalton_service_request(sent_token, configured_token)
+    if HOST_MODE == "oss" and get_dalton_auth_mode() != "oss":
+        return False
+    return service_token_matches(sent_token, configured_token)
+
+
 _PROXY_FORWARD_HEADERS = frozenset(
     {
         "forwarded",

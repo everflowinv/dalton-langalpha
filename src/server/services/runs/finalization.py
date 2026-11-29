@@ -287,6 +287,9 @@ async def assemble_finalize_artifacts(
         ch_fb_notice = ch_fb_rec.get("notice")
         if isinstance(ch_fb_notice, str) and ch_fb_notice.strip():
             metadata["persisted_channel_fallback_notice"] = ch_fb_notice.strip()
+    elif ch_fb_ctrl is not None and getattr(ch_fb_ctrl, "cleared_by_original_model", False):
+        persist_metadata["subscription_fallback"] = None
+        metadata.pop("persisted_channel_fallback_notice", None)
 
     return RunOutcome(
         status=status,

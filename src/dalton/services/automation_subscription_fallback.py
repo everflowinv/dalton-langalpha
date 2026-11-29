@@ -715,36 +715,27 @@ async def resolve_ptc_turn_llm_config(
     identity: Any = None,
     role: Any = "analyst",
     run_metadata: dict[str, Any] | None = None,
-    from_server: bool = False,
+    service_token_verified: bool = False,
 ) -> tuple[Any, dict[str, Any] | None]:
     """Resolve LLM config for ``ptc_run`` with automation or channel-chat subscription fallback."""
     ignore_custom = bool(getattr(request, "llm_model_system_only", False))
     from src.dalton.llm.unattended_fallback import (
-        extract_channel_chat_platform,
-        is_channel_chat_turn,
         is_unattended_turn,
+        resolve_eligible_channel_quota_fallback_platform,
     )
-    from src.dalton.settings import (
-        is_channel_quota_fallback_enabled,
-        is_unattended_quota_fallback_enabled,
-    )
+    from src.dalton.settings import is_unattended_quota_fallback_enabled
 
     unattended_eligible = is_automation_executor_turn(request, run_metadata) or (
         is_unattended_quota_fallback_enabled()
         and is_unattended_turn(request, run_metadata=run_metadata)
     )
-    channel_platform = extract_channel_chat_platform(request, run_metadata=run_metadata)
-    channel_eligible = (
-        not unattended_eligible
-        and not getattr(request, "retry_of_run_id", None)
-        and not getattr(request, "hitl_response", None)
-        and is_channel_chat_turn(
-            request,
-            run_metadata=run_metadata,
-            from_service=from_server,
-        )
-        and is_channel_quota_fallback_enabled(platform=channel_platform)
+    channel_platform = resolve_eligible_channel_quota_fallback_platform(
+        request,
+        run_metadata=run_metadata,
+        service_token_verified=service_token_verified,
+        unattended_eligible=unattended_eligible,
     )
+    channel_eligible = channel_platform is not None
     if unattended_eligible or channel_eligible:
         config, fallback_record = await resolve_automation_turn_llm_config(
             base_config,
