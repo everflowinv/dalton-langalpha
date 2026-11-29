@@ -2,7 +2,6 @@ import type React from 'react';
 import { describe, it, expect, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'; // DALTON-HOOK(mobile-web)
 import '@testing-library/jest-dom';
 
 import { toast } from '@/components/ui/use-toast';

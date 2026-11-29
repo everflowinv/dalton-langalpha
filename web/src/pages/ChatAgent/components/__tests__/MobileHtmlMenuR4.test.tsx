@@ -193,8 +193,8 @@ describe('Mobile HTML More menu R5: linked-doc separation, inline versions & PDF
     const recordB = makeArtifact({ artifact_id: 'art-b', path: 'reports/b.html', name: 'b.html', shared: true, latest_seq: 3, shared_seq: 3 });
 
     const qc = createTestQueryClient();
-    qc.setQueryData(queryKeys.artifacts.byPath('ws-1', 'reports/a.html'), recordA);
-    qc.setQueryData(queryKeys.artifacts.byPath('ws-1', 'reports/b.html'), recordB);
+    qc.setQueryData(queryKeys.artifacts.byTarget('ws-1', { kind: 'file', path: 'reports/a.html' }), recordA);
+    qc.setQueryData(queryKeys.artifacts.byTarget('ws-1', { kind: 'file', path: 'reports/b.html' }), recordB);
     qc.setQueryData(queryKeys.artifacts.statusWith('art-a', [], []), makeStatus({ changed: true }));
     qc.setQueryData(queryKeys.artifacts.statusWith('art-b', [], []), makeStatus({ changed: true }));
 
@@ -257,7 +257,7 @@ describe('Mobile HTML More menu R5: linked-doc separation, inline versions & PDF
     expect(onOpenDocAsTab).toHaveBeenCalledWith('reports/b.html');
 
     // 2. Once B is opened as its own tab (selectedFile === artifactDoc === B), full menu targets B
-    qc.setQueryData(queryKeys.artifacts.byPath('ws-1', 'reports/b.html'), recordB);
+    qc.setQueryData(queryKeys.artifacts.byTarget('ws-1', { kind: 'file', path: 'reports/b.html' }), recordB);
     qc.setQueryData(
       queryKeys.artifacts.statusWith('art-b', [], []),
       makeStatus({ changed: true, drift: { added: ['reports/chart.js'], changed: [], removed: [] } }),
@@ -305,7 +305,7 @@ describe('Mobile HTML More menu R5: linked-doc separation, inline versions & PDF
   it('invalidates active tab document publish status when readAt changes', () => {
     const recordA = makeArtifact({ artifact_id: 'art-a', path: 'reports/a.html', shared: true, latest_seq: 2, shared_seq: 2 });
     const qc = createTestQueryClient();
-    qc.setQueryData(queryKeys.artifacts.byPath('ws-1', 'reports/a.html'), recordA);
+    qc.setQueryData(queryKeys.artifacts.byTarget('ws-1', { kind: 'file', path: 'reports/a.html' }), recordA);
     qc.setQueryData(queryKeys.artifacts.statusWith('art-a', [], []), makeStatus({ changed: false }));
     const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
 
@@ -392,8 +392,8 @@ describe('Mobile HTML More menu R5: linked-doc separation, inline versions & PDF
     const recordA = makeArtifact({ artifact_id: 'art-a', path: 'reports/a.html', shared: true, latest_seq: 2, shared_seq: 2 });
     const recordB = makeArtifact({ artifact_id: 'art-b', path: 'reports/b.html', shared: true, latest_seq: 1, shared_seq: 1 });
     const qc = createTestQueryClient();
-    qc.setQueryData(queryKeys.artifacts.byPath('ws-1', 'reports/a.html'), recordA);
-    qc.setQueryData(queryKeys.artifacts.byPath('ws-1', 'reports/b.html'), recordB);
+    qc.setQueryData(queryKeys.artifacts.byTarget('ws-1', { kind: 'file', path: 'reports/a.html' }), recordA);
+    qc.setQueryData(queryKeys.artifacts.byTarget('ws-1', { kind: 'file', path: 'reports/b.html' }), recordB);
     qc.setQueryData(queryKeys.artifacts.statusWith('art-a', [], []), makeStatus({ changed: false }));
     const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
 
@@ -493,7 +493,7 @@ describe('Mobile HTML More menu R5: linked-doc separation, inline versions & PDF
     } as unknown as ArtifactComment;
 
     const qc = createTestQueryClient();
-    qc.setQueryData(queryKeys.artifacts.byPath('ws-1', 'reports/a.html'), record);
+    qc.setQueryData(queryKeys.artifacts.byTarget('ws-1', { kind: 'file', path: 'reports/a.html' }), record);
     qc.setQueryData(queryKeys.artifacts.statusWith('art-a', [], []), makeStatus({ changed: true }));
     qc.setQueryData(queryKeys.artifacts.comments('art-a'), [queuedComment]);
 
@@ -583,7 +583,7 @@ describe('Mobile HTML More menu R5: linked-doc separation, inline versions & PDF
       legacy_refused: 'too_many_files',
     });
     const qc = createTestQueryClient();
-    qc.setQueryData(queryKeys.artifacts.byPath('ws-1', 'reports/a.html'), refusedRecord);
+    qc.setQueryData(queryKeys.artifacts.byTarget('ws-1', { kind: 'file', path: 'reports/a.html' }), refusedRecord);
 
     const { rerender } = renderWithProviders(
       <FileHeaderActions
@@ -618,7 +618,7 @@ describe('Mobile HTML More menu R5: linked-doc separation, inline versions & PDF
 
     // Updated to v3 notice reflected in both trigger aria-label and role="status" live region
     const updatedRecord = { ...refusedRecord, legacy_refused: null, latest_seq: 3, shared_seq: 3 };
-    qc.setQueryData(queryKeys.artifacts.byPath('ws-1', 'reports/a.html'), updatedRecord);
+    qc.setQueryData(queryKeys.artifacts.byTarget('ws-1', { kind: 'file', path: 'reports/a.html' }), updatedRecord);
     rerender(
       <FileHeaderActions
         {...baseProps({
@@ -679,7 +679,7 @@ describe('Mobile HTML More menu R5: linked-doc separation, inline versions & PDF
     });
 
     const qc = createTestQueryClient();
-    qc.setQueryData(queryKeys.artifacts.byPath('ws-1', 'reports/a.html'), recordA);
+    qc.setQueryData(queryKeys.artifacts.byTarget('ws-1', { kind: 'file', path: 'reports/a.html' }), recordA);
     qc.setQueryData(queryKeys.artifacts.statusWith('art-a', [], []), contentOnlyStatus);
 
     const versionView = {
@@ -965,7 +965,7 @@ describe('Mobile HTML More menu R5: linked-doc separation, inline versions & PDF
       commentDestState.canBind = scenario.canBind;
 
       const qc = createTestQueryClient();
-      qc.setQueryData(queryKeys.artifacts.byPath('ws-1', 'reports/a.html'), scenario.record);
+      qc.setQueryData(queryKeys.artifacts.byTarget('ws-1', { kind: 'file', path: 'reports/a.html' }), scenario.record);
       qc.setQueryData(
         queryKeys.artifacts.statusWith('art-a', [], []),
         makeStatus({ changed: scenario.record.shared }),
@@ -1038,7 +1038,7 @@ describe('Mobile HTML More menu R5: linked-doc separation, inline versions & PDF
     const onOpenDocAsTab = vi.fn();
     const recordA = makeArtifact({ artifact_id: 'art-a', path: 'reports/a.html', shared: true });
     const qc = createTestQueryClient();
-    qc.setQueryData(queryKeys.artifacts.byPath('ws-1', 'reports/a.html'), recordA);
+    qc.setQueryData(queryKeys.artifacts.byTarget('ws-1', { kind: 'file', path: 'reports/a.html' }), recordA);
 
     mediaState.mobile = true;
     renderWithProviders(
