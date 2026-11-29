@@ -630,6 +630,12 @@ ALLOWED_HOOKS=(
   # PyPI), bounded retries for browser downloads, and .dockerignore exclusions for var/ and
   # web/releases/.
   "backend-build-speed"
+  # Modeling v2 P1a: read-only workflow attachment injection (attachFiles),
+  # zero-tool model reviewer compilation (tools: []), and dynamic cross-family
+  # model selection based on the actual modeling subagent effective model.
+  "workflow-attach-files"
+  "toolless-reviewer"
+  "subagent-cross-family-reviewer"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

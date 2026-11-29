@@ -237,6 +237,253 @@ async def _demote_unservable(
     return replace(resolved, definitions=definitions)
 
 
+# DALTON-HOOK(subagent-cross-family-reviewer): dynamically select a cross-family
+# model for the zero-tool `dalton-model-reviewer` subagent based on the effective
+# model of the actual modeling subagent (`general-purpose`), with non-blocking
+# single-family fallback picking another model from the same family and noting
+# "未能异族审查" for the verification ledger.
+MODEL_REVIEWER_AGENT_NAME = "dalton-model-reviewer"
+
+
+async def select_verified_model_reviewer_candidate(
+    actual_modeling_model: str,
+    *,
+    user_id: str | None,
+    model_pref: dict,
+    policy: Policy | None = None,
+    available_models: set[str] | None = None,
+    candidates: list[str] | None = None,
+    excluded_models: set[str] | None = None,
+    verify_candidate: Any = None,
+) -> tuple[str | None, Any, dict[str, Any]]:
+    """Select the first verified-available reviewer model for ``actual_modeling_model``.
+
+    Selection order:
+    1. Verified-available candidates from a DIFFERENT model family (cross-family).
+    2. Verified-available OTHER model from the SAME family (single-family fallback,
+       recording ``review_mode="same_family_fallback"`` and ``"未能异族审查"``).
+    3. Any other verified-available model different from ``actual_modeling_model``.
+    4. Only if no other model is available, fall back to ``actual_modeling_model``.
+
+    ``verify_candidate`` (optional async or sync callable ``(model_name) -> truthy | None``)
+    verifies client/credential availability and returns a verified handle (e.g. ``TaskModel``
+    or ``True``); candidates for which it returns ``None``/``False`` or raises are skipped so
+    selection continues to the next verified-available candidate.
+    """
+    import inspect as _inspect
+
+    from src.dalton.publish.review import (
+        _is_usable_core_fallback,
+        _resolve_family_with_user_config,
+        pick_reviewer_model,
+    )
+
+    author_family = await _resolve_family_with_user_config(
+        actual_modeling_model, user_id=user_id, model_pref=model_pref
+    )
+    excluded = {str(m).strip() for m in (excluded_models or set()) if str(m).strip()}
+
+    def _policy_ok(model_name: str) -> bool:
+        if policy is None:
+            return True
+        return policy_refuses(policy, model_pref, model_name) is None
+
+    if candidates is not None:
+        raw_cands = [str(c).strip() for c in candidates if str(c).strip()]
+    else:
+        from src.dalton.llm.model_prefs import dalton_model_pref
+
+        resolved_cands = await dalton_model_pref(user_id, "dalton_reviewer_models")
+        raw_cands = [
+            str(c).strip()
+            for c in (resolved_cands if isinstance(resolved_cands, list) else [])
+            if str(c).strip()
+        ]
+    filtered_cands = [c for c in raw_cands if c not in excluded and _policy_ok(c)]
+
+    # Build full ordered candidate pool: preferred reviewer list first, then available/catalog models
+    ordered_pool: list[str] = list(filtered_cands)
+    if available_models is not None:
+        for am in sorted(available_models):
+            if am not in ordered_pool and am not in excluded and _policy_ok(am):
+                ordered_pool.append(am)
+    else:
+        try:
+            mc = LLM.get_model_config()
+            for mk in sorted(mc.get_available_models()):
+                if mk not in ordered_pool and mk not in excluded and _policy_ok(mk):
+                    ordered_pool.append(mk)
+        except Exception:
+            pass
+
+    # Put pick_reviewer_model's first cross-family preference at the front when available
+    picked_first = await pick_reviewer_model(
+        actual_modeling_model,
+        candidates=filtered_cands,
+        available_models=available_models,
+        user_id=user_id,
+        excluded_models=excluded,
+    )
+    if picked_first and _policy_ok(picked_first) and picked_first not in excluded:
+        if picked_first in ordered_pool:
+            ordered_pool.remove(picked_first)
+        ordered_pool.insert(0, picked_first)
+
+    async def _try_verify(cand: str) -> tuple[bool, Any]:
+        if verify_candidate is None:
+            return True, True
+        try:
+            res = verify_candidate(cand)
+            if _inspect.isawaitable(res):
+                res = await res
+            if res is None or res is False:
+                return False, None
+            return True, res
+        except Exception:
+            return False, None
+
+    # Partition usable candidates (excluding actual_modeling_model itself) into
+    # cross-family, same-family-other, and unknown-family-other buckets.
+    cross_cands: list[tuple[str, str]] = []
+    same_family_cands: list[tuple[str, str]] = []
+    other_cands: list[tuple[str, str]] = []
+    skip_self = excluded | {actual_modeling_model}
+    for cand in ordered_pool:
+        if cand in skip_self:
+            continue
+        if not _is_usable_core_fallback(
+            cand, available_models=available_models, excluded=skip_self
+        ):
+            continue
+        cf = await _resolve_family_with_user_config(
+            cand, user_id=user_id, model_pref=model_pref
+        )
+        if author_family != "unknown" and cf != "unknown" and cf != author_family:
+            cross_cands.append((cand, cf))
+        elif author_family != "unknown" and cf == author_family:
+            same_family_cands.append((cand, cf))
+        else:
+            other_cands.append((cand, cf))
+
+    chosen: str | None = None
+    chosen_family = "unknown"
+    verified_handle: Any = None
+    review_mode = "same_family_fallback"
+    review_note: str | None = None
+
+    # 1. Cross-family candidates (first verified available wins)
+    for cand, cf in cross_cands:
+        ok, handle = await _try_verify(cand)
+        if ok:
+            chosen = cand
+            chosen_family = cf
+            verified_handle = handle
+            review_mode = "cross_family"
+            review_note = None
+            break
+
+    # 2. Single-family fallback: another verified-available model in the same family
+    if chosen is None:
+        for cand, cf in same_family_cands:
+            ok, handle = await _try_verify(cand)
+            if ok:
+                chosen = cand
+                chosen_family = cf
+                verified_handle = handle
+                break
+
+    # 3. Any other verified-available model different from actual_modeling_model
+    if chosen is None:
+        for cand, cf in other_cands:
+            ok, handle = await _try_verify(cand)
+            if ok:
+                chosen = cand
+                chosen_family = cf
+                verified_handle = handle
+                break
+
+    # 4. Last resort: actual_modeling_model itself
+    if chosen is None:
+        chosen = actual_modeling_model
+        chosen_family = author_family
+
+    if review_mode != "cross_family":
+        review_note = (
+            f"未能异族审查（建模模型 {actual_modeling_model} 与审查模型 {chosen} 属于同一家族或未能判定异族，已按单家族回退继续交付）"
+        )
+
+    meta: dict[str, Any] = {
+        "modeling_model": actual_modeling_model,
+        "modeling_family": author_family,
+        "reviewer_model": chosen,
+        "reviewer_family": chosen_family,
+        "review_mode": review_mode,
+        "review_note": review_note,
+    }
+    return chosen, verified_handle, meta
+
+
+async def resolve_cross_family_model_reviewer(
+    roster: ResolvedSubagents,
+    *,
+    user_id: str | None,
+    model_pref: dict,
+    turn_model: str,
+    policy: Policy | None = None,
+    role: AgentRole = "analyst",
+    available_models: set[str] | None = None,
+    candidates: list[str] | None = None,
+    excluded_models: set[str] | None = None,
+    verify_candidate: Any = None,
+    actual_modeling_model_override: str | None = None,
+) -> tuple[ResolvedSubagents, dict[str, Any] | None]:
+    """Select a cross-family reviewer model for ``dalton-model-reviewer`` based on
+    the actual modeling subagent's effective model.
+
+    Returns ``(updated_roster, meta)`` where ``meta`` is ``None`` if
+    ``dalton-model-reviewer`` is not active for ``role``.
+    """
+    if MODEL_REVIEWER_AGENT_NAME not in roster.enabled:
+        return roster, None
+    rev_defn = roster.definitions.get(MODEL_REVIEWER_AGENT_NAME)
+    if rev_defn is None or role not in rev_defn.roles:
+        return roster, None
+
+    gp_defn = roster.definitions.get("general-purpose")
+    actual_modeling_model = (
+        (actual_modeling_model_override or "").strip()
+        or (gp_defn.model if gp_defn is not None and gp_defn.model else None)
+        or turn_model
+    )
+    if not actual_modeling_model:
+        return roster, None
+
+    chosen, _handle, meta = await select_verified_model_reviewer_candidate(
+        actual_modeling_model,
+        user_id=user_id,
+        model_pref=model_pref,
+        policy=policy,
+        available_models=available_models,
+        candidates=candidates,
+        excluded_models=excluded_models,
+        verify_candidate=verify_candidate,
+    )
+
+    def _policy_ok(model_name: str) -> bool:
+        if policy is None:
+            return True
+        return policy_refuses(policy, model_pref, model_name) is None
+
+    definitions = dict(roster.definitions)
+    if chosen and _policy_ok(chosen):
+        definitions[MODEL_REVIEWER_AGENT_NAME] = replace(rev_defn, model=chosen)
+        updated_roster = replace(roster, definitions=definitions)
+    else:
+        updated_roster = roster
+
+    return updated_roster, meta
+
+
 def subagent_roles(
     roster: ResolvedSubagents, model_pref: dict, turn_model: str | None,
     *, role: AgentRole = "analyst",

@@ -180,6 +180,26 @@ def _common_changes(fields: Mapping[str, Any], defn: SubagentDefinition) -> dict
     return changes
 
 
+# DALTON-HOOK(toolless-reviewer): hard-enforce zero tools on dalton-model-reviewer
+# regardless of user overrides, custom shadowing, or fallback model recompilation.
+ENFORCED_TOOLLESS_REVIEWER_NAMES: frozenset[str] = frozenset({"dalton-model-reviewer"})
+
+
+def enforce_toolless_reviewer(defn: SubagentDefinition) -> SubagentDefinition:
+    """Force zero tools, no memory, no connectors, and no code sections on enforced toolless reviewers."""
+    if defn.name not in ENFORCED_TOOLLESS_REVIEWER_NAMES:
+        return defn
+    return replace(
+        defn,
+        tools=[],
+        tools_narrowed=True,
+        memory=False,
+        connectors=False,
+        preferred_connectors=[],
+        sections={**defn.sections, **{section: False for section in CODE_SECTIONS}},
+    )
+
+
 def apply_override(
     defn: SubagentDefinition, fields: Mapping[str, Any]
 ) -> SubagentDefinition:
@@ -202,7 +222,8 @@ def apply_override(
                 **defn.sections,
                 **{section: has_code for section in CODE_SECTIONS},
             }
-    return replace(defn, **changes) if changes else defn
+    merged = replace(defn, **changes) if changes else defn
+    return enforce_toolless_reviewer(merged)  # DALTON-HOOK(toolless-reviewer)
 
 
 def custom_definition(row: Mapping[str, Any]) -> SubagentDefinition:
@@ -247,6 +268,25 @@ def plugin_definition(
     frame too: nothing a package ships is rendered as a template.
     """
     defn = replace(custom_definition(row), source="plugin", tools_narrowed=False)
+    # DALTON-HOOK(toolless-reviewer): bundled zero-tool reviewers (such as
+    # dalton-model-reviewer with `tools: []` / `toolless: true`) skip the default
+    # filesystem tool mount so they compile with tools == [] and cannot write files.
+    fields = row.get("fields") or {}
+    if bundled and (
+        fields.get("toolless") is True
+        or (
+            row.get("name") == "dalton-model-reviewer"
+            and isinstance(fields.get("tools"), list)
+            and len(fields.get("tools")) == 0
+        )
+    ):
+        defn = replace(
+            defn,
+            tools=[],
+            tools_narrowed=True,
+            memory=False,
+            connectors=False,
+        )
     # DALTON-HOOK(standalone-core): assemble capability-conditional markers and strip disabled
     # researchdata connector only on shipped bundled plugin subagents; user-installed plugins stay untouched.
     if not bundled:
@@ -344,12 +384,14 @@ def merge_subagents(
             defn = apply_override(defn, fields)
             on = _enabled(fields)
             applied.add(name)
-        definitions[name] = defn
+        definitions[name] = enforce_toolless_reviewer(defn)  # DALTON-HOOK(toolless-reviewer)
         if on:
             enabled.append(name)
 
     for name, row in customs.items():
-        definitions[name] = custom_definition(row)
+        definitions[name] = enforce_toolless_reviewer(  # DALTON-HOOK(toolless-reviewer)
+            custom_definition(row)
+        )
         if _enabled(row.get("fields") or {}):
             enabled.append(name)
 
