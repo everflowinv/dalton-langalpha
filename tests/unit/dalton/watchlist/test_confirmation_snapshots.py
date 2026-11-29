@@ -319,7 +319,32 @@ def _wire_in_memory_watchlist(
         ]
         return valid, []
 
+    async def _fake_verify_session(config: Any, *, conn: Any = None, mark_turn: bool = True):
+        _ = (conn, mark_turn)
+        cfg = (config or {}).get("configurable") or {}
+        uid = str(cfg.get("user_id") or "").strip()
+        tid = str(cfg.get("thread_id") or str(uuid.uuid4()))
+        return uid, tid
+
+    async def _fake_verify_tx(conn: Any, *, config: Any, mark_turn: bool = True):
+        _ = (conn, mark_turn)
+        cfg = (config or {}).get("configurable") or {}
+        uid = str(cfg.get("user_id") or "").strip()
+        tid = str(cfg.get("thread_id") or str(uuid.uuid4()))
+        return uid, tid
+
     monkeypatch.setattr(coverage_db, "get_db_connection", _fake_db_conn)
+    monkeypatch.setattr(cov_tools_mod.watchlist_privacy, "get_db_connection", _fake_db_conn)
+    monkeypatch.setattr(
+        cov_tools_mod,
+        "verify_personal_watchlist_session",
+        create_autospec(cov_tools_mod.verify_personal_watchlist_session, side_effect=_fake_verify_session),
+    )
+    monkeypatch.setattr(
+        cov_tools_mod,
+        "verify_personal_watchlist_thread_tx",
+        create_autospec(cov_tools_mod.verify_personal_watchlist_thread_tx, side_effect=_fake_verify_tx),
+    )
     monkeypatch.setattr(
         coverage_db,
         "acquire_coverage_advisory_lock",

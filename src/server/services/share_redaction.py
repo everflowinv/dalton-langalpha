@@ -260,9 +260,14 @@ def _without_user_id_pairs(text: str) -> str:
     return _USER_ID_PAIR_LAST.sub("", _USER_ID_PAIR_FIRST.sub("", text))
 
 
-# DALTON-HOOK(watchlist): detect turns invoking personal watchlist tools for whole-turn assistant body replacement
-def _watchlist_tool_turns(events: list[dict[str, Any]]) -> set[int]:
-    turns: set[int] = set()
+# DALTON-HOOK(watchlist): detect earliest turn touching personal watchlist tools or context for session-level hiding
+def _watchlist_start_turn_from_events(
+    events: list[dict[str, Any]],
+) -> tuple[int | None, bool]:
+    from src.dalton.watchlist.privacy import _user_meta_has_personal_watchlist
+
+    start_turn: int | None = None
+    has_unindexed = False
     last_turn: int | None = None
     for item in events:
         data = item.get("data")
@@ -273,12 +278,21 @@ def _watchlist_tool_turns(events: list[dict[str, Any]]) -> set[int]:
             last_turn = raw_ti
         elif isinstance(raw_ti, str) and raw_ti.strip().isdigit():
             last_turn = int(raw_ti.strip())
-        if item.get("event") == "tool_calls" and isinstance(data.get("tool_calls"), list):
+        ev = item.get("event")
+        touched = False
+        if ev == "tool_calls" and isinstance(data.get("tool_calls"), list):
             for call in data["tool_calls"]:
                 if isinstance(call, dict) and call.get("name") in _PERSONAL_WATCHLIST_TOOL_NAMES:
-                    if last_turn is not None:
-                        turns.add(last_turn)
-    return turns
+                    touched = True
+                    break
+        elif ev == "user_message" and _user_meta_has_personal_watchlist(data.get("metadata")):
+            touched = True
+        if touched:
+            if last_turn is not None:
+                start_turn = last_turn if start_turn is None else min(start_turn, last_turn)
+            else:
+                has_unindexed = True
+    return start_turn, has_unindexed
 
 
 class ShareRedaction:
@@ -293,8 +307,9 @@ class ShareRedaction:
         self,
         events: list[dict[str, Any]],
         *,
-        # DALTON-HOOK(watchlist): optional server-marked personal watchlist turns for whole-turn assistant replacement
+        # DALTON-HOOK(watchlist): server-persisted thread start turn (and legacy turns) for session-level hiding
         watchlist_turns: Iterable[int] | None = None,
+        watchlist_start_turn: int | None = None,
     ) -> None:
         self._order_calls = _order_call_ids(events)
         self._cleared_calls = _cleared_call_ids(events)
@@ -303,14 +318,56 @@ class ShareRedaction:
         # repeat later, so this follows the stream rather than reading the
         # thread up front.
         self._call_names: dict[str, str | None] = {}
-        # DALTON-HOOK(watchlist): server-marked personal watchlist turns & once-per-turn replacement guard
-        self._watchlist_turns: set[int] = {
-            int(t)
-            for t in (watchlist_turns or ())
-            if isinstance(t, int) and not isinstance(t, bool)
-        } | _watchlist_tool_turns(events)
+        # DALTON-HOOK(watchlist): thread-level private start turn & once-per-turn notice guard
+        start_candidates: list[int] = []
+        if isinstance(watchlist_start_turn, int) and not isinstance(watchlist_start_turn, bool):
+            start_candidates.append(int(watchlist_start_turn))
+        for t in watchlist_turns or ():
+            if isinstance(t, int) and not isinstance(t, bool):
+                start_candidates.append(int(t))
+        ev_start_turn, ev_unindexed = _watchlist_start_turn_from_events(events)
+        if ev_start_turn is not None:
+            start_candidates.append(ev_start_turn)
+        self._watchlist_start_turn: int | None = (
+            min(start_candidates) if start_candidates else None
+        )
+        self._watchlist_all_hidden: bool = bool(ev_unindexed)
         self._watchlist_notice_emitted: set[int] = set()
         self._last_turn_index: int | None = None
+
+    # DALTON-HOOK(watchlist): track turn index across user_message boundaries & evaluate session-level hiding
+    def note_turn(self, raw_turn: Any) -> int | None:
+        if isinstance(raw_turn, int) and not isinstance(raw_turn, bool):
+            self._last_turn_index = raw_turn
+            return raw_turn
+        if isinstance(raw_turn, str) and raw_turn.strip().isdigit():
+            parsed = int(raw_turn.strip())
+            self._last_turn_index = parsed
+            return parsed
+        return self._last_turn_index
+
+    # DALTON-HOOK(watchlist): return True iff turn_index is at or after the thread's private watchlist start turn
+    def is_turn_watchlist_hidden(self, turn_index: int | None) -> bool:
+        if self._watchlist_all_hidden:
+            return True
+        if self._watchlist_start_turn is None or turn_index is None:
+            return False
+        return turn_index >= self._watchlist_start_turn
+
+    # DALTON-HOOK(watchlist): emit the single hidden-turn notice when a hidden turn had no assistant message_chunk
+    def pop_missing_watchlist_notice(
+        self, turn_index: int | None, *, thread_id: Any = None
+    ) -> dict[str, Any] | None:
+        if (
+            turn_index is None
+            or not self.is_turn_watchlist_hidden(turn_index)
+            or turn_index in self._watchlist_notice_emitted
+        ):
+            return None
+        self._watchlist_notice_emitted.add(turn_index)
+        from src.dalton.watchlist.privacy import build_hidden_watchlist_turn_chunk
+
+        return build_hidden_watchlist_turn_chunk(turn_index, thread_id=thread_id)
 
     def query(self, q: dict[str, Any]) -> tuple[Any, Any]:
         """A query row's text and metadata, less what a viewer must not read.
@@ -335,15 +392,12 @@ class ShareRedaction:
                 metadata["wakeup"] = without_keys(
                     metadata["wakeup"], _WAKEUP_ORDER_KEYS
                 )
-            # DALTON-HOOK(watchlist): strip attached personal watchlist context items from shared query metadata
-            if isinstance(metadata.get("additional_context"), list):
-                from src.dalton.watchlist.privacy import is_personal_watchlist_context_item
+            # DALTON-HOOK(watchlist): strip attached personal watchlist context & widget items from shared query metadata
+            from src.dalton.watchlist.privacy import (
+                strip_personal_watchlist_from_user_metadata,
+            )
 
-                metadata["additional_context"] = [
-                    item
-                    for item in metadata["additional_context"]
-                    if not is_personal_watchlist_context_item(item)
-                ]
+            metadata, _ = strip_personal_watchlist_from_user_metadata(metadata)
         content = (
             "" if q.get("type") in NOTIFICATION_QUERY_TYPES else q.get("content")
         )
@@ -375,37 +429,28 @@ class ShareRedaction:
         if event_type in _ERROR_TEXT_EVENTS:
             data.pop("error", None)
         if event_type == "fork_divider":
-            data = _anonymous_divider(data)
-        # DALTON-HOOK(watchlist): replace entire assistant body on server-marked personal watchlist turns
-        raw_ti = data.get("turn_index")
-        turn_index: int | None
-        if isinstance(raw_ti, int) and not isinstance(raw_ti, bool):
-            turn_index = raw_ti
-            self._last_turn_index = raw_ti
-        elif isinstance(raw_ti, str) and raw_ti.strip().isdigit():
-            turn_index = int(raw_ti.strip())
-            self._last_turn_index = turn_index
-        else:
-            turn_index = self._last_turn_index
-        if turn_index is not None and turn_index in self._watchlist_turns:
-            if event_type == "message_chunk" and data.get("role") in (None, "assistant"):
-                if turn_index in self._watchlist_notice_emitted:
+            return _anonymous_divider(data)
+        # DALTON-HOOK(watchlist): from private watchlist start turn onward, suppress all tools/subagents/artifacts and replace assistant output with one fixed notice per turn
+        turn_index = self.note_turn(data.get("turn_index"))
+        if self.is_turn_watchlist_hidden(turn_index):
+            if (
+                event_type == "message_chunk"
+                and data.get("role") in (None, "assistant")
+                and data.get("agent") in (None, "", "main", "ptc")
+            ):
+                notice_key = turn_index if turn_index is not None else -1
+                if notice_key in self._watchlist_notice_emitted:
                     return None
-                self._watchlist_notice_emitted.add(turn_index)
-                from src.dalton.watchlist.privacy import PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE
+                self._watchlist_notice_emitted.add(notice_key)
+                from src.dalton.watchlist.privacy import (
+                    build_hidden_watchlist_turn_chunk,
+                )
 
-                return {
-                    "turn_index": turn_index,
-                    "agent": "main",
-                    "id": data.get("id") or f"redacted-watchlist-{turn_index}",
-                    "role": "assistant",
-                    "content": PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE,
-                    "content_type": "text",
-                    "finish_reason": "stop",
-                    "phase": "final_answer",
-                }
-            if event_type == "artifact":
-                return None
+                return build_hidden_watchlist_turn_chunk(
+                    turn_index if turn_index is not None else 0,
+                    chunk_id=data.get("id"),
+                )
+            return None
         if event_type == "tool_calls":
             self._tool_calls(data)
         elif event_type == "tool_call_result":

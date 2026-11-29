@@ -1790,7 +1790,7 @@ class WatchlistMetricsService:
                 items[sym]["custom_columns"] = {slug: None for slug in output_custom_slugs}
 
         pending_benchmark_set = pending_std_benchmark_set | pending_long_benchmark_set
-        if pending_benchmark_set and eval_custom_columns and custom_columns_error is None:
+        if pending_benchmark_set and eval_custom_columns:
             pending_set.update(listed_symbols)
 
         pending_symbols = [sym for sym in listed_symbols if sym in pending_set]

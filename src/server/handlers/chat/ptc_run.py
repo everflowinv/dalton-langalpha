@@ -285,11 +285,18 @@ async def astream_ptc_workflow(
         or user_id
     )
     is_colleague_turn = (not identity.shared) and (workspace_owner_id != str(user_id))
-    # DALTON-HOOK(watchlist): strip personal watchlist context on shared workspaces/threads or foreign turns
+    # DALTON-HOOK(watchlist): strip personal watchlist context unless server-side effective privacy passes
     from src.dalton.watchlist.privacy import sanitize_turn_watchlist_context
 
     await sanitize_turn_watchlist_context(
-        request, thread_id=thread_id, is_shared=bool(identity.shared), user_id=user_id, workspace_owner_id=workspace_owner_id
+        request,
+        thread_id=thread_id,
+        workspace_id=workspace_id,
+        is_shared=bool(identity.shared),
+        user_id=user_id,
+        workspace_owner_id=workspace_owner_id,
+        agent_role=route.role,
+        extra_configurable=extra_configurable,
     )
     tail_turn_no_new_work = bool((run_metadata or {}).get("tail_turn_no_new_work"))
     origin_channel = str((run_metadata or {}).get("origin_channel") or "web")
@@ -1312,8 +1319,31 @@ async def astream_ptc_workflow(
             if isinstance(input_state, dict) and input_state.get("messages")
             else None
         )
-        # DALTON-HOOK(watchlist): inject allowed personal watchlist context inline reminder
-        from src.dalton.watchlist.privacy import build_watchlist_context_reminder
+        # DALTON-HOOK(watchlist): verify effective privacy, persist thread start turn, and inject allowed personal watchlist context
+        from src.dalton.watchlist.privacy import (
+            admit_and_mark_watchlist_context_injection,
+            is_personal_watchlist_context_item,
+        )
+
+        watchlist_reminder, watchlist_ctx_allowed = (
+            await admit_and_mark_watchlist_context_injection(
+                request,
+                inline_target_present=(inline_target is not None),
+                thread_id=thread_id,
+                workspace_id=workspace_id,
+                user_id=user_id,
+                workspace_owner_id=workspace_owner_id,
+                is_shared=bool(identity.shared),
+                run_id=run_id,
+                turn_index=run_handle.turn_index,
+                agent_role=route.role,
+                extra_configurable=extra_configurable,
+            )
+        )
+        if not watchlist_ctx_allowed and widget_ctxs:
+            widget_ctxs = [
+                w for w in widget_ctxs if not is_personal_watchlist_context_item(w)
+            ]
 
         inject_inline_reminders(
             inline_target,
@@ -1321,7 +1351,7 @@ async def astream_ptc_workflow(
                 build_directive_reminder(directives),
                 build_widget_context_reminder(widget_ctxs),
                 build_chart_selection_reminder(chart_selections),
-                build_watchlist_context_reminder(request.additional_context),
+                watchlist_reminder,
             ],
         )
 

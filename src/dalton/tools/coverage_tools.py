@@ -13,16 +13,21 @@ from langgraph.errors import GraphBubbleUp
 from langgraph.prebuilt import InjectedState
 from langgraph.types import Command
 
-from src.dalton.company_identity import is_company_system_user
 from src.dalton.coverage import (
     CoverageDataSourceError,
     list_user_coverage_summary,
     preview_coverage_group,
 )
+from src.dalton.watchlist import privacy as watchlist_privacy
 from src.dalton.watchlist.policies import (
     DEFAULT_TIER_POLICIES,
     get_tier_policy_presets,
     get_user_tier_policies,
+)
+from src.dalton.watchlist.privacy import (
+    WatchlistPrivateSessionDeniedError,
+    verify_personal_watchlist_session,
+    verify_personal_watchlist_thread_tx,
 )
 from src.dalton.watchlist.service import (
     WatchlistMutationService,
@@ -138,23 +143,6 @@ def build_coverage_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
         Returns:
             包含名单摘要、规则组预览、各档策略或变更结果的 JSON 载荷。完成名单变更后，询问用户是否通过 `dalton_system_jobs(action="run_now", key="dalton-earnings-calendar")` 立即刷新个人财报日历。
         """
-        configurable = (config or {}).get("configurable") or {}
-        user_id = str(configurable.get("user_id") or "").strip()
-        if not user_id:
-            return error_command(
-                "user_id is required",
-                tool_call_id,
-                ok=False,
-                code="missing_user_id",
-            )
-        if is_company_system_user(user_id):
-            return error_command(
-                "个人观察名单仅限用户本人读写。",
-                tool_call_id,
-                ok=False,
-                code="company_system_forbidden",
-            )
-
         act = str(action or "").strip().lower()
         if act not in _VALID_ACTIONS:
             return error_command(
@@ -170,11 +158,19 @@ def build_coverage_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
 
         try:
             if act == "list":
-                res = await list_user_coverage_summary(user_id)
+                async with watchlist_privacy.get_db_connection() as db_conn, db_conn.transaction():
+                    user_id, _thread_id = await verify_personal_watchlist_thread_tx(
+                        db_conn, config=config, mark_turn=True
+                    )
+                    res = await list_user_coverage_summary(user_id, conn=db_conn)
                 return success_command(_json_safe({**res, "success": True}), tool_call_id)
 
             if act == "get_tier_policy":
-                policies = await get_user_tier_policies(user_id)
+                async with watchlist_privacy.get_db_connection() as db_conn, db_conn.transaction():
+                    user_id, _thread_id = await verify_personal_watchlist_thread_tx(
+                        db_conn, config=config, mark_turn=True
+                    )
+                    policies = await get_user_tier_policies(user_id, conn=db_conn)
                 return success_command(
                     _json_safe(
                         {
@@ -190,12 +186,17 @@ def build_coverage_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
                 )
 
             if act == "preview_group":
+                await verify_personal_watchlist_session(config, mark_turn=False)
                 eff_label = str(label or "").strip() or "未命名规则组"
                 res = await preview_coverage_group(
                     label=eff_label,
                     criteria=criteria or {},
                 )
                 return success_command(_json_safe({**res, "success": True}), tool_call_id)
+
+            user_id, _thread_id = await verify_personal_watchlist_session(
+                config, mark_turn=True
+            )
 
             if act == "update_tags":
                 norm_tickers = _normalize_tickers_arg(tickers)
@@ -348,6 +349,13 @@ def build_coverage_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
             )
         except GraphBubbleUp:
             raise
+        except WatchlistPrivateSessionDeniedError as exc:
+            return error_command(
+                exc.message,
+                tool_call_id,
+                ok=False,
+                code=exc.code,
+            )
         except WatchlistScopeChangedError:
             return error_command(
                 "情况已变化，请重新发起",

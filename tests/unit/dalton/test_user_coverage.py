@@ -1020,6 +1020,51 @@ async def test_cos_coverage_tool_binding_actions_and_quarterly_preflight(
             "failed_items": [],
         }
 
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _dummy_cov_conn(_conn: Any = None):
+        class _Tx:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return False
+
+        class _C:
+            def transaction(self):
+                return _Tx()
+
+        yield _C()
+
+    async def _fake_cov_verify_session(config: Any, *, conn: Any = None, mark_turn: bool = True):
+        _ = (conn, mark_turn)
+        cfg_d = (config or {}).get("configurable") or {}
+        uid_v = str(cfg_d.get("user_id") or "").strip()
+        if not uid_v:
+            raise cov_tools_mod.WatchlistPrivateSessionDeniedError("missing_user_id", "missing user_id")
+        if cov_tools_mod.watchlist_privacy.is_company_system_user(uid_v):
+            raise cov_tools_mod.WatchlistPrivateSessionDeniedError(
+                "company_system_forbidden", "company system forbidden"
+            )
+        return uid_v, str(cfg_d.get("thread_id") or "00000000-0000-4000-8000-000000000001")
+
+    async def _fake_cov_verify_tx(conn: Any, *, config: Any, mark_turn: bool = True):
+        _ = conn
+        return await _fake_cov_verify_session(config, mark_turn=mark_turn)
+
+    monkeypatch.setattr(cov_tools_mod.watchlist_privacy, "get_db_connection", _dummy_cov_conn)
+    monkeypatch.setattr(
+        cov_tools_mod,
+        "verify_personal_watchlist_session",
+        create_autospec(cov_tools_mod.verify_personal_watchlist_session, side_effect=_fake_cov_verify_session),
+    )
+    monkeypatch.setattr(
+        cov_tools_mod,
+        "verify_personal_watchlist_thread_tx",
+        create_autospec(cov_tools_mod.verify_personal_watchlist_thread_tx, side_effect=_fake_cov_verify_tx),
+    )
+
     hitl_mock = create_autospec(
         sec_commands.hitl_confirm,
         return_value=(True, {"decisions": [{"type": "approve"}]}),

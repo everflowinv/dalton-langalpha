@@ -203,6 +203,11 @@ def _cache_put_many(
     *,
     deadline: float | None = None,
 ) -> None:
+    """Atomically verify deadline and publish an entire batch under ``_CUSTOM_COL_CACHE_LOCK``.
+
+    All eviction and staging occur BEFORE the single commit-or-timeout decision so a timeout
+    guarantees strictly zero entries from ``entries`` are written to ``_CUSTOM_COL_VALUE_CACHE``.
+    """
     if not entries:
         return
     with _CUSTOM_COL_CACHE_LOCK:
@@ -211,13 +216,19 @@ def _cache_put_many(
             raise CustomColumnTimeoutError()
         eff_now = locked_now if now_m is None else now_m
         _evict_expired_cache_entries_locked(eff_now)
-        for k, v in entries.items():
-            _CUSTOM_COL_VALUE_CACHE[k] = (eff_now, v)
+        staged = [(k, (eff_now, v)) for k, v in entries.items()]
+        # Single atomic commit decision after eviction & staging, before mutating the shared cache
+        commit_now = time.monotonic()
+        if deadline is not None and commit_now > deadline:
+            raise CustomColumnTimeoutError()
+        if now_m is None:
+            eff_now = commit_now
+            staged = [(k, (eff_now, v)) for k, (_ts, v) in staged]
+        for k, entry in staged:
+            _CUSTOM_COL_VALUE_CACHE[k] = entry
             _CUSTOM_COL_VALUE_CACHE.move_to_end(k)
-        if len(_CUSTOM_COL_VALUE_CACHE) > CUSTOM_COL_CACHE_MAX_ENTRIES:
-            _evict_expired_cache_entries_locked(eff_now)
-            while len(_CUSTOM_COL_VALUE_CACHE) > CUSTOM_COL_CACHE_MAX_ENTRIES:
-                _CUSTOM_COL_VALUE_CACHE.popitem(last=False)
+        while len(_CUSTOM_COL_VALUE_CACHE) > CUSTOM_COL_CACHE_MAX_ENTRIES:
+            _CUSTOM_COL_VALUE_CACHE.popitem(last=False)
 
 
 def _clear_custom_column_cache_for_tests() -> None:
@@ -747,6 +758,12 @@ def preload_symbol_timezones(symbols: Sequence[str]) -> dict[str, ZoneInfo]:
     return out
 
 
+def _lossless_float_token(value: float) -> str:
+    """Lossless IEEE-754 float64 encoding (normalizing ``-0.0`` to ``0.0``) matching ``np.float64``."""
+    f = float(value)
+    return (0.0 if f == 0.0 else f).hex()
+
+
 def _bars_history_version(
     bars: Sequence[Mapping[str, Any]],
     *,
@@ -754,12 +771,12 @@ def _bars_history_version(
     symbol: str | None = None,
     deadline: float | None = None,
 ) -> str | None:
-    """Compute a deterministic content fingerprint across the full bounded daily bar history.
+    """Compute a deterministic lossless content fingerprint across the full bounded daily bar history.
 
     Covers every bar's date, close, high, low, and volume in canonical sorted-date order
-    (matching ``_parse_bar_series``). Returns ``None`` when the series is empty or any valid
-    bar lacks a reliable date, signalling callers to bypass the cache rather than key on
-    incomplete input versions.
+    (matching ``_parse_bar_series``) using full float64 precision. Returns ``None`` when the
+    series is empty or any valid bar lacks a reliable date, signalling callers to bypass the
+    cache rather than key on incomplete input versions.
     """
     if deadline is not None and time.monotonic() > deadline:
         raise CustomColumnTimeoutError()
@@ -794,23 +811,27 @@ def _bars_history_version(
         if deadline is not None and (idx & 0xFF) == 0 and time.monotonic() > deadline:
             raise CustomColumnTimeoutError()
         c, h_eff, lo_eff, v_eff = by_dt[dt]
-        v_str = f"{v_eff:.6f}" if v_eff is not None else ""
-        digest.update(f"{dt.isoformat()}|{c:.6f}|{h_eff:.6f}|{lo_eff:.6f}|{v_str};".encode("ascii"))
+        v_str = _lossless_float_token(v_eff) if v_eff is not None else ""
+        digest.update(
+            f"{dt.isoformat()}|{_lossless_float_token(c)}|{_lossless_float_token(h_eff)}|{_lossless_float_token(lo_eff)}|{v_str};".encode(
+                "ascii"
+            )
+        )
     return f"{sorted_dates[-1].isoformat()}:{len(sorted_dates)}:{digest.hexdigest()}"
 
 
 def _quote_input_version(metrics: Mapping[str, Any]) -> str:
-    """Build deterministic quote fingerprint for intraday price/high/low overrides."""
+    """Build deterministic lossless quote fingerprint for intraday price/high/low overrides."""
     lp = _to_float(metrics.get("price"))
     dh = _to_float(metrics.get("day_high"))
     dl = _to_float(metrics.get("day_low"))
     parts: list[str] = []
     if lp is not None and lp > 0:
-        parts.append(f"p={lp:.6f}")
+        parts.append(f"p={_lossless_float_token(lp)}")
     if dh is not None and dh > 0:
-        parts.append(f"h={dh:.6f}")
+        parts.append(f"h={_lossless_float_token(dh)}")
     if dl is not None and dl > 0:
-        parts.append(f"l={dl:.6f}")
+        parts.append(f"l={_lossless_float_token(dl)}")
     return ",".join(parts) if parts else "eod"
 
 
@@ -1726,12 +1747,12 @@ class CustomColumnEngine:
 
             results[sym] = sym_out_vals
 
-        # Final deadline check BEFORE and INSIDE `_CUSTOM_COL_CACHE_LOCK` before publishing results
-        if time.monotonic() > eff_deadline:
-            raise CustomColumnTimeoutError()
+        # Single atomic publish step: timeout check & cache commit happen together inside
+        # `_cache_put_many` so a timeout guarantees zero entries written and a committed
+        # publish never subsequently raises a timeout error.
         if pending_cache_writes:
             _cache_put_many(pending_cache_writes, deadline=eff_deadline)
-        if time.monotonic() > eff_deadline:
+        elif time.monotonic() > eff_deadline:
             raise CustomColumnTimeoutError()
 
         return results

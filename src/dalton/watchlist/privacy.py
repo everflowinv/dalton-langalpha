@@ -23,6 +23,7 @@ PERSONAL_WATCHLIST_TOOL_NAMES: frozenset[str] = frozenset(
 )
 
 PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE = "这段回复引用了个人观察名单，分享时已隐藏"
+PERSONAL_WATCHLIST_START_TURN_METADATA_KEY = "personal_watchlist_start_turn"
 PERSONAL_WATCHLIST_TURNS_METADATA_KEY = "personal_watchlist_turns"
 PERSONAL_WATCHLIST_TOUCHED_METADATA_KEY = "personal_watchlist_touched"
 
@@ -86,29 +87,53 @@ def is_personal_watchlist_turn_allowed(
 
 
 def is_personal_watchlist_context_item(ctx: Any) -> bool:
-    """Return True if an ``additional_context`` item carries personal watchlist data."""
+    """Return True if an ``additional_context`` or ``widget_contexts`` item carries personal watchlist data."""
     if ctx is None:
         return False
     ctx_type = str(_attr_or_key(ctx, "type") or "").strip().lower()
     if ctx_type in ("watchlist_context", "watchlist", "personal_watchlist", "coverage"):
         return True
-    if ctx_type == "widget":
-        widget_type = str(_attr_or_key(ctx, "widget_type") or "").strip().lower()
-        if widget_type in _PERSONAL_WATCHLIST_WIDGET_TYPES:
+    widget_type = str(_attr_or_key(ctx, "widget_type") or "").strip().lower()
+    if widget_type in _PERSONAL_WATCHLIST_WIDGET_TYPES:
+        return True
+    top_tab = str(_attr_or_key(ctx, "tab") or "").strip().lower()
+    if top_tab == "coverage":
+        return True
+    top_source = str(_attr_or_key(ctx, "source") or "").strip().lower()
+    if top_source in _PERSONAL_WATCHLIST_WIDGET_TYPES:
+        return True
+    data = _attr_or_key(ctx, "data")
+    if isinstance(data, Mapping):
+        tab = str(data.get("tab") or "").strip().lower()
+        if tab == "coverage":
             return True
-        data = _attr_or_key(ctx, "data")
-        if isinstance(data, Mapping):
-            tab = str(data.get("tab") or "").strip().lower()
-            if tab == "coverage":
-                return True
-            if str(data.get("source") or "").strip().lower() in _PERSONAL_WATCHLIST_WIDGET_TYPES:
-                return True
+        if str(data.get("source") or "").strip().lower() in _PERSONAL_WATCHLIST_WIDGET_TYPES:
+            return True
+    if ctx_type == "widget":
         return False
     if ctx_type == "text":
         content = str(_attr_or_key(ctx, "content") or "").strip().lower()
         if any(marker in content for marker in _PERSONAL_WATCHLIST_TEXT_MARKERS):
             return True
     return False
+
+
+def strip_personal_watchlist_from_user_metadata(
+    meta: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], bool]:
+    """Strip personal watchlist items from user message ``additional_context`` and ``widget_contexts``."""
+    if not isinstance(meta, Mapping):
+        return {}, False
+    out = dict(meta)
+    changed = False
+    for key in ("additional_context", "widget_contexts"):
+        raw_list = out.get(key)
+        if isinstance(raw_list, list):
+            filtered = [item for item in raw_list if not is_personal_watchlist_context_item(item)]
+            if len(filtered) != len(raw_list):
+                out[key] = filtered
+                changed = True
+    return out, changed
 
 
 def strip_watchlist_context_if_shared(
@@ -160,22 +185,163 @@ async def _is_thread_publicly_shared(thread_id: str | None) -> bool:
     return await is_thread_shared(thread_id)
 
 
+async def _is_watchlist_context_effectively_private_tx(
+    conn: Any,
+    *,
+    thread_id: str | None,
+    workspace_id: str,
+    user_id: str,
+    allow_missing_thread: bool = True,
+) -> bool:
+    """Evaluate the same server-side effective privacy boundary used by watchlist tools."""
+    from src.dalton.services.personal_integration_guard import (
+        _is_non_dm_channel_external_id,
+        _is_workspace_effectively_private_tx,
+    )
+
+    norm_ws_id = normalize_uuid(str(workspace_id or "").strip())
+    if norm_ws_id is None:
+        return False
+
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT workspace_id, user_id AS ws_owner, config AS ws_config
+            FROM workspaces
+            WHERE workspace_id = %s::uuid
+            FOR SHARE
+            """,
+            (norm_ws_id,),
+        )
+        ws_row = await cur.fetchone()
+    if not isinstance(ws_row, Mapping):
+        return False
+
+    ws_owner = str(ws_row.get("ws_owner") or "").strip()
+    if not ws_owner or ws_owner != user_id:
+        return False
+
+    ws_private = await _is_workspace_effectively_private_tx(
+        conn,
+        workspace_id=norm_ws_id,
+        ws_owner=ws_owner,
+        ws_config=ws_row.get("ws_config"),
+        caller_user_id=user_id,
+    )
+    if not ws_private:
+        return False
+
+    norm_tid = normalize_uuid(str(thread_id or "").strip())
+    if norm_tid is None:
+        return allow_missing_thread
+
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT t.conversation_thread_id,
+                   t.workspace_id,
+                   COALESCE(t.user_id, w.user_id) AS thread_owner,
+                   t.external_id AS thread_external_id,
+                   COALESCE(t.is_shared, FALSE) AS is_shared,
+                   t.workspace_shared_at
+            FROM conversation_threads t
+            JOIN workspaces w ON w.workspace_id = t.workspace_id
+            WHERE t.conversation_thread_id = %s::uuid
+            FOR SHARE OF t
+            """,
+            (norm_tid,),
+        )
+        t_row = await cur.fetchone()
+
+    if not isinstance(t_row, Mapping):
+        return allow_missing_thread
+
+    thread_owner = str(t_row.get("thread_owner") or "").strip()
+    if not thread_owner or thread_owner != user_id:
+        return False
+    if bool(t_row.get("is_shared")) or t_row.get("workspace_shared_at") is not None:
+        return False
+    if _is_non_dm_channel_external_id(t_row.get("thread_external_id")):
+        return False
+    return True
+
+
 async def sanitize_turn_watchlist_context(
     request: Any,
     *,
     thread_id: str | None = None,
+    workspace_id: str | None = None,
     is_shared: bool = False,
     user_id: str | None = None,
     workspace_owner_id: str | None = None,
+    agent_role: str | None = None,
+    extra_configurable: Mapping[str, Any] | None = None,
 ) -> None:
-    """Strip personal watchlist context from ``request.additional_context`` if workspace or thread is shared."""
+    """Strip personal watchlist context from ``request.additional_context`` unless effectively private.
+
+    Uses the same server-side effective privacy boundary as watchlist tools (including
+    ``is_shared=false`` workspaces that are colleague-readable under Dalton workspace sharing).
+    """
+    from src.dalton.services.personal_integration_guard import (
+        _is_non_dm_channel_external_id,
+        extract_surface_context,
+    )
+
     raw = getattr(request, "additional_context", None)
     if not raw:
         return
     has_wl = any(is_personal_watchlist_context_item(item) for item in raw)
     if not has_wl:
         return
-    thread_shared = await _is_thread_publicly_shared(thread_id) if not is_shared else True
+
+    uid = str(user_id or "").strip()
+    basic_ok = (
+        bool(uid)
+        and not is_company_system_user(uid)
+        and is_personal_watchlist_turn_allowed(
+            is_shared=is_shared,
+            thread_is_shared=False,
+            user_id=uid,
+            workspace_owner_id=workspace_owner_id,
+        )
+    )
+    if basic_ok and isinstance(extra_configurable, Mapping):
+        surf_ctx = extract_surface_context(
+            {"configurable": {**dict(extra_configurable), "user_id": uid, "agent_role": agent_role or ""}}
+        )
+        chat_type = surf_ctx.get("chat_type")
+        if chat_type is not None and chat_type != "dm":
+            basic_ok = False
+        if _is_non_dm_channel_external_id(surf_ctx.get("external_thread_id")):
+            basic_ok = False
+
+    if not basic_ok:
+        request.additional_context = [
+            item for item in raw if not is_personal_watchlist_context_item(item)
+        ]
+        return
+
+    ws_id_str = str(workspace_id or "").strip()
+    if ws_id_str:
+        try:
+            async with get_db_connection() as db_conn, db_conn.transaction():
+                effectively_private = await _is_watchlist_context_effectively_private_tx(
+                    db_conn,
+                    thread_id=thread_id,
+                    workspace_id=ws_id_str,
+                    user_id=uid,
+                    allow_missing_thread=True,
+                )
+        except Exception:
+            # Fail-closed: if effective privacy cannot be verified, strip personal watchlist context
+            effectively_private = False
+        if not effectively_private:
+            request.additional_context = [
+                item for item in raw if not is_personal_watchlist_context_item(item)
+            ]
+        return
+
+    thread_shared = await _is_thread_publicly_shared(thread_id)
     request.additional_context = strip_watchlist_context_if_shared(
         raw,
         is_shared=is_shared,
@@ -183,6 +349,62 @@ async def sanitize_turn_watchlist_context(
         user_id=user_id,
         workspace_owner_id=workspace_owner_id,
     )
+
+
+async def admit_and_mark_watchlist_context_injection(
+    request: Any,
+    *,
+    inline_target_present: bool,
+    thread_id: str | None,
+    workspace_id: str | None,
+    user_id: str | None,
+    workspace_owner_id: str | None = None,
+    is_shared: bool = False,
+    run_id: str | None = None,
+    turn_index: int | None = None,
+    agent_role: str | None = None,
+    extra_configurable: Mapping[str, Any] | None = None,
+) -> tuple[str | None, bool]:
+    """Verify effective privacy and persist thread start turn before injecting ``watchlist_context``.
+
+    Runs the exact same transactional ``verify_personal_watchlist_session`` check (``FOR UPDATE OF t``,
+    ``FOR SHARE OF w``, ``_is_workspace_effectively_private_tx``, and atomic ``personal_watchlist_start_turn``
+    persistence) right before inline reminder injection. Returns ``(reminder_text, allowed)``.
+    """
+    raw = getattr(request, "additional_context", None)
+    if not inline_target_present or not raw:
+        return None, True
+    if not any(is_personal_watchlist_context_item(item) for item in raw):
+        return None, True
+
+    configurable: dict[str, Any] = dict(extra_configurable or {})
+    configurable.update(
+        {
+            "user_id": str(user_id or "").strip(),
+            "thread_id": str(thread_id or "").strip(),
+            "workspace_id": str(workspace_id or "").strip(),
+            "turn_admitted_workspace_id": str(workspace_id or "").strip(),
+            "workspace_owner_id": str(workspace_owner_id or user_id or "").strip(),
+            "is_shared": bool(is_shared),
+            "run_id": str(run_id or "").strip(),
+            "agent_role": str(agent_role or "").strip(),
+        }
+    )
+    if turn_index is not None:
+        configurable["turn_index"] = int(turn_index)
+
+    try:
+        await verify_personal_watchlist_session(
+            {"configurable": configurable},
+            mark_turn=True,
+        )
+    except Exception:
+        request.additional_context = [
+            item for item in raw if not is_personal_watchlist_context_item(item)
+        ]
+        return None, False
+
+    return build_watchlist_context_reminder(request.additional_context), True
 
 
 def build_watchlist_context_reminder(
@@ -305,7 +527,7 @@ async def mark_personal_watchlist_turn_tx(
     response_id: str | None = None,
     turn_index_hint: int | None = None,
 ) -> int:
-    """Persist server-side private-watchlist turn marker inside the active transaction."""
+    """Persist server-side thread-level private start turn (and internal per-turn marker) in the active transaction."""
     from src.dalton.services.personal_integration_guard import _resolve_turn_index_tx
 
     turn_index = await _resolve_turn_index_tx(
@@ -315,28 +537,41 @@ async def mark_personal_watchlist_turn_tx(
         hint=turn_index_hint,
     )
 
-    existing: set[int] = set()
+    existing_turns: set[int] = set()
+    existing_start: int | None = None
     if isinstance(thread_metadata, Mapping):
+        raw_start = _coerce_turn_int(
+            thread_metadata.get(PERSONAL_WATCHLIST_START_TURN_METADATA_KEY)
+        )
+        if raw_start is not None:
+            existing_start = raw_start
         raw_turns = thread_metadata.get(PERSONAL_WATCHLIST_TURNS_METADATA_KEY)
         if isinstance(raw_turns, list):
             for item in raw_turns:
-                if isinstance(item, int) and not isinstance(item, bool):
-                    existing.add(item)
-    updated_turns = sorted(existing | {int(turn_index)})
+                ti = _coerce_turn_int(item)
+                if ti is not None:
+                    existing_turns.add(ti)
+    updated_turns = sorted(existing_turns | {int(turn_index)})
+    start_candidates = [int(turn_index)]
+    if existing_start is not None:
+        start_candidates.append(existing_start)
+    if updated_turns:
+        start_candidates.append(updated_turns[0])
+    start_turn = min(start_candidates)
+
+    meta_patch = {
+        PERSONAL_WATCHLIST_START_TURN_METADATA_KEY: start_turn,
+        PERSONAL_WATCHLIST_TURNS_METADATA_KEY: updated_turns,
+    }
 
     async with conn.cursor() as cur:
         await cur.execute(
             """
             UPDATE conversation_threads
-            SET metadata = jsonb_set(
-                    COALESCE(metadata, '{}'::jsonb),
-                    '{personal_watchlist_turns}',
-                    %s::jsonb,
-                    true
-                )
+            SET metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb
             WHERE conversation_thread_id = %s::uuid
             """,
-            (Jsonb(updated_turns), thread_id),
+            (Jsonb(meta_patch), thread_id),
         )
         norm_rid = normalize_uuid(str(response_id or "").strip())
         if norm_rid is not None:
@@ -348,7 +583,7 @@ async def mark_personal_watchlist_turn_tx(
                 """,
                 (Jsonb({PERSONAL_WATCHLIST_TOUCHED_METADATA_KEY: True}), norm_rid),
             )
-    return int(turn_index)
+    return int(start_turn)
 
 
 async def verify_personal_watchlist_thread_tx(
@@ -521,37 +756,103 @@ def extract_personal_watchlist_turns(
     return frozenset(turns)
 
 
+def extract_personal_watchlist_start_turn(
+    thread_row: Mapping[str, Any] | None = None,
+    responses_by_turn: Mapping[Any, Any] | None = None,
+) -> int | None:
+    """Extract the earliest server-persisted turn index that touched private personal watchlist data."""
+    candidates: list[int] = []
+    if isinstance(thread_row, Mapping):
+        for raw_val in (
+            thread_row.get(PERSONAL_WATCHLIST_START_TURN_METADATA_KEY),
+            (
+                thread_row["metadata"].get(PERSONAL_WATCHLIST_START_TURN_METADATA_KEY)
+                if isinstance(thread_row.get("metadata"), Mapping)
+                else None
+            ),
+        ):
+            ti = _coerce_turn_int(raw_val)
+            if ti is not None:
+                candidates.append(ti)
+
+    legacy_turns = extract_personal_watchlist_turns(thread_row, responses_by_turn)
+    if legacy_turns:
+        candidates.append(min(legacy_turns))
+
+    return min(candidates) if candidates else None
+
+
+def build_hidden_watchlist_turn_chunk(
+    turn_index: int,
+    *,
+    thread_id: Any = None,
+    chunk_id: Any = None,
+) -> dict[str, Any]:
+    """Build the single fixed assistant notice chunk emitted for hidden turns ``>= start_turn``."""
+    payload: dict[str, Any] = {
+        "turn_index": int(turn_index),
+        "agent": "main",
+        "id": str(chunk_id) if chunk_id else f"redacted-watchlist-{turn_index}",
+        "role": "assistant",
+        "content": PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE,
+        "content_type": "text",
+        "finish_reason": "stop",
+        "phase": "final_answer",
+    }
+    if thread_id is not None:
+        payload["thread_id"] = thread_id
+    return payload
+
+
+def _user_meta_has_personal_watchlist(meta: Any) -> bool:
+    if not isinstance(meta, Mapping):
+        return False
+    for key in ("additional_context", "widget_contexts"):
+        raw_list = meta.get(key)
+        if isinstance(raw_list, list) and any(
+            is_personal_watchlist_context_item(item) for item in raw_list
+        ):
+            return True
+    return False
+
+
 def redact_non_owner_watchlist_replay_lines(
     replay_lines: Sequence[Any],
     *,
     rows: Any = None,
     page: Any = None,
 ) -> list[Any]:
-    """Redact personal watchlist tool events & marked turn bodies on non-owner normal thread replay."""
+    """Hide turns from the thread's private watchlist start turn onward on non-owner normal replay.
+
+    Turns strictly before ``start_turn`` are left untouched. From ``start_turn`` onward, only
+    sanitized ``user_message`` frames (and ``fork_divider`` framing) are kept; all assistant text,
+    reasoning, tool calls/results, artifacts, steering, and subagent events are suppressed and
+    replaced by one fixed notice per turn.
+    """
     from src.server.services.history.replay.lines import Line
 
-    marked_turns: set[int] = set()
+    start_candidates: list[int] = []
     if rows is not None:
-        marked_turns.update(
-            extract_personal_watchlist_turns(
-                getattr(rows, "thread", None),
-                getattr(rows, "responses_by_turn", None),
-            )
+        st = extract_personal_watchlist_start_turn(
+            getattr(rows, "thread", None),
+            getattr(rows, "responses_by_turn", None),
         )
+        if st is not None:
+            start_candidates.append(st)
     parts = getattr(page, "parts", None)
     if isinstance(parts, Iterable):
         for part in parts:
             part_rows = getattr(part, "rows", None)
             if part_rows is not None:
-                marked_turns.update(
-                    extract_personal_watchlist_turns(
-                        getattr(part_rows, "thread", None),
-                        getattr(part_rows, "responses_by_turn", None),
-                    )
+                st = extract_personal_watchlist_start_turn(
+                    getattr(part_rows, "thread", None),
+                    getattr(part_rows, "responses_by_turn", None),
                 )
+                if st is not None:
+                    start_candidates.append(st)
 
     parsed_items: list[tuple[Any, str, dict[str, Any] | None]] = []
-    has_watchlist_tool_or_ctx = False
+    has_unindexed_watchlist_hit = False
     last_turn: int | None = None
     for line in replay_lines:
         ev = getattr(line, "event", "")
@@ -571,117 +872,112 @@ def redact_non_owner_watchlist_replay_lines(
         if ev == "tool_calls" and isinstance(data.get("tool_calls"), list):
             for call in data["tool_calls"]:
                 if isinstance(call, Mapping) and call.get("name") in PERSONAL_WATCHLIST_TOOL_NAMES:
-                    has_watchlist_tool_or_ctx = True
                     if ti is not None:
-                        marked_turns.add(ti)
-        elif ev == "user_message":
-            meta = data.get("metadata")
-            if isinstance(meta, Mapping) and isinstance(meta.get("additional_context"), list):
-                if any(
-                    is_personal_watchlist_context_item(item)
-                    for item in meta["additional_context"]
-                ):
-                    has_watchlist_tool_or_ctx = True
+                        start_candidates.append(ti)
+                    else:
+                        has_unindexed_watchlist_hit = True
+        elif ev == "user_message" and _user_meta_has_personal_watchlist(data.get("metadata")):
+            if ti is not None:
+                start_candidates.append(ti)
+            else:
+                has_unindexed_watchlist_hit = True
         parsed_items.append((line, ev, data))
 
-    if not marked_turns and not has_watchlist_tool_or_ctx:
+    start_turn: int | None = min(start_candidates) if start_candidates else None
+    if start_turn is None and not has_unindexed_watchlist_hit:
         return list(replay_lines)
 
-    call_names: dict[str, str | None] = {}
+    thread_id_fallback = getattr(rows, "thread_id", None) if rows is not None else None
     notice_emitted: set[int] = set()
     cur_turn: int | None = None
+    active_hidden_turn: int | None = None
+    active_hidden_tid: Any = thread_id_fallback
     out_lines: list[Any] = []
+
+    def _flush_pending_notice() -> None:
+        nonlocal active_hidden_turn
+        if active_hidden_turn is not None and active_hidden_turn not in notice_emitted:
+            notice_emitted.add(active_hidden_turn)
+            chunk = build_hidden_watchlist_turn_chunk(
+                active_hidden_turn,
+                thread_id=active_hidden_tid,
+            )
+            out_lines.append(
+                Line("message_chunk", "", json.dumps(chunk, ensure_ascii=False, default=str))
+            )
+        active_hidden_turn = None
 
     for line, ev, data in parsed_items:
         if data is None:
-            out_lines.append(line)
+            if start_turn is None or (cur_turn is not None and cur_turn < start_turn):
+                out_lines.append(line)
             continue
+
         ti = _coerce_turn_int(data.get("turn_index"))
         if ti is not None:
+            if active_hidden_turn is not None and ti != active_hidden_turn:
+                _flush_pending_notice()
             cur_turn = ti
         else:
             ti = cur_turn
 
-        modified = False
-        if ev == "user_message":
-            meta = data.get("metadata")
-            if isinstance(meta, Mapping) and isinstance(meta.get("additional_context"), list):
-                filtered = [
-                    item
-                    for item in meta["additional_context"]
-                    if not is_personal_watchlist_context_item(item)
-                ]
-                if len(filtered) != len(meta["additional_context"]):
-                    data = {
-                        **data,
-                        "metadata": {**meta, "additional_context": filtered},
-                    }
-                    modified = True
-
-        elif ev == "tool_calls" and isinstance(data.get("tool_calls"), list):
-            new_calls = []
-            for call in data["tool_calls"]:
-                if isinstance(call, Mapping):
-                    name = call.get("name")
-                    cid = call.get("id")
-                    if cid:
-                        call_names[str(cid)] = str(name) if isinstance(name, str) else ""
-                    if name in PERSONAL_WATCHLIST_TOOL_NAMES:
-                        new_calls.append({**call, "args": {}})
-                        modified = True
-                        continue
-                new_calls.append(call)
-            if modified:
-                data = {**data, "tool_calls": new_calls}
-
-        elif ev == "tool_call_result":
-            cid = data.get("tool_call_id")
-            cname = call_names.get(str(cid)) if cid else None
-            if cid:
-                call_names[str(cid)] = None
-            is_wl_result = (
-                cname in PERSONAL_WATCHLIST_TOOL_NAMES
-                or (cname is None and ti is not None and ti in marked_turns)
-            )
-            if is_wl_result:
-                data = {k: v for k, v in data.items() if k != "artifact"}
-                data["content"] = ""
-                modified = True
-
-        elif ev == "message_chunk" and ti is not None and ti in marked_turns:
-            if data.get("role") in (None, "assistant"):
-                if ti in notice_emitted:
-                    continue
-                notice_emitted.add(ti)
-                replacement: dict[str, Any] = {
-                    "turn_index": ti,
-                    "agent": "main",
-                    "id": data.get("id") or f"redacted-watchlist-{ti}",
-                    "role": "assistant",
-                    "content": PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE,
-                    "content_type": "text",
-                    "finish_reason": "stop",
-                    "phase": "final_answer",
-                }
-                if data.get("thread_id") is not None:
-                    replacement["thread_id"] = data["thread_id"]
-                data = replacement
-                modified = True
-
-        elif ev == "artifact" and ti is not None and ti in marked_turns:
+        is_hidden = has_unindexed_watchlist_hit or (
+            start_turn is not None and ti is not None and ti >= start_turn
+        )
+        if not is_hidden:
+            out_lines.append(line)
             continue
 
-        if modified:
-            out_lines.append(
-                Line(
-                    ev,
-                    getattr(line, "flags", ""),
-                    json.dumps(data, ensure_ascii=False, default=str),
-                )
-            )
-        else:
+        if ev == "fork_divider":
+            _flush_pending_notice()
             out_lines.append(line)
+            continue
 
+        if ti is not None:
+            active_hidden_turn = ti
+            if data.get("thread_id") is not None:
+                active_hidden_tid = data["thread_id"]
+
+        if ev == "user_message":
+            meta = data.get("metadata")
+            cleaned_meta, changed = strip_personal_watchlist_from_user_metadata(meta)
+            if changed:
+                out_data = {**data, "metadata": cleaned_meta}
+                out_lines.append(
+                    Line(
+                        ev,
+                        getattr(line, "flags", ""),
+                        json.dumps(out_data, ensure_ascii=False, default=str),
+                    )
+                )
+            else:
+                out_lines.append(line)
+            continue
+
+        if ev == "message_chunk" and ti is not None:
+            agent = data.get("agent")
+            role = data.get("role")
+            if role in (None, "assistant") and agent in (None, "", "main", "ptc"):
+                if ti not in notice_emitted:
+                    notice_emitted.add(ti)
+                    chunk = build_hidden_watchlist_turn_chunk(
+                        ti,
+                        thread_id=data.get("thread_id", active_hidden_tid),
+                        chunk_id=data.get("id"),
+                    )
+                    out_lines.append(
+                        Line(
+                            "message_chunk",
+                            getattr(line, "flags", ""),
+                            json.dumps(chunk, ensure_ascii=False, default=str),
+                        )
+                    )
+            continue
+
+        # All other events in hidden turns (tool_calls, tool_call_result, artifact,
+        # steering_delivered, subagent events, thinking, status, etc.) are dropped.
+
+    _flush_pending_notice()
     return out_lines
 
 
@@ -699,13 +995,17 @@ def dispatch_price_monitor_signal(service: Any, raw_data: Any) -> None:
 
 
 __all__ = [
+    "PERSONAL_WATCHLIST_START_TURN_METADATA_KEY",
     "PERSONAL_WATCHLIST_TOOL_NAMES",
     "PERSONAL_WATCHLIST_TOUCHED_METADATA_KEY",
     "PERSONAL_WATCHLIST_TURNS_METADATA_KEY",
     "PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE",
     "WatchlistPrivateSessionDeniedError",
+    "admit_and_mark_watchlist_context_injection",
+    "build_hidden_watchlist_turn_chunk",
     "build_watchlist_context_reminder",
     "dispatch_price_monitor_signal",
+    "extract_personal_watchlist_start_turn",
     "extract_personal_watchlist_turns",
     "get_db_connection",
     "is_personal_watchlist_context_item",
@@ -715,6 +1015,7 @@ __all__ = [
     "precheck_private_watchlist_config",
     "redact_non_owner_watchlist_replay_lines",
     "sanitize_turn_watchlist_context",
+    "strip_personal_watchlist_from_user_metadata",
     "strip_watchlist_context_if_shared",
     "verify_personal_watchlist_session",
     "verify_personal_watchlist_thread_tx",

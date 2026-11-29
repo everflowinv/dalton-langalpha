@@ -1546,15 +1546,15 @@ async def test_d056_custom_columns_real_pg_concurrency_and_share_race() -> None:
             assert tool_out_a["ok"] is True
             assert tool_out_a["column_key"] == "custom:race_tool_first"
             assert share_res_a is not None and share_res_a["is_shared"] is True
-            # Verify server-side personal watchlist turn marker was persisted on tid_tool_first
+            # Verify server-side personal watchlist start-turn & turn marker were persisted on tid_tool_first
             async with cc_mod.get_db_connection() as check_conn:
                 async with check_conn.cursor() as cur:
                     await cur.execute(
-                        "SELECT metadata->'personal_watchlist_turns' FROM conversation_threads WHERE conversation_thread_id = %s::uuid",
+                        "SELECT metadata->'personal_watchlist_turns', metadata->'personal_watchlist_start_turn' FROM conversation_threads WHERE conversation_thread_id = %s::uuid",
                         (tid_tool_first,),
                     )
                     marker_row = await cur.fetchone()
-                    assert marker_row is not None and marker_row[0] == [0]
+                    assert marker_row is not None and marker_row[0] == [0] and marker_row[1] == 0
 
             # 3B. Sync-verified order 2: Share holds row lock & commits `is_shared=True` first;
             #     concurrent tool blocks on `FOR UPDATE OF t`, observes committed `is_shared=True`,

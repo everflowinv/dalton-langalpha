@@ -1738,12 +1738,16 @@ async def _user_workspace_tickers(user_id: str) -> dict[str, str]:
         return {}
 
 
-async def list_user_coverage_summary(user_id: str) -> dict[str, Any]:
+async def list_user_coverage_summary(
+    user_id: str,
+    *,
+    conn: Any = None,
+) -> dict[str, Any]:
     """List the user's coverage (grouped by tier), rule groups, and nearest upcoming earnings dates."""
     uid = str(user_id or "").strip()
-    rows = await coverage_db.list_coverage_rows(uid)
-    groups = await coverage_db.list_coverage_groups(uid)
-    mirror_row = await coverage_db.get_earnings_calendar_mirror(uid)
+    rows = await coverage_db.list_coverage_rows(uid, conn=conn)
+    groups = await coverage_db.list_coverage_groups(uid, conn=conn)
+    mirror_row = await coverage_db.get_earnings_calendar_mirror(uid, conn=conn)
 
     group_label_by_id = {
         str(g["group_id"]): str(g.get("label") or g["group_id"])
@@ -1785,7 +1789,7 @@ async def list_user_coverage_summary(user_id: str) -> dict[str, Any]:
         companies.append(comp_with_meta)
 
     units_unavailable = await _overlay_canonical_unit_workspaces(
-        uid, companies, raw_rows=rows
+        uid, companies, raw_rows=rows, conn=conn
     )
     for comp_with_meta in companies:
         c_tier = str(comp_with_meta.get("tier") or "").strip().lower()

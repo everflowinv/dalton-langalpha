@@ -1376,4 +1376,64 @@ describe('watchlist pending-only subset polling', () => {
     expect(derivedFmp.mainChangePct).toBeCloseTo(2.0408, 4);
     expect(derivedFmp.extPrice).toBeNull();
   });
+
+  it('recovers custom column values on short poll after timeout while benchmark warms', async () => {
+    vi.useFakeTimers();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const timedOutResp: WatchlistMetricsResponse = {
+      ok: true,
+      items: {
+        NVDA: makeRow('NVDA', { custom_columns: { corr_tlt_60: null } }),
+      },
+      custom_columns_error: '自定义指标计算超时，已跳过本次结果。',
+      pending_symbols: ['NVDA'],
+      pending_benchmark_symbols: ['TLT'],
+      as_of: '2026-11-29T10:00:00Z',
+    };
+    const recoveredResp: WatchlistMetricsResponse = {
+      ok: true,
+      items: {
+        NVDA: makeRow('NVDA', { custom_columns: { corr_tlt_60: 0.42 } }),
+      },
+      custom_columns_error: null,
+      pending_symbols: [],
+      pending_benchmark_symbols: [],
+      as_of: '2026-11-29T10:00:02Z',
+    };
+
+    const getSpy = vi.spyOn(api, 'get') as unknown as ReturnType<typeof vi.fn<typeof api.get>>;
+    getSpy
+      .mockResolvedValueOnce({ data: timedOutResp } as Awaited<ReturnType<typeof api.get>>)
+      .mockResolvedValueOnce({ data: recoveredResp } as Awaited<ReturnType<typeof api.get>>);
+
+    const { result, unmount } = renderHook(() => usePersonalWatchlistMetrics(['NVDA'], true), {
+      wrapper,
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(result.current.data?.custom_columns_error).toBe('自定义指标计算超时，已跳过本次结果。');
+    expect(result.current.data?.items.NVDA?.custom_columns?.corr_tlt_60).toBeNull();
+
+    // Advance past PENDING_POLL_INTERVAL_MS so short-interval subset poll runs and recovers custom_columns
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_600);
+    });
+    expect(getSpy).toHaveBeenCalledTimes(2);
+    expect(result.current.data?.custom_columns_error).toBeNull();
+    expect(result.current.data?.pending_symbols).toEqual([]);
+    expect(result.current.data?.pending_benchmark_symbols).toEqual([]);
+    expect(result.current.data?.items.NVDA?.custom_columns?.corr_tlt_60).toBe(0.42);
+
+    unmount();
+    vi.useRealTimers();
+  });
 });

@@ -206,6 +206,7 @@ export interface WatchlistMetricRow {
   pe_fy2?: number | null;
   eps_growth_fy2?: number | null;
   valuation?: WatchlistValuationMeta | null;
+  custom_columns?: Record<string, number | null>;
 }
 
 export interface WatchlistMetricsSummary {
@@ -223,9 +224,12 @@ export interface WatchlistMetricsSummary {
 export interface WatchlistMetricsResponse {
   ok: boolean;
   items: Record<string, WatchlistMetricRow>;
+  custom_columns?: Array<Record<string, unknown>>;
+  custom_columns_error?: string | null;
   pending_symbols: string[];
   pending_valuation_symbols?: string[];
   snapshot_pending_symbols?: string[];
+  pending_benchmark_symbols?: string[];
   summary?: WatchlistMetricsSummary;
   as_of: string;
 }
@@ -584,6 +588,27 @@ function mergeMetricRow(
     ? (nextRow.eps_growth_fy2 ?? null)
     : (nextRow.eps_growth_fy2 ?? prevRow.eps_growth_fy2);
 
+  const mergedCustomColumns =
+    nextRow.custom_columns !== undefined || prevRow.custom_columns !== undefined
+      ? (() => {
+          const prevCols = prevRow.custom_columns ?? {};
+          const nextCols = nextRow.custom_columns ?? {};
+          const keys = new Set([...Object.keys(prevCols), ...Object.keys(nextCols)]);
+          const outCols: Record<string, number | null> = {};
+          for (const slug of keys) {
+            const nextVal = nextCols[slug];
+            const prevVal = prevCols[slug];
+            outCols[slug] =
+              nextVal !== undefined && nextVal !== null
+                ? nextVal
+                : options.allowClearEarnings
+                  ? (nextVal ?? null)
+                  : (prevVal ?? null);
+          }
+          return outCols;
+        })()
+      : undefined;
+
   return {
     ...prevRow,
     ...nextRow,
@@ -613,6 +638,7 @@ function mergeMetricRow(
     ...(peFy2 !== undefined ? { pe_fy2: peFy2 } : {}),
     ...(epsGrowthFy2 !== undefined ? { eps_growth_fy2: epsGrowthFy2 } : {}),
     ...(valuation !== undefined ? { valuation } : {}),
+    ...(mergedCustomColumns !== undefined ? { custom_columns: mergedCustomColumns } : {}),
   };
 }
 
@@ -670,6 +696,17 @@ function collectPendingSubsetSymbols(data: WatchlistMetricsResponse | undefined)
       out.push(trimmed);
     }
   }
+  if (out.length === 0 && (data?.pending_benchmark_symbols?.length ?? 0) > 0) {
+    for (const [sym, row] of Object.entries(data?.items ?? {})) {
+      if (row?.is_private) continue;
+      const trimmed = sym.trim();
+      const up = trimmed.toUpperCase();
+      if (trimmed && !seen.has(up)) {
+        seen.add(up);
+        out.push(trimmed);
+      }
+    }
+  }
   return out;
 }
 
@@ -693,6 +730,14 @@ export function mergeWatchlistMetricsResponse(
     prev.snapshot_pending_symbols || subset.snapshot_pending_symbols
       ? mergePendingList(prev.snapshot_pending_symbols, subset.snapshot_pending_symbols, polledSet)
       : undefined;
+  const nextPendingBenchmarks =
+    subset.pending_benchmark_symbols !== undefined
+      ? subset.pending_benchmark_symbols
+      : prev.pending_benchmark_symbols;
+  const nextCustomColumnsError =
+    subset.custom_columns_error !== undefined
+      ? subset.custom_columns_error
+      : prev.custom_columns_error;
   return {
     ...prev,
     ok: prev.ok && subset.ok,
@@ -700,6 +745,8 @@ export function mergeWatchlistMetricsResponse(
     pending_symbols: nextPending,
     ...(nextPendingValuation !== undefined ? { pending_valuation_symbols: nextPendingValuation } : {}),
     ...(nextSnapshotPending !== undefined ? { snapshot_pending_symbols: nextSnapshotPending } : {}),
+    ...(nextPendingBenchmarks !== undefined ? { pending_benchmark_symbols: nextPendingBenchmarks } : {}),
+    ...(nextCustomColumnsError !== undefined ? { custom_columns_error: nextCustomColumnsError } : {}),
     summary: recomputeSummaryFromItems(prev.summary ?? subset.summary, mergedItems),
     as_of: subset.as_of || prev.as_of,
   };

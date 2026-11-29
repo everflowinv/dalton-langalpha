@@ -407,6 +407,41 @@ async def test_cos_tool_and_middleware_snapshot_for_tier_policy(
     assert checkpoint_handler._snapshot_matches_action(snap, tampered) is False
 
     # 3. Tool invocation: get_tier_policy returns without interrupt
+    import src.dalton.tools.coverage_tools as cov_tools_mod
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _dummy_conn(_conn: Any = None):
+        class _Tx:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return False
+
+        class _C:
+            def transaction(self):
+                return _Tx()
+
+        yield _C()
+
+    monkeypatch.setattr(cov_tools_mod.watchlist_privacy, "get_db_connection", _dummy_conn)
+    monkeypatch.setattr(
+        cov_tools_mod,
+        "verify_personal_watchlist_thread_tx",
+        create_autospec(
+            cov_tools_mod.verify_personal_watchlist_thread_tx,
+            return_value=(uid, "00000000-0000-4000-8000-000000000101"),
+        ),
+    )
+    monkeypatch.setattr(
+        cov_tools_mod,
+        "verify_personal_watchlist_session",
+        create_autospec(
+            cov_tools_mod.verify_personal_watchlist_session,
+            return_value=(uid, "00000000-0000-4000-8000-000000000101"),
+        ),
+    )
     monkeypatch.setattr(
         "src.dalton.tools.coverage_tools.get_user_tier_policies",
         create_autospec(policies_mod.get_user_tier_policies, return_value=dict(policies_mod.DEFAULT_TIER_POLICIES)),
@@ -739,6 +774,16 @@ async def test_tier_policy_commit_uses_real_upsert_validator_across_all_three_pa
         },
     )
     assert snap_cos is not None
+    import src.dalton.tools.coverage_tools as cov_tools_mod
+
+    monkeypatch.setattr(
+        cov_tools_mod,
+        "verify_personal_watchlist_session",
+        create_autospec(
+            cov_tools_mod.verify_personal_watchlist_session,
+            return_value=(uid, "00000000-0000-4000-8000-000000000102"),
+        ),
+    )
     monkeypatch.setattr(
         "src.dalton.tools.coverage_tools.hitl_confirm",
         create_autospec(real_hitl_confirm, return_value=(True, {"decisions": [{"type": "approve"}]})),
