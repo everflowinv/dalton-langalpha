@@ -1345,3 +1345,156 @@ async def test_tier_policy_upsert_reset_monotonic_version_and_scope_changed_real
             assert reset_commit["policy"]["policy_version"] == 5
             assert reset_commit["policy"]["watch_cron"] == policies_mod.WATCH_CRON_CORE_DEFAULT
             assert reset_commit["policy"]["move_threshold_pct"] == 4.0
+
+
+@pytest.mark.asyncio
+async def test_d056_custom_columns_real_pg_concurrency_and_share_race() -> None:
+    """Real PostgreSQL concurrency tests (autocommit=True pool) for Batch 3 Row 1 & Row 2:
+    1. User has 24 custom columns -> concurrent creation of 2 columns with different slugs:
+       explicit transaction + pg_advisory_xact_lock guarantees strictly 1 succeeds, 1 hits
+       `max_columns_exceeded`, and final count is strictly 25.
+    2. User has 2 independent columns A & B -> concurrent mutual-reference updates A->B and B->A:
+       strictly 1 succeeds, 1 hits `circular_reference`, and final stored DAG is acyclic.
+    3. Concurrent `watchlist_create_custom_column` and `atomic_update_thread_sharing(is_shared=True)`
+       serialize cleanly on the `conversation_threads` row lock boundary.
+    """
+    from src.dalton import share_redaction as dalton_share_mod
+    from src.dalton.tools import watchlist_tools as wl_tools_mod
+    from src.dalton.watchlist import custom_columns as cc_mod
+
+    with _isolated_pg_database(PG_DSN) as iso_dsn:
+        env = _alembic_env_for_dsn(iso_dsn)
+        _run_alembic(["upgrade", "head"], env=env, dalton=False)
+        _run_alembic(["upgrade", "head"], env=env, dalton=True)
+
+        async with _isolated_pool(iso_dsn, max_size=8):
+            # --- 1. 24 columns -> concurrent create of 2 distinct slugs (strict 25 cap) ---
+            uid_cap = f"pg-cap-{uuid.uuid4().hex[:8]}"
+            for idx in range(24):
+                await cc_mod.create_custom_column(
+                    uid_cap,
+                    slug=f"seed_{idx:02d}",
+                    label=f"种子列 {idx}",
+                    formula_spec={"kind": "const", "value": float(idx)},
+                )
+            assert len(await cc_mod.list_custom_columns(uid_cap)) == 24
+
+            cap_results = await asyncio.gather(
+                cc_mod.create_custom_column(
+                    uid_cap,
+                    slug="concurrent_25a",
+                    label="并发列A",
+                    formula_spec={"kind": "const", "value": 25.0},
+                ),
+                cc_mod.create_custom_column(
+                    uid_cap,
+                    slug="concurrent_25b",
+                    label="并发列B",
+                    formula_spec={"kind": "const", "value": 26.0},
+                ),
+                return_exceptions=True,
+            )
+            cap_ok = [r for r in cap_results if isinstance(r, dict)]
+            cap_err = [r for r in cap_results if isinstance(r, cc_mod.CustomColumnValidationError)]
+            assert len(cap_ok) == 1, f"Expected strictly 1 winner at 24->25 cap, got: {cap_results}"
+            assert len(cap_err) == 1 and cap_err[0].code == "max_columns_exceeded"
+            assert len(await cc_mod.list_custom_columns(uid_cap)) == 25
+
+            # --- 2. Concurrent mutual-reference updates A->B and B->A (strict DAG acyclicity) ---
+            uid_dag = f"pg-dag-{uuid.uuid4().hex[:8]}"
+            col_a = await cc_mod.create_custom_column(
+                uid_dag,
+                slug="col_a",
+                label="列A",
+                formula_spec={"kind": "const", "value": 1.0},
+            )
+            col_b = await cc_mod.create_custom_column(
+                uid_dag,
+                slug="col_b",
+                label="列B",
+                formula_spec={"kind": "const", "value": 2.0},
+            )
+            dag_results = await asyncio.gather(
+                cc_mod.update_custom_column(
+                    uid_dag,
+                    col_a["column_id"],
+                    formula_spec={"kind": "col_ref", "ref": "custom:col_b"},
+                ),
+                cc_mod.update_custom_column(
+                    uid_dag,
+                    col_b["column_id"],
+                    formula_spec={"kind": "col_ref", "ref": "custom:col_a"},
+                ),
+                return_exceptions=True,
+            )
+            dag_ok = [r for r in dag_results if isinstance(r, dict)]
+            dag_err = [r for r in dag_results if isinstance(r, cc_mod.CustomColumnValidationError)]
+            assert len(dag_ok) == 1, f"Expected strictly 1 winner in A<->B cycle race, got: {dag_results}"
+            assert len(dag_err) == 1 and dag_err[0].code == "circular_reference"
+            final_cols = await cc_mod.list_custom_columns(uid_dag)
+            deps = {
+                c["slug"]: cc_mod._extract_custom_refs_from_raw(c["formula_spec"])
+                for c in final_cols
+            }
+            topo = cc_mod.detect_dag_and_toposort(deps)
+            assert set(topo) == {"col_a", "col_b"}
+
+            # --- 3. Real PG race between watchlist_create_custom_column and turning thread shared ---
+            uid_share = f"pg-share-{uuid.uuid4().hex[:8]}"
+            ws_id = str(uuid.uuid4())
+            tid = str(uuid.uuid4())
+            async with cc_mod.get_db_connection() as seed_conn, seed_conn.transaction():
+                async with seed_conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        INSERT INTO workspaces (workspace_id, user_id, name, status)
+                        VALUES (%s::uuid, %s, 'Personal WS', 'active')
+                        """,
+                        (ws_id, uid_share),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO conversation_threads (
+                            conversation_thread_id, workspace_id, user_id, is_shared
+                        )
+                        VALUES (%s::uuid, %s::uuid, %s, FALSE)
+                        """,
+                        (tid, ws_id, uid_share),
+                    )
+
+            create_tool = {
+                t.name: t for t in wl_tools_mod.build_watchlist_tools()
+            }["watchlist_create_custom_column"]
+            cfg = {"configurable": {"user_id": uid_share, "thread_id": tid}}
+
+            tool_out_raw, share_updated = await asyncio.gather(
+                create_tool.ainvoke(
+                    {
+                        "slug": "race_col",
+                        "label": "竞态列",
+                        "formula_spec": {"kind": "const", "value": 42.0},
+                    },
+                    config=cfg,
+                ),
+                dalton_share_mod.atomic_update_thread_sharing(tid, is_shared=True),
+            )
+            assert share_updated is not None and share_updated["is_shared"] is True
+            tool_out = json.loads(tool_out_raw)
+            # Either tool committed cleanly BEFORE share, or tool saw is_shared=True and refused cleanly
+            if tool_out["ok"]:
+                assert tool_out["column_key"] == "custom:race_col"
+            else:
+                assert tool_out["code"] == "private_session_required"
+            # After sharing is committed, any subsequent call MUST be refused
+            after_out = json.loads(
+                await create_tool.ainvoke(
+                    {
+                        "slug": "after_share_col",
+                        "label": "分享后列",
+                        "formula_spec": {"kind": "const", "value": 1.0},
+                    },
+                    config=cfg,
+                )
+            )
+            assert after_out["ok"] is False
+            assert after_out["code"] == "private_session_required"

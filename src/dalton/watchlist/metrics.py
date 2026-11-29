@@ -18,12 +18,13 @@ from src.dalton.watchlist.consensus import (
     _clear_consensus_cache_for_tests,
 )
 from src.dalton.watchlist.custom_columns import (
+    MAX_SYMBOLS_PER_EVAL,
     CustomColumnTimeoutError,
     CustomColumnValidationError,
     _clear_custom_column_cache_for_tests,
     _extract_custom_refs_from_raw,
     evaluate_custom_columns_async,
-    inspect_columns_requirements,
+    inspect_columns_fetch_plan,
     list_custom_columns,
 )
 from src.dalton.watchlist.indicators import compute_symbol_metrics
@@ -1085,7 +1086,6 @@ class WatchlistMetricsService:
         include_valuation: bool = True,
         include_custom_columns: bool = True,
         custom_column_slugs: Sequence[str] | None = None,
-        custom_columns_override: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
         uid = str(user_id or "").strip()
         if not uid:
@@ -1094,8 +1094,6 @@ class WatchlistMetricsService:
         async def _safe_load_custom_columns() -> list[dict[str, Any]]:
             if not include_custom_columns:
                 return []
-            if custom_columns_override is not None:
-                return [dict(c) for c in custom_columns_override]
             try:
                 return await list_custom_columns(uid)
             except Exception as exc:
@@ -1137,17 +1135,13 @@ class WatchlistMetricsService:
             eval_custom_columns = [c for c in all_custom_columns if c.get("slug") in needed]
             output_custom_slugs = [s for s in req_slugs if s in by_slug]
 
-        benchmark_syms_set, max_custom_window = inspect_columns_requirements(eval_custom_columns)
-        min_calendar_days = (
-            420
-            if max_custom_window <= 252
-            else max(420, int(max_custom_window * 1.55) + 30)
-        )
-
         rows_by_ticker = {
             str(r["ticker"]).strip().upper(): r
             for r in rows
             if isinstance(r, dict) and r.get("ticker")
+        }
+        private_tickers = {
+            sym for sym, r in rows_by_ticker.items() if bool(r.get("is_private", False))
         }
 
         if symbols is not None:
@@ -1204,6 +1198,54 @@ class WatchlistMetricsService:
             else:
                 listed_symbols.append(sym)
 
+        # Guard symbol count & empty batches BEFORE planning any custom fetches (benchmarks / long bars)
+        custom_columns_error: str | None = None
+        std_benchmarks_set: set[str] = set()
+        long_benchmarks_set: set[str] = set()
+        long_calendar_days: int | None = None
+
+        if eval_custom_columns:
+            if not listed_symbols:
+                # Skip empty batches: do not warm benchmarks or long bars when no listed symbols exist
+                eval_custom_columns = []
+            elif len(listed_symbols) > MAX_SYMBOLS_PER_EVAL:
+                custom_columns_error = (
+                    f"单次计算标的数为 {len(listed_symbols)}，超过上限 {MAX_SYMBOLS_PER_EVAL} 只。"
+                )
+                logger.warning(
+                    "[WATCHLIST_METRICS] custom column plan refused before fetch for %s: %s",
+                    uid,
+                    custom_columns_error,
+                )
+                eval_custom_columns = []
+            else:
+                raw_std_b, raw_long_b, max_long_window = inspect_columns_fetch_plan(
+                    eval_custom_columns
+                )
+                # Filter external benchmarks against is_private so private symbols are never sent upstream
+                std_benchmarks_set = raw_std_b - private_tickers
+                long_benchmarks_set = raw_long_b - private_tickers
+                if max_long_window > 252:
+                    long_calendar_days = max(420, int(max_long_window * 1.55) + 30)
+
+        out_custom_meta = [
+            c for c in all_custom_columns if c.get("slug") in set(output_custom_slugs)
+        ]
+
+        if not listed_symbols:
+            return {
+                "ok": True,
+                "items": items,
+                "custom_columns": out_custom_meta,
+                "custom_columns_error": custom_columns_error,
+                "pending_symbols": [],
+                "snapshot_pending_symbols": [],
+                "pending_valuation_symbols": [],
+                "pending_benchmark_symbols": [],
+                "summary": _build_full_roster_summary(items, rows_by_ticker),
+                "as_of": datetime.now(timezone.utc).isoformat(),
+            }
+
         provider: Any = None
         provider_name = "default"
         split_adjusted = True
@@ -1234,27 +1276,29 @@ class WatchlistMetricsService:
 
         cached_snaps, _ = await _read_shared_snapshots_from_cache(listed_symbols)
         bars_by_sym: dict[str, list[dict[str, Any]]] = {}
-        benchmark_bars_by_sym: dict[str, list[dict[str, Any]]] = {}
+        long_bars_by_sym: dict[str, list[dict[str, Any]]] = {}
+        std_benchmark_bars_by_sym: dict[str, list[dict[str, Any]]] = {}
+        long_benchmark_bars_by_sym: dict[str, list[dict[str, Any]]] = {}
         pending_benchmark_set: set[str] = set()
         bars_warming_set: set[str] = set()
         mcap_warming_set: set[str] = set()
         pending_set: set[str] = set()
         pending_valuation_set: set[str] = set()
-        extra_benchmarks = sorted(benchmark_syms_set - set(listed_symbols))
+        extra_std_benchmarks = sorted(std_benchmarks_set - set(listed_symbols))
+        extra_long_benchmarks = sorted(long_benchmarks_set - set(listed_symbols))
 
         if not wait_for_cold:
-            # Read warm bars caches in one batched MGET and kick off daily-bars &
-            # market-cap warmups IMMEDIATELY without waiting for slow snapshots.
-            all_bar_syms = (
-                list(dict.fromkeys([*listed_symbols, *extra_benchmarks]))
-                if extra_benchmarks
+            # Built-in indicators ALWAYS keep their 420-day bars and cache key.
+            all_std_bar_syms = (
+                list(dict.fromkeys([*listed_symbols, *extra_std_benchmarks]))
+                if extra_std_benchmarks
                 else listed_symbols
             )
             bars_by_sym = await _read_bars_batch_from_cache(
-                all_bar_syms,
+                all_std_bar_syms,
                 provider_name=provider_name,
                 split_adjusted=split_adjusted,
-                min_calendar_days=min_calendar_days,
+                min_calendar_days=420,
             )
             now_m = time.monotonic()
             for sym in listed_symbols:
@@ -1266,7 +1310,7 @@ class WatchlistMetricsService:
                             provider=provider,
                             provider_name=provider_name,
                             split_adjusted=split_adjusted,
-                            min_calendar_days=min_calendar_days,
+                            min_calendar_days=420,
                         ):
                             bars_warming_set.add(sym)
                     else:
@@ -1291,9 +1335,9 @@ class WatchlistMetricsService:
                             ):
                                 mcap_warming_set.add(sym)
 
-            for b_sym in extra_benchmarks:
+            for b_sym in extra_std_benchmarks:
                 if b_sym in bars_by_sym:
-                    benchmark_bars_by_sym[b_sym] = bars_by_sym[b_sym]
+                    std_benchmark_bars_by_sym[b_sym] = bars_by_sym[b_sym]
                 elif provider is not None:
                     if _schedule_bars_warmup(
                         b_sym,
@@ -1301,11 +1345,52 @@ class WatchlistMetricsService:
                         provider=provider,
                         provider_name=provider_name,
                         split_adjusted=split_adjusted,
-                        min_calendar_days=min_calendar_days,
+                        min_calendar_days=420,
                     ):
                         pending_benchmark_set.add(b_sym)
                 else:
                     pending_benchmark_set.add(b_sym)
+
+            # Long-window bars (>252d) are read/warmed separately ONLY for custom columns that need them.
+            if long_calendar_days is not None:
+                all_long_syms = (
+                    list(dict.fromkeys([*listed_symbols, *extra_long_benchmarks]))
+                    if extra_long_benchmarks
+                    else listed_symbols
+                )
+                cached_long = await _read_bars_batch_from_cache(
+                    all_long_syms,
+                    provider_name=provider_name,
+                    split_adjusted=split_adjusted,
+                    min_calendar_days=long_calendar_days,
+                )
+                for sym in listed_symbols:
+                    if sym in cached_long:
+                        long_bars_by_sym[sym] = cached_long[sym]
+                    elif provider is not None:
+                        _schedule_bars_warmup(
+                            sym,
+                            user_id=uid,
+                            provider=provider,
+                            provider_name=provider_name,
+                            split_adjusted=split_adjusted,
+                            min_calendar_days=long_calendar_days,
+                        )
+                for b_sym in extra_long_benchmarks:
+                    if b_sym in cached_long:
+                        long_benchmark_bars_by_sym[b_sym] = cached_long[b_sym]
+                    elif provider is not None:
+                        if _schedule_bars_warmup(
+                            b_sym,
+                            user_id=uid,
+                            provider=provider,
+                            provider_name=provider_name,
+                            split_adjusted=split_adjusted,
+                            min_calendar_days=long_calendar_days,
+                        ):
+                            pending_benchmark_set.add(b_sym)
+                    else:
+                        pending_benchmark_set.add(b_sym)
 
         snaps, snapshot_pending_set = await _fetch_snapshots_per_symbol(
             listed_symbols,
@@ -1419,7 +1504,7 @@ class WatchlistMetricsService:
                     sym,
                     provider_name=provider_name,
                     split_adjusted=split_adjusted,
-                    min_calendar_days=min_calendar_days,
+                    min_calendar_days=420,
                 )
                 bars: list[dict[str, Any]] = []
                 if sym in bars_by_sym:
@@ -1436,6 +1521,21 @@ class WatchlistMetricsService:
                         pending_set.add(sym)
 
                 resolved_bars_by_sym[sym] = bars
+
+                if long_calendar_days is not None and sym not in long_bars_by_sym:
+                    long_ck = _bars_cache_key(
+                        sym,
+                        provider_name=provider_name,
+                        split_adjusted=split_adjusted,
+                        min_calendar_days=long_calendar_days,
+                    )
+                    mem_lb = _BARS_CACHE.get(long_ck)
+                    if (
+                        mem_lb is not None
+                        and (now_post - mem_lb[0]) < DAILY_BARS_CACHE_TTL_SECONDS
+                        and mem_lb[1]
+                    ):
+                        long_bars_by_sym[sym] = mem_lb[1]
 
                 mcap = (
                     _positive_float(snap.get("market_cap"))
@@ -1457,13 +1557,13 @@ class WatchlistMetricsService:
 
                 warm_args.append((sym, bars, mcap, mcap_currency))
 
-            for b_sym in extra_benchmarks:
-                if b_sym not in benchmark_bars_by_sym:
+            for b_sym in extra_std_benchmarks:
+                if b_sym not in std_benchmark_bars_by_sym:
                     b_ck = _bars_cache_key(
                         b_sym,
                         provider_name=provider_name,
                         split_adjusted=split_adjusted,
-                        min_calendar_days=min_calendar_days,
+                        min_calendar_days=420,
                     )
                     mem_b = _BARS_CACHE.get(b_ck)
                     if (
@@ -1471,8 +1571,26 @@ class WatchlistMetricsService:
                         and (now_post - mem_b[0]) < DAILY_BARS_CACHE_TTL_SECONDS
                         and mem_b[1]
                     ):
-                        benchmark_bars_by_sym[b_sym] = mem_b[1]
+                        std_benchmark_bars_by_sym[b_sym] = mem_b[1]
                         pending_benchmark_set.discard(b_sym)
+
+            if long_calendar_days is not None:
+                for b_sym in extra_long_benchmarks:
+                    if b_sym not in long_benchmark_bars_by_sym:
+                        b_ck = _bars_cache_key(
+                            b_sym,
+                            provider_name=provider_name,
+                            split_adjusted=split_adjusted,
+                            min_calendar_days=long_calendar_days,
+                        )
+                        mem_b = _BARS_CACHE.get(b_ck)
+                        if (
+                            mem_b is not None
+                            and (now_post - mem_b[0]) < DAILY_BARS_CACHE_TTL_SECONDS
+                            and mem_b[1]
+                        ):
+                            long_benchmark_bars_by_sym[b_sym] = mem_b[1]
+                            pending_benchmark_set.discard(b_sym)
 
             for sym, payload in await asyncio.gather(
                 *(_assemble_item(*args) for args in warm_args)
@@ -1487,7 +1605,7 @@ class WatchlistMetricsService:
                     sym,
                     provider_name=provider_name,
                     split_adjusted=split_adjusted,
-                    min_calendar_days=min_calendar_days,
+                    min_calendar_days=420,
                 )
                 cached_bars = await _read_bars_from_cache(cache_key)
                 if cached_bars is not None:
@@ -1500,7 +1618,7 @@ class WatchlistMetricsService:
                             provider=provider,
                             provider_name=provider_name,
                             split_adjusted=split_adjusted,
-                            min_calendar_days=min_calendar_days,
+                            min_calendar_days=420,
                         )
                     except Exception as exc:
                         logger.debug("[WATCHLIST_METRICS] bars failed for %s: %s", sym, exc)
@@ -1534,49 +1652,90 @@ class WatchlistMetricsService:
 
                 return await _assemble_item(sym, bars, mcap, mcap_currency)
 
-            async def _fetch_one_benchmark_cold(b_sym: str) -> tuple[str, list[dict[str, Any]]]:
-                b_ck = _bars_cache_key(
-                    b_sym,
+            async def _fetch_one_bars_cold(
+                sym: str, *, cal_days: int, is_benchmark: bool
+            ) -> tuple[str, list[dict[str, Any]]]:
+                ck = _bars_cache_key(
+                    sym,
                     provider_name=provider_name,
                     split_adjusted=split_adjusted,
-                    min_calendar_days=min_calendar_days,
+                    min_calendar_days=cal_days,
                 )
-                cached_b = await _read_bars_from_cache(b_ck)
+                cached_b = await _read_bars_from_cache(ck)
                 if cached_b is not None:
-                    return b_sym, cached_b
+                    return sym, cached_b
                 try:
                     bars = await _fetch_daily_bars_singleflight(
-                        b_sym,
+                        sym,
                         user_id=uid,
                         provider=provider,
                         provider_name=provider_name,
                         split_adjusted=split_adjusted,
-                        min_calendar_days=min_calendar_days,
+                        min_calendar_days=cal_days,
                     )
-                    return b_sym, bars
+                    return sym, bars
                 except Exception as exc:
-                    logger.debug("[WATCHLIST_METRICS] benchmark bars failed for %s: %s", b_sym, exc)
-                    pending_benchmark_set.add(b_sym)
-                    return b_sym, []
+                    logger.debug(
+                        "[WATCHLIST_METRICS] %s bars (days=%d) failed for %s: %s",
+                        "benchmark" if is_benchmark else "long",
+                        cal_days,
+                        sym,
+                        exc,
+                    )
+                    if is_benchmark:
+                        pending_benchmark_set.add(sym)
+                    return sym, []
 
-            results, bench_results = await asyncio.gather(
+            long_sym_tasks = (
+                [
+                    _fetch_one_bars_cold(sym, cal_days=long_calendar_days, is_benchmark=False)
+                    for sym in listed_symbols
+                ]
+                if long_calendar_days is not None
+                else []
+            )
+            long_bench_tasks = (
+                [
+                    _fetch_one_bars_cold(b_sym, cal_days=long_calendar_days, is_benchmark=True)
+                    for b_sym in extra_long_benchmarks
+                ]
+                if long_calendar_days is not None
+                else []
+            )
+
+            results, std_bench_results, long_sym_results, long_bench_results = await asyncio.gather(
                 asyncio.gather(*(_compute_one_cold(sym) for sym in listed_symbols)),
-                asyncio.gather(*(_fetch_one_benchmark_cold(b_sym) for b_sym in extra_benchmarks)),
+                asyncio.gather(
+                    *(
+                        _fetch_one_bars_cold(b_sym, cal_days=420, is_benchmark=True)
+                        for b_sym in extra_std_benchmarks
+                    )
+                ),
+                asyncio.gather(*long_sym_tasks),
+                asyncio.gather(*long_bench_tasks),
             )
             for sym, payload in results:
                 items[sym] = payload
-            for b_sym, b_bars in bench_results:
+            for b_sym, b_bars in std_bench_results:
                 if b_bars:
-                    benchmark_bars_by_sym[b_sym] = b_bars
+                    std_benchmark_bars_by_sym[b_sym] = b_bars
+            for sym, l_bars in long_sym_results:
+                if l_bars:
+                    long_bars_by_sym[sym] = l_bars
+            for b_sym, b_bars in long_bench_results:
+                if b_bars:
+                    long_benchmark_bars_by_sym[b_sym] = b_bars
 
-        # Evaluate personal custom columns (strict AST + DAG + 2s timeout + cache isolation)
-        custom_columns_error: str | None = None
+        # Evaluate personal custom columns (strict AST + DAG + 2s timeout + worker thread)
         if eval_custom_columns and listed_symbols:
             try:
-                # Include benchmark bars from listed_symbols if a benchmark is also in the user's watchlist
-                for b_sym in benchmark_syms_set:
-                    if b_sym not in benchmark_bars_by_sym and b_sym in resolved_bars_by_sym:
-                        benchmark_bars_by_sym[b_sym] = resolved_bars_by_sym[b_sym]
+                for b_sym in std_benchmarks_set:
+                    if b_sym not in std_benchmark_bars_by_sym and b_sym in resolved_bars_by_sym:
+                        std_benchmark_bars_by_sym[b_sym] = resolved_bars_by_sym[b_sym]
+                if long_calendar_days is not None:
+                    for b_sym in long_benchmarks_set:
+                        if b_sym not in long_benchmark_bars_by_sym and b_sym in long_bars_by_sym:
+                            long_benchmark_bars_by_sym[b_sym] = long_bars_by_sym[b_sym]
 
                 evaluated = await evaluate_custom_columns_async(
                     user_id=uid,
@@ -1584,7 +1743,11 @@ class WatchlistMetricsService:
                     symbols=listed_symbols,
                     bars_by_symbol=resolved_bars_by_sym,
                     metrics_by_symbol=items,
-                    benchmark_bars=benchmark_bars_by_sym,
+                    benchmark_bars=std_benchmark_bars_by_sym,
+                    long_bars_by_symbol=long_bars_by_sym if long_calendar_days is not None else None,
+                    long_benchmark_bars=(
+                        long_benchmark_bars_by_sym if long_calendar_days is not None else None
+                    ),
                     provider_name=provider_name,
                     price_treatment="split_adjusted" if split_adjusted else "raw",
                 )
@@ -1610,10 +1773,6 @@ class WatchlistMetricsService:
         snapshot_pending_symbols = [sym for sym in listed_symbols if sym in snapshot_pending_set]
         pending_valuation_symbols = [sym for sym in listed_symbols if sym in pending_valuation_set]
         pending_benchmark_symbols = sorted(pending_benchmark_set)
-
-        out_custom_meta = [
-            c for c in all_custom_columns if c.get("slug") in set(output_custom_slugs)
-        ]
 
         return {
             "ok": True,

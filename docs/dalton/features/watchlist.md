@@ -32,7 +32,7 @@
 6. **主入口为「行情中心」（`/market`），K 线页保留地址参数兼容深链**：`/market` 无 `?symbol=` 参数时打开**关注列表完整页**；点击公司行进入 `/market?symbol=NVDA` **K 线看盘页**并在地址栏保留 `symbol` 与周期标识，完整支持深链接、刷新、`tf/ws/thread/returnTo` 参数及浏览器前进后退。
 7. **辅助入口为「仪表盘 → 投资组合」首标签 `[关注列表]`**：按 **`[关注列表] [自选股] [持仓]`** 并列三个独立标签，保持现有「自选股」与「持仓」表结构及已保存的 `defaultTab` 偏好原样运行；新添加卡片在关注列表非空时初始选中 `关注列表`，行情请求上限收敛为前 50 只可见标的，并提供上下文导出与「查看全部 →」跳转。
 8. **公开数据源一致预期适配器与分批估值交付**：构建公开数据适配器读取 `yfinance` / 可选 `FMP` 年度一致预期并按实际财年截止日匹配 `FY1/FY2`（当前及下一财年），仅在确认每股收益（EPS：Earnings Per Share）与报价对应的股份单位后执行跨币种与存托凭证（ADR：American Depositary Receipt）折算，明确区分正常、亏损（`NM`：Not Meaningful）、无覆盖、单位待确认、缓存过期、上游限流与未上市七种状态。
-9. **强类型自定义指标列引擎**：右侧对话区在本人私有会话内支持统计问答与生成自定义列；后端仅接收封闭强类型 JSON（JavaScript Object Notation，轻量级数据交换格式）抽象语法树（AST：Abstract Syntax Tree），通过固定白名单纯函数解释执行并施加节点数、深度、回看窗口、标的数与超时上限，仅对纯公开行情算子启用跨用户共享缓存。
+9. **强类型自定义指标列引擎**：右侧对话区在本人私有会话内支持统计问答与生成自定义列；后端仅接收封闭强类型 JSON（JavaScript Object Notation，轻量级数据交换格式）抽象语法树（AST：Abstract Syntax Tree），通过固定白名单纯函数解释执行并施加节点数、深度、回看窗口、标的数与超时上限；自定义列值按用户隔离缓存、不跨用户共享，涉及实时价或估值的公式实时合成。
 10. **双形态规范与门禁闭环**：形态判断统一走 `src.dalton.profile`，能力门控统一走 `src.dalton.capabilities` 与前端 `useCapabilities()`，品牌走 `brand.ts`；在 `check_hooks.sh` 登记 `watchlist` 钩子、在 `DALTON_ROUTE_CAPABILITY_REGISTRY` 登记全部新路由为 `CORE_CAPABILITY`，确保独立核心发行包与镜像无私有依赖地完整跑通。
 
 ```mermaid
@@ -482,7 +482,7 @@ CREATE INDEX IF NOT EXISTS idx_dalton_watchlist_custom_cols_user
    - `{"kind": "const", "value": float}`：有限浮点数（范围 `[-1e12, 1e12]`）；
    - `{"kind": "binary_op", "op": "add" | "sub" | "mul" | "div", "left": ExprNode, "right": ExprNode}`：二元四则节点（`div` 在分母 `|right| < 1e-12` 或非有限值时输出 `None`）。
 2. **硬性资源与复杂度上限**：单列 AST 节点总数 `≤ 15`、最大嵌套深度 `≤ 4`、`window_days` 范围 `2..756`（最多 3 个交易年）、单公式引用外部基准标的数 `≤ 3`、每位用户自定义列上限 `≤ 25` 列、单次计算标的上限 `≤ 500` 只、单次请求总解释超时 `≤ 2.0 秒`。
-3. **缓存键隐私边界**：仅当整棵 AST 全部由公开行情序列与常量构成（`is_pure_market_spec == True`）时，使用跨用户共享缓存键 `(spec_hash, symbol, provider, price_treatment, bar_date)`；凡引用其他自定义列或含用户级参数节点的公式，强制绑定 `(user_id, spec_hash, ...)` 私有缓存键或在内存实时合成。
+3. **缓存键隐私边界与新鲜度保护**：为避免实时价变动后的旧价以及依赖列公式或精度变更后的旧值，自定义列计算结果一律**不跨用户共享缓存**，仅在进程内使用带容量上限与过期清理的缓存，键绑定 `(user_id, 公式哈希, 依赖列的公式与精度, 输入版本)`；凡直接或间接引用实时价或估值内置列（如 `price`、`chg_*`、`rsi_*`、`pe_fy1`、`pe_fy2`、`eps_growth_fy2`、`market_cap` 等）的公式跳过缓存、每次在内存实时合成；依赖列之间沿有向无环图传递未舍入的原始浮点值，仅在最终输出时按各自 `decimals` 舍入。
 
 ---
 

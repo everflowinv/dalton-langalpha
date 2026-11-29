@@ -16,20 +16,34 @@ from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
+from pydantic import ValidationError
 
-from src.dalton.company_identity import is_company_system_user
 from src.dalton.database import coverage as coverage_db
+from src.dalton.watchlist import privacy as watchlist_privacy
 from src.dalton.watchlist.custom_columns import (
     CUSTOM_REF_PREFIX,
     MAX_SYMBOLS_PER_EVAL,
+    CustomColumnEngine,
     CustomColumnValidationError,
+    _translate_pydantic_msg_zh,
     create_custom_column,
     list_custom_columns,
+    validate_decimals,
+    validate_description,
+    validate_format_type,
+    validate_label,
+    validate_slug,
 )
 from src.dalton.watchlist.metrics import WatchlistMetricsService
-from src.dalton.watchlist.privacy import is_personal_watchlist_turn_allowed
+from src.dalton.watchlist.privacy import (
+    WatchlistPrivateSessionDeniedError,
+    precheck_private_watchlist_config,
+    verify_personal_watchlist_session,
+    verify_personal_watchlist_thread_tx,
+)
 from src.dalton.watchlist.service import normalize_tickers_input
 from src.dalton.watchlist.table_state import (
+    TABLE_COLUMN_ALIASES,
     TABLE_SORTABLE_BUILTIN_COLUMNS,
     VALID_SORT_DIRECTIONS,
     VALID_TIER_FILTERS,
@@ -41,6 +55,7 @@ logger = logging.getLogger(__name__)
 _QUERY_DEFAULT_LIMIT = 20
 
 _VALIDATION_HINTS: dict[str, str] = {
+    "invalid_arguments": "请检查参数名称与数据类型（例如 formula_spec 为 JSON 对象、decimals 和 window_days 为整数、show_columns/hide_columns 为字符串数组）后重试。",
     "invalid_spec": "请检查 formula_spec 是否仅使用允许的节点类型（series_op / col_ref / const / binary_op），且不含未定义字段。",
     "ast_too_many_nodes": "请简化公式，将表达式树节点总数控制在 15 个以内。",
     "ast_too_deep": "请减少嵌套层级，将表达式树最大深度控制在 4 层以内。",
@@ -59,45 +74,43 @@ def _json_dump(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, default=str)
 
 
-def _require_private_watchlist_user(
-    config: RunnableConfig | None,
-) -> tuple[str | None, str | None]:
-    """Verify caller identity and private-session boundary; return ``(user_id, error_json)``."""
-    configurable = (config or {}).get("configurable") or {}
-    user_id = str(configurable.get("user_id") or "").strip()
-    if not user_id:
-        return None, _json_dump(
+def _handle_watchlist_tool_validation_error(exc: ValidationError) -> str:
+    """Unified Chinese validation error handler for LangChain args_schema failures."""
+    errors = exc.errors() if hasattr(exc, "errors") else []
+    if not errors:
+        return _json_dump(
             {
                 "ok": False,
-                "code": "missing_user_id",
-                "error": "缺少用户身份，无法访问个人关注列表。",
+                "code": "invalid_arguments",
+                "error": "工具参数校验失败，请检查参数类型与必填字段后重试。",
+                "hint": _VALIDATION_HINTS["invalid_arguments"],
             }
         )
-    if is_company_system_user(user_id):
-        return None, _json_dump(
-            {
-                "ok": False,
-                "code": "company_system_forbidden",
-                "error": "个人关注列表与自定义列仅限用户本人读写。",
-            }
-        )
-    allowed = is_personal_watchlist_turn_allowed(
-        own_data=bool(configurable.get("own_data", True)),
-        is_shared=bool(configurable.get("is_shared", False)),
-        thread_is_shared=bool(configurable.get("thread_is_shared", False)),
-        user_id=user_id,
-        owner_id=configurable.get("owner_id"),
-        workspace_owner_id=configurable.get("workspace_owner_id"),
+    messages: list[str] = []
+    for err in errors[:3]:
+        err_type = str(err.get("type") or "")
+        loc_parts = [str(p) for p in (err.get("loc") or ())]
+        loc = ".".join(loc_parts)
+        msg = str(err.get("msg") or "格式不合法")
+        messages.append(_translate_pydantic_msg_zh(err_type, loc, msg))
+    return _json_dump(
+        {
+            "ok": False,
+            "code": "invalid_arguments",
+            "error": "；".join(messages),
+            "hint": _VALIDATION_HINTS["invalid_arguments"],
+        }
     )
-    if not allowed:
-        return None, _json_dump(
-            {
-                "ok": False,
-                "code": "private_session_required",
-                "error": "该工具仅在本人私有会话中可用，共享线程或他人工作区无法读取或修改个人关注列表。",
-            }
-        )
-    return user_id, None
+
+
+def _denied_error_json(exc: WatchlistPrivateSessionDeniedError) -> str:
+    return _json_dump(
+        {
+            "ok": False,
+            "code": exc.code,
+            "error": exc.message,
+        }
+    )
 
 
 def build_watchlist_tools() -> list[BaseTool]:
@@ -127,7 +140,7 @@ def build_watchlist_tools() -> list[BaseTool]:
             tier: 按分档筛选，可选 `"all"`（全部，默认）、`"core"`（核心）、`"watch"`（跟踪）、`"radar"`（雷达）。
             tickers: 可选指定代码列表或逗号分隔字符串（如 `["NVDA", "0700.HK"]` 或 `"NVDA, AAPL"`）。
             tag: 可选个人标签筛选（精确匹配，不区分大小写）。
-            sort_by: 可选排序列标识，支持内置列（`price`、`chg_1d`、`chg_1w`、`chg_1m`、`chg_3m`、`chg_ytd`、`chg_1y`、`position_52w`、`rsi_14d`、`rsi_30d`、`vol_ratio_5_20`、`market_cap`、`pe_fy1`、`pe_fy2`、`eps_growth_fy2`、`next_earnings`）或本人自定义列 `custom:<slug>`。
+            sort_by: 可选排序列标识，支持内置列（`price`、`chg_1d`、`chg_1w`、`chg_1m`、`chg_3m`、`chg_ytd`、`chg_1y`、`range_52w`、`rsi_14d`、`rsi_30d`、`vol_ratio_5_20`、`market_cap`、`pe_fy1`、`pe_fy2`、`eps_growth_fy2`、`next_earnings`）或本人自定义列 `custom:<slug>`。
             sort_dir: 排序方向，`"desc"`（降序，默认）或 `"asc"`（升序）。
             limit: 返回明细行数上限（1..500，默认 20）。
             include_custom_columns: 是否计算并返回本人自定义指标列，默认 `True`。
@@ -137,10 +150,6 @@ def build_watchlist_tools() -> list[BaseTool]:
         Returns:
             包含筛选排序后的标的明细（含 `custom_columns` 数值）、自定义列定义列表与全名单摘要的 JSON 字符串。
         """
-        user_id, err = _require_private_watchlist_user(config)
-        if err is not None or user_id is None:
-            return err or _json_dump({"ok": False, "code": "missing_user_id", "error": "缺少用户身份。"})
-
         norm_tier: str | None = None
         if tier is not None and str(tier).strip():
             t_low = str(tier).strip().lower()
@@ -177,14 +186,20 @@ def build_watchlist_tools() -> list[BaseTool]:
         norm_tag = str(tag or "").strip().lower() or None
 
         try:
-            roster_rows = await coverage_db.list_coverage_rows(user_id)
+            async with watchlist_privacy.get_db_connection() as db_conn, db_conn.transaction():
+                user_id, _thread_id = await verify_personal_watchlist_thread_tx(
+                    db_conn, config=config
+                )
+                roster_rows = await coverage_db.list_coverage_rows(user_id, conn=db_conn)
+        except WatchlistPrivateSessionDeniedError as exc:
+            return _denied_error_json(exc)
         except Exception as exc:
-            logger.warning("[WATCHLIST_TOOLS] list_coverage_rows failed: %s", exc)
+            logger.warning("[WATCHLIST_TOOLS] private thread check or list_coverage_rows failed: %s", exc)
             return _json_dump(
                 {
                     "ok": False,
-                    "code": "watchlist_read_error",
-                    "error": f"读取个人关注列表失败：{exc}",
+                    "code": "private_session_required",
+                    "error": "无法验证当前会话的私有归属或读取个人关注列表，已拒绝访问。",
                 }
             )
 
@@ -246,13 +261,12 @@ def build_watchlist_tools() -> list[BaseTool]:
         custom_meta: list[dict[str, Any]] = metrics_res.get("custom_columns") or []
         owned_slugs = {str(c["slug"]) for c in custom_meta if isinstance(c, dict) and c.get("slug")}
 
-        # Validate sort_by if specified
+        # Validate sort_by if specified (canonical table column ID; map range_52w -> position_52w ONLY on value lookup)
         sort_custom_slug: str | None = None
         sort_builtin_col: str | None = None
         if sort_by is not None and str(sort_by).strip():
             sb = str(sort_by).strip()
-            if sb == "range_52w":
-                sb = "position_52w"
+            sb = TABLE_COLUMN_ALIASES.get(sb, sb)
             if sb.startswith(CUSTOM_REF_PREFIX):
                 slug = sb[len(CUSTOM_REF_PREFIX) :]
                 if slug not in owned_slugs:
@@ -321,6 +335,8 @@ def build_watchlist_tools() -> list[BaseTool]:
                     return (row_obj.get("custom_columns") or {}).get(sort_custom_slug)
                 if sort_builtin_col == "symbol_name":
                     return row_obj.get("ticker")
+                if sort_builtin_col == "range_52w":
+                    return row_obj.get("position_52w")
                 return row_obj.get(sort_builtin_col or "")
 
             non_null: list[tuple[Any, str, dict[str, Any]]] = []
@@ -333,6 +349,21 @@ def build_watchlist_tools() -> list[BaseTool]:
                     non_null.append((v, str(row_obj["ticker"]), row_obj))
             non_null.sort(key=lambda pair: (pair[0], pair[1]), reverse=reverse)
             assembled_rows = [pair[2] for pair in non_null] + null_rows
+
+        # Re-verify private thread state after async market fetches before emitting personal roster
+        try:
+            await verify_personal_watchlist_session(config)
+        except WatchlistPrivateSessionDeniedError as exc:
+            return _denied_error_json(exc)
+        except Exception as exc:
+            logger.warning("[WATCHLIST_TOOLS] post-query private thread check failed: %s", exc)
+            return _json_dump(
+                {
+                    "ok": False,
+                    "code": "private_session_required",
+                    "error": "无法确认当前会话仍为本人私有会话，已拒绝返回个人关注列表。",
+                }
+            )
 
         return _json_dump(
             {
@@ -404,20 +435,38 @@ def build_watchlist_tools() -> list[BaseTool]:
         Returns:
             创建成功返回列定义与 `column_key`（`custom:<slug>`）；校验失败返回可读中文原因与修改提示，可直接修正后重试。
         """
-        user_id, err = _require_private_watchlist_user(config)
-        if err is not None or user_id is None:
-            return err or _json_dump({"ok": False, "code": "missing_user_id", "error": "缺少用户身份。"})
-
         try:
-            created = await create_custom_column(
-                user_id,
-                slug=slug,
-                label=label,
-                formula_spec=formula_spec,
-                description=description,
-                format_type=format_type,
-                decimals=decimals,
+            # 1. Fail-closed config check BEFORE any AST work or DB acquisition
+            pre_uid, _pre_tid = await precheck_private_watchlist_config(config)
+            # 2. Structural & AST pre-check BEFORE acquiring a DB connection
+            clean_slug = validate_slug(slug)
+            validate_label(label)
+            validate_description(description)
+            validate_format_type(format_type)
+            validate_decimals(decimals)
+            CustomColumnEngine.validate_spec(
+                formula_spec,
+                user_id=pre_uid,
+                existing_columns=None,
+                self_slug=clean_slug,
             )
+            # 3. Authoritative server-side thread verification + column creation in ONE transaction
+            async with watchlist_privacy.get_db_connection() as db_conn, db_conn.transaction():
+                user_id, _thread_id = await verify_personal_watchlist_thread_tx(
+                    db_conn, config=config
+                )
+                created = await create_custom_column(
+                    user_id,
+                    slug=slug,
+                    label=label,
+                    formula_spec=formula_spec,
+                    description=description,
+                    format_type=format_type,
+                    decimals=decimals,
+                    conn=db_conn,
+                )
+        except WatchlistPrivateSessionDeniedError as exc:
+            return _denied_error_json(exc)
         except CustomColumnValidationError as exc:
             return _json_dump(
                 {
@@ -470,9 +519,9 @@ def build_watchlist_tools() -> list[BaseTool]:
         - 「恢复默认表格视图」-> `reset=True`
 
         Args:
-            sort_by: 排序列标识，支持内置列（`symbol_name`、`tier`、`price`、`chg_1d`、`chg_1w`、`chg_1m`、`chg_3m`、`chg_ytd`、`chg_1y`、`position_52w`、`rsi_14d`、`rsi_30d`、`vol_ratio_5_20`、`market_cap`、`pe_fy1`、`pe_fy2`、`eps_growth_fy2`、`next_earnings`、`peer_group`）或本人已创建的自定义列 `custom:<slug>`。
+            sort_by: 排序列标识，支持内置表格列（`symbol_name`、`tier`、`price`、`chg_1d`、`chg_1w`、`chg_1m`、`chg_3m`、`chg_ytd`、`chg_1y`、`range_52w`、`rsi_14d`、`rsi_30d`、`vol_ratio_5_20`、`market_cap`、`pe_fy1`、`pe_fy2`、`eps_growth_fy2`、`next_earnings`、`peer_group`）或本人已创建的自定义列 `custom:<slug>`。
             sort_dir: 排序方向，`"asc"`（升序）或 `"desc"`（降序，提供 `sort_by` 时默认 `"desc"`）。
-            show_columns: 需要显示的列标识列表（内置列或本人 `custom:<slug>`）。
+            show_columns: 需要显示的列标识列表（内置表格列或本人 `custom:<slug>`）。
             hide_columns: 需要隐藏的列标识列表（固定首列 `symbol_name` 不可隐藏，且不可与 `show_columns` 重复）。
             tier_filter: 分档筛选，可选 `"all"`（全部）、`"core"`（核心）、`"watch"`（跟踪）、`"radar"`（雷达）。
             reset: 是否先恢复默认表格布局再应用其余改动，默认 `False`。
@@ -480,15 +529,23 @@ def build_watchlist_tools() -> list[BaseTool]:
         Returns:
             包含 `type="watchlist_table_state"` 与 `table_state` 的结构化 JSON 指令；校验失败返回可读中文原因。
         """
-        user_id, err = _require_private_watchlist_user(config)
-        if err is not None or user_id is None:
-            return err or _json_dump({"ok": False, "code": "missing_user_id", "error": "缺少用户身份。"})
-
         try:
-            owned_columns = await list_custom_columns(user_id)
+            async with watchlist_privacy.get_db_connection() as db_conn, db_conn.transaction():
+                user_id, _thread_id = await verify_personal_watchlist_thread_tx(
+                    db_conn, config=config
+                )
+                owned_columns = await list_custom_columns(user_id, conn=db_conn)
+        except WatchlistPrivateSessionDeniedError as exc:
+            return _denied_error_json(exc)
         except Exception as exc:
-            logger.debug("[WATCHLIST_TOOLS] list_custom_columns fallback empty for table_state: %s", exc)
-            owned_columns = []
+            logger.warning("[WATCHLIST_TOOLS] private thread check or list_custom_columns failed: %s", exc)
+            return _json_dump(
+                {
+                    "ok": False,
+                    "code": "private_session_required",
+                    "error": "无法验证当前会话的私有归属或读取个人自定义列，已拒绝执行。",
+                }
+            )
 
         try:
             directive = build_table_state_command(
@@ -510,6 +567,10 @@ def build_watchlist_tools() -> list[BaseTool]:
                 }
             )
         return _json_dump(directive)
+
+    watchlist_query_metrics.handle_validation_error = _handle_watchlist_tool_validation_error
+    watchlist_create_custom_column.handle_validation_error = _handle_watchlist_tool_validation_error
+    watchlist_apply_table_state.handle_validation_error = _handle_watchlist_tool_validation_error
 
     return [
         watchlist_query_metrics,

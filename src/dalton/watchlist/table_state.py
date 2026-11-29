@@ -31,7 +31,6 @@ TABLE_BUILTIN_COLUMNS: frozenset[str] = frozenset(
         "chg_ytd",
         "chg_1y",
         "range_52w",
-        "position_52w",
         "rsi_14d",
         "rsi_30d",
         "vol_ratio_5_20",
@@ -56,7 +55,7 @@ TABLE_SORTABLE_BUILTIN_COLUMNS: frozenset[str] = frozenset(
         "chg_3m",
         "chg_ytd",
         "chg_1y",
-        "position_52w",
+        "range_52w",
         "rsi_14d",
         "rsi_30d",
         "vol_ratio_5_20",
@@ -68,6 +67,11 @@ TABLE_SORTABLE_BUILTIN_COLUMNS: frozenset[str] = frozenset(
         "peer_group",
     }
 )
+
+# Alias mapping from metric field names to canonical frontend table column IDs
+TABLE_COLUMN_ALIASES: dict[str, str] = {
+    "position_52w": "range_52w",
+}
 
 NON_HIDEABLE_TABLE_COLUMNS: frozenset[str] = frozenset({"symbol_name"})
 VALID_TIER_FILTERS: frozenset[str] = frozenset({"all", "core", "watch", "radar"})
@@ -109,8 +113,9 @@ def _validate_column_key(
             "列标识必须为非空字符串。",
         )
     key = raw_key.strip()
-    if key == "range_52w" and for_sort:
-        return "position_52w"
+    # Canonicalize metric field aliases (e.g. position_52w -> range_52w) so table-state
+    # directives uniformly emit frontend table column IDs across show/hide/sort.
+    key = TABLE_COLUMN_ALIASES.get(key, key)
     allowed = TABLE_SORTABLE_BUILTIN_COLUMNS if for_sort else TABLE_BUILTIN_COLUMNS
     if key in allowed:
         return key
@@ -155,10 +160,10 @@ def build_table_state_command(
     owned_slugs: set[str] = set()
     for col in owned_custom_columns:
         col_uid = str(col.get("user_id") or "").strip()
-        if col_uid and col_uid != uid:
+        if not col_uid or col_uid != uid:
             raise CustomColumnValidationError(
                 "cross_user_or_unknown_col_ref",
-                "不允许在表格状态指令中使用其他用户的自定义列。",
+                "不允许在表格状态指令中使用缺少所有者或属于其他用户的自定义列。",
             )
         slug = str(col.get("slug") or "").strip()
         if slug:
@@ -285,6 +290,7 @@ def build_table_state_command(
 __all__ = [
     "NON_HIDEABLE_TABLE_COLUMNS",
     "TABLE_BUILTIN_COLUMNS",
+    "TABLE_COLUMN_ALIASES",
     "TABLE_SORTABLE_BUILTIN_COLUMNS",
     "TIER_FILTER_LABELS_ZH",
     "VALID_SORT_DIRECTIONS",

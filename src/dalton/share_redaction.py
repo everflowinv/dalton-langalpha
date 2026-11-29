@@ -335,7 +335,7 @@ async def atomic_update_thread_sharing(
     from src.server.database import pool
     from src.server.database.share_codes import mint_share_code
 
-    async with pool.get_db_connection() as conn:
+    async with pool.get_db_connection() as conn, conn.transaction():
         async with conn.cursor(row_factory=dict_row) as cur:
             sets = ["is_shared = %s", "updated_at = NOW()"]
             params: list[Any] = [is_shared]

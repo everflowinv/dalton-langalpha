@@ -1173,10 +1173,17 @@ settings:
       - override_user_pause
     note: 需启用 autonomy 与个人覆盖列表（allow_personal_watchlist）
 
-  - key: dalton.watchlist.custom_column
+  - key: dalton.watchlist.custom_column.create
     stored_in: dalton_watchlist_custom_columns（个人自定义指标列定义与强类型表达式树）
     web_entry: 行情中心 → 关注列表 → 列配置 / 右侧对话区新建自定义列
     cos: tool:watchlist_create_custom_column
+    profiles: [everflow, core]
+    note: 仅在本人私有会话（allow_personal_watchlist）下可用；研究总监可通过 watchlist_create_custom_column 新建自定义列
+
+  - key: dalton.watchlist.custom_column.update
+    stored_in: dalton_watchlist_custom_columns（已有自定义列的名称、说明、格式、精度与公式修改）
+    web_entry: 行情中心 → 关注列表 → 列配置（编辑已有自定义列）
+    cos: excluded:修改已有自定义列当前由 PATCH 接口维护，对话工具仅支持新建
     profiles: [everflow, core]
     routes:
       - PATCH /api/v1/dalton/watchlist/custom-columns/{column_id}
@@ -1186,7 +1193,7 @@ settings:
       - format_type
       - decimals
       - formula_spec
-    note: 仅在本人私有会话（allow_personal_watchlist）下可用；对话支持通过 watchlist_create_custom_column 创建，接口支持改名、编辑与删除
+    note: 修改与删除已有自定义列当前由 REST 接口维护；新建自定义列另行登记于 dalton.watchlist.custom_column.create
 
   - key: dalton.coverage_unit
     stored_in: dalton_coverage_units（行业/公司覆盖单元与工作区绑定）

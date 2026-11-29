@@ -5,20 +5,24 @@ Design invariants:
   with `extra="forbid"`. Zero string formula parsing, zero `eval`/`exec`, zero dynamic imports or
   attribute reflection, zero file or network access inside the interpreter.
 - Hard resource & complexity limits (§6.4 #2):
-  - AST nodes <= 15
-  - AST nesting depth <= 4
+  - AST nodes <= 15 (enforced early during iterative raw-dict pre-scan)
+  - AST nesting depth <= 4 (enforced early during iterative raw-dict pre-scan)
   - `window_days` in [2, 756]
   - Distinct external benchmarks per formula <= 3
   - Custom columns per user <= 25
   - Symbols per evaluation batch <= 500
-  - Total evaluation timeout <= 2.0 seconds
-- Strict per-user isolation: all CRUD, DAG cycle detection, and evaluation filter by `user_id`.
-- Cache key privacy boundary (§6.4 #3):
-  - `is_pure_market_spec == True` -> cross-user shared cache key
-    `(spec_hash, symbol, provider, price_treatment, bar_date)`.
-  - References to custom columns or user-row-enriched columns (`is_pure_market_spec == False`) ->
-    strictly user-bound private cache key `(user_id, effective_spec_hash, symbol, provider, price_treatment, bar_date)`
-    or in-memory synthesis.
+  - Total evaluation timeout <= 2.0 seconds (bounded work + pre/post-op deadline checks + worker thread)
+- Strict per-user isolation: all CRUD, DAG cycle detection, and evaluation require every column's
+  `user_id` to match the caller's `user_id`.
+- Cache key privacy & freshness boundary (§6.4 #3):
+  - Custom column values are NEVER shared across users (in-process bounded TTL cache only; no
+    write-only Redis path).
+  - Cache key binds `(user_id, effective_spec_hash_with_dep_formulas_and_decimals, symbol, provider,
+    price_treatment, input_version)`.
+  - Formulas referencing live quote / valuation built-in columns (directly or transitively) are
+    NEVER cached and are synthesized live in memory on every evaluation.
+  - Dependent custom columns exchange unrounded floating-point values along the DAG; display
+    `decimals` rounding is applied only on final output.
 """
 
 from __future__ import annotations
@@ -29,12 +33,15 @@ import json
 import logging
 import math
 import re
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Annotated, Any, Literal, Union
+from zoneinfo import ZoneInfo
 
 import numpy as np
 from psycopg.rows import dict_row
@@ -74,9 +81,13 @@ MAX_BENCHMARKS_PER_FORMULA = 3
 MAX_CUSTOM_COLUMNS_PER_USER = 25
 MAX_SYMBOLS_PER_EVAL = 500
 MAX_EVAL_TIMEOUT_SECONDS = 2.0
+MAX_BARS_PER_SERIES = 2000
 CONST_ABS_LIMIT = 1e12
+CONST_INT_ABS_LIMIT = int(CONST_ABS_LIMIT)
 DIV_ZERO_EPSILON = 1e-12
 CUSTOM_COL_CACHE_TTL_SECONDS = 4 * 3600  # 4 hours (aligned with daily bars TTL)
+CUSTOM_COL_CACHE_MAX_ENTRIES = 10_000
+STANDARD_WINDOW_MAX_DAYS = 252
 
 # ---------------------------------------------------------------------------
 # Closed whitelists
@@ -135,17 +146,74 @@ USER_ENRICHED_BUILTIN_COLUMNS: frozenset[str] = frozenset(
 BUILTIN_NUMERIC_COLUMNS: frozenset[str] = (
     PURE_MARKET_BUILTIN_COLUMNS | USER_ENRICHED_BUILTIN_COLUMNS
 )
+# Built-in columns derived from live quotes or dynamic valuations: formulas referencing
+# any of these (directly or via custom-column dependencies) bypass the cache and synthesize
+# live in memory so quote/valuation updates never return stale cached values (§6.4 #3).
+LIVE_OR_VALUATION_BUILTIN_COLUMNS: frozenset[str] = BUILTIN_NUMERIC_COLUMNS
 
 CUSTOM_REF_PREFIX = "custom:"
 _SLUG_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _BENCHMARK_RE = re.compile(r"^[A-Z0-9^][A-Z0-9._^-]{0,19}$")
 
-# In-process TTL cache for evaluated custom column values: cache_key -> (monotonic_ts, float_val)
-_CUSTOM_COL_VALUE_CACHE: dict[str, tuple[float, float]] = {}
+# Thread-safe bounded in-process TTL LRU cache for evaluated unrounded custom column values:
+# cache_key -> (monotonic_ts, unrounded_float_val). No write-only Redis path.
+_CUSTOM_COL_VALUE_CACHE: OrderedDict[str, tuple[float, float]] = OrderedDict()
+_CUSTOM_COL_CACHE_LOCK = threading.Lock()
+
+
+def _evict_expired_cache_entries_locked(now_m: float, *, max_scan: int = 256) -> None:
+    """Purge expired entries from the oldest side of the LRU cache (caller holds lock)."""
+    scanned = 0
+    while _CUSTOM_COL_VALUE_CACHE and scanned < max_scan:
+        oldest_key, (ts, _val) = next(iter(_CUSTOM_COL_VALUE_CACHE.items()))
+        if (now_m - ts) >= CUSTOM_COL_CACHE_TTL_SECONDS:
+            _CUSTOM_COL_VALUE_CACHE.popitem(last=False)
+            scanned += 1
+        else:
+            break
+    if len(_CUSTOM_COL_VALUE_CACHE) > CUSTOM_COL_CACHE_MAX_ENTRIES:
+        # Sweep all expired keys before evicting live LRU entries
+        expired = [
+            k
+            for k, (ts, _v) in _CUSTOM_COL_VALUE_CACHE.items()
+            if (now_m - ts) >= CUSTOM_COL_CACHE_TTL_SECONDS
+        ]
+        for k in expired:
+            _CUSTOM_COL_VALUE_CACHE.pop(k, None)
+        while len(_CUSTOM_COL_VALUE_CACHE) > CUSTOM_COL_CACHE_MAX_ENTRIES:
+            _CUSTOM_COL_VALUE_CACHE.popitem(last=False)
+
+
+def _cache_get(cache_key: str, now_m: float) -> float | None:
+    with _CUSTOM_COL_CACHE_LOCK:
+        hit = _CUSTOM_COL_VALUE_CACHE.get(cache_key)
+        if hit is None:
+            return None
+        ts, val = hit
+        if (now_m - ts) >= CUSTOM_COL_CACHE_TTL_SECONDS:
+            _CUSTOM_COL_VALUE_CACHE.pop(cache_key, None)
+            return None
+        _CUSTOM_COL_VALUE_CACHE.move_to_end(cache_key)
+        return val
+
+
+def _cache_put_many(entries: Mapping[str, float], now_m: float) -> None:
+    if not entries:
+        return
+    with _CUSTOM_COL_CACHE_LOCK:
+        _evict_expired_cache_entries_locked(now_m)
+        for k, v in entries.items():
+            _CUSTOM_COL_VALUE_CACHE[k] = (now_m, v)
+            _CUSTOM_COL_VALUE_CACHE.move_to_end(k)
+        if len(_CUSTOM_COL_VALUE_CACHE) > CUSTOM_COL_CACHE_MAX_ENTRIES:
+            _evict_expired_cache_entries_locked(now_m)
+            while len(_CUSTOM_COL_VALUE_CACHE) > CUSTOM_COL_CACHE_MAX_ENTRIES:
+                _CUSTOM_COL_VALUE_CACHE.popitem(last=False)
 
 
 def _clear_custom_column_cache_for_tests() -> None:
-    _CUSTOM_COL_VALUE_CACHE.clear()
+    with _CUSTOM_COL_CACHE_LOCK:
+        _CUSTOM_COL_VALUE_CACHE.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +267,19 @@ class SeriesOpNode(BaseModel):
     ]
     window_days: int
     benchmark: str | None = None
+
+    @field_validator("window_days", mode="before")
+    @classmethod
+    def _validate_raw_window_days(cls, v: Any) -> int:
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError(
+                f"window_days 必须为 {MIN_WINDOW_DAYS}..{MAX_WINDOW_DAYS} 之间的整数，不能为字符串或布尔值。"
+            )
+        if not (MIN_WINDOW_DAYS <= v <= MAX_WINDOW_DAYS):
+            raise ValueError(
+                f"window_days 必须在 {MIN_WINDOW_DAYS}..{MAX_WINDOW_DAYS} 之间，当前为 {v}。"
+            )
+        return v
 
     @model_validator(mode="after")
     def _validate_series_op(self) -> SeriesOpNode:
@@ -265,13 +346,33 @@ class ConstNode(BaseModel):
 
     @field_validator("value", mode="before")
     @classmethod
-    def _reject_bool(cls, v: Any) -> Any:
+    def _validate_raw_const_value(cls, v: Any) -> float:
         if isinstance(v, bool):
             raise ValueError("const 节点的 `value` 必须为有限数字，不能为布尔值。")
-        return v
+        if isinstance(v, int):
+            # Check integer range BEFORE converting to float so huge integers (e.g. 10**400)
+            # never raise OverflowError outside Pydantic validation.
+            if abs(v) > CONST_INT_ABS_LIMIT:
+                raise ValueError(
+                    f"const 节点的 `value` 超出允许范围 [{-CONST_ABS_LIMIT:g}, {CONST_ABS_LIMIT:g}]。"
+                )
+            return float(v)
+        if isinstance(v, float):
+            if not math.isfinite(v):
+                raise ValueError("const 节点的 `value` 必须为有限浮点数（不能为 NaN 或无穷大）。")
+            if abs(v) > CONST_ABS_LIMIT:
+                raise ValueError(
+                    f"const 节点的 `value` 超出允许范围 [{-CONST_ABS_LIMIT:g}, {CONST_ABS_LIMIT:g}]。"
+                )
+            return v
+        raise ValueError("const 节点的 `value` 必须为有限数字（整数或浮点数）。")
 
     @model_validator(mode="after")
     def _validate_const(self) -> ConstNode:
+        if isinstance(self.value, int) and abs(self.value) > CONST_INT_ABS_LIMIT:
+            raise ValueError(
+                f"const 节点的 `value` 超出允许范围 [{-CONST_ABS_LIMIT:g}, {CONST_ABS_LIMIT:g}]。"
+            )
         num = float(self.value)
         if not math.isfinite(num):
             raise ValueError("const 节点的 `value` 必须为有限浮点数（不能为 NaN 或无穷大）。")
@@ -382,17 +483,27 @@ class ParsedFormulaSpec:
     is_pure_market_spec: bool
 
 
-_RAW_RECURSION_GUARD_DEPTH = 64
+_MAX_RAW_NODE_KEYS = 16
 
 
-def _check_raw_nesting_depth(raw: Any, max_depth: int = _RAW_RECURSION_GUARD_DEPTH) -> None:
-    """Iterative pre-check against adversarially deep payloads before Pydantic recursion."""
+def _precheck_raw_ast_structure(
+    raw: Any,
+    *,
+    max_nodes: int = MAX_AST_NODES,
+    max_depth: int = MAX_AST_DEPTH,
+) -> None:
+    """Iterative pre-scan on raw dicts: stops immediately at the 16th node or 5th level.
+
+    Runs BEFORE Pydantic constructs any AST object and BEFORE any database connection
+    is acquired, bounding both wide and deep adversarial trees in O(MAX_AST_NODES) time.
+    """
     if not isinstance(raw, Mapping):
         raise CustomColumnValidationError(
             "invalid_spec",
             "formula_spec 必须为 JSON 对象（包含 kind 字段的表达式节点）。",
         )
-    stack: list[tuple[Any, int]] = [(raw, 1)]
+    stack: list[tuple[Mapping[str, Any], int]] = [(raw, 1)]
+    node_count = 0
     while stack:
         node, depth = stack.pop()
         if depth > max_depth:
@@ -400,10 +511,58 @@ def _check_raw_nesting_depth(raw: Any, max_depth: int = _RAW_RECURSION_GUARD_DEP
                 "ast_too_deep",
                 f"表达式树嵌套深度超过上限 {MAX_AST_DEPTH} 层。",
             )
-        if isinstance(node, Mapping):
-            for child_key in ("left", "right"):
-                if child_key in node and isinstance(node[child_key], Mapping):
-                    stack.append((node[child_key], depth + 1))
+        node_count += 1
+        if node_count > max_nodes:
+            raise CustomColumnValidationError(
+                "ast_too_many_nodes",
+                f"表达式节点总数超过上限 {MAX_AST_NODES} 个。",
+            )
+        if len(node) > _MAX_RAW_NODE_KEYS:
+            raise CustomColumnValidationError(
+                "invalid_spec",
+                "formula_spec 节点包含过多字段，仅允许封闭表达式节点字段。",
+            )
+        # Push right before left so traversal visits left-to-right deterministically
+        for child_key in ("right", "left"):
+            if child_key in node and node[child_key] is not None:
+                child = node[child_key]
+                if isinstance(child, Mapping):
+                    stack.append((child, depth + 1))
+                elif depth + 1 > max_depth:
+                    raise CustomColumnValidationError(
+                        "ast_too_deep",
+                        f"表达式树嵌套深度超过上限 {MAX_AST_DEPTH} 层。",
+                    )
+
+
+def _translate_pydantic_msg_zh(err_type: str, loc: str, msg: str) -> str:
+    """Translate standard Pydantic v2 error messages into actionable Chinese explanations."""
+    clean = msg.removeprefix("Value error, ")
+    # Already Chinese from custom validators
+    if any("\u4e00" <= ch <= "\u9fff" for ch in clean):
+        return clean
+    field_label = f"字段 `{loc}`" if loc else "参数"
+    if err_type == "missing":
+        return f"缺少必填{field_label}。"
+    if err_type in ("int_type", "int_parsing", "int_from_float"):
+        return f"{field_label}必须为整数。"
+    if err_type in ("float_type", "float_parsing"):
+        return f"{field_label}必须为数字。"
+    if err_type == "string_type":
+        return f"{field_label}必须为字符串。"
+    if err_type == "dict_type":
+        return f"{field_label}必须为字典（JSON 对象）。"
+    if err_type == "list_type":
+        return f"{field_label}必须为数组（列表）。"
+    if err_type == "bool_type":
+        return f"{field_label}必须为布尔值（true 或 false）。"
+    if err_type == "union_tag_not_found":
+        return f"{field_label}缺少节点类型字段 `kind`（允许值：series_op / col_ref / const / binary_op）。"
+    if err_type == "union_tag_invalid":
+        return f"{field_label}的节点类型 `kind` 不合法，仅支持 series_op / col_ref / const / binary_op。"
+    if err_type == "literal_error":
+        return f"{field_label}取值不在允许范围内：{clean}"
+    return f"{field_label}校验失败：{clean}"
 
 
 def _format_pydantic_error(exc: ValidationError) -> CustomColumnValidationError:
@@ -421,17 +580,25 @@ def _format_pydantic_error(exc: ValidationError) -> CustomColumnValidationError:
             f"formula_spec 包含未允许的未知字段 `{loc}`（仅允许封闭节点字段）。",
         )
     if "window_days" in loc_parts or "window_days" in msg:
-        return CustomColumnValidationError("invalid_window_days", msg.removeprefix("Value error, "))
+        return CustomColumnValidationError(
+            "invalid_window_days",
+            _translate_pydantic_msg_zh(err_type, loc, msg),
+        )
     if "benchmark" in loc_parts or "benchmark" in msg:
-        return CustomColumnValidationError("invalid_benchmark", msg.removeprefix("Value error, "))
+        return CustomColumnValidationError(
+            "invalid_benchmark",
+            _translate_pydantic_msg_zh(err_type, loc, msg),
+        )
     if "跨用户" in msg:
         return CustomColumnValidationError(
             "cross_user_or_unknown_col_ref", msg.removeprefix("Value error, ")
         )
     if "ref" in loc_parts or "col_ref" in msg:
-        return CustomColumnValidationError("invalid_col_ref", msg.removeprefix("Value error, "))
-    clean_msg = msg.removeprefix("Value error, ")
-    detail = f"字段 `{loc}` 校验失败：{clean_msg}" if loc else f"formula_spec 校验失败：{clean_msg}"
+        return CustomColumnValidationError(
+            "invalid_col_ref",
+            _translate_pydantic_msg_zh(err_type, loc, msg),
+        )
+    detail = _translate_pydantic_msg_zh(err_type, loc, msg)
     return CustomColumnValidationError("invalid_spec", detail)
 
 
@@ -520,34 +687,31 @@ def detect_dag_and_toposort(
 
 def build_custom_column_cache_key(
     *,
+    user_id: str,
     spec_hash: str,
     symbol: str,
     provider: str = "default",
     price_treatment: str = "split_adjusted",
-    bar_date: str,
-    is_pure_market_spec: bool,
-    user_id: str | None = None,
+    input_version: str | None = None,
+    bar_date: str | None = None,
 ) -> str:
-    """Build Redis/memory cache key enforcing §6.4 #3 privacy isolation.
+    """Build strictly per-user in-process cache key (§6.4 #3).
 
-    - Pure public market spec (`is_pure_market_spec=True`): cross-user shared key
-      `dalton:watchlist:custom_col:public:v1:{spec_hash}:{symbol}:{provider}:{price_treatment}:{bar_date}`.
-    - Private/user-dependent spec (`is_pure_market_spec=False`): strictly user-scoped key
-      `dalton:watchlist:custom_col:private:v1:{user_id}:{spec_hash}:{symbol}:{provider}:{price_treatment}:{bar_date}`.
+    Custom column values are NEVER shared across users: every key binds
+    `(user_id, effective_spec_hash_including_dep_formulas_and_decimals, symbol, provider,
+    price_treatment, input_version)`.
     """
+    uid = str(user_id or "").strip()
+    if not uid:
+        raise ValueError("user_id is required for custom column cache key")
     sym = str(symbol or "").strip().upper()
     prov = str(provider or "default").strip().lower()
     pt = str(price_treatment or "split_adjusted").strip().lower()
-    bdate = str(bar_date or "none").strip()
+    ver = str(input_version if input_version is not None else (bar_date or "none")).strip()
     sh = str(spec_hash or "").strip().lower()
     if not sh or not sym:
         raise ValueError("spec_hash and symbol are required to build custom column cache key")
-    if is_pure_market_spec:
-        return f"dalton:watchlist:custom_col:public:v1:{sh}:{sym}:{prov}:{pt}:{bdate}"
-    uid = str(user_id or "").strip()
-    if not uid:
-        raise ValueError("user_id is required for private custom column cache key")
-    return f"dalton:watchlist:custom_col:private:v1:{uid}:{sh}:{sym}:{prov}:{pt}:{bdate}"
+    return f"dalton:watchlist:custom_col:v2:{uid}:{sh}:{sym}:{prov}:{pt}:{ver}"
 
 
 # ---------------------------------------------------------------------------
@@ -564,41 +728,78 @@ class _ParsedBarSeries:
     bar_date_iso: str
 
 
-def _quick_bar_date_iso(
+def preload_symbol_timezones(symbols: Sequence[str]) -> dict[str, ZoneInfo]:
+    """Pre-resolve exchange timezones for ``symbols`` outside the interpreter (pure in-memory)."""
+    out: dict[str, ZoneInfo] = {}
+    for raw_sym in symbols:
+        sym = str(raw_sym or "").strip().upper()
+        if sym and sym not in out:
+            out[sym] = exchange_timezone_for_symbol(sym)
+    return out
+
+
+def _quick_bar_tag(
     bars: Sequence[Mapping[str, Any]],
     *,
+    tz: ZoneInfo | None = None,
     symbol: str | None = None,
-) -> str:
-    """O(1) extraction of the latest bar's trade date tag for fast cache-key lookup."""
+) -> tuple[str, int, str]:
+    """O(1) extraction of `(bar_date_iso, bounded_len, last_close_tag)` for cache input versioning."""
     if not bars:
-        return "none"
-    tz = exchange_timezone_for_symbol(symbol)
+        return "none", 0, "none"
+    eff_tz = tz if tz is not None else exchange_timezone_for_symbol(symbol)
+    bounded_len = min(len(bars), MAX_BARS_PER_SERIES)
+    scanned = 0
     for bar in reversed(bars):
+        scanned += 1
+        if scanned > 32:
+            break
         c = _bar_close(bar)
         if c is None or c <= 0:
             continue
-        dt = _bar_date(bar, tz=tz)
-        if dt is not None:
-            return dt.isoformat()
-        return f"len{len(bars)}"
-    return "none"
+        dt = _bar_date(bar, tz=eff_tz)
+        date_tag = dt.isoformat() if dt is not None else f"len{bounded_len}"
+        return date_tag, bounded_len, f"{c:.6f}"
+    return "none", bounded_len, "none"
+
+
+def _quote_input_version(metrics: Mapping[str, Any]) -> str:
+    """Build deterministic quote fingerprint for intraday price/high/low overrides."""
+    lp = _to_float(metrics.get("price"))
+    dh = _to_float(metrics.get("day_high"))
+    dl = _to_float(metrics.get("day_low"))
+    parts: list[str] = []
+    if lp is not None and lp > 0:
+        parts.append(f"p={lp:.6f}")
+    if dh is not None and dh > 0:
+        parts.append(f"h={dh:.6f}")
+    if dl is not None and dl > 0:
+        parts.append(f"l={dl:.6f}")
+    return ",".join(parts) if parts else "eod"
 
 
 def _parse_bar_series(
     bars: Sequence[Mapping[str, Any]],
     *,
     symbol: str | None = None,
+    tz: ZoneInfo | None = None,
     latest_price: float | None = None,
     day_high: float | None = None,
     day_low: float | None = None,
+    deadline: float | None = None,
 ) -> _ParsedBarSeries:
-    tz = exchange_timezone_for_symbol(symbol)
+    if deadline is not None and time.monotonic() > deadline:
+        raise CustomColumnTimeoutError()
+    eff_tz = tz if tz is not None else exchange_timezone_for_symbol(symbol)
+    bounded_bars = bars[-MAX_BARS_PER_SERIES:] if bars and len(bars) > MAX_BARS_PER_SERIES else (bars or ())
     raw_rows: list[tuple[date | None, float, float, float, float]] = []
-    for bar in bars or ():
+    for idx, bar in enumerate(bounded_bars):
+        if deadline is not None and (idx & 0xFF) == 0 and time.monotonic() > deadline:
+            raise CustomColumnTimeoutError()
         c = _bar_close(bar)
         if c is None or c <= 0:
             continue
-        dt = _bar_date(bar, tz=tz)
+        dt = _bar_date(bar, tz=eff_tz)
         h = _bar_high(bar)
         lo = _bar_low(bar)
         v = _bar_volume(bar)
@@ -611,6 +812,8 @@ def _parse_bar_series(
                 v if (v is not None and v >= 0) else math.nan,
             )
         )
+    if deadline is not None and time.monotonic() > deadline:
+        raise CustomColumnTimeoutError()
 
     if raw_rows and all(r[0] is not None for r in raw_rows):
         by_dt: dict[date, tuple[date | None, float, float, float, float]] = {}
@@ -926,6 +1129,53 @@ class CustomColumnEngine:
     """Strict AST validator, DAG checker, and pure-function evaluator for custom columns (§6.4)."""
 
     @staticmethod
+    def validate_dag_and_ownership(
+        parsed: ParsedFormulaSpec,
+        *,
+        user_id: str,
+        existing_columns: Sequence[Mapping[str, Any]],
+        self_slug: str | None = None,
+    ) -> None:
+        """Verify strict ownership (every column owned by ``user_id``) and acyclic DAG."""
+        uid = str(user_id or "").strip()
+        if not uid:
+            raise CustomColumnValidationError(
+                "invalid_user",
+                "校验自定义列依赖时必须提供当前用户 user_id。",
+            )
+        by_slug: dict[str, Mapping[str, Any]] = {}
+        for col in existing_columns:
+            col_uid = str(col.get("user_id") or "").strip()
+            if not col_uid or col_uid != uid:
+                raise CustomColumnValidationError(
+                    "cross_user_or_unknown_col_ref",
+                    "不允许访问或引用缺少所有者或属于其他用户的自定义指标列。",
+                )
+            c_slug = str(col.get("slug") or "").strip()
+            if c_slug:
+                by_slug[c_slug] = col
+
+        if self_slug and self_slug in parsed.custom_refs:
+            raise CustomColumnValidationError(
+                "circular_reference",
+                f"自定义列 `{self_slug}` 不能引用自身。",
+            )
+        for dep_slug in sorted(parsed.custom_refs):
+            if dep_slug not in by_slug:
+                raise CustomColumnValidationError(
+                    "cross_user_or_unknown_col_ref",
+                    f"引用的自定义列 `custom:{dep_slug}` 不存在或不属于当前用户。",
+                )
+
+        deps_graph: dict[str, set[str]] = {
+            s: _extract_custom_refs_from_raw(c.get("formula_spec"))
+            for s, c in by_slug.items()
+        }
+        target_key = self_slug or "__candidate__"
+        deps_graph[target_key] = set(parsed.custom_refs)
+        detect_dag_and_toposort(deps_graph)
+
+    @staticmethod
     def validate_spec(
         raw_spec: Any,
         *,
@@ -934,7 +1184,7 @@ class CustomColumnEngine:
         self_slug: str | None = None,
     ) -> ParsedFormulaSpec:
         """Strictly validate ``raw_spec`` against closed JSON AST, resource limits, and per-user DAG."""
-        _check_raw_nesting_depth(raw_spec, _RAW_RECURSION_GUARD_DEPTH)
+        _precheck_raw_ast_structure(raw_spec, max_nodes=MAX_AST_NODES, max_depth=MAX_AST_DEPTH)
         try:
             ast = _EXPR_NODE_ADAPTER.validate_python(raw_spec)
         except ValidationError as exc:
@@ -959,45 +1209,6 @@ class CustomColumnEngine:
                 f"超过上限 {MAX_BENCHMARKS_PER_FORMULA} 个。",
             )
 
-        uid = str(user_id or "").strip()
-        if existing_columns is not None:
-            by_slug: dict[str, Mapping[str, Any]] = {}
-            for col in existing_columns:
-                col_uid = str(col.get("user_id") or "").strip()
-                if uid and col_uid and col_uid != uid:
-                    raise CustomColumnValidationError(
-                        "cross_user_or_unknown_col_ref",
-                        "不允许跨用户访问或引用其他成员的自定义指标列。",
-                    )
-                c_slug = str(col.get("slug") or "").strip()
-                if c_slug:
-                    by_slug[c_slug] = col
-
-            if self_slug and self_slug in custom_refs:
-                raise CustomColumnValidationError(
-                    "circular_reference",
-                    f"自定义列 `{self_slug}` 不能引用自身。",
-                )
-            for dep_slug in sorted(custom_refs):
-                if dep_slug not in by_slug:
-                    raise CustomColumnValidationError(
-                        "cross_user_or_unknown_col_ref",
-                        f"引用的自定义列 `custom:{dep_slug}` 不存在或不属于当前用户。",
-                    )
-
-            deps_graph: dict[str, set[str]] = {
-                s: _extract_custom_refs_from_raw(c.get("formula_spec"))
-                for s, c in by_slug.items()
-            }
-            target_key = self_slug or "__candidate__"
-            deps_graph[target_key] = set(custom_refs)
-            detect_dag_and_toposort(deps_graph)
-        elif self_slug and self_slug in custom_refs:
-            raise CustomColumnValidationError(
-                "circular_reference",
-                f"自定义列 `{self_slug}` 不能引用自身。",
-            )
-
         canonical_spec = ast.model_dump(mode="json")
         canonical_json = json.dumps(
             canonical_spec,
@@ -1010,7 +1221,7 @@ class CustomColumnEngine:
             ref in PURE_MARKET_BUILTIN_COLUMNS for ref in builtin_refs
         )
 
-        return ParsedFormulaSpec(
+        parsed = ParsedFormulaSpec(
             ast=ast,
             canonical_spec=canonical_spec,
             spec_hash=spec_hash,
@@ -1022,6 +1233,21 @@ class CustomColumnEngine:
             custom_refs=tuple(sorted(custom_refs)),
             is_pure_market_spec=is_pure,
         )
+
+        if existing_columns is not None:
+            CustomColumnEngine.validate_dag_and_ownership(
+                parsed,
+                user_id=str(user_id or ""),
+                existing_columns=existing_columns,
+                self_slug=self_slug,
+            )
+        elif self_slug and self_slug in custom_refs:
+            raise CustomColumnValidationError(
+                "circular_reference",
+                f"自定义列 `{self_slug}` 不能引用自身。",
+            )
+
+        return parsed
 
     @classmethod
     def _eval_node(
@@ -1047,9 +1273,14 @@ class CustomColumnEngine:
             return _finite_float(builtin_values.get(node.ref))
 
         if isinstance(node, SeriesOpNode):
+            if time.monotonic() > deadline:
+                raise CustomColumnTimeoutError()
             fn = _SERIES_OP_TABLE[node.op]
             b_series = benchmark_series.get(node.benchmark) if node.benchmark else None
-            return fn(sym_series, node.window_days, b_series)
+            out = fn(sym_series, node.window_days, b_series)
+            if time.monotonic() > deadline:
+                raise CustomColumnTimeoutError()
+            return out
 
         if isinstance(node, BinaryOpNode):
             left_val = cls._eval_node(
@@ -1060,6 +1291,8 @@ class CustomColumnEngine:
                 custom_values=custom_values,
                 deadline=deadline,
             )
+            if time.monotonic() > deadline:
+                raise CustomColumnTimeoutError()
             if left_val is None:
                 return None
             right_val = cls._eval_node(
@@ -1070,9 +1303,14 @@ class CustomColumnEngine:
                 custom_values=custom_values,
                 deadline=deadline,
             )
+            if time.monotonic() > deadline:
+                raise CustomColumnTimeoutError()
             if right_val is None:
                 return None
-            return _BINARY_OP_TABLE[node.op](left_val, right_val)
+            out = _BINARY_OP_TABLE[node.op](left_val, right_val)
+            if time.monotonic() > deadline:
+                raise CustomColumnTimeoutError()
+            return out
 
         return None
 
@@ -1086,18 +1324,26 @@ class CustomColumnEngine:
         bars_by_symbol: Mapping[str, Sequence[Mapping[str, Any]]],
         metrics_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
         benchmark_bars: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+        long_bars_by_symbol: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+        long_benchmark_bars: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+        tz_by_symbol: Mapping[str, ZoneInfo] | None = None,
         provider_name: str = "default",
         price_treatment: str = "split_adjusted",
         timeout_seconds: float = MAX_EVAL_TIMEOUT_SECONDS,
         use_cache: bool = True,
         preloaded_cache: Mapping[str, float] | None = None,
-        cache_writes_out: dict[str, float] | None = None,
     ) -> dict[str, dict[str, float | None]]:
         """Evaluate a user's custom columns across ``symbols`` in DAG topological order.
 
         Returns ``{symbol: {slug: rounded_float_or_None}}``.
+        - Strict ownership: every column MUST have ``user_id == current user_id``.
+        - Dependent custom columns receive unrounded upstream float values; display
+          ``decimals`` rounding is applied strictly at output time.
+        - Formulas referencing live-price or valuation built-ins bypass cache and
+          synthesize live in memory.
+        - Cache writes are staged and published ONLY after a final deadline check passes.
         Raises:
-            CustomColumnValidationError: on >500 symbols, invalid AST, cycle, or cross-user column.
+            CustomColumnValidationError: on >500 symbols, invalid AST, cycle, or foreign/unowned column.
             CustomColumnTimeoutError: if wall-clock evaluation exceeds ``timeout_seconds`` (capped at 2.0s).
         """
         uid = str(user_id or "").strip()
@@ -1118,18 +1364,21 @@ class CustomColumnEngine:
         effective_timeout = min(max(0.001, float(timeout_seconds)), MAX_EVAL_TIMEOUT_SECONDS)
         deadline = time.monotonic() + effective_timeout
 
-        # Validate ownership, ASTs, and DAG topological order
+        # Validate strict ownership, ASTs, and DAG topological order
         parsed_by_slug: dict[str, ParsedFormulaSpec] = {}
         meta_by_slug: dict[str, Mapping[str, Any]] = {}
         deps_graph: dict[str, set[str]] = {}
-        needed_benchmarks: set[str] = set()
+        std_benchmarks: set[str] = set()
+        long_benchmarks: set[str] = set()
 
         for col in columns:
+            if time.monotonic() > deadline:
+                raise CustomColumnTimeoutError()
             col_uid = str(col.get("user_id") or "").strip()
-            if col_uid and col_uid != uid:
+            if not col_uid or col_uid != uid:
                 raise CustomColumnValidationError(
                     "cross_user_or_unknown_col_ref",
-                    "不允许执行属于其他用户的自定义指标列。",
+                    "不允许执行缺少所有者或属于其他用户的自定义指标列。",
                 )
             slug = validate_slug(col.get("slug"))
             parsed = cls.validate_spec(
@@ -1141,19 +1390,35 @@ class CustomColumnEngine:
             parsed_by_slug[slug] = parsed
             meta_by_slug[slug] = col
             deps_graph[slug] = set(parsed.custom_refs)
-            needed_benchmarks.update(parsed.benchmarks)
+            if parsed.max_window_days > STANDARD_WINDOW_MAX_DAYS:
+                long_benchmarks.update(parsed.benchmarks)
+            else:
+                std_benchmarks.update(parsed.benchmarks)
 
         topo_order = detect_dag_and_toposort(deps_graph)
 
-        # Compute transitive effective_spec_hash so private cache keys auto-invalidate if a dependency changes
+        # Compute transitive effective_spec_hash (including dependent formulas AND decimals)
+        # and transitive cacheability (live-price / valuation refs are never cached).
         effective_hash_by_slug: dict[str, str] = {}
+        cacheable_by_slug: dict[str, bool] = {}
         for slug in topo_order:
             p = parsed_by_slug[slug]
+            has_live_or_val = any(
+                ref in LIVE_OR_VALUATION_BUILTIN_COLUMNS for ref in p.builtin_refs
+            )
+            deps_cacheable = all(cacheable_by_slug.get(dep, False) for dep in p.custom_refs)
+            cacheable_by_slug[slug] = (not has_live_or_val) and deps_cacheable
+
             if not p.custom_refs:
                 effective_hash_by_slug[slug] = p.spec_hash
             else:
                 dep_sig = [
-                    (dep, effective_hash_by_slug.get(dep, "")) for dep in sorted(p.custom_refs)
+                    (
+                        dep,
+                        effective_hash_by_slug.get(dep, ""),
+                        int(meta_by_slug[dep].get("decimals", 2)),
+                    )
+                    for dep in sorted(p.custom_refs)
                 ]
                 combo = json.dumps(
                     {"self": p.spec_hash, "deps": dep_sig},
@@ -1162,32 +1427,69 @@ class CustomColumnEngine:
                 )
                 effective_hash_by_slug[slug] = hashlib.sha256(combo.encode("utf-8")).hexdigest()
 
-        # Pre-compute benchmark date tags in O(1); parse benchmark arrays lazily on first cache miss
-        bench_raw_map: dict[str, Sequence[Mapping[str, Any]]] = {}
-        bench_date_map: dict[str, str] = {}
-        bench_parsed_map: dict[str, _ParsedBarSeries] = {}
-        all_bench_bars = benchmark_bars or {}
-        for b_sym in sorted(needed_benchmarks):
-            if time.monotonic() > deadline:
-                raise CustomColumnTimeoutError()
-            raw_b = all_bench_bars.get(b_sym)
-            if raw_b is None:
-                raw_b = bars_by_symbol.get(b_sym)
-            if raw_b:
-                bench_raw_map[b_sym] = raw_b
-                bench_date_map[b_sym] = _quick_bar_date_iso(raw_b, symbol=b_sym)
-            else:
-                bench_date_map[b_sym] = "none"
+        tz_map = tz_by_symbol or {}
 
-        def _get_bench_series() -> dict[str, _ParsedBarSeries]:
-            for b_sym, raw_b in bench_raw_map.items():
-                if b_sym not in bench_parsed_map:
-                    bench_parsed_map[b_sym] = _parse_bar_series(raw_b, symbol=b_sym)
-            return bench_parsed_map
+        def _tz_for(s: str) -> ZoneInfo:
+            return tz_map.get(s) or exchange_timezone_for_symbol(s)
+
+        # Prepare standard and long-window benchmark bar lookup tables (O(1) version tags; lazy parse)
+        all_bench_std = benchmark_bars or {}
+        all_bench_long = long_benchmark_bars if long_benchmark_bars is not None else all_bench_std
+        long_bars_src = long_bars_by_symbol if long_bars_by_symbol is not None else bars_by_symbol
+
+        def _build_bench_state(
+            bench_syms: set[str],
+            primary_bench_map: Mapping[str, Sequence[Mapping[str, Any]]],
+            fallback_sym_map: Mapping[str, Sequence[Mapping[str, Any]]],
+        ) -> tuple[
+            dict[str, Sequence[Mapping[str, Any]]],
+            dict[str, str],
+            dict[str, _ParsedBarSeries],
+        ]:
+            raw_map: dict[str, Sequence[Mapping[str, Any]]] = {}
+            tag_map: dict[str, str] = {}
+            parsed_map: dict[str, _ParsedBarSeries] = {}
+            for b_sym in sorted(bench_syms):
+                if time.monotonic() > deadline:
+                    raise CustomColumnTimeoutError()
+                raw_b = primary_bench_map.get(b_sym)
+                if raw_b is None:
+                    raw_b = fallback_sym_map.get(b_sym)
+                if raw_b:
+                    raw_map[b_sym] = raw_b
+                    b_dt, b_len, b_cls = _quick_bar_tag(raw_b, tz=_tz_for(b_sym), symbol=b_sym)
+                    tag_map[b_sym] = f"{b_dt}:{b_len}:{b_cls}"
+                else:
+                    tag_map[b_sym] = "none"
+            return raw_map, tag_map, parsed_map
+
+        std_bench_raw, std_bench_tags, std_bench_parsed = _build_bench_state(
+            std_benchmarks, all_bench_std, bars_by_symbol
+        )
+        long_bench_raw, long_bench_tags, long_bench_parsed = _build_bench_state(
+            long_benchmarks, all_bench_long, long_bars_src
+        )
+
+        def _get_bench_series(
+            use_long: bool,
+            needed_for_col: tuple[str, ...],
+        ) -> dict[str, _ParsedBarSeries]:
+            raw_m = long_bench_raw if use_long else std_bench_raw
+            parsed_m = long_bench_parsed if use_long else std_bench_parsed
+            for b_sym in needed_for_col:
+                if b_sym not in parsed_m and b_sym in raw_m:
+                    parsed_m[b_sym] = _parse_bar_series(
+                        raw_m[b_sym],
+                        symbol=b_sym,
+                        tz=_tz_for(b_sym),
+                        deadline=deadline,
+                    )
+            return parsed_m
 
         metrics_map = metrics_by_symbol or {}
         now_m = time.monotonic()
         results: dict[str, dict[str, float | None]] = {}
+        pending_cache_writes: dict[str, float] = {}
 
         for sym in deduped_symbols:
             if time.monotonic() > deadline:
@@ -1198,93 +1500,136 @@ class CustomColumnEngine:
                 results[sym] = {slug: None for slug in topo_order}
                 continue
 
-            raw_bars = bars_by_symbol.get(sym) or ()
-            sym_bar_date_iso = _quick_bar_date_iso(raw_bars, symbol=sym)
-            sym_series: _ParsedBarSeries | None = None
+            sym_tz = _tz_for(sym)
+            std_raw_bars = bars_by_symbol.get(sym) or ()
+            std_bar_date, std_bar_len, std_bar_close = _quick_bar_tag(
+                std_raw_bars, tz=sym_tz, symbol=sym
+            )
+            long_raw_bars = long_bars_src.get(sym) or ()
+            long_bar_date, long_bar_len, long_bar_close = (
+                (std_bar_date, std_bar_len, std_bar_close)
+                if long_raw_bars is std_raw_bars
+                else _quick_bar_tag(long_raw_bars, tz=sym_tz, symbol=sym)
+            )
+            quote_ver = _quote_input_version(sym_metrics)
 
-            sym_custom_vals: dict[str, float | None] = {}
+            sym_std_series: _ParsedBarSeries | None = None
+            sym_long_series: _ParsedBarSeries | None = None
+
+            # Keep unrounded values for downstream DAG dependencies; round ONLY for output.
+            sym_raw_vals: dict[str, float | None] = {}
+            sym_out_vals: dict[str, float | None] = {}
+
             for slug in topo_order:
                 if time.monotonic() > deadline:
                     raise CustomColumnTimeoutError()
                 parsed = parsed_by_slug[slug]
                 col_meta = meta_by_slug[slug]
                 decimals = int(col_meta.get("decimals", 2))
+                use_long = parsed.max_window_days > STANDARD_WINDOW_MAX_DAYS
 
-                # Determine bar_date tag for cache key (include benchmark latest bar_date if benchmarks used)
-                if parsed.benchmarks:
-                    b_dates = ",".join(
-                        f"{b}:{bench_date_map.get(b, 'none')}" for b in parsed.benchmarks
-                    )
-                    eff_bar_date = f"{sym_bar_date_iso}|{b_dates}"
-                else:
-                    eff_bar_date = sym_bar_date_iso
+                eff_bar_date = long_bar_date if use_long else std_bar_date
+                eff_bar_len = long_bar_len if use_long else std_bar_len
+                eff_bar_close = long_bar_close if use_long else std_bar_close
+                b_tag_map = long_bench_tags if use_long else std_bench_tags
 
                 cache_key: str | None = None
-                if use_cache and sym_bar_date_iso != "none":
+                if use_cache and cacheable_by_slug[slug] and eff_bar_date != "none":
+                    ver_parts = [f"s={eff_bar_date}:{eff_bar_len}:{eff_bar_close}", f"q={quote_ver}"]
+                    if parsed.benchmarks:
+                        b_ver = ",".join(
+                            f"{b}={b_tag_map.get(b, 'none')}" for b in parsed.benchmarks
+                        )
+                        ver_parts.append(f"b={b_ver}")
+                    input_version = "|".join(ver_parts)
                     cache_key = build_custom_column_cache_key(
+                        user_id=uid,
                         spec_hash=effective_hash_by_slug[slug],
                         symbol=sym,
                         provider=provider_name,
                         price_treatment=price_treatment,
-                        bar_date=eff_bar_date,
-                        is_pure_market_spec=parsed.is_pure_market_spec,
-                        user_id=None if parsed.is_pure_market_spec else uid,
+                        input_version=input_version,
                     )
                     if preloaded_cache is not None and cache_key in preloaded_cache:
-                        sym_custom_vals[slug] = round(preloaded_cache[cache_key], decimals)
+                        cached_raw = float(preloaded_cache[cache_key])
+                        sym_raw_vals[slug] = cached_raw
+                        sym_out_vals[slug] = round(cached_raw, decimals)
                         continue
-                    mem_hit = _CUSTOM_COL_VALUE_CACHE.get(cache_key)
-                    if mem_hit is not None and (now_m - mem_hit[0]) < CUSTOM_COL_CACHE_TTL_SECONDS:
-                        sym_custom_vals[slug] = round(mem_hit[1], decimals)
+                    mem_hit = _cache_get(cache_key, now_m)
+                    if mem_hit is not None:
+                        sym_raw_vals[slug] = mem_hit
+                        sym_out_vals[slug] = round(mem_hit, decimals)
                         continue
 
-                if sym_series is None:
-                    sym_series = _parse_bar_series(
-                        raw_bars,
-                        symbol=sym,
-                        latest_price=sym_metrics.get("price"),
-                        day_high=sym_metrics.get("day_high"),
-                        day_low=sym_metrics.get("day_low"),
-                    )
+                if use_long:
+                    if sym_long_series is None:
+                        if long_raw_bars is std_raw_bars and sym_std_series is not None:
+                            sym_long_series = sym_std_series
+                        else:
+                            sym_long_series = _parse_bar_series(
+                                long_raw_bars,
+                                symbol=sym,
+                                tz=sym_tz,
+                                latest_price=sym_metrics.get("price"),
+                                day_high=sym_metrics.get("day_high"),
+                                day_low=sym_metrics.get("day_low"),
+                                deadline=deadline,
+                            )
+                    active_series = sym_long_series
+                else:
+                    if sym_std_series is None:
+                        sym_std_series = _parse_bar_series(
+                            std_raw_bars,
+                            symbol=sym,
+                            tz=sym_tz,
+                            latest_price=sym_metrics.get("price"),
+                            day_high=sym_metrics.get("day_high"),
+                            day_low=sym_metrics.get("day_low"),
+                            deadline=deadline,
+                        )
+                    active_series = sym_std_series
 
                 val = cls._eval_node(
                     parsed.ast,
-                    sym_series=sym_series,
-                    benchmark_series=_get_bench_series() if parsed.benchmarks else bench_parsed_map,
+                    sym_series=active_series,
+                    benchmark_series=(
+                        _get_bench_series(use_long, parsed.benchmarks)
+                        if parsed.benchmarks
+                        else std_bench_parsed
+                    ),
                     builtin_values=sym_metrics,
-                    custom_values=sym_custom_vals,
+                    custom_values=sym_raw_vals,
                     deadline=deadline,
                 )
-                if val is not None and math.isfinite(val):
-                    rounded = round(val, decimals)
-                    sym_custom_vals[slug] = rounded
-                    if cache_key is not None:
-                        _CUSTOM_COL_VALUE_CACHE[cache_key] = (now_m, val)
-                        if cache_writes_out is not None:
-                            cache_writes_out[cache_key] = val
-                else:
-                    sym_custom_vals[slug] = None
+                if time.monotonic() > deadline:
+                    raise CustomColumnTimeoutError()
 
-            results[sym] = sym_custom_vals
+                if val is not None and math.isfinite(val):
+                    sym_raw_vals[slug] = val
+                    sym_out_vals[slug] = round(val, decimals)
+                    if cache_key is not None:
+                        pending_cache_writes[cache_key] = val
+                else:
+                    sym_raw_vals[slug] = None
+                    sym_out_vals[slug] = None
+
+            results[sym] = sym_out_vals
+
+        # Final deadline check BEFORE publishing any staged cache entries or returning results
+        if time.monotonic() > deadline:
+            raise CustomColumnTimeoutError()
+        if pending_cache_writes:
+            publish_now = time.monotonic()
+            if publish_now > deadline:
+                raise CustomColumnTimeoutError()
+            _cache_put_many(pending_cache_writes, publish_now)
 
         return results
 
 
 # ---------------------------------------------------------------------------
-# Async Redis cache helpers + async evaluator wrapper
+# Async worker-thread evaluator wrapper (never blocks the request event loop)
 # ---------------------------------------------------------------------------
-async def _get_redis_cache_client() -> Any:
-    try:
-        from src.utils.cache.redis_cache import get_cache_client
-
-        client = get_cache_client()
-        if client is not None and getattr(client, "enabled", False):
-            return client
-    except Exception:
-        pass
-    return None
-
-
 async def evaluate_custom_columns_async(
     *,
     user_id: str,
@@ -1293,41 +1638,37 @@ async def evaluate_custom_columns_async(
     bars_by_symbol: Mapping[str, Sequence[Mapping[str, Any]]],
     metrics_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
     benchmark_bars: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    long_bars_by_symbol: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    long_benchmark_bars: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     provider_name: str = "default",
     price_treatment: str = "split_adjusted",
     timeout_seconds: float = MAX_EVAL_TIMEOUT_SECONDS,
     use_cache: bool = True,
 ) -> dict[str, dict[str, float | None]]:
-    """Async wrapper over :meth:`CustomColumnEngine.evaluate_columns` with best-effort Redis write-through."""
-    cache_writes: dict[str, float] = {}
-    out = CustomColumnEngine.evaluate_columns(
+    """Run :meth:`CustomColumnEngine.evaluate_columns` in a worker thread with preloaded timezones."""
+    all_syms: list[str] = list(symbols)
+    if benchmark_bars:
+        all_syms.extend(benchmark_bars.keys())
+    if long_benchmark_bars:
+        all_syms.extend(long_benchmark_bars.keys())
+    tz_by_symbol = preload_symbol_timezones(all_syms)
+
+    return await asyncio.to_thread(
+        CustomColumnEngine.evaluate_columns,
         user_id=user_id,
         columns=columns,
         symbols=symbols,
         bars_by_symbol=bars_by_symbol,
         metrics_by_symbol=metrics_by_symbol,
         benchmark_bars=benchmark_bars,
+        long_bars_by_symbol=long_bars_by_symbol,
+        long_benchmark_bars=long_benchmark_bars,
+        tz_by_symbol=tz_by_symbol,
         provider_name=provider_name,
         price_treatment=price_treatment,
         timeout_seconds=timeout_seconds,
         use_cache=use_cache,
-        cache_writes_out=cache_writes if use_cache else None,
     )
-    if use_cache and cache_writes:
-        redis_client = await _get_redis_cache_client()
-        if redis_client is not None:
-            try:
-                # Best-effort bounded write-through; never fail evaluation on Redis errors
-                await asyncio.gather(
-                    *(
-                        redis_client.set(k, str(v), ttl=CUSTOM_COL_CACHE_TTL_SECONDS)
-                        for k, v in list(cache_writes.items())[:1000]
-                    ),
-                    return_exceptions=True,
-                )
-            except Exception:
-                pass
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1348,6 +1689,31 @@ def inspect_columns_requirements(
         except CustomColumnValidationError:
             continue
     return benchmarks, max_window
+
+
+def inspect_columns_fetch_plan(
+    columns: Sequence[Mapping[str, Any]],
+) -> tuple[set[str], set[str], int]:
+    """Return ``(standard_benchmarks, long_benchmarks, max_long_window_days)``.
+
+    Built-in indicators always keep their 420-day bars and cache keys. Only custom columns
+    with ``window_days > 252`` request separate long-window bars (and long-window benchmarks).
+    """
+    std_benchmarks: set[str] = set()
+    long_benchmarks: set[str] = set()
+    max_long_window = 0
+    for col in columns:
+        try:
+            parsed = CustomColumnEngine.validate_spec(col.get("formula_spec"))
+        except CustomColumnValidationError:
+            continue
+        if parsed.max_window_days > STANDARD_WINDOW_MAX_DAYS:
+            long_benchmarks.update(parsed.benchmarks)
+            if parsed.max_window_days > max_long_window:
+                max_long_window = parsed.max_window_days
+        else:
+            std_benchmarks.update(parsed.benchmarks)
+    return std_benchmarks, long_benchmarks, max_long_window
 
 
 # ---------------------------------------------------------------------------
@@ -1471,15 +1837,22 @@ async def create_custom_column(
     decimals: int = 2,
     conn: Any = None,
 ) -> dict[str, Any]:
-    """Validate and create a new personal custom column for ``user_id``."""
+    """Validate and create a new personal custom column for ``user_id`` inside an explicit transaction."""
     uid = _require_human_user(user_id)
     clean_slug = validate_slug(slug)
     clean_label = validate_label(label)
     clean_desc = validate_description(description)
     clean_fmt = validate_format_type(format_type)
     clean_dec = validate_decimals(decimals)
+    # Structure + AST pre-check BEFORE acquiring any DB connection
+    parsed = CustomColumnEngine.validate_spec(
+        formula_spec,
+        user_id=uid,
+        existing_columns=None,
+        self_slug=clean_slug,
+    )
 
-    async with get_db_connection(conn) as c:
+    async def _run(c: Any) -> dict[str, Any]:
         await _acquire_custom_columns_lock(c, uid)
         existing = await list_custom_columns(uid, conn=c)
         if len(existing) >= MAX_CUSTOM_COLUMNS_PER_USER:
@@ -1493,8 +1866,8 @@ async def create_custom_column(
                 f"标识为 `{clean_slug}` 的自定义列已存在，请更换其他 slug。",
             )
 
-        parsed = CustomColumnEngine.validate_spec(
-            formula_spec,
+        CustomColumnEngine.validate_dag_and_ownership(
+            parsed,
             user_id=uid,
             existing_columns=existing,
             self_slug=clean_slug,
@@ -1550,6 +1923,11 @@ async def create_custom_column(
                 "updated_at": now_utc.isoformat(),
             }
 
+    if conn is not None:
+        return await _run(conn)
+    async with get_db_connection() as c, c.transaction():
+        return await _run(c)
+
 
 async def update_custom_column(
     user_id: str,
@@ -1563,50 +1941,61 @@ async def update_custom_column(
     formula_spec: Any = None,
     conn: Any = None,
 ) -> dict[str, Any]:
-    """Rename or update a personal custom column owned by ``user_id`` (re-checks AST & DAG)."""
+    """Rename or update a personal custom column owned by ``user_id`` inside an explicit transaction."""
     uid = _require_human_user(user_id)
     try:
         cid = str(uuid.UUID(str(column_id).strip()))
     except ValueError as exc:
         raise CustomColumnNotFoundError("自定义列 ID 格式无效。") from exc
 
-    async with get_db_connection(conn) as c:
+    # Validate inputs and AST structure BEFORE acquiring any DB connection
+    validated_label = validate_label(label) if label is not None else None
+    validated_desc = (
+        validate_description(description) if (description is not None or description_set) else None
+    )
+    validated_fmt = validate_format_type(format_type) if format_type is not None else None
+    validated_dec = validate_decimals(decimals) if decimals is not None else None
+    parsed_new: ParsedFormulaSpec | None = (
+        CustomColumnEngine.validate_spec(formula_spec, user_id=uid, existing_columns=None)
+        if formula_spec is not None
+        else None
+    )
+
+    async def _run(c: Any) -> dict[str, Any]:
         await _acquire_custom_columns_lock(c, uid)
         existing = await list_custom_columns(uid, conn=c)
         target = next((row for row in existing if row.get("column_id") == cid), None)
         if target is None:
             raise CustomColumnNotFoundError("未找到对应的自定义指标列。")
 
-        new_label = validate_label(label) if label is not None else str(target["label"])
+        new_label = validated_label if validated_label is not None else str(target["label"])
         new_desc = (
-            validate_description(description)
+            validated_desc
             if (description is not None or description_set)
             else target.get("description")
         )
         new_fmt = (
-            validate_format_type(format_type)
-            if format_type is not None
+            validated_fmt
+            if validated_fmt is not None
             else str(target.get("format_type") or "number")
         )
         new_dec = (
-            validate_decimals(decimals)
-            if decimals is not None
-            else int(target.get("decimals", 2))
+            validated_dec if validated_dec is not None else int(target.get("decimals", 2))
         )
 
         new_spec = target["formula_spec"]
         new_hash = str(target["spec_hash"])
         new_pure = bool(target.get("is_pure_market_spec", True))
-        if formula_spec is not None:
-            parsed = CustomColumnEngine.validate_spec(
-                formula_spec,
+        if parsed_new is not None:
+            CustomColumnEngine.validate_dag_and_ownership(
+                parsed_new,
                 user_id=uid,
                 existing_columns=existing,
                 self_slug=str(target["slug"]),
             )
-            new_spec = parsed.canonical_spec
-            new_hash = parsed.spec_hash
-            new_pure = parsed.is_pure_market_spec
+            new_spec = parsed_new.canonical_spec
+            new_hash = parsed_new.spec_hash
+            new_pure = parsed_new.is_pure_market_spec
 
         now_utc = datetime.now(timezone.utc)
         async with c.cursor(row_factory=dict_row) as cur:
@@ -1644,6 +2033,11 @@ async def update_custom_column(
                 raise CustomColumnNotFoundError("未找到对应的自定义指标列。")
             return _normalize_column_row(updated)  # type: ignore[return-value]
 
+    if conn is not None:
+        return await _run(conn)
+    async with get_db_connection() as c, c.transaction():
+        return await _run(c)
+
 
 async def delete_custom_column(
     user_id: str,
@@ -1651,14 +2045,14 @@ async def delete_custom_column(
     *,
     conn: Any = None,
 ) -> dict[str, Any]:
-    """Delete a personal custom column owned by ``user_id`` unless referenced by other columns."""
+    """Delete a personal custom column owned by ``user_id`` inside an explicit transaction."""
     uid = _require_human_user(user_id)
     try:
         cid = str(uuid.UUID(str(column_id).strip()))
     except ValueError as exc:
         raise CustomColumnNotFoundError("自定义列 ID 格式无效。") from exc
 
-    async with get_db_connection(conn) as c:
+    async def _run(c: Any) -> dict[str, Any]:
         await _acquire_custom_columns_lock(c, uid)
         existing = await list_custom_columns(uid, conn=c)
         target = next((row for row in existing if row.get("column_id") == cid), None)
@@ -1693,6 +2087,11 @@ async def delete_custom_column(
             "slug": target_slug,
         }
 
+    if conn is not None:
+        return await _run(conn)
+    async with get_db_connection() as c, c.transaction():
+        return await _run(c)
+
 
 __all__ = [
     "ALLOWED_BINARY_OPS",
@@ -1701,6 +2100,7 @@ __all__ = [
     "BENCHMARK_SERIES_OPS",
     "BUILTIN_NUMERIC_COLUMNS",
     "CONST_ABS_LIMIT",
+    "CUSTOM_COL_CACHE_MAX_ENTRIES",
     "CUSTOM_COL_CACHE_TTL_SECONDS",
     "CUSTOM_REF_PREFIX",
     "BinaryOpNode",
@@ -1712,8 +2112,10 @@ __all__ = [
     "CustomColumnValidationError",
     "DIV_ZERO_EPSILON",
     "ExprNode",
+    "LIVE_OR_VALUATION_BUILTIN_COLUMNS",
     "MAX_AST_DEPTH",
     "MAX_AST_NODES",
+    "MAX_BARS_PER_SERIES",
     "MAX_BENCHMARKS_PER_FORMULA",
     "MAX_CUSTOM_COLUMNS_PER_USER",
     "MAX_EVAL_TIMEOUT_SECONDS",
@@ -1723,6 +2125,7 @@ __all__ = [
     "PURE_MARKET_BUILTIN_COLUMNS",
     "ParsedFormulaSpec",
     "SINGLE_SERIES_OPS",
+    "STANDARD_WINDOW_MAX_DAYS",
     "SeriesOpNode",
     "USER_ENRICHED_BUILTIN_COLUMNS",
     "_clear_custom_column_cache_for_tests",
@@ -1732,8 +2135,10 @@ __all__ = [
     "detect_dag_and_toposort",
     "evaluate_custom_columns_async",
     "get_custom_column",
+    "inspect_columns_fetch_plan",
     "inspect_columns_requirements",
     "list_custom_columns",
+    "preload_symbol_timezones",
     "update_custom_column",
     "validate_decimals",
     "validate_description",

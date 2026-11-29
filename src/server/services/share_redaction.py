@@ -88,11 +88,22 @@ _USER_ID_PAIR_FIRST = re.compile(_USER_ID_PAIR + r",\s*")
 # The comma is matched whole or not at all: ``,?\s*`` lets a run of spaces
 # start a match at each of its own positions, quadratic in a long note.
 _USER_ID_PAIR_LAST = re.compile(r"(?:,\s*)?" + _USER_ID_PAIR)
+# DALTON-HOOK(watchlist): personal watchlist tools expose user_id, formulas, personal roster, and tags; redact args, results, and artifacts in shared replays
+_PERSONAL_WATCHLIST_TOOL_NAMES = frozenset(
+    {
+        "watchlist_query_metrics",
+        "watchlist_create_custom_column",
+        "watchlist_apply_table_state",
+        "dalton_coverage",
+    }
+)
 # What a tool's own answer becomes on a share, by the kind of the call it
 # answers.
 _ANSWER_RULES: dict[str, Literal["blank", "scrub_user_id"]] = {
     **dict.fromkeys(_SECRETARY_TOOL_NAMES, "blank"),
     **dict.fromkeys(_USER_DATA_TOOL_NAMES, "scrub_user_id"),
+    # DALTON-HOOK(watchlist): blank personal watchlist tool answers in shared replays
+    **dict.fromkeys(_PERSONAL_WATCHLIST_TOOL_NAMES, "blank"),
     WAKEUP_TOOL_NAME: "blank",
 }
 # A command or code run that calls `la` answers with the rows the retired
@@ -288,6 +299,15 @@ class ShareRedaction:
                 metadata["wakeup"] = without_keys(
                     metadata["wakeup"], _WAKEUP_ORDER_KEYS
                 )
+            # DALTON-HOOK(watchlist): strip attached personal watchlist context items from shared query metadata
+            if isinstance(metadata.get("additional_context"), list):
+                from src.dalton.watchlist.privacy import is_personal_watchlist_context_item
+
+                metadata["additional_context"] = [
+                    item
+                    for item in metadata["additional_context"]
+                    if not is_personal_watchlist_context_item(item)
+                ]
         content = (
             "" if q.get("type") in NOTIFICATION_QUERY_TYPES else q.get("content")
         )
@@ -345,8 +365,11 @@ class ShareRedaction:
                     self._call_names[str(call["id"])] = (
                         kind if isinstance(kind, str) else ""
                     )
-                if kind in _SECRETARY_TOOL_NAMES or self._may_be_order(
-                    call, data.get("id")
+                if (
+                    kind in _SECRETARY_TOOL_NAMES
+                    # DALTON-HOOK(watchlist): blank personal watchlist tool arguments in shared replays
+                    or kind in _PERSONAL_WATCHLIST_TOOL_NAMES
+                    or self._may_be_order(call, data.get("id"))
                 ):
                     call = {**call, "args": {}}
                 elif kind == WAKEUP_TOOL_NAME:
@@ -398,6 +421,9 @@ class ShareRedaction:
         # An answer no call can be named for may be a wakeup's too.
         if call_name in (None, WAKEUP_TOOL_NAME) and isinstance(data.get("artifact"), dict):
             data["artifact"] = without_keys(data["artifact"], _WAKEUP_ORDER_KEYS)
+        # DALTON-HOOK(watchlist): strip tool artifacts for personal watchlist calls in shared replays
+        if call_name in _PERSONAL_WATCHLIST_TOOL_NAMES:
+            data.pop("artifact", None)
         content = data.get("content")
         if rule == "blank":
             data["content"] = ""

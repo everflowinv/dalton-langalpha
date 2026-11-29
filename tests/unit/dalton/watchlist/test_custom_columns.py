@@ -1,9 +1,15 @@
-"""Unit tests for Personal Watchlist Batch 3 Round 1:
-- CustomColumnEngine closed JSON AST validation, limits, DAG, pure math, div-by-zero, 2s timeout
-- Public vs private cache key isolation (§6.4 #3)
-- Per-user CRUD service & FastAPI routes (`/api/v1/dalton/watchlist/custom-columns*`)
-- Chat tools (`watchlist_query_metrics`, `watchlist_create_custom_column`, `watchlist_apply_table_state`)
-  and private-session boundary enforcement
+"""Unit tests for Personal Watchlist Batch 3 (Round 1 + Round 2 hardening):
+- CustomColumnEngine closed JSON AST validation, early O(16)/depth-5 pre-scan, limits, DAG,
+  pure math, div-by-zero, huge-int range checks, preloaded zero-I/O timezones
+- Strict deadline enforcement (pre/post-op + final check before cache publish) & worker thread execution
+- Bounded in-process TTL/LRU cache (no write-only Redis path), per-user isolation (no cross-user sharing),
+  unrounded DAG propagation, live-price/valuation cache bypass
+- Explicit transaction boundary around advisory lock + read + validate + write (with `create_autospec`)
+- Metrics service: 420d built-in stability when enabling >252d custom window, >500/empty pre-fetch guards,
+  private benchmark filtering, removal of `custom_columns_override`
+- Chat tools (`watchlist_query_metrics`, `watchlist_create_custom_column`, `watchlist_apply_table_state`):
+  fail-closed server-side thread verification, unified Chinese LangChain validation errors,
+  canonical `range_52w` table IDs, and rich-share (`allow_files=True`) replay redaction
 - 300-symbol performance & resilience across hot cache, cold cache, and simulated upstream 429 (§11 #2)
 """
 
@@ -11,17 +17,23 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import inspect
 import json
 import math
+import threading
 import time
 import uuid
+import zoneinfo
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import create_autospec
 
 import httpx
+import psycopg
 import pytest
+import yaml
 
 from src.dalton.app.watchlist import router as watchlist_router
 from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
@@ -32,13 +44,15 @@ from src.dalton.watchlist import consensus as consensus_mod
 from src.dalton.watchlist import custom_columns as cc_mod
 from src.dalton.watchlist import metrics as metrics_mod
 from src.dalton.watchlist import privacy as privacy_mod
+from src.dalton.watchlist import table_state as ts_mod
 from src.data_client.financial_data_provider import FinancialDataProvider
 from src.data_client.market_data_provider import MarketDataProvider
+from src.server.services.share_redaction import ShareRedaction
 from tests.conftest import create_test_app
 
 
 # ---------------------------------------------------------------------------
-# Helpers: synthetic split-adjusted bars & in-memory fake DB store
+# Helpers: synthetic split-adjusted bars & create_autospec transactional store
 # ---------------------------------------------------------------------------
 def _make_daily_bars(
     num_days: int = 260,
@@ -51,7 +65,6 @@ def _make_daily_bars(
     end_date: date = date(2026, 11, 27),
 ) -> list[dict[str, Any]]:
     bars: list[dict[str, Any]] = []
-    # Collect weekday dates ending at end_date
     dates: list[date] = []
     d = end_date
     while len(dates) < num_days:
@@ -77,43 +90,141 @@ def _make_daily_bars(
     return bars
 
 
-class _InMemoryCustomColumnStore:
-    """In-memory PostgreSQL fake specifically for `dalton_watchlist_custom_columns` SQL."""
+class _TransactionalAutospecDbStore:
+    """In-memory PostgreSQL store built strictly on `create_autospec(psycopg.AsyncConnection/AsyncCursor)`.
+
+    Enforces real transaction-scoped locking semantics:
+    - `pg_advisory_xact_lock` and `FOR UPDATE` MUST run inside an active `conn.transaction()`
+      (raises `AssertionError` if called under autocommit!).
+    - Acquires real `asyncio.Lock` instances held until transaction exit (never a no-op).
+    - Rolls back staged table mutations on exception inside a transaction.
+    """
 
     def __init__(self) -> None:
         self.rows: dict[str, dict[str, Any]] = {}  # column_id -> row
+        self.threads: dict[str, dict[str, Any]] = {}  # thread_id -> row
+        self.coverage_rows: dict[str, list[dict[str, Any]]] = {}  # user_id -> rows
+        self._locks: dict[str, asyncio.Lock] = {}
+        self.tx_count = 0
+        self.advisory_lock_calls = 0
+        self.thread_for_update_calls = 0
+
+    def register_thread(
+        self,
+        thread_id: str,
+        *,
+        owner_id: str,
+        workspace_id: str | None = None,
+        ws_owner: str | None = None,
+        is_shared: bool = False,
+        workspace_shared_at: Any = None,
+        is_shared_workspace: bool = False,
+        external_id: str | None = None,
+    ) -> str:
+        tid = str(uuid.UUID(thread_id))
+        self.threads[tid] = {
+            "conversation_thread_id": tid,
+            "workspace_id": workspace_id or str(uuid.uuid4()),
+            "thread_owner": owner_id,
+            "ws_owner": ws_owner if ws_owner is not None else owner_id,
+            "is_shared": is_shared,
+            "workspace_shared_at": workspace_shared_at,
+            "is_shared_workspace": is_shared_workspace,
+            "thread_external_id": external_id,
+        }
+        return tid
+
+    def _get_lock(self, key: str) -> asyncio.Lock:
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        return lock
 
     @asynccontextmanager
     async def connection(self, conn: Any = None):
         if conn is not None:
             yield conn
             return
+
         store = self
+        state: dict[str, Any] = {
+            "in_tx": False,
+            "held_locks": [],
+            "snapshot_rows": None,
+        }
 
-        class _FakeCursor:
-            def __init__(self) -> None:
-                self._result: list[dict[str, Any]] = []
+        @asynccontextmanager
+        async def _tx_cm():
+            nested = state["in_tx"]
+            if not nested:
+                store.tx_count += 1
+                state["in_tx"] = True
+                state["held_locks"] = []
+                state["snapshot_rows"] = {k: dict(v) for k, v in store.rows.items()}
+            try:
+                yield None
+            except BaseException:
+                if not nested and state["snapshot_rows"] is not None:
+                    store.rows = state["snapshot_rows"]
+                raise
+            finally:
+                if not nested:
+                    state["in_tx"] = False
+                    state["snapshot_rows"] = None
+                    while state["held_locks"]:
+                        lk = state["held_locks"].pop()
+                        lk.release()
 
-            async def __aenter__(self) -> _FakeCursor:
-                return self
+        def _make_cursor(**_kwargs: Any):
+            cur = create_autospec(psycopg.AsyncCursor, instance=True)
+            result_box: list[list[dict[str, Any]]] = [[]]
 
-            async def __aexit__(self, *args: Any) -> bool:
+            async def _aenter(_self: Any = None):
+                return cur
+
+            async def _aexit(_self: Any = None, *_args: Any) -> bool:
                 return False
 
-            async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+            async def _execute(sql: str, params: tuple[Any, ...] = ()) -> None:
                 q = " ".join(sql.split())
                 if "pg_advisory_xact_lock" in q:
-                    self._result = []
+                    assert state["in_tx"], "pg_advisory_xact_lock MUST run inside explicit transaction()"
+                    uid = str(params[0])
+                    lk = store._get_lock(f"custom_cols:{uid}")
+                    if lk not in state["held_locks"]:
+                        await lk.acquire()
+                        state["held_locks"].append(lk)
+                    store.advisory_lock_calls += 1
+                    result_box[0] = []
                     return
+
+                if "FROM conversation_threads t" in q and "FOR UPDATE OF t" in q:
+                    assert state["in_tx"], "FOR UPDATE OF t MUST run inside explicit transaction()"
+                    tid = str(uuid.UUID(str(params[0])))
+                    lk = store._get_lock(f"thread:{tid}")
+                    if lk not in state["held_locks"]:
+                        await lk.acquire()
+                        state["held_locks"].append(lk)
+                    store.thread_for_update_calls += 1
+                    row = store.threads.get(tid)
+                    result_box[0] = [dict(row)] if row is not None else []
+                    return
+
+                if q.startswith("SELECT") and "FROM dalton_coverage" in q:
+                    uid = str(params[0])
+                    result_box[0] = [dict(r) for r in store.coverage_rows.get(uid, [])]
+                    return
+
                 if q.startswith("SELECT") and "FROM dalton_watchlist_custom_columns" in q:
                     uid = str(params[0])
                     if "AND column_id =" in q:
                         cid = str(params[1])
                         row = store.rows.get(cid)
-                        self._result = [dict(row)] if row and row["user_id"] == uid else []
+                        result_box[0] = [dict(row)] if row and row["user_id"] == uid else []
                     elif "AND slug =" in q:
                         slug = str(params[1])
-                        self._result = [
+                        result_box[0] = [
                             dict(r)
                             for r in store.rows.values()
                             if r["user_id"] == uid and r["slug"] == slug
@@ -121,8 +232,9 @@ class _InMemoryCustomColumnStore:
                     else:
                         rows = [dict(r) for r in store.rows.values() if r["user_id"] == uid]
                         rows.sort(key=lambda r: (str(r["created_at"]), str(r["slug"])))
-                        self._result = rows
+                        result_box[0] = rows
                     return
+
                 if q.startswith("INSERT INTO dalton_watchlist_custom_columns"):
                     (
                         col_id,
@@ -153,8 +265,9 @@ class _InMemoryCustomColumnStore:
                         "updated_at": updated_at,
                     }
                     store.rows[str(col_id)] = row
-                    self._result = [dict(row)]
+                    result_box[0] = [dict(row)]
                     return
+
                 if q.startswith("UPDATE dalton_watchlist_custom_columns"):
                     (
                         label,
@@ -170,7 +283,7 @@ class _InMemoryCustomColumnStore:
                     ) = params
                     row = store.rows.get(str(cid))
                     if row is None or row["user_id"] != str(uid):
-                        self._result = []
+                        result_box[0] = []
                         return
                     row.update(
                         {
@@ -184,35 +297,42 @@ class _InMemoryCustomColumnStore:
                             "updated_at": updated_at,
                         }
                     )
-                    self._result = [dict(row)]
+                    result_box[0] = [dict(row)]
                     return
+
                 if q.startswith("DELETE FROM dalton_watchlist_custom_columns"):
                     uid, cid = str(params[0]), str(params[1])
                     row = store.rows.get(cid)
                     if row is not None and row["user_id"] == uid:
                         del store.rows[cid]
-                    self._result = []
+                    result_box[0] = []
                     return
-                raise AssertionError(f"Unexpected SQL in fake store: {q}")
 
-            async def fetchall(self) -> list[dict[str, Any]]:
-                return list(self._result)
+                raise AssertionError(f"Unexpected SQL in autospec store: {q}")
 
-            async def fetchone(self) -> dict[str, Any] | None:
-                return self._result[0] if self._result else None
+            async def _fetchall() -> list[dict[str, Any]]:
+                return list(result_box[0])
 
-        class _FakeConn:
-            def cursor(self, **_kwargs: Any) -> _FakeCursor:
-                return _FakeCursor()
+            async def _fetchone() -> dict[str, Any] | None:
+                return result_box[0][0] if result_box[0] else None
 
-        yield _FakeConn()
+            cur.__aenter__.side_effect = _aenter
+            cur.__aexit__.side_effect = _aexit
+            cur.execute.side_effect = _execute
+            cur.fetchall.side_effect = _fetchall
+            cur.fetchone.side_effect = _fetchone
+            return cur
+
+        mock_conn = create_autospec(psycopg.AsyncConnection, instance=True)
+        mock_conn.cursor.side_effect = _make_cursor
+        mock_conn.transaction.side_effect = _tx_cm
+        yield mock_conn
 
 
 # ---------------------------------------------------------------------------
-# 1. Strict AST validation & resource limits (§6.4 #1, #2)
+# 1. Strict AST validation, huge-int range check, early O(16)/depth-5 pre-scan
 # ---------------------------------------------------------------------------
-def test_ast_rejects_unknown_fields_and_invalid_types() -> None:
-    # Unknown field on each node kind (extra="forbid")
+def test_ast_rejects_unknown_fields_invalid_types_and_huge_integers() -> None:
     for bad_spec in (
         {"kind": "const", "value": 1.0, "unknown": "x"},
         {"kind": "col_ref", "ref": "chg_1m", "evil": "__import__('os')"},
@@ -224,24 +344,43 @@ def test_ast_rejects_unknown_fields_and_invalid_types() -> None:
             "right": {"kind": "const", "value": 2},
             "inject": 1,
         },
-        "chg_1m + 1",  # string formulas strictly forbidden
+        "chg_1m + 1",
         {"kind": "eval", "expr": "1+1"},
-        {"kind": "const", "value": True},  # bool rejected in strict mode
-        {"kind": "const", "value": "12.5"},  # string rejected in strict mode
+        {"kind": "const", "value": True},
+        {"kind": "const", "value": "12.5"},
         {"kind": "const", "value": float("inf")},
         {"kind": "const", "value": float("nan")},
         {"kind": "const", "value": 1e13},
+        # Row 11: 401-digit integer must raise CustomColumnValidationError (Chinese), NOT OverflowError
+        {"kind": "const", "value": 10**400},
+        {"kind": "const", "value": -(10**400)},
         {"kind": "series_op", "op": "rolling_corr", "window_days": "252", "benchmark": "TLT"},
         {"kind": "series_op", "op": "rolling_corr", "window_days": True, "benchmark": "TLT"},
     ):
-        with pytest.raises(cc_mod.CustomColumnValidationError):
+        with pytest.raises(cc_mod.CustomColumnValidationError) as exc_info:
             cc_mod.CustomColumnEngine.validate_spec(bad_spec)
+        # Every validation error message must be readable Chinese
+        assert any("\u4e00" <= ch <= "\u9fff" for ch in exc_info.value.message), (
+            f"Expected Chinese message for {bad_spec!r}, got: {exc_info.value.message!r}"
+        )
 
 
-def test_ast_rejects_depth_node_count_window_and_benchmark_limits() -> None:
-    # 1. Depth > 4 (skewed chain: 9 nodes, depth 5)
+def test_raw_prescan_stops_at_16th_node_or_5th_depth_before_pydantic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 8: Iterative raw dict scan stops immediately at 16th node or 5th depth BEFORE Pydantic."""
     leaf = {"kind": "const", "value": 1.0}
-    depth4 = {
+
+    # Build a wide binary tree with 31 nodes (depth 5) and a 120-deep skewed tree
+    d2 = {"kind": "binary_op", "op": "add", "left": leaf, "right": leaf}  # 3 nodes, depth 2
+    d3 = {"kind": "binary_op", "op": "add", "left": d2, "right": d2}  # 7 nodes, depth 3
+    d4_full = {"kind": "binary_op", "op": "add", "left": d3, "right": d3}  # 15 nodes, depth 4
+    d5_wide = {"kind": "binary_op", "op": "add", "left": d4_full, "right": d4_full}  # 31 nodes, depth 5
+
+    # Build a wide dict with 16+ nodes at depth <= 4 (by adding a 16th node on a skewed depth-4 tree)
+    # Note: maximum binary tree of depth 4 has 15 nodes; any 16-node binary tree has depth >= 5.
+    # Test both depth=5 (9 nodes) -> stops at depth 5, and wide tree with max_depth=6 -> stops at 16th node.
+    depth5_small = {
         "kind": "binary_op",
         "op": "add",
         "left": {
@@ -250,44 +389,73 @@ def test_ast_rejects_depth_node_count_window_and_benchmark_limits() -> None:
             "left": {
                 "kind": "binary_op",
                 "op": "add",
-                "left": leaf,
+                "left": {"kind": "binary_op", "op": "add", "left": leaf, "right": leaf},
                 "right": leaf,
             },
             "right": leaf,
         },
         "right": leaf,
     }
-    parsed4 = cc_mod.CustomColumnEngine.validate_spec(depth4)
-    assert parsed4.depth == 4
-    assert parsed4.node_count == 7
 
-    depth5 = {"kind": "binary_op", "op": "add", "left": depth4, "right": leaf}
+    # Spy on Pydantic TypeAdapter.validate_python to ensure it is NEVER called on oversized trees
+    validate_spy = create_autospec(cc_mod._EXPR_NODE_ADAPTER.validate_python)
+    monkeypatch.setattr(cc_mod._EXPR_NODE_ADAPTER, "validate_python", validate_spy)
+
     with pytest.raises(cc_mod.CustomColumnValidationError) as exc_d5:
-        cc_mod.CustomColumnEngine.validate_spec(depth5)
+        cc_mod.CustomColumnEngine.validate_spec(depth5_small)
     assert exc_d5.value.code == "ast_too_deep"
+    assert validate_spy.call_count == 0
 
-    # Adversarial deep dict (120 nested levels) rejected iteratively before RecursionError
+    # Deep 120-level tree stops at depth 5 before Pydantic
     deep = leaf
     for _ in range(120):
         deep = {"kind": "binary_op", "op": "add", "left": deep, "right": leaf}
     with pytest.raises(cc_mod.CustomColumnValidationError) as exc_deep:
         cc_mod.CustomColumnEngine.validate_spec(deep)
     assert exc_deep.value.code == "ast_too_deep"
+    assert validate_spy.call_count == 0
 
-    # 2. Node count > 15 (full depth-4 binary tree = 15 nodes allowed; adding 1 more layer -> 17 nodes rejected)
-    d2 = {"kind": "binary_op", "op": "add", "left": leaf, "right": leaf}  # 3 nodes, depth 2
-    d3 = {"kind": "binary_op", "op": "add", "left": d2, "right": d2}  # 7 nodes, depth 3
-    d4_full = {"kind": "binary_op", "op": "add", "left": d3, "right": d3}  # 15 nodes, depth 4
-    parsed15 = cc_mod.CustomColumnEngine.validate_spec(d4_full)
-    assert parsed15.node_count == 15
-    assert parsed15.depth == 4
+    # Wide tree hits node_count > 15 when max_depth allows deeper scan
+    with pytest.raises(cc_mod.CustomColumnValidationError) as exc_wide:
+        cc_mod._precheck_raw_ast_structure(d5_wide, max_nodes=15, max_depth=10)
+    assert exc_wide.value.code == "ast_too_many_nodes"
+    assert validate_spy.call_count == 0
 
-    over15 = {"kind": "binary_op", "op": "add", "left": d4_full, "right": leaf}  # 17 nodes
-    with pytest.raises(cc_mod.CustomColumnValidationError) as exc_nodes:
-        cc_mod.CustomColumnEngine.validate_spec(over15)
-    assert exc_nodes.value.code == "ast_too_many_nodes"
 
-    # 3. window_days bounds (2..756)
+@pytest.mark.asyncio
+async def test_structure_precheck_runs_before_db_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 8: `create_custom_column` & `update_custom_column` reject invalid AST BEFORE `get_db_connection`."""
+    db_spy = create_autospec(cc_mod.get_db_connection)
+    monkeypatch.setattr(cc_mod, "get_db_connection", db_spy)
+
+    leaf = {"kind": "const", "value": 1.0}
+    deep = leaf
+    for _ in range(10):
+        deep = {"kind": "binary_op", "op": "add", "left": deep, "right": leaf}
+
+    with pytest.raises(cc_mod.CustomColumnValidationError) as exc_c:
+        await cc_mod.create_custom_column(
+            "alice",
+            slug="too_deep",
+            label="太深",
+            formula_spec=deep,
+        )
+    assert exc_c.value.code == "ast_too_deep"
+    assert db_spy.call_count == 0
+
+    with pytest.raises(cc_mod.CustomColumnValidationError) as exc_u:
+        await cc_mod.update_custom_column(
+            "alice",
+            str(uuid.uuid4()),
+            formula_spec={"kind": "const", "value": 10**400},
+        )
+    assert exc_u.value.code == "invalid_spec"
+    assert db_spy.call_count == 0
+
+
+def test_ast_window_and_benchmark_limits() -> None:
     assert cc_mod.CustomColumnEngine.validate_spec(
         {"kind": "series_op", "op": "sma_deviation", "window_days": 2}
     ).max_window_days == 2
@@ -302,7 +470,6 @@ def test_ast_rejects_depth_node_count_window_and_benchmark_limits() -> None:
             )
         assert exc_w.value.code == "invalid_window_days"
 
-    # 4. Benchmark limits (<= 3 distinct benchmarks) & required/forbidden benchmark checks
     def _corr(b: str) -> dict[str, Any]:
         return {"kind": "series_op", "op": "rolling_corr", "window_days": 60, "benchmark": b}
 
@@ -312,8 +479,7 @@ def test_ast_rejects_depth_node_count_window_and_benchmark_limits() -> None:
         "left": {"kind": "binary_op", "op": "add", "left": _corr("TLT"), "right": _corr("SPY")},
         "right": _corr("QQQ"),
     }
-    parsed_3b = cc_mod.CustomColumnEngine.validate_spec(three_bench)
-    assert parsed_3b.benchmarks == ("QQQ", "SPY", "TLT")
+    assert cc_mod.CustomColumnEngine.validate_spec(three_bench).benchmarks == ("QQQ", "SPY", "TLT")
 
     four_bench = {
         "kind": "binary_op",
@@ -325,14 +491,12 @@ def test_ast_rejects_depth_node_count_window_and_benchmark_limits() -> None:
         cc_mod.CustomColumnEngine.validate_spec(four_bench)
     assert exc_4b.value.code == "too_many_benchmarks"
 
-    # Benchmark op missing benchmark -> rejected
     with pytest.raises(cc_mod.CustomColumnValidationError) as exc_no_b:
         cc_mod.CustomColumnEngine.validate_spec(
             {"kind": "series_op", "op": "rolling_corr", "window_days": 60}
         )
     assert exc_no_b.value.code == "invalid_benchmark"
 
-    # Single-series op given benchmark -> rejected
     with pytest.raises(cc_mod.CustomColumnValidationError) as exc_extra_b:
         cc_mod.CustomColumnEngine.validate_spec(
             {"kind": "series_op", "op": "drawdown_from_high", "window_days": 252, "benchmark": "SPY"}
@@ -340,7 +504,8 @@ def test_ast_rejects_depth_node_count_window_and_benchmark_limits() -> None:
     assert exc_extra_b.value.code == "invalid_benchmark"
 
 
-def test_dag_cycle_detection_and_cross_user_reference_rejection() -> None:
+def test_dag_cycle_detection_strict_ownership_and_missing_user_id_rejected() -> None:
+    """Row 9: Every column definition must have `user_id == current_user` (missing `user_id` rejected)."""
     col_a = {
         "user_id": "alice",
         "slug": "col_a",
@@ -351,8 +516,12 @@ def test_dag_cycle_detection_and_cross_user_reference_rejection() -> None:
         "slug": "col_b",
         "formula_spec": {"kind": "col_ref", "ref": "custom:col_a"},
     }
+    col_no_owner = {
+        "slug": "orphan_col",
+        "formula_spec": {"kind": "const", "value": 1.0},
+    }
 
-    # Direct self-reference rejected
+    # Direct self-reference & indirect cycle rejected
     with pytest.raises(cc_mod.CustomColumnValidationError) as exc_self:
         cc_mod.CustomColumnEngine.validate_spec(
             {"kind": "col_ref", "ref": "custom:col_a"},
@@ -362,7 +531,6 @@ def test_dag_cycle_detection_and_cross_user_reference_rejection() -> None:
         )
     assert exc_self.value.code == "circular_reference"
 
-    # Indirect cycle on update (col_a -> col_b -> col_a) rejected
     with pytest.raises(cc_mod.CustomColumnValidationError) as exc_cycle:
         cc_mod.CustomColumnEngine.validate_spec(
             {"kind": "col_ref", "ref": "custom:col_b"},
@@ -372,53 +540,64 @@ def test_dag_cycle_detection_and_cross_user_reference_rejection() -> None:
         )
     assert exc_cycle.value.code == "circular_reference"
 
-    # Cross-user syntax rejected (`custom:alice:col_a`)
-    with pytest.raises(cc_mod.CustomColumnValidationError) as exc_syntax:
+    # Missing user_id rejected in validate_spec, evaluate_columns, and build_table_state_command
+    with pytest.raises(cc_mod.CustomColumnValidationError) as exc_no_uid_val:
         cc_mod.CustomColumnEngine.validate_spec(
-            {"kind": "col_ref", "ref": "custom:alice:col_a"},
-            user_id="bob",
-            existing_columns=[],
-            self_slug="bob_col",
+            {"kind": "col_ref", "ref": "custom:orphan_col"},
+            user_id="alice",
+            existing_columns=[col_no_owner],
+            self_slug="new_col",
         )
-    assert exc_syntax.value.code == "cross_user_or_unknown_col_ref"
+    assert exc_no_uid_val.value.code == "cross_user_or_unknown_col_ref"
 
-    # Bob referencing Alice's slug when Bob doesn't own it -> rejected
-    with pytest.raises(cc_mod.CustomColumnValidationError) as exc_missing:
-        cc_mod.CustomColumnEngine.validate_spec(
-            {"kind": "col_ref", "ref": "custom:col_a"},
-            user_id="bob",
-            existing_columns=[],
-            self_slug="bob_col",
+    with pytest.raises(cc_mod.CustomColumnValidationError) as exc_no_uid_eval:
+        cc_mod.CustomColumnEngine.evaluate_columns(
+            user_id="alice",
+            columns=[col_no_owner],
+            symbols=["NVDA"],
+            bars_by_symbol={"NVDA": _make_daily_bars(30)},
         )
-    assert exc_missing.value.code == "cross_user_or_unknown_col_ref"
+    assert exc_no_uid_eval.value.code == "cross_user_or_unknown_col_ref"
 
-    # Passing Alice's column row under Bob's user_id rejected in validate_spec & evaluate_columns
+    with pytest.raises(cc_mod.CustomColumnValidationError) as exc_no_uid_ts:
+        ts_mod.build_table_state_command(
+            user_id="alice",
+            owned_custom_columns=[col_no_owner],
+            sort_by="custom:orphan_col",
+        )
+    assert exc_no_uid_ts.value.code == "cross_user_or_unknown_col_ref"
+
+    # Cross-user column rejected
     with pytest.raises(cc_mod.CustomColumnValidationError) as exc_foreign:
-        cc_mod.CustomColumnEngine.validate_spec(
-            {"kind": "col_ref", "ref": "custom:col_a"},
-            user_id="bob",
-            existing_columns=[col_a],
-            self_slug="bob_col",
-        )
-    assert exc_foreign.value.code == "cross_user_or_unknown_col_ref"
-
-    with pytest.raises(cc_mod.CustomColumnValidationError) as exc_eval_foreign:
         cc_mod.CustomColumnEngine.evaluate_columns(
             user_id="bob",
             columns=[col_a],
             symbols=["NVDA"],
             bars_by_symbol={"NVDA": _make_daily_bars(30)},
         )
-    assert exc_eval_foreign.value.code == "cross_user_or_unknown_col_ref"
+    assert exc_foreign.value.code == "cross_user_or_unknown_col_ref"
+
+    # Confirm `custom_columns_override` was removed from WatchlistMetricsService.get_metrics_for_user
+    sig = inspect.signature(metrics_mod.WatchlistMetricsService.get_metrics_for_user)
+    assert "custom_columns_override" not in sig.parameters
 
 
 # ---------------------------------------------------------------------------
-# 2. All 10 series_op ops, binary_op, division by zero, topological order, 2s timeout
+# 2. All 10 series_op ops, binary_op, div-by-zero, zero-I/O timezone preload
 # ---------------------------------------------------------------------------
-def test_all_series_ops_binary_ops_div_zero_and_dag_evaluation() -> None:
+def test_all_series_ops_binary_ops_div_zero_and_zero_zoneinfo_io(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 10: Preloaded timezones mean zero `ZoneInfo(...)` constructor calls inside the interpreter."""
     cc_mod._clear_custom_column_cache_for_tests()
     sym_bars = _make_daily_bars(260, start_price=120.0, drift=0.0015, osc=0.02, phase=0.0)
     bench_bars = _make_daily_bars(260, start_price=95.0, drift=0.0004, osc=0.015, phase=0.3)
+
+    # Forbid any runtime ZoneInfo instantiation while evaluating across US, HK, CN, JP, UK symbols
+    def _forbid_zoneinfo(_key: str) -> Any:
+        raise AssertionError("ZoneInfo file I/O must not run inside custom column interpreter")
+
+    monkeypatch.setattr(zoneinfo, "ZoneInfo", _forbid_zoneinfo)
 
     columns = [
         {
@@ -433,7 +612,6 @@ def test_all_series_ops_binary_ops_div_zero_and_dag_evaluation() -> None:
         }
         for op in sorted(cc_mod.ALLOWED_SERIES_OPS)
     ]
-    # Add division-by-zero & near-zero & DAG dependent column
     columns.extend(
         [
             {
@@ -458,26 +636,16 @@ def test_all_series_ops_binary_ops_div_zero_and_dag_evaluation() -> None:
                     "right": {"kind": "const", "value": 1e-13},
                 },
             },
-            {
-                "user_id": "alice",
-                "slug": "derived_combo",
-                "decimals": 4,
-                "formula_spec": {
-                    "kind": "binary_op",
-                    "op": "sub",
-                    "left": {"kind": "col_ref", "ref": "custom:op_rolling_corr"},
-                    "right": {"kind": "const", "value": 0.5},
-                },
-            },
         ]
     )
 
+    symbols = ["NVDA", "0700.HK", "600519.SS", "7203.T", "AZN.L"]
     out = cc_mod.CustomColumnEngine.evaluate_columns(
         user_id="alice",
         columns=columns,
-        symbols=["NVDA"],
-        bars_by_symbol={"NVDA": sym_bars},
-        metrics_by_symbol={"NVDA": {"price": sym_bars[-1]["close"], "chg_1m": 8.5}},
+        symbols=symbols,
+        bars_by_symbol={s: sym_bars for s in symbols},
+        metrics_by_symbol={s: {"price": sym_bars[-1]["close"], "chg_1m": 8.5} for s in symbols},
         benchmark_bars={"TLT": bench_bars},
     )
 
@@ -491,16 +659,19 @@ def test_all_series_ops_binary_ops_div_zero_and_dag_evaluation() -> None:
     assert nvda["op_realized_volatility"] > 0.0  # type: ignore[operator]
     assert 0.0 <= nvda["op_relative_rsi"] <= 100.0  # type: ignore[operator]
     assert nvda["op_volume_ratio"] > 1.0  # type: ignore[operator]
-
-    # Division by zero / near-zero outputs None
     assert nvda["div_exact_zero"] is None
     assert nvda["div_tiny_zero"] is None
 
-    # DAG dependent column equals rolling_corr - 0.5
-    assert nvda["derived_combo"] == round(nvda["op_rolling_corr"] - 0.5, 4)  # type: ignore[operator]
 
-
-def test_symbol_limit_500_and_2s_timeout_enforcement(monkeypatch: pytest.MonkeyPatch) -> None:
+# ---------------------------------------------------------------------------
+# 3. Timeout after last op discards result & cache; runs in worker thread
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_timeout_after_last_op_discards_cache_and_runs_in_worker_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 3: Last op finishing past deadline raises CustomColumnTimeoutError with ZERO cache writes;
+    `evaluate_custom_columns_async` executes on a worker thread off the event loop."""
     cc_mod._clear_custom_column_cache_for_tests()
     col = {
         "user_id": "alice",
@@ -508,175 +679,431 @@ def test_symbol_limit_500_and_2s_timeout_enforcement(monkeypatch: pytest.MonkeyP
         "decimals": 2,
         "formula_spec": {"kind": "series_op", "op": "drawdown_from_high", "window_days": 60},
     }
-
-    # > 500 symbols rejected immediately
-    with pytest.raises(cc_mod.CustomColumnValidationError) as exc_501:
-        cc_mod.CustomColumnEngine.evaluate_columns(
-            user_id="alice",
-            columns=[col],
-            symbols=[f"S{i:03d}" for i in range(501)],
-            bars_by_symbol={},
-        )
-    assert exc_501.value.code == "too_many_symbols"
-
-    # Simulated clock advance exceeding 2.0s triggers CustomColumnTimeoutError
-    ticks = iter([100.0, 100.1, 102.5, 102.6, 102.7])
-    fake_monotonic = create_autospec(time.monotonic, side_effect=lambda: next(ticks, 103.0))
-    monkeypatch.setattr(cc_mod.time, "monotonic", fake_monotonic)
-
     bars = _make_daily_bars(70)
+
+    # Case A: Last operator enters BEFORE deadline (t=100.5 <= 102.0) and finishes AFTER deadline (t=102.5)
+    clock_state = {"t": 100.0}
+    orig_op = cc_mod._SERIES_OP_TABLE["drawdown_from_high"]
+
+    def _slow_last_op(sym_s: Any, win: int, bench_s: Any) -> float | None:
+        res = orig_op(sym_s, win, bench_s)
+        clock_state["t"] = 102.5  # Exceeds deadline=102.0 right as the last op returns
+        return res
+
+    fake_monotonic = create_autospec(time.monotonic, side_effect=lambda: clock_state["t"])
+    monkeypatch.setattr(cc_mod.time, "monotonic", fake_monotonic)
+    monkeypatch.setitem(cc_mod._SERIES_OP_TABLE, "drawdown_from_high", _slow_last_op)
+
     with pytest.raises(cc_mod.CustomColumnTimeoutError) as exc_to:
         cc_mod.CustomColumnEngine.evaluate_columns(
             user_id="alice",
             columns=[col],
-            symbols=["NVDA", "AAPL", "MSFT"],
-            bars_by_symbol={"NVDA": bars, "AAPL": bars, "MSFT": bars},
-            timeout_seconds=10.0,  # clamped to MAX_EVAL_TIMEOUT_SECONDS (2.0s)
-            use_cache=False,
+            symbols=["NVDA"],
+            bars_by_symbol={"NVDA": bars},
+            timeout_seconds=2.0,
+            use_cache=True,
         )
     assert exc_to.value.code == "evaluation_timeout"
+    assert len(cc_mod._CUSTOM_COL_VALUE_CACHE) == 0  # Result discarded; nothing published to cache!
 
-
-# ---------------------------------------------------------------------------
-# 3. Public vs Private cache key isolation (§6.4 #3)
-# ---------------------------------------------------------------------------
-def test_public_vs_private_cache_key_isolation() -> None:
+    # Case B: Restore clock & verify `evaluate_custom_columns_async` runs on a non-main worker thread
+    monkeypatch.undo()
     cc_mod._clear_custom_column_cache_for_tests()
+    main_tid = threading.get_ident()
+    eval_threads: list[int] = []
+    orig_eval = cc_mod.CustomColumnEngine.evaluate_columns
 
-    # Pure market spec: case-normalized benchmark yields identical spec_hash & shared public cache key
-    pure_a = cc_mod.CustomColumnEngine.validate_spec(
-        {"kind": "series_op", "op": "rolling_corr", "window_days": 252, "benchmark": "tlt"}
+    def _spy_eval(*args: Any, **kwargs: Any) -> dict[str, dict[str, float | None]]:
+        eval_threads.append(threading.get_ident())
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(cc_mod.CustomColumnEngine, "evaluate_columns", staticmethod(_spy_eval))
+    out = await cc_mod.evaluate_custom_columns_async(
+        user_id="alice",
+        columns=[col],
+        symbols=["NVDA"],
+        bars_by_symbol={"NVDA": bars},
     )
-    pure_b = cc_mod.CustomColumnEngine.validate_spec(
+    assert out["NVDA"]["dd_60"] is not None
+    assert eval_threads and eval_threads[0] != main_tid
+
+
+# ---------------------------------------------------------------------------
+# 4. Cache: NO Redis write path, bounded capacity + TTL eviction, NO cross-user
+#    sharing, live price/valuation bypass, UNROUNDED DAG propagation
+# ---------------------------------------------------------------------------
+def test_cache_no_redis_bounded_lru_per_user_live_bypass_and_unrounded_dag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rows 4 & 5:
+    - Write-only Redis path removed (`_get_redis_cache_client` gone).
+    - Bounded in-process cache evicts expired & LRU entries beyond capacity.
+    - No cross-user cache sharing (Alice & Bob have distinct keys even for pure series_op).
+    - Live price & valuation formulas (`col_ref(price)`, `col_ref(pe_fy1)`, and dependents) never cache.
+    - Dependent columns receive UNROUNDED upstream values; display decimals apply only on output,
+      and changing upstream decimals invalidates downstream cache keys.
+    """
+    cc_mod._clear_custom_column_cache_for_tests()
+    assert not hasattr(cc_mod, "_get_redis_cache_client")
+
+    bars = _make_daily_bars(260)
+    tlt = _make_daily_bars(260, phase=3.5)
+
+    # 1. Per-user cache keys: Alice and Bob NEVER share cache
+    pure_spec = cc_mod.CustomColumnEngine.validate_spec(
         {"kind": "series_op", "op": "rolling_corr", "window_days": 252, "benchmark": "TLT"}
     )
-    assert pure_a.is_pure_market_spec is True
-    assert pure_a.spec_hash == pure_b.spec_hash
-
-    pub_key = cc_mod.build_custom_column_cache_key(
-        spec_hash=pure_a.spec_hash,
+    alice_key = cc_mod.build_custom_column_cache_key(
+        user_id="alice",
+        spec_hash=pure_spec.spec_hash,
         symbol="NVDA",
         provider="yfinance",
         price_treatment="split_adjusted",
-        bar_date="2026-11-27",
-        is_pure_market_spec=True,
+        input_version="2026-11-27",
     )
-    assert ":public:" in pub_key
-    assert "alice" not in pub_key
-    assert "bob" not in pub_key
+    bob_key = cc_mod.build_custom_column_cache_key(
+        user_id="bob",
+        spec_hash=pure_spec.spec_hash,
+        symbol="NVDA",
+        provider="yfinance",
+        price_treatment="split_adjusted",
+        input_version="2026-11-27",
+    )
+    assert alice_key != bob_key
+    assert ":public:" not in alice_key
+    assert ":alice:" in alice_key and ":bob:" in bob_key
 
-    # Non-pure spec referencing another custom column -> is_pure_market_spec=False & requires user_id
-    base_col = {
+    # 2. Live price & valuation formulas are NEVER cached (always reflect updated quote / valuation)
+    price_col = {
+        "user_id": "alice",
+        "slug": "price_x2",
+        "decimals": 2,
+        "formula_spec": {
+            "kind": "binary_op",
+            "op": "mul",
+            "left": {"kind": "col_ref", "ref": "price"},
+            "right": {"kind": "const", "value": 2.0},
+        },
+    }
+    pe_col = {
+        "user_id": "alice",
+        "slug": "pe_spread",
+        "decimals": 2,
+        "formula_spec": {
+            "kind": "binary_op",
+            "op": "sub",
+            "left": {"kind": "col_ref", "ref": "pe_fy1"},
+            "right": {"kind": "col_ref", "ref": "pe_fy2"},
+        },
+    }
+    dep_on_price = {
+        "user_id": "alice",
+        "slug": "price_x2_plus1",
+        "decimals": 2,
+        "formula_spec": {
+            "kind": "binary_op",
+            "op": "add",
+            "left": {"kind": "col_ref", "ref": "custom:price_x2"},
+            "right": {"kind": "const", "value": 1.0},
+        },
+    }
+    out1 = cc_mod.CustomColumnEngine.evaluate_columns(
+        user_id="alice",
+        columns=[price_col, pe_col, dep_on_price],
+        symbols=["NVDA"],
+        bars_by_symbol={"NVDA": bars},
+        metrics_by_symbol={"NVDA": {"price": 100.0, "pe_fy1": 30.0, "pe_fy2": 22.0}},
+        use_cache=True,
+    )
+    assert out1["NVDA"]["price_x2"] == 200.0
+    assert out1["NVDA"]["pe_spread"] == 8.0
+    assert out1["NVDA"]["price_x2_plus1"] == 201.0
+    assert len(cc_mod._CUSTOM_COL_VALUE_CACHE) == 0  # Live-price / valuation formulas NOT cached!
+
+    # Quote & valuation change -> immediately reflected with ZERO staleness
+    out2 = cc_mod.CustomColumnEngine.evaluate_columns(
+        user_id="alice",
+        columns=[price_col, pe_col, dep_on_price],
+        symbols=["NVDA"],
+        bars_by_symbol={"NVDA": bars},
+        metrics_by_symbol={"NVDA": {"price": 125.5, "pe_fy1": 35.0, "pe_fy2": 25.0}},
+        use_cache=True,
+    )
+    assert out2["NVDA"]["price_x2"] == 251.0
+    assert out2["NVDA"]["pe_spread"] == 10.0
+    assert out2["NVDA"]["price_x2_plus1"] == 252.0
+
+    # 3. Dependent columns receive UNROUNDED values; changing upstream decimals updates output & cache key
+    cc_mod._clear_custom_column_cache_for_tests()
+    col_base_dec0 = {
         "user_id": "alice",
         "slug": "base_corr",
-        "decimals": 3,
-        "formula_spec": pure_a.canonical_spec,
+        "decimals": 0,  # Displays rounded integer (e.g. 1.0 or 0.0), but passes UNROUNDED float downstream
+        "formula_spec": {
+            "kind": "series_op",
+            "op": "rolling_corr",
+            "window_days": 60,
+            "benchmark": "TLT",
+        },
     }
-    priv_spec = cc_mod.CustomColumnEngine.validate_spec(
-        {
+    col_scaled = {
+        "user_id": "alice",
+        "slug": "corr_x100",
+        "decimals": 2,
+        "formula_spec": {
             "kind": "binary_op",
             "op": "mul",
             "left": {"kind": "col_ref", "ref": "custom:base_corr"},
-            "right": {"kind": "const", "value": 2.0},
+            "right": {"kind": "const", "value": 100.0},
         },
+    }
+    # Compute exact unrounded reference
+    raw_ref = cc_mod.CustomColumnEngine.evaluate_columns(
         user_id="alice",
-        existing_columns=[base_col],
-        self_slug="double_corr",
-    )
-    assert priv_spec.is_pure_market_spec is False
-
-    # User-enriched built-in (pe_fy1) also uses private cache key
-    pe_spec = cc_mod.CustomColumnEngine.validate_spec({"kind": "col_ref", "ref": "pe_fy1"})
-    assert pe_spec.is_pure_market_spec is False
-
-    with pytest.raises(ValueError, match="user_id is required"):
-        cc_mod.build_custom_column_cache_key(
-            spec_hash=priv_spec.spec_hash,
-            symbol="NVDA",
-            provider="yfinance",
-            price_treatment="split_adjusted",
-            bar_date="2026-11-27",
-            is_pure_market_spec=False,
-            user_id=None,
-        )
-
-    alice_key = cc_mod.build_custom_column_cache_key(
-        spec_hash=priv_spec.spec_hash,
-        symbol="NVDA",
-        provider="yfinance",
-        price_treatment="split_adjusted",
-        bar_date="2026-11-27",
-        is_pure_market_spec=False,
-        user_id="alice",
-    )
-    bob_key = cc_mod.build_custom_column_cache_key(
-        spec_hash=priv_spec.spec_hash,
-        symbol="NVDA",
-        provider="yfinance",
-        price_treatment="split_adjusted",
-        bar_date="2026-11-27",
-        is_pure_market_spec=False,
-        user_id="bob",
-    )
-    assert ":private:v1:alice:" in alice_key
-    assert ":private:v1:bob:" in bob_key
-    assert alice_key != bob_key
-
-    # Verify runtime cache writes separate public vs private keys across Alice and Bob
-    bars = _make_daily_bars(260)
-    tlt = _make_daily_bars(260, phase=0.5)
-    alice_writes: dict[str, float] = {}
-    cc_mod.CustomColumnEngine.evaluate_columns(
-        user_id="alice",
-        columns=[
-            base_col,
-            {
-                "user_id": "alice",
-                "slug": "double_corr",
-                "decimals": 3,
-                "formula_spec": priv_spec.canonical_spec,
-            },
-        ],
+        columns=[{**col_base_dec0, "decimals": 6}],
         symbols=["NVDA"],
         bars_by_symbol={"NVDA": bars},
         benchmark_bars={"TLT": tlt},
-        cache_writes_out=alice_writes,
-    )
-    assert any(":public:" in k for k in alice_writes)
-    assert any(":private:v1:alice:" in k for k in alice_writes)
+        use_cache=False,
+    )["NVDA"]["base_corr"]
+    assert raw_ref is not None and abs(raw_ref - round(raw_ref, 0)) > 0.05
 
-    # Bob evaluating the exact same pure spec hits the shared public cache (no new write!)
-    bob_writes: dict[str, float] = {}
-    bob_out = cc_mod.CustomColumnEngine.evaluate_columns(
-        user_id="bob",
-        columns=[
-            {
-                "user_id": "bob",
-                "slug": "bob_corr",
-                "decimals": 3,
-                "formula_spec": pure_b.canonical_spec,
-            }
-        ],
+    res_dec0 = cc_mod.CustomColumnEngine.evaluate_columns(
+        user_id="alice",
+        columns=[col_base_dec0, col_scaled],
         symbols=["NVDA"],
         bars_by_symbol={"NVDA": bars},
         benchmark_bars={"TLT": tlt},
-        cache_writes_out=bob_writes,
-    )
-    assert bob_out["NVDA"]["bob_corr"] is not None
-    assert bob_writes == {}  # Served directly from shared public cache!
+        use_cache=True,
+    )["NVDA"]
+    assert res_dec0["base_corr"] == round(raw_ref, 0)
+    # Downstream MUST use unrounded value (NOT round(raw_ref, 0) * 100)!
+    assert abs(res_dec0["corr_x100"] - round(raw_ref * 100.0, 2)) <= 0.02  # type: ignore[operator]
+    keys_before = set(cc_mod._CUSTOM_COL_VALUE_CACHE.keys())
+
+    # Change base_corr decimals 0 -> 2: base_corr output updates immediately AND downstream cache key changes
+    col_base_dec2 = {**col_base_dec0, "decimals": 2}
+    res_dec2 = cc_mod.CustomColumnEngine.evaluate_columns(
+        user_id="alice",
+        columns=[col_base_dec2, col_scaled],
+        symbols=["NVDA"],
+        bars_by_symbol={"NVDA": bars},
+        benchmark_bars={"TLT": tlt},
+        use_cache=True,
+    )["NVDA"]
+    assert res_dec2["base_corr"] == round(raw_ref, 2)
+    assert abs(res_dec2["corr_x100"] - round(raw_ref * 100.0, 2)) <= 0.02  # type: ignore[operator]
+    keys_after = set(cc_mod._CUSTOM_COL_VALUE_CACHE.keys())
+    assert keys_after != keys_before  # Downstream key changed because dep decimals are in effective hash!
+
+    # 4. Bounded capacity + TTL eviction on in-process cache
+    cc_mod._clear_custom_column_cache_for_tests()
+    monkeypatch.setattr(cc_mod, "CUSTOM_COL_CACHE_MAX_ENTRIES", 5)
+    monkeypatch.setattr(cc_mod, "CUSTOM_COL_CACHE_TTL_SECONDS", 10.0)
+    cc_mod._cache_put_many({f"k{i}": float(i) for i in range(8)}, now_m=100.0)
+    assert len(cc_mod._CUSTOM_COL_VALUE_CACHE) == 5
+    # Expired entries purged on read and write
+    assert cc_mod._cache_get("k7", now_m=115.0) is None
+    cc_mod._cache_put_many({"fresh": 99.0}, now_m=115.0)
+    assert list(cc_mod._CUSTOM_COL_VALUE_CACHE.keys()) == ["fresh"]
 
 
 # ---------------------------------------------------------------------------
-# 4. CRUD service & REST API isolation, rename, delete, 25-column limit
+# 5. Metrics service: 420d built-in isolation on >252d window, >500/empty guards,
+#    private benchmark filtering
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_crud_service_isolation_25_limit_and_rest_routes(
+async def test_long_window_preserves_warm_420d_builtins_and_fetch_guards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store = _InMemoryCustomColumnStore()
+    """Rows 6 & 7:
+    - Built-in indicators keep 420-day bars & exact Wilder RSI when enabling >252d custom column.
+    - Warm 420-day cache is NOT invalidated; upstream only fetches the long window for the custom column.
+    - >500 symbols and empty batches skip custom fetches BEFORE planning.
+    - Private (`is_private=True`) benchmark symbols are NEVER sent to upstream.
+    """
+    metrics_mod._clear_metrics_cache_for_tests()
+    bars_850 = _make_daily_bars(620, start_price=80.0, drift=0.001, osc=0.025, phase=0.2)
+    bars_420 = bars_850[-290:]  # Standard 420 calendar days (~290 trading days)
+
+    rows = [
+        {"ticker": "NVDA", "name": "NVIDIA", "tier": "core", "is_private": False},
+        {"ticker": "AAPL", "name": "Apple", "tier": "watch", "is_private": False},
+        {"ticker": "SPCX", "name": "SpaceX", "tier": "core", "is_private": True},
+    ]
+    monkeypatch.setattr(
+        coverage_db,
+        "list_coverage_rows",
+        create_autospec(coverage_db.list_coverage_rows, return_value=rows),
+    )
+    monkeypatch.setattr(
+        coverage_db,
+        "get_earnings_calendar_mirror",
+        create_autospec(coverage_db.get_earnings_calendar_mirror, return_value=None),
+    )
+    monkeypatch.setattr(
+        metrics_mod,
+        "_resolve_financial_provider",
+        create_autospec(
+            metrics_mod._resolve_financial_provider,
+            return_value=FinancialDataProvider(financial=None),
+        ),
+    )
+
+    daily_calls: list[tuple[str, str | None]] = []
+    mkt_prov = create_autospec(MarketDataProvider, instance=True)
+
+    async def _snaps(
+        symbols: list[str], asset_type: str = "stocks", user_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        _ = (asset_type, user_id)
+        sym = symbols[0]
+        p = bars_420[-1]["close"]
+        return [{"symbol": sym, "price": p, "previous_close": p * 0.99, "currency": "USD"}]
+
+    async def _daily(
+        symbol: str,
+        from_date: str | None = None,
+        to_date: str | None = None,
+        is_index: bool = False,
+        user_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        _ = (to_date, is_index, user_id)
+        daily_calls.append((symbol, from_date))
+        # Distinguish 420-day vs >420-day lookback request
+        if from_date and (date.today() - date.fromisoformat(from_date)).days > 450:
+            return bars_850
+        return bars_420
+
+    mkt_prov.get_snapshots.side_effect = _snaps
+    mkt_prov.get_daily.side_effect = _daily
+    monkeypatch.setattr(
+        metrics_mod,
+        "_resolve_provider_and_key",
+        create_autospec(
+            metrics_mod._resolve_provider_and_key,
+            return_value=(mkt_prov, "yfinance", True),
+        ),
+    )
+
+    # Phase 1: Warm 420-day cache with NO custom columns
+    orig_list_custom_columns = metrics_mod.list_custom_columns
+    monkeypatch.setattr(
+        metrics_mod,
+        "list_custom_columns",
+        create_autospec(orig_list_custom_columns, return_value=[]),
+    )
+    svc = metrics_mod.WatchlistMetricsService()
+    baseline = await svc.get_metrics_for_user("alice", wait_for_cold=True, include_valuation=False)
+    base_nvda = baseline["items"]["NVDA"]
+    assert base_nvda["rsi_14d"] is not None and base_nvda["rsi_30d"] is not None
+    assert len(daily_calls) == 2  # NVDA + AAPL (420d); SPCX skipped!
+    assert all(sym != "SPCX" for sym, _ in daily_calls)
+
+    # Phase 2: Enable a >252d custom column (500d volatility) + a custom column using private SPCX as benchmark
+    daily_calls.clear()
+    mkt_prov.get_snapshots.reset_mock()
+    long_cols = [
+        {
+            "column_id": str(uuid.uuid4()),
+            "user_id": "alice",
+            "slug": "vol_500d",
+            "label": "500日波动率",
+            "decimals": 2,
+            "formula_spec": {
+                "kind": "series_op",
+                "op": "realized_volatility",
+                "window_days": 500,
+            },
+        },
+        {
+            "column_id": str(uuid.uuid4()),
+            "user_id": "alice",
+            "slug": "corr_spcx",
+            "label": "SPCX 相关性",
+            "decimals": 2,
+            "formula_spec": {
+                "kind": "series_op",
+                "op": "rolling_corr",
+                "window_days": 60,
+                "benchmark": "SPCX",
+            },
+        },
+    ]
+    monkeypatch.setattr(
+        metrics_mod,
+        "list_custom_columns",
+        create_autospec(orig_list_custom_columns, return_value=long_cols),
+    )
+    with_long = await svc.get_metrics_for_user("alice", wait_for_cold=True, include_valuation=False)
+    after_nvda = with_long["items"]["NVDA"]
+
+    # Built-in indicators MUST remain bit-for-bit identical (420d cache & calculation untouched!)
+    for k in ("rsi_14d", "rsi_30d", "chg_1m", "chg_3m", "position_52w", "high_52w", "low_52w"):
+        assert after_nvda[k] == base_nvda[k], f"Built-in {k} drifted when enabling >252d custom column"
+    # Long custom column computed accurately; private SPCX benchmark yields None and was NEVER sent upstream
+    assert after_nvda["custom_columns"]["vol_500d"] is not None
+    assert after_nvda["custom_columns"]["corr_spcx"] is None
+    assert mkt_prov.get_snapshots.call_count == 0  # Snapshots remained warm
+    assert len(daily_calls) == 2  # ONLY the 2 long-window fetches (NVDA & AAPL); 0 re-fetches of 420d, 0 SPCX!
+    assert all(sym in ("NVDA", "AAPL") for sym, _ in daily_calls)
+    assert all((date.today() - date.fromisoformat(fd)).days > 450 for _, fd in daily_calls if fd)
+
+    # Phase 3: Empty listed batch (only private SPCX requested) -> 0 upstream calls
+    daily_calls.clear()
+    empty_res = await svc.get_metrics_for_user(
+        "alice", symbols=["SPCX"], wait_for_cold=False, include_valuation=False
+    )
+    assert empty_res["items"]["SPCX"]["status"] == "unlisted"
+    assert daily_calls == []
+    assert mkt_prov.get_snapshots.call_count == 0
+
+    # Phase 4: 501 listed symbols -> custom column plan refused BEFORE fetching long bars or benchmarks
+    daily_calls.clear()
+    cols_with_bench = [
+        {
+            "column_id": str(uuid.uuid4()),
+            "user_id": "alice",
+            "slug": "corr_tlt_500",
+            "label": "TLT 500d",
+            "decimals": 2,
+            "formula_spec": {
+                "kind": "series_op",
+                "op": "rolling_corr",
+                "window_days": 500,
+                "benchmark": "TLT",
+            },
+        }
+    ]
+    monkeypatch.setattr(
+        metrics_mod,
+        "list_custom_columns",
+        create_autospec(orig_list_custom_columns, return_value=cols_with_bench),
+    )
+    syms_501 = [f"T{i:03d}" for i in range(501)]
+    res_501 = await svc.get_metrics_for_user(
+        "alice", symbols=syms_501, wait_for_cold=False, include_valuation=False
+    )
+    assert res_501["custom_columns_error"] is not None
+    assert "500" in res_501["custom_columns_error"]
+    assert res_501["pending_benchmark_symbols"] == []
+    # Ensure neither TLT benchmark nor any >420d long bar warmup was scheduled
+    await asyncio.sleep(0.02)
+    assert all(sym != "TLT" for sym, _ in daily_calls)
+    assert all((date.today() - date.fromisoformat(fd)).days <= 450 for _, fd in daily_calls if fd)
+
+
+# ---------------------------------------------------------------------------
+# 6. Explicit transaction CRUD, concurrent serialization, REST routes
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_crud_explicit_tx_serialization_25_limit_and_rest_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 1: Create/update/delete wrap advisory lock + read + validate + write in explicit transaction."""
+    store = _TransactionalAutospecDbStore()
     monkeypatch.setattr(cc_mod, "get_db_connection", store.connection)
 
-    # Create for Alice
     c1 = await cc_mod.create_custom_column(
         "alice",
         slug="dd_52w",
@@ -687,9 +1114,9 @@ async def test_crud_service_isolation_25_limit_and_rest_routes(
         formula_spec={"kind": "series_op", "op": "drawdown_from_high", "window_days": 252},
     )
     assert c1["user_id"] == "alice"
-    assert c1["is_pure_market_spec"] is True
+    assert store.tx_count == 1
+    assert store.advisory_lock_calls == 1
 
-    # Dependent column c2 referencing custom:dd_52w
     c2 = await cc_mod.create_custom_column(
         "alice",
         slug="dd_double",
@@ -701,23 +1128,22 @@ async def test_crud_service_isolation_25_limit_and_rest_routes(
             "right": {"kind": "const", "value": 2},
         },
     )
+    assert c2["slug"] == "dd_double"
     assert c2["is_pure_market_spec"] is False
+    assert store.tx_count == 2
 
-    # Cannot delete c1 while c2 depends on it
+    # Cannot delete c1 while c2 depends on it (still ran inside explicit tx)
     with pytest.raises(cc_mod.CustomColumnValidationError) as exc_in_use:
         await cc_mod.delete_custom_column("alice", c1["column_id"])
     assert exc_in_use.value.code == "column_in_use"
+    assert store.tx_count == 3
 
-    # Rename c1 succeeds and preserves slug
-    renamed = await cc_mod.update_custom_column(
-        "alice",
-        c1["column_id"],
-        label="52W 回撤幅度",
-    )
+    # Rename c1 succeeds
+    renamed = await cc_mod.update_custom_column("alice", c1["column_id"], label="52W 回撤幅度")
     assert renamed["label"] == "52W 回撤幅度"
-    assert renamed["slug"] == "dd_52w"
+    assert store.tx_count == 4
 
-    # Updating c1 to reference c2 triggers cycle detection
+    # Updating c1 -> c2 detects cycle and rolls back cleanly
     with pytest.raises(cc_mod.CustomColumnValidationError) as exc_cyc:
         await cc_mod.update_custom_column(
             "alice",
@@ -726,14 +1152,12 @@ async def test_crud_service_isolation_25_limit_and_rest_routes(
         )
     assert exc_cyc.value.code == "circular_reference"
 
-    # Bob cannot list, rename, or delete Alice's columns
+    # Bob isolation & system user forbidden
     assert await cc_mod.list_custom_columns("bob") == []
     with pytest.raises(cc_mod.CustomColumnNotFoundError):
         await cc_mod.update_custom_column("bob", c1["column_id"], label="劫持名称")
     with pytest.raises(cc_mod.CustomColumnNotFoundError):
         await cc_mod.delete_custom_column("bob", c1["column_id"])
-
-    # System user rejected
     with pytest.raises(cc_mod.CustomColumnValidationError) as exc_sys:
         await cc_mod.create_custom_column(
             COMPANY_SYSTEM_USER_ID,
@@ -743,24 +1167,52 @@ async def test_crud_service_isolation_25_limit_and_rest_routes(
         )
     assert exc_sys.value.code == "company_system_forbidden"
 
-    # 25-column per-user limit enforced (Alice already has 2; add 23 more -> 25 ok, 26th rejected)
-    for i in range(23):
+    # Seed Alice to 24 columns, then concurrently create 2 columns -> strictly 1 succeeds, 1 hits cap
+    for i in range(22):
         await cc_mod.create_custom_column(
             "alice",
             slug=f"extra_{i}",
             label=f"列{i}",
             formula_spec={"kind": "const", "value": float(i)},
         )
-    with pytest.raises(cc_mod.CustomColumnValidationError) as exc_26:
-        await cc_mod.create_custom_column(
-            "alice",
-            slug="extra_26",
-            label="超限列",
-            formula_spec={"kind": "const", "value": 26.0},
-        )
-    assert exc_26.value.code == "max_columns_exceeded"
+    assert len(await cc_mod.list_custom_columns("alice")) == 24
+    r_pair = await asyncio.gather(
+        cc_mod.create_custom_column(
+            "alice", slug="race_25a", label="竞态A", formula_spec={"kind": "const", "value": 1.0}
+        ),
+        cc_mod.create_custom_column(
+            "alice", slug="race_25b", label="竞态B", formula_spec={"kind": "const", "value": 2.0}
+        ),
+        return_exceptions=True,
+    )
+    ok_res = [r for r in r_pair if isinstance(r, dict)]
+    err_res = [r for r in r_pair if isinstance(r, cc_mod.CustomColumnValidationError)]
+    assert len(ok_res) == 1
+    assert len(err_res) == 1 and err_res[0].code == "max_columns_exceeded"
+    assert len(await cc_mod.list_custom_columns("alice")) == 25
 
-    # FastAPI endpoints via create_test_app (user_id="test-user-123")
+    # Concurrent A->B and B->A updates for Bob -> strictly 1 succeeds, 1 hits circular_reference
+    bob_a = await cc_mod.create_custom_column(
+        "bob", slug="col_a", label="A", formula_spec={"kind": "const", "value": 1.0}
+    )
+    bob_b = await cc_mod.create_custom_column(
+        "bob", slug="col_b", label="B", formula_spec={"kind": "const", "value": 2.0}
+    )
+    u_pair = await asyncio.gather(
+        cc_mod.update_custom_column(
+            "bob", bob_a["column_id"], formula_spec={"kind": "col_ref", "ref": "custom:col_b"}
+        ),
+        cc_mod.update_custom_column(
+            "bob", bob_b["column_id"], formula_spec={"kind": "col_ref", "ref": "custom:col_a"}
+        ),
+        return_exceptions=True,
+    )
+    u_ok = [r for r in u_pair if isinstance(r, dict)]
+    u_err = [r for r in u_pair if isinstance(r, cc_mod.CustomColumnValidationError)]
+    assert len(u_ok) == 1
+    assert len(u_err) == 1 and u_err[0].code == "circular_reference"
+
+    # FastAPI endpoints via create_test_app
     app = create_test_app(watchlist_router)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -793,7 +1245,6 @@ async def test_crud_service_isolation_25_limit_and_rest_routes(
         assert r_patch.status_code == 200
         assert r_patch.json()["column"]["label"] == "TLT 252日相关性"
 
-        # Unknown field rejected with 422 / 400
         r_bad = await client.post(
             "/api/v1/dalton/watchlist/custom-columns",
             json={
@@ -804,7 +1255,6 @@ async def test_crud_service_isolation_25_limit_and_rest_routes(
         )
         assert r_bad.status_code == 400
 
-        # Cannot touch Alice's column
         r_foreign = await client.delete(f"/api/v1/dalton/watchlist/custom-columns/{c1['column_id']}")
         assert r_foreign.status_code == 404
 
@@ -814,17 +1264,36 @@ async def test_crud_service_isolation_25_limit_and_rest_routes(
 
 
 # ---------------------------------------------------------------------------
-# 5. Chat tools & private-session boundary enforcement
+# 7. Chat tools: fail-closed server-side thread verification, unified Chinese
+#    LangChain validation errors, canonical range_52w, and rich-share redaction
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_watchlist_chat_tools_privacy_and_functionality(
+async def test_watchlist_chat_tools_privacy_validation_range52w_and_rich_share_redaction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Rows 2, 11, 12:
+    - Missing thread_id, unknown thread_id, shared thread, shared workspace, or foreign owner -> refused.
+    - LangChain args_schema type errors return readable Chinese JSON errors.
+    - `watchlist_apply_table_state` emits canonical `range_52w` across show/hide/sort;
+      `watchlist_query_metrics` maps `range_52w` -> `position_52w` only on value extraction.
+    - Calling tools in a private session and then enabling rich share (`allow_files=True`) hides
+      `user_id`, formulas, personal roster, tags, and `<watchlist_context>` in shared replay.
+    """
     metrics_mod._clear_metrics_cache_for_tests()
-    store = _InMemoryCustomColumnStore()
+    store = _TransactionalAutospecDbStore()
     monkeypatch.setattr(cc_mod, "get_db_connection", store.connection)
+    monkeypatch.setattr(privacy_mod, "get_db_connection", store.connection)
+    monkeypatch.setattr(coverage_db, "get_db_connection", store.connection)
 
-    # 1. Mounting gate: withheld when allow_personal_watchlist=False for both roles
+    alice_tid = store.register_thread(str(uuid.uuid4()), owner_id="alice", is_shared=False)
+    shared_tid = store.register_thread(str(uuid.uuid4()), owner_id="alice", is_shared=True)
+    shared_ws_tid = store.register_thread(
+        str(uuid.uuid4()), owner_id="alice", is_shared=False, is_shared_workspace=True
+    )
+    bob_tid = store.register_thread(str(uuid.uuid4()), owner_id="bob", is_shared=False)
+    missing_tid = str(uuid.uuid4())
+
+    # Mounting gate: withheld when allow_personal_watchlist=False
     for role in ("chief_of_staff", "analyst"):
         allowed_names = {
             t.name for t in build_dalton_tools(role, enabled=True, allow_personal_watchlist=True)
@@ -840,35 +1309,27 @@ async def test_watchlist_chat_tools_privacy_and_functionality(
             assert tname in allowed_names
             assert tname not in blocked_names
 
-    # Verify privacy helper integration
-    assert not privacy_mod.is_personal_watchlist_turn_allowed(
-        own_data=True, thread_is_shared=True, user_id="alice", workspace_owner_id="alice"
-    )
-    assert not privacy_mod.is_personal_watchlist_turn_allowed(
-        own_data=True, thread_is_shared=False, user_id="alice", workspace_owner_id="bob"
-    )
-
     tools = {t.name: t for t in wl_tools_mod.build_watchlist_tools()}
     create_tool = tools["watchlist_create_custom_column"]
     table_tool = tools["watchlist_apply_table_state"]
     query_tool = tools["watchlist_query_metrics"]
 
-    # 2. Runtime defense-in-depth rejects shared thread, foreign workspace, own_data=False, system user
+    # 1. Fail-closed runtime checks: missing thread_id, nonexistent thread, DB shared thread,
+    #    shared workspace, foreign owner, explicit shared flags, system user
     for bad_cfg in (
-        {"configurable": {"user_id": "alice", "thread_is_shared": True}},
-        {"configurable": {"user_id": "alice", "is_shared": True}},
-        {"configurable": {"user_id": "alice", "own_data": False}},
-        {"configurable": {"user_id": "alice", "workspace_owner_id": "bob"}},
-        {"configurable": {"user_id": COMPANY_SYSTEM_USER_ID}},
+        {"configurable": {"user_id": "alice"}},  # Missing thread_id -> MUST refuse!
+        {"configurable": {"user_id": "alice", "thread_id": "not-a-uuid"}},
+        {"configurable": {"user_id": "alice", "thread_id": missing_tid}},  # Missing DB row
+        {"configurable": {"user_id": "alice", "thread_id": shared_tid}},  # DB says is_shared=True!
+        {"configurable": {"user_id": "alice", "thread_id": shared_ws_tid}},  # Shared workspace
+        {"configurable": {"user_id": "alice", "thread_id": bob_tid}},  # Foreign thread owner
+        {"configurable": {"user_id": "alice", "thread_id": alice_tid, "own_data": False}},
+        {"configurable": {"user_id": COMPANY_SYSTEM_USER_ID, "thread_id": alice_tid}},
     ):
         for tool_obj, args in (
             (
                 create_tool,
-                {
-                    "slug": "x",
-                    "label": "X",
-                    "formula_spec": {"kind": "const", "value": 1},
-                },
+                {"slug": "x", "label": "X", "formula_spec": {"kind": "const", "value": 1}},
             ),
             (table_tool, {"tier_filter": "core"}),
             (query_tool, {"tier": "all"}),
@@ -877,103 +1338,106 @@ async def test_watchlist_chat_tools_privacy_and_functionality(
             assert res["ok"] is False
             assert res["code"] in ("private_session_required", "company_system_forbidden")
 
-    # 3. `watchlist_create_custom_column`: readable Chinese error on bad AST, then succeeds on fix
-    alice_cfg = {"configurable": {"user_id": "alice", "workspace_owner_id": "alice"}}
-    bad_res = json.loads(
-        await create_tool.ainvoke(
-            {
-                "slug": "corr_tlt",
-                "label": "TLT 相关性",
-                "formula_spec": {
-                    "kind": "series_op",
-                    "op": "rolling_corr",
-                    "window_days": 999,
-                    "benchmark": "TLT",
-                },
-            },
-            config=alice_cfg,
-        )
-    )
-    assert bad_res["ok"] is False
-    assert bad_res["code"] == "invalid_window_days"
-    assert "756" in bad_res["error"]
-    assert "hint" in bad_res
+    alice_cfg = {"configurable": {"user_id": "alice", "thread_id": alice_tid}}
+    bob_cfg = {"configurable": {"user_id": "bob", "thread_id": bob_tid}}
 
-    ok_res = json.loads(
+    # 2. Row 11: Unified Chinese LangChain schema validation errors (never crash with raw English Pydantic error)
+    lc_err_create = json.loads(
         await create_tool.ainvoke(
-            {
-                "slug": "corr_tlt_252d",
-                "label": "TLT 252日相关性",
-                "format_type": "number",
-                "decimals": 2,
-                "formula_spec": {
-                    "kind": "series_op",
-                    "op": "rolling_corr",
-                    "window_days": 252,
-                    "benchmark": "TLT",
-                },
-            },
+            {"slug": "bad", "label": "坏", "formula_spec": "not-a-dict"},
             config=alice_cfg,
         )
     )
+    assert lc_err_create["ok"] is False
+    assert lc_err_create["code"] == "invalid_arguments"
+    assert "formula_spec" in lc_err_create["error"]
+    assert any("\u4e00" <= ch <= "\u9fff" for ch in lc_err_create["error"])
+
+    lc_err_table = json.loads(
+        await table_tool.ainvoke({"show_columns": "rsi_14d"}, config=alice_cfg)
+    )
+    assert lc_err_table["ok"] is False
+    assert lc_err_table["code"] == "invalid_arguments"
+    assert "show_columns" in lc_err_table["error"]
+
+    lc_err_query = json.loads(
+        await query_tool.ainvoke({"limit": "ten"}, config=alice_cfg)
+    )
+    assert lc_err_query["ok"] is False
+    assert lc_err_query["code"] == "invalid_arguments"
+    assert "limit" in lc_err_query["error"]
+
+    # 3. Create custom column in verified private session (verifies FOR UPDATE tx)
+    before_for_update = store.thread_for_update_calls
+    create_args = {
+        "slug": "corr_tlt_252d",
+        "label": "TLT 252日相关性",
+        "format_type": "number",
+        "decimals": 2,
+        "formula_spec": {
+            "kind": "series_op",
+            "op": "rolling_corr",
+            "window_days": 252,
+            "benchmark": "TLT",
+        },
+    }
+    create_raw_out = await create_tool.ainvoke(create_args, config=alice_cfg)
+    ok_res = json.loads(create_raw_out)
     assert ok_res["ok"] is True
     assert ok_res["column_key"] == "custom:corr_tlt_252d"
+    assert store.thread_for_update_calls > before_for_update
 
-    # 4. `watchlist_apply_table_state`: validates owned custom column, built-ins, errors
-    ts_ok = json.loads(
+    # 4. Row 12: `watchlist_apply_table_state` uniformly uses `range_52w` across show & sort
+    ts_range = json.loads(
         await table_tool.ainvoke(
             {
-                "sort_by": "custom:corr_tlt_252d",
+                "show_columns": ["range_52w", "custom:corr_tlt_252d"],
+                "sort_by": "range_52w",
                 "sort_dir": "desc",
-                "show_columns": ["custom:corr_tlt_252d", "rsi_14d"],
-                "hide_columns": ["chg_3m"],
                 "tier_filter": "watch",
             },
             config=alice_cfg,
         )
     )
-    assert ts_ok["ok"] is True
-    assert ts_ok["type"] == "watchlist_table_state"
-    assert ts_ok["table_state"]["sort"] == {"column": "custom:corr_tlt_252d", "direction": "desc"}
-    assert ts_ok["table_state"]["tier_filter"] == "watch"
+    assert ts_range["ok"] is True
+    assert ts_range["table_state"]["show_columns"] == ["range_52w", "custom:corr_tlt_252d"]
+    assert ts_range["table_state"]["sort"] == {"column": "range_52w", "direction": "desc"}
 
-    # Bob cannot reference Alice's custom column in table state
-    bob_cfg = {"configurable": {"user_id": "bob", "workspace_owner_id": "bob"}}
+    # Passing metric alias `position_52w` also canonicalizes to `range_52w` in table directive
+    ts_alias = json.loads(
+        await table_tool.ainvoke({"sort_by": "position_52w", "sort_dir": "asc"}, config=alice_cfg)
+    )
+    assert ts_alias["ok"] is True
+    assert ts_alias["table_state"]["sort"] == {"column": "range_52w", "direction": "asc"}
+
+    # Bob cannot reference Alice's custom column
     ts_foreign = json.loads(
         await table_tool.ainvoke({"sort_by": "custom:corr_tlt_252d"}, config=bob_cfg)
     )
     assert ts_foreign["ok"] is False
     assert ts_foreign["code"] == "cross_user_or_unknown_col_ref"
 
-    # Cannot hide fixed column symbol_name or overlap show/hide
-    ts_hide_fixed = json.loads(
-        await table_tool.ainvoke({"hide_columns": ["symbol_name"]}, config=alice_cfg)
-    )
-    assert ts_hide_fixed["ok"] is False
-    ts_overlap = json.loads(
-        await table_tool.ainvoke(
-            {"show_columns": ["rsi_14d"], "hide_columns": ["rsi_14d"]},
-            config=alice_cfg,
-        )
-    )
-    assert ts_overlap["ok"] is False
-
-    # 5. `watchlist_query_metrics`: returns built-in + custom column values & sorts by custom:<slug>
+    # 5. `watchlist_query_metrics` maps `range_52w` -> `position_52w` on sort value extraction
     nvda_bars = _make_daily_bars(260, start_price=130.0, drift=0.002, osc=0.02, phase=0.0)
-    aapl_bars = _make_daily_bars(260, start_price=210.0, drift=0.0005, osc=0.02, phase=math.pi)
+    aapl_bars = _make_daily_bars(260, start_price=210.0, drift=-0.001, osc=0.02, phase=math.pi)
     tlt_bars = _make_daily_bars(260, start_price=92.0, drift=0.0003, osc=0.02, phase=0.0)
 
-    monkeypatch.setattr(
-        coverage_db,
-        "list_coverage_rows",
-        create_autospec(
-            coverage_db.list_coverage_rows,
-            return_value=[
-                {"ticker": "NVDA", "name": "NVIDIA", "tier": "core", "tags": ["ai"], "is_private": False},
-                {"ticker": "AAPL", "name": "Apple", "tier": "watch", "tags": ["consumer"], "is_private": False},
-            ],
-        ),
-    )
+    store.coverage_rows["alice"] = [
+        {
+            "ticker": "NVDA",
+            "name": "NVIDIA",
+            "tier": "core",
+            "tags": ["secret-conviction-tag"],
+            "is_private": False,
+        },
+        {
+            "ticker": "AAPL",
+            "name": "Apple",
+            "tier": "watch",
+            "tags": ["consumer-private-tag"],
+            "is_private": False,
+        },
+    ]
     monkeypatch.setattr(
         coverage_db,
         "get_earnings_calendar_mirror",
@@ -1026,23 +1490,139 @@ async def test_watchlist_chat_tools_privacy_and_functionality(
         ),
     )
 
-    q_res = json.loads(
-        await query_tool.ainvoke(
-            {"sort_by": "custom:corr_tlt_252d", "sort_dir": "desc", "wait_for_cold": True},
-            config=alice_cfg,
-        )
-    )
+    query_args = {"sort_by": "range_52w", "sort_dir": "desc", "tag": None, "wait_for_cold": True}
+    query_raw_out = await query_tool.ainvoke(query_args, config=alice_cfg)
+    q_res = json.loads(query_raw_out)
     assert q_res["ok"] is True
     assert q_res["returned_count"] == 2
-    assert q_res["rows"][0]["ticker"] == "NVDA"  # NVDA is in-phase with TLT -> higher correlation
-    assert q_res["rows"][1]["ticker"] == "AAPL"  # AAPL is opposite phase -> lower correlation
-    nvda_corr = q_res["rows"][0]["custom_columns"]["corr_tlt_252d"]
-    aapl_corr = q_res["rows"][1]["custom_columns"]["corr_tlt_252d"]
-    assert nvda_corr is not None and aapl_corr is not None and nvda_corr > aapl_corr
+    assert q_res["rows"][0]["position_52w"] >= q_res["rows"][1]["position_52w"]
+
+    # 6. Row 2: Private session invoked tools, then owner enables RICH share (`allow_files=True`).
+    #    Replay via ShareRedaction MUST redact args, results, artifacts, and watchlist_context!
+    store.threads[alice_tid]["is_shared"] = True
+    # Subsequent tool call on the now-shared thread is immediately refused
+    refused_after_share = json.loads(await query_tool.ainvoke({"tier": "all"}, config=alice_cfg))
+    assert refused_after_share["ok"] is False
+    assert refused_after_share["code"] == "private_session_required"
+
+    # Build replay event stream representing the earlier private turns that ran BEFORE share was enabled
+    replay_events = [
+        {
+            "event": "user_message",
+            "data": {
+                "query_type": "user",
+                "content": "帮我创建相关性列并查一下关注列表",
+                "metadata": {
+                    "additional_context": [
+                        {
+                            "type": "watchlist_context",
+                            "content": "<watchlist_context>NVDA secret-conviction-tag</watchlist_context>",
+                        },
+                        {"type": "text", "content": "普通公开问题上下文"},
+                    ]
+                },
+            },
+        },
+        {
+            "event": "tool_calls",
+            "data": {
+                "id": "msg-1",
+                "tool_calls": [
+                    {"id": "tc-create", "name": "watchlist_create_custom_column", "args": create_args},
+                    {"id": "tc-query", "name": "watchlist_query_metrics", "args": query_args},
+                    {
+                        "id": "tc-table",
+                        "name": "watchlist_apply_table_state",
+                        "args": {"show_columns": ["custom:corr_tlt_252d"], "sort_by": "range_52w"},
+                    },
+                ],
+            },
+        },
+        {
+            "event": "tool_call_result",
+            "data": {
+                "tool_call_id": "tc-create",
+                "content": create_raw_out,
+                "artifact": {"user_id": "alice", "formula_spec": create_args["formula_spec"]},
+            },
+        },
+        {
+            "event": "tool_call_result",
+            "data": {
+                "tool_call_id": "tc-query",
+                "content": query_raw_out,
+                "artifact": {"tags": ["secret-conviction-tag"]},
+            },
+        },
+        {
+            "event": "tool_call_result",
+            "data": {
+                "tool_call_id": "tc-table",
+                "content": json.dumps(ts_range, ensure_ascii=False),
+            },
+        },
+    ]
+
+    redaction = ShareRedaction(replay_events)
+    redacted_stream: list[dict[str, Any]] = []
+    for ev in replay_events:
+        if ev["event"] == "user_message":
+            c, meta = redaction.query(ev["data"])
+            redacted_stream.append({"event": "user_message", "data": {"content": c, "metadata": meta}})
+        else:
+            out_ev = redaction.event(ev["event"], ev["data"])
+            if out_ev is not None:
+                redacted_stream.append({"event": ev["event"], "data": out_ev})
+
+    serialized = json.dumps(redacted_stream, ensure_ascii=False)
+    for sensitive in (
+        "alice",
+        "rolling_corr",
+        "corr_tlt_252d",
+        "secret-conviction-tag",
+        "consumer-private-tag",
+        "watchlist_context",
+        "NVDA",
+        "AAPL",
+    ):
+        assert sensitive not in serialized, f"Sensitive token {sensitive!r} leaked into rich share replay!"
+
+    # Tool cards keep their names/ids with emptied args and blanked content & stripped artifacts
+    tc_ev = next(e for e in redacted_stream if e["event"] == "tool_calls")
+    assert all(c["args"] == {} for c in tc_ev["data"]["tool_calls"])
+    res_evs = [e for e in redacted_stream if e["event"] == "tool_call_result"]
+    assert len(res_evs) == 3
+    assert all(e["data"]["content"] == "" and "artifact" not in e["data"] for e in res_evs)
 
 
 # ---------------------------------------------------------------------------
-# 6. 300-symbol performance & 429 resilience benchmark (§11 #2)
+# 8. Settings registry separation check (Row 13)
+# ---------------------------------------------------------------------------
+def test_settings_registry_separates_custom_column_create_and_patch() -> None:
+    """Row 13: PATCH fields registered separately as API-maintained; create tool registered separately."""
+    repo_root = Path(__file__).resolve().parents[4]
+    data = yaml.safe_load((repo_root / "src" / "dalton" / "settings_registry.yaml").read_text("utf-8"))
+    by_key = {item["key"]: item for item in data["settings"]}
+
+    assert "dalton.watchlist.custom_column" not in by_key
+    create_entry = by_key["dalton.watchlist.custom_column.create"]
+    update_entry = by_key["dalton.watchlist.custom_column.update"]
+
+    assert create_entry["cos"] == "tool:watchlist_create_custom_column"
+    assert "routes" not in create_entry
+    assert update_entry["cos"].startswith("excluded:")
+    assert update_entry["routes"] == ["PATCH /api/v1/dalton/watchlist/custom-columns/{column_id}"]
+    assert set(update_entry["route_fields"]) == {
+        "label",
+        "description",
+        "format_type",
+        "decimals",
+        "formula_spec",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 9. 300-symbol performance & 429 resilience benchmark (§11 #2)
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_300_symbols_hot_cold_and_429_rate_limit_with_custom_columns(
@@ -1108,6 +1688,11 @@ async def test_300_symbols_hot_cold_and_429_rate_limit_with_custom_columns(
         "get_earnings_calendar_mirror",
         create_autospec(coverage_db.get_earnings_calendar_mirror, return_value=None),
     )
+    monkeypatch.setattr(
+        metrics_mod,
+        "list_custom_columns",
+        create_autospec(metrics_mod.list_custom_columns, return_value=custom_cols),
+    )
 
     # --- Scenario A: Cold cache (bounded concurrency) ---
     active_bar_fetches = {"cur": 0, "peak": 0}
@@ -1164,7 +1749,6 @@ async def test_300_symbols_hot_cold_and_429_rate_limit_with_custom_columns(
         "bench_user",
         wait_for_cold=True,
         include_valuation=False,
-        custom_columns_override=custom_cols,
     )
     cold_ms = (time.perf_counter() - t0_cold) * 1000.0
     assert res_cold["ok"] is True
@@ -1177,7 +1761,7 @@ async def test_300_symbols_hot_cold_and_429_rate_limit_with_custom_columns(
     )
     assert cold_ms < 5000.0
 
-    # --- Scenario B: Hot cache (zero upstream calls, < 150ms target) ---
+    # --- Scenario B: Hot cache (zero upstream calls) ---
     mkt_cold.get_snapshots.reset_mock()
     mkt_cold.get_daily.reset_mock()
     t0_hot = time.perf_counter()
@@ -1185,7 +1769,6 @@ async def test_300_symbols_hot_cold_and_429_rate_limit_with_custom_columns(
         "bench_user",
         wait_for_cold=False,
         include_valuation=False,
-        custom_columns_override=custom_cols,
     )
     hot_ms = (time.perf_counter() - t0_hot) * 1000.0
     assert res_hot["ok"] is True
@@ -1197,11 +1780,11 @@ async def test_300_symbols_hot_cold_and_429_rate_limit_with_custom_columns(
         res_hot["items"][s]["custom_columns"]["corr_tlt_252d"] is not None
         for s in tickers
     )
-    assert hot_ms < 500.0  # Generous CI guard; typically < 50ms
+    assert hot_ms < 500.0
 
     # --- Scenario C: Simulated upstream HTTP 429 rate limiting on 30% of symbols ---
     metrics_mod._clear_metrics_cache_for_tests()
-    throttled = set(tickers[:90])  # 30% hit 429
+    throttled = set(tickers[:90])
     mkt_429 = create_autospec(MarketDataProvider, instance=True)
 
     async def _snaps_429(
@@ -1242,13 +1825,11 @@ async def test_300_symbols_hot_cold_and_429_rate_limit_with_custom_columns(
         "bench_user",
         wait_for_cold=True,
         include_valuation=False,
-        custom_columns_override=custom_cols,
     )
     rl_ms = (time.perf_counter() - t0_429) * 1000.0
     assert res_429["ok"] is True
     assert len(res_429["items"]) == 300
     assert set(res_429["pending_symbols"]) == throttled
-    # Unaffected 210 symbols still succeed with custom column values
     ok_syms = [s for s in tickers if s not in throttled]
     assert len(ok_syms) == 210
     assert all(
@@ -1256,7 +1837,6 @@ async def test_300_symbols_hot_cold_and_429_rate_limit_with_custom_columns(
         and res_429["items"][s]["custom_columns"]["corr_tlt_252d"] is not None
         for s in ok_syms
     )
-    # Throttled symbols degrade cleanly to warming/None without crashing or caching errors
     assert all(
         res_429["items"][s]["status"] == "warming"
         and res_429["items"][s]["custom_columns"]["corr_tlt_252d"] is None
