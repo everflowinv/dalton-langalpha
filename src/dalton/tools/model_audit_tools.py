@@ -2283,6 +2283,9 @@ def _period_matches_text(period_norm: str, period_raw: str, text: str) -> bool:
             and "止年度" in check
             and "年初至今" not in check
             and len(re.findall(r"截[至止]", check)) == 1
+            # only one full date on the line, and no month range such as "1-9月"
+            and len(re.findall(r"\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日", check)) == 1
+            and not re.search(r"\d{1,2}\s*[-–—至]\s*\d{1,2}\s*月", check)
         ):
             check = check.replace("累计", " ")
         if _SUB_ANNUAL_PERIOD_RE.search(check):
