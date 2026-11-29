@@ -2233,19 +2233,19 @@ def _match_source_documents_for_cell(
 _SUB_ANNUAL_PERIOD_RE = re.compile(
     r"(?:^|[^0-9a-z])(?:"
     r"[1-4]q\s*\d{2,4}|q[1-4](?:\s*(?:fy)?\d{2,4})?|\d{2,4}\s*q[1-4]"
-    r"|(?:first|second|third|fourth|1st|2nd|3rd|4th)\s+quarter"
+    r"|(?:first|second|third|fourth|1st|2nd|3rd|4th)[\s\-]+quarter|quarters?\s+ended"
     r"|three\s+months?\s+ended|six\s+months?\s+ended|nine\s+months?\s+ended"
     r"|h[12](?:\s*(?:fy)?\d{2,4})?|[12]h(?:\s*(?:fy)?\d{2,4})?"
     r"|(?:6m|9m|ytd)(?:\s*(?:fy)?\d{2,4})?"
-    r"|(?:first|second)\s+half|half[\s\-]year"
+    r"|(?:first|second)[\s\-]+half|half[\s\-]year"
     r")(?:$|[^0-9a-z])"
     r"|(?:第?[一二三四1-4]\s*季度|单季|一季度|二季度|三季度|四季度|季报"
     r"|上半年|下半年|半年度?|前\s*[三六九369]\s*个月|累计|年初至今)",
     re.IGNORECASE,
 )
-# "累计" / "年初至今" only mean a partial year when no explicit full-year wording is on the line
-# (e.g. "2025年全年累计实现营业收入" is a full-year sentence).
-_SOFT_SUB_ANNUAL_RE = re.compile(r"累计|年初至今")
+# "全年累计" is full-year wording ("2025年全年累计实现营业收入…"); any other "累计" / "年初至今"
+# still marks a partial-year figure.
+_FULL_YEAR_CUMULATIVE_RE = re.compile(r"全年\s*累计")
 
 
 def _period_matches_text(period_norm: str, period_raw: str, text: str) -> bool:
@@ -2273,16 +2273,9 @@ def _period_matches_text(period_norm: str, period_raw: str, text: str) -> bool:
             rf")(?:$|[^0-9a-z])",
             low,
         )
-        # A line mentioning a quarter / half-year period is never unambiguous FY. "累计" / "年初至今"
-        # alone only disqualify the line when there is no explicit full-year wording.
-        sub = _SUB_ANNUAL_PERIOD_RE.search(low)
-        if sub:
-            soft_only = all(
-                _SOFT_SUB_ANNUAL_RE.fullmatch(m.group(0).strip(" \t"))
-                for m in _SUB_ANNUAL_PERIOD_RE.finditer(low)
-            )
-            if not (soft_only and explicit_fy):
-                return False
+        # A line mentioning a quarter / half-year / year-to-date period is never unambiguous FY.
+        if _SUB_ANNUAL_PERIOD_RE.search(_FULL_YEAR_CUMULATIVE_RE.sub("全年", low)):
+            return False
         return bool(explicit_fy)
 
     if period_norm and period_norm.lower() in low:
@@ -2313,10 +2306,10 @@ def _period_matches_text(period_norm: str, period_raw: str, text: str) -> bool:
 _QUOTE_FORM_STRIP_RE = re.compile(r"\b(?:10-[KQ]|20-F|40-F|6-K|8-K)(?:/A)?\b", re.IGNORECASE)
 # Dates and SEC accession numbers carry digits that are not financial values.
 _QUOTE_DATE_STRIP_RE = re.compile(
-    r"\b\d{10}-\d{2}-\d{6}\b"
-    r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}\b"
-    r"|\b\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?,?\s+\d{4}\b"
-    r"|\b\d{4}-\d{1,2}-\d{1,2}\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b"
+    r"(?<!\d)\d{10}-\d{2}-\d{6}(?!\d)"
+    r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s*\d{4}(?!\d)"
+    r"|(?<!\d)\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?,?\s+\d{4}(?!\d)"
+    r"|(?<!\d)(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}(?!\d)|(?<!\d)\d{1,2}/\d{1,2}/(?:19|20)?\d{2}(?!\d)"
     r"|\d{4}\s*年\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?",
     re.IGNORECASE,
 )
@@ -2344,9 +2337,10 @@ def _quote_contains_value(quote: str | None, target_value: float) -> bool:
         v = _parse_signed_number_token(m.group(0))
         if v is None:
             continue
-        nums.append(v)
         if cleaned[max(0, m.start() - 1) : m.start()] == "负":
             neg_prefixed.append(-abs(v))
+        else:
+            nums.append(v)
     if any(abs(n - target_value) <= tol for n in nums + neg_prefixed):
         return True
     if target_value < 0 and _LOSS_WORD_RE.search(cleaned):
@@ -2399,9 +2393,12 @@ def _parse_signed_number_token(raw_tok: str) -> float | None:
 def _extract_signed_numbers(text: str) -> list[float]:
     """Extract all signed numbers from ``text`` (parenthesized numbers read as negative)."""
     out: list[float] = []
-    for tok in _NUMBER_TOKEN_RE.findall(text):
-        v = _parse_signed_number_token(tok)
+    for m in _NUMBER_TOKEN_RE.finditer(text):
+        v = _parse_signed_number_token(m.group(0))
         if v is not None:
+            # "负120" (directly prefixed) is a negative figure
+            if text[max(0, m.start() - 1) : m.start()] == "负":
+                v = -abs(v)
             out.append(v)
     return out
 
@@ -2504,6 +2501,7 @@ def _extract_facts_from_source_text(
             s,
             flags=re.IGNORECASE,
         )
+        c = _QUOTE_DATE_STRIP_RE.sub(" ", c)
         c = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", c)
         c = re.sub(
             r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2},?\s*(?:19|20)\d{2}\b",

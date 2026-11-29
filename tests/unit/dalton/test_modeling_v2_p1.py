@@ -5563,3 +5563,34 @@ def test_r6_fy_period_matching(text, expected):
 )
 def test_r6_quote_contains_value_ignores_dates_and_loose_negative_words(quote, value, expected):
     assert _mat_r6._quote_contains_value(quote, value) is expected
+
+
+@_pytest_r6.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Fiscal year ended December 31, 2025 fourth-quarter revenue was 30", False),
+        ("Fiscal year ended December 31, 2025; quarter ended December 31, 2025 revenue 30", False),
+        ("Fiscal year ended December 31, 2025 second-half revenue 50", False),
+        ("2025年全年经营计划执行情况：截至2025年6月30日，年初至今营业收入为人民币30亿元", False),
+        ("2025年全年累计实现营业收入100亿元", True),
+    ],
+)
+def test_r6c_fy_rejects_shorter_periods_on_same_line(text, expected):
+    assert _mat_r6._period_matches_text("FY2025", "FY2025", text) is expected
+
+
+@_pytest_r6.mark.parametrize(
+    ("quote", "value", "expected"),
+    [
+        ("营业利润为负120亿元", 120, False),
+        ("截至2025-12-31", 31, False),
+        ("截至2025/12/31", 31, False),
+        ("As of December 31,2025", 31, False),
+    ],
+)
+def test_r6c_quote_sign_and_more_date_forms(quote, value, expected):
+    assert _mat_r6._quote_contains_value(quote, value) is expected
+
+
+def test_r6c_signed_number_extraction_reads_adjacent_fu_as_negative():
+    assert _mat_r6._extract_signed_numbers("营业利润为负120亿元") == [-120.0]
