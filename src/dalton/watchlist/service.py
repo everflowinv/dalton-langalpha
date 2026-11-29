@@ -321,12 +321,7 @@ async def _resolve_ws_map_and_owners(
     owned_ws: Mapping[str, str] | None = None,
     conn: Any = None,
 ) -> tuple[dict[str, str | None], dict[str, str | None]]:
-    if owned_ws is not None:
-        ws_fallback = owned_ws
-    elif conn is not None:
-        ws_fallback = await _user_workspace_tickers(user_id, conn=conn)
-    else:
-        ws_fallback = await _user_workspace_tickers(user_id)
+    ws_fallback = owned_ws if owned_ws is not None else await _user_workspace_tickers(user_id)
     ws_map: dict[str, str | None] = {}
     ws_owners: dict[str, str | None] = {}
     for sym in tickers:
@@ -423,7 +418,6 @@ class WatchlistMutationService:
         override_user_pause: bool = False,
         tool_call_id: str = "",
         skip_ticker_validation: bool = False,
-        conn: Any = None,
     ) -> dict[str, Any]:
         """Pure read-only preview of a personal watchlist mutation.
 
@@ -456,12 +450,12 @@ class WatchlistMutationService:
                 "tags": normalize_tags(tags),
             }
 
-        existing_rows = await coverage_db.list_coverage_rows(uid, conn=conn)
+        existing_rows = await coverage_db.list_coverage_rows(uid)
         existing_by_ticker = {
             str(r["ticker"]).strip().upper(): r for r in existing_rows if r.get("ticker")
         }
-        policies = await get_user_tier_policies(uid, conn=conn)
-        user_roster_state = await get_user_roster_state(uid, conn=conn)
+        policies = await get_user_tier_policies(uid)
+        user_roster_state = await get_user_roster_state(uid)
         roster_revision = int(user_roster_state.get("roster_revision") or 0)
 
         # Resolve target tickers & tier according to action
@@ -540,7 +534,7 @@ class WatchlistMutationService:
             target_gid = str(group_id or label or "").strip()
             if not target_gid:
                 raise ValueError("执行 remove_group 时必须提供 group_id（或 label）。")
-            groups = await coverage_db.list_coverage_groups(uid, conn=conn)
+            groups = await coverage_db.list_coverage_groups(uid)
             matched_group = next(
                 (g for g in groups if str(g.get("group_id") or "") == target_gid),
                 None,
@@ -575,7 +569,7 @@ class WatchlistMutationService:
             target_gid = str(group_id or label or "").strip()
             if not target_gid:
                 raise ValueError("执行 resolve_group 时必须提供 group_id。")
-            matched_group = await coverage_db.get_coverage_group(uid, target_gid, conn=conn)
+            matched_group = await coverage_db.get_coverage_group(uid, target_gid)
             if matched_group is None:
                 return {
                     "ok": False,
@@ -630,12 +624,12 @@ class WatchlistMutationService:
 
         requested_count = len(raw_tickers)
         ws_by_ticker, ws_owners = await _resolve_ws_map_and_owners(
-            uid, norm_tickers, existing_by_ticker, conn=conn
+            uid, norm_tickers, existing_by_ticker
         )
 
         # Load user's automations once for read-only task-change preview
         try:
-            all_autos = await list_all_user_automations(uid, conn=conn)
+            all_autos = await list_all_user_automations(uid)
         except Exception:
             all_autos = []
 
@@ -871,7 +865,7 @@ class WatchlistMutationService:
                 ),
                 "policy_diff": policy_diff,
             }
-            snapshot_id = await insert_confirm_snapshot(uid, server_snapshot_payload, conn=conn)
+            snapshot_id = await insert_confirm_snapshot(uid, server_snapshot_payload)
 
         return {
             "ok": True,

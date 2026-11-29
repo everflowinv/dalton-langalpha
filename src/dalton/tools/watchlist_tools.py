@@ -1,10 +1,9 @@
 # ruff: noqa: BLE001
-"""Private-session Personal Watchlist chat tools (`watchlist_query_metrics`, `watchlist_create_custom_column`, `watchlist_apply_table_state`).
+"""Personal Watchlist chat tools (`watchlist_query_metrics`, `watchlist_create_custom_column`, `watchlist_apply_table_state`).
 
-All three tools are mounted ONLY when ``allow_personal_watchlist`` is True
-(caller's own private workspace / Home and unshared thread) and additionally
-enforce per-call runtime privacy checks so personal watchlist data and custom
-columns never leak across users or shared threads (§3.1, §6.4, §7.3).
+All three tools are mounted when ``allow_personal_watchlist`` is True and enforce
+caller identity checks (non-empty non-system ``user_id``) so personal watchlist
+data and custom columns stay isolated per user (§3.1, §6.4, §7.3).
 """
 
 from __future__ import annotations
@@ -18,29 +17,17 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 from pydantic import ValidationError
 
+from src.dalton.company_identity import is_company_system_user
 from src.dalton.database import coverage as coverage_db
-from src.dalton.watchlist import privacy as watchlist_privacy
 from src.dalton.watchlist.custom_columns import (
     CUSTOM_REF_PREFIX,
     MAX_SYMBOLS_PER_EVAL,
-    CustomColumnEngine,
     CustomColumnValidationError,
     _translate_pydantic_msg_zh,
     create_custom_column,
     list_custom_columns,
-    validate_decimals,
-    validate_description,
-    validate_format_type,
-    validate_label,
-    validate_slug,
 )
 from src.dalton.watchlist.metrics import WatchlistMetricsService
-from src.dalton.watchlist.privacy import (
-    WatchlistPrivateSessionDeniedError,
-    precheck_private_watchlist_config,
-    verify_personal_watchlist_session,
-    verify_personal_watchlist_thread_tx,
-)
 from src.dalton.watchlist.service import normalize_tickers_input
 from src.dalton.watchlist.table_state import (
     TABLE_COLUMN_ALIASES,
@@ -103,18 +90,33 @@ def _handle_watchlist_tool_validation_error(exc: ValidationError) -> str:
     )
 
 
-def _denied_error_json(exc: WatchlistPrivateSessionDeniedError) -> str:
-    return _json_dump(
-        {
-            "ok": False,
-            "code": exc.code,
-            "error": exc.message,
-        }
-    )
+def _require_watchlist_user(
+    config: RunnableConfig | None,
+) -> tuple[str | None, str | None]:
+    """Verify caller identity from RunnableConfig; return ``(user_id, error_json)``."""
+    configurable = (config or {}).get("configurable") or {}
+    user_id = str(configurable.get("user_id") or "").strip()
+    if not user_id:
+        return None, _json_dump(
+            {
+                "ok": False,
+                "code": "missing_user_id",
+                "error": "缺少用户身份，无法访问个人关注列表。",
+            }
+        )
+    if is_company_system_user(user_id):
+        return None, _json_dump(
+            {
+                "ok": False,
+                "code": "company_system_forbidden",
+                "error": "个人关注列表与自定义列仅限用户本人读写。",
+            }
+        )
+    return user_id, None
 
 
 def build_watchlist_tools() -> list[BaseTool]:
-    """Build private-session Personal Watchlist chat tools."""
+    """Build Personal Watchlist chat tools."""
 
     @tool("watchlist_query_metrics")
     async def watchlist_query_metrics(
@@ -182,24 +184,22 @@ def build_watchlist_tools() -> list[BaseTool]:
                 }
             )
 
+        user_id, err = _require_watchlist_user(config)
+        if err is not None or user_id is None:
+            return err or _json_dump({"ok": False, "code": "missing_user_id", "error": "缺少用户身份。"})
+
         requested_tickers = normalize_tickers_input(tickers) if tickers is not None else None
         norm_tag = str(tag or "").strip().lower() or None
 
         try:
-            async with watchlist_privacy.get_db_connection() as db_conn, db_conn.transaction():
-                user_id, _thread_id = await verify_personal_watchlist_thread_tx(
-                    db_conn, config=config
-                )
-                roster_rows = await coverage_db.list_coverage_rows(user_id, conn=db_conn)
-        except WatchlistPrivateSessionDeniedError as exc:
-            return _denied_error_json(exc)
+            roster_rows = await coverage_db.list_coverage_rows(user_id)
         except Exception as exc:
-            logger.warning("[WATCHLIST_TOOLS] private thread check or list_coverage_rows failed: %s", exc)
+            logger.warning("[WATCHLIST_TOOLS] list_coverage_rows failed: %s", exc)
             return _json_dump(
                 {
                     "ok": False,
-                    "code": "private_session_required",
-                    "error": "无法验证当前会话的私有归属或读取个人关注列表，已拒绝访问。",
+                    "code": "coverage_read_error",
+                    "error": f"读取个人关注列表失败：{exc}",
                 }
             )
 
@@ -350,21 +350,6 @@ def build_watchlist_tools() -> list[BaseTool]:
             non_null.sort(key=lambda pair: (pair[0], pair[1]), reverse=reverse)
             assembled_rows = [pair[2] for pair in non_null] + null_rows
 
-        # Re-verify private thread state after async market fetches before emitting personal roster
-        try:
-            await verify_personal_watchlist_session(config, mark_turn=False)
-        except WatchlistPrivateSessionDeniedError as exc:
-            return _denied_error_json(exc)
-        except Exception as exc:
-            logger.warning("[WATCHLIST_TOOLS] post-query private thread check failed: %s", exc)
-            return _json_dump(
-                {
-                    "ok": False,
-                    "code": "private_session_required",
-                    "error": "无法确认当前会话仍为本人私有会话，已拒绝返回个人关注列表。",
-                }
-            )
-
         return _json_dump(
             {
                 "ok": True,
@@ -435,40 +420,20 @@ def build_watchlist_tools() -> list[BaseTool]:
         Returns:
             创建成功返回列定义与 `column_key`（`custom:<slug>`）；校验失败返回可读中文原因与修改提示，可直接修正后重试。
         """
+        user_id, err = _require_watchlist_user(config)
+        if err is not None or user_id is None:
+            return err or _json_dump({"ok": False, "code": "missing_user_id", "error": "缺少用户身份。"})
+
         try:
-            # 1. Fail-closed config check BEFORE any AST work or DB acquisition
-            pre_uid, _pre_tid = await precheck_private_watchlist_config(
-                config, check_outbound=False
+            created = await create_custom_column(
+                user_id,
+                slug=slug,
+                label=label,
+                formula_spec=formula_spec,
+                description=description,
+                format_type=format_type,
+                decimals=decimals,
             )
-            # 2. Structural & AST pre-check BEFORE acquiring a DB connection
-            clean_slug = validate_slug(slug)
-            validate_label(label)
-            validate_description(description)
-            validate_format_type(format_type)
-            validate_decimals(decimals)
-            CustomColumnEngine.validate_spec(
-                formula_spec,
-                user_id=pre_uid,
-                existing_columns=None,
-                self_slug=clean_slug,
-            )
-            # 3. Authoritative server-side thread verification + column creation in ONE transaction
-            async with watchlist_privacy.get_db_connection() as db_conn, db_conn.transaction():
-                user_id, _thread_id = await verify_personal_watchlist_thread_tx(
-                    db_conn, config=config
-                )
-                created = await create_custom_column(
-                    user_id,
-                    slug=slug,
-                    label=label,
-                    formula_spec=formula_spec,
-                    description=description,
-                    format_type=format_type,
-                    decimals=decimals,
-                    conn=db_conn,
-                )
-        except WatchlistPrivateSessionDeniedError as exc:
-            return _denied_error_json(exc)
         except CustomColumnValidationError as exc:
             return _json_dump(
                 {
@@ -531,23 +496,15 @@ def build_watchlist_tools() -> list[BaseTool]:
         Returns:
             包含 `type="watchlist_table_state"` 与 `table_state` 的结构化 JSON 指令；校验失败返回可读中文原因。
         """
+        user_id, err = _require_watchlist_user(config)
+        if err is not None or user_id is None:
+            return err or _json_dump({"ok": False, "code": "missing_user_id", "error": "缺少用户身份。"})
+
         try:
-            async with watchlist_privacy.get_db_connection() as db_conn, db_conn.transaction():
-                user_id, _thread_id = await verify_personal_watchlist_thread_tx(
-                    db_conn, config=config
-                )
-                owned_columns = await list_custom_columns(user_id, conn=db_conn)
-        except WatchlistPrivateSessionDeniedError as exc:
-            return _denied_error_json(exc)
+            owned_columns = await list_custom_columns(user_id)
         except Exception as exc:
-            logger.warning("[WATCHLIST_TOOLS] private thread check or list_custom_columns failed: %s", exc)
-            return _json_dump(
-                {
-                    "ok": False,
-                    "code": "private_session_required",
-                    "error": "无法验证当前会话的私有归属或读取个人自定义列，已拒绝执行。",
-                }
-            )
+            logger.debug("[WATCHLIST_TOOLS] list_custom_columns fallback empty for table_state: %s", exc)
+            owned_columns = []
 
         try:
             directive = build_table_state_command(

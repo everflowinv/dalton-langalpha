@@ -129,9 +129,6 @@ async def _read_thread_rows(
                   metadata->'fork' AS fork,
                   -- DALTON-HOOK(personal-integrations): replay persisted first-touch privacy notice on its owning turn
                   metadata->'personal_first_touch_event' AS personal_first_touch_event,
-                  -- DALTON-HOOK(watchlist): replay persisted personal watchlist start-turn & turn markers for shared/colleague redaction
-                  metadata->'personal_watchlist_start_turn' AS personal_watchlist_start_turn,
-                  metadata->'personal_watchlist_turns' AS personal_watchlist_turns,
                   (SELECT r.conversation_response_id
                    FROM conversation_responses r
                    WHERE r.conversation_thread_id = t.conversation_thread_id

@@ -13,21 +13,16 @@ from langgraph.errors import GraphBubbleUp
 from langgraph.prebuilt import InjectedState
 from langgraph.types import Command
 
+from src.dalton.company_identity import is_company_system_user
 from src.dalton.coverage import (
     CoverageDataSourceError,
     list_user_coverage_summary,
     preview_coverage_group,
 )
-from src.dalton.watchlist import privacy as watchlist_privacy
 from src.dalton.watchlist.policies import (
     DEFAULT_TIER_POLICIES,
     get_tier_policy_presets,
     get_user_tier_policies,
-)
-from src.dalton.watchlist.privacy import (
-    WatchlistPrivateSessionDeniedError,
-    verify_personal_watchlist_session,
-    verify_personal_watchlist_thread_tx,
 )
 from src.dalton.watchlist.service import (
     WatchlistMutationService,
@@ -143,6 +138,23 @@ def build_coverage_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
         Returns:
             包含名单摘要、规则组预览、各档策略或变更结果的 JSON 载荷。完成名单变更后，询问用户是否通过 `dalton_system_jobs(action="run_now", key="dalton-earnings-calendar")` 立即刷新个人财报日历。
         """
+        configurable = (config or {}).get("configurable") or {}
+        user_id = str(configurable.get("user_id") or "").strip()
+        if not user_id:
+            return error_command(
+                "user_id is required",
+                tool_call_id,
+                ok=False,
+                code="missing_user_id",
+            )
+        if is_company_system_user(user_id):
+            return error_command(
+                "个人观察名单仅限用户本人读写。",
+                tool_call_id,
+                ok=False,
+                code="company_system_forbidden",
+            )
+
         act = str(action or "").strip().lower()
         if act not in _VALID_ACTIONS:
             return error_command(
@@ -158,19 +170,11 @@ def build_coverage_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
 
         try:
             if act == "list":
-                async with watchlist_privacy.get_db_connection() as db_conn, db_conn.transaction():
-                    user_id, _thread_id = await verify_personal_watchlist_thread_tx(
-                        db_conn, config=config, mark_turn=True
-                    )
-                    res = await list_user_coverage_summary(user_id, conn=db_conn)
+                res = await list_user_coverage_summary(user_id)
                 return success_command(_json_safe({**res, "success": True}), tool_call_id)
 
             if act == "get_tier_policy":
-                async with watchlist_privacy.get_db_connection() as db_conn, db_conn.transaction():
-                    user_id, _thread_id = await verify_personal_watchlist_thread_tx(
-                        db_conn, config=config, mark_turn=True
-                    )
-                    policies = await get_user_tier_policies(user_id, conn=db_conn)
+                policies = await get_user_tier_policies(user_id)
                 return success_command(
                     _json_safe(
                         {
@@ -186,7 +190,6 @@ def build_coverage_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
                 )
 
             if act == "preview_group":
-                await verify_personal_watchlist_session(config, mark_turn=False)
                 eff_label = str(label or "").strip() or "未命名规则组"
                 res = await preview_coverage_group(
                     label=eff_label,
@@ -203,9 +206,6 @@ def build_coverage_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
                         ok=False,
                         code="missing_tickers",
                     )
-                user_id, _thread_id = await verify_personal_watchlist_session(
-                    config, mark_turn=True
-                )
                 res = await service.execute_mutation(
                     user_id,
                     action="update_tags",
@@ -215,30 +215,12 @@ def build_coverage_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
                 )
                 return success_command(_json_safe({**res, "success": True}), tool_call_id)
 
-            # Mutating actions: add, remove, set_tier, add_group, remove_group, set_tier_policy, reset_tier_policy
+            # Mutating actions: add, remove, set_tier, add_group, remove_group
             # Read persisted snapshot from StandingApprovalMiddleware if present;
             # never re-resolve on interrupt resume.
             snap = approval_snapshot(state, tool_call_id)
-            if snap is not None:
-                if snap.get("precheck_error"):
-                    payload = snap.get("precheck_error_payload")
-                    if isinstance(payload, dict):
-                        return error_command(
-                            str(snap["precheck_error"]),
-                            tool_call_id,
-                            **payload,
-                        )
-                    return error_command(
-                        str(snap["precheck_error"]),
-                        tool_call_id,
-                        ok=False,
-                        code=str(snap.get("precheck_error_code") or snap.get("error") or "precheck_failed"),
-                    )
-                user_id, _thread_id = await verify_personal_watchlist_session(
-                    config, mark_turn=True
-                )
-            else:
-                # Validate basic required args cleanly before transactional privacy check + preview
+            if snap is None:
+                # Validate basic required args cleanly before preview
                 if act in ("add", "remove", "set_tier") and not _normalize_tickers_arg(tickers):
                     return error_command(
                         f"执行 {act} 时必须提供 tickers。",
@@ -267,39 +249,34 @@ def build_coverage_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
                         ok=False,
                         code="missing_policy",
                     )
-                async with watchlist_privacy.get_db_connection() as db_conn, db_conn.transaction():
-                    user_id, _thread_id = await verify_personal_watchlist_thread_tx(
-                        db_conn, config=config, mark_turn=True
-                    )
-                    snap = await service.preview_mutation(
-                        user_id,
-                        action=act,
-                        tickers=tickers,
-                        tier=tier,
-                        policy=policy,
-                        label=label,
-                        criteria=criteria,
-                        default_tier=default_tier,
-                        group_id=group_id,
-                        override_user_pause=override_user_pause,
-                        tool_call_id=tool_call_id,
-                        conn=db_conn,
-                    )
+                snap = await service.preview_mutation(
+                    user_id,
+                    action=act,
+                    tickers=tickers,
+                    tier=tier,
+                    policy=policy,
+                    label=label,
+                    criteria=criteria,
+                    default_tier=default_tier,
+                    group_id=group_id,
+                    override_user_pause=override_user_pause,
+                    tool_call_id=tool_call_id,
+                )
 
-                if snap.get("precheck_error"):
-                    payload = snap.get("precheck_error_payload")
-                    if isinstance(payload, dict):
-                        return error_command(
-                            str(snap["precheck_error"]),
-                            tool_call_id,
-                            **payload,
-                        )
+            if snap.get("precheck_error"):
+                payload = snap.get("precheck_error_payload")
+                if isinstance(payload, dict):
                     return error_command(
                         str(snap["precheck_error"]),
                         tool_call_id,
-                        ok=False,
-                        code=str(snap.get("precheck_error_code") or snap.get("error") or "precheck_failed"),
+                        **payload,
                     )
+                return error_command(
+                    str(snap["precheck_error"]),
+                    tool_call_id,
+                    ok=False,
+                    code=str(snap.get("precheck_error_code") or snap.get("error") or "precheck_failed"),
+                )
 
             # Handle empty set_tier / remove (all requested tickers missing from roster)
             if act == "set_tier" and not (snap.get("target_tickers") or []):
@@ -371,13 +348,6 @@ def build_coverage_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
             )
         except GraphBubbleUp:
             raise
-        except WatchlistPrivateSessionDeniedError as exc:
-            return error_command(
-                exc.message,
-                tool_call_id,
-                ok=False,
-                code=exc.code,
-            )
         except WatchlistScopeChangedError:
             return error_command(
                 "情况已变化，请重新发起",

@@ -7,7 +7,6 @@ rule cannot live in the client once the payload has already left.
 
 from __future__ import annotations
 
-from collections.abc import Iterable  # DALTON-HOOK(watchlist)
 import json
 import re
 from typing import Any, Literal
@@ -89,22 +88,11 @@ _USER_ID_PAIR_FIRST = re.compile(_USER_ID_PAIR + r",\s*")
 # The comma is matched whole or not at all: ``,?\s*`` lets a run of spaces
 # start a match at each of its own positions, quadratic in a long note.
 _USER_ID_PAIR_LAST = re.compile(r"(?:,\s*)?" + _USER_ID_PAIR)
-# DALTON-HOOK(watchlist): personal watchlist tools expose user_id, formulas, personal roster, and tags; redact args, results, and artifacts in shared replays
-_PERSONAL_WATCHLIST_TOOL_NAMES = frozenset(
-    {
-        "watchlist_query_metrics",
-        "watchlist_create_custom_column",
-        "watchlist_apply_table_state",
-        "dalton_coverage",
-    }
-)
 # What a tool's own answer becomes on a share, by the kind of the call it
 # answers.
 _ANSWER_RULES: dict[str, Literal["blank", "scrub_user_id"]] = {
     **dict.fromkeys(_SECRETARY_TOOL_NAMES, "blank"),
     **dict.fromkeys(_USER_DATA_TOOL_NAMES, "scrub_user_id"),
-    # DALTON-HOOK(watchlist): blank personal watchlist tool answers in shared replays
-    **dict.fromkeys(_PERSONAL_WATCHLIST_TOOL_NAMES, "blank"),
     WAKEUP_TOOL_NAME: "blank",
 }
 # A command or code run that calls `la` answers with the rows the retired
@@ -268,14 +256,7 @@ class ShareRedaction:
     event has passed. One instance serves one replay.
     """
 
-    def __init__(
-        self,
-        events: list[dict[str, Any]],
-        *,
-        # DALTON-HOOK(watchlist): server-persisted thread start turn (and legacy turns) for session-level hiding
-        watchlist_turns: Iterable[int] | None = None,
-        watchlist_start_turn: int | None = None,
-    ) -> None:
+    def __init__(self, events: list[dict[str, Any]]) -> None:
         self._order_calls = _order_call_ids(events)
         self._cleared_calls = _cleared_call_ids(events)
         # The latest kind each call id was made as, None once a result has
@@ -283,50 +264,6 @@ class ShareRedaction:
         # repeat later, so this follows the stream rather than reading the
         # thread up front.
         self._call_names: dict[str, str | None] = {}
-        # DALTON-HOOK(watchlist): thread-level persisted private start turn & once-per-turn notice guard
-        start_candidates: list[int] = []
-        if isinstance(watchlist_start_turn, int) and not isinstance(watchlist_start_turn, bool):
-            start_candidates.append(int(watchlist_start_turn))
-        for t in watchlist_turns or ():
-            if isinstance(t, int) and not isinstance(t, bool):
-                start_candidates.append(int(t))
-        self._watchlist_start_turn: int | None = (
-            min(start_candidates) if start_candidates else None
-        )
-        self._watchlist_notice_emitted: set[int] = set()
-        self._last_turn_index: int | None = None
-
-    # DALTON-HOOK(watchlist): track turn index across user_message boundaries & evaluate session-level hiding
-    def note_turn(self, raw_turn: Any) -> int | None:
-        if isinstance(raw_turn, int) and not isinstance(raw_turn, bool):
-            self._last_turn_index = raw_turn
-            return raw_turn
-        if isinstance(raw_turn, str) and raw_turn.strip().isdigit():
-            parsed = int(raw_turn.strip())
-            self._last_turn_index = parsed
-            return parsed
-        return self._last_turn_index
-
-    # DALTON-HOOK(watchlist): return True iff turn_index is at or after the thread's persisted private watchlist start turn
-    def is_turn_watchlist_hidden(self, turn_index: int | None) -> bool:
-        if self._watchlist_start_turn is None or turn_index is None:
-            return False
-        return turn_index >= self._watchlist_start_turn
-
-    # DALTON-HOOK(watchlist): emit the single hidden-turn notice when a hidden turn had no assistant message_chunk
-    def pop_missing_watchlist_notice(
-        self, turn_index: int | None, *, thread_id: Any = None
-    ) -> dict[str, Any] | None:
-        if (
-            turn_index is None
-            or not self.is_turn_watchlist_hidden(turn_index)
-            or turn_index in self._watchlist_notice_emitted
-        ):
-            return None
-        self._watchlist_notice_emitted.add(turn_index)
-        from src.dalton.watchlist.privacy import build_hidden_watchlist_turn_chunk
-
-        return build_hidden_watchlist_turn_chunk(turn_index, thread_id=thread_id)
 
     def query(self, q: dict[str, Any]) -> tuple[Any, Any]:
         """A query row's text and metadata, less what a viewer must not read.
@@ -351,12 +288,6 @@ class ShareRedaction:
                 metadata["wakeup"] = without_keys(
                     metadata["wakeup"], _WAKEUP_ORDER_KEYS
                 )
-            # DALTON-HOOK(watchlist): strip attached personal watchlist context & widget items from shared query metadata
-            from src.dalton.watchlist.privacy import (
-                strip_personal_watchlist_from_user_metadata,
-            )
-
-            metadata, _ = strip_personal_watchlist_from_user_metadata(metadata)
         content = (
             "" if q.get("type") in NOTIFICATION_QUERY_TYPES else q.get("content")
         )
@@ -388,28 +319,7 @@ class ShareRedaction:
         if event_type in _ERROR_TEXT_EVENTS:
             data.pop("error", None)
         if event_type == "fork_divider":
-            return _anonymous_divider(data)
-        # DALTON-HOOK(watchlist): from private watchlist start turn onward, suppress all tools/subagents/artifacts and replace assistant output with one fixed notice per turn
-        turn_index = self.note_turn(data.get("turn_index"))
-        if self.is_turn_watchlist_hidden(turn_index):
-            if (
-                event_type == "message_chunk"
-                and data.get("role") in (None, "assistant")
-                and data.get("agent") in (None, "", "main", "ptc")
-            ):
-                notice_key = turn_index if turn_index is not None else -1
-                if notice_key in self._watchlist_notice_emitted:
-                    return None
-                self._watchlist_notice_emitted.add(notice_key)
-                from src.dalton.watchlist.privacy import (
-                    build_hidden_watchlist_turn_chunk,
-                )
-
-                return build_hidden_watchlist_turn_chunk(
-                    turn_index if turn_index is not None else 0,
-                    chunk_id=data.get("id"),
-                )
-            return None
+            data = _anonymous_divider(data)
         if event_type == "tool_calls":
             self._tool_calls(data)
         elif event_type == "tool_call_result":
@@ -435,11 +345,8 @@ class ShareRedaction:
                     self._call_names[str(call["id"])] = (
                         kind if isinstance(kind, str) else ""
                     )
-                if (
-                    kind in _SECRETARY_TOOL_NAMES
-                    # DALTON-HOOK(watchlist): blank personal watchlist tool arguments in shared replays
-                    or kind in _PERSONAL_WATCHLIST_TOOL_NAMES
-                    or self._may_be_order(call, data.get("id"))
+                if kind in _SECRETARY_TOOL_NAMES or self._may_be_order(
+                    call, data.get("id")
                 ):
                     call = {**call, "args": {}}
                 elif kind == WAKEUP_TOOL_NAME:
@@ -491,9 +398,6 @@ class ShareRedaction:
         # An answer no call can be named for may be a wakeup's too.
         if call_name in (None, WAKEUP_TOOL_NAME) and isinstance(data.get("artifact"), dict):
             data["artifact"] = without_keys(data["artifact"], _WAKEUP_ORDER_KEYS)
-        # DALTON-HOOK(watchlist): strip tool artifacts for personal watchlist calls in shared replays
-        if call_name in _PERSONAL_WATCHLIST_TOOL_NAMES:
-            data.pop("artifact", None)
         content = data.get("content")
         if rule == "blank":
             data["content"] = ""

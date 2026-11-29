@@ -159,7 +159,7 @@ flowchart TD
 1. **存储与接口级个人隔离**：`dalton_coverage`、`dalton_watchlist_tier_policies`、`dalton_watchlist_reconcile_jobs`、`dalton_watchlist_views`、`dalton_watchlist_custom_columns` 全部以 `user_id TEXT` 分区；所有 REST 接口与智能体工具从服务端认证上下文获取本人 `CurrentUserId`（通过 `reject_company_system_auth` `src/dalton/company_identity.py:55-66` 拦截系统身份直接调用）。
 2. **行情中心对话区的共享线程与跨人工作区隔离**：
    - **前端挂载条件**：`MarketChatPanel.tsx:399-413, 555-628` 仅在当前选中会话属于用户本人私有工作区（含本人 `Home` / `scope === 'all'`）且当前线程为私有线程（`!isShared`）时附加 `<watchlist_context>` 摘要；切换至共享工作区、他人工作区或共享线程时自动省略个人关注列表上下文。
-   - **服务端硬核验**：在 `src/server/handlers/chat/ptc_run.py:612-662`（附 `# DALTON-HOOK(watchlist)`）与智能体工具装配阶段，服务端根据数据库线程归属（`thread.user_id == principal.user_id` 且非共享线程、工作区归属本人且非跨成员接力轮次）复核权限：在共享线程或非本人工作区轮次中自动剥离客户端传入的 `watchlist` 类 `additional_context`，并扣留个人关注列表读写工具（`dalton_coverage`、`watchlist_*`），确保个人分档、标签与备注在实时对话、历史刷新回放及切换工作区时全程留存于本人私有会话内。
+   - **服务端上下文与分享行为**：在 `src/server/handlers/chat/ptc_run.py`（附 `# DALTON-HOOK(watchlist)`）与智能体工具装配阶段，服务端仅在用户本人未分享的私有会话内注入客户端附带的个人关注列表上下文并挂载个人关注列表工具（`dalton_coverage`、`watchlist_*`）；研究总监对话可完整分享，已分享的线程不再注入个人名单上下文（沿用现有行为）。
 3. **外部成员（`external`）同构支持**：外部成员拥有完整的个人关注列表、`Core / Watch / Radar` 三档管理、设置页「各档监控策略」卡片、研究总监 `dalton_coverage` 工具、行情中心完整页、个人自定义列库与仪表盘 `[关注列表]` 标签，初始为空列表；其策略与任务同步严格限定在 `workspaces.user_id = external_uid AND automations.scope = 'personal'` 范围内（遵循 `src/dalton/sharing.py:85-87` 与个人每日预算 `src/dalton/company_identity.py:88-93`）。
 
 ---

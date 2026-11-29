@@ -377,33 +377,6 @@ async def test_cos_tool_and_middleware_snapshot_for_tier_policy(
     monkeypatch.setattr(service_mod.WatchlistMutationService, "execute_mutation", execute_mock)
 
     # 1. Middleware builds and freezes snapshot for set_tier_policy
-    import src.dalton.tools.coverage_tools as cov_tools_mod
-    from contextlib import asynccontextmanager
-
-    @asynccontextmanager
-    async def _dummy_conn(_conn: Any = None):
-        class _Tx:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *_a):
-                return False
-
-        class _C:
-            def transaction(self):
-                return _Tx()
-
-        yield _C()
-
-    monkeypatch.setattr(cov_tools_mod.watchlist_privacy, "get_db_connection", _dummy_conn)
-    monkeypatch.setattr(
-        cov_tools_mod.watchlist_privacy,
-        "verify_personal_watchlist_thread_tx",
-        create_autospec(
-            cov_tools_mod.watchlist_privacy.verify_personal_watchlist_thread_tx,
-            return_value=(uid, "00000000-0000-4000-8000-000000000101"),
-        ),
-    )
     snap = await approvals_mod.build_watchlist_confirmation_snapshot(
         uid,
         {
@@ -411,7 +384,6 @@ async def test_cos_tool_and_middleware_snapshot_for_tier_policy(
             "name": "dalton_coverage",
             "args": {"action": "set_tier_policy", "tier": "core", "policy": {"move_threshold_pct": 6.0}},
         },
-        config={"configurable": {"user_id": uid, "thread_id": "00000000-0000-4000-8000-000000000101"}},
     )
     assert snap is not None
     assert snap["action"] == "watchlist_tier_policy"
@@ -435,22 +407,6 @@ async def test_cos_tool_and_middleware_snapshot_for_tier_policy(
     assert checkpoint_handler._snapshot_matches_action(snap, tampered) is False
 
     # 3. Tool invocation: get_tier_policy returns without interrupt
-    monkeypatch.setattr(
-        cov_tools_mod,
-        "verify_personal_watchlist_thread_tx",
-        create_autospec(
-            cov_tools_mod.verify_personal_watchlist_thread_tx,
-            return_value=(uid, "00000000-0000-4000-8000-000000000101"),
-        ),
-    )
-    monkeypatch.setattr(
-        cov_tools_mod,
-        "verify_personal_watchlist_session",
-        create_autospec(
-            cov_tools_mod.verify_personal_watchlist_session,
-            return_value=(uid, "00000000-0000-4000-8000-000000000101"),
-        ),
-    )
     monkeypatch.setattr(
         "src.dalton.tools.coverage_tools.get_user_tier_policies",
         create_autospec(policies_mod.get_user_tier_policies, return_value=dict(policies_mod.DEFAULT_TIER_POLICIES)),
@@ -774,21 +730,6 @@ async def test_tier_policy_commit_uses_real_upsert_validator_across_all_three_pa
     assert r_put.json()["policy"]["move_threshold_pct"] == 6.0
 
     # Path 2: Chief of Staff `dalton_coverage` tool confirm (real middleware snapshot -> real execute -> real upsert)
-    import src.dalton.tools.coverage_tools as cov_tools_mod
-
-    monkeypatch.setattr(
-        cov_tools_mod.watchlist_privacy,
-        "get_db_connection",
-        coverage_db.get_db_connection,
-    )
-    monkeypatch.setattr(
-        cov_tools_mod.watchlist_privacy,
-        "verify_personal_watchlist_thread_tx",
-        create_autospec(
-            cov_tools_mod.watchlist_privacy.verify_personal_watchlist_thread_tx,
-            return_value=(uid, "00000000-0000-4000-8000-000000000102"),
-        ),
-    )
     snap_cos = await approvals_mod.build_watchlist_confirmation_snapshot(
         uid,
         {
@@ -796,18 +737,8 @@ async def test_tier_policy_commit_uses_real_upsert_validator_across_all_three_pa
             "name": "dalton_coverage",
             "args": {"action": "set_tier_policy", "tier": "core", "policy": {"move_threshold_pct": 8.0}},
         },
-        config={"configurable": {"user_id": uid, "thread_id": "00000000-0000-4000-8000-000000000102"}},
     )
     assert snap_cos is not None
-
-    monkeypatch.setattr(
-        cov_tools_mod,
-        "verify_personal_watchlist_session",
-        create_autospec(
-            cov_tools_mod.verify_personal_watchlist_session,
-            return_value=(uid, "00000000-0000-4000-8000-000000000102"),
-        ),
-    )
     monkeypatch.setattr(
         "src.dalton.tools.coverage_tools.hitl_confirm",
         create_autospec(real_hitl_confirm, return_value=(True, {"decisions": [{"type": "approve"}]})),

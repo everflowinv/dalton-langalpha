@@ -1714,36 +1714,15 @@ async def validate_and_enrich_tickers(
     return valid, not_found
 
 
-async def _user_workspace_tickers(
-    user_id: str,
-    *,
-    conn: Any = None,
-) -> dict[str, str]:
+async def _user_workspace_tickers(user_id: str) -> dict[str, str]:
     """Return `{TICKER_UPPER: workspace_id}` for all non-deleted workspaces owned by `user_id`."""
     uid = str(user_id or "").strip()
     if not uid:
         return {}
     try:
-        rows: list[Any] | None = None
-        if conn is not None and callable(getattr(conn, "cursor", None)):
-            from psycopg.rows import dict_row
+        from src.server.database import workspace as ws_db
 
-            async with conn.cursor(row_factory=dict_row) as cur:
-                await cur.execute(
-                    """
-                    SELECT workspace_id::text AS workspace_id, name, status
-                    FROM workspaces
-                    WHERE user_id = %s
-                      AND status != 'deleted'
-                    LIMIT 500
-                    """,
-                    (uid,),
-                )
-                rows = await cur.fetchall()
-        else:
-            from src.server.database import workspace as ws_db
-
-            rows, _ = await ws_db.list_workspaces(user_id=uid, limit=500)
+        rows, _ = await ws_db.list_workspaces(user_id=uid, limit=500)
         out: dict[str, str] = {}
         for r in rows or []:
             if not isinstance(r, Mapping):
@@ -1759,16 +1738,12 @@ async def _user_workspace_tickers(
         return {}
 
 
-async def list_user_coverage_summary(
-    user_id: str,
-    *,
-    conn: Any = None,
-) -> dict[str, Any]:
+async def list_user_coverage_summary(user_id: str) -> dict[str, Any]:
     """List the user's coverage (grouped by tier), rule groups, and nearest upcoming earnings dates."""
     uid = str(user_id or "").strip()
-    rows = await coverage_db.list_coverage_rows(uid, conn=conn)
-    groups = await coverage_db.list_coverage_groups(uid, conn=conn)
-    mirror_row = await coverage_db.get_earnings_calendar_mirror(uid, conn=conn)
+    rows = await coverage_db.list_coverage_rows(uid)
+    groups = await coverage_db.list_coverage_groups(uid)
+    mirror_row = await coverage_db.get_earnings_calendar_mirror(uid)
 
     group_label_by_id = {
         str(g["group_id"]): str(g.get("label") or g["group_id"])
@@ -1810,7 +1785,7 @@ async def list_user_coverage_summary(
         companies.append(comp_with_meta)
 
     units_unavailable = await _overlay_canonical_unit_workspaces(
-        uid, companies, raw_rows=rows, conn=conn
+        uid, companies, raw_rows=rows
     )
     for comp_with_meta in companies:
         c_tier = str(comp_with_meta.get("tier") or "").strip().lower()

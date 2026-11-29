@@ -346,18 +346,6 @@ async def _write_thread(
         )
         if dispatched_by is not None:
             metadata["dispatched_by"] = dispatched_by
-    # DALTON-HOOK(watchlist): inherit source's persisted private watchlist start turn clipped to fork cut
-    from src.dalton.watchlist.privacy import resolve_fork_watchlist_metadata_tx
-
-    watchlist_meta = await resolve_fork_watchlist_metadata_tx(
-        conn,
-        source_thread_id=req.source_thread_id,
-        cut=req.cut,
-        kept_turn_indexes=kept_turn_indexes,
-        lineage=lineage,
-    )
-    if watchlist_meta:
-        metadata.update(watchlist_meta)
     await create_thread(
         conversation_thread_id=thread_id,
         workspace_id=str(source["workspace_id"]),

@@ -702,8 +702,8 @@ def _wire_coverage_store(monkeypatch: pytest.MonkeyPatch, store: _InMemoryCovera
     async def _proxy_ensure_cal(uid: str):
         return await coverage_svc.ensure_user_earnings_calendar_automation(uid)
 
-    async def _proxy_user_ws(uid: str, *, conn: Any = None):
-        return await coverage_svc._user_workspace_tickers(uid, conn=conn)
+    async def _proxy_user_ws(uid: str):
+        return await coverage_svc._user_workspace_tickers(uid)
 
     monkeypatch.setattr(
         wl_service_mod,
@@ -1019,51 +1019,6 @@ async def test_cos_coverage_tool_binding_actions_and_quarterly_preflight(
             "yaml_synced": job["yaml_synced"],
             "failed_items": [],
         }
-
-    from contextlib import asynccontextmanager
-
-    @asynccontextmanager
-    async def _dummy_cov_conn(_conn: Any = None):
-        class _Tx:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *_a):
-                return False
-
-        class _C:
-            def transaction(self):
-                return _Tx()
-
-        yield _C()
-
-    async def _fake_cov_verify_session(config: Any, *, conn: Any = None, mark_turn: bool = True):
-        _ = (conn, mark_turn)
-        cfg_d = (config or {}).get("configurable") or {}
-        uid_v = str(cfg_d.get("user_id") or "").strip()
-        if not uid_v:
-            raise cov_tools_mod.WatchlistPrivateSessionDeniedError("missing_user_id", "missing user_id")
-        if cov_tools_mod.watchlist_privacy.is_company_system_user(uid_v):
-            raise cov_tools_mod.WatchlistPrivateSessionDeniedError(
-                "company_system_forbidden", "company system forbidden"
-            )
-        return uid_v, str(cfg_d.get("thread_id") or "00000000-0000-4000-8000-000000000001")
-
-    async def _fake_cov_verify_tx(conn: Any, *, config: Any, mark_turn: bool = True):
-        _ = conn
-        return await _fake_cov_verify_session(config, mark_turn=mark_turn)
-
-    monkeypatch.setattr(cov_tools_mod.watchlist_privacy, "get_db_connection", _dummy_cov_conn)
-    monkeypatch.setattr(
-        cov_tools_mod,
-        "verify_personal_watchlist_session",
-        create_autospec(cov_tools_mod.verify_personal_watchlist_session, side_effect=_fake_cov_verify_session),
-    )
-    monkeypatch.setattr(
-        cov_tools_mod,
-        "verify_personal_watchlist_thread_tx",
-        create_autospec(cov_tools_mod.verify_personal_watchlist_thread_tx, side_effect=_fake_cov_verify_tx),
-    )
 
     hitl_mock = create_autospec(
         sec_commands.hitl_confirm,
