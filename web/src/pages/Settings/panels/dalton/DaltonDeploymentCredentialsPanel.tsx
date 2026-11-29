@@ -860,7 +860,10 @@ export default function DaltonDeploymentCredentialsPanel() {
     text: string;
     showRefresh?: boolean;
   } | null>(null);
-  const [pendingApplyRevision, setPendingApplyRevision] = useState<number | null>(null);
+  const [pendingApplyTarget, setPendingApplyTarget] = useState<{
+    revision: number;
+    savedAtSeq: number;
+  } | null>(null);
   const [poolSaveSuccessSeq, setPoolSaveSuccessSeq] = useState(0);
 
   // Card E collapsible groups: plugin_marketplace expanded by default, apns collapsed by default (§5.2.1).
@@ -951,17 +954,31 @@ export default function DaltonDeploymentCredentialsPanel() {
   });
 
   useEffect(() => {
-    if (pendingApplyRevision === null || !settingsQuery.data || settingsQuery.isError) return;
+    if (
+      pendingApplyTarget === null ||
+      !settingsQuery.data ||
+      settingsQuery.isError ||
+      snapshotSeq <= pendingApplyTarget.savedAtSeq
+    ) {
+      return;
+    }
     const appliedRev = settingsQuery.data.applied_revision;
     const serverPending = settingsQuery.data.pending_apply;
-    if (typeof appliedRev === 'number') {
-      if (appliedRev >= pendingApplyRevision && !serverPending) {
-        setPendingApplyRevision(null);
-      }
-    } else if (serverPending === false) {
-      setPendingApplyRevision(null);
+    if (
+      typeof appliedRev === 'number' &&
+      appliedRev >= pendingApplyTarget.revision &&
+      serverPending === false
+    ) {
+      const confirmedRevision = pendingApplyTarget.revision;
+      setPendingApplyTarget(null);
+      setStatusNotice({
+        tone: 'success',
+        text: t('settings:dalton.deploymentCredentials.saveSuccess', {
+          revision: confirmedRevision,
+        }),
+      });
     }
-  }, [pendingApplyRevision, settingsQuery.data, settingsQuery.isError]);
+  }, [pendingApplyTarget, settingsQuery.data, settingsQuery.isError, snapshotSeq, t]);
 
   const saveMutation = useMutation({
     mutationFn: (payload: DeploymentSettingsUpdatePayload) =>
@@ -1007,23 +1024,18 @@ export default function DaltonDeploymentCredentialsPanel() {
       if (variables.key_pools && 'firecrawl_keys' in variables.key_pools) {
         setPoolSaveSuccessSeq((seq) => seq + 1);
       }
-      if (res.pending_apply) {
-        setPendingApplyRevision(res.revision);
-        setStatusNotice({
-          tone: 'warning',
-          text: t('settings:dalton.deploymentCredentials.savePendingApply', {
-            revision: res.revision,
-          }),
-        });
-      } else {
-        setPendingApplyRevision(null);
-        setStatusNotice({
-          tone: 'success',
-          text: t('settings:dalton.deploymentCredentials.saveSuccess', {
-            revision: res.revision,
-          }),
-        });
-      }
+      const targetRevision = res.revision;
+      const savedAtSeq = snapshotSeqRef.current;
+      setPendingApplyTarget((prev) => ({
+        revision: prev === null ? targetRevision : Math.max(prev.revision, targetRevision),
+        savedAtSeq,
+      }));
+      setStatusNotice({
+        tone: 'warning',
+        text: t('settings:dalton.deploymentCredentials.savePendingApply', {
+          revision: targetRevision,
+        }),
+      });
       void queryClient.invalidateQueries({ queryKey: queryKeys.dalton.deploymentSettings() });
       void queryClient.invalidateQueries({ queryKey: queryKeys.dalton.capabilities() });
     },
@@ -1699,12 +1711,14 @@ export default function DaltonDeploymentCredentialsPanel() {
     Boolean(data.pending_apply) ||
     (typeof data.applied_revision === 'number' && data.applied_revision < data.revision);
   const localPendingApply =
-    pendingApplyRevision !== null &&
-    (typeof data.applied_revision === 'number'
-      ? data.applied_revision < pendingApplyRevision || Boolean(data.pending_apply)
-      : data.pending_apply !== false);
+    pendingApplyTarget !== null &&
+    (hasRefreshError ||
+      snapshotSeq <= pendingApplyTarget.savedAtSeq ||
+      typeof data.applied_revision !== 'number' ||
+      data.applied_revision < pendingApplyTarget.revision ||
+      data.pending_apply !== false);
   const showPendingApplyBanner = serverPendingApply || localPendingApply;
-  const pendingBannerRevision = Math.max(pendingApplyRevision ?? 0, data.revision);
+  const pendingBannerRevision = Math.max(pendingApplyTarget?.revision ?? 0, data.revision);
 
   const renderStaleDraftBanner = (group: EditableGroup) => {
     const baseRev = draftBaseRevisions[group];

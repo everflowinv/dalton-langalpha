@@ -113,10 +113,12 @@ async def aggregate_worker_applied_state(
     now: float | None = None,
     ttl_seconds: float = WORKER_HEARTBEAT_TTL_SECONDS,
 ) -> tuple[int, bool]:
-    """Return ``(min_applied_revision, any_unapplied)`` across all active workers.
+    """Return ``(min_applied_revision, any_unapplied_or_unconfirmed)`` across all active workers.
 
-    Always includes the responding worker's live local state so single-worker
-    deployments and environments without Redis remain accurate.
+    Always includes the responding worker's live local state. Whenever Redis is
+    unavailable, times out, or aggregation fails, returns ``any_unapplied=True``
+    so callers treat global sync as unconfirmed and keep the pending-apply
+    indicator instead of substituting this worker's local state.
     """
     wid = worker_id or get_worker_id()
     ts_now = time.time() if now is None else float(now)
@@ -125,7 +127,7 @@ async def aggregate_worker_applied_state(
 
     cache = get_cache_client()
     if not cache.enabled or cache.client is None:
-        return min(active_revisions), any_unapplied
+        return min(active_revisions), True
 
     payload = _encode_worker_entry(
         applied_revision=local_applied_revision,
@@ -138,30 +140,32 @@ async def aggregate_worker_applied_state(
             WORKER_APPLIED_HASH_KEY, max(60, int(ttl_seconds * 2))
         )
         raw_entries = await cache.client.hgetall(WORKER_APPLIED_HASH_KEY)
-    except Exception as exc:  # noqa: BLE001 - degrade gracefully to local worker state
+    except Exception as exc:  # noqa: BLE001 - treat aggregation failure as unconfirmed
         logger.debug(
             "Failed to aggregate worker applied deployment revisions (%s)",
             type(exc).__name__,
         )
-        return min(active_revisions), any_unapplied
+        return min(active_revisions), True
+
+    if not isinstance(raw_entries, dict):
+        return min(active_revisions), True
 
     stale_fields: list[str] = []
-    if isinstance(raw_entries, dict):
-        for raw_key, raw_val in raw_entries.items():
-            entry_wid = _decode_str(raw_key)
-            if entry_wid == wid:
-                continue
-            parsed = _parse_worker_entry(raw_val)
-            if parsed is None:
-                stale_fields.append(entry_wid)
-                continue
-            entry_rev, entry_unapplied, entry_ts = parsed
-            if ts_now - entry_ts > ttl_seconds:
-                stale_fields.append(entry_wid)
-                continue
-            active_revisions.append(entry_rev)
-            if entry_unapplied:
-                any_unapplied = True
+    for raw_key, raw_val in raw_entries.items():
+        entry_wid = _decode_str(raw_key)
+        if entry_wid == wid:
+            continue
+        parsed = _parse_worker_entry(raw_val)
+        if parsed is None:
+            stale_fields.append(entry_wid)
+            continue
+        entry_rev, entry_unapplied, entry_ts = parsed
+        if ts_now - entry_ts > ttl_seconds:
+            stale_fields.append(entry_wid)
+            continue
+        active_revisions.append(entry_rev)
+        if entry_unapplied:
+            any_unapplied = True
 
     if stale_fields:
         try:

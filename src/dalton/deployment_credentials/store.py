@@ -69,7 +69,7 @@ from src.dalton.deployment_credentials.snapshot import (
     query_feishu_vault_pair_strict,
     resolve_firecrawl_key_pool,
 )
-from src.dalton.deployment_credentials.worker_status import report_worker_applied_state
+from src.dalton.deployment_credentials.worker_status import aggregate_worker_applied_state
 from src.dalton.profile import DeploymentProfile, resolve_profile
 from src.dalton.sec_identity import validate_sec_user_agent_value
 from src.server.database.encryption import encryption_configured, get_encryption_key
@@ -1216,32 +1216,25 @@ async def write_settings(
                 else:
                     new_revision = current_revision
 
-    # Step 6: post-commit local refresh + guaranteed cross-worker broadcast.
-    pending_apply = False
+    # Step 6: post-commit local refresh + guaranteed cross-worker broadcast + worker aggregation.
+    from src.server.services.setup_settings import apply as setup_apply
+
+    local_refresh_failed = False
     warnings: list[str] = []
     if changed_names:
-        from src.server.services.setup_settings import apply as setup_apply
         from src.server.services.setup_settings import follow as setup_follow
 
         try:
             await setup_apply.refresh()
         except Exception as exc:
-            pending_apply = True
+            local_refresh_failed = True
             warnings.append("local_refresh_deferred")
             logger.warning(
                 "Local deployment settings refresh deferred after commit (%s)",
                 type(exc).__name__,
             )
-            await report_worker_applied_state(
-                applied_revision=get_applied_revision(),
-                unapplied=True,
-            )
         else:
             mark_applied_revision(new_revision)
-            await report_worker_applied_state(
-                applied_revision=get_applied_revision(),
-                unapplied=bool(setup_apply._unapplied),
-            )
         finally:
             try:
                 await setup_follow.publish_changed()
@@ -1250,6 +1243,16 @@ async def write_settings(
                     "Cross-worker deployment settings notification failed (%s)",
                     type(exc).__name__,
                 )
+
+    applied_revision, any_worker_unapplied = await aggregate_worker_applied_state(
+        local_applied_revision=get_applied_revision(),
+        local_unapplied=bool(local_refresh_failed or setup_apply._unapplied),
+    )
+    pending_apply = bool(
+        local_refresh_failed
+        or applied_revision < new_revision
+        or any_worker_unapplied
+    )
 
     return WriteResult(
         revision=new_revision,

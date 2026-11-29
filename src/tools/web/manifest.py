@@ -177,7 +177,7 @@ def get_web_providers() -> Mapping[str, WebProviderSpec]:
 
     search_api = get_search_api()
     base = _load_base_web_providers()
-    if search_api == "gemini_grounding":  # DALTON-HOOK(web-search-gemini)
+    if search_api.strip() == "gemini_grounding":  # DALTON-HOOK(web-search-gemini)
         from src.dalton.web_search_spec import (  # DALTON-HOOK(web-search-gemini)
             register_gemini_grounding_web_provider,
         )

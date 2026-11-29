@@ -1738,20 +1738,24 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
     expect(screen.getByTestId('firecrawl-slot-input-4')).toHaveValue('fc-replaced-plaintext-01');
     expect(screen.getByTestId('firecrawl-slot-input-5')).toHaveValue('fc-added-plaintext-02');
     expect(screen.getByTestId('firecrawl-save-pool-btn')).toBeDisabled();
+    expect(screen.getByTestId('firecrawl-clear-all-btn')).toBeDisabled();
 
-    // Confirm Keep on slot #1 -> still 2 pending, Save remains disabled
+    // Confirm Keep on slot #1 -> still 2 pending, Save and Clear All remain disabled
     fireEvent.click(screen.getByTestId('firecrawl-confirm-keep-slot-1'));
     expect(screen.getByTestId('firecrawl-slot-row-1')).toHaveAttribute('data-pending-confirm', 'false');
     expect(screen.getByTestId('firecrawl-save-pool-btn')).toBeDisabled();
+    expect(screen.getByTestId('firecrawl-clear-all-btn')).toBeDisabled();
 
-    // Confirm Keep on slot #2 -> still 1 pending, Save remains disabled
+    // Confirm Keep on slot #2 -> still 1 pending, Save and Clear All remain disabled
     fireEvent.click(screen.getByTestId('firecrawl-confirm-keep-slot-2'));
     expect(screen.getByTestId('firecrawl-slot-row-2')).toHaveAttribute('data-pending-confirm', 'false');
     expect(screen.getByTestId('firecrawl-save-pool-btn')).toBeDisabled();
+    expect(screen.getByTestId('firecrawl-clear-all-btn')).toBeDisabled();
 
-    // Confirm Delete on slot #3 -> all latest slots confirmed, Save becomes enabled and submits rev-11 keep_slots
+    // Confirm Delete on slot #3 -> all latest slots confirmed, Save and Clear All become enabled
     fireEvent.click(screen.getByTestId('firecrawl-confirm-delete-slot-3'));
     expect(screen.getByTestId('firecrawl-save-pool-btn')).not.toBeDisabled();
+    expect(screen.getByTestId('firecrawl-clear-all-btn')).not.toBeDisabled();
     fireEvent.click(screen.getByTestId('firecrawl-save-pool-btn'));
 
     await waitFor(() => {
@@ -1766,6 +1770,95 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
             { value: 'fc-added-plaintext-02' },
           ],
         },
+      });
+    });
+  });
+
+  it('Card B Firecrawl clear-all requires all rebased latest slots to be confirmed before submitting null pool', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const rev10Response = makeResponse({
+      revision: 10,
+      applied_revision: 10,
+      pending_apply: false,
+      fields: makeBatch2Fields({
+        FIRECRAWL_API_KEY: {
+          source: 'saved',
+          readonly: false,
+          configured: true,
+          slot_count: 2,
+          slots: [
+            { slot: 1, key: 'FIRECRAWL_API_KEY', configured: true, revision: 10 },
+            { slot: 2, key: 'FIRECRAWL_API_KEY_2', configured: true, revision: 10 },
+          ],
+          max_web_slots: 16,
+          env_exceeds_web_limit: false,
+          pool_warning: null,
+        },
+      }),
+    });
+    const rev11Response = makeResponse({
+      revision: 11,
+      applied_revision: 11,
+      pending_apply: false,
+      fields: makeBatch2Fields({
+        FIRECRAWL_API_KEY: {
+          source: 'saved',
+          readonly: false,
+          configured: true,
+          slot_count: 2,
+          slots: [
+            { slot: 1, key: 'FIRECRAWL_API_KEY', configured: true, revision: 11 },
+            { slot: 2, key: 'FIRECRAWL_API_KEY_2', configured: true, revision: 11 },
+          ],
+          max_web_slots: 16,
+          env_exceeds_web_limit: false,
+          pool_warning: null,
+        },
+      }),
+    });
+    mocks.fetchMock.mockResolvedValueOnce(rev10Response).mockResolvedValue(rev11Response);
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 12,
+      changed: ['FIRECRAWL_API_KEY', 'FIRECRAWL_API_KEY_2'],
+      pending_apply: false,
+      warnings: [],
+    });
+
+    renderPanel();
+    await screen.findByTestId('firecrawl-key-pool-section');
+
+    // Make local draft dirty on rev 10, then refresh into rev 11
+    fireEvent.change(screen.getByTestId('firecrawl-slot-input-1'), {
+      target: { value: 'fc-local-draft-01' },
+    });
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await screen.findByTestId('firecrawl_keys-stale-draft-notice');
+    expect(screen.getByTestId('firecrawl-clear-all-btn')).toBeDisabled();
+
+    // Keep draft -> latest slots #1/#2 are pending confirmation, clear-all must stay blocked
+    fireEvent.click(screen.getByTestId('firecrawl_keys-rebase-draft-btn'));
+    await screen.findByTestId('firecrawl_keys-rebased-slots-notice');
+    const clearAllBtn = screen.getByTestId('firecrawl-clear-all-btn');
+    expect(clearAllBtn).toBeDisabled();
+    fireEvent.click(clearAllBtn);
+    expect(mocks.updateMock).not.toHaveBeenCalled();
+
+    // Confirm slot #1 only -> slot #2 still pending, clear-all remains disabled
+    fireEvent.click(screen.getByTestId('firecrawl-confirm-keep-slot-1'));
+    expect(screen.getByTestId('firecrawl-clear-all-btn')).toBeDisabled();
+    fireEvent.click(screen.getByTestId('firecrawl-clear-all-btn'));
+    expect(mocks.updateMock).not.toHaveBeenCalled();
+
+    // Confirm slot #2 -> all latest slots confirmed, clear-all becomes enabled and submits null pool
+    fireEvent.click(screen.getByTestId('firecrawl-confirm-keep-slot-2'));
+    expect(screen.getByTestId('firecrawl-clear-all-btn')).not.toBeDisabled();
+    fireEvent.click(screen.getByTestId('firecrawl-clear-all-btn'));
+
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 11,
+        values: {},
+        key_pools: { firecrawl_keys: null },
       });
     });
   });
@@ -2119,6 +2212,74 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
       expect(screen.queryByTestId('deployment-credentials-pending-apply-banner')).not.toBeInTheDocument();
     });
     expect(screen.queryByTestId('deployment-credentials-pending-apply-badge')).not.toBeInTheDocument();
+  });
+
+  it('tracks target revision on save and refuses to show applied notice when another worker lags and auto-refresh fails', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const initialRes = makeResponse({
+      revision: 24,
+      applied_revision: 24,
+      pending_apply: false,
+      fields: makeBatch2Fields(),
+    });
+    const peerLaggingRes = makeResponse({
+      revision: 25,
+      applied_revision: 24,
+      pending_apply: true,
+      fields: makeBatch2Fields({ BRAND_NAME: { source: 'saved', configured: true, value: 'Acme' } }),
+    });
+    const allSyncedRes = makeResponse({
+      revision: 25,
+      applied_revision: 25,
+      pending_apply: false,
+      fields: makeBatch2Fields({ BRAND_NAME: { source: 'saved', configured: true, value: 'Acme' } }),
+    });
+    mocks.fetchMock
+      .mockResolvedValueOnce(initialRes)
+      .mockRejectedValueOnce(new Error('HTTP 500'))
+      .mockResolvedValueOnce(peerLaggingRes)
+      .mockResolvedValue(allSyncedRes);
+    // Saving worker applied rev 25 locally while another active worker is still on rev 24;
+    // even if PUT returned pending_apply=false, the UI tracks target revision 25 until GET confirms.
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 25,
+      changed: ['BRAND_NAME'],
+      pending_apply: false,
+      warnings: [],
+    });
+
+    renderPanel();
+    await screen.findByTestId('general-policy-card');
+    expect(screen.queryByTestId('deployment-credentials-pending-apply-banner')).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId('input-BRAND_NAME'), { target: { value: 'Acme' } });
+    fireEvent.click(screen.getByTestId('save-BRAND_NAME-btn'));
+
+    // Auto-refresh after save fails while cache still holds old rev 24 (pending_apply: false):
+    // page MUST keep pending-apply banner for v25, show refresh error, and NOT show "已生效".
+    await screen.findByTestId('deployment-credentials-refresh-error');
+    expect(screen.getByTestId('deployment-credentials-pending-apply-banner')).toHaveTextContent('v25');
+    expect(screen.getByTestId('deployment-credentials-pending-apply-badge')).toBeInTheDocument();
+    expect(screen.getByTestId('deployment-credentials-notice')).not.toHaveTextContent('已生效');
+
+    // Manual refresh succeeds but peer worker is still at applied_revision=24 -> banner persists, still not "已生效"
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('deployment-credentials-refresh-error')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('deployment-credentials-pending-apply-banner')).toHaveTextContent('v25');
+    expect(screen.queryByTestId('deployment-credentials-notice')).not.toBeInTheDocument();
+
+    // Next manual refresh confirms all workers reached applied_revision=25 and pending_apply=false ->
+    // pending-apply clears and "已加密保存并生效" notice is finally displayed.
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('deployment-credentials-pending-apply-banner')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('deployment-credentials-pending-apply-badge')).not.toBeInTheDocument();
+    expect(screen.getByTestId('deployment-credentials-notice')).toHaveTextContent(
+      '已加密保存并生效（当前版本 v25）',
+    );
   });
 
   it('Card E APNs private key uses default-masked multiline input, preserves PEM newlines, and clears draft after save', async () => {

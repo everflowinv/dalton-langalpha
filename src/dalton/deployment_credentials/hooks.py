@@ -344,9 +344,15 @@ async def report_dalton_boot_applied(state: DaltonReadState | None) -> None:
     await report_worker_applied_state(applied_revision=state.revision, unapplied=False)
 
 
-async def report_dalton_refresh_failed(state: DaltonReadState | None) -> None:
-    """Publish this worker's pending/unapplied heartbeat when ``apply.refresh()`` fails."""
-    if state is None:
+async def report_dalton_refresh_failed(state: DaltonReadState | None = None) -> None:
+    """Publish this worker's pending/unapplied heartbeat when ``apply.refresh()`` fails.
+
+    Reports the worker's last applied revision even when failure occurs before
+    reading a new snapshot (``state is None``), keeping the worker visible in
+    cross-worker aggregation while it continues serving stale config.
+    """
+    _ = state
+    if not is_dalton_enabled():
         return
     await report_worker_applied_state(
         applied_revision=get_applied_revision(),

@@ -172,14 +172,16 @@ async def refresh() -> dict[str, str]:
     """Read the table and apply it to this worker. Returns the rows."""
     global _unapplied
     async with _lock:
-        rows, dalton_state = await _read_rows()
-        changed = export(rows) | _unapplied
-        # DALTON-HOOK(deployment-credentials): atomically swap process CredentialSnapshot and sync SEC env before _rebuild_config
+        # DALTON-HOOK(deployment-credentials): wrap full refresh (including snapshot read) so persistent DB read failures keep worker heartbeat alive
         from src.dalton.deployment_credentials import hooks as dalton_hooks
-        dalton_hooks.commit_dalton_snapshot(dalton_state)
-        changed = changed | dalton_hooks.sync_sec_identity_env()
-        _unapplied = changed
+        dalton_state = None
         try:
+            rows, dalton_state = await _read_rows()
+            changed = export(rows) | _unapplied
+            # DALTON-HOOK(deployment-credentials): atomically swap process CredentialSnapshot and sync SEC env before _rebuild_config
+            dalton_hooks.commit_dalton_snapshot(dalton_state)
+            changed = changed | dalton_hooks.sync_sec_identity_env()
+            _unapplied = changed
             if FMP_KEY in changed:
                 await _reset_market_data()
             config = _current_config()

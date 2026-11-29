@@ -307,7 +307,7 @@ export function FirecrawlKeyPoolField({
   };
 
   const handleClearAll = () => {
-    if (isStaleDraft) return;
+    if (isStaleDraft || hasPendingSlotConfirmation) return;
     abortAllSlotProbes();
     const targetRev = dirtyBaseRevision ?? revision;
     onSavePool(null, targetRev);
@@ -768,7 +768,12 @@ export function FirecrawlKeyPoolField({
                 type="button"
                 variant="ghost"
                 size="sm"
-                disabled={busy || probingSlotKey !== null || isStaleDraft}
+                disabled={
+                  busy ||
+                  probingSlotKey !== null ||
+                  isStaleDraft ||
+                  hasPendingSlotConfirmation
+                }
                 onClick={handleClearAll}
                 data-testid="firecrawl-clear-all-btn"
               >
