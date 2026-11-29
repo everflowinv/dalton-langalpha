@@ -1318,7 +1318,8 @@ def _vectors_db_path_for_config(config: PrepareConfig) -> Path:
 
 
 def _doc_requires_batch_commit(attempt: Mapping[str, Any], doc: Mapping[str, Any]) -> bool:
-    return _attempt_uses_feishu_production(attempt) or isinstance(doc.get("mail_commit"), Mapping)
+    _ = doc
+    return _attempt_uses_feishu_production(attempt)
 
 
 def _batch_commit_info_ro(
@@ -1404,7 +1405,10 @@ def _recover_committed_candidate_for_date(
         return False
     out_file = _expected_file(directory, _digest_filename(date_value, period))
     pattern = f".{out_file.name}.candidate.*.tmp"
-    cand_paths = sorted(directory.glob(pattern))
+    try:
+        cand_paths = sorted(directory.glob(pattern))
+    except OSError:
+        return False
     if not cand_paths:
         return False
 
@@ -1425,7 +1429,10 @@ def _recover_committed_candidate_for_date(
 
     committed_candidates: list[tuple[tuple[int, str], str, Path, dict[str, Any]]] = []
     for cp in cand_paths:
-        doc, _raw, err = _load_json_file(cp)
+        try:
+            doc, _raw, err = _load_json_file(cp)
+        except OSError:
+            continue
         if err is not None or doc is None:
             continue
         if _emails_ok(doc, date_value, period) is not None:
@@ -1459,13 +1466,17 @@ def _recover_committed_candidate_for_date(
                 _atomic_json(backup_path, out_doc_valid)
             except OSError:
                 pass
-        os.replace(best_cp, out_file)
-        _fsync_dir_quiet(directory)
         try:
-            _atomic_json(backup_path, best_doc)
+            os.replace(best_cp, out_file)
+            _fsync_dir_quiet(directory)
+            promoted = True
         except OSError:
-            pass
-        promoted = True
+            promoted = False
+        if promoted:
+            try:
+                _atomic_json(backup_path, best_doc)
+            except OSError:
+                pass
 
     for _order, _name, cp, _doc in committed_candidates:
         if promoted and cp == best_cp:
@@ -1481,6 +1492,8 @@ def _recover_committed_candidates_for_attempt(
     config: PrepareConfig,
     attempt: Mapping[str, Any],
 ) -> None:
+    if not _attempt_uses_feishu_production(attempt):
+        return
     period = str(attempt["period"])
     started = str(attempt["started_hkt_date"])
     _recover_committed_candidate_for_date(config, started, period)
@@ -1496,7 +1509,7 @@ def _select_digest(
     """Return ``(doc, raw, kind, error)``. ``kind`` is file, empty, or error."""
 
     period = str(attempt["period"])
-    if confirmed is None:
+    if confirmed is None and _attempt_uses_feishu_production(attempt):
         _recover_committed_candidates_for_attempt(config, attempt)
     if confirmed is not None:
         if confirmed["status"] in DIGEST_FILE_STATUSES:
@@ -2727,6 +2740,7 @@ def _resume(
             can_resume_feishu = (
                 _attempt_uses_feishu_production(attempt)
                 and mail_bundle is not None
+                and _mail_production_source(mail_bundle) in _FEISHU_PRODUCTION_SOURCES
             )
             if not can_resume_feishu:
                 return _public_from_attempt(attempt, digest_invoked=False, tmtb_invoked=False, reused=False)
@@ -2884,12 +2898,16 @@ def _ensure_failed_shadow_report_on_disk(
     ingest_backend: str,
     reason: str,
     execution_id: str,
-) -> None:
-    """Fallback writer ensuring a failed shadow report exists even if a stub child did not write one."""
+    overwrite: bool = False,
+) -> tuple[bool, str | None]:
+    """Fallback/retry writer ensuring a failed shadow report exists on disk.
+
+    Returns ``(written_ok, write_error)``. Never raises so Gmail production is unaffected.
+    """
     try:
         data_root = _research_data_root_for_config(config)
         if data_root is None:
-            return
+            return False, "shadow_report_write_failed:NoDataRoot"
         rep_dir = data_root / "state" / "mail-ingest" / "shadow_reports"
         safe_eid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(execution_id or "").strip())[:64]
         expected = (
@@ -2897,8 +2915,8 @@ def _ensure_failed_shadow_report_on_disk(
             if safe_eid
             else rep_dir / f"shadow_{date_str}_{period}.json"
         )
-        if expected.is_file():
-            return
+        if not overwrite and expected.is_file():
+            return True, None
         script_dir = str((config.repo_root / "scripts" / "dalton" / "research_runtime" / "scripts").resolve())
         if script_dir not in sys.path:
             sys.path.insert(0, script_dir)
@@ -2913,12 +2931,130 @@ def _ensure_failed_shadow_report_on_disk(
             shift_succeeded=True,
         )
         fmi.write_shadow_compare_report(data_root, report, shift_succeeded=True)
-    except Exception:
+        return True, None
+    except Exception as exc:
+        err_code = f"shadow_report_write_failed:{type(exc).__name__}"
         logger.warning(
-            "Failed to persist fallback shadow failure report (period=%s, backend=%s)",
+            "Failed to persist fallback shadow failure report (period=%s, backend=%s, err=%s)",
             period,
             ingest_backend,
+            err_code,
         )
+        return False, err_code
+
+
+def _record_shadow_shift_outcome(
+    config: PrepareConfig,
+    state_root: Path,
+    attempt: dict[str, Any],
+    *,
+    period: str,
+    exec_ident: str,
+    mail_bundle: Mapping[str, Any] | None,
+    eff_shadow_failure: Mapping[str, str] | None,
+    parsed_stdout: Mapping[str, Any] | None,
+    child_timed_out: bool,
+) -> None:
+    """Persist the shadow compare outcome & failure reason inside the shift attempt.
+
+    When shadow failed (token, proxy, scan, timeout, or report write), independently
+    retries writing the failed shadow report and ALWAYS persists the failure state
+    with the shift attempt so no failure reason is ever lost. Never fails Gmail production.
+    """
+    child_shadow = (
+        parsed_stdout.get("shadow_compare")
+        if isinstance(parsed_stdout, Mapping) and isinstance(parsed_stdout.get("shadow_compare"), Mapping)
+        else None
+    )
+    shadow_backend = str(
+        (eff_shadow_failure.get("ingest_backend") if isinstance(eff_shadow_failure, Mapping) else "")
+        or ((mail_bundle or {}).get("ingest_backend") if isinstance(mail_bundle, Mapping) else "")
+        or "shadow_compare"
+    ).strip() or "shadow_compare"
+
+    reasons: list[str] = []
+    if child_shadow is not None:
+        raw_reasons = child_shadow.get("all_green_reasons")
+        if isinstance(raw_reasons, list):
+            for r in raw_reasons:
+                s = str(r or "").strip()[:200]
+                if s and s not in reasons:
+                    reasons.append(s)
+
+    host_reason = (
+        str(eff_shadow_failure.get("reason") or "").strip()[:200]
+        if isinstance(eff_shadow_failure, Mapping)
+        else ""
+    )
+    child_error = (
+        str(child_shadow.get("shadow_error") or "").strip()[:200]
+        if child_shadow is not None
+        else ""
+    )
+    report_write_error = (
+        str(child_shadow.get("report_write_error") or "").strip()[:200] or None
+        if child_shadow is not None
+        else None
+    )
+
+    if child_shadow is not None:
+        report_written = bool(child_shadow.get("report_written", True))
+        shadow_ok = bool(child_shadow.get("ok")) and report_written and not host_reason
+        all_green = bool(child_shadow.get("all_green")) and shadow_ok
+    else:
+        report_written = False
+        shadow_ok = False
+        all_green = False
+        if not host_reason:
+            host_reason = "shadow_scan_timeout" if child_timed_out else "shadow_result_missing"
+
+    primary_reason: str | None = host_reason or child_error or report_write_error or None
+    if host_reason and host_reason not in reasons:
+        reasons.insert(0, host_reason)
+    if child_error and child_error not in reasons:
+        reasons.append(child_error)
+    if report_write_error and report_write_error not in reasons:
+        reasons.append(report_write_error)
+
+    failed = (not shadow_ok) or (not report_written) or bool(host_reason)
+    force_overwrite = bool(host_reason == "integration_epoch_revoked")
+
+    if failed and (not report_written or force_overwrite):
+        retry_reason = primary_reason or "shadow_failed"
+        retry_ok, retry_err = _ensure_failed_shadow_report_on_disk(
+            config,
+            date_str=str(attempt.get("authoritative_date") or attempt["started_hkt_date"]),
+            period=period,
+            ingest_backend=shadow_backend,
+            reason=retry_reason,
+            execution_id=exec_ident,
+            overwrite=force_overwrite,
+        )
+        if retry_ok:
+            report_written = True
+            report_write_error = None
+        else:
+            report_written = False
+            report_write_error = retry_err or report_write_error or "shadow_report_write_failed"
+            if report_write_error not in reasons:
+                reasons.append(report_write_error)
+            if primary_reason is None:
+                primary_reason = report_write_error
+            shadow_ok = False
+            all_green = False
+
+    attempt["shadow_compare"] = {
+        "ingest_backend": shadow_backend,
+        "ok": shadow_ok,
+        "all_green": all_green,
+        "failed": failed,
+        "reason": primary_reason,
+        "all_green_reasons": reasons,
+        "report_written": report_written,
+        "report_write_error": report_write_error,
+        "execution_id": exec_ident,
+    }
+    _persist(state_root, attempt)
 
 
 def _begin(
@@ -3061,17 +3197,21 @@ def _begin(
         _persist(state_root, attempt)
         return _public_from_attempt(attempt, digest_invoked=True, tmtb_invoked=False, reused=False)
 
-    if _capture_digest(config, state_root, attempt, child) != "ready":
-        return _public_from_attempt(attempt, digest_invoked=True, tmtb_invoked=False, reused=False)
-    if eff_shadow_failure is not None:
-        _ensure_failed_shadow_report_on_disk(
+    capture_status = _capture_digest(config, state_root, attempt, child)
+    if is_gmail_prod_shadow:
+        _record_shadow_shift_outcome(
             config,
-            date_str=str(attempt.get("authoritative_date") or attempt["started_hkt_date"]),
+            state_root,
+            attempt,
             period=period,
-            ingest_backend=eff_shadow_failure["ingest_backend"],
-            reason=eff_shadow_failure["reason"],
-            execution_id=exec_ident,
+            exec_ident=exec_ident,
+            mail_bundle=mail_bundle,
+            eff_shadow_failure=eff_shadow_failure,
+            parsed_stdout=parsed_stdout,
+            child_timed_out=bool(child.timed_out),
         )
+    if capture_status != "ready":
+        return _public_from_attempt(attempt, digest_invoked=True, tmtb_invoked=False, reused=False)
     finished = _finish_tmtb(
         config,
         state_root,
@@ -3620,6 +3760,49 @@ def _attempt_needs_mail_fetch(
     return True
 
 
+def _caller_uses_feishu_production(
+    mail_bundle: Mapping[str, Any] | None,
+    *,
+    reuse_only: bool = False,
+) -> bool:
+    if reuse_only:
+        return True
+    return (
+        mail_bundle is not None
+        and _mail_production_source(mail_bundle) in _FEISHU_PRODUCTION_SOURCES
+    )
+
+
+def _is_incompatible_incomplete_feishu_attempt(
+    config: PrepareConfig,
+    attempt: dict[str, Any],
+    *,
+    caller_is_feishu_prod: bool,
+) -> bool:
+    """True when a Gmail-production caller (``legacy_gws`` or shadow mode) encounters an
+    incomplete Feishu-production attempt from the same shift with no reusable mail on disk.
+
+    Allows rolling back from a failed/revoked Feishu shift to ``legacy_gws`` or either
+    shadow mode without being blocked by the incompatible Feishu attempt, while preserving
+    reuse of any already-completed or committed Feishu snapshot.
+    """
+    if caller_is_feishu_prod or not _attempt_uses_feishu_production(attempt):
+        return False
+    if attempt.get("phase") == "complete":
+        return False
+    digest_obj = attempt.get("digest")
+    if isinstance(digest_obj, dict) and digest_obj.get("still_running"):
+        _clear_dead_pid(digest_obj)
+        if digest_obj.get("still_running"):
+            return False
+    if _mail_terminal(attempt):
+        return False
+    doc, _raw, kind, _error = _select_digest(config, attempt, None)
+    if kind == "file" and doc is not None:
+        return False
+    return True
+
+
 def _prepare_bound_execution(
     config: PrepareConfig,
     period: str,
@@ -3635,6 +3818,7 @@ def _prepare_bound_execution(
     shadow_failure: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     state_root = config.state_root
+    caller_is_feishu_prod = _caller_uses_feishu_production(mail_bundle, reuse_only=reuse_only)
     binding, status = _load_binding(state_root, canonical_id)
     if status == "corrupt":
         return _execution_refusal(
@@ -3656,28 +3840,31 @@ def _prepare_bound_execution(
                 period=period,
                 automation_execution_id=canonical_id,
             )
-        if reuse_only and _attempt_needs_mail_fetch(config, attempt):
-            return _execution_refusal(
-                "mail_fetch_required",
-                period=period,
-                automation_execution_id=canonical_id,
-            )
-        if mail_bundle is None:
-            result = _resume(config, state_root, attempt, runner, env_builder)
-        else:
-            result = _resume(
-                config,
-                state_root,
-                attempt,
-                runner,
-                env_builder,
-                mail_bundle=mail_bundle,
-                backend_base_url=backend_base_url,
-                admin_token=admin_token,
-                automation_execution_id=canonical_id,
-            )
-        _remember_binding(state_root, canonical_id, result)
-        return _with_execution(result, canonical_id)
+        if not _is_incompatible_incomplete_feishu_attempt(
+            config, attempt, caller_is_feishu_prod=caller_is_feishu_prod
+        ):
+            if reuse_only and _attempt_needs_mail_fetch(config, attempt):
+                return _execution_refusal(
+                    "mail_fetch_required",
+                    period=period,
+                    automation_execution_id=canonical_id,
+                )
+            if mail_bundle is None:
+                result = _resume(config, state_root, attempt, runner, env_builder)
+            else:
+                result = _resume(
+                    config,
+                    state_root,
+                    attempt,
+                    runner,
+                    env_builder,
+                    mail_bundle=mail_bundle,
+                    backend_base_url=backend_base_url,
+                    admin_token=admin_token,
+                    automation_execution_id=canonical_id,
+                )
+            _remember_binding(state_root, canonical_id, result)
+            return _with_execution(result, canonical_id)
 
     blocked = _reconcile_running_digests(state_root, period)
     if blocked is not None:
@@ -3691,29 +3878,32 @@ def _prepare_bound_execution(
                 period=period,
                 automation_execution_id=canonical_id,
             )
-        if reuse_only and _attempt_needs_mail_fetch(config, existing):
-            return _execution_refusal(
-                "mail_fetch_required",
-                period=period,
-                automation_execution_id=canonical_id,
-            )
-        _bind_attempt(state_root, canonical_id, period, existing)
-        if mail_bundle is None:
-            result = _resume(config, state_root, existing, runner, env_builder)
-        else:
-            result = _resume(
-                config,
-                state_root,
-                existing,
-                runner,
-                env_builder,
-                mail_bundle=mail_bundle,
-                backend_base_url=backend_base_url,
-                admin_token=admin_token,
-                automation_execution_id=canonical_id,
-            )
-        _remember_binding(state_root, canonical_id, result)
-        return _with_execution(result, canonical_id)
+        if not _is_incompatible_incomplete_feishu_attempt(
+            config, existing, caller_is_feishu_prod=caller_is_feishu_prod
+        ):
+            if reuse_only and _attempt_needs_mail_fetch(config, existing):
+                return _execution_refusal(
+                    "mail_fetch_required",
+                    period=period,
+                    automation_execution_id=canonical_id,
+                )
+            _bind_attempt(state_root, canonical_id, period, existing)
+            if mail_bundle is None:
+                result = _resume(config, state_root, existing, runner, env_builder)
+            else:
+                result = _resume(
+                    config,
+                    state_root,
+                    existing,
+                    runner,
+                    env_builder,
+                    mail_bundle=mail_bundle,
+                    backend_base_url=backend_base_url,
+                    admin_token=admin_token,
+                    automation_execution_id=canonical_id,
+                )
+            _remember_binding(state_root, canonical_id, result)
+            return _with_execution(result, canonical_id)
 
     if reuse_only:
         return _execution_refusal(
@@ -3831,8 +4021,13 @@ def status_inputs(
         public["preparation_status"] = "snapshot_hash_mismatch"
         public["reason"] = "snapshot_hash_mismatch"
         public["hashes"] = None
+        if isinstance(attempt.get("shadow_compare"), dict):
+            public["shadow_compare"] = dict(attempt["shadow_compare"])
         return public
-    return _public_from_attempt(attempt, digest_invoked=False, tmtb_invoked=False, reused=False)
+    public = _public_from_attempt(attempt, digest_invoked=False, tmtb_invoked=False, reused=False)
+    if isinstance(attempt.get("shadow_compare"), dict):
+        public["shadow_compare"] = dict(attempt["shadow_compare"])
+    return public
 
 
 def read_inputs(

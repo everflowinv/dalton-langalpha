@@ -71,10 +71,12 @@ class DigestWriteGuard(Protocol):
 
 _INLINE_DIGEST_B64_LIMIT = 65536
 _PUBLISH_CHUNK_RAW_LIMIT = 36864
-# Optional override (used by tests); default None resolves to a private directory
-# under backend-controlled `var/dalton/digest-stage` (0o700, unreachable by any
-# sandbox container/runtime even when sandbox commands run as root).
+# Optional overrides (used by tests / deployment volume configuration); defaults resolve
+# to fixed backend-controlled private directories under `var/dalton/digest-stage` and
+# `var/dalton/digest-fence` (0o700, unreachable by any sandbox container/runtime).
 _DIGEST_STAGE_ROOT: str | None = None
+_DIGEST_FENCE_ROOT: str | None = None
+_DIGEST_TARGET_STAGE_DIR: str | None = None
 _DIGEST_ASYNC_LOCKS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
 ] = weakref.WeakKeyDictionary()
@@ -104,7 +106,7 @@ def _xor_stream(data: bytes, key: bytes) -> bytes:
 
 
 _SANDBOX_FENCE_HELPERS = (
-    "import fcntl, hashlib, json, os, sys, tempfile\n"
+    "import fcntl, hashlib, json, os, sys\n"
     "def _xor_stream(data, key):\n"
     "    if not data:\n"
     "        return b''\n"
@@ -137,11 +139,19 @@ _SANDBOX_FENCE_HELPERS = (
     "            os.close(dfd)\n"
     "    except OSError:\n"
     "        pass\n"
-    "def _fence_paths(target_p):\n"
+    "def _fence_paths(target_p, fence_root=''):\n"
+    "    canon_target = os.path.realpath(os.path.abspath(target_p))\n"
     "    uid = os.getuid() if hasattr(os, 'getuid') else 0\n"
-    "    root = os.path.join(tempfile.gettempdir(), f'.dalton-digest-fence-{uid}')\n"
+    "    if fence_root:\n"
+    "        root = os.path.realpath(os.path.abspath(fence_root))\n"
+    "    else:\n"
+    "        home_dir = os.path.expanduser('~')\n"
+    "        if home_dir and home_dir != '~':\n"
+    "            root = os.path.join(os.path.realpath(home_dir), f'.dalton-digest-fence-{uid}')\n"
+    "        else:\n"
+    "            root = f'/var/tmp/.dalton-digest-fence-{uid}'\n"
     "    os.makedirs(root, mode=0o700, exist_ok=True)\n"
-    "    key = hashlib.sha256(os.path.abspath(target_p).encode('utf-8')).hexdigest()[:24]\n"
+    "    key = hashlib.sha256(canon_target.encode('utf-8')).hexdigest()[:24]\n"
     "    fdir = os.path.join(root, key)\n"
     "    os.makedirs(fdir, mode=0o700, exist_ok=True)\n"
     "    return fdir, os.path.join(fdir, 'lock'), os.path.join(fdir, 'ver.json'), os.path.join(fdir, 'intent.json')\n"
@@ -213,24 +223,31 @@ _SANDBOX_FENCE_HELPERS = (
     "            _unlink_quiet(os.path.join(fdir, name))\n"
     "    except OSError:\n"
     "        pass\n"
-    "def _pick_out_of_ws_stage_dir(fdir, parent, extra_stage_dir=''):\n"
-    "    parent_real = os.path.realpath(parent)\n"
+    "def _pick_out_of_ws_stage_dir(fdir, parent, extra_stage_dir='', ws_root=''):\n"
+    "    parent_real = os.path.realpath(os.path.abspath(parent))\n"
     "    parent_dev = os.stat(parent_real).st_dev\n"
-    "    ws_guard = os.path.dirname(parent_real) if os.path.basename(parent_real) == 'conversations' else parent_real\n"
+    "    guards = [parent_real]\n"
+    "    if os.path.basename(parent_real) == 'conversations':\n"
+    "        guards.append(os.path.dirname(parent_real))\n"
+    "    if ws_root:\n"
+    "        guards.append(os.path.realpath(os.path.abspath(ws_root)))\n"
     "    def _outside(cand):\n"
-    "        cr = os.path.realpath(cand)\n"
-    "        if cr == parent_real or cr.startswith(parent_real + os.sep):\n"
-    "            return False\n"
-    "        if ws_guard and (cr == ws_guard or cr.startswith(ws_guard + os.sep)):\n"
-    "            return False\n"
+    "        cr = os.path.realpath(os.path.abspath(cand))\n"
+    "        for g in guards:\n"
+    "            if g and (cr == g or cr.startswith(g + os.sep)):\n"
+    "                return False\n"
     "        return True\n"
     "    uid = os.getuid() if hasattr(os, 'getuid') else 0\n"
-    "    candidates = [fdir]\n"
+    "    candidates = []\n"
+    "    env_stage = os.environ.get('DALTON_DIGEST_TARGET_STAGE_DIR', '').strip()\n"
+    "    if env_stage:\n"
+    "        candidates.append(env_stage)\n"
     "    if extra_stage_dir:\n"
     "        candidates.append(extra_stage_dir)\n"
+    "    candidates.append(fdir)\n"
     "    home_dir = os.path.expanduser('~')\n"
     "    if home_dir and home_dir != '~':\n"
-    "        candidates.append(os.path.join(home_dir, f'.dalton-digest-stage-{uid}'))\n"
+    "        candidates.append(os.path.join(os.path.realpath(home_dir), f'.dalton-digest-stage-{uid}'))\n"
     "    for cand in candidates:\n"
     "        try:\n"
     "            if not os.path.isdir(cand):\n"
@@ -241,7 +258,8 @@ _SANDBOX_FENCE_HELPERS = (
     "                return cand\n"
     "        except OSError:\n"
     "            continue\n"
-    "    return fdir\n"
+    "    sys.stdout.write(f'DIGEST_STAGE_DIR_UNAVAILABLE: {parent_real}\\n')\n"
+    "    sys.exit(44)\n"
     "class _PostReplaceStaleError(Exception):\n"
     "    pass\n"
     "class _PostReplaceVerifyError(Exception):\n"
@@ -255,14 +273,14 @@ _SANDBOX_FENCE_HELPERS = (
     "        _fsync_dir(parent)\n"
     "    except OSError:\n"
     "        pass\n"
-    "def _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir=''):\n"
+    "def _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir='', ws_root=''):\n"
     "    parent = os.path.dirname(target) or '.'\n"
     "    base = os.path.basename(target)\n"
     "    if hashlib.sha256(raw).hexdigest() != expected_sha:\n"
     "        sys.stdout.write('DIGEST_VERIFY_FAILED_DIRTY\\n')\n"
     "        sys.exit(43)\n"
     "    os.makedirs(parent, exist_ok=True)\n"
-    "    stage_parent = _pick_out_of_ws_stage_dir(fdir, parent, extra_stage_dir)\n"
+    "    stage_parent = _pick_out_of_ws_stage_dir(fdir, parent, extra_stage_dir, ws_root)\n"
     "    pub_tmp = os.path.join(stage_parent, f'.pub.{my_ver}.{my_gen}.{os.getpid()}.tmp')\n"
     "    backup_path = None\n"
     "    had_prior = os.path.exists(target)\n"
@@ -328,8 +346,11 @@ _SANDBOX_PUBLISH_INLINE_SCRIPT = (
     + _SANDBOX_FENCE_HELPERS
     + "target, b64_zpayload, expected_sha = sys.argv[1], sys.argv[2], sys.argv[3]\n"
     "my_ver, my_gen = int(sys.argv[4]), int(sys.argv[5])\n"
+    "fence_root = sys.argv[6] if len(sys.argv) > 6 else ''\n"
+    "extra_stage_dir = sys.argv[7] if len(sys.argv) > 7 else ''\n"
+    "ws_root = sys.argv[8] if len(sys.argv) > 8 else ''\n"
     "raw = zlib.decompress(base64.b64decode(b64_zpayload.encode('ascii')))\n"
-    "fdir, lock_path, ver_path, intent_path = _fence_paths(target)\n"
+    "fdir, lock_path, ver_path, intent_path = _fence_paths(target, fence_root)\n"
     "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
     "try:\n"
     "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
@@ -337,7 +358,7 @@ _SANDBOX_PUBLISH_INLINE_SCRIPT = (
     "    if my_ver < cur_ver or my_gen < cur_gen:\n"
     "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
     "        sys.exit(42)\n"
-    "    _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path)\n"
+    "    _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir, ws_root)\n"
     "finally:\n"
     "    try:\n"
     "        fcntl.flock(lfd, fcntl.LOCK_UN)\n"
@@ -351,7 +372,8 @@ _SANDBOX_PUBLISH_CHUNK_SCRIPT = (
     + _SANDBOX_FENCE_HELPERS
     + "target, stage_name, mode_flag, b64_cchunk = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
     "my_ver, my_gen = int(sys.argv[5]), int(sys.argv[6])\n"
-    "fdir, lock_path, ver_path, intent_path = _fence_paths(target)\n"
+    "fence_root = sys.argv[7] if len(sys.argv) > 7 else ''\n"
+    "fdir, lock_path, ver_path, intent_path = _fence_paths(target, fence_root)\n"
     "stage_path = os.path.join(fdir, stage_name)\n"
     "cchunk = base64.b64decode(b64_cchunk.encode('ascii'))\n"
     "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
@@ -381,8 +403,11 @@ _SANDBOX_PUBLISH_COMMIT_SCRIPT = (
     + _SANDBOX_FENCE_HELPERS
     + "target, stage_name, expected_sha, b64_key = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
     "my_ver, my_gen = int(sys.argv[5]), int(sys.argv[6])\n"
+    "fence_root = sys.argv[7] if len(sys.argv) > 7 else ''\n"
+    "extra_stage_dir = sys.argv[8] if len(sys.argv) > 8 else ''\n"
+    "ws_root = sys.argv[9] if len(sys.argv) > 9 else ''\n"
     "enc_key = base64.b64decode(b64_key.encode('ascii'))\n"
-    "fdir, lock_path, ver_path, intent_path = _fence_paths(target)\n"
+    "fdir, lock_path, ver_path, intent_path = _fence_paths(target, fence_root)\n"
     "stage_path = os.path.join(fdir, stage_name)\n"
     "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
     "try:\n"
@@ -395,7 +420,7 @@ _SANDBOX_PUBLISH_COMMIT_SCRIPT = (
     "    with open(stage_path, 'rb') as sfh:\n"
     "        cipher_bytes = sfh.read()\n"
     "    raw = _xor_stream(cipher_bytes, enc_key)\n"
-    "    _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path)\n"
+    "    _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir, ws_root)\n"
     "    _unlink_quiet(stage_path)\n"
     "except SystemExit:\n"
     "    _unlink_quiet(stage_path)\n"
@@ -415,8 +440,10 @@ _HOST_PUBLISH_FROM_STAGE_SCRIPT = (
     _SANDBOX_FENCE_HELPERS
     + "target, stage_path, expected_sha = sys.argv[1], sys.argv[2], sys.argv[3]\n"
     "my_ver, my_gen = int(sys.argv[4]), int(sys.argv[5])\n"
-    "extra_stage_dir = sys.argv[6] if len(sys.argv) > 6 else ''\n"
-    "fdir, lock_path, ver_path, intent_path = _fence_paths(target)\n"
+    "fence_root = sys.argv[6] if len(sys.argv) > 6 else ''\n"
+    "extra_stage_dir = sys.argv[7] if len(sys.argv) > 7 else ''\n"
+    "ws_root = sys.argv[8] if len(sys.argv) > 8 else ''\n"
+    "fdir, lock_path, ver_path, intent_path = _fence_paths(target, fence_root)\n"
     "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
     "try:\n"
     "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
@@ -426,7 +453,7 @@ _HOST_PUBLISH_FROM_STAGE_SCRIPT = (
     "        sys.exit(42)\n"
     "    with open(stage_path, 'rb') as sfh:\n"
     "        raw = sfh.read()\n"
-    "    _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir)\n"
+    "    _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir, ws_root)\n"
     "finally:\n"
     "    try:\n"
     "        fcntl.flock(lfd, fcntl.LOCK_UN)\n"
@@ -439,9 +466,10 @@ _SANDBOX_REMOVE_SCRIPT = (
     _SANDBOX_FENCE_HELPERS
     + "target = sys.argv[1]\n"
     "my_ver, my_gen = int(sys.argv[2]), int(sys.argv[3])\n"
+    "fence_root = sys.argv[4] if len(sys.argv) > 4 else ''\n"
     "parent = os.path.dirname(target) or '.'\n"
     "base = os.path.basename(target)\n"
-    "fdir, lock_path, ver_path, intent_path = _fence_paths(target)\n"
+    "fdir, lock_path, ver_path, intent_path = _fence_paths(target, fence_root)\n"
     "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
     "try:\n"
     "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
@@ -468,13 +496,59 @@ _SANDBOX_REMOVE_SCRIPT = (
 def _digest_stage_root() -> str:
     """Resolve backend-controlled private staging root under ``var/dalton/digest-stage``."""
     if isinstance(_DIGEST_STAGE_ROOT, str) and _DIGEST_STAGE_ROOT.strip():
-        return _DIGEST_STAGE_ROOT.rstrip("/")
+        return os.path.realpath(os.path.abspath(_DIGEST_STAGE_ROOT.rstrip("/")))
     env_var_dir = os.getenv("DALTON_BACKEND_VAR_DIR", "").strip()
     if env_var_dir:
-        return f"{env_var_dir.rstrip('/')}/digest-stage"
+        return os.path.realpath(os.path.abspath(f"{env_var_dir.rstrip('/')}/digest-stage"))
     from src.dalton.settings import REPO_ROOT
 
-    return str(REPO_ROOT / "var" / "dalton" / "digest-stage")
+    return os.path.realpath(os.path.abspath(str(REPO_ROOT / "var" / "dalton" / "digest-stage")))
+
+
+def _digest_fence_root() -> str:
+    """Resolve the fixed backend-controlled private lock & watermark root (independent of TMPDIR)."""
+    if isinstance(_DIGEST_FENCE_ROOT, str) and _DIGEST_FENCE_ROOT.strip():
+        return os.path.realpath(os.path.abspath(_DIGEST_FENCE_ROOT.rstrip("/")))
+    env_var_dir = os.getenv("DALTON_BACKEND_VAR_DIR", "").strip()
+    if env_var_dir:
+        return os.path.realpath(os.path.abspath(f"{env_var_dir.rstrip('/')}/digest-fence"))
+    from src.dalton.settings import REPO_ROOT
+
+    return os.path.realpath(os.path.abspath(str(REPO_ROOT / "var" / "dalton" / "digest-fence")))
+
+
+def _digest_target_stage_dir() -> str:
+    """Optional volume-local out-of-workspace private staging directory override."""
+    if isinstance(_DIGEST_TARGET_STAGE_DIR, str) and _DIGEST_TARGET_STAGE_DIR.strip():
+        return _DIGEST_TARGET_STAGE_DIR.strip()
+    return os.getenv("DALTON_DIGEST_TARGET_STAGE_DIR", "").strip()
+
+
+def _is_remote_sandbox_runtime(backend: Any) -> bool:
+    sandbox = getattr(backend, "sandbox", None)
+    runtime = getattr(sandbox, "runtime", None) if sandbox is not None else None
+    if runtime is None:
+        return False
+    cls_name = type(runtime).__name__
+    if cls_name == "LocalRuntime":
+        return False
+    if cls_name == "DockerRuntime" and getattr(runtime, "_dev_mode", False):
+        return False
+    return cls_name in {"SSHRuntime", "DockerRuntime", "DaytonaRuntime", "E2BRuntime"}
+
+
+def _sandbox_workspace_root(backend: Any) -> str:
+    sandbox = getattr(backend, "sandbox", None)
+    if sandbox is not None:
+        runtime = getattr(sandbox, "runtime", None)
+        if runtime is not None and getattr(runtime, "_dev_mode", False):
+            hwd = getattr(runtime, "_host_work_dir", None)
+            if isinstance(hwd, str) and hwd.strip():
+                return hwd.strip()
+        wd = getattr(sandbox, "working_dir", None) or getattr(sandbox, "_work_dir", None)
+        if isinstance(wd, str) and wd.strip():
+            return wd.strip()
+    return ""
 
 
 def _digest_stage_dir(
@@ -483,15 +557,14 @@ def _digest_stage_dir(
     *,
     workspace_id: str | None = None,
 ) -> str:
-    """Resolve a backend-controlled private staging & fence metadata directory.
-
-    Lives strictly on the backend container's local filesystem under
-    ``var/dalton/digest-stage/<hash>`` (or ``_DIGEST_STAGE_ROOT`` in tests),
-    created ``0o700`` so no sandbox container/runtime can read or tamper with
-    staged bodies or version-fence state (even when sandbox commands run as root).
-    """
-    _ = backend
-    norm = posixpath.normpath(target_path)
+    """Resolve a backend-controlled private staging directory keyed by canonical target path."""
+    host_bind = _resolve_host_bind_mount_target(backend, target_path) if backend is not None else None
+    if host_bind is not None:
+        norm = os.path.realpath(os.path.abspath(host_bind))
+    elif backend is None or not _is_remote_sandbox_runtime(backend):
+        norm = os.path.realpath(os.path.abspath(target_path))
+    else:
+        norm = posixpath.normpath(target_path)
     key_input = f"{workspace_id}:{norm}" if workspace_id else norm
     key = hashlib.sha256(key_input.encode("utf-8")).hexdigest()[:24]
     return f"{_digest_stage_root()}/{key}"
@@ -678,7 +751,7 @@ async def _exec_digest_sandbox_cmd(backend: Any, cmd: str) -> tuple[int, str]:
     return exit_code, output
 
 
-_HOST_PUBLISHER_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
+_HOST_PUBLISHER_ENV_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE")
 
 
 def _resolve_host_bind_mount_target(backend: Any, target_path: str) -> str | None:
@@ -747,9 +820,14 @@ def _raise_for_publish_outcome(
             f"(version={expected_version}, writer_gen={writer_gen})",
             file_dirty=False,
         )
+    if exit_code == 44 or "DIGEST_STAGE_DIR_UNAVAILABLE" in output:
+        raise RuntimeError(
+            f"DIGEST_STAGE_DIR_UNAVAILABLE: no same-filesystem out-of-workspace staging directory "
+            f"for {rel_path} during {action}"
+        )
     if exit_code != 0:
         raise RuntimeError(
-            f"Atomic digest {action} failed for {rel_path} (exit_code={exit_code}): {output.strip()[:300]}"
+            f"Atomic digest {action} failed for {rel_path} (exit_code={exit_code}): {output.strip()[-300:]}"
         )
 
 
@@ -777,9 +855,13 @@ async def _publish_final_bytes_to_sandbox(
     expected_sha = hashlib.sha256(md_bytes).hexdigest()
     ver_arg = str(int(expected_version))
     gen_arg = str(int(writer_gen))
+    ws_root_arg = _sandbox_workspace_root(backend)
+    target_stage_override = _digest_target_stage_dir()
 
     host_bind_target = _resolve_host_bind_mount_target(backend, target_path)
     if host_bind_target is not None and stage_path:
+        fence_root_arg = _digest_fence_root()
+        extra_stage_arg = target_stage_override or stage_dir_abs or ""
         exit_code, output = await _exec_isolated_host_publisher(
             _HOST_PUBLISH_FROM_STAGE_SCRIPT,
             [
@@ -788,7 +870,9 @@ async def _publish_final_bytes_to_sandbox(
                 expected_sha,
                 ver_arg,
                 gen_arg,
-                stage_dir_abs or "",
+                fence_root_arg,
+                extra_stage_arg,
+                ws_root_arg,
             ],
         )
         _raise_for_publish_outcome(
@@ -800,6 +884,9 @@ async def _publish_final_bytes_to_sandbox(
             writer_gen=writer_gen,
         )
         return
+
+    fence_root_arg = "" if _is_remote_sandbox_runtime(backend) else _digest_fence_root()
+    extra_stage_arg = target_stage_override if _is_remote_sandbox_runtime(backend) else (target_stage_override or stage_dir_abs or "")
 
     inline_b64 = base64.b64encode(zlib.compress(md_bytes, level=6)).decode("ascii")
     if len(inline_b64) <= _INLINE_DIGEST_B64_LIMIT:
@@ -813,6 +900,9 @@ async def _publish_final_bytes_to_sandbox(
                 shlex.quote(expected_sha),
                 shlex.quote(ver_arg),
                 shlex.quote(gen_arg),
+                shlex.quote(fence_root_arg),
+                shlex.quote(extra_stage_arg),
+                shlex.quote(ws_root_arg),
             ]
         )
         exit_code, output = await _exec_digest_sandbox_cmd(backend, cmd)
@@ -851,6 +941,7 @@ async def _publish_final_bytes_to_sandbox(
                 shlex.quote(b64_cchunk),
                 shlex.quote(ver_arg),
                 shlex.quote(gen_arg),
+                shlex.quote(fence_root_arg),
             ]
         )
         exit_code, output = await _exec_digest_sandbox_cmd(backend, chunk_cmd)
@@ -875,6 +966,9 @@ async def _publish_final_bytes_to_sandbox(
             shlex.quote(b64_key),
             shlex.quote(ver_arg),
             shlex.quote(gen_arg),
+            shlex.quote(fence_root_arg),
+            shlex.quote(extra_stage_arg),
+            shlex.quote(ws_root_arg),
         ]
     )
     exit_code, output = await _exec_digest_sandbox_cmd(backend, commit_cmd)
@@ -898,12 +992,14 @@ async def _publish_remove_to_sandbox(
 ) -> None:
     host_bind_target = _resolve_host_bind_mount_target(backend, target_path)
     if host_bind_target is not None:
+        fence_root_arg = _digest_fence_root()
         exit_code, output = await _exec_isolated_host_publisher(
             _SANDBOX_REMOVE_SCRIPT,
             [
                 host_bind_target,
                 str(int(expected_version)),
                 str(int(writer_gen)),
+                fence_root_arg,
             ],
         )
         _raise_for_publish_outcome(
@@ -916,6 +1012,7 @@ async def _publish_remove_to_sandbox(
         )
         return
 
+    fence_root_arg = "" if _is_remote_sandbox_runtime(backend) else _digest_fence_root()
     cmd = " ".join(
         [
             "python3",
@@ -924,6 +1021,7 @@ async def _publish_remove_to_sandbox(
             shlex.quote(target_path),
             shlex.quote(str(int(expected_version))),
             shlex.quote(str(int(writer_gen))),
+            shlex.quote(fence_root_arg),
         ]
     )
     exit_code, output = await _exec_digest_sandbox_cmd(backend, cmd)

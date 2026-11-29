@@ -189,6 +189,7 @@ def create_market_digest_tools() -> list[BaseTool]:
         execution_id = identity["automation_execution_id"]
         if parsed["action"] == "prepare":
             ingest_backend = get_dalton_mail_ingest_backend()
+            # Mode 1: legacy_gws — exact verbatim main-branch 2-key prepare path.
             if ingest_backend == "legacy_gws":
                 try:
                     status, payload = await _post_market_digest_prepare(
@@ -206,9 +207,58 @@ def create_market_digest_tools() -> list[BaseTool]:
                     return _refuse("host_unavailable", "The prepared batch could not be read.")
                 return _finish_prepare(status, payload, parsed, execution_id)
 
-            # Check & bind any reusable same-date/same-period prepared batch FIRST before
-            # requesting Feishu OAuth credentials, so disconnected owners can still reuse
-            # already-prepared research data, save, and finalize.
+            # Mode 2: shadow_compare / shadow_compare_user_only — Gmail production first,
+            # Feishu shadow scan second; never uses reuse_only and never blocks on token failure.
+            if ingest_backend in _GMAIL_PROD_SHADOW_BACKENDS:
+                mail_bundle: Mapping[str, Any] | None = None
+                shadow_failure: dict[str, Any] | None = None
+                try:
+                    mail_bundle = await build_market_digest_mail_bundle(
+                        identity=identity,
+                        period=parsed["period"],
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except MailExchangeError as exc:
+                    logger.warning(
+                        "market_digest_inputs shadow mail_bundle failed; continuing Gmail production: backend=%s code=%s",
+                        ingest_backend,
+                        exc.code,
+                    )
+                    shadow_failure = {
+                        "ingest_backend": ingest_backend,
+                        "reason": f"shadow_token_failed:{exc.code}",
+                    }
+                except Exception as exc:
+                    logger.warning(
+                        "market_digest_inputs shadow mail_bundle failed; continuing Gmail production: backend=%s err=%s",
+                        ingest_backend,
+                        type(exc).__name__,
+                    )
+                    shadow_failure = {
+                        "ingest_backend": ingest_backend,
+                        "reason": f"shadow_token_failed:{type(exc).__name__}",
+                    }
+                try:
+                    status, payload = await _post_market_digest_prepare(
+                        parsed,
+                        execution_id,
+                        mail_bundle=mail_bundle,
+                        shadow_failure=shadow_failure,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "market_digest_inputs host failed: %s",
+                        type(exc).__name__,
+                    )
+                    return _refuse("host_unavailable", "The prepared batch could not be read.")
+                return _finish_prepare(status, payload, parsed, execution_id)
+
+            # Mode 3: Feishu production modes — check & bind any reusable same-date/same-period
+            # prepared batch FIRST (`reuse_only=True`) before requesting Feishu OAuth credentials,
+            # so disconnected owners can still reuse already-prepared research data and finalize.
             try:
                 status, payload = await _post_market_digest_prepare(
                     parsed,
@@ -236,9 +286,6 @@ def create_market_digest_tools() -> list[BaseTool]:
             if not needs_fetch:
                 return _finish_prepare(status, payload, parsed, execution_id)
 
-            is_gmail_prod_shadow = ingest_backend in _GMAIL_PROD_SHADOW_BACKENDS
-            mail_bundle: Mapping[str, Any] | None = None
-            shadow_failure: dict[str, Any] | None = None
             try:
                 mail_bundle = await build_market_digest_mail_bundle(
                     identity=identity,
@@ -247,49 +294,26 @@ def create_market_digest_tools() -> list[BaseTool]:
             except asyncio.CancelledError:
                 raise
             except MailExchangeError as exc:
-                if is_gmail_prod_shadow:
-                    logger.warning(
-                        "market_digest_inputs shadow mail_bundle failed; continuing Gmail production: backend=%s code=%s",
-                        ingest_backend,
-                        exc.code,
-                    )
-                    shadow_failure = {
-                        "ingest_backend": ingest_backend,
-                        "reason": f"shadow_token_failed:{exc.code}",
-                    }
-                else:
-                    logger.error(
-                        "ALARM: market_digest_inputs mail_bundle refused: code=%s",
-                        exc.code,
-                    )
-                    return _refuse(exc.code, exc.message)
+                logger.error(
+                    "ALARM: market_digest_inputs mail_bundle refused: code=%s",
+                    exc.code,
+                )
+                return _refuse(exc.code, exc.message)
             except Exception as exc:
-                if is_gmail_prod_shadow:
-                    logger.warning(
-                        "market_digest_inputs shadow mail_bundle failed; continuing Gmail production: backend=%s err=%s",
-                        ingest_backend,
-                        type(exc).__name__,
-                    )
-                    shadow_failure = {
-                        "ingest_backend": ingest_backend,
-                        "reason": f"shadow_token_failed:{type(exc).__name__}",
-                    }
-                else:
-                    logger.warning(
-                        "market_digest_inputs mail_bundle failed: %s",
-                        type(exc).__name__,
-                    )
-                    return _refuse(
-                        "mail_bundle_unavailable",
-                        "Feishu mail credentials could not be prepared for this batch.",
-                    )
+                logger.warning(
+                    "market_digest_inputs mail_bundle failed: %s",
+                    type(exc).__name__,
+                )
+                return _refuse(
+                    "mail_bundle_unavailable",
+                    "Feishu mail credentials could not be prepared for this batch.",
+                )
 
             try:
                 status, payload = await _post_market_digest_prepare(
                     parsed,
                     execution_id,
                     mail_bundle=mail_bundle,
-                    shadow_failure=shadow_failure,
                 )
             except asyncio.CancelledError:
                 raise

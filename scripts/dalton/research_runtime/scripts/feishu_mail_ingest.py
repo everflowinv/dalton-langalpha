@@ -49,6 +49,8 @@ SHADOW_ONLY_LOOKBACK_1H_MS = 1 * 3600 * 1000
 TOP_JUNCTION_OVERLAP_10M_MS = 10 * 60 * 1000
 DEFAULT_MAX_TOP_PAGES = 25
 DEFAULT_MAX_BACKFILL_PAGES = 25
+DEFAULT_SHADOW_SCAN_TIMEOUT_SECONDS = 120.0
+DEFAULT_MAX_EXPIRED_PAGE_TOKEN_RETRIES = 3
 
 # Feishu cursor/page_token expiration codes (plus generic invalid page_token detection)
 _EXPIRED_PAGE_TOKEN_CODES: frozenset[int] = frozenset({1230005, 1230010, 99992402})
@@ -60,6 +62,10 @@ class EpochRevokedError(RuntimeError):
 
 class RetryableMessageError(RuntimeError):
     """Raised when a single Feishu message lacks parseable raw .eml, internal_date, or body."""
+
+
+class ShadowScanTimeoutError(TimeoutError):
+    """Raised when a shadow compare scan exceeds its overall deadline."""
 
 
 def utc_now_iso() -> str:
@@ -271,10 +277,14 @@ def ensure_dedupe_table(conn: sqlite3.Connection) -> None:
             body_sha256 TEXT,
             source_channel TEXT NOT NULL,
             source_msg_id TEXT,
-            ingested_at TEXT NOT NULL
+            ingested_at TEXT NOT NULL,
+            batch_id TEXT DEFAULT ''
         )
         """
     )
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(ingested_mail_dedupe)").fetchall()}
+    if "batch_id" not in cols:
+        conn.execute("ALTER TABLE ingested_mail_dedupe ADD COLUMN batch_id TEXT DEFAULT ''")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_ingested_mail_dedupe_rfc ON ingested_mail_dedupe(rfc_message_id)"
     )
@@ -283,6 +293,9 @@ def ensure_dedupe_table(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_ingested_mail_dedupe_gmail ON ingested_mail_dedupe(gmail_email_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ingested_mail_dedupe_batch ON ingested_mail_dedupe(batch_id)"
     )
     conn.commit()
 
@@ -338,6 +351,7 @@ def record_ingested_dedupe(
     body_sha256: str,
     source_channel: str,
     source_msg_id: str,
+    batch_id: str = "",
     commit: bool = True,
 ) -> None:
     if commit:
@@ -346,8 +360,8 @@ def record_ingested_dedupe(
         """
         INSERT OR IGNORE INTO ingested_mail_dedupe (
             dedupe_key, gmail_email_id, rfc_message_id, body_sha256,
-            source_channel, source_msg_id, ingested_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            source_channel, source_msg_id, ingested_at, batch_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             dedupe_key,
@@ -357,10 +371,58 @@ def record_ingested_dedupe(
             source_channel,
             source_msg_id,
             utc_now_iso(),
+            str(batch_id or "").strip(),
         ),
     )
     if commit:
         conn.commit()
+
+
+def rollback_candidate_gmail_dedupe(
+    conn: sqlite3.Connection,
+    *,
+    batch_id: str = "",
+    gmail_email_ids: Sequence[str] = (),
+    keep_email_ids: Sequence[str] | set[str] | frozenset[str] = (),
+    commit: bool = True,
+) -> int:
+    """Remove Gmail dedupe rows belonging to a rejected candidate snapshot.
+
+    Preserves any Gmail email ID already present in the accepted formal snapshot
+    (``keep_email_ids``) so already-published emails remain deduped while unpublished
+    emails from the rejected candidate are re-ingested on the next run.
+    """
+    ensure_dedupe_table(conn)
+    keep = {str(eid).strip() for eid in keep_email_ids if str(eid).strip()}
+    deleted = 0
+    bid = str(batch_id or "").strip()
+    if bid:
+        rows = conn.execute(
+            "SELECT dedupe_key, gmail_email_id, source_msg_id FROM ingested_mail_dedupe "
+            "WHERE source_channel = 'legacy_gws' AND batch_id = ?",
+            (bid,),
+        ).fetchall()
+        for row in rows:
+            dkey = str(row[0] or "")
+            gid = str(row[1] or "").strip()
+            smid = str(row[2] or "").strip()
+            if (gid and gid in keep) or (smid and smid in keep):
+                continue
+            cur = conn.execute("DELETE FROM ingested_mail_dedupe WHERE dedupe_key = ?", (dkey,))
+            deleted += int(cur.rowcount or 0)
+    for raw_gid in gmail_email_ids:
+        gid = str(raw_gid or "").strip()
+        if not gid or gid in keep:
+            continue
+        cur = conn.execute(
+            "DELETE FROM ingested_mail_dedupe "
+            "WHERE source_channel = 'legacy_gws' AND (gmail_email_id = ? OR source_msg_id = ?)",
+            (gid, gid),
+        )
+        deleted += int(cur.rowcount or 0)
+    if commit and deleted > 0:
+        conn.commit()
+    return deleted
 
 
 def _is_structured_gmail_404_payload(obj: Any) -> bool:
@@ -1053,6 +1115,7 @@ class FeishuMailProxyClient:
         except (TypeError, ValueError):
             self.bound_auth_epoch = 0
         self.bound_provider_account_id = str(descriptor.get("bound_provider_account_id") or "").strip()
+        self._deadline_monotonic: float | None = None
 
     def call(
         self,
@@ -1062,6 +1125,13 @@ class FeishuMailProxyClient:
         params: Mapping[str, Any] | None = None,
         timeout: float = 35.0,
     ) -> dict[str, Any]:
+        effective_timeout = float(timeout)
+        deadline = getattr(self, "_deadline_monotonic", None)
+        if deadline is not None:
+            remaining = float(deadline) - time.monotonic()
+            if remaining <= 0.0:
+                raise ShadowScanTimeoutError("shadow_scan_timeout")
+            effective_timeout = min(effective_timeout, remaining)
         req = {
             "session_secret": self.session_secret,
             "action": action,
@@ -1070,18 +1140,27 @@ class FeishuMailProxyClient:
         }
         raw_req = (json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8")
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
+        sock.settimeout(effective_timeout)
         try:
             sock.connect(self.socket_path)
             sock.sendall(raw_req)
             buf = bytearray()
             while True:
+                if deadline is not None:
+                    rem = float(deadline) - time.monotonic()
+                    if rem <= 0.0:
+                        raise ShadowScanTimeoutError("shadow_scan_timeout")
+                    sock.settimeout(min(effective_timeout, rem))
                 chunk = sock.recv(65536)
                 if not chunk:
                     break
                 buf.extend(chunk)
                 if b"\n" in chunk:
                     break
+        except TimeoutError as exc:
+            if deadline is not None and time.monotonic() >= float(deadline):
+                raise ShadowScanTimeoutError("shadow_scan_timeout") from exc
+            raise
         finally:
             sock.close()
         raw_line = bytes(buf).split(b"\n", 1)[0]
@@ -1418,12 +1497,22 @@ def scan_mailbox_folder(
     max_top_pages: int = DEFAULT_MAX_TOP_PAGES,
     max_backfill_pages: int = DEFAULT_MAX_BACKFILL_PAGES,
     on_message_id: Callable[[str], int | None],
+    deadline_monotonic: float | None = None,
+    max_expired_token_retries: int = DEFAULT_MAX_EXPIRED_PAGE_TOKEN_RETRIES,
 ) -> dict[str, Any]:
     """Run Segment 1 (top new mail) and Segment 2 (deep backfill) with independent page budgets.
 
     ``on_message_id(feishu_message_id)`` processes one message and returns its authoritative
     ``internal_date_ms`` (or ``None`` if fetch failed/retryable).
+    When ``deadline_monotonic`` is set, every list page, expired page-token retry, and message
+    callback counts against the overall deadline and raises ``ShadowScanTimeoutError`` on expiry.
     """
+    def _check_deadline() -> None:
+        if deadline_monotonic is not None and time.monotonic() >= float(deadline_monotonic):
+            raise ShadowScanTimeoutError("shadow_scan_timeout")
+
+    expired_token_limit = max(1, int(max_expired_token_retries))
+    _check_deadline()
     cursor = ledger.get_cursor(mailbox_key, folder_id)
     if cursor is None:
         cursor = ledger.upsert_cursor(
@@ -1467,28 +1556,37 @@ def scan_mailbox_folder(
         reached_floor = False
         last_next_tok: str | None = None
         last_has_more = False
+        expired_retries = 0
 
         while top_pages_used < max_top_pages:
+            _check_deadline()
             page = proxy.list_messages(
                 mailbox_key,
                 folder_id=folder_id,
                 page_size=20,
                 page_token=page_tok,
             )
+            _check_deadline()
             if page.get("_expired_page_token"):
+                expired_retries += 1
+                if expired_retries > expired_token_limit:
+                    raise RuntimeError("expired_page_token_retries_exhausted")
                 page_tok = None
                 continue
+            expired_retries = 0
             top_pages_used += 1
             msg_ids, next_tok, has_more = _extract_list_items(page)
             last_next_tok = next_tok
             last_has_more = has_more
 
             for mid in msg_ids:
+                _check_deadline()
                 if mid in seen_ids:
                     continue
                 seen_ids.add(mid)
                 listed_count += 1
                 msg_ts = on_message_id(mid)
+                _check_deadline()
                 if msg_ts is not None:
                     if candidate_wm_ms is None or msg_ts > candidate_wm_ms:
                         candidate_wm_ms = msg_ts
@@ -1548,25 +1646,33 @@ def scan_mailbox_folder(
         wave_top_max = candidate_wm_ms
         last_next_tok = None
         last_has_more = False
+        expired_retries = 0
 
         while top_pages_used < max_top_pages:
+            _check_deadline()
             page = proxy.list_messages(
                 mailbox_key,
                 folder_id=folder_id,
                 page_size=20,
                 page_token=page_tok,
             )
+            _check_deadline()
             if page.get("_expired_page_token"):
+                expired_retries += 1
+                if expired_retries > expired_token_limit:
+                    raise RuntimeError("expired_page_token_retries_exhausted")
                 # Expired top cursor -> restart from page 1 with the SAME fixed top_floor_ms
                 page_tok = None
                 sweeping_from_page_one = True
                 continue
+            expired_retries = 0
             top_pages_used += 1
             msg_ids, next_tok, has_more = _extract_list_items(page)
             last_next_tok = next_tok
             last_has_more = has_more
 
             for mid in msg_ids:
+                _check_deadline()
                 if mid in seen_ids:
                     known_ts = seen_ts.get(mid)
                     if known_ts is not None and known_ts < top_floor_ms:
@@ -1575,6 +1681,7 @@ def scan_mailbox_folder(
                 seen_ids.add(mid)
                 listed_count += 1
                 msg_ts = on_message_id(mid)
+                _check_deadline()
                 if msg_ts is not None:
                     seen_ts[mid] = msg_ts
                     # Only raise candidate ceiling from page-1 sweeps; resuming an older
@@ -1612,21 +1719,29 @@ def scan_mailbox_folder(
                     fresh_max = covered_ceiling
                     fresh_last_tok: str | None = None
                     fresh_has_more = False
+                    fresh_expired_retries = 0
                     while top_pages_used < max_top_pages:
+                        _check_deadline()
                         fpage = proxy.list_messages(
                             mailbox_key,
                             folder_id=folder_id,
                             page_size=20,
                             page_token=fresh_tok,
                         )
+                        _check_deadline()
                         if fpage.get("_expired_page_token"):
+                            fresh_expired_retries += 1
+                            if fresh_expired_retries > expired_token_limit:
+                                raise RuntimeError("expired_page_token_retries_exhausted")
                             fresh_tok = None
                             continue
+                        fresh_expired_retries = 0
                         top_pages_used += 1
                         f_ids, f_next, f_more = _extract_list_items(fpage)
                         fresh_last_tok = f_next
                         fresh_has_more = f_more
                         for mid in f_ids:
+                            _check_deadline()
                             if mid in seen_ids:
                                 known_ts = seen_ts.get(mid)
                                 if known_ts is not None:
@@ -1638,6 +1753,7 @@ def scan_mailbox_folder(
                             seen_ids.add(mid)
                             listed_count += 1
                             msg_ts = on_message_id(mid)
+                            _check_deadline()
                             if msg_ts is not None:
                                 seen_ts[mid] = msg_ts
                                 if msg_ts > fresh_max:
@@ -1699,23 +1815,31 @@ def scan_mailbox_folder(
         page_tok = backfill_tok
         bf_reached_floor = False
         fast_forward_mode = False
+        bf_expired_retries = 0
 
         while backfill_pages_used < max_backfill_pages and page_tok is not None:
+            _check_deadline()
             page = proxy.list_messages(
                 mailbox_key,
                 folder_id=folder_id,
                 page_size=20,
                 page_token=None if (fast_forward_mode and page_tok == "__FAST_FORWARD_START__") else page_tok,
             )
+            _check_deadline()
             if page.get("_expired_page_token"):
+                bf_expired_retries += 1
+                if bf_expired_retries > expired_token_limit:
+                    raise RuntimeError("expired_page_token_retries_exhausted")
                 # Expired cursor -> fast-forward from page 1 skipping committed message IDs
                 fast_forward_mode = True
                 page_tok = "__FAST_FORWARD_START__"
                 continue
+            bf_expired_retries = 0
             backfill_pages_used += 1
             msg_ids, next_tok, has_more = _extract_list_items(page)
 
             for mid in msg_ids:
+                _check_deadline()
                 if mid in seen_ids:
                     continue
                 if fast_forward_mode and ledger.is_committed(mailbox_key, mid):
@@ -1723,6 +1847,7 @@ def scan_mailbox_folder(
                 seen_ids.add(mid)
                 listed_count += 1
                 msg_ts = on_message_id(mid)
+                _check_deadline()
                 if msg_ts is not None and msg_ts < effective_floor:
                     bf_reached_floor = True
 

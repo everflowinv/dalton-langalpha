@@ -2385,7 +2385,6 @@ async def test_s2_r5_item3c_sandbox_intent_fence_survives_crash_after_file_mutat
     import os
     import shlex
     import sys
-    import tempfile
 
     from src.dalton.conversations import render as render_mod
 
@@ -2496,9 +2495,8 @@ async def test_s2_r5_item3c_sandbox_intent_fence_survives_crash_after_file_mutat
 
     rel_path = "conversations/2026-11-28.md"
     target_abs = _norm(rel_path)
-    uid = os.getuid() if hasattr(os, "getuid") else 0
-    fence_key = hashlib.sha256(os.path.abspath(target_abs).encode("utf-8")).hexdigest()[:24]
-    fence_dir = Path(tempfile.gettempdir()) / f".dalton-digest-fence-{uid}" / fence_key
+    fence_key = hashlib.sha256(os.path.realpath(os.path.abspath(target_abs)).encode("utf-8")).hexdigest()[:24]
+    fence_dir = Path(render_mod._digest_fence_root()) / fence_key
 
     upsert_spy = create_autospec(render_mod.bulk_upsert_files, return_value=None)
     del_spy = create_autospec(render_mod.delete_file_rows, return_value=None)
@@ -2619,7 +2617,6 @@ async def test_s2_r6_item6_chunked_publish_locked_and_no_readable_sandbox_temp_b
     """
     import hashlib
     import os
-    import tempfile
 
     from src.dalton.conversations import render as render_mod
 
@@ -2682,9 +2679,8 @@ async def test_s2_r6_item6_chunked_publish_locked_and_no_readable_sandbox_temp_b
 
     rel_path = "conversations/2026-11-29.md"
     target_abs = _norm(rel_path)
-    uid = os.getuid() if hasattr(os, "getuid") else 0
-    fence_key = hashlib.sha256(os.path.abspath(target_abs).encode("utf-8")).hexdigest()[:24]
-    fence_dir = Path(tempfile.gettempdir()) / f".dalton-digest-fence-{uid}" / fence_key
+    fence_key = hashlib.sha256(os.path.realpath(os.path.abspath(target_abs)).encode("utf-8")).hexdigest()[:24]
+    fence_dir = Path(render_mod._digest_fence_root()) / fence_key
 
     secret_body = "TOP_SECRET_UNPUBLISHED_CHUNKED_BODY_R6_ITEM6_UNIQUE_999"
     captured_cmds: list[str] = []
@@ -2756,7 +2752,6 @@ async def test_cutover_item4_large_publish_isolated_no_workspace_temp_plaintext(
     """
     import hashlib
     import os
-    import tempfile
 
     from src.dalton.conversations import render as render_mod
 
@@ -2770,9 +2765,8 @@ async def test_cutover_item4_large_publish_isolated_no_workspace_temp_plaintext(
 
     rel_path = "conversations/2026-11-29.md"
     target_abs = str(ws_root / rel_path)
-    uid = os.getuid() if hasattr(os, "getuid") else 0
-    fence_key = hashlib.sha256(os.path.abspath(target_abs).encode("utf-8")).hexdigest()[:24]
-    fence_dir = Path(tempfile.gettempdir()) / f".dalton-digest-fence-{uid}" / fence_key
+    fence_key = hashlib.sha256(os.path.realpath(os.path.abspath(target_abs)).encode("utf-8")).hexdigest()[:24]
+    fence_dir = Path(render_mod._digest_fence_root()) / fence_key
 
     def _norm(rel: str) -> str:
         return rel if rel.startswith("/") else str(ws_root / rel)
@@ -3319,23 +3313,25 @@ async def test_r2_render_delayed_stale_interleave_and_verify_failure_restores_ol
         assert [p.name for p in (ws_root / "conversations").iterdir()] == ["2026-11-29.md"]
 
         # 3. Post-replace stale watermark restores prior formal v2 file AND raises file_dirty=True!
+        fence_root_real = render_mod._digest_fence_root()
+
         async def _advance_watermark_after_replace(cmd: str) -> SimpleNamespace:
             if "_publish_bytes_locked" not in cmd or "DIGEST_CHUNK_OK" in cmd:
                 return await _run_real(cmd)
             argv = shlex.split(cmd)
             wrapper = (
-                "import hashlib, json, os, tempfile\n"
+                "import hashlib, json, os\n"
                 "_orig_replace = os.replace\n"
                 f"_watch_dst = {argv[3]!r}\n"
+                f"_fence_root = {fence_root_real!r}\n"
                 "_bumped = False\n"
                 "def _stale_after_replace(src, dst):\n"
                 "    global _bumped\n"
                 "    _orig_replace(src, dst)\n"
                 "    if dst == _watch_dst and not _bumped:\n"
                 "        _bumped = True\n"
-                "        uid = os.getuid() if hasattr(os, 'getuid') else 0\n"
-                "        key = hashlib.sha256(os.path.abspath(dst).encode('utf-8')).hexdigest()[:24]\n"
-                "        vp = os.path.join(tempfile.gettempdir(), f'.dalton-digest-fence-{uid}', key, 'ver.json')\n"
+                "        key = hashlib.sha256(os.path.realpath(os.path.abspath(dst)).encode('utf-8')).hexdigest()[:24]\n"
+                "        vp = os.path.join(_fence_root, key, 'ver.json')\n"
                 "        with open(vp, 'w', encoding='utf-8') as vf:\n"
                 "            vf.write(json.dumps({'ver': 99, 'gen': 99, 'op': 'publish', 'state': 'committed'}) + '\\n')\n"
                 "os.replace = _stale_after_replace\n"
@@ -3379,3 +3375,230 @@ def test_probe_parser_rejects_abbreviated_env_file_option() -> None:
     for abbreviated in ("--env", "--env-f"):
         with pytest.raises(SystemExit):
             parser.parse_args([abbreviated, "/nonexistent.env", "drain"])
+
+
+@pytest.mark.asyncio
+async def test_r3_render_canonical_lock_across_tmpdir_symlinks_and_cross_volume_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 (Codex lines 13-14):
+    1. Two backend processes with DIFFERENT `TMPDIR`, DIFFERENT `_DIGEST_STAGE_ROOT`, and
+       addressing the SAME target via a real path vs a symlink alias MUST share ONE canonical
+       lock & watermark in the fixed backend private fence directory (`_digest_fence_root`),
+       preventing stale overwrites and stale resurrections after revocation remove.
+    2. When NO out-of-workspace staging directory shares the target's filesystem (`st_dev`),
+       publishing (both small inline AND large chunked) MUST fail immediately with
+       `DIGEST_STAGE_DIR_UNAVAILABLE` without falling back to `fdir` (EXDEV) or the workspace;
+       once a volume-local out-of-workspace private staging dir is configured, publishing succeeds.
+    """
+    import shlex
+    import sys
+
+    from ptc_agent.core.sandbox.providers.docker import DockerRuntime
+    from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+    from src.dalton.conversations import render as render_mod
+
+    real_ws = tmp_path / "real_ws_bind"
+    real_ws.mkdir(parents=True)
+    alias_ws = tmp_path / "alias_ws_symlink"
+    alias_ws.symlink_to(real_ws)
+
+    fixed_fence_root = tmp_path / "fixed_backend_fence"
+    stage_a = tmp_path / "stage_proc_a"
+    stage_b = tmp_path / "stage_proc_b"
+    tmp_a = tmp_path / "tmpdir_a"
+    tmp_b = tmp_path / "tmpdir_b"
+    for d in (fixed_fence_root, stage_a, stage_b, tmp_a, tmp_b):
+        d.mkdir(parents=True)
+
+    monkeypatch.setattr(render_mod, "_DIGEST_FENCE_ROOT", str(fixed_fence_root))
+
+    upsert_spy = create_autospec(render_mod.bulk_upsert_files, return_value=None)
+    del_spy = create_autospec(render_mod.delete_file_rows, return_value=None)
+
+    def _make_guard(ver: int, gen: int) -> Any:
+        guard = create_autospec(purge_mod._DigestWriteGuard, instance=True)
+        guard.expected_version = ver
+        guard.writer_gen = gen
+        guard.verify_before_file_write.return_value = None
+
+        @asynccontextmanager
+        async def _tx(*, date_et: str = "") -> Any:
+            yield object()
+
+        guard.atomic_db_index_tx.side_effect = _tx
+        return guard
+
+    def _docker_be(host_ws_dir: Path) -> SandboxBackend:
+        rt = DockerRuntime(
+            container=object(),
+            runtime_id="docker-r3-alias",
+            working_dir="/home/workspace",
+            dev_mode=True,
+            host_work_dir=str(host_ws_dir),
+        )
+        sb = create_autospec(PTCSandbox, instance=True)
+        sb.runtime = rt
+        sb.working_dir = "/home/workspace"
+        sb._work_dir = "/home/workspace"
+        sb.config = SimpleNamespace(
+            filesystem=SimpleNamespace(allowed_directories=["/home/workspace", "/tmp"])
+        )
+        sb.normalize_path.side_effect = lambda p: p if p.startswith("/") else f"/home/workspace/{p.lstrip('/')}"
+        return SandboxBackend(sb, "/home/workspace")
+
+    rel_path = "conversations/2026-11-29.md"
+
+    with (
+        patch.object(render_mod, "bulk_upsert_files", upsert_spy),
+        patch.object(render_mod, "delete_file_rows", del_spy),
+    ):
+        # --- Part 1: Different TMPDIR + symlink alias share ONE canonical lock & watermark ---
+        be_real = _docker_be(real_ws)
+        be_alias = _docker_be(alias_ws)
+
+        monkeypatch.setenv("TMPDIR", str(tmp_b))
+        monkeypatch.setattr(render_mod, "_DIGEST_STAGE_ROOT", str(stage_b))
+        await render_mod.write_conversation_file_to_backend(
+            "ws-alias-r3",
+            rel_path,
+            "# V2_FROM_REAL_PATH\n",
+            backend=be_real,
+            write_guard=_make_guard(2, 2),
+            date_et="2026-11-29",
+        )
+        assert (real_ws / rel_path).read_text(encoding="utf-8") == "# V2_FROM_REAL_PATH\n"
+
+        # Process A uses DIFFERENT TMPDIR, DIFFERENT stage root, AND symlink alias path ->
+        # MUST hit the EXACT SAME canonical lock/watermark and reject stale v1!
+        monkeypatch.setenv("TMPDIR", str(tmp_a))
+        monkeypatch.setattr(render_mod, "_DIGEST_STAGE_ROOT", str(stage_a))
+        with pytest.raises(render_mod.StaleDigestWriteError) as exc_stale_alias:
+            await render_mod.write_conversation_file_to_backend(
+                "ws-alias-r3",
+                rel_path,
+                "# STALE_V1_VIA_SYMLINK_AND_OTHER_TMPDIR\n",
+                backend=be_alias,
+                write_guard=_make_guard(1, 1),
+                date_et="2026-11-29",
+            )
+        assert exc_stale_alias.value.file_dirty is False
+        assert (real_ws / rel_path).read_text(encoding="utf-8") == "# V2_FROM_REAL_PATH\n"
+
+        # Process B revokes & removes via symlink alias at v3 under tmp_b ->
+        # Process A cannot resurrect via real path at v2 under tmp_a!
+        monkeypatch.setenv("TMPDIR", str(tmp_b))
+        monkeypatch.setattr(render_mod, "_DIGEST_STAGE_ROOT", str(stage_b))
+        await render_mod.remove_conversation_file_from_backend(
+            "ws-alias-r3",
+            rel_path,
+            backend=be_alias,
+            write_guard=_make_guard(3, 3),
+            date_et="2026-11-29",
+        )
+        assert not (real_ws / rel_path).exists()
+
+        monkeypatch.setenv("TMPDIR", str(tmp_a))
+        monkeypatch.setattr(render_mod, "_DIGEST_STAGE_ROOT", str(stage_a))
+        with pytest.raises(render_mod.StaleDigestWriteError) as exc_resurrect:
+            await render_mod.write_conversation_file_to_backend(
+                "ws-alias-r3",
+                rel_path,
+                "# STALE_V2_RESURRECT_VIA_REAL_PATH\n",
+                backend=be_real,
+                write_guard=_make_guard(2, 2),
+                date_et="2026-11-29",
+            )
+        assert exc_resurrect.value.file_dirty is False
+        assert not (real_ws / rel_path).exists()
+        # Only ONE lock directory was created under fixed_fence_root (zero in tmp_a/tmp_b)!
+        assert len(list(fixed_fence_root.iterdir())) == 1
+        assert list(tmp_a.iterdir()) == []
+        assert list(tmp_b.iterdir()) == []
+
+        # --- Part 2: Cross-filesystem workspace fails closed with DIGEST_STAGE_DIR_UNAVAILABLE ---
+        xdev_ws = tmp_path / "xdev_mount_ws"
+        xdev_ws.mkdir(parents=True)
+        xdev_vol_stage = tmp_path / "xdev_vol_private_stage"
+        xdev_vol_stage.mkdir(parents=True)
+        xdev_ws_real = os.path.realpath(str(xdev_ws))
+        xdev_stage_real = os.path.realpath(str(xdev_vol_stage))
+
+        def _make_xdev_runner(allow_vol_stage: bool) -> Any:
+            async def _run_xdev(cmd: str) -> SimpleNamespace:
+                argv = shlex.split(cmd)
+                wrapper = (
+                    "import os\n"
+                    "_orig_stat = os.stat\n"
+                    f"_ws_r = {xdev_ws_real!r}\n"
+                    f"_vol_stage_r = {xdev_stage_real!r}\n"
+                    f"_allow_vol = {allow_vol_stage!r}\n"
+                    "class _FakeStat:\n"
+                    "    def __init__(self, st, dev):\n"
+                    "        self._st = st\n"
+                    "        self.st_dev = dev\n"
+                    "    def __getattr__(self, name):\n"
+                    "        return getattr(self._st, name)\n"
+                    "def _xdev_stat(p, *a, **kw):\n"
+                    "    st = _orig_stat(p, *a, **kw)\n"
+                    "    rp = os.path.realpath(os.path.abspath(str(p)))\n"
+                    "    if rp == _ws_r or rp.startswith(_ws_r + os.sep):\n"
+                    "        return _FakeStat(st, 999901)\n"
+                    "    if _allow_vol and (rp == _vol_stage_r or rp.startswith(_vol_stage_r + os.sep)):\n"
+                    "        return _FakeStat(st, 999901)\n"
+                    "    return _FakeStat(st, 111101)\n"
+                    "os.stat = _xdev_stat\n"
+                    + argv[2]
+                )
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-c",
+                    wrapper,
+                    *argv[3:],
+                    cwd=str(xdev_ws),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                out_b, err_b = await proc.communicate()
+                return SimpleNamespace(
+                    exit_code=int(proc.returncode or 0),
+                    output=(out_b + err_b).decode("utf-8", errors="replace"),
+                )
+
+            return _run_xdev
+
+        def _xdev_be(allow_vol_stage: bool) -> Any:
+            be = create_autospec(SandboxBackend, instance=True)
+            be.normalize_path.side_effect = lambda rel: rel if rel.startswith("/") else str(xdev_ws / rel)
+            be.aexecute.side_effect = _make_xdev_runner(allow_vol_stage)
+            return be
+
+        # 2a. Small inline payload on cross-volume mount WITHOUT same-fs stage dir -> fails closed!
+        monkeypatch.setattr(render_mod, "_INLINE_DIGEST_B64_LIMIT", 65536)
+        monkeypatch.setattr(render_mod, "_DIGEST_TARGET_STAGE_DIR", None)
+        with pytest.raises(RuntimeError, match="DIGEST_STAGE_DIR_UNAVAILABLE"):
+            await render_mod.write_conversation_file_to_backend(
+                "ws-xdev",
+                rel_path,
+                "# SMALL_INLINE_XDEV\n",
+                backend=_xdev_be(allow_vol_stage=False),
+                write_guard=_make_guard(1, 1),
+                date_et="2026-11-29",
+            )
+        # ZERO temp files in workspace and formal file untouched!
+        assert not (xdev_ws / rel_path).exists()
+        assert list((xdev_ws / "conversations").iterdir()) == []
+
+        # 2b. Once a same-filesystem out-of-workspace staging dir is configured -> succeeds!
+        monkeypatch.setattr(render_mod, "_DIGEST_TARGET_STAGE_DIR", str(xdev_vol_stage))
+        await render_mod.write_conversation_file_to_backend(
+            "ws-xdev",
+            rel_path,
+            "# SMALL_INLINE_XDEV_OK\n",
+            backend=_xdev_be(allow_vol_stage=True),
+            write_guard=_make_guard(1, 1),
+            date_et="2026-11-29",
+        )
+        assert (xdev_ws / rel_path).read_text(encoding="utf-8") == "# SMALL_INLINE_XDEV_OK\n"
+        assert [p.name for p in (xdev_ws / "conversations").iterdir()] == ["2026-11-29.md"]
