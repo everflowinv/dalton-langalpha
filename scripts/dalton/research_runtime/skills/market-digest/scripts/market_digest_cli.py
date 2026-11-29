@@ -21,13 +21,11 @@ import base64
 import email.utils
 import gc
 import json
-import mailbox
 import os
 import re
 import sqlite3
 import subprocess
 import sys
-import textwrap
 import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -1023,7 +1021,7 @@ def cmd_add_note(args, config):
                                       "ingested_at": store.now_iso()})
     output({"ok": True, "status": "added", "document_id": document_id, **plan,
             "embedding_model": config["embedding"]["model"], "image_ingestion": image_result,
-            "read": f"researchdata.research(route=\"sales-notes\", operation=\"read\", document=\"{document_id}\")"})
+            "read": f"dalton_sales_notes.read(document=\"{document_id}\")"})
 
 
 def cmd_backfill(args, config):

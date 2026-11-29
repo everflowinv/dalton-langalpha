@@ -243,6 +243,14 @@ def plugin_row_to_info(
     """
     manifest = row.get("manifest") or {}
     author = manifest.get("author") or {}
+    # DALTON-HOOK(deployment-credentials): strip query, fragment, and userinfo from projected URL source_ref
+    raw_source_ref = row.get("source_ref")
+    if isinstance(raw_source_ref, str) and "://" in raw_source_ref:
+        from src.server.services.plugins.fetch import strip_url_query_and_fragment
+
+        projected_source_ref: Optional[str] = strip_url_query_and_fragment(raw_source_ref)
+    else:
+        projected_source_ref = raw_source_ref
     return PluginInfo(
         name=row["name"],
         version=row.get("version"),
@@ -253,7 +261,7 @@ def plugin_row_to_info(
         license=manifest.get("license"),
         keywords=list(manifest.get("keywords") or []),
         source_type=row["source_type"],
-        source_ref=row.get("source_ref"),
+        source_ref=projected_source_ref,
         enabled=bool(row["enabled"]),
         icon_url=icon_url,
         installed_at=row.get("installed_at"),

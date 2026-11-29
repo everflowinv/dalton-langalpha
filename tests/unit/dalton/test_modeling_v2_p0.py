@@ -5171,6 +5171,7 @@ async def test_p0b_company_model_workflow_pass_two_fix_rounds_and_timeout_fallba
         "模型构建与落盘",
         "核验候选落盘",
         "一致预期对照",
+        "核验候选落盘",
         "模型本轮范围检查",
     ]
 
@@ -8742,6 +8743,10 @@ async def test_p0b_r4_real_workflow_resume_after_snapshot_and_inplace_rework_pre
                     found.append(rel)
         return sorted(found)
 
+    probe_results_run1: list[dict[str, Any]] = []
+    probe_results_run2: list[dict[str, Any]] = []
+    probe_sink_box: list[list[dict[str, Any]]] = [probe_results_run1]
+
     async def _aexec(cmd: str) -> Any:
         if "sha256sum -- " in cmd:
             tail = cmd.split("sha256sum -- ", 1)[1]
@@ -8752,6 +8757,12 @@ async def test_p0b_r4_real_workflow_resume_after_snapshot_and_inplace_rework_pre
                     return _NS(exit_code=1, output="")
                 lines.append(f"{mfp.file_sha256(p)}  {rel}")
             return _NS(exit_code=0, output="\n".join(lines) + "\n")
+        if "python3 -c " in cmd:
+            run_cmd = cmd.replace("python3 -c ", f"{_shlex.quote(sys.executable)} -c ", 1)
+            proc = subprocess.run(["bash", "-c", run_cmd], cwd=ws, capture_output=True, text=True, check=False)
+            if proc.returncode == 0 and proc.stdout.strip().startswith("{"):
+                probe_sink_box[0].append(json.loads(proc.stdout.strip().splitlines()[-1]))
+            return _NS(exit_code=proc.returncode, output=proc.stdout)
         return _NS(exit_code=1, output="")
 
     backend.aread_text.side_effect = _aread
@@ -8851,16 +8862,6 @@ async def test_p0b_r4_real_workflow_resume_after_snapshot_and_inplace_rework_pre
         return WorkflowDriver(spec), dispatched
 
     state_box: dict[str, str] = {}
-    probe_results_run1: list[dict[str, Any]] = []
-    probe_results_run2: list[dict[str, Any]] = []
-
-    def _run_real_probe(prompt: str) -> dict[str, Any]:
-        m = re.search(r"```bash\n(.*?)\n```", prompt, re.DOTALL)
-        assert m, f"Missing bash command block in prompt:\n{prompt}"
-        cmd = m.group(1).replace("python3 ", f"{sys.executable} ")
-        proc = subprocess.run(["bash", "-c", cmd], cwd=ws, capture_output=True, text=True, check=False)
-        assert proc.returncode == 0, f"Real probe failed: {proc.stdout}\n{proc.stderr}"
-        return json.loads(proc.stdout.strip())
 
     # --- RUN 1: Runs Prep -> Stage 2a (real model_edit v01->v02 H1) -> Stage 2b (real write-snapshot H1->H2
     #     + real in-place consensus rework H2->H3), then CRASHES before Stage 2b finishes! ---
@@ -8907,10 +8908,6 @@ async def test_p0b_r4_real_workflow_resume_after_snapshot_and_inplace_rework_pre
                 "model_sha256": state_box["h1"],
                 "recalc_status": "ok",
             }
-        if label == "核验候选落盘":
-            out = _run_real_probe(prompt)
-            probe_results_run1.append(out)
-            return out
         if label == "一致预期对照":
             # 1) Real write-snapshot (H1 -> H2)
             rc_s = mcons.main(
@@ -8947,9 +8944,11 @@ async def test_p0b_r4_real_workflow_resume_after_snapshot_and_inplace_rework_pre
 
     driver1, dispatched1 = _make_run_driver("run-r4-1", _run1_handler)
     await driver1.run()
-    assert len(probe_results_run1) == 1
+    assert len(probe_results_run1) == 2
     assert probe_results_run1[0]["run_matched"] is True
     assert probe_results_run1[0]["receipt_run_id"] == "run-r4-1"
+    assert probe_results_run1[1]["run_matched"] is True
+    assert probe_results_run1[1]["model_sha256"] == state_box["h3"]
     assert (ws / dump_rel / "consensus-snapshot-receipt.json").is_file()
     rcpt = json.loads((ws / dump_rel / "consensus-snapshot-receipt.json").read_text(encoding="utf-8"))
     assert rcpt["pre_snapshot_model_sha256"] == state_box["h1"]
@@ -8957,16 +8956,14 @@ async def test_p0b_r4_real_workflow_resume_after_snapshot_and_inplace_rework_pre
     assert len(rcpt.get("transitions") or []) >= 2
 
     # --- RUN 2 (REAL WORKFLOW RESUME): Replays Prep & Stage 2a without rebuilding! ---
+    assert "核验候选落盘" not in [lbl for lbl, _ in dispatched1]
+    probe_sink_box[0] = probe_results_run2
     run2_stage2b_prompts: list[str] = []
 
     def _run2_handler(label: str, prompt: str) -> Any:
         if label == "读取运行ID":
             prog_doc = json.loads((ws / r_rel / ".progress.json").read_text(encoding="utf-8"))
             return {"run_id": prog_doc["run_id"]}
-        if label == "核验候选落盘":
-            out = _run_real_probe(prompt)
-            probe_results_run2.append(out)
-            return out
         if label == "模型构建与落盘":
             raise AssertionError("Stage 2a MUST be replayed from journal + receipt, NEVER re-dispatched!")
         if label == "一致预期对照":
@@ -9029,10 +9026,13 @@ async def test_p0b_r4_real_workflow_resume_after_snapshot_and_inplace_rework_pre
     await driver2.run()
 
     dispatched2_labels = [lbl for lbl, _ in dispatched2]
-    assert len(probe_results_run2) == 1
-    assert probe_results_run2[0]["run_matched"] is True, probe_results_run2[0]
-    assert probe_results_run2[0]["receipt_run_id"] == "run-r4-1"
-    assert probe_results_run2[0]["model_sha256"] == state_box["h3"]
+    cand_probes_run2 = [p for p in probe_results_run2 if p.get("ledger_matched") is None]
+    ledger_probes_run2 = [p for p in probe_results_run2 if p.get("ledger_matched") is not None]
+    assert len(cand_probes_run2) == 2
+    assert all(p["run_matched"] is True for p in cand_probes_run2), cand_probes_run2
+    assert cand_probes_run2[0]["receipt_run_id"] == "run-r4-1"
+    assert cand_probes_run2[-1]["model_sha256"] == state_box["h3"]
+    assert len(ledger_probes_run2) >= 1 and ledger_probes_run2[-1]["ledger_matched"] is True
     assert "建模准备" not in dispatched2_labels, "Prep should replay"
     assert "模型构建与落盘" not in dispatched2_labels, "Stage 2a MUST replay via receipt chain!"
     assert "一致预期对照" in dispatched2_labels
@@ -9974,6 +9974,7 @@ async def test_p0b_r6_1_per_edit_staging_and_run_id_bound_publish_receipt_blocks
                 output_path=v3,
                 workspace_dir=ws,
                 fingerprint=fp_v2,
+                coord_map_out=ws / r_rel / "model_dump" / "coord_map.json",
                 skip_recalc=True,
                 run_id="run-r6-A",
             )
@@ -10744,7 +10745,8 @@ async def test_p0b_r7_1_candidate_requires_current_run_receipt_and_run_id_retry(
     v1_sha = _write_simple_valid_model(v1)
     fp_v1 = mfp.build_fingerprint(v1, ticker="PDD")
 
-    # Run A legitimately publishes v02 with run_id="run-r7-A" (writes real .publish-receipt.json)
+    cm_r7 = ws / r_rel / "model_dump" / "coord_map.json"
+    # Run A legitimately publishes v02 with run_id="run-r7-A" (writes real .publish-receipt.json + coord_map.json)
     res_a = medit.apply_edit_plan(
         baseline_path=v1,
         ticker="PDD",
@@ -10752,10 +10754,12 @@ async def test_p0b_r7_1_candidate_requires_current_run_receipt_and_run_id_retry(
         output_path=v2,
         workspace_dir=ws,
         fingerprint=fp_v1,
+        coord_map_out=cm_r7,
         skip_recalc=True,
         run_id="run-r7-A",
     )
     v2_sha_a = res_a["candidate_sha256"]
+    cm_r7_a_bytes = cm_r7.read_bytes()
 
     # Run C legitimately publishes v03 with run_id="run-r7-C"
     res_c = medit.apply_edit_plan(
@@ -10765,6 +10769,7 @@ async def test_p0b_r7_1_candidate_requires_current_run_receipt_and_run_id_retry(
         output_path=v3,
         workspace_dir=ws,
         fingerprint=fp_v1,
+        coord_map_out=cm_r7,
         skip_recalc=True,
         run_id="run-r7-C",
     )
@@ -10915,14 +10920,14 @@ async def test_p0b_r7_1_candidate_requires_current_run_receipt_and_run_id_retry(
     spec_host_c.log.side_effect = lambda _m: None
     out_c = await run_workflow_script(cm_script, cm_params, spec_host_c, WorkflowLimits(memory_limit_mb=64, cpu_budget_s=10.0))
     assert out_c.status == "completed", out_c.error
-    assert len(probes_c) == 2
-    assert probes_c[0]["run_matched"] is True  # initial v03 matched run-r7-C
-    assert probes_c[1]["run_matched"] is False and probes_c[1]["receipt_run_id"] == "run-r7-A"  # fix v02 rejected
+    assert len(probes_c) == 3
+    assert all(p["run_matched"] is True and p["path"] == "model/PDD-model-v03.xlsx" for p in probes_c)
     assert out_c.result["candidate_path"] == "model/PDD-model-v03.xlsx"
     assert "fix" in out_c.result["failed_stages"]
     assert fb_prompts_c and '--candidate "model/PDD-model-v03.xlsx"' in fb_prompts_c[0]
 
     # --- Case 3a: Reading run_id fails once then succeeds on retry -> adopts verified Run A candidate ---
+    cm_r7.write_bytes(cm_r7_a_bytes)
     rid_calls_retry = {"n": 0}
     spec_host_retry = create_autospec(WorkflowHost, instance=True)
 
@@ -11268,6 +11273,8 @@ async def test_p0b_r8_1_resume_chain_receipt_adoption_and_fresh_dispatch_strictn
                         found.append(rel)
             return sorted(found)
 
+        probe_sink_box: list[list[dict[str, Any]]] = [[]]
+
         async def _aexec(cmd: str) -> Any:
             if "sha256sum -- " in cmd:
                 tail = cmd.split("sha256sum -- ", 1)[1]
@@ -11278,13 +11285,19 @@ async def test_p0b_r8_1_resume_chain_receipt_adoption_and_fresh_dispatch_strictn
                         return _NS(exit_code=1, output="")
                     lines.append(f"{mfp.file_sha256(p)}  {rel}")
                 return _NS(exit_code=0, output="\n".join(lines) + "\n")
+            if "python3 -c " in cmd:
+                run_cmd = cmd.replace("python3 -c ", f"{_shlex.quote(sys.executable)} -c ", 1)
+                proc = subprocess.run(["bash", "-c", run_cmd], cwd=ws, capture_output=True, text=True, check=False)
+                if proc.returncode == 0 and proc.stdout.strip().startswith("{"):
+                    probe_sink_box[0].append(json.loads(proc.stdout.strip().splitlines()[-1]))
+                return _NS(exit_code=proc.returncode, output=proc.stdout)
             return _NS(exit_code=1, output="")
 
         backend.aread_text.side_effect = _aread
         backend.awrite_text.side_effect = _awrite
         backend.aglob_paths.side_effect = _aglob
         backend.aexecute.side_effect = _aexec
-        return ws, r_rel, dump_rel, base_p, base_sha, cand_p, cand_rel, cm_p, cm_rel, fp_rel, cons_rel, cons_p, backend
+        return ws, r_rel, dump_rel, base_p, base_sha, cand_p, cand_rel, cm_p, cm_rel, fp_rel, cons_rel, cons_p, backend, probe_sink_box
 
     def _run_real_probe(ws: Path, prompt: str) -> dict[str, Any]:
         m = re.search(r"```bash\n(.*?)\n```", prompt, re.DOTALL)
@@ -11388,11 +11401,12 @@ async def test_p0b_r8_1_resume_chain_receipt_adoption_and_fresh_dispatch_strictn
     # --- Case 1 & 2: Multi-hop resume (Run 1 publishes v02 & writes snapshot, crashes;
     #     Run 2 replays Stage 2a & crashes in Stage 2b; Run 3 resumes from Run 2 ->
     #     traces Run 3 -> Run 2 -> Run 1, adopts Run 1's receipt, delivers normally!) ---
-    ws, r_rel, dump_rel, base_p, base_sha, cand_p, cand_rel, cm_p, cm_rel, fp_rel, cons_rel, cons_p, backend = _setup_ws(
+    ws, r_rel, dump_rel, base_p, base_sha, cand_p, cand_rel, cm_p, cm_rel, fp_rel, cons_rel, cons_p, backend, probe_sink_m = _setup_ws(
         "ws_r8_multihop"
     )
     base_rel = "model/PDD-model-v01.xlsx"
     probes_m: list[dict[str, Any]] = []
+    probe_sink_m[0] = probes_m
 
     def _h_r1(lbl: str, prompt: str) -> Any:
         if lbl == "建模准备":
@@ -11524,7 +11538,10 @@ async def test_p0b_r8_1_resume_chain_receipt_adoption_and_fresh_dispatch_strictn
     )
     await d3.run()
     assert "模型构建与落盘" not in disp3
-    assert probes_m[-1]["run_matched"] is True and probes_m[-1]["receipt_run_id"] == "run-r8-m1"
+    cand_probes_m = [p for p in probes_m if p.get("ledger_matched") is None]
+    ledger_probes_m = [p for p in probes_m if p.get("ledger_matched") is not None]
+    assert cand_probes_m[-1]["run_matched"] is True and cand_probes_m[-1]["receipt_run_id"] == "run-r8-m1"
+    assert len(ledger_probes_m) >= 1 and ledger_probes_m[-1]["ledger_matched"] is True
     res3 = json.loads((ws / ".agents/threads/88888888/workflows/run-r8-m3/result.json").read_text(encoding="utf-8"))
     assert res3["ok"] is True and res3["candidate_path"] == cand_rel
     vd3 = mchk.verify_done(
@@ -11537,10 +11554,11 @@ async def test_p0b_r8_1_resume_chain_receipt_adoption_and_fresh_dispatch_strictn
     assert vd3["ok"] is True, vd3["errors"]
 
     # --- Case 3: Fresh dispatch on a resumed run returning success JSON pointing to ancestor's receipt -> REJECTED! ---
-    ws_f, r_f, dump_f, base_pf, base_shaf, cand_pf, cand_relf, cm_pf, cm_relf, fp_relf, cons_relf, _, backend_f = _setup_ws(
+    ws_f, r_f, dump_f, base_pf, base_shaf, cand_pf, cand_relf, cm_pf, cm_relf, fp_relf, cons_relf, _, backend_f, probe_sink_f = _setup_ws(
         "ws_r8_fresh_strict"
     )
     probes_f: list[dict[str, Any]] = []
+    probe_sink_f[0] = probes_f
 
     def _h_f1(lbl: str, prompt: str) -> Any:
         if lbl == "建模准备":
@@ -11575,13 +11593,14 @@ async def test_p0b_r8_1_resume_chain_receipt_adoption_and_fresh_dispatch_strictn
                 progress_path=ws_f / r_f / ".progress.json",
             )
             return RuntimeError("stage2a crashed after publishing")
-        if lbl == "核验候选落盘":
+        if lbl in ("核验候选落盘", "一致预期对照", "模型本轮范围检查", "写入降级账本"):
             # Interrupt Run 1 right away before Stage 2b
             return RuntimeError("run1 interrupted")
         raise AssertionError(lbl)
 
     df1, _ = _make_driver(backend_f, r_f, base_rel, "run-r8-f1", _h_f1)
     await df1.run()
+    probes_f.clear()
 
     def _h_f2(lbl: str, prompt: str) -> Any:
         if lbl == "读取运行ID":
@@ -11619,6 +11638,7 @@ async def test_p0b_r8_1_resume_chain_receipt_adoption_and_fresh_dispatch_strictn
     rcpt_doc["run_id"] = "run-unrelated-outsider"
     rcpt_p.write_text(json.dumps(rcpt_doc, indent=2), encoding="utf-8")
     probes_foreign: list[dict[str, Any]] = []
+    probe_sink_m[0] = probes_foreign
 
     def _h_r4(lbl: str, prompt: str) -> Any:
         if lbl == "读取运行ID":
@@ -12081,8 +12101,20 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
     async def _aglob(pattern: str, _root: str = ".") -> list[str]:
         return sorted(str(p.relative_to(ws)) for p in ws.glob(pattern))
 
+    probes_a: list[dict[str, Any]] = []
+    probe_sink_box: list[list[dict[str, Any]]] = [probes_a]
+    probe_hook_box: list[Any] = [None]
+
     async def _aexec(cmd: str) -> Any:
-        proc = subprocess.run(["bash", "-c", cmd], cwd=ws, capture_output=True, text=True, check=False)
+        import shlex as _shlex_r9
+        run_cmd = cmd
+        if "python3 -c " in cmd:
+            if probe_hook_box[0] is not None:
+                await probe_hook_box[0]()
+            run_cmd = cmd.replace("python3 -c ", f"{_shlex_r9.quote(sys.executable)} -c ", 1)
+        proc = subprocess.run(["bash", "-c", run_cmd], cwd=ws, capture_output=True, text=True, check=False)
+        if "python3 -c " in cmd and proc.returncode == 0 and proc.stdout.strip().startswith("{"):
+            probe_sink_box[0].append(json.loads(proc.stdout.strip().splitlines()[-1]))
         return _NS(exit_code=proc.returncode, output=proc.stdout)
 
     backend.aread_text.side_effect = _aread
@@ -12204,7 +12236,6 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
     nomodel_started = asyncio.Event()
     modeled_done_prep = asyncio.Event()
     modeled_prompts: dict[str, str] = {}
-    probes_a: list[dict[str, Any]] = []
 
     def _review_pass() -> dict[str, Any]:
         return {
@@ -12394,8 +12425,11 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
     await asyncio.gather(drv_model_a.run(), drv_nomodel_b.run())
 
     assert "读取运行ID" not in disp_model_a
-    assert len(probes_a) == 1 and probes_a[0]["run_matched"] is True
-    assert probes_a[0]["receipt_run_id"] == "run-r9-model-A"
+    cand_probes_a = [p for p in probes_a if p.get("ledger_matched") is None]
+    ledger_probes_a = [p for p in probes_a if p.get("ledger_matched") is not None]
+    assert len(cand_probes_a) == 2 and all(p["run_matched"] is True for p in cand_probes_a)
+    assert cand_probes_a[0]["receipt_run_id"] == "run-r9-model-A"
+    assert len(ledger_probes_a) >= 1 and ledger_probes_a[-1]["ledger_matched"] is True
     prog_model_doc = json.loads((ws / shared_prog_rel).read_text(encoding="utf-8"))
     prog_nomodel_doc = json.loads((ws / nomodel_prog_rel).read_text(encoding="utf-8"))
     assert prog_model_doc["run_id"] == "run-r9-model-A" and prog_model_doc["status"] == "completed"
@@ -12413,8 +12447,20 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
     # holds a completely wrong run_id -> server-bound run_dir & resumed_from still replay
     # Stage 2a and validate ancestor receipt without reading .progress.json!
     probes_b: list[dict[str, Any]] = []
+    probe_sink_box[0] = probes_b
     nomodel_started_2 = asyncio.Event()
     modeled_done_probe_2 = asyncio.Event()
+
+    async def _clobber_before_probe_2() -> None:
+        await nomodel_started_2.wait()
+        # Overwrite shared .progress.json with wrong run_id right before deterministic probe!
+        (ws / shared_prog_rel).write_text(
+            json.dumps({"run_id": "run-wrong-clobbered", "resumed_from": None}),
+            encoding="utf-8",
+        )
+        modeled_done_probe_2.set()
+
+    probe_hook_box[0] = _clobber_before_probe_2
 
     async def _h_nomodel_2(lbl: str, prompt: str) -> Any:
         if lbl == "八节点评":
@@ -12483,8 +12529,11 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
 
     assert "模型构建与落盘" not in disp_model_res
     assert "读取运行ID" not in disp_model_res
-    assert len(probes_b) == 1 and probes_b[0]["run_matched"] is True
-    assert probes_b[0]["receipt_run_id"] == "run-r9-model-A"
+    cand_probes_b = [p for p in probes_b if p.get("ledger_matched") is None]
+    ledger_probes_b = [p for p in probes_b if p.get("ledger_matched") is not None]
+    assert len(cand_probes_b) == 2 and all(p["run_matched"] is True for p in cand_probes_b)
+    assert cand_probes_b[0]["receipt_run_id"] == "run-r9-model-A"
+    assert len(ledger_probes_b) >= 1 and ledger_probes_b[-1]["ledger_matched"] is True
     vd_b = mchk.verify_done(
         workspace_dir=ws,
         ticker="PDD",
@@ -13060,8 +13109,16 @@ async def test_p0b_r9_4_snapshot_receipt_crash_between_writes_and_resume_chain_v
     async def _aglob(pattern: str, _root: str = ".") -> list[str]:
         return sorted(str(p.relative_to(ws)) for p in ws.glob(pattern))
 
+    probe_sink_r94: list[list[dict[str, Any]]] = [[]]
+
     async def _aexec(cmd: str) -> Any:
-        proc = subprocess.run(["bash", "-c", cmd], cwd=ws, capture_output=True, text=True, check=False)
+        import shlex as _shlex_r94
+        run_cmd = cmd
+        if "python3 -c " in cmd:
+            run_cmd = cmd.replace("python3 -c ", f"{_shlex_r94.quote(sys.executable)} -c ", 1)
+        proc = subprocess.run(["bash", "-c", run_cmd], cwd=ws, capture_output=True, text=True, check=False)
+        if "python3 -c " in cmd and proc.returncode == 0 and proc.stdout.strip().startswith("{"):
+            probe_sink_r94[0].append(json.loads(proc.stdout.strip().splitlines()[-1]))
         return _NS(exit_code=proc.returncode, output=proc.stdout)
 
     backend.aread_text.side_effect = _aread
@@ -13247,6 +13304,7 @@ async def test_p0b_r9_4_snapshot_receipt_crash_between_writes_and_resume_chain_v
     pub_rcpt_p.write_text(json.dumps(rcpt_without_pt, indent=2), encoding="utf-8")
 
     probes_no_pt: list[dict[str, Any]] = []
+    probe_sink_r94[0] = probes_no_pt
 
     def _h_probe_only(lbl: str, prompt: str) -> Any:
         if lbl == "模型构建与落盘":
@@ -13264,12 +13322,13 @@ async def test_p0b_r9_4_snapshot_receipt_crash_between_writes_and_resume_chain_v
     )
     await d_no_pt.run()
     assert "模型构建与落盘" not in disp_no_pt
-    assert len(probes_no_pt) == 1
-    assert probes_no_pt[0]["run_matched"] is True and probes_no_pt[0]["model_sha256"] == post_sha
+    assert len(probes_no_pt) == 2
+    assert all(p["run_matched"] is True and p["model_sha256"] == post_sha for p in probes_no_pt)
 
     # Restore pending_transition to test full resume + retryable write-snapshot commit + delivery!
     pub_rcpt_p.write_text(json.dumps(rcpt_after_crash, indent=2), encoding="utf-8")
     probes_r2: list[dict[str, Any]] = []
+    probe_sink_r94[0] = probes_r2
 
     def _h_r2(lbl: str, prompt: str) -> Any:
         if lbl == "模型构建与落盘":
@@ -13327,7 +13386,10 @@ async def test_p0b_r9_4_snapshot_receipt_crash_between_writes_and_resume_chain_v
     )
     await d2.run()
     assert "模型构建与落盘" not in disp_r2
-    assert len(probes_r2) == 1 and probes_r2[0]["run_matched"] is True
+    cand_probes_r2 = [p for p in probes_r2 if p.get("ledger_matched") is None]
+    ledger_probes_r2 = [p for p in probes_r2 if p.get("ledger_matched") is not None]
+    assert len(cand_probes_r2) == 2 and all(p["run_matched"] is True for p in cand_probes_r2)
+    assert len(ledger_probes_r2) >= 1 and ledger_probes_r2[-1]["ledger_matched"] is True
     rcpt_committed = json.loads(pub_rcpt_p.read_text(encoding="utf-8"))
     assert rcpt_committed["run_id"] == "run-r9-snap1"
     assert rcpt_committed["candidate_sha256"] == mfp.file_sha256(cand_p)
@@ -13349,6 +13411,7 @@ async def test_p0b_r9_4_snapshot_receipt_crash_between_writes_and_resume_chain_v
     wb_tamper.save(cand_p)
     wb_tamper.close()
     tamper_probes: list[dict[str, Any]] = []
+    probe_sink_r94[0] = tamper_probes
 
     def _h_tamper(lbl: str, prompt: str) -> Any:
         if lbl == "模型构建与落盘":

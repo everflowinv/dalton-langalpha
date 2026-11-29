@@ -1267,6 +1267,25 @@ class DiskHost(ScriptedHost):
                 "remaining_issues_path": None,
                 "summary_10lines": f"{cand} pass",
             }
+        if label == "写入降级账本" and label not in self.by_label:
+            # lane 122: _mVerifyTerminalLedgerOnDisk enforces run_id and disk model_sha256 parity
+            m_led = re.search(r'"([^"]*model_dump/model-verification\.json)"', prompt)
+            m_rem = re.search(r'"([^"]*model_dump/remaining-issues\.md)"', prompt)
+            m_cand = re.search(r'--candidate "([^"]+)"', prompt)
+            m_rid = re.search(r'--run-id "([^"]+)"', prompt)
+            cand = m_cand.group(1) if m_cand else self._latest_disk_model()[0]
+            p = self.workspace / cand
+            sha = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else self._latest_disk_model()[1]
+            return {
+                "files": [
+                    m_led.group(1) if m_led else "model_dump/model-verification.json",
+                    m_rem.group(1) if m_rem else "model_dump/remaining-issues.md",
+                ],
+                "summary": "fallback ledger written",
+                "final_status": "delivered_with_open_issues",
+                "model_sha256": sha,
+                "run_id": m_rid.group(1) if m_rid else "run-disk-1",
+            }
         if label == "模型联动修订" and label not in self.by_label:
             self._rev_model_count += 1
             mode = self.revise_modes.get(f"修订 {self._rev_model_count}") or self.revise_modes.get(label) or "keep"
@@ -2810,34 +2829,34 @@ async def test_full_model_scan_failure_or_non_ok_checks_continues_to_draft(
     # Case 2: recalc_failed on readable candidate -> delivered_with_open_issues -> proceeds to draft
     ws2 = tmp_path / "case_recalc_failed"
     ws2.mkdir()
-    host2 = _fc_host(
-        ws2,
-        by_label={
-            "模型构建与落盘": {
-                "files": ["model/META-model-v01.xlsx"],
-                "summary": "recalc failed",
-                "candidate_path": "model/META-model-v01.xlsx",
-                "model_sha256": "a" * 64,
-                "recalc_status": "recalc_failed",
-            },
-            "模型本轮范围检查": {
-                "files": [
-                    "research/2026-10-23-fc/model_dump/model-check.md",
-                    "research/2026-10-23-fc/model_dump/model-verification.json",
-                    "research/2026-10-23-fc/model_dump/remaining-issues.md",
-                ],
-                "summary": "delivered with recalc_failed",
-                "readable": True,
-                "final_status": "delivered_with_open_issues",
-                "model_sha256": "a" * 64,
-                "actionable_count": 0,
-                "actionable_issues": [],
-                "missing_required_sheets": [],
-                "remaining_issues_path": "research/2026-10-23-fc/model_dump/remaining-issues.md",
-            },
-            "独立审稿": PASS,
+    # lane 122: match disk-verified model_sha256 in stubbed check output
+    host2 = _fc_host(ws2)
+    _, v01_sha = host2._latest_disk_model()
+    host2.by_label = {
+        "模型构建与落盘": {
+            "files": ["model/META-model-v01.xlsx"],
+            "summary": "recalc failed",
+            "candidate_path": "model/META-model-v01.xlsx",
+            "model_sha256": v01_sha,
+            "recalc_status": "recalc_failed",
         },
-    )
+        "模型本轮范围检查": {
+            "files": [
+                "research/2026-10-23-fc/model_dump/model-check.md",
+                "research/2026-10-23-fc/model_dump/model-verification.json",
+                "research/2026-10-23-fc/model_dump/remaining-issues.md",
+            ],
+            "summary": "delivered with recalc_failed",
+            "readable": True,
+            "final_status": "delivered_with_open_issues",
+            "model_sha256": v01_sha,
+            "actionable_count": 0,
+            "actionable_issues": [],
+            "missing_required_sheets": [],
+            "remaining_issues_path": "research/2026-10-23-fc/model_dump/remaining-issues.md",
+        },
+        "独立审稿": PASS,
+    }
     res2 = await _run("full-coverage", FC_PARAMS, host2)
     assert res2["ok"] is True, res2["incomplete"]
     assert res2["model_status"] == "delivered_with_open_issues"

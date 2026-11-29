@@ -441,7 +441,13 @@ def test_semi_rescue_alert_reads_sec_user_agent_from_config_and_container_env(
     """semi_rescue_alert reads DALTON_SEC_USER_AGENT from config/data_tasks.env, fails when missing, and container_runner forwards it."""
     ws = tmp_path / "semi_ws"
     (ws / "config").mkdir(parents=True)
-    for key in ("DALTON_SEC_USER_AGENT", "DALTON_DATA_TASK_SEC_USER_AGENT", "SEC_USER_AGENT", "DALTON_DATA_TASKS_CONFIG"):
+    for key in (
+        "DALTON_SEC_USER_AGENT",
+        "DALTON_DATA_TASK_SEC_USER_AGENT",
+        "SEC_USER_AGENT",
+        "EDGAR_IDENTITY",
+        "DALTON_DATA_TASKS_CONFIG",
+    ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("DALTON_DATA_TASK_WORKSPACE", str(ws))
 
@@ -498,7 +504,13 @@ def test_semi_rescue_alert_reads_sec_user_agent_from_config_and_container_env(
         command_argv=["python3", "scripts/semi_rescue_alert.py", "run", "--slot", "am", "--json"],
         path_map=build_path_map(host_var_dir=tmp_path / "var", backend_var_dir=tmp_path / "var"),
     )
-    assert "DALTON_SEC_USER_AGENT=ContainerBot sec@example.com" in cfg["Env"]
+    for sec_key in (
+        "SEC_USER_AGENT",
+        "EDGAR_IDENTITY",
+        "DALTON_SEC_USER_AGENT",
+        "DALTON_DATA_TASK_SEC_USER_AGENT",
+    ):
+        assert f"{sec_key}=ContainerBot sec@example.com" in cfg["Env"]
 
 
 def test_batch3_messages_targets_require_config_and_read_data_tasks_env(

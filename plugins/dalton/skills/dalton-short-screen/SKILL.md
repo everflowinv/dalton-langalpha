@@ -116,7 +116,7 @@ web_search(query='"{COMPANY}" executive departure OR "CFO change" OR "board chan
 | 投资者社区（StockTwits / HN / YouTube / 新闻） | `researchdata.community(route="last30days", operation="search", query="{COMPANY} {TICKER}", days=30, quick=True)` | 仅作近 30 天社区情绪与焦点证据 |
 | Reddit | **当前无通路** | 报告中**必须明写「Reddit 未覆盖」**，严禁伪造 UA/代理/cookie/RSS |
 | 新闻 / 监管 / 诉讼 / 做空报告 | `web_search(query='"{COMPANY}" ("SEC investigation" OR restatement OR whistleblower OR "auditor resigned" OR "short report")', start_date="<两年前>", end_date="<今天>")`<br>需要读报告或公告全文时调用 `WebFetch(url="<具体URL>", prompt="提取核心指控、诉讼进展或薪酬评价")` | 必须核对结果发布日期；所有 URL 均须来自搜索或工具返回 |
-| Guidepoint 专家访谈 | `researchdata.research(route="guidepoint", operation="search_library", query="{COMPANY} competitive position customer churn management execution", limit=8, params={"keywords": ["{TICKER}"]})` | 重点查客户流失/砍单、渠道压货、管理层与财务文化、份额变化；verbatim 引文 ≤20 词并附 `source_attribution.markdown`；无结果时放宽到行业/竞品查 1 次，仍无则写「Guidepoint 无覆盖」 |<!-- DALTON_CAP_ELSE -->- **数据源与检索方式（不绕过未覆盖平台）**：
+<!-- DALTON_CAP:guidepoint -->| Guidepoint 专家访谈 | `dalton_guidepoint.search_library(query="{COMPANY} competitive position customer churn management execution", limit=8, params={"keywords": ["{TICKER}"]})` | 重点查客户流失/砍单、渠道压货、管理层与财务文化、份额变化；verbatim 引文 ≤20 词并附 `source_attribution.markdown`；无结果时放宽到行业/竞品查 1 次，仍无则写「Guidepoint 无覆盖」 |<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->- **数据源与检索方式（不绕过未覆盖平台）**：
 
 | 来源 | 检索调用 | 关键规则 |
 |---|---|---|

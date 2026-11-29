@@ -208,9 +208,7 @@ web_search(query='"{COMPANY}" ("SEC investigation" OR restatement OR whistleblow
 
 <!-- DALTON_CAP:guidepoint -->### 5. Guidepoint 专家访谈
 ```python
-researchdata.research(
-    route="guidepoint",
-    operation="search_library",
+dalton_guidepoint.search_library(
     query="{COMPANY} competitive position customer churn management execution concerns",
     limit=8,
     params={"keywords": ["{TICKER}"]},

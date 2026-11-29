@@ -432,21 +432,21 @@ def _format_cooldown_refusal_message(  # DALTON-HOOK(antigravity-series)
     return format_quota_cooldown_message(label, expires_at)
 
 
-async def check_oauth_quota_cooldown(  # DALTON-HOOK(quota-exhaustion)
+async def check_oauth_quota_cooldown_info(  # DALTON-HOOK(subagent-quota-fallback)
     client: Any,
     *,
     model_name: str = "",
     user_id: str | None = None,
-) -> str | None:
-    """Return a pre-dispatch refusal message when an OAuth client is in Redis cooldown."""
+) -> tuple[str | None, str | None]:
+    """Return ``(refusal_message, reason)`` when an OAuth client is in Redis cooldown."""
     if client is None:
-        return None
+        return None, None
     from src.dalton.llm.oauth_refresh import oauth_rebuild_spec
 
     spec = oauth_rebuild_spec(client)
     billing = _stamped(client, "billing_type")
     if billing != "oauth" and spec is None:
-        return None
+        return None, None
     label = (
         model_name
         or (spec.model_name if spec is not None else "")
@@ -457,7 +457,7 @@ async def check_oauth_quota_cooldown(  # DALTON-HOOK(quota-exhaustion)
     )
     redis_key = quota_redis_key(label, client, user_id=user_id)
     if redis_key is None:
-        return None
+        return None, None
     try:
         from src.utils.cache.redis_cache import get_cache_client
 
@@ -468,16 +468,16 @@ async def check_oauth_quota_cooldown(  # DALTON-HOOK(quota-exhaustion)
             key=redis_key,
             error=str(err),
         )
-        return None
+        return None, None
     if not isinstance(data, dict):
-        return None
+        return None, None
     expires_at = data.get("expires_at")
     if isinstance(expires_at, (int, float)) and float(expires_at) <= time.time():
-        return None
+        return None, None
     # DALTON-HOOK(antigravity-series): honor the stored refusal classification verbatim
     # (never turn a recorded `rate_limited` cooldown into "订阅额度已用完").
     refusal_raw = data.get("refusal")
-    reason: str | None = None
+    reason: str | None = _extract_cooldown_record_reason(data)
     reset_at: float | int | None = expires_at
     if isinstance(refusal_raw, dict):
         raw_reason = refusal_raw.get("reason")
@@ -494,12 +494,28 @@ async def check_oauth_quota_cooldown(  # DALTON-HOOK(quota-exhaustion)
                 reset_at = None
     display = label or str(data.get("model") or "当前模型")
     shared_vendor = ":antigravity-oauth:vendor:" in redis_key
-    return _format_cooldown_refusal_message(
+    msg = _format_cooldown_refusal_message(
         display,
         reset_at,
         reason=reason,
         shared_antigravity_vendor=shared_vendor,
     )
+    return msg, reason
+
+
+async def check_oauth_quota_cooldown(  # DALTON-HOOK(quota-exhaustion)
+    client: Any,
+    *,
+    model_name: str = "",
+    user_id: str | None = None,
+) -> str | None:
+    """Return a pre-dispatch refusal message when an OAuth client is in Redis cooldown."""
+    msg, _reason = await check_oauth_quota_cooldown_info(
+        client,
+        model_name=model_name,
+        user_id=user_id,
+    )
+    return msg
 
 
 class _RemoteQuotaExhaustedError(RuntimeError):  # DALTON-HOOK(quota-exhaustion)

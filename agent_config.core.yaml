@@ -38,7 +38,7 @@ search_api: "tavily"
 x_search:
   enabled: false
 
-fetch_chain: ["inhouse"]
+fetch_chain: ["inhouse", "firecrawl"]
 
 crawler:
   browser_concurrency: 1

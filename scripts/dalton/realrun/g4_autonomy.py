@@ -402,6 +402,98 @@ def _signal_belongs_to_current_execution(
     return bool(sig_key and sig_key in preflight_signal_keys)
 
 
+def _read_research_host_token() -> str:
+    """Read `DALTON_RESEARCH_HOST_TOKEN` from env or `~/.config/dalton/research-host.env`."""
+    tok = os.environ.get("DALTON_RESEARCH_HOST_TOKEN", "").strip()
+    if tok:
+        return tok
+    env_path = Path.home() / ".config" / "dalton" / "research-host.env"
+    if env_path.is_file():
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == "DALTON_RESEARCH_HOST_TOKEN":
+                return v.strip().strip('"').strip("'")
+    return ""
+
+
+def _extract_mcp_candidates(
+    raw: dict[str, Any],
+    *,
+    label: str = "",
+    ticker: str = "",
+) -> list[dict[str, Any]]:
+    """Validate MCP tool-call response (`result.isError` and payload `ok`) and extract rows.
+
+    Raises RuntimeError on JSON-RPC error, `result.isError=true`, or payload `ok=false`
+    so upstream timeouts / connector failures are reported as errors rather than zero hits.
+    """
+    ctx = f" for {label} ticker={ticker}" if (label or ticker) else ""
+    if not isinstance(raw, dict) or "error" in raw:
+        raise RuntimeError(f"Internal literature JSON-RPC error{ctx}: {raw}")
+    result_obj = raw.get("result")
+    if not isinstance(result_obj, dict):
+        raise RuntimeError(f"Internal literature invalid MCP result{ctx}: {raw}")
+    if result_obj.get("isError") is True:
+        raise RuntimeError(
+            f"Internal literature MCP tool error (isError=true){ctx}: {result_obj}"
+        )
+    sc_root = result_obj.get("structuredContent")
+    if isinstance(sc_root, dict) and sc_root.get("ok") is False:
+        raise RuntimeError(
+            f"Internal literature MCP structuredContent ok=false{ctx}: "
+            f"{sc_root.get('error') or sc_root}"
+        )
+
+    out: list[dict[str, Any]] = []
+    content_list = result_obj.get("content") or []
+    for block in content_list:
+        if not isinstance(block, dict) or block.get("type") != "text":
+            continue
+        parsed = json.loads(block.get("text") or "{}")
+        if not isinstance(parsed, dict):
+            continue
+        if parsed.get("ok") is False:
+            raise RuntimeError(
+                f"Internal literature tool response ok=false{ctx}: "
+                f"{parsed.get('error') or parsed}"
+            )
+        nested_data = parsed.get("data")
+        sc_obj = nested_data.get("structuredContent") if isinstance(nested_data, dict) else None
+        sc_results = sc_obj.get("results") if isinstance(sc_obj, dict) else None
+        sc_data = sc_obj.get("data") if isinstance(sc_obj, dict) else None
+        nested_results = nested_data.get("results") if isinstance(nested_data, dict) else None
+        candidates = (
+            parsed.get("items")
+            or parsed.get("results")
+            or parsed.get("documents")
+            or sc_results
+            or sc_data
+            or nested_results
+            or (nested_data if isinstance(nested_data, list) else None)
+            or []
+        )
+        if isinstance(candidates, list):
+            for c in candidates:
+                if isinstance(c, dict):
+                    out.append(c)
+    if not out and isinstance(sc_root, dict):
+        root_candidates = (
+            sc_root.get("results")
+            or sc_root.get("items")
+            or sc_root.get("documents")
+            or (sc_root.get("data") if isinstance(sc_root.get("data"), list) else None)
+            or []
+        )
+        if isinstance(root_candidates, list):
+            for c in root_candidates:
+                if isinstance(c, dict):
+                    out.append(c)
+    return out
+
+
 def _check_live_internal_literature_today(
     client: RealRunHttpClient,
     *,
@@ -410,17 +502,23 @@ def _check_live_internal_literature_today(
     googl_watch_id: str,
     googl_ws_id: str,
     bridge_base_url: str = "http://127.0.0.1:8960",
+    research_host_base_url: str = "http://127.0.0.1:8951",
 ) -> dict[str, Any]:
-    """Check today's internal literature (using `Asia/Shanghai` `datetime` objects) via authenticated MCP bridge
-    and trigger internal probe when docs exist, scoping signal assertions strictly to the current execution (Review Item 9).
+    """Check today's internal literature (using `Asia/Shanghai` `datetime` objects) via the
+    split Batch 3b connectors (`dalton_sales_notes`, `dalton_guidepoint`) and the AlphaEngine
+    bridge route, and trigger internal probe when docs exist, scoping signal assertions
+    strictly to the current execution (Review Item 9).
     """
-    token = _read_bridge_token()
-    if not token:
+    bridge_token = _read_bridge_token()
+    if not bridge_token:
         raise RuntimeError(
             "DALTON_BRIDGE_TOKEN is missing (~/.config/dalton/researchdata-bridge.env or env); "
             "refusing to skip internal literature check silently (Review Item 9)."
         )
-    mcp_url = f"{bridge_base_url.rstrip('/')}/mcp/{token}"
+    host_token = _read_research_host_token() or bridge_token
+    host_base = os.environ.get("DALTON_RESEARCH_HOST_URL", research_host_base_url).rstrip("/")
+    bridge_mcp_url = f"{bridge_base_url.rstrip('/')}/mcp/{bridge_token}"
+    host_headers = {"Authorization": f"Bearer {host_token}", "Content-Type": "application/json"}
     now_shanghai = datetime.now(SHANGHAI_TZ)
     today_shanghai_date = now_shanghai.date()
     today_shanghai = today_shanghai_date.isoformat()
@@ -428,54 +526,74 @@ def _check_live_internal_literature_today(
 
     with httpx.Client(timeout=20.0, trust_env=False) as http_client:
         for ticker in ("META", "GOOGL"):
-            for route in ("sales-notes", "alphaengine", "guidepoint"):
-                payload = {
-                    "jsonrpc": "2.0",
-                    "id": f"g4-internal-{route}-{ticker}",
-                    "method": "tools/call",
-                    "params": {
-                        "name": "research",
-                        "arguments": {
-                            "route": route,
-                            "action": "search",
-                            "ticker": ticker,
-                            "query": ticker,
-                            "limit": 10,
+            checks: list[tuple[str, str, dict[str, str], dict[str, Any]]] = [
+                (
+                    "dalton_sales_notes",
+                    f"{host_base}/mcp/sales-notes",
+                    host_headers,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": f"g4-internal-sales-notes-{ticker}",
+                        "method": "tools/call",
+                        "params": {
+                            "name": "search",
+                            "arguments": {"query": ticker, "limit": 10},
                         },
                     },
-                }
-                resp = http_client.post(mcp_url, json=payload)
+                ),
+                (
+                    "dalton_guidepoint",
+                    f"{host_base}/mcp/guidepoint",
+                    host_headers,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": f"g4-internal-guidepoint-{ticker}",
+                        "method": "tools/call",
+                        "params": {
+                            "name": "search_library",
+                            "arguments": {"query": ticker, "ticker": ticker, "limit": 10},
+                        },
+                    },
+                ),
+                (
+                    "alphaengine",
+                    bridge_mcp_url,
+                    {"Content-Type": "application/json"},
+                    {
+                        "jsonrpc": "2.0",
+                        "id": f"g4-internal-alphaengine-{ticker}",
+                        "method": "tools/call",
+                        "params": {
+                            "name": "research",
+                            "arguments": {
+                                "route": "alphaengine",
+                                "operation": "search_library",
+                                "ticker": ticker,
+                                "query": ticker,
+                                "limit": 10,
+                            },
+                        },
+                    },
+                ),
+            ]
+            for label, url, hdrs, payload in checks:
+                resp = http_client.post(url, json=payload, headers=hdrs)
                 if resp.status_code != 200:
                     raise RuntimeError(
-                        f"ResearchData bridge request failed for route={route} ticker={ticker}: "
+                        f"Internal literature check failed for {label} ticker={ticker}: "
                         f"HTTP {resp.status_code} {resp.text[:200]}"
                     )
                 raw = resp.json()
-                if not isinstance(raw, dict) or "error" in raw:
-                    raise RuntimeError(
-                        f"ResearchData bridge JSON-RPC error for route={route} ticker={ticker}: {raw}"
+                for c in _extract_mcp_candidates(raw, label=label, ticker=ticker):
+                    pub_dt = _parse_shanghai_datetime(
+                        c.get("published_at")
+                        or c.get("publish_time")
+                        or c.get("date")
+                        or c.get("call_date")
+                        or c.get("created_at")
                     )
-                content_list = ((raw.get("result") or {}).get("content")) or []
-                for block in content_list:
-                    if not isinstance(block, dict) or block.get("type") != "text":
-                        continue
-                    parsed = json.loads(block.get("text") or "{}")
-                    if isinstance(parsed, dict):
-                        candidates = (
-                            parsed.get("items")
-                            or parsed.get("results")
-                            or parsed.get("documents")
-                            or parsed.get("data")
-                            or []
-                        )
-                        if isinstance(candidates, list):
-                            for c in candidates:
-                                if isinstance(c, dict):
-                                    pub_dt = _parse_shanghai_datetime(
-                                        c.get("published_at") or c.get("date") or c.get("created_at")
-                                    )
-                                    if pub_dt is not None and pub_dt.date() == today_shanghai_date:
-                                        counts_by_ticker[ticker] += 1
+                    if pub_dt is not None and pub_dt.date() == today_shanghai_date:
+                        counts_by_ticker[ticker] += 1
 
     meta_new = counts_by_ticker["META"]
     googl_new = counts_by_ticker["GOOGL"]

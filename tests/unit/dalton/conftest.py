@@ -117,3 +117,20 @@ def _no_claimed_signals_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
         "list_signals_claimed_by",
         create_autospec(watch_db.list_signals_claimed_by, return_value=[]),
     )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_deployment_credential_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep setup_settings startup env snapshot and active credential snapshot hermetic per test.
+
+    Tests that exercise endpoints or helpers calling ``setup_env._snapshot()`` /
+    ``take_snapshot()`` would otherwise leave ``setup_env._at_start`` non-None for
+    subsequent pre-boot tests in the same pytest worker.
+    """
+    from src.dalton.deployment_credentials import snapshot as dc_snapshot
+    from src.server.services.setup_settings import environment as setup_env
+
+    monkeypatch.setattr(setup_env, "_at_start", None)
+    dc_snapshot.reset_active_snapshot_for_test()
+    yield
+    dc_snapshot.reset_active_snapshot_for_test()

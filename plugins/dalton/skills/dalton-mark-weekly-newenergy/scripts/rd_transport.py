@@ -241,11 +241,20 @@ def _load_connector_transport() -> Any | None:
 
 
 def call_bridge_jsonrpc(tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
-    """Route per-source through `connector_transport.py` when a dedicated Batch 3 MCP server
-    is mounted AND exposes the requested tool & parameters, falling back to the legacy
-    `researchdata` wrapper for unmigrated routes (e.g. `alphaengine`) or pre-cutover workspaces.
+    """Direct `<server>.<tool>` calls invoke dedicated Batch 3b connectors without
+    falling back to `researchdata`. Unmigrated routes (e.g. `alphaengine`) continue
+    through `researchdata`.
     """
     ct = _load_connector_transport()
+    if "." in tool_name:
+        server, mcp_tool = tool_name.split(".", 1)
+        if ct is not None and hasattr(ct, "call_dedicated_connector"):
+            return ct.call_dedicated_connector(server, mcp_tool, arguments)
+        return {
+            "ok": False,
+            "status": RESEARCHDATA_TRANSPORT_UNCONFIGURED,
+            "error": f"缺少 connector_transport，无法直接调用 {server}.{mcp_tool}",
+        }
     if ct is not None:
         server, mapped_tool, mapped_args = ct.resolve_dedicated_for_legacy_call(tool_name, arguments)
         if server and mapped_tool:

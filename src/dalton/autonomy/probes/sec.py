@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
 from typing import Any, Optional
 
@@ -12,6 +11,7 @@ import httpx
 from src.dalton.autonomy.probes import ProbeSignal
 from src.dalton.autonomy.probes.cnhk import classify_cnhk_ticker
 from src.dalton.coverage import get_user_coverage
+from src.dalton.sec_identity import resolve_sec_user_agent
 
 logger = logging.getLogger(__name__)
 
@@ -207,7 +207,7 @@ async def resolve_company_cik(
 
     if allow_network and sym:
         try:
-            ua = os.environ.get("DALTON_SEC_USER_AGENT", "DaltonResearch research@dalton.local")
+            ua = resolve_sec_user_agent()[0]
             url = "https://www.sec.gov/files/company_tickers.json"
             async with httpx.AsyncClient(timeout=10.0, headers={"User-Agent": ua}) as client:
                 resp = await client.get(url)
@@ -283,7 +283,7 @@ async def probe_sec(
 
     if data is None and cik and allow_network:
         cik10 = str(cik).lstrip("0").zfill(10)
-        ua = os.environ.get("DALTON_SEC_USER_AGENT", "DaltonResearch research@dalton.local")
+        ua = resolve_sec_user_agent()[0]
         url = f"https://data.sec.gov/submissions/CIK{cik10}.json"
         async with httpx.AsyncClient(timeout=15.0, headers={"User-Agent": ua}) as client:
             resp = await client.get(url)

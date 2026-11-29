@@ -802,7 +802,8 @@ def test_company_filings_alert_guidepoint_and_catalog_routes(
     assert "dalton-daily-filing-alert" in filings_md
     assert "openclaw cron" not in filings_md.lower()
     gp_md = (RESEARCH_RUNTIME / by_id["guidepoint"]["skill"]).read_text(encoding="utf-8")
-    assert "代理服务将在下一批迁到 Dalton" in gp_md
+    # lane 123: after the 3b cutover the Guidepoint MCP is hosted by dalton-research-host (:8951).
+    assert "dalton-research-host" in gp_md
 
     # edgar_enrich must error cleanly without issuing HTTP requests if EDGAR_IDENTITY is unset
     edgar_mod = _load_module(

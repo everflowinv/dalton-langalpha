@@ -2,10 +2,11 @@
 """
 sales_notes_search.py — per-company sweep of Dalton internal libraries for richard-coverage-weekly.
 
-Calls Dalton's ``tools.researchdata`` / ``mcp_client`` ``research`` tool:
-  - sales-notes, tmtb, funda-ai: keyword search per company inside [date-from, date-to];
-  - company-wiki: documents *indexed* since --date-from, kept when filed under the company
-    or mentioning it at least twice.
+Calls Dalton's dedicated split research connectors directly:
+  - dalton_sales_notes / dalton_tmtb / dalton_funda_ai (.search): keyword search per company inside [date-from, date-to];
+  - dalton_company_wiki (.list): documents *indexed* since --date-from, kept when filed under the company
+    or mentioning it at least twice;
+  - dalton_research_all (.read): full document readback across libraries.
 Every hit is read in full once (shared across companies), re-checked with a case-sensitive
 word-boundary keyword pattern (CJK substrings), and excerpted around matching passages.
 """
@@ -47,6 +48,11 @@ extract_route_items = _transport.extract_route_items
 unwrap_bridge_response = _transport.unwrap_bridge_response
 
 MAIL_SOURCES = ("sales-notes", "tmtb", "funda-ai")
+MAIL_SOURCE_SERVERS: dict[str, str] = {
+    "sales-notes": "dalton_sales_notes",
+    "tmtb": "dalton_tmtb",
+    "funda-ai": "dalton_funda_ai",
+}
 # Recall stage is case-insensitive "any term"; these words only add noise to ranking.
 STOP = {
     "of",
@@ -121,6 +127,11 @@ def excerpt(text: str, pat: re.Pattern[str], limit: int = EXCERPT_PER_DOC) -> st
 
 
 def _default_research_caller(arguments: dict[str, Any]) -> dict[str, Any]:
+    server = arguments.get("server")
+    tool = arguments.get("tool")
+    if isinstance(server, str) and server and isinstance(tool, str) and tool:
+        call_args = arguments.get("arguments")
+        return call_bridge_jsonrpc(f"{server}.{tool}", call_args if isinstance(call_args, dict) else {})
     return call_bridge_jsonrpc("research", arguments)
 
 
@@ -199,10 +210,12 @@ def unified_scan(
             resp = unwrap_bridge_response(
                 invoke(
                     {
-                        "route": "all",
-                        "operation": "read",
-                        "document": did,
-                        "params": {"offset": offset, "max_chars": 30000},
+                        "server": "dalton_research_all",
+                        "tool": "read",
+                        "arguments": {
+                            "document": did,
+                            "params": {"offset": offset, "max_chars": 30000},
+                        },
                     }
                 )
             )
@@ -222,10 +235,12 @@ def unified_scan(
     wiki = unwrap_bridge_response(
         invoke(
             {
-                "route": "company-wiki",
-                "operation": "list",
-                "limit": SEARCH_LIMIT,
-                "params": {"indexed_since": date_from, "media": "text"},
+                "server": "dalton_company_wiki",
+                "tool": "list",
+                "arguments": {
+                    "limit": SEARCH_LIMIT,
+                    "params": {"indexed_since": date_from, "media": "text"},
+                },
             }
         )
     )
@@ -246,16 +261,19 @@ def unified_scan(
         limit_hit: list[str] = []
 
         for src in MAIL_SOURCES:
+            server_name = MAIL_SOURCE_SERVERS[src]
             resp = unwrap_bridge_response(
                 invoke(
                     {
-                        "route": src,
-                        "operation": "search",
-                        "query": query,
-                        "start": date_from,
-                        "end": date_to,
-                        "limit": SEARCH_LIMIT,
-                        "params": {"search_mode": "keyword", "media": "text"},
+                        "server": server_name,
+                        "tool": "search",
+                        "arguments": {
+                            "query": query,
+                            "start": date_from,
+                            "end": date_to,
+                            "limit": SEARCH_LIMIT,
+                            "params": {"search_mode": "keyword", "media": "text"},
+                        },
                     }
                 )
             )
@@ -272,13 +290,15 @@ def unified_scan(
                     rk = unwrap_bridge_response(
                         invoke(
                             {
-                                "route": src,
-                                "operation": "search",
-                                "query": kq,
-                                "start": date_from,
-                                "end": date_to,
-                                "limit": SEARCH_LIMIT,
-                                "params": {"search_mode": "keyword", "media": "text"},
+                                "server": server_name,
+                                "tool": "search",
+                                "arguments": {
+                                    "query": kq,
+                                    "start": date_from,
+                                    "end": date_to,
+                                    "limit": SEARCH_LIMIT,
+                                    "params": {"search_mode": "keyword", "media": "text"},
+                                },
                             }
                         )
                     )

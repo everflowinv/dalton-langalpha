@@ -33,7 +33,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
      - 股价异动 → 按 `/dalton-stock-move` 跑 `move_quant.py` 并检索异动原因；
      - 刚披露季报 → 按 `/dalton-earnings-flash` 快速比对指引与一致预期；
      - 多空焦点快评 → 按 `/bullbear` 快速模式拆解；
-     - 单项数据核实 → 调用 <!-- DALTON_CAP:researchdata_bridge -->`researchdata`（`finance` / `research` / `news`）<!-- DALTON_CAP_ELSE -->`dalton_sec`、`fundamentals`、`yf_price` / `yf_fundamentals` 或 `web_search`<!-- /DALTON_CAP -->定向拉取一手数据。
+     - 单项数据核实 → 调用<!-- DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai|guidepoint -->独立研究连接器（<!-- DALTON_CAP:company_wiki -->`dalton_company_wiki`<!-- /DALTON_CAP --><!-- DALTON_CAP:company_wiki,guidepoint|company_wiki,sales_notes|company_wiki,tmtb|company_wiki,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:guidepoint -->`dalton_guidepoint`<!-- /DALTON_CAP --><!-- DALTON_CAP:guidepoint,sales_notes|guidepoint,tmtb|guidepoint,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->`dalton_sales_notes`<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb|sales_notes,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`dalton_tmtb`<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`dalton_funda_ai`<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes|tmtb|funda_ai|guidepoint -->、`dalton_research_all`<!-- /DALTON_CAP -->）、<!-- /DALTON_CAP --><!-- DALTON_CAP:researchdata_bridge -->`researchdata`（`finance` / `research` / `macro` / `community`）<!-- DALTON_CAP_ELSE -->`dalton_sec`、`fundamentals`、`yf_price` / `yf_fundamentals` 或 `web_search`<!-- /DALTON_CAP -->定向拉取一手数据。
 
 ### 类型 (c)：需要全新深度研究
 - **场景**：PM 问及知识层尚未覆盖的新竞争对手、新技改路线、未建模的新业务分部、或跨行业专题。

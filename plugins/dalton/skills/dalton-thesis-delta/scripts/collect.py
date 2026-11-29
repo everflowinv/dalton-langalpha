@@ -68,6 +68,14 @@ DEFAULT_SEC_FORMS = [
 
 INTERNAL_ROUTES = ["company-wiki", "guidepoint", "funda-ai", "sales-notes", "tmtb"]
 ALL_INTERNAL_SOURCES = [*INTERNAL_ROUTES, "alphaengine"]
+MIGRATED_ROUTE_TO_SERVER: dict[str, str] = {
+    "company-wiki": "dalton_company_wiki",
+    "guidepoint": "dalton_guidepoint",
+    "funda-ai": "dalton_funda_ai",
+    "sales-notes": "dalton_sales_notes",
+    "tmtb": "dalton_tmtb",
+    "all": "dalton_research_all",
+}
 _GP_LIBRARY_TS_RE = re.compile(r"library_ts:([A-Za-z0-9-]+)")
 
 # 一致预期快照里可比对的四个相对期间键。同名键在不同快照里可能指向不同真实期间
@@ -206,6 +214,26 @@ def _alphaengine_capability_enabled(skill_cfg: dict[str, Any] | None = None) -> 
     return True
 
 
+def _enabled_internal_routes(skill_cfg: dict[str, Any] | None = None) -> list[str]:
+    """Return internal routes enabled by deployment capabilities.
+
+    Reads the backend-assembled allowlist ``_enabled_internal_routes`` (and
+    optional ``_skip_internal_routes``) from ``config/default-thresholds.json``.
+    """
+    cfg = _load_skill_default_thresholds() if skill_cfg is None else skill_cfg
+    routes = list(INTERNAL_ROUTES)
+    if isinstance(cfg, dict):
+        raw_enabled = cfg.get("_enabled_internal_routes")
+        if isinstance(raw_enabled, list):
+            allowed = {str(r).strip() for r in raw_enabled if str(r).strip()}
+            routes = [r for r in routes if r in allowed]
+        raw_skipped = cfg.get("_skip_internal_routes")
+        if isinstance(raw_skipped, list):
+            skipped = {str(r).strip() for r in raw_skipped if str(r).strip()}
+            routes = [r for r in routes if r not in skipped]
+    return routes
+
+
 def load_thresholds(workspace_dir: Path) -> dict[str, Any]:
     raw_base = load_json(DEFAULT_THRESHOLDS_PATH, {
         "eps_fy1_vs_last_pct": 1.0,
@@ -218,7 +246,7 @@ def load_thresholds(workspace_dir: Path) -> dict[str, Any]:
         "any_new_sec_filing": True,
     })
     base = (
-        {k: v for k, v in raw_base.items() if k != "_skip_sellside_library"}
+        {k: v for k, v in raw_base.items() if not str(k).startswith("_")}
         if isinstance(raw_base, dict)
         else {}
     )
@@ -947,8 +975,64 @@ def _try_dedicated_connector_call(
     }
 
 
+def _call_dedicated_connector(
+    server_name: str,
+    mcp_tool: str,
+    arguments: dict[str, Any],
+) -> dict[str, Any]:
+    """直接调用独立 MCP 连接器（不回退到 legacy researchdata）。"""
+    ct = _load_connector_transport_helper()
+    if ct is not None and hasattr(ct, "call_dedicated_connector"):
+        return ct.call_dedicated_connector(server_name, mcp_tool, arguments)
+    try:
+        import mcp_client as mcp_client_module  # type: ignore
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "status": RESEARCHDATA_TRANSPORT_UNCONFIGURED,
+            "error": f"沙箱缺少 mcp_client 运行时（{str(exc)[:200]}）",
+        }
+    call_fn = getattr(mcp_client_module, "call_mcp_tool_with_error_flag", None)
+    if not callable(call_fn):
+        return {
+            "ok": False,
+            "status": RESEARCHDATA_TRANSPORT_UNCONFIGURED,
+            "error": f"mcp_client 缺少 call_mcp_tool_with_error_flag，无法调用 {server_name}.{mcp_tool}",
+        }
+    try:
+        result = call_fn(server_name, mcp_tool, arguments)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "status": "exception", "error": str(exc)[:300]}
+    is_error = False
+    value = result
+    if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], bool):
+        is_error, value = result
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return {
+                "ok": False,
+                "status": "empty_bridge_content",
+                "error": value.strip()[:300] or "wrapper returned non-JSON text",
+            }
+    if isinstance(value, dict):
+        return _normalize_dict_result(
+            value, outer_is_error=is_error, default_error="wrapper_call_failed"
+        )
+    return {
+        "ok": False,
+        "status": "invalid_format",
+        "error": f"wrapper returned non-dict result ({type(value).__name__}): {str(value)[:200]}",
+        "data": clean_val(value),
+    }
+
+
 def call_bridge_jsonrpc(tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
-    """按来源选择实际入口：HTTP 桥显式覆盖优先；否则若工作区 MCP 清单已启用该来源对应的独立连接器，直接走独立连接器；未迁移来源（如 alphaengine）或切换前走 tools.researchdata。"""
+    """按来源选择实际入口：`<server>.<tool>` 直接调用对应独立连接器（不依赖 researchdata 转发）；未迁移来源（如 alphaengine / sec / estimates / cn-hk）走 HTTP 桥显式覆盖或 tools.researchdata。"""
+    if "." in tool_name:
+        server_name, mcp_tool = tool_name.split(".", 1)
+        return _call_dedicated_connector(server_name, mcp_tool, arguments)
     if os.environ.get("DALTON_RESEARCHDATA_URL", "").strip():
         transport = resolve_researchdata_transport()
         return _call_bridge_http(transport["call"], tool_name, arguments, timeout)
@@ -1009,26 +1093,22 @@ def build_internal_route_request(
     since: str,
     until: str,
 ) -> tuple[str, dict[str, Any]]:
-    """构造六个内部研究来源（company-wiki, guidepoint, funda-ai, sales-notes, tmtb, alphaengine）的请求参数。"""
+    """构造六个研究来源的请求参数：已迁移的 5 个来源直接指向独立连接器，alphaengine 保持 researchdata。"""
     aliases = meta.get("aliases") or [meta.get("ticker") or "", meta.get("name") or ""]
     query_str = " ".join(str(a) for a in aliases if a).strip() or str(meta.get("ticker") or "")
 
     if route == "company-wiki":
         return (
-            "research",
+            "dalton_company_wiki.list",
             {
-                "route": "company-wiki",
-                "operation": "list",
                 "limit": 50,
                 "params": {"indexed_since": since, "media": "text"},
             },
         )
     if route == "guidepoint":
         return (
-            "research",
+            "dalton_guidepoint.search_library",
             {
-                "route": "guidepoint",
-                "operation": "search_library",
                 "query": build_guidepoint_query(meta),
                 "start": since,
                 "end": until,
@@ -1059,11 +1139,10 @@ def build_internal_route_request(
             },
         )
     if route in ("sales-notes", "tmtb", "funda-ai"):
+        server_name = MIGRATED_ROUTE_TO_SERVER[route]
         return (
-            "research",
+            f"{server_name}.search",
             {
-                "route": route,
-                "operation": "search",
                 "query": query_str,
                 "start": since,
                 "end": until,
@@ -2277,7 +2356,7 @@ def collect_internal_and_ae(
 
     pat = re.compile("|".join(re.escape(a) for a in meta["aliases"] if a), re.IGNORECASE)
 
-    for route in INTERNAL_ROUTES:
+    for route in _enabled_internal_routes():
         tool_name, req_args = build_internal_route_request(route, meta, since, until)
         res = call_bridge_jsonrpc(tool_name, req_args)
         data = res.get("data") if isinstance(res.get("data"), dict) else {}

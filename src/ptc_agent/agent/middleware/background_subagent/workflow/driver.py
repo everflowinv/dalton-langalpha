@@ -65,6 +65,7 @@ from src.dalton.workflows.journal import (
 # Dalton; driver enforces acquisition for direct callers, runs short-lease
 # heartbeat, binds server run context, and confirms writer exit before release.
 from src.dalton.workflows.modeling_lock import (
+    MODELING_WORKFLOWS,
     ModelingLockBusy,
     ModelingLockHeartbeat,
     acquire_modeling_lock,
@@ -298,6 +299,9 @@ class WorkflowDriver:
         self._cancelled_child_tasks: list[BackgroundTask] = []
         self._children_cancelled = False
         self._skip_progress_on_finalize = False
+        # DALTON-HOOK(modeling-error-class): remember the most recent child error
+        # by label so workflow scripts can classify real failure causes accurately.
+        self._last_child_error_by_label: dict[str, dict[str, Any]] = {}
 
     def _start_modeling_lock_heartbeat(self) -> None:
         # DALTON-HOOK(modeling-lock): renew the short modeling lock lease while running.
@@ -417,14 +421,20 @@ class WorkflowDriver:
                     terminal = _Terminal(error=lock_busy_error)
                 else:
                     # DALTON-HOOK(modeling-lock): start lease heartbeat, bind
-                    # server run identity, and run the script inside a task that
+                    # server run identity and workspace root, and run the script inside a task that
                     # heartbeat lease-loss can cancel immediately.
                     self._start_modeling_lock_heartbeat()
+                    ws_root = getattr(self.spec.backend, "workspace_dir", None)
                     script_args = bind_script_run_context(
                         self.spec.script_args,
                         run_id=self.wf_task_id,
                         run_dir=self.base_rel,
                         resumed_from=self.spec.journal_source,
+                        workspace_root=(
+                            ws_root.strip()
+                            if isinstance(ws_root, str) and ws_root.strip()
+                            else None
+                        ),
                     )
                     script_task = asyncio.create_task(
                         run_workflow_script(
@@ -623,6 +633,48 @@ class WorkflowDriver:
     def log(self, message: str) -> None:
         self._emitter.log(message)
 
+    @property
+    def allow_modeling_host_calls(self) -> bool:
+        # DALTON-HOOK(modeling-probe): restrict modeling-only host bindings to
+        # supported built-in Dalton modeling workflows (never plain/custom runs).
+        return (
+            self.spec.meta.name in MODELING_WORKFLOWS
+            and self.spec.source in ("builtin", "prebuilt")
+        )
+
+    def last_dispatch_error(self, label: str) -> dict[str, Any] | None:
+        # DALTON-HOOK(modeling-error-class): return the last recorded error for ``label``.
+        rec = self._last_child_error_by_label.get(str(label or ""))
+        return engine_safe(dict(rec)) if isinstance(rec, dict) else None
+
+    async def probe_model_candidate(self, spec: dict[str, Any]) -> dict[str, Any]:
+        # DALTON-HOOK(modeling-probe): deterministic host-side candidate disk
+        # verification (reads publish receipt + SHA-256 + readability directly
+        # against the workspace backend without dispatching an LLM subagent).
+        if not self.allow_modeling_host_calls:
+            raise WorkflowHostError(
+                "probe_model_candidate is only available to supported Dalton modeling workflows"
+            )
+        if self._modeling_lock_lost_error is not None:
+            raise WorkflowHostError(self._modeling_lock_lost_error)
+        from src.dalton.workflows.modeling_probe import probe_model_candidate
+
+        raw_spec = dict(spec or {})
+        if raw_spec.get("require_receipt", True) or raw_spec.get("ledger_path"):
+            raw_spec["expected_run_id"] = self.wf_task_id
+            raw_spec["bound_run_dir"] = self.base_rel
+            raw_spec["bound_resumed_from"] = self.spec.journal_source
+            if self.spec.progress_path:
+                raw_spec["progress_path"] = self.spec.progress_path
+        disp_lbl = str(raw_spec.get("dispatch_label") or "").strip()
+        last_err = self.last_dispatch_error(disp_lbl) if disp_lbl else None
+        result = await probe_model_candidate(
+            self.spec.backend,
+            raw_spec,
+            last_dispatch_error=last_err,
+        )
+        return engine_safe(result)
+
     async def agent(self, prompt: str, opts: dict[str, Any]) -> Any:
         """Dispatch one subagent for the JavaScript ``agent()`` helper."""
         # DALTON-HOOK(modeling-lock): refuse any new step once modeling lock renewal fails.
@@ -662,6 +714,7 @@ class WorkflowDriver:
             label, rec["prompt"], subagent_type=rec["subagent_type"]  # DALTON-HOOK(reviewer-contract)
         )
         if replay_entry is not None:
+            self._last_child_error_by_label.pop(label, None)  # DALTON-HOOK(modeling-error-class)
             self._emitter.log(
                 f"[resume] 复用派发记录：{label}（产物哈希一致，未重新派发）"
             )
@@ -919,6 +972,21 @@ class WorkflowDriver:
             tokens_spent=self._tokens_spent,
         )
         await self._write_json(f"children/{seq:03d}.json", run.to_record())
+        # DALTON-HOOK(modeling-error-class): record non-ok child error with
+        # canonical category (quota_exhausted / timeout / other) by label.
+        if run.status == "ok" and not run.partial_artifacts:
+            self._last_child_error_by_label.pop(label, None)
+        else:
+            from src.dalton.workflows.modeling_probe import classify_workflow_error
+
+            sanitized_err = run.to_record().get("error")
+            if sanitized_err == "":
+                sanitized_err = None
+            self._last_child_error_by_label[label] = {
+                "status": run.status or "error",
+                "error": sanitized_err,
+                "category": classify_workflow_error(run.status, sanitized_err),
+            }
         # DALTON-HOOK(workflow-journal): the outcome record replaces the
         # pending one, keyed by the logical call's prompt (rec["prompt"]), not a
         # schema-retry prompt, so resume finds a retried success too; only an ``ok`` entry with artifact digests is ever

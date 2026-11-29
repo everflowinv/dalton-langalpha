@@ -1,11 +1,14 @@
 """FMP (Financial Modeling Prep) async client — targets the stable API."""
 
 import asyncio
+import contextvars  # DALTON-HOOK(deployment-credentials): track actual serving FMPClient per task for cache provenance
+import hashlib  # DALTON-HOOK(deployment-credentials): fingerprint FMP API key for cache/quota isolation
 import json
 import logging
 import math
 import os
 import time  # DALTON-HOOK(market-data-fallback): epoch for the quota-reset header
+import weakref  # DALTON-HOOK(deployment-credentials): track all deployment-key-backed FMPClient instances for rotation retirement
 from collections import OrderedDict
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -140,6 +143,28 @@ _QUOTA_KEY = "fmp:quota_exhausted"
 _ET = ZoneInfo("America/New_York")
 
 
+# DALTON-HOOK(deployment-credentials): isolate FMP response cache and daily quota breaker by key fingerprint
+def fmp_key_fingerprint(api_key: str) -> str:
+    """Return a short non-reversible 12-hex-char SHA-256 fingerprint for ``api_key``."""
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
+
+
+def resolve_fmp_api_key() -> str:
+    """Resolve the active ``FMP_API_KEY`` from Dalton's credential snapshot, falling back to ``os.getenv``."""
+    try:
+        from src.dalton.deployment_credentials.snapshot import (
+            resolve_fmp_api_key as _resolve_from_snapshot,
+        )
+
+        return _resolve_from_snapshot()
+    except Exception:
+        return (os.getenv("FMP_API_KEY") or "").strip()
+
+
+def _quota_key(key_fp: str) -> str:
+    return f"{_QUOTA_KEY}:{key_fp}"
+
+
 def _quota_store() -> Any:
     """The backend's Redis cache client, or ``None`` where none can be reached.
 
@@ -200,13 +225,20 @@ class FmpQuotaExhausted(FMPRequestError):
         self.reset_at = reset_at
 
 
-async def quota_marker_reset() -> Optional[datetime]:
-    """The marker's recorded reset time, or ``None`` when no marker holds."""
+async def quota_marker_reset(key_fp: Optional[str] = None) -> Optional[datetime]:
+    """The marker's recorded reset time for ``key_fp`` (or active key), or ``None`` when no marker holds."""
+    # DALTON-HOOK(deployment-credentials): scope quota marker lookup by active FMP key fingerprint
+    resolved_fp = key_fp
+    if resolved_fp is None:
+        active_key = resolve_fmp_api_key()
+        if not active_key:
+            return None
+        resolved_fp = fmp_key_fingerprint(active_key)
     store = _quota_store()
     if store is None:
         return None
     try:
-        value = await store.get(_QUOTA_KEY)
+        value = await store.get(_quota_key(resolved_fp))
     except Exception:  # noqa: BLE101 — fail open, see the breaker note above
         return None
     if value is None:
@@ -219,13 +251,19 @@ async def quota_marker_reset() -> Optional[datetime]:
         return next_quota_reset()
 
 
-async def trip_quota_marker(status: int, reset_epoch: Optional[float] = None) -> datetime:
-    """Write the shared marker with a TTL ending at the quota reset and return that reset.
+async def trip_quota_marker(
+    status: int,
+    reset_epoch: Optional[float] = None,
+    *,
+    key_fp: Optional[str] = None,
+) -> datetime:
+    """Write the per-key-fingerprint marker with a TTL ending at the quota reset and return that reset.
 
-    The marker covers every FMP request, not just the endpoint that tripped
-    it, because the quota is one counter. *status* rides along for the log.
-    The reset is returned even when no store is reachable, so the caller can
-    raise :class:`FmpQuotaExhausted` with the same moment the marker names.
+    The marker covers every FMP request sharing the same API key, not just the
+    endpoint that tripped it, because the quota is one counter per key. *status*
+    rides along for the log. The reset is returned even when no store is
+    reachable, so the caller can raise :class:`FmpQuotaExhausted` with the same
+    moment the marker names.
     """
     now = datetime.now(timezone.utc)
     reset = next_quota_reset(now)
@@ -238,16 +276,24 @@ async def trip_quota_marker(status: int, reset_epoch: Optional[float] = None) ->
     store = _quota_store()
     if store is None:
         return reset
+    # DALTON-HOOK(deployment-credentials): scope quota marker key by FMP API key fingerprint
+    resolved_fp = key_fp
+    if resolved_fp is None:
+        active_key = resolve_fmp_api_key()
+        resolved_fp = fmp_key_fingerprint(active_key) if active_key else "default"
     try:
         await store.set(
-            _QUOTA_KEY,
+            _quota_key(resolved_fp),
             {"status": status, "reset_at": reset.isoformat()},
             # 1s floor: a header reset seconds away is still honored to the
             # second rather than rounded up to a minute of skipped FMP.
             ttl=max(1, int((reset - now).total_seconds())),
         )
         logger.warning(
-            "fmp.quota_exhausted | status=%s reset_at=%s", status, reset.isoformat()
+            "fmp.quota_exhausted | status=%s key_fp=%s reset_at=%s",
+            status,
+            resolved_fp,
+            reset.isoformat(),
         )
     except Exception:  # noqa: BLE001 — fail open; the next 429 retries the trip
         logger.warning("fmp.quota_marker_failed", exc_info=True)
@@ -269,6 +315,70 @@ class CallDate(NamedTuple):
     date: date
 
 
+# DALTON-HOOK(deployment-credentials): bound retirement retries during single-client quota/send transitions
+_MAX_RETIREMENT_HOPS = 8
+
+# DALTON-HOOK(deployment-credentials): registry of all deployment-key-backed FMPClient instances
+# (including metered clients with custom event_hooks) so replace_fmp_client() retires every one.
+_managed_fmp_clients: "weakref.WeakSet[FMPClient]" = weakref.WeakSet()
+
+# DALTON-HOOK(deployment-credentials): per-task provenance of which FMPClient instance actually served a call.
+_last_fmp_client_var: contextvars.ContextVar[Optional["FMPClient"]] = contextvars.ContextVar(
+    "fmp_last_request_client", default=None
+)
+
+
+class _ClientRotatedBeforeRetry(Exception):
+    """Internal signal raised when the active FMP credential changes during a retry backoff."""
+
+
+def drain_managed_fmp_clients() -> List["FMPClient"]:
+    # DALTON-HOOK(deployment-credentials): snapshot and clear managed clients for rotation retirement
+    clients = list(_managed_fmp_clients)
+    _managed_fmp_clients.clear()
+    return clients
+
+
+async def acquire_active_fmp_client_with_quota(
+    client: Optional["FMPClient"] = None,
+) -> "FMPClient":
+    """Return a live ``FMPClient`` after verifying its quota marker.
+
+    Re-checks active credential & retirement after every await (client acquisition
+    and quota lookup); if the client retired or its key became stale during any
+    wait, switches to the current active client and re-runs the quota check
+    against its fingerprint.
+    """
+    # DALTON-HOOK(deployment-credentials): shared single-client quota + liveness transition for preflight and send
+    from . import get_fmp_client
+
+    current = client
+    for _ in range(_MAX_RETIREMENT_HOPS):
+        if current is None or not current._is_active_credential_current():
+            if current is not None and not current._retired:
+                await current.retire()
+            try:
+                next_client = await get_fmp_client()
+            except ValueError as exc:
+                raise FMPRequestError(
+                    "FMP API key is not configured", status_code=503
+                ) from exc
+            if current is not None and next_client is current:
+                raise FMPRequestError("FMP client has been retired", status_code=503)
+            current = next_client
+            if not current._is_active_credential_current():
+                continue
+        reset_at = await quota_marker_reset(current._key_fp)
+        if not current._is_active_credential_current():
+            continue
+        if reset_at is not None:
+            raise FmpQuotaExhausted(reset_at)
+        return current
+    raise FMPRequestError(
+        "FMP client rotated repeatedly before request could start", status_code=503
+    )
+
+
 class FMPClient:
     """Async client for Financial Modeling Prep's stable API."""
 
@@ -282,11 +392,15 @@ class FMPClient:
         cache_ttl: int = 300,
         event_hooks: Optional[Dict[str, List[Any]]] = None,
     ):
-        self.api_key = api_key or os.getenv("FMP_API_KEY")
+        # DALTON-HOOK(deployment-credentials): resolve FMP_API_KEY via snapshot, record key fingerprint, and track rotation
+        self._tracks_active_key = api_key is None
+        resolved = api_key if api_key is not None else resolve_fmp_api_key()
+        self.api_key = (resolved or "").strip()
         if not self.api_key:
             raise ValueError(
                 "FMP API key required. Set FMP_API_KEY environment variable or pass api_key parameter"
             )
+        self._key_fp = fmp_key_fingerprint(self.api_key)
 
         self.cache_ttl = cache_ttl
         self._event_hooks = event_hooks
@@ -295,6 +409,20 @@ class FMPClient:
         self._cache_timestamps: Dict[str, datetime] = {}
         self._in_flight = 0
         self._retired = False
+        self._spawned_replacements: List["FMPClient"] = []
+        if self._tracks_active_key:
+            _managed_fmp_clients.add(self)
+
+    def _is_active_credential_current(self) -> bool:
+        # DALTON-HOOK(deployment-credentials): verify client is unretired and still matches active deployment FMP key
+        if self._retired:
+            return False
+        if not self._tracks_active_key:
+            return True
+        active_key = resolve_fmp_api_key()
+        if not active_key:
+            return False
+        return fmp_key_fingerprint(active_key) == self._key_fp
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -309,12 +437,20 @@ class FMPClient:
     async def close(self):
         if self._client and not self._client.is_closed:
             await self._client.aclose()
+        # DALTON-HOOK(deployment-credentials): close any metered replacement clients spawned during rotation
+        if self._spawned_replacements:
+            replacements = list(self._spawned_replacements)
+            self._spawned_replacements.clear()
+            for repl in replacements:
+                await repl.close()
 
     async def retire(self) -> None:
-        """Close once no request runs on this client, now or later: a caller
-        still holding it reopens the connection pool, and its last request
-        closes it again."""
+        """Close once no request runs on this client, clear its cache immediately,
+        and forward any subsequent requests on this retired reference to the active client."""
+        # DALTON-HOOK(deployment-credentials): clear cache on retirement so stale key data is never served
         self._retired = True
+        self._cache.clear()
+        self._cache_timestamps.clear()
         if not self._in_flight:
             await self.close()
 
@@ -338,6 +474,33 @@ class FMPClient:
         cached_time = self._cache_timestamps[cache_key]
         return (datetime.now() - cached_time).total_seconds() < self.cache_ttl
 
+    async def _resolve_replacement_client(self) -> "FMPClient":
+        # DALTON-HOOK(deployment-credentials): switch a retired/stale client to the current active client (or fail 503 if cleared)
+        from . import get_fmp_client
+
+        if self._event_hooks is not None:
+            active_key = resolve_fmp_api_key()
+            if not active_key:
+                raise FMPRequestError(
+                    "FMP API key is not configured", status_code=503
+                )
+            replacement = FMPClient(
+                cache_ttl=self.cache_ttl,
+                event_hooks=self._event_hooks,
+            )
+            self._spawned_replacements.append(replacement)
+            return replacement
+
+        try:
+            active = await get_fmp_client()
+        except ValueError as exc:
+            raise FMPRequestError(
+                "FMP API key is not configured", status_code=503
+            ) from exc
+        if active is not self:
+            return active
+        raise FMPRequestError("FMP client has been retired", status_code=503)
+
     async def _make_request(
         self,
         endpoint: str,
@@ -345,38 +508,98 @@ class FMPClient:
         version: Optional[str] = None,
         use_cache: bool = True,
     ) -> Union[Dict, List]:
-        params = _vendor_symbol_params(params or {})
+        # DALTON-HOOK(deployment-credentials): keep quota verification and HTTP dispatch bound to one live active credential
+        normalized_params = _vendor_symbol_params(params or {})
+        current: FMPClient = self
+        for _ in range(_MAX_RETIREMENT_HOPS):
+            if not current._is_active_credential_current():
+                if not current._retired:
+                    await current.retire()
+                current = await current._resolve_replacement_client()
+                continue
 
-        cache_key = f"{endpoint}:{json.dumps(params, sort_keys=True)}"
+            # DALTON-HOOK(deployment-credentials): scope in-memory cache key by key fingerprint and version
+            cache_key = (
+                f"{current._key_fp}:{version or current.DEFAULT_VERSION}:"
+                f"{endpoint}:{json.dumps(normalized_params, sort_keys=True)}"
+            )
 
-        if use_cache and self._is_cache_valid(cache_key):
-            self._cache.move_to_end(cache_key)
-            return self._cache[cache_key]
+            if use_cache and current._is_cache_valid(cache_key):
+                current._cache.move_to_end(cache_key)
+                _last_fmp_client_var.set(current)
+                return current._cache[cache_key]
 
-        # DALTON-HOOK(market-data-fallback): the shared quota marker gates
-        # every request here — a tripped marker fails fast instead of paying
-        # for a call doomed to 429. A still-valid cached answer needs no
-        # request, so it was served above before this check.
-        reset_at = await quota_marker_reset()
-        if reset_at is not None:
-            raise FmpQuotaExhausted(reset_at)
+            # DALTON-HOOK(market-data-fallback): the shared quota marker gates
+            # every request here — a tripped marker fails fast instead of paying
+            # for a call doomed to 429. A still-valid cached answer needs no
+            # request, so it was served above before this check.
+            # DALTON-HOOK(deployment-credentials): check quota marker for this client's key fingerprint
+            reset_at = await quota_marker_reset(current._key_fp)
+            # DALTON-HOOK(deployment-credentials): re-check active credential after awaiting Redis quota lookup before starting HTTP
+            if not current._is_active_credential_current():
+                if not current._retired:
+                    await current.retire()
+                current = await current._resolve_replacement_client()
+                continue
+            if reset_at is not None:
+                raise FmpQuotaExhausted(reset_at)
 
-        url = self._build_url(endpoint, version)
-        self._in_flight += 1
-        try:
-            return await self._request(url, params, cache_key, use_cache)
-        finally:
-            self._in_flight -= 1
-            if self._retired and not self._in_flight:
-                await self.close()
+            await current._get_client()
+            # DALTON-HOOK(deployment-credentials): confirm active credential is still current right before dispatch; re-run quota check on replacement if changed
+            if not current._is_active_credential_current():
+                if not current._retired:
+                    await current.retire()
+                current = await current._resolve_replacement_client()
+                continue
+
+            # DALTON-HOOK(deployment-credentials): bind in-flight tracking and pool cleanup to the client instance that dispatched the request; finish old finally before switching
+            request_client = current
+            url = request_client._build_url(endpoint, version)
+            rotated_before_retry = False
+            request_client._in_flight += 1
+            try:
+                result = await request_client._request(
+                    url,
+                    normalized_params,
+                    cache_key,
+                    use_cache,
+                )
+            except _ClientRotatedBeforeRetry:
+                rotated_before_retry = True
+            finally:
+                request_client._in_flight -= 1
+                if request_client._retired and not request_client._in_flight:
+                    await request_client.close()
+            if rotated_before_retry:
+                if not request_client._retired:
+                    await request_client.retire()
+                current = await request_client._resolve_replacement_client()
+                continue
+            _last_fmp_client_var.set(request_client)
+            return result
+        raise FMPRequestError(
+            "FMP client rotated repeatedly before request could start", status_code=503
+        )
 
     async def _request(
-        self, url: str, params: Dict[str, Any], cache_key: str, use_cache: bool
+        self,
+        url: str,
+        params: Dict[str, Any],
+        cache_key: str,
+        use_cache: bool,
     ) -> Union[Dict, List]:
-        client = await self._get_client()
+        # DALTON-HOOK(deployment-credentials): reuse prepared client without extra await after final liveness check
+        client = (
+            self._client
+            if self._client is not None and not self._client.is_closed
+            else await self._get_client()
+        )
 
         try:
             for attempt in range(_RETRIES + 1):
+                # DALTON-HOOK(deployment-credentials): abort retry on stale/cleared credential so _make_request re-checks quota on active client
+                if attempt > 0 and not self._is_active_credential_current():
+                    raise _ClientRotatedBeforeRetry()
                 try:
                     response = await client.get(
                         url, params=params, headers={"apikey": self.api_key}
@@ -408,7 +631,9 @@ class FMPClient:
                 # the quota gone even at HTTP 200, so it raises the same
                 # FmpQuotaExhausted a marker hit or a 429 would — the
                 # quota-aware callers upstream only recognize that class.
-                reset_at = await trip_quota_marker(429, _quota_reset_epoch(response))
+                reset_at = await trip_quota_marker(
+                    429, _quota_reset_epoch(response), key_fp=self._key_fp
+                )
                 raise FmpQuotaExhausted(
                     reset_at,
                     retry_after=_retry_after(response.headers.get("Retry-After")),
@@ -417,7 +642,8 @@ class FMPClient:
             if data is None:
                 data = _own_symbol_rows(response.json())
 
-            if use_cache and data:
+            # DALTON-HOOK(deployment-credentials): skip cache write-back once client has retired
+            if use_cache and data and not self._retired:
                 self._cache[cache_key] = data
                 self._cache_timestamps[cache_key] = datetime.now()
                 while len(self._cache) > _CACHE_MAX_SIZE:
@@ -436,7 +662,9 @@ class FMPClient:
             # fails this call alone as a plain FMPRequestError.
             retry_after = _retry_after(e.response.headers.get("Retry-After"))
             if e.response.status_code == 429:
-                reset_at = await trip_quota_marker(429, _quota_reset_epoch(e.response))
+                reset_at = await trip_quota_marker(
+                    429, _quota_reset_epoch(e.response), key_fp=self._key_fp
+                )
                 raise FmpQuotaExhausted(reset_at, retry_after=retry_after) from e
             raise FMPRequestError(
                 f"FMP API request failed ({e.response.status_code})",
