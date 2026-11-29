@@ -270,16 +270,21 @@ _dalton_watchlist_reconcile_startup_task: asyncio.Task | None = None
 
 
 # DALTON-HOOK(standalone-core): boot deployment credentials and unconditionally normalize
-# EDGAR_IDENTITY (SEC_USER_AGENT precedence, whitespace and ${...} placeholder cleanup)
+# SEC_USER_AGENT + EDGAR_IDENTITY (precedence, whitespace and ${...} placeholder cleanup)
 # before load_from_files expands MCP configs, covering snapshot-read fallback to env vars.
 async def _boot_credentials_and_normalize_sec_identity():
+    from src.dalton.deployment_credentials.hooks import sync_sec_identity_env
     from src.data_client.edgar_access import edgar_identity
     from src.server.services import setup_settings
 
     config_reading = await setup_settings.boot()
-    before = os.environ.get("EDGAR_IDENTITY")
-    edgar_identity()
-    if before != os.environ.get("EDGAR_IDENTITY"):
+    before = (os.environ.get("SEC_USER_AGENT"), os.environ.get("EDGAR_IDENTITY"))
+    sync_sec_identity_env()
+    identity = edgar_identity()
+    raw_sec = (os.environ.get("SEC_USER_AGENT") or "").strip()
+    if raw_sec.startswith("${") and raw_sec.endswith("}"):
+        os.environ["SEC_USER_AGENT"] = identity
+    if before != (os.environ.get("SEC_USER_AGENT"), os.environ.get("EDGAR_IDENTITY")):
         from ptc_agent.config.file_utils import clear_config_cache
 
         clear_config_cache()

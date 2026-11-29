@@ -16,6 +16,8 @@ import os
 from typing import Any
 
 from data_client.ginlix_data import get_ginlix_mcp_client
+# DALTON-HOOK(standalone-core): share configured-value check with host data_tokens.configured()
+from data_client.ginlix_data.mcp_client import is_configured_value as _is_configured_value
 from market_protocol.enums import AssetClass
 from market_protocol.symbology import market_of, to_canonical, to_display
 from mcp_servers._envelope import make_error
@@ -399,11 +401,6 @@ HOSTED_SEC_STORE_TOOLS = (
     get_ownership_breakdown,
 )
 HOSTED_ACCESS_ENV = "LANGALPHA_DATA_HOSTED_ACCESS"
-
-
-def _is_configured_value(value: str | None) -> bool:
-    cleaned = (value or "").strip()
-    return bool(cleaned) and not (cleaned.startswith("${") and cleaned.endswith("}"))
 
 
 def _has_deployment_hosted_access() -> bool:

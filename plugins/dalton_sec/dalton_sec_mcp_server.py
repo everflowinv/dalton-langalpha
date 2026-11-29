@@ -290,7 +290,7 @@ def _cache_dir() -> Path:
 def _sec_user_agent() -> str:
     for key in ("SEC_USER_AGENT", "EDGAR_IDENTITY"):
         ua = os.environ.get(key, "").strip()
-        if ua:
+        if ua and not (ua.startswith("${") and ua.endswith("}")):
             return ua
     return "DaltonResearch sec-contact@example.com"
 

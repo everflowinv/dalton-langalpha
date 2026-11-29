@@ -213,12 +213,13 @@ export function cardMoves(
   { writes, canDelete = false, canSend, canQueue, canEdit }: { writes: boolean; canDelete?: boolean; canSend: boolean; canQueue: boolean; canEdit: boolean },
 ): CardMoves {
   if (!writes) {
-    // DALTON-HOOK(artifact-publishing-off): allow delete cleanup when writes are disabled by deployment switch
-    return { menu: canDelete ? ['delete'] : null, resolve: false, sendNow: null, reply: false };
+    // DALTON-HOOK(artifact-publishing-off): only attach resolve: false on cleanup-only read-only surfaces so upstream shapes stay unchanged
+    return canDelete
+      ? { menu: ['delete'], resolve: false, sendNow: null, reply: false }
+      : { menu: null, sendNow: null, reply: false };
   }
   return {
     menu: cardActions(look.state, { canSend, canQueue, canEdit: canEdit && !look.pending }),
-    resolve: true,
     sendNow: canSend ? 'ready' : 'waiting',
     reply: look.canReply,
   };

@@ -187,10 +187,14 @@ export default function CommentLayer({
   const boxDraft = open?.kind === 'draft' ? open.draft : null;
   // The comment being written, in its box over the page or waiting in the list.
   const draft = boxDraft ?? box.listed?.draft ?? null;
+  // DALTON-HOOK(artifact-publishing-off): hide active draft editor/pin/outline while read-only,
+  // preserving box state and localStorage draft so re-enabling comments restores the words.
+  const visibleBoxDraft = readOnly ? null : boxDraft;
+  const visibleDraft = readOnly ? null : draft;
   useKeptDraft({ ...place, box, draft, dispatchBox, askedHere });
   // The live file's hash, stored with a new comment. Read only once one is
   // being written: each read copies the file's whole list off the computer.
-  const { data: status } = useArtifactStatus(artifact, { enabled: record.hashable && !!draft });
+  const { data: status } = useArtifactStatus(artifact, { enabled: record.hashable && !!visibleDraft });
   const draftTarget = useMemo(() => (draft ? { kind: held.kind, path: draft.path } : held), [draft, held]);
   const sending = useLayerSending({
     workspaceId,
@@ -206,20 +210,20 @@ export default function CommentLayer({
   // shows: under the box, or in the list. Words the chip offered keep the
   // reader's own selection, as they always have; a mark under it would show
   // through only where the quote grew past it.
-  const draftMarked = draft?.selected === true && (boxDraft !== null || listOpen);
+  const draftMarked = visibleDraft?.selected === true && (visibleBoxDraft !== null || listOpen);
   // The spots to find on this document: every comment on its file, and the
   // draft's while the frame shows the file it was picked on, so its outline
   // follows the document as it scrolls.
-  const draftHere = !!draft && draft.path === docPath;
+  const draftHere = !!visibleDraft && visibleDraft.path === docPath;
   const anchors = useMemo(() => {
     const items: PageAnchorItem[] = comments.map((c) => ({ id: c.comment_id, anchor: c.anchor }));
-    if (draft && draftHere) {
+    if (visibleDraft && draftHere) {
       items.push(draftMarked
-        ? { id: DRAFT_ID, anchor: draft.anchor, mark: true, draft: true }
-        : { id: DRAFT_ID, anchor: draft.anchor, draft: true });
+        ? { id: DRAFT_ID, anchor: visibleDraft.anchor, mark: true, draft: true }
+        : { id: DRAFT_ID, anchor: visibleDraft.anchor, draft: true });
     }
     return items;
-  }, [comments, draft, draftHere, draftMarked]);
+  }, [comments, visibleDraft, draftHere, draftMarked]);
 
   // A save that writes pictures first takes a moment: a pick meanwhile would
   // change a draft the save is about to end, so the page waits for it.
@@ -230,7 +234,9 @@ export default function CommentLayer({
   // Every new comment starts here: a pick (comment mode), the words chip and
   // the selection toolbar, none of which a layer that only reads offers.
   const startDraft = (pick: PagePick, how: PickHow) => {
-    if (!saving.current) dispatch({ type: 'pick', pick, path: docPath, ...how });
+    // DALTON-HOOK(artifact-publishing-off): block starting drafts on read-only surfaces
+    if (readOnly || saving.current) return;
+    dispatch({ type: 'pick', pick, path: docPath, ...how });
   };
   const closeBox = (of: BoxOf) => dispatch({ type: 'closeBox', of, keepHover: false });
   const leaveDraft = () => dispatch({ type: 'leave' });
@@ -242,7 +248,7 @@ export default function CommentLayer({
   // card, then the mode, then the list. A draft waiting in the list takes its
   // own Esc (`DraftCard`), being where the key was pressed.
   const escapeOneLayer = () => {
-    if (boxDraft) escapeDraft();
+    if (visibleBoxDraft) escapeDraft();
     else if (open?.kind === 'card') closeBox(open);
     else if (mode) exitMode();
     else if (listOpen) closeList();
@@ -254,6 +260,8 @@ export default function CommentLayer({
     outlined: shownId,
     onHover: (hover) => dispatch({ type: 'hover', hover }),
     onPress: () => {
+      // DALTON-HOOK(artifact-publishing-off): do not trigger discard prompts for hidden read-only drafts
+      if (readOnly && open?.kind === 'draft') return null;
       dispatch({ type: 'pressAway' });
       return pressAnswer(box);
     },
@@ -303,9 +311,10 @@ export default function CommentLayer({
     size,
     shownId,
     lists: list.lists,
-    draft,
+    // DALTON-HOOK(artifact-publishing-off): hide draft pin while read-only
+    draft: visibleDraft,
     draftHere,
-    draftShown: boxDraft !== null || listOpen,
+    draftShown: visibleBoxDraft !== null || (listOpen && visibleDraft !== null),
   });
   const { draftRect, draftPinned, rectOf, whereNow, landedAt, draftLanded } = places;
   const pinsHidden = !fresh || !view.shown;
@@ -325,6 +334,8 @@ export default function CommentLayer({
   });
 
   const saveDraft = async (intent: CommentIntent) => {
+    // DALTON-HOOK(artifact-publishing-off): refuse submitting a draft once the surface is read-only
+    if (readOnly) return;
     const route = sending.draftRoute(intent);
     const serial = inHand(box)?.serial;
     if (!draft || !route || serial === undefined) return;
@@ -375,7 +386,7 @@ export default function CommentLayer({
 
   const onPin = (comment: ArtifactComment) => {
     // A press outside a draft with words in it asks before it lets them go.
-    if (boxDraft && box.text.trim()) dispatch({ type: 'askDiscard' });
+    if (visibleBoxDraft && box.text.trim()) dispatch({ type: 'askDiscard' });
     else if (listOpen) expandInList(comment);
     else if (open?.kind === 'card' && open.id === comment.comment_id) closeBox(open);
     else dispatch({ type: 'pinPressed', id: comment.comment_id });
@@ -398,20 +409,20 @@ export default function CommentLayer({
   // The draft over the page takes more parts by a modifier click, or the
   // box's "Add a part" on a touch screen, when it is a list of parts. The
   // page owns both and reports them.
-  const parts = boxDraft ? partLabels(t, boxDraft.anchor) : null;
+  const parts = visibleBoxDraft ? partLabels(t, visibleBoxDraft.anchor) : null;
   // A chip names its part by the entry it shows, so a press on a list the
   // page has since changed takes nothing out.
   const dropPart = (index: number) => {
-    const part = boxDraft && partEntries(boxDraft.anchor)?.[index];
+    const part = visibleBoxDraft && partEntries(visibleBoxDraft.anchor)?.[index];
     if (part) bridge.post({ type: 'page:drop-part', part });
   };
   const takesParts = parts !== null;
   const adding = takesParts && reports.adding.next;
   const modifierHeld = useHeldModifier(mode && takesParts, reports.adding.held);
   const outlines = spotOutlines({
-    draft: draft ? { anchor: draft.anchor, rect: draftRect, parts: reports.parts.get(DRAFT_ID) } : null,
+    draft: visibleDraft ? { anchor: visibleDraft.anchor, rect: draftRect, parts: reports.parts.get(DRAFT_ID) } : null,
     draftPinned,
-    overPage: boxDraft !== null,
+    overPage: visibleBoxDraft !== null,
     shown: shownComment
       ? { anchor: shownComment.anchor, rect: rectOf(shownComment) ?? null, parts: reports.parts.get(shownComment.comment_id) }
       : null,
@@ -420,8 +431,8 @@ export default function CommentLayer({
     hidden: pinsHidden,
   });
   const openComment = open?.kind === 'card' ? (byId.get(open.id) ?? null) : null;
-  const heading = draft ? draftHeading(t, draft.anchor) : null;
-  const current: Box | null = open?.kind === 'draft' && heading
+  const heading = visibleDraft ? draftHeading(t, visibleDraft.anchor) : null;
+  const current: Box | null = !readOnly && open?.kind === 'draft' && heading
     ? { key: `draft:${open.serial}`, label: heading.label, of: { kind: 'draft', serial: open.serial } }
     : openComment
       ? {
@@ -431,18 +442,25 @@ export default function CommentLayer({
         }
       : null;
   const { shown: boxes, gone } = useEachKeptWhileFading(current);
+  // DALTON-HOOK(artifact-publishing-off): drop any fading draft popover immediately when switching read-only
+  useEffect(() => {
+    if (!readOnly) return;
+    for (const item of boxes) {
+      if (item.of.kind === 'draft') gone(item.key);
+    }
+  }, [readOnly, boxes, gone]);
   // Held where it was while the version on screen is not yet the one the
   // page reports for, and a box carried onto it until its pin is in view.
-  const parked = box.carried === doc && (openComment ? !landedAt(openComment) : boxDraft !== null && !draftLanded());
+  const parked = box.carried === doc && (openComment ? !landedAt(openComment) : visibleBoxDraft !== null && !draftLanded());
   const currentPoint = !view.shown || parked
     ? null
-    : boxDraft
+    : visibleBoxDraft
       ? places.pinAt(null)
       : openComment
         ? places.pinAt(openComment.comment_id)
         : null;
   const popoverWidth = Math.max(220, Math.min(BOX_WIDTH, size.width - 24));
-  const clear = !keepSpotClear ? null : boxDraft ? draftRect : openComment ? (rectOf(openComment) ?? null) : null;
+  const clear = !keepSpotClear ? null : visibleBoxDraft ? draftRect : openComment ? (rectOf(openComment) ?? null) : null;
 
   // The current box, which the mode's hint gives way to where it covers it.
   const boxRef = useRef<HTMLDivElement>(null);
@@ -504,7 +522,7 @@ export default function CommentLayer({
         <CommentPins
           pins={places.pins}
           shownId={shownId}
-          draftSerial={inHand(box)?.serial ?? null}
+          draftSerial={!readOnly ? (inHand(box)?.serial ?? null) : null}
           pulse={pulse}
           madeId={box.madeId}
           size={size}
@@ -517,17 +535,18 @@ export default function CommentLayer({
 
         <PickOverlays
           mode={mode}
-          boxOpen={open !== null && !takesParts}
+          boxOpen={(visibleBoxDraft !== null || openComment !== null) && !takesParts}
           hover={box.hover}
           areaDrag={reports.areaDrag}
           picked={outlines.picked}
           area={outlines.area}
           parts={outlines.parts}
           scrolling={reports.scrolling}
-          selection={boxDraft || readOnly ? null : reports.selection}
+          // DALTON-HOOK(artifact-publishing-off): keep Ask-in-chat selection toolbar on read-only surfaces while hiding Comment
+          selection={visibleBoxDraft || (readOnly && !askInChat) ? null : reports.selection}
           size={size}
-          drafting={draft !== null}
-          onComment={(selection) => startDraft(selection, { selected: false, extend: false })}
+          drafting={visibleDraft !== null}
+          onComment={readOnly ? undefined : (selection) => startDraft(selection, { selected: false, extend: false })}
           onAsk={askInChat}
         />
 
@@ -554,7 +573,8 @@ export default function CommentLayer({
               onFilter={(filter) => dispatch({ type: 'filter', filter })}
               expandedId={box.expandedId}
               keptIds={list.keptIds}
-              draft={box.listed && heading && (
+              // DALTON-HOOK(artifact-publishing-off): hide listed draft editor while surface is read-only
+              draft={!readOnly && box.listed && heading && (
                 <DraftCard
                   label={heading.label}
                   quote={heading.quote}
@@ -582,6 +602,8 @@ export default function CommentLayer({
         </AnimatePresence>
 
         {boxes.map((item) => {
+          // DALTON-HOOK(artifact-publishing-off): unmount draft popover immediately when read-only so HeldChildren never keeps a stale composer
+          if (readOnly && item.of.kind === 'draft') return null;
           const isCurrent = item.key === current?.key;
           return (
             <CommentPopover
@@ -597,13 +619,13 @@ export default function CommentLayer({
               focus={item.of.kind === 'card' ? 'self' : open?.kind === 'draft' && !open.takesFocus ? 'none' : 'field'}
               arrival={isCurrent && openComment !== null && box.arrivalId === openComment.comment_id}
               replaced={current !== null}
-              draft={isCurrent && boxDraft ? { words: !!box.text.trim() } : null}
+              draft={isCurrent && visibleBoxDraft ? { words: !!box.text.trim() } : null}
               seeThrough={isCurrent && modifierHeld}
               onDismiss={() => closeBox(item.of)}
               onEscape={escapeOneLayer}
               onGone={() => gone(item.key)}
             >
-              {!isCurrent ? null : boxDraft ? (
+              {!isCurrent ? null : visibleBoxDraft ? (
                 composer(false)
               ) : openComment ? (
                 renderCard(openComment, false, true, OVER)

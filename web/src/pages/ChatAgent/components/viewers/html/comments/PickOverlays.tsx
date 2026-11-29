@@ -71,7 +71,8 @@ interface PickOverlaysProps {
   size: { width: number; height: number };
   /** A comment is being written: the chip that became it goes at once. */
   drafting: boolean;
-  onComment: (selection: PagePick) => void;
+  // DALTON-HOOK(artifact-publishing-off): optional so read-only surfaces can offer Ask-in-chat without Comment
+  onComment?: (selection: PagePick) => void;
   /** Quotes the words into the chat; left out, the chip offers a comment alone. */
   onAsk?: (selection: PagePick) => void;
 }
@@ -137,11 +138,13 @@ export function PickOverlays({
 
   // Outside comment mode only: in it, words picked open their box at once.
   let chip: { right: number; top: number; above: boolean } | null = null;
-  if (selection && !mode && size.width > 0) {
+  // DALTON-HOOK(artifact-publishing-off): show selection toolbar whenever either Comment or Ask-in-chat is offered
+  if (selection && !mode && size.width > 0 && (onComment || onAsk)) {
     const r = selection.rect;
     const below = r.y + r.height + 6;
     const above = below + 30 > size.height;
-    const left = Math.min(Math.max(r.x + r.width, onAsk ? 200 : 96), size.width - 8);
+    const minWidth = onComment && onAsk ? 200 : onAsk ? 120 : 96;
+    const left = Math.min(Math.max(r.x + r.width, minWidth), size.width - 8);
     chip = { right: size.width - left, top: above ? Math.max(4, r.y - 34) : below, above };
   }
   // A spot at the layer's top has no room above it for its label.
@@ -234,10 +237,13 @@ export function PickOverlays({
             exit="gone"
             variants={CHIP_VARIANTS}
           >
-            <button type="button" className="page-comments-select-action tap-target" onClick={() => onComment(selection)}>
-              <MessageSquarePlus className="h-3.5 w-3.5" />
-              {t('pageViewer:comments.comment')}
-            </button>
+            {/* DALTON-HOOK(artifact-publishing-off): hide Comment button on read-only surfaces while keeping Ask-in-chat */}
+            {onComment && (
+              <button type="button" className="page-comments-select-action tap-target" onClick={() => onComment(selection)}>
+                <MessageSquarePlus className="h-3.5 w-3.5" />
+                {t('pageViewer:comments.comment')}
+              </button>
+            )}
             {onAsk && (
               <button type="button" className="page-comments-select-action tap-target" onClick={() => onAsk(selection)}>
                 <MessageCircle className="h-3.5 w-3.5" />

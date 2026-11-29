@@ -255,6 +255,16 @@ describe('what a card offers', () => {
     expect(cardMoves(look, { ...all, writes: false })).toEqual({ menu: null, sendNow: null, reply: false });
   });
 
+  // DALTON-HOOK(artifact-publishing-off): cleanup-only read-only surface allows delete without resolve
+  it('offers delete without resolve on cleanup-only read-only surfaces', () => {
+    expect(cardMoves(look, { ...all, writes: false, canDelete: true })).toEqual({
+      menu: ['delete'],
+      resolve: false,
+      sendNow: null,
+      reply: false,
+    });
+  });
+
   it('holds Send now while where it goes is not known, and Edit while a send takes the words', () => {
     expect(cardMoves(look, { ...all, canSend: false }).sendNow).toBe('waiting');
     expect(cardMoves(look, all)).toEqual({ menu: ['edit', 'keepNote', 'delete'], sendNow: 'ready', reply: true });

@@ -25,6 +25,11 @@ _EMAIL_TOKEN_RE = re.compile(r"[^\s@<>()]+@[^\s@<>()]+\.[^\s@<>()]+")
 _warned_placeholder = False
 
 
+def _is_unexpanded_placeholder(stripped: str) -> bool:
+    """Whether a trimmed string is a literal unexpanded ``${...}`` env placeholder."""
+    return stripped.startswith("${") and stripped.endswith("}")
+
+
 def validate_sec_user_agent_header(raw: str | None) -> tuple[str | None, str | None]:
     """Validate HTTP ``User-Agent`` header safety shared by save and runtime.
 
@@ -34,7 +39,7 @@ def validate_sec_user_agent_header(raw: str | None) -> tuple[str | None, str | N
     and control-character-only strings are never treated as blank.
 
     Returns ``(cleaned_or_none, error_reason_or_none)``:
-    - Missing or plain-space blank -> ``(None, None)``
+    - Missing, plain-space blank, or unexpanded ``${...}`` placeholder -> ``(None, None)``
     - Any ASCII control character (``< 0x20`` or ``0x7F``, including CR/LF/NUL/TAB)
       -> ``(None, "non_printable")``
     - Any non-ASCII character (``> 0x7E``, which fails HTTP header latin-1/ASCII encoding)
@@ -48,7 +53,7 @@ def validate_sec_user_agent_header(raw: str | None) -> tuple[str | None, str | N
     if any(ord(ch) > 0x7E for ch in raw):
         return None, "non_ascii_header"
     stripped = raw.strip(" ")
-    if not stripped:
+    if not stripped or _is_unexpanded_placeholder(stripped):
         return None, None
     if len(stripped) > _MAX_SEC_USER_AGENT_LENGTH:
         return None, "value_too_long"
@@ -58,8 +63,12 @@ def validate_sec_user_agent_header(raw: str | None) -> tuple[str | None, str | N
 def validate_sec_user_agent_value(raw: str | None) -> tuple[str | None, str | None]:
     """Validate a saved ``SEC_USER_AGENT`` value (HTTP header safety + org & email format)."""
     cleaned, header_err = validate_sec_user_agent_header(raw)
-    if header_err is not None or cleaned is None:
+    if header_err is not None:
         return None, header_err
+    if cleaned is None:
+        if isinstance(raw, str) and _is_unexpanded_placeholder(raw.strip(" ")):
+            return None, "invalid_sec_user_agent"
+        return None, None
     email_match = _EMAIL_TOKEN_RE.search(cleaned)
     remainder = (
         cleaned[: email_match.start()] + " " + cleaned[email_match.end() :]

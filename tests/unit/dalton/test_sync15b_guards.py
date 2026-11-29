@@ -25,12 +25,16 @@ from data_client.ginlix_data import mcp_client as ginlix_mcp_client
 from ptc_agent.config.core import MCPServerConfig
 from ptc_agent.core.mcp_registry import MCPServerConnector
 from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+from src.dalton import sec_identity
+from src.dalton.deployment_credentials import hooks as dc_hooks
+from src.dalton.deployment_credentials import snapshot as dc_snapshot
 from src.data_client.edgar_access import DEFAULT_IDENTITY, edgar_identity
 from src.server.app import setup as server_setup
 from src.server.app.artifacts import comments as comments_router
 from src.server.app.artifacts.models import EditCommentMessageRequest
 from src.server.services import data_tokens
 from src.server.services.setup_settings import apply as setup_settings_apply
+from src.server.services.setup_settings import environment as setup_env
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -62,24 +66,34 @@ class TestEdgarIdentityCompat:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("sec_ua", "raw_edgar", "expected"),
+        ("dalton_enabled", "sec_ua", "raw_edgar", "expected"),
         [
             (
+                "1",
                 "Everflow Research research@everflow.ai",
                 "Legacy old@example.com",
                 "Everflow Research research@everflow.ai",
             ),
             (
+                "1",
                 "Everflow Research research@everflow.ai",
                 "${EDGAR_IDENTITY}",
                 "Everflow Research research@everflow.ai",
             ),
             (
+                "1",
                 None,
                 "   ",
-                DEFAULT_IDENTITY,
+                sec_identity.DEFAULT_SEC_USER_AGENT,
             ),
             (
+                "1",
+                "${SEC_USER_AGENT}",
+                "${EDGAR_IDENTITY}",
+                sec_identity.DEFAULT_SEC_USER_AGENT,
+            ),
+            (
+                "0",
                 "${SEC_USER_AGENT}",
                 "${EDGAR_IDENTITY}",
                 DEFAULT_IDENTITY,
@@ -89,13 +103,17 @@ class TestEdgarIdentityCompat:
     async def test_boot_fallback_normalizes_sec_identity_before_config_load(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        dalton_enabled: str,
         sec_ua: str | None,
         raw_edgar: str,
         expected: str,
     ) -> None:
-        if sec_ua is None:
-            monkeypatch.delenv("SEC_USER_AGENT", raising=False)
-        else:
+        for key in sec_identity.SEC_IDENTITY_ENV_KEYS:
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("DALTON_ENABLED", dalton_enabled)
+        monkeypatch.setattr(setup_env, "_at_start", None)
+        dc_snapshot.reset_active_snapshot_for_test()
+        if sec_ua is not None:
             monkeypatch.setenv("SEC_USER_AGENT", sec_ua)
         monkeypatch.setenv("EDGAR_IDENTITY", raw_edgar)
 
@@ -112,10 +130,42 @@ class TestEdgarIdentityCompat:
             clear_cache_mock,
         )
 
-        await server_setup._boot_credentials_and_normalize_sec_identity()
+        try:
+            await server_setup._boot_credentials_and_normalize_sec_identity()
 
-        assert os.environ["EDGAR_IDENTITY"] == expected
-        clear_cache_mock.assert_called_once_with()
+            assert os.environ["EDGAR_IDENTITY"] == expected
+            if dalton_enabled == "1" or sec_ua is not None:
+                assert os.environ["SEC_USER_AGENT"] == expected
+            clear_cache_mock.assert_called_once_with()
+
+            # Subsequent in-process EDGAR sync and Dalton env sync must never restore placeholders.
+            if dalton_enabled == "1":
+                assert sec_identity.ensure_edgar_identity_env() == expected
+                dc_hooks.sync_sec_identity_env()
+                assert os.environ["SEC_USER_AGENT"] == expected
+                assert os.environ["EDGAR_IDENTITY"] == expected
+        finally:
+            dc_snapshot.reset_active_snapshot_for_test()
+
+    def test_dalton_sec_mcp_server_skips_unexpanded_placeholders(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "dalton_sec_mcp_server_under_test",
+            REPO_ROOT / "plugins" / "dalton_sec" / "dalton_sec_mcp_server.py",
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        monkeypatch.setenv("SEC_USER_AGENT", "${SEC_USER_AGENT}")
+        monkeypatch.setenv("EDGAR_IDENTITY", "Core Ops ops@core.example")
+        assert mod._sec_user_agent() == "Core Ops ops@core.example"
+
+        monkeypatch.setenv("EDGAR_IDENTITY", "${EDGAR_IDENTITY}")
+        assert mod._sec_user_agent() == sec_identity.DEFAULT_SEC_USER_AGENT
 
 
 class TestHostedSecStoreToolPruning:
@@ -267,6 +317,74 @@ class TestHostedSecStoreToolPruning:
         assert sbx_env_on.get(HOSTED_ACCESS_ENV) == "1"
         assert "INTERNAL_SERVICE_TOKEN" not in disc_env_on
         assert "INTERNAL_SERVICE_TOKEN" not in sbx_env_on
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw_token", ["", "   ", "\t\n", "${INTERNAL_SERVICE_TOKEN}"])
+    async def test_real_configured_rejects_blank_and_placeholder_token_and_hides_hosted_tools(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw_token: str
+    ) -> None:
+        """Host data_tokens.configured(), discovery env, sandbox env, and MCP pruning share one check."""
+        self._clear_hosted_env(monkeypatch, tmp_path)
+        monkeypatch.setattr(data_tokens, "PLATFORM_SERVICE_URL", "https://platform.langalpha.example")
+        monkeypatch.setattr(data_tokens, "LANGALPHA_DATA_URL", "https://data.langalpha.example")
+        monkeypatch.setenv("LANGALPHA_DATA_URL", "https://data.langalpha.example")
+        monkeypatch.setenv("PLATFORM_SERVICE_URL", "https://platform.langalpha.example")
+        monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", raw_token)
+
+        assert data_tokens.configured() is False
+
+        cfg = MCPServerConfig(
+            name="fundamentals",
+            transport="stdio",
+            command="uv",
+            args=["run", "python", "plugins/langalpha_market_data/fundamentals_mcp_server.py"],
+            env={"LANGALPHA_DATA_URL": "${LANGALPHA_DATA_URL}"},
+        )
+        connector = MCPServerConnector(cfg)
+
+        class _FakeProvider:
+            @classmethod
+            def trusted_host(cls, _sandbox_cfg: object) -> bool:
+                return False
+
+        sandbox = object.__new__(PTCSandbox)
+        sandbox._work_dir = "/home/workspace"
+        sandbox.provider = _FakeProvider()
+        sandbox.config = SimpleNamespace(sandbox=object())
+        sandbox._builtin_servers = lambda: []
+
+        disc_env = connector._prepare_env()
+        sbx_env = sandbox._build_sandbox_env_vars({})
+        assert HOSTED_ACCESS_ENV not in disc_env
+        assert HOSTED_ACCESS_ENV not in sbx_env
+        assert "INTERNAL_SERVICE_TOKEN" not in disc_env
+        assert "INTERNAL_SERVICE_TOKEN" not in sbx_env
+
+        # Simulate the discovery subprocess environment directly.
+        with patch.dict(os.environ, disc_env, clear=True):
+            assert has_hosted_sec_store() is False
+            mcp = MCPServer("test-fundamentals-blank-token")
+            register_ownership_tools(mcp)
+            hosted_names = {t.__name__ for t in HOSTED_SEC_STORE_TOOLS}
+            removed = prune_hosted_only_tools(mcp)
+            assert set(removed) == hosted_names
+            after = {t.name for t in await mcp.list_tools()}
+            assert after.isdisjoint(hosted_names)
+
+        # With a real token, real data_tokens.configured() enables discovery and keeps all 3 tools.
+        monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "real-service-token-0123456789")
+        assert data_tokens.configured() is True
+        disc_env_valid = connector._prepare_env()
+        sbx_env_valid = sandbox._build_sandbox_env_vars({})
+        assert disc_env_valid.get(HOSTED_ACCESS_ENV) == "1"
+        assert sbx_env_valid.get(HOSTED_ACCESS_ENV) == "1"
+        assert "INTERNAL_SERVICE_TOKEN" not in disc_env_valid
+        assert "INTERNAL_SERVICE_TOKEN" not in sbx_env_valid
+        with patch.dict(os.environ, disc_env_valid, clear=True):
+            assert has_hosted_sec_store() is True
+            mcp_ok = MCPServer("test-fundamentals-valid-token")
+            register_ownership_tools(mcp_ok)
+            assert prune_hosted_only_tools(mcp_ok) == []
 
     def test_sandbox_sec_modules_do_not_import_src_dalton(self) -> None:
         sandbox_files = [
