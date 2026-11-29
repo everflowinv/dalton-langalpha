@@ -2233,7 +2233,8 @@ def _match_source_documents_for_cell(
 _SUB_ANNUAL_PERIOD_RE = re.compile(
     r"(?:^|[^0-9a-z])(?:"
     r"[1-4]q\s*\d{2,4}|q[1-4](?:\s*(?:fy)?\d{2,4})?|\d{2,4}\s*q[1-4]"
-    r"|(?:first|second|third|fourth|1st|2nd|3rd|4th)[\s\-]+quarter|quarters?\s+ended"
+    r"|(?:first|second|third|fourth|1st|2nd|3rd|4th)[\s\-]+quarter|quarter(?:s|ly)?"
+    r"|(?:three|six|nine)\s+and\s+(?:six|nine|twelve)\s+months?"
     r"|three\s+months?\s+ended|six\s+months?\s+ended|nine\s+months?\s+ended"
     r"|h[12](?:\s*(?:fy)?\d{2,4})?|[12]h(?:\s*(?:fy)?\d{2,4})?"
     r"|(?:6m|9m|ytd)(?:\s*(?:fy)?\d{2,4})?"
@@ -2265,7 +2266,7 @@ def _period_matches_text(period_norm: str, period_raw: str, text: str) -> bool:
             rf"|full[\s\-]*year\s*(?:fy\s*)?(?:{yyyy}|{yy})"
             rf"|(?:{yyyy}|{yy})\s*full[\s\-]*year"
             # "year ended December 31, 2025" / "Dec. 31, 2025" / "31 December 2025" / "ended in 2025"
-            rf"|(?:fiscal\s+year|year|twelve\s+months?|12\s+months?)\s+"
+            rf"|(?:fiscal\s+years?|years?|twelve\s+months?|12\s+months?)\s+"
             rf"(?:ended\s+(?:[a-z]+\.?\s+\d{{1,2}},?\s*|\d{{1,2}}\s+[a-z]+\.?,?\s*|[^.,;:\n]{{0,32}}))?{yyyy}"
             rf"|{yyyy}\s*(?:财年|财政年度|年度|年\s*全年|全年)"
             rf"|全年\s*{yyyy}"

@@ -5594,3 +5594,15 @@ def test_r6c_quote_sign_and_more_date_forms(quote, value, expected):
 
 def test_r6c_signed_number_extraction_reads_adjacent_fu_as_negative():
     assert _mat_r6._extract_signed_numbers("营业利润为负120亿元") == [-120.0]
+
+
+@_pytest_r6.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Revenue for the quarter and year ended December 31, 2025 was 30", False),
+        ("Revenue for the three and twelve months ended December 31, 2025 was 30", False),
+        ("Revenue for the years ended December 31, 2025 was 100", True),
+    ],
+)
+def test_r6d_fy_split_quarter_wording_and_plural_years(text, expected):
+    assert _mat_r6._period_matches_text("FY2025", "FY2025", text) is expected
