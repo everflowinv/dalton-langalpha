@@ -7,8 +7,9 @@ WORKDIR /web
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 COPY web/patches/ patches/
 RUN npm install -g "$(node -p 'require("./package.json").packageManager')"
-RUN --mount=type=cache,id=langalpha-web-pnpm-store,target=/pnpm-store \
-    pnpm install --frozen-lockfile --store-dir /pnpm-store
+# DALTON-HOOK(backend-build-speed): plain pnpm install without BuildKit cache mounts
+# so hosts without Docker Buildx (classic builder fallback) can build this Dockerfile.
+RUN pnpm install --frozen-lockfile
 # The build's inputs and nothing else, so an edit elsewhere under web/ (e2e,
 # docs, the app's own entry) leaves this layer cached. tsconfig*.json all come
 # because tsconfig.json references the others for the resolver.
@@ -52,23 +53,66 @@ COPY libs/edgar-engine/ libs/edgar-engine/
 # Install dependencies (frozen = use lockfile exactly).
 ARG INSTALL_OBSERVABILITY=false
 ARG INSTALL_CLAUDE_CODE=false
-# DALTON-HOOK(backend-build-speed): BuildKit uv download cache (UV_LINK_MODE=copy) and optional
-# PyPI mirror (empty by default = upstream PyPI; when set, exports locked SHA-256 hashes without
-# modifying uv.lock, installs PyPI packages with --require-hashes from the mirror, then runs
-# uv sync --frozen for local editable packages).
+# DALTON-HOOK(backend-build-speed): optional PyPI mirror (empty by default = exact upstream
+# uv sync against official PyPI; when set, filters uv.lock for platform-compatible wheels,
+# installs only hash-verified wheels from the mirror with --require-hashes --only-binary :all:
+# so no source builds or unverified build dependencies ever come from the mirror, then finishes
+# any remaining sdist and local editable packages with uv sync --frozen against official PyPI).
 ARG DALTON_PYPI_MIRROR=""
-RUN --mount=type=cache,id=dalton-uv-cache,target=/root/.cache/uv \
-    set -e; \
-    export UV_LINK_MODE=copy; \
+RUN set -e; \
     extras=""; \
     if [ "$INSTALL_OBSERVABILITY" = "true" ]; then extras="$extras --extra observability"; fi; \
     if [ "$INSTALL_CLAUDE_CODE" = "true" ]; then extras="$extras --extra claude-code"; fi; \
     if [ -n "$DALTON_PYPI_MIRROR" ]; then \
         uv venv /app/.venv \
         && uv export --frozen --no-dev $extras --no-emit-workspace --no-emit-local --no-header --no-annotate -o /tmp/requirements.lock.txt \
-        && uv pip install --python /app/.venv/bin/python --require-hashes --no-deps --default-index "$DALTON_PYPI_MIRROR" -r /tmp/requirements.lock.txt \
-        && rm -f /tmp/requirements.lock.txt \
-        && uv sync --frozen --no-dev $extras --default-index "$DALTON_PYPI_MIRROR"; \
+        && printf '%s\n' \
+            'import pathlib, platform, re, sys, tomllib' \
+            'norm = lambda s: re.sub(r"[-_.]+", "-", s).lower()' \
+            'v = sys.version_info; maj, mn = v.major, v.minor' \
+            'cp = f"cp{maj}{mn}"; abi3_pys = {f"cp{maj}{m}" for m in range(2, mn + 1)}' \
+            'py_none = {f"py{maj}", cp} | {f"py{maj}{m}" for m in range(0, mn + 1)}' \
+            'mach = platform.machine().lower(); libc, lver = platform.libc_ver()' \
+            'glibc = tuple(int(x) for x in lver.split(".")[:2]) if libc == "glibc" and "." in lver else (0, 0)' \
+            'def plat_ok(pt):' \
+            '    if pt == "any": return True' \
+            '    if sys.platform != "linux": return False' \
+            '    if pt == f"linux_{mach}": return True' \
+            '    if libc != "glibc": return False' \
+            '    if mach == "x86_64" and pt in ("manylinux1_x86_64", "manylinux2010_x86_64", "manylinux2014_x86_64"): return True' \
+            '    if mach == "aarch64" and pt == "manylinux2014_aarch64": return True' \
+            '    m = re.fullmatch(r"manylinux_(\d+)_(\d+)_(.+)", pt)' \
+            '    return bool(m and m.group(3) == mach and (int(m.group(1)), int(m.group(2))) <= glibc)' \
+            'def wheel_ok(url):' \
+            '    fn = url.rsplit("/", 1)[-1].split("?", 1)[0].split("#", 1)[0]' \
+            '    if not fn.endswith(".whl"): return False' \
+            '    parts = fn[:-4].split("-")' \
+            '    if len(parts) < 5: return False' \
+            '    pys, abis, plats = parts[-3].split("."), parts[-2].split("."), parts[-1].split(".")' \
+            '    if not any(plat_ok(pt) for pt in plats): return False' \
+            '    return any((p == cp and a == cp) or (a == "abi3" and p in abi3_pys) or (a == "none" and p in py_none) for p in pys for a in abis)' \
+            'lock = tomllib.loads(pathlib.Path(sys.argv[1]).read_text("utf-8"))' \
+            'wheel_pkgs = {(norm(p["name"]), p.get("version", "")) for p in lock.get("package", []) if p.get("source", {}).get("registry") == "https://pypi.org/simple" and any(wheel_ok(w.get("url", "")) for w in p.get("wheels", []))}' \
+            'blocks, cur = [], []' \
+            'for line in pathlib.Path(sys.argv[2]).read_text("utf-8").splitlines():' \
+            '    if not line.strip(): continue' \
+            '    if line[0].isspace(): cur.append(line)' \
+            '    else:' \
+            '        if cur: blocks.append(cur)' \
+            '        cur = [line]' \
+            'if cur: blocks.append(cur)' \
+            'kept = []' \
+            'for b in blocks:' \
+            '    m = re.match(r"^([A-Za-z0-9._-]+)==([^\s;\\]+)", b[0])' \
+            '    if m and (norm(m.group(1)), m.group(2)) in wheel_pkgs and any("--hash=" in l for l in b):' \
+            '        kept.append("\n".join(b))' \
+            'pathlib.Path(sys.argv[3]).write_text("\n".join(kept) + ("\n" if kept else ""), "utf-8")' \
+            | /app/.venv/bin/python - /app/uv.lock /tmp/requirements.lock.txt /tmp/requirements.wheels.txt \
+        && if [ -s /tmp/requirements.wheels.txt ]; then \
+            uv pip install --python /app/.venv/bin/python --require-hashes --only-binary :all: --no-deps --default-index "$DALTON_PYPI_MIRROR" -r /tmp/requirements.wheels.txt; \
+        fi \
+        && rm -f /tmp/requirements.lock.txt /tmp/requirements.wheels.txt \
+        && uv sync --frozen --no-dev $extras; \
     else \
         uv sync --frozen --no-dev $extras; \
     fi
@@ -79,15 +123,24 @@ RUN --mount=type=cache,id=dalton-uv-cache,target=/root/.cache/uv \
 # Playwright's own headless shell too, for the PDF and widget renders: it is
 # what a plain Playwright launch looks for, and patchright pins its revision
 # apart from Playwright's, so the two need not match. A no-op when they do.
-# DALTON-HOOK(backend-build-speed): BuildKit browser cache mount for Patchright/Playwright/Scrapling
-# (installed into /tmp/playwright-cache with --no-sync and copied to /root/.cache/ms-playwright
-# so the image runtime layout stays identical to upstream without re-downloading browsers).
-RUN --mount=type=cache,id=dalton-playwright-cache,target=/tmp/playwright-cache \
-    PLAYWRIGHT_BROWSERS_PATH=/tmp/playwright-cache uv run --no-sync patchright install --with-deps chromium \
-    && PLAYWRIGHT_BROWSERS_PATH=/tmp/playwright-cache uv run --no-sync playwright install --only-shell chromium \
-    && PLAYWRIGHT_BROWSERS_PATH=/tmp/playwright-cache uv run --no-sync scrapling install \
-    && mkdir -p /root/.cache/ms-playwright \
-    && cp -a /tmp/playwright-cache/. /root/.cache/ms-playwright/
+# DALTON-HOOK(backend-build-speed): bounded retries with incremental backoff for browser downloads
+# (patchright / playwright / scrapling) without BuildKit cache mounts so classic builder works
+# and installed runtime paths stay identical to upstream.
+RUN set -e; \
+    retry() { \
+        attempt=1; \
+        while true; do \
+            if "$@"; then return 0; fi; \
+            if [ "$attempt" -ge 3 ]; then return 1; fi; \
+            delay=$((attempt * 5)); \
+            echo "Retrying ($attempt/3) after ${delay}s: $*" >&2; \
+            sleep "$delay"; \
+            attempt=$((attempt + 1)); \
+        done; \
+    }; \
+    retry uv run patchright install --with-deps chromium; \
+    retry uv run playwright install --only-shell chromium; \
+    retry uv run scrapling install
 
 # Copy application source (will be overridden by volume mounts in dev).
 # ./libs/chartkit is mounted too, which hides the render page copied into it,

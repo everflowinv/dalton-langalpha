@@ -75,8 +75,6 @@ fi
 
 export BUILD_GIT_SHA
 export BUILD_GIT_DIRTY
-export DOCKER_BUILDKIT=1
-export COMPOSE_DOCKER_CLI_BUILD=1
 
 DALTON_PYPI_MIRROR="${DALTON_PYPI_MIRROR-https://pypi.tuna.tsinghua.edu.cn/simple}"
 export DALTON_PYPI_MIRROR
