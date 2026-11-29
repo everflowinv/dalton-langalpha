@@ -2738,3 +2738,14 @@ async def test_s2_r6_item6_chunked_publish_locked_and_no_readable_sandbox_temp_b
             assert "DIGEST_STALE_VERSION" in res.output
         assert not (ws_root / rel_path).exists()
         assert list(fence_dir.glob(".stage.*")) == []
+
+
+def test_probe_parser_rejects_abbreviated_env_file_option() -> None:
+    """D9 merge review: `--env` / `--env-f` must not be accepted as abbreviations of
+    `--env-file`, since the pre-scan that aborts on unreadable env files only knows the full name."""
+    from scripts.dalton.ops import gws_migration_probe as probe
+
+    parser = probe.build_parser()
+    for abbreviated in ("--env", "--env-f"):
+        with pytest.raises(SystemExit):
+            parser.parse_args([abbreviated, "/nonexistent.env", "drain"])

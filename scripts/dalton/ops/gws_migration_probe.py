@@ -2894,7 +2894,9 @@ async def run_mail_shadow_streak_check(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Google Workspace official MCP migration probe, drill & drain CLI (Everflow ops)."
+        description="Google Workspace official MCP migration probe, drill & drain CLI (Everflow ops).",
+        # The --env-file pre-scan only knows full option names; abbreviations must not slip past it.
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--env-file",
