@@ -398,7 +398,8 @@ class TestReadWriteValidationAndConflicts:
             assert data0["feishu_events_url"] == f"https://research.example.com{FEISHU_INTEGRATION_EVENTS_PATH}"
             assert data0["google_redirect_uri_eligible"] is True
             assert data0["google_redirect_uri_reason"] is None
-            assert len(data0["fields"]) == 6
+            assert len([f for f in data0["fields"] if f["batch"] == 1]) == 6
+            assert len(data0["fields"]) == 31
 
             # Write all 6 B1 credentials in one atomic request
             put1 = client.put(
@@ -1710,8 +1711,8 @@ class TestBatch2DeploymentCredentials:
     def test_default_max_batch_gating_profile_filtering_and_rollback_silence(
         self, monkeypatch: pytest.MonkeyPatch, max_batch: int
     ) -> None:
-        # Verify production default constant remains 1 in Step 2a
-        assert dc_catalog.DEFAULT_MAX_BATCH == 1
+        # Verify production default constant is switched to 2 in Step 2b
+        assert dc_catalog.DEFAULT_MAX_BATCH == 2
 
         client, _ = self._setup_batch2_env(
             monkeypatch,

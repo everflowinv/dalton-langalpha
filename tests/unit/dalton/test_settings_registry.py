@@ -2975,6 +2975,8 @@ def test_workspace_computer_and_deployment_settings_are_registered():
     from src.dalton.deployment_credentials.catalog import (
         BATCH1_FIELD_SPECS,
         BATCH2_FIELD_SPECS,
+        FIRECRAWL_API_KEY,
+        is_firecrawl_pool_key,
     )
 
     catalog.key_specs.cache_clear()
@@ -2986,12 +2988,48 @@ def test_workspace_computer_and_deployment_settings_are_registered():
         *(spec.name for spec in BATCH1_FIELD_SPECS),
         *(spec.name for spec in BATCH2_FIELD_SPECS),
     ):
-        discovered.add(f"deployment_settings.{name}")
+        # Dynamic Firecrawl pool slots (FIRECRAWL_API_KEY_2..16) are managed under
+        # the single FIRECRAWL_API_KEY key-pool entry in settings_registry.yaml.
+        canonical = FIRECRAWL_API_KEY if is_firecrawl_pool_key(name) else name
+        discovered.add(f"deployment_settings.{canonical}")
 
     _assert_all_registered(
         discovered,
         source="WorkspaceUpdate / WorkspaceTrackingUpdateRequest / BrowserChoicesUpdate / desktopSettings.js / setup_settings.catalog",
     )
+
+
+def test_deployment_credentials_catalog_matches_settings_registry():
+    """Verify every Batch 1 & Batch 2 DaltonDeploymentFieldSpec aligns with
+    settings_registry.yaml (key, /settings?tab=deploymentCredentials web_entry,
+    cos: excluded:admin_session_only, and exact DeploymentProfile set) (§5.2.3, §5.2.4)."""
+    from src.dalton.deployment_credentials.catalog import (
+        BATCH1_FIELD_SPECS,
+        BATCH2_FIELD_SPECS,
+    )
+
+    entries_by_key = {str(item["key"]): item for item in _load_registry()}
+    all_specs = (*BATCH1_FIELD_SPECS, *BATCH2_FIELD_SPECS)
+    assert len(BATCH1_FIELD_SPECS) == 6
+    assert len(BATCH2_FIELD_SPECS) == 26
+
+    for spec in all_specs:
+        reg_key = f"deployment_settings.{spec.name}"
+        assert reg_key in entries_by_key, f"Missing {reg_key} in settings_registry.yaml"
+        entry = entries_by_key[reg_key]
+        assert "/settings?tab=deploymentCredentials" in str(entry["web_entry"]), (
+            f"{reg_key}: web_entry must reference /settings?tab=deploymentCredentials, "
+            f"got {entry['web_entry']!r}"
+        )
+        assert entry["cos"] == "excluded:admin_session_only", (
+            f"{reg_key}: cos must be 'excluded:admin_session_only', got {entry['cos']!r}"
+        )
+        expected_profiles = {p.value for p in spec.profiles}
+        actual_profiles = set(entry["profiles"])
+        assert actual_profiles == expected_profiles, (
+            f"{reg_key}: profiles mismatch — registry has {sorted(actual_profiles)}, "
+            f"catalog has {sorted(expected_profiles)}"
+        )
 
 
 # ---------------------------------------------------------------------------

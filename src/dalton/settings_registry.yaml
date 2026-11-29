@@ -1340,9 +1340,9 @@ settings:
   # ===========================================================================
   - key: deployment_settings.SANDBOX_PROVIDER
     stored_in: deployment_settings（name = 'SANDBOX_PROVIDER'，pgcrypto 加密）
-    web_entry: 自部署引导 / 设置 → 服务器 → 代码运行环境
-    cos: excluded:部署级沙箱运行时选择，由自部署管理员在服务器设置页配置
-    profiles: [core]
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 默认代码执行沙箱提供商
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
 
   - key: deployment_settings.LOCAL_INSTALL_GROUPS
     stored_in: deployment_settings（name = 'LOCAL_INSTALL_GROUPS'，pgcrypto 加密）
@@ -1358,39 +1358,39 @@ settings:
 
   - key: deployment_settings.FMP_API_KEY
     stored_in: deployment_settings（name = 'FMP_API_KEY'，pgcrypto 加密）
-    web_entry: 自部署引导 / 设置 → 服务器 → 市场数据密钥
-    cos: excluded:部署级第三方数据供应商 API 密钥，由管理员在服务器设置页配置
-    profiles: [core]
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ FMP 金融行情与财务 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
 
   - key: deployment_settings.TAVILY_API_KEY
     stored_in: deployment_settings（name = 'TAVILY_API_KEY'，pgcrypto 加密）
-    web_entry: 自部署引导 / 设置 → 服务器 → 网络搜索密钥
-    cos: excluded:部署级网络搜索 API 密钥，由管理员在服务器设置页配置
-    profiles: [core]
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Tavily 网页搜索 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
 
   - key: deployment_settings.SERPER_API_KEY
     stored_in: deployment_settings（name = 'SERPER_API_KEY'，pgcrypto 加密）
-    web_entry: 自部署引导 / 设置 → 服务器 → 网络搜索密钥
-    cos: excluded:部署级网络搜索 API 密钥，由管理员在服务器设置页配置
-    profiles: [core]
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Serper Google 搜索 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
 
   - key: deployment_settings.BOCHA_API_KEY
     stored_in: deployment_settings（name = 'BOCHA_API_KEY'，pgcrypto 加密）
-    web_entry: 自部署引导 / 设置 → 服务器 → 网络搜索密钥
-    cos: excluded:部署级网络搜索 API 密钥，由管理员在服务器设置页配置
-    profiles: [core]
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 博查（Bocha）中文搜索 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
 
   - key: deployment_settings.EXA_API_KEY
     stored_in: deployment_settings（name = 'EXA_API_KEY'，pgcrypto 加密）
-    web_entry: 自部署引导 / 设置 → 服务器 → 网络搜索密钥
-    cos: excluded:部署级网络搜索 API 密钥，由管理员在服务器设置页配置
-    profiles: [core]
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Exa 语义搜索 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
 
   - key: deployment_settings.PARALLEL_API_KEY
     stored_in: deployment_settings（name = 'PARALLEL_API_KEY'，pgcrypto 加密）
-    web_entry: 自部署引导 / 设置 → 服务器 → 网络搜索密钥
-    cos: excluded:部署级网络搜索 API 密钥，由管理员在服务器设置页配置
-    profiles: [core]
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Parallel 网页深度检索 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
 
   - key: deployment_settings.DEEPSEEK_API_KEY
     stored_in: deployment_settings（name = 'DEEPSEEK_API_KEY'，pgcrypto 加密）
@@ -1399,22 +1399,22 @@ settings:
     profiles: [core]
 
   - key: deployment_settings.FIRECRAWL_API_KEY
-    stored_in: deployment_settings（name = 'FIRECRAWL_API_KEY'，pgcrypto 加密）
-    web_entry: 自部署引导 / 设置 → 服务器 → 网页抓取密钥
-    cos: excluded:部署级网页抓取 API 密钥，由管理员在服务器设置页配置
-    profiles: [core]
+    stored_in: deployment_settings（name = 'FIRECRAWL_API_KEY' 及动态池 'FIRECRAWL_API_KEY_2..16'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Firecrawl 网页抓取密钥池
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
 
   - key: deployment_settings.DAYTONA_API_KEY
     stored_in: deployment_settings（name = 'DAYTONA_API_KEY'，pgcrypto 加密）
-    web_entry: 自部署引导 / 设置 → 服务器 → 云沙箱密钥
-    cos: excluded:部署级云沙箱供应商 API 密钥，由管理员在服务器设置页配置
-    profiles: [core]
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Daytona 云沙箱 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
 
   - key: deployment_settings.E2B_API_KEY
     stored_in: deployment_settings（name = 'E2B_API_KEY'，pgcrypto 加密）
-    web_entry: 自部署引导 / 设置 → 服务器 → 云沙箱密钥
-    cos: excluded:部署级云沙箱供应商 API 密钥，由管理员在服务器设置页配置
-    profiles: [core]
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ E2B 云沙箱 API 密钥
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
 
   # ===========================================================================
   # 11. 桌面端本机设置（desktop/src/store.js，当前设备 settings.json）
@@ -1484,8 +1484,8 @@ settings:
   # ===========================================================================
   - key: deployment_settings.DALTON_GOOGLE_OAUTH_CLIENT_ID
     stored_in: deployment_settings（name = 'DALTON_GOOGLE_OAUTH_CLIENT_ID'，pgcrypto 加密）
-    web_entry: 设置 → 部署设置 → 集成凭据 → Google 授权客户端 ID
-    cos: excluded:部署级集成凭据，由管理员在部署设置页配置
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Google OAuth 客户端 ID
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
     routes:
       - PUT /api/v1/dalton/deployment-settings
@@ -1495,128 +1495,128 @@ settings:
 
   - key: deployment_settings.DALTON_GOOGLE_OAUTH_CLIENT_SECRET
     stored_in: deployment_settings（name = 'DALTON_GOOGLE_OAUTH_CLIENT_SECRET'，pgcrypto 加密）
-    web_entry: 设置 → 部署设置 → 集成凭据 → Google 授权客户端密钥
-    cos: excluded:部署级集成凭据，由管理员在部署设置页配置
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Google OAuth 客户端密钥
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_FEISHU_APP_ID
     stored_in: deployment_settings（name = 'DALTON_FEISHU_APP_ID'，pgcrypto 加密）
-    web_entry: 设置 → 部署设置 → 集成凭据 → 飞书应用 App ID
-    cos: excluded:部署级集成凭据，由管理员在部署设置页配置
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 飞书应用 App ID
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_FEISHU_APP_SECRET
     stored_in: deployment_settings（name = 'DALTON_FEISHU_APP_SECRET'，pgcrypto 加密）
-    web_entry: 设置 → 部署设置 → 集成凭据 → 飞书应用 App Secret
-    cos: excluded:部署级集成凭据，由管理员在部署设置页配置
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 飞书应用 App Secret
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_FEISHU_ENCRYPT_KEY
     stored_in: deployment_settings（name = 'DALTON_FEISHU_ENCRYPT_KEY'，pgcrypto 加密）
-    web_entry: 设置 → 部署设置 → 集成凭据 → 飞书事件加密密钥
-    cos: excluded:部署级集成凭据，由管理员在部署设置页配置
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 飞书事件加密密钥（Encrypt Key）
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_FEISHU_VERIFICATION_TOKEN
     stored_in: deployment_settings（name = 'DALTON_FEISHU_VERIFICATION_TOKEN'，pgcrypto 加密）
-    web_entry: 设置 → 部署设置 → 集成凭据 → 飞书事件校验令牌
-    cos: excluded:部署级集成凭据，由管理员在部署设置页配置
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 飞书事件验证令牌（Verification Token）
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.SEC_USER_AGENT
     stored_in: deployment_settings（name = 'SEC_USER_AGENT'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ SEC EDGAR 合规身份
-    cos: excluded:admin_session_only（部署级集成凭据，由管理员在集成凭据页配置）
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.BRAND_NAME
     stored_in: deployment_settings（name = 'BRAND_NAME'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 系统显示品牌名称
-    cos: excluded:admin_session_only（部署级品牌配置，由管理员在集成凭据页配置）
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_TIMEZONE
     stored_in: deployment_settings（name = 'DALTON_TIMEZONE'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 部署默认时区
-    cos: excluded:admin_session_only（部署级默认时区配置，由管理员在集成凭据页配置）
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_INVITE_EMAIL_DOMAIN
     stored_in: deployment_settings（name = 'DALTON_INVITE_EMAIL_DOMAIN'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 本地账号默认内部邮箱域名后缀
-    cos: excluded:admin_session_only（部署级本地账号配置，由管理员在集成凭据页配置）
+    cos: excluded:admin_session_only
     profiles: [core]
 
   - key: deployment_settings.DALTON_DISABLED_PROVIDERS
     stored_in: deployment_settings（name = 'DALTON_DISABLED_PROVIDERS'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 全局熔断禁用模型供应商列表
-    cos: excluded:admin_session_only（部署级模型熔断策略，由管理员在集成凭据页配置）
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_ASSIST_FALLBACK_MODEL
     stored_in: deployment_settings（name = 'DALTON_ASSIST_FALLBACK_MODEL'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 辅助任务兜底模型列表
-    cos: excluded:admin_session_only（部署级辅助模型兜底策略，由管理员在集成凭据页配置）
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_BUDGET_GATE
     stored_in: deployment_settings（name = 'DALTON_BUDGET_GATE'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 团队每日费用硬门禁开关
-    cos: excluded:admin_session_only（部署级团队预算门禁开关，由管理员在集成凭据页配置）
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_ARTIFACT_PUBLISHING_ENABLED
     stored_in: deployment_settings（name = 'DALTON_ARTIFACT_PUBLISHING_ENABLED'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 产物发布、版本与划词评论总开关
-    cos: excluded:admin_session_only（部署级产物发布总开关，由管理员在集成凭据页配置）
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_CAP_COLLEAGUE_SHARING
     stored_in: deployment_settings（name = 'DALTON_CAP_COLLEAGUE_SHARING'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 同事工作区共享与跨区访问能力
-    cos: excluded:admin_session_only（部署级团队协作能力开关，由管理员在集成凭据页配置）
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.DALTON_COLLEAGUE_DISPATCH_ENABLED
     stored_in: deployment_settings（name = 'DALTON_COLLEAGUE_DISPATCH_ENABLED'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 研究总监向同事工作区派活开关
-    cos: excluded:admin_session_only（部署级团队协作派活开关，由管理员在集成凭据页配置）
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.PLUGIN_MARKETPLACE_URL
     stored_in: deployment_settings（name = 'PLUGIN_MARKETPLACE_URL'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 外部插件市场目录地址
-    cos: excluded:admin_session_only（部署级外部插件市场配置，由管理员在集成凭据页配置）
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.PLUGIN_MARKETPLACE_TOKEN
     stored_in: deployment_settings（name = 'PLUGIN_MARKETPLACE_TOKEN'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 私有插件市场只读令牌
-    cos: excluded:admin_session_only（部署级外部插件市场密钥，由管理员在集成凭据页配置）
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.APNS_KEY_ID
     stored_in: deployment_settings（name = 'APNS_KEY_ID'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ APNs 密钥标识（Key ID）
-    cos: excluded:admin_session_only（部署级移动推送凭据，由管理员在集成凭据页配置）
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.APNS_TEAM_ID
     stored_in: deployment_settings（name = 'APNS_TEAM_ID'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Apple 开发者团队 ID（Team ID）
-    cos: excluded:admin_session_only（部署级移动推送凭据，由管理员在集成凭据页配置）
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.APNS_PRIVATE_KEY
     stored_in: deployment_settings（name = 'APNS_PRIVATE_KEY'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ APNs .p8 私钥（PEM）
-    cos: excluded:admin_session_only（部署级移动推送密钥，由管理员在集成凭据页配置）
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: deployment_settings.APNS_BUNDLE_IDS
     stored_in: deployment_settings（name = 'APNS_BUNDLE_IDS'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 允许推送的客户端 Bundle ID 列表
-    cos: excluded:admin_session_only（部署级移动推送配置，由管理员在集成凭据页配置）
+    cos: excluded:admin_session_only
     profiles: [everflow, core]
 
   - key: integration.preferences
