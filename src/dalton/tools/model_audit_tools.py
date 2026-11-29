@@ -2233,7 +2233,7 @@ def _match_source_documents_for_cell(
 _SUB_ANNUAL_PERIOD_RE = re.compile(
     r"(?:^|[^0-9a-z])(?:"
     r"[1-4]q\s*\d{2,4}|q[1-4](?:\s*(?:fy)?\d{2,4})?|\d{2,4}\s*q[1-4]"
-    r"|(?:first|second|third|fourth|1st|2nd|3rd|4th)[\s\-]+quarter|quarter(?:s|ly)?"
+    r"|(?:first|second|third|fourth|1st|2nd|3rd|4th)[\s\-]+quarter|quarters?"
     r"|(?:three|six|nine)\s+and\s+(?:six|nine|twelve)\s+months?"
     r"|three\s+months?\s+ended|six\s+months?\s+ended|nine\s+months?\s+ended"
     r"|h[12](?:\s*(?:fy)?\d{2,4})?|[12]h(?:\s*(?:fy)?\d{2,4})?"
@@ -2275,7 +2275,17 @@ def _period_matches_text(period_norm: str, period_raw: str, text: str) -> bool:
             low,
         )
         # A line mentioning a quarter / half-year / year-to-date period is never unambiguous FY.
-        if _SUB_ANNUAL_PERIOD_RE.search(_FULL_YEAR_CUMULATIVE_RE.sub("全年", low)):
+        check = _FULL_YEAR_CUMULATIVE_RE.sub("全年", low)
+        # "截至2025年12月31日止年度，累计…" — "累计" qualified by the full-year period is still
+        # full year, as long as the line has no other cut-off date and no "年初至今".
+        if (
+            explicit_fy
+            and "止年度" in check
+            and "年初至今" not in check
+            and len(re.findall(r"截至", check)) == 1
+        ):
+            check = check.replace("累计", " ")
+        if _SUB_ANNUAL_PERIOD_RE.search(check):
             return False
         return bool(explicit_fy)
 
@@ -2305,11 +2315,16 @@ def _period_matches_text(period_norm: str, period_raw: str, text: str) -> bool:
 
 
 _QUOTE_FORM_STRIP_RE = re.compile(r"\b(?:10-[KQ]|20-F|40-F|6-K|8-K)(?:/A)?\b", re.IGNORECASE)
+# Whole month names or their standard abbreviations only ("mar" must not match "market").
+_MONTH_NAME_RE = (
+    r"(?:january|february|march|april|may|june|july|august|september|october|november|december"
+    r"|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b\.?"
+)
 # Dates and SEC accession numbers carry digits that are not financial values.
 _QUOTE_DATE_STRIP_RE = re.compile(
     r"(?<!\d)\d{10}-\d{2}-\d{6}(?!\d)"
-    r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s*\d{4}(?!\d)"
-    r"|(?<!\d)\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?,?\s+\d{4}(?!\d)"
+    rf"|\b{_MONTH_NAME_RE}\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,\s*|\s+)(?:19|20)\d{{2}}(?!\d)"
+    rf"|(?<!\d)\d{{1,2}}(?:st|nd|rd|th)?\s+{_MONTH_NAME_RE},?\s+(?:19|20)\d{{2}}(?!\d)"
     r"|(?<!\d)(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}(?!\d)|(?<!\d)\d{1,2}/\d{1,2}/(?:19|20)?\d{2}(?!\d)"
     r"|\d{4}\s*年\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?",
     re.IGNORECASE,

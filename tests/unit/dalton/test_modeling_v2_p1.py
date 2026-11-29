@@ -5606,3 +5606,21 @@ def test_r6c_signed_number_extraction_reads_adjacent_fu_as_negative():
 )
 def test_r6d_fy_split_quarter_wording_and_plural_years(text, expected):
     assert _mat_r6._period_matches_text("FY2025", "FY2025", text) is expected
+
+
+@_pytest_r6.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("For the year ended December 31, 2025, total revenue was $100 million, based on figures reported quarterly.", True),
+        ("截至2025年12月31日止年度，累计实现营业收入100亿元", True),
+        ("截至2025年12月31日止年度计划；截至2025年6月30日累计营收30亿元", False),
+    ],
+)
+def test_final_fy_quarterly_frequency_and_qualified_cumulative(text, expected):
+    assert _mat_r6._period_matches_text("FY2025", "FY2025", text) is expected
+
+
+def test_final_date_strip_keeps_market_numbers():
+    assert _mat_r6._quote_contains_value("domestic market 12025 million RMB", 12025) is True
+    assert _mat_r6._quote_contains_value("As of March 31, 2025", 31) is False
+    assert _mat_r6._quote_contains_value("As of 31st December 2025", 31) is False
