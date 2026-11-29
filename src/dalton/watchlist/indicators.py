@@ -25,6 +25,13 @@ _EXCHANGE_TZ_BY_SUFFIX: tuple[tuple[str, str], ...] = (
 )
 _DEFAULT_EXCHANGE_TZ = "America/New_York"
 
+# Preload exchange ZoneInfo objects once at module import time so runtime
+# indicator / custom-column evaluation operates purely in memory (zero file I/O).
+_PRELOADED_DEFAULT_TZ: ZoneInfo = ZoneInfo(_DEFAULT_EXCHANGE_TZ)
+_PRELOADED_EXCHANGE_TZ_BY_SUFFIX: tuple[tuple[str, ZoneInfo], ...] = tuple(
+    (suffix, ZoneInfo(tz_name)) for suffix, tz_name in _EXCHANGE_TZ_BY_SUFFIX
+)
+
 
 _EXCHANGE_MIC_BY_SUFFIX: tuple[tuple[str, str], ...] = (
     (".HK", "XHKG"),
@@ -56,12 +63,12 @@ def _is_exchange_trading_day(d: date, symbol: str | None) -> bool:
 
 
 def exchange_timezone_for_symbol(symbol: str | None) -> ZoneInfo:
-    """Resolve the exchange ``ZoneInfo`` for ``symbol`` (defaults to ``America/New_York``)."""
+    """Resolve the preloaded exchange ``ZoneInfo`` for ``symbol`` (pure in-memory lookup)."""
     sym = str(symbol or "").strip().upper()
-    for suffix, tz_name in _EXCHANGE_TZ_BY_SUFFIX:
+    for suffix, tz_obj in _PRELOADED_EXCHANGE_TZ_BY_SUFFIX:
         if sym.endswith(suffix):
-            return ZoneInfo(tz_name)
-    return ZoneInfo(_DEFAULT_EXCHANGE_TZ)
+            return tz_obj
+    return _PRELOADED_DEFAULT_TZ
 
 
 def _to_float(val: Any) -> float | None:
@@ -128,7 +135,7 @@ def _parse_timestamp_ms(raw: Any, *, tz: ZoneInfo | None = None) -> int | None:
     """Normalize a quote or bar timestamp into Unix epoch milliseconds."""
     if raw is None or isinstance(raw, bool):
         return None
-    eff_tz = tz or ZoneInfo(_DEFAULT_EXCHANGE_TZ)
+    eff_tz = tz or _PRELOADED_DEFAULT_TZ
     if isinstance(raw, datetime):
         dt = raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
         return int(round(dt.timestamp() * 1000))
@@ -181,7 +188,7 @@ def _bar_raw_ts(bar: Mapping[str, Any]) -> Any:
 
 
 def _bar_date(bar: Mapping[str, Any], *, tz: ZoneInfo | None = None) -> date | None:
-    eff_tz = tz or ZoneInfo(_DEFAULT_EXCHANGE_TZ)
+    eff_tz = tz or _PRELOADED_DEFAULT_TZ
     raw = bar.get("date")
     if raw is None:
         raw = bar.get("time")

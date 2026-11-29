@@ -20,8 +20,13 @@ from src.dalton.capabilities import (
 from src.dalton.settings import get_dalton_settings
 from src.dalton.tools.coverage_tools import build_coverage_tools
 from src.dalton.tools.director_tools import build_director_tools
+from src.dalton.tools.watchlist_tools import build_watchlist_tools
 
 logger = logging.getLogger(__name__)
+
+_PERSONAL_WATCHLIST_TOOL_IDS: frozenset[str] = frozenset(
+    {"coverage_tools_cos", "watchlist_tools"}
+)
 
 ToolRole = Literal["analyst", "chief_of_staff"]
 ToolMinTier = Literal["any", "non_external", "internal"]
@@ -222,6 +227,22 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         ),
         description="个人日历读写（Google 日历与飞书日历，按已启用能力门控）",
         setting_gate="dalton_enabled",
+    ),
+    DaltonToolRegistration(
+        id="watchlist_tools",
+        module="src.dalton.tools.watchlist_tools",
+        builder_name="build_watchlist_tools",
+        tool_names=(
+            "watchlist_query_metrics",
+            "watchlist_create_custom_column",
+            "watchlist_apply_table_state",
+        ),
+        roles=_ALL_ROLES,
+        min_tier="any",
+        capability=CORE_CAPABILITY,
+        description="核心：本人私有会话关注列表指标查询、自定义指标列创建与表格状态指令",
+        setting_gate="dalton_enabled",
+        swallow_errors=False,
     ),
     # --- Chief of Staff role tools ---
     DaltonToolRegistration(
@@ -497,6 +518,8 @@ def _resolve_builder(entry: DaltonToolRegistration) -> Any:
         return build_director_tools
     if entry.builder_name == "build_coverage_tools" and entry.module == "src.dalton.tools.coverage_tools":
         return build_coverage_tools
+    if entry.builder_name == "build_watchlist_tools" and entry.module == "src.dalton.tools.watchlist_tools":
+        return build_watchlist_tools
     mod = importlib.import_module(entry.module)
     return getattr(mod, entry.builder_name)
 
@@ -588,7 +611,7 @@ def build_dalton_tools(
     for entry in DALTON_TOOL_REGISTRY:
         if active_role not in entry.roles:
             continue
-        if entry.id == "coverage_tools_cos" and not allow_personal_watchlist:
+        if entry.id in _PERSONAL_WATCHLIST_TOOL_IDS and not allow_personal_watchlist:
             continue
         if entry.id == "calendar_tools" and is_langsmith_tracing_active():
             continue
@@ -640,4 +663,5 @@ __all__ = [
     "build_coverage_tools",
     "build_dalton_tools",
     "build_director_tools",
+    "build_watchlist_tools",
 ]

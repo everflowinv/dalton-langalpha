@@ -946,6 +946,9 @@
     "report_issue",
     "screen_stocks",
     "switch_thread_model",
+    "watchlist_apply_table_state",
+    "watchlist_create_custom_column",
+    "watchlist_query_metrics",
     "x_search"
   ],
   "main_tools_chief_of_staff": [
@@ -1024,6 +1027,9 @@
     "report_issue",
     "screen_stocks",
     "switch_thread_model",
+    "watchlist_apply_table_state",
+    "watchlist_create_custom_column",
+    "watchlist_query_metrics",
     "x_search"
   ],
   "mcp_servers": [

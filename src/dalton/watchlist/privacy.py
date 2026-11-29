@@ -1,4 +1,4 @@
-"""Privacy boundary helpers, inline context injection, and signal routing for Personal Watchlist."""
+"""Own-data boundary helpers, inline context injection, and signal routing for Personal Watchlist."""
 
 from __future__ import annotations
 
@@ -34,14 +34,12 @@ def _attr_or_key(obj: Any, key: str) -> Any:
 def is_personal_watchlist_turn_allowed(
     *,
     own_data: bool = True,
-    is_shared: bool = False,
-    thread_is_shared: bool = False,
     user_id: str | None = None,
     owner_id: str | None = None,
     workspace_owner_id: str | None = None,
 ) -> bool:
-    """Return True iff the current turn is in the caller's own private workspace/Home and unshared thread."""
-    if is_shared or thread_is_shared or not own_data:
+    """Return True iff the current turn operates on the caller's own workspace/Home data."""
+    if not own_data:
         return False
     caller = str(user_id or "").strip()
     ws_owner = str(workspace_owner_id or owner_id or "").strip()
@@ -76,78 +74,26 @@ def is_personal_watchlist_context_item(ctx: Any) -> bool:
     return False
 
 
-def strip_watchlist_context_if_shared(
-    additional_context: Sequence[Any] | None,
-    *,
-    own_data: bool = True,
-    is_shared: bool = False,
-    thread_is_shared: bool = False,
-    user_id: str | None = None,
-    owner_id: str | None = None,
-    workspace_owner_id: str | None = None,
-) -> list[Any] | None:
-    """Strip client-submitted personal watchlist context on shared workspaces/threads or foreign turns."""
-    if additional_context is None:
-        return None
-    if is_personal_watchlist_turn_allowed(
-        own_data=own_data,
-        is_shared=is_shared,
-        thread_is_shared=thread_is_shared,
-        user_id=user_id,
-        owner_id=owner_id,
-        workspace_owner_id=workspace_owner_id,
-    ):
-        return list(additional_context)
-    return [item for item in additional_context if not is_personal_watchlist_context_item(item)]
-
-
-async def is_thread_shared(thread_id: str | None) -> bool:
-    """Return True if the thread is publicly shared OR if share state cannot be verified (fail-closed)."""
-    tid = str(thread_id or "").strip()
-    if not tid or tid == "__default__":
-        return False
-    try:
-        from src.server.database.conversation.threads_read import get_thread_auth_meta
-
-        info = await get_thread_auth_meta(tid)
-        if info is None:
-            # Brand-new thread not yet persisted in conversation_threads cannot be publicly shared
-            return False
-        if isinstance(info, Mapping):
-            return bool(info.get("is_shared"))
-        return True
-    except Exception:
-        # Fail-closed: if thread share status cannot be verified, treat as shared
-        return True
-
-
-async def _is_thread_publicly_shared(thread_id: str | None) -> bool:
-    return await is_thread_shared(thread_id)
-
-
-async def sanitize_turn_watchlist_context(
+def sanitize_turn_watchlist_context(
     request: Any,
     *,
-    thread_id: str | None = None,
-    is_shared: bool = False,
+    own_data: bool = True,
     user_id: str | None = None,
     workspace_owner_id: str | None = None,
 ) -> None:
-    """Strip personal watchlist context from ``request.additional_context`` if workspace or thread is shared."""
+    """Strip personal watchlist context from ``request.additional_context`` on non-own-data or foreign turns."""
     raw = getattr(request, "additional_context", None)
     if not raw:
         return
-    has_wl = any(is_personal_watchlist_context_item(item) for item in raw)
-    if not has_wl:
-        return
-    thread_shared = await _is_thread_publicly_shared(thread_id) if not is_shared else True
-    request.additional_context = strip_watchlist_context_if_shared(
-        raw,
-        is_shared=is_shared,
-        thread_is_shared=thread_shared,
+    if is_personal_watchlist_turn_allowed(
+        own_data=own_data,
         user_id=user_id,
         workspace_owner_id=workspace_owner_id,
-    )
+    ):
+        return
+    request.additional_context = [
+        item for item in raw if not is_personal_watchlist_context_item(item)
+    ]
 
 
 def build_watchlist_context_reminder(
@@ -187,7 +133,5 @@ __all__ = [
     "dispatch_price_monitor_signal",
     "is_personal_watchlist_context_item",
     "is_personal_watchlist_turn_allowed",
-    "is_thread_shared",
     "sanitize_turn_watchlist_context",
-    "strip_watchlist_context_if_shared",
 ]

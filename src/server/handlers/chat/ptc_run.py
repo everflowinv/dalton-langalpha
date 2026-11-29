@@ -286,11 +286,14 @@ async def astream_ptc_workflow(
         or user_id
     )
     is_colleague_turn = (not identity.shared) and (workspace_owner_id != str(user_id))
-    # DALTON-HOOK(watchlist): strip personal watchlist context on shared workspaces/threads or foreign turns
+    # DALTON-HOOK(watchlist): strip personal watchlist context when turn does not use caller's own data
     from src.dalton.watchlist.privacy import sanitize_turn_watchlist_context
 
-    await sanitize_turn_watchlist_context(
-        request, thread_id=thread_id, is_shared=bool(identity.shared), user_id=user_id, workspace_owner_id=workspace_owner_id
+    sanitize_turn_watchlist_context(
+        request,
+        own_data=not identity.shared,
+        user_id=user_id,
+        workspace_owner_id=workspace_owner_id,
     )
     tail_turn_no_new_work = bool((run_metadata or {}).get("tail_turn_no_new_work"))
     origin_channel = str((run_metadata or {}).get("origin_channel") or "web")

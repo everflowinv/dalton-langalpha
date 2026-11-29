@@ -301,9 +301,66 @@
       "range_52w": "52W 位置",
       "rsi_14d": "14D RSI",
       "rsi_30d": "30D RSI",
+      "vol_ratio_5_20": "量比",
       "market_cap": "市值",
       "next_earnings": "下次财报",
+      "peer_group": "赛道分组",
+      "tags": "标签",
       "actions": "操作"
+    },
+    "customColumns": {
+      "sectionTitle": "自定义指标列",
+      "pending": "待重查",
+      "pendingTooltip": "正在后台计算，完成后会自动更新",
+      "timeoutPendingTooltip": "计算超时，正在分批重试，完成后会自动更新",
+      "timeoutTooltip": "计算超时，稍后将自动重试",
+      "maxSymbolsTooltip": "标的数超出单次计算上限，请缩小筛选范围后重试",
+      "errorTooltip": "自定义指标暂不可用",
+      "deleteAria": "删除自定义列 {{label}}",
+      "createdToast": "已添加自定义列「{{label}}」",
+      "deletedToast": "已删除自定义列「{{label}}」",
+      "errors": {
+        "inUse": "该自定义列正被其他自定义列引用，请先修改或删除依赖列",
+        "notFound": "未找到对应的自定义指标列"
+      }
+    },
+    "tableState": {
+      "updated": "已更新表格视图",
+      "reset": "已恢复默认表头与筛选",
+      "filterTier": "已筛选「{{tier}}」",
+      "showColumns": "显示列：{{columns}}",
+      "hideColumns": "隐藏列：{{columns}}",
+      "sortBy": "按「{{column}}」{{direction}}排序",
+      "sortAsc": "升序",
+      "sortDesc": "降序",
+      "separator": "；"
+    },
+    "presets": {
+      "button": "表头预设",
+      "title": "个人表头预设",
+      "empty": "暂未保存预设，可把当前列和筛选存为新预设",
+      "namePlaceholder": "输入预设名称，如 估值对比",
+      "saveNew": "保存新预设",
+      "updateCurrent": "更新当前预设",
+      "deleteAria": "删除预设 {{name}}",
+      "savedToast": "已保存预设「{{name}}」",
+      "updatedToast": "已更新预设「{{name}}」",
+      "deletedToast": "已删除预设「{{name}}」",
+      "switchedToast": "已切换到预设「{{name}}」",
+      "errors": {
+        "duplicateName": "已存在同名表头预设，请更换名称或更新已有预设",
+        "maxViewsExceeded": "表头预设已达数量上限，请先删除不再使用的预设",
+        "invalidName": "预设名称无效，请重新输入",
+        "unknownCustomColumn": "包含已删除的自定义列，请刷新后重试",
+        "invalidConfig": "预设列或排序配置无效",
+        "notFound": "未找到对应的表头预设"
+      }
+    },
+    "export": {
+      "button": "导出 CSV",
+      "exporting": "导出中…",
+      "failed": "导出 CSV 失败，请稍后重试",
+      "partialNotice": "导出文件中有 {{count}} 项指标未完成，已在表格中标注为「待更新」"
     },
     "valuation": {
       "fyEnd": "财年截止 {{date}}",
@@ -319,8 +376,11 @@
     },
     "addModal": {
       "title": "添加到关注列表",
-      "tickersLabel": "股票代码（逗号或空格分隔）",
-      "tickersPlaceholder": "如 NVDA, TSM, 0700.HK",
+      "tickersLabel": "股票代码（支持每行一个，或用逗号、空格分隔）",
+      "tickersPlaceholder": "每行粘贴一个代码，或用逗号/空格分隔，例如：\nNVDA\nTSM\n0700.HK",
+      "parsedCount": "已识别 {{count}} 个代码",
+      "batchPreviewSummary": "确认将以下 {{count}} 只标的添加到「{{tier}}」分档",
+      "notFoundTickers": "未识别代码（已跳过）：{{tickers}}",
       "tierLabel": "目标分档",
       "submit": "添加"
     },
