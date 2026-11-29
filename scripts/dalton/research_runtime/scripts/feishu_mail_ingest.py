@@ -161,10 +161,6 @@ def ensure_batch_commit_table(conn: sqlite3.Connection) -> None:
         }
         if cols and "batch_id" not in cols:
             conn.execute("ALTER TABLE email_chunks ADD COLUMN batch_id TEXT")
-        if cols and "source_account_id" not in cols:
-            conn.execute(
-                "ALTER TABLE email_chunks ADD COLUMN source_account_id TEXT NOT NULL DEFAULT ''"
-            )
     except sqlite3.Error:
         pass
     conn.commit()
@@ -1307,17 +1303,71 @@ def parse_feishu_raw_message(
     }
 
 
+_DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _normalize_whitelist_domain(raw: object) -> str | None:
+    dom = str(raw or "").strip().lower()
+    if dom.startswith("@"):
+        dom = dom[1:].strip()
+    dom = dom.rstrip(".")
+    if not dom or dom.startswith(".") or "@" in dom or any(ch.isspace() for ch in dom):
+        return None
+    labels = dom.split(".")
+    if any(not _DOMAIN_LABEL_RE.fullmatch(lbl) for lbl in labels):
+        return None
+    return dom
+
+
+def _extract_header_email_domains(header_values: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    non_empty = [v for v in header_values if isinstance(v, str) and v.strip()]
+    if not non_empty:
+        return out
+    for _display, addr in email_utils.getaddresses(non_empty):
+        cleaned = str(addr or "").strip().lower()
+        if cleaned.count("@") != 1:
+            continue
+        local, host = cleaned.split("@", 1)
+        if not local or any(ch.isspace() for ch in local):
+            continue
+        host = host.rstrip(".")
+        if not host or host.startswith(".") or any(ch.isspace() for ch in host):
+            continue
+        labels = host.split(".")
+        if any(not _DOMAIN_LABEL_RE.fullmatch(lbl) for lbl in labels):
+            continue
+        out.append(host)
+    return out
+
+
 def matches_sales_domains(mail: Mapping[str, Any], domains: Sequence[str]) -> bool:
-    """Match sell-side whitelist domains across ``From``, ``X-Original-From``, and ``Reply-To`` (§3.2(3))."""
-    lowered_domains = [str(d).strip().lower() for d in domains if str(d).strip()]
-    if not lowered_domains:
-        return True
-    candidates = [
-        str(mail.get("from") or "").lower(),
-        str(mail.get("_x_original_from") or "").lower(),
-        str(mail.get("_reply_to") or "").lower(),
+    """Match sell-side whitelist domains across ``From``, ``X-Original-From``, and ``Reply-To`` (§3.2(3)).
+
+    Parses RFC 5322 email addresses from the three headers and enforces exact domain-boundary
+    matching (``@example.com`` or subdomain ``@sub.example.com``; never substring matching).
+    Returns ``False`` when the configured whitelist is empty.
+    """
+    normalized_domains: list[str] = []
+    for d in domains:
+        norm = _normalize_whitelist_domain(d)
+        if norm is not None:
+            normalized_domains.append(norm)
+    if not normalized_domains:
+        return False
+    header_values = [
+        str(mail.get("from") or ""),
+        str(mail.get("_x_original_from") or ""),
+        str(mail.get("_reply_to") or ""),
     ]
-    return any(dom in cand for cand in candidates for dom in lowered_domains)
+    addr_domains = _extract_header_email_domains(header_values)
+    if not addr_domains:
+        return False
+    for host in addr_domains:
+        for dom in normalized_domains:
+            if host == dom or host.endswith("." + dom):
+                return True
+    return False
 
 
 def classify_feishu_mail(
@@ -1772,10 +1822,8 @@ def write_staged_payload(
     mailbox_key: str,
     feishu_message_id: str,
     mail: Mapping[str, Any],
-    *,
-    source_account_id: str = "",
 ) -> str:
-    """Persist staged message payload (0600, fsynced) tagged with mailbox and optional source account."""
+    """Persist staged message payload (0600, fsynced) tagged with mailbox."""
     key_hash = hashlib.sha256(f"{mailbox_key}\0{feishu_message_id}".encode("utf-8")).hexdigest()[:24]
     path = _staged_dir(data_root) / f"{key_hash}.json"
     serializable = {
@@ -1787,8 +1835,6 @@ def write_staged_payload(
     if isinstance(raw_bytes, (bytes, bytearray)):
         serializable["_raw_eml_b64"] = base64.b64encode(bytes(raw_bytes)).decode("ascii")
     serializable["_mailbox_key"] = str(mailbox_key or "").strip()
-    if source_account_id:
-        serializable["_source_account_id"] = str(source_account_id).strip()
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -1838,16 +1884,12 @@ def write_staged_artifact(
     feishu_message_id: str,
     name: str,
     payload: Mapping[str, Any],
-    *,
-    source_account_id: str = "",
 ) -> Path:
     """Persist one reader-invisible, replayable stage artifact (0600, fsynced)."""
     d = _staged_artifacts_dir(data_root, mailbox_key, feishu_message_id)
     path = d / f"{name}.json"
     data = dict(payload)
     data["mailbox_key"] = str(mailbox_key or "").strip()
-    if source_account_id:
-        data["source_account_id"] = str(source_account_id).strip()
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -1880,585 +1922,6 @@ def remove_staged_artifacts(data_root: Path, mailbox_key: str, feishu_message_id
     d = mail_ingest_state_dir(data_root) / "staged_artifacts" / key_hash
     if d.is_dir():
         shutil.rmtree(d, ignore_errors=True)
-
-
-# ---------------------------------------------------------------------------
-# Admin-initiated account-scoped research-library purge (preview / --apply)
-# ---------------------------------------------------------------------------
-
-
-def _item_source_account(item: Mapping[str, Any]) -> str:
-    return str(
-        item.get("source_account_id")
-        or item.get("_source_account_id")
-        or item.get("bound_provider_account_id")
-        or item.get("_bound_provider_account_id")
-        or ""
-    ).strip()
-
-
-def _is_user_mailbox_item(item: Mapping[str, Any]) -> bool:
-    mb = str(item.get("mailbox_key") or item.get("_mailbox_key") or "").strip().lower()
-    src_ch = str(item.get("source_channel") or "").strip().lower()
-    eid = str(item.get("id") or item.get("doc_key") or "").strip()
-    return mb == "user" or src_ch == "feishu_user" or eid.startswith("feishu:user:")
-
-
-def _safe_unlink_under(path: Path, allowed_root: Path) -> bool:
-    resolved = path.resolve()
-    root_resolved = allowed_root.resolve()
-    if not resolved.is_relative_to(root_resolved):
-        return False
-    if resolved.is_file():
-        resolved.unlink()
-        return True
-    return False
-
-
-def purge_research_library_by_account(
-    data_root: Path,
-    *,
-    provider_account_id: str,
-    apply: bool = False,
-    digest_output_dir: Path | None = None,
-) -> dict[str, Any]:
-    """Preview (default) or delete research-library items ingested from ``provider_account_id``.
-
-    Per user decision (2026-11-28), sell-side emails from the owner's Feishu personal mailbox
-    are retained in the research library on disconnect and are only removed when an administrator
-    explicitly runs this tool with ``apply=True``.
-
-    Deletes ONLY data attributable to ``provider_account_id``:
-      - ``vectors.db``: matching ``email_chunks`` (text + vectors), ``ingested_mail_dedupe`` rows,
-        and now-empty ``email_batch_commits`` rows for that account;
-      - ``state/research-images/``: matching ``refs`` rows, orphaned ``assets``/``vectors``/
-        ``descriptions`` and their files on disk (preserving assets shared with other sources),
-        and matching ``queue/*.json`` jobs;
-      - ``state/mail-ingest/``: matching ``feishu_ingested_messages`` rows in production & shadow
-        ledgers, plus matching staged payloads & staged artifacts;
-      - ``state/funda-ai/``: documents exclusively ingested from this account (if any);
-      - ``digest_*.json``: removes matching email entries (or deletes empty snapshots).
-
-    Output contains ONLY item counts and email IDs — NEVER email bodies, subjects, or snippets.
-    """
-    acct = str(provider_account_id or "").strip()
-    if not acct:
-        raise ValueError("provider_account_id is required")
-
-    root = Path(data_root)
-    matched_email_ids: set[str] = set()
-    matched_fmsg_ids: set[str] = set()
-    matched_dedupe_keys: set[str] = set()
-    matched_rfc_ids: set[str] = set()
-    matched_body_shas: set[str] = set()
-    matched_funda_fmsgs: set[str] = set()
-    staged_paths_to_delete: set[Path] = set()
-    staged_art_dirs_to_delete: set[Path] = set()
-    errors: list[str] = []
-
-    counts: dict[str, int] = {
-        "emails": 0,
-        "email_chunks": 0,
-        "dedupe_rows": 0,
-        "batch_commit_rows": 0,
-        "ledger_rows": 0,
-        "shadow_ledger_rows": 0,
-        "image_refs": 0,
-        "orphaned_image_assets": 0,
-        "image_vectors": 0,
-        "image_queue_jobs": 0,
-        "funda_documents": 0,
-        "funda_chunks": 0,
-        "staged_files": 0,
-        "snapshot_entries_removed": 0,
-        "snapshots_deleted": 0,
-    }
-
-    # 1. Scan production & shadow SQLite ledgers for rows attributed to ``acct``
-    ledger_targets: list[tuple[Path, str, list[str]]] = []
-    for db_p, count_key in (
-        (prod_ledger_path(root), "ledger_rows"),
-        (shadow_ledger_path(root), "shadow_ledger_rows"),
-    ):
-        if not db_p.is_file():
-            continue
-        try:
-            with sqlite3.connect(str(db_p), timeout=15) as lconn:
-                lconn.row_factory = sqlite3.Row
-                cols = {
-                    str(r[1])
-                    for r in lconn.execute("PRAGMA table_info(feishu_ingested_messages)").fetchall()
-                }
-                if not cols or "bound_provider_account_id" not in cols:
-                    continue
-                rows = lconn.execute(
-                    """
-                    SELECT feishu_message_id, source_type, dedupe_key, rfc_message_id,
-                           body_sha256, staged_payload_path
-                    FROM feishu_ingested_messages
-                    WHERE mailbox_key = 'user' AND bound_provider_account_id = ?
-                    """,
-                    (acct,),
-                ).fetchall()
-                fmsgs: list[str] = []
-                for row in rows:
-                    fmsg_id = str(row["feishu_message_id"] or "").strip()
-                    if not fmsg_id:
-                        continue
-                    fmsgs.append(fmsg_id)
-                    matched_fmsg_ids.add(fmsg_id)
-                    matched_email_ids.add(f"feishu:user:{fmsg_id}")
-                    dk = str(row["dedupe_key"] or "").strip()
-                    if dk:
-                        matched_dedupe_keys.add(dk)
-                    rfc = str(row["rfc_message_id"] or "").strip()
-                    if rfc:
-                        matched_rfc_ids.add(rfc)
-                    bsha = str(row["body_sha256"] or "").strip()
-                    if bsha:
-                        matched_body_shas.add(bsha)
-                    if str(row["source_type"] or "").strip() == "funda-ai":
-                        matched_funda_fmsgs.add(fmsg_id)
-                    sp = str(row["staged_payload_path"] or "").strip()
-                    if sp and Path(sp).is_file():
-                        staged_paths_to_delete.add(Path(sp))
-                    key_hash = hashlib.sha256(f"user\0{fmsg_id}".encode("utf-8")).hexdigest()[:24]
-                    art_dir = mail_ingest_state_dir(root) / "staged_artifacts" / key_hash
-                    if art_dir.is_dir():
-                        staged_art_dirs_to_delete.add(art_dir)
-                counts[count_key] += len(fmsgs)
-                ledger_targets.append((db_p, count_key, fmsgs))
-        except sqlite3.Error as exc:
-            errors.append(f"ledger_scan:{db_p.name}:{type(exc).__name__}")
-
-    # 2. Scan vectors.db for matching email_chunks, ingested_mail_dedupe, email_batch_commits
-    vec_db = root / "skills" / "market-digest" / "vectors.db"
-    vec_chunk_ids: list[int] = []
-    vec_dedupe_keys: list[str] = []
-    vec_commit_batch_ids: list[str] = []
-    if vec_db.is_file():
-        try:
-            with sqlite3.connect(str(vec_db), timeout=15) as vconn:
-                vconn.row_factory = sqlite3.Row
-                ec_cols = {
-                    str(r[1])
-                    for r in vconn.execute("PRAGMA table_info(email_chunks)").fetchall()
-                }
-                if ec_cols:
-                    has_src_acct = "source_account_id" in ec_cols
-                    has_batch_id = "batch_id" in ec_cols
-                    select_cols = "id, email_id"
-                    if has_src_acct:
-                        select_cols += ", source_account_id"
-                    if has_batch_id:
-                        select_cols += ", batch_id"
-                    chunk_rows = vconn.execute(f"SELECT {select_cols} FROM email_chunks").fetchall()
-                    candidate_batches: set[str] = set()
-                    remaining_batches: set[str] = set()
-                    for row in chunk_rows:
-                        eid = str(row["email_id"] or "").strip()
-                        s_acct = str(row["source_account_id"] or "").strip() if has_src_acct else ""
-                        bid = str(row["batch_id"] or "").strip() if has_batch_id else ""
-                        is_match = (s_acct == acct) or (eid != "" and eid in matched_email_ids)
-                        if is_match:
-                            vec_chunk_ids.append(int(row["id"]))
-                            if eid:
-                                matched_email_ids.add(eid)
-                                if eid.startswith("feishu:user:"):
-                                    matched_fmsg_ids.add(eid[len("feishu:user:"):])
-                            if bid:
-                                candidate_batches.add(bid)
-                        else:
-                            if bid:
-                                remaining_batches.add(bid)
-                    counts["email_chunks"] = len(vec_chunk_ids)
-
-                    # Batch commit rows to drop ONLY if owned by ``acct`` and zero chunks remain
-                    bc_cols = {
-                        str(r[1])
-                        for r in vconn.execute("PRAGMA table_info(email_batch_commits)").fetchall()
-                    }
-                    if bc_cols and "bound_provider_account_id" in bc_cols:
-                        bc_rows = vconn.execute(
-                            "SELECT batch_id FROM email_batch_commits WHERE bound_provider_account_id = ?",
-                            (acct,),
-                        ).fetchall()
-                        for row in bc_rows:
-                            bid = str(row["batch_id"] or "").strip()
-                            if bid and bid not in remaining_batches:
-                                vec_commit_batch_ids.append(bid)
-                        counts["batch_commit_rows"] = len(vec_commit_batch_ids)
-
-                dd_cols = {
-                    str(r[1])
-                    for r in vconn.execute("PRAGMA table_info(ingested_mail_dedupe)").fetchall()
-                }
-                if dd_cols:
-                    target_source_msg_ids = {f"user:{fid}" for fid in matched_fmsg_ids}
-                    dd_rows = vconn.execute(
-                        "SELECT dedupe_key, source_channel, source_msg_id FROM ingested_mail_dedupe WHERE source_channel = 'feishu_user'"
-                    ).fetchall()
-                    for row in dd_rows:
-                        dk = str(row["dedupe_key"] or "").strip()
-                        smsg = str(row["source_msg_id"] or "").strip()
-                        if (smsg and smsg in target_source_msg_ids) or (dk and dk in matched_dedupe_keys):
-                            vec_dedupe_keys.append(dk)
-                    counts["dedupe_rows"] = len(vec_dedupe_keys)
-        except sqlite3.Error as exc:
-            errors.append(f"vectors_db_scan:{type(exc).__name__}")
-
-    # 3. Scan funda-ai (only if any matched personal-account message was routed to funda-ai)
-    funda_db = root / "state" / "funda-ai" / "index.sqlite"
-    funda_doc_ids_to_delete: list[int] = []
-    funda_orig_files_to_delete: list[Path] = []
-    if funda_db.is_file() and matched_funda_fmsgs:
-        try:
-            with sqlite3.connect(str(funda_db), timeout=15) as fconn:
-                fconn.row_factory = sqlite3.Row
-                alias_keys: set[str] = set()
-                for rfc in matched_rfc_ids:
-                    alias_keys.add(f"msgid:{rfc}")
-                    alias_keys.add(rfc)
-                for bsha in matched_body_shas:
-                    alias_keys.add(f"body:{bsha}")
-                cand_dids: set[int] = set()
-                if alias_keys:
-                    for key in sorted(alias_keys):
-                        for r in fconn.execute("SELECT doc_id FROM aliases WHERE key = ?", (key,)).fetchall():
-                            cand_dids.add(int(r["doc_id"]))
-                for did in sorted(cand_dids):
-                    drow = fconn.execute(
-                        "SELECT id, original_path FROM documents WHERE id = ?", (did,)
-                    ).fetchone()
-                    if drow is None:
-                        continue
-                    # Only delete if no Gmail receipt exists for this doc
-                    receipts = [
-                        str(r["receipt"] or "")
-                        for r in fconn.execute("SELECT receipt FROM receipts WHERE doc_id = ?", (did,)).fetchall()
-                    ]
-                    if any(rc.startswith("gmail:") for rc in receipts):
-                        continue
-                    funda_doc_ids_to_delete.append(did)
-                    ccount = fconn.execute(
-                        "SELECT COUNT(*) FROM chunks WHERE doc_id = ?", (did,)
-                    ).fetchone()[0]
-                    counts["funda_chunks"] += int(ccount or 0)
-                    orig_rel = str(drow["original_path"] or "").strip()
-                    if orig_rel:
-                        other_ref = fconn.execute(
-                            "SELECT 1 FROM documents WHERE original_path = ? AND id != ?",
-                            (orig_rel, did),
-                        ).fetchone()
-                        if other_ref is None:
-                            funda_orig_files_to_delete.append(root / orig_rel)
-                counts["funda_documents"] = len(funda_doc_ids_to_delete)
-        except sqlite3.Error as exc:
-            errors.append(f"funda_db_scan:{type(exc).__name__}")
-
-    # 4. Scan state/research-images/index.sqlite & queue/*.json
-    img_home = root / "state" / "research-images"
-    img_db = img_home / "index.sqlite"
-    img_ref_ids_to_delete: list[int] = []
-    img_orphan_shas: list[str] = []
-    img_asset_files_to_delete: list[Path] = []
-    funda_doc_key_strs = {str(did) for did in funda_doc_ids_to_delete}
-    if img_db.is_file():
-        try:
-            with sqlite3.connect(str(img_db), timeout=15) as iconn:
-                iconn.row_factory = sqlite3.Row
-                ref_rows = iconn.execute(
-                    "SELECT id, source, doc_key, asset_sha, metadata FROM refs"
-                ).fetchall()
-                matched_shas: set[str] = set()
-                kept_shas: set[str] = set()
-                for row in ref_rows:
-                    rid = int(row["id"])
-                    src = str(row["source"] or "").strip()
-                    dkey = str(row["doc_key"] or "").strip()
-                    asha = str(row["asset_sha"] or "").strip()
-                    meta_obj: dict[str, Any] = {}
-                    try:
-                        parsed_m = json.loads(row["metadata"] or "{}")
-                        if isinstance(parsed_m, dict):
-                            meta_obj = parsed_m
-                    except Exception:
-                        meta_obj = {}
-                    meta_acct = _item_source_account(meta_obj)
-                    is_match = (
-                        (dkey != "" and dkey in matched_email_ids)
-                        or (src == "funda-ai" and dkey in funda_doc_key_strs)
-                        or (meta_acct == acct and (_is_user_mailbox_item(meta_obj) or dkey.startswith("feishu:user:")))
-                    )
-                    if is_match:
-                        img_ref_ids_to_delete.append(rid)
-                        if asha:
-                            matched_shas.add(asha)
-                        if dkey.startswith("feishu:user:"):
-                            matched_email_ids.add(dkey)
-                    else:
-                        if asha:
-                            kept_shas.add(asha)
-                counts["image_refs"] = len(img_ref_ids_to_delete)
-                img_orphan_shas = sorted(matched_shas - kept_shas)
-                counts["orphaned_image_assets"] = len(img_orphan_shas)
-                for asha in img_orphan_shas:
-                    arow = iconn.execute(
-                        "SELECT path, preview_path FROM assets WHERE sha = ?", (asha,)
-                    ).fetchone()
-                    if arow is not None:
-                        for col in ("path", "preview_path"):
-                            rel = str(arow[col] or "").strip()
-                            if rel:
-                                img_asset_files_to_delete.append(root / rel)
-                    vc = iconn.execute(
-                        "SELECT COUNT(*) FROM vectors WHERE sha = ?", (asha,)
-                    ).fetchone()[0]
-                    counts["image_vectors"] += int(vc or 0)
-        except sqlite3.Error as exc:
-            errors.append(f"images_db_scan:{type(exc).__name__}")
-
-    img_queue_paths_to_delete: list[Path] = []
-    img_q_dir = img_home / "queue"
-    if img_q_dir.is_dir():
-        for q_path in sorted(img_q_dir.glob("*.json")):
-            try:
-                job = json.loads(q_path.read_text(encoding="utf-8"))
-            except Exception as exc:
-                errors.append(f"image_queue_read:{q_path.name}:{type(exc).__name__}")
-                continue
-            if not isinstance(job, Mapping):
-                continue
-            dkey = str(job.get("doc_key") or "").strip()
-            src = str(job.get("source") or "").strip()
-            meta = job.get("metadata") if isinstance(job.get("metadata"), Mapping) else {}
-            payload = job.get("payload") if isinstance(job.get("payload"), Mapping) else {}
-            j_acct = _item_source_account(meta) or _item_source_account(payload)
-            is_user = (
-                _is_user_mailbox_item(meta)
-                or _is_user_mailbox_item(payload)
-                or dkey.startswith("feishu:user:")
-            )
-            if (
-                (dkey and dkey in matched_email_ids)
-                or (src == "funda-ai" and dkey in funda_doc_key_strs)
-                or (is_user and j_acct == acct)
-            ):
-                img_queue_paths_to_delete.append(q_path)
-                if dkey.startswith("feishu:user:"):
-                    matched_email_ids.add(dkey)
-    counts["image_queue_jobs"] = len(img_queue_paths_to_delete)
-
-    # 5. Scan staged payloads & staged artifacts for ``acct``
-    staged_dir = mail_ingest_state_dir(root) / "staged"
-    if staged_dir.is_dir():
-        for st_path in sorted(staged_dir.glob("*.json")):
-            if st_path in staged_paths_to_delete:
-                continue
-            try:
-                raw = json.loads(st_path.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            if not isinstance(raw, Mapping):
-                continue
-            if _is_user_mailbox_item(raw) and _item_source_account(raw) == acct:
-                staged_paths_to_delete.add(st_path)
-                eid = str(raw.get("id") or "").strip()
-                if eid:
-                    matched_email_ids.add(eid)
-
-    art_base = mail_ingest_state_dir(root) / "staged_artifacts"
-    if art_base.is_dir():
-        for entry in sorted(art_base.iterdir()):
-            if not entry.is_dir() or entry in staged_art_dirs_to_delete:
-                continue
-            for jf in sorted(entry.glob("*.json")):
-                try:
-                    art = json.loads(jf.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                if not isinstance(art, Mapping):
-                    continue
-                summary = art.get("summary") if isinstance(art.get("summary"), Mapping) else {}
-                art_acct = _item_source_account(art) or _item_source_account(summary)
-                if art_acct == acct and (_is_user_mailbox_item(art) or _is_user_mailbox_item(summary)):
-                    staged_art_dirs_to_delete.add(entry)
-                    break
-    counts["staged_files"] = len(staged_paths_to_delete) + len(staged_art_dirs_to_delete)
-
-    # 6. Scan formal digest_*.json snapshots
-    out_dir = Path(digest_output_dir) if digest_output_dir is not None else (root / "skills" / "market-digest" / "output")
-    snapshot_updates: list[tuple[Path, dict[str, Any] | None, int]] = []
-    if out_dir.is_dir():
-        for snap_path in sorted(out_dir.glob("digest_*.json")):
-            try:
-                doc = json.loads(snap_path.read_text(encoding="utf-8"))
-            except Exception as exc:
-                errors.append(f"snapshot_read:{snap_path.name}:{type(exc).__name__}")
-                continue
-            if not isinstance(doc, dict):
-                continue
-            emails_list = doc.get("emails")
-            if not isinstance(emails_list, list):
-                continue
-            kept_emails = []
-            removed_here = 0
-            for item in emails_list:
-                if not isinstance(item, Mapping):
-                    kept_emails.append(item)
-                    continue
-                eid = str(item.get("id") or "").strip()
-                i_acct = _item_source_account(item)
-                if (eid and eid in matched_email_ids) or (_is_user_mailbox_item(item) and i_acct == acct):
-                    removed_here += 1
-                    if eid:
-                        matched_email_ids.add(eid)
-                else:
-                    kept_emails.append(item)
-            if removed_here > 0:
-                counts["snapshot_entries_removed"] += removed_here
-                if not kept_emails:
-                    counts["snapshots_deleted"] += 1
-                    snapshot_updates.append((snap_path, None, removed_here))
-                else:
-                    updated_doc = dict(doc)
-                    updated_doc["emails"] = kept_emails
-                    updated_doc["count"] = len(kept_emails)
-                    updated_doc["priority_count"] = sum(
-                        1 for e in kept_emails if isinstance(e, Mapping) and e.get("is_priority")
-                    )
-                    snapshot_updates.append((snap_path, updated_doc, removed_here))
-
-    sorted_email_ids = sorted(matched_email_ids)
-    counts["emails"] = len(sorted_email_ids)
-
-    # Execute deletions ONLY when apply=True
-    if apply:
-        # A. vectors.db
-        if vec_db.is_file() and (vec_chunk_ids or vec_dedupe_keys or vec_commit_batch_ids):
-            try:
-                with sqlite3.connect(str(vec_db), timeout=15) as vconn:
-                    for cid in vec_chunk_ids:
-                        vconn.execute("DELETE FROM email_chunks WHERE id = ?", (cid,))
-                    for dk in vec_dedupe_keys:
-                        vconn.execute(
-                            "DELETE FROM ingested_mail_dedupe WHERE dedupe_key = ?", (dk,)
-                        )
-                    for bid in vec_commit_batch_ids:
-                        vconn.execute(
-                            "DELETE FROM email_batch_commits WHERE batch_id = ?", (bid,)
-                        )
-                    vconn.commit()
-            except sqlite3.Error as exc:
-                errors.append(f"vectors_db_delete:{type(exc).__name__}")
-
-        # B. state/research-images/index.sqlite + orphaned asset files + queue/*.json
-        if img_db.is_file() and (img_ref_ids_to_delete or img_orphan_shas):
-            try:
-                with sqlite3.connect(str(img_db), timeout=15) as iconn:
-                    for rid in img_ref_ids_to_delete:
-                        iconn.execute("DELETE FROM refs WHERE id = ?", (rid,))
-                    for asha in img_orphan_shas:
-                        still_ref = iconn.execute(
-                            "SELECT 1 FROM refs WHERE asset_sha = ? LIMIT 1", (asha,)
-                        ).fetchone()
-                        if still_ref is None:
-                            iconn.execute("DELETE FROM vectors WHERE sha = ?", (asha,))
-                            iconn.execute("DELETE FROM descriptions WHERE sha = ?", (asha,))
-                            iconn.execute("DELETE FROM assets WHERE sha = ?", (asha,))
-                    iconn.commit()
-            except sqlite3.Error as exc:
-                errors.append(f"images_db_delete:{type(exc).__name__}")
-
-        assets_dir = img_home / "assets"
-        for fpath in img_asset_files_to_delete:
-            try:
-                _safe_unlink_under(fpath, assets_dir)
-            except OSError as exc:
-                errors.append(f"image_asset_unlink:{fpath.name}:{type(exc).__name__}")
-
-        for q_path in img_queue_paths_to_delete:
-            try:
-                q_path.unlink(missing_ok=True)
-            except OSError as exc:
-                errors.append(f"image_queue_unlink:{q_path.name}:{type(exc).__name__}")
-
-        # C. state/funda-ai/index.sqlite + unreferenced original files
-        if funda_db.is_file() and funda_doc_ids_to_delete:
-            try:
-                with sqlite3.connect(str(funda_db), timeout=15) as fconn:
-                    for did in funda_doc_ids_to_delete:
-                        fconn.execute("DELETE FROM chunks WHERE doc_id = ?", (did,))
-                        fconn.execute("DELETE FROM aliases WHERE doc_id = ?", (did,))
-                        fconn.execute("DELETE FROM receipts WHERE doc_id = ?", (did,))
-                        fconn.execute("DELETE FROM documents WHERE id = ?", (did,))
-                    fconn.commit()
-            except sqlite3.Error as exc:
-                errors.append(f"funda_db_delete:{type(exc).__name__}")
-            funda_orig_root = root / "state" / "funda-ai" / "originals"
-            for ofile in funda_orig_files_to_delete:
-                try:
-                    _safe_unlink_under(ofile, funda_orig_root)
-                except OSError as exc:
-                    errors.append(f"funda_orig_unlink:{ofile.name}:{type(exc).__name__}")
-
-        # D. Production & shadow SQLite ledger rows
-        for db_p, _ckey, fmsgs in ledger_targets:
-            if not fmsgs:
-                continue
-            try:
-                with sqlite3.connect(str(db_p), timeout=15) as lconn:
-                    for fmsg_id in fmsgs:
-                        lconn.execute(
-                            """
-                            DELETE FROM feishu_ingested_messages
-                            WHERE mailbox_key = 'user'
-                              AND feishu_message_id = ?
-                              AND bound_provider_account_id = ?
-                            """,
-                            (fmsg_id, acct),
-                        )
-                    lconn.commit()
-            except sqlite3.Error as exc:
-                errors.append(f"ledger_delete:{db_p.name}:{type(exc).__name__}")
-
-        # E. Staged payloads & staged artifacts
-        for sp in sorted(staged_paths_to_delete):
-            try:
-                sp.unlink(missing_ok=True)
-            except OSError as exc:
-                errors.append(f"staged_unlink:{sp.name}:{type(exc).__name__}")
-        for adir in sorted(staged_art_dirs_to_delete):
-            try:
-                shutil.rmtree(adir)
-            except OSError as exc:
-                errors.append(f"artifact_rmtree:{adir.name}:{type(exc).__name__}")
-
-        # F. Formal digest_*.json snapshots
-        for snap_path, updated_doc, _removed in snapshot_updates:
-            try:
-                if updated_doc is None:
-                    snap_path.unlink(missing_ok=True)
-                else:
-                    tmp = snap_path.with_name(f".{snap_path.name}.{os.getpid()}.tmp")
-                    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                        json.dump(updated_doc, fh, ensure_ascii=False, indent=2)
-                        fh.write("\n")
-                        fh.flush()
-                        os.fsync(fh.fileno())
-                    os.replace(tmp, snap_path)
-            except OSError as exc:
-                errors.append(f"snapshot_update:{snap_path.name}:{type(exc).__name__}")
-
-    return {
-        "ok": not errors,
-        "mode": "applied" if apply else "preview",
-        "provider_account_id": acct,
-        "email_ids": sorted_email_ids,
-        "counts": counts,
-        "errors": errors,
-    }
 
 
 def commit_staged_message(
@@ -2858,16 +2321,32 @@ def _enumerate_scheduled_shifts(
     return out
 
 
-def enumerate_cron_shifts(
+def _parse_utc_datetime(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        dt = raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    return None
+
+
+def enumerate_cron_shift_occurrences(
     schedules: Sequence[Mapping[str, Any]],
     *,
     start_dt: datetime,
     as_of: datetime,
     holiday_dates: set[str] | frozenset[str] | Sequence[str] | None = None,
-) -> list[tuple[str, str]]:
-    """Enumerate actual scheduled AM/PM shifts from cron expressions and IANA timezones
-    from ``start_dt`` through ``as_of`` inclusive.
+) -> list[dict[str, Any]]:
+    """Enumerate every individual scheduled cron shift occurrence from ``start_dt`` through ``as_of`` inclusive.
 
+    Preserves exact ``scheduled_at`` (UTC) and ``automation_id`` for each cron fire time
+    without collapsing multiple scheduled fires on the same ``(date, period)``.
     Non-scheduled days (e.g. weekends on ``1-5`` crons) and explicit ``holiday_dates`` are
     omitted so off-days never count as missing reports.
     """
@@ -2879,13 +2358,14 @@ def enumerate_cron_shifts(
         return []
     holidays = {str(d).strip() for d in (holiday_dates or ()) if str(d).strip()}
     order = {"AM": 0, "PM": 1}
-    occurrences: list[tuple[datetime, str, str]] = []
+    raw_occurrences: list[tuple[datetime, int, str, dict[str, Any]]] = []
     for sched in schedules:
         if not isinstance(sched, Mapping):
             continue
         per = str(sched.get("period") or "").strip().upper()
         cron_expr = str(sched.get("cron_expression") or "").strip()
         tz_name = str(sched.get("timezone") or "Asia/Hong_Kong").strip() or "Asia/Hong_Kong"
+        aid = str(sched.get("automation_id") or "").strip()
         if per not in order or not cron_expr:
             continue
         tz = ZoneInfo(tz_name)
@@ -2902,37 +2382,80 @@ def enumerate_cron_shifts(
             d_str = nxt_local.strftime("%Y-%m-%d")
             if d_str in holidays:
                 continue
-            occurrences.append((nxt_utc, d_str, per))
+            raw_occurrences.append(
+                (
+                    nxt_utc,
+                    order[per],
+                    aid,
+                    {
+                        "date": d_str,
+                        "period": per,
+                        "scheduled_at": nxt_utc,
+                        "automation_id": aid,
+                    },
+                )
+            )
 
-    occurrences.sort(key=lambda item: (item[0], order[item[2]]))
-    seen: set[tuple[str, str]] = set()
-    out: list[tuple[str, str]] = []
-    for _fire_utc, d_str, per in occurrences:
-        key = (d_str, per)
-        if key not in seen:
-            seen.add(key)
-            out.append(key)
+    raw_occurrences.sort(key=lambda item: (item[0], item[1], item[2]))
+    seen: set[tuple[str, datetime, str]] = set()
+    out: list[dict[str, Any]] = []
+    for fire_utc, _per_ord, aid, occ in raw_occurrences:
+        dedupe = (aid, fire_utc, occ["period"])
+        if dedupe not in seen:
+            seen.add(dedupe)
+            out.append(occ)
     return out
+
+
+def enumerate_cron_shifts(
+    schedules: Sequence[Mapping[str, Any]],
+    *,
+    start_dt: datetime,
+    as_of: datetime,
+    holiday_dates: set[str] | frozenset[str] | Sequence[str] | None = None,
+) -> list[tuple[str, str]]:
+    """Enumerate actual scheduled AM/PM shift ``(date, period)`` entries for each cron occurrence."""
+    occs = enumerate_cron_shift_occurrences(
+        schedules,
+        start_dt=start_dt,
+        as_of=as_of,
+        holiday_dates=holiday_dates,
+    )
+    return [(o["date"], o["period"]) for o in occs]
 
 
 def _normalize_execution_outcomes(
     execution_outcomes: Mapping[tuple[str, str], Any] | Sequence[Mapping[str, Any]] | None,
-) -> tuple[dict[tuple[str, str], list[dict[str, Any]]] | None, dict[str, dict[str, Any]] | None]:
+) -> tuple[
+    dict[tuple[str, str], list[dict[str, Any]]] | None,
+    dict[str, dict[str, Any]] | None,
+    list[dict[str, Any]],
+    bool,
+]:
     if execution_outcomes is None:
-        return None, None
+        return None, None, [], False
     by_shift: dict[tuple[str, str], list[dict[str, Any]]] = {}
     by_exec_id: dict[str, dict[str, Any]] = {}
+    all_records: list[dict[str, Any]] = []
+    has_structured = False
     if isinstance(execution_outcomes, Mapping):
         for k, v in execution_outcomes.items():
             if not isinstance(k, tuple) or len(k) != 2:
                 continue
             key = (str(k[0]).strip(), str(k[1]).strip().upper())
             if isinstance(v, Mapping):
+                sched_dt = _parse_utc_datetime(v.get("scheduled_at"))
+                eid = str(v.get("execution_id") or v.get("automation_execution_id") or "").strip()
+                aid = str(v.get("automation_id") or "").strip()
+                if eid or sched_dt is not None or aid:
+                    has_structured = True
                 rec = {
                     "date": key[0],
                     "period": key[1],
                     "status": str(v.get("status") or "").strip().lower(),
-                    "execution_id": str(v.get("execution_id") or v.get("automation_execution_id") or "").strip(),
+                    "execution_id": eid,
+                    "automation_id": aid,
+                    "scheduled_at": sched_dt,
                 }
             else:
                 rec = {
@@ -2940,31 +2463,25 @@ def _normalize_execution_outcomes(
                     "period": key[1],
                     "status": str(v or "").strip().lower(),
                     "execution_id": "",
+                    "automation_id": "",
+                    "scheduled_at": None,
                 }
             by_shift.setdefault(key, []).append(rec)
+            all_records.append(rec)
             if rec["execution_id"]:
                 by_exec_id[rec["execution_id"]] = rec
-        return by_shift, by_exec_id
+        return by_shift, by_exec_id, all_records, has_structured
+
+    has_structured = True
     for item in execution_outcomes:
         if not isinstance(item, Mapping):
             continue
         per = str(item.get("period") or "").strip().upper()
         d_str = str(item.get("date") or "").strip()
-        if not d_str and item.get("scheduled_at") is not None:
-            raw_sched = item.get("scheduled_at")
+        sched_dt = _parse_utc_datetime(item.get("scheduled_at"))
+        if not d_str and sched_dt is not None:
             tz_name = str(item.get("timezone") or "Asia/Hong_Kong").strip() or "Asia/Hong_Kong"
-            tz = ZoneInfo(tz_name)
-            if isinstance(raw_sched, datetime):
-                dt = raw_sched if raw_sched.tzinfo else raw_sched.replace(tzinfo=timezone.utc)
-                d_str = dt.astimezone(tz).strftime("%Y-%m-%d")
-            elif isinstance(raw_sched, str) and raw_sched.strip():
-                try:
-                    dt = datetime.fromisoformat(raw_sched.strip().replace("Z", "+00:00"))
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                    d_str = dt.astimezone(tz).strftime("%Y-%m-%d")
-                except ValueError:
-                    d_str = ""
+            d_str = sched_dt.astimezone(ZoneInfo(tz_name)).strftime("%Y-%m-%d")
         if not d_str or per not in ("AM", "PM"):
             continue
         rec = {
@@ -2972,11 +2489,14 @@ def _normalize_execution_outcomes(
             "period": per,
             "status": str(item.get("status") or "").strip().lower(),
             "execution_id": str(item.get("execution_id") or item.get("automation_execution_id") or "").strip(),
+            "automation_id": str(item.get("automation_id") or "").strip(),
+            "scheduled_at": sched_dt,
         }
         by_shift.setdefault((d_str, per), []).append(rec)
+        all_records.append(rec)
         if rec["execution_id"]:
             by_exec_id[rec["execution_id"]] = rec
-    return by_shift, by_exec_id
+    return by_shift, by_exec_id, all_records, has_structured
 
 
 def count_consecutive_green_shadow_shifts(
@@ -2992,10 +2512,12 @@ def count_consecutive_green_shadow_shifts(
 ) -> dict[str, Any]:
     """Count trailing consecutive finalized all-green shifts in ``shadow_reports/`` (§7.2(3)).
 
-    Evaluates continuity against the actual task schedule (cron expression + IANA timezone
-    via ``schedules`` + ``as_of``, or explicit ``expected_shifts``) up to the most recently
-    expected-to-be-completed shift, and verifies each report's terminal execution status by
-    ``execution_id`` when ``execution_outcomes`` is supplied.
+    Evaluates continuity against each exact scheduled cron occurrence (``automation_id`` +
+    ``scheduled_at`` fire timestamp from cron expression + IANA timezone via ``schedules`` +
+    ``as_of``, or explicit ``expected_shifts``), and verifies each report's terminal execution
+    status by ``execution_id`` when ``execution_outcomes`` is supplied.
+    - Manual executions on the same day with a different ``scheduled_at`` cannot backfill a
+      missed scheduled cron shift.
     - Off-days not matched by the cron (or in ``holiday_dates``) do NOT count as missing.
     - A missing report on the latest expected shift breaks the streak (``consecutive_green=0``).
     - Only reports written after final shift success (``shift_succeeded is True``) with both
@@ -3004,7 +2526,8 @@ def count_consecutive_green_shadow_shifts(
     """
     rep_dir = mail_ingest_state_dir(data_root) / "shadow_reports"
     period_order = {"AM": 0, "PM": 1}
-    by_shift: dict[tuple[str, str], dict[str, Any]] = {}
+    reports_by_shift: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    reports_by_exec_id: dict[str, dict[str, Any]] = {}
     valid_keys: list[tuple[str, str]] = []
     corrupt_count = 0
 
@@ -3029,12 +2552,24 @@ def count_consecutive_green_shadow_shifts(
                 corrupt_count += 1
                 continue
             key = (d_str, p_str)
-            by_shift[key] = doc
+            reports_by_shift.setdefault(key, []).append(doc)
+            doc_eid = str(doc.get("execution_id") or "").strip()
+            if doc_eid:
+                reports_by_exec_id[doc_eid] = doc
             valid_keys.append(key)
 
     valid_keys = sorted(set(valid_keys), key=lambda k: (k[0], period_order[k[1]]))
+    occurrences: list[dict[str, Any]]
     if expected_shifts is not None:
-        schedule = [(str(d).strip(), str(p).strip().upper()) for d, p in expected_shifts]
+        occurrences = [
+            {
+                "date": str(d).strip(),
+                "period": str(p).strip().upper(),
+                "scheduled_at": None,
+                "automation_id": "",
+            }
+            for d, p in expected_shifts
+        ]
     elif schedules is not None:
         eff_as_of = as_of if as_of is not None else datetime.now(timezone.utc)
         if eff_as_of.tzinfo is None:
@@ -3045,14 +2580,22 @@ def count_consecutive_green_shadow_shifts(
             start_dt = min(earliest_dt, lookback_start)
         else:
             start_dt = lookback_start
-        schedule = enumerate_cron_shifts(
+        occurrences = enumerate_cron_shift_occurrences(
             schedules,
             start_dt=start_dt,
             as_of=eff_as_of,
             holiday_dates=holiday_dates,
         )
     elif valid_keys:
-        schedule = _enumerate_scheduled_shifts(valid_keys[0], valid_keys[-1])
+        occurrences = [
+            {
+                "date": d,
+                "period": p,
+                "scheduled_at": None,
+                "automation_id": "",
+            }
+            for d, p in _enumerate_scheduled_shifts(valid_keys[0], valid_keys[-1])
+        ]
     else:
         return {
             "consecutive_green": 0,
@@ -3063,42 +2606,137 @@ def count_consecutive_green_shadow_shifts(
             "shifts": [],
         }
 
-    outcomes_by_shift, outcomes_by_exec_id = _normalize_execution_outcomes(execution_outcomes)
+    outcomes_by_shift, outcomes_by_exec_id, all_outcome_recs, has_structured_outcomes = (
+        _normalize_execution_outcomes(execution_outcomes)
+    )
     target_backend = str(ingest_backend or "").strip()
     if not target_backend and valid_keys:
-        latest_doc = by_shift.get(valid_keys[-1]) or {}
+        latest_docs = reports_by_shift.get(valid_keys[-1]) or []
+        latest_doc = latest_docs[-1] if latest_docs else {}
         target_backend = str(latest_doc.get("ingest_backend") or "").strip()
 
     streak = 0
     shifts_summary: list[dict[str, Any]] = []
-    for d_str, p_str in schedule:
-        doc = by_shift.get((d_str, p_str))
-        if doc is None:
-            streak = 0
-            miss_reasons = ["missing_shadow_report"]
-            if outcomes_by_shift is not None and not outcomes_by_shift.get((d_str, p_str)):
-                miss_reasons = ["missing_execution", "missing_shadow_report"]
-            shifts_summary.append(
-                {
-                    "date": d_str,
-                    "period": p_str,
-                    "eligible_green": False,
-                    "all_green": False,
-                    "reasons": miss_reasons,
-                }
-            )
-            continue
-        if outcomes_by_shift is not None:
+
+    def _entry_base(occ_item: Mapping[str, Any]) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "date": occ_item["date"],
+            "period": occ_item["period"],
+        }
+        if occ_item.get("scheduled_at") is not None:
+            entry["scheduled_at"] = occ_item["scheduled_at"].isoformat()
+        if occ_item.get("automation_id"):
+            entry["automation_id"] = occ_item["automation_id"]
+        return entry
+
+    for occ in occurrences:
+        d_str = occ["date"]
+        p_str = occ["period"]
+        occ_sched: datetime | None = occ["scheduled_at"]
+        occ_aid: str = occ["automation_id"]
+        shift_docs = reports_by_shift.get((d_str, p_str)) or []
+        doc: dict[str, Any] | None = None
+
+        if outcomes_by_shift is not None and has_structured_outcomes:
             assert outcomes_by_exec_id is not None
-            doc_eid = str(doc.get("execution_id") or "").strip()
-            shift_recs = outcomes_by_shift.get((d_str, p_str)) or []
-            if outcomes_by_exec_id:
+            if occ_sched is not None:
+                matching_sched_execs = [
+                    r
+                    for r in all_outcome_recs
+                    if r["period"] == p_str
+                    and (not occ_aid or r["automation_id"] == occ_aid)
+                    and r["scheduled_at"] is not None
+                    and r["scheduled_at"] == occ_sched
+                ]
+                if not matching_sched_execs:
+                    streak = 0
+                    if shift_docs:
+                        any_known = any(
+                            str(sd.get("execution_id") or "").strip() in outcomes_by_exec_id
+                            for sd in shift_docs
+                        )
+                        any_eid = any(str(sd.get("execution_id") or "").strip() for sd in shift_docs)
+                        if any_known:
+                            fail_reasons = ["execution_schedule_mismatch"]
+                        elif any_eid:
+                            fail_reasons = ["execution_id_mismatch"]
+                        else:
+                            fail_reasons = ["missing_report_execution_id"]
+                        all_g = bool(shift_docs[-1].get("all_green"))
+                    else:
+                        fail_reasons = ["missing_execution", "missing_shadow_report"]
+                        all_g = False
+                    shifts_summary.append(
+                        {
+                            **_entry_base(occ),
+                            "eligible_green": False,
+                            "all_green": all_g,
+                            "reasons": fail_reasons,
+                        }
+                    )
+                    continue
+
+                matched_exec: dict[str, Any] | None = None
+                for cand in reversed(matching_sched_execs):
+                    cid = cand["execution_id"]
+                    if cid and cid in reports_by_exec_id:
+                        matched_exec = cand
+                        doc = reports_by_exec_id[cid]
+                        break
+                if matched_exec is None:
+                    matched_exec = matching_sched_execs[-1]
+                exec_status = str(matched_exec.get("status") or "").strip().lower()
+                if exec_status != "completed":
+                    streak = 0
+                    shifts_summary.append(
+                        {
+                            **_entry_base(occ),
+                            "eligible_green": False,
+                            "all_green": bool(doc.get("all_green")) if doc is not None else False,
+                            "reasons": [f"execution_{exec_status or 'incomplete'}"],
+                        }
+                    )
+                    continue
+                if doc is None:
+                    streak = 0
+                    if shift_docs:
+                        has_eid = any(str(sd.get("execution_id") or "").strip() for sd in shift_docs)
+                        miss_r = ["execution_id_mismatch"] if has_eid else ["missing_report_execution_id"]
+                        all_g = bool(shift_docs[-1].get("all_green"))
+                    else:
+                        miss_r = ["missing_shadow_report"]
+                        all_g = False
+                    shifts_summary.append(
+                        {
+                            **_entry_base(occ),
+                            "eligible_green": False,
+                            "all_green": all_g,
+                            "reasons": miss_r,
+                        }
+                    )
+                    continue
+            else:
+                doc = shift_docs[-1] if shift_docs else None
+                if doc is None:
+                    streak = 0
+                    miss_reasons = ["missing_shadow_report"]
+                    if not outcomes_by_shift.get((d_str, p_str)):
+                        miss_reasons = ["missing_execution", "missing_shadow_report"]
+                    shifts_summary.append(
+                        {
+                            **_entry_base(occ),
+                            "eligible_green": False,
+                            "all_green": False,
+                            "reasons": miss_reasons,
+                        }
+                    )
+                    continue
+                doc_eid = str(doc.get("execution_id") or "").strip()
                 if not doc_eid:
                     streak = 0
                     shifts_summary.append(
                         {
-                            "date": d_str,
-                            "period": p_str,
+                            **_entry_base(occ),
                             "eligible_green": False,
                             "all_green": bool(doc.get("all_green")),
                             "reasons": ["missing_report_execution_id"],
@@ -3110,8 +2748,7 @@ def count_consecutive_green_shadow_shifts(
                     streak = 0
                     shifts_summary.append(
                         {
-                            "date": d_str,
-                            "period": p_str,
+                            **_entry_base(occ),
                             "eligible_green": False,
                             "all_green": bool(doc.get("all_green")),
                             "reasons": ["execution_id_mismatch"],
@@ -3126,8 +2763,7 @@ def count_consecutive_green_shadow_shifts(
                     streak = 0
                     shifts_summary.append(
                         {
-                            "date": d_str,
-                            "period": p_str,
+                            **_entry_base(occ),
                             "eligible_green": False,
                             "all_green": bool(doc.get("all_green")),
                             "reasons": ["execution_shift_mismatch"],
@@ -3139,21 +2775,36 @@ def count_consecutive_green_shadow_shifts(
                     streak = 0
                     shifts_summary.append(
                         {
-                            "date": d_str,
-                            "period": p_str,
+                            **_entry_base(occ),
                             "eligible_green": False,
                             "all_green": bool(doc.get("all_green")),
                             "reasons": [f"execution_{exec_status or 'incomplete'}"],
                         }
                     )
                     continue
-            else:
+        else:
+            doc = shift_docs[-1] if shift_docs else None
+            if doc is None:
+                streak = 0
+                miss_reasons = ["missing_shadow_report"]
+                if outcomes_by_shift is not None and not outcomes_by_shift.get((d_str, p_str)):
+                    miss_reasons = ["missing_execution", "missing_shadow_report"]
+                shifts_summary.append(
+                    {
+                        **_entry_base(occ),
+                        "eligible_green": False,
+                        "all_green": False,
+                        "reasons": miss_reasons,
+                    }
+                )
+                continue
+            if outcomes_by_shift is not None:
+                shift_recs = outcomes_by_shift.get((d_str, p_str)) or []
                 if not shift_recs:
                     streak = 0
                     shifts_summary.append(
                         {
-                            "date": d_str,
-                            "period": p_str,
+                            **_entry_base(occ),
                             "eligible_green": False,
                             "all_green": bool(doc.get("all_green")),
                             "reasons": ["missing_execution"],
@@ -3165,21 +2816,20 @@ def count_consecutive_green_shadow_shifts(
                     streak = 0
                     shifts_summary.append(
                         {
-                            "date": d_str,
-                            "period": p_str,
+                            **_entry_base(occ),
                             "eligible_green": False,
                             "all_green": bool(doc.get("all_green")),
                             "reasons": [f"execution_{latest_status or 'incomplete'}"],
                         }
                     )
                     continue
+
         doc_backend = str(doc.get("ingest_backend") or "").strip()
         if target_backend and doc_backend != target_backend:
             streak = 0
             shifts_summary.append(
                 {
-                    "date": d_str,
-                    "period": p_str,
+                    **_entry_base(occ),
                     "eligible_green": False,
                     "all_green": bool(doc.get("all_green")),
                     "reasons": ["backend_mode_mismatch"],
@@ -3199,8 +2849,7 @@ def count_consecutive_green_shadow_shifts(
                 reasons.append("shadow_report_not_eligible")
         shifts_summary.append(
             {
-                "date": d_str,
-                "period": p_str,
+                **_entry_base(occ),
                 "eligible_green": eligible,
                 "all_green": bool(doc.get("all_green")),
                 "reasons": reasons,
@@ -3230,7 +2879,12 @@ def write_shadow_compare_report(
         payload["shift_succeeded"] = bool(shift_succeeded)
     date_str = str(payload.get("date") or "unknown")
     period = str(payload.get("period") or "AM")
-    out = rep_dir / f"shadow_{date_str}_{period}.json"
+    exec_id = str(payload.get("execution_id") or "").strip()
+    if exec_id:
+        safe_eid = re.sub(r"[^A-Za-z0-9_.-]+", "_", exec_id)[:64]
+        out = rep_dir / f"shadow_{date_str}_{period}_{safe_eid}.json"
+    else:
+        out = rep_dir / f"shadow_{date_str}_{period}.json"
     tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:

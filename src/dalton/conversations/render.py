@@ -80,8 +80,44 @@ _DIGEST_ASYNC_LOCKS: weakref.WeakKeyDictionary[
 
 _SANDBOX_FENCE_EXIT_STALE = 42
 
+def _xor_stream(data: bytes, key: bytes) -> bytes:
+    """Symmetric CTR-mode SHA-256 stream mask used so chunked transfers never write plaintext
+    bytes to disk in the sandbox before the locked atomic commit step."""
+    if not data:
+        return b""
+    out = bytearray()
+    pos = 0
+    ctr = 0
+    total = len(data)
+    while pos < total:
+        blk = hashlib.sha256(key + ctr.to_bytes(8, "big")).digest()
+        chunk = data[pos : pos + 32]
+        n = len(chunk)
+        x = int.from_bytes(chunk, "big") ^ int.from_bytes(blk[:n], "big")
+        out.extend(x.to_bytes(n, "big"))
+        pos += n
+        ctr += 1
+    return bytes(out)
+
+
 _SANDBOX_FENCE_HELPERS = (
     "import fcntl, hashlib, json, os, sys, tempfile\n"
+    "def _xor_stream(data, key):\n"
+    "    if not data:\n"
+    "        return b''\n"
+    "    out = bytearray()\n"
+    "    pos = 0\n"
+    "    ctr = 0\n"
+    "    total = len(data)\n"
+    "    while pos < total:\n"
+    "        blk = hashlib.sha256(key + ctr.to_bytes(8, 'big')).digest()\n"
+    "        chunk = data[pos:pos + 32]\n"
+    "        n = len(chunk)\n"
+    "        x = int.from_bytes(chunk, 'big') ^ int.from_bytes(blk[:n], 'big')\n"
+    "        out.extend(x.to_bytes(n, 'big'))\n"
+    "        pos += n\n"
+    "        ctr += 1\n"
+    "    return bytes(out)\n"
     "def _unlink_quiet(p):\n"
     "    try:\n"
     "        os.unlink(p)\n"
@@ -155,6 +191,23 @@ _SANDBOX_FENCE_HELPERS = (
     "            _unlink_quiet(os.path.join(parent, name))\n"
     "    except OSError:\n"
     "        pass\n"
+    "def _reap_older_staged(fdir, my_ver, my_gen, keep_name=None):\n"
+    "    prefix = '.stage.'\n"
+    "    try:\n"
+    "        for name in os.listdir(fdir):\n"
+    "            if not name.startswith(prefix) or name == keep_name:\n"
+    "                continue\n"
+    "            rest = name[len(prefix):].split('.')\n"
+    "            if len(rest) >= 2:\n"
+    "                try:\n"
+    "                    tv, tg = int(rest[0]), int(rest[1])\n"
+    "                    if tv > my_ver or tg > my_gen:\n"
+    "                        continue\n"
+    "                except ValueError:\n"
+    "                    pass\n"
+    "            _unlink_quiet(os.path.join(fdir, name))\n"
+    "    except OSError:\n"
+    "        pass\n"
 )
 
 _SANDBOX_PUBLISH_INLINE_SCRIPT = (
@@ -164,116 +217,123 @@ _SANDBOX_PUBLISH_INLINE_SCRIPT = (
     "my_ver, my_gen = int(sys.argv[5]), int(sys.argv[6])\n"
     "parent = os.path.dirname(target) or '.'\n"
     "base = os.path.basename(target)\n"
-    "os.makedirs(parent, exist_ok=True)\n"
     "tmp_path = os.path.join(parent, tmp_name)\n"
     "raw = zlib.decompress(base64.b64decode(b64_zpayload.encode('ascii')))\n"
     "if hashlib.sha256(raw).hexdigest() != expected_sha:\n"
     "    raise ValueError('digest payload checksum mismatch')\n"
-    "fdir, lock_path, ver_path, intent_path = _fence_paths(target)\n"
-    "try:\n"
-    "    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)\n"
-    "    with os.fdopen(fd, 'wb') as fh:\n"
-    "        fh.write(raw)\n"
-    "        fh.flush()\n"
-    "        os.fsync(fh.fileno())\n"
-    "    lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
-    "    try:\n"
-    "        fcntl.flock(lfd, fcntl.LOCK_EX)\n"
-    "        cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
-    "        if my_ver < cur_ver or my_gen < cur_gen:\n"
-    "            _unlink_quiet(tmp_path)\n"
-    "            sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
-    "            sys.exit(42)\n"
-    "        _write_fence_intent(fdir, intent_path, my_ver, my_gen, 'publish')\n"
-    "        os.replace(tmp_path, target)\n"
-    "        _fsync_dir(parent)\n"
-    "        _commit_fence_ver(fdir, ver_path, intent_path, my_ver, my_gen, 'publish')\n"
-    "        _reap_older_tmps(parent, base, my_ver, my_gen, keep_name=tmp_name)\n"
-    "    finally:\n"
-    "        try:\n"
-    "            fcntl.flock(lfd, fcntl.LOCK_UN)\n"
-    "        finally:\n"
-    "            os.close(lfd)\n"
-    "except SystemExit:\n"
-    "    raise\n"
-    "except Exception:\n"
-    "    _unlink_quiet(tmp_path)\n"
-    "    raise\n"
-    "sys.stdout.write('DIGEST_PUBLISH_OK\\n')\n"
-)
-
-_SANDBOX_PUBLISH_CHUNK_SCRIPT = (
-    "import base64, zlib\n"
-    + _SANDBOX_FENCE_HELPERS
-    + "target, tmp_name, mode_flag, b64_zchunk = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
-    "my_ver, my_gen = int(sys.argv[5]), int(sys.argv[6])\n"
-    "parent = os.path.dirname(target) or '.'\n"
-    "os.makedirs(parent, exist_ok=True)\n"
-    "tmp_path = os.path.join(parent, tmp_name)\n"
     "fdir, lock_path, ver_path, intent_path = _fence_paths(target)\n"
     "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
     "try:\n"
     "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
     "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
     "    if my_ver < cur_ver or my_gen < cur_gen:\n"
-    "        _unlink_quiet(tmp_path)\n"
     "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
     "        sys.exit(42)\n"
-    "finally:\n"
-    "    try:\n"
-    "        fcntl.flock(lfd, fcntl.LOCK_UN)\n"
-    "    finally:\n"
-    "        os.close(lfd)\n"
-    "raw_chunk = zlib.decompress(base64.b64decode(b64_zchunk.encode('ascii')))\n"
-    "flags = os.O_WRONLY | ((os.O_CREAT | os.O_EXCL) if mode_flag == 'first' else os.O_APPEND)\n"
-    "fd = os.open(tmp_path, flags, 0o644)\n"
-    "with os.fdopen(fd, 'wb') as fh:\n"
-    "    fh.write(raw_chunk)\n"
-    "    fh.flush()\n"
-    "    os.fsync(fh.fileno())\n"
-)
-
-_SANDBOX_PUBLISH_COMMIT_SCRIPT = (
-    _SANDBOX_FENCE_HELPERS
-    + "target, tmp_name, expected_sha = sys.argv[1], sys.argv[2], sys.argv[3]\n"
-    "my_ver, my_gen = int(sys.argv[4]), int(sys.argv[5])\n"
-    "parent = os.path.dirname(target) or '.'\n"
-    "base = os.path.basename(target)\n"
-    "tmp_path = os.path.join(parent, tmp_name)\n"
-    "fdir, lock_path, ver_path, intent_path = _fence_paths(target)\n"
-    "try:\n"
-    "    h = hashlib.sha256()\n"
-    "    with open(tmp_path, 'rb') as fh:\n"
-    "        while True:\n"
-    "            buf = fh.read(65536)\n"
-    "            if not buf:\n"
-    "                break\n"
-    "            h.update(buf)\n"
-    "    if h.hexdigest() != expected_sha:\n"
-    "        raise ValueError('digest staged temp checksum mismatch')\n"
-    "    lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
-    "    try:\n"
-    "        fcntl.flock(lfd, fcntl.LOCK_EX)\n"
-    "        cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
-    "        if my_ver < cur_ver or my_gen < cur_gen:\n"
-    "            _unlink_quiet(tmp_path)\n"
-    "            sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
-    "            sys.exit(42)\n"
-    "        _write_fence_intent(fdir, intent_path, my_ver, my_gen, 'publish')\n"
-    "        os.replace(tmp_path, target)\n"
-    "        _fsync_dir(parent)\n"
-    "        _commit_fence_ver(fdir, ver_path, intent_path, my_ver, my_gen, 'publish')\n"
-    "        _reap_older_tmps(parent, base, my_ver, my_gen, keep_name=tmp_name)\n"
-    "    finally:\n"
-    "        try:\n"
-    "            fcntl.flock(lfd, fcntl.LOCK_UN)\n"
-    "        finally:\n"
-    "            os.close(lfd)\n"
+    "    os.makedirs(parent, exist_ok=True)\n"
+    "    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\n"
+    "    with os.fdopen(fd, 'wb') as fh:\n"
+    "        fh.write(raw)\n"
+    "        fh.flush()\n"
+    "        os.fsync(fh.fileno())\n"
+    "    _write_fence_intent(fdir, intent_path, my_ver, my_gen, 'publish')\n"
+    "    os.chmod(tmp_path, 0o644)\n"
+    "    os.replace(tmp_path, target)\n"
+    "    _fsync_dir(parent)\n"
+    "    _commit_fence_ver(fdir, ver_path, intent_path, my_ver, my_gen, 'publish')\n"
+    "    _reap_older_tmps(parent, base, my_ver, my_gen, keep_name=tmp_name)\n"
+    "    _reap_older_staged(fdir, my_ver, my_gen)\n"
     "except SystemExit:\n"
     "    raise\n"
     "except Exception:\n"
     "    _unlink_quiet(tmp_path)\n"
     "    raise\n"
+    "finally:\n"
+    "    try:\n"
+    "        fcntl.flock(lfd, fcntl.LOCK_UN)\n"
+    "    finally:\n"
+    "        os.close(lfd)\n"
+    "sys.stdout.write('DIGEST_PUBLISH_OK\\n')\n"
+)
+
+_SANDBOX_PUBLISH_CHUNK_SCRIPT = (
+    "import base64\n"
+    + _SANDBOX_FENCE_HELPERS
+    + "target, stage_name, mode_flag, b64_cchunk = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
+    "my_ver, my_gen = int(sys.argv[5]), int(sys.argv[6])\n"
+    "fdir, lock_path, ver_path, intent_path = _fence_paths(target)\n"
+    "stage_path = os.path.join(fdir, stage_name)\n"
+    "cchunk = base64.b64decode(b64_cchunk.encode('ascii'))\n"
+    "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
+    "try:\n"
+    "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
+    "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
+    "    if my_ver < cur_ver or my_gen < cur_gen:\n"
+    "        _unlink_quiet(stage_path)\n"
+    "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
+    "        sys.exit(42)\n"
+    "    flags = os.O_WRONLY | ((os.O_CREAT | os.O_EXCL) if mode_flag == 'first' else os.O_APPEND)\n"
+    "    fd = os.open(stage_path, flags, 0o600)\n"
+    "    with os.fdopen(fd, 'wb') as fh:\n"
+    "        fh.write(cchunk)\n"
+    "        fh.flush()\n"
+    "        os.fsync(fh.fileno())\n"
+    "finally:\n"
+    "    try:\n"
+    "        fcntl.flock(lfd, fcntl.LOCK_UN)\n"
+    "    finally:\n"
+    "        os.close(lfd)\n"
+)
+
+_SANDBOX_PUBLISH_COMMIT_SCRIPT = (
+    "import base64\n"
+    + _SANDBOX_FENCE_HELPERS
+    + "target, stage_name, tmp_name, expected_sha, b64_key = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]\n"
+    "my_ver, my_gen = int(sys.argv[6]), int(sys.argv[7])\n"
+    "parent = os.path.dirname(target) or '.'\n"
+    "base = os.path.basename(target)\n"
+    "tmp_path = os.path.join(parent, tmp_name)\n"
+    "fdir, lock_path, ver_path, intent_path = _fence_paths(target)\n"
+    "stage_path = os.path.join(fdir, stage_name)\n"
+    "enc_key = base64.b64decode(b64_key.encode('ascii'))\n"
+    "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
+    "try:\n"
+    "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
+    "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
+    "    if my_ver < cur_ver or my_gen < cur_gen:\n"
+    "        _unlink_quiet(stage_path)\n"
+    "        _unlink_quiet(tmp_path)\n"
+    "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
+    "        sys.exit(42)\n"
+    "    with open(stage_path, 'rb') as sfh:\n"
+    "        cipher_bytes = sfh.read()\n"
+    "    raw = _xor_stream(cipher_bytes, enc_key)\n"
+    "    if hashlib.sha256(raw).hexdigest() != expected_sha:\n"
+    "        raise ValueError('digest staged temp checksum mismatch')\n"
+    "    os.makedirs(parent, exist_ok=True)\n"
+    "    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\n"
+    "    with os.fdopen(fd, 'wb') as fh:\n"
+    "        fh.write(raw)\n"
+    "        fh.flush()\n"
+    "        os.fsync(fh.fileno())\n"
+    "    _write_fence_intent(fdir, intent_path, my_ver, my_gen, 'publish')\n"
+    "    os.chmod(tmp_path, 0o644)\n"
+    "    os.replace(tmp_path, target)\n"
+    "    _fsync_dir(parent)\n"
+    "    _commit_fence_ver(fdir, ver_path, intent_path, my_ver, my_gen, 'publish')\n"
+    "    _unlink_quiet(stage_path)\n"
+    "    _reap_older_tmps(parent, base, my_ver, my_gen, keep_name=tmp_name)\n"
+    "    _reap_older_staged(fdir, my_ver, my_gen)\n"
+    "except SystemExit:\n"
+    "    raise\n"
+    "except Exception:\n"
+    "    _unlink_quiet(tmp_path)\n"
+    "    _unlink_quiet(stage_path)\n"
+    "    raise\n"
+    "finally:\n"
+    "    try:\n"
+    "        fcntl.flock(lfd, fcntl.LOCK_UN)\n"
+    "    finally:\n"
+    "        os.close(lfd)\n"
     "sys.stdout.write('DIGEST_PUBLISH_OK\\n')\n"
 )
 
@@ -294,6 +354,7 @@ _SANDBOX_REMOVE_SCRIPT = (
     "    _write_fence_intent(fdir, intent_path, my_ver, my_gen, 'remove')\n"
     "    _unlink_quiet(target)\n"
     "    _commit_fence_ver(fdir, ver_path, intent_path, my_ver, my_gen, 'remove')\n"
+    "    _reap_older_staged(fdir, my_ver, my_gen)\n"
     "    if os.path.isdir(parent):\n"
     "        _reap_older_tmps(parent, base, my_ver, my_gen)\n"
     "        _fsync_dir(parent)\n"
@@ -567,22 +628,28 @@ async def _publish_final_bytes_to_sandbox(
             )
         return
 
+    # Chunked transfer: mask payload with an ephemeral key kept strictly in backend memory
+    # so zero plaintext bytes or workspace temp files exist in the sandbox until the locked
+    # atomic commit step.
+    enc_key = os.urandom(32)
+    cipher_bytes = _xor_stream(md_bytes, enc_key)
+    stage_name = f".stage.{int(expected_version)}.{int(writer_gen)}.{uuid4().hex[:8]}.bin"
     chunks = [
-        md_bytes[i : i + _PUBLISH_CHUNK_RAW_LIMIT]
-        for i in range(0, len(md_bytes), _PUBLISH_CHUNK_RAW_LIMIT)
+        cipher_bytes[i : i + _PUBLISH_CHUNK_RAW_LIMIT]
+        for i in range(0, len(cipher_bytes), _PUBLISH_CHUNK_RAW_LIMIT)
     ] or [b""]
     for idx, raw_chunk in enumerate(chunks):
         mode_flag = "first" if idx == 0 else "append"
-        b64_zchunk = base64.b64encode(zlib.compress(raw_chunk, level=6)).decode("ascii")
+        b64_cchunk = base64.b64encode(raw_chunk).decode("ascii")
         chunk_cmd = " ".join(
             [
                 "python3",
                 "-c",
                 shlex.quote(_SANDBOX_PUBLISH_CHUNK_SCRIPT),
                 shlex.quote(target_path),
-                shlex.quote(tmp_name),
+                shlex.quote(stage_name),
                 shlex.quote(mode_flag),
-                shlex.quote(b64_zchunk),
+                shlex.quote(b64_cchunk),
                 shlex.quote(ver_arg),
                 shlex.quote(gen_arg),
             ]
@@ -600,14 +667,17 @@ async def _publish_final_bytes_to_sandbox(
                 f"(exit_code={exit_code}): {output.strip()[:300]}"
             )
 
+    b64_key = base64.b64encode(enc_key).decode("ascii")
     commit_cmd = " ".join(
         [
             "python3",
             "-c",
             shlex.quote(_SANDBOX_PUBLISH_COMMIT_SCRIPT),
             shlex.quote(target_path),
+            shlex.quote(stage_name),
             shlex.quote(tmp_name),
             shlex.quote(expected_sha),
+            shlex.quote(b64_key),
             shlex.quote(ver_arg),
             shlex.quote(gen_arg),
         ]

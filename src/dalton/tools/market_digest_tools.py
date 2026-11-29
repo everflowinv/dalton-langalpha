@@ -23,6 +23,7 @@ from src.dalton.database.market_digest import authorize_market_digest_execution
 from src.dalton.integrations.market_digest_mail import (
     MailExchangeError,
     build_market_digest_mail_bundle,
+    get_dalton_mail_ingest_backend,
 )
 from src.dalton.settings import (
     get_dalton_bridge_admin_token,
@@ -186,6 +187,54 @@ def create_market_digest_tools() -> list[BaseTool]:
             return _refuse(code, message)
         execution_id = identity["automation_execution_id"]
         if parsed["action"] == "prepare":
+            ingest_backend = get_dalton_mail_ingest_backend()
+            if ingest_backend == "legacy_gws":
+                try:
+                    status, payload = await _post_market_digest_prepare(
+                        parsed,
+                        execution_id,
+                        mail_bundle=None,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "market_digest_inputs host failed: %s",
+                        type(exc).__name__,
+                    )
+                    return _refuse("host_unavailable", "The prepared batch could not be read.")
+                return _finish_prepare(status, payload, parsed, execution_id)
+
+            # Check & bind any reusable same-date/same-period prepared batch FIRST before
+            # requesting Feishu OAuth credentials, so disconnected owners can still reuse
+            # already-prepared research data, save, and finalize.
+            try:
+                status, payload = await _post_market_digest_prepare(
+                    parsed,
+                    execution_id,
+                    reuse_only=True,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "market_digest_inputs host reuse check failed: %s",
+                    type(exc).__name__,
+                )
+                return _refuse("host_unavailable", "The prepared batch could not be read.")
+
+            needs_fetch = (
+                status == 200
+                and isinstance(payload, Mapping)
+                and payload.get("ok") is False
+                and (
+                    payload.get("preparation_status") == "mail_fetch_required"
+                    or payload.get("reason") == "mail_fetch_required"
+                )
+            )
+            if not needs_fetch:
+                return _finish_prepare(status, payload, parsed, execution_id)
+
             try:
                 mail_bundle = await build_market_digest_mail_bundle(
                     identity=identity,
@@ -208,17 +257,25 @@ def create_market_digest_tools() -> list[BaseTool]:
                     "mail_bundle_unavailable",
                     "Feishu mail credentials could not be prepared for this batch.",
                 )
-        else:
-            mail_bundle = None
-        try:
-            if parsed["action"] == "prepare":
+
+            try:
                 status, payload = await _post_market_digest_prepare(
                     parsed,
                     execution_id,
                     mail_bundle=mail_bundle,
                 )
-            else:
-                status, payload = await _post_market_digest_read(parsed, execution_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "market_digest_inputs host failed: %s",
+                    type(exc).__name__,
+                )
+                return _refuse("host_unavailable", "The prepared batch could not be read.")
+            return _finish_prepare(status, payload, parsed, execution_id)
+
+        try:
+            status, payload = await _post_market_digest_read(parsed, execution_id)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -227,8 +284,6 @@ def create_market_digest_tools() -> list[BaseTool]:
                 type(exc).__name__,
             )
             return _refuse("host_unavailable", "The prepared batch could not be read.")
-        if parsed["action"] == "prepare":
-            return _finish_prepare(status, payload, parsed, execution_id)
         if status != 200 or not isinstance(payload, Mapping) or payload.get("ok") is not True:
             return _host_failure(payload, status)
         accepted = _accept_page(payload, parsed)
@@ -283,10 +338,18 @@ async def _post_market_digest_prepare(
     execution_id: str,
     *,
     mail_bundle: Mapping[str, Any] | None = None,
+    reuse_only: bool = False,
 ) -> tuple[int, dict[str, Any] | None]:
-    if mail_bundle is None:
-        # Legacy two-key request body for DALTON_MAIL_INGEST_BACKEND=legacy_gws (§4.1(2))
+    if reuse_only:
         body: dict[str, Any] = {
+            "schema_version": 2,
+            "period": parsed["period"],
+            "automation_execution_id": execution_id,
+            "reuse_only": True,
+        }
+    elif mail_bundle is None:
+        # Legacy two-key request body for DALTON_MAIL_INGEST_BACKEND=legacy_gws (§4.1(2))
+        body = {
             "period": parsed["period"],
             "automation_execution_id": execution_id,
         }

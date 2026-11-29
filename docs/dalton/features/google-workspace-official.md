@@ -404,7 +404,7 @@ flowchart TD
 ### 4.5 线上数据清除、方案 2A 后缀脱敏与备份恢复前置重连（第 1 批起交付）
 
 #### （1）数据存储口径与备份恢复前置清空规则
-1. **企业自有飞书双邮箱投研数据（晨晚报、`funda-ai`、`research_image_ingest`，按用户 2026-11-28 决定）**：属主飞书个人邮箱按白名单卖方域名拉取入库的卖方邮件与公共邮箱 `funda-ai` 邮件统一按公司研究资料处理（与原 Gmail 来源完全一致）。宿主机 `DALTON_RESEARCH_HOME` 下的 `vectors.db`、`state/funda-ai/index.sqlite`、`originals/`、`state/research-images/`、`digest_*.json`、`emails.json` 按团队知识库规则长期保留，供后续执行、按日期读取、`catchup-feishu`、跨班图片队列与研究库检索正常复用。属主断开或换绑飞书邮箱时停止后续拉取（拉取期若授权失效、断开或换号立即停止本班并输出 `ALARM` 报警），已存研究资料照常保留；确需按账号删除已存研究邮件及其图片、向量与台账行时，由管理员单独运行 `scripts/dalton/ops/purge_feishu_mail_account.py --account <provider_account_id>`（或 `market_digest_cli.py purge-account --account <provider_account_id>`）——默认以只读模式预览条目数与邮件 ID，确认后加 `--apply` 执行，全过程仅输出条目数与邮件 ID。
+1. **企业自有飞书双邮箱投研数据（晨晚报、`funda-ai`、`research_image_ingest`，按用户 2026-11-28 决定）**：属主飞书个人邮箱按白名单卖方域名拉取入库的卖方邮件与公共邮箱 `funda-ai` 邮件统一按公司研究资料处理（与原 Gmail 来源完全一致）。宿主机 `DALTON_RESEARCH_HOME` 下的 `vectors.db`、`state/funda-ai/index.sqlite`、`originals/`、`state/research-images/`、`digest_*.json`、`emails.json` 按团队知识库规则长期保留，供后续执行、按日期读取、`catchup-feishu`、跨班图片队列与研究库检索正常复用。属主断开或换绑飞书邮箱时停止后续拉取（拉取期若授权失效、断开或换号立即停止本班并输出 `ALARM` 报警），已存研究资料照常保留；极少数确需按账号删除已存研究邮件的场景由管理员按运维步骤处理。
 2. **个人日历与邮箱对话及派生数据（Google 与飞书统一线上清除口径）**：
    - LangGraph（有状态智能体图编排框架）线程检查点（`checkpoints` / `checkpoint_blobs` / `checkpoint_writes`）、应用库提问表 `conversation_queries.content` 与回放记录按现状明文保存；
    - 对话归档抽卡（`src/dalton/conversations/`）与 `BaseStore` 长期记忆在入口直接跳过 `has_personal_integration_data = TRUE` 的私密线程；
@@ -781,7 +781,7 @@ flowchart LR
    - 主动断开连接（含确认换绑另一外部账号）或收到官方确认的用户本人撤权时，按清除开始时该线程已存在的轮次闭区间 `[first_touched_turn_index, purge_start_max_turn_index]`，将该后缀内全部轮次（普通用户提问、`conversation_queries.content`、运行插话、模型回答、`AIMessage.tool_calls` 参数、工具输出、回放切片、插话 outbox、Redis 按 `run_id` 事件流、后缀内全服务审批记录及合并了触碰后内容的压缩摘要三处副本）替换为脱敏态，首次触碰之前的纯研究轮次及解封后继续产生或截断重编辑的新轮次正常保留与可搜索。
 3. **第 3 项（2026-11-28 已决定）：晨晚报属主飞书个人邮箱拉取的卖方邮件按公司研究资料处理**
    - 仅拉取白名单卖方域名邮件（现有分流规则保持不变），存入研究库后长期保留，可被后续执行、按日期读取、`catchup-feishu`、跨班图片队列与研究库检索正常复用，与纯 Gmail 及公共邮箱产物同等对待；
-   - 属主断开或换绑飞书邮箱时停止后续拉取（下一班起使用最新有效授权或停止拉取），已存研究资料照常保留；确需删除特定账号已存研究邮件及其图片、向量与台账行时，由管理员单独发起运维工具（`scripts/dalton/ops/purge_feishu_mail_account.py` 或 `market_digest_cli.py purge-account`，默认只读预览条目数与邮件 ID，传 `--apply` 执行，输出仅含条目数与邮件 ID）；
+   - 属主断开或换绑飞书邮箱时停止后续拉取（下一班起使用最新有效授权或停止拉取），已存研究资料照常保留；极少数确需删除特定账号已存研究邮件的场景由管理员按运维步骤处理；
    - 拉取期间始终校验当前授权有效；授权失效、断开或换号时立即停止本班拉取并输出 `ALARM` 报警。
 
 ---

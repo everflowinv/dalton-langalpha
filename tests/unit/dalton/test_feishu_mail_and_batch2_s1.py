@@ -5557,3 +5557,135 @@ async def test_r4_h3_legacy_gws_delete_race_during_events_get_and_inflight_drain
         "pg_advisory_xact_lock" in sql and params == (expected_lock,)
         for sql, params in acquire_sql
     )
+
+
+
+@pytest.mark.asyncio
+async def test_s2_r6_item6_chunked_publish_locked_and_no_readable_sandbox_temp_body(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S2 R6 Item 6:
+    1. Chunked publish performs version check AND chunk write under the SAME `fcntl.flock`.
+    2. Unpublished body stays in backend private staging; chunked transfer NEVER creates a
+       readable plaintext temp body file in the sandbox workspace or fence dir before commit.
+    3. A delayed stale chunk command arriving AFTER a newer `remove` completed is rejected
+       with exit 42 (`DIGEST_STALE_VERSION`) and creates ZERO files in workspace or fence dir.
+    """
+    import hashlib
+    import os
+    import tempfile
+
+    from src.dalton.conversations import render as render_mod
+
+    # Structural invariant: chunk write happens strictly BEFORE flock unlock in chunk script
+    chunk_src = render_mod._SANDBOX_PUBLISH_CHUNK_SCRIPT
+    assert chunk_src.index("fcntl.flock(lfd, fcntl.LOCK_EX)") < chunk_src.index("os.open(stage_path")
+    assert chunk_src.index("os.fsync(fh.fileno())") < chunk_src.index("fcntl.flock(lfd, fcntl.LOCK_UN)")
+
+    ws_root = tmp_path / "ws_chunk_r6"
+    ws_root.mkdir(parents=True)
+    stage_root = tmp_path / "backend_stage_chunk_r6"
+    stage_root.mkdir(parents=True)
+    monkeypatch.setattr(render_mod, "_DIGEST_STAGE_ROOT", str(stage_root))
+    monkeypatch.setattr(render_mod, "_INLINE_DIGEST_B64_LIMIT", 4)
+    monkeypatch.setattr(render_mod, "_PUBLISH_CHUNK_RAW_LIMIT", 8)
+
+    def _norm(rel: str) -> str:
+        return rel if rel.startswith("/") else str(ws_root / rel)
+
+    async def _run_real(cmd: str) -> SimpleNamespace:
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=str(ws_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        return SimpleNamespace(
+            exit_code=int(proc.returncode or 0),
+            output=(out_b + err_b).decode("utf-8", errors="replace"),
+        )
+
+    def _make_guard(ver: int, gen: int) -> Any:
+        guard = create_autospec(purge_mod._DigestWriteGuard, instance=True)
+        guard.expected_version = ver
+        guard.writer_gen = gen
+        guard.verify_before_file_write.return_value = None
+
+        @asynccontextmanager
+        async def _tx(*, date_et: str = "") -> Any:
+            yield object()
+
+        guard.atomic_db_index_tx.side_effect = _tx
+        return guard
+
+    def _make_be(fn: Any = None) -> Any:
+        be = create_autospec(SandboxBackend, instance=True)
+        be.normalize_path.side_effect = _norm
+        be.aexecute.side_effect = fn or _run_real
+        return be
+
+    rel_path = "conversations/2026-11-29.md"
+    target_abs = _norm(rel_path)
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    fence_key = hashlib.sha256(os.path.abspath(target_abs).encode("utf-8")).hexdigest()[:24]
+    fence_dir = Path(tempfile.gettempdir()) / f".dalton-digest-fence-{uid}" / fence_key
+
+    secret_body = "TOP_SECRET_UNPUBLISHED_CHUNKED_BODY_R6_ITEM6_UNIQUE_999"
+    captured_chunk_cmds: list[str] = []
+    call_idx = 0
+
+    async def _interrupt_after_chunk_1(cmd: str) -> SimpleNamespace:
+        nonlocal call_idx
+        call_idx += 1
+        captured_chunk_cmds.append(cmd)
+        if call_idx == 1:
+            return await _run_real(cmd)
+        return SimpleNamespace(exit_code=137, output="killed mid-chunk")
+
+    upsert_spy = create_autospec(render_mod.bulk_upsert_files, return_value=None)
+    del_spy = create_autospec(render_mod.delete_file_rows, return_value=None)
+
+    with (
+        patch.object(render_mod, "bulk_upsert_files", upsert_spy),
+        patch.object(render_mod, "delete_file_rows", del_spy),
+    ):
+        # 1. Interrupted chunked publish at v2: chunk 1 ran, chunk 2 was killed
+        with pytest.raises(RuntimeError, match="exit_code=137"):
+            await render_mod.write_conversation_file_to_backend(
+                "ws-chunk-r6",
+                rel_path,
+                secret_body,
+                backend=_make_be(_interrupt_after_chunk_1),
+                write_guard=_make_guard(2, 2),
+                date_et="2026-11-29",
+            )
+
+        # ZERO files in workspace (not even hidden temp files!) and ZERO plaintext anywhere in sandbox!
+        assert not (ws_root / "conversations").exists() or list((ws_root / "conversations").iterdir()) == []
+        for p in list(ws_root.rglob("*")) + (list(fence_dir.rglob("*")) if fence_dir.exists() else []):
+            if p.is_file():
+                raw_bytes = p.read_bytes()
+                assert b"TOP_SECRET_UNPUBLISHED" not in raw_bytes
+                assert b"CHUNKED_BODY_R6" not in raw_bytes
+
+        # 2. Newer remove (v3, g3) completes and reaps older staged ciphertext in fence_dir
+        await render_mod.remove_conversation_file_from_backend(
+            "ws-chunk-r6",
+            rel_path,
+            backend=_make_be(),
+            write_guard=_make_guard(3, 3),
+            date_et="2026-11-29",
+        )
+        assert list(fence_dir.glob(".stage.*")) == []
+
+        # 3. Replay the delayed stale chunk 1 & chunk 2 commands (v2, g2) AFTER v3 remove ->
+        #    BOTH must be rejected under the lock with exit 42 and create ZERO files!
+        assert len(captured_chunk_cmds) >= 2
+        for stale_cmd in captured_chunk_cmds[:2]:
+            res = await _run_real(stale_cmd)
+            assert res.exit_code == render_mod._SANDBOX_FENCE_EXIT_STALE
+            assert "DIGEST_STALE_VERSION" in res.output
+        assert not (ws_root / rel_path).exists()
+        assert list(fence_dir.glob(".stage.*")) == []

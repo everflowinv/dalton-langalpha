@@ -2551,6 +2551,7 @@ def _resume(
     mail_bundle: Mapping[str, Any] | None = None,
     backend_base_url: str = "",
     admin_token: str = "",
+    automation_execution_id: str | None = None,
 ) -> dict[str, Any]:
     """Continue one claimed batch.
 
@@ -2601,7 +2602,7 @@ def _resume(
             attempt["mail_bundle"] = mail_bundle
             mail_proxy: Any = None
             stdin_bytes: bytes | None = None
-            exec_ident = str(attempt.get("execution_id") or "").strip()
+            exec_ident = str(automation_execution_id or attempt.get("execution_id") or "").strip()
             try:
                 mail_proxy, stdin_bytes = _start_mail_uds_proxy(
                     mail_bundle,
@@ -3248,6 +3249,7 @@ def prepare_execution_inputs(
     mail_bundle: Mapping[str, Any] | None = None,
     backend_base_url: str = "",
     admin_token: str = "",
+    reuse_only: bool = False,
 ) -> dict[str, Any]:
     """Bind one automation execution to one prepared attempt, then prepare it.
 
@@ -3255,6 +3257,9 @@ def prepare_execution_inputs(
     execution reuses that attempt and never selects another date. The same
     execution with the other period returns ``period_mismatch`` and does not
     collect. ``execution_id`` in the result remains the prepared attempt id.
+    When ``reuse_only=True``, binds and returns any already-complete covering
+    batch without starting a new mail collection, or returns
+    ``mail_fetch_required`` when fresh mail collection/resume is needed.
     """
 
     checked = validate_config(config)
@@ -3285,6 +3290,7 @@ def prepare_execution_inputs(
                     mail_bundle=mail_bundle,
                     backend_base_url=backend_base_url,
                     admin_token=admin_token,
+                    reuse_only=reuse_only,
                 )
     except (OSError, PrepareConfigError):
         return _execution_refusal(
@@ -3305,6 +3311,7 @@ def _prepare_bound_execution(
     mail_bundle: Mapping[str, Any] | None = None,
     backend_base_url: str = "",
     admin_token: str = "",
+    reuse_only: bool = False,
 ) -> dict[str, Any]:
     state_root = config.state_root
     binding, status = _load_binding(state_root, canonical_id)
@@ -3328,6 +3335,19 @@ def _prepare_bound_execution(
                 period=period,
                 automation_execution_id=canonical_id,
             )
+        if reuse_only and attempt.get("phase") != "complete":
+            digest_obj = attempt.get("digest")
+            if isinstance(digest_obj, dict) and digest_obj.get("still_running"):
+                _clear_dead_pid(digest_obj)
+                if digest_obj.get("still_running"):
+                    result = _resume(config, state_root, attempt, runner, env_builder)
+                    _remember_binding(state_root, canonical_id, result)
+                    return _with_execution(result, canonical_id)
+            return _execution_refusal(
+                "mail_fetch_required",
+                period=period,
+                automation_execution_id=canonical_id,
+            )
         if mail_bundle is None:
             result = _resume(config, state_root, attempt, runner, env_builder)
         else:
@@ -3340,6 +3360,7 @@ def _prepare_bound_execution(
                 mail_bundle=mail_bundle,
                 backend_base_url=backend_base_url,
                 admin_token=admin_token,
+                automation_execution_id=canonical_id,
             )
         _remember_binding(state_root, canonical_id, result)
         return _with_execution(result, canonical_id)
@@ -3356,6 +3377,12 @@ def _prepare_bound_execution(
                 period=period,
                 automation_execution_id=canonical_id,
             )
+        if reuse_only and existing.get("phase") != "complete":
+            return _execution_refusal(
+                "mail_fetch_required",
+                period=period,
+                automation_execution_id=canonical_id,
+            )
         _bind_attempt(state_root, canonical_id, period, existing)
         if mail_bundle is None:
             result = _resume(config, state_root, existing, runner, env_builder)
@@ -3369,9 +3396,17 @@ def _prepare_bound_execution(
                 mail_bundle=mail_bundle,
                 backend_base_url=backend_base_url,
                 admin_token=admin_token,
+                automation_execution_id=canonical_id,
             )
         _remember_binding(state_root, canonical_id, result)
         return _with_execution(result, canonical_id)
+
+    if reuse_only:
+        return _execution_refusal(
+            "mail_fetch_required",
+            period=period,
+            automation_execution_id=canonical_id,
+        )
 
     def on_persisted(attempt: dict[str, Any]) -> None:
         _bind_attempt(state_root, canonical_id, period, attempt)

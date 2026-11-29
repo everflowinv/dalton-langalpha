@@ -23515,8 +23515,13 @@ class ResearchDataBridge:
         thread running; it is not replaced and it does not kill the child.
         """
         body_keys = set(body)
-        is_v2 = "schema_version" in body_keys or "mail_bundle" in body_keys
-        allowed_keys = _PREPARE_REQUEST_V2_KEYS if is_v2 else _PREPARE_REQUEST_KEYS
+        is_reuse_only = "reuse_only" in body_keys
+        is_v2 = "schema_version" in body_keys or "mail_bundle" in body_keys or is_reuse_only
+        allowed_keys = (
+            _PREPARE_REQUEST_V2_REUSE_KEYS
+            if is_reuse_only
+            else (_PREPARE_REQUEST_V2_KEYS if is_v2 else _PREPARE_REQUEST_KEYS)
+        )
         if body_keys != allowed_keys:
             if body_keys - allowed_keys:
                 status, payload = _market_digest_reject(
@@ -23527,14 +23532,19 @@ class ResearchDataBridge:
                     400,
                     "invalid_request",
                     (
-                        "schema_version, period, automation_execution_id, and mail_bundle are required."
-                        if is_v2
-                        else "period and automation_execution_id are required."
+                        "schema_version, period, automation_execution_id, and reuse_only are required."
+                        if is_reuse_only
+                        else (
+                            "schema_version, period, automation_execution_id, and mail_bundle are required."
+                            if is_v2
+                            else "period and automation_execution_id are required."
+                        )
                     ),
                 )
             _log_market_digest_prepare(status, payload)
             return status, payload
         mail_bundle: dict[str, Any] | None = None
+        reuse_only = False
         if is_v2:
             raw_sv = body.get("schema_version")
             if isinstance(raw_sv, bool) or raw_sv != 2:
@@ -23543,10 +23553,19 @@ class ResearchDataBridge:
                 )
                 _log_market_digest_prepare(status, payload)
                 return status, payload
-            mail_bundle, mb_err = _validate_prepare_mail_bundle(body.get("mail_bundle"))
-            if mb_err is not None:
-                _log_market_digest_prepare(mb_err[0], mb_err[1])
-                return mb_err
+            if is_reuse_only:
+                if body.get("reuse_only") is not True:
+                    status, payload = _market_digest_reject(
+                        400, "invalid_request", "reuse_only must be true."
+                    )
+                    _log_market_digest_prepare(status, payload)
+                    return status, payload
+                reuse_only = True
+            else:
+                mail_bundle, mb_err = _validate_prepare_mail_bundle(body.get("mail_bundle"))
+                if mb_err is not None:
+                    _log_market_digest_prepare(mb_err[0], mb_err[1])
+                    return mb_err
         period = body.get("period")
         if period not in {"AM", "PM"}:
             status, payload = _market_digest_reject(
@@ -23602,7 +23621,15 @@ class ResearchDataBridge:
             _log_market_digest_prepare(status, payload)
             return status, payload
         try:
-            if mail_bundle is None:
+            if reuse_only:
+                result = await asyncio.to_thread(
+                    _call_prepare_execution_inputs,
+                    loaded,
+                    period,
+                    execution_id,
+                    reuse_only=True,
+                )
+            elif mail_bundle is None:
                 result = await asyncio.to_thread(
                     _call_prepare_execution_inputs,
                     loaded,
@@ -28345,6 +28372,9 @@ _PREPARE_REQUEST_KEYS = frozenset({"period", "automation_execution_id"})
 _PREPARE_REQUEST_V2_KEYS = frozenset(
     {"schema_version", "period", "automation_execution_id", "mail_bundle"}
 )
+_PREPARE_REQUEST_V2_REUSE_KEYS = frozenset(
+    {"schema_version", "period", "automation_execution_id", "reuse_only"}
+)
 _PREPARE_MAIL_BUNDLE_KEYS = frozenset(
     {
         "mode",
@@ -28675,11 +28705,14 @@ def _call_prepare_execution_inputs(
     mail_bundle: dict[str, Any] | None = None,
     backend_base_url: str = "",
     admin_token: str = "",
+    reuse_only: bool = False,
 ) -> dict[str, Any]:
     try:
         from scripts.dalton.market_digest_inputs import prepare_execution_inputs
     except ImportError:
         from market_digest_inputs import prepare_execution_inputs
+    if reuse_only:
+        return prepare_execution_inputs(config, period, execution_id, reuse_only=True)
     if mail_bundle is None:
         return prepare_execution_inputs(config, period, execution_id)
     return prepare_execution_inputs(
