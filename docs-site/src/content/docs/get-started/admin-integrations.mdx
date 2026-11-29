@@ -146,13 +146,16 @@ bash scripts/standalone/upgrade.sh \
 
 每次解锁改写 `.env` 之前，`upgrade.sh` 都会先写入权限为 `0600` 的完整备份 `.upgrade-backup/.env.pre-unlock-<时间戳>`。`.env` 一旦被改写，之后任意步骤（含迁移前的镜像构建阶段）异常退出时，脚本都会自动从该 `0600` 备份逐字节还原 `.env`。
 
-升级成功完成后若需人工回退到旧版本，可从 `.upgrade-backup/.env.pre-unlock-<时间戳>` 查阅并补回已释放或已解锁的 4 项配置（`SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME`、`DALTON_TIMEZONE`），再重建对应服务即可恢复原有环境变量配置：
+升级成功完成后若需人工回退到旧版本，可从 `.upgrade-backup/.env.pre-unlock-<时间戳>` 查阅并补回已释放或已解锁的配置：补回 `SANDBOX_PROVIDER`、`BRAND_NAME`、`DALTON_TIMEZONE` 后重建 `backend` 容器即可生效；补回 `VITE_BRAND_NAME` 时，需先重新构建 `edge` 镜像再执行 `up -d`：
 
 ```bash
 # 查看升级前备份中的 4 项原值
 grep -E '^(SANDBOX_PROVIDER|BRAND_NAME|VITE_BRAND_NAME|DALTON_TIMEZONE)=' \
   /opt/dalton/.upgrade-backup/.env.pre-unlock-<时间戳>
 
-# 补回 /opt/dalton/.env 后重建 backend 与 edge 容器
-docker compose up -d backend edge
+# 补回 BRAND_NAME / SANDBOX_PROVIDER / DALTON_TIMEZONE 后重建 backend 容器
+docker compose up -d backend
+
+# 若同时补回了 VITE_BRAND_NAME，需重建 edge 镜像后再启动
+docker compose build edge && docker compose up -d edge
 ```

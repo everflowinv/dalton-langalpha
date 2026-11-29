@@ -369,6 +369,8 @@ ENV_SNAPSHOT_SAVED=0
 ENV_PRE_UNLOCK_FILE="${WORK_DIR}/.upgrade-backup/.env.pre-unlock-${UPGRADE_TS}"
 ENV_PRE_UNLOCK_SAVED=0
 ENV_UNLOCK_ATTEMPTED=0
+ENV_REWRITE_SKIPPED=0
+MISSING_RH_TOKENS_MANUAL=""
 ENV_AUTO_RESTORED=0
 UNLOCKED_WEB_KEYS=""
 ENV_MODIFIED=0
@@ -610,23 +612,29 @@ PY
 
 cleanup() {
   local rc=$?
-  if [[ -n "$STAGE_RELEASE" && -d "$STAGE_RELEASE" ]]; then
-    rm -rf "$STAGE_RELEASE"
-  fi
+  set +e
   if [[ "$rc" -ne 0 && "$UPGRADE_SUCCEEDED" -ne 1 ]]; then
     if [[ "$ENV_AUTO_RESTORED" -ne 1 && ( "$ENV_PRE_UNLOCK_SAVED" -eq 1 || ( "$ENV_UNLOCK_ATTEMPTED" -eq 1 && -f "$ENV_PRE_UNLOCK_FILE" ) ) ]]; then
-      set +e
       restore_pre_upgrade_env
       local env_restore_rc=$?
-      set -e
       if [[ "$env_restore_rc" -eq 0 ]]; then
         warn "Automatically restored ${ENV_FILE} from ${ENV_PRE_UNLOCK_FILE} after upgrade failure."
       else
         err "Failed to automatically restore ${ENV_FILE} from ${ENV_PRE_UNLOCK_FILE} (exit ${env_restore_rc}); follow the manual rollback steps below."
       fi
     fi
+  fi
+  if [[ -n "$STAGE_RELEASE" && -d "$STAGE_RELEASE" ]]; then
+    rm -rf "$STAGE_RELEASE"
+    local stage_rm_rc=$?
+    if [[ "$stage_rm_rc" -ne 0 ]]; then
+      warn "Failed to remove temporary staging directory ${STAGE_RELEASE} (exit ${stage_rm_rc}); remove it manually."
+    fi
+  fi
+  if [[ "$rc" -ne 0 && "$UPGRADE_SUCCEEDED" -ne 1 ]]; then
     print_rollback_steps
   fi
+  return "$rc"
 }
 trap cleanup EXIT
 
@@ -822,10 +830,15 @@ MARKER_RE = re.compile(r"#\s*generated-by:\s*dalton-init-default(?:\s|$)")
 def _scan_quoted_line(text: str, start: int, quote_char: str) -> tuple[int, bool]:
     """Scan inside a Compose single- or double-quoted value starting at ``start``.
 
-    Handles backslash escapes (including ``\\'``, ``\\"``, and ``\\\\``).
+    Single-quoted values are literal under Docker Compose dotenv rules (backslashes
+    have no special meaning; the next ``'`` closes the value), matching ``init.sh``
+    and ``env_tokens.sh``. Double-quoted values honor backslash escapes (``\\"``,
+    ``\\\\``, etc.).
     Returns ``(close_idx, trailing_backslash)`` where ``close_idx == -1`` means
     the quoted value continues onto the next line.
     """
+    if quote_char == "'":
+        return text.find("'", start), False
     i = start
     n = len(text)
     while i < n:
@@ -859,7 +872,7 @@ except UnicodeDecodeError:
         "or DALTON_TIMEZONE manually if needed.",
         file=sys.stderr,
     )
-    sys.exit(0)
+    sys.exit(2)
 
 lines = text.splitlines(keepends=True)
 
@@ -960,7 +973,7 @@ if unsupported_reason is not None:
         "or DALTON_TIMEZONE manually if needed.",
         file=sys.stderr,
     )
-    sys.exit(0)
+    sys.exit(2)
 
 unlocked_keys: list[str] = []
 comment_indices: set[int] = set()
@@ -1039,9 +1052,99 @@ print(" ".join(unlocked_keys))
 PY
 }
 
+detect_missing_research_host_tokens() {
+  local env_path="$1"
+  python3 - "$env_path" <<'PY'
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+env_path = sys.argv[1]
+PLACEHOLDER_VALUES = {"langalpha-local-dev-encryption-key"}
+TARGET_KEYS = ("DALTON_RESEARCH_HOST_TOKEN", "DALTON_RESEARCH_ADMIN_TOKEN")
+LINE_RE = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)(\s*[=:])(.*)$")
+
+raw_text = Path(env_path).read_bytes().decode("utf-8", errors="replace")
+existing: dict[str, str] = {}
+in_quote: str | None = None
+
+for raw in raw_text.splitlines():
+    if in_quote is not None:
+        if in_quote == "'":
+            if "'" in raw:
+                in_quote = None
+        else:
+            i = 0
+            while i < len(raw):
+                if raw[i] == "\\" and i + 1 < len(raw):
+                    i += 2
+                    continue
+                if raw[i] == '"':
+                    in_quote = None
+                    break
+                i += 1
+        continue
+
+    stripped = raw.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    m = LINE_RE.match(raw)
+    if not m:
+        continue
+    key = m.group(2)
+    rest = m.group(4).lstrip(" \t")
+    if not rest:
+        val = ""
+    elif rest[0] == "'":
+        end = rest.find("'", 1)
+        if end < 0:
+            in_quote = "'"
+            val = rest[1:]
+        else:
+            val = rest[1:end]
+    elif rest[0] == '"':
+        i = 1
+        closed_at = -1
+        while i < len(rest):
+            ch = rest[i]
+            if ch == "\\" and i + 1 < len(rest):
+                i += 2
+                continue
+            if ch == '"':
+                closed_at = i
+                break
+            i += 1
+        if closed_at < 0:
+            in_quote = '"'
+            val = rest[1:]
+        else:
+            val = rest[1:closed_at]
+    elif rest.startswith("#"):
+        val = ""
+    else:
+        val = re.split(r"[ \t]+#", rest, maxsplit=1)[0].rstrip(" \t")
+    if key in TARGET_KEYS:
+        existing[key] = val
+
+missing = [
+    key for key in TARGET_KEYS if not existing.get(key) or existing[key] in PLACEHOLDER_VALUES
+]
+print(" ".join(missing))
+PY
+}
+
 ENV_UNLOCK_ATTEMPTED=1
+set +e
 unlocked_web_keys="$(unlock_web_settings_env "$ENV_FILE" "$ENV_PRE_UNLOCK_FILE" "$UNLOCK_WEB_SETTINGS")"
-if [[ -n "$unlocked_web_keys" ]]; then
+unlock_rc=$?
+set -e
+if [[ "$unlock_rc" -eq 2 ]]; then
+  ENV_REWRITE_SKIPPED=1
+elif [[ "$unlock_rc" -ne 0 ]]; then
+  exit "$unlock_rc"
+elif [[ -n "$unlocked_web_keys" ]]; then
   ENV_PRE_UNLOCK_SAVED=1
   ENV_MODIFIED=1
   UNLOCKED_WEB_KEYS="$unlocked_web_keys"
@@ -1050,10 +1153,21 @@ fi
 
 # Ensure research-host auth tokens exist in .env for upgrades from pre-Batch-3a installs
 # (shared helper in scripts/standalone/env_tokens.sh: fills missing keys only, mode 600).
-added_rh_tokens="$(ensure_research_host_tokens "$ENV_FILE")"
-if [[ -n "$added_rh_tokens" ]]; then
-  ENV_MODIFIED=1
-  ok "Generated missing research-host token(s) in ${ENV_FILE}: ${added_rh_tokens} (existing values preserved)."
+# When unlock_web_settings_env kept .env untouched due to unsupported syntax, skip all
+# .env rewrites for this upgrade and report any missing token names at the end.
+if [[ "$ENV_REWRITE_SKIPPED" -eq 1 ]]; then
+  MISSING_RH_TOKENS_MANUAL="$(detect_missing_research_host_tokens "$ENV_FILE" 2>/dev/null || printf 'DALTON_RESEARCH_HOST_TOKEN DALTON_RESEARCH_ADMIN_TOKEN')"
+  if [[ -n "$MISSING_RH_TOKENS_MANUAL" ]]; then
+    warn "Skipped automatic .env token backfill because ${ENV_FILE} was left unchanged; manually add missing token(s): ${MISSING_RH_TOKENS_MANUAL}."
+  else
+    info "Skipped automatic .env token backfill because ${ENV_FILE} was left unchanged."
+  fi
+else
+  added_rh_tokens="$(ensure_research_host_tokens "$ENV_FILE")"
+  if [[ -n "$added_rh_tokens" ]]; then
+    ENV_MODIFIED=1
+    ok "Generated missing research-host token(s) in ${ENV_FILE}: ${added_rh_tokens} (existing values preserved)."
+  fi
 fi
 # Former setting names are left as they are: the backend accepts them with a warning,
 # and the end of the upgrade tells the operator how to rename them (env_tokens.sh).
@@ -1718,6 +1832,9 @@ printf "  - Verify running containers: %s\n" "$(fmt_cmd docker compose "${COMPOS
 printf "  - Keep %s and %s until you confirm normal operation.\n" "$PRE_UPGRADE_BACKUP" "$SNAPSHOT_DIR"
 if [[ "$ENV_PRE_UNLOCK_SAVED" -eq 1 ]]; then
   printf "  - Released .env keys (%s) for web UI management; pre-unlock backup kept at %s (mode 0600) for manual rollback.\n" "$UNLOCKED_WEB_KEYS" "$ENV_PRE_UNLOCK_FILE"
+fi
+if [[ "$ENV_REWRITE_SKIPPED" -eq 1 && -n "$MISSING_RH_TOKENS_MANUAL" ]]; then
+  printf "  - %s was left unchanged due to unsupported syntax; manually add missing token(s): %s\n" "$ENV_FILE" "$MISSING_RH_TOKENS_MANUAL"
 fi
 if declare -F detect_renamed_env_keys >/dev/null 2>&1; then
   REMAINING_LEGACY_KEYS="$(detect_renamed_env_keys "$ENV_FILE" 2>/dev/null || true)"
