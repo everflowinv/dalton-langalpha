@@ -242,7 +242,7 @@ describe('Discord-only settings search and CommandPalette omit Feishu text', () 
     await i18n.changeLanguage('zh-CN');
     mockCapabilities = new Set<CapabilityId>(['channel_discord']);
 
-    renderWithProviders(<SettingsRail section="general" />);
+    renderWithProviders(<SettingsRail view={{ kind: 'section', section: 'general' }} />);
     const input = screen.getByRole('combobox');
 
     fireEvent.change(input, { target: { value: 'Discord' } });
@@ -334,7 +334,7 @@ describe('Discord-only settings search and CommandPalette omit Feishu text', () 
     mockWeixinAllowExternal = false;
     mockWeixinDenyReason = 'weixin_channel_disabled';
 
-    renderWithProviders(<SettingsRail section="general" />);
+    renderWithProviders(<SettingsRail view={{ kind: 'section', section: 'general' }} />);
     const input = screen.getByRole('combobox');
     fireEvent.change(input, { target: { value: '微信' } });
 
@@ -352,7 +352,7 @@ describe('Discord-only settings search and CommandPalette omit Feishu text', () 
     mockCallerStatus = 'loading';
     mockWeixinAllowExternal = true;
 
-    const { unmount } = renderWithProviders(<SettingsRail section="general" />);
+    const { unmount } = renderWithProviders(<SettingsRail view={{ kind: 'section', section: 'general' }} />);
     const input = screen.getByRole('combobox');
     fireEvent.change(input, { target: { value: '微信' } });
     await waitFor(() => {

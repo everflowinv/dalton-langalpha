@@ -1140,6 +1140,7 @@
       "command": "uv",
       "enabled": true,
       "env_keys": [
+        "EDGAR_IDENTITY",
         "FMP_API_KEY",
         "LANGALPHA_DATA_URL"
       ],

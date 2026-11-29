@@ -22,7 +22,10 @@ import { useSaveFailureToast } from '@/pages/Settings/panels/usePreferenceWrite'
 // DALTON-HOOK(settings-section): palette settings use the rail's card visibility
 import { useDaltonSettingsVisibility } from '@/pages/Settings/components/SettingsRail';
 // DALTON-HOOK(standalone-core): import capability-aware settingLabelKey for palette display & matching
-import { SECTIONS, searchableSettings, settingLabelKey, settingSearchText } from '@/pages/Settings/sections';
+import { SECTIONS, searchableSettings, sectionOffered, settingLabelKey, settingSearchText } from '@/pages/Settings/sections';
+import { usePortalHost } from '@/components/AccountPortal/PortalHost';
+import { portalNavIcon, portalSearchPages } from '@/components/AccountPortal/portalNav';
+import { portalSettingsPath } from '@/components/AccountPortal/portalPaths';
 import type { Workspace } from '@/types/api';
 import { inNewTab, runs, type Verbs } from './rows';
 import { usePaletteAccess } from './useVerbs'; // DALTON-HOOK(colleague-dispatch)
@@ -127,13 +130,19 @@ export function useLocalSources(v: Verbs, returnFocus?: () => HTMLElement | null
     actions: [runs('open', t('palette.do.open'), icon, () => navigate(path)), ...inNewTab(path, v)],
   }));
 
+  // As in Settings' own search: a section the portal's pages replace opens
+  // nothing the rail shows, and those pages are found in its place.
+  const portalNav = usePortalHost()?.nav ?? null;
+  const portalListed = portalNav !== null;
   // DALTON-HOOK(settings-section): same card visibility as the settings rail
   // DALTON-HOOK(hide-trading): trading settings stay out through sectionShown
   const settings = searchableSettings(
     isDesktopShell(),
     daltonVisibility,
     (key) => isFeatureEnabled(features, key),
-  ).map((entry): PaletteItem => {
+  )
+    .filter((entry) => sectionOffered(entry.section, portalListed, daltonVisibility))
+    .map((entry): PaletteItem => {
     const section = SECTIONS[entry.section];
     return {
       id: `setting:${entry.anchor}`,
@@ -147,6 +156,20 @@ export function useLocalSources(v: Verbs, returnFocus?: () => HTMLElement | null
           navigate(`/settings?tab=${entry.section}#${entry.anchor}`, { state: { focusSetting: true } }),
         ),
       ],
+    };
+  });
+
+  const portalPages = portalSearchPages(portalNav).map(({ item, group }): PaletteItem => {
+    const icon = portalNavIcon(item.icon);
+    const where = group ?? t('settings:group.account');
+    const path = portalSettingsPath(item.path);
+    return {
+      id: `portal:${item.path}`,
+      icon,
+      title: item.label,
+      keywords: `${item.label} ${where}`,
+      meta: `${t('sidebar.settings')} › ${where}`,
+      actions: [runs('open', t('palette.do.open'), icon, () => navigate(path))],
     };
   });
 
@@ -206,7 +229,7 @@ export function useLocalSources(v: Verbs, returnFocus?: () => HTMLElement | null
     workspaces: visibleWorkspaces.map(workspaceRow),
     skills: skills.map(skillRow),
     pages,
-    settings,
+    settings: [...settings, ...portalPages],
     actions,
     recentTickers: recent.tickers,
   };
