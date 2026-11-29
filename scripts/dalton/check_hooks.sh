@@ -622,6 +622,10 @@ ALLOWED_HOOKS=(
   # and ordinary Drive files retain long history instead of 7-day single-step undo.
   "widget-ssr-off"
   "drive-long-history"
+  # Research-host Batch 4: record real dalton_sec / dalton_macro stdio tool call outcomes
+  # (success, failure, timeout) across mcp_client_runtime, ProvenanceMiddleware, trace.py,
+  # and command settle separately from data-map probes.
+  "public-stdio-metrics"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

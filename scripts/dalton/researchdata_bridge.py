@@ -38,6 +38,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -63,6 +64,20 @@ import bridge_subprocess_env  # noqa: E402
 import seed_asr_client  # noqa: E402
 import log_redaction as _log_redaction  # noqa: E402
 import source_identity  # noqa: E402
+from research_runtime import legacy_shared as _legacy_shared  # noqa: E402
+from research_runtime.market_calendar import (  # noqa: E402,F401
+    _easter_sunday,
+    _last_weekday,
+    _nth_weekday,
+    _observed,
+    cn_fixed_holidays as _cn_fixed_holidays,
+    is_cn_trading_day as _is_cn_trading_day,
+    is_us_trading_day as _is_us_trading_day,
+    latest_cn_trading_day as _latest_cn_trading_day,
+    latest_us_trading_day as _latest_us_trading_day,
+    prev_cn_trading_day as _prev_cn_trading_day,
+    us_nyse_holidays as _us_nyse_holidays,
+)
 
 
 def _load_asr_owner_lock_module() -> Any:
@@ -114,8 +129,133 @@ def _load_asr_owner_lock_module() -> Any:
     return module
 
 
+def _load_alphaengine_lock_module() -> Any:
+    """Load shared `alphaengine_lock.py` without requiring backend `src` imports."""
+    canonical_name = "scripts.dalton.research_runtime.alphaengine_lock"
+    for candidate in (canonical_name, "alphaengine_lock"):
+        existing = sys.modules.get(candidate)
+        if existing is not None:
+            return existing
+
+    fallback_name = "_dalton_bridge_alphaengine_lock"
+    cached = sys.modules.get(fallback_name)
+    if cached is not None:
+        return cached
+
+    import importlib.util
+
+    module_path = (
+        Path(__file__).resolve().parent / "research_runtime" / "alphaengine_lock.py"
+    )
+    spec = importlib.util.spec_from_file_location(fallback_name, module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[fallback_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(fallback_name, None)
+        raise
+    return module
+
+
+# Batch 4 extra host-side routes forwarded during `DALTON_BRIDGE_MCP_MODE=forward_migrated`
+# in addition to lane 120's Batch 3b `RESEARCH_HOST_FORWARD_ROUTES`.
+BATCH4_EXTRA_FORWARD_ROUTES: dict[tuple[str, str], str] = {
+    ("research", "alphaengine"): "alphaengine",
+    ("research", "transcript"): "alphaengine",
+    ("research", "tmeet"): "office",
+    ("research", "gcal"): "office",
+    ("finance", "estimates"): "estimates",
+    ("finance", "cn-hk"): "cnhk",
+    ("macro", "market-regime"): "market-regime",
+    ("community", "xueqiu"): "community",
+    ("community", "employee"): "community",
+    ("community", "last30days"): "community",
+    ("community", "x-timeline"): "community",
+}
+
+_ALL_HOST_FORWARD_ROUTE_TO_CONNECTOR: dict[str, str] = {
+    "company-wiki": "company-wiki",
+    "sales-notes": "sales-notes",
+    "sales-mail": "federated",
+    "tmtb": "tmtb",
+    "funda-ai": "funda-ai",
+    "guidepoint": "guidepoint",
+    "all": "federated",
+    "alphaengine": "alphaengine",
+    "transcript": "alphaengine",
+    "tmeet": "office",
+    "gcal": "office",
+    "estimates": "estimates",
+    "cn-hk": "cnhk",
+    "market-regime": "market-regime",
+    "xueqiu": "community",
+    "employee": "community",
+    "last30days": "community",
+    "x-timeline": "community",
+}
+
+_BRIDGE_STDIO_MIGRATED_ROUTES: frozenset[str] = frozenset({"sec", "fred", "treasury"})
+
+_DISCORD_ONLY_STATIC_TOOL: dict[str, Any] = {
+    "name": "research",
+    "description": (
+        "Legacy research bridge in discord_only mode. "
+        "Only route='discord-history' (operation='list_messages') is accepted."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "route": {
+                "type": "string",
+                "enum": ["discord-history"],
+                "description": "Fixed route: discord-history.",
+            },
+            "operation": {
+                "type": "string",
+                "enum": ["list_messages"],
+                "description": "Operation: list_messages.",
+            },
+            "channel_id": {
+                "type": "string",
+                "description": "Discord channel ID.",
+            },
+            "after": {
+                "type": "string",
+                "description": "Optional message cursor / ISO timestamp.",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum number of messages to return.",
+            },
+            "timeout": {
+                "type": "integer",
+                "description": "Request timeout in seconds.",
+            },
+        },
+        "required": ["route"],
+    },
+}
+
+
+def _is_truthy_flag(raw: Any) -> bool:
+    return str(raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 class BridgeAsrDisabledError(RuntimeError):
     """Raised when legacy bridge ASR endpoints are disabled via ``DALTON_BRIDGE_ASR_DISABLED``."""
+
+
+class _AlphaEngineRequestDenied(RuntimeError):
+    """Raised when an AlphaEngine request is rejected due to draining, standby, or recovery failure."""
+
+    def __init__(self, *, status: str, error_code: str, error: str) -> None:
+        super().__init__(error)
+        self.status = status
+        self.error_code = error_code
+        self.error = error
 
 logging.basicConfig(
     level=logging.INFO,
@@ -133,6 +273,12 @@ _current_corr_id: ContextVar[str | None] = ContextVar(
 )
 _current_deadline_epoch_ms: ContextVar[int | None] = ContextVar(
     "researchdata_bridge_deadline_epoch_ms", default=None
+)
+_current_controlled_probe: ContextVar[bool] = ContextVar(
+    "researchdata_bridge_controlled_probe", default=False
+)
+_current_request_timeout_ms: ContextVar[str | None] = ContextVar(
+    "researchdata_bridge_request_timeout_ms", default=None
 )
 
 MAX_REQUEST_BYTES = 256 * 1024  # 256 KiB
@@ -723,103 +869,14 @@ def sanitize_error_data_summary(
 
 def _pg_is_alive(pgid: int) -> bool:
     """Return True if process group `pgid` still has at least one live member."""
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+    return _legacy_shared.pg_is_alive(pgid)
 
 
 async def _terminate_and_reap_process(
     proc: Any, *, term_timeout_s: float = COMMUNITY_SIGTERM_GRACE_S
 ) -> None:
     """Send SIGTERM to the subprocess process group first, wait up to `term_timeout_s`, then SIGKILL and reap."""
-    cancelled = False
-    pid = getattr(proc, "pid", None)
-    has_pgid = isinstance(pid, int) and pid > 0
-    pg_alive = False
-    sent_pg_term = False
-
-    if has_pgid:
-        try:
-            os.killpg(pid, signal.SIGTERM)
-            sent_pg_term = True
-            pg_alive = True
-        except ProcessLookupError:
-            sent_pg_term = True
-            pg_alive = False
-        except OSError:
-            sent_pg_term = False
-
-    leader_alive = not isinstance(getattr(proc, "returncode", None), int)
-    if not sent_pg_term and leader_alive:
-        try:
-            proc.terminate()
-        except ProcessLookupError:
-            leader_alive = False
-
-    if leader_alive or pg_alive:
-        deadline = time.monotonic() + max(0.0, float(term_timeout_s))
-        waiter = asyncio.ensure_future(proc.wait()) if leader_alive else None
-        timed_out = False
-
-        if waiter is not None:
-            while not waiter.done():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    break
-                try:
-                    await asyncio.wait_for(asyncio.shield(waiter), timeout=remaining)
-                except asyncio.TimeoutError:
-                    timed_out = not waiter.done()
-                    break
-                except asyncio.CancelledError:
-                    cancelled = True
-                except Exception:
-                    break
-
-        if not timed_out and has_pgid and pg_alive:
-            while _pg_is_alive(pid):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    break
-                try:
-                    await asyncio.sleep(min(0.02, remaining))
-                except asyncio.CancelledError:
-                    cancelled = True
-                    timed_out = _pg_is_alive(pid)
-                    break
-            else:
-                pg_alive = False
-
-        if timed_out or (waiter is not None and not waiter.done()) or (has_pgid and pg_alive):
-            sent_pg_kill = False
-            if has_pgid:
-                try:
-                    os.killpg(pid, signal.SIGKILL)
-                    sent_pg_kill = True
-                except ProcessLookupError:
-                    sent_pg_kill = True
-                except OSError:
-                    sent_pg_kill = False
-            if not sent_pg_kill and not isinstance(getattr(proc, "returncode", None), int):
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-
-    try:
-        await _reap_process(proc)
-    except asyncio.CancelledError:
-        cancelled = True
-    if cancelled:
-        raise asyncio.CancelledError()
+    await _legacy_shared.terminate_and_reap_process(proc, term_timeout_s=term_timeout_s)
 
 
 MARKET_REGIME_OPERATIONS: tuple[str, ...] = (
@@ -921,129 +978,6 @@ MARKET_REGIME_CATALOG_ENTRY: dict[str, Any] = {
 }
 
 
-def _easter_sunday(year: int) -> date:
-    """Compute Easter Sunday for a given Gregorian year (Anonymous Gregorian algorithm)."""
-    a = year % 19
-    b = year // 100
-    c = year % 100
-    d = b // 4
-    e = b % 4
-    f = (b + 8) // 25
-    g = (b - f + 1) // 3
-    h = (19 * a + b - d - g + 15) % 30
-    i = c // 4
-    k = c % 4
-    l = (32 + 2 * e + 2 * i - h - k) % 7
-    m = (a + 11 * h + 22 * l) // 451
-    month = (h + l - 7 * m + 114) // 31
-    day = ((h + l - 7 * m + 114) % 31) + 1
-    return date(year, month, day)
-
-
-def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
-    """Return the n-th (1-based) occurrence of weekday (0=Mon..6=Sun) in (year, month)."""
-    first = date(year, month, 1)
-    offset = (weekday - first.weekday()) % 7
-    return first + timedelta(days=offset + 7 * (n - 1))
-
-
-def _last_weekday(year: int, month: int, weekday: int) -> date:
-    """Return the last occurrence of weekday (0=Mon..6=Sun) in (year, month)."""
-    next_first = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
-    last_day = next_first - timedelta(days=1)
-    offset = (last_day.weekday() - weekday) % 7
-    return last_day - timedelta(days=offset)
-
-
-def _observed(d: date, allow_prior_year: bool = False) -> date | None:
-    """NYSE weekend observance rule: Saturday -> Friday, Sunday -> Monday."""
-    if d.weekday() == 5:
-        obs = d - timedelta(days=1)
-        if obs.year < d.year and not allow_prior_year:
-            return None
-        return obs
-    if d.weekday() == 6:
-        return d + timedelta(days=1)
-    return d
-
-
-def _us_nyse_holidays(year: int) -> set[date]:
-    """Return the set of NYSE full-day holidays for `year` using stdlib."""
-    holidays: set[date] = set()
-    nyd = _observed(date(year, 1, 1), allow_prior_year=False)
-    if nyd:
-        holidays.add(nyd)
-    if year >= 1998:
-        holidays.add(_nth_weekday(year, 1, 0, 3))
-    holidays.add(_nth_weekday(year, 2, 0, 3))
-    holidays.add(_easter_sunday(year) - timedelta(days=2))
-    holidays.add(_last_weekday(year, 5, 0))
-    if year >= 2022:
-        jt = _observed(date(year, 6, 19))
-        if jt:
-            holidays.add(jt)
-    ind = _observed(date(year, 7, 4))
-    if ind:
-        holidays.add(ind)
-    holidays.add(_nth_weekday(year, 9, 0, 1))
-    holidays.add(_nth_weekday(year, 11, 3, 4))
-    xmas = _observed(date(year, 12, 25))
-    if xmas:
-        holidays.add(xmas)
-    return holidays
-
-
-def _cn_fixed_holidays(year: int) -> set[date]:
-    """Return a Gregorian fixed-holiday subset approximation for A-shares (SSE/SZSE).
-
-    Note: This is an approximation covering only fixed Gregorian holidays (Jan 1,
-    May 1, Oct 1-3); it excludes lunar holidays (Spring Festival, Qingming, Dragon
-    Boat, Mid-Autumn) and State Council lieu-day adjustments (调休/补假).
-    """
-    return {
-        date(year, 1, 1),
-        date(year, 5, 1),
-        date(year, 10, 1),
-        date(year, 10, 2),
-        date(year, 10, 3),
-    }
-
-
-def _is_us_trading_day(d: date) -> bool:
-    return d.weekday() < 5 and d not in _us_nyse_holidays(d.year)
-
-
-def _is_cn_trading_day(d: date) -> bool:
-    # Approximation: weekdays minus Gregorian fixed CN holidays (excludes lunar/调休).
-    return d.weekday() < 5 and d not in _cn_fixed_holidays(d.year)
-
-
-def _latest_us_trading_day(ref_date: date) -> date:
-    """Return `ref_date` if it is an NYSE trading day, otherwise step back to the most recent NYSE trading day."""
-    d = ref_date
-    while not _is_us_trading_day(d):
-        d -= timedelta(days=1)
-    return d
-
-
-def _latest_cn_trading_day(ref_date: date) -> date:
-    """Return `ref_date` if it is an A-share trading day (approximate), otherwise step back."""
-    d = ref_date
-    while not _is_cn_trading_day(d):
-        d -= timedelta(days=1)
-    return d
-
-
-def _prev_cn_trading_day(ref_date: date, steps: int = 1) -> date:
-    """Return `steps` A-share trading days before `_latest_cn_trading_day(ref_date)`."""
-    d = _latest_cn_trading_day(ref_date)
-    for _ in range(max(0, steps)):
-        d -= timedelta(days=1)
-        while not _is_cn_trading_day(d):
-            d -= timedelta(days=1)
-    return d
-
-
 def _parse_csv_scalar(val: Any) -> Any:
     """Convert numeric CSV cell strings to int/float while keeping text values intact."""
     if not isinstance(val, str):
@@ -1061,29 +995,12 @@ def _parse_csv_scalar(val: Any) -> Any:
 
 def _kill_process_group(pgid: int) -> None:
     """Force-terminate an entire subprocess process group."""
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+    _legacy_shared.kill_process_group(pgid)
 
 
 async def _reap_process(proc: Any) -> None:
-    """Wait for a killed subprocess to exit even if this task is cancelled meanwhile.
-
-    A cancel during the wait would otherwise leave the child unreaped; the
-    cancellation is re-raised once the child is gone.
-    """
-    waiter = asyncio.ensure_future(proc.wait())
-    cancelled = False
-    while not waiter.done():
-        try:
-            await asyncio.shield(waiter)
-        except asyncio.CancelledError:
-            cancelled = True
-        except Exception:
-            break
-    if cancelled:
-        raise asyncio.CancelledError()
+    """Wait for a killed subprocess to exit even if this task is cancelled meanwhile."""
+    await _legacy_shared.reap_process(proc)
 
 
 async def _cancel_and_reap(tasks: "tuple[asyncio.Task[Any], ...]") -> None:
@@ -1137,13 +1054,13 @@ _ENV_FILE_NO_OS_EXPORT_KEYS = frozenset({"DALTON_RESEARCH_CODE", "DALTON_RESEARC
 
 def _import_dalton_capabilities() -> Any | None:
     """Import ``src.dalton.capabilities`` cleanly even when launched from scripts/dalton/."""
+    import importlib
+
     repo_root = str(_SCRIPT_DIR.parents[1])
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
     try:
-        from src.dalton import capabilities as caps_mod
-
-        return caps_mod
+        return importlib.import_module("src.dalton.capabilities")
     except Exception:
         return None
 
@@ -1195,18 +1112,7 @@ def _default_node_tool_bin(
     research_home: Path,
 ) -> Path:
     """Resolve default path for Node CLI tools (`xreach`, `tmeet`, `gws`)."""
-    default_cand = (research_home / "tools" / "node" / "bin" / tool_name).expanduser()
-    candidates = [
-        default_cand,
-        Path("/opt/homebrew/bin") / tool_name,
-    ]
-    which_hit = shutil.which(tool_name)
-    if which_hit:
-        candidates.append(Path(which_hit))
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand.expanduser().resolve()
-    return default_cand
+    return _legacy_shared.default_node_tool_bin(tool_name, research_home=research_home)
 
 
 class BridgeConfig:
@@ -5206,260 +5112,7 @@ def _pick_failure_status(*statuses: str) -> str:
 
 def _unwrap_upstream_error_info(payload: dict[str, Any]) -> dict[str, Any]:
     """Unwrap nested error details and compute `failed: bool` across top-level, `data`, `data.structuredContent`, `data.content`, and `source_status`."""
-    data_obj = payload.get("data")
-    data_dict = data_obj if isinstance(data_obj, dict) else {}
-    fb_obj = payload.get("fallback") if "fallback" in payload else data_dict.get("fallback")
-    fb_dict = fb_obj if isinstance(fb_obj, dict) else {}
-    fb_source = str(fb_dict.get("source") or "").strip().lower()
-    fb_reason = str(fb_dict.get("reason") or "").strip().lower()
-    data_reason = str(data_dict.get("reason") or "").strip().lower()
-    raw_top_reason = str(payload.get("reason") or "").strip()
-    top_reason = "" if _is_business_no_match_reason(raw_top_reason) else raw_top_reason
-    top_status = str(payload.get("status") or "").strip()
-    d_status = str(data_dict.get("status") or "").strip()
-    top_code = str(payload.get("error_code") or "").strip()
-    top_err = str(payload.get("error") or "").strip()
-    d_err_raw = str(data_dict.get("error") or "").strip()
-    ae_err = str(data_dict.get("alphaengine_error") or "").strip()
-
-    is_alphaengine_no_match = (
-        "alphaengine_no_match" in (fb_reason, data_reason, raw_top_reason.lower())
-        and top_status.lower() not in _FAILURE_STATUSES
-        and d_status.lower() not in _FAILURE_STATUSES
-        and not top_err
-        and not d_err_raw
-        and not ae_err
-        and payload.get("isError") is not True
-        and data_dict.get("isError") is not True
-    )
-
-    is_top_err = (
-        (payload.get("ok") is False and not is_alphaengine_no_match)
-        or payload.get("isError") is True
-        or bool(top_err)
-        or top_status.lower() in _FAILURE_STATUSES
-        or (fb_source == "roic" and not is_alphaengine_no_match)
-    )
-    if is_top_err and not top_err:
-        top_msg = str(payload.get("message") or "").strip()
-        if top_msg:
-            top_err = top_msg
-
-    unwrapped_err = ""
-    status_candidates: list[str] = []
-    if top_status.lower() in _FAILURE_STATUSES:
-        status_candidates.append(top_status)
-    unwrapped_code = ""
-    is_data_err = False
-    is_sc_err = False
-    has_content_err = False
-
-    if isinstance(data_obj, dict):
-        d_reason = str(data_obj.get("reason") or "").strip()
-        is_data_err = (
-            is_top_err
-            or (data_obj.get("ok") is False and not is_alphaengine_no_match)
-            or data_obj.get("isError") is True
-            or bool(d_err_raw)
-            or bool(ae_err)
-            or d_reason.lower() == "alphaengine_error"
-            or d_status.lower() in _FAILURE_STATUSES
-        )
-        if ae_err:
-            unwrapped_err = ae_err
-        d_err = str(
-            d_err_raw
-            or (data_obj.get("message") if is_data_err else "")
-            or ""
-        ).strip()
-        if d_err and not unwrapped_err:
-            unwrapped_err = d_err
-        if (
-            d_reason
-            and d_reason != "alphaengine_error"
-            and not _is_business_no_match_reason(d_reason)
-            and is_data_err
-            and not unwrapped_err
-        ):
-            unwrapped_err = d_reason
-        if d_status.lower() in _FAILURE_STATUSES:
-            status_candidates.append(d_status)
-        d_code = str(data_obj.get("error_code") or "").strip()
-        if d_code:
-            unwrapped_code = d_code
-
-        sc = data_obj.get("structuredContent")
-        if isinstance(sc, dict):
-            sc_status = str(sc.get("status") or "").strip()
-            sc_reason = str(sc.get("reason") or "").strip()
-            sc_err_raw = str(sc.get("alphaengine_error") or sc.get("error") or "").strip()
-            is_sc_err = (
-                sc.get("ok") is False
-                or sc.get("isError") is True
-                or bool(sc_err_raw)
-                or sc_reason.lower() == "alphaengine_error"
-                or sc_status.lower() in _FAILURE_STATUSES
-            )
-            sc_err = str(
-                sc_err_raw
-                or (sc.get("message") if (is_sc_err or is_data_err) else "")
-                or (
-                    sc_reason
-                    if (is_sc_err or is_data_err)
-                    and sc_reason != "alphaengine_error"
-                    and not _is_business_no_match_reason(sc_reason)
-                    else ""
-                )
-                or ""
-            ).strip()
-            if sc_err and not unwrapped_err:
-                unwrapped_err = sc_err
-            if sc_status.lower() in _FAILURE_STATUSES:
-                status_candidates.append(sc_status)
-            sc_code = str(sc.get("error_code") or "").strip()
-            if sc_code and not unwrapped_code:
-                unwrapped_code = sc_code
-
-        content_list = data_obj.get("content")
-        if isinstance(content_list, list):
-            for block in content_list:
-                if not isinstance(block, dict):
-                    continue
-                if block.get("isError") is True:
-                    has_content_err = True
-                txt = str(block.get("text") or "").strip()
-                if not txt:
-                    continue
-                try:
-                    parsed_txt = json.loads(txt)
-                except Exception:
-                    parsed_txt = None
-                if isinstance(parsed_txt, dict):
-                    p_status = str(parsed_txt.get("status") or "").strip()
-                    p_reason = str(parsed_txt.get("reason") or "").strip()
-                    p_err_raw = str(parsed_txt.get("alphaengine_error") or parsed_txt.get("error") or "").strip()
-                    is_pt_err = (
-                        parsed_txt.get("ok") is False
-                        or parsed_txt.get("isError") is True
-                        or bool(p_err_raw)
-                        or p_reason.lower() == "alphaengine_error"
-                        or p_status.lower() in _FAILURE_STATUSES
-                    )
-                    if is_pt_err:
-                        has_content_err = True
-                    p_err = str(
-                        p_err_raw
-                        or (parsed_txt.get("message") if (is_pt_err or is_data_err) else "")
-                        or (
-                            p_reason
-                            if (is_pt_err or is_data_err)
-                            and p_reason != "alphaengine_error"
-                            and not _is_business_no_match_reason(p_reason)
-                            else ""
-                        )
-                        or ""
-                    ).strip()
-                    if p_err and not unwrapped_err:
-                        unwrapped_err = p_err
-                    if p_status.lower() in _FAILURE_STATUSES:
-                        status_candidates.append(p_status)
-                    p_code = str(parsed_txt.get("error_code") or "").strip()
-                    if p_code and not unwrapped_code:
-                        unwrapped_code = p_code
-                elif (
-                    block.get("isError") is True
-                    or data_obj.get("isError") is True
-                    or payload.get("ok") is False
-                ) and not unwrapped_err:
-                    unwrapped_err = txt
-
-    sub_errors: list[str] = []
-    for sub_key in ("alphaengine", "guidepoint"):
-        sub_obj = (
-            payload.get(sub_key)
-            if isinstance(payload.get(sub_key), dict)
-            else (data_dict.get(sub_key) if isinstance(data_dict.get(sub_key), dict) else None)
-        )
-        if isinstance(sub_obj, dict):
-            sub_st = str(sub_obj.get("status") or sub_obj.get("state") or "").strip()
-            if (
-                sub_obj.get("ok") is False
-                or sub_obj.get("isError") is True
-                or bool(sub_obj.get("error"))
-                or sub_st.lower() in _FAILURE_STATUSES
-            ):
-                sub_r = str(sub_obj.get("error") or sub_obj.get("reason") or sub_st or "failed").strip()
-                sub_errors.append(f"{sub_key}: {sub_r}")
-                if sub_st.lower() in _FAILURE_STATUSES:
-                    status_candidates.append(sub_st)
-
-    sc_dict = data_dict.get("structuredContent") if isinstance(data_dict.get("structuredContent"), dict) else {}
-    for src_status in (
-        payload.get("source_status"),
-        data_dict.get("source_status"),
-        sc_dict.get("source_status"),
-    ):
-        if not isinstance(src_status, dict):
-            continue
-        for s_name, s_val in src_status.items():
-            if any(x.startswith(f"{s_name}:") for x in sub_errors):
-                continue
-            if isinstance(s_val, dict):
-                s_st = str(s_val.get("status") or s_val.get("state") or "").strip()
-                if (
-                    s_val.get("ok") is False
-                    or s_val.get("isError") is True
-                    or bool(s_val.get("error"))
-                    or s_st.lower() in _FAILURE_STATUSES
-                ):
-                    s_r = str(s_val.get("error") or s_val.get("reason") or s_st or "failed").strip()
-                    sub_errors.append(f"{s_name}: {s_r}")
-                    if s_st.lower() in _FAILURE_STATUSES:
-                        status_candidates.append(s_st)
-            elif isinstance(s_val, str):
-                s_st = s_val.strip()
-                if s_st.lower() in _FAILURE_STATUSES:
-                    sub_errors.append(f"{s_name}: {s_st}")
-                    status_candidates.append(s_st)
-
-    eff_err = top_err
-    if not eff_err or eff_err in ("调用失败", "alphaengine_error", "error", "failed"):
-        if unwrapped_err:
-            eff_err = unwrapped_err
-        elif top_reason and top_reason != "alphaengine_error":
-            eff_err = top_reason
-        elif sub_errors:
-            eff_err = f"部分数据源调用失败 ({'; '.join(sub_errors)})"
-        elif top_reason:
-            eff_err = top_reason
-    elif unwrapped_err and unwrapped_err not in eff_err:
-        eff_err = f"{eff_err} ({unwrapped_err})"
-
-    failed = bool(
-        is_top_err
-        or is_data_err
-        or is_sc_err
-        or has_content_err
-        or sub_errors
-        or unwrapped_err
-    )
-    picked_failure_status = _pick_failure_status(*status_candidates)
-    if failed:
-        # A route's own failure status (e.g. market-regime's ``invalid_source``)
-        # is more useful than a generic ``error``; only a success/empty status
-        # is overwritten, since it contradicts the failure.
-        keep_top = top_status if top_status.strip().lower() not in _NON_FAILURE_STATUS_WORDS else ""
-        eff_status = picked_failure_status or keep_top or "error"
-    else:
-        eff_status = picked_failure_status or top_status
-    eff_code = top_code or unwrapped_code
-    return {
-        "failed": failed,
-        "error": eff_err,
-        "status": eff_status,
-        "error_code": eff_code,
-        "combined_text": " ".join(filter(None, [top_err, top_reason, unwrapped_err, " ".join(sub_errors)])),
-    }
+    return _legacy_shared.unwrap_upstream_error_info(payload)
 
 
 def _hint_conflicts_with_category(category: str, hint: str) -> bool:
@@ -6014,81 +5667,7 @@ def _classify_ae_search_breaker_signal(
     parsed: Mapping[str, Any],
 ) -> tuple[bool, str]:
     """Return `(should_trip, reason_summary)` strictly for AlphaEngine quota/rate-limit errors."""
-    probe_dict = dict(err_probe) if isinstance(err_probe, Mapping) else {}
-    unwrapped = _unwrap_upstream_error_info(probe_dict)
-    status = str(unwrapped.get("status") or probe_dict.get("status") or "").strip().lower()
-    err_code = str(
-        unwrapped.get("error_code") or probe_dict.get("error_code") or ""
-    ).strip().lower()
-    raw_err = str(
-        unwrapped.get("error")
-        or probe_dict.get("error")
-        or probe_dict.get("reason")
-        or parsed.get("error_message")
-        or ""
-    ).strip()
-    combined_text = str(unwrapped.get("combined_text") or raw_err).strip()
-    combined_lower = combined_text.lower()
-
-    # Explicit parameter errors (including E_BAD_* even when numeric tokens like 403 appear) never trip.
-    if (
-        err_cat == "参数错误"
-        or status == "invalid_arguments"
-        or err_code.startswith("e_bad_")
-        or "e_bad_" in combined_lower
-    ):
-        return False, ""
-
-    data_dict = probe_dict.get("data") if isinstance(probe_dict.get("data"), Mapping) else {}
-    sc_dict = (
-        data_dict.get("structuredContent")
-        if isinstance(data_dict.get("structuredContent"), Mapping)
-        else {}
-    )
-    structured_429 = any(
-        d.get("status_code") == 429
-        for d in (probe_dict, unwrapped, data_dict, sc_dict)
-        if isinstance(d, Mapping) and not isinstance(d.get("status_code"), bool)
-    )
-    is_http_429_text = bool(
-        re.search(
-            r"(?:\bhttp(?:/[0-9.]+)?\s+429\b|\bstatus(?:_code)?(?:\s*[:=]\s*|\s+)429\b|too many requests)",
-            combined_lower,
-        )
-    )
-    is_quota_text = any(
-        tok in combined_text
-        for tok in (
-            "无查看权限或额度已达上限",
-            "额度已达上限",
-            "额度不足",
-            "超出额度",
-            "额度已用完",
-            "额度用尽",
-        )
-    )
-    is_rate_text = any(
-        tok in combined_text
-        for tok in ("频率限制", "频率上限", "频率过高", "请求过于频繁", "超出频率")
-    )
-    is_quota_or_rate = (
-        structured_429
-        or is_http_429_text
-        or status in ("quota_exceeded", "rate_limited")
-        or err_code in ("quota_exceeded", "rate_limited")
-        or "quota_exceeded" in combined_lower
-        or "rate_limited" in combined_lower
-        or is_quota_text
-        or is_rate_text
-    )
-    if not is_quota_or_rate:
-        return False, ""
-
-    excerpt_src = re.sub(r"^[A-Z][A-Z0-9_]*:\s*", "", raw_err or combined_text).strip()
-    excerpt = _sanitize_failure_log_excerpt(excerpt_src or raw_err or status)[:80]
-    cat_label = str(err_cat or "权限或额度").strip()
-    reason = f"{cat_label}：{excerpt}" if excerpt else cat_label
-    return True, reason
+    return _legacy_shared.classify_ae_search_breaker_signal(err_cat, err_probe, parsed)
 
 
 _FAILURE_SOURCE_STATES: frozenset[str] = _FAILURE_STATUSES
@@ -6202,18 +5781,8 @@ def _extract_alphaengine_pages_fetched(payload: Mapping[str, Any] | None) -> int
 
 
 def _extract_transcript_candidates(payload: dict[str, Any]) -> list[Any]:
-    """Extract the candidate list from a `transcript` payload (`data.transcripts` / `transcripts` / `results`)."""
-    data_val = payload.get("data")
-    if isinstance(data_val, dict):
-        for k in ("transcripts", "results", "items"):
-            v = data_val.get(k)
-            if isinstance(v, list):
-                return v
-    for k in ("transcripts", "results", "items"):
-        v = payload.get(k)
-        if isinstance(v, list):
-            return v
-    return []
+    """Extract the candidate list from a `transcript` payload (`transcripts` / `results` / `items`)."""
+    return _legacy_shared.extract_transcript_candidates(payload)
 
 
 def _is_transcript_no_match_payload(payload: dict[str, Any]) -> bool:
@@ -6442,59 +6011,13 @@ def _apply_error_and_empty_contract(
         tr_cov = _extract_transcript_coverage(payload)
         if isinstance(tr_cov, dict) and tr_cov.get("complete") is False:
             candidates = _extract_transcript_candidates(payload)
-            raw_records_sc = tr_cov.get("records_scanned")
-            records_sc = (
-                raw_records_sc
-                if isinstance(raw_records_sc, int) and not isinstance(raw_records_sc, bool)
-                else None
+            _legacy_shared.classify_transcript_payload(
+                payload,
+                coverage=tr_cov,
+                candidates=candidates,
+                stale_cursor_reason=_ae_cache.cursor_unavailable_reason(payload),
+                stale_cursor_note=_ae_cache.STALE_CURSOR_NOTE,
             )
-            raw_pages_sc = tr_cov.get("pages_scanned")
-            pages_sc = (
-                raw_pages_sc
-                if isinstance(raw_pages_sc, int) and not isinstance(raw_pages_sc, bool)
-                else None
-            )
-            payload["ok"] = True
-            payload["status"] = "partial"
-            payload.pop("empty_reason", None)
-            payload["coverage"] = tr_cov
-            if isinstance(tr_cov.get("warnings"), list) and tr_cov["warnings"]:
-                payload.setdefault("warnings", list(tr_cov["warnings"]))
-            if len(candidates) > 0:
-                if isinstance(payload.get("data"), dict):
-                    payload["data"]["ok"] = True
-                    payload["data"]["coverage"] = tr_cov
-                scan_clause = f"（扫描了 {records_sc} 条）" if records_sc is not None else ""
-                if _ae_cache.cursor_unavailable_reason(payload) or not tr_cov.get("continuation_params"):
-                    payload["hint"] = (
-                        f"已找到 {len(candidates)} 篇候选，但检索未覆盖完整期间{scan_clause}，最新一场可能不在其中；"
-                        + _ae_cache.STALE_CURSOR_NOTE
-                    )
-                else:
-                    payload["hint"] = (
-                        f"已找到 {len(candidates)} 篇候选，但检索未覆盖完整期间{scan_clause}，最新一场可能不在其中；"
-                        "可用 continuation 参数续查（请将 coverage.continuation_params 交给 research(route='alphaengine', operation='search_library', ...)，不要传回 transcript）。"
-                    )
-            else:
-                payload.pop("fallback", None)
-                if isinstance(payload.get("data"), dict):
-                    payload["data"]["ok"] = True
-                    payload["data"].pop("fallback", None)
-                    payload["data"].setdefault("transcripts", [])
-                    payload["data"]["coverage"] = tr_cov
-                if pages_sc is not None and records_sc is not None:
-                    scan_desc = f"AlphaEngine 已扫描前 {pages_sc} 页 / {records_sc} 条，coverage.complete=false，"
-                elif records_sc is not None:
-                    scan_desc = f"AlphaEngine 已扫描 {records_sc} 条，coverage.complete=false，"
-                elif pages_sc is not None:
-                    scan_desc = f"AlphaEngine 已扫描前 {pages_sc} 页，coverage.complete=false，"
-                else:
-                    scan_desc = "coverage.complete=false，"
-                payload["hint"] = (
-                    f"本次有界检索未命中（{scan_desc}尚未扫完全量，不能据此判为无匹配）；"
-                    "请将 coverage.continuation_params 交给 research(route='alphaengine', operation='search_library', ...) 继续翻页检索（不要传回 transcript），"
-                    "或缩小 start/end 窗口、用 | 分隔中英文公司名重试。"
-                )
             return
 
     # True no-match on non-community routes (`research`, `finance`, `macro`) -> `ok: True` + `empty_reason`
@@ -6755,31 +6278,12 @@ def _extract_x_tweet_target(clean_args: dict[str, Any]) -> str:
 
 def _parse_xreach_created_at_dt(raw: Any) -> datetime | None:
     """Parse xreach `createdAt` (`Wed Oct 21 14:54:03 +0000 2026` or ISO-8601) into a datetime."""
-    text = str(raw or "").strip()
-    if not text:
-        return None
-    for fmt in (_XREACH_CREATED_AT_FMT, "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
-        candidate = text[:-1] + "+0000" if fmt.endswith("%z") and text.endswith("Z") else text
-        try:
-            return datetime.strptime(candidate, fmt)
-        except ValueError:
-            continue
-    iso = text[:-1] + "+00:00" if text.endswith("Z") else text
-    try:
-        return datetime.fromisoformat(iso)
-    except ValueError:
-        return None
+    return _legacy_shared.parse_xreach_created_at_dt(raw)
 
 
 def _parse_xreach_created_at(raw: Any) -> tuple[str, str]:
     """Parse xreach `createdAt` (`Wed Oct 21 14:54:03 +0000 2026`) to `(ISO-8601, YYYY-MM-DD)`; falls back to raw text."""
-    text = str(raw or "").strip()
-    if not text:
-        return "", ""
-    dt = _parse_xreach_created_at_dt(text)
-    if dt is not None:
-        return dt.isoformat(timespec="seconds"), dt.strftime("%Y-%m-%d")
-    return text, text[:10] if _YMD_RE.fullmatch(text[:10]) else ""
+    return _legacy_shared.parse_xreach_created_at(raw)
 
 
 def _x_metric_int(val: Any) -> int:
@@ -6791,205 +6295,34 @@ def _x_metric_int(val: Any) -> int:
 
 def _normalize_xreach_item(item: Any) -> dict[str, Any] | None:
     """Map one xreach tweet object to the bridge-normalized `{id, url, author_handle, ...}` shape."""
-    if not isinstance(item, dict):
-        return None
-    tid = str(item.get("id") or "").strip()
-    if not tid:
-        return None
-    user = item.get("user") if isinstance(item.get("user"), dict) else {}
-    handle = str(user.get("screenName") or "").strip() or "unknown"
-    name = str(user.get("name") or "").strip() or handle
-    iso_dt, day = _parse_xreach_created_at(item.get("createdAt"))
-    quoted_id = ""
-    for qk in _X_QUOTED_ID_KEYS:
-        qv = item.get(qk)
-        if qv is not None and str(qv).strip():
-            quoted_id = str(qv).strip()
-            break
-    metrics_raw = item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
-    attribution_day = f" ({day}; status {tid})" if day else f" (status {tid})"
-    return {
-        "id": tid,
-        "url": f"https://x.com/{handle}/status/{tid}",
-        "author_handle": handle,
-        "author_name": name,
-        "created_at": iso_dt,
-        "text": str(item.get("text") or item.get("full_text") or "").strip(),
-        "lang": str(item.get("lang") or "").strip(),
-        "metrics": {
-            "likes": _x_metric_int(metrics_raw.get("likes", item.get("likeCount"))),
-            "reposts": _x_metric_int(metrics_raw.get("reposts", item.get("retweetCount"))),
-            "replies": _x_metric_int(metrics_raw.get("replies", item.get("replyCount"))),
-            "views": _x_metric_int(metrics_raw.get("views", item.get("viewCount"))),
-        },
-        "is_reply": bool(item.get("isReply")),
-        "is_repost": bool(item.get("isRetweet")),
-        "quoted_id": quoted_id or None,
-        "source_attribution": f"**X**, @{handle}{attribution_day}",
-        "_date": day,
-    }
+    return _legacy_shared.normalize_xreach_item(item)
 
 
 def _raw_xreach_utc_dt(raw_item: Any) -> datetime | None:
-    if not isinstance(raw_item, dict):
-        return None
-    dt = _parse_xreach_created_at_dt(raw_item.get("createdAt") or raw_item.get("created_at"))
-    if dt is None:
-        return None
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return _legacy_shared.raw_xreach_utc_dt(raw_item)
 
 
 def _pinned_xreach_indices(raw_items: list[Any], *, operation: str) -> set[int]:
-    """只有识别出的置顶帖会从时间计算中排除。
-
-    Basis (inspected local `xreach-cli`):
-    - `dist/types/twitter.d.ts:21-99` (`User`, `UserResult`, `Tweet`, `TimelineResponse`) and
-      `dist/lib/client/tweets.js:87-128, 140-182`, `dist/lib/client/users.js:36-57`: neither user
-      objects (no `pinnedTweetIds`/`pinned_tweet_ids_str`) nor tweet objects carry a pinned flag,
-      and `parseTweetList()` pushes `TimelinePinEntry` and `TimelineAddEntries` into the same
-      `items` array in upstream instruction order.
-    - When no explicit pinned key is present on `tweets`, exclude any item whose timestamp is
-      strictly earlier than its successor (violates newest-first order).
-
-    Residual:
-    - xreach 不提供置顶标记，排在末尾或单独一条（`len < 2`）的旧置顶帖无法识别，可能让缺帖提示漏报。
-    """
-    pinned_keys = ("isPinned", "is_pinned", "pinned")
-    has_explicit = any(
-        isinstance(item, dict) and any(k in item for k in pinned_keys) for item in raw_items
-    )
-    if has_explicit:
-        return {
-            idx
-            for idx, item in enumerate(raw_items)
-            if isinstance(item, dict) and any(bool(item.get(k)) for k in pinned_keys)
-        }
-    if operation != "tweets":
-        return set()
-    timed: list[tuple[int, datetime]] = []
-    for idx, raw_item in enumerate(raw_items):
-        dt = _raw_xreach_utc_dt(raw_item)
-        if dt is not None:
-            timed.append((idx, dt))
-    if len(timed) < 2:
-        return set()
-    pinned: set[int] = set()
-    for pos in range(len(timed) - 1):
-        idx_curr, dt_curr = timed[pos]
-        _idx_next, dt_next = timed[pos + 1]
-        if dt_curr < dt_next:
-            pinned.add(idx_curr)
-    return pinned
+    """只有识别出的置顶帖会从时间计算中排除。"""
+    return _legacy_shared.pinned_xreach_indices(raw_items, operation=operation)
 
 
 def _normalize_x_timeline_output(
     parsed: Any, *, operation: str, count: int, since: str, until: str
 ) -> dict[str, Any]:
-    """Normalize raw xreach JSON into `{items, returned, has_more, truncated, oldest_fetched_at, oldest_returned_at}`.
-
-    xreach ignores an exact `-n` bound (observed: `-n 3` returned 15 items), so the bridge
-    truncates to `count` itself; `tweets` additionally filters items to the `since`/`until`
-    window (inclusive) before truncation. `oldest_fetched_at` is computed from all non-pinned raw
-    outer `createdAt` timestamps before date filtering and truncation; `oldest_returned_at` is the
-    oldest UTC timestamp among the final returned items (excluding pinned tweets), or None if empty.
-    """
-    if isinstance(parsed, dict):
-        raw_items = parsed.get("items") if isinstance(parsed.get("items"), list) else [parsed]
-        has_more = bool(parsed.get("hasMore"))
-    elif isinstance(parsed, list):
-        raw_items = parsed
-        has_more = False
-    else:
-        raw_items = []
-        has_more = False
-    pinned_indices = _pinned_xreach_indices(raw_items, operation=operation)
-    oldest_dt: datetime | None = None
-    for idx, raw_item in enumerate(raw_items):
-        if idx in pinned_indices:
-            continue
-        dt_utc = _raw_xreach_utc_dt(raw_item)
-        if dt_utc is None:
-            continue
-        if oldest_dt is None or dt_utc < oldest_dt:
-            oldest_dt = dt_utc
-    oldest_fetched_at = oldest_dt.isoformat(timespec="seconds") if oldest_dt is not None else None
-    items: list[dict[str, Any]] = []
-    for idx, raw_item in enumerate(raw_items):
-        norm = _normalize_xreach_item(raw_item)
-        if norm is not None:
-            if idx in pinned_indices:
-                norm["_pinned"] = True
-            items.append(norm)
-    if operation == "tweets" and (since or until):
-        items = [
-            it
-            for it in items
-            if (not since or it["_date"] >= since) and (not until or it["_date"] <= until)
-        ]
-    truncated = False
-    if operation in ("tweets", "search"):
-        truncated = len(items) > count
-        items = items[:count]
-    oldest_ret_dt: datetime | None = None
-    for it in items:
-        is_pinned = bool(it.pop("_pinned", False))
-        it.pop("_date", None)
-        if is_pinned:
-            continue
-        dt_utc = _raw_xreach_utc_dt({"createdAt": it.get("created_at")})
-        if dt_utc is not None and (oldest_ret_dt is None or dt_utc < oldest_ret_dt):
-            oldest_ret_dt = dt_utc
-    oldest_returned_at = (
-        oldest_ret_dt.isoformat(timespec="seconds") if oldest_ret_dt is not None else None
+    """Normalize raw xreach JSON into `{items, returned, has_more, truncated, oldest_fetched_at, oldest_returned_at}`."""
+    return _legacy_shared.normalize_x_timeline_output(
+        parsed, operation=operation, count=count, since=since, until=until
     )
-    return {
-        "items": items,
-        "returned": len(items),
-        "has_more": has_more or truncated,
-        "truncated": truncated,
-        "oldest_fetched_at": oldest_fetched_at,
-        "oldest_returned_at": oldest_returned_at,
-    }
 
 
 def _validate_last30days_plan(plan: Any) -> dict[str, Any]:
-    if not isinstance(plan, dict) or not plan:
-        raise ValueError("plan must be a non-empty JSON object")
-    subqueries = plan.get("subqueries")
-    if not isinstance(subqueries, list) or not subqueries or len(subqueries) > 10:
-        raise ValueError("plan.subqueries must be a non-empty list (max 10 items)")
-    for idx, sq in enumerate(subqueries):
-        if not isinstance(sq, dict):
-            raise ValueError(f"plan.subqueries[{idx}] must be an object")
-        s_q = sq.get("search_query")
-        r_q = sq.get("ranking_query")
-        if not isinstance(s_q, str) or not s_q.strip() or len(s_q.strip()) > 300:
-            raise ValueError(f"plan.subqueries[{idx}].search_query must be a non-empty string (<=300 chars)")
-        if not isinstance(r_q, str) or not r_q.strip() or len(r_q.strip()) > 300:
-            raise ValueError(f"plan.subqueries[{idx}].ranking_query must be a non-empty string (<=300 chars)")
-    encoded = json.dumps(plan, ensure_ascii=False)
-    if len(encoded.encode("utf-8")) > 32768:
-        raise ValueError("plan exceeds 32 KiB limit")
-    return plan
+    return _legacy_shared.validate_last30days_plan(plan)
 
 
 def _is_within_openclaw_tree(target_dir: Path, ocw_root: Path) -> bool:
     """Return True if resolved `target_dir` falls anywhere under the real `~/.openclaw` tree or `ocw_root`."""
-    real_target = target_dir.expanduser().resolve()
-    forbidden_roots: set[Path] = {
-        Path("~/.openclaw").expanduser().resolve(),
-        ocw_root.expanduser().resolve(),
-    }
-    resolved_ocw = ocw_root.expanduser().resolve()
-    if resolved_ocw.name == "workspace" and resolved_ocw.parent != resolved_ocw:
-        forbidden_roots.add(resolved_ocw.parent)
-    for anc in (resolved_ocw, *resolved_ocw.parents):
-        if anc.name == ".openclaw":
-            forbidden_roots.add(anc)
-    for root in forbidden_roots:
-        if real_target == root or root in real_target.parents:
-            return True
-    return False
+    return _legacy_shared.is_within_openclaw_tree(target_dir, ocw_root)
 
 
 def _extract_last30days_source_state(entry: Any) -> str:
@@ -7696,267 +7029,79 @@ def _tmeet_failure(
     error: str | None = None,
     stderr: str | None = None,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "ok": False,
-        "status": status,
-        "error_code": error_code,
-        "error_category": category,
-        "error": error or hint,
-        "hint": hint,
-        "_tmeet_hint": hint,
-        "data": None,
-    }
-    if stderr:
-        payload["stderr"] = stderr
-    return payload
+    return _legacy_shared.tmeet_failure(
+        status, error_code, hint, category, error=error, stderr=stderr
+    )
 
 
 def _tmeet_param_error(hint: str, *, error_code: str = "invalid_arguments", error: str | None = None) -> dict[str, Any]:
-    return _tmeet_failure(error_code if error_code == "invalid_arguments" else "invalid_arguments", error_code, hint, "参数错误", error=error or hint)
+    return _legacy_shared.tmeet_param_error(hint, error_code=error_code, error=error)
 
 
 def _tmeet_shanghai_iso(value: Any, *, end: bool) -> str:
     """Convert a date or ISO timestamp to an Asia/Shanghai `+08:00` wall clock."""
-    text = str(value).strip() if value is not None else ""
-    if not text or not isinstance(value, str):
-        raise ValueError("bad time")
-    if _TMEET_DATE_ONLY_RE.fullmatch(text):
-        clock = "23:59:59" if end else "00:00:00"
-        return f"{text}T{clock}+08:00"
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise ValueError("bad time") from exc
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=_TMEET_SHANGHAI)
-    else:
-        parsed = parsed.astimezone(_TMEET_SHANGHAI)
-    return parsed.replace(microsecond=0).isoformat()
+    return _legacy_shared.tmeet_shanghai_iso(value, end=end)
 
 
 def _tmeet_refresh_days(text: str, *, today: date | None = None) -> int | None:
-    """Read a remaining-day count, else an expiry date minus Shanghai today.
-
-    ``tmeet auth status`` prints the access token (hours left) before the refresh
-    token; only the refresh-token line decides whether a re-login is due.
-    """
-    refresh_lines = [ln for ln in text.splitlines() if re.search(r"refresh|刷新", ln, re.IGNORECASE)]
-    if refresh_lines:
-        text = "\n".join(refresh_lines)
-        compact = re.search(r"remaining\s+(\d+)d\b", text, re.IGNORECASE)
-        if compact:
-            return int(compact.group(1))
-    match = _TMEET_DAYS_RE.search(text)
-    if match:
-        raw = match.group(1) or match.group(2)
-        return int(raw)
-    expiry = _TMEET_EXPIRY_RE.search(text)
-    if expiry is None:
-        return None
-    current = today or datetime.now(_TMEET_SHANGHAI).date()
-    return (date.fromisoformat(expiry.group(1)) - current).days
+    """Read a remaining-day count, else an expiry date minus Shanghai today."""
+    return _legacy_shared.tmeet_refresh_days(text, today=today)
 
 
 def _tmeet_parse_json(text: str) -> dict[str, Any] | None:
-    raw = text.strip()
-    if not raw:
-        return None
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        parsed = None
-    if isinstance(parsed, dict):
-        return parsed
-    for line in reversed(raw.splitlines()):
-        candidate = line.strip()
-        if not candidate.startswith("{"):
-            continue
-        try:
-            parsed = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-    return None
+    return _legacy_shared.tmeet_parse_json(text)
 
 
 def _tmeet_cli_text_failure(stdout_text: str, stderr_text: str) -> dict[str, Any] | None:
     """Classify a non-JSON or failed CLI response. JSON bodies are not scanned for login words."""
-    parsed = _tmeet_parse_json(stdout_text)
-    scan = stderr_text if isinstance(parsed, dict) else f"{stdout_text}\n{stderr_text}"
-    if _TMEET_NOT_LOGGED_RE.search(scan):
-        return _tmeet_failure("not_logged_in", "not_logged_in", _TMEET_HINT_LOGIN, "权限或额度")
-    if "unknown command" in scan.lower():
-        return _tmeet_failure(
-            "cli_contract_changed",
-            "cli_contract_changed",
-            _TMEET_HINT_CONTRACT,
-            "上游不可用",
-            stderr=sanitize_stderr_text(stderr_text) or None,
-        )
-    return None
+    return _legacy_shared.tmeet_cli_text_failure(
+        stdout_text, stderr_text, sanitize_stderr_fn=sanitize_stderr_text
+    )
 
 
 def _tmeet_limit(value: Any, *, default: int | None) -> int | None:
-    if value is None:
-        return default
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError("bad limit")
-    if value < 1 or value > _TMEET_MAX_LIMIT:
-        raise ValueError("bad limit")
-    return value
+    return _legacy_shared.tmeet_limit(value, default=default)
 
 
 def _tmeet_copy_record(raw: dict[str, Any]) -> dict[str, Any]:
-    copied: dict[str, Any] = {}
-    for key in _TMEET_RECORD_KEYS:
-        if key not in raw:
-            continue
-        val = raw[key]
-        if key in ("has_smart_minutes", "has_transcript_content"):
-            if isinstance(val, bool):
-                copied[key] = val
-            continue
-        if key == "duration_seconds":
-            if isinstance(val, int) and not isinstance(val, bool):
-                copied[key] = val
-            continue
-        if isinstance(val, str):
-            copied[key] = val
-    return copied
+    return _legacy_shared.tmeet_copy_record(raw)
 
 
 def _tmeet_strip_avatar(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {key: _tmeet_strip_avatar(item) for key, item in value.items() if key != "avatar_url"}
-    if isinstance(value, list):
-        return [_tmeet_strip_avatar(item) for item in value]
-    return value
+    return _legacy_shared.tmeet_strip_avatar(value)
 
 
 def _tmeet_executor_nicks(item: dict[str, Any]) -> list[str]:
-    found: list[str] = []
-    executors = item.get("executor_list")
-    if not isinstance(executors, list):
-        return found
-    for person in executors:
-        if not isinstance(person, dict):
-            continue
-        nick = person.get("nick")
-        if isinstance(nick, str) and nick.strip():
-            found.append(nick.strip())
-    return found
+    return _legacy_shared.tmeet_executor_nicks(item)
 
 
 def _tmeet_todo_items(raw_list: Any) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    if not isinstance(raw_list, list):
-        return items
-    for item in raw_list:
-        if not isinstance(item, dict):
-            continue
-        content = item.get("content")
-        items.append(
-            {
-                "content": content if isinstance(content, str) else ("" if content is None else str(content)),
-                "executors": _tmeet_executor_nicks(item),
-            }
-        )
-    return items
+    return _legacy_shared.tmeet_todo_items(raw_list)
 
 
 def _tmeet_message_success(parsed: dict[str, Any]) -> bool:
-    message = parsed.get("message")
-    return isinstance(message, str) and message.strip().lower() == "success"
+    return _legacy_shared.tmeet_message_success(parsed)
 
 
 def _tmeet_content_ok(parsed: dict[str, Any], action: str) -> bool:
-    """Success is `message == success` and object or null `data`.
-
-    A missing or null field is empty content: minutes become "", todos [], and
-    transcript paragraphs [] with more false. ``action`` only gates the known commands.
-    """
-    if action not in _TMEET_ACTIONS or not _tmeet_message_success(parsed):
-        return False
-    if "data" not in parsed:
-        return False
-    data = parsed.get("data")
-    return data is None or isinstance(data, dict)
+    """Success is `message == success` and object or null `data`."""
+    return _legacy_shared.tmeet_content_ok(parsed, action)
 
 
 def _tmeet_minutes_view(parsed: dict[str, Any], *, action: str, record_file_id: str) -> dict[str, Any]:
-    data = parsed.get("data") if isinstance(parsed.get("data"), dict) else {}
-    if action == "todos":
-        return {
-            "action": action,
-            "record_file_id": record_file_id,
-            "todos": _tmeet_todo_items(data.get("todos")),
-        }
-    if isinstance(data.get("meeting_minute"), dict):
-        minute_obj = data["meeting_minute"]
-    elif isinstance(data.get("minutes"), dict):
-        minute_obj = data["minutes"]
-    else:
-        minute_obj = {}
-    minute = minute_obj.get("minute") if isinstance(minute_obj.get("minute"), str) else ""
-    todos = _tmeet_todo_items(minute_obj.get("todos"))
-    if not todos:
-        todos = _tmeet_todo_items(data.get("todos"))
-    return {"action": action, "record_file_id": record_file_id, "minute": minute, "todos": todos}
+    return _legacy_shared.tmeet_minutes_view(parsed, action=action, record_file_id=record_file_id)
 
 
 def _tmeet_paragraph_view(parsed: dict[str, Any], *, action: str, record_file_id: str) -> dict[str, Any]:
-    data = parsed.get("data") if isinstance(parsed.get("data"), dict) else {}
-    minutes = data.get("minutes") if isinstance(data.get("minutes"), dict) else {}
-    paragraphs = minutes.get("paragraphs") if isinstance(minutes.get("paragraphs"), list) else None
-    if paragraphs is None:
-        paragraphs = data.get("paragraphs") if isinstance(data.get("paragraphs"), list) else []
-    cleaned = _tmeet_strip_avatar(paragraphs)
-    more_raw = data.get("more") if "more" in data else minutes.get("more")
-    more = bool(more_raw)
-    next_pid: str | None = None
-    if more and isinstance(cleaned, list) and cleaned:
-        numeric = [
-            int(str(item.get("pid")))
-            for item in cleaned
-            if isinstance(item, dict) and str(item.get("pid") or "").isdigit()
-        ]
-        if numeric:
-            next_pid = str(max(numeric) + 1)
-    return {
-        "action": action,
-        "record_file_id": record_file_id,
-        "more": more,
-        "next_pid": next_pid,
-        "paragraphs": cleaned,
-    }
+    return _legacy_shared.tmeet_paragraph_view(parsed, action=action, record_file_id=record_file_id)
 
 
 def _tmeet_allowed_keys(operation: str, action: str | None) -> set[str]:
-    allowed = {"route", "operation", "timeout"}
-    if operation == "record_search":
-        allowed |= {"start", "end", "query", "limit"}
-    elif operation == "record_content":
-        allowed |= {"record_file_id", "action"}
-        if action in ("minutes", "todos"):
-            allowed.add("lang")
-        elif action == "transcript":
-            allowed |= {"pid", "limit"}
-    return allowed
+    return _legacy_shared.tmeet_allowed_keys(operation, action)
 
 
 def _tmeet_file_id(value: Any) -> str:
-    if isinstance(value, bool):
-        raise ValueError("bad file id")
-    if isinstance(value, int):
-        text = str(value)
-    elif isinstance(value, str):
-        text = value.strip()
-    else:
-        raise ValueError("bad file id")
-    if _TMEET_FILE_ID_RE.fullmatch(text) is None:
-        raise ValueError("bad file id")
-    return text
+    return _legacy_shared.tmeet_file_id(value)
 
 
 class UnsupportedSkillLauncherError(ValueError):
@@ -8508,6 +7653,25 @@ class ResearchDataBridge:
         self._asr_draining: bool = False
         self._research_draining: bool = False
         self._ingest_inflight: int = 0
+        # Batch 4 Step 1: boot_id / monotonic metrics / AlphaEngine lock + prepare-handoff / forwarding
+        self.boot_id: str = uuid.uuid4().hex
+        self.metrics_since: str = datetime.now(timezone.utc).isoformat()
+        self._alphaengine_owner_lock: Any | None = None
+        self._alphaengine_ownership_initialized: bool = False
+        self._alphaengine_recovery_failed: bool = False
+        self._alphaengine_recovery_error: str | None = None
+        self._alphaengine_standby: bool = False
+        self._alphaengine_cache_bypass: bool = False
+        self._alphaengine_draining: bool = False
+        self._alphaengine_handoff_ready: bool = False
+        self._alphaengine_last_receipt: dict[str, Any] | None = None
+        self._alphaengine_inflight: int = 0
+        self._alphaengine_handoff_lock: asyncio.Lock = asyncio.Lock()
+        self._usage_jsonl_write_lock = threading.Lock()
+        self._usage_jsonl_write_threads: int = 0
+        self._route_metrics: dict[str, dict[str, int]] = {}
+        self._legacy_forwarded_calls_by_route: dict[str, dict[str, int]] = {}
+        self._legacy_forwarded_ingests_by_target: dict[str, dict[str, int]] = {}
         if not getattr(cfg, "admin_token", ""):
             logger.warning(
                 "DALTON_BRIDGE_ADMIN_TOKEN is not set (checked env and ~/.config/dalton/researchdata-bridge.env); "
@@ -8569,6 +7733,680 @@ class ResearchDataBridge:
         """Toggle bridge research/ingest drain mode."""
         self._research_draining = bool(draining)
         return self.research_drain_status()
+
+    # ------------------------------------------------------------------
+    # Batch 4 Step 1: MCP mode, controlled-probe metrics, forwarding,
+    # and AlphaEngine exclusive lock + prepare-handoff
+    # ------------------------------------------------------------------
+
+    def _bridge_mcp_mode(self) -> str:
+        """Resolve authoritative bridge MCP mode via `src.dalton.capabilities` only (never infer on load failure)."""
+        env = self._effective_capability_env()
+        caps_mod = _import_dalton_capabilities()
+        if caps_mod is None or not hasattr(caps_mod, "resolve_bridge_mcp_mode"):
+            logger.error(
+                "ALERT: src.dalton.capabilities unavailable when resolving bridge MCP mode; failing closed to conflict"
+            )
+            return "conflict"
+        try:
+            return str(caps_mod.resolve_bridge_mcp_mode(environ=env))
+        except Exception as exc:
+            logger.error(
+                "ALERT: Failed to resolve bridge MCP mode via src.dalton.capabilities (%s); failing closed to conflict",
+                type(exc).__name__,
+            )
+            return "conflict"
+
+    def _is_controlled_probe(self, header_flag: Any = None) -> bool:
+        if _is_truthy_flag(header_flag):
+            return True
+        return _is_truthy_flag(
+            self._effective_capability_env().get("DALTON_OPS_CONTROLLED_PROBE")
+        )
+
+    @staticmethod
+    def _new_bridge_metric_bucket() -> dict[str, int]:
+        return {
+            "real": 0,
+            "real_ok": 0,
+            "probe": 0,
+            "probe_ok": 0,
+            "failures": 0,
+            "timeouts": 0,
+            "server_5xx": 0,
+        }
+
+    def _record_route_metric(
+        self,
+        route: str,
+        *,
+        ok: bool,
+        is_probe: bool,
+        is_timeout: bool = False,
+        is_5xx: bool = False,
+    ) -> None:
+        key = str(route or "unknown").strip().lower() or "unknown"
+        bucket = self._route_metrics.setdefault(key, self._new_bridge_metric_bucket())
+        if is_probe:
+            bucket["probe"] += 1
+            if ok:
+                bucket["probe_ok"] += 1
+        else:
+            bucket["real"] += 1
+            if ok:
+                bucket["real_ok"] += 1
+        if not ok:
+            bucket["failures"] += 1
+        if is_timeout:
+            bucket["timeouts"] += 1
+        if is_5xx:
+            bucket["server_5xx"] += 1
+
+    def _record_forwarded_call_metric(
+        self,
+        route: str,
+        *,
+        ok: bool,
+        is_probe: bool,
+        is_timeout: bool = False,
+        is_5xx: bool = False,
+    ) -> None:
+        key = str(route or "unknown").strip().lower() or "unknown"
+        bucket = self._legacy_forwarded_calls_by_route.setdefault(
+            key, self._new_bridge_metric_bucket()
+        )
+        if is_probe:
+            bucket["probe"] += 1
+            if ok:
+                bucket["probe_ok"] += 1
+        else:
+            bucket["real"] += 1
+            if ok:
+                bucket["real_ok"] += 1
+        if not ok:
+            bucket["failures"] += 1
+        if is_timeout:
+            bucket["timeouts"] += 1
+        if is_5xx:
+            bucket["server_5xx"] += 1
+
+    def _record_forwarded_ingest_metric(
+        self,
+        target: str,
+        *,
+        ok: bool,
+        is_probe: bool,
+        is_timeout: bool = False,
+        is_5xx: bool = False,
+    ) -> None:
+        key = str(target or "unknown").strip().lower() or "unknown"
+        bucket = self._legacy_forwarded_ingests_by_target.setdefault(
+            key, self._new_bridge_metric_bucket()
+        )
+        if is_probe:
+            bucket["probe"] += 1
+            if ok:
+                bucket["probe_ok"] += 1
+        else:
+            bucket["real"] += 1
+            if ok:
+                bucket["real_ok"] += 1
+        if not ok:
+            bucket["failures"] += 1
+        if is_timeout:
+            bucket["timeouts"] += 1
+        if is_5xx:
+            bucket["server_5xx"] += 1
+
+    def route_metrics_snapshot(self) -> dict[str, dict[str, int]]:
+        return {k: dict(v) for k, v in self._route_metrics.items()}
+
+    def legacy_forwarded_calls_snapshot(self) -> dict[str, dict[str, int]]:
+        return {k: dict(v) for k, v in self._legacy_forwarded_calls_by_route.items()}
+
+    def legacy_forwarded_ingests_snapshot(self) -> dict[str, dict[str, int]]:
+        return {k: dict(v) for k, v in self._legacy_forwarded_ingests_by_target.items()}
+
+    def _alphaengine_cache_db_path(self) -> Path:
+        raw_db = getattr(self.cfg, "alphaengine_cache_db", None)
+        if isinstance(raw_db, (Path, str)) and str(raw_db):
+            return Path(raw_db).expanduser().resolve()
+        raw_dir = getattr(self.cfg, "cache_dir", None)
+        base_dir = (
+            Path(raw_dir)
+            if isinstance(raw_dir, (Path, str)) and str(raw_dir)
+            else Path(os.path.expanduser("~/Library/Caches/dalton-researchdata-bridge"))
+        )
+        return (base_dir / "alphaengine_search_cache.sqlite3").expanduser().resolve()
+
+    def _alphaengine_target_owner(self) -> str:
+        lock_mod = _load_alphaengine_lock_module()
+        return str(
+            lock_mod.read_alphaengine_target_owner(
+                environ=self._effective_capability_env()
+            )
+        )
+
+    def _alphaengine_lock_held(self) -> bool:
+        lock = getattr(self, "_alphaengine_owner_lock", None)
+        return bool(lock is not None and getattr(lock, "held", False))
+
+    def _alphaengine_active_write_threads(self) -> int:
+        cache = getattr(self, "_alphaengine_cache", None)
+        cache_wt = int(getattr(cache, "active_write_threads", 0)) if cache is not None else 0
+        q_logger = getattr(self, "_ae_query_logger", None)
+        q_wt = int(getattr(q_logger, "active_write_threads", 0)) if q_logger is not None else 0
+        jsonl_lock = getattr(self, "_usage_jsonl_write_lock", None)
+        if jsonl_lock is not None:
+            with jsonl_lock:
+                jsonl_wt = int(getattr(self, "_usage_jsonl_write_threads", 0))
+        else:
+            jsonl_wt = int(getattr(self, "_usage_jsonl_write_threads", 0))
+        receipt_wt = 0
+        try:
+            lock_mod = _load_alphaengine_lock_module()
+            receipt_wt = int(
+                lock_mod.active_receipt_write_threads(self._alphaengine_cache_db_path())
+            )
+        except Exception:
+            receipt_wt = 0
+        return cache_wt + q_wt + jsonl_wt + receipt_wt
+
+    def _alphaengine_bg_tasks_count(self) -> int:
+        count = 0
+        for store in (
+            getattr(self, "_inflight_searches", None),
+            getattr(self, "_singleflight_runners", None),
+        ):
+            if isinstance(store, dict):
+                for entry in list(store.values()):
+                    if isinstance(entry, dict):
+                        t = entry.get("runner_task")
+                        if isinstance(t, asyncio.Task) and not t.done():
+                            count += 1
+        return count
+
+    def _resolve_cutover_state(self) -> str:
+        """Resolve canonical connector cutover state via `src.dalton.capabilities.resolve_connector_cutover_state`."""
+        caps_mod = _import_dalton_capabilities()
+        if caps_mod is None:
+            return "b3b_steady"
+        try:
+            return str(
+                caps_mod.resolve_connector_cutover_state(
+                    environ=self._effective_capability_env()
+                ).value
+            )
+        except Exception:
+            return "cutover_mode_conflict"
+
+    def _alphaengine_strict_ownership_required(
+        self,
+        *,
+        journal: dict[str, Any] | None = None,
+        receipt: dict[str, Any] | None = None,
+    ) -> bool:
+        """Return True iff AlphaEngine startup/recovery failures must fail-closed into standby.
+
+        - In `b3b_steady` before Batch 4 cutover (no handoff journal or receipt on disk),
+          match main-branch availability: log a warning, degrade cache to passthrough/bypass,
+          and keep serving AlphaEngine requests directly from upstream.
+        - In Batch 4 observation / cutover states (`b4_forwarding`, `b4_discord_only`,
+          `cutover_mode_conflict`) OR rollback/handoff state (ownership journal or handoff
+          receipt present), enforce strict fail-closed standby.
+        """
+        if self._resolve_cutover_state() != "b3b_steady":
+            return True
+        eff_journal = journal
+        eff_receipt = receipt
+        if eff_journal is None or eff_receipt is None:
+            try:
+                lock_mod = _load_alphaengine_lock_module()
+                if eff_journal is None:
+                    eff_journal = lock_mod.read_ownership_journal(
+                        environ=self._effective_capability_env()
+                    )
+                if eff_receipt is None:
+                    eff_receipt = lock_mod.read_handoff_receipt(
+                        self._alphaengine_cache_db_path()
+                    )
+            except Exception:
+                pass
+        if isinstance(eff_journal, dict) and (
+            bool(str(eff_journal.get("alphaengine_target_owner") or "").strip())
+            or bool(str(eff_journal.get("operation_id") or "").strip())
+        ):
+            return True
+        if isinstance(eff_receipt, dict) and bool(eff_receipt):
+            return True
+        return False
+
+    def _degrade_alphaengine_cache_for_steady(
+        self,
+        *,
+        reason: str,
+        target_owner: str,
+    ) -> dict[str, Any]:
+        """Degrade AlphaEngine cache to passthrough/bypass in `b3b_steady` without entering standby."""
+        self._alphaengine_standby = False
+        self._alphaengine_recovery_failed = False
+        self._alphaengine_recovery_error = None
+        self._alphaengine_cache_bypass = True
+        self._alphaengine_draining = False
+        self._alphaengine_handoff_ready = False
+        cache = self._get_alphaengine_search_cache()
+        if hasattr(cache, "set_lock_check"):
+            cache.set_lock_check(self._alphaengine_lock_held)
+        cache._degraded_warned = True
+        q_logger = self._get_ae_query_logger()
+        if hasattr(q_logger, "set_write_guards"):
+            q_logger.set_write_guards(
+                lock_check_fn=self._alphaengine_lock_held,
+                sealed_check_fn=lambda: bool(
+                    self._alphaengine_cache is not None and self._alphaengine_cache.sealed
+                ),
+            )
+        return {
+            "ok": True,
+            "standby": False,
+            "degraded": True,
+            "cache_bypass": True,
+            "degraded_reason": reason,
+            "owner_lock_held": self._alphaengine_lock_held(),
+            "target_owner": target_owner,
+        }
+
+    def initialize_alphaengine_on_startup(self, *, timeout_s: float = 2.0) -> dict[str, Any]:
+        """Acquire `.alphaengine.owner.lock` when target_owner == legacy_bridge_8960; else enter standby.
+
+        Receipt is accepted ONLY when `operation_id` matches the current handoff journal's
+        `operation_id` AND `sealed is True` AND `wal_checkpoint_busy == 0`. Otherwise runs
+        WAL recovery (`quick_check(1)` + `wal_checkpoint(TRUNCATE)`) while holding the lock.
+
+        In Batch 4 observation / cutover / rollback states, any lock acquisition, WAL recovery,
+        or ledger reconciliation failure keeps the bridge fail-closed in standby and logs an alert.
+        In pre-cutover `b3b_steady`, failures preserve main-branch availability by warning and
+        degrading local cache to passthrough/bypass while continuing to serve upstream requests.
+        """
+        lock_mod = _load_alphaengine_lock_module()
+        self._alphaengine_ownership_initialized = True
+        env = self._effective_capability_env()
+        cache_db = self._alphaengine_cache_db_path()
+        journal = lock_mod.read_ownership_journal(environ=env)
+        receipt = lock_mod.read_handoff_receipt(cache_db)
+        target_owner = self._alphaengine_target_owner()
+        strict_ownership = self._alphaengine_strict_ownership_required(
+            journal=journal, receipt=receipt
+        )
+        if target_owner != lock_mod.OWNER_LEGACY_BRIDGE:
+            self._alphaengine_standby = True
+            self._alphaengine_recovery_failed = False
+            self._alphaengine_recovery_error = None
+            self._alphaengine_cache_bypass = False
+            return {
+                "ok": True,
+                "standby": True,
+                "owner_lock_held": self._alphaengine_lock_held(),
+                "target_owner": target_owner,
+            }
+        lock = self._alphaengine_owner_lock
+        if lock is None or lock.cache_db != cache_db:
+            lock = lock_mod.AlphaEngineOwnerLock(
+                cache_db, service_name=lock_mod.OWNER_LEGACY_BRIDGE
+            )
+            self._alphaengine_owner_lock = lock
+        previously_held = lock.held
+        try:
+            if not previously_held:
+                lock.acquire(timeout_s=timeout_s)
+        except Exception as exc:
+            if strict_ownership:
+                self._alphaengine_standby = True
+                self._alphaengine_cache_bypass = False
+                logger.error(
+                    "ALERT: Legacy bridge failed to acquire AlphaEngine owner lock (%s); staying in standby",
+                    type(exc).__name__,
+                )
+                raise
+            logger.warning(
+                "Legacy bridge AlphaEngine owner lock unavailable in b3b_steady (%s); degrading cache to bypass",
+                type(exc).__name__,
+            )
+            return self._degrade_alphaengine_cache_for_steady(
+                reason=type(exc).__name__,
+                target_owner=target_owner,
+            )
+
+        try:
+            cache = self._get_alphaengine_search_cache()
+            if hasattr(cache, "set_lock_check"):
+                cache.set_lock_check(self._alphaengine_lock_held)
+            q_logger = self._get_ae_query_logger()
+            if hasattr(q_logger, "set_write_guards"):
+                q_logger.set_write_guards(
+                    lock_check_fn=self._alphaengine_lock_held,
+                    sealed_check_fn=lambda: bool(self._alphaengine_cache is not None and self._alphaengine_cache.sealed),
+                )
+            expected_op_id = str(journal.get("operation_id") or "").strip()
+            self._alphaengine_last_receipt = receipt
+            valid_receipt = lock_mod.is_handoff_receipt_valid(
+                receipt, expected_operation_id=expected_op_id
+            )
+            if valid_receipt:
+                # Atomically consume receipt BEFORE opening/writing SQLite so any crash during
+                # initial startup forces WAL recovery on the next restart.
+                consumed = lock_mod.consume_handoff_receipt_atomic(
+                    cache_db,
+                    consumed_by=lock_mod.OWNER_LEGACY_BRIDGE,
+                    operation_id=expected_op_id,
+                )
+                if consumed is None:
+                    raise RuntimeError("Failed to atomically consume AlphaEngine handoff receipt")
+                self._alphaengine_last_receipt = consumed
+                cache._sealed = False
+                if not cache.initialize_sync():
+                    raise RuntimeError("AlphaEngine cache initialize_sync failed on valid receipt")
+            else:
+                rec = cache.wal_recover_and_check_sync()
+                if not isinstance(rec, dict) or not rec.get("ok"):
+                    err_detail = (
+                        f"quick_check={rec.get('quick_check')!r}, "
+                        f"wal_checkpoint_busy={rec.get('wal_checkpoint_busy')!r}"
+                        if isinstance(rec, dict)
+                        else "wal_recover_returned_invalid"
+                    )
+                    raise RuntimeError(f"AlphaEngine WAL recovery check failed: {err_detail}")
+            cache.sync_usage_ledger_on_startup_sync(self.cfg.usage_file)
+        except Exception as exc:
+            if not previously_held:
+                try:
+                    lock.release()
+                except Exception:
+                    pass
+            if strict_ownership:
+                self._alphaengine_standby = True
+                self._alphaengine_recovery_failed = True
+                self._alphaengine_recovery_error = type(exc).__name__
+                self._alphaengine_cache_bypass = False
+                logger.error(
+                    "ALERT: Legacy bridge AlphaEngine startup/WAL recovery failed (%s); service remains unavailable in standby",
+                    type(exc).__name__,
+                )
+                raise
+            logger.warning(
+                "Legacy bridge AlphaEngine startup recovery/ledger sync failed in b3b_steady (%s); degrading cache to bypass",
+                type(exc).__name__,
+            )
+            return self._degrade_alphaengine_cache_for_steady(
+                reason=type(exc).__name__,
+                target_owner=target_owner,
+            )
+
+        self._alphaengine_standby = False
+        self._alphaengine_recovery_failed = False
+        self._alphaengine_recovery_error = None
+        self._alphaengine_cache_bypass = False
+        self._alphaengine_draining = False
+        self._alphaengine_handoff_ready = False
+        return {
+            "ok": True,
+            "standby": False,
+            "owner_lock_held": lock.held,
+            "target_owner": target_owner,
+        }
+
+    def _alphaengine_can_write(self) -> bool:
+        if bool(getattr(self, "_alphaengine_standby", False)):
+            return False
+        if bool(getattr(self, "_alphaengine_recovery_failed", False)):
+            return False
+        if bool(getattr(self, "_alphaengine_cache_bypass", False)):
+            return False
+        if bool(getattr(self, "_alphaengine_ownership_initialized", False)) and not self._alphaengine_lock_held():
+            return False
+        return True
+
+    @asynccontextmanager
+    async def _admit_alphaengine_request(self) -> Any:
+        """Unified admission + `_alphaengine_inflight` tracking for direct AlphaEngine/transcript and `all` fanout."""
+        if bool(getattr(self, "_alphaengine_draining", False)):
+            raise _AlphaEngineRequestDenied(
+                status="draining",
+                error_code="service_draining",
+                error="AlphaEngine is draining for handoff; retry shortly.",
+            )
+        if bool(getattr(self, "_alphaengine_recovery_failed", False)):
+            raise _AlphaEngineRequestDenied(
+                status="recovery_failed",
+                error_code="wal_recovery_failed",
+                error="AlphaEngine WAL recovery failed; service is unavailable.",
+            )
+        if bool(getattr(self, "_alphaengine_standby", False)) or (
+            bool(getattr(self, "_alphaengine_ownership_initialized", False))
+            and not bool(getattr(self, "_alphaengine_cache_bypass", False))
+            and not self._alphaengine_lock_held()
+        ):
+            raise _AlphaEngineRequestDenied(
+                status="standby",
+                error_code="lock_not_acquired",
+                error="AlphaEngine on legacy bridge is in standby (lock_not_acquired).",
+            )
+        self._alphaengine_inflight = int(getattr(self, "_alphaengine_inflight", 0)) + 1
+        try:
+            yield
+        finally:
+            self._alphaengine_inflight = max(
+                0, int(getattr(self, "_alphaengine_inflight", 1)) - 1
+            )
+
+    def release_alphaengine_owner_lock(self) -> None:
+        lock = getattr(self, "_alphaengine_owner_lock", None)
+        self._alphaengine_standby = True
+        if lock is not None:
+            try:
+                lock.release()
+            except Exception:
+                pass
+
+    def _fsync_alphaengine_usage_jsonl_sync(self) -> None:
+        usage_file = self.cfg.alphaengine_usage_file
+        if usage_file.is_file():
+            try:
+                fd = os.open(str(usage_file), os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+        if usage_file.parent.is_dir():
+            try:
+                dfd = os.open(str(usage_file.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
+
+    def _count_alphaengine_tmp_files(self) -> int:
+        cache_db = self._alphaengine_cache_db_path()
+        total = 0
+        for folder in {cache_db.parent, self.cfg.usage_file.parent}:
+            if folder.is_dir():
+                try:
+                    total += sum(1 for c in folder.iterdir() if c.name.endswith(".tmp"))
+                except OSError:
+                    pass
+        return total
+
+    def alphaengine_status_snapshot(self) -> dict[str, Any]:
+        cache = getattr(self, "_alphaengine_cache", None)
+        return {
+            "owner_lock_held": self._alphaengine_lock_held(),
+            "standby": bool(getattr(self, "_alphaengine_standby", False)),
+            "cache_bypass": bool(getattr(self, "_alphaengine_cache_bypass", False)),
+            "recovery_failed": bool(getattr(self, "_alphaengine_recovery_failed", False)),
+            "draining": bool(getattr(self, "_alphaengine_draining", False)),
+            "handoff_ready": bool(getattr(self, "_alphaengine_handoff_ready", False)),
+            "target_owner": self._alphaengine_target_owner(),
+            "inflight": int(getattr(self, "_alphaengine_inflight", 0)),
+            "alphaengine_bg_tasks": self._alphaengine_bg_tasks_count(),
+            "alphaengine_active_write_threads": self._alphaengine_active_write_threads(),
+            "sealed": bool(getattr(cache, "sealed", False)) if cache is not None else False,
+            "tmp_files_count": self._count_alphaengine_tmp_files(),
+        }
+
+    async def handle_alphaengine_prepare_handoff(
+        self,
+        method: str = "POST",
+        body: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """In-process controlled AlphaEngine handoff preparation (`GET/POST /admin/alphaengine/prepare-handoff`)."""
+        lock_mod = _load_alphaengine_lock_module()
+        cache_db = self._alphaengine_cache_db_path()
+        cache = getattr(self, "_alphaengine_cache", None)
+        if str(method).upper() == "GET":
+            receipt = self._alphaengine_last_receipt or lock_mod.read_handoff_receipt(cache_db)
+            return 200, {
+                "ok": True,
+                "handoff_ready": bool(self._alphaengine_handoff_ready),
+                "draining": bool(self._alphaengine_draining),
+                "owner_lock_held": self._alphaengine_lock_held(),
+                "standby": bool(self._alphaengine_standby),
+                "inflight": int(self._alphaengine_inflight),
+                "alphaengine_bg_tasks": self._alphaengine_bg_tasks_count(),
+                "alphaengine_active_write_threads": self._alphaengine_active_write_threads(),
+                "sealed": bool(getattr(cache, "sealed", False)) if cache is not None else False,
+                "tmp_files_count": self._count_alphaengine_tmp_files(),
+                "receipt": receipt,
+            }
+
+        async with self._alphaengine_handoff_lock:
+            if not self._alphaengine_lock_held():
+                return 409, {
+                    "ok": False,
+                    "handoff_ready": False,
+                    "status": "lock_not_held",
+                    "error_code": "lock_not_acquired",
+                    "draining": bool(self._alphaengine_draining),
+                    "owner_lock_held": False,
+                    "standby": bool(self._alphaengine_standby),
+                    "error": "Cannot execute prepare-handoff without holding .alphaengine.owner.lock.",
+                }
+
+            cache = self._get_alphaengine_search_cache()
+            req = body if isinstance(body, dict) else {}
+            operation_id = str(req.get("operation_id") or uuid.uuid4().hex).strip()
+            try:
+                wait_timeout_s = max(0.05, min(120.0, float(req.get("timeout_s", 30.0))))
+            except (TypeError, ValueError):
+                wait_timeout_s = 30.0
+
+            # Step 1: stop admitting new AlphaEngine requests immediately (direct + all fanout)
+            self._alphaengine_draining = True
+
+            # Step 2: wait until inflight, bg_tasks, and active_write_threads reach 0
+            deadline = time.monotonic() + wait_timeout_s
+            while (
+                self._alphaengine_inflight > 0
+                or self._alphaengine_bg_tasks_count() > 0
+                or self._alphaengine_active_write_threads() > 0
+            ):
+                if time.monotonic() >= deadline:
+                    self._alphaengine_handoff_ready = False
+                    return 503, {
+                        "ok": False,
+                        "handoff_ready": False,
+                        "status": "drain_timeout",
+                        "error_code": "prepare_handoff_drain_timeout",
+                        "draining": True,
+                        "inflight": int(self._alphaengine_inflight),
+                        "alphaengine_bg_tasks": self._alphaengine_bg_tasks_count(),
+                        "alphaengine_active_write_threads": self._alphaengine_active_write_threads(),
+                        "owner_lock_held": self._alphaengine_lock_held(),
+                    }
+                await asyncio.sleep(0.02)
+
+            if not self._alphaengine_lock_held():
+                self._alphaengine_handoff_ready = False
+                return 409, {
+                    "ok": False,
+                    "handoff_ready": False,
+                    "status": "lock_not_held",
+                    "error_code": "lock_not_acquired",
+                    "draining": True,
+                    "owner_lock_held": False,
+                    "standby": bool(self._alphaengine_standby),
+                    "error": "Lost .alphaengine.owner.lock before sealing cache.",
+                }
+
+            # Step 3: verify 5-field usage sync, fsync logs, seal & WAL checkpoint(TRUNCATE)
+            sync_res = await lock_mod.run_thread_uninterruptible(
+                cache.verify_and_sync_usage_sync, self.cfg.usage_file
+            )
+            await lock_mod.run_thread_uninterruptible(self._fsync_alphaengine_usage_jsonl_sync)
+            await lock_mod.run_thread_uninterruptible(self._get_ae_query_logger().fsync_all_sync)
+            ckpt_res = await lock_mod.run_thread_uninterruptible(cache.seal_and_checkpoint_sync)
+
+            busy = int(ckpt_res.get("wal_checkpoint_busy", 1))
+            if not ckpt_res.get("ok") or busy != 0:
+                self._alphaengine_handoff_ready = False
+                return 409, {
+                    "ok": False,
+                    "handoff_ready": False,
+                    "status": "wal_checkpoint_busy",
+                    "error_code": "wal_checkpoint_busy",
+                    "draining": True,
+                    "inflight": int(self._alphaengine_inflight),
+                    "alphaengine_bg_tasks": self._alphaengine_bg_tasks_count(),
+                    "alphaengine_active_write_threads": self._alphaengine_active_write_threads(),
+                    "sealed": bool(ckpt_res.get("sealed", True)),
+                    "wal_checkpoint_busy": busy,
+                    "wal_checkpoint_log": ckpt_res.get("wal_checkpoint_log", 0),
+                    "wal_checkpoint_checkpointed": ckpt_res.get("wal_checkpoint_checkpointed", 0),
+                    "usage_synced": bool(sync_res.get("usage_synced", False)),
+                }
+
+            if not self._alphaengine_lock_held():
+                self._alphaengine_handoff_ready = False
+                return 409, {
+                    "ok": False,
+                    "handoff_ready": False,
+                    "status": "lock_not_held",
+                    "error_code": "lock_not_acquired",
+                    "draining": True,
+                    "owner_lock_held": False,
+                    "error": "Lost .alphaengine.owner.lock before writing handoff receipt.",
+                }
+
+            # Step 4: persist handoff receipt atomically (never release lock while write thread runs)
+            receipt = {
+                "operation_id": operation_id,
+                "holder": lock_mod.OWNER_LEGACY_BRIDGE,
+                "holder_pid": os.getpid(),
+                "sealed": True,
+                "wal_checkpoint_busy": 0,
+                "usage_synced": bool(sync_res.get("usage_synced", True)),
+                "sealed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            await lock_mod.run_thread_uninterruptible(
+                lock_mod.write_handoff_receipt_atomic, cache_db, receipt
+            )
+            self._alphaengine_last_receipt = receipt
+            self._alphaengine_handoff_ready = True
+            return 200, {
+                "ok": True,
+                "handoff_ready": True,
+                "status": "handoff_ready",
+                "draining": True,
+                "owner_lock_held": self._alphaengine_lock_held(),
+                "inflight": int(self._alphaengine_inflight),
+                "alphaengine_bg_tasks": self._alphaengine_bg_tasks_count(),
+                "alphaengine_active_write_threads": self._alphaengine_active_write_threads(),
+                "tmp_files_count": self._count_alphaengine_tmp_files(),
+                **receipt,
+            }
 
     def _effective_capability_env(self) -> dict[str, str]:
         base = dict(getattr(self.cfg, "capability_env", {}) or {})
@@ -8698,25 +8536,57 @@ class ResearchDataBridge:
 
     def _resolve_research_host_token(self) -> str:
         env = self._effective_capability_env()
-        return str(env.get("DALTON_RESEARCH_HOST_TOKEN") or "").strip()
+        tok = str(env.get("DALTON_RESEARCH_HOST_TOKEN") or "").strip()
+        if tok:
+            return tok
+        env_path = getattr(self.cfg, "env_path", None)
+        if isinstance(env_path, Path):
+            return str(_read_env_file_dict(env_path).get("DALTON_RESEARCH_HOST_TOKEN") or "").strip()
+        return ""
 
     def _resolve_research_admin_token(self) -> str:
         env = self._effective_capability_env()
-        return str(env.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+        tok = str(env.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+        if tok:
+            return tok
+        env_path = getattr(self.cfg, "env_path", None)
+        if isinstance(env_path, Path):
+            return str(_read_env_file_dict(env_path).get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+        return ""
 
     def _is_research_host_forwarding_active(self) -> bool:
         return bool(self._resolve_research_host_url())
 
     @staticmethod
-    def _research_host_connector_for_route(tool_name: str, route: str) -> str | None:
-        if tool_name != "research":
-            return None
+    def _research_host_connector_for_route(
+        tool_name: str,
+        route: str,
+        *,
+        mcp_mode: str = "full",
+    ) -> str | None:
         cleaned = str(route or "").strip().lower()
-        return RESEARCH_HOST_FORWARD_ROUTES.get(cleaned)
+        if tool_name == "research":
+            b3_conn = RESEARCH_HOST_FORWARD_ROUTES.get(cleaned)
+            if b3_conn is not None:
+                return b3_conn
+        if mcp_mode == "forward_migrated":
+            return BATCH4_EXTRA_FORWARD_ROUTES.get((str(tool_name or "").strip().lower(), cleaned))
+        return None
 
-    def _should_forward_route_to_research_host(self, tool_name: str, route: str) -> bool:
-        if self._research_host_connector_for_route(tool_name, route) is None:
+    def _should_forward_route_to_research_host(
+        self,
+        tool_name: str,
+        route: str,
+        *,
+        mcp_mode: str | None = None,
+    ) -> bool:
+        eff_mode = self._bridge_mcp_mode() if mcp_mode is None else mcp_mode
+        if eff_mode not in ("full", "forward_migrated"):
             return False
+        if self._research_host_connector_for_route(tool_name, route, mcp_mode=eff_mode) is None:
+            return False
+        if eff_mode == "forward_migrated":
+            return True
         return self._is_research_host_forwarding_active()
 
     def _get_research_host_concurrency(self) -> _FairConcurrencyLimiter:
@@ -8748,43 +8618,107 @@ class ResearchDataBridge:
         eff_timeout: int,
         *,
         online_all_sources: tuple[str, ...] = (),
+        tool_name_hint: str = "research",
     ) -> tuple[str, str, dict[str, Any]]:
-        """Map a legacy ``research(route=...)`` call to ``(connector_id, tool_name, arguments)``."""
+        """Map a legacy `tools/call` route/op/args to `(connector_id, tool_name, arguments)`."""
         cleaned_route = str(route or "").strip().lower()
-        connector_id = RESEARCH_HOST_FORWARD_ROUTES[cleaned_route]
-        fwd_args: dict[str, Any] = {
+        cleaned_tool = str(tool_name_hint or "research").strip().lower()
+        op_clean = str(operation or "").strip().lower()
+
+        if cleaned_route in RESEARCH_HOST_FORWARD_ROUTES:
+            connector_id = RESEARCH_HOST_FORWARD_ROUTES[cleaned_route]
+            fwd_args: dict[str, Any] = {
+                k: v
+                for k, v in call_args.items()
+                if k not in ("route", "operation", "action", "timeout", "mode")
+                and v is not None
+            }
+            if cleaned_route == "guidepoint":
+                tool_name = operation or "search_library"
+                fwd_args["timeout"] = int(eff_timeout)
+            elif cleaned_route == "sales-mail":
+                tool_name = "sales_mail"
+                fwd_args["operation"] = operation or "search"
+            else:
+                tool_name = operation or "search"
+            if (
+                cleaned_route == "all"
+                and tool_name == "search"
+                and online_all_sources
+                and isinstance(fwd_args.get("params"), dict)
+            ):
+                raw_sources = fwd_args["params"].get("sources")
+                if isinstance(raw_sources, list) and raw_sources:
+                    cleaned_sources = [
+                        str(s).strip() for s in raw_sources if isinstance(s, str) and str(s).strip()
+                    ]
+                    if cleaned_sources and all(
+                        s in _LOCAL_LIBRARY_SOURCE_IDS for s in cleaned_sources
+                    ):
+                        expanded = list(
+                            dict.fromkeys([*cleaned_sources, *online_all_sources])
+                        )
+                        fwd_args["params"] = {**fwd_args["params"], "sources": expanded}
+            return connector_id, tool_name, fwd_args
+
+        # Batch 4 extra host routes (forwarded under `forward_migrated`)
+        connector_id = BATCH4_EXTRA_FORWARD_ROUTES[(cleaned_tool, cleaned_route)]
+        fwd_b4: dict[str, Any] = {
             k: v
             for k, v in call_args.items()
-            if k not in ("route", "operation", "action", "timeout", "mode")
-            and v is not None
+            if k not in ("route", "operation", "mode") and v is not None
         }
-        if cleaned_route == "guidepoint":
-            tool_name = operation or "search_library"
-            fwd_args["timeout"] = int(eff_timeout)
-        elif cleaned_route == "sales-mail":
-            tool_name = "sales_mail"
-            fwd_args["operation"] = operation or "search"
-        else:
-            tool_name = operation or "search"
-        if (
-            cleaned_route == "all"
-            and tool_name == "search"
-            and online_all_sources
-            and isinstance(fwd_args.get("params"), dict)
-        ):
-            raw_sources = fwd_args["params"].get("sources")
-            if isinstance(raw_sources, list) and raw_sources:
-                cleaned_sources = [
-                    str(s).strip() for s in raw_sources if isinstance(s, str) and str(s).strip()
-                ]
-                if cleaned_sources and all(
-                    s in _LOCAL_LIBRARY_SOURCE_IDS for s in cleaned_sources
-                ):
-                    expanded = list(
-                        dict.fromkeys([*cleaned_sources, *online_all_sources])
-                    )
-                    fwd_args["params"] = {**fwd_args["params"], "sources": expanded}
-        return connector_id, tool_name, fwd_args
+        fwd_b4["timeout"] = int(eff_timeout)
+
+        if cleaned_route == "alphaengine":
+            return connector_id, (op_clean or "search_library"), fwd_b4
+        if cleaned_route == "transcript":
+            return connector_id, "transcript", fwd_b4
+        if cleaned_route == "tmeet":
+            fwd_b4["operation"] = op_clean or "auth_status"
+            return connector_id, "tmeet", fwd_b4
+        if cleaned_route == "gcal":
+            fwd_b4["operation"] = op_clean or "list_events"
+            return connector_id, "gcal", fwd_b4
+        if cleaned_route == "estimates":
+            return connector_id, "consensus", fwd_b4
+        if cleaned_route == "cn-hk":
+            cnhk_op_map = {
+                "filings": "filings",
+                "list-filings": "filings",
+                "list_filings": "filings",
+                "list": "filings",
+                "ask": "ask",
+                "qa": "ask",
+                "query": "ask",
+                "search": "ask",
+                "quote": "quote",
+                "price": "quote",
+            }
+            return connector_id, cnhk_op_map.get(op_clean, op_clean or "filings"), fwd_b4
+        if cleaned_route == "market-regime":
+            mr_op_map = {
+                "snapshot": "snapshot",
+                "us_topbottom": "us_topbottom",
+                "us-topbottom": "us_topbottom",
+                "topbottom": "us_topbottom",
+                "crowding": "crowding",
+                "cn_leverage": "cn_leverage",
+                "cn-leverage": "cn_leverage",
+                "leverage": "cn_leverage",
+            }
+            return connector_id, mr_op_map.get(op_clean, op_clean or "snapshot"), fwd_b4
+
+        # Community routes (`xueqiu`, `employee`, `last30days`, `x-timeline`)
+        default_comm_op = {
+            "xueqiu": "posts",
+            "employee": "blind",
+            "last30days": "search",
+            "x-timeline": "tweets",
+        }[cleaned_route]
+        fwd_b4["operation"] = op_clean or default_comm_op
+        comm_tool = "x_timeline" if cleaned_route == "x-timeline" else cleaned_route
+        return connector_id, comm_tool, fwd_b4
 
     def _load_legacy_route_entry(self, route: str) -> dict[str, Any]:
         """Load the legacy ``config/data_sources.json`` route entry (including hidden routes)."""
@@ -8980,6 +8914,10 @@ class ResearchDataBridge:
         ``guidepoint``, and ``source_status`` on federated ``route='all'`` searches.
         """
         cleaned_route = str(route or "").strip().lower()
+        if cleaned_route not in RESEARCH_HOST_FORWARD_ROUTES:
+            # Batch 4 connectors (`alphaengine`, `transcript`, `tmeet`, `gcal`, `estimates`,
+            # `cn-hk`, `market-regime`, community 4 routes) already emit their canonical envelope.
+            return dict(payload)
         route_entry = self._load_legacy_route_entry(cleaned_route)
         eff_op = operation or (
             "search_library" if cleaned_route == "guidepoint" else "search"
@@ -9294,16 +9232,55 @@ class ResearchDataBridge:
         remaining_budget_s: float,
         raw_caller_token: str | None,
         corr_id: str,
+        is_controlled_probe: bool = False,
+        tool_name_hint: str = "research",
     ) -> dict[str, Any]:
-        """Transparently forward a migrated ``research`` route to ``dalton-research-host`` (:8951).
+        """Transparently forward a migrated MCP route to ``dalton-research-host`` (:8951).
 
         Never falls back to legacy local execution when ``research-host`` is unavailable.
         """
         import httpx
 
+        cleaned_route = str(route or "").strip().lower()
+        cleaned_op = str(operation or "").strip().lower()
+        if cleaned_route == "guidepoint" and cleaned_op not in ("", "search_library", "search", "query"):
+            self._record_forwarded_call_metric(
+                cleaned_route, ok=False, is_probe=is_controlled_probe
+            )
+            return self._wrap_research_host_mcp_reply(
+                req_id,
+                {
+                    "ok": False,
+                    "status": "unsupported_operation",
+                    "error_code": "unsupported_operation",
+                    "accepted_operations": ["search_library"],
+                    "connector": "guidepoint",
+                    "error": (
+                        f"Guidepoint connector does not support operation '{operation}'; "
+                        "only 'search_library' is supported."
+                    ),
+                },
+                is_error=True,
+            )
+
         base_url = self._resolve_research_host_url()
+        if not base_url:
+            self._record_forwarded_call_metric(
+                cleaned_route, ok=False, is_probe=is_controlled_probe, is_5xx=True
+            )
+            return self._wrap_research_host_mcp_reply(
+                req_id,
+                {
+                    "ok": False,
+                    "status": "config_error",
+                    "error_code": "research_host_url_missing",
+                    "connector": cleaned_route,
+                    "error": "DALTON_RESEARCH_HOST_URL is not configured for research-host forwarding.",
+                },
+                is_error=True,
+            )
         online_all_sources: list[str] = []
-        if str(route or "").strip().lower() == "all":
+        if cleaned_route == "all":
             if not self._is_route_capability_disabled("alphaengine"):
                 online_all_sources.append("alphaengine")
             if not self._is_route_capability_disabled("guidepoint"):
@@ -9314,6 +9291,7 @@ class ResearchDataBridge:
             call_args,
             eff_timeout,
             online_all_sources=tuple(online_all_sources),
+            tool_name_hint=tool_name_hint,
         )
         url = f"{base_url}/mcp/{connector_id}"
         host_token = self._resolve_research_host_token()
@@ -9328,6 +9306,8 @@ class ResearchDataBridge:
         if caller_tok:
             headers["X-Dalton-Caller-Scope"] = "per-request"
             headers["X-Dalton-Caller-Token"] = caller_tok
+        if is_controlled_probe:
+            headers["X-Dalton-Ops-Controlled-Probe"] = "1"
 
         rpc_body = {
             "jsonrpc": "2.0",
@@ -9343,6 +9323,9 @@ class ResearchDataBridge:
                 timeout_s=remaining_budget_s,
             )
         except (asyncio.TimeoutError, httpx.TimeoutException):
+            self._record_forwarded_call_metric(
+                cleaned_route, ok=False, is_probe=is_controlled_probe, is_timeout=True
+            )
             logger.warning(
                 "research-host forward timeout corr=%s connector=%s route=%s tool=%s timeout_s=%d",
                 corr_id,
@@ -9365,6 +9348,9 @@ class ResearchDataBridge:
                 is_error=True,
             )
         except (httpx.HTTPError, OSError) as exc:
+            self._record_forwarded_call_metric(
+                cleaned_route, ok=False, is_probe=is_controlled_probe, is_5xx=True
+            )
             logger.warning(
                 "research-host forward unavailable corr=%s connector=%s route=%s err=%s",
                 corr_id,
@@ -9406,9 +9392,15 @@ class ResearchDataBridge:
                     payload=payload,
                 )
                 reply_is_err = is_err or (restored.get("ok") is False)
+                st_low = str(restored.get("status") or "").strip().lower()
+                ec_low = str(restored.get("error_code") or "").strip().lower()
+                is_to = st_low == "timeout" or ec_low in ("timeout", "upstream_timeout", "research_host_timeout")
                 if not extra_blocks and not reply_is_err:
                     img_block, img_err = self._load_research_host_image_block(restored)
                     if img_err is not None:
+                        self._record_forwarded_call_metric(
+                            cleaned_route, ok=False, is_probe=is_controlled_probe
+                        )
                         return self._wrap_research_host_mcp_reply(
                             req_id,
                             {
@@ -9422,12 +9414,21 @@ class ResearchDataBridge:
                         )
                     if img_block is not None:
                         extra_blocks = [img_block]
+                self._record_forwarded_call_metric(
+                    cleaned_route,
+                    ok=not reply_is_err,
+                    is_probe=is_controlled_probe,
+                    is_timeout=is_to,
+                )
                 return self._wrap_research_host_mcp_reply(
                     req_id,
                     restored,
                     is_error=reply_is_err,
                     extra_content_blocks=extra_blocks or None,
                 )
+            self._record_forwarded_call_metric(
+                cleaned_route, ok=False, is_probe=is_controlled_probe, is_5xx=True
+            )
             return self._wrap_research_host_mcp_reply(
                 req_id,
                 {
@@ -9444,6 +9445,9 @@ class ResearchDataBridge:
             )
 
         if status_code == 401:
+            self._record_forwarded_call_metric(
+                cleaned_route, ok=False, is_probe=is_controlled_probe
+            )
             return self._wrap_research_host_mcp_reply(
                 req_id,
                 {
@@ -9462,6 +9466,12 @@ class ResearchDataBridge:
 
         payload_err, _is_err, rpc_err = self._extract_research_host_mcp_payload(parsed_body)
         if status_code in (403, 503) and payload_err is not None:
+            self._record_forwarded_call_metric(
+                cleaned_route,
+                ok=False,
+                is_probe=is_controlled_probe,
+                is_5xx=(status_code >= 500),
+            )
             out_err = dict(payload_err)
             out_err["ok"] = False
             out_err.setdefault("connector", connector_id)
@@ -9495,6 +9505,12 @@ class ResearchDataBridge:
             raw_txt = str(getattr(resp, "text", "") or "").strip()
             if raw_txt:
                 detail = sanitize_stderr_text(raw_txt, max_len=200)
+        self._record_forwarded_call_metric(
+            cleaned_route,
+            ok=False,
+            is_probe=is_controlled_probe,
+            is_5xx=(status_code >= 500),
+        )
         err_payload: dict[str, Any] = {
             "ok": False,
             "status": "upstream_error" if status_code >= 500 else "error",
@@ -9513,14 +9529,33 @@ class ResearchDataBridge:
         self,
         target_name: str,
         body: dict[str, Any],
+        *,
+        is_controlled_probe: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         """Forward ``/wiki/ingest`` or ``/sales-notes/ingest`` to ``dalton-research-host``."""
         import httpx
 
         base_url = self._resolve_research_host_url()
         rh_target = RESEARCH_HOST_FORWARD_INGEST_TARGETS[target_name]
+        if not base_url:
+            self._record_forwarded_ingest_metric(
+                target_name, ok=False, is_probe=is_controlled_probe, is_5xx=True
+            )
+            return 503, {
+                "ok": False,
+                "status": "config_error",
+                "error_code": "research_host_url_missing",
+                "connector": rh_target,
+                "error": (
+                    f"research-host ingest '{rh_target}' unavailable: "
+                    "DALTON_RESEARCH_HOST_URL is not configured."
+                ),
+            }
         admin_token = self._resolve_research_admin_token()
         if not admin_token:
+            self._record_forwarded_ingest_metric(
+                target_name, ok=False, is_probe=is_controlled_probe, is_5xx=True
+            )
             return 503, {
                 "ok": False,
                 "status": "config_error",
@@ -9538,6 +9573,8 @@ class ResearchDataBridge:
             "Authorization": f"Bearer {admin_token}",
             "X-Dalton-Research-Admin-Token": admin_token,
         }
+        if is_controlled_probe:
+            headers["X-Dalton-Ops-Controlled-Probe"] = "1"
         timeout_s = float(
             getattr(self.cfg, "wiki_ingest_timeout_s", WIKI_INGEST_TIMEOUT_S)
             or WIKI_INGEST_TIMEOUT_S
@@ -9551,6 +9588,9 @@ class ResearchDataBridge:
                 timeout_s=timeout_s,
             )
         except (asyncio.TimeoutError, httpx.TimeoutException):
+            self._record_forwarded_ingest_metric(
+                target_name, ok=False, is_probe=is_controlled_probe, is_timeout=True, is_5xx=True
+            )
             return 504, {
                 "ok": False,
                 "status": "timeout",
@@ -9561,6 +9601,9 @@ class ResearchDataBridge:
                 ),
             }
         except (httpx.HTTPError, OSError) as exc:
+            self._record_forwarded_ingest_metric(
+                target_name, ok=False, is_probe=is_controlled_probe, is_5xx=True
+            )
             return 502, {
                 "ok": False,
                 "status": "upstream_unavailable",
@@ -9590,8 +9633,22 @@ class ResearchDataBridge:
                         if raw_msg
                         else f"research-host ingest '{rh_target}' returned HTTP {status_code}"
                     )
+            is_ok = status_code < 400 and bool(out.get("ok", True))
+            self._record_forwarded_ingest_metric(
+                target_name,
+                ok=is_ok,
+                is_probe=is_controlled_probe,
+                is_5xx=(status_code >= 500),
+            )
             return status_code, out
-        return (status_code if status_code >= 400 else 502), {
+        eff_code = status_code if status_code >= 400 else 502
+        self._record_forwarded_ingest_metric(
+            target_name,
+            ok=False,
+            is_probe=is_controlled_probe,
+            is_5xx=(eff_code >= 500),
+        )
+        return eff_code, {
             "ok": False,
             "status": "upstream_error",
             "error_code": "research_host_invalid_response",
@@ -9837,6 +9894,11 @@ class ResearchDataBridge:
 
     async def get_filtered_tools(self) -> list[dict[str, Any]]:
         """Fetch `tools/list` from `researchdata_mcp.py` and strip handoff routes."""
+        mcp_mode = self._bridge_mcp_mode()
+        if mcp_mode in ("conflict", "none"):
+            return []
+        if mcp_mode == "discord_only":
+            return [copy.deepcopy(_DISCORD_ONLY_STATIC_TOOL)]
         await self.ensure_initialized()
         rh_forward_active = self._is_research_host_forwarding_active()
         if (
@@ -10442,7 +10504,15 @@ class ResearchDataBridge:
                 )
                 log_dir = parent / "alphaengine_search_queries"
             q_logger = _ae_cache.AlphaEngineTeamQueryLogger(
-                log_dir, today_fn=lambda: _bridge_today()
+                log_dir,
+                today_fn=lambda: _bridge_today(),
+                lock_check_fn=lambda: (
+                    (not bool(getattr(self, "_alphaengine_ownership_initialized", False)))
+                    or self._alphaengine_lock_held()
+                ),
+                sealed_check_fn=lambda: bool(
+                    self._alphaengine_cache is not None and self._alphaengine_cache.sealed
+                ),
             )
             self._ae_query_logger = q_logger
         return q_logger
@@ -10631,8 +10701,7 @@ class ResearchDataBridge:
             self._concurrency = limiter
         return limiter
 
-    async def close(self) -> None:
-        """Cancel and await pending shared tasks, shut down ASR manager cleanly, and release ``.owner.lock``."""
+    async def _cancel_alphaengine_pending_tasks(self) -> None:
         inflight = getattr(self, "_inflight_searches", None)
         runners = getattr(self, "_singleflight_runners", None)
         tasks_by_id: dict[int, asyncio.Task[Any]] = {}
@@ -10647,6 +10716,23 @@ class ResearchDataBridge:
                 store.clear()
         if tasks_by_id:
             await asyncio.gather(*tasks_by_id.values(), return_exceptions=True)
+
+    async def close(self) -> None:
+        """Stop AlphaEngine admission, drain management ops & write threads, shut down ASR, and release locks."""
+        lock_mod = _load_alphaengine_lock_module()
+
+        def _stop_ae_admission() -> None:
+            self._alphaengine_draining = True
+            self._alphaengine_standby = True
+
+        await lock_mod.drain_and_release_alphaengine_owner_lock(
+            stop_admission=_stop_ae_admission,
+            cancel_pending_tasks=self._cancel_alphaengine_pending_tasks,
+            mgmt_lock=getattr(self, "_alphaengine_handoff_lock", None),
+            active_write_threads_fn=self._alphaengine_active_write_threads,
+            bg_tasks_fn=self._alphaengine_bg_tasks_count,
+            release_lock=self.release_alphaengine_owner_lock,
+        )
 
         asr_mgr = getattr(self, "_asr_mgr_instance", None)
         if asr_mgr is not None:
@@ -11454,8 +11540,9 @@ class ResearchDataBridge:
 
         async def _leader_runner() -> dict[str, Any]:
             try:
-                degraded = False
-                if not plan.fresh:
+                bypass_cache = bool(getattr(self, "_alphaengine_cache_bypass", False))
+                degraded = bypass_cache
+                if not plan.fresh and not bypass_cache:
                     hit, degraded = await cache.get(
                         plan.cache_key,
                         plan.base_key,
@@ -11659,8 +11746,66 @@ class ResearchDataBridge:
         is_automation: bool | None = None,
         caller_bucket: _CallerBucket | None = None,
         queue_stats: dict[str, int] | None = None,
+        _already_admitted: bool = False,
     ) -> dict[str, Any]:
         """Run the parallel `route='alphaengine'` search via the shared cache layer and normalize its result or failure state."""
+        if _already_admitted:
+            return await self._run_alphaengine_fanout_admitted(
+                req_id,
+                ae_args,
+                ae_budget_s,
+                caller_identity=caller_identity,
+                limit_clamped=limit_clamped,
+                cancel_ctx=cancel_ctx,
+                caller_key=caller_key,
+                caller_display=caller_display,
+                is_automation=is_automation,
+                caller_bucket=caller_bucket,
+                queue_stats=queue_stats,
+            )
+        try:
+            async with self._admit_alphaengine_request():
+                return await self._run_alphaengine_fanout_admitted(
+                    req_id,
+                    ae_args,
+                    ae_budget_s,
+                    caller_identity=caller_identity,
+                    limit_clamped=limit_clamped,
+                    cancel_ctx=cancel_ctx,
+                    caller_key=caller_key,
+                    caller_display=caller_display,
+                    is_automation=is_automation,
+                    caller_bucket=caller_bucket,
+                    queue_stats=queue_stats,
+                )
+        except _AlphaEngineRequestDenied as denied:
+            return {
+                "ok": False,
+                "status": denied.status,
+                "error_code": denied.error_code,
+                "route": "alphaengine",
+                "reason": denied.error,
+                "count": 0,
+                "results": [],
+                "raw_payload": None,
+                "upstream_called": False,
+            }
+
+    async def _run_alphaengine_fanout_admitted(
+        self,
+        req_id: Any,
+        ae_args: dict[str, Any],
+        ae_budget_s: float,
+        *,
+        caller_identity: dict[str, str] | None = None,
+        limit_clamped: list[int] | None = None,
+        cancel_ctx: dict[str, Any] | None = None,
+        caller_key: str | None = None,
+        caller_display: str | None = None,
+        is_automation: bool | None = None,
+        caller_bucket: _CallerBucket | None = None,
+        queue_stats: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
         ae_timeout = int(ae_args.get("timeout") or FANOUT_ALPHAENGINE_TIMEOUT_S)
         eff_ae_budget_s = max(0.1, float(ae_budget_s))
         shared_budget_s = eff_ae_budget_s
@@ -12517,90 +12662,13 @@ class ResearchDataBridge:
 
     @staticmethod
     def _alphaengine_usage_op(operation: str) -> str:
-        op_clean = str(operation or "").strip()
-        return {
-            "search_library": "search",
-            "transcript": "search",
-            "list_filters": "search",
-            "list_recording_tasks": "search",
-            "get_document_info": "meta",
-            "list_attachments": "meta",
-            "get_recording_status": "meta",
-            "get_recording_task": "meta",
-            "get_document": "read",
-            "auth_status": "status",
-        }.get(op_clean, op_clean or "call")
+        return _legacy_shared.alphaengine_usage_op(operation)
 
     @staticmethod
     def _extract_alphaengine_usage_count(
         operation: str, payload: dict[str, Any]
     ) -> int:
-        if not isinstance(payload, dict) or not bool(payload.get("ok")):
-            return 0
-        op_clean = str(operation or "search_library").strip()
-        if op_clean == "transcript":
-            return len(_extract_transcript_candidates(payload))
-        inner = (
-            payload.get("data")
-            if isinstance(payload.get("data"), dict)
-            else payload
-        )
-        sc = source_identity._unwrap_mcp_proxy_payload(inner)
-        if not isinstance(sc, dict):
-            sc = {}
-        if op_clean in ("search_library", "list_recording_tasks", ""):
-            ret_val = sc.get("returned")
-            if isinstance(ret_val, int) and not isinstance(ret_val, bool):
-                return max(0, ret_val)
-            if isinstance(sc.get("results"), list):
-                return len(sc["results"])
-            if isinstance(payload.get("result_count"), int) and not isinstance(payload.get("result_count"), bool):
-                return max(0, payload["result_count"])
-            if isinstance(payload.get("results"), list):
-                return len(payload["results"])
-            return 0
-        if op_clean == "list_attachments":
-            att_cnt = sc.get("attachment_count")
-            if isinstance(att_cnt, int) and not isinstance(att_cnt, bool):
-                return max(0, att_cnt)
-            if isinstance(sc.get("attachments"), list):
-                return len(sc["attachments"])
-            if isinstance(payload.get("attachments"), list):
-                return len(payload["attachments"])
-            return 0
-        if op_clean == "list_filters":
-            ret_val = sc.get("returned")
-            if isinstance(ret_val, int) and not isinstance(ret_val, bool):
-                return max(0, ret_val)
-            for list_key in (
-                "categories",
-                "document_types",
-                "companies",
-                "industries",
-                "sources",
-                "watchlist_groups",
-                "stocks",
-                "regions",
-                "items",
-                "results",
-            ):
-                if isinstance(sc.get(list_key), list):
-                    return len(sc[list_key])
-                if isinstance(payload.get(list_key), list):
-                    return len(payload[list_key])
-            cnt_val = sc.get("count")
-            if isinstance(cnt_val, int) and not isinstance(cnt_val, bool):
-                return max(0, cnt_val)
-            return 0
-        if op_clean in (
-            "get_document",
-            "get_document_info",
-            "get_recording_status",
-            "get_recording_task",
-            "auth_status",
-        ):
-            return 1
-        return 0
+        return _legacy_shared.extract_alphaengine_usage_count(operation, payload)
 
     async def _record_alphaengine_usage(
         self,
@@ -12620,90 +12688,55 @@ class ResearchDataBridge:
         breaker_open: bool = False,
         first_open: bool | None = None,
     ) -> None:
-        args = arguments if isinstance(arguments, dict) else {}
-        params = args.get("params") if isinstance(args.get("params"), dict) else {}
-        query = str(args.get("query") or params.get("query") or "").strip()
-        raw_doc_id = str(params.get("doc_id") or args.get("document") or "")
-        doc_id = _normalize_alphaengine_doc_id(raw_doc_id).strip() if raw_doc_id.strip() else ""
-        op_raw = str(operation or "").strip()
-        op_code = self._alphaengine_usage_op(op_raw)
-        op_category_zh = {
-            "search": "检索",
-            "meta": "元数据",
-            "read": "read",
-            "status": "状态",
-        }.get(op_code, op_code)
-        eff_date_from = (
-            str(date_from).strip()
-            if date_from is not None
-            else str(
-                args.get("start")
-                or params.get("date_from")
-                or params.get("start_date")
-                or params.get("start")
-                or ""
-            ).strip()
+        entry = _legacy_shared.build_alphaengine_usage_entry(
+            operation=operation,
+            arguments=arguments,
+            ok=ok,
+            error_category=error_category,
+            count=count,
+            caller=caller,
+            cache=cache,
+            upstream=upstream,
+            date_from=date_from,
+            date_to=date_to,
+            pages_scanned=pages_scanned,
+            breaker_tripped=breaker_tripped,
+            breaker_open=breaker_open,
+            first_open=first_open,
         )
-        eff_date_to = (
-            str(date_to).strip()
-            if date_to is not None
-            else str(
-                args.get("end")
-                or params.get("date_to")
-                or params.get("end_date")
-                or params.get("end")
-                or ""
-            ).strip()
-        )
-        entry: dict[str, Any] = {
-            "ts": datetime.now(timezone.utc).isoformat(),
-            "op": op_code,
-            "operation": op_raw or "search_library",
-            "op_category": op_category_zh,
-            "query_sha256_12": (
-                hashlib.sha256(query.encode("utf-8")).hexdigest()[:12] if query else ""
-            ),
-            "doc_id": doc_id,
-            "count": max(0, int(count)) if isinstance(count, int) else 0,
-            "ok": bool(ok),
-            "error_category": str(error_category or "").strip(),
-            "user": str((caller or {}).get("user") or ""),
-            "workspace": str((caller or {}).get("workspace") or ""),
-            "thread": str((caller or {}).get("thread") or ""),
-            "cache": str(cache or ""),
-            "upstream": bool(upstream),
-            "date_from": eff_date_from,
-            "date_to": eff_date_to,
-        }
-        if pages_scanned is not None and isinstance(pages_scanned, int) and not isinstance(pages_scanned, bool):
-            entry["pages_scanned"] = pages_scanned
-        if breaker_tripped:
-            entry["breaker_tripped"] = True
-        if breaker_open:
-            entry["breaker_open"] = True
-        if first_open is not None:
-            entry["first_open"] = bool(first_open)
-        if op_code == "read" or op_raw == "get_document":
-            entry["content_field"] = str(params.get("content_field") or "auto").strip()
-            off_parsed = _parse_int_param(params.get("offset"))
-            entry["offset"] = max(0, int(off_parsed)) if off_parsed is not None else 0
-        if params.get("roadshow_id") is not None and str(params.get("roadshow_id")).strip():
-            entry["roadshow_id"] = str(params.get("roadshow_id")).strip()
         async with self._usage_lock:
+            def _write_jsonl_sync() -> None:
+                with self._usage_jsonl_write_lock:
+                    self._usage_jsonl_write_threads += 1
+                try:
+                    if not self._alphaengine_can_write():
+                        return
+                    cache_obj = getattr(self, "_alphaengine_cache", None)
+                    if cache_obj is not None and bool(getattr(cache_obj, "sealed", False)):
+                        return
+                    usage_file = self.cfg.alphaengine_usage_file
+                    usage_file.parent.mkdir(parents=True, exist_ok=True)
+                    if usage_file.is_file() and (
+                        usage_file.stat().st_size >= self._ALPHAENGINE_USAGE_MAX_BYTES
+                    ):
+                        rotated = usage_file.with_suffix(usage_file.suffix + ".1")
+                        try:
+                            rotated.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        usage_file.replace(rotated)
+                    with usage_file.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                finally:
+                    with self._usage_jsonl_write_lock:
+                        self._usage_jsonl_write_threads = max(
+                            0, self._usage_jsonl_write_threads - 1
+                        )
+
             try:
-                usage_file = self.cfg.alphaengine_usage_file
-                usage_file.parent.mkdir(parents=True, exist_ok=True)
-                if usage_file.is_file() and (
-                    usage_file.stat().st_size >= self._ALPHAENGINE_USAGE_MAX_BYTES
-                ):
-                    rotated = usage_file.with_suffix(usage_file.suffix + ".1")
-                    try:
-                        rotated.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    usage_file.replace(rotated)
-                with usage_file.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                await asyncio.to_thread(_write_jsonl_sync)
             except Exception as exc:
                 logger.warning(
                     "Failed to append alphaengine usage ledger entry: %s",
@@ -12736,51 +12769,14 @@ class ResearchDataBridge:
 
     def _build_community_subprocess_env(self, *, allow_firecrawl: bool = False) -> dict[str, str]:
         """Build subprocess environment with CLAUDECODE/CLAUDE_CODE_*, bridge tokens, Feishu/gateway, and ASR/TOS credentials stripped and optional proxy applied."""
-        extra_env: dict[str, str] = {}
-        allow_keys: tuple[str, ...] = ()
-        if allow_firecrawl:
-            env_path = getattr(self.cfg, "env_path", None)
-            env_file_vars = _read_env_file_dict(env_path) if isinstance(env_path, Path) else {}
-            fc_key = (
-                env_file_vars.get("FIRECRAWL_API_KEY", "").strip()
-                or os.environ.get("FIRECRAWL_API_KEY", "").strip()
-            )
-            if fc_key:
-                extra_env["FIRECRAWL_API_KEY"] = fc_key
-            allow_keys = ("FIRECRAWL_API_KEY",)
-        env: dict[str, str] = {
-            k: v
-            for k, v in bridge_subprocess_env.build_nonarchive_subprocess_env(
-                os.environ,
-                extra_env=extra_env,
-                allow_keys=allow_keys,
-            ).items()
-            if k != "CLAUDECODE" and not k.startswith("CLAUDE_CODE_")
-        }
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        env["LAST30DAYS_ALLOW_ENGINE_PLAN"] = "1"
-        env["FROM_BROWSER"] = "off"
-        existing_excl = env.get("EXCLUDE_SOURCES", "").strip()
-        excl_parts = [p.strip() for p in existing_excl.split(",") if p.strip()]
-        if "reddit" not in [p.lower() for p in excl_parts]:
-            excl_parts.append("reddit")
-        env["EXCLUDE_SOURCES"] = ",".join(excl_parts)
-        has_proxy = any(
-            bool(env.get(pk, "").strip())
-            for pk in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")
+        env_path = getattr(self.cfg, "env_path", None)
+        env_files = (env_path,) if isinstance(env_path, Path) else ()
+        return _legacy_shared.build_community_subprocess_env(
+            os.environ,
+            allow_firecrawl=allow_firecrawl,
+            env_files=env_files,
+            fallback_proxy=str(getattr(self.cfg, "subprocess_proxy", "") or ""),
         )
-        if not has_proxy:
-            proxy = (
-                self.cfg.subprocess_proxy
-                or os.environ.get("DALTON_BRIDGE_SUBPROCESS_PROXY", "")
-            ).strip()
-            if proxy:
-                env["http_proxy"] = proxy
-                env["https_proxy"] = proxy
-                env["HTTP_PROXY"] = proxy
-                env["HTTPS_PROXY"] = proxy
-                env["ALL_PROXY"] = proxy
-        return env
 
     def _xreach_proxy_args(self) -> list[str]:
         """Return an explicit `--proxy <url>` argv suffix mirroring the bridge subprocess env.
@@ -12982,16 +12978,7 @@ class ResearchDataBridge:
         return payload
 
     def _tmeet_reject_extras(self, operation: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
-        action = arguments.get("action")
-        action_text = action.strip() if isinstance(action, str) else None
-        allowed = _tmeet_allowed_keys(operation, action_text)
-        unknown = sorted(
-            key for key, value in arguments.items() if value is not None and key not in allowed
-        )
-        if not unknown:
-            return None
-        hint = f"本操作不接受参数 {unknown}。请只传该 operation 允许的字段。"
-        return _tmeet_param_error(hint, error_code="unknown_parameters", error=hint)
+        return _legacy_shared.tmeet_reject_extras(operation, arguments)
 
     async def _tmeet_auth(self, bin_path: str, timeout_s: float) -> dict[str, Any]:
         _returncode, stdout_bytes, stderr_bytes = await self._exec_tmeet(
@@ -13000,31 +12987,7 @@ class ResearchDataBridge:
         )
         stdout_text = stdout_bytes.decode("utf-8", errors="replace")
         stderr_text = stderr_bytes.decode("utf-8", errors="replace")
-        combined = f"{stdout_text}\n{stderr_text}"
-        if _TMEET_NOT_LOGGED_RE.search(combined):
-            return _tmeet_failure("not_logged_in", "not_logged_in", _TMEET_HINT_LOGIN, "权限或额度")
-        if "unknown command" in combined.lower():
-            return _tmeet_failure(
-                "cli_contract_changed",
-                "cli_contract_changed",
-                _TMEET_HINT_CONTRACT,
-                "上游不可用",
-            )
-        if _TMEET_LOGGED_IN_RE.search(combined):
-            return {
-                "ok": True,
-                "status": "ok",
-                "data": {
-                    "logged_in": True,
-                    "refresh_token_days_left": _tmeet_refresh_days(combined),
-                },
-            }
-        return _tmeet_failure(
-            "cli_contract_changed",
-            "cli_contract_changed",
-            _TMEET_HINT_CONTRACT,
-            "上游不可用",
-        )
+        return _legacy_shared.tmeet_parse_auth_status(stdout_text, stderr_text)
 
     async def _tmeet_search(
         self,
@@ -13180,23 +13143,14 @@ class ResearchDataBridge:
         returncode, stdout_bytes, stderr_bytes = await self._exec_tmeet(argv, timeout_s)
         stdout_text = stdout_bytes.decode("utf-8", errors="replace")
         stderr_text = stderr_bytes.decode("utf-8", errors="replace")
-        parsed = _tmeet_parse_json(stdout_text) if returncode == 0 else None
-        if not isinstance(parsed, dict) or not _tmeet_content_ok(parsed, action):
-            failure = _tmeet_cli_text_failure(stdout_text, stderr_text) if not isinstance(parsed, dict) else None
-            if failure is not None:
-                return failure
-            return _tmeet_failure(
-                "cli_contract_changed",
-                "cli_contract_changed",
-                _TMEET_HINT_CONTRACT,
-                "上游不可用",
-                stderr=None if isinstance(parsed, dict) else (sanitize_stderr_text(stderr_text) or None),
-            )
-        if action in ("minutes", "todos"):
-            data = _tmeet_minutes_view(parsed, action=action, record_file_id=record_file_id)
-        else:
-            data = _tmeet_paragraph_view(parsed, action=action, record_file_id=record_file_id)
-        return {"ok": True, "status": "ok", "data": data}
+        return _legacy_shared.tmeet_parse_content_result(
+            returncode,
+            stdout_text,
+            stderr_text,
+            action=action,
+            record_file_id=record_file_id,
+            sanitize_stderr_fn=sanitize_stderr_text,
+        )
 
     async def _tmeet_run(
         self,
@@ -13582,6 +13536,13 @@ class ResearchDataBridge:
         Also supports admin-only ``get_event`` read-back for Probe ① Stage B2 cross-channel
         verification using the running bridge's own ``gws_bin`` and restricted subprocess env.
         """
+        if self._bridge_mcp_mode() == "conflict":
+            return 503, {
+                "ok": False,
+                "status": "cutover_mode_conflict",
+                "error_code": "cutover_mode_conflict",
+                "error": "Bridge MCP cutover configuration is conflicting (cutover_mode_conflict).",
+            }
         operation = str(body.get("operation") or "").strip()
         if operation not in ("list_events", "insert_event", "delete_event", "health_check", "get_event"):
             return 400, {"ok": False, "error": "Unsupported tracker calendar operation."}
@@ -13676,6 +13637,13 @@ class ResearchDataBridge:
 
     async def handle_tracker_calendar_runtime_info(self) -> tuple[int, dict[str, Any]]:
         """Admin-only read-only runtime info for migration probes (actual gws account, calendar ID, backend, research_home)."""
+        if self._bridge_mcp_mode() == "conflict":
+            return 503, {
+                "ok": False,
+                "status": "cutover_mode_conflict",
+                "error_code": "cutover_mode_conflict",
+                "error": "Bridge MCP cutover configuration is conflicting (cutover_mode_conflict).",
+            }
         gcal_backend = os.environ.get("DALTON_GCAL_BACKEND", "").strip().lower() or "legacy_gws"
         calendar_id = os.environ.get("DALTON_GCAL_CALENDAR_ID", "").strip()
         host_gws_account = await self._resolve_bridge_gws_account()
@@ -14229,58 +14197,13 @@ class ResearchDataBridge:
             ]
 
         if route == "last30days":
-            allowed_keys = {"route", "operation", "query", "days", "quick", "plan"}
-            extra = set(clean_args.keys()) - allowed_keys
-            if extra:
-                raise ValueError(
-                    f"Unsupported parameters for last30days: {sorted(extra)}. Accepted parameters: {sorted(allowed_keys)}"
-                )
-            raw_op = clean_args.get("operation")
-            if raw_op is not None:
-                if not isinstance(raw_op, str) or raw_op.strip() not in ("", "search"):
-                    raise ValueError(
-                        f"last30days operation must be 'search' or omitted. Accepted parameters: {sorted(allowed_keys)}"
-                    )
-            query = _validate_clean_text(
-                clean_args.get("query"), field_name="query", max_len=300
+            return _legacy_shared.build_last30days_cmd(
+                clean_args,
+                python_bin=str(self.cfg.last30days_python),
+                script_path=self.cfg.last30days_script,
+                cache_dir=self.cfg.cache_dir,
+                plan_file=plan_file,
             )
-            norm_query = " ".join(query.lower().split())
-            if (
-                norm_query in _LAST30DAYS_FORBIDDEN_QUERY_COMMANDS
-                or norm_query.startswith(_LAST30DAYS_FORBIDDEN_QUERY_PREFIXES)
-            ):
-                raise ValueError(
-                    f"Maintenance command '{query}' is not allowed for last30days"
-                )
-            days = _validate_int_range(
-                clean_args.get("days"),
-                field_name="days",
-                min_val=1,
-                max_val=30,
-                default=30,
-            )
-            quick = clean_args.get("quick")
-            if quick is not None and not isinstance(quick, bool):
-                raise ValueError("quick must be a boolean")
-            cmd = [
-                str(self.cfg.last30days_python),
-                str(self.cfg.last30days_script),
-                query,
-                "--days",
-                str(days),
-            ]
-            if quick is True:
-                cmd.append("--quick")
-            if plan_file is not None:
-                cmd.extend(["--plan", str(plan_file.resolve())])
-            # The engine's default memory dir is ~/Documents/Last30Days. Under launchd that folder is
-            # TCC-protected, so the engine's first scandir blocks forever on a permission prompt no one
-            # can see (observed 2026-10-22: 600 s timeout with no socket open). Keep it in our cache.
-            save_dir = self.cfg.cache_dir / "last30days-memory"
-            save_dir.mkdir(parents=True, exist_ok=True)
-            cmd.extend(["--save-dir", str(save_dir)])
-            cmd.append("--emit=json")
-            return cmd
 
         if route == "x-timeline":
             # `params` is not supported on x-timeline; `start`/`end`/`limit` are normalized to `since`/`until`/`count`.
@@ -15004,45 +14927,7 @@ class ResearchDataBridge:
         self, path: Path
     ) -> tuple[str, list[dict[str, str]] | None, str | None]:
         """Read and parse a CSV file synchronously with in-process `(mtime_ns, size)` caching."""
-        try:
-            st = path.stat()
-        except FileNotFoundError:
-            return ("source_missing", None, f"Source file not found: {path.name}")
-        except OSError as exc:
-            return ("source_missing", None, f"Cannot access {path.name}: {type(exc).__name__}")
-        if not path.is_file():
-            return ("source_missing", None, f"Not a regular file: {path.name}")
-
-        cache_key = f"csv:{path}"
-        cached = self._file_cache.get(cache_key)
-        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            return ("ok", cached[2], None)
-
-        try:
-            raw_text = path.read_text(encoding="utf-8")
-            lines = [ln for ln in raw_text.splitlines() if ln.strip()]
-            if not lines:
-                return ("invalid_source", None, f"Empty CSV in {path.name}")
-            reader = csv.DictReader(lines)
-            if not reader.fieldnames or "date" not in reader.fieldnames:
-                return ("invalid_source", None, f"Invalid CSV header in {path.name}")
-            rows: list[dict[str, str]] = []
-            for r in reader:
-                if not isinstance(r, dict) or None in r:
-                    return ("invalid_source", None, f"Malformed CSV row in {path.name}")
-                if not str(r.get("date") or "").strip():
-                    return ("invalid_source", None, f"Missing date value in {path.name}")
-                rows.append({str(k): str(v or "") for k, v in r.items() if k is not None})
-        except FileNotFoundError:
-            return ("source_missing", None, f"Source file not found: {path.name}")
-        except Exception as exc:
-            return ("invalid_source", None, f"Failed to parse CSV in {path.name}: {type(exc).__name__}")
-
-        if not rows:
-            return ("invalid_source", None, f"No data rows in {path.name}")
-
-        self._file_cache[cache_key] = (st.st_mtime_ns, st.st_size, rows)
-        return ("ok", rows, None)
+        return _legacy_shared.read_market_regime_csv_sync(path, file_cache=self._file_cache)
 
     def _build_market_regime_sync(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """Build the `macro(route='market-regime')` response synchronously (called via `asyncio.to_thread`)."""
@@ -15390,6 +15275,74 @@ class ResearchDataBridge:
         caller_identity: dict[str, str] | None = None,
         conn_id: str | None = None,
         raw_caller_token: str | None = None,
+        is_controlled_probe: bool | None = None,
+        request_timeout_ms: str | None = None,
+    ) -> dict[str, Any]:
+        """Serve one JSON-RPC ``tools/call`` and record route-level short-observation metrics."""
+        raw_args = params.get("arguments")
+        raw_arguments: dict[str, Any] = (
+            dict(raw_args) if isinstance(raw_args, dict) else {}
+        )
+        eff_probe = (
+            bool(_current_controlled_probe.get()) or self._is_controlled_probe()
+            if is_controlled_probe is None
+            else bool(is_controlled_probe)
+        )
+        metric_ctx: dict[str, Any] = {
+            "forwarded": False,
+            "route": str(raw_arguments.get("route") or params.get("name") or "unknown").strip().lower(),
+            "local_ae_admitted": False,
+        }
+        try:
+            reply = await self._handle_tools_call_inner(
+                req_id,
+                params,
+                caller_identity=caller_identity,
+                conn_id=conn_id,
+                raw_caller_token=raw_caller_token,
+                is_controlled_probe=eff_probe,
+                request_timeout_ms=request_timeout_ms,
+                metric_ctx=metric_ctx,
+            )
+        finally:
+            if metric_ctx.get("local_ae_admitted"):
+                self._alphaengine_inflight = max(
+                    0, int(getattr(self, "_alphaengine_inflight", 1)) - 1
+                )
+        if not metric_ctx.get("forwarded"):
+            route_key = str(metric_ctx.get("route") or "unknown").strip().lower() or "unknown"
+            payload_m, is_err_m, _rpc_err_m = self._extract_research_host_mcp_payload(reply)
+            if isinstance(payload_m, dict):
+                ok_m = bool(payload_m.get("ok", not is_err_m)) and not is_err_m
+                st_m = str(payload_m.get("status") or "").strip().lower()
+                ec_m = str(payload_m.get("error_code") or "").strip().lower()
+                http_m = payload_m.get("http_status")
+                is_to_m = st_m == "timeout" or ec_m in ("timeout", "upstream_timeout")
+                is_5xx_m = isinstance(http_m, int) and http_m >= 500
+            else:
+                ok_m = not is_err_m
+                is_to_m = False
+                is_5xx_m = False
+            self._record_route_metric(
+                route_key,
+                ok=ok_m,
+                is_probe=eff_probe,
+                is_timeout=is_to_m,
+                is_5xx=is_5xx_m,
+            )
+        return reply
+
+    async def _handle_tools_call_inner(
+        self,
+        req_id: Any,
+        params: dict[str, Any],
+        *,
+        caller_identity: dict[str, str] | None = None,
+        conn_id: str | None = None,
+        raw_caller_token: str | None = None,
+        is_controlled_probe: bool = False,
+        request_timeout_ms: str | None = None,
+        metric_ctx: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Serve one JSON-RPC ``tools/call``.
 
@@ -15402,11 +15355,109 @@ class ResearchDataBridge:
         raw_arguments: dict[str, Any] = (
             dict(raw_args) if isinstance(raw_args, dict) else {}
         )
+        eff_probe = bool(is_controlled_probe)
+        eff_timeout_ms = (
+            _current_request_timeout_ms.get()
+            if request_timeout_ms is None
+            else request_timeout_ms
+        )
+        mcp_mode = self._bridge_mcp_mode()
+        raw_route = str(raw_arguments.get("route") or "").strip()
+
+        # Fail-closed on cutover control key conflict (or Core mode): never enter normal dispatch.
+        if mcp_mode in ("conflict", "none"):
+            err_conflict: dict[str, Any] = {
+                "_declared_sources": [],
+                "_sources": [],
+                "ok": False,
+                "status": "cutover_mode_conflict",
+                "error_code": "cutover_mode_conflict",
+                "http_status": 503,
+                "error": (
+                    "Bridge connector cutover control keys are in conflict (or unsupported profile); "
+                    "refusing all MCP routes."
+                ),
+            }
+            return self._make_tool_result_response(req_id, err_conflict, is_error=True)
+
+        # Batch 4 exit contract: `discord_only` serves ONLY `research(route="discord-history")`
+        if mcp_mode == "discord_only":
+            if tool_name == "research" and raw_route == "discord-history":
+                if self._is_route_capability_disabled("discord-history"):
+                    return self._make_capability_disabled_response(
+                        req_id,
+                        tool_name,
+                        "discord-history",
+                        str(raw_arguments.get("operation") or ""),
+                        {},
+                        "Route 'discord-history' is disabled by deployment capability configuration.",
+                    )
+            else:
+                known_routes = (
+                    set(_ALL_HOST_FORWARD_ROUTE_TO_CONNECTOR.keys())
+                    | set(_BRIDGE_STDIO_MIGRATED_ROUTES)
+                    | set(ROUTE_CONTRACT_SPECS.keys())
+                    | set(BRIDGE_COMMUNITY_ROUTES)
+                )
+                is_known = (tool_name == "catalog") or (raw_route in known_routes)
+                if raw_route in _ALL_HOST_FORWARD_ROUTE_TO_CONNECTOR:
+                    migrated_to = f"dalton-research-host /mcp/{_ALL_HOST_FORWARD_ROUTE_TO_CONNECTOR[raw_route]}"
+                elif raw_route in _BRIDGE_STDIO_MIGRATED_ROUTES:
+                    migrated_to = "public_stdio_connector"
+                elif tool_name == "catalog":
+                    migrated_to = "dalton-research-host /mcp/*"
+                else:
+                    migrated_to = ""
+                err_disc_only: dict[str, Any] = {
+                    "_declared_sources": [],
+                    "_sources": [],
+                    "ok": False,
+                    "status": "route_migrated" if is_known else "invalid_arguments",
+                    "error_code": "bridge_mcp_discord_only",
+                    "error_category": "参数错误",
+                    "accepted_routes": ["discord-history"],
+                    "error": (
+                        f"Bridge MCP is in discord_only mode; only research(route='discord-history') is accepted (got tool='{tool_name}', route='{raw_route}')."
+                    ),
+                }
+                if migrated_to:
+                    err_disc_only["migrated_to"] = migrated_to
+                return self._make_tool_result_response(
+                    req_id, err_disc_only, is_error=True
+                )
+
+        # Batch 4 transition mode: reject catalog and public stdio routes BEFORE legacy arg validation
+        if mcp_mode == "forward_migrated":
+            if tool_name == "catalog":
+                err_cat_mig: dict[str, Any] = {
+                    "_declared_sources": [],
+                    "_sources": [],
+                    "ok": False,
+                    "status": "route_migrated",
+                    "error_code": "route_migrated",
+                    "migrated_to": "dalton-research-host /mcp/*",
+                    "error": "Tool 'catalog' is not forwarded in forward_migrated mode.",
+                }
+                return self._make_tool_result_response(req_id, err_cat_mig, is_error=True)
+            if raw_route in _BRIDGE_STDIO_MIGRATED_ROUTES:
+                err_stdio_mig: dict[str, Any] = {
+                    "_declared_sources": [],
+                    "_sources": [],
+                    "ok": False,
+                    "status": "route_migrated",
+                    "error_code": "route_migrated",
+                    "migrated_to": "public_stdio_connector",
+                    "error": f"Route '{raw_route}' has migrated to public stdio connector and is not forwarded.",
+                }
+                return self._make_tool_result_response(req_id, err_stdio_mig, is_error=True)
+
         arguments, norm_params_view, validation_err = _normalize_and_validate_call_args(
             tool_name, raw_arguments
         )
         route = str(arguments.get("route") or "").strip()
         operation = str(arguments.get("operation") or "").strip()
+        if metric_ctx is not None and route:
+            metric_ctx["route"] = route.lower()
         # SEC observability: one correlation id per bridge request, threaded
         # through every line this request logs (tools/call result, timeout,
         # sec_call_*), plus how many stdio attempts the request made.
@@ -15440,12 +15491,18 @@ class ResearchDataBridge:
         if validation_err is not None:
             return self._make_tool_result_response(req_id, validation_err, is_error=True)
 
-        # Route `catalog` first so `catalog(route=...)` works for all routes (including community and market-regime)
+        # Route `catalog` first so `catalog(route=...)` works for all routes (including community and market-regime).
+        # Unified forwarding (lane 120): forwards the 7 Batch 3b routes in `b3b_steady` (`full`)
+        # and all 18 host routes in `b4_forwarding` (`forward_migrated`).
         forward_to_research_host = (
             tool_name != "catalog"
             and bool(route)
-            and self._should_forward_route_to_research_host(tool_name, route)
+            and self._should_forward_route_to_research_host(
+                tool_name, route, mcp_mode=mcp_mode
+            )
         )
+        if forward_to_research_host and metric_ctx is not None:
+            metric_ctx["forwarded"] = True
         if tool_name == "catalog":
             if route and route not in ROUTE_CONTRACT_SPECS:
                 err_cat: dict[str, Any] = {
@@ -15563,7 +15620,7 @@ class ResearchDataBridge:
                 return self._make_tool_result_response(req_id, err_route, is_error=True)
 
         eff_timeout = self.compute_timeout(tool_name, arguments)
-        if tool_name != "catalog" and (
+        if not forward_to_research_host and tool_name != "catalog" and (
             tool_name == "community" or route in BRIDGE_COMMUNITY_ROUTES
         ):
             if tool_name not in ("community", "") or route not in BRIDGE_COMMUNITY_ROUTES:
@@ -15589,9 +15646,9 @@ class ResearchDataBridge:
                 eff_timeout,
                 caller_display=caller_display,
             )
-        if tool_name == "research" and route == "tmeet":
+        if not forward_to_research_host and tool_name == "research" and route == "tmeet":
             return await self._handle_tmeet_call(req_id, arguments, eff_timeout)
-        if tool_name == "research" and route == "gcal":
+        if not forward_to_research_host and tool_name == "research" and route == "gcal":
             return await self._handle_gcal_call(
                 req_id,
                 arguments,
@@ -16068,17 +16125,83 @@ class ResearchDataBridge:
         direct_date_to: str = ""
         direct_upstream_arguments: dict[str, Any] | None = None
         eff_ae_op = operation or "search_library"
+        is_local_ae_direct = (
+            not forward_to_research_host
+            and tool_name != "catalog"
+            and route in ("alphaengine", "transcript")
+        )
         is_cached_direct = (
-            tool_name == "research"
+            is_local_ae_direct
+            and tool_name == "research"
             and (
                 (route == "alphaengine" and eff_ae_op == "search_library")
                 or route == "transcript"
             )
         )
 
+        # Unified AlphaEngine admission + inflight counting across direct calls (cached & non-cached).
+        if is_local_ae_direct:
+            if bool(getattr(self, "_alphaengine_draining", False)):
+                return self._make_tool_result_response(
+                    req_id,
+                    {
+                        "_declared_sources": [],
+                        "_sources": [],
+                        "ok": False,
+                        "status": "draining",
+                        "error_code": "service_draining",
+                        "http_status": 503,
+                        "error": "AlphaEngine is draining for handoff; retry shortly.",
+                    },
+                    is_error=True,
+                )
+            if bool(getattr(self, "_alphaengine_recovery_failed", False)):
+                return self._make_tool_result_response(
+                    req_id,
+                    {
+                        "_declared_sources": [],
+                        "_sources": [],
+                        "ok": False,
+                        "status": "recovery_failed",
+                        "error_code": "wal_recovery_failed",
+                        "http_status": 503,
+                        "error": "AlphaEngine WAL recovery failed; service is unavailable.",
+                    },
+                    is_error=True,
+                )
+            if bool(getattr(self, "_alphaengine_standby", False)) or (
+                bool(getattr(self, "_alphaengine_ownership_initialized", False))
+                and not bool(getattr(self, "_alphaengine_cache_bypass", False))
+                and not self._alphaengine_lock_held()
+            ):
+                return self._make_tool_result_response(
+                    req_id,
+                    {
+                        "_declared_sources": [],
+                        "_sources": [],
+                        "ok": False,
+                        "status": "standby",
+                        "error_code": "lock_not_acquired",
+                        "http_status": 503,
+                        "error": "AlphaEngine on legacy bridge is in standby (lock_not_acquired).",
+                    },
+                    is_error=True,
+                )
+            self._alphaengine_inflight = int(getattr(self, "_alphaengine_inflight", 0)) + 1
+            if metric_ctx is not None:
+                metric_ctx["local_ae_admitted"] = True
+
         t0 = time.monotonic()
-        deadline_mono = t0 + float(eff_timeout)
-        deadline_epoch_ms = int((time.time() + float(eff_timeout)) * 1000)
+        effective_budget_s = float(eff_timeout)
+        if eff_timeout_ms:
+            try:
+                hdr_budget_s = float(str(eff_timeout_ms).strip()) / 1000.0
+                if hdr_budget_s > 0.0:
+                    effective_budget_s = min(effective_budget_s, hdr_budget_s)
+            except (TypeError, ValueError):
+                pass
+        deadline_mono = t0 + effective_budget_s
+        deadline_epoch_ms = int((time.time() + effective_budget_s) * 1000)
         _deadline_tok = _current_deadline_epoch_ms.set(deadline_epoch_ms)
         test_delay_s = self.cfg.resolve_test_delay_s()
         direct_cancel_ctx: dict[str, Any] = {}
@@ -16103,28 +16226,33 @@ class ResearchDataBridge:
                     ]
                 else:
                     connector_id = (
-                        self._research_host_connector_for_route(tool_name, route)
+                        self._research_host_connector_for_route(
+                            tool_name, route, mcp_mode=mcp_mode
+                        )
                         or route
                     )
                     try:
+                        rem_before_q = deadline_mono - time.monotonic()
+                        if rem_before_q <= 0.0:
+                            raise asyncio.TimeoutError()
                         async with self._get_research_host_concurrency().acquire_call(
                             caller_key,
                             caller_display,
                             is_automation=is_automation,
-                            timeout_s=float(eff_timeout),
+                            timeout_s=rem_before_q,
                             stats=call_queue_stats,
                         ):
                             if test_delay_s > 0.0:
-                                rem_delay = max(
-                                    0.1, float(eff_timeout) - (time.monotonic() - t0)
-                                )
+                                rem_delay = deadline_mono - time.monotonic()
+                                if rem_delay <= 0.0:
+                                    raise asyncio.TimeoutError()
                                 await asyncio.wait_for(
                                     asyncio.sleep(test_delay_s),
                                     timeout=rem_delay,
                                 )
-                            remaining_budget_s = max(
-                                0.1, deadline_mono - time.monotonic()
-                            )
+                            remaining_budget_s = deadline_mono - time.monotonic()
+                            if remaining_budget_s <= 0.0:
+                                raise asyncio.TimeoutError()
                             rh_reply = await self._forward_research_host_mcp(
                                 req_id=req_id,
                                 route=route,
@@ -16134,9 +16262,14 @@ class ResearchDataBridge:
                                 remaining_budget_s=remaining_budget_s,
                                 raw_caller_token=raw_caller_token,
                                 corr_id=corr_id,
+                                is_controlled_probe=eff_probe,
+                                tool_name_hint=tool_name,
                             )
                             resps = [rh_reply]
                     except asyncio.TimeoutError:
+                        self._record_forwarded_call_metric(
+                            route, ok=False, is_probe=eff_probe, is_timeout=True
+                        )
                         resps = [
                             self._wrap_research_host_mcp_reply(
                                 req_id,
@@ -16318,6 +16451,54 @@ class ResearchDataBridge:
                 local_task: asyncio.Task[list[dict[str, Any]]] | None = (
                     asyncio.create_task(_run_local_all()) if local_enabled else None
                 )
+                ae_denied_outcome: dict[str, Any] | None = None
+                if ae_args is not None:
+                    if bool(getattr(self, "_alphaengine_draining", False)):
+                        ae_denied_outcome = {
+                            "ok": False,
+                            "status": "draining",
+                            "error_code": "service_draining",
+                            "route": "alphaengine",
+                            "reason": "AlphaEngine is draining for handoff; retry shortly.",
+                            "count": 0,
+                            "results": [],
+                            "raw_payload": None,
+                            "upstream_called": False,
+                        }
+                    elif bool(getattr(self, "_alphaengine_recovery_failed", False)):
+                        ae_denied_outcome = {
+                            "ok": False,
+                            "status": "recovery_failed",
+                            "error_code": "wal_recovery_failed",
+                            "route": "alphaengine",
+                            "reason": "AlphaEngine WAL recovery failed; service is unavailable.",
+                            "count": 0,
+                            "results": [],
+                            "raw_payload": None,
+                            "upstream_called": False,
+                        }
+                    elif bool(getattr(self, "_alphaengine_standby", False)) or (
+                        bool(getattr(self, "_alphaengine_ownership_initialized", False))
+                        and not bool(getattr(self, "_alphaengine_cache_bypass", False))
+                        and not self._alphaengine_lock_held()
+                    ):
+                        ae_denied_outcome = {
+                            "ok": False,
+                            "status": "standby",
+                            "error_code": "lock_not_acquired",
+                            "route": "alphaengine",
+                            "reason": "AlphaEngine on legacy bridge is in standby (lock_not_acquired).",
+                            "count": 0,
+                            "results": [],
+                            "raw_payload": None,
+                            "upstream_called": False,
+                        }
+                    else:
+                        # Single admission covers BOTH upstream fanout leg AND post-fanout disk writes
+                        # (query log, usage ledger, SQLite cache hit updates); released in handle_tools_call finally.
+                        self._alphaengine_inflight = int(getattr(self, "_alphaengine_inflight", 0)) + 1
+                        if metric_ctx is not None:
+                            metric_ctx["local_ae_admitted"] = True
                 ae_task = (
                     asyncio.create_task(
                         self._run_alphaengine_fanout(
@@ -16331,9 +16512,10 @@ class ResearchDataBridge:
                             caller_display=caller_display,
                             is_automation=is_automation,
                             queue_stats=ae_q_stats,
+                            _already_admitted=True,
                         )
                     )
-                    if ae_args is not None
+                    if ae_args is not None and ae_denied_outcome is None
                     else None
                 )
                 gp_task: asyncio.Task[dict[str, Any]] | None = (
@@ -16512,7 +16694,9 @@ class ResearchDataBridge:
                     else:
                         resps = local_task.result()
 
-                    if ae_task is None:
+                    if ae_denied_outcome is not None:
+                        ae_outcome = ae_denied_outcome
+                    elif ae_task is None:
                         ae_outcome = None
                     elif ae_task in timed_out_tasks:
                         ae_reason = (
@@ -17273,7 +17457,8 @@ class ResearchDataBridge:
                     # Track AlphaEngine get_document quota usage (only after unwrapping/status classification)
                     doc_first_open: bool | None = None
                     if (
-                        route == "alphaengine"
+                        not forward_to_research_host
+                        and route == "alphaengine"
                         and operation == "get_document"
                         and bool(payload.get("ok"))
                     ):
@@ -17296,12 +17481,21 @@ class ResearchDataBridge:
                             ) or arguments.get("document")
                             if raw_p_doc:
                                 doc_id_read = _normalize_alphaengine_doc_id(raw_p_doc).strip()
-                        doc_first_open = await self._get_alphaengine_search_cache().record_doc_read(
-                            doc_id_read
-                        )
-                        await self._record_alphaengine_get_doc(
-                            chars, first_open=doc_first_open
-                        )
+                        if self._alphaengine_can_write():
+                            try:
+                                doc_first_open, _usage_snap = await self._get_alphaengine_search_cache().record_doc_read_and_publish(
+                                    doc_id_read,
+                                    chars,
+                                    self.cfg.usage_file,
+                                )
+                            except Exception as exc:
+                                if self._alphaengine_strict_ownership_required():
+                                    raise
+                                logger.warning(
+                                    "AlphaEngine get_document usage ledger publish skipped in b3b_steady degraded mode (%s)",
+                                    type(exc).__name__,
+                                )
+                                doc_first_open = None
 
                     # Soft company-search / repeat-query reminder & team-scope query text log
                     if is_cached_direct:
@@ -17337,7 +17531,7 @@ class ResearchDataBridge:
                     # direct route, transcript, and the route='all' fan-out leg each.
                     # Unwrapping and error classification run first so ok,
                     # error_category, and structuredContent count are accurate.
-                    if route == "alphaengine":
+                    if not forward_to_research_host and route == "alphaengine":
                         eff_op_for_usage = operation or "search_library"
                         ae_search_pages = (
                             _extract_alphaengine_pages_fetched(payload)
@@ -17366,7 +17560,7 @@ class ResearchDataBridge:
                             breaker_open=direct_breaker_open if is_cached_direct else False,
                             first_open=doc_first_open if eff_op_for_usage == "get_document" else None,
                         )
-                    elif tool_name == "research" and route == "transcript":
+                    elif not forward_to_research_host and tool_name == "research" and route == "transcript":
                         tr_cov = _extract_transcript_coverage(payload)
                         tr_pages = (
                             tr_cov.get("pages_scanned")
@@ -17396,7 +17590,13 @@ class ResearchDataBridge:
                             breaker_tripped=direct_breaker_tripped,
                             breaker_open=direct_breaker_open,
                         )
-                    if ae_outcome is not None and ae_args is not None:
+                    if (
+                        not forward_to_research_host
+                        and ae_outcome is not None
+                        and ae_args is not None
+                        and str(ae_outcome.get("status") or "") not in ("draining", "standby", "recovery_failed")
+                    ):
+                        # Still covered by the single `local_ae_admitted` admission acquired before launching `ae_task`.
                         ae_ok = bool(ae_outcome.get("ok"))
                         ae_reason = str(ae_outcome.get("reason") or "")
                         ae_bc = ae_outcome.get("_bridge_cache")
@@ -19399,7 +19599,12 @@ class ResearchDataBridge:
             }
         return parsed
 
-    async def handle_wiki_ingest(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    async def handle_wiki_ingest(
+        self,
+        body: dict[str, Any],
+        *,
+        is_controlled_probe: bool | None = None,
+    ) -> tuple[int, dict[str, Any]]:
         """Handle `POST /wiki/ingest` (admin token only) to validate, preview, or ingest into company-wiki.
 
         Writes run one at a time (the bridge is one process): target
@@ -19415,6 +19620,21 @@ class ResearchDataBridge:
                 "error_code": "service_draining",
                 "error": "Bridge is draining; retry shortly.",
             }
+        mcp_mode = self._bridge_mcp_mode()
+        if mcp_mode in ("conflict", "none"):
+            return 503, {
+                "ok": False,
+                "status": "cutover_mode_conflict",
+                "error_code": "cutover_mode_conflict",
+                "error": "Bridge connector cutover control keys are in conflict; refusing /wiki/ingest.",
+            }
+        if mcp_mode == "discord_only":
+            return 410, {
+                "ok": False,
+                "status": "route_migrated",
+                "error_code": "route_migrated",
+                "error": "Endpoint /wiki/ingest has migrated to dalton-research-host /ingest/wiki.",
+            }
         if self._is_route_capability_disabled("company-wiki"):
             return 403, {
                 "ok": False,
@@ -19422,9 +19642,20 @@ class ResearchDataBridge:
                 "error_code": "capability_disabled",
                 "error": "Endpoint /wiki/ingest is disabled by deployment capability configuration.",
             }
+        eff_probe = (
+            bool(_current_controlled_probe.get()) or self._is_controlled_probe()
+            if is_controlled_probe is None
+            else bool(is_controlled_probe)
+        )
+        if mcp_mode == "forward_migrated":
+            return await self._forward_research_host_ingest(
+                "wiki", body, is_controlled_probe=eff_probe
+            )
         if self._is_ingest_migrated("wiki"):
             if self._is_research_host_forwarding_active():
-                return await self._forward_research_host_ingest("wiki", body)
+                return await self._forward_research_host_ingest(
+                    "wiki", body, is_controlled_probe=eff_probe
+                )
             return 410, {
                 "ok": False,
                 "status": "route_migrated",
@@ -20428,7 +20659,12 @@ class ResearchDataBridge:
             return None
         return None
 
-    async def handle_sales_notes_ingest(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    async def handle_sales_notes_ingest(
+        self,
+        body: dict[str, Any],
+        *,
+        is_controlled_probe: bool | None = None,
+    ) -> tuple[int, dict[str, Any]]:
         """Handle `POST /sales-notes/ingest` (admin token only): sell-side material into sales notes.
 
         The host-side twin of `/wiki/ingest`, aimed at OpenClaw's
@@ -20444,6 +20680,21 @@ class ResearchDataBridge:
                 "error_code": "service_draining",
                 "error": "Bridge is draining; retry shortly.",
             }
+        mcp_mode = self._bridge_mcp_mode()
+        if mcp_mode in ("conflict", "none"):
+            return 503, {
+                "ok": False,
+                "status": "cutover_mode_conflict",
+                "error_code": "cutover_mode_conflict",
+                "error": "Bridge connector cutover control keys are in conflict; refusing /sales-notes/ingest.",
+            }
+        if mcp_mode == "discord_only":
+            return 410, {
+                "ok": False,
+                "status": "route_migrated",
+                "error_code": "route_migrated",
+                "error": "Endpoint /sales-notes/ingest has migrated to dalton-research-host /ingest/sales-notes.",
+            }
         if self._is_route_capability_disabled("sales-notes"):
             return 403, {
                 "ok": False,
@@ -20451,9 +20702,20 @@ class ResearchDataBridge:
                 "error_code": "capability_disabled",
                 "error": "Endpoint /sales-notes/ingest is disabled by deployment capability configuration.",
             }
+        eff_probe = (
+            bool(_current_controlled_probe.get()) or self._is_controlled_probe()
+            if is_controlled_probe is None
+            else bool(is_controlled_probe)
+        )
+        if mcp_mode == "forward_migrated":
+            return await self._forward_research_host_ingest(
+                "sales-notes", body, is_controlled_probe=eff_probe
+            )
         if self._is_ingest_migrated("sales-notes"):
             if self._is_research_host_forwarding_active():
-                return await self._forward_research_host_ingest("sales-notes", body)
+                return await self._forward_research_host_ingest(
+                    "sales-notes", body, is_controlled_probe=eff_probe
+                )
             return 410, {
                 "ok": False,
                 "status": "route_migrated",
@@ -28160,7 +28422,8 @@ async def _handle_client(
 
         # Route 1: GET /healthz
         if method == "GET" and path == "/healthz":
-            if bridge.server_version == "unknown":
+            mcp_mode = bridge._bridge_mcp_mode()
+            if bridge.server_version == "unknown" and mcp_mode != "discord_only":
                 try:
                     await bridge.ensure_initialized()
                 except Exception as exc:
@@ -28172,10 +28435,15 @@ async def _handle_client(
             conc_snap = bridge._get_concurrency().status_snapshot()
             rh_limiter = getattr(bridge, "_research_host_concurrency", None)
             rh_snap = rh_limiter.status_snapshot() if rh_limiter is not None else {}
+            is_conflict = mcp_mode == "conflict"
+            is_draining = bool(getattr(bridge, "_research_draining", False))
             health_payload = {
-                "ok": not bool(getattr(bridge, "_research_draining", False)),
-                "status": "draining" if bool(getattr(bridge, "_research_draining", False)) else "ok",
-                "draining": bool(getattr(bridge, "_research_draining", False)),
+                "ok": (not is_draining) and (not is_conflict),
+                "status": "cutover_mode_conflict" if is_conflict else ("draining" if is_draining else "ok"),
+                "draining": is_draining,
+                "boot_id": bridge.boot_id,
+                "metrics_since": bridge.metrics_since,
+                "mcp_mode": mcp_mode,
                 "server_version": bridge.server_version,
                 "max_inflight": bridge.cfg.max_inflight,
                 "max_inflight_per_caller": getattr(bridge.cfg, "max_inflight_per_caller", 2),
@@ -28193,6 +28461,10 @@ async def _handle_client(
                 "caller_budget_s": bridge.cfg.caller_budget_s,
                 "alphaengine_get_document_today": bridge._read_usage_today(),
                 "alphaengine_search_circuit_breaker": bridge._get_ae_search_breaker().snapshot(),
+                "alphaengine": bridge.alphaengine_status_snapshot(),
+                "route_metrics": bridge.route_metrics_snapshot(),
+                "legacy_forwarded_calls_by_route": bridge.legacy_forwarded_calls_snapshot(),
+                "legacy_forwarded_ingests_by_target": bridge.legacy_forwarded_ingests_snapshot(),
                 "xreach": await bridge.probe_xreach_version(),
                 "tmeet": await bridge.probe_tmeet_version(),
                 "asr": bridge.asr_drain_status(),
@@ -28262,7 +28534,11 @@ async def _handle_client(
                 return
 
             if rpc_method == "initialize":
-                init_res = await bridge.ensure_initialized()
+                init_res = (
+                    {"protocolVersion": "2024-11-05"}
+                    if bridge._bridge_mcp_mode() == "discord_only"
+                    else await bridge.ensure_initialized()
+                )
                 offered_proto = str(rpc_params.get("protocolVersion") or "2024-11-05")
                 adopted_proto = (
                     offered_proto
@@ -28357,6 +28633,14 @@ async def _handle_client(
                     and peer[0].strip()
                     else f"sock-{id(writer)}"
                 )
+                _current_controlled_probe.set(
+                    bridge._is_controlled_probe(
+                        headers.get("x-dalton-ops-controlled-probe")
+                    )
+                )
+                _current_request_timeout_ms.set(
+                    headers.get("x-dalton-request-timeout-ms")
+                )
                 reply = await bridge.handle_tools_call(
                     req_id,
                     rpc_params,
@@ -28400,6 +28684,31 @@ async def _handle_client(
                     return
                 status = bridge.set_research_draining(bool(drain_body.get("drain", True)))
                 await _send_http(writer, 200, "OK", status)
+                return
+            await _send_http(writer, 405, "Method Not Allowed", {"error": "Method Not Allowed"})
+            return
+
+        # Route 2c: GET/POST /admin/alphaengine/prepare-handoff (admin token required; §6.5 (3) #3)
+        if path == "/admin/alphaengine/prepare-handoff":
+            if method == "GET":
+                code, payload = await bridge.handle_alphaengine_prepare_handoff("GET", None)
+                await _send_http(writer, code, "OK", payload)
+                return
+            if method == "POST":
+                try:
+                    handoff_body = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+                    if not isinstance(handoff_body, dict):
+                        raise ValueError("Expected JSON object")
+                except Exception:
+                    await _send_http(writer, 400, "Bad Request", {"ok": False, "error": "Parse error"})
+                    return
+                code, payload = await bridge.handle_alphaengine_prepare_handoff("POST", handoff_body)
+                status_label = {
+                    200: "OK",
+                    409: "Conflict",
+                    503: "Service Unavailable",
+                }.get(code, "Internal Server Error")
+                await _send_http(writer, code, status_label, payload)
                 return
             await _send_http(writer, 405, "Method Not Allowed", {"error": "Method Not Allowed"})
             return
@@ -28471,6 +28780,11 @@ async def _handle_client(
             except Exception:
                 await _send_http(writer, 400, "Bad Request", {"ok": False, "error": "Parse error"})
                 return
+            _current_controlled_probe.set(
+                bridge._is_controlled_probe(
+                    headers.get("x-dalton-ops-controlled-probe")
+                )
+            )
             code, payload = await bridge.handle_wiki_ingest(ingest_body)
             status_label = {
                 200: "OK",
@@ -28504,6 +28818,11 @@ async def _handle_client(
             except Exception:
                 await _send_http(writer, 400, "Bad Request", {"ok": False, "error": "Parse error"})
                 return
+            _current_controlled_probe.set(
+                bridge._is_controlled_probe(
+                    headers.get("x-dalton-ops-controlled-probe")
+                )
+            )
             code, payload = await bridge.handle_sales_notes_ingest(sn_body)
             status_label = {
                 200: "OK",
@@ -28930,6 +29249,19 @@ async def _handle_client(
                     {"ok": False, "error": "Method Not Allowed"},
                 )
                 return
+            if bridge._bridge_mcp_mode() == "conflict":
+                await _send_http(
+                    writer,
+                    503,
+                    "Service Unavailable",
+                    {
+                        "ok": False,
+                        "status": "cutover_mode_conflict",
+                        "error_code": "cutover_mode_conflict",
+                        "error": "Bridge MCP cutover configuration is conflicting (cutover_mode_conflict).",
+                    },
+                )
+                return
             code, payload = await bridge.handle_tracker_calendar_runtime_info()
             status_label = {
                 200: "OK",
@@ -28949,6 +29281,19 @@ async def _handle_client(
                     405,
                     "Method Not Allowed",
                     {"ok": False, "error": "Method Not Allowed"},
+                )
+                return
+            if bridge._bridge_mcp_mode() == "conflict":
+                await _send_http(
+                    writer,
+                    503,
+                    "Service Unavailable",
+                    {
+                        "ok": False,
+                        "status": "cutover_mode_conflict",
+                        "error_code": "cutover_mode_conflict",
+                        "error": "Bridge MCP cutover configuration is conflicting (cutover_mode_conflict).",
+                    },
                 )
                 return
             try:
@@ -29088,9 +29433,20 @@ async def main() -> None:
     except Exception as exc:
         logger.warning("Startup host data-task runner recovery warning: %s", type(exc).__name__)
     try:
-        await bridge._get_alphaengine_search_cache().initialize()
+        bridge.initialize_alphaengine_on_startup()
     except Exception as exc:
-        logger.warning("Startup AlphaEngine search cache init warning: %s", type(exc).__name__)
+        if bridge._alphaengine_strict_ownership_required():
+            bridge._alphaengine_standby = True
+            logger.error("ALERT: Startup AlphaEngine ownership/cache init failed (%s); staying in standby", type(exc).__name__)
+        else:
+            bridge._degrade_alphaengine_cache_for_steady(
+                reason=type(exc).__name__,
+                target_owner=bridge._alphaengine_target_owner(),
+            )
+            logger.warning(
+                "Startup AlphaEngine ownership/cache init degraded in b3b_steady (%s); bypassing cache",
+                type(exc).__name__,
+            )
 
     server = await asyncio.start_server(
         lambda r, w: _handle_client(bridge, r, w),

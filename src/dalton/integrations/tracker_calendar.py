@@ -17,7 +17,12 @@ from zoneinfo import ZoneInfo
 import httpx
 from psycopg.rows import dict_row
 
-from src.dalton.capabilities import CapabilityId, has_capability
+from src.dalton.capabilities import (
+    CapabilityId,
+    ConnectorCutoverState,
+    has_capability,
+    resolve_connector_cutover_state,
+)
 from src.dalton.database import user_integrations as integrations_db
 from src.dalton.database.user_integrations import IntegrationStatus
 from src.dalton.database.automation_reports import (
@@ -53,6 +58,8 @@ from src.dalton.services.user_integrations_oauth import (
 from src.dalton.settings import (
     get_dalton_bridge_admin_token,
     get_dalton_bridge_base_url,
+    get_dalton_research_admin_token,
+    get_dalton_research_host_base_url,
     get_tracker_calendar_automation_id,
 )
 from src.server.database.pool import get_db_connection
@@ -1119,27 +1126,59 @@ async def execute_tracker_calendar_legacy_gws(
     eff_timeout: float = 25.0,
     http_client: Any = None,
 ) -> tuple[dict[str, Any], str]:
-    """Forward a tracker calendar call back to the host bridge's ``legacy-gws`` endpoint."""
+    """Forward a tracker calendar call to host `legacy-gws` (`:8951` in Batch 4, `:8960` in b3b_steady/rollback)."""
     assert_no_advisory_lock_held("tracker_calendar.legacy_gws")
-    if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
-        return (
-            _gcal_failure(
-                "capability_disabled",
-                "capability_disabled",
-                "研究数据桥能力未启用。",
-                "上游不可用",
-                data={"calendar_ok": False} if operation == "health_check" else None,
-            ),
-            "",
+    cutover_state = resolve_connector_cutover_state()
+    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+        conflict_payload = _gcal_failure(
+            "cutover_mode_conflict",
+            "cutover_mode_conflict",
+            "研究桥切换配置冲突（DALTON_BATCH4_CONNECTORS_ENABLED 与 DALTON_BRIDGE_MCP_MODE 不一致）。",
+            "上游不可用",
+            data={"calendar_ok": False} if operation == "health_check" else None,
         )
-    base_url = get_dalton_bridge_base_url().rstrip("/")
-    token = get_dalton_bridge_admin_token()
+        conflict_payload["http_status"] = 503
+        return (conflict_payload, "")
+    use_research_host = cutover_state in (
+        ConnectorCutoverState.B4_FORWARDING,
+        ConnectorCutoverState.B4_DISCORD_ONLY,
+    )
+    if use_research_host:
+        if not has_capability(CapabilityId.FUND_AUTOMATIONS):
+            return (
+                _gcal_failure(
+                    "capability_disabled",
+                    "capability_disabled",
+                    "基金自动化能力未启用。",
+                    "上游不可用",
+                    data={"calendar_ok": False} if operation == "health_check" else None,
+                ),
+                "",
+            )
+        base_url = get_dalton_research_host_base_url().rstrip("/")
+        token = get_dalton_research_admin_token()
+        missing_msg = "DALTON_RESEARCH_HOST_URL 或 DALTON_RESEARCH_ADMIN_TOKEN 未配置。"
+    else:
+        if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
+            return (
+                _gcal_failure(
+                    "capability_disabled",
+                    "capability_disabled",
+                    "研究数据桥能力未启用。",
+                    "上游不可用",
+                    data={"calendar_ok": False} if operation == "health_check" else None,
+                ),
+                "",
+            )
+        base_url = get_dalton_bridge_base_url().rstrip("/")
+        token = get_dalton_bridge_admin_token()
+        missing_msg = "DALTON_BRIDGE_URL 或 DALTON_BRIDGE_ADMIN_TOKEN 未配置。"
     if not base_url or not token:
         return (
             _gcal_failure(
                 "bridge_not_configured",
                 "bridge_not_configured",
-                "DALTON_BRIDGE_URL 或 DALTON_BRIDGE_ADMIN_TOKEN 未配置。",
+                missing_msg,
                 "上游不可用",
                 data={"calendar_ok": False} if operation == "health_check" else None,
             ),
@@ -1153,6 +1192,8 @@ async def execute_tracker_calendar_legacy_gws(
         "Authorization": f"Bearer {token}",
         "X-Dalton-Bridge-Token": token,
     }
+    if use_research_host:
+        headers["X-Dalton-Research-Admin-Token"] = token
     body = {
         "operation": operation,
         "arguments": dict(arguments),
@@ -1208,6 +1249,35 @@ async def execute_tracker_calendar_legacy_gws(
             ),
             "",
         )
+
+    if resp.status_code == 503 and isinstance(parsed, Mapping):
+        detail_map = parsed.get("detail") if isinstance(parsed.get("detail"), Mapping) else {}
+        remote_code = str(
+            parsed.get("error_code")
+            or parsed.get("code")
+            or parsed.get("status")
+            or detail_map.get("error_code")
+            or detail_map.get("code")
+            or detail_map.get("status")
+            or ""
+        ).strip()
+        if remote_code == "cutover_mode_conflict":
+            err_msg = str(
+                parsed.get("error")
+                or parsed.get("message")
+                or detail_map.get("message")
+                or detail_map.get("error")
+                or "研究桥切换配置冲突（cutover_mode_conflict），拒绝执行日历回调。"
+            )
+            conflict_payload = _gcal_failure(
+                "cutover_mode_conflict",
+                "cutover_mode_conflict",
+                err_msg,
+                "上游不可用",
+                data={"calendar_ok": False} if operation == "health_check" else None,
+            )
+            conflict_payload["http_status"] = 503
+            return (conflict_payload, "")
 
     if resp.status_code >= 400 or not isinstance(parsed, Mapping):
         err_msg = (

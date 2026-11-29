@@ -474,10 +474,33 @@ async def fetch_bridge_tracker_runtime_info(
     """Query the running researchdata bridge's ``GET /internal/tracker-calendar/runtime-info``."""
     import httpx
 
-    from src.dalton.settings import get_dalton_bridge_admin_token, get_dalton_bridge_base_url
+    from src.dalton.capabilities import ConnectorCutoverState, resolve_connector_cutover_state
+    from src.dalton.settings import (
+        get_dalton_bridge_admin_token,
+        get_dalton_bridge_base_url,
+        get_dalton_research_admin_token,
+        get_dalton_research_host_base_url,
+    )
 
-    base = str(bridge_url or get_dalton_bridge_base_url() or "").strip().rstrip("/")
-    token = str(admin_token or get_dalton_bridge_admin_token() or "").strip()
+    cutover_state = resolve_connector_cutover_state()
+    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+        return None
+    use_research_host = cutover_state in (
+        ConnectorCutoverState.B4_FORWARDING,
+        ConnectorCutoverState.B4_DISCORD_ONLY,
+    )
+    default_base = (
+        get_dalton_research_host_base_url()
+        if use_research_host
+        else get_dalton_bridge_base_url()
+    )
+    default_token = (
+        get_dalton_research_admin_token()
+        if use_research_host
+        else get_dalton_bridge_admin_token()
+    )
+    base = str(bridge_url or default_base or "").strip().rstrip("/")
+    token = str(admin_token or default_token or "").strip()
     if not base or not token:
         return None
     url = f"{base}{BRIDGE_RUNTIME_INFO_PATH}"
@@ -485,6 +508,8 @@ async def fetch_bridge_tracker_runtime_info(
         "Authorization": f"Bearer {token}",
         "X-Dalton-Bridge-Token": token,
     }
+    if use_research_host:
+        headers["X-Dalton-Research-Admin-Token"] = token
     timeout_cfg = httpx.Timeout(
         connect=min(5.0, timeout_s),
         read=timeout_s,

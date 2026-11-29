@@ -1,0 +1,56 @@
+{
+  "hasMore": false,
+  "items": [
+    {
+      "id": "100001",
+      "createdAt": "Mon Jan 05 10:00:00 +0000 2026",
+      "text": "Pinned intro post from earlier in the year",
+      "lang": "en",
+      "user": {"screenName": "sample_analyst", "name": "Sample Analyst"},
+      "metrics": {"likes": 120, "reposts": 30, "replies": 5, "views": 9000},
+      "isReply": false,
+      "isRetweet": false
+    },
+    {
+      "id": "100005",
+      "createdAt": "Wed Nov 25 14:30:00 +0000 2026",
+      "text": "Latest semiconductor supply update",
+      "lang": "en",
+      "user": {"screenName": "sample_analyst", "name": "Sample Analyst"},
+      "metrics": {"likes": 45, "reposts": 12, "replies": 3, "views": 2500},
+      "isReply": false,
+      "isRetweet": false,
+      "quotedTweetId": "999001"
+    },
+    {
+      "id": "100004",
+      "createdAt": "Mon Nov 23 09:15:00 +0000 2026",
+      "text": "Cloud capex tracker update",
+      "lang": "en",
+      "user": {"screenName": "sample_analyst", "name": "Sample Analyst"},
+      "metrics": {"likes": 32, "reposts": 8, "replies": 2, "views": 1800},
+      "isReply": false,
+      "isRetweet": false
+    },
+    {
+      "id": "100003",
+      "createdAt": "Fri Nov 20 16:45:00 +0000 2026",
+      "text": "Optical transceiver check",
+      "lang": "en",
+      "user": {"screenName": "sample_analyst", "name": "Sample Analyst"},
+      "metrics": {"likes": 19, "reposts": 4, "replies": 1, "views": 1100},
+      "isReply": false,
+      "isRetweet": false
+    },
+    {
+      "id": "100002",
+      "createdAt": "Tue Nov 10 08:00:00 +0000 2026",
+      "text": "Older note outside since window",
+      "lang": "en",
+      "user": {"screenName": "sample_analyst", "name": "Sample Analyst"},
+      "metrics": {"likes": 10, "reposts": 2, "replies": 0, "views": 500},
+      "isReply": false,
+      "isRetweet": false
+    }
+  ]
+}

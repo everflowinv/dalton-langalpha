@@ -1,0 +1,19 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "dalton-office",
+  "version": "0.1.0",
+  "description": "Office automation connector for Tencent Meeting (`tmeet`) and dedicated earnings tracker Google Calendar (`gcal`) (commercial).",
+  "author": { "name": "Dalton" },
+  "license": "Proprietary",
+  "extensions": {
+    "ai.langalpha": {
+      "servers": {
+        "dalton_office": {
+          "description": "Tencent Meeting (`tmeet`: auth_status, record_search, record_content) and earnings tracker Google Calendar (`gcal`: list_events, insert_event, delete_event, health_check).",
+          "tool_exposure_mode": "summary",
+          "instruction": "Use `tmeet` to inspect login status, search recorded meetings, and fetch minutes/todos/transcripts; use `gcal` for dedicated earnings tracker calendar operations."
+        }
+      }
+    }
+  }
+}

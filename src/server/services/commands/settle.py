@@ -237,6 +237,19 @@ async def settle(
     )
     if ended is None:
         return None
+    # DALTON-HOOK(public-stdio-metrics): record real dalton_sec/dalton_macro calls from settled background command trace once
+    if trace:
+        try:
+            import asyncio
+
+            from src.dalton.public_stdio_metrics import record_public_stdio_trace_outcomes
+
+            await asyncio.to_thread(record_public_stdio_trace_outcomes, trace)
+        except Exception:
+            logger.debug(
+                f"[COMMANDS] recording public stdio metrics for {row['command_id']} failed",
+                exc_info=True,
+            )
     if ended.get("outbox_layers"):
         staged.emit()
         # DALTON-HOOK(channel-chart-snapshot): spawn background render for DM chart snapshots committed as pending in finalize

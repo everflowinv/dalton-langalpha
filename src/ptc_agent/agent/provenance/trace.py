@@ -106,6 +106,9 @@ def sources_from_trace(
     for index, entry in enumerate(trace[:MAX_TRACE_ENTRIES]):
         if not isinstance(entry, dict):
             continue
+        # DALTON-HOOK(public-stdio-metrics): failure/timeout outcome entries are metric-only, never provenance sources
+        if entry.get("outcome") in ("error", "timeout"):
+            continue
         server = entry.get("server")
         tool = entry.get("tool")
         if not server or not tool:

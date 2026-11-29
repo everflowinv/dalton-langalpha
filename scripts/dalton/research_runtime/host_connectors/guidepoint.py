@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -83,6 +84,101 @@ class GuidepointTokenManager:
         self._async_lock = asyncio.Lock()
         self._tokens: dict[str, Any] = {}
         self._standby: bool = True
+        self.metrics_file = self.token_file.parent / "guidepoint_refresh_metrics.json"
+        self._refresh_metrics: dict[str, Any] = self._load_refresh_metrics()
+        self._pending_post_refresh_search: bool = bool(
+            self._refresh_metrics.get("pending_post_refresh_search", False)
+        )
+
+    def _load_refresh_metrics(self) -> dict[str, Any]:
+        default = {
+            "refresh_success_count": 0,
+            "refresh_error_count": 0,
+            "last_refresh_at": None,
+            "post_refresh_search_ok_count": 0,
+            "pending_post_refresh_search": False,
+        }
+        if not self.metrics_file.is_file():
+            return default
+        try:
+            raw = json.loads(self.metrics_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return default
+        if not isinstance(raw, dict):
+            return default
+        return {
+            "refresh_success_count": max(0, int(raw.get("refresh_success_count", 0) or 0)),
+            "refresh_error_count": max(0, int(raw.get("refresh_error_count", 0) or 0)),
+            "last_refresh_at": raw.get("last_refresh_at") if isinstance(raw.get("last_refresh_at"), str) else None,
+            "post_refresh_search_ok_count": max(0, int(raw.get("post_refresh_search_ok_count", 0) or 0)),
+            "pending_post_refresh_search": bool(raw.get("pending_post_refresh_search", False)),
+        }
+
+    def _save_refresh_metrics_atomic(self) -> None:
+        self.metrics_file.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.metrics_file.parent),
+            prefix=".guidepoint_refresh_metrics.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        payload = {
+            "refresh_success_count": int(self._refresh_metrics.get("refresh_success_count", 0)),
+            "refresh_error_count": int(self._refresh_metrics.get("refresh_error_count", 0)),
+            "last_refresh_at": self._refresh_metrics.get("last_refresh_at"),
+            "post_refresh_search_ok_count": int(self._refresh_metrics.get("post_refresh_search_ok_count", 0)),
+            "pending_post_refresh_search": bool(self._pending_post_refresh_search),
+        }
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, self.metrics_file)
+            try:
+                dir_fd = os.open(str(self.metrics_file.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+        except Exception:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
+
+    def record_post_refresh_search_ok(self) -> bool:
+        """Increment persisted `post_refresh_search_ok_count` when a search succeeds after a refresh."""
+        if not self._pending_post_refresh_search:
+            return False
+        self._refresh_metrics["post_refresh_search_ok_count"] = (
+            int(self._refresh_metrics.get("post_refresh_search_ok_count", 0)) + 1
+        )
+        self._pending_post_refresh_search = False
+        try:
+            self._save_refresh_metrics_atomic()
+        except OSError as exc:
+            logger.warning("Failed to persist guidepoint post_refresh_search_ok_count: %s", type(exc).__name__)
+        return True
+
+    def count_token_tmp_files(self) -> int:
+        if not self.token_file.parent.is_dir():
+            return 0
+        try:
+            return sum(
+                1
+                for child in self.token_file.parent.iterdir()
+                if child.name.startswith(".guidepoint_mcp_tokens.") and child.name.endswith(".tmp")
+            )
+        except OSError:
+            return 0
 
     @property
     def lock_held(self) -> bool:
@@ -249,28 +345,53 @@ class GuidepointTokenManager:
                 refresh_timeout = max(0.01, min(30.0, rem_refresh))
             else:
                 refresh_timeout = 30.0
-            async with self._http_client_factory(timeout=refresh_timeout, trust_env=False) as client:
-                resp = await asyncio.wait_for(
-                    client.post(
-                        self.token_url,
-                        data={
-                            "grant_type": "refresh_token",
-                            "client_id": self.client_id,
-                            "client_secret": self.client_secret,
-                            "refresh_token": str(self._tokens["refresh_token"]),
-                        },
-                        headers={"Content-Type": "application/x-www-form-urlencoded"},
-                    ),
-                    timeout=refresh_timeout,
+            try:
+                async with self._http_client_factory(timeout=refresh_timeout, trust_env=False) as client:
+                    resp = await asyncio.wait_for(
+                        client.post(
+                            self.token_url,
+                            data={
+                                "grant_type": "refresh_token",
+                                "client_id": self.client_id,
+                                "client_secret": self.client_secret,
+                                "refresh_token": str(self._tokens["refresh_token"]),
+                            },
+                            headers={"Content-Type": "application/x-www-form-urlencoded"},
+                        ),
+                        timeout=refresh_timeout,
+                    )
+                resp.raise_for_status()
+                refreshed = resp.json()
+                if not isinstance(refreshed, dict) or not refreshed.get("access_token"):
+                    raise RuntimeError("Guidepoint OAuth refresh returned invalid payload")
+                refreshed.setdefault("refresh_token", self._tokens["refresh_token"])
+                refreshed["obtained_at"] = now_ts
+                self._tokens.update(refreshed)
+                self._save_tokens_atomic_unlocked(self._tokens)
+            except Exception:
+                self._refresh_metrics["refresh_error_count"] = (
+                    int(self._refresh_metrics.get("refresh_error_count", 0)) + 1
                 )
-            resp.raise_for_status()
-            refreshed = resp.json()
-            if not isinstance(refreshed, dict) or not refreshed.get("access_token"):
-                raise RuntimeError("Guidepoint OAuth refresh returned invalid payload")
-            refreshed.setdefault("refresh_token", self._tokens["refresh_token"])
-            refreshed["obtained_at"] = now_ts
-            self._tokens.update(refreshed)
-            self._save_tokens_atomic_unlocked(self._tokens)
+                try:
+                    self._save_refresh_metrics_atomic()
+                except OSError:
+                    pass
+                raise
+            refreshed_iso = datetime.fromtimestamp(now_ts, timezone.utc).isoformat()
+            self._refresh_metrics["refresh_success_count"] = (
+                int(self._refresh_metrics.get("refresh_success_count", 0)) + 1
+            )
+            self._refresh_metrics["last_refresh_at"] = refreshed_iso
+            self._pending_post_refresh_search = True
+            try:
+                self._save_refresh_metrics_atomic()
+            except OSError as exc:
+                logger.warning("Failed to persist guidepoint refresh metrics: %s", type(exc).__name__)
+            logger.info(
+                "guidepoint_oauth_refresh_succeeded refresh_success_count=%d last_refresh_at=%s",
+                self._refresh_metrics["refresh_success_count"],
+                refreshed_iso,
+            )
             return str(self._tokens["access_token"])
         finally:
             self._async_lock.release()
@@ -281,6 +402,11 @@ class GuidepointTokenManager:
             "standby": self._standby,
             "target_owner": self.current_target_owner(),
             "token_file_exists": self.token_file.is_file(),
+            "refresh_success_count": int(self._refresh_metrics.get("refresh_success_count", 0)),
+            "refresh_error_count": int(self._refresh_metrics.get("refresh_error_count", 0)),
+            "last_refresh_at": self._refresh_metrics.get("last_refresh_at"),
+            "post_refresh_search_ok_count": int(self._refresh_metrics.get("post_refresh_search_ok_count", 0)),
+            "tmp_files_count": self.count_token_tmp_files(),
         }
 
 
@@ -521,6 +647,7 @@ class GuidepointConnector:
         }
         if sources:
             out["_sources"] = sources
+        self.token_manager.record_post_refresh_search_ok()
         return out
 
     async def call_tool(
@@ -540,7 +667,16 @@ class GuidepointConnector:
                 "error": "Capability 'guidepoint' is disabled.",
             }
         if tool_name not in ("search_library", "search", "query"):
-            return {"ok": False, "status": "error", "error": f"Unknown guidepoint tool: {tool_name}"}
+            return {
+                "ok": False,
+                "status": "unsupported_operation",
+                "error_code": "unsupported_operation",
+                "accepted_operations": ["search_library"],
+                "error": (
+                    f"Guidepoint connector does not support operation '{tool_name}'; "
+                    "only 'search_library' is supported."
+                ),
+            }
         eff_timeout_s = _resolve_request_timeout_s(arguments)
         try:
             gp_args = _normalize_guidepoint_args(arguments)
