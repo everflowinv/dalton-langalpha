@@ -1,19 +1,20 @@
 #!/bin/bash
 # Deploy origin/dalton/main: acquire exclusive flock, wait idle, fetch once and pin
-# TARGET=origin/dalton/main, backup (waits for a fresh dump unless reused), ff to TARGET,
-# verify protocol handshake and re-exec updated deploy script if changed in TARGET,
-# sync host .venv, run offline --self-test for bridge (and research-host with --bridge),
-# build frontend into web/releases/<build-id>/, build channel-gateway if changed, restart
-# research-host + bridge (with --bridge), backend/crawler/edge, check /health, switch
-# gateway and web/releases/current symlink, verify /version.json, and prune releases (3).
+# TARGET=origin/dalton/main, backup (fresh unless reused), ff to TARGET, re-exec if updated,
+# sync host .venv, run offline -B --self-test for bridge (and research-host with --bridge),
+# auto-rebuild dalton-langalpha-backend:latest when Python/Dockerfile inputs change (tag
+# dalton-langalpha-backend:rollback-<PRE_FF[:12]>, run docker_build_backend.sh --build-only
+# sequentially ~3-10m, verify imports, force-recreate backend/crawler; restore tag on revert),
+# build web/releases/<build-id>/ & gateway, restart services, verify /health & /version.json.
 # Usage: deploy_main.sh [--bridge] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
-# --reuse-backup-minutes N: reuse last ' ok ' dump <= N min old when both migration chains
-#             match TARGET heads; otherwise take a fresh backup.
-# --recreate: recreate backend/crawler containers (compose changes such as mem_limit).
-# --bridge:   update com.dalton.research-host (:8951, when loaded: --self-test, drain
-#             :8951/admin/drain until in_flight==0, kickstart, :8951/healthz) then
-#             com.dalton.researchdata-bridge (:8960: --self-test, kickstart, :8960/healthz)
-#             before backend /health; revert restarts touched services in the same order.
+# --reuse-backup-minutes N: reuse ' ok ' dump <= N min old when both migration chains match
+#             TARGET heads; otherwise take a fresh backup.
+# --recreate: recreate backend/crawler containers (compose changes; image rebuilds also recreate).
+# --bridge:   update com.dalton.research-host (:8951: -B --self-test with host_connectors,
+#             drain :8951/admin/drain until in_flight==0, kickstart, :8951/healthz + Guidepoint
+#             lock when target_owner=research_host_8951) then com.dalton.researchdata-bridge
+#             (:8960: -B --self-test, kickstart, :8960/healthz 35s/req, 120s budget) before
+#             backend /health; pre-restart failures restore drain:false; revert checks .venv sync.
 # --gateway:  build integrations/dalton-channel-gateway/ inside .deploy-releases/<id>/
 #             before backend restart, atomically switch .deploy-current (symlinking dist
 #             and node_modules), verify import, kickstart com.dalton.channel-gateway,
@@ -39,13 +40,18 @@ BRIDGE_PLIST_FILE="${DALTON_BRIDGE_PLIST_FILE:-${LAUNCH_AGENTS_DIR}/com.dalton.r
 RESEARCH_HOST_PLIST_FILE="${DALTON_RESEARCH_HOST_PLIST_FILE:-${LAUNCH_AGENTS_DIR}/com.dalton.research-host.plist}"
 RESEARCH_HOST_ENV_FILE="${DALTON_RESEARCH_HOST_ENV_FILE:-${HOME:-/tmp}/.config/dalton/research-host.env}"
 BRIDGE_PORT="${DALTON_BRIDGE_PORT:-8960}"
-BRIDGE_WAIT_TIMEOUT="${DALTON_BRIDGE_WAIT_TIMEOUT:-30}"
+BRIDGE_WAIT_TIMEOUT="${DALTON_BRIDGE_WAIT_TIMEOUT:-120}"
+BRIDGE_HEALTH_REQUEST_TIMEOUT="${DALTON_BRIDGE_HEALTH_REQUEST_TIMEOUT:-35}"
 BRIDGE_POLL_INTERVAL="${DALTON_BRIDGE_POLL_INTERVAL:-1}"
 RESEARCH_HOST_PORT="${DALTON_RESEARCH_HOST_PORT:-8951}"
 RESEARCH_HOST_DRAIN_TIMEOUT="${DALTON_RESEARCH_HOST_DRAIN_TIMEOUT:-30}"
 RESEARCH_HOST_WAIT_TIMEOUT="${DALTON_RESEARCH_HOST_WAIT_TIMEOUT:-30}"
 RESEARCH_HOST_POLL_INTERVAL="${DALTON_RESEARCH_HOST_POLL_INTERVAL:-1}"
 SELF_TEST_TIMEOUT_S="${DALTON_SELF_TEST_TIMEOUT_S:-30}"
+BACKEND_IMAGE_REPO="${DALTON_BACKEND_IMAGE_REPO:-dalton-langalpha-backend}"
+BACKEND_IMAGE_TAG="${DALTON_BACKEND_IMAGE_TAG:-latest}"
+BACKEND_IMAGE_BUILD_SCRIPT="${DALTON_BACKEND_IMAGE_BUILD_SCRIPT:-scripts/dalton/docker_build_backend.sh}"
+BACKEND_IMAGE_IMPORT_CHECK_CODE='import uvloop, uvicorn, src.dalton.crawl_service, src.dalton.crawl_service.__main__, src.dalton.download_ticket, src.server.http_protocol, src.server.app'
 CONTAINER_LOG_DIR="${DALTON_CONTAINER_LOG_DIR:-${HOME:-/tmp}/Library/Logs/Dalton/containers}"
 CONTAINER_LOG_RETENTION_DAYS=14
 BRIDGE=0; GATEWAY=0; RECREATE=0; EXPECT=""; REUSE_BACKUP_MIN=""
@@ -55,12 +61,19 @@ usage() {
 Usage: deploy_main.sh [--bridge] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
   Waits for backend idle, reads pre-deploy DB revisions, fetches origin once and pins
   TARGET=origin/dalton/main, verifies HEAD is an ancestor of TARGET and migration directories
-  have no uncommitted or ignored files (except __pycache__/ and *.pyc), re-checks migration
-  directories and heads right before backend restart, compares pre-deploy DB revisions against
-  TARGET heads (dalton + upstream) for backup reuse, against post-ff HEAD for migrating status,
-  and against PRE_FF before auto-revert (unreadable DB revisions are treated as migrating).
-  Syncs host .venv and runs offline import/config --self-test for researchdata-bridge (and
-  research-host when --bridge is given and loaded in launchd) before backend restart.
+  are clean (ignoring __pycache__/ and *.pyc), re-checks migration directories and heads right
+  before backend restart, compares pre-deploy DB revisions against TARGET heads (dalton +
+  upstream) for backup reuse, against post-ff HEAD for migrating status, and against PRE_FF
+  before auto-revert (unreadable DB revisions are treated as migrating).
+  Syncs host .venv and runs offline -B --self-test for researchdata-bridge (and research-host
+  with host_connectors when --bridge is given and loaded in launchd) before backend restart.
+  When pyproject.toml, uv.lock, scripts/dalton/Dockerfile.dalton, or Dockerfile build inputs
+  (libs/*/pyproject.toml, web/chart-render.html, web/vite.chart-render.config.js) change
+  between PRE_FF and HEAD, automatically tags dalton-langalpha-backend:rollback-<PRE_FF[:12]>,
+  runs scripts/dalton/docker_build_backend.sh --build-only sequentially (about 3-10 minutes
+  depending on layer cache), checks backend/crawler imports in the new image, and force-
+  recreates backend and crawler containers; rollback restores the rollback tag to latest and
+  recreates containers. Deploys without dependency changes reuse the existing image directly.
   Builds integrations/dalton-channel-gateway/ in .deploy-releases/<id>/ before backend restart,
   then atomically switches .deploy-current (with dist and node_modules symlinked to
   .deploy-current/*), verifies import, restarts com.dalton.channel-gateway, checks /health
@@ -70,8 +83,9 @@ Usage: deploy_main.sh [--bridge] [--gateway] [--recreate] [--expect-migration dN
   --reuse-backup-minutes N  Reuse last ' ok ' dump <= N min old only when DB revisions match TARGET heads.
   --expect-migration dNNN   Verify post-deploy dalton migration starts with dNNN.
   --recreate                Recreate backend/crawler containers instead of docker restart.
-  --bridge                  Update both com.dalton.research-host (drain + kickstart + /healthz when loaded)
-                            and com.dalton.researchdata-bridge (kickstart + /healthz) before backend health check.
+  --bridge                  Update com.dalton.research-host (drain + kickstart + /healthz with Guidepoint
+                            lock check when target_owner=research_host_8951) and com.dalton.researchdata-bridge
+                            (kickstart + /healthz with 35s/request, 120s total budget) before backend health.
   --gateway                 Force build and restart of com.dalton.channel-gateway (auto when integrations/dalton-channel-gateway/ changes).
   --first-releases-rollout [--pre-ff <sha>]
                             One-time first rollout from legacy web/dist to web/releases/current after fast-forward.
@@ -1131,7 +1145,9 @@ apply_crawler() {
     save_container_logs "crawler" "dalton-langalpha-crawler-1"
     out=$(docker compose up -d --no-deps --no-build crawler 2>&1)
     rc=$?
-    [ -n "$out" ] && printf '%s\n' "$out" | tail -1
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" | tail -1
+    fi
     return "$rc"
   elif docker ps -q --filter name=dalton-langalpha-crawler-1 | grep -q .; then
     docker restart dalton-langalpha-crawler-1 >/dev/null
@@ -1139,9 +1155,143 @@ apply_crawler() {
     save_container_logs "crawler" "dalton-langalpha-crawler-1"
     out=$(docker compose up -d --no-deps --no-build crawler 2>&1)
     rc=$?
-    [ -n "$out" ] && printf '%s\n' "$out" | tail -1
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" | tail -1
+    fi
     return "$rc"
   fi
+}
+
+# Returns: 0 = image build inputs changed, 1 = unchanged, 2 = git diff error.
+_backend_image_inputs_changed() {
+  local base_ref="${1:-${PRE_FF:-}}" head_ref="${2:-HEAD}" rc=0
+  if [ -z "$base_ref" ]; then
+    return 1
+  fi
+  git diff --quiet "$base_ref" "$head_ref" -- \
+    pyproject.toml \
+    uv.lock \
+    scripts/dalton/Dockerfile.dalton \
+    libs/market-protocol/pyproject.toml \
+    libs/chartkit/pyproject.toml \
+    libs/edgar-engine/pyproject.toml \
+    web/chart-render.html \
+    web/vite.chart-render.config.js \
+    2>/dev/null || rc=$?
+  if [ "$rc" -eq 1 ]; then
+    return 0
+  elif [ "$rc" -eq 0 ]; then
+    return 1
+  fi
+  return 2
+}
+
+_restore_backend_image_tag() {
+  local image_ref="${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG}"
+  if [ "${IMAGE_ROLLBACK_TAG_CREATED:-0}" != "1" ] || [ -z "${IMAGE_ROLLBACK_TAG:-}" ]; then
+    echo "WARN: no backend image rollback tag recorded; cannot restore ${image_ref}" >&2
+    return 1
+  fi
+  docker tag "$IMAGE_ROLLBACK_TAG" "$image_ref"
+}
+
+recreate_backend_and_crawler() {
+  local with_crawler="${1:-0}" out="" rc=0
+  save_container_logs "backend" "dalton-langalpha-backend-1"
+  if [ "$with_crawler" = "1" ]; then
+    save_container_logs "crawler" "dalton-langalpha-crawler-1"
+    out=$(docker compose up -d --no-deps --force-recreate backend crawler 2>&1) || rc=$?
+  else
+    out=$(docker compose up -d --no-deps --force-recreate backend 2>&1) || rc=$?
+  fi
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out" | tail -3
+  fi
+  return "$rc"
+}
+
+_rebuild_backend_image_if_needed() {
+  local diff_rc=0 short_pre_ff="" image_ref="" build_out_file="" build_rc=0 out=""
+  local check_out_file="" check_rc=0 check_out=""
+  _backend_image_inputs_changed "${PRE_FF:-}" HEAD || diff_rc=$?
+  if [ "$diff_rc" -eq 1 ]; then
+    IMAGE_REBUILD_NEEDED=0
+    IMAGE_REBUILT=0
+    return 0
+  elif [ "$diff_rc" -ne 0 ]; then
+    echo "ERROR: git diff failed while checking backend image build inputs (exit=${diff_rc})" >&2
+    return 1
+  fi
+
+  IMAGE_REBUILD_NEEDED=1
+  short_pre_ff="${PRE_FF:0:12}"
+  if [ -z "$short_pre_ff" ]; then
+    echo "ERROR: PRE_FF is empty; cannot compute backend image rollback tag" >&2
+    return 1
+  fi
+  image_ref="${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG}"
+  IMAGE_ROLLBACK_TAG="${BACKEND_IMAGE_REPO}:rollback-${short_pre_ff}"
+
+  echo "$(date '+%T') backend image build inputs changed; tagging ${image_ref} -> ${IMAGE_ROLLBACK_TAG}"
+  if ! docker tag "$image_ref" "$IMAGE_ROLLBACK_TAG"; then
+    echo "ERROR: failed to tag rollback image ${IMAGE_ROLLBACK_TAG} from ${image_ref}" >&2
+    return 1
+  fi
+  IMAGE_ROLLBACK_TAG_CREATED=1
+
+  build_out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-img-build.XXXXXX") || {
+    echo "ERROR: failed to create temp output file for backend image build" >&2
+    return 1
+  }
+  ACTIVE_STEP_OUT_FILE="$build_out_file"
+  echo "$(date '+%T') rebuilding backend image sequentially via ${BACKEND_IMAGE_BUILD_SCRIPT} --build-only"
+  if _spawn_in_new_pgid "$build_out_file" bash "$BACKEND_IMAGE_BUILD_SCRIPT" --build-only; then
+    wait "$ACTIVE_STEP_CHILD_PID" || build_rc=$?
+    ACTIVE_STEP_CHILD_PID=""
+    ACTIVE_STEP_PGID=""
+  else
+    build_rc=1
+  fi
+  out=$(cat "$build_out_file" 2>/dev/null || true)
+  rm -f "$build_out_file"
+  ACTIVE_STEP_OUT_FILE=""
+  if [ "$build_rc" -ne 0 ]; then
+    echo "ERROR: backend image build failed (exit=${build_rc}):" >&2
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" | tail -20 >&2
+    fi
+    return 1
+  fi
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out" | tail -5
+  fi
+  IMAGE_REBUILT=1
+
+  check_out_file=$(mktemp "${TMPDIR:-/tmp}/dalton-img-check.XXXXXX") || {
+    echo "ERROR: failed to create temp output file for backend image import check" >&2
+    return 1
+  }
+  ACTIVE_STEP_OUT_FILE="$check_out_file"
+  echo "$(date '+%T') verifying Python imports inside rebuilt image ${image_ref}"
+  if _spawn_in_new_pgid "$check_out_file" docker run --rm --entrypoint "" "$image_ref" /app/.venv/bin/python -B -c "$BACKEND_IMAGE_IMPORT_CHECK_CODE"; then
+    wait "$ACTIVE_STEP_CHILD_PID" || check_rc=$?
+    ACTIVE_STEP_CHILD_PID=""
+    ACTIVE_STEP_PGID=""
+  else
+    check_rc=1
+  fi
+  check_out=$(cat "$check_out_file" 2>/dev/null || true)
+  rm -f "$check_out_file"
+  ACTIVE_STEP_OUT_FILE=""
+  if [ "$check_rc" -ne 0 ]; then
+    echo "ERROR: rebuilt backend image import check failed (exit=${check_rc}):" >&2
+    if [ -n "$check_out" ]; then
+      printf '%s\n' "$check_out" | tail -20 >&2
+    fi
+    return 1
+  fi
+  echo "backend image rebuilt and import check ok (${image_ref}, rollback=${IMAGE_ROLLBACK_TAG})"
+  return 0
 }
 
 recreate_edge() {
@@ -2365,6 +2515,11 @@ _on_deploy_interrupt_signal() {
     exit "$code"
   fi
   _stop_active_step_watchdog
+  if [ -n "${ACTIVE_SLEEP_PID:-}" ]; then
+    kill -TERM "${ACTIVE_SLEEP_PID}" 2>/dev/null || true
+    _wait_pid_ignoring_signals "${ACTIVE_SLEEP_PID}" || true
+    ACTIVE_SLEEP_PID=""
+  fi
   if [ -n "${ACTIVE_STEP_CHILD_PID:-}" ]; then
     _terminate_active_step_pgid "${ACTIVE_STEP_CHILD_PID}" "${ACTIVE_STEP_PGID:-$ACTIVE_STEP_CHILD_PID}"
     ACTIVE_STEP_CHILD_PID=""
@@ -2373,6 +2528,22 @@ _on_deploy_interrupt_signal() {
   if [ -n "${ACTIVE_STEP_OUT_FILE:-}" ] && [ -e "${ACTIVE_STEP_OUT_FILE}" ]; then
     rm -f "${ACTIVE_STEP_OUT_FILE}" 2>/dev/null || true
     ACTIVE_STEP_OUT_FILE=""
+  fi
+  if [ "${RESEARCH_HOST_DRAINED:-0}" = "1" ] && [ "${RESEARCH_HOST_RESTARTED:-0}" = "0" ]; then
+    echo "WARN: deploy interrupted by SIG${sig} after research-host drain started (before restart); restoring drain=false" >&2
+    if undrain_research_host; then
+      echo "research-host restored to accepting requests after SIG${sig}" >&2
+    else
+      echo "ERROR: failed to restore research-host drain=false after SIG${sig}; inspect :${RESEARCH_HOST_PORT}/admin/drain and :${RESEARCH_HOST_PORT}/healthz" >&2
+    fi
+  fi
+  if [ "${IMAGE_REBUILT:-0}" = "1" ] && [ "${BACKEND_TOUCHED:-0}" = "0" ] && [ "${CRAWLER_TOUCHED:-0}" = "0" ] && [ "${IMAGE_ROLLBACK_TAG_CREATED:-0}" = "1" ]; then
+    echo "WARN: deploy interrupted by SIG${sig} after backend image rebuild (before container recreate); restoring ${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG} from ${IMAGE_ROLLBACK_TAG}" >&2
+    if _restore_backend_image_tag; then
+      IMAGE_REBUILT=0
+    else
+      echo "ERROR: failed to restore ${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG} from ${IMAGE_ROLLBACK_TAG} after SIG${sig}" >&2
+    fi
   fi
   if [ "${FIRST_ROLLOUT_EDGE_TOUCHED:-0}" = "1" ] && [ -n "${FIRST_ROLLOUT_ROLLBACK_PRE_FF:-}" ]; then
     echo "ERROR: first-releases-rollout interrupted by SIG${sig} after edge recreate started; rolling edge back to web/dist (PRE_FF=${FIRST_ROLLOUT_ROLLBACK_PRE_FF})" >&2
@@ -3293,18 +3464,18 @@ _is_research_host_loaded() {
   _is_launchd_service_loaded "com.dalton.research-host"
 }
 
-_self_test_uses_repo_venv() {
-  local py=""
+_service_uses_repo_venv() {
+  local service="${1:-}" py=""
   py=$(_resolve_deploy_python 2>/dev/null || true)
   if [ -z "$py" ]; then
     return 0
   fi
-  "$py" - "$REPO_ROOT" "$BRIDGE_PLIST_FILE" "$RESEARCH_HOST_PLIST_FILE" "$BRIDGE" <<'PY'
+  "$py" -B - "$REPO_ROOT" "$BRIDGE_PLIST_FILE" "$RESEARCH_HOST_PLIST_FILE" "$service" <<'PY'
 import os
 import plistlib
 import sys
 
-repo_root, bridge_plist, host_plist, bridge_flag = sys.argv[1:5]
+repo_root, bridge_plist, host_plist, service = sys.argv[1:5]
 default_py = os.path.join(repo_root, ".venv", "bin", "python")
 repo_venv_abs = os.path.abspath(os.path.join(repo_root, ".venv"))
 repo_venv_real = os.path.join(os.path.realpath(repo_root), ".venv")
@@ -3329,9 +3500,12 @@ def in_repo_venv(interp: str) -> bool:
             return True
     return False
 
-targets = [bridge_plist]
-if bridge_flag == "1":
-    targets.append(host_plist)
+if service == "bridge":
+    targets = [bridge_plist]
+elif service == "research_host":
+    targets = [host_plist]
+else:
+    targets = [bridge_plist, host_plist]
 
 for p in targets:
     if in_repo_venv(resolve_interp(p)):
@@ -3340,16 +3514,27 @@ sys.exit(1)
 PY
 }
 
+_self_test_uses_repo_venv() {
+  if _service_uses_repo_venv "bridge"; then
+    return 0
+  fi
+  if [ "${BRIDGE:-0}" = "1" ] && _service_uses_repo_venv "research_host"; then
+    return 0
+  fi
+  return 1
+}
+
 _run_host_service_self_test() {
   local service="${1:-}" py="" rc=0
   py=$(_resolve_deploy_python) || {
     echo "ERROR: ${service} pre-deploy self-test failed: deploy python not found" >&2
     return 1
   }
-  "$py" - "$service" "$REPO_ROOT" "$BRIDGE_PLIST_FILE" "$RESEARCH_HOST_PLIST_FILE" "$RESEARCH_HOST_ENV_FILE" "$SELF_TEST_TIMEOUT_S" <<'PY' || rc=$?
+  "$py" -B - "$service" "$REPO_ROOT" "$BRIDGE_PLIST_FILE" "$RESEARCH_HOST_PLIST_FILE" "$RESEARCH_HOST_ENV_FILE" "$SELF_TEST_TIMEOUT_S" <<'PY' || rc=$?
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -3422,6 +3607,83 @@ for k, v in plist_env.items():
         child_env[k] = v
 child_env["PYTHONPATH"] = pythonpath
 child_env["PYTHONUNBUFFERED"] = "1"
+child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+if service == "research_host":
+    runtime_dir = os.path.join(repo_root, "scripts", "dalton", "research_runtime")
+    if not str(child_env.get("DALTON_RESEARCH_HOST_EXTRA_MODULES") or "").strip() and os.path.isdir(
+        os.path.join(runtime_dir, "host_connectors")
+    ):
+        child_env["DALTON_RESEARCH_HOST_EXTRA_MODULES"] = "host_connectors"
+        if not str(child_env.get("DALTON_RESEARCH_HOST_EXTRA_PYTHONPATH") or "").strip():
+            child_env["DALTON_RESEARCH_HOST_EXTRA_PYTHONPATH"] = runtime_dir
+
+def _extract_cli_opt(args: list[str], opt: str) -> str:
+    prefix = opt + "="
+    for idx, tok in enumerate(args):
+        if tok == opt and idx + 1 < len(args):
+            return args[idx + 1].strip()
+        if tok.startswith(prefix):
+            return tok[len(prefix):].strip()
+    return ""
+
+def _parse_dotenv_file(path: str, base_env: dict[str, str]) -> dict[str, str]:
+    try:
+        from dotenv.main import DotEnv
+        from dotenv.variables import parse_variables
+        raw_items = DotEnv(
+            dotenv_path=path,
+            verbose=False,
+            encoding="utf-8",
+            interpolate=False,
+            override=False,
+        ).parse()
+        resolved: dict[str, str] = {}
+        for name, raw_val in raw_items:
+            if not name or raw_val is None:
+                continue
+            atoms = parse_variables(raw_val)
+            lookup: dict[str, str | None] = {}
+            lookup.update(resolved)
+            lookup.update(base_env)
+            resolved[name] = "".join(atom.resolve(lookup) for atom in atoms)
+        return resolved
+    except Exception:
+        pass
+    resolved = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if not k:
+                    continue
+                try:
+                    parts = shlex.split(v, comments=True, posix=True)
+                    val = parts[0] if len(parts) == 1 else " ".join(parts)
+                except ValueError:
+                    if " #" in v:
+                        v = v.split(" #", 1)[0].strip()
+                    if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                        v = v[1:-1]
+                    val = v
+                val = re.sub(
+                    r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}",
+                    lambda m: base_env.get(m.group(1), resolved.get(m.group(1), "")),
+                    val,
+                )
+                resolved[k] = val
+    except OSError:
+        return {}
+    return resolved
 
 SECRET_KEY_RE = re.compile(
     r"(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|AUTHORIZATION|CREDENTIAL|PRIVATE_KEY|COOKIE|ACCESS_KEY|REFRESH_KEY)",
@@ -3433,32 +3695,42 @@ def collect_secret_literals() -> list[str]:
     for k, v in child_env.items():
         if SECRET_KEY_RE.search(k) and len(v.strip()) >= 6:
             found.add(v.strip())
-    bridge_env = plist_env.get("DALTON_BRIDGE_ENV_FILE") or os.path.expanduser(
-        "~/.config/dalton/researchdata-bridge.env"
-    )
-    env_files = [host_env_file, bridge_env, os.path.join(repo_root, ".env")]
-    for ef in env_files:
-        if not ef or not os.path.isfile(ef):
+
+    arg_env_file = _extract_cli_opt(cmd_args, "--env-file")
+    arg_repo_env_file = _extract_cli_opt(cmd_args, "--repo-env-file")
+
+    # Repo-level env files first so ${VAR} references into service env files resolve accurately.
+    raw_candidates = [
+        arg_repo_env_file,
+        child_env.get("DALTON_DOTENV_PATH", ""),
+        child_env.get("DALTON_REPO_ENV_FILE", ""),
+        os.path.join(repo_root, ".env"),
+        arg_env_file,
+        child_env.get("DALTON_RESEARCH_HOST_ENV_FILE", ""),
+        host_env_file,
+        child_env.get("DALTON_BRIDGE_ENV_FILE", ""),
+        os.path.expanduser("~/.config/dalton/researchdata-bridge.env"),
+    ]
+    seen_paths: set[str] = set()
+    ordered_files: list[str] = []
+    for cand in raw_candidates:
+        c = str(cand or "").strip()
+        if not c:
             continue
-        try:
-            with open(ef, "r", encoding="utf-8", errors="replace") as fh:
-                for raw in fh:
-                    line = raw.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    if line.startswith("export "):
-                        line = line[7:].strip()
-                    if "=" not in line:
-                        continue
-                    k, v = line.split("=", 1)
-                    k = k.strip()
-                    v = v.strip()
-                    if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
-                        v = v[1:-1]
-                    if SECRET_KEY_RE.search(k) and len(v) >= 6:
-                        found.add(v)
-        except OSError:
+        expanded = os.path.abspath(os.path.expanduser(c))
+        if expanded in seen_paths or not os.path.isfile(expanded):
             continue
+        seen_paths.add(expanded)
+        ordered_files.append(expanded)
+
+    accum_env: dict[str, str] = dict(child_env)
+    for ef in ordered_files:
+        parsed = _parse_dotenv_file(ef, accum_env)
+        for k, v in parsed.items():
+            accum_env.setdefault(k, v)
+            val = str(v or "").strip()
+            if SECRET_KEY_RE.search(k) and len(val) >= 6:
+                found.add(val)
     return sorted(found, key=len, reverse=True)
 
 def redact_text(text: str) -> str:
@@ -3499,9 +3771,14 @@ resolved_interp = interp if (os.path.isfile(interp) and os.access(interp, os.X_O
 if not resolved_interp:
     fail_with_output(1, f"Interpreter not found or not executable: {interp}")
 
+run_argv = [resolved_interp]
+if not (cmd_args and cmd_args[0] == "-B"):
+    run_argv.append("-B")
+run_argv.extend(cmd_args)
+
 try:
     proc = subprocess.run(
-        [resolved_interp, *cmd_args],
+        run_argv,
         cwd=workdir,
         env=child_env,
         stdout=subprocess.PIPE,
@@ -3533,54 +3810,184 @@ run_research_host_self_test() {
 }
 
 _read_research_host_admin_token() {
-  local _xtrace_was_on=0 rc=0
+  local _xtrace_was_on=0 rc=0 py=""
   case "$-" in
     *x*) _xtrace_was_on=1; set +x ;;
   esac
-  local env_file="${RESEARCH_HOST_ENV_FILE:-$HOME/.config/dalton/research-host.env}"
-  if [ ! -f "$env_file" ] || [ ! -r "$env_file" ]; then
-    [ "$_xtrace_was_on" = "1" ] && set -x
+  py=$(_resolve_deploy_python 2>/dev/null || true)
+  if [ -z "$py" ]; then
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
     return 1
   fi
-  awk '
-    {
-      line = $0
-      sub(/\r$/, "", line)
-      sub(/^[[:space:]]+/, "", line)
-      sub(/[[:space:]]+$/, "", line)
-      if (line == "" || line ~ /^#/) next
-      if (line ~ /^export[[:space:]]+/) {
-        sub(/^export[[:space:]]+/, "", line)
-      }
-      idx = index(line, "=")
-      if (idx <= 1) next
-      key = substr(line, 1, idx - 1)
-      sub(/[[:space:]]+$/, "", key)
-      if (key != "DALTON_RESEARCH_ADMIN_TOKEN") next
-      val = substr(line, idx + 1)
-      sub(/^[[:space:]]+/, "", val)
-      sub(/[[:space:]]+$/, "", val)
-      q = sprintf("%c", 39)
-      if (length(val) >= 2 && ((substr(val, 1, 1) == "\"" && substr(val, length(val), 1) == "\"") || (substr(val, 1, 1) == q && substr(val, length(val), 1) == q))) {
-        val = substr(val, 2, length(val) - 2)
-      }
-      found = 1
-      token = val
-    }
-    END {
-      if (found && token != "") printf "%s", token
-      else exit 1
-    }
-  ' "$env_file" || rc=$?
-  [ "$_xtrace_was_on" = "1" ] && set -x
+  "$py" -B - "$REPO_ROOT" "$RESEARCH_HOST_PLIST_FILE" "${RESEARCH_HOST_ENV_FILE:-$HOME/.config/dalton/research-host.env}" <<'PY' || rc=$?
+import importlib
+import os
+import plistlib
+import re
+import shlex
+import sys
+
+repo_root, plist_path, default_host_env = sys.argv[1:4]
+
+prog_args: list[str] = []
+plist_env: dict[str, str] = {}
+if plist_path and os.path.isfile(plist_path):
+    try:
+        with open(plist_path, "rb") as fh:
+            data = plistlib.load(fh)
+        if isinstance(data, dict):
+            prog = data.get("ProgramArguments")
+            if isinstance(prog, list) and all(isinstance(x, str) for x in prog):
+                prog_args = list(prog[1:])
+            env_dict = data.get("EnvironmentVariables")
+            if isinstance(env_dict, dict):
+                for k, v in env_dict.items():
+                    if isinstance(k, str) and isinstance(v, str):
+                        plist_env[k] = v
+    except Exception:
+        pass
+
+def _extract_opt(args: list[str], opt: str) -> str:
+    prefix = opt + "="
+    for idx, tok in enumerate(args):
+        if tok == opt and idx + 1 < len(args):
+            return args[idx + 1].strip()
+        if tok.startswith(prefix):
+            return tok[len(prefix):].strip()
+    return ""
+
+arg_env_file = _extract_opt(prog_args, "--env-file")
+arg_repo_env_file = _extract_opt(prog_args, "--repo-env-file")
+
+effective_host_env = (
+    arg_env_file
+    or str(plist_env.get("DALTON_RESEARCH_HOST_ENV_FILE") or "").strip()
+    or default_host_env
+)
+effective_repo_env = (
+    arg_repo_env_file
+    or str(plist_env.get("DALTON_DOTENV_PATH") or "").strip()
+    or str(plist_env.get("DALTON_REPO_ENV_FILE") or "").strip()
+    or os.path.join(repo_root, ".env")
+)
+
+# 1) Reuse research_host's own load_shared_and_host_env when available in this checkout.
+for p in reversed([
+    *[x.strip() for x in str(plist_env.get("PYTHONPATH") or "").split(":") if x.strip()],
+    os.path.join(repo_root, "src"),
+    repo_root,
+]):
+    if p and os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+token = ""
+used_native = False
+try:
+    rh_mod = importlib.import_module("src.dalton.research_host.__main__")
+    loader = getattr(rh_mod, "load_shared_and_host_env", None)
+    if callable(loader):
+        merged_env = dict(plist_env)
+        loader(
+            env_file=effective_host_env or None,
+            repo_env_file=effective_repo_env or None,
+            environ=merged_env,
+        )
+        token = str(merged_env.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+        used_native = True
+except Exception:
+    used_native = False
+
+# 2) Fallback with identical precedence & python-dotenv parsing (for minimal test checkouts).
+if not used_native:
+    def _parse_dotenv(path: str, base: dict[str, str]) -> dict[str, str]:
+        try:
+            from dotenv.main import DotEnv
+            from dotenv.variables import parse_variables
+            raw_items = DotEnv(
+                dotenv_path=path,
+                verbose=False,
+                encoding="utf-8",
+                interpolate=False,
+                override=False,
+            ).parse()
+            out: dict[str, str] = {}
+            for name, raw_val in raw_items:
+                if not name or raw_val is None:
+                    continue
+                atoms = parse_variables(raw_val)
+                lookup: dict[str, str | None] = {}
+                lookup.update(out)
+                lookup.update(base)
+                out[name] = "".join(atom.resolve(lookup) for atom in atoms)
+            return out
+        except Exception:
+            pass
+        out = {}
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    line = raw.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if line.startswith("export "):
+                        line = line[7:].strip()
+                    if "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    v = v.strip()
+                    if not k:
+                        continue
+                    try:
+                        parts = shlex.split(v, comments=True, posix=True)
+                        val = parts[0] if len(parts) == 1 else " ".join(parts)
+                    except ValueError:
+                        if " #" in v:
+                            v = v.split(" #", 1)[0].strip()
+                        if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                            v = v[1:-1]
+                        val = v
+                    val = re.sub(
+                        r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}",
+                        lambda m: base.get(m.group(1), out.get(m.group(1), "")),
+                        val,
+                    )
+                    out[k] = val
+        except OSError:
+            return {}
+        return out
+
+    merged_env = dict(plist_env)
+    disabled_raw = merged_env.get("PYTHON_DOTENV_DISABLED", os.environ.get("PYTHON_DOTENV_DISABLED", ""))
+    dotenv_disabled = str(disabled_raw).strip().casefold() in {"1", "true", "t", "yes", "y"}
+    if not dotenv_disabled and effective_repo_env:
+        rp = os.path.expanduser(effective_repo_env)
+        if os.path.isfile(rp):
+            for k, v in _parse_dotenv(rp, merged_env).items():
+                merged_env.setdefault(k, v)
+    if effective_host_env:
+        hp = os.path.expanduser(effective_host_env)
+        if os.path.isfile(hp):
+            for k, v in _parse_dotenv(hp, merged_env).items():
+                merged_env.setdefault(k, v)
+    token = str(merged_env.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+
+if token:
+    sys.stdout.write(token)
+    sys.exit(0)
+sys.exit(1)
+PY
+  if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
   return "$rc"
 }
 
 _research_host_drain_body_drained() {
   local body="${1:-}" py=""
-  [ -n "$body" ] || return 1
+  if [ -z "$body" ]; then
+    return 1
+  fi
   py=$(_resolve_deploy_python) || return 1
-  "$py" -c 'import json, sys
+  "$py" -B -c 'import json, sys
 try:
     data = json.loads(sys.stdin.read())
 except Exception:
@@ -3591,11 +3998,30 @@ ok = (data.get("ok") is True) and (data.get("draining") is True) and (data.get("
 sys.exit(0 if ok else 1)' <<<"$body"
 }
 
-_research_service_health_body_ok() {
+_research_host_drain_body_active() {
   local body="${1:-}" py=""
-  [ -n "$body" ] || return 1
+  if [ -z "$body" ]; then
+    return 1
+  fi
   py=$(_resolve_deploy_python) || return 1
-  "$py" -c 'import json, sys
+  "$py" -B -c 'import json, sys
+try:
+    data = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+ok = (data.get("ok") is True) and (data.get("draining") is False)
+sys.exit(0 if ok else 1)' <<<"$body"
+}
+
+_bridge_health_body_ok() {
+  local body="${1:-}" py=""
+  if [ -z "$body" ]; then
+    return 1
+  fi
+  py=$(_resolve_deploy_python) || return 1
+  "$py" -B -c 'import json, sys
 try:
     data = json.loads(sys.stdin.read())
 except Exception:
@@ -3606,38 +4032,173 @@ ok = (data.get("ok") is True) and (data.get("draining") is not True)
 sys.exit(0 if ok else 1)' <<<"$body"
 }
 
+_research_host_health_body_ok() {
+  local body="${1:-}" py=""
+  if [ -z "$body" ]; then
+    return 1
+  fi
+  py=$(_resolve_deploy_python) || return 1
+  "$py" -B - "$REPO_ROOT" "$RESEARCH_HOST_PLIST_FILE" "${RESEARCH_HOST_ENV_FILE:-$HOME/.config/dalton/research-host.env}" "$body" <<'PY'
+import json
+import os
+import plistlib
+import sys
+
+repo_root, plist_path, default_host_env, body_raw = sys.argv[1:5]
+try:
+    data = json.loads(body_raw)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+if data.get("ok") is not True or data.get("draining") is True:
+    sys.exit(1)
+
+VALID_OWNERS = {"legacy_proxy_8943", "research_host_8951"}
+
+def _read_owner(path: str) -> str:
+    if not path:
+        return ""
+    p = os.path.expanduser(path)
+    if not os.path.isfile(p):
+        return ""
+    try:
+        with open(p, "r", encoding="utf-8") as fh:
+            obj = json.load(fh)
+        if isinstance(obj, dict):
+            raw = str(obj.get("target_owner") or "").strip()
+            if raw in VALID_OWNERS:
+                return raw
+    except Exception:
+        return ""
+    return ""
+
+explicit_paths: list[str] = []
+if plist_path and os.path.isfile(plist_path):
+    try:
+        with open(plist_path, "rb") as fh:
+            plist_data = plistlib.load(fh)
+        if isinstance(plist_data, dict):
+            env_dict = plist_data.get("EnvironmentVariables")
+            if isinstance(env_dict, dict):
+                for key in ("DALTON_GUIDEPOINT_OWNERSHIP_FILE", "DALTON_HOST_OWNERSHIP_FILE"):
+                    val = str(env_dict.get(key) or "").strip()
+                    if val:
+                        explicit_paths.append(val)
+    except Exception:
+        pass
+
+for key in ("DALTON_GUIDEPOINT_OWNERSHIP_FILE", "DALTON_HOST_OWNERSHIP_FILE"):
+    val = str(os.environ.get(key) or "").strip()
+    if val:
+        explicit_paths.append(val)
+
+canonical_ownership = os.path.join(
+    repo_root, "var", "dalton", "cutover-snapshots", "research-host", "handoff-journal.json"
+)
+
+effective_target_owner = ""
+for cand in explicit_paths:
+    owner = _read_owner(cand)
+    if owner:
+        effective_target_owner = owner
+        break
+if not effective_target_owner:
+    effective_target_owner = _read_owner(canonical_ownership)
+
+probes = data.get("probes")
+gp_probe = probes.get("guidepoint") if isinstance(probes, dict) else None
+probe_owner = str(gp_probe.get("target_owner") or "").strip() if isinstance(gp_probe, dict) else ""
+
+need_lock = (effective_target_owner == "research_host_8951") or (probe_owner == "research_host_8951")
+if need_lock:
+    if not isinstance(gp_probe, dict):
+        sys.exit(1)
+    if gp_probe.get("owner_lock_held") is not True:
+        sys.exit(1)
+    if gp_probe.get("standby") is not False:
+        sys.exit(1)
+
+sys.exit(0)
+PY
+}
+
+_research_service_health_body_ok() {
+  _bridge_health_body_ok "${1:-}"
+}
+
+_split_curl_body_and_code() {
+  local raw="${1:-}"
+  CURL_RESP_BODY=""
+  CURL_RESP_CODE=""
+  if [ -z "$raw" ]; then
+    return 0
+  fi
+  local last_line=""
+  last_line=$(printf '%s' "$raw" | awk 'END{print}')
+  case "$last_line" in
+    [0-9][0-9][0-9])
+      CURL_RESP_CODE="$last_line"
+      CURL_RESP_BODY=$(printf '%s\n' "$raw" | sed '$d')
+      ;;
+    *)
+      CURL_RESP_BODY="$raw"
+      CURL_RESP_CODE="200"
+      ;;
+  esac
+}
+
 drain_research_host() {
   local _xtrace_was_on=0
   case "$-" in
     *x*) _xtrace_was_on=1; set +x ;;
   esac
   local timeout="${1:-$RESEARCH_HOST_DRAIN_TIMEOUT}"
-  local token="" body="" rc=0 ok=0 deadline=0 now=0 remaining=0 max_time=5 sleep_s=0
+  local token="" raw_resp="" body="" http_code="" rc=0 ok=0 deadline=0 now=0 remaining=0 max_time=5 sleep_s=0
   if ! token=$(_read_research_host_admin_token); then
-    echo "ERROR: cannot read DALTON_RESEARCH_ADMIN_TOKEN from ${RESEARCH_HOST_ENV_FILE}" >&2
+    echo "ERROR: cannot read DALTON_RESEARCH_ADMIN_TOKEN (checked plist ${RESEARCH_HOST_PLIST_FILE} and ${RESEARCH_HOST_ENV_FILE})" >&2
     token=""
-    [ "$_xtrace_was_on" = "1" ] && set -x
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
     return 1
   fi
+  RESEARCH_HOST_DRAINED=1
   RESEARCH_HOST_TOUCHED=1
   deadline=$(( $(date +%s) + timeout ))
   max_time=5
   if [ "$timeout" -lt "$max_time" ] 2>/dev/null; then
     max_time="$timeout"
   fi
-  [ "$max_time" -lt 1 ] 2>/dev/null && max_time=1
+  if [ "$max_time" -lt 1 ] 2>/dev/null; then
+    max_time=1
+  fi
   rc=0
-  body=$(curl -q -sf --max-time "$max_time" --noproxy '*' -X POST -H "Content-Type: application/json" -H @- -d '{"drain":true}' "http://127.0.0.1:${RESEARCH_HOST_PORT}/admin/drain" <<<"Authorization: Bearer ${token}" 2>/dev/null) || rc=$?
+  raw_resp=$(curl -q -sS --max-time "$max_time" --noproxy '*' -w '\n%{http_code}' -X POST -H "Content-Type: application/json" -H @- -d '{"drain":true}' "http://127.0.0.1:${RESEARCH_HOST_PORT}/admin/drain" <<<"Authorization: Bearer ${token}" 2>/dev/null) || rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "ERROR: research-host POST /admin/drain failed (exit=${rc})" >&2
     token=""
-    [ "$_xtrace_was_on" = "1" ] && set -x
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  _split_curl_body_and_code "$raw_resp"
+  body="$CURL_RESP_BODY"
+  http_code="$CURL_RESP_CODE"
+  if [ "$http_code" = "401" ]; then
+    echo "ERROR: research-host POST /admin/drain returned HTTP 401 (unauthorized)" >&2
+    RESEARCH_HOST_DRAINED=0
+    token=""
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  if [ "$http_code" != "200" ]; then
+    echo "ERROR: research-host POST /admin/drain returned HTTP ${http_code:-unknown}" >&2
+    token=""
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
     return 1
   fi
   if _research_host_drain_body_drained "$body"; then
     token=""
     echo "research-host drained (in_flight=0)"
-    [ "$_xtrace_was_on" = "1" ] && set -x
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
     return 0
   fi
   while :; do
@@ -3651,10 +4212,21 @@ drain_research_host() {
       max_time="$remaining"
     fi
     rc=0
-    body=$(curl -q -sf --max-time "$max_time" --noproxy '*' -H @- "http://127.0.0.1:${RESEARCH_HOST_PORT}/admin/drain" <<<"Authorization: Bearer ${token}" 2>/dev/null) || rc=$?
-    if [ "$rc" -eq 0 ] && _research_host_drain_body_drained "$body"; then
-      ok=1
-      break
+    raw_resp=$(curl -q -sS --max-time "$max_time" --noproxy '*' -w '\n%{http_code}' -H @- "http://127.0.0.1:${RESEARCH_HOST_PORT}/admin/drain" <<<"Authorization: Bearer ${token}" 2>/dev/null) || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      _split_curl_body_and_code "$raw_resp"
+      body="$CURL_RESP_BODY"
+      http_code="$CURL_RESP_CODE"
+      if [ "$http_code" = "401" ]; then
+        echo "ERROR: research-host GET /admin/drain returned HTTP 401 (unauthorized)" >&2
+        token=""
+        if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+        return 1
+      fi
+      if [ "$http_code" = "200" ] && _research_host_drain_body_drained "$body"; then
+        ok=1
+        break
+      fi
     fi
     now=$(date +%s)
     remaining=$(( deadline - now ))
@@ -3666,18 +4238,67 @@ drain_research_host() {
       if [ "$remaining" -lt "$sleep_s" ]; then
         sleep_s="$remaining"
       fi
-      sleep "$sleep_s"
+      sleep "$sleep_s" &
+      ACTIVE_SLEEP_PID=$!
+      wait "$ACTIVE_SLEEP_PID" 2>/dev/null || true
+      ACTIVE_SLEEP_PID=""
     fi
   done
   token=""
   if [ "$ok" = "1" ]; then
     echo "research-host drained (in_flight=0)"
-    [ "$_xtrace_was_on" = "1" ] && set -x
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
     return 0
   fi
   echo "ERROR: research-host drain timed out after ${timeout}s (in_flight did not reach 0)" >&2
-  [ "$_xtrace_was_on" = "1" ] && set -x
+  if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
   return 1
+}
+
+undrain_research_host() {
+  local _xtrace_was_on=0
+  case "$-" in
+    *x*) _xtrace_was_on=1; set +x ;;
+  esac
+  local timeout="${1:-$RESEARCH_HOST_WAIT_TIMEOUT}"
+  local token="" raw_resp="" body="" http_code="" rc=0 max_time=5
+  if ! token=$(_read_research_host_admin_token); then
+    echo "ERROR: cannot read DALTON_RESEARCH_ADMIN_TOKEN to restore research-host drain=false" >&2
+    token=""
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  if [ "$timeout" -lt "$max_time" ] 2>/dev/null; then
+    max_time="$timeout"
+  fi
+  if [ "$max_time" -lt 1 ] 2>/dev/null; then
+    max_time=1
+  fi
+  rc=0
+  raw_resp=$(curl -q -sS --max-time "$max_time" --noproxy '*' -w '\n%{http_code}' -X POST -H "Content-Type: application/json" -H @- -d '{"drain":false}' "http://127.0.0.1:${RESEARCH_HOST_PORT}/admin/drain" <<<"Authorization: Bearer ${token}" 2>/dev/null) || rc=$?
+  token=""
+  if [ "$rc" -ne 0 ]; then
+    echo "ERROR: research-host POST /admin/drain (drain=false) failed (exit=${rc})" >&2
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  _split_curl_body_and_code "$raw_resp"
+  body="$CURL_RESP_BODY"
+  http_code="$CURL_RESP_CODE"
+  if [ "$http_code" != "200" ] || ! _research_host_drain_body_active "$body"; then
+    echo "ERROR: research-host POST /admin/drain (drain=false) did not confirm active state (http=${http_code:-unknown})" >&2
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  if ! wait_research_host_health "$timeout"; then
+    echo "ERROR: research-host did not confirm accepting requests on /healthz after drain=false" >&2
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  RESEARCH_HOST_DRAINED=0
+  echo "research-host undrained and accepting requests"
+  if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+  return 0
 }
 
 wait_research_host_health() {
@@ -3694,9 +4315,12 @@ wait_research_host_health() {
     if [ "$remaining" -lt "$max_time" ]; then
       max_time="$remaining"
     fi
+    if [ "$max_time" -lt 1 ] 2>/dev/null; then
+      max_time=1
+    fi
     rc=0
     body=$(curl -q -sf --max-time "$max_time" --noproxy '*' "http://127.0.0.1:${RESEARCH_HOST_PORT}/healthz" 2>/dev/null) || rc=$?
-    if [ "$rc" -eq 0 ] && _research_service_health_body_ok "$body"; then
+    if [ "$rc" -eq 0 ] && _research_host_health_body_ok "$body"; then
       ok=1
       break
     fi
@@ -3723,7 +4347,8 @@ wait_research_host_health() {
 
 wait_bridge_health() {
   local timeout="${1:-$BRIDGE_WAIT_TIMEOUT}"
-  local ok=0 deadline=0 now=0 remaining=0 max_time=5 sleep_s=0 body="" rc=0
+  local req_max="${BRIDGE_HEALTH_REQUEST_TIMEOUT:-35}"
+  local ok=0 deadline=0 now=0 remaining=0 max_time=0 sleep_s=0 body="" rc=0
   deadline=$(( $(date +%s) + timeout ))
   while :; do
     now=$(date +%s)
@@ -3731,13 +4356,16 @@ wait_bridge_health() {
     if [ "$remaining" -le 0 ]; then
       break
     fi
-    max_time=5
-    if [ "$remaining" -lt "$max_time" ]; then
+    max_time="$req_max"
+    if [ "$remaining" -lt "$max_time" ] 2>/dev/null; then
       max_time="$remaining"
+    fi
+    if [ "$max_time" -lt 1 ] 2>/dev/null; then
+      max_time=1
     fi
     rc=0
     body=$(curl -q -sf --max-time "$max_time" --noproxy '*' "http://127.0.0.1:${BRIDGE_PORT}/healthz" 2>/dev/null) || rc=$?
-    if [ "$rc" -eq 0 ] && _research_service_health_body_ok "$body"; then
+    if [ "$rc" -eq 0 ] && _bridge_health_body_ok "$body"; then
       ok=1
       break
     fi
@@ -3762,22 +4390,58 @@ wait_bridge_health() {
   return 1
 }
 
+_format_deploy_record() {
+  local cur_head="${1:-unknown}" extra="${2:-}"
+  local target_ref="${TARGET:-$cur_head}"
+  local rec="部署记录: PRE_FF=${PRE_FF:-未知}, TARGET=${target_ref:-未知}, HEAD=${cur_head}, backend_touched=${BACKEND_TOUCHED}, crawler_touched=${CRAWLER_TOUCHED}, edge_touched=${EDGE_TOUCHED}, bridge_touched=${BRIDGE_TOUCHED}, research_host_touched=${RESEARCH_HOST_TOUCHED}, research_host_drained=${RESEARCH_HOST_DRAINED}, research_host_restarted=${RESEARCH_HOST_RESTARTED}, image_rebuilt=${IMAGE_REBUILT}, gateway_switched=${GATEWAY_SWITCHED}"
+  if [ -n "$extra" ]; then
+    rec="${rec}, ${extra}"
+  fi
+  printf '%s\n' "$rec"
+}
+
 _print_research_services_revert_manual_instructions() {
   local cur_head="${1:-unknown}" failed_summary="${2:-unknown}"
-  local target_ref="${TARGET:-$cur_head}"
-  echo "部署记录: PRE_FF=${PRE_FF:-未知}, TARGET=${target_ref:-未知}, HEAD=${cur_head}, backend_touched=${BACKEND_TOUCHED}, crawler_touched=${CRAWLER_TOUCHED}, edge_touched=${EDGE_TOUCHED}, bridge_touched=${BRIDGE_TOUCHED}, research_host_touched=${RESEARCH_HOST_TOUCHED}, gateway_switched=${GATEWAY_SWITCHED}"
+  local host_skipped="${3:-0}" bridge_skipped="${4:-0}" undrain_failed="${5:-0}"
+  local skipped_list=""
+  if [ "$host_skipped" = "1" ]; then
+    skipped_list="com.dalton.research-host"
+  fi
+  if [ "$bridge_skipped" = "1" ]; then
+    if [ -n "$skipped_list" ]; then
+      skipped_list="${skipped_list}, com.dalton.researchdata-bridge"
+    else
+      skipped_list="com.dalton.researchdata-bridge"
+    fi
+  fi
+  _format_deploy_record "$cur_head"
   echo "人工处理说明（宿主机研究服务回退存在失败步骤: ${failed_summary}；以下命令都在部署检出根目录执行: cd ${REPO_ROOT}）："
+  if [ -n "$skipped_list" ]; then
+    echo "已跳过的重启: ${skipped_list}（原因: 旧代码 .venv 同步失败，为避免在未恢复的依赖上启动已跳过重启）。"
+  fi
+  if [ "$undrain_failed" = "1" ]; then
+    echo "注意: 研究宿主在重启前已发起排空，自动恢复 drain=false 未确认成功，请先检查 :${RESEARCH_HOST_PORT}/healthz 与 /admin/drain 状态。"
+  fi
   echo "1. 查看研究宿主与研究数据桥日志及 launchd 状态："
   echo "     tail -n 100 ~/Library/Logs/Dalton/dalton-research-host.err.log ~/Library/Logs/dalton-researchdata-bridge.err.log"
   echo "     launchctl list | grep -E 'com\.dalton\.(research-host|researchdata-bridge)'"
-  echo "2. 按顺序手工重启并核验健康接口（先研究宿主，再研究数据桥，最后后端）："
-  if [ "$RESEARCH_HOST_TOUCHED" = "1" ]; then
-    echo "     launchctl kickstart -k gui/\$(id -u)/com.dalton.research-host"
-    echo "     curl -fsS -m3 http://127.0.0.1:${RESEARCH_HOST_PORT}/healthz"
+  if [ -n "$skipped_list" ]; then
+    echo "2. 先恢复旧代码 .venv 依赖并确认成功："
+    echo "     uv sync --frozen"
+    echo "3. 依赖恢复后，按顺序手工重启并核验健康接口（先研究宿主，再研究数据桥，最后后端）："
+  else
+    echo "2. 按顺序手工重启或恢复接单，并核验健康接口（先研究宿主，再研究数据桥，最后后端）："
   fi
-  if [ "$BRIDGE_TOUCHED" = "1" ]; then
+  if [ "$RESEARCH_HOST_RESTARTED" = "1" ] || [ "$host_skipped" = "1" ]; then
+    echo "     launchctl kickstart -k gui/\$(id -u)/com.dalton.research-host"
+    echo "     curl -fsS -m5 http://127.0.0.1:${RESEARCH_HOST_PORT}/healthz"
+  elif [ "$undrain_failed" = "1" ]; then
+    echo "     # 向 :${RESEARCH_HOST_PORT}/admin/drain 发送 {\"drain\":false}（管理令牌经 stdin 传入）并核验 /healthz："
+    echo "     curl -fsS -m5 http://127.0.0.1:${RESEARCH_HOST_PORT}/healthz"
+  fi
+  if [ "$BRIDGE_TOUCHED" = "1" ] || [ "$bridge_skipped" = "1" ]; then
     echo "     launchctl kickstart -k gui/\$(id -u)/com.dalton.researchdata-bridge"
-    echo "     curl -fsS -m3 http://127.0.0.1:${BRIDGE_PORT}/healthz"
+    echo "     curl -fsS -m${BRIDGE_HEALTH_REQUEST_TIMEOUT:-35} http://127.0.0.1:${BRIDGE_PORT}/healthz"
   fi
   echo "     curl -fsS -m3 http://127.0.0.1:8000/health"
 }
@@ -3801,7 +4465,7 @@ _print_gateway_rollback_instructions() {
   local cur_head="$1" restore_status="$2" kickstart_status="$3" health_status="$4" disk_version="$5"
   local target_ref="${TARGET:-$cur_head}"
   echo "GATEWAY ROLLBACK — 渠道网关部署失败，仅处理网关回滚，后端与数据库保持新版未回退。"
-  echo "部署记录: PRE_FF=${PRE_FF:-未知}, TARGET=${target_ref:-未知}, HEAD=${cur_head}, backend_touched=${BACKEND_TOUCHED}, crawler_touched=${CRAWLER_TOUCHED}, edge_touched=${EDGE_TOUCHED}, bridge_touched=${BRIDGE_TOUCHED}, research_host_touched=${RESEARCH_HOST_TOUCHED}, gateway_switched=${GATEWAY_SWITCHED}"
+  _format_deploy_record "$cur_head"
   echo "文件换回: ${restore_status}"
   echo "进程重启: ${kickstart_status}"
   echo "健康复查: ${health_status}"
@@ -3914,6 +4578,13 @@ CRAWLER_TOUCHED="${CRAWLER_TOUCHED:-0}"
 EDGE_TOUCHED="${EDGE_TOUCHED:-0}"
 BRIDGE_TOUCHED="${BRIDGE_TOUCHED:-0}"
 RESEARCH_HOST_TOUCHED="${RESEARCH_HOST_TOUCHED:-0}"
+RESEARCH_HOST_DRAINED="${RESEARCH_HOST_DRAINED:-0}"
+RESEARCH_HOST_RESTARTED="${RESEARCH_HOST_RESTARTED:-0}"
+RESEARCH_HOST_UNDRAIN_STATE="${RESEARCH_HOST_UNDRAIN_STATE:-none}"
+IMAGE_REBUILD_NEEDED="${IMAGE_REBUILD_NEEDED:-0}"
+IMAGE_REBUILT="${IMAGE_REBUILT:-0}"
+IMAGE_ROLLBACK_TAG="${IMAGE_ROLLBACK_TAG:-}"
+IMAGE_ROLLBACK_TAG_CREATED="${IMAGE_ROLLBACK_TAG_CREATED:-0}"
 GATEWAY_SWITCHED="${GATEWAY_SWITCHED:-0}"
 GATEWAY_BUILD_FAILED="${GATEWAY_BUILD_FAILED:-0}"
 GATEWAY_REVERT_STATE="${GATEWAY_REVERT_STATE:-not_switched}"
@@ -3950,6 +4621,7 @@ ACTIVE_REEXEC_TMP_DIR=""
 ACTIVE_STEP_CHILD_PID=""
 ACTIVE_STEP_PGID=""
 ACTIVE_STEP_OUT_FILE=""
+ACTIVE_SLEEP_PID=""
 
 _print_manual_revert_instructions() {
   local cur_head="$1" cur_dalton_rev="$2" cur_upstream_rev="$3"
@@ -4035,7 +4707,12 @@ _print_manual_revert_instructions() {
   else
     echo "AUTO-REVERT ABORTED — 原因：${reason}脚本不执行 git reset、不降级、不停服务，保持当前代码（HEAD=${cur_head}）与各服务现状。"
   fi
-  echo "部署记录: PRE_FF=${PRE_FF:-未知}, TARGET=${target_ref:-未知}, HEAD=${cur_head}, backend_touched=${BACKEND_TOUCHED}, crawler_touched=${CRAWLER_TOUCHED}, edge_touched=${EDGE_TOUCHED}, bridge_touched=${BRIDGE_TOUCHED}, research_host_touched=${RESEARCH_HOST_TOUCHED}, gateway_switched=${GATEWAY_SWITCHED}, gateway_revert_state=${GATEWAY_REVERT_STATE:-not_switched}, gateway_revert_health_ok=${GATEWAY_REVERT_HEALTH_OK:-0}"
+  _format_deploy_record "$cur_head" "gateway_revert_state=${GATEWAY_REVERT_STATE:-not_switched}, gateway_revert_health_ok=${GATEWAY_REVERT_HEALTH_OK:-0}"
+  if [ "${RESEARCH_HOST_UNDRAIN_STATE:-none}" = "ok" ]; then
+    echo "  研究宿主状态: 重启前已发起排空，已自动发送 drain=false 并确认 :${RESEARCH_HOST_PORT}/healthz 恢复接单。"
+  elif [ "${RESEARCH_HOST_UNDRAIN_STATE:-none}" = "failed" ]; then
+    echo "  【重要】研究宿主在重启前已发起排空，自动恢复 drain=false 未确认成功，请先检查 :${RESEARCH_HOST_PORT}/admin/drain 与 :${RESEARCH_HOST_PORT}/healthz。"
+  fi
   echo "  Dalton 链 (alembic_version_dalton): 部署前=${PRE_FF_DALTON_REV:-未能读取}, 刚才读到=${cur_dalton_rev:-未能读取}"
   echo "  上游链   (alembic_version):        部署前=${PRE_FF_UPSTREAM_REV:-未能读取}, 刚才读到=${cur_upstream_rev:-未能读取}"
   echo "  PRE_FF (${PRE_FF:-未知}) 迁移链 head: dalton=${pre_ff_dalton:-未能解析}, upstream=${pre_ff_upstream:-未能解析}"
@@ -4122,6 +4799,10 @@ _print_manual_revert_instructions() {
     echo "   在启动网关之前，请对比 git rev-parse \"\${RESET_SHA}:integrations/dalton-channel-gateway\" 与当前网关已知树哈希 (${actual_gw_tree:-未知}；${pending_note})；若未知、不相等或存在 .deploy-gateway-pending，请在复位后的代码上使用独立目录重建并原子切换（加载 reset 前备份的 /tmp/dalton_deploy_main.sh）："
     echo "     DALTON_REPO_ROOT=\"${REPO_ROOT}\" DALTON_DEPLOY_LIB_ONLY=1 bash -c 'source /tmp/dalton_deploy_main.sh && manual_rebuild_gateway_release'"
   fi
+  if [ "${IMAGE_REBUILT:-0}" = "1" ] && [ -n "${IMAGE_ROLLBACK_TAG:-}" ]; then
+    echo "   本次部署已重建后端镜像（回退标签: ${IMAGE_ROLLBACK_TAG}）；如复位到 PRE_FF，重建容器前先恢复镜像标签："
+    echo "     docker tag ${IMAGE_ROLLBACK_TAG} ${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG}"
+  fi
   echo "     docker compose up -d --no-deps --force-recreate backend crawler edge"
   echo "9. 【方案 B】恢复宿主机服务与看门狗，并验证："
   echo "     launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/com.dalton.monitor-feeds.plist"
@@ -4166,6 +4847,7 @@ _can_auto_revert_to_pre_ff() {
 revert_deploy() {
   local need_post_health=0 post_ok=1 cur_head gw_dir="" rel_dir="" revert_expected_build=""
   local cur_dalton_rev="" cur_upstream_rev="" fe_was_switched="${FRONTEND_SWITCHED:-0}"
+  local uv_sync_ok=1 research_host_restart_skipped=0 bridge_restart_skipped=0 research_host_undrain_failed=0
   local -a failed_steps=()
 
   gw_dir=$(_gateway_dir)
@@ -4174,6 +4856,7 @@ revert_deploy() {
   GATEWAY_REVERT_KICKSTART_OK=0
   GATEWAY_REVERT_HEALTH_OK=0
   FRONTEND_REVERT_STATE="not_switched"
+  RESEARCH_HOST_UNDRAIN_STATE="none"
 
   # Restore frontend symlink BEFORE checking _can_auto_revert_to_pre_ff and BEFORE
   # git reset --keep, so neither migration protection nor a git reset failure can leave
@@ -4221,6 +4904,33 @@ revert_deploy() {
     fi
   fi
 
+  # If research-host drain was initiated before kickstart, restore drain=false on the
+  # still-running old process BEFORE migration-protection checks so in-flight requests are
+  # never killed by kickstart -k and the old process never stays stuck in draining.
+  if [ "$RESEARCH_HOST_DRAINED" = "1" ] && [ "$RESEARCH_HOST_RESTARTED" = "0" ]; then
+    echo "$(date '+%T') restoring research-host drain=false (drained before restart)"
+    if undrain_research_host; then
+      RESEARCH_HOST_UNDRAIN_STATE="ok"
+    else
+      RESEARCH_HOST_UNDRAIN_STATE="failed"
+      research_host_undrain_failed=1
+      post_ok=0
+      failed_steps+=("research_host_undrain")
+    fi
+  fi
+
+  # If the backend image was rebuilt before any container was touched (e.g. import check or
+  # frontend build failed), restore :latest from the rollback tag before migration-protection
+  # checks so :latest never points at an unverified image.
+  if [ "$IMAGE_REBUILT" = "1" ] && [ "$BACKEND_TOUCHED" = "0" ] && [ "$CRAWLER_TOUCHED" = "0" ] && [ "$IMAGE_ROLLBACK_TAG_CREATED" = "1" ]; then
+    echo "$(date '+%T') restoring backend image tag ${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG} from ${IMAGE_ROLLBACK_TAG}"
+    if ! _restore_backend_image_tag; then
+      echo "WARN: failed to restore ${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG} from ${IMAGE_ROLLBACK_TAG}"
+      post_ok=0
+      failed_steps+=("image_tag_revert")
+    fi
+  fi
+
   if ! _can_auto_revert_to_pre_ff; then
     # Preserve both previous and new frontend release directories for operator inspection/choice.
     if [ "$GATEWAY_SWITCHED" = "1" ] && [ "$GATEWAY_REVERT_STATE" = "reverted" ] && [ "$GATEWAY_REVERT_KICKSTART_OK" = "1" ]; then
@@ -4255,6 +4965,7 @@ revert_deploy() {
   fi
   if ! uv sync --frozen -q >/dev/null 2>&1; then
     echo "WARN: host venv re-sync failed"
+    uv_sync_ok=0
     post_ok=0
     failed_steps+=("uv_sync")
   fi
@@ -4280,52 +4991,87 @@ revert_deploy() {
   else
     echo "reverted to $(git rev-parse --short=9 HEAD), previous frontend release preserved"
   fi
-  if [ "$RESEARCH_HOST_TOUCHED" = "1" ]; then
-    echo "$(date '+%T') reverting research-host"
-    if launchctl kickstart -k "gui/$(id -u)/com.dalton.research-host" >/dev/null 2>&1; then
-      if wait_research_host_health; then
-        echo "POST-REVERT CHECK: research-host health OK"
-      else
-        echo "POST-REVERT CHECK: research-host health FAILED"
-        post_ok=0
-        failed_steps+=("research_host_health")
-      fi
-    else
-      echo "WARN: research-host revert kickstart failed"
+  if [ "$RESEARCH_HOST_RESTARTED" = "1" ]; then
+    if [ "$uv_sync_ok" != "1" ] && _service_uses_repo_venv "research_host"; then
+      echo "WARN: skipping research-host revert restart because host .venv re-sync failed"
       post_ok=0
-      failed_steps+=("research_host_revert")
+      research_host_restart_skipped=1
+      failed_steps+=("research_host_revert_skipped_uv_sync")
+    else
+      echo "$(date '+%T') reverting research-host"
+      if launchctl kickstart -k "gui/$(id -u)/com.dalton.research-host" >/dev/null 2>&1; then
+        if wait_research_host_health; then
+          echo "POST-REVERT CHECK: research-host health OK"
+        else
+          echo "POST-REVERT CHECK: research-host health FAILED"
+          post_ok=0
+          failed_steps+=("research_host_health")
+        fi
+      else
+        echo "WARN: research-host revert kickstart failed"
+        post_ok=0
+        failed_steps+=("research_host_revert")
+      fi
     fi
   fi
   if [ "$BRIDGE_TOUCHED" = "1" ]; then
-    echo "$(date '+%T') reverting researchdata-bridge"
-    if launchctl kickstart -k "gui/$(id -u)/com.dalton.researchdata-bridge" >/dev/null 2>&1; then
-      if wait_bridge_health; then
-        echo "POST-REVERT CHECK: bridge health OK"
+    if [ "$uv_sync_ok" != "1" ] && _service_uses_repo_venv "bridge"; then
+      echo "WARN: skipping researchdata-bridge revert restart because host .venv re-sync failed"
+      post_ok=0
+      bridge_restart_skipped=1
+      failed_steps+=("bridge_revert_skipped_uv_sync")
+    else
+      echo "$(date '+%T') reverting researchdata-bridge"
+      if launchctl kickstart -k "gui/$(id -u)/com.dalton.researchdata-bridge" >/dev/null 2>&1; then
+        if wait_bridge_health; then
+          echo "POST-REVERT CHECK: bridge health OK"
+        else
+          echo "POST-REVERT CHECK: bridge health FAILED"
+          post_ok=0
+          failed_steps+=("bridge_health")
+        fi
       else
-        echo "POST-REVERT CHECK: bridge health FAILED"
+        echo "WARN: bridge revert kickstart failed"
         post_ok=0
-        failed_steps+=("bridge_health")
+        failed_steps+=("bridge_revert")
+      fi
+    fi
+  fi
+  if [ "$IMAGE_REBUILT" = "1" ] && { [ "$BACKEND_TOUCHED" = "1" ] || [ "$CRAWLER_TOUCHED" = "1" ]; }; then
+    echo "$(date '+%T') restoring backend image tag ${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG} from ${IMAGE_ROLLBACK_TAG}"
+    if _restore_backend_image_tag; then
+      echo "$(date '+%T') recreating backend/crawler containers on restored image"
+      if ! recreate_backend_and_crawler "$CRAWLER_TOUCHED"; then
+        echo "WARN: backend/crawler revert recreate failed"
+        post_ok=0
+        if [ "$BACKEND_TOUCHED" = "1" ]; then
+          failed_steps+=("backend_revert")
+        fi
+        if [ "$CRAWLER_TOUCHED" = "1" ]; then
+          failed_steps+=("crawler_revert")
+        fi
       fi
     else
-      echo "WARN: bridge revert kickstart failed"
+      echo "WARN: failed to restore ${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG} from ${IMAGE_ROLLBACK_TAG}; skipping container recreate"
       post_ok=0
-      failed_steps+=("bridge_revert")
+      failed_steps+=("image_tag_revert")
     fi
-  fi
-  if [ "$BACKEND_TOUCHED" = "1" ]; then
-    echo "$(date '+%T') reverting backend"
-    if ! apply_backend; then
-      echo "WARN: backend revert failed"
-      post_ok=0
-      failed_steps+=("backend_revert")
+  else
+    if [ "$BACKEND_TOUCHED" = "1" ]; then
+      echo "$(date '+%T') reverting backend"
+      if ! apply_backend; then
+        echo "WARN: backend revert failed"
+        post_ok=0
+        failed_steps+=("backend_revert")
+      fi
     fi
-  fi
-  if [ "$CRAWLER_TOUCHED" = "1" ]; then
-    echo "$(date '+%T') reverting crawler"
-    if ! apply_crawler; then
-      echo "WARN: crawler revert failed"
-      post_ok=0
-      failed_steps+=("crawler_revert")
+    if [ "$CRAWLER_TOUCHED" = "1" ]; then
+      echo "$(date '+%T') reverting crawler"
+      if ! apply_crawler; then
+        echo "WARN: crawler revert failed"
+        post_ok=0
+        failed_steps+=("crawler_revert")
+      fi
     fi
   fi
   if [ "$EDGE_TOUCHED" = "1" ]; then
@@ -4411,11 +5157,14 @@ revert_deploy() {
     else
       echo "POST-REVERT REPORT: all revert steps passed"
     fi
+    _format_deploy_record "$cur_head"
     return 0
   else
     echo "POST-REVERT REPORT: FAILED (failed steps: ${failed_steps[*]})"
-    if [ "$RESEARCH_HOST_TOUCHED" = "1" ] || [ "$BRIDGE_TOUCHED" = "1" ]; then
-      _print_research_services_revert_manual_instructions "$cur_head" "${failed_steps[*]}"
+    if [ "$RESEARCH_HOST_TOUCHED" = "1" ] || [ "$BRIDGE_TOUCHED" = "1" ] || [ "$research_host_restart_skipped" = "1" ] || [ "$bridge_restart_skipped" = "1" ] || [ "$research_host_undrain_failed" = "1" ]; then
+      _print_research_services_revert_manual_instructions "$cur_head" "${failed_steps[*]}" "$research_host_restart_skipped" "$bridge_restart_skipped" "$research_host_undrain_failed"
+    else
+      _format_deploy_record "$cur_head"
     fi
     return 1
   fi
@@ -5494,6 +6243,13 @@ run_deploy_main() {
     EDGE_TOUCHED=0
     BRIDGE_TOUCHED=0
     RESEARCH_HOST_TOUCHED=0
+    RESEARCH_HOST_DRAINED=0
+    RESEARCH_HOST_RESTARTED=0
+    RESEARCH_HOST_UNDRAIN_STATE="none"
+    IMAGE_REBUILD_NEEDED=0
+    IMAGE_REBUILT=0
+    IMAGE_ROLLBACK_TAG=""
+    IMAGE_ROLLBACK_TAG_CREATED=0
     GATEWAY_SWITCHED=0
     GATEWAY_BUILD_FAILED=0
     GATEWAY_REVERT_STATE="not_switched"
@@ -5740,6 +6496,13 @@ run_deploy_main() {
     EDGE_TOUCHED=0
     BRIDGE_TOUCHED=0
     RESEARCH_HOST_TOUCHED=0
+    RESEARCH_HOST_DRAINED=0
+    RESEARCH_HOST_RESTARTED=0
+    RESEARCH_HOST_UNDRAIN_STATE="none"
+    IMAGE_REBUILD_NEEDED=0
+    IMAGE_REBUILT=0
+    IMAGE_ROLLBACK_TAG=""
+    IMAGE_ROLLBACK_TAG_CREATED=0
     GATEWAY_SWITCHED=0
     GATEWAY_BUILD_FAILED=0
     GATEWAY_REVERT_STATE="not_switched"
@@ -5998,6 +6761,14 @@ run_deploy_main() {
       echo "research-host (com.dalton.research-host) is not loaded in launchd; skipping self-test and restart"
     fi
   fi
+  # Rebuild dalton-langalpha-backend:latest sequentially when Python/Dockerfile inputs changed,
+  # BEFORE frontend/gateway build, migrations, or restarting any service.
+  if ! _rebuild_backend_image_if_needed; then
+    echo "ERROR: backend image rebuild or import check failed: reverting (backend not restarted)" >&2
+    revert_deploy
+    release_deploy_lock || true
+    exit 1
+  fi
   # The build does not install: keep web/node_modules on the lockfile (sync5 changed it).
   (cd web && pnpm install --frozen-lockfile) >/dev/null 2>&1 || { echo "pnpm install failed: reverting"; revert_deploy; release_deploy_lock || true; exit 1; }
   rel_dir=$(_frontend_releases_dir)
@@ -6124,6 +6895,8 @@ run_deploy_main() {
         release_deploy_lock || true
         exit 1
       fi
+      RESEARCH_HOST_RESTARTED=1
+      RESEARCH_HOST_TOUCHED=1
       if ! launchctl kickstart -k "gui/$(id -u)/com.dalton.research-host"; then
         echo "ERROR: research-host kickstart failed: reverting" >&2
         revert_deploy
@@ -6154,22 +6927,42 @@ run_deploy_main() {
     launchctl list | grep researchdata-bridge || true
   fi
 
-  BACKEND_TOUCHED=1
-  if ! apply_backend; then
-    echo "ERROR: backend restart/recreate failed: reverting"
-    revert_deploy
-    release_deploy_lock || true
-    exit 1
-  fi
-  # P6b crawler service: same image as the backend, code from bind mounts, so a restart picks up the ff.
-  # --recreate also re-reads its compose definition; --no-build because it never has its own build.
-  if docker compose config --services 2>/dev/null | grep -qx crawler; then
-    CRAWLER_TOUCHED=1
-    if ! apply_crawler; then
-      echo "ERROR: crawler restart/recreate failed: reverting"
+  if [ "$IMAGE_REBUILT" = "1" ]; then
+    local _has_crawler_svc=0
+    if docker compose config --services 2>/dev/null | grep -qx crawler; then
+      _has_crawler_svc=1
+    fi
+    BACKEND_TOUCHED=1
+    if [ "$_has_crawler_svc" = "1" ]; then
+      CRAWLER_TOUCHED=1
+      echo "$(date '+%T') image rebuilt; force-recreating backend and crawler containers"
+    else
+      echo "$(date '+%T') image rebuilt; force-recreating backend container"
+    fi
+    if ! recreate_backend_and_crawler "$_has_crawler_svc"; then
+      echo "ERROR: backend/crawler container recreate after image rebuild failed: reverting"
       revert_deploy
       release_deploy_lock || true
       exit 1
+    fi
+  else
+    BACKEND_TOUCHED=1
+    if ! apply_backend; then
+      echo "ERROR: backend restart/recreate failed: reverting"
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
+    # P6b crawler service: same image as the backend, code from bind mounts, so a restart picks up the ff.
+    # --recreate also re-reads its compose definition; --no-build because it never has its own build.
+    if docker compose config --services 2>/dev/null | grep -qx crawler; then
+      CRAWLER_TOUCHED=1
+      if ! apply_crawler; then
+        echo "ERROR: crawler restart/recreate failed: reverting"
+        revert_deploy
+        release_deploy_lock || true
+        exit 1
+      fi
     fi
   fi
   if [ "$RECREATE_EDGE" = "1" ]; then
@@ -6317,6 +7110,7 @@ run_deploy_main() {
       echo "WARN: failed to remove $(_gateway_pending_file)" >&2
     fi
   fi
+  _format_deploy_record "$(git rev-parse HEAD 2>/dev/null || echo unknown)"
   release_deploy_lock || true
   trap - INT TERM
 }

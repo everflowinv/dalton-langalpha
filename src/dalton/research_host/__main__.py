@@ -149,7 +149,10 @@ def main(argv: list[str] | None = None) -> int:
                 sys.path.insert(0, p)
         for mod_name in cfg.extra_modules:
             importlib.import_module(mod_name)
-        print(f"research-host self-test ok (host={cfg.host}, port={cfg.port})")
+        loaded_extra = ",".join(cfg.extra_modules) if cfg.extra_modules else "none"
+        print(
+            f"research-host self-test ok (host={cfg.host}, port={cfg.port}, extra_modules={loaded_extra})"
+        )
         return 0
 
     configure_uv_threadpool_size()
