@@ -2233,7 +2233,7 @@ def _match_source_documents_for_cell(
 _SUB_ANNUAL_PERIOD_RE = re.compile(
     r"(?:^|[^0-9a-z])(?:"
     r"[1-4]q\s*\d{2,4}|q[1-4](?:\s*(?:fy)?\d{2,4})?|\d{2,4}\s*q[1-4]"
-    r"|(?:first|second|third|fourth|1st|2nd|3rd|4th)[\s\-]+quarter|quarters?"
+    r"|(?:first|second|third|fourth|1st|2nd|3rd|4th)[\s\-]+quarter|quarters?|(?:average\s+)?quarterly(?=\s+(?!basis|reporting|reports?|filings?|results?\s+announcements?)[a-z])"
     r"|(?:three|six|nine)\s+and\s+(?:six|nine|twelve)\s+months?"
     r"|three\s+months?\s+ended|six\s+months?\s+ended|nine\s+months?\s+ended"
     r"|h[12](?:\s*(?:fy)?\d{2,4})?|[12]h(?:\s*(?:fy)?\d{2,4})?"
@@ -2282,7 +2282,7 @@ def _period_matches_text(period_norm: str, period_raw: str, text: str) -> bool:
             explicit_fy
             and "止年度" in check
             and "年初至今" not in check
-            and len(re.findall(r"截至", check)) == 1
+            and len(re.findall(r"截[至止]", check)) == 1
         ):
             check = check.replace("累计", " ")
         if _SUB_ANNUAL_PERIOD_RE.search(check):
@@ -2519,12 +2519,6 @@ def _extract_facts_from_source_text(
         )
         c = _QUOTE_DATE_STRIP_RE.sub(" ", c)
         c = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", c)
-        c = re.sub(
-            r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2},?\s*(?:19|20)\d{2}\b",
-            " ",
-            c,
-            flags=re.IGNORECASE,
-        )
         c = re.sub(r"(?:19|20)\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日", " ", c)
         c = re.sub(
             r"\b(?:[1-4]Q\d{2,4}|Q[1-4]\s*(?:FY)?\d{2,4}|FY\d{2,4}|(?:6M|9M|H1|1H|H2|2H)\s*\d{2,4})\b",

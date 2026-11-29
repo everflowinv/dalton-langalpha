@@ -5624,3 +5624,20 @@ def test_final_date_strip_keeps_market_numbers():
     assert _mat_r6._quote_contains_value("domestic market 12025 million RMB", 12025) is True
     assert _mat_r6._quote_contains_value("As of March 31, 2025", 31) is False
     assert _mat_r6._quote_contains_value("As of 31st December 2025", 31) is False
+
+
+@_pytest_r6.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Average quarterly total revenue in FY2025 was USD 100 million.", False),
+        ("FY2025 quarterly revenue was 25", False),
+        ("For the year ended December 31, 2025, total revenue was $100 million, based on figures reported quarterly.", True),
+        ("截至2025年12月31日止年度业绩公告：截止2025年6月30日累计实现营业收入30亿元", False),
+    ],
+)
+def test_confirm_fy_quarterly_metric_and_second_cutoff(text, expected):
+    assert _mat_r6._period_matches_text("FY2025", "FY2025", text) is expected
+
+
+def test_confirm_month_abbreviation_ticker_not_stripped():
+    assert _mat_r6._quote_contains_value("MAR 12025 million USD", 12025) is True
