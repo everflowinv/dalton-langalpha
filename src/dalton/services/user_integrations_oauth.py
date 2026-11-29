@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -76,7 +76,9 @@ from src.dalton.integrations.constants import (
     build_integration_redirect_uri,
     get_connector_spec,
     has_google_calendar_event_write_scope,
+    is_feishu_mail_write_scope,
     is_google_calendar_write_scope,
+    is_google_mail_write_scope,
     scope_satisfied,
 )
 from src.dalton.integrations.oauth_clients import (
@@ -597,6 +599,113 @@ def _missing_min_scopes(provider: str, service: str, granted: Collection[str]) -
     return [s for s in required if not scope_satisfied(s, granted_set)]
 
 
+def _allowed_google_scopes_for_account(
+    base_scopes: Collection[str],
+    *,
+    other_persisted_connections: Sequence[IntegrationRow] = (),
+    google_project: str | None = None,
+    provider_account_id: str | None = None,
+    exclude_service: str | None = None,
+) -> set[str]:
+    """Compute allowed Google scopes as:
+    ``base_scopes ∪ {persisted scopes of same user's other connections under (google_project, provider_account_id)}``.
+    """
+    allowed: set[str] = {str(s).strip() for s in base_scopes if str(s).strip()}
+    for row in other_persisted_connections:
+        if row.provider != "google":
+            continue
+        if exclude_service is not None and row.service == exclude_service:
+            continue
+        if (
+            google_project is not None
+            and extract_google_project(row.oauth_client_id) != google_project
+        ):
+            continue
+        if (
+            provider_account_id is not None
+            and row.provider_account_id != provider_account_id
+        ):
+            continue
+        for scope in _parse_scopes(row.granted_scopes):
+            allowed.add(scope)
+    return allowed
+
+
+def _unexpected_feishu_mail_write_scopes(
+    granted_scopes: Collection[str],
+) -> list[str]:
+    """Return any Feishu personal mail send/write/full-access scopes (forbidden in read-only Step 1)."""
+    return sorted(
+        {
+            str(raw).strip()
+            for raw in granted_scopes
+            if str(raw).strip() and is_feishu_mail_write_scope(str(raw).strip())
+        }
+    )
+
+
+def _unexpected_google_write_scopes(
+    granted_scopes: Collection[str],
+    allowed_scopes: Collection[str],
+) -> list[str]:
+    """Return any Google write/elevated scopes returned by OAuth (callback or refresh)
+    that fall outside ``allowed_scopes``.
+    """
+    allowed_set = {str(s).strip() for s in allowed_scopes if str(s).strip()}
+    unexpected: list[str] = []
+    for raw in granted_scopes:
+        scope = str(raw).strip()
+        if not scope or scope in allowed_set:
+            continue
+        if is_google_calendar_write_scope(scope) or is_google_mail_write_scope(scope):
+            unexpected.append(scope)
+    return sorted(set(unexpected))
+
+
+async def _check_unexpected_google_write_scopes(
+    *,
+    user_id: str,
+    service: str,
+    google_project: str,
+    provider_account_id: str,
+    granted_scopes: Collection[str],
+    base_scopes: Collection[str],
+    known_connections: Sequence[IntegrationRow] = (),
+    include_same_service_history: bool = False,
+    conn: Any = None,
+) -> list[str]:
+    """Shared callback & refresh validator for Google write-scope escalation.
+
+    Allowed set = ``base_scopes ∪ {persisted scopes of same user's connections under
+    the same (google_project, provider_account_id)}`` (excluding ``service`` unless
+    ``include_same_service_history=True``). Queries ``db.list_user_connections``
+    only when ``granted_scopes`` contains a write scope not already covered by
+    ``base_scopes`` and ``known_connections``.
+    """
+    eff_exclude_service = None if include_same_service_history else service
+    prelim_allowed = _allowed_google_scopes_for_account(
+        base_scopes,
+        other_persisted_connections=known_connections,
+        google_project=google_project,
+        provider_account_id=provider_account_id,
+        exclude_service=eff_exclude_service,
+    )
+    prelim_unexpected = _unexpected_google_write_scopes(granted_scopes, prelim_allowed)
+    if not prelim_unexpected:
+        return []
+    all_google_rows = await db.list_user_connections(
+        user_id, provider="google", conn=conn
+    )
+    full_allowed = _allowed_google_scopes_for_account(
+        base_scopes,
+        other_persisted_connections=[*known_connections, *all_google_rows],
+        google_project=google_project,
+        provider_account_id=provider_account_id,
+        exclude_service=eff_exclude_service,
+    )
+    return _unexpected_google_write_scopes(granted_scopes, full_allowed)
+
+
 def is_tracker_calendar_owner(user_id: str | None) -> bool:
     """Return True iff non-core profile, ``FUND_AUTOMATIONS`` is enabled, and ``user_id`` is the configured tracker calendar owner."""
     if is_core_profile():
@@ -889,6 +998,12 @@ async def start_oauth_authorization(
     """Create a 10-minute single-use OAuth state with PKCE and return the provider authorize URL."""
     norm_provider = str(provider or "").strip().lower()
     norm_service = str(service or "").strip().lower()
+    if allow_send_mail:
+        raise PersonalIntegrationError(
+            "当前阶段飞书邮箱仅支持只读授权，暂不开放发信权限。",
+            code="feishu_mail_send_not_enabled",
+            status_code=400,
+        )
     if get_connector_spec(norm_provider, norm_service) is None:
         raise PersonalIntegrationError(
             f"Unsupported integration: {norm_provider}/{norm_service}",
@@ -1018,9 +1133,8 @@ async def start_oauth_authorization(
         if norm_service == "calendar":
             feishu_scopes = list(FEISHU_CALENDAR_SCOPES)
         else:
+            # Batch 2 Step 1 strictly requests §3.3 read-only Feishu mail scopes only.
             feishu_scopes = list(FEISHU_MAIL_READONLY_SCOPES)
-            if allow_send_mail:
-                feishu_scopes.append(FEISHU_MAIL_SEND_SCOPE)
         requested_scope_str = _format_scopes(feishu_scopes)
         if switch_account:
             intent = OAuthIntent.SWITCH_ACCOUNT.value
@@ -2272,6 +2386,60 @@ async def handle_oauth_callback(
             )
 
         requested_list = _parse_scopes(state_row.requested_scopes)
+        if norm_provider == "google":
+            # Only allow tracker calendar write scopes when explicitly requested in this flow
+            # OR verifiable against persisted historical grants on the SAME (google_project, sub).
+            include_same_service_history = (
+                state_row.service == "calendar"
+                and is_tracker_calendar_owner(state_row.user_id)
+            )
+            unexpected_writes = await _check_unexpected_google_write_scopes(
+                user_id=state_row.user_id,
+                service=state_row.service,
+                google_project=extract_google_project(client_id),
+                provider_account_id=provider_account_id,
+                granted_scopes=granted_list,
+                base_scopes=requested_list,
+                include_same_service_history=include_same_service_history,
+            )
+            if unexpected_writes:
+                abandon_reason = "callback_unexpected_write_scopes"
+                logger.warning(
+                    "[integration-oauth] rejecting google/%s callback with unexpected write scopes (count=%d)",
+                    state_row.service,
+                    len(unexpected_writes),
+                )
+                return OAuthCallbackResult(
+                    status="error",
+                    provider=norm_provider,
+                    service=state_row.service,
+                    return_to=safe_return_to,
+                    error_code="unexpected_write_scopes",
+                    error_message=(
+                        "Google 返回了未请求的写入权限，为安全起见本次连接未保存；"
+                        "请先在 Google 账号权限页撤销旧授权后再重新连接。"
+                    ),
+                )
+        elif norm_provider == "feishu" and state_row.service == "mail":
+            unexpected_feishu_writes = _unexpected_feishu_mail_write_scopes(granted_list)
+            if unexpected_feishu_writes:
+                abandon_reason = "callback_unexpected_write_scopes"
+                logger.warning(
+                    "[integration-oauth] rejecting feishu/mail callback with unexpected write scopes (count=%d)",
+                    len(unexpected_feishu_writes),
+                )
+                return OAuthCallbackResult(
+                    status="error",
+                    provider=norm_provider,
+                    service=state_row.service,
+                    return_to=safe_return_to,
+                    error_code="unexpected_write_scopes",
+                    error_message=(
+                        "飞书返回了超出只读档位的发信/写入权限，为安全起见本次连接未保存；"
+                        "请先在飞书撤销旧授权后再重新连接只读权限。"
+                    ),
+                )
+
         explicit_tracker_write_requested: bool | None = (
             has_google_calendar_event_write_scope(requested_list)
             if norm_provider == "google" and state_row.service == "calendar"
@@ -3099,6 +3267,62 @@ async def _commit_refresh_success_tx(
                         if cas is None:
                             continue
                         c_epoch, c_tok_gen, c_att_gen = cas
+                        sib_unexpected_writes = (
+                            await _check_unexpected_google_write_scopes(
+                                user_id=user_id,
+                                service=sib.service,
+                                google_project=extract_google_project(sib.oauth_client_id),
+                                provider_account_id=sib.provider_account_id,
+                                granted_scopes=_parse_scopes(token_resp.scope),
+                                base_scopes=_parse_scopes(sib.granted_scopes),
+                                known_connections=locked_rows,
+                                conn=tx_conn,
+                            )
+                            if token_resp.scope
+                            else []
+                        )
+                        attempt_clause = (
+                            "AND refresh_attempt_gen = %(claimed_attempt_gen)s"
+                            if c_att_gen is not None
+                            else ""
+                        )
+                        if sib_unexpected_writes:
+                            logger.warning(
+                                "[integration-oauth] rejecting google/%s sibling refresh with unexpected write scopes (count=%d)",
+                                sib.service,
+                                len(sib_unexpected_writes),
+                            )
+                            await cur_sql.execute(
+                                f"""
+                                UPDATE dalton_user_integrations
+                                SET refresh_inflight_gen = NULL,
+                                    refresh_started_at = NULL,
+                                    refresh_inflight_until = NULL,
+                                    status = 'needs_reauth',
+                                    needs_reauth_at = COALESCE(needs_reauth_at, NOW()),
+                                    last_error_code = 'unexpected_write_scopes',
+                                    updated_at = NOW()
+                                WHERE user_id = %(user_id)s
+                                  AND provider = 'google'
+                                  AND service = %(service)s
+                                  AND oauth_client_id = %(client_id)s
+                                  AND provider_account_id = %(sub)s
+                                  AND auth_epoch = %(auth_epoch)s
+                                  AND token_generation = %(token_gen)s
+                                  AND status IN ('connected', 'refresh_ambiguous')
+                                  {attempt_clause}
+                                """,
+                                {
+                                    "user_id": user_id,
+                                    "service": sib.service,
+                                    "client_id": start_client_id,
+                                    "sub": start_sub,
+                                    "auth_epoch": c_epoch,
+                                    "token_gen": c_tok_gen,
+                                    "claimed_attempt_gen": c_att_gen,
+                                },
+                            )
+                            continue
                         new_sib_scopes = (
                             _format_scopes(_parse_scopes(token_resp.scope))
                             if token_resp.scope
@@ -3121,11 +3345,6 @@ async def _commit_refresh_success_tx(
                             else IntegrationStatus.CONNECTED.value
                         )
                         sib_err_code = "missing_required_scopes" if sib_missing else None
-                        attempt_clause = (
-                            "AND refresh_attempt_gen = %(claimed_attempt_gen)s"
-                            if c_att_gen is not None
-                            else ""
-                        )
                         await cur_sql.execute(
                             f"""
                             UPDATE dalton_user_integrations
@@ -3215,6 +3434,127 @@ async def _commit_refresh_success_tx(
             cas = _eligible_claimed_sibling(sib)
             if cas is not None:
                 rows_to_update.append((sib, cas[0], cas[1], cas[2]))
+
+        # Before saving refreshed Google tokens/scopes, verify returned write scopes against
+        # allowed = current row's persisted scopes ∪ user's other persisted connections under
+        # the same (google_project, provider_account_id). Refuse & prompt reauth on escalation.
+        if provider == "google" and token_resp.scope:
+            refresh_scope_tokens = _parse_scopes(token_resp.scope)
+            unexpected_refresh_writes = await _check_unexpected_google_write_scopes(
+                user_id=user_id,
+                service=cur.service,
+                google_project=extract_google_project(cur.oauth_client_id),
+                provider_account_id=cur.provider_account_id,
+                granted_scopes=refresh_scope_tokens,
+                base_scopes=_parse_scopes(cur.granted_scopes),
+                known_connections=locked_rows,
+                conn=tx_conn,
+            )
+            if unexpected_refresh_writes:
+                logger.warning(
+                    "[integration-oauth] rejecting google/%s refresh with unexpected write scopes (count=%d)",
+                    cur.service,
+                    len(unexpected_refresh_writes),
+                )
+                async with tx_conn.cursor() as cur_sql:
+                    for target, c_epoch, c_tok_gen, c_att_gen in rows_to_update:
+                        attempt_clause = (
+                            "AND refresh_attempt_gen = %(expected_attempt_gen)s"
+                            if c_att_gen is not None
+                            else ""
+                        )
+                        await cur_sql.execute(
+                            f"""
+                            UPDATE dalton_user_integrations
+                            SET refresh_inflight_gen = NULL,
+                                refresh_started_at = NULL,
+                                refresh_inflight_until = NULL,
+                                status = 'needs_reauth',
+                                needs_reauth_at = COALESCE(needs_reauth_at, NOW()),
+                                last_error_code = 'unexpected_write_scopes',
+                                updated_at = NOW()
+                            WHERE user_id = %(user_id)s
+                              AND provider = 'google'
+                              AND service = %(service)s
+                              AND oauth_client_id = %(client_id)s
+                              AND provider_account_id = %(sub)s
+                              AND auth_epoch = %(auth_epoch)s
+                              AND token_generation = %(token_gen)s
+                              AND status IN ('connected', 'refresh_ambiguous')
+                              {attempt_clause}
+                            """,
+                            {
+                                "user_id": user_id,
+                                "service": target.service,
+                                "client_id": target.oauth_client_id,
+                                "sub": target.provider_account_id,
+                                "auth_epoch": c_epoch,
+                                "token_gen": c_tok_gen,
+                                "expected_attempt_gen": c_att_gen,
+                            },
+                        )
+                deferred_exc = IntegrationNeedsReauthError(
+                    "Google 刷新返回了超出原授权范围的写入权限，已拒绝保存，请重新授权。",
+                    code="unexpected_write_scopes",
+                )
+                return
+
+        if provider == "feishu" and cur.service == "mail":
+            effective_feishu_scopes = (
+                _parse_scopes(token_resp.scope)
+                if token_resp.scope
+                else _parse_scopes(cur.granted_scopes)
+            )
+            unexpected_feishu_refresh = _unexpected_feishu_mail_write_scopes(
+                effective_feishu_scopes
+            )
+            if unexpected_feishu_refresh:
+                logger.warning(
+                    "[integration-oauth] rejecting feishu/mail refresh with unexpected write scopes (count=%d)",
+                    len(unexpected_feishu_refresh),
+                )
+                async with tx_conn.cursor() as cur_sql:
+                    for target, c_epoch, c_tok_gen, c_att_gen in rows_to_update:
+                        attempt_clause = (
+                            "AND refresh_attempt_gen = %(expected_attempt_gen)s"
+                            if c_att_gen is not None
+                            else ""
+                        )
+                        await cur_sql.execute(
+                            f"""
+                            UPDATE dalton_user_integrations
+                            SET refresh_inflight_gen = NULL,
+                                refresh_started_at = NULL,
+                                refresh_inflight_until = NULL,
+                                status = 'needs_reauth',
+                                needs_reauth_at = COALESCE(needs_reauth_at, NOW()),
+                                last_error_code = 'unexpected_write_scopes',
+                                updated_at = NOW()
+                            WHERE user_id = %(user_id)s
+                              AND provider = 'feishu'
+                              AND service = %(service)s
+                              AND oauth_client_id = %(client_id)s
+                              AND provider_account_id = %(sub)s
+                              AND auth_epoch = %(auth_epoch)s
+                              AND token_generation = %(token_gen)s
+                              AND status IN ('connected', 'refresh_ambiguous')
+                              {attempt_clause}
+                            """,
+                            {
+                                "user_id": user_id,
+                                "service": target.service,
+                                "client_id": target.oauth_client_id,
+                                "sub": target.provider_account_id,
+                                "auth_epoch": c_epoch,
+                                "token_gen": c_tok_gen,
+                                "expected_attempt_gen": c_att_gen,
+                            },
+                        )
+                deferred_exc = IntegrationNeedsReauthError(
+                    "飞书邮箱刷新返回了超出只读档位的发信/写入权限，已拒绝保存，请重新授权。",
+                    code="unexpected_write_scopes",
+                )
+                return
 
         async with tx_conn.cursor(row_factory=dict_row) as cur_sql:
             for target, c_epoch, c_tok_gen, c_att_gen in rows_to_update:

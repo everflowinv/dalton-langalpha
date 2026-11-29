@@ -1175,8 +1175,8 @@ def test_richard_earnings_self_test_calls_health_check_and_preserves_universe_ok
 
 
 def test_batch1_registers_no_tracker_purge_handler_and_no_reconcile_routes() -> None:
-    """Narrowed Batch 1 keeps Step 1's ledger flag convention (no registered purge handler)
-    and removes the extra reconcile endpoints.
+    """Lane 130 keeps Step 1's manual cleanup ledger flag convention (no registered
+    auto-purge handler) and exposes only the tracker calendar gate route.
     """
     assert get_tracker_purge_handler() is None
     route_paths = {route.path for route in tc_router.router.routes}
@@ -1184,7 +1184,7 @@ def test_batch1_registers_no_tracker_purge_handler_and_no_reconcile_routes() -> 
 
 
 # ---------------------------------------------------------------------------
-# 5. Ops probe: prod-readonly-check, bridge runtime-info, DB name & mail/calendar drain
+# 5. Ops probe: prod-readonly-check, prod-write-roundtrip, bridge runtime-info, drain & mail-shadow-streak
 # ---------------------------------------------------------------------------
 
 
@@ -1200,6 +1200,7 @@ def test_probe_parser_exposes_only_prod_readonly_check_and_drain() -> None:
         "calendar",
         "prod-write-roundtrip",
         "drain",
+        "mail-shadow-streak",
     }
 
 

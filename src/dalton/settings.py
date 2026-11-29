@@ -1298,6 +1298,42 @@ def get_tracker_calendar_automation_id() -> str | None:
         return raw
 
 
+def get_feishu_public_mailbox_id() -> str:
+    """Return ``DALTON_FEISHU_PUBLIC_MAILBOX_ID`` from deployment config (empty string if unset).
+
+    Read-only deployment configuration; never editable from the web UI (§3.2(2)).
+    """
+    return os.getenv("DALTON_FEISHU_PUBLIC_MAILBOX_ID", "").strip()
+
+
+VALID_MAIL_INGEST_BACKENDS: frozenset[str] = frozenset(
+    {
+        "legacy_gws",
+        "shadow_compare",
+        "shadow_compare_user_only",
+        "feishu_user_only",
+        "feishu_user_prod_plus_public_shadow",
+        "feishu_mail",
+        "legacy_gws_plus_feishu_public",
+    }
+)
+
+
+def get_dalton_mail_ingest_backend() -> str:
+    """Return the market-digest mail ingest backend channel (§4.1(2), §7.4).
+
+    Defaults to ``legacy_gws`` when unset so production Gmail behavior remains
+    unchanged until shadow compare or production cutover is explicitly configured.
+    Any unknown non-empty value raises ``ValueError`` (fail closed).
+    """
+    raw = os.getenv("DALTON_MAIL_INGEST_BACKEND", "").strip().lower()
+    if not raw:
+        return "legacy_gws"
+    if raw in VALID_MAIL_INGEST_BACKENDS:
+        return raw
+    raise ValueError(f"Unsupported DALTON_MAIL_INGEST_BACKEND value: {raw!r}")
+
+
 def get_internal_service_token() -> str:
     """Return ``INTERNAL_SERVICE_TOKEN`` from environment (empty string if unset)."""
     return os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()

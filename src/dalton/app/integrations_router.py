@@ -58,7 +58,6 @@ from src.dalton.deployment_credentials.catalog import (
 from src.dalton.deployment_credentials.snapshot import get_credential_group
 from src.dalton.integrations.constants import (
     DEFAULT_INTEGRATIONS_RETURN_TO,
-    FEISHU_MAIL_SEND_SCOPE,
     GOOGLE_GMAIL_DRAFT_SCOPES,
     OAUTH_STATE_TTL_SECONDS,
     PERSONAL_INTEGRATION_CONNECTOR_SPECS,
@@ -507,6 +506,7 @@ async def list_personal_integrations_endpoint(
     return JSONResponse(
         status_code=200,
         content={
+            "user_id": session.user_id,
             "connectors": connectors,
             "connections": [_serialize_connection(c) for c in connections],
             "active_purges": [_serialize_purge_ledger(p) for p in active_purges],
@@ -532,6 +532,12 @@ async def authorize_personal_integration_endpoint(
         norm_provider, norm_service, mode="connect"
     )
     req = body or AuthorizeIntegrationRequest()
+    if req.allow_send_mail:
+        raise PersonalIntegrationError(
+            "当前阶段飞书邮箱仅支持只读授权，暂不开放发信权限。",
+            code="feishu_mail_send_not_enabled",
+            status_code=400,
+        )
     started = await start_oauth_authorization(
         user_id=session.user_id,
         provider=norm_provider,
@@ -731,17 +737,11 @@ async def update_personal_integration_preferences_endpoint(
                 status_code=400,
             )
     if patch.get("allow_send_mail") is True:
-        if norm_provider != "feishu" or norm_service != "mail":
-            raise PersonalIntegrationError(
-                "allow_send_mail only applies to feishu/mail.",
-                code="invalid_preference",
-            )
-        if FEISHU_MAIL_SEND_SCOPE not in granted_set:
-            raise PersonalIntegrationError(
-                "Current Feishu mail grant does not include send scope; please re-authorize.",
-                code="missing_required_scopes",
-                status_code=400,
-            )
+        raise PersonalIntegrationError(
+            "当前阶段飞书邮箱仅支持只读授权，暂不开放发信权限。",
+            code="feishu_mail_send_not_enabled",
+            status_code=400,
+        )
 
     filtered_patch = {k: v for k, v in patch.items() if k in _ALLOWED_PREFERENCE_KEYS}
     if not filtered_patch:

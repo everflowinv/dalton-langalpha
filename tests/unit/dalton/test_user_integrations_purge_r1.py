@@ -1558,7 +1558,7 @@ async def test_purge_mutex_incomplete_layers_all_services_guard_and_resume_loop(
 
     card_conn = _FakeConn(
         _FakeCursor(
-            fetchone_seq=[{"tbl": "dalton_conversation_cards"}],
+            fetchone_seq=[{"tbl": "dalton_conversation_cards"}, {"version": 1}],
             fetchall_seq=[
                 [{"card_id": "c1", "date_et": "2026-11-26", "rendered_locations": [{"workspace_id": "w1", "path": "a.md"}], "tickers": []}],
             ],
@@ -1568,7 +1568,17 @@ async def test_purge_mutex_incomplete_layers_all_services_guard_and_resume_loop(
         render_mod.render_and_write_conversation_digests,
         side_effect=RuntimeError("render boom"),
     )
-    read_conn = _FakeConn(_FakeCursor(fetchall_seq=[[]]))
+    read_conn = _FakeConn(
+        _FakeCursor(
+            fetchone_seq=[
+                # Phase A SELECT FOR UPDATE
+                {"version": 1, "rendered_version": 0, "writer_gen": 0, "is_busy": False},
+                # Phase A UPDATE claim RETURNING
+                {"version": 1, "writer_gen": 1},
+            ],
+            fetchall_seq=[[]],
+        )
+    )
 
     @asynccontextmanager
     async def _read_remaining_conn(_conn=None):
@@ -1578,9 +1588,10 @@ async def test_purge_mutex_incomplete_layers_all_services_guard_and_resume_loop(
         patch.object(render_mod, "render_and_write_conversation_digests", render_spy),
         patch.object(purge_mod, "get_db_connection", _read_remaining_conn),
     ):
-        plan = await purge_mod._collect_conversation_card_purge_plan(card_conn, tid)
+        plan = await purge_mod._collect_conversation_card_purge_plan(card_conn, tid, user_id="u1")
         assert plan is not None
         assert plan.card_ids == ["c1"]
+        assert plan.min_versions == {"2026-11-26": 1}
         render_spy.assert_not_awaited()
         with advisory_lock_http_guard(True):
             with track_advisory_lock("purge_thread", 123):

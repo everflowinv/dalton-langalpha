@@ -61,7 +61,10 @@ _HEX = frozenset("0123456789abcdef")
 _DOCUMENT_KEYS = ("text", "emails", "tmtb_docs", "pending_snippets", "body", "content")
 
 
-def read_market_digest_page(state_root: Path, body: Mapping[str, Any]) -> dict[str, Any]:
+def read_market_digest_page(
+    state_root: Path,
+    body: Mapping[str, Any],
+) -> dict[str, Any]:
     """Return one Unicode page, or a whole-body error with no document text.
 
     ``body`` accepts only ``period``, ``date``, ``offset``, and ``max_chars``.
@@ -211,6 +214,8 @@ def _usable(public: Mapping[str, Any]) -> bool:
 def _failure_code(public: Mapping[str, Any]) -> str:
     status = public.get("preparation_status")
     reason = public.get("reason")
+    if reason == "integration_epoch_revoked":
+        return "integration_epoch_revoked"
     if public.get("truncated") is True or status == "content_exceeds_bound":
         return "source_oversize"
     if status == "snapshot_hash_mismatch" or reason in {

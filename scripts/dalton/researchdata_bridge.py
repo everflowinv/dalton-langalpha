@@ -22673,12 +22673,31 @@ class ResearchDataBridge:
     async def handle_market_digest_prepare(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Handle `POST /internal/market-digest/prepare`.
 
+        Accepts ONLY formal prepare requests:
+        - Legacy two-key body (`period`, `automation_execution_id`) for `legacy_gws` and Gmail
+          production in shadow modes;
+        - `schema_version: 2` + `reuse_only: true` (Feishu production reuse check);
+        - `schema_version: 2` + Feishu-production `mail_bundle`.
+        Shadow fields (`shadow_failure`, `shadow_backend`) and Gmail-production shadow
+        `mail_bundle` are rejected here and must use `POST /internal/market-digest/shadow-compare`.
         The admin token gate already ran. Config and state-root checks finish
         before a prepare thread starts. Cancelling this request leaves that
         thread running; it is not replaced and it does not kill the child.
         """
-        if set(body) != _PREPARE_REQUEST_KEYS:
-            if set(body) - _PREPARE_REQUEST_KEYS:
+        body_keys = set(body)
+        is_reuse_only = "reuse_only" in body_keys
+        is_v2 = (
+            "schema_version" in body_keys
+            or "mail_bundle" in body_keys
+            or is_reuse_only
+        )
+        allowed_keys = (
+            _PREPARE_REQUEST_V2_REUSE_KEYS
+            if is_reuse_only
+            else (_PREPARE_REQUEST_V2_KEYS if is_v2 else _PREPARE_REQUEST_KEYS)
+        )
+        if body_keys != allowed_keys:
+            if body_keys - allowed_keys:
                 status, payload = _market_digest_reject(
                     400, "unknown_field", "Request keys are not allowed."
                 )
@@ -22686,10 +22705,53 @@ class ResearchDataBridge:
                 status, payload = _market_digest_reject(
                     400,
                     "invalid_request",
-                    "period and automation_execution_id are required.",
+                    (
+                        "schema_version, period, automation_execution_id, and reuse_only are required."
+                        if is_reuse_only
+                        else (
+                            "schema_version, period, automation_execution_id, and mail_bundle are required."
+                            if is_v2
+                            else "period and automation_execution_id are required."
+                        )
+                    ),
                 )
             _log_market_digest_prepare(status, payload)
             return status, payload
+        mail_bundle: dict[str, Any] | None = None
+        reuse_only = False
+        if is_v2:
+            raw_sv = body.get("schema_version")
+            if isinstance(raw_sv, bool) or raw_sv != 2:
+                status, payload = _market_digest_reject(
+                    400, "invalid_schema_version", "schema_version must be 2."
+                )
+                _log_market_digest_prepare(status, payload)
+                return status, payload
+            if is_reuse_only:
+                if body.get("reuse_only") is not True:
+                    status, payload = _market_digest_reject(
+                        400, "invalid_request", "reuse_only must be true."
+                    )
+                    _log_market_digest_prepare(status, payload)
+                    return status, payload
+                reuse_only = True
+            else:
+                mail_bundle, mb_err = _validate_prepare_mail_bundle(body.get("mail_bundle"))
+                if mb_err is not None:
+                    _log_market_digest_prepare(mb_err[0], mb_err[1])
+                    return mb_err
+                assert mail_bundle is not None
+                if (
+                    mail_bundle.get("production_source") == "legacy_gws"
+                    or mail_bundle.get("ingest_backend") in _GMAIL_PROD_SHADOW_BACKENDS
+                ):
+                    status, payload = _market_digest_reject(
+                        400,
+                        "invalid_mail_bundle",
+                        "Shadow compare requests must use /internal/market-digest/shadow-compare.",
+                    )
+                    _log_market_digest_prepare(status, payload)
+                    return status, payload
         period = body.get("period")
         if period not in {"AM", "PM"}:
             status, payload = _market_digest_reject(
@@ -22745,12 +22807,31 @@ class ResearchDataBridge:
             _log_market_digest_prepare(status, payload)
             return status, payload
         try:
-            result = await asyncio.to_thread(
-                _call_prepare_execution_inputs,
-                loaded,
-                period,
-                execution_id,
-            )
+            if reuse_only:
+                result = await asyncio.to_thread(
+                    _call_prepare_execution_inputs,
+                    loaded,
+                    period,
+                    execution_id,
+                    reuse_only=True,
+                )
+            elif mail_bundle is None:
+                result = await asyncio.to_thread(
+                    _call_prepare_execution_inputs,
+                    loaded,
+                    period,
+                    execution_id,
+                )
+            else:
+                result = await asyncio.to_thread(
+                    _call_prepare_execution_inputs,
+                    loaded,
+                    period,
+                    execution_id,
+                    mail_bundle=mail_bundle,
+                    backend_base_url=str(getattr(self.cfg, "backend_internal_url", "") or ""),
+                    admin_token=str(getattr(self.cfg, "admin_token", "") or ""),
+                )
         except asyncio.CancelledError:
             # The worker keeps the saved attempt. Do not start a second prepare.
             raise
@@ -22765,6 +22846,107 @@ class ResearchDataBridge:
         status, payload = _market_digest_prepare_response(result)
         _log_market_digest_prepare(status, payload)
         return status, payload
+
+    async def handle_market_digest_shadow_compare(
+        self, body: dict[str, Any]
+    ) -> tuple[int, dict[str, Any]]:
+        """Handle `POST /internal/market-digest/shadow-compare`.
+
+        Runs isolated Feishu shadow scan + epoch check + report write in its own
+        subprocess strictly AFTER formal Gmail prepare has already finished.
+        """
+        body_keys = set(body)
+        is_shadow_failed = "shadow_failure" in body_keys
+        allowed_keys = (
+            _PREPARE_REQUEST_V2_SHADOW_FAILED_KEYS
+            if is_shadow_failed
+            else _PREPARE_REQUEST_V2_KEYS
+        )
+        if body_keys != allowed_keys:
+            if body_keys - allowed_keys:
+                return _market_digest_reject(400, "unknown_field", "Request keys are not allowed.")
+            return _market_digest_reject(
+                400,
+                "invalid_request",
+                "schema_version, period, automation_execution_id, and mail_bundle or shadow_failure are required.",
+            )
+        raw_sv = body.get("schema_version")
+        if isinstance(raw_sv, bool) or raw_sv != 2:
+            return _market_digest_reject(
+                400, "invalid_schema_version", "schema_version must be 2."
+            )
+        mail_bundle: dict[str, Any] | None = None
+        shadow_failure: dict[str, Any] | None = None
+        if is_shadow_failed:
+            shadow_failure, sf_err = _validate_prepare_shadow_failure(body.get("shadow_failure"))
+            if sf_err is not None:
+                return sf_err
+        else:
+            mail_bundle, mb_err = _validate_prepare_mail_bundle(body.get("mail_bundle"))
+            if mb_err is not None:
+                return mb_err
+            assert mail_bundle is not None
+            if (
+                mail_bundle.get("production_source") != "legacy_gws"
+                or mail_bundle.get("ingest_backend") not in _GMAIL_PROD_SHADOW_BACKENDS
+            ):
+                return _market_digest_reject(
+                    400,
+                    "invalid_mail_bundle",
+                    "shadow-compare requires a Gmail-production shadow mail_bundle.",
+                )
+        period = body.get("period")
+        if period not in {"AM", "PM"}:
+            return _market_digest_reject(400, "invalid_period", "period must be AM or PM.")
+        execution_id = _canonical_automation_execution_id(body.get("automation_execution_id"))
+        if execution_id is None:
+            return _market_digest_reject(
+                400,
+                "invalid_automation_execution",
+                "automation_execution_id must be a canonical UUID.",
+            )
+        root = getattr(self.cfg, "market_digest_state_root", None)
+        config_path = getattr(self.cfg, "market_digest_prepare_config", None)
+        if root is None or config_path is None:
+            return _market_digest_unavailable(
+                "not_configured",
+                "Market-digest prepare is not configured.",
+            )
+        try:
+            loaded = await asyncio.to_thread(_load_market_digest_prepare_config, Path(config_path))
+            same_root = Path(loaded.state_root).resolve() == Path(root).expanduser().resolve()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return _market_digest_unavailable(
+                "config_invalid",
+                "Market-digest prepare config is invalid.",
+            )
+        if not same_root:
+            return _market_digest_unavailable(
+                "config_invalid",
+                "Market-digest prepare config does not match the read state root.",
+            )
+        try:
+            result = await asyncio.to_thread(
+                _call_run_shadow_compare_inputs,
+                loaded,
+                period,
+                execution_id,
+                mail_bundle=mail_bundle,
+                backend_base_url=str(getattr(self.cfg, "backend_internal_url", "") or ""),
+                admin_token=str(getattr(self.cfg, "admin_token", "") or ""),
+                shadow_failure=shadow_failure,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("market-digest shadow-compare failed: %s", type(exc).__name__)
+            return _market_digest_unavailable(
+                "shadow_compare_failed",
+                "The market-digest shadow compare could not be completed.",
+            )
+        return 200, result
 
     async def handle_market_digest_read(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Handle `POST /internal/market-digest/read`.
@@ -27474,6 +27656,154 @@ def _run_host_task_gate_cli(argv: list[str]) -> int:
 
 _PREPARE_DROP = object()
 _PREPARE_REQUEST_KEYS = frozenset({"period", "automation_execution_id"})
+_PREPARE_REQUEST_V2_KEYS = frozenset(
+    {"schema_version", "period", "automation_execution_id", "mail_bundle"}
+)
+_PREPARE_REQUEST_V2_REUSE_KEYS = frozenset(
+    {"schema_version", "period", "automation_execution_id", "reuse_only"}
+)
+_PREPARE_REQUEST_V2_SHADOW_FAILED_KEYS = frozenset(
+    {"schema_version", "period", "automation_execution_id", "shadow_failure"}
+)
+_PREPARE_SHADOW_FAILURE_KEYS = frozenset({"ingest_backend", "reason"})
+_GMAIL_PROD_SHADOW_BACKENDS = frozenset({"shadow_compare", "shadow_compare_user_only"})
+_PREPARE_MAIL_BUNDLE_KEYS = frozenset(
+    {
+        "mode",
+        "run_mode",
+        "production_source",
+        "shadow_source",
+        "ingest_backend",
+        "mail_exchange_handle",
+        "user_mailbox",
+        "public_mailbox",
+    }
+)
+_PREPARE_MAIL_MODES = frozenset({"dual_feishu", "user_only", "public_only"})
+_PREPARE_MAIL_RUN_MODES = frozenset({"shadow", "production"})
+_PREPARE_MAIL_BACKENDS = frozenset(
+    {
+        "shadow_compare",
+        "shadow_compare_user_only",
+        "feishu_user_only",
+        "feishu_user_prod_plus_public_shadow",
+        "feishu_mail",
+        "legacy_gws_plus_feishu_public",
+    }
+)
+_PREPARE_MAIL_PROD_SOURCES = frozenset(
+    {
+        "legacy_gws",
+        "feishu_user_only",
+        "feishu_mail",
+        "legacy_gws_plus_feishu_public",
+    }
+)
+_PREPARE_MAIL_SHADOW_SOURCES = frozenset({"dual_feishu", "user_only", "public_only"})
+_USER_MAILBOX_KEYS = frozenset(
+    {
+        "access_token",
+        "expires_at",
+        "mailbox_id",
+        "auth_epoch",
+        "token_generation",
+        "provider_account_id",
+    }
+)
+_PUBLIC_MAILBOX_KEYS = frozenset({"tenant_access_token", "expires_at", "mailbox_id"})
+
+
+def _validate_prepare_shadow_failure(
+    raw: object,
+) -> tuple[dict[str, Any] | None, tuple[int, dict[str, Any]] | None]:
+    if not isinstance(raw, dict):
+        return None, _market_digest_reject(400, "invalid_shadow_failure", "shadow_failure must be an object.")
+    extra = set(raw) - _PREPARE_SHADOW_FAILURE_KEYS
+    if extra:
+        return None, _market_digest_reject(400, "unknown_field", "shadow_failure contains disallowed keys.")
+    if set(raw) != _PREPARE_SHADOW_FAILURE_KEYS:
+        return None, _market_digest_reject(400, "invalid_shadow_failure", "shadow_failure is missing required keys.")
+    ingest_backend = raw.get("ingest_backend")
+    reason = raw.get("reason")
+    if ingest_backend not in _GMAIL_PROD_SHADOW_BACKENDS:
+        return None, _market_digest_reject(
+            400,
+            "invalid_shadow_failure",
+            "shadow_failure.ingest_backend must be a Gmail-production shadow mode.",
+        )
+    if (
+        not isinstance(reason, str)
+        or not reason.strip()
+        or len(reason.strip()) > 200
+        or any(ord(ch) < 32 for ch in reason)
+    ):
+        return None, _market_digest_reject(
+            400, "invalid_shadow_failure", "shadow_failure.reason must be a safe non-empty string."
+        )
+    return {"ingest_backend": ingest_backend, "reason": reason.strip()}, None
+
+
+def _validate_prepare_mail_bundle(
+    raw: object,
+) -> tuple[dict[str, Any] | None, tuple[int, dict[str, Any]] | None]:
+    if not isinstance(raw, dict):
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "mail_bundle must be an object.")
+    extra = set(raw) - _PREPARE_MAIL_BUNDLE_KEYS
+    if extra:
+        return None, _market_digest_reject(400, "unknown_field", "mail_bundle contains disallowed keys.")
+    if set(raw) != _PREPARE_MAIL_BUNDLE_KEYS:
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "mail_bundle is missing required keys.")
+    mode = raw.get("mode")
+    run_mode = raw.get("run_mode")
+    ingest_backend = raw.get("ingest_backend")
+    production_source = raw.get("production_source")
+    shadow_source = raw.get("shadow_source")
+    handle = raw.get("mail_exchange_handle")
+    if mode not in _PREPARE_MAIL_MODES:
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid mail_bundle.mode.")
+    if run_mode not in _PREPARE_MAIL_RUN_MODES:
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid mail_bundle.run_mode.")
+    if ingest_backend not in _PREPARE_MAIL_BACKENDS:
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid mail_bundle.ingest_backend.")
+    if production_source not in _PREPARE_MAIL_PROD_SOURCES:
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid mail_bundle.production_source.")
+    if shadow_source is not None and shadow_source not in _PREPARE_MAIL_SHADOW_SOURCES:
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid mail_bundle.shadow_source.")
+    if not isinstance(handle, str) or not handle.strip():
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "mail_exchange_handle is required.")
+
+    user_mb = raw.get("user_mailbox")
+    pub_mb = raw.get("public_mailbox")
+    if mode in ("dual_feishu", "user_only"):
+        if not isinstance(user_mb, dict) or (set(user_mb) - _USER_MAILBOX_KEYS):
+            return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid user_mailbox.")
+        if (
+            not isinstance(user_mb.get("access_token"), str)
+            or not user_mb["access_token"].strip()
+            or not isinstance(user_mb.get("expires_at"), (int, float))
+            or isinstance(user_mb.get("expires_at"), bool)
+            or str(user_mb.get("mailbox_id") or "me") != "me"
+        ):
+            return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid user_mailbox fields.")
+    elif user_mb is not None:
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "user_mailbox must be null in public_only mode.")
+
+    if mode in ("dual_feishu", "public_only"):
+        if not isinstance(pub_mb, dict) or (set(pub_mb) - _PUBLIC_MAILBOX_KEYS):
+            return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid public_mailbox.")
+        if (
+            not isinstance(pub_mb.get("tenant_access_token"), str)
+            or not pub_mb["tenant_access_token"].strip()
+            or not isinstance(pub_mb.get("expires_at"), (int, float))
+            or isinstance(pub_mb.get("expires_at"), bool)
+            or not isinstance(pub_mb.get("mailbox_id"), str)
+            or "@" not in pub_mb["mailbox_id"]
+        ):
+            return None, _market_digest_reject(400, "invalid_mail_bundle", "Invalid public_mailbox fields.")
+    elif pub_mb is not None:
+        return None, _market_digest_reject(400, "invalid_mail_bundle", "public_mailbox must be null in user_only mode.")
+
+    return dict(raw), None
 _BOUND_READ_KEYS = frozenset({
     "period",
     "date",
@@ -27546,6 +27876,8 @@ def _market_digest_http_status(result: Mapping[str, Any]) -> int:
     if result.get("ok") is True:
         return 200
     code = result.get("code")
+    if code == "integration_epoch_revoked":
+        return 403
     if code in _MARKET_DIGEST_BAD_REQUEST:
         return 400
     if code in _MARKET_DIGEST_UNAVAILABLE:
@@ -27687,12 +28019,57 @@ def _load_market_digest_prepare_config(config_path: Path) -> Any:
     return load_prepare_config(config_path=config_path)
 
 
-def _call_prepare_execution_inputs(config: Any, period: str, execution_id: str) -> dict[str, Any]:
+def _call_prepare_execution_inputs(
+    config: Any,
+    period: str,
+    execution_id: str,
+    *,
+    mail_bundle: dict[str, Any] | None = None,
+    backend_base_url: str = "",
+    admin_token: str = "",
+    reuse_only: bool = False,
+) -> dict[str, Any]:
     try:
         from scripts.dalton.market_digest_inputs import prepare_execution_inputs
     except ImportError:
         from market_digest_inputs import prepare_execution_inputs
-    return prepare_execution_inputs(config, period, execution_id)
+    if reuse_only:
+        return prepare_execution_inputs(config, period, execution_id, reuse_only=True)
+    if mail_bundle is None:
+        return prepare_execution_inputs(config, period, execution_id)
+    return prepare_execution_inputs(
+        config,
+        period,
+        execution_id,
+        mail_bundle=mail_bundle,
+        backend_base_url=backend_base_url,
+        admin_token=admin_token,
+    )
+
+
+def _call_run_shadow_compare_inputs(
+    config: Any,
+    period: str,
+    execution_id: str,
+    *,
+    mail_bundle: dict[str, Any] | None = None,
+    backend_base_url: str = "",
+    admin_token: str = "",
+    shadow_failure: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    try:
+        from scripts.dalton.market_digest_inputs import run_shadow_compare_inputs
+    except ImportError:
+        from market_digest_inputs import run_shadow_compare_inputs
+    return run_shadow_compare_inputs(
+        config,
+        period,
+        execution_id,
+        mail_bundle=mail_bundle,
+        backend_base_url=backend_base_url,
+        admin_token=admin_token,
+        shadow_failure=shadow_failure,
+    )
 
 
 def _load_market_digest_binding(state_root: Path, execution_id: str) -> dict[str, Any]:
@@ -27703,7 +28080,10 @@ def _load_market_digest_binding(state_root: Path, execution_id: str) -> dict[str
     return get_execution_binding(state_root, execution_id)
 
 
-def _read_market_digest_page(state_root: Path, body: Mapping[str, Any]) -> dict[str, Any]:
+def _read_market_digest_page(
+    state_root: Path,
+    body: Mapping[str, Any],
+) -> dict[str, Any]:
     try:
         from scripts.dalton import market_digest_access as helper
     except ImportError:
@@ -29110,6 +29490,37 @@ async def _handle_client(
             await _send_http(writer, code, status_label, payload)
             return
 
+        # POST /internal/market-digest/shadow-compare. Admin token only; runs isolated
+        # Feishu shadow compare strictly AFTER formal Gmail prepare has finished.
+        if path == "/internal/market-digest/shadow-compare":
+            if method != "POST":
+                await _send_http(
+                    writer,
+                    405,
+                    "Method Not Allowed",
+                    {"ok": False, "error": "Method Not Allowed"},
+                )
+                return
+            try:
+                shadow_body = json.loads(body_bytes.decode("utf-8"))
+                if not isinstance(shadow_body, dict):
+                    raise ValueError("Expected JSON object")
+            except Exception:
+                await _send_http(
+                    writer, 400, "Bad Request", {"ok": False, "error": "Parse error"}
+                )
+                return
+            code, payload = await bridge.handle_market_digest_shadow_compare(shadow_body)
+            status_label = {
+                200: "OK",
+                400: "Bad Request",
+                405: "Method Not Allowed",
+                409: "Conflict",
+                503: "Service Unavailable",
+            }.get(code, "Bad Gateway")
+            await _send_http(writer, code, status_label, payload)
+            return
+
         # POST /internal/market-digest/read. Admin token only; the gate above
         # rejects an MCP token before this route runs. Unknown JSON fields are
         # rejected by the helper. automation_execution_id is removed before that
@@ -29372,6 +29783,7 @@ async def _handle_client(
             status_label = {
                 200: "OK",
                 400: "Bad Request",
+                403: "Forbidden",
                 405: "Method Not Allowed",
                 409: "Conflict",
                 503: "Service Unavailable",

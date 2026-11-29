@@ -2325,6 +2325,8 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("integrations_router.py", "feishu_integration_internal_events_endpoint"): CORE_CAPABILITY,
         # --- tracker_calendar_router.py (Everflow earnings tracker gate, §5.3, §6 item 2) ---
         ("tracker_calendar_router.py", "tracker_calendar_mcp_endpoint"): CapabilityId.FUND_AUTOMATIONS,
+        # --- market_digest_mail_router.py (Everflow market-digest Feishu mail token exchange, §4.1(2)) ---
+        ("market_digest_mail_router.py", "market_digest_mail_token_endpoint"): CapabilityId.FUND_AUTOMATIONS,
     }
 )
 

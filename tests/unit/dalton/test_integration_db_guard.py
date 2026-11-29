@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -34,10 +35,16 @@ def _load_mod(name: str, rel_path: str) -> Any:
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
+    had_dotenv_disabled = "PYTHON_DOTENV_DISABLED" in os.environ
+    prev_dotenv_disabled = os.environ.get("PYTHON_DOTENV_DISABLED")
     try:
         spec.loader.exec_module(mod)
     finally:
         sys.modules.pop(name, None)
+        if had_dotenv_disabled and prev_dotenv_disabled is not None:
+            os.environ["PYTHON_DOTENV_DISABLED"] = prev_dotenv_disabled
+        else:
+            os.environ.pop("PYTHON_DOTENV_DISABLED", None)
     return mod
 
 

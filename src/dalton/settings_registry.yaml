@@ -1529,6 +1529,13 @@ settings:
     cos: excluded:admin_session_only
     profiles: [everflow, core]
 
+  - key: deployment_env.DALTON_MAIL_INGEST_BACKEND
+    stored_in: 环境变量 DALTON_MAIL_INGEST_BACKEND（默认 legacy_gws；可选 legacy_gws / shadow_compare / shadow_compare_user_only / feishu_user_only / feishu_user_prod_plus_public_shadow / feishu_mail / legacy_gws_plus_feishu_public；修改 .env 后重建 backend 容器生效）
+    web_entry: 仅部署环境变量维护（不在网页端修改）
+    cos: excluded:部署级邮件采集通道切换与回退开关，由运维在部署环境 .env 维护
+    profiles: [everflow]
+    capability: fund_automations
+
   - key: deployment_settings.SEC_USER_AGENT
     stored_in: deployment_settings（name = 'SEC_USER_AGENT'，pgcrypto 加密）
     web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ SEC EDGAR 合规身份

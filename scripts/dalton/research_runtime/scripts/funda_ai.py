@@ -154,7 +154,7 @@ class Store:
         finally:
             c.close()
 
-    def capture(self, mail, raw=None, received_at=None):
+    def capture(self, mail, raw=None, received_at=None, *, enqueue_images=True):
         if not is_funda(mail):
             raise ValueError('sender_not_funda_ai')
         category = mail_category(mail)
@@ -173,7 +173,6 @@ class Store:
         mid = headers.get('message-id', '').strip()
         body_hash = sha(body.encode())
         # The first publication link is the article itself, before recommendations/footer.
-        from research_image_ingest import gmail_items
         html = ''
         def walk(node):
             nonlocal html
@@ -192,6 +191,7 @@ class Store:
         if not file.exists():
             with file.open('xb') as f:
                 os.chmod(file, 0o600); f.write(value)
+                f.flush(); os.fsync(f.fileno())
         receipt = ('gmail:' + mail['id']) if raw is None else ('eml:' + sha(raw))
         with self.connect(True) as c, c:
             matches = {r[0] for key in aliases for r in c.execute('SELECT doc_id FROM aliases WHERE key=?', (key,))}
@@ -210,15 +210,70 @@ class Store:
                       (receipt, did, str(file.relative_to(self.root)), received_at, now()))
             row = c.execute('SELECT * FROM documents WHERE id=?', (did,)).fetchone()
         image_job = None
-        if gmail_items(payload):
-            from research_images import enqueue
-            image_job = enqueue('funda-ai', str(did), 'file' if raw is not None else 'gmail',
-                {'path': str(file)} if raw is not None else payload,
-                {'title': row['title'], 'date': row['date'], 'original_source': 'FUNDA AI',
-                 'parent_document_id': 'funda:' + str(did), 'gmail_message_id': mail.get('id'),
-                 'date_basis': '原邮件 Date（UTC）'}, root=self.root)
-        return {'ok': True, 'document_id': 'funda:' + str(did), 'reused': reused,
+        if enqueue_images:
+            image_job = self.enqueue_images_for_doc(did, row, mail, file, raw=raw)
+        return {'ok': True, 'document_id': 'funda:' + str(did), 'doc_id_int': did, 'reused': reused,
                 'image_job': image_job, 'status': row['status'], 'original_path': str(file.relative_to(self.root))}
+
+    def enqueue_images_for_doc(self, did, row_or_meta, mail, original_file=None, *, raw=None):
+        """Idempotently persist research-images queue job for a captured funda-ai document (§3.2(3))."""
+        from research_image_ingest import feishu_items, gmail_items
+        from research_images import enqueue
+
+        payload = mail.get('_mime_payload', {})
+        ext_atts = mail.get('_feishu_attachments') or []
+        mailbox_key = str(mail.get('_feishu_mailbox_key') or '').strip()
+        feishu_msg_id = str(mail.get('_feishu_message_id') or '').strip()
+
+        title = row_or_meta['title'] if isinstance(row_or_meta, (dict, sqlite3.Row)) else mail.get('subject', '')
+        date_val = row_or_meta['date'] if isinstance(row_or_meta, (dict, sqlite3.Row)) else ''
+        meta = {
+            'title': title,
+            'date': date_val,
+            'original_source': 'FUNDA AI',
+            'parent_document_id': 'funda:' + str(did),
+            'date_basis': '原邮件 Date（UTC）',
+        }
+        if mailbox_key and feishu_msg_id:
+            feishu_payload = {
+                'mime_payload': payload,
+                'mailbox_key': mailbox_key,
+                'feishu_message_id': feishu_msg_id,
+                'attachments': ext_atts,
+            }
+            if not feishu_items(feishu_payload):
+                return None
+            meta['mailbox_key'] = mailbox_key
+            meta['feishu_message_id'] = feishu_msg_id
+            meta['source_channel'] = 'feishu_user' if mailbox_key == 'user' else 'feishu_public'
+            # If external Feishu attachments exist, enqueue kind='feishu' so the worker fetches
+            # them via the parent UDS read-only proxy; otherwise kind='file' reads the .eml directly.
+            has_ext_feishu = any(
+                i.get('kind') == 'feishu' and i.get('attachment_id') and not i.get('inline_data')
+                for i in feishu_items(feishu_payload)
+            )
+            if has_ext_feishu or original_file is None:
+                return enqueue('funda-ai', str(did), 'feishu', feishu_payload, meta, root=self.root)
+            return enqueue('funda-ai', str(did), 'file', {'path': str(original_file)}, meta, root=self.root)
+
+        if gmail_items(payload):
+            gmail_meta = {
+                'title': title,
+                'date': date_val,
+                'original_source': 'FUNDA AI',
+                'parent_document_id': 'funda:' + str(did),
+                'gmail_message_id': mail.get('id'),
+                'date_basis': '原邮件 Date（UTC）',
+            }
+            return enqueue(
+                'funda-ai',
+                str(did),
+                'file' if raw is not None and original_file is not None else 'gmail',
+                {'path': str(original_file)} if raw is not None and original_file is not None else payload,
+                gmail_meta,
+                root=self.root,
+            )
+        return None
 
     def index_pending(self, embed, max_docs=500, progress=None):
         import numpy as np
