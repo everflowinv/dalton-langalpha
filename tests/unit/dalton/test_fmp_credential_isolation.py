@@ -692,11 +692,10 @@ async def test_earnings_calendar_redis_cache_bucketed_skips_on_clear_and_ignores
     fmp_rows_a = [{"symbol": "FMP_A", "date": "2026-11-02"}]
     fmp_rows_b = [{"symbol": "FMP_B", "date": "2026-11-02"}]
 
-    def _make_fake_fmp(rows_by_fp: dict[str, list[dict[str, Any]]]):
-        orig_cls = cal_app.FMPClient
+    def _make_fake_get_fmp(rows_by_fp: dict[str, list[dict[str, Any]]]):
+        orig_cls = fmp_mod.FMPClient
 
-        def _ctor(*args: Any, **kwargs: Any) -> Any:
-            _ = (args, kwargs)
+        async def _getter() -> Any:
             active = fmp_mod.resolve_fmp_api_key()
             if not active:
                 raise ValueError("FMP API key required")
@@ -707,12 +706,12 @@ async def test_earnings_calendar_redis_cache_bucketed_skips_on_clear_and_ignores
             inst.get_earnings_calendar_by_date.return_value = rows_by_fp[fp]
             return inst
 
-        return create_autospec(orig_cls, side_effect=_ctor)
+        return create_autospec(fmp_pkg.get_fmp_client, side_effect=_getter)
 
     monkeypatch.setattr(
         cal_app,
-        "FMPClient",
-        _make_fake_fmp({fp_a: fmp_rows_a, fp_b: fmp_rows_b}),
+        "get_fmp_client",
+        _make_fake_get_fmp({fp_a: fmp_rows_a, fp_b: fmp_rows_b}),
     )
 
     # 1. Key A populates earnings:v3:{fp_a}:...
@@ -740,8 +739,7 @@ async def test_earnings_calendar_redis_cache_bucketed_skips_on_clear_and_ignores
     release = asyncio.Event()
     orig_cls = fmp_mod.FMPClient
 
-    def _slow_ctor(*args: Any, **kwargs: Any) -> Any:
-        _ = (args, kwargs)
+    async def _slow_getter() -> Any:
         active = fmp_mod.resolve_fmp_api_key()
         inst = create_autospec(orig_cls, instance=True)
         inst._key_fp = fmp_key_fingerprint(active)
@@ -756,7 +754,11 @@ async def test_earnings_calendar_redis_cache_bucketed_skips_on_clear_and_ignores
         inst.get_earnings_calendar_by_date.side_effect = _slow_fetch
         return inst
 
-    monkeypatch.setattr(cal_app, "FMPClient", create_autospec(orig_cls, side_effect=_slow_ctor))
+    monkeypatch.setattr(
+        cal_app,
+        "get_fmp_client",
+        create_autospec(fmp_pkg.get_fmp_client, side_effect=_slow_getter),
+    )
     dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(4, {"FMP_API_KEY": key_a}))
     old_task = asyncio.create_task(
         cal_app.get_earnings_calendar(user_id="u1", from_date="2026-11-01", to_date="2026-11-07")
@@ -807,9 +809,9 @@ async def test_analyst_data_redis_cache_bucketed_skips_on_clear_and_ignores_late
         fp_b: [{"date": "2026-11-02", "gradingCompany": "FirmB", "newGrade": "Hold"}],
     }
     orig_fmp_cls = fmp_mod.FMPClient
+    orig_get_fmp = fmp_pkg.get_fmp_client
 
-    def _fmp_ctor(*args: Any, **kwargs: Any) -> Any:
-        _ = (args, kwargs)
+    async def _get_fmp() -> Any:
         active = fmp_mod.resolve_fmp_api_key()
         if not active:
             raise ValueError("FMP API key required")
@@ -820,7 +822,7 @@ async def test_analyst_data_redis_cache_bucketed_skips_on_clear_and_ignores_late
         inst.get_stock_grades.return_value = grades_by_fp[fp]
         return inst
 
-    monkeypatch.setattr(fmp_mod, "FMPClient", create_autospec(orig_fmp_cls, side_effect=_fmp_ctor))
+    monkeypatch.setattr(fmp_pkg, "get_fmp_client", create_autospec(orig_get_fmp, side_effect=_get_fmp))
 
     # 1. Key A caches under analyst:v2:{fp_a}:NVDA (no shared analyst:NVDA key)
     dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(1, {"FMP_API_KEY": key_a}))
@@ -848,8 +850,7 @@ async def test_analyst_data_redis_cache_bucketed_skips_on_clear_and_ignores_late
     started = asyncio.Event()
     release = asyncio.Event()
 
-    def _slow_fmp_ctor(*args: Any, **kwargs: Any) -> Any:
-        _ = (args, kwargs)
+    async def _slow_get_fmp() -> Any:
         active = fmp_mod.resolve_fmp_api_key()
         inst = create_autospec(orig_fmp_cls, instance=True)
         inst._key_fp = fmp_key_fingerprint(active)
@@ -865,9 +866,9 @@ async def test_analyst_data_redis_cache_bucketed_skips_on_clear_and_ignores_late
         return inst
 
     monkeypatch.setattr(
-        fmp_mod,
-        "FMPClient",
-        create_autospec(orig_fmp_cls, side_effect=_slow_fmp_ctor),
+        fmp_pkg,
+        "get_fmp_client",
+        create_autospec(orig_get_fmp, side_effect=_slow_get_fmp),
     )
     dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(4, {"FMP_API_KEY": key_a}))
     old_task = asyncio.create_task(md_app.get_analyst_data("NVDA", user_id="u1", grade_limit=10))
@@ -976,3 +977,367 @@ async def test_earnings_call_transcript_redis_cache_bucketed_skips_on_clear_and_
     release.set()
     await old_task
     assert redis_double.store == {}
+
+
+@pytest.mark.asyncio
+async def test_calendar_grades_and_earnings_call_recheck_quota_on_rotation_while_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Earnings calendar, analyst grades, and earnings call all re-check active credentials
+    and re-run quota verification on the current client when the FMP key rotates during a
+    quota wait (never sending HTTP on the retired key)."""
+    from src import data_client as dc_pkg
+    from src.dalton.market_data import calendar_fallback as cf
+    from src.data_client.base import FinancialDataSource
+    from src.data_client.financial_data_provider import FinancialDataProvider
+    from src.server.app import calendar as cal_app
+    from src.server.app import market_data as md_app
+    from src.server.services.cache import earnings_cache_service as ecs_mod
+    from src.tools.sec import earnings_call as ec_mod
+    from src.tools.sec.types import FilingType
+    from src.utils.cache import redis_cache as rc_mod
+
+    key_a = "test-fmp-wait-rotate-key-aaaa"
+    key_b = "test-fmp-wait-rotate-key-bbbb"
+    fp_a = fmp_key_fingerprint(key_a)
+    fp_b = fmp_key_fingerprint(key_b)
+
+    redis_double = _InMemoryQuotaRedis()
+    monkeypatch.setattr(
+        ecs_mod,
+        "get_cache_client",
+        create_autospec(ecs_mod.get_cache_client, return_value=redis_double),
+    )
+    monkeypatch.setattr(
+        rc_mod,
+        "get_cache_client",
+        create_autospec(rc_mod.get_cache_client, return_value=redis_double),
+    )
+    monkeypatch.setattr(
+        ec_mod,
+        "get_cache_client",
+        create_autospec(ec_mod.get_cache_client, return_value=redis_double),
+    )
+    monkeypatch.setattr(
+        cf,
+        "cached_yf_earnings",
+        create_autospec(cf.cached_yf_earnings, return_value=None),
+    )
+    monkeypatch.setattr(
+        cf,
+        "store_yf_earnings",
+        create_autospec(cf.store_yf_earnings, return_value=None),
+    )
+    monkeypatch.setattr(
+        cf,
+        "earnings_from_yfinance",
+        create_autospec(cf.earnings_from_yfinance, return_value=[]),
+    )
+
+    provider = create_autospec(FinancialDataProvider, instance=True)
+    provider.financial = create_autospec(FinancialDataSource, instance=True)
+    provider.financial.get_analyst_price_targets.return_value = [
+        {"targetHigh": 200.0, "targetLow": 100.0, "targetConsensus": 150.0, "targetMedian": 150.0}
+    ]
+    monkeypatch.setattr(
+        dc_pkg,
+        "get_financial_data_provider",
+        create_autospec(dc_pkg.get_financial_data_provider, return_value=provider),
+    )
+
+    sent_api_keys: list[str] = []
+    quota_checked_fps: list[str] = []
+    orig_async_client = httpx.AsyncClient
+
+    def _mock_transport_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        _ = (args, kwargs)
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            sent_api_keys.append(req.headers.get("apikey", ""))
+            path = req.url.path
+            if "earnings-calendar" in path:
+                return httpx.Response(200, json=[{"symbol": "ROT_CAL_B", "date": "2026-11-02"}])
+            if "grades" in path:
+                return httpx.Response(
+                    200,
+                    json=[{"date": "2026-11-02", "gradingCompany": "RotFirmB", "newGrade": "Buy"}],
+                )
+            if "earning-call-transcript-dates" in path:
+                return httpx.Response(
+                    200,
+                    json=[{"quarter": 4, "fiscalYear": 2024, "date": "2024-08-06"}],
+                )
+            return httpx.Response(200, json=[{"content": "Transcript from Key B"}])
+
+        return orig_async_client(transport=httpx.MockTransport(_handler))
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        create_autospec(orig_async_client, side_effect=_mock_transport_client),
+    )
+
+    # Rotate A -> B during the FIRST quota check for fp_a in each sub-case
+    rev = 10
+
+    async def _rotate_on_first_fp_a(key_fp: str | None = None) -> float | None:
+        nonlocal rev
+        quota_checked_fps.append(key_fp or "")
+        if key_fp == fp_a:
+            rev += 1
+            dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(rev, {"FMP_API_KEY": key_b}))
+            await fmp_pkg.replace_fmp_client()
+        return None
+
+    monkeypatch.setattr(
+        fmp_mod,
+        "quota_marker_reset",
+        create_autospec(fmp_mod.quota_marker_reset, side_effect=_rotate_on_first_fp_a),
+    )
+
+    # Sub-case 1: Earnings calendar waits on quota(fp_a), rotates to key_b, re-checks quota(fp_b), sends with key_b
+    await fmp_pkg.replace_fmp_client()
+    dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(1, {"FMP_API_KEY": key_a}))
+    cal_resp = await cal_app.get_earnings_calendar(user_id="u1", from_date="2026-11-01", to_date="2026-11-07")
+    assert [e.symbol for e in cal_resp.data] == ["ROT_CAL_B"]
+    assert quota_checked_fps == [fp_a, fp_b]
+    assert sent_api_keys == [key_b]
+
+    # Sub-case 2: Analyst grades waits on quota(fp_a), rotates to key_b, re-checks quota(fp_b), sends with key_b
+    quota_checked_fps.clear()
+    sent_api_keys.clear()
+    redis_double.store.clear()
+    await fmp_pkg.replace_fmp_client()
+    dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(20, {"FMP_API_KEY": key_a}))
+    md_resp = await md_app.get_analyst_data("NVDA", user_id="u1", grade_limit=5)
+    assert [g.company for g in md_resp.grades] == ["RotFirmB"]
+    assert quota_checked_fps == [fp_a, fp_b]
+    assert sent_api_keys == [key_b]
+
+    # Sub-case 3: Earnings call waits on quota(fp_a) during call-dates lookup, rotates to key_b,
+    # re-checks quota(fp_b), and sends both calls with key_b (never key_a!)
+    quota_checked_fps.clear()
+    sent_api_keys.clear()
+    redis_double.store.clear()
+    await fmp_pkg.replace_fmp_client()
+    dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(30, {"FMP_API_KEY": key_a}))
+    ec_resp = await ec_mod.fetch_matching_earnings_call("ACME", FilingType.FORM_10K, "2024-06-30")
+    assert ec_resp is not None and ec_resp.transcript == "Transcript from Key B"
+    assert quota_checked_fps[0:2] == [fp_a, fp_b]
+    assert sent_api_keys == [key_b, key_b]
+
+
+@pytest.mark.asyncio
+async def test_earnings_call_key_cleared_after_dates_blocks_transcript_http_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When FMP_API_KEY is cleared after get_earnings_call_dates returns and before the
+    transcript request starts, no transcript HTTP request is sent and no stale cache is used."""
+    from src.tools.sec import earnings_call as ec_mod
+    from src.tools.sec.types import FilingType
+
+    key_a = "test-fmp-clear-mid-call-aaaa"
+    fp_a = fmp_key_fingerprint(key_a)
+    redis_double = _InMemoryQuotaRedis()
+    # Pre-seed bucket A to verify cleared key does not even serve cached bucket A
+    redis_double.store[f"sec:fmp:transcript:{fp_a}:ACME:2024:4:2024-08-06"] = "Cached A"
+    monkeypatch.setattr(
+        ec_mod,
+        "get_cache_client",
+        create_autospec(ec_mod.get_cache_client, return_value=redis_double),
+    )
+    monkeypatch.setattr(
+        fmp_mod,
+        "quota_marker_reset",
+        create_autospec(fmp_mod.quota_marker_reset, return_value=None),
+    )
+
+    sent_paths: list[str] = []
+    orig_async_client = httpx.AsyncClient
+
+    def _mock_transport_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        _ = (args, kwargs)
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            sent_paths.append(req.url.path)
+            if "earning-call-transcript-dates" in req.url.path:
+                # Simulate clearing the deployment FMP key right after call dates are fetched
+                dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(2, {}))
+                return httpx.Response(
+                    200,
+                    json=[{"quarter": 4, "fiscalYear": 2024, "date": "2024-08-06"}],
+                )
+            return httpx.Response(200, json=[{"content": "SHOULD_NEVER_BE_SENT"}])
+
+        return orig_async_client(transport=httpx.MockTransport(_handler))
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        create_autospec(orig_async_client, side_effect=_mock_transport_client),
+    )
+
+    await fmp_pkg.replace_fmp_client()
+    dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(1, {"FMP_API_KEY": key_a}))
+    with pytest.raises(FMPRequestError) as exc_info:
+        await ec_mod.fetch_matching_earnings_call("ACME", FilingType.FORM_10K, "2024-06-30")
+    assert exc_info.value.status_code == 503
+    # Only the dates request ran; transcript HTTP request was NEVER sent
+    assert len(sent_paths) == 1
+    assert "earning-call-transcript-dates" in sent_paths[0]
+
+
+@pytest.mark.asyncio
+async def test_analyst_data_merged_cache_rejects_cross_client_fmp_fallback_and_caches_same_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Analyst response tracks price-target and grades provenance separately:
+    1) When grades came from client A, price targets fell back from yfinance to FMP client B,
+       and the active key reverted to A before write-back, the cross-client merged result MUST NOT
+       be cached under bucket A or B.
+    2) When both FMP-backed price targets and grades came from the same still-active client A,
+       the merged response IS cached under analyst:v2:{fp_a}:{symbol}."""
+    from src import data_client as dc_pkg
+    from src.dalton.market_data_fallback import FallbackFinancialSource
+    from src.data_client.base import FinancialDataSource
+    from src.data_client.financial_data_provider import FinancialDataProvider
+    from src.data_client.fmp.financial_source import FMPFinancialSource
+    from src.server.app import market_data as md_app
+    from src.utils.cache import redis_cache as rc_mod
+
+    key_a = "test-fmp-analyst-merge-aaaa"
+    key_b = "test-fmp-analyst-merge-bbbb"
+    fp_a = fmp_key_fingerprint(key_a)
+    fp_b = fmp_key_fingerprint(key_b)
+
+    redis_double = _InMemoryQuotaRedis()
+    monkeypatch.setattr(
+        rc_mod,
+        "get_cache_client",
+        create_autospec(rc_mod.get_cache_client, return_value=redis_double),
+    )
+    monkeypatch.setattr(
+        fmp_mod,
+        "quota_marker_reset",
+        create_autospec(fmp_mod.quota_marker_reset, return_value=None),
+    )
+
+    orig_async_client = httpx.AsyncClient
+
+    def _mock_transport_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        _ = (args, kwargs)
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            used_key = req.headers.get("apikey", "")
+            if "price-target-consensus" in req.url.path:
+                target = 555.0 if used_key == key_b else 111.0
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "targetHigh": target + 10,
+                            "targetLow": target - 10,
+                            "targetConsensus": target,
+                            "targetMedian": target,
+                        }
+                    ],
+                )
+            return httpx.Response(
+                200,
+                json=[{"date": "2026-11-02", "gradingCompany": "FirmA", "newGrade": "Buy"}],
+            )
+
+        return orig_async_client(transport=httpx.MockTransport(_handler))
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        create_autospec(orig_async_client, side_effect=_mock_transport_client),
+    )
+
+    # --- Scenario 1: Grades from A, yfinance fails -> FMP fallback runs under B, key reverts to A ---
+    await fmp_pkg.replace_fmp_client()
+    dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(1, {"FMP_API_KEY": key_a}))
+    client_a = await fmp_pkg.get_fmp_client()
+    grades_done = asyncio.Event()
+    orig_grades = client_a.get_stock_grades
+
+    async def _grades_then_signal(symbol: str, limit: int = 50):
+        res = await orig_grades(symbol, limit=limit)
+        grades_done.set()
+        return res
+
+    monkeypatch.setattr(
+        client_a,
+        "get_stock_grades",
+        create_autospec(orig_grades, side_effect=_grades_then_signal),
+    )
+
+    yf_source = create_autospec(FinancialDataSource, instance=True)
+
+    async def _yf_fail_after_rotation(symbol: str):
+        _ = symbol
+        await grades_done.wait()
+        # Rotate A -> B right before yfinance fails over to FMP
+        dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(2, {"FMP_API_KEY": key_b}))
+        await fmp_pkg.replace_fmp_client()
+        raise RuntimeError("yfinance unavailable")
+
+    yf_source.get_analyst_price_targets.side_effect = _yf_fail_after_rotation
+
+    # Wrap FMPFinancialSource so after FMP price-target fallback finishes with B, key reverts to A
+    fmp_fin_source = FMPFinancialSource(client_a)
+    orig_fmp_pt = fmp_fin_source.get_analyst_price_targets
+
+    async def _fmp_pt_then_revert_to_a(symbol: str):
+        res = await orig_fmp_pt(symbol)
+        # Revert B -> A right before merged cache write-back
+        dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(3, {"FMP_API_KEY": key_a}))
+        await fmp_pkg.replace_fmp_client()
+        return res
+
+    monkeypatch.setattr(
+        fmp_fin_source,
+        "get_analyst_price_targets",
+        create_autospec(orig_fmp_pt, side_effect=_fmp_pt_then_revert_to_a),
+    )
+
+    provider = create_autospec(FinancialDataProvider, instance=True)
+    provider.financial = FallbackFinancialSource(fmp=fmp_fin_source, yfinance=yf_source)
+    orig_get_fin_provider = dc_pkg.get_financial_data_provider
+    monkeypatch.setattr(
+        dc_pkg,
+        "get_financial_data_provider",
+        create_autospec(orig_get_fin_provider, return_value=provider),
+    )
+
+    resp_cross = await md_app.get_analyst_data("AAPL", user_id="u1", grade_limit=5)
+    assert resp_cross.priceTargets is not None and resp_cross.priceTargets.targetConsensus == 555.0
+    assert [g.company for g in resp_cross.grades] == ["FirmA"]
+    # Merged cross-client response MUST NOT be written to either bucket A or B
+    assert redis_double.store == {}
+
+    # --- Scenario 2: Same live client A serves both FMP fallback price targets and grades ---
+    redis_double.store.clear()
+    await fmp_pkg.replace_fmp_client()
+    dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(4, {"FMP_API_KEY": key_a}))
+    same_client_a = await fmp_pkg.get_fmp_client()
+
+    yf_source_2 = create_autospec(FinancialDataSource, instance=True)
+    yf_source_2.get_analyst_price_targets.side_effect = RuntimeError("yfinance empty")
+    provider_2 = create_autospec(FinancialDataProvider, instance=True)
+    provider_2.financial = FallbackFinancialSource(
+        fmp=FMPFinancialSource(same_client_a),
+        yfinance=yf_source_2,
+    )
+    monkeypatch.setattr(
+        dc_pkg,
+        "get_financial_data_provider",
+        create_autospec(orig_get_fin_provider, return_value=provider_2),
+    )
+
+    resp_same = await md_app.get_analyst_data("AAPL", user_id="u1", grade_limit=5)
+    assert resp_same.priceTargets is not None and resp_same.priceTargets.targetConsensus == 111.0
+    assert [g.company for g in resp_same.grades] == ["FirmA"]
+    assert f"analyst:v2:{fp_a}:AAPL" in redis_double.store
+    assert f"analyst:v2:{fp_b}:AAPL" not in redis_double.store

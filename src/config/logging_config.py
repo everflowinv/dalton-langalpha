@@ -22,6 +22,7 @@ from src.config.settings import (
     get_sse_event_log_level,
 )
 from src.dalton.auth.dispatch import SensitiveQueryLogFilter  # DALTON-HOOK(standalone-core): redact WS ticket/token query strings in uvicorn handshake logs
+from src.dalton.deployment_credentials.http_log_filter import install_http_log_sanitizers  # DALTON-HOOK(deployment-credentials): strip query/fragment/userinfo from HTTP client logs
 from src.observability.private_errors import DatabaseErrorLogFilter
 from src.observability.private_query import AccessLogQueryFilter
 
@@ -229,6 +230,7 @@ def configure_logging(force: bool = False) -> None:
     logging.getLogger("uvicorn.access").addFilter(_SENSITIVE_QUERY_LOG_FILTER)  # DALTON-HOOK(standalone-core)
     logging.getLogger("uvicorn.error").addFilter(_SERVER_ERROR_FILTER)
     logging.getLogger("uvicorn.error").addFilter(_SENSITIVE_QUERY_LOG_FILTER)  # DALTON-HOOK(standalone-core)
+    install_http_log_sanitizers()  # DALTON-HOOK(deployment-credentials): strip query/fragment/userinfo from outbound HTTP client logs (first hop and redirects)
 
     _logging_configured = True
 

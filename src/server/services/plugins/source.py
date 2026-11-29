@@ -30,6 +30,7 @@ from src.server.services.plugins.errors import (
 )
 from src.server.services.plugins.fetch import (
     ARCHIVE_SUFFIXES,
+    canonical_catalog_archive_ref,  # DALTON-HOOK(deployment-credentials): normalize legacy signed catalog archive refs on update
     compose_subdir_url,
     fetch_plugin_source,
     package_site,
@@ -137,7 +138,11 @@ async def resolve_update_source(stored: str, source_url: str | None) -> PackageS
                 "an update can only move this plugin to another revision of "
                 "the repository and folder it was installed from",
             )
-    return await resolve_url_source(source_url or stored, None)
+        target = source_url
+    else:
+        # DALTON-HOOK(deployment-credentials): canonicalize legacy signed archive source_ref so server resolves current signed URL
+        target = canonical_catalog_archive_ref(stored) or stored
+    return await resolve_url_source(target, None)
 
 
 def resolve_upload_source(

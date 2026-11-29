@@ -25,6 +25,7 @@ from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 import httpx2
 
 from src.config.env import PLUGIN_MARKETPLACE_TOKEN, PLUGIN_MARKETPLACE_URL
+from src.dalton.deployment_credentials.http_log_filter import install_http_log_sanitizers  # DALTON-HOOK(deployment-credentials): strip query/fragment from httpx2/httpcore2 logs at fetch boundary
 from src.server.services.mcp_oauth.http import (
     OAuthHopBlocked,
     pinned_stream_client,
@@ -34,6 +35,7 @@ from src.server.services.plugins.paths import split_member
 from src.server.utils.egress_guard import EgressBlockedError, pin_public_url
 
 logger = logging.getLogger(__name__)  # DALTON-HOOK(deployment-credentials): safe fetch-boundary logger
+install_http_log_sanitizers()  # DALTON-HOOK(deployment-credentials): ensure HTTP client logs strip query/fragment even before configure_logging()
 
 # Wire cap on a plugin package (upload and remote fetch alike); the archive
 # layer separately caps the uncompressed tree. Sized for marketplace repos,
@@ -315,7 +317,11 @@ def package_site(url: object) -> PackageSite | None:
                 None if source.ref in (None, "HEAD") else source.ref,
             )
         if isinstance(source, ArchiveRef):
-            return PackageSite((source.url, _check_subdir(source.subdir)), None)
+            # DALTON-HOOK(deployment-credentials): identify archive sites without query/fragment/userinfo while preserving subdir
+            return PackageSite(
+                (strip_url_query_and_fragment(source.url), _check_subdir(source.subdir)),
+                None,
+            )
     except ValueError:
         pass
     return None
@@ -433,6 +439,35 @@ def in_signed_catalog_archive(url: str, *, marketplace: object | None = None) ->
     return _signed_catalog_archive_url(url, marketplace=marketplace) is not None
 
 
+def canonical_catalog_archive_ref(
+    url: str, *, marketplace: object | None = None
+) -> str | None:
+    """Return the query-free archive ref (preserving ``#subdir=``) when ``url``
+    points to the configured legacy signed catalog archive."""
+    # DALTON-HOOK(deployment-credentials): canonicalize legacy signed catalog archive refs for updates
+    mp_cfg = _active_marketplace_snapshot(marketplace)
+    mp_raw = mp_cfg.url.strip()
+    if not mp_raw:
+        return None
+    mp_source = parse_forge_url(mp_raw)
+    if not isinstance(mp_source, ArchiveRef):
+        return None
+    mp_parts = urlsplit(mp_raw)
+    if not (mp_parts.query or mp_parts.username is not None or mp_parts.password is not None):
+        return None
+    req_source = parse_forge_url(url)
+    if not isinstance(req_source, ArchiveRef):
+        return None
+    clean_base = strip_url_query_and_fragment(url)
+    if clean_base.lower() != strip_url_query_and_fragment(mp_raw).lower():
+        return None
+    try:
+        subdir = _check_subdir(req_source.subdir)
+    except ValueError:
+        return None
+    return compose_subdir_url(clean_base, subdir) if subdir else clean_base
+
+
 def in_catalog_tree(url: str, *, marketplace: object | None = None) -> bool:
     return _catalog_tree(url, marketplace=marketplace) is not None
 
@@ -513,6 +548,7 @@ async def fetch_plugin_source(
 
     # DALTON-HOOK(deployment-credentials): propagate same-revision marketplace snapshot into _first_hop
     current, hop_headers = _first_hop(url, normalized, listed, marketplace=marketplace)
+    install_http_log_sanitizers()  # DALTON-HOOK(deployment-credentials): guard httpx2/httpcore2 logs for first hop and redirects
     try:
         async with asyncio.timeout(FETCH_DEADLINE_SECONDS):
             for _hop in range(_MAX_REDIRECTS + 1):

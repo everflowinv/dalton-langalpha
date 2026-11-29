@@ -925,7 +925,8 @@ async def probe_plugin_marketplace(
             detail_code="network_error",
         )
 
-    if status in (200, 301, 302) or (200 <= status < 300):
+    success_statuses = (200,) if cleaned_token else (200, 302)
+    if status in success_statuses:
         result = ProbeResult(
             ok=True,
             network_reachable=True,

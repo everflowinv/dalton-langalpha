@@ -56,6 +56,7 @@ _ORIG_PINNED_STREAM_CLIENT = dc_probes.pinned_stream_client
 _ORIG_SETUP_REFRESH = setup_apply.refresh
 _ORIG_PUBLISH_CHANGED = setup_follow.publish_changed
 _ORIG_LOAD_AGENT_CONFIG = ptc_file_utils.load_agent_config
+_ORIG_GET_DB_CONNECTION = dc_store.get_db_connection
 
 ENDPOINT = "/api/v1/dalton/deployment-settings"
 
@@ -1165,7 +1166,14 @@ class TestDeploymentCredentialProbes:
                 "DALTON_GOOGLE_OAUTH_CLIENT_SECRET": FAKE_GOOGLE_SECRET,
             },
         )
-        monkeypatch.setattr(dc_store, "get_db_connection", fake_store.make_get_db_connection())
+        monkeypatch.setattr(
+            dc_store,
+            "get_db_connection",
+            create_autospec(
+                _ORIG_GET_DB_CONNECTION,
+                side_effect=fake_store.make_get_db_connection(),
+            ),
+        )
         client = _make_client()
 
         # 1) 400 invalid_grant => valid client credentials
@@ -1289,7 +1297,14 @@ class TestDeploymentCredentialProbes:
                 "DALTON_FEISHU_APP_SECRET": FAKE_FEISHU_SECRET,
             },
         )
-        monkeypatch.setattr(dc_store, "get_db_connection", fake_store.make_get_db_connection())
+        monkeypatch.setattr(
+            dc_store,
+            "get_db_connection",
+            create_autospec(
+                _ORIG_GET_DB_CONNECTION,
+                side_effect=fake_store.make_get_db_connection(),
+            ),
+        )
         client = _make_client()
 
         # 1) code == 0 => valid, tenant_access_token immediately discarded
@@ -1390,7 +1405,14 @@ class TestDeploymentCredentialProbes:
     ) -> None:
         _patch_local_admin(monkeypatch, is_admin=True)
         fake_store = _FakeEncryptedStore(revision=0, rows={})
-        monkeypatch.setattr(dc_store, "get_db_connection", fake_store.make_get_db_connection())
+        monkeypatch.setattr(
+            dc_store,
+            "get_db_connection",
+            create_autospec(
+                _ORIG_GET_DB_CONNECTION,
+                side_effect=fake_store.make_get_db_connection(),
+            ),
+        )
         client = _make_client()
 
         # Unset group with no draft values -> format_invalid / incomplete_credential_group
@@ -1452,7 +1474,14 @@ class TestDeploymentCredentialProbes:
 
         _patch_local_admin(monkeypatch, is_admin=True)
         fake_store = _FakeEncryptedStore(revision=2, rows={})
-        monkeypatch.setattr(dc_store, "get_db_connection", fake_store.make_get_db_connection())
+        monkeypatch.setattr(
+            dc_store,
+            "get_db_connection",
+            create_autospec(
+                _ORIG_GET_DB_CONNECTION,
+                side_effect=fake_store.make_get_db_connection(),
+            ),
+        )
         client = _make_client()
 
         # Vault readonly pair -> probes Feishu with Vault credentials
@@ -1522,7 +1551,14 @@ class TestDeploymentCredentialProbes:
                 "DALTON_GOOGLE_OAUTH_CLIENT_SECRET": FAKE_GOOGLE_SECRET,
             },
         )
-        monkeypatch.setattr(dc_store, "get_db_connection", fake_store.make_get_db_connection())
+        monkeypatch.setattr(
+            dc_store,
+            "get_db_connection",
+            create_autospec(
+                _ORIG_GET_DB_CONNECTION,
+                side_effect=fake_store.make_get_db_connection(),
+            ),
+        )
         client = _make_client()
 
         # 1) Passing explicit null for an existing saved ID refuses fallback to old ID (matches PUT 422)
@@ -1610,7 +1646,14 @@ class TestBatch2DeploymentCredentials:
             rows=rows,
             cloud_computers=cloud_computers,
         )
-        monkeypatch.setattr(dc_store, "get_db_connection", fake_store.make_get_db_connection())
+        monkeypatch.setattr(
+            dc_store,
+            "get_db_connection",
+            create_autospec(
+                _ORIG_GET_DB_CONNECTION,
+                side_effect=fake_store.make_get_db_connection(),
+            ),
+        )
         monkeypatch.setattr(
             setup_apply,
             "refresh",
@@ -2819,3 +2862,180 @@ class TestBatch2DeploymentCredentials:
         assert res.detail_code == "marketplace_verified"
         assert body_read_chunks == 0
         assert stream_closed is True
+
+    @pytest.mark.parametrize(
+        ("env_key", "raw_val"),
+        [
+            ("SEC_USER_AGENT", "\r\n"),
+            ("EDGAR_IDENTITY", "\t"),
+            ("DALTON_SEC_USER_AGENT", "\u00a0"),
+            ("DALTON_DATA_TASK_SEC_USER_AGENT", "\t\r\n\u00a0"),
+        ],
+    )
+    def test_sec_control_or_nbsp_startup_env_shows_readonly_on_get_and_409_env_locked_on_put(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        env_key: str,
+        raw_val: str,
+    ) -> None:
+        """Startup SEC alias holding only CR/LF, TAB, or NBSP locks SEC_USER_AGENT on BOTH GET and PUT."""
+        client, fake_store = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            revision=3,
+            env_at_start={env_key: raw_val},
+        )
+        r_get = client.get(ENDPOINT)
+        assert r_get.status_code == 200
+        fields = {f["name"]: f for f in r_get.json()["fields"]}
+        sec_field = fields["SEC_USER_AGENT"]
+        assert sec_field["source"] == "env"
+        assert sec_field["readonly"] is True
+        assert sec_field["locked_by_env_key"] == env_key
+
+        r_put = client.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 3,
+                "values": {"SEC_USER_AGENT": "Acme Research ops@acme.com"},
+            },
+        )
+        assert r_put.status_code == 409
+        body = r_put.json()
+        assert body["code"] == "env_locked"
+        assert body["setting_name"] == "SEC_USER_AGENT"
+        assert "SEC_USER_AGENT" not in fake_store.rows
+        assert fake_store.revision == 3
+
+    @pytest.mark.parametrize(
+        ("status_code", "expected_ok"),
+        [
+            (200, True),
+            (204, False),
+            (301, False),
+            (302, False),
+            (401, False),
+            (404, False),
+        ],
+    )
+    def test_github_token_marketplace_probe_accepts_only_200(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        status_code: int,
+        expected_ok: bool,
+    ) -> None:
+        """Token-authenticated GitHub repo probe treats only HTTP 200 as valid (301/302/204 fail)."""
+        import asyncio
+
+        import httpx2
+
+        from src.server.utils.egress_guard import PinnedTarget
+
+        pinned_target = PinnedTarget(
+            url="https://140.82.114.6/repos/acme/private-catalog/commits/HEAD?per_page=1",
+            host="api.github.com",
+            ip="140.82.114.6",
+            authority="api.github.com",
+        )
+
+        async def _fake_pin(url: str) -> PinnedTarget:
+            _ = url
+            return pinned_target
+
+        def _make_client(
+            target: PinnedTarget, *, max_bytes: int, headers: dict[str, str] | None = None
+        ) -> httpx2.AsyncClient:
+            _ = (target, max_bytes, headers)
+            return httpx2.AsyncClient(
+                transport=httpx2.MockTransport(lambda req: httpx2.Response(status_code, request=req)),
+                follow_redirects=False,
+                trust_env=False,
+            )
+
+        monkeypatch.setattr(
+            dc_probes,
+            "pin_public_url",
+            create_autospec(_ORIG_PIN_PUBLIC_URL, side_effect=_fake_pin),
+        )
+        monkeypatch.setattr(
+            dc_probes,
+            "pinned_stream_client",
+            create_autospec(_ORIG_PINNED_STREAM_CLIENT, side_effect=_make_client),
+        )
+
+        token = "ghp_probe_status_check_token_999"
+        res = asyncio.run(
+            dc_probes.probe_plugin_marketplace("https://github.com/acme/private-catalog", token)
+        )
+        assert res.ok is expected_ok
+        if expected_ok:
+            assert res.verdict == "valid"
+            assert res.detail_code == "marketplace_verified"
+        else:
+            assert res.verdict == "invalid_credentials"
+        assert token not in (res.detail_code or "")
+
+    @pytest.mark.parametrize(
+        ("status_code", "expected_ok"),
+        [
+            (200, True),
+            (302, True),
+            (301, False),
+            (204, False),
+            (403, False),
+        ],
+    )
+    def test_public_archive_marketplace_probe_accepts_200_and_302_only(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        status_code: int,
+        expected_ok: bool,
+    ) -> None:
+        """Public archive probe accepts HTTP 200 and 302 only (rejects 301 and 204)."""
+        import asyncio
+
+        import httpx2
+
+        from src.server.utils.egress_guard import PinnedTarget
+
+        pinned_target = PinnedTarget(
+            url="https://93.184.216.34/public-catalog.tar.gz",
+            host="cdn.example.com",
+            ip="93.184.216.34",
+            authority="cdn.example.com",
+        )
+
+        async def _fake_pin(url: str) -> PinnedTarget:
+            _ = url
+            return pinned_target
+
+        def _make_client(
+            target: PinnedTarget, *, max_bytes: int, headers: dict[str, str] | None = None
+        ) -> httpx2.AsyncClient:
+            _ = (target, max_bytes, headers)
+            return httpx2.AsyncClient(
+                transport=httpx2.MockTransport(lambda req: httpx2.Response(status_code, request=req)),
+                follow_redirects=False,
+                trust_env=False,
+            )
+
+        monkeypatch.setattr(
+            dc_probes,
+            "pin_public_url",
+            create_autospec(_ORIG_PIN_PUBLIC_URL, side_effect=_fake_pin),
+        )
+        monkeypatch.setattr(
+            dc_probes,
+            "pinned_stream_client",
+            create_autospec(_ORIG_PINNED_STREAM_CLIENT, side_effect=_make_client),
+        )
+
+        res = asyncio.run(
+            dc_probes.probe_plugin_marketplace("https://cdn.example.com/public-catalog.tar.gz")
+        )
+        assert res.ok is expected_ok
+        if expected_ok:
+            assert res.verdict == "valid"
+            assert res.detail_code == "marketplace_verified"
+        else:
+            assert res.verdict == "invalid_credentials"

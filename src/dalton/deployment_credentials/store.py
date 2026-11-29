@@ -57,7 +57,6 @@ from src.dalton.deployment_credentials.catalog import (
     firecrawl_slot_key,
     get_credential_group_spec,
     get_field_spec,
-    group_lock_keys,
     is_firecrawl_pool_key,
     parse_firecrawl_slot,
     writable_field_names,
@@ -844,12 +843,11 @@ async def write_settings(
         at_start = setup_env._snapshot()
         for name in normalized:
             spec = get_field_spec(name, profile=active_profile)
+            if spec is not None and spec.credential_group:
+                if locked_env_key_for_group(spec.credential_group, at_start) is not None:
+                    raise DeploymentSettingConflictError("env_locked", setting_name=name)
             if setup_env.set_outside_app(name):
                 raise DeploymentSettingConflictError("env_locked", setting_name=name)
-            if spec is not None and spec.credential_group:
-                for member in group_lock_keys(spec.credential_group):
-                    if setup_env.set_outside_app(member):
-                        raise DeploymentSettingConflictError("env_locked", setting_name=name)
         if firecrawl_pool_ops is not None:
             if locked_env_key_for_group("firecrawl_keys", at_start) is not None:
                 raise DeploymentSettingConflictError(

@@ -602,3 +602,296 @@ async def test_signed_archive_marketplace_url_hides_signature_in_cache_logs_and_
     assert url_fp in caplog.text
     assert f"{plugin_marketplace._CACHE_PREFIX}r8:{url_fp}" in fake_redis.data
     assert all(sig not in k for k in fake_redis.data)
+
+
+@pytest.mark.asyncio
+async def test_fetch_plugin_source_strips_query_and_fragment_in_real_httpx2_info_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Real httpx2.AsyncClient + MockTransport at INFO level strips signatures on hop 0 and redirect hops."""
+    import httpx2
+
+    from src.config import logging_config
+    from src.dalton.deployment_credentials.http_log_filter import (
+        HTTP_CLIENT_LOGGER_NAMES,
+        install_http_log_sanitizers,
+    )
+
+    hop0_sig = "HOP0_SIGNED_ARCHIVE_SECRET_888111"
+    hop0_frag = "HOP0_FRAG_SECRET_999222"
+    redirect_sig = "REDIRECT_CODELOAD_TOKEN_777333"
+    redirect_frag = "REDIRECT_FRAG_666444"
+    github_token = "ghp_private_catalog_token_555000"
+
+    seen_requests: list[tuple[str, str | None]] = []
+
+    def _transport_handler(request: httpx2.Request) -> httpx2.Response:
+        seen_requests.append((str(request.url), request.headers.get("authorization")))
+        if request.url.host == "api.github.com":
+            return httpx2.Response(
+                302,
+                headers={
+                    "Location": (
+                        "https://codeload.github.com/acme/private-catalog/legacy.tar.gz/main"
+                        f"?token={redirect_sig}#{redirect_frag}"
+                    )
+                },
+            )
+        if request.url.host == "cdn.example.com" and request.url.path == "/hop0/catalog.tar.gz":
+            return httpx2.Response(
+                302,
+                headers={
+                    "Location": (
+                        "https://storage.example.com/signed/bundle.tar.gz"
+                        f"?X-Amz-Signature={redirect_sig}#{redirect_frag}"
+                    )
+                },
+            )
+        return httpx2.Response(200, content=b"PK\x03\x04fake-archive")
+
+    transport = httpx2.MockTransport(_transport_handler)
+
+    async def _fake_pin(url: str) -> str:
+        return url
+
+    def _real_client_with_mock_transport(target: Any, *, max_bytes: int):
+        _ = (target, max_bytes)
+        return httpx2.AsyncClient(
+            transport=transport,
+            follow_redirects=False,
+            trust_env=False,
+        )
+
+    monkeypatch.setattr(
+        plugin_fetch,
+        "pin_public_url",
+        create_autospec(plugin_fetch.pin_public_url, side_effect=_fake_pin),
+    )
+    monkeypatch.setattr(
+        plugin_fetch,
+        "pinned_stream_client",
+        create_autospec(
+            plugin_fetch.pinned_stream_client,
+            side_effect=_real_client_with_mock_transport,
+        ),
+    )
+
+    # Verify configure_logging attaches the HTTP URL query-stripping filter even if httpx2 is set to INFO
+    monkeypatch.setattr(
+        logging_config,
+        "get_module_log_levels",
+        create_autospec(
+            logging_config.get_module_log_levels,
+            return_value={"httpx2": "INFO", "httpcore2": "DEBUG"},
+        ),
+    )
+    logging_config.configure_logging(force=True)
+    # configure_logging(force=True) resets root handlers via basicConfig(force=True);
+    # re-attach caplog's handler so caplog captures real httpx2 INFO records.
+    root_logger = logging.getLogger()
+    if caplog.handler not in root_logger.handlers:
+        root_logger.addHandler(caplog.handler)
+    install_http_log_sanitizers()
+    for logger_name in HTTP_CLIENT_LOGGER_NAMES:
+        assert logging.getLogger(logger_name).filters
+
+    # Case A: Signed direct archive URL on hop 0 redirecting to another signed URL on hop 1
+    signed_hop0_url = (
+        f"https://cdn.example.com/hop0/catalog.tar.gz"
+        f"?X-Amz-Signature={hop0_sig}#{hop0_frag}"
+    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="httpx2"):
+        raw_a, _subdir_a = await plugin_fetch.fetch_plugin_source(
+            signed_hop0_url,
+            listed=True,
+            marketplace=dc_snapshot.MarketplaceCredentialSnapshot(
+                revision=10, url=signed_hop0_url, token=""
+            ),
+        )
+    assert raw_a == b"PK\x03\x04fake-archive"
+    # Confirm real httpx2 INFO request logs were actually emitted for both hops
+    httpx2_lines = [r.getMessage() for r in caplog.records if r.name == "httpx2"]
+    assert any("https://cdn.example.com/hop0/catalog.tar.gz" in line for line in httpx2_lines)
+    assert any("https://storage.example.com/signed/bundle.tar.gz" in line for line in httpx2_lines)
+    assert hop0_sig not in caplog.text
+    assert hop0_frag not in caplog.text
+    assert redirect_sig not in caplog.text
+    assert redirect_frag not in caplog.text
+    assert "X-Amz-Signature" not in caplog.text
+
+    # Case B: Private GitHub repo tarball API redirecting to signed codeload URL (?token=...)
+    seen_requests.clear()
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="httpx2"):
+        raw_b, _subdir_b = await plugin_fetch.fetch_plugin_source(
+            "https://github.com/acme/private-catalog",
+            listed=True,
+            marketplace=dc_snapshot.MarketplaceCredentialSnapshot(
+                revision=11,
+                url="https://github.com/acme/private-catalog",
+                token=github_token,
+            ),
+        )
+    assert raw_b == b"PK\x03\x04fake-archive"
+    httpx2_lines_b = [r.getMessage() for r in caplog.records if r.name == "httpx2"]
+    assert any("https://api.github.com/repos/acme/private-catalog/tarball/HEAD" in line for line in httpx2_lines_b)
+    assert any("https://codeload.github.com/acme/private-catalog/legacy.tar.gz/main" in line for line in httpx2_lines_b)
+    assert redirect_sig not in caplog.text
+    assert redirect_frag not in caplog.text
+    assert github_token not in caplog.text
+    assert "?token=" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_legacy_signed_archive_relative_plugin_recognized_updated_and_projected_without_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relative-path plugin installed pre-upgrade from a signed direct-archive catalog
+    is recognized as installed, can be updated (both via catalog source_url and direct update)
+    with server-resolved signed download, refuses mismatched subdirs, and never leaks signatures
+    in PluginInfo or marketplace responses."""
+    import io
+    import json
+    import zipfile
+
+    from src.server.app import marketplace as mp_api
+    from src.server.models.plugin import plugin_row_to_info
+    from src.server.services.plugins.errors import PluginRefused
+
+    old_sig = "LEGACY_OLD_SIG_111222"
+    cur_sig = "CURRENT_SERVER_SIG_333444"
+    cur_archive_signed = f"https://cdn.example.com/private/catalog.tar.gz?X-Amz-Signature={cur_sig}"
+    legacy_stored_ref = (
+        f"https://cdn.example.com/private/catalog.tar.gz"
+        f"?X-Amz-Signature={old_sig}#subdir=plugins/wind"
+    )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "marketplace.json",
+            json.dumps(
+                {
+                    "name": "signed-catalog",
+                    "plugins": [
+                        {"name": "wind", "source": "./plugins/wind"},
+                        {"name": "tide", "source": "./plugins/tide"},
+                    ],
+                }
+            ),
+        )
+        zf.writestr("plugins/wind/plugin.json", json.dumps({"name": "wind", "version": "2.0.0"}))
+        zf.writestr("plugins/tide/plugin.json", json.dumps({"name": "tide", "version": "1.0.0"}))
+    archive_bytes = buf.getvalue()
+
+    fake_redis = _InMemoryCacheClient()
+    monkeypatch.setattr(
+        plugin_marketplace,
+        "get_cache_client",
+        create_autospec(plugin_marketplace.get_cache_client, return_value=fake_redis),
+    )
+
+    fetched_urls: list[str] = []
+
+    async def _ok_pin(url: str) -> str:
+        return url
+
+    @asynccontextmanager
+    async def _ok_stream_client(target: Any, *, max_bytes: int):
+        _ = (target, max_bytes)
+
+        async def _get(url: str, headers: dict[str, str] | None = None) -> httpx.Response:
+            _ = headers
+            fetched_urls.append(url)
+            return httpx.Response(200, content=archive_bytes)
+
+        fake_http = create_autospec(httpx.AsyncClient, instance=True)
+        fake_http.get.side_effect = _get
+        yield fake_http
+
+    monkeypatch.setattr(
+        plugin_fetch,
+        "pin_public_url",
+        create_autospec(plugin_fetch.pin_public_url, side_effect=_ok_pin),
+    )
+    monkeypatch.setattr(
+        plugin_fetch,
+        "pinned_stream_client",
+        create_autospec(plugin_fetch.pinned_stream_client, side_effect=_ok_stream_client),
+    )
+
+    dc_snapshot.set_active_snapshot(
+        dc_snapshot.build_snapshot(12, {"PLUGIN_MARKETPLACE_URL": cur_archive_signed})
+    )
+
+    legacy_plugin_row = {
+        "name": "wind",
+        "version": "1.0.0",
+        "manifest": {"description": "Legacy wind plugin"},
+        "source_type": "git",
+        "source_ref": legacy_stored_ref,
+        "content_hash": "0" * 64,  # older tree hash -> update_available=True
+        "enabled": True,
+    }
+
+    # 1. Public PluginInfo projection strips query and fragment from legacy source_ref
+    info = plugin_row_to_info(legacy_plugin_row)
+    assert info.source_ref == "https://cdn.example.com/private/catalog.tar.gz"
+    assert old_sig not in info.model_dump_json()
+    assert cur_sig not in info.model_dump_json()
+    assert "?" not in (info.source_ref or "")
+    assert "#" not in (info.source_ref or "")
+
+    # 2. Marketplace GET recognizes the legacy installed plugin and marks update_available,
+    #    while not recognizing a different subdir ("tide") and leaking zero signatures.
+    monkeypatch.setattr(
+        mp_api,
+        "list_plugins",
+        create_autospec(mp_api.list_plugins, return_value=[legacy_plugin_row]),
+    )
+    monkeypatch.setattr(
+        mp_api,
+        "source_icon_urls",
+        create_autospec(mp_api.source_icon_urls, return_value={}),
+    )
+    mp_resp = await mp_api.get_marketplace(user_id="user-1")
+    by_name = {e.name: e for e in mp_resp.entries}
+    assert by_name["wind"].installed is True
+    assert by_name["wind"].plugin == "wind"
+    assert by_name["wind"].update_available is True
+    assert by_name["tide"].installed is False
+    mp_json = mp_resp.model_dump_json()
+    assert old_sig not in mp_json
+    assert cur_sig not in mp_json
+
+    # 3. Catalog-driven update passes clean entry.source_url: matches legacy stored ref,
+    #    downloads with server's CURRENT signed URL, preserves subdir, and drops signature.
+    fetched_urls.clear()
+    updated_from_catalog = await plugin_source.resolve_update_source(
+        legacy_stored_ref, by_name["wind"].source_url
+    )
+    assert updated_from_catalog.raw == archive_bytes
+    assert updated_from_catalog.subdir == "plugins/wind"
+    assert updated_from_catalog.source_ref == "https://cdn.example.com/private/catalog.tar.gz#subdir=plugins/wind"
+    assert old_sig not in (updated_from_catalog.source_ref or "")
+    assert cur_sig not in (updated_from_catalog.source_ref or "")
+    assert fetched_urls == [cur_archive_signed]
+
+    # 4. Updating with a DIFFERENT subdir from the same archive is still refused
+    with pytest.raises(PluginRefused) as refused_exc:
+        await plugin_source.resolve_update_source(
+            legacy_stored_ref, by_name["tide"].source_url
+        )
+    assert refused_exc.value.code == "plugin_source_mismatch"
+
+    # 5. Direct update without source_url canonicalizes legacy stored ref and uses server's CURRENT signed URL
+    fetched_urls.clear()
+    updated_direct = await plugin_source.resolve_update_source(legacy_stored_ref, None)
+    assert updated_direct.raw == archive_bytes
+    assert updated_direct.subdir == "plugins/wind"
+    assert updated_direct.source_ref == "https://cdn.example.com/private/catalog.tar.gz#subdir=plugins/wind"
+    assert old_sig not in (updated_direct.source_ref or "")
+    assert cur_sig not in (updated_direct.source_ref or "")
+    assert fetched_urls == [cur_archive_signed]
