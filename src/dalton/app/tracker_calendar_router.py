@@ -90,6 +90,7 @@ class LegacyDeleteReleaseRequest(BaseModel):
 
     lease_id: str
     calendar_id: str = ""
+    reconciled: bool = False
 
 
 def get_router_tracker_google_client() -> GoogleCalendarClientProtocol:
@@ -662,7 +663,10 @@ async def tracker_calendar_legacy_delete_release_endpoint(
     require_capability(CapabilityId.FUND_AUTOMATIONS)
 
     _verify_bridge_token(request)
-    claims = _verify_raw_caller_token(request)
+    has_caller_tok = bool(str(request.headers.get("x-dalton-caller-token") or "").strip())
+    claims: dict[str, str] | None = None
+    if has_caller_tok or not body.reconciled:
+        claims = _verify_raw_caller_token(request)
 
     owner_id = get_tracker_calendar_owner_id()
     if not owner_id:
@@ -671,7 +675,7 @@ async def tracker_calendar_legacy_delete_release_endpoint(
             content={"ok": True, "status": "ok", "data": {"released": False}},
             headers=_NO_STORE_HEADERS,
         )
-    if claims["user"].strip().lower() != owner_id.lower():
+    if claims is not None and claims["user"].strip().lower() != owner_id.lower():
         raise HTTPException(
             status_code=403,
             detail={

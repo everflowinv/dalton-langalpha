@@ -346,19 +346,26 @@ async def verify_execution_bound_epoch_if_applicable(
     *,
     execution_id: str,
     user_id: str,
+    snapshot_mail_binding: Mapping[str, Any] | None = None,
 ) -> None:
     """Re-verify the persisted original account & auth epoch on prepare finish, retry & read (§4.1(2) item 5).
 
     Reads the durable binding from ``dalton_market_digest_epoch_bindings`` (never worker memory)
-    and enforces it for BOTH production and shadow modes whenever a user mailbox is involved.
+    and enforces it for BOTH production and shadow modes whenever a user mailbox is involved —
+    including when ``DALTON_MAIL_INGEST_BACKEND`` has fallen back to ``legacy_gws`` but the
+    reused/read snapshot itself carries a Feishu personal-mailbox binding.
     Missing or mismatched bindings are rejected fail-closed.
     """
     persisted = await get_market_digest_execution_epoch_binding(execution_id)
     backend = get_dalton_mail_ingest_backend()
     spec = MAIL_INGEST_BACKEND_SPECS.get(backend)
+    snap_uses_user = (
+        isinstance(snapshot_mail_binding, Mapping)
+        and _binding_uses_user_mailbox(snapshot_mail_binding)
+    )
 
     if persisted is None:
-        if spec is not None and spec.uses_user_mailbox:
+        if (spec is not None and spec.uses_user_mailbox) or snap_uses_user:
             raise MailExchangeError(
                 "integration_epoch_revoked",
                 "Missing persistent Feishu mail epoch binding for this execution.",
@@ -386,12 +393,24 @@ async def verify_execution_bound_epoch_if_applicable(
                 "Persisted Feishu mail epoch binding is incomplete.",
                 status_code=403,
             )
+        if snap_uses_user and isinstance(snapshot_mail_binding, Mapping):
+            snap_acct = str(snapshot_mail_binding.get("bound_provider_account_id") or "").strip()
+            try:
+                snap_epoch = int(snapshot_mail_binding.get("bound_auth_epoch") or 0)
+            except (TypeError, ValueError):
+                snap_epoch = 0
+            if not snap_acct or snap_epoch <= 0 or snap_acct != bound_acct or snap_epoch != bound_epoch:
+                raise MailExchangeError(
+                    "integration_epoch_revoked",
+                    "Snapshot Feishu mail binding does not match this execution's original binding.",
+                    status_code=403,
+                )
         await verify_bound_feishu_mail_epoch(
             user_id=user_id,
             bound_provider_account_id=bound_acct,
             bound_auth_epoch=bound_epoch,
         )
-    elif spec is not None and spec.uses_user_mailbox:
+    elif (spec is not None and spec.uses_user_mailbox) or snap_uses_user:
         raise MailExchangeError(
             "integration_epoch_revoked",
             "Persisted execution binding does not authorize user-mailbox access.",

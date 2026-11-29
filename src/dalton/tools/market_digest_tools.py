@@ -251,11 +251,24 @@ def create_market_digest_tools() -> list[BaseTool]:
             )
             return _refuse("host_unavailable", "The prepared batch could not be read.")
         if parsed["action"] == "prepare":
+            snap_mb = (
+                payload.get("mail_epoch_binding")
+                if isinstance(payload, Mapping)
+                and isinstance(payload.get("mail_epoch_binding"), Mapping)
+                else None
+            )
             try:
-                await verify_execution_bound_epoch_if_applicable(
-                    execution_id=execution_id,
-                    user_id=identity["user_id"],
-                )
+                if snap_mb is not None:
+                    await verify_execution_bound_epoch_if_applicable(
+                        execution_id=execution_id,
+                        user_id=identity["user_id"],
+                        snapshot_mail_binding=snap_mb,
+                    )
+                else:
+                    await verify_execution_bound_epoch_if_applicable(
+                        execution_id=execution_id,
+                        user_id=identity["user_id"],
+                    )
             except asyncio.CancelledError:
                 raise
             except MailExchangeError as exc:
@@ -276,11 +289,23 @@ def create_market_digest_tools() -> list[BaseTool]:
             return _finish_prepare(status, payload, parsed, execution_id)
         if status != 200 or not isinstance(payload, Mapping) or payload.get("ok") is not True:
             return _host_failure(payload, status)
+        snap_mb = (
+            payload.get("mail_epoch_binding")
+            if isinstance(payload.get("mail_epoch_binding"), Mapping)
+            else None
+        )
         try:
-            await verify_execution_bound_epoch_if_applicable(
-                execution_id=execution_id,
-                user_id=identity["user_id"],
-            )
+            if snap_mb is not None:
+                await verify_execution_bound_epoch_if_applicable(
+                    execution_id=execution_id,
+                    user_id=identity["user_id"],
+                    snapshot_mail_binding=snap_mb,
+                )
+            else:
+                await verify_execution_bound_epoch_if_applicable(
+                    execution_id=execution_id,
+                    user_id=identity["user_id"],
+                )
         except asyncio.CancelledError:
             raise
         except MailExchangeError as exc:

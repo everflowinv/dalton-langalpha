@@ -48,6 +48,10 @@ import zipfile
 from collections import deque
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+
+_GCAL_PROC_STARTED_CB: ContextVar[Callable[[int], None] | None] = ContextVar(
+    "dalton_gcal_proc_started_cb", default=None
+)
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -8536,6 +8540,10 @@ class ResearchDataBridge:
         self._revoked_gcal_delete_leases: OrderedDict[str, float] = OrderedDict()
         self._fenced_gcal_calendars: dict[str, float] = {}
         self._fenced_gcal_all_ts: float = 0.0
+        self._gcal_lease_state_path_override: Path | None = None
+        self._gcal_lease_release_max_attempts: int = 3
+        self._gcal_lease_release_retry_delay_s: float = 0.25
+        self._gcal_pid_alive_fn: Any = None
         self._research_host_http: Any = None
         self._research_host_concurrency: _FairConcurrencyLimiter | None = None
         self._cached_tools_rh_forward: bool | None = None
@@ -13310,6 +13318,7 @@ class ResearchDataBridge:
         runs inside a temporary directory.
         """
         env = self._gws_subprocess_env()
+        on_proc_started = _GCAL_PROC_STARTED_CB.get()
         with tempfile.TemporaryDirectory(prefix="dalton-gws-") as cwd:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
@@ -13320,6 +13329,11 @@ class ResearchDataBridge:
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
             )
+            if callable(on_proc_started) and isinstance(getattr(proc, "pid", None), int) and proc.pid > 0:
+                try:
+                    on_proc_started(int(proc.pid))
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 stdout_bytes, stderr_bytes = await asyncio.wait_for(
                     proc.communicate(), timeout=timeout_s
@@ -13549,6 +13563,14 @@ class ResearchDataBridge:
                 lease_id = str(acquired or "").strip() or None
             entry["lease_id"] = lease_id or ""
             entry["expires_at"] = lease_expires_at
+            if lease_id:
+                self._upsert_gcal_delete_lease_record(
+                    lease_id=lease_id,
+                    calendar_id=calendar_id,
+                    event_id=event_id,
+                    state="acquired",
+                    executor_pid=None,
+                )
 
             def _is_locally_fenced_or_expired() -> bool:
                 fenced_ts = max(
@@ -13586,6 +13608,13 @@ class ResearchDataBridge:
                 )
                 if start_err is not None:
                     return start_err
+                self._upsert_gcal_delete_lease_record(
+                    lease_id=lease_id,
+                    calendar_id=calendar_id,
+                    event_id=event_id,
+                    state="executing",
+                    executor_pid=None,
+                )
                 if _is_locally_fenced_or_expired():
                     return _gcal_failure(
                         "tracker_reconcile_owner_disconnected",
@@ -13594,20 +13623,37 @@ class ResearchDataBridge:
                         "权限或额度",
                     )
             entry["executing"] = True
-            delete_task = asyncio.create_task(
-                self._gcal_invoke(
-                    [
-                        bin_path,
-                        "calendar",
-                        "events",
-                        "delete",
-                        "--params",
-                        _gcal_json({"calendarId": calendar_id, "eventId": event_id}),
-                    ],
-                    timeout_s,
-                    allow_empty=True,
-                )
-            )
+
+            def _record_executor_pid(pid: int) -> None:
+                entry["executor_pid"] = int(pid)
+                if lease_id:
+                    self._upsert_gcal_delete_lease_record(
+                        lease_id=lease_id,
+                        calendar_id=calendar_id,
+                        event_id=event_id,
+                        state="executing",
+                        executor_pid=int(pid),
+                    )
+
+            async def _run_delete_with_pid_cb() -> tuple[Any, dict[str, Any] | None]:
+                cb_tok = _GCAL_PROC_STARTED_CB.set(_record_executor_pid)
+                try:
+                    return await self._gcal_invoke(
+                        [
+                            bin_path,
+                            "calendar",
+                            "events",
+                            "delete",
+                            "--params",
+                            _gcal_json({"calendarId": calendar_id, "eventId": event_id}),
+                        ],
+                        timeout_s,
+                        allow_empty=True,
+                    )
+                finally:
+                    _GCAL_PROC_STARTED_CB.reset(cb_tok)
+
+            delete_task = asyncio.create_task(_run_delete_with_pid_cb())
             entry["task"] = delete_task
             try:
                 _deleted, delete_failure = await delete_task
@@ -13626,9 +13672,18 @@ class ResearchDataBridge:
         finally:
             try:
                 if lease_id:
-                    await self._release_legacy_gws_delete_lease(
+                    self._upsert_gcal_delete_lease_record(
+                        lease_id=lease_id,
+                        calendar_id=calendar_id,
+                        event_id=event_id,
+                        state="pending_release",
+                        executor_pid=entry.get("executor_pid"),
+                    )
+                    ok_released = await self._release_legacy_gws_delete_lease(
                         lease_id, raw_caller_token, calendar_id
                     )
+                    if ok_released is not False:
+                        self._remove_gcal_delete_lease_record(lease_id)
             finally:
                 cur_bucket = self._inflight_gcal_deletes.get(calendar_id)
                 if cur_bucket is not None:
@@ -13748,7 +13803,7 @@ class ResearchDataBridge:
                     matching_entries.append(entry)
                     cancelled_keys.append(lease_val or ekey)
 
-        drained = True
+        in_memory_drained = True
         if matching_entries:
             try:
                 await asyncio.wait_for(
@@ -13756,12 +13811,24 @@ class ResearchDataBridge:
                     timeout=drain_timeout_s,
                 )
             except asyncio.TimeoutError:
-                drained = False
+                in_memory_drained = False
+        recon = await self.reconcile_pending_gcal_delete_leases(
+            calendar_id=calendar_id or None,
+            revoked_lease_ids=revoked_ids or None,
+        )
+        drained = bool(
+            in_memory_drained
+            and recon.get("still_inflight", 0) == 0
+            and recon.get("pending_release_remaining", 0) == 0
+        )
         return 200, {
             "ok": True,
             "fenced": True,
             "cancelled_lease_ids": cancelled_keys,
             "drained": drained,
+            "still_inflight_persisted": int(recon.get("still_inflight", 0)),
+            "pending_release_remaining": int(recon.get("pending_release_remaining", 0)),
+            "reconciled_released": list(recon.get("released") or []),
         }
 
     async def handle_tracker_calendar_legacy_gws(
@@ -14321,36 +14388,314 @@ class ResearchDataBridge:
             )
         return None
 
+    def _gcal_delete_lease_state_path(self) -> Path:
+        override = getattr(self, "_gcal_lease_state_path_override", None)
+        if override is not None:
+            return Path(override)
+        data_root = getattr(self.cfg, "data_tasks_data_root", None)
+        if data_root is not None:
+            return Path(data_root).resolve() / ".dalton-gcal-delete-leases.json"
+        return Path(tempfile.gettempdir()) / f".dalton-gcal-delete-leases-{os.getpid()}-{id(self)}.json"
+
+    def _load_gcal_delete_lease_state(self) -> dict[str, dict[str, Any]]:
+        path = self._gcal_delete_lease_state_path()
+        if not path.exists():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return {}
+        leases = raw.get("leases") if isinstance(raw, dict) else None
+        if not isinstance(leases, dict):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for lid, rec in leases.items():
+            if isinstance(lid, str) and lid.strip() and isinstance(rec, dict):
+                out[lid.strip()] = dict(rec)
+        return out
+
+    def _save_gcal_delete_lease_state(self, leases: dict[str, dict[str, Any]]) -> None:
+        path = self._gcal_delete_lease_state_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+            payload = json.dumps({"version": 1, "leases": leases}, ensure_ascii=False, indent=2) + "\n"
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(str(tmp_path), str(path))
+            except Exception:
+                try:
+                    os.unlink(str(tmp_path))
+                except FileNotFoundError:
+                    pass
+                raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed persisting gcal delete lease state: %s", type(exc).__name__)
+
+    def _upsert_gcal_delete_lease_record(
+        self,
+        *,
+        lease_id: str,
+        calendar_id: str,
+        event_id: str,
+        state: str,
+        executor_pid: int | None,
+        attempts: int | None = None,
+        last_error: str | None = None,
+    ) -> None:
+        lid = str(lease_id or "").strip()
+        if not lid:
+            return
+        leases = self._load_gcal_delete_lease_state()
+        existing = leases.get(lid) or {}
+        eff_pid = executor_pid if isinstance(executor_pid, int) and executor_pid > 0 else existing.get("executor_pid")
+        leases[lid] = {
+            "lease_id": lid,
+            "calendar_id": str(calendar_id or existing.get("calendar_id") or "").strip(),
+            "event_id": str(event_id or existing.get("event_id") or "").strip(),
+            "bridge_pid": int(existing.get("bridge_pid") or os.getpid()),
+            "executor_pid": int(eff_pid) if isinstance(eff_pid, int) and eff_pid > 0 else None,
+            "state": str(state or existing.get("state") or "pending_release"),
+            "updated_at": time.time(),
+            "attempts": int(attempts) if attempts is not None else int(existing.get("attempts") or 0),
+            "last_error": str(last_error if last_error is not None else existing.get("last_error") or ""),
+        }
+        self._save_gcal_delete_lease_state(leases)
+
+    def _remove_gcal_delete_lease_record(self, lease_id: str) -> None:
+        lid = str(lease_id or "").strip()
+        if not lid:
+            return
+        leases = self._load_gcal_delete_lease_state()
+        if lid in leases:
+            leases.pop(lid, None)
+            self._save_gcal_delete_lease_state(leases)
+
+    def _is_gcal_executor_alive(self, rec: dict[str, Any]) -> bool:
+        """Return True iff the recorded executor (or owning bridge before spawn) cannot be verified exited."""
+        custom_fn = getattr(self, "_gcal_pid_alive_fn", None)
+        if callable(custom_fn):
+            return bool(custom_fn(rec))
+
+        def _pid_matches_cmd(pid: int, tokens: tuple[str, ...]) -> bool:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+            except OSError:
+                return False
+            try:
+                proc = subprocess.run(
+                    ["ps", "-p", str(pid), "-o", "command="],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                    check=False,
+                )
+            except Exception:  # noqa: BLE001
+                return True  # Fail closed: preserve in-flight protection if ps unavailable
+            if proc.returncode != 0:
+                return False
+            cmd_line = (proc.stdout or "").strip().lower()
+            if not cmd_line:
+                return False
+            return any(tok in cmd_line for tok in tokens)
+
+        exec_pid = rec.get("executor_pid")
+        if isinstance(exec_pid, int) and exec_pid > 0:
+            return _pid_matches_cmd(exec_pid, ("gws", "calendar", "events"))
+
+        bridge_pid = rec.get("bridge_pid")
+        if isinstance(bridge_pid, int) and bridge_pid > 0:
+            if bridge_pid == os.getpid():
+                lid = str(rec.get("lease_id") or "").strip()
+                return any(
+                    str(e.get("lease_id") or "").strip() == lid
+                    for bucket in self._inflight_gcal_deletes.values()
+                    for e in bucket.values()
+                )
+            return _pid_matches_cmd(bridge_pid, ("researchdata_bridge",))
+        return False
+
     async def _release_legacy_gws_delete_lease(
         self,
         lease_id: str,
         raw_caller_token: str | None,
         calendar_id: str,
-    ) -> None:
-        """Best-effort release of a ``legacy_gws`` delete lease after ``events delete`` ends."""
-        token = (raw_caller_token or "").strip()
-        if not lease_id or not token or not self.cfg.backend_internal_url or not self.cfg.admin_token:
-            return
-        url = f"{self.cfg.backend_internal_url.rstrip('/')}/api/v1/dalton/mcp/tracker-calendar/legacy-delete-release"
-        headers = {
-            "Content-Type": "application/json",
-            "X-Dalton-Bridge-Token": self.cfg.admin_token,
-            "X-Dalton-Caller-Scope": "per-request",
-            "X-Dalton-Caller-Token": token,
-        }
-        req_body = {"lease_id": lease_id, "calendar_id": str(calendar_id or "").strip()}
-        try:
-            import httpx
+        *,
+        reconciled: bool = False,
+        max_attempts: int | None = None,
+    ) -> bool:
+        """Retryable, durable release of a ``legacy_gws`` delete lease after ``events delete`` ends.
 
-            timeout_cfg = httpx.Timeout(connect=3.0, read=5.0, write=3.0, pool=3.0)
-            client = self._gcal_http
-            if client is not None:
-                await client.post(url, json=req_body, headers=headers, timeout=timeout_cfg)
-            else:
-                async with httpx.AsyncClient(timeout=timeout_cfg, trust_env=False) as owned:
-                    await owned.post(url, json=req_body, headers=headers)
-        except Exception:  # noqa: BLE001
-            pass
+        Persists ``state="pending_release"`` on disk until the backend confirms release with
+        HTTP 2xx and ``{"ok": true}``. On timeout, network error, or non-2xx response, the
+        record stays persisted so subsequent retries or bridge startup/fence reconciliation
+        complete the release without leaving disconnect permanently stuck in drain.
+        """
+        lid = str(lease_id or "").strip()
+        if not lid or not self.cfg.backend_internal_url or not self.cfg.admin_token:
+            return False
+        token = (raw_caller_token or "").strip()
+        use_reconciled = bool(reconciled or not token)
+        url = f"{self.cfg.backend_internal_url.rstrip('/')}/api/v1/dalton/mcp/tracker-calendar/legacy-delete-release"
+        attempts_limit = max(
+            1,
+            int(
+                max_attempts
+                if max_attempts is not None
+                else getattr(self, "_gcal_lease_release_max_attempts", 3)
+            ),
+        )
+        retry_delay = max(0.0, float(getattr(self, "_gcal_lease_release_retry_delay_s", 0.25)))
+        import httpx
+
+        timeout_cfg = httpx.Timeout(connect=3.0, read=5.0, write=3.0, pool=3.0)
+        last_err = ""
+        existing_attempts = int((self._load_gcal_delete_lease_state().get(lid) or {}).get("attempts") or 0)
+        for attempt_idx in range(attempts_limit):
+            headers = {
+                "Content-Type": "application/json",
+                "X-Dalton-Bridge-Token": self.cfg.admin_token,
+            }
+            if token and not use_reconciled:
+                headers["X-Dalton-Caller-Scope"] = "per-request"
+                headers["X-Dalton-Caller-Token"] = token
+            req_body: dict[str, Any] = {
+                "lease_id": lid,
+                "calendar_id": str(calendar_id or "").strip(),
+                "reconciled": bool(use_reconciled),
+            }
+            try:
+                client = self._gcal_http
+                if client is not None:
+                    resp = await client.post(url, json=req_body, headers=headers, timeout=timeout_cfg)
+                else:
+                    async with httpx.AsyncClient(timeout=timeout_cfg, trust_env=False) as owned:
+                        resp = await owned.post(url, json=req_body, headers=headers)
+                status_code = int(getattr(resp, "status_code", 0) or 0)
+                if 200 <= status_code < 300:
+                    parsed: Any = None
+                    try:
+                        parsed = resp.json()
+                    except Exception:  # noqa: BLE001
+                        parsed = None
+                    if isinstance(parsed, dict) and parsed.get("ok") is True:
+                        self._remove_gcal_delete_lease_record(lid)
+                        return True
+                    last_err = f"invalid_release_payload:{status_code}"
+                elif status_code == 401 and token and not use_reconciled:
+                    # Caller token may have expired while retrying; fall back to bridge-authenticated reconcile.
+                    use_reconciled = True
+                    last_err = "http_401_caller_token_fallback"
+                else:
+                    last_err = f"http_{status_code}"
+            except Exception as exc:  # noqa: BLE001
+                last_err = type(exc).__name__
+
+            self._upsert_gcal_delete_lease_record(
+                lease_id=lid,
+                calendar_id=calendar_id,
+                event_id="",
+                state="pending_release",
+                executor_pid=None,
+                attempts=existing_attempts + attempt_idx + 1,
+                last_error=last_err,
+            )
+            if attempt_idx + 1 < attempts_limit and retry_delay > 0:
+                await asyncio.sleep(retry_delay * (attempt_idx + 1))
+
+        logger.warning(
+            "gcal delete lease release deferred (lease_id=%s, last_error=%s)",
+            lid,
+            last_err,
+        )
+        return False
+
+    async def reconcile_pending_gcal_delete_leases(
+        self,
+        *,
+        calendar_id: str | None = None,
+        revoked_lease_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """Reconcile persisted gcal delete leases after release failures or bridge restarts.
+
+        - Preserves protection for any lease whose delete is still in flight in memory OR
+          whose recorded executor subprocess is still verified alive after a bridge restart.
+        - Retries release for persisted ``pending_release`` leases and for leases from a
+          restarted bridge whose executor has verifiably exited.
+        """
+        eff_cal = str(calendar_id or "").strip()
+        revoked_set = {str(x).strip() for x in (revoked_lease_ids or set()) if str(x).strip()}
+        leases = self._load_gcal_delete_lease_state()
+        active_in_mem: set[str] = {
+            str(entry.get("lease_id") or "").strip()
+            for bucket in self._inflight_gcal_deletes.values()
+            for entry in bucket.values()
+            if str(entry.get("lease_id") or "").strip()
+        }
+        released: list[str] = []
+        still_inflight = 0
+        pending_release_remaining = 0
+
+        for lid, rec in list(leases.items()):
+            rec_cal = str(rec.get("calendar_id") or "").strip()
+            matches_scope = (
+                (not eff_cal and not revoked_set)
+                or (bool(eff_cal) and rec_cal == eff_cal)
+                or (lid in revoked_set)
+            )
+            state = str(rec.get("state") or "")
+            if lid in active_in_mem:
+                if matches_scope:
+                    still_inflight += 1
+                continue
+
+            if state == "pending_release":
+                ok = await self._release_legacy_gws_delete_lease(
+                    lid, None, rec_cal, reconciled=True
+                )
+                if ok:
+                    released.append(lid)
+                elif matches_scope:
+                    pending_release_remaining += 1
+                continue
+
+            # Persisted `acquired` / `executing` record not present in this process's
+            # `_inflight_gcal_deletes` (e.g. bridge restarted before releasing).
+            alive = await asyncio.to_thread(self._is_gcal_executor_alive, rec)
+            if alive:
+                if matches_scope:
+                    still_inflight += 1
+                continue
+
+            # Executor is verifiably exited -> transition to pending_release and release on backend.
+            self._upsert_gcal_delete_lease_record(
+                lease_id=lid,
+                calendar_id=rec_cal,
+                event_id=str(rec.get("event_id") or ""),
+                state="pending_release",
+                executor_pid=rec.get("executor_pid"),
+            )
+            ok = await self._release_legacy_gws_delete_lease(
+                lid, None, rec_cal, reconciled=True
+            )
+            if ok:
+                released.append(lid)
+            elif matches_scope:
+                pending_release_remaining += 1
+
+        return {
+            "released": released,
+            "still_inflight": still_inflight,
+            "pending_release_remaining": pending_release_remaining,
+        }
 
     async def _handle_gcal_call(
         self,
@@ -23155,7 +23500,10 @@ class ResearchDataBridge:
             return status, payload
         page_body = body
         expected_hash: str | None = None
+        execution_mail_binding: Mapping[str, Any] | None = None
+        has_execution_binding = False
         if "automation_execution_id" in body:
+            has_execution_binding = True
             bound, rejection = _bound_read_target(body)
             if rejection is not None:
                 _log_market_digest_read(rejection[0], rejection[1])
@@ -23182,6 +23530,8 @@ class ResearchDataBridge:
                 _log_market_digest_read(rejection[0], rejection[1])
                 return rejection
             assert page_body is not None
+            if isinstance(binding, Mapping) and isinstance(binding.get("mail_epoch_binding"), Mapping):
+                execution_mail_binding = binding["mail_epoch_binding"]
         try:
             result = await asyncio.to_thread(
                 _read_market_digest_page,
@@ -23206,6 +23556,39 @@ class ResearchDataBridge:
                     "hash_mismatch",
                     "The prepared batch hash does not match this execution.",
                 )
+        if has_execution_binding and payload.get("ok") is True:
+            snap_mb = payload.get("mail_epoch_binding")
+            if isinstance(snap_mb, Mapping):
+                snap_uses_personal = (
+                    str(snap_mb.get("mode") or "") in ("dual_feishu", "user_only")
+                    or int(snap_mb.get("bound_auth_epoch") or 0) > 0
+                    or bool(str(snap_mb.get("bound_provider_account_id") or "").strip())
+                )
+                if snap_uses_personal:
+                    snap_acct = str(snap_mb.get("bound_provider_account_id") or "").strip()
+                    snap_epoch = int(snap_mb.get("bound_auth_epoch") or 0)
+                    exec_acct = (
+                        str(execution_mail_binding.get("bound_provider_account_id") or "").strip()
+                        if isinstance(execution_mail_binding, Mapping)
+                        else ""
+                    )
+                    exec_epoch = (
+                        int(execution_mail_binding.get("bound_auth_epoch") or 0)
+                        if isinstance(execution_mail_binding, Mapping)
+                        else 0
+                    )
+                    if (
+                        not snap_acct
+                        or snap_epoch <= 0
+                        or execution_mail_binding is None
+                        or exec_acct != snap_acct
+                        or exec_epoch != snap_epoch
+                    ):
+                        status, payload = _market_digest_reject(
+                            403,
+                            "integration_epoch_revoked",
+                            "Execution mail binding does not match snapshot Feishu personal mail binding.",
+                        )
         _log_market_digest_read(status, payload)
         return status, payload
 
@@ -27984,6 +28367,7 @@ _PREPARE_PUBLIC_KEYS = (
     "hashes",
     "batch_id",
     "automation_execution_id",
+    "mail_epoch_binding",
 )
 _MARKET_DIGEST_DOCUMENT_KEYS = (
     "text",
@@ -29907,6 +30291,10 @@ async def main() -> None:
         await bridge.recover_host_runner_state_on_startup()
     except Exception as exc:
         logger.warning("Startup host data-task runner recovery warning: %s", type(exc).__name__)
+    try:
+        await bridge.reconcile_pending_gcal_delete_leases()
+    except Exception as exc:
+        logger.warning("Startup gcal delete lease reconcile warning: %s", type(exc).__name__)
     try:
         await bridge._get_alphaengine_search_cache().initialize()
     except Exception as exc:

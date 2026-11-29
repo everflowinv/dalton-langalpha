@@ -1237,6 +1237,9 @@ def _public_from_attempt(
         "hashes": stored.get("hashes"),
         "batch_id": stored.get("batch_id"),
     }
+    mb = _validate_mail_epoch_binding(attempt.get("mail_epoch_binding"))
+    if mb is not None:
+        payload["mail_epoch_binding"] = mb
     return payload
 
 
@@ -1343,17 +1346,82 @@ def _validate_mail_epoch_binding(raw: object) -> dict[str, Any] | None:
     }
 
 
+def _binding_uses_feishu_personal_mail(binding: Mapping[str, Any] | None) -> bool:
+    """Return True iff a validated mail epoch binding involves a personal Feishu mailbox."""
+    if not isinstance(binding, Mapping):
+        return False
+    mode = str(binding.get("mode") or "").strip()
+    ingest_backend = str(binding.get("ingest_backend") or "").strip()
+    if mode in ("dual_feishu", "user_only"):
+        return True
+    if ingest_backend in (
+        "feishu_mail",
+        "feishu_user_only",
+        "shadow_compare",
+        "shadow_compare_user_only",
+        "feishu_user_prod_plus_public_shadow",
+    ):
+        return True
+    try:
+        if int(binding.get("bound_auth_epoch") or 0) > 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    if str(binding.get("bound_provider_account_id") or "").strip():
+        return True
+    return False
+
+
+def _emails_contain_feishu_personal_mail(emails: object) -> bool:
+    """Return True iff a snapshot's email entries include any personal Feishu mailbox item."""
+    if not isinstance(emails, list):
+        return False
+    for item in emails:
+        if not isinstance(item, Mapping):
+            continue
+        if str(item.get("mailbox_key") or "").strip().lower() == "user":
+            return True
+        if str(item.get("source_channel") or "").strip().lower() == "feishu_user":
+            return True
+        eid = str(item.get("id") or "").strip()
+        if eid.startswith("feishu:user:"):
+            return True
+        try:
+            if int(item.get("bound_auth_epoch") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+def _snapshot_contains_feishu_personal_mail(state_root: Path, attempt: Mapping[str, Any]) -> bool:
+    """Inspect a saved batch's ``emails.json`` (if present) for personal Feishu mail items."""
+    authoritative = _valid_date(attempt.get("authoritative_date"))
+    period = str(attempt.get("period") or "").strip()
+    if not authoritative or period not in {"AM", "PM"}:
+        return False
+    try:
+        emails_path = _batch_dir(state_root, period, authoritative) / "emails.json"
+        if not emails_path.exists():
+            return False
+        raw = _read_regular_bytes(emails_path, MAX_JSON_BYTES)
+        emails = json.loads(raw.decode("utf-8"))
+        return _emails_contain_feishu_personal_mail(emails)
+    except Exception:
+        return False
+
+
 def _mail_epoch_bindings_match(existing: Mapping[str, Any], incoming: Mapping[str, Any]) -> bool:
     if str(existing.get("mode") or "") != str(incoming.get("mode") or ""):
         return False
-    if str(existing.get("mode") or "") in ("dual_feishu", "user_only") or int(
-        existing.get("bound_auth_epoch") or 0
-    ) > 0:
-        if int(existing.get("bound_auth_epoch") or 0) != int(incoming.get("bound_auth_epoch") or 0):
+    if _binding_uses_feishu_personal_mail(existing):
+        exp_epoch = int(existing.get("bound_auth_epoch") or 0)
+        inc_epoch = int(incoming.get("bound_auth_epoch") or 0)
+        exp_acct = str(existing.get("bound_provider_account_id") or "").strip()
+        inc_acct = str(incoming.get("bound_provider_account_id") or "").strip()
+        if exp_epoch <= 0 or inc_epoch <= 0 or exp_epoch != inc_epoch:
             return False
-        if str(existing.get("bound_provider_account_id") or "") != str(
-            incoming.get("bound_provider_account_id") or ""
-        ):
+        if not exp_acct or exp_acct != inc_acct:
             return False
     return True
 
@@ -3340,7 +3408,26 @@ def _prepare_bound_execution(
         bound_mail = _validate_mail_epoch_binding(
             binding.get("mail_epoch_binding") or attempt.get("mail_epoch_binding")
         )
-        if bound_mail is not None:
+        attempt_uses_personal = _binding_uses_feishu_personal_mail(
+            bound_mail
+        ) or _snapshot_contains_feishu_personal_mail(state_root, attempt)
+        if attempt_uses_personal:
+            if bound_mail is None or mail_bundle is None:
+                return _execution_refusal(
+                    "integration_epoch_revoked",
+                    period=period,
+                    automation_execution_id=canonical_id,
+                )
+            incoming_mail = _extract_mail_epoch_binding(mail_bundle)
+            if not _mail_epoch_bindings_match(bound_mail, incoming_mail):
+                return _execution_refusal(
+                    "integration_epoch_revoked",
+                    period=period,
+                    automation_execution_id=canonical_id,
+                )
+            if attempt.get("mail_epoch_binding") is None:
+                attempt["mail_epoch_binding"] = bound_mail
+        elif bound_mail is not None:
             if mail_bundle is not None:
                 incoming_mail = _extract_mail_epoch_binding(mail_bundle)
                 if not _mail_epoch_bindings_match(bound_mail, incoming_mail):
@@ -3380,7 +3467,23 @@ def _prepare_bound_execution(
                 automation_execution_id=canonical_id,
             )
         existing_mail = _validate_mail_epoch_binding(existing.get("mail_epoch_binding"))
-        if existing_mail is not None and mail_bundle is not None:
+        existing_uses_personal = _binding_uses_feishu_personal_mail(
+            existing_mail
+        ) or _snapshot_contains_feishu_personal_mail(state_root, existing)
+        if existing_uses_personal:
+            if existing_mail is None or mail_bundle is None:
+                return _execution_refusal(
+                    "integration_epoch_revoked",
+                    period=period,
+                    automation_execution_id=canonical_id,
+                )
+            if not _mail_epoch_bindings_match(existing_mail, _extract_mail_epoch_binding(mail_bundle)):
+                return _execution_refusal(
+                    "integration_epoch_revoked",
+                    period=period,
+                    automation_execution_id=canonical_id,
+                )
+        elif existing_mail is not None and mail_bundle is not None:
             if not _mail_epoch_bindings_match(existing_mail, _extract_mail_epoch_binding(mail_bundle)):
                 return _execution_refusal(
                     "integration_epoch_revoked",
@@ -3576,6 +3679,23 @@ def read_inputs(
         public["pending_snippets"] = None
         public["truncated"] = False
         return public
+    if _emails_contain_feishu_personal_mail(emails):
+        pub_mb = _validate_mail_epoch_binding(public.get("mail_epoch_binding"))
+        if (
+            pub_mb is None
+            or not _binding_uses_feishu_personal_mail(pub_mb)
+            or not str(pub_mb.get("bound_provider_account_id") or "").strip()
+            or int(pub_mb.get("bound_auth_epoch") or 0) <= 0
+        ):
+            public["ok"] = False
+            public["usable"] = False
+            public["preparation_status"] = "unresolved"
+            public["reason"] = "integration_epoch_revoked"
+            public["emails"] = None
+            public["tmtb_docs"] = None
+            public["pending_snippets"] = None
+            public["truncated"] = False
+            return public
     docs = tmtb_doc.get("docs")
     pending = tmtb_doc.get("pending_snippets")
     payload = dict(public)

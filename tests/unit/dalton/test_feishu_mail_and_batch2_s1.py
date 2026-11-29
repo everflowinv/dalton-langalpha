@@ -2847,22 +2847,25 @@ async def test_r3_h1_in_flight_stale_digest_writer_cannot_overwrite_or_resurrect
             output=(out_b + err_b).decode("utf-8", errors="replace"),
         )
 
-    async def _stalled_aexec_a(cmd: str) -> SimpleNamespace:
+    async def _stalled_verify_a(*, date_et: str = "") -> None:
+        _ = date_et
         a_staged.set()
         await release_a.wait()
-        return await _real_aexec(cmd)
 
     backend_a.normalize_path.side_effect = _norm
-    backend_a.aexecute.side_effect = _stalled_aexec_a
+    backend_a.aexecute.side_effect = _real_aexec
 
     backend_b.normalize_path.side_effect = _norm
     backend_b.aexecute.side_effect = _real_aexec
 
-    def _make_guard(ver: int, gen: int) -> Any:
+    def _make_guard(ver: int, gen: int, *, verify_fn: Any = None) -> Any:
         guard = create_autospec(purge_mod._DigestWriteGuard, instance=True)
         guard.expected_version = ver
         guard.writer_gen = gen
-        guard.verify_before_file_write.return_value = None
+        if verify_fn is not None:
+            guard.verify_before_file_write.side_effect = verify_fn
+        else:
+            guard.verify_before_file_write.return_value = None
 
         @asynccontextmanager
         async def _tx(*, date_et: str = "") -> Any:
@@ -2871,7 +2874,7 @@ async def test_r3_h1_in_flight_stale_digest_writer_cannot_overwrite_or_resurrect
         guard.atomic_db_index_tx.side_effect = _tx
         return guard
 
-    guard_a = _make_guard(1, 1)
+    guard_a = _make_guard(1, 1, verify_fn=_stalled_verify_a)
     guard_b = _make_guard(2, 2)
     upsert_spy = create_autospec(render_mod.bulk_upsert_files, return_value=None)
     del_spy = create_autospec(render_mod.delete_file_rows, return_value=None)
@@ -4017,17 +4020,19 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
     ws_root = tmp_path / "ws_r4_h1"
     ws_root.mkdir(parents=True)
 
-    # Verify default stage dir NEVER lands in `/tmp`, `_internal`, or `ws_root`
+    # Verify default stage dir lives strictly under backend-controlled `var/dalton/digest-stage/`
+    # and NEVER in `/tmp`, `_internal`, `/var/lib/dalton`, or `ws_root`.
+    monkeypatch.delenv("DALTON_BACKEND_VAR_DIR", raising=False)
     default_stage_no_be = render_mod._digest_stage_dir(str(ws_root / "conversations/2026-11-28.md"))
     assert not default_stage_no_be.startswith("/tmp/")
     assert not default_stage_no_be.startswith(str(ws_root))
     assert "_internal" not in default_stage_no_be
-    assert default_stage_no_be.startswith("/var/lib/dalton/digest-stage/")
+    assert "/var/dalton/digest-stage/" in default_stage_no_be
     be_with_layout = SimpleNamespace(sandbox=SimpleNamespace(layout=SandboxLayout("/home/workspace")))
     default_stage_with_layout = render_mod._digest_stage_dir(
-        "/home/workspace/ws1/conversations/2026-11-28.md", backend=be_with_layout
+        "/home/workspace/ws1/conversations/2026-11-28.md", backend=be_with_layout, workspace_id="ws-1"
     )
-    assert default_stage_with_layout.startswith("/var/lib/dalton/digest-stage/")
+    assert "/var/dalton/digest-stage/" in default_stage_with_layout
     assert "_internal" not in default_stage_with_layout
 
     stage_root = tmp_path / "backend_only_stage_root"
@@ -4056,8 +4061,8 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
         crash_after_nth_replace: int = 0,
         crash_after_target_unlink: bool = False,
     ) -> SimpleNamespace:
-        """Execute the real _DIGEST_FENCE_SCRIPT in a subprocess, hard-killing via os._exit(99)
-        immediately after the Nth os.replace() call or immediately after unlinking target.
+        """Execute the real sandbox publish/remove script in a subprocess, hard-killing via
+        os._exit(99) immediately after the Nth os.replace() call or immediately after unlinking target.
         """
         argv = shlex.split(cmd)
         assert argv[0] == "python3" and argv[1] == "-c"
@@ -4082,7 +4087,7 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
             wrapper_lines.extend(
                 [
                     "_orig_unlink = os.unlink",
-                    f"_target_to_watch = {argv[4]!r}",
+                    f"_target_to_watch = {argv[3]!r}",
                     "def _faulty_unlink(p):",
                     "    _orig_unlink(p)",
                     "    if p == _target_to_watch:",
@@ -4127,7 +4132,7 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
 
     rel_path = "conversations/2026-11-28.md"
     target_path = _norm(rel_path)
-    stage_dir = Path(render_mod._digest_stage_dir(target_path))
+    stage_dir = Path(render_mod._digest_stage_dir(target_path, workspace_id="ws-1"))
     upsert_spy = create_autospec(render_mod.bulk_upsert_files, return_value=None)
     del_spy = create_autospec(render_mod.delete_file_rows, return_value=None)
 
@@ -4145,7 +4150,7 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
         patch.object(render_mod, "delete_file_rows", del_spy),
     ):
         # 1. Writer B (2, 2) publishes clean v2 first; then delayed stale Writer A (1, 1)
-        #    arrives AFTER purge -> inline payload writes ZERO dirty bytes anywhere on disk!
+        #    arrives AFTER purge -> backend fence rejects it BEFORE touching sandbox at all!
         await render_mod.write_conversation_file_to_backend(
             "ws-1",
             rel_path,
@@ -4155,78 +4160,60 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
             date_et="2026-11-28",
         )
         assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN_V2_BODY"
+        assert (stage_dir.stat().st_mode & 0o777) == 0o700
+        assert (stage_dir / ".digest-gen").exists()
 
+        stale_be = _make_backend()
         with pytest.raises(render_mod.StaleDigestWriteError) as exc_stale:
             await render_mod.write_conversation_file_to_backend(
                 "ws-1",
                 rel_path,
                 "DIRTY_SECRET_SHOULD_NEVER_TOUCH_DISK",
-                backend=_make_backend(),
+                backend=stale_be,
                 write_guard=_make_guard(1, 1),
                 date_et="2026-11-28",
             )
         assert exc_stale.value.file_dirty is False
+        assert stale_be.aexecute.call_count == 0
         assert "DIRTY_SECRET_SHOULD_NEVER_TOUCH_DISK" not in _all_text_under(ws_root)
         assert "DIRTY_SECRET_SHOULD_NEVER_TOUCH_DISK" not in _all_text_under(stage_dir)
         assert list(stage_dir.glob("stage.*")) == []
 
-        # 2. Large-payload (> inline limit) staging lands strictly in server-only stage_dir
-        #    (never via sandbox.runtime.upload_file / _internal, never in workspace)
-        #    and leftover stage files are reaped by newer writers.
+        # 2. Large-payload (> inline limit) staging lands strictly in backend-private stage_dir,
+        #    and publish writes ONLY final bytes to a unique hidden temp file in parent + os.replace.
         monkeypatch.setattr(render_mod, "_INLINE_DIGEST_B64_LIMIT", 8)
-        exec_calls = 0
-
-        async def _fail_on_third_exec(cmd: str) -> SimpleNamespace:
-            nonlocal exec_calls
-            exec_calls += 1
-            if exec_calls <= 2:
-                return await _run_real_aexec(cmd)
-            raise RuntimeError("simulated crash after large stage write")
-
-        with pytest.raises(RuntimeError, match="simulated crash after large stage write"):
-            await render_mod.write_conversation_file_to_backend(
-                "ws-1",
-                rel_path,
-                "LARGE_DIRTY_PAYLOAD_XYZ",
-                backend=_make_backend(aexec_fn=_fail_on_third_exec),
-                write_guard=_make_guard(2, 2),
-                date_et="2026-11-28",
-            )
-        assert "LARGE_DIRTY_PAYLOAD_XYZ" not in _all_text_under(ws_root)
-        assert any(p.name.startswith("stage.2.2.") for p in stage_dir.iterdir())
-        assert (stage_dir.stat().st_mode & 0o777) == 0o700
-
-        monkeypatch.setattr(render_mod, "_INLINE_DIGEST_B64_LIMIT", 65536)
+        monkeypatch.setattr(render_mod, "_PUBLISH_CHUNK_RAW_LIMIT", 8)
         await render_mod.write_conversation_file_to_backend(
             "ws-1",
             rel_path,
-            "CLEAN_V3_BODY",
+            "LARGE_FINAL_BODY_V3_CONTENT",
             backend=_make_backend(),
             write_guard=_make_guard(3, 3),
             date_et="2026-11-28",
         )
-        assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN_V3_BODY"
-        assert "LARGE_DIRTY_PAYLOAD_XYZ" not in _all_text_under(stage_dir)
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "LARGE_FINAL_BODY_V3_CONTENT"
+        assert [p.name for p in (ws_root / "conversations").iterdir()] == ["2026-11-28.md"]
         assert list(stage_dir.glob("stage.*")) == []
+        monkeypatch.setattr(render_mod, "_INLINE_DIGEST_B64_LIMIT", 65536)
+        monkeypatch.setattr(render_mod, "_PUBLISH_CHUNK_RAW_LIMIT", 36864)
 
-        # 3a. Crash point A during write: killed BEFORE os.replace(apply_tmp, target)
-        #     (right after 1st os.replace writes pending fence to .digest-gen).
-        #     - ZERO temp files written in workspace!
+        # 3a. Crash point A: backend killed after writing pending .digest-gen and before sandbox publish.
         #     - Stale writer (3, 3) arriving BEFORE retry is STILL rejected!
         #     - Retry of (4, 4) recovers and publishes cleanly.
-        async def _crash_before_target_replace(cmd: str) -> SimpleNamespace:
-            return await _run_crashing_aexec(cmd, crash_after_nth_replace=1)
+        async def _fail_before_sandbox_publish(cmd: str) -> SimpleNamespace:
+            raise RuntimeError("simulated backend crash before sandbox publish")
 
-        with pytest.raises(RuntimeError, match="exit_code=99"):
+        with pytest.raises(RuntimeError, match="simulated backend crash before sandbox publish"):
             await render_mod.write_conversation_file_to_backend(
                 "ws-1",
                 rel_path,
                 "CLEAN_V4_BODY",
-                backend=_make_backend(aexec_fn=_crash_before_target_replace),
+                backend=_make_backend(aexec_fn=_fail_before_sandbox_publish),
                 write_guard=_make_guard(4, 4),
                 date_et="2026-11-28",
             )
         assert [p.name for p in (ws_root / "conversations").iterdir()] == ["2026-11-28.md"]
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "LARGE_FINAL_BODY_V3_CONTENT"
         with pytest.raises(render_mod.StaleDigestWriteError) as exc_stale_a:
             await render_mod.write_conversation_file_to_backend(
                 "ws-1",
@@ -4239,12 +4226,12 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
         assert exc_stale_a.value.file_dirty is False
         assert "STALE_V3_DURING_PENDING_WRITE" not in _all_text_under(ws_root)
 
-        # 3b. Crash point B during write: killed right AFTER 2nd os.replace (formal target replaced)
-        #     and BEFORE 3rd os.replace (gen_path updated to committed).
+        # 3b. Crash point B during write: killed right AFTER sandbox os.replace (formal target replaced)
+        #     and BEFORE backend marks .digest-gen committed.
         #     - Target ALREADY holds CLEAN_V4_BODY -> ZERO old body readable!
         #     - Stale writer (3, 3) arriving IMMEDIATELY (before retry!) is rejected!
         async def _crash_after_target_replace(cmd: str) -> SimpleNamespace:
-            return await _run_crashing_aexec(cmd, crash_after_nth_replace=2)
+            return await _run_crashing_aexec(cmd, crash_after_nth_replace=1)
 
         with pytest.raises(RuntimeError, match="exit_code=99"):
             await render_mod.write_conversation_file_to_backend(
@@ -4326,7 +4313,249 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
         assert exc_v4.value.file_dirty is False
         assert not (ws_root / rel_path).exists()
         assert list(stage_dir.glob("stage.*")) == []
-        assert list(stage_dir.glob("apply.*")) == []
+
+
+@pytest.mark.asyncio
+async def test_s2_r3_item1_digest_killed_during_copy_leaves_formal_file_intact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S2 R3 Item 1 ('复制中被杀'): hard-killing the publish subprocess while writing final bytes
+    to the hidden temp file MUST leave the existing formal digest file completely untouched
+    (never empty/truncated/partial), keep stale older writers fenced, and clean up orphaned temp
+    files on retry.
+    """
+    import shlex
+    import sys
+
+    from src.dalton.conversations import render as render_mod
+
+    ws_root = tmp_path / "ws_kill_copy"
+    ws_root.mkdir(parents=True)
+    stage_root = tmp_path / "backend_stage_kill_copy"
+    stage_root.mkdir(parents=True)
+    monkeypatch.setattr(render_mod, "_DIGEST_STAGE_ROOT", str(stage_root))
+
+    def _norm(rel: str) -> str:
+        return rel if rel.startswith("/") else str(ws_root / rel)
+
+    async def _run_real(cmd: str) -> SimpleNamespace:
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=str(ws_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        return SimpleNamespace(
+            exit_code=int(proc.returncode or 0),
+            output=(out_b + err_b).decode("utf-8", errors="replace"),
+        )
+
+    chunk_call_count = 0
+
+    async def _kill_mid_chunk_copy(cmd: str) -> SimpleNamespace:
+        nonlocal chunk_call_count
+        chunk_call_count += 1
+        argv = shlex.split(cmd)
+        assert argv[0] == "python3" and argv[1] == "-c"
+        if chunk_call_count == 2:
+            # Simulate hard kill mid-copy while writing chunk 2 into the hidden temp file
+            wrapper = (
+                "import os\n"
+                "_orig_fsync = os.fsync\n"
+                "def _kill_on_fsync(fd):\n"
+                "    os._exit(137)\n"
+                "os.fsync = _kill_on_fsync\n"
+                + argv[2]
+            )
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                wrapper,
+                *argv[3:],
+                cwd=str(ws_root),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out_b, err_b = await proc.communicate()
+            return SimpleNamespace(
+                exit_code=int(proc.returncode or 0),
+                output=(out_b + err_b).decode("utf-8", errors="replace"),
+            )
+        return await _run_real(cmd)
+
+    def _make_guard(ver: int, gen: int) -> Any:
+        guard = create_autospec(purge_mod._DigestWriteGuard, instance=True)
+        guard.expected_version = ver
+        guard.writer_gen = gen
+        guard.verify_before_file_write.return_value = None
+
+        @asynccontextmanager
+        async def _tx(*, date_et: str = "") -> Any:
+            yield object()
+
+        guard.atomic_db_index_tx.side_effect = _tx
+        return guard
+
+    def _make_be(fn: Any = None) -> Any:
+        be = create_autospec(SandboxBackend, instance=True)
+        be.normalize_path.side_effect = _norm
+        be.aexecute.side_effect = fn or _run_real
+        return be
+
+    rel_path = "conversations/2026-11-28.md"
+    upsert_spy = create_autospec(render_mod.bulk_upsert_files, return_value=None)
+
+    with patch.object(render_mod, "bulk_upsert_files", upsert_spy):
+        await render_mod.write_conversation_file_to_backend(
+            "ws-kill",
+            rel_path,
+            "FORMAL_V1_INTACT_CONTENT",
+            backend=_make_be(),
+            write_guard=_make_guard(1, 1),
+            date_et="2026-11-28",
+        )
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "FORMAL_V1_INTACT_CONTENT"
+
+        # Force multi-chunk publish and kill mid-copy on chunk 2
+        monkeypatch.setattr(render_mod, "_INLINE_DIGEST_B64_LIMIT", 4)
+        monkeypatch.setattr(render_mod, "_PUBLISH_CHUNK_RAW_LIMIT", 6)
+        with pytest.raises(RuntimeError, match="exit_code=137"):
+            await render_mod.write_conversation_file_to_backend(
+                "ws-kill",
+                rel_path,
+                "NEW_V2_LONG_CONTENT_SHOULD_NOT_PARTIALLY_APPEAR",
+                backend=_make_be(_kill_mid_chunk_copy),
+                write_guard=_make_guard(2, 2),
+                date_et="2026-11-28",
+            )
+
+        # Formal file MUST remain completely untouched (still full V1 content, never truncated/partial)
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "FORMAL_V1_INTACT_CONTENT"
+        # Retry of (2, 2) succeeds atomically and reaps orphaned hidden temp file
+        await render_mod.write_conversation_file_to_backend(
+            "ws-kill",
+            rel_path,
+            "NEW_V2_LONG_CONTENT_SHOULD_NOT_PARTIALLY_APPEAR",
+            backend=_make_be(),
+            write_guard=_make_guard(2, 2),
+            date_et="2026-11-28",
+        )
+        assert (
+            (ws_root / rel_path).read_text(encoding="utf-8")
+            == "NEW_V2_LONG_CONTENT_SHOULD_NOT_PARTIALLY_APPEAR"
+        )
+        assert [p.name for p in (ws_root / "conversations").iterdir()] == ["2026-11-28.md"]
+
+
+@pytest.mark.asyncio
+async def test_s2_r3_item1_digest_exdev_aborts_without_truncating_formal_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S2 R3 Item 1 ('跨文件系统'): if os.replace raises EXDEV, publish MUST fail loudly,
+    remove the hidden temp file, and leave the existing formal digest file completely untouched
+    (NEVER truncate-and-copy).
+    """
+    import shlex
+    import sys
+
+    from src.dalton.conversations import render as render_mod
+
+    ws_root = tmp_path / "ws_exdev"
+    ws_root.mkdir(parents=True)
+    stage_root = tmp_path / "backend_stage_exdev"
+    stage_root.mkdir(parents=True)
+    monkeypatch.setattr(render_mod, "_DIGEST_STAGE_ROOT", str(stage_root))
+
+    def _norm(rel: str) -> str:
+        return rel if rel.startswith("/") else str(ws_root / rel)
+
+    async def _run_real(cmd: str) -> SimpleNamespace:
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=str(ws_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        return SimpleNamespace(
+            exit_code=int(proc.returncode or 0),
+            output=(out_b + err_b).decode("utf-8", errors="replace"),
+        )
+
+    async def _inject_exdev_on_replace(cmd: str) -> SimpleNamespace:
+        argv = shlex.split(cmd)
+        assert argv[0] == "python3" and argv[1] == "-c"
+        wrapper = (
+            "import errno, os\n"
+            "def _exdev_replace(src, dst):\n"
+            "    raise OSError(errno.EXDEV, 'Invalid cross-device link', src, None, dst)\n"
+            "os.replace = _exdev_replace\n"
+            + argv[2]
+        )
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            wrapper,
+            *argv[3:],
+            cwd=str(ws_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        return SimpleNamespace(
+            exit_code=int(proc.returncode or 0),
+            output=(out_b + err_b).decode("utf-8", errors="replace"),
+        )
+
+    def _make_guard(ver: int, gen: int) -> Any:
+        guard = create_autospec(purge_mod._DigestWriteGuard, instance=True)
+        guard.expected_version = ver
+        guard.writer_gen = gen
+        guard.verify_before_file_write.return_value = None
+
+        @asynccontextmanager
+        async def _tx(*, date_et: str = "") -> Any:
+            yield object()
+
+        guard.atomic_db_index_tx.side_effect = _tx
+        return guard
+
+    def _make_be(fn: Any = None) -> Any:
+        be = create_autospec(SandboxBackend, instance=True)
+        be.normalize_path.side_effect = _norm
+        be.aexecute.side_effect = fn or _run_real
+        return be
+
+    rel_path = "conversations/2026-11-28.md"
+    upsert_spy = create_autospec(render_mod.bulk_upsert_files, return_value=None)
+
+    with patch.object(render_mod, "bulk_upsert_files", upsert_spy):
+        await render_mod.write_conversation_file_to_backend(
+            "ws-exdev",
+            rel_path,
+            "EXISTING_FORMAL_V1_DO_NOT_TRUNCATE",
+            backend=_make_be(),
+            write_guard=_make_guard(1, 1),
+            date_et="2026-11-28",
+        )
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "EXISTING_FORMAL_V1_DO_NOT_TRUNCATE"
+
+        with pytest.raises(RuntimeError, match="Invalid cross-device link|Atomic digest publish failed"):
+            await render_mod.write_conversation_file_to_backend(
+                "ws-exdev",
+                rel_path,
+                "NEW_V2_MUST_FAIL_ON_EXDEV",
+                backend=_make_be(_inject_exdev_on_replace),
+                write_guard=_make_guard(2, 2),
+                date_et="2026-11-28",
+            )
+
+        # Formal file MUST still hold exact V1 content untouched, and hidden temp file MUST be gone
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "EXISTING_FORMAL_V1_DO_NOT_TRUNCATE"
+        assert [p.name for p in (ws_root / "conversations").iterdir()] == ["2026-11-28.md"]
 
 
 @pytest.mark.asyncio
