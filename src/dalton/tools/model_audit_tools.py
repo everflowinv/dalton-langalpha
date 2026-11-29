@@ -27,8 +27,10 @@ import io
 import json
 import logging
 import re
+from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -107,6 +109,17 @@ _METRIC_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     (
+        "basic_eps",
+        (
+            "basic earnings per ads",
+            "basic epads",
+            "basic eps",
+            "basic earnings per share",
+            "基本每股收益",
+            "基本每ads收益",
+        ),
+    ),
+    (
         "diluted_eps",
         (
             "diluted earnings per ads",
@@ -117,6 +130,7 @@ _METRIC_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "earnings per ads",
             "earnings per share",
             "稀释每股收益",
+            "摊薄每股收益",
             "每股收益",
             "每ads收益",
         ),
@@ -164,6 +178,10 @@ _XBRL_TAG_MAP: dict[str, tuple[str, ...]] = {
         "NetIncomeLoss",
         "ProfitLossAttributableToOwnersOfParent",
         "ProfitLoss",
+    ),
+    "basic_eps": (
+        "EarningsPerShareBasic",
+        "BasicEarningsLossPerShare",
     ),
     "diluted_eps": (
         "EarningsPerShareDiluted",
@@ -346,26 +364,291 @@ def _parse_coord(coord: str) -> tuple[str, int] | None:
     return m.group(1).upper(), int(m.group(2))
 
 
+_MAX_BINARY_DOWNLOAD_BYTES = 50 * 1024 * 1024
+
+_MONTH_NAME_MAP: dict[str, int] = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
+_FY_END_EN_RE = re.compile(
+    r"(?:fy\s*ends?|fiscal\s*year\s*ends?(?:\s*in)?)\s*[:：]?\s*(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d{1,2})",
+    re.IGNORECASE,
+)
+_FY_END_ZH_RE = re.compile(r"财年(?:截止|结束于?)\s*(\d{1,2})\s*月")
+_INSTANT_METRICS: frozenset[str] = frozenset({"cash_and_equivalents"})
+
+
+def _normalize_currency(raw: Any) -> str | None:
+    """Normalize currency token from unit text, SEC unit key, or row label."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    # For SEC units like "USD/shares", "CNY/shares", inspect numerator before "/"
+    head = s.split("/", 1)[0].strip()
+    low = head.lower()
+    if re.search(r"(?:^|[^a-z])(rmb|cny|renminbi)(?:$|[^a-z])", low) or "人民币" in head:
+        return "CNY"
+    if re.search(r"(?:^|[^a-z])(hkd|hk\$)(?:$|[^a-z])", low) or "港元" in head or "港币" in head:
+        return "HKD"
+    if re.search(r"(?:^|[^a-z])(usd|us\$)(?:$|[^a-z])", low) or "美元" in head or "$" in head:
+        if "hk$" not in low and "hkd" not in low:
+            return "USD"
+    if re.search(r"(?:^|[^a-z])(eur|euro)(?:$|[^a-z])", low) or "€" in head or "欧元" in head:
+        return "EUR"
+    if re.search(r"(?:^|[^a-z])(gbp)(?:$|[^a-z])", low) or "£" in head or "英镑" in head:
+        return "GBP"
+    if re.search(r"(?:^|[^a-z])(jpy|yen)(?:$|[^a-z])", low) or "日元" in head:
+        return "JPY"
+    if "亿元" in head or "百万元" in head or "千元" in head:
+        return "CNY"
+    return None
+
+
+def _normalize_accounting_basis(
+    raw: Any = None,
+    *,
+    taxonomy: str | None = None,
+    default: str = "unknown",
+) -> str:
+    """Normalize disclosure accounting basis to ``non_gaap`` | ``gaap`` | ``ifrs`` | ``statutory`` | ``unknown``."""
+    txt = str(raw or "").strip().lower()
+    if any(
+        tok in txt
+        for tok in (
+            "non-gaap",
+            "non gaap",
+            "nongaap",
+            "non-ifrs",
+            "non ifrs",
+            "nonifrs",
+            "adjusted",
+            "adj.",
+            "非公认",
+            "经调整",
+            "非国际财务报告",
+        )
+    ):
+        return "non_gaap"
+    tax = str(taxonomy or "").strip().lower()
+    if tax == "ifrs-full" or "ifrs" in txt or "国际财务报告准则" in txt:
+        return "ifrs"
+    if tax == "us-gaap" or "us-gaap" in txt or "us gaap" in txt or "gaap" in txt or "公认会计准则" in txt:
+        return "gaap"
+    if txt in ("statutory", "reported", "as_reported", "法定"):
+        return "statutory"
+    return default
+
+
+def _detect_eps_type(metric_key: str, label: str = "") -> str | None:
+    """Return ``basic`` | ``diluted`` | ``None`` for EPS metrics."""
+    low = f"{metric_key} {label}".lower()
+    if not _is_per_share_metric(metric_key, label):
+        return None
+    has_basic = ("basic" in low or "基本" in low) and "basic_eps" in metric_key or (
+        ("basic" in low or "基本" in low) and not ("diluted" in low or "稀释" in low or "摊薄" in low)
+    )
+    has_diluted = "diluted" in low or "稀释" in low or "摊薄" in low
+    if has_basic and not has_diluted:
+        return "basic"
+    if has_diluted and not has_basic:
+        return "diluted"
+    if metric_key == "basic_eps":
+        return "basic"
+    if metric_key == "diluted_eps" and ("diluted" in low or "稀释" in low or "摊薄" in low):
+        return "diluted"
+    return None
+
+
+def _detect_share_basis(label: str = "", unit_text: str = "", explicit: Any = None) -> str | None:
+    """Return ``ads`` | ``ordinary`` | ``None`` for per-share metrics."""
+    low = f"{explicit or ''} {label} {unit_text}".lower()
+    if any(tok in low for tok in ("ads", "epads", "每ads", "每 ads")):
+        return "ads"
+    if any(tok in low for tok in ("ordinary", "per share", "/shares", "per_share", "每普通股", "每股")):
+        return "ordinary"
+    return None
+
+
+def _detect_fy_end_month_from_text(text: str) -> int | None:
+    if not text:
+        return None
+    m_en = _FY_END_EN_RE.search(text)
+    if m_en:
+        tok = m_en.group(1).strip().lower()
+        if tok.isdigit():
+            val = int(tok)
+            if 1 <= val <= 12:
+                return val
+        elif tok in _MONTH_NAME_MAP:
+            return _MONTH_NAME_MAP[tok]
+    m_zh = _FY_END_ZH_RE.search(text)
+    if m_zh:
+        val = int(m_zh.group(1))
+        if 1 <= val <= 12:
+            return val
+    return None
+
+
+def _snap_period_end_ym(dt: datetime) -> tuple[int, int]:
+    """Snap early-month 52/53-week retail calendar end dates (day 1..7) to the prior month."""
+    if dt.day <= 7:
+        if dt.month == 1:
+            return dt.year - 1, 12
+        return dt.year, dt.month - 1
+    return dt.year, dt.month
+
+
+def _fiscal_period_from_dates(
+    *,
+    start_s: str | None,
+    end_s: str | None,
+    fy_end_month: int,
+    is_instant: bool,
+) -> tuple[str, str, int, int | None] | None:
+    """Deterministically derive ``(period_code, kind, fact_fy, q_or_months)`` from ``start``/``end`` and ``fy_end_month``."""
+    if not end_s or len(end_s) < 10:
+        return None
+    try:
+        d1 = datetime.fromisoformat(end_s[:10])
+    except ValueError:
+        return None
+
+    eff_y, eff_m = _snap_period_end_ym(d1)
+    months_into_fy = ((eff_m - fy_end_month - 1) % 12) + 1
+    fact_fy = eff_y if eff_m <= fy_end_month else eff_y + 1
+
+    if is_instant:
+        if months_into_fy == 12:
+            return f"FY{fact_fy}", "annual", fact_fy, None
+        if months_into_fy in (3, 6, 9):
+            q = months_into_fy // 3
+            return f"{q}Q{fact_fy % 100:02d}", "quarter", fact_fy, q
+        return None
+
+    # Duration/flow facts MUST have an explicit start date; never trust filing-level fy/fp alone.
+    if not start_s or len(start_s) < 10:
+        return None
+    try:
+        d0 = datetime.fromisoformat(start_s[:10])
+    except ValueError:
+        return None
+    span_days = (d1 - d0).days
+    if span_days <= 0:
+        return None
+
+    # Single quarter (~90 days)
+    if 75 <= span_days <= 105:
+        if months_into_fy in (3, 6, 9, 12):
+            q = months_into_fy // 3
+            return f"{q}Q{fact_fy % 100:02d}", "quarter", fact_fy, q
+        return None
+    # 6M cumulative (~180 days)
+    if 165 <= span_days <= 198:
+        if months_into_fy == 6:
+            return f"6M{fact_fy}", "cumulative", fact_fy, 6
+        return None
+    # 9M cumulative (~270 days)
+    if 255 <= span_days <= 290:
+        if months_into_fy == 9:
+            return f"9M{fact_fy}", "cumulative", fact_fy, 9
+        return None
+    # Full fiscal year (~365 days)
+    if 345 <= span_days <= 385:
+        if months_into_fy == 12:
+            return f"FY{fact_fy}", "annual", fact_fy, None
+        return None
+    return None
+
+
+def _has_remote_binary_download(backend: Any) -> bool:
+    if backend is None:
+        return False
+    if callable(getattr(backend, "adownload_files", None)):
+        return True
+    if callable(getattr(backend, "adownload_file_bytes_capped", None)):
+        return True
+    inner = getattr(backend, "sandbox", None)
+    return inner is not None and callable(getattr(inner, "adownload_file_bytes", None))
+
+
 async def _backend_read_bytes(backend: Any, rel_path: str) -> bytes | None:
     if backend is None:
         return None
     norm = _norm_rel(rel_path)
-    if hasattr(backend, "aread_bytes"):
-        for candidate in (rel_path, norm):
-            try:
-                raw = await backend.aread_bytes(candidate)
-                if isinstance(raw, (bytes, bytearray)) and len(raw) > 0:
-                    return bytes(raw)
-            except Exception:
-                continue
-    ws_dir = getattr(backend, "workspace_dir", None)
-    if isinstance(ws_dir, (str, Path)) and str(ws_dir).strip():
-        local_p = Path(ws_dir) / norm
-        if local_p.is_file():
-            try:
-                return local_p.read_bytes()
-            except OSError:
-                pass
+    has_remote = _has_remote_binary_download(backend)
+
+    # 1. Standard SandboxBackend / CompositeFilesystemBackend batch download interface
+    adownload_files = getattr(backend, "adownload_files", None)
+    if callable(adownload_files):
+        try:
+            responses = await adownload_files([norm])
+            if isinstance(responses, Sequence):
+                for resp in responses:
+                    err = getattr(resp, "error", None)
+                    content = getattr(resp, "content", None)
+                    if not err and isinstance(content, (bytes, bytearray)) and len(content) > 0:
+                        return bytes(content)
+        except Exception as exc:
+            logger.debug("adownload_files failed for %s: %s", norm, exc)
+
+    # 2. Capped binary download interface (SandboxBackend / CompositeFilesystemBackend)
+    adownload_capped = getattr(backend, "adownload_file_bytes_capped", None)
+    if callable(adownload_capped):
+        try:
+            raw = await adownload_capped(norm, lambda _head: _MAX_BINARY_DOWNLOAD_BYTES)
+            if isinstance(raw, (bytes, bytearray)) and len(raw) > 0:
+                return bytes(raw)
+        except Exception as exc:
+            logger.debug("adownload_file_bytes_capped failed for %s: %s", norm, exc)
+
+    # 3. Direct PTCSandbox underlying binary download if exposed on backend.sandbox
+    inner_sandbox = getattr(backend, "sandbox", None)
+    inner_dl = getattr(inner_sandbox, "adownload_file_bytes", None) if inner_sandbox is not None else None
+    if callable(inner_dl):
+        try:
+            norm_path = (
+                backend.normalize_path(norm)
+                if callable(getattr(backend, "normalize_path", None))
+                else norm
+            )
+            raw = await inner_dl(norm_path)
+            if isinstance(raw, (bytes, bytearray)) and len(raw) > 0:
+                return bytes(raw)
+        except Exception as exc:
+            logger.debug("sandbox.adownload_file_bytes failed for %s: %s", norm, exc)
+
+    # 4. Only read local filesystem when backend has NO remote download interface at all
+    if not has_remote:
+        ws_dir = getattr(backend, "workspace_dir", None)
+        if isinstance(ws_dir, (str, Path)) and str(ws_dir).strip():
+            local_p = Path(ws_dir) / norm
+            if local_p.is_file():
+                try:
+                    return local_p.read_bytes()
+                except OSError:
+                    pass
     return None
 
 
@@ -373,15 +656,15 @@ async def _backend_read_text(backend: Any, rel_path: str) -> str | None:
     if backend is None:
         return None
     norm = _norm_rel(rel_path)
-    if hasattr(backend, "aread_text"):
-        for candidate in (rel_path, norm):
-            try:
-                txt = await backend.aread_text(candidate)
-                if isinstance(txt, str):
-                    return txt
-            except Exception:
-                continue
-    raw = await _backend_read_bytes(backend, rel_path)
+    aread_text = getattr(backend, "aread_text", None)
+    if callable(aread_text):
+        try:
+            txt = await aread_text(norm)
+            if isinstance(txt, str):
+                return txt
+        except Exception as exc:
+            logger.debug("aread_text failed for %s: %s", norm, exc)
+    raw = await _backend_read_bytes(backend, norm)
     if raw is not None:
         try:
             return raw.decode("utf-8", errors="replace")
@@ -390,12 +673,41 @@ async def _backend_read_text(backend: Any, rel_path: str) -> str | None:
     return None
 
 
+def _validate_write_text_result(rel_path: str, result: Any) -> None:
+    """Validate return value of ``awrite_text`` (bool or WriteTextResult TypedDict)."""
+    if result is True:
+        return
+    if isinstance(result, Mapping):
+        if bool(result.get("success", False)) and not result.get("error"):
+            return
+        detail = result.get("error") or result.get("message") or str(result)
+        raise RuntimeError(f"写入 {rel_path} 失败：{detail}")
+    if hasattr(result, "error") and getattr(result, "error"):
+        raise RuntimeError(f"写入 {rel_path} 失败：{getattr(result, 'error')}")
+    if hasattr(result, "success"):
+        if bool(getattr(result, "success")):
+            return
+        raise RuntimeError(f"写入 {rel_path} 失败：success=False")
+    raise RuntimeError(f"写入 {rel_path} 返回未确认结果：{result!r}")
+
+
 async def _backend_write_text(backend: Any, rel_path: str, text: str) -> None:
     if backend is None:
         raise RuntimeError("filesystem backend is unavailable")
     norm = _norm_rel(rel_path)
-    if hasattr(backend, "awrite_text"):
-        await backend.awrite_text(norm, text)
+    awrite_text = getattr(backend, "awrite_text", None)
+    if callable(awrite_text):
+        res = await awrite_text(norm, text)
+        _validate_write_text_result(norm, res)
+        return
+    aupload_files = getattr(backend, "aupload_files", None)
+    if callable(aupload_files):
+        responses = await aupload_files([(norm, text.encode("utf-8"))])
+        if not isinstance(responses, Sequence) or len(responses) == 0:
+            raise RuntimeError(f"aupload_files 未返回 {norm} 的写入结果")
+        err = getattr(responses[0], "error", None)
+        if err:
+            raise RuntimeError(f"aupload_files 写入 {norm} 失败：{err}")
         return
     ws_dir = getattr(backend, "workspace_dir", None)
     if isinstance(ws_dir, (str, Path)) and str(ws_dir).strip():
@@ -458,9 +770,11 @@ def _extract_model_historical_cells(
         eff_mode = mode if mode in ("build", "update") else ("update" if has_scoped_edits else "build")
 
         extracted: list[dict[str, Any]] = []
+        detected_fy_end_month: int | None = None
         workbook_meta: dict[str, Any] = {
             "target_sheets": target_sheets,
             "mode": eff_mode,
+            "fiscal_year_end_month": None,
         }
 
         for sh in target_sheets:
@@ -469,20 +783,35 @@ def _extract_model_historical_cells(
             ws_v = wb_val[sh]
             ws_f = wb_f[sh]
 
-            # Detect unit text in rows 1..3 cols 1..4
+            # Detect unit text, currency, accounting basis hint, and fiscal year end month in rows 1..4 cols 1..6
             unit_text = ""
-            for r_u in range(1, min(4, ws_v.max_row + 1)):
-                for c_u in range(1, min(5, ws_v.max_column + 1)):
+            sheet_fy_end_month: int | None = None
+            sheet_basis_hint = "statutory"
+            for r_u in range(1, min(5, ws_v.max_row + 1)):
+                for c_u in range(1, min(7, ws_v.max_column + 1)):
                     v_u = ws_v.cell(r_u, c_u).value
-                    if isinstance(v_u, str) and any(
-                        tok in v_u.lower()
-                        for tok in ("mm", "mn", "million", "billion", "thousand", "百万", "千元", "十亿", "亿元", "rmb", "usd", "hkd", "$")
+                    if not isinstance(v_u, str) or not v_u.strip():
+                        continue
+                    s_u = v_u.strip()
+                    low_u = s_u.lower()
+                    if not unit_text and any(
+                        tok in low_u
+                        for tok in ("mm", "mn", "million", "billion", "thousand", "百万", "千元", "十亿", "亿元", "rmb", "cny", "usd", "hkd", "$", "eur", "gbp")
                     ):
-                        unit_text = v_u.strip()
-                        break
-                if unit_text:
-                    break
+                        unit_text = s_u
+                    if sheet_fy_end_month is None:
+                        fy_m = _detect_fy_end_month_from_text(s_u)
+                        if fy_m is not None:
+                            sheet_fy_end_month = fy_m
+                    if sheet_basis_hint == "statutory":
+                        hb = _normalize_accounting_basis(s_u, default="unknown")
+                        if hb in ("gaap", "ifrs"):
+                            sheet_basis_hint = hb
+            if sheet_fy_end_month is not None and detected_fy_end_month is None:
+                detected_fy_end_month = sheet_fy_end_month
+                workbook_meta["fiscal_year_end_month"] = detected_fy_end_month
             sheet_unit_scale = _parse_unit_scale(unit_text)
+            sheet_currency = _normalize_currency(unit_text)
 
             # Detect period header row (row 1..6 with the most recognizable period headers)
             best_hdr_row = 1
@@ -562,6 +891,7 @@ def _extract_model_historical_cells(
                 continue
 
             scoped_coords_sh = cm_touched_by_sheet.get(sh, set())
+            current_section_basis = sheet_basis_hint
 
             for r in range(best_hdr_row + 1, ws_v.max_row + 1):
                 # Row label across cols A..D
@@ -573,6 +903,24 @@ def _extract_model_historical_cells(
                 label = " ".join(label_parts).strip()
                 if not label:
                     continue
+
+                # Track section headers (rows with label and no numeric values in period cols)
+                has_any_num = any(
+                    not isinstance(ws_v.cell(r, c_i).value, bool)
+                    and isinstance(ws_v.cell(r, c_i).value, (int, float))
+                    for c_i in best_period_cols
+                )
+                if not has_any_num:
+                    sec_b = _normalize_accounting_basis(label, default="unknown")
+                    if sec_b != "unknown":
+                        current_section_basis = sec_b
+                    elif any(
+                        tok in label.lower()
+                        for tok in ("income statement", "balance sheet", "cash flow", "利润表", "资产负债表", "现金流量表")
+                    ):
+                        current_section_basis = sheet_basis_hint
+                    continue
+
                 mkey = _normalize_metric_key(label)
                 # In build mode, focus on core financial metrics
                 if eff_mode == "build" and mkey not in {k for k, _ in _METRIC_ALIASES}:
@@ -583,6 +931,15 @@ def _extract_model_historical_cells(
                     nv = ws_v.cell(r, note_col_idx).value
                     if nv is not None:
                         note_text = str(nv).strip()
+
+                row_currency = _normalize_currency(label) or sheet_currency
+                row_basis = _normalize_accounting_basis(
+                    f"{label} {note_text}",
+                    default=current_section_basis,
+                )
+                per_share = _is_per_share_metric(mkey, label)
+                eps_type = _detect_eps_type(mkey, label) if per_share else None
+                share_basis = _detect_share_basis(label, f"{unit_text} {note_text}") if per_share else None
 
                 for c_idx, pinfo in sorted(selected_hist_cols.items()):
                     coord = f"{pinfo['col']}{r}"
@@ -603,7 +960,6 @@ def _extract_model_historical_cells(
                     if _is_ratio_metric(mkey, label, num_fmt):
                         continue
                     formula_str = str(raw_f) if isinstance(raw_f, str) and raw_f.startswith("=") else None
-                    per_share = _is_per_share_metric(mkey, label)
                     cell_scale = 1.0 if per_share else sheet_unit_scale
                     is_derived = bool(
                         pinfo["period_kind"] == "quarter"
@@ -627,7 +983,11 @@ def _extract_model_historical_cells(
                             "formula": formula_str,
                             "unit_scale": cell_scale,
                             "unit_text": unit_text,
+                            "currency": row_currency,
+                            "accounting_basis": row_basis,
                             "per_share": per_share,
+                            "eps_type": eps_type,
+                            "share_basis": share_basis,
                             "note": note_text,
                             "derived_hint": is_derived,
                         }
@@ -644,7 +1004,7 @@ def _index_structured_facts(
     *,
     default_source: str,
 ) -> dict[tuple[str, str], list[dict[str, Any]]]:
-    """Index structured disclosure facts by ``(metric_key, normalized_period)``."""
+    """Index structured disclosure facts by ``(metric_key, normalized_period)`` with comparability metadata."""
     index: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for entry in raw_facts:
         if not isinstance(entry, Mapping):
@@ -658,13 +1018,40 @@ def _index_structured_facts(
         norm_p, p_kind, p_fy, p_q = _normalize_period(raw_period)
         if not norm_p or p_kind == "other":
             continue
-        unit_scale = _parse_unit_scale(
-            str(entry.get("unit_text") or entry.get("unit") or ""),
-            entry.get("unit_scale"),
-        )
+        unit_text = str(entry.get("unit_text") or entry.get("unit") or "")
+        unit_scale = _parse_unit_scale(unit_text, entry.get("unit_scale"))
         per_share = _is_per_share_metric(mkey, str(raw_metric))
         if per_share and entry.get("unit_scale") is None:
             unit_scale = 1.0
+        currency = _normalize_currency(entry.get("currency")) or _normalize_currency(unit_text)
+        taxonomy = str(entry.get("taxonomy") or "").strip().lower() or None
+        raw_basis = entry.get("accounting_basis") or entry.get("basis") or entry.get("standard") or ""
+        acc_basis = _normalize_accounting_basis(
+            raw_basis or str(raw_metric),
+            taxonomy=taxonomy,
+            default="statutory" if str(entry.get("source") or default_source) == "dalton_sec" else "unknown",
+        )
+        # If explicit basis was omitted on non-SEC structured fact, check citation/label;
+        # statutory primary disclosure defaults to "statutory" ONLY if explicitly statutory or no non-gaap conflict.
+        if acc_basis == "unknown" and not raw_basis:
+            cit_b = _normalize_accounting_basis(entry.get("citation") or "", default="unknown")
+            if cit_b != "unknown":
+                acc_basis = cit_b
+            elif str(entry.get("source") or default_source) in ("dalton_sec", "workspace_filing", "provenance", "research_host", "filing_citation"):
+                acc_basis = "statutory"
+        eps_type = (
+            str(entry.get("eps_type") or "").strip().lower() or _detect_eps_type(mkey, str(raw_metric))
+            if per_share
+            else None
+        )
+        share_basis = (
+            _detect_share_basis(str(raw_metric), unit_text, entry.get("share_basis"))
+            if per_share
+            else None
+        )
+        filed_s = str(entry.get("filed") or entry.get("filing_date") or "").strip()[:10]
+        form_s = str(entry.get("form") or "").strip().upper()
+        is_amended = bool(entry.get("is_amended") or entry.get("restated") or form_s.endswith("/A"))
         rec = {
             "metric_key": mkey,
             "period": norm_p,
@@ -673,6 +1060,20 @@ def _index_structured_facts(
             "quarter": p_q,
             "value": float(raw_val),
             "unit_scale": unit_scale,
+            "unit_text": unit_text,
+            "currency": currency,
+            "accounting_basis": acc_basis,
+            "scope": str(entry.get("scope") or entry.get("basis_scope") or "").strip().lower() or None,
+            "taxonomy": taxonomy,
+            "concept": str(entry.get("concept") or "").strip() or None,
+            "eps_type": eps_type,
+            "share_basis": share_basis,
+            "filed": filed_s,
+            "form": form_s,
+            "accn": str(entry.get("accn") or "").strip() or None,
+            "is_amended": is_amended,
+            "start": str(entry.get("start") or "").strip()[:10] or None,
+            "end": str(entry.get("end") or "").strip()[:10] or None,
             "source": str(entry.get("source") or default_source),
             "citation": str(entry.get("citation") or entry.get("filing") or entry.get("source") or default_source),
         }
@@ -680,29 +1081,102 @@ def _index_structured_facts(
     return index
 
 
+def _infer_sec_fy_end_month(facts_root: Mapping[str, Any]) -> int | None:
+    """Infer issuer fiscal-year-end month from SEC XBRL full-year duration facts (or Q1/6M/9M start dates)."""
+    fy_end_counts: Counter[int] = Counter()
+    start_month_counts: Counter[int] = Counter()
+    for taxonomy in ("us-gaap", "ifrs-full"):
+        tax_map = facts_root.get(taxonomy)
+        if not isinstance(tax_map, Mapping):
+            continue
+        for mkey, tags in _XBRL_TAG_MAP.items():
+            if mkey in _INSTANT_METRICS:
+                continue
+            for tag in tags:
+                concept = tax_map.get(tag)
+                if not isinstance(concept, Mapping):
+                    continue
+                units = concept.get("units")
+                if not isinstance(units, Mapping):
+                    continue
+                for rows in units.values():
+                    if not isinstance(rows, list):
+                        continue
+                    for row in rows:
+                        if not isinstance(row, Mapping):
+                            continue
+                        start_s = str(row.get("start") or "").strip()[:10]
+                        end_s = str(row.get("end") or "").strip()[:10]
+                        if len(start_s) < 10 or len(end_s) < 10:
+                            continue
+                        try:
+                            d0 = datetime.fromisoformat(start_s)
+                            d1 = datetime.fromisoformat(end_s)
+                        except ValueError:
+                            continue
+                        span = (d1 - d0).days
+                        form = str(row.get("form") or "").upper()
+                        if 345 <= span <= 385:
+                            _, eff_m = _snap_period_end_ym(d1)
+                            weight = 3 if form in ("10-K", "10-K/A", "20-F", "20-F/A", "40-F", "40-F/A") else 1
+                            fy_end_counts[eff_m] += weight
+                        elif 165 <= span <= 290:
+                            # 6M/9M cumulative always starts at fiscal year start month
+                            fy_end_m = ((d0.month - 2) % 12) + 1
+                            start_month_counts[fy_end_m] += 1
+    if fy_end_counts:
+        return fy_end_counts.most_common(1)[0][0]
+    if start_month_counts:
+        return start_month_counts.most_common(1)[0][0]
+    return None
+
+
 def _extract_facts_from_sec_companyfacts(
     sec_payload: Mapping[str, Any],
     *,
     ticker: str,
+    fiscal_year_end_month: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Extract normalized facts from either SEC EDGAR companyfacts JSON or pre-normalized facts list."""
+    """Extract normalized facts from SEC EDGAR companyfacts JSON using ``start``/``end`` and issuer FY.
+
+    Never assigns a fact's period from filing-level ``fy``/``fp`` alone (which would contaminate
+    the current period with prior-year comparative rows in the same 10-K/10-Q/20-F).
+    """
     if not isinstance(sec_payload, Mapping):
         return []
     if isinstance(sec_payload.get("facts_list"), list):
-        return [f for f in sec_payload["facts_list"] if isinstance(f, Mapping)]
+        return [dict(f) for f in sec_payload["facts_list"] if isinstance(f, Mapping)]
     if isinstance(sec_payload.get("items"), list):
-        return [f for f in sec_payload["items"] if isinstance(f, Mapping)]
+        return [dict(f) for f in sec_payload["items"] if isinstance(f, Mapping)]
 
     facts_root = sec_payload.get("facts")
     if not isinstance(facts_root, Mapping):
         return []
+
+    inferred_fy_end = _infer_sec_fy_end_month(facts_root)
+    payload_fy_end = sec_payload.get("fiscal_year_end_month")
+    if isinstance(payload_fy_end, int) and 1 <= payload_fy_end <= 12:
+        eff_fy_end = payload_fy_end
+    elif fiscal_year_end_month is not None and 1 <= fiscal_year_end_month <= 12:
+        if inferred_fy_end is not None and inferred_fy_end != fiscal_year_end_month:
+            # Model fiscal year end conflicts with issuer's actual SEC full-year filing end month:
+            # cannot confirm period comparability -> emit no misleadingly mapped facts.
+            return []
+        eff_fy_end = fiscal_year_end_month
+    elif inferred_fy_end is not None:
+        eff_fy_end = inferred_fy_end
+    else:
+        eff_fy_end = 12
 
     out: list[dict[str, Any]] = []
     for taxonomy in ("us-gaap", "ifrs-full"):
         tax_map = facts_root.get(taxonomy)
         if not isinstance(tax_map, Mapping):
             continue
+        acc_basis = "gaap" if taxonomy == "us-gaap" else "ifrs"
         for mkey, tags in _XBRL_TAG_MAP.items():
+            is_instant = mkey in _INSTANT_METRICS
+            per_share = mkey in ("basic_eps", "diluted_eps")
             for tag in tags:
                 concept = tax_map.get(tag)
                 if not isinstance(concept, Mapping):
@@ -713,52 +1187,68 @@ def _extract_facts_from_sec_companyfacts(
                 for unit_name, rows in units.items():
                     if not isinstance(rows, list):
                         continue
+                    curr = _normalize_currency(unit_name)
+                    if not curr:
+                        continue
+                    sb = _detect_share_basis(tag, unit_name) if per_share else None
+                    if per_share and sb is None:
+                        sb = "ordinary" if "/shares" in str(unit_name).lower() else None
+                    eps_t = "basic" if mkey == "basic_eps" else ("diluted" if mkey == "diluted_eps" else None)
                     for row in rows:
                         if not isinstance(row, Mapping):
                             continue
                         val = row.get("val")
                         if isinstance(val, bool) or not isinstance(val, (int, float)):
                             continue
-                        fy = row.get("fy")
-                        fp = str(row.get("fp") or "").upper()
-                        form = str(row.get("form") or "SEC").upper()
-                        if not fy or not fp:
-                            continue
-                        if fp == "FY":
-                            period = f"FY{fy}"
-                        elif fp in ("Q1", "Q2", "Q3", "Q4"):
-                            period = f"{fp[1]}Q{int(fy) % 100:02d}"
-                        else:
-                            continue
-                        # Distinguish 6M / 9M cumulative vs single-quarter via start/end dates when present
-                        start_s = str(row.get("start") or "")
-                        end_s = str(row.get("end") or "")
-                        if fp in ("Q2", "Q3") and start_s and end_s:
-                            try:
-                                d0 = datetime.fromisoformat(start_s[:10])
-                                d1 = datetime.fromisoformat(end_s[:10])
-                                span_days = (d1 - d0).days
-                                if 150 <= span_days <= 210:
-                                    period = f"6M{fy}"
-                                elif 240 <= span_days <= 300:
-                                    period = f"9M{fy}"
-                            except ValueError:
-                                pass
-                        out.append(
-                            {
-                                "metric_key": mkey,
-                                "period": period,
-                                "value": float(val),
-                                "unit_scale": 1.0,
-                                "unit_text": unit_name,
-                                "source": "dalton_sec",
-                                "citation": f"SEC EDGAR {form} ({ticker.upper()} {tag}, {row.get('end') or period})",
-                            }
+                        start_s = str(row.get("start") or "").strip()[:10]
+                        end_s = str(row.get("end") or "").strip()[:10]
+                        derived_p = _fiscal_period_from_dates(
+                            start_s=start_s or None,
+                            end_s=end_s or None,
+                            fy_end_month=eff_fy_end,
+                            is_instant=is_instant,
                         )
+                        if derived_p is None:
+                            continue
+                        period, _pkind, fact_fy, _pq = derived_p
+                        form = str(row.get("form") or "SEC").upper()
+                        filed_s = str(row.get("filed") or "").strip()[:10]
+                        accn_s = str(row.get("accn") or "").strip()
+                        base_rec = {
+                            "metric_key": mkey,
+                            "period": period,
+                            "value": float(val),
+                            "unit_scale": 1.0,
+                            "unit_text": str(unit_name),
+                            "currency": curr,
+                            "accounting_basis": acc_basis,
+                            "taxonomy": taxonomy,
+                            "concept": tag,
+                            "eps_type": eps_t,
+                            "share_basis": sb,
+                            "filed": filed_s,
+                            "form": form,
+                            "accn": accn_s,
+                            "is_amended": form.endswith("/A"),
+                            "start": start_s or None,
+                            "end": end_s or None,
+                            "source": "dalton_sec",
+                            "citation": f"SEC EDGAR {form} ({ticker.upper()} {tag}, {start_s + '..' if start_s else ''}{end_s}, filed {filed_s or 'unknown'})",
+                        }
+                        out.append(base_rec)
+                        # Ending balance at fiscal year end also equals Q4 ending balance
+                        if is_instant and _pkind == "annual":
+                            q4_rec = dict(base_rec)
+                            q4_rec["period"] = f"4Q{fact_fy % 100:02d}"
+                            out.append(q4_rec)
     return out
 
 
-async def _fetch_default_sec_facts(ticker: str) -> tuple[list[dict[str, Any]], str | None]:
+async def _fetch_default_sec_facts(
+    ticker: str,
+    *,
+    fiscal_year_end_month: int | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
     """Fetch public SEC EDGAR XBRL company facts when ``dalton_sec`` capability is enabled."""
     if not is_mcp_server_enabled_by_capability("dalton_sec"):
         return [], "dalton_sec capability disabled"
@@ -774,20 +1264,97 @@ async def _fetch_default_sec_facts(ticker: str) -> tuple[list[dict[str, Any]], s
         payload = await asyncio.to_thread(
             sec_srv._http_get_json, url, f"companyfacts_{cik}", 86400
         )
-        return _extract_facts_from_sec_companyfacts(payload, ticker=ticker), None
+        return _extract_facts_from_sec_companyfacts(
+            payload,
+            ticker=ticker,
+            fiscal_year_end_month=fiscal_year_end_month,
+        ), None
     except Exception as exc:
         return [], f"SEC EDGAR fetch unavailable: {exc}"
+
+
+class _HTMLTextExtractor(HTMLParser):
+    """Lightweight HTML-to-text extractor preserving table cell/row boundaries."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip_depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "noscript"):
+            self._skip_depth += 1
+        elif self._skip_depth == 0:
+            if t in ("tr", "p", "div", "br", "li", "h1", "h2", "h3", "h4"):
+                self._parts.append("\n")
+            elif t in ("td", "th"):
+                self._parts.append(" | ")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "noscript") and self._skip_depth > 0:
+            self._skip_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data:
+            self._parts.append(data)
+
+    def get_text(self) -> str:
+        raw = "".join(self._parts)
+        lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in raw.splitlines()]
+        return "\n".join(ln for ln in lines if ln)
+
+
+def _extract_html_text(raw_html: str) -> str:
+    parser = _HTMLTextExtractor()
+    try:
+        parser.feed(raw_html)
+        parser.close()
+        return parser.get_text()
+    except Exception:
+        return re.sub(r"<[^>]+>", " ", raw_html)
+
+
+async def _discover_workspace_filing_paths(backend: Any) -> list[str]:
+    """Auto-discover uploaded filing files (PDF/HTML/JSON/MD/TXT) when caller omitted ``filing_paths``."""
+    aglob = getattr(backend, "aglob_paths", None)
+    if not callable(aglob):
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for base_dir in ("work/uploads", "data/filings", "filings"):
+        try:
+            matches = await aglob("*", base_dir)
+        except Exception:
+            continue
+        for raw in matches or ():
+            rel = _norm_rel(str(raw))
+            low = rel.lower()
+            if not rel or rel in seen:
+                continue
+            if low.endswith((".pdf", ".html", ".htm", ".json", ".md", ".txt")):
+                seen.add(rel)
+                found.append(rel)
+                if len(found) >= 10:
+                    return found
+    return found
 
 
 async def _load_workspace_filings(
     backend: Any,
     *,
     filing_paths: Sequence[str] | None = None,
+    fiscal_year_end_month: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Load structured facts and raw text snippets from workspace filing files."""
+    """Load structured facts and raw text snippets from workspace filing files (PDF/HTML/JSON/MD/TXT)."""
     facts: list[dict[str, Any]] = []
     snippets: list[dict[str, str]] = []
-    for raw_p in filing_paths or ():
+    eff_paths = list(filing_paths or ())
+    if not eff_paths:
+        eff_paths = await _discover_workspace_filing_paths(backend)
+
+    for raw_p in eff_paths:
         rel = _norm_rel(str(raw_p))
         if not rel:
             continue
@@ -802,7 +1369,13 @@ async def _load_workspace_filings(
                 continue
             if isinstance(doc, Mapping):
                 if "facts" in doc and isinstance(doc.get("facts"), Mapping):
-                    facts.extend(_extract_facts_from_sec_companyfacts(doc, ticker=str(doc.get("ticker") or "")))
+                    facts.extend(
+                        _extract_facts_from_sec_companyfacts(
+                            doc,
+                            ticker=str(doc.get("ticker") or ""),
+                            fiscal_year_end_month=fiscal_year_end_month,
+                        )
+                    )
                 for list_key in ("facts", "items", "disclosures", "line_items"):
                     arr = doc.get(list_key)
                     if isinstance(arr, list):
@@ -819,23 +1392,40 @@ async def _load_workspace_filings(
                         entry.setdefault("source", "workspace_filing")
                         entry.setdefault("citation", rel)
                         facts.append(entry)
-        elif low.endswith((".md", ".txt", ".html", ".htm")):
+        elif low.endswith((".html", ".htm")):
             txt = await _backend_read_text(backend, rel)
             if txt and txt.strip():
-                snippets.append({"source": rel, "text": txt[:20000]})
+                extracted_html = _extract_html_text(txt)
+                if extracted_html:
+                    snippets.append({"source": rel, "text": extracted_html[:24000]})
+        elif low.endswith((".md", ".txt")):
+            txt = await _backend_read_text(backend, rel)
+            if txt and txt.strip():
+                snippets.append({"source": rel, "text": txt[:24000]})
         elif low.endswith(".pdf"):
             raw_pdf = await _backend_read_bytes(backend, rel)
             if raw_pdf:
+                joined = ""
                 try:
                     import pypdf  # type: ignore[import-not-found]
 
                     reader = pypdf.PdfReader(io.BytesIO(raw_pdf))
-                    pages = [p.extract_text() or "" for p in reader.pages[:15]]
+                    pages = [p.extract_text() or "" for p in reader.pages[:20]]
                     joined = "\n".join(pages).strip()
-                    if joined:
-                        snippets.append({"source": rel, "text": joined[:20000]})
                 except Exception:
-                    logger.debug("PDF text extraction skipped for %s", rel)
+                    try:
+                        import fitz  # type: ignore[import-not-found]
+
+                        doc_pdf = fitz.open(stream=raw_pdf, filetype="pdf")
+                        try:
+                            pages = [doc_pdf[i].get_text("text") or "" for i in range(min(20, len(doc_pdf)))]
+                            joined = "\n".join(pages).strip()
+                        finally:
+                            doc_pdf.close()
+                    except Exception:
+                        logger.debug("PDF text extraction skipped for %s", rel)
+                if joined:
+                    snippets.append({"source": rel, "text": joined[:24000]})
     return facts, snippets
 
 
@@ -871,13 +1461,166 @@ def _extract_facts_from_provenance(
     return facts, snippets
 
 
+def _is_fact_comparable(cell: Mapping[str, Any], fact: Mapping[str, Any]) -> bool:
+    """Return True iff ``fact`` has confirmed comparable currency, accounting basis, and EPS dimensions."""
+    model_curr = cell.get("currency")
+    fact_curr = fact.get("currency")
+    if not model_curr or not fact_curr or model_curr != fact_curr:
+        return False
+
+    mb = str(cell.get("accounting_basis") or "statutory").lower()
+    fb = str(fact.get("accounting_basis") or "unknown").lower()
+    if fb == "unknown":
+        return False
+    if mb == "non_gaap":
+        if fb != "non_gaap":
+            return False
+    elif mb == "gaap":
+        if fb != "gaap":
+            return False
+    elif mb == "ifrs":
+        if fb != "ifrs":
+            return False
+    else:
+        # statutory model row accepts statutory/gaap/ifrs, NEVER non_gaap
+        if fb not in ("gaap", "ifrs", "statutory"):
+            return False
+
+    if cell.get("per_share"):
+        m_eps = cell.get("eps_type")
+        f_eps = fact.get("eps_type")
+        if not m_eps or not f_eps or m_eps != f_eps:
+            return False
+        m_sb = cell.get("share_basis")
+        f_sb = fact.get("share_basis")
+        if not m_sb or not f_sb or m_sb != f_sb:
+            return False
+
+    return True
+
+
+def _select_authoritative_fact(
+    comparable: Sequence[dict[str, Any]],
+    *,
+    model_scale: float,
+    per_share: bool,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Select the single authoritative fact among comparable candidates.
+
+    - Latest ``filed`` date (and amended ``/A`` form on tie) supersedes earlier filings
+      so pre-restatement numbers cannot pass or contaminate the period.
+    - If multiple accounting standards (e.g. GAAP + IFRS), scopes, or same-filing values
+      disagree beyond tolerance, returns ``(None, ambiguity_reason)`` -> ``MISSING_EVIDENCE``.
+    """
+    if not comparable:
+        return None, None
+
+    bases = {str(f.get("accounting_basis") or "") for f in comparable}
+    if len(bases - {"statutory"}) > 1:
+        return None, f"存在多个不同披露口径（{', '.join(sorted(bases))}），无法确认唯一可比口径"
+
+    scopes = {str(f.get("scope") or "") for f in comparable if f.get("scope")}
+    if len(scopes) > 1:
+        return None, f"存在多个不同合并/业务口径（{', '.join(sorted(scopes))}），无法确认唯一可比口径"
+
+    dated = [f for f in comparable if str(f.get("filed") or "").strip()]
+    if dated:
+        # Latest filing date wins; on same date amended (/A) supersedes original
+        best_rank = max(
+            (str(f.get("filed") or ""), 1 if f.get("is_amended") else 0)
+            for f in dated
+        )
+        surviving = [
+            f
+            for f in dated
+            if (str(f.get("filed") or ""), 1 if f.get("is_amended") else 0) == best_rank
+        ]
+    else:
+        # No filing dates: if some facts are explicitly marked amended/restated, prefer those
+        amended = [f for f in comparable if f.get("is_amended")]
+        surviving = amended if amended else list(comparable)
+
+    scaled_vals = [f["value"] * (f["unit_scale"] / model_scale) for f in surviving]
+    ref = scaled_vals[0]
+    tol = _unit_tolerance(model_scale, ref, per_share=per_share)
+    if any(abs(v - ref) > tol for v in scaled_vals[1:]):
+        return None, "同一期间存在多个数值不一致的披露事实（疑似重述或口径冲突），无法确认权威数值"
+    return surviving[0], None
+
+
+def _select_same_basis_pair(
+    end_facts: Sequence[dict[str, Any]],
+    prev_facts: Sequence[dict[str, Any]],
+    *,
+    cell: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+    """Select an authoritative same-basis ``(end_fact, prev_fact)`` pair for derived-quarter subtraction."""
+    end_comp = [f for f in end_facts if _is_fact_comparable(cell, f)]
+    prev_comp = [f for f in prev_facts if _is_fact_comparable(cell, f)]
+    if not end_comp or not prev_comp:
+        if end_facts and prev_facts:
+            return None, None, "累计两端披露币种或口径与模型不可比，无法进行拆季核验"
+        return None, None, None
+
+    def _basis_key(f: Mapping[str, Any]) -> tuple[str, str, str, str, str, str]:
+        return (
+            str(f.get("currency") or ""),
+            str(f.get("accounting_basis") or ""),
+            str(f.get("share_basis") or ""),
+            str(f.get("eps_type") or ""),
+            str(f.get("taxonomy") or ""),
+            str(f.get("scope") or ""),
+        )
+
+    end_by_k: dict[tuple[str, str, str, str, str, str], list[dict[str, Any]]] = {}
+    prev_by_k: dict[tuple[str, str, str, str, str, str], list[dict[str, Any]]] = {}
+    for f in end_comp:
+        end_by_k.setdefault(_basis_key(f), []).append(f)
+    for f in prev_comp:
+        prev_by_k.setdefault(_basis_key(f), []).append(f)
+
+    shared_keys = [k for k in end_by_k if k in prev_by_k]
+    if not shared_keys:
+        return None, None, "累计两端披露口径或币种不一致，无法做同口径拆季差分"
+    if len(shared_keys) > 1:
+        return None, None, "累计两端存在多种口径组合，无法确认唯一同口径拆季差分"
+
+    key = shared_keys[0]
+    e_cands = end_by_k[key]
+    p_cands = prev_by_k[key]
+
+    # When both endpoints carry explicit XBRL concept tags, require a shared concept tag
+    e_concepts = {str(f.get("concept")) for f in e_cands if f.get("concept")}
+    p_concepts = {str(f.get("concept")) for f in p_cands if f.get("concept")}
+    if e_concepts and p_concepts:
+        common_concepts = e_concepts & p_concepts
+        if not common_concepts:
+            return None, None, "累计两端 XBRL 披露科目概念不一致，无法做同口径拆季差分"
+        e_cands = [f for f in e_cands if f.get("concept") in common_concepts]
+        p_cands = [f for f in p_cands if f.get("concept") in common_concepts]
+
+    model_scale = float(cell["unit_scale"])
+    per_share = bool(cell["per_share"])
+    end_auth, end_err = _select_authoritative_fact(e_cands, model_scale=model_scale, per_share=per_share)
+    if end_auth is None:
+        return None, None, end_err or "累计期末事实存在歧义"
+    prev_auth, prev_err = _select_authoritative_fact(p_cands, model_scale=model_scale, per_share=per_share)
+    if prev_auth is None:
+        return None, None, prev_err or "累计前期事实存在歧义"
+    return end_auth, prev_auth, None
+
+
 def _verify_one_cell(
     cell: dict[str, Any],
     fact_index: dict[tuple[str, str], list[dict[str, Any]]],
     *,
     sources_unavailable: list[str],
 ) -> dict[str, Any]:
-    """Deterministically verify one extracted model cell against indexed disclosure facts."""
+    """Deterministically verify one extracted model cell against comparable disclosure facts.
+
+    Strict "never guess" policy: whenever period, currency, accounting basis, or restatement
+    comparability cannot be confirmed, records ``MISSING_EVIDENCE`` (neither ``PASS`` nor ``FAIL``).
+    """
     mkey = cell["metric_key"]
     period = cell["period"]
     fy = cell["fy"]
@@ -916,6 +1659,8 @@ def _verify_one_cell(
             "reason": reason,
         }
 
+    incomparable_reasons: list[str] = []
+
     # 1. Cumulative-to-single-quarter derived check when cumulative pairs exist
     if cell["period_kind"] == "quarter" and fy is not None and quarter in (2, 3, 4):
         pair_periods: tuple[str, str] | None = None
@@ -926,94 +1671,106 @@ def _verify_one_cell(
         elif quarter == 4:
             pair_periods = (f"FY{fy}", f"9M{fy}")
 
-        direct_hits = fact_index.get((mkey, period)) or []
-        if pair_periods is not None and (cell.get("derived_hint") or not direct_hits):
+        raw_direct = fact_index.get((mkey, period)) or []
+        comp_direct = [f for f in raw_direct if _is_fact_comparable(cell, f)]
+        if pair_periods is not None and (cell.get("derived_hint") or not comp_direct):
             end_hits = fact_index.get((mkey, pair_periods[0])) or []
             prev_hits = fact_index.get((mkey, pair_periods[1])) or []
             if end_hits and prev_hits:
-                end_f = end_hits[0]
-                prev_f = prev_hits[0]
-                end_in_model = end_f["value"] * (end_f["unit_scale"] / model_scale)
-                prev_in_model = prev_f["value"] * (prev_f["unit_scale"] / model_scale)
-                expected_q = end_in_model - prev_in_model
-                tol = _unit_tolerance(model_scale, expected_q, per_share=per_share)
-                cite = f"{end_f['citation']} ({pair_periods[0]}={end_in_model:,.2f}) - {prev_f['citation']} ({pair_periods[1]}={prev_in_model:,.2f})"
-                if abs(model_val - expected_q) <= tol:
-                    return _make_item(
-                        "PASS",
-                        expected_value=round(expected_q, 6),
-                        disclosed_value=round(expected_q, 6),
-                        disclosed_unit_scale=model_scale,
-                        check_type="derived_quarter_diff",
-                        source=cite,
-                        reason=f"累计拆单季核验通过：{pair_periods[0]} - {pair_periods[1]} = {expected_q:,.2f}，模型值为 {model_val:,.2f}",
-                    )
-                unit_ratio = _is_power_of_ten_mismatch(model_val, expected_q)
-                if unit_ratio is not None:
+                end_f, prev_f, pair_err = _select_same_basis_pair(end_hits, prev_hits, cell=cell)
+                if end_f is not None and prev_f is not None:
+                    end_in_model = end_f["value"] * (end_f["unit_scale"] / model_scale)
+                    prev_in_model = prev_f["value"] * (prev_f["unit_scale"] / model_scale)
+                    expected_q = end_in_model - prev_in_model
+                    tol = _unit_tolerance(model_scale, expected_q, per_share=per_share)
+                    cite = f"{end_f['citation']} ({pair_periods[0]}={end_in_model:,.2f}) - {prev_f['citation']} ({pair_periods[1]}={prev_in_model:,.2f})"
+                    if abs(model_val - expected_q) <= tol:
+                        return _make_item(
+                            "PASS",
+                            expected_value=round(expected_q, 6),
+                            disclosed_value=round(expected_q, 6),
+                            disclosed_unit_scale=model_scale,
+                            check_type="derived_quarter_diff",
+                            source=cite,
+                            reason=f"累计拆单季核验通过：{pair_periods[0]} - {pair_periods[1]} = {expected_q:,.2f}，模型值为 {model_val:,.2f}",
+                        )
+                    unit_ratio = _is_power_of_ten_mismatch(model_val, expected_q)
+                    if unit_ratio is not None:
+                        return _make_item(
+                            "FAIL",
+                            expected_value=round(expected_q, 6),
+                            disclosed_value=round(expected_q, 6),
+                            disclosed_unit_scale=model_scale,
+                            failure_type="unit_mismatch",
+                            check_type="derived_quarter_diff",
+                            source=cite,
+                            reason=(
+                                f"单季差分数值存在量纲/单位抄错（相差 {unit_ratio:g}x）："
+                                f"按 {pair_periods[0]} - {pair_periods[1]} 应为 {expected_q:,.2f}，模型写入 {model_val:,.2f}"
+                            ),
+                        )
                     return _make_item(
                         "FAIL",
                         expected_value=round(expected_q, 6),
                         disclosed_value=round(expected_q, 6),
                         disclosed_unit_scale=model_scale,
-                        failure_type="unit_mismatch",
+                        failure_type="derived_quarter_diff_error",
                         check_type="derived_quarter_diff",
                         source=cite,
                         reason=(
-                            f"单季差分数值存在量纲/单位抄错（相差 {unit_ratio:g}x）："
-                            f"按 {pair_periods[0]} - {pair_periods[1]} 应为 {expected_q:,.2f}，模型写入 {model_val:,.2f}"
+                            f"累计拆单季差分计算错误：{pair_periods[0]} ({end_in_model:,.2f}) - "
+                            f"{pair_periods[1]} ({prev_in_model:,.2f}) = {expected_q:,.2f}，模型写入 {model_val:,.2f}（差额 {model_val - expected_q:+,.2f}）"
+                        ),
+                    )
+                if pair_err:
+                    incomparable_reasons.append(pair_err)
+
+    # 2. Direct single-period fact comparison (authoritative comparable fact only; never "any hit passes")
+    direct_hits = fact_index.get((mkey, period)) or []
+    if direct_hits:
+        comparable = [f for f in direct_hits if _is_fact_comparable(cell, f)]
+        if not comparable:
+            incomparable_reasons.append(
+                f"披露事实币种或口径与模型（币种={cell.get('currency') or '未声明'}，口径={cell.get('accounting_basis') or '未知'}）不可比"
+            )
+        else:
+            hit, amb_err = _select_authoritative_fact(
+                comparable,
+                model_scale=model_scale,
+                per_share=per_share,
+            )
+            if hit is None:
+                incomparable_reasons.append(amb_err or "同期间存在冲突披露事实，无法确认唯一可比值")
+            else:
+                scale_ratio = hit["unit_scale"] / model_scale
+                expected = hit["value"] * scale_ratio
+                tol = _unit_tolerance(model_scale, expected, per_share=per_share)
+                if abs(model_val - expected) <= tol:
+                    return _make_item(
+                        "PASS",
+                        expected_value=round(expected, 6),
+                        disclosed_value=hit["value"],
+                        disclosed_unit_scale=hit["unit_scale"],
+                        check_type="direct",
+                        source=hit["citation"],
+                        reason=f"与一手披露一致：披露折算值 {expected:,.2f}，模型值 {model_val:,.2f}（来源：{hit['citation']}）",
+                    )
+                unit_ratio = _is_power_of_ten_mismatch(model_val, expected)
+                if unit_ratio is not None:
+                    return _make_item(
+                        "FAIL",
+                        expected_value=round(expected, 6),
+                        disclosed_value=hit["value"],
+                        disclosed_unit_scale=hit["unit_scale"],
+                        failure_type="unit_mismatch",
+                        check_type="direct",
+                        source=hit["citation"],
+                        reason=(
+                            f"历史实数单位/量纲抄错（模型值约为披露折算值的 {unit_ratio:g} 倍）："
+                            f"模型写入 {model_val:,.2f}（表头量纲 {model_scale:g}），一手披露折算应为 {expected:,.2f}（来源：{hit['citation']}）"
                         ),
                     )
                 return _make_item(
-                    "FAIL",
-                    expected_value=round(expected_q, 6),
-                    disclosed_value=round(expected_q, 6),
-                    disclosed_unit_scale=model_scale,
-                    failure_type="derived_quarter_diff_error",
-                    check_type="derived_quarter_diff",
-                    source=cite,
-                    reason=(
-                        f"累计拆单季差分计算错误：{pair_periods[0]} ({end_in_model:,.2f}) - "
-                        f"{pair_periods[1]} ({prev_in_model:,.2f}) = {expected_q:,.2f}，模型写入 {model_val:,.2f}（差额 {model_val - expected_q:+,.2f}）"
-                    ),
-                )
-
-    # 2. Direct single-period fact comparison
-    direct_hits = fact_index.get((mkey, period)) or []
-    if direct_hits:
-        best_pass: dict[str, Any] | None = None
-        best_fail: dict[str, Any] | None = None
-        for hit in direct_hits:
-            scale_ratio = hit["unit_scale"] / model_scale
-            expected = hit["value"] * scale_ratio
-            tol = _unit_tolerance(model_scale, expected, per_share=per_share)
-            if abs(model_val - expected) <= tol:
-                best_pass = _make_item(
-                    "PASS",
-                    expected_value=round(expected, 6),
-                    disclosed_value=hit["value"],
-                    disclosed_unit_scale=hit["unit_scale"],
-                    check_type="direct",
-                    source=hit["citation"],
-                    reason=f"与一手披露一致：披露折算值 {expected:,.2f}，模型值 {model_val:,.2f}（来源：{hit['citation']}）",
-                )
-                break
-            unit_ratio = _is_power_of_ten_mismatch(model_val, expected)
-            if unit_ratio is not None:
-                cand_fail = _make_item(
-                    "FAIL",
-                    expected_value=round(expected, 6),
-                    disclosed_value=hit["value"],
-                    disclosed_unit_scale=hit["unit_scale"],
-                    failure_type="unit_mismatch",
-                    check_type="direct",
-                    source=hit["citation"],
-                    reason=(
-                        f"历史实数单位/量纲抄错（模型值约为披露折算值的 {unit_ratio:g} 倍）："
-                        f"模型写入 {model_val:,.2f}（表头量纲 {model_scale:g}），一手披露折算应为 {expected:,.2f}（来源：{hit['citation']}）"
-                    ),
-                )
-            else:
-                cand_fail = _make_item(
                     "FAIL",
                     expected_value=round(expected, 6),
                     disclosed_value=hit["value"],
@@ -1026,21 +1783,191 @@ def _verify_one_cell(
                         f"一手披露折算应为 {expected:,.2f}（差额 {model_val - expected:+,.2f}，来源：{hit['citation']}）"
                     ),
                 )
-            if best_fail is None:
-                best_fail = cand_fail
-        if best_pass is not None:
-            return best_pass
-        assert best_fail is not None
-        return best_fail
 
-    # 3. No matching disclosure evidence -> MISSING_EVIDENCE (never FAIL)
-    unavail_note = f"（不可用来源：{'; '.join(sources_unavailable)}）" if sources_unavailable else ""
+    # 3. No comparable disclosure evidence -> MISSING_EVIDENCE (never PASS, never FAIL)
+    detail_parts: list[str] = []
+    if incomparable_reasons:
+        detail_parts.append("；".join(dict.fromkeys(incomparable_reasons)))
+    if sources_unavailable:
+        detail_parts.append(f"不可用来源：{'; '.join(sources_unavailable)}")
+    suffix = f"（{'；'.join(detail_parts)}）" if detail_parts else ""
     return _make_item(
         "MISSING_EVIDENCE",
         check_type="derived_quarter_diff" if cell.get("derived_hint") else "direct",
         source="none",
-        reason=f"可用一手披露来源未覆盖 {period} 的「{cell['label']}」，记为缺证据而非不通过{unavail_note}",
+        reason=f"无可比一手披露证据覆盖 {period} 的「{cell['label']}」，记为缺证据而非通过或不通过{suffix}",
     )
+
+
+async def _fetch_default_research_host_facts(ticker: str) -> tuple[list[dict[str, Any]], str | None]:
+    """Fetch structured financial disclosure facts via Everflow research host connector (capability-gated)."""
+    if not (
+        has_capability(CapabilityId.RESEARCHDATA_BRIDGE) or has_capability(CapabilityId.CN_HK)
+    ):
+        return [], "research_host capability disabled"
+    try:
+        from src.dalton.data_map import resolve_researchdata_endpoint_and_token
+
+        url, token = resolve_researchdata_endpoint_and_token()
+    except Exception:
+        url, token = "", ""
+    if not url:
+        return [], "研究宿主连接器未配置"
+
+    def _call_bridge_sync() -> list[dict[str, Any]]:
+        import urllib.request
+
+        payload = {
+            "jsonrpc": "2.0",
+            "id": f"model-audit-facts-{ticker}",
+            "method": "tools/call",
+            "params": {
+                "name": "finance",
+                "arguments": {
+                    "route": "cn-hk" if has_capability(CapabilityId.CN_HK) else "fundamentals",
+                    "operation": "financials",
+                    "ticker": ticker,
+                },
+            },
+        }
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+            headers["X-Dalton-Bridge-Token"] = token
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            raw = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not isinstance(raw, dict) or raw.get("error"):
+            return []
+        result = raw.get("result")
+        if not isinstance(result, dict) or result.get("isError"):
+            return []
+        body_obj: Any = result.get("structuredContent")
+        if not isinstance(body_obj, Mapping):
+            for blk in result.get("content") or ():
+                if isinstance(blk, Mapping) and blk.get("type") == "text":
+                    try:
+                        parsed = json.loads(str(blk.get("text") or "{}"))
+                        if isinstance(parsed, Mapping):
+                            body_obj = parsed
+                            break
+                    except Exception:
+                        continue
+        if not isinstance(body_obj, Mapping):
+            return []
+        out_facts: list[dict[str, Any]] = []
+        for lk in ("facts", "items", "disclosures", "rows"):
+            arr = body_obj.get(lk)
+            if isinstance(arr, list):
+                for item in arr:
+                    if isinstance(item, Mapping):
+                        rec = dict(item)
+                        rec.setdefault("source", "research_host")
+                        rec.setdefault("citation", f"研究宿主披露源 ({ticker})")
+                        out_facts.append(rec)
+        return out_facts
+
+    try:
+        facts = await asyncio.to_thread(_call_bridge_sync)
+        if not facts:
+            return [], "研究宿主连接器未返回可比财务事实"
+        return facts, None
+    except Exception as exc:
+        return [], f"研究宿主连接器不可用({type(exc).__name__})"
+
+
+_ASSIST_CITATION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "facts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "metric_key": {"type": "string"},
+                    "period": {"type": "string"},
+                    "value": {"type": "number"},
+                    "unit_scale": {"type": "number"},
+                    "unit_text": {"type": "string"},
+                    "currency": {"type": "string"},
+                    "accounting_basis": {"type": "string"},
+                    "share_basis": {"type": "string"},
+                    "eps_type": {"type": "string"},
+                    "citation": {"type": "string"},
+                },
+                "required": ["metric_key", "period", "value", "currency", "accounting_basis", "citation"],
+            },
+        }
+    },
+    "required": ["facts"],
+}
+
+
+async def _default_assist_extract_facts(
+    *,
+    ticker: str,
+    cells: list[dict[str, Any]],
+    snippets: list[dict[str, str]],
+    user_id: str | None,
+    workspace_id: str | None = None,
+    thread_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Locate primary-disclosure numbers & citations in uploaded PDF/HTML/text snippets via ``assist_json``."""
+    if not user_id or not cells or not snippets:
+        return []
+    from src.dalton.llm.assist import assist_json
+
+    wanted = [
+        {
+            "metric_key": c["metric_key"],
+            "label": c["label"],
+            "period": c["period"],
+            "currency": c.get("currency"),
+            "accounting_basis": c.get("accounting_basis"),
+            "per_share": bool(c.get("per_share")),
+            "eps_type": c.get("eps_type"),
+            "share_basis": c.get("share_basis"),
+        }
+        for c in cells[:24]
+    ]
+    bounded_snippets = [
+        {"source": str(s.get("source") or ""), "text": str(s.get("text") or "")[:8000]}
+        for s in snippets[:6]
+    ]
+    instructions = (
+        "从给定的财报原文片段中，仅提取明确披露且期间、币种、披露口径完全清晰的历史财务数字与出处引文。"
+        "不要做单位换算或加减计算，原样填写原文数值、unit_scale（例如百万填 1000000、千元填 1000、每股填 1）、"
+        "currency（USD/CNY/HKD 等）和 accounting_basis（gaap/ifrs/non_gaap）。"
+        "原文未明确披露或无法确认期间/币种/口径的项目不要输出。"
+    )
+    res = await assist_json(
+        task="model_audit_citation_extract",
+        instructions=instructions,
+        payload={"ticker": ticker, "targets": wanted, "snippets": bounded_snippets},
+        schema=_ASSIST_CITATION_SCHEMA,
+        user_id=user_id,
+        role="audit",
+        workspace_id=workspace_id,
+        thread_id=thread_id,
+        timeout_s=45.0,
+    )
+    if not res.ok or not isinstance(res.data, Mapping):
+        return []
+    raw_list = res.data.get("facts")
+    if not isinstance(raw_list, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_list:
+        if isinstance(item, Mapping):
+            rec = dict(item)
+            rec.setdefault("source", "filing_citation")
+            out.append(rec)
+    return out
 
 
 def _render_audit_md(report: dict[str, Any]) -> str:
@@ -1101,7 +2028,6 @@ async def run_check_model_numbers(
     assist_fn: Any = None,
 ) -> dict[str, Any]:
     """Verify historical actuals and derived-quarter cells in ``model_path`` against primary disclosures."""
-    _ = (user_id, thread_id)
     tk = str(ticker or "").strip().upper()
     norm_model_path = _norm_rel(model_path)
     norm_rdir = _norm_rel(research_dir).rstrip("/")
@@ -1143,6 +2069,7 @@ async def run_check_model_numbers(
         coord_map=cm_doc,
         mode=mode,
     )
+    model_fy_end = wb_meta.get("fiscal_year_end_month")
 
     profile_name = resolve_profile().value
     sources_enabled: list[str] = ["workspace_filings", "provenance"]
@@ -1151,8 +2078,12 @@ async def run_check_model_numbers(
     all_facts: list[dict[str, Any]] = []
     text_snippets: list[dict[str, str]] = []
 
-    # Source 1: Workspace filing files
-    ws_facts, ws_snippets = await _load_workspace_filings(backend, filing_paths=filing_paths)
+    # Source 1: Workspace filing files (uploaded PDF/HTML/JSON/MD/TXT)
+    ws_facts, ws_snippets = await _load_workspace_filings(
+        backend,
+        filing_paths=filing_paths,
+        fiscal_year_end_month=model_fy_end,
+    )
     if ws_facts or ws_snippets:
         sources_used.append("workspace_filings")
         all_facts.extend(ws_facts)
@@ -1179,7 +2110,11 @@ async def run_check_model_numbers(
         sources_enabled.append("dalton_sec")
         if sec_facts is not None:
             extracted_sec = (
-                _extract_facts_from_sec_companyfacts(sec_facts, ticker=tk)
+                _extract_facts_from_sec_companyfacts(
+                    sec_facts,
+                    ticker=tk,
+                    fiscal_year_end_month=model_fy_end,
+                )
                 if isinstance(sec_facts, Mapping)
                 else [dict(x) for x in sec_facts if isinstance(x, Mapping)]
             )
@@ -1197,7 +2132,10 @@ async def run_check_model_numbers(
             except Exception as exc:
                 sources_unavailable.append(f"dalton_sec调用失败({exc})")
         else:
-            fetched_sec, sec_err = await _fetch_default_sec_facts(tk)
+            fetched_sec, sec_err = await _fetch_default_sec_facts(
+                tk,
+                fiscal_year_end_month=model_fy_end,
+            )
             if fetched_sec:
                 sources_used.append("dalton_sec")
                 all_facts.extend(fetched_sec)
@@ -1225,24 +2163,53 @@ async def run_check_model_numbers(
                     sources_unavailable.append(rh_err)
             except Exception as exc:
                 sources_unavailable.append(f"研究宿主连接器不可用({exc})")
+        else:
+            fetched_rh, rh_err = await _fetch_default_research_host_facts(tk)
+            if fetched_rh:
+                sources_used.append("research_host")
+                all_facts.extend(fetched_rh)
+            elif rh_err:
+                sources_unavailable.append(rh_err)
 
-    # Optional assist_json citation extraction when unstructured text snippets exist
-    # and structured facts do not yet cover all cells (Python still does all math!).
+    # Citation extraction via assist_json when unstructured filing/provenance snippets exist
+    # and structured facts do not yet cover all cells (Python still validates comparability & math!).
     fact_index = _index_structured_facts(all_facts, default_source="primary_disclosure")
-    if text_snippets and assist_fn is not None:
-        uncovered = [c for c in cells if not fact_index.get((c["metric_key"], c["period"]))]
+    if text_snippets:
+        uncovered = [
+            c
+            for c in cells
+            if not any(_is_fact_comparable(c, f) for f in (fact_index.get((c["metric_key"], c["period"])) or ()))
+        ]
         if uncovered:
-            try:
-                assist_facts = await assist_fn(
-                    ticker=tk,
-                    cells=uncovered,
-                    snippets=text_snippets,
-                )
-                if isinstance(assist_facts, list) and assist_facts:
-                    all_facts.extend(f for f in assist_facts if isinstance(f, Mapping))
-                    fact_index = _index_structured_facts(all_facts, default_source="filing_citation")
-            except Exception as exc:
-                sources_unavailable.append(f"引文提取不可用({exc})")
+            if assist_fn is not None:
+                try:
+                    assist_facts = await assist_fn(
+                        ticker=tk,
+                        cells=uncovered,
+                        snippets=text_snippets,
+                    )
+                    if isinstance(assist_facts, list) and assist_facts:
+                        all_facts.extend(f for f in assist_facts if isinstance(f, Mapping))
+                        fact_index = _index_structured_facts(all_facts, default_source="filing_citation")
+                        sources_used.append("filing_citation")
+                except Exception as exc:
+                    sources_unavailable.append(f"引文提取不可用({exc})")
+            elif user_id:
+                try:
+                    assist_facts = await _default_assist_extract_facts(
+                        ticker=tk,
+                        cells=uncovered,
+                        snippets=text_snippets,
+                        user_id=user_id,
+                        workspace_id=workspace_id,
+                        thread_id=thread_id,
+                    )
+                    if assist_facts:
+                        all_facts.extend(assist_facts)
+                        fact_index = _index_structured_facts(all_facts, default_source="filing_citation")
+                        sources_used.append("filing_citation")
+                except Exception as exc:
+                    sources_unavailable.append(f"引文提取不可用({exc})")
 
     items: list[dict[str, Any]] = []
     counts = {"PASS": 0, "FAIL": 0, "MISSING_EVIDENCE": 0}
@@ -1281,12 +2248,31 @@ async def run_check_model_numbers(
     }
 
     audit_md = _render_audit_md(report)
-    await _backend_write_text(
-        backend,
-        audit_json_path,
-        json.dumps(report, indent=2, ensure_ascii=False) + "\n",
-    )
-    await _backend_write_text(backend, audit_md_path, audit_md)
+    try:
+        await _backend_write_text(
+            backend,
+            audit_json_path,
+            json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+        )
+        await _backend_write_text(backend, audit_md_path, audit_md)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"核验报告写回失败：{exc}",
+            "model_path": norm_model_path,
+            "model_sha256": model_sha256,
+            "audit_json_path": audit_json_path,
+            "audit_md_path": audit_md_path,
+            "counts": counts,
+            "pass_count": counts["PASS"],
+            "fail_count": counts["FAIL"],
+            "missing_evidence_count": counts["MISSING_EVIDENCE"],
+            "fail_items": fail_items,
+            "missing_evidence_items": missing_items,
+            "sources_enabled": sources_enabled,
+            "sources_used": report["sources_used"],
+            "sources_unavailable": report["sources_unavailable"],
+        }
 
     summary = (
         f"历史数字核验完成（{tk}，sha256={model_sha256[:12]}）："

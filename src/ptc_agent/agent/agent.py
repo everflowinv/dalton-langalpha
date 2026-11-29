@@ -1646,6 +1646,15 @@ class PTCAgent:
                     if (_dalton_fallback_on and subagent_task_middleware._compile_on is not None)
                     else None
                 ),
+                subagent_tools={  # DALTON-HOOK(dalton-tools)
+                    spec["name"]: frozenset(
+                        getattr(t, "name", "")
+                        for t in (spec.get("tools") or ())
+                        if getattr(t, "name", "")
+                    )
+                    for spec in subagents
+                    if isinstance(spec, dict) and spec.get("name")
+                },
             )
             run_workflow_tool = create_run_workflow_tool(
                 dispatcher=subagent_dispatcher,

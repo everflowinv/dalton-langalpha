@@ -227,6 +227,12 @@ class SubagentCompiler:
         ``client`` and ``guidance`` run it on a model one Task names, over
         the client and scaffolding its definition would get.
         """
+        # DALTON-HOOK(toolless-reviewer): enforce zero tools on dalton-model-reviewer
+        # at the final compilation boundary so both normal dispatch and compile_on
+        # model-switch rebuilds always produce tools == [] even with user overrides.
+        from ptc_agent.agent.subagents.merge import enforce_toolless_reviewer
+
+        definition = enforce_toolless_reviewer(definition)
         if guidance is None:
             guidance = self._guidance(definition)
         # A credentialed user's resolved client outranks the definition's

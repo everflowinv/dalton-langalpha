@@ -5160,21 +5160,6 @@ async def test_p0b_company_model_workflow_pass_two_fix_rounds_and_timeout_fallba
                 "remaining_issues_path": None,
                 "summary_10lines": "PDD v01 pass",
             }
-        if label == "模型数字核验":
-            return {
-                "files": [f"{r_rel}/model_dump/model-audit.json", f"{r_rel}/model_dump/model-audit.md"],
-                "summary": "0 fail",
-                "audit_json_path": f"{r_rel}/model_dump/model-audit.json",
-                "audit_md_path": f"{r_rel}/model_dump/model-audit.md",
-                "model_sha256": "a" * 64,
-                "pass_count": 2,
-                "fail_count": 0,
-                "missing_evidence_count": 0,
-                "fail_items": [],
-                "missing_evidence_items": [],
-            }
-        if label == "模型独立审查":
-            return {"verdict": "pass", "summary": "pass", "must_fix": [], "notes": []}
         raise AssertionError(f"unexpected label: {label}")
 
     res_pass, calls_pass = await _exec_case(_h_pass)
@@ -5188,8 +5173,6 @@ async def test_p0b_company_model_workflow_pass_two_fix_rounds_and_timeout_fallba
         "一致预期对照",
         "核验候选落盘",
         "模型本轮范围检查",
-        "模型数字核验",
-        "模型独立审查",
     ]
 
     # Case 2: Persistent actionable issues -> strictly capped at 2 fix rounds -> delivered_with_open_issues
@@ -5228,21 +5211,6 @@ async def test_p0b_company_model_workflow_pass_two_fix_rounds_and_timeout_fallba
                 "missing_required_sheets": [],
                 "remaining_issues_path": f"{r_rel}/model_dump/remaining-issues.md",
             }
-        if label == "模型数字核验" or label.startswith("模型数字复核 "):
-            return {
-                "files": [f"{r_rel}/model_dump/model-audit.json", f"{r_rel}/model_dump/model-audit.md"],
-                "summary": "0 fail",
-                "audit_json_path": f"{r_rel}/model_dump/model-audit.json",
-                "audit_md_path": f"{r_rel}/model_dump/model-audit.md",
-                "model_sha256": "2" * 64,
-                "pass_count": 2,
-                "fail_count": 0,
-                "missing_evidence_count": 0,
-                "fail_items": [],
-                "missing_evidence_items": [],
-            }
-        if label == "模型独立审查" or label.startswith("模型独立复查 "):
-            return {"verdict": "pass", "summary": "pass", "must_fix": [], "notes": []}
         if label.startswith("模型修改 "):
             # R2 #1: Fix round MUST target current candidate v02 (never v01), re-extract fingerprint, and pass --in-place --prior-coord-map!
             assert '--baseline "model/PDD-model-v02.xlsx"' in prompt
@@ -6237,27 +6205,6 @@ async def test_p0b_r2_fix_round_incremental_preserves_stage2_values_and_expanded
                 "remaining_issues_path": f"{r_rel}/model_dump/remaining-issues.md" if payload.get("remaining_issues_path") else None,
                 "summary_10lines": payload.get("summary_10lines") or "",
             }
-        if label == "模型数字核验" or label.startswith("模型数字复核 "):
-            cur_sha = mfp.file_sha256(ws / "model" / "PDD-model-v02.xlsx")
-            (ws / r_rel / "model_dump" / "model-audit.json").write_text(
-                json.dumps({"model_sha256": cur_sha, "counts": {"PASS": 1, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": []}),
-                encoding="utf-8",
-            )
-            (ws / r_rel / "model_dump" / "model-audit.md").write_text(f"# Model Audit\n- model_sha256: `{cur_sha}`\n", encoding="utf-8")
-            return {
-                "files": [f"{r_rel}/model_dump/model-audit.json", f"{r_rel}/model_dump/model-audit.md"],
-                "summary": "0 fail",
-                "audit_json_path": f"{r_rel}/model_dump/model-audit.json",
-                "audit_md_path": f"{r_rel}/model_dump/model-audit.md",
-                "model_sha256": cur_sha,
-                "pass_count": 1,
-                "fail_count": 0,
-                "missing_evidence_count": 0,
-                "fail_items": [],
-                "missing_evidence_items": [],
-            }
-        if label == "模型独立审查" or label.startswith("模型独立复查 "):
-            return {"verdict": "pass", "summary": "pass", "must_fix": [], "notes": []}
         if label == "模型修改 1":
             fix_called.append(prompt)
             # Execute the REAL fingerprint + incremental apply + consensus diff from prompt!
@@ -8168,21 +8115,6 @@ async def test_p0b_r4_sheet_gate_real_cli_schema_complete_reaches_draft_and_miss
                 "actionable_issues": [],
                 "missing_required_sheets": ["Checks"],
             }
-        if lbl == "模型数字核验":
-            return {
-                "files": [f"{r_rel}/model_dump/model-audit.json", f"{r_rel}/model_dump/model-audit.md"],
-                "summary": "0 fail",
-                "audit_json_path": f"{r_rel}/model_dump/model-audit.json",
-                "audit_md_path": f"{r_rel}/model_dump/model-audit.md",
-                "model_sha256": sha_ok,
-                "pass_count": 1,
-                "fail_count": 0,
-                "missing_evidence_count": 0,
-                "fail_items": [],
-                "missing_evidence_items": [],
-            }
-        if lbl == "模型独立审查":
-            return {"verdict": "pass", "summary": "pass", "must_fix": [], "notes": []}
         if lbl == "完整覆盖页签核验":
             return raw_cli_out  # Verbatim CLI stdout JSON!
         if lbl == "memo 探测":
@@ -8256,21 +8188,6 @@ async def test_p0b_r4_sheet_gate_real_cli_schema_complete_reaches_draft_and_miss
                 "missing_required_sheets": [],
                 "remaining_issues_path": f"{r_rel}/model_dump/remaining-issues.md",
             }
-        if lbl == "模型数字核验":
-            return {
-                "files": [f"{r_rel}/model_dump/model-audit.json", f"{r_rel}/model_dump/model-audit.md"],
-                "summary": "0 fail",
-                "audit_json_path": f"{r_rel}/model_dump/model-audit.json",
-                "audit_md_path": f"{r_rel}/model_dump/model-audit.md",
-                "model_sha256": sha_miss,
-                "pass_count": 1,
-                "fail_count": 0,
-                "missing_evidence_count": 0,
-                "fail_items": [],
-                "missing_evidence_items": [],
-            }
-        if lbl == "模型独立审查":
-            return {"verdict": "pass", "summary": "pass", "must_fix": [], "notes": []}
         if lbl == "完整覆盖页签核验":
             return raw_cli_miss
         if lbl == "写入降级账本":
@@ -8875,7 +8792,7 @@ async def test_p0b_r4_real_workflow_resume_after_snapshot_and_inplace_rework_pre
         registry = BackgroundTaskRegistry()
 
         class _FakeDispatcher:
-            subagent_types = frozenset({"general-purpose", "dalton-evidence", "dalton-model-reviewer"})
+            subagent_types = frozenset({"general-purpose", "dalton-evidence"})
 
             async def dispatch(
                 self,
@@ -9102,27 +9019,6 @@ async def test_p0b_r4_real_workflow_resume_after_snapshot_and_inplace_rework_pre
                 "missing_required_sheets": [],
                 "remaining_issues_path": f"{dump_rel}/remaining-issues.md" if chk_res.get("remaining_issues_path") else None,
             }
-        if label == "模型数字核验":
-            cur_sha = mfp.file_sha256(cand_p)
-            (ws / dump_rel / "model-audit.json").write_text(
-                json.dumps({"model_sha256": cur_sha, "counts": {"PASS": 1, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": []}),
-                encoding="utf-8",
-            )
-            (ws / dump_rel / "model-audit.md").write_text(f"# Model Audit\n- model_sha256: `{cur_sha}`\n", encoding="utf-8")
-            return {
-                "files": [f"{dump_rel}/model-audit.json", f"{dump_rel}/model-audit.md"],
-                "summary": "0 fail",
-                "audit_json_path": f"{dump_rel}/model-audit.json",
-                "audit_md_path": f"{dump_rel}/model-audit.md",
-                "model_sha256": cur_sha,
-                "pass_count": 1,
-                "fail_count": 0,
-                "missing_evidence_count": 0,
-                "fail_items": [],
-                "missing_evidence_items": [],
-            }
-        if label == "模型独立审查":
-            return {"verdict": "pass", "summary": "pass", "must_fix": [], "notes": []}
         raise AssertionError(f"unexpected Run 2 label: {label}")
 
     run1_dir_rel = ".agents/threads/12345678/workflows/run-r4-1"
@@ -9130,7 +9026,7 @@ async def test_p0b_r4_real_workflow_resume_after_snapshot_and_inplace_rework_pre
     await driver2.run()
 
     dispatched2_labels = [lbl for lbl, _ in dispatched2]
-    cand_probes_run2 = [p for p in probe_results_run2 if p.get("ledger_matched") is None and "run_matched" in p]
+    cand_probes_run2 = [p for p in probe_results_run2 if p.get("ledger_matched") is None]
     ledger_probes_run2 = [p for p in probe_results_run2 if p.get("ledger_matched") is not None]
     assert len(cand_probes_run2) == 2
     assert all(p["run_matched"] is True for p in cand_probes_run2), cand_probes_run2
@@ -10998,21 +10894,6 @@ async def test_p0b_r7_1_candidate_requires_current_run_receipt_and_run_id_retry(
                 "missing_required_sheets": [],
                 "remaining_issues_path": f"{r_rel}/model_dump/remaining-issues.md",
             }
-        if lbl == "模型数字核验":
-            return {
-                "files": [f"{r_rel}/model_dump/model-audit.json", f"{r_rel}/model_dump/model-audit.md"],
-                "summary": "0 fail",
-                "audit_json_path": f"{r_rel}/model_dump/model-audit.json",
-                "audit_md_path": f"{r_rel}/model_dump/model-audit.md",
-                "model_sha256": v3_sha_c,
-                "pass_count": 1,
-                "fail_count": 0,
-                "missing_evidence_count": 0,
-                "fail_items": [],
-                "missing_evidence_items": [],
-            }
-        if lbl == "模型独立审查":
-            return {"verdict": "pass", "summary": "pass", "must_fix": [], "notes": []}
         if lbl == "模型修改 1":
             # Fix subtask returns Run A's v02 instead of Run C's receipted workbook!
             return {
@@ -11072,21 +10953,6 @@ async def test_p0b_r7_1_candidate_requires_current_run_receipt_and_run_id_retry(
             return {"files": ["model/PDD-model-v02.xlsx", f"{r_rel}/model_dump/consensus-diff.md", f"{r_rel}/model_dump/consensus-diff.json"], "summary": "cons", "candidate_path": "model/PDD-model-v02.xlsx", "model_sha256": v2_sha_a, "consensus_diff_generated": True}
         if lbl == "模型本轮范围检查":
             return {"files": [f"{r_rel}/model_dump/model-check.md", f"{r_rel}/model_dump/model-verification.json"], "summary": "pass", "readable": True, "final_status": "pass", "model_sha256": v2_sha_a, "actionable_count": 0, "missing_required_sheets": []}
-        if lbl == "模型数字核验":
-            return {
-                "files": [f"{r_rel}/model_dump/model-audit.json", f"{r_rel}/model_dump/model-audit.md"],
-                "summary": "0 fail",
-                "audit_json_path": f"{r_rel}/model_dump/model-audit.json",
-                "audit_md_path": f"{r_rel}/model_dump/model-audit.md",
-                "model_sha256": v2_sha_a,
-                "pass_count": 1,
-                "fail_count": 0,
-                "missing_evidence_count": 0,
-                "fail_items": [],
-                "missing_evidence_items": [],
-            }
-        if lbl == "模型独立审查":
-            return {"verdict": "pass", "summary": "pass", "must_fix": [], "notes": []}
         raise AssertionError(lbl)
 
     spec_host_retry.agent.side_effect = _agent_rid_retry_ok
@@ -11454,7 +11320,7 @@ async def test_p0b_r8_1_resume_chain_receipt_adoption_and_fresh_dispatch_strictn
         registry = BackgroundTaskRegistry()
 
         class _FakeDispatcher:
-            subagent_types = frozenset({"general-purpose", "dalton-evidence", "dalton-model-reviewer"})
+            subagent_types = frozenset({"general-purpose", "dalton-evidence"})
 
             async def dispatch(
                 self,
@@ -11665,27 +11531,6 @@ async def test_p0b_r8_1_resume_chain_receipt_adoption_and_fresh_dispatch_strictn
                 "missing_required_sheets": [],
                 "remaining_issues_path": f"{dump_rel}/remaining-issues.md" if chk_res.get("remaining_issues_path") else None,
             }
-        if lbl == "模型数字核验":
-            cur_sha = mfp.file_sha256(cand_p)
-            (ws / dump_rel / "model-audit.json").write_text(
-                json.dumps({"model_sha256": cur_sha, "counts": {"PASS": 1, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": []}),
-                encoding="utf-8",
-            )
-            (ws / dump_rel / "model-audit.md").write_text(f"# Model Audit\n- model_sha256: `{cur_sha}`\n", encoding="utf-8")
-            return {
-                "files": [f"{dump_rel}/model-audit.json", f"{dump_rel}/model-audit.md"],
-                "summary": "0 fail",
-                "audit_json_path": f"{dump_rel}/model-audit.json",
-                "audit_md_path": f"{dump_rel}/model-audit.md",
-                "model_sha256": cur_sha,
-                "pass_count": 1,
-                "fail_count": 0,
-                "missing_evidence_count": 0,
-                "fail_items": [],
-                "missing_evidence_items": [],
-            }
-        if lbl == "模型独立审查":
-            return {"verdict": "pass", "summary": "pass", "must_fix": [], "notes": []}
         raise AssertionError(lbl)
 
     d3, disp3 = _make_driver(
@@ -11693,7 +11538,7 @@ async def test_p0b_r8_1_resume_chain_receipt_adoption_and_fresh_dispatch_strictn
     )
     await d3.run()
     assert "模型构建与落盘" not in disp3
-    cand_probes_m = [p for p in probes_m if p.get("ledger_matched") is None and "run_matched" in p]
+    cand_probes_m = [p for p in probes_m if p.get("ledger_matched") is None]
     ledger_probes_m = [p for p in probes_m if p.get("ledger_matched") is not None]
     assert cand_probes_m[-1]["run_matched"] is True and cand_probes_m[-1]["receipt_run_id"] == "run-r8-m1"
     assert len(ledger_probes_m) >= 1 and ledger_probes_m[-1]["ledger_matched"] is True
@@ -12306,7 +12151,7 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
         reg = BackgroundTaskRegistry()
 
         class _Disp:
-            subagent_types = frozenset({"general-purpose", "dalton-evidence", "dalton-reviewer", "dalton-model-reviewer"})
+            subagent_types = frozenset({"general-purpose", "dalton-evidence", "dalton-reviewer"})
 
             async def dispatch(
                 self,
@@ -12536,27 +12381,6 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
                 "missing_required_sheets": [],
                 "remaining_issues_path": f"{dump_rel}/remaining-issues.md" if chk_res.get("remaining_issues_path") else None,
             }
-        if lbl == "模型数字核验":
-            cur_sha = mfp.file_sha256(cand_p)
-            (ws / dump_rel / "model-audit.json").write_text(
-                json.dumps({"model_sha256": cur_sha, "counts": {"PASS": 1, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": []}),
-                encoding="utf-8",
-            )
-            (ws / dump_rel / "model-audit.md").write_text(f"# Model Audit\n- model_sha256: `{cur_sha}`\n", encoding="utf-8")
-            return {
-                "files": [f"{dump_rel}/model-audit.json", f"{dump_rel}/model-audit.md"],
-                "summary": "0 fail",
-                "audit_json_path": f"{dump_rel}/model-audit.json",
-                "audit_md_path": f"{dump_rel}/model-audit.md",
-                "model_sha256": cur_sha,
-                "pass_count": 1,
-                "fail_count": 0,
-                "missing_evidence_count": 0,
-                "fail_items": [],
-                "missing_evidence_items": [],
-            }
-        if lbl == "模型独立审查":
-            return {"verdict": "pass", "summary": "pass", "must_fix": [], "notes": []}
         if lbl == "模型变动拆解":
             _touch_text(f"{r_rel}/model-delta.md", "# model delta\n" * 15)
             return {"files": [f"{r_rel}/model-delta.md"], "summary": "delta"}
@@ -12601,7 +12425,7 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
     await asyncio.gather(drv_model_a.run(), drv_nomodel_b.run())
 
     assert "读取运行ID" not in disp_model_a
-    cand_probes_a = [p for p in probes_a if p.get("ledger_matched") is None and "run_matched" in p]
+    cand_probes_a = [p for p in probes_a if p.get("ledger_matched") is None]
     ledger_probes_a = [p for p in probes_a if p.get("ledger_matched") is not None]
     assert len(cand_probes_a) == 2 and all(p["run_matched"] is True for p in cand_probes_a)
     assert cand_probes_a[0]["receipt_run_id"] == "run-r9-model-A"
@@ -13323,7 +13147,7 @@ async def test_p0b_r9_4_snapshot_receipt_crash_between_writes_and_resume_chain_v
         reg = BackgroundTaskRegistry()
 
         class _Disp:
-            subagent_types = frozenset({"general-purpose", "dalton-evidence", "dalton-model-reviewer"})
+            subagent_types = frozenset({"general-purpose", "dalton-evidence"})
 
             async def dispatch(
                 self,
@@ -13553,27 +13377,6 @@ async def test_p0b_r9_4_snapshot_receipt_crash_between_writes_and_resume_chain_v
                 "missing_required_sheets": [],
                 "remaining_issues_path": f"{dump_rel}/remaining-issues.md" if chk_res.get("remaining_issues_path") else None,
             }
-        if lbl == "模型数字核验":
-            cur_sha = mfp.file_sha256(cand_p)
-            (ws / dump_rel / "model-audit.json").write_text(
-                json.dumps({"model_sha256": cur_sha, "counts": {"PASS": 1, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": []}),
-                encoding="utf-8",
-            )
-            (ws / dump_rel / "model-audit.md").write_text(f"# Model Audit\n- model_sha256: `{cur_sha}`\n", encoding="utf-8")
-            return {
-                "files": [f"{dump_rel}/model-audit.json", f"{dump_rel}/model-audit.md"],
-                "summary": "0 fail",
-                "audit_json_path": f"{dump_rel}/model-audit.json",
-                "audit_md_path": f"{dump_rel}/model-audit.md",
-                "model_sha256": cur_sha,
-                "pass_count": 1,
-                "fail_count": 0,
-                "missing_evidence_count": 0,
-                "fail_items": [],
-                "missing_evidence_items": [],
-            }
-        if lbl == "模型独立审查":
-            return {"verdict": "pass", "summary": "pass", "must_fix": [], "notes": []}
         raise AssertionError(lbl)
 
     d2, disp_r2 = _make_driver(
@@ -13583,7 +13386,7 @@ async def test_p0b_r9_4_snapshot_receipt_crash_between_writes_and_resume_chain_v
     )
     await d2.run()
     assert "模型构建与落盘" not in disp_r2
-    cand_probes_r2 = [p for p in probes_r2 if p.get("ledger_matched") is None and "run_matched" in p]
+    cand_probes_r2 = [p for p in probes_r2 if p.get("ledger_matched") is None]
     ledger_probes_r2 = [p for p in probes_r2 if p.get("ledger_matched") is not None]
     assert len(cand_probes_r2) == 2 and all(p["run_matched"] is True for p in cand_probes_r2)
     assert len(ledger_probes_r2) >= 1 and ledger_probes_r2[-1]["ledger_matched"] is True

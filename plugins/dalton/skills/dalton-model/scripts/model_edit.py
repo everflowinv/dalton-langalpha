@@ -34,6 +34,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import time
 from typing import Any
@@ -2265,17 +2266,35 @@ def cleanup_receipt_temp_files(
     workspace_dir: str | Path | None = None,
     expected_run_id: str | None = None,
 ) -> dict[str, Any]:
-    """Delete ONLY ``model/.<TICKER>-pre-openpyxl-*.xlsx`` files listed in ``model_path``'s publish receipt ``temp_files`` that still exist.
+    """Delete ONLY regular ``model/.<TICKER>-pre-openpyxl-*.xlsx`` files listed in ``model_path``'s publish receipt ``temp_files``.
 
-    Safe to call right before delivery: never deletes ``model_path`` itself, never scans ``model/``
-    for unlisted files, and leaves nonexistent entries cleanly ignored.
+    Security invariants:
+    - Validates the publish receipt itself is a regular file (not a symlink) bound to ``model_path``
+      (matching ``run_id``, ``output_path``, and live ``output_sha256`` when recorded).
+    - Validates every temp entry's parent directory is ``<workspace>/model`` (not a symlink escaping it)
+      and rejects ``..`` segments or NUL bytes.
+    - NEVER calls ``resolve()`` on the target filename and NEVER follows symlinks: uses ``os.lstat``
+      and deletes only regular files at the original receipt path via ``os.unlink``.
     """
-    mp = Path(model_path).expanduser().resolve()
+    mp_raw = Path(model_path).expanduser()
+    if mp_raw.is_symlink():
+        return {"status": "skipped", "reason": "model_path_is_symlink", "cleaned": []}
+    mp = mp_raw.resolve()
     ws = Path(workspace_dir).expanduser().resolve() if workspace_dir else mp.parent.parent.resolve()
-    model_dir = (ws / "model").resolve()
+    model_dir_raw = ws / "model"
+    if model_dir_raw.is_symlink() or not model_dir_raw.is_dir():
+        return {"status": "skipped", "reason": "invalid_model_dir", "cleaned": []}
+    model_dir = model_dir_raw.resolve()
+    if mp.parent != model_dir:
+        return {"status": "skipped", "reason": "model_outside_model_dir", "cleaned": []}
+
     rcpt = publish_receipt_path(mp)
-    if not rcpt.is_file():
+    try:
+        rcpt_st = os.lstat(rcpt)
+    except OSError:
         return {"status": "skipped", "reason": "no_publish_receipt", "cleaned": []}
+    if stat.S_ISLNK(rcpt_st.st_mode) or not stat.S_ISREG(rcpt_st.st_mode):
+        return {"status": "skipped", "reason": "invalid_publish_receipt_type", "cleaned": []}
     try:
         rdoc = json.loads(rcpt.read_text(encoding="utf-8"))
     except Exception:
@@ -2288,36 +2307,62 @@ def cleanup_receipt_temp_files(
     if want_rid is not None and rcpt_rid is not None and rcpt_rid != want_rid:
         return {"status": "skipped", "reason": "run_id_mismatch", "cleaned": []}
 
+    # Bind receipt to current model_path and live SHA-256 when recorded
+    rcpt_out_path = rdoc.get("candidate_path") or rdoc.get("output_path")
+    if isinstance(rcpt_out_path, str) and rcpt_out_path.strip():
+        rop = Path(rcpt_out_path.strip())
+        rop_resolved = rop.resolve() if rop.is_absolute() else (ws / rop).resolve()
+        if rop_resolved != mp:
+            return {"status": "skipped", "reason": "receipt_output_path_mismatch", "cleaned": []}
+    rcpt_out_sha = str(rdoc.get("candidate_sha256") or rdoc.get("output_sha256") or "").strip().lower()
+    if rcpt_out_sha and mp.is_file():
+        live_mp_sha = hashlib.sha256(mp.read_bytes()).hexdigest().lower()
+        if live_mp_sha != rcpt_out_sha:
+            return {"status": "skipped", "reason": "receipt_output_sha_mismatch", "cleaned": []}
+
     raw_temps = rdoc.get("temp_files")
     if not isinstance(raw_temps, list) or not raw_temps:
         return {"status": "ok", "cleaned": []}
 
-    def _in_model_dir(p: Path) -> bool:
-        try:
-            p.relative_to(model_dir)
-            return p.parent == model_dir or model_dir in p.parents
-        except ValueError:
-            return False
+    try:
+        mp_st = os.lstat(mp)
+    except OSError:
+        mp_st = None
 
     cleaned: list[str] = []
     for raw_t in raw_temps:
         raw_p = raw_t.get("path") if isinstance(raw_t, dict) else raw_t
-        if not isinstance(raw_p, str) or not raw_p.strip():
+        if not isinstance(raw_p, str):
             continue
-        tp = Path(raw_p.strip())
-        tp = tp.resolve() if tp.is_absolute() else (ws / tp).resolve()
-        if tp == mp or not _in_model_dir(tp):
+        p_str = raw_p.strip()
+        if not p_str or "\x00" in p_str:
             continue
-        if not _PRE_OPENPYXL_NAME_RE.match(tp.name):
+        cand_raw = Path(p_str)
+        if ".." in cand_raw.parts:
             continue
-        if not tp.is_file():
+        orig_path = cand_raw if cand_raw.is_absolute() else (ws / cand_raw)
+        # Validate parent directory strictly equals <workspace>/model without following a symlinked parent
+        parent_p = orig_path.parent
+        try:
+            if parent_p.is_symlink() or parent_p.resolve() != model_dir:
+                continue
+        except OSError:
+            continue
+        fname = orig_path.name
+        if not fname or fname == mp.name or not _PRE_OPENPYXL_NAME_RE.match(fname):
+            continue
+        # Never follow symlinks: inspect original path with lstat and unlink only regular files
+        try:
+            st = os.lstat(orig_path)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            continue
+        if mp_st is not None and (st.st_dev, st.st_ino) == (mp_st.st_dev, mp_st.st_ino):
             continue
         try:
-            tp.unlink()
-            try:
-                cleaned.append(tp.relative_to(ws).as_posix())
-            except ValueError:
-                cleaned.append(str(tp))
+            os.unlink(orig_path)
+            cleaned.append(f"model/{fname}")
         except OSError:
             pass
 

@@ -116,6 +116,7 @@ async def resolve_subscription_pool_fallback(
     quota_msg: str = "",
     user_id: str | None = None,
     excluded_models: Sequence[str] | None = None,
+    preferred_order: Sequence[str] | None = None,
     allowed_pool: Sequence[str] | None = None,
     availability_fn: Any = None,
     acquire_fn: Any = None,
@@ -124,7 +125,8 @@ async def resolve_subscription_pool_fallback(
 
     Reuses lane 104's ``unattended_fallback`` pool resolution and structured cooldown
     probing (``resolve_unattended_fallback_chain``, ``inspect_subscription_availability``,
-    and ``acquire_fallback_candidate_live``).
+    and ``acquire_fallback_candidate_live``). Every candidate MUST belong to the resolved
+    ``$0`` subscription pool and pass the same admission gate (paid models are never chosen).
     """
     from ptc_agent.agent.middleware.model_resilience import check_oauth_quota_cooldown
     from src.dalton.llm.unattended_fallback import (
@@ -161,6 +163,17 @@ async def resolve_subscription_pool_fallback(
         user_id=user_id,
     )
     pool_candidates = [c for c in pool_candidates if c not in excluded]
+    if preferred_order:
+        pool_set = set(pool_candidates)
+        ordered: list[str] = []
+        for pref in preferred_order:
+            clean = str(pref or "").strip()
+            if clean in pool_set and clean not in ordered:
+                ordered.append(clean)
+        for cand in pool_candidates:
+            if cand not in ordered:
+                ordered.append(cand)
+        pool_candidates = ordered
     if not pool_candidates:
         return None, f"{quota_msg}（已授权 $0 订阅池无其他可用模型）" if quota_msg else "已授权 $0 订阅池无其他可用模型"
 
@@ -170,10 +183,10 @@ async def resolve_subscription_pool_fallback(
     tried_details: list[str] = []
 
     for cand_name in pool_candidates:
-        if user_id:
+        if user_id or acquire_fn is not None:
             try:
                 admission = await _acquire(
-                    subject_user_id=str(user_id),
+                    subject_user_id=str(user_id or ""),
                     candidate_model=cand_name,
                     allowed_pool=allowed_pool,
                     availability_fn=availability_fn,
@@ -263,8 +276,17 @@ async def resolve_subagent_quota_fallback(
     cooldown_reason: str | None = None,
     user_id: str | None = None,
     include_subscription_pool: bool = True,
+    subscription_pool_only: bool = False,
+    allowed_pool: Sequence[str] | None = None,
+    availability_fn: Any = None,
+    acquire_fn: Any = None,
 ) -> tuple[TaskModel | None, str]:
     """Find the first non-cooled-down fallback ``TaskModel`` for a subagent dispatch.
+
+    When ``subscription_pool_only=True`` (always enforced for workflow subagents),
+    EVERY candidate — including entries from ``mw.fallback_models`` — must pass
+    the authorized ``$0`` subscription pool membership and live admission check
+    so paid models are never selected.
 
     Returns ``(fallback_task_model, "")`` on success, or ``(None, error_message)``
     when the cooldown is not eligible for fallback or no usable fallback is available.
@@ -276,6 +298,21 @@ async def resolve_subagent_quota_fallback(
 
     failed_name = _client_model_name(failed_client, failed_model_name)
     candidates, clients_by_name = _candidate_names_and_clients(mw, failed_name)
+
+    if subscription_pool_only:
+        return await resolve_subscription_pool_fallback(
+            mw,
+            subagent_type,
+            failed_client=failed_client,
+            failed_model_name=failed_name,
+            quota_msg=quota_msg,
+            user_id=user_id,
+            preferred_order=candidates,
+            allowed_pool=allowed_pool,
+            availability_fn=availability_fn,
+            acquire_fn=acquire_fn,
+        )
+
     task_models = getattr(mw, "task_models", None)
     tried_details: list[str] = []
 

@@ -15,6 +15,7 @@ const _MODEL_PREP_SCHEMA = {
     consensus_path: { type: ['string', 'null'] },
     planned_output_path: { type: ['string', 'null'] },
     baseline_health_warning: { type: ['string', 'null'] },
+    filing_paths: { type: 'array', items: { type: 'string' } },
   },
   required: ['files', 'summary', 'mode'],
 }
@@ -347,6 +348,56 @@ function _mServerModelReviewerMeta(ctx) {
   return null
 }
 
+function _mEnabledStages(ctx) {
+  const base = ['check', 'consensus']
+  let raw = null
+  if (ctx && Array.isArray(ctx.enabledStages)) {
+    raw = ctx.enabledStages
+  } else {
+    const a = typeof args === 'object' && args !== null ? args : null
+    if (a && Array.isArray(a.__modeling_enabled_stages)) {
+      raw = a.__modeling_enabled_stages
+    }
+  }
+  if (!Array.isArray(raw)) return base
+  const out = base.slice()
+  for (const st of raw) {
+    const s = String(st || '').trim()
+    if ((s === 'audit' || s === 'review') && !out.includes(s)) out.push(s)
+  }
+  return out
+}
+
+function _mCollectFilingPaths(ctx, prep, W) {
+  const raw = []
+  if (ctx && Array.isArray(ctx.filingPaths)) raw.push(...ctx.filingPaths)
+  const a = typeof args === 'object' && args !== null ? args : null
+  if (a && Array.isArray(a.filing_paths)) raw.push(...a.filing_paths)
+  if (prep && Array.isArray(prep.filing_paths)) raw.push(...prep.filing_paths)
+  if (prep && Array.isArray(prep.files)) {
+    for (const f of prep.files) {
+      const n = _mNormPath(f, W)
+      if (!n) continue
+      const low = n.toLowerCase()
+      if (low.includes('model_dump/') || low.includes('fingerprint') || low.includes('consensus') || low.endsWith('/mapping.md') || low === 'mapping.md') {
+        continue
+      }
+      if (
+        (low.startsWith('work/uploads/') || low.startsWith('data/filings/') || low.startsWith('filings/')) &&
+        /\.(pdf|html|htm|json|md|txt)$/i.test(low)
+      ) {
+        raw.push(n)
+      }
+    }
+  }
+  const out = []
+  for (const item of raw) {
+    const n = _mNormPath(item, W)
+    if (n && !out.includes(n)) out.push(n)
+  }
+  return out
+}
+
 async function _mCleanupReceiptTempFiles(candidatePath, W, runId) {
   if (!candidatePath || typeof probeModelCandidate !== 'function') return []
   try {
@@ -363,9 +414,9 @@ async function _mCleanupReceiptTempFiles(candidatePath, W, runId) {
   }
 }
 
-async function _mCheckHistTouched(candidatePath, coordMapPath, ticker, W) {
+async function _mCheckHistTouched(candidatePath, coordMapPath, ticker, W, opts = {}) {
   if (!candidatePath || !coordMapPath) {
-    return { ok: false, touched_historical: true, cells: [] }
+    return { ok: false, touched_historical: true, can_reuse_audit: false, cells: [] }
   }
   if (typeof probeModelCandidate === 'function') {
     try {
@@ -375,6 +426,8 @@ async function _mCheckHistTouched(candidatePath, coordMapPath, ticker, W) {
         coord_map_path: coordMapPath,
         ticker,
         workspace_dir: W || '.',
+        research_dir: opts.researchDir || null,
+        expected_candidate_sha: opts.expectedCandidateSha || null,
       })
       if (res && typeof res.touched_historical === 'boolean') {
         return res
@@ -383,7 +436,49 @@ async function _mCheckHistTouched(candidatePath, coordMapPath, ticker, W) {
       log(`[modeling] 历史格改动核查失败，按需补跑数字核验：${String(e && e.message ? e.message : e)}`)
     }
   }
-  return { ok: false, touched_historical: true, cells: [] }
+  return { ok: false, touched_historical: true, can_reuse_audit: false, cells: [] }
+}
+
+async function _mReadAuditReportOnDisk(researchDir, expectedSha, W) {
+  if (typeof probeModelCandidate !== 'function') {
+    return { available: false }
+  }
+  try {
+    const res = await probeModelCandidate({
+      action: 'read_audit_report',
+      research_dir: researchDir,
+      expected_model_sha256: expectedSha || null,
+      workspace_dir: W || '.',
+    })
+    return { available: true, ...(res || { ok: false, errors: ['empty probe response'] }) }
+  } catch (e) {
+    return { available: true, ok: false, errors: [String(e && e.message ? e.message : e)] }
+  }
+}
+
+async function _mVerifyReviewAttachments(paths, expectedSha, W) {
+  const normList = paths.map((p) => _mNormPath(p, W) || p).filter(Boolean)
+  if (typeof probeModelCandidate !== 'function') {
+    return { available: false, valid_paths: normList, stale_or_missing: [] }
+  }
+  try {
+    const res = await probeModelCandidate({
+      action: 'verify_review_attachments',
+      paths: normList,
+      expected_model_sha256: expectedSha || null,
+      workspace_dir: W || '.',
+    })
+    if (res && res.ok && Array.isArray(res.valid_paths)) {
+      return {
+        available: true,
+        valid_paths: res.valid_paths,
+        stale_or_missing: Array.isArray(res.stale_or_missing) ? res.stale_or_missing : [],
+      }
+    }
+  } catch (e) {
+    log(`[modeling] 审查附件哈希校验异常：${String(e && e.message ? e.message : e)}`)
+  }
+  return { available: false, valid_paths: normList, stale_or_missing: [] }
 }
 
 async function _mUpdateP1Ledger(opts) {
@@ -397,7 +492,7 @@ async function _mUpdateP1Ledger(opts) {
       ticker: opts.ticker,
       research_dir: opts.researchDir,
       candidate_path: opts.candidatePath,
-      enabled_stages: opts.enabledStages || ['check', 'consensus', 'audit', 'review'],
+      enabled_stages: opts.enabledStages || ['check', 'consensus'],
       audit_failed: Boolean(opts.auditFailed),
       audit_reused_sha: opts.auditReusedSha || null,
       review_result: opts.reviewResult || null,
@@ -1523,7 +1618,10 @@ async function runModelingPipeline(ctx) {
   }
 
   const serverRun = _mServerBoundRunContext(ctx)
-  const reviewerMeta = _mServerModelReviewerMeta(ctx)
+  let reviewerMeta = _mServerModelReviewerMeta(ctx)
+  const enabledStages = _mEnabledStages(ctx)
+  const auditEnabled = enabledStages.includes('audit')
+  const reviewEnabled = enabledStages.includes('review')
   const dumpDir = `${R}/model_dump`
   const fpPath = `${dumpDir}/${T}-fingerprint.json`
   const coordMapPath = `${dumpDir}/coord_map.json`
@@ -1600,6 +1698,7 @@ async function runModelingPipeline(ctx) {
   const baselineSha = _mValidSha(prep.baseline_sha256)
   const fingerprintPath = _mNormPath(prep.fingerprint_path || fpPath, W) || fpPath
   const consensusPath = _mNormPath(prep.consensus_path, W)
+  const filingPaths = _mCollectFilingPaths(ctx, prep, W)
   let plannedCandPath = _mValidModelOutPath(prep.planned_output_path, baselinePath, W)
   const artifacts = []
   const failedStages = []
@@ -1853,6 +1952,7 @@ async function runModelingPipeline(ctx) {
     if (fingerprintPath) chkCmdParts.push(`--fingerprint "${fingerprintPath}"`)
     if (runId) chkCmdParts.push(`--run-id "${runId}"`)
     if (failedStages.length) chkCmdParts.push(`--failed-stages "${failedStages.join(',')}"`)
+    if (enabledStages.length > 2) chkCmdParts.push(`--enabled-stages "${enabledStages.join(',')}"`)
 
     const chkPrompt = [
       `对 ${T} 候选模型 ${candidatePath} 执行第 ${fixRounds} 轮本轮范围格式与结构检查（不修改模型文件）。`,
@@ -1892,6 +1992,7 @@ async function runModelingPipeline(ctx) {
         expectedModelSha: modelSha,
         kind: 'modeling',
         failedStages,
+        enabledStages,
         runId,
         fixRounds,
         reason: `${chkLabel}超时或未确认账本落盘，已保留可读候选并降级写账本`,
@@ -1977,143 +2078,233 @@ async function runModelingPipeline(ctx) {
     if (_mHasPath(chk.files, reviewPackPath, W)) _mPushUnique(artifacts, reviewPackPath)
 
     // -----------------------------------------------------------------------
-    // P1 阶段 4（服务端数字核验）与阶段 5（零工具异族独立审查），并入最多两轮修改回路
+    // P1 阶段 4（服务端数字核验）与阶段 5（零工具异族独立审查）：
+    // 按服务端实际挂载的 check_model_numbers 与已编译的 dalton-model-reviewer 启用，
+    // 缺哪个就不派哪个；P0 路径（无 P1 能力时）行为与 P0-b 完全一致。
     // -----------------------------------------------------------------------
     let mergedActionable = actionableIssues.slice()
     let auditFailedThisRound = false
     let reviewFailedThisRound = false
     let latestReviewRes = null
+    let p1Upd = null
+    let p1LedgerOk = true
 
-    // 阶段 4：服务端数字核验（check_model_numbers）
-    const auditPhase = setPhase(fixRounds === 0 ? '模型历史数字核验' : `模型历史数字复核 ${fixRounds}`)
-    const auditLabel = fixRounds === 0 ? '模型数字核验' : `模型数字复核 ${fixRounds}`
-    const auditPrompt = [
-      `对 ${C}（${T}）候选模型 ${candidatePath}（sha256：${modelSha || '见账本'}）执行服务端历史披露数字核验（不修改模型文件）。`,
-      `直接调用服务端工具 \`check_model_numbers(model_path="${candidatePath}", ticker="${T}", research_dir="${R}", coord_map_path="${coordMapPath}", mode="${effMode}")\`。`,
-      `工具会自动把结果写入 ${auditJsonPath} 与 ${auditMdPath}。`,
-      `严格按工具返回 JSON 回传：files（含 ${auditJsonPath} 与 ${auditMdPath}）、summary、audit_json_path、audit_md_path、model_sha256、pass_count、fail_count、missing_evidence_count、fail_items、missing_evidence_items。`,
-    ].join('\n')
+    if (auditEnabled) {
+      // 阶段 4：服务端数字核验（check_model_numbers）
+      const auditPhase = setPhase(fixRounds === 0 ? '模型历史数字核验' : `模型历史数字复核 ${fixRounds}`)
+      const auditLabel = fixRounds === 0 ? '模型数字核验' : `模型数字复核 ${fixRounds}`
+      const filingArg = filingPaths.length
+        ? `, filing_paths=${JSON.stringify(filingPaths)}`
+        : ''
+      const auditPrompt = [
+        `对 ${C}（${T}）候选模型 ${candidatePath}（sha256：${modelSha || '见账本'}）执行服务端历史披露数字核验（不修改模型文件）。`,
+        `直接调用服务端工具 \`check_model_numbers(model_path="${candidatePath}", ticker="${T}", research_dir="${R}", coord_map_path="${coordMapPath}", mode="${effMode}"${filingArg})\`。`,
+        `工具会自动把结果写入 ${auditJsonPath} 与 ${auditMdPath}。`,
+        `严格按工具返回 JSON 回传：files（含 ${auditJsonPath} 与 ${auditMdPath}）、summary、audit_json_path、audit_md_path、model_sha256、pass_count、fail_count、missing_evidence_count、fail_items、missing_evidence_items。`,
+      ].join('\n')
 
-    const auditRes = await _mSafeAgent(auditPrompt, {
-      agentType: 'general-purpose',
-      label: auditLabel,
-      phase: auditPhase,
-      schema: _MODEL_AUDIT_SCHEMA,
-    })
-    const auditSha = auditRes ? _mValidSha(auditRes.model_sha256) : null
-    const auditFilesOk = Boolean(
-      auditRes &&
-      _mHasPath(auditRes.files, auditJsonPath, W) &&
-      _mHasPath(auditRes.files, auditMdPath, W)
-    )
-    if (!auditRes || !auditFilesOk || (modelSha && auditSha && auditSha !== modelSha)) {
-      auditFailedThisRound = true
-      _mPushUnique(failedStages, 'audit')
-    } else {
-      _mRemoveItem(failedStages, 'audit')
-      _mPushUnique(artifacts, auditJsonPath)
-      _mPushUnique(artifacts, auditMdPath)
-      const failCnt = typeof auditRes.fail_count === 'number' ? auditRes.fail_count : 0
-      const failItems = Array.isArray(auditRes.fail_items) ? auditRes.fail_items : []
-      if (failCnt > 0) {
-        if (failItems.length > 0) {
-          for (const fi of failItems) _mPushUnique(mergedActionable, `[历史数字核验 FAIL] ${fi}`)
-        } else {
-          _mPushUnique(mergedActionable, `[历史数字核验 FAIL] 发现 ${failCnt} 项历史实数或单季差分不符，见 ${auditMdPath}`)
+      const auditRes = await _mSafeAgent(auditPrompt, {
+        agentType: 'general-purpose',
+        label: auditLabel,
+        phase: auditPhase,
+        schema: _MODEL_AUDIT_SCHEMA,
+      })
+      const auditSha = auditRes ? _mValidSha(auditRes.model_sha256) : null
+      const auditFilesOk = Boolean(
+        auditRes &&
+        _mHasPath(auditRes.files, auditJsonPath, W) &&
+        _mHasPath(auditRes.files, auditMdPath, W)
+      )
+      // 从与候选完整哈希匹配的磁盘报告读取修改回路计数，并与子任务回传及 Markdown 核对
+      const diskAudit = await _mReadAuditReportOnDisk(R, modelSha, W)
+      const diskAuditChecked = Boolean(diskAudit && diskAudit.available)
+      const diskAuditValid = Boolean(diskAuditChecked && diskAudit.ok && diskAudit.counts)
+      const childShaMismatch = Boolean(modelSha && auditSha && auditSha !== modelSha)
+
+      if (!auditRes || !auditFilesOk || childShaMismatch || (diskAuditChecked && !diskAuditValid)) {
+        auditFailedThisRound = true
+        _mPushUnique(failedStages, 'audit')
+      } else {
+        _mRemoveItem(failedStages, 'audit')
+        _mPushUnique(artifacts, auditJsonPath)
+        _mPushUnique(artifacts, auditMdPath)
+        let effFailCnt = typeof auditRes.fail_count === 'number' ? auditRes.fail_count : 0
+        let effFailItems = Array.isArray(auditRes.fail_items) ? auditRes.fail_items : []
+        let effMissingItems = Array.isArray(auditRes.missing_evidence_items) ? auditRes.missing_evidence_items : []
+        if (diskAuditChecked && diskAuditValid) {
+          const dCounts = diskAudit.counts
+          if (
+            auditRes.pass_count !== dCounts.PASS ||
+            auditRes.fail_count !== dCounts.FAIL ||
+            auditRes.missing_evidence_count !== dCounts.MISSING_EVIDENCE
+          ) {
+            log(
+              `[modeling] 数字核验子任务回传计数（PASS=${auditRes.pass_count}, FAIL=${auditRes.fail_count}, MISSING=${auditRes.missing_evidence_count}）与磁盘报告（PASS=${dCounts.PASS}, FAIL=${dCounts.FAIL}, MISSING=${dCounts.MISSING_EVIDENCE}）不一致，以磁盘报告为准`
+            )
+          }
+          effFailCnt = dCounts.FAIL
+          effFailItems = Array.isArray(diskAudit.fail_items) && diskAudit.fail_items.length
+            ? diskAudit.fail_items
+            : effFailItems
+          effMissingItems = Array.isArray(diskAudit.missing_evidence_items) && diskAudit.missing_evidence_items.length
+            ? diskAudit.missing_evidence_items
+            : effMissingItems
         }
-      }
-      if (Array.isArray(auditRes.missing_evidence_items)) {
-        for (const me of auditRes.missing_evidence_items) {
+        if (effFailCnt > 0) {
+          if (effFailItems.length > 0) {
+            for (const fi of effFailItems) _mPushUnique(mergedActionable, `[历史数字核验 FAIL] ${fi}`)
+          } else {
+            _mPushUnique(mergedActionable, `[历史数字核验 FAIL] 发现 ${effFailCnt} 项历史实数或单季差分不符，见 ${auditMdPath}`)
+          }
+        }
+        for (const me of effMissingItems) {
           _mPushUnique(openByClass.missing_evidence, `[历史数字核验 缺证据] ${me}`)
         }
       }
     }
 
-    // 阶段 5：零工具异族独立审查（dalton-model-reviewer + 驱动只读附件注入）
-    const revPhase = setPhase(fixRounds === 0 ? '模型独立审查' : `模型独立复查 ${fixRounds}`)
-    const revLabel = fixRounds === 0 ? '模型独立审查' : `模型独立复查 ${fixRounds}`
-    const revPrompt = [
-      `请作为零工具独立模型审查员，仅依据系统只读附上的材料审查 ${C}（${T}）候选模型 ${candidatePath}（sha256：${modelSha || '见账本'}，第 ${fixRounds} 轮）。`,
-      `核查驱动假设与指引自洽性、动态引用是否间接读取一致预期快照、一致预期超阈值差异理由是否有据，以及用户原始要求是否落实。`,
-      `证据不足项请记入 notes（标明缺证据），不要判为 must_fix。严格返回 JSON：{verdict, summary, must_fix, notes}。`,
-    ].join('\n')
-
-    const reviewRes = await _mSafeAgent(revPrompt, {
-      agentType: 'dalton-model-reviewer',
-      label: revLabel,
-      phase: revPhase,
-      schema: _MODEL_REVIEW_VERDICT_SCHEMA,
-      reviewDraft: candidatePath,
-      attachFiles: [reviewPackPath, checkMdPath, auditMdPath, consensusMdPath].map((p) => _mNormPath(p, W) || p),
-    })
-    if (!reviewRes || (reviewRes.verdict !== 'pass' && reviewRes.verdict !== 'revise')) {
-      reviewFailedThisRound = true
-      _mPushUnique(failedStages, 'review')
-    } else {
-      latestReviewRes = reviewRes
-      _mRemoveItem(failedStages, 'review')
-      const mfList = Array.isArray(reviewRes.must_fix) ? reviewRes.must_fix.filter((x) => typeof x === 'string' && x.trim()) : []
-      if (reviewRes.verdict === 'revise' && mfList.length > 0) {
-        for (const mf of mfList) _mPushUnique(mergedActionable, `[独立审查 must_fix] ${mf}`)
+    if (reviewEnabled) {
+      // 阶段 5：零工具异族独立审查（dalton-model-reviewer + 驱动只读附件注入）
+      const revPhase = setPhase(fixRounds === 0 ? '模型独立审查' : `模型独立复查 ${fixRounds}`)
+      const revLabel = fixRounds === 0 ? '模型独立审查' : `模型独立复查 ${fixRounds}`
+      // 派发前确认各报告属于当前候选完整哈希，旧报告或未生成报告按本轮缺证据处理，不注入给审查员
+      const candidateAttach = [reviewPackPath, checkMdPath]
+      const missingNotes = []
+      if (auditEnabled) {
+        if (!auditFailedThisRound) {
+          candidateAttach.push(auditMdPath)
+        } else {
+          missingNotes.push(`${auditMdPath}（本轮历史数字核验未完成，旧报告已排除，按本轮缺证据处理）`)
+        }
       }
-      if (Array.isArray(reviewRes.notes)) {
-        for (const nt of reviewRes.notes) {
-          if (typeof nt === 'string' && nt.trim()) {
-            _mPushUnique(openByClass.missing_evidence, `[独立审查说明] ${nt.trim()}`)
+      candidateAttach.push(consensusMdPath)
+      const attCheck = await _mVerifyReviewAttachments(candidateAttach, modelSha, W)
+      const attachList = Array.isArray(attCheck.valid_paths) ? attCheck.valid_paths : []
+      for (const sm of Array.isArray(attCheck.stale_or_missing) ? attCheck.stale_or_missing : []) {
+        if (sm && sm.path) {
+          const why = sm.reason === 'stale_model_sha256'
+            ? '盘上报告属于旧版候选而非当前候选，已排除并按本轮缺证据处理'
+            : '本轮未生成，按本轮缺证据处理'
+          missingNotes.push(`${sm.path}（${why}）`)
+        }
+      }
+      const revPromptLines = [
+        `请作为零工具独立模型审查员，仅依据系统只读附上的材料审查 ${C}（${T}）候选模型 ${candidatePath}（sha256：${modelSha || '见账本'}，第 ${fixRounds} 轮）。`,
+        `核查驱动假设与指引自洽性、动态引用是否间接读取一致预期快照、一致预期超阈值差异理由是否有据，以及用户原始要求是否落实。`,
+        `证据不足项请记入 notes（标明缺证据），不要判为 must_fix。严格返回 JSON：{verdict, summary, must_fix, notes}。`,
+      ]
+      if (missingNotes.length > 0) {
+        revPromptLines.push(`本轮缺失或已排除的旧报告（按缺证据处理）：\n${missingNotes.map((m) => `- ${m}`).join('\n')}`)
+      }
+
+      const revOpts = {
+        agentType: 'dalton-model-reviewer',
+        label: revLabel,
+        phase: revPhase,
+        schema: _MODEL_REVIEW_VERDICT_SCHEMA,
+        reviewDraft: candidatePath,
+      }
+      if (attachList.length > 0) {
+        revOpts.attachFiles = attachList
+      }
+      const reviewRes = await _mSafeAgent(revPromptLines.join('\n'), revOpts)
+      if (!reviewRes || (reviewRes.verdict !== 'pass' && reviewRes.verdict !== 'revise')) {
+        reviewFailedThisRound = true
+        _mPushUnique(failedStages, 'review')
+      } else {
+        latestReviewRes = reviewRes
+        _mRemoveItem(failedStages, 'review')
+        const mfList = Array.isArray(reviewRes.must_fix) ? reviewRes.must_fix.filter((x) => typeof x === 'string' && x.trim()) : []
+        if (reviewRes.verdict === 'revise' && mfList.length > 0) {
+          for (const mf of mfList) _mPushUnique(mergedActionable, `[独立审查 must_fix] ${mf}`)
+        }
+        if (Array.isArray(reviewRes.notes)) {
+          for (const nt of reviewRes.notes) {
+            if (typeof nt === 'string' && nt.trim()) {
+              _mPushUnique(openByClass.missing_evidence, `[独立审查说明] ${nt.trim()}`)
+            }
           }
         }
       }
     }
 
-    // 将 P1 阶段 4/5 证据、失败阶段与 review_mode 同步写入终态账本与 remaining-issues.md
-    const p1Upd = await _mUpdateP1Ledger({
-      workspaceDir: W,
-      ticker: T,
-      researchDir: R,
-      candidatePath,
-      enabledStages: ['check', 'consensus', 'audit', 'review'],
-      auditFailed: auditFailedThisRound,
-      reviewResult: latestReviewRes,
-      reviewFailed: reviewFailedThisRound,
-      reviewMode: reviewerMeta && reviewerMeta.review_mode ? reviewerMeta.review_mode : null,
-      reviewNote: reviewerMeta && reviewerMeta.review_note ? reviewerMeta.review_note : null,
-      modelingModel: reviewerMeta && reviewerMeta.modeling_model ? reviewerMeta.modeling_model : null,
-      reviewerModel: reviewerMeta && reviewerMeta.reviewer_model ? reviewerMeta.reviewer_model : null,
-      runId,
-    })
-    if (p1Upd && p1Upd.ok && p1Upd.remaining_issues_path) {
-      remainingIssuesPath = _mNormPath(p1Upd.remaining_issues_path, W) || remPath
-    } else if (auditFailedThisRound || reviewFailedThisRound) {
-      // 无主机探针时，若 P1 阶段超时失败，走短账本子任务落盘 failed_stages 与 remaining-issues.md
-      const fbP1 = await writeFallbackLedger({
+    // 仅在启用了任一 P1 阶段时同步更新 P1 账本；更新失败时写降级账本，绝不按原 P0 pass 放行
+    if (auditEnabled || reviewEnabled) {
+      p1Upd = await _mUpdateP1Ledger({
         workspaceDir: W,
-        workspaceRoot: serverRun.workspaceRoot,
         ticker: T,
         researchDir: R,
-        progressPath,
-        workflow: wfName,
-        mode: effMode,
         candidatePath,
-        baselinePath,
-        expectedModelSha: modelSha,
-        kind: 'modeling',
-        failedStages,
-        enabledStages: ['check', 'consensus', 'audit', 'review'],
+        enabledStages,
+        auditFailed: auditFailedThisRound,
+        reviewResult: latestReviewRes,
+        reviewFailed: reviewFailedThisRound,
+        reviewMode: reviewerMeta && reviewerMeta.review_mode ? reviewerMeta.review_mode : null,
+        reviewNote: reviewerMeta && reviewerMeta.review_note ? reviewerMeta.review_note : null,
+        modelingModel: reviewerMeta && reviewerMeta.modeling_model ? reviewerMeta.modeling_model : null,
+        reviewerModel: reviewerMeta && reviewerMeta.reviewer_model ? reviewerMeta.reviewer_model : null,
         runId,
-        fixRounds,
-        reason: `P1 核验或独立审查超时/失败（${failedStages.join(',')}），已保留可读候选并按带问题交付`,
-        phaseLabel: revPhase,
       })
-      if (fbP1 && fbP1.ok) {
-        for (const a of fbP1.artifacts) _mPushUnique(artifacts, a)
-        remainingIssuesPath = fbP1.remaining_issues_path || remPath
+      if (p1Upd && p1Upd.ok) {
+        if (p1Upd.remaining_issues_path) {
+          remainingIssuesPath = _mNormPath(p1Upd.remaining_issues_path, W) || remPath
+          _mPushUnique(artifacts, remainingIssuesPath)
+        }
+        if (p1Upd.review_mode || p1Upd.reviewer_model || p1Upd.modeling_model) {
+          reviewerMeta = {
+            ...(reviewerMeta || {}),
+            ...(p1Upd.review_mode ? { review_mode: p1Upd.review_mode } : {}),
+            ...(p1Upd.review_note !== undefined ? { review_note: p1Upd.review_note } : {}),
+            ...(p1Upd.modeling_model ? { modeling_model: p1Upd.modeling_model } : {}),
+            ...(p1Upd.reviewer_model ? { reviewer_model: p1Upd.reviewer_model } : {}),
+          }
+        }
+        if (Array.isArray(p1Upd.failed_stages)) {
+          for (const fs of p1Upd.failed_stages) {
+            if (fs === 'audit' || fs === 'review') _mPushUnique(failedStages, fs)
+          }
+        }
+        if (p1Upd.audit_counts && p1Upd.audit_counts.FAIL > 0 && Array.isArray(p1Upd.audit_fail_items)) {
+          for (const fi of p1Upd.audit_fail_items) {
+            _mPushUnique(mergedActionable, `[历史数字核验 FAIL] ${fi}`)
+          }
+        }
+      } else {
+        p1LedgerOk = false
+        if (auditEnabled && !failedStages.includes('audit')) _mPushUnique(failedStages, 'audit')
+        if (reviewEnabled && !failedStages.includes('review')) _mPushUnique(failedStages, 'review')
+        const fbP1 = await writeFallbackLedger({
+          workspaceDir: W,
+          workspaceRoot: serverRun.workspaceRoot,
+          ticker: T,
+          researchDir: R,
+          progressPath,
+          workflow: wfName,
+          mode: effMode,
+          candidatePath,
+          baselinePath,
+          expectedModelSha: modelSha,
+          kind: 'modeling',
+          failedStages,
+          enabledStages,
+          runId,
+          fixRounds,
+          reason: `P1 核验/独立审查或账本更新失败（${failedStages.join(',')}），已保留可读候选并写入降级账本`,
+          phaseLabel: chkPhase,
+        })
+        if (fbP1 && fbP1.ok) {
+          for (const a of fbP1.artifacts) _mPushUnique(artifacts, a)
+          remainingIssuesPath = fbP1.remaining_issues_path || remPath
+        }
       }
     }
 
     actionableIssues = mergedActionable
     openByClass.actionable = mergedActionable
     const actionableCount = mergedActionable.length
-    const p1Pass = !p1Upd || !p1Upd.final_status || p1Upd.final_status === 'pass'
+    const p1Pass = (!auditEnabled && !reviewEnabled)
+      ? true
+      : Boolean(p1LedgerOk && p1Upd && p1Upd.ok && p1Upd.final_status === 'pass')
     if (failedStages.length === 0 && actionableCount === 0 && chk.final_status === 'pass' && p1Pass) {
       finalStatus = 'pass'
       remainingIssuesPath = null
@@ -2129,8 +2320,11 @@ async function runModelingPipeline(ctx) {
         ? `--coord-map-out "${coordMapPath}"`
         : `--out "${candidatePath}" --in-place --prior-coord-map "${coordMapPath}" --coord-map-out "${coordMapPath}"`
       const fixShaArg = modelSha ? ` --expected-baseline-sha256 "${modelSha}"` : ''
+      const fixRefSources = [checkMdPath]
+      if (auditEnabled) fixRefSources.push(auditMdPath)
+      const fixReviewPhrase = reviewEnabled ? '与独立审查意见' : ''
       const fixPrompt = [
-        `根据本轮范围检查报告 ${checkMdPath}、历史数字核验报告 ${auditMdPath} 与独立审查意见，仅修复以下「本轮可修（actionable）」问题（第 ${fixRounds}/2 轮；不改动基线遗留、缺证据与不适用项）：`,
+        `根据本轮范围检查报告 ${fixRefSources.join('、')}${fixReviewPhrase}，仅修复以下「本轮可修（actionable）」问题（第 ${fixRounds}/2 轮；不改动基线遗留、缺证据与不适用项）：`,
         actionableIssues.map((it) => `- ${it}`).join('\n'),
         `操作要求（必须以当前候选 ${candidatePath} 为基础应用增量，保留前序写入的实际值、扩列与预测）：`,
         `1) 先对当前候选重新提取指纹：\`python3 .agents/skills/dalton-model/scripts/model_fingerprint.py "${candidatePath}" --ticker "${T}" --out "${fixFpPath}"\`；`,
@@ -2222,6 +2416,7 @@ async function runModelingPipeline(ctx) {
           expectedModelSha: modelSha,
           kind: 'modeling',
           failedStages,
+          enabledStages,
           runId,
           fixRounds,
           reason: fixFailReason,
@@ -2295,6 +2490,7 @@ async function runModelingPipeline(ctx) {
         expectedModelSha: modelSha,
         kind: 'modeling',
         failedStages,
+        enabledStages,
         runId,
         fixRounds,
         reason: '模型变动拆解（model-delta.md）生成超时或未产出，已保留可读候选并按带问题交付',
@@ -2392,6 +2588,10 @@ async function reviseModelForReport(ctx) {
   const extraSyncPaths = Array.isArray(ctx.extraSyncPaths) ? ctx.extraSyncPaths.filter(Boolean) : []
   const phaseLabel = ctx.phaseLabel || '修订'
   const serverRun = _mServerBoundRunContext(ctx)
+  const revAllEnabled = _mEnabledStages(ctx)
+  const auditEnabled = revAllEnabled.includes('audit')
+  const revEnabledStages = auditEnabled ? ['check', 'consensus', 'audit'] : ['check', 'consensus']
+  const revFilingPaths = _mCollectFilingPaths(ctx, null, W)
   let runId = serverRun.runId || (ctx.runId && String(ctx.runId).trim() ? String(ctx.runId).trim() : null)
   if (!runId) {
     runId = await _mReadLiveRunId(progressPath, phaseLabel)
@@ -2817,6 +3017,7 @@ async function reviseModelForReport(ctx) {
   ]
   if (runId) chkCmdParts.push(`--run-id "${runId}"`)
   if (failedStages.length) chkCmdParts.push(`--failed-stages "${failedStages.join(',')}"`)
+  if (auditEnabled) chkCmdParts.push(`--enabled-stages "${revEnabledStages.join(',')}"`)
 
   const chkPrompt = [
     `对报告联动改模已落盘的新候选 ${nextPath}（sha256：${nextSha}）执行单遍本轮范围检查（不修改模型文件）。`,
@@ -2856,6 +3057,7 @@ async function reviseModelForReport(ctx) {
       expectedModelSha: nextSha,
       kind: 'report_revision',
       failedStages,
+      enabledStages: revEnabledStages,
       runId,
       reason: '报告联动改模检查超时或未确认账本落盘，已保留已落盘新候选并补写降级账本',
       phaseLabel,
@@ -2937,25 +3139,51 @@ async function reviseModelForReport(ctx) {
   if (rem && _mHasPath(chk.files, rem, W)) _mPushUnique(arts, rem)
 
   // P1 报告联动改模历史数字核验版本衔接（§6.2 / §8.1）：
-  // 仅改动预测格时沿用上一轮已通过的 model-audit.json；改动历史实际值/拆单季衍生格时补跑一次单遍 check_model_numbers（不重开两轮修改回路）。
+  // 仅在本次运行启用了 audit 能力时执行；
+  // 逐轮从直接前轮继承已验证的 evidence_model_sha256 并绑定 coord_map；
+  // 缺映射、指纹失败、触及历史格或前轮证据失效时补跑单遍 check_model_numbers，
+  // 补核验或账本更新失败同步更新账本与返回状态。
   const revOpenIssues = Array.isArray(chk.actionable_issues) ? chk.actionable_issues.slice() : []
-  if (st === 'pass' || st === 'delivered_with_open_issues') {
-    const histProbe = await _mCheckHistTouched(nextPath, coordMapPath, T, W)
-    if (histProbe && histProbe.ok && !histProbe.touched_historical && currentModelSha) {
-      await _mUpdateP1Ledger({
+  if (auditEnabled && (st === 'pass' || st === 'delivered_with_open_issues')) {
+    const histProbe = await _mCheckHistTouched(nextPath, coordMapPath, T, W, {
+      researchDir: R,
+      expectedCandidateSha: nextSha,
+    })
+    let reuseSucceeded = false
+    if (histProbe && histProbe.ok && histProbe.can_reuse_audit && histProbe.prior_audit_sha) {
+      const p1Reuse = await _mUpdateP1Ledger({
         workspaceDir: W,
         ticker: T,
         researchDir: R,
         candidatePath: nextPath,
-        enabledStages: ['check', 'consensus', 'audit'],
+        enabledStages: revEnabledStages,
         auditFailed: false,
-        auditReusedSha: currentModelSha,
+        auditReusedSha: histProbe.prior_audit_sha,
         runId,
       })
-    } else if (histProbe && histProbe.ok && histProbe.touched_historical) {
+      if (
+        p1Reuse &&
+        p1Reuse.ok &&
+        !(Array.isArray(p1Reuse.failed_stages) && p1Reuse.failed_stages.includes('audit'))
+      ) {
+        reuseSucceeded = true
+        if (p1Reuse.final_status === 'delivered_with_open_issues') {
+          st = 'delivered_with_open_issues'
+        }
+        if (p1Reuse.remaining_issues_path) {
+          rem = _mNormPath(p1Reuse.remaining_issues_path, W) || remPath
+          _mPushUnique(arts, rem)
+        }
+      }
+    }
+
+    if (!reuseSucceeded) {
+      const revFilingArg = revFilingPaths.length
+        ? `, filing_paths=${JSON.stringify(revFilingPaths)}`
+        : ''
       const revAuditPrompt = [
-        `报告联动改模触及历史实际值或拆单季衍生格，请对新候选 ${nextPath}（sha256：${nextSha}）补跑一次单遍历史披露数字核验（不修改模型文件）：`,
-        `调用服务端工具 \`check_model_numbers(model_path="${nextPath}", ticker="${T}", research_dir="${R}", coord_map_path="${coordMapPath}", mode="${effMode}")\`。`,
+        `报告联动改模触及历史实际值、缺有效坐标映射或前轮核验证据已失效，请对新候选 ${nextPath}（sha256：${nextSha}）补跑一次单遍历史披露数字核验（不修改模型文件）：`,
+        `调用服务端工具 \`check_model_numbers(model_path="${nextPath}", ticker="${T}", research_dir="${R}", coord_map_path="${coordMapPath}", mode="${effMode}"${revFilingArg})\`。`,
         `严格按工具返回 JSON 回传：files（含 ${auditJsonPath} 与 ${auditMdPath}）、summary、audit_json_path、audit_md_path、model_sha256、pass_count、fail_count、missing_evidence_count、fail_items、missing_evidence_items。`,
       ].join('\n')
       const revAuditRes = await _mSafeAgent(revAuditPrompt, {
@@ -2965,11 +3193,15 @@ async function reviseModelForReport(ctx) {
         schema: _MODEL_AUDIT_SCHEMA,
       })
       const revAuditSha = revAuditRes ? _mValidSha(revAuditRes.model_sha256) : null
+      const revDiskAudit = await _mReadAuditReportOnDisk(R, nextSha, W)
+      const revDiskChecked = Boolean(revDiskAudit && revDiskAudit.available)
+      const revDiskValid = Boolean(revDiskChecked && revDiskAudit.ok && revDiskAudit.counts)
       const revAuditOk = Boolean(
         revAuditRes &&
         _mHasPath(revAuditRes.files, auditJsonPath, W) &&
         _mHasPath(revAuditRes.files, auditMdPath, W) &&
-        (!nextSha || !revAuditSha || revAuditSha === nextSha)
+        (!nextSha || !revAuditSha || revAuditSha === nextSha) &&
+        (!revDiskChecked || revDiskValid)
       )
       if (!revAuditOk) {
         _mPushUnique(failedStages, 'audit')
@@ -2979,7 +3211,7 @@ async function reviseModelForReport(ctx) {
           ticker: T,
           researchDir: R,
           candidatePath: nextPath,
-          enabledStages: ['check', 'consensus', 'audit'],
+          enabledStages: revEnabledStages,
           auditFailed: true,
           runId,
         })
@@ -3000,9 +3232,9 @@ async function reviseModelForReport(ctx) {
             expectedModelSha: nextSha,
             kind: 'report_revision',
             failedStages,
-            enabledStages: ['check', 'consensus', 'audit'],
+            enabledStages: revEnabledStages,
             runId,
-            reason: '报告联动改模触及历史格但补跑历史数字核验超时，已保留新候选并补写降级账本',
+            reason: '报告联动改模补跑历史数字核验超时或失败，已保留新候选并补写降级账本',
             phaseLabel,
           })
           if (fbAud && fbAud.ok) {
@@ -3013,9 +3245,15 @@ async function reviseModelForReport(ctx) {
       } else {
         _mPushUnique(arts, auditJsonPath)
         _mPushUnique(arts, auditMdPath)
-        if (revAuditRes.fail_count > 0) {
+        const effRevFailCnt = revDiskChecked && revDiskValid
+          ? revDiskAudit.counts.FAIL
+          : (typeof revAuditRes.fail_count === 'number' ? revAuditRes.fail_count : 0)
+        const effRevFailItems = revDiskChecked && revDiskValid && Array.isArray(revDiskAudit.fail_items) && revDiskAudit.fail_items.length
+          ? revDiskAudit.fail_items
+          : (Array.isArray(revAuditRes.fail_items) ? revAuditRes.fail_items : [])
+        if (effRevFailCnt > 0) {
           st = 'delivered_with_open_issues'
-          for (const fi of Array.isArray(revAuditRes.fail_items) ? revAuditRes.fail_items : []) {
+          for (const fi of effRevFailItems) {
             _mPushUnique(revOpenIssues, `[历史数字核验 FAIL] ${fi}`)
           }
         }
@@ -3024,13 +3262,47 @@ async function reviseModelForReport(ctx) {
           ticker: T,
           researchDir: R,
           candidatePath: nextPath,
-          enabledStages: ['check', 'consensus', 'audit'],
+          enabledStages: revEnabledStages,
           auditFailed: false,
           runId,
         })
-        if (p1RevOk && p1RevOk.ok && p1RevOk.remaining_issues_path) {
-          rem = _mNormPath(p1RevOk.remaining_issues_path, W) || remPath
-          _mPushUnique(arts, rem)
+        if (p1RevOk && p1RevOk.ok) {
+          if (p1RevOk.final_status === 'delivered_with_open_issues') {
+            st = 'delivered_with_open_issues'
+          }
+          if (Array.isArray(p1RevOk.failed_stages) && p1RevOk.failed_stages.includes('audit')) {
+            _mPushUnique(failedStages, 'audit')
+            st = 'delivered_with_open_issues'
+          }
+          if (p1RevOk.remaining_issues_path) {
+            rem = _mNormPath(p1RevOk.remaining_issues_path, W) || remPath
+            _mPushUnique(arts, rem)
+          }
+        } else {
+          _mPushUnique(failedStages, 'audit')
+          st = 'delivered_with_open_issues'
+          const fbRevP1 = await writeFallbackLedger({
+            workspaceDir: W,
+            workspaceRoot: serverRun.workspaceRoot,
+            ticker: T,
+            researchDir: R,
+            progressPath,
+            workflow: wfName,
+            mode: effMode,
+            candidatePath: nextPath,
+            baselinePath: currentModelPath,
+            expectedModelSha: nextSha,
+            kind: 'report_revision',
+            failedStages,
+            enabledStages: revEnabledStages,
+            runId,
+            reason: '报告联动改模补核验后账本更新失败，已补写降级账本',
+            phaseLabel,
+          })
+          if (fbRevP1 && fbRevP1.ok) {
+            rem = fbRevP1.remaining_issues_path || remPath
+            for (const a of fbRevP1.artifacts) _mPushUnique(arts, a)
+          }
         }
       }
     }

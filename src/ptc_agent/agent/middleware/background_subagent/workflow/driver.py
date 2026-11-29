@@ -187,6 +187,12 @@ class _ChildRun:
     # DALTON-HOOK(workflow-attach-files): read-only workspace files injected
     # into the child prompt with SHA-256 digests and truncation metadata.
     attached_files: list[dict[str, Any]] = field(default_factory=list)
+    # DALTON-HOOK(subagent-quota-fallback): tracks whether this child already
+    # spent its single allowed $0 subscription-pool model switch (pre-dispatch or runtime).
+    quota_fallback_used: bool = False
+    # DALTON-HOOK(subagent-cross-family-reviewer): actual effective model name
+    # that executed this child (reflects any pre-dispatch/runtime fallback or override).
+    actual_model: str | None = None
 
     @property
     def duration_s(self) -> float:
@@ -280,12 +286,8 @@ async def _inject_attached_files(
         caps.max_prompt_chars - len(raw_prompt) - schema_overhead - _ATTACH_RETRY_RESERVE_CHARS,
     )
 
-    digests: dict[str, str | None] = {}
-    try:
-        digests = await digest_paths(backend, attach_files)
-    except Exception:
-        digests = {p: None for p in attach_files}
-
+    # Single-read invariant: read each attached file ONCE and derive both its
+    # SHA-256 digest and its (optionally truncated) injected body from that exact read.
     loaded: list[dict[str, Any]] = []
     for path in attach_files:
         text: str | None = None
@@ -305,7 +307,7 @@ async def _inject_attached_files(
                 }
             )
         else:
-            sha = digests.get(path) or hashlib.sha256(text.encode("utf-8")).hexdigest()
+            sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
             is_review_pack = posixpath.basename(path) == "model-review-pack.md"
             loaded.append(
                 {
@@ -508,11 +510,85 @@ class WorkflowDriver:
         # DALTON-HOOK(modeling-error-class): remember the most recent child error
         # by label so workflow scripts can classify real failure causes accurately.
         self._last_child_error_by_label: dict[str, dict[str, Any]] = {}
+        # DALTON-HOOK(subagent-cross-family-reviewer): track the actual model that
+        # wrote the latest candidate workbook and the actual model that completed
+        # the latest independent model review.
+        self._last_modeling_writer_model: str | None = None
+        self._latest_model_reviewer_meta: dict[str, Any] | None = None
+
+    def _resolve_modeling_enabled_stages(self) -> list[str]:
+        # DALTON-HOOK(dalton-tools): enable P1 modeling stages strictly based on
+        # server-mounted `check_model_numbers` tool and compiled `dalton-model-reviewer`.
+        stages = ["check", "consensus"]
+        subagent_tools = getattr(self.spec.dispatcher, "subagent_tools", None)
+        if isinstance(subagent_tools, dict):
+            gp_tools = subagent_tools.get("general-purpose") or ()
+            if "check_model_numbers" in gp_tools:
+                stages.append("audit")
+        subagent_types = getattr(self.spec.dispatcher, "subagent_types", None) or ()
+        if "dalton-model-reviewer" in subagent_types:
+            stages.append("review")
+        return stages
+
+    def _actual_child_model(self, subagent_type: str, task: BackgroundTask | None) -> str | None:
+        # DALTON-HOOK(subagent-cross-family-reviewer): read the actual executed model
+        # (including any pre-dispatch/runtime fallback or override) for a child task.
+        runs_on = getattr(task, "runs_on", None) if task is not None else None
+        if runs_on is not None:
+            if isinstance(runs_on, dict):
+                rn = str(runs_on.get("name") or runs_on.get("id") or "").strip()
+                if rn:
+                    return rn
+            else:
+                rn = str(getattr(runs_on, "name", "") or "").strip()
+                if rn:
+                    return rn
+        mw = getattr(self.spec.dispatcher, "middleware", None)
+        name_for = getattr(mw, "model_name_for", None) if mw is not None else None
+        if callable(name_for):
+            nm = str(name_for(subagent_type) or "").strip()
+            if nm:
+                return nm
+        return None
+
+    @staticmethod
+    def _compute_reviewer_meta(
+        modeling_model: str | None,
+        reviewer_model: str | None,
+    ) -> dict[str, Any] | None:
+        m_mod = str(modeling_model or "").strip()
+        r_mod = str(reviewer_model or "").strip()
+        if not m_mod and not r_mod:
+            return None
+        from src.dalton.llm.role_policy import family_of
+
+        mod_fam = family_of(m_mod) if m_mod else "unknown"
+        rev_fam = family_of(r_mod) if r_mod else "unknown"
+        is_cross = (
+            bool(m_mod and r_mod)
+            and mod_fam != "unknown"
+            and rev_fam != "unknown"
+            and mod_fam != rev_fam
+        )
+        return {
+            "modeling_model": m_mod or None,
+            "modeling_family": mod_fam,
+            "reviewer_model": r_mod or None,
+            "reviewer_family": rev_fam,
+            "review_mode": "cross_family" if is_cross else "same_family_fallback",
+            "review_note": (
+                None
+                if is_cross
+                else f"未能异族审查（建模模型 {m_mod or '未知'} 与审查模型 {r_mod or '未知'} 同家族或未能判定异族）"
+            ),
+        }
 
     def _resolve_model_reviewer_meta(self) -> dict[str, Any] | None:
         # DALTON-HOOK(subagent-cross-family-reviewer): inspect live modeling vs
         # dalton-model-reviewer models so the workflow ledger records accurate
         # review_mode ("cross_family" vs "same_family_fallback" with "未能异族审查").
+        if self._latest_model_reviewer_meta is not None:
+            return dict(self._latest_model_reviewer_meta)
         try:
             mw = getattr(self.spec.dispatcher, "middleware", None)
             if mw is None:
@@ -520,33 +596,71 @@ class WorkflowDriver:
             name_for = getattr(mw, "model_name_for", None)
             if not callable(name_for):
                 return None
-            modeling_model = str(name_for("general-purpose") or "").strip()
-            reviewer_model = str(name_for("dalton-model-reviewer") or "").strip()
-            if not modeling_model and not reviewer_model:
-                return None
-            from src.dalton.llm.role_policy import family_of
-
-            mod_fam = family_of(modeling_model) if modeling_model else "unknown"
-            rev_fam = family_of(reviewer_model) if reviewer_model else "unknown"
-            is_cross = (
-                bool(modeling_model and reviewer_model)
-                and mod_fam != "unknown"
-                and rev_fam != "unknown"
-                and mod_fam != rev_fam
+            modeling_model = (
+                self._last_modeling_writer_model
+                or str(name_for("general-purpose") or "").strip()
             )
-            return {
-                "modeling_model": modeling_model or None,
-                "modeling_family": mod_fam,
-                "reviewer_model": reviewer_model or None,
-                "reviewer_family": rev_fam,
-                "review_mode": "cross_family" if is_cross else "same_family_fallback",
-                "review_note": (
-                    None
-                    if is_cross
-                    else f"未能异族审查（建模模型 {modeling_model or '未知'} 与审查模型 {reviewer_model or '未知'} 同家族或未能判定异族）"
-                ),
-            }
+            reviewer_model = str(name_for("dalton-model-reviewer") or "").strip()
+            return self._compute_reviewer_meta(modeling_model, reviewer_model)
         except Exception:
+            return None
+
+    async def _pick_dynamic_model_reviewer(
+        self,
+        actual_modeling_model: str,
+    ) -> Any:
+        # DALTON-HOOK(subagent-cross-family-reviewer): when the modeling writer
+        # child actually ran on a different model than configured (e.g. after a
+        # quota fallback into the default reviewer's family), pick a verified
+        # available cross-family (or same-family other) TaskModel at dispatch time.
+        try:
+            mw = getattr(self.spec.dispatcher, "middleware", None)
+            if mw is None:
+                return None
+            task_models = getattr(mw, "task_models", None)
+            if task_models is None or not callable(getattr(task_models, "resolve", None)):
+                return None
+            from ptc_agent.agent.middleware.model_resilience import check_oauth_quota_cooldown
+            from ptc_agent.config.agent import TaskAsk, TaskModelRefused
+            from src.server.services.llm.subagents import (
+                select_verified_model_reviewer_candidate,
+            )
+
+            raw_user = (self.spec.base_configurable or {}).get("user_id")
+            user_id = str(raw_user).strip() or None if raw_user is not None else None
+            model_pref = getattr(task_models, "_model_pref", None) or {}
+            policy = getattr(task_models, "_policy", None)
+
+            async def _verify_cand(cand_name: str) -> Any:
+                resolved = await task_models.resolve(
+                    TaskAsk(model=cand_name), "dalton-model-reviewer"
+                )
+                if resolved is None or isinstance(resolved, TaskModelRefused):
+                    return None
+                if getattr(resolved, "client", None) is not None:
+                    cd = await check_oauth_quota_cooldown(
+                        resolved.client, model_name=resolved.name, user_id=user_id
+                    )
+                    if cd:
+                        return None
+                return resolved
+
+            _chosen, verified_tm, _meta = await select_verified_model_reviewer_candidate(
+                actual_modeling_model,
+                user_id=user_id,
+                model_pref=model_pref if isinstance(model_pref, dict) else {},
+                policy=policy,
+                verify_candidate=_verify_cand,
+            )
+            if verified_tm is not None and not isinstance(verified_tm, bool):
+                return verified_tm
+            return None
+        except Exception as exc:
+            logger.debug(
+                "[workflow] dynamic model reviewer selection skipped",
+                modeling_model=actual_modeling_model,
+                error=str(exc),
+            )
             return None
 
     def _start_modeling_lock_heartbeat(self) -> None:
@@ -672,8 +786,9 @@ class WorkflowDriver:
                     self._start_modeling_lock_heartbeat()
                     ws_root = getattr(self.spec.backend, "workspace_dir", None)
                     # DALTON-HOOK(subagent-cross-family-reviewer): derive live
-                    # modeling vs model-reviewer model metadata for ledger honesty.
+                    # modeling vs model-reviewer model metadata and enabled P1 stages.
                     reviewer_meta = self._resolve_model_reviewer_meta()
+                    modeling_enabled_stages = self._resolve_modeling_enabled_stages()
                     script_args = bind_script_run_context(
                         self.spec.script_args,
                         run_id=self.wf_task_id,
@@ -685,6 +800,7 @@ class WorkflowDriver:
                             else None
                         ),
                         model_reviewer_meta=reviewer_meta,
+                        modeling_enabled_stages=modeling_enabled_stages,
                     )
                     script_task = asyncio.create_task(
                         run_workflow_script(
@@ -910,6 +1026,17 @@ class WorkflowDriver:
         from src.dalton.workflows.modeling_probe import probe_model_candidate
 
         raw_spec = dict(spec or {})
+        if (
+            raw_spec.get("action") == "update_p1"
+            and self._latest_model_reviewer_meta is not None
+        ):
+            # DALTON-HOOK(subagent-cross-family-reviewer): stamp the actual runtime
+            # writer and reviewer models onto update_p1 instead of stale startup config.
+            live_rm = self._latest_model_reviewer_meta
+            raw_spec["modeling_model"] = live_rm.get("modeling_model")
+            raw_spec["reviewer_model"] = live_rm.get("reviewer_model")
+            raw_spec["review_mode"] = live_rm.get("review_mode")
+            raw_spec["review_note"] = live_rm.get("review_note")
         if raw_spec.get("require_receipt", True) or raw_spec.get("ledger_path"):
             raw_spec["expected_run_id"] = self.wf_task_id
             raw_spec["bound_run_dir"] = self.base_rel
@@ -1006,6 +1133,36 @@ class WorkflowDriver:
         self._dispatched += 1
         self._journal.dispatched = self._dispatched
 
+        # DALTON-HOOK(subagent-cross-family-reviewer): when dispatching
+        # dalton-model-reviewer, pick a verified-available model from a different
+        # family than the ACTUAL model that wrote the current candidate workbook.
+        initial_model_override: Any = None
+        eff_modeling_for_review: str | None = None
+        if rec["subagent_type"] == "dalton-model-reviewer":
+            mw_for_rev = getattr(self.spec.dispatcher, "middleware", None)
+            name_for_rev = getattr(mw_for_rev, "model_name_for", None) if mw_for_rev is not None else None
+            eff_modeling_for_review = self._last_modeling_writer_model or (
+                str(name_for_rev("general-purpose") or "").strip() if callable(name_for_rev) else ""
+            ) or None
+            default_rev_name = (
+                str(name_for_rev("dalton-model-reviewer") or "").strip() if callable(name_for_rev) else ""
+            )
+            if eff_modeling_for_review:
+                from src.dalton.llm.role_policy import family_of
+
+                m_fam = family_of(eff_modeling_for_review)
+                r_fam = family_of(default_rev_name) if default_rev_name else "unknown"
+                if (
+                    not default_rev_name
+                    or default_rev_name == eff_modeling_for_review
+                    or m_fam == "unknown"
+                    or r_fam == "unknown"
+                    or m_fam == r_fam
+                ):
+                    initial_model_override = await self._pick_dynamic_model_reviewer(
+                        eff_modeling_for_review
+                    )
+
         child = await self._dispatch_child(
             seq=seq,
             rec=rec,
@@ -1014,17 +1171,19 @@ class WorkflowDriver:
             phase=phase,
             schema=schema,
             check_files=rec["check_files"],
+            model_override=initial_model_override,
+            allow_quota_fallback=True,
         )
 
         # DALTON-HOOK(subagent-quota-fallback): when a workflow child fails due
         # to subscription quota cooldown, retry ONCE on the next usable model
-        # from the authorized $0 subscription pool (reusing lane 104's pool
-        # selection and cooldown probing); if that retry still fails or no pool
-        # model is available, fall through to existing degradation handling.
+        # from the authorized $0 subscription pool — sharing that single switch
+        # budget with pre-dispatch quota fallback (`child.quota_fallback_used`).
         if (
             child.status != "ok"
             and child.status != "invalid_schema"
             and not child.partial_artifacts
+            and not child.quota_fallback_used
             and not self._cap_reached()
         ):
             retry_model = await self._pick_subscription_quota_retry_model(
@@ -1045,7 +1204,30 @@ class WorkflowDriver:
                     schema=schema,
                     check_files=rec["check_files"],
                     model_override=retry_model,
+                    allow_quota_fallback=False,
                 )
+                child.quota_fallback_used = True
+
+        # DALTON-HOOK(subagent-cross-family-reviewer): record the actual model
+        # that wrote the latest candidate workbook or completed independent review.
+        if child.status == "ok" and not child.partial_artifacts:
+            if rec["subagent_type"] == "dalton-model-reviewer":
+                actual_rev = child.actual_model
+                if eff_modeling_for_review or actual_rev:
+                    self._latest_model_reviewer_meta = self._compute_reviewer_meta(
+                        eff_modeling_for_review, actual_rev
+                    )
+            elif rec["subagent_type"] == "general-purpose" and child.actual_model:
+                is_writer_label = (
+                    label in ("建模与扩列", "建模与一致预期对照", "模型构建与落盘", "模型联动修订")
+                    or label.startswith("模型修改 ")
+                )
+                is_writer_result = isinstance(child.parsed, dict) and bool(
+                    child.parsed.get("candidate_path")
+                    or (child.parsed.get("changed") is True and child.parsed.get("model_path"))
+                )
+                if is_writer_label or is_writer_result:
+                    self._last_modeling_writer_model = child.actual_model
 
         if schema is None:
             # DALTON-HOOK(workflow-journal): `engine_safe` guards the engine
@@ -1085,7 +1267,27 @@ class WorkflowDriver:
             phase=phase,
             schema=schema,
             check_files=rec["check_files"],
+            model_override=initial_model_override,
+            allow_quota_fallback=not child.quota_fallback_used,
         )
+        if retry.status == "ok" and not retry.partial_artifacts:
+            if rec["subagent_type"] == "dalton-model-reviewer":
+                actual_rev = retry.actual_model
+                if eff_modeling_for_review or actual_rev:
+                    self._latest_model_reviewer_meta = self._compute_reviewer_meta(
+                        eff_modeling_for_review, actual_rev
+                    )
+            elif rec["subagent_type"] == "general-purpose" and retry.actual_model:
+                is_writer_label = (
+                    label in ("建模与扩列", "建模与一致预期对照", "模型构建与落盘", "模型联动修订")
+                    or label.startswith("模型修改 ")
+                )
+                is_writer_result = isinstance(retry.parsed, dict) and bool(
+                    retry.parsed.get("candidate_path")
+                    or (retry.parsed.get("changed") is True and retry.parsed.get("model_path"))
+                )
+                if is_writer_label or is_writer_result:
+                    self._last_modeling_writer_model = retry.actual_model
         # DALTON-HOOK(workflow-journal): the retry inherits the partial gate
         # too — a redispatch whose artifacts are still missing still hands
         # the script null.
@@ -1171,6 +1373,7 @@ class WorkflowDriver:
         schema: dict[str, Any] | None,
         check_files: bool,
         model_override: Any = None,  # DALTON-HOOK(subagent-quota-fallback)
+        allow_quota_fallback: bool = True,  # DALTON-HOOK(subagent-quota-fallback)
     ) -> _ChildRun:
         sem = self._sem
         if sem is None:
@@ -1235,29 +1438,44 @@ class WorkflowDriver:
                 # Children carry the LAUNCHING turn's run stamp — the same
                 # stamp a Task-tool subagent of that turn would get — so the
                 # standard turn collector claims, drains, and bills them.
-                run.task = await self.spec.dispatcher.dispatch(
-                    subagent_type=rec["subagent_type"],
-                    description=label,
-                    prompt=prompt,
-                    run_id=self.spec.run_task.spawned_run_id,
-                    owner_task_id=self.wf_task_id,
-                    base_configurable=self.spec.base_configurable,
-                    time_limit=self._child_time_limit(),
+                import inspect as _inspect
+
+                _disp_kwargs: dict[str, Any] = {
+                    "subagent_type": rec["subagent_type"],
+                    "description": label,
+                    "prompt": prompt,
+                    "run_id": self.spec.run_task.spawned_run_id,
+                    "owner_task_id": self.wf_task_id,
+                    "base_configurable": self.spec.base_configurable,
+                    "time_limit": self._child_time_limit(),
+                }
+                if self.spec.run_task.task_run_id:
                     # DALTON-HOOK(budget): link workflow child runs to this
                     # driver's task_run_id in subagent_runs.replay_facts.
-                    **(
-                        {"workflow_driver_run_id": self.spec.run_task.task_run_id}
-                        if self.spec.run_task.task_run_id
-                        else {}
-                    ),
-                    # DALTON-HOOK(subagent-quota-fallback): forward one-shot
-                    # subscription-pool retry model override only when set.
-                    **(
-                        {"model_override": model_override}
-                        if model_override is not None
-                        else {}
-                    ),
+                    _disp_kwargs["workflow_driver_run_id"] = self.spec.run_task.task_run_id
+                try:
+                    _disp_params = _inspect.signature(self.spec.dispatcher.dispatch).parameters
+                    _has_varkw = any(
+                        p.kind == _inspect.Parameter.VAR_KEYWORD
+                        for p in _disp_params.values()
+                    )
+                except (TypeError, ValueError):
+                    _disp_params = {}
+                    _has_varkw = False
+                # DALTON-HOOK(subagent-quota-fallback): enforce $0 subscription-pool-only
+                # fallback and single-switch budget on workflow children.
+                if model_override is not None and (_has_varkw or "model_override" in _disp_params):
+                    _disp_kwargs["model_override"] = model_override
+                if _has_varkw or "subscription_pool_only" in _disp_params:
+                    _disp_kwargs["subscription_pool_only"] = True
+                if _has_varkw or "allow_quota_fallback" in _disp_params:
+                    _disp_kwargs["allow_quota_fallback"] = allow_quota_fallback
+
+                run.task = await self.spec.dispatcher.dispatch(**_disp_kwargs)
+                run.quota_fallback_used = bool(
+                    getattr(run.task, "quota_fallback_used", False)
                 )
+                run.actual_model = self._actual_child_model(rec["subagent_type"], run.task)
                 await self._emitter.emit(
                     "child_started",
                     seq=seq,

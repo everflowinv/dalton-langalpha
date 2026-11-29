@@ -1070,9 +1070,6 @@ async def resolve_llm_config(
     demote_clientless(config, role=role, slot=slot)
     config.runs_on = card_model(model_pref, config.llm_client, selection.effective_model)
     if slot == "primary":
-        config.subagent_models = subagent_models(
-            config, model_pref, selection.effective_model, role=role,
-        )
         # DALTON-HOOK(antigravity-series): pass policy to TaskModelGate for final variant admission.
         config.task_models = TaskModelGate(
             config, user_id=user_id, workspace_id=workspace_id, thread_id=thread_id,
@@ -1080,6 +1077,64 @@ async def resolve_llm_config(
             turn_model=selection.effective_model,
             plan_exempt=plan_exempt_models(base_config.llm, "primary"),
             policy=policy,
+        )
+        # DALTON-HOOK(subagent-cross-family-reviewer): if the preferred model for
+        # `dalton-model-reviewer` failed client construction (demoted to Inherit)
+        # or `general-purpose` was demoted onto a different model, walk remaining
+        # candidates through TaskModelGate to bind the next verified-available model.
+        if (
+            config.subagents.resolved is not None
+            and "dalton-model-reviewer" in config.subagents.resolved.enabled
+        ):
+            _rev_defn = config.subagents.resolved.definitions.get("dalton-model-reviewer")
+            _rev_key = "subagent:dalton-model-reviewer"
+            if (
+                _rev_defn is not None
+                and role in _rev_defn.roles
+                and _rev_key not in config.subsidiary_llm_clients
+            ):
+                from ptc_agent.config.agent import TaskAsk, TaskModelRefused
+                from .subagents import select_verified_model_reviewer_candidate
+
+                _gp_client = config.subsidiary_llm_clients.get("subagent:general-purpose")
+                _gp_defn = config.subagents.resolved.definitions.get("general-purpose")
+                _eff_gp_model = (
+                    (card_model(model_pref, _gp_client, (_gp_defn.model if _gp_defn else None) or selection.effective_model) or {}).get("id")
+                    if _gp_client is not None
+                    else ((_gp_defn.model if _gp_defn and _gp_defn.model else None) or selection.effective_model)
+                )
+
+                async def _verify_via_gate(cand_name: str) -> Any:
+                    resolved_tm = await config.task_models.resolve(
+                        TaskAsk(model=cand_name), "dalton-model-reviewer"
+                    )
+                    if resolved_tm is None or isinstance(resolved_tm, TaskModelRefused):
+                        return None
+                    return resolved_tm
+
+                _chosen_rev, _verified_tm, _ = await select_verified_model_reviewer_candidate(
+                    _eff_gp_model,
+                    user_id=user_id,
+                    model_pref=model_pref,
+                    policy=policy,
+                    verify_candidate=_verify_via_gate,
+                )
+                if (
+                    _chosen_rev
+                    and _verified_tm is not None
+                    and not isinstance(_verified_tm, bool)
+                    and getattr(_verified_tm, "client", None) is not None
+                ):
+                    config.subsidiary_llm_clients[_rev_key] = _verified_tm.client
+                    if getattr(_verified_tm, "guidance", None):
+                        config.role_prompt_guidance[_rev_key] = _verified_tm.guidance
+                    _defs = dict(config.subagents.resolved.definitions)
+                    _defs["dalton-model-reviewer"] = replace(_rev_defn, model=_chosen_rev)
+                    config.subagents.resolved = replace(
+                        config.subagents.resolved, definitions=_defs
+                    )
+        config.subagent_models = subagent_models(
+            config, model_pref, selection.effective_model, role=role,
         )
 
     return config
