@@ -101,5 +101,5 @@ macOS 宿主机靠 `launchd` 运行 14 项常驻与定时服务，承担脱离�
 
 - **数据库与缓存**：`dalton-postgres:18-pgvector`（pgvector 向量检索）、Redis（SSE 缓冲与并发协调）、MinIO（`storage` profile，Chainguard 镜像，只绑 `127.0.0.1:9000` 供语音转写和聊天大文件使用，及 `127.0.0.1:9001` 管理控制台）。
 - **认证与反向代理**：Supabase Auth（`DALTON_AUTH_MODE=supabase` 线上认证与邀请流）、Caddy `edge`（`caddy:2.9.1-alpine`，托管 `./web/dist` 应用与 `/help/` 静态用户手册并反代后端）和 Tailscale Funnel（宿主机 `:8443` 对外转到 Caddy `127.0.0.1:8088`）。
-- **金融数据源与 AI 模型**：`ginlix-data`、Tushare、yfinance、FMP、akshare、SEC EDGAR（`dalton_sec`）、腾讯/东方财富/港交所/深交所港股通公开接口、AlphaEngine（走宿主机桥接）、Google Gemini（`gemini_grounding` 与 `gemini-*` 模型）、xAI（`x_search_direct` 与 `grok-*`），以及按团队 OAuth 或 API Key 接入的 Anthropic/OpenAI/Meta Muse/DeepSeek/Zhipu 等。
+- **金融数据源与 AI 模型**：`langalpha-data`、Tushare、yfinance、FMP、akshare、SEC EDGAR（`dalton_sec`）、腾讯/东方财富/港交所/深交所港股通公开接口、AlphaEngine（走宿主机桥接）、Google Gemini（`gemini_grounding` 与 `gemini-*` 模型）、xAI（`x_search_direct` 与 `grok-*`），以及按团队 OAuth 或 API Key 接入的 Anthropic/OpenAI/Meta Muse/DeepSeek/Zhipu 等。
 - **团队协同与渠道**：飞书开放平台（卡片、群聊、飞书文档授权与系统告警）、Discord、微信 iLink，以及用来做异地灾备的 GitHub 私有仓库和 Google Drive（`rclone`）。

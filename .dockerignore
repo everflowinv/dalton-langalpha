@@ -49,3 +49,5 @@ web/*-preview.html
 # DALTON-HOOK(standalone-core): exclude macOS AppleDouble and Finder metadata from Docker build contexts (including docs-site)
 **/._*
 **/.DS_Store
+# DALTON-HOOK(standalone-core): exclude local upgrade snapshots (which retain 0600 .env copies for rollback) from Docker build contexts
+.upgrade-backup/

@@ -78,7 +78,7 @@ export function extractSelectedPriceTradeTsMs(
     return regularAsOf;
   }
 
-  const isGinlix = quote.source === 'ginlix-data';
+  const isGinlix = quote.source === 'langalpha-data' || quote.source === 'ginlix-data';
   if (isGinlix) {
     const lastTradeAt = parsePriceTimestampMs(quote.last_trade_at ?? record.last_trade_at);
     const lastTradePrice =
@@ -153,7 +153,7 @@ function quotePriceCandidateForCache(row: QuoteRow): PricedCandidate {
     const extTradeTs =
       parsePriceTimestampMs(row.live_tick_at) ??
       parsePriceTimestampMs(row.last_trade_at ?? record.last_trade_at) ??
-      (row.source === 'ginlix-data' ? null : parsePriceTimestampMs(row.as_of));
+      (row.source === 'langalpha-data' || row.source === 'ginlix-data' ? null : parsePriceTimestampMs(row.as_of));
     return {
       price: lastMin,
       tradeTsMs: extTradeTs,

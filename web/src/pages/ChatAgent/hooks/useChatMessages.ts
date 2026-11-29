@@ -1391,7 +1391,7 @@ export function useChatMessages(
         if (!steer?.steeringDelivered) next = next.filter((m) => m.id !== steerId);
         if (lost) next = next.filter((m) => m !== lost.m);
       } else if (lost) {
-        const back: Steer = { ...lost.m, steering: true };
+        const back: Steer = { ...lost.m, steering: true, steerAccepted: true };
         delete back.queueError;
         delete back.queueRefused;
         next = prev.flatMap((m, i) => (i === lost.i ? [back] : m.id === steerId ? [] : [m]));
@@ -1400,7 +1400,13 @@ export function useChatMessages(
         dropped = lost.m.queueError;
         held = next.some((m) => asSteer(m)?.queueError === dropped);
       }
-      return next;
+      // The server holds the message under this key, so whichever bubble
+      // still waits for it can be sent now.
+      const unmarked = (m: ChatMessage) => {
+        const copy = asSteer(m);
+        return !!copy && copy.requestKey === requestKey && !!copy.steering && !copy.steerAccepted;
+      };
+      return next.some(unmarked) ? next.map((m) => (unmarked(m) ? { ...m, steerAccepted: true } : m)) : next;
     });
     if (dropped !== null && !held) {
       setMessageError((prev) => (prev === dropped ? null : prev));
@@ -1441,7 +1447,7 @@ export function useChatMessages(
       if (m.unadmitted && tries.has(prev[i + 1]?.id as string)) return [];
       if (m.id !== send.userId) return [m];
       text = String(m.content ?? '');
-      const steer: UserMessage = { ...m, steering: true, steeredRunId: runId, requestKey: send.requestKey };
+      const steer: UserMessage = { ...m, steering: true, steeredRunId: runId, requestKey: send.requestKey, steerAccepted: true };
       delete steer.unadmitted;
       return [steer];
     }));
@@ -1658,7 +1664,7 @@ export function useChatMessages(
         if (ok && pendingKeys.size > 0) {
           const listed = (m: ChatMessage) => m.role === 'user' && !m.isHistory && !!(m as { steering?: boolean }).steering
             && pendingKeys.has((m as { requestKey?: string }).requestKey ?? '');
-          setMessages((prev) => (prev.some(listed) ? prev.map((m) => (listed(m) ? { ...m, isHistory: true } : m)) : prev));
+          setMessages((prev) => (prev.some(listed) ? prev.map((m) => (listed(m) ? { ...m, isHistory: true, steerAccepted: true } : m)) : prev));
         }
         // The steers an errored turn left on the server wait under it for the
         // next turn, which reads them and delivers them by their keys, and so
@@ -1685,6 +1691,7 @@ export function useChatMessages(
                   isStreaming: false,
                   isHistory: true,
                   steering: true,
+                  steerAccepted: true,
                   ...(turn !== null && turn >= 0 ? { turnIndex: turn } : {}),
                   ...(p.request_key ? { requestKey: p.request_key } : {}),
                   ...(shown ? { artifactComments: shown } : {}),
@@ -2543,6 +2550,7 @@ export function useChatMessages(
                 return {
                   ...msg,
                   steering: true,
+                  steerAccepted: true,
                   queuePosition: event.position,
                   ...(taken ? { artifactComments: taken } : {}),
                   ...(mergedAttachments ? { attachments: mergedAttachments } : {}),
@@ -3957,10 +3965,10 @@ export function useChatMessages(
 
   /** A fork whose checkpoint read failed puts back the transcript it cut,
    *  and an edit's text. */
-  const abandonForkPreflight = (cut: ForkCut, error: string) => {
+  const abandonForkPreflight = (cut: ForkCut) => {
     setIsLoading(false);
     setMessages([...cut.transcript]);
-    setMessageError(error);
+    setMessageError(t('chat.requestFailed'));
     if (cut.draft) returnEditDraft(cut.draft);
     historyWindow.release();
     releaseStreamOwnership();
@@ -4467,7 +4475,7 @@ export function useChatMessages(
     }
     // Only a resume has no edit checkpoint, and its answer has no message bubble.
     if (!turn.edit_checkpoint_id) {
-      abandonForkPreflight(cut, 'Failed to process request');
+      abandonForkPreflight(cut);
       return;
     }
     await streamFromCheckpoint(forkRequest(text, turn.edit_checkpoint_id, turnIndex, { keepFullContext }), msgIndex, cut.transcript, modelOptions, { cut, shown });
@@ -4490,7 +4498,7 @@ export function useChatMessages(
     // them; this guards every other caller.
     const editTarget = transcript[msgIndex];
     if (isSteeringUserMessage(editTarget)) {
-      setMessageError("Steering messages can't be edited");
+      setMessageError(t('chat.steeringNotEditable'));
       return;
     }
 
@@ -4545,13 +4553,13 @@ export function useChatMessages(
 
     const turnsData = await getTurnCheckpoints();
     if (!turnsData) {
-      abandonForkPreflight(cut, 'Failed to process request');
+      abandonForkPreflight(cut);
       return;
     }
     await streamEdit(newContent, turnIndex, msgIndex, cut, turnsData, modelOptions, keepFullContext, { userId: edited.id, assistantId });
   // The slot helpers reach only refs and threadId.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveMessages, threadId, getTurnCheckpoints, streamFromCheckpoint, setMessages]);
+  }, [liveMessages, threadId, getTurnCheckpoints, streamFromCheckpoint, setMessages, t]);
 
   /**
    * Regenerate an assistant response: truncate the assistant message,
@@ -4613,7 +4621,7 @@ export function useChatMessages(
 
     const turnsData = await getTurnCheckpoints();
     if (!turnsData) {
-      abandonForkPreflight(cut, 'Failed to process request');
+      abandonForkPreflight(cut);
       return;
     }
     const userIndex = projected.findLastIndex(
@@ -4627,7 +4635,7 @@ export function useChatMessages(
       return;
     }
     if (!userMessage) {
-      abandonForkPreflight(cut, 'Failed to process request');
+      abandonForkPreflight(cut);
       return;
     }
     // No checkpoint holds the turn's message to replay. The reply's own Retry
@@ -4642,7 +4650,7 @@ export function useChatMessages(
     // Otherwise only its text is known here, which is the whole of it only
     // when it carried no attachment, chart selection or widget.
     if (carriesContext(userMessage)) {
-      abandonForkPreflight(cut, 'Failed to process request');
+      abandonForkPreflight(cut);
       return;
     }
     // The message goes again in its own place, as an edit that keeps its text,
@@ -4650,7 +4658,7 @@ export function useChatMessages(
     await streamEdit(userMessage.content, turnIndex, userIndex, cut, turnsData, modelOptions, keepFullContext, { userId: userMessage.id, assistantId });
   // Same as handleEditMessage: the slot helpers reach only refs and threadId.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveMessages, threadId, getTurnCheckpoints, streamFromCheckpoint, setMessages]);
+  }, [liveMessages, threadId, getTurnCheckpoints, streamFromCheckpoint, setMessages, t]);
 
   /**
    * Retry the last failed turn as a new attempt on the same turn (v4 attempt

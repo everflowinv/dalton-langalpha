@@ -48,8 +48,9 @@
 | `DALTON_HOST_PLATFORM` | `.env.core.example`, `src/dalton/settings.py` | 标识宿主机操作系统类型（`linux` 或 `macos`）以控制默认桥接行为 | `src/dalton/settings.py`, `scripts/dalton/ops/` | 每次使用 | 重建 `backend` 容器 | 是（`init.sh` 按宿主机写入） |
 | `DOMAIN` | `.env.core.example`, `scripts/standalone/init.sh` | 部署实例主域名，用于合成访问地址与自动申请证书 | `scripts/standalone/init.sh`, `deploy/standalone/Caddyfile` | 安装生成期 / Caddy（边缘反向代理与自动证书服务器）启动一次 | 重跑 `init.sh --domain` 同步 `PUBLIC_APP_URL` 并重建 `edge` 与 `backend` 容器 | 是（`init.sh --domain` 写入） |
 | `PUBLIC_APP_URL` | `.env.core.example`, `.env.example`, `src/config/env.py` | 浏览器访问前端应用的公开根地址（用于构造分享链接与 OAuth 回调地址） | `src/config/env.py`, `docker-compose.core.yml`, `docs-site` | 启动一次 | 重建 `backend` 与 `edge` 容器 | 是（`init.sh` 自动合成） |
-| `PUBLIC_API_BASE_URL` | `src/config/env.py` | 外部客户端访问后端接口的公开根地址（前后端分离域名时使用） | `src/config/env.py`, `src/server/app/oauth_provider.py` | 启动一次 | 重建 `backend` 容器 | 否（同源反代留空） |
 | `SERVER_BASE_URL` | `.env.core.example`, `.env.example`, `src/config/env.py` | 服务端对外基准地址（用于拼接回调与内部元数据链接） | `src/config/env.py`, `src/dalton/settings.py` | 启动一次 | 重建 `backend` 容器 | 是（`init.sh` 自动合成） |
+| `LANGALPHA_LISTEN_URL` | `server.py`, `src/config/env.py` | 由主进程 `server.py` 注入给工作进程的本机监听地址（作为 `SERVER_LOOPBACK_URL` 缺省回退） | `src/config/env.py` | 启动一次 | 重启后端主进程 | 否（由启动器自动设置） |
+| `LANGALPHA_STARTUP_REFUSALS` | `server.py`, `src/server/app/setup.py` | 多工作进程启动自检拒启信号文件路径（子进程启动失败时通知主进程停止反复拉起） | `src/server/app/setup.py` | 启动一次 | 重启后端主进程 | 否（由启动器自动设置） |
 | `HOST_IP` | `src/config/env.py` | 本机开发模式下宿主机局域网地址覆盖 | `src/config/env.py` | 启动一次 | 重启本机开发后端进程 | 否 |
 | `DALTON_TLS_MODE` | `.env.core.example`, `docker-compose.core.yml` | 边缘网关证书模式（`loopback` / `auto`〔ACME 自动证书管理环境〕/ `internal` / `custom`） | `scripts/standalone/init.sh`, `deploy/standalone/Caddyfile` | `edge` 容器启动一次 | 重建 `edge` 容器 | 是（`init.sh` 按参数生成） |
 | `DALTON_EDGE_PORT` | `.env.core.example`, `docker-compose.core.yml` | HTTP 明文回环模式或外层反代回源监听端口 | `docker-compose.core.yml`, `docker-compose.dalton.yml` | 容器编排启动一次 | 执行 `docker compose up -d edge` 重建容器端口映射 | 是（默认 `8088`） |
@@ -210,11 +211,10 @@
 | `DOCKER_SANDBOX_HOST_DIR` | `src/ptc_agent/config/utils.py` | 沙箱开发模式下宿主机仓库根目录路径 | `src/ptc_agent/config/utils.py` | 启动加载配置时 | 重建 `backend` 容器 | 否 |
 | `DOCKER_SANDBOX_VOLUMES` | `src/ptc_agent/config/utils.py` | 附加挂载进本地 Docker 沙箱的额外卷声明 | `src/ptc_agent/config/utils.py` | 启动加载配置时 | 重建 `backend` 与工作区沙箱容器 | 否 |
 | `LANGALPHA_DOCKER_COMPUTERS` | `src/ptc_agent/config/core.py` | 强制开启或关闭本地 Docker 计算机提供商 | `src/ptc_agent/config/core.py` | 启动加载配置时 | 重建 `backend` 容器 | 选填 |
-| `EGRESS_RELAY_BASE_URL` | `.env.core.example`, `.env.example`, `src/config/env.py` | 受控出站中继服务内部地址（阻断沙箱与自定义接口探测内网） | `src/config/env.py`, `docker-compose.core.yml` | 启动一次 | 重建 `backend` 容器 | 是（核心编排默认 `http://backend:8000`） |
-| `EGRESS_RELAY_LOOPBACK_URL` | `src/config/env.py` | 单容器或本机回环出站中继地址覆盖 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 选填 |
+| `SERVER_SANDBOX_URL` | `.env.core.example`, `.env.example`, `src/config/env.py` | 沙箱访问本服务端（受控出站中继、LiveFS 与大文件下载中继）的内部根地址（原 `EGRESS_RELAY_BASE_URL`） | `src/config/env.py`, `docker-compose.core.yml`, `src/dalton/services/chat_uploads.py` | 启动一次 | 重建 `backend` 容器 | 是（核心编排默认 `http://backend:8000`） |
+| `SERVER_LOOPBACK_URL` | `.env.example`, `src/config/env.py` | 服务端进程内回环调用自身（幕僚长跨线程派活、通知回合、出站中继回环与 PDF 渲染）的本机基准地址（原 `GINLIXFLOW_BASE_URL` / `EGRESS_RELAY_LOOPBACK_URL` / `PDF_RENDER_INTERNAL_BASE`） | `src/config/env.py`, `src/tools/secretary/dispatch.py`, `src/server/services/report_back/notify_turn.py` | 启动一次 | 重建 `backend` 容器 | 选填（默认取本机监听地址） |
 | `PREVIEW_PROXY_BASE_URL` | `.env.example`, `src/config/env.py` | 沙箱内网页服务与远程浏览器预览反向代理根地址 | `src/config/env.py`, `src/server/services/browser_view.py` | 启动一次 | 重建 `backend` 容器 | 选填（核心版由边缘同源承载） |
 | `PREVIEW_PROXY_FRAME_ANCESTORS` | `.env.example`, `src/config/env.py` | 预览内嵌框架允许的父页面 CSP（内容安全策略）来源列表 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 选填 |
-| `PDF_RENDER_INTERNAL_BASE` | `src/config/env.py` | 服务端导出打印级文档内部渲染基础地址 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 选填 |
 | `CRAWL_SERVICE_PORT` | `src/dalton/crawl_service/__main__.py` | 独立网页渲染抓取微服务监听端口 | `src/dalton/crawl_service/__main__.py` | 容器启动一次 | 重建 `crawler` 容器 | 选填（默认端口内置） |
 | `SSH_GATEWAY_ADDRESS` | `.env.example`, `src/server/ssh_gateway/` | 后端连接 SSH 反向隧道网关的内部地址（启用自带机器反向连接） | `src/config/settings.py`, `src/server/ssh_gateway/` | 启动一次 | 重建 `backend` 与 `ssh-gateway` 容器 | 选填（启用自带机器隧道时配置） |
 | `SSH_GATEWAY_PUBLIC_ADDRESS` | `.env.example`, `src/server/ssh_gateway/` | 用户桌面端 `langalpha-helper` 外呼连接的公网网关地址 | `src/server/ssh_gateway/` | 启动一次 | 重建 `backend` 与 `ssh-gateway` 容器 | 选填 |
@@ -287,7 +287,6 @@
 | `RESULT_LOG_ENABLED` | `src/llms/result_logger.py` | 是否将模型调用结果摘要写入本地调试日志（默认 `true`） | `src/llms/result_logger.py` | 构造日志器时读取 | 重建 `backend` 容器 | 选填 |
 | `RESULT_LOG_DIR` | `src/llms/result_logger.py` | 模型调用结果本地调试日志目录路径 | `src/llms/result_logger.py` | 构造日志器时读取 | 重建 `backend` 容器 | 选填 |
 | `LANGALPHA_WEB_DIST` | `src/server/app/web_dist.py` | 单体/桌面模式下由 FastAPI（Python 异步网页框架）直接托管的前端构建产物目录 | `src/server/app/web_dist.py` | 启动挂载路由时读取 | 重启本机或桌面后端进程 | 否（核心版由 Caddy 托管前端） |
-| `GINLIXFLOW_BASE_URL` | `src/tools/secretary/dispatch.py`, `notify_turn.py` | 幕僚长（Chief of Staff）跨线程派活与通知回合自回调的本机基准地址 | `src/tools/secretary/dispatch.py`, `src/server/services/report_back/notify_turn.py` | 每次内部派发时读取 | 重建 `backend` 容器 | 选填（默认 `http://localhost:8000`） |
 
 ---
 
@@ -555,10 +554,11 @@
 
 | 变量名 | 来源 | 用途 | 谁读取 | 读取时机 | 改动后生效方式 | 核心安装是否需要 |
 |---|---|---|---|---|---|---|
-| `AUTH_SERVICE_URL` | `src/config/env.py` | 上游云平台独立账号计费微服务地址 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否（Dalton 固定 `HOST_MODE=oss`） |
-| `GINLIX_DATA_URL` | `src/config/env.py`, `plugins/langalpha_market_data/mcp.json` | 上游托管行情聚合网关 HTTP 地址 | `src/config/env.py`, `langalpha_market_data` | 启动一次 | 重建 `backend` 容器 | 否 |
-| `GINLIX_DATA_WS_URL` | `src/config/env.py` | 上游托管行情实时推送 WebSocket 地址 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否 |
-| `GINLIX_DATA_SEC_ENABLED` | `src/config/env.py` | 是否经上游托管行情网关转发 SEC 披露查询 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否（Dalton 使用开源 `dalton_sec`） |
+| `PLATFORM_SERVICE_URL` | `src/config/env.py` | 上游云平台独立账号计费微服务地址（原 `AUTH_SERVICE_URL`） | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否（Dalton 固定 `HOST_MODE=oss`） |
+| `LANGALPHA_DATA_URL` | `src/config/env.py`, `plugins/langalpha_market_data/mcp.json` | 上游托管行情聚合网关 HTTP 地址（原 `GINLIX_DATA_URL`） | `src/config/env.py`, `langalpha_market_data` | 启动一次 | 重建 `backend` 容器 | 否 |
+| `LANGALPHA_DATA_WS_URL` | `src/config/env.py` | 上游托管行情实时推送 WebSocket 地址（原 `GINLIX_DATA_WS_URL`） | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否 |
+| `LANGALPHA_DATA_SEC_ENABLED` | `src/config/env.py` | 是否经上游托管行情网关转发 SEC 披露查询（原 `GINLIX_DATA_SEC_ENABLED`） | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否（Dalton 使用开源 `dalton_sec`） |
+| `LANGALPHA_DATA_SANDBOX_URL` | `src/config/env.py` | 远端沙箱访问上游托管行情服务的公开地址（原 `PUBLIC_API_BASE_URL`，未设时回退 `LANGALPHA_DATA_URL`） | `src/config/env.py`, `src/ptc_agent/core/sandbox/` | 启动一次 | 重建 `backend` 容器 | 否 |
 | `FIRECRAWL_PARTNER_BASE_URL` | `.env.example`, `src/config/env.py` | 上游云平台自动为租户开通子账号的 Firecrawl 合作伙伴接口地址 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否 |
 | `FIRECRAWL_PLATFORM_KEY` | `.env.example`, `src/config/env.py` | 上游云平台 Firecrawl 合作伙伴主密钥 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否 |
 | `FIRECRAWL_ACCOUNT_EMAIL_DOMAIN` | `.env.example`, `src/config/env.py` | 上游云平台自动派生抓取子账号的邮箱域名 | `src/config/env.py` | 启动一次 | 重建 `backend` 容器 | 否 |
@@ -628,6 +628,7 @@
 2. **沙箱、MCP 与宿主机桥接内部子进程传递字段**：`PTC_WORKSPACE_CONFIG`、`PTC_ALLOWED_SERVERS`、`PTC_CONFIG_FILE`、`MCP_SUPERVISOR`、`MCP_SUPERVISOR_ROOT`、`MCP_SUPERVISOR_IDLE_S`、`MCP_TRACE_FILE`、`GINLIX_TOKEN_FILE`、`FUSE_LIBRARY_NAME`、`FUSE_LIBRARY_PATH`、`MFUSEPY_CHECK_OVERRIDES`、`AGENT_BROWSER_USER_AGENT`、`CHARTKIT_RENDER_DIR`、`LANGALPHA_LOCAL_COMPUTER`、`LANGALPHA_OWNER_SECRET`、`LANGALPHA_DESKTOP_APP`、`LANGALPHA_RELOAD`、`LANGALPHA_STDIO_OWN_PYTHON`、`GOOGLE_GENAI_HTTP_CLIENT`；以及宿主机 `researchdata_bridge` 与定时数据脚本在拉起子任务时内部注入的路径/上下文变量（`DALTON_RUN_ID`、`DALTON_RUN_DIR`、`DALTON_OUTBOX_FILE`、`DALTON_SECRETS_DIR`、`DALTON_OCW_*`、`DALTON_RESEARCH_*`、`DALTON_WIKI_*`、`DALTON_MARKET_DIGEST_*`、桥接脚本内兼容别名 `FEISHU_APP_ID` / `FEISHU_APP_SECRET`）。
 3. **沙箱镜像配方构建常量与本机多工作树调试路径**：`Dockerfile.sandbox` 内部构建版本锁（`NODE_VERSION`、`PLAYWRIGHT_VERSION`、`AGENT_BROWSER_VERSION`、`AGENT_BROWSER_SHA256_*`、`SANDBOX_CPUS`）及本机并行调试 `.env` 路径钩子（`DALTON_DOTENV_PATH`、`DALTON_REPO_ENV_FILE`）。
 4. **测试与 CI（持续集成）专用超时及故障注入钩子**：`PYTEST_CURRENT_TEST`、`CODE_RUN_SLOT_TTL`、`CODE_RUN_QUEUE_TIMEOUT`、`BURST_COUNTER_TTL`、`WSFILES_TEST_PAUSE_*`、`DALTON_ASR_FAKE_*`、`DALTON_BRIDGE_TEST_*`、`FAKE_LLM_*`、`E2E_*`、`PERF_*`、`KTP_*`——仅在 `pytest` 或 Playwright 测试夹具中注入。
+5. **改名前的旧配置名（只读兼容）**：`EGRESS_RELAY_BASE_URL`（现名 `SERVER_SANDBOX_URL`，见 §1 表）。后端启动时把旧名的值当作新名使用并记录弃用警告，新旧两名同时设置且值不同时拒绝启动；`scripts/standalone/init.sh` 先尝试改名迁移，迁移跳过而旧名仍有值时，不写入新名的默认值。
 
 ---
 

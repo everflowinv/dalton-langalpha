@@ -2311,3 +2311,14 @@ if [[ -n "$ENV_BACKUP_PATH" && ( -f "$ENV_BACKUP_PATH" || -L "$ENV_BACKUP_PATH" 
     printf "  - 原 .env 已备份保留在 %s（权限 600），确认恢复无误后请自行删除。\n" "$ENV_BACKUP_PATH"
   fi
 fi
+if declare -F detect_renamed_env_keys >/dev/null 2>&1; then
+  RESTORED_LEGACY_KEYS="$(detect_renamed_env_keys "$ENV_FILE" 2>/dev/null || true)"
+  if [[ -n "$RESTORED_LEGACY_KEYS" ]]; then
+    ENV_TOKENS_HINT="${WORK_DIR}/scripts/standalone/env_tokens.sh"
+    if [[ ! -f "$ENV_TOKENS_HINT" ]]; then
+      ENV_TOKENS_HINT="${SCRIPT_DIR}/env_tokens.sh"
+    fi
+    printf "  - 检测到旧配置名（%s），后端已兼容读取；建议运行 env_tokens.sh 的改名迁移清理配置：\n" "$RESTORED_LEGACY_KEYS"
+    printf "      %s\n" "$(fmt_cmd bash -c 'source "$1" && migrate_renamed_env_keys "$2"' _ "$ENV_TOKENS_HINT" "$ENV_FILE")"
+  fi
+fi

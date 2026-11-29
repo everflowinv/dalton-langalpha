@@ -1,7 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { FolderPlus, FolderUp, Trash2, Upload } from 'lucide-react';
-import { HeaderButton, ListError, ListSkeleton } from '@/components/mcp/McpPrimitives';
+import { HeaderButton, ListError } from '@/components/mcp/McpPrimitives';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -15,10 +15,12 @@ import { EmptyState } from '@/pages/Plugins/components/EmptyState';
 import type { DriveEntry, DriveUsage } from '@/types/drive';
 import { canKeepHandles, pickWithHandles } from '@/lib/fileHandles';
 import { useDriveContext } from '../driveContext';
-import { crumbsOf, drivePathKey, nameOf, sortEntries, type SortKey } from '../drivePaths';
-import { useDriveDrop, type DriveDrop } from '../useDriveDrop';
+import { drivePathKey, nameOf, sortEntries, type SortKey } from '../drivePaths';
+import { useDriveDrop } from '../useDriveDrop';
 import { pickedFiles, type PickedFile } from '../useDriveUpload';
+import { Crumbs } from './Crumbs';
 import { DriveRow } from './DriveRow';
+import { RowsSkeleton } from './RowsSkeleton';
 import { DriveViews } from './DriveViews';
 import { PaneAction, PaneFrame } from './PaneFrame';
 
@@ -47,34 +49,6 @@ function useFilePickers(dir: string, upload: Upload) {
     if (picked) upload(picked.map(({ file, handle }) => ({ file, relPath: file.name, handle })), dir);
   };
   return { inputs, pickFiles: () => void pickFiles(), pickFolder: () => folder.current?.click() };
-}
-
-function Crumbs({ dir, drop }: { dir: string; drop: DriveDrop }) {
-  const { t } = useTranslation();
-  const { go } = useDriveContext();
-  const crumbs = [{ name: t('drive:title'), path: '' }, ...crumbsOf(dir)];
-  return (
-    <nav className="drive-crumbs" aria-label={t('drive:crumbs')}>
-      {crumbs.map((c, i) => {
-        const last = i === crumbs.length - 1;
-        const { isDrop, ...handlers } = last ? { isDrop: false } : drop.targetProps(c.path, `crumb:${c.path}`, 'rows');
-        return (
-          <React.Fragment key={c.path || '/'}>
-            {i > 0 && <span className="drive-crumb-sep" aria-hidden="true">/</span>}
-            <button
-              type="button"
-              className={cn('drive-crumb', last && 'is-here', isDrop && 'is-drop')}
-              aria-current={last ? 'page' : undefined}
-              onClick={() => go({ dir: c.path })}
-              {...handlers}
-            >
-              {c.name}
-            </button>
-          </React.Fragment>
-        );
-      })}
-    </nav>
-  );
 }
 
 const SORTS: { key: SortKey; label: string; className: string }[] = [
@@ -175,7 +149,12 @@ export function DriveList({ dir, entries, loading, error, openPath, compact, usa
       </div>
     );
   } else if (loading) {
-    body = <div className="drive-pane-pad" aria-busy="true"><ListSkeleton rows={6} /></div>;
+    body = (
+      <>
+        {!compact && <Columns sort={sort} onSort={setSort} />}
+        <RowsSkeleton compact={compact} />
+      </>
+    );
   } else if (sorted.length === 0) {
     body = (
       <div className="drive-pane-pad">
@@ -226,7 +205,7 @@ export function DriveList({ dir, entries, loading, error, openPath, compact, usa
       )}
       below={(
         <>
-          <Crumbs dir={dir} drop={drop} />
+          <Crumbs dir={dir} drop={drop} compact={compact} />
           {pickers.inputs}
         </>
       )}

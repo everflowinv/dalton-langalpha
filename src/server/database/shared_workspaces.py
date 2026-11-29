@@ -125,18 +125,19 @@ async def reach_held(
     return bool(row and row[0])
 
 
-async def _one(where: str, *params: Any) -> Optional[SharedRow]:
-    async with get_db_connection() as conn, conn.cursor(row_factory=tuple_row) as cur:
+# DALTON-HOOK(colleague-dispatch): allow callers holding a transaction connection to reuse it without nested pool checkout
+async def _one(where: str, *params: Any, conn: Any = None) -> Optional[SharedRow]:
+    async with get_db_connection(conn) as conn, conn.cursor(row_factory=tuple_row) as cur:
         await cur.execute(f"SELECT {SHARED_COLS} FROM shared_workspaces s {where}", params)
         row = await cur.fetchone()
     return SharedRow(*row) if row else None
 
 
-async def get_shared_workspace(workspace_id: str) -> Optional[SharedRow]:
+async def get_shared_workspace(workspace_id: str, *, conn: Any = None) -> Optional[SharedRow]:
     workspace_id = normalize_uuid(workspace_id)
     if workspace_id is None:
         return None
-    return await _one("WHERE s.workspace_id = %s", workspace_id)
+    return await _one("WHERE s.workspace_id = %s", workspace_id, conn=conn)
 
 
 async def shared_of_holder(holder_id: str) -> Optional[SharedRow]:
@@ -175,8 +176,9 @@ async def update_settings(
     return SharedRow(*row) if row else None
 
 
-async def get_member_role(workspace_id: str, user_id: str) -> Optional[Role]:
-    async with get_db_connection() as conn, conn.cursor(row_factory=tuple_row) as cur:
+# DALTON-HOOK(colleague-dispatch): allow callers holding a transaction connection to reuse it without nested pool checkout
+async def get_member_role(workspace_id: str, user_id: str, *, conn: Any = None) -> Optional[Role]:
+    async with get_db_connection(conn) as conn, conn.cursor(row_factory=tuple_row) as cur:
         await cur.execute(
             "SELECT role FROM shared_workspace_members "
             "WHERE workspace_id = %s AND user_id = %s",
@@ -202,8 +204,9 @@ async def list_members(workspace_id: str) -> list[dict[str, Any]]:
         return [dict(r) for r in await cur.fetchall()]
 
 
-async def manager_ids(workspace_id: str) -> list[str]:
-    async with get_db_connection() as conn, conn.cursor(row_factory=tuple_row) as cur:
+# DALTON-HOOK(colleague-dispatch): allow callers holding a transaction connection to reuse it without nested pool checkout
+async def manager_ids(workspace_id: str, *, conn: Any = None) -> list[str]:
+    async with get_db_connection(conn) as conn, conn.cursor(row_factory=tuple_row) as cur:
         await cur.execute(
             "SELECT user_id FROM shared_workspace_members "
             "WHERE workspace_id = %s AND role = 'manager' ORDER BY added_at",

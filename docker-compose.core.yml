@@ -206,7 +206,9 @@ services:
       # Interpolated like the network's IPAM subnet so trusted proxies never drift from it.
       DALTON_TRUSTED_PROXIES: ${DALTON_CORE_INTERNAL_SUBNET:-172.31.250.0/24}
       DALTON_TRUSTED_PROXY_HOPS: ${DALTON_TRUSTED_PROXY_HOPS:-1}
-      EGRESS_RELAY_BASE_URL: ${EGRESS_RELAY_BASE_URL:-http://backend:8000}
+      # Fall back to the former name before the default, so a kept EGRESS_RELAY_BASE_URL
+      # is not contradicted by the injected default (src/config/env.py refuses differing values).
+      SERVER_SANDBOX_URL: ${SERVER_SANDBOX_URL:-${EGRESS_RELAY_BASE_URL:-http://backend:8000}}
       SANDBOX_PROVIDER: ${SANDBOX_PROVIDER:-docker}
       SANDBOX_DOCKER_NETWORK: ${SANDBOX_DOCKER_NETWORK:-${COMPOSE_PROJECT_NAME:-dalton-core}_sandbox}
       DALTON_BACKEND_VAR_DIR: /app/var/dalton

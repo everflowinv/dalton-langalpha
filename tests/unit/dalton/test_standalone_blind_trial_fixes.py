@@ -755,12 +755,12 @@ class TestOverlayProvidersAndMonitorLinks:
 
         monkeypatch.setenv("APP_ENV", "core")
         monkeypatch.delenv("DALTON_PROFILE", raising=False)
-        monkeypatch.setattr(env_mod, "GINLIX_DATA_ENABLED", False)
+        monkeypatch.setattr(env_mod, "LANGALPHA_DATA_ENABLED", False)
         payload = get_capabilities_payload()
         assert payload["ticker_logos"] is False
         assert "claude_code_available" not in payload
 
-        monkeypatch.setattr(env_mod, "GINLIX_DATA_ENABLED", True)
+        monkeypatch.setattr(env_mod, "LANGALPHA_DATA_ENABLED", True)
         payload_on = get_capabilities_payload()
         assert payload_on["ticker_logos"] is True
 

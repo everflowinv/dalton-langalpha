@@ -254,7 +254,7 @@ while IFS=$'\t' read -r auth_mode scripts_rest; do
   if [[ "$auth_mode" == "oss" ]]; then
     export DALTON_ALLOW_DEV_OSS_AUTH=1
     export DALTON_AUTH_COOKIE_SECURE=""
-    export CI_GINLIX_DATA_URL=""
+    export CI_LANGALPHA_DATA_URL=""
     unset LANGALPHA_OWNER_SECRET || true
     # Generate a random LANGALPHA_OWNER_SECRET into .env (mode 0600, never printed)
     # so oss-group checks authenticate through Caddy edge via X-LangAlpha-Owner.
@@ -273,7 +273,7 @@ PY
     export DALTON_ALLOW_DEV_OSS_AUTH=""
     export DALTON_AUTH_COOKIE_SECURE="false"
     export DALTON_OPERATOR_LLM_ENDPOINTS="${DALTON_OPERATOR_LLM_ENDPOINTS:-http://fake-llm:8099/v1}"
-    export CI_GINLIX_DATA_URL="${CI_GINLIX_DATA_URL:-http://header-echo:8098}"
+    export CI_LANGALPHA_DATA_URL="${CI_LANGALPHA_DATA_URL:-http://header-echo:8098}"
   fi
   export STANDALONE_AUTH_MODE="$auth_mode"
   export HOST_MODE="oss"

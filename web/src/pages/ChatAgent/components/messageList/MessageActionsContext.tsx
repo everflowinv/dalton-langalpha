@@ -90,6 +90,9 @@ export interface MessageActions {
   onApproveToolCall?: (approvalId: string, interruptId: string, position: ToolApprovalPosition, attemptId?: string, extra?: ToolApprovalDecisionExtra) => void;
   onRejectToolCall?: (approvalId: string, interruptId: string, position: ToolApprovalPosition, message?: string, attemptId?: string, extra?: ToolApprovalDecisionExtra) => void;
   onEditMessage?: (messageId: string, content: string) => void;
+  /** Puts the focus in the composer: where a keyboard user goes after saving
+   *  an edit, whose turn hides the message's own actions while it runs. */
+  onFocusComposer?: () => void;
   /** The session's open edit boxes, which outlive the bubbles a reload
    *  remounts. Without it a bubble keeps its own while it lives. */
   editDrafts?: EditDraftStore;
@@ -118,6 +121,12 @@ export interface MessageActions {
    *  on the app's origin, and the HTML download only where the share allows
    *  downloads. */
   widgetExports?: WidgetExports;
+  /** Asks for the reader's own waiting message to be read now, by the id it
+   *  went out under: a steer's `requestKey` in the main transcript, an
+   *  instruction's `inputId` in a task's. Resolves false when there was
+   *  nothing left to do. Absent where no such message can wait (a shared or
+   *  market view), which shows no Send now. */
+  onSendNow?: (id: string) => Promise<boolean>;
   /** The thread a failed turn's card offers to report, once the server has
    *  named it. Absent where reporting is not offered (a shared view). */
   reportThreadId?: string;

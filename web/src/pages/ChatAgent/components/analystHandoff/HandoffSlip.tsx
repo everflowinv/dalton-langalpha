@@ -50,6 +50,7 @@ export function HandoffSlip({ view, grouped = false }: { view: HandoffView; grou
             unfinished={view.unfinished} />}
           workspaceName={view.workspaceName}
           steered={view.steered}
+          runsOn={view.runsOn}
           namesAnalyst={!grouped}
         />
       </span>
