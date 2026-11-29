@@ -1026,6 +1026,7 @@
       "command": "uv",
       "enabled": true,
       "env_keys": [
+        "EDGAR_IDENTITY",
         "SEC_USER_AGENT"
       ],
       "header_keys": [],

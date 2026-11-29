@@ -10,12 +10,16 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import sys
+import types
 import urllib.request
 from pathlib import Path
 from typing import Any
 from unittest.mock import create_autospec
 
 import pytest
+
+from ptc_agent.core.sandbox import mcp_client_runtime
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 COLLECT_SCRIPT_PATH = (
@@ -276,23 +280,142 @@ def test_default_sec_forms_follow_the_bridge_catalog() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 项 3：Guidepoint 问答正文保留
+# 项 3：Guidepoint 问答正文保留（lane 123 迁至独立连接器 dalton_guidepoint.search_library）
 # ---------------------------------------------------------------------------
 
 
-def _guidepoint_payload(items: list[dict[str, Any]]) -> dict[str, Any]:
-    """guidepoint search_library 的真实返回形状：条目在 data.structuredContent.data。"""
-    return {
-        "_declared_sources": [{"identity": "guidepoint", "as_of": "2026-10-28"}],
-        "_sources": [{"identity": "guidepoint", "as_of": "2026-10-28"}],
+def _guidepoint_connector_payload(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """dalton_guidepoint.search_library（GuidepointConnector.search_raw）真实返回形状：
+    同时保留 data.structuredContent.data、顶层 results 与 _sources。"""
+    sources = [
+        {
+            "document_id": f"guidepoint:{row.get('transcript_id') or row.get('id') or f'gp-{idx}'}",
+            "identifier": f"guidepoint:{row.get('transcript_id') or row.get('id') or f'gp-{idx}'}",
+            "route": "guidepoint",
+            "source_type": "research_doc",
+            "identity": "expert",
+            "publisher": "Guidepoint",
+            "provider": "dalton_guidepoint:Guidepoint",
+            "title": str(row.get("transcript_name") or row.get("title") or f"gp-{idx}"),
+            "as_of": str(row.get("date") or "")[:10],
+            "private": True,
+        }
+        for idx, row in enumerate(items)
+    ]
+    out: dict[str, Any] = {
         "ok": True,
-        "status": "ok",
+        "status": "ok" if items else "empty",
         "data": {"structuredContent": {"data": items}},
-        "normalized_params": {"route": "guidepoint", "operation": "search_library"},
+        "results": items,
+        "count": len(items),
+        "cursor": None,
+        "has_more": False,
+        "total_upstream": len(items),
+        "returned": len(items),
+        "caller_key": "anonymous",
     }
+    if sources:
+        out["_sources"] = sources
+    return out
+
+
+def _install_dedicated_connectors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    server_payloads: dict[str, dict[str, Any]],
+) -> list[tuple[str, str, dict[str, Any]]]:
+    """挂载 lane 123 独立连接器配置与 create_autospec mcp_client 替身；未指定的服务器答成功空结果。"""
+    cfg_file = tmp_path / "mcp_client_config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "dalton_company_wiki": {
+                        "enabled": True,
+                        "tools": [{"name": "list", "inputSchema": {"properties": {"limit": {}, "params": {}}}}],
+                    },
+                    "dalton_guidepoint": {
+                        "enabled": True,
+                        "tools": [
+                            {
+                                "name": "search_library",
+                                "inputSchema": {
+                                    "properties": {
+                                        "query": {},
+                                        "ticker": {},
+                                        "start": {},
+                                        "end": {},
+                                        "limit": {},
+                                        "timeout": {},
+                                        "params": {},
+                                    }
+                                },
+                            }
+                        ],
+                    },
+                    "dalton_funda_ai": {
+                        "enabled": True,
+                        "tools": [
+                            {
+                                "name": "search",
+                                "inputSchema": {
+                                    "properties": {"query": {}, "start": {}, "end": {}, "limit": {}, "params": {}}
+                                },
+                            }
+                        ],
+                    },
+                    "dalton_sales_notes": {
+                        "enabled": True,
+                        "tools": [
+                            {
+                                "name": "search",
+                                "inputSchema": {
+                                    "properties": {"query": {}, "start": {}, "end": {}, "limit": {}, "params": {}}
+                                },
+                            }
+                        ],
+                    },
+                    "dalton_tmtb": {
+                        "enabled": True,
+                        "tools": [
+                            {
+                                "name": "search",
+                                "inputSchema": {
+                                    "properties": {"query": {}, "start": {}, "end": {}, "limit": {}, "params": {}}
+                                },
+                            }
+                        ],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
+    monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(cfg_file))
+
+    recorded: list[tuple[str, str, dict[str, Any]]] = []
+
+    def _call_mcp(
+        server_name: str, tool_name: str, arguments: dict[str, Any]
+    ) -> tuple[bool, Any]:
+        recorded.append((server_name, tool_name, dict(arguments)))
+        payload = server_payloads.get(
+            server_name, {"ok": True, "status": "ok", "results": []}
+        )
+        return (not bool(payload.get("ok", True)), dict(payload))
+
+    fake_call = create_autospec(
+        mcp_client_runtime.call_mcp_tool_with_error_flag, side_effect=_call_mcp
+    )
+    fake_mcp_mod = types.ModuleType("mcp_client")
+    fake_mcp_mod.call_mcp_tool_with_error_flag = fake_call  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mcp_client", fake_mcp_mod)
+    return recorded
 
 
 def test_guidepoint_qa_body_is_kept_and_aggregated_per_interview(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """真实返回项的 question/answer/context 必须随包保留并按访谈聚合——
@@ -320,10 +443,18 @@ def test_guidepoint_qa_body_is_kept_and_aggregated_per_interview(
             "answer": "有，但节奏慢于管理层口径。",
         },
     ]
-    _install_bridge_http(monkeypatch, {"guidepoint": _guidepoint_payload(items)})
+    recorded = _install_dedicated_connectors(
+        tmp_path,
+        monkeypatch,
+        {"dalton_guidepoint": _guidepoint_connector_payload(items)},
+    )
 
     internal, ae = collect_mod.collect_internal_and_ae(
         _META, since="2026-06-25", until="2026-07-05", seen=set(), skip_ae=True
+    )
+    assert any(
+        srv == "dalton_guidepoint" and tool == "search_library"
+        for srv, tool, _ in recorded
     )
     assert internal["status"]["guidepoint"]["ok"] is True
     assert internal["status"]["guidepoint"]["returned"] == 2
@@ -349,7 +480,10 @@ def test_guidepoint_qa_body_is_kept_and_aggregated_per_interview(
     assert ae["new"] == {}
 
 
-def test_guidepoint_reference_url_is_kept_as_citation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_guidepoint_reference_url_is_kept_as_citation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Guidepoint search_library 的链接字段是 reference_url（来源声明读同一
     字段）；采集保留它作为问答引用，packet.md 里有"引用"行。"""
     collect_mod = _load_collect_module()
@@ -363,7 +497,11 @@ def test_guidepoint_reference_url_is_kept_as_citation(monkeypatch: pytest.Monkey
             "answer": "小型商户流失略升。",
         }
     ]
-    _install_bridge_http(monkeypatch, {"guidepoint": _guidepoint_payload(items)})
+    _install_dedicated_connectors(
+        tmp_path,
+        monkeypatch,
+        {"dalton_guidepoint": _guidepoint_connector_payload(items)},
+    )
 
     internal, _ = collect_mod.collect_internal_and_ae(
         _META, since="2026-04-10", until="2026-04-20", seen=set(), skip_ae=True
@@ -392,7 +530,10 @@ def test_guidepoint_reference_url_is_kept_as_citation(monkeypatch: pytest.Monkey
     assert "引用：https://new.guidepoint.com/transcripts/gp-778899" in md
 
 
-def test_guidepoint_qa_reaches_packet_md(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_guidepoint_qa_reaches_packet_md(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """问答正文要进 packet.md（分析师读的增量包），不是只进 packet.json。"""
     collect_mod = _load_collect_module()
     items = [
@@ -405,7 +546,11 @@ def test_guidepoint_qa_reaches_packet_md(monkeypatch: pytest.MonkeyPatch) -> Non
             "context": "Respondent: 前媒体代理商投放负责人",
         }
     ]
-    _install_bridge_http(monkeypatch, {"guidepoint": _guidepoint_payload(items)})
+    _install_dedicated_connectors(
+        tmp_path,
+        monkeypatch,
+        {"dalton_guidepoint": _guidepoint_connector_payload(items)},
+    )
     internal, _ = collect_mod.collect_internal_and_ae(
         _META, since="2026-10-20", until="2026-10-28", seen=set(), skip_ae=True
     )
