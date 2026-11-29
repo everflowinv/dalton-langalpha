@@ -935,7 +935,7 @@ export function WatchlistWorkspace({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder={t('marketView:watchlist.searchPlaceholder')}
-                className="pl-8 pr-2.5 py-1 text-xs rounded-md border w-40 sm:w-48 focus:outline-none"
+                className="pl-8 pr-2.5 py-1 text-xs placeholder:text-xs rounded-md border w-40 sm:w-48 focus:outline-none"
                 style={{
                   backgroundColor: 'var(--color-bg-input)',
                   borderColor: 'var(--color-border-muted)',

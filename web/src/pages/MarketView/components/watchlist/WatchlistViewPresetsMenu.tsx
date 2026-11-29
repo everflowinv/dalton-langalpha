@@ -161,7 +161,7 @@ export function WatchlistViewPresetsMenu({
               onChange={(e) => setDraftName(e.target.value)}
               maxLength={80}
               placeholder={t('marketView:watchlist.presets.namePlaceholder')}
-              className="flex-1 min-w-0 px-2 py-1 text-xs rounded border focus:outline-none"
+              className="flex-1 min-w-0 px-2 py-1 text-xs placeholder:text-xs rounded border focus:outline-none"
               style={{
                 backgroundColor: 'var(--color-bg-input)',
                 borderColor: 'var(--color-border-muted)',
