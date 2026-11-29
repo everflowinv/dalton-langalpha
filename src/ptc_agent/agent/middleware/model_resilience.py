@@ -1397,7 +1397,11 @@ class ModelResilienceMiddleware(AgentMiddleware):
             epoch /= 1000.0
         if epoch <= now_epoch:
             return None
-        return datetime.fromtimestamp(epoch, tz=timezone.utc)
+        try:
+            return datetime.fromtimestamp(epoch, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            # A finite but out-of-range reset value (e.g. 1e30) is unparseable, not fatal.
+            return None
 
     @staticmethod
     def _extract_provider_reset_at(  # DALTON-HOOK(quota-exhaustion)

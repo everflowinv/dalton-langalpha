@@ -3223,3 +3223,17 @@ async def test_quota_429_empty_or_unparseable_retry_after_persists_null_provider
     )
     assert payload_mix["provider_reset_at"] == valid_body_dt.isoformat()
 
+
+
+def test_out_of_range_reset_value_is_unparseable_not_fatal() -> None:
+    """Round 5 review: a finite but out-of-range reset value (1e30) must not raise
+    OverflowError and break the 429 cooldown path; it is treated as unparseable."""
+    import time
+
+    from src.ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
+
+    now = time.time()
+    assert ModelResilienceMiddleware._parse_provider_reset_value(1e30, now) is None
+    assert ModelResilienceMiddleware._parse_provider_reset_value("1e30", now) is None
+    future = ModelResilienceMiddleware._parse_provider_reset_value(now + 600, now)
+    assert future is not None
