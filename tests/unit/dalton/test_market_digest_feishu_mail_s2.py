@@ -2359,7 +2359,7 @@ def test_s2_r3_item4_snapshot_merge_requires_batch_commit_and_pending_replay_rec
     fmi = cli.feishu_ingest_helpers()
     import funda_ai
 
-    vec_conn = cli.init_db()
+    vec_conn = cli.init_feishu_db()
     snap_path = cli.DIGEST_OUTPUT_DIR / "digest_2026-11-28_AM.json"
 
     # Part A: `_load_committed_prior_snapshot`
@@ -3155,7 +3155,7 @@ async def test_s2_r5_item1_four_paths_reuse_personal_mail_identically_to_gmail(
     # Path 3: `catchup-feishu` merges committed prior personal Feishu + Gmail snapshots!
     today_hkt = datetime.now(_tz(timedelta(hours=8))).strftime("%Y-%m-%d")
     prior_file = cli.DIGEST_OUTPUT_DIR / f"digest_{today_hkt}_AM.json"
-    vconn = cli.init_db()
+    vconn = cli.init_feishu_db()
     fmi.record_batch_commit(
         vconn,
         batch_id="committed_prior_r5",
@@ -3970,7 +3970,7 @@ def test_s2_r5_item3a_prepare_to_save_get_finalize_end_to_end_personal_mail(
     fmi = cli.feishu_ingest_helpers()
 
     # Initialize vectors.db (provides `chunks` + `email_batch_commits`)
-    vconn = cli.init_db()
+    vconn = cli.init_feishu_db()
     batch_id = "batch_r5_3a_ok"
     fmi.record_batch_commit(
         vconn,
@@ -4726,7 +4726,7 @@ async def test_s2_r6_item2_tool_prepare_reuses_batch_after_disconnect_and_saves_
     now_hkt = datetime.now(hkt)
     today_hkt = now_hkt.strftime("%Y-%m-%d")
 
-    vconn = cli.init_db()
+    vconn = cli.init_feishu_db()
     batch_id = f"{today_hkt}_AM_r6_item2"
     fmi.record_batch_commit(
         vconn,
@@ -5594,7 +5594,7 @@ async def test_cutover_item1_reuse_only_reuses_persisted_mail_missing_tmtb_after
     now_hkt = datetime.now(hkt)
     today_hkt = now_hkt.strftime("%Y-%m-%d")
 
-    vconn = cli.init_db()
+    vconn = cli.init_feishu_db()
     am_batch_id = f"{today_hkt}_AM_cutover_i1"
     pm_batch_id = f"{today_hkt}_PM_cutover_i1"
     fmi.record_batch_commit(
@@ -6568,6 +6568,7 @@ async def test_r2_shadow_modes_owner_disconnect_and_scan_failures_never_block_pr
             assert prep_out["usable"] is True
             assert prep_out["preparation_status"] == "ready"
             assert prep_out["emails_count"] == 1
+            await md_tools.wait_for_background_shadow_tasks()
             assert disconnected_mock.call_count == 1
 
             read_out = json.loads(
@@ -6734,7 +6735,7 @@ async def test_r2_reuse_only_recovers_committed_candidate_after_owner_disconnect
     today_hkt = now_hkt.strftime("%Y-%m-%d")
 
     batch_id = f"{today_hkt}_AM_cand_committed"
-    vconn = cli.init_db()
+    vconn = cli.init_feishu_db()
     fmi.record_batch_commit(
         vconn,
         batch_id=batch_id,
@@ -6979,7 +6980,7 @@ async def test_r2_revoked_without_reusable_mail_requires_fetch_and_resumes_after
     def _reconnected_runner(argv: list[str], **kwargs: Any) -> Any:
         _ = kwargs
         if "market_digest_cli.py" in " ".join(argv):
-            vconn = cli.init_db()
+            vconn = cli.init_feishu_db()
             fmi.record_batch_commit(
                 vconn,
                 batch_id=reconnected_batch_id,
@@ -8830,6 +8831,7 @@ async def test_r4_shadow_separate_process_no_new_emails_tmtb_unaffected_and_toke
             patch.object(md_tools, "_post_json", create_autospec(md_tools._post_json, side_effect=_post_bridge)),
         ):
             res = json.loads(await tool_obj.ainvoke({"period": "AM", "action": "prepare"}, config={"configurable": {}}))
+            await md_tools.wait_for_background_shadow_tasks()
 
         # Formal Gmail (`no_new_emails`) + TMTB SUCCEEDED completely despite shadow subprocess timeout!
         assert res["ok"] is True
@@ -9055,7 +9057,7 @@ def test_r4_batch_exact_rollback_preserves_other_batches_and_failed_cleanup_pres
     cli.DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     fmi = cli.feishu_ingest_helpers()
 
-    vec_conn = cli.init_db()
+    vec_conn = cli.init_feishu_db()
     # --- 1. Cross-batch isolation (Codex line 10) ---
     dkey_shared, rfc_shared, sha_shared = fmi.compute_mail_dedupe_key("<shared@gs.com>", "SHARED_BODY")
     dkey_b, rfc_b, sha_b = fmi.compute_mail_dedupe_key("<b-only@gs.com>", "B_ONLY_BODY")
@@ -9461,3 +9463,1063 @@ def test_r4_shadow_in_memory_pagination_resumes_only_from_written_report_and_fai
     assert rep_partial["failed_reads"] == 1
     assert rep_partial["shadow_failed"] is True
     assert rep_partial["shadow_error"] == "shadow_read_failed"
+
+
+def _make_non_decoration_png_bytes(seed_rgb: tuple[int, int, int]) -> bytes:
+    """Create a deterministic 240x180 PNG image that passes research_images size/format checks."""
+    from io import BytesIO
+    from PIL import Image
+
+    img = Image.new("RGB", (240, 180), seed_rgb)
+    # Draw deterministic non-uniform pattern so preview compression is deterministic and realistic.
+    for x in range(0, 240, 4):
+        for y in range(0, 180, 4):
+            img.putpixel((x, y), ((seed_rgb[0] + x) % 256, (seed_rgb[1] + y) % 256, seed_rgb[2]))
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_r5_legacy_gws_byte_for_byte_parity_across_digest_funda_and_images(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 Item 1 (Codex line 8 + line 15):
+    End-to-end byte-for-byte parity test between pre-mail2 main branch and current HEAD
+    for ``legacy_gws`` across ALL THREE paths with identical real inputs:
+      1. Market digest (`cmd_digest` + real `index_raw_emails` -> `vectors.db` + `digest_*.json`)
+      2. FUNDA AI (`ingest_funda_emails` + real `funda_ai.Store.capture` & `index_pending` -> `funda.sqlite` + `originals/`)
+      3. Image ingestion (`queue_email_images` + `funda_ai` image enqueue + real `research_image_ingest.process` -> `images.sqlite` + `assets/` + `queue/`)
+    Asserts:
+      - `vectors.db` schema (tables, indexes, columns) and rows/BLOBs are identical; HEAD creates
+        ZERO Feishu tables (`email_batch_commits`, `ingested_mail_dedupe`) and ZERO `email_chunks.batch_id`.
+      - `funda.sqlite` schema/rows and `originals/` files are byte-for-byte identical.
+      - `images.sqlite` schema/rows, `assets/` files, and `queue/*.json` files are byte-for-byte identical.
+      - Formal `digest_<date>_AM.json` output file is byte-for-byte identical, and stdout JSON matches.
+      - Planting leftover Feishu image queue jobs — including Feishu FUNDA AI inline `kind='file'` jobs
+        (both legacy metadata without `source_channel` and new jobs with `source_channel`) plus `kind='feishu'` —
+        leaves those Feishu queue files byte-for-byte untouched and keeps HEAD output byte-for-byte identical to main.
+    """
+    import base64
+    from contextlib import ExitStack
+    from datetime import timezone as _tz
+    from io import StringIO
+    import sqlite3
+    import subprocess
+    import numpy as _np
+
+    base_ref = None
+    for cand_ref in ("6febbb81f", "remotes/d9/integ", "dalton/main"):
+        chk = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{cand_ref}^{{commit}}"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        if chk.returncode == 0:
+            base_ref = cand_ref
+            break
+    assert base_ref is not None, "Expected a base git ref for main-branch parity test"
+
+    base_dir = tmp_path / "git_base_modules"
+    base_dir.mkdir(parents=True)
+    base_cli = _load_git_ref_module(
+        base_ref,
+        "scripts/dalton/research_runtime/skills/market-digest/scripts/market_digest_cli.py",
+        base_dir,
+        "r5_parity_cli_base",
+    )
+    base_funda = _load_git_ref_module(
+        base_ref,
+        "scripts/dalton/research_runtime/scripts/funda_ai.py",
+        base_dir,
+        "r5_parity_funda_base",
+    )
+    base_rimg = _load_git_ref_module(
+        base_ref,
+        "scripts/dalton/research_runtime/scripts/research_images.py",
+        base_dir,
+        "r5_parity_rimg_base",
+    )
+    with patch.dict(sys.modules, {"research_images": base_rimg}):
+        base_ingest = _load_git_ref_module(
+            base_ref,
+            "scripts/dalton/research_runtime/scripts/research_image_ingest.py",
+            base_dir,
+            "r5_parity_ingest_base",
+        )
+
+    head_cli = _load_module("r5_parity_cli_head", MD_CLI_PATH)
+    head_funda = _load_module("r5_parity_funda_head", RUNTIME_SCRIPTS_DIR / "funda_ai.py")
+    head_rimg = _load_module("r5_parity_rimg_head", RUNTIME_SCRIPTS_DIR / "research_images.py")
+    with patch.dict(sys.modules, {"research_images": head_rimg}):
+        head_ingest = _load_module("r5_parity_ingest_head", RUNTIME_SCRIPTS_DIR / "research_image_ingest.py")
+
+    today_hkt = datetime.now(_tz(timedelta(hours=8))).strftime("%Y-%m-%d")
+    fixed_iso = "2026-11-29T01:23:45+00:00"
+    sales_png = _make_non_decoration_png_bytes((20, 80, 160))
+    funda_png = _make_non_decoration_png_bytes((180, 60, 40))
+    sales_png_b64 = base64.urlsafe_b64encode(sales_png).decode("ascii")
+    funda_png_b64 = base64.urlsafe_b64encode(funda_png).decode("ascii")
+    funda_html_b64 = base64.urlsafe_b64encode(
+        b"<html><body><p>Read at https://fundaai.substack.com/p/parity-note</p></body></html>"
+    ).decode("ascii")
+
+    def _build_identical_inputs() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        sales_mail = {
+            "id": "gmail-sales-r5-1",
+            "from": "Goldman Analyst <analyst@gs.com>",
+            "subject": "China Macro & Semis Morning Note",
+            "date": today_hkt,
+            "body": (
+                "Paragraph one covers AI server capex acceleration across hyperscalers.\n\n"
+                "Paragraph two covers memory pricing trends and HBM supply discipline."
+            ),
+            "_mime_payload": {
+                "id": "gmail-sales-r5-1",
+                "internalDate": "1795915000000",
+                "payload": {
+                    "mimeType": "multipart/mixed",
+                    "headers": [
+                        {"name": "Message-ID", "value": "<sales-r5-1@gs.com>"},
+                        {"name": "Date", "value": "Sun, 29 Nov 2026 01:10:00 +0000"},
+                    ],
+                    "parts": [
+                        {
+                            "partId": "0",
+                            "mimeType": "text/plain",
+                            "filename": "",
+                            "headers": [],
+                            "body": {"data": base64.urlsafe_b64encode(b"Sales body text").decode("ascii")},
+                        },
+                        {
+                            "partId": "1",
+                            "mimeType": "image/png",
+                            "filename": "capex_chart.png",
+                            "headers": [],
+                            "body": {"data": sales_png_b64},
+                        },
+                    ],
+                },
+            },
+        }
+        funda_mail = {
+            "id": "gmail-funda-r5-1",
+            "from": "FUNDA AI <fundaai@substack.com>",
+            "subject": "Weekly AI Compute Deep Dive",
+            "date": "Sun, 29 Nov 2026 01:15:00 +0000",
+            "body": (
+                "FUNDA AI deep dive on inference efficiency and datacenter power bottlenecks.\n\n"
+                "Full post: https://fundaai.substack.com/p/parity-note"
+            ),
+            "_mime_payload": {
+                "id": "gmail-funda-r5-1",
+                "internalDate": "1795915200000",
+                "payload": {
+                    "mimeType": "multipart/related",
+                    "headers": [
+                        {"name": "Message-ID", "value": "<funda-r5-1@substack.com>"},
+                        {"name": "Date", "value": "Sun, 29 Nov 2026 01:15:00 +0000"},
+                        {"name": "From", "value": "FUNDA AI <fundaai@substack.com>"},
+                    ],
+                    "parts": [
+                        {
+                            "partId": "0",
+                            "mimeType": "text/html",
+                            "filename": "",
+                            "headers": [],
+                            "body": {"data": funda_html_b64},
+                        },
+                        {
+                            "partId": "1",
+                            "mimeType": "image/png",
+                            "filename": "funda_chart.png",
+                            "headers": [],
+                            "body": {"data": funda_png_b64},
+                        },
+                    ],
+                },
+            },
+        }
+        cfg = {
+            "gmail": {"label_id": "LBL_PROCESSED"},
+            "email_sources": {"domains": ["gs.com", "substack.com"], "priority_senders": ["analyst"]},
+            "embedding": {"model": "gemini-embedding-2-preview", "dimensions": 3072},
+            "_fetch_coverage": {"more_unfetched": False, "pages": 1, "listed": 2},
+        }
+        return [sales_mail, funda_mail], cfg
+
+    def _deterministic_embed_texts(texts: list[str], _cfg: Any) -> list[list[float]]:
+        vecs: list[list[float]] = []
+        for idx, txt in enumerate(texts):
+            v = [0.0] * 3072
+            v[idx % 3072] = 1.0
+            v[(len(txt) + idx) % 3072] = 0.5
+            vecs.append(v)
+        return vecs
+
+    def _deterministic_image_embed(*_a: Any, **_kw: Any) -> Any:
+        vec = _np.zeros(3072, dtype=_np.float32)
+        vec[0] = 1.0
+        vec[7] = 0.25
+        return vec
+
+    def _snapshot_sqlite(db_path: Path) -> dict[str, Any]:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            schema = conn.execute(
+                "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+            ).fetchall()
+            tables: dict[str, Any] = {}
+            for typ, name, _tbl, _sql in schema:
+                if typ != "table":
+                    continue
+                cols = conn.execute(f"PRAGMA table_info({name})").fetchall()
+                col_names = [c[1] for c in cols]
+                # Exclude SQLite CURRENT_TIMESTAMP wall-clock column (`created_at` on vectors.db) only if wall-clock,
+                # while keeping fixed timestamps from `funda_ai.now()` / `research_images.now()`.
+                select_cols = [c for c in col_names if not (db_path.name == "vectors.db" and c == "created_at")]
+                rows = conn.execute(
+                    f"SELECT {', '.join(select_cols)} FROM {name} ORDER BY rowid"
+                ).fetchall()
+                tables[name] = {"columns": cols, "rows": rows}
+            return {"schema": schema, "tables": tables}
+        finally:
+            conn.close()
+
+    def _run_end_to_end_variant(
+        cli_mod: Any,
+        funda_mod: Any,
+        rimg_mod: Any,
+        ingest_mod: Any,
+        label: str,
+        *,
+        plant_feishu_jobs: bool = False,
+    ) -> dict[str, Any]:
+        home = tmp_path / f"e2e_{label}"
+        out_dir = home / "skills" / "market-digest" / "output"
+        out_dir.mkdir(parents=True)
+        cli_mod.DATA_ROOT = home
+        cli_mod.WORKSPACE = home
+        cli_mod.DB_PATH = home / "skills" / "market-digest" / "vectors.db"
+        cli_mod.DIGEST_OUTPUT_DIR = out_dir
+        funda_mod.DATA_ROOT = home
+        funda_mod.ROOT = home
+        rimg_mod.DATA_ROOT = home
+        rimg_mod.ROOT = home
+
+        planted_paths: list[Path] = []
+        planted_before: dict[str, bytes] = {}
+        if plant_feishu_jobs:
+            # 1) Legacy Feishu FUNDA AI inline job queued as kind='file' (NO `source_channel`, only mailbox_key/feishu_message_id)
+            eml_path = home / "funda_feishu_inline_legacy.eml"
+            eml_path.write_bytes(b"From: fundaai@substack.com\r\nSubject: Inline\r\n\r\nhello")
+            q1 = rimg_mod.enqueue(
+                "funda-ai",
+                "9001",
+                "file",
+                {"path": str(eml_path)},
+                {
+                    "title": "Leftover Legacy Feishu FUNDA Inline",
+                    "date": today_hkt,
+                    "original_source": "FUNDA AI",
+                    "parent_document_id": "funda:9001",
+                    "date_basis": "原邮件 Date（UTC）",
+                    "mailbox_key": "user",
+                    "feishu_message_id": "om_feishu_legacy_inline_1",
+                },
+                root=home,
+            )
+            # 2) New Feishu FUNDA AI inline job produced by funda_ai.Store.enqueue_images_for_doc (kind='file' + source_channel)
+            funda_store_tmp = funda_mod.Store(home)
+            eml_path2 = home / "funda_feishu_inline_new.eml"
+            eml_path2.write_bytes(b"From: fundaai@substack.com\r\nSubject: Inline2\r\n\r\nhello2")
+            q2 = funda_store_tmp.enqueue_images_for_doc(
+                9002,
+                {"title": "Leftover New Feishu FUNDA Inline", "date": today_hkt},
+                {
+                    "id": "feishu:user:om_feishu_new_inline_2",
+                    "subject": "Leftover New Feishu FUNDA Inline",
+                    "_feishu_mailbox_key": "user",
+                    "_feishu_message_id": "om_feishu_new_inline_2",
+                    "_feishu_attachments": [],
+                    "_mime_payload": {
+                        "payload": {
+                            "mimeType": "multipart/mixed",
+                            "headers": [],
+                            "parts": [
+                                {
+                                    "partId": "1",
+                                    "mimeType": "image/png",
+                                    "filename": "inline.png",
+                                    "headers": [],
+                                    "body": {"data": funda_png_b64},
+                                }
+                            ],
+                        }
+                    },
+                },
+                original_file=eml_path2,
+            )
+            assert q2 is not None
+            # 3) Feishu sales-notes kind='feishu' job
+            q3 = rimg_mod.enqueue(
+                "sales-notes",
+                "feishu:user:om_feishu_sales_3",
+                "feishu",
+                {
+                    "mime_payload": {"payload": {"mimeType": "text/plain", "headers": [], "body": {}}},
+                    "mailbox_key": "user",
+                    "feishu_message_id": "om_feishu_sales_3",
+                    "attachments": [{"id": "att-1", "filename": "s.png", "mime_type": "image/png", "cid": ""}],
+                },
+                {"title": "Leftover Feishu Sales", "date": today_hkt, "original_source": "gs@gs.com"},
+                root=home,
+            )
+            for qinfo in (q1, q2, q3):
+                qp = home / "state" / "research-images" / "queue" / f"{qinfo['job']}.json"
+                assert qp.is_file()
+                planted_paths.append(qp)
+                planted_before[qp.name] = qp.read_bytes()
+
+        emails_in, cfg_in = _build_identical_inputs()
+        labeled: list[tuple[list[str], str]] = []
+        buf = StringIO()
+        digest_writes: list[bytes] = []
+        orig_atomic_json = rimg_mod.atomic_json
+
+        def _spy_atomic_json(path: Any, data: Any) -> None:
+            orig_atomic_json(path, data)
+            p = Path(path)
+            if p.name == f"digest_{today_hkt}_AM.json":
+                digest_writes.append(p.read_bytes())
+
+        def _inproc_drain(source: str | None = None, **kw: Any) -> dict[str, Any]:
+            st = rimg_mod.ImageStore(home)
+            st.embed = create_autospec(st.embed, side_effect=_deterministic_image_embed)
+            if kw.get("legacy_gmail_only"):
+                return ingest_mod.process(st, source=source, legacy_gmail_only=True)
+            return ingest_mod.process(st, source=source)
+
+        with ExitStack() as stack:
+            # Isolate module imports inside `ingest_funda_emails` / `queue_email_images` / `process_image_queue`
+            stack.enter_context(
+                patch.dict(
+                    sys.modules,
+                    {
+                        "funda_ai": funda_mod,
+                        "research_images": rimg_mod,
+                        "research_image_ingest": ingest_mod,
+                    },
+                )
+            )
+            stack.enter_context(patch.object(funda_mod, "now", create_autospec(funda_mod.now, return_value=fixed_iso)))
+            stack.enter_context(patch.object(rimg_mod, "now", create_autospec(rimg_mod.now, return_value=fixed_iso)))
+            stack.enter_context(patch.object(ingest_mod, "now", create_autospec(ingest_mod.now, return_value=fixed_iso)))
+            stack.enter_context(
+                patch.object(
+                    rimg_mod,
+                    "atomic_json",
+                    create_autospec(rimg_mod.atomic_json, side_effect=_spy_atomic_json),
+                )
+            )
+            stack.enter_context(patch.object(rimg_mod, "drain", create_autospec(rimg_mod.drain, side_effect=_inproc_drain)))
+            stack.enter_context(patch.object(cli_mod, "JSON_MODE", True))
+            stack.enter_context(
+                patch.object(
+                    cli_mod,
+                    "fetch_new_emails",
+                    create_autospec(cli_mod.fetch_new_emails, return_value=emails_in),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    cli_mod,
+                    "embed_texts",
+                    create_autospec(cli_mod.embed_texts, side_effect=_deterministic_embed_texts),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    cli_mod,
+                    "label_emails",
+                    create_autospec(cli_mod.label_emails, side_effect=lambda ids, lid: labeled.append((list(ids), lid))),
+                )
+            )
+            stack.enter_context(patch.object(cli_mod, "output", create_autospec(cli_mod.output, side_effect=lambda d: buf.write(json.dumps(d)))))
+            if hasattr(cli_mod, "feishu_ingest_helpers"):
+                stack.enter_context(
+                    patch.object(
+                        cli_mod,
+                        "feishu_ingest_helpers",
+                        create_autospec(
+                            cli_mod.feishu_ingest_helpers,
+                            side_effect=AssertionError("legacy_gws must never load feishu_mail_ingest"),
+                        ),
+                    )
+                )
+            cli_mod.cmd_digest(SimpleNamespace(period="AM", mail_proxy_stdin=False), cfg_in)
+
+        planted_after = {qp.name: qp.read_bytes() for qp in planted_paths}
+        digest_file = out_dir / f"digest_{today_hkt}_AM.json"
+        stdout_doc = json.loads(buf.getvalue())
+        stdout_doc["output_file"] = Path(stdout_doc["output_file"]).name
+
+        funda_orig_dir = home / "state" / "funda-ai" / "originals"
+        funda_originals = {
+            p.name: p.read_bytes()
+            for p in sorted(funda_orig_dir.glob("*"))
+            if p.is_file()
+        }
+        img_assets_dir = home / "state" / "research-images" / "assets"
+        img_assets = {
+            str(p.relative_to(img_assets_dir)): p.read_bytes()
+            for p in sorted(img_assets_dir.rglob("*"))
+            if p.is_file()
+        }
+        img_queue_dir = home / "state" / "research-images" / "queue"
+        planted_names = set(planted_before.keys())
+        img_queue = {
+            p.name: p.read_bytes()
+            for p in sorted(img_queue_dir.glob("*.json"))
+            if p.is_file() and p.name not in planted_names
+        }
+        return {
+            "labeled": labeled,
+            "stdout": stdout_doc,
+            "digest_writes": digest_writes,
+            "digest_bytes": digest_file.read_bytes(),
+            "vectors_db": _snapshot_sqlite(cli_mod.DB_PATH),
+            "funda_db": _snapshot_sqlite(home / "state" / "funda-ai" / "index.sqlite"),
+            "funda_originals": funda_originals,
+            "images_db": _snapshot_sqlite(home / "state" / "research-images" / "index.sqlite"),
+            "img_assets": img_assets,
+            "img_queue": img_queue,
+            "planted_before": planted_before,
+            "planted_after": planted_after,
+        }
+
+    base_res = _run_end_to_end_variant(base_cli, base_funda, base_rimg, base_ingest, "base")
+    head_res = _run_end_to_end_variant(head_cli, head_funda, head_rimg, head_ingest, "head")
+    head_with_feishu_res = _run_end_to_end_variant(
+        head_cli, head_funda, head_rimg, head_ingest, "head_with_leftover_feishu", plant_feishu_jobs=True
+    )
+
+    # Sanity check that real data actually flowed through all 3 paths!
+    assert len(base_res["vectors_db"]["tables"]["email_chunks"]["rows"]) >= 1
+    assert len(base_res["funda_db"]["tables"]["documents"]["rows"]) == 1
+    assert len(base_res["funda_originals"]) == 1
+    assert len(base_res["images_db"]["tables"]["refs"]["rows"]) == 2
+    assert len(base_res["img_assets"]) == 4  # 2 original PNGs + 2 preview JPEGs
+    assert len(base_res["img_queue"]) == 2
+    assert len(base_res["digest_writes"]) == 2
+    assert json.loads(base_res["digest_writes"][0].decode("utf-8"))["image_ingestion"] == {"status": "pending"}
+
+    # Explicitly assert HEAD vectors.db has NO Feishu tables and NO email_chunks.batch_id column!
+    head_table_names = set(head_res["vectors_db"]["tables"].keys())
+    assert "email_batch_commits" not in head_table_names
+    assert "ingested_mail_dedupe" not in head_table_names
+    head_ec_cols = {c[1] for c in head_res["vectors_db"]["tables"]["email_chunks"]["columns"]}
+    assert "batch_id" not in head_ec_cols
+
+    # Assert byte-for-byte parity between main branch and HEAD (both clean and with leftover Feishu queue jobs)!
+    for cand in (head_res, head_with_feishu_res):
+        assert cand["labeled"] == base_res["labeled"]
+        assert cand["stdout"] == base_res["stdout"]
+        assert cand["digest_writes"] == base_res["digest_writes"]
+        assert cand["digest_bytes"] == base_res["digest_bytes"]
+        assert cand["vectors_db"] == base_res["vectors_db"]
+        assert cand["funda_db"] == base_res["funda_db"]
+        assert cand["funda_originals"] == base_res["funda_originals"]
+        assert cand["images_db"] == base_res["images_db"]
+        assert cand["img_assets"] == base_res["img_assets"]
+        assert cand["img_queue"] == base_res["img_queue"]
+
+    # Assert ALL 3 leftover Feishu image queue jobs (including Feishu FUNDA AI kind='file' inline jobs)
+    # were left byte-for-byte untouched by legacy_gws!
+    assert len(head_with_feishu_res["planted_before"]) == 3
+    assert head_with_feishu_res["planted_after"] == head_with_feishu_res["planted_before"]
+
+    # Assert invalid non-UTF-8 existing formal digest matches main branch: raises UnicodeDecodeError
+    # and preserves the existing file byte-for-byte instead of treating it as empty and overwriting it.
+    bad_utf8_bytes = b"\xff\xfe{\"emails\": []}"
+    for tag, cli_mod in (("base_bad_utf8", base_cli), ("head_bad_utf8", head_cli)):
+        bad_home = tmp_path / tag
+        bad_out_dir = bad_home / "skills" / "market-digest" / "output"
+        bad_out_dir.mkdir(parents=True)
+        bad_file = bad_out_dir / f"digest_{today_hkt}_AM.json"
+        bad_file.write_bytes(bad_utf8_bytes)
+        cli_mod.DATA_ROOT = bad_home
+        cli_mod.WORKSPACE = bad_home
+        cli_mod.DB_PATH = bad_home / "skills" / "market-digest" / "vectors.db"
+        cli_mod.DIGEST_OUTPUT_DIR = bad_out_dir
+        _emails_bad, cfg_bad = _build_identical_inputs()
+        with (
+            patch.object(
+                cli_mod,
+                "fetch_new_emails",
+                create_autospec(cli_mod.fetch_new_emails, side_effect=AssertionError("must fail before fetching")),
+            ),
+            pytest.raises(UnicodeDecodeError),
+        ):
+            cli_mod.cmd_digest(SimpleNamespace(period="AM", mail_proxy_stdin=False), cfg_bad)
+        assert bad_file.read_bytes() == bad_utf8_bytes
+
+
+@pytest.mark.asyncio
+async def test_r5_shadow_tool_returns_immediately_and_never_holds_formal_locks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 Item 2A (Codex line 7):
+    1. In both ``shadow_compare`` and ``shadow_compare_user_only``, after Gmail + TMTB
+       finish persisting, ``market_digest_inputs(action='prepare')`` returns the formal
+       response IMMEDIATELY without waiting for Feishu token acquisition or shadow compare.
+    2. Formal ``action='read'`` works immediately while Feishu token acquisition is still blocked.
+    3. While the isolated shadow subprocess runs on the host, ``run_shadow_compare_inputs``
+       NEVER holds formal ``_execution_lock`` or ``_period_lock`` (only its own ``_shadow_lock``),
+       so concurrent formal ``prepare_execution_inputs`` proceeds unblocked and the formal
+       attempt file is never mutated by the shadow task.
+    """
+    import asyncio
+    import fcntl
+    import os
+    import threading
+    from datetime import timezone as _tz
+    from src.dalton.tools import market_digest_tools as md_tools
+
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+
+    owner_id = str(uuid.uuid4())
+    monkeypatch.setenv("DALTON_MARKET_DIGEST_OWNER_ID", owner_id)
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "adm-secret-r5")
+
+    mdi = _load_module("test_mdi_r5_shadow_decouple", SCRIPTS_DIR / "market_digest_inputs.py")
+    bridge_mod = _load_module("test_bridge_r5_shadow_decouple", SCRIPTS_DIR / "researchdata_bridge.py")
+
+    hkt = _tz(timedelta(hours=8))
+    now_hkt = datetime(2026, 11, 29, 9, 20, tzinfo=hkt)
+    today_hkt = now_hkt.strftime("%Y-%m-%d")
+
+    for shadow_backend in ("shadow_compare", "shadow_compare_user_only"):
+        monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", shadow_backend)
+        root = tmp_path / f"decouple_{shadow_backend}"
+        skill_dir = root / "skills" / "market-digest"
+        (skill_dir / "scripts").mkdir(parents=True)
+        (skill_dir / "scripts" / "market_digest_cli.py").write_text("# stub\n", encoding="utf-8")
+        digest_out = skill_dir / "output"
+        digest_out.mkdir(parents=True)
+        tmtb_out = root / "tmtb_out"
+        tmtb_out.mkdir(parents=True)
+        tmtb_script = root / "tmtb.py"
+        tmtb_script.write_text("# stub\n", encoding="utf-8")
+        monkeypatch.setenv("DALTON_RESEARCH_HOME", str(root))
+
+        prep_cfg = mdi.PrepareConfig(
+            state_root=root / "state",
+            skill_dir=skill_dir,
+            tmtb_script=tmtb_script,
+            digest_output_dir=digest_out,
+            tmtb_output_dir=tmtb_out,
+            python_executable=Path(sys.executable),
+            repo_root=REPO_ROOT,
+        )
+        exec_id = str(uuid.uuid4())
+
+        token_started = asyncio.Event()
+        release_token = asyncio.Event()
+        shadow_entered = threading.Event()
+        release_shadow = threading.Event()
+        formal_locks_verified_free = False
+        shadow_lock_verified_held = False
+
+        def _runner(
+            argv: list[str],
+            *,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            stdout_limit_bytes: int,
+            stderr_limit_bytes: int,
+            on_spawn: Any = None,
+            input_bytes: bytes | None = None,
+        ) -> Any:
+            _ = (env, timeout_seconds, stdout_limit_bytes, stderr_limit_bytes, input_bytes)
+            if "market_digest_cli.py" in argv[1] and "shadow-compare" in argv:
+                shadow_entered.set()
+                assert release_shadow.wait(timeout=10.0), "Timed out waiting to release shadow child"
+                return mdi.ChildResult(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "date": today_hkt,
+                            "period": "AM",
+                            "shadow_compare": {
+                                "ok": True,
+                                "all_green": True,
+                                "report_written": True,
+                                "failed_reads": 0,
+                                "all_green_reasons": [],
+                            },
+                        }
+                    ),
+                    stdout_truncated=False,
+                    stderr_byte_count=0,
+                    stderr_truncated=False,
+                    timed_out=False,
+                    pid=71003,
+                    still_running=False,
+                )
+            if "market_digest_cli.py" in argv[1]:
+                if on_spawn:
+                    on_spawn(71001)
+                if "--shadow-compare-out" in argv:
+                    mp = Path(argv[argv.index("--shadow-compare-out") + 1])
+                    mp.parent.mkdir(parents=True, exist_ok=True)
+                    mp.write_text(
+                        json.dumps({"ok": True, "date": today_hkt, "period": "AM", "prod_compare_items": [], "prod_coverage": {"more_unfetched": False}}),
+                        encoding="utf-8",
+                    )
+                snap = digest_out / f"digest_{today_hkt}_AM.json"
+                snap.write_text(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "status": "emails_fetched",
+                            "date": today_hkt,
+                            "period": "AM",
+                            "emails": [{"id": "g-r5-1", "from": "analyst@gs.com", "subject": "S", "date": today_hkt, "body": "IMMEDIATE_FORMAL_BODY"}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return mdi.ChildResult(
+                    returncode=0,
+                    stdout=json.dumps({"ok": True, "status": "emails_fetched", "date": today_hkt, "period": "AM", "count": 1, "output_file": str(snap)}),
+                    stdout_truncated=False,
+                    stderr_byte_count=0,
+                    stderr_truncated=False,
+                    timed_out=False,
+                    pid=71001,
+                    still_running=False,
+                )
+            if on_spawn:
+                on_spawn(71002)
+            t_snap = tmtb_out / f"tmtb_{today_hkt}_AM.json"
+            t_snap.write_text(json.dumps({"ok": True, "status": "no_new_docs", "date": today_hkt, "period": "AM", "docs": [], "pending_snippets": []}), encoding="utf-8")
+            return mdi.ChildResult(
+                returncode=0,
+                stdout=json.dumps({"ok": True, "status": "no_new_docs", "date": today_hkt, "period": "AM", "output_file": str(t_snap)}),
+                stdout_truncated=False,
+                stderr_byte_count=0,
+                stderr_truncated=False,
+                timed_out=False,
+                pid=71002,
+                still_running=False,
+            )
+
+        cfg_stub = SimpleNamespace(
+            market_digest_state_root=prep_cfg.state_root,
+            market_digest_prepare_config=root / "prep.json",
+            backend_internal_url="http://127.0.0.1:8000",
+            admin_token="adm-secret-r5",
+        )
+        server_obj = object.__new__(bridge_mod.ResearchDataBridge)
+        server_obj.cfg = cfg_stub
+        fake_uds = SimpleNamespace(is_revoked=False, stop=lambda: None)
+
+        def _bridge_prep(loaded_cfg: Any, per: str, eid: str, **kw: Any) -> dict[str, Any]:
+            return mdi.prepare_execution_inputs(loaded_cfg, per, eid, now=now_hkt, runner=_runner, env_builder=lambda *a, **k: {}, **kw)
+
+        def _bridge_shadow(loaded_cfg: Any, per: str, eid: str, **kw: Any) -> dict[str, Any]:
+            with patch.object(
+                mdi,
+                "_start_mail_uds_proxy",
+                create_autospec(mdi._start_mail_uds_proxy, return_value=(fake_uds, b'{"uds_socket_path":"/tmp/sh5.sock"}\n')),
+            ):
+                return mdi.run_shadow_compare_inputs(loaded_cfg, per, eid, now=now_hkt, runner=_runner, env_builder=lambda *a, **k: {}, **kw)
+
+        async def _post_bridge(path: str, body: Mapping[str, Any], timeout: float) -> tuple[int, dict[str, Any] | None]:
+            _ = timeout
+            if path == "/internal/market-digest/prepare":
+                return await server_obj.handle_market_digest_prepare(dict(body))
+            if path == "/internal/market-digest/shadow-compare":
+                return await server_obj.handle_market_digest_shadow_compare(dict(body))
+            return await server_obj.handle_market_digest_read(dict(body))
+
+        async def _slow_token(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            token_started.set()
+            await release_token.wait()
+            return {
+                "mode": "user_only" if shadow_backend == "shadow_compare_user_only" else "dual_feishu",
+                "run_mode": "shadow",
+                "production_source": "legacy_gws",
+                "shadow_source": "user_only" if shadow_backend == "shadow_compare_user_only" else "dual_feishu",
+                "ingest_backend": shadow_backend,
+                "mail_exchange_handle": "h.s",
+                "user_mailbox": {"access_token": "u", "expires_at": int(now_hkt.timestamp()) + 3600, "mailbox_id": "me", "auth_epoch": 1, "token_generation": 1, "provider_account_id": "ou_1"},
+                "public_mailbox": (
+                    None
+                    if shadow_backend == "shadow_compare_user_only"
+                    else {"tenant_access_token": "t", "expires_at": int(now_hkt.timestamp()) + 3600, "mailbox_id": "pub@x.com"}
+                ),
+            }
+
+        tool_obj = md_tools.create_market_digest_tools()[0]
+        ident = _sample_owner_identity(owner_id, exec_id)
+        with (
+            patch.object(bridge_mod, "_load_market_digest_prepare_config", create_autospec(bridge_mod._load_market_digest_prepare_config, return_value=prep_cfg)),
+            patch.object(bridge_mod, "_call_prepare_execution_inputs", create_autospec(bridge_mod._call_prepare_execution_inputs, side_effect=_bridge_prep)),
+            patch.object(bridge_mod, "_call_run_shadow_compare_inputs", create_autospec(bridge_mod._call_run_shadow_compare_inputs, side_effect=_bridge_shadow)),
+            patch.object(md_tools, "_server_identity", create_autospec(md_tools._server_identity, return_value=ident)),
+            patch.object(md_tools, "is_internal_or_admin", create_autospec(md_tools.is_internal_or_admin, return_value=True)),
+            patch.object(md_tools, "authorize_market_digest_execution", create_autospec(md_tools.authorize_market_digest_execution, return_value={"ok": True})),
+            patch.object(md_tools, "build_market_digest_mail_bundle", create_autospec(md_tools.build_market_digest_mail_bundle, side_effect=_slow_token)),
+            patch.object(md_tools, "_post_json", create_autospec(md_tools._post_json, side_effect=_post_bridge)),
+        ):
+            # 1. Tool returns formal_response IMMEDIATELY even while Feishu token fetch is blocked indefinitely!
+            prep_res = json.loads(
+                await asyncio.wait_for(
+                    tool_obj.ainvoke({"period": "AM", "action": "prepare"}, config={"configurable": {}}),
+                    timeout=5.0,
+                )
+            )
+            assert prep_res["ok"] is True
+            assert prep_res["usable"] is True
+            assert prep_res["preparation_status"] == "ready"
+            assert not release_token.is_set()
+
+            # 2. Automation can immediately read the prepared batch while shadow token is still blocked!
+            read_res = json.loads(
+                await asyncio.wait_for(
+                    tool_obj.ainvoke({"period": "AM", "action": "read", "offset": 0, "max_chars": 16000}, config={"configurable": {}}),
+                    timeout=5.0,
+                )
+            )
+            assert read_res["ok"] is True
+            assert "IMMEDIATE_FORMAL_BODY" in read_res["text"]
+
+            # Snapshot formal attempt bytes before shadow runs
+            att_files = list((prep_cfg.state_root / "attempts" / "AM").glob("*.json"))
+            assert len(att_files) == 1
+            att_before_bytes = att_files[0].read_bytes()
+
+            # 3. Release token -> shadow subprocess starts on host -> verify formal locks are FREE while shadow runs!
+            try:
+                await asyncio.wait_for(token_started.wait(), timeout=5.0)
+                release_token.set()
+                entered = await asyncio.to_thread(shadow_entered.wait, 5.0)
+                assert entered, "Expected isolated shadow subprocess to start"
+
+                # Verify formal execution lock & period lock are completely UNCONTENDED (acquire via non-blocking flock)
+                exec_lock_p = prep_cfg.state_root / "locks" / f"execution_{exec_id}.lock"
+                period_lock_p = prep_cfg.state_root / "locks" / "prepare_AM.lock"
+                shadow_lock_p = prep_cfg.state_root / "locks" / "shadow_AM.lock"
+                assert shadow_lock_p.is_file()
+
+                # Concurrent formal prepare for a new execution on the SAME AM shift succeeds immediately without waiting!
+                concurrent_exec = str(uuid.uuid4())
+                concurrent_res = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        mdi.prepare_execution_inputs,
+                        prep_cfg,
+                        "AM",
+                        concurrent_exec,
+                        now=now_hkt,
+                        runner=_runner,
+                        env_builder=lambda *a, **k: {},
+                        shadow_backend=shadow_backend,
+                    ),
+                    timeout=3.0,
+                )
+                assert concurrent_res["ok"] is True
+                assert concurrent_res["reused"] is True
+                # Also verify non-blocking flock on execution_{exec_id}.lock & prepare_AM.lock succeeds
+                for lp in (exec_lock_p, period_lock_p):
+                    fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd)
+                formal_locks_verified_free = True
+                # Verify shadow lock IS held by the active shadow task (thread lock on shadow_AM.lock is locked)
+                sh_tlock = mdi._thread_lock_for(shadow_lock_p.resolve())
+                shadow_lock_verified_held = sh_tlock.locked()
+            finally:
+                release_token.set()
+                release_shadow.set()
+                await md_tools.wait_for_background_shadow_tasks(timeout=5.0)
+
+        assert formal_locks_verified_free is True
+        assert shadow_lock_verified_held is True
+        # Formal attempt file was NEVER mutated by the isolated shadow task!
+        assert att_files[0].read_bytes() == att_before_bytes
+        # Shadow result persisted to isolated shadow_state and surfaced via status_inputs!
+        st = mdi.status_inputs(prep_cfg.state_root, "AM", date=today_hkt)
+        assert st["shadow_compare"]["ok"] is True
+        assert st["shadow_compare"]["all_green"] is True
+        assert (prep_cfg.state_root / "shadow_state" / "AM" / f"{today_hkt}.json").is_file()
+
+
+def test_r5_shadow_sampling_runs_after_formal_persist_and_any_failure_marks_shift_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 Item 2B (Codex line 14):
+    1. Shadow compare item sampling (`_extract_shadow_compare_items`) runs strictly AFTER
+       the formal Gmail snapshot first write, Gmail labelling, image queue processing, and
+       final formal snapshot write.
+    2. Extraction failure (e.g. `gmail_items` raises `KeyError` on a FUNDA AI email) never
+       breaks formal Gmail output, writes an explicit failure sidecar (`ok: False`), and
+       causes `cmd_shadow_compare` to record the shift as FAILED (even when Feishu returns 0 emails).
+    3. Sidecar write failure (missing compare_input file on disk) never breaks formal Gmail
+       output; host still passes `--compare-input` and `cmd_shadow_compare` records the shift
+       as FAILED (`shadow_compare_input_missing`), never green on empty baseline.
+    4. Corrupt / unreadable / invalid compare_input file causes `cmd_shadow_compare` to record
+       the shift as FAILED (`shadow_compare_input_read_failed:*` / `shadow_compare_input_invalid`).
+    """
+    from datetime import timezone as _tz
+    from io import StringIO
+
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+
+    cli = _load_module("test_cli_r5_sampling", MD_CLI_PATH)
+    mdi = _load_module("test_mdi_r5_sampling", SCRIPTS_DIR / "market_digest_inputs.py")
+    cli.DATA_ROOT = tmp_path
+    cli.WORKSPACE = tmp_path
+    cli.DB_PATH = tmp_path / "skills" / "market-digest" / "vectors.db"
+    cli.DIGEST_OUTPUT_DIR = tmp_path / "skills" / "market-digest" / "output"
+    cli.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cli.DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    fmi = cli.feishu_ingest_helpers()
+    today_hkt = datetime.now(_tz(timedelta(hours=8))).strftime("%Y-%m-%d")
+
+    cfg = {
+        "gmail": {"label_id": "LBL_PROCESSED"},
+        "email_sources": {"domains": ["gs.com", "substack.com"], "priority_senders": ["analyst"]},
+        "embedding": {"model": "gemini-embedding-2-preview"},
+        "_fetch_coverage": {"more_unfetched": False, "pages": 1, "listed": 2},
+    }
+    mail_1 = {
+        "id": "gmail-r5-samp-1",
+        "from": "analyst@gs.com",
+        "subject": "Sales Note 1",
+        "date": today_hkt,
+        "body": "BODY_1",
+        "_mime_payload": {"payload": {"headers": [{"name": "Message-ID", "value": "<samp-1@gs.com>"}]}},
+    }
+    mail_2 = {
+        "id": "gmail-r5-samp-2",
+        "from": "fundaai@substack.com",
+        "subject": "Funda Note 2",
+        "date": today_hkt,
+        "body": "BODY_2",
+        "source": "funda-ai",
+        "_mime_payload": {"payload": {"headers": [{"name": "Message-ID", "value": "<samp-2@substack.com>"}], "bad_marker": True}},
+    }
+
+    # --- 1. Ordering: sampling runs strictly AFTER formal first write -> label -> image queue -> final write ---
+    order: list[str] = []
+    orig_atomic = cli.image_helpers().atomic_json
+    orig_extract = cli._extract_shadow_compare_items
+    meta_ok_path = tmp_path / "meta_ok.json"
+
+    def _spy_atomic(path: Path, data: Any) -> None:
+        if Path(path).name.startswith("digest_"):
+            stage = "formal_first_write" if data.get("image_ingestion") == {"status": "pending"} else "formal_final_write"
+            order.append(stage)
+        orig_atomic(path, data)
+
+    def _spy_extract(emails_arg: list[dict[str, Any]]) -> tuple[Any, Any]:
+        order.append("shadow_sample_extract")
+        return orig_extract(emails_arg)
+
+    img_helper_spy = SimpleNamespace(
+        atomic_json=_spy_atomic,
+        drain=lambda *a, **k: {"ok": True, "status": "ok"},
+        enqueue=lambda *a, **k: None,
+    )
+    buf_order = StringIO()
+    with (
+        patch.object(cli, "JSON_MODE", True),
+        patch.object(cli, "image_helpers", create_autospec(cli.image_helpers, return_value=img_helper_spy)),
+        patch.object(cli, "fetch_new_emails", create_autospec(cli.fetch_new_emails, return_value=[dict(mail_1)])),
+        patch.object(cli, "ingest_funda_emails", create_autospec(cli.ingest_funda_emails, return_value={"received": 0, "status": "ok"})),
+        patch.object(cli, "queue_email_images", create_autospec(cli.queue_email_images, return_value={"status": "no_images"})),
+        patch.object(cli, "index_raw_emails", create_autospec(cli.index_raw_emails, return_value=1)),
+        patch.object(cli, "label_emails", create_autospec(cli.label_emails, side_effect=lambda *_a: order.append("label_emails"))),
+        patch.object(cli, "process_image_queue", create_autospec(cli.process_image_queue, side_effect=lambda *_a, **_k: (order.append("process_image_queue"), {"ok": True, "status": "ok"})[1])),
+        patch.object(cli, "_extract_shadow_compare_items", create_autospec(cli._extract_shadow_compare_items, side_effect=_spy_extract)),
+        patch.object(cli, "output", create_autospec(cli.output, side_effect=lambda d: buf_order.write(json.dumps(d)))),
+    ):
+        cli.cmd_digest(SimpleNamespace(period="AM", mail_proxy_stdin=False, shadow_compare_out=str(meta_ok_path)), dict(cfg))
+
+    assert order == [
+        "formal_first_write",
+        "label_emails",
+        "process_image_queue",
+        "formal_final_write",
+        "shadow_sample_extract",
+    ]
+    assert json.loads(meta_ok_path.read_text(encoding="utf-8"))["ok"] is True
+
+    # --- 2. Extraction error on 2nd email (e.g. funda-ai MIME triggers KeyError) ---
+    import research_image_ingest as _rii
+
+    orig_gmail_items = _rii.gmail_items
+
+    def _boom_on_second(payload: dict[str, Any]) -> list[Any]:
+        if isinstance(payload, dict) and payload.get("payload", {}).get("bad_marker"):
+            raise KeyError("bad_mime_part")
+        return orig_gmail_items(payload)
+
+    meta_extract_fail = tmp_path / "meta_extract_fail.json"
+    labeled_2: list[str] = []
+    buf_2 = StringIO()
+    with (
+        patch.object(_rii, "gmail_items", create_autospec(_rii.gmail_items, side_effect=_boom_on_second)),
+        patch.object(cli, "JSON_MODE", True),
+        patch.object(cli, "fetch_new_emails", create_autospec(cli.fetch_new_emails, return_value=[dict(mail_1), dict(mail_2)])),
+        patch.object(cli, "ingest_funda_emails", create_autospec(cli.ingest_funda_emails, return_value={"received": 1, "status": "ok"})),
+        patch.object(cli, "queue_email_images", create_autospec(cli.queue_email_images, return_value={"status": "no_images"})),
+        patch.object(cli, "index_raw_emails", create_autospec(cli.index_raw_emails, return_value=1)),
+        patch.object(cli, "label_emails", create_autospec(cli.label_emails, side_effect=lambda ids, _l: labeled_2.extend(ids))),
+        patch.object(cli, "process_image_queue", create_autospec(cli.process_image_queue, return_value={"ok": True, "status": "ok"})),
+        patch.object(cli, "output", create_autospec(cli.output, side_effect=lambda d: buf_2.write(json.dumps(d)))),
+    ):
+        cli.cmd_digest(SimpleNamespace(period="PM", mail_proxy_stdin=False, shadow_compare_out=str(meta_extract_fail)), dict(cfg))
+
+    out_2 = json.loads(buf_2.getvalue())
+    assert out_2["ok"] is True
+    assert out_2["status"] == "emails_fetched"
+    assert labeled_2 == ["gmail-r5-samp-1", "gmail-r5-samp-2"]
+    sidecar_2 = json.loads(meta_extract_fail.read_text(encoding="utf-8"))
+    assert sidecar_2["ok"] is False
+    assert sidecar_2["error"] == "shadow_sample_extract_failed:KeyError"
+    assert sidecar_2["prod_compare_items"] == []
+
+    def _run_shadow_with_input(compare_input_arg: str | None, exec_tag: str) -> dict[str, Any]:
+        fake_proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+        fake_proxy.production_source = "legacy_gws"
+        fake_proxy.shadow_source = "user_only"
+        fake_proxy.ingest_backend = "shadow_compare_user_only"
+        fake_proxy.execution_id = exec_tag
+        fake_proxy.list_folders.return_value = [{"folder_id": "INBOX", "name": "Inbox"}]
+        fake_proxy.list_messages.return_value = {"items": [], "has_more": False, "page_token": ""}
+        fake_proxy.check_epoch.return_value = {"ok": True}
+        desc = {
+            "uds_socket_path": "/tmp/fake.sock",
+            "session_secret": "sec",
+            "production_source": "legacy_gws",
+            "shadow_source": "user_only",
+            "ingest_backend": "shadow_compare_user_only",
+            "execution_id": exec_tag,
+        }
+        buf_s = StringIO()
+        with (
+            patch.object(sys, "stdin", StringIO(json.dumps(desc) + "\n")),
+            patch.object(cli, "JSON_MODE", True),
+            patch.object(fmi, "FeishuMailProxyClient", create_autospec(fmi.FeishuMailProxyClient, return_value=fake_proxy)),
+            patch.object(cli, "output", create_autospec(cli.output, side_effect=lambda d: buf_s.write(json.dumps(d)))),
+        ):
+            cli.cmd_shadow_compare(
+                SimpleNamespace(period="PM", date=today_hkt, mail_proxy_stdin=True, compare_input=compare_input_arg),
+                dict(cfg),
+            )
+        return json.loads(buf_s.getvalue())["shadow_compare"]
+
+    # Downstream shadow compare MUST mark shift FAILED on extraction error (NEVER green on empty Feishu)!
+    sc_extract_fail = _run_shadow_with_input(str(meta_extract_fail), "exec-r5-extract-fail")
+    assert sc_extract_fail["ok"] is False
+    assert sc_extract_fail["all_green"] is False
+    assert sc_extract_fail["shadow_error"] == "shadow_sample_extract_failed:KeyError"
+
+    # --- 3. Sidecar write failure -> missing file -> host still passes --compare-input -> shift FAILED ---
+    missing_meta = tmp_path / "missing_dir" / "does_not_exist.json"
+    sc_missing = _run_shadow_with_input(str(missing_meta), "exec-r5-missing-file")
+    assert sc_missing["ok"] is False
+    assert sc_missing["all_green"] is False
+    assert sc_missing["shadow_error"] == "shadow_compare_input_missing"
+
+    # Also verify host `_run_isolated_shadow_subprocess` ALWAYS passes `--compare-input` even when file is missing!
+    seen_argv: list[list[str]] = []
+    prep_cfg = mdi.PrepareConfig(
+        state_root=tmp_path / "host_state",
+        skill_dir=tmp_path / "skills" / "market-digest",
+        tmtb_script=tmp_path / "tmtb.py",
+        digest_output_dir=cli.DIGEST_OUTPUT_DIR,
+        tmtb_output_dir=tmp_path / "tmtb_out",
+        python_executable=Path(sys.executable),
+        repo_root=REPO_ROOT,
+    )
+    (prep_cfg.skill_dir / "scripts").mkdir(parents=True, exist_ok=True)
+    (prep_cfg.skill_dir / "scripts" / "market_digest_cli.py").write_text("# stub\n", encoding="utf-8")
+    prep_cfg.tmtb_script.write_text("# stub\n", encoding="utf-8")
+    prep_cfg.tmtb_output_dir.mkdir(parents=True, exist_ok=True)
+
+    def _capture_shadow_argv(argv: list[str], **_kw: Any) -> Any:
+        seen_argv.append(list(argv))
+        return mdi.ChildResult(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "ok": True,
+                    "date": today_hkt,
+                    "period": "PM",
+                    "shadow_compare": sc_missing,
+                }
+            ),
+            stdout_truncated=False,
+            stderr_byte_count=0,
+            stderr_truncated=False,
+            timed_out=False,
+            pid=72001,
+            still_running=False,
+        )
+
+    fake_uds_m = SimpleNamespace(is_revoked=False, stop=lambda: None)
+    with patch.object(
+        mdi,
+        "_start_mail_uds_proxy",
+        create_autospec(mdi._start_mail_uds_proxy, return_value=(fake_uds_m, b'{"uds_socket_path":"/tmp/x.sock"}\n')),
+    ):
+        host_missing_state = mdi._run_isolated_shadow_subprocess(
+            prep_cfg,
+            prep_cfg.state_root,
+            None,
+            period="PM",
+            date_str=today_hkt,
+            exec_ident="exec-r5-missing-host",
+            runner=_capture_shadow_argv,
+            env_builder=lambda *a, **k: {},
+            mail_bundle={"ingest_backend": "shadow_compare_user_only"},
+            compare_input_path=missing_meta,
+            persist_attempt=False,
+        )
+    assert len(seen_argv) == 1
+    assert "--compare-input" in seen_argv[0]
+    assert seen_argv[0][seen_argv[0].index("--compare-input") + 1] == str(missing_meta)
+    assert host_missing_state["ok"] is False
+    assert host_missing_state["failed"] is True
+    assert host_missing_state["reason"] == "shadow_compare_input_missing"
+
+    # --- 4. Corrupt / unreadable and schema-invalid compare_input files -> shift FAILED ---
+    corrupt_meta = tmp_path / "meta_corrupt.json"
+    corrupt_meta.write_bytes(b"\xff\xfe{not valid json")
+    sc_corrupt = _run_shadow_with_input(str(corrupt_meta), "exec-r5-corrupt-file")
+    assert sc_corrupt["ok"] is False
+    assert sc_corrupt["all_green"] is False
+    assert str(sc_corrupt["shadow_error"]).startswith("shadow_compare_input_read_failed:")
+
+    invalid_meta = tmp_path / "meta_invalid.json"
+    invalid_meta.write_text(json.dumps({"ok": True, "date": today_hkt}), encoding="utf-8")
+    sc_invalid = _run_shadow_with_input(str(invalid_meta), "exec-r5-invalid-file")
+    assert sc_invalid["ok"] is False
+    assert sc_invalid["all_green"] is False
+    assert sc_invalid["shadow_error"] == "shadow_compare_input_invalid"

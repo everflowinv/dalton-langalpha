@@ -397,6 +397,62 @@ def _period_lock(state_root: Path, period: str):
             os.close(fd)
 
 
+@contextmanager
+def _shadow_lock(state_root: Path, period: str):
+    """Dedicated lock for isolated shadow-compare runs.
+
+    Completely separate from ``_period_lock`` and ``_execution_lock`` so shadow
+    scanning and reconciliation NEVER block formal prepare or read requests.
+    """
+    lock_dir = state_root / "locks"
+    if lock_dir.is_symlink():
+        raise PrepareConfigError("state record must be a regular file")
+    _mkdir(lock_dir)
+    lock_path = lock_dir / f"shadow_{period}.lock"
+    if lock_path.is_symlink() or not _contained(lock_path, lock_dir):
+        raise PrepareConfigError("state record must be a regular file")
+    thread_lock = _thread_lock_for(lock_path.resolve())
+    with thread_lock:
+        flags = os.O_CREAT | os.O_RDWR
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(lock_path, flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _shadow_state_path(state_root: Path, period: str, date_str: str) -> Path:
+    safe_date = re.sub(r"[^0-9-]+", "_", str(date_str or "").strip())[:16] or "unknown"
+    return state_root / "shadow_state" / period / f"{safe_date}.json"
+
+
+def _save_shadow_state(
+    state_root: Path,
+    period: str,
+    date_str: str,
+    shadow_state: Mapping[str, Any],
+) -> None:
+    _atomic_json(_shadow_state_path(state_root, period, date_str), dict(shadow_state))
+
+
+def _load_shadow_state(
+    state_root: Path,
+    period: str,
+    date_str: str,
+) -> dict[str, Any] | None:
+    return _load_state_json(_shadow_state_path(state_root, period, date_str), MAX_JSON_BYTES)
+
+
 def _signal_owned_group(pid: int, sig: int, *, leader_alive: bool) -> bool:
     """Signal the session started for ``pid``. Never signal this process group."""
 
@@ -3036,7 +3092,7 @@ def _ensure_failed_shadow_report_on_disk(
 def _record_shadow_shift_outcome(
     config: PrepareConfig,
     state_root: Path,
-    attempt: dict[str, Any],
+    attempt: dict[str, Any] | None,
     *,
     period: str,
     exec_ident: str,
@@ -3044,13 +3100,23 @@ def _record_shadow_shift_outcome(
     eff_shadow_failure: Mapping[str, str] | None,
     parsed_stdout: Mapping[str, Any] | None,
     child_timed_out: bool,
-) -> None:
-    """Persist the shadow compare outcome & failure reason inside the shift attempt.
+    date_str: str | None = None,
+    persist_attempt: bool = True,
+) -> dict[str, Any]:
+    """Persist the shadow compare outcome & failure reason.
 
-    When shadow failed (token, proxy, scan, timeout, or report write), independently
-    retries writing the failed shadow report and ALWAYS persists the failure state
-    with the shift attempt so no failure reason is ever lost. Never fails Gmail production.
+    Always writes the outcome atomically to ``shadow_state/{period}/{date}.json``
+    (and retries writing the failed shadow report on disk). Only writes to the
+    formal ``attempt`` file when ``persist_attempt=True``; isolated shadow tasks
+    run under ``_shadow_lock`` with ``persist_attempt=False`` so they never mutate
+    formal attempt state or contend on formal locks.
     """
+    eff_date = str(
+        date_str
+        or (attempt.get("authoritative_date") if isinstance(attempt, Mapping) else "")
+        or (attempt.get("started_hkt_date") if isinstance(attempt, Mapping) else "")
+        or hong_kong_date(datetime.now(HKT))
+    )
     child_shadow = (
         parsed_stdout.get("shadow_compare")
         if isinstance(parsed_stdout, Mapping) and isinstance(parsed_stdout.get("shadow_compare"), Mapping)
@@ -3127,7 +3193,7 @@ def _record_shadow_shift_outcome(
         retry_reason = primary_reason or "shadow_failed"
         retry_ok, retry_err = _ensure_failed_shadow_report_on_disk(
             config,
-            date_str=str(attempt.get("authoritative_date") or attempt["started_hkt_date"]),
+            date_str=eff_date,
             period=period,
             ingest_backend=shadow_backend,
             reason=retry_reason,
@@ -3147,7 +3213,7 @@ def _record_shadow_shift_outcome(
             shadow_ok = False
             all_green = False
 
-    attempt["shadow_compare"] = {
+    shadow_state: dict[str, Any] = {
         "ingest_backend": shadow_backend,
         "ok": shadow_ok,
         "all_green": all_green,
@@ -3159,13 +3225,25 @@ def _record_shadow_shift_outcome(
         "report_write_error": report_write_error,
         "execution_id": exec_ident,
     }
-    _persist(state_root, attempt)
+    try:
+        _save_shadow_state(state_root, period, eff_date, shadow_state)
+    except OSError as exc:
+        logger.warning(
+            "Failed to persist isolated shadow_state file (period=%s, date=%s, err=%s)",
+            period,
+            eff_date,
+            type(exc).__name__,
+        )
+    if persist_attempt and isinstance(attempt, dict):
+        attempt["shadow_compare"] = dict(shadow_state)
+        _persist(state_root, attempt)
+    return shadow_state
 
 
 def _run_isolated_shadow_subprocess(
     config: PrepareConfig,
     state_root: Path,
-    attempt: dict[str, Any],
+    attempt: dict[str, Any] | None,
     *,
     period: str,
     date_str: str,
@@ -3177,13 +3255,15 @@ def _run_isolated_shadow_subprocess(
     admin_token: str = "",
     shadow_failure: Mapping[str, Any] | None = None,
     compare_input_path: Path | None = None,
+    persist_attempt: bool = True,
 ) -> dict[str, Any]:
     """Run Feishu shadow scan + epoch check + report write in its OWN isolated subprocess.
 
     Invoked strictly AFTER formal Gmail digest & TMTB have completed and persisted.
     Uses its own independent deadline (`_shadow_subprocess_timeout_seconds()`); any
-    timeout, crash, proxy failure, or revocation is recorded on ``attempt['shadow_compare']``
-    and NEVER affects the formal Gmail result.
+    timeout, crash, proxy failure, or revocation is recorded in ``shadow_state``
+    (and ``attempt['shadow_compare']`` only when ``persist_attempt=True``) and NEVER
+    affects the formal Gmail result.
     """
     eff_shadow_failure: dict[str, str] | None = (
         {
@@ -3205,7 +3285,9 @@ def _run_isolated_shadow_subprocess(
     child_timed_out = False
     proxy_revoked = False
     child_env = _child_env(config, env_builder)
-    meta_arg = compare_input_path if (compare_input_path is not None and compare_input_path.is_file()) else None
+    # Always pass compare_input_path when configured so a missing/failed Gmail sidecar
+    # is explicitly detected and recorded as a failed shift (never treated as empty green).
+    meta_arg = compare_input_path
 
     try:
         if eff_shadow_failure is not None:
@@ -3295,7 +3377,7 @@ def _run_isolated_shadow_subprocess(
             "reason": "integration_epoch_revoked",
         }
 
-    _record_shadow_shift_outcome(
+    return _record_shadow_shift_outcome(
         config,
         state_root,
         attempt,
@@ -3305,8 +3387,9 @@ def _run_isolated_shadow_subprocess(
         eff_shadow_failure=eff_shadow_failure,
         parsed_stdout=parsed_stdout,
         child_timed_out=child_timed_out,
+        date_str=date_str,
+        persist_attempt=persist_attempt,
     )
-    return dict(attempt.get("shadow_compare") or {})
 
 
 def _begin(
@@ -3983,9 +4066,9 @@ def run_shadow_compare_inputs(
 ) -> dict[str, Any]:
     """Run isolated Feishu shadow scan + epoch check + report write AFTER formal Gmail prepare.
 
-    Runs in its own separate subprocess with its own deadline and persists only
-    ``attempt['shadow_compare']`` (plus shadow report on disk). Never alters formal
-    digest/TMTB status or snapshots.
+    Holds ONLY ``_shadow_lock`` (NEVER ``_execution_lock`` or ``_period_lock``), runs in its
+    own separate subprocess with its own deadline, and writes ONLY to ``shadow_state`` and
+    ``shadow_reports``. Never alters formal digest/TMTB status, attempt files, or snapshots.
     """
     checked = validate_config(config)
     selected = _normalize_period(period)
@@ -4005,61 +4088,60 @@ def run_shadow_compare_inputs(
     state_root = checked.state_root
     try:
         _mkdir(state_root)
-        with _execution_lock(state_root, canonical):
-            with _period_lock(state_root, selected):
-                attempt: dict[str, Any] | None = None
-                binding, b_status = _load_binding(state_root, canonical)
-                if b_status == "ok" and binding is not None and binding.get("period") == selected:
-                    loaded_att, err = _load_bound_attempt(state_root, binding)
-                    if err is None and loaded_att is not None:
-                        attempt = loaded_att
-                if attempt is None:
-                    attempt = _covering_attempt(state_root, selected, hong_kong_date(current))
-                meta_path = _shadow_compare_meta_path(state_root, selected, canonical)
-                if attempt is None:
-                    shadow_backend = str(
-                        (shadow_failure.get("ingest_backend") if isinstance(shadow_failure, Mapping) else "")
-                        or ((mail_bundle or {}).get("ingest_backend") if isinstance(mail_bundle, Mapping) else "")
-                        or "shadow_compare"
-                    ).strip() or "shadow_compare"
-                    if isinstance(shadow_failure, Mapping):
-                        _ensure_failed_shadow_report_on_disk(
-                            checked,
-                            date_str=hong_kong_date(current),
-                            period=selected,
-                            ingest_backend=shadow_backend,
-                            reason=str(shadow_failure.get("reason") or "shadow_failed"),
-                            execution_id=canonical,
-                        )
-                    return {
-                        "ok": False,
-                        "code": "attempt_missing",
-                        "period": selected,
-                        "automation_execution_id": canonical,
-                    }
-                _attach_state(attempt, state_root)
-                date_str = str(attempt.get("authoritative_date") or attempt["started_hkt_date"])
-                shadow_state = _run_isolated_shadow_subprocess(
-                    checked,
-                    state_root,
-                    attempt,
-                    period=selected,
-                    date_str=date_str,
-                    exec_ident=canonical,
-                    runner=command_runner,
-                    env_builder=builder,
-                    mail_bundle=mail_bundle,
-                    backend_base_url=backend_base_url,
-                    admin_token=admin_token,
-                    shadow_failure=shadow_failure,
-                    compare_input_path=meta_path,
-                )
+        with _shadow_lock(state_root, selected):
+            attempt: dict[str, Any] | None = None
+            binding, b_status = _load_binding(state_root, canonical)
+            if b_status == "ok" and binding is not None and binding.get("period") == selected:
+                loaded_att, err = _load_bound_attempt(state_root, binding)
+                if err is None and loaded_att is not None:
+                    attempt = loaded_att
+            if attempt is None:
+                attempt = _covering_attempt(state_root, selected, hong_kong_date(current))
+            meta_path = _shadow_compare_meta_path(state_root, selected, canonical)
+            if attempt is None:
+                shadow_backend = str(
+                    (shadow_failure.get("ingest_backend") if isinstance(shadow_failure, Mapping) else "")
+                    or ((mail_bundle or {}).get("ingest_backend") if isinstance(mail_bundle, Mapping) else "")
+                    or "shadow_compare"
+                ).strip() or "shadow_compare"
+                if isinstance(shadow_failure, Mapping):
+                    _ensure_failed_shadow_report_on_disk(
+                        checked,
+                        date_str=hong_kong_date(current),
+                        period=selected,
+                        ingest_backend=shadow_backend,
+                        reason=str(shadow_failure.get("reason") or "shadow_failed"),
+                        execution_id=canonical,
+                    )
                 return {
-                    "ok": True,
+                    "ok": False,
+                    "code": "attempt_missing",
                     "period": selected,
                     "automation_execution_id": canonical,
-                    "shadow_compare": shadow_state,
                 }
+            date_str = str(attempt.get("authoritative_date") or attempt["started_hkt_date"])
+            shadow_state = _run_isolated_shadow_subprocess(
+                checked,
+                state_root,
+                None,
+                period=selected,
+                date_str=date_str,
+                exec_ident=canonical,
+                runner=command_runner,
+                env_builder=builder,
+                mail_bundle=mail_bundle,
+                backend_base_url=backend_base_url,
+                admin_token=admin_token,
+                shadow_failure=shadow_failure,
+                compare_input_path=meta_path,
+                persist_attempt=False,
+            )
+            return {
+                "ok": True,
+                "period": selected,
+                "automation_execution_id": canonical,
+                "shadow_compare": shadow_state,
+            }
     except Exception as exc:
         logger.warning(
             "run_shadow_compare_inputs failed (period=%s, err=%s)",
@@ -4384,6 +4466,11 @@ def status_inputs(
             "hashes": None,
             "batch_id": None,
         }
+    shadow_date = str(attempt.get("authoritative_date") or attempt["started_hkt_date"])
+    shadow_state = _load_shadow_state(root, selected, shadow_date)
+    if not isinstance(shadow_state, dict) and isinstance(attempt.get("shadow_compare"), dict):
+        shadow_state = dict(attempt["shadow_compare"])
+
     if attempt.get("phase") == "complete" and not _hashes_match(root, attempt):
         public = _public_from_attempt(attempt, digest_invoked=False, tmtb_invoked=False, reused=False)
         public["ok"] = False
@@ -4391,12 +4478,12 @@ def status_inputs(
         public["preparation_status"] = "snapshot_hash_mismatch"
         public["reason"] = "snapshot_hash_mismatch"
         public["hashes"] = None
-        if isinstance(attempt.get("shadow_compare"), dict):
-            public["shadow_compare"] = dict(attempt["shadow_compare"])
+        if isinstance(shadow_state, dict):
+            public["shadow_compare"] = dict(shadow_state)
         return public
     public = _public_from_attempt(attempt, digest_invoked=False, tmtb_invoked=False, reused=False)
-    if isinstance(attempt.get("shadow_compare"), dict):
-        public["shadow_compare"] = dict(attempt["shadow_compare"])
+    if isinstance(shadow_state, dict):
+        public["shadow_compare"] = dict(shadow_state)
     return public
 
 

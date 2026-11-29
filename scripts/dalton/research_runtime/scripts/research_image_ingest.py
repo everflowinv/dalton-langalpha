@@ -358,6 +358,32 @@ def fetch_item(item,job,proxy_ctx=None):
     raise ValueError('unknown_image_item')
 
 
+def _is_feishu_queue_job(job):
+    """Return True if a queued image job originated from Feishu mail (including inline ``kind='file'``)."""
+    if not isinstance(job, dict):
+        return False
+    if job.get('kind') == 'feishu':
+        return True
+    meta = job.get('metadata')
+    if isinstance(meta, dict):
+        if str(meta.get('source_channel') or '').strip().lower().startswith('feishu'):
+            return True
+        if str(meta.get('mail_channel') or '').strip().lower().startswith('feishu'):
+            return True
+        if str(meta.get('mailbox_key') or '').strip() or str(meta.get('feishu_message_id') or '').strip():
+            return True
+    payload = job.get('payload')
+    if isinstance(payload, dict):
+        if str(payload.get('source_channel') or '').strip().lower().startswith('feishu'):
+            return True
+        if str(payload.get('mailbox_key') or '').strip() or str(payload.get('feishu_message_id') or '').strip():
+            return True
+    doc_key = str(job.get('doc_key') or '').strip()
+    if doc_key.startswith('feishu:'):
+        return True
+    return False
+
+
 def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=None,legacy_gmail_only=False):
     if not 1<=seconds<=600 or not 1<=max_images<=500:raise ValueError('invalid_worker_limits')
     import fcntl
@@ -370,12 +396,13 @@ def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=No
     try:
         # New mail arrivals precede historical EML backfill, so history cannot
         # hold up the image evidence needed for the next market digest.
-        # In legacy_gmail_only mode (legacy_gws / Gmail formal), never touch Feishu queue jobs.
+        # In legacy_gmail_only mode (legacy_gws / Gmail formal), never touch Feishu queue jobs
+        # (including Feishu FUNDA AI inline image jobs queued as kind='file').
         queue_entries=[]
         for qf in (store.home/'queue').glob('*.json'):
-            qkind=json.loads(qf.read_text()).get('kind')
-            if legacy_gmail_only and qkind=='feishu':continue
-            queue_entries.append((qf,qkind))
+            qdoc=json.loads(qf.read_text())
+            if legacy_gmail_only and _is_feishu_queue_job(qdoc):continue
+            queue_entries.append((qf,qdoc.get('kind')))
         if legacy_gmail_only:
             queue_entries.sort(key=lambda pair:(pair[1]!='gmail',pair[0].stat().st_mtime))
         else:
@@ -384,7 +411,7 @@ def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=No
         for file in files:
             if time.monotonic()>=deadline or processed>=max_images:break
             job=json.loads(file.read_text())
-            if legacy_gmail_only and job.get('kind')=='feishu':continue
+            if legacy_gmail_only and _is_feishu_queue_job(job):continue
             if (source and source!=job['source']) or job['status']=='complete':continue
             if job.get('attempts',0)>=3 and not retry:continue
             job['attempts']=job.get('attempts',0)+1
@@ -426,7 +453,7 @@ def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=No
         remaining=[]
         for file in (store.home/'queue').glob('*.json'):
             j=json.loads(file.read_text())
-            if legacy_gmail_only and j.get('kind')=='feishu':continue
+            if legacy_gmail_only and _is_feishu_queue_job(j):continue
             if (not source or j['source']==source) and j['status']!='complete':
                 remaining.append(j['key'])
         out={'ok':True,'status':'partial' if remaining else 'ok','indexed':indexed,'skipped':skipped,

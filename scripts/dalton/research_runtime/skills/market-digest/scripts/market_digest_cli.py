@@ -380,46 +380,25 @@ def init_db():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_email_chunks_date ON email_chunks(date)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_email_chunks_email_id ON email_chunks(email_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_email_chunks_message_id ON email_chunks(message_id)")
-    # Add message_id / batch_id columns if upgrading from older schema
+    # Add message_id column if upgrading from older schema
     try:
         conn.execute("ALTER TABLE email_chunks ADD COLUMN message_id TEXT")
     except sqlite3.OperationalError:
         pass  # column already exists
-    try:
-        conn.execute("ALTER TABLE email_chunks ADD COLUMN batch_id TEXT")
-    except sqlite3.OperationalError:
-        pass  # column already exists
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS email_batch_commits (
-            batch_id TEXT PRIMARY KEY,
-            ingest_backend TEXT NOT NULL,
-            bound_provider_account_id TEXT NOT NULL DEFAULT '',
-            bound_auth_epoch INTEGER NOT NULL DEFAULT 0,
-            execution_id TEXT NOT NULL DEFAULT '',
-            date_str TEXT NOT NULL DEFAULT '',
-            period TEXT NOT NULL DEFAULT '',
-            committed_at TEXT NOT NULL
-        )
-    """)
-    try:
-        conn.execute("ALTER TABLE email_batch_commits ADD COLUMN execution_id TEXT NOT NULL DEFAULT ''")
-    except sqlite3.OperationalError:
-        pass  # column already exists
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS ingested_mail_dedupe (
-            dedupe_key TEXT PRIMARY KEY,
-            gmail_email_id TEXT,
-            rfc_message_id TEXT,
-            body_sha256 TEXT,
-            source_channel TEXT NOT NULL,
-            source_msg_id TEXT,
-            ingested_at TEXT NOT NULL
-        )
-    """)
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_ingested_mail_dedupe_rfc ON ingested_mail_dedupe(rfc_message_id)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_ingested_mail_dedupe_sha ON ingested_mail_dedupe(body_sha256)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_ingested_mail_dedupe_gmail ON ingested_mail_dedupe(gmail_email_id)")
     conn.commit()
+    return conn
+
+
+def init_feishu_db():
+    """Initialize ``vectors.db`` plus Feishu production tables and migrations.
+
+    Called exclusively from Feishu production / catchup / dedupe-backfill entrypoints
+    so ``legacy_gws`` and Gmail body indexing never create or alter Feishu tables.
+    """
+    conn = init_db()
+    fmi = feishu_ingest_helpers()
+    fmi.ensure_batch_commit_table(conn)
+    fmi.ensure_dedupe_table(conn)
     return conn
 
 
@@ -508,21 +487,37 @@ def store_email_chunks(conn, chunks, embeddings, *, batch_id=None, commit=True):
 
     for chunk, emb in zip(chunks, embeddings):
         emb_blob = np.array(emb, dtype=np.float32).tobytes()
-        conn.execute(
-            """INSERT INTO email_chunks (date, email_id, message_id, sender, subject, chunk_index, content, embedding, batch_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                chunk["date"],
-                chunk.get("email_id"),
-                chunk.get("message_id"),
-                chunk.get("sender"),
-                chunk.get("subject"),
-                chunk.get("chunk_index", 0),
-                chunk["content"],
-                emb_blob,
-                batch_id,
+        if batch_id is None:
+            conn.execute(
+                """INSERT INTO email_chunks (date, email_id, message_id, sender, subject, chunk_index, content, embedding)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    chunk["date"],
+                    chunk.get("email_id"),
+                    chunk.get("message_id"),
+                    chunk.get("sender"),
+                    chunk.get("subject"),
+                    chunk.get("chunk_index", 0),
+                    chunk["content"],
+                    emb_blob,
+                )
             )
-        )
+        else:
+            conn.execute(
+                """INSERT INTO email_chunks (date, email_id, message_id, sender, subject, chunk_index, content, embedding, batch_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    chunk["date"],
+                    chunk.get("email_id"),
+                    chunk.get("message_id"),
+                    chunk.get("sender"),
+                    chunk.get("subject"),
+                    chunk.get("chunk_index", 0),
+                    chunk["content"],
+                    emb_blob,
+                    batch_id,
+                )
+            )
     if commit:
         conn.commit()
 
@@ -2558,20 +2553,74 @@ def _finalize_shadow_compare_after_gmail(
     return shadow_summary
 
 
-def _write_shadow_compare_meta_quietly(out_path, *, date_str, period, prod_compare_items, prod_coverage):
-    """Best-effort sidecar passing Gmail compare items to the separate shadow subprocess."""
+def _extract_shadow_compare_items(emails):
+    """Extract shadow compare metadata strictly AFTER formal Gmail digest has persisted.
+
+    Returns ``(items, error_code)``. Never raises; any import or per-email extraction
+    error clears partial items and returns ``error_code`` so downstream shadow compare
+    marks the shift failed instead of treating partial/empty data as green.
+    """
+    try:
+        fmi = feishu_ingest_helpers()
+        from research_image_ingest import gmail_items
+        items = []
+        for e in emails:
+            rfc_raw = _extract_gmail_rfc_message_id(e)
+            _dkey, norm_rfc, body_sha = fmi.compute_mail_dedupe_key(rfc_raw, e.get("body", ""))
+            items.append({
+                "id": e["id"],
+                "source_type": e.get("source") or "sales-notes",
+                "rfc_message_id": norm_rfc,
+                "body_sha256": body_sha,
+                "image_count": len(gmail_items(e.get("_mime_payload") or {})),
+            })
+        return items, None
+    except Exception as exc:
+        log(f"Shadow compare item extraction failed after formal digest ({type(exc).__name__})")
+        return None, f"shadow_sample_extract_failed:{type(exc).__name__}"
+
+
+def _write_shadow_compare_meta_quietly(
+    out_path,
+    *,
+    date_str,
+    period,
+    prod_compare_items,
+    prod_coverage,
+    sample_error=None,
+):
+    """Best-effort sidecar passing Gmail compare items to the separate shadow subprocess.
+
+    Never raises (formal Gmail digest has already persisted). If extraction failed
+    (``sample_error`` is set), writes an explicit failure payload (``ok: False``) so
+    downstream shadow compare records the shift as failed instead of treating partial
+    or empty data as a successful compare. If writing itself fails, removes any stale
+    target/temp file so downstream detects the missing file as a failure.
+    """
     if not out_path:
         return
+    p = Path(out_path)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
     try:
-        p = Path(out_path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "date": date_str,
-            "period": period,
-            "prod_compare_items": list(prod_compare_items or ()),
-            "prod_coverage": prod_coverage,
-        }
-        tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+        if sample_error:
+            payload = {
+                "ok": False,
+                "error": str(sample_error),
+                "date": date_str,
+                "period": period,
+                "prod_compare_items": [],
+                "prod_coverage": prod_coverage,
+            }
+        else:
+            payload = {
+                "ok": True,
+                "error": None,
+                "date": date_str,
+                "period": period,
+                "prod_compare_items": list(prod_compare_items or ()),
+                "prod_coverage": prod_coverage,
+            }
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False)
@@ -2580,6 +2629,14 @@ def _write_shadow_compare_meta_quietly(out_path, *, date_str, period, prod_compa
         os.replace(tmp, p)
     except Exception as exc:
         log(f"Ignoring shadow compare metadata sidecar write error ({type(exc).__name__})")
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _run_gmail_formal_digest_core(
@@ -2593,6 +2650,9 @@ def _run_gmail_formal_digest_core(
 
     Does NOT touch Feishu tokens, candidate snapshots, ``email_batch_commits``,
     ``.last_committed.json``, or ``ingested_mail_dedupe``.
+    Shadow compare sampling (when ``shadow_compare_out`` or ``collect_compare_items``
+    is requested) runs strictly AFTER the formal snapshot, Gmail labelling, and
+    image queue have completely finished and persisted.
     Returns ``(date_str, out_payload, prod_compare_items)``.
     """
     hkt = timezone(timedelta(hours=8))
@@ -2615,7 +2675,7 @@ def _run_gmail_formal_digest_core(
             prior_emails = prior.get("emails", []) or []
             prior_chunks = prior.get("raw_chunks_indexed", 0) or 0
             log(f"Found existing {out_file.name} with {len(prior_emails)} email(s); will merge")
-        except (json.JSONDecodeError, UnicodeError, OSError) as e:
+        except (json.JSONDecodeError, OSError) as e:
             log(f"Existing {out_file.name} unreadable ({e}); treating as empty")
 
     # Fetch emails
@@ -2623,32 +2683,17 @@ def _run_gmail_formal_digest_core(
     funda_ingestion = ingest_funda_emails(emails, config)
 
     prod_compare_items = []
-    if collect_compare_items or shadow_compare_out:
-        try:
-            fmi = feishu_ingest_helpers()
-            from research_image_ingest import gmail_items
-            for e in emails:
-                rfc_raw = _extract_gmail_rfc_message_id(e)
-                _dkey, norm_rfc, body_sha = fmi.compute_mail_dedupe_key(rfc_raw, e.get("body", ""))
-                prod_compare_items.append({
-                    "id": e["id"],
-                    "source_type": e.get("source") or "sales-notes",
-                    "rfc_message_id": norm_rfc,
-                    "body_sha256": body_sha,
-                    "image_count": len(gmail_items(e.get("_mime_payload") or {})),
-                })
-        except Exception as exc:
-            log(f"Ignoring shadow compare item extraction error ({type(exc).__name__})")
-
     if not emails:
         images = process_image_queue()
-        _write_shadow_compare_meta_quietly(
-            shadow_compare_out,
-            date_str=date_str,
-            period=period,
-            prod_compare_items=prod_compare_items,
-            prod_coverage=config.get("_fetch_coverage"),
-        )
+        if shadow_compare_out:
+            _write_shadow_compare_meta_quietly(
+                shadow_compare_out,
+                date_str=date_str,
+                period=period,
+                prod_compare_items=[],
+                prod_coverage=config.get("_fetch_coverage"),
+                sample_error=None,
+            )
         if prior_emails:
             return date_str, {
                 "ok": True,
@@ -2730,6 +2775,7 @@ def _run_gmail_formal_digest_core(
         "count": len(merged_emails),
         "priority_count": sum(1 for e in merged_emails if e.get("is_priority")),
         "raw_chunks_indexed": total_chunks,
+        "image_ingestion": {"status": "pending"},
         "funda_ingestion": funda_ingestion,
         "mail_fetch": config.get("_fetch_coverage"),
         "emails": merged_emails,
@@ -2747,13 +2793,19 @@ def _run_gmail_formal_digest_core(
     result_data["image_ingestion"] = images
     image_helpers().atomic_json(out_file, result_data)
 
-    _write_shadow_compare_meta_quietly(
-        shadow_compare_out,
-        date_str=date_str,
-        period=period,
-        prod_compare_items=prod_compare_items,
-        prod_coverage=config.get("_fetch_coverage"),
-    )
+    # Shadow compare sampling runs strictly AFTER formal snapshot, Gmail labelling,
+    # and image queue have completely finished so it can never delay or break production.
+    if collect_compare_items or shadow_compare_out:
+        sampled_items, sample_error = _extract_shadow_compare_items(emails)
+        prod_compare_items = sampled_items or []
+        _write_shadow_compare_meta_quietly(
+            shadow_compare_out,
+            date_str=date_str,
+            period=period,
+            prod_compare_items=sampled_items,
+            prod_coverage=config.get("_fetch_coverage"),
+            sample_error=sample_error,
+        )
 
     return date_str, {
         "ok": True,
@@ -2826,20 +2878,41 @@ def cmd_shadow_compare(args, config):
 
     prod_compare_items = []
     prod_coverage = None
+    compare_input_error = None
     compare_input_path = getattr(args, "compare_input", None)
-    if compare_input_path:
-        try:
-            with open(compare_input_path, encoding="utf-8") as fh:
-                meta = json.load(fh)
-            if isinstance(meta, dict):
-                if isinstance(meta.get("prod_compare_items"), list):
+    if not compare_input_path:
+        compare_input_error = "shadow_compare_input_missing"
+    else:
+        cp = Path(compare_input_path)
+        if not cp.is_file():
+            compare_input_error = "shadow_compare_input_missing"
+            log("Shadow compare metadata file missing; marking shift shadow compare failed")
+        else:
+            try:
+                with open(cp, encoding="utf-8") as fh:
+                    meta = json.load(fh)
+                if not isinstance(meta, dict):
+                    compare_input_error = "shadow_compare_input_invalid"
+                elif meta.get("ok") is False:
+                    compare_input_error = str(
+                        meta.get("error") or "shadow_sample_extract_failed"
+                    ).strip()
+                elif not isinstance(meta.get("prod_compare_items"), list):
+                    compare_input_error = "shadow_compare_input_invalid"
+                else:
                     prod_compare_items = meta["prod_compare_items"]
-                if isinstance(meta.get("prod_coverage"), dict):
-                    prod_coverage = meta["prod_coverage"]
-                if not getattr(args, "date", None) and isinstance(meta.get("date"), str) and meta["date"].strip():
-                    date_str = meta["date"].strip()
-        except Exception as exc:
-            log(f"Could not read shadow compare metadata file ({type(exc).__name__}); using empty baseline")
+                    if isinstance(meta.get("prod_coverage"), dict):
+                        prod_coverage = meta["prod_coverage"]
+                    if not getattr(args, "date", None) and isinstance(meta.get("date"), str) and meta["date"].strip():
+                        date_str = meta["date"].strip()
+            except Exception as exc:
+                compare_input_error = f"shadow_compare_input_read_failed:{type(exc).__name__}"
+                log(
+                    f"Could not read shadow compare metadata file ({type(exc).__name__}); marking shift shadow compare failed"
+                )
+
+    if compare_input_error and not shadow_failure_reason:
+        shadow_failure_reason = compare_input_error
 
     shadow_summary = _finalize_shadow_compare_after_gmail(
         fmi=fmi,
@@ -2936,7 +3009,7 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
     DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     out_file = DIGEST_OUTPUT_DIR / f"digest_{date_str}_{period}.json"
 
-    vec_conn = init_db()
+    vec_conn = init_feishu_db()
     try:
         prior_emails, prior_chunks, _prior_skip = _load_committed_prior_snapshot(
             out_file,
@@ -3291,7 +3364,7 @@ def cmd_backfill_dedupe_keys(args, config):
     """Idempotently backfill ``ingested_mail_dedupe`` from existing ``email_chunks`` (§3.2(3) item 2)."""
     _ = args, config
     fmi = feishu_ingest_helpers()
-    conn = init_db()
+    conn = init_feishu_db()
     try:
         def _gws_get_metadata(eid):
             return gws_run(
@@ -3340,7 +3413,7 @@ def cmd_catchup_feishu(args, config):
     date_str = datetime.now(hkt).strftime("%Y-%m-%d")
     DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     out_file = DIGEST_OUTPUT_DIR / f"digest_{date_str}_{period}.json"
-    vec_conn = init_db()
+    vec_conn = init_feishu_db()
     try:
         prior_emails, prior_chunks, prior_skip_reason = _load_committed_prior_snapshot(out_file, vec_conn)
         res = _run_feishu_production_mailboxes(
@@ -4100,11 +4173,27 @@ def cmd_self_test(args, config=None):
         else:
             results["gemini_embedding"] = {"ok": False, "error_code": cfg_err or "config_invalid_schema"}
 
-        # 5. Check SQLite (vectors.db + ingested_mail_dedupe)
+        # 5. Check SQLite (vectors.db; only initialize/query Feishu tables in Feishu production modes)
         try:
-            conn = init_db()
+            is_feishu_prod_backend = backend in (
+                "feishu_mail",
+                "feishu_user_only",
+                "feishu_user_prod_plus_public_shadow",
+                "legacy_gws_plus_feishu_public",
+            )
+            conn = init_feishu_db() if is_feishu_prod_backend else init_db()
             count = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-            dedupe_count = conn.execute("SELECT COUNT(*) FROM ingested_mail_dedupe").fetchone()[0]
+            has_dedupe = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingested_mail_dedupe'"
+                ).fetchone()
+                is not None
+            )
+            dedupe_count = (
+                conn.execute("SELECT COUNT(*) FROM ingested_mail_dedupe").fetchone()[0]
+                if has_dedupe
+                else 0
+            )
             results["vector_db"] = {"ok": True, "chunks": count, "dedupe_keys": dedupe_count}
             conn.close()
         except Exception as e:

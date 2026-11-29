@@ -245,6 +245,7 @@ class Store:
                 return None
             meta['mailbox_key'] = mailbox_key
             meta['feishu_message_id'] = feishu_msg_id
+            meta['source_channel'] = 'feishu_user' if mailbox_key == 'user' else 'feishu_public'
             # If external Feishu attachments exist, enqueue kind='feishu' so the worker fetches
             # them via the parent UDS read-only proxy; otherwise kind='file' reads the .eml directly.
             has_ext_feishu = any(
@@ -256,13 +257,20 @@ class Store:
             return enqueue('funda-ai', str(did), 'file', {'path': str(original_file)}, meta, root=self.root)
 
         if gmail_items(payload):
-            meta['gmail_message_id'] = mail.get('id')
+            gmail_meta = {
+                'title': title,
+                'date': date_val,
+                'original_source': 'FUNDA AI',
+                'parent_document_id': 'funda:' + str(did),
+                'gmail_message_id': mail.get('id'),
+                'date_basis': '原邮件 Date（UTC）',
+            }
             return enqueue(
                 'funda-ai',
                 str(did),
                 'file' if raw is not None and original_file is not None else 'gmail',
                 {'path': str(original_file)} if raw is not None and original_file is not None else payload,
-                meta,
+                gmail_meta,
                 root=self.root,
             )
         return None
