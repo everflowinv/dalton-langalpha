@@ -114,6 +114,13 @@ FAILURE_NOTICE_RETRY_BACKOFF_SECONDS: tuple[int, ...] = (60, 300)
 FAILURE_NOTICE_SWEEP_INTERVAL_SECONDS = 30.0
 
 PENDING_SETTLEMENT_KEY = "pending_settlement"
+PENDING_SETTLEMENT_PERSIST_MAX_ATTEMPTS = 3
+PENDING_SETTLEMENT_PERSIST_BACKOFF_SECONDS: tuple[float, ...] = (0.1, 0.3)
+_UNPERSISTED_PENDING_SETTLEMENTS_MAX = 256
+# Bounded process-local fallback buffer used only when DB persistence exhausts all
+# retries during an outage; primary truth lives in PostgreSQL and this buffer is
+# flushed back to PostgreSQL on subsequent sweeper ticks.
+_unpersisted_pending_settlements: dict[str, dict[str, Any]] = {}
 
 _STABLE_CODE_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 _SAFE_SEGMENT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
@@ -190,6 +197,24 @@ def build_pending_settlement_record(
     return rec
 
 
+def _remember_unpersisted_pending_settlement(
+    exec_uuid: str, record: Mapping[str, Any]
+) -> None:
+    if exec_uuid in _unpersisted_pending_settlements:
+        _unpersisted_pending_settlements.pop(exec_uuid, None)
+    while len(_unpersisted_pending_settlements) >= _UNPERSISTED_PENDING_SETTLEMENTS_MAX:
+        oldest = next(iter(_unpersisted_pending_settlements))
+        _unpersisted_pending_settlements.pop(oldest, None)
+    _unpersisted_pending_settlements[exec_uuid] = dict(record)
+
+
+def clear_unpersisted_pending_settlement(execution_id: str) -> None:
+    """Remove any process-local unpersisted ``pending_settlement`` fallback record."""
+    exec_uuid = _normalize_uuid(execution_id)
+    if exec_uuid is not None:
+        _unpersisted_pending_settlements.pop(exec_uuid, None)
+
+
 def read_pending_settlement(exec_row: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """Read a persisted ``pending_settlement`` record from ``automation_executions.delivery``."""
     if not isinstance(exec_row, Mapping):
@@ -199,15 +224,43 @@ def read_pending_settlement(exec_row: Mapping[str, Any] | None) -> dict[str, Any
         try:
             delivery = json.loads(delivery)
         except json.JSONDecodeError:
-            return None
-    if not isinstance(delivery, Mapping):
-        return None
-    raw = delivery.get(PENDING_SETTLEMENT_KEY)
-    if not isinstance(raw, Mapping):
-        return None
-    if not (raw.get("outcome") or raw.get("failure_reason") or raw.get("is_quota_limit") is True):
-        return None
-    return dict(raw)
+            delivery = None
+    if isinstance(delivery, Mapping):
+        raw = delivery.get(PENDING_SETTLEMENT_KEY)
+        if isinstance(raw, Mapping) and (
+            raw.get("outcome") or raw.get("failure_reason") or raw.get("is_quota_limit") is True
+        ):
+            return dict(raw)
+    if is_failure_notice_enabled():
+        status = exec_row.get("status")
+        if status is None or str(status) in ("pending", "waiting", "running"):
+            exec_uuid = _normalize_uuid(exec_row.get("automation_execution_id"))
+            if exec_uuid is not None:
+                cached = _unpersisted_pending_settlements.get(exec_uuid)
+                if isinstance(cached, Mapping) and (
+                    cached.get("outcome")
+                    or cached.get("failure_reason")
+                    or cached.get("is_quota_limit") is True
+                ):
+                    return dict(cached)
+    return None
+
+
+async def clear_pending_settlement_in_tx(conn: Any, execution_id: str) -> None:
+    """Strip ``pending_settlement`` from ``automation_executions.delivery`` inside a settle tx."""
+    exec_uuid = _normalize_uuid(execution_id)
+    if exec_uuid is None or conn is None:
+        return
+    async with conn.cursor() as cur:
+        await cur.execute(
+            """
+            UPDATE automation_executions
+            SET delivery = delivery - 'pending_settlement'
+            WHERE automation_execution_id = %s::uuid
+              AND delivery ? 'pending_settlement'
+            """,
+            (exec_uuid,),
+        )
 
 
 async def persist_pending_settlement(
@@ -215,41 +268,115 @@ async def persist_pending_settlement(
     record: Mapping[str, Any],
     *,
     conn: Any = None,
+    max_attempts: int = PENDING_SETTLEMENT_PERSIST_MAX_ATTEMPTS,
+    backoff_seconds: Sequence[float] = PENDING_SETTLEMENT_PERSIST_BACKOFF_SECONDS,
 ) -> bool:
-    """Persist ``pending_settlement`` into ``automation_executions.delivery`` on rollback.
+    """Persist ``pending_settlement`` into ``automation_executions.delivery``.
 
-    Best-effort: logs and returns False on DB error so it never masks the caller's
-    original settlement rollback exception.
+    When ``conn is None``, retries transiently failing DB writes up to ``max_attempts``
+    times with bounded backoff. If all attempts fail while ``is_failure_notice_enabled()``
+    is True, logs an error and retains a bounded process-local recovery copy to be flushed
+    to PostgreSQL once the database recovers (while the unsettled ``running`` row remains
+    discoverable by abandoned-firing recovery across workers).
     """
     exec_uuid = _normalize_uuid(execution_id)
     if exec_uuid is None or not isinstance(record, Mapping):
         return False
     payload_json = json.dumps(dict(record), ensure_ascii=False)
-    try:
-        async with get_db_connection(conn) as owned:
-            async with owned.cursor() as cur:
-                await cur.execute(
-                    """
-                    UPDATE automation_executions
-                    SET delivery = jsonb_set(
-                        COALESCE(delivery, '{}'::jsonb),
-                        '{pending_settlement}',
-                        %s::jsonb,
-                        true
+    eff_max = 1 if conn is not None else max(1, int(max_attempts))
+
+    for attempt in range(1, eff_max + 1):
+        try:
+            async with get_db_connection(conn) as owned:
+                async with owned.cursor() as cur:
+                    await cur.execute(
+                        """
+                        UPDATE automation_executions
+                        SET delivery = jsonb_set(
+                            COALESCE(delivery, '{}'::jsonb),
+                            '{pending_settlement}',
+                            %s::jsonb,
+                            true
+                        )
+                        WHERE automation_execution_id = %s::uuid
+                          AND status IN ('pending', 'waiting', 'running')
+                        """,
+                        (payload_json, exec_uuid),
                     )
-                    WHERE automation_execution_id = %s::uuid
-                      AND status IN ('pending', 'waiting', 'running')
-                    """,
-                    (payload_json, exec_uuid),
+                    updated = cur.rowcount > 0
+            _unpersisted_pending_settlements.pop(exec_uuid, None)
+            return updated
+        except Exception as exc:
+            if attempt < eff_max:
+                logger.warning(
+                    "[FAILURE_NOTICE] Failed to persist pending_settlement for execution_id=%s "
+                    "(attempt %d/%d, %s); retrying",
+                    exec_uuid,
+                    attempt,
+                    eff_max,
+                    type(exc).__name__,
                 )
-                return cur.rowcount > 0
-    except Exception as exc:
-        logger.warning(
-            "[FAILURE_NOTICE] Failed to persist pending_settlement for execution_id=%s (%s)",
-            exec_uuid,
-            type(exc).__name__,
-        )
-        return False
+                if backoff_seconds:
+                    delay_s = float(
+                        backoff_seconds[min(attempt - 1, len(backoff_seconds) - 1)]
+                    )
+                    if delay_s > 0:
+                        await asyncio.sleep(delay_s)
+                continue
+            if is_failure_notice_enabled() and conn is None:
+                logger.error(
+                    "[FAILURE_NOTICE] Exhausted %d attempt(s) persisting pending_settlement for "
+                    "execution_id=%s (%s); retaining in-process recovery record while row remains unsettled",
+                    eff_max,
+                    exec_uuid,
+                    type(exc).__name__,
+                )
+                _remember_unpersisted_pending_settlement(exec_uuid, record)
+            else:
+                logger.warning(
+                    "[FAILURE_NOTICE] Failed to persist pending_settlement for execution_id=%s (%s)",
+                    exec_uuid,
+                    type(exc).__name__,
+                )
+            return False
+    return False
+
+
+async def flush_unpersisted_pending_settlements(*, conn: Any = None) -> int:
+    """Retry persisting any process-local ``pending_settlement`` records back to PostgreSQL."""
+    if not _unpersisted_pending_settlements or not is_failure_notice_enabled():
+        return 0
+    flushed = 0
+    for exec_uuid, record in list(_unpersisted_pending_settlements.items()):
+        payload_json = json.dumps(dict(record), ensure_ascii=False)
+        try:
+            async with get_db_connection(conn) as owned:
+                async with owned.cursor() as cur:
+                    await cur.execute(
+                        """
+                        UPDATE automation_executions
+                        SET delivery = jsonb_set(
+                            COALESCE(delivery, '{}'::jsonb),
+                            '{pending_settlement}',
+                            %s::jsonb,
+                            true
+                        )
+                        WHERE automation_execution_id = %s::uuid
+                          AND status IN ('pending', 'waiting', 'running')
+                        """,
+                        (payload_json, exec_uuid),
+                    )
+                    if cur.rowcount > 0:
+                        flushed += 1
+            # Remove whether row was updated or already settled/deleted.
+            _unpersisted_pending_settlements.pop(exec_uuid, None)
+        except Exception as exc:
+            logger.warning(
+                "[FAILURE_NOTICE] Deferred flush of pending_settlement failed for execution_id=%s (%s)",
+                exec_uuid,
+                type(exc).__name__,
+            )
+    return flushed
 
 
 def failure_notice_delivery_key(target_receipt_id: str) -> str:
@@ -1847,6 +1974,8 @@ async def process_due_failure_notices(
     eff_limit = max(1, int(limit or 10))
     started = time.monotonic()
     deadline = started + max_duration_s
+    if _unpersisted_pending_settlements:
+        await flush_unpersisted_pending_settlements(conn=conn)
     reconcile_stats = await reconcile_uncertain_failure_notice_targets(limit=eff_limit, conn=conn)
     summary = {
         "reconciled": reconcile_stats["reconciled"],

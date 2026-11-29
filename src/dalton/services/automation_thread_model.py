@@ -1359,103 +1359,120 @@ async def resolve_turn_config_with_automation_inheritance(
     )
 
     # Pre-dispatch structured cooldown check when unattended quota fallback is enabled.
-    if unattended_quota_on and flagged_subscription is None:
-        pref_for_probe = (
-            prefs
-            if prefs is not None
-            else await user_models.get_model_preference(user_id)
+    _cached_default_pref_for_probe: dict[str, Any] | None = None
+
+    async def _get_default_pref_for_probe() -> dict[str, Any]:
+        nonlocal _cached_default_pref_for_probe
+        if _cached_default_pref_for_probe is None:
+            pref_for_probe = (
+                prefs
+                if prefs is not None
+                else await user_models.get_model_preference(user_id)
+            )
+            _cached_default_pref_for_probe = (
+                {
+                    k: v
+                    for k, v in pref_for_probe.items()
+                    if k not in ("custom_models", "custom_providers")
+                }
+                if inherited_system_only
+                else pref_for_probe
+            )
+        return _cached_default_pref_for_probe
+
+    async def _try_pre_dispatch_cooldown_fallback(probe_model: str | None) -> Any | None:
+        if not probe_model:
+            return None
+        default_pref_for_probe = await _get_default_pref_for_probe()
+        primary_avail = await inspect_subscription_availability(
+            user_id,
+            probe_model,
+            prefs=default_pref_for_probe,
+            ignore_custom_models=inherited_system_only,
         )
-        default_pref_for_probe = (
-            {
-                k: v
-                for k, v in pref_for_probe.items()
-                if k not in ("custom_models", "custom_providers")
+        if primary_avail.available:
+            return None
+        cands = resolve_unattended_fallback_chain(
+            primary_model=probe_model,
+            skip_cooldown_keys=[primary_avail.cooldown_key]
+            if primary_avail.cooldown_key
+            else (),
+            user_id=user_id,
+            ignore_custom_models=True,
+        )
+        for cand in cands:
+            admission = await acquire_fallback_candidate_live(
+                subject_user_id=user_id,
+                payer_user_id=eff_payer_id,
+                candidate_model=cand,
+                ignore_custom_models=True,
+                model_pref=default_pref_for_probe,
+            )
+            if not admission.admitted:
+                continue
+            try:
+                cfg = await _resolve_unattended_candidate(cand)
+            except Exception:
+                continue
+            chosen = getattr(getattr(cfg, "llm", None), "name", None) or cand
+            final_admission = admission
+            if chosen != cand:
+                if chosen == probe_model:
+                    continue
+                final_admission = await acquire_fallback_candidate_live(
+                    subject_user_id=user_id,
+                    payer_user_id=eff_payer_id,
+                    candidate_model=chosen,
+                    ignore_custom_models=True,
+                    model_pref=default_pref_for_probe,
+                )
+                if not final_admission.admitted:
+                    logger.debug(
+                        "[AUTOMATION_THREAD_MODEL] Resolved variant %r (from %r) rejected by live admission (%s)",
+                        chosen,
+                        cand,
+                        final_admission.reason,
+                    )
+                    continue
+            kind = (
+                "oauth_auth_unavailable"
+                if primary_avail.kind == "auth_unavailable"
+                else "subscription_quota_exhausted"
+            )
+            record: dict[str, Any] = {
+                "original_model": probe_model,
+                "fallback_model": chosen,
+                "provider": primary_avail.provider,
+                "reason": primary_avail.refusal_code or kind,
+                "notice": format_unattended_quota_notice(
+                    kind,
+                    model_name=probe_model,
+                    reset_at=primary_avail.reset_at,
+                    fallback_model=chosen,
+                ),
             }
-            if inherited_system_only
-            else pref_for_probe
-        )
+            if final_admission.route is not None:
+                record["selected_route"] = route_fingerprint_to_dict(
+                    final_admission.route
+                )
+            if target_exec and target_exec.get("automation_execution_id"):
+                record["execution_id"] = str(target_exec["automation_execution_id"])
+            if on_fallback is not None:
+                on_fallback(record)
+            return cfg
+        return None
+
+    if unattended_quota_on and flagged_subscription is None:
+        default_pref_for_probe = await _get_default_pref_for_probe()
         primary_probe_model = (
             inherited_model
             or effective_requested_model
             or effective_held_model
             or thread_model.effective_default_model(default_pref_for_probe)
         )
-        if primary_probe_model:
-            primary_avail = await inspect_subscription_availability(
-                user_id,
-                primary_probe_model,
-                prefs=default_pref_for_probe,
-                ignore_custom_models=inherited_system_only,
-            )
-            if not primary_avail.available:
-                cands = resolve_unattended_fallback_chain(
-                    primary_model=primary_probe_model,
-                    skip_cooldown_keys=[primary_avail.cooldown_key]
-                    if primary_avail.cooldown_key
-                    else (),
-                    user_id=user_id,
-                    ignore_custom_models=True,
-                )
-                for cand in cands:
-                    admission = await acquire_fallback_candidate_live(
-                        subject_user_id=user_id,
-                        payer_user_id=eff_payer_id,
-                        candidate_model=cand,
-                        ignore_custom_models=True,
-                        model_pref=default_pref_for_probe,
-                    )
-                    if not admission.admitted:
-                        continue
-                    try:
-                        cfg = await _resolve_unattended_candidate(cand)
-                    except Exception:
-                        continue
-                    chosen = getattr(getattr(cfg, "llm", None), "name", None) or cand
-                    final_admission = admission
-                    if chosen != cand:
-                        if chosen == primary_probe_model:
-                            continue
-                        final_admission = await acquire_fallback_candidate_live(
-                            subject_user_id=user_id,
-                            payer_user_id=eff_payer_id,
-                            candidate_model=chosen,
-                            ignore_custom_models=True,
-                            model_pref=default_pref_for_probe,
-                        )
-                        if not final_admission.admitted:
-                            logger.debug(
-                                "[AUTOMATION_THREAD_MODEL] Resolved variant %r (from %r) rejected by live admission (%s)",
-                                chosen,
-                                cand,
-                                final_admission.reason,
-                            )
-                            continue
-                    kind = (
-                        "oauth_auth_unavailable"
-                        if primary_avail.kind == "auth_unavailable"
-                        else "subscription_quota_exhausted"
-                    )
-                    record: dict[str, Any] = {
-                        "original_model": primary_probe_model,
-                        "fallback_model": chosen,
-                        "provider": primary_avail.provider,
-                        "reason": primary_avail.refusal_code or kind,
-                        "notice": format_unattended_quota_notice(
-                            kind,
-                            model_name=primary_probe_model,
-                            reset_at=primary_avail.reset_at,
-                            fallback_model=chosen,
-                        ),
-                    }
-                    if final_admission.route is not None:
-                        record["selected_route"] = route_fingerprint_to_dict(
-                            final_admission.route
-                        )
-                    if target_exec and target_exec.get("automation_execution_id"):
-                        record["execution_id"] = str(target_exec["automation_execution_id"])
-                    if on_fallback is not None:
-                        on_fallback(record)
-                    return cfg
+        pre_cfg = await _try_pre_dispatch_cooldown_fallback(primary_probe_model)
+        if pre_cfg is not None:
+            return pre_cfg
 
     async def _try_subscription_fallback(
         *,
@@ -1587,9 +1604,20 @@ async def resolve_turn_config_with_automation_inheritance(
                             f"[CHAT] Thread {thread_id}'s model {attempted_model!r} cannot run "
                             f"({exc.detail.get('type')}); this turn runs the account default"
                         )
+                        default_probe_model: str | None = None
+                        if unattended_quota_on:
+                            default_pref_for_probe = await _get_default_pref_for_probe()
+                            default_probe_model = thread_model.effective_default_model(
+                                default_pref_for_probe
+                            )
+                            default_pre_cfg = await _try_pre_dispatch_cooldown_fallback(
+                                default_probe_model
+                            )
+                            if default_pre_cfg is not None:
+                                return default_pre_cfg
                         with capture_resolved_effective_model() as default_captured:
                             try:
-                                return await _effective_resolve(None)
+                                default_cfg = await _effective_resolve(None)
                             except HTTPException as default_exc:
                                 if not _is_sub_unavailable_for_turn(default_exc):
                                     raise
@@ -1608,6 +1636,21 @@ async def resolve_turn_config_with_automation_inheritance(
                                     reason=default_detail.get("type"),
                                     exc_to_raise=default_exc,
                                 )
+                        if unattended_quota_on:
+                            resolved_default_model = (
+                                (default_captured[-1] if default_captured else None)
+                                or getattr(getattr(default_cfg, "llm", None), "name", None)
+                            )
+                            if (
+                                resolved_default_model
+                                and resolved_default_model != default_probe_model
+                            ):
+                                post_default_cfg = await _try_pre_dispatch_cooldown_fallback(
+                                    resolved_default_model
+                                )
+                                if post_default_cfg is not None:
+                                    return post_default_cfg
+                        return default_cfg
                     raise
                 detail = exc.detail if isinstance(exc.detail, dict) else {}
                 rejected_model = (

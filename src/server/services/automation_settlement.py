@@ -293,6 +293,18 @@ async def settle(
                 failure_reason=policy.failure_reason, error=error, delivery=settled_delivery,
                 thread_id=settled_tid, workspace_id=workspace_id,
             )
+        # DALTON-HOOK(dalton-notify): clear pre-settle pending_settlement marker inside committed settle tx
+        from src.dalton.settings import is_failure_notice_enabled
+
+        if (
+            is_failure_notice_enabled()
+            and isinstance(settled, Mapping)
+            and isinstance(settled.get("delivery"), Mapping)
+            and "pending_settlement" in settled["delivery"]
+        ):
+            from src.dalton.notify.failure_receipts import clear_pending_settlement_in_tx
+
+            await clear_pending_settlement_in_tx(conn, execution_id)
 
     extra_settle_kwargs: Dict[str, Any] = {}
     if expected_run_id is not exec_db.UNSET_RUN_ID:
@@ -338,6 +350,10 @@ async def settle(
             f"execution_id={execution_id} was already settled or moved on"
         )
         return False
+    # DALTON-HOOK(dalton-notify): drop any process-local unpersisted pending_settlement after commit
+    from src.dalton.notify.failure_receipts import clear_unpersisted_pending_settlement
+
+    clear_unpersisted_pending_settlement(execution_id)
     logger.info(
         f"[AUTOMATION_SETTLE] Settled as {outcome}: execution_id={execution_id}"
         + (f" reason={skip_reason}" if skip_reason else "")

@@ -139,6 +139,16 @@ class _InMemoryFailureNoticeDB:
                         cur.rowcount = 1
                     return
 
+                if "UPDATE automation_executions SET delivery = delivery - 'pending_settlement'" in s:
+                    eid = str(p[0])
+                    rec = db.automation_executions.get(eid)
+                    if rec and isinstance(rec.get("delivery"), dict) and "pending_settlement" in rec["delivery"]:
+                        updated_del = dict(rec["delivery"])
+                        updated_del.pop("pending_settlement", None)
+                        rec["delivery"] = updated_del
+                        cur.rowcount = 1
+                    return
+
                 if "FROM dalton_data_task_defs" in s:
                     jk = str(p[0])
                     if jk in db.data_task_defs:
@@ -2922,3 +2932,505 @@ async def test_process_due_failure_notices_rechecks_deadline_after_claim_and_rel
     assert db.targets[tr_id]["claim_expires_at"] is None
 
 
+@pytest.mark.asyncio
+async def test_pending_settlement_persisted_before_settle_with_retry_and_switch_off_contrast(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Item 3: With switch ON, pending_settlement is persisted BEFORE settle() with finite retries
+    so a simultaneous DB failure during settle rollback still preserves original failure parameters,
+    and exhausted persist retries log an error while retaining recoverable state. With switch OFF,
+    normal settlement makes no pre-settle write and rollback uses a single attempt."""
+    import logging
+
+    from fastapi import HTTPException
+    from src.dalton.database import automation_recycle as recycle_mod
+    from src.server.database import automation_executions as exec_db
+    from src.server.services import account as account_mod
+    from src.server.services import automation_executor as executor_mod
+    from src.server.services import automation_outcomes as outcomes_mod
+    from src.server.services import automation_settlement as settle_mod
+    from src.server.services import webhook_client as wh_mod
+    from src.server.services.turn_runtime import TurnRoute
+
+    caplog.set_level(logging.WARNING, logger=fr_mod.logger.name)
+    fr_mod._unpersisted_pending_settlements.clear()
+
+    orig_wake = fr_mod.wake_failure_notice_dispatcher
+    orig_begin = exec_db.begin_execution_if_not_deleted
+    orig_touch = exec_db.touch_execution
+    orig_settle_exec = exec_db.settle_execution
+    orig_get_exec = exec_db.get_execution_for_settlement
+    orig_acc_standing = account_mod.read_standing
+    orig_settle_standing = settle_mod.read_standing
+    orig_turn_place = executor_mod._turn_place
+    orig_turn_route = executor_mod.turn_route
+    orig_park = executor_mod.park_for_computer
+    orig_creds = executor_mod._credentials
+    orig_credit_limit = executor_mod.enforce_credit_limit
+
+    def _setup_executor_env(
+        db: _InMemoryFailureNoticeDB,
+        exec_id: str,
+        auto_id: str,
+        user_id: str,
+        *,
+        db_conn_factory: Any,
+        settle_impl: Any,
+    ) -> dict[str, Any]:
+        one_shot_auto = {
+            "automation_id": auto_id,
+            "user_id": user_id,
+            "name": "AAPL Price Alert",
+            "trigger_type": "price",
+            "trigger_config": {
+                "symbol": "AAPL",
+                "conditions": [{"type": "price_above", "value": 200}],
+                "retrigger": {"mode": "one_shot"},
+            },
+            "instruction": "Alert me",
+            "thread_strategy": "new",
+            "workspace_id": None,
+            "delivery_config": None,
+            "metadata": None,
+        }
+        monkeypatch.setattr(fr_mod, "get_db_connection", db_conn_factory)
+        monkeypatch.setattr(recycle_mod, "get_db_connection", db_conn_factory)
+        monkeypatch.setattr(
+            fr_mod,
+            "wake_failure_notice_dispatcher",
+            create_autospec(orig_wake, return_value=None),
+        )
+        monkeypatch.setattr(
+            exec_db,
+            "begin_execution_if_not_deleted",
+            create_autospec(
+                orig_begin,
+                side_effect=lambda eid, *, started_at: {
+                    "conversation_thread_id": None,
+                    "conversation_response_id": None,
+                    "scheduled_at": NOW,
+                    "wait_reason": None,
+                    "awaits_computer": False,
+                    "checked_computer_id": None,
+                    "llm_model": None,
+                    "reasoning_effort": None,
+                    "llm_model_system_only": False,
+                    "snapshot_taken": True,
+                },
+            ),
+        )
+        monkeypatch.setattr(
+            exec_db,
+            "touch_execution",
+            create_autospec(orig_touch, return_value=None),
+        )
+        monkeypatch.setattr(
+            exec_db,
+            "settle_execution",
+            create_autospec(orig_settle_exec, side_effect=settle_impl),
+        )
+        monkeypatch.setattr(
+            exec_db,
+            "get_execution_for_settlement",
+            create_autospec(
+                orig_get_exec,
+                side_effect=lambda eid: db.automation_executions.get(eid),
+            ),
+        )
+        wh_double = create_autospec(wh_mod.WebhookClient, instance=True)
+        wh_double.fire_event.return_value = None
+        monkeypatch.setattr(settle_mod, "WebhookClient", lambda: wh_double)
+        standing = create_autospec(account_mod.Standing, instance=True)
+        standing.suspended = False
+        standing.refuse_if_suspended.return_value = None
+        monkeypatch.setattr(
+            account_mod,
+            "read_standing",
+            create_autospec(orig_acc_standing, return_value=standing),
+        )
+        monkeypatch.setattr(
+            settle_mod,
+            "read_standing",
+            create_autospec(orig_settle_standing, return_value=standing),
+        )
+        monkeypatch.setattr(
+            executor_mod,
+            "_turn_place",
+            create_autospec(
+                orig_turn_place,
+                return_value=executor_mod._Place(workspace=None, thread_id=None),
+            ),
+        )
+        route_double = create_autospec(TurnRoute, instance=True)
+        route_double.workspace_id = None
+        monkeypatch.setattr(
+            executor_mod,
+            "turn_route",
+            create_autospec(orig_turn_route, return_value=route_double),
+        )
+        monkeypatch.setattr(
+            executor_mod,
+            "park_for_computer",
+            create_autospec(orig_park, return_value=False),
+        )
+        monkeypatch.setattr(
+            executor_mod,
+            "_credentials",
+            create_autospec(orig_creds, return_value=(False, False)),
+        )
+        quota_exc = HTTPException(
+            status_code=429,
+            detail={"type": "credit_limit_exceeded", "message": "Monthly usage limit reached"},
+        )
+        monkeypatch.setattr(
+            executor_mod,
+            "enforce_credit_limit",
+            create_autospec(orig_credit_limit, side_effect=quota_exc),
+        )
+        return one_shot_auto
+
+    # --- Case A (Switch ON): pending_settlement persisted BEFORE settle(); survives settle + DB outage ---
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "1")
+    monkeypatch.setattr(fr_mod, "PENDING_SETTLEMENT_PERSIST_BACKOFF_SECONDS", (0.0, 0.0))
+    db = _InMemoryFailureNoticeDB(now=NOW)
+    conn = db.make_conn()
+    user_id = "user-item3-a"
+    open_id = "ou_item3_a"
+    auto_id = str(uuid4())
+    exec_id = str(uuid4())
+    db.add_identity(user_id, "feishu", open_id)
+    db.user_prefs[user_id] = {
+        "model_preference": {
+            "dalton_notify_enabled": True,
+            "dalton_notify_targets": [f"feishu:user:{open_id}"],
+        }
+    }
+    db.automation_executions[exec_id] = {
+        "automation_execution_id": exec_id,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "conversation_thread_id": None,
+        "conversation_response_id": None,
+        "delivery": None,
+    }
+    db_outage = {"down": False}
+    events: list[str] = []
+
+    @asynccontextmanager
+    async def _conn_with_outage(existing: Any = None):
+        if existing is not None:
+            yield existing
+            return
+        if db_outage["down"]:
+            raise psycopg.OperationalError("db outage during settle")
+        yield conn
+
+    def _on_sql(sql: str, _params: Any) -> None:
+        if "pending_settlement" in sql and "jsonb_set" in sql:
+            events.append("persist_pending_settlement")
+
+    db.on_sql = _on_sql
+
+    async def _settle_with_outage(
+        eid: str,
+        *,
+        automation_id: str,
+        from_statuses: Any,
+        to: str,
+        strike: Any = None,
+        schedule: Any = None,
+        in_transaction: Any = None,
+        **fields: Any,
+    ) -> dict[str, Any] | None:
+        events.append("enter_settle")
+        rec = db.automation_executions[eid]
+        if rec["status"] not in from_statuses:
+            return None
+        if not db_outage["down"] and events.count("enter_settle") == 1:
+            # DB goes down right inside the first settle -> rollback AND post-rollback DB writes would fail!
+            db_outage["down"] = True
+            raise psycopg.OperationalError("simulated tx failure + immediate DB outage")
+        snap_rec = dict(rec)
+        rec["status"] = to
+        rec["failure_reason"] = fields.get("failure_reason")
+        rec["error_message"] = fields.get("error_message")
+        settled_row = {
+            **rec,
+            "settled_from": snap_rec["status"],
+            "previous_failure_reason": None,
+            "previous_delivery_result": None,
+        }
+        if in_transaction is not None:
+            await in_transaction(conn, settled_row)
+        return settled_row
+
+    auto_a = _setup_executor_env(
+        db, exec_id, auto_id, user_id, db_conn_factory=_conn_with_outage, settle_impl=_settle_with_outage
+    )
+    with pytest.raises(psycopg.OperationalError, match="simulated tx failure"):
+        await executor_mod.AutomationExecutor().execute(auto_a, exec_id)
+
+    # Persisted strictly BEFORE settle was entered, so even with immediate DB outage it survived!
+    assert events[:2] == ["persist_pending_settlement", "enter_settle"]
+    saved_a = fr_mod.read_pending_settlement(db.automation_executions[exec_id])
+    assert saved_a is not None
+    assert saved_a["failure_reason"] == "usage_limit"
+    assert saved_a["schedule_action"] == "close_price"
+
+    # DB recovers -> settle_abandoned recovers exact outcome & strips pending_settlement on commit
+    db_outage["down"] = False
+    recovered_a = await settle_mod.settle_abandoned(
+        auto_a, db.automation_executions[exec_id], quiet_for=300
+    )
+    assert recovered_a is outcomes_mod.Outcome.LIMITED
+    assert db.automation_executions[exec_id]["status"] == "failed"
+    assert db.automation_executions[exec_id]["failure_reason"] == "usage_limit"
+    assert "pending_settlement" not in (db.automation_executions[exec_id].get("delivery") or {})
+    assert len(db.notices) == 1
+
+    # --- Case B (Switch ON): transient persist failures retry finitely and succeed on 3rd try ---
+    exec_b = str(uuid4())
+    db.automation_executions[exec_b] = {
+        "automation_execution_id": exec_b,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "delivery": None,
+    }
+    flaky_attempts = {"n": 0}
+
+    @asynccontextmanager
+    async def _flaky_persist_conn(existing: Any = None):
+        if existing is not None:
+            yield existing
+            return
+        flaky_attempts["n"] += 1
+        if flaky_attempts["n"] <= 2:
+            raise psycopg.OperationalError("transient db blip")
+        yield conn
+
+    monkeypatch.setattr(fr_mod, "get_db_connection", _flaky_persist_conn)
+    rec_b = fr_mod.build_pending_settlement_record(
+        outcome="limited",
+        failure_reason="usage_limit",
+        is_quota_limit=True,
+        schedule_policy="close_alert",
+        schedule_action="close_price",
+        error="Monthly usage limit reached",
+    )
+    ok_b = await fr_mod.persist_pending_settlement(
+        exec_b, rec_b, max_attempts=3, backoff_seconds=(0.0, 0.0)
+    )
+    assert ok_b is True
+    assert flaky_attempts["n"] == 3
+    assert fr_mod.read_pending_settlement(db.automation_executions[exec_b]) is not None
+
+    # --- Case C (Switch ON): all persist attempts exhausted -> ERROR log + recoverable buffer flushed ---
+    caplog.clear()
+    exec_c = str(uuid4())
+    db.automation_executions[exec_c] = {
+        "automation_execution_id": exec_c,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "delivery": None,
+    }
+    always_fail_calls = {"n": 0}
+
+    @asynccontextmanager
+    async def _always_down_conn(existing: Any = None):
+        if existing is not None:
+            yield existing
+            return
+        always_fail_calls["n"] += 1
+        raise psycopg.OperationalError("db completely unreachable")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(fr_mod, "get_db_connection", _always_down_conn)
+    ok_c = await fr_mod.persist_pending_settlement(
+        exec_c, rec_b, max_attempts=3, backoff_seconds=(0.0, 0.0)
+    )
+    assert ok_c is False
+    assert always_fail_calls["n"] == 3
+    assert any(
+        r.levelno == logging.ERROR and "Exhausted 3 attempt(s)" in r.message
+        for r in caplog.records
+    )
+    # Row remains discoverable and read_pending_settlement sees the retained record
+    assert fr_mod.read_pending_settlement(db.automation_executions[exec_c]) is not None
+
+    # Once DB recovers, flush writes pending_settlement durably into PostgreSQL
+    @asynccontextmanager
+    async def _recovered_conn(existing: Any = None):
+        yield existing if existing is not None else conn
+
+    monkeypatch.setattr(fr_mod, "get_db_connection", _recovered_conn)
+    flushed = await fr_mod.flush_unpersisted_pending_settlements()
+    assert flushed == 1
+    assert exec_c not in fr_mod._unpersisted_pending_settlements
+    assert "pending_settlement" in (db.automation_executions[exec_c].get("delivery") or {})
+
+    # --- Case D (Switch OFF): no pre-settle persist on normal settle; single attempt on rollback ---
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "0")
+    exec_d = str(uuid4())
+    db.automation_executions[exec_d] = {
+        "automation_execution_id": exec_d,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "conversation_thread_id": None,
+        "conversation_response_id": None,
+        "delivery": None,
+    }
+    off_events: list[str] = []
+    db.on_sql = lambda sql, _p: (
+        off_events.append("persist_pending_settlement")
+        if ("pending_settlement" in sql and "jsonb_set" in sql)
+        else None
+    )
+
+    async def _settle_off_ok(
+        eid: str,
+        *,
+        automation_id: str,
+        from_statuses: Any,
+        to: str,
+        in_transaction: Any = None,
+        **fields: Any,
+    ) -> dict[str, Any] | None:
+        off_events.append("enter_settle")
+        rec = db.automation_executions[eid]
+        rec["status"] = to
+        return {
+            **rec,
+            "settled_from": "running",
+            "previous_failure_reason": None,
+            "previous_delivery_result": None,
+        }
+
+    auto_d = _setup_executor_env(
+        db, exec_d, auto_id, user_id, db_conn_factory=_recovered_conn, settle_impl=_settle_off_ok
+    )
+    await executor_mod.AutomationExecutor().execute(auto_d, exec_d)
+    assert off_events == ["enter_settle"]
+    assert db.automation_executions[exec_d]["delivery"] is None
+
+
+@pytest.mark.asyncio
+async def test_recovery_settlement_deduplicates_subscription_fallback_notice_in_excerpt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 5: Recovery settlement via pending_settlement must not duplicate a subscription
+    fallback notice that the executor already prepended to excerpt before rollback."""
+    from src.dalton.database import automation_recycle as recycle_mod
+    from src.dalton.services import automation_subscription_fallback as auto_fb_mod
+    from src.server.database import automation_executions as exec_db
+    from src.server.services import account as account_mod
+    from src.server.services import automation_outcomes as outcomes_mod
+    from src.server.services import automation_settlement as settle_mod
+    from src.server.services import webhook_client as wh_mod
+
+    notice = (
+        "gemini-4-hydrogen-high-oauth 的登录已失效，本次改用 gpt-6.2-sol-oauth；"
+        "请到设置里重新连接"
+    )
+    # Direct idempotency checks (single-line, with body, multi-line, and delivery text)
+    assert auto_fb_mod.prepend_fallback_notice_to_excerpt(notice, notice) == notice
+    with_body = f"{notice}\nSummary body line"
+    assert auto_fb_mod.prepend_fallback_notice_to_excerpt(notice, with_body) == with_body
+    assert auto_fb_mod.prepend_fallback_notice_to_text(notice, notice) == notice
+    assert auto_fb_mod.prepend_fallback_notice_to_text(notice, f"{notice}\n\nBody") == f"{notice}\n\nBody"
+    # Non-matching excerpt still prepends normally (switch OFF/normal contrast)
+    assert auto_fb_mod.prepend_fallback_notice_to_excerpt(notice, "Plain body") == f"{notice}\nPlain body"
+
+    # End-to-end recovery via settle_abandoned with pending_settlement carrying the notice
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "1")
+    exec_id = str(uuid4())
+    auto_id = str(uuid4())
+    user_id = "user-item5"
+    automation = {
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "name": "Daily Watch",
+        "trigger_type": "cron",
+        "instruction": "Check market",
+        "thread_strategy": "new",
+        "workspace_id": None,
+        "delivery_config": None,
+        "metadata": None,
+    }
+    pending_rec = fr_mod.build_pending_settlement_record(
+        outcome="limited",
+        failure_reason="usage_limit",
+        is_quota_limit=True,
+        schedule_policy="rearm",
+        schedule_action=None,
+        error="Monthly usage limit reached",
+        excerpt=notice,
+    )
+    exec_row = {
+        "automation_execution_id": exec_id,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "conversation_thread_id": None,
+        "conversation_response_id": None,
+        "delivery": {
+            "subscription_fallback": True,
+            "pending_settlement": pending_rec,
+        },
+    }
+
+    monkeypatch.setattr(
+        auto_fb_mod,
+        "get_execution_fallback_notice",
+        create_autospec(auto_fb_mod.get_execution_fallback_notice, return_value=notice),
+    )
+    standing = create_autospec(account_mod.Standing, instance=True)
+    standing.suspended = False
+    monkeypatch.setattr(
+        settle_mod,
+        "read_standing",
+        create_autospec(settle_mod.read_standing, return_value=standing),
+    )
+    wh_double = create_autospec(wh_mod.WebhookClient, instance=True)
+    wh_double.fire_event.return_value = None
+    monkeypatch.setattr(settle_mod, "WebhookClient", lambda: wh_double)
+    monkeypatch.setattr(
+        recycle_mod,
+        "automation_is_soft_deleted",
+        create_autospec(recycle_mod.automation_is_soft_deleted, return_value=False),
+    )
+
+    captured_excerpts: list[str | None] = []
+
+    async def _capture_settle(
+        eid: str,
+        *,
+        automation_id: str,
+        from_statuses: Any,
+        to: str,
+        in_transaction: Any = None,
+        **fields: Any,
+    ) -> dict[str, Any]:
+        captured_excerpts.append(fields.get("result_excerpt"))
+        return {
+            **exec_row,
+            "status": to,
+            "result_excerpt": fields.get("result_excerpt"),
+            "settled_from": "running",
+            "previous_failure_reason": None,
+            "previous_delivery_result": None,
+        }
+
+    monkeypatch.setattr(
+        exec_db,
+        "settle_execution",
+        create_autospec(exec_db.settle_execution, side_effect=_capture_settle),
+    )
+    recovered = await settle_mod.settle_abandoned(automation, exec_row, quiet_for=300)
+    assert recovered is outcomes_mod.Outcome.LIMITED
+    assert captured_excerpts == [notice]
+    assert captured_excerpts[0].count(notice) == 1

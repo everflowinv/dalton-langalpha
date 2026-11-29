@@ -1993,3 +1993,488 @@ def test_switch_off_keeps_original_401_classification(monkeypatch: pytest.Monkey
         oauth_refresh_mod, "get_transient_oauth_refresh_error", lambda e: object() if e is exc else None
     )
     assert complete_mod._classify_exception(exc)[1] != "oauth_refresh_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_wakeup_default_fallback_checks_pre_dispatch_cooldown_on_and_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 1: When an ordinary wakeup falls back from an unservable thread model to the account
+    default, switch ON checks the default model's structured cooldown before dispatch and selects
+    a whitelisted fallback candidate; switch OFF runs the account default directly unchanged."""
+    user_id = "user-lane136-item1"
+    thread_id = str(uuid4())
+    pool = ["gemini-4-hydrogen-high-oauth", "gpt-6.2-sol-oauth"]
+    monkeypatch.setattr(
+        dalton_settings_mod, "get_dalton_config", lambda: _make_dalton_config_with_pool(pool)
+    )
+    catalog_entries = {
+        "gemini-4-hydrogen-high-oauth": {
+            "provider": "antigravity-oauth",
+            "model_id": "gemini-4-hydrogen-high",
+        },
+        "gpt-6.2-sol-oauth": {"provider": "codex-oauth", "model_id": "gpt-6.2-sol"},
+    }
+    fake_mc = _make_fake_model_config(catalog_entries)
+    from src.llms.llm import LLM as LLMFactory
+    from src.server.services.llm import thread_model as tm_mod
+
+    monkeypatch.setattr(LLMFactory, "get_model_config", classmethod(lambda cls: fake_mc))
+    monkeypatch.setattr(
+        complete_mod,
+        "resolve_model_billing_and_provider",
+        lambda m: ("oauth", catalog_entries[m]["provider"]) if m in catalog_entries else ("cash", "openai"),
+    )
+    monkeypatch.setattr(
+        uf,
+        "_resolve_model_subscription_info",
+        lambda m, **_kw: (
+            (
+                catalog_entries[m]["provider"],
+                catalog_entries[m]["provider"],
+                catalog_entries[m]["model_id"],
+                False,
+            )
+            if m in catalog_entries
+            else (None, "openai", m, True)
+        ),
+    )
+    monkeypatch.setattr(
+        account_svc,
+        "require_policy",
+        create_autospec(account_svc.require_policy, instance=False, return_value=ALLOW_ALL),
+    )
+
+    prefs = {
+        "preferred_model": "gemini-4-hydrogen-high-oauth",
+        "custom_models": [
+            {"name": "my-custom-byok", "provider": "openai", "model_id": "gpt-custom"}
+        ],
+    }
+    monkeypatch.setattr(
+        user_models,
+        "get_model_preference",
+        create_autospec(user_models.get_model_preference, instance=False, return_value=prefs),
+    )
+    monkeypatch.setattr(
+        auto_tm_mod,
+        "_resolve_automation_notification_context",
+        create_autospec(
+            auto_tm_mod._resolve_automation_notification_context,
+            instance=False,
+            return_value=(None, None, prefs, False, False, None),
+        ),
+    )
+    monkeypatch.setattr(
+        tm_mod,
+        "turn_model",
+        create_autospec(tm_mod.turn_model, instance=False, return_value="my-custom-byok"),
+    )
+
+    wakeup_req = SimpleNamespace(
+        query_type="wakeup",
+        platform=None,
+        hitl_response=None,
+        wakeup={"v": 1, "notices": [{"wakeup_id": "w-default-cool"}]},
+    )
+    now = datetime.now(timezone.utc)
+    orig_inspect = uf.inspect_subscription_availability
+
+    # Case A: Switch ON + account default in structured plan_limit cooldown -> skips default, picks Codex
+    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
+
+    async def _avail_default_cooled(uid: str, mk: str, **_kw: Any) -> uf.SubscriptionAvailability:
+        if mk == "gemini-4-hydrogen-high-oauth":
+            return uf.SubscriptionAvailability(
+                available=False,
+                kind="quota_cooldown",
+                refusal_code="plan_limit",
+                provider="antigravity-oauth",
+                reset_at=now + timedelta(minutes=25),
+                cooldown_key="quota:user-lane136-item1:antigravity-oauth:vendor:google",
+                model_name=mk,
+            )
+        return uf.SubscriptionAvailability(
+            available=True,
+            provider=catalog_entries.get(mk, {}).get("provider"),
+            model_name=mk,
+        )
+
+    monkeypatch.setattr(
+        uf,
+        "inspect_subscription_availability",
+        create_autospec(orig_inspect, instance=False, side_effect=_avail_default_cooled),
+    )
+
+    calls_on: list[str | None] = []
+
+    async def _resolve_on(model_name: str | None) -> Any:
+        calls_on.append(model_name)
+        if model_name == "my-custom-byok":
+            raise HTTPException(
+                status_code=400,
+                detail={"type": "byok_key_required", "message": "Missing BYOK API key"},
+            )
+        return SimpleNamespace(
+            llm=SimpleNamespace(name=model_name or "gemini-4-hydrogen-high-oauth")
+        )
+
+    fb_on: list[dict[str, Any]] = []
+    cfg_on = await auto_tm_mod.resolve_turn_config_with_automation_inheritance(
+        user_id=user_id,
+        thread_id=thread_id,
+        request=wakeup_req,
+        requested_model=None,
+        held_model="my-custom-byok",
+        from_service=True,
+        payer_user_id=user_id,
+        resolve=create_autospec(_resolve_on, side_effect=_resolve_on),
+        on_fallback=fb_on.append,
+    )
+    assert cfg_on.llm.name == "gpt-6.2-sol-oauth"
+    assert calls_on == ["my-custom-byok", "gpt-6.2-sol-oauth"]
+    assert None not in calls_on
+    assert len(fb_on) == 1
+    assert fb_on[0]["original_model"] == "gemini-4-hydrogen-high-oauth"
+    assert fb_on[0]["fallback_model"] == "gpt-6.2-sol-oauth"
+    assert fb_on[0]["reason"] == "plan_limit"
+
+    # Case B: Switch ON + account default only in plain 429 (available=True) -> keeps default, no switch
+    monkeypatch.setattr(
+        uf,
+        "inspect_subscription_availability",
+        create_autospec(
+            orig_inspect,
+            instance=False,
+            side_effect=lambda uid, mk, **_kw: uf.SubscriptionAvailability(
+                available=True,
+                provider=catalog_entries.get(mk, {}).get("provider"),
+                model_name=mk,
+            ),
+        ),
+    )
+    calls_plain: list[str | None] = []
+
+    async def _resolve_plain(model_name: str | None) -> Any:
+        calls_plain.append(model_name)
+        if model_name == "my-custom-byok":
+            raise HTTPException(
+                status_code=400,
+                detail={"type": "byok_key_required", "message": "Missing BYOK API key"},
+            )
+        return SimpleNamespace(
+            llm=SimpleNamespace(name=model_name or "gemini-4-hydrogen-high-oauth")
+        )
+
+    fb_plain: list[dict[str, Any]] = []
+    cfg_plain = await auto_tm_mod.resolve_turn_config_with_automation_inheritance(
+        user_id=user_id,
+        thread_id=thread_id,
+        request=wakeup_req,
+        requested_model=None,
+        held_model="my-custom-byok",
+        from_service=True,
+        payer_user_id=user_id,
+        resolve=create_autospec(_resolve_plain, side_effect=_resolve_plain),
+        on_fallback=fb_plain.append,
+    )
+    assert cfg_plain.llm.name == "gemini-4-hydrogen-high-oauth"
+    assert calls_plain == ["my-custom-byok", None]
+    assert fb_plain == []
+
+    # Case C: Switch OFF -> never probes cooldown, falls back straight to account default
+    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "0")
+    monkeypatch.setattr(
+        uf,
+        "inspect_subscription_availability",
+        create_autospec(
+            orig_inspect,
+            instance=False,
+            side_effect=AssertionError("must not probe cooldown when switch is OFF"),
+        ),
+    )
+    calls_off: list[str | None] = []
+
+    async def _resolve_off(model_name: str | None) -> Any:
+        calls_off.append(model_name)
+        if model_name == "my-custom-byok":
+            raise HTTPException(
+                status_code=400,
+                detail={"type": "byok_key_required", "message": "Missing BYOK API key"},
+            )
+        return SimpleNamespace(
+            llm=SimpleNamespace(name=model_name or "gemini-4-hydrogen-high-oauth")
+        )
+
+    fb_off: list[dict[str, Any]] = []
+    cfg_off = await auto_tm_mod.resolve_turn_config_with_automation_inheritance(
+        user_id=user_id,
+        thread_id=thread_id,
+        request=wakeup_req,
+        requested_model=None,
+        held_model="my-custom-byok",
+        from_service=True,
+        payer_user_id=user_id,
+        resolve=create_autospec(_resolve_off, side_effect=_resolve_off),
+        on_fallback=fb_off.append,
+    )
+    assert cfg_off.llm.name == "gemini-4-hydrogen-high-oauth"
+    assert calls_off == ["my-custom-byok", None]
+    assert fb_off == []
+
+
+@pytest.mark.asyncio
+async def test_internal_llm_complete_dedups_across_fallback_models_and_switch_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 2: Duplicate host /internal/llm/complete requests must detect done/in_flight
+    journals recorded under fallback models even after the primary's cooldown expires,
+    while switch OFF preserves exact existing single-model behavior."""
+    pool = [
+        "gemini-4-hydrogen-high-oauth",
+        "gpt-6.2-sol-oauth",
+        "gemini-4-argon-medium-oauth",
+    ]
+    monkeypatch.setattr(
+        dalton_settings_mod, "get_dalton_config", lambda: _make_dalton_config_with_pool(pool)
+    )
+    monkeypatch.setattr(
+        internal_llm_router, "get_allowed_host_oauth_models", lambda: frozenset(pool)
+    )
+    catalog_entries = {
+        "gemini-4-hydrogen-high-oauth": {
+            "provider": "antigravity-oauth",
+            "model_id": "gemini-4-hydrogen-high",
+        },
+        "gpt-6.2-sol-oauth": {"provider": "codex-oauth", "model_id": "gpt-6.2-sol"},
+        "gemini-4-argon-medium-oauth": {
+            "provider": "antigravity-oauth",
+            "model_id": "gemini-4-argon-medium",
+        },
+    }
+    fake_mc = _make_fake_model_config(catalog_entries)
+    from src.dalton import access_tiers
+    from src.llms.llm import LLM as LLMFactory
+
+    monkeypatch.setattr(LLMFactory, "get_model_config", classmethod(lambda cls: fake_mc))
+    monkeypatch.setattr(
+        complete_mod,
+        "resolve_model_billing_and_provider",
+        lambda m: ("oauth", catalog_entries[m]["provider"]),
+    )
+    monkeypatch.setattr(
+        uf,
+        "_resolve_model_subscription_info",
+        lambda m, **_kw: (
+            catalog_entries[m]["provider"],
+            catalog_entries[m]["provider"],
+            catalog_entries[m]["model_id"],
+            False,
+        ),
+    )
+    monkeypatch.setattr(
+        access_tiers,
+        "get_primary_admin_user_id",
+        create_autospec(access_tiers.get_primary_admin_user_id, instance=False, return_value="admin-1"),
+    )
+
+    req = internal_llm_router.InternalLLMCompleteRequest(
+        model="gemini-4-hydrogen-high-oauth",
+        user_prompt="translate-podcast-episode-42",
+        purpose="podcast_translate",
+    )
+
+    # Case A (Switch ON): Codex completed earlier; primary Gemini cooldown has NOW expired (available=True).
+    # Duplicate request must replay Codex's journal entry instead of calling Gemini again.
+    orig_inspect = uf.inspect_subscription_availability
+    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
+    monkeypatch.setattr(
+        uf,
+        "inspect_subscription_availability",
+        create_autospec(
+            orig_inspect,
+            instance=False,
+            side_effect=lambda uid, mk, **_kw: uf.SubscriptionAvailability(
+                available=True, provider=catalog_entries[mk]["provider"], model_name=mk
+            ),
+        ),
+    )
+
+    async def _journal_codex_done(**kwargs: Any) -> tuple[str, dict[str, Any] | None]:
+        if kwargs["model_key"] == "gpt-6.2-sol-oauth":
+            return ("done", {"state": "done", "model_key": "gpt-6.2-sol-oauth"})
+        return ("proceed", None)
+
+    monkeypatch.setattr(
+        internal_llm_router,
+        "inspect_existing_completion_journal",
+        create_autospec(
+            complete_mod.inspect_existing_completion_journal,
+            instance=False,
+            side_effect=_journal_codex_done,
+        ),
+    )
+    done_calls: list[dict[str, Any]] = []
+
+    async def _complete_replay_codex(**kwargs: Any) -> complete_mod.DaltonCompleteResult:
+        done_calls.append(kwargs)
+        return complete_mod.DaltonCompleteResult(
+            ok=True,
+            status="done",
+            model=kwargs["model"],
+            text="codex-cached-translation",
+            replayed=True,
+            cached=True,
+        )
+
+    monkeypatch.setattr(
+        internal_llm_router,
+        "dalton_complete",
+        create_autospec(complete_mod.dalton_complete, instance=False, side_effect=_complete_replay_codex),
+    )
+    resp_done = await internal_llm_router.internal_llm_complete(req)
+    assert resp_done.ok is True
+    assert resp_done.status == "done"
+    assert resp_done.model == "gpt-6.2-sol-oauth"
+    assert resp_done.text == "codex-cached-translation"
+    assert [c["model"] for c in done_calls] == ["gpt-6.2-sol-oauth"]
+
+    # Case B (Switch ON): Codex is currently IN_FLIGHT; Gemini is available -> returns in_flight, no LLM call.
+    async def _journal_codex_inflight(**kwargs: Any) -> tuple[str, dict[str, Any] | None]:
+        if kwargs["model_key"] == "gpt-6.2-sol-oauth":
+            return ("in_flight", {"state": "pending", "model_key": "gpt-6.2-sol-oauth"})
+        return ("proceed", None)
+
+    monkeypatch.setattr(
+        internal_llm_router,
+        "inspect_existing_completion_journal",
+        create_autospec(
+            complete_mod.inspect_existing_completion_journal,
+            instance=False,
+            side_effect=_journal_codex_inflight,
+        ),
+    )
+    inflight_calls: list[dict[str, Any]] = []
+
+    async def _complete_inflight_codex(**kwargs: Any) -> complete_mod.DaltonCompleteResult:
+        inflight_calls.append(kwargs)
+        return complete_mod.DaltonCompleteResult(
+            ok=False,
+            status="in_flight",
+            model=kwargs["model"],
+            error_kind="in_flight",
+            error="in flight",
+        )
+
+    monkeypatch.setattr(
+        internal_llm_router,
+        "dalton_complete",
+        create_autospec(complete_mod.dalton_complete, instance=False, side_effect=_complete_inflight_codex),
+    )
+    resp_inflight = await internal_llm_router.internal_llm_complete(req)
+    assert resp_inflight.ok is False
+    assert resp_inflight.status == "in_flight"
+    assert resp_inflight.model == "gpt-6.2-sol-oauth"
+    assert [c["model"] for c in inflight_calls] == ["gpt-6.2-sol-oauth"]
+
+    # Case C (Switch ON): Runtime fallback race — Gemini fails plan_limit while Codex finished
+    # concurrently and then entered cooldown; runtime fallback replays Codex instead of calling Argon.
+    journal_phase = {"after_primary": False}
+
+    async def _journal_race(**kwargs: Any) -> tuple[str, dict[str, Any] | None]:
+        if journal_phase["after_primary"] and kwargs["model_key"] == "gpt-6.2-sol-oauth":
+            return ("done", {"state": "done", "model_key": "gpt-6.2-sol-oauth"})
+        return ("proceed", None)
+
+    monkeypatch.setattr(
+        internal_llm_router,
+        "inspect_existing_completion_journal",
+        create_autospec(
+            complete_mod.inspect_existing_completion_journal,
+            instance=False,
+            side_effect=_journal_race,
+        ),
+    )
+    monkeypatch.setattr(
+        uf,
+        "inspect_subscription_availability",
+        create_autospec(
+            orig_inspect,
+            instance=False,
+            side_effect=lambda uid, mk, **_kw: uf.SubscriptionAvailability(
+                available=(mk != "gpt-6.2-sol-oauth"),
+                kind="quota_cooldown" if mk == "gpt-6.2-sol-oauth" else None,
+                refusal_code="plan_limit" if mk == "gpt-6.2-sol-oauth" else None,
+                provider=catalog_entries[mk]["provider"],
+                model_name=mk,
+            ),
+        ),
+    )
+    race_calls: list[dict[str, Any]] = []
+
+    async def _complete_race(**kwargs: Any) -> complete_mod.DaltonCompleteResult:
+        race_calls.append(kwargs)
+        if kwargs["model"] == "gemini-4-hydrogen-high-oauth":
+            journal_phase["after_primary"] = True
+            return complete_mod.DaltonCompleteResult(
+                ok=False,
+                status="failed",
+                model=kwargs["model"],
+                refusal_reason="plan_limit",
+                quota_or_auth_trigger=True,
+                error="plan_limit",
+            )
+        return complete_mod.DaltonCompleteResult(
+            ok=True,
+            status="done",
+            model=kwargs["model"],
+            text="codex-raced-result",
+            replayed=True,
+            cached=True,
+        )
+
+    monkeypatch.setattr(
+        internal_llm_router,
+        "dalton_complete",
+        create_autospec(complete_mod.dalton_complete, instance=False, side_effect=_complete_race),
+    )
+    resp_race = await internal_llm_router.internal_llm_complete(req)
+    assert resp_race.ok is True
+    assert resp_race.model == "gpt-6.2-sol-oauth"
+    assert [c["model"] for c in race_calls] == [
+        "gemini-4-hydrogen-high-oauth",
+        "gpt-6.2-sol-oauth",
+    ]
+
+    # Case D (Switch OFF): Never inspects cross-model journals; calls requested_model directly.
+    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "0")
+    monkeypatch.setattr(
+        internal_llm_router,
+        "inspect_existing_completion_journal",
+        create_autospec(
+            complete_mod.inspect_existing_completion_journal,
+            instance=False,
+            side_effect=AssertionError("must not inspect cross-model journals when switch is OFF"),
+        ),
+    )
+    off_calls: list[dict[str, Any]] = []
+
+    async def _complete_off(**kwargs: Any) -> complete_mod.DaltonCompleteResult:
+        off_calls.append(kwargs)
+        return complete_mod.DaltonCompleteResult(
+            ok=True,
+            status="done",
+            model=kwargs["model"],
+            text="direct-primary",
+        )
+
+    monkeypatch.setattr(
+        internal_llm_router,
+        "dalton_complete",
+        create_autospec(complete_mod.dalton_complete, instance=False, side_effect=_complete_off),
+    )
+    resp_off = await internal_llm_router.internal_llm_complete(req)
+    assert resp_off.ok is True
+    assert resp_off.model == "gemini-4-hydrogen-high-oauth"
+    assert [c["model"] for c in off_calls] == ["gemini-4-hydrogen-high-oauth"]
+    assert "ignore_custom_models" not in off_calls[0]

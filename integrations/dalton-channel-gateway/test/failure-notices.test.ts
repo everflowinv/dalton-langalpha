@@ -672,4 +672,143 @@ describe("failure notice gateway route & automation finish 503", () => {
       app.agentRoutes.dispose();
     }
   });
+
+  it("periodic sweeper automatically flushes pendingFinalizations after retries exhaust and cleans up on stop()", async () => {
+    const defaultCfg = loadConfig({
+      GATEWAY_HOST: "127.0.0.1",
+      GATEWAY_PORT: "0",
+      DALTON_GATEWAY_MODE: "outgoing",
+      INTERNAL_SERVICE_TOKEN: TEST_SERVICE_TOKEN,
+      DALTON_BACKEND_URL: "http://127.0.0.1:8000",
+    });
+    expect(defaultCfg.pendingFinalizeFlushIntervalMs).toBe(30_000);
+
+    const customCfg = loadConfig({
+      GATEWAY_HOST: "127.0.0.1",
+      GATEWAY_PORT: "0",
+      DALTON_GATEWAY_MODE: "outgoing",
+      INTERNAL_SERVICE_TOKEN: TEST_SERVICE_TOKEN,
+      DALTON_BACKEND_URL: "http://127.0.0.1:8000",
+      DALTON_PENDING_FINALIZE_FLUSH_INTERVAL_MS: "25",
+    });
+    expect(customCfg.pendingFinalizeFlushIntervalMs).toBe(25);
+
+    const backend = createMockBackend();
+    const execId = "99999999-1111-4222-8333-444444444444";
+    const { BackendHttpError } = await import("../src/backend-client.js");
+    const finishSpy = vi
+      .spyOn(backend, "finishAutomationRun")
+      // Recovery attempt 1 + recovery retry 2 fail with 503 (exhausting startup recovery retries)
+      .mockRejectedValueOnce(new BackendHttpError("db down 1", 503, null))
+      .mockRejectedValueOnce(new BackendHttpError("db down 2", 503, null))
+      // First periodic sweep tick still sees 503 -> entry stays pending
+      .mockRejectedValueOnce(new BackendHttpError("db still down 3", 503, null))
+      // Next periodic sweep tick succeeds after DB recovers -> seals run to finished!
+      .mockResolvedValueOnce({
+        status: 200,
+        data: {
+          execution_id: execId,
+          user_id: "user-1",
+          workspace_id: null,
+          thread_id: "thread-1",
+          automation_name: "Daily Brief",
+          status: "finished",
+          previous_status: "finishing",
+          finish_status: "failed",
+          final_text: null,
+          targets: [],
+        },
+      });
+
+    const feishu = new FakeChannelAdapter("feishu");
+    const app = createGatewayApp({
+      config: customCfg,
+      backend,
+      adapters: new Map<ChannelPlatform, ChannelAdapter>([["feishu", feishu]]),
+    });
+
+    await app.start();
+    try {
+      expect(app.agentRoutes.isPendingFinalizationSweeperRunning()).toBe(true);
+
+      await app.agentRoutes.executeAutomationRunFinish({
+        executionId: execId,
+        userId: "user-1",
+        threadId: "thread-1",
+        automationName: "Daily Brief",
+        finishStatus: "failed",
+        finalText: null,
+        failureNoticeEnabled: true,
+        recoveryRetryDelayMs: 0,
+        targets: [
+          {
+            entry: "feishu:@me",
+            address: "feishu:@me",
+            name: "Alice DM",
+            ok: true,
+            message: null,
+          },
+        ],
+      });
+      // Recovery exhausted its immediate attempts and left entry in pendingFinalizations.
+      expect(app.agentRoutes.pendingFinalizations.has(execId)).toBe(true);
+      // Force attempts past MAX_PENDING_FINALIZE_RETRIES so only the periodic sweeper can settle it.
+      const pending = app.agentRoutes.pendingFinalizations.get(execId);
+      if (pending) {
+        pending.attempts = 10;
+      }
+
+      // Wait for periodic sweeper ticks to flush automatically without manual flushPendingFinalizations().
+      const deadline = Date.now() + 2_000;
+      while (app.agentRoutes.pendingFinalizations.has(execId) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(app.agentRoutes.pendingFinalizations.has(execId)).toBe(false);
+      expect(finishSpy.mock.calls.length).toBeGreaterThanOrEqual(4);
+      expect(finishSpy.mock.calls.at(-1)?.[1]?.mark_finished).toBe(true);
+    } finally {
+      await app.stop();
+    }
+
+    // Shutdown cleans up the periodic timer and stops further ticks.
+    expect(app.agentRoutes.isPendingFinalizationSweeperRunning()).toBe(false);
+    const callsAfterStop = finishSpy.mock.calls.length;
+    app.agentRoutes.pendingFinalizations.set("post-stop-exec", {
+      executionId: "post-stop-exec",
+      userId: "user-1",
+      status: "failed",
+      threadId: "thread-1",
+      finalText: null,
+      targets: [],
+      attempts: 10,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(finishSpy.mock.calls.length).toBe(callsAfterStop);
+  });
+
+  it("DALTON_PENDING_FINALIZE_FLUSH_INTERVAL_MS=0 disables the periodic sweeper timer", async () => {
+    const disabledCfg = loadConfig({
+      GATEWAY_HOST: "127.0.0.1",
+      GATEWAY_PORT: "0",
+      DALTON_GATEWAY_MODE: "outgoing",
+      INTERNAL_SERVICE_TOKEN: TEST_SERVICE_TOKEN,
+      DALTON_BACKEND_URL: "http://127.0.0.1:8000",
+      DALTON_PENDING_FINALIZE_FLUSH_INTERVAL_MS: "0",
+    });
+    expect(disabledCfg.pendingFinalizeFlushIntervalMs).toBe(0);
+
+    const backend = createMockBackend();
+    const feishu = new FakeChannelAdapter("feishu");
+    const app = createGatewayApp({
+      config: disabledCfg,
+      backend,
+      adapters: new Map<ChannelPlatform, ChannelAdapter>([["feishu", feishu]]),
+    });
+    await app.start();
+    try {
+      expect(app.agentRoutes.isPendingFinalizationSweeperRunning()).toBe(false);
+    } finally {
+      await app.stop();
+    }
+  });
 });

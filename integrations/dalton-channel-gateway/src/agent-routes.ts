@@ -54,6 +54,7 @@ import {
   notLinkedTargetMessage,
   personalChannelBindingsUrl,
 } from "./commands.js";
+import { DEFAULT_PENDING_FINALIZE_FLUSH_INTERVAL_MS } from "./config.js";
 
 export const PERSONAL_INTEGRATION_GROUP_REDIRECT_NOTICE =
   "本次结果含个人日历内容，已发送到你的私聊";
@@ -109,6 +110,9 @@ export class AgentRoutesHandler {
   private readonly dataTaskNotifications?: DataTaskNotificationService;
   private readonly failureNoticeQueue: SequentialQueue;
   private readonly webBaseUrl: string;
+  private readonly pendingFinalizeFlushIntervalMs: number;
+  private pendingFinalizeSweepTimer: ReturnType<typeof setInterval> | null = null;
+  private pendingFinalizeSweepInFlight = false;
   private disposed = false;
 
   /**
@@ -144,6 +148,7 @@ export class AgentRoutesHandler {
     deliveryService: DeliveryService;
     dataTaskNotifications?: DataTaskNotificationService;
     webBaseUrl: string;
+    pendingFinalizeFlushIntervalMs?: number;
   }) {
     this.backend = options.backend;
     this.adapters = options.adapters;
@@ -151,10 +156,62 @@ export class AgentRoutesHandler {
     this.dataTaskNotifications = options.dataTaskNotifications;
     this.failureNoticeQueue = createSequentialQueue({ taskTimeoutMs: 180_000 });
     this.webBaseUrl = options.webBaseUrl.replace(/\/+$/, "");
+    this.pendingFinalizeFlushIntervalMs =
+      typeof options.pendingFinalizeFlushIntervalMs === "number" &&
+      Number.isFinite(options.pendingFinalizeFlushIntervalMs) &&
+      options.pendingFinalizeFlushIntervalMs >= 0
+        ? options.pendingFinalizeFlushIntervalMs
+        : DEFAULT_PENDING_FINALIZE_FLUSH_INTERVAL_MS;
+  }
+
+  isPendingFinalizationSweeperRunning(): boolean {
+    return this.pendingFinalizeSweepTimer !== null;
+  }
+
+  startPendingFinalizationSweeper(intervalMs?: number): void {
+    if (this.disposed || this.pendingFinalizeSweepTimer !== null) {
+      return;
+    }
+    const effIntervalMs =
+      typeof intervalMs === "number" &&
+      Number.isFinite(intervalMs) &&
+      intervalMs >= 0
+        ? intervalMs
+        : this.pendingFinalizeFlushIntervalMs;
+    if (effIntervalMs <= 0) {
+      return;
+    }
+    const timer = setInterval(() => {
+      if (
+        this.disposed ||
+        this.pendingFinalizeSweepInFlight ||
+        this.pendingFinalizations.size === 0
+      ) {
+        return;
+      }
+      this.pendingFinalizeSweepInFlight = true;
+      void this.flushPendingFinalizations()
+        .catch(() => {
+          // Entries stay in pendingFinalizations for subsequent sweep ticks.
+        })
+        .finally(() => {
+          this.pendingFinalizeSweepInFlight = false;
+        });
+    }, effIntervalMs);
+    timer.unref?.();
+    this.pendingFinalizeSweepTimer = timer;
+  }
+
+  stopPendingFinalizationSweeper(): void {
+    if (this.pendingFinalizeSweepTimer !== null) {
+      clearInterval(this.pendingFinalizeSweepTimer);
+      this.pendingFinalizeSweepTimer = null;
+    }
   }
 
   dispose(): void {
     this.disposed = true;
+    this.stopPendingFinalizationSweeper();
     for (const timer of this.pendingFinalizeTimers.values()) {
       clearTimeout(timer);
     }
@@ -261,13 +318,22 @@ export class AgentRoutesHandler {
   }
 
   async flushPendingFinalizations(): Promise<number> {
+    if (this.disposed) {
+      return 0;
+    }
     let settled = 0;
     for (const executionId of [...this.pendingFinalizations.keys()]) {
+      if (this.disposed) {
+        break;
+      }
       try {
         if (await this.retryPendingFinalization(executionId)) {
           settled += 1;
         }
-      } catch {
+      } catch (err) {
+        if (isStaleGatewayEpochError(err)) {
+          break;
+        }
         // Keep iterating remaining pending entries.
       }
     }

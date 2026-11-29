@@ -140,6 +140,57 @@ def _serialize_result_text(text: str | None, data: Any) -> str | None:
     return text
 
 
+async def _find_existing_journal_match(
+    candidate_models: list[str],
+    *,
+    purpose: str,
+    system_prompt: str | None,
+    user_prompt: str,
+    response_schema: type[BaseModel] | None,
+) -> tuple[str | None, str, bool]:
+    """Inspect completion journals across primary and fallback candidate models.
+
+    Returns ``(matched_model, action, had_error)`` with precedence
+    ``done`` > ``in_flight`` > ``indeterminate`` / ``conflict``.
+    """
+    first_in_flight: str | None = None
+    first_other: tuple[str, str] | None = None
+    had_error = False
+    seen: set[str] = set()
+    for model_key in candidate_models:
+        if not model_key or model_key in seen:
+            continue
+        seen.add(model_key)
+        try:
+            action, _ = await inspect_existing_completion_journal(
+                purpose=purpose,
+                model_key=model_key,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                response_schema=response_schema,
+                slot="background",
+            )
+        except Exception as exc:
+            logger.warning(
+                "[InternalLLM] Failed inspecting completion journal state for %s (%s)",
+                model_key,
+                type(exc).__name__,
+            )
+            had_error = True
+            continue
+        if action == "done":
+            return model_key, "done", had_error
+        if action == "in_flight" and first_in_flight is None:
+            first_in_flight = model_key
+        elif action != "proceed" and first_other is None:
+            first_other = (model_key, action)
+    if first_in_flight is not None:
+        return first_in_flight, "in_flight", had_error
+    if first_other is not None:
+        return first_other[0], first_other[1], had_error
+    return None, "proceed", had_error
+
+
 @internal_llm_router.post("/complete", response_model=InternalLLMCompleteResponse)
 async def internal_llm_complete(
     payload: InternalLLMCompleteRequest,
@@ -191,28 +242,23 @@ async def internal_llm_complete(
     primary_avail = None
     active_model = requested_model
     if unattended_on:
-        primary_avail = await inspect_subscription_availability(
-            primary_admin_id, requested_model, ignore_custom_models=True
+        journal_models = [requested_model] + [
+            m for m in configured_order if m != requested_model
+        ]
+        matched_model, _, journal_err = await _find_existing_journal_match(
+            journal_models,
+            purpose=payload.purpose,
+            system_prompt=payload.system_prompt,
+            user_prompt=payload.user_prompt,
+            response_schema=schema_model,
         )
-        if not primary_avail.available:
-            existing_action = "proceed"
-            try:
-                existing_action, _ = await inspect_existing_completion_journal(
-                    purpose=payload.purpose,
-                    model_key=requested_model,
-                    system_prompt=payload.system_prompt,
-                    user_prompt=payload.user_prompt,
-                    response_schema=schema_model,
-                    slot="background",
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[InternalLLM] Failed inspecting original journal state for %s (%s); keeping requested model",
-                    requested_model,
-                    type(exc).__name__,
-                )
-                existing_action = "error"
-            if existing_action == "proceed":
+        if matched_model is not None:
+            active_model = matched_model
+        else:
+            primary_avail = await inspect_subscription_availability(
+                primary_admin_id, requested_model, ignore_custom_models=True
+            )
+            if not primary_avail.available and not journal_err:
                 skip_keys = [primary_avail.cooldown_key] if primary_avail.cooldown_key else []
                 pre_candidates = resolve_unattended_fallback_chain(
                     primary_model=requested_model,
@@ -254,45 +300,65 @@ async def internal_llm_complete(
         skip_keys = [primary_avail.cooldown_key] if primary_avail.cooldown_key else []
         tried = {active_model}
         remaining_pool = [m for m in configured_order if m not in tried]
-        candidates = resolve_unattended_fallback_chain(
-            primary_model=active_model,
-            allowed_pool=remaining_pool,
-            skip_cooldown_keys=skip_keys,
-            user_id=primary_admin_id,
-            ignore_custom_models=True,
+        fb_matched_model, _, _ = await _find_existing_journal_match(
+            remaining_pool,
+            purpose=payload.purpose,
+            system_prompt=payload.system_prompt,
+            user_prompt=payload.user_prompt,
+            response_schema=schema_model,
         )
-        for cand_model in candidates:
-            if not is_verified_system_subscription_model(cand_model):
-                continue
-            cand_avail = await inspect_subscription_availability(
-                primary_admin_id,
-                cand_model,
-                ignore_custom_models=True,
-                include_any_cooldown=True,
-            )
-            if not cand_avail.available:
-                continue
-            cand_res = await dalton_complete(
+        if fb_matched_model is not None:
+            result = await dalton_complete(
                 user_id=primary_admin_id,
                 system_prompt=payload.system_prompt,
                 user_prompt=payload.user_prompt,
-                model=cand_model,
+                model=fb_matched_model,
                 response_schema=schema_model,
                 slot="background",
                 purpose=payload.purpose,
                 timeout_s=payload.timeout_s,
                 ignore_custom_models=True,
             )
-            result = cand_res
-            if cand_res.ok:
-                logger.info(
-                    "[InternalLLM] Primary %s quota/auth failed; succeeded on whitelisted fallback %s",
-                    requested_model,
+        else:
+            candidates = resolve_unattended_fallback_chain(
+                primary_model=active_model,
+                allowed_pool=remaining_pool,
+                skip_cooldown_keys=skip_keys,
+                user_id=primary_admin_id,
+                ignore_custom_models=True,
+            )
+            for cand_model in candidates:
+                if not is_verified_system_subscription_model(cand_model):
+                    continue
+                cand_avail = await inspect_subscription_availability(
+                    primary_admin_id,
                     cand_model,
+                    ignore_custom_models=True,
+                    include_any_cooldown=True,
                 )
-                break
-            if not is_complete_result_quota_or_auth_trigger(cand_res):
-                break
+                if not cand_avail.available:
+                    continue
+                cand_res = await dalton_complete(
+                    user_id=primary_admin_id,
+                    system_prompt=payload.system_prompt,
+                    user_prompt=payload.user_prompt,
+                    model=cand_model,
+                    response_schema=schema_model,
+                    slot="background",
+                    purpose=payload.purpose,
+                    timeout_s=payload.timeout_s,
+                    ignore_custom_models=True,
+                )
+                result = cand_res
+                if cand_res.ok:
+                    logger.info(
+                        "[InternalLLM] Primary %s quota/auth failed; succeeded on whitelisted fallback %s",
+                        requested_model,
+                        cand_model,
+                    )
+                    break
+                if not is_complete_result_quota_or_auth_trigger(cand_res):
+                    break
 
     if result.ok:
         return InternalLLMCompleteResponse(
