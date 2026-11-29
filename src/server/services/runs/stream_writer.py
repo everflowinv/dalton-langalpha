@@ -194,8 +194,9 @@ async def append_run_end_event(
     outbound_blocked: Optional[bool] = None,
     # DALTON-HOOK(deliverable-text): include per-message captured images on run_end SSE frame
     images_by_message: Optional[Dict[str, Dict[str, str]]] = None,
-    # DALTON-HOOK(quota-exhaustion): include channel fallback first-line notice on run_end SSE frame
+    # DALTON-HOOK(quota-exhaustion): include channel fallback notice and model on run_end SSE frame
     channel_fallback_notice: Optional[str] = None,
+    channel_fallback_model: Optional[str] = None,
     redis_event_ttl: int,
     max_stored_messages: int,
 ) -> None:
@@ -301,9 +302,11 @@ async def append_run_end_event(
         # DALTON-HOOK(deliverable-text): attach per-message captured images on run_end
         if images_by_message:
             frame_data["images_by_message"] = images_by_message
-        # DALTON-HOOK(quota-exhaustion): attach plain-text channel fallback first-line notice on run_end
+        # DALTON-HOOK(quota-exhaustion): attach plain-text channel fallback notice and model on run_end
         if channel_fallback_notice:
             frame_data["channel_fallback_notice"] = channel_fallback_notice
+            if channel_fallback_model:
+                frame_data["channel_fallback_model"] = channel_fallback_model
         data = json.dumps(frame_data, ensure_ascii=False)
         payload = f"event: {RUN_END_EVENT_TYPE}\ndata: {data}\n\n".encode(
             "utf-8"

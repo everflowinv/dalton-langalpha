@@ -13,20 +13,21 @@ Covers:
    terminal quota refusal, multi-step stickiness, transient 5xx/network/plain-429 staying
    on primary retry without switching, and total exhaustion raising original error.
 6. Thread saved model (``conversation_threads.llm_model``) preserved unchanged.
-7. Notice surfacing through ``update_inbound_progress`` and ``resolve_channel_fallback_text``.
+7. Standalone notice surfacing through ``update_inbound_progress``, ``send_message``, and finalization.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import create_autospec
 from uuid import uuid4
 
 import httpx
+import openai
 import pytest
 from fastapi import HTTPException
 from langchain_core.messages import AIMessage
@@ -39,10 +40,10 @@ from src.dalton.auth.dispatch import (
     is_verified_service_token_request,
     resolve_messaging_service_flags,
 )
-from src.dalton.channels.deliverable_text import resolve_channel_fallback_text
 from src.dalton.database import channel_gateway as cg_db
 from src.dalton.llm import near_empty_reply as near_empty_mod
 from src.dalton.llm import unattended_fallback as uf
+from src.dalton.llm.providers.xai_grok.client import classify_xai_error, is_xai_exception
 from src.dalton.services import automation_subscription_fallback as auto_fb_mod
 from src.dalton.services import automation_thread_model as auto_tm_mod
 from src.dalton.services.team_model_catalog.snapshot import RouteFingerprint
@@ -57,18 +58,21 @@ from src.server.services.llm import thread_model as thread_model_mod
 from src.server.services.llm import user_models
 from src.server.services.oauth_health import OAuthRefreshUnavailable
 from src.server.services.runs import finalization as runs_finalization
+from src.server.services.thread_agent import thread_resolver
 from src.tools.messaging import build_messaging_tools
 from src.tools.messaging import tools as messaging_tools_mod
 
 
-async def _resolve_turn_model_spec(
-    model: str | None,
-    *,
-    reasoning_effort_override: Any = None,
-    ignore_custom_models_override: bool | None = None,
-) -> Any:
-    """Signature specification matching ``src.server.services.thread_agent.thread_resolver``."""
-    raise NotImplementedError
+def _real_thread_resolve_fn() -> Any:
+    """Return the real ``resolve`` closure produced by ``thread_resolver`` for ``create_autospec``."""
+    return thread_resolver(
+        "user-1",
+        "thread-1",
+        SimpleNamespace(),
+        identity=SimpleNamespace(),
+        thread=None,
+        is_byok=False,
+    )
 
 
 def _make_dalton_config_with_pool(pool: list[str], *, tz: str = "Asia/Shanghai") -> Any:
@@ -418,23 +422,21 @@ def test_format_channel_quota_fallback_notice_plain_text_with_and_without_reset(
     assert "预计" not in notice_no_reset
     assert "代答" in notice_no_reset
 
-    # Idempotent standalone first-block prepending (separated by a blank line)
-    delivered = resolve_channel_fallback_text(
-        extracted_text="苹果三季度营收符合预期。",
-        saw_business_tool_call=False,
-        sent_to_current_count=0,
-        channel_fallback_notice=notice,
+    # Deterministic standalone notice delivery key combines thread, turn, and fallback model
+    key_b = uf.build_channel_fallback_notice_delivery_key(
+        thread_id="thread-1",
+        turn_id="run-1",
+        fallback_model="gemini-4-hydrogen-high-oauth",
     )
-    lines = delivered.splitlines()
-    assert lines[0] == notice
-    assert lines[1] == ""
-    assert lines[2] == "苹果三季度营收符合预期。"
-    assert uf.prepend_channel_fallback_notice(notice, delivered) == delivered
-    assert uf.prepend_channel_fallback_notice(notice, "---\n正文") == f"{notice}\n\n---\n正文"
-    assert (
-        uf.prepend_channel_fallback_notice(notice, "| A | B |\n|---|---|\n| 1 | 2 |")
-        == f"{notice}\n\n| A | B |\n|---|---|\n| 1 | 2 |"
+    key_c = uf.build_channel_fallback_notice_delivery_key(
+        thread_id="thread-1",
+        turn_id="run-1",
+        fallback_model="gpt-6.2-sol-oauth",
     )
+    assert key_b == "notice:model_fallback:thread-1:run-1:gemini-4-hydrogen-high-oauth"
+    assert key_c == "notice:model_fallback:thread-1:run-1:gpt-6.2-sol-oauth"
+    assert key_b != key_c
+    assert not hasattr(uf, "prepend_channel_fallback_notice")
 
 
 # ---------------------------------------------------------------------------
@@ -557,7 +559,7 @@ async def test_pre_dispatch_channel_chat_switches_in_oauth_pool_with_first_line_
             llm_client=_FakeOAuthClient(model or "claude-opus-5-5-oauth"),
         )
 
-    resolve_mock = create_autospec(_resolve_turn_model_spec, side_effect=_fake_resolve)
+    resolve_mock = create_autospec(_real_thread_resolve_fn(), side_effect=_fake_resolve)
 
     req = SimpleNamespace(
         platform=platform,
@@ -662,7 +664,7 @@ async def test_pre_dispatch_no_switch_on_web_spoof_unkeyed_oss_or_switch_off(
             llm_client=_FakeOAuthClient(model or "claude-opus-5-5-oauth"),
         )
 
-    resolve_mock = create_autospec(_resolve_turn_model_spec, side_effect=_fake_resolve)
+    resolve_mock = create_autospec(_real_thread_resolve_fn(), side_effect=_fake_resolve)
 
     req = SimpleNamespace(
         platform=platform,
@@ -801,7 +803,7 @@ async def test_pre_dispatch_all_oauth_candidates_cooled_never_falls_to_cash_and_
         resolved_models.append(model)
         raise original_refusal
 
-    resolve_mock = create_autospec(_resolve_turn_model_spec, side_effect=_fake_resolve)
+    resolve_mock = create_autospec(_real_thread_resolve_fn(), side_effect=_fake_resolve)
 
     req = SimpleNamespace(
         platform="feishu",
@@ -896,7 +898,6 @@ async def test_mid_turn_terminal_quota_refusal_switches_in_oauth_pool_and_stays_
         return cand_client if candidate_model == "gemini-4-hydrogen-high-oauth" else None
 
     acquire_mock = create_autospec(uf.acquire_fallback_candidate_live, side_effect=_fake_acquire)
-    build_mock = create_autospec(_fake_build, side_effect=_fake_build)
 
     controller = uf.ChannelTurnQuotaFallbackController(
         user_id="user-1",
@@ -904,7 +905,10 @@ async def test_mid_turn_terminal_quota_refusal_switches_in_oauth_pool_and_stays_
         platform=platform,
         original_model="claude-opus-5-5-oauth",
         acquire_candidate_fn=acquire_mock,
-        resolve_client_fn=build_mock,
+    )
+    controller._build_candidate_client = create_autospec(
+        controller._build_candidate_client,
+        side_effect=_fake_build,
     )
     mw = ModelResilienceMiddleware(
         primary_name="claude-opus-5-5-oauth",
@@ -1218,6 +1222,7 @@ async def test_finalization_persists_mid_turn_channel_fallback_record_and_run_en
         meta["persisted_channel_fallback_notice"]
         == "（注：Claude Opus 5.5 订阅额度冷却中，预计 14:30 恢复，本条由 Gemini 4 Hydrogen High 代答）"
     )
+    assert meta["persisted_channel_fallback_model"] == "gemini-4-hydrogen-high-oauth"
 
 
 @pytest.mark.asyncio
@@ -1280,9 +1285,16 @@ async def test_update_inbound_progress_returns_channel_fallback_notice_only_when
 
     res_with = await cg_db._update_inbound_progress_once(
         run_id=run_uuid,
-        conn=_FakeConn({"scope": "channel_chat", "notice": notice_text}),
+        conn=_FakeConn(
+            {
+                "scope": "channel_chat",
+                "fallback_model": "gemini-4-hydrogen-high-oauth",
+                "notice": notice_text,
+            }
+        ),
     )
     assert res_with["channel_fallback_notice"] == notice_text
+    assert res_with["channel_fallback_model"] == "gemini-4-hydrogen-high-oauth"
 
     # Unattended fallback notice must NOT leak into channel_fallback_notice
     res_unattended = await cg_db._update_inbound_progress_once(
@@ -1290,6 +1302,7 @@ async def test_update_inbound_progress_returns_channel_fallback_notice_only_when
         conn=_FakeConn({"original_model": "x", "notice": "unattended notice"}),
     )
     assert "channel_fallback_notice" not in res_unattended
+    assert "channel_fallback_model" not in res_unattended
 
     # Normal turn without fallback omits the key completely
     res_plain = await cg_db._update_inbound_progress_once(
@@ -1297,6 +1310,7 @@ async def test_update_inbound_progress_returns_channel_fallback_notice_only_when
         conn=_FakeConn(None),
     )
     assert "channel_fallback_notice" not in res_plain
+    assert "channel_fallback_model" not in res_plain
 
 
 @pytest.mark.asyncio
@@ -1560,7 +1574,10 @@ async def test_mid_turn_chained_fallback_continues_from_active_candidate_cooldow
         platform="feishu",
         original_model="claude-opus-5-5-oauth",
         acquire_candidate_fn=acquire_mock,
-        resolve_client_fn=_build_client,
+    )
+    controller._build_candidate_client = create_autospec(
+        controller._build_candidate_client,
+        side_effect=_build_client,
     )
     mw = ModelResilienceMiddleware(
         primary_name="claude-opus-5-5-oauth",
@@ -1695,6 +1712,7 @@ async def test_original_model_recovery_removes_channel_fallback_notice_and_clear
         "start_time": 0.0,
         "channel_quota_fallback": controller,
         "persisted_channel_fallback_notice": "stale-notice",
+        "persisted_channel_fallback_model": "gemini-4-hydrogen-high-oauth",
     }
     outcome = await runs_finalization.assemble_finalize_artifacts(
         ("thread-1", str(uuid4())),
@@ -1713,16 +1731,318 @@ async def test_original_model_recovery_removes_channel_fallback_notice_and_clear
     )
     assert outcome.metadata["subscription_fallback"] is None
     assert "persisted_channel_fallback_notice" not in meta
+    assert "persisted_channel_fallback_model" not in meta
 
 
 @pytest.mark.asyncio
-async def test_send_message_dedup_digest_ignores_notice_and_retries_failed_and_covers_files_only(
+async def test_mid_turn_grok_503_usage_balance_exhausted_retries_primary_and_never_switches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Real HTTP 503 from xAI/Grok carrying billing/quota prose MUST retry primary Grok and never switch."""
+    monkeypatch.setenv("APP_ENV", "dalton")
+    monkeypatch.setenv("DALTON_CHANNEL_QUOTA_FALLBACK_ENABLED", "1")
+    monkeypatch.setattr(
+        dalton_settings_mod,
+        "get_dalton_config",
+        lambda: _make_dalton_config_with_pool(
+            ["grok-4.7-oauth", "gemini-4-hydrogen-high-oauth"]
+        ),
+    )
+
+    primary_client = _FakeOAuthClient("grok-4.7-oauth", provider="xai-oauth")
+    acquire_spy = create_autospec(uf.acquire_fallback_candidate_live)
+    controller = uf.ChannelTurnQuotaFallbackController(
+        user_id="user-1",
+        payer_user_id="user-1",
+        platform="feishu",
+        original_model="grok-4.7-oauth",
+        acquire_candidate_fn=acquire_spy,
+    )
+    mw = ModelResilienceMiddleware(
+        primary_name="grok-4.7-oauth",
+        primary_client=primary_client,
+        fallbacks=[],
+        max_retries=2,
+        initial_delay=0.0,
+        max_delay=0.0,
+        jitter=False,
+        channel_quota_fallback=controller,
+    )
+
+    def _make_grok_503() -> openai.InternalServerError:
+        req = httpx.Request(
+            "POST",
+            "https://cli-chat-proxy.grok.com/v1/chat/completions",
+            headers={"X-XAI-Token-Auth": "xai-grok-cli"},
+        )
+        body = {"error": {"message": "Your team has usage balance exhausted; please add credits"}}
+        resp = httpx.Response(503, request=req, json=body)
+        return openai.InternalServerError(
+            "Error code: 503 - usage balance exhausted",
+            response=resp,
+            body=body,
+        )
+
+    sample_exc = _make_grok_503()
+    assert is_xai_exception(sample_exc) is True
+    assert classify_xai_error(sample_exc, require_xai_origin=True) == "billing"
+    assert mw._classify(sample_exc) == (503, True)
+
+    attempts = 0
+
+    async def _flaky_grok_503(req: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise _make_grok_503()
+        return SimpleNamespace(result=[AIMessage(content="Grok 503 瞬时重试成功。")])
+
+    res = await mw.awrap_model_call(_FakeModelRequest(primary_client), _flaky_grok_503)
+    assert res.result[0].content == "Grok 503 瞬时重试成功。"
+    assert attempts == 2
+    assert acquire_spy.call_count == 0
+    assert controller.active_record is None
+
+    # Exhausting all retries on Grok 503 still raises primary error and never switches
+    exhausted_attempts = 0
+
+    async def _always_grok_503(req: Any) -> Any:
+        nonlocal exhausted_attempts
+        exhausted_attempts += 1
+        raise _make_grok_503()
+
+    with pytest.raises(openai.InternalServerError):
+        await mw.awrap_model_call(_FakeModelRequest(primary_client), _always_grok_503)
+    assert exhausted_attempts == 3  # 1 initial + 2 transient retries on primary
+    assert acquire_spy.call_count == 0
+    assert controller.active_record is None
+
+
+@pytest.mark.asyncio
+async def test_chained_fallback_preserves_original_model_reset_time_when_b_cools_later_and_on_first_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chained fallback notices MUST always use original model A's reset time (omitting when A is unknown),
+    including when B succeeds then cools later, when B cools on its very first call, and after pre-dispatch fallback."""
+    monkeypatch.setenv("APP_ENV", "dalton")
+    monkeypatch.setenv("DALTON_CHANNEL_QUOTA_FALLBACK_ENABLED", "1")
+    pool = [
+        "claude-opus-5-5-oauth",
+        "gemini-4-hydrogen-high-oauth",
+        "gpt-6.2-sol-oauth",
+    ]
+    monkeypatch.setattr(
+        dalton_settings_mod,
+        "get_dalton_config",
+        lambda: _make_dalton_config_with_pool(pool),
+    )
+
+    client_a = _FakeOAuthClient("claude-opus-5-5-oauth", provider="claude-oauth")
+    client_b = _FakeOAuthClient("gemini-4-hydrogen-high-oauth", provider="antigravity-oauth")
+    client_c = _FakeOAuthClient("gpt-6.2-sol-oauth", provider="openai-oauth")
+    client_map = {
+        "claude-opus-5-5-oauth": client_a,
+        "gemini-4-hydrogen-high-oauth": client_b,
+        "gpt-6.2-sol-oauth": client_c,
+    }
+
+    async def _admit_all(
+        *,
+        subject_user_id: str,
+        payer_user_id: str | None = None,
+        candidate_model: str,
+        ignore_custom_models: bool = True,
+        model_pref: Mapping[str, Any] | None = None,
+        conn: Any = None,
+        require_policy_fn: Any = None,
+        availability_fn: Any = None,
+        resolve_route_fn: Any = None,
+    ) -> uf.FallbackAdmissionResult:
+        return uf.FallbackAdmissionResult(
+            admitted=True,
+            model_name=candidate_model,
+            billing="oauth",
+            route=RouteFingerprint(
+                model_key=candidate_model,
+                provider=client_map[candidate_model].metadata["pricing_provider"],
+                model_id=candidate_model,
+                bound_base_url="https://oauth.example",
+                key_fingerprint=f"fp-{candidate_model}",
+                billing="oauth",
+            ),
+        )
+
+    async def _build_client(candidate_model: str) -> Any:
+        return client_map.get(candidate_model)
+
+    base_now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    reset_a = base_now + timedelta(hours=2)
+    reset_b = base_now + timedelta(hours=4)
+    shanghai_tz = uf._resolve_notice_timezone()
+    when_a = reset_a.astimezone(shanghai_tz).strftime("%H:%M")
+    when_b = reset_b.astimezone(shanghai_tz).strftime("%H:%M")
+
+    def _make_mw(
+        *,
+        initial_record: dict[str, Any] | None = None,
+        active_candidate: tuple[str, Any] | None = None,
+    ) -> tuple[uf.ChannelTurnQuotaFallbackController, ModelResilienceMiddleware]:
+        ctrl = uf.ChannelTurnQuotaFallbackController(
+            user_id="user-1",
+            payer_user_id="user-1",
+            platform="feishu",
+            original_model="claude-opus-5-5-oauth",
+            initial_record=initial_record,
+            acquire_candidate_fn=create_autospec(
+                uf.acquire_fallback_candidate_live, side_effect=_admit_all
+            ),
+        )
+        ctrl._build_candidate_client = create_autospec(
+            ctrl._build_candidate_client, side_effect=_build_client
+        )
+        if active_candidate is not None:
+            ctrl.active_candidate = active_candidate
+        mw = ModelResilienceMiddleware(
+            primary_name="claude-opus-5-5-oauth",
+            primary_client=client_a,
+            fallbacks=[],
+            max_retries=1,
+            initial_delay=0.0,
+            max_delay=0.0,
+            jitter=False,
+            channel_quota_fallback=ctrl,
+        )
+        return ctrl, mw
+
+    # Case 1: A unknown reset -> B succeeds -> B cools later with 16:00 -> C MUST omit recovery time
+    ctrl1, mw1 = _make_mw()
+    b_fails_case1 = False
+
+    async def _handler_case1(req: Any) -> Any:
+        m = req.model.model
+        if m == "claude-opus-5-5-oauth":
+            raise _QuotaRefusalError(
+                "A quota exhausted without reset",
+                status_code=429,
+                refusal=ProviderRefusal("plan_limit"),
+            )
+        if m == "gemini-4-hydrogen-high-oauth" and b_fails_case1:
+            raise _QuotaRefusalError(
+                "B quota exhausted with reset",
+                status_code=429,
+                refusal=ProviderRefusal("plan_limit", until=reset_b),
+                expires_at=reset_b.timestamp(),
+            )
+        return SimpleNamespace(result=[AIMessage(content=f"ok:{m}")])
+
+    await mw1.awrap_model_call(_FakeModelRequest(client_a), _handler_case1)
+    assert ctrl1.active_record is not None
+    assert ctrl1.active_record["reset_at"] is None
+    b_fails_case1 = True
+    await mw1.awrap_model_call(_FakeModelRequest(client_a), _handler_case1)
+    assert ctrl1.active_record is not None
+    assert ctrl1.active_record["fallback_model"] == "gpt-6.2-sol-oauth"
+    assert ctrl1.active_record["reset_at"] is None
+    notice1 = ctrl1.current_notice() or ""
+    assert "预计" not in notice1
+    assert when_b not in notice1
+    assert uf._resolve_model_display_name("gpt-6.2-sol-oauth") in notice1
+
+    # Case 2: B cools on its VERY FIRST CALL (A unknown reset, B has reset_b) -> C MUST omit recovery time
+    ctrl2, mw2 = _make_mw()
+
+    async def _handler_case2(req: Any) -> Any:
+        m = req.model.model
+        if m == "claude-opus-5-5-oauth":
+            raise _QuotaRefusalError(
+                "A quota exhausted without reset",
+                status_code=429,
+                refusal=ProviderRefusal("plan_limit"),
+            )
+        if m == "gemini-4-hydrogen-high-oauth":
+            raise _QuotaRefusalError(
+                "B cooled on first call",
+                status_code=429,
+                refusal=ProviderRefusal("plan_limit", until=reset_b),
+                expires_at=reset_b.timestamp(),
+            )
+        return SimpleNamespace(result=[AIMessage(content=f"ok:{m}")])
+
+    res2 = await mw2.awrap_model_call(_FakeModelRequest(client_a), _handler_case2)
+    assert res2.result[0].content == "ok:gpt-6.2-sol-oauth"
+    assert ctrl2.active_record is not None
+    assert ctrl2.active_record["original_model"] == "claude-opus-5-5-oauth"
+    assert ctrl2.active_record["fallback_model"] == "gpt-6.2-sol-oauth"
+    assert ctrl2.active_record["reset_at"] is None
+    notice2 = ctrl2.current_notice() or ""
+    assert "预计" not in notice2
+    assert when_b not in notice2
+
+    # Case 3: B cools on its VERY FIRST CALL (A has reset_a, B has reset_b) -> C MUST keep A's reset_a
+    ctrl3, mw3 = _make_mw()
+
+    async def _handler_case3(req: Any) -> Any:
+        m = req.model.model
+        if m == "claude-opus-5-5-oauth":
+            raise _QuotaRefusalError(
+                "A quota exhausted with reset_a",
+                status_code=429,
+                refusal=ProviderRefusal("plan_limit", until=reset_a),
+                expires_at=reset_a.timestamp(),
+            )
+        if m == "gemini-4-hydrogen-high-oauth":
+            raise _QuotaRefusalError(
+                "B cooled on first call with reset_b",
+                status_code=429,
+                refusal=ProviderRefusal("plan_limit", until=reset_b),
+                expires_at=reset_b.timestamp(),
+            )
+        return SimpleNamespace(result=[AIMessage(content=f"ok:{m}")])
+
+    res3 = await mw3.awrap_model_call(_FakeModelRequest(client_a), _handler_case3)
+    assert res3.result[0].content == "ok:gpt-6.2-sol-oauth"
+    assert ctrl3.active_record is not None
+    assert ctrl3.active_record["reset_at"] == reset_a.isoformat()
+    notice3 = ctrl3.current_notice() or ""
+    assert when_a in notice3
+    assert when_b not in notice3
+
+    # Case 4: Pre-dispatch A->B (A unknown reset), then B cools on first mid-turn call with reset_b -> C omits time
+    ctrl4, mw4 = _make_mw(
+        initial_record={
+            "scope": "channel_chat",
+            "platform": "feishu",
+            "original_model": "claude-opus-5-5-oauth",
+            "fallback_model": "gemini-4-hydrogen-high-oauth",
+            "reason": "plan_limit",
+            "reset_at": None,
+            "notice": "（注：Claude Opus 5.5 订阅额度冷却中，本条由 Gemini 4 Hydrogen High 代答）",
+        },
+        active_candidate=("gemini-4-hydrogen-high-oauth", client_b),
+    )
+    res4 = await mw4.awrap_model_call(_FakeModelRequest(client_a), _handler_case2)
+    assert res4.result[0].content == "ok:gpt-6.2-sol-oauth"
+    assert ctrl4.active_record is not None
+    assert ctrl4.active_record["reset_at"] is None
+    notice4 = ctrl4.current_notice() or ""
+    assert "预计" not in notice4
+    assert when_b not in notice4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["feishu", "weixin", "discord"])
+async def test_send_message_standalone_notice_two_switches_flags_off_dedup_and_files_only(
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+) -> None:
+    """Standalone fallback notice contract across Feishu / Weixin / Discord:
+    1. Two model switches in one turn emit two independent notice messages with distinct keys, leaving body untouched.
+    2. With DALTON_NEAR_EMPTY_RETRY_ENABLED=0 and DALTON_STRICT_DELIVERABLE_TEXT=0, body payload & digest match no-notice.
+    3. Body dedup hit (`duplicate: true`) never blocks notice delivery or falsifies notice completion.
+    4. Pure-attachment send emits standalone notice first while keeping attachment `text == ""` untouched.
+    """
     monkeypatch.setattr(config_env, "CHANNEL_GATEWAY_URL", "http://gateway.test")
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "svc-token-0123456789abcdef0123456789abcdef")
-    monkeypatch.setenv("DALTON_NEAR_EMPTY_RETRY_ENABLED", "1")
-    monkeypatch.setenv("DALTON_STRICT_DELIVERABLE_TEXT", "1")
 
     captured_payloads: list[dict[str, Any]] = []
     responses_queue: list[httpx.Response] = []
@@ -1741,157 +2061,248 @@ async def test_send_message_dedup_digest_ignores_notice_and_retries_failed_and_c
     send_tool = {t.name: t for t in build_messaging_tools("analyst")}["send_message"]
     base_cfg = {
         "user_id": "user-1",
-        "thread_id": "thread-1",
-        "run_id": "run-dedup-1",
+        "thread_id": f"thread-{platform}",
+        "run_id": f"run-{platform}-1",
         "workspace_id": "ws-1",
-        "platform": "feishu",
+        "platform": platform,
     }
-
-    # Register a retry-send dedup key for the original payload (without notice)
-    original_text = "苹果三季度营收同比增长 12%。"
-    expected_digest = near_empty_mod.compute_send_payload_digest(
-        original_text,
-        [],
-        default_workspace_id="ws-1",
+    notice_b = "（注：Claude Opus 5.5 订阅额度冷却中，预计 14:30 恢复，本条由 Gemini 4 Hydrogen High 代答）"
+    notice_c = "（注：Claude Opus 5.5 订阅额度冷却中，预计 14:30 恢复，本条由 GPT-6.2 Sol 代答）"
+    key_b = uf.build_channel_fallback_notice_delivery_key(
+        thread_id=base_cfg["thread_id"],
+        turn_id=base_cfg["run_id"],
+        fallback_model="gemini-4-hydrogen-high-oauth",
     )
-    with near_empty_mod._RETRY_SEND_DEDUP_LOCK:
-        near_empty_mod._RETRY_SEND_DEDUP_REGISTRY[("run-dedup-1", "tc-dedup")] = (
-            near_empty_mod.RetrySendDedupInfo(
-                delivery_key="retry-key-stable-1",
-                payload_digest=expected_digest,
-                retry_dedup_by_target=False,
-            )
-        )
+    key_c = uf.build_channel_fallback_notice_delivery_key(
+        thread_id=base_cfg["thread_id"],
+        turn_id=base_cfg["run_id"],
+        fallback_model="gpt-6.2-sol-oauth",
+    )
 
-    try:
-        # 1. Item 4: dedup digest & idempotency_key are identical without notice vs with notice A vs with notice B
-        notice_b = "（注：Claude Opus 5.5 订阅额度冷却中，预计 14:30 恢复，本条由 Gemini 4 Hydrogen High 代答）"
-        notice_c = "（注：Claude Opus 5.5 订阅额度冷却中，预计 14:30 恢复，本条由 GPT-6.2 Sol 代答）"
+    # 1. Two switches in one turn (B -> C): emits two standalone notices; repeated send on B does not re-emit B
+    monkeypatch.setenv("DALTON_NEAR_EMPTY_RETRY_ENABLED", "1")
+    monkeypatch.setenv("DALTON_STRICT_DELIVERABLE_TEXT", "1")
+    ctrl = uf.ChannelTurnQuotaFallbackController(
+        user_id="user-1",
+        platform=platform,
+        original_model="claude-opus-5-5-oauth",
+        initial_record={
+            "scope": "channel_chat",
+            "platform": platform,
+            "original_model": "claude-opus-5-5-oauth",
+            "fallback_model": "gemini-4-hydrogen-high-oauth",
+            "notice": notice_b,
+        },
+    )
+    responses_queue.extend(
+        [
+            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
+            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
+            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
+            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
+            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
+        ]
+    )
+    await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": "B 第一条正文"}, "id": "tc-b1", "type": "tool_call"},
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl}},
+    )
+    await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": "B 第二条正文"}, "id": "tc-b2", "type": "tool_call"},
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl}},
+    )
+    # Mid-turn switch to C
+    ctrl.record_switch_succeeded(
+        cand_name="gpt-6.2-sol-oauth",
+        cand_client=_FakeOAuthClient("gpt-6.2-sol-oauth", provider="openai-oauth"),
+        record={
+            "scope": "channel_chat",
+            "platform": platform,
+            "original_model": "claude-opus-5-5-oauth",
+            "fallback_model": "gpt-6.2-sol-oauth",
+            "notice": notice_c,
+        },
+    )
+    await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": "C 最终答复正文"}, "id": "tc-c1", "type": "tool_call"},
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl}},
+    )
 
-        responses_queue.extend(
-            [
-                httpx.Response(200, json={"status": "sent", "address": "feishu:dm:ou_1", "current": True}),
-                httpx.Response(200, json={"status": "sent", "address": "feishu:dm:ou_1", "current": True}),
-                httpx.Response(200, json={"status": "sent", "address": "feishu:dm:ou_1", "current": True}),
-            ]
-        )
+    assert len(captured_payloads) == 5
+    # Call 0: standalone notice B
+    assert captured_payloads[0]["idempotency_key"] == key_b
+    assert captured_payloads[0]["text"] == notice_b
+    assert captured_payloads[0]["files"] == []
+    # Call 1: untouched body B1
+    assert captured_payloads[1]["text"] == "B 第一条正文"
+    assert captured_payloads[1]["tool_call_id"] == "tc-b1"
+    # Call 2: untouched body B2 (no duplicate notice B)
+    assert captured_payloads[2]["text"] == "B 第二条正文"
+    assert captured_payloads[2]["tool_call_id"] == "tc-b2"
+    # Call 3: standalone notice C (new key for model C)
+    assert captured_payloads[3]["idempotency_key"] == key_c
+    assert captured_payloads[3]["text"] == ctrl.current_notice()
+    assert captured_payloads[3]["files"] == []
+    # Call 4: untouched body C1
+    assert captured_payloads[4]["text"] == "C 最终答复正文"
+    assert captured_payloads[4]["tool_call_id"] == "tc-c1"
 
-        # (a) No notice
-        await send_tool.ainvoke(
-            {"name": "send_message", "args": {"text": original_text}, "id": "tc-dedup", "type": "tool_call"},
-            config={"configurable": dict(base_cfg)},
-        )
-        # (b) With notice B
-        ctrl_b = uf.ChannelTurnQuotaFallbackController(
-            user_id="user-1",
-            platform="feishu",
-            original_model="claude-opus-5-5-oauth",
-            initial_record={"scope": "channel_chat", "notice": notice_b},
-        )
-        await send_tool.ainvoke(
-            {"name": "send_message", "args": {"text": original_text}, "id": "tc-dedup", "type": "tool_call"},
-            config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_b}},
-        )
-        # (c) With notice C
-        ctrl_c = uf.ChannelTurnQuotaFallbackController(
-            user_id="user-1",
-            platform="feishu",
-            original_model="claude-opus-5-5-oauth",
-            initial_record={"scope": "channel_chat", "notice": notice_c},
-        )
-        await send_tool.ainvoke(
-            {"name": "send_message", "args": {"text": original_text}, "id": "tc-dedup", "type": "tool_call"},
-            config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_c}},
-        )
+    # 2. Both DALTON_NEAR_EMPTY_RETRY_ENABLED=0 and DALTON_STRICT_DELIVERABLE_TEXT=0:
+    #    body payload and computed digest match no-notice byte-for-byte
+    captured_payloads.clear()
+    monkeypatch.setenv("DALTON_NEAR_EMPTY_RETRY_ENABLED", "0")
+    monkeypatch.setenv("DALTON_STRICT_DELIVERABLE_TEXT", "0")
+    original_text = "| 指标 | 数值 |\n| --- | --- |\n| 营收 | 100 亿 |"
+    responses_queue.extend(
+        [
+            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
+            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
+            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
+        ]
+    )
+    await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": original_text}, "id": "tc-flags-off-plain", "type": "tool_call"},
+        config={"configurable": dict(base_cfg)},
+    )
+    ctrl_flags_off = uf.ChannelTurnQuotaFallbackController(
+        user_id="user-1",
+        platform=platform,
+        original_model="claude-opus-5-5-oauth",
+        initial_record={
+            "scope": "channel_chat",
+            "platform": platform,
+            "original_model": "claude-opus-5-5-oauth",
+            "fallback_model": "gemini-4-hydrogen-high-oauth",
+            "notice": notice_b,
+        },
+    )
+    await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": original_text}, "id": "tc-flags-off-fb", "type": "tool_call"},
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_flags_off}},
+    )
+    plain_body = captured_payloads[0]
+    fb_notice_body = captured_payloads[1]
+    fb_actual_body = captured_payloads[2]
+    assert fb_notice_body["idempotency_key"] == key_b
+    assert fb_notice_body["text"] == notice_b
+    assert plain_body["text"] == original_text
+    assert fb_actual_body["text"] == original_text
+    assert "payload_digest" not in plain_body
+    assert "payload_digest" not in fb_actual_body
+    assert near_empty_mod.compute_send_payload_digest(
+        fb_actual_body["text"], fb_actual_body["files"], default_workspace_id="ws-1"
+    ) == near_empty_mod.compute_send_payload_digest(
+        plain_body["text"], plain_body["files"], default_workspace_id="ws-1"
+    )
 
-        assert captured_payloads[0]["payload_digest"] == expected_digest
-        assert captured_payloads[1]["payload_digest"] == expected_digest
-        assert captured_payloads[2]["payload_digest"] == expected_digest
-        assert captured_payloads[0]["idempotency_key"] == "retry-key-stable-1"
-        assert captured_payloads[1]["idempotency_key"] == "retry-key-stable-1"
-        assert captured_payloads[2]["idempotency_key"] == "retry-key-stable-1"
-        assert captured_payloads[0]["text"] == original_text
-        assert captured_payloads[1]["text"] == f"{notice_b}\n\n{original_text}"
-        assert captured_payloads[2]["text"] == f"{notice_c}\n\n{original_text}"
+    # 3. Body dedup hit (`duplicate: true`) does NOT suppress notice retry when notice failed or hit duplicate
+    captured_payloads.clear()
+    ctrl_dedup = uf.ChannelTurnQuotaFallbackController(
+        user_id="user-1",
+        platform=platform,
+        original_model="claude-opus-5-5-oauth",
+        initial_record={
+            "scope": "channel_chat",
+            "platform": platform,
+            "original_model": "claude-opus-5-5-oauth",
+            "fallback_model": "gemini-4-hydrogen-high-oauth",
+            "notice": notice_b,
+        },
+    )
+    responses_queue.extend(
+        [
+            # Attempt 1: notice fails, body returns duplicate=True (old delivery already sent)
+            httpx.Response(200, json={"status": "failed", "code": "unavailable", "duplicate": False}),
+            httpx.Response(200, json={"status": "sent", "duplicate": True, "address": f"{platform}:@me", "current": True}),
+            # Attempt 2: notice returns duplicate=True (must NOT cache as freshly emitted), body succeeds
+            httpx.Response(200, json={"status": "sent", "duplicate": True, "address": f"{platform}:@me", "current": True}),
+            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
+            # Attempt 3: notice confirms fresh non-duplicate sent -> cached; body succeeds
+            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
+            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
+            # Attempt 4: notice already emitted -> only body is sent
+            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
+        ]
+    )
+    await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": "重投正文"}, "id": "tc-dup-1", "type": "tool_call"},
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_dedup}},
+    )
+    assert ctrl_dedup.is_notice_emitted(key_b) is False
+    await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": "后续正文 1"}, "id": "tc-dup-2", "type": "tool_call"},
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_dedup}},
+    )
+    assert ctrl_dedup.is_notice_emitted(key_b) is False
+    await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": "后续正文 2"}, "id": "tc-dup-3", "type": "tool_call"},
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_dedup}},
+    )
+    assert ctrl_dedup.is_notice_emitted(key_b) is True
+    await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": "后续正文 3"}, "id": "tc-dup-4", "type": "tool_call"},
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_dedup}},
+    )
+    assert [p["text"] for p in captured_payloads] == [
+        notice_b,
+        "重投正文",
+        notice_b,
+        "后续正文 1",
+        notice_b,
+        "后续正文 2",
+        "后续正文 3",
+    ]
 
-        # 2. Item 5a: HTTP 200 with status="failed" MUST NOT mark notice emitted; next successful send carries it
-        captured_payloads.clear()
-        ctrl_retry = uf.ChannelTurnQuotaFallbackController(
-            user_id="user-1",
-            platform="feishu",
-            original_model="claude-opus-5-5-oauth",
-            initial_record={"scope": "channel_chat", "notice": notice_b},
-        )
-        responses_queue.extend(
-            [
-                httpx.Response(200, json={"status": "failed", "code": "unavailable", "message": "Temporary error"}),
-                httpx.Response(200, json={"status": "sent", "address": "feishu:dm:ou_1", "current": True}),
-                httpx.Response(200, json={"status": "sent", "address": "feishu:dm:ou_1", "current": True}),
-            ]
-        )
-
-        # First call returns HTTP 200 + status="failed"
-        await send_tool.ainvoke(
-            {"name": "send_message", "args": {"text": "第一条"}, "id": "tc-fail-1", "type": "tool_call"},
-            config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_retry}},
-        )
-        assert captured_payloads[0]["text"] == f"{notice_b}\n\n第一条"
-        assert ctrl_retry.send_message_notice_emitted is False
-
-        # Second call succeeds -> STILL carries notice and marks emitted=True
-        await send_tool.ainvoke(
-            {"name": "send_message", "args": {"text": "第二条"}, "id": "tc-ok-2", "type": "tool_call"},
-            config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_retry}},
-        )
-        assert captured_payloads[1]["text"] == f"{notice_b}\n\n第二条"
-        assert ctrl_retry.send_message_notice_emitted is True
-
-        # Third call in same turn -> notice NOT repeated
-        await send_tool.ainvoke(
-            {"name": "send_message", "args": {"text": "第三条"}, "id": "tc-ok-3", "type": "tool_call"},
-            config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_retry}},
-        )
-        assert captured_payloads[2]["text"] == "第三条"
-
-        # 3. Item 5b: files-only send (text="", files=["results/report.pdf"]) carries notice line
-        #    while keeping payload_digest computed from empty original text + files
-        captured_payloads.clear()
-        ctrl_files = uf.ChannelTurnQuotaFallbackController(
-            user_id="user-1",
-            platform="feishu",
-            original_model="claude-opus-5-5-oauth",
-            initial_record={"scope": "channel_chat", "notice": notice_b},
-        )
-        responses_queue.append(
+    # 4. Pure-attachment send emits standalone notice first and keeps attachment `text == ""` untouched
+    captured_payloads.clear()
+    monkeypatch.setenv("DALTON_NEAR_EMPTY_RETRY_ENABLED", "1")
+    monkeypatch.setenv("DALTON_STRICT_DELIVERABLE_TEXT", "1")
+    ctrl_files = uf.ChannelTurnQuotaFallbackController(
+        user_id="user-1",
+        platform=platform,
+        original_model="claude-opus-5-5-oauth",
+        initial_record={
+            "scope": "channel_chat",
+            "platform": platform,
+            "original_model": "claude-opus-5-5-oauth",
+            "fallback_model": "gemini-4-hydrogen-high-oauth",
+            "notice": notice_b,
+        },
+    )
+    responses_queue.extend(
+        [
+            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
             httpx.Response(
                 200,
                 json={
                     "status": "sent",
-                    "address": "feishu:dm:ou_1",
+                    "duplicate": False,
+                    "address": f"{platform}:@me",
                     "current": True,
                     "files": [{"path": "results/report.pdf", "status": "sent"}],
                 },
-            )
-        )
-        await send_tool.ainvoke(
-            {
-                "name": "send_message",
-                "args": {"text": "", "files": ["results/report.pdf"]},
-                "id": "tc-files-only",
-                "type": "tool_call",
-            },
-            config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_files}},
-        )
-        expected_files_digest = near_empty_mod.compute_send_payload_digest(
-            "",
-            [{"path": "results/report.pdf"}],
-            default_workspace_id="ws-1",
-        )
-        assert captured_payloads[0]["payload_digest"] == expected_files_digest
-        assert captured_payloads[0]["text"] == notice_b
-        assert captured_payloads[0]["files"] == [{"path": "results/report.pdf", "workspace_id": None}]
-        assert ctrl_files.send_message_notice_emitted is True
-    finally:
-        with near_empty_mod._RETRY_SEND_DEDUP_LOCK:
-            near_empty_mod._RETRY_SEND_DEDUP_REGISTRY.pop(("run-dedup-1", "tc-dedup"), None)
+            ),
+        ]
+    )
+    await send_tool.ainvoke(
+        {
+            "name": "send_message",
+            "args": {"text": "", "files": ["results/report.pdf"]},
+            "id": "tc-files-only",
+            "type": "tool_call",
+        },
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_files}},
+    )
+    assert len(captured_payloads) == 2
+    assert captured_payloads[0]["idempotency_key"] == key_b
+    assert captured_payloads[0]["text"] == notice_b
+    assert captured_payloads[0]["files"] == []
+    assert captured_payloads[1]["text"] == ""
+    assert captured_payloads[1]["files"] == [{"path": "results/report.pdf", "workspace_id": None}]
+    assert captured_payloads[1]["payload_digest"] == near_empty_mod.compute_send_payload_digest(
+        "",
+        [{"path": "results/report.pdf"}],
+        default_workspace_id="ws-1",
+    )
+    assert ctrl_files.is_notice_emitted(key_b) is True
 

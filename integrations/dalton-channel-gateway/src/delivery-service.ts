@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   computeSendPayloadDigest,
   extractUnresolvedSandboxImagePaths,
+  isChannelFallbackNoticeDeliveryKey,
 } from "./shared/deliverable-text.js";
 import { basename } from "node:path";
 import {
@@ -512,20 +513,25 @@ export class DeliveryService {
         : [outboundText]
       : [];
 
-    // Deliverable deliveries (`deliverables:*` / `deliverables-links:*`) only send attachment
-    // deep-link fallbacks in their text field — never treat them as conversation body text for
-    // body dedupe (`has_non_empty_text`).
+    // Deliverable deliveries (`deliverables:*` / `deliverables-links:*`) and standalone
+    // model-fallback notices (`notice:model_fallback:*`) are never counted as conversation
+    // body text for body dedupe or `sent_to_current_count` (`has_non_empty_text`).
     const isDeliverableDelivery =
       options.downloadMode === "deliverable" ||
       options.deliveryKey.startsWith("deliverables:") ||
       options.deliveryKey.startsWith("deliverables-links:");
+    const isModelFallbackNotice = isChannelFallbackNoticeDeliveryKey(
+      options.deliveryKey,
+    );
 
     const effectivePayloadDigest =
-      typeof options.payloadDigest === "string" && options.payloadDigest.trim().length > 0
-        ? options.payloadDigest.trim()
-        : options.kind === "agent_send"
-          ? computeSendPayloadDigest(options.text ?? "", files, options.workspaceId ?? null)
-          : null;
+      isModelFallbackNotice
+        ? null
+        : typeof options.payloadDigest === "string" && options.payloadDigest.trim().length > 0
+          ? options.payloadDigest.trim()
+          : options.kind === "agent_send"
+            ? computeSendPayloadDigest(options.text ?? "", files, options.workspaceId ?? null)
+            : null;
 
     let claim: I6AuthorizeAndClaimResponse;
     try {
@@ -540,7 +546,8 @@ export class DeliveryService {
         platform: preliminaryPlat ?? options.platform ?? null,
         target: options.target ?? null,
         inbound_message_id: options.inboundMessageId ?? null,
-        has_non_empty_text: isDeliverableDelivery ? false : hasOutboundText,
+        has_non_empty_text:
+          isDeliverableDelivery || isModelFallbackNotice ? false : hasOutboundText,
         total_chunks: Math.max(preliminaryChunks.length, hasOutboundText ? 1 : 0),
         source_scope_key: options.sourceScopeKey ?? options.threadScopeKey ?? null,
         source_generation: options.sourceGeneration ?? null,

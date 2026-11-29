@@ -1159,17 +1159,22 @@ def format_channel_quota_fallback_notice(
     return f"（注：{orig_label} 订阅额度冷却中，本条由 {fb_label} 代答）"
 
 
-def prepend_channel_fallback_notice(notice: str | None, text: str | None) -> str:
-    """Prepend plain-text *notice* as a standalone first block separated by a blank line (idempotent)."""
-    clean_notice = notice.strip() if isinstance(notice, str) else ""
-    raw_text = text if isinstance(text, str) else ""
-    if not clean_notice:
-        return raw_text
-    if not raw_text.strip():
-        return raw_text
-    if raw_text.lstrip().startswith(clean_notice):
-        return raw_text
-    return f"{clean_notice}\n\n{raw_text}"
+CHANNEL_FALLBACK_NOTICE_KEY_PREFIX = "notice:model_fallback:"
+
+
+def build_channel_fallback_notice_delivery_key(
+    *,
+    thread_id: str | None,
+    turn_id: str | None,
+    fallback_model: str | None,
+) -> str | None:
+    """Build deterministic standalone notice delivery key from thread, turn, and fallback model."""
+    clean_model = str(fallback_model or "").strip().replace(":", "_")
+    if not clean_model:
+        return None
+    clean_thread = str(thread_id or "").strip().replace(":", "_") or "unknown"
+    clean_turn = str(turn_id or "").strip() or "unknown"
+    return f"{CHANNEL_FALLBACK_NOTICE_KEY_PREFIX}{clean_thread}:{clean_turn}:{clean_model}"
 
 
 def extract_reset_at_from_exception(exc: BaseException | None) -> datetime | None:
@@ -1178,11 +1183,12 @@ def extract_reset_at_from_exception(exc: BaseException | None) -> datetime | Non
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        refusal = read_refusal(current)
-        if refusal is not None and getattr(refusal, "until", None) is not None:
-            parsed = _parse_iso_or_epoch(refusal.until)
-            if parsed is not None:
-                return parsed
+        if not getattr(current, "_dalton_reset_at_synthetic", False):
+            refusal = read_refusal(current)
+            if refusal is not None and getattr(refusal, "until", None) is not None:
+                parsed = _parse_iso_or_epoch(refusal.until)
+                if parsed is not None:
+                    return parsed
         exp = getattr(current, "expires_at", None)
         parsed_exp = _parse_iso_or_epoch(exp)
         if parsed_exp is not None:
@@ -1260,8 +1266,31 @@ class ChannelTurnQuotaFallbackController:
             dict(initial_record) if isinstance(initial_record, Mapping) else None
         )
         self.active_candidate: tuple[str, Any] | None = None
-        self.send_message_notice_emitted: bool = False
+        self.emitted_notice_keys: set[str] = set()
         self.cleared_by_original_model: bool = False
+        self._original_failure_captured: bool = False
+        self._original_failure_model: str | None = self.original_model
+        self._original_failure_reset_at: datetime | None = None
+        self._original_failure_reason: str | None = None
+        self._original_failure_kind: str = "subscription_quota_exhausted"
+        if isinstance(self.active_record, Mapping):
+            self._original_failure_captured = True
+            self._original_failure_model = (
+                str(self.active_record.get("original_model") or "").strip()
+                or self.original_model
+            )
+            self._original_failure_reset_at = _parse_iso_or_epoch(
+                self.active_record.get("reset_at")
+            )
+            raw_reason = self.active_record.get("reason")
+            self._original_failure_reason = (
+                str(raw_reason).strip()
+                if isinstance(raw_reason, str) and raw_reason.strip()
+                else None
+            )
+            self._original_failure_kind = self._reason_to_notice_kind(
+                self._original_failure_reason
+            )
         self.tried_models: set[str] = set()
         if self.original_model:
             self.tried_models.add(self.original_model)
@@ -1274,12 +1303,69 @@ class ChannelTurnQuotaFallbackController:
         self._acquire_candidate_fn = acquire_candidate_fn
         self._resolve_client_fn = resolve_client_fn
 
+    @staticmethod
+    def _reason_to_notice_kind(reason: Any) -> str:
+        if reason in (
+            "oauth_reauth_required",
+            "oauth_required",
+            "oauth_plan_no_api_access",
+            "invalid_key",
+            "oauth_auth_unavailable",
+        ):
+            return "oauth_auth_unavailable"
+        return "subscription_quota_exhausted"
+
     def current_notice(self) -> str | None:
         if isinstance(self.active_record, Mapping):
             raw = self.active_record.get("notice")
             if isinstance(raw, str) and raw.strip():
                 return raw.strip()
         return None
+
+    def current_fallback_model(self) -> str | None:
+        if isinstance(self.active_record, Mapping):
+            raw = self.active_record.get("fallback_model")
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+        return None
+
+    def current_notice_delivery(
+        self,
+        *,
+        thread_id: str | None,
+        run_id: str | None,
+    ) -> tuple[str, str] | None:
+        """Return ``(delivery_key, notice_text)`` for the active fallback model, if any."""
+        notice = self.current_notice()
+        fb_model = self.current_fallback_model()
+        if not notice or not fb_model:
+            return None
+        key = build_channel_fallback_notice_delivery_key(
+            thread_id=thread_id,
+            turn_id=run_id,
+            fallback_model=fb_model,
+        )
+        if not key:
+            return None
+        return key, notice
+
+    def is_notice_emitted(self, delivery_key: str | None) -> bool:
+        return bool(delivery_key and delivery_key in self.emitted_notice_keys)
+
+    def record_notice_delivery_result(
+        self,
+        delivery_key: str | None,
+        response: Mapping[str, Any] | None,
+    ) -> bool:
+        """Mark *delivery_key* emitted only on confirmed non-duplicate gateway delivery."""
+        if not delivery_key or not isinstance(response, Mapping):
+            return False
+        status = str(response.get("status") or "").strip().lower()
+        is_duplicate = bool(response.get("duplicate"))
+        if status in ("sent", "partial") and not is_duplicate:
+            self.emitted_notice_keys.add(delivery_key)
+            return True
+        return False
 
     async def _build_candidate_client(self, candidate_model: str) -> Any | None:
         if self._resolve_client_fn is not None:
@@ -1384,24 +1470,28 @@ class ChannelTurnQuotaFallbackController:
             return None
 
         acquire_fn = self._acquire_candidate_fn or acquire_fallback_candidate_live
-        reset_at = extract_reset_at_from_exception(exc)
-        is_auth = _is_terminal_auth_exception(exc)
-        kind = "oauth_auth_unavailable" if is_auth else "subscription_quota_exhausted"
-        refusal = read_refusal(exc)
-        reason_code = (
-            refusal.reason
-            if refusal is not None and getattr(refusal, "reason", None)
-            else kind
-        )
-        orig_model = (
-            (
-                str(self.active_record.get("original_model") or "").strip()
-                if isinstance(self.active_record, Mapping)
-                else ""
+        if not self._original_failure_captured:
+            first_reset_at = extract_reset_at_from_exception(exc)
+            first_is_auth = _is_terminal_auth_exception(exc)
+            first_kind = (
+                "oauth_auth_unavailable" if first_is_auth else "subscription_quota_exhausted"
             )
-            or self.original_model
-            or primary_name
-        )
+            first_refusal = read_refusal(exc)
+            first_reason = (
+                first_refusal.reason
+                if first_refusal is not None and getattr(first_refusal, "reason", None)
+                else first_kind
+            )
+            self._original_failure_model = self.original_model or primary_name
+            self._original_failure_reset_at = first_reset_at
+            self._original_failure_reason = first_reason
+            self._original_failure_kind = first_kind
+            self._original_failure_captured = True
+
+        orig_model = self._original_failure_model or self.original_model or primary_name
+        reset_at = self._original_failure_reset_at
+        kind = self._original_failure_kind
+        reason_code = self._original_failure_reason or kind
 
         for cand in candidates:
             if cand in tried:
@@ -1473,35 +1563,35 @@ class ChannelTurnQuotaFallbackController:
         self.tried_models.add(str(cand_name).strip())
         merged = dict(record)
         merged["fallback_model"] = cand_name
-        if self.active_record is not None:
-            # Preserve the user's true original model, failure reason, and recovery time
-            # when chaining from an earlier pre-dispatch or mid-turn fallback switch.
-            orig = str(self.active_record.get("original_model") or merged.get("original_model") or "")
-            orig_reset = _parse_iso_or_epoch(self.active_record.get("reset_at"))
-            orig_reason = self.active_record.get("reason")
+        if self._original_failure_captured:
+            # Always preserve the user's true original model A, its failure reason, and its
+            # recovery time (staying None when A's recovery time is unknown — never borrowing B's).
+            orig = self._original_failure_model or str(merged.get("original_model") or "")
+            orig_reset = self._original_failure_reset_at
+            orig_reason = self._original_failure_reason or merged.get("reason")
+            orig_kind = self._original_failure_kind
             merged["original_model"] = orig
-            if orig_reset is not None:
-                merged["reset_at"] = orig_reset.isoformat()
-            if orig_reason:
-                merged["reason"] = orig_reason
-            eff_reset = _parse_iso_or_epoch(merged.get("reset_at"))
-            kind = (
-                "oauth_auth_unavailable"
-                if merged.get("reason")
-                in (
-                    "oauth_reauth_required",
-                    "oauth_required",
-                    "oauth_plan_no_api_access",
-                    "invalid_key",
-                    "oauth_auth_unavailable",
-                )
-                else "subscription_quota_exhausted"
-            )
+            merged["reset_at"] = orig_reset.isoformat() if orig_reset is not None else None
+            merged["reason"] = orig_reason
             merged["notice"] = format_channel_quota_fallback_notice(
                 original_model=orig,
                 fallback_model=cand_name,
-                kind=kind,
-                reset_at=eff_reset,
+                kind=orig_kind,
+                reset_at=orig_reset,
+            )
+        elif self.active_record is not None:
+            orig = str(self.active_record.get("original_model") or merged.get("original_model") or "")
+            orig_reset = _parse_iso_or_epoch(self.active_record.get("reset_at"))
+            orig_reason = self.active_record.get("reason") or merged.get("reason")
+            orig_kind = self._reason_to_notice_kind(orig_reason)
+            merged["original_model"] = orig
+            merged["reset_at"] = orig_reset.isoformat() if orig_reset is not None else None
+            merged["reason"] = orig_reason
+            merged["notice"] = format_channel_quota_fallback_notice(
+                original_model=orig,
+                fallback_model=cand_name,
+                kind=orig_kind,
+                reset_at=orig_reset,
             )
         self.active_record = merged
         logger.warning(
@@ -1525,7 +1615,8 @@ class ChannelTurnQuotaFallbackController:
         if not ans_model:
             return
         true_orig = (
-            (
+            self._original_failure_model
+            or (
                 str(self.active_record.get("original_model") or "").strip()
                 if isinstance(self.active_record, Mapping)
                 else ""
@@ -1536,22 +1627,24 @@ class ChannelTurnQuotaFallbackController:
             self.active_record = None
             self.active_candidate = None
             self.cleared_by_original_model = True
+            self._original_failure_captured = False
+            self._original_failure_reset_at = None
+            self._original_failure_reason = None
+            self._original_failure_kind = "subscription_quota_exhausted"
             return
         if isinstance(self.active_record, Mapping) and self.active_record.get("fallback_model") != ans_model:
             updated = dict(self.active_record)
             updated["fallback_model"] = ans_model
-            eff_reset = _parse_iso_or_epoch(updated.get("reset_at"))
+            eff_reset = (
+                self._original_failure_reset_at
+                if self._original_failure_captured
+                else _parse_iso_or_epoch(updated.get("reset_at"))
+            )
+            updated["reset_at"] = eff_reset.isoformat() if eff_reset is not None else None
             kind = (
-                "oauth_auth_unavailable"
-                if updated.get("reason")
-                in (
-                    "oauth_reauth_required",
-                    "oauth_required",
-                    "oauth_plan_no_api_access",
-                    "invalid_key",
-                    "oauth_auth_unavailable",
-                )
-                else "subscription_quota_exhausted"
+                self._original_failure_kind
+                if self._original_failure_captured
+                else self._reason_to_notice_kind(updated.get("reason"))
             )
             updated["notice"] = format_channel_quota_fallback_notice(
                 original_model=true_orig or ans_model,

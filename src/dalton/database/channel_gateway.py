@@ -11665,13 +11665,16 @@ async def authorize_and_claim_delivery(
                         }
 
                 # Guard final text fallback (`fallback:<run_id>`) when an `unknown` current-turn text delivery exists (§1.3.3).
-                # Independent DM deliverable keys (`deliverables:` / `deliverables-links:`) deduplicate via `prior_run_files`
-                # and are excluded from body-text deduplication.
+                # Independent DM deliverable keys (`deliverables:` / `deliverables-links:`) and standalone model-fallback
+                # notices (`notice:model_fallback:`) are excluded from body-text accounting and deduplication.
                 is_deliverables_key = cleaned_key.startswith(
                     ("deliverables:", "deliverables-links:")
                 )
+                is_non_body_key = is_deliverables_key or cleaned_key.startswith(
+                    "notice:model_fallback:"
+                )
                 effective_has_non_empty_text = (
-                    False if is_deliverables_key else bool(has_non_empty_text)
+                    False if is_non_body_key else bool(has_non_empty_text)
                 )
                 if (
                     cleaned_key.startswith("fallback:")
@@ -14705,7 +14708,9 @@ async def _update_delivery_progress_once(
                 will_increment_sent_count = bool(
                     bool(row.get("is_current"))
                     and bool(row.get("has_non_empty_text"))
-                    and not cleaned_key.startswith(("deliverables:", "deliverables-links:"))
+                    and not cleaned_key.startswith(
+                        ("deliverables:", "deliverables-links:", "notice:model_fallback:")
+                    )
                     and new_status in ("sent", "partial")
                     and prev_status not in ("sent", "partial")
                     and run_id_val
@@ -16953,6 +16958,7 @@ async def _update_inbound_progress_once(
                                             item_entry["captured_images"] = merged_entry_imgs
 
                 channel_fallback_notice: str | None = None
+                channel_fallback_model: str | None = None
                 if effective_run_id:
                     norm_fb_rid = normalize_uuid(effective_run_id)
                     if norm_fb_rid:
@@ -16978,6 +16984,9 @@ async def _update_inbound_progress_once(
                                 and fb_meta["notice"].strip()
                             ):
                                 channel_fallback_notice = fb_meta["notice"].strip()
+                                raw_fb_model = fb_meta.get("fallback_model")
+                                if isinstance(raw_fb_model, str) and raw_fb_model.strip():
+                                    channel_fallback_model = raw_fb_model.strip()
                         except Exception:
                             logger.debug(
                                 "Could not read channel subscription_fallback notice for run_id=%s",
@@ -17006,6 +17015,8 @@ async def _update_inbound_progress_once(
                 }
                 if channel_fallback_notice:
                     progress_result["channel_fallback_notice"] = channel_fallback_notice
+                    if channel_fallback_model:
+                        progress_result["channel_fallback_model"] = channel_fallback_model
                 return progress_result
 
 

@@ -1365,6 +1365,41 @@ class ModelResilienceMiddleware(AgentMiddleware):
 
         return orig_refusal, horizon_ts
 
+    @staticmethod
+    def _has_explicit_reset_hint(exc: BaseException, orig_refusal: Any) -> bool:  # DALTON-HOOK(quota-exhaustion)
+        """True when *exc* carries a provider-reported reset timestamp/header rather than a synthetic default TTL."""
+        if orig_refusal is not None and getattr(orig_refusal, "until", None) is not None:
+            return True
+        if getattr(exc, "expires_at", None) is not None:
+            return True
+        try:
+            from src.dalton.llm.providers.antigravity.client import (
+                antigravity_quota_reset_seconds,
+            )
+
+            if antigravity_quota_reset_seconds(exc) is not None:
+                return True
+        except Exception:
+            pass
+        from src.llms.error_classification import _extract_resets_at_raw, iter_exception_chain
+
+        for current in iter_exception_chain(exc):
+            response = getattr(current, "response", None)
+            headers = getattr(response, "headers", None)
+            if hasattr(headers, "get"):
+                for hdr in (
+                    "Retry-After",
+                    "retry-after",
+                    "anthropic-ratelimit-unified-5h-reset",
+                    "anthropic-ratelimit-unified-7d-reset",
+                    "anthropic-ratelimit-unified-reset",
+                ):
+                    if headers.get(hdr) is not None:
+                        return True
+            if _extract_resets_at_raw(current) is not None:
+                return True
+        return False
+
     def _evaluate_cooldown(  # DALTON-HOOK(antigravity-series)
         self, exc: Exception, *, now_epoch: float | None = None
     ) -> tuple[float | None, Any, float | None]:
@@ -1402,6 +1437,18 @@ class ModelResilienceMiddleware(AgentMiddleware):
         frozen_refusal, frozen_expires_at = self._freeze_cooldown_refusal(
             exc, horizon, now_epoch=now, orig_refusal=orig_refusal
         )
+        # DALTON-HOOK(quota-exhaustion): mark when frozen_refusal.until was synthesized from
+        # the default cooldown TTL rather than reported by the provider, so channel fallback
+        # notices omit recovery time instead of showing a fabricated ETA.
+        if (
+            frozen_refusal is not None
+            and getattr(frozen_refusal, "until", None) is not None
+            and not self._has_explicit_reset_hint(exc, orig_refusal)
+        ):
+            try:
+                setattr(exc, "_dalton_reset_at_synthetic", True)
+            except Exception:
+                pass
         return horizon, frozen_refusal, frozen_expires_at
 
     @staticmethod
@@ -2008,10 +2055,11 @@ class ModelResilienceMiddleware(AgentMiddleware):
     def _classify(self, exc: Exception) -> tuple[int | None, bool]:
         status = extract_status_code(exc)
         # DALTON-HOOK(quota-exhaustion): real HTTP 5xx is always a transient upstream error
-        # and stays retryable on the primary model even if headers/body contain quota hints.
+        # and stays retryable on the primary model even if headers/body contain quota hints
+        # (including xAI/Grok billing prose like "usage balance exhausted").
         real_status = sdk_status_code(exc)
         if isinstance(real_status, int) and 500 <= real_status < 600:
-            return status, is_retryable_error(exc, status)
+            return real_status, True
         # A used-up plan or balance arrives as a 429 like any burst limit, but
         # no retry in the next seconds gets past it: move on to the fallback.
         return status, not is_terminal_refusal(exc) and is_retryable_error(exc, status)

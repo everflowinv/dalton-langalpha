@@ -619,29 +619,52 @@ async def _send(
     body = await aattach_retry_send_dedup(
         body, run_id=turn["run_id"], tool_call_id=tool_call_id, thread_id=turn["thread_id"]
     )
-    # DALTON-HOOK(quota-exhaustion): render plain-text notice AFTER dedup digest so notice changes never alter payload_digest/idempotency_key; also attach notice line on files-only sends
-    _ch_fb_ctrl = (config.get("configurable") or {}).get("dalton_channel_quota_fallback")
-    _prepended_ch_fb_notice = False
-    if (
-        _ch_fb_ctrl is not None
-        and not getattr(_ch_fb_ctrl, "send_message_notice_emitted", False)
-        and body["target"] is None
-    ):
-        _ch_notice = _ch_fb_ctrl.current_notice()
-        if _ch_notice:
-            _has_text = isinstance(body["text"], str) and bool(body["text"].strip())
-            if _has_text:
-                from src.dalton.llm.unattended_fallback import prepend_channel_fallback_notice
-
-                body["text"] = prepend_channel_fallback_notice(_ch_notice, body["text"])
-                _prepended_ch_fb_notice = True
-            elif body["files"]:
-                body["text"] = _ch_notice
-                _prepended_ch_fb_notice = True
     # An automation's turn names its run, so the send may reach the run's targets.
     execution_id = _sends_for(config, body["target"])
     if execution_id:
         body["automation_execution_id"] = execution_id
+    # DALTON-HOOK(quota-exhaustion): send standalone fallback notice with its own delivery key before first current-conversation send for the active fallback model, leaving body/attachments/dedup untouched
+    _ch_fb_ctrl = (config.get("configurable") or {}).get("dalton_channel_quota_fallback")
+    if (
+        _ch_fb_ctrl is not None
+        and body["target"] is None
+        and not execution_id
+    ):
+        _notice_spec = _ch_fb_ctrl.current_notice_delivery(
+            thread_id=turn["thread_id"],
+            run_id=turn["run_id"],
+        )
+        if _notice_spec is not None:
+            _notice_key, _notice_text = _notice_spec
+            if not _ch_fb_ctrl.is_notice_emitted(_notice_key):
+                _notice_body = {
+                    "thread_id": turn["thread_id"],
+                    "run_id": turn["run_id"],
+                    "tool_call_id": None,
+                    "idempotency_key": _notice_key,
+                    "turn_platform": turn["turn_platform"],
+                    "workspace_id": turn["workspace_id"],
+                    "target": None,
+                    "text": _notice_text,
+                    "files": [],
+                    "reply": False,
+                    "new_thread": False,
+                }
+                try:
+                    _notice_data = await _call(
+                        "POST",
+                        "/agent/send",
+                        user_id=turn["user_id"],
+                        timeout=_SEND_TIMEOUT,
+                        body=_notice_body,
+                    )
+                    _ch_fb_ctrl.record_notice_delivery_result(_notice_key, _notice_data)
+                except GatewayError as _notice_err:
+                    logger.warning(
+                        "[messaging] standalone fallback notice send failed (key=%s): %s",
+                        _notice_key,
+                        _notice_err.message,
+                    )
     try:
         data = await _call(
             "POST",
@@ -660,12 +683,6 @@ async def _send(
                 shown=f"{e.message} {UNKNOWN_SHOWN}",
             )
         return _refusal("failed", "unavailable", f"{e.message} Nothing was sent.")
-    # DALTON-HOOK(quota-exhaustion): record notice visibility only when gateway response confirms sent/partial delivery
-    _send_status = (
-        str(data.get("status") or "").strip().lower() if isinstance(data, dict) else ""
-    )
-    if _prepended_ch_fb_notice and _ch_fb_ctrl is not None and _send_status in ("sent", "partial"):
-        _ch_fb_ctrl.send_message_notice_emitted = True
     return format_send_result(_as_named(data, named)), send_artifact(data)
 
 

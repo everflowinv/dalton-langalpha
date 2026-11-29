@@ -778,18 +778,36 @@ export function extractDeliverableTextFromEvents(
   return acc.result();
 }
 
-export function prependChannelFallbackNotice(
-  notice: string | null | undefined,
-  text: string,
-): string {
-  const cleanNotice = typeof notice === "string" ? notice.trim() : "";
-  if (!cleanNotice || !text.trim()) {
-    return text;
+export const CHANNEL_FALLBACK_NOTICE_KEY_PREFIX = "notice:model_fallback:";
+
+export function isChannelFallbackNoticeDeliveryKey(
+  deliveryKey: string | null | undefined,
+): boolean {
+  return (
+    typeof deliveryKey === "string" &&
+    deliveryKey.startsWith(CHANNEL_FALLBACK_NOTICE_KEY_PREFIX)
+  );
+}
+
+export function buildChannelFallbackNoticeDeliveryKey(params: {
+  threadId?: string | null;
+  turnId?: string | null;
+  fallbackModel?: string | null;
+  notice?: string | null;
+}): string | null {
+  const cleanModel = (params.fallbackModel ?? "").trim().replace(/:/g, "_");
+  const cleanNotice = (params.notice ?? "").trim();
+  const modelKey =
+    cleanModel ||
+    (cleanNotice
+      ? createHash("sha256").update(cleanNotice, "utf8").digest("hex").slice(0, 16)
+      : "");
+  if (!modelKey) {
+    return null;
   }
-  if (text.trimStart().startsWith(cleanNotice)) {
-    return text;
-  }
-  return `${cleanNotice}\n\n${text}`;
+  const cleanThread = (params.threadId ?? "").trim().replace(/:/g, "_") || "unknown";
+  const cleanTurn = (params.turnId ?? "").trim() || "unknown";
+  return `${CHANNEL_FALLBACK_NOTICE_KEY_PREFIX}${cleanThread}:${cleanTurn}:${modelKey}`;
 }
 
 export function resolveChannelFallbackText(params: {
@@ -800,17 +818,13 @@ export function resolveChannelFallbackText(params: {
   hasFailedCurrentAgentSend?: boolean;
   strictDeliverableTextEnabled?: boolean;
   legacyText?: string;
-  channelFallbackNotice?: string | null;
 }): string {
   if (params.strictDeliverableTextEnabled === false) {
-    return prependChannelFallbackNotice(
-      params.channelFallbackNotice,
-      (params.legacyText ?? params.extractedText).trim(),
-    );
+    return (params.legacyText ?? params.extractedText).trim();
   }
   const trimmed = params.extractedText.trim();
   if (trimmed.length > 0) {
-    return prependChannelFallbackNotice(params.channelFallbackNotice, trimmed);
+    return trimmed;
   }
   if (params.hasDeliveredCurrentAgentSend || params.sentToCurrentCount > 0) {
     return "";
@@ -818,10 +832,7 @@ export function resolveChannelFallbackText(params: {
   if (!params.sawBusinessToolCall) {
     return "";
   }
-  return prependChannelFallbackNotice(
-    params.channelFallbackNotice,
-    params.hasFailedCurrentAgentSend
-      ? CHANNEL_SEND_FAILED_AFTER_TOOLS_NOTICE
-      : CHANNEL_EMPTY_AFTER_TOOLS_NOTICE,
-  );
+  return params.hasFailedCurrentAgentSend
+    ? CHANNEL_SEND_FAILED_AFTER_TOOLS_NOTICE
+    : CHANNEL_EMPTY_AFTER_TOOLS_NOTICE;
 }
