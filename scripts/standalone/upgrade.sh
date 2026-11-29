@@ -368,6 +368,8 @@ ENV_SNAPSHOT_FILE="${SNAPSHOT_DIR}/.env"
 ENV_SNAPSHOT_SAVED=0
 ENV_PRE_UNLOCK_FILE="${WORK_DIR}/.upgrade-backup/.env.pre-unlock-${UPGRADE_TS}"
 ENV_PRE_UNLOCK_SAVED=0
+ENV_UNLOCK_ATTEMPTED=0
+ENV_AUTO_RESTORED=0
 UNLOCKED_WEB_KEYS=""
 ENV_MODIFIED=0
 SNAPSHOT_CREATED=0
@@ -445,6 +447,9 @@ print_rollback_steps() {
   if [[ "$SNAPSHOT_CREATED" -eq 1 && -d "$SNAPSHOT_DIR" ]]; then
     printf "  Release snapshot   : %s\n" "$SNAPSHOT_DIR" >&2
   fi
+  if [[ "$ENV_AUTO_RESTORED" -eq 1 && -f "$ENV_PRE_UNLOCK_FILE" ]]; then
+    printf "  Pre-unlock .env    : %s (already automatically restored to %s)\n" "$ENV_PRE_UNLOCK_FILE" "$ENV_FILE" >&2
+  fi
 
   if [[ "$MIGRATION_STATE" == "migrated" ]]; then
     printf "  NOTE: Database schema versions changed during migration\n" >&2
@@ -468,7 +473,7 @@ print_rollback_steps() {
 
   printf "  To roll back safely:\n" >&2
   local step_no=1
-  if [[ "$ENV_MODIFIED" -eq 1 ]]; then
+  if [[ "$ENV_MODIFIED" -eq 1 && "$ENV_AUTO_RESTORED" -ne 1 ]]; then
     local manual_env_src=""
     if [[ "$ENV_PRE_UNLOCK_SAVED" -eq 1 && -f "$ENV_PRE_UNLOCK_FILE" ]]; then
       manual_env_src="$ENV_PRE_UNLOCK_FILE"
@@ -549,12 +554,77 @@ print_rollback_steps() {
   printf "=========================================================================\n" >&2
 }
 
+restore_pre_upgrade_env() {
+  local restore_src=""
+  if [[ ( "$ENV_PRE_UNLOCK_SAVED" -eq 1 || "$ENV_UNLOCK_ATTEMPTED" -eq 1 ) && -f "$ENV_PRE_UNLOCK_FILE" ]]; then
+    restore_src="$ENV_PRE_UNLOCK_FILE"
+  elif [[ "$ENV_MODIFIED" -eq 1 && "$ENV_SNAPSHOT_SAVED" -eq 1 && -f "$ENV_SNAPSHOT_FILE" ]]; then
+    restore_src="$ENV_SNAPSHOT_FILE"
+  fi
+  if [[ -n "$restore_src" ]]; then
+    python3 - "$restore_src" "$ENV_FILE" <<'PY' || return 1
+import os
+import shutil
+import stat
+import sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+orig_mode = 0o600
+orig_gid = None
+try:
+    st_info = os.stat(dst_path)
+    orig_mode = stat.S_IMODE(st_info.st_mode)
+    orig_gid = st_info.st_gid
+except OSError:
+    pass
+target_mode = 0o600 if (orig_mode & 0o027) else orig_mode
+tmp_path = f"{dst_path}.tmp-restore-env-{os.getpid()}"
+fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    with os.fdopen(fd, "wb") as out, open(src_path, "rb") as inp:
+        shutil.copyfileobj(inp, out)
+        out.flush()
+        os.fsync(out.fileno())
+    if orig_gid is not None:
+        group_preserved = False
+        try:
+            os.chown(tmp_path, -1, orig_gid)
+            group_preserved = os.stat(tmp_path).st_gid == orig_gid
+        except OSError:
+            group_preserved = False
+        if not group_preserved:
+            target_mode = 0o600
+    os.chmod(tmp_path, target_mode)
+    os.replace(tmp_path, dst_path)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+PY
+    ENV_AUTO_RESTORED=1
+  fi
+  return 0
+}
+
 cleanup() {
   local rc=$?
   if [[ -n "$STAGE_RELEASE" && -d "$STAGE_RELEASE" ]]; then
     rm -rf "$STAGE_RELEASE"
   fi
   if [[ "$rc" -ne 0 && "$UPGRADE_SUCCEEDED" -ne 1 ]]; then
+    if [[ "$ENV_AUTO_RESTORED" -ne 1 && ( "$ENV_PRE_UNLOCK_SAVED" -eq 1 || ( "$ENV_UNLOCK_ATTEMPTED" -eq 1 && -f "$ENV_PRE_UNLOCK_FILE" ) ) ]]; then
+      set +e
+      restore_pre_upgrade_env
+      local env_restore_rc=$?
+      set -e
+      if [[ "$env_restore_rc" -eq 0 ]]; then
+        warn "Automatically restored ${ENV_FILE} from ${ENV_PRE_UNLOCK_FILE} after upgrade failure."
+      else
+        err "Failed to automatically restore ${ENV_FILE} from ${ENV_PRE_UNLOCK_FILE} (exit ${env_restore_rc}); follow the manual rollback steps below."
+      fi
+    fi
     print_rollback_steps
   fi
 }
@@ -720,8 +790,10 @@ fi
 # Release installer-default (or explicitly requested `--unlock-web-settings`) entries for
 # SANDBOX_PROVIDER, BRAND_NAME, VITE_BRAND_NAME, and DALTON_TIMEZONE so they can be
 # managed in the web UI. Always preserves unmarked operator entries in default mode,
-# always preserves all DALTON_INVITE_EMAIL_DOMAIN entries, and writes a 0600 backup to
-# `.upgrade-backup/.env.pre-unlock-<timestamp>` before rewriting `.env`.
+# always preserves all DALTON_INVITE_EMAIL_DOMAIN entries, skips rewriting with a notice
+# when `.env` contains syntax that cannot be parsed safely under Compose quoting/escape
+# rules, and writes a 0600 backup to `.upgrade-backup/.env.pre-unlock-<timestamp>`
+# before rewriting `.env`.
 unlock_web_settings_env() {
   local env_path="$1" pre_unlock_path="$2" unlock_all="$3"
   python3 - "$env_path" "$pre_unlock_path" "$unlock_all" <<'PY'
@@ -747,50 +819,26 @@ LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[=:](.*)$")
 MARKER_RE = re.compile(r"#\s*generated-by:\s*dalton-init-default(?:\s|$)")
 
 
-def _split_tail_and_quote(raw_rhs: str) -> tuple[str, str | None]:
-    """Return ``(tail_after_value, unclosed_quote_char)`` for an assignment RHS."""
-    rest = raw_rhs.lstrip(" \t")
-    if not rest:
-        return "", None
-    if rest[0] == "'":
-        end = rest.find("'", 1)
-        if end < 0:
-            return "", "'"
-        return rest[end + 1 :], None
-    if rest[0] == '"':
-        i = 1
-        while i < len(rest):
-            if rest[i] == "\\" and i + 1 < len(rest):
+def _scan_quoted_line(text: str, start: int, quote_char: str) -> tuple[int, bool]:
+    """Scan inside a Compose single- or double-quoted value starting at ``start``.
+
+    Handles backslash escapes (including ``\\'``, ``\\"``, and ``\\\\``).
+    Returns ``(close_idx, trailing_backslash)`` where ``close_idx == -1`` means
+    the quoted value continues onto the next line.
+    """
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 < n:
                 i += 2
                 continue
-            if rest[i] == '"':
-                return rest[i + 1 :], None
-            i += 1
-        return "", '"'
-    m_comment = re.search(r"[ \t]+#", rest)
-    if m_comment:
-        return rest[m_comment.start() :], None
-    if rest.startswith("#"):
-        return rest, None
-    return "", None
-
-
-def _close_multiline_quote(line: str, quote_char: str) -> tuple[bool, str]:
-    """Return ``(closed, tail_after_closing_quote)`` while inside a multiline quote."""
-    if quote_char == "'":
-        idx = line.find("'")
-        if idx >= 0:
-            return True, line[idx + 1 :]
-        return False, ""
-    i = 0
-    while i < len(line):
-        if line[i] == "\\" and i + 1 < len(line):
-            i += 2
-            continue
-        if line[i] == '"':
-            return True, line[i + 1 :]
+            return -1, True
+        if ch == quote_char:
+            return i, False
         i += 1
-    return False, ""
+    return -1, False
 
 
 def _line_ending(raw: str) -> str:
@@ -802,19 +850,38 @@ def _line_ending(raw: str) -> str:
 
 
 orig_bytes = Path(env_path).read_bytes()
-text = orig_bytes.decode("utf-8")
+try:
+    text = orig_bytes.decode("utf-8")
+except UnicodeDecodeError:
+    print(
+        f"NOTICE: unlock_web_settings_env skipped {env_path} (file is not valid UTF-8); "
+        "file left unchanged. Manage SANDBOX_PROVIDER, BRAND_NAME, VITE_BRAND_NAME, "
+        "or DALTON_TIMEZONE manually if needed.",
+        file=sys.stderr,
+    )
+    sys.exit(0)
+
 lines = text.splitlines(keepends=True)
 
 # Collect top-level assignment spans: key -> list of (start_idx, end_idx, has_marker)
 key_spans: dict[str, list[tuple[int, int, bool]]] = {}
 in_quote: str | None = None
 pending_span: tuple[int, str] | None = None
+unsupported_reason: str | None = None
 
 for idx, raw in enumerate(lines):
     body = raw.rstrip("\r\n")
     if in_quote is not None:
-        closed, tail = _close_multiline_quote(body, in_quote)
-        if closed:
+        close_idx, trailing_bs = _scan_quoted_line(body, 0, in_quote)
+        if trailing_bs:
+            unsupported_reason = f"line {idx + 1}: trailing backslash inside quoted value"
+            break
+        if close_idx >= 0:
+            tail = body[close_idx + 1 :]
+            tail_stripped = tail.lstrip(" \t")
+            if tail_stripped and not tail_stripped.startswith("#"):
+                unsupported_reason = f"line {idx + 1}: trailing content after closing quote"
+                break
             in_quote = None
             if pending_span is not None:
                 start_idx, p_key = pending_span
@@ -830,14 +897,70 @@ for idx, raw in enumerate(lines):
         continue
     m = LINE_RE.match(body)
     if not m:
-        continue
+        unsupported_reason = f"line {idx + 1}: non-assignment or unexpected continuation line"
+        break
     key, raw_rhs = m.group(1), m.group(2)
-    tail, unclosed = _split_tail_and_quote(raw_rhs)
-    if unclosed is not None:
-        in_quote = unclosed
-        pending_span = (idx, key)
-    elif key in TARGET_SET:
-        key_spans.setdefault(key, []).append((idx, idx, bool(MARKER_RE.search(tail))))
+    rest = raw_rhs.lstrip(" \t")
+    if not rest:
+        if key in TARGET_SET:
+            key_spans.setdefault(key, []).append((idx, idx, False))
+        continue
+    if rest[0] in ("'", '"'):
+        quote_char = rest[0]
+        close_idx, trailing_bs = _scan_quoted_line(rest, 1, quote_char)
+        if trailing_bs:
+            unsupported_reason = f"line {idx + 1}: trailing backslash inside quoted value"
+            break
+        if close_idx >= 0:
+            tail = rest[close_idx + 1 :]
+            tail_stripped = tail.lstrip(" \t")
+            if tail_stripped and not tail_stripped.startswith("#"):
+                unsupported_reason = f"line {idx + 1}: trailing content after closing quote"
+                break
+            if key in TARGET_SET:
+                key_spans.setdefault(key, []).append(
+                    (idx, idx, bool(MARKER_RE.search(tail)))
+                )
+        else:
+            in_quote = quote_char
+            pending_span = (idx, key)
+    elif rest[0] == "`":
+        unsupported_reason = f"line {idx + 1}: backtick-quoted value"
+        break
+    else:
+        if rest.startswith("#"):
+            val_part = ""
+            tail = rest
+        else:
+            m_comment = re.search(r"[ \t]+#", rest)
+            if m_comment:
+                val_part = rest[: m_comment.start()]
+                tail = rest[m_comment.start() :]
+            else:
+                val_part = rest
+                tail = ""
+        trimmed = val_part.rstrip(" \t")
+        bs_count = len(trimmed) - len(trimmed.rstrip("\\"))
+        if bs_count % 2 == 1:
+            unsupported_reason = f"line {idx + 1}: trailing backslash line continuation"
+            break
+        if key in TARGET_SET:
+            key_spans.setdefault(key, []).append(
+                (idx, idx, bool(MARKER_RE.search(tail)))
+            )
+
+if unsupported_reason is None and in_quote is not None:
+    start_line = (pending_span[0] + 1) if pending_span is not None else len(lines)
+    unsupported_reason = f"line {start_line}: unclosed {in_quote}-quoted value"
+
+if unsupported_reason is not None:
+    print(
+        f"NOTICE: unlock_web_settings_env skipped {env_path} ({unsupported_reason}); "
+        "file left unchanged. Manage SANDBOX_PROVIDER, BRAND_NAME, VITE_BRAND_NAME, "
+        "or DALTON_TIMEZONE manually if needed.",
+        file=sys.stderr,
+    )
+    sys.exit(0)
 
 unlocked_keys: list[str] = []
 comment_indices: set[int] = set()
@@ -916,6 +1039,7 @@ print(" ".join(unlocked_keys))
 PY
 }
 
+ENV_UNLOCK_ATTEMPTED=1
 unlocked_web_keys="$(unlock_web_settings_env "$ENV_FILE" "$ENV_PRE_UNLOCK_FILE" "$UNLOCK_WEB_SETTINGS")"
 if [[ -n "$unlocked_web_keys" ]]; then
   ENV_PRE_UNLOCK_SAVED=1
@@ -1056,59 +1180,6 @@ if len(heads) == 1:
 else:
     sys.exit(1)
 PY
-}
-
-restore_pre_upgrade_env() {
-  local restore_src=""
-  if [[ "$ENV_PRE_UNLOCK_SAVED" -eq 1 && -f "$ENV_PRE_UNLOCK_FILE" ]]; then
-    restore_src="$ENV_PRE_UNLOCK_FILE"
-  elif [[ "$ENV_MODIFIED" -eq 1 && "$ENV_SNAPSHOT_SAVED" -eq 1 && -f "$ENV_SNAPSHOT_FILE" ]]; then
-    restore_src="$ENV_SNAPSHOT_FILE"
-  fi
-  if [[ -n "$restore_src" ]]; then
-    python3 - "$restore_src" "$ENV_FILE" <<'PY' || return 1
-import os
-import shutil
-import stat
-import sys
-
-src_path, dst_path = sys.argv[1], sys.argv[2]
-orig_mode = 0o600
-orig_gid = None
-try:
-    st_info = os.stat(dst_path)
-    orig_mode = stat.S_IMODE(st_info.st_mode)
-    orig_gid = st_info.st_gid
-except OSError:
-    pass
-target_mode = 0o600 if (orig_mode & 0o027) else orig_mode
-tmp_path = f"{dst_path}.tmp-restore-env-{os.getpid()}"
-fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-try:
-    with os.fdopen(fd, "wb") as out, open(src_path, "rb") as inp:
-        shutil.copyfileobj(inp, out)
-        out.flush()
-        os.fsync(out.fileno())
-    if orig_gid is not None:
-        group_preserved = False
-        try:
-            os.chown(tmp_path, -1, orig_gid)
-            group_preserved = os.stat(tmp_path).st_gid == orig_gid
-        except OSError:
-            group_preserved = False
-        if not group_preserved:
-            target_mode = 0o600
-    os.chmod(tmp_path, target_mode)
-    os.replace(tmp_path, dst_path)
-except Exception:
-    try:
-        os.unlink(tmp_path)
-    except OSError:
-        pass
-    raise
-PY
-  fi
-  return 0
 }
 
 restore_pre_upgrade_files_and_images() {

@@ -309,7 +309,7 @@ DALTON_OPERATOR_LLM_ENDPOINTS=https://llm-gateway.corp.internal/v1
 
 ### 5.3 合规标识与可选增强密钥
 
-在标准登录部署模式（`DALTON_AUTH_MODE=local`）下，管理员可直接前往网页 **「设置 → 团队管理 → 集成凭据」**（`/settings?tab=deploymentCredentials`）配置并测试下列常用集成凭据与全局项，保存后自动加密落库并同步至后端工作进程。全新安装执行 `scripts/standalone/init.sh` 时，脚本会将 `SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME`、`DALTON_TIMEZONE` 与回环默认 `DALTON_INVITE_EMAIL_DOMAIN` 交由代码默认值与网页管理，其余由安装器写入 `.env` 的默认项均在行尾标注 `# generated-by: dalton-init-default`。如需通过服务器 `.env` 固定特定配置，在 `.env` 中写入对应项后执行 `docker compose ... up -d backend` 重建 `backend` 容器即可生效（网页界面会同步以只读徽标展示该环境变量来源）：
+在标准登录部署模式（`DALTON_AUTH_MODE=local`）下，管理员可直接前往网页 **「设置 → 团队管理 → 集成凭据」**（`/settings?tab=deploymentCredentials`）配置并测试下列常用集成凭据与全局项，保存后自动加密落库并同步至后端工作进程。全新安装执行 `scripts/standalone/init.sh` 时，`SANDBOX_PROVIDER`、`BRAND_NAME`、`DALTON_TIMEZONE` 与回环默认 `DALTON_INVITE_EMAIL_DOMAIN` 由代码默认值承接并可在网页「集成凭据」直接修改（在集成凭据里保存 `BRAND_NAME` 可更新后端品牌；更新静态前端品牌时，用 `VITE_BRAND_NAME` 重建 `edge` 镜像），部分由安装器写入 `.env` 的默认项会在行尾标注 `# generated-by: dalton-init-default`。如需通过服务器 `.env` 固定特定配置，在 `.env` 中写入对应项后执行 `docker compose ... up -d backend` 重建 `backend` 容器即可生效（网页界面会同步以只读徽标展示该环境变量来源）：
 
 | 环境变量 | 用途 | 默认行为与生效说明 |
 |---|---|---|
@@ -317,7 +317,7 @@ DALTON_OPERATOR_LLM_ENDPOINTS=https://llm-gateway.corp.internal/v1
 | `FMP_API_KEY` | 金融数据提供商 FMP（Financial Modeling Prep）密钥 | 留空时默认使用免密钥 Yahoo Finance 行情与 `dalton_sec` 美股财报工具；网页保存或换钥后后端立即生效，存量托管沙箱可通过「管理计算机」新建或「更改规格」重新创建电脑加载新密钥 |
 | `TAVILY_API_KEY` / `SERPER_API_KEY` / `EXA_API_KEY` / `BOCHA_API_KEY` / `PARALLEL_API_KEY` / `FIRECRAWL_API_KEY` | 外网实时搜索与 Firecrawl 轮换密钥池 | 填写任意搜索引擎密钥后从下一轮对话起启用 `WebSearch`；留空时默认使用内置免密钥网页抓取器 |
 | `SANDBOX_PROVIDER` | 新建工作区电脑默认代码沙箱提供商（`docker` / `daytona` / `e2b`） | 默认 `docker`（由 `agent_config.core.yaml` 提供）；网页切换后对后续新建的工作区电脑生效 |
-| `BRAND_NAME` / `VITE_BRAND_NAME` | 自定义站点与智能体品牌名 | 默认 `Dalton`；网页修改 `BRAND_NAME` 后后端能力与分享载荷立即更新，如需在当前版本更新静态前端界面品牌，构建 `edge` 镜像时传入 `--build-arg VITE_BRAND_NAME=<品牌>` |
+| `BRAND_NAME` / `VITE_BRAND_NAME` | 自定义站点与智能体品牌名 | 默认 `Dalton`；在集成凭据里保存 `BRAND_NAME` 可更新后端品牌；更新静态前端品牌时，用 `VITE_BRAND_NAME` 重建 `edge` 镜像（例如 `--build-arg VITE_BRAND_NAME=<品牌>`） |
 | `DALTON_TIMEZONE` | 部署默认时区与预算日结时区（如 `Asia/Shanghai`） | 默认 `UTC`；网页保存后从下一轮对话及后续默认时区预算日切生效 |
 
 ### 5.4 可选能力：独立语音转写服务（`--profile transcription`）与对象存储初始化
@@ -737,9 +737,9 @@ bash /tmp/dalton-core-new/scripts/standalone/upgrade.sh \
 
 #### 安装器默认项标记与 `--unlock-web-settings` 解锁用法
 
-- **安装器默认项标记**：新装运行 `scripts/standalone/init.sh` 时，仍需写入 `.env` 的安装器默认项会在行尾标注 `# generated-by: dalton-init-default`，而 `SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME`、`DALTON_TIMEZONE` 与回环默认 `DALTON_INVITE_EMAIL_DOMAIN` 保持由代码默认值与网页界面管理。
-- **默认升级行为**：执行 `upgrade.sh` 时，脚本默认自动注释释放带有 `# generated-by: dalton-init-default` 标记的 `SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME`、`DALTON_TIMEZONE` 条目，同时原样保留无标记的运维手工配置与全部既有 `DALTON_INVITE_EMAIL_DOMAIN`（确保既有本地账号邮箱解析保持一致）。
-- **显式解锁历史 `.env` 项（`--unlock-web-settings`）**：从历史版本升级且希望将 `.env` 中原本由旧安装器或手工写入的 `SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME`、`DALTON_TIMEZONE` 转为网页「集成凭据」管理时，在升级命令中附加 `--unlock-web-settings`：
+- **安装器默认项标记**：新装运行 `scripts/standalone/init.sh` 时，部分由安装器写入 `.env` 的默认项会在行尾标注 `# generated-by: dalton-init-default`；`SANDBOX_PROVIDER`、`BRAND_NAME`、`DALTON_TIMEZONE` 与回环默认 `DALTON_INVITE_EMAIL_DOMAIN` 由代码默认值承接并可在网页「集成凭据」直接修改。在集成凭据里保存 `BRAND_NAME` 可更新后端品牌；更新静态前端品牌时，用 `VITE_BRAND_NAME` 重建 `edge` 镜像。
+- **默认升级行为**：执行 `upgrade.sh` 时，升级只自动释放带有 `# generated-by: dalton-init-default` 标记的这 4 项（`SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME`、`DALTON_TIMEZONE`），其他默认项、无标记的运维手工配置与全部既有 `DALTON_INVITE_EMAIL_DOMAIN` 均保持原样（确保既有本地账号邮箱解析保持一致）。若 `.env` 含有复杂语法，脚本会保持原文件并打印提示，供运维按需手工调整。
+- **显式解锁历史 `.env` 项（`--unlock-web-settings`）**：从历史版本升级且希望解除 `.env` 中 `SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME`、`DALTON_TIMEZONE` 锁定时（在集成凭据里保存 `BRAND_NAME` 可更新后端品牌；更新静态前端品牌时，用 `VITE_BRAND_NAME` 重建 `edge` 镜像），在升级命令中附加 `--unlock-web-settings`：
   ```bash
   cd /tmp/dalton-core-new
   bash scripts/standalone/upgrade.sh \
@@ -749,7 +749,7 @@ bash /tmp/dalton-core-new/scripts/standalone/upgrade.sh \
     --env-passphrase-file /etc/dalton/backup.pass \
     --unlock-web-settings
   ```
-- **改写前自动备份与中途失败还原**：只要本次升级释放或解锁了上述条目，脚本在改写 `.env` 之前会先写入 `0600` 权限的完整备份 `<部署目录>/.upgrade-backup/.env.pre-unlock-<时间戳>`。若升级在数据库迁移前异常中止并触发自动恢复（`restore_pre_upgrade_files_and_images()`），脚本会自动从该 `.env.pre-unlock-<时间戳>` 文件原样还原 `.env`。
+- **改写前自动备份与失败自动还原**：只要本次升级释放或解锁了上述条目，脚本在改写 `.env` 之前会先写入 `0600` 权限的完整备份 `<部署目录>/.upgrade-backup/.env.pre-unlock-<时间戳>`。`.env` 一旦被改写，之后任意步骤（含迁移前的镜像构建阶段）发生失败退出时，脚本都会自动从该 `0600` 备份逐字节还原 `.env`。
 
 > **研究总监设置工具（归档与栅栏）发布说明**：核心安装不含渠道网关容器，经 `scripts/standalone/upgrade.sh` 一并更新 `backend` 与 `edge`（前端静态资源）即可完成发布，无新增数据库迁移；后端重启时启动钩子会自动将遗留在归档过渡态的电脑写回 `stopped`，并保留 `config.archiving` 栅栏直至提供商确认终态。若部署额外启用了渠道网关（`channel_gateway` 能力），请同步更新后端、前端与 `integrations/dalton-channel-gateway`。
 

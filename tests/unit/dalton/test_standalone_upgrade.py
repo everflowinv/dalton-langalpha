@@ -39,6 +39,7 @@ def _make_fake_env(
     drain_sleep_s: float = 0.0,
     alembic_sleep_s: float = 0.0,
     up_rc: int = 0,
+    build_rc: int = 0,
     health_rc: int = 0,
     docker_tag_rc: int = 0,
     running_services: str | None = None,
@@ -179,8 +180,11 @@ if [[ "${{1:-}}" == "compose" ]]; then
       echo "img1234567890"
       exit 0
       ;;
-    stop|build)
+    stop)
       exit 0
+      ;;
+    build)
+      exit {build_rc}
       ;;
     up)
       exit {up_rc}
@@ -5246,21 +5250,22 @@ def _active_env_lines(env_text: str) -> dict[str, list[str]]:
     line_re = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[=:](.*)$")
     result: dict[str, list[str]] = {}
     in_quote: str | None = None
+
+    def _find_unescaped(s: str, start: int, q: str) -> int:
+        i = start
+        while i < len(s):
+            if s[i] == "\\" and i + 1 < len(s):
+                i += 2
+                continue
+            if s[i] == q:
+                return i
+            i += 1
+        return -1
+
     for raw in env_text.splitlines():
         if in_quote is not None:
-            if in_quote == "'":
-                if "'" in raw:
-                    in_quote = None
-            else:
-                i = 0
-                while i < len(raw):
-                    if raw[i] == "\\" and i + 1 < len(raw):
-                        i += 2
-                        continue
-                    if raw[i] == '"':
-                        in_quote = None
-                        break
-                    i += 1
+            if _find_unescaped(raw, 0, in_quote) >= 0:
+                in_quote = None
             continue
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
@@ -5270,22 +5275,10 @@ def _active_env_lines(env_text: str) -> dict[str, list[str]]:
             continue
         key, rhs = m.group(1), m.group(2).lstrip(" \t")
         result.setdefault(key, []).append(raw)
-        if rhs.startswith("'"):
-            if rhs.find("'", 1) < 0:
-                in_quote = "'"
-        elif rhs.startswith('"'):
-            i = 1
-            closed = False
-            while i < len(rhs):
-                if rhs[i] == "\\" and i + 1 < len(rhs):
-                    i += 2
-                    continue
-                if rhs[i] == '"':
-                    closed = True
-                    break
-                i += 1
-            if not closed:
-                in_quote = '"'
+        if rhs.startswith(("'", '"')):
+            q = rhs[0]
+            if _find_unescaped(rhs, 1, q) < 0:
+                in_quote = q
     return result
 
 
@@ -5702,3 +5695,327 @@ def test_standalone_init_fresh_install_omits_web_settings_marks_defaults_and_com
     )
     assert resolve_sandbox_provider(core_agent_cfg, autodetect=False, environ={}) == "docker"
     assert resolve_sandbox_provider(core_agent_cfg, autodetect=True, environ={}) == "docker"
+
+
+def test_standalone_upgrade_build_failure_auto_restores_env_byte_for_byte(
+    tmp_path: Path,
+) -> None:
+    """Step 2c r2 #1: once `.env` is rewritten (default marked release or
+    `--unlock-web-settings`), ANY subsequent failure — including `docker compose build`
+    failure before migrations or an unrecovered `migrate` failure — automatically restores
+    `.env` byte-for-byte from the 0600 `.upgrade-backup/.env.pre-unlock-*` backup.
+    """
+    import stat
+
+    cases = (
+        (
+            "build-fail-default-marked",
+            [],
+            dict(build_rc=1, migrate_rc=0, pre_da="d046", post_da="d049"),
+            "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n"
+            "DALTON_TIMEZONE=UTC # generated-by: dalton-init-default\n",
+            False,
+        ),
+        (
+            "build-fail-explicit-unlock",
+            ["--unlock-web-settings"],
+            dict(build_rc=1, migrate_rc=0, pre_da="d046", post_da="d049"),
+            "SANDBOX_PROVIDER=docker\n"
+            "BRAND_NAME=CorpBrand\n"
+            "VITE_BRAND_NAME=CorpBrand\n"
+            "DALTON_TIMEZONE=Asia/Shanghai\n",
+            False,
+        ),
+        (
+            "migrate-unknown-fail-explicit-unlock",
+            ["--unlock-web-settings", "--skip-build"],
+            dict(build_rc=0, migrate_rc=1, pre_da="d042", post_da="d042"),
+            "SANDBOX_PROVIDER=docker\n"
+            "BRAND_NAME=CorpBrand\n",
+            True,
+        ),
+    )
+
+    for case_name, extra_flags, fake_kwargs, extra_env, skip_build in cases:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        work_dir, release_dir, fake_bin, _trace = _make_fake_env(
+            case_dir,
+            compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+            pre_up="148",
+            post_up="148",
+            drain_counts=("0",),
+            **fake_kwargs,
+        )
+        env_file = work_dir / ".env"
+        # Omit DALTON_RESEARCH_HOST_TOKEN intentionally so ensure_research_host_tokens also
+        # runs after unlock; restoration from .env.pre-unlock-* must still match original bytes.
+        orig_bytes = (env_file.read_text(encoding="utf-8") + extra_env).encode("utf-8")
+        env_file.write_bytes(orig_bytes)
+        env_file.chmod(0o600)
+
+        cmd = [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(work_dir),
+            "--release-dir",
+            str(release_dir),
+            *extra_flags,
+        ]
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "3",
+        }
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        assert res.returncode != 0, f"{case_name} unexpectedly succeeded:\n{res.stdout}\n{res.stderr}"
+        assert "Automatically restored" in res.stderr, f"{case_name}:\n{res.stderr}"
+        assert "already automatically restored" in res.stderr, f"{case_name}:\n{res.stderr}"
+        if not skip_build:
+            assert "Building updated service images" in res.stdout, res.stdout
+
+        pre_unlock_files = sorted((work_dir / ".upgrade-backup").glob(".env.pre-unlock-*"))
+        assert len(pre_unlock_files) == 1, f"{case_name}: {pre_unlock_files}"
+        assert stat.S_IMODE(pre_unlock_files[0].stat().st_mode) == 0o600
+        backup_bytes = pre_unlock_files[0].read_bytes()
+        assert backup_bytes == orig_bytes
+        # .env on disk matches the 0600 backup byte-for-byte
+        assert env_file.read_bytes() == backup_bytes
+        assert env_file.read_bytes() == orig_bytes
+
+
+def test_standalone_upgrade_default_mode_handles_escaped_single_quote_multiline_and_skips_unsafe(
+    tmp_path: Path,
+) -> None:
+    """Step 2c r2 #2 (default mode): respects Compose single-quote escaping (`\\'`) inside
+    multiline values so inner text is never commented out, comments all lines of a marked
+    multiline target value, and leaves `.env` untouched with a notice when syntax cannot
+    be safely parsed.
+    """
+    import stat
+
+    # Part A: valid single-quoted multiline values containing escaped single quotes `\'`.
+    dir_ok = tmp_path / "default-escaped-sq"
+    dir_ok.mkdir()
+    work_ok, release_ok, fake_bin_ok, _trace_ok = _make_fake_env(
+        dir_ok,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        migrate_rc=0,
+        drain_counts=("0",),
+    )
+    env_ok = work_ok / ".env"
+    orig_ok = env_ok.read_text(encoding="utf-8") + (
+        "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+        "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+        "CUSTOM_MULTILINE='first line \\'\n"
+        "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n"
+        "BRAND_NAME=InsideOther # generated-by: dalton-init-default\n"
+        "end of custom'\n"
+        "BRAND_NAME='O\\'Reilly\n"
+        "Research' # generated-by: dalton-init-default\n"
+        "DALTON_TIMEZONE=UTC # generated-by: dalton-init-default\n"
+    )
+    env_ok.write_text(orig_ok, encoding="utf-8")
+    env_ok.chmod(0o600)
+
+    res_ok = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(work_ok),
+            "--release-dir",
+            str(release_ok),
+            "--skip-build",
+        ],
+        env={**os.environ, "PATH": f"{fake_bin_ok}:/usr/bin:/bin", "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ok.returncode == 0, f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}"
+    updated_ok = env_ok.read_text(encoding="utf-8")
+    # Inner lines of CUSTOM_MULTILINE remain intact (not commented out)
+    assert (
+        "CUSTOM_MULTILINE='first line \\'\n"
+        "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n"
+        "BRAND_NAME=InsideOther # generated-by: dalton-init-default\n"
+        "end of custom'\n"
+    ) in updated_ok
+    # Marked multiline BRAND_NAME has BOTH lines commented out cleanly
+    assert "# unlocked-for-web-settings: BRAND_NAME='O\\'Reilly\n" in updated_ok
+    assert "# unlocked-for-web-settings: Research' # generated-by: dalton-init-default\n" in updated_ok
+    assert "# unlocked-for-web-settings: DALTON_TIMEZONE=UTC # generated-by: dalton-init-default\n" in updated_ok
+    active_ok = _active_env_lines(updated_ok)
+    assert "BRAND_NAME" not in active_ok
+    assert "DALTON_TIMEZONE" not in active_ok
+    assert "SANDBOX_PROVIDER" not in active_ok
+    pre_ok = sorted((work_ok / ".upgrade-backup").glob(".env.pre-unlock-*"))
+    assert len(pre_ok) == 1
+    assert stat.S_IMODE(pre_ok[0].stat().st_mode) == 0o600
+    assert pre_ok[0].read_text(encoding="utf-8") == orig_ok
+
+    # Part B: unsafe/unparseable syntax (unclosed single quote) -> file untouched + notice printed.
+    dir_bad = tmp_path / "default-unsafe"
+    dir_bad.mkdir()
+    work_bad, release_bad, fake_bin_bad, _trace_bad = _make_fake_env(
+        dir_bad,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        migrate_rc=0,
+        drain_counts=("0",),
+    )
+    env_bad = work_bad / ".env"
+    orig_bad = env_bad.read_text(encoding="utf-8") + (
+        "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+        "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+        "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n"
+        "BROKEN_QUOTE='never closed \\'\n"
+    )
+    env_bad.write_text(orig_bad, encoding="utf-8")
+    env_bad.chmod(0o600)
+
+    res_bad = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(work_bad),
+            "--release-dir",
+            str(release_bad),
+            "--skip-build",
+        ],
+        env={**os.environ, "PATH": f"{fake_bin_bad}:/usr/bin:/bin", "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_bad.returncode == 0, f"stdout:\n{res_bad.stdout}\nstderr:\n{res_bad.stderr}"
+    assert "NOTICE: unlock_web_settings_env skipped" in res_bad.stderr
+    assert env_bad.read_text(encoding="utf-8") == orig_bad
+    assert list((work_bad / ".upgrade-backup").glob(".env.pre-unlock-*")) == []
+
+
+def test_standalone_upgrade_unlock_flag_handles_escaped_single_quote_multiline_and_skips_unsafe(
+    tmp_path: Path,
+) -> None:
+    """Step 2c r2 #2 (`--unlock-web-settings` mode): comments out the entire multiline
+    single-quoted target assignment containing `\\'` (leaving no orphan continuation line),
+    never comments target-looking lines inside another key's single-quoted multiline value,
+    and leaves `.env` untouched with a notice when syntax cannot be safely parsed.
+    """
+    import stat
+
+    # Part A: valid single-quoted multiline values containing `\'` under --unlock-web-settings.
+    dir_ok = tmp_path / "unlock-escaped-sq"
+    dir_ok.mkdir()
+    work_ok, release_ok, fake_bin_ok, _trace_ok = _make_fake_env(
+        dir_ok,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        migrate_rc=0,
+        drain_counts=("0",),
+    )
+    env_ok = work_ok / ".env"
+    orig_ok = env_ok.read_text(encoding="utf-8") + (
+        "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+        "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+        "OTHER_CERT='header \\'\n"
+        "SANDBOX_PROVIDER=docker\n"
+        "footer'\n"
+        "BRAND_NAME='Line 1 with \\' escaped\n"
+        "Line 2 continuation'\n"
+        "DALTON_TIMEZONE='Asia/Shanghai'\n"
+    )
+    env_ok.write_text(orig_ok, encoding="utf-8")
+    env_ok.chmod(0o600)
+
+    res_ok = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(work_ok),
+            "--release-dir",
+            str(release_ok),
+            "--skip-build",
+            "--unlock-web-settings",
+        ],
+        env={**os.environ, "PATH": f"{fake_bin_ok}:/usr/bin:/bin", "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ok.returncode == 0, f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}"
+    updated_ok = env_ok.read_text(encoding="utf-8")
+    # OTHER_CERT and its inner SANDBOX_PROVIDER=docker line remain untouched
+    assert "OTHER_CERT='header \\'\nSANDBOX_PROVIDER=docker\nfooter'\n" in updated_ok
+    # BOTH lines of BRAND_NAME are commented out; no stray continuation line remains
+    assert "# unlocked-for-web-settings: BRAND_NAME='Line 1 with \\' escaped\n" in updated_ok
+    assert "# unlocked-for-web-settings: Line 2 continuation'\n" in updated_ok
+    assert "\nLine 2 continuation'\n" not in updated_ok
+    assert "# unlocked-for-web-settings: DALTON_TIMEZONE='Asia/Shanghai'\n" in updated_ok
+    active_ok = _active_env_lines(updated_ok)
+    assert "BRAND_NAME" not in active_ok
+    assert "DALTON_TIMEZONE" not in active_ok
+    assert "SANDBOX_PROVIDER" not in active_ok
+    pre_ok = sorted((work_ok / ".upgrade-backup").glob(".env.pre-unlock-*"))
+    assert len(pre_ok) == 1
+    assert stat.S_IMODE(pre_ok[0].stat().st_mode) == 0o600
+    assert pre_ok[0].read_text(encoding="utf-8") == orig_ok
+
+    # Part B: unsafe trailing content after closing single quote under --unlock-web-settings ->
+    # file untouched + notice printed + no pre-unlock backup written.
+    dir_bad = tmp_path / "unlock-unsafe"
+    dir_bad.mkdir()
+    work_bad, release_bad, fake_bin_bad, _trace_bad = _make_fake_env(
+        dir_bad,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        migrate_rc=0,
+        drain_counts=("0",),
+    )
+    env_bad = work_bad / ".env"
+    orig_bad = env_bad.read_text(encoding="utf-8") + (
+        "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+        "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+        "SANDBOX_PROVIDER=docker\n"
+        "TRICKY='part1'part2\n"
+    )
+    env_bad.write_text(orig_bad, encoding="utf-8")
+    env_bad.chmod(0o600)
+
+    res_bad = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(work_bad),
+            "--release-dir",
+            str(release_bad),
+            "--skip-build",
+            "--unlock-web-settings",
+        ],
+        env={**os.environ, "PATH": f"{fake_bin_bad}:/usr/bin:/bin", "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_bad.returncode == 0, f"stdout:\n{res_bad.stdout}\nstderr:\n{res_bad.stderr}"
+    assert "NOTICE: unlock_web_settings_env skipped" in res_bad.stderr
+    assert env_bad.read_text(encoding="utf-8") == orig_bad
+    assert list((work_bad / ".upgrade-backup").glob(".env.pre-unlock-*")) == []
