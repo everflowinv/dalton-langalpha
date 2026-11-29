@@ -46,6 +46,7 @@ import { useArtifactCrumbsState } from './filePanel/ArtifactCrumbs'; // DALTON-H
 import type { PanelAccess } from './filePanel/types';
 import type { ArtifactVersionView } from './filePanel/useArtifactVersionView'; // DALTON-HOOK(mobile-web)
 import { OUTCOME_MS, summarizeSendAllOutcome } from './viewers/html/comments/CommentTools'; // DALTON-HOOK(mobile-web)
+import { useCommentSurface } from './viewers/html/comments/commentSurface'; // DALTON-HOOK(artifact-publishing-off)
 import type { CommentUi } from './viewers/html/comments/useCommentUi'; // DALTON-HOOK(mobile-web)
 import type { HtmlFrameDocState } from './viewers/html/pageProtocol'; // DALTON-HOOK(mobile-web)
 
@@ -991,7 +992,10 @@ function MobileHtmlOverflowMenu({
   ].filter(Boolean).join(' · ');
 
   // DALTON-HOOK(mobile-web): comment mode, list state, and Send All handler with live-region announcement
-  const commentMode = mobileHtmlTools ? mobileHtmlTools.ui.modeTab === mobileHtmlTools.tabId : false;
+  // DALTON-HOOK(artifact-publishing-off): hide write/send items in mobile menu when comments are deployment-disabled
+  const { readOnly: commentSurfaceReadOnly, allowCleanup: commentSurfaceAllowCleanup } = useCommentSurface();
+  const hideCommentWrites = commentSurfaceReadOnly === true && commentSurfaceAllowCleanup === true;
+  const commentMode = !commentSurfaceReadOnly && mobileHtmlTools ? mobileHtmlTools.ui.modeTab === mobileHtmlTools.tabId : false;
   const commentListOpen = mobileHtmlTools ? mobileHtmlTools.ui.listTab === mobileHtmlTools.tabId : false;
   const handleSendAll = () => {
     if (sendingAll || !mobileHtmlTools || !commentArtifactId) return;
@@ -1081,15 +1085,18 @@ function MobileHtmlOverflowMenu({
 
           {actions.showCommentTools && mobileHtmlTools && (
             <>
-              <DropdownMenuItem
-                disabled={mobileHtmlTools.modeDisabled}
-                onSelect={() => mobileHtmlTools.ui.setMode(mobileHtmlTools.tabId, !commentMode)}
-                data-testid="file-header-mobile-comment"
-              >
-                <MessageSquarePlus className="h-3.5 w-3.5" />
-                <span className="flex-1">{t('pageViewer:comments.comment')}</span>
-                {commentMode && <Check className="h-3.5 w-3.5" />}
-              </DropdownMenuItem>
+              {/* DALTON-HOOK(artifact-publishing-off): hide point-and-click comment entry when deployment switch is off */}
+              {!hideCommentWrites && (
+                <DropdownMenuItem
+                  disabled={mobileHtmlTools.modeDisabled || commentSurfaceReadOnly}
+                  onSelect={() => mobileHtmlTools.ui.setMode(mobileHtmlTools.tabId, !commentMode)}
+                  data-testid="file-header-mobile-comment"
+                >
+                  <MessageSquarePlus className="h-3.5 w-3.5" />
+                  <span className="flex-1">{t('pageViewer:comments.comment')}</span>
+                  {commentMode && <Check className="h-3.5 w-3.5" />}
+                </DropdownMenuItem>
+              )}
               <DropdownMenuItem
                 onSelect={() => mobileHtmlTools.ui.setList(mobileHtmlTools.tabId, !commentListOpen)}
                 data-testid="file-header-mobile-comment-list"
@@ -1101,7 +1108,7 @@ function MobileHtmlOverflowMenu({
                 {commentListOpen && <Check className="h-3.5 w-3.5" />}
               </DropdownMenuItem>
               {/* DALTON-HOOK(mobile-web): batch-send queued comments from mobile More menu */}
-              {queued.length > 0 && (
+              {!commentSurfaceReadOnly && queued.length > 0 && (
                 <DropdownMenuItem
                   disabled={sendingAll}
                   onSelect={handleSendAll}

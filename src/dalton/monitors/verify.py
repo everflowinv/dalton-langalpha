@@ -40,8 +40,8 @@ from src.server.database import artifacts as artifacts_db
 from src.server.database.artifacts.versions import StoredVersionFile, VersionFile
 from src.server.database.blob_keys import blob_key
 from src.server.database.workspace_file_blobs import blob_size, fetch_blob
-from src.server.preview_proxy.artifacts import _charset_is_utf8, _content_type, _is_html
-from src.server.preview_proxy.page_bridge import bridge_for, with_bridge
+from src.server.preview_proxy.artifacts import _charset_is_utf8, _content_type
+from src.server.preview_proxy.page_bridge import bridge_for, is_html as _is_html, with_bridge
 from src.server.services.artifacts.manifest import (
     MAX_BYTES,
     MAX_FILES,

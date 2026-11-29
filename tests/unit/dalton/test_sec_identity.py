@@ -312,3 +312,84 @@ def test_sec_identity_rejects_leading_trailing_control_nbsp_and_control_only_inp
     grp_ctrl = dc_snapshot.get_credential_group("sec_identity")
     assert grp_ctrl.source == "env" and grp_ctrl.ready is False
     assert sec_identity.resolve_sec_user_agent() == (sec_identity.DEFAULT_SEC_USER_AGENT, False)
+
+
+@pytest.mark.asyncio
+async def test_sec_identity_placeholder_cleanup_across_snapshot_sync_refresh_and_edgar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unexpanded ``${...}`` placeholders are treated as unset before snapshotting or syncing."""
+    from src.server.services.setup_settings import apply as setup_apply
+
+    # Header validator treats unexpanded ${...} as unset; save validator rejects it explicitly.
+    assert sec_identity.validate_sec_user_agent_header("${SEC_USER_AGENT}") == (None, None)
+    assert sec_identity.validate_sec_user_agent_header("  ${EDGAR_IDENTITY}  ") == (None, None)
+    assert sec_identity.validate_sec_user_agent_value("${SEC_USER_AGENT}") == (
+        None,
+        "invalid_sec_user_agent",
+    )
+
+    # Pre-boot / non-Dalton env fallback skips placeholders.
+    monkeypatch.setenv("SEC_USER_AGENT", "${SEC_USER_AGENT}")
+    monkeypatch.setenv("EDGAR_IDENTITY", "Core Ops ops@core.example")
+    assert sec_identity.resolve_sec_user_agent() == ("Core Ops ops@core.example", True)
+
+    monkeypatch.setenv("EDGAR_IDENTITY", "${EDGAR_IDENTITY}")
+    assert sec_identity.resolve_sec_user_agent() == (sec_identity.DEFAULT_SEC_USER_AGENT, False)
+
+    # Dalton startup snapshot containing placeholders must NOT lock sec_identity or write placeholders back.
+    monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
+    monkeypatch.setattr(
+        setup_env,
+        "_at_start",
+        {"SEC_USER_AGENT": "${SEC_USER_AGENT}", "EDGAR_IDENTITY": "${EDGAR_IDENTITY}"},
+    )
+    assert dc_snapshot.locked_env_key_for_group("sec_identity") is None
+    grp = dc_snapshot.get_credential_group("sec_identity")
+    assert grp.ready is False
+    assert sec_identity.resolve_sec_user_agent() == (sec_identity.DEFAULT_SEC_USER_AGENT, False)
+
+    changed = dc_hooks.sync_sec_identity_env()
+    assert changed == {"SEC_USER_AGENT", "EDGAR_IDENTITY"}
+    assert sec_identity.os.environ["SEC_USER_AGENT"] == sec_identity.DEFAULT_SEC_USER_AGENT
+    assert sec_identity.os.environ["EDGAR_IDENTITY"] == sec_identity.DEFAULT_SEC_USER_AGENT
+
+    # In-process EDGAR call must not overwrite EDGAR_IDENTITY back to a placeholder.
+    assert sec_identity.ensure_edgar_identity_env() == sec_identity.DEFAULT_SEC_USER_AGENT
+    assert sec_identity.os.environ["EDGAR_IDENTITY"] == sec_identity.DEFAULT_SEC_USER_AGENT
+
+    # Refresh (empty DB, then saved DB row) must never restore placeholders.
+    db_rows: dict[str, str] = {}
+
+    async def _fake_read_rows():
+        return dict(db_rows), dc_hooks.DaltonReadState(
+            revision=1 if not db_rows else 2,
+            rows=dict(db_rows),
+            feishu_vault_pair=None,
+            feishu_vault_error=False,
+        )
+
+    monkeypatch.setattr(setup_apply, "_read_rows", _fake_read_rows)
+    monkeypatch.setattr(setup_apply, "_current_config", lambda: None)
+
+    await setup_apply.refresh()
+    assert sec_identity.os.environ["SEC_USER_AGENT"] == sec_identity.DEFAULT_SEC_USER_AGENT
+    assert sec_identity.os.environ["EDGAR_IDENTITY"] == sec_identity.DEFAULT_SEC_USER_AGENT
+    assert sec_identity.ensure_edgar_identity_env() == sec_identity.DEFAULT_SEC_USER_AGENT
+
+    db_rows["SEC_USER_AGENT"] = "WebOrg web@example.com"
+    await setup_apply.refresh()
+    assert sec_identity.os.environ["SEC_USER_AGENT"] == "WebOrg web@example.com"
+    assert sec_identity.os.environ["EDGAR_IDENTITY"] == "WebOrg web@example.com"
+    assert sec_identity.ensure_edgar_identity_env() == "WebOrg web@example.com"
+
+    # Placeholder on SEC_USER_AGENT with real value on EDGAR_IDENTITY falls through and locks EDGAR_IDENTITY.
+    monkeypatch.setattr(
+        setup_env,
+        "_at_start",
+        {"SEC_USER_AGENT": "${SEC_USER_AGENT}", "EDGAR_IDENTITY": "RealOrg real@example.com"},
+    )
+    assert dc_snapshot.locked_env_key_for_group("sec_identity") == "EDGAR_IDENTITY"
+    dc_hooks.sync_sec_identity_env()
+    assert sec_identity.os.environ["SEC_USER_AGENT"] == "RealOrg real@example.com"
+    assert sec_identity.os.environ["EDGAR_IDENTITY"] == "RealOrg real@example.com"

@@ -185,6 +185,10 @@ async def _load_real_mcp_tools(config: AgentConfig) -> dict[str, list[MCPToolInf
         if script and script.startswith("plugins/"):
             module_name = script[:-3].replace("/", ".")
             module = importlib.import_module(module_name)
+            if srv.name == "fundamentals":
+                from mcp_servers._ownership_tools import prune_hosted_only_tools
+
+                prune_hosted_only_tools(module.mcp)
             raw_tools = await module.mcp.list_tools()
             loaded[srv.name] = [
                 MCPToolInfo(

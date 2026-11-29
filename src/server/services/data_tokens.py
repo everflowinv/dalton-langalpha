@@ -27,6 +27,8 @@ from src.config.env import (
     LANGALPHA_DATA_URL,
     PLATFORM_SERVICE_URL,
 )
+# DALTON-HOOK(standalone-core): share whitespace/placeholder check with MCP ownership tools
+from src.data_client.ginlix_data.mcp_client import is_configured_value
 from src.server.auth import computer_token_core
 from src.server.database import computer_data_tokens as db
 from src.server.database.shared_workspaces import is_holder
@@ -77,10 +79,11 @@ class Minted:
 
 
 def configured() -> bool:
-    return bool(
-        PLATFORM_SERVICE_URL
-        and LANGALPHA_DATA_URL
-        and os.getenv("INTERNAL_SERVICE_TOKEN", "")
+    # DALTON-HOOK(standalone-core): reject blank/whitespace and unexpanded ${...} placeholders consistently with MCP subprocesses
+    return (
+        is_configured_value(PLATFORM_SERVICE_URL)
+        and is_configured_value(LANGALPHA_DATA_URL)
+        and is_configured_value(os.getenv("INTERNAL_SERVICE_TOKEN"))
     )
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 from datetime import datetime
 from typing import Annotated, Any, Literal
@@ -29,7 +31,12 @@ from pydantic import (
 )
 
 from src.server.database.artifacts import RecordKind, one_line
-from src.server.database.artifacts.comments import PICTURE_PATH
+from src.server.database.artifacts.comments import (
+    DRIVE_PICTURE_NAME,
+    PICTURE_PATH,
+    CommentPicture,
+    picture_type,
+)
 from src.server.services.artifacts import snapshot
 from src.server.utils.pg_sanitize import uuid_text
 
@@ -59,7 +66,8 @@ class ArtifactResponse(BaseModel):
     code: str
     url: str
     workspace_id: str
-    #: A file's workspace-relative path, or a chart's id (``SYMBOL:timeframe``).
+    #: A file's workspace-relative path, a chart's id (``SYMBOL:timeframe``),
+    #: or a Drive file's entry id.
     path: str
     name: str
     shared: bool
@@ -105,8 +113,8 @@ CHART_ID_CHARS = 64
 
 
 class ArtifactPathRequest(BaseModel):
-    """A file's path or a chart's id, exactly one: the body that makes a
-    record, and the query that finds one."""
+    """A file's path, a chart's id or a Drive file's entry id, exactly one:
+    the body that makes a record, and the query that finds one."""
 
     path: str | None = Field(default=None, min_length=1, max_length=4096)
     chart: str | None = Field(
@@ -115,11 +123,17 @@ class ArtifactPathRequest(BaseModel):
         max_length=CHART_ID_CHARS,
         description="A chart's id, SYMBOL:timeframe, in place of a path.",
     )
+    drive: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="A Drive file's entry id, in place of a path, on the caller's Home.",
+    )
 
     @model_validator(mode="after")
     def _one(self) -> ArtifactPathRequest:
-        if (self.path is None) == (self.chart is None):
-            raise ValueError("name a path or a chart, not both")
+        if sum(v is not None for v in (self.path, self.chart, self.drive)) != 1:
+            raise ValueError("name one of a path, a chart or a Drive file")
         return self
 
 
@@ -148,7 +162,7 @@ class ArtifactThreadResponse(BaseModel):
 
 
 class DefaultDestination(BaseModel):
-    rule: Literal["bound", "beside", "creator", "new"]
+    rule: Literal["bound", "beside", "creator", "worked", "new"]
     thread: ArtifactThreadResponse | None
     workspace_id: str
 
@@ -158,11 +172,29 @@ class DestinationsResponse(BaseModel):
     bound: ArtifactThreadResponse | None
     beside: ArtifactThreadResponse | None
     creator: ArtifactThreadResponse | None
+    #: A Drive file's: the thread that last worked on it, where the caller
+    #: may still send its comments; null for any other record.
+    worked: ArtifactThreadResponse | None = None
     #: The Home a new Chief of Staff thread may take a comment in: the
-    #: owner's, for a file the caller owns. Null for a chart, whose comments
-    #: stay with its workspace, and for a member of a shared workspace, whose
-    #: Home is not the owner's.
+    #: owner's, for a file or a Drive file the caller owns. Null for a chart,
+    #: whose comments stay with its workspace, and for a member of a shared
+    #: workspace, whose Home is not the owner's.
     home_workspace_id: str | None = None
+
+
+class PickableThreadResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    thread_id: str
+    title: str | None
+    workspace_id: str
+    workspace_name: str
+    home: bool
+    updated_at: datetime
+
+
+class DestinationThreadsResponse(BaseModel):
+    threads: list[PickableThreadResponse]
 
 
 class ShareFileEntryResponse(BaseModel):
@@ -392,7 +424,9 @@ class CellRange(BaseModel):
 
 
 class AreaRect(BaseModel):
-    """Where an area sat, as fractions of the document's scroll size."""
+    """Where an area sat, as fractions of the document's scroll size, or where
+    a PDF's selected words sat, as fractions of their page. It only tells
+    apart places whose words read the same, so the agent is never shown it."""
 
     model_config = _ANCHOR_CONFIG
     x: float = Field(ge=0, le=1)
@@ -401,11 +435,17 @@ class AreaRect(BaseModel):
     h: float = Field(ge=0, le=1)
 
 
+#: A box's picture: a file in the workspace's comments folder, or the name a
+#: Drive comment's picture is kept under, which only the server writes.
+_BOX_PICTURE = f"(?:{PICTURE_PATH})|(?:{DRIVE_PICTURE_NAME})"
+
+
 class RegionBox(BaseModel):
     """A box drawn on an image or a PDF page, as fractions of it from its
-    top-left; a click is a box of no size, a point. ``picture`` is the image
-    of the box written for the agent, absent for a point or where it could
-    not be written."""
+    top-left; a click is a box of no size, a point. ``quote`` is the words
+    the page shows inside it, in reading order, where the viewer read them.
+    ``picture`` is the image of the box written for the agent, absent for a
+    point or where it could not be written."""
 
     model_config = _ANCHOR_CONFIG
     page: int | None = Field(default=None, ge=1, le=100_000)
@@ -413,7 +453,8 @@ class RegionBox(BaseModel):
     y: float = Field(ge=0, le=1)
     w: float = Field(ge=0, le=1)
     h: float = Field(ge=0, le=1)
-    picture: str | None = Field(default=None, pattern=PICTURE_PATH)
+    quote: str | None = _anchor_text(2000)
+    picture: str | None = Field(default=None, pattern=_BOX_PICTURE)
 
     @model_validator(mode="after")
     def _on_its_surface(self) -> RegionBox:
@@ -424,6 +465,8 @@ class RegionBox(BaseModel):
             raise ValueError("a box has a width and a height, a point neither")
         if self.w == 0 and self.picture:
             raise ValueError("a point has no picture")
+        if self.w == 0 and self.quote:
+            raise ValueError("a point has no quote")
         return self
 
 
@@ -503,11 +546,12 @@ ChartMark = Annotated[
 
 _SPOT_FIELDS = frozenset({"path", "label", "quote", "prefix", "suffix", "detail"})
 #: What each kind may carry beyond ``kind`` and ``point``: only what its
-#: rendering reads, so nothing stored is left out of what the agent is shown.
+#: rendering reads, so nothing stored is left out of what the agent is shown,
+#: but for ``point`` and ``rect``, kept to draw the spot again.
 _KIND_FIELDS: dict[str, frozenset[str]] = {
     "element": _SPOT_FIELDS,
     "named": _SPOT_FIELDS,
-    "text": _SPOT_FIELDS | {"lines", "page"},
+    "text": _SPOT_FIELDS | {"lines", "page", "rect"},
     "area": _SPOT_FIELDS | {"elements", "count", "rect"},
     "block": frozenset({"lines", "label", "quote"}),
     "cells": frozenset({"sheet", "ranges"}),
@@ -672,7 +716,10 @@ class CommentResponse(BaseModel):
 
 
 class QueuedCommentResponse(CommentResponse):
+    """On a Drive file, ``path`` is its path in its space now."""
+
     workspace_id: str
+    entry_id: str | None = None
 
 
 class CommentListResponse(BaseModel):
@@ -692,6 +739,42 @@ def _sha256(value: str | None) -> str | None:
     return value
 
 
+_PICTURE_MAX_BYTES = 1024 * 1024
+_PICTURES_MAX_BYTES = 8 * 1024 * 1024
+# The base64 of the largest picture, and of the most a comment keeps (each of
+# its 64 padded on its own), so a longer string, or more of them, is refused
+# unread.
+_PICTURE_MAX_CHARS = 4 * -(-_PICTURE_MAX_BYTES // 3)
+_PICTURES_MAX_CHARS = 4 * -(-_PICTURES_MAX_BYTES // 3) + 4 * 64
+
+
+def _picture_bytes(value: Any) -> bytes:
+    if not isinstance(value, str):
+        raise ValueError("a picture is base64")
+    if len(value) > _PICTURE_MAX_CHARS:
+        raise ValueError("a picture is at most 1 MiB")
+    try:
+        data = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("a picture is base64") from None
+    if len(data) > _PICTURE_MAX_BYTES:
+        raise ValueError("a picture is at most 1 MiB")
+    picture_type(data)
+    return data
+
+
+class BoxPicture(BaseModel):
+    """The picture the app cut for one of a Drive comment's boxes, which the
+    server keeps beside the comment, as a workspace keeps a box's picture in
+    its folder."""
+
+    model_config = ConfigDict(extra="forbid")
+    #: The box's index in ``anchor.boxes``.
+    box: int = Field(ge=0, le=63)
+    #: The picture, sent as base64 and held as its bytes.
+    data: Annotated[bytes, BeforeValidator(_picture_bytes)]
+
+
 class CreateCommentRequest(BaseModel):
     anchor: CommentAnchor
     body: CommentText
@@ -701,32 +784,94 @@ class CreateCommentRequest(BaseModel):
     thread_id: ThreadId | None = None
     file_sha256: Annotated[str | None, AfterValidator(_sha256)] = None
     title: str | None = Field(default=None, max_length=2000)
+    #: A Drive file's boxes' pictures, at most one per box.
+    pictures: list[BoxPicture] | None = Field(default=None, max_length=64)
 
     @field_validator("title", mode="before")
     @classmethod
     def _storable_title(cls, value: Any) -> Any:
         return _whole_pairs(value)
 
+    @field_validator("pictures", mode="before")
+    @classmethod
+    def _bounded_pictures(cls, value: Any) -> Any:
+        """Refused before any of it is decoded: each picture passes its own
+        bound, and 64 of them would be 64 MiB held to learn that 8 is the most.
+        The exact sum is checked once they are bytes (``_check_pictures``)."""
+        if isinstance(value, list):
+            sent = sum(
+                len(p["data"])
+                for p in value
+                if isinstance(p, dict) and isinstance(p.get("data"), str)
+            )
+            if sent > _PICTURES_MAX_CHARS:
+                raise ValueError("the pictures are at most 8 MiB together")
+        return value
+
     def check_against(self, kind: RecordKind) -> None:
         """Refuse an anchor of the other kind of record: a chart's marks find
-        nothing in a file, and a file's anchor nothing on a chart. Refused as
-        the body's own validation refuses, so a client reads one shape of 422."""
+        nothing in a file, and a file's anchor nothing on a chart. A box on a
+        Drive file names no picture of its own: there is no workspace folder
+        to keep it in, so its picture comes in ``pictures`` and the server
+        names it. Refused as the body's own validation refuses, so a client
+        reads one shape of 422."""
         if (self.anchor.kind == "chart") != (kind == "chart"):
             reason = (
                 "a chart takes a chart anchor"
                 if kind == "chart"
                 else "a file takes no chart anchor"
             )
-            raise RequestValidationError(
-                [
-                    {
-                        "type": "value_error",
-                        "loc": ("body", "anchor", "kind"),
-                        "msg": f"Value error, {reason}",
-                        "input": self.anchor.kind,
-                    }
-                ]
-            )
+            _refuse(("body", "anchor", "kind"), reason, self.anchor.kind)
+        for at, box in enumerate(self.anchor.boxes or ()):
+            if box.picture is None:
+                continue
+            if kind == "drive":
+                _refuse(
+                    ("body", "anchor", "boxes", at, "picture"),
+                    "a box on a Drive file has no picture",
+                    box.picture,
+                )
+            if not re.fullmatch(PICTURE_PATH, box.picture):
+                _refuse(
+                    ("body", "anchor", "boxes", at, "picture"),
+                    "a box's picture is in the workspace's comments folder",
+                    box.picture,
+                )
+        self._check_pictures(kind)
+
+    def _check_pictures(self, kind: RecordKind) -> None:
+        if not self.pictures:
+            return
+        if kind != "drive":
+            _refuse(("body", "pictures"), "only a Drive file's comment has pictures", None)
+        boxes = self.anchor.boxes
+        if boxes is None:
+            _refuse(("body", "pictures"), "pictures go with a region's boxes", None)
+        named: set[int] = set()
+        total = 0
+        for at, picture in enumerate(self.pictures):
+            loc = ("body", "pictures", at, "box")
+            if picture.box >= len(boxes):
+                _refuse(loc, "a picture names one of the anchor's boxes", picture.box)
+            if picture.box in named:
+                _refuse(loc, "a box has one picture", picture.box)
+            if boxes[picture.box].w == 0:
+                _refuse(loc, "a point has no picture", picture.box)
+            named.add(picture.box)
+            total += len(picture.data)
+        if total > _PICTURES_MAX_BYTES:
+            _refuse(("body", "pictures"), "the pictures are at most 8 MiB together", None)
+
+    def stored(self) -> tuple[dict[str, Any], tuple[CommentPicture, ...]]:
+        """The anchor as it is kept, each box with a picture naming it, and
+        the pictures under those names (``box-<n>``, n from 1)."""
+        anchor = self.anchor.model_dump(exclude_none=True)
+        kept: list[CommentPicture] = []
+        for sent in self.pictures or ():
+            picture = CommentPicture.of_box(sent.box, sent.data)
+            anchor["boxes"][sent.box]["picture"] = picture.name
+            kept.append(picture)
+        return anchor, tuple(kept)
 
     def file_fields(self, kind: RecordKind) -> tuple[str | None, str | None]:
         """The ``file_sha256`` and ``title`` a comment keeps: none on a chart,
@@ -736,10 +881,27 @@ class CreateCommentRequest(BaseModel):
         return self.file_sha256, self.title
 
 
+def _refuse(loc: tuple[Any, ...], reason: str, value: Any) -> None:
+    raise RequestValidationError(
+        [
+            {
+                "type": "value_error",
+                "loc": loc,
+                "msg": f"Value error, {reason}",
+                "input": value,
+            }
+        ]
+    )
+
+
 class AddCommentMessageRequest(BaseModel):
     body: CommentText
     delivery: Literal["note", "queued"] | None = None
     thread_id: ThreadId | None = None
+
+
+class EditCommentMessageRequest(BaseModel):
+    body: CommentText
 
 
 class UpdateCommentRequest(BaseModel):

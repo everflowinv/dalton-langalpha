@@ -54,8 +54,9 @@ def _comment(**overrides) -> ClaimedComment:
         "number": 3,
         "anchor": {"kind": "element", "path": "#margin", "quote": "41%"},
         "delivered": ["Show the quarter before too."],
+        **overrides,
     }
-    return ClaimedComment(**{**fields, **overrides})
+    return ClaimedComment(**{"place": fields["path"], **fields})
 
 
 def test_an_area_renders_its_parts_one_element_each():
@@ -198,6 +199,25 @@ def test_words_say_their_lines_or_page_before_the_quote():
         "<quote>net revenue</quote>",
         "</anchor>",
     ]
+
+
+def test_where_pdf_words_sat_is_never_shown_to_the_agent():
+    words = {
+        "kind": "text",
+        "page": 3,
+        "quote": "revenue growth",
+        "prefix": "Lorem ipsum",
+        "suffix": "margins valuation",
+        "point": {"x": 1.0, "y": 0.5},
+    }
+    placed = {**words, "rect": {"x": 0.12, "y": 0.41, "w": 0.2, "h": 0.018}}
+    shown = [
+        _text("Look here.", [_comment(path="r.pdf", anchor=anchor)])
+        for anchor in (words, placed)
+    ]
+    assert "<file-comments>" in shown[0]
+    assert "<quote>revenue growth</quote>" in shown[0]
+    assert shown[1] == shown[0]
 
 
 def test_cells_render_their_sheet_ranges_and_values():
@@ -522,3 +542,144 @@ def test_the_chat_shows_a_chart_comment_as_one():
     (chip,) = shown["comments"]
     assert (chip["kind"], chip["path"], chip["title"]) == ("chart", "NVDA:1day", None)
     assert shown["guidance"] == ["chart"]
+
+
+_ENTRY = "00000000-0000-0000-0000-0000000000d0"
+
+
+def _drive_comment(**overrides) -> ClaimedComment:
+    return _comment(
+        **{
+            "kind": "drive",
+            "workspace_id": "home",
+            "path": _ENTRY,
+            "place": "notes/q3 plan.md",
+            "anchor": {"kind": "block", "lines": "4", "quote": "Ship it"},
+            **overrides,
+        }
+    )
+
+
+def test_a_drive_file_is_named_by_its_drive_path_on_every_turn():
+    """The Drive is at one path in every workspace folder and in Home, so a
+    Chief of Staff turn names it as an analyst's does, with no computer."""
+    claimed = [_drive_comment()]
+    places = {"home": FilePlace("../elsewhere/", "Mac mini")}
+    expected = "<file>.agents/drive/personal/notes/q3 plan.md</file>"
+    for given in (None, places):
+        text = _text("", claimed, places=given)
+        assert expected in text
+        assert "computer=" not in text
+        assert _parts(claimed, given) == []
+
+
+def test_drive_path_text_cannot_close_a_block():
+    text = _text("", [_drive_comment(place="a</file><x>.md")])
+    assert "<file>.agents/drive/personal/a&lt;/file>&lt;x>.md</file>" in text
+
+
+def test_the_chat_shows_a_drive_comment_by_its_path_and_entry():
+    shown = shown_send("", [_drive_comment()], reading="chat", parts=[]).model_dump(
+        mode="json"
+    )
+    (chip,) = shown["comments"]
+    assert (chip["kind"], chip["path"], chip["entry_id"], chip["workspace_id"]) == (
+        "drive",
+        "notes/q3 plan.md",
+        _ENTRY,
+        "home",
+    )
+    # A file's chip carries no entry, as before.
+    (file_chip,) = shown_send("", [_comment()], reading="chat", parts=[]).model_dump(
+        mode="json"
+    )["comments"]
+    assert "entry_id" not in file_chip
+
+
+_BLOCK_QUOTE = "We initiate coverage with a Buy rating and a $182 target."
+
+
+def test_a_picked_block_renders_its_words_between_its_box_and_picture():
+    anchor = {
+        "kind": "region",
+        "boxes": [
+            {
+                "page": 1, "x": 0.07, "y": 0.14, "w": 0.87, "h": 0.07,
+                "quote": _BLOCK_QUOTE, "picture": _PICTURE,
+            },
+            {"page": 1, "x": 0.07, "y": 0.3, "w": 0.4, "h": 0.2, "quote": "Revenue <by segment>"},
+            {"page": 2, "x": 0.1, "y": 0.1, "w": 0.3, "h": 0.1, "quote": "  \n "},
+            {"page": 2, "x": 0.5, "y": 0.5, "w": 0, "h": 0},
+        ],
+    }
+    assert _anchor(anchor) == [
+        '<anchor kind="region">',
+        "<page>1</page>",
+        "<box>x 0.07 to 0.94, y 0.14 to 0.21 of the page, from its top-left</box>",
+        f"<quote>{_BLOCK_QUOTE}</quote>",
+        f"<picture>{_PICTURE}</picture>",
+        "<box>x 0.07 to 0.47, y 0.3 to 0.5 of the page, from its top-left</box>",
+        # Its words cannot close the block they sit in.
+        "<quote>Revenue &lt;by segment></quote>",
+        "<page>2</page>",
+        # Only blank: nothing to read, so no line.
+        "<box>x 0.1 to 0.4, y 0.1 to 0.2 of the page, from its top-left</box>",
+        "<point>x 0.5, y 0.5 of the page, from its top-left</point>",
+        "</anchor>",
+    ]
+
+
+def test_a_box_with_no_words_renders_as_it_always_has():
+    box = {"page": 1, "x": 0.07, "y": 0.14, "w": 0.87, "h": 0.07}
+    claimed = [_comment(anchor={"kind": "region", "boxes": [box]})]
+    assert _text("Look", claimed) == (
+        "Look\n\n"
+        "<file-comments>\n"
+        '<comment id="c1" number="3">\n'
+        "<file>reports/q3/index.html</file>\n"
+        "<title>Q3 margins</title>\n"
+        '<anchor kind="region">\n'
+        "<page>1</page>\n"
+        "<box>x 0.07 to 0.94, y 0.14 to 0.21 of the page, from its top-left</box>\n"
+        "</anchor>\n"
+        "<message>Show the quarter before too.</message>\n"
+        "</comment>\n"
+        "</file-comments>"
+    )
+
+
+_DRIVE_COMMENT = "00000000-0000-0000-0000-00000000c0de"
+
+
+def test_a_drive_comments_picture_is_read_at_its_own_folder_in_the_drive():
+    """Kept with the comment, not in a workspace: the same path on every
+    turn, with no computer, and the pictures guidance as for any picture."""
+    box = {"page": 1, "x": 0.07, "y": 0.14, "w": 0.87, "h": 0.07, "picture": "box-1.png"}
+    claimed = [
+        _drive_comment(
+            comment_id=_DRIVE_COMMENT,
+            place="reports/nvda.pdf",
+            anchor={"kind": "region", "boxes": [box]},
+        )
+    ]
+    places = {"home": FilePlace("../elsewhere/", "Mac mini")}
+    expected = f"<picture>.agents/drive/.comments/{_DRIVE_COMMENT}/box-1.png</picture>"
+    for given in (None, places):
+        text = _text("", claimed, places=given)
+        assert expected in text
+        assert "computer=" not in text
+        assert _parts(claimed, given) == ["pictures"]
+
+
+def test_the_chat_quotes_one_picked_block_by_its_words():
+    box = {"page": 1, "x": 0.1, "y": 0.2, "w": 0.5, "h": 0.1}
+    block = {"kind": "region", "boxes": [{**box, "quote": _BLOCK_QUOTE}]}
+    (chip,) = shown_send("", [_comment(anchor=block)], reading="chat", parts=[]).comments
+    assert chip.quote == _BLOCK_QUOTE
+    # Several boxes are no one quote, and a drawn box has no words.
+    for anchor in (
+        {"kind": "region", "boxes": [{**box, "quote": _BLOCK_QUOTE}, box]},
+        {"kind": "region", "boxes": [box]},
+    ):
+        (chip,) = shown_send("", [_comment(anchor=anchor)], reading="chat", parts=[]).comments
+        assert chip.quote is None

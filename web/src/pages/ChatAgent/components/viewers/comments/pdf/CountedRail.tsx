@@ -1,9 +1,10 @@
 import { useMemo, type ComponentProps } from 'react';
-import { useArtifactComments, useOwnedArtifact } from '@/hooks/useArtifact';
+import { useArtifactComments, useCommentRecord } from '@/hooks/useArtifact';
 import { targetFor } from '@/lib/artifactTarget';
 import { useWorkspaceFolders } from '../../../../contexts/WorkspaceContext';
 import PdfRail from '../../pdf/PdfRail';
 import { inFilter } from '../../../artifactComments/commentModel';
+import { useCommentSurface } from '../../html/comments/commentSurface'; // DALTON-HOOK(artifact-publishing-off)
 import type { ArtifactCommentAnchor } from '@/types/artifacts';
 import type { ViewerCommentsTarget } from '../ViewerComments';
 
@@ -23,7 +24,9 @@ function pagesOf(anchor: ArtifactCommentAnchor): Set<number> {
  */
 function usePageCommentCounts({ workspaceId, kind, path }: ViewerCommentsTarget): ReadonlyMap<number, number> {
   const root = useWorkspaceFolders()?.rootDir;
-  const { record } = useOwnedArtifact(workspaceId, targetFor(kind, path, root));
+  // DALTON-HOOK(artifact-publishing-off): on read-only surfaces, read existing records without creating new ones
+  const { readOnly } = useCommentSurface();
+  const { artifact: record } = useCommentRecord(workspaceId, targetFor(kind, path, root), { ensure: !readOnly });
   const { data } = useArtifactComments(record?.artifact_id ?? null);
   return useMemo(() => {
     if (!data?.length) return NO_COUNTS;

@@ -43,6 +43,8 @@ from .types import EIGHT_K_FORMS, PERIODIC_FORMS
 
 logger = logging.getLogger(__name__)
 
+# DALTON-HOOK(deployment-credentials): skip upstream's import-time edgar_identity() call;
+# run() and _shared() synchronize EDGAR_IDENTITY via ensure_edgar_identity_env() at call time.
 #: EDGAR's recent page holds at least the last year or this many filings, so a page this long that starts within
 #: the 8-K window may not reach back to its start.
 RECENT_PAGE_MIN = 1000
