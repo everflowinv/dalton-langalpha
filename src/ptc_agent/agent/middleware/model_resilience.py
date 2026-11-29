@@ -1366,39 +1366,115 @@ class ModelResilienceMiddleware(AgentMiddleware):
         return orig_refusal, horizon_ts
 
     @staticmethod
-    def _has_explicit_reset_hint(exc: BaseException, orig_refusal: Any) -> bool:  # DALTON-HOOK(quota-exhaustion)
-        """True when *exc* carries a provider-reported reset timestamp/header rather than a synthetic default TTL."""
-        if orig_refusal is not None and getattr(orig_refusal, "until", None) is not None:
-            return True
-        if getattr(exc, "expires_at", None) is not None:
-            return True
+    def _parse_provider_reset_value(  # DALTON-HOOK(quota-exhaustion)
+        raw: Any, now_epoch: float
+    ) -> datetime | None:
+        """Parse a provider-reported Unix epoch (s/ms) or ISO-8601 reset timestamp in the future."""
+        if raw is None or isinstance(raw, bool):
+            return None
+        epoch: float | None = None
+        if isinstance(raw, (int, float)):
+            epoch = float(raw)
+        elif isinstance(raw, str):
+            cleaned = raw.strip()
+            if not cleaned:
+                return None
+            try:
+                epoch = float(cleaned)
+            except ValueError:
+                iso = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+                try:
+                    dt = datetime.fromisoformat(iso)
+                except ValueError:
+                    return None
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                dt_utc = dt.astimezone(timezone.utc)
+                return dt_utc if dt_utc.timestamp() > now_epoch else None
+        if epoch is None or not math.isfinite(epoch) or epoch <= 0:
+            return None
+        if epoch > 1e12:
+            epoch /= 1000.0
+        if epoch <= now_epoch:
+            return None
+        return datetime.fromtimestamp(epoch, tz=timezone.utc)
+
+    @staticmethod
+    def _extract_provider_reset_at(  # DALTON-HOOK(quota-exhaustion)
+        exc: BaseException, orig_refusal: Any, *, now_epoch: float
+    ) -> datetime | None:
+        """Return the parsed future provider-reported reset timestamp, or None when absent/unparseable."""
+        if bool(getattr(exc, "_dalton_reset_at_synthetic", False)):
+            return None
+        candidates: list[datetime] = []
+        orig_until = getattr(orig_refusal, "until", None) if orig_refusal is not None else None
+        if isinstance(orig_until, datetime):
+            dt_utc = (
+                orig_until.replace(tzinfo=timezone.utc)
+                if orig_until.tzinfo is None
+                else orig_until.astimezone(timezone.utc)
+            )
+            if dt_utc.timestamp() > now_epoch:
+                candidates.append(dt_utc)
+        raw_expires_at = getattr(exc, "expires_at", None)
+        if (
+            isinstance(raw_expires_at, (int, float))
+            and not isinstance(raw_expires_at, bool)
+            and math.isfinite(float(raw_expires_at))
+            and float(raw_expires_at) > now_epoch
+        ):
+            candidates.append(datetime.fromtimestamp(float(raw_expires_at), tz=timezone.utc))
         try:
             from src.dalton.llm.providers.antigravity.client import (
                 antigravity_quota_reset_seconds,
             )
 
-            if antigravity_quota_reset_seconds(exc) is not None:
-                return True
+            ag_s = antigravity_quota_reset_seconds(exc)
+            if (
+                isinstance(ag_s, (int, float))
+                and not isinstance(ag_s, bool)
+                and math.isfinite(float(ag_s))
+                and float(ag_s) > 0
+            ):
+                candidates.append(datetime.fromtimestamp(now_epoch + float(ag_s), tz=timezone.utc))
         except Exception:
             pass
         from src.llms.error_classification import _extract_resets_at_raw, iter_exception_chain
 
         for current in iter_exception_chain(exc):
+            if bool(getattr(current, "_dalton_reset_at_synthetic", False)):
+                continue
             response = getattr(current, "response", None)
             headers = getattr(response, "headers", None)
             if hasattr(headers, "get"):
+                ra_raw = headers.get("Retry-After")
+                if ra_raw is None:
+                    ra_raw = headers.get("retry-after")
+                if ra_raw is not None and not isinstance(ra_raw, bool):
+                    try:
+                        parsed_ra = float(str(ra_raw).strip())
+                    except (TypeError, ValueError):
+                        parsed_ra = None
+                    if parsed_ra is not None and math.isfinite(parsed_ra) and parsed_ra > 0:
+                        candidates.append(
+                            datetime.fromtimestamp(now_epoch + parsed_ra, tz=timezone.utc)
+                        )
                 for hdr in (
-                    "Retry-After",
-                    "retry-after",
                     "anthropic-ratelimit-unified-5h-reset",
                     "anthropic-ratelimit-unified-7d-reset",
                     "anthropic-ratelimit-unified-reset",
                 ):
-                    if headers.get(hdr) is not None:
-                        return True
-            if _extract_resets_at_raw(current) is not None:
-                return True
-        return False
+                    parsed_hdr = ModelResilienceMiddleware._parse_provider_reset_value(
+                        headers.get(hdr), now_epoch
+                    )
+                    if parsed_hdr is not None:
+                        candidates.append(parsed_hdr)
+            parsed_reset = ModelResilienceMiddleware._parse_provider_reset_value(
+                _extract_resets_at_raw(current), now_epoch
+            )
+            if parsed_reset is not None:
+                candidates.append(parsed_reset)
+        return max(candidates) if candidates else None
 
     def _evaluate_cooldown(  # DALTON-HOOK(antigravity-series)
         self, exc: Exception, *, now_epoch: float | None = None
@@ -1437,13 +1513,21 @@ class ModelResilienceMiddleware(AgentMiddleware):
         frozen_refusal, frozen_expires_at = self._freeze_cooldown_refusal(
             exc, horizon, now_epoch=now, orig_refusal=orig_refusal
         )
-        # DALTON-HOOK(quota-exhaustion): mark when frozen_refusal.until was synthesized from
-        # the default cooldown TTL rather than reported by the provider, so channel fallback
-        # notices omit recovery time instead of showing a fabricated ETA.
-        if (
+        # DALTON-HOOK(quota-exhaustion): record the parsed provider-reported reset timestamp
+        # separately from the internal cooldown horizon; when no valid provider reset time
+        # could be parsed (e.g. missing/empty/unparseable Retry-After), mark synthetic so
+        # channel fallback notices omit recovery time instead of showing a fabricated ETA.
+        provider_reset_dt = self._extract_provider_reset_at(
+            exc, orig_refusal, now_epoch=now
+        )
+        if provider_reset_dt is not None:
+            try:
+                setattr(exc, "_dalton_provider_reset_at", provider_reset_dt)
+            except Exception:
+                pass
+        elif (
             frozen_refusal is not None
             and getattr(frozen_refusal, "until", None) is not None
-            and not self._has_explicit_reset_hint(exc, orig_refusal)
         ):
             try:
                 setattr(exc, "_dalton_reset_at_synthetic", True)
@@ -1592,18 +1676,23 @@ class ModelResilienceMiddleware(AgentMiddleware):
             ttl_s = DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS
             exp_ts = now + ttl_s
         # DALTON-HOOK(quota-exhaustion): persist internal cooldown deadline (`expires_at`) and
-        # provider-reported recovery timestamp (`provider_reset_at`) separately so channel
-        # fallback notices only show a recovery time when the provider actually reported one.
-        has_provider_reset = (
-            not bool(getattr(exc, "_dalton_reset_at_synthetic", False))
-            and ModelResilienceMiddleware._has_explicit_reset_hint(exc, orig_refusal)
-        )
+        # parsed provider-reported recovery timestamp (`provider_reset_at`) separately so channel
+        # fallback notices only show a recovery time when the provider actually reported a
+        # parseable reset timestamp (write null on missing/unparseable fields while keeping the
+        # internal cooldown intact).
         provider_reset_dt: datetime | None = None
-        if has_provider_reset:
-            if frozen_refusal is not None and getattr(frozen_refusal, "until", None) is not None:
-                provider_reset_dt = frozen_refusal.until
+        if not bool(getattr(exc, "_dalton_reset_at_synthetic", False)):
+            cached_reset = getattr(exc, "_dalton_provider_reset_at", None)
+            if isinstance(cached_reset, datetime):
+                provider_reset_dt = (
+                    cached_reset.replace(tzinfo=timezone.utc)
+                    if cached_reset.tzinfo is None
+                    else cached_reset.astimezone(timezone.utc)
+                )
             else:
-                provider_reset_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
+                provider_reset_dt = ModelResilienceMiddleware._extract_provider_reset_at(
+                    exc, orig_refusal, now_epoch=now
+                )
         payload: dict[str, Any] = {
             "expires_at": exp_ts,
             "provider_reset_at": (
@@ -1615,8 +1704,10 @@ class ModelResilienceMiddleware(AgentMiddleware):
         }
         refusal_data = ModelResilienceMiddleware._serialize_provider_refusal(frozen_refusal)
         if refusal_data is not None:
-            if not has_provider_reset:
+            if provider_reset_dt is None:
                 refusal_data.pop("until", None)
+            else:
+                refusal_data["until"] = provider_reset_dt.isoformat()
             payload["refusal"] = refusal_data
         return ttl_s, payload
 

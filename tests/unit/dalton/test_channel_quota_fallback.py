@@ -18,7 +18,9 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -472,7 +474,7 @@ async def test_pre_dispatch_channel_chat_switches_in_oauth_pool_with_first_line_
         lambda m: m.endswith("-oauth"),
     )
 
-    reset_at = datetime(2026, 11, 29, 8, 15, tzinfo=timezone.utc)
+    reset_at = datetime.now(timezone.utc).replace(second=0, microsecond=0) + timedelta(hours=2)
 
     async def _fake_get_pref(user_id: str) -> dict[str, Any]:
         return {"preferred_model": "claude-opus-5-5-oauth"}
@@ -921,7 +923,7 @@ async def test_mid_turn_terminal_quota_refusal_switches_in_oauth_pool_and_stays_
         channel_quota_fallback=controller,
     )
 
-    reset_dt = datetime(2026, 11, 29, 9, 0, tzinfo=timezone.utc)
+    reset_dt = datetime.now(timezone.utc).replace(second=0, microsecond=0) + timedelta(hours=2)
     calls: list[str] = []
 
     async def _handler(req: Any) -> Any:
@@ -1074,7 +1076,7 @@ async def test_mid_turn_all_candidates_cooled_raises_original_quota_error_not_ca
         channel_quota_fallback=controller,
     )
 
-    reset_dt = datetime(2026, 11, 29, 10, 0, tzinfo=timezone.utc)
+    reset_dt = datetime.now(timezone.utc).replace(second=0, microsecond=0) + timedelta(hours=2)
     orig_err = _RemoteQuotaExhaustedError(
         "claude-opus-5-5-oauth 的订阅额度已用完",
         429,
@@ -1590,8 +1592,12 @@ async def test_mid_turn_chained_fallback_continues_from_active_candidate_cooldow
         channel_quota_fallback=controller,
     )
 
-    reset_a = datetime(2026, 11, 29, 10, 30, tzinfo=timezone.utc)
-    reset_b = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+    base_now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    reset_a = base_now + timedelta(hours=2)
+    reset_b = base_now + timedelta(hours=4)
+    shanghai_tz = uf._resolve_notice_timezone()
+    expected_a_hhmm = reset_a.astimezone(shanghai_tz).strftime("%H:%M")
+    expected_b_hhmm = reset_b.astimezone(shanghai_tz).strftime("%H:%M")
     calls: list[str] = []
     b_should_fail = False
 
@@ -1631,7 +1637,8 @@ async def test_mid_turn_chained_fallback_continues_from_active_candidate_cooldow
     assert controller.active_record["original_model"] == "claude-opus-5-5-oauth"
     assert controller.active_record["fallback_model"] == "gpt-6.2-sol-oauth"
     notice_c = controller.current_notice() or ""
-    assert "18:30" in notice_c  # preserves original model A's recovery time (10:30 UTC = 18:30 HKT)
+    assert expected_a_hhmm in notice_c  # preserves original model A's recovery time
+    assert expected_b_hhmm not in notice_c
     assert uf._resolve_model_display_name("gpt-6.2-sol-oauth") in notice_c
 
     # Step 3: active fallback C is ALREADY benched locally before the call -> skips straight to D, NEVER returns to A
@@ -2818,4 +2825,401 @@ async def test_quota_429_without_reset_time_redis_roundtrip_pre_dispatch_omits_e
     assert avail_explicit.available is False
     assert avail_explicit.reset_at == explicit_reset
     assert "预计" in (avail_explicit.message or "")
+
+
+@pytest.mark.asyncio
+async def test_send_message_hanging_notice_caps_total_budget_and_delivers_body_and_attachments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 #1 (Python): Initial notice attempt, same-key ledger lookup, and single retry share one
+    10s total time budget (never the 240s body read timeout). When the notice request or ledger
+    lookup hangs, the reply body and attachments still go out once the budget expires.
+    """
+    assert messaging_tools_mod._STANDALONE_NOTICE_TOTAL_TIMEOUT_S == 10.0
+    assert (
+        messaging_tools_mod._STANDALONE_NOTICE_TOTAL_TIMEOUT_S
+        < messaging_tools_mod._SEND_TIMEOUT.read
+    )
+
+    monkeypatch.setattr(config_env, "CHANNEL_GATEWAY_URL", "http://gateway.test")
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "svc-token-0123456789abcdef0123456789abcdef")
+
+    send_tool = {t.name: t for t in build_messaging_tools("analyst")}["send_message"]
+    base_cfg = {
+        "user_id": "user-1",
+        "thread_id": "thread-r5-budget",
+        "run_id": "run-r5-budget",
+        "workspace_id": "ws-1",
+        "platform": "feishu",
+    }
+    notice_b = "（注：Claude Opus 5.5 订阅额度冷却中，本条由 Gemini 4 Hydrogen High 代答）"
+    key_b = uf.build_channel_fallback_notice_delivery_key(
+        thread_id=base_cfg["thread_id"],
+        turn_id=base_cfg["run_id"],
+        fallback_model="gemini-4-hydrogen-high-oauth",
+    )
+    assert key_b is not None
+
+    def _make_ctrl() -> uf.ChannelTurnQuotaFallbackController:
+        return uf.ChannelTurnQuotaFallbackController(
+            user_id="user-1",
+            platform="feishu",
+            original_model="claude-opus-5-5-oauth",
+            initial_record={
+                "scope": "channel_chat",
+                "platform": "feishu",
+                "original_model": "claude-opus-5-5-oauth",
+                "fallback_model": "gemini-4-hydrogen-high-oauth",
+                "notice": notice_b,
+            },
+        )
+
+    # 1. Default 10s budget: verify `_call` receives <=10s read timeout (never 240s `_SEND_TIMEOUT`)
+    seen_timeouts: list[tuple[str | None, httpx.Timeout]] = []
+    orig_call = messaging_tools_mod._call
+    orig_lookup = messaging_tools_mod._lookup_notice_delivery_status
+
+    async def _recording_call(
+        method: str,
+        path: str,
+        *,
+        user_id: str,
+        timeout: httpx.Timeout,
+        params: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        seen_timeouts.append(((body or {}).get("idempotency_key"), timeout))
+        return {
+            "status": "sent",
+            "duplicate": False,
+            "address": "feishu:@me",
+            "current": True,
+        }
+
+    monkeypatch.setattr(
+        messaging_tools_mod,
+        "_call",
+        create_autospec(orig_call, side_effect=_recording_call),
+    )
+    res_default = await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": "默认预算校验正文"}, "id": "tc-default-budget", "type": "tool_call"},
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": _make_ctrl()}},
+    )
+    assert "status: sent" in res_default.content
+    assert len(seen_timeouts) == 2
+    assert seen_timeouts[0][0] == key_b
+    assert seen_timeouts[0][1].read is not None and seen_timeouts[0][1].read <= 10.0
+    assert seen_timeouts[0][1].connect is not None and seen_timeouts[0][1].connect <= 5.0
+    assert seen_timeouts[1][1] == messaging_tools_mod._SEND_TIMEOUT
+
+    # 2. Hanging notice request: stops right at the shared budget and delivers body + attachment
+    monkeypatch.setattr(messaging_tools_mod, "_STANDALONE_NOTICE_TOTAL_TIMEOUT_S", 0.2)
+    notice_attempts = 0
+    body_payloads: list[dict[str, Any]] = []
+
+    async def _hanging_notice_call(
+        method: str,
+        path: str,
+        *,
+        user_id: str,
+        timeout: httpx.Timeout,
+        params: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        nonlocal notice_attempts
+        if (body or {}).get("idempotency_key") == key_b:
+            notice_attempts += 1
+            await asyncio.sleep(60.0)
+        body_payloads.append(dict(body or {}))
+        return {
+            "status": "sent",
+            "duplicate": False,
+            "address": "feishu:@me",
+            "current": True,
+            "files": [{"path": "results/report.pdf", "status": "sent"}],
+        }
+
+    ledger_spy = create_autospec(
+        orig_lookup,
+        return_value=None,
+    )
+    monkeypatch.setattr(messaging_tools_mod, "_lookup_notice_delivery_status", ledger_spy)
+    monkeypatch.setattr(
+        messaging_tools_mod,
+        "_call",
+        create_autospec(orig_call, side_effect=_hanging_notice_call),
+    )
+
+    ctrl_hang = _make_ctrl()
+    t0 = time.monotonic()
+    res_hang = await send_tool.ainvoke(
+        {
+            "name": "send_message",
+            "args": {"text": "注明挂起后仍照常发出的正文", "files": ["results/report.pdf"]},
+            "id": "tc-notice-hang",
+            "type": "tool_call",
+        },
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_hang}},
+    )
+    elapsed = time.monotonic() - t0
+    assert "status: sent" in res_hang.content
+    assert elapsed < 1.5  # bounded by shared budget (~0.2s), never 60s or 240s
+    assert notice_attempts == 1  # budget exhausted -> no second notice attempt
+    assert ledger_spy.await_count == 0  # budget already exhausted -> skipped ledger hang
+    assert len(body_payloads) == 1
+    assert body_payloads[0]["text"] == "注明挂起后仍照常发出的正文"
+    assert body_payloads[0]["files"] == [{"path": "results/report.pdf", "workspace_id": None}]
+    assert ctrl_hang.is_notice_emitted(key_b) is False
+
+    # 3. Shared budget also caps hanging ledger lookup after a fast unknown notice failure
+    notice_attempts_ledger = 0
+    body_payloads_ledger: list[dict[str, Any]] = []
+
+    async def _unknown_then_body_call(
+        method: str,
+        path: str,
+        *,
+        user_id: str,
+        timeout: httpx.Timeout,
+        params: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        nonlocal notice_attempts_ledger
+        if (body or {}).get("idempotency_key") == key_b:
+            notice_attempts_ledger += 1
+            raise messaging_tools_mod.GatewayError("gateway timed out", delivered_unknown=True)
+        body_payloads_ledger.append(dict(body or {}))
+        return {
+            "status": "sent",
+            "duplicate": False,
+            "address": "feishu:@me",
+            "current": True,
+        }
+
+    async def _hanging_ledger(delivery_key: str) -> str | None:
+        await asyncio.sleep(60.0)
+        return None
+
+    monkeypatch.setattr(
+        messaging_tools_mod,
+        "_lookup_notice_delivery_status",
+        create_autospec(orig_lookup, side_effect=_hanging_ledger),
+    )
+    monkeypatch.setattr(
+        messaging_tools_mod,
+        "_call",
+        create_autospec(orig_call, side_effect=_unknown_then_body_call),
+    )
+
+    t1 = time.monotonic()
+    res_ledger_hang = await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": "账本挂起后照常发出的正文"}, "id": "tc-ledger-hang", "type": "tool_call"},
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": _make_ctrl()}},
+    )
+    elapsed_ledger = time.monotonic() - t1
+    assert "status: sent" in res_ledger_hang.content
+    assert elapsed_ledger < 1.5
+    assert notice_attempts_ledger == 1
+    assert len(body_payloads_ledger) == 1
+    assert body_payloads_ledger[0]["text"] == "账本挂起后照常发出的正文"
+
+
+@pytest.mark.asyncio
+async def test_quota_429_empty_or_unparseable_retry_after_persists_null_provider_reset_at_and_keeps_internal_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 #2: Only successfully parsed provider reset timestamps are persisted to
+    `provider_reset_at`; empty/unparseable `Retry-After` or reset fields persist `null`
+    while retaining the internal 10-minute default cooldown (`expires_at` / `ttl_s`).
+    """
+    from src.dalton.llm import oauth_refresh as oauth_refresh_mod
+    from src.ptc_agent.agent.middleware.model_resilience import (
+        DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS,
+        quota_redis_key,
+    )
+    from src.server.database import oauth_tokens as oauth_tokens_db
+    from src.utils.cache import redis_cache as redis_cache_mod
+
+    user_id = "user-r5-unparseable-ra"
+    model_a = "claude-opus-5-5-oauth"
+    provider_a = "claude-oauth"
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    now_ts = now.timestamp()
+    conn_row = {
+        "account_id": "acct-r5-a",
+        "email": "r5@everflow.test",
+        "plan_type": "max",
+        "expires_at": now + timedelta(hours=2),
+        "updated_at": now,
+        "needs_reauth_at": None,
+        "last_error_code": None,
+        "is_live": True,
+    }
+    monkeypatch.setattr(
+        oauth_tokens_db,
+        "get_oauth_connection",
+        create_autospec(oauth_tokens_db.get_oauth_connection, instance=False, return_value=conn_row),
+    )
+    monkeypatch.setattr(
+        uf,
+        "_resolve_model_subscription_info",
+        lambda m, **_kw: (provider_a, provider_a, "claude-opus-5-5", False),
+    )
+    fake_client_a = _FakeOAuthClient(model_a, provider=provider_a)
+    cred_id = uf.resolve_oauth_credential_id_from_row(conn_row)
+    rebuild_spec = SimpleNamespace(
+        user_id=user_id,
+        provider=provider_a,
+        model_name=model_a,
+        credential_id=cred_id,
+        custom_entry=None,
+    )
+    monkeypatch.setattr(oauth_refresh_mod, "oauth_rebuild_spec", lambda _c: rebuild_spec)
+    redis_key_a = quota_redis_key(model_a, fake_client_a, user_id=user_id)
+    assert redis_key_a is not None
+
+    redis_store: dict[str, Any] = {}
+
+    class _FakeRedis:
+        async def get(self, key: str) -> Any:
+            return redis_store.get(key)
+
+    monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: _FakeRedis())
+    mw = ModelResilienceMiddleware(primary_name=model_a, max_retries=0)
+
+    unparseable_cases: list[tuple[str, _QuotaRefusalError]] = [
+        (
+            "empty_retry_after",
+            _QuotaRefusalError(
+                "Subscription quota exhausted",
+                status_code=429,
+                refusal=ProviderRefusal("plan_limit"),
+                headers={"Retry-After": ""},
+            ),
+        ),
+        (
+            "whitespace_retry_after",
+            _QuotaRefusalError(
+                "Subscription quota exhausted",
+                status_code=429,
+                refusal=ProviderRefusal("plan_limit"),
+                headers={"Retry-After": "   "},
+            ),
+        ),
+        (
+            "garbage_retry_after",
+            _QuotaRefusalError(
+                "Subscription quota exhausted",
+                status_code=429,
+                refusal=ProviderRefusal("plan_limit"),
+                headers={"Retry-After": "not-a-number"},
+            ),
+        ),
+        (
+            "negative_retry_after",
+            _QuotaRefusalError(
+                "Subscription quota exhausted",
+                status_code=429,
+                refusal=ProviderRefusal("plan_limit"),
+                headers={"retry-after": "-60"},
+            ),
+        ),
+        (
+            "invalid_unified_reset_header",
+            _QuotaRefusalError(
+                "Subscription quota exhausted",
+                status_code=429,
+                refusal=ProviderRefusal("plan_limit"),
+                headers={"anthropic-ratelimit-unified-reset": "invalid-ts"},
+            ),
+        ),
+        (
+            "invalid_body_resets_at",
+            _QuotaRefusalError(
+                "Subscription quota exhausted",
+                status_code=429,
+                refusal=ProviderRefusal("plan_limit"),
+                body={"error": {"message": "subscription quota exhausted", "resets_at": "bad-ts"}},
+            ),
+        ),
+    ]
+
+    for case_name, exc in unparseable_cases:
+        horizon, frozen_refusal, frozen_exp = mw._evaluate_cooldown(exc, now_epoch=now_ts)
+        assert horizon == float(DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS), case_name
+        ttl_s, payload = mw._build_quota_redis_payload(
+            model_a,
+            horizon,
+            exc,
+            frozen_refusal=frozen_refusal,
+            frozen_expires_at=frozen_exp,
+            now_epoch=now_ts,
+        )
+        assert ttl_s == DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS, case_name
+        assert payload["expires_at"] == pytest.approx(
+            now_ts + DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS
+        ), case_name
+        assert payload["provider_reset_at"] is None, case_name
+        assert "until" not in payload["refusal"], case_name
+        assert uf.extract_reset_at_from_exception(exc) is None, case_name
+
+        # Next-turn pre-dispatch sees active internal cooldown, omits fabricated ETA
+        redis_store[redis_key_a] = payload
+        avail = await uf.inspect_subscription_availability(
+            user_id, model_a, now=now + timedelta(seconds=30)
+        )
+        assert avail.available is False, case_name
+        assert avail.kind == "quota_cooldown", case_name
+        assert avail.reset_at is None, case_name
+        assert "预计" not in (avail.message or ""), case_name
+
+    # Control 1: Valid numeric Retry-After IS parsed and persisted as `provider_reset_at`
+    valid_ra_exc = _QuotaRefusalError(
+        "Subscription quota exhausted",
+        status_code=429,
+        refusal=ProviderRefusal("plan_limit"),
+        headers={"Retry-After": "1800"},
+    )
+    h_ra, fr_ra, fe_ra = mw._evaluate_cooldown(valid_ra_exc, now_epoch=now_ts)
+    assert h_ra == 1800.0
+    ttl_ra, payload_ra = mw._build_quota_redis_payload(
+        model_a,
+        h_ra,
+        valid_ra_exc,
+        frozen_refusal=fr_ra,
+        frozen_expires_at=fe_ra,
+        now_epoch=now_ts,
+    )
+    expected_ra_dt = datetime.fromtimestamp(now_ts + 1800.0, tz=timezone.utc)
+    assert ttl_ra == 1800
+    assert payload_ra["provider_reset_at"] == expected_ra_dt.isoformat()
+    assert payload_ra["refusal"]["until"] == expected_ra_dt.isoformat()
+    redis_store[redis_key_a] = payload_ra
+    avail_ra = await uf.inspect_subscription_availability(
+        user_id, model_a, now=now + timedelta(seconds=30)
+    )
+    assert avail_ra.available is False
+    assert avail_ra.reset_at == expected_ra_dt
+    assert "预计" in (avail_ra.message or "")
+
+    # Control 2: Invalid Retry-After alongside valid body `resets_at` persists the parsed `resets_at`
+    valid_body_dt = now + timedelta(minutes=45)
+    mixed_exc = _QuotaRefusalError(
+        "Subscription quota exhausted",
+        status_code=429,
+        refusal=ProviderRefusal("plan_limit"),
+        headers={"Retry-After": "not-a-number"},
+        body={"error": {"message": "subscription quota exhausted", "resets_at": int(valid_body_dt.timestamp())}},
+    )
+    h_mix, fr_mix, fe_mix = mw._evaluate_cooldown(mixed_exc, now_epoch=now_ts)
+    assert h_mix is not None
+    _, payload_mix = mw._build_quota_redis_payload(
+        model_a,
+        h_mix,
+        mixed_exc,
+        frozen_refusal=fr_mix,
+        frozen_expires_at=fe_mix,
+        now_epoch=now_ts,
+    )
+    assert payload_mix["provider_reset_at"] == valid_body_dt.isoformat()
 

@@ -17,7 +17,10 @@ import {
   shouldUseFeishuCard,
 } from "../src/channels/feishu/index.js";
 import { filterWeixinMarkdown } from "../src/channels/weixin/index.js";
-import { DeliveryService } from "../src/delivery-service.js";
+import {
+  CHANNEL_FALLBACK_NOTICE_TOTAL_TIMEOUT_MS,
+  DeliveryService,
+} from "../src/delivery-service.js";
 import {
   CHANNEL_EMPTY_AFTER_TOOLS_NOTICE,
   CHANNEL_SEND_FAILED_AFTER_TOOLS_NOTICE,
@@ -2155,6 +2158,141 @@ describe("channel fallback standalone notice delivery across feishu / weixin / d
       ).toBe(false);
     } finally {
       await hDenied.cleanup();
+    }
+  });
+
+  it("caps hanging standalone fallback notice (claim or progress write) at the shared 10s total budget so body delivery proceeds normally", async () => {
+    expect(CHANNEL_FALLBACK_NOTICE_TOTAL_TIMEOUT_MS).toBe(10_000);
+    const keyB = buildChannelFallbackNoticeDeliveryKey({
+      threadId: THREAD_ID,
+      turnId: RUN_ID,
+      fallbackModel: MODEL_B,
+    })!;
+
+    // 1. Orchestrator final-reply path: notice I-6 authorizeAndClaimDelivery hangs ->
+    //    body proceeds right at CHANNEL_FALLBACK_NOTICE_TOTAL_TIMEOUT_MS (10s) without a second notice attempt.
+    vi.useFakeTimers();
+    const hHangClaim = createTestHarness();
+    try {
+      const claimSpy = vi.mocked(hHangClaim.backend.authorizeAndClaimDelivery);
+      const origClaim = claimSpy.getMockImplementation()!;
+      let noticeClaimCalls = 0;
+      const capturedNoticeSignals: Array<AbortSignal | undefined> = [];
+      claimSpy.mockImplementation(async (req, opts) => {
+        if (req.delivery_key === keyB) {
+          noticeClaimCalls += 1;
+          capturedNoticeSignals.push(opts?.signal);
+          return await new Promise<never>(() => {});
+        }
+        return origClaim(req, opts);
+      });
+
+      const events = [
+        {
+          event: "metadata",
+          data: { thread_id: THREAD_ID, run_id: RUN_ID, turn_index: 1 },
+        },
+        {
+          event: "message_chunk",
+          data: {
+            agent: "main",
+            content_type: "text",
+            content: "注明挂起 10 秒后照常发出的正文。",
+          },
+        },
+        {
+          event: "run_end",
+          data: {
+            thread_id: THREAD_ID,
+            run_id: RUN_ID,
+            outcome: "completed",
+            channel_fallback_notice: NOTICE_B,
+            channel_fallback_model: MODEL_B,
+          },
+        },
+      ];
+      vi.mocked(hHangClaim.backend.createThreadMessages).mockResolvedValueOnce({
+        status: 200,
+        isSse: true,
+        events: makeSseEventsFromFixture(events),
+      });
+      vi.mocked(hHangClaim.backend.appendThreadMessages).mockResolvedValueOnce({
+        status: 200,
+        isSse: true,
+        events: makeSseEventsFromFixture(events),
+      });
+
+      const pendingInbound = hHangClaim.app.orchestrator.handleInboundEvent(
+        makeInbound("feishu", "msg_notice_hang_claim_10s"),
+      );
+      await vi.advanceTimersByTimeAsync(CHANNEL_FALLBACK_NOTICE_TOTAL_TIMEOUT_MS - 1);
+      expect(noticeClaimCalls).toBe(1);
+      expect(hHangClaim.feishuAdapter.sentTexts).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await pendingInbound;
+
+      expect(noticeClaimCalls).toBe(1);
+      expect(capturedNoticeSignals[0]?.aborted).toBe(true);
+      expect(hHangClaim.feishuAdapter.sentTexts.map((s) => s.text)).toEqual([
+        "注明挂起 10 秒后照常发出的正文。",
+      ]);
+    } finally {
+      vi.useRealTimers();
+      await hHangClaim.cleanup();
+    }
+
+    // 2. Explicit current target path (`handleAgentSend`): notice I-7 updateDeliveryProgress hangs ->
+    //    body still delivers right at CHANNEL_FALLBACK_NOTICE_TOTAL_TIMEOUT_MS (10s).
+    vi.useFakeTimers();
+    const hHangProgress = createTestHarness();
+    try {
+      const claimSpy = vi.mocked(hHangProgress.backend.authorizeAndClaimDelivery);
+      const origClaim = claimSpy.getMockImplementation()!;
+      claimSpy.mockImplementation(async (req, opts) => {
+        const res = await origClaim(req, opts);
+        if (req.target === "weixin:@me" && res.claim_status === "claimed") {
+          return { ...res, is_current: true };
+        }
+        return res;
+      });
+
+      const progressSpy = vi.mocked(hHangProgress.backend.updateDeliveryProgress);
+      const origProgress = progressSpy.getMockImplementation()!;
+      progressSpy.mockImplementation(async (req, opts) => {
+        if (req.delivery_key === keyB) {
+          return await new Promise<never>(() => {});
+        }
+        return origProgress(req, opts);
+      });
+
+      const bodyText = "注明进度回写挂起后照常发出的正文。";
+      const pendingSend = hHangProgress.app.agentRoutes.handleAgentSend(USER_ID, {
+        thread_id: THREAD_ID,
+        run_id: RUN_ID,
+        tool_call_id: "tc_hang_progress_10s",
+        turn_platform: "weixin",
+        workspace_id: WORKSPACE_ID,
+        target: "weixin:@me",
+        text: bodyText,
+        files: [],
+        channel_fallback_notice: NOTICE_B,
+        channel_fallback_notice_key: keyB,
+      });
+
+      await vi.advanceTimersByTimeAsync(CHANNEL_FALLBACK_NOTICE_TOTAL_TIMEOUT_MS);
+      const sendRes = await pendingSend;
+
+      expect(sendRes.data.status).toBe("sent");
+      expect(sendRes.data.current).toBe(true);
+      expect(sendRes.data.channel_fallback_notice_delivered).toBeUndefined();
+      expect(hHangProgress.weixinAdapter.sentTexts.map((s) => s.text)).toEqual([
+        NOTICE_B,
+        bodyText,
+      ]);
+    } finally {
+      vi.useRealTimers();
+      await hHangProgress.cleanup();
     }
   });
 });

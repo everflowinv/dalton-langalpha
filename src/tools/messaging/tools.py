@@ -11,6 +11,7 @@ into the graph: a messaging hiccup is not worth failing the turn for, and the
 model has to know whether anything went out before it tells the user so.
 """
 
+import asyncio  # DALTON-HOOK(quota-exhaustion): shared deadline for best-effort standalone fallback notice
 import http.cookiejar
 import logging
 import os
@@ -497,7 +498,8 @@ async def _in_shared_workspace(turn: dict[str, Any]) -> bool:
         return True
 
 
-# DALTON-HOOK(quota-exhaustion): best-effort standalone fallback notice helpers (1 retry on failure, ledger check on unknown)
+# DALTON-HOOK(quota-exhaustion): best-effort standalone fallback notice helpers (shared 10s budget across first attempt, ledger check, and 1 retry)
+_STANDALONE_NOTICE_TOTAL_TIMEOUT_S = 10.0
 _TERMINAL_NOTICE_DENY_CODES = frozenset(
     {
         "not_allowed",
@@ -526,6 +528,11 @@ async def _ensure_standalone_fallback_notice(  # DALTON-HOOK(quota-exhaustion)
 ) -> None:
     """Best-effort standalone fallback notice delivery before sending the reply body.
 
+    - Shares one bounded total time budget (``_STANDALONE_NOTICE_TOTAL_TIMEOUT_S``,
+      default 10s) across the initial send, same-key ledger lookup, and at most one
+      retry; once the budget expires, returns immediately so the reply body and
+      attachments proceed unblocked (subsequent retries are deduplicated by the
+      same-key delivery ledger).
     - Confirmed delivery (`sent` / `partial`) exits immediately.
     - Failure retries once with the same notice delivery key before proceeding.
     - Unknown outcome (e.g. HTTP timeout or gateway `unknown`) checks the persisted
@@ -534,6 +541,14 @@ async def _ensure_standalone_fallback_notice(  # DALTON-HOOK(quota-exhaustion)
       `failed` or absent retries once.
     - Never blocks the reply body or attachments if the notice still cannot be delivered.
     """
+    budget_s = max(0.0, float(_STANDALONE_NOTICE_TOTAL_TIMEOUT_S))
+    if budget_s <= 0.0:
+        return
+    deadline = time.monotonic() + budget_s
+
+    def _remaining() -> float:
+        return deadline - time.monotonic()
+
     notice_body = {
         "thread_id": turn["thread_id"],
         "run_id": turn["run_id"],
@@ -549,18 +564,32 @@ async def _ensure_standalone_fallback_notice(  # DALTON-HOOK(quota-exhaustion)
     }
 
     async def _attempt_once() -> tuple[str, str | None]:
+        rem = _remaining()
+        if rem <= 0.0:
+            return "unknown", None
+        attempt_timeout = httpx.Timeout(rem, connect=min(5.0, rem))
         try:
-            resp = await _call(
-                "POST",
-                "/agent/send",
-                user_id=turn["user_id"],
-                timeout=_SEND_TIMEOUT,
-                body=notice_body,
+            resp = await asyncio.wait_for(
+                _call(
+                    "POST",
+                    "/agent/send",
+                    user_id=turn["user_id"],
+                    timeout=attempt_timeout,
+                    body=notice_body,
+                ),
+                timeout=rem,
             )
             ctrl.record_notice_delivery_result(notice_key, resp)
             status = str(resp.get("status") or "").strip().lower()
             code = str(resp.get("code") or "").strip().lower() or None
             return status, code
+        except TimeoutError:
+            logger.warning(
+                "[messaging] standalone fallback notice exceeded %.1fs total budget (key=%s); proceeding with reply body",
+                budget_s,
+                notice_key,
+            )
+            return "unknown", None
         except GatewayError as err:
             logger.warning(
                 "[messaging] standalone fallback notice send failed (key=%s, unknown=%s): %s",
@@ -571,15 +600,28 @@ async def _ensure_standalone_fallback_notice(  # DALTON-HOOK(quota-exhaustion)
             return ("unknown" if err.delivered_unknown else "failed"), None
 
     status1, code1 = await _attempt_once()
-    if status1 in ("sent", "partial"):
+    if status1 in ("sent", "partial") or _remaining() <= 0.0:
         return
 
     if status1 == "unknown":
         ledger_status: str | None = None
         ledger_checked = False
+        rem_ledger = _remaining()
+        if rem_ledger <= 0.0:
+            return
         try:
-            ledger_status = await _lookup_notice_delivery_status(notice_key)
+            ledger_status = await asyncio.wait_for(
+                _lookup_notice_delivery_status(notice_key),
+                timeout=rem_ledger,
+            )
             ledger_checked = True
+        except TimeoutError:
+            logger.warning(
+                "[messaging] standalone fallback notice ledger lookup exceeded %.1fs total budget (key=%s); proceeding with reply body",
+                budget_s,
+                notice_key,
+            )
+            return
         except Exception as ledger_err:
             logger.warning(
                 "[messaging] standalone fallback notice ledger lookup failed (key=%s): %s",
@@ -592,14 +634,15 @@ async def _ensure_standalone_fallback_notice(  # DALTON-HOOK(quota-exhaustion)
                 return
             if ledger_status in ("in_flight", "unknown"):
                 return
-            await _attempt_once()
+            if _remaining() > 0.0:
+                await _attempt_once()
             return
-        if code1 == IN_FLIGHT:
+        if code1 == IN_FLIGHT or _remaining() <= 0.0:
             return
         await _attempt_once()
         return
 
-    if code1 in _TERMINAL_NOTICE_DENY_CODES:
+    if code1 in _TERMINAL_NOTICE_DENY_CODES or _remaining() <= 0.0:
         return
     await _attempt_once()
 
