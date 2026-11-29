@@ -89,8 +89,13 @@ class FeatureOffFailed(RuntimeError):
     the override was not saved."""
 
 
-async def _get_overrides(user_id: str) -> dict[str, Any]:
-    prefs = await get_user_preferences(user_id)
+# DALTON-HOOK(colleague-dispatch): reuse caller's transaction connection on user_preferences cache miss
+async def _get_overrides(user_id: str, *, conn: Any = None) -> dict[str, Any]:
+    prefs = (
+        await get_user_preferences(user_id, conn=conn)
+        if conn is not None
+        else await get_user_preferences(user_id)
+    )
     other = (prefs or {}).get("other_preference") or {}
     overrides = other.get("feature_overrides")
     return dict(overrides) if isinstance(overrides, dict) else {}
@@ -181,11 +186,20 @@ async def user_feature_enabled_or(user_id: str, key: str, *, on_error: bool) -> 
 
 
 async def feature_enabled_for_account(
-    user_id: str, key: str, account: Account | None
+    user_id: str,
+    key: str,
+    account: Account | None,
+    *,
+    # DALTON-HOOK(colleague-dispatch): reuse caller's transaction connection when provided
+    conn: Any = None,
 ) -> bool:
     """:func:`user_feature_enabled` for an account the caller has already
     read through ``account_for``, so the membership is not read twice."""
-    overrides = await _get_overrides(user_id)
+    overrides = (
+        await _get_overrides(user_id, conn=conn)
+        if conn is not None
+        else await _get_overrides(user_id)
+    )
     return _resolve(overrides, account, await _access_tier(user_id)).get(key, False)
 
 
@@ -199,7 +213,12 @@ class Member:
 
 
 async def org_member(
-    user_id: str, feature: str | None = None, *, recheck: bool = False
+    user_id: str,
+    feature: str | None = None,
+    *,
+    recheck: bool = False,
+    # DALTON-HOOK(colleague-dispatch): reuse caller's transaction connection when provided
+    conn: Any = None,
 ) -> Member | None:
     """The user as an active member of an organization that allows ``teams``,
     with ``feature`` on for them when one is named. None for an account in no
@@ -216,8 +235,10 @@ async def org_member(
         raise accounts.AccountUnknown()
     if account.org is None or account.suspended:
         return None
-    if feature is not None and not await feature_enabled_for_account(
-        user_id, feature, account
+    if feature is not None and not (
+        await feature_enabled_for_account(user_id, feature, account, conn=conn)
+        if conn is not None
+        else await feature_enabled_for_account(user_id, feature, account)
     ):
         return None
     return Member(account, account.org, standing.policy)

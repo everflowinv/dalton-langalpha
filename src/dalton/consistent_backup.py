@@ -1754,7 +1754,7 @@ class TarGzObjectSink:
         self._tf = tarfile.open(self._tmp_tar, "w:gz", format=tarfile.PAX_FORMAT)
         self._manifest_extra = dict(manifest_extra or {})
         self._missing_referenced_objects: list[dict[str, str]] = []
-        self._expired_by_rule_objects: list[dict[str, str]] = []
+        self._expired_by_rule_objects: list[dict[str, Any]] = []
         self.records: list[ArchivedObjectRecord] = []
         self._seen_pairs: set[tuple[str, str]] = set()
         self._closed = False
@@ -1775,7 +1775,7 @@ class TarGzObjectSink:
         self,
         items: Sequence[ExpiredByRuleObject | Mapping[str, Any]],
     ) -> None:
-        normalized: list[dict[str, str]] = []
+        normalized: list[dict[str, Any]] = []
         for item in items:
             if isinstance(item, ExpiredByRuleObject):
                 normalized.append(item.to_dict())

@@ -5,7 +5,7 @@ Provides cached access to FMP intraday data for stocks and indexes.
 """
 
 import logging
-from typing import NamedTuple, Optional
+from typing import Any, NamedTuple, Optional  # DALTON-HOOK(deployment-credentials): Any for analyst client provenance helpers
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -635,11 +635,31 @@ async def get_analyst_data(
         import asyncio
         from src.utils.cache.redis_cache import get_cache_client
         from src.data_client import get_financial_data_provider
+        # DALTON-HOOK(deployment-credentials): bucket analyst Redis cache by FMP key fingerprint; skip cache when key cleared
+        from src.data_client.fmp import get_fmp_client
+        from src.data_client.fmp.fmp_client import (
+            _last_fmp_client_var,
+            fmp_key_fingerprint,
+            resolve_fmp_api_key,
+        )
+
+        def _extract_fmp_client_fp(client: Any) -> str | None:
+            if client is None:
+                return None
+            raw_fp = getattr(client, "_key_fp", None)
+            if isinstance(raw_fp, str) and raw_fp:
+                return raw_fp
+            api_key = getattr(client, "api_key", None)
+            if isinstance(api_key, str) and api_key.strip():
+                return fmp_key_fingerprint(api_key.strip())
+            return None
 
         cache = get_cache_client()
-        cache_key = f"analyst:{symbol_upper}"
+        active_fmp_key = resolve_fmp_api_key()
+        active_key_fp = fmp_key_fingerprint(active_fmp_key) if active_fmp_key else None
+        cache_key = f"analyst:v2:{active_key_fp}:{symbol_upper}" if active_key_fp else None
 
-        cached = await cache.get(cache_key)
+        cached = await cache.get(cache_key) if cache_key is not None else None
         if cached is not None:
             return AnalystDataResponse(**{**cached, "symbol": _requested(symbol)})
 
@@ -651,31 +671,77 @@ async def get_analyst_data(
         # Grades: FMP-only (per-analyst records); the note states why the list
         # is empty rather than letting [] read as "no grades exist".
         # DALTON-HOOK(market-data-fallback)
-        async def _fetch_grades() -> tuple[list, str | None]:
+        # DALTON-HOOK(deployment-credentials): track source and serving FMPClient independently for
+        # price targets and grades, and use the shared rotation-aware FMP client for grades.
+        async def _fetch_price_targets() -> tuple[Any, str, Any | None, str | None]:
+            _last_fmp_client_var.set(None)
             try:
-                from src.data_client.fmp.fmp_client import FMPClient
-                fmp_client = FMPClient()
-                try:
-                    return await fmp_client.get_stock_grades(symbol_upper, limit=grade_limit), None
-                finally:
-                    await fmp_client.close()
+                pt_data = await provider.financial.get_analyst_price_targets(symbol_upper)
+            except Exception as exc:
+                return exc, "error", None, None
+            pt_client = _last_fmp_client_var.get()
+            if pt_client is not None:
+                return pt_data, "fmp", pt_client, _extract_fmp_client_fp(pt_client)
+            served_by = getattr(provider.financial, "default_name", None)
+            if served_by == "fmp" or type(provider.financial).__name__ == "FMPFinancialSource":
+                cand = getattr(provider.financial, "_client", None) or getattr(
+                    getattr(provider.financial, "_fmp", None), "_client", None
+                )
+                return pt_data, "fmp", cand, _extract_fmp_client_fp(cand)
+            source_name = served_by if isinstance(served_by, str) and served_by else "non_fmp"
+            return pt_data, source_name, None, None
+
+        async def _fetch_grades() -> tuple[list, str | None, str, Any | None, str | None]:
+            _last_fmp_client_var.set(None)
+            try:
+                fmp_client = await get_fmp_client()
+                grades_data = await fmp_client.get_stock_grades(symbol_upper, limit=grade_limit)
+                actual_client = _last_fmp_client_var.get() or fmp_client
+                return (
+                    grades_data,
+                    None,
+                    "fmp",
+                    actual_client,
+                    _extract_fmp_client_fp(actual_client),
+                )
             except FmpQuotaExhausted as exc:
                 logger.warning("Grade records unavailable for %s: FMP quota exhausted", symbol_upper)
-                return [], f"逐条评级记录暂不可用：FMP 当日额度已用完（{exc}）；一致预期价格目标仍来自 yfinance/FMP。"
+                return (
+                    [],
+                    f"逐条评级记录暂不可用：FMP 当日额度已用完（{exc}）；一致预期价格目标仍来自 yfinance/FMP。",
+                    "unavailable",
+                    None,
+                    None,
+                )
             except Exception:
                 logger.warning("Failed to fetch grades for %s", symbol_upper, exc_info=True)
-                return [], "逐条评级记录暂不可用（FMP 评级接口失败）；yfinance 只有一致预期计数，没有逐条评级。"
+                return (
+                    [],
+                    "逐条评级记录暂不可用（FMP 评级接口失败）；yfinance 只有一致预期计数，没有逐条评级。",
+                    "unavailable",
+                    None,
+                    None,
+                )
 
         gather_raw = await asyncio.gather(
-            provider.financial.get_analyst_price_targets(symbol_upper),
+            _fetch_price_targets(),
             _fetch_grades(),
             return_exceptions=True,
         )
-        price_targets_raw = gather_raw[0]
-        if isinstance(gather_raw[1], tuple):
-            grades_raw, grades_note = gather_raw[1]
+        if isinstance(gather_raw[0], tuple):
+            price_targets_raw, pt_source, pt_client, pt_fp = gather_raw[0]
         else:
-            grades_raw, grades_note = [], None
+            price_targets_raw, pt_source, pt_client, pt_fp = gather_raw[0], "error", None, None
+        if isinstance(gather_raw[1], tuple):
+            grades_raw, grades_note, grades_source, grades_client, grades_fp = gather_raw[1]
+        else:
+            grades_raw, grades_note, grades_source, grades_client, grades_fp = (
+                [],
+                None,
+                "unavailable",
+                None,
+                None,
+            )
 
         price_targets = None
         if isinstance(price_targets_raw, list) and len(price_targets_raw) > 0:
@@ -709,7 +775,40 @@ async def get_analyst_data(
             grades=grades,
             gradesNote=grades_note,
         )
-        await cache.set(cache_key, response.model_dump(), ttl=900)
+        # DALTON-HOOK(deployment-credentials): write merged analyst cache only when every
+        # participating FMP result came from the same still-active, unretired FMPClient.
+        fmp_participants: list[tuple[Any, str | None]] = []
+        if pt_source == "fmp":
+            fmp_participants.append((pt_client, pt_fp))
+        if grades_source == "fmp":
+            fmp_participants.append((grades_client, grades_fp))
+
+        current_fmp_key = resolve_fmp_api_key()
+        current_key_fp = fmp_key_fingerprint(current_fmp_key) if current_fmp_key else None
+        if fmp_participants and current_key_fp is not None:
+            participant_fps = {fp for _c, fp in fmp_participants}
+            participant_clients = [c for c, _fp in fmp_participants]
+            all_have_fp = all(isinstance(fp, str) and bool(fp) for _c, fp in fmp_participants)
+            all_clients_present = all(c is not None for c in participant_clients)
+            same_client = len({id(c) for c in participant_clients}) == 1
+            all_clients_live = all(
+                getattr(c, "_retired", False) is not True
+                and (
+                    getattr(c, "_tracks_active_key", False) is not True
+                    or c._is_active_credential_current()
+                )
+                for c in participant_clients
+            )
+            if (
+                all_have_fp
+                and all_clients_present
+                and len(participant_fps) == 1
+                and same_client
+                and all_clients_live
+                and next(iter(participant_fps)) == current_key_fp
+            ):
+                write_fp = next(iter(participant_fps))
+                await cache.set(f"analyst:v2:{write_fp}:{symbol_upper}", response.model_dump(), ttl=900)
         return response
 
     except HTTPException:

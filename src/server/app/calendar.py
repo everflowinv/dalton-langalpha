@@ -17,7 +17,13 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Query
 
 from src.dalton.market_data import calendar_fallback
-from src.data_client.fmp.fmp_client import FMPClient
+from src.data_client.fmp import get_fmp_client  # DALTON-HOOK(deployment-credentials): share rotation-aware FMP client across calendar endpoints
+from src.data_client.fmp.fmp_client import (
+    FMPClient,
+    _last_fmp_client_var,  # DALTON-HOOK(deployment-credentials): identify actual serving FMPClient for cache write-back
+    fmp_key_fingerprint,  # DALTON-HOOK(deployment-credentials): bucket earnings cache by FMP key fingerprint
+    resolve_fmp_api_key,  # DALTON-HOOK(deployment-credentials): skip FMP cache when key is cleared or rotated
+)
 from src.server.models.calendar import (
     EarningsCalendarResponse,
     EarningsEvent,
@@ -95,19 +101,17 @@ async def get_economic_calendar(
 
     fmp_client: Optional[FMPClient] = None
     try:
-        fmp_client = FMPClient()
+        # DALTON-HOOK(deployment-credentials): acquire shared rotation-aware FMP client
+        fmp_client = await get_fmp_client()
     except (ValueError, ImportError) as e:
         logger.warning("Economic calendar: FMP unavailable (%s); trying yfinance", e)
 
     raw: Optional[list] = None
     if fmp_client is not None:
         try:
-            try:
-                raw = await fmp_client.get_economic_calendar(
-                    from_date=from_date, to_date=to_date
-                )
-            finally:
-                await fmp_client.close()
+            raw = await fmp_client.get_economic_calendar(
+                from_date=from_date, to_date=to_date
+            )
         except Exception as e:
             # DALTON-HOOK(market-data-fallback): only FMP being unable to
             # answer (quota, transport, 5xx) degrades to Yahoo; anything else
@@ -149,9 +153,18 @@ async def get_earnings_calendar(
     from_date, to_date = _default_dates(from_date, to_date)
     _validate_date_range(from_date, to_date)
 
-    # FMP's 24h cache first, then yfinance's 1h one — a yfinance answer never
-    # enters the FMP cache.
-    cached = await _earnings_cache.get(from_date, to_date)
+    # DALTON-HOOK(deployment-credentials): bucket FMP earnings cache by active FMP key fingerprint;
+    # skip FMP cache when key is cleared so requests fall back to yfinance.
+    active_fmp_key = resolve_fmp_api_key()
+    active_key_fp = fmp_key_fingerprint(active_fmp_key) if active_fmp_key else None
+
+    # FMP's 24h cache first (only when FMP key is configured), then yfinance's 1h one —
+    # a yfinance answer never enters the FMP cache.
+    cached = (
+        await _earnings_cache.get(from_date, to_date, key_fp=active_key_fp)
+        if active_key_fp is not None
+        else None
+    )
     if cached is None:
         # DALTON-HOOK(market-data-fallback): yfinance answers cache an hour
         # under their own key, never in FMP's 24h cache.
@@ -161,20 +174,30 @@ async def get_earnings_calendar(
         return EarningsCalendarResponse(data=events, count=len(events))
 
     fmp_client: Optional[FMPClient] = None
+    actual_client: Optional[FMPClient] = None
+    fetch_key_fp: Optional[str] = None
     try:
-        fmp_client = FMPClient()
+        # DALTON-HOOK(deployment-credentials): acquire shared rotation-aware FMP client
+        fmp_client = await get_fmp_client()
     except (ValueError, ImportError) as e:
         logger.warning("Earnings calendar: FMP unavailable (%s); trying yfinance", e)
 
     raw: Optional[list] = None
     if fmp_client is not None:
         try:
-            try:
-                raw = await fmp_client.get_earnings_calendar_by_date(
-                    from_date=from_date, to_date=to_date
-                )
-            finally:
-                await fmp_client.close()
+            # DALTON-HOOK(deployment-credentials): track actual serving FMPClient across any mid-wait rotation
+            _last_fmp_client_var.set(None)
+            raw = await fmp_client.get_earnings_calendar_by_date(
+                from_date=from_date, to_date=to_date
+            )
+            actual_client = _last_fmp_client_var.get() or fmp_client
+            raw_fp = getattr(actual_client, "_key_fp", None)
+            if isinstance(raw_fp, str) and raw_fp:
+                fetch_key_fp = raw_fp
+            elif isinstance(getattr(actual_client, "api_key", None), str) and actual_client.api_key.strip():
+                fetch_key_fp = fmp_key_fingerprint(actual_client.api_key.strip())
+            else:
+                fetch_key_fp = active_key_fp
         except Exception as e:
             # DALTON-HOOK(market-data-fallback): only FMP being unable to
             # answer (quota, transport, 5xx) degrades to Yahoo; anything else
@@ -189,7 +212,16 @@ async def get_earnings_calendar(
         items: list = raw or []
         events = [EarningsEvent(**item) for item in items]
         if not getattr(raw, "truncated", False):
-            await _earnings_cache.set(items, from_date, to_date)
+            # DALTON-HOOK(deployment-credentials): skip FMP cache write-back if serving client retired or key rotated/cleared
+            current_fmp_key = resolve_fmp_api_key()
+            current_key_fp = fmp_key_fingerprint(current_fmp_key) if current_fmp_key else None
+            serving_client = actual_client or fmp_client
+            if (
+                fetch_key_fp is not None
+                and current_key_fp == fetch_key_fp
+                and getattr(serving_client, "_retired", False) is not True
+            ):
+                await _earnings_cache.set(items, from_date, to_date, key_fp=fetch_key_fp)
     else:
         # DALTON-HOOK(market-data-fallback): Yahoo's calendar stands in for
         # FMP's; only a Yahoo failure too returns the empty 200 below.

@@ -1,0 +1,57 @@
+{
+  "partial_filings_with_secret_error": {
+    "ok": true,
+    "status": "ok",
+    "ticker": "00700",
+    "rows": [
+      {
+        "title": "2026 Third Quarter Results Announcement",
+        "date": "2026-11-12",
+        "url": "https://www.hkexnews.hk/listedco/listconews/sehk/2026/1112/sample.pdf"
+      }
+    ],
+    "pagination_complete": false,
+    "has_more": true,
+    "truncated": true,
+    "next_page": 2,
+    "start_page": 1,
+    "last_page": 1,
+    "pages_fetched": 1,
+    "max_pages": 5,
+    "page_size": 30,
+    "total_count": 45,
+    "page_error": "ProxyError: HTTPSConnectionPool(host='proxy.internal', port=8080): Proxy-Authorization: Basic SECRET_CANARY_CNHK_9911 timed out"
+  },
+  "failed_quote_with_secret_error": {
+    "ok": false,
+    "error": "ConnectionError: https://user:SECRET_CANARY_CNHK_9911@data-vendor.example.invalid/api?token=SECRET_CANARY_CNHK_9911 HTTP 401 Unauthorized",
+    "hint": "Check proxy credential SECRET_CANARY_CNHK_9911"
+  },
+  "degraded_ask_with_secret_error": {
+    "ok": true,
+    "mode": "ask",
+    "backend": "akshare",
+    "question": "贵州茅台 600519 财务指标",
+    "degraded": true,
+    "degraded_code": "upstream_auth_error",
+    "plan": {
+      "chosen_function": "stock_dividend_cninfo",
+      "kwargs": {"symbol": "600519"},
+      "score": 4,
+      "multi_hits": ["stock_dividend_cninfo"]
+    },
+    "summary": "⚠️ 命中的 intent 全部取数失败（financial_indicator: ProxyError Authorization: Bearer SECRET_CANARY_ASK_7744），以下为通用路由的近似结果，未必回答了原问题｜Fallback路由命中 1 个接口，主接口 stock_dividend_cninfo",
+    "failed_intents": [
+      {
+        "module": "financial_indicator",
+        "function": "stock_financial_analysis_indicator",
+        "error": "ProxyError: Authorization: Bearer SECRET_CANARY_ASK_7744"
+      }
+    ],
+    "data": {
+      "columns": ["symbol", "dividend_per_share"],
+      "rows": [{"symbol": "600519", "dividend_per_share": 25.91}],
+      "csv": "symbol,dividend_per_share\n600519,25.91"
+    }
+  }
+}

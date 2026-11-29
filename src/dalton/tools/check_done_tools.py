@@ -1155,7 +1155,12 @@ async def _latest_run_dir(
 
 
 async def _resolve_located_run_dir(
-    backend: Any, workflow: str, run_id: str | None, thread_id: str | None
+    backend: Any,
+    workflow: str,
+    run_id: str | None,
+    thread_id: str | None,
+    *,
+    allow_terminated_manual: bool = False,
 ) -> tuple[str | None, str | None]:
     """Locate the single authoritative run directory for ``(workflow, run_id, thread_id)``
     so ``status.json``, ``journal/*.json``, and ``args.json`` all resolve from the
@@ -1165,7 +1170,13 @@ async def _resolve_located_run_dir(
     the thread's ``status.json`` files fails or hits a corrupt status record.
     """
     if isinstance(run_id, str) and run_id.strip():
-        return await _verify_explicit_run_dir(backend, workflow, run_id.strip(), thread_id)
+        return await _verify_explicit_run_dir(
+            backend,
+            workflow,
+            run_id.strip(),
+            thread_id,
+            allow_terminated_manual=allow_terminated_manual,
+        )
     if not thread_id:
         return None, None
     latest = await _latest_run_dir(backend, workflow, thread_id)
@@ -1425,12 +1436,10 @@ def _apply_run_internal_memory_decision(
     """
     if contract.get("name") != "topic-research" or not isinstance(run_args, dict):
         return contract
-    from src.dalton.capabilities import CapabilityId, effective_capabilities
-    from src.dalton.content_assembly import verify_topic_research_internal_memory_decision
-
-    active_caps = effective_capabilities()
-    if CapabilityId.RESEARCHDATA_BRIDGE in active_caps:
-        return contract
+    from src.dalton.content_assembly import (
+        verify_topic_research_guidepoint_decision,
+        verify_topic_research_internal_memory_decision,
+    )
 
     dir_thread, dir_run = _parse_run_dir_identity(run_dir)
     if not dir_thread or not dir_run:
@@ -1439,13 +1448,24 @@ def _apply_run_internal_memory_decision(
         return contract
     if run_id and dir_run != str(run_id).strip():
         return contract
-    verified = verify_topic_research_internal_memory_decision(
+    verified_internal = verify_topic_research_internal_memory_decision(
         run_args.get("internal_memory_decision"),
         short_thread_id=dir_thread,
         run_id=dir_run,
         workflow_name=str(contract.get("name") or ""),
     )
-    if verified is None or verified["run"] is not False:
+    verified_guidepoint = verify_topic_research_guidepoint_decision(
+        run_args.get("guidepoint_decision"),
+        short_thread_id=dir_thread,
+        run_id=dir_run,
+        workflow_name=str(contract.get("name") or ""),
+    )
+    skip_suffixes: list[str] = []
+    if verified_internal is not None and verified_internal["run"] is False:
+        skip_suffixes.append("/internal-memory.md")
+    if verified_guidepoint is not None and verified_guidepoint["run"] is False:
+        skip_suffixes.append("/guidepoint.md")
+    if not skip_suffixes:
         return contract
 
     pruned = dict(contract)
@@ -1458,7 +1478,10 @@ def _apply_run_internal_memory_decision(
                 for art in stage["artifacts"]
                 if not (
                     isinstance(art, dict)
-                    and str(art.get("path") or "").endswith("/internal-memory.md")
+                    and any(
+                        str(art.get("path") or "").endswith(suffix)
+                        for suffix in skip_suffixes
+                    )
                 )
             ]
             new_stages.append(stage_copy)
@@ -1505,6 +1528,9 @@ async def _collect_review_records(
     workflow: str,
     run_id: str | None,
     thread_id: str | None,
+    *,
+    allow_terminated_manual: bool = False,
+    run_ctx: _VerifiedRunContext | None = None,
 ) -> list[dict[str, Any]]:
     """Every review-labeled dispatch record of THIS run, oldest first. Any
     scan/parse failure raises ``_CannotVerify``; locating the run follows
@@ -1512,11 +1538,26 @@ async def _collect_review_records(
     if not run_id and not thread_id:
         raise _CannotVerify("缺少线程身份（thread_id 与 run_id 均未提供），无法定位本次 run")
     prefix = _thread_prefix(thread_id)
+    eff_allow_term = (
+        run_ctx.allow_terminated_manual if run_ctx is not None else allow_terminated_manual
+    )
     if run_id:
-        resolved_dir, _err = await _verify_explicit_run_dir(
-            backend, workflow, run_id.strip(), thread_id
-        )
-        target_dir = resolved_dir or f"{prefix}{run_id}"
+        rid = run_id.strip()
+        if run_ctx is not None and run_ctx.run_id == rid:
+            if run_ctx.run_dir_error:
+                raise _CannotVerify(run_ctx.run_dir_error)
+            target_dir = run_ctx.run_dir or f"{prefix}{rid}"
+        else:
+            resolved_dir, err = await _verify_explicit_run_dir(
+                backend,
+                workflow,
+                rid,
+                thread_id,
+                allow_terminated_manual=eff_allow_term,
+            )
+            if err and eff_allow_term:
+                raise _CannotVerify(err)
+            target_dir = resolved_dir or f"{prefix}{rid}"
         journals = await _glob(backend, f"{target_dir}/journal/*.json")
         if journals is None:
             raise _CannotVerify("无法扫描本次 run 的运行日志（journal）")
@@ -1543,6 +1584,9 @@ async def _find_run_review_pass(
     run_id: str | None,
     draft_path: str | None,
     thread_id: str | None = None,
+    *,
+    allow_terminated_manual: bool = False,
+    run_ctx: _VerifiedRunContext | None = None,
 ) -> tuple[bool, str]:
     """(passed, reason): the LAST review record of THIS run must be a pass,
     and its recorded draft hash must equal the CURRENT draft's hash —
@@ -1559,7 +1603,14 @@ async def _find_run_review_pass(
         run_dir = await _latest_run_dir(backend, workflow, thread_id)
         if run_dir is None:
             return False, "找不到本次 workflow 的 run 目录（无 run_id 且无 status.json），无法核对审稿"
-    records = await _collect_review_records(backend, workflow, run_id, thread_id)
+    records = await _collect_review_records(
+        backend,
+        workflow,
+        run_id,
+        thread_id,
+        allow_terminated_manual=allow_terminated_manual,
+        run_ctx=run_ctx,
+    )
     if not records:
         return False, "本次 run 的运行日志里没有任何审稿/复审记录"
     last = records[-1]
@@ -1671,10 +1722,13 @@ async def _review_pass(
     run_id: str | None,
     draft_path: str | None,
     thread_id: str | None,
+    *,
+    run_ctx: _VerifiedRunContext | None = None,
 ) -> tuple[bool, str]:
     """Route the review check: the run journal whenever a workflow run exists
     for this thread (or run_id names one) — even with ``manual`` set — and
-    the manual sidecar only when ``manual`` is set AND no run exists."""
+    the manual sidecar when ``manual`` is set AND either no run exists or
+    an explicit terminated modeling run is being continued manually."""
     if _is_manual(params) and not run_id:
         if not thread_id:
             return False, "缺少线程身份（thread_id 与 run_id 均未提供），无法确认本线程没有 workflow run"
@@ -1693,8 +1747,54 @@ async def _review_pass(
             return await _find_manual_review_pass(
                 backend, render_template(template, params), draft_path
             )
+    allow_term = (
+        run_ctx.allow_terminated_manual
+        if run_ctx is not None
+        else _allow_terminated_manual(contract["name"], params, run_id)
+    )
+    if allow_term and isinstance(run_id, str) and run_id.strip():
+        rid = run_id.strip()
+        if run_ctx is not None and run_ctx.run_id == rid:
+            if run_ctx.run_dir_error or run_ctx.run_dir is None:
+                return False, run_ctx.run_dir_error or f"找不到指定 run_id（{rid}）的已终止运行目录"
+        else:
+            rdir, err = await _verify_explicit_run_dir(
+                backend,
+                contract["name"],
+                rid,
+                thread_id,
+                allow_terminated_manual=True,
+            )
+            if err or rdir is None:
+                return False, err or f"找不到指定 run_id（{rid}）的已终止运行目录"
+        passed, reason = await _find_run_review_pass(
+            backend,
+            contract["name"],
+            run_id,
+            draft_path,
+            thread_id,
+            allow_terminated_manual=True,
+            run_ctx=run_ctx,
+        )
+        if passed:
+            return True, ""
+        template = review.get("manual_sidecar")
+        if template:
+            m_passed, m_reason = await _find_manual_review_pass(
+                backend, render_template(template, params), draft_path
+            )
+            if m_passed:
+                return True, ""
+            return False, f"{reason}；{m_reason}"
+        return False, reason
     return await _find_run_review_pass(
-        backend, contract["name"], run_id, draft_path, thread_id
+        backend,
+        contract["name"],
+        run_id,
+        draft_path,
+        thread_id,
+        allow_terminated_manual=allow_term,
+        run_ctx=run_ctx,
     )
 
 
@@ -2009,17 +2109,53 @@ async def _check_initial_coverage_structure(
         )
 
 
+@dataclass(frozen=True)
+class _VerifiedRunContext:
+    """Single verified workflow run context shared across stage & closing gates."""
+
+    workflow: str
+    run_id: str | None
+    thread_id: str | None
+    allow_terminated_manual: bool
+    run_dir: str | None = None
+    run_dir_error: str | None = None
+
+
+_MODELING_WORKFLOWS: frozenset[str] = frozenset(
+    {"company-model", "earnings-deep-update", "full-coverage"}
+)
+
+_TERMINATED_MANUAL_STATUSES: frozenset[str] = frozenset(
+    {"completed", "finished", "ok", "failed", "cancelled", "timed_out", "error"}
+)
+
+
+def _allow_terminated_manual(
+    workflow: str, params: dict[str, Any], run_id: str | None
+) -> bool:
+    """Explicit manual continuation after a terminated modeling workflow run on this thread."""
+    return bool(
+        workflow in _MODELING_WORKFLOWS
+        and isinstance(run_id, str)
+        and run_id.strip()
+        and _is_manual(params)
+    )
+
+
 async def _verify_explicit_run_dir(
     backend: Any,
     workflow: str,
     run_id: str,
     thread_id: str | None,
+    *,
+    allow_terminated_manual: bool = False,
 ) -> tuple[str | None, str | None]:
     """Locate an explicitly named ``run_id`` on this thread and verify its terminal ``status.json``.
 
     Returns ``(run_dir, None)`` when the named run exists, belongs to ``workflow``,
-    and finished with a terminal completed status; otherwise ``(None, error_message)``.
-    Never falls back to the manual window.
+    and finished with a terminal completed status (or any terminal ended status when
+    ``allow_terminated_manual=True`` for explicit manual continuation); otherwise
+    ``(None, error_message)``. Never falls back to the manual window.
     """
     rid = run_id.strip()
     if not rid or "/" in rid or "\\" in rid or ".." in rid:
@@ -2070,7 +2206,14 @@ async def _verify_explicit_run_dir(
             f"指定 run_id（{rid}）对应的工作流为 {rec_name!r}，与当前核对的 {workflow!r} 不一致。",
         )
     rec_status = str(doc.get("status") or "").strip().lower()
-    if rec_status not in ("completed", "finished", "ok"):
+    if allow_terminated_manual:
+        if rec_status not in _TERMINATED_MANUAL_STATUSES:
+            return (
+                None,
+                f"指定 run_id（{rid}）的状态为 {rec_status or '未知'!r}（非已结束终态），"
+                "运行尚未终止，无法按手动续做通过核对。",
+            )
+    elif rec_status not in ("completed", "finished", "ok"):
         return (
             None,
             f"指定 run_id（{rid}）的最终状态为 {rec_status or '未知'!r}（非 completed），"
@@ -2085,11 +2228,25 @@ async def _resolve_model_ledger_run_context(
     params: dict[str, Any],
     run_id: str | None,
     thread_id: str | None,
+    *,
+    run_ctx: _VerifiedRunContext | None = None,
 ) -> tuple[str | None, bool, list[str]]:
     """Resolve ``(expected_run_id, is_manual_path, errors)`` for ``model-verification.json`` (§3.2)."""
     if isinstance(run_id, str) and run_id.strip():
         rid = run_id.strip()
-        _run_dir, err = await _verify_explicit_run_dir(backend, workflow, rid, thread_id)
+        if run_ctx is not None and run_ctx.run_id == rid:
+            if run_ctx.run_dir_error:
+                return rid, False, [run_ctx.run_dir_error]
+            if run_ctx.run_dir is not None:
+                return rid, False, []
+        allow_term = (
+            run_ctx.allow_terminated_manual
+            if run_ctx is not None
+            else _allow_terminated_manual(workflow, params, rid)
+        )
+        _run_dir, err = await _verify_explicit_run_dir(
+            backend, workflow, rid, thread_id, allow_terminated_manual=allow_term
+        )
         if err:
             return rid, False, [err]
         return rid, False, []
@@ -2143,6 +2300,8 @@ async def _resolve_full_coverage_expected_mode(
     expected_run_id: str | None,
     thread_id: str | None,
     is_manual_path: bool,
+    *,
+    run_ctx: _VerifiedRunContext | None = None,
 ) -> tuple[str | None, list[str]]:
     """Resolve effective modeling mode (``build`` / ``update``) for ``full-coverage``.
 
@@ -2168,13 +2327,31 @@ async def _resolve_full_coverage_expected_mode(
         ]
     if not expected_run_id:
         return None, []
+    allow_term = (
+        run_ctx.allow_terminated_manual
+        if run_ctx is not None
+        else _allow_terminated_manual(workflow, params, expected_run_id)
+    )
     try:
         journals = await _locate_run_journals(
-            backend, workflow, expected_run_id, thread_id
+            backend,
+            workflow,
+            expected_run_id,
+            thread_id,
+            allow_terminated_manual=allow_term,
+            run_ctx=run_ctx,
         )
     except _CannotVerify as error:
         return None, [f"无法读取完整覆盖本次运行的建模准备记录（{error}），无法核对建模模式。"]
     if not journals:
+        if allow_term:
+            raw_mode = params.get("mode")
+            if isinstance(raw_mode, str) and raw_mode.strip().lower() in ("build", "update"):
+                return raw_mode.strip().lower(), []
+            return None, [
+                "手动续做已终止的完整覆盖运行时缺少建模准备记录（journal/建模准备.json），"
+                "请在 params 中显式传入 mode（'build' 或 'update'）以核对终态建模模式。"
+            ]
         return None, [
             "完整覆盖本次运行缺少建模准备记录（journal/建模准备.json），无法核对终态建模模式。"
         ]
@@ -2214,6 +2391,14 @@ async def _resolve_full_coverage_expected_mode(
                     (float(entry.get("recorded_at") or 0), int(entry.get("seq") or 0), entry)
                 )
     if not prep_records:
+        if allow_term:
+            raw_mode = params.get("mode")
+            if isinstance(raw_mode, str) and raw_mode.strip().lower() in ("build", "update"):
+                return raw_mode.strip().lower(), []
+            return None, [
+                "手动续做已终止的完整覆盖运行时缺少有效的「建模准备」成功派发记录，"
+                "请在 params 中显式传入 mode（'build' 或 'update'）以核对终态建模模式。"
+            ]
         return None, [
             "完整覆盖本次运行缺少有效的「建模准备」成功派发记录，无法核对终态建模模式。"
         ]
@@ -2234,10 +2419,12 @@ async def _check_model_verification_ledger(
     run_id: str | None,
     thread_id: str | None,
     since_epoch: int | None,
+    *,
+    run_ctx: _VerifiedRunContext | None = None,
 ) -> tuple[str | None, bool, str | None, list[str]]:
     """Verify ``model-verification.json`` ``run_id`` / ``manual=true`` / mode & freshness (§3.2)."""
     expected_run_id, is_manual_path, ctx_errors = await _resolve_model_ledger_run_context(
-        backend, workflow, params, run_id, thread_id
+        backend, workflow, params, run_id, thread_id, run_ctx=run_ctx
     )
     errors = list(ctx_errors)
     expected_mode, mode_errors = await _resolve_full_coverage_expected_mode(
@@ -2247,6 +2434,7 @@ async def _check_model_verification_ledger(
         expected_run_id if not ctx_errors else None,
         thread_id,
         is_manual_path,
+        run_ctx=run_ctx,
     )
     errors.extend(mode_errors)
 
@@ -2313,6 +2501,9 @@ async def _check_stages(
     run_id: str | None,
     thread_id: str | None = None,
     since_epoch: int | None = None,
+    *,
+    post_done_cleanups: list[str] | None = None,
+    run_ctx: _VerifiedRunContext | None = None,
 ) -> tuple[list[str], list[str], str | None, dict[str, str]]:
     """(missing, warnings, draft, resolved): ``resolved`` maps each artifact's
     template-rendered path to the concrete file the stage check judged, for
@@ -2359,6 +2550,7 @@ async def _check_stages(
                     run_id,
                     thread_id,
                     since_epoch,
+                    run_ctx=run_ctx,
                 )
             )
             missing.extend(ledger_errors)
@@ -2382,6 +2574,20 @@ async def _check_stages(
                     command = f"{command} --expected-run-id {shlex.quote(ledger_expected_run_id)}"
                 elif ledger_is_manual and "--manual" not in command:
                     command = f"{command} --manual"
+                if post_done_cleanups is not None and stage_ledger_path is not None:
+                    ws_arg = str(params.get("workspace_dir") or ".").strip() or "."
+                    rdir_arg = posixpath.dirname(posixpath.dirname(stage_ledger_path)) or "."
+                    cleanup_cmd = (
+                        "python3 .agents/skills/dalton-model/scripts/model_edit.py cleanup"
+                        f" --workspace-dir {shlex.quote(ws_arg)}"
+                        f" --research-dir {shlex.quote(rdir_arg)}"
+                    )
+                    if ledger_expected_run_id:
+                        cleanup_cmd = f"{cleanup_cmd} --expected-run-id {shlex.quote(ledger_expected_run_id)}"
+                    elif ledger_is_manual:
+                        cleanup_cmd = f"{cleanup_cmd} --manual"
+                    if cleanup_cmd not in post_done_cleanups:
+                        post_done_cleanups.append(cleanup_cmd)
             result = await _run_command(backend, command)
             if result is None:
                 missing.append(
@@ -2406,7 +2612,14 @@ async def _check_stages(
         if review:
             try:
                 passed, reason = await _review_pass(
-                    backend, contract, review, params, run_id, draft_path, thread_id
+                    backend,
+                    contract,
+                    review,
+                    params,
+                    run_id,
+                    draft_path,
+                    thread_id,
+                    run_ctx=run_ctx,
                 )
             except _CannotVerify as error:
                 missing.append(
@@ -2497,6 +2710,8 @@ async def _closing_since(
     run_id: str | None,
     thread_id: str | None,
     conversation_run_id: str | None = None,
+    *,
+    run_ctx: _VerifiedRunContext | None = None,
 ) -> tuple[datetime, list[str]]:
     """The closing checks' freshness window and any gap from fixing it.
 
@@ -2508,9 +2723,19 @@ async def _closing_since(
     manual window as the best-effort floor the remaining checks still run
     against.
     """
+    allow_term = (
+        run_ctx.allow_terminated_manual
+        if run_ctx is not None
+        else _allow_terminated_manual(workflow, params, run_id)
+    )
     try:
         _files, run_start = await _collect_run_dispatch_files(
-            backend, workflow, run_id, thread_id
+            backend,
+            workflow,
+            run_id,
+            thread_id,
+            allow_terminated_manual=allow_term,
+            run_ctx=run_ctx,
         )
     except _CannotVerify as error:
         manual_epoch, gap = await _manual_window_or_gap(
@@ -2542,6 +2767,7 @@ async def _check_closing(
     since: datetime | None = None,
     since_gaps: list[str] | None = None,
     resolved: dict[str, str] | None = None,
+    run_ctx: _VerifiedRunContext | None = None,
 ) -> tuple[list[str], list[str], str]:
     missing: list[str] = []
     warnings: list[str] = []
@@ -2549,7 +2775,13 @@ async def _check_closing(
     closing = contract.get("closing") or {}
     if since is None:
         since, since_gaps = await _closing_since(
-            backend, contract["name"], params, run_id, thread_id, conversation_run_id
+            backend,
+            contract["name"],
+            params,
+            run_id,
+            thread_id,
+            conversation_run_id,
+            run_ctx=run_ctx,
         )
     missing.extend(since_gaps or [])
     since_label = since.date().isoformat()
@@ -2838,6 +3070,7 @@ async def _check_closing(
             thread_id,
             conversation_run_id,
             resolved=resolved_map,
+            run_ctx=run_ctx,
         )
         for gap in gaps:
             (missing if required else warnings).append(gap)
@@ -2856,6 +3089,7 @@ async def _check_closing(
                 workspace_id=workspace_id,
                 closing_trigger_kinds=triggers,
                 resolved=resolved_map,
+                run_ctx=run_ctx,
             )
         )
 
@@ -2878,6 +3112,9 @@ async def _locate_run_journals(
     workflow: str,
     run_id: str | None,
     thread_id: str | None,
+    *,
+    allow_terminated_manual: bool = False,
+    run_ctx: _VerifiedRunContext | None = None,
 ) -> list[str] | None:
     """This workflow's run journal files; ``None`` when no same-name run
     exists (the manual path). An explicit ``run_id`` MUST locate this thread's
@@ -2886,18 +3123,35 @@ async def _locate_run_journals(
     or explicitly named run cannot be verified."""
     if not run_id and not thread_id:
         return None
+    eff_allow_term = (
+        run_ctx.allow_terminated_manual if run_ctx is not None else allow_terminated_manual
+    )
     if isinstance(run_id, str) and run_id.strip():
-        run_dir, err = await _verify_explicit_run_dir(
-            backend, workflow, run_id.strip(), thread_id
-        )
-        if err or run_dir is None:
-            raise _CannotVerify(err or f"找不到指定 run_id（{run_id}）的运行目录")
+        rid = run_id.strip()
+        if run_ctx is not None and run_ctx.run_id == rid:
+            if run_ctx.run_dir_error or run_ctx.run_dir is None:
+                raise _CannotVerify(
+                    run_ctx.run_dir_error or f"找不到指定 run_id（{rid}）的运行目录"
+                )
+            run_dir = run_ctx.run_dir
+        else:
+            run_dir, err = await _verify_explicit_run_dir(
+                backend,
+                workflow,
+                rid,
+                thread_id,
+                allow_terminated_manual=eff_allow_term,
+            )
+            if err or run_dir is None:
+                raise _CannotVerify(err or f"找不到指定 run_id（{run_id}）的运行目录")
         journals = await _glob(backend, f"{run_dir}/journal/*.json")
         if journals is None:
             raise _CannotVerify("无法扫描本次 run 的运行日志（journal）")
         if not journals:
+            if eff_allow_term:
+                return []
             raise _CannotVerify(
-                f"指定 run_id（{run_id.strip()}）的运行目录（{run_dir}）缺少运行日志（journal），不得退回手动窗口"
+                f"指定 run_id（{rid}）的运行目录（{run_dir}）缺少运行日志（journal），不得退回手动窗口"
             )
         return journals
     run_dir = await _latest_run_dir(backend, workflow, thread_id)
@@ -2916,13 +3170,23 @@ async def _collect_run_dispatch_files(
     workflow: str,
     run_id: str | None,
     thread_id: str | None,
+    *,
+    allow_terminated_manual: bool = False,
+    run_ctx: _VerifiedRunContext | None = None,
 ) -> tuple[list[str] | None, float | None]:
     """(files, run_start): every file path this run's dispatches reported
     writing, as the dispatches themselves spelled them (``files`` entries; the
     evidence child's ``path|sha256`` strings included), plus the run's start
     (the earliest journal ``recorded_at``). ``(None, None)`` when this
     workflow has no run on the thread — the manual path."""
-    journals = await _locate_run_journals(backend, workflow, run_id, thread_id)
+    journals = await _locate_run_journals(
+        backend,
+        workflow,
+        run_id,
+        thread_id,
+        allow_terminated_manual=allow_terminated_manual,
+        run_ctx=run_ctx,
+    )
     if not journals:
         return None, None
 
@@ -3185,6 +3449,9 @@ async def _last_review_pass_sha256(
     workflow: str,
     run_id: str | None,
     thread_id: str | None,
+    *,
+    allow_terminated_manual: bool = False,
+    run_ctx: _VerifiedRunContext | None = None,
 ) -> tuple[bool, str | None]:
     """(found_run, sha): whether a same-name run exists, and its last PASSING
     review record's ``draft_sha256`` (None when the run has no pass record).
@@ -3192,7 +3459,14 @@ async def _last_review_pass_sha256(
     whose unfinished-run refusal would let a neighbour workflow's crashed run
     fail this lookup. Raises ``_CannotVerify`` when a located run cannot be
     scanned."""
-    journals = await _locate_run_journals(backend, workflow, run_id, thread_id)
+    journals = await _locate_run_journals(
+        backend,
+        workflow,
+        run_id,
+        thread_id,
+        allow_terminated_manual=allow_terminated_manual,
+        run_ctx=run_ctx,
+    )
     if journals is None:
         return False, None
     for entry in reversed(await _review_records_from_journals(backend, journals)):
@@ -3221,6 +3495,8 @@ async def _check_language_record(
     workflow: str,
     run_id: str | None,
     thread_id: str | None,
+    allow_terminated_manual: bool = False,
+    run_ctx: _VerifiedRunContext | None = None,
 ) -> str:
     """``''`` when ``path``'s ``<path>.language.json`` carries rounds 1 and 2
     with the LAST round-2 hash equal to the CURRENT file's hash (or, when
@@ -3267,7 +3543,12 @@ async def _check_language_record(
     if accept_review_sha:
         try:
             found_run, review_sha = await _last_review_pass_sha256(
-                backend, workflow, run_id, thread_id
+                backend,
+                workflow,
+                run_id,
+                thread_id,
+                allow_terminated_manual=allow_terminated_manual,
+                run_ctx=run_ctx,
             )
         except _CannotVerify as error:
             return (
@@ -3408,6 +3689,7 @@ async def _check_language_review(
     conversation_run_id: str | None = None,
     *,
     resolved: dict[str, str] | None = None,
+    run_ctx: _VerifiedRunContext | None = None,
 ) -> list[str]:
     """Every formal deliverable this run wrote owes two language-review rounds:
     the contract's declared draft and notes — ``fresh_this_run`` ones only
@@ -3440,9 +3722,19 @@ async def _check_language_review(
 
     # 0. The run's window first — every target below must be this run's
     # writing, a reused note's old records included.
+    allow_term = (
+        run_ctx.allow_terminated_manual
+        if run_ctx is not None
+        else _allow_terminated_manual(contract["name"], params, run_id)
+    )
     try:
         run_files, run_start = await _collect_run_dispatch_files(
-            backend, contract["name"], run_id, thread_id
+            backend,
+            contract["name"],
+            run_id,
+            thread_id,
+            allow_terminated_manual=allow_term,
+            run_ctx=run_ctx,
         )
     except _CannotVerify as error:
         return [f"本次运行写入的正式产物无法核对（{error}），请重试。"]
@@ -3524,6 +3816,8 @@ async def _check_language_review(
             workflow=contract["name"],
             run_id=run_id,
             thread_id=thread_id,
+            allow_terminated_manual=allow_term,
+            run_ctx=run_ctx,
         )
         if gap:
             gaps.append(gap)
@@ -3592,6 +3886,7 @@ async def _check_push_draft(
     workspace_id: str | None = None,
     closing_trigger_kinds: list[str] | None = None,
     resolved: dict[str, str] | None = None,
+    run_ctx: _VerifiedRunContext | None = None,
 ) -> list[str]:
     """Check ``closing.push_draft``: file existence, written in the current
     round (mtime >= run/thread start epoch - 5s tolerance, fail-closed when
@@ -3629,7 +3924,32 @@ async def _check_push_draft(
             "内容定稿后再调用 `check_language(round=2)`。"
         ]
 
-    since_epoch = await _push_draft_since_epoch(conversation_run_id, thread_id)
+    allow_term = (
+        run_ctx.allow_terminated_manual
+        if run_ctx is not None
+        else _allow_terminated_manual(contract["name"], params, run_id)
+    )
+    if contract["name"] == "earnings-deep-update" and allow_term:
+        try:
+            _run_files, run_start = await _collect_run_dispatch_files(
+                backend,
+                contract["name"],
+                run_id,
+                thread_id,
+                allow_terminated_manual=True,
+                run_ctx=run_ctx,
+            )
+        except _CannotVerify as error:
+            return [
+                f"无法读取已核实运行（{run_id}）的时间窗口（{error}），"
+                f"无法核对推送稿 {path} 是否为本次运行写入，请重试。"
+            ]
+        if run_start is not None:
+            since_epoch: int | None = int(run_start)
+        else:
+            since_epoch = await _push_draft_since_epoch(conversation_run_id, thread_id)
+    else:
+        since_epoch = await _push_draft_since_epoch(conversation_run_id, thread_id)
     if since_epoch is None:
         return [
             f"无法读取本轮运行开始时间（run_id 与 thread_id 均未读到开始时间），"
@@ -3654,6 +3974,8 @@ async def _check_push_draft(
         workflow=contract["name"],
         run_id=run_id,
         thread_id=thread_id,
+        allow_terminated_manual=allow_term,
+        run_ctx=run_ctx,
     )
     return [gap] if gap else []
 
@@ -4426,17 +4748,31 @@ async def run_check_done(
         # the run's own ``args.json`` so the caller's original params (which
         # may omit as_of or say "latest") still find the run's artifacts —
         # never recomputed here, the run's record is the truth.
+        shared_run_ctx: _VerifiedRunContext | None = None
         if backend is not None and isinstance(params, dict):
             located_run_dir: str | None = None
             run_dir_err: str | None = None
             run_args: dict[str, Any] | None = None
             args_err: str | None = None
+            allow_term = _allow_terminated_manual(workflow, params, run_id)
             try:
                 located_run_dir, run_dir_err = await _resolve_located_run_dir(
-                    backend, workflow, run_id, thread_id
+                    backend,
+                    workflow,
+                    run_id,
+                    thread_id,
+                    allow_terminated_manual=allow_term,
                 )
             except _CannotVerify as exc:
                 run_dir_err = str(exc)
+            shared_run_ctx = _VerifiedRunContext(
+                workflow=workflow,
+                run_id=run_id.strip() if isinstance(run_id, str) and run_id.strip() else None,
+                thread_id=thread_id,
+                allow_terminated_manual=allow_term,
+                run_dir=located_run_dir,
+                run_dir_error=run_dir_err,
+            )
             if located_run_dir is not None:
                 run_args, args_err = await _read_run_args_checked(
                     backend, located_run_dir
@@ -4554,8 +4890,15 @@ async def run_check_done(
         # checks, so a variant accepted by mtime is the same run the verdict
         # window counts.
         since, since_gaps = await _closing_since(
-            backend, contract["name"], params, run_id, thread_id, conversation_run_id
+            backend,
+            contract["name"],
+            params,
+            run_id,
+            thread_id,
+            conversation_run_id,
+            run_ctx=shared_run_ctx,
         )
+        post_done_cleanups: list[str] = []
         stage_missing, stage_warnings, _draft, resolved = await _check_stages(
             contract,
             params,
@@ -4563,6 +4906,8 @@ async def run_check_done(
             run_id,
             thread_id,
             since_epoch=int(since.timestamp()),
+            post_done_cleanups=post_done_cleanups,
+            run_ctx=shared_run_ctx,
         )
         missing.extend(stage_missing)
         warnings.extend(stage_warnings)
@@ -4578,10 +4923,24 @@ async def run_check_done(
             since=since,
             since_gaps=since_gaps,
             resolved=resolved,
+            run_ctx=shared_run_ctx,
         )
         missing.extend(close_missing)
         warnings.extend(close_warnings)
         checked["since"] = since_label
+        # Clean up this round's intermediate/temp modeling artifacts ONLY AFTER
+        # every stage, ledger, verify-done, knowledge registration, and closing
+        # gate has passed (done == True).
+        if not missing and post_done_cleanups:
+            for cleanup_cmd in post_done_cleanups:
+                try:
+                    await _run_command(backend, cleanup_cmd)
+                except Exception as cleanup_err:
+                    logger.debug(
+                        "post-check_done modeling cleanup skipped",
+                        workflow=workflow,
+                        error=str(cleanup_err),
+                    )
     except ContractError:
         missing.append(f"{workflow} 尚未定义完成契约")
     except Exception as error:

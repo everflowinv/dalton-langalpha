@@ -1,0 +1,78 @@
+{
+  "record_search_raw": {
+    "message": "success",
+    "data": {
+      "has_more": false,
+      "records": [
+        {
+          "meeting_record_id": "mr_001",
+          "record_file_id": "9000012345",
+          "file_type": "VIDEO",
+          "subject": "Q3 Industry Channel Check",
+          "meeting_start_time": "2026-11-20T09:00:00+08:00",
+          "record_start_time": "2026-11-20T09:01:00+08:00",
+          "record_end_time": "2026-11-20T10:00:00+08:00",
+          "duration_seconds": 3540,
+          "has_smart_minutes": true,
+          "has_transcript_content": true,
+          "secret_internal_url": "https://internal.example.invalid/download?token=LEAK_ME",
+          "host_email": "redacted@example.invalid",
+          "extra_unwhitelisted_field": "must_be_stripped"
+        }
+      ]
+    }
+  },
+  "record_content_minutes_raw": {
+    "message": "success",
+    "data": {
+      "meeting_minute": {
+        "minute": "## Summary\nDemand remained resilient across cloud workloads.",
+        "todos": [
+          {
+            "content": "Follow up on Q4 capex guidance",
+            "executor_list": [
+              {"nick": "AnalystA", "avatar_url": "https://cdn.example.invalid/a.png"},
+              {"nick": "AnalystB"}
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "record_content_todos_raw": {
+    "message": "success",
+    "data": {
+      "todos": [
+        {
+          "content": "Update channel check model",
+          "executor_list": [{"nick": "AnalystC", "avatar_url": "https://cdn.example.invalid/c.png"}]
+        }
+      ]
+    }
+  },
+  "record_content_transcript_raw": {
+    "message": "success",
+    "data": {
+      "more": true,
+      "minutes": {
+        "paragraphs": [
+          {
+            "pid": "10",
+            "speaker": {"nick": "Speaker1", "avatar_url": "https://cdn.example.invalid/s1.png"},
+            "sentences": [{"text": "Revenue grew 22% YoY."}]
+          },
+          {
+            "pid": "11",
+            "speaker": {"nick": "Speaker2", "avatar_url": "https://cdn.example.invalid/s2.png"},
+            "sentences": [{"text": "Gross margin expanded 150 bps."}]
+          }
+        ]
+      }
+    }
+  },
+  "record_content_business_error_raw": {
+    "code": 50001,
+    "message": "permission denied",
+    "data": {"detail": "internal error should not be treated as ok"}
+  }
+}

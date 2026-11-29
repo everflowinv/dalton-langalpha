@@ -598,6 +598,11 @@ ALLOWED_HOOKS=(
   # Modeling v2 P0-b: per-workspace exclusive modeling lock at RunWorkflow / WorkflowDriver
   # entry for company-model, earnings-deep-update (with model_path), and full-coverage.
   "modeling-lock"
+  # Modeling v2 P0-b: deterministic host-side candidate disk probe (no LLM dispatch),
+  # canonical child dispatch error classification, and pre-dispatch subagent quota fallback.
+  "modeling-probe"
+  "modeling-error-class"
+  "subagent-quota-fallback"
   # Personal calendar & mail integrations Batch 1 (r1): START/HTTP/Fork purge gates,
   # FOR SHARE dual-generation writeback fences (replay, search, transcripts), closed-range
   # search guard & truncate/fork clipping, startup purge resume, and callback query redaction.
@@ -617,6 +622,10 @@ ALLOWED_HOOKS=(
   # and ordinary Drive files retain long history instead of 7-day single-step undo.
   "widget-ssr-off"
   "drive-long-history"
+  # Research-host Batch 4: record real dalton_sec / dalton_macro stdio tool call outcomes
+  # (success, failure, timeout) across mcp_client_runtime, ProvenanceMiddleware, trace.py,
+  # and command settle separately from data-map probes.
+  "public-stdio-metrics"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

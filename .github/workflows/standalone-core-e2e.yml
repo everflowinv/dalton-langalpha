@@ -20,6 +20,7 @@ on:
       - "scripts/configure.sh"
       - "scripts/docker_entrypoint.sh"
       - "scripts/standalone/**"
+      - "scripts/dalton/ci/**"
       - "scripts/dalton/Dockerfile.dalton"
       - "scripts/dalton/Dockerfile.postgres"
       - "scripts/dalton/docker_entrypoint_dalton.sh"
@@ -53,6 +54,10 @@ jobs:
     name: Clean Linux Standalone Core E2E
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      # Shared private 0600 sidecar file (outside /tmp/standalone-artifacts) where
+      # every test step appends runtime-generated one-time tokens for pre-upload scanning.
+      STANDALONE_RUNTIME_SECRETS_FILE: /tmp/dalton-ci-runtime-secrets.jsonl
 
     steps:
       - name: Checkout repository
@@ -62,15 +67,25 @@ jobs:
 
       - name: Free runner disk space
         run: |
-          df -h
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/local/lib/android \
-            /opt/ghc \
-            /opt/hostedtoolcache/CodeQL \
-            /usr/local/share/boost
-          docker system prune -af --volumes || true
-          df -h
+          set -euo pipefail
+          mkdir -p /tmp/standalone-artifacts
+          DISK_LOG="/tmp/standalone-artifacts/runner-disk-prep.txt"
+          prep_start="$(date +%s)"
+          {
+            echo "=== disk before ==="
+            df -h
+            sudo rm -rf \
+              /usr/share/dotnet \
+              /usr/local/lib/android \
+              /opt/ghc \
+              /opt/hostedtoolcache/CodeQL \
+              /usr/local/share/boost
+            docker system prune -af --volumes || true
+            echo "=== disk after ==="
+            df -h
+          } > "${DISK_LOG}" 2>&1
+          prep_elapsed=$(( $(date +%s) - prep_start ))
+          echo "[ci] PASS free runner disk space (elapsed=${prep_elapsed}s, log=$(basename "${DISK_LOG}"))"
 
       - name: Package, verify, build, and start-check customer release tarball
         env:
@@ -78,61 +93,127 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/standalone-artifacts
+          CUSTOMER_PKG_LOG="/tmp/standalone-artifacts/customer-package.txt"
+          : > "${CUSTOMER_PKG_LOG}"
           COMMIT_SHA="$(git rev-parse HEAD)"
           EXPECTED_TOP_DIR="dalton-core-${COMMIT_SHA:0:9}"
-          bash scripts/standalone/package_release.sh \
-            --ref HEAD \
-            --tar /tmp/dalton-core-customer.tar.gz \
-            --report /tmp/standalone-artifacts/release-scan-report.txt
-          python3 scripts/standalone/verify_release_tarball.py \
-            --expected-top-dir "${EXPECTED_TOP_DIR}" \
-            /tmp/dalton-core-customer.tar.gz
-          mkdir -p /tmp/dalton-core-customer-dist
-          tar -xzf /tmp/dalton-core-customer.tar.gz --strip-components=1 -C /tmp/dalton-core-customer-dist
+          pkg_start="$(date +%s)"
+          set +e
+          {
+            bash scripts/standalone/package_release.sh \
+              --ref HEAD \
+              --tar /tmp/dalton-core-customer.tar.gz \
+              --report /tmp/standalone-artifacts/release-scan-report.txt
+            python3 scripts/standalone/verify_release_tarball.py \
+              --expected-top-dir "${EXPECTED_TOP_DIR}" \
+              /tmp/dalton-core-customer.tar.gz
+            mkdir -p /tmp/dalton-core-customer-dist
+            tar -xzf /tmp/dalton-core-customer.tar.gz --strip-components=1 -C /tmp/dalton-core-customer-dist
+          } >> "${CUSTOMER_PKG_LOG}" 2>&1
+          pkg_rc=$?
+          set -e
+          pkg_elapsed=$(( $(date +%s) - pkg_start ))
+          if [[ "${pkg_rc}" -ne 0 ]]; then
+            echo "[customer-smoke] FAIL package/verify (exit=${pkg_rc}, elapsed=${pkg_elapsed}s, log=$(basename "${CUSTOMER_PKG_LOG}"))" >&2
+            exit "${pkg_rc}"
+          fi
+          echo "[customer-smoke] PASS package/verify (elapsed=${pkg_elapsed}s, log=$(basename "${CUSTOMER_PKG_LOG}"))"
           test -f /tmp/dalton-core-customer-dist/docker-compose.core.yml
           test -f /tmp/dalton-core-customer-dist/.release_git_sha
           test ! -e /tmp/dalton-core-customer-dist/docker-compose.ci.yml
           test ! -e /tmp/dalton-core-customer-dist/tests/standalone
           (
             cd /tmp/dalton-core-customer-dist
-            bash scripts/standalone/init.sh --non-interactive --domain localhost --skip-sandbox-build
             PROJECT_NAME="dalton-customer-smoke"
+            CUSTOMER_INIT_LOG="/tmp/standalone-artifacts/customer-init.txt"
+            CUSTOMER_BUILD_LOG="/tmp/standalone-artifacts/compose-build-customer-smoke.txt"
+            CUSTOMER_UP_LOG="/tmp/standalone-artifacts/compose-up-customer-smoke.txt"
+            CUSTOMER_COMPOSE_LOG="/tmp/standalone-artifacts/compose-logs-customer-smoke.txt"
+            CUSTOMER_SMOKE_LOG="/tmp/standalone-artifacts/check-output-customer-smoke.txt"
+            init_start="$(date +%s)"
+            set +e
+            bash scripts/standalone/init.sh --non-interactive --domain localhost --skip-sandbox-build > "${CUSTOMER_INIT_LOG}" 2>&1
+            init_rc=$?
+            set -e
+            init_elapsed=$(( $(date +%s) - init_start ))
+            if [[ "${init_rc}" -ne 0 ]]; then
+              echo "[customer-smoke] FAIL init (exit=${init_rc}, elapsed=${init_elapsed}s, log=$(basename "${CUSTOMER_INIT_LOG}"))" >&2
+              exit "${init_rc}"
+            fi
+            echo "[customer-smoke] PASS init (elapsed=${init_elapsed}s, log=$(basename "${CUSTOMER_INIT_LOG}"))"
             BUILD_GIT_SHA="$(cat .release_git_sha)"
             export BUILD_GIT_SHA
             export BUILD_GIT_DIRTY="false"
+            collect_customer_logs() {
+              {
+                echo "=== docker compose ps (customer-smoke) ==="
+                docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env ps -a || true
+                echo ""
+                echo "=== docker compose logs (customer-smoke) ==="
+                docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env logs --no-color --timestamps --tail=200 || true
+              } > "${CUSTOMER_COMPOSE_LOG}" 2>&1 || true
+              echo "[customer-smoke] Saved compose diagnostics to $(basename "${CUSTOMER_COMPOSE_LOG}")"
+            }
             cleanup_customer_stack() {
-              docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env ps -a || true
-              docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env logs --tail=200 backend migrate || true
-              docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env down -v --remove-orphans || true
+              collect_customer_logs
+              {
+                echo ""
+                echo "=== docker compose down (customer-smoke) ==="
+                docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env down -v --remove-orphans || true
+              } >> "${CUSTOMER_COMPOSE_LOG}" 2>&1 || true
             }
             trap cleanup_customer_stack EXIT
+            build_start="$(date +%s)"
+            set +e
             env -u VITE_DALTON_AUTH docker compose \
               -p "${PROJECT_NAME}" \
               -f docker-compose.yml \
               -f docker-compose.core.yml \
               --env-file .env \
-              build --build-arg INSTALL_BROWSER_CRAWLER=false
+              build --build-arg INSTALL_BROWSER_CRAWLER=false > "${CUSTOMER_BUILD_LOG}" 2>&1
+            build_rc=$?
+            set -e
+            build_elapsed=$(( $(date +%s) - build_start ))
+            if [[ "${build_rc}" -ne 0 ]]; then
+              echo "[customer-smoke] FAIL compose build (exit=${build_rc}, elapsed=${build_elapsed}s, log=$(basename "${CUSTOMER_BUILD_LOG}"))" >&2
+              exit "${build_rc}"
+            fi
+            echo "[customer-smoke] PASS compose build (elapsed=${build_elapsed}s, log=$(basename "${CUSTOMER_BUILD_LOG}"))"
+            up_start="$(date +%s)"
+            set +e
             docker compose \
               -p "${PROJECT_NAME}" \
               -f docker-compose.yml \
               -f docker-compose.core.yml \
               --env-file .env \
-              up -d
+              up -d > "${CUSTOMER_UP_LOG}" 2>&1
+            up_rc=$?
+            set -e
+            up_elapsed=$(( $(date +%s) - up_start ))
+            if [[ "${up_rc}" -ne 0 ]]; then
+              echo "[customer-smoke] FAIL compose up (exit=${up_rc}, elapsed=${up_elapsed}s, log=$(basename "${CUSTOMER_UP_LOG}"))" >&2
+              exit "${up_rc}"
+            fi
+            echo "[customer-smoke] PASS compose up (elapsed=${up_elapsed}s, log=$(basename "${CUSTOMER_UP_LOG}"))"
             for i in $(seq 1 60); do
               if docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env exec -T backend curl -sf http://127.0.0.1:8000/health >/dev/null 2>&1 \
                 && curl -sf http://127.0.0.1:8088/api/v1/dalton/bootstrap/status >/dev/null 2>&1; then
                 break
               fi
               if [[ "$i" -eq 60 ]]; then
-                docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env ps -a || true
-                docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env logs --tail=100 || true
+                collect_customer_logs
+                echo "[customer-smoke] FAIL readiness check (log=$(basename "${CUSTOMER_COMPOSE_LOG}"))" >&2
                 exit 1
               fi
               sleep 2
             done
-            python3 - <<'PY'
+            smoke_start="$(date +%s)"
+            set +e
+            python3 - >"${CUSTOMER_SMOKE_LOG}" 2>&1 <<'PY'
           import json
+          import os
           from pathlib import Path
+          import re
           import secrets
           from urllib.error import HTTPError
           from urllib.request import Request, urlopen
@@ -148,10 +229,22 @@ jobs:
               r = Request(f"{base}{path}", data=data, headers=hdrs, method=method)
               try:
                   with urlopen(r, timeout=20) as resp:
-                      return resp.status, json.loads(resp.read().decode("utf-8"))
+                      set_cookies = resp.headers.get_all("Set-Cookie") or []
+                      return resp.status, json.loads(resp.read().decode("utf-8")), set_cookies
               except HTTPError as err:
                   raw = err.read().decode("utf-8", errors="replace")
-                  return err.code, raw
+                  set_cookies = (err.headers.get_all("Set-Cookie") or []) if err.headers is not None else []
+                  return err.code, raw, set_cookies
+
+          def extract_cookie_values(set_cookies, cookie_name: str):
+              pat = re.compile(rf"(?:^|,\s*){re.escape(cookie_name)}=([^;\s,]+)")
+              values = []
+              for header_val in set_cookies or []:
+                  for match in pat.findall(str(header_val)):
+                      val = match.strip()
+                      if val and val not in values:
+                          values.append(val)
+              return values
 
           def read_env_key(env_path: Path, target: str) -> str:
               for raw_line in env_path.read_text(encoding="utf-8").splitlines():
@@ -172,19 +265,36 @@ jobs:
               return ""
 
           # 1. Confirm unauthenticated /dalton/capabilities is rejected (401)
-          unauth_status, _ = req("GET", "/api/v1/dalton/capabilities")
+          unauth_status, _, _ = req("GET", "/api/v1/dalton/capabilities")
           assert unauth_status == 401, f"Expected 401 for unauthenticated /dalton/capabilities, got {unauth_status}"
 
           # 2. Confirm fresh install requires first-admin bootstrap
-          boot_status, boot_info = req("GET", "/api/v1/dalton/bootstrap/status")
+          boot_status, boot_info, _ = req("GET", "/api/v1/dalton/bootstrap/status")
           assert boot_status == 200 and isinstance(boot_info, dict) and boot_info.get("needs_bootstrap") is True, (
-              f"Expected needs_bootstrap=true, got {boot_status} {boot_info!r}"
+              f"Expected needs_bootstrap=true, got {boot_status}"
           )
 
           # 3. Bootstrap first admin through the normal local-auth onboarding flow
+          def record_runtime_secret(label: str, value: str) -> None:
+              cleaned = (value or "").strip()
+              rt_path = (os.environ.get("STANDALONE_RUNTIME_SECRETS_FILE") or "").strip()
+              if not cleaned or not rt_path:
+                  return
+              fd = os.open(rt_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+              try:
+                  os.fchmod(fd, 0o600)
+                  fh = os.fdopen(fd, "w", encoding="utf-8")
+              except BaseException:
+                  os.close(fd)
+                  raise
+              with fh:
+                  fh.write(json.dumps({"label": label, "value": cleaned}, ensure_ascii=False) + "\n")
+
           bootstrap_token = read_env_key(Path(".env"), "BOOTSTRAP_SETUP_TOKEN")
           assert bootstrap_token, "BOOTSTRAP_SETUP_TOKEN missing from .env"
-          admin_status, admin_body = req(
+          smoke_password = f"SmokeAdmin!{secrets.token_hex(8)}"
+          record_runtime_secret("CUSTOMER_SMOKE_ADMIN_PASSWORD", smoke_password)
+          admin_status, admin_body, admin_set_cookies = req(
               "POST",
               "/api/v1/dalton/bootstrap/admin",
               body={
@@ -192,17 +302,22 @@ jobs:
                   "email": f"smoke-admin-{secrets.token_hex(4)}@core.local",
                   "username": "smoke_admin",
                   "name": "Smoke Admin",
-                  "password": f"SmokeAdmin!{secrets.token_hex(8)}",
+                  "password": smoke_password,
               },
           )
+          refresh_cookies = extract_cookie_values(admin_set_cookies, "dalton_refresh_token")
+          for refresh_cookie_val in refresh_cookies:
+              record_runtime_secret("CUSTOMER_SMOKE_REFRESH_COOKIE", refresh_cookie_val)
+          access_token = str(admin_body.get("access_token") or "") if isinstance(admin_body, dict) else ""
+          record_runtime_secret("CUSTOMER_SMOKE_ACCESS_TOKEN", access_token)
           assert admin_status == 201 and isinstance(admin_body, dict), (
               f"First-admin bootstrap failed: HTTP {admin_status}"
           )
-          access_token = str(admin_body.get("access_token") or "")
           assert access_token, "Bootstrap response missing access_token"
+          assert refresh_cookies, "Bootstrap response missing dalton_refresh_token Set-Cookie"
 
           # 4. Read /dalton/capabilities with the authenticated Bearer session
-          cap_status, cap_body = req(
+          cap_status, cap_body, _ = req(
               "GET",
               "/api/v1/dalton/capabilities",
               headers={"Authorization": f"Bearer {access_token}"},
@@ -213,44 +328,96 @@ jobs:
           assert cap_body.get("profile") == "core", f"Expected profile='core', got {cap_body.get('profile')!r}"
           print("[customer-smoke] Customer release tarball built and passed authenticated capabilities check.")
           PY
+            smoke_rc=$?
+            set -e
+            smoke_elapsed=$(( $(date +%s) - smoke_start ))
+            if [[ "${smoke_rc}" -ne 0 ]]; then
+              echo "[customer-smoke] FAIL (exit=${smoke_rc}, elapsed=${smoke_elapsed}s, log=$(basename "${CUSTOMER_SMOKE_LOG}"))" >&2
+              exit "${smoke_rc}"
+            fi
+            echo "[customer-smoke] PASS (elapsed=${smoke_elapsed}s, log=$(basename "${CUSTOMER_SMOKE_LOG}"))"
           )
 
       - name: Package, verify, and extract CI test tarball (with CI harness)
         run: |
+          set -euo pipefail
+          mkdir -p /tmp/standalone-artifacts
+          CI_PKG_LOG="/tmp/standalone-artifacts/ci-package.txt"
+          : > "${CI_PKG_LOG}"
           COMMIT_SHA="$(git rev-parse HEAD)"
           EXPECTED_TOP_DIR="dalton-core-${COMMIT_SHA:0:9}"
-          bash scripts/standalone/package_release.sh \
-            --ref HEAD \
-            --include-ci \
-            --tar /tmp/dalton-core-ci-test.tar.gz
-          python3 scripts/standalone/verify_release_tarball.py \
-            --expected-top-dir "${EXPECTED_TOP_DIR}" \
-            --include-ci \
-            /tmp/dalton-core-ci-test.tar.gz
-          mkdir -p /tmp/dalton-core-dist
-          tar -xzf /tmp/dalton-core-ci-test.tar.gz --strip-components=1 -C /tmp/dalton-core-dist
+          pkg_start="$(date +%s)"
+          set +e
+          {
+            bash scripts/standalone/package_release.sh \
+              --ref HEAD \
+              --include-ci \
+              --tar /tmp/dalton-core-ci-test.tar.gz
+            python3 scripts/standalone/verify_release_tarball.py \
+              --expected-top-dir "${EXPECTED_TOP_DIR}" \
+              --include-ci \
+              /tmp/dalton-core-ci-test.tar.gz
+            mkdir -p /tmp/dalton-core-dist
+            tar -xzf /tmp/dalton-core-ci-test.tar.gz --strip-components=1 -C /tmp/dalton-core-dist
+          } >> "${CI_PKG_LOG}" 2>&1
+          pkg_rc=$?
+          set -e
+          pkg_elapsed=$(( $(date +%s) - pkg_start ))
+          if [[ "${pkg_rc}" -ne 0 ]]; then
+            echo "[ci-package] FAIL (exit=${pkg_rc}, elapsed=${pkg_elapsed}s, log=$(basename "${CI_PKG_LOG}"))" >&2
+            exit "${pkg_rc}"
+          fi
           test -f /tmp/dalton-core-dist/docker-compose.core.yml
           test -f /tmp/dalton-core-dist/docker-compose.ci.yml
           test -f /tmp/dalton-core-dist/.release_git_sha
+          echo "[ci-package] PASS (elapsed=${pkg_elapsed}s, log=$(basename "${CI_PKG_LOG}"))"
 
       - name: Initialize standalone core environment
         working-directory: /tmp/dalton-core-dist
         run: |
-          bash scripts/standalone/init.sh --non-interactive --domain localhost --skip-sandbox-build
+          set -euo pipefail
+          mkdir -p /tmp/standalone-artifacts
+          CI_INIT_LOG="/tmp/standalone-artifacts/ci-init.txt"
+          init_start="$(date +%s)"
+          set +e
+          bash scripts/standalone/init.sh --non-interactive --domain localhost --skip-sandbox-build > "${CI_INIT_LOG}" 2>&1
+          init_rc=$?
+          set -e
+          init_elapsed=$(( $(date +%s) - init_start ))
+          if [[ "${init_rc}" -ne 0 ]]; then
+            echo "[ci-init] FAIL (exit=${init_rc}, elapsed=${init_elapsed}s, log=$(basename "${CI_INIT_LOG}"))" >&2
+            exit "${init_rc}"
+          fi
+          echo "[ci-init] PASS (elapsed=${init_elapsed}s, log=$(basename "${CI_INIT_LOG}"))"
 
       - name: Build standalone core images from clean export
         working-directory: /tmp/dalton-core-dist
         env:
           INSTALL_BROWSER_CRAWLER: "false"
         run: |
+          set -euo pipefail
+          mkdir -p /tmp/standalone-artifacts
+          CI_BUILD_LOG="/tmp/standalone-artifacts/compose-build-ci.txt"
           BUILD_GIT_SHA="$(cat .release_git_sha)"
           export BUILD_GIT_SHA
           export BUILD_GIT_DIRTY="false"
-          docker compose \
-            -f docker-compose.yml \
-            -f docker-compose.core.yml \
-            build --build-arg INSTALL_BROWSER_CRAWLER=false
-          df -h
+          build_start="$(date +%s)"
+          set +e
+          {
+            docker compose \
+              -f docker-compose.yml \
+              -f docker-compose.core.yml \
+              build --build-arg INSTALL_BROWSER_CRAWLER=false
+            df -h
+          } > "${CI_BUILD_LOG}" 2>&1
+          build_rc=$?
+          set -e
+          build_elapsed=$(( $(date +%s) - build_start ))
+          if [[ "${build_rc}" -ne 0 ]]; then
+            echo "[ci-build] FAIL compose build (exit=${build_rc}, elapsed=${build_elapsed}s, log=$(basename "${CI_BUILD_LOG}"))" >&2
+            exit "${build_rc}"
+          fi
+          echo "[ci-build] PASS compose build (elapsed=${build_elapsed}s, log=$(basename "${CI_BUILD_LOG}"))"
 
       - name: Set up Docker Buildx for the cached sandbox build
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -298,35 +465,42 @@ jobs:
       - name: Scan collected artifacts for leaked secrets before upload
         id: secret_scan
         if: always()
-        working-directory: /tmp/dalton-core-dist
         run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import sys
-
-          sys.path.insert(0, str(Path("/tmp/dalton-core-dist/tests/standalone/checks")))
-          import _lib
-
-          leaks = _lib.scan_artifacts_for_secrets(
-              Path("/tmp/standalone-artifacts"),
-              Path("/tmp/dalton-core-dist/.env"),
-          )
-          if leaks:
-              print("ERROR: Generated secrets detected in CI artifacts (upload blocked):", file=sys.stderr)
-              for hit in leaks:
-                  print(f"  - {hit}", file=sys.stderr)
-              sys.exit(1)
-          print("[secret_scan] OK: 0 generated secrets found in /tmp/standalone-artifacts.")
-          PY
+          set -euo pipefail
+          SCAN_VENV="/tmp/dalton-ci-scan-venv"
+          UPLOAD_MANIFEST="/tmp/dalton-ci-upload-files.txt"
+          VERIFIED_STAGE_DIR="/tmp/standalone-artifacts-verified"
+          trap 'rm -rf "${STANDALONE_RUNTIME_SECRETS_FILE}" "${SCAN_VENV}" "${UPLOAD_MANIFEST}"' EXIT
+          SCAN_PY="python3"
+          if ! "${SCAN_PY}" -c 'import dotenv' >/dev/null 2>&1; then
+            python3 -m venv "${SCAN_VENV}" >/dev/null 2>&1
+            "${SCAN_VENV}/bin/pip" install --quiet --only-binary=:all: "python-dotenv>=1.0.1" >/dev/null 2>&1
+            SCAN_PY="${SCAN_VENV}/bin/python"
+          fi
+          "${SCAN_PY}" scripts/dalton/ci/scan_ci_logs.py \
+            --artifacts-dir /tmp/standalone-artifacts \
+            --env-file /tmp/dalton-core-dist/.env \
+            --env-file /tmp/dalton-core-customer-dist/.env \
+            --runtime-secrets-file "${STANDALONE_RUNTIME_SECRETS_FILE}" \
+            --exclude-glob '*.dump' \
+            --require-secrets \
+            --manifest-out "${UPLOAD_MANIFEST}" \
+            --stage-dir "${VERIFIED_STAGE_DIR}"
+          if [[ -s "${UPLOAD_MANIFEST}" ]]; then
+            {
+              echo "upload_paths<<DALTON_UPLOAD_EOF"
+              cat "${UPLOAD_MANIFEST}"
+              echo "DALTON_UPLOAD_EOF"
+            } >> "${GITHUB_OUTPUT}"
+          else
+            echo "upload_paths=" >> "${GITHUB_OUTPUT}"
+          fi
 
       - name: Upload logs and scan report
-        if: always() && steps.secret_scan.outcome == 'success'
+        if: always() && steps.secret_scan.outcome == 'success' && steps.secret_scan.outputs.upload_paths != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: standalone-core-e2e-artifacts
-          path: |
-            /tmp/standalone-artifacts
-            !/tmp/standalone-artifacts/baseline-b1-oss.dump
-            !/tmp/standalone-artifacts/**/*.dump
+          path: ${{ steps.secret_scan.outputs.upload_paths }}
           if-no-files-found: warn
           retention-days: 14

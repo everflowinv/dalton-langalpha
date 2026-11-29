@@ -22,7 +22,8 @@ import { NO_TRANSCRIPTS, useToolCallLookup, type TranscriptMessage } from './too
 import { useTranscriptReader } from '../filePanel/transcriptStore';
 import { DEFAULT_PANEL_WIDTH, detailPanelWidth } from '../filePanel/detailWidth';
 import { panelWidthFor, panelWidthKind, readKeptWidths, saveKeptWidths, withKeptWidth, type PanelTabKind } from '../filePanel/panelWidths';
-import { usePanelAsks, usePanelLinkOpen } from './usePanelLinks';
+import { usePanelAsks, usePanelLinkOpen, usePanelOpen } from './usePanelLinks';
+import { driveRouteLocation } from '../../utils/agentArtifactRouting';
 import { useFileDeepLink } from './useFileDeepLink';
 import { useChatBrowser } from './useChatBrowser';
 
@@ -310,16 +311,26 @@ export function useRightPanel({
   useEffect(() => {
     if (!isMobile) return;
     const onPopState = () => {
-      if (panelHistoryPushedRef.current) {
-        panelHistoryPushedRef.current = false;
+      if (!panelHistoryPushedRef.current) return;
+      // Closing unmounts the Files panel and its drafts, so the gesture asks as
+      // the other exits do. The gesture has already popped the sentinel, so
+      // while the ask is open the sentinel goes back: a declined ask keeps the
+      // panel with a back entry to close it, where otherwise the next back
+      // would leave the page. An accepted one pops it again on the way out.
+      panelHistoryPushedRef.current = false;
+      let left = false;
+      leaveFiles(() => {
+        left = true;
         setRightPanelType(null);
         setDetailToolCallId(null);
         setPreviewData(null);
-      }
+        popPanelHistory();
+      });
+      if (!left) pushPanelHistory();
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [isMobile]);
+  }, [isMobile, leaveFiles, pushPanelHistory, popPanelHistory]);
 
   // Clean up sentinel on unmount (e.g. navigating away with panel still open).
   // Use replaceState to silently neutralize the sentinel instead of history.back(),
@@ -367,14 +378,14 @@ export function useRightPanel({
     pushPanelHistory();
   }, [askPanel, pushPanelHistory, toolWidth]);
 
-  const handleOpenFileFromChat = usePanelLinkOpen({
+  const openInPanel = usePanelOpen({
     workspaceId,
-    folders,
     override: filePanelWorkspaceId,
     setOverride: setFilePanelWorkspaceId,
     land: landInFilePanel,
     leave: leaveFiles,
   });
+  const handleOpenFileFromChat = usePanelLinkOpen(openInPanel, folders);
 
   // A turn's sources open as a tab of the file view, one per turn; the tab
   // reads its live records through `transcript`.
@@ -584,9 +595,19 @@ export function useRightPanel({
   // behind; each runs this cleanup.
   useEffect(() => () => { shareLinkClickRef.current += 1; }, [isActive, workspaceId]);
 
-  const linkActions = useMemo<LinkActions>(
-    () => ({ openShareLink: handleOpenShareLink, openInBrowser }),
-    [handleOpenShareLink, openInBrowser],
+  // A Drive page link the agent wrote opens beside the chat as its path
+  // would, in a Drive tab at the place it names; any other page is left to
+  // the link.
+  const handleOpenAppRoute = useCallback((route: string): boolean => {
+    const loc = driveRouteLocation(route);
+    if (loc) openInPanel({ target: { kind: 'drive', loc }, workspaceId: null });
+    return loc !== null;
+  }, [openInPanel]);
+
+  // Whether the reader has a Drive is the view's to add (ChatView).
+  const linkActions = useMemo<Omit<LinkActions, 'drive'>>(
+    () => ({ openShareLink: handleOpenShareLink, openAppRoute: handleOpenAppRoute, openInBrowser }),
+    [handleOpenShareLink, handleOpenAppRoute, openInBrowser],
   );
 
   // The sheets are the only surfaces that show a `preview` or `detail` panel

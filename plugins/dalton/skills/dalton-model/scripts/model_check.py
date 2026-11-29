@@ -674,7 +674,7 @@ def _missing_full_coverage_sheets(sheet_names: list[str], mode: str) -> list[str
     lowered = {s.strip().lower() for s in sheet_names}
     missing: list[str] = []
     if str(mode).strip().lower() == "build":
-        if not any("readme" in s or "change" in s for s in lowered):
+        if model_fingerprint.find_changelog_sheet(sheet_names) is None:
             missing.append("README & Changelog")
         required = _FC_BUILD_REQUIRED_SHEETS
     else:
@@ -843,7 +843,7 @@ def run_checks(
             )
 
     if not is_unchanged:
-        rm_sh = next((s for s in cand_order if "readme" in s.lower() or "change" in s.lower()), None)
+        rm_sh = model_fingerprint.find_changelog_sheet(cand_order)
         if rm_sh is None:
             _add_finding(findings, "C01", "actionable", "Missing README & Changelog / Change Log worksheet")
         else:
@@ -2924,6 +2924,57 @@ def _carry_unrecovered_deep_note_failures(
     return out
 
 
+def _read_progress_run_id(
+    research_dir: Path,
+    *,
+    workflow: str | None = None,
+    progress_path: str | Path | None = None,
+) -> str | None:
+    """Read active workflow ``run_id`` from ``.progress.json`` when present and matching ``workflow``."""
+    prog_p = Path(progress_path).expanduser().resolve() if progress_path else (research_dir / ".progress.json")
+    if not prog_p.is_file():
+        return None
+    try:
+        doc = json.loads(prog_p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    rid = str(doc.get("run_id") or "").strip()
+    if not rid:
+        return None
+    prog_wf = str(doc.get("workflow") or "").strip()
+    want_wf = str(workflow or "").strip()
+    if want_wf and prog_wf and prog_wf != want_wf:
+        return None
+    return rid
+
+
+def _resolve_effective_run_id(
+    run_id: str | None,
+    existing: dict[str, Any] | None,
+    research_dir: Path,
+    *,
+    workflow: str | None = None,
+    progress_path: str | Path | None = None,
+    manual: bool = False,
+) -> str | None:
+    """Resolve authoritative ledger ``run_id``: manual (``None``) > explicit > ``.progress.json`` > existing ledger > ``None``."""
+    if manual:
+        if isinstance(run_id, str) and run_id.strip():
+            raise ValueError("cannot combine --manual with a non-empty --run-id")
+        return None
+    if isinstance(run_id, str) and run_id.strip():
+        return run_id.strip()
+    prog_rid = _read_progress_run_id(research_dir, workflow=workflow, progress_path=progress_path)
+    if prog_rid:
+        return prog_rid
+    ex_rid = (existing or {}).get("run_id")
+    if isinstance(ex_rid, str) and ex_rid.strip():
+        return ex_rid.strip()
+    return None
+
+
 def write_check_and_ledger(
     *,
     workspace_dir: str | Path,
@@ -2934,14 +2985,18 @@ def write_check_and_ledger(
     fingerprint_path: str | Path | None = None,
     coord_map_path: str | Path | None = None,
     run_id: str | None = None,
+    progress_path: str | Path | None = None,
     workflow: str = "company-model",
     mode: str = "update",
     fix_round: int = 0,
     kind: str = "modeling",
     append_revision: bool = False,
     failed_stages: list[str] | None = None,
+    manual: bool = False,
 ) -> dict[str, Any]:
     """Run C01-C14, write ``model_dump/{model-check.md,model-review-pack.md,remaining-issues.md,model-verification.json}``."""
+    if manual and isinstance(run_id, str) and run_id.strip():
+        raise ValueError("cannot combine --manual with a non-empty --run-id")
     ws = Path(workspace_dir).expanduser().resolve()
     rdir = Path(research_dir).expanduser().resolve()
     dump_dir = rdir / "model_dump"
@@ -2960,7 +3015,12 @@ def write_check_and_ledger(
             cons_diff = None
 
     ledger_path = dump_dir / "model-verification.json"
-    existing = _load_existing_ledger(ledger_path) if (append_revision or kind == "report_revision") else None
+    raw_existing = _load_existing_ledger(ledger_path) if (append_revision or kind == "report_revision") else None
+    if manual and raw_existing is not None:
+        raw_ex_rid = str(raw_existing.get("run_id") or "").strip() or None
+        existing = raw_existing if raw_ex_rid is None else None
+    else:
+        existing = raw_existing
     existing_mode = str((existing or {}).get("mode") or "").strip().lower()
     req_mode = str(mode or "").strip().lower()
     if req_mode in ("build", "update"):
@@ -3014,7 +3074,9 @@ def write_check_and_ledger(
 
     if existing is not None:
         f_stages = _carry_unrecovered_deep_note_failures(workflow, rdir, existing, f_stages)
-    eff_run_id = run_id if run_id is not None else (existing or {}).get("run_id")
+    eff_run_id = _resolve_effective_run_id(
+        run_id, existing, rdir, workflow=workflow, progress_path=progress_path, manual=manual
+    )
 
     check_md_path.write_text(_render_check_md(res, ticker, f_stages, run_id=eff_run_id), encoding="utf-8")
     summary_10 = _render_summary_10lines(res, ticker, cons_diff if cons_valid else None)
@@ -3072,6 +3134,7 @@ def write_check_and_ledger(
     round_entry = {
         "round_index": len(rounds) + 1,
         "kind": kind,
+        "run_id": eff_run_id,
         "candidate_path": _rel_or_str(cand, ws),
         "model_sha256": res["candidate_sha256"],
         "failed_stages": f_stages,
@@ -3086,7 +3149,7 @@ def write_check_and_ledger(
         "workflow": workflow,
         "mode": eff_mode,
         "ticker": ticker.strip().upper(),
-        "run_id": run_id if run_id is not None else (existing or {}).get("run_id"),
+        "run_id": eff_run_id,
         "baseline_path": _rel_or_str(Path(res["baseline_path"]), ws) if res.get("baseline_path") else None,
         "baseline_sha256": res.get("baseline_sha256"),
         "calc_engine": "libreoffice",
@@ -3126,13 +3189,17 @@ def write_fallback_ledger(
     kind: str = "modeling",
     failed_stages: list[str] | None = None,
     run_id: str | None = None,
+    progress_path: str | Path | None = None,
     workflow: str = "company-model",
     mode: str | None = None,
     baseline_path: str | Path | None = None,
     fix_rounds: int | None = None,
     reason: str | None = None,
+    manual: bool = False,
 ) -> dict[str, Any]:
     """Write ``model-verification.json`` & ``remaining-issues.md`` when stage reports were never created (§3.2)."""
+    if manual and isinstance(run_id, str) and run_id.strip():
+        raise ValueError("cannot combine --manual with a non-empty --run-id")
     ws = Path(workspace_dir).expanduser().resolve()
     rdir = Path(research_dir).expanduser().resolve()
     dump_dir = rdir / "model_dump"
@@ -3150,8 +3217,26 @@ def write_fallback_ledger(
 
     ledger_path = dump_dir / "model-verification.json"
     rem_path = dump_dir / "remaining-issues.md"
-    existing = _load_existing_ledger(ledger_path)
-    eff_workflow = workflow or (existing or {}).get("workflow") or "company-model"
+    raw_existing = _load_existing_ledger(ledger_path)
+    eff_workflow = workflow or (raw_existing or {}).get("workflow") or "company-model"
+    # Resolve effective run_id FIRST (manual=None > explicit > .progress.json > existing ledger),
+    # and only carry forward prior ledger state/rounds when the existing ledger belongs to THIS run
+    # (or is also a pure-manual ledger when manual=True).
+    eff_run_id = _resolve_effective_run_id(
+        run_id, raw_existing, rdir, workflow=eff_workflow, progress_path=progress_path, manual=manual
+    )
+    existing_rid = str((raw_existing or {}).get("run_id") or "").strip() or None
+    existing = (
+        raw_existing
+        if (
+            raw_existing is not None
+            and (
+                (manual and existing_rid is None)
+                or (not manual and (not eff_run_id or not existing_rid or existing_rid == eff_run_id))
+            )
+        )
+        else None
+    )
     existing_mode = str((existing or {}).get("mode") or "").strip().lower()
     eff_mode = str(mode or existing_mode or "").strip().lower()
     if eff_mode not in ("build", "update"):
@@ -3195,7 +3280,6 @@ def write_fallback_ledger(
         f_stages.append("consensus")
 
     # Never blindly label a stale or cross-run model-check.md as current-run evidence (Codex R2 #8)!
-    eff_run_id = run_id if run_id is not None else (existing or {}).get("run_id")
     check_md = dump_dir / "model-check.md"
     check_matched = False
     parsed_check_counts: dict[str, Any] | None = None
@@ -3204,7 +3288,7 @@ def write_fallback_ledger(
         parsed_meta = _parse_check_md_meta(check_md)
         if parsed_meta and cand_sha and str(parsed_meta.get("candidate_sha256") or "").lower() == cand_sha.lower():
             rpt_rid = parsed_meta.get("run_id")
-            rid_ok = (not eff_run_id) or (rpt_rid == eff_run_id)
+            rid_ok = (rpt_rid is None) if manual else ((not eff_run_id) or (rpt_rid == eff_run_id))
             rpt_cnts = parsed_meta.get("counts")
             cnts_ok = isinstance(rpt_cnts, dict) and all(
                 k in rpt_cnts and isinstance(rpt_cnts[k], int) for k in _four_keys
@@ -3224,6 +3308,7 @@ def write_fallback_ledger(
     round_entry = {
         "round_index": len(rounds) + 1,
         "kind": kind,
+        "run_id": eff_run_id,
         "candidate_path": _rel_or_str(cand, ws),
         "model_sha256": cand_sha,
         "failed_stages": f_stages,
@@ -3268,7 +3353,7 @@ def write_fallback_ledger(
         "workflow": eff_workflow,
         "mode": eff_mode,
         "ticker": ticker.strip().upper(),
-        "run_id": run_id if run_id is not None else (existing or {}).get("run_id"),
+        "run_id": eff_run_id,
         "baseline_path": (
             _rel_or_str(base_p, ws) if base_p else (existing or {}).get("baseline_path")
         ),
@@ -3361,9 +3446,11 @@ def verify_done(
             errors.append(
                 f"run_id mismatch: expected {expected_run_id!r}, ledger has {ledger_run_id!r}"
             )
-    elif not manual and ledger_run_id is None:
-        # Allowed if no expected_run_id was enforced, unless caller specifically expects one
-        pass
+    elif manual:
+        if ledger_run_id is not None and str(ledger_run_id).strip() != "":
+            errors.append(
+                f"manual verify-done requires empty run_id in ledger, got {ledger_run_id!r}"
+            )
 
     # 4. fix_rounds (0..2 allowed) & final_status check
     fix_rounds = ledger.get("fix_rounds")
@@ -3580,6 +3667,8 @@ def verify_done(
                             f"full-coverage ({fc_mode}) final model missing required worksheets on disk: {', '.join(fc_missing)}"
                         )
 
+    # Keep verify-done strictly read-only: round artifact cleanup is triggered
+    # only after full delivery verification (dalton_check_done) passes.
     return {
         "ok": len(errors) == 0,
         "final_status": final_status,
@@ -3587,6 +3676,7 @@ def verify_done(
         "final_model_path": final_model_raw,
         "final_model_sha256": final_model_sha,
         "failed_stages": ledger.get("failed_stages") or [],
+        "cleaned_files": [],
         "errors": errors,
     }
 
@@ -3606,6 +3696,8 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--fingerprint", default=None)
     p_chk.add_argument("--coord-map", default=None)
     p_chk.add_argument("--run-id", default=None)
+    p_chk.add_argument("--manual", action="store_true", help="Pure manual run: write run_id=null without reading .progress.json or existing ledger")
+    p_chk.add_argument("--progress-path", default=None)
     p_chk.add_argument("--workflow", default="company-model")
     p_chk.add_argument("--mode", default=None, choices=["build", "update", "auto"])
     p_chk.add_argument("--fix-round", type=int, default=0)
@@ -3622,6 +3714,8 @@ def main(argv: list[str] | None = None) -> int:
     p_wl.add_argument("--kind", default="modeling", choices=["modeling", "report_revision"])
     p_wl.add_argument("--failed-stages", required=True)
     p_wl.add_argument("--run-id", default=None)
+    p_wl.add_argument("--manual", action="store_true", help="Pure manual run: write run_id=null without reading .progress.json or existing ledger")
+    p_wl.add_argument("--progress-path", default=None)
     p_wl.add_argument("--workflow", default="company-model")
     p_wl.add_argument("--mode", default=None, choices=["build", "update", "auto"])
     p_wl.add_argument("--baseline", default=None)
@@ -3646,22 +3740,28 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "check":
         f_list = [s.strip() for s in args.failed_stages.split(",") if s.strip()]
-        res = write_check_and_ledger(
-            workspace_dir=args.workspace,
-            ticker=args.ticker,
-            research_dir=args.research_dir,
-            candidate_path=args.candidate,
-            baseline_path=args.baseline,
-            fingerprint_path=args.fingerprint,
-            coord_map_path=args.coord_map,
-            run_id=args.run_id,
-            workflow=args.workflow,
-            mode=args.mode,
-            fix_round=args.fix_round,
-            kind=args.kind,
-            append_revision=args.append_revision,
-            failed_stages=f_list,
-        )
+        try:
+            res = write_check_and_ledger(
+                workspace_dir=args.workspace,
+                ticker=args.ticker,
+                research_dir=args.research_dir,
+                candidate_path=args.candidate,
+                baseline_path=args.baseline,
+                fingerprint_path=args.fingerprint,
+                coord_map_path=args.coord_map,
+                run_id=args.run_id,
+                progress_path=args.progress_path,
+                workflow=args.workflow,
+                mode=args.mode,
+                fix_round=args.fix_round,
+                kind=args.kind,
+                append_revision=args.append_revision,
+                failed_stages=f_list,
+                manual=args.manual,
+            )
+        except ValueError as exc:
+            print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 1
         if args.summary:
             print(res["summary_10lines"])
         else:
@@ -3671,20 +3771,26 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "write-ledger":
         f_list = [s.strip() for s in args.failed_stages.split(",") if s.strip()]
-        res = write_fallback_ledger(
-            workspace_dir=args.workspace,
-            ticker=args.ticker,
-            research_dir=args.research_dir,
-            candidate_path=args.candidate,
-            kind=args.kind,
-            failed_stages=f_list,
-            run_id=args.run_id,
-            workflow=args.workflow,
-            mode=args.mode,
-            baseline_path=args.baseline,
-            fix_rounds=args.fix_rounds,
-            reason=args.reason,
-        )
+        try:
+            res = write_fallback_ledger(
+                workspace_dir=args.workspace,
+                ticker=args.ticker,
+                research_dir=args.research_dir,
+                candidate_path=args.candidate,
+                kind=args.kind,
+                failed_stages=f_list,
+                run_id=args.run_id,
+                progress_path=args.progress_path,
+                workflow=args.workflow,
+                mode=args.mode,
+                baseline_path=args.baseline,
+                fix_rounds=args.fix_rounds,
+                reason=args.reason,
+                manual=args.manual,
+            )
+        except ValueError as exc:
+            print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 1
         out = {k: v for k, v in res.items() if k != "ledger"}
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0 if res["final_status"] != "failed_unusable" else 1

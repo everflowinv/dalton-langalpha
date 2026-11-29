@@ -91,12 +91,15 @@ class CapabilityId(StrEnum):
     """Optional Dalton capabilities gated at deployment time."""
 
     RESEARCHDATA_BRIDGE = "researchdata_bridge"  # 宿主机研究桥接总开关
-    ALPHAENGINE = "alphaengine"  # 卖方研报与纪要（依赖 researchdata_bridge）
-    GUIDEPOINT = "guidepoint"  # 专家访谈库（依赖 researchdata_bridge）
-    COMPANY_WIKI = "company_wiki"  # 内部 Wiki 读写（依赖 researchdata_bridge）
-    SALES_NOTES = "sales_notes"  # 销售笔记检索与入库（依赖 researchdata_bridge）
-    TMTB = "tmtb"  # TMT 总结库（依赖 researchdata_bridge）
-    FUNDA_AI = "funda_ai"  # FUNDA AI 研究库（依赖 researchdata_bridge）
+    ALPHAENGINE = "alphaengine"  # 卖方研报与纪要（独立研究连接器，需 macOS 宿主）
+    GUIDEPOINT = "guidepoint"  # 专家访谈库（独立研究连接器）
+    COMPANY_WIKI = "company_wiki"  # 内部 Wiki 读写（开源研究宿主连接器）
+    SALES_NOTES = "sales_notes"  # 销售笔记检索与入库（独立研究连接器）
+    TMTB = "tmtb"  # TMT 总结库（独立研究连接器）
+    FUNDA_AI = "funda_ai"  # FUNDA AI 研究库（独立研究连接器）
+    ESTIMATES = "estimates"  # 卖方一致预期与隐含估值快照（独立研究连接器）
+    CN_HK = "cn_hk"  # 港 A 股公告、问答与备用行情（独立研究连接器）
+    COMMUNITY_SOURCES = "community_sources"  # 社区来源：雪球、员工评论、last30days、X 时间线
     FEISHU_DOCS = "feishu_docs"  # 飞书文档/知识空间读写（依赖 researchdata_bridge）
     TRANSCRIPTION = "transcription"  # 语音转写（独立转写服务 + 转写专用存储）
     CHANNEL_GATEWAY = "channel_gateway"  # 多渠道网关总开关
@@ -144,8 +147,8 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     ),
     CapabilitySpec(
         id=CapabilityId.ALPHAENGINE,
-        description="卖方研报与纪要（依赖 researchdata_bridge）",
-        depends_on=(CapabilityId.RESEARCHDATA_BRIDGE,),
+        description="卖方研报与纪要（独立研究连接器，需 macOS 宿主）",
+        depends_on=(),
         everflow_default=True,
         core_default=False,
         yaml_keys=("capabilities.alphaengine",),
@@ -189,6 +192,30 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         everflow_default=True,
         core_default=False,
         yaml_keys=("capabilities.funda_ai",),
+    ),
+    CapabilitySpec(
+        id=CapabilityId.ESTIMATES,
+        description="卖方一致预期与隐含估值快照（独立研究连接器）",
+        depends_on=(),
+        everflow_default=True,
+        core_default=False,
+        yaml_keys=("capabilities.estimates",),
+    ),
+    CapabilitySpec(
+        id=CapabilityId.CN_HK,
+        description="港 A 股公告、财务问答与备用行情（独立研究连接器）",
+        depends_on=(),
+        everflow_default=True,
+        core_default=False,
+        yaml_keys=("capabilities.cn_hk",),
+    ),
+    CapabilitySpec(
+        id=CapabilityId.COMMUNITY_SOURCES,
+        description="社区来源：雪球、员工评论、last30days、X 时间线（独立研究连接器）",
+        depends_on=(),
+        everflow_default=True,
+        core_default=False,
+        yaml_keys=("capabilities.community_sources",),
     ),
     CapabilitySpec(
         id=CapabilityId.FEISHU_DOCS,
@@ -712,7 +739,7 @@ def capabilities_fingerprint(
 
 def get_capabilities_payload() -> dict[str, Any]:
     """Build the read-only ``GET /api/v1/dalton/capabilities`` response payload."""
-    from src.config.env import GINLIX_DATA_ENABLED
+    from src.config.env import LANGALPHA_DATA_ENABLED
     from src.dalton.settings import get_brand_name, is_artifact_publishing_enabled
 
     profile = resolve_profile()
@@ -728,7 +755,7 @@ def get_capabilities_payload() -> dict[str, Any]:
         "brand": {
             "name": brand_name,
         },
-        "ticker_logos": bool(GINLIX_DATA_ENABLED),
+        "ticker_logos": bool(LANGALPHA_DATA_ENABLED),
         "market_enabled": True,
         # File and chart comments share the publishing switch; the UI hides them when off.
         "artifact_comments": bool(is_artifact_publishing_enabled()),
@@ -996,6 +1023,12 @@ EXTRA_ONLY_BUNDLED_PLUGINS: frozenset[str] = frozenset(
         "dalton-sales-notes",
         "dalton-tmtb",
         "dalton-funda-ai",
+        "dalton-alphaengine",
+        "dalton-office",
+        "dalton-estimates",
+        "dalton-cnhk",
+        "dalton-market-regime",
+        "dalton-community",
     }
 )
 
@@ -1031,6 +1064,13 @@ MCP_SERVER_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProxyTyp
         "dalton_sales_notes": CapabilityId.SALES_NOTES,
         "dalton_tmtb": CapabilityId.TMTB,
         "dalton_funda_ai": CapabilityId.FUNDA_AI,
+        "dalton_alphaengine": CapabilityId.ALPHAENGINE,
+        "dalton_office": CapabilityId.FUND_AUTOMATIONS,
+        "dalton_estimates": CapabilityId.ESTIMATES,
+        "dalton_cnhk": CapabilityId.CN_HK,
+        "dalton_market_regime": CapabilityId.DATA_JOBS,
+        "dalton_community": CapabilityId.COMMUNITY_SOURCES,
+        "dalton_discord_history": CapabilityId.CHANNEL_DISCORD,
         "price_data": CORE_CAPABILITY,
         "fundamentals": CORE_CAPABILITY,
         "macro": CORE_CAPABILITY,
@@ -1062,6 +1102,13 @@ BUNDLED_PLUGIN_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProx
         "dalton-sales-notes": CapabilityId.SALES_NOTES,
         "dalton-tmtb": CapabilityId.TMTB,
         "dalton-funda-ai": CapabilityId.FUNDA_AI,
+        "dalton-alphaengine": CapabilityId.ALPHAENGINE,
+        "dalton-office": CapabilityId.FUND_AUTOMATIONS,
+        "dalton-estimates": CapabilityId.ESTIMATES,
+        "dalton-cnhk": CapabilityId.CN_HK,
+        "dalton-market-regime": CapabilityId.DATA_JOBS,
+        "dalton-community": CapabilityId.COMMUNITY_SOURCES,
+        "dalton-discord-history": CapabilityId.CHANNEL_DISCORD,
         "firecrawl": CORE_CAPABILITY,
         "langalpha-deliverables": CORE_CAPABILITY,
         "langalpha-market-data": CORE_CAPABILITY,
@@ -1124,6 +1171,103 @@ BATCH3_CUTOVER_INGEST_TARGETS: frozenset[str] = frozenset(
     }
 )
 
+# Batch 4 split MCP servers / bundled plugins: opt-in in Everflow via
+# `DALTON_BATCH4_CONNECTORS_ENABLED=true` + `DALTON_BRIDGE_MCP_MODE=forward_migrated|discord_only`
+# (§6.5 (3) #1). `dalton_discord_history` is additionally gated on a valid HTTP(S)
+# `DALTON_DISCORD_BRIDGE_MCP_URL` in both Everflow and Standalone Core.
+BATCH4_COMMERCIAL_MCP_SERVERS: frozenset[str] = frozenset(
+    {
+        "dalton_alphaengine",
+        "dalton_office",
+        "dalton_estimates",
+        "dalton_cnhk",
+        "dalton_market_regime",
+        "dalton_community",
+    }
+)
+
+BATCH4_COMMERCIAL_BUNDLED_PLUGINS: frozenset[str] = frozenset(
+    {
+        "dalton-alphaengine",
+        "dalton-office",
+        "dalton-estimates",
+        "dalton-cnhk",
+        "dalton-market-regime",
+        "dalton-community",
+    }
+)
+
+BATCH4_CONNECTOR_MCP_SERVERS: frozenset[str] = (
+    BATCH4_COMMERCIAL_MCP_SERVERS | frozenset({"dalton_discord_history"})
+)
+
+BATCH4_CONNECTOR_BUNDLED_PLUGINS: frozenset[str] = (
+    BATCH4_COMMERCIAL_BUNDLED_PLUGINS | frozenset({"dalton-discord-history"})
+)
+
+# The 18 host-side MCP sub-routes forwarded from `:8960/mcp` to `:8951/mcp/<connector>`
+# during the Batch 4 observation window (`DALTON_BRIDGE_MCP_MODE=forward_migrated`).
+BATCH4_HOST_FORWARD_ROUTES: frozenset[str] = frozenset(
+    {
+        # Batch 3b (7 routes)
+        "company-wiki",
+        "guidepoint",
+        "sales-notes",
+        "sales-mail",
+        "tmtb",
+        "funda-ai",
+        "all",
+        # Batch 4 (11 routes)
+        "alphaengine",
+        "transcript",
+        "tmeet",
+        "gcal",
+        "estimates",
+        "cn-hk",
+        "market-regime",
+        "xueqiu",
+        "employee",
+        "last30days",
+        "x-timeline",
+    }
+)
+
+BATCH4_STDIO_PUBLIC_ROUTES: frozenset[str] = frozenset({"sec", "fred", "treasury"})
+
+# Batch 4 host-side connector route IDs (`/mcp/<route_id>`) and internal routes
+# (`/internal/<subpath>`) that MUST NOT be registered or served during `b3b_steady`
+# or `cutover_mode_conflict` (§6.5 (3) #1).
+BATCH4_HOST_CONNECTOR_ROUTES: frozenset[str] = frozenset(
+    {
+        "alphaengine",
+        "office",
+        "estimates",
+        "cnhk",
+        "market-regime",
+        "community",
+    }
+)
+
+BATCH4_HOST_INTERNAL_ROUTES: frozenset[str] = frozenset(
+    {
+        "tracker-calendar/runtime-info",
+        "tracker-calendar/legacy-gws",
+    }
+)
+
+VALID_BRIDGE_MCP_MODES: frozenset[str] = frozenset({"full", "forward_migrated", "discord_only"})
+
+
+class ConnectorCutoverState(StrEnum):
+    """Canonical connector cutover state shared across backend, `:8951`, and `:8960` (§6.5 (3) #1)."""
+
+    B3B_STEADY = "b3b_steady"
+    B4_FORWARDING = "b4_forwarding"
+    B4_DISCORD_ONLY = "b4_discord_only"
+    CORE_SPLIT_PUBLIC = "core_split_public"
+    CUTOVER_MODE_CONFLICT = "cutover_mode_conflict"
+
+
 # Profile, capability, and cutover control keys that MUST reside exclusively in
 # the shared repository `.env` (never in host service credential files).
 CAPABILITY_CONTROL_ENV_KEYS: frozenset[str] = frozenset(
@@ -1134,6 +1278,8 @@ CAPABILITY_CONTROL_ENV_KEYS: frozenset[str] = frozenset(
         "DALTON_ENABLED",
         "DALTON_RESEARCH_HOST_URL",
         "DALTON_RESEARCH_HOST_BASE_URL",
+        "DALTON_BATCH4_CONNECTORS_ENABLED",
+        "DALTON_BRIDGE_MCP_MODE",
     }
 )
 
@@ -1324,7 +1470,172 @@ def find_capability_env_conflicts(
         for src_name, src_map in extra_sources.items():
             _scan_mapping(str(src_name), src_map, is_external=True)
 
+    # Validate Batch 4 cutover control key consistency on the merged repo + process env (§6.5 (3) #1).
+    effective_check_env = dict(repo_vals)
+    effective_check_env.update(proc_env)
+    try:
+        cutover_state = resolve_connector_cutover_state(environ=effective_check_env)
+    except ValueError:
+        cutover_state = ConnectorCutoverState.CUTOVER_MODE_CONFLICT
+    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+        conflicts.append(
+            {
+                "source": "effective_env",
+                "key": "DALTON_BATCH4_CONNECTORS_ENABLED,DALTON_BRIDGE_MCP_MODE",
+                "value": (
+                    f"enabled={effective_check_env.get('DALTON_BATCH4_CONNECTORS_ENABLED', '')!r},"
+                    f"mode={effective_check_env.get('DALTON_BRIDGE_MCP_MODE', '')!r}"
+                ),
+                "reason": "cutover_mode_conflict",
+            }
+        )
+
     return conflicts
+
+
+def resolve_connector_cutover_state(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> ConnectorCutoverState:
+    """Resolve the single authoritative connector cutover state (§6.5 (3) #1).
+
+    - ``DeploymentProfile.CORE`` -> ``core_split_public``.
+    - ``DeploymentProfile.EVERFLOW``:
+      - ``DALTON_BATCH4_CONNECTORS_ENABLED=false`` (default) + ``DALTON_BRIDGE_MCP_MODE=full`` (default)
+        -> ``b3b_steady``.
+      - ``true`` + ``forward_migrated`` -> ``b4_forwarding``.
+      - ``true`` + ``discord_only`` -> ``b4_discord_only``.
+      - Any mismatched combination or invalid value -> ``cutover_mode_conflict`` (fail-closed).
+    """
+    env = os.environ if environ is None else environ
+    active_profile = (
+        resolve_profile(
+            app_env=env.get("APP_ENV", "") if environ is not None else None,
+            dalton_profile=env.get("DALTON_PROFILE", "") if environ is not None else None,
+        )
+        if profile is None
+        else profile
+    )
+    if active_profile is DeploymentProfile.CORE:
+        return ConnectorCutoverState.CORE_SPLIT_PUBLIC
+
+    raw_b4 = env.get("DALTON_BATCH4_CONNECTORS_ENABLED")
+    b4_cleaned = str(raw_b4 or "").strip().lower()
+    if not b4_cleaned:
+        b4_enabled = False
+    elif b4_cleaned in _TRUTHY_VALUES:
+        b4_enabled = True
+    elif b4_cleaned in _FALSY_VALUES:
+        b4_enabled = False
+    else:
+        return ConnectorCutoverState.CUTOVER_MODE_CONFLICT
+
+    raw_mode = env.get("DALTON_BRIDGE_MCP_MODE")
+    mode_cleaned = str(raw_mode or "").strip().lower()
+    if not mode_cleaned:
+        mcp_mode = "full"
+    elif mode_cleaned in VALID_BRIDGE_MCP_MODES:
+        mcp_mode = mode_cleaned
+    else:
+        return ConnectorCutoverState.CUTOVER_MODE_CONFLICT
+
+    if not b4_enabled and mcp_mode == "full":
+        return ConnectorCutoverState.B3B_STEADY
+    if b4_enabled and mcp_mode == "forward_migrated":
+        return ConnectorCutoverState.B4_FORWARDING
+    if b4_enabled and mcp_mode == "discord_only":
+        return ConnectorCutoverState.B4_DISCORD_ONLY
+    return ConnectorCutoverState.CUTOVER_MODE_CONFLICT
+
+
+def is_batch4_connectors_enabled(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True iff Everflow Batch 4 split connectors are active (``b4_forwarding`` or ``b4_discord_only``)."""
+    state = resolve_connector_cutover_state(profile=profile, environ=environ)
+    return state in (ConnectorCutoverState.B4_FORWARDING, ConnectorCutoverState.B4_DISCORD_ONLY)
+
+
+def resolve_bridge_mcp_mode(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Return effective legacy bridge MCP mode: ``full``, ``forward_migrated``, ``discord_only``, ``none``, or ``conflict``."""
+    state = resolve_connector_cutover_state(profile=profile, environ=environ)
+    if state is ConnectorCutoverState.B3B_STEADY:
+        return "full"
+    if state is ConnectorCutoverState.B4_FORWARDING:
+        return "forward_migrated"
+    if state is ConnectorCutoverState.B4_DISCORD_ONLY:
+        return "discord_only"
+    if state is ConnectorCutoverState.CORE_SPLIT_PUBLIC:
+        return "none"
+    return "conflict"
+
+
+def is_research_host_connector_enabled_by_cutover(
+    connector_id: str | None,
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True iff a research-host ``/mcp/<connector_id>`` route is allowed under the cutover state.
+
+    Shared by host connector registration, runtime request admission, and tests:
+    - ``cutover_mode_conflict``: fail-closed (False for ALL old and new connectors).
+    - Batch 4 connectors (``BATCH4_HOST_CONNECTOR_ROUTES``): enabled ONLY in
+      ``b4_forwarding`` / ``b4_discord_only`` (never in ``b3b_steady`` or ``core_split_public``).
+    - Batch 3b / Core connectors: enabled in all valid non-conflict states.
+    """
+    cleaned = str(connector_id or "").strip().lower()
+    if not cleaned:
+        return False
+    state = resolve_connector_cutover_state(profile=profile, environ=environ)
+    if state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+        return False
+    if cleaned in BATCH4_HOST_CONNECTOR_ROUTES:
+        return state in (
+            ConnectorCutoverState.B4_FORWARDING,
+            ConnectorCutoverState.B4_DISCORD_ONLY,
+        )
+    return True
+
+
+def is_research_host_internal_route_enabled_by_cutover(
+    subpath: str | None,
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True iff a research-host ``/internal/<subpath>`` route is allowed under the cutover state."""
+    cleaned = str(subpath or "").strip().lstrip("/").lower()
+    if not cleaned:
+        return False
+    state = resolve_connector_cutover_state(profile=profile, environ=environ)
+    if state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+        return False
+    if cleaned in BATCH4_HOST_INTERNAL_ROUTES:
+        return state in (
+            ConnectorCutoverState.B4_FORWARDING,
+            ConnectorCutoverState.B4_DISCORD_ONLY,
+        )
+    return True
+
+
+def is_discord_history_connector_url_valid(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True iff the effective ``DALTON_DISCORD_BRIDGE_MCP_URL`` is a valid HTTP(S) URL."""
+    from src.dalton.settings import get_dalton_discord_bridge_mcp_url, is_valid_http_url
+
+    url = get_dalton_discord_bridge_mcp_url(profile=profile, environ=environ)
+    return is_valid_http_url(url)
 
 
 def is_batch3_connectors_enabled(
@@ -1361,17 +1672,59 @@ def is_mcp_server_enabled_by_capability(
     server_name: str | None,
     *,
     capabilities: frozenset[CapabilityId] | None = None,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> bool:
     """Return True iff the named MCP server is active under profile cutover and capabilities."""
     cleaned = str(server_name or "").strip()
     if not cleaned:
         return True
-    if cleaned in BATCH3_CONNECTOR_MCP_SERVERS and not is_batch3_connectors_enabled():
+    cutover_state = resolve_connector_cutover_state(profile=profile, environ=environ)
+    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT and (
+        cleaned == "researchdata"
+        or cleaned in BATCH3_CONNECTOR_MCP_SERVERS
+        or cleaned in BATCH4_CONNECTOR_MCP_SERVERS
+    ):
         return False
+    if cleaned == "researchdata":
+        if cutover_state in (
+            ConnectorCutoverState.B4_FORWARDING,
+            ConnectorCutoverState.B4_DISCORD_ONLY,
+            ConnectorCutoverState.CUTOVER_MODE_CONFLICT,
+        ):
+            return False
+    if cleaned in BATCH3_CONNECTOR_MCP_SERVERS and not is_batch3_connectors_enabled(
+        profile=profile, environ=environ
+    ):
+        return False
+    if cleaned == "dalton_discord_history":
+        if cutover_state is ConnectorCutoverState.CORE_SPLIT_PUBLIC:
+            if not is_discord_history_connector_url_valid(
+                profile=DeploymentProfile.CORE, environ=environ
+            ):
+                return False
+        elif cutover_state in (
+            ConnectorCutoverState.B4_FORWARDING,
+            ConnectorCutoverState.B4_DISCORD_ONLY,
+        ):
+            if not is_discord_history_connector_url_valid(profile=profile, environ=environ):
+                return False
+        else:
+            return False
+    elif cleaned in BATCH4_COMMERCIAL_MCP_SERVERS:
+        if cutover_state not in (
+            ConnectorCutoverState.B4_FORWARDING,
+            ConnectorCutoverState.B4_DISCORD_ONLY,
+        ):
+            return False
     req = MCP_SERVER_CAPABILITY_MAP.get(cleaned)
     if req is None:
         return True
-    active = effective_capabilities() if capabilities is None else capabilities
+    active = (
+        effective_capabilities(profile=profile, environ=environ)
+        if capabilities is None
+        else capabilities
+    )
     return is_capability_requirement_satisfied(req, active)
 
 
@@ -1379,6 +1732,8 @@ def is_bundled_plugin_enabled_by_capability(
     bundle_name: str | None,
     *,
     capabilities: frozenset[CapabilityId] | None = None,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> bool:
     """Return True iff the named bundled plugin is active under profile cutover and capabilities.
 
@@ -1389,14 +1744,54 @@ def is_bundled_plugin_enabled_by_capability(
     if not cleaned:
         return True
     normalized = cleaned.replace("_", "-") if "_" in cleaned else cleaned
-    if normalized in BATCH3_CONNECTOR_BUNDLED_PLUGINS and not is_batch3_connectors_enabled():
+    cutover_state = resolve_connector_cutover_state(profile=profile, environ=environ)
+    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT and (
+        normalized == "dalton-data"
+        or normalized in BATCH3_CONNECTOR_BUNDLED_PLUGINS
+        or normalized in BATCH4_CONNECTOR_BUNDLED_PLUGINS
+    ):
         return False
+    if normalized == "dalton-data":
+        if cutover_state in (
+            ConnectorCutoverState.B4_FORWARDING,
+            ConnectorCutoverState.B4_DISCORD_ONLY,
+            ConnectorCutoverState.CUTOVER_MODE_CONFLICT,
+        ):
+            return False
+    if normalized in BATCH3_CONNECTOR_BUNDLED_PLUGINS and not is_batch3_connectors_enabled(
+        profile=profile, environ=environ
+    ):
+        return False
+    if normalized == "dalton-discord-history":
+        if cutover_state is ConnectorCutoverState.CORE_SPLIT_PUBLIC:
+            if not is_discord_history_connector_url_valid(
+                profile=DeploymentProfile.CORE, environ=environ
+            ):
+                return False
+        elif cutover_state in (
+            ConnectorCutoverState.B4_FORWARDING,
+            ConnectorCutoverState.B4_DISCORD_ONLY,
+        ):
+            if not is_discord_history_connector_url_valid(profile=profile, environ=environ):
+                return False
+        else:
+            return False
+    elif normalized in BATCH4_COMMERCIAL_BUNDLED_PLUGINS:
+        if cutover_state not in (
+            ConnectorCutoverState.B4_FORWARDING,
+            ConnectorCutoverState.B4_DISCORD_ONLY,
+        ):
+            return False
     req = BUNDLED_PLUGIN_CAPABILITY_MAP.get(cleaned)
     if req is None and "_" in cleaned:
         req = BUNDLED_PLUGIN_CAPABILITY_MAP.get(normalized)
     if req is None:
         return True
-    active = effective_capabilities() if capabilities is None else capabilities
+    active = (
+        effective_capabilities(profile=profile, environ=environ)
+        if capabilities is None
+        else capabilities
+    )
     return is_capability_requirement_satisfied(req, active)
 
 
@@ -1510,6 +1905,16 @@ BRIDGE_ROUTE_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProxyT
         "tmeet": CapabilityId.FUND_AUTOMATIONS,
         "gcal": CapabilityId.FUND_AUTOMATIONS,
         "discord-history": CapabilityId.CHANNEL_DISCORD,
+        "estimates": CapabilityId.ESTIMATES,
+        "cn-hk": CapabilityId.CN_HK,
+        "market-regime": CapabilityId.DATA_JOBS,
+        "xueqiu": CapabilityId.COMMUNITY_SOURCES,
+        "employee": CapabilityId.COMMUNITY_SOURCES,
+        "last30days": CapabilityId.COMMUNITY_SOURCES,
+        "x-timeline": CapabilityId.COMMUNITY_SOURCES,
+        "sec": CORE_CAPABILITY,
+        "fred": CORE_CAPABILITY,
+        "treasury": CORE_CAPABILITY,
     }
 )
 
@@ -1521,10 +1926,10 @@ def is_research_source_enabled(
 ) -> bool:
     """Return True iff the given research connector/source capability is enabled (independent of legacy bridge)."""
     active = effective_capabilities() if capabilities is None else capabilities
-    req = BRIDGE_ROUTE_CAPABILITY_MAP.get(str(source_id or "").strip())
-    if req is None:
+    cleaned = str(source_id or "").strip()
+    if cleaned not in BRIDGE_ROUTE_CAPABILITY_MAP:
         return False
-    return is_capability_requirement_satisfied(req, active)
+    return is_capability_requirement_satisfied(BRIDGE_ROUTE_CAPABILITY_MAP[cleaned], active)
 
 
 def is_bridge_route_enabled(
@@ -1893,6 +2298,8 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("research_host/app.py", "get_drain"): CORE_CAPABILITY,
         ("research_host/app.py", "set_drain"): CORE_CAPABILITY,
         ("research_host/app.py", "acquire_connector_lock"): CORE_CAPABILITY,
+        ("research_host/app.py", "get_connector_prepare_handoff"): CORE_CAPABILITY,
+        ("research_host/app.py", "post_connector_prepare_handoff"): CORE_CAPABILITY,
         ("research_host/app.py", "get_wiki_pause_writes"): CapabilityId.COMPANY_WIKI,
         ("research_host/app.py", "set_wiki_pause_writes"): CapabilityId.COMPANY_WIKI,
         ("research_host/app.py", "mcp_endpoint"): INTERNAL_RESEARCH_CAPABILITIES,
@@ -1900,6 +2307,7 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
             CapabilityId.COMPANY_WIKI,
             CapabilityId.SALES_NOTES,
         ),
+        ("research_host/app.py", "internal_route_endpoint"): CORE_CAPABILITY,
         # --- deployment_credentials/router.py (shared Core & Everflow admin settings) ---
         ("deployment_credentials/router.py", "get_deployment_settings_endpoint"): CORE_CAPABILITY,
         ("deployment_credentials/router.py", "put_deployment_settings_endpoint"): CORE_CAPABILITY,

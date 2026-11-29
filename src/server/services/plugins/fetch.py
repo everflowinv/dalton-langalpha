@@ -13,10 +13,11 @@ for a source the catalog lists (see ``_first_hop``).
 """
 
 import asyncio
+import logging  # DALTON-HOOK(deployment-credentials): safe hostname/type/status logging on fetch boundary
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit, urlunsplit  # DALTON-HOOK(deployment-credentials): compare non-signature query params for signed catalog archive matching
 
 # The pinned stream client below is an httpx2 client, and httpx2's exception
 # tree is unrelated to httpx's — catching the wrong one lets every connect
@@ -24,6 +25,7 @@ from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 import httpx2
 
 from src.config.env import PLUGIN_MARKETPLACE_TOKEN, PLUGIN_MARKETPLACE_URL
+from src.dalton.deployment_credentials.http_log_filter import install_http_log_sanitizers  # DALTON-HOOK(deployment-credentials): strip query/fragment from httpx2/httpcore2 logs at fetch boundary
 from src.server.services.mcp_oauth.http import (
     OAuthHopBlocked,
     pinned_stream_client,
@@ -31,6 +33,9 @@ from src.server.services.mcp_oauth.http import (
 from src.server.services.plugins.errors import PluginFatal
 from src.server.services.plugins.paths import split_member
 from src.server.utils.egress_guard import EgressBlockedError, pin_public_url
+
+logger = logging.getLogger(__name__)  # DALTON-HOOK(deployment-credentials): safe fetch-boundary logger
+install_http_log_sanitizers()  # DALTON-HOOK(deployment-credentials): ensure HTTP client logs strip query/fragment even before configure_logging()
 
 # Wire cap on a plugin package (upload and remote fetch alike); the archive
 # layer separately caps the uncompressed tree. Sized for marketplace repos,
@@ -333,7 +338,32 @@ def forge_repository(url: str) -> tuple[str, str | None] | None:
     return source.repository, source.ref
 
 
-def _catalog_tree(url: str) -> tuple[str, str | None] | None:
+def _active_marketplace_snapshot(
+    marketplace: object | None = None,
+):
+    # DALTON-HOOK(deployment-credentials): resolve single-revision MarketplaceCredentialSnapshot
+    from src.dalton.deployment_credentials.snapshot import (
+        MarketplaceCredentialSnapshot,
+        get_marketplace_credentials,
+    )
+
+    if isinstance(marketplace, MarketplaceCredentialSnapshot):
+        return marketplace
+    snap = get_marketplace_credentials()
+    if snap.url or snap.token or snap.revision > 0:
+        return snap
+    return MarketplaceCredentialSnapshot(
+        revision=snap.revision,
+        url=PLUGIN_MARKETPLACE_URL.strip(),
+        token=PLUGIN_MARKETPLACE_TOKEN.strip(),
+    )
+
+
+def _catalog_tree(
+    url: str,
+    *,
+    marketplace: object | None = None,
+) -> tuple[str, str | None] | None:
     """(repository, ref) when ``url`` is in the marketplace's own github.com
     repository at the ref the catalog is read from, with a token to read it.
 
@@ -342,9 +372,11 @@ def _catalog_tree(url: str) -> tuple[str, str | None] | None:
     alone would read every other branch and commit of a private catalog on
     the deployment's token.
     """
-    if not PLUGIN_MARKETPLACE_TOKEN.strip():
+    # DALTON-HOOK(deployment-credentials): read marketplace URL and token from the same revision snapshot
+    mp_cfg = _active_marketplace_snapshot(marketplace)
+    if not mp_cfg.token:
         return None
-    home = forge_repository(PLUGIN_MARKETPLACE_URL)
+    home = forge_repository(mp_cfg.url)
     source = forge_repository(url)
     if home is None or source is None:
         return None
@@ -356,12 +388,153 @@ def _catalog_tree(url: str) -> tuple[str, str | None] | None:
     return source
 
 
-def in_catalog_tree(url: str) -> bool:
-    return _catalog_tree(url) is not None
+def strip_url_query_and_fragment(url: str) -> str:
+    """Return ``url`` with userinfo, query string, and fragment stripped."""
+    # DALTON-HOOK(deployment-credentials): strip query, fragment, and userinfo from public source URLs
+    parts = urlsplit(url.strip())
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port is not None else host
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def _signed_catalog_archive_url(
+    url: str,
+    *,
+    marketplace: object | None = None,
+) -> str | None:
+    """Return the server-held signed archive URL when ``url`` is its sanitized form."""
+    # DALTON-HOOK(deployment-credentials): keep legacy signed archive URL server-side for listed installs
+    mp_cfg = _active_marketplace_snapshot(marketplace)
+    mp_raw = mp_cfg.url.strip()
+    if not mp_raw:
+        return None
+    mp_source = parse_forge_url(mp_raw)
+    if not isinstance(mp_source, ArchiveRef):
+        return None
+    mp_parts = urlsplit(mp_raw)
+    if not (mp_parts.query or mp_parts.username is not None or mp_parts.password is not None):
+        return None
+    req_source = parse_forge_url(url)
+    if not isinstance(req_source, ArchiveRef):
+        return None
+    if urlsplit(url.strip()).query:
+        return None
+    if strip_url_query_and_fragment(url).lower() != strip_url_query_and_fragment(mp_raw).lower():
+        return None
+    return mp_source.url
+
+
+def in_signed_catalog_archive(url: str, *, marketplace: object | None = None) -> bool:
+    # DALTON-HOOK(deployment-credentials): check whether url addresses the configured legacy signed archive
+    return _signed_catalog_archive_url(url, marketplace=marketplace) is not None
+
+
+# DALTON-HOOK(deployment-credentials): query parameter prefixes/names used by presigned archive URLs
+_SIGNATURE_QUERY_PARAM_PREFIXES = (
+    "x-amz-",
+    "x-goog-",
+    "x-oss-",
+    "x-cos-",
+    "q-",
+)
+_SIGNATURE_QUERY_PARAM_NAMES = frozenset(
+    {
+        "signature",
+        "sig",
+        "expires",
+        "expiry",
+        "exp",
+        "token",
+        "access_token",
+        "auth",
+        "key",
+        "key-pair-id",
+        "policy",
+        "awsaccesskeyid",
+        "googleaccessid",
+        "ossaccesskeyid",
+        "sv",
+        "ss",
+        "srt",
+        "sp",
+        "se",
+        "st",
+        "spr",
+        "sr",
+        "rsct",
+        "rscd",
+        "response-content-disposition",
+        "response-content-type",
+    }
+)
+
+
+def _is_signature_query_param(name: str) -> bool:
+    low = name.lower()
+    return low in _SIGNATURE_QUERY_PARAM_NAMES or low.startswith(
+        _SIGNATURE_QUERY_PARAM_PREFIXES
+    )
+
+
+def _non_signature_query_items(query: str) -> list[tuple[str, str]]:
+    return sorted(
+        (k, v)
+        for k, v in parse_qsl(query, keep_blank_values=True)
+        if not _is_signature_query_param(k)
+    )
+
+
+def canonical_catalog_archive_ref(
+    url: str, *, marketplace: object | None = None
+) -> str | None:
+    """Return the query-free archive ref (preserving ``#subdir=``) when ``url``
+    points to the configured legacy signed catalog archive."""
+    # DALTON-HOOK(deployment-credentials): canonicalize legacy signed catalog archive refs for updates without conflating non-signature query selectors
+    mp_cfg = _active_marketplace_snapshot(marketplace)
+    mp_raw = mp_cfg.url.strip()
+    if not mp_raw:
+        return None
+    mp_source = parse_forge_url(mp_raw)
+    if not isinstance(mp_source, ArchiveRef):
+        return None
+    mp_parts = urlsplit(mp_raw)
+    if not (mp_parts.query or mp_parts.username is not None or mp_parts.password is not None):
+        return None
+    req_source = parse_forge_url(url)
+    if not isinstance(req_source, ArchiveRef):
+        return None
+    clean_base = strip_url_query_and_fragment(url)
+    if clean_base.lower() != strip_url_query_and_fragment(mp_raw).lower():
+        return None
+    req_parts = urlsplit(url.strip())
+    if req_parts.query and (
+        _non_signature_query_items(req_parts.query)
+        != _non_signature_query_items(mp_parts.query)
+    ):
+        return None
+    try:
+        subdir = _check_subdir(req_source.subdir)
+    except ValueError:
+        return None
+    return compose_subdir_url(clean_base, subdir) if subdir else clean_base
+
+
+def in_catalog_tree(url: str, *, marketplace: object | None = None) -> bool:
+    return _catalog_tree(url, marketplace=marketplace) is not None
 
 
 def _first_hop(
-    url: str, archive: str, listed: bool
+    url: str,
+    archive: str,
+    listed: bool,
+    *,
+    marketplace: object | None = None,
 ) -> tuple[str, dict[str, str] | None]:
     """Where the first request goes, and the headers only it may carry.
 
@@ -374,22 +547,31 @@ def _first_hop(
     once. The tarball is the whole repository, so a folder the catalog does
     not list (a draft, a package held back) is never fetched with it.
     """
-    tree = _catalog_tree(url) if listed else None
+    # DALTON-HOOK(deployment-credentials): bind first-hop token or legacy signed archive URL to the same MarketplaceCredentialSnapshot
+    mp_cfg = _active_marketplace_snapshot(marketplace)
+    tree = _catalog_tree(url, marketplace=mp_cfg) if listed else None
     if tree is None:
+        if listed:
+            signed_archive = _signed_catalog_archive_url(url, marketplace=mp_cfg)
+            if signed_archive is not None:
+                return signed_archive, None
         return archive, None
     repo, ref = tree
     return (
         f"https://api.github.com/repos{urlsplit(repo).path}/tarball/"
         f"{quote(ref or 'HEAD', safe='')}"
     ), {
-        "Authorization": f"Bearer {PLUGIN_MARKETPLACE_TOKEN.strip()}",
+        "Authorization": f"Bearer {mp_cfg.token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
 
 
 async def fetch_plugin_source(
-    url: str, *, listed: bool = False
+    url: str,
+    *,
+    listed: bool = False,
+    marketplace: object | None = None,
 ) -> tuple[bytes, str | None]:
     """Download a plugin package from a normalized source URL.
 
@@ -399,12 +581,31 @@ async def fetch_plugin_source(
     PluginFatal with a user-facing message on every failure class — bad URL,
     SSRF refusal, redirect chain, oversize, timeout, HTTP error.
     """
+    # DALTON-HOOK(deployment-credentials): map fetch exceptions to fixed safe error codes without raw exception text
+    from src.dalton.deployment_credentials.snapshot import (
+        marketplace_url_fingerprint,
+        marketplace_url_host,
+    )
+
+    host_label = marketplace_url_host(url)
+    url_fp = marketplace_url_fingerprint(url)
     try:
         normalized, subdir = normalize_forge_url(url)
     except ValueError as e:
-        raise PluginFatal(str(e)) from e
+        logger.warning(
+            "[plugins.fetch] invalid source URL host=%s url_fp=%s exc_type=%s",
+            host_label,
+            url_fp,
+            type(e).__name__,
+        )
+        raise PluginFatal(
+            "invalid plugin source URL",
+            code="invalid_source_url",
+        ) from None
 
-    current, hop_headers = _first_hop(url, normalized, listed)
+    # DALTON-HOOK(deployment-credentials): propagate same-revision marketplace snapshot into _first_hop
+    current, hop_headers = _first_hop(url, normalized, listed, marketplace=marketplace)
+    install_http_log_sanitizers()  # DALTON-HOOK(deployment-credentials): guard httpx2/httpcore2 logs for first hop and redirects
     try:
         async with asyncio.timeout(FETCH_DEADLINE_SECONDS):
             for _hop in range(_MAX_REDIRECTS + 1):
@@ -422,8 +623,16 @@ async def fetch_plugin_source(
                     if response.status_code in (301, 302, 303, 307, 308):
                         location = response.headers.get("location")
                         if not location:
+                            logger.warning(
+                                "[plugins.fetch] redirect missing location host=%s url_fp=%s status_code=%s",
+                                host_label,
+                                url_fp,
+                                response.status_code,
+                            )
                             raise PluginFatal(
-                                "source answered a redirect without a location"
+                                "source answered a redirect without a location",
+                                code="redirect_missing_location",
+                                status_code=response.status_code,
                             )
                         try:
                             current = urljoin(current, location)
@@ -434,24 +643,74 @@ async def fetch_plugin_source(
                             # generic handler would answer 409, telling the user
                             # their package conflicts when the source is simply
                             # broken.
+                            logger.warning(
+                                "[plugins.fetch] invalid redirect location host=%s url_fp=%s exc_type=%s status_code=%s",
+                                host_label,
+                                url_fp,
+                                type(e).__name__,
+                                response.status_code,
+                            )
                             raise PluginFatal(
-                                f"source returned an invalid redirect "
-                                f"location: {e}"
-                            ) from e
+                                "source returned an invalid redirect location",
+                                code="invalid_redirect_location",
+                                status_code=response.status_code,
+                            ) from None
                         continue
                     if response.status_code != 200:
+                        logger.warning(
+                            "[plugins.fetch] upstream HTTP error host=%s url_fp=%s status_code=%s",
+                            host_label,
+                            url_fp,
+                            response.status_code,
+                        )
                         raise PluginFatal(
-                            f"source answered HTTP {response.status_code}"
+                            f"source answered HTTP {response.status_code}",
+                            code="upstream_http_error",
+                            status_code=response.status_code,
                         )
                     return response.content, subdir
-            raise PluginFatal("source redirected more than "
-                              f"{_MAX_REDIRECTS} times")
-    except TimeoutError:
+            logger.warning("[plugins.fetch] too many redirects host=%s url_fp=%s", host_label, url_fp)
+            raise PluginFatal(
+                f"source redirected more than {_MAX_REDIRECTS} times",
+                code="too_many_redirects",
+            )
+    except TimeoutError as e:
+        logger.warning(
+            "[plugins.fetch] fetch timeout host=%s url_fp=%s exc_type=%s",
+            host_label,
+            url_fp,
+            type(e).__name__,
+        )
         raise PluginFatal(
             f"fetching the plugin source took longer than "
-            f"{int(FETCH_DEADLINE_SECONDS)}s"
+            f"{int(FETCH_DEADLINE_SECONDS)}s",
+            code="fetch_timeout",
         ) from None
     except (EgressBlockedError, OAuthHopBlocked) as e:
-        raise PluginFatal(f"plugin source refused: {e}") from e
+        logger.warning(
+            "[plugins.fetch] egress blocked host=%s url_fp=%s exc_type=%s",
+            host_label,
+            url_fp,
+            type(e).__name__,
+        )
+        raise PluginFatal(
+            "plugin source refused",
+            code="egress_blocked",
+        ) from None
     except (httpx2.HTTPError, OSError) as e:
-        raise PluginFatal(f"could not reach the plugin source: {e}") from e
+        resp = getattr(e, "response", None)
+        status_code = getattr(resp, "status_code", None)
+        if not isinstance(status_code, int):
+            status_code = None
+        logger.warning(
+            "[plugins.fetch] transport error host=%s url_fp=%s exc_type=%s status_code=%s",
+            host_label,
+            url_fp,
+            type(e).__name__,
+            status_code,
+        )
+        raise PluginFatal(
+            "could not reach the plugin source",
+            code="network_error",
+            status_code=status_code,
+        ) from None

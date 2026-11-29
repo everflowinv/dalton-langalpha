@@ -46,6 +46,8 @@ WHOLE_PACKAGE_FORBIDDEN_COMMERCIAL_TERMS: tuple[str, ...] = (
     "LegacyBridgeAlphaEngineProxy",
     "GuidepointTokenManager",
     "GuidepointOwnerLock",
+    "AlphaEngineOwnerLock",
+    "AlphaEngineConnector",
     "com.dalton.guidepoint-mcp-proxy",
 )
 
@@ -96,6 +98,7 @@ PUBLIC_MIGRATED_SOURCE_DIRS: tuple[str, ...] = (
     "src/dalton/research_host",
     "plugins/dalton_company_wiki",
     "plugins/dalton_research_all",
+    "plugins/dalton_discord_history",
     "plugins/dalton_sec",
     "plugins/dalton_macro",
 )
@@ -118,6 +121,7 @@ EXPORT_MIGRATED_TARGETS: tuple[str, ...] = (
     "src/dalton/research_host",
     "plugins/dalton_company_wiki",
     "plugins/dalton_research_all",
+    "plugins/dalton_discord_history",
     "plugins/dalton_sec",
     "plugins/dalton_macro",
     "scripts/standalone",

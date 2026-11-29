@@ -29,6 +29,7 @@ import os
 import re
 import time
 from typing import Any
+import uuid
 
 import httpx
 
@@ -777,6 +778,41 @@ async def check_data_task_runs_health(
     }
 
 
+_PUBLIC_STDIO_SOURCE_BY_PROBE_ID: dict[str, str] = {
+    "sec_filings": "dalton_sec",
+    "sec": "dalton_sec",
+    "fred": "dalton_macro",
+    "treasury": "dalton_macro",
+}
+_PROCESS_STDIO_BOOT_ID: str = f"health-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
+def _record_public_stdio_probe_sample(
+    probe_source_id: str,
+    *,
+    ok: bool,
+    timed_out: bool = False,
+    error_code: str = "",
+) -> None:
+    """Best-effort persist data-map probe outcome under `probes` (strictly separate from real tool-call `sources`)."""
+    stdio_source = _PUBLIC_STDIO_SOURCE_BY_PROBE_ID.get(str(probe_source_id or "").strip())
+    if not stdio_source:
+        return
+    try:
+        from src.dalton.public_stdio_metrics import record_public_stdio_call
+
+        record_public_stdio_call(
+            stdio_source,
+            ok=ok,
+            timed_out=timed_out,
+            error_code=error_code,
+            kind="probe",
+            boot_id=_PROCESS_STDIO_BOOT_ID,
+        )
+    except Exception:
+        return
+
+
 async def _run_single_probe(
     source_id: str,
     category: str,
@@ -802,6 +838,7 @@ async def _run_single_probe(
                 for k in ("total_cards", "min_date", "count", "window_days"):
                     if k in outcome and outcome[k] is not None:
                         detail[k] = outcome[k]
+            _record_public_stdio_probe_sample(source_id, ok=True)
             return {
                 "source_id": source_id,
                 "category": category,
@@ -813,6 +850,7 @@ async def _run_single_probe(
             }
         except asyncio.TimeoutError:
             latency_ms = int((time.monotonic() - t0) * 1000)
+            _record_public_stdio_probe_sample(source_id, ok=False, timed_out=True, error_code="timeout")
             return {
                 "source_id": source_id,
                 "category": category,
@@ -834,6 +872,7 @@ async def _run_single_probe(
                     if sanitized_msg and sanitized_msg != err_cls
                     else err_cls
                 )
+            _record_public_stdio_probe_sample(source_id, ok=False, timed_out=False, error_code=err_cls)
             return {
                 "source_id": source_id,
                 "category": category,

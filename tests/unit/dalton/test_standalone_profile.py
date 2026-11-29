@@ -243,7 +243,8 @@ class TestCoreAndEverflowOverlayParity:
         assert market_names == ["yfinance", "fmp"]
         assert news_names == ["yfinance", "fmp"]
 
-        assert core["fetch_chain"] == ["inhouse"]
+        # lane 116: core agent_config.core.yaml enables Firecrawl as fallback behind inhouse (no-op when keys unset)
+        assert core["fetch_chain"] == ["inhouse", "firecrawl"]
         assert core["agent_raw"]["x_search"]["enabled"] is False
 
         oauth_in_agent = [s for s in _collect_strings(core["agent_raw"]) if "-oauth" in s]
@@ -312,7 +313,7 @@ class TestCoreAndEverflowOverlayParity:
         role_cfg_dalton = _load_default_agent_config()
 
         assert [p.name for p in infra_dalton.market_data.providers] == [
-            "ginlix-data",
+            "langalpha-data",
             "tushare",
             "yfinance",
             "yfinance",
@@ -334,7 +335,7 @@ class TestCoreAndEverflowOverlayParity:
         role_cfg_empty = _load_default_agent_config()
 
         assert [p.name for p in infra_empty.market_data.providers] == [
-            "ginlix-data",
+            "langalpha-data",
             "tushare",
             "yfinance",
             "fmp",
@@ -389,7 +390,8 @@ class TestSecUserAgentSettings:
         assert os.environ["EDGAR_IDENTITY"] == "AcmeResearch sec@acme.test"
         assert caplog.records == []
 
-        # Also verify actual import of src.tools.sec.edgar in a fresh subprocess
+        # lane 116 (§2.4 ①): src.tools.sec.edgar defers EDGAR_IDENTITY sync from import time
+        # to call time (run/_shared) so import never pollutes setup_settings._at_start.
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "PYTHONPATH": f"{REPO_ROOT}{os.pathsep}{REPO_ROOT / 'src'}",
@@ -399,7 +401,12 @@ class TestSecUserAgentSettings:
             [
                 sys.executable,
                 "-c",
-                "import os, src.tools.sec.edgar; print(os.environ['EDGAR_IDENTITY'])",
+                (
+                    "import asyncio, os, src.tools.sec.edgar as edgar; "
+                    "assert 'EDGAR_IDENTITY' not in os.environ; "
+                    "got = asyncio.run(edgar.run(lambda: os.environ['EDGAR_IDENTITY'])); "
+                    "print(got)"
+                ),
             ],
             cwd=str(REPO_ROOT),
             env=env,

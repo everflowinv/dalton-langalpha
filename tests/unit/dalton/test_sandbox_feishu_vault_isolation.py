@@ -1996,7 +1996,9 @@ def test_compare_and_replace_shell_command_real_posix_sh(tmp_path: Path) -> None
 
 
 def test_shipped_agent_and_plugin_configs_never_reference_server_only_env_names() -> None:
-    """Shipped agent and plugin MCP config files must not contain ${VAR} refs to SERVER_ONLY_CREDENTIAL_ENV_NAMES."""
+    """Shipped active agent and plugin MCP config files must not leak SERVER_ONLY_CREDENTIAL_ENV_NAMES."""
+    import yaml
+
     repo_root = Path(__file__).resolve().parents[3]
     glob_patterns = (
         "agent_config*.yaml",
@@ -2022,13 +2024,154 @@ def test_shipped_agent_and_plugin_configs_never_reference_server_only_env_names(
     assert "agent_config.core.yaml" in rel_names
     assert any(name.endswith("mcp.json") for name in rel_names)
 
+    # Upstream plugins/firecrawl/mcp.json carries ${FIRECRAWL_API_KEY}, so both Dalton
+    # profiles must keep the "firecrawl" MCP server disabled (runtime also blocks it).
+    for profile_yaml in ("agent_config.dalton.yaml", "agent_config.core.yaml"):
+        parsed = yaml.safe_load((repo_root / profile_yaml).read_text(encoding="utf-8"))
+        servers = (parsed.get("mcp") or {}).get("servers") or []
+        fc_entries = [s for s in servers if isinstance(s, dict) and s.get("name") == "firecrawl"]
+        assert fc_entries and all(s.get("enabled") is False for s in fc_entries), profile_yaml
+
     env_ref_re = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:[:?+-][^}]*)?\}")
+    allowed_disabled_upstream = {("plugins/firecrawl/mcp.json", "${FIRECRAWL_API_KEY}")}
     violations: list[tuple[str, str]] = []
     for path in config_files:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        rel = str(path.relative_to(repo_root))
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if path.suffix in (".yaml", ".yml"):
+            text = "\n".join(ln for ln in lines if not ln.lstrip().startswith("#"))
+        else:
+            text = "\n".join(lines)
         for match in env_ref_re.finditer(text):
             var_name = match.group(1)
-            if var_name in dalton_settings.SERVER_ONLY_CREDENTIAL_ENV_NAMES:
-                violations.append((str(path.relative_to(repo_root)), match.group(0)))
+            if dalton_settings.is_server_only_credential_env_name(var_name):
+                pair = (rel, match.group(0))
+                if pair not in allowed_disabled_upstream:
+                    violations.append(pair)
 
     assert violations == []
+
+
+def test_batch2_server_only_isolation_platform_secrets_and_fmp_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch 2 pure-backend secrets are blocked in platform_secrets and redacted, while FMP_API_KEY stays outside."""
+    from types import SimpleNamespace
+
+    from ptc_agent.config.core import (
+        DaytonaConfig,
+        PlatformSecretDefinition,
+        SandboxConfig,
+    )
+    from ptc_agent.core.sandbox.platform_secrets import resolve_platform_secrets
+    from src.dalton.deployment_credentials import catalog as dc_catalog
+    from src.dalton.deployment_credentials import snapshot as dc_snapshot
+    from src.ptc_agent.agent.middleware.tool.leak_detection import LeakDetectionMiddleware
+    from src.server.services.setup_settings import environment as setup_env
+
+    batch2_backend_only = (
+        "TAVILY_API_KEY",
+        "SERPER_API_KEY",
+        "EXA_API_KEY",
+        "BOCHA_API_KEY",
+        "PARALLEL_API_KEY",
+        "FIRECRAWL_API_KEY",
+        "DAYTONA_API_KEY",
+        "E2B_API_KEY",
+        "PLUGIN_MARKETPLACE_TOKEN",
+        "APNS_PRIVATE_KEY",
+    )
+    for name in batch2_backend_only:
+        assert name in dalton_settings.SERVER_ONLY_CREDENTIAL_ENV_NAMES
+        assert name in dc_catalog.DEPLOYMENT_SECRET_ENV_NAMES
+        assert dalton_settings.is_server_only_credential_env_name(name)
+
+    # Dynamic Firecrawl pool slots are also recognized as server-only.
+    assert dalton_settings.is_server_only_credential_env_name("FIRECRAWL_API_KEY_2")
+    assert dalton_settings.is_server_only_credential_env_name("FIRECRAWL_API_KEY_18")
+
+    # FMP_API_KEY stays outside SERVER_ONLY and DEPLOYMENT_SECRET sets (§2.2 / §3.5 / §6.2).
+    assert "FMP_API_KEY" not in dalton_settings.SERVER_ONLY_CREDENTIAL_ENV_NAMES
+    assert "FMP_API_KEY" not in dc_catalog.DEPLOYMENT_SECRET_ENV_NAMES
+    assert not dalton_settings.is_server_only_credential_env_name("FMP_API_KEY")
+
+    # resolve_platform_secrets refuses server-only names on BOTH source_env_var and sandbox_env_var.
+    monkeypatch.setenv("TAVILY_API_KEY", "test-tavily-secret-value-0001")
+    monkeypatch.setenv("FIRECRAWL_API_KEY_2", "test-firecrawl-slot2-value-0002")
+    monkeypatch.setenv("FMP_API_KEY", "test-fmp-key-allowed-0003")
+
+    def _cfg_with(defs: list[PlatformSecretDefinition]) -> Any:
+        return SimpleNamespace(
+            sandbox=SandboxConfig(
+                provider="daytona",
+                daytona=DaytonaConfig(secret_namespace="ns"),
+                platform_secrets=defs,
+            )
+        )
+
+    with pytest.raises(RuntimeError, match="Server-only"):
+        resolve_platform_secrets(
+            _cfg_with(
+                [
+                    PlatformSecretDefinition(
+                        source_env_var="TAVILY_API_KEY",
+                        sandbox_env_var="CUSTOM_SEARCH_KEY",
+                        name_suffix="tavily",
+                        description="Tavily test secret",
+                        hosts=["api.tavily.com"],
+                    )
+                ]
+            )
+        )
+    with pytest.raises(RuntimeError, match="Server-only"):
+        resolve_platform_secrets(
+            _cfg_with(
+                [
+                    PlatformSecretDefinition(
+                        source_env_var="FMP_API_KEY",
+                        sandbox_env_var="FIRECRAWL_API_KEY_2",
+                        name_suffix="fc2",
+                        description="Firecrawl slot 2 secret",
+                        hosts=["api.firecrawl.dev"],
+                    )
+                ]
+            )
+        )
+
+    # FMP_API_KEY remains allowed in platform_secrets.
+    resolved = resolve_platform_secrets(
+        _cfg_with(
+            [
+                PlatformSecretDefinition(
+                    source_env_var="FMP_API_KEY",
+                    sandbox_env_var="FMP_API_KEY",
+                    name_suffix="platform-fmp",
+                    description="Platform FMP API key",
+                    hosts=["financialmodelingprep.com"],
+                    header="apikey",
+                )
+            ]
+        )
+    )
+    assert len(resolved) == 1
+    assert resolved[0].definition.sandbox_env_var == "FMP_API_KEY"
+
+    # LeakDetectionMiddleware invokes redact_deployment_secrets on active pure-backend secrets,
+    # while leaving FMP_API_KEY untouched.
+    fc_secret = "fc-secret-deployment-token-1234567890"
+    fmp_secret = "fmp-sandbox-visible-key-1234567890"
+    monkeypatch.setattr(setup_env, "_at_start", {})
+    monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
+    dc_snapshot.set_active_snapshot(
+        dc_snapshot.build_snapshot(
+            1,
+            {"FIRECRAWL_API_KEY_2": fc_secret, "FMP_API_KEY": fmp_secret},
+        )
+    )
+    try:
+        middleware = LeakDetectionMiddleware()
+        scanned = middleware._scan(f"leaked={fc_secret} fmp={fmp_secret}")
+        assert fc_secret not in scanned
+        assert fmp_secret in scanned
+    finally:
+        dc_snapshot.reset_active_snapshot_for_test()

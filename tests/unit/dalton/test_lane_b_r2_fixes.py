@@ -803,8 +803,8 @@ class TestFmpQuotaClassification:
     ) -> None:
         """The analyst-data endpoint's grade list explains itself when the
         first FMP call of the day comes back quota-exhausted."""
+        from src.data_client import fmp as fmp_pkg
         from src.data_client import get_financial_data_provider
-        from src.data_client.fmp import fmp_client as fc
         from src.data_client.fmp.fmp_client import FMPClient, FmpQuotaExhausted
         from src.server.app import market_data as md_app
         from src.utils.cache import redis_cache
@@ -832,7 +832,9 @@ class TestFmpQuotaClassification:
             datetime(2026, 10, 28, 3, 0, tzinfo=timezone.utc)
         )
         monkeypatch.setattr(
-            fc, "FMPClient", create_autospec(FMPClient, return_value=fmp_instance)
+            fmp_pkg,
+            "get_fmp_client",
+            create_autospec(fmp_pkg.get_fmp_client, return_value=fmp_instance),
         )
 
         response = await md_app.get_analyst_data("NVDA", USER_ID, grade_limit=5)

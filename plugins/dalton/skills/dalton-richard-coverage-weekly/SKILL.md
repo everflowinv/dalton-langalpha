@@ -138,8 +138,8 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
    )
    ```
 
-2. **内部库（`sales-notes` 卖方销售邮件、`tmtb` TMT 行业资讯库、`funda-ai` 基本面研究库、`company-wiki` 公司研究知识库）**：
-   - 运行沙箱脚本一次扫完全部 `targets.json`（内部通过 `tools.researchdata` 的 `research` 工具取数）：
+2. **内部库（`dalton_sales_notes` 卖方销售邮件、`dalton_tmtb` TMT 行业资讯库、`dalton_funda_ai` 基本面研究库、`dalton_company_wiki` 公司 Wiki）**：
+   - 运行沙箱脚本一次扫完全部 `targets.json`（内部通过对应独立研究连接器取数）：
 
    ```bash
    python3 .agents/skills/dalton-richard-coverage-weekly/scripts/sales_notes_search.py \
@@ -150,12 +150,10 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
    ```
 
    - 匹配与排序规则：`kw` 对 ASCII（英文及数字等基础字符）关键词执行区分大小写整词边界匹配（避免 `DASH`、`ECHO` 误配普通英文单词），对 CJK（中日韩文字）按子串匹配；每家输出 `matched_docs`、`by_source`、最多 12 篇 `picks`（按 `sales-notes`/`tmtb` 优先 -> `funda-ai` -> `company-wiki`，同层按命中数与日期倒序）、`omitted`、`omitted_list`、`limit_hit`。
-   - 持仓公司必须逐条查看 `omitted_list` 中的遗漏标题；有重要遗漏或需看完整长文时，按 `document_id` 调用 `research` 读取全文。当前无本地离线后备库，若某个内部子库超时或报错，脚本会在 `warnings` 中显式列出失败来源；只要 `warnings` 含失败来源或 `limit_hit` 非空，必须写入「口径与缺口」。
+   - 持仓公司必须逐条查看 `omitted_list` 中的遗漏标题；有重要遗漏或需看完整长文时，按 `document_id` 调用 `dalton_research_all.read` 读取全文。当前无本地离线后备库，若某个内部子库超时或报错，脚本会在 `warnings` 中显式列出失败来源；只要 `warnings` 含失败来源或 `limit_hit` 非空，必须写入「口径与缺口」。
 
    ```python
-   research(
-       route="all",
-       operation="read",
+   dalton_research_all.read(
        document="mail:111154",
        params={"offset": 0, "max_chars": 30000},
    )

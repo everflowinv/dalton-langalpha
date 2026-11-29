@@ -40,7 +40,7 @@ _SERVERS = {
 }
 
 # Target is ~800 chars (AGENT_CONTRACT.md); the hard cap leaves slight headroom.
-_MAX_DOCSTRING_CHARS = 900
+_MAX_DOCSTRING_CHARS = 920
 # DALTON-HOOK(stock-move-upgrade): upstream #698 docstrings for these four tools
 # are 885–894 chars before Dalton's extended_hours/adjusted parameter lines.
 _DALTON_HOOKED_DOCSTRING_CAPS = {

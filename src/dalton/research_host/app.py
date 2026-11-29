@@ -9,20 +9,30 @@ import logging
 import os
 import sys
 import time
+import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from src.dalton.capabilities import CapabilityId, effective_capabilities
+from src.dalton.capabilities import (
+    CapabilityId,
+    ConnectorCutoverState,
+    effective_capabilities,
+    is_research_host_connector_enabled_by_cutover,
+    is_research_host_internal_route_enabled_by_cutover,
+    resolve_connector_cutover_state,
+)
 from src.dalton.profile import DeploymentProfile, resolve_profile
 from src.dalton.research_host import __version__
 from src.dalton.research_host.auth import (
     CURRENT_CALLER_HEADERS,
+    CURRENT_CALLER_IDENTITY,
     extract_bearer_or_header,
     resolve_caller_identity,
     verify_constant_time_token,
@@ -168,6 +178,10 @@ class ResearchHostRuntime:
         )
         self.draining: bool = False
         self.in_flight: int = 0
+        self.boot_id: str = uuid.uuid4().hex
+        self.metrics_since: str = datetime.now(timezone.utc).isoformat()
+        self.connector_metrics: dict[str, dict[str, int]] = {}
+        self.ingest_metrics: dict[str, dict[str, int]] = {}
         self.wiki_writes_paused: bool = False
         self.wiki_pause_owner: str | None = None
         self.wiki_pause_expires_at: float | None = None
@@ -298,10 +312,22 @@ class ResearchHostRuntime:
             "ttl_remaining_s": remaining,
         }
 
+    def _effective_env(self) -> Mapping[str, str] | None:
+        return self.config.environ if self.config.environ else None
+
     def current_capabilities(self) -> frozenset[CapabilityId]:
         if callable(self._capabilities_provider):
             return frozenset(self._capabilities_provider())
-        return effective_capabilities(profile=self.config.profile)
+        return effective_capabilities(profile=self.config.profile, environ=self._effective_env())
+
+    def current_cutover_state(self) -> ConnectorCutoverState:
+        try:
+            return resolve_connector_cutover_state(
+                profile=self.config.profile,
+                environ=self._effective_env(),
+            )
+        except Exception:
+            return ConnectorCutoverState.CUTOVER_MODE_CONFLICT
 
     def _caller_admin_secrets(self) -> tuple[str, ...]:
         return tuple(
@@ -317,6 +343,12 @@ class ResearchHostRuntime:
         )
 
     def _connector_enabled(self, route_id: str, active_caps: frozenset[CapabilityId]) -> bool:
+        if not is_research_host_connector_enabled_by_cutover(
+            route_id,
+            profile=self.config.profile,
+            environ=self._effective_env(),
+        ):
+            return False
         conn = self.registry.connectors.get(route_id)
         if conn is None:
             return False
@@ -326,23 +358,104 @@ class ResearchHostRuntime:
             return all(c in active_caps for c in conn.required_capabilities)
         return any(c in active_caps for c in conn.required_capabilities)
 
+    @staticmethod
+    def _new_metric_bucket() -> dict[str, int]:
+        return {
+            "requests": 0,
+            "ok": 0,
+            "errors": 0,
+            "timeouts": 0,
+            "server_5xx": 0,
+            "probe_requests": 0,
+            "probe_ok": 0,
+            "probe_errors": 0,
+            "probe_timeouts": 0,
+        }
+
+    def record_connector_metric(
+        self,
+        connector_id: str,
+        *,
+        ok: bool,
+        is_timeout: bool = False,
+        is_5xx: bool = False,
+        is_probe: bool = False,
+    ) -> None:
+        key = str(connector_id or "").strip() or "unknown"
+        bucket = self.connector_metrics.setdefault(key, self._new_metric_bucket())
+        if is_probe:
+            bucket["probe_requests"] += 1
+            if ok:
+                bucket["probe_ok"] += 1
+            else:
+                bucket["probe_errors"] += 1
+            if is_timeout:
+                bucket["probe_timeouts"] += 1
+            return
+        bucket["requests"] += 1
+        if ok:
+            bucket["ok"] += 1
+        else:
+            bucket["errors"] += 1
+        if is_timeout:
+            bucket["timeouts"] += 1
+        if is_5xx:
+            bucket["server_5xx"] += 1
+
+    def record_ingest_metric(
+        self,
+        target_name: str,
+        *,
+        ok: bool,
+        is_timeout: bool = False,
+        is_5xx: bool = False,
+        is_probe: bool = False,
+    ) -> None:
+        key = str(target_name or "").strip() or "unknown"
+        bucket = self.ingest_metrics.setdefault(key, self._new_metric_bucket())
+        if is_probe:
+            bucket["probe_requests"] += 1
+            if ok:
+                bucket["probe_ok"] += 1
+            else:
+                bucket["probe_errors"] += 1
+            if is_timeout:
+                bucket["probe_timeouts"] += 1
+            return
+        bucket["requests"] += 1
+        if ok:
+            bucket["ok"] += 1
+        else:
+            bucket["errors"] += 1
+        if is_timeout:
+            bucket["timeouts"] += 1
+        if is_5xx:
+            bucket["server_5xx"] += 1
+
     def health_payload(self) -> dict[str, Any]:
         active = self.current_capabilities()
+        cutover_state = self.current_cutover_state()
         connectors_state = {
             rid: self._connector_enabled(rid, active)
             for rid in sorted(self.registry.connectors.keys())
         }
         probes = {name: fn() for name, fn in sorted(self.registry.health_probes.items())}
+        is_conflict = cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT
         payload: dict[str, Any] = {
-            "ok": not self.draining,
-            "status": "draining" if self.draining else "ok",
+            "ok": (not self.draining) and (not is_conflict),
+            "status": "cutover_mode_conflict" if is_conflict else ("draining" if self.draining else "ok"),
             "service": "dalton-research-host",
             "version": __version__,
+            "boot_id": self.boot_id,
+            "metrics_since": self.metrics_since,
             "profile": (self.config.profile or resolve_profile()).value,
+            "cutover_state": cutover_state.value,
             "draining": self.draining,
             "in_flight": self.in_flight,
             "connectors": connectors_state,
             "probes": probes,
+            "connector_metrics": {k: dict(v) for k, v in sorted(self.connector_metrics.items())},
+            "ingest_metrics": {k: dict(v) for k, v in sorted(self.ingest_metrics.items())},
         }
         if self.loaded_extra_modules:
             payload["extra_modules"] = list(self.loaded_extra_modules)
@@ -493,6 +606,115 @@ def create_app(
             code = int(result.pop("http_status", 200))
             return JSONResponse(status_code=code, content=result)
         return JSONResponse(status_code=200, content={"ok": True, "connector_id": connector_id})
+
+    async def _dispatch_prepare_handoff(
+        connector_id: str,
+        method: str,
+        request: Request,
+    ) -> JSONResponse:
+        err = _require_admin_token(request)
+        if err is not None:
+            return err
+        entry = rt.registry.lock_prepare_handoff_handlers.get(connector_id)
+        if entry is None:
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "ok": False,
+                    "status": "not_found",
+                    "error_code": "prepare_handoff_not_registered",
+                    "error": f"No prepare-handoff handler registered for connector '{connector_id}'.",
+                },
+            )
+        req_cap, prepare_fn = entry
+        if req_cap is not None and req_cap not in rt.current_capabilities():
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "ok": False,
+                    "status": "capability_disabled",
+                    "error_code": "capability_disabled",
+                    "error": f"Capability '{req_cap.value}' is disabled.",
+                },
+            )
+        body: dict[str, Any] = {}
+        if method == "POST":
+            try:
+                raw_body = await request.body()
+                parsed_body = await request.json() if raw_body else {}
+            except Exception:
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "status": "bad_request", "error": "Invalid JSON"},
+                )
+            if not isinstance(parsed_body, dict):
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "status": "bad_request", "error": "JSON object required"},
+                )
+            body = parsed_body
+        else:
+            body = dict(request.query_params)
+        try:
+            sig = inspect.signature(prepare_fn)
+            params_list = list(sig.parameters.values())
+            accepts_method_kw = "method" in sig.parameters
+            positional_count = sum(
+                1
+                for p in params_list
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            )
+            if accepts_method_kw:
+                call_args: tuple[Any, ...] = (body,) if positional_count >= 1 and params_list[0].name != "method" else ()
+                call_kwargs: dict[str, Any] = {"method": method}
+                if positional_count == 0 and "body" in sig.parameters:
+                    call_kwargs["body"] = body
+                elif params_list and params_list[0].name == "method":
+                    call_args = ()
+                    if "body" in sig.parameters:
+                        call_kwargs["body"] = body
+            elif positional_count >= 2:
+                call_args = (method, body)
+                call_kwargs = {}
+            elif positional_count == 1:
+                call_args = (body,)
+                call_kwargs = {}
+            else:
+                call_args = ()
+                call_kwargs = {}
+            if inspect.iscoroutinefunction(prepare_fn):
+                result = await prepare_fn(*call_args, **call_kwargs)
+            else:
+                result = await asyncio.to_thread(prepare_fn, *call_args, **call_kwargs)
+                if inspect.isawaitable(result):
+                    result = await result
+        except Exception as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "ok": False,
+                    "handoff_ready": False,
+                    "status": "prepare_handoff_failed",
+                    "error_code": "prepare_handoff_failed",
+                    "error": str(exc) or type(exc).__name__,
+                },
+            )
+        if isinstance(result, tuple) and len(result) == 2:
+            status_code, payload = result
+            return JSONResponse(status_code=int(status_code), content=dict(payload))
+        if isinstance(result, dict):
+            res_copy = dict(result)
+            code = int(res_copy.pop("http_status", 200))
+            return JSONResponse(status_code=code, content=res_copy)
+        return JSONResponse(status_code=200, content={"ok": True, "connector_id": connector_id})
+
+    @app.get("/admin/{connector_id}/prepare-handoff")
+    async def get_connector_prepare_handoff(connector_id: str, request: Request) -> JSONResponse:
+        return await _dispatch_prepare_handoff(connector_id, "GET", request)
+
+    @app.post("/admin/{connector_id}/prepare-handoff")
+    async def post_connector_prepare_handoff(connector_id: str, request: Request) -> JSONResponse:
+        return await _dispatch_prepare_handoff(connector_id, "POST", request)
 
     @app.get("/admin/wiki/pause-writes")
     async def get_wiki_pause_writes(request: Request) -> JSONResponse:
@@ -662,6 +884,17 @@ def create_app(
         auth_err = _require_mcp_token(request)
         if auth_err is not None:
             return auth_err
+        cutover_state = rt.current_cutover_state()
+        if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "ok": False,
+                    "status": "cutover_mode_conflict",
+                    "error_code": "cutover_mode_conflict",
+                    "error": "Connector cutover control keys are in conflict; refusing MCP request.",
+                },
+            )
         # Atomic drain check + in-flight admission BEFORE any `await` so `/admin/drain`
         # never observes `in_flight == 0` while a request is mid-body read.
         if rt.draining:
@@ -672,6 +905,20 @@ def create_app(
         rt.in_flight += 1
         try:
             active_caps = rt.current_capabilities()
+            if not is_research_host_connector_enabled_by_cutover(
+                connector_id,
+                profile=rt.config.profile,
+                environ=rt._effective_env(),
+            ):
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "ok": False,
+                        "status": "capability_disabled",
+                        "error_code": "cutover_route_disabled",
+                        "error": f"Connector '{connector_id}' is not enabled in cutover state '{cutover_state.value}'.",
+                    },
+                )
             connector = rt.registry.connectors.get(connector_id)
             if connector is None:
                 return JSONResponse(
@@ -730,7 +977,9 @@ def create_app(
                     val = request.headers.get(hdr, "").strip()
                     if val:
                         fwd_headers[hdr] = val
+                is_probe = request.headers.get("x-dalton-ops-controlled-probe", "").strip() == "1"
                 ctx_tok = CURRENT_CALLER_HEADERS.set(fwd_headers)
+                id_tok = CURRENT_CALLER_IDENTITY.set(caller)
                 try:
                     payload = await connector.call_tool(
                         tool_name,
@@ -738,22 +987,54 @@ def create_app(
                         active_caps=active_caps,
                         caller_key=caller.caller_key,
                     )
+                except Exception:
+                    rt.record_connector_metric(
+                        connector_id,
+                        ok=False,
+                        is_5xx=True,
+                        is_probe=is_probe,
+                    )
+                    raise
                 finally:
+                    CURRENT_CALLER_IDENTITY.reset(id_tok)
                     CURRENT_CALLER_HEADERS.reset(ctx_tok)
                 http_override = payload.pop("http_status", None) if isinstance(payload, dict) else None
+                is_ok = bool(payload.get("ok", True)) if isinstance(payload, dict) else True
+                status_val = str(payload.get("status") or "").strip().lower() if isinstance(payload, dict) else ""
+                err_code_val = str(payload.get("error_code") or "").strip().lower() if isinstance(payload, dict) else ""
+                is_timeout = status_val == "timeout" or err_code_val in ("timeout", "upstream_timeout")
                 if http_override in (403, 503) or (
                     isinstance(payload, dict)
-                    and payload.get("error_code") in ("capability_disabled", "lock_not_acquired")
+                    and payload.get("error_code") in ("capability_disabled", "lock_not_acquired", "service_draining")
                 ):
                     code = (
                         int(http_override)
                         if isinstance(http_override, int) and http_override in (403, 503)
-                        else (503 if isinstance(payload, dict) and payload.get("error_code") == "lock_not_acquired" else 403)
+                        else (
+                            503
+                            if isinstance(payload, dict)
+                            and payload.get("error_code") in ("lock_not_acquired", "service_draining")
+                            else 403
+                        )
+                    )
+                    rt.record_connector_metric(
+                        connector_id,
+                        ok=False,
+                        is_timeout=is_timeout,
+                        is_5xx=(code >= 500),
+                        is_probe=is_probe,
                     )
                     return JSONResponse(
                         status_code=code,
                         content=jsonrpc_result(req_id, mcp_tool_result(payload, is_error=True)),
                     )
+                rt.record_connector_metric(
+                    connector_id,
+                    ok=is_ok,
+                    is_timeout=is_timeout,
+                    is_5xx=False,
+                    is_probe=is_probe,
+                )
                 return JSONResponse(
                     status_code=200,
                     content=jsonrpc_result(req_id, mcp_tool_result(payload)),
@@ -770,6 +1051,16 @@ def create_app(
         auth_err = _require_admin_token(request)
         if auth_err is not None:
             return auth_err
+        if rt.current_cutover_state() is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "ok": False,
+                    "status": "cutover_mode_conflict",
+                    "error_code": "cutover_mode_conflict",
+                    "error": "Connector cutover control keys are in conflict; refusing ingest request.",
+                },
+            )
         if rt.draining:
             return JSONResponse(
                 status_code=503,
@@ -818,11 +1109,135 @@ def create_app(
                 return JSONResponse(status_code=400, content={"ok": False, "status": "bad_request", "error": "Invalid JSON"})
             if not isinstance(body, dict):
                 return JSONResponse(status_code=400, content={"ok": False, "status": "bad_request", "error": "JSON object required"})
-            status_code, payload = await handler(body)
+            is_probe = request.headers.get("x-dalton-ops-controlled-probe", "").strip() == "1"
+            try:
+                status_code, payload = await handler(body)
+            except Exception:
+                rt.record_ingest_metric(target_name, ok=False, is_5xx=True, is_probe=is_probe)
+                raise
+            is_ok = status_code < 400 and (
+                bool(payload.get("ok", True)) if isinstance(payload, dict) else True
+            )
+            rt.record_ingest_metric(
+                target_name,
+                ok=is_ok,
+                is_5xx=(status_code >= 500),
+                is_probe=is_probe,
+            )
             return JSONResponse(status_code=status_code, content=payload)
         finally:
             if is_wiki_write:
                 rt.wiki_writes_in_flight = max(0, rt.wiki_writes_in_flight - 1)
+            rt.in_flight = max(0, rt.in_flight - 1)
+
+    @app.api_route("/internal/{subpath:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+    async def internal_route_endpoint(subpath: str, request: Request) -> JSONResponse:
+        auth_err = _require_admin_token(request)
+        if auth_err is not None:
+            return auth_err
+        cutover_state = rt.current_cutover_state()
+        if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "ok": False,
+                    "status": "cutover_mode_conflict",
+                    "error_code": "cutover_mode_conflict",
+                    "error": "Connector cutover control keys are in conflict; refusing internal route request.",
+                },
+            )
+        if rt.draining:
+            return JSONResponse(
+                status_code=503,
+                content={"ok": False, "status": "draining", "error_code": "service_draining"},
+            )
+        norm_method = request.method.upper()
+        norm_subpath = str(subpath or "").strip().lstrip("/")
+        if not is_research_host_internal_route_enabled_by_cutover(
+            norm_subpath,
+            profile=rt.config.profile,
+            environ=rt._effective_env(),
+        ):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "ok": False,
+                    "status": "capability_disabled",
+                    "error_code": "cutover_route_disabled",
+                    "error": f"Internal route '/internal/{norm_subpath}' is not enabled in cutover state '{cutover_state.value}'.",
+                },
+            )
+        entry = rt.registry.internal_routes.get((norm_method, norm_subpath))
+        if entry is None:
+            any_method_match = any(sp == norm_subpath for (_m, sp) in rt.registry.internal_routes)
+            if any_method_match:
+                return JSONResponse(
+                    status_code=405,
+                    content={"ok": False, "status": "method_not_allowed", "error": "Method Not Allowed"},
+                )
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "ok": False,
+                    "status": "not_found",
+                    "error_code": "internal_route_not_found",
+                    "error": f"Internal route '/internal/{norm_subpath}' is not registered.",
+                },
+            )
+        req_cap, handler = entry
+        if req_cap is not None and req_cap not in rt.current_capabilities():
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "ok": False,
+                    "status": "capability_disabled",
+                    "error_code": "capability_disabled",
+                    "error": f"Capability '{req_cap.value}' is disabled.",
+                },
+            )
+        rt.in_flight += 1
+        try:
+            body: dict[str, Any] = {}
+            if norm_method in ("POST", "PUT", "PATCH"):
+                raw_body = await request.body()
+                if raw_body:
+                    try:
+                        parsed_body = await request.json()
+                    except Exception:
+                        return JSONResponse(
+                            status_code=400,
+                            content={"ok": False, "status": "bad_request", "error": "Invalid JSON"},
+                        )
+                    if not isinstance(parsed_body, dict):
+                        return JSONResponse(
+                            status_code=400,
+                            content={"ok": False, "status": "bad_request", "error": "JSON object required"},
+                        )
+                    body = parsed_body
+            else:
+                body = dict(request.query_params)
+            sig = inspect.signature(handler)
+            positional_count = sum(
+                1
+                for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            )
+            call_args: tuple[Any, ...] = (body,) if positional_count >= 1 else ()
+            if inspect.iscoroutinefunction(handler):
+                result = await handler(*call_args)
+            else:
+                result = await asyncio.to_thread(handler, *call_args)
+                if inspect.isawaitable(result):
+                    result = await result
+            if isinstance(result, tuple) and len(result) == 2:
+                status_code, payload = result
+                return JSONResponse(status_code=int(status_code), content=dict(payload))
+            if isinstance(result, dict):
+                res_copy = dict(result)
+                code = int(res_copy.pop("http_status", 200))
+                return JSONResponse(status_code=code, content=res_copy)
+            return JSONResponse(status_code=200, content={"ok": True})
+        finally:
             rt.in_flight = max(0, rt.in_flight - 1)
 
     return app

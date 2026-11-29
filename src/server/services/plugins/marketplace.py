@@ -20,6 +20,7 @@ page view. Without Redis every call fetches live.
 """
 
 import asyncio
+import inspect  # DALTON-HOOK(deployment-credentials): check optional marketplace kwarg on monkeypatched callables
 import logging
 import re
 from collections.abc import Iterable, Mapping
@@ -52,13 +53,16 @@ from src.server.services.plugins.discover import (
 from src.server.services.plugins.errors import PluginAmbiguous, PluginFatal
 from src.server.services.plugins.extension import NAMESPACE
 from src.server.services.plugins.fetch import (
+    canonical_catalog_archive_ref,  # DALTON-HOOK(deployment-credentials): match legacy signed archive installs only for the active catalog archive
     compose_subdir_url,
     compose_tree_url,
     fetch_plugin_source,
     PackageSite,
     forge_repository,
     in_catalog_tree,
+    in_signed_catalog_archive,  # DALTON-HOOK(deployment-credentials): server-side signed archive compatibility
     package_site,
+    strip_url_query_and_fragment,  # DALTON-HOOK(deployment-credentials): strip query/fragment/userinfo from public source_url
 )
 from src.server.services.plugins.icons import (
     github_avatar,
@@ -137,7 +141,8 @@ class _Home:
         if self.repo is not None:
             return compose_tree_url(self.repo, path, self.ref)
         try:
-            return compose_subdir_url(self.url, path)
+            # DALTON-HOOK(deployment-credentials): strip query, original fragment, and userinfo from archive base URL
+            return compose_subdir_url(strip_url_query_and_fragment(self.url), path)
         except ValueError:
             return None
 
@@ -270,7 +275,10 @@ def _source_url(
     """The install URL for an index entry, by the chooser's own reading."""
     if isinstance(source, LocalSource):
         return home.locate(source.path)
-    return source.url if source is not None else None
+    # DALTON-HOOK(deployment-credentials): strip query/fragment/userinfo from external entry source_url
+    if source is None or source.url is None:
+        return None
+    return strip_url_query_and_fragment(source.url)
 
 
 @dataclass(frozen=True)
@@ -444,7 +452,8 @@ def parse_catalog(
         raise PluginFatal("the catalog has no marketplace.json index")
     repo = forge_repository(url)
     home = _Home(
-        url=url,
+        # DALTON-HOOK(deployment-credentials): strip query, fragment, and userinfo from catalog home URL
+        url=strip_url_query_and_fragment(url),
         repo=repo[0] if repo else None,
         ref=repo[1] if repo else None,
         subdir=subdir,
@@ -531,8 +540,16 @@ def installed_from(
     for row in plugins:
         if row.get("source_type") != "git":
             continue
-        if (site := package_site(row.get("source_ref"))) is not None:
+        raw_ref = row.get("source_ref")
+        if (site := package_site(raw_ref)) is not None:
             by_place.setdefault(site.place, (site, row))
+        # DALTON-HOOK(deployment-credentials): only match query-stripped archive identity when confirmed to belong to the current catalog archive
+        if (
+            isinstance(raw_ref, str)
+            and (canon := canonical_catalog_archive_ref(raw_ref)) is not None
+            and (canon_site := package_site(canon)) is not None
+        ):
+            by_place.setdefault(canon_site.place, (canon_site, row))
     out: dict[str, Installed] = {}
     for entry in catalog.entries:
         site = package_site(entry.source_url)
@@ -556,14 +573,77 @@ def _extract_and_parse(url: str, raw: bytes, subdir: str | None) -> Catalog:
     return parse_catalog(url, files, subdir)
 
 
-async def _fetch_catalog(url: str) -> Catalog:
-    raw, subdir = await fetch_plugin_source(url, listed=True)
+def _resolve_marketplace_snapshot(marketplace: object | None = None):
+    # DALTON-HOOK(deployment-credentials): capture single-revision MarketplaceCredentialSnapshot
+    from src.dalton.deployment_credentials.snapshot import (
+        MarketplaceCredentialSnapshot,
+        get_marketplace_credentials,
+    )
+    from src.server.services.plugins import fetch as _fetch_mod
+
+    if isinstance(marketplace, MarketplaceCredentialSnapshot):
+        return marketplace
+    snap = get_marketplace_credentials()
+    if snap.url or snap.token or snap.revision > 0:
+        return snap
+    return MarketplaceCredentialSnapshot(
+        revision=snap.revision,
+        url=PLUGIN_MARKETPLACE_URL.strip() or _fetch_mod.PLUGIN_MARKETPLACE_URL.strip(),
+        token=_fetch_mod.PLUGIN_MARKETPLACE_TOKEN.strip(),
+    )
+
+
+def _accepts_marketplace_kwarg(fn: Any) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "marketplace" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+async def _fetch_catalog(url: str, *, marketplace: object | None = None) -> Catalog:
+    # DALTON-HOOK(deployment-credentials): pass same-revision marketplace snapshot when supported
+    if marketplace is not None and _accepts_marketplace_kwarg(fetch_plugin_source):
+        raw, subdir = await fetch_plugin_source(url, listed=True, marketplace=marketplace)
+    else:
+        raw, subdir = await fetch_plugin_source(url, listed=True)
     # Inflating the archive is CPU work bounded only by the archive caps: off
     # the event loop, as validate_package is.
     return await asyncio.to_thread(_extract_and_parse, url, raw, subdir)
 
 
-async def load_marketplace() -> Catalog | None:
+_SAFE_CATALOG_ERROR_MESSAGES: dict[str, str] = {
+    "invalid_source_url": "the plugin catalog source URL is invalid",
+    "redirect_missing_location": "the plugin catalog redirect could not be followed",
+    "invalid_redirect_location": "the plugin catalog redirect could not be followed",
+    "too_many_redirects": "the plugin catalog redirect limit was exceeded",
+    "upstream_http_error": "the plugin catalog upstream returned an error",
+    "fetch_timeout": "the plugin catalog request timed out",
+    "egress_blocked": "the plugin catalog source was refused",
+    "network_error": "the plugin catalog could not be reached",
+    "catalog_unavailable": "the plugin catalog could not be read",
+}
+
+
+def _safe_marketplace_error(exc: Exception) -> tuple[str, str, int | None]:
+    # DALTON-HOOK(deployment-credentials): map catalog exceptions to fixed safe error code and message
+    raw_code = getattr(exc, "code", None)
+    error_code = (
+        raw_code
+        if isinstance(raw_code, str) and raw_code in _SAFE_CATALOG_ERROR_MESSAGES
+        else "catalog_unavailable"
+    )
+    status_code = getattr(exc, "status_code", None)
+    if not isinstance(status_code, int):
+        resp = getattr(exc, "response", None)
+        cand = getattr(resp, "status_code", None)
+        status_code = cand if isinstance(cand, int) else None
+    return error_code, _SAFE_CATALOG_ERROR_MESSAGES[error_code], status_code
+
+
+async def load_marketplace(*, marketplace: object | None = None) -> Catalog | None:
     """The configured catalog, normalized; None when Discover is off.
 
     Raises PluginFatal with a user-facing message when the catalog cannot be
@@ -571,40 +651,75 @@ async def load_marketplace() -> Catalog | None:
     afterwards, so every worker answers a broken catalog alike without each
     refetching it.
     """
-    url = PLUGIN_MARKETPLACE_URL.strip()
+    # DALTON-HOOK(deployment-credentials): bind cache key (by URL fingerprint) and fetch to one MarketplaceCredentialSnapshot and log fingerprint + hostname only
+    from src.dalton.deployment_credentials.snapshot import (
+        marketplace_url_fingerprint,
+        marketplace_url_host,
+    )
+
+    mp_cfg = _resolve_marketplace_snapshot(marketplace)
+    url = mp_cfg.url.strip()
     if not url:
         return None
     cache = get_cache_client()
-    key = f"{_CACHE_PREFIX}{url}"
+    url_fp = marketplace_url_fingerprint(url)
+    key = f"{_CACHE_PREFIX}r{mp_cfg.revision}:{url_fp}"
     cached = await cache.get(key)
     if isinstance(cached, dict):
         if isinstance(cached.get("error"), str):
-            raise PluginFatal(cached["error"])
+            cached_code = cached.get("error_code")
+            safe_code = (
+                cached_code
+                if isinstance(cached_code, str)
+                and cached_code in _SAFE_CATALOG_ERROR_MESSAGES
+                else "catalog_unavailable"
+            )
+            raise PluginFatal(
+                _SAFE_CATALOG_ERROR_MESSAGES[safe_code],
+                code=safe_code,
+            )
         try:
             return Catalog.model_validate(cached.get("catalog"))
         except ValidationError:
             pass  # A shape this build cannot read: fetch again and overwrite.
 
+    host_label = marketplace_url_host(url)
     try:
-        catalog = await _fetch_catalog(url)
+        # Keep compatibility with unit tests that monkeypatch fetch_plugin_source without kwargs
+        catalog = await _fetch_catalog(
+            url,
+            marketplace=mp_cfg if (mp_cfg.revision > 0 or marketplace is not None) else None,
+        )
     except Exception as e:
         # Remembered whatever broke: a catalog that fails a reader in a way no
         # rule foresaw fails it again on every view, and each would refetch it.
-        message = "the plugin catalog could not be read"
-        if isinstance(e, PluginFatal):
-            message = f"{message}: {e}"
-            logger.warning("[marketplace] %s (%s)", message, url)
-        else:
-            logger.exception("[marketplace] %s (%s)", message, url)
-        await cache.set(key, {"error": message}, ttl=FAILURE_TTL_SECONDS)
-        raise PluginFatal(message) from e
+        # DALTON-HOOK(deployment-credentials): never log, cache, or return raw exception text
+        error_code, safe_message, status_code = _safe_marketplace_error(e)
+        logger.warning(
+            "[marketplace] catalog load failed host=%s url_fp=%s error_code=%s exc_type=%s status_code=%s",
+            host_label,
+            url_fp,
+            error_code,
+            type(e).__name__,
+            status_code,
+        )
+        await cache.set(
+            key,
+            {"error": safe_message, "error_code": error_code},
+            ttl=FAILURE_TTL_SECONDS,
+        )
+        raise PluginFatal(
+            safe_message,
+            code=error_code,
+            status_code=status_code,
+        ) from None
     await cache.set(
         key, {"catalog": catalog.model_dump(mode="json")}, ttl=CACHE_TTL_SECONDS
     )
     return catalog
 
 
-async def lists_source(url: str) -> bool:
+async def lists_source(url: str, *, marketplace: object | None = None) -> bool:
     """Whether the configured catalog offers ``url`` as one of its entries.
 
     What an install or update asks before fetching with the marketplace
@@ -612,10 +727,18 @@ async def lists_source(url: str) -> bool:
     name a source URL, and a folder the catalog does not list is not one it
     offers. A source outside the catalog's own tree never reads the catalog.
     """
-    if not in_catalog_tree(url) or (site := package_site(url)) is None:
+    # DALTON-HOOK(deployment-credentials): evaluate tree/signed-archive membership and catalog load against the same snapshot
+    mp_cfg = _resolve_marketplace_snapshot(marketplace)
+    if not (
+        in_catalog_tree(url, marketplace=mp_cfg)
+        or in_signed_catalog_archive(url, marketplace=mp_cfg)
+    ) or (site := package_site(url)) is None:
         return False
     try:
-        catalog = await load_marketplace()
+        if _accepts_marketplace_kwarg(load_marketplace):
+            catalog = await load_marketplace(marketplace=mp_cfg)
+        else:
+            catalog = await load_marketplace()
     except PluginFatal:
         return False
     return catalog is not None and any(

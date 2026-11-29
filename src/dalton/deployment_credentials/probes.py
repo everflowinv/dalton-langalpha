@@ -1,15 +1,14 @@
-"""Real-endpoint credential probes for deployment-level integrations (§3.2).
+"""Real-endpoint credential probes for deployment-level integrations (§3.2, §5.2.1).
 
 Distinguishes network reachability from client credential validity without ever
 logging, caching, or returning secrets or issued access tokens:
-- ``google_oauth``: POSTs to Google's official token endpoint with a fixed dummy
-  authorization code and the standard callback URI; ``invalid_grant`` proves
-  Google authenticated the client ID & secret while ``invalid_client`` /
-  ``unauthorized_client`` proves invalid credentials.
-- ``feishu_app``: POSTs to Feishu's official ``tenant_access_token/internal``
-  endpoint; ``code == 0`` proves valid credentials and immediately discards the
-  returned ``tenant_access_token``; distinguishes ``10003`` (invalid param),
-  ``10014`` (app unavailable), and secret/credential errors.
+- Batch 1: ``google_oauth``, ``feishu_app``.
+- Batch 2 (10 targets): 9 vendor-key probes reusing ``setup_settings/key_test.py``
+  endpoint specs (``fmp``, ``tavily``, ``serper``, ``exa``, ``bocha``, ``parallel``,
+  ``firecrawl_keys``, ``daytona``, ``e2b``) with response-body checks for ``fmp``
+  and ``bocha`` + revision-fenced ``firecrawl_keys`` slot probing, plus
+  ``plugin_marketplace`` with pure-HTTPS validation, ``pin_public_url``, single-revision
+  binding, and hostname-only error logging.
 """
 
 from __future__ import annotations
@@ -19,31 +18,49 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import quote, urlsplit
 
 import httpx
+import httpx2
 
+from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials.catalog import (
     FEISHU_APP_ID_KEY,
     FEISHU_APP_SECRET_KEY,
+    FIRECRAWL_API_KEY,
     GOOGLE_OAUTH_CLIENT_ID_KEY,
     GOOGLE_OAUTH_CLIENT_SECRET_KEY,
+    PLUGIN_MARKETPLACE_TOKEN_KEY,
+    PLUGIN_MARKETPLACE_URL_KEY,
+    get_credential_group_spec,
+    get_field_specs,
     group_keys,
+    group_lock_keys,
 )
 from src.dalton.deployment_credentials.snapshot import (
     _validate_credential_value,
+    marketplace_url_host,
     query_feishu_vault_pair_strict,
+    resolve_firecrawl_key_pool,
 )
 from src.dalton.deployment_credentials.store import (
     _MAX_VALUE_LENGTH,
+    DeploymentSettingConflictError,
     DeploymentSettingValidationError,
     read_settings_snapshot,
+    validate_marketplace_url,
+    validate_marketplace_url_and_token,
 )
 from src.dalton.integrations.constants import (
     GOOGLE_OAUTH_CALLBACK_PATH,
     build_integration_redirect_uri,
 )
 from src.dalton.profile import DeploymentProfile, resolve_profile
+from src.server.services.mcp_oauth.http import OAuthHopBlocked, pinned_stream_client
+from src.server.services.plugins.fetch import forge_repository, normalize_forge_url
 from src.server.services.setup_settings import environment as setup_env
+from src.server.services.setup_settings.key_test import get_probe_spec
+from src.server.utils.egress_guard import EgressBlockedError, pin_public_url
 
 logger = logging.getLogger(__name__)
 
@@ -54,8 +71,22 @@ FEISHU_TENANT_TOKEN_ENDPOINT = (
 GOOGLE_PROBE_INVALID_CODE = "dalton_probe_invalid_code"
 PROBE_TIMEOUT_SECONDS = 8.0
 PROBE_TOTAL_TIMEOUT_SECONDS = 10.0
+_MARKETPLACE_PROBE_MAX_BYTES = 1024 * 1024
 
-ProbeTarget = Literal["google_oauth", "feishu_app"]
+ProbeTarget = Literal[
+    "google_oauth",
+    "feishu_app",
+    "fmp",
+    "tavily",
+    "serper",
+    "exa",
+    "bocha",
+    "parallel",
+    "firecrawl_keys",
+    "daytona",
+    "e2b",
+    "plugin_marketplace",
+]
 ProbeVerdict = Literal[
     "valid",
     "invalid_credentials",
@@ -67,6 +98,18 @@ ProbeVerdict = Literal[
 _FEISHU_SECRET_ERROR_CODES: frozenset[int] = frozenset(
     {10004, 10012, 10013, 20001, 20003, 20004}
 )
+
+_VENDOR_KEY_PROBE_MAP: dict[str, str] = {
+    "fmp": "FMP_API_KEY",
+    "tavily": "TAVILY_API_KEY",
+    "serper": "SERPER_API_KEY",
+    "exa": "EXA_API_KEY",
+    "bocha": "BOCHA_API_KEY",
+    "parallel": "PARALLEL_API_KEY",
+    "firecrawl_keys": "FIRECRAWL_API_KEY",
+    "daytona": "DAYTONA_API_KEY",
+    "e2b": "E2B_API_KEY",
+}
 
 
 @dataclass(frozen=True)
@@ -97,23 +140,61 @@ def create_probe_http_client() -> httpx.AsyncClient:
     )
 
 
-async def _resolve_existing_group_values(target: ProbeTarget) -> tuple[dict[str, str], bool]:
+def _assert_probe_target_allowed(
+    target: ProbeTarget,
+    profile: DeploymentProfile,
+) -> None:
+    """Enforce shared ``DEFAULT_MAX_BATCH`` and ``profile`` visibility gates on probes (§2.1, §3.1)."""
+    group_spec = get_credential_group_spec(target)
+    if group_spec is None or group_spec.batch > dc_catalog.DEFAULT_MAX_BATCH:
+        raise DeploymentSettingValidationError(
+            [{"setting_name": "_unknown", "reason": "unknown_setting"}]
+        )
+    visible_targets = {
+        spec.test_kind
+        for spec in get_field_specs(profile=profile)
+        if spec.test_kind is not None
+    }
+    if target not in visible_targets:
+        raise DeploymentSettingValidationError(
+            [{"setting_name": "_unknown", "reason": "unknown_setting"}]
+        )
+
+
+async def _resolve_existing_group_values(
+    target: ProbeTarget,
+    *,
+    expected_revision: int | None = None,
+    require_revision_on_saved: bool = False,
+) -> tuple[dict[str, str], bool]:
     """Resolve current effective values for ``target`` using §2.3 single-source precedence.
 
-    Returns ``(values_dict, vault_error)``. Reads fresh DB snapshot when startup
-    env does not own the group so probes reflect newly committed settings even
-    before local worker refresh completes.
+    Returns ``(values_dict, vault_error)``. Enforces ``expected_revision`` against a
+    single ``read_settings_snapshot()`` read when saved rows are consulted.
     """
     keys = group_keys(target)
+    lock_keys = group_lock_keys(target)
     at_start = setup_env._snapshot()
-    if any(setup_env.set_outside_app(k) for k in keys):
+    if any(setup_env.set_outside_app(k) for k in lock_keys):
         return (
-            {k: str(at_start[k]) for k in keys if isinstance(at_start.get(k), str) and at_start[k]},
+            {
+                k: str(at_start[k]).strip()
+                for k in keys
+                if isinstance(at_start.get(k), str) and at_start[k].strip()
+            },
             False,
         )
 
-    _revision, saved_rows = await read_settings_snapshot()
+    current_revision, saved_rows = await read_settings_snapshot()
+    if expected_revision is not None and expected_revision != current_revision:
+        raise DeploymentSettingConflictError(
+            "revision_conflict", current_revision=current_revision
+        )
     if any(k in saved_rows for k in keys):
+        if require_revision_on_saved and expected_revision is None:
+            raise DeploymentSettingConflictError(
+                "revision_conflict", current_revision=current_revision
+            )
         return ({k: saved_rows[k] for k in keys if k in saved_rows}, False)
 
     if target == "feishu_app":
@@ -137,7 +218,10 @@ def _validate_draft_values(
     raise ``DeploymentSettingValidationError`` with ``_unknown`` so unrecognized
     names and raw values stay out of 422 responses.
     """
-    allowed = set(group_keys(target))
+    if target == "firecrawl_keys":
+        allowed = {FIRECRAWL_API_KEY}
+    else:
+        allowed = set(group_keys(target))
     unknown_errors: list[dict[str, str]] = []
     cleaned_draft: dict[str, str] = {}
     cleared_keys: set[str] = set()
@@ -169,6 +253,18 @@ def _validate_draft_values(
                 verdict="format_invalid",
                 detail_code="value_too_long",
             )
+        if key == PLUGIN_MARKETPLACE_URL_KEY:
+            validated_url, url_err = validate_marketplace_url(stripped)
+            if url_err is not None or validated_url is None:
+                return {}, set(), ProbeResult(
+                    ok=False,
+                    network_reachable=False,
+                    credentials_valid=None,
+                    verdict="format_invalid",
+                    detail_code=url_err or "invalid_marketplace_url",
+                )
+            cleaned_draft[key] = validated_url
+            continue
         cleaned, is_invalid = _validate_credential_value(stripped)
         if is_invalid or cleaned is None:
             return {}, set(), ProbeResult(
@@ -447,28 +543,649 @@ async def probe_feishu_app(
     return result
 
 
+def _classify_fmp_response(response: httpx.Response) -> ProbeResult:
+    status = response.status_code
+    if status in (402, 429):
+        return ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=None,
+            verdict="rate_limited",
+            detail_code="rate_limited" if status == 429 else "plan_limit",
+        )
+    if status in (401, 403):
+        return ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=False,
+            verdict="invalid_credentials",
+            detail_code="fmp_invalid_key",
+        )
+    if status >= 500:
+        return ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code=f"upstream_http_{status}",
+        )
+    if status == 200:
+        try:
+            payload = response.json()
+        except ValueError:
+            return ProbeResult(
+                ok=False,
+                network_reachable=True,
+                credentials_valid=False,
+                verdict="invalid_credentials",
+                detail_code="fmp_invalid_response",
+            )
+        if isinstance(payload, Mapping) and "limit reach" in str(
+            payload.get("Error Message") or ""
+        ).lower():
+            return ProbeResult(
+                ok=False,
+                network_reachable=True,
+                credentials_valid=None,
+                verdict="rate_limited",
+                detail_code="fmp_limit_reached",
+            )
+        if isinstance(payload, list) and len(payload) > 0:
+            return ProbeResult(
+                ok=True,
+                network_reachable=True,
+                credentials_valid=True,
+                verdict="valid",
+                detail_code="fmp_verified",
+            )
+        return ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=False,
+            verdict="invalid_credentials",
+            detail_code="fmp_invalid_response",
+        )
+    return ProbeResult(
+        ok=False,
+        network_reachable=True,
+        credentials_valid=False,
+        verdict="invalid_credentials",
+        detail_code=f"http_{status}",
+    )
+
+
+def _classify_bocha_response(response: httpx.Response) -> ProbeResult:
+    status = response.status_code
+    if status in (402, 429, 432, 433):
+        return ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=None,
+            verdict="rate_limited",
+            detail_code="rate_limited",
+        )
+    if status in (401, 403):
+        return ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=False,
+            verdict="invalid_credentials",
+            detail_code="bocha_invalid_credentials",
+        )
+    if status >= 500:
+        return ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code=f"upstream_http_{status}",
+        )
+    if status < 300:
+        try:
+            payload = response.json()
+        except ValueError:
+            return ProbeResult(
+                ok=False,
+                network_reachable=True,
+                credentials_valid=False,
+                verdict="invalid_credentials",
+                detail_code="bocha_invalid_response",
+            )
+        if isinstance(payload, Mapping):
+            raw_code = payload.get("code")
+            if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+                if raw_code == 200:
+                    return ProbeResult(
+                        ok=True,
+                        network_reachable=True,
+                        credentials_valid=True,
+                        verdict="valid",
+                        detail_code="bocha_verified",
+                    )
+                if raw_code in (402, 429, 432, 433):
+                    return ProbeResult(
+                        ok=False,
+                        network_reachable=True,
+                        credentials_valid=None,
+                        verdict="rate_limited",
+                        detail_code="bocha_rate_limited",
+                    )
+            msg = str(payload.get("msg") or payload.get("message") or "").lower()
+            if "limit" in msg or "quota" in msg or "rate" in msg:
+                return ProbeResult(
+                    ok=False,
+                    network_reachable=True,
+                    credentials_valid=None,
+                    verdict="rate_limited",
+                    detail_code="bocha_rate_limited",
+                )
+        return ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=False,
+            verdict="invalid_credentials",
+            detail_code="bocha_invalid_credentials",
+        )
+    return ProbeResult(
+        ok=False,
+        network_reachable=True,
+        credentials_valid=False,
+        verdict="invalid_credentials",
+        detail_code=f"http_{status}",
+    )
+
+
+def _classify_standard_vendor_response(response: httpx.Response) -> ProbeResult:
+    status = response.status_code
+    if status < 300:
+        return ProbeResult(
+            ok=True,
+            network_reachable=True,
+            credentials_valid=True,
+            verdict="valid",
+            detail_code="vendor_verified",
+        )
+    if status in (401, 403):
+        return ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=False,
+            verdict="invalid_credentials",
+            detail_code="invalid_credentials",
+        )
+    if status in (402, 429, 432, 433):
+        return ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=None,
+            verdict="rate_limited",
+            detail_code="rate_limited",
+        )
+    if status >= 500:
+        return ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code=f"upstream_http_{status}",
+        )
+    return ProbeResult(
+        ok=False,
+        network_reachable=True,
+        credentials_valid=False,
+        verdict="invalid_credentials",
+        detail_code=f"http_{status}",
+    )
+
+
+async def probe_vendor_key(
+    target: ProbeTarget,
+    api_key: str,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> ProbeResult:
+    """Execute one vendor-key probe reusing ``setup_settings/key_test.py`` endpoint specs."""
+    spec_key = _VENDOR_KEY_PROBE_MAP.get(target)
+    spec = get_probe_spec(spec_key) if spec_key else None
+    if spec is None:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="unsupported_probe",
+        )
+
+    auth_val = f"Bearer {api_key}" if spec.bearer else api_key
+    headers = {spec.header: auth_val, "Accept": "application/json"}
+    try:
+        async with asyncio.timeout(PROBE_TIMEOUT_SECONDS):
+            if http_client is not None:
+                response = await http_client.request(
+                    spec.method,
+                    spec.url,
+                    params=spec.params or None,
+                    json=spec.json,
+                    headers=headers,
+                )
+            else:
+                async with create_probe_http_client() as owned_client:
+                    response = await owned_client.request(
+                        spec.method,
+                        spec.url,
+                        params=spec.params or None,
+                        json=spec.json,
+                        headers=headers,
+                    )
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        logger.info(
+            "Deployment credential probe failed target=%s error=%s",
+            target,
+            type(exc).__name__,
+        )
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code="network_timeout",
+        )
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+        logger.info(
+            "Deployment credential probe failed target=%s error=%s",
+            target,
+            type(exc).__name__,
+        )
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code="network_error",
+        )
+
+    if target == "fmp":
+        result = _classify_fmp_response(response)
+    elif target == "bocha":
+        result = _classify_bocha_response(response)
+    else:
+        result = _classify_standard_vendor_response(response)
+
+    logger.info(
+        "Deployment credential probe finished target=%s verdict=%s detail_code=%s",
+        target,
+        result.verdict,
+        result.detail_code,
+    )
+    return result
+
+
+async def probe_plugin_marketplace(
+    url: str,
+    token: str | None = None,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> ProbeResult:
+    """Verify plugin marketplace URL (+ optional private GitHub token) via ``pin_public_url`` (§3.2).
+
+    Logs only the parsed hostname (never full URL, query, fragment, or token).
+    """
+    validated_url, _err_setting, combo_err = validate_marketplace_url_and_token(url, token)
+    if combo_err is not None or validated_url is None:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code=combo_err or "invalid_marketplace_url",
+        )
+
+    host_label = marketplace_url_host(validated_url)
+    try:
+        archive_url, _subdir = normalize_forge_url(validated_url)
+    except ValueError:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="invalid_marketplace_url",
+        )
+
+    cleaned_token = (token or "").strip()
+    if cleaned_token:
+        repo_info = forge_repository(validated_url)
+        assert repo_info is not None
+        repo_url, ref = repo_info
+        target_url = (
+            f"https://api.github.com/repos{urlsplit(repo_url).path}"
+            f"/commits/{quote(ref or 'HEAD', safe='')}?per_page=1"
+        )
+        headers = {
+            "Authorization": f"Bearer {cleaned_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+    else:
+        target_url = archive_url
+        headers = {"Accept": "*/*"}
+
+    try:
+        pinned = await pin_public_url(target_url)
+    except (EgressBlockedError, OAuthHopBlocked) as exc:
+        logger.info(
+            "Deployment credential probe blocked target=plugin_marketplace host=%s error=%s",
+            host_label,
+            type(exc).__name__,
+        )
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="egress_blocked",
+        )
+
+    try:
+        async with asyncio.timeout(PROBE_TIMEOUT_SECONDS):
+            if http_client is not None:
+                async with http_client.stream("GET", target_url, headers=headers) as response:
+                    status = response.status_code
+            else:
+                async with pinned_stream_client(
+                    pinned,
+                    max_bytes=_MARKETPLACE_PROBE_MAX_BYTES,
+                ) as owned_client:
+                    async with owned_client.stream("GET", target_url, headers=headers) as response:
+                        status = response.status_code
+    except (TimeoutError, httpx.TimeoutException, httpx2.TimeoutException) as exc:
+        logger.info(
+            "Deployment credential probe failed target=plugin_marketplace host=%s error=%s",
+            host_label,
+            type(exc).__name__,
+        )
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code="network_timeout",
+        )
+    except (httpx.HTTPError, httpx2.HTTPError, OAuthHopBlocked, OSError) as exc:
+        logger.info(
+            "Deployment credential probe failed target=plugin_marketplace host=%s error=%s",
+            host_label,
+            type(exc).__name__,
+        )
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code="network_error",
+        )
+
+    success_statuses = (200,) if cleaned_token else (200, 302)
+    if status in success_statuses:
+        result = ProbeResult(
+            ok=True,
+            network_reachable=True,
+            credentials_valid=True,
+            verdict="valid",
+            detail_code="marketplace_verified",
+        )
+    elif status in (401, 403, 404):
+        result = ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=False,
+            verdict="invalid_credentials",
+            detail_code="marketplace_access_denied",
+        )
+    elif status == 429:
+        result = ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=None,
+            verdict="rate_limited",
+            detail_code="rate_limited",
+        )
+    elif status >= 500:
+        result = ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=None,
+            verdict="network_error",
+            detail_code=f"upstream_http_{status}",
+        )
+    else:
+        result = ProbeResult(
+            ok=False,
+            network_reachable=True,
+            credentials_valid=False,
+            verdict="invalid_credentials",
+            detail_code=f"http_{status}",
+        )
+
+    logger.info(
+        "Deployment credential probe finished target=plugin_marketplace host=%s verdict=%s detail_code=%s",
+        host_label,
+        result.verdict,
+        result.detail_code,
+    )
+    return result
+
+
+async def _run_firecrawl_probe(
+    cleaned_draft: Mapping[str, str],
+    cleared_keys: set[str],
+    *,
+    slot: int | None,
+    expected_revision: int | None,
+    http_client: httpx.AsyncClient | None,
+) -> ProbeResult:
+    if FIRECRAWL_API_KEY in cleared_keys:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="incomplete_credential_group",
+        )
+    if FIRECRAWL_API_KEY in cleaned_draft:
+        return await probe_vendor_key(
+            "firecrawl_keys",
+            cleaned_draft[FIRECRAWL_API_KEY],
+            http_client=http_client,
+        )
+
+    eff_slot = 1 if slot is None else slot
+    if not isinstance(eff_slot, int) or isinstance(eff_slot, bool) or eff_slot < 1:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="invalid_slot_reference",
+        )
+
+    env_pool = resolve_firecrawl_key_pool(saved_rows_override={})
+    if env_pool.source == "env":
+        if eff_slot > len(env_pool.keys):
+            return ProbeResult(
+                ok=False,
+                network_reachable=False,
+                credentials_valid=None,
+                verdict="format_invalid",
+                detail_code="invalid_slot_reference",
+            )
+        return await probe_vendor_key(
+            "firecrawl_keys",
+            env_pool.keys[eff_slot - 1],
+            http_client=http_client,
+        )
+
+    current_revision, saved_rows = await read_settings_snapshot()
+    if expected_revision is not None and expected_revision != current_revision:
+        raise DeploymentSettingConflictError(
+            "revision_conflict", current_revision=current_revision
+        )
+    saved_pool = resolve_firecrawl_key_pool(
+        environ_override={},
+        saved_rows_override=saved_rows,
+        revision_override=current_revision,
+    )
+    if saved_pool.source == "saved":
+        if expected_revision is None:
+            raise DeploymentSettingConflictError(
+                "revision_conflict", current_revision=current_revision
+            )
+        if eff_slot > len(saved_pool.keys):
+            return ProbeResult(
+                ok=False,
+                network_reachable=False,
+                credentials_valid=None,
+                verdict="format_invalid",
+                detail_code="invalid_slot_reference",
+            )
+        return await probe_vendor_key(
+            "firecrawl_keys",
+            saved_pool.keys[eff_slot - 1],
+            http_client=http_client,
+        )
+
+    return ProbeResult(
+        ok=False,
+        network_reachable=False,
+        credentials_valid=None,
+        verdict="format_invalid",
+        detail_code="incomplete_credential_group",
+    )
+
+
+async def _run_marketplace_probe(
+    cleaned_draft: Mapping[str, str],
+    cleared_keys: set[str],
+    *,
+    expected_revision: int | None,
+    confirm_url_rebind: bool,
+    http_client: httpx.AsyncClient | None,
+) -> ProbeResult:
+    if PLUGIN_MARKETPLACE_URL_KEY in cleared_keys:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="incomplete_credential_group",
+        )
+
+    all_draft_supplied = (
+        PLUGIN_MARKETPLACE_URL_KEY in cleaned_draft
+        and (
+            PLUGIN_MARKETPLACE_TOKEN_KEY in cleaned_draft
+            or PLUGIN_MARKETPLACE_TOKEN_KEY in cleared_keys
+        )
+    )
+    # Always inspect current effective/saved marketplace config so complete-draft URL
+    # rebinds still enforce the same ``confirm_url_rebind`` check as ``PUT`` when a
+    # private token is already stored.
+    existing, _vault_err = await _resolve_existing_group_values(
+        "plugin_marketplace",
+        expected_revision=expected_revision,
+        require_revision_on_saved=not all_draft_supplied,
+    )
+    old_url = existing.get(PLUGIN_MARKETPLACE_URL_KEY, "")
+    old_token = existing.get(PLUGIN_MARKETPLACE_TOKEN_KEY, "")
+    draft_url = cleaned_draft.get(PLUGIN_MARKETPLACE_URL_KEY)
+    url_changed = draft_url is not None and draft_url != old_url
+    if url_changed and old_token:
+        token_addressed = (
+            PLUGIN_MARKETPLACE_TOKEN_KEY in cleaned_draft
+            or PLUGIN_MARKETPLACE_TOKEN_KEY in cleared_keys
+        )
+        if not token_addressed or not confirm_url_rebind:
+            return ProbeResult(
+                ok=False,
+                network_reachable=False,
+                credentials_valid=None,
+                verdict="format_invalid",
+                detail_code="token_reentry_required_on_url_change",
+            )
+    eff_url = draft_url if draft_url is not None else old_url
+    if PLUGIN_MARKETPLACE_TOKEN_KEY in cleared_keys:
+        eff_token = ""
+    elif PLUGIN_MARKETPLACE_TOKEN_KEY in cleaned_draft:
+        eff_token = cleaned_draft[PLUGIN_MARKETPLACE_TOKEN_KEY]
+    else:
+        eff_token = old_token
+
+    if not eff_url:
+        return ProbeResult(
+            ok=False,
+            network_reachable=False,
+            credentials_valid=None,
+            verdict="format_invalid",
+            detail_code="incomplete_credential_group",
+        )
+    return await probe_plugin_marketplace(
+        eff_url,
+        eff_token or None,
+        http_client=http_client,
+    )
+
+
 async def run_credential_probe(
     target: ProbeTarget,
     draft_values: Mapping[str, Any] | None = None,
     *,
     profile: DeploymentProfile | None = None,
+    expected_revision: int | None = None,
+    slot: int | None = None,
+    confirm_url_rebind: bool = False,
     http_client: httpx.AsyncClient | None = None,
 ) -> ProbeResult:
     """Resolve effective or draft credentials for ``target`` and run its real-endpoint probe.
 
-    Enforces a single end-to-end deadline (``PROBE_TOTAL_TIMEOUT_SECONDS``) covering
-    pre-probe DB/Vault resolution and the outbound official HTTP request.
+    Enforces ``DEFAULT_MAX_BATCH`` and ``profile`` visibility gates, saved-secret
+    ``expected_revision`` fencing, and a single end-to-end deadline
+    (``PROBE_TOTAL_TIMEOUT_SECONDS``).
     """
-    _ = resolve_profile() if profile is None else profile
-    cleaned_draft, cleared_keys, format_error = _validate_draft_values(target, draft_values or {})
+    active_profile = resolve_profile() if profile is None else profile
+    _assert_probe_target_allowed(target, active_profile)
+
+    cleaned_draft, cleared_keys, format_error = _validate_draft_values(
+        target, draft_values or {}
+    )
     if format_error is not None:
         return format_error
 
-    keys = group_keys(target)
+    group_spec = get_credential_group_spec(target)
+    assert group_spec is not None
+    require_rev = group_spec.batch >= 2
+
     try:
         async with asyncio.timeout(PROBE_TOTAL_TIMEOUT_SECONDS):
+            if target == "firecrawl_keys":
+                return await _run_firecrawl_probe(
+                    cleaned_draft,
+                    cleared_keys,
+                    slot=slot,
+                    expected_revision=expected_revision,
+                    http_client=http_client,
+                )
+
+            if target == "plugin_marketplace":
+                return await _run_marketplace_probe(
+                    cleaned_draft,
+                    cleared_keys,
+                    expected_revision=expected_revision,
+                    confirm_url_rebind=confirm_url_rebind,
+                    http_client=http_client,
+                )
+
+            keys = group_keys(target)
             if cleared_keys:
-                # Any explicitly cleared key leaves a pair_required group incomplete.
                 return ProbeResult(
                     ok=False,
                     network_reachable=False,
@@ -480,7 +1197,11 @@ async def run_credential_probe(
             if all(k in cleaned_draft for k in keys):
                 effective = dict(cleaned_draft)
             else:
-                existing, vault_error = await _resolve_existing_group_values(target)
+                existing, vault_error = await _resolve_existing_group_values(
+                    target,
+                    expected_revision=expected_revision,
+                    require_revision_on_saved=require_rev,
+                )
                 if vault_error and not cleaned_draft:
                     return ProbeResult(
                         ok=False,
@@ -525,11 +1246,20 @@ async def run_credential_probe(
                     http_client=http_client,
                 )
 
-            return await probe_feishu_app(
-                resolved[FEISHU_APP_ID_KEY],
-                resolved[FEISHU_APP_SECRET_KEY],
+            if target == "feishu_app":
+                return await probe_feishu_app(
+                    resolved[FEISHU_APP_ID_KEY],
+                    resolved[FEISHU_APP_SECRET_KEY],
+                    http_client=http_client,
+                )
+
+            return await probe_vendor_key(
+                target,
+                resolved[keys[0]],
                 http_client=http_client,
             )
+    except DeploymentSettingConflictError:
+        raise
     except TimeoutError as exc:
         logger.info(
             "Deployment credential probe timed out target=%s error=%s",
@@ -557,5 +1287,7 @@ __all__ = [
     "create_probe_http_client",
     "probe_feishu_app",
     "probe_google_oauth",
+    "probe_plugin_marketplace",
+    "probe_vendor_key",
     "run_credential_probe",
 ]

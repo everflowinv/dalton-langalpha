@@ -14,11 +14,19 @@ class PluginFatal(Exception):
     422 carrying the collected diagnostics.
     """
 
+    # DALTON-HOOK(deployment-credentials): attach fixed safe error code and status_code on PluginFatal
     def __init__(
-        self, message: str, *, diagnostics: list[Diagnostic] | None = None
+        self,
+        message: str,
+        *,
+        diagnostics: list[Diagnostic] | None = None,
+        code: str | None = None,
+        status_code: int | None = None,
     ):
         super().__init__(message)
         self.diagnostics = diagnostics or []
+        self.code = code
+        self.status_code = status_code
 
 
 class PluginAmbiguous(Exception):

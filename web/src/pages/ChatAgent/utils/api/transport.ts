@@ -5,11 +5,12 @@
  */
 import { api } from '@/api/client';
 import { isDaltonLocalAuth } from '@/config/daltonAuth'; // DALTON-HOOK(standalone-core): single 401 token refresh & retry for SSE streams in local auth mode
-import { authSessionCheck } from '@/lib/authResets'; // DALTON-HOOK(standalone-core): verify session identity before SSE 401 retry
+import { authSessionCheck } from '@/lib/authResets';
 import { authGeneration, bearerTokenOf, getAuthHeaders, refreshAccessToken } from '@/lib/authToken';
 import { holdReload } from '@/lib/reloadHolds';
 import { RUN_STREAM_BEAT_MS, watchStreamSilence, type StreamSilenceWatch } from '@/lib/streamSilence';
 import { noteIfSuspended } from '@/lib/accountSuspension';
+import { edgeBlockKind, edgeBlockMessage, noteEdgeBlock, type EdgeBlockKind } from '@/lib/edgeBlock';
 // DALTON-HOOK(team-model-catalog): observe X-Dalton-Catalog-Revision and catalog 400 errors on raw SSE fetch streams
 import { observeCatalogModelError, observeCatalogRevisionHeader } from '@/lib/dalton/catalogRevision';
 // DALTON-HOOK(antigravity-series): gate onRunIdResolved on unified stream run-admission predicate
@@ -101,8 +102,8 @@ export async function streamFetch(
   // For a stream whose server keeps it alive; a replay just ends.
   keptAlive?: KeptAlive,
 ): Promise<StreamResult> {
-  // DALTON-HOOK(standalone-core): snapshot session identity so 401 SSE retry never replays under another user
   const sameSession = authSessionCheck();
+  // DALTON-HOOK(standalone-core): snapshot auth generation so 401 SSE retry never replays under another user
   const initialToken = bearerTokenOf(new Headers(opts.headers).get('Authorization'));
   const sentAs = initialToken ? authGeneration() : undefined;
   let res: Response;
@@ -175,6 +176,14 @@ export async function streamFetch(
     if (res.status === 413) {
       const err: Error & { status?: number } = new Error('Files too large. Try smaller files or fewer attachments.');
       err.status = 413;
+      throw err;
+    }
+    const edge = edgeBlockKind(res.status, (name) => res.headers.get(name));
+    if (edge) {
+      if (sameSession()) noteEdgeBlock(edge, opts.method || 'GET', url, res.headers.get('cf-ray'));
+      const err: Error & { status?: number; edgeBlocked?: EdgeBlockKind } = new Error(edgeBlockMessage(edge));
+      err.status = res.status;
+      err.edgeBlocked = edge;
       throw err;
     }
     // Handle 404 specifically for history replay (expected for new threads)

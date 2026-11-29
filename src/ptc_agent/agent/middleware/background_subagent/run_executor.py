@@ -18,6 +18,7 @@ from langchain_core.messages import ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
+from ptc_agent.agent.tools.command_handoff import run_shelf
 from ptc_agent.agent.middleware.background_subagent.context import (
     current_background_token_tracker,
 )
@@ -304,7 +305,9 @@ async def _run_background_task(
                 if subagent_snapshot is not None
                 else nullcontext()
             ):
-                async with _child_credit_lane(task, tracker, tool_tracker, label):
+                # The commands its calls set aside for a message sent to it, which
+                # stop when the run does, as every command of a subagent's does.
+                async with run_shelf(), _child_credit_lane(task, tracker, tool_tracker, label):
                     # DALTON-HOOK(subagent-caps): wait until a Redis slot lease is held
                     # before invoking the subagent handler, and release it in finally.
                     await wait_for_subagent_slot(task, registry=registry)

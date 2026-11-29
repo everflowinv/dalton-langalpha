@@ -1,0 +1,30 @@
+{
+  "transcript_search_googl_raw": {
+    "results": [
+      {
+        "doc_id": "ae_googl_q2_2026",
+        "title": "Alphabet Q2 2026 Earnings Call Transcript",
+        "publish_time": "2026-07-24T22:00:00Z",
+        "companies": ["Alphabet Inc."],
+        "source_attribution": {"markdown": "[AlphaEngine] Alphabet Q2 2026 Earnings Call"}
+      },
+      {
+        "doc_id": "ae_other_unrelated",
+        "title": "Unrelated Sector Roundup Call",
+        "publish_time": "2026-07-23T12:00:00Z",
+        "companies": ["Alphabet Inc."],
+        "source_attribution": {"markdown": "[AlphaEngine] Roundup"}
+      }
+    ],
+    "returned": 2,
+    "has_more": false
+  },
+  "get_document_raw": {
+    "metadata": {
+      "doc_id": "ae_googl_q2_2026",
+      "title": "Alphabet Q2 2026 Earnings Call Transcript"
+    },
+    "text": "Management noted strong Cloud and Search momentum in Q2 2026.",
+    "returned_chars": 60
+  }
+}

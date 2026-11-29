@@ -7,6 +7,7 @@ projection of ``KeySpec(name, group, provider)``.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -16,14 +17,40 @@ from src.dalton.profile import DeploymentProfile, resolve_profile
 if TYPE_CHECKING:
     from src.server.services.setup_settings.catalog import KeySpec
 
-InputKind = Literal["secret", "text", "url", "boolean", "boolean_one", "select", "textarea"]
-RestartKind = Literal["none", "next_turn", "sandbox_hint", "gateway_hint", "transcription_hint"]
+InputKind = Literal[
+    "secret",
+    "secret_list",
+    "text",
+    "url",
+    "boolean",
+    "boolean_one",
+    "select",
+    "textarea",
+]
+RestartKind = Literal[
+    "none",
+    "next_turn",
+    "new_sandbox",
+    "rebuild_edge",
+    "sandbox_hint",
+    "gateway_hint",
+    "transcription_hint",
+]
 BatchNumber = Literal[1, 2, 3, 4]
+
+#: Single authoritative open-batch gate shared by catalog projection, DB row
+#: filtering, store validation, credential probes, and admin REST routes (§2.1, §5.2.4).
+#: Step 2a keeps this at ``1``; Step 2b switches it to ``2``.
+DEFAULT_MAX_BATCH: BatchNumber = 1
 
 ALL_PROFILES: frozenset[DeploymentProfile] = frozenset(
     {DeploymentProfile.CORE, DeploymentProfile.EVERFLOW}
 )
+CORE_ONLY_PROFILES: frozenset[DeploymentProfile] = frozenset(
+    {DeploymentProfile.CORE}
+)
 
+# ── Batch 1 key names ───────────────────────────────────────────────────────
 GOOGLE_OAUTH_CLIENT_ID_KEY = "DALTON_GOOGLE_OAUTH_CLIENT_ID"
 GOOGLE_OAUTH_CLIENT_SECRET_KEY = "DALTON_GOOGLE_OAUTH_CLIENT_SECRET"
 FEISHU_APP_ID_KEY = "DALTON_FEISHU_APP_ID"
@@ -31,11 +58,111 @@ FEISHU_APP_SECRET_KEY = "DALTON_FEISHU_APP_SECRET"
 FEISHU_ENCRYPT_KEY = "DALTON_FEISHU_ENCRYPT_KEY"
 FEISHU_VERIFICATION_TOKEN_KEY = "DALTON_FEISHU_VERIFICATION_TOKEN"
 
+# ── Batch 2 key names (B2 / B3 / B4) ────────────────────────────────────────
+SEC_USER_AGENT_KEY = "SEC_USER_AGENT"
+EDGAR_IDENTITY_KEY = "EDGAR_IDENTITY"
+DALTON_SEC_USER_AGENT_KEY = "DALTON_SEC_USER_AGENT"
+DALTON_DATA_TASK_SEC_USER_AGENT_KEY = "DALTON_DATA_TASK_SEC_USER_AGENT"
+SEC_IDENTITY_ENV_KEYS: tuple[str, ...] = (
+    SEC_USER_AGENT_KEY,
+    EDGAR_IDENTITY_KEY,
+    DALTON_SEC_USER_AGENT_KEY,
+    DALTON_DATA_TASK_SEC_USER_AGENT_KEY,
+)
+
+FMP_API_KEY = "FMP_API_KEY"
+
+TAVILY_API_KEY = "TAVILY_API_KEY"
+SERPER_API_KEY = "SERPER_API_KEY"
+EXA_API_KEY = "EXA_API_KEY"
+BOCHA_API_KEY = "BOCHA_API_KEY"
+PARALLEL_API_KEY = "PARALLEL_API_KEY"
+FIRECRAWL_API_KEY = "FIRECRAWL_API_KEY"
+
+MAX_FIRECRAWL_WEB_POOL_SIZE = 16
+FIRECRAWL_POOL_KEY_RE = re.compile(r"^FIRECRAWL_API_KEY(?:_([2-9]|[1-9][0-9]+))?$")
+
+
+def firecrawl_slot_key(slot: int) -> str:
+    """Return the environment variable name for 1-indexed Firecrawl pool ``slot``."""
+    if slot < 1:
+        raise ValueError(f"Firecrawl slot must be >= 1, got {slot!r}")
+    return FIRECRAWL_API_KEY if slot == 1 else f"{FIRECRAWL_API_KEY}_{slot}"
+
+
+def parse_firecrawl_slot(name: str) -> int | None:
+    """Return the 1-indexed slot number for a Firecrawl pool key, or ``None``."""
+    match = FIRECRAWL_POOL_KEY_RE.fullmatch(name)
+    if match is None:
+        return None
+    suffix = match.group(1)
+    return 1 if suffix is None else int(suffix)
+
+
+def is_firecrawl_pool_key(name: str) -> bool:
+    """Return True iff ``name`` is ``FIRECRAWL_API_KEY`` or ``FIRECRAWL_API_KEY_k`` (k >= 2)."""
+    return isinstance(name, str) and FIRECRAWL_POOL_KEY_RE.fullmatch(name.strip()) is not None
+
+
+FIRECRAWL_WEB_POOL_KEYS: tuple[str, ...] = tuple(
+    firecrawl_slot_key(i) for i in range(1, MAX_FIRECRAWL_WEB_POOL_SIZE + 1)
+)
+
+SANDBOX_PROVIDER_KEY = "SANDBOX_PROVIDER"
+DAYTONA_API_KEY = "DAYTONA_API_KEY"
+E2B_API_KEY = "E2B_API_KEY"
+# Operator-only internal sandbox platform-secret namespace rows (never exposed in web UI).
+DAYTONA_SECRET_NAMESPACE_KEY = "DAYTONA_SECRET_NAMESPACE"
+E2B_SECRET_NAMESPACE_KEY = "E2B_SECRET_NAMESPACE"
+SANDBOX_SECRET_NAMESPACE_KEYS: tuple[str, ...] = (
+    DAYTONA_SECRET_NAMESPACE_KEY,
+    E2B_SECRET_NAMESPACE_KEY,
+)
+
+BRAND_NAME_KEY = "BRAND_NAME"
+DALTON_TIMEZONE_KEY = "DALTON_TIMEZONE"
+DALTON_INVITE_EMAIL_DOMAIN_KEY = "DALTON_INVITE_EMAIL_DOMAIN"
+DALTON_DISABLED_PROVIDERS_KEY = "DALTON_DISABLED_PROVIDERS"
+DALTON_ASSIST_FALLBACK_MODEL_KEY = "DALTON_ASSIST_FALLBACK_MODEL"
+DALTON_BUDGET_GATE_KEY = "DALTON_BUDGET_GATE"
+DALTON_ARTIFACT_PUBLISHING_ENABLED_KEY = "DALTON_ARTIFACT_PUBLISHING_ENABLED"
+DALTON_CAP_COLLEAGUE_SHARING_KEY = "DALTON_CAP_COLLEAGUE_SHARING"
+DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY = "DALTON_COLLEAGUE_DISPATCH_ENABLED"
+
+PLUGIN_MARKETPLACE_URL_KEY = "PLUGIN_MARKETPLACE_URL"
+PLUGIN_MARKETPLACE_TOKEN_KEY = "PLUGIN_MARKETPLACE_TOKEN"
+
+APNS_KEY_ID_KEY = "APNS_KEY_ID"
+APNS_TEAM_ID_KEY = "APNS_TEAM_ID"
+APNS_PRIVATE_KEY_KEY = "APNS_PRIVATE_KEY"
+APNS_PRIVATE_KEY_PATH_KEY = "APNS_PRIVATE_KEY_PATH"
+APNS_BUNDLE_IDS_KEY = "APNS_BUNDLE_IDS"
+APNS_ENV_LOCK_KEYS: tuple[str, ...] = (
+    APNS_KEY_ID_KEY,
+    APNS_TEAM_ID_KEY,
+    APNS_PRIVATE_KEY_KEY,
+    APNS_BUNDLE_IDS_KEY,
+    APNS_PRIVATE_KEY_PATH_KEY,
+)
+
+# Pure backend-only deployment secrets included in sandbox/log redaction (§2.3, §3.2).
+# FMP_API_KEY is deliberately excluded here so sandbox visibility and value-filtering
+# match current .env behavior; it still uses secret=True for zero-echo admin APIs.
 DEPLOYMENT_SECRET_ENV_NAMES: tuple[str, ...] = (
     GOOGLE_OAUTH_CLIENT_SECRET_KEY,
     FEISHU_APP_SECRET_KEY,
     FEISHU_ENCRYPT_KEY,
     FEISHU_VERIFICATION_TOKEN_KEY,
+    TAVILY_API_KEY,
+    SERPER_API_KEY,
+    EXA_API_KEY,
+    BOCHA_API_KEY,
+    PARALLEL_API_KEY,
+    *FIRECRAWL_WEB_POOL_KEYS,
+    DAYTONA_API_KEY,
+    E2B_API_KEY,
+    PLUGIN_MARKETPLACE_TOKEN_KEY,
+    APNS_PRIVATE_KEY_KEY,
 )
 
 
@@ -67,6 +194,13 @@ class CredentialGroupSpec:
     keys: tuple[str, ...]
     pair_required: bool
     vault_fallback: bool = False
+    env_lock_keys: tuple[str, ...] = ()
+    batch: BatchNumber = 1
+
+    @property
+    def lock_keys(self) -> tuple[str, ...]:
+        """All env var names that lock this group as ``source='env'`` when set outside the app."""
+        return self.env_lock_keys or self.keys
 
 
 CREDENTIAL_GROUP_SPECS: dict[str, CredentialGroupSpec] = {
@@ -75,18 +209,112 @@ CREDENTIAL_GROUP_SPECS: dict[str, CredentialGroupSpec] = {
         keys=(GOOGLE_OAUTH_CLIENT_ID_KEY, GOOGLE_OAUTH_CLIENT_SECRET_KEY),
         pair_required=True,
         vault_fallback=False,
+        batch=1,
     ),
     "feishu_app": CredentialGroupSpec(
         group="feishu_app",
         keys=(FEISHU_APP_ID_KEY, FEISHU_APP_SECRET_KEY),
         pair_required=True,
         vault_fallback=True,
+        batch=1,
     ),
     "feishu_event": CredentialGroupSpec(
         group="feishu_event",
         keys=(FEISHU_ENCRYPT_KEY, FEISHU_VERIFICATION_TOKEN_KEY),
         pair_required=False,
         vault_fallback=False,
+        batch=1,
+    ),
+    "sec_identity": CredentialGroupSpec(
+        group="sec_identity",
+        keys=(SEC_USER_AGENT_KEY,),
+        pair_required=False,
+        vault_fallback=False,
+        env_lock_keys=SEC_IDENTITY_ENV_KEYS,
+        batch=2,
+    ),
+    "fmp": CredentialGroupSpec(
+        group="fmp",
+        keys=(FMP_API_KEY,),
+        pair_required=False,
+        vault_fallback=False,
+        batch=2,
+    ),
+    "tavily": CredentialGroupSpec(
+        group="tavily",
+        keys=(TAVILY_API_KEY,),
+        pair_required=False,
+        vault_fallback=False,
+        batch=2,
+    ),
+    "serper": CredentialGroupSpec(
+        group="serper",
+        keys=(SERPER_API_KEY,),
+        pair_required=False,
+        vault_fallback=False,
+        batch=2,
+    ),
+    "exa": CredentialGroupSpec(
+        group="exa",
+        keys=(EXA_API_KEY,),
+        pair_required=False,
+        vault_fallback=False,
+        batch=2,
+    ),
+    "bocha": CredentialGroupSpec(
+        group="bocha",
+        keys=(BOCHA_API_KEY,),
+        pair_required=False,
+        vault_fallback=False,
+        batch=2,
+    ),
+    "parallel": CredentialGroupSpec(
+        group="parallel",
+        keys=(PARALLEL_API_KEY,),
+        pair_required=False,
+        vault_fallback=False,
+        batch=2,
+    ),
+    "firecrawl_keys": CredentialGroupSpec(
+        group="firecrawl_keys",
+        keys=FIRECRAWL_WEB_POOL_KEYS,
+        pair_required=False,
+        vault_fallback=False,
+        batch=2,
+    ),
+    "daytona": CredentialGroupSpec(
+        group="daytona",
+        keys=(DAYTONA_API_KEY,),
+        pair_required=False,
+        vault_fallback=False,
+        batch=2,
+    ),
+    "e2b": CredentialGroupSpec(
+        group="e2b",
+        keys=(E2B_API_KEY,),
+        pair_required=False,
+        vault_fallback=False,
+        batch=2,
+    ),
+    "plugin_marketplace": CredentialGroupSpec(
+        group="plugin_marketplace",
+        keys=(PLUGIN_MARKETPLACE_URL_KEY, PLUGIN_MARKETPLACE_TOKEN_KEY),
+        pair_required=False,
+        vault_fallback=False,
+        batch=2,
+    ),
+    "apns": CredentialGroupSpec(
+        group="apns",
+        keys=(
+            APNS_KEY_ID_KEY,
+            APNS_TEAM_ID_KEY,
+            APNS_PRIVATE_KEY_KEY,
+            APNS_BUNDLE_IDS_KEY,
+        ),
+        pair_required=True,
+        vault_fallback=False,
+        env_lock_keys=APNS_ENV_LOCK_KEYS,
+        batch=2,
     ),
 }
 
@@ -189,18 +417,422 @@ BATCH1_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
     ),
 )
 
+BATCH2_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
+    # B2: Market data & SEC identity (2 open fields)
+    DaltonDeploymentFieldSpec(
+        name=SEC_USER_AGENT_KEY,
+        group="data",
+        provider="sec",
+        section="market_sec",
+        label_zh="SEC EDGAR 合规身份（User-Agent）",
+        label_en="SEC EDGAR Identity (User-Agent)",
+        secret=False,
+        credential_group="sec_identity",
+        input_kind="text",
+        profiles=ALL_PROFILES,
+        requires_restart="sandbox_hint",
+        test_kind=None,
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=FMP_API_KEY,
+        group="data",
+        provider="fmp",
+        section="market_sec",
+        label_zh="FMP 金融行情与财务 API 密钥",
+        label_en="FMP Financial Data API Key",
+        secret=True,
+        credential_group="fmp",
+        input_kind="secret",
+        profiles=ALL_PROFILES,
+        requires_restart="sandbox_hint",
+        test_kind="fmp",
+        batch=2,
+    ),
+    # B3: Web search & crawl (6 open fields, Firecrawl uses secret_list key pool)
+    DaltonDeploymentFieldSpec(
+        name=TAVILY_API_KEY,
+        group="search",
+        provider="tavily",
+        section="web_search",
+        label_zh="Tavily 网页搜索 API 密钥",
+        label_en="Tavily Search API Key",
+        secret=True,
+        credential_group="tavily",
+        input_kind="secret",
+        profiles=ALL_PROFILES,
+        requires_restart="next_turn",
+        test_kind="tavily",
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=SERPER_API_KEY,
+        group="search",
+        provider="serper",
+        section="web_search",
+        label_zh="Serper Google 搜索 API 密钥",
+        label_en="Serper Search API Key",
+        secret=True,
+        credential_group="serper",
+        input_kind="secret",
+        profiles=ALL_PROFILES,
+        requires_restart="next_turn",
+        test_kind="serper",
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=EXA_API_KEY,
+        group="search",
+        provider="exa",
+        section="web_search",
+        label_zh="Exa 语义搜索 API 密钥",
+        label_en="Exa Search API Key",
+        secret=True,
+        credential_group="exa",
+        input_kind="secret",
+        profiles=ALL_PROFILES,
+        requires_restart="next_turn",
+        test_kind="exa",
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=BOCHA_API_KEY,
+        group="search",
+        provider="bocha",
+        section="web_search",
+        label_zh="博查（Bocha）中文搜索 API 密钥",
+        label_en="Bocha Search API Key",
+        secret=True,
+        credential_group="bocha",
+        input_kind="secret",
+        profiles=ALL_PROFILES,
+        requires_restart="next_turn",
+        test_kind="bocha",
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=PARALLEL_API_KEY,
+        group="search",
+        provider="parallel",
+        section="web_search",
+        label_zh="Parallel 网页深度检索 API 密钥",
+        label_en="Parallel Search API Key",
+        secret=True,
+        credential_group="parallel",
+        input_kind="secret",
+        profiles=ALL_PROFILES,
+        requires_restart="next_turn",
+        test_kind="parallel",
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=FIRECRAWL_API_KEY,
+        group="fetch",
+        provider="firecrawl",
+        section="web_search",
+        label_zh="Firecrawl 网页抓取密钥池",
+        label_en="Firecrawl API Key Pool",
+        secret=True,
+        credential_group="firecrawl_keys",
+        input_kind="secret_list",
+        profiles=ALL_PROFILES,
+        requires_restart="none",
+        test_kind="firecrawl_keys",
+        batch=2,
+    ),
+    # B4: Sandbox runtime & cloud providers (3 open fields)
+    DaltonDeploymentFieldSpec(
+        name=SANDBOX_PROVIDER_KEY,
+        group="sandbox",
+        provider="sandbox",
+        section="sandbox",
+        label_zh="默认代码执行沙箱提供商",
+        label_en="Default Sandbox Provider",
+        secret=False,
+        credential_group=None,
+        input_kind="select",
+        profiles=ALL_PROFILES,
+        requires_restart="new_sandbox",
+        test_kind=None,
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DAYTONA_API_KEY,
+        group="sandbox",
+        provider="daytona",
+        section="sandbox",
+        label_zh="Daytona 云沙箱 API 密钥",
+        label_en="Daytona API Key",
+        secret=True,
+        credential_group="daytona",
+        input_kind="secret",
+        profiles=ALL_PROFILES,
+        requires_restart="new_sandbox",
+        test_kind="daytona",
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=E2B_API_KEY,
+        group="sandbox",
+        provider="e2b",
+        section="sandbox",
+        label_zh="E2B 云沙箱 API 密钥",
+        label_en="E2B API Key",
+        secret=True,
+        credential_group="e2b",
+        input_kind="secret",
+        profiles=ALL_PROFILES,
+        requires_restart="new_sandbox",
+        test_kind="e2b",
+        batch=2,
+    ),
+    # B4: General brand, team policies & collaboration toggles (9 open fields)
+    DaltonDeploymentFieldSpec(
+        name=BRAND_NAME_KEY,
+        group="general",
+        provider="brand",
+        section="general_policy",
+        label_zh="系统显示品牌名称",
+        label_en="Display Brand Name",
+        secret=False,
+        credential_group=None,
+        input_kind="text",
+        profiles=ALL_PROFILES,
+        requires_restart="rebuild_edge",
+        test_kind=None,
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_TIMEZONE_KEY,
+        group="general",
+        provider="timezone",
+        section="general_policy",
+        label_zh="部署默认时区（IANA）",
+        label_en="Deployment Default Timezone (IANA)",
+        secret=False,
+        credential_group=None,
+        input_kind="text",
+        profiles=ALL_PROFILES,
+        requires_restart="next_turn",
+        test_kind=None,
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_INVITE_EMAIL_DOMAIN_KEY,
+        group="general",
+        provider="invite",
+        section="general_policy",
+        label_zh="本地账号默认内部邮箱域名后缀",
+        label_en="Local Account Default Email Domain",
+        secret=False,
+        credential_group=None,
+        input_kind="text",
+        profiles=CORE_ONLY_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_DISABLED_PROVIDERS_KEY,
+        group="general",
+        provider="models",
+        section="general_policy",
+        label_zh="全局熔断禁用模型供应商列表",
+        label_en="Globally Disabled Model Providers",
+        secret=False,
+        credential_group=None,
+        input_kind="text",
+        profiles=ALL_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_ASSIST_FALLBACK_MODEL_KEY,
+        group="general",
+        provider="models",
+        section="general_policy",
+        label_zh="辅助任务兜底模型列表",
+        label_en="Assist Task Fallback Models",
+        secret=False,
+        credential_group=None,
+        input_kind="text",
+        profiles=ALL_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_BUDGET_GATE_KEY,
+        group="general",
+        provider="budget",
+        section="general_policy",
+        label_zh="团队每日费用硬门禁开关",
+        label_en="Team Daily Budget Hard Gate",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean_one",
+        profiles=ALL_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_ARTIFACT_PUBLISHING_ENABLED_KEY,
+        group="general",
+        provider="artifacts",
+        section="general_policy",
+        label_zh="产物发布、版本与划词评论总开关",
+        label_en="Artifact Publishing & Comments",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        profiles=ALL_PROFILES,
+        requires_restart="next_turn",
+        test_kind=None,
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_CAP_COLLEAGUE_SHARING_KEY,
+        group="general",
+        provider="sharing",
+        section="general_policy",
+        label_zh="同事工作区共享与跨区访问能力",
+        label_en="Colleague Workspace Sharing",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        profiles=ALL_PROFILES,
+        requires_restart="next_turn",
+        test_kind=None,
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
+        group="general",
+        provider="sharing",
+        section="general_policy",
+        label_zh="研究总监向同事工作区派活开关",
+        label_en="Colleague Workspace Task Dispatch",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        profiles=ALL_PROFILES,
+        requires_restart="next_turn",
+        test_kind=None,
+        batch=2,
+    ),
+    # B4: External plugin marketplace & mobile push (6 open fields)
+    DaltonDeploymentFieldSpec(
+        name=PLUGIN_MARKETPLACE_URL_KEY,
+        group="extensions",
+        provider="plugin_marketplace",
+        section="extensions_push",
+        label_zh="外部插件市场目录地址",
+        label_en="Plugin Marketplace Catalog URL",
+        secret=False,
+        credential_group="plugin_marketplace",
+        pair_with=PLUGIN_MARKETPLACE_TOKEN_KEY,
+        input_kind="url",
+        profiles=ALL_PROFILES,
+        requires_restart="none",
+        test_kind="plugin_marketplace",
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=PLUGIN_MARKETPLACE_TOKEN_KEY,
+        group="extensions",
+        provider="plugin_marketplace",
+        section="extensions_push",
+        label_zh="私有插件市场只读令牌",
+        label_en="Plugin Marketplace Read-Only Token",
+        secret=True,
+        credential_group="plugin_marketplace",
+        pair_with=PLUGIN_MARKETPLACE_URL_KEY,
+        input_kind="secret",
+        profiles=ALL_PROFILES,
+        requires_restart="none",
+        test_kind="plugin_marketplace",
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=APNS_KEY_ID_KEY,
+        group="push",
+        provider="apns",
+        section="extensions_push",
+        label_zh="APNs 密钥标识（Key ID）",
+        label_en="APNs Key ID",
+        secret=False,
+        credential_group="apns",
+        input_kind="text",
+        profiles=ALL_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=APNS_TEAM_ID_KEY,
+        group="push",
+        provider="apns",
+        section="extensions_push",
+        label_zh="Apple 开发者团队 ID（Team ID）",
+        label_en="Apple Team ID",
+        secret=False,
+        credential_group="apns",
+        input_kind="text",
+        profiles=ALL_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=APNS_PRIVATE_KEY_KEY,
+        group="push",
+        provider="apns",
+        section="extensions_push",
+        label_zh="APNs .p8 私钥（PEM）",
+        label_en="APNs .p8 Private Key (PEM)",
+        secret=True,
+        credential_group="apns",
+        input_kind="textarea",
+        profiles=ALL_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=2,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=APNS_BUNDLE_IDS_KEY,
+        group="push",
+        provider="apns",
+        section="extensions_push",
+        label_zh="允许推送的客户端 Bundle ID 列表",
+        label_en="Allowed APNs Bundle IDs",
+        secret=False,
+        credential_group="apns",
+        input_kind="text",
+        profiles=ALL_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=2,
+    ),
+)
+
 # Active field registry tuple; tests may monkeypatch this to register temporary fields
 # (for example, a temporary tri-state boolean field in unit tests).
-_ACTIVE_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = BATCH1_FIELD_SPECS
+_ACTIVE_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
+    *BATCH1_FIELD_SPECS,
+    *BATCH2_FIELD_SPECS,
+)
 
 
 def get_field_specs(
     *,
     profile: DeploymentProfile | None = None,
-    max_batch: int = 1,
+    max_batch: int | None = None,
 ) -> tuple[DaltonDeploymentFieldSpec, ...]:
     """Return registered field specs filtered by batch and deployment profile."""
-    specs = [s for s in _ACTIVE_FIELD_SPECS if s.batch <= max_batch]
+    eff_batch = DEFAULT_MAX_BATCH if max_batch is None else max_batch
+    specs = [s for s in _ACTIVE_FIELD_SPECS if s.batch <= eff_batch]
     if profile is not None:
         specs = [s for s in specs if profile in s.profiles]
     return tuple(specs)
@@ -210,7 +842,7 @@ def get_field_spec(
     name: str,
     *,
     profile: DeploymentProfile | None = None,
-    max_batch: int = 1,
+    max_batch: int | None = None,
 ) -> DaltonDeploymentFieldSpec | None:
     """Return the field spec matching ``name`` for the requested profile and batch."""
     for spec in get_field_specs(profile=profile, max_batch=max_batch):
@@ -222,14 +854,62 @@ def get_field_spec(
 def writable_field_names(
     *,
     profile: DeploymentProfile | None = None,
-    max_batch: int = 1,
+    max_batch: int | None = None,
 ) -> frozenset[str]:
-    """Return the allowlisted setting names writable via the admin API for ``profile``."""
+    """Return the allowlisted scalar setting names writable via ``PUT.values`` for ``profile``.
+
+    Excludes ``FIRECRAWL_API_KEY`` and ``FIRECRAWL_API_KEY_2..N``, which are written
+    exclusively via ``PUT.key_pools.firecrawl_keys`` (§2.3).
+    """
     active_profile = resolve_profile() if profile is None else profile
     return frozenset(
         spec.name
         for spec in get_field_specs(profile=active_profile, max_batch=max_batch)
+        if spec.input_kind != "secret_list" and not is_firecrawl_pool_key(spec.name)
     )
+
+
+def allowed_db_setting_names(
+    *,
+    max_batch: int | None = None,
+) -> frozenset[str]:
+    """Return all DB setting row names active for ``batch <= eff_batch``.
+
+    Used to filter persisted ``deployment_settings`` rows during snapshot load and
+    ``environment.effective_values()`` so higher-batch rows stay silent when
+    ``DEFAULT_MAX_BATCH`` is held at an earlier batch or rolled back (§2.1, §5.2.4).
+    Always retains operator-only sandbox platform-secret namespace keys
+    (``DAYTONA_SECRET_NAMESPACE``, ``E2B_SECRET_NAMESPACE``) without exposing them
+    in the web UI or ``writable_field_names()``.
+    """
+    eff_batch = DEFAULT_MAX_BATCH if max_batch is None else max_batch
+    names = {spec.name for spec in get_field_specs(max_batch=eff_batch)}
+    names.update(SANDBOX_SECRET_NAMESPACE_KEYS)
+    if eff_batch >= 2:
+        names.update(FIRECRAWL_WEB_POOL_KEYS)
+    return frozenset(names)
+
+
+def extra_snapshot_env_names() -> tuple[str, ...]:
+    """Return extra environment variable names to capture in ``setup_settings`` startup snapshot.
+
+    Always captures all registered Dalton fields (across all batches) and env-lock
+    aliases (SEC aliases, ``APNS_PRIVATE_KEY_PATH``) so ``.env`` configurations work
+    identically in Step 2a and Step 2b (§2.1). Dynamic ``FIRECRAWL_API_KEY_k`` keys
+    are scanned separately from ``os.environ`` at snapshot time.
+    """
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for name in (
+        *(spec.name for spec in _ACTIVE_FIELD_SPECS),
+        *SEC_IDENTITY_ENV_KEYS,
+        *FIRECRAWL_WEB_POOL_KEYS,
+        APNS_PRIVATE_KEY_PATH_KEY,
+    ):
+        if name not in seen:
+            seen.add(name)
+            ordered.append(name)
+    return tuple(ordered)
 
 
 def get_credential_group_spec(group: str) -> CredentialGroupSpec | None:
@@ -245,10 +925,20 @@ def group_keys(group: str) -> tuple[str, ...]:
     return spec.keys
 
 
+def group_lock_keys(group: str) -> tuple[str, ...]:
+    """Return all environment variable keys that lock ``group`` as ``source='env'``."""
+    spec = CREDENTIAL_GROUP_SPECS.get(group)
+    if spec is None:
+        raise ValueError(f"Unknown credential group: {group!r}")
+    return spec.lock_keys
+
+
 def group_for_key(name: str) -> str | None:
     """Return the ``credential_group`` owning ``name``, or ``None`` for standalone keys."""
+    if is_firecrawl_pool_key(name):
+        return "firecrawl_keys"
     for group_name, spec in CREDENTIAL_GROUP_SPECS.items():
-        if name in spec.keys:
+        if name in spec.keys or name in spec.lock_keys:
             return group_name
     for field in _ACTIVE_FIELD_SPECS:
         if field.name == name:
@@ -257,8 +947,10 @@ def group_for_key(name: str) -> str | None:
 
 
 def secret_field_names() -> frozenset[str]:
-    """Return all registered field names marked ``secret=True``."""
-    return frozenset(spec.name for spec in _ACTIVE_FIELD_SPECS if spec.secret)
+    """Return all registered field names marked ``secret=True`` (including Firecrawl pool slots)."""
+    return frozenset(spec.name for spec in _ACTIVE_FIELD_SPECS if spec.secret) | frozenset(
+        FIRECRAWL_WEB_POOL_KEYS
+    )
 
 
 def merge_dalton_key_specs(base_specs: Sequence[KeySpec]) -> tuple[KeySpec, ...]:
@@ -266,8 +958,11 @@ def merge_dalton_key_specs(base_specs: Sequence[KeySpec]) -> tuple[KeySpec, ...]
 
     When Dalton mode is disabled, returns ``tuple(base_specs)`` unchanged so upstream
     OSS deployments keep their exact catalog. When enabled, projects each active
-    ``DaltonDeploymentFieldSpec`` to ``KeySpec(name, group, provider)`` and deduplicates
-    by ``name`` while preserving first-seen order.
+    ``DaltonDeploymentFieldSpec`` with ``batch <= DEFAULT_MAX_BATCH`` to
+    ``KeySpec(name, group, provider)`` (plus ``FIRECRAWL_API_KEY_2..16`` when
+    ``DEFAULT_MAX_BATCH >= 2``) and deduplicates by ``name`` preserving first-seen order.
+    ``SANDBOX_PROVIDER`` is managed by ``setup_settings`` as ``PROVIDER_SETTING`` and
+    kept out of ``KeySpec`` to preserve upstream allowlist invariants.
     """
     from src.dalton.settings import is_dalton_enabled
 
@@ -284,11 +979,20 @@ def merge_dalton_key_specs(base_specs: Sequence[KeySpec]) -> tuple[KeySpec, ...]
 
     from src.server.services.setup_settings.catalog import KeySpec as _KeySpec
 
-    for field in get_field_specs():
-        if field.name in seen:
+    eff_batch = DEFAULT_MAX_BATCH
+    for field in get_field_specs(max_batch=eff_batch):
+        if field.name == SANDBOX_PROVIDER_KEY or field.name in seen:
             continue
         seen.add(field.name)
         merged.append(
             _KeySpec(name=field.name, group=field.group, provider=field.provider)
         )
+
+    if eff_batch >= 2:
+        for slot_key in FIRECRAWL_WEB_POOL_KEYS[1:]:
+            if slot_key in seen:
+                continue
+            seen.add(slot_key)
+            merged.append(_KeySpec(name=slot_key, group="fetch", provider="firecrawl"))
+
     return tuple(merged)

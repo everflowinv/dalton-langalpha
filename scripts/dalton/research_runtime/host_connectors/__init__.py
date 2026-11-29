@@ -12,10 +12,25 @@ import os
 from pathlib import Path
 from typing import Any
 
-from src.dalton.capabilities import CapabilityId, effective_capabilities
+from src.dalton.capabilities import (
+    CapabilityId,
+    ConnectorCutoverState,
+    effective_capabilities,
+    is_research_host_connector_enabled_by_cutover,
+    is_research_host_internal_route_enabled_by_cutover,
+    resolve_connector_cutover_state,
+)
 from src.dalton.research_host.connector_registry import ConnectorRegistry
 
-from .bridge_alphaengine_proxy import register_alphaengine_bridge_proxy
+from .alphaengine import AlphaEngineConnector, DEFAULT_ALPHAENGINE_UPSTREAM_URL
+from .bridge_alphaengine_proxy import (
+    ALPHAENGINE_ALLOWED_PARAMS,
+    LegacyBridgeAlphaEngineProxy,
+    read_alphaengine_usage_today,
+)
+from .cnhk import CnHkConnector
+from .community import CommunityConnector
+from .estimates import EstimatesConnector
 from .guidepoint import (
     GuidepointConnector,
     GuidepointTokenManager,
@@ -27,20 +42,46 @@ from .library_connectors import (
     SalesNotesConnector,
     TmtbConnector,
 )
+from .market_regime import MarketRegimeConnector
+from .office import OfficeConnector
 
 # Credential/runtime keys that `research-host.env` is allowed to populate when this
 # Everflow commercial connector bundle is configured.
 EXTRA_HOST_ENV_KEYS: frozenset[str] = frozenset(
     {
         "DALTON_BRIDGE_ADMIN_TOKEN",
+        "DALTON_BRIDGE_ENV_FILE",
         "DALTON_LEGACY_BRIDGE_MCP_URL",
         "DALTON_BRIDGE_TOKEN",
+        "FIRECRAWL_API_KEY",
+        "DALTON_BRIDGE_USAGE_FILE",
+        "DALTON_BRIDGE_CACHE_DIR",
+        "DALTON_ALPHAENGINE_CACHE_DB",
         "DALTON_ALPHAENGINE_USAGE_FILE",
+        "DALTON_ALPHAENGINE_QUERY_LOG_DIR",
+        "DALTON_ALPHAENGINE_MCP_URL",
+        "DALTON_ALPHAENGINE_OWNERSHIP_FILE",
         "GUIDEPOINT_CLIENT_ID",
         "GUIDEPOINT_CLIENT_SECRET",
         "GUIDEPOINT_TOKENS_FILE",
         "DALTON_GUIDEPOINT_TOKENS_FILE",
         "DALTON_GUIDEPOINT_OWNERSHIP_FILE",
+        "DALTON_TMEET_BIN",
+        "DALTON_GWS_BIN",
+        "DALTON_GCAL_CALENDAR_ID",
+        "DALTON_GCAL_BACKEND",
+        "DALTON_BACKEND_INTERNAL_URL",
+        "DALTON_XREACH_BIN",
+        "DALTON_XUEQIU_SCRIPT",
+        "DALTON_EMPLOYEE_PYTHON",
+        "DALTON_EMPLOYEE_CLI_SCRIPT",
+        "DALTON_LAST30DAYS_ENGINE_DIR",
+        "DALTON_LAST30DAYS_PYTHON",
+        "DALTON_LAST30DAYS_CLI_SCRIPT",
+        "DALTON_SENTIMENT_SIGNALS_JSON",
+        "DALTON_INDEX_CROWDING_JSON",
+        "DALTON_CN_LEVERAGE_STATUS_JSON",
+        "DALTON_CN_LEVERAGE_UNWIND_CSV",
     }
 )
 
@@ -50,13 +91,28 @@ def resolve_default_data_root(_environ: Mapping[str, str] | None = None) -> str:
     return str(Path.home() / "Library" / "Application Support" / "Everflow" / "research")
 
 
+def _resolve_bridge_usage_file(cfg_env: Mapping[str, str], config: Any) -> Path | None:
+    """Resolve `bridge-usage.json` (5-field daily usage JSON) aligned with `researchdata_bridge.py`."""
+    raw_bridge_usage = str(cfg_env.get("DALTON_BRIDGE_USAGE_FILE") or "").strip()
+    if raw_bridge_usage:
+        return Path(raw_bridge_usage).expanduser().resolve()
+    # Backwards compat for Batch 3b tests passing a .json path in DALTON_ALPHAENGINE_USAGE_FILE
+    raw_ae_usage = str(cfg_env.get("DALTON_ALPHAENGINE_USAGE_FILE") or "").strip()
+    if raw_ae_usage and raw_ae_usage.lower().endswith(".json"):
+        return Path(raw_ae_usage).expanduser().resolve()
+    cfg_usage = getattr(config, "usage_file", None)
+    if cfg_usage is not None:
+        return Path(cfg_usage).expanduser().resolve()
+    return None
+
+
 def register(
     registry: ConnectorRegistry,
     config: Any,
     *,
     active_caps: frozenset[CapabilityId] | None = None,
 ) -> None:
-    """Register enabled commercial connectors (`guidepoint`, `alphaengine` proxy, `sales-notes`, `tmtb`, `funda-ai`).
+    """Register enabled Everflow commercial connectors (Batch 3b + Batch 4).
 
     Checks each connector's capability BEFORE initializing managers or acquiring exclusive locks
     so disabled connectors never register routes, never probe health, and never acquire locks.
@@ -67,8 +123,17 @@ def register(
     bridge_admin_token = str(cfg_env.get("DALTON_BRIDGE_ADMIN_TOKEN") or "").strip()
     if bridge_admin_token:
         registry.register_caller_admin_secret(bridge_admin_token)
+    cfg_profile = getattr(config, "profile", None)
+    try:
+        cutover_state = resolve_connector_cutover_state(profile=cfg_profile, environ=cfg_env)
+    except Exception:
+        cutover_state = ConnectorCutoverState.CUTOVER_MODE_CONFLICT
+    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+        # Fail-closed: refuse to register any old or new commercial connectors under conflicting cutover keys.
+        return
+
     caps = (
-        effective_capabilities(profile=getattr(config, "profile", None))
+        effective_capabilities(profile=cfg_profile, environ=cfg_env)
         if active_caps is None
         else frozenset(active_caps)
     )
@@ -114,24 +179,115 @@ def register(
             provenance_identity="expert",
         )
 
-    # 2. Batch 3 AlphaEngine federated leg forwarding to legacy bridge + daily usage health field
+    # 2. AlphaEngine (Batch 4 ownership-aware `/mcp/alphaengine` + adaptive `/mcp/federated` leg)
+    # In `b3b_steady`, keep ONLY the standby health probe + original legacy federated proxy;
+    # mount `/mcp/alphaengine` and lock handoff routes ONLY when Batch 4 cutover is active.
     if CapabilityId.ALPHAENGINE in caps:
-        raw_usage = str(
-            cfg_env.get("DALTON_ALPHAENGINE_USAGE_FILE")
-            or os.environ.get("DALTON_ALPHAENGINE_USAGE_FILE", "")
-        ).strip()
-        usage_file = (
-            Path(raw_usage).expanduser().resolve()
-            if raw_usage
-            else getattr(config, "usage_file", None)
-        )
+        usage_file = _resolve_bridge_usage_file(cfg_env, config)
         legacy_bridge_mcp_url = str(cfg_env.get("DALTON_LEGACY_BRIDGE_MCP_URL") or "").strip()
         legacy_bridge_token = str(cfg_env.get("DALTON_BRIDGE_TOKEN") or "").strip()
-        register_alphaengine_bridge_proxy(
-            registry,
-            bridge_mcp_url=legacy_bridge_mcp_url,
-            bridge_token=legacy_bridge_token,
+        ae_upstream_url = str(
+            cfg_env.get("DALTON_ALPHAENGINE_MCP_URL") or DEFAULT_ALPHAENGINE_UPSTREAM_URL
+        ).strip()
+        ae_ownership_raw = (
+            str(cfg_env.get("DALTON_ALPHAENGINE_OWNERSHIP_FILE") or "").strip()
+            or str(cfg_env.get("DALTON_HOST_OWNERSHIP_FILE") or "").strip()
+            or None
+        )
+        ae_conn = AlphaEngineConnector(
             usage_file=usage_file,
+            ownership_file=ae_ownership_raw,
+            upstream_url=ae_upstream_url,
+            code_root=code_root,
+            environ=cfg_env,
+        )
+        b4_ae_enabled = is_research_host_connector_enabled_by_cutover(
+            "alphaengine", profile=cfg_profile, environ=cfg_env
+        )
+        legacy_proxy = (
+            LegacyBridgeAlphaEngineProxy(
+                bridge_mcp_url=legacy_bridge_mcp_url,
+                bridge_token=legacy_bridge_token,
+            )
+            if legacy_bridge_mcp_url
+            else None
+        )
+        if b4_ae_enabled:
+            ae_conn.initialize_from_ownership(timeout_s=2.0)
+            registry.register_connector(ae_conn)
+            registry.register_health_probe("alphaengine", ae_conn.health)
+            registry.register_lock_handoff(
+                "alphaengine",
+                ae_conn.handle_acquire_lock,
+                capability=CapabilityId.ALPHAENGINE,
+            )
+            registry.register_lock_prepare_handoff(
+                "alphaengine",
+                CapabilityId.ALPHAENGINE,
+                ae_conn.handle_prepare_handoff,
+            )
+            registry.register_shutdown_hook(ae_conn.shutdown)
+
+            async def _ae_federated_leg(
+                query: str,
+                start: str | None,
+                end: str | None,
+                limit: int,
+                params: dict[str, Any],
+                caller_key: str,
+            ) -> dict[str, Any]:
+                if ae_conn.lock_held and not ae_conn.standby:
+                    return await ae_conn.call_tool(
+                        "search_library",
+                        {"query": query, "start": start, "end": end, "limit": min(max(1, int(limit)), 50), "params": params},
+                        active_caps=frozenset({CapabilityId.ALPHAENGINE}),
+                        caller_key=caller_key,
+                    )
+                if legacy_proxy is not None:
+                    return await legacy_proxy.search(query, start, end, limit, params, caller_key)
+                return {
+                    "ok": False,
+                    "status": "standby",
+                    "error_code": "lock_not_acquired",
+                    "reason": "AlphaEngine connector is in standby and no legacy bridge proxy URL is configured",
+                    "results": [],
+                    "count": 0,
+                }
+
+            if ae_conn.lock_held or legacy_proxy is not None:
+                registry.register_federated_source(
+                    "alphaengine",
+                    CapabilityId.ALPHAENGINE,
+                    search_fn=_ae_federated_leg,
+                    allowed_params=ALPHAENGINE_ALLOWED_PARAMS,
+                    top_level_block=True,
+                    fuse_local=False,
+                    provenance_identity="internal_note",
+                )
+        else:
+            # b3b_steady: keep AlphaEngine strictly in standby (never acquire lock or open SQLite),
+            # expose standby probe + JSON-only usage + legacy bridge federated proxy only.
+            registry.register_health_probe("alphaengine", ae_conn.health)
+            if legacy_proxy is not None:
+                registry.register_federated_source(
+                    "alphaengine",
+                    CapabilityId.ALPHAENGINE,
+                    search_fn=legacy_proxy.search,
+                    allowed_params=ALPHAENGINE_ALLOWED_PARAMS,
+                    top_level_block=True,
+                    fuse_local=False,
+                    provenance_identity="internal_note",
+                )
+
+        effective_usage_file = usage_file or ae_conn.usage_file
+        registry.register_health_field(
+            "alphaengine_usage",
+            lambda _caps, uf=effective_usage_file: read_alphaengine_usage_today(uf),
+            capability=CapabilityId.ALPHAENGINE,
+        )
+        registry.register_health_probe(
+            "alphaengine_usage",
+            lambda uf=effective_usage_file: read_alphaengine_usage_today(uf),
         )
 
     # 3. Sales Notes & TMTB (SQL-partitioned shared market-digest DB)
@@ -230,3 +386,46 @@ def register(
             provenance_identity="internal_note",
         )
         registry.register_prefix_reader("funda", CapabilityId.FUNDA_AI, _funda_read, source_id="funda-ai")
+
+    # 5. Office (`tmeet` + `gcal` + `/internal/tracker-calendar/{runtime-info,legacy-gws}`)
+    if CapabilityId.FUND_AUTOMATIONS in caps and is_research_host_connector_enabled_by_cutover(
+        "office", profile=cfg_profile, environ=cfg_env
+    ):
+        office_conn = OfficeConnector(
+            data_root=data_root,
+            admin_token=str(getattr(config, "admin_token", "") or ""),
+            environ=cfg_env,
+        )
+        registry.register_connector(office_conn)
+        if is_research_host_internal_route_enabled_by_cutover(
+            "tracker-calendar/runtime-info", profile=cfg_profile, environ=cfg_env
+        ) and is_research_host_internal_route_enabled_by_cutover(
+            "tracker-calendar/legacy-gws", profile=cfg_profile, environ=cfg_env
+        ):
+            office_conn.register_internal_routes(registry)
+
+    # 6. Estimates (`/mcp/estimates`)
+    if CapabilityId.ESTIMATES in caps and is_research_host_connector_enabled_by_cutover(
+        "estimates", profile=cfg_profile, environ=cfg_env
+    ):
+        registry.register_connector(EstimatesConnector(code_root=code_root))
+
+    # 7. CN/HK FinData (`/mcp/cnhk`)
+    if CapabilityId.CN_HK in caps and is_research_host_connector_enabled_by_cutover(
+        "cnhk", profile=cfg_profile, environ=cfg_env
+    ):
+        registry.register_connector(CnHkConnector(code_root=code_root))
+
+    # 8. Market Regime (`/mcp/market-regime`)
+    if CapabilityId.DATA_JOBS in caps and is_research_host_connector_enabled_by_cutover(
+        "market-regime", profile=cfg_profile, environ=cfg_env
+    ):
+        registry.register_connector(MarketRegimeConnector(data_root=data_root, environ=cfg_env))
+
+    # 9. Community (`/mcp/community`)
+    if CapabilityId.COMMUNITY_SOURCES in caps and is_research_host_connector_enabled_by_cutover(
+        "community", profile=cfg_profile, environ=cfg_env
+    ):
+        registry.register_connector(
+            CommunityConnector(data_root=data_root, code_root=code_root, environ=cfg_env)
+        )

@@ -38,7 +38,7 @@ from psycopg.types.json import Jsonb
 from src.server.database.claude_code_hosted import CLAUDE_CODE_TURN, CLI_COMPUTER, STORED_TURN
 from src.server.database.home_workspace import STAND_IN_COMPUTER
 
-from ptc_agent.config.agent import SubagentModel
+from ptc_agent.config.agent import RunModel
 from src.server.database import pool
 from src.server.contracts.status import (
     REPORT_BACK_STATUSES,
@@ -145,7 +145,7 @@ async def start_task_run(
     launch_tool_call_id: Optional[str] = None,
     predecessor_run_id: Optional[str] = None,
     start_checkpoint_id: Optional[str] = None,
-    model: Optional[SubagentModel] = None,
+    model: Optional[RunModel] = None,
     claude_code: bool = False,
     stored_token: bool = False,
     cli_cap: Optional[tuple[str, int]] = None,
@@ -1193,7 +1193,7 @@ async def get_task_run_telemetry(
     The per-run counterpart of :func:`get_latest_run_details`: a task card
     replays the run its own launch started, which a later resume has since
     displaced as the task's latest. ``model`` is the one admission recorded
-    (``replay_facts.model``), None when the run used its launcher's. The ids
+    (``replay_facts.model``), None for a row that recorded none. The ids
     come off stored artifacts, so the read is scoped to the thread (a
     payload must not reach another thread's run) and drops non-UUID ids
     pre-bind so one malformed id can't 22P02 the batch.
@@ -1277,7 +1277,9 @@ async def count_open_runs_for_thread(thread_id: str, conn=None) -> int:
 
 
 async def list_thread_tasks(thread_ids: list[str]) -> List[Dict[str, Any]]:
-    """Every task of the given threads with its latest run, oldest first."""
+    """Every task of the given threads with its latest run, oldest first.
+    ``borrowed`` marks a task whose latest run is one a fork carried, its
+    history read in the thread that holds it (``forks.tasks``)."""
     if not thread_ids:
         return []
     async with pool.get_db_connection() as conn:
@@ -1286,9 +1288,18 @@ async def list_thread_tasks(thread_ids: list[str]) -> List[Dict[str, Any]]:
                 """
                 SELECT t.thread_id, t.task_id, t.description, t.subagent_type,
                        t.created_at, r.task_run_id AS latest_run_id, r.status,
-                       r.launch_tool_call_id, r.final_checkpoint_id, r.finalized_at
+                       r.launch_tool_call_id, r.final_checkpoint_id, r.finalized_at,
+                       EXISTS (
+                           SELECT 1
+                           FROM jsonb_array_elements(
+                               COALESCE(c.metadata->'fork'->'borrow'->'task_lanes', '[]'::jsonb)
+                           ) lane
+                           WHERE lane->>'task_id' = t.task_id
+                             AND lane->'runs' ? r.task_run_id::text
+                       ) AS borrowed
                 FROM subagent_tasks t
                 LEFT JOIN subagent_runs r ON r.task_run_id = t.latest_run_id
+                LEFT JOIN conversation_threads c ON c.conversation_thread_id = t.thread_id
                 WHERE t.thread_id = ANY(%s::uuid[])
                 ORDER BY t.created_at
                 """,

@@ -88,7 +88,7 @@ services:
       # egress checks; declared here from Batch 1 so CI stays consistent across batches).
       DALTON_OPERATOR_LLM_ENDPOINTS: ${DALTON_OPERATOR_LLM_ENDPOINTS:-http://fake-llm:8099/v1}
       DALTON_AUTH_COOKIE_SECURE: ${DALTON_AUTH_COOKIE_SECURE:-}
-      GINLIX_DATA_URL: ${CI_GINLIX_DATA_URL:-}
+      LANGALPHA_DATA_URL: ${CI_LANGALPHA_DATA_URL:-}
       FAKE_LLM_BASE_URL: http://fake-llm:8099/v1
       FAKE_LLM_MODEL: ${FAKE_LLM_MODEL:-gpt-6-luna}
       # Ensure no external search provider API keys leak into CI runs so

@@ -48,6 +48,11 @@ COVERED_BRIDGE_CALLER_FILES: set[str] = {
 }
 
 DOCUMENTED_TOOLS_CALL_EXCEPTIONS: dict[str, str] = {
+    "scripts/dalton/research_runtime/host_connectors/alphaengine.py": (
+        "Research host AlphaEngine connector (research bridge batch 4) forwarding native "
+        "AlphaEngine MCP tools to the local upstream server; it serves the host route "
+        "/mcp/alphaengine and is not an external caller of the bridge route contract."
+    ),
     "scripts/dalton/ai_finance/alphaengine_earnings_ai_scan.py": (
         "Optional explicit-URL transport calls native AlphaEngine MCP tools "
         "auth_status/search_library/get_document, without bridge route arguments. "
@@ -330,15 +335,26 @@ def test_collect_six_internal_sources_and_sec_requests_match_bridge_route_contra
     since = "2026-10-21"
     until = "2026-10-24"
 
+    expected_dedicated_tools = {
+        "company-wiki": "dalton_company_wiki.list",
+        "guidepoint": "dalton_guidepoint.search_library",
+        "sales-notes": "dalton_sales_notes.search",
+        "tmtb": "dalton_tmtb.search",
+        "funda-ai": "dalton_funda_ai.search",
+    }
     for route in collect_mod.ALL_INTERNAL_SOURCES:
         tool_name, req_args = collect_mod.build_internal_route_request(route, meta, since, until)
-        assert req_args["route"] == route
-        assert_valid_bridge_call(tool_name, req_args)
+        if route in expected_dedicated_tools:
+            assert tool_name == expected_dedicated_tools[route]
+            assert "route" not in req_args
+            assert "operation" not in req_args
+        else:
+            assert req_args["route"] == route
+            assert_valid_bridge_call(tool_name, req_args)
 
-    # Guidepoint specific contract checks: company name + ticker in query, time window start/end
+    # Guidepoint specific contract checks: dedicated connector, company name + ticker in query, time window start/end
     gp_tool, gp_args = collect_mod.build_internal_route_request("guidepoint", meta, since, until)
-    assert gp_tool == "research"
-    assert gp_args["operation"] == "search_library"
+    assert gp_tool == "dalton_guidepoint.search_library"
     assert "META" in gp_args["query"] and "Meta Platforms" in gp_args["query"]
     assert gp_args["start"] == since
     assert gp_args["end"] == until
@@ -386,9 +402,20 @@ def test_collect_scans_all_six_internal_sources_and_normalizes_guidepoint_ids(
 
     called_routes: list[str] = []
 
+    _DEDICATED_TOOL_TO_ROUTE = {
+        "dalton_company_wiki.list": "company-wiki",
+        "dalton_guidepoint.search_library": "guidepoint",
+        "dalton_sales_notes.search": "sales-notes",
+        "dalton_tmtb.search": "tmtb",
+        "dalton_funda_ai.search": "funda-ai",
+    }
+
     def _fake_bridge(tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
-        assert_valid_bridge_call(tool_name, arguments)
-        route = arguments["route"]
+        if tool_name in _DEDICATED_TOOL_TO_ROUTE:
+            route = _DEDICATED_TOOL_TO_ROUTE[tool_name]
+        else:
+            assert_valid_bridge_call(tool_name, arguments)
+            route = arguments["route"]
         called_routes.append(route)
         if route == "company-wiki":
             return {
@@ -522,7 +549,7 @@ def test_collect_source_failure_never_short_circuits_and_surfaces_status(
         timeout: int = 120,
     ) -> dict[str, Any]:
         route = arguments.get("route")
-        if route == "guidepoint":
+        if tool_name == "dalton_guidepoint.search_library" or route == "guidepoint":
             return {
                 "ok": False,
                 "status": "error",

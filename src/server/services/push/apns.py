@@ -100,6 +100,9 @@ class ApnsClient:
         self._sending = asyncio.Lock()
         self._token: Optional[str] = None
         self._minted_at = 0.0
+        # DALTON-HOOK(deployment-credentials): track retirement & in-flight requests for drain-on-replace
+        self._retired: bool = False
+        self._in_flight: int = 0
 
     def _open(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -177,8 +180,34 @@ class ApnsClient:
             reason = _reason(response) if response.status_code != 200 else None
             return response, reason
 
+        # DALTON-HOOK(deployment-credentials): forward retired-client calls to active client or terminate cleanly when push is cleared
+        async def _forward_if_retired() -> Optional[ApnsResult]:
+            if not self._retired:
+                return None
+            fresh = await get_apns_client()
+            if fresh is not None and fresh is not self:
+                return await fresh.send(
+                    token=token,
+                    bundle_id=bundle_id,
+                    environment=environment,
+                    payload=payload,
+                    collapse_id=collapse_id,
+                    deadline=deadline,
+                )
+            return ApnsResult(ApnsOutcome.REJECTED, None, "push_disabled")
+
+        forwarded = await _forward_if_retired()
+        if forwarded is not None:
+            return forwarded
+
         if not await self._take_turn(deadline):
             return ApnsResult(ApnsOutcome.RETRY)
+        if self._retired:
+            self._sending.release()
+            forwarded = await _forward_if_retired()
+            return forwarded if forwarded is not None else ApnsResult(ApnsOutcome.REJECTED, None, "push_disabled")
+
+        self._in_flight += 1
         try:
             async with asyncio.timeout(REQUEST_SECONDS):
                 response, reason = await post(self._provider_token())
@@ -188,10 +217,14 @@ class ApnsClient:
                     response, reason = await post(self._provider_token(fresh=True))
         except (httpx.HTTPError, TimeoutError) as e:
             logger.warning("[PUSH] APNs %s unreachable: %s", environment, type(e).__name__)
-            await self._reopen()
+            if not self._retired:
+                await self._reopen()
             return ApnsResult(ApnsOutcome.RETRY)
         finally:
+            self._in_flight -= 1
             self._sending.release()
+            if self._retired and self._in_flight == 0:
+                await self.aclose()
         outcome = _classify(response.status_code, reason)
         if outcome is ApnsOutcome.REJECTED:
             logger.warning(
@@ -202,6 +235,12 @@ class ApnsClient:
                 reason,
             )
         return ApnsResult(outcome, response.status_code, reason)
+
+    async def retire(self) -> None:
+        # DALTON-HOOK(deployment-credentials): drain current HTTP/2 send before closing retired client
+        self._retired = True
+        if self._in_flight == 0:
+            await self.aclose()
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -221,6 +260,15 @@ async def get_apns_client() -> Optional[ApnsClient]:
                 return None
             _client = ApnsClient(config)
         return _client
+
+
+async def replace_apns_client() -> None:
+    # DALTON-HOOK(deployment-credentials): retire current client on APNs key rotation/clear so in-flight send drains cleanly
+    global _client
+    async with _client_lock:
+        old, _client = _client, None
+    if old is not None:
+        await old.retire()
 
 
 async def close_apns_client() -> None:

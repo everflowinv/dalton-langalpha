@@ -296,7 +296,7 @@ def resolve_backend_base_url(
 
     Checks in order:
     1. `DALTON_API_URL`, `LANGALPHA_API_URL`, `API_BASE_URL` (standard Dalton sandbox
-       script convention, matching `calendar_state.py`), then `EGRESS_RELAY_BASE_URL`.
+       script convention, matching `calendar_state.py`), then `SERVER_SANDBOX_URL`.
     2. Sandbox `_internal/.egress_relay.json` (`relay_base_url`), written by the sandbox
        runtime (`mcp_client_runtime.py`).
     3. `api_base_url` / `backend_url` field in the ticket file (if present).
@@ -311,7 +311,7 @@ def resolve_backend_base_url(
         "DALTON_API_URL",
         "LANGALPHA_API_URL",
         "API_BASE_URL",
-        "EGRESS_RELAY_BASE_URL",
+        "SERVER_SANDBOX_URL",
     ):
         val = str(env_map.get(env_key) or "").strip()
         if val:

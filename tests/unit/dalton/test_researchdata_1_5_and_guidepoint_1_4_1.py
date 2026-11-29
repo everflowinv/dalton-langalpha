@@ -647,8 +647,8 @@ def test_collect_company_wiki_truncation_marks_incomplete_and_blocks_short_circu
     collect_mod = _load_collect_module()
 
     def _fake_bridge(tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
-        route = arguments.get("route")
-        if route == "company-wiki":
+        del arguments, timeout
+        if tool_name == "dalton_company_wiki.list":
             # First 50 items already seen, but list was truncated (status="partial" + warning)
             return {
                 "ok": True,
