@@ -626,6 +626,13 @@ ALLOWED_HOOKS=(
   # (success, failure, timeout) across mcp_client_runtime, ProvenanceMiddleware, trace.py,
   # and command settle separately from data-map probes.
   "public-stdio-metrics"
+  # Backend image rebuild speedup (lane 126 r7): classic-builder-compatible pnpm/uv/browser
+  # layers without BuildKit cache mounts, optional DALTON_PYPI_MIRROR (empty by default =
+  # upstream PyPI; when set, installs only hash-verified platform wheels from the mirror with
+  # --require-hashes --only-binary :all: and finishes sdist/local editable packages from official
+  # PyPI), bounded retries for browser downloads, and .dockerignore exclusions for var/ and
+  # web/releases/.
+  "backend-build-speed"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

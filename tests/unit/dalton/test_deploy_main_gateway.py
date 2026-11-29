@@ -108,6 +108,11 @@ exit 0
     (seed / "scripts/dalton/check_public_edge.sh").write_text(
         "#!/bin/bash\necho 'edge ok'\nexit 0\n"
     )
+    (seed / "scripts/dalton/research_runtime").mkdir(parents=True, exist_ok=True)
+    (seed / "scripts/dalton/research_runtime/.keep").write_text("")
+    (seed / "scripts/dalton/researchdata_bridge.py").write_text(
+        "import sys\nif '--self-test' in sys.argv:\n    print('researchdata-bridge self-test ok')\n    sys.exit(0)\n"
+    )
 
     subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
     subprocess.run(["git", "-C", str(seed), "commit", "-q", "-m", "v1"], check=True)
@@ -121,6 +126,8 @@ exit 0
 
     repo = tmp_path / "repo"
     subprocess.run(["git", "clone", "-q", "-b", "dalton/main", str(origin), str(repo)], check=True)
+    (repo / ".venv/bin").mkdir(parents=True, exist_ok=True)
+    (repo / ".venv/bin/python").symlink_to(_REPO_ROOT / ".venv/bin/python")
     subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
 

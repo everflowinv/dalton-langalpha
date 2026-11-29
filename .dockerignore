@@ -51,3 +51,8 @@ web/*-preview.html
 **/.DS_Store
 # DALTON-HOOK(standalone-core): exclude local upgrade snapshots (which retain 0600 .env copies for rollback) from Docker build contexts
 .upgrade-backup/
+# DALTON-HOOK(backend-build-speed): runtime data and published frontend releases live in the
+# deploy checkout (var/ holds ~10 GB of workspace data, logs and run secrets). No image copies
+# them, so keep them out of the build context: they only slowed every build down.
+var/
+web/releases/

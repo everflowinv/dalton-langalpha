@@ -1115,14 +1115,44 @@ def _default_node_tool_bin(
     return _legacy_shared.default_node_tool_bin(tool_name, research_home=research_home)
 
 
+def resolve_bridge_env_file_path(
+    raw_path: str | os.PathLike[str] | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    working_dir: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Resolve ``DALTON_BRIDGE_ENV_FILE``, expanding ``~`` via the active ``HOME``.
+
+    Shared by ``BridgeConfig`` and ``scripts/dalton/ops/prod/deploy_main.sh`` so
+    bridge runtime loading and deploy pre-flight redaction always read the same file.
+    """
+    env = os.environ if environ is None else environ
+    eff_home = str(env.get("HOME") or "").strip()
+    raw = (
+        str(raw_path).strip()
+        if raw_path is not None
+        else str(env.get("DALTON_BRIDGE_ENV_FILE") or "").strip()
+    )
+    if not raw:
+        raw = "~/.config/dalton/researchdata-bridge.env"
+    if raw == "~":
+        expanded = eff_home or os.path.expanduser("~")
+    elif raw.startswith("~/"):
+        expanded = os.path.join(eff_home or os.path.expanduser("~"), raw[2:])
+    elif raw.startswith("~"):
+        expanded = os.path.expanduser(raw)
+    else:
+        expanded = raw
+    candidate = Path(expanded)
+    if not candidate.is_absolute():
+        base = Path(working_dir) if working_dir is not None else Path.cwd()
+        candidate = base / candidate
+    return Path(os.path.abspath(str(candidate)))
+
+
 class BridgeConfig:
     def __init__(self) -> None:
-        env_path = Path(
-            os.environ.get(
-                "DALTON_BRIDGE_ENV_FILE",
-                os.path.expanduser("~/.config/dalton/researchdata-bridge.env"),
-            )
-        )
+        env_path = resolve_bridge_env_file_path(environ=os.environ)
         self.env_path: Path = env_path
         caps_mod = _import_dalton_capabilities()
         if caps_mod is not None:
@@ -29859,9 +29889,18 @@ def _run_check_runtime_cli() -> int:
     return 0 if report.get("ok") else 1
 
 
+def _run_self_test_cli() -> int:
+    """Offline import and configuration self-test (no network calls, no data writes)."""
+    cfg = BridgeConfig()
+    print(f"researchdata-bridge self-test ok (host={cfg.host}, port={cfg.port})")
+    return 0
+
+
 if __name__ == "__main__":
     if HOST_TASK_GATE_FLAG in sys.argv:
         sys.exit(_run_host_task_gate_cli(sys.argv))
+    if "--self-test" in sys.argv:
+        sys.exit(_run_self_test_cli())
     if "--check-runtime" in sys.argv:
         sys.exit(_run_check_runtime_cli())
     try:
