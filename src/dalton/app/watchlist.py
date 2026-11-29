@@ -6,6 +6,7 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.dalton.company_identity import reject_company_system_auth
@@ -30,6 +31,15 @@ from src.dalton.watchlist.reconciler import TierPolicyReconciler
 from src.dalton.watchlist.service import (
     WatchlistMutationService,
     WatchlistScopeChangedError,
+)
+from src.dalton.watchlist.views import (
+    WatchlistViewNotFoundError,
+    WatchlistViewValidationError,
+    create_watchlist_view,
+    delete_watchlist_view,
+    list_watchlist_views,
+    render_watchlist_csv,
+    update_watchlist_view,
 )
 from src.server.utils.api import CurrentUserId, handle_api_exceptions
 
@@ -143,6 +153,24 @@ class CustomColumnUpdateRequest(BaseModel):
     format_type: str | None = None
     decimals: int | None = None
     formula_spec: dict[str, Any] | None = None
+
+
+class WatchlistViewCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    columns: list[str]
+    view_state: dict[str, Any] | None = None
+    is_default: bool = False
+
+
+class WatchlistViewUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = None
+    columns: list[str] | None = None
+    view_state: dict[str, Any] | None = None
+    is_default: bool | None = None
 
 
 @router.get("")
@@ -301,6 +329,144 @@ async def delete_watchlist_custom_column_endpoint(
             status_code=status_code,
             detail={"code": exc.code, "message": exc.message},
         ) from exc
+
+
+@router.get("/views")
+@handle_api_exceptions("list personal watchlist view presets", logger)
+async def list_watchlist_views_endpoint(
+    user_id: CurrentUserId,
+) -> dict[str, Any]:
+    uid = str(user_id).strip()
+    reject_company_system_auth(uid)
+    views = await list_watchlist_views(uid)
+    return {
+        "ok": True,
+        "user_id": uid,
+        "views": views,
+        "count": len(views),
+    }
+
+
+@router.post("/views")
+@handle_api_exceptions("create personal watchlist view preset", logger)
+async def create_watchlist_view_endpoint(
+    body: WatchlistViewCreateRequest,
+    user_id: CurrentUserId,
+) -> dict[str, Any]:
+    uid = str(user_id).strip()
+    reject_company_system_auth(uid)
+    try:
+        view = await create_watchlist_view(
+            uid,
+            name=body.name,
+            columns=body.columns,
+            view_state=body.view_state,
+            is_default=body.is_default,
+        )
+    except WatchlistViewValidationError as exc:
+        status_code = 409 if exc.code == "duplicate_name" else 400
+        raise HTTPException(
+            status_code=status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    return {"ok": True, "view": view}
+
+
+@router.patch("/views/{view_id}")
+@handle_api_exceptions("update personal watchlist view preset", logger)
+async def update_watchlist_view_endpoint(
+    view_id: str,
+    body: WatchlistViewUpdateRequest,
+    user_id: CurrentUserId,
+) -> dict[str, Any]:
+    uid = str(user_id).strip()
+    reject_company_system_auth(uid)
+    try:
+        view = await update_watchlist_view(
+            uid,
+            view_id,
+            name=body.name,
+            columns=body.columns,
+            view_state=body.view_state,
+            is_default=body.is_default,
+        )
+    except WatchlistViewNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    except WatchlistViewValidationError as exc:
+        status_code = 409 if exc.code == "duplicate_name" else 400
+        raise HTTPException(
+            status_code=status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    return {"ok": True, "view": view}
+
+
+@router.delete("/views/{view_id}")
+@handle_api_exceptions("delete personal watchlist view preset", logger)
+async def delete_watchlist_view_endpoint(
+    view_id: str,
+    user_id: CurrentUserId,
+) -> dict[str, Any]:
+    uid = str(user_id).strip()
+    reject_company_system_auth(uid)
+    try:
+        return await delete_watchlist_view(uid, view_id)
+    except WatchlistViewNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+
+
+@router.get("/export")
+@handle_api_exceptions("export personal watchlist csv", logger)
+async def export_watchlist_csv_endpoint(
+    user_id: CurrentUserId,
+    tier: str | None = Query(default=None, description="Optional tier filter: all|core|watch|radar"),
+    columns: str | None = Query(default=None, description="Optional comma-separated columns to export"),
+    include_custom_columns: bool = Query(
+        default=True,
+        description="Whether to include the user's personal custom columns",
+    ),
+) -> Response:
+    uid = str(user_id).strip()
+    reject_company_system_auth(uid)
+    summary = await list_user_coverage_summary(uid)
+    companies = [
+        *(summary.get("core") or []),
+        *(summary.get("watch") or []),
+        *(summary.get("radar") or []),
+    ]
+    col_list = (
+        [c.strip() for c in columns.split(",") if c.strip()]
+        if columns
+        else None
+    )
+    metrics_res = await WatchlistMetricsService().get_metrics_for_user(
+        uid,
+        include_custom_columns=include_custom_columns,
+    )
+    try:
+        csv_text = render_watchlist_csv(
+            companies=companies,
+            metrics_by_ticker=metrics_res.get("items") or {},
+            custom_columns=metrics_res.get("custom_columns") or [],
+            columns=col_list,
+            tier_filter=tier,
+        )
+    except WatchlistViewValidationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    return Response(
+        content=csv_text.encode("utf-8-sig"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="watchlist.csv"'},
+    )
 
 
 @router.get("/tier-policies")

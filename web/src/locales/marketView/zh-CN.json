@@ -301,9 +301,38 @@
       "range_52w": "52W 位置",
       "rsi_14d": "14D RSI",
       "rsi_30d": "30D RSI",
+      "vol_ratio_5_20": "量比",
       "market_cap": "市值",
       "next_earnings": "下次财报",
+      "peer_group": "赛道分组",
+      "tags": "标签",
       "actions": "操作"
+    },
+    "customColumns": {
+      "sectionTitle": "自定义指标列",
+      "pending": "待重查",
+      "pendingTooltip": "正在后台计算，完成后会自动更新",
+      "deleteAria": "删除自定义列 {{label}}",
+      "createdToast": "已添加自定义列「{{label}}」",
+      "deletedToast": "已删除自定义列「{{label}}」"
+    },
+    "presets": {
+      "button": "表头预设",
+      "title": "个人表头预设",
+      "empty": "暂未保存预设，可把当前列和筛选存为新预设",
+      "namePlaceholder": "输入预设名称，如 估值对比",
+      "saveNew": "保存新预设",
+      "updateCurrent": "更新当前预设",
+      "deleteAria": "删除预设 {{name}}",
+      "savedToast": "已保存预设「{{name}}」",
+      "updatedToast": "已更新预设「{{name}}」",
+      "deletedToast": "已删除预设「{{name}}」",
+      "switchedToast": "已切换到预设「{{name}}」"
+    },
+    "export": {
+      "button": "导出 CSV",
+      "exporting": "导出中…",
+      "failed": "导出 CSV 失败，请稍后重试"
     },
     "valuation": {
       "fyEnd": "财年截止 {{date}}",
@@ -319,8 +348,9 @@
     },
     "addModal": {
       "title": "添加到关注列表",
-      "tickersLabel": "股票代码（逗号或空格分隔）",
-      "tickersPlaceholder": "如 NVDA, TSM, 0700.HK",
+      "tickersLabel": "股票代码（支持每行一个，或用逗号、空格分隔）",
+      "tickersPlaceholder": "每行粘贴一个代码，或用逗号/空格分隔，例如：\nNVDA\nTSM\n0700.HK",
+      "parsedCount": "已识别 {{count}} 个代码",
       "tierLabel": "目标分档",
       "submit": "添加"
     },

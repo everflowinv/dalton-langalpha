@@ -70,6 +70,8 @@ import { buildMarketSendContexts } from '../utils/marketSend';
 import { layerAskContext } from '../utils/layerAsk';
 // DALTON-HOOK(composer-drafts): clear new-chat draft on explicit New Chat action
 import { clear as clearChatDraft } from '@/lib/dalton/chatDrafts';
+// DALTON-HOOK(watchlist): live watchlist tool result event type for MarketView watchlist synchronization
+import type { WatchlistChatToolEvent } from '@/lib/dalton/watchlist';
 import { useChartAskHandler, useChartComposer } from '@/components/chart/chartComposer';
 import { whenTaken, type ChatCommentSends } from '../../ChatAgent/components/artifactComments/useChatCommentSends';
 import { QueuedCommentDeck } from '../../ChatAgent/components/artifactComments/QueuedCommentDeck';
@@ -135,6 +137,8 @@ interface MarketChatPanelProps {
   onJumpToChart?: (symbol: string, timeframe: string) => void;
   /** DALTON-HOOK(watchlist): optional personal watchlist snapshot attached only in private sessions. */
   watchlistContext?: string | null;
+  /** DALTON-HOOK(watchlist): live callback invoked when watchlist_apply_table_state or watchlist_create_custom_column returns. */
+  onWatchlistToolResult?: ((event: WatchlistChatToolEvent) => void) | null;
   /**
    * The chat's comment sends, for the chart beside it, which sends its
    * comments here as a file panel does to the chat beside it; null once
@@ -256,6 +260,8 @@ function ChatBody(props: ChatBodyProps): React.ReactElement {
     onReturnToChat,
     onJumpToChart,
     watchlistContext,
+    // DALTON-HOOK(watchlist): receive live watchlist tool results from WatchlistWorkspace
+    onWatchlistToolResult,
     onCommentSends,
     onOpenChartComment,
     activeWorkspaceId,
@@ -360,10 +366,16 @@ function ChatBody(props: ChatBodyProps): React.ReactElement {
   // DALTON-HOOK(antigravity-series): attach active manual modelPickSeq when reading composer options for HITL resumes
   const threadModelSeqRef = useRef<{ sendModel: string | null; sendModelSeq: number | null }>({ sendModel: null, sendModelSeq: null });
   const readComposerOptions = useCallback(() => attachComposerModelPickSeq(chatInputRef.current?.getModelOptions?.(), threadModelSeqRef.current), []);
+  // DALTON-HOOK(watchlist): keep live watchlist tool callback identity stable across renders
+  const handleWatchlistToolResult = useStableHandler((evt: WatchlistChatToolEvent) => {
+    onWatchlistToolResult?.(evt);
+  });
   const chat = useChatMessages(activeWorkspaceId, initialThreadId, {
     onPreviewUrl: handlePreview,
     platform: platformValue,
     readComposerOptions,
+    // DALTON-HOOK(watchlist): wire live watchlist tool results to WatchlistWorkspace
+    onWatchlistToolResult: onWatchlistToolResult ? handleWatchlistToolResult : null,
   });
 
   const {

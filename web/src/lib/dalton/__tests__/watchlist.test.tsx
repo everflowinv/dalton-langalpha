@@ -10,9 +10,12 @@ import { extractSelectedPriceTradeTsMs, mergeRestQuoteRow, mergeWsQuoteRow } fro
 import { getExtendedHoursInfo } from '@/lib/dalton/quotes/extendedHoursCore';
 import { resolveExtendedHoursDisplay } from '@/components/dalton/ExtendedHours';
 import {
+  DEFAULT_WATCHLIST_COLUMNS,
+  applyWatchlistTableStateDirective,
   mergeFullWatchlistMetricsResponse,
   mergeQuotesIntoWatchlistMetrics,
   mergeWatchlistMetricsResponse,
+  parseWatchlistToolResultEvent,
   usePersonalWatchlistMetrics,
   type PersonalWatchlistCompany,
   type WatchlistMetricRow,
@@ -1423,9 +1426,10 @@ describe('watchlist pending-only subset polling', () => {
     expect(result.current.data?.custom_columns_error).toBe('自定义指标计算超时，已跳过本次结果。');
     expect(result.current.data?.items.NVDA?.custom_columns?.corr_tlt_60).toBeNull();
 
-    // Advance past PENDING_POLL_INTERVAL_MS so short-interval subset poll runs and recovers custom_columns
+    // Advance past PENDING_POLL_INTERVAL_MS (3000ms) so short-interval subset poll runs and recovers custom_columns
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(2_600);
+      await vi.advanceTimersByTimeAsync(3_010);
+      await vi.advanceTimersByTimeAsync(10);
     });
     expect(getSpy).toHaveBeenCalledTimes(2);
     expect(result.current.data?.custom_columns_error).toBeNull();
@@ -1435,5 +1439,122 @@ describe('watchlist pending-only subset polling', () => {
 
     unmount();
     vi.useRealTimers();
+  });
+
+  it('recovers custom column values on short poll after timeout even when bars and benchmarks are warm', async () => {
+    vi.useFakeTimers();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const timedOutWarmResp: WatchlistMetricsResponse = {
+      ok: true,
+      items: {
+        NVDA: makeRow('NVDA', { custom_columns: { corr_tlt_60: null } }),
+      },
+      custom_columns_error: '自定义指标计算超时，已跳过本次结果。',
+      pending_symbols: ['NVDA'],
+      pending_custom_column_symbols: ['NVDA'],
+      pending_benchmark_symbols: [],
+      as_of: '2026-11-29T10:00:00Z',
+    };
+    const recoveredResp: WatchlistMetricsResponse = {
+      ok: true,
+      items: {
+        NVDA: makeRow('NVDA', { custom_columns: { corr_tlt_60: 0.58 } }),
+      },
+      custom_columns_error: null,
+      pending_symbols: [],
+      pending_custom_column_symbols: [],
+      pending_benchmark_symbols: [],
+      as_of: '2026-11-29T10:00:03Z',
+    };
+
+    const getSpy = vi.spyOn(api, 'get') as unknown as ReturnType<typeof vi.fn<typeof api.get>>;
+    getSpy
+      .mockResolvedValueOnce({ data: timedOutWarmResp } as Awaited<ReturnType<typeof api.get>>)
+      .mockResolvedValueOnce({ data: recoveredResp } as Awaited<ReturnType<typeof api.get>>);
+
+    const { result, unmount } = renderHook(() => usePersonalWatchlistMetrics(['NVDA'], true), {
+      wrapper,
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.data?.pending_custom_column_symbols).toEqual(['NVDA']);
+    expect(result.current.data?.items.NVDA?.custom_columns?.corr_tlt_60).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_010);
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(getSpy).toHaveBeenCalledTimes(2);
+    expect(result.current.data?.custom_columns_error).toBeNull();
+    expect(result.current.data?.pending_symbols).toEqual([]);
+    expect(result.current.data?.pending_custom_column_symbols).toEqual([]);
+    expect(result.current.data?.items.NVDA?.custom_columns?.corr_tlt_60).toBe(0.58);
+
+    unmount();
+    vi.useRealTimers();
+  });
+
+  it('parses watchlist tool results and applies table state directives cleanly', () => {
+    const tableEvt = parseWatchlistToolResultEvent(
+      JSON.stringify({
+        ok: true,
+        type: 'watchlist_table_state',
+        version: 1,
+        table_state: {
+          sort: { column: 'custom:corr_tlt_252d', direction: 'desc' },
+          show_columns: ['custom:corr_tlt_252d', 'vol_ratio_5_20'],
+          hide_columns: ['chg_3m'],
+          tier_filter: 'watch',
+          reset: false,
+        },
+        summary: '已生成表格状态指令',
+      }),
+    );
+    expect(tableEvt?.type).toBe('watchlist_table_state');
+
+    const createdEvt = parseWatchlistToolResultEvent(
+      JSON.stringify({
+        ok: true,
+        column_key: 'custom:corr_tlt_252d',
+        column: {
+          column_id: 'col-1',
+          slug: 'corr_tlt_252d',
+          label: 'TLT 252日相关性',
+          format_type: 'number',
+          decimals: 2,
+        },
+      }),
+    );
+    expect(createdEvt?.type).toBe('watchlist_custom_column_created');
+    expect(parseWatchlistToolResultEvent(JSON.stringify({ ok: false, error: 'bad' }))).toBeNull();
+
+    const next = applyWatchlistTableStateDirective(
+      {
+        visibleColumns: [...DEFAULT_WATCHLIST_COLUMNS],
+        sortField: null,
+        sortDir: 'desc',
+        tierFilter: 'all',
+      },
+      (tableEvt as Extract<NonNullable<typeof tableEvt>, { type: 'watchlist_table_state' }>).table_state,
+    );
+    expect(next.tierFilter).toBe('watch');
+    expect(next.sortField).toBe('custom:corr_tlt_252d');
+    expect(next.sortDir).toBe('desc');
+    expect(next.visibleColumns).toContain('custom:corr_tlt_252d');
+    expect(next.visibleColumns).toContain('vol_ratio_5_20');
+    expect(next.visibleColumns).not.toContain('chg_3m');
+
+    const resetState = applyWatchlistTableStateDirective(next, { reset: true });
+    expect(resetState.tierFilter).toBe('all');
+    expect(resetState.sortField).toBeNull();
+    expect(resetState.visibleColumns).toEqual([...DEFAULT_WATCHLIST_COLUMNS]);
   });
 });

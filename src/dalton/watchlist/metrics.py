@@ -1747,6 +1747,7 @@ class WatchlistMetricsService:
                     long_benchmark_bars_by_sym[b_sym] = b_bars
 
         # Evaluate personal custom columns (strict AST + DAG + 2s timeout + worker thread)
+        pending_custom_column_set: set[str] = set()
         if eval_custom_columns and listed_symbols:
             try:
                 for b_sym in std_benchmarks_set:
@@ -1776,7 +1777,18 @@ class WatchlistMetricsService:
                     items[sym]["custom_columns"] = {
                         slug: sym_vals.get(slug) for slug in output_custom_slugs
                     }
-            except (CustomColumnValidationError, CustomColumnTimeoutError) as exc:
+            except CustomColumnTimeoutError as exc:
+                custom_columns_error = str(exc)
+                logger.warning(
+                    "[WATCHLIST_METRICS] custom column evaluation timed out for %s: %s",
+                    uid,
+                    exc,
+                )
+                pending_set.update(listed_symbols)
+                pending_custom_column_set.update(listed_symbols)
+                for sym in listed_symbols:
+                    items[sym]["custom_columns"] = {slug: None for slug in output_custom_slugs}
+            except CustomColumnValidationError as exc:
                 custom_columns_error = str(exc)
                 logger.warning(
                     "[WATCHLIST_METRICS] custom column evaluation skipped for %s: %s",
@@ -1792,10 +1804,14 @@ class WatchlistMetricsService:
         pending_benchmark_set = pending_std_benchmark_set | pending_long_benchmark_set
         if pending_benchmark_set and eval_custom_columns:
             pending_set.update(listed_symbols)
+            pending_custom_column_set.update(listed_symbols)
 
         pending_symbols = [sym for sym in listed_symbols if sym in pending_set]
         snapshot_pending_symbols = [sym for sym in listed_symbols if sym in snapshot_pending_set]
         pending_valuation_symbols = [sym for sym in listed_symbols if sym in pending_valuation_set]
+        pending_custom_column_symbols = [
+            sym for sym in listed_symbols if sym in pending_custom_column_set
+        ]
         pending_benchmark_symbols = sorted(pending_benchmark_set)
 
         return {
@@ -1806,6 +1822,7 @@ class WatchlistMetricsService:
             "pending_symbols": pending_symbols,
             "snapshot_pending_symbols": snapshot_pending_symbols,
             "pending_valuation_symbols": pending_valuation_symbols,
+            "pending_custom_column_symbols": pending_custom_column_symbols,
             "pending_benchmark_symbols": pending_benchmark_symbols,
             "summary": _build_full_roster_summary(items, rows_by_ticker),
             "as_of": datetime.now(timezone.utc).isoformat(),

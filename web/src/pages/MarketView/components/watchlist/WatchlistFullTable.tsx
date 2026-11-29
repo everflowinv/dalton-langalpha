@@ -20,14 +20,18 @@ import {
 } from '@/components/ui/dropdown-menu';
 import {
   WATCHLIST_TIERS,
+  customColumnSlug,
+  isCustomColumnKey,
   type PersonalWatchlistCompany,
   type ValuationStatus,
+  type WatchlistAnyColumnKey,
   type WatchlistColumnKey,
+  type WatchlistCustomColumn,
   type WatchlistMetricRow,
   type WatchlistTier,
 } from '@/lib/dalton/watchlist';
 
-export type WatchlistSortField = 'ticker' | WatchlistColumnKey;
+export type WatchlistSortField = 'ticker' | WatchlistAnyColumnKey;
 
 export interface WatchlistFullTableProps {
   companies: readonly PersonalWatchlistCompany[];
@@ -35,7 +39,10 @@ export interface WatchlistFullTableProps {
   quotes?: Record<string, QuoteRow | undefined>;
   marketStatus?: MarketStatusInput | null;
   metricsLoading: boolean;
-  visibleColumns: readonly WatchlistColumnKey[];
+  visibleColumns: readonly WatchlistAnyColumnKey[];
+  customColumns?: readonly WatchlistCustomColumn[];
+  pendingCustomColumnSymbols?: ReadonlySet<string>;
+  customColumnsError?: string | null;
   groupedByTier: boolean;
   holdingSymbols: ReadonlySet<string>;
   sortField?: WatchlistSortField | null;
@@ -70,8 +77,11 @@ const COL_LABEL_KEY: Record<WatchlistColumnKey, string> = {
   range_52w: 'marketView:watchlist.columns.range_52w',
   rsi_14d: 'marketView:watchlist.columns.rsi_14d',
   rsi_30d: 'marketView:watchlist.columns.rsi_30d',
+  vol_ratio_5_20: 'marketView:watchlist.columns.vol_ratio_5_20',
   market_cap: 'marketView:watchlist.columns.market_cap',
   next_earnings: 'marketView:watchlist.columns.next_earnings',
+  peer_group: 'marketView:watchlist.columns.peer_group',
+  tags: 'marketView:watchlist.columns.tags',
 };
 
 const TIER_ORDER: Record<WatchlistTier, number> = { core: 0, watch: 1, radar: 2 };
@@ -119,6 +129,9 @@ export function WatchlistFullTable({
   marketStatus = null,
   metricsLoading,
   visibleColumns,
+  customColumns = [],
+  pendingCustomColumnSymbols,
+  customColumnsError = null,
   groupedByTier,
   holdingSymbols,
   sortField: controlledSortField,
@@ -139,6 +152,14 @@ export function WatchlistFullTable({
   const sortDir = controlledSortDir !== undefined ? controlledSortDir : internalSortDir;
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const restoredScrollRef = useRef(false);
+
+  const customColumnBySlug = useMemo(() => {
+    const map = new Map<string, WatchlistCustomColumn>();
+    for (const col of customColumns) {
+      if (col?.slug) map.set(col.slug, col);
+    }
+    return map;
+  }, [customColumns]);
 
   useEffect(() => {
     if (restoredScrollRef.current) return;
@@ -188,6 +209,13 @@ export function WatchlistFullTable({
       const m = metrics[c.ticker];
       const extInfo = extendedDisplayByTicker[c.ticker];
       const inExtSession = extInfo != null && extInfo.session !== 'regular';
+      if (isCustomColumnKey(sortField)) {
+        if (c.is_private || m?.is_private) return null;
+        const slug = customColumnSlug(sortField);
+        if (!slug) return null;
+        const raw = m?.custom_columns?.[slug];
+        return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
+      }
       switch (sortField) {
         case 'ticker':
           return c.ticker;
@@ -225,10 +253,18 @@ export function WatchlistFullTable({
           return m?.rsi_14d ?? null;
         case 'rsi_30d':
           return m?.rsi_30d ?? null;
+        case 'vol_ratio_5_20':
+          return m?.vol_ratio_5_20 ?? null;
         case 'market_cap':
           return m?.market_cap ?? null;
         case 'next_earnings':
           return m?.next_earnings ?? null;
+        case 'peer_group':
+          return c.peer_group ?? null;
+        case 'tags':
+          return c.tags && c.tags.length > 0 ? c.tags.join(', ') : null;
+        default:
+          return null;
       }
     };
     list.sort((a, b) => {
@@ -272,9 +308,120 @@ export function WatchlistFullTable({
     })).filter((s) => s.rows.length > 0);
   }, [groupedByTier, sortedCompanies]);
 
-  const renderMetricCell = (company: PersonalWatchlistCompany, col: WatchlistColumnKey) => {
+  const formatCustomColumnValue = (
+    val: number,
+    colDef: WatchlistCustomColumn | undefined,
+    currencyCode: string | null,
+  ): string => {
+    const decimals = Math.max(0, Math.min(4, Number.isFinite(colDef?.decimals) ? Number(colDef?.decimals) : 2));
+    const fmt = colDef?.format_type ?? 'number';
+    if (fmt === 'percent') {
+      return `${val > 0 ? '+' : ''}${val.toFixed(decimals)}%`;
+    }
+    if (fmt === 'multiple') {
+      return `${val.toFixed(decimals)}x`;
+    }
+    if (fmt === 'currency') {
+      return formatMoney(val, currencyCode, locale, { compact: Math.abs(val) >= 1_000_000 });
+    }
+    return val.toFixed(decimals);
+  };
+
+  const renderMetricCell = (company: PersonalWatchlistCompany, col: WatchlistAnyColumnKey) => {
     const m = metrics[company.ticker];
     const isUnlisted = Boolean(company.is_private || m?.is_private);
+
+    if (isCustomColumnKey(col)) {
+      const slug = customColumnSlug(col) ?? '';
+      const colDef = customColumnBySlug.get(slug);
+      if (isUnlisted) {
+        return (
+          <td
+            key={col}
+            data-column-key={col}
+            className="px-2.5 py-2 text-right text-xs tabular-nums whitespace-nowrap"
+            style={{ color: 'var(--color-text-tertiary)' }}
+          >
+            {DASH}
+          </td>
+        );
+      }
+      const rawVal = m?.custom_columns?.[slug];
+      const numVal = typeof rawVal === 'number' && Number.isFinite(rawVal) ? rawVal : null;
+      const isPending = numVal == null && Boolean(pendingCustomColumnSymbols?.has(company.ticker.toUpperCase()));
+      if (isPending) {
+        return (
+          <td
+            key={col}
+            data-column-key={col}
+            data-custom-column-status="pending"
+            title={customColumnsError || t('marketView:watchlist.customColumns.pendingTooltip')}
+            className="px-2.5 py-2 text-right text-xs tabular-nums whitespace-nowrap"
+            style={{ color: 'var(--color-text-tertiary)' }}
+          >
+            <span className="inline-flex items-center gap-1 justify-end">
+              <RefreshCw className="h-3 w-3 animate-spin" />
+              <span>{t('marketView:watchlist.customColumns.pending')}</span>
+            </span>
+          </td>
+        );
+      }
+      if (numVal == null) {
+        return (
+          <td
+            key={col}
+            data-column-key={col}
+            data-custom-column-status={customColumnsError ? 'error' : 'empty'}
+            title={customColumnsError || colDef?.description || undefined}
+            className="px-2.5 py-2 text-right text-xs tabular-nums whitespace-nowrap"
+            style={{ color: 'var(--color-text-tertiary)' }}
+          >
+            {metricsLoading && !m ? '…' : DASH}
+          </td>
+        );
+      }
+      const code = quoteCurrency(m?.currency ?? null, company.ticker, 'equity');
+      const formatted = formatCustomColumnValue(numVal, colDef, code);
+      const color =
+        colDef?.format_type === 'percent' ? signedPctColor(numVal) : 'var(--color-text-primary)';
+      return (
+        <td
+          key={col}
+          data-column-key={col}
+          data-custom-column-status="ok"
+          title={colDef?.description || undefined}
+          className="px-2.5 py-2 text-right text-xs tabular-nums whitespace-nowrap"
+          style={{ color }}
+        >
+          {formatted}
+        </td>
+      );
+    }
+
+    if (col === 'peer_group') {
+      return (
+        <td
+          key={col}
+          className="px-2.5 py-2 text-left text-xs whitespace-nowrap"
+          style={{ color: 'var(--color-text-secondary)' }}
+        >
+          {company.peer_group || DASH}
+        </td>
+      );
+    }
+
+    if (col === 'tags') {
+      const tags = company.tags ?? [];
+      return (
+        <td
+          key={col}
+          className="px-2.5 py-2 text-left text-xs whitespace-nowrap"
+          style={{ color: 'var(--color-text-secondary)' }}
+        >
+          {tags.length > 0 ? tags.join(', ') : DASH}
+        </td>
+      );
+    }
 
     if (col === 'tier') {
       return (
@@ -600,6 +747,19 @@ export function WatchlistFullTable({
       );
     }
 
+    if (col === 'vol_ratio_5_20') {
+      const val = m?.vol_ratio_5_20;
+      return (
+        <td
+          key={col}
+          className="px-2.5 py-2 text-right text-xs tabular-nums whitespace-nowrap"
+          style={{ color: 'var(--color-text-secondary)' }}
+        >
+          {val == null ? DASH : `${val.toFixed(2)}x`}
+        </td>
+      );
+    }
+
     if (col === 'market_cap') {
       const val = m?.market_cap;
       const code = resolveMarketCapCurrency(company, m);
@@ -658,19 +818,30 @@ export function WatchlistFullTable({
               {t('marketView:watchlist.columns.symbolName')}
               {renderSortIcon('ticker')}
             </th>
-            {visibleColumns.map((col) => (
-              <th
-                key={col}
-                className={`px-2.5 py-2 text-[11px] font-medium whitespace-nowrap cursor-pointer select-none ${
-                  col === 'tier' ? 'text-left' : 'text-right'
-                }`}
-                style={{ color: 'var(--color-text-tertiary)' }}
-                onClick={() => toggleSort(col)}
-              >
-                {t(COL_LABEL_KEY[col])}
-                {renderSortIcon(col)}
-              </th>
-            ))}
+            {visibleColumns.map((col) => {
+              const customDef = isCustomColumnKey(col)
+                ? customColumnBySlug.get(customColumnSlug(col) ?? '')
+                : undefined;
+              const headerLabel = isCustomColumnKey(col)
+                ? (customDef?.label ?? col)
+                : t(COL_LABEL_KEY[col]);
+              const alignLeft = col === 'tier' || col === 'peer_group' || col === 'tags';
+              return (
+                <th
+                  key={col}
+                  data-column-key={col}
+                  title={customDef?.description || undefined}
+                  className={`px-2.5 py-2 text-[11px] font-medium whitespace-nowrap cursor-pointer select-none ${
+                    alignLeft ? 'text-left' : 'text-right'
+                  }`}
+                  style={{ color: 'var(--color-text-tertiary)' }}
+                  onClick={() => toggleSort(col)}
+                >
+                  {headerLabel}
+                  {renderSortIcon(col)}
+                </th>
+              );
+            })}
             <th className="px-2 py-2 text-[11px] font-medium text-right" style={{ color: 'var(--color-text-tertiary)' }}>
               {t('marketView:watchlist.columns.actions')}
             </th>

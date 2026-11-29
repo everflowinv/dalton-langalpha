@@ -36,10 +36,14 @@ export function WatchlistAddModal({
 
   if (!open) return null;
 
-  const parsedTickers = tickersInput
-    .split(/[\s,，;；]+/)
-    .map((s) => s.trim().toUpperCase())
-    .filter(Boolean);
+  const parsedTickers = Array.from(
+    new Set(
+      tickersInput
+        .split(/[\r\n\s,，;；\t]+/)
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean),
+    ),
+  );
 
   const resetAndClose = () => {
     setTickersInput('');
@@ -150,15 +154,27 @@ export function WatchlistAddModal({
         {!preview ? (
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
-              <label className="block text-xs font-medium mb-1.5" style={{ color: 'var(--color-text-secondary)' }}>
+              <label
+                htmlFor="watchlist-add-tickers-input"
+                className="block text-xs font-medium mb-1.5"
+                style={{ color: 'var(--color-text-secondary)' }}
+              >
                 {t('marketView:watchlist.addModal.tickersLabel')}
               </label>
-              <input
-                type="text"
+              <textarea
+                id="watchlist-add-tickers-input"
+                data-testid="watchlist-add-tickers-textarea"
+                rows={4}
                 value={tickersInput}
                 onChange={(e) => setTickersInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && parsedTickers.length > 0 && !submitting) {
+                    e.preventDefault();
+                    e.currentTarget.form?.requestSubmit();
+                  }
+                }}
                 placeholder={t('marketView:watchlist.addModal.tickersPlaceholder')}
-                className="w-full px-3 py-2 text-sm rounded-md border focus:outline-none"
+                className="w-full px-3 py-2 text-sm font-mono rounded-md border resize-y min-h-[88px] focus:outline-none"
                 style={{
                   backgroundColor: 'var(--color-bg-input)',
                   borderColor: 'var(--color-border-muted)',
@@ -166,6 +182,17 @@ export function WatchlistAddModal({
                 }}
                 autoFocus
               />
+              {parsedTickers.length > 0 && (
+                <div
+                  data-testid="watchlist-add-parsed-count"
+                  className="mt-1 text-[11px] truncate"
+                  style={{ color: 'var(--color-text-tertiary)' }}
+                >
+                  {t('marketView:watchlist.addModal.parsedCount', { count: parsedTickers.length })}
+                  {' · '}
+                  <span className="font-mono">{parsedTickers.slice(0, 8).join(', ')}{parsedTickers.length > 8 ? '…' : ''}</span>
+                </div>
+              )}
             </div>
 
             <div>

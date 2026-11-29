@@ -1195,6 +1195,20 @@ settings:
       - formula_spec
     note: 修改与删除已有自定义列当前由 REST 接口维护；新建自定义列另行登记于 dalton.watchlist.custom_column.create
 
+  - key: dalton.watchlist.view_presets
+    stored_in: dalton_watchlist_views（个人关注列表多套表头预设：名称、列集合、视图状态与默认标识）
+    web_entry: 行情中心 → 关注列表 → 表头预设
+    cos: excluded:个人表头预设为前端表格展示配置，由行情中心页面直接维护
+    profiles: [everflow, core]
+    routes:
+      - PATCH /api/v1/dalton/watchlist/views/{view_id}
+    route_fields:
+      - name
+      - columns
+      - view_state
+      - is_default
+    note: 个人多套表头预设由用户本人在行情中心页面保存、切换、更新与删除
+
   - key: dalton.coverage_unit
     stored_in: dalton_coverage_units（行业/公司覆盖单元与工作区绑定）
     web_entry: 设置 → 覆盖结构 → 团队覆盖结构

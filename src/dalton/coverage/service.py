@@ -1722,16 +1722,24 @@ async def _user_workspace_tickers(user_id: str) -> dict[str, str]:
     try:
         from src.server.database import workspace as ws_db
 
-        rows, _ = await ws_db.list_workspaces(user_id=uid, limit=500)
+        rows, _ = await ws_db.get_workspaces_for_user(
+            user_id=uid,
+            limit=None,
+            include_deleted=False,
+            include_home=False,
+        )
         out: dict[str, str] = {}
         for r in rows or []:
             if not isinstance(r, Mapping):
+                continue
+            row_uid = str(r.get("user_id") or "").strip()
+            if row_uid and row_uid != uid:
                 continue
             if str(r.get("status") or "").lower() == "deleted":
                 continue
             name = str(r.get("name") or "").strip().upper()
             ws_id = str(r.get("workspace_id") or "").strip()
-            if name and name != "HOME" and ws_id:
+            if name and name != "HOME" and ws_id and name not in out:
                 out[name] = ws_id
         return out
     except Exception:

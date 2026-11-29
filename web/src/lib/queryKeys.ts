@@ -593,14 +593,17 @@ export const queryKeys = {
       'revision',
       revision,
     ],
-    // DALTON-HOOK(watchlist): personal watchlist, metrics, and tier policies query keys
+    // DALTON-HOOK(watchlist): personal watchlist, metrics, custom columns, view presets, and tier policies query keys
     watchlist: () => [...queryKeys.dalton.all, 'watchlist'],
+    watchlistMetricsAll: () => [...queryKeys.dalton.all, 'watchlist', 'metrics'],
     watchlistMetrics: (symbolsKey = 'all') => [
       ...queryKeys.dalton.all,
       'watchlist',
       'metrics',
       symbolsKey,
     ],
+    watchlistCustomColumns: () => [...queryKeys.dalton.all, 'watchlist', 'custom-columns'],
+    watchlistViews: () => [...queryKeys.dalton.all, 'watchlist', 'views'],
     watchlistTierPolicies: () => [...queryKeys.dalton.all, 'watchlist', 'tier-policies'],
     // DALTON-HOOK(personal-integrations): personal calendar & mail OAuth connections and active purges
     personalIntegrations: () => [...queryKeys.dalton.all, 'personal-integrations'],

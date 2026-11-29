@@ -1,8 +1,8 @@
-import React, { useState, useMemo, useCallback, useEffect } from 'react';
+import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { Plus, Layers, Search, MessageSquare, AlertTriangle, RefreshCw, Sliders } from 'lucide-react';
+import { Plus, Layers, Search, MessageSquare, AlertTriangle, RefreshCw, Sliders, Download } from 'lucide-react';
 import { SidebarReveal } from '@/components/Sidebar/SidebarReveal';
 import type { ComposerScope } from '@/components/ui/chat-input.types';
 import type { Workspace } from '@/types/api';
@@ -17,23 +17,39 @@ import { useMarketStatus } from '@/lib/quotes/useMarketStatus';
 import {
   BATCH1_WATCHLIST_COLUMNS,
   DEFAULT_WATCHLIST_COLUMNS,
+  applyWatchlistTableStateDirective,
   buildPersonalWatchlistContextText,
+  canonicalizeWatchlistColumnKey,
+  createWatchlistView,
+  customColumnKey,
+  deleteWatchlistCustomColumn,
+  deleteWatchlistView,
+  exportWatchlistCsv,
   flattenWatchlistCompanies,
+  isCustomColumnKey,
   mergeQuotesIntoWatchlistMetrics,
   mutateWatchlist,
   previewWatchlistMutation,
   reconcileWatchlist,
+  updateWatchlistView,
   usePersonalWatchlist,
   usePersonalWatchlistMetrics,
+  useWatchlistCustomColumns,
+  useWatchlistViews,
   type PersonalWatchlistCompany,
-  type WatchlistColumnKey,
+  type WatchlistAnyColumnKey,
+  type WatchlistChatToolEvent,
+  type WatchlistCustomColumn,
+  type WatchlistCustomColumnsResponse,
   type WatchlistPreviewResponse,
   type WatchlistTier,
+  type WatchlistViewPreset,
 } from '@/lib/dalton/watchlist';
 import { useTeamReadOnly } from '../../../ChatAgent/components/dalton/TeamSharing';
 import { buildMarketViewUrl } from '../../utils/marketRoute';
 import MarketChatPanel from '../MarketChatPanel';
 import { WatchlistColumnPicker } from './WatchlistColumnPicker';
+import { WatchlistViewPresetsMenu } from './WatchlistViewPresetsMenu';
 import { WatchlistAddModal } from './WatchlistAddModal';
 import { WatchlistFullTable, type WatchlistSortField } from './WatchlistFullTable';
 
@@ -72,15 +88,16 @@ interface PendingConfirmAction {
   preview: WatchlistPreviewResponse;
 }
 
-function loadSavedColumns(): WatchlistColumnKey[] {
+function loadSavedColumns(): WatchlistAnyColumnKey[] {
   try {
     const allowed = new Set<string>(BATCH1_WATCHLIST_COLUMNS);
-    const parseColumns = (raw: string | null): WatchlistColumnKey[] | null => {
+    const parseColumns = (raw: string | null): WatchlistAnyColumnKey[] | null => {
       if (!raw) return null;
       const parsed = JSON.parse(raw);
       if (!Array.isArray(parsed)) return null;
       const valid = parsed.filter(
-        (k): k is WatchlistColumnKey => typeof k === 'string' && allowed.has(k),
+        (k): k is WatchlistAnyColumnKey =>
+          typeof k === 'string' && (allowed.has(k) || isCustomColumnKey(k)),
       );
       return valid.length > 0 ? valid : null;
     };
@@ -172,13 +189,24 @@ export function WatchlistWorkspace({
   const [sortField, setSortField] = useState<WatchlistSortField | null>(initialViewState.sortField);
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>(initialViewState.sortDir);
   const [scrollTop, setScrollTop] = useState<number>(initialViewState.scrollTop);
-  const [visibleColumns, setVisibleColumns] = useState<WatchlistColumnKey[]>(loadSavedColumns);
+  const [visibleColumns, setVisibleColumns] = useState<WatchlistAnyColumnKey[]>(loadSavedColumns);
+  const [activeViewId, setActiveViewId] = useState<string | null>(null);
+  const [presetBusy, setPresetBusy] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [chatOpen, setChatOpen] = useState(!isMobile);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
   const [confirmSubmitting, setConfirmSubmitting] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const [prefillMessage, setPrefillMessage] = useState('');
+
+  const tableStateRef = useRef({
+    visibleColumns,
+    sortField,
+    sortDir,
+    tierFilter,
+  });
+  tableStateRef.current = { visibleColumns, sortField, sortDir, tierFilter };
 
   useEffect(() => {
     try {
@@ -198,8 +226,9 @@ export function WatchlistWorkspace({
     }
   }, [tierFilter, searchQuery, groupedByTier, holdingsOnly, sortField, sortDir, scrollTop]);
 
-  const handleColumnsChange = useCallback((next: WatchlistColumnKey[]) => {
+  const persistVisibleColumns = useCallback((next: WatchlistAnyColumnKey[]) => {
     setVisibleColumns(next);
+    tableStateRef.current = { ...tableStateRef.current, visibleColumns: next };
     try {
       localStorage.setItem(STORAGE_COLS_KEY, JSON.stringify(next));
     } catch {
@@ -207,7 +236,18 @@ export function WatchlistWorkspace({
     }
   }, []);
 
+  const handleColumnsChange = useCallback(
+    (next: WatchlistAnyColumnKey[]) => {
+      setActiveViewId(null);
+      persistVisibleColumns(next);
+    },
+    [persistVisibleColumns],
+  );
+
   const { data: watchlistData, isLoading, isError, refetch } = usePersonalWatchlist(true);
+  const { data: customColumnsData } = useWatchlistCustomColumns(true);
+  const { data: viewsData } = useWatchlistViews(true);
+  const savedViews = useMemo(() => viewsData?.views ?? [], [viewsData]);
   const allCompanies = useMemo(() => flattenWatchlistCompanies(watchlistData), [watchlistData]);
 
   const { data: holdingsData } = useQuery({
@@ -272,6 +312,267 @@ export function WatchlistWorkspace({
     () => mergeQuotesIntoWatchlistMetrics(allCompanies, metricsData?.items ?? {}, liveQuotes),
     [allCompanies, metricsData?.items, liveQuotes],
   );
+
+  const customColumns = useMemo<WatchlistCustomColumn[]>(() => {
+    const bySlug = new Map<string, WatchlistCustomColumn>();
+    const sources = [
+      watchlistData?.custom_columns,
+      metricsData?.custom_columns,
+      customColumnsData?.columns,
+    ];
+    for (const src of sources) {
+      if (!Array.isArray(src)) continue;
+      for (const col of src) {
+        if (col && typeof col.slug === 'string' && col.slug) {
+          bySlug.set(col.slug, col);
+        }
+      }
+    }
+    return Array.from(bySlug.values());
+  }, [watchlistData?.custom_columns, metricsData?.custom_columns, customColumnsData?.columns]);
+
+  const pendingCustomColumnSymbols = useMemo(() => {
+    const out = new Set<string>();
+    for (const sym of metricsData?.pending_custom_column_symbols ?? []) {
+      const up = sym.trim().toUpperCase();
+      if (up) out.add(up);
+    }
+    for (const sym of metricsData?.pending_symbols ?? []) {
+      const up = sym.trim().toUpperCase();
+      if (up) out.add(up);
+    }
+    if ((metricsData?.pending_benchmark_symbols?.length ?? 0) > 0) {
+      for (const sym of listedSymbols) {
+        out.add(sym.toUpperCase());
+      }
+    }
+    return out;
+  }, [
+    metricsData?.pending_custom_column_symbols,
+    metricsData?.pending_symbols,
+    metricsData?.pending_benchmark_symbols,
+    listedSymbols,
+  ]);
+
+  const handleWatchlistToolResult = useCallback(
+    (evt: WatchlistChatToolEvent) => {
+      if (evt.type === 'watchlist_table_state') {
+        const next = applyWatchlistTableStateDirective(tableStateRef.current, evt.table_state);
+        tableStateRef.current = next;
+        setActiveViewId(null);
+        persistVisibleColumns(next.visibleColumns);
+        setSortField(next.sortField);
+        setSortDir(next.sortDir);
+        setTierFilter(next.tierFilter);
+        if (evt.summary) {
+          toast({ title: evt.summary });
+        }
+        return;
+      }
+
+      if (evt.type === 'watchlist_custom_column_created') {
+        const created = evt.column;
+        const colKey = evt.column_key;
+        queryClient.setQueryData<WatchlistCustomColumnsResponse>(
+          queryKeys.dalton.watchlistCustomColumns(),
+          (prev) => {
+            const existing = prev?.columns ?? [];
+            const filtered = existing.filter((c) => c.slug !== created.slug);
+            const nextCols = [...filtered, created];
+            return {
+              ok: true,
+              user_id: prev?.user_id,
+              columns: nextCols,
+              count: nextCols.length,
+            };
+          },
+        );
+        const curCols = tableStateRef.current.visibleColumns;
+        if (!curCols.includes(colKey)) {
+          persistVisibleColumns([...curCols, colKey]);
+        }
+        void queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistCustomColumns() });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistMetricsAll() });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlist() });
+        toast({
+          title: t('marketView:watchlist.customColumns.createdToast', { label: created.label }),
+        });
+      }
+    },
+    [persistVisibleColumns, queryClient, toast, t],
+  );
+
+  const handleDeleteCustomColumn = useCallback(
+    async (col: WatchlistCustomColumn) => {
+      try {
+        await deleteWatchlistCustomColumn(col.column_id);
+        const colKey = customColumnKey(col.slug);
+        const remaining = tableStateRef.current.visibleColumns.filter((c) => c !== colKey);
+        persistVisibleColumns(remaining.length > 0 ? remaining : [...DEFAULT_WATCHLIST_COLUMNS]);
+        if (tableStateRef.current.sortField === colKey) {
+          setSortField(null);
+        }
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistCustomColumns() }),
+          queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistMetricsAll() }),
+          queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlist() }),
+        ]);
+        toast({
+          title: t('marketView:watchlist.customColumns.deletedToast', { label: col.label }),
+        });
+      } catch (err) {
+        toast({
+          variant: 'destructive',
+          title: apiErrorDetailMessage(err) || t('marketView:watchlist.errors.mutateFailed'),
+        });
+      }
+    },
+    [persistVisibleColumns, queryClient, toast, t],
+  );
+
+  const handleSelectViewPreset = useCallback(
+    (view: WatchlistViewPreset) => {
+      const nextCols = (view.columns ?? [])
+        .map((c) => canonicalizeWatchlistColumnKey(c))
+        .filter((c): c is WatchlistAnyColumnKey => c !== null);
+      persistVisibleColumns(nextCols.length > 0 ? nextCols : [...DEFAULT_WATCHLIST_COLUMNS]);
+      const st = view.view_state ?? {};
+      if (st.tier_filter === 'all' || st.tier_filter === 'core' || st.tier_filter === 'watch' || st.tier_filter === 'radar') {
+        setTierFilter(st.tier_filter);
+      }
+      if (st.sort_field !== undefined) {
+        if (!st.sort_field) {
+          setSortField(null);
+        } else if (st.sort_field === 'ticker' || st.sort_field === 'symbol_name') {
+          setSortField('ticker');
+        } else {
+          const canonSort = canonicalizeWatchlistColumnKey(st.sort_field);
+          setSortField(canonSort);
+        }
+      }
+      if (st.sort_dir === 'asc' || st.sort_dir === 'desc') {
+        setSortDir(st.sort_dir);
+      }
+      if (typeof st.grouped_by_tier === 'boolean') {
+        setGroupedByTier(st.grouped_by_tier);
+      }
+      if (typeof st.holdings_only === 'boolean') {
+        setHoldingsOnly(st.holdings_only);
+      }
+      setActiveViewId(view.view_id);
+      toast({ title: t('marketView:watchlist.presets.switchedToast', { name: view.name }) });
+    },
+    [persistVisibleColumns, toast, t],
+  );
+
+  const handleCreateViewPreset = useCallback(
+    async (name: string): Promise<boolean> => {
+      setPresetBusy(true);
+      try {
+        const res = await createWatchlistView({
+          name,
+          columns: visibleColumns,
+          view_state: {
+            tier_filter: tierFilter,
+            sort_field: sortField,
+            sort_dir: sortDir,
+            grouped_by_tier: groupedByTier,
+            holdings_only: holdingsOnly,
+          },
+        });
+        await queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistViews() });
+        setActiveViewId(res.view.view_id);
+        toast({ title: t('marketView:watchlist.presets.savedToast', { name: res.view.name }) });
+        return true;
+      } catch (err) {
+        toast({
+          variant: 'destructive',
+          title: apiErrorDetailMessage(err) || t('marketView:watchlist.errors.mutateFailed'),
+        });
+        return false;
+      } finally {
+        setPresetBusy(false);
+      }
+    },
+    [visibleColumns, tierFilter, sortField, sortDir, groupedByTier, holdingsOnly, queryClient, toast, t],
+  );
+
+  const handleUpdateActiveViewPreset = useCallback(async () => {
+    if (!activeViewId) return;
+    setPresetBusy(true);
+    try {
+      const res = await updateWatchlistView(activeViewId, {
+        columns: visibleColumns,
+        view_state: {
+          tier_filter: tierFilter,
+          sort_field: sortField,
+          sort_dir: sortDir,
+          grouped_by_tier: groupedByTier,
+          holdings_only: holdingsOnly,
+        },
+      });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistViews() });
+      toast({ title: t('marketView:watchlist.presets.updatedToast', { name: res.view.name }) });
+    } catch (err) {
+      toast({
+        variant: 'destructive',
+        title: apiErrorDetailMessage(err) || t('marketView:watchlist.errors.mutateFailed'),
+      });
+    } finally {
+      setPresetBusy(false);
+    }
+  }, [activeViewId, visibleColumns, tierFilter, sortField, sortDir, groupedByTier, holdingsOnly, queryClient, toast, t]);
+
+  const handleDeleteViewPreset = useCallback(
+    async (view: WatchlistViewPreset) => {
+      setPresetBusy(true);
+      try {
+        await deleteWatchlistView(view.view_id);
+        if (activeViewId === view.view_id) {
+          setActiveViewId(null);
+        }
+        await queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistViews() });
+        toast({ title: t('marketView:watchlist.presets.deletedToast', { name: view.name }) });
+      } catch (err) {
+        toast({
+          variant: 'destructive',
+          title: apiErrorDetailMessage(err) || t('marketView:watchlist.errors.mutateFailed'),
+        });
+      } finally {
+        setPresetBusy(false);
+      }
+    },
+    [activeViewId, queryClient, toast, t],
+  );
+
+  const handleExportCsv = useCallback(async () => {
+    setExportingCsv(true);
+    try {
+      const { blob, filename } = await exportWatchlistCsv({
+        tier: tierFilter,
+        columns: visibleColumns,
+        includeCustomColumns: true,
+      });
+      const url = URL.createObjectURL(blob);
+      try {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch (err) {
+      toast({
+        variant: 'destructive',
+        title: apiErrorDetailMessage(err) || t('marketView:watchlist.export.failed'),
+      });
+    } finally {
+      setExportingCsv(false);
+    }
+  }, [tierFilter, visibleColumns, toast, t]);
 
   // Privacy boundary: ONLY inject personal watchlist context in private sessions
   // (Chief of Staff Home scope === 'all', or the user's own non-shared workspace).
@@ -501,7 +802,42 @@ export function WatchlistWorkspace({
               </button>
             )}
 
-            <WatchlistColumnPicker visibleColumns={visibleColumns} onChange={handleColumnsChange} />
+            <WatchlistViewPresetsMenu
+              views={savedViews}
+              activeViewId={activeViewId}
+              busy={presetBusy}
+              onSelectView={handleSelectViewPreset}
+              onCreateView={handleCreateViewPreset}
+              onUpdateActiveView={handleUpdateActiveViewPreset}
+              onDeleteView={handleDeleteViewPreset}
+            />
+
+            <WatchlistColumnPicker
+              visibleColumns={visibleColumns}
+              onChange={handleColumnsChange}
+              customColumns={customColumns}
+              onDeleteCustomColumn={handleDeleteCustomColumn}
+            />
+
+            <button
+              type="button"
+              data-testid="watchlist-export-csv-btn"
+              disabled={exportingCsv || filteredCompanies.length === 0}
+              onClick={() => void handleExportCsv()}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium border hover:bg-(--color-bg-hover) disabled:opacity-50"
+              style={{
+                backgroundColor: 'var(--color-bg-card)',
+                borderColor: 'var(--color-border-muted)',
+                color: 'var(--color-text-secondary)',
+              }}
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>
+                {exportingCsv
+                  ? t('marketView:watchlist.export.exporting')
+                  : t('marketView:watchlist.export.button')}
+              </span>
+            </button>
 
             <button
               type="button"
@@ -621,6 +957,9 @@ export function WatchlistWorkspace({
             marketStatus={marketStatus}
             metricsLoading={metricsLoading || quotesLoading}
             visibleColumns={visibleColumns}
+            customColumns={customColumns}
+            pendingCustomColumnSymbols={pendingCustomColumnSymbols}
+            customColumnsError={metricsData?.custom_columns_error ?? null}
             groupedByTier={groupedByTier}
             holdingSymbols={holdingSymbols}
             sortField={sortField}
@@ -690,6 +1029,7 @@ export function WatchlistWorkspace({
                 onJumpToChart={onJumpToChart}
                 placeholder={t('marketView:watchlist.chatPlaceholder')}
                 watchlistContext={watchlistContextText}
+                onWatchlistToolResult={handleWatchlistToolResult}
               />
             </div>
           </div>

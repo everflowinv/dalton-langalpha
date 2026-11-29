@@ -48,6 +48,8 @@ import type { StructuredError } from '@/utils/rateLimitError';
 import type { ChatMessage } from '@/types/chat';
 // DALTON-HOOK(provenance-batch): frame-batched live provenance buffer type on StreamRuntime
 import type { ProvenanceFrameBuffer } from './stream/provenanceBatch';
+// DALTON-HOOK(watchlist): live watchlist tool result callback type on StreamRuntime
+import type { WatchlistChatToolEvent } from '@/lib/dalton/watchlist';
 import type { ForkDividerEvent } from '@/types/api';
 
 /** Mutable ref container (matches both useRef cells and hand-built refs). */
@@ -145,6 +147,8 @@ export interface StreamRuntime {
   t: Translate;
   updateSubagentCard: CardUpdater | null;
   onWorkspaceCreated: ((info: { workspaceId: string; question: string }) => void) | null;
+  // DALTON-HOOK(watchlist): live callback for watchlist_apply_table_state / watchlist_create_custom_column results
+  onWatchlistToolResult?: ((event: WatchlistChatToolEvent) => void) | null;
   onFileArtifact: ((event: SSEEvent) => void) | null;
   onPreviewUrl: ((data: PreviewData) => void) | null;
   /** A shell command drove the computer's browser. */

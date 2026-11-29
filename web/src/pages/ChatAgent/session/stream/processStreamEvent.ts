@@ -17,6 +17,9 @@ import type { StructuredError } from '@/utils/rateLimitError';
 import { claudeCodeRefusal } from '@/lib/claudeCode';
 import type { AssistantMessage, ChatMessage } from '@/types/chat';
 import { invalidateReportedLayers } from '@/pages/MarketView/utils/chartLayerCache';
+// DALTON-HOOK(watchlist): parse live watchlist tool results and refresh personal watchlist caches
+import { parseWatchlistToolResultEvent } from '@/lib/dalton/watchlist';
+import { queryKeys } from '@/lib/queryKeys';
 import { CREDIT_STOP_ERROR_TYPE, isDeliveredNotice, isDeliveredReport, isDeliveredSteer } from '@/types/sse';
 import { setStoredThreadId } from '../../hooks/utils/threadStorage';
 import { createAssistantMessage, updateMessage } from '../../hooks/utils/messageHelpers';
@@ -1319,6 +1322,21 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
             rt.onWorkspaceCreated({ workspaceId: parsed.workspace_id, question: parsed.question });
           }
         } catch { /* not JSON, ignore */ }
+      }
+
+      // DALTON-HOOK(watchlist): forward live watchlist_apply_table_state / watchlist_create_custom_column results and invalidate custom-column caches
+      if (event.content != null) {
+        const wlEvent = parseWatchlistToolResultEvent(event.content);
+        if (wlEvent) {
+          if (wlEvent.type === 'watchlist_custom_column_created' && rt.queryClient) {
+            void rt.queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistCustomColumns() });
+            void rt.queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistMetricsAll() });
+            void rt.queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlist() });
+          }
+          if (rt.onWatchlistToolResult && !refs.isReconnect && event._replay !== true) {
+            rt.onWatchlistToolResult(wlEvent);
+          }
+        }
       }
 
       // Write the dispatch's outcome onto the approved card: the thread it
