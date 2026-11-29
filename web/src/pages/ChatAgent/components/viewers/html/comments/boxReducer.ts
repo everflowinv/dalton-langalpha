@@ -323,9 +323,12 @@ function reduce(state: BoxState, action: BoxAction): BoxState {
         to: fresh ? null : state.to,
       };
     }
-    case 'pinPressed':
+    case 'pinPressed': {
+      // DALTON-HOOK(artifact-publishing-off): move a hidden read-only draft with words into the list instead of wiping it
+      const next = setDraftAside(state);
       // Words left in an empty box go; a draft waiting in the list keeps its own.
-      return { ...show(state, { kind: 'card', id: action.id }), text: state.listed ? state.text : '' };
+      return { ...show(next, { kind: 'card', id: action.id }), text: next.listed ? next.text : '' };
+    }
     case 'brought':
       return { ...show(setDraftAside(state), { kind: 'card', id: action.id }), arrivalId: action.id };
     case 'awaitLanding':

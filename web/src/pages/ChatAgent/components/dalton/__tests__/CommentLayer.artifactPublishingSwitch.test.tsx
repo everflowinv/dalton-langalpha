@@ -3,11 +3,14 @@
  * artifact_publishing off/on while a PDF draft has words, and keeping HTML
  * selection "Ask in chat" while hiding the Comment button on read-only surfaces.
  */
-import { act, fireEvent, screen } from '@testing-library/react';
+import { act, fireEvent, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runAuthResets } from '@/lib/authResets';
 import { renderWithProviders } from '@/test/utils';
 import type { ArtifactComment, ArtifactTarget } from '@/types/api';
 import type { PageToViewer } from '../../viewers/html/pageProtocol';
+import { boxReducer, initialBox, type BoxAction } from '../../viewers/html/comments/boxReducer';
+import { readDraft } from '../../viewers/html/comments/commentDrafts';
 import { CommentSurfaceContext, type CommentSurface } from '../../viewers/html/comments/commentSurface';
 import { DRAFT_ID } from '../../viewers/html/comments/pinPlaces';
 
@@ -71,8 +74,38 @@ beforeEach(() => {
 
 afterEach(() => {
   window.ResizeObserver = origResizeObserver;
+  localStorage.clear();
+  runAuthResets();
   vi.restoreAllMocks();
 });
+
+function makeExistingComment(): ArtifactComment {
+  return {
+    comment_id: 'c-existing',
+    artifact_id: 'a1',
+    number: 1,
+    kind: 'file',
+    status: 'open',
+    delivery: 'note',
+    thread_id: null,
+    unread: 0,
+    read_through: 0,
+    created_at: '2026-11-01T00:00:00Z',
+    anchor: { kind: 'element', path: '#existing' },
+    messages: [
+      {
+        message_id: 'm1',
+        seq: 1,
+        author: 'user',
+        body: 'Existing note',
+        sent_at: null,
+        request_key: null,
+        thread_id: null,
+        created_at: '2026-11-01T00:00:00Z',
+      },
+    ],
+  } as unknown as ArtifactComment;
+}
 
 function setupLayer({
   target = { kind: 'file', path: 'report.pdf' } as ArtifactTarget,
@@ -187,32 +220,7 @@ describe('CommentLayer under artifact_publishing switch', () => {
   });
 
   it('hides a draft waiting in the comment list when switching read-only and restores it when re-enabled', () => {
-    const existing = {
-      comment_id: 'c-existing',
-      artifact_id: 'a1',
-      number: 1,
-      kind: 'file',
-      status: 'open',
-      delivery: 'note',
-      thread_id: null,
-      unread: 0,
-      read_through: 0,
-      created_at: '2026-11-01T00:00:00Z',
-      anchor: { kind: 'element', path: '#existing' },
-      messages: [
-        {
-          message_id: 'm1',
-          seq: 1,
-          author: 'user',
-          body: 'Existing note',
-          sent_at: null,
-          request_key: null,
-          thread_id: null,
-          created_at: '2026-11-01T00:00:00Z',
-        },
-      ],
-    } as unknown as ArtifactComment;
-    comments.data = [existing];
+    comments.data = [makeExistingComment()];
 
     const { rerenderLayer, pick, send } = setupLayer({
       target: { kind: 'file', path: 'report.pdf' },
@@ -234,16 +242,110 @@ describe('CommentLayer under artifact_publishing switch', () => {
     act(() => send({ type: 'page:settled' } as PageToViewer));
 
     rerenderLayer({}, { modeTab: null, listTab: 't' }, 'k2');
-    expect(screen.getByRole('textbox')).toHaveValue('Draft moved to list');
+    const listPanel = screen.getByRole('complementary');
+    expect(within(listPanel).getByRole('textbox')).toHaveValue('Draft moved to list');
 
-    // Switching read-only hides the DraftCard composer inside the list.
+    // Switching read-only immediately unmounts the DraftCard composer inside the list (no exit-animation remnant).
     rerenderLayer({ readOnly: true, allowCleanup: true }, { modeTab: null, listTab: 't' }, 'k2');
+    expect(within(listPanel).queryByRole('textbox')).toBeNull();
     expect(screen.queryByRole('textbox')).toBeNull();
-    expect(screen.getByText('Existing note')).toBeInTheDocument();
+    expect(document.querySelector('textarea')).toBeNull();
+    expect(within(listPanel).getByText('Existing note')).toBeInTheDocument();
 
     // Re-enabling brings the listed draft back with its words intact.
     rerenderLayer({}, { modeTab: null, listTab: 't' }, 'k2');
-    expect(screen.getByRole('textbox')).toHaveValue('Draft moved to list');
+    expect(within(listPanel).getByRole('textbox')).toHaveValue('Draft moved to list');
+  });
+
+  it('unmounts a draft-only comment list composer immediately when switching read-only', () => {
+    comments.data = [];
+
+    const { rerenderLayer, pick, send } = setupLayer({
+      target: { kind: 'file', path: 'report.pdf' },
+      surface: {},
+      modeTab: 't',
+      listTab: null,
+    });
+
+    pick();
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Only listed draft' } });
+
+    rerenderLayer({}, { modeTab: 't', listTab: null }, 'k2');
+    act(() => send({
+      type: 'page:positions',
+      items: [{ id: DRAFT_ID, rect: null }],
+    } as PageToViewer));
+    act(() => send({ type: 'page:settled' } as PageToViewer));
+
+    rerenderLayer({}, { modeTab: null, listTab: 't' }, 'k2');
+    const listPanel = screen.getByRole('complementary');
+    expect(within(listPanel).getByRole('textbox')).toHaveValue('Only listed draft');
+
+    rerenderLayer({ readOnly: true, allowCleanup: true }, { modeTab: null, listTab: 't' }, 'k2');
+    expect(within(listPanel).queryByRole('textbox')).toBeNull();
+    expect(document.querySelector('textarea')).toBeNull();
+
+    rerenderLayer({}, { modeTab: null, listTab: 't' }, 'k2');
+    expect(within(listPanel).getByRole('textbox')).toHaveValue('Only listed draft');
+  });
+
+  it('keeps a hidden PDF draft and its browser copy when clicking an existing pin while read-only', () => {
+    const existing = makeExistingComment();
+    comments.data = [existing];
+
+    const { rerenderLayer, pick, send } = setupLayer({
+      target: { kind: 'file', path: 'report.pdf' },
+      surface: {},
+      modeTab: 't',
+      listTab: null,
+    });
+
+    act(() => send({
+      type: 'page:positions',
+      items: [{ id: existing.comment_id, rect: { x: 100, y: 140, width: 80, height: 24 } }],
+    } as PageToViewer));
+
+    pick();
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Keep across pin click' } });
+    expect(readDraft('ws', 'file', 'report.pdf')?.text).toBe('Keep across pin click');
+
+    // Comments switch off while the list is closed -> draft editor hides.
+    rerenderLayer({ readOnly: true, allowCleanup: true }, { modeTab: null, listTab: null });
+    expect(screen.queryByRole('textbox')).toBeNull();
+
+    // Clicking an existing comment's pin opens its card and sets the hidden draft aside into the list.
+    const pin = document.querySelector<HTMLButtonElement>('button[data-comment-pin]');
+    expect(pin).not.toBeNull();
+    fireEvent.click(pin!);
+    expect(screen.getByText('Existing note')).toBeInTheDocument();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(readDraft('ws', 'file', 'report.pdf')?.text).toBe('Keep across pin click');
+
+    // Re-enabling comments and opening the list restores the draft with its original words.
+    rerenderLayer({}, { modeTab: null, listTab: 't' });
+    const listPanel = screen.getByRole('complementary');
+    const restored = within(listPanel).getByDisplayValue('Keep across pin click');
+    expect(restored.tagName).toBe('TEXTAREA');
+  });
+
+  it('boxReducer pinPressed moves an open draft with words into listed without clearing its text', () => {
+    const actions: BoxAction[] = [
+      {
+        type: 'pick',
+        pick: { anchor: { kind: 'element', path: '#p1' }, rect: { x: 40, y: 80, width: 120, height: 30 }, title: 'Page 1' },
+        path: 'report.pdf',
+        selected: false,
+        extend: false,
+      },
+      { type: 'write', text: 'Hidden PDF draft' },
+      { type: 'pinPressed', id: 'c-existing' },
+    ];
+    const state = actions.reduce(boxReducer, initialBox({ doc: 's:k', listOpen: false }));
+
+    expect(state.open).toEqual({ kind: 'card', id: 'c-existing' });
+    expect(state.listed?.draft.path).toBe('report.pdf');
+    expect(state.text).toBe('Hidden PDF draft');
+    expect(state.listWanted).toBe(false);
   });
 
   it('keeps "Ask in chat" in the HTML selection toolbar when artifact_publishing is disabled while hiding Comment', () => {

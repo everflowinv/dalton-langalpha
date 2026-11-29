@@ -386,6 +386,7 @@ export default function CommentLayer({
 
   const onPin = (comment: ArtifactComment) => {
     // A press outside a draft with words in it asks before it lets them go.
+    // DALTON-HOOK(artifact-publishing-off): hidden read-only drafts skip askDiscard and are moved aside by pinPressed
     if (visibleBoxDraft && box.text.trim()) dispatch({ type: 'askDiscard' });
     else if (listOpen) expandInList(comment);
     else if (open?.kind === 'card' && open.id === comment.comment_id) closeBox(open);

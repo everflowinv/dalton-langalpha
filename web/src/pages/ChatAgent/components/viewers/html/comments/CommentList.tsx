@@ -19,6 +19,8 @@ import { scrollMotion } from '@/lib/reducedMotion';
 import type { ArtifactComment } from '@/types/api';
 import { LIST_FILTERS, filterCounts, inFilter, showsDraft, type ListFilter } from '../../../artifactComments/commentModel';
 import { PinBadge } from '../../../artifactComments/PinBadge';
+// DALTON-HOOK(artifact-publishing-off): read surface readOnly so listed draft unmounts immediately when switching read-only
+import { useCommentSurface } from './commentSurface';
 import { OtherTimeframes, type ElsewhereComments } from './OtherTimeframes';
 import './CommentList.css';
 
@@ -92,8 +94,10 @@ export function CommentList({
   comments, filter, onFilter, expandedId, keptIds, draft, renderCard, onToggle, onMarkAllRead, onClose, failed = null, elsewhere = null,
 }: CommentListProps): React.ReactElement {
   const { t } = useTranslation();
+  // DALTON-HOOK(artifact-publishing-off): unmount listed draft immediately when surface switches read-only
+  const { readOnly } = useCommentSurface();
   const shown = comments.filter((c) => inFilter(c, filter) || keptIds.has(c.comment_id));
-  const draftCard = showsDraft(filter) ? draft : null;
+  const draftCard = !readOnly && showsDraft(filter) ? draft : null;
   const others = elsewhere ? elsewhere.comments.filter((o) => inFilter(o.comment, filter)) : [];
   const nothingHere = shown.length === 0 && !draftCard;
   const empty = nothingHere && others.length === 0;
@@ -134,12 +138,17 @@ export function CommentList({
           under it, so the gap closes with the card rather than after it. */}
       {!nothingHere && (
         <div role="list">
+          {/* DALTON-HOOK(artifact-publishing-off): keep draft PresenceFold out of the tree while read-only so exit animations never keep a stale composer */}
+          {!readOnly && (
+            <AnimatePresence initial={false}>
+              {draftCard && (
+                <PresenceFold key="draft" appear className="pb-1.5">
+                  {draftCard}
+                </PresenceFold>
+              )}
+            </AnimatePresence>
+          )}
           <AnimatePresence initial={false}>
-            {draftCard && (
-              <PresenceFold key="draft" appear className="pb-1.5">
-                {draftCard}
-              </PresenceFold>
-            )}
             {shown.map((c) => {
               const expanded = expandedId === c.comment_id;
               return (
@@ -233,8 +242,14 @@ export function CommentList({
         {/* The other filter's comments crossfade in, taking their own height
             at once so the scroller never holds the taller list's. */}
         {failure}
+        {/* DALTON-HOOK(artifact-publishing-off): reset SwapCell across readOnly toggles so exiting empty/list layers never retain a draft composer */}
         {failed && empty ? null : (
-          <SwapCell as="div" sizeToIncoming swapKey={empty ? `${filter}:empty` : nothingHere ? `${filter}:elsewhere` : filter}>
+          <SwapCell
+            key={readOnly ? 'readonly' : 'writable'}
+            as="div"
+            sizeToIncoming
+            swapKey={empty ? `${filter}:empty` : nothingHere ? `${filter}:elsewhere` : filter}
+          >
             {body}
           </SwapCell>
         )}
