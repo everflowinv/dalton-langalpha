@@ -154,12 +154,12 @@ flowchart TD
 
 ## 3. 个人名单隔离、任务所有者机制与双形态架构
 
-### 3.1 个人关注列表隔离、对话区共享会话防护与外部成员规则
+### 3.1 个人关注列表隔离、对话区工作区归属边界与外部成员规则
 
 1. **存储与接口级个人隔离**：`dalton_coverage`、`dalton_watchlist_tier_policies`、`dalton_watchlist_reconcile_jobs`、`dalton_watchlist_views`、`dalton_watchlist_custom_columns` 全部以 `user_id TEXT` 分区；所有 REST 接口与智能体工具从服务端认证上下文获取本人 `CurrentUserId`（通过 `reject_company_system_auth` `src/dalton/company_identity.py:55-66` 拦截系统身份直接调用）。
-2. **行情中心对话区的共享线程与跨人工作区隔离**：
-   - **前端挂载条件**：`MarketChatPanel.tsx:399-413, 555-628` 仅在当前选中会话属于用户本人私有工作区（含本人 `Home` / `scope === 'all'`）且当前线程为私有线程（`!isShared`）时附加 `<watchlist_context>` 摘要；切换至共享工作区、他人工作区或共享线程时自动省略个人关注列表上下文。
-   - **服务端上下文与分享行为**：在 `src/server/handlers/chat/ptc_run.py`（附 `# DALTON-HOOK(watchlist)`）与智能体工具装配阶段，服务端仅在用户本人未分享的私有会话内注入客户端附带的个人关注列表上下文并挂载个人关注列表工具（`dalton_coverage`、`watchlist_*`）；研究总监对话可完整分享，已分享的线程不再注入个人名单上下文（沿用现有行为）。
+2. **行情中心对话区的工作区归属与分享行为**：
+   - **前端挂载条件**：`MarketChatPanel.tsx:399-413, 555-628` 在当前选中会话属于用户本人工作区（含本人 `Home` / `scope === 'all'`）时自动附加 `<watchlist_context>` 摘要；切换至共享工作区或他人工作区时省略个人关注列表上下文。
+   - **服务端上下文与分享行为**：在 `src/server/handlers/chat/ptc_run.py`（附 `# DALTON-HOOK(watchlist)`）与智能体工具装配阶段，服务端在用户本人数据范围（`own_data` 且工作区归属本人）内注入客户端附带的个人关注列表上下文并挂载个人关注列表工具（`dalton_coverage`、`watchlist_*`）。研究总监对话可完整分享；分享出去的对话不因隐私理由隐藏或拦截内容，本人会话中继续正常注入个人名单上下文并使用名单工具。
 3. **外部成员（`external`）同构支持**：外部成员拥有完整的个人关注列表、`Core / Watch / Radar` 三档管理、设置页「各档监控策略」卡片、研究总监 `dalton_coverage` 工具、行情中心完整页、个人自定义列库与仪表盘 `[关注列表]` 标签，初始为空列表；其策略与任务同步严格限定在 `workspaces.user_id = external_uid AND automations.scope = 'personal'` 范围内（遵循 `src/dalton/sharing.py:85-87` 与个人每日预算 `src/dalton/company_identity.py:88-93`）。
 
 ---
@@ -563,7 +563,7 @@ CREATE INDEX IF NOT EXISTS idx_dalton_watchlist_custom_cols_user
 - **交付内容**：
   1. **数据库迁移与三档全链路同步**：顺接当时唯一迁移头新增迁移（如 `d055_personal_watchlist.py`），建齐 `dalton_watchlist_tier_policies`、`dalton_watchlist_reconcile_jobs`、`dalton_watchlist_views` 并回填存量 `is_private`；同步更新 `models.py`、`coverage/service.py`、旧 `/coverage` 路由、`dalton-init-company`、`schedule.py`、`tracking.py` 与 `calendar_state.py`（`radar` 默认不跑任务，未知分档默认空链 `[]`，无工作区股票直接进入本人财报日历）。
   2. **默认策略下的单股调档/删票任务同步、服务端确认与失败恢复**：上线共享 `WatchlistMutationService` 与 `TierPolicyReconciler`（同事务 Outbox + 单公司独立取锁提交 + 同连接跳过排队执行 + 完整保留 `paused_by_user` / `replaced_by_tracker` / `handoff_paused_reason` + `/reconcile` 恢复）；网页端与研究总监 `dalton_coverage`（新增 `radar`、批量增删、调档、删票）凡涉及改变已有任务的操作同步启用服务端确认快照（`StandingApprovalMiddleware` + `checkpoint_handler.py` 恢复核验 + 前端 `WatchlistConfirmCard`）。
-  3. **行情中心完整页基础指标与 K 线跳转**：上线 `/market` 关注列表完整页（现价、`1D/1W/1M/3M/YTD/1Y`、`52W` 位置、自包含 `14D/30D` Wilder RSI、市值、下次财报日，`≤ 200` 分块与并发限流，热缓存立返 + 冷缓存渐进填充）；K 线地址保留 `?symbol=` 兼容深链接与前进后退；右侧对话区在本人私有会话内支持关注列表统计问答（共享线程硬隔离）。
+  3. **行情中心完整页基础指标与 K 线跳转**：上线 `/market` 关注列表完整页（现价、`1D/1W/1M/3M/YTD/1Y`、`52W` 位置、自包含 `14D/30D` Wilder RSI、市值、下次财报日，`≤ 200` 分块与并发限流，热缓存立返 + 冷缓存渐进填充）；K 线地址保留 `?symbol=` 兼容深链接与前进后退；右侧对话区在本人工作区与 `Home` 会话内支持关注列表统计问答。
   4. **仪表盘 `[关注列表][自选股][持仓]` 精简标签与门禁登记**：保留已保存 `defaultTab`，补齐计数、加载态、上下文导出与前 50 只实时报价上限；登记 `ALLOWED_HOOKS`（`watchlist`）与 `DALTON_ROUTE_CAPABILITY_REGISTRY`（`CORE_CAPABILITY`）。
 - **主要涉及文件**：
   - 新增：`src/dalton/migrations/versions/<next_head>_personal_watchlist.py`、`src/dalton/watchlist/{__init__,service,reconciler,metrics,indicators,router}.py`、`web/src/pages/MarketView/components/watchlist/{WatchlistWorkspace,WatchlistFullTable,WatchlistColumnPicker,WatchlistAddModal}.tsx`、`web/src/pages/Dashboard/hooks/useCoverageWatchlistData.ts`、`web/src/pages/ChatAgent/components/WatchlistConfirmCard.tsx`。
@@ -595,7 +595,7 @@ CREATE INDEX IF NOT EXISTS idx_dalton_watchlist_custom_cols_user
    - 验证三档在 `models.py`、`coverage/service.py`、`schedule.py`、`tracking.py`、`calendar_state.py` 中的全链路一致性（`radar` 零误排任务、无工作区股票进财报日历）；
    - 验证同事务 Outbox、单公司 `user_automations_lock` 锁序、旧批次遇到新 `policy_version` 不倒退、同连接跳过排队执行、进程中断后 `/reconcile` 幂等恢复；
    - 验证 `replaced_by_tracker`、`handoff_paused_reason`、`paused_by_user`、`paused_by_policy` 四类暂停状态转换、异动价格触发器阈值更新及跨夏令时 Cron 校验；
-   - 验证 `StandingApprovalMiddleware` 快照生成、`checkpoint_handler.py` 会话恢复核验、`scope_changed` 零写库中止、共享线程隔离 `<watchlist_context>` 及自定义列 AST 拒绝未知字段/超深树/循环引用/跨用户列引用；
+   - 验证 `StandingApprovalMiddleware` 快照生成、`checkpoint_handler.py` 会话恢复核验、`scope_changed` 零写库中止、本人数据范围（`own_data`）与跨人工作区的 `<watchlist_context>` 边界及自定义列 AST 拒绝未知字段/超深树/循环引用/跨用户列引用；
    - 测量 300 只标的在热缓存、冷缓存及模拟上游 `429` 限流下的分块并发与响应表现。
 3. **前端测试与仓库门禁**：`vitest` 覆盖 `/market` 与 `/market?symbol=NVDA`（含 `tf/ws/thread/returnTo` 与前进后退）、仪表盘保留已存 `defaultTab` 与 50 只报价上限及上下文导出、确认卡片实时与历史四态回放；全仓通过 `bash scripts/dalton/check_hooks.sh --strict` 与 `pnpm typecheck`。
 

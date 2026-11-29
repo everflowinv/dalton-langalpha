@@ -371,8 +371,6 @@ class PTCAgent:
         research_writing_enabled: bool = False,
         transcript_borrowed: tuple[BorrowedFiles, ...] = (),
         member_context: MemberContext | None = None,
-        # DALTON-HOOK(watchlist): withhold personal watchlist tool on individually shared threads
-        thread_is_shared: bool = False,
     ) -> Any:
         """Create a deepagent with PTC pattern capabilities.
 
@@ -1194,7 +1192,7 @@ class PTCAgent:
 
         # DALTON-HOOK(dalton-tools): build role-scoped Dalton tools before rendering prompt
         # DALTON-HOOK(team-memory-toggle): mount conversation_search and render its prompt line from deployment/tier availability only (not personal toggle)
-        # DALTON-HOOK(watchlist): withhold personal watchlist tool on shared or foreign workspace turns
+        # DALTON-HOOK(watchlist): withhold personal watchlist tool on non-own-data or foreign workspace turns
         from src.dalton.tools import build_dalton_tools
         from src.dalton.watchlist.privacy import is_personal_watchlist_turn_allowed
 
@@ -1204,7 +1202,6 @@ class PTCAgent:
             user_tier=user_tier,
             allow_personal_watchlist=is_personal_watchlist_turn_allowed(
                 own_data=own_data,
-                thread_is_shared=thread_is_shared,
                 user_id=user_id,
                 owner_id=owner_id,
                 workspace_owner_id=workspace_owner_id,

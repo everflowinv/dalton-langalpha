@@ -460,11 +460,11 @@ async def test_price_monitor_cross_process_automations_reload_signal(
 
 
 # ---------------------------------------------------------------------------
-# Item 15: Shared thread / foreign workspace privacy boundary
+# Item 15: Own-data / foreign workspace boundary
 # ---------------------------------------------------------------------------
 
 
-def test_shared_and_foreign_turns_strip_watchlist_context_and_withhold_tool() -> None:
+def test_non_own_data_and_foreign_turns_strip_watchlist_context_and_withhold_tool() -> None:
     items = [
         SimpleNamespace(type="text", content="<watchlist_context>\nPersonal watchlist snapshot (filter=all, count=2):\n</watchlist_context>"),
         SimpleNamespace(type="widget", widget_type="personal.portfolioWatchlist", data={"tab": "coverage", "rows": []}),
@@ -472,25 +472,30 @@ def test_shared_and_foreign_turns_strip_watchlist_context_and_withhold_tool() ->
         SimpleNamespace(type="text", content="Normal user note"),
     ]
 
-    # Own private turn keeps everything
-    kept = privacy_mod.strip_watchlist_context_if_shared(
-        items, is_shared=False, user_id="alice", workspace_owner_id="alice"
+    # Caller's own turn keeps everything
+    req_own = SimpleNamespace(additional_context=list(items))
+    privacy_mod.sanitize_turn_watchlist_context(
+        req_own, own_data=True, user_id="alice", workspace_owner_id="alice"
     )
-    assert kept is not None and len(kept) == 4
+    assert len(req_own.additional_context) == 4
 
-    # Shared thread strips personal watchlist text and coverage widget, keeping normal items
-    shared_stripped = privacy_mod.strip_watchlist_context_if_shared(
-        items, is_shared=True, user_id="alice", workspace_owner_id="alice"
+    # Non-own-data turn strips personal watchlist text and coverage widget, keeping normal items
+    req_non_own = SimpleNamespace(additional_context=list(items))
+    privacy_mod.sanitize_turn_watchlist_context(
+        req_non_own, own_data=False, user_id="alice", workspace_owner_id="alice"
     )
-    assert shared_stripped is not None
-    assert len(shared_stripped) == 2
-    assert all(not privacy_mod.is_personal_watchlist_context_item(x) for x in shared_stripped)
+    assert len(req_non_own.additional_context) == 2
+    assert all(
+        not privacy_mod.is_personal_watchlist_context_item(x)
+        for x in req_non_own.additional_context
+    )
 
     # Foreign colleague workspace also strips personal watchlist context
-    colleague_stripped = privacy_mod.strip_watchlist_context_if_shared(
-        items, is_shared=False, user_id="alice", workspace_owner_id="bob"
+    req_colleague = SimpleNamespace(additional_context=list(items))
+    privacy_mod.sanitize_turn_watchlist_context(
+        req_colleague, own_data=True, user_id="alice", workspace_owner_id="bob"
     )
-    assert colleague_stripped is not None and len(colleague_stripped) == 2
+    assert len(req_colleague.additional_context) == 2
 
     # Tool gating: allow_personal_watchlist=False withholds dalton_coverage
     tools_allowed = build_dalton_tools("chief_of_staff", enabled=True, allow_personal_watchlist=True)
