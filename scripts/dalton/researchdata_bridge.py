@@ -13541,13 +13541,49 @@ class ResearchDataBridge:
             return await self._gcal_insert(str(bin_path), calendar_id, arguments, timeout_s)
         return await self._gcal_delete(str(bin_path), calendar_id, arguments, timeout_s)
 
+    async def _gcal_get(
+        self,
+        bin_path: str,
+        calendar_id: str,
+        arguments: dict[str, Any],
+        timeout_s: float,
+    ) -> dict[str, Any]:
+        """Admin-only single-event read-back via the bridge's restricted ``gws`` subprocess."""
+        event_id = arguments.get("event_id")
+        if not isinstance(event_id, str) or _GCAL_EVENT_ID_RE.fullmatch(event_id) is None:
+            return _gcal_param_error(_GCAL_HINT_EVENT_ID)
+        parsed, failure = await self._gcal_invoke(
+            [
+                bin_path,
+                "calendar",
+                "events",
+                "get",
+                "--params",
+                _gcal_json({"calendarId": calendar_id, "eventId": event_id}),
+            ],
+            timeout_s,
+            allow_empty=False,
+        )
+        if failure is not None:
+            return failure
+        event = _gcal_normalize_event(parsed)
+        if event is None and isinstance(parsed, dict):
+            event = _gcal_normalize_event(parsed.get("event") or parsed.get("data"))
+        if event is None:
+            return _gcal_failure("invalid_response", "invalid_response", _GCAL_HINT_RESPONSE, "上游不可用")
+        return {"ok": True, "status": "ok", "data": event}
+
     async def handle_tracker_calendar_legacy_gws(
         self,
         body: dict[str, Any],
     ) -> tuple[int, dict[str, Any]]:
-        """Private admin-only callback for backend ``DALTON_GCAL_BACKEND=legacy_gws`` (§5.3)."""
+        """Private admin-only callback for backend ``DALTON_GCAL_BACKEND=legacy_gws`` (§5.3).
+
+        Also supports admin-only ``get_event`` read-back for Probe ① Stage B2 cross-channel
+        verification using the running bridge's own ``gws_bin`` and restricted subprocess env.
+        """
         operation = str(body.get("operation") or "").strip()
-        if operation not in ("list_events", "insert_event", "delete_event", "health_check"):
+        if operation not in ("list_events", "insert_event", "delete_event", "health_check", "get_event"):
             return 400, {"ok": False, "error": "Unsupported tracker calendar operation."}
         raw_args = body.get("arguments")
         arguments = dict(raw_args) if isinstance(raw_args, dict) else {}
@@ -13557,7 +13593,16 @@ class ResearchDataBridge:
         except (TypeError, ValueError):
             timeout_s = 25.0
         try:
-            payload = await self._gcal_run(arguments, operation, timeout_s)
+            if operation == "get_event":
+                calendar_id = os.environ.get("DALTON_GCAL_CALENDAR_ID", "").strip()
+                if not calendar_id:
+                    payload = _gcal_failure("source_missing", "source_missing", _GCAL_HINT_CALENDAR, "上游不可用")
+                elif not self.cfg.gws_bin.is_file():
+                    payload = _gcal_failure("source_missing", "source_missing", _GCAL_HINT_MISSING, "上游不可用")
+                else:
+                    payload = await self._gcal_get(str(self.cfg.gws_bin), calendar_id, arguments, timeout_s)
+            else:
+                payload = await self._gcal_run(arguments, operation, timeout_s)
         except asyncio.TimeoutError:
             payload = _gcal_failure("timeout", "timeout", _GCAL_HINT_TIMEOUT, "上游不可用")
             if operation == "health_check":

@@ -21,6 +21,7 @@ from psycopg.types.json import Jsonb
 
 from src.dalton.database import user_integrations as db
 from src.dalton.database.user_integrations import (
+    TRACKER_CONTEXT_LEDGER_KEY,
     IntegrationRow,
     IntegrationStatus,
     LocalPurgeStatus,
@@ -35,6 +36,7 @@ from src.dalton.database.user_integrations import (
 from src.dalton.integrations.constants import (
     GOOGLE_GMAIL_DRAFT_SCOPES,
     get_connector_spec,
+    has_google_calendar_event_write_scope,
     scope_satisfied,
 )
 from src.dalton.integrations.lock_guard import track_advisory_lock
@@ -113,6 +115,36 @@ def _fork_borrowed_max_turn(metadata: Any) -> int:
     return -1
 
 
+def _extract_disconnected_tracker_calendar_id(
+    *,
+    provider: str,
+    service: str | None,
+    preferences: Any,
+) -> str | None:
+    """Return the explicit ``tracker_calendar_id`` bound on the disconnected Google Calendar row.
+
+    Reads strictly from the disconnected connection's persisted ``preferences`` (never from
+    current ``.env``) so manual cleanup verifies the historical sub-calendar binding.
+    """
+    if provider != "google" or service not in ("calendar", None):
+        return None
+    if not isinstance(preferences, Mapping):
+        return None
+    cal_id = str(preferences.get("tracker_calendar_id") or "").strip()
+    return cal_id or None
+
+
+def _with_tracker_context(
+    purged_ranges: Mapping[str, Any],
+    tracker_calendar_id: str | None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = dict(purged_ranges)
+    cleaned = str(tracker_calendar_id or "").strip()
+    if cleaned:
+        payload[TRACKER_CONTEXT_LEDGER_KEY] = {"tracker_calendar_id": cleaned}
+    return payload
+
+
 async def _lock_and_register_phase1_tx(
     conn: Any,
     *,
@@ -125,6 +157,7 @@ async def _lock_and_register_phase1_tx(
     trigger_reason: str,
     remote_revoke_status: RemoteRevokeStatus,
     encrypted_revoke_token: bytes | None,
+    tracker_calendar_id: str | None = None,
 ) -> tuple[str, dict[str, dict[str, int]]]:
     """Shared Phase 1 registration inside the caller's open transaction.
 
@@ -223,6 +256,7 @@ async def _lock_and_register_phase1_tx(
             }
 
     purge_id = str(uuid4())
+    ledger_ranges = _with_tracker_context(purged_ranges_by_thread, tracker_calendar_id)
     await db.insert_purge_ledger(
         purge_id=purge_id,
         user_id=user_id,
@@ -233,7 +267,7 @@ async def _lock_and_register_phase1_tx(
         auth_epoch_upto=auth_epoch_upto,
         trigger_reason=trigger_reason,
         local_purge_status=LocalPurgeStatus.RUNNING,
-        purged_max_turn_by_thread=purged_ranges_by_thread,
+        purged_max_turn_by_thread=ledger_ranges,
         remote_revoke_status=remote_revoke_status,
         encrypted_revoke_token=encrypted_revoke_token,
         conn=conn,
@@ -291,6 +325,15 @@ async def sync_google_sibling_rows_tx(
                 has_draft = any(s in actual_granted_set for s in GOOGLE_GMAIL_DRAFT_SCOPES)
                 if not has_draft:
                     sib_prefs["allow_create_draft"] = False
+            elif sib.service == "calendar":
+                from src.dalton.services.user_integrations_oauth import is_tracker_calendar_owner
+
+                has_cal_write = has_google_calendar_event_write_scope(actual_granted_set)
+                if sib_prefs.get("tracker_calendar_write_authorized") is True:
+                    if not has_cal_write or not is_tracker_calendar_owner(user_id):
+                        sib_prefs["tracker_calendar_write_authorized"] = False
+                else:
+                    sib_prefs["tracker_calendar_write_authorized"] = False
 
             spec = get_connector_spec("google", sib.service)
             sib_missing = (
@@ -476,7 +519,7 @@ async def begin_disconnect(
                     """
                     SELECT user_id, provider, service, oauth_client_id,
                            provider_account_id, auth_epoch, token_generation,
-                           access_token, refresh_token, status
+                           access_token, refresh_token, status, preferences
                     FROM dalton_user_integrations
                     WHERE user_id = %s
                       AND provider = %s
@@ -640,6 +683,11 @@ async def begin_disconnect(
                 trigger_reason=trigger_reason,
                 remote_revoke_status=remote_status,
                 encrypted_revoke_token=enc_revoke_token,
+                tracker_calendar_id=_extract_disconnected_tracker_calendar_id(
+                    provider=provider,
+                    service=service,
+                    preferences=target_row.get("preferences"),
+                ),
             )
             for pcid, psub, ptok in extra_pending_revokes:
                 pproj = extract_google_project(pcid)
@@ -743,7 +791,7 @@ async def begin_disconnect_all_services(
                     """
                     SELECT user_id, provider, service, oauth_client_id,
                            provider_account_id, auth_epoch,
-                           access_token, refresh_token, status
+                           access_token, refresh_token, status, preferences
                     FROM dalton_user_integrations
                     WHERE user_id = %s
                       AND provider = %s
@@ -957,6 +1005,11 @@ async def begin_disconnect_all_services(
                             "max_turn": thread_purge_max[tid],
                         }
 
+                row_tracker_cal_id = _extract_disconnected_tracker_calendar_id(
+                    provider=provider,
+                    service=svc,
+                    preferences=r.get("preferences"),
+                )
                 pid = str(uuid4())
                 await db.insert_purge_ledger(
                     purge_id=pid,
@@ -968,7 +1021,9 @@ async def begin_disconnect_all_services(
                     auth_epoch_upto=epoch,
                     trigger_reason=trigger_reason,
                     local_purge_status=LocalPurgeStatus.RUNNING,
-                    purged_max_turn_by_thread=svc_ranges,
+                    purged_max_turn_by_thread=_with_tracker_context(
+                        svc_ranges, row_tracker_cal_id
+                    ),
                     remote_revoke_status=row_remote_status,
                     encrypted_revoke_token=row_enc_token,
                     conn=tx_conn,
@@ -1378,7 +1433,7 @@ async def replace_connection_for_account_switch(
                     """
                     SELECT user_id, provider, service, oauth_client_id,
                            provider_account_id, auth_epoch,
-                           access_token, refresh_token, status
+                           access_token, refresh_token, status, preferences
                     FROM dalton_user_integrations
                     WHERE user_id = %s
                       AND provider = %s
@@ -1464,6 +1519,11 @@ async def replace_connection_for_account_switch(
                 trigger_reason=TriggerReason.ACCOUNT_SWITCH,
                 remote_revoke_status=remote_status,
                 encrypted_revoke_token=enc_revoke_token,
+                tracker_calendar_id=_extract_disconnected_tracker_calendar_id(
+                    provider=provider,
+                    service=service,
+                    preferences=existing.get("preferences"),
+                ),
             )
 
             # In-place replacement of the connection row in the SAME transaction

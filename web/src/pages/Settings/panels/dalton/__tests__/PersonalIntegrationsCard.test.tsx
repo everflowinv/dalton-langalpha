@@ -1319,4 +1319,225 @@ describe('PersonalIntegrationsCard', () => {
       '在私密对话中查看日程和空闲时间。',
     );
   });
+
+  it('shows tracker calendar write option for owner (unconnected checkbox & connected incremental grant) and hides for non-owner or core', async () => {
+    h.profile = 'everflow';
+    h.capabilities = new Set<CapabilityId>(['google_calendar', 'fund_automations']);
+    h.apiGet.mockResolvedValue({
+      data: {
+        connectors: [
+          makeConnector('google', 'calendar', { tracker_calendar_write_eligible: true }),
+        ],
+        connections: [],
+        active_purges: [],
+        has_personal_integrations: false,
+      },
+    });
+    h.apiPost.mockResolvedValue({
+      data: {
+        authorize_url: '',
+        provider: 'google',
+        service: 'calendar',
+        intent: 'connect',
+        expires_in: 600,
+      },
+    });
+
+    const first = renderCard();
+    const option = await screen.findByTestId('tracker-calendar-write-option');
+    expect(option).toHaveTextContent('额外授予财报日历写入权限');
+    const checkbox = option.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+    fireEvent.click(checkbox);
+    expect(checkbox.checked).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: '连接' }));
+
+    await waitFor(() =>
+      expect(h.apiPost).toHaveBeenCalledWith('/api/v1/dalton/integrations/google/calendar/authorize', {
+        switch_account: false,
+        allow_tracker_calendar_write: true,
+        return_to: '/settings?tab=integrations',
+      }),
+    );
+    first.unmount();
+
+    // Connected read-only owner sees incremental grant button
+    vi.clearAllMocks();
+    h.apiGet.mockResolvedValue({
+      data: {
+        connectors: [
+          makeConnector('google', 'calendar', { tracker_calendar_write_eligible: true }),
+        ],
+        connections: [
+          makeConnection('google', 'calendar', {
+            granted_scopes: [
+              'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
+              'https://www.googleapis.com/auth/calendar.events.readonly',
+            ],
+            has_tracker_write_scope: false,
+          }),
+        ],
+        active_purges: [],
+        has_personal_integrations: true,
+      },
+    });
+    h.apiPost.mockResolvedValue({
+      data: {
+        authorize_url: '',
+        provider: 'google',
+        service: 'calendar',
+        intent: 'connect',
+        expires_in: 600,
+      },
+    });
+
+    const second = renderCard();
+    const grantBtn = await screen.findByRole('button', { name: '额外授予财报日历写入权限' });
+    fireEvent.click(grantBtn);
+    await waitFor(() =>
+      expect(h.apiPost).toHaveBeenCalledWith('/api/v1/dalton/integrations/google/calendar/authorize', {
+        switch_account: false,
+        allow_tracker_calendar_write: true,
+        return_to: '/settings?tab=integrations',
+      }),
+    );
+    second.unmount();
+
+    // Owner with write scope already granted sees status badge and no extra grant button
+    vi.clearAllMocks();
+    h.apiGet.mockResolvedValue({
+      data: {
+        connectors: [
+          makeConnector('google', 'calendar', { tracker_calendar_write_eligible: true }),
+        ],
+        connections: [
+          makeConnection('google', 'calendar', {
+            granted_scopes: [
+              'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
+              'https://www.googleapis.com/auth/calendar.events',
+            ],
+            has_tracker_write_scope: true,
+          }),
+        ],
+        active_purges: [],
+        has_personal_integrations: true,
+      },
+    });
+
+    const third = renderCard();
+    expect(await screen.findByText('已授财报写入权限')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: '额外授予财报日历写入权限' }),
+    ).not.toBeInTheDocument();
+    third.unmount();
+
+    // Non-owner sees neither checkbox, grant button, nor write badge
+    vi.clearAllMocks();
+    h.apiGet.mockResolvedValue({
+      data: {
+        connectors: [
+          makeConnector('google', 'calendar', { tracker_calendar_write_eligible: false }),
+        ],
+        connections: [
+          makeConnection('google', 'calendar', {
+            granted_scopes: [
+              'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
+              'https://www.googleapis.com/auth/calendar.events.readonly',
+            ],
+            has_tracker_write_scope: false,
+          }),
+        ],
+        active_purges: [],
+        has_personal_integrations: true,
+      },
+    });
+
+    const fourth = renderCard();
+    expect(await screen.findByText('Google 日历')).toBeInTheDocument();
+    expect(screen.queryByTestId('tracker-calendar-write-option')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: '额外授予财报日历写入权限' }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText('已授财报写入权限')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('tracker-calendar-id-binding')).not.toBeInTheDocument();
+    fourth.unmount();
+
+    // Core profile hides tracker write & sub-calendar binding even when fund_automations is forced on
+    vi.clearAllMocks();
+    h.profile = 'core';
+    h.capabilities = new Set<CapabilityId>(['google_calendar', 'fund_automations']);
+    h.apiGet.mockResolvedValue({
+      data: {
+        connectors: [
+          makeConnector('google', 'calendar', { tracker_calendar_write_eligible: true }),
+        ],
+        connections: [
+          makeConnection('google', 'calendar', {
+            granted_scopes: [
+              'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
+              'https://www.googleapis.com/auth/calendar.events',
+            ],
+            has_tracker_write_scope: false,
+          }),
+        ],
+        active_purges: [],
+        has_personal_integrations: true,
+      },
+    });
+    const fifth = renderCard();
+    expect(await screen.findByText('Google 日历')).toBeInTheDocument();
+    expect(screen.queryByTestId('tracker-calendar-write-option')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('tracker-calendar-id-binding')).not.toBeInTheDocument();
+    expect(screen.queryByText('已授财报写入权限')).not.toBeInTheDocument();
+    fifth.unmount();
+  });
+
+  it('allows owner to save tracker_calendar_id binding and trusts server has_tracker_write_scope=false even with historical write scope', async () => {
+    h.profile = 'everflow';
+    h.capabilities = new Set<CapabilityId>(['google_calendar', 'fund_automations']);
+    h.apiGet.mockResolvedValue({
+      data: {
+        connectors: [
+          makeConnector('google', 'calendar', { tracker_calendar_write_eligible: true }),
+        ],
+        connections: [
+          makeConnection('google', 'calendar', {
+            granted_scopes: [
+              'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
+              'https://www.googleapis.com/auth/calendar.events',
+            ],
+            has_tracker_write_scope: false,
+            preferences: { tracker_calendar_id: 'old-cal@group.calendar.google.com' },
+          }),
+        ],
+        active_purges: [],
+        has_personal_integrations: true,
+      },
+    });
+    h.apiPatch.mockResolvedValue({
+      data: {
+        connection: makeConnection('google', 'calendar', {
+          has_tracker_write_scope: false,
+          preferences: { tracker_calendar_id: 'new-cal@group.calendar.google.com' },
+        }),
+      },
+    });
+
+    const rendered = renderCard();
+    // Server says has_tracker_write_scope=false despite historical calendar.events scope -> still shows incremental grant button
+    expect(await screen.findByRole('button', { name: '额外授予财报日历写入权限' })).toBeInTheDocument();
+    expect(screen.queryByText('已授财报写入权限')).not.toBeInTheDocument();
+
+    const input = screen.getByTestId('tracker-calendar-id-input') as HTMLInputElement;
+    expect(input.value).toBe('old-cal@group.calendar.google.com');
+    fireEvent.change(input, { target: { value: 'new-cal@group.calendar.google.com' } });
+    fireEvent.click(screen.getByTestId('tracker-calendar-id-save'));
+
+    await waitFor(() =>
+      expect(h.apiPatch).toHaveBeenCalledWith('/api/v1/dalton/integrations/google/calendar', {
+        tracker_calendar_id: 'new-cal@group.calendar.google.com',
+      }),
+    );
+    rendered.unmount();
+  });
 });

@@ -103,6 +103,7 @@ from src.server.database.runs import lifecycle as runs_lifecycle
 from src.server.database.search import index as search_db
 from src.server.services import transcripts as transcripts_svc
 from src.server.services import writer_guard
+from src.server.services.forks import materialize as forks_materialize
 from src.server.services.forks import service as forks_svc
 from src.server.services.forks.model import BeforeTurn, ForkRefused, ForkRequest, ThroughTurn
 from src.server.services.history import reader as history_reader
@@ -221,7 +222,7 @@ async def _open_wired_live_pool(
             patch.object(cp_helpers, "get_checkpointer", lambda: live_checkpointer)
         )
         stack.enter_context(
-            patch.object(forks_svc, "get_checkpointer", lambda: live_checkpointer)
+            patch.object(forks_materialize, "get_checkpointer", lambda: live_checkpointer)
         )
         stack.enter_context(
             patch.object(server_setup, "checkpointer", live_checkpointer)

@@ -612,8 +612,12 @@ def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
     except (OSError, ValueError):
         universe_ok = False
         universe_count = 0
+    expected_backend = getattr(args, "expect_backend", None)
+    backend_matched = True
+    if expected_backend:
+        backend_matched = gcal_backend == expected_backend
     out: dict[str, Any] = {
-        "ok": calendar_ok and universe_ok,
+        "ok": calendar_ok and universe_ok and backend_matched,
         "calendar_ok": calendar_ok,
         "universe_ok": universe_ok,
         "universe_count": universe_count,
@@ -623,6 +627,97 @@ def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
     }
     if gcal_backend is not None:
         out["backend"] = gcal_backend
+    if expected_backend:
+        out["expected_backend"] = expected_backend
+        out["backend_matched"] = backend_matched
+    return out
+
+
+def cmd_dry_run(args: argparse.Namespace) -> dict[str, Any]:
+    """Read-only end-to-end channel drill inside an automation sandbox.
+
+    Verifies:
+      1. ``health_check`` through ``call_research(route="gcal", operation="health_check")``
+      2. Non-health ``list_events`` (24h window, limit=1) through the full automation
+         execution gate and ``_gcal_finish`` wrapper (never creates or deletes events)
+      3. Local watchlist universe integrity (``universe_ok``)
+    """
+    workspace = require_workspace(args.workspace_dir)
+    day = today_et()
+    health_ok = False
+    gcal_backend: str | None = None
+    health_error: Any = None
+    try:
+        health_res = call_research(route="gcal", operation="health_check")
+        h_data = health_res.get("data") if isinstance(health_res, dict) else None
+        health_ok = (
+            isinstance(health_res, dict)
+            and health_res.get("ok") is True
+            and isinstance(h_data, dict)
+            and h_data.get("calendar_ok") is True
+        )
+        if isinstance(h_data, dict):
+            raw_b = h_data.get("backend")
+            if isinstance(raw_b, str) and raw_b.strip():
+                gcal_backend = raw_b.strip()
+        if not health_ok:
+            health_error = _research_error(health_res) if isinstance(health_res, dict) else "health_check_failed"
+    except Exception:  # noqa: BLE001
+        health_ok = False
+        health_error = "health_check_exception"
+
+    start, end = _day_bounds(day)
+    list_ok = False
+    list_event_count = 0
+    list_error: Any = None
+    declared_sources_present = False
+    try:
+        listed = call_research(
+            route="gcal",
+            operation="list_events",
+            time_min=start,
+            time_max=end,
+            limit=1,
+        )
+        events = _events_from(listed) if isinstance(listed, dict) else None
+        list_ok = events is not None
+        if events is not None:
+            list_event_count = len(events)
+        else:
+            list_error = _research_error(listed) if isinstance(listed, dict) else "list_events_failed"
+        if isinstance(listed, dict) and isinstance(listed.get("_declared_sources"), list):
+            declared_sources_present = True
+    except Exception:  # noqa: BLE001
+        list_ok = False
+        list_error = "list_events_exception"
+
+    try:
+        rows = load_universe()
+        universe_ok = _universe_ok(rows)
+        universe_count = len(rows)
+    except (OSError, ValueError):
+        universe_ok = False
+        universe_count = 0
+
+    out: dict[str, Any] = {
+        "ok": health_ok and list_ok and universe_ok,
+        "mode": "dry_run",
+        "calendar_ok": health_ok,
+        "list_events_ok": list_ok,
+        "list_event_count": list_event_count,
+        "declared_sources_present": declared_sources_present,
+        "universe_ok": universe_ok,
+        "universe_count": universe_count,
+        "watchlist_exists": _watchlist_exists(workspace),
+        "report_run_id": report_run_id(day),
+        "date": day.isoformat(),
+    }
+    if gcal_backend is not None:
+        out["backend"] = gcal_backend
+    if health_error is not None:
+        out["health_error"] = health_error
+    if list_error is not None:
+        out["list_error"] = list_error
     return out
 
 
@@ -878,20 +973,22 @@ def _apply_one(
 
 
 def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(getattr(args, "dry_run", False))
     workspace = require_workspace(args.workspace_dir)
     scan_date = today_et().isoformat()
     recs, bad = _load_scans(workspace, scan_date)
     try:
         watchlist = _load_watchlist(workspace)
     except ValueError as exc:
-        result = _fail(str(exc), mode="apply", scan_date=scan_date, errors=[str(exc)])
-        _write_json(workspace, _scan_rel(scan_date, "apply.json"), result)
+        result = _fail(str(exc), mode="dry_run" if dry_run else "apply", scan_date=scan_date, errors=[str(exc)])
+        if not dry_run:
+            _write_json(workspace, _scan_rel(scan_date, "apply.json"), result)
         return result
     if watchlist is None:
         if not recs:
             result = _fail(
                 "no scan records",
-                mode="apply",
+                mode="dry_run" if dry_run else "apply",
                 scan_date=scan_date,
                 errors=_apply_scan_errors(bad, recs),
                 applied=[],
@@ -900,27 +997,31 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
         else:
             result = _fail(
                 "watchlist_missing",
-                mode="apply",
+                mode="dry_run" if dry_run else "apply",
                 scan_date=scan_date,
                 errors=["watchlist_missing"],
                 applied=[],
                 skipped=[],
             )
-        _write_json(workspace, _scan_rel(scan_date, "apply.json"), result)
+        if not dry_run:
+            _write_json(workspace, _scan_rel(scan_date, "apply.json"), result)
         return result
     errors = _apply_scan_errors(bad, recs)
-    _retry_pending_deletes(watchlist, errors)
+    if not dry_run:
+        _retry_pending_deletes(watchlist, errors)
     if not recs:
-        _save_watchlist(workspace, watchlist)
+        if not dry_run:
+            _save_watchlist(workspace, watchlist)
         result = _fail(
             "no scan records",
-            mode="apply",
+            mode="dry_run" if dry_run else "apply",
             scan_date=scan_date,
             errors=errors,
             applied=[],
             skipped=[],
         )
-        _write_json(workspace, _scan_rel(scan_date, "apply.json"), result)
+        if not dry_run:
+            _write_json(workspace, _scan_rel(scan_date, "apply.json"), result)
         return result
     pending = _ticker_map(watchlist["pending"])
     confirmed = _ticker_map(watchlist["confirmed"])
@@ -1003,16 +1104,29 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
             }
         )
     applied: list[dict[str, Any]] = []
-    for item in plan:
-        try:
-            done = _apply_one(workspace, watchlist, item, scan_date, errors)
-        except Exception as exc:  # noqa: BLE001 - keep going, report at end
-            errors.append(_public_error(exc))
-            continue
-        if done is not None:
-            applied.append(done)
-    watchlist["updated"] = scan_date
-    _save_watchlist(workspace, watchlist)
+    if dry_run:
+        # Read-only verification via non-health list_events without mutating calendar or watchlist
+        start_d, end_d = _day_bounds(today_et())
+        listed = call_research(
+            route="gcal",
+            operation="list_events",
+            time_min=start_d,
+            time_max=end_d,
+            limit=1,
+        )
+        if _events_from(listed) is None:
+            errors.append(_research_error(listed))
+    else:
+        for item in plan:
+            try:
+                done = _apply_one(workspace, watchlist, item, scan_date, errors)
+            except Exception as exc:  # noqa: BLE001 - keep going, report at end
+                errors.append(_public_error(exc))
+                continue
+            if done is not None:
+                applied.append(done)
+        watchlist["updated"] = scan_date
+        _save_watchlist(workspace, watchlist)
     confirmed_ids = set(_ticker_map(watchlist["confirmed"]))
     pending_ids = set(_ticker_map(watchlist["pending"]))
     status_counts: dict[str, int] = {}
@@ -1021,7 +1135,7 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
         status_counts[status] = status_counts.get(status, 0) + 1
     result = {
         "ok": not errors,
-        "mode": "apply",
+        "mode": "dry_run" if dry_run else "apply",
         "scan_date": scan_date,
         "scanned_unique": len(recs),
         "status_counts": status_counts,
@@ -1034,7 +1148,8 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
         "union": len(confirmed_ids | pending_ids),
         "overlap": sorted(confirmed_ids & pending_ids),
     }
-    _write_json(workspace, _scan_rel(scan_date, "apply.json"), result)
+    if not dry_run:
+        _write_json(workspace, _scan_rel(scan_date, "apply.json"), result)
     return result
 
 
@@ -1172,7 +1287,15 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     probe = sub.add_parser("self-test", parents=[shared])
+    probe.add_argument(
+        "--expect-backend",
+        choices=("official_mcp", "legacy_gws"),
+        default=None,
+    )
     probe.set_defaults(func=cmd_self_test)
+
+    dry = sub.add_parser("dry-run", parents=[shared])
+    dry.set_defaults(func=cmd_dry_run)
 
     listed = sub.add_parser("list", parents=[shared])
     listed.set_defaults(func=cmd_list)
@@ -1188,6 +1311,7 @@ def _build_parser() -> argparse.ArgumentParser:
     progress.set_defaults(func=cmd_progress)
 
     apply = sub.add_parser("apply", parents=[shared])
+    apply.add_argument("--dry-run", action="store_true", default=False)
     apply.set_defaults(func=cmd_apply)
 
     summary = sub.add_parser("summary", parents=[shared])
