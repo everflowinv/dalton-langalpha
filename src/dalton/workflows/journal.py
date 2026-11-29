@@ -154,6 +154,21 @@ async def digest_paths(backend: Any, paths: list[str]) -> dict[str, str | None]:
         except Exception:
             logger.debug("workflow journal sha256sum failed", exc_info=True)
     digests = {}
+    adownload_files = getattr(backend, "adownload_files", None)
+    if callable(adownload_files) and paths:
+        try:
+            responses = await adownload_files(list(paths))
+            if isinstance(responses, list) and len(responses) == len(paths):
+                for path, resp in zip(paths, responses):
+                    err = getattr(resp, "error", None)
+                    content = getattr(resp, "content", None)
+                    if not err and isinstance(content, (bytes, bytearray)):
+                        digests[path] = hashlib.sha256(bytes(content)).hexdigest()
+                    else:
+                        digests[path] = None
+                return digests
+        except Exception:
+            logger.debug("workflow journal adownload_files digest failed", exc_info=True)
     for path in paths:
         text = None
         try:
@@ -755,12 +770,18 @@ class WorkflowJournal:
             {
                 "seq": seq,
                 "label": label,
+                **({"subagent_type": entry["subagent_type"]} if entry.get("subagent_type") else {}),
                 "phase": phase,
                 "prompt_sha256": entry["prompt_sha256"],
                 "status": "ok",
                 "result": replayed_result,
                 "result_kind": entry.get("result_kind", "parsed"),
                 "artifacts": entry.get("artifacts") or [],
+                **({"actual_model": entry["actual_model"]} if entry.get("actual_model") else {}),
+                **({"is_modeling_writer": True} if entry.get("is_modeling_writer") else {}),
+                **({"candidate_sha256": entry["candidate_sha256"]} if entry.get("candidate_sha256") else {}),
+                **({"model_reviewer_meta": entry["model_reviewer_meta"]} if isinstance(entry.get("model_reviewer_meta"), dict) else {}),
+                **({"attached_files": list(entry["attached_files"])} if entry.get("attached_files") else {}),
                 # The caller-computed draft hash of a reviewer dispatch rides
                 # the replay too: a resumed run's journal keeps the binding
                 # dalton_check_done verifies (prompt review batch 1 round 2 #1).

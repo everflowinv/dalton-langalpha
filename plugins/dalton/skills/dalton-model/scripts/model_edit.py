@@ -2288,6 +2288,18 @@ def cleanup_receipt_temp_files(
     if mp.parent != model_dir:
         return {"status": "skipped", "reason": "model_outside_model_dir", "cleaned": []}
 
+    # Candidate workbook MUST exist on disk as a readable regular file before deleting any temp files
+    try:
+        mp_st = os.lstat(mp)
+    except OSError:
+        return {"status": "skipped", "reason": "candidate_missing", "cleaned": []}
+    if stat.S_ISLNK(mp_st.st_mode) or not stat.S_ISREG(mp_st.st_mode):
+        return {"status": "skipped", "reason": "candidate_not_regular_file", "cleaned": []}
+    try:
+        live_mp_sha = hashlib.sha256(mp.read_bytes()).hexdigest().lower()
+    except OSError:
+        return {"status": "skipped", "reason": "candidate_unreadable", "cleaned": []}
+
     rcpt = publish_receipt_path(mp)
     try:
         rcpt_st = os.lstat(rcpt)
@@ -2304,30 +2316,35 @@ def cleanup_receipt_temp_files(
 
     want_rid = _norm_opt_run_id(expected_run_id)
     rcpt_rid = _norm_opt_run_id(rdoc.get("run_id"))
-    if want_rid is not None and rcpt_rid is not None and rcpt_rid != want_rid:
-        return {"status": "skipped", "reason": "run_id_mismatch", "cleaned": []}
+    if want_rid is not None:
+        if rcpt_rid is None:
+            return {"status": "skipped", "reason": "receipt_run_id_missing", "cleaned": []}
+        if rcpt_rid != want_rid:
+            return {"status": "skipped", "reason": "run_id_mismatch", "cleaned": []}
 
-    # Bind receipt to current model_path and live SHA-256 when recorded
+    # Strictly require receipt to bind to current candidate path AND full live 64-hex SHA-256
     rcpt_out_path = rdoc.get("candidate_path") or rdoc.get("output_path")
-    if isinstance(rcpt_out_path, str) and rcpt_out_path.strip():
-        rop = Path(rcpt_out_path.strip())
-        rop_resolved = rop.resolve() if rop.is_absolute() else (ws / rop).resolve()
-        if rop_resolved != mp:
-            return {"status": "skipped", "reason": "receipt_output_path_mismatch", "cleaned": []}
-    rcpt_out_sha = str(rdoc.get("candidate_sha256") or rdoc.get("output_sha256") or "").strip().lower()
-    if rcpt_out_sha and mp.is_file():
-        live_mp_sha = hashlib.sha256(mp.read_bytes()).hexdigest().lower()
-        if live_mp_sha != rcpt_out_sha:
-            return {"status": "skipped", "reason": "receipt_output_sha_mismatch", "cleaned": []}
+    if not isinstance(rcpt_out_path, str) or not rcpt_out_path.strip():
+        return {"status": "skipped", "reason": "receipt_output_path_missing", "cleaned": []}
+    rop = Path(rcpt_out_path.strip())
+    rop_resolved = rop.resolve() if rop.is_absolute() else (ws / rop).resolve()
+    if rop_resolved != mp:
+        return {"status": "skipped", "reason": "receipt_output_path_mismatch", "cleaned": []}
+
+    rcpt_out_sha = str(
+        rdoc.get("candidate_sha256")
+        or rdoc.get("output_sha256")
+        or rdoc.get("model_sha256")
+        or ""
+    ).strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", rcpt_out_sha):
+        return {"status": "skipped", "reason": "receipt_output_sha_missing_or_invalid", "cleaned": []}
+    if live_mp_sha != rcpt_out_sha:
+        return {"status": "skipped", "reason": "receipt_output_sha_mismatch", "cleaned": []}
 
     raw_temps = rdoc.get("temp_files")
     if not isinstance(raw_temps, list) or not raw_temps:
         return {"status": "ok", "cleaned": []}
-
-    try:
-        mp_st = os.lstat(mp)
-    except OSError:
-        mp_st = None
 
     cleaned: list[str] = []
     for raw_t in raw_temps:

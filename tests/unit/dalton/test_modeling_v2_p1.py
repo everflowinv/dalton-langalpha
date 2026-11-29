@@ -30,6 +30,7 @@ if str(MODEL_SCRIPTS_DIR) not in sys.path:
 import model_check  # noqa: E402
 import model_consensus  # noqa: E402
 import model_edit  # noqa: E402
+import model_fingerprint  # noqa: E402
 
 
 def _make_backend_autospec(
@@ -119,7 +120,7 @@ def _create_sample_model(
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Model - PDD"
-    ws["A1"] = "RMB MM"
+    ws["A1"] = "RMB MM (US-GAAP, FY ends Dec)"
     ws["E1"] = "2Q26"
     ws["F1"] = "3Q26"
     ws["G1"] = "4Q26E"
@@ -145,7 +146,7 @@ def _create_sample_model(
     ws["F4"] = q3_ni
     ws["G4"] = "=G3*0.8"
     ws["H4"] = "=E4+F4+G4"
-    ws["I4"] = "< 累计拆单季 Q3=9M-H1"
+    ws["I4"] = "< 3Q26 6-K 累计拆单季 Q3=9M-H1"
 
     ws["A5"] = eps_label
     ws["E5"] = 8.0
@@ -324,6 +325,17 @@ async def test_p1_check_model_numbers_catches_unit_and_derived_diff_errors_and_c
 # ---------------------------------------------------------------------------
 
 
+def _make_audit_items(pass_cnt: int, fail_cnt: int, miss_cnt: int) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for i in range(pass_cnt):
+        items.append({"sheet": "Model - PDD", "cell": f"F{2 + i}", "period": "3Q26", "label": f"Metric P{i}", "verdict": "PASS", "reason": "ok"})
+    for i in range(fail_cnt):
+        items.append({"sheet": "Model - PDD", "cell": f"F{10 + i}", "period": "3Q26", "label": f"Metric F{i}", "verdict": "FAIL", "reason": "mismatch"})
+    for i in range(miss_cnt):
+        items.append({"sheet": "Model - PDD", "cell": f"F{20 + i}", "period": "3Q26", "label": f"Metric M{i}", "verdict": "MISSING_EVIDENCE", "reason": "missing"})
+    return items
+
+
 def _write_clean_pass_ledger(
     ws: Path,
     rdir: Path,
@@ -466,15 +478,22 @@ async def test_p1_workflow_audit_fail_fixed_in_one_round_and_first_audit_timeout
     def _write_audit_pair(sha: str, pass_cnt: int, fail_cnt: int, miss_cnt: int, items: list[dict[str, Any]]) -> None:
         dump_a = rdir_a / "model_dump"
         dump_a.mkdir(parents=True, exist_ok=True)
+        eff_items = list(items)
+        # Ensure items match declared counts (Codex R2 #10 recomputes counts from items)
+        cur_p = sum(1 for it in eff_items if it.get("verdict") == "PASS")
+        cur_f = sum(1 for it in eff_items if it.get("verdict") == "FAIL")
+        cur_m = sum(1 for it in eff_items if it.get("verdict") == "MISSING_EVIDENCE")
+        eff_items.extend(_make_audit_items(max(0, pass_cnt - cur_p), max(0, fail_cnt - cur_f), max(0, miss_cnt - cur_m)))
         (dump_a / "model-audit.json").write_text(
             json.dumps(
                 {
-                    "schema_version": 1,
+                    "schema_version": 2,
                     "ticker": "PDD",
                     "model_path": "model/PDD-model-v01.xlsx",
                     "model_sha256": sha,
+                    "checked_count": len(eff_items),
                     "counts": {"PASS": pass_cnt, "FAIL": fail_cnt, "MISSING_EVIDENCE": miss_cnt},
-                    "items": items,
+                    "items": eff_items,
                 }
             ),
             encoding="utf-8",
@@ -764,12 +783,13 @@ def test_p1_report_revision_audit_version_chaining(tmp_path: Path) -> None:
     (dump / "model-audit.json").write_text(
         json.dumps(
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "ticker": "PDD",
                 "model_path": "model/PDD-model-v01.xlsx",
                 "model_sha256": sha_v01,
+                "checked_count": 2,
                 "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0},
-                "items": [],
+                "items": _make_audit_items(2, 0, 0),
             }
         ),
         encoding="utf-8",
@@ -789,7 +809,7 @@ def test_p1_report_revision_audit_version_chaining(tmp_path: Path) -> None:
         run_id="run-rev-1",
     )
 
-    # Scenario A: report_revision modifies ONLY forecast cell G2 (zero historical cells touched) -> reuses v01 audit
+    # Scenario A: report_revision modifies ONLY forecast cell G2 (zero historical cells changed) -> reuses v01 audit
     v02 = ws / "model" / "PDD-model-v02.xlsx"
     sha_v02 = _create_sample_model(v02, q3_rev=100.0, q3_ni=120.0, fy26e_rev_formula="=E2*1.15")
     _write_matching_consensus(ws, rdir, v02, sha_v02)
@@ -829,11 +849,38 @@ def test_p1_report_revision_audit_version_chaining(tmp_path: Path) -> None:
     )
     assert vd_forecast["ok"] is True, vd_forecast["errors"]
 
-    # Scenario B: report_revision touches historical cell F2, but model-audit.json is still v01 -> MUST fail verify_done
+    # Scenario B: report_revision actually modifies historical cell F2 in v03, while model-audit.json is still v01 -> MUST fail verify_done
+    v03 = ws / "model" / "PDD-model-v03.xlsx"
+    sha_v03 = _create_sample_model(v03, q3_rev=125.0, q3_ni=120.0, fy26e_rev_formula="=E2*1.15")
+    _write_matching_consensus(ws, rdir, v03, sha_v03)
     cm_path.write_text(json.dumps({"touched_cells": {"Model - PDD": ["F2", "G2"]}}), encoding="utf-8")
     assert "Model - PDD!F2" in model_check._coord_map_touched_historical_cells(
-        v02, json.loads(cm_path.read_text()), ticker="PDD"
+        v03, json.loads(cm_path.read_text()), ticker="PDD"
     )
+    model_check.write_check_and_ledger(
+        workspace_dir=ws,
+        ticker="PDD",
+        research_dir=rdir,
+        candidate_path=v03,
+        baseline_path=v02,
+        coord_map_path=cm_path,
+        run_id="run-rev-1",
+        workflow="company-model",
+        mode="update",
+        kind="report_revision",
+        append_revision=True,
+        enabled_stages=["check", "consensus", "audit"],
+    )
+    # Tamper ledger to pretend v03 reused v01 audit even though historical F2 changed on disk
+    ldg_b_p = dump / "model-verification.json"
+    ldg_b = json.loads(ldg_b_p.read_text(encoding="utf-8"))
+    ldg_b["rounds"][-1]["evidence"]["audit"] = {
+        "path": "research/2026-11-29-fc/model_dump/model-audit.json",
+        "md_path": "research/2026-11-29-fc/model_dump/model-audit.md",
+        "evidence_model_sha256": sha_v01,
+        "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0},
+    }
+    ldg_b_p.write_text(json.dumps(ldg_b), encoding="utf-8")
     vd_stale = model_check.verify_done(
         workspace_dir=ws,
         ticker="PDD",
@@ -844,29 +891,30 @@ def test_p1_report_revision_audit_version_chaining(tmp_path: Path) -> None:
     assert vd_stale["ok"] is False
     assert any("modified historical cells" in e for e in vd_stale["errors"])
 
-    # Re-running model-audit for v02 closes verification cleanly
+    # Re-running model-audit for v03 closes verification cleanly
     (dump / "model-audit.json").write_text(
         json.dumps(
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "ticker": "PDD",
-                "model_path": "model/PDD-model-v02.xlsx",
-                "model_sha256": sha_v02,
+                "model_path": "model/PDD-model-v03.xlsx",
+                "model_sha256": sha_v03,
+                "checked_count": 2,
                 "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0},
-                "items": [],
+                "items": _make_audit_items(2, 0, 0),
             }
         ),
         encoding="utf-8",
     )
     (dump / "model-audit.md").write_text(
-        f"# Model Audit\n- **model_sha256**：`{sha_v02}`\n- **核验汇总**：PASS = `2` | FAIL = `0` | MISSING_EVIDENCE = `0`\n",
+        f"# Model Audit\n- **model_sha256**：`{sha_v03}`\n- **核验汇总**：PASS = `2` | FAIL = `0` | MISSING_EVIDENCE = `0`\n",
         encoding="utf-8",
     )
     model_check.update_p1_ledger(
         workspace_dir=ws,
         ticker="PDD",
         research_dir=rdir,
-        candidate_path=v02,
+        candidate_path=v03,
         enabled_stages=["check", "consensus", "audit"],
         run_id="run-rev-1",
     )
@@ -1527,13 +1575,14 @@ async def test_p1_r2_item2_sec_comparatives_restatements_multicurrency_and_mixed
     wb = openpyxl.Workbook()
     ws_m = wb.active
     ws_m.title = "Model - PDD"
-    ws_m["A1"] = "RMB MM"
+    ws_m["A1"] = "RMB MM (US-GAAP, FY ends Dec)"
     ws_m["E1"] = "FY2024"
     ws_m["F1"] = "FY2025"
     ws_m["G1"] = "3Q25"
     ws_m["H1"] = "Notes"
 
-    # Row 2: Total Revenue (FY2024 has STALE pre-restatement 800; FY2025 wrongly copied comparative 850 instead of 1000)
+    # Row 2: Total Revenue (FY2024 has two conflicting SEC filings 800 vs 850 -> MISSING_EVIDENCE, no "filed wins" guess;
+    # FY2025 wrongly copied comparative 850 instead of true FY2025 1000 -> FAIL)
     ws_m["A2"] = "Total Revenue"
     ws_m["E2"] = 800.0
     ws_m["F2"] = 850.0
@@ -1552,7 +1601,7 @@ async def test_p1_r2_item2_sec_comparatives_restatements_multicurrency_and_mixed
     ws_m["E4"] = 100.0
     ws_m["F4"] = 120.0
     ws_m["G4"] = 40.0
-    ws_m["H4"] = "< 累计拆单季 Q3=9M-H1"
+    ws_m["H4"] = "< 3Q25 6-K 累计拆单季 Q3=9M-H1"
     cand.parent.mkdir(parents=True, exist_ok=True)
     wb.save(cand)
 
@@ -1716,9 +1765,9 @@ async def test_p1_r2_item2_sec_comparatives_restatements_multicurrency_and_mixed
     assert by_cell["F2"]["verdict"] == "FAIL"
     assert by_cell["F2"]["expected_value"] == pytest.approx(1000.0)
 
-    # (2) Restatement check: FY2024 (E2=800 stale) must NOT falsely PASS on superseded 2025-02-20 filing -> FAIL against restated 850
-    assert by_cell["E2"]["verdict"] == "FAIL"
-    assert by_cell["E2"]["expected_value"] == pytest.approx(850.0)
+    # (2) R3 no-inference rule: FY2024 has two conflicting SEC values (800 vs 850) ->
+    #     no "filed date wins" heuristic -> MISSING_EVIDENCE (never falsely PASSes or guesses!)
+    assert by_cell["E2"]["verdict"] == "MISSING_EVIDENCE"
 
     # (3) Multi-currency check: E3 matches CNY 200 -> PASS; F3 has only USD 300 in SEC -> MISSING_EVIDENCE (not PASS!)
     assert by_cell["E3"]["verdict"] == "PASS"
@@ -1977,7 +2026,7 @@ def test_p1_r2_item4_consecutive_forecast_revisions_and_intermediate_historical_
         enabled_stages=["check", "consensus", "audit"],
     )
     (dump1 / "model-audit.json").write_text(
-        json.dumps({"model_sha256": s1, "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": []}),
+        json.dumps({"model_sha256": s1, "checked_count": 2, "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": _make_audit_items(2, 0, 0)}),
         encoding="utf-8",
     )
     (dump1 / "model-audit.md").write_text(
@@ -2054,7 +2103,7 @@ def test_p1_r2_item4_consecutive_forecast_revisions_and_intermediate_historical_
         enabled_stages=["check", "consensus", "audit"],
     )
     (dump2 / "model-audit.json").write_text(
-        json.dumps({"model_sha256": bs1, "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": []}),
+        json.dumps({"model_sha256": bs1, "checked_count": 2, "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": _make_audit_items(2, 0, 0)}),
         encoding="utf-8",
     )
     (dump2 / "model-audit.md").write_text(
@@ -2462,7 +2511,7 @@ def test_p1_r2_item9_audit_md_count_mismatch_rejected_by_verify_done(tmp_path: P
         enabled_stages=["check", "consensus", "audit"],
     )
     (dump / "model-audit.json").write_text(
-        json.dumps({"model_sha256": sha, "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": []}),
+        json.dumps({"model_sha256": sha, "checked_count": 2, "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": _make_audit_items(2, 0, 0)}),
         encoding="utf-8",
     )
     # Tampered model-audit.md claims FAIL = 1 while JSON says FAIL = 0!
@@ -2705,3 +2754,1002 @@ def test_p1_r2_item12_cleanup_temp_files_refuses_symlinks_and_validates_receipt(
     assert res_stale["status"] == "skipped"
     assert res_stale["reason"] == "receipt_output_sha_mismatch"
     assert legit_tmp2.is_file()
+
+
+# ---------------------------------------------------------------------------
+# P1a Round 3 Tests:
+#   - Citation-based number audit (PR / PPTX / no citation / unopenable / SEC
+#     explicit period + real classify->resolve_cik->fetch_company_facts /
+#     segment restatement old+new columns + reconciliation skip / 百万 vs 亿元)
+#   - Deleted R2 inference rules & Everflow bridge real contract
+#   - report_revision direct adjacent-round historical cell comparison &
+#     cumulative actual period headers (parse_period_header)
+#   - Remaining Codex + Grok High/Medium items (P1->P0 switch, invalidated
+#     scope expansion, resume actual models, schema retry keeping $0 model,
+#     $0 pool custom shadow & effort variant rejection, items count recompute,
+#     attachment strict candidate SHA, EPS 2D strict matching, cleanup strict)
+# ---------------------------------------------------------------------------
+
+
+def _build_minimal_pptx_bytes(slide_lines: list[str]) -> bytes:
+    """Create a valid minimal `.pptx` archive containing one slide with text paragraphs."""
+    import io as _io
+    import zipfile as _zf
+
+    p_xml = "".join(
+        f"<a:p><a:r><a:t>{ln}</a:t></a:r></a:p>" for ln in slide_lines
+    )
+    slide_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        f"<p:cSld><p:spTree><p:sp><p:txBody>{p_xml}</p:txBody></p:sp></p:spTree></p:cSld>"
+        "</p:sld>"
+    )
+    buf = _io.BytesIO()
+    with _zf.ZipFile(buf, "w") as zf:
+        zf.writestr("ppt/slides/slide1.xml", slide_xml.encode("utf-8"))
+    return buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_p1_r3_citation_audit_pr_ppt_missing_unopenable_sec_segment_and_unit_conversion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 Item 1: Citation-based verification covering press release (PASS & FAIL),
+    PPTX investor presentation, missing citation, unopenable source, SEC filing with
+    explicit period via real _classify_sec_ticker + resolve_cik + fetch_company_facts,
+    segment restatement old/new columns + wrong-basis MISSING_EVIDENCE('口径不同') +
+    reconciliation row skip, and 亿元 <-> RMB MM unit conversion."""
+    from src.dalton.tools.model_audit_tools import run_check_model_numbers
+
+    monkeypatch.setenv("DALTON_PROFILE", "core")
+    ws = tmp_path / "ws_r3_cite"
+    rdir = ws / "research" / "2026-11-29-model-BABA"
+    dump = rdir / "model_dump"
+    dump.mkdir(parents=True, exist_ok=True)
+    uploads = ws / "work" / "uploads"
+    uploads.mkdir(parents=True, exist_ok=True)
+
+    # 1. Press release HTML (unit in 亿元: 12.5 亿元 == 1250 RMB MM; wrong cell will be 1500)
+    (uploads / "q3_pr.html").write_text(
+        "<html><body><h1>3Q26 业绩新闻稿 (US-GAAP)</h1>"
+        "<table><tr><td>Total Revenue</td><td>3Q26</td><td>人民币 12.5 亿元</td></tr>"
+        "<tr><td>Operating Income</td><td>3Q26</td><td>人民币 3.2 亿元 (US-GAAP)</td></tr></table>"
+        "</body></html>",
+        encoding="utf-8",
+    )
+    # 2. Investor presentation PPTX (MAU in million)
+    (uploads / "q3_deck.pptx").write_bytes(
+        _build_minimal_pptx_bytes(
+            [
+                "Q3 2026 Investor Presentation",
+                "Monthly Active Users | 3Q26 | 520 million",
+            ]
+        )
+    )
+    # 3. Segment restatement press release (New Basis / Restated) and Original disclosure (Old Basis)
+    (uploads / "seg_restated_8k.md").write_text(
+        "# 8-K Segment Restatement (新口径 重述)\n"
+        "| Metric | 3Q25 (重述) | 3Q26 |\n"
+        "| Cloud Intelligence | RMB 25,500 million | RMB 31,000 million |\n",
+        encoding="utf-8",
+    )
+    (uploads / "seg_original_pr.md").write_text(
+        "# 3Q25 Original Earnings Release (旧口径 原披露)\n"
+        "| Metric | 3Q25 (旧口径) |\n"
+        "| Cloud Intelligence | RMB 24,000 million |\n",
+        encoding="utf-8",
+    )
+
+    cand = ws / "model" / "BABA-model-v01.xlsx"
+    cand.parent.mkdir(parents=True, exist_ok=True)
+    wb = openpyxl.Workbook()
+    ws_m = wb.active
+    ws_m.title = "Model - BABA"
+    ws_m["A1"] = "RMB MM (US-GAAP)"
+    ws_m["E1"] = "3Q25 (旧口径)"
+    ws_m["F1"] = "3Q25 (重述)"
+    ws_m["G1"] = "3Q26"
+    ws_m["H1"] = "Custom Note Col"  # Unrecognized period header -> skipped with note, no error
+    ws_m["I1"] = "Notes"
+
+    # Row 2: Press release PASS + 亿元 -> 百万 conversion (12.5 亿元 = 1250 RMB MM)
+    ws_m["A2"] = "Total Revenue"
+    ws_m["G2"] = 1250.0
+    ws_m["I2"] = "< work/uploads/q3_pr.html 3Q26 业绩新闻稿"
+
+    # Row 3: Press release FAIL (PR says 3.2 亿元 = 320 RMB MM, model wrote 450)
+    ws_m["A3"] = "Operating Income"
+    ws_m["G3"] = 450.0
+    ws_m["I3"] = "< work/uploads/q3_pr.html 3Q26 业绩新闻稿"
+
+    # Row 4: PPTX presentation PASS
+    ws_m["A4"] = "Monthly Active Users"
+    ws_m["G4"] = 520.0
+    ws_m["I4"] = "< work/uploads/q3_deck.pptx 投资者演示"
+
+    # Row 5: No source citation -> MISSING_EVIDENCE (never blocks delivery)
+    ws_m["A5"] = "Gross Profit"
+    ws_m["G5"] = 600.0
+    ws_m["I5"] = ""
+
+    # Row 6: Unopenable file citation -> MISSING_EVIDENCE
+    ws_m["A6"] = "Cost of Revenue"
+    ws_m["G6"] = 650.0
+    ws_m["I6"] = "< work/uploads/missing_release.pdf"
+
+    # Row 7: SEC filing citation with explicit start..end dates -> verified via real SEC path
+    ws_m["A7"] = "Net Income"
+    ws_m["G7"] = 210.0
+    ws_m["I7"] = "< SEC 20-F 2026-07-01..2026-09-30"
+
+    # Row 8: Segment section header
+    ws_m["A8"] = "Segment Reporting"
+    # Row 9: Old-basis column E9 vs original disclosure -> PASS; New-basis column F9 vs restated 8-K -> PASS
+    ws_m["A9"] = "Cloud Intelligence"
+    ws_m["E9"] = 24000.0
+    ws_m["F9"] = 25500.0
+    ws_m["I9"] = "< work/uploads/seg_original_pr.md ; work/uploads/seg_restated_8k.md"
+
+    # Row 10: Wrong segment basis source (new-basis column citing ONLY old-basis disclosure -> MISSING_EVIDENCE "口径不同", NOT FAIL!)
+    ws_m["A10"] = "Cloud Intelligence"
+    ws_m["F10"] = 25500.0
+    ws_m["I10"] = "< work/uploads/seg_original_pr.md"
+
+    # Row 11: Overlapping reconciliation row -> skipped from cell-by-cell verification
+    ws_m["A11"] = "Segment Restatement Reconciliation (新旧口径对账)"
+    ws_m["E11"] = 1500.0
+    ws_m["F11"] = 0.0
+    ws_m["I11"] = "< work/uploads/seg_restated_8k.md"
+
+    wb.save(cand)
+    (dump / "coord_map.json").write_text(
+        json.dumps(
+            {
+                "touched_cells": {
+                    "Model - BABA": ["G2", "G3", "G4", "G5", "G6", "G7", "E9", "F9", "F10", "E11", "F11"],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Patch ONLY external HTTP inside dalton_sec_mcp_server so real _classify_sec_ticker ("direct"/"mapped")
+    # + resolve_cik + fetch_company_facts run end-to-end (Codex R2 #1)
+    from plugins.dalton_sec import dalton_sec_mcp_server as sec_srv  # type: ignore[import-not-found]
+
+    fake_sec_payload = {
+        "facts": {
+            "us-gaap": {
+                "NetIncomeLoss": {
+                    "units": {
+                        "CNY": [
+                            {
+                                "start": "2026-07-01",
+                                "end": "2026-09-30",
+                                "val": 210_000_000.0,
+                                "form": "20-F",
+                                "filed": "2026-11-15",
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+    }
+    mock_http = create_autospec(sec_srv._http_get_json, return_value=fake_sec_payload)
+    monkeypatch.setattr(sec_srv, "_http_get_json", mock_http)
+
+    backend = _make_backend_autospec(ws)
+    res = await run_check_model_numbers(
+        model_path="model/BABA-model-v01.xlsx",
+        ticker="9988.HK",  # mapped -> BABA via real _classify_sec_ticker!
+        research_dir="research/2026-11-29-model-BABA",
+        backend=backend,
+        provenance_records={},
+    )
+    assert res["ok"] is True
+    assert mock_http.call_count >= 1  # Real SEC classify -> resolve_cik -> fetch_company_facts executed!
+
+    audit_doc = json.loads((dump / "model-audit.json").read_text(encoding="utf-8"))
+    by_cell = {it["cell"]: it for it in audit_doc["items"]}
+
+    assert by_cell["G2"]["verdict"] == "PASS"  # PR match + 亿元->百万 conversion
+    assert by_cell["G2"]["expected_value"] == pytest.approx(1250.0)
+    assert by_cell["G3"]["verdict"] == "FAIL"  # PR mismatch (450 vs 320)
+    assert by_cell["G3"]["expected_value"] == pytest.approx(320.0)
+    assert by_cell["G4"]["verdict"] == "PASS"  # PPTX presentation match
+    assert by_cell["G5"]["verdict"] == "MISSING_EVIDENCE"  # No citation
+    assert by_cell["G6"]["verdict"] == "MISSING_EVIDENCE"  # Unopenable file
+    assert by_cell["G7"]["verdict"] == "PASS"  # SEC citation with explicit start..end
+    assert by_cell["E9"]["verdict"] == "PASS"  # Segment old basis
+    assert by_cell["F9"]["verdict"] == "PASS"  # Segment new restated basis
+    assert by_cell["F10"]["verdict"] == "MISSING_EVIDENCE"  # Wrong basis != FAIL
+    assert "口径不同" in by_cell["F10"]["reason"]
+    # Reconciliation row E11/F11 skipped from cell-by-cell items, recorded in metadata
+    assert "E11" not in by_cell and "F11" not in by_cell
+    assert any("Reconciliation" in s for s in audit_doc["skipped_reconciliation_rows"])
+    assert any("Custom Note Col" in c for c in audit_doc["unrecognized_columns"])
+
+
+@pytest.mark.asyncio
+async def test_p1_r3_deleted_inference_rules_and_bridge_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 Item 1 + Codex #2/#3/#9 + Grok #1/#4/#5:
+    - non_gaap never collides with gaap; bare '$' never defaults to USD; unlabeled basis stays unknown;
+    - No FY-end-month inference / no eff_fy_end=12 default;
+    - No 'filed date wins' over undated facts;
+    - Non-additive metrics (EPS / Cash) never subtracted across cumulative periods;
+    - Everflow research_host bridge uses real cn-hk/filings and sec/financials contracts."""
+    from src.dalton.tools import model_audit_tools as mat
+
+    # Exact basis & currency checks
+    assert mat._normalize_accounting_basis("non_gaap") == "non_gaap"
+    assert mat._normalize_accounting_basis("Non-GAAP") == "non_gaap"
+    assert mat._normalize_accounting_basis("gaap") == "gaap"
+    assert mat._normalize_accounting_basis("") == "unknown"
+    assert mat._normalize_currency("$ millions") is None  # Bare '$' never guessed as USD
+    assert mat._normalize_currency("USD millions") == "USD"
+    assert mat._normalize_currency("人民币 亿元") == "CNY"
+    # Deleted inference helper no longer exists
+    assert not hasattr(mat, "_infer_sec_fy_end_month")
+
+    # Unlabeled fact basis vs model -> MISSING_EVIDENCE; bare '$' -> MISSING_EVIDENCE;
+    # Unconfirmed FY end month -> SEC facts not mapped to period -> MISSING_EVIDENCE;
+    # Conflicting dated vs undated facts -> MISSING_EVIDENCE;
+    # Non-additive EPS never subtracted across 9M - 6M -> MISSING_EVIDENCE
+    monkeypatch.setenv("DALTON_PROFILE", "core")
+    ws = tmp_path / "ws_r3_noinfer"
+    rdir = ws / "research" / "2026-11-29-model-PDD"
+    dump = rdir / "model_dump"
+    dump.mkdir(parents=True, exist_ok=True)
+    cand = ws / "model" / "PDD-model-v01.xlsx"
+    cand.parent.mkdir(parents=True, exist_ok=True)
+    wb = openpyxl.Workbook()
+    ws_m = wb.active
+    ws_m.title = "Model - PDD"
+    ws_m["A1"] = "$ millions"  # Bare '$' + no GAAP + no FY ends
+    ws_m["E1"] = "3Q26"
+    ws_m["F1"] = "Notes"
+    ws_m["A2"] = "Net Income"
+    ws_m["E2"] = 100.0
+    ws_m["F2"] = "< SEC 10-Q"
+    ws_m["A3"] = "Diluted EPS (per share)"
+    ws_m["E3"] = 2.0
+    ws_m["F3"] = "< SEC 10-Q 累计拆单季 Q3=9M-H1"
+    wb.save(cand)
+    (dump / "coord_map.json").write_text(
+        json.dumps({"touched_cells": {"Model - PDD": ["E2", "E3"]}}), encoding="utf-8"
+    )
+    sec_payload = {
+        "facts": {
+            "us-gaap": {
+                "NetIncomeLoss": {
+                    "units": {
+                        "USD": [
+                            {"start": "2026-07-01", "end": "2026-09-30", "val": 100_000_000.0, "form": "10-Q", "filed": "2026-11-01"},
+                        ]
+                    }
+                },
+                "EarningsPerShareDiluted": {
+                    "units": {
+                        "USD/shares": [
+                            {"start": "2026-01-01", "end": "2026-09-30", "val": 6.0, "form": "10-Q", "filed": "2026-11-01"},
+                            {"start": "2026-01-01", "end": "2026-06-30", "val": 4.0, "form": "10-Q", "filed": "2026-08-01"},
+                        ]
+                    }
+                },
+            }
+        }
+    }
+    res = await mat.run_check_model_numbers(
+        model_path="model/PDD-model-v01.xlsx",
+        ticker="PDD",
+        research_dir="research/2026-11-29-model-PDD",
+        backend=_make_backend_autospec(ws),
+        sec_facts=sec_payload,
+        provenance_records={},
+    )
+    assert res["counts"]["PASS"] == 0 and res["counts"]["FAIL"] == 0
+    assert res["counts"]["MISSING_EVIDENCE"] == 2
+
+    # Dated vs undated conflicting facts -> MISSING_EVIDENCE (no filed-date priority!)
+    undated_conflict_facts = [
+        {"metric_key": "net_income", "period": "3Q26", "value": 100.0, "unit_scale": 1e6, "currency": "CNY", "accounting_basis": "gaap", "filed": "2026-11-01", "citation": "a"},
+        {"metric_key": "net_income", "period": "3Q26", "value": 120.0, "unit_scale": 1e6, "currency": "CNY", "accounting_basis": "gaap", "citation": "b"},
+    ]
+    sel, err = mat._select_unambiguous_fact(undated_conflict_facts, model_scale=1e6, per_share=False)
+    assert sel is None and err is not None
+
+    # Everflow research_host default bridge contract check (Codex R2 #9)
+    monkeypatch.setenv("DALTON_PROFILE", "everflow")
+    monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "true")
+    monkeypatch.setenv("DALTON_CAP_CN_HK", "true")
+    captured_reqs: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps({"result": {"structuredContent": {"rows": []}}}).encode("utf-8")
+
+    import urllib.request
+
+    def _fake_urlopen(req: Any, timeout: float = 10.0) -> _FakeResp:
+        _ = timeout
+        captured_reqs.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp()
+
+    monkeypatch.setattr(
+        "src.dalton.data_map.resolve_researchdata_endpoint_and_token",
+        lambda: ("http://127.0.0.1:9999/mcp", "tok"),
+    )
+    monkeypatch.setattr(urllib.request, "urlopen", create_autospec(urllib.request.urlopen, side_effect=_fake_urlopen))
+
+    await mat._fetch_default_research_host_facts("00700.HK")
+    await mat._fetch_default_research_host_facts("PDD")
+    assert captured_reqs[0]["params"]["arguments"]["route"] == "cn-hk"
+    assert captured_reqs[0]["params"]["arguments"]["operation"] == "filings"
+    assert "start" in captured_reqs[0]["params"]["arguments"] and "end" in captured_reqs[0]["params"]["arguments"]
+    assert captured_reqs[1]["params"]["arguments"]["route"] == "sec"
+    assert captured_reqs[1]["params"]["arguments"]["operation"] == "financials"
+
+
+def test_p1_r3_report_revision_direct_historical_comparison_and_cumulative_columns(
+    tmp_path: Path,
+) -> None:
+    """R3 Item 2 + Grok #2/#3 + Codex #5/#6:
+    - v1 pass -> v2, v3 forecast-only passes WITHOUT reused_from_prior_round / historical_touched flags;
+    - Intermediate v2 modifies a cumulative actual column (9M25) -> even when ledger flags are forged
+      (reused_from_prior_round=True, historical_touched=False, failed_stages=[]), verify-done rejects!
+    - Unrecognized column header is ignored with a note (never errors)."""
+    ws = tmp_path / "ws_r3_rev"
+    rdir = ws / "research" / "2026-11-29-fc"
+    dump = rdir / "model_dump"
+    dump.mkdir(parents=True, exist_ok=True)
+    cm = dump / "coord_map.json"
+
+    def _make_cum_model(path: Path, *, val_9m: float = 300.0, val_forecast: str = "=E2*1.1", memo_val: str = "m1") -> str:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        wb = openpyxl.Workbook()
+        ws_m = wb.active
+        ws_m.title = "Model - PDD"
+        ws_m["A1"] = "RMB MM (US-GAAP, FY ends Dec)"
+        ws_m["E1"] = "9M25"  # Cumulative actual period header recognized by parse_period_header!
+        ws_m["F1"] = "3Q25"
+        ws_m["G1"] = "4Q25E"
+        ws_m["H1"] = "Custom Memo"  # Unrecognized column header -> note only, no error
+        ws_m["I1"] = "Notes"
+        ws_m["A2"] = "Total Revenue"
+        ws_m["E2"] = val_9m
+        ws_m["F2"] = 100.0
+        ws_m["G2"] = val_forecast
+        ws_m["H2"] = memo_val
+        ws_m["I2"] = "< 3Q25 6-K"
+        cl = wb.create_sheet("README & Changelog")
+        cl["A1"] = "Version"
+        cl["A2"] = "v01"
+        wb.save(path)
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    # Verify parse_period_header recognizes cumulative actuals
+    p_9m = model_fingerprint.parse_period_header("9M25")
+    assert p_9m is not None and p_9m["kind"] == "cumulative" and not p_9m["is_forecast"]
+    assert model_fingerprint.parse_period_header("H1 2025")["normalized"] == "6M2025"  # type: ignore[index]
+    assert model_fingerprint.parse_period_header("Custom Memo") is None
+
+    v1 = ws / "model" / "PDD-model-v01.xlsx"
+    s1 = _make_cum_model(v1, val_9m=300.0, val_forecast="=E2*1.10", memo_val="m1")
+    _write_matching_consensus(ws, rdir, v1, s1)
+    cm.write_text(json.dumps({"output_sha256": s1, "touched_cells": {"Model - PDD": ["E2", "F2"]}}), encoding="utf-8")
+    model_check.write_check_and_ledger(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir, candidate_path=v1,
+        coord_map_path=cm, run_id="run-r3-chain", workflow="company-model", mode="update",
+        enabled_stages=["check", "consensus", "audit"],
+    )
+    (dump / "model-audit.json").write_text(
+        json.dumps({"model_sha256": s1, "checked_count": 1, "counts": {"PASS": 1, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": _make_audit_items(1, 0, 0)}),
+        encoding="utf-8",
+    )
+    (dump / "model-audit.md").write_text(
+        f"# Audit\n- **model_sha256**：`{s1}`\n- **核验汇总**：PASS = `1` | FAIL = `0` | MISSING_EVIDENCE = `0`\n",
+        encoding="utf-8",
+    )
+    model_check.update_p1_ledger(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir, candidate_path=v1,
+        enabled_stages=["check", "consensus", "audit"], run_id="run-r3-chain",
+    )
+
+    # v2 & v3: change ONLY forecast G2 and unrecognized column H2 -> direct historical comparison passes!
+    v2 = ws / "model" / "PDD-model-v02.xlsx"
+    s2 = _make_cum_model(v2, val_9m=300.0, val_forecast="=E2*1.15", memo_val="m2")
+    _write_matching_consensus(ws, rdir, v2, s2)
+    cm.write_text(json.dumps({"output_sha256": s2, "touched_cells": {"Model - PDD": ["G2"]}}), encoding="utf-8")
+    model_check.write_check_and_ledger(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir, candidate_path=v2, baseline_path=v1,
+        coord_map_path=cm, run_id="run-r3-chain", workflow="company-model", mode="update",
+        kind="report_revision", append_revision=True, enabled_stages=["check", "consensus", "audit"],
+    )
+    u2 = model_check.update_p1_ledger(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir, candidate_path=v2,
+        enabled_stages=["check", "consensus", "audit"], audit_reused_sha=s1, run_id="run-r3-chain",
+    )
+    assert u2["failed_stages"] == []
+
+    v3 = ws / "model" / "PDD-model-v03.xlsx"
+    s3 = _make_cum_model(v3, val_9m=300.0, val_forecast="=E2*1.20", memo_val="m3")
+    _write_matching_consensus(ws, rdir, v3, s3)
+    cm.write_text(json.dumps({"output_sha256": s3, "touched_cells": {"Model - PDD": ["G2"]}}), encoding="utf-8")
+    model_check.write_check_and_ledger(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir, candidate_path=v3, baseline_path=v2,
+        coord_map_path=cm, run_id="run-r3-chain", workflow="company-model", mode="update",
+        kind="report_revision", append_revision=True, enabled_stages=["check", "consensus", "audit"],
+    )
+    u3 = model_check.update_p1_ledger(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir, candidate_path=v3,
+        enabled_stages=["check", "consensus", "audit"], audit_reused_sha=s1, run_id="run-r3-chain",
+    )
+    assert u3["failed_stages"] == []
+    vd_ok = model_check.verify_done(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir,
+        expected_run_id="run-r3-chain", expected_workflow="company-model",
+    )
+    assert vd_ok["ok"] is True, vd_ok["errors"]
+
+    # Now attack: intermediate v2 ACTUALLY modifies cumulative historical cell E2 (9M25: 300 -> 350),
+    # and ledger flags are forged to claim reused_from_prior_round=True & historical_touched=False!
+    ws_atk = tmp_path / "ws_r3_atk"
+    rdir_a = ws_atk / "research" / "2026-11-29-fc"
+    dump_a = rdir_a / "model_dump"
+    dump_a.mkdir(parents=True, exist_ok=True)
+    cm_a = dump_a / "coord_map.json"
+    a1 = ws_atk / "model" / "PDD-model-v01.xlsx"
+    as1 = _make_cum_model(a1, val_9m=300.0, val_forecast="=E2*1.10")
+    _write_matching_consensus(ws_atk, rdir_a, a1, as1)
+    cm_a.write_text(json.dumps({"output_sha256": as1, "touched_cells": {"Model - PDD": ["E2"]}}), encoding="utf-8")
+    model_check.write_check_and_ledger(
+        workspace_dir=ws_atk, ticker="PDD", research_dir=rdir_a, candidate_path=a1,
+        coord_map_path=cm_a, run_id="run-atk", workflow="company-model", mode="update",
+        enabled_stages=["check", "consensus", "audit"],
+    )
+    (dump_a / "model-audit.json").write_text(
+        json.dumps({"model_sha256": as1, "checked_count": 1, "counts": {"PASS": 1, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": _make_audit_items(1, 0, 0)}),
+        encoding="utf-8",
+    )
+    (dump_a / "model-audit.md").write_text(
+        f"# Audit\n- **model_sha256**：`{as1}`\n- **核验汇总**：PASS = `1` | FAIL = `0` | MISSING_EVIDENCE = `0`\n",
+        encoding="utf-8",
+    )
+    model_check.update_p1_ledger(
+        workspace_dir=ws_atk, ticker="PDD", research_dir=rdir_a, candidate_path=a1,
+        enabled_stages=["check", "consensus", "audit"], run_id="run-atk",
+    )
+    a2 = ws_atk / "model" / "PDD-model-v02.xlsx"
+    as2 = _make_cum_model(a2, val_9m=350.0, val_forecast="=E2*1.15")  # Modified 9M25!
+    _write_matching_consensus(ws_atk, rdir_a, a2, as2)
+    cm_a.write_text(json.dumps({"output_sha256": as2, "touched_cells": {"Model - PDD": ["G2"]}}), encoding="utf-8")
+    model_check.write_check_and_ledger(
+        workspace_dir=ws_atk, ticker="PDD", research_dir=rdir_a, candidate_path=a2, baseline_path=a1,
+        coord_map_path=cm_a, run_id="run-atk", workflow="company-model", mode="update",
+        kind="report_revision", append_revision=True, enabled_stages=["check", "consensus", "audit"],
+    )
+    a3 = ws_atk / "model" / "PDD-model-v03.xlsx"
+    as3 = _make_cum_model(a3, val_9m=350.0, val_forecast="=E2*1.20")  # Only changed forecast relative to a2
+    _write_matching_consensus(ws_atk, rdir_a, a3, as3)
+    cm_a.write_text(json.dumps({"output_sha256": as3, "touched_cells": {"Model - PDD": ["G2"]}}), encoding="utf-8")
+    model_check.write_check_and_ledger(
+        workspace_dir=ws_atk, ticker="PDD", research_dir=rdir_a, candidate_path=a3, baseline_path=a2,
+        coord_map_path=cm_a, run_id="run-atk", workflow="company-model", mode="update",
+        kind="report_revision", append_revision=True, enabled_stages=["check", "consensus", "audit"],
+    )
+    # Forge intermediate round a2 and final round a3 ledger flags to claim reused_from_prior_round=True
+    ldg_p = dump_a / "model-verification.json"
+    ldg = json.loads(ldg_p.read_text(encoding="utf-8"))
+    ldg["final_status"] = "pass"
+    ldg["failed_stages"] = []
+    for r_idx in (1, 2):
+        ldg["rounds"][r_idx]["failed_stages"] = []
+        ldg["rounds"][r_idx]["evidence"]["audit"] = {
+            "path": "research/2026-11-29-fc/model_dump/model-audit.json",
+            "md_path": "research/2026-11-29-fc/model_dump/model-audit.md",
+            "evidence_model_sha256": as1,
+            "reused_from_prior_round": True,
+            "historical_touched": False,
+            "counts": {"PASS": 1, "FAIL": 0, "MISSING_EVIDENCE": 0},
+        }
+    ldg_p.write_text(json.dumps(ldg), encoding="utf-8")
+    vd_atk = model_check.verify_done(
+        workspace_dir=ws_atk, ticker="PDD", research_dir=rdir_a,
+        expected_run_id="run-atk", expected_workflow="company-model",
+    )
+    assert vd_atk["ok"] is False
+    assert any("modified historical cells" in e and "E2" in e for e in vd_atk["errors"])
+
+
+@pytest.mark.asyncio
+async def test_p1_r3_p1_to_p0_downgrade_invalidated_scope_expansion_and_items_recompute(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex R2 #4 (P1->P0 switch), #5 (invalidated re-audit scope expansion), #10 (items count recompute)."""
+    from src.dalton.tools.model_audit_tools import run_check_model_numbers
+    from src.dalton.workflows.modeling_probe import probe_model_candidate
+
+    # 1. Codex #4: Existing P1 ledger -> report_revision with P1 disabled (pure P0 check,consensus)
+    ws = tmp_path / "ws_r3_p0"
+    rdir = ws / "research" / "2026-11-29-fc"
+    dump = rdir / "model_dump"
+    dump.mkdir(parents=True, exist_ok=True)
+    cm = dump / "coord_map.json"
+    v1 = ws / "model" / "PDD-model-v01.xlsx"
+    s1 = _create_sample_model(v1)
+    _write_matching_consensus(ws, rdir, v1, s1)
+    cm.write_text(json.dumps({"output_sha256": s1, "touched_cells": {"Model - PDD": ["F2"]}}), encoding="utf-8")
+    model_check.write_check_and_ledger(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir, candidate_path=v1,
+        coord_map_path=cm, run_id="run-switch", workflow="company-model", mode="update",
+        enabled_stages=["check", "consensus", "audit", "review"],
+    )
+    v2 = ws / "model" / "PDD-model-v02.xlsx"
+    s2 = _create_sample_model(v2, fy26e_rev_formula="=E2*1.2")
+    _write_matching_consensus(ws, rdir, v2, s2)
+    cm.write_text(json.dumps({"output_sha256": s2, "touched_cells": {"Model - PDD": ["G2"]}}), encoding="utf-8")
+    # Pure P0 revision explicitly passes enabled_stages=["check", "consensus"] -> must NOT inherit audit/review!
+    model_check.write_check_and_ledger(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir, candidate_path=v2, baseline_path=v1,
+        coord_map_path=cm, run_id="run-switch", workflow="company-model", mode="update",
+        kind="report_revision", append_revision=True, enabled_stages=["check", "consensus"],
+    )
+    ldg = json.loads((dump / "model-verification.json").read_text(encoding="utf-8"))
+    assert ldg["enabled_stages"] == ["check", "consensus"]
+    vd_p0 = model_check.verify_done(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir,
+        expected_run_id="run-switch", expected_workflow="company-model",
+    )
+    assert vd_p0["ok"] is True, vd_p0["errors"]
+
+    # 2. Codex #5: Forecast-only coord_map during re-audit expands scope instead of writing 0-cell PASS
+    monkeypatch.setenv("DALTON_PROFILE", "core")
+    cm.write_text(json.dumps({"output_sha256": s2, "touched_cells": {"Model - PDD": ["G2"]}}), encoding="utf-8")
+    res_exp = await run_check_model_numbers(
+        model_path="model/PDD-model-v02.xlsx",
+        ticker="PDD",
+        research_dir="research/2026-11-29-fc",
+        backend=_make_backend_autospec(ws),
+        mode="update",
+        sec_facts=[],
+        provenance_records={},
+    )
+    assert res_exp["ok"] is True
+    exp_doc = json.loads((dump / "model-audit.json").read_text(encoding="utf-8"))
+    assert exp_doc["scope_expanded"] is True
+    assert exp_doc["checked_count"] > 0
+
+    # 3. Codex #10: Summary claims FAIL=0 in both JSON and MD, while `items` contains a FAIL entry -> REJECTED!
+    (dump / "model-audit.json").write_text(
+        json.dumps(
+            {
+                "model_sha256": s2,
+                "checked_count": 2,
+                "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0},
+                "items": [
+                    {"sheet": "Model - PDD", "cell": "F2", "period": "3Q26", "label": "Total Revenue", "verdict": "PASS", "reason": "ok"},
+                    {"sheet": "Model - PDD", "cell": "F3", "period": "3Q26", "label": "Operating Income", "verdict": "FAIL", "reason": "wrong"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (dump / "model-audit.md").write_text(
+        f"# Audit\n- **model_sha256**：`{s2}`\n- **核验汇总**：PASS = `2` | FAIL = `0` | MISSING_EVIDENCE = `0`\n",
+        encoding="utf-8",
+    )
+    probe_aud = await probe_model_candidate(
+        _make_backend_autospec(ws),
+        {"action": "read_audit_report", "research_dir": "research/2026-11-29-fc", "expected_model_sha256": s2, "workspace_dir": "."},
+    )
+    assert probe_aud["ok"] is False
+    assert any("recomputed_from_items" in e or "mismatch" in e for e in probe_aud["errors"])
+    disk_val = model_check._validate_audit_report_on_disk(dump, expected_sha=s2)
+    assert disk_val["ok"] is False
+    assert any("recomputed_from_items" in e for e in disk_val["errors"])
+
+
+@pytest.mark.asyncio
+async def test_p1_r3_resume_preserves_actual_models_and_schema_retry_keeps_pool_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex R2 #7 (resume restores actual writer/reviewer model & preserves unknown on legacy journal)
+    and Grok R2 #6 (schema retry stays on selected $0 pool model with allow_quota_fallback=False)."""
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from ptc_agent.agent.middleware.background_subagent.dispatch import SubagentDispatcher
+    from ptc_agent.agent.middleware.background_subagent.middleware import (
+        BackgroundSubagentMiddleware,
+    )
+    from ptc_agent.agent.middleware.background_subagent.registry import (
+        BackgroundTask,
+        BackgroundTaskRegistry,
+    )
+    from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+        WorkflowDriver,
+        WorkflowRunSpec,
+        _ChildRun,
+    )
+    from ptc_agent.agent.middleware.background_subagent.workflow.engine import WorkflowMeta
+    from ptc_agent.config.agent import TaskModel
+    from src.config.models import WorkflowOrchestrationConfig
+    from src.dalton.workflows.journal import WorkflowJournal
+
+    ws = tmp_path / "ws_r3_resume"
+    ws.mkdir(parents=True, exist_ok=True)
+    cand = ws / "model" / "PDD-model-v01.xlsx"
+    sha_v1 = _create_sample_model(cand)
+    backend = _make_backend_autospec(ws)
+
+    def _make_run_task(tid: str) -> Any:
+        t = create_autospec(BackgroundTask, instance=True)
+        t.task_id = tid
+        t.spawned_run_id = tid
+        t.task_run_id = tid
+        return t
+
+    # Part A: Replay of modeling writer restores actual_model (e.g. gpt-5.4 after quota fallback);
+    # old journal lacking actual_model sets unknown state instead of claiming cross_family!
+    run1_dir = ".agents/threads/t1/workflows/run-1"
+    j1 = WorkflowJournal(backend, base_rel=run1_dir, run_id="run-1", workflow="company-model")
+    await j1.append(
+        {
+            "seq": 1,
+            "label": "模型构建与落盘",
+            "subagent_type": "general-purpose",
+            "phase": "建模",
+            "prompt_sha256": j1.prompt_hash("build model"),
+            "status": "ok",
+            "result": {"files": ["model/PDD-model-v01.xlsx"], "candidate_path": "model/PDD-model-v01.xlsx", "model_sha256": sha_v1},
+            "result_kind": "parsed",
+            "artifacts": [{"path": "model/PDD-model-v01.xlsx", "sha256": sha_v1}],
+            "actual_model": "gpt-5.4",
+            "is_modeling_writer": True,
+            "candidate_sha256": sha_v1,
+            "replayable": True,
+            "recorded_at": 1.0,
+        }
+    )
+
+    mw = create_autospec(BackgroundSubagentMiddleware, instance=True)
+    mw.model_name_for.side_effect = lambda st: "claude-opus-4-6" if st == "general-purpose" else "gpt-5.4"
+    dispatcher = create_autospec(SubagentDispatcher, instance=True)
+    dispatcher.middleware = mw
+    dispatcher.subagent_types = ("general-purpose", "dalton-model-reviewer")
+    dispatcher.subagent_tools = {"general-purpose": frozenset({"check_model_numbers"})}
+
+    spec = WorkflowRunSpec(
+        run_task=_make_run_task("run-2"),
+        registry=create_autospec(BackgroundTaskRegistry, instance=True),
+        dispatcher=dispatcher,
+        backend=backend,
+        thread_id="t1",
+        short_thread_id="t1",
+        script="return null;",
+        meta=WorkflowMeta(name="company-model", description="test"),
+        caps=WorkflowOrchestrationConfig(),
+        base_configurable={"user_id": "u1"},
+        journal_source=run1_dir,
+    )
+    drv = WorkflowDriver(spec)
+    drv._sem = asyncio.Semaphore(2)
+    drv._started_at = 0.0
+    replayed = await drv.agent("build model", {"agentType": "general-purpose", "label": "模型构建与落盘"})
+    assert isinstance(replayed, dict) and replayed["candidate_path"] == "model/PDD-model-v01.xlsx"
+    # Writer model restored from journal as gpt-5.4 (NOT configured claude-opus-4-6!)
+    assert drv._last_modeling_writer_model == "gpt-5.4"
+    assert drv._modeling_writer_model_unknown is False
+
+    # Legacy journal lacking actual_model -> preserves unknown state (never fakes cross_family!)
+    run_old_dir = ".agents/threads/t1/workflows/run-old"
+    j_old = WorkflowJournal(backend, base_rel=run_old_dir, run_id="run-old", workflow="company-model")
+    await j_old.append(
+        {
+            "seq": 1,
+            "label": "模型构建与落盘",
+            "subagent_type": "general-purpose",
+            "phase": "建模",
+            "prompt_sha256": j_old.prompt_hash("build model"),
+            "status": "ok",
+            "result": {"files": ["model/PDD-model-v01.xlsx"], "candidate_path": "model/PDD-model-v01.xlsx", "model_sha256": sha_v1},
+            "result_kind": "parsed",
+            "artifacts": [{"path": "model/PDD-model-v01.xlsx", "sha256": sha_v1}],
+            "replayable": True,
+            "recorded_at": 1.0,
+        }
+    )
+    spec_old = WorkflowRunSpec(
+        run_task=_make_run_task("run-3"),
+        registry=create_autospec(BackgroundTaskRegistry, instance=True),
+        dispatcher=dispatcher,
+        backend=backend,
+        thread_id="t1",
+        short_thread_id="t1",
+        script="return null;",
+        meta=WorkflowMeta(name="company-model", description="test"),
+        caps=WorkflowOrchestrationConfig(),
+        base_configurable={"user_id": "u1"},
+        journal_source=run_old_dir,
+    )
+    drv_old = WorkflowDriver(spec_old)
+    drv_old._sem = asyncio.Semaphore(2)
+    drv_old._started_at = 0.0
+    await drv_old.agent("build model", {"agentType": "general-purpose", "label": "模型构建与落盘"})
+    assert drv_old._last_modeling_writer_model is None
+    assert drv_old._modeling_writer_model_unknown is True
+    meta_old = drv_old._resolve_model_reviewer_meta()
+    assert meta_old is not None and meta_old["review_mode"] == "same_family_fallback"
+
+    # Part B (Grok R2 #6): Schema retry after quota switch keeps the switched $0 pool model!
+    pool_client = create_autospec(BaseChatModel, instance=True)
+    pool_tm = TaskModel(name="gemini-4-flash", display_name="Gemini", client=pool_client, guidance=None, model=None)
+    calls: list[dict[str, Any]] = []
+
+    async def _fake_dispatch_child(**kwargs: Any) -> Any:
+        calls.append({"model_override": kwargs.get("model_override"), "allow_quota_fallback": kwargs.get("allow_quota_fallback")})
+        if len(calls) == 1:
+            t1 = create_autospec(BackgroundTask, instance=True)
+            t1.runs_on = pool_tm
+            t1.quota_fallback_used = True
+            run = _ChildRun(seq=1, label="t", subagent_type="general-purpose", phase="p", started_at=0.0)
+            run.task = t1
+            run.quota_fallback_used = True
+            run.actual_model = pool_tm.name
+            run.status = "invalid_schema"
+            run.error = "bad json"
+            run.schema_valid = False
+            return run
+        t2 = create_autospec(BackgroundTask, instance=True)
+        t2.runs_on = kwargs.get("model_override")
+        t2.quota_fallback_used = False
+        run2 = _ChildRun(seq=2, label="t", subagent_type="general-purpose", phase="p", started_at=0.0)
+        run2.task = t2
+        run2.actual_model = getattr(kwargs.get("model_override"), "name", None)
+        run2.status = "ok"
+        run2.schema_valid = True
+        run2.parsed = {"ok": True}
+        return run2
+
+    drv_schema = WorkflowDriver(
+        WorkflowRunSpec(
+            run_task=_make_run_task("run-4"),
+            registry=create_autospec(BackgroundTaskRegistry, instance=True),
+            dispatcher=dispatcher,
+            backend=backend,
+            thread_id="t1",
+            short_thread_id="t1",
+            script="return null;",
+            meta=WorkflowMeta(name="company-model", description="test"),
+            caps=WorkflowOrchestrationConfig(),
+            base_configurable={"user_id": "u1"},
+        )
+    )
+    drv_schema._sem = asyncio.Semaphore(2)
+    drv_schema._started_at = 0.0
+    monkeypatch.setattr(drv_schema, "_dispatch_child", _fake_dispatch_child)
+    out_s = await drv_schema.agent(
+        "do step",
+        {"agentType": "general-purpose", "label": "step", "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}},
+    )
+    assert out_s == {"ok": True}
+    assert len(calls) == 2
+    assert calls[1]["model_override"] is pool_tm
+    assert calls[1]["allow_quota_fallback"] is False
+
+
+@pytest.mark.asyncio
+async def test_p1_r3_zero_dollar_pool_rejects_custom_shadow_and_out_of_pool_variant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex R2 #8: $0 pool admission binds to the final resolved model/route, rejecting:
+    (1) a user custom paid model shadowing the same whitelisted model name;
+    (2) an Antigravity effort-mapped variant outside the $0 whitelist."""
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from ptc_agent.agent.middleware import model_resilience
+    from ptc_agent.agent.middleware.background_subagent.middleware import (
+        BackgroundSubagentMiddleware,
+    )
+    from ptc_agent.config.agent import TaskModel
+    from src.dalton.llm import subagent_quota_fallback as sqf
+    from src.dalton.llm import unattended_fallback as uf
+    from src.server.services.llm.task_model import TaskModelGate
+
+    allowed = ["model-custom-shadow", "model-effort-escape", "model-clean-oauth"]
+
+    monkeypatch.setattr(
+        uf,
+        "resolve_unattended_fallback_chain",
+        lambda **_kw: list(allowed),
+    )
+    monkeypatch.setattr(
+        uf,
+        "is_verified_system_subscription_model",
+        lambda name: name in allowed,
+    )
+    monkeypatch.setattr(
+        model_resilience,
+        "check_oauth_quota_cooldown",
+        create_autospec(model_resilience.check_oauth_quota_cooldown, return_value=None),
+    )
+
+    async def _always_admit(**kw: Any) -> uf.FallbackAdmissionResult:
+        return uf.FallbackAdmissionResult(admitted=True, model_name=kw["candidate_model"], billing="oauth")
+
+    gate = create_autospec(TaskModelGate, instance=True)
+    # User configured a paid custom model shadowing "model-custom-shadow"!
+    gate._model_pref = {
+        "custom_models": [{"name": "model-custom-shadow", "provider": "openai", "model_id": "paid-x"}]
+    }
+
+    def _make_client(meta: dict[str, Any]) -> Any:
+        c = create_autospec(BaseChatModel, instance=True)
+        c.metadata = meta
+        return c
+
+    async def _resolve(ask: Any, _st: str) -> TaskModel:
+        if ask.model == "model-effort-escape":
+            # Reasoning effort maps candidate to a variant OUTSIDE the $0 whitelist!
+            return TaskModel(name="model-paid-variant-high", display_name="High", client=_make_client({}), guidance=None, model=None)
+        if ask.model == "model-clean-oauth":
+            return TaskModel(name="model-clean-oauth", display_name="Clean", client=_make_client({"billing": "oauth", "manifest_model": "model-clean-oauth"}), guidance=None, model=None)
+        return TaskModel(name=ask.model, display_name=ask.model, client=_make_client({"is_custom": True}), guidance=None, model=None)
+
+    gate.resolve.side_effect = _resolve
+    mw = create_autospec(BackgroundSubagentMiddleware, instance=True)
+    mw.task_models = gate
+    mw.fallback_models = []
+    mw.fallback_clients = []
+
+    picked, err = await sqf.resolve_subscription_pool_fallback(
+        mw,
+        "general-purpose",
+        failed_model_name="primary-cooled",
+        user_id="u1",
+        allowed_pool=allowed,
+        acquire_fn=_always_admit,
+    )
+    assert err == ""
+    assert picked is not None
+    # Skipped both custom-shadowed model and out-of-whitelist mapped variant!
+    assert picked.name == "model-clean-oauth"
+
+
+@pytest.mark.asyncio
+async def test_p1_r3_attachment_strict_candidate_sha_and_eps_and_cleanup_guards(
+    tmp_path: Path,
+) -> None:
+    """Codex R2 #11 (attachment strict candidate SHA + driver single-read verification),
+    Codex R2 #12 + Grok word-boundary (EPS 2D never guesses ordinary/diluted),
+    Codex R2 #13 (cleanup strictly requires regular candidate + run_id + output_path + 64-hex SHA)."""
+    from ptc_agent.agent.middleware.background_subagent.workflow.driver import _inject_attached_files
+    from src.config.models import WorkflowOrchestrationConfig
+    from src.dalton.workflows.modeling_probe import probe_model_candidate
+
+    # --- 1. Codex #11: old model-check.md whose baseline_sha256 equals current candidate SHA ---
+    ws = tmp_path / "ws_r3_att"
+    dump = ws / "research" / "2026-11-29-model-PDD" / "model_dump"
+    dump.mkdir(parents=True, exist_ok=True)
+    sha_cur = "a" * 64
+    sha_old = "b" * 64
+    chk_rel = "research/2026-11-29-model-PDD/model_dump/model-check.md"
+    # Stale report has candidate_sha256=sha_old, while baseline_sha256=sha_cur!
+    (dump / "model-check.md").write_text(
+        f'<!-- model-check-meta: {{"candidate_sha256": "{sha_old}", "baseline_sha256": "{sha_cur}"}} -->\n'
+        f"# Check\n- **基线文件**：`v01.xlsx`（`sha256: {sha_cur}`）\n- **候选文件**：`v02.xlsx`（`sha256: {sha_old}`）\n",
+        encoding="utf-8",
+    )
+    backend = _make_backend_autospec(ws)
+    att_res = await probe_model_candidate(
+        backend,
+        {"action": "verify_review_attachments", "paths": [chk_rel], "expected_model_sha256": sha_cur, "workspace_dir": "."},
+    )
+    assert att_res["valid_paths"] == []
+    assert att_res["stale_or_missing"] == [{"path": chk_rel, "reason": "stale_model_sha256"}]
+
+    # Driver single-read verifier also rejects stale content and injects missing-evidence placeholder
+    injected, meta = await _inject_attached_files(
+        backend,
+        [chk_rel],
+        raw_prompt="review",
+        schema=None,
+        caps=WorkflowOrchestrationConfig(max_prompt_chars=50_000),
+        expected_candidate_sha=sha_cur,
+        require_candidate_sha=True,
+    )
+    assert 'status="stale_model_sha256"' in injected
+    assert sha_old not in injected
+    assert meta[0]["exists"] is False and meta[0]["status"] == "stale_model_sha256"
+
+    # --- 2. Codex #12 + Grok: EPS 2D matching reads sheet header & never guesses diluted/ordinary ---
+    ws_eps = tmp_path / "ws_r3_eps"
+    rdir_eps = ws_eps / "research" / "2026-11-29-model-PDD"
+    rdir_eps.mkdir(parents=True, exist_ok=True)
+    m_eps = ws_eps / "model" / "PDD-model-v01.xlsx"
+    m_eps.parent.mkdir(parents=True, exist_ok=True)
+    wb_e = openpyxl.Workbook()
+    ws_e = wb_e.active
+    ws_e.title = "Model - PDD"
+    ws_e["A1"] = "RMB MM (except per ADS data)"  # Per-ADS declared in sheet header!
+    ws_e["E1"] = "4Q26E"
+    ws_e["A2"] = "Total Revenue"
+    ws_e["E2"] = 100.0
+    ws_e["A3"] = "Diluted EPS"  # Row omits "ADS" -> must inherit "ads" from header, NEVER guess "ordinary"!
+    ws_e["E3"] = 12.0
+    ws_e["A4"] = "App Downloads"  # Ends in "ads" -> word-boundary regex must NOT classify as ADS!
+    ws_e["E4"] = 500.0
+    wb_e.save(m_eps)
+
+    assert model_consensus._detect_explicit_share_basis_text("App Downloads") is None
+
+    diff_eps = model_consensus.compute_consensus_diff(
+        model_path=m_eps,
+        ticker="PDD",
+        research_dir=rdir_eps,
+        consensus_data={
+            "basis": {"currency": "RMB", "accounting_basis": "GAAP", "fiscal_year_end_month": 12},
+            "items": [
+                # (a) Ordinary Diluted EPS vs per-ADS workbook -> missing_evidence (NOT ordinary match!)
+                {"period": "4Q26E", "metric": "Diluted EPS (per share)", "share_basis": "ordinary", "consensus": 3.0},
+                # (b) Per-ADS Diluted EPS -> matches workbook row E3=12.0!
+                {"period": "4Q26E", "metric": "Diluted EPS", "share_basis": "ads", "consensus": 12.0},
+                # (c) Bare "EPS" (unspecified basic/diluted) -> missing_evidence (NEVER guesses diluted!)
+                {"period": "4Q26E", "metric": "EPS", "share_basis": "ads", "consensus": 12.0},
+            ],
+        },
+    )
+    it_ord, it_ads, it_unspec = diff_eps["items"]
+    assert it_ord["status"] == "missing_evidence" and it_ord["house"] is None
+    assert it_ads["status"] == "ok" and it_ads["house"] == pytest.approx(12.0)
+    assert it_unspec["status"] == "missing_evidence" and it_unspec["house"] is None
+
+    # --- 3. Codex #13: cleanup_receipt_temp_files rejects missing fields & missing candidate ---
+    ws_cl = tmp_path / "ws_r3_clean"
+    mdir = ws_cl / "model"
+    mdir.mkdir(parents=True, exist_ok=True)
+    cand_cl = mdir / "PDD-model-v01.xlsx"
+    tmp_f = mdir / ".PDD-model-v01-pre-openpyxl-123.xlsx"
+    tmp_f.write_bytes(b"temp")
+    rcpt_p = model_edit.publish_receipt_path(cand_cl)
+
+    # (a) Candidate file missing on disk -> skipped, temp untouched
+    rcpt_p.write_text(json.dumps({"run_id": "r1", "candidate_path": "model/PDD-model-v01.xlsx", "candidate_sha256": "a" * 64, "temp_files": [f"model/{tmp_f.name}"]}), encoding="utf-8")
+    r_miss_cand = model_edit.cleanup_receipt_temp_files(cand_cl, workspace_dir=ws_cl, expected_run_id="r1")
+    assert r_miss_cand["status"] == "skipped" and tmp_f.exists()
+
+    # Create real candidate now
+    cand_cl.write_bytes(b"real-xlsx-bytes")
+    cand_sha = hashlib.sha256(b"real-xlsx-bytes").hexdigest()
+
+    # (b) Receipt missing run_id when expected_run_id given -> skipped
+    rcpt_p.write_text(json.dumps({"candidate_path": "model/PDD-model-v01.xlsx", "candidate_sha256": cand_sha, "temp_files": [f"model/{tmp_f.name}"]}), encoding="utf-8")
+    assert model_edit.cleanup_receipt_temp_files(cand_cl, workspace_dir=ws_cl, expected_run_id="r1")["status"] == "skipped"
+    assert tmp_f.exists()
+
+    # (c) Receipt missing candidate_path -> skipped
+    rcpt_p.write_text(json.dumps({"run_id": "r1", "candidate_sha256": cand_sha, "temp_files": [f"model/{tmp_f.name}"]}), encoding="utf-8")
+    assert model_edit.cleanup_receipt_temp_files(cand_cl, workspace_dir=ws_cl, expected_run_id="r1")["status"] == "skipped"
+    assert tmp_f.exists()
+
+    # (d) Receipt missing candidate_sha256 -> skipped
+    rcpt_p.write_text(json.dumps({"run_id": "r1", "candidate_path": "model/PDD-model-v01.xlsx", "temp_files": [f"model/{tmp_f.name}"]}), encoding="utf-8")
+    assert model_edit.cleanup_receipt_temp_files(cand_cl, workspace_dir=ws_cl, expected_run_id="r1")["status"] == "skipped"
+    assert tmp_f.exists()
+
+    # (e) Complete valid receipt -> deletes temp file cleanly!
+    rcpt_p.write_text(json.dumps({"run_id": "r1", "candidate_path": "model/PDD-model-v01.xlsx", "candidate_sha256": cand_sha, "temp_files": [f"model/{tmp_f.name}"]}), encoding="utf-8")
+    r_ok = model_edit.cleanup_receipt_temp_files(cand_cl, workspace_dir=ws_cl, expected_run_id="r1")
+    assert r_ok["status"] == "ok" and not tmp_f.exists()

@@ -275,8 +275,17 @@ async def _inject_attached_files(
     raw_prompt: str,
     schema: dict[str, Any] | None,
     caps: WorkflowOrchestrationConfig,
+    expected_candidate_sha: str | None = None,
+    require_candidate_sha: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Read ``attach_files`` read-only from workspace, enforce char budget, and append XML blocks."""
+    """Read ``attach_files`` ONCE read-only from workspace, verify candidate-SHA binding on
+    that exact read when ``require_candidate_sha`` / ``expected_candidate_sha`` is set,
+    enforce char budget, and append XML blocks."""
+    from src.dalton.workflows.modeling_probe import (
+        MODEL_REPORT_BASENAMES,
+        report_matches_candidate_sha,
+    )
+
     base_composed = compose_child_prompt(raw_prompt, schema)
     schema_overhead = len(base_composed) - len(raw_prompt)
     # Reserve 2,000 chars for potential single schema validation_error retry
@@ -286,8 +295,8 @@ async def _inject_attached_files(
         caps.max_prompt_chars - len(raw_prompt) - schema_overhead - _ATTACH_RETRY_RESERVE_CHARS,
     )
 
-    # Single-read invariant: read each attached file ONCE and derive both its
-    # SHA-256 digest and its (optionally truncated) injected body from that exact read.
+    # Single-read invariant: read each attached file ONCE and derive candidate-SHA binding,
+    # SHA-256 digest, and (optionally truncated) injected body from that exact read.
     loaded: list[dict[str, Any]] = []
     for path in attach_files:
         text: str | None = None
@@ -295,33 +304,60 @@ async def _inject_attached_files(
             text = await backend.aread_text(path)
         except Exception:
             text = None
-        if text is None:
+        if text is None or not text.strip():
             loaded.append(
                 {
                     "path": path,
                     "exists": False,
+                    "status": "missing",
                     "sha256": None,
                     "text": None,
                     "original_chars": 0,
                     "priority": 0,
                 }
             )
-        else:
-            sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
-            is_review_pack = posixpath.basename(path) == "model-review-pack.md"
-            loaded.append(
-                {
-                    "path": path,
-                    "exists": True,
-                    "sha256": sha,
-                    "text": text,
-                    "original_chars": len(text),
-                    "priority": 0 if is_review_pack else 1,
-                }
-            )
+            continue
+
+        base_name = posixpath.basename(path).lower()
+        if (require_candidate_sha or expected_candidate_sha) and base_name in MODEL_REPORT_BASENAMES:
+            if not expected_candidate_sha or not report_matches_candidate_sha(
+                path, text, expected_candidate_sha
+            ):
+                loaded.append(
+                    {
+                        "path": path,
+                        "exists": False,
+                        "status": "stale_model_sha256",
+                        "sha256": None,
+                        "text": None,
+                        "original_chars": 0,
+                        "priority": 0,
+                    }
+                )
+                continue
+
+        sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        is_review_pack = base_name == "model-review-pack.md"
+        loaded.append(
+            {
+                "path": path,
+                "exists": True,
+                "status": "ok",
+                "sha256": sha,
+                "text": text,
+                "original_chars": len(text),
+                "priority": 0 if is_review_pack else 1,
+            }
+        )
 
     def _wrap(entry: dict[str, Any], body: str | None) -> str:
         if not entry["exists"]:
+            if entry.get("status") == "stale_model_sha256":
+                return (
+                    f'<attached_file path="{entry["path"]}" status="stale_model_sha256">'
+                    f"[附件未绑定当前候选模型哈希，按本轮缺证据处理：{entry['path']}]"
+                    "</attached_file>"
+                )
             return f'<attached_file path="{entry["path"]}" status="missing">[文件未生成：{entry["path"]}]</attached_file>'
         return (
             f'<attached_file path="{entry["path"]}" sha256="{entry["sha256"]}">\n'
@@ -338,6 +374,7 @@ async def _inject_attached_files(
                 "path": e["path"],
                 "sha256": e["sha256"],
                 "exists": e["exists"],
+                "status": e.get("status", "ok" if e["exists"] else "missing"),
                 "truncated": False,
                 "original_chars": e["original_chars"],
                 "included_chars": e["original_chars"],
@@ -400,6 +437,7 @@ async def _inject_attached_files(
                     "path": entry["path"],
                     "sha256": None,
                     "exists": False,
+                    "status": entry.get("status", "missing"),
                     "truncated": False,
                     "original_chars": 0,
                     "included_chars": 0,
@@ -416,6 +454,7 @@ async def _inject_attached_files(
                 "path": entry["path"],
                 "sha256": entry["sha256"],
                 "exists": True,
+                "status": "ok",
                 "truncated": was_truncated,
                 "original_chars": entry["original_chars"],
                 "included_chars": len(body_text),
@@ -514,7 +553,26 @@ class WorkflowDriver:
         # wrote the latest candidate workbook and the actual model that completed
         # the latest independent model review.
         self._last_modeling_writer_model: str | None = None
+        self._modeling_writer_model_unknown: bool = False
         self._latest_model_reviewer_meta: dict[str, Any] | None = None
+
+    @staticmethod
+    def _is_modeling_writer_dispatch(
+        subagent_type: str,
+        label: str,
+        result: Any,
+    ) -> bool:
+        if subagent_type != "general-purpose":
+            return False
+        is_writer_label = (
+            label in ("建模与扩列", "建模与一致预期对照", "模型构建与落盘", "模型联动修订")
+            or label.startswith("模型修改 ")
+        )
+        is_writer_result = isinstance(result, dict) and bool(
+            result.get("candidate_path")
+            or (result.get("changed") is True and result.get("model_path"))
+        )
+        return is_writer_label or is_writer_result
 
     def _resolve_modeling_enabled_stages(self) -> list[str]:
         # DALTON-HOOK(dalton-tools): enable P1 modeling stages strictly based on
@@ -597,8 +655,12 @@ class WorkflowDriver:
             if not callable(name_for):
                 return None
             modeling_model = (
-                self._last_modeling_writer_model
-                or str(name_for("general-purpose") or "").strip()
+                None
+                if self._modeling_writer_model_unknown
+                else (
+                    self._last_modeling_writer_model
+                    or str(name_for("general-purpose") or "").strip()
+                )
             )
             reviewer_model = str(name_for("dalton-model-reviewer") or "").strip()
             return self._compute_reviewer_meta(modeling_model, reviewer_model)
@@ -1084,19 +1146,30 @@ class WorkflowDriver:
         label = rec["label"] or prompt[:60]
         schema = rec["schema"]
 
-        # DALTON-HOOK(workflow-attach-files): read & inject read-only workspace
-        # attachments with controlled truncation BEFORE check_prompt_cap,
-        # find_replayable, and prompt_digest.
+        # DALTON-HOOK(workflow-attach-files): read & verify candidate-SHA binding on
+        # read-only workspace attachments with controlled truncation BEFORE
+        # check_prompt_cap, find_replayable, and prompt_digest.
         prompt_body = rec.get("raw_prompt", prompt)
         attached_files_meta: list[dict[str, Any]] = []
         attach_paths = rec.get("attach_files") or []
         if attach_paths:
+            review_draft_path = rec.get("review_draft")
+            expected_cand_sha: str | None = None
+            if review_draft_path:
+                try:
+                    expected_cand_sha = (
+                        await digest_paths(self.spec.backend, [str(review_draft_path)])
+                    ).get(str(review_draft_path))
+                except Exception:
+                    expected_cand_sha = None
             prompt_body, attached_files_meta = await _inject_attached_files(
                 self.spec.backend,
                 list(attach_paths),
                 raw_prompt=prompt_body,
                 schema=schema,
                 caps=self.spec.caps,
+                expected_candidate_sha=expected_cand_sha,
+                require_candidate_sha=bool(review_draft_path),
             )
             rec["prompt"] = compose_child_prompt(prompt_body, schema)
             rec["attached_files"] = attached_files_meta
@@ -1113,13 +1186,50 @@ class WorkflowDriver:
         )
         if replay_entry is not None:
             self._last_child_error_by_label.pop(label, None)  # DALTON-HOOK(modeling-error-class)
+            # DALTON-HOOK(subagent-cross-family-reviewer): restore actual writer /
+            # reviewer models recorded in the journal; preserve unknown state when an
+            # older journal lacks model evidence so same-family review is never stamped cross_family.
+            replayed_res = replay_entry.get("result")
+            replayed_actual = str(replay_entry.get("actual_model") or "").strip() or None
+            if rec["subagent_type"] == "dalton-model-reviewer":
+                replayed_meta = replay_entry.get("model_reviewer_meta")
+                if isinstance(replayed_meta, dict):
+                    self._latest_model_reviewer_meta = dict(replayed_meta)
+                elif replayed_actual:
+                    eff_m = (
+                        None
+                        if self._modeling_writer_model_unknown
+                        else self._last_modeling_writer_model
+                    )
+                    self._latest_model_reviewer_meta = self._compute_reviewer_meta(
+                        eff_m, replayed_actual
+                    )
+                else:
+                    self._latest_model_reviewer_meta = {
+                        "modeling_model": None if self._modeling_writer_model_unknown else self._last_modeling_writer_model,
+                        "modeling_family": "unknown",
+                        "reviewer_model": None,
+                        "reviewer_family": "unknown",
+                        "review_mode": "same_family_fallback",
+                        "review_note": "未能异族审查（续跑日志缺少实际用模记录，保留未知状态）",
+                    }
+            elif replay_entry.get("is_modeling_writer") or self._is_modeling_writer_dispatch(
+                rec["subagent_type"], label, replayed_res
+            ):
+                if replayed_actual:
+                    self._last_modeling_writer_model = replayed_actual
+                    self._modeling_writer_model_unknown = False
+                else:
+                    self._last_modeling_writer_model = None
+                    self._modeling_writer_model_unknown = True
+
             self._emitter.log(
                 f"[resume] 复用派发记录：{label}（产物哈希一致，未重新派发）"
             )
             await self._journal.record_replay(
                 replay_entry, seq=seq, label=label, phase=phase
             )
-            return engine_safe(replay_entry.get("result"))
+            return engine_safe(replayed_res)
 
         # DALTON-HOOK(workflow-journal): the replay lookup above awaits, so
         # the admission-time cap check may be stale by the time it returns —
@@ -1141,9 +1251,11 @@ class WorkflowDriver:
         if rec["subagent_type"] == "dalton-model-reviewer":
             mw_for_rev = getattr(self.spec.dispatcher, "middleware", None)
             name_for_rev = getattr(mw_for_rev, "model_name_for", None) if mw_for_rev is not None else None
-            eff_modeling_for_review = self._last_modeling_writer_model or (
-                str(name_for_rev("general-purpose") or "").strip() if callable(name_for_rev) else ""
-            ) or None
+            if not self._modeling_writer_model_unknown:
+                eff_modeling_for_review = self._last_modeling_writer_model or (
+                    str(name_for_rev("general-purpose") or "").strip() if callable(name_for_rev) else ""
+                ) or None
+            rec["_eff_modeling_for_review"] = eff_modeling_for_review
             default_rev_name = (
                 str(name_for_rev("dalton-model-reviewer") or "").strip() if callable(name_for_rev) else ""
             )
@@ -1163,6 +1275,7 @@ class WorkflowDriver:
                         eff_modeling_for_review
                     )
 
+        active_model_override: Any = initial_model_override
         child = await self._dispatch_child(
             seq=seq,
             rec=rec,
@@ -1171,9 +1284,11 @@ class WorkflowDriver:
             phase=phase,
             schema=schema,
             check_files=rec["check_files"],
-            model_override=initial_model_override,
+            model_override=active_model_override,
             allow_quota_fallback=True,
         )
+        if child.quota_fallback_used and getattr(child.task, "runs_on", None) is not None:
+            active_model_override = child.task.runs_on
 
         # DALTON-HOOK(subagent-quota-fallback): when a workflow child fails due
         # to subscription quota cooldown, retry ONCE on the next usable model
@@ -1195,6 +1310,7 @@ class WorkflowDriver:
                 )
                 self._dispatched += 1
                 self._journal.dispatched = self._dispatched
+                active_model_override = retry_model
                 child = await self._dispatch_child(
                     seq=self._next_seq(),
                     rec=rec,
@@ -1203,7 +1319,7 @@ class WorkflowDriver:
                     phase=phase,
                     schema=schema,
                     check_files=rec["check_files"],
-                    model_override=retry_model,
+                    model_override=active_model_override,
                     allow_quota_fallback=False,
                 )
                 child.quota_fallback_used = True
@@ -1217,17 +1333,10 @@ class WorkflowDriver:
                     self._latest_model_reviewer_meta = self._compute_reviewer_meta(
                         eff_modeling_for_review, actual_rev
                     )
-            elif rec["subagent_type"] == "general-purpose" and child.actual_model:
-                is_writer_label = (
-                    label in ("建模与扩列", "建模与一致预期对照", "模型构建与落盘", "模型联动修订")
-                    or label.startswith("模型修改 ")
-                )
-                is_writer_result = isinstance(child.parsed, dict) and bool(
-                    child.parsed.get("candidate_path")
-                    or (child.parsed.get("changed") is True and child.parsed.get("model_path"))
-                )
-                if is_writer_label or is_writer_result:
+            elif self._is_modeling_writer_dispatch(rec["subagent_type"], label, child.parsed):
+                if child.actual_model:
                     self._last_modeling_writer_model = child.actual_model
+                    self._modeling_writer_model_unknown = False
 
         if schema is None:
             # DALTON-HOOK(workflow-journal): `engine_safe` guards the engine
@@ -1259,6 +1368,8 @@ class WorkflowDriver:
             raise WorkflowHostError(str(error)) from error
         self._dispatched += 1
         self._journal.dispatched = self._dispatched
+        # Grok R2 #6 fix: keep the already-selected $0 pool model (`active_model_override`)
+        # on schema retry instead of reverting to the cooled-down initial model.
         retry = await self._dispatch_child(
             seq=self._next_seq(),
             rec=rec,
@@ -1267,7 +1378,7 @@ class WorkflowDriver:
             phase=phase,
             schema=schema,
             check_files=rec["check_files"],
-            model_override=initial_model_override,
+            model_override=active_model_override,
             allow_quota_fallback=not child.quota_fallback_used,
         )
         if retry.status == "ok" and not retry.partial_artifacts:
@@ -1277,17 +1388,10 @@ class WorkflowDriver:
                     self._latest_model_reviewer_meta = self._compute_reviewer_meta(
                         eff_modeling_for_review, actual_rev
                     )
-            elif rec["subagent_type"] == "general-purpose" and retry.actual_model:
-                is_writer_label = (
-                    label in ("建模与扩列", "建模与一致预期对照", "模型构建与落盘", "模型联动修订")
-                    or label.startswith("模型修改 ")
-                )
-                is_writer_result = isinstance(retry.parsed, dict) and bool(
-                    retry.parsed.get("candidate_path")
-                    or (retry.parsed.get("changed") is True and retry.parsed.get("model_path"))
-                )
-                if is_writer_label or is_writer_result:
+            elif self._is_modeling_writer_dispatch(rec["subagent_type"], label, retry.parsed):
+                if retry.actual_model:
                     self._last_modeling_writer_model = retry.actual_model
+                    self._modeling_writer_model_unknown = False
         # DALTON-HOOK(workflow-journal): the retry inherits the partial gate
         # too — a redispatch whose artifacts are still missing still hands
         # the script null.
@@ -1627,6 +1731,26 @@ class WorkflowDriver:
             result_value = run.parsed if schema is not None else run.content
             result_value = engine_safe(result_value)
             records = await artifact_records(self.spec.backend, result_value)
+            is_writer_disp = self._is_modeling_writer_dispatch(
+                rec["subagent_type"], label, result_value
+            )
+            verified_cand_sha: str | None = None
+            if is_writer_disp and isinstance(result_value, dict):
+                cand_rel = str(
+                    result_value.get("candidate_path") or result_value.get("model_path") or ""
+                ).strip()
+                if cand_rel and records:
+                    for art_rec in records:
+                        if isinstance(art_rec, dict) and str(art_rec.get("path") or "").strip() == cand_rel:
+                            verified_cand_sha = str(art_rec.get("sha256") or "").strip() or None
+                            break
+                if not verified_cand_sha:
+                    verified_cand_sha = str(result_value.get("model_sha256") or "").strip() or None
+            rev_meta_journal: dict[str, Any] | None = None
+            if rec["subagent_type"] == "dalton-model-reviewer":
+                eff_mod_rev = rec.get("_eff_modeling_for_review")
+                if eff_mod_rev or run.actual_model:
+                    rev_meta_journal = self._compute_reviewer_meta(eff_mod_rev, run.actual_model)
             await self._journal.append(
                 {
                     "seq": seq,
@@ -1638,6 +1762,12 @@ class WorkflowDriver:
                     "result": result_value,
                     "result_kind": "parsed" if schema is not None else "text",
                     "artifacts": records or [],
+                    # DALTON-HOOK(subagent-cross-family-reviewer): persist actual model
+                    # & reviewer metadata with verified candidate hash so resume never loses them.
+                    **({"actual_model": run.actual_model} if run.actual_model else {}),
+                    **({"is_modeling_writer": True} if is_writer_disp else {}),
+                    **({"candidate_sha256": verified_cand_sha} if verified_cand_sha else {}),
+                    **({"model_reviewer_meta": rev_meta_journal} if rev_meta_journal else {}),
                     # DALTON-HOOK(reviewer-contract): caller-computed binding
                     # of a reviewer dispatch to the draft it reviewed. A
                     # reviewDraft whose hash could not be computed is never

@@ -415,7 +415,7 @@ async function _mCleanupReceiptTempFiles(candidatePath, W, runId) {
 }
 
 async function _mCheckHistTouched(candidatePath, coordMapPath, ticker, W, opts = {}) {
-  if (!candidatePath || !coordMapPath) {
+  if (!candidatePath) {
     return { ok: false, touched_historical: true, can_reuse_audit: false, cells: [] }
   }
   if (typeof probeModelCandidate === 'function') {
@@ -423,7 +423,8 @@ async function _mCheckHistTouched(candidatePath, coordMapPath, ticker, W, opts =
       const res = await probeModelCandidate({
         action: 'check_hist_touched',
         candidate_path: candidatePath,
-        coord_map_path: coordMapPath,
+        prev_candidate_path: opts.prevCandidatePath || null,
+        coord_map_path: coordMapPath || null,
         ticker,
         workspace_dir: W || '.',
         research_dir: opts.researchDir || null,
@@ -459,6 +460,8 @@ async function _mReadAuditReportOnDisk(researchDir, expectedSha, W) {
 async function _mVerifyReviewAttachments(paths, expectedSha, W) {
   const normList = paths.map((p) => _mNormPath(p, W) || p).filter(Boolean)
   if (typeof probeModelCandidate !== 'function') {
+    // Host driver still enforces single-read candidate-SHA binding when reviewDraft is set;
+    // when probe helper is absent in unit tests, pass normalized paths to driver for verification.
     return { available: false, valid_paths: normList, stale_or_missing: [] }
   }
   try {
@@ -476,9 +479,14 @@ async function _mVerifyReviewAttachments(paths, expectedSha, W) {
       }
     }
   } catch (e) {
-    log(`[modeling] 审查附件哈希校验异常：${String(e && e.message ? e.message : e)}`)
+    log(`[modeling] 审查附件哈希校验异常，按本轮缺证据排除未验附件：${String(e && e.message ? e.message : e)}`)
   }
-  return { available: false, valid_paths: normList, stale_or_missing: [] }
+  // Fail-closed: never silently pass unverified paths through on probe failure
+  return {
+    available: true,
+    valid_paths: [],
+    stale_or_missing: normList.map((p) => ({ path: p, reason: 'probe_failed' })),
+  }
 }
 
 async function _mUpdateP1Ledger(opts) {
@@ -1467,9 +1475,11 @@ async function writeFallbackLedger(ctx) {
     `--workflow "${wfName}"`,
   ]
   if (ctx.mode === 'build' || ctx.mode === 'update') cmdParts.push(`--mode "${ctx.mode}"`)
-  if (Array.isArray(ctx.enabledStages) && ctx.enabledStages.length) {
-    cmdParts.push(`--enabled-stages "${ctx.enabledStages.join(',')}"`)
-  }
+  const effFallbackEnabled =
+    Array.isArray(ctx.enabledStages) && ctx.enabledStages.length
+      ? ctx.enabledStages
+      : ['check', 'consensus']
+  cmdParts.push(`--enabled-stages "${effFallbackEnabled.join(',')}"`)
   if (baselinePath) cmdParts.push(`--baseline "${baselinePath}"`)
   if (fixRounds !== null) cmdParts.push(`--fix-rounds ${fixRounds}`)
   if (runId) cmdParts.push(`--run-id "${runId}"`)
@@ -1952,7 +1962,7 @@ async function runModelingPipeline(ctx) {
     if (fingerprintPath) chkCmdParts.push(`--fingerprint "${fingerprintPath}"`)
     if (runId) chkCmdParts.push(`--run-id "${runId}"`)
     if (failedStages.length) chkCmdParts.push(`--failed-stages "${failedStages.join(',')}"`)
-    if (enabledStages.length > 2) chkCmdParts.push(`--enabled-stages "${enabledStages.join(',')}"`)
+    chkCmdParts.push(`--enabled-stages "${enabledStages.join(',')}"`)
 
     const chkPrompt = [
       `对 ${T} 候选模型 ${candidatePath} 执行第 ${fixRounds} 轮本轮范围格式与结构检查（不修改模型文件）。`,
@@ -3017,7 +3027,7 @@ async function reviseModelForReport(ctx) {
   ]
   if (runId) chkCmdParts.push(`--run-id "${runId}"`)
   if (failedStages.length) chkCmdParts.push(`--failed-stages "${failedStages.join(',')}"`)
-  if (auditEnabled) chkCmdParts.push(`--enabled-stages "${revEnabledStages.join(',')}"`)
+  chkCmdParts.push(`--enabled-stages "${revEnabledStages.join(',')}"`)
 
   const chkPrompt = [
     `对报告联动改模已落盘的新候选 ${nextPath}（sha256：${nextSha}）执行单遍本轮范围检查（不修改模型文件）。`,
@@ -3148,6 +3158,7 @@ async function reviseModelForReport(ctx) {
     const histProbe = await _mCheckHistTouched(nextPath, coordMapPath, T, W, {
       researchDir: R,
       expectedCandidateSha: nextSha,
+      prevCandidatePath: currentModelPath,
     })
     let reuseSucceeded = false
     if (histProbe && histProbe.ok && histProbe.can_reuse_audit && histProbe.prior_audit_sha) {
@@ -3181,9 +3192,15 @@ async function reviseModelForReport(ctx) {
       const revFilingArg = revFilingPaths.length
         ? `, filing_paths=${JSON.stringify(revFilingPaths)}`
         : ''
+      // When prior audit evidence was invalidated (rather than a scoped historical edit),
+      // expand to full recent historical scope (mode="build", no coord_map narrowing) so
+      // re-audit never writes a 0-cell PASS report.
+      const expandScope = Boolean(!histProbe || !histProbe.ok || !histProbe.touched_historical)
+      const revAuditMode = expandScope ? 'build' : effMode
+      const revCmArg = expandScope ? '' : `, coord_map_path="${coordMapPath}"`
       const revAuditPrompt = [
-        `报告联动改模触及历史实际值、缺有效坐标映射或前轮核验证据已失效，请对新候选 ${nextPath}（sha256：${nextSha}）补跑一次单遍历史披露数字核验（不修改模型文件）：`,
-        `调用服务端工具 \`check_model_numbers(model_path="${nextPath}", ticker="${T}", research_dir="${R}", coord_map_path="${coordMapPath}", mode="${effMode}"${revFilingArg})\`。`,
+        `报告联动改模触及历史实际值或前轮核验证据已失效，请对新候选 ${nextPath}（sha256：${nextSha}）补跑一次单遍历史披露数字核验（不修改模型文件）：`,
+        `调用服务端工具 \`check_model_numbers(model_path="${nextPath}", ticker="${T}", research_dir="${R}"${revCmArg}, mode="${revAuditMode}"${revFilingArg})\`。`,
         `严格按工具返回 JSON 回传：files（含 ${auditJsonPath} 与 ${auditMdPath}）、summary、audit_json_path、audit_md_path、model_sha256、pass_count、fail_count、missing_evidence_count、fail_items、missing_evidence_items。`,
       ].join('\n')
       const revAuditRes = await _mSafeAgent(revAuditPrompt, {

@@ -22,6 +22,102 @@ import structlog
 logger = structlog.get_logger(__name__)
 
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
+_MODEL_CHECK_META_RE = re.compile(r"<!--\s*model-check-meta:\s*(\{.*?\})\s*-->")
+_CANDIDATE_SHA_FIELD_RE = re.compile(
+    r"(?:^|\n)\s*(?:-\s*)?\*{0,2}(?:model_sha256|candidate_sha256)\*{0,2}\s*[：:]\s*`?([0-9a-f]{12,64})`?",
+    re.IGNORECASE,
+)
+_CANDIDATE_FILE_SHA_RE = re.compile(
+    r"(?:^|\n)\s*-\s*\*{0,2}候选文件\*{0,2}\s*[：:][^\n]*?sha256\s*[：:]\s*([0-9a-f]{12,64})",
+    re.IGNORECASE,
+)
+_CONSENSUS_MODEL_LINE_RE = re.compile(
+    r"(?:^|\n)\s*-\s*\*{0,2}Model\*{0,2}\s*[：:]\s*`[^`]+`\s*[\(（]\s*`?(?:sha256\s*[：:]\s*)?([0-9a-f]{12,64})`?\s*[\)）]",
+    re.IGNORECASE,
+)
+MODEL_REPORT_BASENAMES: frozenset[str] = frozenset(
+    {
+        "model-check.md",
+        "model-review-pack.md",
+        "model-audit.md",
+        "consensus-diff.md",
+    }
+)
+
+
+def extract_report_candidate_sha(rel_path: str, text: str) -> str | None:
+    """Strictly parse the candidate/model SHA-256 metadata field from a model report Markdown file.
+
+    NEVER performs arbitrary substring matching (so a ``baseline_sha256`` mentioning the current
+    candidate in an older ``model-check.md`` can never falsely satisfy candidate binding).
+    """
+    if not text:
+        return None
+    base = Path(str(rel_path or "")).name.lower()
+
+    # 1. model-check.md structured HTML comment meta (takes precedence; excludes baseline_sha256)
+    m_meta = _MODEL_CHECK_META_RE.search(text)
+    if m_meta:
+        try:
+            parsed = json.loads(m_meta.group(1))
+            if isinstance(parsed, dict):
+                csha = str(parsed.get("candidate_sha256") or "").strip().lower()
+                if re.fullmatch(r"[0-9a-f]{12,64}", csha):
+                    return csha
+        except Exception:
+            pass
+
+    # 2. Explicit candidate/model SHA header field (`- **model_sha256**: ...` or `- **candidate_sha256**: ...`)
+    m_field = _CANDIDATE_SHA_FIELD_RE.search(text)
+    if m_field:
+        return m_field.group(1).strip().lower()
+
+    # 3. `model-check.md` candidate file header line (`- **候选文件**：... (sha256: ...)`)
+    m_cand = _CANDIDATE_FILE_SHA_RE.search(text)
+    if m_cand:
+        return m_cand.group(1).strip().lower()
+
+    # 4. `consensus-diff.md` header line (`- Model: ... (<hex>)`)
+    if base == "consensus-diff.md":
+        m_cons = _CONSENSUS_MODEL_LINE_RE.search(text)
+        if m_cons:
+            return m_cons.group(1).strip().lower()
+
+    return None
+
+
+def report_matches_candidate_sha(rel_path: str, text: str, expected_sha: str) -> bool:
+    """Return True iff the report's parsed candidate SHA field strictly matches ``expected_sha``."""
+    want = str(expected_sha or "").strip().lower()
+    if not _SHA_RE.match(want):
+        return False
+    found = extract_report_candidate_sha(rel_path, text)
+    if not found:
+        return False
+    if len(found) == 64:
+        return found == want
+    base = Path(str(rel_path or "")).name.lower()
+    if base == "consensus-diff.md" and len(found) >= 12:
+        return want.startswith(found)
+    return False
+
+
+def _load_model_check_module() -> Any:
+    import sys as _sys
+
+    scripts_dir = str(
+        Path(__file__).resolve().parents[3]
+        / "plugins"
+        / "dalton"
+        / "skills"
+        / "dalton-model"
+        / "scripts"
+    )
+    if scripts_dir not in _sys.path:
+        _sys.path.insert(0, scripts_dir)
+    import model_check  # type: ignore[import-not-found]
+
+    return model_check
 
 _HTTP_402_RE = re.compile(
     r"(?:(?:http|status(?:_code)?|error(?:[\s_]+code)?|code)\s*[:=#]?\s*402\b|\b402\s+payment\s+required\b)",
@@ -1060,18 +1156,23 @@ async def _run_modeling_helper_action(
     if action == "check_hist_touched":
         norm = _norm_rel_path(spec.get("candidate_path") or spec.get("path"), workspace_dir)
         cm_norm = _norm_rel_path(spec.get("coord_map_path"), workspace_dir)
+        prev_norm = _norm_rel_path(spec.get("prev_candidate_path"), workspace_dir)
         rdir_norm = _norm_rel_path(spec.get("research_dir"), workspace_dir)
         want_sha = _valid_sha(spec.get("expected_candidate_sha"))
         tk = str(spec.get("ticker") or "").strip().upper()
-        if not norm or not cm_norm:
+        if not norm:
             return {"ok": False, "touched_historical": True, "can_reuse_audit": False, "cells": []}
         if callable(execute):
             parts = [
                 f"{_workspace_cd(backend)}python3 .agents/skills/dalton-model/scripts/model_check.py check-hist-touched",
                 f"--candidate {shlex.quote(norm)}",
-                f"--coord-map {shlex.quote(cm_norm)}",
+                "--workspace .",
                 f"--ticker {shlex.quote(tk)}",
             ]
+            if cm_norm:
+                parts.append(f"--coord-map {shlex.quote(cm_norm)}")
+            if prev_norm:
+                parts.append(f"--prev-candidate {shlex.quote(prev_norm)}")
             if rdir_norm:
                 parts.append(f"--research-dir {shlex.quote(rdir_norm)}")
             if want_sha:
@@ -1086,34 +1187,17 @@ async def _run_modeling_helper_action(
                 return {"ok": False, "touched_historical": True, "can_reuse_audit": False, "cells": [], "error": str(exc)}
             return {"ok": False, "touched_historical": True, "can_reuse_audit": False, "cells": []}
         if ws_root_raw:
-            import sys as _sys
-
-            scripts_dir = str(
-                Path(__file__).resolve().parents[3]
-                / "plugins"
-                / "dalton"
-                / "skills"
-                / "dalton-model"
-                / "scripts"
-            )
-            if scripts_dir not in _sys.path:
-                _sys.path.insert(0, scripts_dir)
-            import model_check  # type: ignore[import-not-found]
+            model_check = _load_model_check_module()
             import model_fingerprint  # type: ignore[import-not-found]
 
             ws_p = Path(str(ws_root_raw)).expanduser().resolve()
             cand_p = ws_p / norm
-            cm_p = ws_p / cm_norm
-            hist_info = model_check._inspect_coord_map_historical_edits(
-                cand_p,
-                cm_p,
-                ticker=tk,
-                expected_candidate_sha=want_sha,
-            )
             can_reuse = False
             prior_audit_sha = None
             pred_model_sha = None
-            reuse_reason = hist_info.get("reason")
+            prev_cand_p: Path | None = (ws_p / prev_norm) if prev_norm else None
+            pred: dict[str, Any] = {"valid": False, "reason": "research_dir_not_provided"}
+            dump_p: Path | None = None
             if rdir_norm:
                 dump_p = ws_p / rdir_norm / "model_dump"
                 ldg = model_check._load_existing_ledger(dump_p / "model-verification.json")
@@ -1124,6 +1208,42 @@ async def _run_modeling_helper_action(
                     if isinstance(last_r, dict) and str(last_r.get("model_sha256") or "").lower() == cand_live:
                         cur_idx = len(ldg["rounds"]) - 1
                 pred = model_check._direct_predecessor_audit_info(ldg, current_round_index=cur_idx)
+                if pred.get("valid") and prev_cand_p is None and pred.get("predecessor_candidate_path"):
+                    prev_cand_p = model_check._resolve_ws_path(ws_p, pred.get("predecessor_candidate_path"))
+
+            if prev_cand_p is not None:
+                cmp_res = model_check._compare_adjacent_historical_cells(
+                    prev_cand_p,
+                    cand_p,
+                    ticker=tk,
+                    expected_prev_sha=pred.get("predecessor_model_sha256") if pred.get("valid") else None,
+                    expected_cur_sha=want_sha,
+                )
+                hist_info = {
+                    "ok": bool(cmp_res.get("ok")),
+                    "touched_historical": bool(cmp_res.get("historical_changed")),
+                    "cells": list(cmp_res.get("changed_cells") or []),
+                    "unrecognized_columns": list(cmp_res.get("unrecognized_columns") or []),
+                    "reason": cmp_res.get("reason"),
+                }
+            elif cm_norm:
+                hist_info = model_check._inspect_coord_map_historical_edits(
+                    cand_p,
+                    ws_p / cm_norm,
+                    ticker=tk,
+                    expected_candidate_sha=want_sha,
+                )
+            else:
+                hist_info = {
+                    "ok": False,
+                    "touched_historical": True,
+                    "cells": ["<prev_candidate_missing>"],
+                    "unrecognized_columns": [],
+                    "reason": "prev_candidate_missing",
+                }
+
+            reuse_reason = hist_info.get("reason")
+            if dump_p is not None:
                 if pred.get("valid"):
                     prior_audit_sha = pred["evidence_model_sha256"]
                     pred_model_sha = pred["predecessor_model_sha256"]
@@ -1164,58 +1284,18 @@ async def _run_modeling_helper_action(
             return {"ok": False, "errors": ["missing model-audit.json or model-audit.md"]}
         try:
             adoc = json.loads(aj_txt)
-            if not isinstance(adoc, dict):
-                raise ValueError("model-audit.json root must be object")
         except Exception as exc:
             return {"ok": False, "errors": [f"corrupt model-audit.json: {exc}"]}
-        a_sha = _valid_sha(adoc.get("model_sha256"))
-        errs: list[str] = []
-        if not a_sha:
-            errs.append("model-audit.json missing valid 64-hex model_sha256")
-        if want_sha and a_sha and a_sha != want_sha:
-            errs.append(f"model-audit.json sha ({a_sha}) != expected ({want_sha})")
-        a_counts = adoc.get("counts") or {}
-        norm_counts: dict[str, int] = {}
-        for ck in ("PASS", "FAIL", "MISSING_EVIDENCE"):
-            v = a_counts.get(ck)
-            if not isinstance(v, int) or isinstance(v, bool) or v < 0:
-                errs.append(f"model-audit.json missing integer count {ck}")
-            else:
-                norm_counts[ck] = int(v)
-        if a_sha and a_sha not in am_txt.lower():
-            errs.append(f"model-audit.md missing full model_sha256 ({a_sha})")
-        m_cnt = re.search(
-            r"PASS\s*=\s*`?(\d+)`?\s*\|\s*FAIL\s*=\s*`?(\d+)`?\s*\|\s*MISSING_EVIDENCE\s*=\s*`?(\d+)`?",
-            am_txt,
-        )
-        if not m_cnt:
-            errs.append("model-audit.md missing summary counts line")
-        elif len(norm_counts) == 3:
-            md_c = {
-                "PASS": int(m_cnt.group(1)),
-                "FAIL": int(m_cnt.group(2)),
-                "MISSING_EVIDENCE": int(m_cnt.group(3)),
-            }
-            for ck in ("PASS", "FAIL", "MISSING_EVIDENCE"):
-                if md_c[ck] != norm_counts[ck]:
-                    errs.append(f"model-audit.md count mismatch for {ck}: md={md_c[ck]} vs json={norm_counts[ck]}")
-        fail_items: list[str] = []
-        missing_items: list[str] = []
-        for it in adoc.get("items") or ():
-            if not isinstance(it, dict):
-                continue
-            brief = f"`{it.get('sheet')}!{it.get('cell')}`（{it.get('period')} {it.get('label')}）：{it.get('reason')}"
-            if it.get("verdict") == "FAIL":
-                fail_items.append(brief)
-            elif it.get("verdict") == "MISSING_EVIDENCE":
-                missing_items.append(brief)
+        model_check = _load_model_check_module()
+        v_res = model_check.validate_audit_report_payload(adoc, am_txt, expected_sha=want_sha)
         return {
-            "ok": len(errs) == 0,
-            "errors": errs,
-            "model_sha256": a_sha,
-            "counts": norm_counts if len(norm_counts) == 3 else None,
-            "fail_items": fail_items,
-            "missing_evidence_items": missing_items,
+            "ok": bool(v_res.get("ok")),
+            "errors": list(v_res.get("errors") or []),
+            "model_sha256": v_res.get("model_sha256"),
+            "counts": v_res.get("counts"),
+            "checked_count": int(v_res.get("checked_count") or 0),
+            "fail_items": list(v_res.get("fail_items") or []),
+            "missing_evidence_items": list(v_res.get("missing_evidence_items") or []),
         }
 
     if action == "verify_review_attachments":
@@ -1232,27 +1312,8 @@ async def _run_modeling_helper_action(
                 stale_or_missing.append({"path": norm_p, "reason": "missing"})
                 continue
             if want_sha:
-                # Verify report belongs to the CURRENT candidate model_sha256 (full 64-hex preferred,
-                # or matching sibling .json model_sha256 for audit/consensus reports)
-                low_txt = txt.lower()
-                matched_sha = want_sha in low_txt
-                if not matched_sha and norm_p.endswith(".md"):
-                    sib_json = norm_p[:-3] + ".json"
-                    sib_txt = await _backend_read_text_opt(backend, sib_json, ws_root_raw)
-                    if sib_txt:
-                        try:
-                            sib_doc = json.loads(sib_txt)
-                            if (
-                                isinstance(sib_doc, dict)
-                                and _valid_sha(sib_doc.get("model_sha256")) == want_sha
-                                and want_sha[:12] in low_txt
-                            ):
-                                matched_sha = True
-                        except Exception:
-                            pass
-                if not matched_sha and (norm_p.endswith("model-check.md") or norm_p.endswith("model-review-pack.md")):
-                    if want_sha[:12] in low_txt:
-                        matched_sha = True
+                # Strictly parse the report's candidate SHA metadata field (never arbitrary substring!)
+                matched_sha = report_matches_candidate_sha(norm_p, txt, want_sha)
                 if not matched_sha:
                     stale_or_missing.append({"path": norm_p, "reason": "stale_model_sha256"})
                     continue

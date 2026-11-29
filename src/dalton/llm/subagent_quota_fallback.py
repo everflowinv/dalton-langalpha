@@ -163,6 +163,9 @@ async def resolve_subscription_pool_fallback(
         user_id=user_id,
     )
     pool_candidates = [c for c in pool_candidates if c not in excluded]
+    pool_whitelist: set[str] = set(pool_candidates)
+    if allowed_pool is not None:
+        pool_whitelist.update(str(m).strip() for m in allowed_pool if str(m).strip())
     if preferred_order:
         pool_set = set(pool_candidates)
         ordered: list[str] = []
@@ -182,7 +185,41 @@ async def resolve_subscription_pool_fallback(
     _acquire = acquire_fn or acquire_fallback_candidate_live
     tried_details: list[str] = []
 
+    def _is_custom_shadowed(model_key: str) -> bool:
+        if task_models is None:
+            return False
+        pref = getattr(task_models, "_model_pref", None)
+        if not isinstance(pref, dict) or not pref:
+            return False
+        try:
+            from src.server.services.llm import user_models
+
+            if user_models.custom_model(pref, model_key) is not None:
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _client_is_paid_or_custom(client: Any) -> bool:
+        if client is None:
+            return False
+        meta = getattr(client, "metadata", None)
+        if isinstance(meta, dict):
+            if meta.get("is_custom") or meta.get("custom_model") or meta.get("custom_provider"):
+                return True
+            b_val = str(meta.get("billing") or "").strip().lower()
+            if b_val and b_val not in ("oauth", "subscription"):
+                return True
+        return False
+
+    from src.dalton.llm.unattended_fallback import is_verified_system_subscription_model
+
     for cand_name in pool_candidates:
+        if _is_custom_shadowed(cand_name):
+            tried_details.append(f"{cand_name}(被同名自定义模型覆盖)")
+            continue
+
+        admission: Any = None
         if user_id or acquire_fn is not None:
             try:
                 admission = await _acquire(
@@ -193,6 +230,9 @@ async def resolve_subscription_pool_fallback(
                 )
                 if not admission.admitted:
                     tried_details.append(f"{cand_name}({admission.reason or '未通过准入'})")
+                    continue
+                if getattr(admission, "billing", "oauth") not in ("oauth", "subscription"):
+                    tried_details.append(f"{cand_name}(非 $0 订阅计费路由)")
                     continue
             except Exception as exc:
                 logger.warning(
@@ -240,20 +280,56 @@ async def resolve_subscription_pool_fallback(
                 model=None,
             )
 
+        # Codex R2 #8 fix: bind $0 admission strictly to the FINAL resolved model,
+        # credentials, and billing route (reject custom shadows & out-of-pool effort variants).
+        final_name = str(picked.name or "").strip()
+        if not final_name or final_name in excluded:
+            tried_details.append(f"{cand_name}(最终映射模型无效或已排除)")
+            continue
+        if _is_custom_shadowed(final_name) or _client_is_paid_or_custom(picked.client):
+            tried_details.append(f"{final_name}(命中自定义或付费计费路由)")
+            continue
+        if final_name not in pool_whitelist or not is_verified_system_subscription_model(final_name):
+            tried_details.append(f"{cand_name}->{final_name}(不在 $0 订阅白名单内)")
+            continue
+        client_cat = catalog_model(picked.client) if picked.client is not None else ""
+        if client_cat and client_cat != final_name:
+            if (
+                client_cat not in pool_whitelist
+                or _is_custom_shadowed(client_cat)
+                or not is_verified_system_subscription_model(client_cat)
+            ):
+                tried_details.append(f"{final_name}/{client_cat}(客户端实际模型不在 $0 白名单内)")
+                continue
+        if final_name != cand_name and (user_id or acquire_fn is not None):
+            try:
+                final_adm = await _acquire(
+                    subject_user_id=str(user_id or ""),
+                    candidate_model=final_name,
+                    allowed_pool=allowed_pool,
+                    availability_fn=availability_fn,
+                )
+                if not final_adm.admitted or getattr(final_adm, "billing", "oauth") not in ("oauth", "subscription"):
+                    tried_details.append(f"{final_name}(最终变体未通过 $0 准入)")
+                    continue
+            except Exception:
+                tried_details.append(f"{final_name}(最终变体准入异常)")
+                continue
+
         cand_cooldown = await check_oauth_quota_cooldown(
             picked.client,
-            model_name=picked.name,
+            model_name=final_name,
             user_id=user_id,
         )
         if cand_cooldown:
-            tried_details.append(f"{picked.name}(额度冷却中)")
+            tried_details.append(f"{final_name}(额度冷却中)")
             continue
 
         logger.warning(
             "[SubagentQuotaFallback] Switching subagent to $0 subscription pool model",
             subagent_type=subagent_type,
             from_model=failed_name or "default",
-            to_model=picked.name,
+            to_model=final_name,
         )
         return picked, ""
 

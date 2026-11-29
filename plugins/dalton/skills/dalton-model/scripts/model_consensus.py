@@ -999,8 +999,25 @@ def _extract_house_values_from_model(
         "unit_text_present": False,
         "currency": None,
         "accounting_basis": "GAAP",
-        "share_basis": "ordinary",
+        "share_basis": None,
     }
+
+    # Inspect target sheet header rows (rows 1..4) for explicit share basis (e.g. "except per ADS data" / "per share")
+    sheet_header_text = ""
+    if target_sheet:
+        wb_hdr = openpyxl.load_workbook(model_path, data_only=True)
+        try:
+            if target_sheet in wb_hdr.sheetnames:
+                ws_h = wb_hdr[target_sheet]
+                hdr_parts: list[str] = []
+                for rh in range(1, min(5, ws_h.max_row + 1)):
+                    for ch in range(1, min(10, ws_h.max_column + 1)):
+                        hv = ws_h.cell(rh, ch).value
+                        if isinstance(hv, str) and hv.strip():
+                            hdr_parts.append(hv.strip())
+                sheet_header_text = " ".join(hdr_parts)
+        finally:
+            wb_hdr.close()
 
     if target_sheet and target_sheet in fp["sheets"]:
         sh_data = fp["sheets"][target_sheet]
@@ -1021,6 +1038,11 @@ def _extract_house_values_from_model(
         elif "元" in unit_text:
             model_basis["currency"] = "RMB"
 
+        header_combined = f"{unit_text} {sheet_header_text}"
+        sheet_share_basis = _detect_explicit_share_basis_text(header_combined)
+        if sheet_share_basis in ("ads", "ordinary"):
+            model_basis["share_basis"] = sheet_share_basis
+
         anchors = sh_data.get("semantic_anchors") or {}
         anchor_rows: dict[str, int | None] = {
             "total_revenue": anchors.get("total_revenue_row"),
@@ -1032,36 +1054,39 @@ def _extract_house_values_from_model(
         eps_row_idx = anchors.get("eps_row")
         if eps_row_idx is not None:
             eps_lbl = str((lim.get(str(eps_row_idx)) or {}).get("label") or "").strip()
-            eps_lbl_low = eps_lbl.lower()
-            if any(tok in eps_lbl_low for tok in ("ads", "epads", "每ads", "每 ads")):
-                model_basis["share_basis"] = "ads"
+            eps_row_sb = _detect_explicit_share_basis_text(eps_lbl) or sheet_share_basis
+            if eps_row_sb in ("ads", "ordinary") and model_basis["share_basis"] is None:
+                model_basis["share_basis"] = eps_row_sb
             eps_dil = _detect_eps_dilution(eps_lbl)
-            if eps_dil in ("diluted", "both"):
+            if eps_dil in ("diluted", "both") and eps_row_sb in ("ads", "ordinary"):
                 anchor_rows["diluted_eps"] = int(eps_row_idx)
         for row_s, rmeta in lim.items():
             lbl = str(rmeta.get("label") or "").strip()
             if not lbl:
                 continue
             r_idx = int(row_s)
-            low_lbl = lbl.lower()
             is_eps_row = _is_eps_metric("", lbl)
             if is_eps_row:
                 dil = _detect_eps_dilution(lbl)
-                is_ads = any(tok in low_lbl for tok in ("epads", "per ads", "每ads", "每 ads", "ads"))
-                sb_suffix = "ads" if is_ads else "ordinary"
+                row_sb = _detect_explicit_share_basis_text(lbl) or sheet_share_basis or "unspecified"
+                if row_sb in ("ads", "ordinary") and model_basis["share_basis"] is None:
+                    model_basis["share_basis"] = row_sb
                 if dil == "diluted":
-                    anchor_rows.setdefault(f"diluted_eps_{sb_suffix}", r_idx)
-                    anchor_rows.setdefault("diluted_eps", r_idx)
+                    anchor_rows.setdefault(f"diluted_eps_{row_sb}", r_idx)
+                    if row_sb in ("ads", "ordinary"):
+                        anchor_rows.setdefault("diluted_eps", r_idx)
                 elif dil == "basic":
-                    anchor_rows.setdefault(f"basic_eps_{sb_suffix}", r_idx)
-                    anchor_rows.setdefault("basic_eps", r_idx)
+                    anchor_rows.setdefault(f"basic_eps_{row_sb}", r_idx)
+                    if row_sb in ("ads", "ordinary"):
+                        anchor_rows.setdefault("basic_eps", r_idx)
                 elif dil == "both":
-                    anchor_rows.setdefault(f"diluted_eps_{sb_suffix}", r_idx)
-                    anchor_rows.setdefault(f"basic_eps_{sb_suffix}", r_idx)
-                    anchor_rows.setdefault("diluted_eps", r_idx)
-                    anchor_rows.setdefault("basic_eps", r_idx)
+                    anchor_rows.setdefault(f"diluted_eps_{row_sb}", r_idx)
+                    anchor_rows.setdefault(f"basic_eps_{row_sb}", r_idx)
+                    if row_sb in ("ads", "ordinary"):
+                        anchor_rows.setdefault("diluted_eps", r_idx)
+                        anchor_rows.setdefault("basic_eps", r_idx)
                 else:
-                    anchor_rows.setdefault(f"eps_{sb_suffix}_unspecified", r_idx)
+                    anchor_rows.setdefault(f"eps_{row_sb}_unspecified", r_idx)
             else:
                 r_mkey = _normalize_metric_key(lbl)
                 if r_mkey and r_mkey not in anchor_rows:
@@ -1152,12 +1177,42 @@ def _is_monetary_amount_metric(mkey: str, cat: str) -> bool:
     return cat in ("revenue", "segment_revenue", "profit_eps")
 
 
+_EPS_ADS_RE = re.compile(
+    r"(?:epads|per[\s_-]*ads|\bads\b|\badr\b|每\s*ads)",
+    re.IGNORECASE,
+)
+_EPS_ORDINARY_RE = re.compile(
+    r"(?:per[\s_-]*(?:ordinary[\s_-]*|common[\s_-]*)?share|\bordinary\b|每普通股|每\s*普通股|每股(?!(?:\s*ads)))",
+    re.IGNORECASE,
+)
+
+
+def _detect_explicit_share_basis_text(text: str) -> str | None:
+    """Return ``'ads'`` or ``'ordinary'`` ONLY when explicitly declared (using word boundaries)."""
+    s = str(text or "").strip()
+    if not s:
+        return None
+    has_ads = bool(_EPS_ADS_RE.search(s))
+    has_ord = bool(_EPS_ORDINARY_RE.search(s))
+    if has_ads and has_ord:
+        return None
+    if has_ads:
+        return "ads"
+    if has_ord:
+        return "ordinary"
+    return None
+
+
 def _is_eps_metric(mkey: str, label: str = "") -> bool:
     low = f"{mkey} {label}".lower()
     return any(tok in low for tok in ("eps", "epads", "per share", "per ads", "每股收益", "每股盈利", "每ads", "每 ads"))
 
 
-def _detect_eps_dilution(label: str = "", item_obj: dict[str, Any] | None = None) -> str:
+def _detect_eps_dilution(
+    label: str = "",
+    item_obj: dict[str, Any] | None = None,
+    c_basis: dict[str, Any] | None = None,
+) -> str:
     """Return ``'basic'``, ``'diluted'``, ``'both'``, or ``'unspecified'`` for an EPS label/item."""
     parts = [str(label or "")]
     if isinstance(item_obj, dict):
@@ -1169,8 +1224,11 @@ def _detect_eps_dilution(label: str = "", item_obj: dict[str, Any] | None = None
                 item_obj.get("metric"),
                 item_obj.get("label"),
                 (item_obj.get("basis") or {}).get("eps_type") if isinstance(item_obj.get("basis"), dict) else None,
+                (item_obj.get("basis") or {}).get("dilution") if isinstance(item_obj.get("basis"), dict) else None,
             )
         )
+    if isinstance(c_basis, dict):
+        parts.extend(str(x or "") for x in (c_basis.get("eps_type"), c_basis.get("dilution")))
     low = " ".join(parts).lower()
     has_basic = ("basic" in low) or ("基本" in low)
     has_diluted = ("diluted" in low) or ("稀释" in low) or ("摊薄" in low)
@@ -1188,8 +1246,8 @@ def _detect_eps_share_basis(
     item_obj: dict[str, Any],
     c_basis: dict[str, Any],
     model_basis: dict[str, Any],
-) -> tuple[str, str]:
-    """Return ``(share_basis_code, unit_zh)`` where code is ``'ads'`` or ``'ordinary'`` and unit_zh is ``'每 ADS'`` or ``'每股'``."""
+) -> tuple[str | None, str | None]:
+    """Return ``(share_basis_code, unit_zh)`` ONLY when explicitly declared; never guesses ``'ordinary'``."""
     raw_fields = " ".join(
         str(x or "")
         for x in (
@@ -1199,15 +1257,21 @@ def _detect_eps_share_basis(
             (item_obj.get("basis") or {}).get("share_basis") if isinstance(item_obj.get("basis"), dict) else None,
             metric_lbl,
         )
-    ).lower()
-    if any(tok in raw_fields for tok in ("ads", "epads", "每ads", "每 ads")):
+    )
+    explicit_item = _detect_explicit_share_basis_text(raw_fields)
+    if explicit_item == "ads":
         return "ads", "每 ADS"
-    if any(tok in raw_fields for tok in ("ordinary", "per share", "per_share", "每普通股", "每股")):
+    if explicit_item == "ordinary":
         return "ordinary", "每股"
-    top_sb = str(c_basis.get("share_basis") or model_basis.get("share_basis") or "ordinary").strip().lower()
-    if "ads" in top_sb:
+    # Fall back ONLY to explicit consensus-level share_basis (never silently guess "ordinary")
+    top_sb = _detect_explicit_share_basis_text(str(c_basis.get("share_basis") or ""))
+    if top_sb == "ads":
         return "ads", "每 ADS"
-    return "ordinary", "每股"
+    if top_sb == "ordinary":
+        return "ordinary", "每股"
+    # When consensus didn't state share_basis at all, still preserve None so missing_evidence triggers
+    _ = model_basis
+    return None, None
 
 
 def _format_eps_metric_with_unit(metric_lbl: str, unit_zh: str) -> str:
@@ -1241,7 +1305,9 @@ def _format_item_unit(
     ).strip()
     if _is_eps_metric(mkey, metric_lbl):
         sb_code, unit_zh = _detect_eps_share_basis(metric_lbl, item_obj, c_basis, model_basis)
-        return (f"{curr}/{unit_zh}" if curr else unit_zh), sb_code
+        if unit_zh:
+            return (f"{curr}/{unit_zh}" if curr else unit_zh), sb_code
+        return (curr or "EPS(口径未明)"), None
     if cat == "opex_ratio" or any(tok in mkey for tok in ("margin", "ratio", "rate", "pct")):
         return "%", None
     u_txt = str(model_basis.get("unit_text") or item_obj.get("unit_text") or item_obj.get("unit") or "").strip()
@@ -1303,7 +1369,8 @@ def compute_consensus_diff(
         json_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         md_out.write_text(
             f"# Consensus Diff ({ticker.upper()})\n\n"
-            f"- Model: `{mpath.name}` (`{model_sha[:12]}`)\n"
+            f"- **Model**: `{mpath.name}` (`sha256: {model_sha}`)\n"
+            f"- **model_sha256**: `{model_sha}`\n"
             "- Status: `missing_evidence` (no public consensus data available)\n",
             encoding="utf-8",
         )
@@ -1462,33 +1529,37 @@ def compute_consensus_diff(
         p_norm = p_parsed.get("normalized", p_up).upper()
         p_kind = str(p_parsed.get("kind") or ("quarter" if "Q" in p_up else "annual"))
 
-        eps_dilution: str | None = _detect_eps_dilution(metric_lbl, item) if is_eps else None
+        eps_dilution: str | None = _detect_eps_dilution(metric_lbl, item, c_basis) if is_eps else None
         eps_lookup_key = mkey
         eps_matched_exact_row = False
-        if is_eps and eps_sb in ("ads", "ordinary"):
-            if eps_dilution == "basic":
+        eps_dimension_warnings: list[str] = []
+        if is_eps:
+            # Strict 2D EPS matching (Codex R2 #12): require explicit evidence on BOTH
+            # (basic vs diluted) AND (ordinary vs ADS) before pulling from workbook; never guess!
+            if eps_dilution not in ("basic", "diluted", "both"):
+                h_entry = None
+                eps_dimension_warnings.append(
+                    f"eps dilution basis unspecified for {period} ({metric_lbl!r}): basic/diluted required"
+                )
+            elif eps_sb not in ("ads", "ordinary"):
+                h_entry = None
+                eps_dimension_warnings.append(
+                    f"eps share basis unspecified for {period} ({metric_lbl!r}): ordinary/ads required"
+                )
+            elif eps_dilution == "basic":
                 eps_lookup_key = f"basic_eps_{eps_sb}"
                 h_entry = house_map.get((p_up, eps_lookup_key)) or house_map.get((p_norm, eps_lookup_key))
             elif eps_dilution == "diluted":
                 eps_lookup_key = f"diluted_eps_{eps_sb}"
                 h_entry = house_map.get((p_up, eps_lookup_key)) or house_map.get((p_norm, eps_lookup_key))
-            elif eps_dilution == "both":
+            else:
+                # eps_dilution == "both"
                 eps_lookup_key = f"diluted_eps_{eps_sb}"
                 h_entry = (
                     house_map.get((p_up, f"diluted_eps_{eps_sb}"))
                     or house_map.get((p_norm, f"diluted_eps_{eps_sb}"))
                     or house_map.get((p_up, f"basic_eps_{eps_sb}"))
                     or house_map.get((p_norm, f"basic_eps_{eps_sb}"))
-                )
-            else:
-                # Unspecified dilution in consensus item: match diluted or unspecified row of the SAME share_basis,
-                # NEVER silently substitute a Basic EPS row for unspecified/diluted consensus.
-                eps_lookup_key = f"diluted_eps_{eps_sb}"
-                h_entry = (
-                    house_map.get((p_up, f"diluted_eps_{eps_sb}"))
-                    or house_map.get((p_norm, f"diluted_eps_{eps_sb}"))
-                    or house_map.get((p_up, f"eps_{eps_sb}_unspecified"))
-                    or house_map.get((p_norm, f"eps_{eps_sb}_unspecified"))
                 )
             eps_matched_exact_row = h_entry is not None
         else:
@@ -1503,30 +1574,36 @@ def compute_consensus_diff(
         )
 
         # For EPS items, require matching BOTH (basic vs diluted) AND (ordinary vs ADS) dimensions
-        # when pulling from workbook; if no same-basis/same-dilution row exists, record missing_evidence.
+        # when pulling from workbook; if either dimension is missing/conflicting, record missing_evidence.
         item_for_basis = dict(item)
         if is_eps and eps_sb and item_for_basis.get("share_basis") is None:
             item_for_basis["share_basis"] = eps_sb
         item_warns, cons_f, scale_factor = _item_basis_and_scale(item_for_basis, mkey, cat, house_val, cons_raw_f)
-        if is_eps and eps_sb:
-            if eps_matched_exact_row:
-                # Workbook contains a dedicated row matching BOTH dilution and share_basis
-                item_warns = [w for w in item_warns if not w.startswith("share_basis mismatch")]
-            elif item.get("house") is not None:
-                # Explicit item-level house & consensus supplied in the same declared share_basis
-                item_sb_explicit = bool(
-                    item.get("share_basis")
-                    or (isinstance(item.get("basis"), dict) and item["basis"].get("share_basis"))
-                    or any(tok in str(item.get("unit") or item.get("unit_text") or metric_lbl).lower() for tok in ("ads", "epads", "per share", "每股", "每ads", "每 ads"))
-                )
-                if item_sb_explicit:
+        if is_eps:
+            if eps_dimension_warnings and item.get("house") is None:
+                item_warns.extend(eps_dimension_warnings)
+            elif eps_sb in ("ads", "ordinary"):
+                if eps_matched_exact_row:
+                    # Workbook contains a dedicated row matching BOTH dilution and share_basis
                     item_warns = [w for w in item_warns if not w.startswith("share_basis mismatch")]
-            else:
-                # No explicit house and no matching same-(dilution, share_basis) row in workbook -> missing_evidence
-                dil_desc = eps_dilution or "unspecified"
-                item_warns.append(
-                    f"eps basis missing in workbook: no matching ({dil_desc}, {eps_sb}) EPS row for {period}"
-                )
+                elif item.get("house") is not None:
+                    # Explicit item-level house & consensus supplied in the same declared share_basis
+                    item_sb_explicit = bool(
+                        item.get("share_basis")
+                        or (isinstance(item.get("basis"), dict) and item["basis"].get("share_basis"))
+                        or _detect_explicit_share_basis_text(
+                            str(item.get("unit") or item.get("unit_text") or metric_lbl)
+                        )
+                    )
+                    if item_sb_explicit:
+                        item_warns = [w for w in item_warns if not w.startswith("share_basis mismatch")]
+                else:
+                    dil_desc = eps_dilution or "unspecified"
+                    item_warns.append(
+                        f"eps basis missing in workbook: no matching ({dil_desc}, {eps_sb}) EPS row for {period}"
+                    )
+            elif item.get("house") is None:
+                item_warns.append(f"eps share basis unspecified for {period}")
 
         cons_margin = item.get("consensus_margin")
         if cons_margin is None and h_entry and h_entry.get("revenue") and mkey in ("operating_income", "net_income"):
@@ -1715,6 +1792,7 @@ def compute_consensus_diff(
         f"# House vs Consensus Diff ({ticker.strip().upper()})",
         "",
         f"- **Model**: `{mpath.name}` (`sha256: {model_sha}`)",
+        f"- **model_sha256**: `{model_sha}`",
         f"- **Basis alignment**: {'ALIGNED' if not basis_warnings and unaligned_count == 0 else 'UNALIGNED (missing_evidence): ' + '; '.join(basis_warnings or ['item-level basis mismatch'])}",
         f"- **Exceeds threshold**: {exceeds_count} | **Missing rationale**: {missing_rationale_count} | **Unaligned (missing_evidence)**: {unaligned_count}",
     ]
