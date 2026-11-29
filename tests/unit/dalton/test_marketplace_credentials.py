@@ -895,3 +895,291 @@ async def test_legacy_signed_archive_relative_plugin_recognized_updated_and_proj
     assert old_sig not in (updated_direct.source_ref or "")
     assert cur_sig not in (updated_direct.source_ref or "")
     assert fetched_urls == [cur_archive_signed]
+
+
+@pytest.mark.asyncio
+async def test_fetch_plugin_source_strips_unencoded_comma_location_in_real_http11_debug_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Real HTTP/1.1 transport (httpcore2.AsyncConnectionPool + AsyncHTTPTransport) at DEBUG level
+    strips the entire Location response header query & fragment even when unencoded commas or quotes
+    appear inside the redirect URL."""
+    import httpcore2
+    import httpx2
+
+    from src.config import logging_config
+    from src.dalton.deployment_credentials.http_log_filter import (
+        HTTP_CLIENT_LOGGER_NAMES,
+        install_http_log_sanitizers,
+    )
+
+    hop0_p1 = "HOP0_SIG_HEAD_111"
+    hop0_p2 = "HOP0_SIG_TAIL_222"
+    hop0_frag = "HOP0_FRAG_333"
+    redir_p1 = "REDIR_SIG_HEAD_444"
+    redir_p2 = "REDIR_SIG_AFTER_COMMA_555"
+    redir_tok = "REDIR_SECRET_TOKEN_666"
+    redir_frag1 = "REDIR_FRAG_A_777"
+    redir_frag2 = "REDIR_FRAG_B_888"
+
+    raw_responses = [
+        (
+            b"HTTP/1.1 302 Found\r\n"
+            b"Location: https://storage.example.com/signed/bundle.tar.gz"
+            + f"?X-Amz-Signature={redir_p1},{redir_p2}&token={redir_tok}#{redir_frag1},{redir_frag2}".encode()
+            + b"\r\nContent-Length: 0\r\n\r\n"
+        ),
+        (
+            b"HTTP/1.1 302 Found\r\n"
+            b"Location: https://mirror.example.com/signed/final.tar.gz"
+            + f"?sig=a'b,{redir_p2}&token={redir_tok}#{redir_frag2}".encode()
+            + b"\r\nContent-Length: 0\r\n\r\n"
+        ),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nPK\x03\x04real-http11!",
+    ]
+
+    class _MemoryHTTP11Stream(httpcore2.AsyncNetworkStream):
+        def __init__(self, payload: bytes) -> None:
+            self._chunks = [payload]
+
+        async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+            _ = (max_bytes, timeout)
+            return self._chunks.pop(0) if self._chunks else b""
+
+        async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+            _ = (buffer, timeout)
+
+        async def aclose(self) -> None:
+            return None
+
+        async def start_tls(
+            self,
+            ssl_context: Any,
+            server_hostname: str | None = None,
+            timeout: float | None = None,
+        ) -> httpcore2.AsyncNetworkStream:
+            _ = (ssl_context, server_hostname, timeout)
+            return self
+
+        def get_extra_info(self, info: str) -> Any:
+            _ = info
+            return None
+
+    class _MemoryNetworkBackend(httpcore2.AsyncNetworkBackend):
+        async def connect_tcp(
+            self,
+            host: str,
+            port: int,
+            timeout: float | None = None,
+            local_address: str | None = None,
+            socket_options: Any = None,
+        ) -> httpcore2.AsyncNetworkStream:
+            _ = (host, port, timeout, local_address, socket_options)
+            return _MemoryHTTP11Stream(raw_responses.pop(0))
+
+    async def _fake_pin(url: str) -> str:
+        return url
+
+    def _real_http11_client(target: Any, *, max_bytes: int) -> httpx2.AsyncClient:
+        _ = (target, max_bytes)
+        transport = httpx2.AsyncHTTPTransport()
+        transport._pool = httpcore2.AsyncConnectionPool(
+            network_backend=_MemoryNetworkBackend(),
+        )
+        return httpx2.AsyncClient(
+            transport=transport,
+            follow_redirects=False,
+            trust_env=False,
+        )
+
+    monkeypatch.setattr(
+        plugin_fetch,
+        "pin_public_url",
+        create_autospec(plugin_fetch.pin_public_url, side_effect=_fake_pin),
+    )
+    monkeypatch.setattr(
+        plugin_fetch,
+        "pinned_stream_client",
+        create_autospec(plugin_fetch.pinned_stream_client, side_effect=_real_http11_client),
+    )
+    monkeypatch.setattr(
+        logging_config,
+        "get_module_log_levels",
+        create_autospec(
+            logging_config.get_module_log_levels,
+            return_value={"httpx2": "INFO", "httpcore2": "DEBUG", "httpcore2.http11": "DEBUG"},
+        ),
+    )
+    logging_config.configure_logging(force=True)
+    root_logger = logging.getLogger()
+    if caplog.handler not in root_logger.handlers:
+        root_logger.addHandler(caplog.handler)
+    install_http_log_sanitizers()
+    for logger_name in HTTP_CLIENT_LOGGER_NAMES:
+        assert logging.getLogger(logger_name).filters
+
+    signed_hop0 = (
+        "https://cdn.example.com/hop0/catalog.tar.gz"
+        f"?X-Amz-Signature={hop0_p1},{hop0_p2}#{hop0_frag}"
+    )
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        raw_out, _subdir = await plugin_fetch.fetch_plugin_source(
+            signed_hop0,
+            listed=True,
+            marketplace=dc_snapshot.MarketplaceCredentialSnapshot(
+                revision=15, url=signed_hop0, token=""
+            ),
+        )
+
+    assert raw_out == b"PK\x03\x04real-http11!"
+    http11_lines = [r.getMessage() for r in caplog.records if r.name == "httpcore2.http11"]
+    assert any(
+        "receive_response_headers.complete" in line
+        and "https://storage.example.com/signed/bundle.tar.gz" in line
+        for line in http11_lines
+    )
+    assert any(
+        "receive_response_headers.complete" in line
+        and "https://mirror.example.com/signed/final.tar.gz" in line
+        for line in http11_lines
+    )
+    for forbidden in (
+        hop0_p1,
+        hop0_p2,
+        hop0_frag,
+        redir_p1,
+        redir_p2,
+        redir_tok,
+        redir_frag1,
+        redir_frag2,
+        "X-Amz-Signature",
+        "token=",
+    ):
+        assert forbidden not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_direct_archive_query_selector_projects_do_not_collide_on_update_or_matching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two direct-link archive projects sharing host, path, and plugin subdir but distinguished
+    only by query parameter must not compare equal or pass update validation, while public
+    PluginInfo responses remain sanitized."""
+    import io
+    import json
+    import zipfile
+
+    from src.server.models.plugin import plugin_row_to_info
+    from src.server.services.plugins.errors import PluginRefused
+
+    url_alpha = "https://artifacts.example.com/download.tar.gz?project=alpha#subdir=plugins/shared"
+    url_beta = "https://artifacts.example.com/download.tar.gz?project=beta#subdir=plugins/shared"
+
+    # 1. Ordinary direct-link archives retain query params in package_site()
+    dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(1, {}))
+    site_alpha = plugin_fetch.package_site(url_alpha)
+    site_beta = plugin_fetch.package_site(url_beta)
+    assert site_alpha is not None and site_beta is not None
+    assert site_alpha.place != site_beta.place
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "marketplace.json",
+            json.dumps(
+                {
+                    "name": "alpha-catalog",
+                    "plugins": [{"name": "shared", "source": "./plugins/shared"}],
+                }
+            ),
+        )
+        zf.writestr("plugins/shared/plugin.json", json.dumps({"name": "shared", "version": "1.0.0"}))
+    archive_bytes = buf.getvalue()
+
+    fake_redis = _InMemoryCacheClient()
+    monkeypatch.setattr(
+        plugin_marketplace,
+        "get_cache_client",
+        create_autospec(plugin_marketplace.get_cache_client, return_value=fake_redis),
+    )
+
+    fetched_urls: list[str] = []
+
+    async def _ok_pin(url: str) -> str:
+        return url
+
+    @asynccontextmanager
+    async def _ok_stream_client(target: Any, *, max_bytes: int):
+        _ = (target, max_bytes)
+
+        async def _get(url: str, headers: dict[str, str] | None = None) -> httpx.Response:
+            _ = headers
+            fetched_urls.append(url)
+            return httpx.Response(200, content=archive_bytes)
+
+        fake_http = create_autospec(httpx.AsyncClient, instance=True)
+        fake_http.get.side_effect = _get
+        yield fake_http
+
+    monkeypatch.setattr(
+        plugin_fetch,
+        "pin_public_url",
+        create_autospec(plugin_fetch.pin_public_url, side_effect=_ok_pin),
+    )
+    monkeypatch.setattr(
+        plugin_fetch,
+        "pinned_stream_client",
+        create_autospec(plugin_fetch.pinned_stream_client, side_effect=_ok_stream_client),
+    )
+
+    # 2. Updating a plugin installed from project=alpha with project=beta is refused (zero fetches)
+    with pytest.raises(PluginRefused) as refused_exc:
+        await plugin_source.resolve_update_source(url_alpha, url_beta)
+    assert refused_exc.value.code == "plugin_source_mismatch"
+    assert fetched_urls == []
+
+    # 3. Updating project=alpha with the same project=alpha URL succeeds and fetches the full query URL
+    same_updated = await plugin_source.resolve_update_source(url_alpha, url_alpha)
+    assert same_updated.raw == archive_bytes
+    assert same_updated.subdir == "plugins/shared"
+    assert fetched_urls == ["https://artifacts.example.com/download.tar.gz?project=alpha"]
+
+    # 4. Even when project=alpha IS configured as the active marketplace catalog archive,
+    #    a plugin installed from project=beta must NOT match or update against project=alpha's catalog!
+    fetched_urls.clear()
+    catalog_alpha_signed = (
+        "https://artifacts.example.com/download.tar.gz?project=alpha&X-Amz-Signature=ALPHA_SIG_999"
+    )
+    dc_snapshot.set_active_snapshot(
+        dc_snapshot.build_snapshot(2, {"PLUGIN_MARKETPLACE_URL": catalog_alpha_signed})
+    )
+    catalog_alpha = await plugin_marketplace.load_marketplace()
+    assert catalog_alpha is not None
+    clean_entry_url = catalog_alpha.entries[0].source_url
+    assert clean_entry_url == "https://artifacts.example.com/download.tar.gz#subdir=plugins/shared"
+
+    beta_row = {
+        "name": "shared",
+        "version": "1.0.0",
+        "manifest": {"description": "Beta shared plugin"},
+        "source_type": "git",
+        "source_ref": url_beta,
+        "content_hash": "0" * 64,
+        "enabled": True,
+    }
+    assert plugin_marketplace.installed_from(catalog_alpha, [beta_row]) == {}
+
+    fetched_urls.clear()
+    with pytest.raises(PluginRefused) as catalog_refused:
+        await plugin_source.resolve_update_source(url_beta, clean_entry_url)
+    assert catalog_refused.value.code == "plugin_source_mismatch"
+    assert fetched_urls == []
+
+    # 5. Public PluginInfo projection continues to strip query and fragment
+    info = plugin_row_to_info(beta_row)
+    assert info.source_ref == "https://artifacts.example.com/download.tar.gz"
+    assert "project=beta" not in info.model_dump_json()
+    assert "?" not in (info.source_ref or "")
+    assert "#" not in (info.source_ref or "")

@@ -552,25 +552,30 @@ class FMPClient:
                 current = await current._resolve_replacement_client()
                 continue
 
-            url = current._build_url(endpoint, version)
-            current._in_flight += 1
+            # DALTON-HOOK(deployment-credentials): bind in-flight tracking and pool cleanup to the client instance that dispatched the request; finish old finally before switching
+            request_client = current
+            url = request_client._build_url(endpoint, version)
+            rotated_before_retry = False
+            request_client._in_flight += 1
             try:
-                result = await current._request(
+                result = await request_client._request(
                     url,
                     normalized_params,
                     cache_key,
                     use_cache,
                 )
             except _ClientRotatedBeforeRetry:
-                if not current._retired:
-                    await current.retire()
-                current = await current._resolve_replacement_client()
-                continue
+                rotated_before_retry = True
             finally:
-                current._in_flight -= 1
-                if current._retired and not current._in_flight:
-                    await current.close()
-            _last_fmp_client_var.set(current)
+                request_client._in_flight -= 1
+                if request_client._retired and not request_client._in_flight:
+                    await request_client.close()
+            if rotated_before_retry:
+                if not request_client._retired:
+                    await request_client.retire()
+                current = await request_client._resolve_replacement_client()
+                continue
+            _last_fmp_client_var.set(request_client)
             return result
         raise FMPRequestError(
             "FMP client rotated repeatedly before request could start", status_code=503

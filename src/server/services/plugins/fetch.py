@@ -17,7 +17,7 @@ import logging  # DALTON-HOOK(deployment-credentials): safe hostname/type/status
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit, urlunsplit  # DALTON-HOOK(deployment-credentials): compare non-signature query params for signed catalog archive matching
 
 # The pinned stream client below is an httpx2 client, and httpx2's exception
 # tree is unrelated to httpx's — catching the wrong one lets every connect
@@ -317,11 +317,7 @@ def package_site(url: object) -> PackageSite | None:
                 None if source.ref in (None, "HEAD") else source.ref,
             )
         if isinstance(source, ArchiveRef):
-            # DALTON-HOOK(deployment-credentials): identify archive sites without query/fragment/userinfo while preserving subdir
-            return PackageSite(
-                (strip_url_query_and_fragment(source.url), _check_subdir(source.subdir)),
-                None,
-            )
+            return PackageSite((source.url, _check_subdir(source.subdir)), None)
     except ValueError:
         pass
     return None
@@ -439,12 +435,67 @@ def in_signed_catalog_archive(url: str, *, marketplace: object | None = None) ->
     return _signed_catalog_archive_url(url, marketplace=marketplace) is not None
 
 
+# DALTON-HOOK(deployment-credentials): query parameter prefixes/names used by presigned archive URLs
+_SIGNATURE_QUERY_PARAM_PREFIXES = (
+    "x-amz-",
+    "x-goog-",
+    "x-oss-",
+    "x-cos-",
+    "q-",
+)
+_SIGNATURE_QUERY_PARAM_NAMES = frozenset(
+    {
+        "signature",
+        "sig",
+        "expires",
+        "expiry",
+        "exp",
+        "token",
+        "access_token",
+        "auth",
+        "key",
+        "key-pair-id",
+        "policy",
+        "awsaccesskeyid",
+        "googleaccessid",
+        "ossaccesskeyid",
+        "sv",
+        "ss",
+        "srt",
+        "sp",
+        "se",
+        "st",
+        "spr",
+        "sr",
+        "rsct",
+        "rscd",
+        "response-content-disposition",
+        "response-content-type",
+    }
+)
+
+
+def _is_signature_query_param(name: str) -> bool:
+    low = name.lower()
+    return low in _SIGNATURE_QUERY_PARAM_NAMES or low.startswith(
+        _SIGNATURE_QUERY_PARAM_PREFIXES
+    )
+
+
+def _non_signature_query_items(query: str) -> list[tuple[str, str]]:
+    return sorted(
+        (k, v)
+        for k, v in parse_qsl(query, keep_blank_values=True)
+        if not _is_signature_query_param(k)
+    )
+
+
 def canonical_catalog_archive_ref(
     url: str, *, marketplace: object | None = None
 ) -> str | None:
     """Return the query-free archive ref (preserving ``#subdir=``) when ``url``
     points to the configured legacy signed catalog archive."""
-    # DALTON-HOOK(deployment-credentials): canonicalize legacy signed catalog archive refs for updates
+    # DALTON-HOOK(deployment-credentials): canonicalize legacy signed catalog archive refs for updates without conflating non-signature query selectors
     mp_cfg = _active_marketplace_snapshot(marketplace)
     mp_raw = mp_cfg.url.strip()
     if not mp_raw:
@@ -460,6 +511,12 @@ def canonical_catalog_archive_ref(
         return None
     clean_base = strip_url_query_and_fragment(url)
     if clean_base.lower() != strip_url_query_and_fragment(mp_raw).lower():
+        return None
+    req_parts = urlsplit(url.strip())
+    if req_parts.query and (
+        _non_signature_query_items(req_parts.query)
+        != _non_signature_query_items(mp_parts.query)
+    ):
         return None
     try:
         subdir = _check_subdir(req_source.subdir)

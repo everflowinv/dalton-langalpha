@@ -53,6 +53,7 @@ from src.server.services.plugins.discover import (
 from src.server.services.plugins.errors import PluginAmbiguous, PluginFatal
 from src.server.services.plugins.extension import NAMESPACE
 from src.server.services.plugins.fetch import (
+    canonical_catalog_archive_ref,  # DALTON-HOOK(deployment-credentials): match legacy signed archive installs only for the active catalog archive
     compose_subdir_url,
     compose_tree_url,
     fetch_plugin_source,
@@ -539,8 +540,16 @@ def installed_from(
     for row in plugins:
         if row.get("source_type") != "git":
             continue
-        if (site := package_site(row.get("source_ref"))) is not None:
+        raw_ref = row.get("source_ref")
+        if (site := package_site(raw_ref)) is not None:
             by_place.setdefault(site.place, (site, row))
+        # DALTON-HOOK(deployment-credentials): only match query-stripped archive identity when confirmed to belong to the current catalog archive
+        if (
+            isinstance(raw_ref, str)
+            and (canon := canonical_catalog_archive_ref(raw_ref)) is not None
+            and (canon_site := package_site(canon)) is not None
+        ):
+            by_place.setdefault(canon_site.place, (canon_site, row))
     out: dict[str, Installed] = {}
     for entry in catalog.entries:
         site = package_site(entry.source_url)

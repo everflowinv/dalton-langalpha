@@ -1341,3 +1341,435 @@ async def test_analyst_data_merged_cache_rejects_cross_client_fmp_fallback_and_c
     assert [g.company for g in resp_same.grades] == ["FirmA"]
     assert f"analyst:v2:{fp_a}:AAPL" in redis_double.store
     assert f"analyst:v2:{fp_b}:AAPL" not in redis_double.store
+
+
+@pytest.mark.asyncio
+async def test_fmp_retry_backoff_rotation_a_to_b_zeros_and_closes_a_without_negative_b_inflight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a transient error triggers retry backoff and the FMP key rotates A -> B during
+    backoff, client A's in-flight count returns to 0 and its pool closes before switching to B,
+    and client B's in-flight count never drops below 0."""
+    key_a = "test-fmp-backoff-rotate-aaaa"
+    key_b = "test-fmp-backoff-rotate-bbbb"
+
+    monkeypatch.setattr(
+        fmp_mod,
+        "quota_marker_reset",
+        create_autospec(fmp_mod.quota_marker_reset, return_value=None),
+    )
+
+    # Scenario 1: Transient HTTP 503 + replace_fmp_client() during backoff
+    sent_keys_1: list[str] = []
+    observed_b_inflight_1: list[int] = []
+    client_b_holder_1: list[fmp_mod.FMPClient] = []
+    orig_async_client = httpx.AsyncClient
+    orig_sleep = asyncio.sleep
+
+    def _mock_client_1(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        _ = (args, kwargs)
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            used_key = req.headers.get("apikey", "")
+            sent_keys_1.append(used_key)
+            if used_key == key_a:
+                return httpx.Response(503, json={"message": "transient upstream 503"})
+            if client_b_holder_1:
+                observed_b_inflight_1.append(client_b_holder_1[0]._in_flight)
+            return httpx.Response(200, json=[{"symbol": "AAPL", "price": 210.0}])
+
+        return orig_async_client(transport=httpx.MockTransport(_handler))
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        create_autospec(orig_async_client, side_effect=_mock_client_1),
+    )
+
+    async def _rotate_with_replace_during_backoff(delay: float) -> None:
+        _ = delay
+        dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(2, {"FMP_API_KEY": key_b}))
+        await fmp_pkg.replace_fmp_client()
+        client_b_holder_1.append(await fmp_pkg.get_fmp_client())
+
+    monkeypatch.setattr(
+        fmp_mod.asyncio,
+        "sleep",
+        create_autospec(orig_sleep, side_effect=_rotate_with_replace_during_backoff),
+    )
+
+    await fmp_pkg.replace_fmp_client()
+    dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(1, {"FMP_API_KEY": key_a}))
+    client_a1 = await fmp_pkg.get_fmp_client()
+    rows_1 = await client_a1.get_profile("AAPL")
+
+    assert rows_1 == [{"symbol": "AAPL", "price": 210.0}]
+    assert sent_keys_1 == [key_a, key_b]
+    assert client_a1._in_flight == 0
+    assert client_a1._retired is True
+    assert client_a1._client is not None and client_a1._client.is_closed is True
+    assert len(client_b_holder_1) == 1
+    client_b1 = client_b_holder_1[0]
+    assert client_b1 is not client_a1
+    assert observed_b_inflight_1 == [1]
+    assert client_b1._in_flight == 0
+
+    # Scenario 2: Transient httpx.ConnectError + snapshot-only rotation during backoff (no replace_fmp_client yet)
+    sent_keys_2: list[str] = []
+    observed_b_inflight_2: list[int] = []
+    orig_get_fmp = fmp_pkg.get_fmp_client
+    captured_b2: list[fmp_mod.FMPClient] = []
+
+    async def _capture_get_fmp() -> fmp_mod.FMPClient:
+        cli = await orig_get_fmp()
+        if cli.api_key == key_b:
+            captured_b2.append(cli)
+        return cli
+
+    monkeypatch.setattr(
+        fmp_pkg,
+        "get_fmp_client",
+        create_autospec(orig_get_fmp, side_effect=_capture_get_fmp),
+    )
+
+    def _mock_client_2(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        _ = (args, kwargs)
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            used_key = req.headers.get("apikey", "")
+            sent_keys_2.append(used_key)
+            if used_key == key_a:
+                raise httpx.ConnectError("transient network reset", request=req)
+            if captured_b2:
+                observed_b_inflight_2.append(captured_b2[-1]._in_flight)
+            return httpx.Response(200, json=[{"symbol": "MSFT", "price": 420.0}])
+
+        return orig_async_client(transport=httpx.MockTransport(_handler))
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        create_autospec(orig_async_client, side_effect=_mock_client_2),
+    )
+
+    async def _rotate_snapshot_only_during_backoff(delay: float) -> None:
+        _ = delay
+        dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(4, {"FMP_API_KEY": key_b}))
+
+    monkeypatch.setattr(
+        fmp_mod.asyncio,
+        "sleep",
+        create_autospec(orig_sleep, side_effect=_rotate_snapshot_only_during_backoff),
+    )
+
+    await fmp_pkg.replace_fmp_client()
+    dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(3, {"FMP_API_KEY": key_a}))
+    client_a2 = await orig_get_fmp()
+    rows_2 = await client_a2.get_profile("MSFT")
+
+    assert rows_2 == [{"symbol": "MSFT", "price": 420.0}]
+    assert sent_keys_2 == [key_a, key_b]
+    assert client_a2._in_flight == 0
+    assert client_a2._retired is True
+    assert client_a2._client is not None and client_a2._client.is_closed is True
+    assert captured_b2 and captured_b2[-1] is not client_a2
+    assert observed_b_inflight_2 == [1]
+    assert captured_b2[-1]._in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_coverage_and_consensus_use_managed_fmp_client_across_wait_rotation_and_clear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Coverage profile lookup, coverage screener, and watchlist consensus all use the shared
+    deployment-managed FMP client, honoring key rotation and key clear during quota waits and
+    between multi-step consensus FMP calls."""
+    from datetime import date
+
+    from src.dalton.coverage import service as coverage_svc
+    from src.dalton.watchlist.consensus import WatchlistConsensusAdapter
+
+    key_a = "test-fmp-cov-cons-key-aaaa"
+    key_b = "test-fmp-cov-cons-key-bbbb"
+    fp_a = fmp_key_fingerprint(key_a)
+    fp_b = fmp_key_fingerprint(key_b)
+
+    sent_calls: list[tuple[str, str]] = []
+    quota_fps: list[str] = []
+    orig_async_client = httpx.AsyncClient
+
+    def _mock_transport_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        _ = (args, kwargs)
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            used_key = req.headers.get("apikey", "")
+            path = req.url.path
+            sent_calls.append((path, used_key))
+            if "company-screener" in path:
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "symbol": "NVDA",
+                            "companyName": "NVIDIA Corp",
+                            "exchangeShortName": "NASDAQ",
+                            "country": "US",
+                            "sector": "Technology",
+                            "industry": "Semiconductors",
+                            "marketCap": 3_000_000_000_000,
+                            "isActivelyTrading": True,
+                            "isEtf": False,
+                            "isFund": False,
+                        }
+                    ],
+                )
+            if "analyst-estimates" in path:
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "symbol": "AAPL",
+                            "date": "2027-09-30",
+                            "epsAvg": 8.5,
+                            "numAnalystsEps": 35,
+                        },
+                        {
+                            "symbol": "AAPL",
+                            "date": "2028-09-30",
+                            "epsAvg": 9.4,
+                            "numAnalystsEps": 32,
+                        },
+                    ],
+                )
+            if "income-statement" in path:
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "symbol": "AAPL",
+                            "date": "2026-09-30",
+                            "reportedCurrency": "USD",
+                        }
+                    ],
+                )
+            if "profile" in path:
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "symbol": "AAPL",
+                            "companyName": "Apple Inc.",
+                            "exchangeShortName": "NASDAQ",
+                            "country": "US",
+                            "sector": "Technology",
+                            "industry": "Consumer Electronics",
+                            "currency": "USD",
+                            "mktCap": 3_500_000_000_000,
+                            "isAdr": False,
+                        }
+                    ],
+                )
+            return httpx.Response(404, json={"message": "unexpected path"})
+
+        return orig_async_client(transport=httpx.MockTransport(_handler))
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        create_autospec(orig_async_client, side_effect=_mock_transport_client),
+    )
+
+    rev = 100
+    wait_action = "rotate"
+
+    async def _quota_hook(key_fp: str | None = None) -> float | None:
+        nonlocal rev
+        quota_fps.append(key_fp or "")
+        if key_fp == fp_a:
+            rev += 1
+            if wait_action == "rotate":
+                dc_snapshot.set_active_snapshot(
+                    dc_snapshot.build_snapshot(rev, {"FMP_API_KEY": key_b})
+                )
+                await fmp_pkg.replace_fmp_client()
+            elif wait_action == "clear":
+                dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(rev, {}))
+                await fmp_pkg.replace_fmp_client()
+        return None
+
+    monkeypatch.setattr(
+        fmp_mod,
+        "quota_marker_reset",
+        create_autospec(fmp_mod.quota_marker_reset, side_effect=_quota_hook),
+    )
+
+    # --- 1. coverage._lookup_via_fmp_profile: rotate during wait ---
+    wait_action = "rotate"
+    sent_calls.clear()
+    quota_fps.clear()
+    await fmp_pkg.replace_fmp_client()
+    rev += 1
+    dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(rev, {"FMP_API_KEY": key_a}))
+    profile_hit = await coverage_svc._lookup_via_fmp_profile("AAPL")
+    assert profile_hit is not None and profile_hit["ticker"] == "AAPL"
+    assert quota_fps == [fp_a, fp_b]
+    assert [k for _, k in sent_calls] == [key_b]
+
+    # --- 2. coverage._lookup_via_fmp_profile: clear during wait ---
+    wait_action = "clear"
+    sent_calls.clear()
+    quota_fps.clear()
+    await fmp_pkg.replace_fmp_client()
+    rev += 1
+    dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(rev, {"FMP_API_KEY": key_a}))
+    with pytest.raises(coverage_svc.MarketDataUnavailable) as prof_clear_exc:
+        await coverage_svc._lookup_via_fmp_profile("AAPL")
+    assert prof_clear_exc.value.provider == "fmp"
+    assert prof_clear_exc.value.status_code == 503
+    assert quota_fps == [fp_a]
+    assert sent_calls == []
+
+    # --- 3. coverage._fetch_fmp_screener_rows: rotate during wait ---
+    wait_action = "rotate"
+    sent_calls.clear()
+    quota_fps.clear()
+    await fmp_pkg.replace_fmp_client()
+    rev += 1
+    dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(rev, {"FMP_API_KEY": key_a}))
+    screener_rows = await coverage_svc._fetch_fmp_screener_rows({"country": "US", "limit": 10})
+    assert [r["symbol"] for r in screener_rows] == ["NVDA"]
+    assert quota_fps == [fp_a, fp_b]
+    assert [k for _, k in sent_calls] == [key_b]
+
+    # --- 4. coverage._fetch_fmp_screener_rows: clear during wait ---
+    wait_action = "clear"
+    sent_calls.clear()
+    quota_fps.clear()
+    await fmp_pkg.replace_fmp_client()
+    rev += 1
+    dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(rev, {"FMP_API_KEY": key_a}))
+    with pytest.raises(coverage_svc.MarketDataUnavailable) as scr_clear_exc:
+        await coverage_svc._fetch_fmp_screener_rows({"country": "US", "limit": 10})
+    assert scr_clear_exc.value.provider == "fmp"
+    assert scr_clear_exc.value.status_code == 503
+    assert quota_fps == [fp_a]
+    assert sent_calls == []
+
+    # --- 5. watchlist.consensus._fetch_from_fmp_with_rows: rotate during wait ---
+    adapter = WatchlistConsensusAdapter(today_fn=lambda: date(2026, 11, 28))
+    wait_action = "rotate"
+    sent_calls.clear()
+    quota_fps.clear()
+    await fmp_pkg.replace_fmp_client()
+    rev += 1
+    dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(rev, {"FMP_API_KEY": key_a}))
+    rec_rot, _rows_rot, _rolled_rot = await adapter._fetch_from_fmp_with_rows("AAPL")
+    assert rec_rot is not None
+    assert rec_rot.fy1_eps == 8.5
+    assert rec_rot.estimate_currency == "USD"
+    assert quota_fps[:2] == [fp_a, fp_b]
+    assert all(k == key_b for _, k in sent_calls)
+    assert len(sent_calls) == 3
+
+    # --- 6. watchlist.consensus._fetch_from_fmp_with_rows: clear during wait ---
+    wait_action = "clear"
+    sent_calls.clear()
+    quota_fps.clear()
+    await fmp_pkg.replace_fmp_client()
+    rev += 1
+    dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(rev, {"FMP_API_KEY": key_a}))
+    with pytest.raises(FMPRequestError) as cons_wait_clear_exc:
+        await adapter._fetch_from_fmp_with_rows("AAPL")
+    assert cons_wait_clear_exc.value.status_code == 503
+    assert quota_fps == [fp_a]
+    assert sent_calls == []
+
+    # --- 7. watchlist.consensus: rotate AFTER estimates, BEFORE income statement ---
+    wait_action = "noop"
+    sent_calls.clear()
+    quota_fps.clear()
+
+    def _mid_rotate_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        _ = (args, kwargs)
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            nonlocal rev
+            used_key = req.headers.get("apikey", "")
+            path = req.url.path
+            sent_calls.append((path, used_key))
+            if "analyst-estimates" in path:
+                # Rotate A -> B right after estimates return, before income-statement runs
+                rev += 1
+                dc_snapshot.set_active_snapshot(
+                    dc_snapshot.build_snapshot(rev, {"FMP_API_KEY": key_b})
+                )
+                return httpx.Response(
+                    200,
+                    json=[
+                        {"symbol": "AAPL", "date": "2027-09-30", "epsAvg": 8.5, "numAnalystsEps": 35}
+                    ],
+                )
+            if "income-statement" in path:
+                return httpx.Response(
+                    200,
+                    json=[{"symbol": "AAPL", "date": "2026-09-30", "reportedCurrency": "USD"}],
+                )
+            return httpx.Response(
+                200,
+                json=[{"symbol": "AAPL", "companyName": "Apple Inc.", "currency": "USD", "isAdr": False}],
+            )
+
+        return orig_async_client(transport=httpx.MockTransport(_handler))
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        create_autospec(orig_async_client, side_effect=_mid_rotate_client),
+    )
+    await fmp_pkg.replace_fmp_client()
+    rev += 1
+    dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(rev, {"FMP_API_KEY": key_a}))
+    client_before_mid = await fmp_pkg.get_fmp_client()
+    rec_mid, _, _ = await adapter._fetch_from_fmp_with_rows("AAPL")
+    assert rec_mid is not None and rec_mid.estimate_currency == "USD"
+    assert [k for _, k in sent_calls] == [key_a, key_b, key_b]
+    assert client_before_mid._retired is True
+    assert client_before_mid._in_flight == 0
+
+    # --- 8. watchlist.consensus: clear AFTER estimates, BEFORE income statement ---
+    sent_calls.clear()
+
+    def _mid_clear_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        _ = (args, kwargs)
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            nonlocal rev
+            used_key = req.headers.get("apikey", "")
+            path = req.url.path
+            sent_calls.append((path, used_key))
+            if "analyst-estimates" in path:
+                rev += 1
+                dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(rev, {}))
+                return httpx.Response(
+                    200,
+                    json=[
+                        {"symbol": "AAPL", "date": "2027-09-30", "epsAvg": 8.5, "numAnalystsEps": 35}
+                    ],
+                )
+            return httpx.Response(200, json=[{"reportedCurrency": "SHOULD_NOT_SEND"}])
+
+        return orig_async_client(transport=httpx.MockTransport(_handler))
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        create_autospec(orig_async_client, side_effect=_mid_clear_client),
+    )
+    await fmp_pkg.replace_fmp_client()
+    rev += 1
+    dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(rev, {"FMP_API_KEY": key_a}))
+    with pytest.raises(FMPRequestError) as mid_clear_exc:
+        await adapter._fetch_from_fmp_with_rows("AAPL")
+    assert mid_clear_exc.value.status_code == 503
+    assert len(sent_calls) == 1
+    assert "analyst-estimates" in sent_calls[0][0]
