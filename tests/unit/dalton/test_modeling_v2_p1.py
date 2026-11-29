@@ -5517,3 +5517,49 @@ async def test_p1_r5_item4_bare_year_prose_not_fy_extraction(
     assert by_cell["B5"]["verdict"] == "MISSING_EVIDENCE"
     assert by_cell["B6"]["verdict"] == "MATCH"
     assert res["counts"]["POSSIBLE_MISMATCH"] == 0
+
+
+# --- P1a r6 (lead): explicit full-year wording and evidence-number matching -------------------------
+
+import pytest as _pytest_r6  # noqa: E402
+
+from src.dalton.tools import model_audit_tools as _mat_r6  # noqa: E402
+
+
+@_pytest_r6.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("For the year ended December 31, 2025, revenue was $100 million.", True),
+        ("Fiscal year ended Dec. 31, 2025 net income", True),
+        ("2025年全年累计实现营业收入100亿元", True),
+        ("截至2025年12月31日止年度，收入100亿元", True),
+        ("FY2025 revenue 100", True),
+        ("2025年累计营收100", False),
+        ("2025 revenue 100", False),
+        ("Three months ended December 31, 2025 revenue 30", False),
+        ("Year ended December 31, 2024, compared with 2025", False),
+        ("2025年第三季度营收30", False),
+    ],
+)
+def test_r6_fy_period_matching(text, expected):
+    assert _mat_r6._period_matches_text("FY2025", "FY2025", text) is expected
+
+
+@_pytest_r6.mark.parametrize(
+    ("quote", "value", "expected"),
+    [
+        ("Report dated December 31, 2025", 31, False),
+        ("Accession 0000320193-25-000031", 31, False),
+        ("截至2025年12月31日", 31, False),
+        ("流动负债 120 亿元", -120, False),
+        ("负责人确认收入 120", -120, False),
+        ("净亏损120亿元", -120, True),
+        ("营业利润为负120亿元", -120, True),
+        ("Net loss of 120 million", -120, True),
+        ("Operating loss (120)", -120, True),
+        ("Segment revenue was 31 million", 31, True),
+        ("Revenue of 1,234.5 million", 1234.5, True),
+    ],
+)
+def test_r6_quote_contains_value_ignores_dates_and_loose_negative_words(quote, value, expected):
+    assert _mat_r6._quote_contains_value(quote, value) is expected

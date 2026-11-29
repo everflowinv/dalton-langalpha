@@ -2243,6 +2243,9 @@ _SUB_ANNUAL_PERIOD_RE = re.compile(
     r"|上半年|下半年|半年度?|前\s*[三六九369]\s*个月|累计|年初至今)",
     re.IGNORECASE,
 )
+# "累计" / "年初至今" only mean a partial year when no explicit full-year wording is on the line
+# (e.g. "2025年全年累计实现营业收入" is a full-year sentence).
+_SOFT_SUB_ANNUAL_RE = re.compile(r"累计|年初至今")
 
 
 def _period_matches_text(period_norm: str, period_raw: str, text: str) -> bool:
@@ -2254,24 +2257,33 @@ def _period_matches_text(period_norm: str, period_raw: str, text: str) -> bool:
     low = text.lower()
     m_fy = re.match(r"^FY(\d{4})$", period_norm, re.IGNORECASE)
     if m_fy:
-        # A prose line mentioning any quarter / half-year / cumulative period is never unambiguous FY
-        if _SUB_ANNUAL_PERIOD_RE.search(low):
-            return False
         yyyy = m_fy.group(1)
         yy = yyyy[-2:]
-        if re.search(
+        explicit_fy = re.search(
             rf"(?:^|[^0-9a-z])(?:"
             rf"fy\s*{yyyy}|fy\s*{yy}"
             rf"|full[\s\-]*year\s*(?:fy\s*)?(?:{yyyy}|{yy})"
             rf"|(?:{yyyy}|{yy})\s*full[\s\-]*year"
-            rf"|(?:fiscal\s+year|year|twelve\s+months?|12\s+months?)\s+(?:ended\s+[^.,;:\n]{{0,32}})?{yyyy}"
+            # "year ended December 31, 2025" / "Dec. 31, 2025" / "31 December 2025" / "ended in 2025"
+            rf"|(?:fiscal\s+year|year|twelve\s+months?|12\s+months?)\s+"
+            rf"(?:ended\s+(?:[a-z]+\.?\s+\d{{1,2}},?\s*|\d{{1,2}}\s+[a-z]+\.?,?\s*|[^.,;:\n]{{0,32}}))?{yyyy}"
             rf"|{yyyy}\s*(?:财年|财政年度|年度|年\s*全年|全年)"
             rf"|全年\s*{yyyy}"
+            rf"|截至\s*{yyyy}\s*年\s*\d{{1,2}}\s*月\s*\d{{1,2}}\s*日\s*止?\s*(?:年度|财年|财政年度|全年|十二个月)"
             rf")(?:$|[^0-9a-z])",
             low,
-        ):
-            return True
-        return False
+        )
+        # A line mentioning a quarter / half-year period is never unambiguous FY. "累计" / "年初至今"
+        # alone only disqualify the line when there is no explicit full-year wording.
+        sub = _SUB_ANNUAL_PERIOD_RE.search(low)
+        if sub:
+            soft_only = all(
+                _SOFT_SUB_ANNUAL_RE.fullmatch(m.group(0).strip(" \t"))
+                for m in _SUB_ANNUAL_PERIOD_RE.finditer(low)
+            )
+            if not (soft_only and explicit_fy):
+                return False
+        return bool(explicit_fy)
 
     if period_norm and period_norm.lower() in low:
         return True
@@ -2299,13 +2311,24 @@ def _period_matches_text(period_norm: str, period_raw: str, text: str) -> bool:
 
 
 _QUOTE_FORM_STRIP_RE = re.compile(r"\b(?:10-[KQ]|20-F|40-F|6-K|8-K)(?:/A)?\b", re.IGNORECASE)
+# Dates and SEC accession numbers carry digits that are not financial values.
+_QUOTE_DATE_STRIP_RE = re.compile(
+    r"\b\d{10}-\d{2}-\d{6}\b"
+    r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}\b"
+    r"|\b\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?,?\s+\d{4}\b"
+    r"|\b\d{4}-\d{1,2}-\d{1,2}\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b"
+    r"|\d{4}\s*年\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?",
+    re.IGNORECASE,
+)
 _QUOTE_NUMBER_RE = re.compile(
     r"[\(（]\s*(?:\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*[\)）]"
     r"|(?<![A-Za-z0-9.])[-−]?(?:\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)"
     r"(?=(?:$|[^A-Za-z0-9.]|(?:k|m|b|t|mn|bn|mm)(?![A-Za-z0-9])))",
     re.IGNORECASE,
 )
-_LOSS_WORD_RE = re.compile(r"(?:\bloss\b|\bdeficit\b|\bnegative\b|亏损|净亏|亏|负)", re.IGNORECASE)
+# Loss wording that makes an unsigned figure negative. Single characters such as "负" or "亏" are not
+# enough on their own ("负债", "负责"); "负" counts only when it sits directly before the number.
+_LOSS_WORD_RE = re.compile(r"(?:\blosse?s?\b|\bdeficits?\b|\bnegative\b|亏损|净亏)", re.IGNORECASE)
 
 
 def _quote_contains_value(quote: str | None, target_value: float) -> bool:
@@ -2313,14 +2336,18 @@ def _quote_contains_value(quote: str | None, target_value: float) -> bool:
     q = str(quote or "").strip()
     if not q:
         return False
-    cleaned = _QUOTE_FORM_STRIP_RE.sub(" ", q)
+    cleaned = _QUOTE_DATE_STRIP_RE.sub(" ", _QUOTE_FORM_STRIP_RE.sub(" ", q))
     tol = max(1e-6, 1e-6 * abs(float(target_value)))
     nums: list[float] = []
-    for tok in _QUOTE_NUMBER_RE.findall(cleaned):
-        v = _parse_signed_number_token(tok)
-        if v is not None:
-            nums.append(v)
-    if any(abs(n - target_value) <= tol for n in nums):
+    neg_prefixed: list[float] = []
+    for m in _QUOTE_NUMBER_RE.finditer(cleaned):
+        v = _parse_signed_number_token(m.group(0))
+        if v is None:
+            continue
+        nums.append(v)
+        if cleaned[max(0, m.start() - 1) : m.start()] == "负":
+            neg_prefixed.append(-abs(v))
+    if any(abs(n - target_value) <= tol for n in nums + neg_prefixed):
         return True
     if target_value < 0 and _LOSS_WORD_RE.search(cleaned):
         if any(abs(n - abs(target_value)) <= tol for n in nums):
