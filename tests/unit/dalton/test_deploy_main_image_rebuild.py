@@ -76,6 +76,14 @@ def _setup_image_deploy_env(
     marker_on_promote_tag: Path | None = None,
     marker_on_frontend_build: Path | None = None,
     record_python_argv: Path | None = None,
+    make_state_dir_readonly_after_import_check: bool = False,
+    promote_tag_fail: bool = False,
+    promote_tag_mutates_latest_before_error: bool = False,
+    mutate_latest_id_on_build_fail: bool = False,
+    import_check_inspect_daemon_fail: bool = False,
+    import_check_rm_fail: bool = False,
+    make_state_dir_readonly_before_cleanup: bool = False,
+    repo_env_content: str | None = None,
 ) -> dict[str, Path | str]:
     origin = tmp_path / "origin.git"
     subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
@@ -127,7 +135,7 @@ def _setup_image_deploy_env(
     containers_dir = tmp_path / "daemon_containers"
     containers_dir.mkdir()
     images_file = tmp_path / "docker_images.list"
-    images_file.write_text("dalton-langalpha-backend:latest\n")
+    images_file.write_text("dalton-langalpha-backend:latest=sha256:prebuild0001\n")
     flags_dir = tmp_path / "flags"
     flags_dir.mkdir()
     (flags_dir / "build_fail").write_text("1" if docker_build_fail else "0")
@@ -139,6 +147,13 @@ def _setup_image_deploy_env(
     (flags_dir / "marker_check").write_text(str(marker_on_import_check) if marker_on_import_check else "")
     (flags_dir / "marker_promote").write_text(str(marker_on_promote_tag) if marker_on_promote_tag else "")
     (flags_dir / "marker_fe").write_text(str(marker_on_frontend_build) if marker_on_frontend_build else "")
+    (flags_dir / "ro_after_check").write_text("1" if make_state_dir_readonly_after_import_check else "0")
+    (flags_dir / "promote_fail").write_text("1" if promote_tag_fail else "0")
+    (flags_dir / "promote_mutate_before_fail").write_text("1" if promote_tag_mutates_latest_before_error else "0")
+    (flags_dir / "mutate_latest_on_build_fail").write_text("1" if mutate_latest_id_on_build_fail else "0")
+    (flags_dir / "inspect_daemon_fail").write_text("1" if import_check_inspect_daemon_fail else "0")
+    (flags_dir / "import_rm_fail").write_text("1" if import_check_rm_fail else "0")
+    (flags_dir / "ro_before_cleanup").write_text("1" if make_state_dir_readonly_before_cleanup else "0")
     build_child_pid_file = tmp_path / "build_child.pid"
     import_container_name_file = tmp_path / "import_container.name"
 
@@ -183,7 +198,15 @@ echo "frontend_build:end" >> "{events_trace}"
 exit 0
 """
     )
-    (seed / "scripts/dalton/check_public_edge.sh").write_text("#!/bin/bash\necho 'edge ok'\nexit 0\n")
+    (seed / "scripts/dalton/check_public_edge.sh").write_text(
+        f"""#!/bin/bash
+if [ "$(cat "{flags_dir}/ro_before_cleanup" 2>/dev/null || echo 0)" = "1" ]; then
+  chmod 0555 "{tmp_path}/locks"
+fi
+echo 'edge ok'
+exit 0
+"""
+    )
 
     subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
     subprocess.run(["git", "-C", str(seed), "commit", "-q", "-m", "v1"], check=True)
@@ -219,10 +242,13 @@ exit 0
         (repo / ".venv/bin/python").chmod(0o755)
     else:
         (repo / ".venv/bin/python").symlink_to(sys.executable)
-    (repo / ".env").write_text(
-        f"DALTON_HOST_PLATFORM=macos\nINTERNAL_SERVICE_TOKEN={_TEST_COMPOSE_SECRET}\n",
-        encoding="utf-8",
-    )
+    if repo_env_content is not None:
+        (repo / ".env").write_text(repo_env_content, encoding="utf-8")
+    else:
+        (repo / ".env").write_text(
+            f"DALTON_HOST_PLATFORM=macos\nINTERNAL_SERVICE_TOKEN={_TEST_COMPOSE_SECRET}\n",
+            encoding="utf-8",
+        )
 
     # Push v2
     (seed / "app.py").write_text("v2\n")
@@ -327,21 +353,40 @@ echo "docker:$*" >> "{docker_trace}"
 case "${{1:-}}" in
   image)
     if [ "${{2:-}}" = "inspect" ]; then
-      if grep -Fxq "${{3:-}}" "{images_file}"; then
-        echo "[{{\"Id\":\"sha256:mock\"}}]"
+      ref="${{@: -1}}"
+      img_id=$(awk -F= -v r="$ref" '$1 == r {{ val=$2 }} END {{ print val }}' "{images_file}")
+      if [ -n "$img_id" ]; then
+        if [[ "$*" == *"--format"* ]] || [[ "$*" == *"-f"* ]]; then
+          echo "$img_id"
+        else
+          echo "[{{\"Id\":\"${{img_id}}\"}}]"
+        fi
         exit 0
       fi
-      echo "Error: No such image: ${{3:-}}" >&2
+      echo "Error: No such image: ${{ref}}" >&2
       exit 1
     fi
     ;;
   tag)
-    echo "docker:tag:${{2:-}}->${{3:-}}" >> "{events_trace}"
-    if ! grep -Fxq "${{3:-}}" "{images_file}"; then
-      echo "${{3:-}}" >> "{images_file}"
+    src="${{2:-}}"
+    dst="${{3:-}}"
+    echo "docker:tag:${{src}}->${{dst}}" >> "{events_trace}"
+    src_id=$(awk -F= -v r="$src" '$1 == r {{ val=$2 }} END {{ print val }}' "{images_file}")
+    [ -n "$src_id" ] || src_id="sha256:unknown"
+    if [[ "$src" == *":candidate-"* ]] && [ "$dst" = "dalton-langalpha-backend:latest" ]; then
+      if [ "$(cat "{flags_dir}/promote_mutate_before_fail")" = "1" ]; then
+        echo "${{dst}}=${{src_id}}" >> "{images_file}"
+        echo "Error response from daemon: client connection reset after tag update" >&2
+        exit 1
+      fi
+      if [ "$(cat "{flags_dir}/promote_fail")" = "1" ]; then
+        echo "Error response from daemon: tag operation failed" >&2
+        exit 1
+      fi
     fi
+    echo "${{dst}}=${{src_id}}" >> "{images_file}"
     _mp="$(cat "{flags_dir}/marker_promote" 2>/dev/null || true)"
-    if [ -n "$_mp" ] && [[ "${{2:-}}" == *":candidate-"* ]] && [ "${{3:-}}" = "dalton-langalpha-backend:latest" ]; then
+    if [ -n "$_mp" ] && [[ "$src" == *":candidate-"* ]] && [ "$dst" = "dalton-langalpha-backend:latest" ]; then
       echo "ready" > "$_mp"
       /bin/sleep 0.4
     fi
@@ -372,12 +417,20 @@ case "${{1:-}}" in
   rm)
     cname="${{@: -1}}"
     echo "docker:rm:${{cname}}" >> "{events_trace}"
+    if [ "$(cat "{flags_dir}/import_rm_fail")" = "1" ]; then
+      echo "Error response from daemon: cannot remove container ${{cname}}: device or resource busy" >&2
+      exit 1
+    fi
     rm -f "{containers_dir}/${{cname}}.state"
     exit 0
     ;;
   inspect)
     if [[ "$*" == *"dalton-import-check-"* ]]; then
       cname="${{@: -1}}"
+      if [ "$(cat "{flags_dir}/inspect_daemon_fail")" = "1" ]; then
+        echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2
+        exit 1
+      fi
       if [ -f "{containers_dir}/${{cname}}.state" ]; then
         cat "{containers_dir}/${{cname}}.state"
         exit 0
@@ -461,11 +514,14 @@ case "${{1:-}}" in
         wait
       fi
       if [ "$(cat "{flags_dir}/build_fail")" = "1" ]; then
+        if [ "$(cat "{flags_dir}/mutate_latest_on_build_fail")" = "1" ]; then
+          echo "dalton-langalpha-backend:latest=sha256:drifted9999" >> "{images_file}"
+        fi
         echo "ERROR: failed to solve: wheel build error" >&2
         exit 1
       fi
-      if [ -n "$cand_img" ] && ! grep -Fxq "$cand_img" "{images_file}"; then
-        echo "$cand_img" >> "{images_file}"
+      if [ -n "$cand_img" ]; then
+        echo "${{cand_img}}=sha256:cand-${{cand_img##*:}}" >> "{images_file}"
       fi
       echo "Successfully built ${{cand_img:-dalton-langalpha-backend:latest}}"
       exit 0
@@ -496,11 +552,18 @@ case "${{1:-}}" in
         /bin/sleep 30
       fi
       if [ "$(cat "{flags_dir}/import_fail")" = "1" ]; then
-        [ -n "$cname" ] && rm -f "{containers_dir}/${{cname}}.state"
+        if [ "$(cat "{flags_dir}/import_rm_fail")" != "1" ]; then
+          [ -n "$cname" ] && rm -f "{containers_dir}/${{cname}}.state"
+        fi
         echo "ModuleNotFoundError: No module named 'uvloop'" >&2
         exit 1
       fi
-      [ -n "$cname" ] && rm -f "{containers_dir}/${{cname}}.state"
+      if [ "$(cat "{flags_dir}/import_rm_fail")" != "1" ]; then
+        [ -n "$cname" ] && rm -f "{containers_dir}/${{cname}}.state"
+      fi
+      if [ "$(cat "{flags_dir}/ro_after_check")" = "1" ]; then
+        chmod 0555 "{tmp_path}/locks"
+      fi
       exit 0
     elif [[ "$*" == *"config --services"* ]]; then
       if [ "{1 if compose_config_services_fail else 0}" = "1" ]; then
@@ -1254,3 +1317,287 @@ def test_stuck_image_build_times_out_kills_pgid_and_releases_lock(tmp_path: Path
                 alive = False
                 break
         assert not alive, f"Hung build descendant PID {child_pid} still alive after timeout"
+
+
+def test_promoting_write_failure_preserves_state_file_and_exits_nonzero(tmp_path: Path) -> None:
+    """When writing PENDING_STAGE=promoting fails after import check passes, deploy preserves
+    the existing pending image state file, does not touch :latest, exits non-zero, and the next
+    deploy refuses until resolved manually."""
+    ctx = _setup_image_deploy_env(
+        tmp_path,
+        change_files={"uv.lock": "version = 1\n# promoting write fail\n"},
+        make_state_dir_readonly_after_import_check=True,
+    )
+    locks_dir = Path(ctx["lock_file"]).parent
+    try:
+        res = _run_deploy(ctx, tmp_path)
+    finally:
+        if locks_dir.exists():
+            locks_dir.chmod(0o755)
+
+    assert res.returncode != 0
+    assert "failed to update pending backend image state file to promoting" in res.stderr
+    assert "preserving pending image state file" in res.stderr
+    assert not _is_lock_held(Path(ctx["lock_file"]))
+    state_file = Path(ctx["pending_state_file"])
+    assert state_file.is_file(), "Pending image state file MUST be preserved when promoting write fails"
+    assert "PENDING_STAGE=checking" in state_file.read_text(encoding="utf-8")
+    # HEAD stays at TARGET (auto-revert blocked after entering promoting)
+    assert subprocess.check_output(["git", "-C", str(ctx["repo"]), "rev-parse", "HEAD"], text=True).strip() == ctx["v2"]
+    events = Path(ctx["events_trace"]).read_text().splitlines()
+    assert not any("->dalton-langalpha-backend:latest" in e for e in events)
+    assert not any(e.startswith("docker:compose_up:") for e in events)
+
+    # Next deploy refuses without touching anything
+    Path(ctx["events_trace"]).write_text("")
+    Path(ctx["docker_trace"]).write_text("")
+    refused = _run_deploy(ctx, tmp_path)
+    assert refused.returncode != 0
+    assert "refusing to deploy until resolved manually" in refused.stderr
+    assert Path(ctx["events_trace"]).read_text().strip() == ""
+    assert Path(ctx["docker_trace"]).read_text().strip() == ""
+
+
+def test_promote_tag_error_and_drifted_latest_preserve_state_file(tmp_path: Path) -> None:
+    """Covers three safety boundaries around :latest promotion:
+    1) docker tag candidate -> :latest mutates :latest on daemon then returns error -> preserves
+       state file, reports actual :latest ID vs pre-build ID, exits non-zero, refuses next deploy.
+    2) docker tag candidate -> :latest fails without mutating :latest -> still preserves state
+       file because promoting stage was already entered, exits non-zero.
+    3) build fails pre-promoting, but :latest image ID no longer matches pre-build ID -> revert
+       must NOT delete state file."""
+    # Case 1: daemon mutated :latest then returned error
+    c1 = tmp_path / "tag_mutated_then_err"
+    c1.mkdir()
+    ctx1 = _setup_image_deploy_env(
+        c1,
+        change_files={"uv.lock": "version = 1\n# tag err after mutate\n"},
+        promote_tag_mutates_latest_before_error=True,
+    )
+    res1 = _run_deploy(ctx1, c1)
+    assert res1.returncode != 0
+    assert not _is_lock_held(Path(ctx1["lock_file"]))
+    assert "failed to promote" in res1.stderr
+    assert f"actual_latest_id=sha256:cand-candidate-{str(ctx1['v2'])[:12]}" in res1.stderr
+    assert "pre_build_id=sha256:prebuild0001" in res1.stderr
+    assert Path(ctx1["pending_state_file"]).is_file()
+    assert "PENDING_STAGE=promoting" in Path(ctx1["pending_state_file"]).read_text(encoding="utf-8")
+    assert subprocess.check_output(["git", "-C", str(ctx1["repo"]), "rev-parse", "HEAD"], text=True).strip() == ctx1["v2"]
+
+    Path(ctx1["events_trace"]).write_text("")
+    refused1 = _run_deploy(ctx1, c1)
+    assert refused1.returncode != 0
+    assert "refusing to deploy until resolved manually" in refused1.stderr
+    assert Path(ctx1["events_trace"]).read_text().strip() == ""
+
+    # Case 2: docker tag returns error without changing :latest
+    c2 = tmp_path / "tag_err_unchanged"
+    c2.mkdir()
+    ctx2 = _setup_image_deploy_env(
+        c2,
+        change_files={"uv.lock": "version = 1\n# tag err unchanged\n"},
+        promote_tag_fail=True,
+    )
+    res2 = _run_deploy(ctx2, c2)
+    assert res2.returncode != 0
+    assert not _is_lock_held(Path(ctx2["lock_file"]))
+    assert "failed to promote" in res2.stderr
+    assert "actual_latest_id=sha256:prebuild0001" in res2.stderr
+    assert Path(ctx2["pending_state_file"]).is_file()
+    assert "PENDING_STAGE=promoting" in Path(ctx2["pending_state_file"]).read_text(encoding="utf-8")
+
+    # Case 3: build fails pre-promoting, but :latest drifted externally -> must NOT clear state
+    c3 = tmp_path / "build_fail_drifted_latest"
+    c3.mkdir()
+    ctx3 = _setup_image_deploy_env(
+        c3,
+        change_files={"uv.lock": "version = 1\n# build fail drifted latest\n"},
+        docker_build_fail=True,
+        mutate_latest_id_on_build_fail=True,
+    )
+    res3 = _run_deploy(ctx3, c3)
+    assert res3.returncode != 0
+    assert "does not match pre-build ID" in res3.stderr
+    assert Path(ctx3["pending_state_file"]).is_file()
+    assert subprocess.check_output(["git", "-C", str(ctx3["repo"]), "rev-parse", "HEAD"], text=True).strip() == ctx3["v2"]
+
+
+def test_import_check_cleanup_unconfirmed_on_daemon_or_rm_failure_preserves_state_and_container(
+    tmp_path: Path,
+) -> None:
+    """Import check container cleanup succeeds ONLY when Docker daemon responds and confirms the
+    container no longer exists:
+    Case 1 (daemon query failure): docker inspect cannot reach daemon after import check timeout ->
+            preserves pending image state file and container name, exits non-zero.
+    Case 2 (rm failure): docker rm fails and container remains present after import check failure ->
+            preserves pending image state file and container name, exits non-zero."""
+    # Case 1: daemon query failure on timeout
+    c1 = tmp_path / "daemon_query_fail"
+    c1.mkdir()
+    ctx1 = _setup_image_deploy_env(
+        c1,
+        change_files={"uv.lock": "version = 1\n# daemon fail\n"},
+        hang_on_import_check=True,
+        import_check_inspect_daemon_fail=True,
+    )
+    res1 = _run_deploy(
+        ctx1,
+        c1,
+        extra_env={"DALTON_BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT": "2"},
+    )
+    assert res1.returncode != 0
+    assert not _is_lock_held(Path(ctx1["lock_file"]))
+    cname1 = Path(ctx1["import_container_name_file"]).read_text().strip()
+    assert cname1.startswith("dalton-import-check-")
+    assert "cannot confirm cleanup of import check container" in res1.stderr
+    assert cname1 in res1.stderr
+    state1_file = Path(ctx1["pending_state_file"])
+    assert state1_file.is_file()
+    state1_text = state1_file.read_text(encoding="utf-8")
+    assert "PENDING_STAGE=import_check_cleanup_unconfirmed" in state1_text
+    assert f"PENDING_IMPORT_CHECK_CONTAINER={cname1}" in state1_text
+    assert subprocess.check_output(["git", "-C", str(ctx1["repo"]), "rev-parse", "HEAD"], text=True).strip() == ctx1["v2"]
+
+    refused1 = _run_deploy(ctx1, c1)
+    assert refused1.returncode != 0
+    assert cname1 in refused1.stderr
+
+    # Case 2: docker rm fails so container remains present
+    c2 = tmp_path / "rm_fail"
+    c2.mkdir()
+    ctx2 = _setup_image_deploy_env(
+        c2,
+        change_files={"uv.lock": "version = 1\n# rm fail\n"},
+        import_check_fail=True,
+        import_check_rm_fail=True,
+    )
+    res2 = _run_deploy(ctx2, c2)
+    assert res2.returncode != 0
+    assert not _is_lock_held(Path(ctx2["lock_file"]))
+    cname2 = Path(ctx2["import_container_name_file"]).read_text().strip()
+    assert cname2.startswith("dalton-import-check-")
+    assert "still present after stop/kill/rm cleanup attempts" in res2.stderr
+    assert cname2 in res2.stderr
+    state2_file = Path(ctx2["pending_state_file"])
+    assert state2_file.is_file()
+    state2_text = state2_file.read_text(encoding="utf-8")
+    assert "PENDING_STAGE=import_check_cleanup_unconfirmed" in state2_text
+    assert f"PENDING_IMPORT_CHECK_CONTAINER={cname2}" in state2_text
+    assert subprocess.check_output(["git", "-C", str(ctx2["repo"]), "rev-parse", "HEAD"], text=True).strip() == ctx2["v2"]
+
+
+def test_success_path_state_file_removal_failure_reports_published_and_exits_nonzero(
+    tmp_path: Path,
+) -> None:
+    """When all services and checks pass on an image-rebuilt deploy, but removing
+    deploy_pending_image.state fails, deploy explicitly reports '服务已发布、状态清理未完成',
+    releases the deploy lock, and exits non-zero."""
+    ctx = _setup_image_deploy_env(
+        tmp_path,
+        change_files={"uv.lock": "version = 1\n# cleanup fail on success\n"},
+        make_state_dir_readonly_before_cleanup=True,
+    )
+    locks_dir = Path(ctx["lock_file"]).parent
+    try:
+        res = _run_deploy(ctx, tmp_path)
+    finally:
+        if locks_dir.exists():
+            locks_dir.chmod(0o755)
+
+    assert res.returncode != 0
+    assert "服务已发布、状态清理未完成" in res.stderr
+    assert "failed to remove pending backend image state file" in res.stderr
+    assert "部署记录:" in res.stdout
+    assert "image_rebuilt=1" in res.stdout
+    assert not _is_lock_held(Path(ctx["lock_file"]))
+    assert Path(ctx["pending_state_file"]).is_file()
+
+
+def test_predeploy_prod_dotenv_validation_rejects_invalid_env_without_values_or_side_effects(
+    tmp_path: Path,
+) -> None:
+    """Before touching git, backups, wait_backend_idle, or Docker, deploy_main.sh validates
+    production .env with Python dotenv rules (never sourcing it):
+    Case 1: unclosed quote on line 3 -> exits non-zero, reports line 3, never leaks secret value,
+            touches nothing, releases lock.
+    Case 2: bare stray line without '=' on line 2 -> exits non-zero, reports line 2, never leaks
+            the stray token, touches nothing.
+    Case 3: shell command substitution inside malformed .env is NEVER executed (proving no `source`).
+    Case 4: valid complex dotenv (comments, export, empty value, multiline quoted, ${VAR}) passes."""
+    # Case 1: unclosed quote containing a secret on line 3
+    c1 = tmp_path / "unclosed_quote"
+    c1.mkdir()
+    secret1 = "super-secret-dotenv-unclosed-884422"
+    ctx1 = _setup_image_deploy_env(
+        c1,
+        repo_env_content=(
+            "DALTON_HOST_PLATFORM=macos\n"
+            "# comment line\n"
+            f'API_SECRET="{secret1}\n'
+        ),
+    )
+    res1 = _run_deploy(ctx1, c1)
+    assert res1.returncode != 0
+    assert "line 3" in res1.stderr
+    assert secret1 not in res1.stdout and secret1 not in res1.stderr
+    assert not _is_lock_held(Path(ctx1["lock_file"]))
+    assert not Path(ctx1["events_trace"]).exists() or Path(ctx1["events_trace"]).read_text().strip() == ""
+    assert not Path(ctx1["docker_trace"]).exists() or Path(ctx1["docker_trace"]).read_text().strip() == ""
+
+    # Case 2: bare line without '=' on line 2
+    c2 = tmp_path / "missing_equals"
+    c2.mkdir()
+    secret2 = "STRAY_SECRET_TOKEN_773311"
+    ctx2 = _setup_image_deploy_env(
+        c2,
+        repo_env_content=(
+            "DALTON_HOST_PLATFORM=macos\n"
+            f"{secret2}\n"
+        ),
+    )
+    res2 = _run_deploy(ctx2, c2)
+    assert res2.returncode != 0
+    assert "line 2" in res2.stderr
+    assert secret2 not in res2.stdout and secret2 not in res2.stderr
+    assert not _is_lock_held(Path(ctx2["lock_file"]))
+    assert not Path(ctx2["events_trace"]).exists() or Path(ctx2["events_trace"]).read_text().strip() == ""
+    assert not Path(ctx2["docker_trace"]).exists() or Path(ctx2["docker_trace"]).read_text().strip() == ""
+
+    # Case 3: shell command substitution MUST NOT be executed (no `source`)
+    c3 = tmp_path / "no_source_exec"
+    c3.mkdir()
+    side_effect = c3 / "must_not_be_created"
+    secret3 = "trailing-secret-662200"
+    ctx3 = _setup_image_deploy_env(
+        c3,
+        repo_env_content=(
+            f'DALTON_HOST_PLATFORM=macos\n'
+            f'CMD_TEST=$(touch "{side_effect}")\n'
+            f'BAD_QUOTE="abc" {secret3}\n'
+        ),
+    )
+    res3 = _run_deploy(ctx3, c3)
+    assert res3.returncode != 0
+    assert "line 3" in res3.stderr
+    assert secret3 not in res3.stdout and secret3 not in res3.stderr
+    assert not side_effect.exists(), ".env must NEVER be sourced or executed by shell"
+
+    # Case 4: valid complex .env passes full deploy
+    c4 = tmp_path / "valid_complex"
+    c4.mkdir()
+    ctx4 = _setup_image_deploy_env(
+        c4,
+        repo_env_content=(
+            "# valid production dotenv\n"
+            "\n"
+            "export DALTON_HOST_PLATFORM=\"macos\"\n"
+            "EMPTY_KEY=\n"
+            "MULTI=\"line1\n"
+            "line2\"\n"
+            f"INTERNAL_SERVICE_TOKEN={_TEST_COMPOSE_SECRET}\n"
+            "REF_VAL=${DALTON_HOST_PLATFORM}\n"
+        ),
+    )
+    res4 = _run_deploy(ctx4, c4)
+    assert res4.returncode == 0, res4.stdout + res4.stderr
+    assert "部署记录:" in res4.stdout

@@ -88,6 +88,12 @@ def _setup_bridge_deploy_env(
     corrupt_journal_on_host_ks_num: int = 0,
     research_host_healthz_after_ks_json: str | None = None,
     research_host_healthz_revert_json: str | None = None,
+    compose_config_secret: str = "",
+    launchctl_print_secret: str = "",
+    drain_get_fail_polls_after_ks: int = 0,
+    host_pid_old_then_missing_after_ks: bool = False,
+    revert_host_kickstart_no_pid_change: bool = False,
+    revert_host_pid_missing: bool = False,
 ) -> dict[str, Path | str]:
     origin = tmp_path / "origin.git"
     subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
@@ -428,9 +434,40 @@ exec "{real_git}" "$@"
 set -euo pipefail
 case "${{1:-}}" in
   print)
+    if [[ "$*" == *"com.dalton.pg-backup"* ]]; then
+      if [ -n "{launchctl_print_secret}" ]; then
+        echo "environment = {{"
+        echo "    PG_BACKUP_SECRET => {launchctl_print_secret}"
+        echo "}}"
+      fi
+      echo "state = waiting"
+      exit 0
+    fi
     if [[ "$*" == *"com.dalton.research-host"* ]]; then
       if [ "{1 if research_host_loaded else 0}" = "1" ]; then
-        if [ "$(cat "{host_ks_count}")" -ge 1 ] && [ "{host_pid_missing_after_ks_polls}" -gt 0 ]; then
+        if [ -n "{launchctl_print_secret}" ]; then
+          echo "environment = {{"
+          echo "    DALTON_RESEARCH_ADMIN_TOKEN => {expected_admin_token}"
+          echo "    LAUNCHD_PRINT_SECRET => {launchctl_print_secret}"
+          echo "}}"
+        fi
+        ks_c=$(cat "{host_ks_count}")
+        if [ "$ks_c" -ge 2 ] && [ "{1 if revert_host_pid_missing else 0}" = "1" ]; then
+          echo "state = spawning"
+          exit 0
+        fi
+        if [ "$ks_c" -ge 1 ] && [ "{1 if host_pid_old_then_missing_after_ks else 0}" = "1" ]; then
+          pp=$(( $(cat "{host_pid_poll_count}") + 1 ))
+          echo "$pp" > "{host_pid_poll_count}"
+          if [ "$pp" -eq 1 ]; then
+            echo "state = running"
+            echo "pid = $(cat "{host_pid_file}")"
+            exit 0
+          fi
+          echo "state = spawning"
+          exit 0
+        fi
+        if [ "$ks_c" -ge 1 ] && [ "{host_pid_missing_after_ks_polls}" -gt 0 ]; then
           pp=$(( $(cat "{host_pid_poll_count}") + 1 ))
           echo "$pp" > "{host_pid_poll_count}"
           if [ "$pp" -le "{host_pid_missing_after_ks_polls}" ]; then
@@ -477,8 +514,17 @@ case "${{1:-}}" in
       if [ "$c" -eq 1 ] && [ "{1 if host_kickstart_no_pid_change else 0}" = "1" ]; then
         exit 0
       fi
+      if [ "$c" -eq 1 ] && [ "{1 if host_pid_old_then_missing_after_ks else 0}" = "1" ]; then
+        exit 0
+      fi
       if [ "$c" -ge 2 ] && [ "{1 if revert_host_kickstart_fail else 0}" = "1" ]; then
         exit 1
+      fi
+      if [ "$c" -ge 2 ] && [ "{1 if revert_host_kickstart_no_pid_change else 0}" = "1" ]; then
+        exit 0
+      fi
+      if [ "$c" -ge 2 ] && [ "{1 if revert_host_pid_missing else 0}" = "1" ]; then
+        exit 0
       fi
       if [ "{corrupt_journal_on_host_ks_num}" -gt 0 ] && [ "$c" -eq "{corrupt_journal_on_host_ks_num}" ]; then
         rm -f "{journal_path}" 2>/dev/null || true
@@ -499,7 +545,12 @@ case "${{1:-}}" in
   list)
     echo "123 0 com.dalton.researchdata-bridge"
     if [ "{1 if research_host_loaded else 0}" = "1" ]; then
-      if [ "$(cat "{host_ks_count}")" -ge 1 ] && [ "{host_pid_missing_after_ks_polls}" -gt 0 ] && [ "$(cat "{host_pid_poll_count}")" -le "{host_pid_missing_after_ks_polls}" ]; then
+      ks_c=$(cat "{host_ks_count}")
+      if [ "$ks_c" -ge 2 ] && [ "{1 if revert_host_pid_missing else 0}" = "1" ]; then
+        echo "- 0 com.dalton.research-host"
+      elif [ "$ks_c" -ge 1 ] && [ "{1 if host_pid_old_then_missing_after_ks else 0}" = "1" ] && [ "$(cat "{host_pid_poll_count}")" -gt 1 ]; then
+        echo "- 0 com.dalton.research-host"
+      elif [ "$ks_c" -ge 1 ] && [ "{host_pid_missing_after_ks_polls}" -gt 0 ] && [ "$(cat "{host_pid_poll_count}")" -le "{host_pid_missing_after_ks_polls}" ]; then
         echo "- 0 com.dalton.research-host"
       else
         echo "$(cat "{host_pid_file}") 0 com.dalton.research-host"
@@ -565,11 +616,20 @@ case "${{1:-}}" in
       echo "backend"
       echo "crawler"
       exit 0
+    elif [[ "$*" == *"config --format json"* ]]; then
+      cat <<JSON
+{{"name":"dalton-langalpha","services":{{"backend":{{"image":"dalton-langalpha-backend:latest","environment":{{"INTERNAL_SERVICE_TOKEN":"{compose_config_secret}"}}}},"crawler":{{"image":"dalton-langalpha-backend","environment":{{"INTERNAL_SERVICE_TOKEN":"{compose_config_secret}"}}}},"edge":{{"volumes":["./web/releases:/srv-releases:ro"]}}}}}}
+JSON
+      exit 0
     elif [ "${{2:-}}" = "config" ] || [[ "$*" == *" config"* ]]; then
       echo "name: dalton-langalpha"
       echo "services:"
       echo "  backend:"
       echo "    image: dalton-langalpha-backend:latest"
+      if [ -n "{compose_config_secret}" ]; then
+        echo "    environment:"
+        echo "      INTERNAL_SERVICE_TOKEN: {compose_config_secret}"
+      fi
       echo "  crawler:"
       echo "    image: dalton-langalpha-backend"
       echo "  edge:"
@@ -643,6 +703,15 @@ if [[ "$*" == *":8951/admin/drain"* ]]; then
     p=$(( $(cat "{drain_poll_count}") + 1 ))
     echo "$p" > "{drain_poll_count}"
     echo "curl:research_host_drain_get:#${{p}}" >> "{events_trace}"
+    if [ "{drain_get_fail_polls_after_ks}" -gt 0 ] && [ "$(cat "{host_ks_count}")" -ge 1 ]; then
+      af_file="{tmp_path}/drain_get_after_ks.count"
+      af=$(( $(cat "$af_file" 2>/dev/null || echo 0) + 1 ))
+      echo "$af" > "$af_file"
+      if [ "$af" -le "{drain_get_fail_polls_after_ks}" ]; then
+        echo "curl:research_host_drain_get:timeout#${{af}}" >> "{events_trace}"
+        exit 28
+      fi
+    fi
     if [ -n "{send_signal_on_drain_poll}" ] && [ "$p" -eq 1 ]; then
       echo "ready" > "{tmp_path}/drain_started.marker"
       /bin/sleep 0.4
@@ -2216,3 +2285,220 @@ def test_guidepoint_ownership_legacy_proxy_forward_and_revert_checks(tmp_path: P
         assert res5.returncode != 0
         assert "POST-REVERT CHECK: research-host health FAILED" in res5.stdout
         assert "research_host_health" in res5.stdout
+
+
+def test_full_deploy_under_bash_x_never_leaks_compose_or_launchctl_tokens(tmp_path: Path) -> None:
+    """Running the full deploy_main.sh --bridge --recreate entry point under `bash -x` never
+    leaks INTERNAL_SERVICE_TOKEN from expanded Compose config (edge preflight or backend/crawler
+    JSON check) or tokens injected in `launchctl print` output (research-host or pg-backup)."""
+    compose_secret = "xtrace-compose-secret-tok-99441122"
+    launchd_secret = "xtrace-launchd-print-secret-88330011"
+    ctx = _setup_bridge_deploy_env(
+        tmp_path,
+        research_host_loaded=True,
+        with_plists=True,
+        compose_config_secret=compose_secret,
+        launchctl_print_secret=launchd_secret,
+        bridge_clock_step_s=1,
+    )
+    repo = Path(ctx["repo"])
+    env = {
+        "PATH": f"{ctx['fake_bin']}:/bin:/usr/bin",
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+        "DALTON_REPO_ROOT": str(repo),
+        "DALTON_PG_BACKUP_LOG": str(ctx["backup_log"]),
+        "DALTON_DEPLOY_LOCK_FILE": str(ctx["lock_file"]),
+        "DALTON_LAUNCH_AGENTS_DIR": str(ctx["launch_agents_dir"]),
+        "DALTON_RESEARCH_HOST_ENV_FILE": str(ctx["host_env_file"]),
+        "DALTON_ALEMBIC_QUERY_RETRY_DELAY_S": "0",
+        "DALTON_BRIDGE_POLL_INTERVAL": "0",
+        "DALTON_RESEARCH_HOST_POLL_INTERVAL": "0",
+        "DALTON_RESEARCH_HOST_DRAIN_TIMEOUT": "30",
+        "DALTON_RESEARCH_HOST_WAIT_TIMEOUT": "30",
+        "DALTON_BRIDGE_WAIT_TIMEOUT": "30",
+    }
+    res = subprocess.run(
+        ["bash", "-x", str(repo / "scripts/dalton/ops/prod/deploy_main.sh"), "--bridge", "--recreate"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "部署记录:" in res.stdout
+    # Confirm bash -x actually traced execution
+    assert "+ " in res.stderr
+    combined = res.stdout + "\n" + res.stderr
+    for secret in (
+        compose_secret,
+        launchd_secret,
+        _TEST_ADMIN_TOKEN,
+        _TEST_HOST_TOKEN,
+        _TEST_BRIDGE_TOKEN,
+        _TEST_REPO_SERVICE_TOKEN,
+    ):
+        assert secret not in combined, f"Token {secret!r} leaked into bash -x output!"
+
+
+def test_research_host_tristate_drain_unknown_retries_and_records_undrain_failure(
+    tmp_path: Path,
+) -> None:
+    """Tri-state drain check (draining / active / unknown) during failure recovery:
+    Case 1 (transient unknown -> recovers): first 2 GET /admin/drain calls time out, 3rd returns
+            draining=true -> bounded retry succeeds, sends drain=false, and verifies /healthz.
+    Case 2 (persistent unknown on auto-revert): all GET /admin/drain calls time out through
+            deadline -> records research_host_undrain in failed_steps and prints manual recovery
+            command (undrain_research_host).
+    Case 3 (persistent unknown on migrating deploy): prints manual recovery command with
+            research_host_undrain in manual revert instructions."""
+    # Case 1: transient unknown (2 timeouts) then draining=true -> undrains cleanly
+    c1 = tmp_path / "transient_unknown_ok"
+    c1.mkdir()
+    ctx1 = _setup_bridge_deploy_env(
+        c1,
+        research_host_loaded=True,
+        host_kickstart_fail=True,
+        drain_get_fail_polls_after_ks=2,
+        bridge_clock_step_s=1,
+    )
+    res1 = _run_deploy(
+        ctx1,
+        c1,
+        args=["--bridge"],
+        extra_env={"DALTON_RESEARCH_HOST_DRAIN_CHECK_TIMEOUT": "10"},
+    )
+    assert res1.returncode != 0
+    _assert_no_test_tokens(res1)
+    assert "research-host undrained and accepting requests" in res1.stdout
+    assert "POST-REVERT REPORT: all revert steps passed" in res1.stdout
+    assert Path(ctx1["drain_state_file"]).read_text().strip() == "0"
+    events1 = Path(ctx1["events_trace"]).read_text().splitlines()
+    assert "curl:research_host_drain_get:timeout#1" in events1
+    assert "curl:research_host_drain_get:timeout#2" in events1
+    assert "curl:research_host_undrain_post" in events1
+
+    # Case 2: persistent unknown on auto-revert -> records research_host_undrain + recovery cmd
+    c2 = tmp_path / "persistent_unknown_revert"
+    c2.mkdir()
+    ctx2 = _setup_bridge_deploy_env(
+        c2,
+        research_host_loaded=True,
+        host_kickstart_fail=True,
+        drain_get_fail_polls_after_ks=99,
+        bridge_clock_step_s=1,
+    )
+    res2 = _run_deploy(
+        ctx2,
+        c2,
+        args=["--bridge"],
+        extra_env={"DALTON_RESEARCH_HOST_DRAIN_CHECK_TIMEOUT": "3"},
+    )
+    assert res2.returncode != 0
+    _assert_no_test_tokens(res2)
+    assert "status remained unknown after 3s" in res2.stderr
+    assert "POST-REVERT REPORT: FAILED" in res2.stdout
+    assert "research_host_undrain" in res2.stdout
+    assert "undrain_research_host" in res2.stdout
+    events2 = Path(ctx2["events_trace"]).read_text().splitlines()
+    assert "curl:research_host_drain_get:timeout#1" in events2
+    assert "curl:research_host_drain_get:timeout#2" in events2
+
+    # Case 3: persistent unknown on migrating deploy -> manual instructions include recovery cmd
+    c3 = tmp_path / "persistent_unknown_migrating"
+    c3.mkdir()
+    ctx3 = _setup_bridge_deploy_env(
+        c3,
+        research_host_loaded=True,
+        host_kickstart_fail=True,
+        drain_get_fail_polls_after_ks=99,
+        with_migration_change=True,
+        bridge_clock_step_s=1,
+    )
+    res3 = _run_deploy(
+        ctx3,
+        c3,
+        args=["--bridge"],
+        extra_env={"DALTON_RESEARCH_HOST_DRAIN_CHECK_TIMEOUT": "3"},
+    )
+    assert res3.returncode != 0
+    _assert_no_test_tokens(res3)
+    assert "AUTO-REVERT ABORTED" in res3.stdout
+    assert "research_host_undrain" in res3.stdout
+    assert "undrain_research_host" in res3.stdout
+
+
+def test_research_host_pid_poll_uses_deadline_observation_for_unknown_vs_unchanged(
+    tmp_path: Path,
+) -> None:
+    """When PID polling sees the old PID on poll 1 and then cannot observe a PID through the
+    deadline, it must report state=unknown (NOT unchanged). When the old PID is still observed
+    at the deadline, it reports state=unchanged."""
+    # Case 1: old PID on poll 1, then missing at deadline -> state=unknown
+    c1 = tmp_path / "old_then_missing_unknown"
+    c1.mkdir()
+    ctx1 = _setup_bridge_deploy_env(
+        c1,
+        research_host_loaded=True,
+        host_pid_old_then_missing_after_ks=True,
+        bridge_clock_step_s=1,
+    )
+    res1 = _run_deploy(ctx1, c1, args=["--bridge"])
+    assert res1.returncode != 0
+    _assert_no_test_tokens(res1)
+    assert "could not confirm a new PID" in res1.stderr
+    assert "state=unknown" in res1.stderr
+    assert "research_host_replacement_state=unknown" in res1.stdout
+    assert "research_host_replaced=0" in res1.stdout
+    assert "research-host undrained and accepting requests" in res1.stdout
+
+    # Case 2: old PID observed steadily through deadline -> state=unchanged
+    c2 = tmp_path / "steady_old_unchanged"
+    c2.mkdir()
+    ctx2 = _setup_bridge_deploy_env(
+        c2,
+        research_host_loaded=True,
+        host_kickstart_no_pid_change=True,
+        bridge_clock_step_s=1,
+    )
+    res2 = _run_deploy(ctx2, c2, args=["--bridge"])
+    assert res2.returncode != 0
+    _assert_no_test_tokens(res2)
+    assert "process PID did not change" in res2.stderr
+    assert "research_host_replacement_state=unchanged" in res2.stdout
+    assert "research_host_replaced=0" in res2.stdout
+
+
+def test_research_host_revert_confirms_pid_replacement_before_health_and_records_failure(
+    tmp_path: Path,
+) -> None:
+    """On revert restart of research-host, deploy must confirm a new PID before running
+    /healthz so a still-running new-version process is never mistaken for a healthy revert:
+    Case 1: revert kickstart returns 0 with unchanged PID -> skips health check, records
+            research_host_revert_pid in failed_steps.
+    Case 2: revert kickstart returns 0 with missing/unknown PID -> skips health check, records
+            research_host_revert_pid in failed_steps."""
+    for sub, no_change, missing in (
+        ("revert_pid_unchanged", True, False),
+        ("revert_pid_unknown", False, True),
+    ):
+        cdir = tmp_path / sub
+        cdir.mkdir()
+        ctx = _setup_bridge_deploy_env(
+            cdir,
+            research_host_loaded=True,
+            backend_health_fail=True,
+            revert_host_kickstart_no_pid_change=no_change,
+            revert_host_pid_missing=missing,
+            bridge_clock_step_s=1,
+        )
+        res = _run_deploy(ctx, cdir, args=["--bridge"])
+        assert res.returncode != 0
+        _assert_no_test_tokens(res)
+        assert "POST-REVERT CHECK: research-host health OK" not in res.stdout
+        assert "POST-REVERT REPORT: FAILED" in res.stdout
+        assert "research_host_revert_pid" in res.stdout
+        if no_change:
+            assert "revert kickstart returned 0 but process PID did not change" in res.stderr
+        else:
+            assert "revert kickstart returned 0 but could not confirm a new PID" in res.stderr
