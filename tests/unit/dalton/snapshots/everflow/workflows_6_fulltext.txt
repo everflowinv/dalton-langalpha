@@ -735,7 +735,7 @@ const _MODEL_CHECK_SCHEMA = {
   required: ['files', 'summary', 'readable', 'final_status', 'actionable_count', 'missing_required_sheets'],
 }
 
-// Stage 4 (P1): server-side historical number audit (`check_model_numbers`)
+// Stage 4 (P1): server-side historical number audit (`check_model_numbers`, hint-only)
 const _MODEL_AUDIT_SCHEMA = {
   type: 'object',
   properties: {
@@ -744,13 +744,13 @@ const _MODEL_AUDIT_SCHEMA = {
     audit_json_path: { type: ['string', 'null'] },
     audit_md_path: { type: ['string', 'null'] },
     model_sha256: { type: ['string', 'null'] },
-    pass_count: { type: 'integer' },
-    fail_count: { type: 'integer' },
+    match_count: { type: 'integer' },
+    possible_mismatch_count: { type: 'integer' },
     missing_evidence_count: { type: 'integer' },
-    fail_items: { type: 'array', items: { type: 'string' } },
+    possible_mismatch_items: { type: 'array', items: { type: 'string' } },
     missing_evidence_items: { type: 'array', items: { type: 'string' } },
   },
-  required: ['files', 'summary', 'model_sha256', 'pass_count', 'fail_count', 'missing_evidence_count'],
+  required: ['files', 'summary', 'model_sha256', 'match_count', 'possible_mismatch_count', 'missing_evidence_count'],
 }
 
 // Stage 5 (P1): zero-tool cross-family independent model review (`dalton-model-reviewer`)
@@ -2711,17 +2711,17 @@ async function runModelingPipeline(ctx) {
     let p1LedgerOk = true
 
     if (auditEnabled) {
-      // 阶段 4：服务端数字核验（check_model_numbers）
+      // 阶段 4：服务端数字核验（check_model_numbers，仅提示、不进入自动改模回路）
       const auditPhase = setPhase(fixRounds === 0 ? '模型历史数字核验' : `模型历史数字复核 ${fixRounds}`)
       const auditLabel = fixRounds === 0 ? '模型数字核验' : `模型数字复核 ${fixRounds}`
       const filingArg = filingPaths.length
         ? `, filing_paths=${JSON.stringify(filingPaths)}`
         : ''
       const auditPrompt = [
-        `对 ${C}（${T}）候选模型 ${candidatePath}（sha256：${modelSha || '见账本'}）执行服务端历史披露数字核验（不修改模型文件）。`,
+        `对 ${C}（${T}）候选模型 ${candidatePath}（sha256：${modelSha || '见账本'}）执行服务端历史披露数字核验（仅提示、不修改模型文件）。`,
         `直接调用服务端工具 \`check_model_numbers(model_path="${candidatePath}", ticker="${T}", research_dir="${R}", coord_map_path="${coordMapPath}", mode="${effMode}"${filingArg})\`。`,
         `工具会自动把结果写入 ${auditJsonPath} 与 ${auditMdPath}。`,
-        `严格按工具返回 JSON 回传：files（含 ${auditJsonPath} 与 ${auditMdPath}）、summary、audit_json_path、audit_md_path、model_sha256、pass_count、fail_count、missing_evidence_count、fail_items、missing_evidence_items。`,
+        `严格按工具返回 JSON 回传：files（含 ${auditJsonPath} 与 ${auditMdPath}）、summary、audit_json_path、audit_md_path、model_sha256、match_count、possible_mismatch_count、missing_evidence_count、possible_mismatch_items、missing_evidence_items。`,
       ].join('\n')
 
       const auditRes = await _mSafeAgent(auditPrompt, {
@@ -2736,7 +2736,7 @@ async function runModelingPipeline(ctx) {
         _mHasPath(auditRes.files, auditJsonPath, W) &&
         _mHasPath(auditRes.files, auditMdPath, W)
       )
-      // 从与候选完整哈希匹配的磁盘报告读取修改回路计数，并与子任务回传及 Markdown 核对
+      // 从与候选完整哈希匹配的磁盘报告读取三态计数（只提示，不写入 mergedActionable）
       const diskAudit = await _mReadAuditReportOnDisk(R, modelSha, W)
       const diskAuditChecked = Boolean(diskAudit && diskAudit.available)
       const diskAuditValid = Boolean(diskAuditChecked && diskAudit.ok && diskAudit.counts)
@@ -2749,33 +2749,37 @@ async function runModelingPipeline(ctx) {
         _mRemoveItem(failedStages, 'audit')
         _mPushUnique(artifacts, auditJsonPath)
         _mPushUnique(artifacts, auditMdPath)
-        let effFailCnt = typeof auditRes.fail_count === 'number' ? auditRes.fail_count : 0
-        let effFailItems = Array.isArray(auditRes.fail_items) ? auditRes.fail_items : []
+        let effPossibleMismatchCnt = typeof auditRes.possible_mismatch_count === 'number' ? auditRes.possible_mismatch_count : 0
+        let effPossibleMismatchItems = Array.isArray(auditRes.possible_mismatch_items) ? auditRes.possible_mismatch_items : []
         let effMissingItems = Array.isArray(auditRes.missing_evidence_items) ? auditRes.missing_evidence_items : []
         if (diskAuditChecked && diskAuditValid) {
           const dCounts = diskAudit.counts
           if (
-            auditRes.pass_count !== dCounts.PASS ||
-            auditRes.fail_count !== dCounts.FAIL ||
+            auditRes.match_count !== dCounts.MATCH ||
+            auditRes.possible_mismatch_count !== dCounts.POSSIBLE_MISMATCH ||
             auditRes.missing_evidence_count !== dCounts.MISSING_EVIDENCE
           ) {
             log(
-              `[modeling] 数字核验子任务回传计数（PASS=${auditRes.pass_count}, FAIL=${auditRes.fail_count}, MISSING=${auditRes.missing_evidence_count}）与磁盘报告（PASS=${dCounts.PASS}, FAIL=${dCounts.FAIL}, MISSING=${dCounts.MISSING_EVIDENCE}）不一致，以磁盘报告为准`
+              `[modeling] 数字核验子任务回传计数（MATCH=${auditRes.match_count}, POSSIBLE_MISMATCH=${auditRes.possible_mismatch_count}, MISSING=${auditRes.missing_evidence_count}）与磁盘报告（MATCH=${dCounts.MATCH}, POSSIBLE_MISMATCH=${dCounts.POSSIBLE_MISMATCH}, MISSING=${dCounts.MISSING_EVIDENCE}）不一致，以磁盘报告为准`
             )
           }
-          effFailCnt = dCounts.FAIL
-          effFailItems = Array.isArray(diskAudit.fail_items) && diskAudit.fail_items.length
-            ? diskAudit.fail_items
-            : effFailItems
+          effPossibleMismatchCnt = dCounts.POSSIBLE_MISMATCH
+          effPossibleMismatchItems = Array.isArray(diskAudit.possible_mismatch_items) && diskAudit.possible_mismatch_items.length
+            ? diskAudit.possible_mismatch_items
+            : effPossibleMismatchItems
           effMissingItems = Array.isArray(diskAudit.missing_evidence_items) && diskAudit.missing_evidence_items.length
             ? diskAudit.missing_evidence_items
             : effMissingItems
         }
-        if (effFailCnt > 0) {
-          if (effFailItems.length > 0) {
-            for (const fi of effFailItems) _mPushUnique(mergedActionable, `[历史数字核验 FAIL] ${fi}`)
+        // POSSIBLE_MISMATCH 只作提示（写入报告、审查附件与交付遗留清单），绝不进入 mergedActionable 修改回路
+        if (effPossibleMismatchCnt > 0) {
+          if (!Array.isArray(openByClass.possible_mismatch)) openByClass.possible_mismatch = []
+          if (effPossibleMismatchItems.length > 0) {
+            for (const pm of effPossibleMismatchItems) {
+              _mPushUnique(openByClass.possible_mismatch, `[历史数字核验待核对 POSSIBLE_MISMATCH] ${pm}`)
+            }
           } else {
-            _mPushUnique(mergedActionable, `[历史数字核验 FAIL] 发现 ${effFailCnt} 项历史实数或单季差分不符，见 ${auditMdPath}`)
+            _mPushUnique(openByClass.possible_mismatch, `[历史数字核验待核对 POSSIBLE_MISMATCH] 发现 ${effPossibleMismatchCnt} 项历史数字待人工核对，见 ${auditMdPath}`)
           }
         }
         for (const me of effMissingItems) {
@@ -2885,9 +2889,14 @@ async function runModelingPipeline(ctx) {
             if (fs === 'audit' || fs === 'review') _mPushUnique(failedStages, fs)
           }
         }
-        if (p1Upd.audit_counts && p1Upd.audit_counts.FAIL > 0 && Array.isArray(p1Upd.audit_fail_items)) {
-          for (const fi of p1Upd.audit_fail_items) {
-            _mPushUnique(mergedActionable, `[历史数字核验 FAIL] ${fi}`)
+        if (
+          p1Upd.audit_counts &&
+          p1Upd.audit_counts.POSSIBLE_MISMATCH > 0 &&
+          Array.isArray(p1Upd.audit_possible_mismatch_items)
+        ) {
+          if (!Array.isArray(openByClass.possible_mismatch)) openByClass.possible_mismatch = []
+          for (const pm of p1Upd.audit_possible_mismatch_items) {
+            _mPushUnique(openByClass.possible_mismatch, `[历史数字核验待核对 POSSIBLE_MISMATCH] ${pm}`)
           }
         }
       } else {
@@ -2942,7 +2951,6 @@ async function runModelingPipeline(ctx) {
         : `--out "${candidatePath}" --in-place --prior-coord-map "${coordMapPath}" --coord-map-out "${coordMapPath}"`
       const fixShaArg = modelSha ? ` --expected-baseline-sha256 "${modelSha}"` : ''
       const fixRefSources = [checkMdPath]
-      if (auditEnabled) fixRefSources.push(auditMdPath)
       const fixReviewPhrase = reviewEnabled ? '与独立审查意见' : ''
       const fixPrompt = [
         `根据本轮范围检查报告 ${fixRefSources.join('、')}${fixReviewPhrase}，仅修复以下「本轮可修（actionable）」问题（第 ${fixRounds}/2 轮；不改动基线遗留、缺证据与不适用项）：`,
@@ -3803,16 +3811,26 @@ async function reviseModelForReport(ctx) {
       const revFilingArg = revFilingPaths.length
         ? `, filing_paths=${JSON.stringify(revFilingPaths)}`
         : ''
+      // Pass actual changed historical cell coordinates detected by adjacent-candidate probe directly
+      // so re-audit never drops changed cells omitted from coord_map or older than recent windows.
       // When prior audit evidence was invalidated (rather than a scoped historical edit),
-      // expand to full recent historical scope (mode="build", no coord_map narrowing) so
-      // re-audit never writes a 0-cell PASS report.
-      const expandScope = Boolean(!histProbe || !histProbe.ok || !histProbe.touched_historical)
+      // expand to full historical scope (mode="build", no coord_map narrowing).
+      const probedChangedCells = Array.isArray(histProbe && histProbe.cells)
+        ? histProbe.cells.filter((c) => typeof c === 'string' && c.trim() && !c.trim().startsWith('<'))
+        : []
+      const priorAuditInvalidated = Boolean(
+        !histProbe || !histProbe.ok || !histProbe.prior_audit_sha || !histProbe.touched_historical
+      )
+      const expandScope = Boolean(priorAuditInvalidated || probedChangedCells.length === 0)
       const revAuditMode = expandScope ? 'build' : effMode
       const revCmArg = expandScope ? '' : `, coord_map_path="${coordMapPath}"`
+      const revTargetCellsArg = probedChangedCells.length
+        ? `, target_cells=${JSON.stringify(probedChangedCells)}`
+        : ''
       const revAuditPrompt = [
-        `报告联动改模触及历史实际值或前轮核验证据已失效，请对新候选 ${nextPath}（sha256：${nextSha}）补跑一次单遍历史披露数字核验（不修改模型文件）：`,
-        `调用服务端工具 \`check_model_numbers(model_path="${nextPath}", ticker="${T}", research_dir="${R}"${revCmArg}, mode="${revAuditMode}"${revFilingArg})\`。`,
-        `严格按工具返回 JSON 回传：files（含 ${auditJsonPath} 与 ${auditMdPath}）、summary、audit_json_path、audit_md_path、model_sha256、pass_count、fail_count、missing_evidence_count、fail_items、missing_evidence_items。`,
+        `报告联动改模触及历史实际值或前轮核验证据已失效，请对新候选 ${nextPath}（sha256：${nextSha}）补跑一次单遍历史披露数字核验（仅提示、不修改模型文件）：`,
+        `调用服务端工具 \`check_model_numbers(model_path="${nextPath}", ticker="${T}", research_dir="${R}"${revCmArg}${revTargetCellsArg}, mode="${revAuditMode}"${revFilingArg})\`。`,
+        `严格按工具返回 JSON 回传：files（含 ${auditJsonPath} 与 ${auditMdPath}）、summary、audit_json_path、audit_md_path、model_sha256、match_count、possible_mismatch_count、missing_evidence_count、possible_mismatch_items、missing_evidence_items。`,
       ].join('\n')
       const revAuditRes = await _mSafeAgent(revAuditPrompt, {
         agentType: 'general-purpose',
@@ -3873,16 +3891,16 @@ async function reviseModelForReport(ctx) {
       } else {
         _mPushUnique(arts, auditJsonPath)
         _mPushUnique(arts, auditMdPath)
-        const effRevFailCnt = revDiskChecked && revDiskValid
-          ? revDiskAudit.counts.FAIL
-          : (typeof revAuditRes.fail_count === 'number' ? revAuditRes.fail_count : 0)
-        const effRevFailItems = revDiskChecked && revDiskValid && Array.isArray(revDiskAudit.fail_items) && revDiskAudit.fail_items.length
-          ? revDiskAudit.fail_items
-          : (Array.isArray(revAuditRes.fail_items) ? revAuditRes.fail_items : [])
-        if (effRevFailCnt > 0) {
+        const effRevPmCnt = revDiskChecked && revDiskValid
+          ? revDiskAudit.counts.POSSIBLE_MISMATCH
+          : (typeof revAuditRes.possible_mismatch_count === 'number' ? revAuditRes.possible_mismatch_count : 0)
+        const effRevPmItems = revDiskChecked && revDiskValid && Array.isArray(revDiskAudit.possible_mismatch_items) && revDiskAudit.possible_mismatch_items.length
+          ? revDiskAudit.possible_mismatch_items
+          : (Array.isArray(revAuditRes.possible_mismatch_items) ? revAuditRes.possible_mismatch_items : [])
+        if (effRevPmCnt > 0) {
           st = 'delivered_with_open_issues'
-          for (const fi of effRevFailItems) {
-            _mPushUnique(revOpenIssues, `[历史数字核验 FAIL] ${fi}`)
+          for (const pm of effRevPmItems) {
+            _mPushUnique(revOpenIssues, `[历史数字核验待核对 POSSIBLE_MISMATCH] ${pm}`)
           }
         }
         const p1RevOk = await _mUpdateP1Ledger({
@@ -4265,7 +4283,7 @@ const _MODEL_CHECK_SCHEMA = {
   required: ['files', 'summary', 'readable', 'final_status', 'actionable_count', 'missing_required_sheets'],
 }
 
-// Stage 4 (P1): server-side historical number audit (`check_model_numbers`)
+// Stage 4 (P1): server-side historical number audit (`check_model_numbers`, hint-only)
 const _MODEL_AUDIT_SCHEMA = {
   type: 'object',
   properties: {
@@ -4274,13 +4292,13 @@ const _MODEL_AUDIT_SCHEMA = {
     audit_json_path: { type: ['string', 'null'] },
     audit_md_path: { type: ['string', 'null'] },
     model_sha256: { type: ['string', 'null'] },
-    pass_count: { type: 'integer' },
-    fail_count: { type: 'integer' },
+    match_count: { type: 'integer' },
+    possible_mismatch_count: { type: 'integer' },
     missing_evidence_count: { type: 'integer' },
-    fail_items: { type: 'array', items: { type: 'string' } },
+    possible_mismatch_items: { type: 'array', items: { type: 'string' } },
     missing_evidence_items: { type: 'array', items: { type: 'string' } },
   },
-  required: ['files', 'summary', 'model_sha256', 'pass_count', 'fail_count', 'missing_evidence_count'],
+  required: ['files', 'summary', 'model_sha256', 'match_count', 'possible_mismatch_count', 'missing_evidence_count'],
 }
 
 // Stage 5 (P1): zero-tool cross-family independent model review (`dalton-model-reviewer`)
@@ -6241,17 +6259,17 @@ async function runModelingPipeline(ctx) {
     let p1LedgerOk = true
 
     if (auditEnabled) {
-      // 阶段 4：服务端数字核验（check_model_numbers）
+      // 阶段 4：服务端数字核验（check_model_numbers，仅提示、不进入自动改模回路）
       const auditPhase = setPhase(fixRounds === 0 ? '模型历史数字核验' : `模型历史数字复核 ${fixRounds}`)
       const auditLabel = fixRounds === 0 ? '模型数字核验' : `模型数字复核 ${fixRounds}`
       const filingArg = filingPaths.length
         ? `, filing_paths=${JSON.stringify(filingPaths)}`
         : ''
       const auditPrompt = [
-        `对 ${C}（${T}）候选模型 ${candidatePath}（sha256：${modelSha || '见账本'}）执行服务端历史披露数字核验（不修改模型文件）。`,
+        `对 ${C}（${T}）候选模型 ${candidatePath}（sha256：${modelSha || '见账本'}）执行服务端历史披露数字核验（仅提示、不修改模型文件）。`,
         `直接调用服务端工具 \`check_model_numbers(model_path="${candidatePath}", ticker="${T}", research_dir="${R}", coord_map_path="${coordMapPath}", mode="${effMode}"${filingArg})\`。`,
         `工具会自动把结果写入 ${auditJsonPath} 与 ${auditMdPath}。`,
-        `严格按工具返回 JSON 回传：files（含 ${auditJsonPath} 与 ${auditMdPath}）、summary、audit_json_path、audit_md_path、model_sha256、pass_count、fail_count、missing_evidence_count、fail_items、missing_evidence_items。`,
+        `严格按工具返回 JSON 回传：files（含 ${auditJsonPath} 与 ${auditMdPath}）、summary、audit_json_path、audit_md_path、model_sha256、match_count、possible_mismatch_count、missing_evidence_count、possible_mismatch_items、missing_evidence_items。`,
       ].join('\n')
 
       const auditRes = await _mSafeAgent(auditPrompt, {
@@ -6266,7 +6284,7 @@ async function runModelingPipeline(ctx) {
         _mHasPath(auditRes.files, auditJsonPath, W) &&
         _mHasPath(auditRes.files, auditMdPath, W)
       )
-      // 从与候选完整哈希匹配的磁盘报告读取修改回路计数，并与子任务回传及 Markdown 核对
+      // 从与候选完整哈希匹配的磁盘报告读取三态计数（只提示，不写入 mergedActionable）
       const diskAudit = await _mReadAuditReportOnDisk(R, modelSha, W)
       const diskAuditChecked = Boolean(diskAudit && diskAudit.available)
       const diskAuditValid = Boolean(diskAuditChecked && diskAudit.ok && diskAudit.counts)
@@ -6279,33 +6297,37 @@ async function runModelingPipeline(ctx) {
         _mRemoveItem(failedStages, 'audit')
         _mPushUnique(artifacts, auditJsonPath)
         _mPushUnique(artifacts, auditMdPath)
-        let effFailCnt = typeof auditRes.fail_count === 'number' ? auditRes.fail_count : 0
-        let effFailItems = Array.isArray(auditRes.fail_items) ? auditRes.fail_items : []
+        let effPossibleMismatchCnt = typeof auditRes.possible_mismatch_count === 'number' ? auditRes.possible_mismatch_count : 0
+        let effPossibleMismatchItems = Array.isArray(auditRes.possible_mismatch_items) ? auditRes.possible_mismatch_items : []
         let effMissingItems = Array.isArray(auditRes.missing_evidence_items) ? auditRes.missing_evidence_items : []
         if (diskAuditChecked && diskAuditValid) {
           const dCounts = diskAudit.counts
           if (
-            auditRes.pass_count !== dCounts.PASS ||
-            auditRes.fail_count !== dCounts.FAIL ||
+            auditRes.match_count !== dCounts.MATCH ||
+            auditRes.possible_mismatch_count !== dCounts.POSSIBLE_MISMATCH ||
             auditRes.missing_evidence_count !== dCounts.MISSING_EVIDENCE
           ) {
             log(
-              `[modeling] 数字核验子任务回传计数（PASS=${auditRes.pass_count}, FAIL=${auditRes.fail_count}, MISSING=${auditRes.missing_evidence_count}）与磁盘报告（PASS=${dCounts.PASS}, FAIL=${dCounts.FAIL}, MISSING=${dCounts.MISSING_EVIDENCE}）不一致，以磁盘报告为准`
+              `[modeling] 数字核验子任务回传计数（MATCH=${auditRes.match_count}, POSSIBLE_MISMATCH=${auditRes.possible_mismatch_count}, MISSING=${auditRes.missing_evidence_count}）与磁盘报告（MATCH=${dCounts.MATCH}, POSSIBLE_MISMATCH=${dCounts.POSSIBLE_MISMATCH}, MISSING=${dCounts.MISSING_EVIDENCE}）不一致，以磁盘报告为准`
             )
           }
-          effFailCnt = dCounts.FAIL
-          effFailItems = Array.isArray(diskAudit.fail_items) && diskAudit.fail_items.length
-            ? diskAudit.fail_items
-            : effFailItems
+          effPossibleMismatchCnt = dCounts.POSSIBLE_MISMATCH
+          effPossibleMismatchItems = Array.isArray(diskAudit.possible_mismatch_items) && diskAudit.possible_mismatch_items.length
+            ? diskAudit.possible_mismatch_items
+            : effPossibleMismatchItems
           effMissingItems = Array.isArray(diskAudit.missing_evidence_items) && diskAudit.missing_evidence_items.length
             ? diskAudit.missing_evidence_items
             : effMissingItems
         }
-        if (effFailCnt > 0) {
-          if (effFailItems.length > 0) {
-            for (const fi of effFailItems) _mPushUnique(mergedActionable, `[历史数字核验 FAIL] ${fi}`)
+        // POSSIBLE_MISMATCH 只作提示（写入报告、审查附件与交付遗留清单），绝不进入 mergedActionable 修改回路
+        if (effPossibleMismatchCnt > 0) {
+          if (!Array.isArray(openByClass.possible_mismatch)) openByClass.possible_mismatch = []
+          if (effPossibleMismatchItems.length > 0) {
+            for (const pm of effPossibleMismatchItems) {
+              _mPushUnique(openByClass.possible_mismatch, `[历史数字核验待核对 POSSIBLE_MISMATCH] ${pm}`)
+            }
           } else {
-            _mPushUnique(mergedActionable, `[历史数字核验 FAIL] 发现 ${effFailCnt} 项历史实数或单季差分不符，见 ${auditMdPath}`)
+            _mPushUnique(openByClass.possible_mismatch, `[历史数字核验待核对 POSSIBLE_MISMATCH] 发现 ${effPossibleMismatchCnt} 项历史数字待人工核对，见 ${auditMdPath}`)
           }
         }
         for (const me of effMissingItems) {
@@ -6415,9 +6437,14 @@ async function runModelingPipeline(ctx) {
             if (fs === 'audit' || fs === 'review') _mPushUnique(failedStages, fs)
           }
         }
-        if (p1Upd.audit_counts && p1Upd.audit_counts.FAIL > 0 && Array.isArray(p1Upd.audit_fail_items)) {
-          for (const fi of p1Upd.audit_fail_items) {
-            _mPushUnique(mergedActionable, `[历史数字核验 FAIL] ${fi}`)
+        if (
+          p1Upd.audit_counts &&
+          p1Upd.audit_counts.POSSIBLE_MISMATCH > 0 &&
+          Array.isArray(p1Upd.audit_possible_mismatch_items)
+        ) {
+          if (!Array.isArray(openByClass.possible_mismatch)) openByClass.possible_mismatch = []
+          for (const pm of p1Upd.audit_possible_mismatch_items) {
+            _mPushUnique(openByClass.possible_mismatch, `[历史数字核验待核对 POSSIBLE_MISMATCH] ${pm}`)
           }
         }
       } else {
@@ -6472,7 +6499,6 @@ async function runModelingPipeline(ctx) {
         : `--out "${candidatePath}" --in-place --prior-coord-map "${coordMapPath}" --coord-map-out "${coordMapPath}"`
       const fixShaArg = modelSha ? ` --expected-baseline-sha256 "${modelSha}"` : ''
       const fixRefSources = [checkMdPath]
-      if (auditEnabled) fixRefSources.push(auditMdPath)
       const fixReviewPhrase = reviewEnabled ? '与独立审查意见' : ''
       const fixPrompt = [
         `根据本轮范围检查报告 ${fixRefSources.join('、')}${fixReviewPhrase}，仅修复以下「本轮可修（actionable）」问题（第 ${fixRounds}/2 轮；不改动基线遗留、缺证据与不适用项）：`,
@@ -7333,16 +7359,26 @@ async function reviseModelForReport(ctx) {
       const revFilingArg = revFilingPaths.length
         ? `, filing_paths=${JSON.stringify(revFilingPaths)}`
         : ''
+      // Pass actual changed historical cell coordinates detected by adjacent-candidate probe directly
+      // so re-audit never drops changed cells omitted from coord_map or older than recent windows.
       // When prior audit evidence was invalidated (rather than a scoped historical edit),
-      // expand to full recent historical scope (mode="build", no coord_map narrowing) so
-      // re-audit never writes a 0-cell PASS report.
-      const expandScope = Boolean(!histProbe || !histProbe.ok || !histProbe.touched_historical)
+      // expand to full historical scope (mode="build", no coord_map narrowing).
+      const probedChangedCells = Array.isArray(histProbe && histProbe.cells)
+        ? histProbe.cells.filter((c) => typeof c === 'string' && c.trim() && !c.trim().startsWith('<'))
+        : []
+      const priorAuditInvalidated = Boolean(
+        !histProbe || !histProbe.ok || !histProbe.prior_audit_sha || !histProbe.touched_historical
+      )
+      const expandScope = Boolean(priorAuditInvalidated || probedChangedCells.length === 0)
       const revAuditMode = expandScope ? 'build' : effMode
       const revCmArg = expandScope ? '' : `, coord_map_path="${coordMapPath}"`
+      const revTargetCellsArg = probedChangedCells.length
+        ? `, target_cells=${JSON.stringify(probedChangedCells)}`
+        : ''
       const revAuditPrompt = [
-        `报告联动改模触及历史实际值或前轮核验证据已失效，请对新候选 ${nextPath}（sha256：${nextSha}）补跑一次单遍历史披露数字核验（不修改模型文件）：`,
-        `调用服务端工具 \`check_model_numbers(model_path="${nextPath}", ticker="${T}", research_dir="${R}"${revCmArg}, mode="${revAuditMode}"${revFilingArg})\`。`,
-        `严格按工具返回 JSON 回传：files（含 ${auditJsonPath} 与 ${auditMdPath}）、summary、audit_json_path、audit_md_path、model_sha256、pass_count、fail_count、missing_evidence_count、fail_items、missing_evidence_items。`,
+        `报告联动改模触及历史实际值或前轮核验证据已失效，请对新候选 ${nextPath}（sha256：${nextSha}）补跑一次单遍历史披露数字核验（仅提示、不修改模型文件）：`,
+        `调用服务端工具 \`check_model_numbers(model_path="${nextPath}", ticker="${T}", research_dir="${R}"${revCmArg}${revTargetCellsArg}, mode="${revAuditMode}"${revFilingArg})\`。`,
+        `严格按工具返回 JSON 回传：files（含 ${auditJsonPath} 与 ${auditMdPath}）、summary、audit_json_path、audit_md_path、model_sha256、match_count、possible_mismatch_count、missing_evidence_count、possible_mismatch_items、missing_evidence_items。`,
       ].join('\n')
       const revAuditRes = await _mSafeAgent(revAuditPrompt, {
         agentType: 'general-purpose',
@@ -7403,16 +7439,16 @@ async function reviseModelForReport(ctx) {
       } else {
         _mPushUnique(arts, auditJsonPath)
         _mPushUnique(arts, auditMdPath)
-        const effRevFailCnt = revDiskChecked && revDiskValid
-          ? revDiskAudit.counts.FAIL
-          : (typeof revAuditRes.fail_count === 'number' ? revAuditRes.fail_count : 0)
-        const effRevFailItems = revDiskChecked && revDiskValid && Array.isArray(revDiskAudit.fail_items) && revDiskAudit.fail_items.length
-          ? revDiskAudit.fail_items
-          : (Array.isArray(revAuditRes.fail_items) ? revAuditRes.fail_items : [])
-        if (effRevFailCnt > 0) {
+        const effRevPmCnt = revDiskChecked && revDiskValid
+          ? revDiskAudit.counts.POSSIBLE_MISMATCH
+          : (typeof revAuditRes.possible_mismatch_count === 'number' ? revAuditRes.possible_mismatch_count : 0)
+        const effRevPmItems = revDiskChecked && revDiskValid && Array.isArray(revDiskAudit.possible_mismatch_items) && revDiskAudit.possible_mismatch_items.length
+          ? revDiskAudit.possible_mismatch_items
+          : (Array.isArray(revAuditRes.possible_mismatch_items) ? revAuditRes.possible_mismatch_items : [])
+        if (effRevPmCnt > 0) {
           st = 'delivered_with_open_issues'
-          for (const fi of effRevFailItems) {
-            _mPushUnique(revOpenIssues, `[历史数字核验 FAIL] ${fi}`)
+          for (const pm of effRevPmItems) {
+            _mPushUnique(revOpenIssues, `[历史数字核验待核对 POSSIBLE_MISMATCH] ${pm}`)
           }
         }
         const p1RevOk = await _mUpdateP1Ledger({
@@ -8228,7 +8264,7 @@ const _MODEL_CHECK_SCHEMA = {
   required: ['files', 'summary', 'readable', 'final_status', 'actionable_count', 'missing_required_sheets'],
 }
 
-// Stage 4 (P1): server-side historical number audit (`check_model_numbers`)
+// Stage 4 (P1): server-side historical number audit (`check_model_numbers`, hint-only)
 const _MODEL_AUDIT_SCHEMA = {
   type: 'object',
   properties: {
@@ -8237,13 +8273,13 @@ const _MODEL_AUDIT_SCHEMA = {
     audit_json_path: { type: ['string', 'null'] },
     audit_md_path: { type: ['string', 'null'] },
     model_sha256: { type: ['string', 'null'] },
-    pass_count: { type: 'integer' },
-    fail_count: { type: 'integer' },
+    match_count: { type: 'integer' },
+    possible_mismatch_count: { type: 'integer' },
     missing_evidence_count: { type: 'integer' },
-    fail_items: { type: 'array', items: { type: 'string' } },
+    possible_mismatch_items: { type: 'array', items: { type: 'string' } },
     missing_evidence_items: { type: 'array', items: { type: 'string' } },
   },
-  required: ['files', 'summary', 'model_sha256', 'pass_count', 'fail_count', 'missing_evidence_count'],
+  required: ['files', 'summary', 'model_sha256', 'match_count', 'possible_mismatch_count', 'missing_evidence_count'],
 }
 
 // Stage 5 (P1): zero-tool cross-family independent model review (`dalton-model-reviewer`)
@@ -10204,17 +10240,17 @@ async function runModelingPipeline(ctx) {
     let p1LedgerOk = true
 
     if (auditEnabled) {
-      // 阶段 4：服务端数字核验（check_model_numbers）
+      // 阶段 4：服务端数字核验（check_model_numbers，仅提示、不进入自动改模回路）
       const auditPhase = setPhase(fixRounds === 0 ? '模型历史数字核验' : `模型历史数字复核 ${fixRounds}`)
       const auditLabel = fixRounds === 0 ? '模型数字核验' : `模型数字复核 ${fixRounds}`
       const filingArg = filingPaths.length
         ? `, filing_paths=${JSON.stringify(filingPaths)}`
         : ''
       const auditPrompt = [
-        `对 ${C}（${T}）候选模型 ${candidatePath}（sha256：${modelSha || '见账本'}）执行服务端历史披露数字核验（不修改模型文件）。`,
+        `对 ${C}（${T}）候选模型 ${candidatePath}（sha256：${modelSha || '见账本'}）执行服务端历史披露数字核验（仅提示、不修改模型文件）。`,
         `直接调用服务端工具 \`check_model_numbers(model_path="${candidatePath}", ticker="${T}", research_dir="${R}", coord_map_path="${coordMapPath}", mode="${effMode}"${filingArg})\`。`,
         `工具会自动把结果写入 ${auditJsonPath} 与 ${auditMdPath}。`,
-        `严格按工具返回 JSON 回传：files（含 ${auditJsonPath} 与 ${auditMdPath}）、summary、audit_json_path、audit_md_path、model_sha256、pass_count、fail_count、missing_evidence_count、fail_items、missing_evidence_items。`,
+        `严格按工具返回 JSON 回传：files（含 ${auditJsonPath} 与 ${auditMdPath}）、summary、audit_json_path、audit_md_path、model_sha256、match_count、possible_mismatch_count、missing_evidence_count、possible_mismatch_items、missing_evidence_items。`,
       ].join('\n')
 
       const auditRes = await _mSafeAgent(auditPrompt, {
@@ -10229,7 +10265,7 @@ async function runModelingPipeline(ctx) {
         _mHasPath(auditRes.files, auditJsonPath, W) &&
         _mHasPath(auditRes.files, auditMdPath, W)
       )
-      // 从与候选完整哈希匹配的磁盘报告读取修改回路计数，并与子任务回传及 Markdown 核对
+      // 从与候选完整哈希匹配的磁盘报告读取三态计数（只提示，不写入 mergedActionable）
       const diskAudit = await _mReadAuditReportOnDisk(R, modelSha, W)
       const diskAuditChecked = Boolean(diskAudit && diskAudit.available)
       const diskAuditValid = Boolean(diskAuditChecked && diskAudit.ok && diskAudit.counts)
@@ -10242,33 +10278,37 @@ async function runModelingPipeline(ctx) {
         _mRemoveItem(failedStages, 'audit')
         _mPushUnique(artifacts, auditJsonPath)
         _mPushUnique(artifacts, auditMdPath)
-        let effFailCnt = typeof auditRes.fail_count === 'number' ? auditRes.fail_count : 0
-        let effFailItems = Array.isArray(auditRes.fail_items) ? auditRes.fail_items : []
+        let effPossibleMismatchCnt = typeof auditRes.possible_mismatch_count === 'number' ? auditRes.possible_mismatch_count : 0
+        let effPossibleMismatchItems = Array.isArray(auditRes.possible_mismatch_items) ? auditRes.possible_mismatch_items : []
         let effMissingItems = Array.isArray(auditRes.missing_evidence_items) ? auditRes.missing_evidence_items : []
         if (diskAuditChecked && diskAuditValid) {
           const dCounts = diskAudit.counts
           if (
-            auditRes.pass_count !== dCounts.PASS ||
-            auditRes.fail_count !== dCounts.FAIL ||
+            auditRes.match_count !== dCounts.MATCH ||
+            auditRes.possible_mismatch_count !== dCounts.POSSIBLE_MISMATCH ||
             auditRes.missing_evidence_count !== dCounts.MISSING_EVIDENCE
           ) {
             log(
-              `[modeling] 数字核验子任务回传计数（PASS=${auditRes.pass_count}, FAIL=${auditRes.fail_count}, MISSING=${auditRes.missing_evidence_count}）与磁盘报告（PASS=${dCounts.PASS}, FAIL=${dCounts.FAIL}, MISSING=${dCounts.MISSING_EVIDENCE}）不一致，以磁盘报告为准`
+              `[modeling] 数字核验子任务回传计数（MATCH=${auditRes.match_count}, POSSIBLE_MISMATCH=${auditRes.possible_mismatch_count}, MISSING=${auditRes.missing_evidence_count}）与磁盘报告（MATCH=${dCounts.MATCH}, POSSIBLE_MISMATCH=${dCounts.POSSIBLE_MISMATCH}, MISSING=${dCounts.MISSING_EVIDENCE}）不一致，以磁盘报告为准`
             )
           }
-          effFailCnt = dCounts.FAIL
-          effFailItems = Array.isArray(diskAudit.fail_items) && diskAudit.fail_items.length
-            ? diskAudit.fail_items
-            : effFailItems
+          effPossibleMismatchCnt = dCounts.POSSIBLE_MISMATCH
+          effPossibleMismatchItems = Array.isArray(diskAudit.possible_mismatch_items) && diskAudit.possible_mismatch_items.length
+            ? diskAudit.possible_mismatch_items
+            : effPossibleMismatchItems
           effMissingItems = Array.isArray(diskAudit.missing_evidence_items) && diskAudit.missing_evidence_items.length
             ? diskAudit.missing_evidence_items
             : effMissingItems
         }
-        if (effFailCnt > 0) {
-          if (effFailItems.length > 0) {
-            for (const fi of effFailItems) _mPushUnique(mergedActionable, `[历史数字核验 FAIL] ${fi}`)
+        // POSSIBLE_MISMATCH 只作提示（写入报告、审查附件与交付遗留清单），绝不进入 mergedActionable 修改回路
+        if (effPossibleMismatchCnt > 0) {
+          if (!Array.isArray(openByClass.possible_mismatch)) openByClass.possible_mismatch = []
+          if (effPossibleMismatchItems.length > 0) {
+            for (const pm of effPossibleMismatchItems) {
+              _mPushUnique(openByClass.possible_mismatch, `[历史数字核验待核对 POSSIBLE_MISMATCH] ${pm}`)
+            }
           } else {
-            _mPushUnique(mergedActionable, `[历史数字核验 FAIL] 发现 ${effFailCnt} 项历史实数或单季差分不符，见 ${auditMdPath}`)
+            _mPushUnique(openByClass.possible_mismatch, `[历史数字核验待核对 POSSIBLE_MISMATCH] 发现 ${effPossibleMismatchCnt} 项历史数字待人工核对，见 ${auditMdPath}`)
           }
         }
         for (const me of effMissingItems) {
@@ -10378,9 +10418,14 @@ async function runModelingPipeline(ctx) {
             if (fs === 'audit' || fs === 'review') _mPushUnique(failedStages, fs)
           }
         }
-        if (p1Upd.audit_counts && p1Upd.audit_counts.FAIL > 0 && Array.isArray(p1Upd.audit_fail_items)) {
-          for (const fi of p1Upd.audit_fail_items) {
-            _mPushUnique(mergedActionable, `[历史数字核验 FAIL] ${fi}`)
+        if (
+          p1Upd.audit_counts &&
+          p1Upd.audit_counts.POSSIBLE_MISMATCH > 0 &&
+          Array.isArray(p1Upd.audit_possible_mismatch_items)
+        ) {
+          if (!Array.isArray(openByClass.possible_mismatch)) openByClass.possible_mismatch = []
+          for (const pm of p1Upd.audit_possible_mismatch_items) {
+            _mPushUnique(openByClass.possible_mismatch, `[历史数字核验待核对 POSSIBLE_MISMATCH] ${pm}`)
           }
         }
       } else {
@@ -10435,7 +10480,6 @@ async function runModelingPipeline(ctx) {
         : `--out "${candidatePath}" --in-place --prior-coord-map "${coordMapPath}" --coord-map-out "${coordMapPath}"`
       const fixShaArg = modelSha ? ` --expected-baseline-sha256 "${modelSha}"` : ''
       const fixRefSources = [checkMdPath]
-      if (auditEnabled) fixRefSources.push(auditMdPath)
       const fixReviewPhrase = reviewEnabled ? '与独立审查意见' : ''
       const fixPrompt = [
         `根据本轮范围检查报告 ${fixRefSources.join('、')}${fixReviewPhrase}，仅修复以下「本轮可修（actionable）」问题（第 ${fixRounds}/2 轮；不改动基线遗留、缺证据与不适用项）：`,
@@ -11296,16 +11340,26 @@ async function reviseModelForReport(ctx) {
       const revFilingArg = revFilingPaths.length
         ? `, filing_paths=${JSON.stringify(revFilingPaths)}`
         : ''
+      // Pass actual changed historical cell coordinates detected by adjacent-candidate probe directly
+      // so re-audit never drops changed cells omitted from coord_map or older than recent windows.
       // When prior audit evidence was invalidated (rather than a scoped historical edit),
-      // expand to full recent historical scope (mode="build", no coord_map narrowing) so
-      // re-audit never writes a 0-cell PASS report.
-      const expandScope = Boolean(!histProbe || !histProbe.ok || !histProbe.touched_historical)
+      // expand to full historical scope (mode="build", no coord_map narrowing).
+      const probedChangedCells = Array.isArray(histProbe && histProbe.cells)
+        ? histProbe.cells.filter((c) => typeof c === 'string' && c.trim() && !c.trim().startsWith('<'))
+        : []
+      const priorAuditInvalidated = Boolean(
+        !histProbe || !histProbe.ok || !histProbe.prior_audit_sha || !histProbe.touched_historical
+      )
+      const expandScope = Boolean(priorAuditInvalidated || probedChangedCells.length === 0)
       const revAuditMode = expandScope ? 'build' : effMode
       const revCmArg = expandScope ? '' : `, coord_map_path="${coordMapPath}"`
+      const revTargetCellsArg = probedChangedCells.length
+        ? `, target_cells=${JSON.stringify(probedChangedCells)}`
+        : ''
       const revAuditPrompt = [
-        `报告联动改模触及历史实际值或前轮核验证据已失效，请对新候选 ${nextPath}（sha256：${nextSha}）补跑一次单遍历史披露数字核验（不修改模型文件）：`,
-        `调用服务端工具 \`check_model_numbers(model_path="${nextPath}", ticker="${T}", research_dir="${R}"${revCmArg}, mode="${revAuditMode}"${revFilingArg})\`。`,
-        `严格按工具返回 JSON 回传：files（含 ${auditJsonPath} 与 ${auditMdPath}）、summary、audit_json_path、audit_md_path、model_sha256、pass_count、fail_count、missing_evidence_count、fail_items、missing_evidence_items。`,
+        `报告联动改模触及历史实际值或前轮核验证据已失效，请对新候选 ${nextPath}（sha256：${nextSha}）补跑一次单遍历史披露数字核验（仅提示、不修改模型文件）：`,
+        `调用服务端工具 \`check_model_numbers(model_path="${nextPath}", ticker="${T}", research_dir="${R}"${revCmArg}${revTargetCellsArg}, mode="${revAuditMode}"${revFilingArg})\`。`,
+        `严格按工具返回 JSON 回传：files（含 ${auditJsonPath} 与 ${auditMdPath}）、summary、audit_json_path、audit_md_path、model_sha256、match_count、possible_mismatch_count、missing_evidence_count、possible_mismatch_items、missing_evidence_items。`,
       ].join('\n')
       const revAuditRes = await _mSafeAgent(revAuditPrompt, {
         agentType: 'general-purpose',
@@ -11366,16 +11420,16 @@ async function reviseModelForReport(ctx) {
       } else {
         _mPushUnique(arts, auditJsonPath)
         _mPushUnique(arts, auditMdPath)
-        const effRevFailCnt = revDiskChecked && revDiskValid
-          ? revDiskAudit.counts.FAIL
-          : (typeof revAuditRes.fail_count === 'number' ? revAuditRes.fail_count : 0)
-        const effRevFailItems = revDiskChecked && revDiskValid && Array.isArray(revDiskAudit.fail_items) && revDiskAudit.fail_items.length
-          ? revDiskAudit.fail_items
-          : (Array.isArray(revAuditRes.fail_items) ? revAuditRes.fail_items : [])
-        if (effRevFailCnt > 0) {
+        const effRevPmCnt = revDiskChecked && revDiskValid
+          ? revDiskAudit.counts.POSSIBLE_MISMATCH
+          : (typeof revAuditRes.possible_mismatch_count === 'number' ? revAuditRes.possible_mismatch_count : 0)
+        const effRevPmItems = revDiskChecked && revDiskValid && Array.isArray(revDiskAudit.possible_mismatch_items) && revDiskAudit.possible_mismatch_items.length
+          ? revDiskAudit.possible_mismatch_items
+          : (Array.isArray(revAuditRes.possible_mismatch_items) ? revAuditRes.possible_mismatch_items : [])
+        if (effRevPmCnt > 0) {
           st = 'delivered_with_open_issues'
-          for (const fi of effRevFailItems) {
-            _mPushUnique(revOpenIssues, `[历史数字核验 FAIL] ${fi}`)
+          for (const pm of effRevPmItems) {
+            _mPushUnique(revOpenIssues, `[历史数字核验待核对 POSSIBLE_MISMATCH] ${pm}`)
           }
         }
         const p1RevOk = await _mUpdateP1Ledger({

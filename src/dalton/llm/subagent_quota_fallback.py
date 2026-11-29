@@ -200,17 +200,57 @@ async def resolve_subscription_pool_fallback(
             pass
         return False
 
-    def _client_is_paid_or_custom(client: Any) -> bool:
+    def _verify_client_zero_dollar_route(
+        picked_tm: TaskModel,
+    ) -> tuple[bool, str]:
+        """Strictly verify the FINAL resolved TaskModel & client against real factory fields.
+
+        Real factory metadata (``src/llms/llm.py:969,1095`` & ``task_model.py:381``):
+        - ``TaskModel.is_custom_model`` and ``client.metadata["is_custom_model"]``
+        - ``client.metadata["billing_type"]`` (MUST equal ``"oauth"``; fail closed if missing!)
+        - ``client.metadata["manifest_model"]`` (MUST be in ``$0`` whitelist & system subscription catalog)
+        - ``client.metadata["provider_route"]`` (must not point to an off-manifest custom endpoint)
+        """
+        from src.dalton.llm.unattended_fallback import is_verified_system_subscription_model
+        from src.llms.llm import ROUTE_ENDPOINT_SEP
+        from src.llms.model_identity import client_is_custom_model
+
+        client = getattr(picked_tm, "client", None)
         if client is None:
-            return False
+            return False, "缺少客户端对象"
+        if bool(getattr(picked_tm, "is_custom_model", False)):
+            return False, "命中用户自定义模型(TaskModel.is_custom_model)"
+        if client_is_custom_model(client) is True:
+            return False, "命中用户自定义模型(client.metadata.is_custom_model)"
         meta = getattr(client, "metadata", None)
-        if isinstance(meta, dict):
-            if meta.get("is_custom") or meta.get("custom_model") or meta.get("custom_provider"):
-                return True
-            b_val = str(meta.get("billing") or "").strip().lower()
-            if b_val and b_val not in ("oauth", "subscription"):
-                return True
-        return False
+        if not isinstance(meta, dict):
+            return False, "客户端缺少计费路由元数据"
+        if meta.get("is_custom_model") or meta.get("custom_model") or meta.get("custom_provider"):
+            return False, "命中自定义模型或自定义供应商"
+        b_type = str(meta.get("billing_type") or "").strip().lower()
+        if b_type != "oauth":
+            return False, f"客户端计费路由非 OAuth 订阅({b_type or 'missing_billing_type'})"
+        prov_route = str(meta.get("provider_route") or "").strip()
+        if prov_route and ROUTE_ENDPOINT_SEP in prov_route:
+            return False, f"客户端指向非目录端点({prov_route})"
+        manifest_m = str(meta.get("manifest_model") or "").strip()
+        if not manifest_m:
+            return False, "客户端缺少目录模型标识(manifest_model)"
+        if (
+            manifest_m not in pool_whitelist
+            or _is_custom_shadowed(manifest_m)
+            or not is_verified_system_subscription_model(manifest_m)
+        ):
+            return False, f"客户端目录模型 {manifest_m} 不在 $0 系统订阅白名单内"
+        client_cat = catalog_model(client)
+        if client_cat:
+            if (
+                client_cat not in pool_whitelist
+                or _is_custom_shadowed(client_cat)
+                or not is_verified_system_subscription_model(client_cat)
+            ):
+                return False, f"客户端实际模型 {client_cat} 不在 $0 订阅白名单内"
+        return True, ""
 
     from src.dalton.llm.unattended_fallback import is_verified_system_subscription_model
 
@@ -219,31 +259,8 @@ async def resolve_subscription_pool_fallback(
             tried_details.append(f"{cand_name}(被同名自定义模型覆盖)")
             continue
 
-        admission: Any = None
-        if user_id or acquire_fn is not None:
-            try:
-                admission = await _acquire(
-                    subject_user_id=str(user_id or ""),
-                    candidate_model=cand_name,
-                    allowed_pool=allowed_pool,
-                    availability_fn=availability_fn,
-                )
-                if not admission.admitted:
-                    tried_details.append(f"{cand_name}({admission.reason or '未通过准入'})")
-                    continue
-                if getattr(admission, "billing", "oauth") not in ("oauth", "subscription"):
-                    tried_details.append(f"{cand_name}(非 $0 订阅计费路由)")
-                    continue
-            except Exception as exc:
-                logger.warning(
-                    "[SubagentQuotaFallback] Subscription pool admission check failed; skipping",
-                    subagent_type=subagent_type,
-                    candidate=cand_name,
-                    error=str(exc),
-                )
-                tried_details.append(f"{cand_name}(准入检查异常)")
-                continue
-
+        # Step 1: Resolve the EXACT TaskModel + client object FIRST so admission & dispatch
+        # always operate on the exact same client instance.
         picked: TaskModel | None = None
         if task_models is not None and callable(getattr(task_models, "resolve", None)):
             try:
@@ -280,42 +297,72 @@ async def resolve_subscription_pool_fallback(
                 model=None,
             )
 
-        # Codex R2 #8 fix: bind $0 admission strictly to the FINAL resolved model,
-        # credentials, and billing route (reject custom shadows & out-of-pool effort variants).
+        # Step 2: Verify the exact resolved TaskModel & client's real factory billing_type,
+        # is_custom_model, manifest_model, and catalog identity (fail closed on missing fields).
         final_name = str(picked.name or "").strip()
         if not final_name or final_name in excluded:
             tried_details.append(f"{cand_name}(最终映射模型无效或已排除)")
             continue
-        if _is_custom_shadowed(final_name) or _client_is_paid_or_custom(picked.client):
-            tried_details.append(f"{final_name}(命中自定义或付费计费路由)")
+        if _is_custom_shadowed(final_name):
+            tried_details.append(f"{final_name}(被同名自定义模型覆盖)")
             continue
         if final_name not in pool_whitelist or not is_verified_system_subscription_model(final_name):
             tried_details.append(f"{cand_name}->{final_name}(不在 $0 订阅白名单内)")
             continue
-        client_cat = catalog_model(picked.client) if picked.client is not None else ""
-        if client_cat and client_cat != final_name:
-            if (
-                client_cat not in pool_whitelist
-                or _is_custom_shadowed(client_cat)
-                or not is_verified_system_subscription_model(client_cat)
-            ):
-                tried_details.append(f"{final_name}/{client_cat}(客户端实际模型不在 $0 白名单内)")
-                continue
-        if final_name != cand_name and (user_id or acquire_fn is not None):
+        client_ok, client_reason = _verify_client_zero_dollar_route(picked)
+        if not client_ok:
+            tried_details.append(f"{final_name}({client_reason})")
+            continue
+
+        # Step 3: Live admission bound to THIS exact resolved client object & final model name.
+        if user_id or acquire_fn is not None:
+            _base_avail = availability_fn or inspect_subscription_availability
+
+            async def _client_bound_avail(
+                subj_uid: str,
+                m_name: str,
+                *args: Any,
+                _bound_client: Any = picked.client,
+                **kwargs: Any,
+            ) -> Any:
+                kwargs["client"] = _bound_client
+                return await _base_avail(subj_uid, m_name, *args, **kwargs)
+
             try:
-                final_adm = await _acquire(
+                admission = await _acquire(
                     subject_user_id=str(user_id or ""),
                     candidate_model=final_name,
                     allowed_pool=allowed_pool,
-                    availability_fn=availability_fn,
+                    availability_fn=_client_bound_avail,
                 )
-                if not final_adm.admitted or getattr(final_adm, "billing", "oauth") not in ("oauth", "subscription"):
-                    tried_details.append(f"{final_name}(最终变体未通过 $0 准入)")
+                if not admission.admitted:
+                    tried_details.append(f"{final_name}({admission.reason or '未通过准入'})")
                     continue
-            except Exception:
-                tried_details.append(f"{final_name}(最终变体准入异常)")
+                if getattr(admission, "billing", None) not in ("oauth", "subscription"):
+                    tried_details.append(f"{final_name}(非 $0 订阅计费路由)")
+                    continue
+                adm_route = getattr(admission, "route", None)
+                if adm_route is not None:
+                    r_bill = str(getattr(adm_route, "billing", "") or "").strip().lower()
+                    if r_bill and r_bill not in ("oauth", "subscription"):
+                        tried_details.append(f"{final_name}(准入路由非 OAuth 订阅:{r_bill})")
+                        continue
+                    r_prov = str(getattr(adm_route, "provider", "") or "").strip().lower()
+                    c_prov = str((getattr(picked.client, "metadata", None) or {}).get("pricing_provider") or "").strip().lower()
+                    if r_prov and c_prov and r_prov != c_prov:
+                        tried_details.append(f"{final_name}(客户端供应商 {c_prov} 与准入路由 {r_prov} 不一致)")
+                        continue
+            except Exception as exc:
+                logger.warning(
+                    "[SubagentQuotaFallback] Subscription pool admission check failed; skipping",
+                    subagent_type=subagent_type,
+                    candidate=final_name,
+                    error=str(exc),
+                )
+                tried_details.append(f"{final_name}(准入检查异常)")
                 continue
 
+        # Step 4: Verify live cooldown on THIS exact same client object.
         cand_cooldown = await check_oauth_quota_cooldown(
             picked.client,
             model_name=final_name,

@@ -2316,11 +2316,12 @@ def cleanup_receipt_temp_files(
 
     want_rid = _norm_opt_run_id(expected_run_id)
     rcpt_rid = _norm_opt_run_id(rdoc.get("run_id"))
-    if want_rid is not None:
-        if rcpt_rid is None:
-            return {"status": "skipped", "reason": "receipt_run_id_missing", "cleaned": []}
-        if rcpt_rid != want_rid:
-            return {"status": "skipped", "reason": "run_id_mismatch", "cleaned": []}
+    if want_rid is None:
+        return {"status": "skipped", "reason": "expected_run_id_missing", "cleaned": []}
+    if rcpt_rid is None:
+        return {"status": "skipped", "reason": "receipt_run_id_missing", "cleaned": []}
+    if rcpt_rid != want_rid:
+        return {"status": "skipped", "reason": "run_id_mismatch", "cleaned": []}
 
     # Strictly require receipt to bind to current candidate path AND full live 64-hex SHA-256
     rcpt_out_path = rdoc.get("candidate_path") or rdoc.get("output_path")
@@ -2673,7 +2674,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_clean_tmp.add_argument("--model", required=True)
     p_clean_tmp.add_argument("--workspace-dir", required=True)
-    p_clean_tmp.add_argument("--expected-run-id", default=None)
+    p_clean_tmp.add_argument("--expected-run-id", required=True)
 
     p_rec = sub.add_parser("recover", help="Recover an interrupted workbook/coord_map pair replacement")
     p_rec.add_argument("--model", required=True)

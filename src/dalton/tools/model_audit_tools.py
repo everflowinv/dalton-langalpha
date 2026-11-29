@@ -1,29 +1,32 @@
 """Server-side citation-based historical number verification for financial models (`check_model_numbers`).
 
+Hint-only verification (never auto-remodels or enters the 2-round fix loop):
 Reads the candidate `.xlsx` workbook and `coord_map.json` from the workspace backend via
 the real SandboxBackend binary download interface (`adownload_files` / capped download),
-extracts touched or newly added historical actuals (or recent historical scope when
-expanded / in build mode), reads each cell's model-annotated source citation (rightmost
-note column, per-column source row, cell comment, or provenance records — financial
-filings, earnings press releases, investor presentations/PPTX, earnings call transcripts,
-uploaded files, or web links), and verifies the value directly against the cited source's
-original text with deterministic unit conversion and §8 tolerances:
+extracts touched or newly added historical actuals (or explicit `target_cells` / full
+historical scope when expanded / in build mode), reads each cell's model-annotated source
+citation (rightmost note column, per-column source row, cell comment, or provenance
+records — financial filings, earnings press releases, investor presentations/PPTX,
+earnings call transcripts, uploaded files, or web links), and compares the value against
+the cited source's original text with deterministic unit conversion and §8 tolerances:
 
-- Found in cited source and within tolerance -> ``PASS``.
-- Found in cited source and clearly inconsistent -> ``FAIL`` (enters fix loop).
-- No citation, source cannot be opened, number not found in original text, or
-  period / unit / currency / accounting basis / segment basis cannot be confirmed ->
-  ``MISSING_EVIDENCE`` (recorded in report, never blocks delivery).
+- Found in cited source and within tolerance -> ``MATCH``.
+- Found in cited source original text and differs beyond tolerance -> ``POSSIBLE_MISMATCH``
+  (hint-only: written to ``model-audit.md/.json``, attached read-only for independent
+  review, and listed in ``remaining-issues.md`` with cell, citation, model value, source
+  value, and source excerpt for human inspection; never triggers automatic remodeling).
+- Everything else (no citation, source cannot be opened, number/period/column/row not
+  unambiguously confirmed, unit/currency/accounting basis/segment basis unknown or
+  mismatched, or conflict) -> ``MISSING_EVIDENCE``.
 
-SEC structured data (`companyfacts` / XBRL) is strictly a supplementary cross-check used
-ONLY when a cell's citation is an SEC periodic report AND period start/end dates are
-explicitly confirmed (no fiscal-year inference, no default `"statutory"` basis, no
-`"filed date wins"` heuristics).
+SEC structured data (`companyfacts` / XBRL) is used ONLY when a cell's citation is that
+SEC periodic report AND period dates are explicitly confirmed, solely to establish
+``MATCH``; it never produces ``POSSIBLE_MISMATCH`` on its own.
 
-Segment restatement is verified by column/block basis: restated (new-basis) columns are
-checked against restatement sources, legacy (old-basis) columns against original
-disclosures, basis mismatch yields ``MISSING_EVIDENCE`` ("口径不同") rather than ``FAIL``,
-and overlapping reconciliation rows are skipped from cell-by-cell verification.
+Segment restatement is verified strictly by column/block basis: both model and source
+segment bases must be known and equal (either side unknown or mismatched yields
+``MISSING_EVIDENCE``), and overlapping reconciliation rows are skipped from cell-by-cell
+verification.
 
 Writes ``<research_dir>/model_dump/model-audit.json`` and ``model-audit.md`` bound to
 the live candidate 64-hex ``model_sha256`` and validates write-back success.
@@ -326,7 +329,7 @@ _RECONCILIATION_ROW_RE = re.compile(
     re.IGNORECASE,
 )
 _NEW_SEGMENT_BASIS_RE = re.compile(
-    r"(?:新口径|重述后|重述口径|重述|重分类|restated|new\s+(?:segment|basis)|reclassif(?:ied|ication)|reorganized|post[\s\-]?restatement)",
+    r"(?:新口径|重述后|重述口径|重述(?!前)|重分类|(?<!pre[\s\-])restated|new\s+(?:segment|basis)|reclassif(?:ied|ication)|reorganized|post[\s\-]?restatement)",
     re.IGNORECASE,
 )
 _OLD_SEGMENT_BASIS_RE = re.compile(
@@ -339,6 +342,7 @@ _SEC_CITATION_RE = re.compile(
     r"(?:\b10-[KQ](?:/A)?\b|\b20-F(?:/A)?\b|\b6-K\b|\b40-F(?:/A)?\b|\bSEC\b|\bEDGAR\b|\bXBRL\b|美国证券交易委员会)",
     re.IGNORECASE,
 )
+_SEC_FORM_EXTRACT_RE = re.compile(r"\b(10-[KQ]|20-F|40-F|6-K)(?:/A)?\b", re.IGNORECASE)
 _PRESS_RELEASE_RE = re.compile(
     r"(?:press\s+release|earnings\s+release|earnings\s+announcement|\bPR\b|业绩新闻稿|新闻稿|业绩公告|业绩快报|重述公告|\b8-K\b)",
     re.IGNORECASE,
@@ -358,7 +362,59 @@ _SOURCE_ROW_LABEL_RE = re.compile(
 _NO_CITATION_TOKENS: frozenset[str] = frozenset(
     {"", "-", "--", "—", "n/a", "na", "none", "null", "无", "无出处", "未标注", "tbd"}
 )
-_NUMBER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9.])[-−]?\d{1,3}(?:,\d{3})*(?:\.\d+)?(?![A-Za-z0-9.])|(?<![A-Za-z0-9.])[-−]?\d+(?:\.\d+)?(?![A-Za-z0-9.])")
+_NUMBER_TOKEN_RE = re.compile(
+    r"[\(（]\s*(?:\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*[\)）]"
+    r"|(?<![A-Za-z0-9.])[-−]?\d{1,3}(?:,\d{3})*(?:\.\d+)?(?![A-Za-z0-9.])"
+    r"|(?<![A-Za-z0-9.])[-−]?\d+(?:\.\d+)?(?![A-Za-z0-9.])"
+)
+_SUBSTRING_SAFE_ALIASES: frozenset[str] = frozenset(
+    {
+        "total revenue",
+        "total revenues",
+        "total net revenues",
+        "营业总收入",
+        "总收入",
+        "cost of revenue",
+        "cost of revenues",
+        "cost of sales",
+        "营业成本",
+        "gross profit",
+        "毛利润",
+        "operating income",
+        "operating profit",
+        "income from operations",
+        "营业利润",
+        "经营利润",
+        "net income attributable to ordinary shareholders",
+        "net income attributable to common stockholders",
+        "net income attributable to shareholders",
+        "net income",
+        "net profit",
+        "归母净利润",
+        "净利润",
+        "basic earnings per ads",
+        "basic epads",
+        "basic eps",
+        "basic earnings per share",
+        "基本每股收益",
+        "基本每ads收益",
+        "diluted earnings per ads",
+        "diluted epads",
+        "diluted eps",
+        "diluted earnings per share",
+        "稀释每股收益",
+        "摊薄每股收益",
+        "net cash provided by operating activities",
+        "operating cash flow",
+        "cash flow from operations",
+        "经营活动现金流净额",
+        "经营现金流",
+        "cash and cash equivalents",
+        "cash & cash equivalents",
+        "现金及现金等价物",
+        "期末现金",
+    }
+)
 _ADS_RE = re.compile(r"(?:epads|per[\s_-]*ads|\bads\b|\badr\b|每\s*ads)", re.IGNORECASE)
 _ORDINARY_SHARE_RE = re.compile(
     r"(?:per[\s_-]*(?:ordinary[\s_-]*|common[\s_-]*)?share|/shares|\bordinary\b|每普通股|每股)",
@@ -379,18 +435,38 @@ def _norm_rel(path: str) -> str:
     return clean.lstrip("/")
 
 
-def _normalize_metric_key(label: str) -> str:
+def _norm_url(url: str) -> str:
+    """Normalize URL strictly for exact-URL comparison (scheme/host lowercase, trim trailing slash on non-root path)."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        sp = urlsplit(raw)
+        scheme = sp.scheme.lower()
+        netloc = sp.netloc.lower()
+        path = sp.path.rstrip("/") if sp.path and sp.path != "/" else sp.path
+        return urlunsplit((scheme, netloc, path, sp.query, ""))
+    except Exception:
+        return raw.lower().rstrip("/")
+
+
+def _normalize_metric_key(label: str, *, is_segment: bool = False) -> str:
     raw = re.sub(r"\s+", " ", str(label or "").strip().lower())
     # Strip trailing parentheticals like "(RMB MM)" or "(Restated)" for alias matching
     stripped = re.sub(r"\s*[\(（][^)）]*[\)）]\s*$", "", raw).strip()
-    for candidate in (raw, stripped):
+    if not is_segment:
+        for candidate in (raw, stripped):
+            for key, aliases in _METRIC_ALIASES:
+                if candidate == key or candidate in aliases:
+                    return key
         for key, aliases in _METRIC_ALIASES:
-            if candidate == key or candidate in aliases:
-                return key
-    for key, aliases in _METRIC_ALIASES:
-        for alias in aliases:
-            if len(alias) >= 4 and alias in raw:
-                return key
+            for alias in aliases:
+                if alias in _SUBSTRING_SAFE_ALIASES:
+                    # Only match when label starts with the consolidated alias or has no segment prefix
+                    if stripped == alias or stripped.startswith(alias + " ") or stripped.startswith(alias + ","):
+                        return key
     slug = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "_", stripped or raw).strip("_")
     return slug or "unknown"
 
@@ -405,10 +481,11 @@ def _expand_year(y_str: str) -> int:
 def _normalize_period(raw: Any) -> tuple[str, str, int | None, int | None]:
     """Return ``(normalized_code, kind, fy_year, quarter_or_cum_months)``.
 
-    Delegates to ``model_fingerprint.parse_period_header`` first so historical column
-    recognition is 100% consistent across fingerprint, model_check, and audit.
+    Delegates to ``model_fingerprint.parse_extended_period_header`` first so historical
+    column recognition (including cumulative & segment-basis suffixes) is consistent
+    across audit and adjacent comparison without altering P0 fingerprint behavior.
     """
-    parsed = _model_fingerprint.parse_period_header(raw)
+    parsed = _model_fingerprint.parse_extended_period_header(raw)
     if isinstance(parsed, dict):
         kind = str(parsed.get("kind") or "other")
         norm = str(parsed.get("normalized") or "")
@@ -447,7 +524,7 @@ def _normalize_period(raw: Any) -> tuple[str, str, int | None, int | None]:
 
 
 def _is_forecast_header(raw: Any) -> bool:
-    parsed = _model_fingerprint.parse_period_header(raw)
+    parsed = _model_fingerprint.parse_extended_period_header(raw)
     if isinstance(parsed, dict):
         return bool(parsed.get("is_forecast"))
     s = str(raw or "").strip().upper()
@@ -785,6 +862,7 @@ def _parse_citation_spec(
     eff_seg_basis = col_basis_hint or row_basis_hint or note_seg_basis or section_basis_hint
     note_scale, note_scale_exp = _parse_unit_scale(stripped)
     note_currency = _normalize_currency(stripped)
+    sec_forms = sorted({m.group(1).upper() for m in _SEC_FORM_EXTRACT_RE.finditer(stripped)})
 
     return {
         "raw_note": clean,
@@ -795,6 +873,7 @@ def _parse_citation_spec(
         "referenced_urls": urls,
         "explicit_start": explicit_start,
         "explicit_end": explicit_end,
+        "sec_forms": sec_forms,
         "segment_basis": eff_seg_basis,
         "note_unit_scale": note_scale if note_scale_exp else None,
         "note_currency": note_currency,
@@ -943,6 +1022,7 @@ def _extract_model_historical_cells(
     ticker: str,
     coord_map: dict[str, Any] | None = None,
     mode: str = "auto",
+    target_cells: Sequence[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Extract target historical actual cells with source citations, basis, and segment metadata."""
     wb_val = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
@@ -964,6 +1044,24 @@ def _extract_model_historical_cells(
         if not target_sheets and wb_val.sheetnames:
             target_sheets = [wb_val.sheetnames[0]]
 
+        # Explicit target_cells (e.g. actual changed historical coordinates from adjacent probe)
+        explicit_target_by_sheet: dict[str, set[str]] = {}
+        explicit_target_any: set[str] = set()
+        for raw_tc in list(target_cells or ()):
+            s_tc = str(raw_tc or "").strip()
+            if not s_tc or s_tc.startswith("<"):
+                continue
+            if "!" in s_tc:
+                sh_part, c_part = s_tc.split("!", 1)
+                sh_clean = sh_part.strip().strip("'")
+                c_clean = c_part.strip().upper()
+                if sh_clean and c_clean:
+                    explicit_target_by_sheet.setdefault(sh_clean, set()).add(c_clean)
+                    if sh_clean in wb_val.sheetnames and sh_clean not in target_sheets:
+                        target_sheets.append(sh_clean)
+            else:
+                explicit_target_any.add(s_tc.upper())
+
         cm = coord_map if isinstance(coord_map, dict) else {}
         cm_touched_by_sheet: dict[str, set[str]] = {}
         for key in ("rollover_actual_cells", "touched_cells"):
@@ -974,6 +1072,13 @@ def _extract_model_historical_cells(
                         cm_touched_by_sheet.setdefault(str(sh), set()).update(
                             str(c).strip().upper() for c in cells if str(c).strip()
                         )
+        # Merge explicit target_cells so actual changed historical cells are ALWAYS covered
+        for sh_t, coords_t in explicit_target_by_sheet.items():
+            cm_touched_by_sheet.setdefault(sh_t, set()).update(coords_t)
+        if explicit_target_any:
+            for sh_t in target_sheets:
+                cm_touched_by_sheet.setdefault(sh_t, set()).update(explicit_target_any)
+
         cm_rollover_cols: dict[str, set[str]] = {}
         for key in ("rollover_actual_cols", "added_period_cols"):
             raw_map = cm.get(key)
@@ -985,7 +1090,10 @@ def _extract_model_historical_cells(
                         )
         cm_source_notes = cm.get("source_notes") if isinstance(cm.get("source_notes"), Mapping) else {}
 
-        has_scoped_edits = any(cm_touched_by_sheet.values()) or any(cm_rollover_cols.values())
+        has_scoped_edits = (
+            any(cm_touched_by_sheet.values())
+            or any(cm_rollover_cols.values())
+        )
         eff_mode = mode if mode in ("build", "update") else ("update" if has_scoped_edits else "build")
 
         extracted: list[dict[str, Any]] = []
@@ -1038,7 +1146,7 @@ def _extract_model_historical_cells(
             sheet_unit_scale, sheet_scale_explicit = _parse_unit_scale(unit_text)
             sheet_currency = _normalize_currency(unit_text)
 
-            # Detect period header row (row 1..6 with the most recognizable period headers via parse_period_header)
+            # Detect period header row (row 1..6 with the most recognizable period headers via parse_extended_period_header)
             best_hdr_row = 1
             best_period_cols: dict[int, dict[str, Any]] = {}
             for r_h in range(1, min(7, ws_v.max_row + 1)):
@@ -1047,7 +1155,7 @@ def _extract_model_historical_cells(
                     raw_h = ws_v.cell(r_h, c_h).value
                     if raw_h is None:
                         continue
-                    parsed_h = _model_fingerprint.parse_period_header(raw_h)
+                    parsed_h = _model_fingerprint.parse_extended_period_header(raw_h)
                     if isinstance(parsed_h, dict) and parsed_h.get("kind") in ("quarter", "annual", "cumulative"):
                         col_l = openpyxl.utils.get_column_letter(c_h)
                         p_kind = str(parsed_h["kind"])
@@ -1129,20 +1237,9 @@ def _extract_model_historical_cells(
             if not hist_cols:
                 continue
 
-            def _select_full_recent_hist() -> dict[int, dict[str, Any]]:
-                annuals = sorted(
-                    [i for i in hist_cols.values() if i["period_kind"] == "annual"],
-                    key=lambda x: (x["fy"] or 0, x["col_idx"]),
-                )[-3:]
-                quarters = sorted(
-                    [i for i in hist_cols.values() if i["period_kind"] == "quarter"],
-                    key=lambda x: (x["fy"] or 0, x["quarter"] or 0, x["col_idx"]),
-                )[-8:]
-                cumulatives = sorted(
-                    [i for i in hist_cols.values() if i["period_kind"] == "cumulative"],
-                    key=lambda x: (x["fy"] or 0, x["quarter"] or 0, x["col_idx"]),
-                )[-4:]
-                return {i["col_idx"]: i for i in (*annuals, *quarters, *cumulatives)}
+            def _select_full_hist() -> dict[int, dict[str, Any]]:
+                # Cover all historical columns (never drop earlier changed historical periods)
+                return dict(hist_cols)
 
             used_scoped_filter = False
             if eff_mode == "update" and has_scoped_edits:
@@ -1161,12 +1258,12 @@ def _extract_model_historical_cells(
                     used_scoped_filter = True
                 else:
                     # Forecast-only coord_map when audit was invoked (e.g., invalidated prior audit):
-                    # expand to recent historical scope rather than writing a 0-cell PASS report.
-                    selected_hist_cols = _select_full_recent_hist()
+                    # expand to full historical scope rather than writing a 0-cell report.
+                    selected_hist_cols = _select_full_hist()
                     scope_expanded = True
                     workbook_meta["scope_expanded"] = True
             else:
-                selected_hist_cols = _select_full_recent_hist()
+                selected_hist_cols = _select_full_hist()
 
             if not selected_hist_cols:
                 continue
@@ -1217,7 +1314,9 @@ def _extract_model_historical_cells(
                     skipped_reconciliation_rows.append(f"{sh}!row{r} ({label})")
                     continue
 
-                mkey = _normalize_metric_key(label)
+                row_seg_basis = _detect_segment_basis(label)
+                row_is_seg = bool(in_segment_section or row_seg_basis)
+                mkey = _normalize_metric_key(label, is_segment=row_is_seg)
                 row_note_text = ""
                 if note_col_idx is not None:
                     nv = ws_v.cell(r, note_col_idx).value
@@ -1227,7 +1326,7 @@ def _extract_model_historical_cells(
                 # In build/expanded mode, check core metrics, segment rows, or any row with explicit citation
                 if not used_scoped_filter:
                     has_any_cite = bool(row_note_text) or bool(col_source_notes)
-                    if mkey not in {k for k, _ in _METRIC_ALIASES} and not in_segment_section and not has_any_cite:
+                    if mkey not in {k for k, _ in _METRIC_ALIASES} and not row_is_seg and not has_any_cite:
                         continue
 
                 row_currency = _normalize_currency(label) or sheet_currency
@@ -1236,7 +1335,6 @@ def _extract_model_historical_cells(
                     f"{label} {row_note_text}",
                     default=current_section_basis,
                 )
-                row_seg_basis = _detect_segment_basis(label)
                 per_share = _is_per_share_metric(mkey, label)
                 non_monetary = _is_non_monetary_kpi(mkey, label, unit_text)
                 eps_type = _detect_eps_type(mkey, label) if per_share else None
@@ -1420,6 +1518,10 @@ def _normalize_structured_fact(
         "source": str(entry.get("source") or default_source),
         "citation": citation,
         "quote": str(entry.get("quote") or "").strip(),
+        "form": str(entry.get("form") or "").strip().upper() or None,
+        "url": str(entry.get("url") or entry.get("filing_url") or "").strip() or None,
+        "doc_id": str(entry.get("doc_id") or entry.get("id") or "").strip() or None,
+        "path": _norm_rel(str(entry.get("path"))) if entry.get("path") else None,
     }
 
 
@@ -1539,6 +1641,7 @@ def _extract_facts_from_sec_companyfacts(
                             "start": start_s or None,
                             "end": end_s or None,
                             "source": "dalton_sec",
+                            "form": form,
                             "citation": f"SEC EDGAR {form} ({ticker.upper()} {tag}, {start_s + '..' if start_s else ''}{end_s}, filed {filed_s or 'unknown'})",
                             "quote": "",
                         }
@@ -1900,6 +2003,32 @@ def _load_provenance_documents(
     return docs
 
 
+async def _default_url_fetcher(url: str) -> tuple[str | None, str | None]:
+    """Fetch an uncached public web URL through the controlled ``src.tools.web.fetch`` service."""
+    clean_url = str(url or "").strip()
+    if not clean_url or not clean_url.lower().startswith(("http://", "https://")):
+        return None, f"无效网页链接：{clean_url}"
+    try:
+        from src.tools.web.fetch import get_fetch_service
+        from src.tools.web.types import FetchRequest
+
+        svc = get_fetch_service()
+        async with asyncio.timeout(20.0):
+            resp = await svc.fetch(FetchRequest(urls=[clean_url], mode="full"))
+        results = getattr(resp, "results", None) or []
+        if not results:
+            return None, f"网页抓取未返回结果：{clean_url}"
+        first = results[0]
+        body = getattr(first, "markdown", None) or getattr(first, "content", None) or ""
+        if getattr(first, "ok", False) and isinstance(body, str) and body.strip():
+            return body, None
+        err_obj = getattr(first, "error", None)
+        err_msg = getattr(err_obj, "message", None) or str(err_obj or "抓取失败")
+        return None, f"网页抓取失败：{err_msg}"
+    except Exception as exc:
+        return None, f"网页抓取不可用({type(exc).__name__}: {exc})"
+
+
 async def _fetch_default_research_host_facts(ticker: str) -> tuple[list[dict[str, Any]], str | None]:
     """Fetch disclosures via Everflow research host using real ``researchdata_bridge.py`` routes.
 
@@ -1913,9 +2042,13 @@ async def _fetch_default_research_host_facts(ticker: str) -> tuple[list[dict[str
     try:
         from src.dalton.data_map import resolve_researchdata_endpoint_and_token
 
-        url, token = resolve_researchdata_endpoint_and_token()
-    except Exception:
-        url, token = "", ""
+        url, token, _handoff = resolve_researchdata_endpoint_and_token()
+    except Exception as exc:
+        logger.warning(
+            "[model_audit] Failed to resolve researchdata endpoint",
+            exc_info=True,
+        )
+        return [], f"研究宿主连接器地址解析失败({type(exc).__name__}: {exc})"
     if not url:
         return [], "研究宿主连接器未配置"
 
@@ -1988,17 +2121,31 @@ async def _fetch_default_research_host_facts(ticker: str) -> tuple[list[dict[str
         if not isinstance(body_obj, Mapping):
             return []
         out_facts: list[dict[str, Any]] = []
-        for lk in ("facts", "items", "disclosures", "rows", "data"):
+        for lk in ("facts", "items", "disclosures", "filings", "rows", "data"):
             arr = body_obj.get(lk)
             if isinstance(arr, list):
                 for item in arr:
                     if isinstance(item, Mapping):
+                        item_cit = str(
+                            item.get("citation")
+                            or item.get("url")
+                            or item.get("filing_url")
+                            or item.get("doc_id")
+                            or item.get("id")
+                            or f"研究宿主披露源 ({ticker})"
+                        )
                         nf = _normalize_structured_fact(
                             item,
                             default_source="research_host",
-                            default_citation=f"研究宿主披露源 ({ticker})",
+                            default_citation=item_cit,
                         )
                         if nf is not None:
+                            if item.get("url") or item.get("filing_url"):
+                                nf["url"] = str(item.get("url") or item.get("filing_url")).strip()
+                            if item.get("doc_id") or item.get("id"):
+                                nf["doc_id"] = str(item.get("doc_id") or item.get("id")).strip()
+                            if item.get("path"):
+                                nf["path"] = _norm_rel(str(item.get("path")))
                             out_facts.append(nf)
         return out_facts
 
@@ -2015,13 +2162,19 @@ def _match_source_documents_for_cell(
     cell: Mapping[str, Any],
     docs: Sequence[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Match a cell's citation against loaded SourceDocuments.
+    """Strictly match a cell's citation against loaded SourceDocuments.
+
+    Matches ONLY the exact cited source itself:
+    - exact normalized relative path (never basename-only),
+    - exact normalized full URL (never URL substring), or
+    - explicit document ID / exact full title named in the citation note
+      (never fuzzy keyword overlap or document category / source_kind matching).
 
     Returns ``(matched_opened_docs, matched_unopenable_docs)``.
     """
     cite = cell.get("citation") or {}
-    ref_paths = [p.lower() for p in (cite.get("referenced_paths") or [])]
-    ref_urls = [u.lower() for u in (cite.get("referenced_urls") or [])]
+    ref_paths = [_norm_rel(p).lower() for p in (cite.get("referenced_paths") or []) if _norm_rel(p)]
+    ref_urls = [_norm_url(u) for u in (cite.get("referenced_urls") or []) if _norm_url(u)]
     stripped = str(cite.get("stripped_note") or "").strip()
     low_note = stripped.lower()
 
@@ -2033,77 +2186,45 @@ def _match_source_documents_for_cell(
         if doc not in bucket:
             bucket.append(doc)
 
-    # 1. Exact path / basename match
+    # 1. Strict exact path match (never basename match)
     if ref_paths:
         for rp in ref_paths:
-            rp_base = Path(rp).name.lower()
             for doc in docs:
-                dp = str(doc.get("path") or "").lower()
-                dt = str(doc.get("title") or "").lower()
-                if dp and (dp == rp or Path(dp).name.lower() == rp_base):
-                    _add(doc)
-                elif dt and dt == rp_base:
+                dp = _norm_rel(str(doc.get("path") or "")).lower()
+                if dp and dp == rp:
                     _add(doc)
 
-    # 2. Exact URL match
+    # 2. Strict exact normalized URL match (never URL substring match)
     if ref_urls:
         for ru in ref_urls:
             for doc in docs:
-                du = str(doc.get("url") or "").lower()
-                if du and (du == ru or ru in du or du in ru):
+                du = _norm_url(str(doc.get("url") or ""))
+                if du and du == ru:
                     _add(doc)
 
-    if opened or unopenable:
-        return opened, unopenable
-
-    # 3. Title / keyword / source-kind match against opened workspace & provenance docs
-    note_tokens = [
-        tok
-        for tok in re.findall(r"[a-z0-9\u4e00-\u9fff]{2,}", low_note)
-        if tok not in ("the", "and", "for", "from", "with", "source", "note", "来源", "出处", "见", "参考")
-    ]
-    cell_period_low = str(cell.get("period") or "").lower()
-    cell_seg_basis = cell.get("segment_basis")
-    scored: list[tuple[int, dict[str, Any]]] = []
-    for doc in docs:
-        if not doc.get("opened"):
-            continue
-        hay = f"{doc.get('id') or ''} {doc.get('path') or ''} {doc.get('title') or ''} {str(doc.get('text') or '')[:600]}".lower()
-        score = 0
-        # Direct title substring match
-        title_l = str(doc.get("title") or "").lower()
-        title_stem = Path(title_l).stem if title_l else ""
-        if title_stem and len(title_stem) >= 3 and title_stem in low_note:
-            score += 10
-        # Token overlap
-        for tok in note_tokens:
-            if tok in hay:
-                score += 2
-        # Source kind alignment
-        sk = cite.get("source_kind")
-        if sk == "presentation" and (_PRESENTATION_RE.search(hay) or str(doc.get("path") or "").lower().endswith((".ppt", ".pptx"))):
-            score += 4
-        elif sk == "press_release" and _PRESS_RELEASE_RE.search(hay):
-            score += 4
-        elif sk == "transcript" and _TRANSCRIPT_RE.search(hay):
-            score += 4
-        elif sk == "sec_filing" and _SEC_CITATION_RE.search(hay):
-            score += 3
-        if cell_period_low and cell_period_low in hay:
-            score += 1
-        # Strongly prefer matching segment basis when both doc and cell declare one
-        doc_sb = doc.get("segment_basis")
-        if cell_seg_basis and doc_sb:
-            if doc_sb == cell_seg_basis:
-                score += 5
-        if score >= 3:
-            scored.append((score, doc))
-
-    if scored:
-        scored.sort(key=lambda x: x[0], reverse=True)
-        top_score = scored[0][0]
-        for sc, doc in scored:
-            if sc >= max(3, top_score - 2):
+    # 3. Strict explicit document ID match (e.g. provenance record ID / exact doc ID)
+    # Only when no explicit path/URL was cited, or to bind explicit provenance IDs alongside them.
+    if low_note and not (opened or unopenable) and not ref_paths and not ref_urls:
+        note_norm_ws = re.sub(r"\s+", " ", low_note).strip()
+        for doc in docs:
+            doc_id = str(doc.get("id") or "").strip().lower()
+            if doc_id and len(doc_id) >= 4:
+                # Require exact equality or standalone token boundary match on the full document ID
+                if note_norm_ws == doc_id or re.search(
+                    rf"(?:^|[\s,;，；()（）\[\]【】<>《》]){re.escape(doc_id)}(?:$|[\s,;，；()（）\[\]【】<>《》])",
+                    note_norm_ws,
+                ):
+                    _add(doc)
+                    continue
+            # Exact full title match (non-generic, >= 6 chars) when provenance has no URL/path
+            doc_title = re.sub(r"\s+", " ", str(doc.get("title") or "").strip().lower())
+            if (
+                doc_title
+                and len(doc_title) >= 6
+                and not doc.get("path")
+                and not doc.get("url")
+                and note_norm_ws == doc_title
+            ):
                 _add(doc)
 
     return opened, unopenable
@@ -2145,18 +2266,79 @@ def _period_matches_text(period_norm: str, period_raw: str, text: str) -> bool:
     return False
 
 
-def _metric_matches_line(cell: Mapping[str, Any], line: str) -> bool:
-    """Return True if a source text line refers to the cell's metric label or canonical aliases."""
+def _parse_signed_number_token(raw_tok: str) -> float | None:
+    """Parse a number token, treating accounting parentheses ``(120)`` / ``（120）`` as negative."""
+    s = str(raw_tok or "").strip()
+    if not s:
+        return None
+    is_neg = False
+    if (s.startswith("(") and s.endswith(")")) or (s.startswith("（") and s.endswith("）")):
+        is_neg = True
+        s = s[1:-1].strip()
+    s = s.replace(",", "").replace("−", "-")
+    try:
+        val = float(s)
+    except ValueError:
+        return None
+    return -abs(val) if is_neg else val
+
+
+def _extract_signed_numbers(text: str) -> list[float]:
+    """Extract all signed numbers from ``text`` (parenthesized numbers read as negative)."""
+    out: list[float] = []
+    for tok in _NUMBER_TOKEN_RE.findall(text):
+        v = _parse_signed_number_token(tok)
+        if v is not None:
+            out.append(v)
+    return out
+
+
+def _split_pipe_cells(line: str) -> list[str]:
+    """Split a ``|``-delimited table row while preserving empty interior cells."""
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    return [c.strip() for c in s.split("|")]
+
+
+_MD_TABLE_SEP_RE = re.compile(r"^[\s|:\-—–]+$")
+
+
+def _is_table_separator_line(line: str) -> bool:
+    s = line.strip()
+    return bool(s) and "|" in s and bool(_MD_TABLE_SEP_RE.match(s))
+
+
+def _metric_matches_line(cell: Mapping[str, Any], line: str, *, is_label_cell: bool = False) -> bool:
+    """Return True if ``line`` (or a table row's label column) unambiguously refers to ``cell``'s metric."""
     low_line = re.sub(r"\s+", " ", line.strip().lower())
+    if not low_line:
+        return False
     label = str(cell.get("label") or "").strip().lower()
     stripped_lbl = re.sub(r"\s*[\(（][^)）]*[\)）]\s*$", "", label).strip()
+    is_seg = bool(cell.get("in_segment_section") or cell.get("segment_basis"))
+
+    if is_label_cell:
+        stripped_row = re.sub(r"\s*[\(（][^)）]*[\)）]\s*$", "", low_line).strip()
+        if stripped_lbl and stripped_row == stripped_lbl:
+            return True
+        if is_seg:
+            # Segment rows preserve segment identity and never generalize to consolidated aliases
+            return bool(stripped_lbl and len(stripped_lbl) >= 2 and stripped_row == stripped_lbl)
+        row_mkey = _normalize_metric_key(low_line, is_segment=False)
+        return bool(row_mkey and row_mkey == str(cell.get("metric_key") or ""))
+
     if stripped_lbl and len(stripped_lbl) >= 2 and stripped_lbl in low_line:
         return True
+    if is_seg:
+        return False
     mkey = str(cell.get("metric_key") or "")
     for key, aliases in _METRIC_ALIASES:
         if key == mkey:
             for alias in aliases:
-                if len(alias) >= 2 and alias in low_line:
+                if alias in _SUBSTRING_SAFE_ALIASES and alias in low_line:
                     return True
             break
     return False
@@ -2168,140 +2350,88 @@ def _extract_facts_from_source_text(
 ) -> list[dict[str, Any]]:
     """Deterministically extract candidate facts for ``cell`` from an opened SourceDocument's text.
 
-    Supports markdown tables, HTML-extracted ``|`` rows, PPTX slides, and plain prose lines
-    with explicit period, unit (百万/亿元/十亿/million/billion/thousand), currency, and basis.
+    Binds metric row, period column, unit, currency, basis, and sign (parentheses -> negative)
+    strictly within the same table or same prose line/block. Preserves empty table columns and
+    returns no fact (yielding ``MISSING_EVIDENCE``) whenever row/column/period/segment binding
+    is ambiguous.
     """
     text = str(doc.get("text") or "")
     if not text.strip():
         return []
 
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    header_window = "\n".join(lines[:8])
-    doc_currency = _normalize_currency(header_window)
-    doc_scale, doc_scale_exp = _parse_unit_scale(header_window)
-    doc_basis = _normalize_accounting_basis(header_window, default="unknown")
-    doc_period_hit = _period_matches_text(str(cell["period"]), str(cell["period_raw"]), header_window)
-    doc_seg_basis = doc.get("segment_basis") or _detect_segment_basis(header_window)
-
-    # Check for tabular period header row inside the document (must be a true header row,
-    # NOT a data row like `Total Revenue | 3Q26 | RMB 12.5 亿元` whose trailing cells carry values)
-    table_period_col_idx: int | None = None
-    table_col_basis: str | None = None
-    for ln in lines[:12]:
-        if "|" not in ln:
-            continue
-        parts = [p.strip() for p in ln.split("|") if p.strip()]
-        if len(parts) < 2:
-            continue
-        parsed_parts = [_normalize_period(p) for p in parts]
-        non_period_numeric = any(
-            parsed_parts[i][1] == "other" and bool(_NUMBER_TOKEN_RE.search(parts[i]))
-            for i in range(1, len(parts))
-        )
-        if non_period_numeric:
-            # Data row (e.g. `Metric | 3Q26 | 520 million`), not a column header row
-            continue
-        for idx, (norm_p, p_kind, _, _) in enumerate(parsed_parts):
-            if p_kind != "other" and norm_p == cell["period"]:
-                table_period_col_idx = idx
-                table_col_basis = _detect_segment_basis(parts[idx])
-                break
-        if table_period_col_idx is not None:
-            break
+    raw_lines = text.splitlines()
+    non_empty_lines = [ln.strip() for ln in raw_lines if ln.strip()]
+    top_header = "\n".join(non_empty_lines[:6])
+    doc_currency = _normalize_currency(top_header)
+    doc_scale, doc_scale_exp = _parse_unit_scale(top_header)
+    doc_basis = _normalize_accounting_basis(top_header, default="unknown")
+    doc_seg_basis = doc.get("segment_basis") or _detect_segment_basis(top_header)
 
     found: list[dict[str, Any]] = []
     per_share = bool(cell.get("per_share"))
     non_monetary = bool(cell.get("non_monetary"))
+    cell_period = str(cell["period"])
+    cell_period_raw = str(cell["period_raw"])
+    cell_seg_basis = cell.get("segment_basis")
 
-    for ln in lines:
-        if not _metric_matches_line(cell, ln):
-            continue
-        line_period_hit = _period_matches_text(str(cell["period"]), str(cell["period_raw"]), ln)
-        if not (line_period_hit or doc_period_hit or table_period_col_idx is not None):
-            continue
+    # Per-table & per-block state (reset whenever leaving a table or hitting a new section heading)
+    active_table_header_row: str | None = None
+    active_table_period_cols: list[tuple[int, str, str | None]] | None = None  # [(col_idx, norm_p, col_seg_basis)]
+    block_currency = doc_currency
+    block_scale = doc_scale
+    block_scale_exp = doc_scale_exp
+    block_basis = doc_basis
+    block_seg_basis = doc_seg_basis
 
-        # Isolate the segment of the line containing the target period's value
-        value_segment = ln
-        if "|" in ln:
-            parts = [p.strip() for p in ln.split("|") if p.strip()]
-            if table_period_col_idx is not None and table_period_col_idx < len(parts):
-                value_segment = parts[table_period_col_idx]
-            elif len(parts) >= 2:
-                # Skip pure period selector cells (e.g. `| 3Q26 |`) and pick the adjacent numeric value cell
-                period_idx = next(
-                    (
-                        i
-                        for i in range(1, len(parts))
-                        if _normalize_period(parts[i])[1] != "other"
-                        and _period_matches_text(str(cell["period"]), str(cell["period_raw"]), parts[i])
-                    ),
-                    None,
-                )
-                search_parts = (
-                    parts[period_idx + 1 :]
-                    if period_idx is not None and period_idx + 1 < len(parts)
-                    else [p for p in parts[1:] if _normalize_period(p)[1] == "other"]
-                )
-                num_parts = [p for p in search_parts if _NUMBER_TOKEN_RE.search(p)]
-                if num_parts:
-                    value_segment = num_parts[0]
-                else:
-                    continue
-        else:
-            # Strip the period token itself so year digits like "2026" or "3Q26" aren't parsed as the value
-            value_segment = re.sub(
-                r"\b(?:[1-4]Q\d{2,4}|Q[1-4]\s*(?:FY)?\d{2,4}|FY\d{2,4}|(?:19|20)\d{2}|(?:6M|9M|H1|1H)\s*\d{2,4})\b",
-                " ",
-                ln,
-                flags=re.IGNORECASE,
-            )
-
-        # Strip parenthetical period tags and bare period tokens inside value_segment
-        val_clean = re.sub(
+    def _strip_period_tokens(s: str) -> str:
+        c = re.sub(
             r"[\(（][^\)）]*(?:[1-4]Q\d{2,4}|Q[1-4]\s*\d{2,4}|FY\d{2,4}|20\d{2})[^\)）]*[\)）]",
             " ",
-            value_segment,
+            s,
             flags=re.IGNORECASE,
         )
-        val_clean = re.sub(
-            r"\b(?:[1-4]Q\d{2,4}|Q[1-4]\s*(?:FY)?\d{2,4}|FY\d{2,4}|(?:6M|9M|H1|1H)\s*\d{2,4})\b",
+        c = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", c)
+        c = re.sub(
+            r"\b(?:[1-4]Q\d{2,4}|Q[1-4]\s*(?:FY)?\d{2,4}|FY\d{2,4}|(?:6M|9M|H1|1H|H2|2H)\s*\d{2,4})\b",
             " ",
-            val_clean,
+            c,
             flags=re.IGNORECASE,
         )
-        nums = _NUMBER_TOKEN_RE.findall(val_clean)
-        if not nums:
-            continue
-        raw_num_str = nums[0].replace(",", "").replace("−", "-")
-        try:
-            num_val = float(raw_num_str)
-        except ValueError:
-            continue
+        return c
 
+    def _emit_fact(
+        *,
+        num_val: float,
+        value_segment: str,
+        ln: str,
+        quote_text: str,
+        col_seg_basis: str | None,
+    ) -> None:
         line_scale, line_scale_exp = _parse_unit_scale(f"{value_segment} {ln}")
         if per_share:
             eff_scale: float | None = 1.0
             eff_scale_exp = True
         elif line_scale_exp:
             eff_scale, eff_scale_exp = line_scale, True
-        elif doc_scale_exp:
-            eff_scale, eff_scale_exp = doc_scale, True
+        elif block_scale_exp:
+            eff_scale, eff_scale_exp = block_scale, True
         elif non_monetary:
             eff_scale, eff_scale_exp = 1.0, True
         else:
             eff_scale, eff_scale_exp = None, False
 
-        eff_curr = _normalize_currency(f"{value_segment} {ln}") or doc_currency
-        eff_basis = _normalize_accounting_basis(ln, default=doc_basis)
-        eff_seg_basis = _detect_segment_basis(ln) or table_col_basis or doc_seg_basis
+        eff_curr = _normalize_currency(f"{value_segment} {ln}") or block_currency
+        eff_basis = _normalize_accounting_basis(ln, default=block_basis)
+        # Prefer explicit column basis > row basis > block/table basis
+        eff_seg_basis = col_seg_basis or _detect_segment_basis(ln) or block_seg_basis
         eps_t = _detect_eps_type(str(cell["metric_key"]), ln) if per_share else None
-        sb = _detect_share_basis(ln, header_window) if per_share else None
+        sb = _detect_share_basis(ln, top_header) if per_share else None
 
         found.append(
             {
                 "metric_key": cell["metric_key"],
                 "label": cell["label"],
-                "period": cell["period"],
+                "period": cell_period,
                 "period_kind": cell["period_kind"],
                 "fy": cell["fy"],
                 "quarter": cell["quarter"],
@@ -2321,9 +2451,159 @@ def _extract_facts_from_source_text(
                 "end": None,
                 "source": doc.get("source_type") or "cited_source",
                 "citation": f"{doc.get('id') or doc.get('title')}",
-                "quote": ln[:240],
+                "quote": quote_text[:280],
             }
         )
+
+    for raw_ln in raw_lines:
+        ln = raw_ln.strip()
+        if not ln:
+            # Blank line ends any active pipe table so column indices never bleed into a later table
+            active_table_header_row = None
+            active_table_period_cols = None
+            continue
+
+        if "|" not in ln:
+            # Non-table line ends active table and updates current block/section metadata
+            active_table_header_row = None
+            active_table_period_cols = None
+            hc = _normalize_currency(ln)
+            if hc:
+                block_currency = hc
+            hs, hs_exp = _parse_unit_scale(ln)
+            if hs_exp:
+                block_scale, block_scale_exp = hs, True
+            hb = _normalize_accounting_basis(ln, default="unknown")
+            if hb != "unknown":
+                block_basis = hb
+            hsb = _detect_segment_basis(ln)
+            if hsb is not None:
+                block_seg_basis = hsb
+
+            # Prose line: ONLY extract when the SAME line explicitly contains BOTH metric and period
+            # AND a single unambiguous signed number after stripping period/date tokens.
+            if _metric_matches_line(cell, ln, is_label_cell=False) and _period_matches_text(
+                cell_period, cell_period_raw, ln
+            ):
+                val_clean = _strip_period_tokens(ln)
+                val_clean = re.sub(r"\b(?:19|20)\d{2}\b", " ", val_clean)
+                nums = _extract_signed_numbers(val_clean)
+                if len(nums) == 1:
+                    _emit_fact(
+                        num_val=nums[0],
+                        value_segment=ln,
+                        ln=ln,
+                        quote_text=ln,
+                        col_seg_basis=None,
+                    )
+            continue
+
+        # Inside a pipe-delimited table
+        if _is_table_separator_line(ln):
+            continue
+
+        parts = _split_pipe_cells(ln)
+        if len(parts) < 2:
+            continue
+
+        # Check if this row is a period column header row for the current table
+        parsed_parts = [_normalize_period(p) for p in parts]
+        period_hits = [
+            (idx, norm_p, _detect_segment_basis(parts[idx]))
+            for idx, (norm_p, p_kind, _, _) in enumerate(parsed_parts)
+            if idx >= 1 and p_kind != "other"
+        ]
+        non_period_numeric = any(
+            parsed_parts[i][1] == "other" and bool(_NUMBER_TOKEN_RE.search(parts[i]))
+            for i in range(1, len(parts))
+        )
+        if period_hits and not non_period_numeric:
+            # New table header row: replace previous table's period column map completely!
+            active_table_header_row = ln
+            active_table_period_cols = period_hits
+            # Update table-local metadata from header row if declared
+            th_c = _normalize_currency(ln)
+            if th_c:
+                block_currency = th_c
+            th_s, th_s_exp = _parse_unit_scale(ln)
+            if th_s_exp:
+                block_scale, block_scale_exp = th_s, True
+            th_b = _normalize_accounting_basis(ln, default="unknown")
+            if th_b != "unknown":
+                block_basis = th_b
+            continue
+
+        # Data row inside a pipe table
+        row_label = parts[0]
+        if not _metric_matches_line(cell, row_label, is_label_cell=True):
+            continue
+
+        if active_table_period_cols is not None:
+            # Table has an explicit period header row: locate the EXACT period column in THIS table!
+            matching_cols = [
+                (c_idx, col_sb)
+                for (c_idx, norm_p, col_sb) in active_table_period_cols
+                if norm_p == cell_period
+            ]
+            if not matching_cols:
+                # This table does NOT contain the cell's period -> skip (never borrow another table's column!)
+                continue
+            if len(matching_cols) > 1:
+                # Multiple columns for the same period (e.g. old vs restated segment basis):
+                # disambiguate strictly by matching segment_basis; if still ambiguous, skip!
+                if cell_seg_basis:
+                    matching_cols = [(ci, csb) for (ci, csb) in matching_cols if csb == cell_seg_basis]
+                if len(matching_cols) != 1:
+                    continue
+            target_idx, target_col_sb = matching_cols[0]
+            if target_idx >= len(parts):
+                continue
+            val_seg = parts[target_idx]
+            val_clean = _strip_period_tokens(val_seg)
+            nums = _extract_signed_numbers(val_clean)
+            if len(nums) != 1:
+                continue
+            quote_s = f"{active_table_header_row} || {ln}" if active_table_header_row else ln
+            _emit_fact(
+                num_val=nums[0],
+                value_segment=val_seg,
+                ln=ln,
+                quote_text=quote_s,
+                col_seg_basis=target_col_sb,
+            )
+        else:
+            # Headerless key-value row (e.g. `Total Revenue | 3Q26 | 人民币 12.5 亿元` from HTML/PPTX):
+            # require an explicit period cell matching cell_period AND an unambiguous adjacent value cell.
+            matching_p_indices = [
+                i
+                for i in range(1, len(parts))
+                if parsed_parts[i][1] != "other" and parsed_parts[i][0] == cell_period
+            ]
+            if len(matching_p_indices) != 1:
+                continue
+            p_idx = matching_p_indices[0]
+            p_col_sb = _detect_segment_basis(parts[p_idx])
+            if p_idx + 1 >= len(parts):
+                continue
+            # Ensure no second unrelated period column follows in the same row
+            other_periods = [
+                i for i in range(1, len(parts)) if i != p_idx and parsed_parts[i][1] != "other"
+            ]
+            if other_periods:
+                continue
+            val_seg = parts[p_idx + 1]
+            val_clean = _strip_period_tokens(val_seg)
+            nums = _extract_signed_numbers(val_clean)
+            if len(nums) != 1:
+                continue
+            _emit_fact(
+                num_val=nums[0],
+                value_segment=val_seg,
+                ln=ln,
+                quote_text=ln,
+                col_seg_basis=p_col_sb,
+            )
+
     return found
 
 
@@ -2336,13 +2616,20 @@ def _check_fact_comparability(
     Returns ``(is_comparable, mismatch_reason)``.
     Never guesses currency, unit scale, accounting basis, or segment basis.
     """
-    # 1. Segment basis check (old vs new/restated)
+    # 1. Segment basis check (old vs new/restated):
+    #    For segment rows (or when either side declares a segment basis), BOTH sides MUST be known and equal.
     cell_sb = cell.get("segment_basis")
     fact_sb = fact.get("segment_basis")
-    if cell_sb and fact_sb and cell_sb != fact_sb:
-        c_zh = "新口径（重述）" if cell_sb == "new_restated" else "旧口径（原披露）"
-        f_zh = "新口径（重述）" if fact_sb == "new_restated" else "旧口径（原披露）"
-        return False, f"口径不同：模型为{c_zh}，出处为{f_zh}"
+    is_seg_context = bool(cell.get("in_segment_section") or cell_sb or fact_sb)
+    if is_seg_context:
+        if not cell_sb or not fact_sb:
+            return False, (
+                f"分部口径未同时明确（模型={cell_sb or '未知'}，出处={fact_sb or '未知'}），记为缺证据"
+            )
+        if cell_sb != fact_sb:
+            c_zh = "新口径（重述）" if cell_sb == "new_restated" else "旧口径（原披露）"
+            f_zh = "新口径（重述）" if fact_sb == "new_restated" else "旧口径（原披露）"
+            return False, f"口径不同：模型为{c_zh}，出处为{f_zh}"
 
     # 2. Unit scale check
     if not cell.get("unit_scale_explicit") or cell.get("unit_scale") is None:
@@ -2427,7 +2714,7 @@ def _match_sec_supplementary_facts(
     cell: Mapping[str, Any],
     sec_facts: Sequence[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Return SEC XBRL facts matching ``cell`` ONLY when cell cites SEC AND period dates are explicit."""
+    """Return SEC XBRL facts matching ``cell`` ONLY when cell cites that SEC report AND period dates are explicit."""
     cite = cell.get("citation") or {}
     if cite.get("source_kind") != "sec_filing":
         return []
@@ -2435,6 +2722,7 @@ def _match_sec_supplementary_facts(
     exp_start = cite.get("explicit_start")
     exp_end = cite.get("explicit_end")
     has_explicit_fy = isinstance(cell.get("sheet_fy_end_month"), int)
+    cited_forms = {str(x).upper() for x in (cite.get("sec_forms") or []) if str(x).strip()}
 
     if not (exp_end or has_explicit_fy):
         # Neither explicit start/end dates nor explicit workbook fiscal_year_end_month -> do NOT use SEC XBRL
@@ -2444,6 +2732,12 @@ def _match_sec_supplementary_facts(
     for f in sec_facts:
         if f.get("metric_key") != mkey:
             continue
+        # If the cell cites a specific SEC form (e.g. 10-Q / 20-F), bind to that form family
+        if cited_forms:
+            f_form_raw = str(f.get("form") or "").strip().upper()
+            f_form_base = f_form_raw.removesuffix("/A")
+            if f_form_base and f_form_base not in cited_forms:
+                continue
         if exp_end:
             f_end = f.get("end")
             f_start = f.get("start")
@@ -2457,6 +2751,18 @@ def _match_sec_supplementary_facts(
     return matched
 
 
+def _quote_verified_in_docs(quote: str | None, opened_docs: Sequence[dict[str, Any]]) -> bool:
+    """Return True iff ``quote`` (whitespace-normalized) appears verbatim inside an opened cited doc."""
+    q_norm = re.sub(r"\s+", " ", str(quote or "").strip()).lower()
+    if len(q_norm) < 4:
+        return False
+    for d in opened_docs:
+        d_txt = re.sub(r"\s+", " ", str(d.get("text") or "")).lower()
+        if q_norm in d_txt:
+            return True
+    return False
+
+
 def _verify_one_cell(
     cell: dict[str, Any],
     *,
@@ -2465,7 +2771,13 @@ def _verify_one_cell(
     extra_facts: Sequence[dict[str, Any]],
     sources_unavailable: list[str],
 ) -> dict[str, Any]:
-    """Verify one extracted historical cell strictly against its model-annotated citation."""
+    """Verify one extracted historical cell strictly against its model-annotated citation (hint-only).
+
+    Produces three verdicts only:
+    - ``MATCH``: found in cited source original text (or SEC structured data when cited source is that SEC report) and consistent.
+    - ``POSSIBLE_MISMATCH``: found in cited source original text and differs beyond tolerance (never produced by SEC alone; never triggers auto-remodel).
+    - ``MISSING_EVIDENCE``: everything else.
+    """
     mkey = cell["metric_key"]
     period = cell["period"]
     fy = cell["fy"]
@@ -2481,9 +2793,10 @@ def _verify_one_cell(
         expected_value: float | None = None,
         disclosed_value: float | None = None,
         disclosed_unit_scale: float | None = None,
-        failure_type: str | None = None,
+        mismatch_type: str | None = None,
         check_type: str = "citation_direct",
         source: str = "",
+        quote: str = "",
         reason: str = "",
     ) -> dict[str, Any]:
         return {
@@ -2499,23 +2812,24 @@ def _verify_one_cell(
             "disclosed_value": disclosed_value,
             "disclosed_unit_scale": disclosed_unit_scale,
             "verdict": verdict,
-            "failure_type": failure_type,
+            "mismatch_type": mismatch_type,
             "check_type": check_type,
             "source": source,
             "citation_note": cite.get("raw_note") or "",
+            "quote": str(quote or "").strip()[:280],
             "segment_basis": cell.get("segment_basis"),
             "reason": reason,
         }
 
-    # 1. No source citation annotated by model -> MISSING_EVIDENCE (does not block delivery)
+    # 1. No source citation annotated by model -> MISSING_EVIDENCE
     if not cite.get("has_citation"):
         return _make_item(
             "MISSING_EVIDENCE",
             source="none",
-            reason=f"模型未标注 {period}「{cell['label']}」的出处（最右备注列与出处记录均缺失），记为缺证据，不挡交付",
+            reason=f"模型未标注 {period}「{cell['label']}」的出处（最右备注列与出处记录均缺失），记为缺证据",
         )
 
-    # 2. Match cited source documents
+    # 2. Strictly match cited source documents
     opened_docs, unopenable_docs = _match_source_documents_for_cell(cell, docs)
     sec_eligible = cite.get("source_kind") == "sec_filing"
     sec_hits = _match_sec_supplementary_facts(cell, sec_facts) if sec_eligible else []
@@ -2525,40 +2839,92 @@ def _verify_one_cell(
         return _make_item(
             "MISSING_EVIDENCE",
             source=str(unopenable_docs[0].get("id") or cite.get("stripped_note")),
-            reason=f"模型标注的出处无法打开（{errs}），记为缺证据，不挡交付",
+            reason=f"模型标注的出处无法打开（{errs}），记为缺证据",
         )
 
-    # Collect candidate facts from the matched opened source document(s)
+    # Collect candidate facts from the strictly matched opened source document(s)
     doc_facts: list[dict[str, Any]] = []
     for doc in opened_docs:
         for sf in doc.get("facts") or ():
             if sf.get("metric_key") == mkey and sf.get("period") == period:
                 doc_facts.append(sf)
-        # Also run deterministic text extraction on the cited document's original text
         if doc.get("text"):
             doc_facts.extend(_extract_facts_from_source_text(doc, cell))
 
-    # Include assist-extracted / research-host facts tied to matched citations
-    matched_doc_ids = {str(d.get("id") or "").lower() for d in opened_docs}
-    matched_doc_titles = {str(d.get("title") or "").lower() for d in opened_docs}
+    # Include extra facts (research_host / assist) ONLY when strictly bound to the cited source
+    # (exact doc id / exact normalized path / exact normalized URL), and for assist-extracted
+    # facts require a verifiable verbatim quote in the matched opened document text.
+    matched_doc_ids = {str(d.get("id") or "").strip().lower() for d in opened_docs if d.get("id")}
+    matched_doc_paths = {_norm_rel(str(d.get("path") or "")).lower() for d in opened_docs if d.get("path")}
+    matched_doc_urls = {_norm_url(str(d.get("url") or "")) for d in opened_docs if d.get("url")}
+    cited_paths = {_norm_rel(p).lower() for p in (cite.get("referenced_paths") or []) if _norm_rel(p)}
+    cited_urls = {_norm_url(u) for u in (cite.get("referenced_urls") or []) if _norm_url(u)}
+    all_bound_ids = matched_doc_ids
+    all_bound_paths = matched_doc_paths | cited_paths
+    all_bound_urls = matched_doc_urls | cited_urls
+
     for ef in extra_facts:
         if ef.get("metric_key") != mkey or ef.get("period") != period:
             continue
-        ef_cit = str(ef.get("citation") or "").lower()
-        ef_src = str(ef.get("source") or "").lower()
-        if (
-            ef_src == "research_host"
-            or any(did and did in ef_cit for did in matched_doc_ids)
-            or any(dt and dt in ef_cit for dt in matched_doc_titles)
-            or (cite.get("stripped_note") and any(p.lower() in ef_cit for p in (cite.get("referenced_paths") or [])))
-        ):
-            doc_facts.append(ef)
+        ef_src = str(ef.get("source") or "").strip().lower()
+        ef_cit = str(ef.get("citation") or "").strip()
+        ef_cit_low = ef_cit.lower()
+        ef_doc_id = str(ef.get("doc_id") or "").strip().lower()
+        ef_path = _norm_rel(str(ef.get("path") or "")).lower()
+        ef_url = _norm_url(str(ef.get("url") or "")) or (_norm_url(ef_cit) if ef_cit_low.startswith(("http://", "https://")) else "")
 
-    # 3. Check cumulative-to-single-quarter derived check ONLY for additive flow metrics
-    #    when cited source(s) or SEC cross-check supply same-basis endpoints (never mixes versions/EPS/cash!)
+        bound_ok = bool(
+            (ef_doc_id and ef_doc_id in all_bound_ids)
+            or (ef_cit_low and ef_cit_low in all_bound_ids)
+            or (ef_path and ef_path in all_bound_paths)
+            or (ef_cit_low and _norm_rel(ef_cit_low) in all_bound_paths)
+            or (ef_url and ef_url in all_bound_urls)
+        )
+        if not bound_ok:
+            continue
+        if ef_src == "filing_citation":
+            if not _quote_verified_in_docs(ef.get("quote"), opened_docs):
+                continue
+        doc_facts.append(ef)
+
     incomparable_reasons: list[str] = []
+
+    # 3. Direct comparison against cited document facts FIRST (before any cumulative derived diff)
+    doc_comp: list[dict[str, Any]] = []
+    for f in doc_facts:
+        ok_c, reason_c = _check_fact_comparability(cell, f)
+        if ok_c:
+            doc_comp.append(f)
+        elif reason_c:
+            incomparable_reasons.append(reason_c)
+
+    sec_comp: list[dict[str, Any]] = []
+    for f in sec_hits:
+        ok_c, reason_c = _check_fact_comparability(cell, f)
+        if ok_c:
+            sec_comp.append(f)
+        elif reason_c:
+            incomparable_reasons.append(reason_c)
+
+    primary_hit: dict[str, Any] | None = None
+    sec_hit: dict[str, Any] | None = None
+    if doc_comp:
+        primary_hit, p_err = _select_unambiguous_fact(doc_comp, model_scale=model_scale, per_share=per_share)
+        if primary_hit is None:
+            return _make_item(
+                "MISSING_EVIDENCE",
+                source=str(opened_docs[0].get("id")) if opened_docs else cite.get("stripped_note", ""),
+                reason=f"缺证据：{p_err or '出处中存在冲突数值'}",
+            )
+    if sec_comp:
+        sec_hit, s_err = _select_unambiguous_fact(sec_comp, model_scale=model_scale, per_share=per_share)
+        if sec_hit is None and primary_hit is None and s_err:
+            incomparable_reasons.append(s_err)
+
+    # 4. If no direct primary text hit, check cumulative-to-single-quarter derived diff for additive flow metrics
     if (
-        cell["period_kind"] == "quarter"
+        primary_hit is None
+        and cell["period_kind"] == "quarter"
         and fy is not None
         and quarter in (2, 3, 4)
         and mkey in _ADDITIVE_FLOW_METRICS
@@ -2570,100 +2936,110 @@ def _verify_one_cell(
             if quarter == 2
             else ((f"9M{fy}", f"6M{fy}") if quarter == 3 else (f"FY{fy}", f"9M{fy}"))
         )
-        all_source_facts: list[dict[str, Any]] = []
+        primary_src_facts: list[dict[str, Any]] = []
         for doc in opened_docs:
-            all_source_facts.extend(doc.get("facts") or ())
-        if sec_eligible and isinstance(cell.get("sheet_fy_end_month"), int):
-            all_source_facts.extend(sec_facts)
+            primary_src_facts.extend(doc.get("facts") or ())
 
-        end_raw = [f for f in all_source_facts if f.get("metric_key") == mkey and f.get("period") == pair_periods[0]]
-        prev_raw = [f for f in all_source_facts if f.get("metric_key") == mkey and f.get("period") == pair_periods[1]]
-        end_comp = [f for f in end_raw if _check_fact_comparability(cell, f)[0]]
-        prev_comp = [f for f in prev_raw if _check_fact_comparability(cell, f)[0]]
-        if end_comp and prev_comp:
-            # Require matching fiscal start date when dated, plus matching currency/basis/segment_basis/concept
-            end_auth, end_err = _select_unambiguous_fact(end_comp, model_scale=model_scale, per_share=False)
-            prev_auth, prev_err = _select_unambiguous_fact(prev_comp, model_scale=model_scale, per_share=False)
-            if end_auth and prev_auth:
-                same_basis = (
-                    end_auth.get("currency") == prev_auth.get("currency")
-                    and end_auth.get("accounting_basis") == prev_auth.get("accounting_basis")
-                    and end_auth.get("segment_basis") == prev_auth.get("segment_basis")
-                    and (not end_auth.get("start") or not prev_auth.get("start") or end_auth.get("start") == prev_auth.get("start"))
-                    and (not end_auth.get("concept") or not prev_auth.get("concept") or end_auth.get("concept") == prev_auth.get("concept"))
-                )
-                if same_basis:
-                    end_in_m = float(end_auth["value"]) * (float(end_auth["unit_scale"]) / model_scale)
-                    prev_in_m = float(prev_auth["value"]) * (float(prev_auth["unit_scale"]) / model_scale)
-                    expected_q = end_in_m - prev_in_m
-                    tol = _unit_tolerance(model_scale, expected_q, per_share=False)
-                    cite_str = f"{end_auth['citation']} ({pair_periods[0]}={end_in_m:,.2f}) - {prev_auth['citation']} ({pair_periods[1]}={prev_in_m:,.2f})"
-                    if abs(model_val - expected_q) <= tol:
-                        return _make_item(
-                            "PASS",
-                            expected_value=round(expected_q, 6),
-                            disclosed_value=round(expected_q, 6),
-                            disclosed_unit_scale=model_scale,
-                            check_type="derived_quarter_diff",
-                            source=cite_str,
-                            reason=f"累计拆单季核验通过：{pair_periods[0]} - {pair_periods[1]} = {expected_q:,.2f}，模型值为 {model_val:,.2f}",
-                        )
-                    unit_ratio = _is_power_of_ten_mismatch(model_val, expected_q)
-                    if unit_ratio is not None:
-                        return _make_item(
-                            "FAIL",
-                            expected_value=round(expected_q, 6),
-                            disclosed_value=round(expected_q, 6),
-                            disclosed_unit_scale=model_scale,
-                            failure_type="unit_mismatch",
-                            check_type="derived_quarter_diff",
-                            source=cite_str,
-                            reason=(
-                                f"单季差分存在单位/量纲不一致（相差 {unit_ratio:g}x）："
-                                f"{pair_periods[0]} - {pair_periods[1]} 折算应为 {expected_q:,.2f}，模型值为 {model_val:,.2f}"
-                            ),
-                        )
-                    return _make_item(
-                        "FAIL",
-                        expected_value=round(expected_q, 6),
-                        disclosed_value=round(expected_q, 6),
-                        disclosed_unit_scale=model_scale,
-                        failure_type="derived_quarter_diff_error",
-                        check_type="derived_quarter_diff",
-                        source=cite_str,
-                        reason=(
-                            f"累计拆单季差分不一致：{pair_periods[0]} ({end_in_m:,.2f}) - "
-                            f"{pair_periods[1]} ({prev_in_m:,.2f}) = {expected_q:,.2f}，模型值为 {model_val:,.2f}"
-                        ),
-                    )
-                incomparable_reasons.append("累计两端口径或财年起点不一致，无法做拆季核验")
-            else:
+        def _try_derived(source_facts: Sequence[dict[str, Any]], *, sec_only: bool) -> dict[str, Any] | None:
+            end_raw = [f for f in source_facts if f.get("metric_key") == mkey and f.get("period") == pair_periods[0]]
+            prev_raw = [f for f in source_facts if f.get("metric_key") == mkey and f.get("period") == pair_periods[1]]
+            end_c = [f for f in end_raw if _check_fact_comparability(cell, f)[0]]
+            prev_c = [f for f in prev_raw if _check_fact_comparability(cell, f)[0]]
+            if not (end_c and prev_c):
+                return None
+            end_auth, end_err = _select_unambiguous_fact(end_c, model_scale=model_scale, per_share=False)
+            prev_auth, prev_err = _select_unambiguous_fact(prev_c, model_scale=model_scale, per_share=False)
+            if not (end_auth and prev_auth):
                 if end_err:
                     incomparable_reasons.append(end_err)
                 if prev_err:
                     incomparable_reasons.append(prev_err)
+                return None
+            same_basis = (
+                end_auth.get("currency") == prev_auth.get("currency")
+                and end_auth.get("accounting_basis") == prev_auth.get("accounting_basis")
+                and end_auth.get("segment_basis") == prev_auth.get("segment_basis")
+                and (not end_auth.get("start") or not prev_auth.get("start") or end_auth.get("start") == prev_auth.get("start"))
+                and (not end_auth.get("concept") or not prev_auth.get("concept") or end_auth.get("concept") == prev_auth.get("concept"))
+            )
+            if not same_basis:
+                incomparable_reasons.append("累计两端口径或财年起点不一致，无法做拆季核验")
+                return None
+            end_in_m = float(end_auth["value"]) * (float(end_auth["unit_scale"]) / model_scale)
+            prev_in_m = float(prev_auth["value"]) * (float(prev_auth["unit_scale"]) / model_scale)
+            expected_q = end_in_m - prev_in_m
+            tol = _unit_tolerance(model_scale, expected_q, per_share=False)
+            cite_str = f"{end_auth['citation']} ({pair_periods[0]}={end_in_m:,.2f}) - {prev_auth['citation']} ({pair_periods[1]}={prev_in_m:,.2f})"
+            q_excerpt = " ; ".join(
+                p for p in (str(end_auth.get("quote") or ""), str(prev_auth.get("quote") or "")) if p
+            ) or cite_str
+            if abs(model_val - expected_q) <= tol:
+                return _make_item(
+                    "MATCH",
+                    expected_value=round(expected_q, 6),
+                    disclosed_value=round(expected_q, 6),
+                    disclosed_unit_scale=model_scale,
+                    check_type="derived_quarter_diff_sec" if sec_only else "derived_quarter_diff",
+                    source=cite_str,
+                    quote=q_excerpt,
+                    reason=f"累计拆单季核对一致：{pair_periods[0]} - {pair_periods[1]} = {expected_q:,.2f}，模型值为 {model_val:,.2f}",
+                )
+            if sec_only:
+                # SEC structured data alone NEVER emits POSSIBLE_MISMATCH
+                return _make_item(
+                    "MISSING_EVIDENCE",
+                    expected_value=round(expected_q, 6),
+                    disclosed_value=round(expected_q, 6),
+                    disclosed_unit_scale=model_scale,
+                    check_type="derived_quarter_diff_sec",
+                    source=cite_str,
+                    quote=q_excerpt,
+                    reason=(
+                        f"缺证据（未读到可比原文；SEC 结构化累计差分参考值为 {expected_q:,.2f}，"
+                        f"模型值为 {model_val:,.2f}，仅供人工参考）"
+                    ),
+                )
+            unit_ratio = _is_power_of_ten_mismatch(model_val, expected_q)
+            if unit_ratio is not None:
+                return _make_item(
+                    "POSSIBLE_MISMATCH",
+                    expected_value=round(expected_q, 6),
+                    disclosed_value=round(expected_q, 6),
+                    disclosed_unit_scale=model_scale,
+                    mismatch_type="unit_mismatch",
+                    check_type="derived_quarter_diff",
+                    source=cite_str,
+                    quote=q_excerpt,
+                    reason=(
+                        f"待核对：累计拆单季可能存在量纲差异（约 {unit_ratio:g}x）："
+                        f"{pair_periods[0]} - {pair_periods[1]} 折算为 {expected_q:,.2f}，模型值为 {model_val:,.2f}"
+                    ),
+                )
+            return _make_item(
+                "POSSIBLE_MISMATCH",
+                expected_value=round(expected_q, 6),
+                disclosed_value=round(expected_q, 6),
+                disclosed_unit_scale=model_scale,
+                mismatch_type="derived_quarter_diff_error",
+                check_type="derived_quarter_diff",
+                source=cite_str,
+                quote=q_excerpt,
+                reason=(
+                    f"待核对：累计拆单季数值不同：{pair_periods[0]} ({end_in_m:,.2f}) - "
+                    f"{pair_periods[1]} ({prev_in_m:,.2f}) = {expected_q:,.2f}，模型值为 {model_val:,.2f}"
+                ),
+            )
 
-    # 4. Direct comparison against cited document facts
-    doc_comp: list[dict[str, Any]] = []
-    for f in doc_facts:
-        ok_c, reason_c = _check_fact_comparability(cell, f)
-        if ok_c:
-            doc_comp.append(f)
-        elif reason_c:
-            incomparable_reasons.append(reason_c)
+        derived_res = _try_derived(primary_src_facts, sec_only=False)
+        if derived_res is not None:
+            return derived_res
+        if sec_eligible and isinstance(cell.get("sheet_fy_end_month"), int):
+            sec_derived_res = _try_derived(sec_facts, sec_only=True)
+            if sec_derived_res is not None:
+                return sec_derived_res
 
-    # Also evaluate SEC supplementary cross-check ONLY for SEC-cited cells with explicit period dates
-    sec_comp: list[dict[str, Any]] = []
-    for f in sec_hits:
-        ok_c, reason_c = _check_fact_comparability(cell, f)
-        if ok_c:
-            sec_comp.append(f)
-        elif reason_c:
-            incomparable_reasons.append(reason_c)
-
-    # If a segment-basis mismatch occurred and NO matching-basis fact was found, explicitly return MISSING_EVIDENCE ("口径不同")
-    if not doc_comp and not sec_comp:
-        # Check if an opened document itself has the opposite segment basis
+    # 5. Neither primary text fact nor usable SEC structured fact found -> MISSING_EVIDENCE
+    if primary_hit is None and sec_hit is None:
         cell_seg_b = cell.get("segment_basis")
         if cell_seg_b and opened_docs:
             doc_sbs = {d.get("segment_basis") for d in opened_docs if d.get("segment_basis")}
@@ -2673,104 +3049,107 @@ def _verify_one_cell(
             if sec_eligible and not (cite.get("explicit_start") or cite.get("explicit_end") or cell.get("sheet_fy_end_month")):
                 incomparable_reasons.append("出处为 SEC 定期报告但未明确期间起止或财年截止月，且未提供本地原文")
             else:
-                incomparable_reasons.append(f"未找到与模型出处「{cite.get('stripped_note')}」对应的可打开原文")
+                incomparable_reasons.append(f"未找到与模型出处「{cite.get('stripped_note')}」精确匹配的可打开原文")
         elif not doc_facts and not sec_hits:
-            incomparable_reasons.append(f"在出处原文中未找到 {period}「{cell['label']}」的对应数字")
+            incomparable_reasons.append(f"在出处原文中未确认 {period}「{cell['label']}」的唯一可比数字")
         detail = "；".join(dict.fromkeys(incomparable_reasons))
         if sources_unavailable and not detail:
             detail = f"不可用来源：{'; '.join(sources_unavailable)}"
         return _make_item(
             "MISSING_EVIDENCE",
             source=str(opened_docs[0].get("id")) if opened_docs else (cite.get("stripped_note") or "none"),
-            reason=f"缺证据（不挡交付）：{detail}",
+            reason=f"缺证据：{detail}",
         )
 
-    # Resolve primary cited fact and optional SEC cross-check fact
-    primary_hit: dict[str, Any] | None = None
-    sec_hit: dict[str, Any] | None = None
-    if doc_comp:
-        primary_hit, p_err = _select_unambiguous_fact(doc_comp, model_scale=model_scale, per_share=per_share)
-        if primary_hit is None:
+    # 6. SEC structured data ONLY (no primary cited text found):
+    #    Can ONLY establish MATCH when cited source is that SEC report; NEVER emits POSSIBLE_MISMATCH!
+    if primary_hit is None and sec_hit is not None:
+        expected = float(sec_hit["value"]) * (float(sec_hit["unit_scale"]) / model_scale)
+        tol = _unit_tolerance(model_scale, expected, per_share=per_share)
+        sec_src = str(sec_hit["citation"])
+        sec_quote = str(sec_hit.get("quote") or sec_src)
+        if abs(model_val - expected) <= tol:
             return _make_item(
-                "MISSING_EVIDENCE",
-                source=str(opened_docs[0].get("id")) if opened_docs else cite.get("stripped_note", ""),
-                reason=f"缺证据（不挡交付）：{p_err or '出处中存在冲突数值'}",
+                "MATCH",
+                expected_value=round(expected, 6),
+                disclosed_value=float(sec_hit["value"]),
+                disclosed_unit_scale=float(sec_hit["unit_scale"]),
+                check_type="sec_crosscheck",
+                source=sec_src,
+                quote=sec_quote,
+                reason=f"与所标 SEC 报告结构化数据一致：折算值 {expected:,.2f}，模型值 {model_val:,.2f}（出处：{sec_src}）",
             )
-    if sec_comp:
-        sec_hit, s_err = _select_unambiguous_fact(sec_comp, model_scale=model_scale, per_share=per_share)
-        if sec_hit is None and primary_hit is None:
-            return _make_item(
-                "MISSING_EVIDENCE",
-                source="dalton_sec",
-                reason=f"缺证据（不挡交付）：{s_err or 'SEC 交叉核对存在冲突数值'}",
-            )
+        return _make_item(
+            "MISSING_EVIDENCE",
+            expected_value=round(expected, 6),
+            disclosed_value=float(sec_hit["value"]),
+            disclosed_unit_scale=float(sec_hit["unit_scale"]),
+            check_type="sec_crosscheck",
+            source=sec_src,
+            quote=sec_quote,
+            reason=(
+                f"缺证据（未读到所标 SEC 报告原文；SEC 结构化数据折算参考值为 {expected:,.2f}，"
+                f"模型值为 {model_val:,.2f}，SEC 数据不单独判为可能不符，仅供人工参考）"
+            ),
+        )
 
-    # When both primary text and SEC supplementary cross-check are present, verify they agree
-    if primary_hit is not None and sec_hit is not None:
-        p_exp = float(primary_hit["value"]) * (float(primary_hit["unit_scale"]) / model_scale)
-        s_exp = float(sec_hit["value"]) * (float(sec_hit["unit_scale"]) / model_scale)
-        cross_tol = _unit_tolerance(model_scale, p_exp, per_share=per_share)
-        if abs(p_exp - s_exp) > cross_tol:
-            return _make_item(
-                "MISSING_EVIDENCE",
-                source=f"{primary_hit['citation']} / {sec_hit['citation']}",
-                reason=(
-                    f"缺证据（不挡交付）：出处原文折算值（{p_exp:,.2f}）与 SEC 结构化补充交叉核对值（{s_exp:,.2f}）不一致，需人工确认口径"
-                ),
-            )
-
-    chosen = primary_hit if primary_hit is not None else sec_hit
-    assert chosen is not None
-    expected = float(chosen["value"]) * (float(chosen["unit_scale"]) / model_scale)
+    # 7. Primary cited source text fact found
+    assert primary_hit is not None
+    expected = float(primary_hit["value"]) * (float(primary_hit["unit_scale"]) / model_scale)
     tol = _unit_tolerance(model_scale, expected, per_share=per_share)
-    check_kind = (
-        "sec_crosscheck"
-        if (primary_hit is None and sec_hit is not None)
-        else ("citation_with_sec_crosscheck" if sec_hit is not None else "citation_direct")
-    )
-    src_label = (
-        f"{chosen['citation']}（SEC 交叉核对一致）"
-        if (primary_hit is not None and sec_hit is not None)
-        else str(chosen["citation"])
-    )
+    quote_txt = str(primary_hit.get("quote") or "")
+    sec_note = ""
+    check_kind = "citation_direct"
+    src_label = str(primary_hit["citation"])
+    if sec_hit is not None:
+        s_exp = float(sec_hit["value"]) * (float(sec_hit["unit_scale"]) / model_scale)
+        cross_tol = _unit_tolerance(model_scale, expected, per_share=per_share)
+        if abs(expected - s_exp) <= cross_tol:
+            check_kind = "citation_with_sec_crosscheck"
+            src_label = f"{primary_hit['citation']}（SEC 补充核对一致）"
+        else:
+            sec_note = f"（附注：SEC 结构化参考值为 {s_exp:,.2f}）"
 
     if abs(model_val - expected) <= tol:
         return _make_item(
-            "PASS",
+            "MATCH",
             expected_value=round(expected, 6),
-            disclosed_value=float(chosen["value"]),
-            disclosed_unit_scale=float(chosen["unit_scale"]),
+            disclosed_value=float(primary_hit["value"]),
+            disclosed_unit_scale=float(primary_hit["unit_scale"]),
             check_type=check_kind,
             source=src_label,
-            reason=f"与出处原文一致：原文折算值 {expected:,.2f}，模型值 {model_val:,.2f}（出处：{src_label}）",
+            quote=quote_txt,
+            reason=f"与出处原文一致：原文折算值 {expected:,.2f}，模型值 {model_val:,.2f}（出处：{src_label}）{sec_note}",
         )
 
     unit_ratio = _is_power_of_ten_mismatch(model_val, expected)
     if unit_ratio is not None:
         return _make_item(
-            "FAIL",
+            "POSSIBLE_MISMATCH",
             expected_value=round(expected, 6),
-            disclosed_value=float(chosen["value"]),
-            disclosed_unit_scale=float(chosen["unit_scale"]),
-            failure_type="unit_mismatch",
+            disclosed_value=float(primary_hit["value"]),
+            disclosed_unit_scale=float(primary_hit["unit_scale"]),
+            mismatch_type="unit_mismatch",
             check_type=check_kind,
             source=src_label,
+            quote=quote_txt,
             reason=(
-                f"单位/量纲不一致（模型值约为出处折算值的 {unit_ratio:g} 倍）："
-                f"模型写入 {model_val:,.2f}（模型量纲 {model_scale:g}），出处折算应为 {expected:,.2f}（出处：{src_label}）"
+                f"待核对：可能存在单位/量纲差异（模型值约为出处折算值的 {unit_ratio:g} 倍）："
+                f"模型写入 {model_val:,.2f}（模型量纲 {model_scale:g}），出处折算为 {expected:,.2f}（出处：{src_label}）{sec_note}"
             ),
         )
     return _make_item(
-        "FAIL",
+        "POSSIBLE_MISMATCH",
         expected_value=round(expected, 6),
-        disclosed_value=float(chosen["value"]),
-        disclosed_unit_scale=float(chosen["unit_scale"]),
-        failure_type="value_mismatch",
+        disclosed_value=float(primary_hit["value"]),
+        disclosed_unit_scale=float(primary_hit["unit_scale"]),
+        mismatch_type="value_mismatch",
         check_type=check_kind,
         source=src_label,
+        quote=quote_txt,
         reason=(
-            f"与出处原文数值不符：模型写入 {model_val:,.2f}，"
-            f"出处原文折算应为 {expected:,.2f}（差额 {model_val - expected:+,.2f}，出处：{src_label}）"
+            f"待核对：模型值与出处原文数值不同：模型写入 {model_val:,.2f}，"
+            f"出处原文折算为 {expected:,.2f}（差额 {model_val - expected:+,.2f}，出处：{src_label}）{sec_note}"
         ),
     )
 
@@ -2794,8 +3173,9 @@ _ASSIST_CITATION_SCHEMA: dict[str, Any] = {
                     "share_basis": {"type": "string"},
                     "eps_type": {"type": "string"},
                     "citation": {"type": "string"},
+                    "quote": {"type": "string"},
                 },
-                "required": ["metric_key", "period", "value", "citation"],
+                "required": ["metric_key", "period", "value", "citation", "quote"],
             },
         }
     },
@@ -2875,10 +3255,10 @@ def _render_audit_md(report: dict[str, Any]) -> str:
         f"- **模型文件**：`{report['model_path']}`",
         f"- **model_sha256**：`{report['model_sha256']}`",
         f"- **运行形态**：`{report['profile']}`",
-        f"- **核验方式**：按模型标注出处逐项核对原文（SEC 结构化数据仅作 SEC 出处且期间明确时的补充交叉核对）",
+        "- **核验方式**：按模型标注出处逐项核对原文（仅提示、不触发自动改模；SEC 结构化数据仅在所标出处为该 SEC 报告且期间明确时用于判定 MATCH）",
         f"- **已启用披露来源**：{', '.join(report['sources_enabled']) or '无'}",
         f"- **实际命中来源**：{', '.join(report['sources_used']) or '无'}",
-        f"- **核验汇总**：PASS = `{counts['PASS']}` | FAIL = `{counts['FAIL']}` | MISSING_EVIDENCE = `{counts['MISSING_EVIDENCE']}`",
+        f"- **核验汇总**：MATCH = `{counts['MATCH']}` | POSSIBLE_MISMATCH = `{counts['POSSIBLE_MISMATCH']}` | MISSING_EVIDENCE = `{counts['MISSING_EVIDENCE']}`",
     ]
     if report.get("sources_unavailable"):
         lines.append(f"- **不可用来源说明**：{'; '.join(report['sources_unavailable'])}")
@@ -2889,7 +3269,7 @@ def _render_audit_md(report: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "| 工作表与单元格 | 期间 | 行项 | 模型值 | 出处折算值 | 核验结论 | 类型 | 说明与出处 |",
+            "| 工作表与单元格 | 期间 | 行项 | 模型值 | 原文折算值 | 核验结论 | 所标出处 | 原文摘录与说明 |",
             "|---|---|---|---:|---:|---|---|---|",
         ]
     )
@@ -2901,13 +3281,34 @@ def _render_audit_md(report: dict[str, Any]) -> str:
             exp_s = f"{it['expected_value']:,.2f}" if it.get("expected_value") is not None else "N/A"
             mod_s = f"{it['model_value']:,.2f}"
             verdict = it["verdict"]
-            ctype = it.get("failure_type") or it.get("check_type") or "-"
+            cite_s = str(it.get("citation_note") or it.get("source") or "-").replace("|", "\\|").replace("\n", " ")
+            quote_s = str(it.get("quote") or "").replace("|", "\\|").replace("\n", " ")
             reason = str(it.get("reason") or "").replace("|", "\\|").replace("\n", " ")
+            detail = f"{reason}（摘录：{quote_s}）" if quote_s else reason
             lines.append(
-                f"| `{it['sheet']}!{it['cell']}` | {it['period']} | {it['label']} | {mod_s} | {exp_s} | {verdict} | {ctype} | {reason} |"
+                f"| `{it['sheet']}!{it['cell']}` | {it['period']} | {it['label']} | {mod_s} | {exp_s} | {verdict} | {cite_s} | {detail} |"
             )
     lines.append("")
     return "\n".join(lines)
+
+
+def _format_possible_mismatch_line(it: Mapping[str, Any]) -> str:
+    """Format a POSSIBLE_MISMATCH item with cell, cited source, model value, source value, and excerpt."""
+    cell_ref = f"`{it.get('sheet')}!{it.get('cell')}`"
+    period = str(it.get("period") or "")
+    label = str(it.get("label") or "")
+    cite = str(it.get("citation_note") or it.get("source") or "未标出处").strip()
+    mod_v = it.get("model_value")
+    exp_v = it.get("expected_value")
+    mod_s = f"{float(mod_v):,.2f}" if isinstance(mod_v, (int, float)) else str(mod_v)
+    exp_s = f"{float(exp_v):,.2f}" if isinstance(exp_v, (int, float)) else "N/A"
+    quote_s = str(it.get("quote") or "").strip().replace("\n", " ")
+    if len(quote_s) > 180:
+        quote_s = quote_s[:177] + "..."
+    excerpt_part = f" | 原文摘录：{quote_s}" if quote_s else ""
+    return (
+        f"{cell_ref}（{period} {label}）| 所标出处：{cite} | 模型值：{mod_s} | 原文折算值：{exp_s}{excerpt_part}"
+    )
 
 
 async def run_check_model_numbers(
@@ -2918,6 +3319,7 @@ async def run_check_model_numbers(
     backend: Any,
     coord_map_path: str | None = None,
     filing_paths: Sequence[str] | None = None,
+    target_cells: Sequence[str] | None = None,
     mode: str = "auto",
     workspace_id: str | None = None,
     user_id: str | None = None,
@@ -2930,7 +3332,7 @@ async def run_check_model_numbers(
     url_fetcher: Callable[[str], Awaitable[tuple[str | None, str | None]]] | None = None,
     assist_fn: Any = None,
 ) -> dict[str, Any]:
-    """Verify historical actuals in ``model_path`` by checking each cell's annotated source citation."""
+    """Verify historical actuals in ``model_path`` by checking each cell's annotated source citation (hint-only)."""
     tk = str(ticker or "").strip().upper()
     norm_model_path = _norm_rel(model_path)
     norm_rdir = _norm_rel(research_dir).rstrip("/")
@@ -2947,8 +3349,12 @@ async def run_check_model_numbers(
             "model_sha256": None,
             "audit_json_path": audit_json_path,
             "audit_md_path": audit_md_path,
-            "counts": {"PASS": 0, "FAIL": 0, "MISSING_EVIDENCE": 0},
-            "fail_items": [],
+            "counts": {"MATCH": 0, "POSSIBLE_MISMATCH": 0, "MISSING_EVIDENCE": 0},
+            "match_count": 0,
+            "possible_mismatch_count": 0,
+            "missing_evidence_count": 0,
+            "possible_mismatch_items": [],
+            "possible_mismatch_details": [],
             "missing_evidence_items": [],
         }
 
@@ -2971,11 +3377,12 @@ async def run_check_model_numbers(
         ticker=tk,
         coord_map=cm_doc,
         mode=mode,
+        target_cells=target_cells,
     )
     model_fy_end = wb_meta.get("fiscal_year_end_month")
 
     profile_name = resolve_profile().value
-    sources_enabled: list[str] = ["workspace_filings", "provenance"]
+    sources_enabled: list[str] = ["workspace_filings", "provenance", "web_url"]
     sources_used: list[str] = []
     sources_unavailable: list[str] = []
     docs: list[dict[str, Any]] = []
@@ -3028,50 +3435,38 @@ async def run_check_model_numbers(
         if any(d.get("opened") for d in prov_docs):
             sources_used.append("provenance")
 
-    # 3. Cited web URLs not already covered by provenance_records
-    known_urls = {str(d.get("url") or "").lower() for d in docs if d.get("url") and d.get("opened")}
+    # 3. Cited web URLs not already covered by provenance_records (wired to controlled web fetch by default)
+    eff_url_fetcher = url_fetcher or _default_url_fetcher
+    known_urls = {_norm_url(str(d.get("url") or "")) for d in docs if d.get("url") and d.get("opened")}
     cited_urls: list[str] = []
+    seen_cited_urls: set[str] = set()
     for c in cells:
         for u in (c.get("citation") or {}).get("referenced_urls") or ():
-            if u.lower() not in known_urls and u not in cited_urls:
+            nu = _norm_url(u)
+            if nu and nu not in known_urls and nu not in seen_cited_urls:
+                seen_cited_urls.add(nu)
                 cited_urls.append(u)
     for u in cited_urls:
-        if url_fetcher is not None:
-            try:
-                body, err = await url_fetcher(u)
-                if body and body.strip():
-                    extracted_body = _extract_html_text(body) if "<html" in body.lower() or "<td" in body.lower() else body
-                    docs.append(
-                        {
-                            "id": u,
-                            "source_type": "web_url",
-                            "path": None,
-                            "url": u,
-                            "title": u,
-                            "text": extracted_body[:24000],
-                            "facts": [],
-                            "segment_basis": _detect_segment_basis(extracted_body[:800]),
-                            "opened": True,
-                            "error": None,
-                        }
-                    )
-                    sources_used.append("web_url")
-                else:
-                    docs.append(
-                        {
-                            "id": u,
-                            "source_type": "web_url",
-                            "path": None,
-                            "url": u,
-                            "title": u,
-                            "text": "",
-                            "facts": [],
-                            "segment_basis": None,
-                            "opened": False,
-                            "error": err or f"网页链接无法打开：{u}",
-                        }
-                    )
-            except Exception as exc:
+        try:
+            body, err = await eff_url_fetcher(u)
+            if body and body.strip():
+                extracted_body = _extract_html_text(body) if "<html" in body.lower() or "<td" in body.lower() else body
+                docs.append(
+                    {
+                        "id": u,
+                        "source_type": "web_url",
+                        "path": None,
+                        "url": u,
+                        "title": u,
+                        "text": extracted_body[:24000],
+                        "facts": [],
+                        "segment_basis": _detect_segment_basis(extracted_body[:800]),
+                        "opened": True,
+                        "error": None,
+                    }
+                )
+                sources_used.append("web_url")
+            else:
                 docs.append(
                     {
                         "id": u,
@@ -3083,10 +3478,10 @@ async def run_check_model_numbers(
                         "facts": [],
                         "segment_basis": None,
                         "opened": False,
-                        "error": f"网页链接读取异常：{exc}",
+                        "error": err or f"网页链接无法打开：{u}",
                     }
                 )
-        else:
+        except Exception as exc:
             docs.append(
                 {
                     "id": u,
@@ -3098,7 +3493,7 @@ async def run_check_model_numbers(
                     "facts": [],
                     "segment_basis": None,
                     "opened": False,
-                    "error": f"网页链接未缓存且当前环境无法直接打开：{u}",
+                    "error": f"网页链接读取异常：{exc}",
                 }
             )
 
@@ -3244,8 +3639,9 @@ async def run_check_model_numbers(
                 sources_unavailable.append(f"引文提取不可用({exc})")
 
     items: list[dict[str, Any]] = []
-    counts = {"PASS": 0, "FAIL": 0, "MISSING_EVIDENCE": 0}
-    fail_items: list[str] = []
+    counts = {"MATCH": 0, "POSSIBLE_MISMATCH": 0, "MISSING_EVIDENCE": 0}
+    possible_mismatch_items: list[str] = []
+    possible_mismatch_details: list[dict[str, Any]] = []
     missing_items: list[str] = []
 
     for cell in cells:
@@ -3259,14 +3655,30 @@ async def run_check_model_numbers(
         items.append(verdict_item)
         v = verdict_item["verdict"]
         counts[v] = counts.get(v, 0) + 1
-        brief = f"`{verdict_item['sheet']}!{verdict_item['cell']}`（{verdict_item['period']} {verdict_item['label']}）：{verdict_item['reason']}"
-        if v == "FAIL":
-            fail_items.append(brief)
+        if v == "POSSIBLE_MISMATCH":
+            possible_mismatch_items.append(_format_possible_mismatch_line(verdict_item))
+            possible_mismatch_details.append(
+                {
+                    "sheet": verdict_item["sheet"],
+                    "cell": verdict_item["cell"],
+                    "period": verdict_item["period"],
+                    "label": verdict_item["label"],
+                    "citation_note": verdict_item.get("citation_note") or "",
+                    "source": verdict_item.get("source") or "",
+                    "model_value": verdict_item.get("model_value"),
+                    "expected_value": verdict_item.get("expected_value"),
+                    "disclosed_value": verdict_item.get("disclosed_value"),
+                    "quote": verdict_item.get("quote") or "",
+                    "reason": verdict_item.get("reason") or "",
+                }
+            )
         elif v == "MISSING_EVIDENCE":
+            brief = f"`{verdict_item['sheet']}!{verdict_item['cell']}`（{verdict_item['period']} {verdict_item['label']}）：{verdict_item['reason']}"
             missing_items.append(brief)
 
     report: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
+        "hint_only": True,
         "ticker": tk,
         "model_path": norm_model_path,
         "model_sha256": model_sha256,
@@ -3301,10 +3713,11 @@ async def run_check_model_numbers(
             "audit_json_path": audit_json_path,
             "audit_md_path": audit_md_path,
             "counts": counts,
-            "pass_count": counts["PASS"],
-            "fail_count": counts["FAIL"],
+            "match_count": counts["MATCH"],
+            "possible_mismatch_count": counts["POSSIBLE_MISMATCH"],
             "missing_evidence_count": counts["MISSING_EVIDENCE"],
-            "fail_items": fail_items,
+            "possible_mismatch_items": possible_mismatch_items,
+            "possible_mismatch_details": possible_mismatch_details,
             "missing_evidence_items": missing_items,
             "sources_enabled": sources_enabled,
             "sources_used": report["sources_used"],
@@ -3312,8 +3725,8 @@ async def run_check_model_numbers(
         }
 
     summary = (
-        f"历史数字核验完成（{tk}，sha256={model_sha256[:12]}）："
-        f"PASS={counts['PASS']}、FAIL={counts['FAIL']}、MISSING_EVIDENCE={counts['MISSING_EVIDENCE']}，"
+        f"历史数字核验完成（{tk}，sha256={model_sha256[:12]}，仅提示不自动改模）："
+        f"MATCH={counts['MATCH']}、POSSIBLE_MISMATCH={counts['POSSIBLE_MISMATCH']}、MISSING_EVIDENCE={counts['MISSING_EVIDENCE']}，"
         f"报告已写入 {audit_md_path} 与 {audit_json_path}。"
     )
     return {
@@ -3323,10 +3736,11 @@ async def run_check_model_numbers(
         "audit_json_path": audit_json_path,
         "audit_md_path": audit_md_path,
         "counts": counts,
-        "pass_count": counts["PASS"],
-        "fail_count": counts["FAIL"],
+        "match_count": counts["MATCH"],
+        "possible_mismatch_count": counts["POSSIBLE_MISMATCH"],
         "missing_evidence_count": counts["MISSING_EVIDENCE"],
-        "fail_items": fail_items,
+        "possible_mismatch_items": possible_mismatch_items,
+        "possible_mismatch_details": possible_mismatch_details,
         "missing_evidence_items": missing_items,
         "sources_enabled": sources_enabled,
         "sources_used": report["sources_used"],
@@ -3347,17 +3761,18 @@ def create_model_audit_tools(filesystem_backend: Any = None) -> list[BaseTool]:
         research_dir: str,
         coord_map_path: str | None = None,
         filing_paths: list[str] | None = None,
+        target_cells: list[str] | None = None,
         mode: str = "auto",
         *,
         config: RunnableConfig,
         tool_call_id: Annotated[str, InjectedToolCallId] = "",
     ) -> str:
-        """按模型标注的出处（财报、业绩新闻稿、投资者演示、电话会纪要、上传文件、网页链接等）逐项核对历史实际值原文。
+        """按模型标注的出处（财报、业绩新闻稿、投资者演示、电话会纪要、上传文件、网页链接等）逐项核对历史实际值原文（只提示、不自动改模）。
 
-        核验结果绑定当前模型的 64 位 SHA-256 哈希，自动写入 `<research_dir>/model_dump/model-audit.json` 与 `model-audit.md`。
-        原文找到且在容差内一致记 `PASS`；明确不一致记 `FAIL`；无出处、出处无法打开、原文未找到、或期间/单位/口径无法确认时记 `MISSING_EVIDENCE`（缺证据，保持顺畅交付）。
-        美国证券交易委员会（SEC）结构化数据（companyfacts / XBRL）仅在出处为 SEC 定期报告且期间起止明确时作补充交叉核对；分部重述按列口径核对，重叠期对账行自动跳过。
-        Returns: JSON 字符串，包含 `ok`、`model_path`、`model_sha256`、`audit_json_path`、`audit_md_path`、`counts`（`PASS`/`FAIL`/`MISSING_EVIDENCE`）、`fail_items`、`missing_evidence_items` 与 `summary`。
+        核验结果绑定当前模型的 64 位 SHA-256 哈希，自动写入 `<research_dir>/model_dump/model-audit.json` 与 `model-audit.md`，供独立审查与人工交付核对。
+        结果分三类：所标出处原文找到且在容差内一致记 `MATCH`；找到但数值不同记 `POSSIBLE_MISMATCH`（附单元格、所标出处、模型值、原文值与原文摘录）；其余情况记 `MISSING_EVIDENCE`。
+        美国证券交易委员会（SEC）结构化数据（companyfacts / XBRL）仅在所标出处为该 SEC 报告且期间明确时用于判定 `MATCH`。分部重述按列口径核对，重叠期对账行自动跳过。
+        Returns: JSON 字符串，包含 `ok`、`model_path`、`model_sha256`、`audit_json_path`、`audit_md_path`、`counts`（`MATCH`/`POSSIBLE_MISMATCH`/`MISSING_EVIDENCE`）、`possible_mismatch_items`、`missing_evidence_items` 与 `summary`。
         """
         _ = tool_call_id
         user_id, workspace_id, thread_id, _ = _extract_run_identity(config)
@@ -3368,10 +3783,12 @@ def create_model_audit_tools(filesystem_backend: Any = None) -> list[BaseTool]:
             backend=filesystem_backend,
             coord_map_path=coord_map_path,
             filing_paths=filing_paths,
+            target_cells=target_cells,
             mode=mode,
             workspace_id=workspace_id,
             user_id=user_id,
             thread_id=thread_id,
+            url_fetcher=_default_url_fetcher,
         )
         return json.dumps(res, ensure_ascii=False)
 

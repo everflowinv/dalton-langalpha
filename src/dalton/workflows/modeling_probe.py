@@ -1111,15 +1111,16 @@ async def _run_modeling_helper_action(
         norm = _norm_rel_path(spec.get("candidate_path") or spec.get("path"), workspace_dir)
         want_rid = str(spec.get("expected_run_id") or "").strip()
         if not norm:
-            return {"ok": False, "status": "skipped", "cleaned": []}
+            return {"ok": False, "status": "skipped", "reason": "candidate_path_missing", "cleaned": []}
+        if not want_rid:
+            return {"ok": False, "status": "skipped", "reason": "expected_run_id_missing", "cleaned": []}
         if callable(execute):
             parts = [
                 f"{_workspace_cd(backend)}python3 .agents/skills/dalton-model/scripts/model_edit.py cleanup-temp-files",
                 f"--model {shlex.quote(norm)}",
                 "--workspace-dir .",
+                f"--expected-run-id {shlex.quote(want_rid)}",
             ]
-            if want_rid:
-                parts.append(f"--expected-run-id {shlex.quote(want_rid)}")
             try:
                 resp = await execute(" ".join(parts))
                 output = str(getattr(resp, "output", "") or "").strip()
@@ -1148,7 +1149,7 @@ async def _run_modeling_helper_action(
             res = model_edit.cleanup_receipt_temp_files(
                 ws_p / norm,
                 workspace_dir=ws_p,
-                expected_run_id=want_rid or None,
+                expected_run_id=want_rid,
             )
             return {"ok": True, **res}
         return {"ok": False, "status": "skipped", "cleaned": []}
@@ -1254,7 +1255,7 @@ async def _run_modeling_helper_action(
                         hist_info.get("ok")
                         and not hist_info.get("touched_historical")
                         and disk_aud.get("ok")
-                        and int((disk_aud.get("counts") or {}).get("FAIL", 1)) == 0
+                        and disk_aud.get("counts") is not None
                     ):
                         can_reuse = True
                     elif not disk_aud.get("ok"):
@@ -1294,7 +1295,7 @@ async def _run_modeling_helper_action(
             "model_sha256": v_res.get("model_sha256"),
             "counts": v_res.get("counts"),
             "checked_count": int(v_res.get("checked_count") or 0),
-            "fail_items": list(v_res.get("fail_items") or []),
+            "possible_mismatch_items": list(v_res.get("possible_mismatch_items") or []),
             "missing_evidence_items": list(v_res.get("missing_evidence_items") or []),
         }
 
@@ -1337,6 +1338,11 @@ async def _run_modeling_helper_action(
         review_note = str(spec.get("review_note") or "").strip() or None
         modeling_model = str(spec.get("modeling_model") or "").strip() or None
         reviewer_model = str(spec.get("reviewer_model") or "").strip() or None
+        review_attached_files = (
+            list(spec.get("review_attached_files"))
+            if isinstance(spec.get("review_attached_files"), list)
+            else None
+        )
         want_rid = str(spec.get("expected_run_id") or "").strip() or None
         if not norm or not rdir_norm:
             return {"ok": False, "error": "missing candidate_path or research_dir"}
@@ -1365,6 +1371,10 @@ async def _run_modeling_helper_action(
                 parts.append(f"--modeling-model {shlex.quote(modeling_model)}")
             if reviewer_model:
                 parts.append(f"--reviewer-model {shlex.quote(reviewer_model)}")
+            if review_attached_files:
+                parts.append(
+                    f"--review-attached-files-json {shlex.quote(json.dumps(review_attached_files, ensure_ascii=False))}"
+                )
             if want_rid:
                 parts.append(f"--run-id {shlex.quote(want_rid)}")
             try:
@@ -1406,6 +1416,7 @@ async def _run_modeling_helper_action(
                 review_note=review_note,
                 modeling_model=modeling_model,
                 reviewer_model=reviewer_model,
+                review_attached_files=review_attached_files,
                 run_id=want_rid,
             )
             return {"ok": True, **{k: v for k, v in res.items() if k != "ledger"}}

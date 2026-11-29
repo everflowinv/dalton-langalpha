@@ -247,6 +247,22 @@ def _expand_year(raw: str) -> int:
 
 
 def parse_period_header(val: Any) -> dict[str, Any] | None:
+    """Parse standard annual/quarter period headers (P0 shared fingerprint behavior)."""
+    return _parse_period_header_impl(val, include_cumulative=False, strip_basis_suffix=False)
+
+
+def parse_extended_period_header(val: Any) -> dict[str, Any] | None:
+    """Parse period headers including cumulative periods (6M/9M/H1/1H/H2/2H/YTD)
+    and trailing segment-basis parentheticals for P1 audit & adjacent comparison."""
+    return _parse_period_header_impl(val, include_cumulative=True, strip_basis_suffix=True)
+
+
+def _parse_period_header_impl(
+    val: Any,
+    *,
+    include_cumulative: bool = False,
+    strip_basis_suffix: bool = False,
+) -> dict[str, Any] | None:
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
@@ -266,12 +282,13 @@ def parse_period_header(val: Any) -> dict[str, Any] | None:
         return None
     raw_text = text
     basis_note: str | None = None
-    m_basis = _PERIOD_BASIS_SUFFIX_RE.search(text)
-    if m_basis:
-        basis_note = m_basis.group(1).strip()
-        text = text[: m_basis.start()].strip()
-        if not text:
-            return None
+    if strip_basis_suffix:
+        m_basis = _PERIOD_BASIS_SUFFIX_RE.search(text)
+        if m_basis:
+            basis_note = m_basis.group(1).strip()
+            text = text[: m_basis.start()].strip()
+            if not text:
+                return None
 
     def _with_basis(entry: dict[str, Any]) -> dict[str, Any]:
         entry["raw"] = raw_text
@@ -279,56 +296,57 @@ def parse_period_header(val: Any) -> dict[str, Any] | None:
             entry["basis_note"] = basis_note
         return entry
 
-    m_cum = _CUMULATIVE_FIRST_RE.match(text)
-    if m_cum:
-        tag = m_cum.group(1).upper()
-        yr = _expand_year(m_cum.group(2))
-        suf = (m_cum.group(3) or "").upper()
-        if 1990 <= yr <= 2100:
-            if tag in ("H1", "1H", "6M"):
-                norm_c, months = f"6M{yr}", 6
-            elif tag == "9M":
-                norm_c, months = f"9M{yr}", 9
-            elif tag in ("H2", "2H"):
-                norm_c, months = f"2H{yr}", 6
-            else:
-                norm_c, months = f"YTD{yr}", None
-            return _with_basis(
-                {
-                    "raw": raw_text,
-                    "kind": "cumulative",
-                    "year": yr,
-                    "quarter": None,
-                    "months": months,
-                    "is_forecast": suf in ("E", "F", "P"),
-                    "normalized": norm_c,
-                }
-            )
-    m_ycum = _Y_FIRST_CUM_RE.match(text)
-    if m_ycum:
-        yr = _expand_year(m_ycum.group(2))
-        tag = m_ycum.group(3).upper()
-        suf = (m_ycum.group(4) or "").upper()
-        if 1990 <= yr <= 2100:
-            if tag in ("H1", "1H", "6M"):
-                norm_c, months = f"6M{yr}", 6
-            elif tag == "9M":
-                norm_c, months = f"9M{yr}", 9
-            elif tag in ("H2", "2H"):
-                norm_c, months = f"2H{yr}", 6
-            else:
-                norm_c, months = f"YTD{yr}", None
-            return _with_basis(
-                {
-                    "raw": raw_text,
-                    "kind": "cumulative",
-                    "year": yr,
-                    "quarter": None,
-                    "months": months,
-                    "is_forecast": suf in ("E", "F", "P"),
-                    "normalized": norm_c,
-                }
-            )
+    if include_cumulative:
+        m_cum = _CUMULATIVE_FIRST_RE.match(text)
+        if m_cum:
+            tag = m_cum.group(1).upper()
+            yr = _expand_year(m_cum.group(2))
+            suf = (m_cum.group(3) or "").upper()
+            if 1990 <= yr <= 2100:
+                if tag in ("H1", "1H", "6M"):
+                    norm_c, months = f"6M{yr}", 6
+                elif tag == "9M":
+                    norm_c, months = f"9M{yr}", 9
+                elif tag in ("H2", "2H"):
+                    norm_c, months = f"2H{yr}", 6
+                else:
+                    norm_c, months = f"YTD{yr}", None
+                return _with_basis(
+                    {
+                        "raw": raw_text,
+                        "kind": "cumulative",
+                        "year": yr,
+                        "quarter": None,
+                        "months": months,
+                        "is_forecast": suf in ("E", "F", "P"),
+                        "normalized": norm_c,
+                    }
+                )
+        m_ycum = _Y_FIRST_CUM_RE.match(text)
+        if m_ycum:
+            yr = _expand_year(m_ycum.group(2))
+            tag = m_ycum.group(3).upper()
+            suf = (m_ycum.group(4) or "").upper()
+            if 1990 <= yr <= 2100:
+                if tag in ("H1", "1H", "6M"):
+                    norm_c, months = f"6M{yr}", 6
+                elif tag == "9M":
+                    norm_c, months = f"9M{yr}", 9
+                elif tag in ("H2", "2H"):
+                    norm_c, months = f"2H{yr}", 6
+                else:
+                    norm_c, months = f"YTD{yr}", None
+                return _with_basis(
+                    {
+                        "raw": raw_text,
+                        "kind": "cumulative",
+                        "year": yr,
+                        "quarter": None,
+                        "months": months,
+                        "is_forecast": suf in ("E", "F", "P"),
+                        "normalized": norm_c,
+                    }
+                )
     for rx in (_Q_FISCAL_FIRST_RE, _FQ_PREFIX_RE):
         m = rx.match(text)
         if m:

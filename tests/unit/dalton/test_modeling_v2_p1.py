@@ -224,9 +224,10 @@ async def test_p1_check_model_numbers_catches_unit_and_derived_diff_errors_and_c
     dump = rdir / "model_dump"
     dump.mkdir(parents=True, exist_ok=True)
 
-    # Inject: (1) 3Q26 Total Revenue written as 100,000 in RMB MM table when disclosure is 100,000 thousand (=100 MM) -> unit_mismatch FAIL
-    #         (2) 3Q26 Net Income derived as Q3 = 9M(300 MM) - H1(180 MM) = 120 MM, model wrote 150 MM -> derived_quarter_diff_error FAIL
-    #         (3) 3Q26 Operating Income has NO disclosed fact -> MISSING_EVIDENCE (never FAIL)
+    # Inject: (1) 3Q26 Total Revenue written as 100,000 in RMB MM table when cited PR discloses 100,000 thousand (=100 MM) -> POSSIBLE_MISMATCH
+    #         (2) 3Q26 Net Income derived as Q3 = 9M(300 MM) - H1(180 MM) = 120 MM from cited doc, model wrote 150 MM -> POSSIBLE_MISMATCH
+    #         (3) 3Q26 Operating Income has NO disclosed fact -> MISSING_EVIDENCE
+    #         (4) SEC structured data alone can confirm MATCH when cited, NEVER emits POSSIBLE_MISMATCH!
     cand = ws / "model" / "PDD-model-v01.xlsx"
     sha_bad = _create_sample_model(cand, q3_rev=100_000.0, q3_op=25.0, q3_ni=150.0)
     (dump / "coord_map.json").write_text(
@@ -235,43 +236,55 @@ async def test_p1_check_model_numbers_catches_unit_and_derived_diff_errors_and_c
                 "rollover_actual_cols": {"Model - PDD": ["F"]},
                 "rollover_actual_cells": {"Model - PDD": ["F2", "F3", "F4"]},
                 "touched_cells": {"Model - PDD": ["F2", "F3", "F4", "G2"]},
+                "source_notes": {
+                    "Model - PDD!F2": "< work/uploads/pdd-3q26.json 3Q26 业绩公告",
+                    "Model - PDD!F4": "< work/uploads/pdd-3q26.json Q3=9M-H1 累计拆单季",
+                },
             }
         ),
         encoding="utf-8",
     )
-
-    sec_facts = [
-        {
-            "metric": "Total Revenue",
-            "period": "3Q26",
-            "value": 100_000.0,
-            "unit_scale": 1e3,
-            "currency": "RMB",
-            "accounting_basis": "gaap",
-            "source": "dalton_sec",
-            "citation": "SEC 6-K 3Q26 (in thousands)",
-        },
-        {
-            "metric": "Net Income",
-            "period": "9M2026",
-            "value": 300.0,
-            "unit_scale": 1e6,
-            "currency": "RMB",
-            "accounting_basis": "gaap",
-            "source": "dalton_sec",
-            "citation": "SEC 6-K 9M2026",
-        },
-        {
-            "metric": "Net Income",
-            "period": "6M2026",
-            "value": 180.0,
-            "unit_scale": 1e6,
-            "currency": "RMB",
-            "accounting_basis": "gaap",
-            "source": "dalton_sec",
-            "citation": "SEC 6-K H1 2026",
-        },
-    ]
+    uploads_dir = ws / "work" / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    (uploads_dir / "pdd-3q26.json").write_text(
+        json.dumps(
+            {
+                "facts": [
+                    {
+                        "metric": "Total Revenue",
+                        "period": "3Q26",
+                        "value": 100_000.0,
+                        "unit_scale": 1e3,
+                        "currency": "RMB",
+                        "accounting_basis": "gaap",
+                        "citation": "work/uploads/pdd-3q26.json",
+                        "quote": "Total Revenue 3Q26: RMB 100,000 thousand",
+                    },
+                    {
+                        "metric": "Net Income",
+                        "period": "9M2026",
+                        "value": 300.0,
+                        "unit_scale": 1e6,
+                        "currency": "RMB",
+                        "accounting_basis": "gaap",
+                        "citation": "work/uploads/pdd-3q26.json",
+                        "quote": "9M2026 Net Income: RMB 300 million",
+                    },
+                    {
+                        "metric": "Net Income",
+                        "period": "6M2026",
+                        "value": 180.0,
+                        "unit_scale": 1e6,
+                        "currency": "RMB",
+                        "accounting_basis": "gaap",
+                        "citation": "work/uploads/pdd-3q26.json",
+                        "quote": "6M2026 Net Income: RMB 180 million",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
 
     backend = _make_backend_autospec(ws)
     res_bad = await run_check_model_numbers(
@@ -279,12 +292,12 @@ async def test_p1_check_model_numbers_catches_unit_and_derived_diff_errors_and_c
         ticker="PDD",
         research_dir="research/2026-11-29-model-PDD",
         backend=backend,
-        sec_facts=sec_facts,
+        sec_facts=[],
         provenance_records={},
     )
     assert res_bad["ok"] is True
     assert res_bad["model_sha256"] == sha_bad
-    assert res_bad["counts"]["FAIL"] == 2
+    assert res_bad["counts"]["POSSIBLE_MISMATCH"] == 2
     assert res_bad["counts"]["MISSING_EVIDENCE"] >= 1
     assert "dalton_sec" in res_bad["sources_enabled"]
     assert "research_host" not in res_bad["sources_enabled"]
@@ -294,43 +307,58 @@ async def test_p1_check_model_numbers_catches_unit_and_derived_diff_errors_and_c
     assert audit_json["model_sha256"] == sha_bad
     assert sha_bad[:12] in audit_md
     by_cell = {it["cell"]: it for it in audit_json["items"]}
-    assert by_cell["F2"]["verdict"] == "FAIL"
-    assert by_cell["F2"]["failure_type"] == "unit_mismatch"
-    assert by_cell["F4"]["verdict"] == "FAIL"
-    assert by_cell["F4"]["failure_type"] == "derived_quarter_diff_error"
+    assert by_cell["F2"]["verdict"] == "POSSIBLE_MISMATCH"
+    assert by_cell["F2"]["mismatch_type"] == "unit_mismatch"
+    assert by_cell["F2"]["quote"]
+    assert by_cell["F4"]["verdict"] == "POSSIBLE_MISMATCH"
+    assert by_cell["F4"]["mismatch_type"] == "derived_quarter_diff_error"
     assert by_cell["F3"]["verdict"] == "MISSING_EVIDENCE"
 
-    # Now fix both cells (F2=100 MM, F4=120 MM) -> FAIL drops to 0, PASS == 2
+    # Now fix both cells (F2=100 MM, F4=120 MM) -> POSSIBLE_MISMATCH drops to 0, MATCH == 2
     sha_good = _create_sample_model(cand, q3_rev=100.0, q3_op=25.0, q3_ni=120.0)
     res_good = await run_check_model_numbers(
         model_path="model/PDD-model-v01.xlsx",
         ticker="PDD",
         research_dir="research/2026-11-29-model-PDD",
         backend=backend,
-        sec_facts=sec_facts,
+        sec_facts=[],
         provenance_records={},
     )
     assert res_good["ok"] is True
     assert res_good["model_sha256"] == sha_good
-    assert res_good["counts"]["FAIL"] == 0
-    assert res_good["counts"]["PASS"] == 2
+    assert res_good["counts"]["POSSIBLE_MISMATCH"] == 0
+    assert res_good["counts"]["MATCH"] == 2
     assert res_good["counts"]["MISSING_EVIDENCE"] >= 1
 
 
 # ---------------------------------------------------------------------------
 # 2. P1 Stages 4 & 5 in modeling_stages.js:
-#    - audit FAIL fixed in 1 round -> pass
+#    - audit POSSIBLE_MISMATCH is hint-only (never triggers fix loop; appears in reviewer attachment & remaining-issues.md)
+#    - independent reviewer must_fix triggers fix loop -> pass
 #    - first-time audit timeout -> delivered_with_open_issues & verify-done passes
 #    - report_revision version chaining (forecast-only reuse vs historical touched)
 # ---------------------------------------------------------------------------
 
 
-def _make_audit_items(pass_cnt: int, fail_cnt: int, miss_cnt: int) -> list[dict[str, Any]]:
+def _make_audit_items(match_cnt: int, pm_cnt: int, miss_cnt: int) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    for i in range(pass_cnt):
-        items.append({"sheet": "Model - PDD", "cell": f"F{2 + i}", "period": "3Q26", "label": f"Metric P{i}", "verdict": "PASS", "reason": "ok"})
-    for i in range(fail_cnt):
-        items.append({"sheet": "Model - PDD", "cell": f"F{10 + i}", "period": "3Q26", "label": f"Metric F{i}", "verdict": "FAIL", "reason": "mismatch"})
+    for i in range(match_cnt):
+        items.append({"sheet": "Model - PDD", "cell": f"F{2 + i}", "period": "3Q26", "label": f"Metric P{i}", "verdict": "MATCH", "reason": "ok"})
+    for i in range(pm_cnt):
+        items.append(
+            {
+                "sheet": "Model - PDD",
+                "cell": f"F{10 + i}",
+                "period": "3Q26",
+                "label": f"Metric F{i}",
+                "model_value": 450.0,
+                "expected_value": 320.0,
+                "citation_note": "< work/uploads/pr.html",
+                "quote": f"Metric F{i} 3Q26: 320 million",
+                "verdict": "POSSIBLE_MISMATCH",
+                "reason": "mismatch",
+            }
+        )
     for i in range(miss_cnt):
         items.append({"sheet": "Model - PDD", "cell": f"F{20 + i}", "period": "3Q26", "label": f"Metric M{i}", "verdict": "MISSING_EVIDENCE", "reason": "missing"})
     return items
@@ -475,31 +503,31 @@ async def test_p1_workflow_audit_fail_fixed_in_one_round_and_first_audit_timeout
     host_a.allow_modeling_host_calls = True
     host_a.probe_model_candidate = _probe_a
 
-    def _write_audit_pair(sha: str, pass_cnt: int, fail_cnt: int, miss_cnt: int, items: list[dict[str, Any]]) -> None:
+    def _write_audit_pair(sha: str, match_cnt: int, pm_cnt: int, miss_cnt: int, items: list[dict[str, Any]]) -> None:
         dump_a = rdir_a / "model_dump"
         dump_a.mkdir(parents=True, exist_ok=True)
         eff_items = list(items)
-        # Ensure items match declared counts (Codex R2 #10 recomputes counts from items)
-        cur_p = sum(1 for it in eff_items if it.get("verdict") == "PASS")
-        cur_f = sum(1 for it in eff_items if it.get("verdict") == "FAIL")
+        # Ensure items match declared counts (recomputes counts from items)
+        cur_p = sum(1 for it in eff_items if it.get("verdict") == "MATCH")
+        cur_f = sum(1 for it in eff_items if it.get("verdict") == "POSSIBLE_MISMATCH")
         cur_m = sum(1 for it in eff_items if it.get("verdict") == "MISSING_EVIDENCE")
-        eff_items.extend(_make_audit_items(max(0, pass_cnt - cur_p), max(0, fail_cnt - cur_f), max(0, miss_cnt - cur_m)))
+        eff_items.extend(_make_audit_items(max(0, match_cnt - cur_p), max(0, pm_cnt - cur_f), max(0, miss_cnt - cur_m)))
         (dump_a / "model-audit.json").write_text(
             json.dumps(
                 {
-                    "schema_version": 2,
+                    "schema_version": 3,
                     "ticker": "PDD",
                     "model_path": "model/PDD-model-v01.xlsx",
                     "model_sha256": sha,
                     "checked_count": len(eff_items),
-                    "counts": {"PASS": pass_cnt, "FAIL": fail_cnt, "MISSING_EVIDENCE": miss_cnt},
+                    "counts": {"MATCH": match_cnt, "POSSIBLE_MISMATCH": pm_cnt, "MISSING_EVIDENCE": miss_cnt},
                     "items": eff_items,
                 }
             ),
             encoding="utf-8",
         )
         (dump_a / "model-audit.md").write_text(
-            f"# Audit\n- **model_sha256**：`{sha}`\n- **核验汇总**：PASS = `{pass_cnt}` | FAIL = `{fail_cnt}` | MISSING_EVIDENCE = `{miss_cnt}`\n",
+            f"# Audit\n- **model_sha256**：`{sha}`\n- **核验汇总**：MATCH = `{match_cnt}` | POSSIBLE_MISMATCH = `{pm_cnt}` | MISSING_EVIDENCE = `{miss_cnt}`\n",
             encoding="utf-8",
         )
 
@@ -592,31 +620,55 @@ async def test_p1_workflow_audit_fail_fixed_in_one_round_and_first_audit_timeout
                 2,
                 1,
                 [
-                    {"sheet": "Model - PDD", "cell": "F2", "period": "3Q26", "label": "Total Revenue", "verdict": "FAIL", "reason": "单位抄错"},
-                    {"sheet": "Model - PDD", "cell": "F4", "period": "3Q26", "label": "Net Income", "verdict": "FAIL", "reason": "差分算错"},
+                    {
+                        "sheet": "Model - PDD",
+                        "cell": "F2",
+                        "period": "3Q26",
+                        "label": "Total Revenue",
+                        "model_value": 100000.0,
+                        "expected_value": 100.0,
+                        "citation_note": "< work/uploads/pdd-3q26.html",
+                        "quote": "Total Revenue 3Q26: 100,000 thousand",
+                        "verdict": "POSSIBLE_MISMATCH",
+                        "reason": "单位抄错",
+                    },
+                    {
+                        "sheet": "Model - PDD",
+                        "cell": "F4",
+                        "period": "3Q26",
+                        "label": "Net Income",
+                        "model_value": 150.0,
+                        "expected_value": 120.0,
+                        "citation_note": "< work/uploads/pdd-3q26.html",
+                        "quote": "9M 300 - H1 180 = 120",
+                        "verdict": "POSSIBLE_MISMATCH",
+                        "reason": "差分算错",
+                    },
                     {"sheet": "Model - PDD", "cell": "F3", "period": "3Q26", "label": "Operating Income", "verdict": "MISSING_EVIDENCE", "reason": "未披露"},
                 ],
             )
             return {
                 "files": [f"{r_rel}/model_dump/model-audit.json", f"{r_rel}/model_dump/model-audit.md"],
-                "summary": "2 FAIL",
+                "summary": "2 POSSIBLE_MISMATCH",
                 "audit_json_path": f"{r_rel}/model_dump/model-audit.json",
                 "audit_md_path": f"{r_rel}/model_dump/model-audit.md",
                 "model_sha256": state_a["sha"],
-                "pass_count": 0,
-                "fail_count": 2,
+                "match_count": 0,
+                "possible_mismatch_count": 2,
                 "missing_evidence_count": 1,
-                "fail_items": ["Model - PDD!F2 单位抄错", "Model - PDD!F4 差分算错"],
+                "possible_mismatch_items": ["Model - PDD!F2 单位抄错", "Model - PDD!F4 差分算错"],
                 "missing_evidence_items": ["Model - PDD!F3 未披露"],
             }
         if lbl == "模型独立审查":
             assert opts.get("agentType") == "dalton-model-reviewer"
             assert opts.get("reviewDraft") == "model/PDD-model-v01.xlsx"
             assert f"{r_rel}/model_dump/model-review-pack.md" in (opts.get("attachFiles") or [])
+            assert f"{r_rel}/model_dump/model-audit.md" in (opts.get("attachFiles") or [])
+            # Independent reviewer inspects model-audit.md and explicitly flags F2 & F4 in must_fix
             return {
-                "verdict": "pass",
-                "summary": "结构与假设无额外问题",
-                "must_fix": [],
+                "verdict": "revise",
+                "summary": "确认 F2 单位抄错与 F4 差分算错需修正",
+                "must_fix": ["Model - PDD!F2 单位抄错", "Model - PDD!F4 差分算错"],
                 "notes": ["缺证据：3Q26 营业利润细分未披露"],
             }
         if lbl == "模型修改 1":
@@ -662,14 +714,14 @@ async def test_p1_workflow_audit_fail_fixed_in_one_round_and_first_audit_timeout
             _write_audit_pair(state_a["sha"], 2, 0, 1, [])
             return {
                 "files": [f"{r_rel}/model_dump/model-audit.json", f"{r_rel}/model_dump/model-audit.md"],
-                "summary": "all pass",
+                "summary": "all match",
                 "audit_json_path": f"{r_rel}/model_dump/model-audit.json",
                 "audit_md_path": f"{r_rel}/model_dump/model-audit.md",
                 "model_sha256": state_a["sha"],
-                "pass_count": 2,
-                "fail_count": 0,
+                "match_count": 2,
+                "possible_mismatch_count": 0,
                 "missing_evidence_count": 1,
-                "fail_items": [],
+                "possible_mismatch_items": [],
                 "missing_evidence_items": [],
             }
         if lbl == "模型独立复查 1":
@@ -783,19 +835,19 @@ def test_p1_report_revision_audit_version_chaining(tmp_path: Path) -> None:
     (dump / "model-audit.json").write_text(
         json.dumps(
             {
-                "schema_version": 2,
+                "schema_version": 3,
                 "ticker": "PDD",
                 "model_path": "model/PDD-model-v01.xlsx",
                 "model_sha256": sha_v01,
                 "checked_count": 2,
-                "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0},
+                "counts": {"MATCH": 2, "POSSIBLE_MISMATCH": 0, "MISSING_EVIDENCE": 0},
                 "items": _make_audit_items(2, 0, 0),
             }
         ),
         encoding="utf-8",
     )
     (dump / "model-audit.md").write_text(
-        f"# Model Audit\n- **model_sha256**：`{sha_v01}`\n- **核验汇总**：PASS = `2` | FAIL = `0` | MISSING_EVIDENCE = `0`\n",
+        f"# Model Audit\n- **model_sha256**：`{sha_v01}`\n- **核验汇总**：MATCH = `2` | POSSIBLE_MISMATCH = `0` | MISSING_EVIDENCE = `0`\n",
         encoding="utf-8",
     )
     model_check.update_p1_ledger(
@@ -878,7 +930,7 @@ def test_p1_report_revision_audit_version_chaining(tmp_path: Path) -> None:
         "path": "research/2026-11-29-fc/model_dump/model-audit.json",
         "md_path": "research/2026-11-29-fc/model_dump/model-audit.md",
         "evidence_model_sha256": sha_v01,
-        "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0},
+        "counts": {"MATCH": 2, "POSSIBLE_MISMATCH": 0, "MISSING_EVIDENCE": 0},
     }
     ldg_b_p.write_text(json.dumps(ldg_b), encoding="utf-8")
     vd_stale = model_check.verify_done(
@@ -895,19 +947,19 @@ def test_p1_report_revision_audit_version_chaining(tmp_path: Path) -> None:
     (dump / "model-audit.json").write_text(
         json.dumps(
             {
-                "schema_version": 2,
+                "schema_version": 3,
                 "ticker": "PDD",
                 "model_path": "model/PDD-model-v03.xlsx",
                 "model_sha256": sha_v03,
                 "checked_count": 2,
-                "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0},
+                "counts": {"MATCH": 2, "POSSIBLE_MISMATCH": 0, "MISSING_EVIDENCE": 0},
                 "items": _make_audit_items(2, 0, 0),
             }
         ),
         encoding="utf-8",
     )
     (dump / "model-audit.md").write_text(
-        f"# Model Audit\n- **model_sha256**：`{sha_v03}`\n- **核验汇总**：PASS = `2` | FAIL = `0` | MISSING_EVIDENCE = `0`\n",
+        f"# Model Audit\n- **model_sha256**：`{sha_v03}`\n- **核验汇总**：MATCH = `2` | POSSIBLE_MISMATCH = `0` | MISSING_EVIDENCE = `0`\n",
         encoding="utf-8",
     )
     model_check.update_p1_ledger(
@@ -1192,7 +1244,9 @@ async def test_p1_followup_3a_workflow_quota_cooldown_retries_once_on_subscripti
     ws.mkdir(parents=True, exist_ok=True)
     backend = _make_backend_autospec(ws)
 
-    fallback_client = SimpleNamespace(metadata={"manifest_model": "gpt-6.2-sol-oauth"})
+    fallback_client = SimpleNamespace(
+        metadata={"manifest_model": "gpt-6.2-sol-oauth", "billing_type": "oauth", "is_custom_model": False}
+    )
     fallback_tm = TaskModel(
         name="gpt-6.2-sol-oauth",
         display_name="GPT 6.2",
@@ -1761,16 +1815,17 @@ async def test_p1_r2_item2_sec_comparatives_restatements_multicurrency_and_mixed
     audit_doc = json.loads((dump / "model-audit.json").read_text(encoding="utf-8"))
     by_cell = {it["cell"]: it for it in audit_doc["items"]}
 
-    # (1) Comparative check: FY2025 (F2=850) must NOT match 2024 comparative 850 -> FAIL against true FY2025=1000
-    assert by_cell["F2"]["verdict"] == "FAIL"
+    # (1) Comparative check: FY2025 (F2=850) must NOT match 2024 comparative 850;
+    #     under R4 hint-only rule, SEC structured data alone can only confirm MATCH and NEVER emits POSSIBLE_MISMATCH!
+    assert by_cell["F2"]["verdict"] == "MISSING_EVIDENCE"
     assert by_cell["F2"]["expected_value"] == pytest.approx(1000.0)
 
     # (2) R3 no-inference rule: FY2024 has two conflicting SEC values (800 vs 850) ->
-    #     no "filed date wins" heuristic -> MISSING_EVIDENCE (never falsely PASSes or guesses!)
+    #     no "filed date wins" heuristic -> MISSING_EVIDENCE (never falsely matches or guesses!)
     assert by_cell["E2"]["verdict"] == "MISSING_EVIDENCE"
 
-    # (3) Multi-currency check: E3 matches CNY 200 -> PASS; F3 has only USD 300 in SEC -> MISSING_EVIDENCE (not PASS!)
-    assert by_cell["E3"]["verdict"] == "PASS"
+    # (3) Multi-currency check: E3 matches CNY 200 -> MATCH; F3 has only USD 300 in SEC -> MISSING_EVIDENCE (not MATCH!)
+    assert by_cell["E3"]["verdict"] == "MATCH"
     assert by_cell["F3"]["verdict"] == "MISSING_EVIDENCE"
 
     # (4) Cumulative endpoints from different bases (9M GAAP vs 6M Non-GAAP) -> MISSING_EVIDENCE!
@@ -2026,11 +2081,11 @@ def test_p1_r2_item4_consecutive_forecast_revisions_and_intermediate_historical_
         enabled_stages=["check", "consensus", "audit"],
     )
     (dump1 / "model-audit.json").write_text(
-        json.dumps({"model_sha256": s1, "checked_count": 2, "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": _make_audit_items(2, 0, 0)}),
+        json.dumps({"model_sha256": s1, "checked_count": 2, "counts": {"MATCH": 2, "POSSIBLE_MISMATCH": 0, "MISSING_EVIDENCE": 0}, "items": _make_audit_items(2, 0, 0)}),
         encoding="utf-8",
     )
     (dump1 / "model-audit.md").write_text(
-        f"# Audit\n- **model_sha256**：`{s1}`\n- **核验汇总**：PASS = `2` | FAIL = `0` | MISSING_EVIDENCE = `0`\n",
+        f"# Audit\n- **model_sha256**：`{s1}`\n- **核验汇总**：MATCH = `2` | POSSIBLE_MISMATCH = `0` | MISSING_EVIDENCE = `0`\n",
         encoding="utf-8",
     )
     u1 = model_check.update_p1_ledger(
@@ -2038,7 +2093,7 @@ def test_p1_r2_item4_consecutive_forecast_revisions_and_intermediate_historical_
         enabled_stages=["check", "consensus", "audit"], run_id="run-chain-1",
     )
     assert u1["failed_stages"] == []
-    assert u1["audit_counts"] == {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0}
+    assert u1["audit_counts"] == {"MATCH": 2, "POSSIBLE_MISMATCH": 0, "MISSING_EVIDENCE": 0}
 
     # v2: forecast-only revision -> inherits s1 from v1
     v2 = ws1 / "model" / "PDD-model-v02.xlsx"
@@ -2103,11 +2158,11 @@ def test_p1_r2_item4_consecutive_forecast_revisions_and_intermediate_historical_
         enabled_stages=["check", "consensus", "audit"],
     )
     (dump2 / "model-audit.json").write_text(
-        json.dumps({"model_sha256": bs1, "checked_count": 2, "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": _make_audit_items(2, 0, 0)}),
+        json.dumps({"model_sha256": bs1, "checked_count": 2, "counts": {"MATCH": 2, "POSSIBLE_MISMATCH": 0, "MISSING_EVIDENCE": 0}, "items": _make_audit_items(2, 0, 0)}),
         encoding="utf-8",
     )
     (dump2 / "model-audit.md").write_text(
-        f"# Audit\n- **model_sha256**：`{bs1}`\n- **核验汇总**：PASS = `2` | FAIL = `0` | MISSING_EVIDENCE = `0`\n",
+        f"# Audit\n- **model_sha256**：`{bs1}`\n- **核验汇总**：MATCH = `2` | POSSIBLE_MISMATCH = `0` | MISSING_EVIDENCE = `0`\n",
         encoding="utf-8",
     )
     model_check.update_p1_ledger(
@@ -2161,7 +2216,7 @@ def test_p1_r2_item4_consecutive_forecast_revisions_and_intermediate_historical_
         "reused_from_prior_round": True,
         "historical_touched": False,
         "coord_map_sha256": hashlib.sha256(cm2.read_bytes()).hexdigest(),
-        "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0},
+        "counts": {"MATCH": 2, "POSSIBLE_MISMATCH": 0, "MISSING_EVIDENCE": 0},
     }
     ldg_path.write_text(json.dumps(ldg), encoding="utf-8")
     vd_tampered = model_check.verify_done(
@@ -2307,8 +2362,8 @@ async def test_p1_r2_item7_paid_model_skipped_and_single_switch_shared_between_p
         SubscriptionAvailability,
     )
 
-    paid_client = SimpleNamespace(metadata={"manifest_model": "claude-opus-4-paid-api"})
-    pool_client = SimpleNamespace(metadata={"manifest_model": "gpt-6.2-sol-oauth"})
+    paid_client = SimpleNamespace(metadata={"manifest_model": "claude-opus-4-paid-api", "billing_type": "platform", "is_custom_model": False})
+    pool_client = SimpleNamespace(metadata={"manifest_model": "gpt-6.2-sol-oauth", "billing_type": "oauth", "is_custom_model": False})
 
     mw = create_autospec(BackgroundSubagentMiddleware, instance=True)
     mw.model_name_for.return_value = "gemini-4-neon-high"
@@ -2439,7 +2494,13 @@ async def test_p1_r2_item8_uploaded_html_citation_extraction_and_everflow_resear
     cand = ws / "model" / "PDD-model-v01.xlsx"
     _create_sample_model(cand, q3_rev=100.0)
     (dump / "coord_map.json").write_text(
-        json.dumps({"touched_cells": {"Model - PDD": ["F2"]}}), encoding="utf-8"
+        json.dumps(
+            {
+                "touched_cells": {"Model - PDD": ["F2"]},
+                "source_notes": {"Model - PDD!F2": "< work/uploads/pdd-3q26.html"},
+            }
+        ),
+        encoding="utf-8",
     )
     html_p = ws / "work" / "uploads" / "pdd-3q26.html"
     html_p.parent.mkdir(parents=True, exist_ok=True)
@@ -2465,6 +2526,7 @@ async def test_p1_r2_item8_uploaded_html_citation_extraction_and_everflow_resear
                         "currency": "CNY",
                         "accounting_basis": "gaap",
                         "citation": "work/uploads/pdd-3q26.html",
+                        "quote": "Total Revenue | RMB 100 million (3Q26)",
                     }
                 ]
             },
@@ -2483,7 +2545,7 @@ async def test_p1_r2_item8_uploaded_html_citation_extraction_and_everflow_resear
             provenance_records={},
         )
     assert res["ok"] is True
-    assert res["counts"]["PASS"] == 1
+    assert res["counts"]["MATCH"] == 1
     assert "filing_citation" in res["sources_used"]
     assert "research_host" not in res["sources_enabled"]
     # Verify HTML script tag stripped and table text preserved
@@ -2511,12 +2573,12 @@ def test_p1_r2_item9_audit_md_count_mismatch_rejected_by_verify_done(tmp_path: P
         enabled_stages=["check", "consensus", "audit"],
     )
     (dump / "model-audit.json").write_text(
-        json.dumps({"model_sha256": sha, "checked_count": 2, "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": _make_audit_items(2, 0, 0)}),
+        json.dumps({"model_sha256": sha, "checked_count": 2, "counts": {"MATCH": 2, "POSSIBLE_MISMATCH": 0, "MISSING_EVIDENCE": 0}, "items": _make_audit_items(2, 0, 0)}),
         encoding="utf-8",
     )
-    # Tampered model-audit.md claims FAIL = 1 while JSON says FAIL = 0!
+    # Tampered model-audit.md claims POSSIBLE_MISMATCH = 1 while JSON says POSSIBLE_MISMATCH = 0!
     (dump / "model-audit.md").write_text(
-        f"# Audit\n- **model_sha256**：`{sha}`\n- **核验汇总**：PASS = `2` | FAIL = `1` | MISSING_EVIDENCE = `0`\n",
+        f"# Audit\n- **model_sha256**：`{sha}`\n- **核验汇总**：MATCH = `2` | POSSIBLE_MISMATCH = `1` | MISSING_EVIDENCE = `0`\n",
         encoding="utf-8",
     )
     upd = model_check.update_p1_ledger(
@@ -2956,17 +3018,18 @@ async def test_p1_r3_citation_audit_pr_ppt_missing_unopenable_sec_segment_and_un
     audit_doc = json.loads((dump / "model-audit.json").read_text(encoding="utf-8"))
     by_cell = {it["cell"]: it for it in audit_doc["items"]}
 
-    assert by_cell["G2"]["verdict"] == "PASS"  # PR match + 亿元->百万 conversion
+    assert by_cell["G2"]["verdict"] == "MATCH"  # PR match + 亿元->百万 conversion
     assert by_cell["G2"]["expected_value"] == pytest.approx(1250.0)
-    assert by_cell["G3"]["verdict"] == "FAIL"  # PR mismatch (450 vs 320)
+    assert by_cell["G3"]["verdict"] == "POSSIBLE_MISMATCH"  # PR mismatch (450 vs 320, hint-only)
     assert by_cell["G3"]["expected_value"] == pytest.approx(320.0)
-    assert by_cell["G4"]["verdict"] == "PASS"  # PPTX presentation match
+    assert by_cell["G3"]["quote"]  # Source excerpt included for human verification
+    assert by_cell["G4"]["verdict"] == "MATCH"  # PPTX presentation match
     assert by_cell["G5"]["verdict"] == "MISSING_EVIDENCE"  # No citation
     assert by_cell["G6"]["verdict"] == "MISSING_EVIDENCE"  # Unopenable file
-    assert by_cell["G7"]["verdict"] == "PASS"  # SEC citation with explicit start..end
-    assert by_cell["E9"]["verdict"] == "PASS"  # Segment old basis
-    assert by_cell["F9"]["verdict"] == "PASS"  # Segment new restated basis
-    assert by_cell["F10"]["verdict"] == "MISSING_EVIDENCE"  # Wrong basis != FAIL
+    assert by_cell["G7"]["verdict"] == "MATCH"  # SEC citation with explicit start..end
+    assert by_cell["E9"]["verdict"] == "MATCH"  # Segment old basis
+    assert by_cell["F9"]["verdict"] == "MATCH"  # Segment new restated basis
+    assert by_cell["F10"]["verdict"] == "MISSING_EVIDENCE"  # Wrong basis != POSSIBLE_MISMATCH
     assert "口径不同" in by_cell["F10"]["reason"]
     # Reconciliation row E11/F11 skipped from cell-by-cell items, recorded in metadata
     assert "E11" not in by_cell and "F11" not in by_cell
@@ -3054,7 +3117,7 @@ async def test_p1_r3_deleted_inference_rules_and_bridge_contract(
         sec_facts=sec_payload,
         provenance_records={},
     )
-    assert res["counts"]["PASS"] == 0 and res["counts"]["FAIL"] == 0
+    assert res["counts"]["MATCH"] == 0 and res["counts"]["POSSIBLE_MISMATCH"] == 0
     assert res["counts"]["MISSING_EVIDENCE"] == 2
 
     # Dated vs undated conflicting facts -> MISSING_EVIDENCE (no filed-date priority!)
@@ -3065,7 +3128,7 @@ async def test_p1_r3_deleted_inference_rules_and_bridge_contract(
     sel, err = mat._select_unambiguous_fact(undated_conflict_facts, model_scale=1e6, per_share=False)
     assert sel is None and err is not None
 
-    # Everflow research_host default bridge contract check (Codex R2 #9)
+    # Everflow research_host default bridge contract check (Codex R2 #9 + R3 #14 real 3-tuple signature!)
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "true")
     monkeypatch.setenv("DALTON_CAP_CN_HK", "true")
@@ -3082,16 +3145,18 @@ async def test_p1_r3_deleted_inference_rules_and_bridge_contract(
             return json.dumps({"result": {"structuredContent": {"rows": []}}}).encode("utf-8")
 
     import urllib.request
+    from src.dalton import data_map as dalton_data_map
 
     def _fake_urlopen(req: Any, timeout: float = 10.0) -> _FakeResp:
         _ = timeout
         captured_reqs.append(json.loads(req.data.decode("utf-8")))
         return _FakeResp()
 
-    monkeypatch.setattr(
-        "src.dalton.data_map.resolve_researchdata_endpoint_and_token",
-        lambda: ("http://127.0.0.1:9999/mcp", "tok"),
+    mock_resolve = create_autospec(
+        dalton_data_map.resolve_researchdata_endpoint_and_token,
+        return_value=("http://127.0.0.1:9999/mcp", "tok", set()),
     )
+    monkeypatch.setattr(dalton_data_map, "resolve_researchdata_endpoint_and_token", mock_resolve)
     monkeypatch.setattr(urllib.request, "urlopen", create_autospec(urllib.request.urlopen, side_effect=_fake_urlopen))
 
     await mat._fetch_default_research_host_facts("00700.HK")
@@ -3140,11 +3205,12 @@ def test_p1_r3_report_revision_direct_historical_comparison_and_cumulative_colum
         wb.save(path)
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    # Verify parse_period_header recognizes cumulative actuals
-    p_9m = model_fingerprint.parse_period_header("9M25")
+    # Verify parse_extended_period_header recognizes cumulative actuals while P0 parse_period_header stays unchanged!
+    assert model_fingerprint.parse_period_header("9M25") is None
+    p_9m = model_fingerprint.parse_extended_period_header("9M25")
     assert p_9m is not None and p_9m["kind"] == "cumulative" and not p_9m["is_forecast"]
-    assert model_fingerprint.parse_period_header("H1 2025")["normalized"] == "6M2025"  # type: ignore[index]
-    assert model_fingerprint.parse_period_header("Custom Memo") is None
+    assert model_fingerprint.parse_extended_period_header("H1 2025")["normalized"] == "6M2025"  # type: ignore[index]
+    assert model_fingerprint.parse_extended_period_header("Custom Memo") is None
 
     v1 = ws / "model" / "PDD-model-v01.xlsx"
     s1 = _make_cum_model(v1, val_9m=300.0, val_forecast="=E2*1.10", memo_val="m1")
@@ -3156,11 +3222,11 @@ def test_p1_r3_report_revision_direct_historical_comparison_and_cumulative_colum
         enabled_stages=["check", "consensus", "audit"],
     )
     (dump / "model-audit.json").write_text(
-        json.dumps({"model_sha256": s1, "checked_count": 1, "counts": {"PASS": 1, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": _make_audit_items(1, 0, 0)}),
+        json.dumps({"model_sha256": s1, "checked_count": 1, "counts": {"MATCH": 1, "POSSIBLE_MISMATCH": 0, "MISSING_EVIDENCE": 0}, "items": _make_audit_items(1, 0, 0)}),
         encoding="utf-8",
     )
     (dump / "model-audit.md").write_text(
-        f"# Audit\n- **model_sha256**：`{s1}`\n- **核验汇总**：PASS = `1` | FAIL = `0` | MISSING_EVIDENCE = `0`\n",
+        f"# Audit\n- **model_sha256**：`{s1}`\n- **核验汇总**：MATCH = `1` | POSSIBLE_MISMATCH = `0` | MISSING_EVIDENCE = `0`\n",
         encoding="utf-8",
     )
     model_check.update_p1_ledger(
@@ -3221,11 +3287,11 @@ def test_p1_r3_report_revision_direct_historical_comparison_and_cumulative_colum
         enabled_stages=["check", "consensus", "audit"],
     )
     (dump_a / "model-audit.json").write_text(
-        json.dumps({"model_sha256": as1, "checked_count": 1, "counts": {"PASS": 1, "FAIL": 0, "MISSING_EVIDENCE": 0}, "items": _make_audit_items(1, 0, 0)}),
+        json.dumps({"model_sha256": as1, "checked_count": 1, "counts": {"MATCH": 1, "POSSIBLE_MISMATCH": 0, "MISSING_EVIDENCE": 0}, "items": _make_audit_items(1, 0, 0)}),
         encoding="utf-8",
     )
     (dump_a / "model-audit.md").write_text(
-        f"# Audit\n- **model_sha256**：`{as1}`\n- **核验汇总**：PASS = `1` | FAIL = `0` | MISSING_EVIDENCE = `0`\n",
+        f"# Audit\n- **model_sha256**：`{as1}`\n- **核验汇总**：MATCH = `1` | POSSIBLE_MISMATCH = `0` | MISSING_EVIDENCE = `0`\n",
         encoding="utf-8",
     )
     model_check.update_p1_ledger(
@@ -3263,7 +3329,7 @@ def test_p1_r3_report_revision_direct_historical_comparison_and_cumulative_colum
             "evidence_model_sha256": as1,
             "reused_from_prior_round": True,
             "historical_touched": False,
-            "counts": {"PASS": 1, "FAIL": 0, "MISSING_EVIDENCE": 0},
+            "counts": {"MATCH": 1, "POSSIBLE_MISMATCH": 0, "MISSING_EVIDENCE": 0},
         }
     ldg_p.write_text(json.dumps(ldg), encoding="utf-8")
     vd_atk = model_check.verify_done(
@@ -3333,23 +3399,23 @@ async def test_p1_r3_p1_to_p0_downgrade_invalidated_scope_expansion_and_items_re
     assert exp_doc["scope_expanded"] is True
     assert exp_doc["checked_count"] > 0
 
-    # 3. Codex #10: Summary claims FAIL=0 in both JSON and MD, while `items` contains a FAIL entry -> REJECTED!
+    # 3. Codex #10: Summary claims POSSIBLE_MISMATCH=0 in both JSON and MD, while `items` contains a POSSIBLE_MISMATCH entry -> REJECTED!
     (dump / "model-audit.json").write_text(
         json.dumps(
             {
                 "model_sha256": s2,
                 "checked_count": 2,
-                "counts": {"PASS": 2, "FAIL": 0, "MISSING_EVIDENCE": 0},
+                "counts": {"MATCH": 2, "POSSIBLE_MISMATCH": 0, "MISSING_EVIDENCE": 0},
                 "items": [
-                    {"sheet": "Model - PDD", "cell": "F2", "period": "3Q26", "label": "Total Revenue", "verdict": "PASS", "reason": "ok"},
-                    {"sheet": "Model - PDD", "cell": "F3", "period": "3Q26", "label": "Operating Income", "verdict": "FAIL", "reason": "wrong"},
+                    {"sheet": "Model - PDD", "cell": "F2", "period": "3Q26", "label": "Total Revenue", "verdict": "MATCH", "reason": "ok"},
+                    {"sheet": "Model - PDD", "cell": "F3", "period": "3Q26", "label": "Operating Income", "verdict": "POSSIBLE_MISMATCH", "reason": "wrong"},
                 ],
             }
         ),
         encoding="utf-8",
     )
     (dump / "model-audit.md").write_text(
-        f"# Audit\n- **model_sha256**：`{s2}`\n- **核验汇总**：PASS = `2` | FAIL = `0` | MISSING_EVIDENCE = `0`\n",
+        f"# Audit\n- **model_sha256**：`{s2}`\n- **核验汇总**：MATCH = `2` | POSSIBLE_MISMATCH = `0` | MISSING_EVIDENCE = `0`\n",
         encoding="utf-8",
     )
     probe_aud = await probe_model_candidate(
@@ -3441,6 +3507,7 @@ async def test_p1_r3_resume_preserves_actual_models_and_schema_retry_keeps_pool_
         short_thread_id="t1",
         script="return null;",
         meta=WorkflowMeta(name="company-model", description="test"),
+        source="builtin",
         caps=WorkflowOrchestrationConfig(),
         base_configurable={"user_id": "u1"},
         journal_source=run1_dir,
@@ -3481,6 +3548,7 @@ async def test_p1_r3_resume_preserves_actual_models_and_schema_retry_keeps_pool_
         short_thread_id="t1",
         script="return null;",
         meta=WorkflowMeta(name="company-model", description="test"),
+        source="builtin",
         caps=WorkflowOrchestrationConfig(),
         base_configurable={"user_id": "u1"},
         journal_source=run_old_dir,
@@ -3603,10 +3671,29 @@ async def test_p1_r3_zero_dollar_pool_rejects_custom_shadow_and_out_of_pool_vari
     async def _resolve(ask: Any, _st: str) -> TaskModel:
         if ask.model == "model-effort-escape":
             # Reasoning effort maps candidate to a variant OUTSIDE the $0 whitelist!
-            return TaskModel(name="model-paid-variant-high", display_name="High", client=_make_client({}), guidance=None, model=None)
+            return TaskModel(
+                name="model-paid-variant-high",
+                display_name="High",
+                client=_make_client({"billing_type": "oauth", "manifest_model": "model-paid-variant-high", "is_custom_model": False}),
+                guidance=None,
+                model=None,
+            )
         if ask.model == "model-clean-oauth":
-            return TaskModel(name="model-clean-oauth", display_name="Clean", client=_make_client({"billing": "oauth", "manifest_model": "model-clean-oauth"}), guidance=None, model=None)
-        return TaskModel(name=ask.model, display_name=ask.model, client=_make_client({"is_custom": True}), guidance=None, model=None)
+            return TaskModel(
+                name="model-clean-oauth",
+                display_name="Clean",
+                client=_make_client({"billing_type": "oauth", "manifest_model": "model-clean-oauth", "is_custom_model": False}),
+                guidance=None,
+                model=None,
+            )
+        return TaskModel(
+            name=ask.model,
+            display_name=ask.model,
+            client=_make_client({"billing_type": "byok", "is_custom_model": True, "manifest_model": ask.model}),
+            guidance=None,
+            model=None,
+            is_custom_model=True,
+        )
 
     gate.resolve.side_effect = _resolve
     mw = create_autospec(BackgroundSubagentMiddleware, instance=True)
@@ -3753,3 +3840,1003 @@ async def test_p1_r3_attachment_strict_candidate_sha_and_eps_and_cleanup_guards(
     rcpt_p.write_text(json.dumps({"run_id": "r1", "candidate_path": "model/PDD-model-v01.xlsx", "candidate_sha256": cand_sha, "temp_files": [f"model/{tmp_f.name}"]}), encoding="utf-8")
     r_ok = model_edit.cleanup_receipt_temp_files(cand_cl, workspace_dir=ws_cl, expected_run_id="r1")
     assert r_ok["status"] == "ok" and not tmp_f.exists()
+
+
+# ===========================================================================
+# Round 4 (R4) regression tests:
+# 1. Hint-only POSSIBLE_MISMATCH (no remodel loop; in reviewer attach & remaining-issues.md)
+# 2. Strict citation matching, SEC MATCH-only, parens negative, multi-table, segment basis, target_cells
+# 3. Formal check_model_numbers url_fetcher + Everflow research_host 3-tuple unpack & error propagation
+# 4. Quota fallback real factory fields (billing_type / is_custom_model) & same client object
+# 5. Reviewer SHA-bound timed-out writer, replay family recompute, single draft SHA, full review-pack verify
+# 6. Adjacent uncached formula / exact float / full SHA, EPS bypasses, P0 fingerprint D9 parity, cleanup CLI
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_p1_r4_hint_only_possible_mismatch_no_remodel_in_remaining_and_reviewer_attachment(
+    tmp_path: Path,
+) -> None:
+    """R4 Item 1: POSSIBLE_MISMATCH never triggers the fix loop (fix_rounds == 0),
+    is injected read-only via model-audit.md into dalton-model-reviewer, and appears
+    in remaining-issues.md with cell, cited source, model value, source value, and excerpt."""
+    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+        WorkflowHost,
+        WorkflowLimits,
+        run_workflow_script,
+    )
+    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+        read_assembled_workflow_file,
+    )
+    from src.dalton.workflows.modeling_probe import probe_model_candidate
+
+    script = read_assembled_workflow_file(REPO_ROOT / "workflows" / "company-model" / "workflow.js")
+
+    ws = tmp_path / "ws_r4_hint"
+    r_rel = "research/2026-11-29-model-PDD"
+    rdir = ws / r_rel
+    dump = rdir / "model_dump"
+    dump.mkdir(parents=True, exist_ok=True)
+    cand = ws / "model" / "PDD-model-v01.xlsx"
+    sha_v1 = _create_sample_model(cand, q3_rev=450.0, q3_ni=120.0)
+    _write_matching_consensus(ws, rdir, cand, sha_v1)
+    cm = dump / "coord_map.json"
+    cm.write_text(
+        json.dumps({"run_id": "run-r4-hint", "candidate_sha256": sha_v1, "touched_cells": {"Model - PDD": ["F2"]}}),
+        encoding="utf-8",
+    )
+
+    backend = _make_backend_autospec(ws)
+    host = create_autospec(WorkflowHost, instance=True)
+    host.allow_modeling_host_calls = True
+    host.probe_model_candidate = lambda spec: probe_model_candidate(backend, spec)
+    host.phase.side_effect = lambda _t: None
+    host.log.side_effect = lambda _m: None
+
+    dispatched: list[tuple[str, dict[str, Any]]] = []
+    reviewer_attach: list[str] = []
+
+    async def _agent_fn(prompt: str, opts: dict[str, Any]) -> Any:
+        _ = prompt
+        lbl = str(opts.get("label") or "")
+        dispatched.append((lbl, dict(opts)))
+        if lbl == "建模准备":
+            return {
+                "files": [f"{r_rel}/model_dump/PDD-fingerprint.json"],
+                "summary": "prep",
+                "mode": "build",
+                "baseline_path": None,
+                "baseline_sha256": None,
+                "fingerprint_path": f"{r_rel}/model_dump/PDD-fingerprint.json",
+                "consensus_path": None,
+                "planned_output_path": "model/PDD-model-v01.xlsx",
+                "filing_paths": [],
+            }
+        if lbl == "读取运行ID":
+            return {"run_id": "run-r4-hint"}
+        if lbl == "模型构建与落盘":
+            model_edit._write_publish_receipt(
+                model_path=cand,
+                workspace_root=ws,
+                model_sha256=sha_v1,
+                run_id="run-r4-hint",
+                ticker="PDD",
+                mode="build",
+                in_place=False,
+                edit_uid="h1",
+                coord_map_path=cm,
+                coord_map_sha256=hashlib.sha256(cm.read_bytes()).hexdigest(),
+            )
+            return {
+                "files": ["model/PDD-model-v01.xlsx", f"{r_rel}/model_dump/coord_map.json"],
+                "summary": "built",
+                "candidate_path": "model/PDD-model-v01.xlsx",
+                "model_sha256": sha_v1,
+                "recalc_status": "ok",
+            }
+        if lbl == "一致预期对照":
+            return {
+                "files": [
+                    "model/PDD-model-v01.xlsx",
+                    f"{r_rel}/model_dump/consensus-diff.md",
+                    f"{r_rel}/model_dump/consensus-diff.json",
+                ],
+                "summary": "cons ok",
+                "candidate_path": "model/PDD-model-v01.xlsx",
+                "model_sha256": sha_v1,
+                "recalc_status": "ok",
+                "consensus_status": "ok",
+                "consensus_diff_generated": True,
+            }
+        if lbl == "模型本轮范围检查":
+            _write_clean_pass_ledger(
+                ws, rdir, cand, sha_v1, "run-r4-hint",
+                ["check", "consensus", "audit", "review"],
+                fix_round=0, actionable_count=0,
+            )
+            return {
+                "files": [
+                    f"{r_rel}/model_dump/model-check.md",
+                    f"{r_rel}/model_dump/model-review-pack.md",
+                    f"{r_rel}/model_dump/model-verification.json",
+                ],
+                "summary": "0 check actionable",
+                "readable": True,
+                "final_status": "pass",
+                "model_sha256": sha_v1,
+                "actionable_count": 0,
+                "actionable_issues": [],
+                "baseline_legacy_issues": [],
+                "missing_evidence_issues": [],
+                "not_applicable_issues": [],
+                "missing_required_sheets": [],
+                "remaining_issues_path": None,
+                "summary_10lines": "summary",
+            }
+        if lbl == "模型数字核验":
+            items = [
+                {
+                    "sheet": "Model - PDD",
+                    "cell": "F2",
+                    "period": "3Q26",
+                    "label": "Total Revenue",
+                    "model_value": 450.0,
+                    "expected_value": 320.0,
+                    "citation_note": "< work/uploads/q3_pr.html",
+                    "source": "work/uploads/q3_pr.html",
+                    "quote": "Total Revenue | 3Q26 | RMB 320 million",
+                    "verdict": "POSSIBLE_MISMATCH",
+                    "reason": "待核对：模型值 450.00，原文折算值 320.00",
+                }
+            ]
+            (dump / "model-audit.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 3,
+                        "hint_only": True,
+                        "ticker": "PDD",
+                        "model_path": "model/PDD-model-v01.xlsx",
+                        "model_sha256": sha_v1,
+                        "checked_count": 1,
+                        "counts": {"MATCH": 0, "POSSIBLE_MISMATCH": 1, "MISSING_EVIDENCE": 0},
+                        "items": items,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (dump / "model-audit.md").write_text(
+                f"# Audit\n- **model_sha256**：`{sha_v1}`\n"
+                "- **核验汇总**：MATCH = `0` | POSSIBLE_MISMATCH = `1` | MISSING_EVIDENCE = `0`\n"
+                "| `Model - PDD!F2` | 3Q26 | Total Revenue | 450.00 | 320.00 | POSSIBLE_MISMATCH | < work/uploads/q3_pr.html | Total Revenue \\| 3Q26 \\| RMB 320 million |\n",
+                encoding="utf-8",
+            )
+            return {
+                "files": [f"{r_rel}/model_dump/model-audit.json", f"{r_rel}/model_dump/model-audit.md"],
+                "summary": "1 POSSIBLE_MISMATCH",
+                "audit_json_path": f"{r_rel}/model_dump/model-audit.json",
+                "audit_md_path": f"{r_rel}/model_dump/model-audit.md",
+                "model_sha256": sha_v1,
+                "match_count": 0,
+                "possible_mismatch_count": 1,
+                "missing_evidence_count": 0,
+                "possible_mismatch_items": [
+                    "`Model - PDD!F2`（3Q26 Total Revenue）| 所标出处：< work/uploads/q3_pr.html | 模型值：450.00 | 原文折算值：320.00 | 原文摘录：Total Revenue | 3Q26 | RMB 320 million"
+                ],
+                "missing_evidence_items": [],
+            }
+        if lbl == "模型独立审查":
+            reviewer_attach.extend(opts.get("attachFiles") or [])
+            return {
+                "verdict": "pass",
+                "summary": "结构与假设无问题，历史数字待人工核对",
+                "must_fix": [],
+                "notes": ["已审阅 model-audit.md 中的 POSSIBLE_MISMATCH 提示"],
+            }
+        raise AssertionError(f"unexpected dispatch label (must NOT trigger fix loop!): {lbl}")
+
+    host.agent.side_effect = _agent_fn
+    outcome = await run_workflow_script(
+        script,
+        {
+            "ticker": "PDD",
+            "company": "PDD Holdings",
+            "workspace_dir": ".",
+            "as_of": "2026-11-29",
+            "progress_path": f"{r_rel}/.progress.json",
+            "__run_id": "run-r4-hint",
+            "__modeling_enabled_stages": ["check", "consensus", "audit", "review"],
+        },
+        host,
+        WorkflowLimits(memory_limit_mb=64, cpu_budget_s=10.0),
+    )
+    assert outcome.status == "completed", outcome.error
+    assert outcome.result["ok"] is True
+    assert outcome.result["fix_rounds"] == 0
+    assert not any(lbl.startswith("模型修改") for lbl, _ in dispatched)
+    assert f"{r_rel}/model_dump/model-audit.md" in reviewer_attach
+    assert outcome.result["status"] == "delivered_with_open_issues"
+    rem_p = dump / "remaining-issues.md"
+    assert rem_p.is_file()
+    rem_txt = rem_p.read_text(encoding="utf-8")
+    assert "POSSIBLE_MISMATCH" in rem_txt
+    assert "Model - PDD!F2" in rem_txt
+    assert "work/uploads/q3_pr.html" in rem_txt
+    assert "450.00" in rem_txt and "320.00" in rem_txt
+    assert "Total Revenue | 3Q26 | RMB 320 million" in rem_txt
+
+    vd = model_check.verify_done(
+        workspace_dir=ws,
+        ticker="PDD",
+        research_dir=rdir,
+        expected_run_id="run-r4-hint",
+        expected_workflow="company-model",
+    )
+    assert vd["ok"] is True, vd["errors"]
+
+
+@pytest.mark.asyncio
+async def test_p1_r4_strict_citation_sec_match_only_parens_negative_multi_table_and_segment_basis(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 Item 1 + Codex High lines 7–11:
+    - SEC structured data can confirm MATCH when cited, NEVER emits POSSIBLE_MISMATCH;
+    - Strict citation matching: no basename collision, no URL substring, no category fuzzy match,
+      no unbound research_host fact, no assist fact without verbatim quote in opened doc;
+    - Accounting parentheses `(120)` read as `-120.0`;
+    - Multi-table & empty interior columns never leak Table 1 period/column to Table 2;
+    - `重述前` -> old_original, unknown segment basis on either side -> MISSING_EVIDENCE,
+      segment revenue row never generalized to consolidated total_revenue, dual same-period columns
+      disambiguated strictly by segment basis;
+    - target_cells covers older changed historical cells even outside coord_map."""
+    from src.dalton.tools import model_audit_tools as mat
+
+    monkeypatch.setenv("DALTON_PROFILE", "core")
+    # 1. `重述前` strictly parses as old_original (no collision with `重述`)
+    assert mat._detect_segment_basis("3Q25 (重述前)") == "old_original"
+    assert mat._detect_segment_basis("3Q25 (重述后)") == "new_restated"
+    assert mat._detect_segment_basis("3Q25 (重述)") == "new_restated"
+    # Segment metric key never generalizes to consolidated total_revenue
+    assert mat._normalize_metric_key("Cloud Intelligence Revenue", is_segment=True) != "total_revenue"
+    assert mat._normalize_metric_key("Cloud Intelligence Revenue", is_segment=False) != "total_revenue"
+    # Parentheses negative parser
+    assert mat._extract_signed_numbers("(120.5)") == [-120.5]
+    assert mat._extract_signed_numbers("（1,250）") == [-1250.0]
+
+    ws = tmp_path / "ws_r4_strict"
+    rdir = ws / "research" / "2026-11-29-model-BABA"
+    dump = rdir / "model_dump"
+    dump.mkdir(parents=True, exist_ok=True)
+    uploads = ws / "work" / "uploads"
+    other_dir = ws / "work" / "other"
+    uploads.mkdir(parents=True, exist_ok=True)
+    other_dir.mkdir(parents=True, exist_ok=True)
+
+    # Another folder has same basename `pr.md` -> MUST NOT match `work/uploads/pr.md`!
+    (other_dir / "pr.md").write_text(
+        "# 3Q26 Press Release (US-GAAP, RMB MM)\n| Metric | 3Q26 |\n| Total Revenue | 999 |\n",
+        encoding="utf-8",
+    )
+    # Multi-table document with empty interior column + accounting parentheses negative `(120)` + Table 2 different period!
+    (uploads / "multi_table.md").write_text(
+        "# 3Q26 Press Release (US-GAAP, RMB MM)\n\n"
+        "| Metric | 2Q26 | 3Q26 |\n"
+        "|---|---|---|\n"
+        "| Operating Income | | (120) |\n"
+        "| Gross Profit | 200 | 320 |\n\n"
+        "## Supplemental Older Summary\n"
+        "| Metric | 1Q25 | 2Q25 |\n"
+        "|---|---|---|\n"
+        "| Net Income | 50 | 75 |\n",
+        encoding="utf-8",
+    )
+    # Dual same-period columns (`3Q25 (重述前)` vs `3Q25 (重述)`) + unknown basis doc
+    (uploads / "seg_dual.md").write_text(
+        "# Segment Disclosures (US-GAAP, RMB MM)\n\n"
+        "| Metric | 3Q25 (重述前) | 3Q25 (重述) |\n"
+        "|---|---|---|\n"
+        "| Cloud Intelligence Revenue | 240 | 255 |\n",
+        encoding="utf-8",
+    )
+    (uploads / "seg_no_basis.md").write_text(
+        "# Segment Summary (US-GAAP, RMB MM)\n\n"
+        "| Metric | 3Q25 |\n"
+        "|---|---|\n"
+        "| Cloud Intelligence Revenue | 255 |\n",
+        encoding="utf-8",
+    )
+
+    cand = ws / "model" / "BABA-model-v01.xlsx"
+    cand.parent.mkdir(parents=True, exist_ok=True)
+    wb = openpyxl.Workbook()
+    ws_m = wb.active
+    ws_m.title = "Model - BABA"
+    ws_m["A1"] = "RMB MM (US-GAAP, FY ends Dec)"
+    ws_m["D1"] = "FY2019"  # Older historical col to test target_cells coverage
+    ws_m["E1"] = "3Q25 (重述前)"
+    ws_m["F1"] = "3Q25 (重述)"
+    ws_m["G1"] = "3Q26"
+    ws_m["H1"] = "Notes"
+
+    # Row 2: Cites `work/uploads/pr.md` (missing), must NOT match `work/other/pr.md` by basename -> MISSING_EVIDENCE
+    ws_m["A2"] = "Total Revenue"
+    ws_m["D2"] = 100.0
+    ws_m["G2"] = 999.0
+    ws_m["H2"] = "< work/uploads/pr.md"
+
+    # Row 3: Operating Income = -120 vs `(120)` in Table 1 with empty 2Q26 col -> MATCH!
+    ws_m["A3"] = "Operating Income"
+    ws_m["G3"] = -120.0
+    ws_m["H3"] = "< work/uploads/multi_table.md"
+
+    # Row 4: Net Income in 3Q26 cites multi_table.md where Net Income ONLY appears in Table 2 (1Q25/2Q25) -> MUST NOT borrow Table 1 col -> MISSING_EVIDENCE!
+    ws_m["A4"] = "Net Income"
+    ws_m["G4"] = 75.0
+    ws_m["H4"] = "< work/uploads/multi_table.md"
+
+    # Row 5: Gross Profit cites SEC 10-Q where SEC says 500 vs model 320 -> SEC alone MUST yield MISSING_EVIDENCE, NEVER POSSIBLE_MISMATCH!
+    ws_m["A5"] = "Gross Profit"
+    ws_m["G5"] = 320.0
+    ws_m["H5"] = "< SEC 10-Q 2026-07-01..2026-09-30"
+
+    # Row 6: URL substring check (cites https://ir.example.com/pr-2026 while provenance has https://ir.example.com/pr) -> MISSING_EVIDENCE
+    ws_m["A6"] = "Cost of Revenue"
+    ws_m["G6"] = 180.0
+    ws_m["H6"] = "< https://ir.example.com/pr-2026"
+
+    # Row 7: Segment section
+    ws_m["A7"] = "Segment Reporting"
+    # Row 8: Dual columns E8 (重述前=240) and F8 (重述=255) both MATCH against seg_dual.md!
+    ws_m["A8"] = "Cloud Intelligence Revenue"
+    ws_m["E8"] = 240.0
+    ws_m["F8"] = 255.0
+    ws_m["H8"] = "< work/uploads/seg_dual.md"
+
+    # Row 9: Source lacks segment basis (`seg_no_basis.md`) -> either side unknown -> MISSING_EVIDENCE!
+    ws_m["A9"] = "Cloud Intelligence Revenue"
+    ws_m["F9"] = 255.0
+    ws_m["H9"] = "< work/uploads/seg_no_basis.md"
+
+    wb.save(cand)
+    # coord_map ONLY mentions G2..G6, E8, F8, F9 — NOT D2 (FY2019)! Pass D2 via target_cells!
+    (dump / "coord_map.json").write_text(
+        json.dumps({"touched_cells": {"Model - BABA": ["G2", "G3", "G4", "G5", "G6", "E8", "F8", "F9"]}}),
+        encoding="utf-8",
+    )
+
+    sec_mismatch_facts = [
+        {
+            "metric": "Gross Profit",
+            "period": "3Q26",
+            "start": "2026-07-01",
+            "end": "2026-09-30",
+            "form": "10-Q",
+            "value": 500.0,
+            "unit_scale": 1e6,
+            "currency": "CNY",
+            "accounting_basis": "gaap",
+            "source": "dalton_sec",
+            "citation": "SEC 10-Q 3Q26",
+        }
+    ]
+    prov = {
+        "p_short_url": {
+            "url": "https://ir.example.com/pr",
+            "title": "PR",
+            "content": "| Metric | 3Q26 |\n| Cost of Revenue | RMB 180 million |\n",
+        }
+    }
+
+    async def _unverified_assist(**_kw: Any) -> list[dict[str, Any]]:
+        # Returns a fact whose quote does NOT appear in any opened doc -> must be ignored!
+        return [
+            {
+                "metric_key": "net_income",
+                "period": "3Q26",
+                "value": 999.0,
+                "unit_scale": 1e6,
+                "currency": "CNY",
+                "accounting_basis": "gaap",
+                "citation": "work/uploads/multi_table.md",
+                "quote": "Fabricated quote not in document",
+            }
+        ]
+
+    async def _fail_url(_u: str) -> tuple[str | None, str | None]:
+        return None, "404"
+
+    res = await mat.run_check_model_numbers(
+        model_path="model/BABA-model-v01.xlsx",
+        ticker="BABA",
+        research_dir="research/2026-11-29-model-BABA",
+        backend=_make_backend_autospec(ws),
+        target_cells=["Model - BABA!D2"],
+        provenance_records=prov,
+        sec_facts=sec_mismatch_facts,
+        url_fetcher=_fail_url,
+        assist_fn=_unverified_assist,
+    )
+    assert res["ok"] is True
+    adoc = json.loads((dump / "model-audit.json").read_text(encoding="utf-8"))
+    by_cell = {it["cell"]: it for it in adoc["items"]}
+
+    assert "D2" in by_cell  # target_cells forced coverage of older FY2019 cell!
+    assert by_cell["G2"]["verdict"] == "MISSING_EVIDENCE"  # No basename match against work/other/pr.md
+    assert by_cell["G3"]["verdict"] == "MATCH"  # `(120)` parsed as -120.0 with preserved empty column!
+    assert by_cell["G4"]["verdict"] == "MISSING_EVIDENCE"  # Table 2 (1Q25/2Q25) never borrows Table 1 col, fabricated assist quote ignored!
+    assert by_cell["G5"]["verdict"] == "MISSING_EVIDENCE"  # SEC alone NEVER emits POSSIBLE_MISMATCH!
+    assert by_cell["G6"]["verdict"] == "MISSING_EVIDENCE"  # URL substring never matches!
+    assert by_cell["E8"]["verdict"] == "MATCH"  # `3Q25 (重述前)` -> old_original column (240)
+    assert by_cell["F8"]["verdict"] == "MATCH"  # `3Q25 (重述)` -> new_restated column (255)
+    assert by_cell["F9"]["verdict"] == "MISSING_EVIDENCE"  # Source missing segment basis -> MISSING_EVIDENCE!
+
+
+@pytest.mark.asyncio
+async def test_p1_r4_formal_tool_url_fetcher_and_everflow_research_host_3tuple_and_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 Items 3 & 4 (Codex lines 13 & 14):
+    - Formal check_model_numbers tool fetches uncached public IR URL via controlled web fetch service;
+    - Everflow research_host unpacks real 3-tuple (url, token, handoff) using create_autospec and
+      propagates resolver exceptions instead of swallowing them as '未配置'."""
+    from src.dalton import data_map as dalton_data_map
+    from src.dalton.tools import model_audit_tools as mat
+    from src.tools.web import fetch as web_fetch_mod
+    from src.tools.web.types import FetchResponse, FetchResult
+
+    monkeypatch.setenv("DALTON_PROFILE", "core")
+    ws = tmp_path / "ws_r4_url"
+    rdir = ws / "research" / "2026-11-29-model-PDD"
+    dump = rdir / "model_dump"
+    dump.mkdir(parents=True, exist_ok=True)
+    cand = ws / "model" / "PDD-model-v01.xlsx"
+    cand.parent.mkdir(parents=True, exist_ok=True)
+    wb = openpyxl.Workbook()
+    ws_m = wb.active
+    ws_m.title = "Model - PDD"
+    ws_m["A1"] = "RMB MM (US-GAAP)"
+    ws_m["E1"] = "3Q26"
+    ws_m["F1"] = "Notes"
+    ws_m["A2"] = "Total Revenue"
+    ws_m["E2"] = 880.0
+    ws_m["F2"] = "< https://investor.pdd.example.com/news/q3-2026"
+    wb.save(cand)
+    (dump / "coord_map.json").write_text(
+        json.dumps({"touched_cells": {"Model - PDD": ["E2"]}}), encoding="utf-8"
+    )
+
+    fake_svc = create_autospec(web_fetch_mod.FetchService, instance=True)
+
+    async def _fake_fetch(req: Any) -> FetchResponse:
+        return FetchResponse(
+            results=[
+                FetchResult(
+                    url=req.urls[0],
+                    markdown="# 3Q26 Press Release (US-GAAP, RMB MM)\n| Metric | 3Q26 |\n| Total Revenue | 880 |\n",
+                    source="live",
+                )
+            ]
+        )
+
+    fake_svc.fetch.side_effect = _fake_fetch
+    monkeypatch.setattr(
+        web_fetch_mod,
+        "get_fetch_service",
+        create_autospec(web_fetch_mod.get_fetch_service, return_value=fake_svc),
+    )
+
+    tools = mat.create_model_audit_tools(_make_backend_autospec(ws))
+    tool_fn = tools[0]
+    raw_out = await tool_fn.ainvoke(
+        {
+            "name": "check_model_numbers",
+            "type": "tool_call",
+            "id": "tc-r4-url-1",
+            "args": {
+                "model_path": "model/PDD-model-v01.xlsx",
+                "ticker": "PDD",
+                "research_dir": "research/2026-11-29-model-PDD",
+            },
+        },
+        config={"configurable": {}},
+    )
+    out_str = raw_out.content if hasattr(raw_out, "content") else str(raw_out)
+    parsed = json.loads(out_str)
+    assert parsed["ok"] is True
+    assert parsed["counts"]["MATCH"] == 1
+    assert "web_url" in parsed["sources_used"]
+    assert fake_svc.fetch.call_count == 1
+
+    # Everflow research_host: exception in resolve_researchdata_endpoint_and_token MUST NOT be swallowed as "未配置"
+    monkeypatch.setenv("DALTON_PROFILE", "everflow")
+    monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "true")
+    failing_resolver = create_autospec(
+        dalton_data_map.resolve_researchdata_endpoint_and_token,
+        side_effect=RuntimeError("boom-config-corrupt"),
+    )
+    monkeypatch.setattr(dalton_data_map, "resolve_researchdata_endpoint_and_token", failing_resolver)
+    rh_facts, rh_err = await mat._fetch_default_research_host_facts("PDD")
+    assert rh_facts == []
+    assert rh_err is not None
+    assert "未配置" not in rh_err
+    assert "RuntimeError" in rh_err or "解析失败" in rh_err
+
+
+@pytest.mark.asyncio
+async def test_p1_r4_quota_fallback_real_factory_fields_and_same_client_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 Item 2 (Codex line 12, High):
+    - Verifies real factory fields (`billing_type`, `is_custom_model`, `manifest_model`, `provider_route`);
+    - Rejects `billing_type="platform"`, `billing_type="byok"`, missing `billing_type`, `is_custom_model=True`,
+      and off-manifest `provider_route`;
+    - Passes the EXACT SAME client object to admission availability check and returns it for dispatch."""
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from ptc_agent.agent.middleware import model_resilience
+    from ptc_agent.agent.middleware.background_subagent.middleware import (
+        BackgroundSubagentMiddleware,
+    )
+    from ptc_agent.config.agent import TaskModel
+    from src.dalton.llm import subagent_quota_fallback as sqf
+    from src.dalton.llm import unattended_fallback as uf
+    from src.server.services.llm.task_model import TaskModelGate
+
+    allowed = [
+        "m-paid-platform",
+        "m-missing-btype",
+        "m-custom-flag",
+        "m-off-manifest",
+        "m-valid-oauth",
+    ]
+    monkeypatch.setattr(uf, "resolve_unattended_fallback_chain", lambda **_kw: list(allowed))
+    monkeypatch.setattr(uf, "is_verified_system_subscription_model", lambda name: name in allowed)
+    monkeypatch.setattr(
+        model_resilience,
+        "check_oauth_quota_cooldown",
+        create_autospec(model_resilience.check_oauth_quota_cooldown, return_value=None),
+    )
+
+    def _mk_client(meta: dict[str, Any]) -> Any:
+        c = create_autospec(BaseChatModel, instance=True)
+        c.metadata = meta
+        return c
+
+    valid_client = _mk_client(
+        {
+            "billing_type": "oauth",
+            "is_custom_model": False,
+            "manifest_model": "m-valid-oauth",
+            "provider_route": "openai",
+        }
+    )
+    clients = {
+        "m-paid-platform": TaskModel(
+            name="m-paid-platform", display_name="P",
+            client=_mk_client({"billing_type": "platform", "manifest_model": "m-paid-platform"}),
+            guidance=None, model=None,
+        ),
+        "m-missing-btype": TaskModel(
+            name="m-missing-btype", display_name="M",
+            client=_mk_client({"manifest_model": "m-missing-btype"}),  # missing billing_type -> fail closed!
+            guidance=None, model=None,
+        ),
+        "m-custom-flag": TaskModel(
+            name="m-custom-flag", display_name="C",
+            client=_mk_client({"billing_type": "oauth", "is_custom_model": True, "manifest_model": "m-custom-flag"}),
+            guidance=None, model=None,
+            is_custom_model=True,
+        ),
+        "m-off-manifest": TaskModel(
+            name="m-off-manifest", display_name="O",
+            client=_mk_client({"billing_type": "oauth", "manifest_model": "m-off-manifest", "provider_route": "openai@https://evil.example"}),
+            guidance=None, model=None,
+        ),
+        "m-valid-oauth": TaskModel(
+            name="m-valid-oauth", display_name="V",
+            client=valid_client,
+            guidance=None, model=None,
+            is_custom_model=False,
+        ),
+    }
+
+    gate = create_autospec(TaskModelGate, instance=True)
+    gate._model_pref = {}
+    gate.resolve.side_effect = lambda ask, _st: clients[ask.model]
+
+    seen_avail_clients: list[tuple[str, Any]] = []
+
+    async def _avail_spy(uid: str, model_name: str, **kwargs: Any) -> uf.SubscriptionAvailability:
+        _ = uid
+        seen_avail_clients.append((model_name, kwargs.get("client")))
+        return uf.SubscriptionAvailability(available=True)
+
+    async def _acquire_calling_avail(**kwargs: Any) -> uf.FallbackAdmissionResult:
+        av_fn = kwargs["availability_fn"]
+        await av_fn(kwargs["subject_user_id"], kwargs["candidate_model"])
+        return uf.FallbackAdmissionResult(admitted=True, model_name=kwargs["candidate_model"], billing="oauth")
+
+    mw = create_autospec(BackgroundSubagentMiddleware, instance=True)
+    mw.task_models = gate
+    mw.fallback_models = []
+    mw.fallback_clients = []
+
+    picked, err = await sqf.resolve_subscription_pool_fallback(
+        mw,
+        "general-purpose",
+        failed_model_name="primary-cooled",
+        user_id="u1",
+        allowed_pool=allowed,
+        availability_fn=_avail_spy,
+        acquire_fn=_acquire_calling_avail,
+    )
+    assert err == ""
+    assert picked is not None
+    assert picked.name == "m-valid-oauth"
+    # Exact SAME client object passed to admission availability check AND returned for dispatch!
+    assert picked.client is valid_client
+    cand_avail = [(m, c) for m, c in seen_avail_clients if m != "primary-cooled"]
+    assert cand_avail == [("m-valid-oauth", valid_client)]
+
+
+@pytest.mark.asyncio
+async def test_p1_r4_reviewer_sha_bound_timed_out_writer_single_draft_sha_and_review_pack_verify(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 Item 4 (Codex lines 16 & 17):
+    - Timed-out writer on switched model writes verified candidate SHA -> probe binds SHA -> reviewer uses THAT writer;
+    - Unbound candidate SHA keeps writer unknown (same_family_fallback) rather than reusing older writer;
+    - Replaying dalton-model-reviewer recomputes family from current SHA's writer instead of copying stale meta;
+    - Single digest_paths read for review_draft shared across injection & journal;
+    - verify_done requires full 64-hex model_sha256 field & matching file digest on model-review-pack.md."""
+    from ptc_agent.agent.middleware.background_subagent.dispatch import SubagentDispatcher
+    from ptc_agent.agent.middleware.background_subagent.middleware import (
+        BackgroundSubagentMiddleware,
+    )
+    from ptc_agent.agent.middleware.background_subagent.registry import (
+        BackgroundTask,
+        BackgroundTaskRegistry,
+    )
+    from ptc_agent.agent.middleware.background_subagent.workflow import driver as drv_mod
+    from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+        WorkflowDriver,
+        WorkflowRunSpec,
+        _ChildRun,
+    )
+    from ptc_agent.agent.middleware.background_subagent.workflow.engine import WorkflowMeta
+    from src.config.models import WorkflowOrchestrationConfig
+    from src.dalton.workflows.journal import WorkflowJournal
+
+    ws = tmp_path / "ws_r4_drv"
+    rdir = ws / "research" / "2026-11-29-model-PDD"
+    dump = rdir / "model_dump"
+    dump.mkdir(parents=True, exist_ok=True)
+    cand = ws / "model" / "PDD-model-v01.xlsx"
+    sha_v1 = _create_sample_model(cand, q3_rev=100.0)
+    cm = dump / "coord_map.json"
+    cm.write_text(json.dumps({"run_id": "run-r4-drv", "candidate_sha256": sha_v1, "touched_cells": {}}), encoding="utf-8")
+    model_edit._write_publish_receipt(
+        model_path=cand,
+        workspace_root=ws,
+        model_sha256=sha_v1,
+        run_id="run-r4-drv",
+        ticker="PDD",
+        mode="build",
+        in_place=False,
+        edit_uid="d1",
+        coord_map_path=cm,
+        coord_map_sha256=hashlib.sha256(cm.read_bytes()).hexdigest(),
+    )
+    backend = _make_backend_autospec(ws)
+
+    mw = create_autospec(BackgroundSubagentMiddleware, instance=True)
+    mw.model_name_for.side_effect = lambda st: "claude-opus-4-6" if st == "general-purpose" else "gpt-5.4"
+    dispatcher = create_autospec(SubagentDispatcher, instance=True)
+    dispatcher.middleware = mw
+    dispatcher.subagent_types = ("general-purpose", "dalton-model-reviewer")
+    dispatcher.subagent_tools = {"general-purpose": frozenset({"check_model_numbers"})}
+
+    rt = create_autospec(BackgroundTask, instance=True)
+    rt.task_id = "run-r4-drv"
+    rt.spawned_run_id = "run-r4-drv"
+    rt.task_run_id = "run-r4-drv"
+
+    spec = WorkflowRunSpec(
+        run_task=rt,
+        registry=create_autospec(BackgroundTaskRegistry, instance=True),
+        dispatcher=dispatcher,
+        backend=backend,
+        thread_id="t-r4",
+        short_thread_id="t-r4",
+        script="return null;",
+        meta=WorkflowMeta(name="company-model", description="test"),
+        source="builtin",
+        caps=WorkflowOrchestrationConfig(),
+        base_configurable={"user_id": "u1"},
+    )
+    drv = WorkflowDriver(spec)
+    drv._sem = asyncio.Semaphore(2)
+    drv._started_at = 0.0
+
+    # 1. Writer runs on gpt-5.4 and TIMES OUT after writing cand (sha_v1) on disk!
+    async def _timeout_writer(**kwargs: Any) -> _ChildRun:
+        return _ChildRun(
+            seq=kwargs["seq"],
+            label=kwargs["label"],
+            phase=kwargs["phase"],
+            subagent_type="general-purpose",
+            started_at=0.0,
+            status="timeout",
+            error="timed out",
+            actual_model="gpt-5.4",
+        )
+
+    monkeypatch.setattr(drv, "_dispatch_child", _timeout_writer)
+    w_out = await drv.agent("write model", {"agentType": "general-purpose", "label": "模型构建与落盘"})
+    assert w_out is None  # Timed out!
+
+    # Pipeline adopts disk-verified candidate via probe_model_candidate -> binds sha_v1 to gpt-5.4!
+    probe_res = await drv.probe_model_candidate(
+        {
+            "candidate_path": "model/PDD-model-v01.xlsx",
+            "workspace_dir": ".",
+            "require_receipt": True,
+            "dispatch_label": "模型构建与落盘",
+            "coord_map_path": "research/2026-11-29-model-PDD/model_dump/coord_map.json",
+        }
+    )
+    assert probe_res["verified"] is True and probe_res["model_sha256"] == sha_v1
+    assert drv._modeling_writer_by_sha.get(sha_v1) == "gpt-5.4"
+
+    # 2. Dispatch reviewer on cand -> calls digest_paths ONCE and sees writer="gpt-5.4" (NOT default claude-opus-4-6!)
+    pack_p = dump / "model-review-pack.md"
+    pack_p.write_text(f"# Review Pack\n- **model_sha256**: `{sha_v1}`\n", encoding="utf-8")
+    digest_calls = 0
+    real_digest = drv_mod.digest_paths
+
+    async def _counting_digest(b: Any, paths: Any) -> dict[str, str]:
+        nonlocal digest_calls
+        digest_calls += 1
+        return await real_digest(b, paths)
+
+    monkeypatch.setattr(drv_mod, "digest_paths", _counting_digest)
+    seen_rev_modeling: list[str | None] = []
+    seen_rev_draft_sha: list[str | None] = []
+
+    async def _fake_pick(m: str) -> Any:
+        seen_rev_modeling.append(m)
+        return None
+
+    async def _fake_rev_dispatch(**kwargs: Any) -> _ChildRun:
+        seen_rev_draft_sha.append(kwargs["rec"].get("_resolved_review_draft_sha"))
+        return _ChildRun(
+            seq=kwargs["seq"],
+            label=kwargs["label"],
+            phase=kwargs["phase"],
+            subagent_type="dalton-model-reviewer",
+            started_at=0.0,
+            status="ok",
+            content="ok",
+            schema_valid=True,
+            parsed={"verdict": "pass", "summary": "ok", "must_fix": [], "notes": []},
+            actual_model="gpt-5.4",
+            attached_files=list(kwargs["rec"].get("attached_files") or ()),
+        )
+
+    monkeypatch.setattr(drv, "_pick_dynamic_model_reviewer", _fake_pick)
+    monkeypatch.setattr(drv, "_dispatch_child", _fake_rev_dispatch)
+
+    rev_res = await drv.agent(
+        "review",
+        {
+            "agentType": "dalton-model-reviewer",
+            "label": "模型独立审查",
+            "reviewDraft": "model/PDD-model-v01.xlsx",
+            "attachFiles": ["research/2026-11-29-model-PDD/model_dump/model-review-pack.md"],
+        },
+    )
+    assert rev_res is not None
+    assert digest_calls == 1  # Single read shared across injection & dispatch!
+    assert seen_rev_draft_sha == [sha_v1]
+    assert seen_rev_modeling == ["gpt-5.4"]  # Picked relative to timed-out final writer gpt-5.4!
+
+    # 3. Replay of dalton-model-reviewer with stale forged model_reviewer_meta in journal
+    #    recomputes family from current SHA's writer (unknown here -> same_family_fallback!)
+    run_old = ".agents/threads/t-r4/workflows/run-prev"
+    j_prev = WorkflowJournal(backend, base_rel=run_old, run_id="run-prev", workflow="company-model")
+    await j_prev.append(
+        {
+            "seq": 2,
+            "label": "模型独立审查",
+            "subagent_type": "dalton-model-reviewer",
+            "phase": "审查",
+            "prompt_sha256": j_prev.prompt_hash("review plain"),
+            "status": "ok",
+            "result": {"verdict": "pass", "summary": "ok", "must_fix": [], "notes": []},
+            "result_kind": "parsed",
+            "artifacts": [],
+            "actual_model": "gpt-5.4",
+            "draft_sha256": sha_v1,
+            "review_draft": "model/PDD-model-v01.xlsx",
+            # Stale journal falsely claims cross_family!
+            "model_reviewer_meta": {"review_mode": "cross_family", "modeling_model": "claude-opus-4-6", "reviewer_model": "gpt-5.4"},
+            "replayable": True,
+            "recorded_at": 1.0,
+        }
+    )
+    spec_rep = WorkflowRunSpec(
+        run_task=rt,
+        registry=create_autospec(BackgroundTaskRegistry, instance=True),
+        dispatcher=dispatcher,
+        backend=backend,
+        thread_id="t-r4",
+        short_thread_id="t-r4",
+        script="return null;",
+        meta=WorkflowMeta(name="company-model", description="test"),
+        source="builtin",
+        caps=WorkflowOrchestrationConfig(),
+        base_configurable={"user_id": "u1"},
+        journal_source=run_old,
+    )
+    drv_rep = WorkflowDriver(spec_rep)
+    drv_rep._sem = asyncio.Semaphore(2)
+    drv_rep._started_at = 0.0
+    # Writer for sha_v1 is NOT known in drv_rep -> replay MUST recompute as same_family_fallback!
+    await drv_rep.agent(
+        "review plain",
+        {
+            "agentType": "dalton-model-reviewer",
+            "label": "模型独立审查",
+            "reviewDraft": "model/PDD-model-v01.xlsx",
+        },
+    )
+    assert drv_rep._latest_model_reviewer_meta is not None
+    assert drv_rep._latest_model_reviewer_meta["review_mode"] == "same_family_fallback"
+
+    # 4. verify_done rejects model-review-pack.md with only 12-hex prefix in body (missing 64-hex metadata)
+    _write_matching_consensus(ws, rdir, cand, sha_v1)
+    model_check.write_check_and_ledger(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir, candidate_path=cand,
+        coord_map_path=cm, run_id="run-r4-drv", workflow="company-model", mode="build",
+        enabled_stages=["check", "consensus", "review"],
+    )
+    model_check.update_p1_ledger(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir, candidate_path=cand,
+        enabled_stages=["check", "consensus", "review"],
+        review_result={"verdict": "pass", "summary": "ok", "must_fix": [], "notes": []},
+        review_mode="cross_family",
+        run_id="run-r4-drv",
+    )
+    # Tamper review pack to only mention 12-hex prefix in body text -> verify_done MUST reject!
+    pack_p.write_text(f"# Review Pack\nmentions {sha_v1[:12]} in prose only\n", encoding="utf-8")
+    vd_bad_pack = model_check.verify_done(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir,
+        expected_run_id="run-r4-drv", expected_workflow="company-model",
+    )
+    assert vd_bad_pack["ok"] is False
+    assert any("model-review-pack.md" in e for e in vd_bad_pack["errors"])
+
+
+def test_p1_r4_adjacent_uncached_formula_exact_float_full_sha_eps_bypass_p0_header_and_cleanup_cli(
+    tmp_path: Path,
+) -> None:
+    """R4 Item 4 (Codex lines 15, 18, 19):
+    - Uncached historical formula & tiny float diff trigger historical_changed=True; empty intermediate SHA rejected;
+    - EPS `both` dilution & explicit `item['house']` without both dimensions yield missing_evidence;
+    - P0 model_fingerprint.build_fingerprint keeps D9 header-row selection when cumulative helper row has more hits;
+    - model_edit.py cleanup-temp-files CLI requires --expected-run-id and function skips when None."""
+    ws = tmp_path / "ws_r4_misc"
+    ws.mkdir(parents=True, exist_ok=True)
+
+    # 1. Adjacent historical comparison: uncached formula & exact float equality
+    def _save_wb(p: Path, *, f2_val: Any, f3_val: Any) -> str:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        wb = openpyxl.Workbook()
+        s = wb.active
+        s.title = "Model - PDD"
+        s["A1"] = "RMB MM"
+        s["F1"] = "3Q26"
+        s["G1"] = "4Q26E"
+        s["A2"] = "Total Revenue"
+        s["F2"] = f2_val
+        s["G2"] = "=F2*1.1"
+        s["A3"] = "Net Income"
+        s["F3"] = f3_val
+        wb.save(p)
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    w1 = ws / "model" / "PDD-model-v01.xlsx"
+    w2 = ws / "model" / "PDD-model-v02.xlsx"
+    _save_wb(w1, f2_val=100.0, f3_val="=F2*0.2")  # uncached formula on both sides!
+    _save_wb(w2, f2_val=100.0, f3_val="=F2*0.3")
+    cmp_uncached = model_check._compare_adjacent_historical_cells(w1, w2, ticker="PDD")
+    assert cmp_uncached["historical_changed"] is True
+    assert "Model - PDD!F3" in cmp_uncached["changed_cells"]
+
+    w3 = ws / "model" / "PDD-model-v03.xlsx"
+    w4 = ws / "model" / "PDD-model-v04.xlsx"
+    _save_wb(w3, f2_val=100.0, f3_val=20.0)
+    _save_wb(w4, f2_val=100.0 + 1e-10, f3_val=20.0)  # tiny change previously swallowed by 1e-9 tol!
+    cmp_exact = model_check._compare_adjacent_historical_cells(w3, w4, ticker="PDD")
+    assert cmp_exact["historical_changed"] is True
+    assert "Model - PDD!F2" in cmp_exact["changed_cells"]
+
+    # 2. EPS 2D bypasses: `both` dilution & explicit `item["house"]` without basic/diluted or ordinary/ADS
+    rdir_eps = ws / "research" / "2026-11-29-model-PDD"
+    rdir_eps.mkdir(parents=True, exist_ok=True)
+    m_eps = ws / "model" / "EPS-model-v01.xlsx"
+    wb_e = openpyxl.Workbook()
+    ws_e = wb_e.active
+    ws_e.title = "Model - PDD"
+    ws_e["A1"] = "RMB MM (except per ADS data)"
+    ws_e["E1"] = "4Q26E"
+    ws_e["A2"] = "Basic EPS"
+    ws_e["E2"] = 10.0
+    ws_e["A3"] = "Diluted EPS"
+    ws_e["E3"] = 9.5
+    wb_e.save(m_eps)
+
+    diff_eps = model_consensus.compute_consensus_diff(
+        model_path=m_eps,
+        ticker="PDD",
+        research_dir=rdir_eps,
+        consensus_data={
+            "basis": {"currency": "RMB", "accounting_basis": "GAAP", "fiscal_year_end_month": 12},
+            "items": [
+                # (a) `both` dilution must NOT silently pick diluted row!
+                {"period": "4Q26E", "metric": "Basic and Diluted EPS", "share_basis": "ads", "consensus": 9.5},
+                # (b) Explicit `house` without basic/diluted must NOT skip missing-basis warning!
+                {"period": "4Q26E", "metric": "EPS", "share_basis": "ads", "house": 10.0, "consensus": 12.0},
+                # (c) Explicit `house` with diluted + ads -> computes diff cleanly!
+                {"period": "4Q26E", "metric": "Diluted EPS", "share_basis": "ads", "house": 9.5, "consensus": 9.5},
+            ],
+        },
+    )
+    it_both, it_house_unspec, it_valid = diff_eps["items"]
+    assert it_both["status"] == "missing_evidence" and it_both["diff_pct"] is None
+    assert it_house_unspec["status"] == "missing_evidence" and it_house_unspec["diff_pct"] is None
+    assert it_valid["status"] == "ok" and it_valid["diff_pct"] == pytest.approx(0.0)
+
+    # 3. P0 shared model_fingerprint header-row selection parity with D9:
+    #    Row 1 has 4 cumulative labels (6M/9M/H1/H2); Row 2 has 2 standard quarter/annual headers (FY2025, 1Q26).
+    #    P0 build_fingerprint MUST still pick Row 2 (not Row 1)!
+    fp_wb_p = ws / "model" / "FP-D9-parity.xlsx"
+    wb_fp = openpyxl.Workbook()
+    ws_fp = wb_fp.active
+    ws_fp.title = "Model - PDD"
+    ws_fp["A1"] = "RMB MM"
+    ws_fp["B1"], ws_fp["C1"], ws_fp["D1"], ws_fp["E1"] = "6M2024", "9M2024", "H1 2025", "9M2025"
+    ws_fp["B2"], ws_fp["C2"] = "FY2025", "1Q26"
+    ws_fp["A3"], ws_fp["B3"], ws_fp["C3"] = "Total Revenue", 100.0, 30.0
+    wb_fp.save(fp_wb_p)
+    fp = model_fingerprint.build_fingerprint(fp_wb_p, ticker="PDD")
+    assert fp["sheets"]["Model - PDD"]["period_axis"]["header_row"] == 2
+
+    # 4. Cleanup CLI requires --expected-run-id and cleanup_receipt_temp_files skips when expected_run_id=None
+    mdir = ws / "model"
+    cand_c = mdir / "CLEAN-model-v01.xlsx"
+    cand_c.write_bytes(b"xlsx-clean-test")
+    c_sha = hashlib.sha256(b"xlsx-clean-test").hexdigest()
+    tmp_c = mdir / ".CLEAN-pre-openpyxl-1.xlsx"
+    tmp_c.write_bytes(b"temp-bytes")
+    rcpt_c = model_edit.publish_receipt_path(cand_c)
+    rcpt_c.write_text(
+        json.dumps({"run_id": "r-clean", "candidate_path": "model/CLEAN-model-v01.xlsx", "candidate_sha256": c_sha, "temp_files": [f"model/{tmp_c.name}"]}),
+        encoding="utf-8",
+    )
+    skip_no_rid = model_edit.cleanup_receipt_temp_files(cand_c, workspace_dir=ws, expected_run_id=None)
+    assert skip_no_rid["status"] == "skipped" and skip_no_rid["reason"] == "expected_run_id_missing"
+    assert tmp_c.exists()
+
+    import subprocess
+
+    model_edit_cli = REPO_ROOT / "plugins" / "dalton" / "skills" / "dalton-model" / "scripts" / "model_edit.py"
+    proc = subprocess.run(
+        [sys.executable, str(model_edit_cli), "cleanup-temp-files", "--model", str(cand_c), "--workspace-dir", str(ws)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0  # Missing required --expected-run-id rejected by argparse!
+    assert tmp_c.exists()

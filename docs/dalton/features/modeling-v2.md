@@ -117,7 +117,7 @@ flowchart TD
     S2 --> S3["阶段 3：本轮范围格式与结构检查（P0 启用）<br/>LibreOffice 临时副本复算并仅合并非错误值 + model_check.py 只查本轮范围<br/>输出 model_dump/model-check.md 与 model-review-pack.md，问题分四类"]
     S3 --> P1Gate{"当前批次是否启用<br/>P1 核验与审查?"}
     P1Gate -->|"P0 路径"| Merge["汇总『本轮可修』问题与阶段状态<br/>更新 model_dump/model-verification.json"]
-    P1Gate -->|"P1 路径"| S4["阶段 4：服务端数字核验（P1 启用）<br/>子任务调用 check_model_numbers 写 model_dump/model-audit.json<br/>按 schema 返回路径、哈希与 PASS/FAIL/MISSING_EVIDENCE 计数"]
+    P1Gate -->|"P1 路径"| S4["阶段 4：服务端数字核验（P1 启用，只提示）<br/>子任务调用 check_model_numbers 写 model_dump/model-audit.json/.md<br/>按 schema 返回路径、哈希与 MATCH/POSSIBLE_MISMATCH/MISSING_EVIDENCE 计数"]
     S4 --> S5["阶段 5：零工具独立审查（P1 启用）<br/>驱动只读注入报告与 model-review-pack.md（前置受控截断）<br/>按实际建模模型选异族模型零工具审查"]
     S5 --> Merge
     Merge --> Judge{"可读候选是否存在复算/复查异常<br/>或仍有『本轮可修』问题?"}
@@ -327,22 +327,23 @@ flowchart TD
 | **C13** | **`fullCalcOnLoad`、落盘前母本缓存恢复与临时副本复算合并** | 1. 原模型未开启 `fullCalcOnLoad` 时，新模型保持未开启（开启标 `actionable`）；<br/>2. 候选可交付落盘前已由 `restore_donor_cache` 从扩列后母本包原子恢复外链、插件、`circular_baseline` 与非目标公司表的原始 `<v>` 和 `t`；随后在临时副本运行复算（P0 显式选用 `LibreOffice` 单引擎，报告注明「本轮复算只用一个引擎」，账本记 `calc_engine: "libreoffice", independent_verify: false`；P1 接入 `gridcraft` 双引擎独立核验），其余公式格仅合并非错误计算值；<br/>3. 外链、插件（`CIQ` 等）、`circular_baseline` 既有循环引用，以及**引用豁免格的下游公式出现的缓存偏差**，均记 `baseline_legacy`；仅本轮非豁免公式新出现的错误值（含 `IFERROR`〔错误值兜底函数〕内部 `#REF!`）或新增循环引用标 `actionable`。 | `<calcPr>` 校验 + 前置母本缓存恢复 + 临时副本重算错误采集与下游偏差归类。 |
 | **C14** | **多公司整本非目标公司表保持原状（以扩列后母本公式为预期值）** | 多公司整本模型中，对 `company_tag` 属于其他公司的工作表：<br/>1. **以扩列后的母本包（`cache_donor_path`，无扩行列操作时取原指纹）作为预期基准**，核对候选文件与 `cache_donor_path` 在**公式文本、输入常数与缓存值 `<v>`** 上逐格一致（忽略 `openpyxl` 共享样式索引号重排）；<br/>2. **校验相对原指纹的变化来源**：对 `cache_donor_path` 中相对 `fingerprint.json` 发生变化的每个公式格，按 `coord_map.json` 登记的目标表插列/插行操作验算引用偏移（同 `insert.py` 的 `Shift.formula` 规则），验证变化**全部来自指向目标表的跨表引用平移**；出现非平移公式改动、常数改动或缓存缺失标 `actionable`；<br/>3. `company_tag == null` 的共享工作表（`README & Changelog`、行业汇总页、整本 `Checks` 页）允许由目标公司更新引发的缓存变化及已记入变更记录的联动更新。 | 以 `cache_donor_path` 为预期值逐格比对公式、常数与 `<v>` + 按 `coord_map.json` 校验跨表引用平移。 |
 
-### 6.2 第二层（P1 启用）：服务端数字核验（按模型出处逐项核对原文）
+### 6.2 第二层（P1 启用）：服务端数字核验（按模型出处逐项核对原文，只提示供复核）
 
-在 P1 阶段，历史实际值数字核验由服务端工具 `check_model_numbers` 执行，按模型自身标注的出处逐项比对原文：
+在 P1 阶段，历史实际值数字核验由服务端工具 `check_model_numbers` 执行，按模型自身标注的出处逐项比对原文，结果仅作复核提示并交由独立审查与人工确认（修改回路保持由 P0 结构/公式检查与独立审查明确给出的修改建议驱动）：
 
-1. **按出处逐项核对原文、`SEC` 仅作补充、分部重述按列口径取证**：
+1. **按出处精确核对原文、三类提示结论、分部重述按列口径取证**：
    - 在 `src/dalton/tools/model_audit_tools.py` 实现服务端异步工具 `check_model_numbers`，登记至 `src/dalton/tools/__init__.py` 并在 `src/ptc_agent/agent/agent.py` 挂载给工作流子智能体；
-   - 工具在后端进程内通过沙箱后端接口读取候选 `.xlsx`，识别本轮触及或新增的历史实际期列（包含指纹中 `annual`/`quarter` 实际列及 `parse_period_header` 识别的全部实际期列；无法识别的列在报告中记一条说明后跳过），逐格读取模型标注的出处（最右备注列、来源行、单元格批注或服务端 `provenance_records`——财务报表、业绩新闻稿、投资者演示文稿 `PPTX`/`PDF`、电话会纪要、工作区上传文件及网页链接均适用），打开对应出处原文查找同一期间、同一指标的数字，并按备注与表头量纲完成单位换算与第 8 节容差比对：
-     - **原文找到且在容差内一致**：记为 `PASS`；
-     - **原文找到且明确超出容差**：记为 `FAIL`（归入 `actionable` 进入修改回路）；
-     - **未标出处、出处无法打开、原文查不到对应数字、或期间 / 单位 / 币种 / 口径无法确认**：记为 `MISSING_EVIDENCE`（缺证据），如实写入核验报告并保持顺畅交付；
-   - **`SEC` 结构化数据仅作补充交叉核对**：当单元格标注的出处为 `SEC` 定期报告且期间起止明确（注明起止日期或表头已标明财年截止月）时，调用公开 `dalton_sec` `companyfacts` / `XBRL` 作补充交叉核对；其余出处均以所标注的原文为准；
-   - **分部重述按列口径取证**：模型中同一分部的新口径块（重述数据）对照公司的重述来源（重述新闻稿、`8-K` 或投资者演示），旧口径块对照原始披露；若模型列与所对照来源分部口径不同，记为 `MISSING_EVIDENCE` 并注明「口径不同」；新旧口径重叠期的对账行跳过逐格核验并在报告中列出说明。
-2. **证据交接、超时降级与报告联动改模版本衔接**：
+   - 工具在后端进程内通过沙箱后端接口读取候选 `.xlsx`，识别本轮触及或新增的历史实际期列（包含指纹中 `annual`/`quarter` 实际列及扩展解析器识别的全部实际期列，含 `6M`/`9M`/`H1`/`1H`/`YTD`；无法识别的列在报告中记一条说明后跳过），逐格读取模型标注的出处（最右备注列、来源行、单元格批注或服务端 `provenance_records`——财务报表、业绩新闻稿、投资者演示文稿 `PPTX`/`PDF`、电话会纪要、工作区上传文件及公开网页链接均适用；未缓存的公开网页链接通过受控网页抓取服务读取），按完整 `URL`、精确文件路径或明确文档标识定位所标出处原文，在单张表或单段落内确认期间列、指标行、单位换算及会计括号负数后按第 8 节容差比对，输出三类结果：
+     - **`MATCH`（一致）**：在所标出处原文中找到对应数字且在容差内一致；
+     - **`POSSIBLE_MISMATCH`（可能不一致，提示人工与独立审查核对）**：在所标出处原文中找到对应数字但数值超出容差，完整记录单元格、所标出处、模型值、原文折算值与原文摘录；
+     - **`MISSING_EVIDENCE`（缺证据）**：其余一切情况（包括未标出处、出处无法打开、无法确认唯一期间列或指标行、单位/币种/会计口径或分部口径任一侧未知、或来源间存在冲突），如实写入核验报告并保持顺畅交付；
+   - **`SEC` 结构化数据仅作 `MATCH` 辅助判定**：当单元格标注的出处明确为该 `SEC` 定期报告且期间起止明确（注明起止日期或表头标明财年截止月）时，调用公开 `dalton_sec` `companyfacts` / `XBRL` 辅助确认 `MATCH`；其余情形以所标出处原文为准；
+   - **分部重述按列口径取证**：模型中同一分部的新口径块（重述数据）对照重述来源（重述新闻稿、`8-K` 或投资者演示），旧口径块（含「重述前」等标记）对照原始披露；仅在模型列与来源双侧分部口径均明确且相同时执行比对，任一侧未知或口径不同均记为 `MISSING_EVIDENCE`；新旧口径重叠期的对账行跳过逐格核验并在报告中列出说明。
+2. **只提示流转、审查注入、交付清单与报告联动改模版本衔接**：
    - `check_model_numbers` 将绑定当前候选完整 64 位 `model_sha256` 的核验明细写入 **`<R>/model_dump/model-audit.md` 与 `<R>/model_dump/model-audit.json`**；
-   - 子任务按工作流声明的 `schema` 返回核验文件路径、`model_sha256` 及 **`PASS / FAIL / MISSING_EVIDENCE` 计数**，工作流与终验共用同一报告校验器从 `items` 明细重算三类计数并核对 Markdown 汇总与账本一致；若子任务在写出文件前超时或报错，账本将其记入 `failed_stages: ["audit"]` 与 `remaining-issues.md` 并以 `delivered_with_open_issues` 放行；
-   - 当后续发生报告审稿联动改模（`kind: "report_revision"`）时，衔接判定直接比较相邻两轮候选工作簿在历史列单元格上的实际值：相邻两轮历史列实际值完全一致时，沿用直接前轮已通过的 `model-audit.json` 证据；任一历史格发生变化或前轮证据失效时，对新候选补跑单遍 `check_model_numbers`（前轮证据失效时自动扩展至完整近期历史范围）；收尾由 `model_check.py verify-done` 逐跳比对相邻候选的历史格实际值、核对实物文件、版本绑定与明细重算计数完全闭合。
+   - 核验结果作为只读附件注入阶段 5 独立审查（`dalton-model-reviewer`），若独立审查结合摘录与出处明确判定某格有误并写入 `must_fix`，按既有独立审查机制进入最多两轮修改回路；交付阶段自动将全部 `POSSIBLE_MISMATCH` 条目（含单元格、所标出处、模型值、原文值与原文摘录）列入 `<R>/model_dump/remaining-issues.md` 供人核对；
+   - 子任务按工作流声明的 `schema` 返回核验文件路径、`model_sha256` 及 **`MATCH / POSSIBLE_MISMATCH / MISSING_EVIDENCE` 计数**，工作流与终验共用同一报告校验器从 `items` 明细重算三类计数并核对 Markdown 汇总与账本一致；若子任务在写出文件前超时或报错，账本将其记入 `failed_stages: ["audit"]` 与 `remaining-issues.md` 并以 `delivered_with_open_issues` 放行；
+   - 当后续发生报告审稿联动改模（`kind: "report_revision"`）时，衔接判定直接比较相邻两轮候选工作簿在历史列单元格上的精确实际值（每跳均核对完整 64 位候选哈希，无法取得缓存实际值的历史公式触发补核验）：相邻两轮历史列实际值完全一致时沿用直接前轮已核验的 `model-audit.json` 证据；存在历史格变化时把实测变更坐标传入 `check_model_numbers` 补跑单遍核验（前轮证据失效时自动扩展至完整历史范围）；收尾由 `model_check.py verify-done` 逐跳核对相邻候选历史格、实物文件、版本绑定、明细重算计数与 `remaining-issues.md` 闭环。
 
 ### 6.3 第三层（P1 启用）：零工具异族独立审查（驱动只读注入报告与模型摘录包，按实际建模模型选家族）
 
@@ -421,8 +422,8 @@ flowchart TD
      - `Dockerfile.sandbox`、`src/ptc_agent/core/sandbox/providers/_image_recipe.py`、`src/ptc_agent/core/sandbox/_defaults.py`（附 `# DALTON-HOOK(sandbox-gridcraft)`，安装官方固定版本双架构 Linux 二进制并校验 `SHA-256`，或落地服务端 `gridcraft` 工具封装；开工时实测择定）；
      - `plugins/dalton/skills/dalton-model/scripts/model_edit.py`、`model_check.py`（修改）：`gridcraft` 可用时优先原地编辑并输出同一份 `coord_map.json`，开启 `LibreOffice` 与 `gridcraft` 双引擎独立核验（`independent_verify: true`），并在检查阶段同步产出绑定候选哈希的只读审查摘录 `<R>/model_dump/model-review-pack.md`；无 `gridcraft` 环境自动回退 P0；
      - `docs/dalton/archive/dev-guide/README.md`（修改）：修订决定记录 `L14`。
-  2. **服务端数字核验工具 `check_model_numbers`**：
-     - `src/dalton/tools/model_audit_tools.py`（新建）、`src/dalton/tools/__init__.py`（注册）、`src/ptc_agent/agent/agent.py`（附 `# DALTON-HOOK(dalton-tools)` 挂载给工作流子智能体）：按模型标注的出处（财报、业绩新闻稿、投资者演示、电话会纪要、上传文件、网页链接）逐项核对原文并按备注换算单位；`SEC` 结构化数据（`companyfacts` / `XBRL`）仅在出处为 `SEC` 定期报告且期间起止明确时作补充交叉核对；查不到、无出处、出处打不开或口径无法确认时标为 `MISSING_EVIDENCE`（缺证据）并保持顺畅交付；分部重述按列口径分别对照重述来源与原始披露（口径不同记 `MISSING_EVIDENCE` 并注明「口径不同」，重叠期对账行跳过逐格核验）；核验结果绑定完整 64 位 `model_sha256` 写入 `<R>/model_dump/model-audit.md/.json`，`verify-done` 从明细重算计数并直接比对相邻两轮候选的历史列实际值完成 `report_revision` 衔接核对。
+  2. **服务端数字核验工具 `check_model_numbers`（按出处核对、只提示供复核）**：
+     - `src/dalton/tools/model_audit_tools.py`（新建）、`src/dalton/tools/__init__.py`（注册）、`src/ptc_agent/agent/agent.py`（附 `# DALTON-HOOK(dalton-tools)` 挂载给工作流子智能体）：按模型标注的精确出处（完整 `URL`、精确文件路径或明确文档标识，覆盖财报、业绩新闻稿、投资者演示、电话会纪要、上传文件及经受控网页抓取读取的公开网页链接）逐项核对原文，支持会计括号负数与备注单位换算，并在单表或单段落内确认期间列与指标行；输出三类提示结论——一致记 `MATCH`、原文找到且数值不同记 `POSSIBLE_MISMATCH`（附单元格、所标出处、模型值、原文值与原文摘录）、其余情形记 `MISSING_EVIDENCE`；`SEC` 结构化数据（`companyfacts` / `XBRL`）仅在所标出处为该 `SEC` 定期报告且期间明确时用于判定 `MATCH`；分部重述按双侧均明确的列口径分别核对重述来源与原始披露（任一侧未知或口径不同记 `MISSING_EVIDENCE`，重叠期对账行跳过逐格核验）；核验结果绑定完整 64 位 `model_sha256` 写入 `<R>/model_dump/model-audit.md/.json`，作为只读附件注入独立审查并在交付时将 `POSSIBLE_MISMATCH` 列入 `remaining-issues.md` 供人核对，修改回路保持由 P0 结构/公式检查与独立审查明确建议驱动；`verify-done` 从明细重算三类计数并逐跳按精确实际值与完整 64 位哈希核对 `report_revision` 衔接闭合。
   3. **驱动只读附件注入与零工具异族独立审查 `dalton-model-reviewer`**：
      - `src/ptc_agent/agent/middleware/background_subagent/workflow/driver.py` 与 `validation.py`（上游挂钩修改，附 `# DALTON-HOOK(workflow-attach-files)` 并登记 `scripts/dalton/check_hooks.sh`）：为 `agent()` 增加只读附件选项，在长度校验与重放摘要前从工作区读取报告与 `model-review-pack.md`、按 `max_prompt_chars`（默认 `400,000`）受控截断注明并记录哈希；
      - `plugins/dalton/agents/dalton-model-reviewer.md`（新建，声明零工具模式，动态选模）；
@@ -432,7 +433,7 @@ flowchart TD
      - `tests/unit/dalton/test_modeling_v2_p1.py`（新建）。
 - **P1 验收标准**：
   1. 在目标 Linux 环境实测 `gridcraft` 原地扩列、填充公式与 `LibreOffice` 双引擎复算，5.7 万条公式亚秒级编辑完成，移除 `gridcraft` 时自动回退 P0 路径顺畅通过；
-  2. 注入历史实数单位抄错与单季差分算错样本，子任务调 `check_model_numbers` 写出 `model_dump/model-audit.json` 并返回 `FAIL` 计数，工作流在 1 轮内修至通过；验证首次数字核验超时（`model-audit.json` 从未生成）时契约不报缺文件，按终态账本顺畅以 `delivered_with_open_issues` 交付；验证报告联动改模（仅改预测驱动 vs 改历史格）两种场景的 `model-audit.json` 版本衔接闭合；
+  2. 注入历史实数与出处原文不一致样本，子任务调 `check_model_numbers` 写出 `model_dump/model-audit.json/.md` 并返回 `POSSIBLE_MISMATCH` 计数（附单元格、所标出处、模型值、原文值与原文摘录），验证核验结果注入独立审查只读附件、交付时列入 `remaining-issues.md` 且保持 `fix_rounds == 0`（独立审查明确给出 `must_fix` 时照常进入修改回路）；验证首次数字核验超时（`model-audit.json` 从未生成）时契约按终态账本顺畅以 `delivered_with_open_issues` 交付；验证报告联动改模（仅改预测驱动 vs 改历史格）两种场景的 `model-audit.json` 版本衔接闭合；
   3. 验证 `dalton-model-reviewer` 工具列表为空（`tools == []`），驱动只读注入 `model-review-pack.md`（含关键变更摘要、驱动假设与待抽查动态引用公式及依赖）与三份报告并在超长样本下受控截断注明，缺证据事项记入 `missing_evidence`，按实际建模子任务模型选出异族模型；`DALTON_PROFILE=core` 单家族、无专有桥接、无 `gridcraft` 环境下全链路与带问题交付均顺畅通过。
 
 ### 7.3 P2 详细交付清单与验收标准（历史披露数据结构化自动填充）

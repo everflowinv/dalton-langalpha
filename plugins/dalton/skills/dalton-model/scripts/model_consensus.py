@@ -1534,33 +1534,31 @@ def compute_consensus_diff(
         eps_matched_exact_row = False
         eps_dimension_warnings: list[str] = []
         if is_eps:
-            # Strict 2D EPS matching (Codex R2 #12): require explicit evidence on BOTH
-            # (basic vs diluted) AND (ordinary vs ADS) before pulling from workbook; never guess!
-            if eps_dilution not in ("basic", "diluted", "both"):
+            # Strict 2D EPS matching (Codex R2 #12 / R3 #18): require explicit, unambiguous
+            # evidence on BOTH (single basic vs diluted — never "both") AND (ordinary vs ADS)
+            # before computing diff (even when explicit item["house"] is supplied); never guess!
+            if eps_dilution not in ("basic", "diluted"):
                 h_entry = None
-                eps_dimension_warnings.append(
-                    f"eps dilution basis unspecified for {period} ({metric_lbl!r}): basic/diluted required"
-                )
-            elif eps_sb not in ("ads", "ordinary"):
+                if eps_dilution == "both":
+                    eps_dimension_warnings.append(
+                        f"eps dilution basis ambiguous ('both') for {period} ({metric_lbl!r}): single basic or diluted basis required"
+                    )
+                else:
+                    eps_dimension_warnings.append(
+                        f"eps dilution basis unspecified for {period} ({metric_lbl!r}): basic/diluted required"
+                    )
+            if eps_sb not in ("ads", "ordinary"):
                 h_entry = None
                 eps_dimension_warnings.append(
                     f"eps share basis unspecified for {period} ({metric_lbl!r}): ordinary/ads required"
                 )
-            elif eps_dilution == "basic":
-                eps_lookup_key = f"basic_eps_{eps_sb}"
-                h_entry = house_map.get((p_up, eps_lookup_key)) or house_map.get((p_norm, eps_lookup_key))
-            elif eps_dilution == "diluted":
-                eps_lookup_key = f"diluted_eps_{eps_sb}"
-                h_entry = house_map.get((p_up, eps_lookup_key)) or house_map.get((p_norm, eps_lookup_key))
-            else:
-                # eps_dilution == "both"
-                eps_lookup_key = f"diluted_eps_{eps_sb}"
-                h_entry = (
-                    house_map.get((p_up, f"diluted_eps_{eps_sb}"))
-                    or house_map.get((p_norm, f"diluted_eps_{eps_sb}"))
-                    or house_map.get((p_up, f"basic_eps_{eps_sb}"))
-                    or house_map.get((p_norm, f"basic_eps_{eps_sb}"))
-                )
+            if not eps_dimension_warnings:
+                if eps_dilution == "basic":
+                    eps_lookup_key = f"basic_eps_{eps_sb}"
+                    h_entry = house_map.get((p_up, eps_lookup_key)) or house_map.get((p_norm, eps_lookup_key))
+                else:
+                    eps_lookup_key = f"diluted_eps_{eps_sb}"
+                    h_entry = house_map.get((p_up, eps_lookup_key)) or house_map.get((p_norm, eps_lookup_key))
             eps_matched_exact_row = h_entry is not None
         else:
             h_entry = house_map.get((p_up, mkey)) or house_map.get((p_norm, mkey))
@@ -1574,13 +1572,13 @@ def compute_consensus_diff(
         )
 
         # For EPS items, require matching BOTH (basic vs diluted) AND (ordinary vs ADS) dimensions
-        # when pulling from workbook; if either dimension is missing/conflicting, record missing_evidence.
+        # regardless of whether house comes from workbook or item["house"]; otherwise record missing_evidence.
         item_for_basis = dict(item)
         if is_eps and eps_sb and item_for_basis.get("share_basis") is None:
             item_for_basis["share_basis"] = eps_sb
         item_warns, cons_f, scale_factor = _item_basis_and_scale(item_for_basis, mkey, cat, house_val, cons_raw_f)
         if is_eps:
-            if eps_dimension_warnings and item.get("house") is None:
+            if eps_dimension_warnings:
                 item_warns.extend(eps_dimension_warnings)
             elif eps_sb in ("ads", "ordinary"):
                 if eps_matched_exact_row:
@@ -1602,7 +1600,7 @@ def compute_consensus_diff(
                     item_warns.append(
                         f"eps basis missing in workbook: no matching ({dil_desc}, {eps_sb}) EPS row for {period}"
                     )
-            elif item.get("house") is None:
+            else:
                 item_warns.append(f"eps share basis unspecified for {period}")
 
         cons_margin = item.get("consensus_margin")
