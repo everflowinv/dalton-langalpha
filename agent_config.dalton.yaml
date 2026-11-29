@@ -14,7 +14,9 @@ llm:
   compaction: ""
   fetch: ""
   # 未保存个人备用列表的用户在自动任务订阅失败时依次使用；
-  # 对话中订阅主模型失败不自动切换；DeepSeek 按现有 key 规则取用（团队共享或个人 key，均无可用时用服务器 key），放最后。
+  # 网页端对话中订阅主模型失败由用户手动切换；飞书 / 微信 / Discord 人工聊天在
+  # DALTON_CHANNEL_QUOTA_FALLBACK_ENABLED 开启时可在 $0 订阅池内单轮自动代答（不改会话保存的模型）；
+  # DeepSeek 按现有 key 规则取用（团队共享或个人 key，均无可用时用服务器 key），放最后。
   fallback:
     - "gemini-4-neon-high-oauth"
     - "claude-opus-5-5-oauth"

@@ -1293,6 +1293,13 @@ settings:
     profiles: [everflow]
     capability: channel_discord
 
+  - key: channels.quota_fallback_enabled
+    stored_in: 环境变量 DALTON_CHANNEL_QUOTA_FALLBACK_ENABLED / src/dalton/dalton.yaml（channels.quota_fallback_enabled，Everflow 默认开、核心安装默认关）
+    web_entry: 服务端部署配置（仅作用于飞书 / 微信 / Discord 人工聊天回合）
+    cos: excluded:服务端部署级渠道换模开关，由运维通过环境变量或部署配置控制
+    profiles: [everflow, core]
+    capability: channel_gateway
+
   - key: integrations.trading_permission
     stored_in: user_trading_permissions（Dalton 构建锁定为 no_trading）
     web_entry: 当前版本保持只读锁定（no_trading）

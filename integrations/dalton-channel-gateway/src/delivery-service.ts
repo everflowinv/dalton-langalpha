@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   computeSendPayloadDigest,
   extractUnresolvedSandboxImagePaths,
+  isChannelFallbackNoticeDeliveryKey,
 } from "./shared/deliverable-text.js";
 import { basename } from "node:path";
 import {
@@ -53,6 +54,7 @@ export const WEIXIN_PREFLIGHT_RETRY_MAX_ELAPSED_MS = 35_000;
 export const DELIVERY_CLAIM_503_INITIAL_DELAY_MS = 1_000;
 export const DELIVERY_CLAIM_503_MAX_DELAY_MS = 8_000;
 export const DELIVERY_CLAIM_503_MAX_ATTEMPTS = 5;
+export const CHANNEL_FALLBACK_NOTICE_TOTAL_TIMEOUT_MS = 10_000;
 
 export const WEIXIN_ROTATION_DENY_CODES: ReadonlySet<string> = new Set([
   "weixin_bot_generation_superseded",
@@ -163,7 +165,19 @@ export interface ExecuteDeliveryOptions {
   payloadDigest?: string | null;
   sourceMessageId?: string | null;
   capturedImages?: Record<string, string> | null;
+  channelFallbackNotice?: string | null;
+  channelFallbackNoticeKey?: string | null;
+  signal?: AbortSignal;
 }
+
+const TERMINAL_FALLBACK_NOTICE_DENY_CODES: ReadonlySet<string> = new Set([
+  "not_allowed",
+  "not_linked",
+  "personal_integration_private_only",
+  "no_current_conversation",
+  "weixin_group_unsupported",
+  "session_generation_superseded",
+]);
 
 export interface FirstCurrentDeliveryInfo {
   platform: ChannelPlatform;
@@ -183,6 +197,7 @@ export class DeliveryService {
   ) => Promise<boolean>;
   private readonly preflightRetryMaxElapsedMs: number;
   private readonly claim503MaxAttempts: number;
+  private readonly fallbackNoticeTimeoutMs: number;
   private readonly nowFn: () => number;
   private readonly onWeixinAccountRotated?: (info: {
     accountId?: string | null;
@@ -211,6 +226,7 @@ export class DeliveryService {
     retryDelayFn?: (ms: number, signal?: AbortSignal) => Promise<boolean>;
     preflightRetryMaxElapsedMs?: number;
     claim503MaxAttempts?: number;
+    fallbackNoticeTimeoutMs?: number;
     nowFn?: () => number;
   }) {
     this.backend = options.backend;
@@ -223,6 +239,9 @@ export class DeliveryService {
       WEIXIN_PREFLIGHT_RETRY_MAX_ELAPSED_MS;
     this.claim503MaxAttempts =
       options.claim503MaxAttempts ?? DELIVERY_CLAIM_503_MAX_ATTEMPTS;
+    this.fallbackNoticeTimeoutMs =
+      options.fallbackNoticeTimeoutMs ??
+      CHANNEL_FALLBACK_NOTICE_TOTAL_TIMEOUT_MS;
     this.nowFn = options.nowFn ?? (() => Date.now());
     if (options.onFirstCurrentDelivery) {
       this.firstCurrentDeliveryListeners.add(options.onFirstCurrentDelivery);
@@ -379,6 +398,183 @@ export class DeliveryService {
   }
 
   /**
+   * Best-effort standalone channel fallback notice delivery:
+   * - Uses its own `notice:model_fallback:*` delivery key (`kind: "notice"`, `activityOrigin: "none"`).
+   * - Shares ONE bounded total time budget (`CHANNEL_FALLBACK_NOTICE_TOTAL_TIMEOUT_MS`, 10s)
+   *   across the initial send, same-key ledger reconciliation, and at most one retry; when
+   *   exhausted, returns immediately so the caller proceeds with body and attachments while
+   *   the same-key ledger guards any subsequent retry against duplicates.
+   * - Confirmed `sent` / `partial` (including I-6 `already_completed`) returns immediately.
+   * - Retryable `failed` retries once with the same key before letting the caller send the body.
+   * - Unknown outcome checks the I-6 ledger once by the same key: already `sent` / `partial`
+   *   or `in_flight` / `unknown` never resends; `failed` / absent retries once.
+   * - Never blocks the caller's body or attachments if the notice still fails.
+   */
+  async ensureChannelFallbackNotice(params: {
+    deliveryKey: string;
+    notice: string;
+    userId: string;
+    threadId?: string | null;
+    runId?: string | null;
+    platform: ChannelPlatform;
+    targetAddress: string;
+    replyToMessageId?: string | null;
+    threadScopeKey?: string | null;
+    sourceScopeKey?: string | null;
+    sourceGeneration?: number | null;
+  }): Promise<{ ok: boolean; status: AgentSendResponse["status"]; duplicate: boolean }> {
+    const cleanNotice = params.notice.trim();
+    const cleanKey = params.deliveryKey.trim();
+    if (!cleanNotice || !cleanKey) {
+      return { ok: true, status: "sent", duplicate: false };
+    }
+
+    const budgetMs = Math.max(0, this.fallbackNoticeTimeoutMs);
+    if (budgetMs <= 0) {
+      return { ok: false, status: "unknown", duplicate: false };
+    }
+    const deadlineMs = this.nowFn() + budgetMs;
+    const budgetController = new AbortController();
+    let budgetExhausted = false;
+    const hasBudget = (): boolean =>
+      !budgetExhausted &&
+      !budgetController.signal.aborted &&
+      this.nowFn() < deadlineMs;
+
+    const runOnce = async (): Promise<AgentSendResponse> => {
+      if (!hasBudget()) {
+        return {
+          status: "unknown",
+          code: "unavailable",
+          address: params.targetAddress,
+          current: true,
+          duplicate: false,
+          message: "Standalone fallback notice time budget exhausted.",
+          files: [],
+        };
+      }
+      try {
+        return await this.executeDelivery({
+          deliveryKey: cleanKey,
+          kind: "notice",
+          userId: params.userId,
+          threadId: params.threadId ?? null,
+          runId: params.runId ?? null,
+          platform: params.platform,
+          target: params.targetAddress,
+          inboundMessageId: null,
+          text: cleanNotice,
+          files: [],
+          replyToMessageId: params.replyToMessageId ?? null,
+          threadScopeKey: params.threadScopeKey ?? null,
+          sourceScopeKey: params.sourceScopeKey ?? params.threadScopeKey ?? null,
+          sourceGeneration: params.sourceGeneration ?? null,
+          activityOrigin: "none",
+          signal: budgetController.signal,
+        });
+      } catch (err) {
+        if (isStaleGatewayEpochError(err)) {
+          throw err;
+        }
+        if (!budgetExhausted) {
+          this.logger.warn("Standalone fallback notice attempt threw", {
+            delivery_key: cleanKey,
+            ...extractSafeLogErrorFields(err),
+          });
+        }
+        return {
+          status: "unknown",
+          code: "unavailable",
+          address: params.targetAddress,
+          current: true,
+          duplicate: false,
+          message: err instanceof Error ? err.message : String(err),
+          files: [],
+        };
+      }
+    };
+
+    const runWorkflow = async (): Promise<{
+      ok: boolean;
+      status: AgentSendResponse["status"];
+      duplicate: boolean;
+    }> => {
+      const first = await runOnce();
+      if (first.status === "sent" || first.status === "partial") {
+        return {
+          ok: true,
+          status: first.status,
+          duplicate: Boolean(first.duplicate),
+        };
+      }
+      if (!hasBudget()) {
+        return { ok: false, status: "unknown", duplicate: false };
+      }
+
+      if (first.status === "failed") {
+        if (first.code && TERMINAL_FALLBACK_NOTICE_DENY_CODES.has(first.code)) {
+          return { ok: false, status: "failed", duplicate: false };
+        }
+        const second = await runOnce();
+        return {
+          ok: second.status === "sent" || second.status === "partial",
+          status: second.status,
+          duplicate: Boolean(second.duplicate),
+        };
+      }
+
+      // `first.status === "unknown"`:
+      // If I-6 already reported `in_flight` / `unknown` from the ledger, do not resend.
+      if (first.code === "in_flight") {
+        return { ok: false, status: "unknown", duplicate: false };
+      }
+      // Otherwise check the I-6 ledger once by the same delivery key:
+      // - ledger `sent` / `partial` -> I-6 returns `already_completed` (never resends)
+      // - ledger `in_flight` / `unknown` -> I-6 returns `in_flight_or_unknown` (never resends)
+      // - ledger `failed` / absent -> I-6 claims and retries once
+      const reconciled = await runOnce();
+      return {
+        ok: reconciled.status === "sent" || reconciled.status === "partial",
+        status: reconciled.status,
+        duplicate: Boolean(reconciled.duplicate),
+      };
+    };
+
+    const BUDGET_EXCEEDED = Symbol("fallback_notice_budget_exceeded");
+    const workflowPromise = runWorkflow();
+    // Prevent unhandled rejection if the abandoned in-flight workflow settles after budget timeout.
+    void workflowPromise.catch(() => undefined);
+
+    let resolveBudget!: (value: typeof BUDGET_EXCEEDED) => void;
+    const budgetPromise = new Promise<typeof BUDGET_EXCEEDED>((resolve) => {
+      resolveBudget = resolve;
+    });
+    const budgetTimer = setTimeout(() => {
+      budgetExhausted = true;
+      resolveBudget(BUDGET_EXCEEDED);
+      budgetController.abort();
+    }, budgetMs);
+    (budgetTimer as { unref?: () => void }).unref?.();
+
+    try {
+      const raced = await Promise.race([workflowPromise, budgetPromise]);
+      if (raced === BUDGET_EXCEEDED) {
+        this.logger.warn(
+          "Standalone fallback notice exceeded total time budget; proceeding with reply delivery",
+          {
+            delivery_key: cleanKey,
+            budget_ms: budgetMs,
+          },
+        );
+        return { ok: false, status: "unknown", duplicate: false };
+      }
+      return raced;
+    } finally {
+      clearTimeout(budgetTimer);
+    }
+  }
+
+  /**
    * Execute an outbound delivery through `I-6` (`authorize-and-claim`) and `I-7` (`deliveries/progress`).
    */
   executeDelivery(options: ExecuteDeliveryOptions): Promise<AgentSendResponse> {
@@ -512,42 +708,51 @@ export class DeliveryService {
         : [outboundText]
       : [];
 
-    // Deliverable deliveries (`deliverables:*` / `deliverables-links:*`) only send attachment
-    // deep-link fallbacks in their text field — never treat them as conversation body text for
-    // body dedupe (`has_non_empty_text`).
+    // Deliverable deliveries (`deliverables:*` / `deliverables-links:*`) and standalone
+    // model-fallback notices (`notice:model_fallback:*`) are never counted as conversation
+    // body text for body dedupe or `sent_to_current_count` (`has_non_empty_text`).
     const isDeliverableDelivery =
       options.downloadMode === "deliverable" ||
       options.deliveryKey.startsWith("deliverables:") ||
       options.deliveryKey.startsWith("deliverables-links:");
+    const isModelFallbackNotice = isChannelFallbackNoticeDeliveryKey(
+      options.deliveryKey,
+    );
 
     const effectivePayloadDigest =
-      typeof options.payloadDigest === "string" && options.payloadDigest.trim().length > 0
-        ? options.payloadDigest.trim()
-        : options.kind === "agent_send"
-          ? computeSendPayloadDigest(options.text ?? "", files, options.workspaceId ?? null)
-          : null;
+      isModelFallbackNotice
+        ? null
+        : typeof options.payloadDigest === "string" && options.payloadDigest.trim().length > 0
+          ? options.payloadDigest.trim()
+          : options.kind === "agent_send"
+            ? computeSendPayloadDigest(options.text ?? "", files, options.workspaceId ?? null)
+            : null;
 
     let claim: I6AuthorizeAndClaimResponse;
     try {
-      claim = await this.claimDeliveryWith503Retry({
-        delivery_key: options.deliveryKey,
-        kind: options.kind,
-        user_id: options.userId ?? null,
-        thread_id: options.threadId ?? null,
-        run_id: options.runId ?? null,
-        execution_id: options.executionId ?? null,
-        automation_execution_id: options.automationExecutionId ?? null,
-        platform: preliminaryPlat ?? options.platform ?? null,
-        target: options.target ?? null,
-        inbound_message_id: options.inboundMessageId ?? null,
-        has_non_empty_text: isDeliverableDelivery ? false : hasOutboundText,
-        total_chunks: Math.max(preliminaryChunks.length, hasOutboundText ? 1 : 0),
-        source_scope_key: options.sourceScopeKey ?? options.threadScopeKey ?? null,
-        source_generation: options.sourceGeneration ?? null,
-        activity_origin: options.activityOrigin ?? null,
-        ...(options.retryDedupByTarget ? { retry_dedup_by_target: true } : {}),
-        ...(effectivePayloadDigest ? { payload_digest: effectivePayloadDigest } : {}),
-      });
+      claim = await this.claimDeliveryWith503Retry(
+        {
+          delivery_key: options.deliveryKey,
+          kind: options.kind,
+          user_id: options.userId ?? null,
+          thread_id: options.threadId ?? null,
+          run_id: options.runId ?? null,
+          execution_id: options.executionId ?? null,
+          automation_execution_id: options.automationExecutionId ?? null,
+          platform: preliminaryPlat ?? options.platform ?? null,
+          target: options.target ?? null,
+          inbound_message_id: options.inboundMessageId ?? null,
+          has_non_empty_text:
+            isDeliverableDelivery || isModelFallbackNotice ? false : hasOutboundText,
+          total_chunks: Math.max(preliminaryChunks.length, hasOutboundText ? 1 : 0),
+          source_scope_key: options.sourceScopeKey ?? options.threadScopeKey ?? null,
+          source_generation: options.sourceGeneration ?? null,
+          activity_origin: options.activityOrigin ?? null,
+          ...(options.retryDedupByTarget ? { retry_dedup_by_target: true } : {}),
+          ...(effectivePayloadDigest ? { payload_digest: effectivePayloadDigest } : {}),
+        },
+        options.signal,
+      );
     } catch (err) {
       if (isStaleGatewayEpochError(err)) {
         throw err;
@@ -677,6 +882,25 @@ export class DeliveryService {
     };
     const targetAddress = claim.target_address ?? options.target ?? null;
     const isCurrent = Boolean(claim.is_current);
+    if (options.signal?.aborted) {
+      const abortedResp: AgentSendResponse = {
+        status: "unknown",
+        code: "unavailable",
+        address: targetAddress,
+        current: isCurrent,
+        duplicate: false,
+        message: "Delivery aborted after time budget expired before dispatch.",
+        files: [],
+      };
+      void recordProgress({
+        delivery_key: options.deliveryKey,
+        status: "failed",
+        error_code: "unavailable",
+        error_message: abortedResp.message,
+        first_response_json: abortedResp as unknown as Record<string, unknown>,
+      }).catch(() => undefined);
+      return abortedResp;
+    }
     const effectiveThreadScopeKey =
       claim.thread_scope_key && claim.thread_scope_key.trim().length > 0
         ? claim.thread_scope_key.trim()
@@ -724,6 +948,31 @@ export class DeliveryService {
         first_response_json: failResp as unknown as Record<string, unknown>,
       });
       return failResp;
+    }
+
+    let fallbackNoticeDelivered = false;
+    if (
+      isCurrent &&
+      !isModelFallbackNotice &&
+      options.kind === "agent_send" &&
+      typeof options.channelFallbackNotice === "string" &&
+      options.channelFallbackNotice.trim().length > 0 &&
+      typeof options.channelFallbackNoticeKey === "string" &&
+      isChannelFallbackNoticeDeliveryKey(options.channelFallbackNoticeKey)
+    ) {
+      const noticeRes = await this.ensureChannelFallbackNotice({
+        deliveryKey: options.channelFallbackNoticeKey.trim(),
+        notice: options.channelFallbackNotice,
+        userId: daltonUserId || (options.userId ?? ""),
+        threadId: options.threadId ?? null,
+        runId: options.runId ?? null,
+        platform: platformStr,
+        targetAddress,
+        threadScopeKey: effectiveThreadScopeKey,
+        sourceScopeKey: null,
+        sourceGeneration: null,
+      });
+      fallbackNoticeDelivered = noticeRes.ok;
     }
 
     const isDmTarget = targetAddress.endsWith(":@me");
@@ -1250,13 +1499,23 @@ export class DeliveryService {
             let weixinContextToken: string | null =
               claim.weixin_context_token ?? null;
             let effectiveRecipientId = recipientPlatformUserId;
+            const effectiveSignal =
+              options.signal && signal
+                ? AbortSignal.any([options.signal, signal])
+                : (options.signal ?? signal);
+            if (effectiveSignal?.aborted) {
+              throw new ChannelDeliveryError("Delivery aborted before send", {
+                outcome: "failed",
+                code: "unavailable",
+              });
+            }
             if (platformStr === "weixin") {
               weixinPreflight = await this.runWeixinPreflight(
                 options.deliveryKey,
                 effectiveWeixinAttempt,
                 i,
                 weixinPreflightBudget!,
-                signal,
+                effectiveSignal,
                 claim.weixin_account_id ?? null,
               );
               attachAccount(weixinPreflight.account_id);
@@ -1265,7 +1524,7 @@ export class DeliveryService {
                   "Gateway lease lost before Weixin text send",
                 );
               }
-              if (signal?.aborted) {
+              if (effectiveSignal?.aborted) {
                 throw new ChannelDeliveryError("Weixin text send aborted", {
                   outcome: "failed",
                   code: "unavailable",
@@ -2124,6 +2383,7 @@ export class DeliveryService {
         status,
         reason,
       })),
+      ...(fallbackNoticeDelivered ? { channel_fallback_notice_delivered: true } : {}),
     };
 
     const recordedErrorCode =
@@ -2192,6 +2452,7 @@ export class DeliveryService {
 
   private async claimDeliveryWith503Retry(
     req: I6AuthorizeAndClaimRequest,
+    externalSignal?: AbortSignal,
   ): Promise<I6AuthorizeAndClaimResponse> {
     // R5 #5 (Codex Medium #7): In-delivery I-6 503 retry applies ONLY to Weixin;
     // Feishu and Discord keep original fail-immediately behavior on 503.
@@ -2200,7 +2461,9 @@ export class DeliveryService {
       (typeof req.target === "string" &&
         req.target.trim().toLowerCase().startsWith("weixin:"));
     const maxAttempts = isWeixinTarget ? this.claim503MaxAttempts : 1;
-    const signal = this.retryAbortController.signal;
+    const signal = externalSignal
+      ? AbortSignal.any([externalSignal, this.retryAbortController.signal])
+      : this.retryAbortController.signal;
     let delayMs = DELIVERY_CLAIM_503_INITIAL_DELAY_MS;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       if (this.leaseLost) {
@@ -2218,7 +2481,7 @@ export class DeliveryService {
       try {
         return await this.backend.authorizeAndClaimDelivery(
           req,
-          isWeixinTarget ? { signal } : undefined,
+          isWeixinTarget || externalSignal ? { signal } : undefined,
         );
       } catch (err) {
         if (isStaleGatewayEpochError(err) || this.leaseLost) {

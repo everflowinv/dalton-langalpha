@@ -778,6 +778,38 @@ export function extractDeliverableTextFromEvents(
   return acc.result();
 }
 
+export const CHANNEL_FALLBACK_NOTICE_KEY_PREFIX = "notice:model_fallback:";
+
+export function isChannelFallbackNoticeDeliveryKey(
+  deliveryKey: string | null | undefined,
+): boolean {
+  return (
+    typeof deliveryKey === "string" &&
+    deliveryKey.startsWith(CHANNEL_FALLBACK_NOTICE_KEY_PREFIX)
+  );
+}
+
+export function buildChannelFallbackNoticeDeliveryKey(params: {
+  threadId?: string | null;
+  turnId?: string | null;
+  fallbackModel?: string | null;
+  notice?: string | null;
+}): string | null {
+  const cleanModel = (params.fallbackModel ?? "").trim().replace(/:/g, "_");
+  const cleanNotice = (params.notice ?? "").trim();
+  const modelKey =
+    cleanModel ||
+    (cleanNotice
+      ? createHash("sha256").update(cleanNotice, "utf8").digest("hex").slice(0, 16)
+      : "");
+  if (!modelKey) {
+    return null;
+  }
+  const cleanThread = (params.threadId ?? "").trim().replace(/:/g, "_") || "unknown";
+  const cleanTurn = (params.turnId ?? "").trim() || "unknown";
+  return `${CHANNEL_FALLBACK_NOTICE_KEY_PREFIX}${cleanThread}:${cleanTurn}:${modelKey}`;
+}
+
 export function resolveChannelFallbackText(params: {
   extractedText: string;
   sawBusinessToolCall: boolean;

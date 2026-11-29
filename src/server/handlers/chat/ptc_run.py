@@ -238,6 +238,7 @@ async def astream_ptc_workflow(
     config=None,
     dispatched: bool = False,
     from_server: bool = False,
+    service_token_verified: bool = False,  # DALTON-HOOK(quota-exhaustion)
     steerable: bool = True,
     run_metadata: dict | None = None,
     extra_configurable: dict | None = None,
@@ -593,6 +594,7 @@ async def astream_ptc_workflow(
                         config, run_metadata = await resolve_ptc_turn_llm_config(
                             setup.agent_config, user_id, request, is_byok=is_byok, thread_id=thread_id,
                             workspace_id=workspace_id, identity=identity, role=route.role, run_metadata=run_metadata,
+                            service_token_verified=service_token_verified,  # DALTON-HOOK(quota-exhaustion)
                         )
 
                 # Persist query start
@@ -1389,12 +1391,20 @@ async def astream_ptc_workflow(
             thread_id, meta=prior_thread
         )
 
+        # DALTON-HOOK(quota-exhaustion): forward per-turn channel quota fallback controller for send_message & finalization
+        _channel_quota_fallback = getattr(config, "_dalton_channel_quota_fallback", None)
+
         # DALTON-HOOK(colleague-dispatch): stamp turn_admitted_workspace_id and workspace_owner_id in configurable
         extra_configurable = {
             **(extra_configurable or {}),
             "turn_admitted_workspace_id": workspace_id,
             "workspace_owner_id": workspace_owner_id,
             "origin_channel": origin_channel,
+            **(
+                {"dalton_channel_quota_fallback": _channel_quota_fallback}
+                if _channel_quota_fallback is not None
+                else {}
+            ),
             **({"tail_turn_no_new_work": True} if tail_turn_no_new_work else {}),
             **(
                 {"has_personal_integration_data": True}
@@ -1600,6 +1610,12 @@ async def astream_ptc_workflow(
                 "artifact_hook": capture_artifacts,
                 # DALTON-HOOK(channel-deliverables): pass per-run deliverable recorder to finalization
                 "deliverable_recorder": deliverable_recorder,
+                # DALTON-HOOK(quota-exhaustion): pass per-turn channel quota fallback controller to finalization
+                **(
+                    {"channel_quota_fallback": _channel_quota_fallback}
+                    if _channel_quota_fallback is not None
+                    else {}
+                ),
             },
             completion_callback=on_background_workflow_complete,
             graph=ptc_graph,
