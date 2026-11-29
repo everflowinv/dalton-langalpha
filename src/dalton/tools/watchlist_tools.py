@@ -352,7 +352,7 @@ def build_watchlist_tools() -> list[BaseTool]:
 
         # Re-verify private thread state after async market fetches before emitting personal roster
         try:
-            await verify_personal_watchlist_session(config)
+            await verify_personal_watchlist_session(config, mark_turn=False)
         except WatchlistPrivateSessionDeniedError as exc:
             return _denied_error_json(exc)
         except Exception as exc:
@@ -437,7 +437,9 @@ def build_watchlist_tools() -> list[BaseTool]:
         """
         try:
             # 1. Fail-closed config check BEFORE any AST work or DB acquisition
-            pre_uid, _pre_tid = await precheck_private_watchlist_config(config)
+            pre_uid, _pre_tid = await precheck_private_watchlist_config(
+                config, check_outbound=False
+            )
             # 2. Structural & AST pre-check BEFORE acquiring a DB connection
             clean_slug = validate_slug(slug)
             validate_label(label)

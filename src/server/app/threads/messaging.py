@@ -1778,6 +1778,14 @@ async def replay_thread_messages(
             request, rows, replay_lines, thread_id=thread_id, viewer_id=x_user_id, page=page
         )
 
+        # DALTON-HOOK(watchlist): redact personal watchlist tool events & marked turn bodies for non-owner readers
+        if is_non_owner_reader or rows.owner_id != x_user_id:
+            from src.dalton.watchlist.privacy import redact_non_owner_watchlist_replay_lines
+
+            replay_lines = redact_non_owner_watchlist_replay_lines(
+                replay_lines, rows=rows, page=page
+            )
+
         async def event_generator():
             seq = 0
             if paged:

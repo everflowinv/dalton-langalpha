@@ -7,6 +7,7 @@ rule cannot live in the client once the payload has already left.
 
 from __future__ import annotations
 
+from collections.abc import Iterable  # DALTON-HOOK(watchlist)
 import json
 import re
 from typing import Any, Literal
@@ -259,6 +260,27 @@ def _without_user_id_pairs(text: str) -> str:
     return _USER_ID_PAIR_LAST.sub("", _USER_ID_PAIR_FIRST.sub("", text))
 
 
+# DALTON-HOOK(watchlist): detect turns invoking personal watchlist tools for whole-turn assistant body replacement
+def _watchlist_tool_turns(events: list[dict[str, Any]]) -> set[int]:
+    turns: set[int] = set()
+    last_turn: int | None = None
+    for item in events:
+        data = item.get("data")
+        if not isinstance(data, dict):
+            continue
+        raw_ti = data.get("turn_index")
+        if isinstance(raw_ti, int) and not isinstance(raw_ti, bool):
+            last_turn = raw_ti
+        elif isinstance(raw_ti, str) and raw_ti.strip().isdigit():
+            last_turn = int(raw_ti.strip())
+        if item.get("event") == "tool_calls" and isinstance(data.get("tool_calls"), list):
+            for call in data["tool_calls"]:
+                if isinstance(call, dict) and call.get("name") in _PERSONAL_WATCHLIST_TOOL_NAMES:
+                    if last_turn is not None:
+                        turns.add(last_turn)
+    return turns
+
+
 class ShareRedaction:
     """One shared thread's queries and replayed events as a viewer may read them.
 
@@ -267,7 +289,13 @@ class ShareRedaction:
     event has passed. One instance serves one replay.
     """
 
-    def __init__(self, events: list[dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        events: list[dict[str, Any]],
+        *,
+        # DALTON-HOOK(watchlist): optional server-marked personal watchlist turns for whole-turn assistant replacement
+        watchlist_turns: Iterable[int] | None = None,
+    ) -> None:
         self._order_calls = _order_call_ids(events)
         self._cleared_calls = _cleared_call_ids(events)
         # The latest kind each call id was made as, None once a result has
@@ -275,6 +303,14 @@ class ShareRedaction:
         # repeat later, so this follows the stream rather than reading the
         # thread up front.
         self._call_names: dict[str, str | None] = {}
+        # DALTON-HOOK(watchlist): server-marked personal watchlist turns & once-per-turn replacement guard
+        self._watchlist_turns: set[int] = {
+            int(t)
+            for t in (watchlist_turns or ())
+            if isinstance(t, int) and not isinstance(t, bool)
+        } | _watchlist_tool_turns(events)
+        self._watchlist_notice_emitted: set[int] = set()
+        self._last_turn_index: int | None = None
 
     def query(self, q: dict[str, Any]) -> tuple[Any, Any]:
         """A query row's text and metadata, less what a viewer must not read.
@@ -340,6 +376,36 @@ class ShareRedaction:
             data.pop("error", None)
         if event_type == "fork_divider":
             data = _anonymous_divider(data)
+        # DALTON-HOOK(watchlist): replace entire assistant body on server-marked personal watchlist turns
+        raw_ti = data.get("turn_index")
+        turn_index: int | None
+        if isinstance(raw_ti, int) and not isinstance(raw_ti, bool):
+            turn_index = raw_ti
+            self._last_turn_index = raw_ti
+        elif isinstance(raw_ti, str) and raw_ti.strip().isdigit():
+            turn_index = int(raw_ti.strip())
+            self._last_turn_index = turn_index
+        else:
+            turn_index = self._last_turn_index
+        if turn_index is not None and turn_index in self._watchlist_turns:
+            if event_type == "message_chunk" and data.get("role") in (None, "assistant"):
+                if turn_index in self._watchlist_notice_emitted:
+                    return None
+                self._watchlist_notice_emitted.add(turn_index)
+                from src.dalton.watchlist.privacy import PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE
+
+                return {
+                    "turn_index": turn_index,
+                    "agent": "main",
+                    "id": data.get("id") or f"redacted-watchlist-{turn_index}",
+                    "role": "assistant",
+                    "content": PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE,
+                    "content_type": "text",
+                    "finish_reason": "stop",
+                    "phase": "final_answer",
+                }
+            if event_type == "artifact":
+                return None
         if event_type == "tool_calls":
             self._tool_calls(data)
         elif event_type == "tool_call_result":

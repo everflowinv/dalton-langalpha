@@ -309,10 +309,16 @@ async def _persist_run_outbound_blocked_db(
         return False
 
 
-async def _fetch_run_outbound_blocked_db(run_id: str) -> bool:
+async def _fetch_run_outbound_blocked_db(
+    run_id: str,
+    *,
+    conn: Any = None,
+) -> bool:
     """Read ``colleague_outbound_blocked`` from ``conversation_responses.metadata``.
 
     Fails closed (returns True) when reading Postgres fails for a valid run UUID.
+    When ``conn`` is supplied, executes on the caller's held connection/transaction
+    instead of checking out a second pool connection.
     """
     cleaned = str(run_id or "").strip()
     if not cleaned:
@@ -321,7 +327,7 @@ async def _fetch_run_outbound_blocked_db(run_id: str) -> bool:
     if uid is None:
         return False
     try:
-        async with get_db_connection() as conn:
+        if conn is not None:
             async with conn.cursor() as cur:
                 await cur.execute(
                     """
@@ -332,6 +338,18 @@ async def _fetch_run_outbound_blocked_db(run_id: str) -> bool:
                     (uid,),
                 )
                 row = await cur.fetchone()
+        else:
+            async with get_db_connection() as db_conn:
+                async with db_conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        SELECT metadata
+                        FROM conversation_responses
+                        WHERE conversation_response_id = %s
+                        """,
+                        (uid,),
+                    )
+                    row = await cur.fetchone()
     except Exception as exc:
         logger.warning(
             "[colleague_outbound_guard] Failed to read %s for run %s; failing closed: %s",
@@ -389,6 +407,7 @@ async def is_run_outbound_blocked(
     config: Mapping[str, Any] | None,
     *,
     role: str | None = None,
+    conn: Any = None,
 ) -> bool:
     """Return True iff the current turn is an outbound-blocked analyst turn.
 
@@ -410,7 +429,7 @@ async def is_run_outbound_blocked(
     if run_id:
         if run_id in _BLOCKED_RUN_IDS:
             return True
-        if await _fetch_run_outbound_blocked_db(run_id):
+        if await _fetch_run_outbound_blocked_db(run_id, conn=conn):
             return True
     return False
 

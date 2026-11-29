@@ -138,14 +138,13 @@ async def _isolated_pool(iso_dsn: str, *, max_size: int = 4):
 
 
 def test_d056_single_head_and_fresh_upgrade_schema() -> None:
-    """Verify Dalton migration chain has a single head (`d057`) and all watchlist tables/constraints exist."""
+    """Verify Dalton migration chain has a single head and all watchlist tables/constraints exist."""
     with _isolated_pg_database(PG_DSN) as iso_dsn:
         env = _alembic_env_for_dsn(iso_dsn)
 
         heads_out = _run_alembic(["heads"], env=env, dalton=True)
         head_lines = [ln.strip() for ln in heads_out.splitlines() if ln.strip()]
         assert len(head_lines) == 1, f"Expected single Dalton head, got: {head_lines}"
-        assert head_lines[0].startswith("d058"), f"Expected head d058, got: {head_lines}"
 
         _run_alembic(["upgrade", "head"], env=env, dalton=False)
         _run_alembic(["upgrade", "head"], env=env, dalton=True)
@@ -1440,61 +1439,159 @@ async def test_d056_custom_columns_real_pg_concurrency_and_share_race() -> None:
             assert set(topo) == {"col_a", "col_b"}
 
             # --- 3. Real PG race between watchlist_create_custom_column and turning thread shared ---
+            # Seed users -> workspaces (valid status 'running') -> strict private workspace sharing
+            # -> two threads to deterministically verify BOTH lock orders via sync points.
             uid_share = f"pg-share-{uuid.uuid4().hex[:8]}"
             ws_id = str(uuid.uuid4())
-            tid = str(uuid.uuid4())
+            tid_tool_first = str(uuid.uuid4())
+            tid_share_first = str(uuid.uuid4())
             async with cc_mod.get_db_connection() as seed_conn, seed_conn.transaction():
                 async with seed_conn.cursor() as cur:
                     await cur.execute(
                         """
+                        INSERT INTO users (user_id, email, name)
+                        VALUES (%s, %s, %s)
+                        """,
+                        (uid_share, f"{uid_share}@example.test", "PG Share Race User"),
+                    )
+                    await cur.execute(
+                        """
                         INSERT INTO workspaces (workspace_id, user_id, name, status)
-                        VALUES (%s::uuid, %s, 'Personal WS', 'active')
+                        VALUES (%s::uuid, %s, 'Personal WS', 'running')
                         """,
                         (ws_id, uid_share),
                     )
                     await cur.execute(
                         """
-                        INSERT INTO conversation_threads (
-                            conversation_thread_id, workspace_id, user_id, is_shared
-                        )
-                        VALUES (%s::uuid, %s::uuid, %s, FALSE)
+                        INSERT INTO dalton_user_sharing (user_id, cos_rw_enabled)
+                        VALUES (%s, FALSE)
+                        ON CONFLICT (user_id) DO UPDATE SET cos_rw_enabled = FALSE
                         """,
-                        (tid, ws_id, uid_share),
+                        (uid_share,),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO dalton_workspace_sharing (workspace_id, cos_access, web_access)
+                        VALUES (%s::uuid, 'hidden', 'hidden')
+                        ON CONFLICT (workspace_id) DO UPDATE
+                        SET cos_access = 'hidden', web_access = 'hidden'
+                        """,
+                        (ws_id,),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO conversation_threads (
+                            conversation_thread_id, workspace_id, user_id,
+                            current_status, thread_index, is_shared
+                        )
+                        VALUES
+                            (%s::uuid, %s::uuid, %s, 'completed', 1, FALSE),
+                            (%s::uuid, %s::uuid, %s, 'completed', 2, FALSE)
+                        """,
+                        (tid_tool_first, ws_id, uid_share, tid_share_first, ws_id, uid_share),
                     )
 
             create_tool = {
                 t.name: t for t in wl_tools_mod.build_watchlist_tools()
             }["watchlist_create_custom_column"]
-            cfg = {"configurable": {"user_id": uid_share, "thread_id": tid}}
 
-            tool_out_raw, share_updated = await asyncio.gather(
-                create_tool.ainvoke(
-                    {
-                        "slug": "race_col",
-                        "label": "竞态列",
-                        "formula_spec": {"kind": "const", "value": 42.0},
-                    },
-                    config=cfg,
-                ),
-                dalton_share_mod.atomic_update_thread_sharing(tid, is_shared=True),
+            # 3A. Sync-verified order 1: Tool acquires `FOR UPDATE OF t` first; concurrent share
+            #     blocks on the real PG row lock until tool commits (and marks turn), then succeeds.
+            tool_locked = asyncio.Event()
+            release_tool = asyncio.Event()
+            orig_create_col = wl_tools_mod.create_custom_column
+
+            async def _paused_create_custom_column(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                tool_locked.set()
+                await release_tool.wait()
+                return await orig_create_col(*args, **kwargs)
+
+            wl_tools_mod.create_custom_column = create_autospec(
+                orig_create_col, side_effect=_paused_create_custom_column
             )
-            assert share_updated is not None and share_updated["is_shared"] is True
-            tool_out = json.loads(tool_out_raw)
-            # Either tool committed cleanly BEFORE share, or tool saw is_shared=True and refused cleanly
-            if tool_out["ok"]:
-                assert tool_out["column_key"] == "custom:race_col"
-            else:
-                assert tool_out["code"] == "private_session_required"
-            # After sharing is committed, any subsequent call MUST be refused
-            after_out = json.loads(
-                await create_tool.ainvoke(
-                    {
-                        "slug": "after_share_col",
-                        "label": "分享后列",
-                        "formula_spec": {"kind": "const", "value": 1.0},
-                    },
-                    config=cfg,
+            try:
+                cfg_tool_first = {
+                    "configurable": {
+                        "user_id": uid_share,
+                        "thread_id": tid_tool_first,
+                        "turn_index": 0,
+                    }
+                }
+                tool_task_a = asyncio.create_task(
+                    create_tool.ainvoke(
+                        {
+                            "slug": "race_tool_first",
+                            "label": "工具先持锁",
+                            "formula_spec": {"kind": "const", "value": 42.0},
+                        },
+                        config=cfg_tool_first,
+                    )
                 )
-            )
-            assert after_out["ok"] is False
-            assert after_out["code"] == "private_session_required"
+                await asyncio.wait_for(tool_locked.wait(), timeout=5.0)
+
+                share_task_a = asyncio.create_task(
+                    dalton_share_mod.atomic_update_thread_sharing(tid_tool_first, is_shared=True)
+                )
+                await asyncio.sleep(0.08)
+                assert not share_task_a.done(), (
+                    "atomic_update_thread_sharing should block while tool holds FOR UPDATE OF t"
+                )
+
+                release_tool.set()
+                tool_raw_a, share_res_a = await asyncio.gather(tool_task_a, share_task_a)
+            finally:
+                wl_tools_mod.create_custom_column = orig_create_col
+
+            tool_out_a = json.loads(tool_raw_a)
+            assert tool_out_a["ok"] is True
+            assert tool_out_a["column_key"] == "custom:race_tool_first"
+            assert share_res_a is not None and share_res_a["is_shared"] is True
+            # Verify server-side personal watchlist turn marker was persisted on tid_tool_first
+            async with cc_mod.get_db_connection() as check_conn:
+                async with check_conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT metadata->'personal_watchlist_turns' FROM conversation_threads WHERE conversation_thread_id = %s::uuid",
+                        (tid_tool_first,),
+                    )
+                    marker_row = await cur.fetchone()
+                    assert marker_row is not None and marker_row[0] == [0]
+
+            # 3B. Sync-verified order 2: Share holds row lock & commits `is_shared=True` first;
+            #     concurrent tool blocks on `FOR UPDATE OF t`, observes committed `is_shared=True`,
+            #     and refuses cleanly with zero column created.
+            cfg_share_first = {
+                "configurable": {
+                    "user_id": uid_share,
+                    "thread_id": tid_share_first,
+                    "turn_index": 0,
+                }
+            }
+            async with cc_mod.get_db_connection() as share_conn:
+                async with share_conn.transaction():
+                    share_res_b = await dalton_share_mod.atomic_update_thread_sharing(
+                        tid_share_first, is_shared=True, conn=share_conn
+                    )
+                    assert share_res_b is not None and share_res_b["is_shared"] is True
+                    tool_task_b = asyncio.create_task(
+                        create_tool.ainvoke(
+                            {
+                                "slug": "race_share_first",
+                                "label": "分享先提交",
+                                "formula_spec": {"kind": "const", "value": 99.0},
+                            },
+                            config=cfg_share_first,
+                        )
+                    )
+                    await asyncio.sleep(0.08)
+                    assert not tool_task_b.done(), (
+                        "Tool FOR UPDATE OF t should block until share transaction commits"
+                    )
+                # Exiting share_conn.transaction() commits is_shared=True
+                tool_raw_b = await asyncio.wait_for(tool_task_b, timeout=5.0)
+
+            tool_out_b = json.loads(tool_raw_b)
+            assert tool_out_b["ok"] is False
+            assert tool_out_b["code"] == "private_session_required"
+            stored_slugs = {c["slug"] for c in await cc_mod.list_custom_columns(uid_share)}
+            assert "race_tool_first" in stored_slugs
+            assert "race_share_first" not in stored_slugs

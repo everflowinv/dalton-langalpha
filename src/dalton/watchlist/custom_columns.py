@@ -197,16 +197,25 @@ def _cache_get(cache_key: str, now_m: float) -> float | None:
         return val
 
 
-def _cache_put_many(entries: Mapping[str, float], now_m: float) -> None:
+def _cache_put_many(
+    entries: Mapping[str, float],
+    now_m: float | None = None,
+    *,
+    deadline: float | None = None,
+) -> None:
     if not entries:
         return
     with _CUSTOM_COL_CACHE_LOCK:
-        _evict_expired_cache_entries_locked(now_m)
+        locked_now = time.monotonic()
+        if deadline is not None and locked_now > deadline:
+            raise CustomColumnTimeoutError()
+        eff_now = locked_now if now_m is None else now_m
+        _evict_expired_cache_entries_locked(eff_now)
         for k, v in entries.items():
-            _CUSTOM_COL_VALUE_CACHE[k] = (now_m, v)
+            _CUSTOM_COL_VALUE_CACHE[k] = (eff_now, v)
             _CUSTOM_COL_VALUE_CACHE.move_to_end(k)
         if len(_CUSTOM_COL_VALUE_CACHE) > CUSTOM_COL_CACHE_MAX_ENTRIES:
-            _evict_expired_cache_entries_locked(now_m)
+            _evict_expired_cache_entries_locked(eff_now)
             while len(_CUSTOM_COL_VALUE_CACHE) > CUSTOM_COL_CACHE_MAX_ENTRIES:
                 _CUSTOM_COL_VALUE_CACHE.popitem(last=False)
 
@@ -738,29 +747,56 @@ def preload_symbol_timezones(symbols: Sequence[str]) -> dict[str, ZoneInfo]:
     return out
 
 
-def _quick_bar_tag(
+def _bars_history_version(
     bars: Sequence[Mapping[str, Any]],
     *,
     tz: ZoneInfo | None = None,
     symbol: str | None = None,
-) -> tuple[str, int, str]:
-    """O(1) extraction of `(bar_date_iso, bounded_len, last_close_tag)` for cache input versioning."""
+    deadline: float | None = None,
+) -> str | None:
+    """Compute a deterministic content fingerprint across the full bounded daily bar history.
+
+    Covers every bar's date, close, high, low, and volume in canonical sorted-date order
+    (matching ``_parse_bar_series``). Returns ``None`` when the series is empty or any valid
+    bar lacks a reliable date, signalling callers to bypass the cache rather than key on
+    incomplete input versions.
+    """
+    if deadline is not None and time.monotonic() > deadline:
+        raise CustomColumnTimeoutError()
     if not bars:
-        return "none", 0, "none"
+        return None
     eff_tz = tz if tz is not None else exchange_timezone_for_symbol(symbol)
-    bounded_len = min(len(bars), MAX_BARS_PER_SERIES)
-    scanned = 0
-    for bar in reversed(bars):
-        scanned += 1
-        if scanned > 32:
-            break
+    bounded = bars[-MAX_BARS_PER_SERIES:] if len(bars) > MAX_BARS_PER_SERIES else bars
+    by_dt: dict[date, tuple[float, float, float, float | None]] = {}
+    for idx, bar in enumerate(bounded):
+        if deadline is not None and (idx & 0xFF) == 0 and time.monotonic() > deadline:
+            raise CustomColumnTimeoutError()
         c = _bar_close(bar)
         if c is None or c <= 0:
             continue
         dt = _bar_date(bar, tz=eff_tz)
-        date_tag = dt.isoformat() if dt is not None else f"len{bounded_len}"
-        return date_tag, bounded_len, f"{c:.6f}"
-    return "none", bounded_len, "none"
+        if dt is None:
+            return None
+        h = _bar_high(bar)
+        lo = _bar_low(bar)
+        v = _bar_volume(bar)
+        by_dt[dt] = (
+            c,
+            h if (h is not None and h > 0) else c,
+            lo if (lo is not None and lo > 0) else c,
+            v if (v is not None and v >= 0) else None,
+        )
+    if not by_dt:
+        return None
+    sorted_dates = sorted(by_dt.keys())
+    digest = hashlib.blake2b(digest_size=12)
+    for idx, dt in enumerate(sorted_dates):
+        if deadline is not None and (idx & 0xFF) == 0 and time.monotonic() > deadline:
+            raise CustomColumnTimeoutError()
+        c, h_eff, lo_eff, v_eff = by_dt[dt]
+        v_str = f"{v_eff:.6f}" if v_eff is not None else ""
+        digest.update(f"{dt.isoformat()}|{c:.6f}|{h_eff:.6f}|{lo_eff:.6f}|{v_str};".encode("ascii"))
+    return f"{sorted_dates[-1].isoformat()}:{len(sorted_dates)}:{digest.hexdigest()}"
 
 
 def _quote_input_version(metrics: Mapping[str, Any]) -> str:
@@ -1330,6 +1366,7 @@ class CustomColumnEngine:
         provider_name: str = "default",
         price_treatment: str = "split_adjusted",
         timeout_seconds: float = MAX_EVAL_TIMEOUT_SECONDS,
+        deadline: float | None = None,
         use_cache: bool = True,
         preloaded_cache: Mapping[str, float] | None = None,
     ) -> dict[str, dict[str, float | None]]:
@@ -1341,11 +1378,25 @@ class CustomColumnEngine:
           ``decimals`` rounding is applied strictly at output time.
         - Formulas referencing live-price or valuation built-ins bypass cache and
           synthesize live in memory.
-        - Cache writes are staged and published ONLY after a final deadline check passes.
+        - Cache keys propagate transitive market input versions (daily bar history &
+          benchmarks) along the dependency DAG; formulas whose market inputs cannot be
+          reliably versioned skip the cache.
+        - Cache writes are staged and published ONLY after re-checking ``deadline``
+          inside ``_CUSTOM_COL_CACHE_LOCK``.
         Raises:
             CustomColumnValidationError: on >500 symbols, invalid AST, cycle, or foreign/unowned column.
-            CustomColumnTimeoutError: if wall-clock evaluation exceeds ``timeout_seconds`` (capped at 2.0s).
+            CustomColumnTimeoutError: if wall-clock evaluation exceeds ``timeout_seconds`` (capped at 2.0s)
+                or an explicit caller-supplied ``deadline``.
         """
+        effective_timeout = min(max(0.001, float(timeout_seconds)), MAX_EVAL_TIMEOUT_SECONDS)
+        now_entry = time.monotonic()
+        computed_deadline = now_entry + effective_timeout
+        eff_deadline = (
+            computed_deadline if deadline is None else min(float(deadline), computed_deadline)
+        )
+        if now_entry > eff_deadline:
+            raise CustomColumnTimeoutError()
+
         uid = str(user_id or "").strip()
         if not uid:
             raise CustomColumnValidationError("invalid_user", "user_id 不能为空。")
@@ -1361,9 +1412,6 @@ class CustomColumnEngine:
         if not columns or not deduped_symbols:
             return {sym: {} for sym in deduped_symbols}
 
-        effective_timeout = min(max(0.001, float(timeout_seconds)), MAX_EVAL_TIMEOUT_SECONDS)
-        deadline = time.monotonic() + effective_timeout
-
         # Validate strict ownership, ASTs, and DAG topological order
         parsed_by_slug: dict[str, ParsedFormulaSpec] = {}
         meta_by_slug: dict[str, Mapping[str, Any]] = {}
@@ -1372,7 +1420,7 @@ class CustomColumnEngine:
         long_benchmarks: set[str] = set()
 
         for col in columns:
-            if time.monotonic() > deadline:
+            if time.monotonic() > eff_deadline:
                 raise CustomColumnTimeoutError()
             col_uid = str(col.get("user_id") or "").strip()
             if not col_uid or col_uid != uid:
@@ -1397,10 +1445,15 @@ class CustomColumnEngine:
 
         topo_order = detect_dag_and_toposort(deps_graph)
 
-        # Compute transitive effective_spec_hash (including dependent formulas AND decimals)
-        # and transitive cacheability (live-price / valuation refs are never cached).
+        # Compute transitive effective_spec_hash (including dependent formulas AND decimals),
+        # transitive cacheability (live-price / valuation refs are never cached), and
+        # transitive market input dependencies (std/long symbol bars + std/long benchmarks).
         effective_hash_by_slug: dict[str, str] = {}
         cacheable_by_slug: dict[str, bool] = {}
+        uses_std_bars_by_slug: dict[str, bool] = {}
+        uses_long_bars_by_slug: dict[str, bool] = {}
+        eff_std_bench_by_slug: dict[str, tuple[str, ...]] = {}
+        eff_long_bench_by_slug: dict[str, tuple[str, ...]] = {}
         for slug in topo_order:
             p = parsed_by_slug[slug]
             has_live_or_val = any(
@@ -1408,6 +1461,22 @@ class CustomColumnEngine:
             )
             deps_cacheable = all(cacheable_by_slug.get(dep, False) for dep in p.custom_refs)
             cacheable_by_slug[slug] = (not has_live_or_val) and deps_cacheable
+
+            own_long = p.max_window_days > STANDARD_WINDOW_MAX_DAYS
+            own_std = 0 < p.max_window_days <= STANDARD_WINDOW_MAX_DAYS
+            uses_std_bars_by_slug[slug] = own_std or any(
+                uses_std_bars_by_slug.get(dep, False) for dep in p.custom_refs
+            )
+            uses_long_bars_by_slug[slug] = own_long or any(
+                uses_long_bars_by_slug.get(dep, False) for dep in p.custom_refs
+            )
+            std_b_set = set(p.benchmarks) if (p.benchmarks and not own_long) else set()
+            long_b_set = set(p.benchmarks) if (p.benchmarks and own_long) else set()
+            for dep in p.custom_refs:
+                std_b_set.update(eff_std_bench_by_slug.get(dep, ()))
+                long_b_set.update(eff_long_bench_by_slug.get(dep, ()))
+            eff_std_bench_by_slug[slug] = tuple(sorted(std_b_set))
+            eff_long_bench_by_slug[slug] = tuple(sorted(long_b_set))
 
             if not p.custom_refs:
                 effective_hash_by_slug[slug] = p.spec_hash
@@ -1427,12 +1496,15 @@ class CustomColumnEngine:
                 )
                 effective_hash_by_slug[slug] = hashlib.sha256(combo.encode("utf-8")).hexdigest()
 
+        any_uses_std_bars = any(uses_std_bars_by_slug.values())
+        any_uses_long_bars = any(uses_long_bars_by_slug.values())
+
         tz_map = tz_by_symbol or {}
 
         def _tz_for(s: str) -> ZoneInfo:
             return tz_map.get(s) or exchange_timezone_for_symbol(s)
 
-        # Prepare standard and long-window benchmark bar lookup tables (O(1) version tags; lazy parse)
+        # Prepare standard and long-window benchmark bar lookup tables (full bounded history version; lazy parse)
         all_bench_std = benchmark_bars or {}
         all_bench_long = long_benchmark_bars if long_benchmark_bars is not None else all_bench_std
         long_bars_src = long_bars_by_symbol if long_bars_by_symbol is not None else bars_by_symbol
@@ -1443,24 +1515,25 @@ class CustomColumnEngine:
             fallback_sym_map: Mapping[str, Sequence[Mapping[str, Any]]],
         ) -> tuple[
             dict[str, Sequence[Mapping[str, Any]]],
-            dict[str, str],
+            dict[str, str | None],
             dict[str, _ParsedBarSeries],
         ]:
             raw_map: dict[str, Sequence[Mapping[str, Any]]] = {}
-            tag_map: dict[str, str] = {}
+            tag_map: dict[str, str | None] = {}
             parsed_map: dict[str, _ParsedBarSeries] = {}
             for b_sym in sorted(bench_syms):
-                if time.monotonic() > deadline:
+                if time.monotonic() > eff_deadline:
                     raise CustomColumnTimeoutError()
                 raw_b = primary_bench_map.get(b_sym)
                 if raw_b is None:
                     raw_b = fallback_sym_map.get(b_sym)
                 if raw_b:
                     raw_map[b_sym] = raw_b
-                    b_dt, b_len, b_cls = _quick_bar_tag(raw_b, tz=_tz_for(b_sym), symbol=b_sym)
-                    tag_map[b_sym] = f"{b_dt}:{b_len}:{b_cls}"
+                    tag_map[b_sym] = _bars_history_version(
+                        raw_b, tz=_tz_for(b_sym), symbol=b_sym, deadline=eff_deadline
+                    )
                 else:
-                    tag_map[b_sym] = "none"
+                    tag_map[b_sym] = None
             return raw_map, tag_map, parsed_map
 
         std_bench_raw, std_bench_tags, std_bench_parsed = _build_bench_state(
@@ -1482,7 +1555,7 @@ class CustomColumnEngine:
                         raw_m[b_sym],
                         symbol=b_sym,
                         tz=_tz_for(b_sym),
-                        deadline=deadline,
+                        deadline=eff_deadline,
                     )
             return parsed_m
 
@@ -1492,7 +1565,7 @@ class CustomColumnEngine:
         pending_cache_writes: dict[str, float] = {}
 
         for sym in deduped_symbols:
-            if time.monotonic() > deadline:
+            if time.monotonic() > eff_deadline:
                 raise CustomColumnTimeoutError()
 
             sym_metrics = metrics_map.get(sym) or {}
@@ -1502,15 +1575,24 @@ class CustomColumnEngine:
 
             sym_tz = _tz_for(sym)
             std_raw_bars = bars_by_symbol.get(sym) or ()
-            std_bar_date, std_bar_len, std_bar_close = _quick_bar_tag(
-                std_raw_bars, tz=sym_tz, symbol=sym
-            )
             long_raw_bars = long_bars_src.get(sym) or ()
-            long_bar_date, long_bar_len, long_bar_close = (
-                (std_bar_date, std_bar_len, std_bar_close)
-                if long_raw_bars is std_raw_bars
-                else _quick_bar_tag(long_raw_bars, tz=sym_tz, symbol=sym)
+            std_bar_ver: str | None = (
+                _bars_history_version(
+                    std_raw_bars, tz=sym_tz, symbol=sym, deadline=eff_deadline
+                )
+                if any_uses_std_bars
+                else None
             )
+            if any_uses_long_bars:
+                long_bar_ver: str | None = (
+                    std_bar_ver
+                    if (long_raw_bars is std_raw_bars and any_uses_std_bars)
+                    else _bars_history_version(
+                        long_raw_bars, tz=sym_tz, symbol=sym, deadline=eff_deadline
+                    )
+                )
+            else:
+                long_bar_ver = None
             quote_ver = _quote_input_version(sym_metrics)
 
             sym_std_series: _ParsedBarSeries | None = None
@@ -1521,45 +1603,74 @@ class CustomColumnEngine:
             sym_out_vals: dict[str, float | None] = {}
 
             for slug in topo_order:
-                if time.monotonic() > deadline:
+                if time.monotonic() > eff_deadline:
                     raise CustomColumnTimeoutError()
                 parsed = parsed_by_slug[slug]
                 col_meta = meta_by_slug[slug]
                 decimals = int(col_meta.get("decimals", 2))
                 use_long = parsed.max_window_days > STANDARD_WINDOW_MAX_DAYS
 
-                eff_bar_date = long_bar_date if use_long else std_bar_date
-                eff_bar_len = long_bar_len if use_long else std_bar_len
-                eff_bar_close = long_bar_close if use_long else std_bar_close
-                b_tag_map = long_bench_tags if use_long else std_bench_tags
-
                 cache_key: str | None = None
-                if use_cache and cacheable_by_slug[slug] and eff_bar_date != "none":
-                    ver_parts = [f"s={eff_bar_date}:{eff_bar_len}:{eff_bar_close}", f"q={quote_ver}"]
-                    if parsed.benchmarks:
-                        b_ver = ",".join(
-                            f"{b}={b_tag_map.get(b, 'none')}" for b in parsed.benchmarks
+                if use_cache and cacheable_by_slug[slug]:
+                    ver_parts: list[str] = []
+                    version_reliable = True
+                    if uses_std_bars_by_slug[slug]:
+                        if std_bar_ver is None:
+                            version_reliable = False
+                        else:
+                            ver_parts.append(f"s={std_bar_ver}")
+                    if version_reliable and uses_long_bars_by_slug[slug]:
+                        if long_bar_ver is None:
+                            version_reliable = False
+                        else:
+                            ver_parts.append(f"ls={long_bar_ver}")
+                    if version_reliable and (
+                        uses_std_bars_by_slug[slug] or uses_long_bars_by_slug[slug]
+                    ):
+                        ver_parts.append(f"q={quote_ver}")
+                    if version_reliable and eff_std_bench_by_slug[slug]:
+                        std_b_parts: list[str] = []
+                        for b in eff_std_bench_by_slug[slug]:
+                            bt = std_bench_tags.get(b)
+                            if bt is None:
+                                version_reliable = False
+                                break
+                            std_b_parts.append(f"{b}={bt}")
+                        if version_reliable:
+                            ver_parts.append(f"b={','.join(std_b_parts)}")
+                    if version_reliable and eff_long_bench_by_slug[slug]:
+                        long_b_parts: list[str] = []
+                        for b in eff_long_bench_by_slug[slug]:
+                            bt = long_bench_tags.get(b)
+                            if bt is None:
+                                version_reliable = False
+                                break
+                            long_b_parts.append(f"{b}={bt}")
+                        if version_reliable:
+                            ver_parts.append(f"lb={','.join(long_b_parts)}")
+
+                    if version_reliable:
+                        input_version = "|".join(ver_parts) if ver_parts else "const"
+                        cache_key = build_custom_column_cache_key(
+                            user_id=uid,
+                            spec_hash=effective_hash_by_slug[slug],
+                            symbol=sym,
+                            provider=provider_name,
+                            price_treatment=price_treatment,
+                            input_version=input_version,
                         )
-                        ver_parts.append(f"b={b_ver}")
-                    input_version = "|".join(ver_parts)
-                    cache_key = build_custom_column_cache_key(
-                        user_id=uid,
-                        spec_hash=effective_hash_by_slug[slug],
-                        symbol=sym,
-                        provider=provider_name,
-                        price_treatment=price_treatment,
-                        input_version=input_version,
-                    )
-                    if preloaded_cache is not None and cache_key in preloaded_cache:
-                        cached_raw = float(preloaded_cache[cache_key])
-                        sym_raw_vals[slug] = cached_raw
-                        sym_out_vals[slug] = round(cached_raw, decimals)
-                        continue
-                    mem_hit = _cache_get(cache_key, now_m)
-                    if mem_hit is not None:
-                        sym_raw_vals[slug] = mem_hit
-                        sym_out_vals[slug] = round(mem_hit, decimals)
-                        continue
+                        if preloaded_cache is not None and cache_key in preloaded_cache:
+                            cached_raw = float(preloaded_cache[cache_key])
+                            sym_raw_vals[slug] = cached_raw
+                            sym_out_vals[slug] = round(cached_raw, decimals)
+                            continue
+                        mem_hit = _cache_get(cache_key, now_m)
+                        if time.monotonic() > eff_deadline:
+                            raise CustomColumnTimeoutError()
+                        if mem_hit is not None:
+                            sym_raw_vals[slug] = mem_hit
+                            sym_out_vals[slug] = round(mem_hit, decimals)
+                            continue
 
                 if use_long:
                     if sym_long_series is None:
@@ -1573,7 +1684,7 @@ class CustomColumnEngine:
                                 latest_price=sym_metrics.get("price"),
                                 day_high=sym_metrics.get("day_high"),
                                 day_low=sym_metrics.get("day_low"),
-                                deadline=deadline,
+                                deadline=eff_deadline,
                             )
                     active_series = sym_long_series
                 else:
@@ -1585,7 +1696,7 @@ class CustomColumnEngine:
                             latest_price=sym_metrics.get("price"),
                             day_high=sym_metrics.get("day_high"),
                             day_low=sym_metrics.get("day_low"),
-                            deadline=deadline,
+                            deadline=eff_deadline,
                         )
                     active_series = sym_std_series
 
@@ -1599,9 +1710,9 @@ class CustomColumnEngine:
                     ),
                     builtin_values=sym_metrics,
                     custom_values=sym_raw_vals,
-                    deadline=deadline,
+                    deadline=eff_deadline,
                 )
-                if time.monotonic() > deadline:
+                if time.monotonic() > eff_deadline:
                     raise CustomColumnTimeoutError()
 
                 if val is not None and math.isfinite(val):
@@ -1615,14 +1726,13 @@ class CustomColumnEngine:
 
             results[sym] = sym_out_vals
 
-        # Final deadline check BEFORE publishing any staged cache entries or returning results
-        if time.monotonic() > deadline:
+        # Final deadline check BEFORE and INSIDE `_CUSTOM_COL_CACHE_LOCK` before publishing results
+        if time.monotonic() > eff_deadline:
             raise CustomColumnTimeoutError()
         if pending_cache_writes:
-            publish_now = time.monotonic()
-            if publish_now > deadline:
-                raise CustomColumnTimeoutError()
-            _cache_put_many(pending_cache_writes, publish_now)
+            _cache_put_many(pending_cache_writes, deadline=eff_deadline)
+        if time.monotonic() > eff_deadline:
+            raise CustomColumnTimeoutError()
 
         return results
 
@@ -1645,7 +1755,10 @@ async def evaluate_custom_columns_async(
     timeout_seconds: float = MAX_EVAL_TIMEOUT_SECONDS,
     use_cache: bool = True,
 ) -> dict[str, dict[str, float | None]]:
-    """Run :meth:`CustomColumnEngine.evaluate_columns` in a worker thread with preloaded timezones."""
+    """Run :meth:`CustomColumnEngine.evaluate_columns` in a worker thread with a shared pre-submission deadline."""
+    effective_timeout = min(max(0.001, float(timeout_seconds)), MAX_EVAL_TIMEOUT_SECONDS)
+    deadline = time.monotonic() + effective_timeout
+
     all_syms: list[str] = list(symbols)
     if benchmark_bars:
         all_syms.extend(benchmark_bars.keys())
@@ -1653,22 +1766,33 @@ async def evaluate_custom_columns_async(
         all_syms.extend(long_benchmark_bars.keys())
     tz_by_symbol = preload_symbol_timezones(all_syms)
 
-    return await asyncio.to_thread(
-        CustomColumnEngine.evaluate_columns,
-        user_id=user_id,
-        columns=columns,
-        symbols=symbols,
-        bars_by_symbol=bars_by_symbol,
-        metrics_by_symbol=metrics_by_symbol,
-        benchmark_bars=benchmark_bars,
-        long_bars_by_symbol=long_bars_by_symbol,
-        long_benchmark_bars=long_benchmark_bars,
-        tz_by_symbol=tz_by_symbol,
-        provider_name=provider_name,
-        price_treatment=price_treatment,
-        timeout_seconds=timeout_seconds,
-        use_cache=use_cache,
-    )
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise CustomColumnTimeoutError()
+
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                CustomColumnEngine.evaluate_columns,
+                user_id=user_id,
+                columns=columns,
+                symbols=symbols,
+                bars_by_symbol=bars_by_symbol,
+                metrics_by_symbol=metrics_by_symbol,
+                benchmark_bars=benchmark_bars,
+                long_bars_by_symbol=long_bars_by_symbol,
+                long_benchmark_bars=long_benchmark_bars,
+                tz_by_symbol=tz_by_symbol,
+                provider_name=provider_name,
+                price_treatment=price_treatment,
+                timeout_seconds=effective_timeout,
+                deadline=deadline,
+                use_cache=use_cache,
+            ),
+            timeout=remaining,
+        )
+    except (TimeoutError, asyncio.TimeoutError) as exc:
+        raise CustomColumnTimeoutError() from exc
 
 
 # ---------------------------------------------------------------------------

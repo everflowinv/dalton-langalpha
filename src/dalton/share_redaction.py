@@ -324,6 +324,7 @@ async def atomic_update_thread_sharing(
     share_permissions: Mapping[str, Any] | None = None,
     shared_at: Any | None = None,
     share_permissions_patch: Mapping[str, Any] | None = None,
+    conn: Any = None,
 ) -> dict[str, Any] | None:
     """Dalton-owned atomic JSONB merge UPDATE for ``conversation_threads`` sharing settings.
 
@@ -335,8 +336,8 @@ async def atomic_update_thread_sharing(
     from src.server.database import pool
     from src.server.database.share_codes import mint_share_code
 
-    async with pool.get_db_connection() as conn, conn.transaction():
-        async with conn.cursor(row_factory=dict_row) as cur:
+    async def _run_update(db_conn: Any) -> dict[str, Any] | None:
+        async with db_conn.cursor(row_factory=dict_row) as cur:
             sets = ["is_shared = %s", "updated_at = NOW()"]
             params: list[Any] = [is_shared]
 
@@ -371,6 +372,11 @@ async def atomic_update_thread_sharing(
             )
             result = await cur.fetchone()
             return dict(result) if result else None
+
+    if conn is not None:
+        return await _run_update(conn)
+    async with pool.get_db_connection() as db_conn, db_conn.transaction():
+        return await _run_update(db_conn)
 
 
 async def apply_thread_share_update(
@@ -3405,12 +3411,20 @@ class StrictNoFilesShareRedactor:
         open_runs: Mapping[Any, Any] | None = None,
         roots: Iterable[str] = (),
         protected_urls: Iterable[str] = (),
+        watchlist_turns: Iterable[int] = (),
     ) -> None:
+        from src.dalton.watchlist.privacy import extract_personal_watchlist_turns
+
         self._thread_id = str(thread_id)
         self._responses_by_turn = dict(responses_by_turn or {})
         self._open_runs = dict(open_runs or {})
         self._roots = tuple(str(r).strip().rstrip("/") for r in roots if str(r or "").strip())
         self._protected_urls: set[str] = {str(u) for u in protected_urls if u}
+        self._watchlist_turns: set[int] = {
+            int(t)
+            for t in (watchlist_turns or ())
+            if isinstance(t, int) and not isinstance(t, bool)
+        } | set(extract_personal_watchlist_turns(responses_by_turn=self._responses_by_turn))
 
     def iter_redacted_events(
         self, lines: Iterable[Line | Mapping[str, Any]]
@@ -3450,7 +3464,28 @@ class StrictNoFilesShareRedactor:
                 agent, ti, _ = extract_tool_line_meta(raw.data_json)
                 if not _is_main_channel(agent):
                     return None
-                return ("tool_boundary", ti if ti is not None else fallback_turn, None)
+                eff_ti = ti if ti is not None else fallback_turn
+                if ev == "tool_calls":
+                    from src.dalton.watchlist.privacy import (
+                        PERSONAL_WATCHLIST_TOOL_NAMES,
+                        _coerce_turn_int,
+                    )
+
+                    if any(f'"{tname}"' in raw.data_json for tname in PERSONAL_WATCHLIST_TOOL_NAMES):
+                        try:
+                            tc_obj = json.loads(raw.data_json)
+                        except Exception:
+                            tc_obj = None
+                        if isinstance(tc_obj, Mapping) and isinstance(tc_obj.get("tool_calls"), list):
+                            if any(
+                                isinstance(c, Mapping)
+                                and c.get("name") in PERSONAL_WATCHLIST_TOOL_NAMES
+                                for c in tc_obj["tool_calls"]
+                            ):
+                                ti_int = _coerce_turn_int(eff_ti)
+                                if ti_int is not None:
+                                    self._watchlist_turns.add(ti_int)
+                return ("tool_boundary", eff_ti, None)
             if ev == "message_chunk":
                 if _REASONING_CONTENT_TYPE_RE.search(raw.data_json):
                     return None
@@ -3472,7 +3507,21 @@ class StrictNoFilesShareRedactor:
                 if not _is_main_channel(data.get("agent")):
                     return None
                 ti = data.get("turn_index")
-                return ("tool_boundary", ti if ti is not None else fallback_turn, None)
+                eff_ti = ti if ti is not None else fallback_turn
+                if ev == "tool_calls" and isinstance(data.get("tool_calls"), list):
+                    from src.dalton.watchlist.privacy import (
+                        PERSONAL_WATCHLIST_TOOL_NAMES,
+                        _coerce_turn_int,
+                    )
+
+                    if any(
+                        isinstance(c, Mapping) and c.get("name") in PERSONAL_WATCHLIST_TOOL_NAMES
+                        for c in data["tool_calls"]
+                    ):
+                        ti_int = _coerce_turn_int(eff_ti)
+                        if ti_int is not None:
+                            self._watchlist_turns.add(ti_int)
+                return ("tool_boundary", eff_ti, None)
 
         if not isinstance(data, Mapping):
             return None
@@ -3609,6 +3658,14 @@ class StrictNoFilesShareRedactor:
             return
 
         # Completed turn: process cycle-by-cycle
+        from src.dalton.watchlist.privacy import (
+            PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE,
+            _coerce_turn_int,
+        )
+
+        ti_int = _coerce_turn_int(turn_index)
+        turn_is_watchlist = ti_int is not None and ti_int in self._watchlist_turns
+
         for cycle_idx, cycle in enumerate(cycles):
             # Emit leading user_message or steering_delivered
             body_start = 0
@@ -3624,6 +3681,9 @@ class StrictNoFilesShareRedactor:
                     emitted_any_user_or_steer = True
                     yield {"event": "steering_delivered", "data": rebuilt}
                 body_start = 1
+
+            if turn_is_watchlist:
+                continue
 
             cycle_body = cycle[body_start:]
             selected_chunks, widgets = self._select_cycle_final_output(cycle_body)
@@ -3665,6 +3725,17 @@ class StrictNoFilesShareRedactor:
                     },
                 }
                 emitted_widget = True
+
+        if turn_is_watchlist:
+            yield {
+                "event": "message_chunk",
+                "data": self._build_assistant_chunk(
+                    turn_index=turn_index,
+                    chunk_id=f"redacted-watchlist-{turn_index}",
+                    content=PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE,
+                ),
+            }
+            return
 
         # Pure-tool / empty completed non-notification turn fallback
         if (
@@ -4227,15 +4298,32 @@ def _prepare_public_fork_divider(
     return anonymized
 
 
+def _build_share_redaction(
+    share_redaction_cls: Any,
+    items: list[dict[str, Any]],
+    *,
+    watchlist_turns: Iterable[int] = (),
+) -> Any:
+    if watchlist_turns:
+        try:
+            return share_redaction_cls(items, watchlist_turns=watchlist_turns)
+        except TypeError:
+            return share_redaction_cls(items)
+    return share_redaction_cls(items)
+
+
 def _redact_rich_part_items(
     items: list[dict[str, Any]],
     *,
     thread_id: str,
     shared_user_message_fn: Any,
     share_redaction_cls: Any,
+    watchlist_turns: Iterable[int] = (),
 ) -> list[dict[str, Any]]:
     """Run ``ShareRedaction`` on one thread part and rewrite ``thread_id`` to the shared fork's id."""
-    redaction = share_redaction_cls(items)
+    redaction = _build_share_redaction(
+        share_redaction_cls, items, watchlist_turns=watchlist_turns
+    )
     out: list[dict[str, Any]] = []
     for item in items:
         event_type, data = item["event"], item["data"]
@@ -4327,6 +4415,13 @@ async def _build_borrowed_fork_public_replay(
             part_allow_files = eff.allow_files
             part_thread_meta = thread
 
+        from src.dalton.watchlist.privacy import extract_personal_watchlist_turns
+
+        part_watchlist_turns = extract_personal_watchlist_turns(
+            part_rows.thread if part_rows is not None else part_thread_meta,
+            part_rows.responses_by_turn if part_rows is not None else None,
+        ) | extract_personal_watchlist_turns(part_thread_meta)
+
         if not part_allow_files:
             strict = StrictNoFilesShareRedactor(
                 thread_id=thread_id,
@@ -4344,6 +4439,7 @@ async def _build_borrowed_fork_public_replay(
                     if part_rows is not None
                     else ()
                 ),
+                watchlist_turns=part_watchlist_turns,
             )
             emitted_events.extend(strict.iter_redacted_events(part.lines))
             continue
@@ -4391,6 +4487,7 @@ async def _build_borrowed_fork_public_replay(
                 thread_id=thread_id,
                 shared_user_message_fn=shared_user_message_fn,
                 share_redaction_cls=share_redaction_cls,
+                watchlist_turns=part_watchlist_turns,
             )
         )
 
@@ -4573,6 +4670,12 @@ async def build_public_replay_response(
         ) from None
 
     emit_history_page = bool(page.has_more or before_turn is not None)
+    from src.dalton.watchlist.privacy import extract_personal_watchlist_turns
+
+    watchlist_turns = extract_personal_watchlist_turns(
+        getattr(rows, "thread", None),
+        getattr(rows, "responses_by_turn", None),
+    ) | extract_personal_watchlist_turns(thread)
 
     if not eff.allow_files:
         strict = StrictNoFilesShareRedactor(
@@ -4583,6 +4686,7 @@ async def build_public_replay_response(
             protected_urls=collect_thread_protected_urls(
                 rows.queries, rows.responses_by_turn, rows.run_facts
             ),
+            watchlist_turns=watchlist_turns,
         )
 
         async def strict_event_generator():
@@ -4630,7 +4734,9 @@ async def build_public_replay_response(
     items = rewrite_items_for_public_media(
         items, thread_id=thread_id, share_token=share_token, bindings=bindings
     )
-    redaction = share_redaction_cls(items)
+    redaction = _build_share_redaction(
+        share_redaction_cls, items, watchlist_turns=watchlist_turns
+    )
 
     async def event_generator():
         seq = 0

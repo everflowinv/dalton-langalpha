@@ -100,14 +100,22 @@ class _TransactionalAutospecDbStore:
     - Rolls back staged table mutations on exception inside a transaction.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_connections: int | None = None) -> None:
         self.rows: dict[str, dict[str, Any]] = {}  # column_id -> row
         self.threads: dict[str, dict[str, Any]] = {}  # thread_id -> row
         self.coverage_rows: dict[str, list[dict[str, Any]]] = {}  # user_id -> rows
+        self.shared_workspaces: set[str] = set()
+        self.workspace_sharing: dict[str, dict[str, Any]] = {}  # ws_id -> {cos_access, web_access}
+        self.user_sharing: dict[str, dict[str, Any]] = {}  # user_id -> {cos_rw_enabled}
+        self.responses: dict[str, dict[str, Any]] = {}  # response_id -> {turn_index, metadata}
         self._locks: dict[str, asyncio.Lock] = {}
+        self._pool_sem: asyncio.Semaphore | None = (
+            asyncio.Semaphore(max_connections) if max_connections is not None else None
+        )
         self.tx_count = 0
         self.advisory_lock_calls = 0
         self.thread_for_update_calls = 0
+        self.connection_checkouts = 0
 
     def register_thread(
         self,
@@ -116,22 +124,28 @@ class _TransactionalAutospecDbStore:
         owner_id: str,
         workspace_id: str | None = None,
         ws_owner: str | None = None,
+        ws_config: dict[str, Any] | None = None,
         is_shared: bool = False,
         workspace_shared_at: Any = None,
         is_shared_workspace: bool = False,
         external_id: str | None = None,
+        thread_metadata: dict[str, Any] | None = None,
     ) -> str:
         tid = str(uuid.UUID(thread_id))
+        ws_id = workspace_id or str(uuid.uuid4())
         self.threads[tid] = {
             "conversation_thread_id": tid,
-            "workspace_id": workspace_id or str(uuid.uuid4()),
+            "workspace_id": ws_id,
             "thread_owner": owner_id,
             "ws_owner": ws_owner if ws_owner is not None else owner_id,
+            "ws_config": dict(ws_config or {}),
             "is_shared": is_shared,
             "workspace_shared_at": workspace_shared_at,
-            "is_shared_workspace": is_shared_workspace,
             "thread_external_id": external_id,
+            "thread_metadata": dict(thread_metadata or {}),
         }
+        if is_shared_workspace:
+            self.shared_workspaces.add(ws_id)
         return tid
 
     def _get_lock(self, key: str) -> asyncio.Lock:
@@ -148,6 +162,9 @@ class _TransactionalAutospecDbStore:
             return
 
         store = self
+        if store._pool_sem is not None:
+            await asyncio.wait_for(store._pool_sem.acquire(), timeout=1.0)
+        store.connection_checkouts += 1
         state: dict[str, Any] = {
             "in_tx": False,
             "held_locks": [],
@@ -209,6 +226,65 @@ class _TransactionalAutospecDbStore:
                     store.thread_for_update_calls += 1
                     row = store.threads.get(tid)
                     result_box[0] = [dict(row)] if row is not None else []
+                    return
+
+                if "FROM shared_workspaces" in q:
+                    ws_id = str(params[0])
+                    result_box[0] = [{"?column?": 1}] if ws_id in store.shared_workspaces else []
+                    return
+
+                if "FROM dalton_workspace_sharing" in q:
+                    ws_id = str(params[0])
+                    ws_row = store.workspace_sharing.get(ws_id)
+                    result_box[0] = [dict(ws_row)] if ws_row is not None else []
+                    return
+
+                if "FROM dalton_user_sharing" in q:
+                    uid = str(params[0])
+                    u_row = store.user_sharing.get(uid)
+                    result_box[0] = [dict(u_row)] if u_row is not None else []
+                    return
+
+                if q.startswith("SELECT metadata FROM conversation_responses"):
+                    rid = str(params[0])
+                    r_row = store.responses.get(rid)
+                    result_box[0] = [{"metadata": dict(r_row.get("metadata") or {})}] if r_row is not None else []
+                    return
+
+                if q.startswith("SELECT turn_index FROM conversation_responses"):
+                    rid = str(params[0])
+                    r_row = store.responses.get(rid)
+                    result_box[0] = (
+                        [{"turn_index": r_row.get("turn_index")}]
+                        if r_row is not None
+                        else []
+                    )
+                    return
+
+                if "FROM conversation_queries" in q and "MAX(turn_index)" in q:
+                    result_box[0] = [{"max_turn": 0}]
+                    return
+
+                if q.startswith("UPDATE conversation_threads SET metadata = jsonb_set"):
+                    raw_turns, tid_param = params[0], str(uuid.UUID(str(params[1])))
+                    turns_val = getattr(raw_turns, "obj", raw_turns)
+                    t_row = store.threads.get(tid_param)
+                    if t_row is not None:
+                        meta = dict(t_row.get("thread_metadata") or {})
+                        meta["personal_watchlist_turns"] = list(turns_val)
+                        t_row["thread_metadata"] = meta
+                    result_box[0] = []
+                    return
+
+                if q.startswith("UPDATE conversation_responses SET metadata ="):
+                    raw_patch, rid_param = params[0], str(params[1])
+                    patch_val = getattr(raw_patch, "obj", raw_patch)
+                    r_row = store.responses.get(rid_param)
+                    if r_row is not None and isinstance(patch_val, dict):
+                        meta = dict(r_row.get("metadata") or {})
+                        meta.update(patch_val)
+                        r_row["metadata"] = meta
+                    result_box[0] = []
                     return
 
                 if q.startswith("SELECT") and "FROM dalton_coverage" in q:
@@ -326,7 +402,11 @@ class _TransactionalAutospecDbStore:
         mock_conn = create_autospec(psycopg.AsyncConnection, instance=True)
         mock_conn.cursor.side_effect = _make_cursor
         mock_conn.transaction.side_effect = _tx_cm
-        yield mock_conn
+        try:
+            yield mock_conn
+        finally:
+            if store._pool_sem is not None:
+                store._pool_sem.release()
 
 
 # ---------------------------------------------------------------------------
@@ -1846,3 +1926,1119 @@ async def test_300_symbols_hot_cold_and_429_rate_limit_with_custom_columns(
     bars_map.clear()
     metrics_mod._clear_metrics_cache_for_tests()
     gc.collect()
+
+
+# ---------------------------------------------------------------------------
+# 10. Round 3 Item 1: Server-side turn marker + actual public replay endpoints
+#     (rich allow_files=True AND no-file allow_files=False)
+# ---------------------------------------------------------------------------
+def _parse_sse_frames(body: str) -> list[dict[str, Any]]:
+    frames: list[dict[str, Any]] = []
+    cur_event: str | None = None
+    cur_data: list[str] = []
+    for raw_line in body.splitlines():
+        if raw_line == "":
+            if cur_event is not None and cur_data:
+                frames.append(
+                    {
+                        "event": cur_event,
+                        "data": json.loads("\n".join(cur_data)),
+                    }
+                )
+            cur_event = None
+            cur_data = []
+        elif raw_line.startswith("event:"):
+            cur_event = raw_line[6:].strip()
+        elif raw_line.startswith("data:"):
+            cur_data.append(raw_line[5:].strip())
+    if cur_event is not None and cur_data:
+        frames.append({"event": cur_event, "data": json.loads("\n".join(cur_data))})
+    return frames
+
+
+@pytest.mark.asyncio
+async def test_r3_item1_public_replay_endpoints_replace_watchlist_turn_body_rich_and_no_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 Item 1:
+    - Watchlist tool execution writes server-side turn markers to DB metadata.
+    - Actual `GET /api/v1/public/shared/{share_token}/replay` endpoint in BOTH rich mode
+      (`allow_files=True`) and no-file mode (`allow_files=False`) replaces the entire
+      assistant body of marked turns with the single fixed notice while preserving
+      unmarked turns.
+    """
+    from src.dalton import share_media as share_media_mod
+    from src.dalton import share_redaction as dalton_share_mod
+    from src.server.app import public as public_app
+    from src.server.database.conversation.replay_rows import ThreadRows
+    from src.server.services.history.replay import ReplayPage, line_of
+    import src.server.services.history.replay as replay_mod
+
+    store = _TransactionalAutospecDbStore()
+    monkeypatch.setattr(cc_mod, "get_db_connection", store.connection)
+    monkeypatch.setattr(privacy_mod, "get_db_connection", store.connection)
+    monkeypatch.setattr(coverage_db, "get_db_connection", store.connection)
+
+    tid = store.register_thread(str(uuid.uuid4()), owner_id="alice", is_shared=False)
+    rid_t0 = str(uuid.uuid4())
+    rid_t1 = str(uuid.uuid4())
+    store.responses[rid_t0] = {"turn_index": 0, "metadata": {}}
+    store.responses[rid_t1] = {"turn_index": 1, "metadata": {}}
+
+    tools = {t.name: t for t in wl_tools_mod.build_watchlist_tools()}
+    create_tool = tools["watchlist_create_custom_column"]
+    cfg_t0 = {
+        "configurable": {
+            "user_id": "alice",
+            "thread_id": tid,
+            "run_id": rid_t0,
+            "turn_index": 0,
+        }
+    }
+    res_create = json.loads(
+        await create_tool.ainvoke(
+            {
+                "slug": "secret_alpha_col",
+                "label": "私密阿尔法",
+                "formula_spec": {"kind": "const", "value": 7.0},
+            },
+            config=cfg_t0,
+        )
+    )
+    assert res_create["ok"] is True
+    # Server persisted turn marker on BOTH conversation_threads.metadata and conversation_responses.metadata
+    assert store.threads[tid]["thread_metadata"]["personal_watchlist_turns"] == [0]
+    assert store.responses[rid_t0]["metadata"]["personal_watchlist_touched"] is True
+
+    # Build realistic two-turn replay history:
+    # Turn 0 (marked watchlist turn): tool_calls + tool_call_result + reasoning + multi-chunk assistant prose + widget
+    # Turn 1 (unmarked public research turn): normal assistant prose that MUST remain visible
+    history_lines = [
+        line_of(
+            {
+                "event": "user_message",
+                "data": {
+                    "turn_index": 0,
+                    "query_type": "user",
+                    "content": "帮我看下我的观察名单",
+                    "metadata": {
+                        "additional_context": [
+                            {
+                                "type": "watchlist_context",
+                                "content": "<watchlist_context>NVDA secret-conviction-tag</watchlist_context>",
+                            }
+                        ]
+                    },
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "tool_calls",
+                "data": {
+                    "turn_index": 0,
+                    "agent": "main",
+                    "id": "ai-t0-1",
+                    "tool_calls": [
+                        {
+                            "id": "call-wl-1",
+                            "name": "watchlist_query_metrics",
+                            "args": {"tag": "secret-conviction-tag", "sort_by": "custom:secret_alpha_col"},
+                        }
+                    ],
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "tool_call_result",
+                "data": {
+                    "turn_index": 0,
+                    "agent": "main",
+                    "tool_call_id": "call-wl-1",
+                    "content": json.dumps(
+                        {"ok": True, "user_id": "alice", "rows": [{"ticker": "NVDA", "tags": ["secret-conviction-tag"]}]}
+                    ),
+                    "artifact": {"personal_watchlist_dump": "secret-conviction-tag"},
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "message_chunk",
+                "data": {
+                    "turn_index": 0,
+                    "agent": "main",
+                    "id": "ai-t0-reason",
+                    "role": "assistant",
+                    "content_type": "reasoning",
+                    "content": "思考：用户私密名单里有 NVDA（标签 secret-conviction-tag）",
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "message_chunk",
+                "data": {
+                    "turn_index": 0,
+                    "agent": "main",
+                    "id": "ai-t0-final",
+                    "role": "assistant",
+                    "content_type": "text",
+                    "phase": "final_answer",
+                    "content": "你的个人观察名单核心档中 NVDA 的 secret-conviction-tag 表现最强，",
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "message_chunk",
+                "data": {
+                    "turn_index": 0,
+                    "agent": "main",
+                    "id": "ai-t0-final",
+                    "role": "assistant",
+                    "content_type": "text",
+                    "phase": "final_answer",
+                    "finish_reason": "stop",
+                    "content": "自定义列 secret_alpha_col 得分为 7.0。",
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "artifact",
+                "data": {
+                    "turn_index": 0,
+                    "agent": "main",
+                    "artifact_type": "html_widget",
+                    "artifact_id": "w-wl-0",
+                    "payload": {"html": "<div>secret-conviction-tag</div>"},
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "user_message",
+                "data": {
+                    "turn_index": 1,
+                    "query_type": "user",
+                    "content": "介绍一下英伟达的数据中心业务",
+                    "metadata": {},
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "message_chunk",
+                "data": {
+                    "turn_index": 1,
+                    "agent": "main",
+                    "id": "ai-t1-final",
+                    "role": "assistant",
+                    "content_type": "text",
+                    "phase": "final_answer",
+                    "finish_reason": "stop",
+                    "content": "公开财报显示数据中心是主要收入来源。",
+                },
+            }
+        ),
+    ]
+
+    rows = ThreadRows(
+        thread_id=tid,
+        owner_id="alice",
+        thread={
+            "conversation_thread_id": tid,
+            "workspace_id": store.threads[tid]["workspace_id"],
+            "personal_watchlist_turns": list(
+                store.threads[tid]["thread_metadata"]["personal_watchlist_turns"]
+            ),
+            "fork": None,
+        },
+        queries=[],
+        responses_by_turn={
+            0: {
+                "conversation_response_id": rid_t0,
+                "turn_index": 0,
+                "status": "completed",
+                "metadata": dict(store.responses[rid_t0]["metadata"]),
+            },
+            1: {
+                "conversation_response_id": rid_t1,
+                "turn_index": 1,
+                "status": "completed",
+                "metadata": {},
+            },
+        },
+        usages=[],
+        provenance=[],
+        run_facts=[],
+        open_runs={},
+    )
+    fake_page = ReplayPage(
+        lines=list(history_lines),
+        first_turn_index=0,
+        has_more=False,
+        turns=2,
+    )
+
+    monkeypatch.setattr(
+        public_app,
+        "get_replay_thread_data",
+        create_autospec(public_app.get_replay_thread_data, return_value=rows),
+    )
+    monkeypatch.setattr(
+        replay_mod,
+        "read_replay_page",
+        create_autospec(replay_mod.read_replay_page, return_value=(fake_page, None)),
+    )
+    monkeypatch.setattr(
+        replay_mod,
+        "finish_lines",
+        create_autospec(replay_mod.finish_lines, return_value=None),
+    )
+    monkeypatch.setattr(
+        dalton_share_mod,
+        "read_strict_public_replay_page",
+        create_autospec(
+            dalton_share_mod.read_strict_public_replay_page, return_value=(fake_page, None)
+        ),
+    )
+    monkeypatch.setattr(
+        share_media_mod,
+        "resolve_thread_media_bindings",
+        create_autospec(share_media_mod.resolve_thread_media_bindings, return_value=None),
+    )
+
+    app = create_test_app(public_app.router)
+    transport = httpx.ASGITransport(app=app)
+    orig_get_shared_thread = public_app.get_shared_thread
+    orig_resolve_eff = dalton_share_mod.resolve_effective_share_permissions
+
+    for allow_files in (True, False):
+        thread_stub = {
+            "conversation_thread_id": tid,
+            "workspace_id": store.threads[tid]["workspace_id"],
+            "user_id": "alice",
+            "is_shared": True,
+            "share_permissions": {"allow_files": allow_files, "allow_download": False},
+        }
+        monkeypatch.setattr(
+            public_app,
+            "get_shared_thread",
+            create_autospec(orig_get_shared_thread, return_value=thread_stub),
+        )
+        monkeypatch.setattr(
+            dalton_share_mod,
+            "resolve_effective_share_permissions",
+            create_autospec(
+                orig_resolve_eff,
+                return_value=dalton_share_mod.EffectiveSharePermissions(
+                    allow_files=allow_files, allow_download=False
+                ),
+            ),
+        )
+
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.get(f"/api/v1/public/shared/tok-{allow_files}/replay")
+        assert resp.status_code == 200
+        body_text = resp.text
+        # Zero private watchlist data may leak in EITHER rich or no-file replay
+        assert "secret-conviction-tag" not in body_text
+        assert "secret_alpha_col" not in body_text
+        assert "<watchlist_context>" not in body_text
+        assert "personal_watchlist_dump" not in body_text
+
+        frames = _parse_sse_frames(body_text)
+        t0_chunks = [
+            f["data"]
+            for f in frames
+            if f["event"] == "message_chunk" and f["data"].get("turn_index") == 0
+        ]
+        assert len(t0_chunks) == 1
+        assert t0_chunks[0]["content"] == privacy_mod.PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE
+
+        t0_artifacts = [
+            f for f in frames if f["event"] == "artifact" and f["data"].get("turn_index") == 0
+        ]
+        assert t0_artifacts == []
+
+        # Unmarked Turn 1 assistant prose MUST remain intact in both modes
+        t1_chunks = [
+            f["data"]
+            for f in frames
+            if f["event"] == "message_chunk" and f["data"].get("turn_index") == 1
+        ]
+        assert len(t1_chunks) == 1
+        assert "公开财报显示数据中心是主要收入来源" in t1_chunks[0]["content"]
+
+        if allow_files:
+            tc_frames = [f["data"] for f in frames if f["event"] == "tool_calls"]
+            assert len(tc_frames) == 1
+            assert tc_frames[0]["tool_calls"][0]["args"] == {}
+            tr_frames = [f["data"] for f in frames if f["event"] == "tool_call_result"]
+            assert len(tr_frames) == 1
+            assert tr_frames[0]["content"] == ""
+            assert "artifact" not in tr_frames[0]
+
+
+# ---------------------------------------------------------------------------
+# 11. Round 3 Item 2: Effective workspace privacy (Dalton colleague sharing) &
+#     non-owner colleague normal thread replay redaction
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_r3_item2_colleague_workspace_privacy_and_normal_replay_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 Item 2:
+    - Privacy check reuses `_is_workspace_effectively_private_tx`: refuses tools when a
+      workspace allows colleague web reading (`web_access='ro'`, `is_shared=False`).
+    - When a tool ran while private and the workspace is later opened to colleagues, an
+      authorized colleague calling normal `GET /api/v1/threads/{id}/messages/replay`
+      cannot read raw personal watchlist tool events or the marked turn's assistant body,
+      while the owner still sees the full content.
+    """
+    from src.dalton import settings as dalton_settings_mod
+    from src.dalton import share_media as share_media_mod
+    from src.dalton import sharing as dalton_sharing_mod
+    from src.dalton.services import personal_integration_guard as pig_mod
+    from src.server.app import threads as threads_pkg
+    from src.server.app.threads import messaging as messaging_mod
+    from src.server.database.conversation.replay_rows import ThreadRows
+    from src.server.services.history.replay import line_of
+    from src.server.services.history.replay import borrowed as borrowed_mod
+    from src.server.services.history.replay.borrowed import PagePart, ThreadPage
+
+    store = _TransactionalAutospecDbStore()
+    monkeypatch.setattr(cc_mod, "get_db_connection", store.connection)
+    monkeypatch.setattr(privacy_mod, "get_db_connection", store.connection)
+    monkeypatch.setattr(coverage_db, "get_db_connection", store.connection)
+    monkeypatch.setattr(
+        pig_mod,
+        "is_dalton_sharing_auth_enabled",
+        create_autospec(pig_mod.is_dalton_sharing_auth_enabled, return_value=True),
+    )
+    monkeypatch.setattr(
+        pig_mod,
+        "is_colleague_dispatch_enabled",
+        create_autospec(pig_mod.is_colleague_dispatch_enabled, return_value=True),
+    )
+    monkeypatch.setattr(
+        dalton_settings_mod,
+        "is_dalton_sharing_auth_enabled",
+        create_autospec(dalton_settings_mod.is_dalton_sharing_auth_enabled, return_value=True),
+    )
+
+    ws_id = str(uuid.uuid4())
+    tid = store.register_thread(
+        str(uuid.uuid4()), owner_id="alice", workspace_id=ws_id, is_shared=False
+    )
+    store.user_sharing["alice"] = {"cos_rw_enabled": False}
+    # Open workspace for colleague web reading while thread.is_shared is still FALSE
+    store.workspace_sharing[ws_id] = {"cos_access": "hidden", "web_access": "ro"}
+
+    tools = {t.name: t for t in wl_tools_mod.build_watchlist_tools()}
+    create_tool = tools["watchlist_create_custom_column"]
+    cfg = {"configurable": {"user_id": "alice", "thread_id": tid, "turn_index": 0}}
+
+    refused = json.loads(
+        await create_tool.ainvoke(
+            {"slug": "blocked_ws", "label": "不可见", "formula_spec": {"kind": "const", "value": 1.0}},
+            config=cfg,
+        )
+    )
+    assert refused["ok"] is False
+    assert refused["code"] == "private_session_required"
+
+    # Now make workspace strictly private -> tool succeeds and marks Turn 0
+    store.workspace_sharing[ws_id] = {"cos_access": "hidden", "web_access": "hidden"}
+    allowed = json.loads(
+        await create_tool.ainvoke(
+            {"slug": "private_ws_col", "label": "私密列", "formula_spec": {"kind": "const", "value": 5.0}},
+            config=cfg,
+        )
+    )
+    assert allowed["ok"] is True
+    assert store.threads[tid]["thread_metadata"]["personal_watchlist_turns"] == [0]
+
+    # Later Alice opens the workspace to colleagues (`web_access='ro'`)
+    store.workspace_sharing[ws_id] = {"cos_access": "hidden", "web_access": "ro"}
+    refused_after_open = json.loads(
+        await create_tool.ainvoke(
+            {"slug": "after_open_col", "label": "开放后", "formula_spec": {"kind": "const", "value": 2.0}},
+            config=cfg,
+        )
+    )
+    assert refused_after_open["ok"] is False
+    assert refused_after_open["code"] == "private_session_required"
+
+    # Authorized colleague Bob reads Alice's thread via normal `/api/v1/threads/{id}/messages/replay`
+    replay_lines = [
+        line_of(
+            {
+                "event": "user_message",
+                "data": {
+                    "turn_index": 0,
+                    "content": "新建私密列",
+                    "metadata": {
+                        "additional_context": [
+                            {
+                                "type": "watchlist_context",
+                                "content": "<watchlist_context>NVDA my-private-tag</watchlist_context>",
+                            }
+                        ]
+                    },
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "tool_calls",
+                "data": {
+                    "turn_index": 0,
+                    "agent": "main",
+                    "id": "ai-0",
+                    "tool_calls": [
+                        {
+                            "id": "tc-1",
+                            "name": "watchlist_create_custom_column",
+                            "args": {"slug": "private_ws_col", "formula_spec": {"kind": "const", "value": 5.0}},
+                        }
+                    ],
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "tool_call_result",
+                "data": {
+                    "turn_index": 0,
+                    "agent": "main",
+                    "tool_call_id": "tc-1",
+                    "content": json.dumps({"ok": True, "user_id": "alice", "column_key": "custom:private_ws_col"}),
+                    "artifact": {"watchlist_secret": "my-private-tag"},
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "message_chunk",
+                "data": {
+                    "turn_index": 0,
+                    "agent": "main",
+                    "id": "ai-0-txt",
+                    "role": "assistant",
+                    "content_type": "text",
+                    "content": "已为你创建自定义列 private_ws_col，标签 my-private-tag 已应用。",
+                },
+            }
+        ),
+        line_of(
+            {
+                "event": "user_message",
+                "data": {"turn_index": 1, "content": "总结行业趋势", "metadata": {}},
+            }
+        ),
+        line_of(
+            {
+                "event": "message_chunk",
+                "data": {
+                    "turn_index": 1,
+                    "agent": "main",
+                    "id": "ai-1-txt",
+                    "role": "assistant",
+                    "content_type": "text",
+                    "content": "行业资本开支保持增长。",
+                },
+            }
+        ),
+    ]
+
+    rows = ThreadRows(
+        thread_id=tid,
+        owner_id="alice",
+        workspace_owner_id="alice",
+        thread={
+            "conversation_thread_id": tid,
+            "workspace_id": ws_id,
+            "latest_run_id": None,
+            "personal_watchlist_turns": [0],
+        },
+        queries=[],
+        responses_by_turn={},
+        usages=[],
+        provenance=[],
+        run_facts=[],
+        open_runs={},
+    )
+    t_page = ThreadPage(
+        parts=[PagePart(thread_id=tid, owner_id="alice", lines=list(replay_lines), rows=rows)],
+        divider=None,
+        first_turn_index=0,
+        has_more=False,
+        source="checkpoint",
+    )
+
+    monkeypatch.setattr(
+        messaging_mod,
+        "get_replay_thread_data",
+        create_autospec(messaging_mod.get_replay_thread_data, return_value=rows),
+    )
+    monkeypatch.setattr(
+        dalton_settings_mod,
+        "is_dalton_multiuser_auth_enabled",
+        create_autospec(dalton_settings_mod.is_dalton_multiuser_auth_enabled, return_value=True),
+    )
+    monkeypatch.setattr(
+        dalton_sharing_mod,
+        "require_thread_access",
+        create_autospec(dalton_sharing_mod.require_thread_access, return_value=None),
+    )
+    monkeypatch.setattr(
+        borrowed_mod,
+        "read_thread_page",
+        create_autospec(borrowed_mod.read_thread_page, return_value=t_page),
+    )
+
+    async def _passthrough_media(
+        request: Any,
+        rows_arg: Any,
+        lines_arg: Any,
+        *,
+        thread_id: str,
+        viewer_id: str,
+        page: Any = None,
+    ):
+        _ = (request, rows_arg, thread_id, viewer_id, page)
+        return lines_arg, []
+
+    monkeypatch.setattr(
+        share_media_mod,
+        "prepare_owner_replay_media",
+        create_autospec(share_media_mod.prepare_owner_replay_media, side_effect=_passthrough_media),
+    )
+
+    from src.server.utils.api import get_current_user_id
+
+    # Colleague Bob calls normal replay endpoint
+    bob_app = create_test_app(threads_pkg.router)
+    bob_app.dependency_overrides[get_current_user_id] = lambda: "bob"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=bob_app), base_url="http://test"
+    ) as client:
+        bob_resp = await client.get(f"/api/v1/threads/{tid}/messages/replay")
+    assert bob_resp.status_code == 200
+    assert "private_ws_col" not in bob_resp.text
+    assert "my-private-tag" not in bob_resp.text
+    assert "<watchlist_context>" not in bob_resp.text
+    bob_frames = _parse_sse_frames(bob_resp.text)
+    bob_tc = [f["data"] for f in bob_frames if f["event"] == "tool_calls"]
+    assert bob_tc[0]["tool_calls"][0]["args"] == {}
+    bob_tr = [f["data"] for f in bob_frames if f["event"] == "tool_call_result"]
+    assert bob_tr[0]["content"] == ""
+    assert "artifact" not in bob_tr[0]
+    bob_t0_chunks = [
+        f["data"]
+        for f in bob_frames
+        if f["event"] == "message_chunk" and f["data"].get("turn_index") == 0
+    ]
+    assert len(bob_t0_chunks) == 1
+    assert bob_t0_chunks[0]["content"] == privacy_mod.PERSONAL_WATCHLIST_TURN_HIDDEN_NOTICE
+    bob_t1_chunks = [
+        f["data"]
+        for f in bob_frames
+        if f["event"] == "message_chunk" and f["data"].get("turn_index") == 1
+    ]
+    assert "行业资本开支保持增长" in bob_t1_chunks[0]["content"]
+
+    # Owner Alice still reads her own unredacted Turn 0 content
+    alice_app = create_test_app(threads_pkg.router)
+    alice_app.dependency_overrides[get_current_user_id] = lambda: "alice"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=alice_app), base_url="http://test"
+    ) as client:
+        alice_resp = await client.get(f"/api/v1/threads/{tid}/messages/replay")
+    assert alice_resp.status_code == 200
+    assert "private_ws_col" in alice_resp.text
+    assert "my-private-tag" in alice_resp.text
+
+
+# ---------------------------------------------------------------------------
+# 12. Round 3 Item 3: Pre-submission deadline (thread-pool queue overflow) &
+#     post-lock deadline check (cache lock wait timeout)
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_r3_item3_threadpool_queue_timeout_and_cache_lock_wait_timeout() -> None:
+    """R3 Item 3:
+    1. When thread-pool queuing exceeds the budget, `evaluate_custom_columns_async`
+       times out within the pre-submission deadline AND the late-starting worker writes
+       ZERO entries to `_CUSTOM_COL_VALUE_CACHE`.
+    2. When waiting on `_CUSTOM_COL_CACHE_LOCK` pushes past deadline, `_cache_put_many`
+       re-checks deadline after acquiring the lock, raises `CustomColumnTimeoutError`,
+       and writes ZERO entries to `_CUSTOM_COL_VALUE_CACHE`.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    cc_mod._clear_custom_column_cache_for_tests()
+    bars = _make_daily_bars(60)
+    col = {
+        "user_id": "alice",
+        "slug": "dd_20",
+        "decimals": 2,
+        "formula_spec": {"kind": "series_op", "op": "drawdown_from_high", "window_days": 20},
+    }
+
+    # --- 1. Thread-pool queuing exceeds budget ---
+    blocker_started = threading.Event()
+    release_blocker = threading.Event()
+    single_pool = ThreadPoolExecutor(max_workers=1)
+    loop = asyncio.get_running_loop()
+    orig_executor = getattr(loop, "_default_executor", None)
+    loop.set_default_executor(single_pool)
+    try:
+        def _block_worker() -> None:
+            blocker_started.set()
+            release_blocker.wait(timeout=2.0)
+
+        blocker_fut = loop.run_in_executor(single_pool, _block_worker)
+        assert blocker_started.wait(timeout=1.0)
+
+        t0 = time.monotonic()
+        with pytest.raises(cc_mod.CustomColumnTimeoutError):
+            await cc_mod.evaluate_custom_columns_async(
+                user_id="alice",
+                columns=[col],
+                symbols=["NVDA"],
+                bars_by_symbol={"NVDA": bars},
+                timeout_seconds=0.06,
+                use_cache=True,
+            )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.25, f"Expected timeout near 0.06s, took {elapsed:.3f}s"
+
+        # Release the worker so the queued evaluate_columns job actually runs on the worker thread;
+        # it MUST observe the expired shared deadline immediately and write ZERO cache entries.
+        release_blocker.set()
+        await blocker_fut
+        # Drain the queued task on the 1-worker pool
+        await loop.run_in_executor(single_pool, lambda: None)
+        assert len(cc_mod._CUSTOM_COL_VALUE_CACHE) == 0
+    finally:
+        release_blocker.set()
+        if orig_executor is not None:
+            loop.set_default_executor(orig_executor)
+        else:
+            loop._default_executor = None
+        single_pool.shutdown(wait=True)
+
+    # --- 2. Timeout while waiting to acquire `_CUSTOM_COL_CACHE_LOCK` ---
+    cc_mod._clear_custom_column_cache_for_tests()
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+
+    def _hold_cache_lock() -> None:
+        with cc_mod._CUSTOM_COL_CACHE_LOCK:
+            lock_acquired.set()
+            release_lock.wait(timeout=2.0)
+
+    holder = threading.Thread(target=_hold_cache_lock, daemon=True)
+    holder.start()
+    assert lock_acquired.wait(timeout=1.0)
+
+    def _release_after_budget() -> None:
+        time.sleep(0.14)
+        release_lock.set()
+
+    releaser = threading.Thread(target=_release_after_budget, daemon=True)
+    releaser.start()
+    try:
+        # `evaluate_columns` computes fast, then blocks on `_CUSTOM_COL_CACHE_LOCK` inside `_cache_put_many`
+        # until after the 0.06s deadline expires -> MUST raise and MUST NOT populate cache!
+        with pytest.raises(cc_mod.CustomColumnTimeoutError):
+            cc_mod.CustomColumnEngine.evaluate_columns(
+                user_id="alice",
+                columns=[col],
+                symbols=["NVDA"],
+                bars_by_symbol={"NVDA": bars},
+                timeout_seconds=0.06,
+                use_cache=True,
+            )
+        assert len(cc_mod._CUSTOM_COL_VALUE_CACHE) == 0
+    finally:
+        release_lock.set()
+        holder.join(timeout=2.0)
+        releaser.join(timeout=2.0)
+
+
+# ---------------------------------------------------------------------------
+# 13. Round 3 Item 4: Analyst outbound guard reuses tx connection on 1-conn pool
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_r3_item4_outbound_guard_reuses_tx_conn_on_single_connection_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 Item 4: On a strict 1-connection pool (`max_connections=1`), analyst-role tool
+    execution with `run_id` and sharing auth enabled reuses the held transaction connection
+    for `is_run_outbound_blocked` without checking out a second pool slot (no deadlock).
+    """
+    from src.dalton import colleague_outbound_guard as cog_mod
+    from src.dalton import settings as dalton_settings_mod
+    from src.dalton.services import personal_integration_guard as pig_mod
+
+    store = _TransactionalAutospecDbStore(max_connections=1)
+    monkeypatch.setattr(cc_mod, "get_db_connection", store.connection)
+    monkeypatch.setattr(privacy_mod, "get_db_connection", store.connection)
+    monkeypatch.setattr(coverage_db, "get_db_connection", store.connection)
+    monkeypatch.setattr(cog_mod, "get_db_connection", store.connection)
+    monkeypatch.setattr(
+        dalton_settings_mod,
+        "is_dalton_sharing_auth_enabled",
+        create_autospec(dalton_settings_mod.is_dalton_sharing_auth_enabled, return_value=True),
+    )
+    monkeypatch.setattr(
+        pig_mod,
+        "is_dalton_sharing_auth_enabled",
+        create_autospec(pig_mod.is_dalton_sharing_auth_enabled, return_value=True),
+    )
+    monkeypatch.setattr(
+        pig_mod,
+        "is_colleague_dispatch_enabled",
+        create_autospec(pig_mod.is_colleague_dispatch_enabled, return_value=True),
+    )
+
+    ws_id = str(uuid.uuid4())
+    tid = store.register_thread(
+        str(uuid.uuid4()), owner_id="alice", workspace_id=ws_id, is_shared=False
+    )
+    store.user_sharing["alice"] = {"cos_rw_enabled": False}
+    store.workspace_sharing[ws_id] = {"cos_access": "hidden", "web_access": "hidden"}
+
+    run_ok = str(uuid.uuid4())
+    run_blocked = str(uuid.uuid4())
+    store.responses[run_ok] = {"turn_index": 0, "metadata": {}}
+    store.responses[run_blocked] = {
+        "turn_index": 1,
+        "metadata": {cog_mod.OUTBOUND_BLOCKED_METADATA_KEY: True},
+    }
+    cog_mod._BLOCKED_RUN_IDS.pop(run_ok, None)
+    cog_mod._BLOCKED_RUN_IDS.pop(run_blocked, None)
+
+    tools = {t.name: t for t in wl_tools_mod.build_watchlist_tools()}
+    create_tool = tools["watchlist_create_custom_column"]
+    table_tool = tools["watchlist_apply_table_state"]
+
+    cfg_ok = {
+        "configurable": {
+            "user_id": "alice",
+            "thread_id": tid,
+            "run_id": run_ok,
+            "agent_role": "analyst",
+            "turn_index": 0,
+        }
+    }
+    before_checkouts = store.connection_checkouts
+    res_create = json.loads(
+        await create_tool.ainvoke(
+            {"slug": "single_pool_col", "label": "单连接列", "formula_spec": {"kind": "const", "value": 3.0}},
+            config=cfg_ok,
+        )
+    )
+    assert res_create["ok"] is True
+    # Strictly ONE connection checkout for the entire tx (outbound check reused the tx conn!)
+    assert store.connection_checkouts - before_checkouts == 1
+
+    before_checkouts = store.connection_checkouts
+    res_table = json.loads(
+        await table_tool.ainvoke({"show_columns": ["custom:single_pool_col"]}, config=cfg_ok)
+    )
+    assert res_table["ok"] is True
+    assert store.connection_checkouts - before_checkouts == 1
+
+    # Blocked analyst run is refused cleanly on the same 1-connection pool
+    cfg_blocked = {
+        "configurable": {
+            "user_id": "alice",
+            "thread_id": tid,
+            "run_id": run_blocked,
+            "agent_role": "analyst",
+            "turn_index": 1,
+        }
+    }
+    before_checkouts = store.connection_checkouts
+    res_blocked = json.loads(
+        await create_tool.ainvoke(
+            {"slug": "blocked_col", "label": "被拒列", "formula_spec": {"kind": "const", "value": 4.0}},
+            config=cfg_blocked,
+        )
+    )
+    assert res_blocked["ok"] is False
+    assert res_blocked["code"] == "private_session_required"
+    assert store.connection_checkouts - before_checkouts == 1
+    cog_mod._BLOCKED_RUN_IDS.pop(run_blocked, None)
+
+
+# ---------------------------------------------------------------------------
+# 14. Round 3 Item 5: Transitive DAG benchmark & daily-history cache invalidation,
+#     plus skipping cache for unversionable bar histories
+# ---------------------------------------------------------------------------
+def test_r3_item5_dag_benchmark_and_history_version_cache_invalidation() -> None:
+    """R3 Item 5:
+    - Downstream column `corr_x100` depends on `custom:base_corr` (which references benchmark `TLT`)
+      and has NO benchmark of its own.
+    - Updating `TLT` (both last bar AND an earlier historical bar with identical last bar)
+      invalidates BOTH `base_corr` and `corr_x100` immediately.
+    - Revising an earlier daily bar on `NVDA` (identical last bar) invalidates cache.
+    - Undated/unversionable bars bypass cache completely (zero cache writes).
+    """
+    cc_mod._clear_custom_column_cache_for_tests()
+    nvda_bars = _make_daily_bars(120, start_price=100.0, drift=0.002, osc=0.02, phase=0.0)
+    tlt_v1 = _make_daily_bars(120, start_price=95.0, drift=0.0005, osc=0.025, phase=0.2)
+    # tlt_v2 alters ONLY middle historical bars (last bar date/close/length are IDENTICAL to tlt_v1!)
+    tlt_v2 = [dict(b) for b in tlt_v1]
+    for idx in range(60, 115):
+        tlt_v2[idx]["close"] = round(tlt_v2[idx]["close"] * (1.0 + (0.04 if idx % 2 == 0 else -0.04)), 4)
+    assert tlt_v2[-1] == tlt_v1[-1] and len(tlt_v2) == len(tlt_v1)
+
+    col_base = {
+        "user_id": "alice",
+        "slug": "base_corr",
+        "decimals": 4,
+        "formula_spec": {
+            "kind": "series_op",
+            "op": "rolling_corr",
+            "window_days": 60,
+            "benchmark": "TLT",
+        },
+    }
+    col_downstream = {
+        "user_id": "alice",
+        "slug": "corr_x100",
+        "decimals": 2,
+        "formula_spec": {
+            "kind": "binary_op",
+            "op": "mul",
+            "left": {"kind": "col_ref", "ref": "custom:base_corr"},
+            "right": {"kind": "const", "value": 100.0},
+        },
+    }
+
+    out_v1 = cc_mod.CustomColumnEngine.evaluate_columns(
+        user_id="alice",
+        columns=[col_base, col_downstream],
+        symbols=["NVDA"],
+        bars_by_symbol={"NVDA": nvda_bars},
+        benchmark_bars={"TLT": tlt_v1},
+        use_cache=True,
+    )["NVDA"]
+    assert out_v1["base_corr"] is not None and out_v1["corr_x100"] is not None
+    assert len(cc_mod._CUSTOM_COL_VALUE_CACHE) == 2
+
+    # Reference without cache for updated benchmark tlt_v2
+    ref_v2 = cc_mod.CustomColumnEngine.evaluate_columns(
+        user_id="alice",
+        columns=[col_base, col_downstream],
+        symbols=["NVDA"],
+        bars_by_symbol={"NVDA": nvda_bars},
+        benchmark_bars={"TLT": tlt_v2},
+        use_cache=False,
+    )["NVDA"]
+    assert ref_v2["corr_x100"] != out_v1["corr_x100"]
+
+    # Cached evaluation with tlt_v2 MUST refresh BOTH upstream base_corr AND downstream corr_x100!
+    out_v2 = cc_mod.CustomColumnEngine.evaluate_columns(
+        user_id="alice",
+        columns=[col_base, col_downstream],
+        symbols=["NVDA"],
+        bars_by_symbol={"NVDA": nvda_bars},
+        benchmark_bars={"TLT": tlt_v2},
+        use_cache=True,
+    )["NVDA"]
+    assert out_v2["base_corr"] == ref_v2["base_corr"]
+    assert out_v2["corr_x100"] == ref_v2["corr_x100"]
+
+    # Unversionable bars (missing date field) -> computes cleanly, writes ZERO entries to cache
+    cc_mod._clear_custom_column_cache_for_tests()
+    undated_bars = [{"close": b["close"], "high": b["high"], "low": b["low"], "volume": b["volume"]} for b in nvda_bars]
+    dd_col = {
+        "user_id": "alice",
+        "slug": "dd_20",
+        "decimals": 2,
+        "formula_spec": {"kind": "series_op", "op": "drawdown_from_high", "window_days": 20},
+    }
+    res_undated = cc_mod.CustomColumnEngine.evaluate_columns(
+        user_id="alice",
+        columns=[dd_col],
+        symbols=["NVDA"],
+        bars_by_symbol={"NVDA": undated_bars},
+        use_cache=True,
+    )["NVDA"]
+    assert res_undated["dd_20"] is not None
+    assert len(cc_mod._CUSTOM_COL_VALUE_CACHE) == 0
+
+
+# ---------------------------------------------------------------------------
+# 15. Round 3 Item 7: wait_for_cold=False marks cold long bars / benchmarks
+#     pending and transitions cold -> warm on re-poll
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_r3_item7_wait_for_cold_false_long_bars_and_benchmark_cold_to_warm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 Item 7:
+    - Under `wait_for_cold=False`, when 420d bars & snapshot are already warm but long-window
+      daily bars or external benchmark bars are still warming in the background, the response
+      marks affected symbols in `pending_symbols` (and benchmarks in `pending_benchmark_symbols`).
+    - Once background warmup finishes, the next `wait_for_cold=False` poll returns empty
+      `pending_symbols`/`pending_benchmark_symbols` and populated custom column values.
+    """
+    metrics_mod._clear_metrics_cache_for_tests()
+    cc_mod._clear_custom_column_cache_for_tests()
+
+    bars_long = _make_daily_bars(560, start_price=100.0, drift=0.001, osc=0.02, phase=0.1)
+    bars_420 = bars_long[-290:]
+    tlt_long = _make_daily_bars(560, start_price=92.0, drift=0.0004, osc=0.02, phase=1.2)
+
+    rows = [{"ticker": "NVDA", "name": "NVIDIA", "tier": "core", "is_private": False}]
+    monkeypatch.setattr(
+        coverage_db,
+        "list_coverage_rows",
+        create_autospec(coverage_db.list_coverage_rows, return_value=rows),
+    )
+    monkeypatch.setattr(
+        coverage_db,
+        "get_earnings_calendar_mirror",
+        create_autospec(coverage_db.get_earnings_calendar_mirror, return_value=None),
+    )
+
+    # Pre-warm NVDA 420d bars and snapshot so ONLY long bars & benchmark TLT are cold
+    ck_420 = metrics_mod._bars_cache_key(
+        "NVDA", provider_name="yfinance", split_adjusted=True, min_calendar_days=420
+    )
+    await metrics_mod._write_bars_to_cache(ck_420, bars_420)
+    metrics_mod._SNAPSHOT_CACHE["NVDA"] = (
+        time.monotonic(),
+        {"symbol": "NVDA", "price": bars_420[-1]["close"], "previous_close": bars_420[-2]["close"], "currency": "USD"},
+    )
+
+    warmup_gate = asyncio.Event()
+    mkt_prov = create_autospec(MarketDataProvider, instance=True)
+
+    async def _daily_gated(
+        symbol: str,
+        from_date: str | None = None,
+        to_date: str | None = None,
+        is_index: bool = False,
+        user_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        _ = (from_date, to_date, is_index, user_id)
+        await warmup_gate.wait()
+        return tlt_long if symbol == "TLT" else bars_long
+
+    mkt_prov.get_daily.side_effect = _daily_gated
+    mkt_prov.get_snapshots.return_value = []
+    monkeypatch.setattr(
+        metrics_mod,
+        "_resolve_provider_and_key",
+        create_autospec(
+            metrics_mod._resolve_provider_and_key,
+            return_value=(mkt_prov, "yfinance", True),
+        ),
+    )
+    monkeypatch.setattr(
+        metrics_mod,
+        "_resolve_financial_provider",
+        create_autospec(
+            metrics_mod._resolve_financial_provider,
+            return_value=FinancialDataProvider(financial=None),
+        ),
+    )
+
+    long_corr_col = {
+        "column_id": str(uuid.uuid4()),
+        "user_id": "u_warm",
+        "slug": "corr_tlt_500",
+        "label": "TLT 500日相关性",
+        "format_type": "number",
+        "decimals": 2,
+        "formula_spec": {
+            "kind": "series_op",
+            "op": "rolling_corr",
+            "window_days": 500,
+            "benchmark": "TLT",
+        },
+    }
+    orig_list_custom_columns = metrics_mod.list_custom_columns
+    monkeypatch.setattr(
+        metrics_mod,
+        "list_custom_columns",
+        create_autospec(orig_list_custom_columns, return_value=[long_corr_col]),
+    )
+
+    svc = metrics_mod.WatchlistMetricsService()
+
+    # 1. Cold pass (`wait_for_cold=False`): NVDA long bars & TLT benchmark are warming -> pending!
+    res_cold = await svc.get_metrics_for_user(
+        "u_warm", wait_for_cold=False, include_valuation=False
+    )
+    assert res_cold["ok"] is True
+    assert res_cold["pending_symbols"] == ["NVDA"]
+    assert res_cold["pending_benchmark_symbols"] == ["TLT"]
+    assert res_cold["items"]["NVDA"]["custom_columns"]["corr_tlt_500"] is None
+
+    # 2. Release background warmup tasks and wait for them to complete
+    warmup_gate.set()
+    inflight = list(metrics_mod._INFLIGHT_BARS.values())
+    if inflight:
+        await asyncio.gather(*inflight)
+
+    # 3. Warm pass (`wait_for_cold=False`): pending clears and custom column is populated!
+    res_warm = await svc.get_metrics_for_user(
+        "u_warm", wait_for_cold=False, include_valuation=False
+    )
+    assert res_warm["ok"] is True
+    assert res_warm["pending_symbols"] == []
+    assert res_warm["pending_benchmark_symbols"] == []
+    assert isinstance(res_warm["items"]["NVDA"]["custom_columns"]["corr_tlt_500"], float)
+
+    # 4. Also verify long-bars-only (no benchmark) marks NVDA pending while warming
+    metrics_mod._clear_metrics_cache_for_tests()
+    await metrics_mod._write_bars_to_cache(ck_420, bars_420)
+    metrics_mod._SNAPSHOT_CACHE["NVDA"] = (
+        time.monotonic(),
+        {"symbol": "NVDA", "price": bars_420[-1]["close"], "previous_close": bars_420[-2]["close"], "currency": "USD"},
+    )
+    warmup_gate.clear()
+    long_dd_col = {
+        "column_id": str(uuid.uuid4()),
+        "user_id": "u_warm",
+        "slug": "dd_500",
+        "label": "500日回撤",
+        "format_type": "percent",
+        "decimals": 1,
+        "formula_spec": {"kind": "series_op", "op": "drawdown_from_high", "window_days": 500},
+    }
+    monkeypatch.setattr(
+        metrics_mod,
+        "list_custom_columns",
+        create_autospec(orig_list_custom_columns, return_value=[long_dd_col]),
+    )
+    res_long_cold = await svc.get_metrics_for_user(
+        "u_warm", wait_for_cold=False, include_valuation=False
+    )
+    assert res_long_cold["pending_symbols"] == ["NVDA"]
+    assert res_long_cold["pending_benchmark_symbols"] == []
+    assert res_long_cold["items"]["NVDA"]["custom_columns"]["dd_500"] is None
+
+    warmup_gate.set()
+    inflight2 = list(metrics_mod._INFLIGHT_BARS.values())
+    if inflight2:
+        await asyncio.gather(*inflight2)
+
+    res_long_warm = await svc.get_metrics_for_user(
+        "u_warm", wait_for_cold=False, include_valuation=False
+    )
+    assert res_long_warm["pending_symbols"] == []
+    assert isinstance(res_long_warm["items"]["NVDA"]["custom_columns"]["dd_500"], float)
+    metrics_mod._clear_metrics_cache_for_tests()
+    cc_mod._clear_custom_column_cache_for_tests()
