@@ -458,7 +458,7 @@ def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=No
                 remaining.append(j['key'])
         out={'ok':True,'status':'partial' if remaining else 'ok','indexed':indexed,'skipped':skipped,
              'errors':errors,'pending_jobs':len(remaining),'jobs':jobs,'ocr_calls':0}
-        if not legacy_gmail_only:
+        if not legacy_gmail_only and (proxy_ctx is not None or paused > 0):
             out['paused']=paused
         return out
     finally:lock.close()

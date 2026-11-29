@@ -212,16 +212,17 @@ def create_market_digest_tools() -> list[BaseTool]:
                 return _finish_prepare(status, payload, parsed, execution_id)
 
             # Mode 2: shadow_compare / shadow_compare_user_only — Gmail production (digest + TMTB)
-            # runs and persists FIRST in its own subprocess with ZERO Feishu token calls beforehand;
-            # as soon as formal prepare returns, hand off Feishu token acquisition and isolated
-            # shadow-compare to a decoupled background task and RETURN formal_response IMMEDIATELY
-            # so shadow slowness, timeout, or failure NEVER delays or cancels the formal result.
+            # runs and persists FIRST via the exact verbatim formal 2-key prepare path with ZERO
+            # shadow fields or Feishu token calls; as soon as formal prepare returns, hand off
+            # Feishu token acquisition and isolated shadow-compare to a decoupled background task
+            # and RETURN formal_response IMMEDIATELY so shadow slowness, timeout, or failure NEVER
+            # delays or cancels the formal result.
             if ingest_backend in _GMAIL_PROD_SHADOW_BACKENDS:
                 try:
                     status, payload = await _post_market_digest_prepare(
                         parsed,
                         execution_id,
-                        shadow_backend=ingest_backend,
+                        mail_bundle=None,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -381,8 +382,6 @@ async def _post_market_digest_prepare(
     *,
     mail_bundle: Mapping[str, Any] | None = None,
     reuse_only: bool = False,
-    shadow_failure: Mapping[str, Any] | None = None,
-    shadow_backend: str | None = None,
 ) -> tuple[int, dict[str, Any] | None]:
     if reuse_only:
         body: dict[str, Any] = {
@@ -391,22 +390,8 @@ async def _post_market_digest_prepare(
             "automation_execution_id": execution_id,
             "reuse_only": True,
         }
-    elif shadow_failure is not None:
-        body = {
-            "schema_version": 2,
-            "period": parsed["period"],
-            "automation_execution_id": execution_id,
-            "shadow_failure": dict(shadow_failure),
-        }
-    elif shadow_backend is not None:
-        body = {
-            "schema_version": 2,
-            "period": parsed["period"],
-            "automation_execution_id": execution_id,
-            "shadow_backend": str(shadow_backend),
-        }
     elif mail_bundle is None:
-        # Legacy two-key request body for DALTON_MAIL_INGEST_BACKEND=legacy_gws (§4.1(2))
+        # Legacy two-key request body for legacy_gws and Gmail-production shadow modes
         body = {
             "period": parsed["period"],
             "automation_execution_id": execution_id,

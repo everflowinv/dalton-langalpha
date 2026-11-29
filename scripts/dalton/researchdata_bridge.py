@@ -22643,35 +22643,28 @@ class ResearchDataBridge:
     async def handle_market_digest_prepare(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Handle `POST /internal/market-digest/prepare`.
 
-        Accepts both the legacy two-key body (`period`, `automation_execution_id`) for
-        `legacy_gws` and the `schema_version: 2` body carrying `mail_bundle` (§4.1(2)).
+        Accepts ONLY formal prepare requests:
+        - Legacy two-key body (`period`, `automation_execution_id`) for `legacy_gws` and Gmail
+          production in shadow modes;
+        - `schema_version: 2` + `reuse_only: true` (Feishu production reuse check);
+        - `schema_version: 2` + Feishu-production `mail_bundle`.
+        Shadow fields (`shadow_failure`, `shadow_backend`) and Gmail-production shadow
+        `mail_bundle` are rejected here and must use `POST /internal/market-digest/shadow-compare`.
         The admin token gate already ran. Config and state-root checks finish
         before a prepare thread starts. Cancelling this request leaves that
         thread running; it is not replaced and it does not kill the child.
         """
         body_keys = set(body)
         is_reuse_only = "reuse_only" in body_keys
-        is_shadow_failed = "shadow_failure" in body_keys
-        is_shadow_prepare = "shadow_backend" in body_keys
         is_v2 = (
             "schema_version" in body_keys
             or "mail_bundle" in body_keys
             or is_reuse_only
-            or is_shadow_failed
-            or is_shadow_prepare
         )
         allowed_keys = (
             _PREPARE_REQUEST_V2_REUSE_KEYS
             if is_reuse_only
-            else (
-                _PREPARE_REQUEST_V2_SHADOW_FAILED_KEYS
-                if is_shadow_failed
-                else (
-                    _PREPARE_REQUEST_V2_SHADOW_PREPARE_KEYS
-                    if is_shadow_prepare
-                    else (_PREPARE_REQUEST_V2_KEYS if is_v2 else _PREPARE_REQUEST_KEYS)
-                )
-            )
+            else (_PREPARE_REQUEST_V2_KEYS if is_v2 else _PREPARE_REQUEST_KEYS)
         )
         if body_keys != allowed_keys:
             if body_keys - allowed_keys:
@@ -22686,25 +22679,15 @@ class ResearchDataBridge:
                         "schema_version, period, automation_execution_id, and reuse_only are required."
                         if is_reuse_only
                         else (
-                            "schema_version, period, automation_execution_id, and shadow_failure are required."
-                            if is_shadow_failed
-                            else (
-                                "schema_version, period, automation_execution_id, and shadow_backend are required."
-                                if is_shadow_prepare
-                                else (
-                                    "schema_version, period, automation_execution_id, and mail_bundle are required."
-                                    if is_v2
-                                    else "period and automation_execution_id are required."
-                                )
-                            )
+                            "schema_version, period, automation_execution_id, and mail_bundle are required."
+                            if is_v2
+                            else "period and automation_execution_id are required."
                         )
                     ),
                 )
             _log_market_digest_prepare(status, payload)
             return status, payload
         mail_bundle: dict[str, Any] | None = None
-        shadow_failure: dict[str, Any] | None = None
-        shadow_backend: str | None = None
         reuse_only = False
         if is_v2:
             raw_sv = body.get("schema_version")
@@ -22722,29 +22705,23 @@ class ResearchDataBridge:
                     _log_market_digest_prepare(status, payload)
                     return status, payload
                 reuse_only = True
-            elif is_shadow_failed:
-                shadow_failure, sf_err = _validate_prepare_shadow_failure(
-                    body.get("shadow_failure")
-                )
-                if sf_err is not None:
-                    _log_market_digest_prepare(sf_err[0], sf_err[1])
-                    return sf_err
-            elif is_shadow_prepare:
-                raw_sb = body.get("shadow_backend")
-                if raw_sb not in _GMAIL_PROD_SHADOW_BACKENDS:
-                    status, payload = _market_digest_reject(
-                        400,
-                        "invalid_shadow_backend",
-                        "shadow_backend must be a Gmail-production shadow mode.",
-                    )
-                    _log_market_digest_prepare(status, payload)
-                    return status, payload
-                shadow_backend = str(raw_sb)
             else:
                 mail_bundle, mb_err = _validate_prepare_mail_bundle(body.get("mail_bundle"))
                 if mb_err is not None:
                     _log_market_digest_prepare(mb_err[0], mb_err[1])
                     return mb_err
+                assert mail_bundle is not None
+                if (
+                    mail_bundle.get("production_source") == "legacy_gws"
+                    or mail_bundle.get("ingest_backend") in _GMAIL_PROD_SHADOW_BACKENDS
+                ):
+                    status, payload = _market_digest_reject(
+                        400,
+                        "invalid_mail_bundle",
+                        "Shadow compare requests must use /internal/market-digest/shadow-compare.",
+                    )
+                    _log_market_digest_prepare(status, payload)
+                    return status, payload
         period = body.get("period")
         if period not in {"AM", "PM"}:
             status, payload = _market_digest_reject(
@@ -22807,22 +22784,6 @@ class ResearchDataBridge:
                     period,
                     execution_id,
                     reuse_only=True,
-                )
-            elif shadow_failure is not None:
-                result = await asyncio.to_thread(
-                    _call_prepare_execution_inputs,
-                    loaded,
-                    period,
-                    execution_id,
-                    shadow_failure=shadow_failure,
-                )
-            elif shadow_backend is not None:
-                result = await asyncio.to_thread(
-                    _call_prepare_execution_inputs,
-                    loaded,
-                    period,
-                    execution_id,
-                    shadow_backend=shadow_backend,
                 )
             elif mail_bundle is None:
                 result = await asyncio.to_thread(
@@ -27674,9 +27635,6 @@ _PREPARE_REQUEST_V2_REUSE_KEYS = frozenset(
 _PREPARE_REQUEST_V2_SHADOW_FAILED_KEYS = frozenset(
     {"schema_version", "period", "automation_execution_id", "shadow_failure"}
 )
-_PREPARE_REQUEST_V2_SHADOW_PREPARE_KEYS = frozenset(
-    {"schema_version", "period", "automation_execution_id", "shadow_backend"}
-)
 _PREPARE_SHADOW_FAILURE_KEYS = frozenset({"ingest_backend", "reason"})
 _GMAIL_PROD_SHADOW_BACKENDS = frozenset({"shadow_compare", "shadow_compare_user_only"})
 _PREPARE_MAIL_BUNDLE_KEYS = frozenset(
@@ -28040,8 +27998,6 @@ def _call_prepare_execution_inputs(
     backend_base_url: str = "",
     admin_token: str = "",
     reuse_only: bool = False,
-    shadow_failure: dict[str, Any] | None = None,
-    shadow_backend: str | None = None,
 ) -> dict[str, Any]:
     try:
         from scripts.dalton.market_digest_inputs import prepare_execution_inputs
@@ -28049,20 +28005,6 @@ def _call_prepare_execution_inputs(
         from market_digest_inputs import prepare_execution_inputs
     if reuse_only:
         return prepare_execution_inputs(config, period, execution_id, reuse_only=True)
-    if shadow_failure is not None:
-        return prepare_execution_inputs(
-            config,
-            period,
-            execution_id,
-            shadow_failure=shadow_failure,
-        )
-    if shadow_backend is not None:
-        return prepare_execution_inputs(
-            config,
-            period,
-            execution_id,
-            shadow_backend=shadow_backend,
-        )
     if mail_bundle is None:
         return prepare_execution_inputs(config, period, execution_id)
     return prepare_execution_inputs(
