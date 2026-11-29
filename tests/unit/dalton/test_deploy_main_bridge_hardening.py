@@ -76,6 +76,16 @@ def _setup_bridge_deploy_env(
     bridge_clock_step_s: int = 10,
     bare_token_only_self_test_fail: bool = False,
     bare_tokens_to_emit: list[str] | None = None,
+    host_kickstart_fail: bool = False,
+    host_kickstart_no_pid_change: bool = False,
+    busy_after_bridge: bool = False,
+    wait_idle_fail_after_bridge: bool = False,
+    bridge_healthz_uninitialized: bool = False,
+    corrupt_handoff_journal: bool = False,
+    create_host_connectors_dir: bool = False,
+    corrupt_journal_on_host_ks_num: int = 0,
+    research_host_healthz_after_ks_json: str | None = None,
+    research_host_healthz_revert_json: str | None = None,
 ) -> dict[str, Path | str]:
     origin = tmp_path / "origin.git"
     subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
@@ -121,7 +131,20 @@ def _setup_bridge_deploy_env(
         _REPO_ROOT / "scripts/dalton/ops/prod/backend_busy_threads.sql",
         seed / "scripts/dalton/ops/prod/backend_busy_threads.sql",
     )
-    (seed / "scripts/dalton/ops/prod/wait_backend_idle.sh").write_text("#!/bin/bash\nexit 0\n")
+    (seed / "scripts/dalton/ops/prod/wait_backend_idle.sh").write_text(
+        f"""#!/bin/bash
+set -euo pipefail
+echo "wait_backend_idle:called" >> "{events_trace}"
+if [ -f "{tmp_path}/bridge_ready.marker" ]; then
+  echo "wait_backend_idle:post_bridge" >> "{events_trace}"
+  if [ "{1 if wait_idle_fail_after_bridge else 0}" = "1" ]; then
+    exit 1
+  fi
+  echo "0" > "{tmp_path}/post_bridge_busy.state"
+fi
+exit 0
+"""
+    )
     (seed / "scripts/dalton/ops/prod/wait_backend_idle.sh").chmod(0o755)
     (seed / "scripts/dalton/build_frontend_prod.sh").write_text(
         """#!/bin/bash
@@ -196,9 +219,15 @@ if "--self-test" in sys.argv:
     (repo / ".venv/bin").mkdir(parents=True, exist_ok=True)
     (repo / ".venv/bin/python").symlink_to(sys.executable)
 
-    # Optional ownership journal
-    if handoff_target_owner is not None:
-        journal_path = repo / "var/dalton/cutover-snapshots/research-host/handoff-journal.json"
+    # Optional ownership journal / host_connectors dir
+    journal_path = repo / "var/dalton/cutover-snapshots/research-host/handoff-journal.json"
+    if create_host_connectors_dir:
+        (repo / "scripts/dalton/research_runtime/host_connectors").mkdir(parents=True, exist_ok=True)
+        (repo / "scripts/dalton/research_runtime/host_connectors/__init__.py").write_text("")
+    if corrupt_handoff_journal:
+        journal_path.parent.mkdir(parents=True, exist_ok=True)
+        journal_path.write_text("{corrupt json", encoding="utf-8")
+    elif handoff_target_owner is not None:
         journal_path.parent.mkdir(parents=True, exist_ok=True)
         journal_path.write_text(json.dumps({"target_owner": handoff_target_owner}), encoding="utf-8")
 
@@ -365,6 +394,8 @@ exec /bin/date "$@"
     # Track forward vs revert phase via kickstart count & drain state
     host_ks_count = tmp_path / "host_ks.count"
     host_ks_count.write_text("0")
+    host_pid_file = tmp_path / "host.pid"
+    host_pid_file.write_text("1240")
     bridge_ks_count = tmp_path / "bridge_ks.count"
     bridge_ks_count.write_text("0")
     bridge_hz_count = tmp_path / "bridge_hz.count"
@@ -375,6 +406,8 @@ exec /bin/date "$@"
     drain_poll_count.write_text("0")
     drain_state_file = tmp_path / "host_draining.state"
     drain_state_file.write_text("0")
+    post_bridge_busy_file = tmp_path / "post_bridge_busy.state"
+    post_bridge_busy_file.write_text("1" if busy_after_bridge else "0")
 
     (fake_bin / "git").write_text(
         f"""#!/bin/bash
@@ -394,6 +427,7 @@ case "${{1:-}}" in
     if [[ "$*" == *"com.dalton.research-host"* ]]; then
       if [ "{1 if research_host_loaded else 0}" = "1" ]; then
         echo "state = running"
+        echo "pid = $(cat "{host_pid_file}")"
         exit 0
       fi
       exit 113
@@ -424,11 +458,22 @@ case "${{1:-}}" in
     elif [[ "$*" == *"com.dalton.research-host"* ]]; then
       c=$(( $(cat "{host_ks_count}") + 1 ))
       echo "$c" > "{host_ks_count}"
-      echo "0" > "{drain_state_file}"
       echo "launchctl:kickstart:research-host:#${{c}}" >> "{events_trace}"
+      if [ "$c" -eq 1 ] && [ "{1 if host_kickstart_fail else 0}" = "1" ]; then
+        exit 1
+      fi
+      if [ "$c" -eq 1 ] && [ "{1 if host_kickstart_no_pid_change else 0}" = "1" ]; then
+        exit 0
+      fi
       if [ "$c" -ge 2 ] && [ "{1 if revert_host_kickstart_fail else 0}" = "1" ]; then
         exit 1
       fi
+      if [ "{corrupt_journal_on_host_ks_num}" -gt 0 ] && [ "$c" -eq "{corrupt_journal_on_host_ks_num}" ]; then
+        rm -f "{journal_path}" 2>/dev/null || true
+      fi
+      cur_pid=$(cat "{host_pid_file}")
+      echo $((cur_pid + 1)) > "{host_pid_file}"
+      echo "0" > "{drain_state_file}"
       exit 0
     elif [[ "$*" == *"com.dalton.researchdata-bridge"* ]]; then
       c=$(( $(cat "{bridge_ks_count}") + 1 ))
@@ -440,7 +485,7 @@ case "${{1:-}}" in
   list)
     echo "123 0 com.dalton.researchdata-bridge"
     if [ "{1 if research_host_loaded else 0}" = "1" ]; then
-      echo "124 0 com.dalton.research-host"
+      echo "$(cat "{host_pid_file}") 0 com.dalton.research-host"
     fi
     exit 0
     ;;
@@ -459,6 +504,10 @@ case "${{1:-}}" in
     exit 0
     ;;
   inspect)
+    if [[ "$*" == *"com.docker.compose.project"* ]]; then
+      echo "dalton-langalpha"
+      exit 0
+    fi
     echo "backend mem_limit=6442450944"
     exit 0
     ;;
@@ -478,6 +527,11 @@ case "${{1:-}}" in
       echo "146"
       exit 0
     elif [[ "$*" == *"conversation_threads"* ]]; then
+      if [ -f "{tmp_path}/bridge_ready.marker" ]; then
+        echo "busy_check:post_bridge" >> "{events_trace}"
+        cat "{post_bridge_busy_file}"
+        exit 0
+      fi
       echo "0"
       exit 0
     elif [[ "$*" == *"alembic.ini current"* ]]; then
@@ -489,17 +543,22 @@ case "${{1:-}}" in
     fi
     ;;
   compose)
-    if [ "${{2:-}}" = "config" ] && [ "${{3:-}}" = "--services" ]; then
+    if [[ "$*" == *"config --services"* ]]; then
       echo "backend"
       echo "crawler"
       exit 0
     elif [ "${{2:-}}" = "config" ] || [[ "$*" == *" config"* ]]; then
+      echo "name: dalton-langalpha"
       echo "services:"
+      echo "  backend:"
+      echo "    image: dalton-langalpha-backend:latest"
+      echo "  crawler:"
+      echo "    image: dalton-langalpha-backend"
       echo "  edge:"
       echo "    volumes:"
       echo "      - ./web/releases:/srv-releases:ro"
       exit 0
-    elif [ "${{2:-}}" = "up" ]; then
+    elif [ "${{2:-}}" = "up" ] || [[ "$*" == *" up "* ]]; then
       echo "docker:compose_up:$*" >> "{events_trace}"
       exit 0
     fi
@@ -513,6 +572,12 @@ exit 99
     rh_healthz_file = tmp_path / "rh_healthz.json"
     if research_host_healthz_json is not None:
         rh_healthz_file.write_text(research_host_healthz_json, encoding="utf-8")
+    rh_healthz_after_ks_file = tmp_path / "rh_healthz_after_ks.json"
+    if research_host_healthz_after_ks_json is not None:
+        rh_healthz_after_ks_file.write_text(research_host_healthz_after_ks_json, encoding="utf-8")
+    rh_healthz_revert_file = tmp_path / "rh_healthz_revert.json"
+    if research_host_healthz_revert_json is not None:
+        rh_healthz_revert_file.write_text(research_host_healthz_revert_json, encoding="utf-8")
 
     (fake_bin / "curl").write_text(
         f"""#!/bin/bash
@@ -580,7 +645,20 @@ if [[ "$*" == *":8951/admin/drain"* ]]; then
   fi
 fi
 if [[ "$*" == *":8951/healthz"* ]]; then
-  echo "curl:research_host_healthz" >> "{events_trace}"
+  hc=$(cat "{host_ks_count}")
+  if [ "$hc" -eq 0 ] && [ "$(cat "{drain_state_file}")" = "0" ] && ! grep -q "curl:research_host_undrain_post" "{events_trace}" 2>/dev/null; then
+    echo "curl:research_host_pre_healthz" >> "{events_trace}"
+  else
+    echo "curl:research_host_healthz" >> "{events_trace}"
+  fi
+  if [ "$hc" -ge 2 ] && [ -f "{rh_healthz_revert_file}" ]; then
+    cat "{rh_healthz_revert_file}"
+    exit 0
+  fi
+  if [ "$hc" -eq 1 ] && [ -f "{rh_healthz_after_ks_file}" ]; then
+    cat "{rh_healthz_after_ks_file}"
+    exit 0
+  fi
   if [ -f "{rh_healthz_file}" ]; then
     cat "{rh_healthz_file}"
     exit 0
@@ -601,11 +679,18 @@ if [[ "$*" == *":8960/healthz"* ]]; then
   if [ "$bc" -eq 1 ] && [ "$bh" -le "{bridge_health_fail_polls}" ]; then
     exit 28
   fi
-  if [ "$bc" -ge 2 ] && [ "{1 if revert_bridge_health_fail else 0}" = "1" ]; then
-    echo '{{"ok":false,"draining":false}}'
+  if [ "$bc" -eq 1 ] && [ "{1 if bridge_healthz_uninitialized else 0}" = "1" ]; then
+    echo '{{"ok":true,"status":"ok","draining":false,"server_version":"unknown"}}'
     exit 0
   fi
-  echo '{{"ok":true,"draining":false}}'
+  if [ "$bc" -ge 2 ] && [ "{1 if revert_bridge_health_fail else 0}" = "1" ]; then
+    echo '{{"ok":false,"draining":false,"server_version":"unknown"}}'
+    exit 0
+  fi
+  if [ "$bc" -eq 1 ]; then
+    echo "ready" > "{tmp_path}/bridge_ready.marker"
+  fi
+  echo '{{"ok":true,"status":"ok","draining":false,"server_version":"1.0.0"}}'
   exit 0
 fi
 if [[ "$*" == *":8000/health"* ]]; then
@@ -1440,3 +1525,425 @@ def test_research_host_and_bridge_self_test_cli_offline_no_writes_and_no_pycache
     assert pycache_hits == [], f"Self-test wrote bytecode into checkout: {pycache_hits}"
     # No data or lock files written under isolated HOME besides bridge.env
     assert sorted(p.name for p in iso_home.iterdir()) == ["bridge.env"]
+
+
+def test_bridge_rechecks_backend_idle_after_host_and_bridge_ready_before_restarting_backend(
+    tmp_path: Path,
+) -> None:
+    """With --bridge, after both research-host and researchdata-bridge are ready and BEFORE
+    touching backend/crawler, deploy re-checks backend idle via wait_backend_idle.sh:
+    Case 1: work starts during --bridge wait, wait_backend_idle.sh drains it, then backend restarts.
+    Case 2: work stays busy (wait_backend_idle.sh fails) -> reverts without restarting backend."""
+    # Case 1: busy after bridge ready -> wait_backend_idle runs before docker restart backend
+    c1 = tmp_path / "busy_then_idle"
+    c1.mkdir()
+    ctx1 = _setup_bridge_deploy_env(
+        c1,
+        research_host_loaded=True,
+        busy_after_bridge=True,
+        wait_idle_fail_after_bridge=False,
+    )
+    res1 = _run_deploy(ctx1, c1, args=["--bridge"])
+    assert res1.returncode == 0, res1.stdout + res1.stderr
+    assert "work started during research-host/bridge restart; waiting for idle again" in res1.stdout
+
+    events1 = Path(ctx1["events_trace"]).read_text().splitlines()
+    idx_bridge_hz = events1.index("curl:bridge_healthz:#1:try1")
+    idx_post_busy = events1.index("busy_check:post_bridge")
+    idx_wait_idle_post = events1.index("wait_backend_idle:post_bridge")
+    idx_backend_restart = next(i for i, e in enumerate(events1) if e.startswith("docker:restart"))
+    assert idx_bridge_hz < idx_post_busy < idx_wait_idle_post < idx_backend_restart, (
+        f"Expected post-bridge idle check before backend restart: {events1}"
+    )
+
+    # Case 2: stays busy after bridge ready -> reverts without touching backend
+    c2 = tmp_path / "still_busy"
+    c2.mkdir()
+    ctx2 = _setup_bridge_deploy_env(
+        c2,
+        research_host_loaded=True,
+        busy_after_bridge=True,
+        wait_idle_fail_after_bridge=True,
+    )
+    res2 = _run_deploy(ctx2, c2, args=["--bridge"])
+    assert res2.returncode != 0
+    assert "still busy after research-host/bridge restart: reverting (backend not restarted)" in res2.stdout
+    assert subprocess.check_output(["git", "-C", str(ctx2["repo"]), "rev-parse", "HEAD"], text=True).strip() == ctx2["v1"]
+    events2 = Path(ctx2["events_trace"]).read_text().splitlines()
+    assert not any(e.startswith("docker:restart") or e.startswith("docker:compose_up") for e in events2)
+
+
+def test_research_host_kickstart_failure_or_unchanged_pid_undrains_live_old_process(
+    tmp_path: Path,
+) -> None:
+    """Separates 'restart initiated' from 'process replaced':
+    Case 1: launchctl kickstart fails while old PID is still alive (including under migration
+            protection) -> restores drain=false and verifies /healthz without revert kickstart.
+    Case 2: launchctl kickstart returns 0 but PID does not change -> detects PID unchanged,
+            fails deploy, restores drain=false and verifies /healthz."""
+    # Case 1: kickstart fails while old PID is alive, even with migration change blocking git reset
+    c1 = tmp_path / "kickstart_fail_migrating"
+    c1.mkdir()
+    ctx1 = _setup_bridge_deploy_env(
+        c1,
+        research_host_loaded=True,
+        host_kickstart_fail=True,
+        with_migration_change=True,
+    )
+    res1 = _run_deploy(ctx1, c1, args=["--bridge"])
+    assert res1.returncode != 0
+    _assert_no_test_tokens(res1)
+    assert "research-host kickstart failed" in res1.stderr
+    assert "research-host undrained and accepting requests" in res1.stdout
+    assert "research_host_restart_initiated=1" in res1.stdout
+    assert "research_host_replaced=0" in res1.stdout
+    assert "AUTO-REVERT ABORTED" in res1.stdout
+
+    events1 = Path(ctx1["events_trace"]).read_text().splitlines()
+    idx_ks1 = events1.index("launchctl:kickstart:research-host:#1")
+    idx_undrain = events1.index("curl:research_host_undrain_post")
+    idx_hz_after_undrain = next(i for i, e in enumerate(events1) if i > idx_undrain and e == "curl:research_host_healthz")
+    assert idx_ks1 < idx_undrain < idx_hz_after_undrain
+    assert "launchctl:kickstart:research-host:#2" not in events1
+    assert not any(e.startswith("docker:restart") for e in events1)
+
+    # Case 2: kickstart exits 0 but PID does NOT change -> detects unreplaced old process & undrains
+    c2 = tmp_path / "pid_unchanged"
+    c2.mkdir()
+    ctx2 = _setup_bridge_deploy_env(
+        c2,
+        research_host_loaded=True,
+        host_kickstart_no_pid_change=True,
+    )
+    res2 = _run_deploy(ctx2, c2, args=["--bridge"])
+    assert res2.returncode != 0
+    _assert_no_test_tokens(res2)
+    assert "process PID did not change" in res2.stderr
+    assert "research-host undrained and accepting requests" in res2.stdout
+    assert "research_host_restart_initiated=1" in res2.stdout
+    assert "research_host_replaced=0" in res2.stdout
+    assert subprocess.check_output(["git", "-C", str(ctx2["repo"]), "rev-parse", "HEAD"], text=True).strip() == ctx2["v1"]
+
+    events2 = Path(ctx2["events_trace"]).read_text().splitlines()
+    idx_ks2 = events2.index("launchctl:kickstart:research-host:#1")
+    idx_undrain2 = events2.index("curl:research_host_undrain_post")
+    idx_hz2 = next(i for i, e in enumerate(events2) if i > idx_undrain2 and e == "curl:research_host_healthz")
+    assert idx_ks2 < idx_undrain2 < idx_hz2
+    assert "launchctl:kickstart:research-host:#2" not in events2
+
+
+def test_launchagent_relative_paths_tilde_home_and_bridge_literal_dollar_secret_redaction(
+    tmp_path: Path,
+) -> None:
+    """Self-test, admin token loading, and secret redaction resolve relative paths under
+    plist WorkingDirectory, expand ~ under plist HOME, and use each service's native config
+    loader (research_host's real load_shared_and_host_env dotenv loader vs researchdata_bridge's
+    real KEY=VALUE _read_env_file_dict preserving literal ${...})."""
+    # Build a clean temporary checkout containing real research_host & researchdata_bridge loaders
+    stage_repo = tmp_path / "stage_repo"
+    (stage_repo / "src/dalton").mkdir(parents=True)
+    (stage_repo / "scripts/dalton").mkdir(parents=True)
+    ignore_pyc = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
+    shutil.copytree(_REPO_ROOT / "src/dalton/research_host", stage_repo / "src/dalton/research_host", ignore=ignore_pyc)
+    shutil.copytree(
+        _REPO_ROOT / "src/dalton/transcription_service",
+        stage_repo / "src/dalton/transcription_service",
+        ignore=ignore_pyc,
+    )
+    shutil.copytree(
+        _REPO_ROOT / "scripts/dalton/research_runtime",
+        stage_repo / "scripts/dalton/research_runtime",
+        ignore=ignore_pyc,
+    )
+    for fname in ("__init__.py", "capabilities.py", "config_env.py", "profile.py", "uvicorn_runtime.py"):
+        src_f = _REPO_ROOT / "src/dalton" / fname
+        if src_f.is_file():
+            shutil.copy2(src_f, stage_repo / "src/dalton" / fname)
+    (stage_repo / "src/__init__.py").write_text("")
+    for py_f in (_REPO_ROOT / "scripts/dalton").glob("*.py"):
+        shutil.copy2(py_f, stage_repo / "scripts/dalton" / py_f.name)
+
+    caller_home = tmp_path / "caller_home"
+    caller_home.mkdir()
+    plist_home = tmp_path / "plist_home"
+    plist_home.mkdir()
+    svc_workdir = tmp_path / "svc_workdir"
+    (svc_workdir / "conf").mkdir(parents=True)
+    (tmp_path / "shared.env").write_text("DALTON_PROFILE=everflow\nSHARED_PREFIX=relPref\n", encoding="utf-8")
+
+    # Case 1: relative --env-file and --repo-env-file resolved under plist WorkingDirectory using real research_host loader
+    rel_admin_tok = "rel-workdir-admin-secret-77889900"
+    (svc_workdir / "conf/host.env").write_text(
+        f'DALTON_RESEARCH_ADMIN_TOKEN="${{SHARED_PREFIX}}_{rel_admin_tok}" # inline comment\n'
+        f"DALTON_RESEARCH_HOST_TOKEN=rel-host-token-112233\n",
+        encoding="utf-8",
+    )
+    # Decoy file under repo root that MUST NOT be read when WorkingDirectory is svc_workdir
+    (stage_repo / "conf").mkdir(parents=True)
+    (stage_repo / "conf/host.env").write_text("DALTON_RESEARCH_ADMIN_TOKEN=WRONG-REPO-TOKEN\n", encoding="utf-8")
+
+    rel_host_plist = tmp_path / "rel-host.plist"
+    _write_plist(
+        rel_host_plist,
+        {
+            "Label": "com.dalton.research-host",
+            "WorkingDirectory": str(svc_workdir),
+            "ProgramArguments": [
+                str(sys.executable),
+                "-m",
+                "src.dalton.research_host",
+                "--env-file",
+                "conf/host.env",
+                "--repo-env-file",
+                "../shared.env",
+            ],
+            "EnvironmentVariables": {
+                "HOME": str(plist_home),
+                "PYTHONPATH": f"{stage_repo}/src:{stage_repo}",
+                "DALTON_RESEARCH_HOST_EXTRA_MODULES": "host_connectors",
+                "DALTON_RESEARCH_HOST_EXTRA_PYTHONPATH": str(stage_repo / "scripts/dalton/research_runtime"),
+            },
+        },
+    )
+
+    venv_bin = str(Path(sys.executable).parent)
+    base_env = {
+        "PATH": f"{venv_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": str(caller_home),
+        "DALTON_DEPLOY_LIB_ONLY": "1",
+        "DALTON_REPO_ROOT": str(stage_repo),
+        "DALTON_RESEARCH_HOST_PLIST_FILE": str(rel_host_plist),
+    }
+    res_rel = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            f'source "{_DEPLOY_SCRIPT}" && run_research_host_self_test && tok=$(_read_research_host_admin_token) && printf "TOK=%s\\n" "$tok"',
+        ],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_rel.returncode == 0, res_rel.stdout + res_rel.stderr
+    assert "research-host pre-deploy self-test ok" in res_rel.stdout
+    assert f"TOK=relPref_{rel_admin_tok}" in res_rel.stdout
+
+    # Case 2: ~ paths expanded under plist EnvironmentVariables["HOME"] (NOT caller HOME)
+    tilde_admin_tok = "tilde-plist-home-admin-secret-445566"
+    (plist_home / "custom").mkdir(parents=True)
+    (plist_home / "custom/host.env").write_text(
+        f'DALTON_RESEARCH_ADMIN_TOKEN="{tilde_admin_tok}"\n',
+        encoding="utf-8",
+    )
+    # Decoy under caller_home that MUST NOT be used
+    (caller_home / "custom").mkdir(parents=True)
+    (caller_home / "custom/host.env").write_text(
+        'DALTON_RESEARCH_ADMIN_TOKEN="WRONG-CALLER-HOME-TOKEN"\n',
+        encoding="utf-8",
+    )
+    tilde_host_plist = tmp_path / "tilde-host.plist"
+    _write_plist(
+        tilde_host_plist,
+        {
+            "Label": "com.dalton.research-host",
+            "WorkingDirectory": str(svc_workdir),
+            "ProgramArguments": [
+                str(sys.executable),
+                "-m",
+                "src.dalton.research_host",
+                "--env-file",
+                "~/custom/host.env",
+                "--repo-env-file",
+                "../shared.env",
+            ],
+            "EnvironmentVariables": {
+                "HOME": str(plist_home),
+                "PYTHONPATH": f"{stage_repo}/src:{stage_repo}",
+                "DALTON_RESEARCH_HOST_EXTRA_MODULES": "host_connectors",
+                "DALTON_RESEARCH_HOST_EXTRA_PYTHONPATH": str(stage_repo / "scripts/dalton/research_runtime"),
+            },
+        },
+    )
+    res_tilde = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            f'source "{_DEPLOY_SCRIPT}" && run_research_host_self_test && tok=$(_read_research_host_admin_token) && printf "TOK=%s\\n" "$tok"',
+        ],
+        env={**base_env, "DALTON_RESEARCH_HOST_PLIST_FILE": str(tilde_host_plist)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_tilde.returncode == 0, res_tilde.stdout + res_tilde.stderr
+    assert f"TOK={tilde_admin_tok}" in res_tilde.stdout
+
+    # Case 3: Bridge env with literal ${...} token loaded through bridge's REAL _read_env_file_dict
+    # under plist HOME (~) and WorkingDirectory; failing self-test emits the actual parsed bare token
+    # and redactor masks it completely without corrupting ${...}.
+    literal_dollar_token = "br_${LITERAL_KEEP}_secret9988"
+    (plist_home / "bridge-cfg").mkdir(parents=True)
+    (plist_home / "bridge-cfg/bridge.env").write_text(
+        f"DALTON_BRIDGE_TOKEN={literal_dollar_token}\n",
+        encoding="utf-8",
+    )
+    # Create a tiny failing runner that imports the REAL bridge _read_env_file_dict & prints its parsed token bare
+    failing_bridge_runner = tmp_path / "fail_bridge_runner.py"
+    failing_bridge_runner.write_text(
+        "import importlib.util, os, sys\n"
+        "from pathlib import Path\n"
+        f"spec = importlib.util.spec_from_file_location('real_bridge', {str(stage_repo / 'scripts/dalton/researchdata_bridge.py')!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "env_p = Path(os.path.expanduser(os.environ['DALTON_BRIDGE_ENV_FILE']))\n"
+        "parsed = mod._read_env_file_dict(env_p)\n"
+        "print('bridge-fatal-crash ' + parsed['DALTON_BRIDGE_TOKEN'], file=sys.stderr)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    bridge_plist = tmp_path / "bridge-literal.plist"
+    _write_plist(
+        bridge_plist,
+        {
+            "Label": "com.dalton.researchdata-bridge",
+            "WorkingDirectory": str(svc_workdir),
+            "ProgramArguments": [str(sys.executable), str(failing_bridge_runner)],
+            "EnvironmentVariables": {
+                "HOME": str(plist_home),
+                "PYTHONPATH": f"{stage_repo}/src:{stage_repo}",
+                "DALTON_BRIDGE_ENV_FILE": "~/bridge-cfg/bridge.env",
+            },
+        },
+    )
+    res_bridge_redact = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            f'source "{_DEPLOY_SCRIPT}" && run_bridge_self_test',
+        ],
+        env={**base_env, "DALTON_BRIDGE_PLIST_FILE": str(bridge_plist)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_bridge_redact.returncode != 0
+    assert literal_dollar_token not in (res_bridge_redact.stdout + res_bridge_redact.stderr)
+    assert "bridge-fatal-crash [REDACTED]" in res_bridge_redact.stderr
+
+
+def test_guidepoint_ownership_pinned_before_restart_and_fails_closed_when_unconfirmable(
+    tmp_path: Path,
+) -> None:
+    """Guidepoint ownership hardening:
+    Case 1: Production checkout (host_connectors present) with missing/corrupt handoff-journal.json
+            aborts BEFORE draining or kickstarting research-host.
+    Case 2: Ownership confirmed as research_host_8951 before restart; journal vanishes during forward
+            restart and restarted host falls back to standby/legacy_proxy_8943 -> pinned owner STILL rejects it.
+    Case 3: Forward succeeds with lock held, backend health fails triggering revert, and journal vanishes
+            during revert so reverted host starts in standby -> pinned owner STILL rejects it on revert."""
+    standby_fallback_body = json.dumps(
+        {
+            "ok": True,
+            "draining": False,
+            "in_flight": 0,
+            "probes": {
+                "guidepoint": {
+                    "owner_lock_held": False,
+                    "standby": True,
+                    "target_owner": "legacy_proxy_8943",
+                }
+            },
+        }
+    )
+    active_lock_body = json.dumps(
+        {
+            "ok": True,
+            "draining": False,
+            "in_flight": 0,
+            "probes": {
+                "guidepoint": {
+                    "owner_lock_held": True,
+                    "standby": False,
+                    "target_owner": "research_host_8951",
+                }
+            },
+        }
+    )
+
+    # Case 1: corrupt handoff-journal.json on production checkout -> aborts BEFORE drain or kickstart
+    c1 = tmp_path / "corrupt_before_restart"
+    c1.mkdir()
+    ctx1 = _setup_bridge_deploy_env(
+        c1,
+        research_host_loaded=True,
+        create_host_connectors_dir=True,
+        corrupt_handoff_journal=True,
+    )
+    res1 = _run_deploy(ctx1, c1, args=["--bridge"])
+    assert res1.returncode != 0
+    assert "cannot confirm expected Guidepoint ownership before restarting research-host" in res1.stderr
+    events1 = Path(ctx1["events_trace"]).read_text().splitlines()
+    assert not any("drain" in e for e in events1), f"Should not drain when ownership unconfirmable: {events1}"
+    assert not any("kickstart:research-host" in e for e in events1), f"Should not kickstart: {events1}"
+    assert not any(e.startswith("docker:restart") for e in events1)
+
+    # Case 2: journal confirmed as research_host_8951 before restart, vanishes during forward kickstart
+    c2 = tmp_path / "vanish_on_forward"
+    c2.mkdir()
+    ctx2 = _setup_bridge_deploy_env(
+        c2,
+        research_host_loaded=True,
+        handoff_target_owner="research_host_8951",
+        corrupt_journal_on_host_ks_num=1,
+        research_host_healthz_json=active_lock_body,
+        research_host_healthz_after_ks_json=standby_fallback_body,
+        research_host_healthz_revert_json=active_lock_body,
+    )
+    res2 = _run_deploy(ctx2, c2, args=["--bridge"])
+    assert res2.returncode != 0
+    assert "research-host health check failed" in res2.stderr
+    assert subprocess.check_output(["git", "-C", str(ctx2["repo"]), "rev-parse", "HEAD"], text=True).strip() == ctx2["v1"]
+
+    # Case 3: forward succeeds, backend health fails -> revert; journal vanishes during revert kickstart
+    c3 = tmp_path / "vanish_on_revert"
+    c3.mkdir()
+    ctx3 = _setup_bridge_deploy_env(
+        c3,
+        research_host_loaded=True,
+        handoff_target_owner="research_host_8951",
+        backend_health_fail=True,
+        corrupt_journal_on_host_ks_num=2,
+        research_host_healthz_json=active_lock_body,
+        research_host_healthz_after_ks_json=active_lock_body,
+        research_host_healthz_revert_json=standby_fallback_body,
+    )
+    res3 = _run_deploy(ctx3, c3, args=["--bridge"])
+    assert res3.returncode != 0
+    assert "POST-REVERT CHECK: research-host health FAILED" in res3.stdout
+    assert "research_host_health" in res3.stdout
+
+
+def test_bridge_health_rejects_http_200_ok_true_when_mcp_init_failed_server_version_unknown(
+    tmp_path: Path,
+) -> None:
+    """When researchdata-bridge /healthz returns HTTP 200 with ok:true and server_version:'unknown'
+    (MCP initialization failed), wait_bridge_health rejects it and deploy reverts without restarting backend."""
+    ctx = _setup_bridge_deploy_env(
+        tmp_path,
+        research_host_loaded=False,
+        bridge_healthz_uninitialized=True,
+    )
+    res = _run_deploy(ctx, tmp_path, args=["--bridge"])
+    assert res.returncode != 0
+    assert "bridge health: failed" in res.stdout
+    assert "researchdata-bridge health check failed: reverting" in res.stderr
+    assert subprocess.check_output(["git", "-C", str(ctx["repo"]), "rev-parse", "HEAD"], text=True).strip() == ctx["v1"]
+    events = Path(ctx["events_trace"]).read_text().splitlines()
+    assert not any(e.startswith("docker:restart") or e.startswith("docker:compose_up") for e in events)

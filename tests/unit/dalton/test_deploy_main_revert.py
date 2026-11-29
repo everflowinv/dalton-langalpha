@@ -778,9 +778,17 @@ exit 0
 
     trace_lines = trace.read_text().splitlines()
     backend_logs_idx = trace_lines.index("docker:logs --timestamps dalton-langalpha-backend-1")
-    backend_up_idx = trace_lines.index("docker:compose up -d --no-deps backend")
+    backend_up_idx = next(
+        i
+        for i, line in enumerate(trace_lines)
+        if "-f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps backend" in line
+    )
     crawler_logs_idx = trace_lines.index("docker:logs --timestamps dalton-langalpha-crawler-1")
-    crawler_up_idx = trace_lines.index("docker:compose up -d --no-deps --no-build crawler")
+    crawler_up_idx = next(
+        i
+        for i, line in enumerate(trace_lines)
+        if "-f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps --no-build crawler" in line
+    )
     assert backend_logs_idx < backend_up_idx
     assert crawler_logs_idx < crawler_up_idx
 

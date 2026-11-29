@@ -651,7 +651,7 @@ case "${{1:-}}" in
     fi
     ;;
   compose)
-    if [ "${{2:-}}" = "config" ] && [ "${{3:-}}" = "--services" ]; then
+    if [[ "$*" == *"config --services"* ]]; then
       echo "backend"
       echo "crawler"
       exit 0
@@ -661,7 +661,7 @@ case "${{1:-}}" in
       echo "    volumes:"
       echo "      - ./web/releases:/srv-releases:ro"
       exit 0
-    elif [ "${{2:-}}" = "up" ]; then
+    elif [ "${{2:-}}" = "up" ] || [[ "$*" == *" up "* ]]; then
       cur_target=$(readlink "{repo}/web/releases/current" 2>/dev/null || echo none)
       echo "docker_compose_up:$*:current=${{cur_target}}" >> "{events_trace}"
       exit 0
@@ -686,7 +686,7 @@ if [[ "$*" == *":8000/health"* ]]; then
   exit 0
 fi
 if [[ "$*" == *":8960/healthz"* ]]; then
-  echo '{{"ok":true,"draining":false}}'
+  echo '{{"ok":true,"draining":false,"server_version":"1.0.0"}}'
   exit 0
 fi
 if [[ "$*" == *":8962/health"* ]]; then
