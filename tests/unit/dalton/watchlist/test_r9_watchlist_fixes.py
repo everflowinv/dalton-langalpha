@@ -13,6 +13,7 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
@@ -581,4 +582,93 @@ def test_r9_item8_csv_export_bounded_wait_recovers_and_marks_still_pending(
         ["Ticker", "Name", "Price", "TLT Corr"],
         ["NVDA", "NVIDIA", "140.00", "0.45"],
         ["AVGO", "Broadcom", "pending", "pending"],
+    ]
+
+
+def test_r10_csv_export_first_call_timeout_preserves_completed_half_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = FastAPI()
+    app.include_router(watchlist_app.router)
+    app.dependency_overrides[get_current_user_id] = lambda: "user-csv-split"
+    client = TestClient(app)
+
+    monkeypatch.setattr(watchlist_app, "_require_dalton_enabled", lambda: None)
+    monkeypatch.setattr(watchlist_app, "EXPORT_MAX_WAIT_SECONDS", 0.35)
+    monkeypatch.setattr(watchlist_app, "EXPORT_POLL_INTERVAL_SECONDS", 0.02)
+
+    monkeypatch.setattr(
+        "src.dalton.app.watchlist.list_user_coverage_summary",
+        create_autospec(
+            cov_svc.list_user_coverage_summary,
+            return_value={
+                "core": [
+                    {"ticker": "AAPL", "name": "Apple", "tier": "core", "is_private": False},
+                    {"ticker": "MSFT", "name": "Microsoft", "tier": "core", "is_private": False},
+                    {"ticker": "NVDA", "name": "NVIDIA", "tier": "core", "is_private": False},
+                    {"ticker": "TSM", "name": "TSMC", "tier": "core", "is_private": False},
+                ],
+                "watch": [],
+                "radar": [],
+            },
+        ),
+    )
+
+    custom_meta = [{"slug": "corr_tlt", "label": "TLT Corr", "format_type": "number", "decimals": 2}]
+    prices = {"AAPL": 200.0, "MSFT": 400.0, "NVDA": 140.0, "TSM": 180.0}
+    cc_vals = {"AAPL": 0.11, "MSFT": 0.22, "NVDA": 0.33, "TSM": 0.44}
+    seen_batches: list[list[str]] = []
+
+    async def _timeout_first_then_partial(self: Any, uid: str, **kwargs: Any) -> dict[str, Any]:
+        syms = list(kwargs.get("symbols") or [])
+        seen_batches.append(syms)
+        # Full batch (4) hangs past per-batch timeout; right half (["NVDA", "TSM"]) and "TSM" also hang;
+        # left half (["AAPL", "MSFT"]) and single "NVDA" succeed and must be preserved in CSV.
+        if len(syms) == 4 or syms == ["NVDA", "TSM"] or syms == ["TSM"]:
+            await asyncio.sleep(1.0)
+        return {
+            "ok": True,
+            "items": {
+                s: {
+                    "ticker": s,
+                    "is_private": False,
+                    "price": prices[s],
+                    "custom_columns": {"corr_tlt": cc_vals[s]},
+                }
+                for s in syms
+            },
+            "custom_columns": custom_meta,
+            "pending_symbols": [],
+            "snapshot_pending_symbols": [],
+            "pending_custom_column_symbols": [],
+            "pending_valuation_symbols": [],
+            "pending_benchmark_symbols": [],
+            "custom_columns_error": None,
+            "custom_columns_error_code": None,
+        }
+
+    monkeypatch.setattr(
+        metrics_mod.WatchlistMetricsService,
+        "get_metrics_for_user",
+        create_autospec(
+            metrics_mod.WatchlistMetricsService.get_metrics_for_user,
+            side_effect=_timeout_first_then_partial,
+        ),
+    )
+
+    resp = client.get("/api/v1/dalton/watchlist/export?tier=core&columns=price,custom:corr_tlt&locale=zh-CN")
+    assert resp.status_code == 200
+    assert seen_batches[0] == ["AAPL", "MSFT", "NVDA", "TSM"]
+    assert ["AAPL", "MSFT"] in seen_batches
+    assert ["NVDA", "TSM"] in seen_batches
+    assert ["NVDA"] in seen_batches
+    # AAPL, MSFT, NVDA completed and are preserved; only TSM (2 cells) remains pending
+    assert resp.headers["x-watchlist-export-pending-count"] == "2"
+    rows = list(csv.reader(io.StringIO(resp.content.decode("utf-8-sig"))))
+    assert rows == [
+        ["Ticker", "Name", "Price", "TLT Corr"],
+        ["AAPL", "Apple", "200.00", "0.11"],
+        ["MSFT", "Microsoft", "400.00", "0.22"],
+        ["NVDA", "NVIDIA", "140.00", "0.33"],
+        ["TSM", "TSMC", "待更新", "待更新"],
     ]

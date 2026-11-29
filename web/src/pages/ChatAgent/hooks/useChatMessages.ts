@@ -25,7 +25,7 @@ import { createdThreadIdForTuning, createdThreadIdFromSend, type CreatedThreadTu
 // DALTON-HOOK(model-picker-races): resolve live composer tuning/Antigravity variant on queued sends and sanitize Antigravity effort via useCapabilities()
 import { useDaltonQueuedSendTuning } from '@/lib/dalton/threadModelDalton';
 // DALTON-HOOK(watchlist): live watchlist tool result callback type for MarketView chat integration
-import type { WatchlistChatToolEvent } from '@/lib/dalton/watchlist';
+import type { WatchlistChatToolEvent } from '@/lib/dalton/watchlistEvents';
 import { queryKeys } from '@/lib/queryKeys';
 import { randomUUID } from '@/lib/randomUUID'; // DALTON-HOOK(fork-message-identifiers)
 import { holdReload } from '@/lib/reloadHolds';

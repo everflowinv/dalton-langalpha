@@ -1515,16 +1515,16 @@ describe('watchlist pending-only subset polling', () => {
       await vi.advanceTimersByTimeAsync(10);
     });
     expect(requestedBatches[1]).toEqual(['AAPL', 'MSFT']);
-    expect(result.current.data?.pending_custom_column_symbols).toEqual(allSyms);
+    expect(new Set(result.current.data?.pending_custom_column_symbols)).toEqual(new Set(allSyms));
 
-    // Next 4 retries run single-symbol batches and progressively shrink pending set
+    // Next 4 retries run single-symbol batches in rotated queue order and shrink pending set
     for (let i = 0; i < 4; i++) {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(3_010);
         await vi.advanceTimersByTimeAsync(10);
       });
     }
-    expect(requestedBatches.slice(2)).toEqual([['AAPL'], ['MSFT'], ['NVDA'], ['TSM']]);
+    expect(requestedBatches.slice(2)).toEqual([['NVDA'], ['TSM'], ['AAPL'], ['MSFT']]);
     expect(result.current.data?.pending_symbols).toEqual([]);
     expect(result.current.data?.pending_custom_column_symbols).toEqual([]);
     expect(result.current.data?.custom_columns_error).toBeNull();

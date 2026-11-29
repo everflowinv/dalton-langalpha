@@ -49,7 +49,7 @@ import type { ChatMessage } from '@/types/chat';
 // DALTON-HOOK(provenance-batch): frame-batched live provenance buffer type on StreamRuntime
 import type { ProvenanceFrameBuffer } from './stream/provenanceBatch';
 // DALTON-HOOK(watchlist): live watchlist tool result callback type on StreamRuntime
-import type { WatchlistChatToolEvent } from '@/lib/dalton/watchlist';
+import type { WatchlistChatToolEvent } from '@/lib/dalton/watchlistEvents';
 import type { ForkDividerEvent } from '@/types/api';
 
 /** Mutable ref container (matches both useRef cells and hand-built refs). */
