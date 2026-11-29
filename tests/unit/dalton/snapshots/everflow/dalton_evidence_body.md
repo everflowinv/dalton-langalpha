@@ -56,7 +56,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 1. **只取证、不越权**：
    - 不下最终投资建议或仓位结论（不在文件中写“本支线不下投资结论”之类的免责声明）。
    - 不调用 `knowledge_update`、`knowledge_append_verdict`、`publish_report`。
-   - 不修改 `data/`、`published/`、`history/`、`agent.md`，也不调用 `ingest_company_wiki` 写入公司 Wiki。
+   - 不修改 `data/`、`published/`、`history/`、`agent.md`，也不调用 `ingest_company_wiki` 入库。
 2. **最终回复（返回给主智能体 / workflow）**：保持紧凑，只输出以下四项：
    - `files`：实际写入的输出文件路径列表；
    - 来源统计：每个检索路由的命中数与实际采纳引用数；

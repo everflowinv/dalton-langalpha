@@ -211,3 +211,21 @@ def _config_caches_follow_the_test():
 
 
 _CACHED_LOADER: list = []
+
+
+# DALTON-HOOK(deployment-credentials): reset the startup env snapshot and the active
+# deployment-credential snapshot around every unit test, not only under tests/unit/dalton.
+# Any code path that calls setup_env._snapshot() takes the snapshot lazily; left set, it
+# makes later tests in the same worker ignore their monkeypatched env (e.g. FIRECRAWL_API_KEY).
+@pytest.fixture(autouse=True)
+def _dalton_reset_deployment_credential_snapshot(monkeypatch: pytest.MonkeyPatch):
+    try:
+        from src.dalton.deployment_credentials import snapshot as dc_snapshot
+        from src.server.services.setup_settings import environment as setup_env
+    except Exception:
+        yield
+        return
+    monkeypatch.setattr(setup_env, "_at_start", None)
+    dc_snapshot.reset_active_snapshot_for_test()
+    yield
+    dc_snapshot.reset_active_snapshot_for_test()
