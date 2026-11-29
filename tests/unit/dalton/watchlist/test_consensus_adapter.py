@@ -718,75 +718,76 @@ async def test_nonblocking_metrics_cold_and_stale_fx_warmup_and_unverified_adr(
 async def test_fmp_client_closes_on_success_and_error_and_detects_429_by_type_and_status(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Owned FMPClient always closes on success & exception; 429 is detected by exception type / status_code (never text)."""
+    """Shared deployment-managed FMPClient is never closed per call on success/error; 429 is detected by exception type / status_code (never text)."""
+    import src.data_client.fmp as fmp_pkg
+
     monkeypatch.setenv("FMP_API_KEY", "test-key-123")
     closed_count = {"n": 0}
     mode = {"behavior": "ok"}
 
-    def _build_fmp_client(api_key: str | None = None, **_kwargs: Any) -> Any:
-        _ = api_key
-        inst = create_autospec(FMPClient, instance=True)
+    inst = create_autospec(FMPClient, instance=True)
 
-        async def _get_est(symbol: str, period: str = "annual", limit: int = 6) -> list[dict[str, Any]]:
-            _ = (symbol, period, limit)
-            if mode["behavior"] == "quota":
-                # Message has NO "429" or "rate limit" substring — must be detected by FmpQuotaExhausted / status_code==429!
-                raise FmpQuotaExhausted()
-            if mode["behavior"] == "status429":
-                raise FMPRequestError("opaque upstream refusal", status_code=429)
-            if mode["behavior"] == "text_only":
-                raise RuntimeError("harmless text mentioning 429")
-            return [{"date": "2027-12-31", "epsAvg": 5.0, "numAnalystsEps": 12}]
+    async def _get_est(symbol: str, period: str = "annual", limit: int = 6) -> list[dict[str, Any]]:
+        _ = (symbol, period, limit)
+        if mode["behavior"] == "quota":
+            # Message has NO "429" or "rate limit" substring — must be detected by FmpQuotaExhausted / status_code==429!
+            raise FmpQuotaExhausted()
+        if mode["behavior"] == "status429":
+            raise FMPRequestError("opaque upstream refusal", status_code=429)
+        if mode["behavior"] == "text_only":
+            raise RuntimeError("harmless text mentioning 429")
+        return [{"date": "2027-12-31", "epsAvg": 5.0, "numAnalystsEps": 12}]
 
-        async def _get_inc(symbol: str, period: str = "annual", limit: int = 1) -> list[dict[str, Any]]:
-            _ = (symbol, period, limit)
-            return [{"date": "2025-12-31", "reportedCurrency": "USD"}]
+    async def _get_inc(symbol: str, period: str = "annual", limit: int = 1) -> list[dict[str, Any]]:
+        _ = (symbol, period, limit)
+        return [{"date": "2025-12-31", "reportedCurrency": "USD"}]
 
-        async def _get_prof(symbol: str) -> list[dict[str, Any]]:
-            return [{"symbol": symbol, "currency": "USD", "companyName": "Test Co", "isAdr": False}]
+    async def _get_prof(symbol: str) -> list[dict[str, Any]]:
+        return [{"symbol": symbol, "currency": "USD", "companyName": "Test Co", "isAdr": False}]
 
-        async def _close() -> None:
-            closed_count["n"] += 1
+    async def _close() -> None:
+        closed_count["n"] += 1
 
-        inst.get_analyst_estimates.side_effect = _get_est
-        inst.get_income_statement.side_effect = _get_inc
-        inst.get_profile.side_effect = _get_prof
-        inst.close.side_effect = _close
-        return inst
+    inst.get_analyst_estimates.side_effect = _get_est
+    inst.get_income_statement.side_effect = _get_inc
+    inst.get_profile.side_effect = _get_prof
+    inst.close.side_effect = _close
 
-    import src.data_client.fmp.fmp_client as fmp_client_mod
-
-    monkeypatch.setattr(fmp_client_mod, "FMPClient", create_autospec(FMPClient, side_effect=_build_fmp_client))
+    monkeypatch.setattr(
+        fmp_pkg,
+        "get_fmp_client",
+        create_autospec(fmp_pkg.get_fmp_client, return_value=inst),
+    )
 
     adapter = consensus_mod.WatchlistConsensusAdapter(
         yfinance_fetcher=lambda _s: None,
         today_fn=lambda: date(2026, 6, 15),
     )
 
-    # 1. Success path closes owned FMPClient
+    # 1. Success path uses shared FMPClient without closing it
     mode["behavior"] = "ok"
     res_ok = await adapter.get_valuation("CLOS1", latest_price=100.0, quote_currency="USD")
     assert res_ok["status"] == "ok" and res_ok["pe_fy1"] == 20.0
-    assert closed_count["n"] == 1
+    assert closed_count["n"] == 0
 
-    # 2. FmpQuotaExhausted (no "429" in message) -> detected as rate_limited AND closed
+    # 2. FmpQuotaExhausted (no "429" in message) -> detected as rate_limited without closing shared client
     mode["behavior"] = "quota"
     res_q = await adapter.get_valuation("CLOS2", latest_price=100.0, quote_currency="USD")
     assert res_q["status"] == "rate_limited"
-    assert closed_count["n"] == 2
+    assert closed_count["n"] == 0
 
-    # 3. FMPRequestError(status_code=429) -> detected as rate_limited AND closed
+    # 3. FMPRequestError(status_code=429) -> detected as rate_limited without closing shared client
     mode["behavior"] = "status429"
     res_429 = await adapter.get_valuation("CLOS3", latest_price=100.0, quote_currency="USD")
     assert res_429["status"] == "rate_limited"
-    assert closed_count["n"] == 3
+    assert closed_count["n"] == 0
 
     # 4. Arbitrary text containing "429" without status_code==429 or rate-limit type -> NOT misclassified as rate_limited
     assert consensus_mod._is_rate_limit_exception(RuntimeError("harmless text mentioning 429")) is False
     mode["behavior"] = "text_only"
     res_txt = await adapter.get_valuation("CLOS4", latest_price=100.0, quote_currency="USD")
     assert res_txt["status"] == "no_coverage"
-    assert closed_count["n"] == 4
+    assert closed_count["n"] == 0
 
 
 @pytest.mark.asyncio

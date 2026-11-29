@@ -306,4 +306,31 @@ def collect_container_data_task_env(
                 container_workspace_dir=container_workspace_dir,
             )
         forwarded[key] = val
+
+    # Unify SEC identity across all 4 forwarded SEC keys (§2.4 ①).
+    _sec_keys = (
+        "SEC_USER_AGENT",
+        "EDGAR_IDENTITY",
+        "DALTON_SEC_USER_AGENT",
+        "DALTON_DATA_TASK_SEC_USER_AGENT",
+    )
+    resolved_sec = ""
+    if env_source is None:
+        try:
+            from src.dalton.sec_identity import resolve_sec_user_agent
+
+            identity, configured = resolve_sec_user_agent()
+            if configured:
+                resolved_sec = identity
+        except Exception:
+            resolved_sec = ""
+    if not resolved_sec:
+        for sk in _sec_keys:
+            cand = str(src.get(sk) or "").strip()
+            if cand:
+                resolved_sec = cand
+                break
+    if resolved_sec:
+        for sk in _sec_keys:
+            forwarded[sk] = resolved_sec
     return forwarded

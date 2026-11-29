@@ -147,11 +147,13 @@ def resolve_sandbox_provider(
     return detect_provider_kind(environ=environ) if autodetect else "daytona"
 
 
+# DALTON-HOOK(deployment-credentials): accept explicit environ so validation builds SandboxConfig identically to runtime
 def create_sandbox_config(
     config_data: dict[str, Any],
     *,
     autodetect: bool = True,
     in_reach: KindsInReach | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> SandboxConfig:
     """Create SandboxConfig from top-level config data.
 
@@ -163,6 +165,7 @@ def create_sandbox_config(
         autodetect: Read the provider from the keys when nothing names one.
         in_reach: A self-hosted owner's choice in the app, which offers every
             kind that can run now beside the configured list.
+        environ: Explicit environment mapping to read provider credentials and overrides from.
 
     Returns:
         Configured SandboxConfig object
@@ -176,14 +179,17 @@ def create_sandbox_config(
         SSHConfig,
     )
 
+    env_map = os.environ if environ is None else environ
+
     if "sandbox" in config_data:
         sandbox_data = config_data["sandbox"]
         # Without a section, the credentials still come from the environment:
         # a deployment on another provider keeps serving its Daytona computers.
         daytona_cfg = DaytonaConfig.from_section(
-            (sandbox_data["daytona"] or {}) if "daytona" in sandbox_data else None
+            (sandbox_data["daytona"] or {}) if "daytona" in sandbox_data else None,
+            environ=env_map,
         )
-        e2b_cfg = E2BConfig.from_section(sandbox_data.get("e2b"))
+        e2b_cfg = E2BConfig.from_section(sandbox_data.get("e2b"), environ=env_map)
         docker_cfg = (
             DockerConfig(**sandbox_data["docker"])
             if "docker" in sandbox_data
@@ -195,8 +201,10 @@ def create_sandbox_config(
         offered_providers = sandbox_data.get("offered_providers") or []
     elif "daytona" in config_data:
         # Backward compat: top-level "daytona:" key — implicitly daytona provider
-        daytona_cfg = DaytonaConfig.from_section(config_data["daytona"] or {})
-        e2b_cfg = E2BConfig.from_section(None)
+        daytona_cfg = DaytonaConfig.from_section(
+            config_data["daytona"] or {}, environ=env_map
+        )
+        e2b_cfg = E2BConfig.from_section(None, environ=env_map)
         docker_cfg = DockerConfig()
         ssh_cfg = SSHConfig()
         local_cfg = LocalConfig()
@@ -214,7 +222,9 @@ def create_sandbox_config(
         )
 
     sandbox_config = SandboxConfig(
-        provider=resolve_sandbox_provider(config_data, autodetect=autodetect),
+        provider=resolve_sandbox_provider(
+            config_data, autodetect=autodetect, environ=env_map
+        ),
         offered_providers=offered_providers,
         daytona=daytona_cfg,
         e2b=e2b_cfg,
@@ -227,16 +237,16 @@ def create_sandbox_config(
     # Docker-specific env var overrides, whatever the deployment offers: a
     # docker computer kept from before docker stopped being offered is rebuilt
     # from these same settings, and losing its mounts would lose its files.
-    if os.getenv("DOCKER_SANDBOX_IMAGE"):
-        sandbox_config.docker.image = os.environ["DOCKER_SANDBOX_IMAGE"]
-    if os.getenv("DOCKER_SANDBOX_DEV_MODE", "").lower() in ("1", "true"):
+    if env_map.get("DOCKER_SANDBOX_IMAGE"):
+        sandbox_config.docker.image = env_map["DOCKER_SANDBOX_IMAGE"]
+    if env_map.get("DOCKER_SANDBOX_DEV_MODE", "").lower() in ("1", "true"):
         sandbox_config.docker.dev_mode = True
-    if os.getenv("DOCKER_SANDBOX_HOST_DIR"):
-        sandbox_config.docker.host_work_dir = os.environ["DOCKER_SANDBOX_HOST_DIR"]
-    if os.getenv("DOCKER_SANDBOX_VOLUMES"):
+    if env_map.get("DOCKER_SANDBOX_HOST_DIR"):
+        sandbox_config.docker.host_work_dir = env_map["DOCKER_SANDBOX_HOST_DIR"]
+    if env_map.get("DOCKER_SANDBOX_VOLUMES"):
         # Comma-separated: "/host/a:/container/a:ro,/host/b:/container/b"
         sandbox_config.docker.volumes = [
-            v.strip() for v in os.environ["DOCKER_SANDBOX_VOLUMES"].split(",") if v.strip()
+            v.strip() for v in env_map["DOCKER_SANDBOX_VOLUMES"].split(",") if v.strip()
         ]
 
     return sandbox_config

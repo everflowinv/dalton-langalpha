@@ -288,8 +288,11 @@ def _cache_dir() -> Path:
 
 
 def _sec_user_agent() -> str:
-    ua = os.environ.get("SEC_USER_AGENT", "").strip()
-    return ua if ua else "DaltonResearch research@dalton.local"
+    for key in ("SEC_USER_AGENT", "EDGAR_IDENTITY"):
+        ua = os.environ.get(key, "").strip()
+        if ua:
+            return ua
+    return "DaltonResearch sec-contact@example.com"
 
 
 def _http_get_json(url: str, cache_key: str, ttl_seconds: int = 86400) -> dict[str, Any]:

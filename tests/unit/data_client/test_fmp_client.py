@@ -194,10 +194,14 @@ from unittest.mock import create_autospec  # noqa: E402
 from src.data_client.fmp import fmp_client as fmp_mod  # noqa: E402
 from src.data_client.fmp.fmp_client import (  # noqa: E402
     FmpQuotaExhausted,
+    fmp_key_fingerprint,  # DALTON-HOOK(deployment-credentials): bucketed quota key assertion
     next_quota_reset,
     quota_marker_reset,
     trip_quota_marker,
 )
+
+# DALTON-HOOK(deployment-credentials): FMP quota markers are bucketed by key fingerprint
+_SECRET_QUOTA_KEY = f"fmp:quota_exhausted:{fmp_key_fingerprint(_SECRET)}"
 
 
 class _MarkerRedis:
@@ -238,6 +242,11 @@ class _FrozenDatetime(fmp_mod.datetime):
 
 @pytest.fixture
 def marker_redis(monkeypatch):
+    # DALTON-HOOK(deployment-credentials): explicitly configure FMP_API_KEY so fingerprint-bucketed quota helpers resolve deterministically
+    from src.server.services.setup_settings import environment as setup_env
+
+    monkeypatch.setenv("FMP_API_KEY", _SECRET)
+    monkeypatch.setattr(setup_env, "_at_start", None)
     return _MarkerRedis(monkeypatch)
 
 
@@ -266,7 +275,7 @@ def _response(status: int, *, headers: dict[str, str] | None = None, json=None):
 class TestQuotaBreaker:
     @pytest.mark.asyncio
     async def test_marker_present_fails_fast_without_a_request(self, marker_redis):
-        marker_redis.store["fmp:quota_exhausted"] = (
+        marker_redis.store[_SECRET_QUOTA_KEY] = (
             {"status": 429, "reset_at": "2026-10-24T19:00:00+00:00"},
             3600,
         )
@@ -296,7 +305,7 @@ class TestQuotaBreaker:
             await client.close()
 
         assert exc.value.status_code == 429
-        value, ttl = marker_redis.store["fmp:quota_exhausted"]
+        value, ttl = marker_redis.store[_SECRET_QUOTA_KEY]
         assert value["status"] == 429
         assert ttl == 3 * 3600
 
@@ -307,7 +316,7 @@ class TestQuotaBreaker:
         # A 90-minute window is a valid reset: only past or >48h values are not.
         reset_epoch = (_FrozenDatetime.frozen + timedelta(minutes=90)).timestamp()
         await trip_quota_marker(429, reset_epoch)
-        _, ttl = marker_redis.store["fmp:quota_exhausted"]
+        _, ttl = marker_redis.store[_SECRET_QUOTA_KEY]
         assert ttl == 90 * 60
 
     @pytest.mark.asyncio
@@ -339,14 +348,14 @@ class TestQuotaBreaker:
             await client.close()
 
         assert exc.value.status_code == 429
-        assert marker_redis.store["fmp:quota_exhausted"][0]["status"] == 429
+        assert marker_redis.store[_SECRET_QUOTA_KEY][0]["status"] == 429
 
     @pytest.mark.asyncio
     async def test_default_ttl_runs_to_the_documented_reset(
         self, marker_redis, frozen_now
     ):
         await trip_quota_marker(429)
-        value, ttl = marker_redis.store["fmp:quota_exhausted"]
+        value, ttl = marker_redis.store[_SECRET_QUOTA_KEY]
         # 12:00 UTC → 19:00 UTC (15:00 ET) the same day.
         assert ttl == 7 * 3600
         assert await quota_marker_reset() == next_quota_reset(frozen_now)
@@ -354,7 +363,7 @@ class TestQuotaBreaker:
         _FrozenDatetime.frozen = frozen_now + timedelta(hours=8)  # 16:00 ET
         try:
             await trip_quota_marker(429)
-            _, ttl = marker_redis.store["fmp:quota_exhausted"]
+            _, ttl = marker_redis.store[_SECRET_QUOTA_KEY]
             # The 3 PM slot has passed; the marker runs to tomorrow's.
             assert ttl == 23 * 3600
         finally:
@@ -374,7 +383,7 @@ class TestQuotaBreaker:
         self, marker_redis, frozen_now
     ):
         assert await quota_marker_reset() is None  # no marker yet
-        marker_redis.store["fmp:quota_exhausted"] = ("garbage", 60)
+        marker_redis.store[_SECRET_QUOTA_KEY] = ("garbage", 60)
         assert await quota_marker_reset() == next_quota_reset(frozen_now)
 
     @pytest.mark.asyncio
@@ -419,7 +428,7 @@ class TestQuotaBreaker:
             await client.close()
 
         assert exc.value.status_code == 429
-        assert marker_redis.store["fmp:quota_exhausted"][0]["status"] == 429
+        assert marker_redis.store[_SECRET_QUOTA_KEY][0]["status"] == 429
 
     @pytest.mark.asyncio
     async def test_limit_reach_in_a_402_body_does_not_trip(self, marker_redis):
@@ -444,7 +453,7 @@ class TestQuotaBreaker:
     ):
         reset_epoch = (_FrozenDatetime.frozen + timedelta(seconds=30)).timestamp()
         await trip_quota_marker(429, reset_epoch)
-        _, ttl = marker_redis.store["fmp:quota_exhausted"]
+        _, ttl = marker_redis.store[_SECRET_QUOTA_KEY]
         assert ttl == 30
 
     @pytest.mark.asyncio
@@ -464,7 +473,7 @@ class TestQuotaBreaker:
         finally:
             await client.close()
 
-        _, ttl = marker_redis.store["fmp:quota_exhausted"]
+        _, ttl = marker_redis.store[_SECRET_QUOTA_KEY]
         assert ttl == 90 * 60
 
 

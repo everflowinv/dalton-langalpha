@@ -128,6 +128,10 @@ class LeakDetectionMiddleware(AgentMiddleware):
                 display_name = name.split("#", 1)[0]
                 logger.warning("Leak detected in tool output", secret_name=display_name)
                 content = content.replace(value, f"[REDACTED:{display_name}]")
+        # DALTON-HOOK(deployment-credentials): scrub active pure-backend deployment secrets dynamically
+        from src.dalton.deployment_credentials.snapshot import redact_deployment_secrets
+
+        content = redact_deployment_secrets(content)
         # Pattern-based redaction for prefixed sandbox tokens (catches refreshed tokens)
         content = self._SANDBOX_TOKEN_RE.sub("[REDACTED:SANDBOX_TOKEN]", content)
         content = self._SETUP_TOKEN_RE.sub("[REDACTED:CLAUDE_SETUP_TOKEN]", content)

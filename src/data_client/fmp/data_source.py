@@ -14,6 +14,8 @@ independently, so conversion is applied exactly once per path.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager  # DALTON-HOOK(deployment-credentials): share one FMPClient across preflight and request
+from contextvars import ContextVar  # DALTON-HOOK(deployment-credentials): request-scoped FMPClient binding
 import logging
 import math
 from datetime import date, datetime, timedelta, timezone
@@ -40,11 +42,37 @@ from market_protocol import (
 from market_protocol.calendars import get_calendar
 from market_protocol.enums import AssetClass
 
-from .fmp_client import FMPClient
+from .fmp_client import FMPClient, fmp_key_fingerprint  # DALTON-HOOK(deployment-credentials): key-fingerprint cache bucketing
 
 logger = logging.getLogger(__name__)
 
 _ET = ZoneInfo("America/New_York")
+
+# DALTON-HOOK(deployment-credentials): bind one FMPClient across market_data_provider preflight and FMPDataSource call
+_bound_fmp_client: ContextVar[FMPClient | None] = ContextVar(
+    "_bound_fmp_client", default=None
+)
+
+
+@asynccontextmanager
+async def _acquire_fmp_client():
+    bound = _bound_fmp_client.get()
+    if bound is not None:
+        yield bound
+        return
+    async with FMPClient() as client:
+        yield client
+
+
+def _client_key_fp(client: Any) -> str:
+    """Return the key fingerprint identifying ``client`` for cache bucketing."""
+    fp = getattr(client, "_key_fp", None)
+    if isinstance(fp, str) and fp:
+        return fp
+    api_key = getattr(client, "api_key", None)
+    if isinstance(api_key, str) and api_key.strip():
+        return fmp_key_fingerprint(api_key.strip())
+    return "default"
 
 
 def _print_time_ms(timestamp: Any) -> int | None:
@@ -130,12 +158,19 @@ def settled_previous_close(
 
 
 async def _daily_closes(client: FMPClient, symbol: str, session: date) -> dict[date, float]:
-    """FMP's daily closes for the weeks before *session*, cached per session."""
+    """FMP's daily closes for the weeks before *session*, cached per client key fingerprint and session."""
+    # DALTON-HOOK(deployment-credentials): bucket prior_closes Redis cache by fetching client fingerprint and skip retired write-back
+    fetch_client: Any = client
+    if getattr(fetch_client, "_retired", False):
+        from . import get_fmp_client
+
+        fetch_client = await get_fmp_client()
+    key_fp = _client_key_fp(fetch_client)
     cache = get_cache_client()
-    key = f"fmp:prior_closes:{symbol}:{session.isoformat()}"
+    key = f"fmp:prior_closes:{key_fp}:{symbol}:{session.isoformat()}"
     by_day = await cache.get(key)
     if not isinstance(by_day, dict):
-        rows = await client.get_eod_closes(
+        rows = await fetch_client.get_eod_closes(
             symbol,
             (session - timedelta(days=_PRIOR_DAYS)).isoformat(),
             (session - timedelta(days=1)).isoformat(),
@@ -145,7 +180,8 @@ async def _daily_closes(client: FMPClient, symbol: str, session: date) -> dict[d
             for row in (rows if isinstance(rows, list) else [])
             if (close := _positive(row.get("price"))) is not None
         }
-        await cache.set(key, by_day, ttl=_PRIOR_TTL)
+        if not getattr(fetch_client, "_retired", False):
+            await cache.set(key, by_day, ttl=_PRIOR_TTL)
     return {date.fromisoformat(day): close for day, close in by_day.items()}
 
 
@@ -237,7 +273,7 @@ class FMPDataSource:
         api_symbol = self._api_symbol(symbol, is_index)
         tz = symbol_timezone(symbol)
         places = minor_unit_places(symbol)
-        async with FMPClient() as client:
+        async with _acquire_fmp_client() as client:  # DALTON-HOOK(deployment-credentials): reuse preflight-bound FMPClient when present
             data = await client.get_intraday_chart(
                 symbol=api_symbol,
                 interval=interval,
@@ -260,7 +296,7 @@ class FMPDataSource:
         api_symbol = self._api_symbol(symbol, is_index)
         tz = symbol_timezone(symbol)
         places = minor_unit_places(symbol)
-        async with FMPClient() as client:
+        async with _acquire_fmp_client() as client:  # DALTON-HOOK(deployment-credentials): reuse preflight-bound FMPClient when present
             data = await client.get_stock_price(
                 symbol=api_symbol,
                 from_date=from_date,
@@ -298,7 +334,7 @@ class FMPDataSource:
             if refused is not None:
                 raise refused
             return []
-        async with FMPClient() as client:
+        async with _acquire_fmp_client() as client:  # DALTON-HOOK(deployment-credentials): reuse preflight-bound FMPClient when present
             quotes = await client.get_batch_quotes(api_symbols) or []
             if asset_type == "indices":
                 # FMP's previousClose for an index can be the close of two

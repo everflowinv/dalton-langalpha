@@ -33,6 +33,10 @@ def take_snapshot() -> None:
     global _at_start
     if _at_start is None:
         names = (*_plain_names(), PROVIDER_SETTING)
+        # DALTON-HOOK(deployment-credentials): also capture Dalton aliases and dynamic FIRECRAWL_API_KEY_k keys
+        from src.dalton.deployment_credentials.hooks import collect_dalton_snapshot_names
+
+        names = collect_dalton_snapshot_names(names)
         _at_start = MappingProxyType({n: os.environ[n] for n in names if n in os.environ})
 
 
@@ -45,15 +49,18 @@ def _snapshot() -> Mapping[str, str]:
 def set_outside_app(name: str) -> bool:
     """Set in the process environment or ``.env``. An empty value is unset, the
     shape every name has in a ``.env`` copied from the example."""
-    return bool(_snapshot().get(name))
+    # DALTON-HOOK(deployment-credentials): treat whitespace-only .env placeholders as unset
+    raw = _snapshot().get(name)
+    return bool(raw.strip()) if isinstance(raw, str) else False
 
 
 def _value(name: str, rows: Mapping[str, str]) -> str | None:
     at_start = _snapshot()
-    if at_start.get(name):
-        return at_start[name]
+    raw_start = at_start.get(name)
+    if isinstance(raw_start, str) and raw_start.strip():
+        return raw_start
     # A saved empty value counts: no install groups is core alone.
-    return rows[name] if name in rows else at_start.get(name)
+    return rows[name] if name in rows else raw_start
 
 
 def effective_values(rows: Mapping[str, str]) -> dict[str, str | None]:
@@ -65,8 +72,16 @@ def effective_values(rows: Mapping[str, str]) -> dict[str, str | None]:
     that fails there serves no computers at all. A kind the build does not offer
     goes the same way.
     """
-    values = {name: _value(name, rows) for name in _plain_names()}
-    choice = _value(PROVIDER_SETTING, rows)
+    # DALTON-HOOK(deployment-credentials): filter saved DB rows by DEFAULT_MAX_BATCH and apply group/pool overrides
+    from src.dalton.deployment_credentials.hooks import (
+        apply_dalton_effective_overrides,
+        filter_dalton_saved_rows,
+    )
+
+    active_rows = filter_dalton_saved_rows(rows)
+    values = {name: _value(name, active_rows) for name in _plain_names()}
+    values = apply_dalton_effective_overrides(values, active_rows, _snapshot())
+    choice = _value(PROVIDER_SETTING, active_rows)
     if choice and not set_outside_app(PROVIDER_SETTING):
         # After the keys, whose presence decides whether the choice stands.
         if kind_refusals(environ_with(values)).get(choice) is not None:

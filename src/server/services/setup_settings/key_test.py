@@ -135,3 +135,9 @@ async def try_key(name: str, value: str) -> dict[str, Any]:
         return {"ok": False, "error": "The vendor could not be reached"}
     logger.info("[SETUP] key test for %s answered %s", name, response.status_code)
     return _verdict(response.status_code)
+
+
+# DALTON-HOOK(deployment-credentials): export read-only probe endpoint specs for Dalton probes.py
+def get_probe_spec(name: str) -> _Probe | None:
+    """Return the read-only vendor probe specification for ``name``, or ``None``."""
+    return _PROBES.get(name)

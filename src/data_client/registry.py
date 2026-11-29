@@ -38,7 +38,10 @@ def _ginlix_data_available() -> bool:
 
 
 def _fmp_available() -> bool:
-    return bool(os.getenv("FMP_API_KEY"))
+    # DALTON-HOOK(deployment-credentials): check active FMP key via unified snapshot resolver
+    from .fmp.fmp_client import resolve_fmp_api_key
+
+    return bool(resolve_fmp_api_key())
 
 
 def _yfinance_available() -> bool:
