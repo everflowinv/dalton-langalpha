@@ -179,13 +179,18 @@ async def refresh() -> dict[str, str]:
         dalton_hooks.commit_dalton_snapshot(dalton_state)
         changed = changed | dalton_hooks.sync_sec_identity_env()
         _unapplied = changed
-        if FMP_KEY in changed:
-            await _reset_market_data()
-        config = _current_config()
-        if config is not None:
-            await _rebuild_config(config, rows, changed)
-        # DALTON-HOOK(deployment-credentials): run Dalton post-refresh hook before clearing _unapplied
-        await dalton_hooks.notify_dalton_refreshed(dalton_state, changed, rows)
+        try:
+            if FMP_KEY in changed:
+                await _reset_market_data()
+            config = _current_config()
+            if config is not None:
+                await _rebuild_config(config, rows, changed)
+            # DALTON-HOOK(deployment-credentials): run Dalton post-refresh hook before clearing _unapplied
+            await dalton_hooks.notify_dalton_refreshed(dalton_state, changed, rows)
+        except Exception:
+            # DALTON-HOOK(deployment-credentials): report failed worker refresh heartbeat before re-raising
+            await dalton_hooks.report_dalton_refresh_failed(dalton_state)
+            raise
         _unapplied = set()
         return rows
 
@@ -203,8 +208,12 @@ async def load_at_boot() -> ConfigReading:
             rows, dalton_state = await _read_rows()
             exported = export(rows)
             # DALTON-HOOK(deployment-credentials): commit boot snapshot, sync SEC identity env, and invoke boot-loaded hook
-            from src.dalton.deployment_credentials.hooks import commit_and_notify_boot_loaded
+            from src.dalton.deployment_credentials.hooks import (
+                commit_and_notify_boot_loaded,
+                report_dalton_boot_applied,
+            )
             sec_changed = commit_and_notify_boot_loaded(dalton_state, exported, rows)
+            await report_dalton_boot_applied(dalton_state)
             if exported or sec_changed:
                 from ptc_agent.config.file_utils import clear_config_cache
 

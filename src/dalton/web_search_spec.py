@@ -28,14 +28,8 @@ def _current_search_api() -> str:
     return str(get_search_api())
 
 
-def register_gemini_grounding_web_provider(
-    providers: Mapping[str, WebProviderSpec],
-) -> Mapping[str, WebProviderSpec]:
-    """Return ``providers`` with ``gemini_grounding`` when ``search_api`` selects it."""
-    if _current_search_api() != "gemini_grounding" or "gemini_grounding" in providers:
-        return providers
-    extended = dict(providers)
-    extended["gemini_grounding"] = WebProviderSpec(
+def _build_gemini_grounding_spec() -> WebProviderSpec:
+    return WebProviderSpec(
         name="gemini_grounding",
         display_name="Gemini Grounding",
         env_key="GEMINI_API_KEY",
@@ -60,6 +54,16 @@ def register_gemini_grounding_web_provider(
             }
         ),
     )
+
+
+def register_gemini_grounding_web_provider(
+    providers: Mapping[str, WebProviderSpec],
+) -> Mapping[str, WebProviderSpec]:
+    """Return ``providers`` with ``gemini_grounding`` when ``search_api`` selects it."""
+    if _current_search_api() != "gemini_grounding" or "gemini_grounding" in providers:
+        return providers
+    extended = dict(providers)
+    extended["gemini_grounding"] = _build_gemini_grounding_spec()
     return MappingProxyType(extended)
 
 
@@ -196,19 +200,31 @@ def resolve_web_search_provider_for_agent(
     )
 
 
+def _runtime_search_api() -> str:
+    """Return the active runtime ``search_api`` from ``setup.agent_config`` (or tool settings)."""
+    from src.server.app import setup as server_setup
+
+    cfg = getattr(server_setup, "agent_config", None)
+    cfg_search_api = getattr(cfg, "search_api", None) if cfg is not None else None
+    if isinstance(cfg_search_api, str) and cfg_search_api.strip():
+        return cfg_search_api.strip()
+    return _current_search_api().strip() or "tavily"
+
+
 def resolve_deployment_search_routing(
     *,
     profile: DeploymentProfile | None = None,
     environ: Mapping[str, str] | None = None,
     configured_search_api: str | None = None,
+    runtime_search_api: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve the active primary search provider and per-provider member selectability.
+    """Resolve the active runtime primary search provider and per-provider member selectability.
 
-    Delegates directly to the runtime resolvers (``default_search_api`` and
-    ``resolve_web_search_provider_for_agent``) so admin UI status matches actual
-    turn routing across manifest order, custom ``search_api``, and both profiles.
+    Reads the worker's currently applied runtime configuration (``setup.agent_config.search_api``
+    and ``os.environ`` unless explicitly overridden) and delegates directly to
+    ``resolve_web_search_provider_for_agent`` so admin UI status matches actual runtime turn
+    routing and never anticipates unapplied DB drafts.
     """
-    from ptc_agent.config.utils import default_search_api
     from src.tools.web.search import _PROVIDER_BUILDERS
 
     active_profile = resolve_profile() if profile is None else profile
@@ -216,46 +232,54 @@ def resolve_deployment_search_routing(
     configured = (
         configured_search_api if configured_search_api is not None else _current_search_api()
     ).strip() or "tavily"
+    active_search_api = (
+        runtime_search_api
+        if runtime_search_api is not None
+        else (configured_search_api if configured_search_api is not None else _runtime_search_api())
+    ).strip() or configured
 
     search_providers = providers_with_capability(CAPABILITY_SEARCH)
-    if configured == "gemini_grounding" and "gemini_grounding" not in search_providers:
-        search_providers = {
-            name: spec
-            for name, spec in register_gemini_grounding_web_provider(
-                search_providers
-            ).items()
-            if spec.capability(CAPABILITY_SEARCH) is not None
-        }
+    if (
+        "gemini_grounding" in (configured, active_search_api)
+        and "gemini_grounding" not in search_providers
+    ):
+        extended = dict(search_providers)
+        extended["gemini_grounding"] = _build_gemini_grounding_spec()
+        search_providers = extended
 
-    resolved_default = default_search_api(
-        {"search_api": configured},
-        autodetect=True,
-        environ=env,
-    )
-    primary = (
+    candidate_primary = (
         resolve_web_search_provider_for_agent(
-            resolved_default,
+            active_search_api,
             profile=active_profile,
             environ=env,
         )
         or None
     )
 
-    primary_spec = search_providers.get(primary) if primary else None
+    def _has_builder(name: str) -> bool:
+        return name in _PROVIDER_BUILDERS or (
+            name == "gemini_grounding" and "gemini_grounding" in (configured, active_search_api)
+        )
+
+    primary_spec = search_providers.get(candidate_primary) if candidate_primary else None
+    primary_available = bool(
+        candidate_primary
+        and primary_spec is not None
+        and _has_builder(candidate_primary)
+        and _provider_has_credentials(primary_spec, environ=env)
+    )
+    primary = candidate_primary if primary_available else None
     primary_display_name = (
         primary_spec.display_name
-        if primary_spec is not None
-        else (primary if primary else None)
+        if (primary_available and primary_spec is not None)
+        else None
     )
 
     providers_view: dict[str, dict[str, Any]] = {}
     for name, spec in search_providers.items():
         has_creds = _provider_has_credentials(spec, environ=env)
-        has_builder = name in _PROVIDER_BUILDERS or (
-            name == "gemini_grounding" and configured == "gemini_grounding"
-        )
-        selectable = bool(has_builder and has_creds)
-        is_primary = bool(primary == name and has_creds)
+        selectable = bool(_has_builder(name) and has_creds)
+        is_primary = bool(primary == name and selectable)
         status = "primary" if is_primary else ("selectable" if selectable else "standby")
         providers_view[name] = {
             "display_name": spec.display_name,

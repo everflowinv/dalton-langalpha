@@ -951,7 +951,7 @@ export default function DaltonDeploymentCredentialsPanel() {
   });
 
   useEffect(() => {
-    if (pendingApplyRevision === null || !settingsQuery.data) return;
+    if (pendingApplyRevision === null || !settingsQuery.data || settingsQuery.isError) return;
     const appliedRev = settingsQuery.data.applied_revision;
     const serverPending = settingsQuery.data.pending_apply;
     if (typeof appliedRev === 'number') {
@@ -961,21 +961,25 @@ export default function DaltonDeploymentCredentialsPanel() {
     } else if (serverPending === false) {
       setPendingApplyRevision(null);
     }
-  }, [pendingApplyRevision, settingsQuery.data]);
+  }, [pendingApplyRevision, settingsQuery.data, settingsQuery.isError]);
 
   const saveMutation = useMutation({
     mutationFn: (payload: DeploymentSettingsUpdatePayload) =>
       updateDeploymentSettings(payload),
     onSuccess: (res, variables) => {
+      const submittedKeys = Object.keys(variables.values);
       const touchedGroups = new Set<EditableGroup>();
+      for (const key of submittedKeys) {
+        const grp = FIELD_TO_GROUP[key];
+        if (grp) touchedGroups.add(grp);
+      }
+      const apnsTouched = touchedGroups.has('apns');
       setDrafts((prev) => {
         const next = { ...prev };
-        for (const key of Object.keys(variables.values)) {
+        for (const key of submittedKeys) {
           delete next[key];
-          const grp = FIELD_TO_GROUP[key];
-          if (grp) touchedGroups.add(grp);
         }
-        if (touchedGroups.has('apns')) {
+        if (apnsTouched) {
           for (const apnsKey of GROUP_FIELDS.apns) {
             delete next[apnsKey];
           }
@@ -985,7 +989,7 @@ export default function DaltonDeploymentCredentialsPanel() {
       if (touchedGroups.has('plugin_marketplace')) {
         setMarketplaceClearTokenOnRebind(false);
       }
-      if (touchedGroups.has('apns')) {
+      if (apnsTouched) {
         setApnsPrivateKeyRevealed(false);
       }
       if (touchedGroups.size > 0) {
@@ -1064,11 +1068,14 @@ export default function DaltonDeploymentCredentialsPanel() {
     );
   }
 
-  if (settingsQuery.isError || !settingsQuery.data) {
+  if (settingsQuery.isError) {
     const parsed = parseDeploymentSettingsError(settingsQuery.error);
     if (parsed.status === 403 && parsed.code === 'login_mode_required') {
       return <OssLoginModeRequiredView />;
     }
+  }
+
+  if (!settingsQuery.data) {
     return (
       <div id="dalton-deployment-credentials" className="space-y-6">
         <DaltonSettingsCard
@@ -1090,6 +1097,7 @@ export default function DaltonDeploymentCredentialsPanel() {
     );
   }
 
+  const hasRefreshError = settingsQuery.isError;
   const data = settingsQuery.data;
   const fields = data.fields;
 
@@ -1845,6 +1853,16 @@ export default function DaltonDeploymentCredentialsPanel() {
               {t('settings:dalton.deploymentCredentials.pendingApplyBanner', {
                 revision: pendingBannerRevision,
               })}
+            </DaltonInlineNotice>
+          </div>
+        )}
+        {hasRefreshError && (
+          <div className="mt-3">
+            <DaltonInlineNotice
+              tone="error"
+              testId="deployment-credentials-refresh-error"
+            >
+              {t('settings:dalton.deploymentCredentials.loadError')}
             </DaltonInlineNotice>
           </div>
         )}

@@ -22,13 +22,9 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.dalton.auth.sessions import extract_client_ip
-from src.dalton.capabilities import CapabilityId, effective_capabilities
 from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials.auth import AdminSessionUserId
 from src.dalton.deployment_credentials.catalog import (
-    DALTON_ARTIFACT_PUBLISHING_ENABLED_KEY,
-    DALTON_BUDGET_GATE_KEY,
-    DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
     MAX_FIRECRAWL_WEB_POOL_SIZE,
     PLUGIN_MARKETPLACE_URL_KEY,
     SEC_USER_AGENT_KEY,
@@ -57,6 +53,7 @@ from src.dalton.deployment_credentials.store import (
     validate_marketplace_url,
     write_settings,
 )
+from src.dalton.deployment_credentials.worker_status import aggregate_worker_applied_state
 from src.dalton.integrations.constants import (
     build_feishu_integration_events_url,
     build_integration_redirect_uri,
@@ -64,8 +61,8 @@ from src.dalton.integrations.constants import (
 from src.dalton.profile import DeploymentProfile, resolve_profile
 from src.dalton.settings import (
     get_dalton_public_app_url,
-    get_profile_dalton_config,
     is_dalton_enabled,
+    resolve_runtime_boolean_setting,
 )
 from src.dalton.web_search_spec import resolve_deployment_search_routing
 from src.server.database.encryption import encryption_configured
@@ -230,49 +227,6 @@ router = APIRouter(
 )
 
 
-def _resolve_effective_boolean(
-    spec: DaltonDeploymentFieldSpec,
-    *,
-    source: CredentialSource,
-    effective_val: str | None,
-    profile: DeploymentProfile,
-    effective_caps: frozenset[CapabilityId],
-) -> bool:
-    """Resolve the runtime boolean state of a switch using profile defaults and env/saved rules."""
-    if spec.name == DALTON_BUDGET_GATE_KEY:
-        return source != "unset" and (effective_val or "").strip() == "1"
-
-    if spec.name == DALTON_ARTIFACT_PUBLISHING_ENABLED_KEY:
-        if source in ("env", "saved") and effective_val is not None:
-            return effective_val.strip().lower() in ("1", "true", "yes")
-        return bool(get_profile_dalton_config(profile).artifact_publishing.enabled)
-
-    if spec.name == DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY:
-        if CapabilityId.COLLEAGUE_SHARING not in effective_caps:
-            return False
-        if source in ("env", "saved") and effective_val is not None:
-            return effective_val.strip().lower() in ("1", "true", "yes")
-        return bool(get_profile_dalton_config(profile).colleague_dispatch.enabled)
-
-    if spec.name.startswith("DALTON_CAP_"):
-        cap_slug = spec.name[len("DALTON_CAP_") :].lower()
-        try:
-            cap_id = CapabilityId(cap_slug)
-        except ValueError:
-            cap_id = None
-        if cap_id is not None:
-            return cap_id in effective_caps
-
-    if spec.input_kind == "boolean_one":
-        return source != "unset" and (effective_val or "").strip() == "1"
-    return source != "unset" and (effective_val or "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
-
-
 def _resolve_field_view(
     spec: DaltonDeploymentFieldSpec,
     *,
@@ -282,7 +236,6 @@ def _resolve_field_view(
     feishu_vault_pair: Mapping[str, str] | None,
     feishu_vault_error: bool,
     profile: DeploymentProfile,
-    effective_caps: frozenset[CapabilityId],
 ) -> dict[str, Any]:
     """Build the redacted API view for one deployment setting field."""
     at_start = setup_env._snapshot()
@@ -425,12 +378,10 @@ def _resolve_field_view(
             None if (source == "vault_error" or value_error is not None) else effective_val
         )
     if spec.input_kind in ("boolean", "boolean_one"):
-        entry["effective_value"] = _resolve_effective_boolean(
-            spec,
-            source=source,
-            effective_val=effective_val,
+        entry["effective_value"] = resolve_runtime_boolean_setting(
+            spec.name,
+            input_kind=spec.input_kind,
             profile=profile,
-            effective_caps=effective_caps,
         )
     return entry
 
@@ -446,7 +397,6 @@ async def get_deployment_settings_endpoint(
     feishu_vault_pair, feishu_vault_error = await preload_feishu_vault_pair(saved_rows)
     at_start = setup_env._snapshot()
     current_env = _build_merged_env_for_validation(saved_rows, at_start)
-    effective_caps = effective_capabilities(profile=profile, environ=current_env)
 
     fields = [
         _resolve_field_view(
@@ -457,15 +407,17 @@ async def get_deployment_settings_endpoint(
             feishu_vault_pair=feishu_vault_pair,
             feishu_vault_error=feishu_vault_error,
             profile=profile,
-            effective_caps=effective_caps,
         )
         for spec in get_field_specs(profile=profile)
     ]
 
     public_url = get_dalton_public_app_url()
     google_eligible, google_reason = google_redirect_uri_eligible(public_url)
-    applied_revision = get_applied_revision()
-    pending_apply = bool(applied_revision < revision or setup_apply._unapplied)
+    applied_revision, any_worker_unapplied = await aggregate_worker_applied_state(
+        local_applied_revision=get_applied_revision(),
+        local_unapplied=bool(setup_apply._unapplied),
+    )
+    pending_apply = bool(applied_revision < revision or any_worker_unapplied)
 
     content: dict[str, Any] = {
         "profile": profile.value,
@@ -492,7 +444,6 @@ async def get_deployment_settings_endpoint(
         )
         content["search_routing"] = resolve_deployment_search_routing(
             profile=profile,
-            environ=current_env,
         )
 
     return JSONResponse(

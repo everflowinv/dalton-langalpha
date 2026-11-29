@@ -48,7 +48,7 @@ export interface FirecrawlPoolSlotInfo {
 }
 
 export type FirecrawlKeyPoolItem =
-  | { keep_slot: number; source_revision?: number }
+  | { keep_slot: number; source_revision: number }
   | { value: string };
 
 export interface DeploymentSettingField {

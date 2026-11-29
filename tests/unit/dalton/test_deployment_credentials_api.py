@@ -28,6 +28,7 @@ from src.dalton.deployment_credentials import (
     router as dc_router,
     snapshot as dc_snapshot,
     store as dc_store,
+    worker_status as dc_worker_status,
 )
 from src.dalton.deployment_credentials.catalog import (
     BATCH1_FIELD_SPECS,
@@ -196,8 +197,10 @@ def _clean_deployment_env(monkeypatch: pytest.MonkeyPatch):
         "DALTON_DISABLED_PROVIDERS",
         "DALTON_ASSIST_FALLBACK_MODEL",
         "DALTON_BUDGET_GATE",
+        "DALTON_ARTIFACT_PUBLISHING_ENABLED",
         "DALTON_COLLEAGUE_DISPATCH_ENABLED",
         "DALTON_CAP_COLLEAGUE_SHARING",
+        "GEMINI_API_KEY",
         "PLUGIN_MARKETPLACE_URL",
         "PLUGIN_MARKETPLACE_TOKEN",
         "APNS_KEY_ID",
@@ -1952,7 +1955,7 @@ class TestBatch2DeploymentCredentials:
             json={
                 "expected_revision": 4,
                 "values": {},
-                "key_pools": {"firecrawl_keys": [{"keep_slot": 9}]},
+                "key_pools": {"firecrawl_keys": [{"keep_slot": 9, "source_revision": 4}]},
             },
         )
         assert res_bad_slot.status_code == 422
@@ -1966,7 +1969,7 @@ class TestBatch2DeploymentCredentials:
                 "values": {},
                 "key_pools": {
                     "firecrawl_keys": [
-                        {"keep_slot": 3},
+                        {"keep_slot": 3, "source_revision": 4},
                         {"value": "fc-new-slot2-0004"},
                     ]
                 },
@@ -2532,7 +2535,7 @@ class TestBatch2DeploymentCredentials:
             json={
                 "expected_revision": 7,
                 "values": {},
-                "key_pools": {"firecrawl_keys": [{"keep_slot": 2}]},
+                "key_pools": {"firecrawl_keys": [{"keep_slot": 2, "source_revision": 7}]},
             },
         )
         assert res_put.status_code == 200
@@ -3128,20 +3131,76 @@ class TestBatch2DeploymentCredentials:
         assert fake_store.rows["FIRECRAWL_API_KEY_2"] == "fc-key-E-0005"
         assert "FIRECRAWL_API_KEY_3" not in fake_store.rows
 
-    def test_get_search_routing_bocha_and_exa_only_and_custom_search_api(
+    def test_firecrawl_keep_slot_rejects_missing_or_null_source_revision_without_mutating_pool(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """GET returns backend-resolved primary search provider (manifest order & custom search_api)."""
+        """keep_slot without source_revision or with source_revision=null is rejected and leaves pool unchanged."""
+        client, fake_store = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            rows={
+                "FIRECRAWL_API_KEY": "fc-key-B-0002",
+                "FIRECRAWL_API_KEY_2": "fc-key-C-0003",
+                "FIRECRAWL_API_KEY_3": "fc-key-D-0004",
+            },
+            revision=2,
+        )
+        before_rows = dict(fake_store.rows)
+
+        # 1. Missing source_revision
+        res_missing = client.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 2,
+                "values": {},
+                "key_pools": {
+                    "firecrawl_keys": [
+                        {"keep_slot": 1},
+                        {"keep_slot": 3},
+                    ]
+                },
+            },
+        )
+        assert res_missing.status_code in (409, 422)
+        assert fake_store.rows == before_rows
+        assert fake_store.revision == 2
+
+        # 2. Explicit null source_revision
+        res_null = client.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 2,
+                "values": {},
+                "key_pools": {
+                    "firecrawl_keys": [
+                        {"keep_slot": 1, "source_revision": None},
+                        {"keep_slot": 3, "source_revision": None},
+                    ]
+                },
+            },
+        )
+        assert res_null.status_code in (409, 422)
+        assert fake_store.rows == before_rows
+        assert fake_store.revision == 2
+
+    def test_get_search_routing_runtime_applied_pending_and_everflow_missing_primary(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """GET reports runtime-applied search routing (not DB drafts) and flags Everflow missing primary key."""
         from src.config import tool_settings
+        from src.server.app import setup as server_setup
 
         orig_get_search_api = tool_settings.get_search_api
+        monkeypatch.setattr(server_setup, "agent_config", None)
 
-        # 1. Core default search_api='tavily' with only Bocha and Exa configured -> Bocha wins (manifest order)
+        # 1. Core default search_api='tavily' with Bocha & Exa applied in runtime os.environ -> Bocha wins
         monkeypatch.setattr(
             tool_settings,
             "get_search_api",
             create_autospec(orig_get_search_api, return_value="tavily"),
         )
+        monkeypatch.setenv("BOCHA_API_KEY", "bocha-test-key-0001")
+        monkeypatch.setenv("EXA_API_KEY", "exa-test-key-0001")
         client, _ = self._setup_batch2_env(
             monkeypatch,
             max_batch=2,
@@ -3168,7 +3227,7 @@ class TestBatch2DeploymentCredentials:
         assert routing["providers"]["serper"]["status"] == "standby"
         assert routing["providers"]["parallel"]["status"] == "standby"
 
-        # 2. Custom search_api='exa' with Bocha and Exa configured -> Exa wins
+        # 2. Custom search_api='exa' with Bocha and Exa applied -> Exa wins
         monkeypatch.setattr(
             tool_settings,
             "get_search_api",
@@ -3182,25 +3241,65 @@ class TestBatch2DeploymentCredentials:
         assert routing_custom["providers"]["exa"]["status"] == "primary"
         assert routing_custom["providers"]["bocha"]["status"] == "selectable"
 
-        # 3. Core with no search keys configured -> primary_provider is None and all standby
+        # 3. Newly saved Bocha key still pending apply (in DB rows, NOT yet in runtime os.environ) -> NOT primary yet
+        monkeypatch.delenv("BOCHA_API_KEY", raising=False)
+        monkeypatch.delenv("EXA_API_KEY", raising=False)
         monkeypatch.setattr(
             tool_settings,
             "get_search_api",
             create_autospec(orig_get_search_api, return_value="tavily"),
         )
-        client_empty, _ = self._setup_batch2_env(
+        client_pending, _ = self._setup_batch2_env(
             monkeypatch,
             max_batch=2,
             profile="core",
+            rows={"BOCHA_API_KEY": "bocha-pending-apply-0001"},
+            revision=3,
+        )
+        res_pending = client_pending.get(ENDPOINT)
+        assert res_pending.status_code == 200
+        routing_pending = res_pending.json()["search_routing"]
+        assert routing_pending["primary_provider"] is None
+        assert routing_pending["primary_display_name"] is None
+        assert routing_pending["providers"]["bocha"]["status"] == "standby"
+
+        # Once runtime applies BOCHA_API_KEY into os.environ, GET reflects Bocha as active primary
+        monkeypatch.setenv("BOCHA_API_KEY", "bocha-pending-apply-0001")
+        res_applied = client_pending.get(ENDPOINT)
+        assert res_applied.status_code == 200
+        assert res_applied.json()["search_routing"]["primary_provider"] == "bocha"
+
+        # 4. Everflow missing GEMINI_API_KEY (and other keys) -> primary_provider is None (unavailable)
+        monkeypatch.delenv("BOCHA_API_KEY", raising=False)
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.setattr(
+            tool_settings,
+            "get_search_api",
+            create_autospec(orig_get_search_api, return_value="gemini_grounding"),
+        )
+        client_ef, _ = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            profile="everflow",
             rows={},
             revision=0,
         )
-        res_empty = client_empty.get(ENDPOINT)
-        assert res_empty.status_code == 200
-        routing_empty = res_empty.json()["search_routing"]
-        assert routing_empty["primary_provider"] is None
-        for p in ("tavily", "serper", "bocha", "exa", "parallel"):
-            assert routing_empty["providers"][p]["status"] == "standby"
+        res_ef_missing = client_ef.get(ENDPOINT)
+        assert res_ef_missing.status_code == 200
+        routing_ef_missing = res_ef_missing.json()["search_routing"]
+        assert routing_ef_missing["configured_search_api"] == "gemini_grounding"
+        assert routing_ef_missing["primary_provider"] is None
+        assert routing_ef_missing["primary_display_name"] is None
+        assert routing_ef_missing["providers"]["gemini_grounding"]["status"] == "standby"
+
+        # Once GEMINI_API_KEY is present in runtime env, Everflow reports Gemini Grounding as active primary
+        monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key-0001")
+        res_ef_ready = client_ef.get(ENDPOINT)
+        assert res_ef_ready.status_code == 200
+        routing_ef_ready = res_ef_ready.json()["search_routing"]
+        assert routing_ef_ready["primary_provider"] == "gemini_grounding"
+        assert routing_ef_ready["primary_display_name"] == "Gemini Grounding"
+        assert routing_ef_ready["providers"]["gemini_grounding"]["status"] == "primary"
 
     def test_cloud_sandbox_first_web_write_with_existing_computers_requires_rotation_confirm(
         self, monkeypatch: pytest.MonkeyPatch
@@ -3255,11 +3354,36 @@ class TestBatch2DeploymentCredentials:
         assert res_noop.status_code == 200
         assert res_noop.json()["revision"] == 5
 
-    def test_card_d_boolean_effective_values_core_vs_everflow_defaults_and_env_truthy_forms(
+    def test_card_d_boolean_switches_share_runtime_resolver_across_defaults_empty_truthy_and_host_mode(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Card D switches return backend-resolved effective_value for Core/Everflow defaults and env truthy forms."""
-        # 1. Core profile defaults (all unset)
+        """GET effective_value and runtime switch accessors share the exact same resolver."""
+        from src.dalton.capabilities import CapabilityId, has_capability
+
+        def _assert_parity(client: TestClient) -> dict[str, dict[str, Any]]:
+            res = client.get(ENDPOINT)
+            assert res.status_code == 200
+            by_name = {f["name"]: f for f in res.json()["fields"]}
+            assert (
+                by_name["DALTON_ARTIFACT_PUBLISHING_ENABLED"]["effective_value"]
+                is dalton_settings.is_artifact_publishing_enabled()
+            )
+            assert (
+                by_name["DALTON_CAP_COLLEAGUE_SHARING"]["effective_value"]
+                is has_capability(CapabilityId.COLLEAGUE_SHARING)
+            )
+            assert (
+                by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["effective_value"]
+                is dalton_settings.is_colleague_dispatch_enabled()
+            )
+            assert (
+                by_name["DALTON_BUDGET_GATE"]["effective_value"]
+                is dalton_settings.is_budget_gate_enabled()
+            )
+            return by_name
+
+        # 1. Core profile defaults (all unset, HOST_MODE='oss')
+        monkeypatch.setattr(dalton_settings, "HOST_MODE", "oss")
         client_core, _ = self._setup_batch2_env(
             monkeypatch,
             max_batch=2,
@@ -3267,16 +3391,11 @@ class TestBatch2DeploymentCredentials:
             rows={},
             revision=0,
         )
-        res_core = client_core.get(ENDPOINT)
-        assert res_core.status_code == 200
-        core_by_name = {f["name"]: f for f in res_core.json()["fields"]}
+        core_by_name = _assert_parity(client_core)
         assert core_by_name["DALTON_ARTIFACT_PUBLISHING_ENABLED"]["source"] == "unset"
         assert core_by_name["DALTON_ARTIFACT_PUBLISHING_ENABLED"]["effective_value"] is True
-        assert core_by_name["DALTON_CAP_COLLEAGUE_SHARING"]["source"] == "unset"
         assert core_by_name["DALTON_CAP_COLLEAGUE_SHARING"]["effective_value"] is False
-        assert core_by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["source"] == "unset"
         assert core_by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["effective_value"] is False
-        assert core_by_name["DALTON_BUDGET_GATE"]["source"] == "unset"
         assert core_by_name["DALTON_BUDGET_GATE"]["effective_value"] is False
 
         # 2. Everflow profile defaults (all unset)
@@ -3287,44 +3406,76 @@ class TestBatch2DeploymentCredentials:
             rows={},
             revision=0,
         )
-        res_ef = client_ef.get(ENDPOINT)
-        assert res_ef.status_code == 200
-        ef_by_name = {f["name"]: f for f in res_ef.json()["fields"]}
-        assert ef_by_name["DALTON_ARTIFACT_PUBLISHING_ENABLED"]["source"] == "unset"
+        ef_by_name = _assert_parity(client_ef)
         assert ef_by_name["DALTON_ARTIFACT_PUBLISHING_ENABLED"]["effective_value"] is False
-        assert ef_by_name["DALTON_CAP_COLLEAGUE_SHARING"]["source"] == "unset"
         assert ef_by_name["DALTON_CAP_COLLEAGUE_SHARING"]["effective_value"] is True
-        assert ef_by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["source"] == "unset"
         assert ef_by_name["DALTON_COLLEAGUE_DISPATCH_ENABLED"]["effective_value"] is False
-        assert ef_by_name["DALTON_BUDGET_GATE"]["source"] == "unset"
         assert ef_by_name["DALTON_BUDGET_GATE"]["effective_value"] is False
 
-        # 3. Non-canonical env truthy forms (ON / YES / yes / 1) resolve to effective_value=True
-        client_env, _ = self._setup_batch2_env(
+        # 3. Explicit empty string in startup env (Core): artifact publishing evaluates to False (matching runtime)
+        monkeypatch.setenv("DALTON_ARTIFACT_PUBLISHING_ENABLED", "")
+        monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "")
+        client_empty_env, _ = self._setup_batch2_env(
             monkeypatch,
             max_batch=2,
             profile="core",
             env_at_start={
-                "DALTON_CAP_COLLEAGUE_SHARING": "ON",
-                "DALTON_ARTIFACT_PUBLISHING_ENABLED": "YES",
-                "DALTON_COLLEAGUE_DISPATCH_ENABLED": "yes",
-                "DALTON_BUDGET_GATE": "1",
+                "DALTON_ARTIFACT_PUBLISHING_ENABLED": "",
+                "DALTON_CAP_COLLEAGUE_SHARING": "",
             },
             rows={},
             revision=0,
         )
-        res_env = client_env.get(ENDPOINT)
-        assert res_env.status_code == 200
-        env_by_name = {f["name"]: f for f in res_env.json()["fields"]}
-        for key in (
-            "DALTON_CAP_COLLEAGUE_SHARING",
-            "DALTON_ARTIFACT_PUBLISHING_ENABLED",
-            "DALTON_COLLEAGUE_DISPATCH_ENABLED",
-            "DALTON_BUDGET_GATE",
-        ):
+        empty_by_name = _assert_parity(client_empty_env)
+        assert empty_by_name["DALTON_ARTIFACT_PUBLISHING_ENABLED"]["effective_value"] is False
+        assert dalton_settings.is_artifact_publishing_enabled() is False
+        assert empty_by_name["DALTON_CAP_COLLEAGUE_SHARING"]["effective_value"] is False
+
+        # 4. Env truthy forms (ON / YES / yes / 1) with HOST_MODE='oss'
+        env_truthy = {
+            "DALTON_CAP_COLLEAGUE_SHARING": "ON",
+            "DALTON_ARTIFACT_PUBLISHING_ENABLED": "YES",
+            "DALTON_COLLEAGUE_DISPATCH_ENABLED": "yes",
+            "DALTON_BUDGET_GATE": "1",
+        }
+        for k, v in env_truthy.items():
+            monkeypatch.setenv(k, v)
+        client_env, _ = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            profile="core",
+            env_at_start=env_truthy,
+            rows={},
+            revision=0,
+        )
+        env_by_name = _assert_parity(client_env)
+        for key in env_truthy:
             assert env_by_name[key]["source"] == "env"
             assert env_by_name[key]["readonly"] is True
             assert env_by_name[key]["effective_value"] is True
+
+        # 5. HOST_MODE='platform' gates DALTON_BUDGET_GATE=1 to False in both runtime and GET
+        monkeypatch.setattr(dalton_settings, "HOST_MODE", "platform")
+        platform_by_name = _assert_parity(client_env)
+        assert platform_by_name["DALTON_BUDGET_GATE"]["effective_value"] is False
+        assert dalton_settings.is_budget_gate_enabled() is False
+
+        # 6. Unapplied DB draft (saved in DB, not yet in os.environ) must not flip GET ahead of runtime
+        monkeypatch.setattr(dalton_settings, "HOST_MODE", "oss")
+        for key in env_truthy:
+            monkeypatch.delenv(key, raising=False)
+        client_unapplied, _ = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            profile="everflow",
+            env_at_start={},
+            rows={"DALTON_ARTIFACT_PUBLISHING_ENABLED": "true", "DALTON_BUDGET_GATE": "1"},
+            revision=2,
+        )
+        unapplied_by_name = _assert_parity(client_unapplied)
+        assert unapplied_by_name["DALTON_ARTIFACT_PUBLISHING_ENABLED"]["source"] == "saved"
+        assert unapplied_by_name["DALTON_ARTIFACT_PUBLISHING_ENABLED"]["effective_value"] is False
+        assert unapplied_by_name["DALTON_BUDGET_GATE"]["effective_value"] is False
 
     def test_get_reports_pending_apply_and_applied_revision_until_runtime_refresh_confirms(
         self, monkeypatch: pytest.MonkeyPatch
@@ -3381,3 +3532,114 @@ class TestBatch2DeploymentCredentials:
         assert get2.json()["revision"] == 1
         assert get2.json()["applied_revision"] == 1
         assert get2.json()["pending_apply"] is False
+
+    def test_get_aggregates_multi_worker_applied_revisions_before_clearing_pending_apply(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """GET keeps pending_apply=True when one worker applied rev 1 while another active worker is still at rev 0."""
+        import asyncio
+        import time
+        import redis.asyncio as aioredis
+        from src.utils.cache.redis_cache import RedisCacheClient
+
+        shared_hash: dict[str, str] = {}
+
+        fake_redis = create_autospec(aioredis.Redis, instance=True)
+
+        async def _hset(name: str, key: str, value: str) -> int:
+            assert name == dc_worker_status.WORKER_APPLIED_HASH_KEY
+            shared_hash[key] = value
+            return 1
+
+        async def _hgetall(name: str) -> dict[str, str]:
+            assert name == dc_worker_status.WORKER_APPLIED_HASH_KEY
+            return dict(shared_hash)
+
+        async def _hdel(name: str, *keys: str) -> int:
+            assert name == dc_worker_status.WORKER_APPLIED_HASH_KEY
+            removed = 0
+            for k in keys:
+                if k in shared_hash:
+                    del shared_hash[k]
+                    removed += 1
+            return removed
+
+        async def _expire(name: str, ttl: int) -> bool:
+            assert name == dc_worker_status.WORKER_APPLIED_HASH_KEY
+            assert ttl > 0
+            return True
+
+        fake_redis.hset.side_effect = _hset
+        fake_redis.hgetall.side_effect = _hgetall
+        fake_redis.hdel.side_effect = _hdel
+        fake_redis.expire.side_effect = _expire
+
+        fake_cache = create_autospec(RedisCacheClient, instance=True)
+        fake_cache.enabled = True
+        fake_cache.client = fake_redis
+
+        monkeypatch.setattr(
+            dc_worker_status,
+            "get_cache_client",
+            create_autospec(dc_worker_status.get_cache_client, return_value=fake_cache),
+        )
+
+        client, _ = self._setup_batch2_env(
+            monkeypatch,
+            max_batch=2,
+            profile="core",
+            rows={"BRAND_NAME": "AcmeCore"},
+            revision=1,
+        )
+
+        now = time.time()
+        # Worker A failed to apply rev 1 (still at rev 0, unapplied=True); Worker C has an expired heartbeat
+        asyncio.run(
+            dc_worker_status.report_worker_applied_state(
+                applied_revision=0,
+                unapplied=True,
+                worker_id="host:worker-a",
+                now=now,
+            )
+        )
+        asyncio.run(
+            dc_worker_status.report_worker_applied_state(
+                applied_revision=0,
+                unapplied=True,
+                worker_id="host:worker-stale",
+                now=now - dc_worker_status.WORKER_HEARTBEAT_TTL_SECONDS - 30.0,
+            )
+        )
+
+        # GET lands on Worker B, which HAS already applied rev 1 locally
+        monkeypatch.setattr(
+            dc_worker_status,
+            "get_worker_id",
+            create_autospec(dc_worker_status.get_worker_id, return_value="host:worker-b"),
+        )
+        dc_snapshot.mark_applied_revision(1)
+
+        get_mixed = client.get(ENDPOINT)
+        assert get_mixed.status_code == 200
+        body_mixed = get_mixed.json()
+        assert body_mixed["revision"] == 1
+        assert body_mixed["applied_revision"] == 0
+        assert body_mixed["pending_apply"] is True
+        # Stale worker entry was pruned during aggregation
+        assert "host:worker-stale" not in shared_hash
+
+        # Once Worker A also applies rev 1 and reports healthy heartbeat, GET clears pending_apply
+        asyncio.run(
+            dc_worker_status.report_worker_applied_state(
+                applied_revision=1,
+                unapplied=False,
+                worker_id="host:worker-a",
+                now=time.time(),
+            )
+        )
+        get_synced = client.get(ENDPOINT)
+        assert get_synced.status_code == 200
+        body_synced = get_synced.json()
+        assert body_synced["revision"] == 1
+        assert body_synced["applied_revision"] == 1
+        assert body_synced["pending_apply"] is False

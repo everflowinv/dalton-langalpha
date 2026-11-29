@@ -267,12 +267,7 @@ def _offered_in_reach(
     return [kind for kind in offered if provider_kind_supports_platform_secrets(kind)]
 
 
-def default_search_api(
-    config_data: Mapping[str, Any],
-    *,
-    autodetect: bool = True,
-    environ: Mapping[str, str] | None = None,  # DALTON-HOOK(deployment-credentials): allow evaluating merged snapshot env without mutating os.environ
-) -> str:
+def default_search_api(config_data: Mapping[str, Any], *, autodetect: bool = True) -> str:
     """The configured search engine, or with ``autodetect`` the first one with a
     key when it has none, so a key saved in a self-hosted server's setup step is
     the search that runs."""
@@ -281,16 +276,11 @@ def default_search_api(
     named = str(config_data.get("search_api") or "tavily")
     if not autodetect:
         return named
-    env = os.environ if environ is None else environ  # DALTON-HOOK(deployment-credentials): honor explicit environ mapping
     engines = providers_with_capability(CAPABILITY_SEARCH)
-    if named not in engines or (env.get(engines[named].env_key or "") or "").strip():
+    if named not in engines or os.environ.get(engines[named].env_key or ""):
         return named
     return next(
-        (
-            name
-            for name, spec in engines.items()
-            if (env.get(spec.env_key or "") or "").strip()
-        ),
+        (name for name, spec in engines.items() if os.environ.get(spec.env_key or "")),
         named,
     )
 

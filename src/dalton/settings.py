@@ -621,20 +621,74 @@ def is_dalton_enabled() -> bool:
     return get_dalton_config().enabled
 
 
+def _parse_dalton_bool_env(raw: str) -> bool:
+    """Parse an explicit Dalton feature-flag env value (``1`` / ``true`` / ``yes``)."""
+    return raw.strip().lower() in ("1", "true", "yes")
+
+
+def resolve_runtime_boolean_setting(
+    name: str,
+    *,
+    input_kind: str = "boolean",
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+    host_mode: str | None = None,
+) -> bool:
+    """Shared runtime resolver for Dalton boolean switches (used by runtime callers and admin GET).
+
+    Evaluates the active process environment (``os.environ`` unless overridden), profile YAML
+    defaults, explicit empty-string semantics, and ``HOST_MODE`` gates identically across runtime
+    and admin status views.
+    """
+    env = os.environ if environ is None else environ
+    active_host_mode = HOST_MODE if host_mode is None else host_mode
+
+    if name == "DALTON_BUDGET_GATE":
+        return active_host_mode == "oss" and (env.get("DALTON_BUDGET_GATE") or "").strip() == "1"
+
+    if name == "DALTON_ARTIFACT_PUBLISHING_ENABLED":
+        env_flag = env.get("DALTON_ARTIFACT_PUBLISHING_ENABLED")
+        if env_flag is not None:
+            return _parse_dalton_bool_env(env_flag)
+        cfg = get_profile_dalton_config(profile) if profile is not None else get_dalton_config()
+        return bool(cfg.artifact_publishing.enabled)
+
+    if name == "DALTON_COLLEAGUE_DISPATCH_ENABLED":
+        from src.dalton.capabilities import CapabilityId, effective_capabilities
+
+        caps = effective_capabilities(profile=profile, environ=env)
+        if CapabilityId.COLLEAGUE_SHARING not in caps:
+            return False
+        env_flag = env.get("DALTON_COLLEAGUE_DISPATCH_ENABLED")
+        if env_flag is not None:
+            return _parse_dalton_bool_env(env_flag)
+        cfg = get_profile_dalton_config(profile) if profile is not None else get_dalton_config()
+        return bool(cfg.colleague_dispatch.enabled)
+
+    if name.startswith("DALTON_CAP_"):
+        from src.dalton.capabilities import CapabilityId, effective_capabilities
+
+        cap_slug = name[len("DALTON_CAP_") :].lower()
+        try:
+            cap_id = CapabilityId(cap_slug)
+        except ValueError:
+            cap_id = None
+        if cap_id is not None:
+            return cap_id in effective_capabilities(profile=profile, environ=env)
+
+    raw = env.get(name)
+    if input_kind == "boolean_one":
+        return raw is not None and raw.strip() == "1"
+    return raw is not None and raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 def is_colleague_dispatch_enabled() -> bool:
     """Whether colleague workspace task dispatch & questioning (d020) is enabled.
 
     Requires ``CapabilityId.COLLEAGUE_SHARING`` to be active in addition to the
     dispatch toggle (§2.3, §5.2.4).
     """
-    from src.dalton.capabilities import CapabilityId, has_capability
-
-    if not has_capability(CapabilityId.COLLEAGUE_SHARING):
-        return False
-    env_flag = os.getenv("DALTON_COLLEAGUE_DISPATCH_ENABLED")
-    if env_flag is not None:
-        return env_flag.strip().lower() in ("1", "true", "yes")
-    return get_dalton_config().colleague_dispatch.enabled
+    return resolve_runtime_boolean_setting("DALTON_COLLEAGUE_DISPATCH_ENABLED")
 
 
 def is_computer_cli_tokens_enabled() -> bool:
@@ -647,10 +701,7 @@ def is_computer_cli_tokens_enabled() -> bool:
 
 def is_artifact_publishing_enabled() -> bool:
     """Whether #666's artifact publishing, versions and file comments are enabled (sync3 B11)."""
-    env_flag = os.getenv("DALTON_ARTIFACT_PUBLISHING_ENABLED")
-    if env_flag is not None:
-        return env_flag.strip().lower() in ("1", "true", "yes")
-    return get_dalton_config().artifact_publishing.enabled
+    return resolve_runtime_boolean_setting("DALTON_ARTIFACT_PUBLISHING_ENABLED")
 
 
 def is_problem_reports_enabled() -> bool:
@@ -731,7 +782,7 @@ def get_dalton_backend_var_dir() -> str:
 
 def is_budget_gate_enabled() -> bool:
     """Whether LocalBudgetPort is active (OSS mode + DALTON_BUDGET_GATE=1)."""
-    return HOST_MODE == "oss" and os.getenv("DALTON_BUDGET_GATE", "").strip() == "1"
+    return resolve_runtime_boolean_setting("DALTON_BUDGET_GATE")
 
 
 is_dalton_budget_gate_enabled = is_budget_gate_enabled

@@ -1721,19 +1721,37 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
     await screen.findByTestId('firecrawl_keys-stale-draft-notice');
     expect(screen.getByTestId('firecrawl-save-pool-btn')).toBeDisabled();
 
-    // Keep draft: clears all rev-10 keep/replace/delete selections, reloads rev-11 slots (#1..#3),
-    // preserves only the 2 newly entered plaintext keys as rows #4 and #5, and shows re-select prompt
+    // Keep draft: marks rev-11 slots (#1..#3) as pending confirmation (Keep / Delete),
+    // preserves only the 2 newly entered plaintext keys as rows #4 and #5, and keeps Save disabled
     fireEvent.click(screen.getByTestId('firecrawl_keys-rebase-draft-btn'));
     await screen.findByTestId('firecrawl_keys-rebased-slots-notice');
 
+    expect(screen.getByTestId('firecrawl-slot-row-1')).toHaveAttribute('data-pending-confirm', 'true');
+    expect(screen.getByTestId('firecrawl-slot-row-2')).toHaveAttribute('data-pending-confirm', 'true');
+    expect(screen.getByTestId('firecrawl-slot-row-3')).toHaveAttribute('data-pending-confirm', 'true');
+    expect(screen.getByTestId('firecrawl-slot-badge-1')).toHaveTextContent('待确认');
+    expect(screen.getByTestId('firecrawl-slot-badge-2')).toHaveTextContent('待确认');
+    expect(screen.getByTestId('firecrawl-slot-badge-3')).toHaveTextContent('待确认');
     expect(screen.getByTestId('firecrawl-slot-input-1')).toHaveValue('');
     expect(screen.getByTestId('firecrawl-slot-input-2')).toHaveValue('');
     expect(screen.getByTestId('firecrawl-slot-input-3')).toHaveValue('');
     expect(screen.getByTestId('firecrawl-slot-input-4')).toHaveValue('fc-replaced-plaintext-01');
     expect(screen.getByTestId('firecrawl-slot-input-5')).toHaveValue('fc-added-plaintext-02');
+    expect(screen.getByTestId('firecrawl-save-pool-btn')).toBeDisabled();
 
-    // Re-select on rev 11 (drop latest slot #3) and save -> every keep_slot binds strictly to rev 11
-    fireEvent.click(screen.getByTestId('firecrawl-remove-slot-3'));
+    // Confirm Keep on slot #1 -> still 2 pending, Save remains disabled
+    fireEvent.click(screen.getByTestId('firecrawl-confirm-keep-slot-1'));
+    expect(screen.getByTestId('firecrawl-slot-row-1')).toHaveAttribute('data-pending-confirm', 'false');
+    expect(screen.getByTestId('firecrawl-save-pool-btn')).toBeDisabled();
+
+    // Confirm Keep on slot #2 -> still 1 pending, Save remains disabled
+    fireEvent.click(screen.getByTestId('firecrawl-confirm-keep-slot-2'));
+    expect(screen.getByTestId('firecrawl-slot-row-2')).toHaveAttribute('data-pending-confirm', 'false');
+    expect(screen.getByTestId('firecrawl-save-pool-btn')).toBeDisabled();
+
+    // Confirm Delete on slot #3 -> all latest slots confirmed, Save becomes enabled and submits rev-11 keep_slots
+    fireEvent.click(screen.getByTestId('firecrawl-confirm-delete-slot-3'));
+    expect(screen.getByTestId('firecrawl-save-pool-btn')).not.toBeDisabled();
     fireEvent.click(screen.getByTestId('firecrawl-save-pool-btn'));
 
     await waitFor(() => {
@@ -1750,6 +1768,44 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
         },
       });
     });
+  });
+
+  it('Card B shows primary search unavailable on Everflow when backend reports primary_provider=null', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.profile = 'everflow';
+    mocks.fetchMock.mockResolvedValueOnce(
+      makeResponse({
+        profile: 'everflow',
+        revision: 14,
+        fields: makeBatch2Fields(),
+        search_routing: {
+          configured_search_api: 'gemini_grounding',
+          primary_provider: null,
+          primary_display_name: null,
+          providers: {
+            gemini_grounding: {
+              display_name: 'Gemini Grounding',
+              primary: false,
+              selectable: false,
+              status: 'standby',
+            },
+            tavily: { display_name: 'Tavily', primary: false, selectable: false, status: 'standby' },
+            serper: { display_name: 'Serper', primary: false, selectable: false, status: 'standby' },
+            bocha: { display_name: 'Bocha', primary: false, selectable: false, status: 'standby' },
+            exa: { display_name: 'Exa', primary: false, selectable: false, status: 'standby' },
+            parallel: { display_name: 'Parallel', primary: false, selectable: false, status: 'standby' },
+          },
+        },
+      }),
+    );
+
+    renderPanel();
+    await screen.findByTestId('web-search-card');
+
+    const hint = screen.getByTestId('web-search-routing-hint');
+    expect(hint).toHaveTextContent('gemini_grounding');
+    expect(hint).toHaveTextContent('尚未配置可用的默认主搜索服务商');
+    expect(hint).not.toHaveTextContent('当前生效默认主搜索服务商为 Gemini Grounding');
   });
 
   it('Card B renders backend-resolved primary search provider and member selectability (Bocha + Exa only)', async () => {
@@ -2000,6 +2056,71 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
     expect(screen.queryByTestId('deployment-credentials-pending-apply-badge')).not.toBeInTheDocument();
   });
 
+  it('keeps pending-apply banner and shows refresh error when manual refresh fails, then clears after retry confirms', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const initialRes = makeResponse({
+      revision: 24,
+      applied_revision: 24,
+      pending_apply: false,
+      fields: makeBatch2Fields(),
+    });
+    const pendingRes = makeResponse({
+      revision: 25,
+      applied_revision: 24,
+      pending_apply: true,
+      fields: makeBatch2Fields({ BRAND_NAME: { source: 'saved', configured: true, value: 'Acme' } }),
+    });
+    const appliedRes = makeResponse({
+      revision: 25,
+      applied_revision: 25,
+      pending_apply: false,
+      fields: makeBatch2Fields({ BRAND_NAME: { source: 'saved', configured: true, value: 'Acme' } }),
+    });
+    mocks.fetchMock
+      .mockResolvedValueOnce(initialRes)
+      .mockResolvedValueOnce(pendingRes)
+      .mockRejectedValueOnce(new Error('HTTP 500'))
+      .mockResolvedValueOnce(pendingRes)
+      .mockResolvedValue(appliedRes);
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 25,
+      changed: ['BRAND_NAME'],
+      pending_apply: true,
+      warnings: ['local_refresh_deferred'],
+    });
+
+    renderPanel();
+    await screen.findByTestId('general-policy-card');
+
+    fireEvent.change(screen.getByTestId('input-BRAND_NAME'), { target: { value: 'Acme' } });
+    fireEvent.click(screen.getByTestId('save-BRAND_NAME-btn'));
+
+    await screen.findByTestId('deployment-credentials-pending-apply-banner');
+    await waitFor(() => {
+      expect(mocks.fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    // Manual refresh fails -> refresh error appears while pending-apply banner & badge remain visible
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await screen.findByTestId('deployment-credentials-refresh-error');
+    expect(screen.getByTestId('deployment-credentials-pending-apply-banner')).toBeInTheDocument();
+    expect(screen.getByTestId('deployment-credentials-pending-apply-badge')).toBeInTheDocument();
+
+    // First retry succeeds but still at applied_revision=24 -> refresh error clears, pending-apply persists
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('deployment-credentials-refresh-error')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('deployment-credentials-pending-apply-banner')).toBeInTheDocument();
+
+    // Second retry confirms applied_revision=25 and pending_apply=false -> pending-apply clears
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('deployment-credentials-pending-apply-banner')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('deployment-credentials-pending-apply-badge')).not.toBeInTheDocument();
+  });
+
   it('Card E APNs private key uses default-masked multiline input, preserves PEM newlines, and clears draft after save', async () => {
     await i18n.changeLanguage('zh-CN');
     mocks.fetchMock.mockResolvedValue(
@@ -2054,7 +2175,14 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
     // After save success, draft is cleared and input reverts to masked
     await waitFor(() => {
       expect(screen.getByTestId('input-APNS_PRIVATE_KEY')).toHaveValue('');
+      expect(screen.getByTestId('input-APNS_PRIVATE_KEY')).toHaveAttribute('data-masked', 'true');
     });
+
+    // Pasting a new private key after revealing and saving stays masked
+    const nextPem =
+      '-----BEGIN PRIVATE KEY-----\nNEXTKEYLINE1234567890\n-----END PRIVATE KEY-----';
+    fireEvent.change(screen.getByTestId('input-APNS_PRIVATE_KEY'), { target: { value: nextPem } });
+    expect(screen.getByTestId('input-APNS_PRIVATE_KEY')).toHaveValue(nextPem);
     expect(screen.getByTestId('input-APNS_PRIVATE_KEY')).toHaveAttribute('data-masked', 'true');
   });
 });

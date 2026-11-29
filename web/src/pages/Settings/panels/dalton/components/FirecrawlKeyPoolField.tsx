@@ -26,6 +26,7 @@ interface EditablePoolRow {
   keepSlot: number | null;
   keepSlotRevision: number | null;
   draftValue: string;
+  pendingConfirm?: boolean;
 }
 
 interface SlotProbeOutcome {
@@ -187,8 +188,8 @@ export function FirecrawlKeyPoolField({
   };
 
   // Never remap stale slot references across concurrent pool revisions:
-  // keep only newly entered plaintext keys from the old draft and reset all slot
-  // keep/replace/delete choices to the latest server slots so the admin re-selects explicitly.
+  // keep only newly entered plaintext keys from the old draft and mark every
+  // latest server slot as pending confirmation (keep / delete) before saving.
   const handleRebaseDraft = () => {
     abortAllSlotProbes();
     const preservedPlaintextKeys = rows
@@ -199,6 +200,7 @@ export function FirecrawlKeyPoolField({
       keepSlot: s.slot,
       keepSlotRevision: s.revision ?? revision,
       draftValue: '',
+      pendingConfirm: true,
     }));
     const preservedRows: EditablePoolRow[] = preservedPlaintextKeys.map((val) => {
       rowCounterRef.current += 1;
@@ -207,6 +209,7 @@ export function FirecrawlKeyPoolField({
         keepSlot: null,
         keepSlotRevision: null,
         draftValue: val,
+        pendingConfirm: false,
       };
     });
     const nextRows =
@@ -217,13 +220,26 @@ export function FirecrawlKeyPoolField({
               keepSlot: null,
               keepSlotRevision: null,
               draftValue: '',
+              pendingConfirm: false,
             },
           ]
         : [...latestServerRows, ...preservedRows];
     setRows(nextRows);
-    setDirtyBaseRevision(preservedRows.length > 0 ? revision : null);
+    setDirtyBaseRevision(
+      latestServerRows.length > 0 || preservedRows.length > 0 ? revision : null,
+    );
     setRebasedNoticeRevision(revision);
   };
+
+  const handleConfirmKeepSlot = (rowId: string) => {
+    markDirty();
+    setRows((prev) =>
+      prev.map((row) => (row.rowId === rowId ? { ...row, pendingConfirm: false } : row)),
+    );
+  };
+
+  const pendingConfirmCount = rows.filter((row) => row.pendingConfirm).length;
+  const hasPendingSlotConfirmation = pendingConfirmCount > 0;
 
   const handleDraftChange = (rowId: string, value: string) => {
     markDirty();
@@ -271,6 +287,7 @@ export function FirecrawlKeyPoolField({
   const buildPoolPayload = (): FirecrawlKeyPoolItem[] => {
     const items: FirecrawlKeyPoolItem[] = [];
     for (const row of rows) {
+      if (row.pendingConfirm) continue;
       const trimmed = row.draftValue.trim();
       if (trimmed) {
         items.push({ value: trimmed });
@@ -282,7 +299,7 @@ export function FirecrawlKeyPoolField({
   };
 
   const handleSave = () => {
-    if (isStaleDraft) return;
+    if (isStaleDraft || hasPendingSlotConfirmation) return;
     const items = buildPoolPayload();
     if (items.length > maxWebSlots) return;
     const targetRev = dirtyBaseRevision ?? revision;
@@ -384,6 +401,7 @@ export function FirecrawlKeyPoolField({
   const canSaveEditable =
     !isEnvLocked &&
     !isStaleDraft &&
+    !hasPendingSlotConfirmation &&
     !exceedsWebSlotLimit &&
     !busy &&
     probingSlotKey === null &&
@@ -469,10 +487,18 @@ export function FirecrawlKeyPoolField({
       )}
 
       {!isEnvLocked && !isStaleDraft && rebasedNoticeRevision !== null && (
-        <DaltonInlineNotice tone="info" testId="firecrawl_keys-rebased-slots-notice">
-          {t('settings:dalton.deploymentCredentials.firecrawlRebasedSlotsNotice', {
-            revision: rebasedNoticeRevision,
-          })}
+        <DaltonInlineNotice
+          tone={hasPendingSlotConfirmation ? 'warning' : 'info'}
+          testId="firecrawl_keys-rebased-slots-notice"
+        >
+          {hasPendingSlotConfirmation
+            ? t('settings:dalton.deploymentCredentials.firecrawlRebasedSlotsPendingNotice', {
+                revision: rebasedNoticeRevision,
+                count: pendingConfirmCount,
+              })
+            : t('settings:dalton.deploymentCredentials.firecrawlRebasedSlotsNotice', {
+                revision: rebasedNoticeRevision,
+              })}
         </DaltonInlineNotice>
       )}
 
@@ -570,11 +596,17 @@ export function FirecrawlKeyPoolField({
                 : undefined;
             const isSlotProbing = probingSlotKey === row.rowId;
             const canProbeRow = Boolean(row.draftValue.trim() || row.keepSlot !== null);
+            const isPendingConfirm = Boolean(row.pendingConfirm);
             return (
               <div
                 key={row.rowId}
-                className="space-y-1.5 rounded-md border border-[var(--color-border-muted)] bg-[var(--color-bg-elevated)]/40 p-2.5"
+                className={`space-y-1.5 rounded-md border p-2.5 ${
+                  isPendingConfirm
+                    ? 'border-[var(--color-accent-warning)]/60 bg-[var(--color-accent-warning)]/5'
+                    : 'border-[var(--color-border-muted)] bg-[var(--color-bg-elevated)]/40'
+                }`}
                 data-testid={`firecrawl-slot-row-${displaySlot}`}
+                data-pending-confirm={isPendingConfirm ? 'true' : 'false'}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label
@@ -584,11 +616,19 @@ export function FirecrawlKeyPoolField({
                     #{displaySlot} ({envLabel})
                   </label>
                   <DaltonStatusBadge
-                    tone={row.keepSlot !== null ? 'success' : 'neutral'}
+                    tone={
+                      isPendingConfirm
+                        ? 'warning'
+                        : row.keepSlot !== null
+                          ? 'success'
+                          : 'neutral'
+                    }
                     label={
-                      row.keepSlot !== null
-                        ? `${t('settings:dalton.deploymentCredentials.fieldConfigured')} · ${t('settings:dalton.deploymentCredentials.sourceShortSaved')}`
-                        : t('settings:dalton.deploymentCredentials.fieldUnset')
+                      isPendingConfirm
+                        ? t('settings:dalton.deploymentCredentials.firecrawlSlotPendingConfirm')
+                        : row.keepSlot !== null
+                          ? `${t('settings:dalton.deploymentCredentials.fieldConfigured')} · ${t('settings:dalton.deploymentCredentials.sourceShortSaved')}`
+                          : t('settings:dalton.deploymentCredentials.fieldUnset')
                     }
                     testId={`firecrawl-slot-badge-${displaySlot}`}
                   />
@@ -598,7 +638,7 @@ export function FirecrawlKeyPoolField({
                     id={`${baseId}-fc-slot-${displaySlot}`}
                     type="password"
                     value={row.draftValue}
-                    disabled={busy || isSlotProbing}
+                    disabled={busy || isSlotProbing || isPendingConfirm}
                     onChange={(e) => handleDraftChange(row.rowId, e.target.value)}
                     placeholder={
                       row.keepSlot !== null
@@ -634,21 +674,48 @@ export function FirecrawlKeyPoolField({
                     )}
                     <span>{t('settings:dalton.deploymentCredentials.testConnectivity')}</span>
                   </Button>
-                  {(rows.length > 1 || row.keepSlot !== null) && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      disabled={busy || isSlotProbing}
-                      onClick={() => handleRemoveSlot(row.rowId)}
-                      data-testid={`firecrawl-remove-slot-${displaySlot}`}
-                      aria-label={t('settings:dalton.deploymentCredentials.firecrawlRemoveSlot', {
-                        slot: displaySlot,
-                      })}
-                      className="shrink-0 px-2 text-xs"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
+                  {isPendingConfirm ? (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={busy || isSlotProbing}
+                        onClick={() => handleConfirmKeepSlot(row.rowId)}
+                        data-testid={`firecrawl-confirm-keep-slot-${displaySlot}`}
+                        className="h-8 px-2.5 text-xs"
+                      >
+                        {t('settings:dalton.deploymentCredentials.firecrawlConfirmKeepSlot')}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={busy || isSlotProbing}
+                        onClick={() => handleRemoveSlot(row.rowId)}
+                        data-testid={`firecrawl-confirm-delete-slot-${displaySlot}`}
+                        className="h-8 px-2.5 text-xs text-[var(--color-accent-danger)]"
+                      >
+                        {t('settings:dalton.deploymentCredentials.firecrawlConfirmDeleteSlot')}
+                      </Button>
+                    </div>
+                  ) : (
+                    (rows.length > 1 || row.keepSlot !== null) && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={busy || isSlotProbing}
+                        onClick={() => handleRemoveSlot(row.rowId)}
+                        data-testid={`firecrawl-remove-slot-${displaySlot}`}
+                        aria-label={t('settings:dalton.deploymentCredentials.firecrawlRemoveSlot', {
+                          slot: displaySlot,
+                        })}
+                        className="shrink-0 px-2 text-xs"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    )
                   )}
                 </div>
                 {outcome?.result && (

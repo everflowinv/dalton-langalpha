@@ -63,11 +63,13 @@ from src.dalton.deployment_credentials.catalog import (
 )
 from src.dalton.deployment_credentials.snapshot import (
     _validate_credential_value,
+    get_applied_revision,
     locked_env_key_for_group,
     mark_applied_revision,
     query_feishu_vault_pair_strict,
     resolve_firecrawl_key_pool,
 )
+from src.dalton.deployment_credentials.worker_status import report_worker_applied_state
 from src.dalton.profile import DeploymentProfile, resolve_profile
 from src.dalton.sec_identity import validate_sec_user_agent_value
 from src.server.database.encryption import encryption_configured, get_encryption_key
@@ -745,12 +747,13 @@ def _validate_key_pools_shape(
             continue
         has_keep = "keep_slot" in item and item.get("keep_slot") is not None
         has_val = "value" in item and item.get("value") is not None
-        has_src_rev = "source_revision" in item and item.get("source_revision") is not None
+        has_src_rev_key = "source_revision" in item
+        has_src_rev = has_src_rev_key and item.get("source_revision") is not None
         extra_keys = set(item.keys()) - {"keep_slot", "value", "source_revision"}
         if extra_keys or (has_keep and has_val) or (not has_keep and not has_val):
             errors.append({"setting_name": FIRECRAWL_API_KEY, "reason": "invalid_slot_reference"})
             continue
-        if has_val and has_src_rev:
+        if has_val and has_src_rev_key:
             errors.append({"setting_name": FIRECRAWL_API_KEY, "reason": "invalid_slot_reference"})
             continue
         if has_keep:
@@ -758,16 +761,16 @@ def _validate_key_pools_shape(
             if not isinstance(slot, int) or isinstance(slot, bool) or slot < 1 or slot > MAX_FIRECRAWL_WEB_POOL_SIZE:
                 errors.append({"setting_name": FIRECRAWL_API_KEY, "reason": "invalid_slot_reference"})
                 continue
-            entry_op: dict[str, Any] = {"keep_slot": slot}
-            if has_src_rev:
-                src_rev = item["source_revision"]
-                if not isinstance(src_rev, int) or isinstance(src_rev, bool) or src_rev < 0:
-                    errors.append(
-                        {"setting_name": FIRECRAWL_API_KEY, "reason": "invalid_slot_reference"}
-                    )
-                    continue
-                entry_op["source_revision"] = src_rev
-            parsed.append(entry_op)
+            if not has_src_rev:
+                errors.append({"setting_name": FIRECRAWL_API_KEY, "reason": "invalid_slot_reference"})
+                continue
+            src_rev = item["source_revision"]
+            if not isinstance(src_rev, int) or isinstance(src_rev, bool) or src_rev < 0:
+                errors.append(
+                    {"setting_name": FIRECRAWL_API_KEY, "reason": "invalid_slot_reference"}
+                )
+                continue
+            parsed.append({"keep_slot": slot, "source_revision": src_rev})
         else:
             raw_val = item["value"]
             if not isinstance(raw_val, str):
@@ -1095,8 +1098,22 @@ async def write_settings(
                 pool_writes: list[tuple[str, str | None, bool]] = []
                 if firecrawl_pool_ops is not None:
                     for op in firecrawl_pool_ops:
-                        if "keep_slot" in op and "source_revision" in op:
-                            if op["source_revision"] != current_revision:
+                        if "keep_slot" in op:
+                            src_rev = op.get("source_revision")
+                            if (
+                                not isinstance(src_rev, int)
+                                or isinstance(src_rev, bool)
+                                or src_rev < 0
+                            ):
+                                raise DeploymentSettingValidationError(
+                                    [
+                                        {
+                                            "setting_name": FIRECRAWL_API_KEY,
+                                            "reason": "invalid_slot_reference",
+                                        }
+                                    ]
+                                )
+                            if src_rev != current_revision:
                                 raise DeploymentSettingConflictError(
                                     "revision_conflict",
                                     setting_name=FIRECRAWL_API_KEY,
@@ -1215,8 +1232,16 @@ async def write_settings(
                 "Local deployment settings refresh deferred after commit (%s)",
                 type(exc).__name__,
             )
+            await report_worker_applied_state(
+                applied_revision=get_applied_revision(),
+                unapplied=True,
+            )
         else:
             mark_applied_revision(new_revision)
+            await report_worker_applied_state(
+                applied_revision=get_applied_revision(),
+                unapplied=bool(setup_apply._unapplied),
+            )
         finally:
             try:
                 await setup_follow.publish_changed()
