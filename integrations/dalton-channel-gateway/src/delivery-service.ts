@@ -164,7 +164,18 @@ export interface ExecuteDeliveryOptions {
   payloadDigest?: string | null;
   sourceMessageId?: string | null;
   capturedImages?: Record<string, string> | null;
+  channelFallbackNotice?: string | null;
+  channelFallbackNoticeKey?: string | null;
 }
+
+const TERMINAL_FALLBACK_NOTICE_DENY_CODES: ReadonlySet<string> = new Set([
+  "not_allowed",
+  "not_linked",
+  "personal_integration_private_only",
+  "no_current_conversation",
+  "weixin_group_unsupported",
+  "session_generation_superseded",
+]);
 
 export interface FirstCurrentDeliveryInfo {
   platform: ChannelPlatform;
@@ -377,6 +388,111 @@ export class DeliveryService {
     });
     const digest = createHash("sha256").update(canonical, "utf8").digest("hex");
     return `${req.run_id}:notcid:${digest}`;
+  }
+
+  /**
+   * Best-effort standalone channel fallback notice delivery:
+   * - Uses its own `notice:model_fallback:*` delivery key (`kind: "notice"`, `activityOrigin: "none"`).
+   * - Confirmed `sent` / `partial` (including I-6 `already_completed`) returns immediately.
+   * - Retryable `failed` retries once with the same key before letting the caller send the body.
+   * - Unknown outcome checks the I-6 ledger once by the same key: already `sent` / `partial`
+   *   or `in_flight` / `unknown` never resends; `failed` / absent retries once.
+   * - Never blocks the caller's body or attachments if the notice still fails.
+   */
+  async ensureChannelFallbackNotice(params: {
+    deliveryKey: string;
+    notice: string;
+    userId: string;
+    threadId?: string | null;
+    runId?: string | null;
+    platform: ChannelPlatform;
+    targetAddress: string;
+    replyToMessageId?: string | null;
+    threadScopeKey?: string | null;
+    sourceScopeKey?: string | null;
+    sourceGeneration?: number | null;
+  }): Promise<{ ok: boolean; status: AgentSendResponse["status"]; duplicate: boolean }> {
+    const cleanNotice = params.notice.trim();
+    const cleanKey = params.deliveryKey.trim();
+    if (!cleanNotice || !cleanKey) {
+      return { ok: true, status: "sent", duplicate: false };
+    }
+
+    const runOnce = async (): Promise<AgentSendResponse> => {
+      try {
+        return await this.executeDelivery({
+          deliveryKey: cleanKey,
+          kind: "notice",
+          userId: params.userId,
+          threadId: params.threadId ?? null,
+          runId: params.runId ?? null,
+          platform: params.platform,
+          target: params.targetAddress,
+          inboundMessageId: null,
+          text: cleanNotice,
+          files: [],
+          replyToMessageId: params.replyToMessageId ?? null,
+          threadScopeKey: params.threadScopeKey ?? null,
+          sourceScopeKey: params.sourceScopeKey ?? params.threadScopeKey ?? null,
+          sourceGeneration: params.sourceGeneration ?? null,
+          activityOrigin: "none",
+        });
+      } catch (err) {
+        if (isStaleGatewayEpochError(err)) {
+          throw err;
+        }
+        this.logger.warn("Standalone fallback notice attempt threw", {
+          delivery_key: cleanKey,
+          ...extractSafeLogErrorFields(err),
+        });
+        return {
+          status: "unknown",
+          code: "unavailable",
+          address: params.targetAddress,
+          current: true,
+          duplicate: false,
+          message: err instanceof Error ? err.message : String(err),
+          files: [],
+        };
+      }
+    };
+
+    const first = await runOnce();
+    if (first.status === "sent" || first.status === "partial") {
+      return {
+        ok: true,
+        status: first.status,
+        duplicate: Boolean(first.duplicate),
+      };
+    }
+
+    if (first.status === "failed") {
+      if (first.code && TERMINAL_FALLBACK_NOTICE_DENY_CODES.has(first.code)) {
+        return { ok: false, status: "failed", duplicate: false };
+      }
+      const second = await runOnce();
+      return {
+        ok: second.status === "sent" || second.status === "partial",
+        status: second.status,
+        duplicate: Boolean(second.duplicate),
+      };
+    }
+
+    // `first.status === "unknown"`:
+    // If I-6 already reported `in_flight` / `unknown` from the ledger, do not resend.
+    if (first.code === "in_flight") {
+      return { ok: false, status: "unknown", duplicate: false };
+    }
+    // Otherwise check the I-6 ledger once by the same delivery key:
+    // - ledger `sent` / `partial` -> I-6 returns `already_completed` (never resends)
+    // - ledger `in_flight` / `unknown` -> I-6 returns `in_flight_or_unknown` (never resends)
+    // - ledger `failed` / absent -> I-6 claims and retries once
+    const reconciled = await runOnce();
+    return {
+      ok: reconciled.status === "sent" || reconciled.status === "partial",
+      status: reconciled.status,
+      duplicate: Boolean(reconciled.duplicate),
+    };
   }
 
   /**
@@ -731,6 +847,31 @@ export class DeliveryService {
         first_response_json: failResp as unknown as Record<string, unknown>,
       });
       return failResp;
+    }
+
+    let fallbackNoticeDelivered = false;
+    if (
+      isCurrent &&
+      !isModelFallbackNotice &&
+      options.kind === "agent_send" &&
+      typeof options.channelFallbackNotice === "string" &&
+      options.channelFallbackNotice.trim().length > 0 &&
+      typeof options.channelFallbackNoticeKey === "string" &&
+      isChannelFallbackNoticeDeliveryKey(options.channelFallbackNoticeKey)
+    ) {
+      const noticeRes = await this.ensureChannelFallbackNotice({
+        deliveryKey: options.channelFallbackNoticeKey.trim(),
+        notice: options.channelFallbackNotice,
+        userId: daltonUserId || (options.userId ?? ""),
+        threadId: options.threadId ?? null,
+        runId: options.runId ?? null,
+        platform: platformStr,
+        targetAddress,
+        threadScopeKey: effectiveThreadScopeKey,
+        sourceScopeKey: null,
+        sourceGeneration: null,
+      });
+      fallbackNoticeDelivered = noticeRes.ok;
     }
 
     const isDmTarget = targetAddress.endsWith(":@me");
@@ -2131,6 +2272,7 @@ export class DeliveryService {
         status,
         reason,
       })),
+      ...(fallbackNoticeDelivered ? { channel_fallback_notice_delivered: true } : {}),
     };
 
     const recordedErrorCode =

@@ -2211,7 +2211,8 @@ async def test_send_message_standalone_notice_two_switches_flags_off_dedup_and_f
     )
     responses_queue.extend(
         [
-            # Attempt 1: notice fails, body returns duplicate=True (old delivery already sent)
+            # Attempt 1: notice fails twice (initial + 1 retry), body returns duplicate=True (old delivery already sent)
+            httpx.Response(200, json={"status": "failed", "code": "unavailable", "duplicate": False}),
             httpx.Response(200, json={"status": "failed", "code": "unavailable", "duplicate": False}),
             httpx.Response(200, json={"status": "sent", "duplicate": True, "address": f"{platform}:@me", "current": True}),
             # Attempt 2: notice returns duplicate=True (must NOT cache as freshly emitted), body succeeds
@@ -2244,6 +2245,7 @@ async def test_send_message_standalone_notice_two_switches_flags_off_dedup_and_f
         config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_dedup}},
     )
     assert [p["text"] for p in captured_payloads] == [
+        notice_b,
         notice_b,
         "重投正文",
         notice_b,
@@ -2305,4 +2307,515 @@ async def test_send_message_standalone_notice_two_switches_flags_off_dedup_and_f
         default_workspace_id="ws-1",
     )
     assert ctrl_files.is_notice_emitted(key_b) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["feishu", "weixin", "discord"])
+async def test_send_message_notice_timeout_retries_once_and_unknown_already_delivered_never_resends(
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+) -> None:
+    """R4 #1: Best-effort standalone notice retry-once & ledger check on unknown outcome.
+
+    1. Notice HTTP timeout with empty/failed ledger -> retries notice ONCE with the same
+       notice delivery key; body still succeeds both when retry succeeds and when retry fails.
+    2. Notice HTTP timeout (or gateway ``status='unknown'``) when same-key ledger already
+       shows ``sent`` -> does NOT resend notice, marks emitted, and body succeeds.
+    """
+    monkeypatch.setattr(config_env, "CHANNEL_GATEWAY_URL", "http://gateway.test")
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "svc-token-0123456789abcdef0123456789abcdef")
+
+    send_tool = {t.name: t for t in build_messaging_tools("analyst")}["send_message"]
+    base_cfg = {
+        "user_id": "user-1",
+        "thread_id": f"thread-r4-{platform}",
+        "run_id": f"run-r4-{platform}",
+        "workspace_id": "ws-1",
+        "platform": platform,
+    }
+    notice_b = "（注：Claude Opus 5.5 订阅额度冷却中，本条由 Gemini 4 Hydrogen High 代答）"
+    key_b = uf.build_channel_fallback_notice_delivery_key(
+        thread_id=base_cfg["thread_id"],
+        turn_id=base_cfg["run_id"],
+        fallback_model="gemini-4-hydrogen-high-oauth",
+    )
+    assert key_b is not None
+
+    def _make_ctrl() -> uf.ChannelTurnQuotaFallbackController:
+        return uf.ChannelTurnQuotaFallbackController(
+            user_id="user-1",
+            platform=platform,
+            original_model="claude-opus-5-5-oauth",
+            initial_record={
+                "scope": "channel_chat",
+                "platform": platform,
+                "original_model": "claude-opus-5-5-oauth",
+                "fallback_model": "gemini-4-hydrogen-high-oauth",
+                "notice": notice_b,
+            },
+        )
+
+    # Case 1a: Notice times out -> ledger shows None -> retries ONCE (succeeds) -> body succeeds
+    captured: list[dict[str, Any]] = []
+    actions: list[Any] = [
+        httpx.ReadTimeout("gateway read timed out"),
+        httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
+        httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
+    ]
+
+    def _transport_handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        nxt = actions.pop(0)
+        if isinstance(nxt, BaseException):
+            raise nxt
+        return nxt
+
+    monkeypatch.setattr(
+        messaging_tools_mod,
+        "_client",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(_transport_handler)),
+    )
+    real_lookup = messaging_tools_mod._lookup_notice_delivery_status
+    ledger_mock = create_autospec(
+        real_lookup,
+        return_value=None,
+    )
+    monkeypatch.setattr(messaging_tools_mod, "_lookup_notice_delivery_status", ledger_mock)
+
+    ctrl_retry_ok = _make_ctrl()
+    res_ok = await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": "正文内容 A"}, "id": "tc-to-ok", "type": "tool_call"},
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_retry_ok}},
+    )
+    assert "status: sent" in res_ok.content
+    assert len(captured) == 3
+    assert captured[0]["idempotency_key"] == key_b
+    assert captured[1]["idempotency_key"] == key_b
+    assert captured[2]["text"] == "正文内容 A"
+    ledger_mock.assert_awaited_once_with(key_b)
+    assert ctrl_retry_ok.is_notice_emitted(key_b) is True
+
+    # Case 1b: Notice times out -> ledger shows "failed" -> retries ONCE (also fails) -> body STILL succeeds
+    captured.clear()
+    actions.extend(
+        [
+            httpx.ReadTimeout("gateway read timed out"),
+            httpx.Response(200, json={"status": "failed", "code": "unavailable", "duplicate": False}),
+            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
+        ]
+    )
+    ledger_failed_mock = create_autospec(
+        real_lookup,
+        return_value="failed",
+    )
+    monkeypatch.setattr(messaging_tools_mod, "_lookup_notice_delivery_status", ledger_failed_mock)
+
+    ctrl_retry_fail = _make_ctrl()
+    res_still_ok = await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": "正文内容 B"}, "id": "tc-to-fail", "type": "tool_call"},
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_retry_fail}},
+    )
+    assert "status: sent" in res_still_ok.content
+    assert len(captured) == 3
+    assert captured[0]["idempotency_key"] == key_b
+    assert captured[1]["idempotency_key"] == key_b
+    assert captured[2]["text"] == "正文内容 B"
+    ledger_failed_mock.assert_awaited_once_with(key_b)
+    assert ctrl_retry_fail.is_notice_emitted(key_b) is False
+
+    # Case 2: Notice outcome unknown (timeout) & same-key ledger already shows "sent" -> NEVER resends
+    captured.clear()
+    actions.extend(
+        [
+            httpx.ReadTimeout("response dropped after delivery"),
+            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
+            # Second send in the same turn must not send notice again either
+            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
+        ]
+    )
+    ledger_sent_mock = create_autospec(
+        real_lookup,
+        return_value="sent",
+    )
+    monkeypatch.setattr(messaging_tools_mod, "_lookup_notice_delivery_status", ledger_sent_mock)
+
+    ctrl_already_sent = _make_ctrl()
+    res_body1 = await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": "正文内容 C1"}, "id": "tc-unk-sent-1", "type": "tool_call"},
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_already_sent}},
+    )
+    assert "status: sent" in res_body1.content
+    assert ctrl_already_sent.is_notice_emitted(key_b) is True
+    res_body2 = await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": "正文内容 C2"}, "id": "tc-unk-sent-2", "type": "tool_call"},
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_already_sent}},
+    )
+    assert "status: sent" in res_body2.content
+    assert [p["text"] for p in captured] == [notice_b, "正文内容 C1", "正文内容 C2"]
+    ledger_sent_mock.assert_awaited_once_with(key_b)
+
+
+@pytest.mark.asyncio
+async def test_send_message_explicit_current_target_defers_notice_to_gateway_authorization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 #2: Explicit target (e.g. target='weixin:@me') defers notice to gateway post-I-6 `is_current`."""
+    monkeypatch.setattr(config_env, "CHANNEL_GATEWAY_URL", "http://gateway.test")
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "svc-token-0123456789abcdef0123456789abcdef")
+
+    captured: list[dict[str, Any]] = []
+    responses: list[httpx.Response] = [
+        # 1. Explicit non-current target -> gateway authorizes with current=False, no notice delivered
+        httpx.Response(
+            200,
+            json={
+                "status": "sent",
+                "duplicate": False,
+                "address": "feishu:oc_other_group",
+                "current": False,
+            },
+        ),
+        # 2. Explicit current target ("weixin:@me") -> gateway confirms is_current=True and delivers notice first
+        httpx.Response(
+            200,
+            json={
+                "status": "sent",
+                "duplicate": False,
+                "address": "weixin:@me",
+                "current": True,
+                "channel_fallback_notice_delivered": True,
+            },
+        ),
+        # 3. Subsequent send in the same turn -> notice already emitted, no notice metadata attached
+        httpx.Response(
+            200,
+            json={
+                "status": "sent",
+                "duplicate": False,
+                "address": "weixin:@me",
+                "current": True,
+            },
+        ),
+    ]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return responses.pop(0)
+
+    monkeypatch.setattr(
+        messaging_tools_mod,
+        "_client",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+    )
+
+    send_tool = {t.name: t for t in build_messaging_tools("analyst")}["send_message"]
+    base_cfg = {
+        "user_id": "user-1",
+        "thread_id": "thread-wx-explicit",
+        "run_id": "run-wx-explicit",
+        "workspace_id": "ws-1",
+        "platform": "weixin",
+    }
+    notice_b = "（注：Claude Opus 5.5 订阅额度冷却中，本条由 Gemini 4 Hydrogen High 代答）"
+    key_b = uf.build_channel_fallback_notice_delivery_key(
+        thread_id=base_cfg["thread_id"],
+        turn_id=base_cfg["run_id"],
+        fallback_model="gemini-4-hydrogen-high-oauth",
+    )
+    ctrl = uf.ChannelTurnQuotaFallbackController(
+        user_id="user-1",
+        platform="weixin",
+        original_model="claude-opus-5-5-oauth",
+        initial_record={
+            "scope": "channel_chat",
+            "platform": "weixin",
+            "original_model": "claude-opus-5-5-oauth",
+            "fallback_model": "gemini-4-hydrogen-high-oauth",
+            "notice": notice_b,
+        },
+    )
+
+    # 1. Explicit non-current target: body target & digest untouched; notice NOT emitted
+    await send_tool.ainvoke(
+        {
+            "name": "send_message",
+            "args": {"text": "发给其他群的通知", "target": "feishu:oc_other_group"},
+            "id": "tc-other-chat",
+            "type": "tool_call",
+        },
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl}},
+    )
+    assert ctrl.is_notice_emitted(key_b) is False
+
+    # 2. Explicit current target ("weixin:@me"): body target & digest untouched; notice metadata passed & marked emitted
+    await send_tool.ainvoke(
+        {
+            "name": "send_message",
+            "args": {"text": "显式私聊正文", "target": "weixin:@me"},
+            "id": "tc-explicit-cur",
+            "type": "tool_call",
+        },
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl}},
+    )
+    assert ctrl.is_notice_emitted(key_b) is True
+
+    # 3. Subsequent send in same turn: notice already emitted, no extra notice call or metadata
+    await send_tool.ainvoke(
+        {
+            "name": "send_message",
+            "args": {"text": "后续正文", "target": "weixin:@me"},
+            "id": "tc-explicit-next",
+            "type": "tool_call",
+        },
+        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl}},
+    )
+
+    assert len(captured) == 3
+    assert captured[0]["target"] == "feishu:oc_other_group"
+    assert captured[0]["text"] == "发给其他群的通知"
+    assert captured[0]["channel_fallback_notice"] == notice_b
+    assert captured[0]["channel_fallback_notice_key"] == key_b
+
+    assert captured[1]["target"] == "weixin:@me"
+    assert captured[1]["text"] == "显式私聊正文"
+    assert captured[1]["channel_fallback_notice"] == notice_b
+    assert captured[1]["channel_fallback_notice_key"] == key_b
+    assert captured[1]["payload_digest"] == near_empty_mod.compute_send_payload_digest(
+        "显式私聊正文", [], default_workspace_id="ws-1"
+    )
+
+    assert captured[2]["target"] == "weixin:@me"
+    assert captured[2]["text"] == "后续正文"
+    assert "channel_fallback_notice" not in captured[2]
+    assert "channel_fallback_notice_key" not in captured[2]
+
+
+@pytest.mark.asyncio
+async def test_quota_429_without_reset_time_redis_roundtrip_pre_dispatch_omits_eta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 #3: Subscription 429 without provider reset time writes internal cooldown deadline
+    separately from `provider_reset_at=None`; next-turn pre-dispatch switches models and
+    omits recovery time from the notice (while explicit provider reset time IS shown).
+    """
+    from src.dalton.llm import oauth_refresh as oauth_refresh_mod
+    from src.ptc_agent.agent.middleware.model_resilience import (
+        DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS,
+        quota_redis_key,
+    )
+    from src.server.database import oauth_tokens as oauth_tokens_db
+    from src.utils.cache import redis_cache as redis_cache_mod
+
+    monkeypatch.setenv("DALTON_CHANNEL_QUOTA_FALLBACK_ENABLED", "1")
+    monkeypatch.setattr(
+        uf,
+        "get_admin_subscription_whitelist",
+        lambda: ["claude-opus-5-5-oauth", "gemini-4-hydrogen-high-oauth"],
+    )
+    monkeypatch.setattr(
+        uf,
+        "is_verified_system_subscription_model",
+        lambda m: m.endswith("-oauth"),
+    )
+
+    user_id = "user-r4-reset"
+    model_a = "claude-opus-5-5-oauth"
+    model_b = "gemini-4-hydrogen-high-oauth"
+    provider_a = "claude-oauth"
+    now = datetime.now(timezone.utc)
+    conn_row = {
+        "account_id": "acct-r4-a",
+        "email": "r4@everflow.test",
+        "plan_type": "max",
+        "expires_at": now + timedelta(hours=2),
+        "updated_at": now,
+        "needs_reauth_at": None,
+        "last_error_code": None,
+        "is_live": True,
+    }
+
+    monkeypatch.setattr(
+        oauth_tokens_db,
+        "get_oauth_connection",
+        create_autospec(oauth_tokens_db.get_oauth_connection, instance=False, return_value=conn_row),
+    )
+
+    def _resolve_sub_info(m: str, **_kw: Any) -> tuple[str, str, str, bool]:
+        if m == model_a:
+            return (provider_a, provider_a, "claude-opus-5-5", False)
+        return ("antigravity-oauth", "antigravity-oauth", "gemini-4-hydrogen-high", False)
+
+    monkeypatch.setattr(uf, "_resolve_model_subscription_info", _resolve_sub_info)
+
+    fake_client_a = _FakeOAuthClient(model_a, provider=provider_a)
+    cred_id = uf.resolve_oauth_credential_id_from_row(conn_row)
+    rebuild_spec = SimpleNamespace(
+        user_id=user_id,
+        provider=provider_a,
+        model_name=model_a,
+        credential_id=cred_id,
+        custom_entry=None,
+    )
+    monkeypatch.setattr(oauth_refresh_mod, "oauth_rebuild_spec", lambda _c: rebuild_spec)
+    redis_key_a = quota_redis_key(model_a, fake_client_a, user_id=user_id)
+    assert redis_key_a is not None
+
+    redis_store: dict[str, Any] = {}
+
+    class _FakeRedis:
+        async def get(self, key: str) -> Any:
+            return redis_store.get(key)
+
+    monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: _FakeRedis())
+
+    # 1. Bare subscription quota 429 WITHOUT any provider reset timestamp/header
+    bare_429 = _QuotaRefusalError(
+        "Subscription quota exhausted for this window",
+        status_code=429,
+        refusal=ProviderRefusal("plan_limit"),
+    )
+    mw = ModelResilienceMiddleware(primary_name=model_a, max_retries=0)
+    now_ts = now.timestamp()
+    horizon, frozen_refusal, frozen_exp = mw._evaluate_cooldown(bare_429, now_epoch=now_ts)
+    assert horizon is not None
+    ttl_s, payload = mw._build_quota_redis_payload(
+        model_a,
+        horizon,
+        bare_429,
+        frozen_refusal=frozen_refusal,
+        frozen_expires_at=frozen_exp,
+        now_epoch=now_ts,
+    )
+    assert ttl_s == DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS
+    assert payload["expires_at"] == pytest.approx(now_ts + DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS)
+    assert payload["provider_reset_at"] is None
+    assert payload["refusal"]["reason"] == "plan_limit"
+    assert "until" not in payload["refusal"]
+
+    # Persist into Redis and verify remote hydration also keeps recovery time unknown
+    redis_store[redis_key_a] = payload
+    assert mw._apply_remote_quota_state("scope-a", model_a, payload) is True
+    hydrated_exc = mw._quota_exhausted["scope-a"][1]
+    assert uf.extract_reset_at_from_exception(hydrated_exc) is None
+
+    # 2. Next turn pre-dispatch reads Redis cooldown -> switches to B, notice OMITS recovery time
+    avail = await uf.inspect_subscription_availability(user_id, model_a, now=now + timedelta(seconds=30))
+    assert avail.available is False
+    assert avail.kind == "quota_cooldown"
+    assert avail.refusal_code == "plan_limit"
+    assert avail.reset_at is None
+    assert "预计" not in (avail.message or "")
+
+    async def _fake_get_pref(uid: str) -> dict[str, Any]:
+        return {"preferred_model": model_a}
+
+    monkeypatch.setattr(
+        user_models,
+        "get_model_preference",
+        create_autospec(user_models.get_model_preference, side_effect=_fake_get_pref),
+    )
+
+    async def _fake_acquire(
+        *,
+        subject_user_id: str,
+        candidate_model: str,
+        payer_user_id: str | None = None,
+        allowed_pool: Sequence[str] | None = None,
+        ignore_custom_models: bool = True,
+        policy: Any = None,
+        model_pref: Mapping[str, Any] | None = None,
+        conn: Any = None,
+        require_policy_fn: Any = None,
+        availability_fn: Any = None,
+        resolve_route_fn: Any = None,
+    ) -> uf.FallbackAdmissionResult:
+        return uf.FallbackAdmissionResult(
+            admitted=True,
+            model_name=candidate_model,
+            billing="oauth",
+            route=RouteFingerprint(
+                model_key=candidate_model,
+                provider="antigravity-oauth",
+                model_id=candidate_model,
+                bound_base_url="https://antigravity.example",
+                key_fingerprint="fp-b",
+                billing="oauth",
+            ),
+        )
+
+    monkeypatch.setattr(
+        uf,
+        "acquire_fallback_candidate_live",
+        create_autospec(uf.acquire_fallback_candidate_live, side_effect=_fake_acquire),
+    )
+
+    async def _fake_resolve(
+        model: str | None,
+        *,
+        reasoning_effort_override: Any = None,
+        ignore_custom_models_override: bool | None = None,
+    ) -> Any:
+        return SimpleNamespace(
+            llm=SimpleNamespace(name=model or model_a),
+            llm_client=_FakeOAuthClient(model or model_a),
+        )
+
+    resolve_mock = create_autospec(_real_thread_resolve_fn(), side_effect=_fake_resolve)
+    req = SimpleNamespace(
+        platform="feishu",
+        query_type="normal",
+        origin=None,
+        hitl_response=None,
+        llm_model=None,
+        llm_model_system_only=False,
+        reasoning_effort=None,
+        fast_mode=None,
+    )
+    records: list[dict[str, Any]] = []
+    cfg = await auto_tm_mod.resolve_turn_config_with_automation_inheritance(
+        user_id=user_id,
+        thread_id="thread-r4-next-turn",
+        request=req,
+        requested_model=None,
+        held_model=model_a,
+        from_service=True,
+        service_token_verified=True,
+        is_server_retry=False,
+        retry_of_run_id=None,
+        payer_user_id=user_id,
+        resolve=resolve_mock,
+        on_fallback=records.append,
+    )
+    assert cfg.llm.name == model_b
+    assert len(records) == 1
+    assert records[0]["reset_at"] is None
+    assert "订阅额度冷却中" in records[0]["notice"]
+    assert "预计" not in records[0]["notice"]
+    assert "恢复" not in records[0]["notice"]
+
+    # 3. Control case: provider explicitly reports reset time -> persisted in `provider_reset_at` and shown in notice
+    explicit_reset = (now + timedelta(minutes=45)).replace(microsecond=0)
+    explicit_429 = _QuotaRefusalError(
+        "Subscription quota exhausted",
+        status_code=429,
+        refusal=ProviderRefusal("plan_limit", until=explicit_reset),
+    )
+    h2, fr2, fe2 = mw._evaluate_cooldown(explicit_429, now_epoch=now_ts)
+    assert h2 is not None
+    _, payload_explicit = mw._build_quota_redis_payload(
+        model_a,
+        h2,
+        explicit_429,
+        frozen_refusal=fr2,
+        frozen_expires_at=fe2,
+        now_epoch=now_ts,
+    )
+    assert payload_explicit["provider_reset_at"] == explicit_reset.isoformat()
+    redis_store[redis_key_a] = payload_explicit
+    avail_explicit = await uf.inspect_subscription_availability(
+        user_id, model_a, now=now + timedelta(seconds=30)
+    )
+    assert avail_explicit.available is False
+    assert avail_explicit.reset_at == explicit_reset
+    assert "预计" in (avail_explicit.message or "")
 

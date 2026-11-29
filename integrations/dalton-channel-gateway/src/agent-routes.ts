@@ -330,6 +330,14 @@ export class AgentRoutesHandler {
       capturedImages: isModelFallbackNotice
         ? null
         : (body.captured_images ?? null),
+      channelFallbackNotice:
+        isModelFallbackNotice || isAutomationSend
+          ? null
+          : (body.channel_fallback_notice ?? null),
+      channelFallbackNoticeKey:
+        isModelFallbackNotice || isAutomationSend
+          ? null
+          : (body.channel_fallback_notice_key ?? null),
     });
     return { status: 200, data: result };
   }

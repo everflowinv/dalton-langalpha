@@ -1521,8 +1521,20 @@ class ModelResilienceMiddleware(AgentMiddleware):
             return False
         raw_status = data.get("status_code")
         status_code = raw_status if isinstance(raw_status, int) else 429
+        # DALTON-HOOK(quota-exhaustion): distinguish internal cooldown deadline (`expires_at`)
+        # from provider-reported recovery time (`provider_reset_at`) when hydrating from Redis.
+        has_provider_reset = (
+            data.get("provider_reset_at") is not None
+            if "provider_reset_at" in data
+            else (
+                isinstance(data.get("refusal"), dict)
+                and data["refusal"].get("until") is not None
+            )
+        )
         provider_refusal = self._deserialize_provider_refusal(
-            data.get("refusal"), status_code=status_code, expires_at=exp_ts
+            data.get("refusal"),
+            status_code=status_code,
+            expires_at=exp_ts if has_provider_reset else None,
         )
         msg = str(data.get("message") or format_quota_cooldown_message(name, exp_ts))
         refusal = _RemoteQuotaExhaustedError(
@@ -1531,6 +1543,11 @@ class ModelResilienceMiddleware(AgentMiddleware):
             expires_at=exp_ts,
             provider_refusal=provider_refusal,
         )
+        if not has_provider_reset:
+            try:
+                setattr(refusal, "_dalton_reset_at_synthetic", True)
+            except Exception:
+                pass
         self._remember_quota_exhausted_local(
             scope_key,
             remaining,
@@ -1550,11 +1567,14 @@ class ModelResilienceMiddleware(AgentMiddleware):
         frozen_expires_at: float | None = None,
         now_epoch: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
+        from src.llms.provider_errors import read_refusal
+
         now = time.time() if now_epoch is None else now_epoch
+        orig_refusal = read_refusal(exc)
         # DALTON-HOOK(antigravity-series): persist the frozen classification and absolute reset time.
         if frozen_refusal is None:
             frozen_refusal, computed_exp = ModelResilienceMiddleware._freeze_cooldown_refusal(
-                exc, horizon, now_epoch=now
+                exc, horizon, now_epoch=now, orig_refusal=orig_refusal
             )
             if frozen_expires_at is None:
                 frozen_expires_at = computed_exp
@@ -1571,14 +1591,32 @@ class ModelResilienceMiddleware(AgentMiddleware):
         else:
             ttl_s = DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS
             exp_ts = now + ttl_s
+        # DALTON-HOOK(quota-exhaustion): persist internal cooldown deadline (`expires_at`) and
+        # provider-reported recovery timestamp (`provider_reset_at`) separately so channel
+        # fallback notices only show a recovery time when the provider actually reported one.
+        has_provider_reset = (
+            not bool(getattr(exc, "_dalton_reset_at_synthetic", False))
+            and ModelResilienceMiddleware._has_explicit_reset_hint(exc, orig_refusal)
+        )
+        provider_reset_dt: datetime | None = None
+        if has_provider_reset:
+            if frozen_refusal is not None and getattr(frozen_refusal, "until", None) is not None:
+                provider_reset_dt = frozen_refusal.until
+            else:
+                provider_reset_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
         payload: dict[str, Any] = {
             "expires_at": exp_ts,
+            "provider_reset_at": (
+                provider_reset_dt.isoformat() if provider_reset_dt is not None else None
+            ),
             "message": str(exc)[:_ERROR_SUMMARY_MAX_CHARS],
             "status_code": extract_status_code(exc),
             "model": name,
         }
         refusal_data = ModelResilienceMiddleware._serialize_provider_refusal(frozen_refusal)
         if refusal_data is not None:
+            if not has_provider_reset:
+                refusal_data.pop("until", None)
             payload["refusal"] = refusal_data
         return ttl_s, payload
 
@@ -1738,6 +1776,9 @@ class ModelResilienceMiddleware(AgentMiddleware):
                 expires_at=frozen_expires_at,
                 provider_refusal=frozen_refusal,
             )
+            # DALTON-HOOK(quota-exhaustion): preserve synthetic-reset marker across local bench wrapper
+            if getattr(exc, "_dalton_reset_at_synthetic", False):
+                setattr(cached, "_dalton_reset_at_synthetic", True)
         benched = self._quota_exhausted.get(scope_key)
         if benched is not None and now_mono < benched[0]:
             # DALTON-HOOK(antigravity-series): merge local cooldown without shortening, downgrading, or desyncing refusal.until

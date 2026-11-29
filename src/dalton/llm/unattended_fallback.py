@@ -592,15 +592,17 @@ async def inspect_subscription_availability(
 
     refusal_raw = data.get("refusal")
     refusal_code: str | None = None
-    reset_at: datetime | None = _parse_iso_or_epoch(expires_at_raw)
     if isinstance(refusal_raw, Mapping):
         raw_reason = refusal_raw.get("reason")
         if isinstance(raw_reason, str) and raw_reason.strip():
             refusal_code = raw_reason.strip()
-        if "until" in refusal_raw:
-            reset_at = _parse_iso_or_epoch(refusal_raw.get("until"))
-        elif refusal_code == "plan_limit":
-            reset_at = None
+    # Only surface provider-reported recovery times in notices; never expose
+    # internal cooldown deadlines (`expires_at`) as a provider ETA.
+    reset_at: datetime | None = None
+    if "provider_reset_at" in data:
+        reset_at = _parse_iso_or_epoch(data.get("provider_reset_at"))
+    elif isinstance(refusal_raw, Mapping) and "until" in refusal_raw:
+        reset_at = _parse_iso_or_epoch(refusal_raw.get("until"))
 
     # Primary switch-trigger checks strictly require a structured terminal quota/auth refusal
     # reason (same judgment as is_quota_or_auth_switch_trigger): plain 429 / rate_limited /
@@ -1189,10 +1191,10 @@ def extract_reset_at_from_exception(exc: BaseException | None) -> datetime | Non
                 parsed = _parse_iso_or_epoch(refusal.until)
                 if parsed is not None:
                     return parsed
-        exp = getattr(current, "expires_at", None)
-        parsed_exp = _parse_iso_or_epoch(exp)
-        if parsed_exp is not None:
-            return parsed_exp
+            exp = getattr(current, "expires_at", None)
+            parsed_exp = _parse_iso_or_epoch(exp)
+            if parsed_exp is not None:
+                return parsed_exp
         current = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
     return None
 
@@ -1351,6 +1353,10 @@ class ChannelTurnQuotaFallbackController:
 
     def is_notice_emitted(self, delivery_key: str | None) -> bool:
         return bool(delivery_key and delivery_key in self.emitted_notice_keys)
+
+    def mark_notice_emitted(self, delivery_key: str | None) -> None:
+        if delivery_key:
+            self.emitted_notice_keys.add(delivery_key)
 
     def record_notice_delivery_result(
         self,

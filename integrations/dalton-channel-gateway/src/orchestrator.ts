@@ -11802,20 +11802,18 @@ export class ChannelGatewayOrchestrator {
     if (!deliveryKey) {
       return true;
     }
-    const outcome = await this.sendNoticeDeliveryOutcome({
+    const outcome = await this.deliveryService.ensureChannelFallbackNotice({
       deliveryKey,
+      notice: cleanNotice,
       userId: params.userId,
       threadId: params.threadId,
       runId: params.runId,
       platform: params.platform,
-      target: params.targetAddress,
-      inboundMessageId: null,
-      text: cleanNotice,
+      targetAddress: params.targetAddress,
       replyToMessageId: params.replyToMessageId ?? null,
       threadScopeKey: params.threadScopeKey ?? null,
       sourceScopeKey: params.sourceScopeKey ?? params.threadScopeKey ?? null,
       sourceGeneration: params.sourceGeneration ?? null,
-      activityOrigin: "none",
     });
     return outcome.ok;
   }

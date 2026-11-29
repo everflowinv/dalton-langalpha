@@ -497,6 +497,113 @@ async def _in_shared_workspace(turn: dict[str, Any]) -> bool:
         return True
 
 
+# DALTON-HOOK(quota-exhaustion): best-effort standalone fallback notice helpers (1 retry on failure, ledger check on unknown)
+_TERMINAL_NOTICE_DENY_CODES = frozenset(
+    {
+        "not_allowed",
+        "not_linked",
+        "personal_integration_private_only",
+        "no_current_conversation",
+        "weixin_group_unsupported",
+        "session_generation_superseded",
+    }
+)
+
+
+async def _lookup_notice_delivery_status(delivery_key: str) -> str | None:  # DALTON-HOOK(quota-exhaustion)
+    """Read persisted delivery ledger status for *delivery_key* when a notice call outcome is unknown."""
+    from src.dalton.database.channel_gateway import get_channel_delivery_status
+
+    return await get_channel_delivery_status(delivery_key)
+
+
+async def _ensure_standalone_fallback_notice(  # DALTON-HOOK(quota-exhaustion)
+    *,
+    ctrl: Any,
+    notice_key: str,
+    notice_text: str,
+    turn: dict[str, Any],
+) -> None:
+    """Best-effort standalone fallback notice delivery before sending the reply body.
+
+    - Confirmed delivery (`sent` / `partial`) exits immediately.
+    - Failure retries once with the same notice delivery key before proceeding.
+    - Unknown outcome (e.g. HTTP timeout or gateway `unknown`) checks the persisted
+      delivery ledger by the same key first: already delivered (`sent` / `partial`)
+      marks emitted and never resends; `in_flight` / `unknown` never resends;
+      `failed` or absent retries once.
+    - Never blocks the reply body or attachments if the notice still cannot be delivered.
+    """
+    notice_body = {
+        "thread_id": turn["thread_id"],
+        "run_id": turn["run_id"],
+        "tool_call_id": None,
+        "idempotency_key": notice_key,
+        "turn_platform": turn["turn_platform"],
+        "workspace_id": turn["workspace_id"],
+        "target": None,
+        "text": notice_text,
+        "files": [],
+        "reply": False,
+        "new_thread": False,
+    }
+
+    async def _attempt_once() -> tuple[str, str | None]:
+        try:
+            resp = await _call(
+                "POST",
+                "/agent/send",
+                user_id=turn["user_id"],
+                timeout=_SEND_TIMEOUT,
+                body=notice_body,
+            )
+            ctrl.record_notice_delivery_result(notice_key, resp)
+            status = str(resp.get("status") or "").strip().lower()
+            code = str(resp.get("code") or "").strip().lower() or None
+            return status, code
+        except GatewayError as err:
+            logger.warning(
+                "[messaging] standalone fallback notice send failed (key=%s, unknown=%s): %s",
+                notice_key,
+                err.delivered_unknown,
+                err.message,
+            )
+            return ("unknown" if err.delivered_unknown else "failed"), None
+
+    status1, code1 = await _attempt_once()
+    if status1 in ("sent", "partial"):
+        return
+
+    if status1 == "unknown":
+        ledger_status: str | None = None
+        ledger_checked = False
+        try:
+            ledger_status = await _lookup_notice_delivery_status(notice_key)
+            ledger_checked = True
+        except Exception as ledger_err:
+            logger.warning(
+                "[messaging] standalone fallback notice ledger lookup failed (key=%s): %s",
+                notice_key,
+                ledger_err,
+            )
+        if ledger_checked:
+            if ledger_status in ("sent", "partial"):
+                ctrl.mark_notice_emitted(notice_key)
+                return
+            if ledger_status in ("in_flight", "unknown"):
+                return
+            await _attempt_once()
+            return
+        if code1 == IN_FLIGHT:
+            return
+        await _attempt_once()
+        return
+
+    if code1 in _TERMINAL_NOTICE_DENY_CODES:
+        return
+    await _attempt_once()
+
+
 async def _send(
     *,
     text: str,
@@ -623,13 +730,13 @@ async def _send(
     execution_id = _sends_for(config, body["target"])
     if execution_id:
         body["automation_execution_id"] = execution_id
-    # DALTON-HOOK(quota-exhaustion): send standalone fallback notice with its own delivery key before first current-conversation send for the active fallback model, leaving body/attachments/dedup untouched
+    # DALTON-HOOK(quota-exhaustion): send standalone fallback notice before current-conversation delivery
+    # (1 retry on failure; ledger check before retry on unknown; never blocks body/attachments).
+    # For explicit targets (e.g. target="weixin:@me"), defer notice dispatch to the gateway after
+    # I-6 authorization confirms `is_current=True`, keeping body target resolution and dedup untouched.
     _ch_fb_ctrl = (config.get("configurable") or {}).get("dalton_channel_quota_fallback")
-    if (
-        _ch_fb_ctrl is not None
-        and body["target"] is None
-        and not execution_id
-    ):
+    _deferred_notice_key: str | None = None
+    if _ch_fb_ctrl is not None and not execution_id:
         _notice_spec = _ch_fb_ctrl.current_notice_delivery(
             thread_id=turn["thread_id"],
             run_id=turn["run_id"],
@@ -637,34 +744,17 @@ async def _send(
         if _notice_spec is not None:
             _notice_key, _notice_text = _notice_spec
             if not _ch_fb_ctrl.is_notice_emitted(_notice_key):
-                _notice_body = {
-                    "thread_id": turn["thread_id"],
-                    "run_id": turn["run_id"],
-                    "tool_call_id": None,
-                    "idempotency_key": _notice_key,
-                    "turn_platform": turn["turn_platform"],
-                    "workspace_id": turn["workspace_id"],
-                    "target": None,
-                    "text": _notice_text,
-                    "files": [],
-                    "reply": False,
-                    "new_thread": False,
-                }
-                try:
-                    _notice_data = await _call(
-                        "POST",
-                        "/agent/send",
-                        user_id=turn["user_id"],
-                        timeout=_SEND_TIMEOUT,
-                        body=_notice_body,
+                if body["target"] is None:
+                    await _ensure_standalone_fallback_notice(
+                        ctrl=_ch_fb_ctrl,
+                        notice_key=_notice_key,
+                        notice_text=_notice_text,
+                        turn=turn,
                     )
-                    _ch_fb_ctrl.record_notice_delivery_result(_notice_key, _notice_data)
-                except GatewayError as _notice_err:
-                    logger.warning(
-                        "[messaging] standalone fallback notice send failed (key=%s): %s",
-                        _notice_key,
-                        _notice_err.message,
-                    )
+                else:
+                    body["channel_fallback_notice"] = _notice_text
+                    body["channel_fallback_notice_key"] = _notice_key
+                    _deferred_notice_key = _notice_key
     try:
         data = await _call(
             "POST",
@@ -683,6 +773,13 @@ async def _send(
                 shown=f"{e.message} {UNKNOWN_SHOWN}",
             )
         return _refusal("failed", "unavailable", f"{e.message} Nothing was sent.")
+    # DALTON-HOOK(quota-exhaustion): record deferred notice emission confirmed by gateway after is_current authorization
+    if (
+        _deferred_notice_key is not None
+        and _ch_fb_ctrl is not None
+        and data.get("channel_fallback_notice_delivered") is True
+    ):
+        _ch_fb_ctrl.mark_notice_emitted(_deferred_notice_key)
     return format_send_result(_as_named(data, named)), send_artifact(data)
 
 

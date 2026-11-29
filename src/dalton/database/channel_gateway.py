@@ -19571,3 +19571,29 @@ async def get_execution_agent_send_delivery_status(
         "delivered_text_delivery_keys": delivered_text_keys,
     }
 
+
+async def get_channel_delivery_status(
+    delivery_key: str,
+    *,
+    conn: Any = None,
+) -> str | None:
+    """Return the persisted status of ``delivery_key`` from ``dalton_channel_deliveries``, or None."""
+    cleaned_key = str(delivery_key or "").strip()
+    if not cleaned_key:
+        return None
+    async with get_db_connection(conn) as owned_conn:
+        async with owned_conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT status
+                FROM dalton_channel_deliveries
+                WHERE delivery_key = %s
+                """,
+                (cleaned_key,),
+            )
+            row = await cur.fetchone()
+    if not row:
+        return None
+    status = str(row.get("status") or "").strip().lower()
+    return status or None
+
