@@ -231,6 +231,7 @@ async def resolve_with_subscription_fallback(
     ignore_custom_models: bool = False,
     unattended_gate: bool = False,
     payer_user_id: str | None = None,
+    channel_platform: str | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Try each usable fallback model not on *failed_provider*.
 
@@ -417,12 +418,32 @@ async def resolve_with_subscription_fallback(
             or original_model
             or (f"{failed_provider} 订阅" if failed_provider else "当前订阅")
         )
-        record = build_subscription_fallback_record(
-            original_model=orig_label,
-            fallback_model=chosen_model,
-            provider=failed_provider,
-            reason=reason,
-        )
+        if channel_platform:
+            from src.dalton.llm.unattended_fallback import (
+                format_channel_quota_fallback_notice,
+            )
+
+            record = {
+                "scope": "channel_chat",
+                "platform": channel_platform,
+                "original_model": orig_label,
+                "fallback_model": chosen_model,
+                "provider": failed_provider,
+                "reason": reason,
+                "reset_at": None,
+                "notice": format_channel_quota_fallback_notice(
+                    original_model=orig_label,
+                    fallback_model=chosen_model,
+                    kind="oauth_auth_unavailable",
+                ),
+            }
+        else:
+            record = build_subscription_fallback_record(
+                original_model=orig_label,
+                fallback_model=chosen_model,
+                provider=failed_provider,
+                reason=reason,
+            )
         if final_admission is not None and final_admission.route is not None:
             record["selected_route"] = route_fingerprint_to_dict(final_admission.route)
         logger.warning(
@@ -453,10 +474,13 @@ async def resolve_automation_turn_llm_config(
     role: Any = "analyst",
     ignore_custom_models: bool = False,
     payer_user_id: str | None = None,
+    channel_platform: str | None = None,
 ) -> tuple[Any, dict[str, Any] | None]:
-    """Resolve an automation first turn's LLM config with subscription fallback."""
+    """Resolve an automation or eligible channel-chat turn's LLM config with subscription fallback."""
     from src.dalton.llm.unattended_fallback import (
+        ChannelTurnQuotaFallbackController,
         acquire_fallback_candidate_live,
+        format_channel_quota_fallback_notice,
         format_unattended_quota_notice,
         inspect_subscription_availability,
         is_terminal_auth_http_error,
@@ -465,12 +489,39 @@ async def resolve_automation_turn_llm_config(
     )
     from src.dalton.settings import is_unattended_quota_fallback_enabled
 
-    unattended_on = is_unattended_quota_fallback_enabled()
+    is_channel_chat = bool(channel_platform)
+    unattended_on = is_channel_chat or is_unattended_quota_fallback_enabled()
     eff_payer_id = (
         payer_user_id
         or (getattr(identity, "recorded_as", None) if identity is not None else None)
         or user_id
     )
+
+    def _attach_channel_controller(
+        cfg_obj: Any,
+        *,
+        orig_model: str | None,
+        prefs_map: Mapping[str, Any] | None,
+        initial_rec: Mapping[str, Any] | None = None,
+    ) -> Any:
+        if not is_channel_chat or cfg_obj is None:
+            return cfg_obj
+        ctrl = ChannelTurnQuotaFallbackController(
+            user_id=user_id,
+            payer_user_id=eff_payer_id,
+            platform=str(channel_platform),
+            original_model=orig_model or getattr(getattr(cfg_obj, "llm", None), "name", None),
+            model_pref=prefs_map,
+            is_byok=bool(is_byok),
+            reasoning_effort=reasoning_effort,
+            fast_mode=fast_mode,
+            initial_record=initial_rec,
+        )
+        try:
+            setattr(cfg_obj, "_dalton_channel_quota_fallback", ctrl)
+        except Exception:
+            pass
+        return cfg_obj
 
     async def _resolve(model_name: str | None, *, force_system_only: bool = False) -> Any:
         return await resolve_llm_config(
@@ -491,18 +542,22 @@ async def resolve_automation_turn_llm_config(
     async def _resolve_fallback_candidate(model_name: str) -> Any:
         return await _resolve(model_name, force_system_only=unattended_on)
 
-    # Pre-dispatch structured cooldown check when unattended quota fallback is enabled.
+    # Pre-dispatch structured cooldown check when unattended or channel quota fallback is enabled.
+    pre_prefs_cached: dict[str, Any] = {}
+    probe_model_resolved: str | None = request_model
     if unattended_on:
         try:
             pre_prefs = await user_models.get_model_preference(user_id)
         except Exception:
             pre_prefs = {}
+        pre_prefs_cached = pre_prefs
         default_pre_prefs = (
             _strip_custom_models(pre_prefs) if ignore_custom_models else pre_prefs
         )
         probe_model = request_model or thread_model.effective_default_model(
             default_pre_prefs
         )
+        probe_model_resolved = probe_model
         if probe_model:
             avail = await inspect_subscription_availability(
                 user_id,
@@ -556,27 +611,58 @@ async def resolve_automation_turn_llm_config(
                         if avail.kind == "auth_unavailable"
                         else "subscription_quota_exhausted"
                     )
-                    record: dict[str, Any] = {
-                        "original_model": probe_model,
-                        "fallback_model": chosen,
-                        "provider": avail.provider,
-                        "reason": avail.refusal_code or kind,
-                        "notice": format_unattended_quota_notice(
-                            kind,
-                            model_name=probe_model,
-                            reset_at=avail.reset_at,
-                            fallback_model=chosen,
-                        ),
-                    }
+                    if is_channel_chat:
+                        record: dict[str, Any] = {
+                            "scope": "channel_chat",
+                            "platform": channel_platform,
+                            "original_model": probe_model,
+                            "fallback_model": chosen,
+                            "provider": avail.provider,
+                            "reason": avail.refusal_code or kind,
+                            "reset_at": (
+                                avail.reset_at.isoformat() if avail.reset_at is not None else None
+                            ),
+                            "notice": format_channel_quota_fallback_notice(
+                                original_model=probe_model,
+                                fallback_model=chosen,
+                                kind=kind,
+                                reset_at=avail.reset_at,
+                            ),
+                        }
+                    else:
+                        record = {
+                            "original_model": probe_model,
+                            "fallback_model": chosen,
+                            "provider": avail.provider,
+                            "reason": avail.refusal_code or kind,
+                            "notice": format_unattended_quota_notice(
+                                kind,
+                                model_name=probe_model,
+                                reset_at=avail.reset_at,
+                                fallback_model=chosen,
+                            ),
+                        }
                     if final_admission.route is not None:
                         record["selected_route"] = route_fingerprint_to_dict(
                             final_admission.route
                         )
+                    _attach_channel_controller(
+                        cfg,
+                        orig_model=probe_model,
+                        prefs_map=default_pre_prefs,
+                        initial_rec=record,
+                    )
                     return cfg, record
 
     with capture_resolved_effective_model() as captured_model:
         try:
-            return await _resolve(request_model), None
+            resolved_cfg = await _resolve(request_model)
+            _attach_channel_controller(
+                resolved_cfg,
+                orig_model=probe_model_resolved,
+                prefs_map=pre_prefs_cached,
+            )
+            return resolved_cfg, None
         except HTTPException as exc:
             eligible_auth_exc = (
                 is_terminal_auth_http_error(exc)
@@ -596,7 +682,7 @@ async def resolve_automation_turn_llm_config(
                 or thread_model.effective_default_model(default_prefs)
             )
             detail = exc.detail if isinstance(exc.detail, dict) else {}
-            return await resolve_with_subscription_fallback(
+            fb_cfg, fb_rec = await resolve_with_subscription_fallback(
                 user_id=user_id,
                 prefs=prefs,
                 original_model=original_model,
@@ -607,7 +693,15 @@ async def resolve_automation_turn_llm_config(
                 ignore_custom_models=ignore_custom_models,
                 unattended_gate=unattended_on,
                 payer_user_id=eff_payer_id,
+                channel_platform=channel_platform,
             )
+            _attach_channel_controller(
+                fb_cfg,
+                orig_model=original_model,
+                prefs_map=default_prefs,
+                initial_rec=fb_rec,
+            )
+            return fb_cfg, fb_rec
 
 
 async def resolve_ptc_turn_llm_config(
@@ -621,17 +715,37 @@ async def resolve_ptc_turn_llm_config(
     identity: Any = None,
     role: Any = "analyst",
     run_metadata: dict[str, Any] | None = None,
+    from_server: bool = False,
 ) -> tuple[Any, dict[str, Any] | None]:
-    """Resolve LLM config for ``ptc_run`` with automation subscription fallback when eligible."""
+    """Resolve LLM config for ``ptc_run`` with automation or channel-chat subscription fallback."""
     ignore_custom = bool(getattr(request, "llm_model_system_only", False))
-    from src.dalton.llm.unattended_fallback import is_unattended_turn
-    from src.dalton.settings import is_unattended_quota_fallback_enabled
+    from src.dalton.llm.unattended_fallback import (
+        extract_channel_chat_platform,
+        is_channel_chat_turn,
+        is_unattended_turn,
+    )
+    from src.dalton.settings import (
+        is_channel_quota_fallback_enabled,
+        is_unattended_quota_fallback_enabled,
+    )
 
     unattended_eligible = is_automation_executor_turn(request, run_metadata) or (
         is_unattended_quota_fallback_enabled()
         and is_unattended_turn(request, run_metadata=run_metadata)
     )
-    if unattended_eligible:
+    channel_platform = extract_channel_chat_platform(request, run_metadata=run_metadata)
+    channel_eligible = (
+        not unattended_eligible
+        and not getattr(request, "retry_of_run_id", None)
+        and not getattr(request, "hitl_response", None)
+        and is_channel_chat_turn(
+            request,
+            run_metadata=run_metadata,
+            from_service=from_server,
+        )
+        and is_channel_quota_fallback_enabled(platform=channel_platform)
+    )
+    if unattended_eligible or channel_eligible:
         config, fallback_record = await resolve_automation_turn_llm_config(
             base_config,
             user_id,
@@ -646,6 +760,7 @@ async def resolve_ptc_turn_llm_config(
             role=role,
             ignore_custom_models=ignore_custom,
             payer_user_id=(getattr(identity, "recorded_as", None) if identity is not None else None),
+            channel_platform=channel_platform if channel_eligible else None,
         )
         if fallback_record is not None:
             run_metadata = {

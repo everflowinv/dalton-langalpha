@@ -789,6 +789,7 @@ export interface I7InboundProgressResponse {
   resolved_run_images_by_message?: Record<string, Record<string, string>>;
   session_is_current_for_interrupt?: boolean | null;
   strict_deliverable_text_enabled?: boolean;
+  channel_fallback_notice?: string | null;
 }
 
 export interface I7SteersReconcileRequest {

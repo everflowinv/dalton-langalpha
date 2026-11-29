@@ -4693,6 +4693,7 @@ export class ChannelGatewayOrchestrator {
     let progressRecorded = false;
     let interruptCleared = false;
     let runStartedCallbackInvoked = false;
+    let runEndChannelFallbackNotice: string | null = null;
 
     for await (const sse of params.events) {
       if (sse.event === ":comment") {
@@ -4959,6 +4960,12 @@ export class ChannelGatewayOrchestrator {
         deliverableAcc.pushEvent("run_end", payload);
         if (typeof payload.outbound_blocked === "boolean") {
           runEndOutboundBlocked = payload.outbound_blocked;
+        }
+        if (
+          typeof payload.channel_fallback_notice === "string" &&
+          payload.channel_fallback_notice.trim().length > 0
+        ) {
+          runEndChannelFallbackNotice = payload.channel_fallback_notice.trim();
         }
         continue;
       }
@@ -5396,6 +5403,8 @@ export class ChannelGatewayOrchestrator {
       hasFailedCurrentAgentSend: prog.has_failed_current_agent_send,
       strictDeliverableTextEnabled: strictDeliverable,
       legacyText: deliverableAcc.legacyResult(),
+      channelFallbackNotice:
+        prog.channel_fallback_notice ?? runEndChannelFallbackNotice,
     });
     const hasUnresolvedAgentSendImages =
       prog.has_unresolved_current_agent_send_images === true;
@@ -7338,6 +7347,7 @@ export class ChannelGatewayOrchestrator {
       hasFailedCurrentAgentSend: prog.has_failed_current_agent_send,
       strictDeliverableTextEnabled: prog.strict_deliverable_text_enabled !== false,
       legacyText: foundLegacyText,
+      channelFallbackNotice: prog.channel_fallback_notice ?? null,
     });
     const fallbackDeliveryKey = resolvedRunId
       ? `fallback:${resolvedRunId}`
@@ -9088,6 +9098,7 @@ export class ChannelGatewayOrchestrator {
             hasFailedCurrentAgentSend: prog.has_failed_current_agent_send,
             strictDeliverableTextEnabled: prog.strict_deliverable_text_enabled !== false,
             legacyText: deliverableAcc.legacyResult(),
+            channelFallbackNotice: prog.channel_fallback_notice ?? null,
           });
           const bgFallbackDeliveryKey = `fallback:${runId}`;
           const bgHasUnresolvedAgentSendImages =

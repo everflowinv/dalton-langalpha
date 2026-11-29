@@ -518,6 +518,37 @@ def build_channel_empty_delivery_notice(
     return CHANNEL_EMPTY_AFTER_TOOLS_NOTICE
 
 
+def resolve_channel_fallback_text(
+    *,
+    extracted_text: str,
+    saw_business_tool_call: bool,
+    sent_to_current_count: int,
+    has_delivered_current_agent_send: bool = False,
+    has_failed_current_agent_send: bool = False,
+    strict_deliverable_text_enabled: bool = True,
+    legacy_text: str | None = None,
+    channel_fallback_notice: str | None = None,
+) -> str:
+    """Resolve final channel reply text, prepending plain-text model-fallback notice on line 1."""
+    from src.dalton.llm.unattended_fallback import prepend_channel_fallback_notice
+
+    if not strict_deliverable_text_enabled:
+        base = (legacy_text if legacy_text is not None else extracted_text).strip()
+        return prepend_channel_fallback_notice(channel_fallback_notice, base)
+    trimmed = (extracted_text or "").strip()
+    if trimmed:
+        return prepend_channel_fallback_notice(channel_fallback_notice, trimmed)
+    empty_notice = build_channel_empty_delivery_notice(
+        saw_business_tool_call=saw_business_tool_call,
+        sent_to_current_count=sent_to_current_count,
+        has_delivered_current_agent_send=has_delivered_current_agent_send,
+        has_failed_current_agent_send=has_failed_current_agent_send,
+    )
+    if not empty_notice:
+        return ""
+    return prepend_channel_fallback_notice(channel_fallback_notice, empty_notice)
+
+
 def resolve_automation_final_text(answer: Any) -> str | None:
     """Order automation fallback text: ``extracted_text -> RunAnswer.sent -> None`` under strict mode (§5.3)."""
     from src.dalton.settings import is_strict_deliverable_text_enabled

@@ -665,22 +665,40 @@ async def _handle_send_message(
             subscription = SUBSCRIPTIONS.get(flagged["provider"]) if flagged else None
             if subscription is not None:
                 # DALTON-HOOK(automation-subscription-fallback): defer flagged-subscription gate for automation notification turns
+                # DALTON-HOOK(quota-exhaustion): also defer flagged-subscription gate for eligible channel human chat turns
+                from src.dalton.llm.unattended_fallback import (
+                    extract_channel_chat_platform,
+                    is_channel_chat_turn,
+                )
                 from src.dalton.services.automation_thread_model import (
                     is_automation_notification_turn,
                 )
+                from src.dalton.settings import is_channel_quota_fallback_enabled
 
-                if (not is_dispatch or is_internal) and await is_automation_notification_turn(
-                    thread_id=thread_id,
-                    request=request,
-                    from_service=from_service,
-                    is_server_retry=is_server_retry,
-                    retry_of_run_id=retry_of_run_id,
-                    # DALTON-HOOK(cos-settings-tools): enforce known_execution_id from /retry on flagged-subscription gate
-                    **(
-                        {"known_execution_id": retry_source_execution_id}
-                        if retry_source_execution_id
-                        else {}
-                    ),
+                _is_channel_fallback_turn = (
+                    (not is_dispatch or is_internal)
+                    and not retry_of_run_id
+                    and not getattr(request, "hitl_response", None)
+                    and is_channel_chat_turn(request, from_service=from_service)
+                    and is_channel_quota_fallback_enabled(
+                        platform=extract_channel_chat_platform(request)
+                    )
+                )
+                if _is_channel_fallback_turn or (
+                    (not is_dispatch or is_internal)
+                    and await is_automation_notification_turn(
+                        thread_id=thread_id,
+                        request=request,
+                        from_service=from_service,
+                        is_server_retry=is_server_retry,
+                        retry_of_run_id=retry_of_run_id,
+                        # DALTON-HOOK(cos-settings-tools): enforce known_execution_id from /retry on flagged-subscription gate
+                        **(
+                            {"known_execution_id": retry_source_execution_id}
+                            if retry_source_execution_id
+                            else {}
+                        ),
+                    )
                 ):
                     flagged_subscription = (subscription, flagged["last_error_code"])
                 else:
@@ -1054,6 +1072,12 @@ async def _handle_send_message(
             )
         # DALTON-HOOK(cos-settings-tools): HITL resume and web /retry of an automation execution use the execution snapshot and must not stamp the composer's selected model onto the thread
         if (request.hitl_response or retry_of_run_id) and automation_run_ctx.get("automation_source_execution_id"):
+            named_model = None
+        # DALTON-HOOK(quota-exhaustion): single-turn channel quota fallback must never overwrite the thread's saved default model
+        if fallback_records and any(
+            isinstance(rec, dict) and rec.get("scope") == "channel_chat"
+            for rec in fallback_records
+        ):
             named_model = None
 
         # is_byok is True only when the stamped credential_source confirms the user

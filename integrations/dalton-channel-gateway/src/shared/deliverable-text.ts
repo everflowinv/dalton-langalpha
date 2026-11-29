@@ -778,6 +778,20 @@ export function extractDeliverableTextFromEvents(
   return acc.result();
 }
 
+export function prependChannelFallbackNotice(
+  notice: string | null | undefined,
+  text: string,
+): string {
+  const cleanNotice = typeof notice === "string" ? notice.trim() : "";
+  if (!cleanNotice || !text.trim()) {
+    return text;
+  }
+  if (text.trimStart().startsWith(cleanNotice)) {
+    return text;
+  }
+  return `${cleanNotice}\n${text}`;
+}
+
 export function resolveChannelFallbackText(params: {
   extractedText: string;
   sawBusinessToolCall: boolean;
@@ -786,13 +800,17 @@ export function resolveChannelFallbackText(params: {
   hasFailedCurrentAgentSend?: boolean;
   strictDeliverableTextEnabled?: boolean;
   legacyText?: string;
+  channelFallbackNotice?: string | null;
 }): string {
   if (params.strictDeliverableTextEnabled === false) {
-    return (params.legacyText ?? params.extractedText).trim();
+    return prependChannelFallbackNotice(
+      params.channelFallbackNotice,
+      (params.legacyText ?? params.extractedText).trim(),
+    );
   }
   const trimmed = params.extractedText.trim();
   if (trimmed.length > 0) {
-    return trimmed;
+    return prependChannelFallbackNotice(params.channelFallbackNotice, trimmed);
   }
   if (params.hasDeliveredCurrentAgentSend || params.sentToCurrentCount > 0) {
     return "";
@@ -800,7 +818,10 @@ export function resolveChannelFallbackText(params: {
   if (!params.sawBusinessToolCall) {
     return "";
   }
-  return params.hasFailedCurrentAgentSend
-    ? CHANNEL_SEND_FAILED_AFTER_TOOLS_NOTICE
-    : CHANNEL_EMPTY_AFTER_TOOLS_NOTICE;
+  return prependChannelFallbackNotice(
+    params.channelFallbackNotice,
+    params.hasFailedCurrentAgentSend
+      ? CHANNEL_SEND_FAILED_AFTER_TOOLS_NOTICE
+      : CHANNEL_EMPTY_AFTER_TOOLS_NOTICE,
+  );
 }

@@ -279,6 +279,15 @@ async def assemble_finalize_artifacts(
     if by_msg:
         metadata["persisted_images_by_message"] = by_msg
 
+    # DALTON-HOOK(quota-exhaustion): persist channel chat single-turn fallback record and expose first-line notice on run_end
+    ch_fb_ctrl = metadata.get("channel_quota_fallback")
+    ch_fb_rec = getattr(ch_fb_ctrl, "active_record", None) if ch_fb_ctrl is not None else None
+    if isinstance(ch_fb_rec, dict) and ch_fb_rec.get("scope") == "channel_chat":
+        persist_metadata["subscription_fallback"] = dict(ch_fb_rec)
+        ch_fb_notice = ch_fb_rec.get("notice")
+        if isinstance(ch_fb_notice, str) and ch_fb_notice.strip():
+            metadata["persisted_channel_fallback_notice"] = ch_fb_notice.strip()
+
     return RunOutcome(
         status=status,
         interrupt_reason=interrupt_reason,

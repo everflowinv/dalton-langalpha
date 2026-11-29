@@ -614,6 +614,22 @@ async def _send(
         "reply": bool(reply),
         "new_thread": bool(new_thread),
     }
+    # DALTON-HOOK(quota-exhaustion): prepend plain-text first-line notice on first current-chat send_message after channel fallback
+    _ch_fb_ctrl = (config.get("configurable") or {}).get("dalton_channel_quota_fallback")
+    _prepended_ch_fb_notice = False
+    if (
+        _ch_fb_ctrl is not None
+        and not getattr(_ch_fb_ctrl, "send_message_notice_emitted", False)
+        and body["target"] is None
+        and isinstance(body["text"], str)
+        and body["text"].strip()
+    ):
+        _ch_notice = _ch_fb_ctrl.current_notice()
+        if _ch_notice:
+            from src.dalton.llm.unattended_fallback import prepend_channel_fallback_notice
+
+            body["text"] = prepend_channel_fallback_notice(_ch_notice, body["text"])
+            _prepended_ch_fb_notice = True
     # DALTON-HOOK(empty-turn-guard): attach payload digest and durable retry-send idempotency metadata
     from src.dalton.llm.near_empty_reply import aattach_retry_send_dedup
     body = await aattach_retry_send_dedup(
@@ -641,6 +657,8 @@ async def _send(
                 shown=f"{e.message} {UNKNOWN_SHOWN}",
             )
         return _refusal("failed", "unavailable", f"{e.message} Nothing was sent.")
+    if _prepended_ch_fb_notice and _ch_fb_ctrl is not None:  # DALTON-HOOK(quota-exhaustion)
+        _ch_fb_ctrl.send_message_notice_emitted = True
     return format_send_result(_as_named(data, named)), send_artifact(data)
 
 

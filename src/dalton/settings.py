@@ -2384,3 +2384,31 @@ def is_unattended_quota_fallback_enabled() -> bool:
         default=False,
     )
 
+
+def is_channel_quota_fallback_enabled(*, platform: str | None = None) -> bool:
+    """Switch for single-turn ``$0`` subscription quota fallback on channel human chat turns.
+
+    Requires ``CapabilityId.CHANNEL_GATEWAY`` (and the specific channel capability when
+    ``platform`` is provided). Reads ``DALTON_CHANNEL_QUOTA_FALLBACK_ENABLED`` -> YAML
+    ``channels.quota_fallback_enabled`` -> profile default (``True`` on
+    ``DeploymentProfile.EVERFLOW``, ``False`` on ``DeploymentProfile.CORE``).
+    """
+    from src.dalton.capabilities import CapabilityId, has_capability
+
+    if not has_capability(CapabilityId.CHANNEL_GATEWAY):
+        return False
+    if platform is not None:
+        plat_cap = {
+            "feishu": CapabilityId.CHANNEL_FEISHU,
+            "weixin": CapabilityId.CHANNEL_WEIXIN,
+            "discord": CapabilityId.CHANNEL_DISCORD,
+        }.get(str(platform).strip().lower())
+        if plat_cap is not None and not has_capability(plat_cap):
+            return False
+    default_val = resolve_profile() is DeploymentProfile.EVERFLOW
+    return _parse_bool_env_or_channels_yaml(
+        "DALTON_CHANNEL_QUOTA_FALLBACK_ENABLED",
+        "quota_fallback_enabled",
+        default=default_val,
+    )
+

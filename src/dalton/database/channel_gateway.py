@@ -16952,9 +16952,42 @@ async def _update_inbound_progress_once(
                                         if merged_entry_imgs:
                                             item_entry["captured_images"] = merged_entry_imgs
 
+                channel_fallback_notice: str | None = None
+                if effective_run_id:
+                    norm_fb_rid = normalize_uuid(effective_run_id)
+                    if norm_fb_rid:
+                        try:
+                            await cur.execute(
+                                """
+                                SELECT metadata -> 'subscription_fallback' AS subscription_fallback
+                                FROM conversation_responses
+                                WHERE conversation_response_id = %s::uuid
+                                """,
+                                (norm_fb_rid,),
+                            )
+                            fb_row = await cur.fetchone()
+                            fb_meta = (
+                                fb_row.get("subscription_fallback")
+                                if isinstance(fb_row, dict)
+                                else None
+                            )
+                            if (
+                                isinstance(fb_meta, dict)
+                                and fb_meta.get("scope") == "channel_chat"
+                                and isinstance(fb_meta.get("notice"), str)
+                                and fb_meta["notice"].strip()
+                            ):
+                                channel_fallback_notice = fb_meta["notice"].strip()
+                        except Exception:
+                            logger.debug(
+                                "Could not read channel subscription_fallback notice for run_id=%s",
+                                effective_run_id,
+                                exc_info=True,
+                            )
+
                 from src.dalton.settings import is_strict_deliverable_text_enabled
 
-                return {
+                progress_result: dict[str, Any] = {
                     "ok": True,
                     "run_id": effective_run_id,
                     "has_in_flight_current_text": has_in_flight,
@@ -16971,6 +17004,9 @@ async def _update_inbound_progress_once(
                     "session_is_current_for_interrupt": session_is_current_for_interrupt,
                     "strict_deliverable_text_enabled": is_strict_deliverable_text_enabled(),
                 }
+                if channel_fallback_notice:
+                    progress_result["channel_fallback_notice"] = channel_fallback_notice
+                return progress_result
 
 
 async def reconcile_steer(

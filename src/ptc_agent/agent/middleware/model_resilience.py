@@ -786,11 +786,14 @@ class ModelResilienceMiddleware(AgentMiddleware):
         jitter: bool = True,
         compacts_overflow: bool = False,
         user_id: str | None = None,
+        # DALTON-HOOK(quota-exhaustion): optional per-turn channel chat $0 subscription fallback controller
+        channel_quota_fallback: Any = None,
     ) -> None:
         super().__init__()
         self.primary_name = primary_name
         self.primary_client = primary_client
         self.user_id = user_id
+        self._channel_quota_fallback = channel_quota_fallback  # DALTON-HOOK(quota-exhaustion)
         # Repeats only; the model a request targets is dropped per request,
         # as the instance is shared into subagents on other models.
         self.fallbacks = _distinct(list(fallbacks or []), None)
@@ -2247,6 +2250,146 @@ class ModelResilienceMiddleware(AgentMiddleware):
             records, candidates, request, primary_skipped=primary_skipped
         )
 
+    async def _acall_single_candidate(  # DALTON-HOOK(quota-exhaustion)
+        self,
+        *,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+        name: str,
+        client: Any,
+        index: int,
+    ) -> tuple[ModelCallResult | None, _AttemptRecord | None]:
+        """Run one fallback candidate through OAuth 401 refresh, transient retry, and cooldown benching."""
+        req = request.override(model=client)
+        base = req.model
+        current = self._current_client(base)
+        if current is not base:
+            req = req.override(model=current)
+        if index > 0:
+            req = self._with_fallback_identity(req, request, name, req.model)
+        oauth_refreshed = False
+        attempts = 0
+        escalated = False
+        stripped: list[str] = []
+        while True:
+            attempts += 1
+            try:
+                with _answering(index):
+                    response = await handler(req)
+                _refuse_unfinished(response)
+                return self._answered(response, name, index, request, stripped), None
+            except Exception as exc:
+                if not oauth_refreshed and extract_status_code(exc) == 401:
+                    oauth_refreshed = True
+                    fresh = await self._refresh_oauth_client(base, req.model)
+                    if fresh is not None:
+                        self._emit_retry(name, attempts, exc, 401, 0.0)
+                        req = req.override(model=fresh)
+                        attempts = 0
+                        continue
+                status, recovery = self._decide(
+                    exc, attempts, req, escalated=escalated
+                )
+                now_epoch = time.time()
+                horizon, frozen_refusal, frozen_expires_at = self._evaluate_cooldown(
+                    exc, now_epoch=now_epoch
+                )
+                benched = horizon is not None and horizon > self._retry_budget_s()
+                if benched:
+                    recovery = None
+                if recovery is None:
+                    if benched and frozen_refusal is not None:
+                        try:
+                            setattr(exc, "provider_refusal", frozen_refusal)
+                        except Exception:
+                            pass
+                    if benched:
+                        await self._aremember_quota_exhausted(
+                            name,
+                            horizon,
+                            exc,
+                            req.model,
+                            frozen_refusal=frozen_refusal,
+                            frozen_expires_at=frozen_expires_at,
+                            now_epoch=now_epoch,
+                        )
+                    return None, _AttemptRecord(name, exc, status, attempts)
+                self._emit_retry(name, attempts, exc, status, recovery.delay)
+                if recovery.request is not None:
+                    stripped = _stripped_ids(req.messages, recovery.request.messages)
+                    req, escalated = recovery.request, True
+                elif recovery.delay > 0:
+                    await asyncio.sleep(recovery.delay)
+                continue
+
+    async def _try_channel_quota_fallback(  # DALTON-HOOK(quota-exhaustion)
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+        *,
+        primary_name: str,
+        primary_client: Any,
+        primary_exc: Exception,
+        records: list[_AttemptRecord],
+        initial_tried: set[str] | None = None,
+    ) -> ModelCallResult | None:
+        """Try admitted ``$0`` subscription pool candidates for an eligible channel chat turn."""
+        controller = self._channel_quota_fallback
+        if controller is None:
+            return None
+        from src.dalton.llm.unattended_fallback import is_quota_or_auth_switch_trigger
+
+        tried_models: set[str] = set(initial_tried or ())
+        tried_models.add(primary_name)
+        trigger_exc: BaseException = primary_exc
+        while True:
+            resolved = await controller.resolve_mid_turn_fallback(
+                primary_name=primary_name,
+                primary_client=primary_client,
+                exc=trigger_exc,
+                tried_models=tried_models,
+            )
+            if resolved is None:
+                return None
+            cand_name, cand_client, fb_record = resolved
+            tried_models.add(cand_name)
+            if await self._aquota_skipped(cand_name, cand_client):
+                continue
+            ans, failed_rec = await self._acall_single_candidate(
+                request=request,
+                handler=handler,
+                name=cand_name,
+                client=cand_client,
+                index=1,
+            )
+            if ans is not None:
+                controller.record_switch_succeeded(
+                    cand_name=cand_name,
+                    cand_client=cand_client,
+                    record=fb_record,
+                )
+                self._emit_fallback_once(
+                    _AttemptRecord(
+                        primary_name,
+                        primary_exc,
+                        extract_status_code(primary_exc),
+                        records[0].attempts if records else 0,
+                    ),
+                    cand_name,
+                    cand_client,
+                    request,
+                    from_is_primary=True,
+                )
+                return ans
+            if failed_rec is not None:
+                records.append(failed_rec)
+                if self._credit_gate_exhausted() or self._hands_up(failed_rec.exc):
+                    return None
+                if is_quota_or_auth_switch_trigger(failed_rec.exc):
+                    trigger_exc = failed_rec.exc
+                    continue
+                return None
+
     async def awrap_model_call(
         self,
         request: ModelRequest,
@@ -2259,6 +2402,47 @@ class ModelResilienceMiddleware(AgentMiddleware):
         # when it declared none), and the refusal compaction is handed.
         refused_at: float | None = None
         overflow: Exception | None = None
+
+        # DALTON-HOOK(quota-exhaustion): on subsequent steps of a channel chat turn that
+        # already switched mid-turn, stay on the active $0 subscription fallback candidate.
+        _channel_fb_eligible = (
+            self._channel_quota_fallback is not None
+            and self._lane() == ""
+            and not is_compaction_request(request.model_settings)
+            and not _as_sent.get()
+            and not self._credit_gate_exhausted()
+        )
+        if _channel_fb_eligible and self._channel_quota_fallback.active_candidate is not None:
+            active_name, active_client = self._channel_quota_fallback.active_candidate
+            if not await self._aquota_skipped(active_name, active_client):
+                ans, failed_rec = await self._acall_single_candidate(
+                    request=request,
+                    handler=handler,
+                    name=active_name,
+                    client=active_client,
+                    index=1,
+                )
+                if ans is not None:
+                    return ans
+                if failed_rec is not None:
+                    records.append(failed_rec)
+                    if not self._hands_up(failed_rec.exc) and not self._credit_gate_exhausted():
+                        switched = await self._try_channel_quota_fallback(
+                            request,
+                            handler,
+                            primary_name=candidates[0][0],
+                            primary_client=(
+                                request.model if candidates[0][1] is None else candidates[0][1]
+                            ),
+                            primary_exc=failed_rec.exc,
+                            records=records,
+                            initial_tried={active_name},
+                        )
+                        if switched is not None:
+                            return switched
+                    if self._hands_up(failed_rec.exc):
+                        self._raise_overflow(records, failed_rec.exc)
+                    return self._raise_run_exhausted(records, candidates, request)
 
         tried_any = False
         primary_skipped = False
@@ -2371,6 +2555,34 @@ class ModelResilienceMiddleware(AgentMiddleware):
 
         if overflow is not None:
             self._raise_overflow(records, overflow)
+
+        # DALTON-HOOK(quota-exhaustion): on eligible channel human chat turns, switch to the
+        # next admitted $0 subscription pool candidate when primary hit cooldown or terminal
+        # quota/auth refusal (never on transient network/5xx errors or web turns).
+        if _channel_fb_eligible and not self._credit_gate_exhausted() and candidates:
+            primary_name, primary_cand_client = candidates[0]
+            eff_primary = (
+                request.model if primary_cand_client is None else primary_cand_client
+            )
+            primary_exc: Exception | None = records[0].exc if records else None
+            if primary_exc is None and self._quota_exhausted:
+                primary_scope = self._quota_scope_key(primary_name, eff_primary)
+                remembered = self._quota_exhausted.get(primary_scope) or next(
+                    iter(self._quota_exhausted.values())
+                )
+                primary_exc, _ = self._build_benched_refusal(primary_name, remembered)
+            if primary_exc is not None:
+                switched = await self._try_channel_quota_fallback(
+                    request,
+                    handler,
+                    primary_name=primary_name,
+                    primary_client=eff_primary,
+                    primary_exc=primary_exc,
+                    records=records,
+                )
+                if switched is not None:
+                    return switched
+
         # DALTON-HOOK(quota-exhaustion): the quota-aware total-exhaustion
         # raise — see ``_raise_run_exhausted``.
         # DALTON-HOOK(antigravity-series): forward request and primary_skipped flag.
