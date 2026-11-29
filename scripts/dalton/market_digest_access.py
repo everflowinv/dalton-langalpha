@@ -61,7 +61,12 @@ _HEX = frozenset("0123456789abcdef")
 _DOCUMENT_KEYS = ("text", "emails", "tmtb_docs", "pending_snippets", "body", "content")
 
 
-def read_market_digest_page(state_root: Path, body: Mapping[str, Any]) -> dict[str, Any]:
+def read_market_digest_page(
+    state_root: Path,
+    body: Mapping[str, Any],
+    *,
+    automation_execution_id: str | None = None,
+) -> dict[str, Any]:
     """Return one Unicode page, or a whole-body error with no document text.
 
     ``body`` accepts only ``period``, ``date``, ``offset``, and ``max_chars``.
@@ -82,6 +87,7 @@ def read_market_digest_page(state_root: Path, body: Mapping[str, Any]) -> dict[s
             parsed["period"],
             date=parsed["date"],
             max_bytes=SOURCE_READ_MAX_BYTES,
+            automation_execution_id=automation_execution_id,
         )
     except PrepareConfigError:
         return _error("config_invalid", "state_root must be an absolute existing directory.")
@@ -211,8 +217,12 @@ def _usable(public: Mapping[str, Any]) -> bool:
 def _failure_code(public: Mapping[str, Any]) -> str:
     status = public.get("preparation_status")
     reason = public.get("reason")
-    if reason == "integration_epoch_revoked":
-        return "integration_epoch_revoked"
+    if reason in {
+        "integration_epoch_revoked",
+        "personal_mail_requires_same_execution",
+        "personal_mail_purged",
+    }:
+        return str(reason)
     if public.get("truncated") is True or status == "content_exceeds_bound":
         return "source_oversize"
     if status == "snapshot_hash_mismatch" or reason in {

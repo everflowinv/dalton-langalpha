@@ -2770,6 +2770,74 @@ async def _purge_single_thread_layers(
     return True
 
 
+async def _purge_host_personal_feishu_mail_artifacts(ledger: Any) -> None:
+    """Invoke the host bridge to delete all personal Feishu mail artifacts for ``ledger``.
+
+    Gated by ``CapabilityId.RESEARCHDATA_BRIDGE`` so standalone core deployments skip
+    host-bridge calls cleanly. On failure, logs an ALARM and raises so the disconnect
+    purge remains retryable while host tombstones keep rejecting reads.
+    """
+    from src.dalton.capabilities import CapabilityId, has_capability
+    from src.dalton.settings import (
+        get_dalton_bridge_admin_token,
+        get_dalton_bridge_base_url,
+    )
+
+    if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
+        return
+    base_url = get_dalton_bridge_base_url().strip()
+    admin_token = get_dalton_bridge_admin_token().strip()
+    if not base_url or not admin_token:
+        return
+    acct = str(getattr(ledger, "provider_account_id", "") or "").strip()
+    if not acct:
+        return
+
+    import httpx
+
+    url = f"{base_url.rstrip('/')}/internal/market-digest/purge-personal-mail"
+    headers = {
+        "Content-Type": "application/json",
+        "X-Dalton-Bridge-Token": admin_token,
+    }
+    body = {
+        "provider_account_id": acct,
+        "auth_epoch_upto": int(getattr(ledger, "auth_epoch_upto", 0) or 0),
+        "user_id": str(getattr(ledger, "user_id", "") or ""),
+        "purge_id": str(getattr(ledger, "purge_id", "") or ""),
+    }
+    timeout = httpx.Timeout(connect=5.0, read=25.0, write=5.0, pool=5.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+            resp = await client.post(url, json=body, headers=headers)
+        if not (200 <= resp.status_code < 300):
+            logger.error(
+                "ALARM: Host personal Feishu mail purge failed (status=%s, purge_id=%s, account=%s)",
+                resp.status_code,
+                body["purge_id"],
+                acct,
+            )
+            raise RuntimeError(f"personal_feishu_mail_host_purge_failed:http_{resp.status_code}")
+        parsed = resp.json()
+        if not isinstance(parsed, dict) or parsed.get("ok") is not True:
+            logger.error(
+                "ALARM: Host personal Feishu mail purge returned not-ok (purge_id=%s, account=%s)",
+                body["purge_id"],
+                acct,
+            )
+            raise RuntimeError("personal_feishu_mail_host_purge_failed:invalid_payload")
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        logger.error(
+            "ALARM: Host personal Feishu mail purge error (%s, purge_id=%s, account=%s)",
+            type(exc).__name__,
+            body["purge_id"],
+            acct,
+        )
+        raise RuntimeError(f"personal_feishu_mail_host_purge_failed:{type(exc).__name__}") from exc
+
+
 async def _run_local_purge_body(
     purge_id: str,
     *,
@@ -3026,6 +3094,11 @@ async def _run_local_purge_body(
             ):
                 tracker_reconcile_needed = True
         report.tracker_reconcile_needed = tracker_reconcile_needed
+
+        # Personal Feishu mail disconnect/account-switch: delete all host-side personal
+        # mail snapshots, per-message staging, stage artifacts, and image queue items.
+        if ledger.provider == "feishu" and ledger.service in ("mail", None):
+            await _purge_host_personal_feishu_mail_artifacts(ledger)
 
         # Final atomic commit: re-verify durable claim under short pg_advisory_xact_lock
         # on ONE pooled connection, then unblock threads + SECOND generation increment +

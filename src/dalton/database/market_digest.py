@@ -209,8 +209,110 @@ async def get_market_digest_execution_epoch_binding(
             return dict(row) if row is not None else None
 
 
+async def load_market_digest_shift_schedules_and_outcomes(
+    *,
+    since: Any = None,
+    conn: Any = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read active market-digest AM/PM schedules (cron + timezone) and execution terminal states.
+
+    Returns ``(schedules, execution_outcomes)`` directly consumable by
+    ``feishu_mail_ingest.count_consecutive_green_shadow_shifts(...)``.
+    """
+    profile_to_period = {v: k for k, v in _PERIOD_PROFILE.items()}
+    schedules: list[dict[str, Any]] = []
+    outcomes: list[dict[str, Any]] = []
+    async with get_db_connection(conn) as owned:
+        async with owned.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT automation_id::text AS automation_id,
+                       cron_expression,
+                       timezone,
+                       status,
+                       metadata
+                FROM automations
+                WHERE deleted_at IS NULL
+                  AND trigger_type = 'cron'
+                  AND status = 'active'
+                ORDER BY automation_id ASC
+                """
+            )
+            auto_rows = await cur.fetchall()
+            auto_map: dict[str, tuple[str, str]] = {}
+            for r in auto_rows:
+                parsed, err = parse_report_profile(r.get("metadata"))
+                if err or parsed is None:
+                    continue
+                per = profile_to_period.get(str(parsed.get("profile") or "").strip())
+                cron_expr = str(r.get("cron_expression") or "").strip()
+                tz_name = str(r.get("timezone") or "Asia/Hong_Kong").strip() or "Asia/Hong_Kong"
+                if per is None or not cron_expr:
+                    continue
+                aid = str(r["automation_id"])
+                auto_map[aid] = (per, tz_name)
+                schedules.append(
+                    {
+                        "automation_id": aid,
+                        "period": per,
+                        "cron_expression": cron_expr,
+                        "timezone": tz_name,
+                    }
+                )
+
+            if auto_map:
+                aids = sorted(auto_map.keys())
+                if since is not None:
+                    await cur.execute(
+                        """
+                        SELECT automation_execution_id::text AS execution_id,
+                               automation_id::text AS automation_id,
+                               status,
+                               scheduled_at,
+                               completed_at
+                        FROM automation_executions
+                        WHERE automation_id = ANY(%s::uuid[])
+                          AND scheduled_at >= %s
+                        ORDER BY scheduled_at ASC, created_at ASC
+                        """,
+                        (aids, since),
+                    )
+                else:
+                    await cur.execute(
+                        """
+                        SELECT automation_execution_id::text AS execution_id,
+                               automation_id::text AS automation_id,
+                               status,
+                               scheduled_at,
+                               completed_at
+                        FROM automation_executions
+                        WHERE automation_id = ANY(%s::uuid[])
+                        ORDER BY scheduled_at ASC, created_at ASC
+                        """,
+                        (aids,),
+                    )
+                for er in await cur.fetchall():
+                    aid = str(er["automation_id"])
+                    if aid not in auto_map:
+                        continue
+                    per, tz_name = auto_map[aid]
+                    outcomes.append(
+                        {
+                            "execution_id": str(er.get("execution_id") or ""),
+                            "automation_id": aid,
+                            "period": per,
+                            "timezone": tz_name,
+                            "status": str(er.get("status") or ""),
+                            "scheduled_at": er.get("scheduled_at"),
+                            "completed_at": er.get("completed_at"),
+                        }
+                    )
+    return schedules, outcomes
+
+
 __all__ = [
     "authorize_market_digest_execution",
     "bind_market_digest_execution_epoch",
     "get_market_digest_execution_epoch_binding",
+    "load_market_digest_shift_schedules_and_outcomes",
 ]

@@ -127,6 +127,7 @@ class FeishuMailReadOnlyUdsProxy:
         self,
         mail_bundle: Mapping[str, Any],
         *,
+        execution_id: str = "",
         backend_base_url: str = "",
         admin_token: str = "",
         feishu_base_url: str = FEISHU_MAIL_V1_BASE,
@@ -135,6 +136,7 @@ class FeishuMailReadOnlyUdsProxy:
         clock_fn: Callable[[], float] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
+        self._execution_id = str(execution_id or mail_bundle.get("execution_id") or "").strip()
         self._mode = str(mail_bundle.get("mode") or "").strip()
         self._run_mode = str(mail_bundle.get("run_mode") or "").strip()
         self._ingest_backend = str(mail_bundle.get("ingest_backend") or "").strip()
@@ -212,6 +214,7 @@ class FeishuMailReadOnlyUdsProxy:
         """Return token-free proxy descriptor passed to child via stdin."""
         return {
             "schema_version": 2,
+            "execution_id": self._execution_id,
             "ingest_backend": self._ingest_backend,
             "mode": self._mode,
             "run_mode": self._run_mode,

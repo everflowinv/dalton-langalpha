@@ -13330,10 +13330,23 @@ class ResearchDataBridge:
                 start_new_session=True,
             )
             if callable(on_proc_started) and isinstance(getattr(proc, "pid", None), int) and proc.pid > 0:
+                pid_val = int(proc.pid)
                 try:
-                    on_proc_started(int(proc.pid))
-                except Exception:  # noqa: BLE001
-                    pass
+                    pgid_val = int(os.getpgid(pid_val))
+                except OSError:
+                    pgid_val = pid_val
+                try:
+                    try:
+                        on_proc_started(pid_val, pgid_val)
+                    except TypeError:
+                        on_proc_started(pid_val)
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(
+                        "ALARM: Failed recording gcal delete executor pid=%s pgid=%s: %s",
+                        pid_val,
+                        pgid_val,
+                        type(exc).__name__,
+                    )
             try:
                 stdout_bytes, stderr_bytes = await asyncio.wait_for(
                     proc.communicate(), timeout=timeout_s
@@ -13564,13 +13577,30 @@ class ResearchDataBridge:
             entry["lease_id"] = lease_id or ""
             entry["expires_at"] = lease_expires_at
             if lease_id:
-                self._upsert_gcal_delete_lease_record(
-                    lease_id=lease_id,
-                    calendar_id=calendar_id,
-                    event_id=event_id,
-                    state="acquired",
-                    executor_pid=None,
-                )
+                try:
+                    self._upsert_gcal_delete_lease_record(
+                        lease_id=lease_id,
+                        calendar_id=calendar_id,
+                        event_id=event_id,
+                        state="acquired",
+                        executor_pid=None,
+                        executor_pgid=None,
+                        expires_at=lease_expires_at,
+                        strict=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(
+                        "ALARM: Refusing gcal delete because acquired lease ledger write failed "
+                        "(lease_id=%s, err=%s)",
+                        lease_id,
+                        type(exc).__name__,
+                    )
+                    return _gcal_failure(
+                        "tracker_delete_lease_ledger_failed",
+                        "tracker_delete_lease_ledger_failed",
+                        "删除租约台账落盘失败，已报警并拒绝发起旧通道删除日程。",
+                        "运行时故障",
+                    )
 
             def _is_locally_fenced_or_expired() -> bool:
                 fenced_ts = max(
@@ -13596,7 +13626,8 @@ class ResearchDataBridge:
                     "权限或额度",
                 )
             # Atomically register execution start against the backend under the shared
-            # disconnect coordinator lock BEFORE spawning `gws calendar events delete`.
+            # disconnect coordinator lock AND persist execution intent + lease expiry
+            # to the durable ledger BEFORE spawning `gws calendar events delete`.
             if lease_id:
                 start_err = await self._start_legacy_gws_delete_lease(
                     lease_id,
@@ -13608,13 +13639,31 @@ class ResearchDataBridge:
                 )
                 if start_err is not None:
                     return start_err
-                self._upsert_gcal_delete_lease_record(
-                    lease_id=lease_id,
-                    calendar_id=calendar_id,
-                    event_id=event_id,
-                    state="executing",
-                    executor_pid=None,
-                )
+                try:
+                    self._upsert_gcal_delete_lease_record(
+                        lease_id=lease_id,
+                        calendar_id=calendar_id,
+                        event_id=event_id,
+                        state="executing",
+                        executor_pid=None,
+                        executor_pgid=None,
+                        expires_at=lease_expires_at,
+                        pid_write_failed=False,
+                        strict=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(
+                        "ALARM: Refusing gcal delete because executing intent ledger write failed "
+                        "(lease_id=%s, err=%s)",
+                        lease_id,
+                        type(exc).__name__,
+                    )
+                    return _gcal_failure(
+                        "tracker_delete_lease_ledger_failed",
+                        "tracker_delete_lease_ledger_failed",
+                        "执行意图台账落盘失败，已报警并拒绝发起旧通道删除日程。",
+                        "运行时故障",
+                    )
                 if _is_locally_fenced_or_expired():
                     return _gcal_failure(
                         "tracker_reconcile_owner_disconnected",
@@ -13624,16 +13673,34 @@ class ResearchDataBridge:
                     )
             entry["executing"] = True
 
-            def _record_executor_pid(pid: int) -> None:
-                entry["executor_pid"] = int(pid)
+            def _record_executor_pid(pid: int, pgid: int | None = None) -> None:
+                eff_pid = int(pid)
+                eff_pgid = int(pgid) if isinstance(pgid, int) and pgid > 0 else eff_pid
+                entry["executor_pid"] = eff_pid
+                entry["executor_pgid"] = eff_pgid
                 if lease_id:
-                    self._upsert_gcal_delete_lease_record(
-                        lease_id=lease_id,
-                        calendar_id=calendar_id,
-                        event_id=event_id,
-                        state="executing",
-                        executor_pid=int(pid),
-                    )
+                    try:
+                        self._upsert_gcal_delete_lease_record(
+                            lease_id=lease_id,
+                            calendar_id=calendar_id,
+                            event_id=event_id,
+                            state="executing",
+                            executor_pid=eff_pid,
+                            executor_pgid=eff_pgid,
+                            expires_at=lease_expires_at,
+                            pid_write_failed=False,
+                            strict=True,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        entry["pid_write_failed"] = True
+                        logger.error(
+                            "ALARM: Failed writing executor pid=%s pgid=%s to gcal delete lease ledger "
+                            "(lease_id=%s, err=%s); lease will be retained until expires_at on restart",
+                            eff_pid,
+                            eff_pgid,
+                            lease_id,
+                            type(exc).__name__,
+                        )
 
             async def _run_delete_with_pid_cb() -> tuple[Any, dict[str, Any] | None]:
                 cb_tok = _GCAL_PROC_STARTED_CB.set(_record_executor_pid)
@@ -13678,6 +13745,8 @@ class ResearchDataBridge:
                         event_id=event_id,
                         state="pending_release",
                         executor_pid=entry.get("executor_pid"),
+                        executor_pgid=entry.get("executor_pgid"),
+                        expires_at=lease_expires_at,
                     )
                     ok_released = await self._release_legacy_gws_delete_lease(
                         lease_id, raw_caller_token, calendar_id
@@ -14414,7 +14483,12 @@ class ResearchDataBridge:
                 out[lid.strip()] = dict(rec)
         return out
 
-    def _save_gcal_delete_lease_state(self, leases: dict[str, dict[str, Any]]) -> None:
+    def _save_gcal_delete_lease_state(
+        self,
+        leases: dict[str, dict[str, Any]],
+        *,
+        strict: bool = False,
+    ) -> bool:
         path = self._gcal_delete_lease_state_path()
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -14433,8 +14507,50 @@ class ResearchDataBridge:
                 except FileNotFoundError:
                     pass
                 raise
+            return True
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Failed persisting gcal delete lease state: %s", type(exc).__name__)
+            logger.error("ALARM: Failed persisting gcal delete lease state: %s", type(exc).__name__)
+            if strict:
+                raise
+            return False
+
+    @staticmethod
+    def _normalize_gcal_lease_expires_at(raw: Any) -> str | None:
+        if raw is None:
+            return None
+        if isinstance(raw, datetime):
+            dt = raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).isoformat()
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return datetime.fromtimestamp(float(raw), tz=timezone.utc).isoformat()
+        if isinstance(raw, str) and raw.strip():
+            try:
+                dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.astimezone(timezone.utc).isoformat()
+            except ValueError:
+                return None
+        return None
+
+    @classmethod
+    def _is_gcal_lease_expired(
+        cls,
+        rec: Mapping[str, Any],
+        *,
+        now: datetime | None = None,
+    ) -> bool:
+        iso = cls._normalize_gcal_lease_expires_at(rec.get("expires_at"))
+        if iso is None:
+            return False
+        try:
+            exp_dt = datetime.fromisoformat(iso)
+        except ValueError:
+            return False
+        ref_now = now if now is not None else datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+        return ref_now >= exp_dt
 
     def _upsert_gcal_delete_lease_record(
         self,
@@ -14444,8 +14560,12 @@ class ResearchDataBridge:
         event_id: str,
         state: str,
         executor_pid: int | None,
+        executor_pgid: int | None = None,
+        expires_at: Any = None,
+        pid_write_failed: bool | None = None,
         attempts: int | None = None,
         last_error: str | None = None,
+        strict: bool = False,
     ) -> None:
         lid = str(lease_id or "").strip()
         if not lid:
@@ -14453,18 +14573,33 @@ class ResearchDataBridge:
         leases = self._load_gcal_delete_lease_state()
         existing = leases.get(lid) or {}
         eff_pid = executor_pid if isinstance(executor_pid, int) and executor_pid > 0 else existing.get("executor_pid")
+        eff_pgid = (
+            executor_pgid
+            if isinstance(executor_pgid, int) and executor_pgid > 0
+            else existing.get("executor_pgid")
+        )
+        norm_exp = self._normalize_gcal_lease_expires_at(expires_at)
+        eff_exp = norm_exp if norm_exp is not None else existing.get("expires_at")
+        eff_pid_failed = (
+            bool(pid_write_failed)
+            if pid_write_failed is not None
+            else bool(existing.get("pid_write_failed", False))
+        )
         leases[lid] = {
             "lease_id": lid,
             "calendar_id": str(calendar_id or existing.get("calendar_id") or "").strip(),
             "event_id": str(event_id or existing.get("event_id") or "").strip(),
             "bridge_pid": int(existing.get("bridge_pid") or os.getpid()),
             "executor_pid": int(eff_pid) if isinstance(eff_pid, int) and eff_pid > 0 else None,
+            "executor_pgid": int(eff_pgid) if isinstance(eff_pgid, int) and eff_pgid > 0 else None,
+            "expires_at": eff_exp,
+            "pid_write_failed": eff_pid_failed,
             "state": str(state or existing.get("state") or "pending_release"),
             "updated_at": time.time(),
             "attempts": int(attempts) if attempts is not None else int(existing.get("attempts") or 0),
             "last_error": str(last_error if last_error is not None else existing.get("last_error") or ""),
         }
-        self._save_gcal_delete_lease_state(leases)
+        self._save_gcal_delete_lease_state(leases, strict=strict)
 
     def _remove_gcal_delete_lease_record(self, lease_id: str) -> None:
         lid = str(lease_id or "").strip()
@@ -14476,10 +14611,36 @@ class ResearchDataBridge:
             self._save_gcal_delete_lease_state(leases)
 
     def _is_gcal_executor_alive(self, rec: dict[str, Any]) -> bool:
-        """Return True iff the recorded executor (or owning bridge before spawn) cannot be verified exited."""
+        """Return True unless the recorded delete executor subprocess & process group are provably exited.
+
+        Fail-closed invariant:
+        - Whenever ``executor_pid`` is absent (e.g. only ``bridge_pid`` was recorded before crash)
+          or ``pid_write_failed`` is True, executor exit CANNOT be proven -> returns True so the
+          lease is retained until ``expires_at`` (never inferred from bridge exit!).
+        - When ``executor_pid`` (and optionally ``executor_pgid``) is recorded, verifies BOTH
+          the process group (``os.killpg``) and the executor PID command line before returning False.
+        """
+        if bool(rec.get("pid_write_failed")):
+            return True
+        exec_pid = rec.get("executor_pid")
+        if not isinstance(exec_pid, int) or isinstance(exec_pid, bool) or exec_pid <= 0:
+            return True
+
         custom_fn = getattr(self, "_gcal_pid_alive_fn", None)
         if callable(custom_fn):
             return bool(custom_fn(rec))
+
+        exec_pgid = rec.get("executor_pgid")
+        if isinstance(exec_pgid, int) and not isinstance(exec_pgid, bool) and exec_pgid > 0:
+            try:
+                os.killpg(exec_pgid, 0)
+                return True
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                return True
+            except OSError:
+                return True
 
         def _pid_matches_cmd(pid: int, tokens: tuple[str, ...]) -> bool:
             try:
@@ -14489,7 +14650,7 @@ class ResearchDataBridge:
             except PermissionError:
                 return True
             except OSError:
-                return False
+                return True
             try:
                 proc = subprocess.run(
                     ["ps", "-p", str(pid), "-o", "command="],
@@ -14507,21 +14668,7 @@ class ResearchDataBridge:
                 return False
             return any(tok in cmd_line for tok in tokens)
 
-        exec_pid = rec.get("executor_pid")
-        if isinstance(exec_pid, int) and exec_pid > 0:
-            return _pid_matches_cmd(exec_pid, ("gws", "calendar", "events"))
-
-        bridge_pid = rec.get("bridge_pid")
-        if isinstance(bridge_pid, int) and bridge_pid > 0:
-            if bridge_pid == os.getpid():
-                lid = str(rec.get("lease_id") or "").strip()
-                return any(
-                    str(e.get("lease_id") or "").strip() == lid
-                    for bucket in self._inflight_gcal_deletes.values()
-                    for e in bucket.values()
-                )
-            return _pid_matches_cmd(bridge_pid, ("researchdata_bridge",))
-        return False
+        return _pid_matches_cmd(exec_pid, ("gws", "calendar", "events"))
 
     async def _release_legacy_gws_delete_lease(
         self,
@@ -14669,19 +14816,24 @@ class ResearchDataBridge:
 
             # Persisted `acquired` / `executing` record not present in this process's
             # `_inflight_gcal_deletes` (e.g. bridge restarted before releasing).
-            alive = await asyncio.to_thread(self._is_gcal_executor_alive, rec)
-            if alive:
-                if matches_scope:
-                    still_inflight += 1
-                continue
+            # If executor exit cannot be proven (including bridge-PID-only or PID write
+            # failure), retain the lease until `expires_at` rather than releasing early.
+            expired = self._is_gcal_lease_expired(rec)
+            if not expired:
+                alive = await asyncio.to_thread(self._is_gcal_executor_alive, rec)
+                if alive:
+                    if matches_scope:
+                        still_inflight += 1
+                    continue
 
-            # Executor is verifiably exited -> transition to pending_release and release on backend.
+            # Lease reached `expires_at` OR executor is provably exited -> release on backend.
             self._upsert_gcal_delete_lease_record(
                 lease_id=lid,
                 calendar_id=rec_cal,
                 event_id=str(rec.get("event_id") or ""),
                 state="pending_release",
                 executor_pid=rec.get("executor_pid"),
+                executor_pgid=rec.get("executor_pgid"),
             )
             ok = await self._release_legacy_gws_delete_lease(
                 lid, None, rec_cal, reconciled=True
@@ -23500,15 +23652,14 @@ class ResearchDataBridge:
             return status, payload
         page_body = body
         expected_hash: str | None = None
-        execution_mail_binding: Mapping[str, Any] | None = None
-        has_execution_binding = False
+        bound_execution_id: str | None = None
         if "automation_execution_id" in body:
-            has_execution_binding = True
             bound, rejection = _bound_read_target(body)
             if rejection is not None:
                 _log_market_digest_read(rejection[0], rejection[1])
                 return rejection
             assert bound is not None
+            bound_execution_id = bound["execution_id"]
             try:
                 binding = await asyncio.to_thread(
                     _load_market_digest_binding,
@@ -23530,8 +23681,7 @@ class ResearchDataBridge:
                 _log_market_digest_read(rejection[0], rejection[1])
                 return rejection
             assert page_body is not None
-            if isinstance(binding, Mapping) and isinstance(binding.get("mail_epoch_binding"), Mapping):
-                execution_mail_binding = binding["mail_epoch_binding"]
+        exec_tok = _MARKET_DIGEST_READ_EXEC_ID.set(bound_execution_id)
         try:
             result = await asyncio.to_thread(
                 _read_market_digest_page,
@@ -23548,6 +23698,8 @@ class ResearchDataBridge:
             )
             _log_market_digest_read(status, payload)
             return status, payload
+        finally:
+            _MARKET_DIGEST_READ_EXEC_ID.reset(exec_tok)
         status, payload = _market_digest_read_response(result)
         if expected_hash is not None and payload.get("ok") is True:
             if _page_input_hash(payload) != expected_hash:
@@ -23556,41 +23708,116 @@ class ResearchDataBridge:
                     "hash_mismatch",
                     "The prepared batch hash does not match this execution.",
                 )
-        if has_execution_binding and payload.get("ok") is True:
-            snap_mb = payload.get("mail_epoch_binding")
-            if isinstance(snap_mb, Mapping):
-                snap_uses_personal = (
-                    str(snap_mb.get("mode") or "") in ("dual_feishu", "user_only")
-                    or int(snap_mb.get("bound_auth_epoch") or 0) > 0
-                    or bool(str(snap_mb.get("bound_provider_account_id") or "").strip())
-                )
-                if snap_uses_personal:
-                    snap_acct = str(snap_mb.get("bound_provider_account_id") or "").strip()
-                    snap_epoch = int(snap_mb.get("bound_auth_epoch") or 0)
-                    exec_acct = (
-                        str(execution_mail_binding.get("bound_provider_account_id") or "").strip()
-                        if isinstance(execution_mail_binding, Mapping)
-                        else ""
-                    )
-                    exec_epoch = (
-                        int(execution_mail_binding.get("bound_auth_epoch") or 0)
-                        if isinstance(execution_mail_binding, Mapping)
-                        else 0
-                    )
-                    if (
-                        not snap_acct
-                        or snap_epoch <= 0
-                        or execution_mail_binding is None
-                        or exec_acct != snap_acct
-                        or exec_epoch != snap_epoch
-                    ):
-                        status, payload = _market_digest_reject(
-                            403,
-                            "integration_epoch_revoked",
-                            "Execution mail binding does not match snapshot Feishu personal mail binding.",
-                        )
         _log_market_digest_read(status, payload)
         return status, payload
+
+    async def handle_market_digest_purge_personal_mail(
+        self,
+        body: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        """Handle `POST /internal/market-digest/purge-personal-mail`.
+
+        Deletes all personal Feishu mail snapshots, per-message staged payloads,
+        stage artifacts, image queue items, and ledger rows for ``provider_account_id``
+        upon disconnect or account switch. On any deletion failure, logs an ALARM,
+        leaves the durable tombstone in ``failed`` state so future reads continue
+        rejecting, and returns HTTP 500.
+        """
+        if not isinstance(body, dict):
+            return 400, {"ok": False, "code": "invalid_request", "error": "Request body must be a JSON object."}
+        acct = str(body.get("provider_account_id") or "").strip()
+        if not acct:
+            return 400, {"ok": False, "code": "invalid_request", "error": "provider_account_id is required."}
+        raw_epoch = body.get("auth_epoch_upto")
+        epoch_upto: int | None = None
+        if raw_epoch is not None:
+            if isinstance(raw_epoch, bool) or not isinstance(raw_epoch, int) or raw_epoch < 0:
+                return 400, {"ok": False, "code": "invalid_request", "error": "auth_epoch_upto must be a nonnegative int."}
+            epoch_upto = int(raw_epoch)
+
+        def _run_purge() -> dict[str, Any]:
+            all_errors: list[str] = []
+            state_res: dict[str, Any] | None = None
+            data_res: dict[str, Any] | None = None
+
+            state_root = getattr(self.cfg, "market_digest_state_root", None)
+            if state_root is not None:
+                try:
+                    from scripts.dalton.market_digest_inputs import (
+                        purge_personal_feishu_mail_state_root,
+                    )
+                except ImportError:
+                    from market_digest_inputs import purge_personal_feishu_mail_state_root
+                state_res = purge_personal_feishu_mail_state_root(
+                    Path(state_root),
+                    provider_account_id=acct,
+                    auth_epoch_upto=epoch_upto,
+                )
+                if not state_res.get("ok"):
+                    all_errors.extend(state_res.get("errors") or ["state_root_purge_failed"])
+
+            data_root = (
+                getattr(self.cfg, "market_digest_data_root", None)
+                or getattr(self.cfg, "data_tasks_data_root", None)
+                or getattr(self.cfg, "research_home", None)
+            )
+            digest_out = getattr(self.cfg, "market_digest_output_dir", None)
+            if data_root is not None or digest_out is not None:
+                eff_data_root = (
+                    Path(data_root)
+                    if data_root is not None
+                    else Path(digest_out).resolve().parents[2]
+                )
+                runtime_scripts = str(
+                    (Path(__file__).resolve().parents[2] / "scripts" / "dalton" / "research_runtime" / "scripts").resolve()
+                )
+                if runtime_scripts not in sys.path:
+                    sys.path.insert(0, runtime_scripts)
+                import feishu_mail_ingest as _fmi
+
+                data_res = _fmi.purge_personal_feishu_mail_data_root(
+                    eff_data_root,
+                    provider_account_id=acct,
+                    auth_epoch_upto=epoch_upto,
+                    digest_output_dir=Path(digest_out) if digest_out is not None else None,
+                )
+                if not data_res.get("ok"):
+                    all_errors.extend(data_res.get("errors") or ["data_root_purge_failed"])
+
+            return {
+                "ok": not all_errors,
+                "provider_account_id": acct,
+                "state_root": state_res,
+                "data_root": data_res,
+                "errors": all_errors,
+            }
+
+        try:
+            res = await asyncio.to_thread(_run_purge)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "ALARM: Unexpected failure purging personal Feishu mail for account=%s: %s",
+                acct,
+                type(exc).__name__,
+            )
+            return 500, {
+                "ok": False,
+                "code": "personal_mail_purge_failed",
+                "error": f"Personal mail purge failed ({type(exc).__name__}).",
+            }
+        if not res.get("ok"):
+            logger.error(
+                "ALARM: Personal Feishu mail purge incomplete for account=%s (errors=%s)",
+                acct,
+                res.get("errors"),
+            )
+            return 500, {
+                "ok": False,
+                "code": "personal_mail_purge_failed",
+                "error": "One or more personal Feishu mail artifacts could not be deleted.",
+                **res,
+            }
+        return 200, res
 
     async def handle_market_digest_output(
         self,
@@ -28411,6 +28638,12 @@ def _market_digest_http_status(result: Mapping[str, Any]) -> int:
     if result.get("ok") is True:
         return 200
     code = result.get("code")
+    if code in {
+        "integration_epoch_revoked",
+        "personal_mail_requires_same_execution",
+        "personal_mail_purged",
+    }:
+        return 403
     if code in _MARKET_DIGEST_BAD_REQUEST:
         return 400
     if code in _MARKET_DIGEST_UNAVAILABLE:
@@ -28585,12 +28818,31 @@ def _load_market_digest_binding(state_root: Path, execution_id: str) -> dict[str
     return get_execution_binding(state_root, execution_id)
 
 
-def _read_market_digest_page(state_root: Path, body: Mapping[str, Any]) -> dict[str, Any]:
+_MARKET_DIGEST_READ_EXEC_ID: ContextVar[str | None] = ContextVar(
+    "_MARKET_DIGEST_READ_EXEC_ID", default=None
+)
+
+
+def _read_market_digest_page(
+    state_root: Path,
+    body: Mapping[str, Any],
+    *,
+    automation_execution_id: str | None = None,
+) -> dict[str, Any]:
     try:
         from scripts.dalton import market_digest_access as helper
     except ImportError:
         import market_digest_access as helper
-    return helper.read_market_digest_page(state_root, body)
+    eff_exec = (
+        automation_execution_id
+        if automation_execution_id is not None
+        else _MARKET_DIGEST_READ_EXEC_ID.get()
+    )
+    return helper.read_market_digest_page(
+        state_root,
+        body,
+        automation_execution_id=eff_exec,
+    )
 
 
 def _bound_read_target(
@@ -29961,9 +30213,41 @@ async def _handle_client(
             status_label = {
                 200: "OK",
                 400: "Bad Request",
+                403: "Forbidden",
                 405: "Method Not Allowed",
                 409: "Conflict",
                 503: "Service Unavailable",
+            }.get(code, "Bad Gateway")
+            await _send_http(writer, code, status_label, payload)
+            return
+
+        # POST /internal/market-digest/purge-personal-mail. Admin token only; called
+        # by backend disconnect/account-switch purge for Feishu personal mail.
+        if path == "/internal/market-digest/purge-personal-mail":
+            if method != "POST":
+                await _send_http(
+                    writer,
+                    405,
+                    "Method Not Allowed",
+                    {"ok": False, "error": "Method Not Allowed"},
+                )
+                return
+            try:
+                purge_body = json.loads(body_bytes.decode("utf-8"))
+                if not isinstance(purge_body, dict):
+                    raise ValueError("Expected JSON object")
+            except Exception:
+                await _send_http(
+                    writer, 400, "Bad Request", {"ok": False, "error": "Parse error"}
+                )
+                return
+            code, payload = await bridge.handle_market_digest_purge_personal_mail(purge_body)
+            status_label = {
+                200: "OK",
+                400: "Bad Request",
+                403: "Forbidden",
+                405: "Method Not Allowed",
+                500: "Internal Server Error",
             }.get(code, "Bad Gateway")
             await _send_http(writer, code, status_label, payload)
             return

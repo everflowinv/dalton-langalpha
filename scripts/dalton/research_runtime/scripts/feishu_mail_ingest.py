@@ -24,13 +24,18 @@ from email.parser import BytesParser
 import hashlib
 import html as html_mod
 import json
+import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import sqlite3
 import time
 from typing import Any
+from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
 
 STAGE_PRIMARY_ARCHIVE = 1  # STAGE_FUNDA_CAPTURE (funda-ai) or STAGE_EMAIL_CHUNKS (sales-notes)
 STAGE_FUNDA_CAPTURE = STAGE_PRIMARY_ARCHIVE
@@ -121,9 +126,8 @@ def strip_chunk_email_prefix(chunk_content: str) -> str:
 def ensure_batch_commit_table(conn: sqlite3.Connection) -> None:
     """Ensure ``email_batch_commits`` table and ``email_chunks.batch_id`` column exist.
 
-    Reader queries filter ``email_chunks`` rows with a non-empty ``batch_id`` against
-    ``email_batch_commits`` so per-message chunks remain invisible until the epoch-bound
-    batch commit succeeds.
+    Reader queries and recovery BOTH rely exclusively on ``email_batch_commits`` (written
+    only after the SQLite data transaction commits) as the single persisted batch commit record.
     """
     conn.execute(
         """
@@ -132,12 +136,24 @@ def ensure_batch_commit_table(conn: sqlite3.Connection) -> None:
             ingest_backend TEXT NOT NULL,
             bound_provider_account_id TEXT NOT NULL DEFAULT '',
             bound_auth_epoch INTEGER NOT NULL DEFAULT 0,
+            execution_id TEXT NOT NULL DEFAULT '',
             date_str TEXT NOT NULL DEFAULT '',
             period TEXT NOT NULL DEFAULT '',
             committed_at TEXT NOT NULL
         )
         """
     )
+    try:
+        commit_cols = {
+            str(r[1])
+            for r in conn.execute("PRAGMA table_info(email_batch_commits)").fetchall()
+        }
+        if commit_cols and "execution_id" not in commit_cols:
+            conn.execute(
+                "ALTER TABLE email_batch_commits ADD COLUMN execution_id TEXT NOT NULL DEFAULT ''"
+            )
+    except sqlite3.Error:
+        pass
     try:
         cols = {
             str(r[1])
@@ -157,21 +173,23 @@ def record_batch_commit(
     ingest_backend: str,
     bound_provider_account_id: str = "",
     bound_auth_epoch: int = 0,
+    execution_id: str = "",
     date_str: str = "",
     period: str = "",
     commit: bool = True,
 ) -> None:
-    """Record an epoch-bound batch commit in ``email_batch_commits``."""
+    """Persist the single durable batch commit record in ``email_batch_commits``."""
     conn.execute(
         """
         INSERT INTO email_batch_commits (
             batch_id, ingest_backend, bound_provider_account_id,
-            bound_auth_epoch, date_str, period, committed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            bound_auth_epoch, execution_id, date_str, period, committed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(batch_id) DO UPDATE SET
             ingest_backend = excluded.ingest_backend,
             bound_provider_account_id = excluded.bound_provider_account_id,
             bound_auth_epoch = excluded.bound_auth_epoch,
+            execution_id = excluded.execution_id,
             date_str = excluded.date_str,
             period = excluded.period,
             committed_at = excluded.committed_at
@@ -181,6 +199,7 @@ def record_batch_commit(
             str(ingest_backend),
             str(bound_provider_account_id or ""),
             int(bound_auth_epoch or 0),
+            str(execution_id or ""),
             str(date_str or ""),
             str(period or ""),
             utc_now_iso(),
@@ -190,39 +209,56 @@ def record_batch_commit(
         conn.commit()
 
 
-def binding_matches_mailbox(
-    mailbox_key: str,
-    *,
-    expected_account_id: str,
-    expected_auth_epoch: int,
-    actual_account_id: object,
-    actual_auth_epoch: object,
-) -> bool:
-    """Verify persisted original account & auth epoch before merging or replaying mail artifacts.
-
-    Personal mailbox (``mailbox_key == 'user'``) artifacts ALWAYS require non-empty matching
-    ``bound_provider_account_id`` and positive matching ``bound_auth_epoch``.
-    """
+def get_batch_commit(
+    conn: sqlite3.Connection,
+    batch_id: str,
+) -> dict[str, Any] | None:
+    """Read a persisted batch commit record from ``email_batch_commits``."""
+    bid = str(batch_id or "").strip()
+    if not bid:
+        return None
     try:
-        exp_epoch = int(expected_auth_epoch or 0)
-    except (TypeError, ValueError):
-        exp_epoch = 0
-    try:
-        act_epoch = int(actual_auth_epoch or 0) if not isinstance(actual_auth_epoch, bool) else 0
-    except (TypeError, ValueError):
-        act_epoch = 0
-    exp_acct = str(expected_account_id or "").strip()
-    act_acct = str(actual_account_id or "").strip()
-    if str(mailbox_key or "").strip().lower() == "user":
-        if not exp_acct or exp_epoch <= 0:
-            return False
-        if not act_acct or act_epoch <= 0:
-            return False
-        return act_acct == exp_acct and act_epoch == exp_epoch
-    # Public mailbox does not carry a personal account; reject only if tampered with a personal epoch
-    if act_acct or act_epoch > 0:
-        return act_acct == exp_acct and act_epoch == exp_epoch
-    return True
+        cols = {
+            str(r[1])
+            for r in conn.execute("PRAGMA table_info(email_batch_commits)").fetchall()
+        }
+        if not cols:
+            return None
+        has_exec = "execution_id" in cols
+        if has_exec:
+            row = conn.execute(
+                """
+                SELECT batch_id, ingest_backend, bound_provider_account_id,
+                       bound_auth_epoch, execution_id, date_str, period, committed_at
+                FROM email_batch_commits
+                WHERE batch_id = ?
+                """,
+                (bid,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT batch_id, ingest_backend, bound_provider_account_id,
+                       bound_auth_epoch, '' AS execution_id, date_str, period, committed_at
+                FROM email_batch_commits
+                WHERE batch_id = ?
+                """,
+                (bid,),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    return {
+        "batch_id": str(row[0] or ""),
+        "ingest_backend": str(row[1] or ""),
+        "bound_provider_account_id": str(row[2] or ""),
+        "bound_auth_epoch": int(row[3] or 0),
+        "execution_id": str(row[4] or ""),
+        "date_str": str(row[5] or ""),
+        "period": str(row[6] or ""),
+        "committed_at": str(row[7] or ""),
+    }
 
 
 def ensure_dedupe_table(conn: sqlite3.Connection) -> None:
@@ -412,6 +448,9 @@ def _extract_valid_gmail_headers(meta: Any) -> list[Mapping[str, Any]] | None:
             return None
         name = h.get("name")
         if not isinstance(name, str) or not name.strip():
+            return None
+        value = h.get("value")
+        if not isinstance(value, str):
             return None
         valid.append(h)
     return valid
@@ -618,6 +657,7 @@ class FeishuLedger:
                     staged_payload_path TEXT,
                     status TEXT NOT NULL DEFAULT 'in_progress',
                     batch_id TEXT,
+                    execution_id TEXT NOT NULL DEFAULT '',
                     bound_provider_account_id TEXT NOT NULL DEFAULT '',
                     bound_auth_epoch INTEGER NOT NULL DEFAULT 0,
                     committed_at TEXT,
@@ -646,6 +686,10 @@ class FeishuLedger:
                 str(r[1])
                 for r in conn.execute("PRAGMA table_info(feishu_ingested_messages)").fetchall()
             }
+            if "execution_id" not in msg_cols:
+                conn.execute(
+                    "ALTER TABLE feishu_ingested_messages ADD COLUMN execution_id TEXT NOT NULL DEFAULT ''"
+                )
             if "bound_provider_account_id" not in msg_cols:
                 conn.execute(
                     "ALTER TABLE feishu_ingested_messages ADD COLUMN bound_provider_account_id TEXT NOT NULL DEFAULT ''"
@@ -770,6 +814,7 @@ class FeishuLedger:
         staged_payload_path: str | None = None,
         status: str = "in_progress",
         batch_id: str | None = None,
+        execution_id: str = "",
         bound_provider_account_id: str = "",
         bound_auth_epoch: int = 0,
         committed_at: str | None = None,
@@ -780,9 +825,9 @@ class FeishuLedger:
                 INSERT INTO feishu_ingested_messages (
                     mailbox_key, feishu_message_id, source_type, dedupe_key, rfc_message_id,
                     internal_date_ms, body_sha256, image_count, stage_mask,
-                    staged_payload_path, status, batch_id,
+                    staged_payload_path, status, batch_id, execution_id,
                     bound_provider_account_id, bound_auth_epoch, committed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(mailbox_key, feishu_message_id) DO UPDATE SET
                     source_type = excluded.source_type,
                     dedupe_key = excluded.dedupe_key,
@@ -794,6 +839,7 @@ class FeishuLedger:
                     staged_payload_path = excluded.staged_payload_path,
                     status = excluded.status,
                     batch_id = excluded.batch_id,
+                    execution_id = excluded.execution_id,
                     bound_provider_account_id = excluded.bound_provider_account_id,
                     bound_auth_epoch = excluded.bound_auth_epoch,
                     committed_at = excluded.committed_at
@@ -811,6 +857,7 @@ class FeishuLedger:
                     staged_payload_path,
                     status,
                     batch_id,
+                    str(execution_id or ""),
                     str(bound_provider_account_id or ""),
                     int(bound_auth_epoch or 0),
                     committed_at,
@@ -988,6 +1035,7 @@ class FeishuMailProxyClient:
 
     def __init__(self, descriptor: Mapping[str, Any]) -> None:
         self.descriptor = dict(descriptor)
+        self.execution_id = str(descriptor.get("execution_id") or "").strip()
         self.socket_path = str(descriptor.get("uds_socket_path") or "").strip()
         self.session_secret = str(descriptor.get("session_secret") or "").strip()
         self.ingest_backend = str(descriptor.get("ingest_backend") or "").strip()
@@ -1721,10 +1769,11 @@ def write_staged_payload(
     feishu_message_id: str,
     mail: Mapping[str, Any],
     *,
+    execution_id: str = "",
     bound_provider_account_id: str = "",
     bound_auth_epoch: int = 0,
 ) -> str:
-    """Persist staged message payload (0600, fsynced) with original account & epoch binding."""
+    """Persist staged message payload (0600, fsynced) tagged with mailbox, account, and execution_id."""
     key_hash = hashlib.sha256(f"{mailbox_key}\0{feishu_message_id}".encode("utf-8")).hexdigest()[:24]
     path = _staged_dir(data_root) / f"{key_hash}.json"
     serializable = {
@@ -1735,6 +1784,9 @@ def write_staged_payload(
     raw_bytes = mail.get("_raw_eml_bytes")
     if isinstance(raw_bytes, (bytes, bytearray)):
         serializable["_raw_eml_b64"] = base64.b64encode(bytes(raw_bytes)).decode("ascii")
+    serializable["_mailbox_key"] = str(mailbox_key or "").strip()
+    if execution_id:
+        serializable["_execution_id"] = str(execution_id).strip()
     if bound_provider_account_id or bound_auth_epoch:
         serializable["_bound_provider_account_id"] = str(bound_provider_account_id or "").strip()
         serializable["_bound_auth_epoch"] = int(bound_auth_epoch or 0)
@@ -1788,13 +1840,17 @@ def write_staged_artifact(
     name: str,
     payload: Mapping[str, Any],
     *,
+    execution_id: str = "",
     bound_provider_account_id: str = "",
     bound_auth_epoch: int = 0,
 ) -> Path:
-    """Persist one reader-invisible, replayable stage artifact (0600, fsynced) with epoch binding."""
+    """Persist one reader-invisible, replayable stage artifact (0600, fsynced)."""
     d = _staged_artifacts_dir(data_root, mailbox_key, feishu_message_id)
     path = d / f"{name}.json"
     data = dict(payload)
+    data["mailbox_key"] = str(mailbox_key or "").strip()
+    if execution_id:
+        data["execution_id"] = str(execution_id).strip()
     if bound_provider_account_id or bound_auth_epoch:
         data["bound_provider_account_id"] = str(bound_provider_account_id or "").strip()
         data["bound_auth_epoch"] = int(bound_auth_epoch or 0)
@@ -1829,9 +1885,337 @@ def remove_staged_artifacts(data_root: Path, mailbox_key: str, feishu_message_id
     key_hash = hashlib.sha256(f"{mailbox_key}\0{feishu_message_id}".encode("utf-8")).hexdigest()[:24]
     d = mail_ingest_state_dir(data_root) / "staged_artifacts" / key_hash
     if d.is_dir():
-        import shutil
-
         shutil.rmtree(d, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Personal Feishu mail disconnect/account-switch purge & tombstone ledger
+# ---------------------------------------------------------------------------
+
+
+def purged_personal_accounts_path(data_root: Path) -> Path:
+    return mail_ingest_state_dir(data_root) / "purged_personal_accounts.json"
+
+
+def _load_purged_personal_accounts(data_root: Path) -> dict[str, dict[str, Any]]:
+    path = purged_personal_accounts_path(data_root)
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    accounts = raw.get("accounts") if isinstance(raw, dict) else None
+    if not isinstance(accounts, dict):
+        return {}
+    return {
+        str(k).strip(): dict(v)
+        for k, v in accounts.items()
+        if str(k).strip() and isinstance(v, dict)
+    }
+
+
+def _save_purged_personal_accounts(
+    data_root: Path, accounts: Mapping[str, Mapping[str, Any]]
+) -> None:
+    path = purged_personal_accounts_path(data_root)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path.parent, 0o700)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "accounts": dict(accounts)}, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def record_personal_account_purge_state(
+    data_root: Path,
+    provider_account_id: str,
+    *,
+    auth_epoch_upto: int | None = None,
+    status: str = "pending",
+    failed_paths: Sequence[str] = (),
+) -> dict[str, Any]:
+    acct = str(provider_account_id or "").strip()
+    if not acct:
+        raise ValueError("provider_account_id is required")
+    accounts = _load_purged_personal_accounts(data_root)
+    prev = accounts.get(acct) or {}
+    prev_epoch = int(prev.get("auth_epoch_upto") or 0)
+    eff_epoch = max(prev_epoch, int(auth_epoch_upto or 0)) if auth_epoch_upto is not None else prev_epoch
+    rec = {
+        "provider_account_id": acct,
+        "auth_epoch_upto": eff_epoch,
+        "status": str(status),
+        "failed_paths": [str(p) for p in failed_paths],
+        "updated_at": utc_now_iso(),
+    }
+    accounts[acct] = rec
+    _save_purged_personal_accounts(data_root, accounts)
+    return rec
+
+
+def is_personal_account_purged(
+    data_root: Path,
+    provider_account_id: str,
+    *,
+    auth_epoch: int | None = None,
+) -> bool:
+    """Return True if ``provider_account_id`` (up to ``auth_epoch``) has been disconnected/purged or failed purge."""
+    acct = str(provider_account_id or "").strip()
+    if not acct:
+        return False
+    rec = _load_purged_personal_accounts(data_root).get(acct)
+    if not isinstance(rec, dict):
+        return False
+    upto = int(rec.get("auth_epoch_upto") or 0)
+    if auth_epoch is None or upto <= 0:
+        return True
+    try:
+        ep = int(auth_epoch)
+    except (TypeError, ValueError):
+        return True
+    if ep <= 0 or ep <= upto:
+        return True
+    return str(rec.get("status") or "") == "failed"
+
+
+def _doc_matches_personal_account(doc: Mapping[str, Any], account_id: str) -> bool:
+    """Return True if a formal digest JSON snapshot contains personal Feishu mail for ``account_id``."""
+    acct = str(account_id or "").strip()
+    commit = doc.get("mail_commit")
+    if isinstance(commit, Mapping):
+        c_acct = str(commit.get("bound_provider_account_id") or "").strip()
+        c_mode = str(commit.get("mode") or "").strip()
+        if c_acct and (not acct or c_acct == acct):
+            return True
+        if c_mode in ("dual_feishu", "user_only") and not c_acct:
+            return True
+    emails = doc.get("emails")
+    if isinstance(emails, list):
+        for item in emails:
+            if not isinstance(item, Mapping):
+                continue
+            is_user = (
+                str(item.get("mailbox_key") or "").strip().lower() == "user"
+                or str(item.get("source_channel") or "").strip().lower() == "feishu_user"
+                or str(item.get("id") or "").strip().startswith("feishu:user:")
+            )
+            if not is_user:
+                continue
+            i_acct = str(item.get("bound_provider_account_id") or "").strip()
+            if not acct or not i_acct or i_acct == acct:
+                return True
+    return False
+
+
+def purge_personal_feishu_mail_data_root(
+    data_root: Path,
+    *,
+    provider_account_id: str,
+    auth_epoch_upto: int | None = None,
+    digest_output_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Delete all personal Feishu mail snapshots, staged payloads, stage artifacts,
+    image queue items, and ledger rows for ``provider_account_id`` under ``data_root``.
+
+    Persists a durable tombstone before deleting. If ANY deletion fails, raises an alarm
+    log, persists ``status='failed'`` in the tombstone so future reads continue rejecting,
+    and returns ``ok=False`` with error details.
+    """
+    acct = str(provider_account_id or "").strip()
+    if not acct:
+        raise ValueError("provider_account_id is required")
+
+    root = Path(data_root)
+    record_personal_account_purge_state(
+        root,
+        acct,
+        auth_epoch_upto=auth_epoch_upto,
+        status="pending",
+    )
+
+    deleted_snapshots = 0
+    deleted_staged_payloads = 0
+    deleted_stage_artifacts = 0
+    deleted_image_jobs = 0
+    deleted_ledger_rows = 0
+    errors: list[str] = []
+    failed_paths: list[str] = []
+
+    # 1. Formal digest JSON snapshots
+    out_dir = Path(digest_output_dir) if digest_output_dir is not None else (root / "skills" / "market-digest" / "output")
+    if out_dir.is_dir():
+        for snap_path in sorted(out_dir.glob("digest_*.json")):
+            try:
+                doc = json.loads(snap_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                errors.append(f"snapshot_read:{snap_path.name}:{type(exc).__name__}")
+                failed_paths.append(str(snap_path))
+                continue
+            if isinstance(doc, Mapping) and _doc_matches_personal_account(doc, acct):
+                try:
+                    snap_path.unlink()
+                    deleted_snapshots += 1
+                except OSError as exc:
+                    errors.append(f"snapshot_unlink:{snap_path.name}:{type(exc).__name__}")
+                    failed_paths.append(str(snap_path))
+
+    # 2. Per-message staged payloads (`state/feishu-mail-ingest/staged/*.json`)
+    staged_dir = mail_ingest_state_dir(root) / "staged"
+    if staged_dir.is_dir():
+        for st_path in sorted(staged_dir.glob("*.json")):
+            try:
+                raw = json.loads(st_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                errors.append(f"staged_read:{st_path.name}:{type(exc).__name__}")
+                failed_paths.append(str(st_path))
+                continue
+            if not isinstance(raw, Mapping):
+                continue
+            mb = str(raw.get("_mailbox_key") or raw.get("mailbox_key") or "").strip().lower()
+            raw_id = str(raw.get("id") or "").strip()
+            is_user = mb == "user" or raw_id.startswith("feishu:user:")
+            raw_acct = str(raw.get("_bound_provider_account_id") or raw.get("bound_provider_account_id") or "").strip()
+            if is_user and (not raw_acct or raw_acct == acct):
+                try:
+                    st_path.unlink()
+                    deleted_staged_payloads += 1
+                except OSError as exc:
+                    errors.append(f"staged_unlink:{st_path.name}:{type(exc).__name__}")
+                    failed_paths.append(str(st_path))
+
+    # 3. Stage artifacts (`state/feishu-mail-ingest/staged_artifacts/*`)
+    art_base = mail_ingest_state_dir(root) / "staged_artifacts"
+    if art_base.is_dir():
+        for entry in sorted(art_base.iterdir()):
+            if not entry.is_dir():
+                continue
+            matches_user_acct = False
+            for jf in sorted(entry.glob("*.json")):
+                try:
+                    art = json.loads(jf.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    errors.append(f"artifact_read:{entry.name}/{jf.name}:{type(exc).__name__}")
+                    failed_paths.append(str(jf))
+                    continue
+                if not isinstance(art, Mapping):
+                    continue
+                art_mb = str(art.get("mailbox_key") or "").strip().lower()
+                art_acct = str(art.get("bound_provider_account_id") or "").strip()
+                summary = art.get("summary")
+                if not art_mb and isinstance(summary, Mapping):
+                    art_mb = str(summary.get("mailbox_key") or "").strip().lower()
+                if not art_acct and isinstance(summary, Mapping):
+                    art_acct = str(summary.get("bound_provider_account_id") or "").strip()
+                if art_acct == acct or (art_mb == "user" and not art_acct):
+                    matches_user_acct = True
+                    break
+            if matches_user_acct:
+                try:
+                    shutil.rmtree(entry)
+                    deleted_stage_artifacts += 1
+                except OSError as exc:
+                    errors.append(f"artifact_rmtree:{entry.name}:{type(exc).__name__}")
+                    failed_paths.append(str(entry))
+
+    # 4. Image queue items (`state/research-images/queue/*.json`)
+    img_q_dir = root / "state" / "research-images" / "queue"
+    if img_q_dir.is_dir():
+        for q_path in sorted(img_q_dir.glob("*.json")):
+            try:
+                job = json.loads(q_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                errors.append(f"image_queue_read:{q_path.name}:{type(exc).__name__}")
+                failed_paths.append(str(q_path))
+                continue
+            if not isinstance(job, Mapping) or job.get("kind") != "feishu":
+                continue
+            meta = job.get("metadata") if isinstance(job.get("metadata"), Mapping) else {}
+            payload = job.get("payload") if isinstance(job.get("payload"), Mapping) else {}
+            mb = str(meta.get("mailbox_key") or payload.get("mailbox_key") or "").strip().lower()
+            doc_key = str(job.get("doc_key") or "").strip()
+            is_user = mb == "user" or doc_key.startswith("feishu:user:")
+            j_acct = str(
+                meta.get("bound_provider_account_id")
+                or payload.get("bound_provider_account_id")
+                or ""
+            ).strip()
+            if is_user and (not j_acct or j_acct == acct):
+                try:
+                    q_path.unlink()
+                    deleted_image_jobs += 1
+                except OSError as exc:
+                    errors.append(f"image_queue_unlink:{q_path.name}:{type(exc).__name__}")
+                    failed_paths.append(str(q_path))
+
+    # 5. Production & shadow SQLite ledgers (remove personal mailbox rows & cursors)
+    for db_p in (prod_ledger_path(root), shadow_ledger_path(root)):
+        if not db_p.is_file():
+            continue
+        try:
+            with sqlite3.connect(str(db_p), timeout=15) as lconn:
+                cols = {
+                    str(r[1])
+                    for r in lconn.execute("PRAGMA table_info(feishu_ingested_messages)").fetchall()
+                }
+                if cols:
+                    if "bound_provider_account_id" in cols:
+                        cur = lconn.execute(
+                            """
+                            DELETE FROM feishu_ingested_messages
+                            WHERE mailbox_key = 'user'
+                              AND (bound_provider_account_id = ? OR bound_provider_account_id = '')
+                            """,
+                            (acct,),
+                        )
+                    else:
+                        cur = lconn.execute(
+                            "DELETE FROM feishu_ingested_messages WHERE mailbox_key = 'user'"
+                        )
+                    deleted_ledger_rows += max(0, int(cur.rowcount or 0))
+                lconn.execute("DELETE FROM feishu_folder_cursors WHERE mailbox_key = 'user'")
+                lconn.commit()
+        except sqlite3.Error as exc:
+            errors.append(f"ledger_delete:{db_p.name}:{type(exc).__name__}")
+            failed_paths.append(str(db_p))
+
+    ok = not errors
+    if not ok:
+        logger.error(
+            "ALARM: Personal Feishu mail artifact purge failed for account=%s (errors=%d): %s",
+            acct,
+            len(errors),
+            "; ".join(errors[:10]),
+        )
+    record_personal_account_purge_state(
+        root,
+        acct,
+        auth_epoch_upto=auth_epoch_upto,
+        status="completed" if ok else "failed",
+        failed_paths=failed_paths,
+    )
+    return {
+        "ok": ok,
+        "provider_account_id": acct,
+        "deleted_snapshots": deleted_snapshots,
+        "deleted_staged_payloads": deleted_staged_payloads,
+        "deleted_stage_artifacts": deleted_stage_artifacts,
+        "deleted_image_jobs": deleted_image_jobs,
+        "deleted_ledger_rows": deleted_ledger_rows,
+        "errors": errors,
+        "failed_paths": failed_paths,
+    }
 
 
 def commit_staged_message(
@@ -1945,6 +2329,8 @@ def build_shadow_compare_report(
     prod_coverage: Mapping[str, Any] | None = None,
     shadow_failed_reads: int = 0,
     prod_failed_reads: int = 0,
+    shift_succeeded: bool = False,
+    execution_id: str | None = None,
 ) -> dict[str, Any]:
     """Compare shadow-scanned Feishu messages against production messages without logging bodies.
 
@@ -2170,12 +2556,21 @@ def build_shadow_compare_report(
         "prod_failed_reads": eff_prod_failed,
         "all_green_reasons": failure_reasons,
         "all_green": all_green,
+        "shift_succeeded": bool(shift_succeeded),
+        "execution_id": str(execution_id or "").strip(),
     }
 
 
 def is_shadow_report_eligible_green(report: Mapping[str, Any]) -> bool:
-    """Return True iff a persisted shadow report represents a complete, all-green shift."""
+    """Return True iff a persisted shadow report represents a finalized, complete, all-green shift.
+
+    Requires BOTH coverage paths to carry ``explicit is True`` (legacy reports missing
+    ``explicit`` do NOT count) AND ``shift_succeeded is True`` (reports written before the
+    shift ultimately succeeded do NOT count).
+    """
     if report.get("all_green") is not True:
+        return False
+    if report.get("shift_succeeded") is not True:
         return False
     if report.get("shadow_scan_complete") is not True or report.get("prod_scan_complete") is not True:
         return False
@@ -2185,11 +2580,11 @@ def is_shadow_report_eligible_green(report: Mapping[str, Any]) -> bool:
     p_cov = report.get("prod_coverage")
     if not isinstance(s_cov, Mapping) or s_cov.get("more_unfetched") is not False:
         return False
-    if s_cov.get("explicit") is False or s_cov.get("truncated") or s_cov.get("incomplete"):
+    if s_cov.get("explicit") is not True or s_cov.get("truncated") or s_cov.get("incomplete"):
         return False
     if not isinstance(p_cov, Mapping) or p_cov.get("more_unfetched") is not False:
         return False
-    if p_cov.get("explicit") is False or p_cov.get("truncated") or p_cov.get("incomplete"):
+    if p_cov.get("explicit") is not True or p_cov.get("truncated") or p_cov.get("incomplete"):
         return False
     if report.get("prod_only_messages") or report.get("body_hash_diff_samples"):
         return False
@@ -2220,60 +2615,195 @@ def _enumerate_scheduled_shifts(
     return out
 
 
+def enumerate_cron_shifts(
+    schedules: Sequence[Mapping[str, Any]],
+    *,
+    start_dt: datetime,
+    as_of: datetime,
+    holiday_dates: set[str] | frozenset[str] | Sequence[str] | None = None,
+) -> list[tuple[str, str]]:
+    """Enumerate actual scheduled AM/PM shifts from cron expressions and IANA timezones
+    from ``start_dt`` through ``as_of`` inclusive.
+
+    Non-scheduled days (e.g. weekends on ``1-5`` crons) and explicit ``holiday_dates`` are
+    omitted so off-days never count as missing reports.
+    """
+    from croniter import croniter
+
+    start_utc = start_dt.astimezone(timezone.utc) if start_dt.tzinfo else start_dt.replace(tzinfo=timezone.utc)
+    as_of_utc = as_of.astimezone(timezone.utc) if as_of.tzinfo else as_of.replace(tzinfo=timezone.utc)
+    if as_of_utc < start_utc:
+        return []
+    holidays = {str(d).strip() for d in (holiday_dates or ()) if str(d).strip()}
+    order = {"AM": 0, "PM": 1}
+    occurrences: list[tuple[datetime, str, str]] = []
+    for sched in schedules:
+        if not isinstance(sched, Mapping):
+            continue
+        per = str(sched.get("period") or "").strip().upper()
+        cron_expr = str(sched.get("cron_expression") or "").strip()
+        tz_name = str(sched.get("timezone") or "Asia/Hong_Kong").strip() or "Asia/Hong_Kong"
+        if per not in order or not cron_expr:
+            continue
+        tz = ZoneInfo(tz_name)
+        base_local = (start_utc - timedelta(seconds=1)).astimezone(tz)
+        it = croniter(cron_expr, base_local)
+        while True:
+            nxt = it.get_next(datetime)
+            nxt_local = nxt if nxt.tzinfo is not None else nxt.replace(tzinfo=tz)
+            nxt_utc = nxt_local.astimezone(timezone.utc)
+            if nxt_utc > as_of_utc:
+                break
+            if nxt_utc < start_utc:
+                continue
+            d_str = nxt_local.strftime("%Y-%m-%d")
+            if d_str in holidays:
+                continue
+            occurrences.append((nxt_utc, d_str, per))
+
+    occurrences.sort(key=lambda item: (item[0], order[item[2]]))
+    seen: set[tuple[str, str]] = set()
+    out: list[tuple[str, str]] = []
+    for _fire_utc, d_str, per in occurrences:
+        key = (d_str, per)
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
+def _normalize_execution_outcomes(
+    execution_outcomes: Mapping[tuple[str, str], Any] | Sequence[Mapping[str, Any]] | None,
+) -> dict[tuple[str, str], dict[str, Any]] | None:
+    if execution_outcomes is None:
+        return None
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    if isinstance(execution_outcomes, Mapping):
+        for k, v in execution_outcomes.items():
+            if not isinstance(k, tuple) or len(k) != 2:
+                continue
+            key = (str(k[0]).strip(), str(k[1]).strip().upper())
+            if isinstance(v, Mapping):
+                out[key] = {
+                    "status": str(v.get("status") or "").strip().lower(),
+                    "execution_id": str(v.get("execution_id") or v.get("automation_execution_id") or "").strip(),
+                }
+            else:
+                out[key] = {"status": str(v or "").strip().lower(), "execution_id": ""}
+        return out
+    for item in execution_outcomes:
+        if not isinstance(item, Mapping):
+            continue
+        per = str(item.get("period") or "").strip().upper()
+        d_str = str(item.get("date") or "").strip()
+        if not d_str and item.get("scheduled_at") is not None:
+            raw_sched = item.get("scheduled_at")
+            tz_name = str(item.get("timezone") or "Asia/Hong_Kong").strip() or "Asia/Hong_Kong"
+            tz = ZoneInfo(tz_name)
+            if isinstance(raw_sched, datetime):
+                dt = raw_sched if raw_sched.tzinfo else raw_sched.replace(tzinfo=timezone.utc)
+                d_str = dt.astimezone(tz).strftime("%Y-%m-%d")
+            elif isinstance(raw_sched, str) and raw_sched.strip():
+                try:
+                    dt = datetime.fromisoformat(raw_sched.strip().replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    d_str = dt.astimezone(tz).strftime("%Y-%m-%d")
+                except ValueError:
+                    d_str = ""
+        if not d_str or per not in ("AM", "PM"):
+            continue
+        out[(d_str, per)] = {
+            "status": str(item.get("status") or "").strip().lower(),
+            "execution_id": str(item.get("execution_id") or item.get("automation_execution_id") or "").strip(),
+        }
+    return out
+
+
 def count_consecutive_green_shadow_shifts(
     data_root: Path,
     *,
     required: int = 6,
     expected_shifts: Sequence[tuple[str, str]] | None = None,
+    schedules: Sequence[Mapping[str, Any]] | None = None,
+    as_of: datetime | None = None,
+    holiday_dates: set[str] | frozenset[str] | Sequence[str] | None = None,
+    execution_outcomes: Mapping[tuple[str, str], Any] | Sequence[Mapping[str, Any]] | None = None,
     ingest_backend: str | None = None,
 ) -> dict[str, Any]:
-    """Count trailing consecutive complete all-green shifts in ``shadow_reports/`` (§7.2(3)).
+    """Count trailing consecutive finalized all-green shifts in ``shadow_reports/`` (§7.2(3)).
 
-    Verifies continuity against the actual shift schedule (explicit ``expected_shifts`` or
-    every scheduled AM/PM shift from earliest through latest report) for a single shadow mode.
-    Any missing report (e.g. a shift that exited before writing a report), backend mode change,
-    incomplete coverage, detail read failure, or diff breaks the streak.
+    Evaluates continuity against the actual task schedule (cron expression + IANA timezone
+    via ``schedules`` + ``as_of``, or explicit ``expected_shifts``) up to the most recently
+    expected-to-be-completed shift, and against execution terminal states when supplied.
+    - Off-days not matched by the cron (or in ``holiday_dates``) do NOT count as missing.
+    - A missing report on the latest expected shift breaks the streak (``consecutive_green=0``).
+    - Only reports written after final shift success (``shift_succeeded is True``) with both
+      coverage paths explicitly confirmed (``explicit is True``) count; legacy reports missing
+      fields do NOT count.
     """
     rep_dir = mail_ingest_state_dir(data_root) / "shadow_reports"
-    if not rep_dir.is_dir():
-        return {"consecutive_green": 0, "required": int(required), "ready_for_cutover": False, "shifts": []}
-
     period_order = {"AM": 0, "PM": 1}
     by_shift: dict[tuple[str, str], dict[str, Any]] = {}
     valid_keys: list[tuple[str, str]] = []
     corrupt_count = 0
 
-    for path in sorted(rep_dir.glob("shadow_*.json")):
-        try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            corrupt_count += 1
-            continue
-        if not isinstance(doc, dict):
-            corrupt_count += 1
-            continue
-        d_str = str(doc.get("date") or "").strip()
-        p_str = str(doc.get("period") or "").strip().upper()
-        if len(d_str) != 10 or p_str not in period_order:
-            corrupt_count += 1
-            continue
-        try:
-            datetime.strptime(d_str, "%Y-%m-%d")
-        except ValueError:
-            corrupt_count += 1
-            continue
-        key = (d_str, p_str)
-        by_shift[key] = doc
-        valid_keys.append(key)
+    if rep_dir.is_dir():
+        for path in sorted(rep_dir.glob("shadow_*.json")):
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                corrupt_count += 1
+                continue
+            if not isinstance(doc, dict):
+                corrupt_count += 1
+                continue
+            d_str = str(doc.get("date") or "").strip()
+            p_str = str(doc.get("period") or "").strip().upper()
+            if len(d_str) != 10 or p_str not in period_order:
+                corrupt_count += 1
+                continue
+            try:
+                datetime.strptime(d_str, "%Y-%m-%d")
+            except ValueError:
+                corrupt_count += 1
+                continue
+            key = (d_str, p_str)
+            by_shift[key] = doc
+            valid_keys.append(key)
 
     valid_keys = sorted(set(valid_keys), key=lambda k: (k[0], period_order[k[1]]))
     if expected_shifts is not None:
         schedule = [(str(d).strip(), str(p).strip().upper()) for d, p in expected_shifts]
+    elif schedules is not None:
+        eff_as_of = as_of if as_of is not None else datetime.now(timezone.utc)
+        if eff_as_of.tzinfo is None:
+            eff_as_of = eff_as_of.replace(tzinfo=timezone.utc)
+        lookback_start = eff_as_of - timedelta(days=max(21, int(required) * 4))
+        if valid_keys:
+            earliest_dt = datetime.strptime(valid_keys[0][0], "%Y-%m-%d").replace(tzinfo=timezone.utc) - timedelta(days=1)
+            start_dt = min(earliest_dt, lookback_start)
+        else:
+            start_dt = lookback_start
+        schedule = enumerate_cron_shifts(
+            schedules,
+            start_dt=start_dt,
+            as_of=eff_as_of,
+            holiday_dates=holiday_dates,
+        )
     elif valid_keys:
         schedule = _enumerate_scheduled_shifts(valid_keys[0], valid_keys[-1])
     else:
-        return {"consecutive_green": 0, "required": int(required), "ready_for_cutover": False, "shifts": []}
+        return {
+            "consecutive_green": 0,
+            "required": int(required),
+            "ingest_backend": str(ingest_backend or "").strip(),
+            "corrupt_reports": corrupt_count,
+            "ready_for_cutover": False,
+            "shifts": [],
+        }
 
+    outcomes_map = _normalize_execution_outcomes(execution_outcomes)
     target_backend = str(ingest_backend or "").strip()
     if not target_backend and valid_keys:
         latest_doc = by_shift.get(valid_keys[-1]) or {}
@@ -2283,6 +2813,33 @@ def count_consecutive_green_shadow_shifts(
     shifts_summary: list[dict[str, Any]] = []
     for d_str, p_str in schedule:
         doc = by_shift.get((d_str, p_str))
+        if outcomes_map is not None:
+            outcome = outcomes_map.get((d_str, p_str))
+            if outcome is None:
+                streak = 0
+                shifts_summary.append(
+                    {
+                        "date": d_str,
+                        "period": p_str,
+                        "eligible_green": False,
+                        "all_green": bool(doc.get("all_green")) if isinstance(doc, Mapping) else False,
+                        "reasons": ["missing_execution"],
+                    }
+                )
+                continue
+            exec_status = str(outcome.get("status") or "").strip().lower()
+            if exec_status != "completed":
+                streak = 0
+                shifts_summary.append(
+                    {
+                        "date": d_str,
+                        "period": p_str,
+                        "eligible_green": False,
+                        "all_green": bool(doc.get("all_green")) if isinstance(doc, Mapping) else False,
+                        "reasons": [f"execution_{exec_status or 'incomplete'}"],
+                    }
+                )
+                continue
         if doc is None:
             streak = 0
             shifts_summary.append(
@@ -2295,6 +2852,22 @@ def count_consecutive_green_shadow_shifts(
                 }
             )
             continue
+        if outcomes_map is not None:
+            outcome = outcomes_map.get((d_str, p_str)) or {}
+            out_eid = str(outcome.get("execution_id") or "").strip()
+            doc_eid = str(doc.get("execution_id") or "").strip()
+            if out_eid and doc_eid and out_eid != doc_eid:
+                streak = 0
+                shifts_summary.append(
+                    {
+                        "date": d_str,
+                        "period": p_str,
+                        "eligible_green": False,
+                        "all_green": bool(doc.get("all_green")),
+                        "reasons": ["execution_id_mismatch"],
+                    }
+                )
+                continue
         doc_backend = str(doc.get("ingest_backend") or "").strip()
         if target_backend and doc_backend != target_backend:
             streak = 0
@@ -2313,13 +2886,19 @@ def count_consecutive_green_shadow_shifts(
             streak += 1
         else:
             streak = 0
+        reasons = list(doc.get("all_green_reasons") or [])
+        if not eligible and not reasons:
+            if doc.get("shift_succeeded") is not True:
+                reasons.append("shift_not_succeeded")
+            else:
+                reasons.append("shadow_report_not_eligible")
         shifts_summary.append(
             {
                 "date": d_str,
                 "period": p_str,
                 "eligible_green": eligible,
                 "all_green": bool(doc.get("all_green")),
-                "reasons": list(doc.get("all_green_reasons") or []),
+                "reasons": reasons,
             }
         )
     return {
@@ -2332,17 +2911,25 @@ def count_consecutive_green_shadow_shifts(
     }
 
 
-def write_shadow_compare_report(data_root: Path, report: Mapping[str, Any]) -> Path:
+def write_shadow_compare_report(
+    data_root: Path,
+    report: Mapping[str, Any],
+    *,
+    shift_succeeded: bool | None = None,
+) -> Path:
     rep_dir = mail_ingest_state_dir(data_root) / "shadow_reports"
     rep_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(rep_dir, 0o700)
-    date_str = str(report.get("date") or "unknown")
-    period = str(report.get("period") or "AM")
+    payload = dict(report)
+    if shift_succeeded is not None:
+        payload["shift_succeeded"] = bool(shift_succeeded)
+    date_str = str(payload.get("date") or "unknown")
+    period = str(payload.get("period") or "AM")
     out = rep_dir / f"shadow_{date_str}_{period}.json"
     tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(dict(report), fh, ensure_ascii=False, indent=2)
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, out)

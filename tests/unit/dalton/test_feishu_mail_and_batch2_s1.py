@@ -4559,6 +4559,208 @@ async def test_s2_r3_item1_digest_exdev_aborts_without_truncating_formal_file(
 
 
 @pytest.mark.asyncio
+async def test_s2_r4_item2_delayed_old_publish_and_remove_commands_cannot_overwrite_or_delete_newer_generation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S2 R4 Item 2: When an older sandbox publish or remove command stalls (e.g. Docker exec
+    timeout or backend crash) and only resumes AFTER a newer generation has already finished,
+    the sandbox-side version check at the actual ``os.replace`` / ``os.unlink`` step MUST
+    reject the stale command (exit 42 / ``StaleDigestWriteError``) without overwriting or
+    deleting the newer generation's formal file.
+    """
+    import shlex
+    import sys
+
+    from src.dalton.conversations import render as render_mod
+
+    ws_root = tmp_path / "ws_late_cmd"
+    ws_root.mkdir(parents=True)
+    stage_root = tmp_path / "backend_stage_late_cmd"
+    stage_root.mkdir(parents=True)
+    monkeypatch.setattr(render_mod, "_DIGEST_STAGE_ROOT", str(stage_root))
+
+    def _norm(rel: str) -> str:
+        return rel if rel.startswith("/") else str(ws_root / rel)
+
+    async def _run_real(cmd: str) -> SimpleNamespace:
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=str(ws_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        return SimpleNamespace(
+            exit_code=int(proc.returncode or 0),
+            output=(out_b + err_b).decode("utf-8", errors="replace"),
+        )
+
+    captured_cmds: list[str] = []
+
+    async def _capture_and_timeout(cmd: str) -> SimpleNamespace:
+        captured_cmds.append(cmd)
+        # Simulate Docker exec timing out on backend while command is still pending in sandbox
+        return SimpleNamespace(exit_code=-1, output="timeout")
+
+    def _make_guard(ver: int, gen: int) -> Any:
+        guard = create_autospec(purge_mod._DigestWriteGuard, instance=True)
+        guard.expected_version = ver
+        guard.writer_gen = gen
+        guard.verify_before_file_write.return_value = None
+
+        @asynccontextmanager
+        async def _tx(*, date_et: str = "") -> Any:
+            yield object()
+
+        guard.atomic_db_index_tx.side_effect = _tx
+        return guard
+
+    def _make_be(fn: Any = None) -> Any:
+        be = create_autospec(SandboxBackend, instance=True)
+        be.normalize_path.side_effect = _norm
+        be.aexecute.side_effect = fn or _run_real
+        return be
+
+    rel_path = "conversations/2026-11-28.md"
+    upsert_spy = create_autospec(render_mod.bulk_upsert_files, return_value=None)
+    del_spy = create_autospec(render_mod.delete_file_rows, return_value=None)
+
+    with (
+        patch.object(render_mod, "bulk_upsert_files", upsert_spy),
+        patch.object(render_mod, "delete_file_rows", del_spy),
+    ):
+        # 1. Old write (1, 1) is dispatched to sandbox, backend times out BEFORE it completes
+        with pytest.raises(RuntimeError, match="exit_code=-1"):
+            await render_mod.write_conversation_file_to_backend(
+                "ws-late",
+                rel_path,
+                "OLD_V1_STALLED_BODY",
+                backend=_make_be(_capture_and_timeout),
+                write_guard=_make_guard(1, 1),
+                date_et="2026-11-28",
+            )
+        assert len(captured_cmds) == 1
+        old_write_cmd = captured_cmds.pop()
+
+        # 2. Newer write (2, 2) runs and completes FIRST
+        await render_mod.write_conversation_file_to_backend(
+            "ws-late",
+            rel_path,
+            "NEWER_V2_FORMAL_BODY",
+            backend=_make_be(),
+            write_guard=_make_guard(2, 2),
+            date_et="2026-11-28",
+        )
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "NEWER_V2_FORMAL_BODY"
+
+        # 3. Now the stalled old write (1, 1) command finally continues in the sandbox!
+        #    Even with a real subprocess executing the exact old command, the target-side
+        #    version fence MUST reject it (exit 42, DIGEST_STALE_VERSION) and leave V2 untouched!
+        late_write_res = await _run_real(old_write_cmd)
+        assert late_write_res.exit_code == render_mod._SANDBOX_FENCE_EXIT_STALE
+        assert "DIGEST_STALE_VERSION" in late_write_res.output
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "NEWER_V2_FORMAL_BODY"
+        assert [p.name for p in (ws_root / "conversations").iterdir()] == ["2026-11-28.md"]
+
+        # 4. Old remove (3, 3) is dispatched and stalls; newer write (4, 4) completes FIRST;
+        #    when old remove (3, 3) resumes, it MUST NOT delete V4's formal file!
+        with pytest.raises(RuntimeError, match="exit_code=-1"):
+            await render_mod.remove_conversation_file_from_backend(
+                "ws-late",
+                rel_path,
+                backend=_make_be(_capture_and_timeout),
+                write_guard=_make_guard(3, 3),
+                date_et="2026-11-28",
+            )
+        old_remove_cmd = captured_cmds.pop()
+
+        await render_mod.write_conversation_file_to_backend(
+            "ws-late",
+            rel_path,
+            "NEWER_V4_AFTER_REMOVE",
+            backend=_make_be(),
+            write_guard=_make_guard(4, 4),
+            date_et="2026-11-28",
+        )
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "NEWER_V4_AFTER_REMOVE"
+
+        late_remove_res = await _run_real(old_remove_cmd)
+        assert late_remove_res.exit_code == render_mod._SANDBOX_FENCE_EXIT_STALE
+        assert "DIGEST_STALE_VERSION" in late_remove_res.output
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "NEWER_V4_AFTER_REMOVE"
+
+        # 5. True concurrent stall right AFTER writing tmp file and right BEFORE flock/replace:
+        #    old write (5, 5) writes its hidden tmp file and pauses; newer remove (6, 6) finishes;
+        #    old write (5, 5) resumes and MUST abort without resurrecting target and unlink its own tmp!
+        gate_ready = tmp_path / "old_ready"
+        gate_go = tmp_path / "old_go"
+        with pytest.raises(RuntimeError, match="exit_code=-1"):
+            await render_mod.write_conversation_file_to_backend(
+                "ws-late",
+                rel_path,
+                "OLD_V5_PAUSED_BEFORE_FLOCK",
+                backend=_make_be(_capture_and_timeout),
+                write_guard=_make_guard(5, 5),
+                date_et="2026-11-28",
+            )
+        old_v5_cmd = captured_cmds.pop()
+        argv_v5 = shlex.split(old_v5_cmd)
+        assert argv_v5[0] == "python3" and argv_v5[1] == "-c"
+        # Pause right before fcntl.flock inside the live sandbox subprocess
+        pause_wrapper = (
+            "import fcntl, pathlib, time\n"
+            "_orig_flock = fcntl.flock\n"
+            f"_ready = pathlib.Path({str(gate_ready)!r})\n"
+            f"_go = pathlib.Path({str(gate_go)!r})\n"
+            "_paused_once = False\n"
+            "def _gated_flock(fd, op):\n"
+            "    global _paused_once\n"
+            "    if not _paused_once:\n"
+            "        _paused_once = True\n"
+            "        _ready.write_text('1')\n"
+            "        while not _go.exists():\n"
+            "            time.sleep(0.01)\n"
+            "    return _orig_flock(fd, op)\n"
+            "fcntl.flock = _gated_flock\n"
+            + argv_v5[2]
+        )
+        old_proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            pause_wrapper,
+            *argv_v5[3:],
+            cwd=str(ws_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        # Wait until old V5 subprocess has written its tmp file and paused before flock
+        for _ in range(200):
+            if gate_ready.exists():
+                break
+            await asyncio.sleep(0.01)
+        assert gate_ready.exists()
+
+        # Newer remove (6, 6) finishes completely while V5 is paused in sandbox
+        await render_mod.remove_conversation_file_from_backend(
+            "ws-late",
+            rel_path,
+            backend=_make_be(),
+            write_guard=_make_guard(6, 6),
+            date_et="2026-11-28",
+        )
+        assert not (ws_root / rel_path).exists()
+
+        # Release paused V5 subprocess -> MUST exit 42, NOT resurrect file, and leave conversations/ empty!
+        gate_go.write_text("1")
+        out_v5, err_v5 = await old_proc.communicate()
+        assert old_proc.returncode == render_mod._SANDBOX_FENCE_EXIT_STALE
+        assert "DIGEST_STALE_VERSION" in (out_v5 + err_v5).decode("utf-8", errors="replace")
+        assert not (ws_root / rel_path).exists()
+        assert list((ws_root / "conversations").iterdir()) == []
+
+
+@pytest.mark.asyncio
 async def test_r4_h2_drill_seed_respects_uq_responses_in_progress_slot_and_lifecycle_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

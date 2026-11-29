@@ -358,6 +358,47 @@ def fetch_item(item,job,proxy_ctx=None):
     raise ValueError('unknown_image_item')
 
 
+def _is_personal_feishu_job(job):
+    if not isinstance(job,dict) or job.get('kind')!='feishu':
+        return False
+    meta=job.get('metadata') if isinstance(job.get('metadata'),dict) else {}
+    payload=job.get('payload') if isinstance(job.get('payload'),dict) else {}
+    mb=str(meta.get('mailbox_key') or payload.get('mailbox_key') or '').strip().lower()
+    src_ch=str(meta.get('source_channel') or payload.get('source_channel') or '').strip().lower()
+    doc_key=str(job.get('doc_key') or '').strip()
+    if mb=='user' or src_ch=='feishu_user' or doc_key.startswith('feishu:user:'):
+        return True
+    if mb=='public' or src_ch=='feishu_public' or doc_key.startswith('feishu:public:'):
+        return False
+    return True
+
+
+def _personal_feishu_job_rejection_reason(job,store,proxy_ctx):
+    """Enforce single-execution-only use and disconnect-purge refusal for personal Feishu image jobs."""
+    if not _is_personal_feishu_job(job):
+        return None
+    meta=job.get('metadata') if isinstance(job.get('metadata'),dict) else {}
+    payload=job.get('payload') if isinstance(job.get('payload'),dict) else {}
+    acct=str(meta.get('bound_provider_account_id') or payload.get('bound_provider_account_id') or '').strip()
+    raw_ep=meta.get('bound_auth_epoch') if 'bound_auth_epoch' in meta else payload.get('bound_auth_epoch')
+    try:
+        ep=int(raw_ep) if raw_ep is not None and not isinstance(raw_ep,bool) else None
+    except (TypeError,ValueError):
+        ep=None
+    if acct:
+        try:
+            import feishu_mail_ingest as _fmi
+            if _fmi.is_personal_account_purged(store.root,acct,auth_epoch=ep):
+                return 'personal_mail_purged'
+        except Exception:
+            pass
+    job_exec_id=str(meta.get('execution_id') or payload.get('execution_id') or '').strip()
+    cur_exec_id=str(proxy_ctx.get('execution_id') or '').strip() if isinstance(proxy_ctx,dict) else ''
+    if not job_exec_id or not cur_exec_id or job_exec_id!=cur_exec_id:
+        return 'personal_mail_no_cross_execution_reuse'
+    return None
+
+
 def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=None):
     if not 1<=seconds<=600 or not 1<=max_images<=500:raise ValueError('invalid_worker_limits')
     import fcntl
@@ -366,7 +407,7 @@ def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=No
     try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError:
         lock.close();return {'ok':True,'status':'pending','reason':'另一个图片 worker 正在处理，队列保留'}
-    deadline=time.monotonic()+seconds;processed=0;indexed=0;skipped=0;errors=0;paused=0;jobs=[]
+    deadline=time.monotonic()+seconds;processed=0;indexed=0;skipped=0;errors=0;paused=0;jobs=[];skipped_personal=[]
     try:
         # New mail arrivals (feishu/gmail) precede historical EML backfill, so history cannot
         # hold up the image evidence needed for the next market digest.
@@ -376,6 +417,13 @@ def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=No
             if time.monotonic()>=deadline or processed>=max_images:break
             job=json.loads(file.read_text())
             if (source and source!=job['source']) or job['status']=='complete':continue
+            deny_reason=_personal_feishu_job_rejection_reason(job,store,proxy_ctx)
+            if deny_reason is not None:
+                skipped+=1
+                rec={'source':job['source'],'doc_key':job['doc_key'],'status':'skipped','reason':deny_reason}
+                jobs.append(rec)
+                skipped_personal.append(rec)
+                continue
             if job.get('attempts',0)>=3 and not retry:continue
             job['attempts']=job.get('attempts',0)+1
             had_channel_pause=False
@@ -416,7 +464,13 @@ def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=No
         remaining=[]
         for file in (store.home/'queue').glob('*.json'):
             j=json.loads(file.read_text())
-            if (not source or j['source']==source) and j['status']!='complete':remaining.append(j['key'])
-        return {'ok':True,'status':'partial' if remaining else 'ok','indexed':indexed,'skipped':skipped,
-                'errors':errors,'paused':paused,'pending_jobs':len(remaining),'jobs':jobs,'ocr_calls':0}
+            if (not source or j['source']==source) and j['status']!='complete':
+                if _personal_feishu_job_rejection_reason(j,store,proxy_ctx) is not None:
+                    continue
+                remaining.append(j['key'])
+        out={'ok':True,'status':'partial' if remaining else 'ok','indexed':indexed,'skipped':skipped,
+             'errors':errors,'paused':paused,'pending_jobs':len(remaining),'jobs':jobs,'ocr_calls':0}
+        if skipped_personal:
+            out['skipped_personal_jobs']=skipped_personal
+        return out
     finally:lock.close()
