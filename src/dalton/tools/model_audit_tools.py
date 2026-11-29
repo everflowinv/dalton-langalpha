@@ -2230,14 +2230,54 @@ def _match_source_documents_for_cell(
     return opened, unopenable
 
 
+_SUB_ANNUAL_PERIOD_RE = re.compile(
+    r"(?:^|[^0-9a-z])(?:"
+    r"[1-4]q\s*\d{2,4}|q[1-4](?:\s*(?:fy)?\d{2,4})?|\d{2,4}\s*q[1-4]"
+    r"|(?:first|second|third|fourth|1st|2nd|3rd|4th)\s+quarter"
+    r"|three\s+months?\s+ended|six\s+months?\s+ended|nine\s+months?\s+ended"
+    r"|h[12](?:\s*(?:fy)?\d{2,4})?|[12]h(?:\s*(?:fy)?\d{2,4})?"
+    r"|(?:6m|9m|ytd)(?:\s*(?:fy)?\d{2,4})?"
+    r"|(?:first|second)\s+half|half[\s\-]year"
+    r")(?:$|[^0-9a-z])"
+    r"|(?:第?[一二三四1-4]\s*季度|单季|一季度|二季度|三季度|四季度|季报"
+    r"|上半年|下半年|半年度?|前\s*[三六九369]\s*个月|累计|年初至今)",
+    re.IGNORECASE,
+)
+
+
 def _period_matches_text(period_norm: str, period_raw: str, text: str) -> bool:
-    """Return True if ``text`` explicitly mentions the same period as ``(period_norm, period_raw)``."""
+    """Return True if ``text`` explicitly mentions the same period as ``(period_norm, period_raw)``.
+
+    For annual ``FY<YYYY>`` periods, bare years (e.g. ``2025`` or ``2025年``) are NEVER treated as
+    confirmed full-year disclosures, and any line mentioning a quarter/half/cumulative period returns False.
+    """
     low = text.lower()
+    m_fy = re.match(r"^FY(\d{4})$", period_norm, re.IGNORECASE)
+    if m_fy:
+        # A prose line mentioning any quarter / half-year / cumulative period is never unambiguous FY
+        if _SUB_ANNUAL_PERIOD_RE.search(low):
+            return False
+        yyyy = m_fy.group(1)
+        yy = yyyy[-2:]
+        if re.search(
+            rf"(?:^|[^0-9a-z])(?:"
+            rf"fy\s*{yyyy}|fy\s*{yy}"
+            rf"|full[\s\-]*year\s*(?:fy\s*)?(?:{yyyy}|{yy})"
+            rf"|(?:{yyyy}|{yy})\s*full[\s\-]*year"
+            rf"|(?:fiscal\s+year|year|twelve\s+months?|12\s+months?)\s+(?:ended\s+[^.,;:\n]{{0,32}})?{yyyy}"
+            rf"|{yyyy}\s*(?:财年|财政年度|年度|年\s*全年|全年)"
+            rf"|全年\s*{yyyy}"
+            rf")(?:$|[^0-9a-z])",
+            low,
+        ):
+            return True
+        return False
+
     if period_norm and period_norm.lower() in low:
         return True
     if period_raw and period_raw.lower() in low:
         return True
-    # Match common variants: 3Q26 <-> Q3 2026 / 3Q 2026 / Q326 / 2026Q3, FY2025 <-> FY25 / 2025
+    # Match common variants: 3Q26 <-> Q3 2026 / 3Q 2026 / Q326 / 2026Q3
     m_q = re.match(r"^([1-4])Q(\d{2})$", period_norm, re.IGNORECASE)
     if m_q:
         q = m_q.group(1)
@@ -2245,14 +2285,6 @@ def _period_matches_text(period_norm: str, period_raw: str, text: str) -> bool:
         yyyy = f"20{yy}"
         pat = rf"(?:(?:^|[^0-9a-z])(?:{q}q\s*{yy}|{q}q\s*{yyyy}|q{q}\s*(?:fy)?{yy}|q{q}\s*(?:fy)?{yyyy}|(?:fy)?{yyyy}\s*q{q}|(?:fy)?{yy}\s*q{q})(?:$|[^0-9a-z]))"
         if re.search(pat, low):
-            return True
-    m_fy = re.match(r"^FY(\d{4})$", period_norm, re.IGNORECASE)
-    if m_fy:
-        yyyy = m_fy.group(1)
-        yy = yyyy[-2:]
-        if re.search(rf"(?:^|[^0-9a-z])(?:fy\s*{yyyy}|fy\s*{yy}|{yyyy}\s*财年|{yyyy}\s*年)(?:$|[^0-9a-z])", low):
-            return True
-        if re.search(rf"(?:^|[^0-9]){yyyy}(?:$|[^0-9])", low):
             return True
     m_cum = re.match(r"^(6M|9M|2H|YTD)(\d{4})$", period_norm, re.IGNORECASE)
     if m_cum:
@@ -2264,6 +2296,60 @@ def _period_matches_text(period_norm: str, period_raw: str, text: str) -> bool:
             if re.search(rf"(?:^|[^0-9a-z])(?:{a}\s*{yyyy}|{a}\s*{yy}|{yyyy}\s*{a}|{yy}\s*{a})(?:$|[^0-9a-z])", low):
                 return True
     return False
+
+
+_QUOTE_FORM_STRIP_RE = re.compile(r"\b(?:10-[KQ]|20-F|40-F|6-K|8-K)(?:/A)?\b", re.IGNORECASE)
+_QUOTE_NUMBER_RE = re.compile(
+    r"[\(（]\s*(?:\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*[\)）]"
+    r"|(?<![A-Za-z0-9.])[-−]?(?:\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"(?=(?:$|[^A-Za-z0-9.]|(?:k|m|b|t|mn|bn|mm)(?![A-Za-z0-9])))",
+    re.IGNORECASE,
+)
+_LOSS_WORD_RE = re.compile(r"(?:\bloss\b|\bdeficit\b|\bnegative\b|亏损|净亏|亏|负)", re.IGNORECASE)
+
+
+def _quote_contains_value(quote: str | None, target_value: float) -> bool:
+    """Return True iff ``quote`` contains a numeric token matching ``target_value``."""
+    q = str(quote or "").strip()
+    if not q:
+        return False
+    cleaned = _QUOTE_FORM_STRIP_RE.sub(" ", q)
+    tol = max(1e-6, 1e-6 * abs(float(target_value)))
+    nums: list[float] = []
+    for tok in _QUOTE_NUMBER_RE.findall(cleaned):
+        v = _parse_signed_number_token(tok)
+        if v is not None:
+            nums.append(v)
+    if any(abs(n - target_value) <= tol for n in nums):
+        return True
+    if target_value < 0 and _LOSS_WORD_RE.search(cleaned):
+        if any(abs(n - abs(target_value)) <= tol for n in nums):
+            return True
+    return False
+
+
+def _window_quote_around_value(text: str, target_value: float, max_chars: int = 280) -> str:
+    """Ensure a bounded excerpt (<= ``max_chars``) preserves ``target_value`` when present in ``text``."""
+    s = str(text or "").strip()
+    if len(s) <= max_chars:
+        return s
+    head = s[:max_chars]
+    if _quote_contains_value(head, target_value):
+        return head
+    tol = max(1e-6, 1e-6 * abs(float(target_value)))
+    for m in _QUOTE_NUMBER_RE.finditer(s):
+        v = _parse_signed_number_token(m.group(0))
+        if v is None:
+            continue
+        if abs(v - target_value) <= tol or (target_value < 0 and abs(v - abs(target_value)) <= tol):
+            half = max_chars // 2
+            start = max(0, m.start() - half)
+            end = min(len(s), start + max_chars)
+            start = max(0, end - max_chars)
+            snippet = s[start:end].strip()
+            if _quote_contains_value(snippet, target_value):
+                return snippet
+    return head
 
 
 def _parse_signed_number_token(raw_tok: str) -> float | None:
@@ -2376,6 +2462,7 @@ def _extract_facts_from_source_text(
 
     # Per-table & per-block state (reset whenever leaving a table or hitting a new section heading)
     active_table_header_row: str | None = None
+    active_table_header_parts: list[str] | None = None
     active_table_period_cols: list[tuple[int, str, str | None]] | None = None  # [(col_idx, norm_p, col_seg_basis)]
     block_currency = doc_currency
     block_scale = doc_scale
@@ -2391,6 +2478,13 @@ def _extract_facts_from_source_text(
             flags=re.IGNORECASE,
         )
         c = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", c)
+        c = re.sub(
+            r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2},?\s*(?:19|20)\d{2}\b",
+            " ",
+            c,
+            flags=re.IGNORECASE,
+        )
+        c = re.sub(r"(?:19|20)\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日", " ", c)
         c = re.sub(
             r"\b(?:[1-4]Q\d{2,4}|Q[1-4]\s*(?:FY)?\d{2,4}|FY\d{2,4}|(?:6M|9M|H1|1H|H2|2H)\s*\d{2,4})\b",
             " ",
@@ -2451,7 +2545,7 @@ def _extract_facts_from_source_text(
                 "end": None,
                 "source": doc.get("source_type") or "cited_source",
                 "citation": f"{doc.get('id') or doc.get('title')}",
-                "quote": quote_text[:280],
+                "quote": _window_quote_around_value(quote_text, num_val, max_chars=280),
             }
         )
 
@@ -2460,12 +2554,14 @@ def _extract_facts_from_source_text(
         if not ln:
             # Blank line ends any active pipe table so column indices never bleed into a later table
             active_table_header_row = None
+            active_table_header_parts = None
             active_table_period_cols = None
             continue
 
         if "|" not in ln:
             # Non-table line ends active table and updates current block/section metadata
             active_table_header_row = None
+            active_table_header_parts = None
             active_table_period_cols = None
             hc = _normalize_currency(ln)
             if hc:
@@ -2486,7 +2582,11 @@ def _extract_facts_from_source_text(
                 cell_period, cell_period_raw, ln
             ):
                 val_clean = _strip_period_tokens(ln)
-                val_clean = re.sub(r"\b(?:19|20)\d{2}\b", " ", val_clean)
+                val_clean = re.sub(
+                    r"(?:^|(?<![0-9a-zA-Z]))(?:19|20)\d{2}(?:\s*(?:财年|财政年度|年度|年\s*全年|全年|年))?(?![0-9a-zA-Z])",
+                    " ",
+                    val_clean,
+                )
                 nums = _extract_signed_numbers(val_clean)
                 if len(nums) == 1:
                     _emit_fact(
@@ -2520,6 +2620,7 @@ def _extract_facts_from_source_text(
         if period_hits and not non_period_numeric:
             # New table header row: replace previous table's period column map completely!
             active_table_header_row = ln
+            active_table_header_parts = parts
             active_table_period_cols = period_hits
             # Update table-local metadata from header row if declared
             th_c = _normalize_currency(ln)
@@ -2563,7 +2664,18 @@ def _extract_facts_from_source_text(
             nums = _extract_signed_numbers(val_clean)
             if len(nums) != 1:
                 continue
-            quote_s = f"{active_table_header_row} || {ln}" if active_table_header_row else ln
+            full_q = f"{active_table_header_row} || {ln}" if active_table_header_row else ln
+            if len(full_q) <= 280 and _quote_contains_value(full_q, nums[0]):
+                quote_s = full_q
+            else:
+                hdr_label = active_table_header_parts[0] if active_table_header_parts else ""
+                target_hdr = (
+                    active_table_header_parts[target_idx]
+                    if (active_table_header_parts and target_idx < len(active_table_header_parts))
+                    else cell_period
+                )
+                unit_ctx = f" ({hdr_label})" if (hdr_label and hdr_label.lower() != row_label.lower()) else ""
+                quote_s = f"{row_label}{unit_ctx} | {target_hdr} | {val_seg}"
             _emit_fact(
                 num_val=nums[0],
                 value_segment=val_seg,
@@ -2883,7 +2995,9 @@ def _verify_one_cell(
         if not bound_ok:
             continue
         if ef_src == "filing_citation":
-            if not _quote_verified_in_docs(ef.get("quote"), opened_docs):
+            if not _quote_verified_in_docs(ef.get("quote"), opened_docs) or not _quote_contains_value(
+                ef.get("quote"), float(ef["value"])
+            ):
                 continue
         doc_facts.append(ef)
 
@@ -2970,9 +3084,9 @@ def _verify_one_cell(
             expected_q = end_in_m - prev_in_m
             tol = _unit_tolerance(model_scale, expected_q, per_share=False)
             cite_str = f"{end_auth['citation']} ({pair_periods[0]}={end_in_m:,.2f}) - {prev_auth['citation']} ({pair_periods[1]}={prev_in_m:,.2f})"
-            q_excerpt = " ; ".join(
-                p for p in (str(end_auth.get("quote") or ""), str(prev_auth.get("quote") or "")) if p
-            ) or cite_str
+            end_q = _window_quote_around_value(str(end_auth.get("quote") or ""), float(end_auth["value"]), max_chars=135)
+            prev_q = _window_quote_around_value(str(prev_auth.get("quote") or ""), float(prev_auth["value"]), max_chars=135)
+            q_excerpt = " ; ".join(p for p in (end_q, prev_q) if p)
             if abs(model_val - expected_q) <= tol:
                 return _make_item(
                     "MATCH",
@@ -2997,6 +3111,28 @@ def _verify_one_cell(
                     reason=(
                         f"缺证据（未读到可比原文；SEC 结构化累计差分参考值为 {expected_q:,.2f}，"
                         f"模型值为 {model_val:,.2f}，仅供人工参考）"
+                    ),
+                )
+            both_quotes_ok = (
+                bool(end_q)
+                and bool(prev_q)
+                and _quote_contains_value(end_q, float(end_auth["value"]))
+                and _quote_contains_value(prev_q, float(prev_auth["value"]))
+                and _quote_contains_value(q_excerpt[:280], float(end_auth["value"]))
+                and _quote_contains_value(q_excerpt[:280], float(prev_auth["value"]))
+            )
+            if not both_quotes_ok:
+                return _make_item(
+                    "MISSING_EVIDENCE",
+                    expected_value=round(expected_q, 6),
+                    disclosed_value=round(expected_q, 6),
+                    disclosed_unit_scale=model_scale,
+                    check_type="derived_quarter_diff",
+                    source=cite_str,
+                    quote=q_excerpt,
+                    reason=(
+                        f"缺证据：累计拆单季原文摘录缺失或未包含被比较的披露数值，"
+                        f"不判为 POSSIBLE_MISMATCH（参考值 {expected_q:,.2f}，模型值 {model_val:,.2f}）"
                     ),
                 )
             unit_ratio = _is_power_of_ten_mismatch(model_val, expected_q)
@@ -3095,9 +3231,10 @@ def _verify_one_cell(
 
     # 7. Primary cited source text fact found
     assert primary_hit is not None
-    expected = float(primary_hit["value"]) * (float(primary_hit["unit_scale"]) / model_scale)
+    disclosed_val = float(primary_hit["value"])
+    expected = disclosed_val * (float(primary_hit["unit_scale"]) / model_scale)
     tol = _unit_tolerance(model_scale, expected, per_share=per_share)
-    quote_txt = str(primary_hit.get("quote") or "")
+    quote_txt = _window_quote_around_value(str(primary_hit.get("quote") or ""), disclosed_val, max_chars=280)
     sec_note = ""
     check_kind = "citation_direct"
     src_label = str(primary_hit["citation"])
@@ -3114,7 +3251,7 @@ def _verify_one_cell(
         return _make_item(
             "MATCH",
             expected_value=round(expected, 6),
-            disclosed_value=float(primary_hit["value"]),
+            disclosed_value=disclosed_val,
             disclosed_unit_scale=float(primary_hit["unit_scale"]),
             check_type=check_kind,
             source=src_label,
@@ -3122,12 +3259,27 @@ def _verify_one_cell(
             reason=f"与出处原文一致：原文折算值 {expected:,.2f}，模型值 {model_val:,.2f}（出处：{src_label}）{sec_note}",
         )
 
+    if not _quote_contains_value(quote_txt, disclosed_val):
+        return _make_item(
+            "MISSING_EVIDENCE",
+            expected_value=round(expected, 6),
+            disclosed_value=disclosed_val,
+            disclosed_unit_scale=float(primary_hit["unit_scale"]),
+            check_type=check_kind,
+            source=src_label,
+            quote=quote_txt,
+            reason=(
+                f"缺证据：原文摘录缺失或未包含被比较的披露数值（{disclosed_val:g}），"
+                f"不判为 POSSIBLE_MISMATCH（出处：{src_label}）{sec_note}"
+            ),
+        )
+
     unit_ratio = _is_power_of_ten_mismatch(model_val, expected)
     if unit_ratio is not None:
         return _make_item(
             "POSSIBLE_MISMATCH",
             expected_value=round(expected, 6),
-            disclosed_value=float(primary_hit["value"]),
+            disclosed_value=disclosed_val,
             disclosed_unit_scale=float(primary_hit["unit_scale"]),
             mismatch_type="unit_mismatch",
             check_type=check_kind,
@@ -3141,7 +3293,7 @@ def _verify_one_cell(
     return _make_item(
         "POSSIBLE_MISMATCH",
         expected_value=round(expected, 6),
-        disclosed_value=float(primary_hit["value"]),
+        disclosed_value=disclosed_val,
         disclosed_unit_scale=float(primary_hit["unit_scale"]),
         mismatch_type="value_mismatch",
         check_type=check_kind,
@@ -3266,14 +3418,20 @@ def _render_audit_md(report: dict[str, Any]) -> str:
         lines.append(f"- **未识别期间列（已跳过核验）**：{', '.join(report['unrecognized_columns'])}")
     if report.get("skipped_reconciliation_rows"):
         lines.append(f"- **重叠期对账行（已跳过逐格核验）**：{', '.join(report['skipped_reconciliation_rows'])}")
+    items = report.get("items") or []
+    pm_items = [it for it in items if isinstance(it, Mapping) and it.get("verdict") == "POSSIBLE_MISMATCH"]
+    if pm_items:
+        lines.extend(["", "## 待核对差异明细（POSSIBLE_MISMATCH）"])
+        for it in pm_items:
+            lines.append(f"- {_format_possible_mismatch_line(it)}")
     lines.extend(
         [
             "",
+            "## 完整核验明细",
             "| 工作表与单元格 | 期间 | 行项 | 模型值 | 原文折算值 | 核验结论 | 所标出处 | 原文摘录与说明 |",
             "|---|---|---|---:|---:|---|---|---|",
         ]
     )
-    items = report.get("items") or []
     if not items:
         lines.append("| - | - | 无待核验历史实数格 | - | - | MISSING_EVIDENCE | - | 本轮未检测到需核验的历史实数格 |")
     else:

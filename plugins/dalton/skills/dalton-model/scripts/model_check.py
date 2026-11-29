@@ -4333,6 +4333,15 @@ def update_p1_ledger(
                 }
                 if isinstance(review_attached_files, list) and review_attached_files:
                     rev_ev["attached_files"] = list(review_attached_files)
+                    for att in review_attached_files:
+                        if (
+                            isinstance(att, dict)
+                            and Path(str(att.get("path") or "")).name.lower() == "model-review-pack.md"
+                        ):
+                            inj_sha = str(att.get("injected_sha256") or "").strip().lower()
+                            if att.get("exists") and _SHA64_RE.match(inj_sha):
+                                rev_ev["injected_review_pack_sha256"] = inj_sha
+                            break
                 evidence["review"] = rev_ev
                 if "review" in f_stages:
                     f_stages.remove("review")
@@ -4555,26 +4564,68 @@ def write_fallback_ledger(
         else ((existing or {}).get("enabled_stages") or [])
     )
     eff_enabled = list(dict.fromkeys(["check", "consensus", *raw_fb_en]))
-    prior_ev = (
-        (existing.get("rounds")[-1].get("evidence") if isinstance(existing.get("rounds"), list) and existing.get("rounds") and isinstance(existing.get("rounds")[-1], dict) else {})
+    prior_last_round = (
+        existing.get("rounds")[-1]
         if isinstance(existing, dict)
+        and isinstance(existing.get("rounds"), list)
+        and existing.get("rounds")
+        and isinstance(existing.get("rounds")[-1], dict)
         else {}
     )
-    if not isinstance(prior_ev, dict):
-        prior_ev = {}
-    for p1_st in ("audit", "review"):
-        if p1_st not in eff_enabled or p1_st in f_stages:
-            continue
-        prev_st_ev = prior_ev.get(p1_st)
-        prev_sha = (
-            str(prev_st_ev.get("model_sha256") or "").strip().lower()
-            if isinstance(prev_st_ev, dict)
+    prior_ev = prior_last_round.get("evidence") if isinstance(prior_last_round.get("evidence"), dict) else {}
+    prior_round_sha = str(prior_last_round.get("model_sha256") or "").strip().lower()
+    audit_possible_mismatch_items: list[str] = []
+
+    if "audit" in eff_enabled and "audit" not in f_stages:
+        audit_json_p = dump_dir / "model-audit.json"
+        audit_md_p = dump_dir / "model-audit.md"
+        disk_aud = (
+            _validate_audit_report_on_disk(dump_dir, expected_sha=cand_sha)
+            if cand_sha
+            else {"ok": False}
+        )
+        if disk_aud.get("ok") and disk_aud.get("counts") is not None:
+            evidence["audit"] = {
+                "path": _rel_or_str(audit_json_p, ws),
+                "md_path": _rel_or_str(audit_md_p, ws),
+                "evidence_model_sha256": str(disk_aud["model_sha256"]),
+                "counts": dict(disk_aud["counts"]),
+                "hint_only": True,
+            }
+            audit_possible_mismatch_items = list(disk_aud.get("possible_mismatch_items") or [])
+        else:
+            prev_aud = prior_ev.get("audit")
+            prev_aud_sha = (
+                str(prev_aud.get("evidence_model_sha256") or "").strip().lower()
+                if isinstance(prev_aud, dict)
+                else ""
+            )
+            disk_aud_prev = (
+                _validate_audit_report_on_disk(dump_dir, expected_sha=prev_aud_sha)
+                if (cand_sha and prior_round_sha == cand_sha.lower() and prev_aud_sha)
+                else {"ok": False}
+            )
+            if disk_aud_prev.get("ok") and disk_aud_prev.get("counts") is not None:
+                preserved_aud = dict(prev_aud)
+                preserved_aud["evidence_model_sha256"] = str(disk_aud_prev["model_sha256"])
+                preserved_aud["counts"] = dict(disk_aud_prev["counts"])
+                preserved_aud["hint_only"] = True
+                evidence["audit"] = preserved_aud
+                audit_possible_mismatch_items = list(disk_aud_prev.get("possible_mismatch_items") or [])
+            else:
+                f_stages.append("audit")
+
+    if "review" in eff_enabled and "review" not in f_stages:
+        prev_rev = prior_ev.get("review")
+        prev_rev_sha = (
+            str(prev_rev.get("evidence_model_sha256") or "").strip().lower()
+            if isinstance(prev_rev, dict)
             else ""
         )
-        if cand_sha and prev_sha == cand_sha.lower():
-            evidence[p1_st] = dict(prev_st_ev)
+        if cand_sha and prev_rev_sha == cand_sha.lower():
+            evidence["review"] = dict(prev_rev)
         else:
-            f_stages.append(p1_st)
+            f_stages.append("review")
 
     round_entry = {
         "round_index": len(rounds) + 1,
@@ -4606,13 +4657,37 @@ def write_fallback_ledger(
             "actionable",
             f"full-coverage ({eff_mode}) missing required worksheets per model-spec.md: {', '.join(missing_required_sheets)}",
         )
+    preserved_rev = evidence.get("review")
+    if isinstance(preserved_rev, dict):
+        for mf in preserved_rev.get("must_fix") or ():
+            mf_s = str(mf or "").strip()
+            if mf_s:
+                _add_finding(fallback_findings, "REVIEW", "actionable", mf_s)
+    existing_rem_lines: list[str] = []
+    if cand_sha and prior_round_sha == cand_sha.lower() and rem_path.is_file():
+        for ln in rem_path.read_text(encoding="utf-8").splitlines():
+            if (
+                ln.startswith("> - ")
+                and "[阶段降级记录]" not in ln
+                and "[补充说明]" not in ln
+                and "[不可读错误]" not in ln
+                and "[公式重算提示]" not in ln
+                and "[AUDIT" not in ln
+                and "[历史数字核验" not in ln
+                and "[REVIEW" not in ln
+                and (not missing_required_sheets or "[C01 " not in ln)
+            ):
+                existing_rem_lines.append(ln)
     rem_text = _render_remaining_issues_md(
         fallback_findings,
         f_stages,
         cand_sha,
+        audit_possible_mismatches=audit_possible_mismatch_items,
         needs_excel_recalc_note=needs_excel_recalc_fb,
         full_calc_on_load=needs_excel_recalc_fb,
     )
+    if existing_rem_lines:
+        rem_text = rem_text.rstrip() + "\n" + "\n".join(existing_rem_lines) + "\n"
     if reason:
         rem_text += f"> - `[补充说明]` {reason}\n"
     if not ok_read:
@@ -4641,6 +4716,11 @@ def write_fallback_ledger(
         "final_model_sha256": cand_sha if ok_read else None,
         "remaining_issues_path": _rel_or_str(rem_path, ws),
     }
+    if isinstance(preserved_rev, dict):
+        for rk in ("review_mode", "review_note", "modeling_model", "reviewer_model"):
+            rv = preserved_rev.get(rk) or (existing or {}).get(rk)
+            if rv:
+                ledger[rk] = rv
     ledger_path.write_text(json.dumps(ledger, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     return {
@@ -4925,10 +5005,66 @@ def verify_done(
                             errors.append(
                                 f"final_status={final_status!r} conflicts with POSSIBLE_MISMATCH={a_counts['POSSIBLE_MISMATCH']} (must surface in remaining-issues.md)"
                             )
-                        elif "POSSIBLE_MISMATCH" not in rem_text:
-                            errors.append(
-                                "model-audit.json has POSSIBLE_MISMATCH items not surfaced in remaining-issues.md"
-                            )
+                        else:
+                            rem_lines = rem_text.splitlines()
+                            pm_raw_items = [
+                                it
+                                for it in ((disk_aud.get("doc") or {}).get("items") or ())
+                                if isinstance(it, dict) and str(it.get("verdict") or "").strip() == "POSSIBLE_MISMATCH"
+                            ]
+                            for pm_it in pm_raw_items:
+                                cell_ref = f"{pm_it.get('sheet')}!{pm_it.get('cell')}"
+                                cite_s = str(pm_it.get("citation_note") or pm_it.get("source") or "").strip()
+                                mod_v = pm_it.get("model_value")
+                                exp_v = pm_it.get("expected_value")
+                                quote_s = str(pm_it.get("quote") or "").strip().replace("\n", " ")
+                                if not cite_s or cite_s in ("none", "未标出处"):
+                                    errors.append(
+                                        f"POSSIBLE_MISMATCH for {cell_ref} missing cited source in model-audit.json"
+                                    )
+                                if not (isinstance(mod_v, (int, float)) and not isinstance(mod_v, bool)):
+                                    errors.append(
+                                        f"POSSIBLE_MISMATCH for {cell_ref} missing numeric model_value in model-audit.json"
+                                    )
+                                if not (isinstance(exp_v, (int, float)) and not isinstance(exp_v, bool)):
+                                    errors.append(
+                                        f"POSSIBLE_MISMATCH for {cell_ref} missing numeric expected_value in model-audit.json"
+                                    )
+                                if not quote_s:
+                                    errors.append(
+                                        f"POSSIBLE_MISMATCH for {cell_ref} missing source excerpt quote in model-audit.json"
+                                    )
+                                matched_lines = [
+                                    ln for ln in rem_lines if "POSSIBLE_MISMATCH" in ln and cell_ref in ln
+                                ]
+                                if not matched_lines:
+                                    errors.append(
+                                        f"remaining-issues.md missing POSSIBLE_MISMATCH entry for {cell_ref}"
+                                    )
+                                    continue
+                                line_blob = "\n".join(matched_lines)
+                                if cite_s and cite_s not in line_blob:
+                                    errors.append(
+                                        f"remaining-issues.md POSSIBLE_MISMATCH for {cell_ref} missing cited source ({cite_s})"
+                                    )
+                                if isinstance(mod_v, (int, float)) and not isinstance(mod_v, bool):
+                                    mod_fmt = f"{float(mod_v):,.2f}"
+                                    if mod_fmt not in line_blob and str(mod_v) not in line_blob:
+                                        errors.append(
+                                            f"remaining-issues.md POSSIBLE_MISMATCH for {cell_ref} missing model value ({mod_fmt})"
+                                        )
+                                if isinstance(exp_v, (int, float)) and not isinstance(exp_v, bool):
+                                    exp_fmt = f"{float(exp_v):,.2f}"
+                                    if exp_fmt not in line_blob and str(exp_v) not in line_blob:
+                                        errors.append(
+                                            f"remaining-issues.md POSSIBLE_MISMATCH for {cell_ref} missing source value ({exp_fmt})"
+                                        )
+                                if quote_s:
+                                    q_trunc = (quote_s[:177] + "...") if len(quote_s) > 180 else quote_s
+                                    if "原文摘录：" not in line_blob or (q_trunc not in line_blob and quote_s not in line_blob):
+                                        errors.append(
+                                            f"remaining-issues.md POSSIBLE_MISMATCH for {cell_ref} missing source excerpt"
+                                        )
                     # Direct adjacent-round version chaining (NEVER trusts ledger flags):
                     # Either matches final_model_sha256 directly, OR walks every adjacent pair
                     # of rounds back to an anchor round directly audited with model_sha256 == a_sha,
@@ -5056,16 +5192,34 @@ def verify_done(
                         errors.append(
                             f"model-review-pack.md file digest ({live_rp_sha[:12]}) != ledger review_pack_sha256 ({recorded_rp_sha[:12]})"
                         )
-                    for att in ev_rev.get("attached_files") or ():
-                        if not isinstance(att, dict):
-                            continue
-                        att_p = str(att.get("path") or "").strip()
-                        att_sha = str(att.get("sha256") or "").strip().lower()
-                        if att_p and att_sha and att.get("exists") and Path(att_p).name.lower() == "model-review-pack.md":
-                            if live_rp_sha != att_sha:
-                                errors.append(
-                                    f"model-review-pack.md file digest ({live_rp_sha[:12]}) != injected attachment digest ({att_sha[:12]})"
-                                )
+                    att_list = ev_rev.get("attached_files")
+                    rp_att = None
+                    if isinstance(att_list, list):
+                        for att in att_list:
+                            if not isinstance(att, dict):
+                                continue
+                            att_p = str(att.get("path") or "").strip()
+                            if att_p and Path(att_p).name.lower() == "model-review-pack.md":
+                                rp_att = att
+                                break
+                    if rp_att is None:
+                        errors.append(
+                            "completed stage 'review' missing injected attachment record for model-review-pack.md"
+                        )
+                    elif not rp_att.get("exists"):
+                        errors.append(
+                            f"completed stage 'review' failed to read model-review-pack.md at injection (status={rp_att.get('status')!r})"
+                        )
+                    else:
+                        att_inj_sha = str(rp_att.get("injected_sha256") or "").strip().lower()
+                        if not _SHA64_RE.match(att_inj_sha):
+                            errors.append(
+                                "completed stage 'review' missing valid 64-hex injected_sha256 for model-review-pack.md"
+                            )
+                        elif live_rp_sha != att_inj_sha:
+                            errors.append(
+                                f"model-review-pack.md file digest ({live_rp_sha[:12]}) != injected_sha256 ({att_inj_sha[:12]})"
+                            )
                 ev_r_sha = str(ev_rev.get("evidence_model_sha256") or "").strip().lower()
                 if not ev_r_sha:
                     errors.append("completed stage 'review' missing evidence_model_sha256 in ledger")

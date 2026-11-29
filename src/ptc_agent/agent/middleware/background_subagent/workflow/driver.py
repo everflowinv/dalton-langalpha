@@ -6,6 +6,7 @@ import asyncio
 import hashlib  # DALTON-HOOK(workflow-attach-files)
 import json
 import posixpath  # DALTON-HOOK(workflow-attach-files)
+import re  # DALTON-HOOK(workflow-attach-files)
 import time
 from collections.abc import Coroutine
 from dataclasses import dataclass, field
@@ -232,22 +233,243 @@ class _ChildRun:
 
 
 # DALTON-HOOK(workflow-attach-files): read-only workspace attachment loader
-# with deterministic budget enforcement and 70%/30% head/tail truncation.
+# with deterministic budget enforcement, diff-detail section preservation, and
+# 70%/30% head/tail fallback truncation for non-diff attachments.
 _ATTACH_RETRY_RESERVE_CHARS = 2000
+_DIFF_SECTION_HEADING_RE = re.compile(
+    r"(?:差异明细|POSSIBLE_MISMATCH|待核对差异|超阈值差异|核心指标对比)",
+    re.IGNORECASE,
+)
+_MD_SUBHEADING_RE = re.compile(r"^#{2,4}\s+(.+)$")
+_AUDIT_SUMMARY_LINE_RE = re.compile(r"^\s*[-*]\s*\*\*核验汇总\*\*")
+_MD_TABLE_SEP_LINE_RE = re.compile(r"^\s*\|[\s|:\-—–]+\|\s*$")
 
 
-def _truncate_attachment_body(path: str, content: str, quota: int) -> tuple[str, bool]:
-    """Keep 70% head + 30% tail within ``quota`` chars, inserting explicit truncation notice."""
+def _split_diff_attachment(content: str) -> dict[str, Any] | None:
+    """Identify protected diff-detail sections or ``POSSIBLE_MISMATCH`` rows in an attachment."""
+    lines = content.splitlines(keepends=True)
+    if not lines:
+        return None
+
+    # Mode 1: explicit Markdown subsections (## / ### / ####) where at least one is a diff-detail section
+    preamble_lines: list[str] = []
+    sections: list[dict[str, Any]] = []
+    cur_sec: dict[str, Any] | None = None
+    for ln in lines:
+        m = _MD_SUBHEADING_RE.match(ln.strip())
+        if m:
+            if cur_sec is not None:
+                sections.append(cur_sec)
+            title = m.group(1).strip()
+            cur_sec = {
+                "title": title,
+                "heading": ln.strip(),
+                "lines": [ln],
+                "is_diff": bool(_DIFF_SECTION_HEADING_RE.search(title)),
+            }
+        elif cur_sec is not None:
+            cur_sec["lines"].append(ln)
+        else:
+            preamble_lines.append(ln)
+    if cur_sec is not None:
+        sections.append(cur_sec)
+
+    if any(s["is_diff"] for s in sections):
+        preamble = "".join(preamble_lines)
+        for s in sections:
+            s["text"] = "".join(s["lines"])
+        # Also protect any standalone POSSIBLE_MISMATCH lines inside non-diff sections if not already covered
+        diff_text_combined = "".join(s["text"] for s in sections if s["is_diff"])
+        extra_pm_lines: list[str] = []
+        for s in sections:
+            if s["is_diff"]:
+                continue
+            for ln in s["lines"][1:]:
+                if (
+                    "POSSIBLE_MISMATCH" in ln
+                    and not _AUDIT_SUMMARY_LINE_RE.match(ln)
+                    and ln.strip()
+                    and ln.strip() not in diff_text_combined
+                ):
+                    extra_pm_lines.append(ln)
+        return {
+            "mode": "sections",
+            "preamble": preamble,
+            "sections": sections,
+            "extra_pm_lines": extra_pm_lines,
+        }
+
+    # Mode 2: no dedicated diff heading, but body contains POSSIBLE_MISMATCH table rows or list items
+    pm_indices = [
+        idx
+        for idx, ln in enumerate(lines)
+        if "POSSIBLE_MISMATCH" in ln and not _AUDIT_SUMMARY_LINE_RE.match(ln)
+    ]
+    if not pm_indices:
+        return None
+
+    # Locate header block: everything up to table header + separator (if present before first PM row),
+    # or leading non-data header lines before the first table/bullet body row.
+    header_end = 0
+    for idx, ln in enumerate(lines):
+        if _MD_TABLE_SEP_LINE_RE.match(ln):
+            header_end = idx + 1
+            break
+    if header_end == 0:
+        first_pm = pm_indices[0]
+        for idx in range(first_pm):
+            if lines[idx].lstrip().startswith(("#", "- **", "* **")) or not lines[idx].strip():
+                header_end = idx + 1
+            else:
+                break
+
+    header_lines = lines[:header_end]
+    body_lines = lines[header_end:]
+    pm_set = {i - header_end for i in pm_indices if i >= header_end}
+    if not pm_set:
+        return None
+    return {
+        "mode": "rows",
+        "header": "".join(header_lines),
+        "body_lines": body_lines,
+        "pm_indices": sorted(pm_set),
+    }
+
+
+def _protected_attachment_min_chars(path: str, content: str) -> int:
+    """Minimum character reservation needed to preserve complete diff-detail content and notice."""
+    spec = _split_diff_attachment(content)
+    if spec is None:
+        return 0
+    notice_pad = len(path) + 220
+    if spec["mode"] == "sections":
+        diff_len = sum(len(s["text"]) for s in spec["sections"] if s["is_diff"])
+        extra_len = sum(len(ln) for ln in spec["extra_pm_lines"])
+        return min(len(content), len(spec["preamble"]) + diff_len + extra_len + notice_pad)
+    pm_len = sum(len(spec["body_lines"][i]) for i in spec["pm_indices"])
+    return min(len(content), len(spec["header"]) + pm_len + notice_pad)
+
+
+def _truncate_attachment_body(
+    path: str, content: str, quota: int
+) -> tuple[str, bool, list[str], bool]:
+    """Truncate ``content`` within ``quota`` chars.
+
+    When diff-detail sections or ``POSSIBLE_MISMATCH`` rows are present, preserves them
+    completely and truncates ONLY other paragraphs/rows with an explicit notice naming
+    the truncated parts. Otherwise keeps 70% head + 30% tail.
+
+    Returns ``(body_text, was_truncated, truncated_sections, diff_details_preserved)``.
+    """
     orig_len = len(content)
+    spec = _split_diff_attachment(content)
     if orig_len <= quota:
-        return content, False
+        return content, False, [], bool(spec is not None)
+
+    if spec is not None and spec["mode"] == "sections":
+        preamble = spec["preamble"]
+        sections = spec["sections"]
+        extra_pm_block = "".join(spec["extra_pm_lines"])
+        diff_len = sum(len(s["text"]) for s in sections if s["is_diff"]) + len(extra_pm_block)
+
+        def _notice_for(trunc_names: list[str], omitted_chars: int) -> str:
+            names_str = "、".join(trunc_names) if trunc_names else "其余非差异段落"
+            return (
+                f"\n...[附件 {path} 已按 max_prompt_chars 截断：差异明细段已完整保留；"
+                f"被截断部分：{names_str}（原长 {orig_len} 字符，省略 {max(0, omitted_chars)} 字符）]...\n"
+            )
+
+        all_other_names = [s["title"] for s in sections if not s["is_diff"]]
+        probe_notice = _notice_for(all_other_names, orig_len)
+        eff_preamble = preamble
+        if len(eff_preamble) + diff_len + len(probe_notice) > quota:
+            # Keep diff sections intact first; trim preamble only if needed
+            pre_cap = max(0, quota - diff_len - len(probe_notice))
+            eff_preamble = preamble[:pre_cap]
+
+        if diff_len + len(probe_notice) <= quota:
+            other_budget = max(0, quota - len(eff_preamble) - diff_len - len(probe_notice))
+            out_parts: list[str] = [eff_preamble] if eff_preamble else []
+            truncated_names: list[str] = []
+            used_other = 0
+            for s in sections:
+                if s["is_diff"]:
+                    out_parts.append(s["text"])
+                    continue
+                stxt = s["text"]
+                rem = other_budget - used_other
+                if len(stxt) <= rem:
+                    out_parts.append(stxt)
+                    used_other += len(stxt)
+                else:
+                    truncated_names.append(s["title"])
+                    if rem > len(s["heading"]) + 16:
+                        out_parts.append(stxt[:rem])
+                        used_other += rem
+            if extra_pm_block:
+                out_parts.append(extra_pm_block)
+            if not truncated_names and len(eff_preamble) < len(preamble):
+                truncated_names.append("报告头摘要")
+            kept_body_len = sum(len(p) for p in out_parts)
+            notice = _notice_for(truncated_names, orig_len - kept_body_len)
+            final_text = "".join(out_parts) + notice
+            # Trim non-diff portion if exact notice length slightly exceeded quota
+            if len(final_text) > quota and truncated_names:
+                out_strict: list[str] = [eff_preamble] if eff_preamble else []
+                for s in sections:
+                    if s["is_diff"]:
+                        out_strict.append(s["text"])
+                if extra_pm_block:
+                    out_strict.append(extra_pm_block)
+                notice = _notice_for(all_other_names, orig_len - sum(len(p) for p in out_strict))
+                final_text = "".join(out_strict) + notice
+                truncated_names = all_other_names or truncated_names
+            return final_text, True, truncated_names, True
+
+    if spec is not None and spec["mode"] == "rows":
+        header = spec["header"]
+        body_lines = spec["body_lines"]
+        pm_idx_set = set(spec["pm_indices"])
+        pm_lines = [body_lines[i] for i in spec["pm_indices"]]
+        pm_text = "".join(pm_lines)
+        other_lines = [ln for idx, ln in enumerate(body_lines) if idx not in pm_idx_set]
+        n_diff = len(pm_lines)
+
+        def _rows_notice(omitted_rows: int, omitted_chars: int) -> str:
+            return (
+                f"\n...[附件 {path} 已按 max_prompt_chars 截断：差异明细段（POSSIBLE_MISMATCH，共 {n_diff} 条）已完整保留；"
+                f"被截断部分：其余非差异明细行（省略 {max(0, omitted_rows)} 行 / {max(0, omitted_chars)} 字符）]...\n"
+            )
+
+        probe_notice = _rows_notice(len(other_lines), orig_len)
+        eff_header = header
+        if len(eff_header) + len(pm_text) + len(probe_notice) > quota:
+            hdr_cap = max(0, quota - len(pm_text) - len(probe_notice))
+            eff_header = header[:hdr_cap]
+
+        if len(pm_text) + len(probe_notice) <= quota:
+            other_budget = max(0, quota - len(eff_header) - len(pm_text) - len(probe_notice))
+            kept_other: list[str] = []
+            used_other = 0
+            for ln in other_lines:
+                if used_other + len(ln) <= other_budget:
+                    kept_other.append(ln)
+                    used_other += len(ln)
+                else:
+                    break
+            omitted_rows = len(other_lines) - len(kept_other)
+            kept_len = len(eff_header) + len(pm_text) + used_other
+            notice = _rows_notice(omitted_rows, orig_len - kept_len)
+            final_text = f"{eff_header}{pm_text}{''.join(kept_other)}{notice}"
+            return final_text, True, ["其余非差异明细行"], True
+
     notice_template = (
         f"\n...[附件 {path} 已按 max_prompt_chars 截断：原长 {orig_len} 字符，已省略中间 {{omitted}} 字符]...\n"
     )
     probe_notice = notice_template.format(omitted=orig_len)
     if quota <= len(probe_notice) + 2:
         short_notice = f"[附件 {path} 已按 max_prompt_chars 截断：原长 {orig_len} 字符]"
-        return short_notice[: max(0, quota)], True
+        return short_notice[: max(0, quota)], True, ["全文"], False
     keep_total = max(0, quota - len(probe_notice))
     head_len = int(keep_total * 0.7)
     tail_len = max(0, keep_total - head_len)
@@ -265,7 +487,7 @@ def _truncate_attachment_body(path: str, content: str, quota: int) -> tuple[str,
         notice = notice_template.format(omitted=omitted)
     head = content[:head_len] if head_len > 0 else ""
     tail = content[-tail_len:] if tail_len > 0 else ""
-    return f"{head}{notice}{tail}", True
+    return f"{head}{notice}{tail}", True, ["中间段落"], False
 
 
 async def _inject_attached_files(
@@ -346,6 +568,7 @@ async def _inject_attached_files(
                 "sha256": sha,
                 "text": text,
                 "original_chars": len(text),
+                "protected_chars": _protected_attachment_min_chars(path, text),
                 "priority": 0 if is_review_pack else 1,
             }
         )
@@ -399,34 +622,48 @@ async def _inject_attached_files(
 
     allocations: dict[int, int] = {}
     remaining_budget = content_budget
-    remaining_count = len(ordered_indices)
     # First pass: model-review-pack.md keeps full content if it fits within budget
-    # (leaving at least a minimal slice for other files when multiple exist).
+    # while leaving room for other files' protected diff-detail blocks + minimal slice.
     unresolved: list[int] = []
     for idx in ordered_indices:
         orig_len = loaded[idx]["original_chars"]
         if loaded[idx]["priority"] == 0:
-            min_other = 400 * max(0, remaining_count - 1)
-            pack_cap = max(0, remaining_budget - min_other)
+            other_floor = sum(
+                max(400, loaded[j].get("protected_chars", 0))
+                for j in ordered_indices
+                if j != idx and j not in allocations
+            )
+            pack_cap = max(0, remaining_budget - other_floor)
             if orig_len <= pack_cap:
                 allocations[idx] = orig_len
                 remaining_budget -= orig_len
-                remaining_count -= 1
                 continue
         unresolved.append(idx)
 
-    # Second pass: water-filling for remaining files (shorter files preserved verbatim first)
-    unresolved.sort(key=lambda i: (loaded[i]["original_chars"], i))
+    # Second pass: reserve floors for files carrying protected diff-detail sections
+    # (e.g., POSSIBLE_MISMATCH entries in model-audit.md) so diff details are injected in full.
+    floors: dict[int, int] = {}
+    for idx in unresolved:
+        pmin = min(loaded[idx]["original_chars"], int(loaded[idx].get("protected_chars", 0)))
+        if pmin > 0:
+            grant = min(pmin, remaining_budget)
+            floors[idx] = grant
+            remaining_budget -= grant
+        else:
+            floors[idx] = 0
+
+    # Third pass: water-filling extra budget across unresolved files (shorter remaining need first)
+    unresolved.sort(key=lambda i: (loaded[i]["original_chars"] - floors[i], i))
     for pos, idx in enumerate(unresolved):
         left = len(unresolved) - pos
-        fair_share = remaining_budget // max(1, left)
-        orig_len = loaded[idx]["original_chars"]
-        if orig_len <= fair_share:
-            allocations[idx] = orig_len
-            remaining_budget -= orig_len
+        fair_extra = remaining_budget // max(1, left)
+        need_extra = max(0, loaded[idx]["original_chars"] - floors[idx])
+        if need_extra <= fair_extra:
+            allocations[idx] = floors[idx] + need_extra
+            remaining_budget -= need_extra
         else:
-            allocations[idx] = fair_share
-            remaining_budget -= fair_share
+            allocations[idx] = floors[idx] + fair_extra
+            remaining_budget -= fair_extra
 
     rendered_blocks: list[str] = []
     meta_out: list[dict[str, Any]] = []
@@ -447,22 +684,25 @@ async def _inject_attached_files(
             )
             continue
         quota = allocations.get(i, 0)
-        body_text, was_truncated = _truncate_attachment_body(
+        body_text, was_truncated, truncated_sections, diff_preserved = _truncate_attachment_body(
             entry["path"], entry["text"], quota
         )
         rendered_blocks.append(_wrap(entry, body_text))
-        meta_out.append(
-            {
-                "path": entry["path"],
-                "sha256": entry["sha256"],
-                "injected_sha256": hashlib.sha256(body_text.encode("utf-8")).hexdigest(),
-                "exists": True,
-                "status": "ok",
-                "truncated": was_truncated,
-                "original_chars": entry["original_chars"],
-                "included_chars": len(body_text),
-            }
-        )
+        meta_item: dict[str, Any] = {
+            "path": entry["path"],
+            "sha256": entry["sha256"],
+            "injected_sha256": hashlib.sha256(body_text.encode("utf-8")).hexdigest(),
+            "exists": True,
+            "status": "ok",
+            "truncated": was_truncated,
+            "original_chars": entry["original_chars"],
+            "included_chars": len(body_text),
+        }
+        if truncated_sections:
+            meta_item["truncated_sections"] = truncated_sections
+        if entry.get("protected_chars", 0) > 0:
+            meta_item["diff_details_preserved"] = diff_preserved
+        meta_out.append(meta_item)
 
     joined_blocks = "\n\n".join(rendered_blocks)
     return f"{raw_prompt}\n\n{joined_blocks}", meta_out
@@ -1110,17 +1350,15 @@ class WorkflowDriver:
         from src.dalton.workflows.modeling_probe import probe_model_candidate
 
         raw_spec = dict(spec or {})
-        if (
-            raw_spec.get("action") == "update_p1"
-            and self._latest_model_reviewer_meta is not None
-        ):
+        if raw_spec.get("action") == "update_p1":
             # DALTON-HOOK(subagent-cross-family-reviewer): stamp the actual runtime
             # writer and reviewer models and injected attachment digests onto update_p1.
-            live_rm = self._latest_model_reviewer_meta
-            raw_spec["modeling_model"] = live_rm.get("modeling_model")
-            raw_spec["reviewer_model"] = live_rm.get("reviewer_model")
-            raw_spec["review_mode"] = live_rm.get("review_mode")
-            raw_spec["review_note"] = live_rm.get("review_note")
+            if self._latest_model_reviewer_meta is not None:
+                live_rm = self._latest_model_reviewer_meta
+                raw_spec["modeling_model"] = live_rm.get("modeling_model")
+                raw_spec["reviewer_model"] = live_rm.get("reviewer_model")
+                raw_spec["review_mode"] = live_rm.get("review_mode")
+                raw_spec["review_note"] = live_rm.get("review_note")
             if self._latest_review_attached_files:
                 raw_spec["review_attached_files"] = list(self._latest_review_attached_files)
         if raw_spec.get("require_receipt", True) or raw_spec.get("ledger_path"):

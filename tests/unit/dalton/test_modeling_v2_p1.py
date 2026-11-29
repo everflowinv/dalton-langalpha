@@ -777,6 +777,8 @@ async def test_p1_workflow_audit_fail_fixed_in_one_round_and_first_audit_timeout
         enabled_stages=["check", "consensus", "audit", "review"],
     )
     # Stage 4 timed out (model-audit.json never created!), Stage 5 passed in single-family core mode
+    rp_b = rdir_b / "model_dump" / "model-review-pack.md"
+    rp_b_sha = hashlib.sha256(rp_b.read_bytes()).hexdigest()
     upd = model_check.update_p1_ledger(
         workspace_dir=ws_b,
         ticker="PDD",
@@ -787,6 +789,16 @@ async def test_p1_workflow_audit_fail_fixed_in_one_round_and_first_audit_timeout
         review_result={"verdict": "pass", "summary": "ok", "must_fix": [], "notes": ["缺证据：数字核验超时"]},
         review_mode="same_family_fallback",
         review_note="未能异族审查（核心安装仅单一模型家族可用）",
+        review_attached_files=[
+            {
+                "path": f"{r_rel}/model_dump/model-review-pack.md",
+                "sha256": rp_b_sha,
+                "injected_sha256": rp_b_sha,
+                "exists": True,
+                "status": "ok",
+                "truncated": False,
+            }
+        ],
         run_id="run-audit-timeout",
     )
     assert upd["final_status"] == "delivered_with_open_issues"
@@ -3889,7 +3901,15 @@ async def test_p1_r4_hint_only_possible_mismatch_no_remodel_in_remaining_and_rev
     backend = _make_backend_autospec(ws)
     host = create_autospec(WorkflowHost, instance=True)
     host.allow_modeling_host_calls = True
-    host.probe_model_candidate = lambda spec: probe_model_candidate(backend, spec)
+    latest_rev_att: list[dict[str, Any]] = []
+
+    async def _probe_hint(spec: dict[str, Any]) -> Any:
+        raw = dict(spec or {})
+        if raw.get("action") == "update_p1" and latest_rev_att:
+            raw["review_attached_files"] = list(latest_rev_att)
+        return await probe_model_candidate(backend, raw)
+
+    host.probe_model_candidate = _probe_hint
     host.phase.side_effect = lambda _t: None
     host.log.side_effect = lambda _m: None
 
@@ -4026,6 +4046,21 @@ async def test_p1_r4_hint_only_possible_mismatch_no_remodel_in_remaining_and_rev
             }
         if lbl == "模型独立审查":
             reviewer_attach.extend(opts.get("attachFiles") or [])
+            latest_rev_att.clear()
+            for ap in opts.get("attachFiles") or []:
+                ap_p = ws / ap
+                if ap_p.is_file():
+                    ap_sha = hashlib.sha256(ap_p.read_bytes()).hexdigest()
+                    latest_rev_att.append(
+                        {
+                            "path": ap,
+                            "sha256": ap_sha,
+                            "injected_sha256": ap_sha,
+                            "exists": True,
+                            "status": "ok",
+                            "truncated": False,
+                        }
+                    )
             return {
                 "verdict": "pass",
                 "summary": "结构与假设无问题，历史数字待人工核对",
@@ -4840,3 +4875,645 @@ def test_p1_r4_adjacent_uncached_formula_exact_float_full_sha_eps_bypass_p0_head
     )
     assert proc.returncode != 0  # Missing required --expected-run-id rejected by argparse!
     assert tmp_c.exists()
+
+
+# ---------------------------------------------------------------------------
+# Round-5 targeted tests (final convergence: 4 items)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_r5_item1_fallback_ledger_preserves_audit_possible_mismatch_and_review_evidence(
+    tmp_path: Path,
+) -> None:
+    """R5 Item 1: write_fallback_ledger reads the same ``evidence_model_sha256`` field as
+    audit/review records, re-validates on-disk model-audit.json, and retains POSSIBLE_MISMATCH
+    in both remaining-issues.md and model-verification.json when a later stage times out."""
+    ws = tmp_path / "ws_r5_1"
+    r_rel = "research/2026-11-29-deep-FY26Q3"
+    rdir = ws / r_rel
+    dump = rdir / "model_dump"
+    dump.mkdir(parents=True, exist_ok=True)
+    # mapping.md exists (>= 50B), model-delta.md timed out and was never written
+    (rdir / "mapping.md").write_text("# Mapping\n" + ("科目映射与口径说明内容。" * 10), encoding="utf-8")
+
+    cand = ws / "model" / "PDD-model-v01.xlsx"
+    sha = _create_sample_model(cand, q3_rev=450.0, q3_ni=120.0)
+    _write_matching_consensus(ws, rdir, cand, sha)
+    cm = dump / "coord_map.json"
+    cm.write_text(json.dumps({"output_sha256": sha, "touched_cells": {"Model - PDD": ["F2"]}}), encoding="utf-8")
+
+    model_check.write_check_and_ledger(
+        workspace_dir=ws,
+        ticker="PDD",
+        research_dir=rdir,
+        candidate_path=cand,
+        coord_map_path=cm,
+        run_id="run-r5-fb",
+        workflow="earnings-deep-update",
+        mode="update",
+        enabled_stages=["check", "consensus", "audit", "review"],
+    )
+
+    # Write valid on-disk model-audit.json/.md with 1 POSSIBLE_MISMATCH
+    pm_item = {
+        "sheet": "Model - PDD",
+        "cell": "F2",
+        "label": "Total Revenue",
+        "metric_key": "revenue",
+        "period": "3Q26",
+        "model_value": 450.0,
+        "expected_value": 320.0,
+        "citation_note": "< work/uploads/q3_pr.html",
+        "source": "work/uploads/q3_pr.html",
+        "quote": "Total Revenue | 3Q26 | RMB 320 million",
+        "verdict": "POSSIBLE_MISMATCH",
+        "reason": "待核对：模型值 450.00，原文折算值 320.00",
+    }
+    (dump / "model-audit.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "ticker": "PDD",
+                "model_path": "model/PDD-model-v01.xlsx",
+                "model_sha256": sha,
+                "checked_count": 1,
+                "counts": {"MATCH": 0, "POSSIBLE_MISMATCH": 1, "MISSING_EVIDENCE": 0},
+                "items": [pm_item],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (dump / "model-audit.md").write_text(
+        f"# Audit\n- **model_sha256**：`{sha}`\n"
+        "- **核验汇总**：MATCH = `0` | POSSIBLE_MISMATCH = `1` | MISSING_EVIDENCE = `0`\n"
+        "## 待核对差异明细（POSSIBLE_MISMATCH）\n"
+        "- `Model - PDD!F2`（3Q26 Total Revenue）| 所标出处：< work/uploads/q3_pr.html | 模型值：450.00 | 原文折算值：320.00 | 原文摘录：Total Revenue | 3Q26 | RMB 320 million\n",
+        encoding="utf-8",
+    )
+
+    rp_p = dump / "model-review-pack.md"
+    rp_sha = hashlib.sha256(rp_p.read_bytes()).hexdigest()
+    model_check.update_p1_ledger(
+        workspace_dir=ws,
+        ticker="PDD",
+        research_dir=rdir,
+        candidate_path=cand,
+        enabled_stages=["check", "consensus", "audit", "review"],
+        review_result={"verdict": "pass", "summary": "ok", "must_fix": [], "notes": []},
+        review_mode="cross_family",
+        modeling_model="claude-opus-4-6",
+        reviewer_model="gpt-5.4",
+        review_attached_files=[
+            {
+                "path": f"{r_rel}/model_dump/model-review-pack.md",
+                "sha256": rp_sha,
+                "injected_sha256": rp_sha,
+                "exists": True,
+                "status": "ok",
+                "truncated": False,
+            }
+        ],
+        run_id="run-r5-fb",
+    )
+
+    # Later stage (model-delta.md) times out -> write_fallback_ledger runs
+    fb = model_check.write_fallback_ledger(
+        workspace_dir=ws,
+        ticker="PDD",
+        research_dir=rdir,
+        candidate_path=cand,
+        kind="modeling",
+        failed_stages=["model_delta"],
+        run_id="run-r5-fb",
+        workflow="earnings-deep-update",
+        mode="update",
+        enabled_stages=["check", "consensus", "audit", "review"],
+        reason="模型变动拆解（model-delta.md）生成超时",
+    )
+    assert fb["status"] == "ok"
+    assert fb["final_status"] == "delivered_with_open_issues"
+    assert fb["failed_stages"] == ["model_delta"]
+    assert "audit" not in fb["failed_stages"]
+    assert "review" not in fb["failed_stages"]
+
+    ledger = json.loads((dump / "model-verification.json").read_text(encoding="utf-8"))
+    last_ev = ledger["rounds"][-1]["evidence"]
+    assert last_ev["audit"]["evidence_model_sha256"] == sha
+    assert last_ev["audit"]["counts"]["POSSIBLE_MISMATCH"] == 1
+    assert last_ev["review"]["evidence_model_sha256"] == sha
+
+    rem_txt = (dump / "remaining-issues.md").read_text(encoding="utf-8")
+    assert "POSSIBLE_MISMATCH" in rem_txt
+    assert "Model - PDD!F2" in rem_txt
+    assert "< work/uploads/q3_pr.html" in rem_txt
+    assert "450.00" in rem_txt and "320.00" in rem_txt
+    assert "Total Revenue | 3Q26 | RMB 320 million" in rem_txt
+    assert "model_delta" in rem_txt
+
+    vd = model_check.verify_done(
+        workspace_dir=ws,
+        ticker="PDD",
+        research_dir=rdir,
+        expected_run_id="run-r5-fb",
+        expected_workflow="earnings-deep-update",
+    )
+    assert vd["ok"] is True, vd["errors"]
+
+
+@pytest.mark.asyncio
+async def test_p1_r5_item2_attachment_preserves_diff_details_and_verify_done_checks_injected_digest(
+    tmp_path: Path,
+) -> None:
+    """R5 Item 2:
+    1) _inject_attached_files keeps diff-detail sections & middle POSSIBLE_MISMATCH rows intact,
+       truncates ONLY other sections/rows, and names the truncated parts in the attachment;
+    2) verify-done requires an injected model-review-pack.md record with exists=True and
+       injected_sha256 matching the on-disk review pack digest."""
+    from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+        _inject_attached_files,
+    )
+    from ptc_agent.agent.middleware.background_subagent.workflow.validation import (
+        check_prompt_cap,
+        compose_child_prompt,
+    )
+    from src.config.models import WorkflowOrchestrationConfig
+
+    ws = tmp_path / "ws_r5_2"
+    r_rel = "research/2026-11-29-model-PDD"
+    rdir = ws / r_rel
+    dump = rdir / "model_dump"
+    dump.mkdir(parents=True, exist_ok=True)
+    cand = ws / "model" / "PDD-model-v01.xlsx"
+    sha = _create_sample_model(cand, q3_rev=450.0, q3_ni=120.0)
+    _write_matching_consensus(ws, rdir, cand, sha)
+
+    # --- Part A: Sectioned model-audit.md with dedicated diff section + huge other section ---
+    pack_txt = f"# 模型只读审查摘录（PDD）\n\n- **model_sha256**: `{sha}`\n\n## 1. 关键数字变更摘要\nOK\n"
+    (dump / "model-review-pack.md").write_text(pack_txt, encoding="utf-8")
+    diff_marker_1 = "`Model - PDD!F2`（3Q26 Total Revenue）| 所标出处：< work/uploads/q3_pr.md | 模型值：450.00 | 原文折算值：320.00 | 原文摘录：Total Revenue | 3Q26 | RMB 320 million"
+    diff_marker_2 = "`Model - PDD!F4`（3Q26 Net Income）| 所标出处：< work/uploads/q3_pr.md | 模型值：180.00 | 原文折算值：120.00 | 原文摘录：Net Income | 3Q26 | RMB 120 million"
+    big_other_rows = "\n".join(
+        f"| `Model - PDD!B{i}` | 1Q25 | LineItem{i} | 100.00 | 100.00 | MATCH | < pr.md | LineItem{i} 100 million |"
+        for i in range(1, 140)
+    )
+    audit_sectioned = (
+        f"# 财务模型历史数字核验报告（PDD）\n\n- **model_sha256**：`{sha}`\n"
+        "- **核验汇总**：MATCH = `139` | POSSIBLE_MISMATCH = `2` | MISSING_EVIDENCE = `0`\n\n"
+        "## 待核对差异明细（POSSIBLE_MISMATCH）\n"
+        f"- {diff_marker_1}\n"
+        f"- {diff_marker_2}\n\n"
+        "## 完整核验明细\n"
+        "| 工作表与单元格 | 期间 | 行项 | 模型值 | 原文折算值 | 核验结论 | 所标出处 | 原文摘录与说明 |\n"
+        "|---|---|---|---:|---:|---|---|---|\n"
+        f"{big_other_rows}\n"
+    )
+    (dump / "model-audit.md").write_text(audit_sectioned, encoding="utf-8")
+    (dump / "model-check.md").write_text(f"# Check\nsha256: {sha}\n" + ("C" * 5000), encoding="utf-8")
+
+    caps = WorkflowOrchestrationConfig(max_prompt_chars=7000)
+    backend = _make_backend_autospec(ws)
+    files = [
+        f"{r_rel}/model_dump/model-review-pack.md",
+        f"{r_rel}/model_dump/model-audit.md",
+        f"{r_rel}/model_dump/model-check.md",
+    ]
+    injected_a, meta_a = await _inject_attached_files(
+        backend,
+        files,
+        raw_prompt="请独立审查模型",
+        schema={"type": "object", "properties": {"verdict": {"type": "string"}}},
+        caps=caps,
+        expected_candidate_sha=sha,
+        require_candidate_sha=True,
+    )
+    check_prompt_cap(compose_child_prompt(injected_a, {"type": "object", "properties": {"verdict": {"type": "string"}}}), caps)
+    assert diff_marker_1 in injected_a
+    assert diff_marker_2 in injected_a
+    assert "差异明细段已完整保留" in injected_a
+    assert "被截断部分：完整核验明细" in injected_a
+    by_p_a = {m["path"]: m for m in meta_a}
+    assert by_p_a[files[0]]["truncated"] is False
+    assert by_p_a[files[0]]["injected_sha256"] == by_p_a[files[0]]["sha256"]
+    assert by_p_a[files[1]]["truncated"] is True
+    assert by_p_a[files[1]]["diff_details_preserved"] is True
+    assert "完整核验明细" in by_p_a[files[1]]["truncated_sections"]
+
+    # --- Part B: Raw table model-audit.md with middle POSSIBLE_MISMATCH row (no dedicated heading) ---
+    top_rows = "\n".join(
+        f"| `Model - PDD!B{i}` | 1Q25 | TopItem{i} | 10.00 | 10.00 | MATCH | < pr.md | TopItem{i} 10 |"
+        for i in range(1, 80)
+    )
+    mid_pm_row = "| `Model - PDD!F2` | 3Q26 | Total Revenue | 450.00 | 320.00 | POSSIBLE_MISMATCH | < pr.md | MIDDLE_PM_ROW_320M |"
+    bot_rows = "\n".join(
+        f"| `Model - PDD!C{i}` | 2Q25 | BotItem{i} | 20.00 | 20.00 | MATCH | < pr.md | BotItem{i} 20 |"
+        for i in range(1, 80)
+    )
+    audit_raw_table = (
+        f"# 财务模型历史数字核验报告（PDD）\n\n- **model_sha256**：`{sha}`\n"
+        "- **核验汇总**：MATCH = `158` | POSSIBLE_MISMATCH = `1` | MISSING_EVIDENCE = `0`\n\n"
+        "| 工作表与单元格 | 期间 | 行项 | 模型值 | 原文折算值 | 核验结论 | 所标出处 | 原文摘录与说明 |\n"
+        "|---|---|---|---:|---:|---|---|---|\n"
+        f"{top_rows}\n{mid_pm_row}\n{bot_rows}\n"
+    )
+    (dump / "model-audit.md").write_text(audit_raw_table, encoding="utf-8")
+    injected_b, meta_b = await _inject_attached_files(
+        backend,
+        [f"{r_rel}/model_dump/model-review-pack.md", f"{r_rel}/model_dump/model-audit.md"],
+        raw_prompt="请独立审查模型",
+        schema=None,
+        caps=caps,
+        expected_candidate_sha=sha,
+        require_candidate_sha=True,
+    )
+    check_prompt_cap(injected_b, caps)
+    assert mid_pm_row in injected_b
+    assert "差异明细段（POSSIBLE_MISMATCH，共 1 条）已完整保留" in injected_b
+    assert "被截断部分：其余非差异明细行" in injected_b
+    assert meta_b[1]["diff_details_preserved"] is True
+
+    # --- Part C: verify_done checks injected_sha256 & exists=True for model-review-pack.md ---
+    cm = dump / "coord_map.json"
+    cm.write_text(json.dumps({"output_sha256": sha, "touched_cells": {"Model - PDD": ["F2"]}}), encoding="utf-8")
+    model_check.write_check_and_ledger(
+        workspace_dir=ws,
+        ticker="PDD",
+        research_dir=rdir,
+        candidate_path=cand,
+        coord_map_path=cm,
+        run_id="run-r5-att",
+        workflow="company-model",
+        mode="build",
+        enabled_stages=["check", "consensus", "review"],
+    )
+    live_rp_sha = hashlib.sha256((dump / "model-review-pack.md").read_bytes()).hexdigest()
+
+    # C1: review pack failed to read at injection (exists=False), even though readable on disk now -> REJECT
+    model_check.update_p1_ledger(
+        workspace_dir=ws,
+        ticker="PDD",
+        research_dir=rdir,
+        candidate_path=cand,
+        enabled_stages=["check", "consensus", "review"],
+        review_result={"verdict": "pass", "summary": "ok", "must_fix": [], "notes": []},
+        review_mode="cross_family",
+        review_attached_files=[
+            {
+                "path": f"{r_rel}/model_dump/model-review-pack.md",
+                "sha256": None,
+                "injected_sha256": None,
+                "exists": False,
+                "status": "missing",
+                "truncated": False,
+            }
+        ],
+        run_id="run-r5-att",
+    )
+    vd_unreadable = model_check.verify_done(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir, expected_run_id="run-r5-att", expected_workflow="company-model"
+    )
+    assert vd_unreadable["ok"] is False
+    assert any("failed to read model-review-pack.md" in e for e in vd_unreadable["errors"])
+
+    # C2: review pack was truncated during injection (sha256 matches disk, injected_sha256 differs!) -> REJECT
+    model_check.update_p1_ledger(
+        workspace_dir=ws,
+        ticker="PDD",
+        research_dir=rdir,
+        candidate_path=cand,
+        enabled_stages=["check", "consensus", "review"],
+        review_result={"verdict": "pass", "summary": "ok", "must_fix": [], "notes": []},
+        review_mode="cross_family",
+        review_attached_files=[
+            {
+                "path": f"{r_rel}/model_dump/model-review-pack.md",
+                "sha256": live_rp_sha,
+                "injected_sha256": "0" * 64,
+                "exists": True,
+                "status": "ok",
+                "truncated": True,
+            }
+        ],
+        run_id="run-r5-att",
+    )
+    vd_trunc = model_check.verify_done(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir, expected_run_id="run-r5-att", expected_workflow="company-model"
+    )
+    assert vd_trunc["ok"] is False
+    assert any("injected_sha256" in e for e in vd_trunc["errors"])
+
+    # C3: review pack injected verbatim (injected_sha256 == live_rp_sha) -> PASS
+    model_check.update_p1_ledger(
+        workspace_dir=ws,
+        ticker="PDD",
+        research_dir=rdir,
+        candidate_path=cand,
+        enabled_stages=["check", "consensus", "review"],
+        review_result={"verdict": "pass", "summary": "ok", "must_fix": [], "notes": []},
+        review_mode="cross_family",
+        review_attached_files=[
+            {
+                "path": f"{r_rel}/model_dump/model-review-pack.md",
+                "sha256": live_rp_sha,
+                "injected_sha256": live_rp_sha,
+                "exists": True,
+                "status": "ok",
+                "truncated": False,
+            }
+        ],
+        run_id="run-r5-att",
+    )
+    vd_ok = model_check.verify_done(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir, expected_run_id="run-r5-att", expected_workflow="company-model"
+    )
+    assert vd_ok["ok"] is True, vd_ok["errors"]
+
+
+@pytest.mark.asyncio
+async def test_p1_r5_item3_possible_mismatch_requires_value_in_quote_and_verify_done_checks_per_cell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 Item 3:
+    1) POSSIBLE_MISMATCH is ONLY emitted when the excerpt quote actually contains the compared
+       disclosed value; otherwise downgraded to MISSING_EVIDENCE (assist quote without value,
+       empty quote from JSON / research_host, derived diff with empty quotes); wide tables build
+       a focused excerpt preserving metric/period/value/unit;
+    2) verify-done checks EVERY POSSIBLE_MISMATCH cell in remaining-issues.md for cited source,
+       both values, and excerpt."""
+    from src.dalton.tools.model_audit_tools import run_check_model_numbers
+
+    monkeypatch.setenv("DALTON_PROFILE", "everflow")
+    ws = tmp_path / "ws_r5_3"
+    rdir = ws / "research" / "2026-11-29-model-PDD"
+    dump = rdir / "model_dump"
+    dump.mkdir(parents=True, exist_ok=True)
+    uploads = ws / "work" / "uploads"
+    uploads.mkdir(parents=True, exist_ok=True)
+
+    # Build workbook with 4 cited historical cells
+    cand = ws / "model" / "PDD-model-v01.xlsx"
+    cand.parent.mkdir(parents=True, exist_ok=True)
+    wb = openpyxl.Workbook()
+    ws_m = wb.active
+    ws_m.title = "Model - PDD"
+    ws_m["A1"] = "RMB MM (GAAP)"
+    ws_m["B1"], ws_m["C1"] = "3Q26", "Source"
+    # Row 2: assist quote appears verbatim in doc ("Total Revenue grew strongly in 3Q26") but lacks number -> MISSING_EVIDENCE
+    ws_m["A2"], ws_m["B2"], ws_m["C2"] = "Total Revenue", 450.0, "< work/uploads/assist_doc.md"
+    # Row 3: JSON structured fact with empty quote="" -> MISSING_EVIDENCE
+    ws_m["A3"], ws_m["B3"], ws_m["C3"] = "Operating Income", 90.0, "< work/uploads/no_quote.json"
+    # Row 4: derived 3Q26 = 9M26 - 6M26 with empty quotes on both endpoints -> MISSING_EVIDENCE
+    ws_m["A4"], ws_m["B4"], ws_m["C4"] = "Net Income", 150.0, "< work/uploads/derived_empty.json Q3=9M-H1 累计拆单季"
+    # Row 5: wide 16-column markdown table (>320 chars) where 3Q26 value 320 is at far right -> POSSIBLE_MISMATCH with value in quote!
+    ws_m["A5"], ws_m["B5"], ws_m["C5"] = "Gross Profit", 400.0, "< work/uploads/wide_table.md"
+    wb.save(cand)
+    sha = model_fingerprint.file_sha256(cand)
+
+    (uploads / "assist_doc.md").write_text(
+        "# 3Q26 Update (RMB million, GAAP)\nTotal Revenue grew strongly in 3Q26 across all channels.\n",
+        encoding="utf-8",
+    )
+    (uploads / "no_quote.json").write_text(
+        json.dumps(
+            {
+                "facts": [
+                    {
+                        "metric": "Operating Income",
+                        "period": "3Q26",
+                        "value": 60.0,
+                        "unit_scale": 1e6,
+                        "currency": "RMB",
+                        "accounting_basis": "gaap",
+                        "citation": "work/uploads/no_quote.json",
+                        "quote": "",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (uploads / "derived_empty.json").write_text(
+        json.dumps(
+            {
+                "facts": [
+                    {
+                        "metric": "Net Income",
+                        "period": "9M2026",
+                        "value": 300.0,
+                        "unit_scale": 1e6,
+                        "currency": "RMB",
+                        "accounting_basis": "gaap",
+                        "citation": "work/uploads/derived_empty.json",
+                        "quote": "",
+                    },
+                    {
+                        "metric": "Net Income",
+                        "period": "6M2026",
+                        "value": 180.0,
+                        "unit_scale": 1e6,
+                        "currency": "RMB",
+                        "accounting_basis": "gaap",
+                        "citation": "work/uploads/derived_empty.json",
+                        "quote": "",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    wide_cols = [f"{q}Q{y}" for y in (21, 22, 23, 24, 25) for q in (1, 2, 3, 4)] + ["1Q26", "2Q26", "3Q26"]
+    wide_hdr = "| Consolidated Financial Statement Metric (RMB million, GAAP) | " + " | ".join(wide_cols) + " |"
+    wide_sep = "|---|" + "|".join(["---:"] * len(wide_cols)) + "|"
+    wide_vals = [str(100 + i * 5) for i in range(len(wide_cols) - 1)] + ["320"]
+    wide_row = "| Gross Profit | " + " | ".join(wide_vals) + " |"
+    assert len(wide_hdr) > 120 and len(f"{wide_hdr} || {wide_row}") > 300
+    (uploads / "wide_table.md").write_text(
+        f"# Wide Table (RMB million, GAAP)\n\n{wide_hdr}\n{wide_sep}\n{wide_row}\n",
+        encoding="utf-8",
+    )
+
+    async def _assist_no_num(**_kwargs: Any) -> list[dict[str, Any]]:
+        return [
+            {
+                "metric_key": "revenue",
+                "period": "3Q26",
+                "value": 320.0,
+                "unit_scale": 1e6,
+                "currency": "RMB",
+                "accounting_basis": "gaap",
+                "citation": "work/uploads/assist_doc.md",
+                # Verbatim sentence from doc, but does NOT contain 320!
+                "quote": "Total Revenue grew strongly in 3Q26 across all channels.",
+                "source": "filing_citation",
+            }
+        ]
+
+    backend = _make_backend_autospec(ws)
+    res = await run_check_model_numbers(
+        model_path="model/PDD-model-v01.xlsx",
+        ticker="PDD",
+        research_dir="research/2026-11-29-model-PDD",
+        backend=backend,
+        sec_facts=[],
+        research_host_facts=[
+            {
+                "metric": "Operating Income",
+                "period": "3Q26",
+                "value": 60.0,
+                "unit_scale": 1e6,
+                "currency": "RMB",
+                "accounting_basis": "gaap",
+                "path": "work/uploads/no_quote.json",
+                "citation": "work/uploads/no_quote.json",
+                "quote": "",
+            }
+        ],
+        assist_fn=_assist_no_num,
+    )
+    assert res["ok"] is True
+    audit_doc = json.loads((dump / "model-audit.json").read_text(encoding="utf-8"))
+    by_cell = {it["cell"]: it for it in audit_doc["items"]}
+    assert by_cell["B2"]["verdict"] == "MISSING_EVIDENCE"  # Assist quote lacked number 320!
+    assert by_cell["B3"]["verdict"] == "MISSING_EVIDENCE"  # Empty JSON / research_host quote!
+    assert by_cell["B4"]["verdict"] == "MISSING_EVIDENCE"  # Derived diff endpoints lacked quotes!
+    assert by_cell["B5"]["verdict"] == "POSSIBLE_MISMATCH"  # Wide table focused quote keeps 320 & unit!
+    assert "320" in by_cell["B5"]["quote"]
+    assert "3Q26" in by_cell["B5"]["quote"]
+    assert "Gross Profit" in by_cell["B5"]["quote"]
+
+    # --- Part B: verify_done checks every POSSIBLE_MISMATCH in remaining-issues.md per cell ---
+    _write_matching_consensus(ws, rdir, cand, sha)
+    cm = dump / "coord_map.json"
+    cm.write_text(json.dumps({"output_sha256": sha, "touched_cells": {"Model - PDD": ["B5"]}}), encoding="utf-8")
+    model_check.write_check_and_ledger(
+        workspace_dir=ws,
+        ticker="PDD",
+        research_dir=rdir,
+        candidate_path=cand,
+        coord_map_path=cm,
+        run_id="run-r5-pm",
+        workflow="company-model",
+        mode="build",
+        enabled_stages=["check", "consensus", "audit"],
+    )
+    model_check.update_p1_ledger(
+        workspace_dir=ws,
+        ticker="PDD",
+        research_dir=rdir,
+        candidate_path=cand,
+        enabled_stages=["check", "consensus", "audit"],
+        run_id="run-r5-pm",
+    )
+    rem_p = dump / "remaining-issues.md"
+    good_rem = rem_p.read_text(encoding="utf-8")
+    vd_good = model_check.verify_done(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir, expected_run_id="run-r5-pm", expected_workflow="company-model"
+    )
+    assert vd_good["ok"] is True, vd_good["errors"]
+
+    # Tamper 1: remaining-issues.md only mentions "POSSIBLE_MISMATCH" without cell / citation / values / excerpt
+    rem_p.write_text("> ⚠️ 带问题交付\n> - POSSIBLE_MISMATCH 存在待核对项\n", encoding="utf-8")
+    vd_bare = model_check.verify_done(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir, expected_run_id="run-r5-pm", expected_workflow="company-model"
+    )
+    assert vd_bare["ok"] is False
+    assert any("Model - PDD!B5" in e for e in vd_bare["errors"])
+
+    # Tamper 2: remaining-issues.md has cell, citation, and both values, but drops 原文摘录
+    rem_p.write_text(
+        "> ⚠️ 带问题交付\n"
+        "> - `[历史数字核验 | 待核对 POSSIBLE_MISMATCH]` `Model - PDD!B5`（3Q26 Gross Profit）| 所标出处：< work/uploads/wide_table.md | 模型值：400.00 | 原文折算值：320.00\n",
+        encoding="utf-8",
+    )
+    vd_no_quote = model_check.verify_done(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir, expected_run_id="run-r5-pm", expected_workflow="company-model"
+    )
+    assert vd_no_quote["ok"] is False
+    assert any("missing source excerpt" in e for e in vd_no_quote["errors"])
+
+    # Tamper 3: remaining-issues.md drops expected source value
+    rem_p.write_text(good_rem.replace("320.00", "N/A"), encoding="utf-8")
+    vd_no_exp = model_check.verify_done(
+        workspace_dir=ws, ticker="PDD", research_dir=rdir, expected_run_id="run-r5-pm", expected_workflow="company-model"
+    )
+    assert vd_no_exp["ok"] is False
+    assert any("missing source value" in e for e in vd_no_exp["errors"])
+
+
+@pytest.mark.asyncio
+async def test_p1_r5_item4_bare_year_prose_not_fy_extraction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 Item 4: Bare year ('2025' or '2025年') or quarter/cumulative prose lines must NEVER
+    be extracted as FY annual facts -> MISSING_EVIDENCE; explicit full-year prose ('2025年全年',
+    'FY2025') still extracts accurately."""
+    from src.dalton.tools.model_audit_tools import run_check_model_numbers
+
+    monkeypatch.setenv("DALTON_PROFILE", "core")
+    ws = tmp_path / "ws_r5_4"
+    rdir = ws / "research" / "2026-11-29-model-PDD"
+    dump = rdir / "model_dump"
+    dump.mkdir(parents=True, exist_ok=True)
+    uploads = ws / "work" / "uploads"
+    uploads.mkdir(parents=True, exist_ok=True)
+
+    cand = ws / "model" / "PDD-model-v01.xlsx"
+    cand.parent.mkdir(parents=True, exist_ok=True)
+    wb = openpyxl.Workbook()
+    ws_m = wb.active
+    ws_m.title = "Model - PDD"
+    ws_m["A1"] = "RMB MM (GAAP)"
+    # Use raw bare-year header "2025" to also verify period_raw cannot bypass FY check!
+    ws_m["B1"], ws_m["C1"] = "2025", "Source"
+    ws_m["A2"], ws_m["B2"], ws_m["C2"] = "Total Revenue", 50000.0, "< work/uploads/q3_zh.md"
+    ws_m["A3"], ws_m["B3"], ws_m["C3"] = "Gross Profit", 30000.0, "< work/uploads/q3_en.md"
+    ws_m["A4"], ws_m["B4"], ws_m["C4"] = "Operating Income", 15000.0, "< work/uploads/bare_zh.md"
+    ws_m["A5"], ws_m["B5"], ws_m["C5"] = "Net Income", 10000.0, "< work/uploads/bare_en.md"
+    ws_m["A6"], ws_m["B6"], ws_m["C6"] = "Cost of Revenue", 20000.0, "< work/uploads/fy_zh_explicit.md"
+    wb.save(cand)
+
+    # 1. Chinese quarterly sentence containing "2025年" -> MUST NOT extract as FY2025!
+    (uploads / "q3_zh.md").write_text(
+        "# 业绩快报（GAAP）\n2025年第三季度总收入为人民币 120 亿元。\n",
+        encoding="utf-8",
+    )
+    # 2. English quarterly sentence containing "2025" -> MUST NOT extract as FY2025!
+    (uploads / "q3_en.md").write_text(
+        "# Earnings Release (GAAP)\n2025 Q3 Gross Profit was RMB 8000 million.\n",
+        encoding="utf-8",
+    )
+    # 3. Bare "2025年" without full-year confirmation -> MUST yield MISSING_EVIDENCE!
+    (uploads / "bare_zh.md").write_text(
+        "# 公告（GAAP）\n2025年营业利润为人民币 50 亿元。\n",
+        encoding="utf-8",
+    )
+    # 4. Bare "2025" without full-year confirmation -> MUST yield MISSING_EVIDENCE!
+    (uploads / "bare_en.md").write_text(
+        "# Update (GAAP)\nIn 2025, Net Income was RMB 3000 million.\n",
+        encoding="utf-8",
+    )
+    # 5. Explicit full-year "2025年全年" -> extracts 200 亿元 = 20,000 RMB MM -> MATCH!
+    (uploads / "fy_zh_explicit.md").write_text(
+        "# 年报摘要（GAAP）\n2025年全年营业成本为人民币 200 亿元。\n",
+        encoding="utf-8",
+    )
+
+    backend = _make_backend_autospec(ws)
+    res = await run_check_model_numbers(
+        model_path="model/PDD-model-v01.xlsx",
+        ticker="PDD",
+        research_dir="research/2026-11-29-model-PDD",
+        backend=backend,
+        sec_facts=[],
+    )
+    assert res["ok"] is True
+    audit_doc = json.loads((dump / "model-audit.json").read_text(encoding="utf-8"))
+    by_cell = {it["cell"]: it for it in audit_doc["items"]}
+    assert by_cell["B2"]["verdict"] == "MISSING_EVIDENCE"
+    assert by_cell["B3"]["verdict"] == "MISSING_EVIDENCE"
+    assert by_cell["B4"]["verdict"] == "MISSING_EVIDENCE"
+    assert by_cell["B5"]["verdict"] == "MISSING_EVIDENCE"
+    assert by_cell["B6"]["verdict"] == "MATCH"
+    assert res["counts"]["POSSIBLE_MISMATCH"] == 0
