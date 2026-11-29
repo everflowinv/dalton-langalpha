@@ -50,6 +50,7 @@ _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
 _TOKEN = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 _READY = frozenset({"ready", "ready_degraded"})
+_GMAIL_PROD_SHADOW_BACKENDS = frozenset({"shadow_compare", "shadow_compare_user_only"})
 _DOCUMENT_KEYS = ("text", "emails", "tmtb_docs", "pending_snippets", "body", "content")
 _HASH_KEYS = (
     "emails_sha256",
@@ -235,6 +236,9 @@ def create_market_digest_tools() -> list[BaseTool]:
             if not needs_fetch:
                 return _finish_prepare(status, payload, parsed, execution_id)
 
+            is_gmail_prod_shadow = ingest_backend in _GMAIL_PROD_SHADOW_BACKENDS
+            mail_bundle: Mapping[str, Any] | None = None
+            shadow_failure: dict[str, Any] | None = None
             try:
                 mail_bundle = await build_market_digest_mail_bundle(
                     identity=identity,
@@ -243,26 +247,49 @@ def create_market_digest_tools() -> list[BaseTool]:
             except asyncio.CancelledError:
                 raise
             except MailExchangeError as exc:
-                logger.error(
-                    "ALARM: market_digest_inputs mail_bundle refused: code=%s",
-                    exc.code,
-                )
-                return _refuse(exc.code, exc.message)
+                if is_gmail_prod_shadow:
+                    logger.warning(
+                        "market_digest_inputs shadow mail_bundle failed; continuing Gmail production: backend=%s code=%s",
+                        ingest_backend,
+                        exc.code,
+                    )
+                    shadow_failure = {
+                        "ingest_backend": ingest_backend,
+                        "reason": f"shadow_token_failed:{exc.code}",
+                    }
+                else:
+                    logger.error(
+                        "ALARM: market_digest_inputs mail_bundle refused: code=%s",
+                        exc.code,
+                    )
+                    return _refuse(exc.code, exc.message)
             except Exception as exc:
-                logger.warning(
-                    "market_digest_inputs mail_bundle failed: %s",
-                    type(exc).__name__,
-                )
-                return _refuse(
-                    "mail_bundle_unavailable",
-                    "Feishu mail credentials could not be prepared for this batch.",
-                )
+                if is_gmail_prod_shadow:
+                    logger.warning(
+                        "market_digest_inputs shadow mail_bundle failed; continuing Gmail production: backend=%s err=%s",
+                        ingest_backend,
+                        type(exc).__name__,
+                    )
+                    shadow_failure = {
+                        "ingest_backend": ingest_backend,
+                        "reason": f"shadow_token_failed:{type(exc).__name__}",
+                    }
+                else:
+                    logger.warning(
+                        "market_digest_inputs mail_bundle failed: %s",
+                        type(exc).__name__,
+                    )
+                    return _refuse(
+                        "mail_bundle_unavailable",
+                        "Feishu mail credentials could not be prepared for this batch.",
+                    )
 
             try:
                 status, payload = await _post_market_digest_prepare(
                     parsed,
                     execution_id,
                     mail_bundle=mail_bundle,
+                    shadow_failure=shadow_failure,
                 )
             except asyncio.CancelledError:
                 raise
@@ -339,6 +366,7 @@ async def _post_market_digest_prepare(
     *,
     mail_bundle: Mapping[str, Any] | None = None,
     reuse_only: bool = False,
+    shadow_failure: Mapping[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any] | None]:
     if reuse_only:
         body: dict[str, Any] = {
@@ -346,6 +374,13 @@ async def _post_market_digest_prepare(
             "period": parsed["period"],
             "automation_execution_id": execution_id,
             "reuse_only": True,
+        }
+    elif shadow_failure is not None:
+        body = {
+            "schema_version": 2,
+            "period": parsed["period"],
+            "automation_execution_id": execution_id,
+            "shadow_failure": dict(shadow_failure),
         }
     elif mail_bundle is None:
         # Legacy two-key request body for DALTON_MAIL_INGEST_BACKEND=legacy_gws (§4.1(2))

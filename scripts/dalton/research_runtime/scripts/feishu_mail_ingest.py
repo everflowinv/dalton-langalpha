@@ -2865,6 +2865,46 @@ def count_consecutive_green_shadow_shifts(
     }
 
 
+def build_failed_shadow_compare_report(
+    *,
+    date_str: str,
+    period: str,
+    ingest_backend: str,
+    reason: str,
+    prod_items: Sequence[Mapping[str, Any]] = (),
+    prod_coverage: Mapping[str, Any] | None = None,
+    execution_id: str = "",
+    shift_succeeded: bool = True,
+) -> dict[str, Any]:
+    """Build a failed shadow-compare report while Gmail production finishes normally."""
+    clean_reason = str(reason or "shadow_failed").strip()[:200] or "shadow_failed"
+    report = build_shadow_compare_report(
+        shadow_items=[],
+        prod_items=prod_items,
+        date_str=date_str,
+        period=period,
+        ingest_backend=ingest_backend,
+        shadow_coverage={
+            "pages": 0,
+            "listed": 0,
+            "more_unfetched": True,
+            "failed_reads": 1,
+            "error": clean_reason,
+        },
+        prod_coverage=prod_coverage,
+        shadow_failed_reads=1,
+        shift_succeeded=shift_succeeded,
+        execution_id=execution_id,
+    )
+    reasons = [clean_reason] + [r for r in report.get("all_green_reasons", []) if r != clean_reason]
+    report["shadow_failed"] = True
+    report["shadow_error"] = clean_reason
+    report["shadow_scan_complete"] = False
+    report["all_green"] = False
+    report["all_green_reasons"] = reasons
+    return report
+
+
 def write_shadow_compare_report(
     data_root: Path,
     report: Mapping[str, Any],

@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import shlex
+import sys
 import weakref
 import zlib
 from datetime import date
@@ -69,6 +70,7 @@ class DigestWriteGuard(Protocol):
 
 
 _INLINE_DIGEST_B64_LIMIT = 65536
+_PUBLISH_CHUNK_RAW_LIMIT = 36864
 # Optional override (used by tests); default None resolves to a private directory
 # under backend-controlled `var/dalton/digest-stage` (0o700, unreachable by any
 # sandbox container/runtime even when sandbox commands run as root).
@@ -78,10 +80,50 @@ _DIGEST_ASYNC_LOCKS: weakref.WeakKeyDictionary[
 ] = weakref.WeakKeyDictionary()
 
 _SANDBOX_FENCE_EXIT_STALE = 42
+_SANDBOX_FENCE_EXIT_VERIFY = 43
+
+
+def _xor_stream(data: bytes, key: bytes) -> bytes:
+    """Symmetric CTR-mode SHA-256 stream mask so chunked transfers never leave
+    plaintext bytes on disk before the locked atomic publish commit step."""
+    if not data:
+        return b""
+    out = bytearray()
+    pos = 0
+    ctr = 0
+    total = len(data)
+    while pos < total:
+        blk = hashlib.sha256(key + ctr.to_bytes(8, "big")).digest()
+        chunk = data[pos : pos + 32]
+        n = len(chunk)
+        x = int.from_bytes(chunk, "big") ^ int.from_bytes(blk[:n], "big")
+        out.extend(x.to_bytes(n, "big"))
+        pos += n
+        ctr += 1
+    return bytes(out)
+
 
 _SANDBOX_FENCE_HELPERS = (
     "import fcntl, hashlib, json, os, sys, tempfile\n"
+    "def _xor_stream(data, key):\n"
+    "    if not data:\n"
+    "        return b''\n"
+    "    out = bytearray()\n"
+    "    pos = 0\n"
+    "    ctr = 0\n"
+    "    total = len(data)\n"
+    "    while pos < total:\n"
+    "        blk = hashlib.sha256(key + ctr.to_bytes(8, 'big')).digest()\n"
+    "        chunk = data[pos:pos + 32]\n"
+    "        n = len(chunk)\n"
+    "        x = int.from_bytes(chunk, 'big') ^ int.from_bytes(blk[:n], 'big')\n"
+    "        out.extend(x.to_bytes(n, 'big'))\n"
+    "        pos += n\n"
+    "        ctr += 1\n"
+    "    return bytes(out)\n"
     "def _unlink_quiet(p):\n"
+    "    if not p:\n"
+    "        return\n"
     "    try:\n"
     "        os.unlink(p)\n"
     "    except FileNotFoundError:\n"
@@ -171,19 +213,122 @@ _SANDBOX_FENCE_HELPERS = (
     "            _unlink_quiet(os.path.join(fdir, name))\n"
     "    except OSError:\n"
     "        pass\n"
+    "def _pick_out_of_ws_stage_dir(fdir, parent, extra_stage_dir=''):\n"
+    "    parent_real = os.path.realpath(parent)\n"
+    "    parent_dev = os.stat(parent_real).st_dev\n"
+    "    ws_guard = os.path.dirname(parent_real) if os.path.basename(parent_real) == 'conversations' else parent_real\n"
+    "    def _outside(cand):\n"
+    "        cr = os.path.realpath(cand)\n"
+    "        if cr == parent_real or cr.startswith(parent_real + os.sep):\n"
+    "            return False\n"
+    "        if ws_guard and (cr == ws_guard or cr.startswith(ws_guard + os.sep)):\n"
+    "            return False\n"
+    "        return True\n"
+    "    uid = os.getuid() if hasattr(os, 'getuid') else 0\n"
+    "    candidates = [fdir]\n"
+    "    if extra_stage_dir:\n"
+    "        candidates.append(extra_stage_dir)\n"
+    "    home_dir = os.path.expanduser('~')\n"
+    "    if home_dir and home_dir != '~':\n"
+    "        candidates.append(os.path.join(home_dir, f'.dalton-digest-stage-{uid}'))\n"
+    "    for cand in candidates:\n"
+    "        try:\n"
+    "            if not os.path.isdir(cand):\n"
+    "                os.makedirs(cand, mode=0o700, exist_ok=True)\n"
+    "            if not _outside(cand):\n"
+    "                continue\n"
+    "            if os.stat(cand).st_dev == parent_dev:\n"
+    "                return cand\n"
+    "        except OSError:\n"
+    "            continue\n"
+    "    return fdir\n"
+    "class _PostReplaceStaleError(Exception):\n"
+    "    pass\n"
+    "class _PostReplaceVerifyError(Exception):\n"
+    "    pass\n"
+    "def _restore_target_from_backup(target, had_prior, backup_path, parent):\n"
+    "    try:\n"
+    "        if had_prior and backup_path and os.path.exists(backup_path):\n"
+    "            os.replace(backup_path, target)\n"
+    "        elif not had_prior:\n"
+    "            _unlink_quiet(target)\n"
+    "        _fsync_dir(parent)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "def _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir=''):\n"
+    "    parent = os.path.dirname(target) or '.'\n"
+    "    base = os.path.basename(target)\n"
+    "    if hashlib.sha256(raw).hexdigest() != expected_sha:\n"
+    "        sys.stdout.write('DIGEST_VERIFY_FAILED_DIRTY\\n')\n"
+    "        sys.exit(43)\n"
+    "    os.makedirs(parent, exist_ok=True)\n"
+    "    stage_parent = _pick_out_of_ws_stage_dir(fdir, parent, extra_stage_dir)\n"
+    "    pub_tmp = os.path.join(stage_parent, f'.pub.{my_ver}.{my_gen}.{os.getpid()}.tmp')\n"
+    "    backup_path = None\n"
+    "    had_prior = os.path.exists(target)\n"
+    "    target_touched = False\n"
+    "    try:\n"
+    "        fd = os.open(pub_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\n"
+    "        with os.fdopen(fd, 'wb') as fh:\n"
+    "            fh.write(raw)\n"
+    "            fh.flush()\n"
+    "            os.fsync(fh.fileno())\n"
+    "        os.chmod(pub_tmp, 0o644)\n"
+    "        if had_prior:\n"
+    "            st_old = os.stat(target)\n"
+    "            backup_mode = (st_old.st_mode & 0o777) or 0o644\n"
+    "            with open(target, 'rb') as rf:\n"
+    "                old_bytes = rf.read()\n"
+    "            backup_path = os.path.join(stage_parent, f'.bak.{my_ver}.{my_gen}.{os.getpid()}.tmp')\n"
+    "            bfd = os.open(backup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\n"
+    "            with os.fdopen(bfd, 'wb') as bfh:\n"
+    "                bfh.write(old_bytes)\n"
+    "                bfh.flush()\n"
+    "                os.fsync(bfh.fileno())\n"
+    "            os.chmod(backup_path, backup_mode)\n"
+    "        _write_fence_intent(fdir, intent_path, my_ver, my_gen, 'publish')\n"
+    "        os.replace(pub_tmp, target)\n"
+    "        target_touched = True\n"
+    "        _fsync_dir(parent)\n"
+    "        with open(target, 'rb') as vfh:\n"
+    "            landed = vfh.read()\n"
+    "        if hashlib.sha256(landed).hexdigest() != expected_sha:\n"
+    "            raise _PostReplaceVerifyError('digest published file checksum mismatch')\n"
+    "        post_ver, post_gen = _read_fence_watermark(ver_path, intent_path)\n"
+    "        if my_ver < post_ver or my_gen < post_gen:\n"
+    "            raise _PostReplaceStaleError('digest version superseded after replace')\n"
+    "        _commit_fence_ver(fdir, ver_path, intent_path, my_ver, my_gen, 'publish')\n"
+    "        _unlink_quiet(backup_path)\n"
+    "        _reap_older_tmps(parent, base, my_ver, my_gen)\n"
+    "        _reap_older_staged(fdir, my_ver, my_gen)\n"
+    "    except _PostReplaceStaleError:\n"
+    "        if target_touched:\n"
+    "            _restore_target_from_backup(target, had_prior, backup_path, parent)\n"
+    "        _unlink_quiet(pub_tmp)\n"
+    "        _unlink_quiet(backup_path)\n"
+    "        sys.stdout.write('DIGEST_STALE_DIRTY\\n')\n"
+    "        sys.exit(42)\n"
+    "    except _PostReplaceVerifyError:\n"
+    "        if target_touched:\n"
+    "            _restore_target_from_backup(target, had_prior, backup_path, parent)\n"
+    "        _unlink_quiet(pub_tmp)\n"
+    "        _unlink_quiet(backup_path)\n"
+    "        sys.stdout.write('DIGEST_VERIFY_FAILED_DIRTY\\n')\n"
+    "        sys.exit(43)\n"
+    "    except Exception:\n"
+    "        if target_touched:\n"
+    "            _restore_target_from_backup(target, had_prior, backup_path, parent)\n"
+    "        _unlink_quiet(pub_tmp)\n"
+    "        _unlink_quiet(backup_path)\n"
+    "        raise\n"
 )
 
 _SANDBOX_PUBLISH_INLINE_SCRIPT = (
     "import base64, zlib\n"
     + _SANDBOX_FENCE_HELPERS
-    + "target, tmp_name, b64_zpayload, expected_sha = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
-    "my_ver, my_gen = int(sys.argv[5]), int(sys.argv[6])\n"
-    "parent = os.path.dirname(target) or '.'\n"
-    "base = os.path.basename(target)\n"
-    "tmp_path = os.path.join(parent, tmp_name)\n"
+    + "target, b64_zpayload, expected_sha = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+    "my_ver, my_gen = int(sys.argv[4]), int(sys.argv[5])\n"
     "raw = zlib.decompress(base64.b64decode(b64_zpayload.encode('ascii')))\n"
-    "if hashlib.sha256(raw).hexdigest() != expected_sha:\n"
-    "    raise ValueError('digest payload checksum mismatch')\n"
     "fdir, lock_path, ver_path, intent_path = _fence_paths(target)\n"
     "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
     "try:\n"
@@ -192,23 +337,71 @@ _SANDBOX_PUBLISH_INLINE_SCRIPT = (
     "    if my_ver < cur_ver or my_gen < cur_gen:\n"
     "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
     "        sys.exit(42)\n"
-    "    os.makedirs(parent, exist_ok=True)\n"
-    "    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\n"
+    "    _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path)\n"
+    "finally:\n"
+    "    try:\n"
+    "        fcntl.flock(lfd, fcntl.LOCK_UN)\n"
+    "    finally:\n"
+    "        os.close(lfd)\n"
+    "sys.stdout.write('DIGEST_PUBLISH_OK\\n')\n"
+)
+
+_SANDBOX_PUBLISH_CHUNK_SCRIPT = (
+    "import base64\n"
+    + _SANDBOX_FENCE_HELPERS
+    + "target, stage_name, mode_flag, b64_cchunk = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
+    "my_ver, my_gen = int(sys.argv[5]), int(sys.argv[6])\n"
+    "fdir, lock_path, ver_path, intent_path = _fence_paths(target)\n"
+    "stage_path = os.path.join(fdir, stage_name)\n"
+    "cchunk = base64.b64decode(b64_cchunk.encode('ascii'))\n"
+    "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
+    "try:\n"
+    "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
+    "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
+    "    if my_ver < cur_ver or my_gen < cur_gen:\n"
+    "        _unlink_quiet(stage_path)\n"
+    "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
+    "        sys.exit(42)\n"
+    "    flags = os.O_WRONLY | ((os.O_CREAT | os.O_EXCL) if mode_flag == 'first' else os.O_APPEND)\n"
+    "    fd = os.open(stage_path, flags, 0o600)\n"
     "    with os.fdopen(fd, 'wb') as fh:\n"
-    "        fh.write(raw)\n"
+    "        fh.write(cchunk)\n"
     "        fh.flush()\n"
     "        os.fsync(fh.fileno())\n"
-    "    _write_fence_intent(fdir, intent_path, my_ver, my_gen, 'publish')\n"
-    "    os.chmod(tmp_path, 0o644)\n"
-    "    os.replace(tmp_path, target)\n"
-    "    _fsync_dir(parent)\n"
-    "    _commit_fence_ver(fdir, ver_path, intent_path, my_ver, my_gen, 'publish')\n"
-    "    _reap_older_tmps(parent, base, my_ver, my_gen, keep_name=tmp_name)\n"
-    "    _reap_older_staged(fdir, my_ver, my_gen)\n"
+    "finally:\n"
+    "    try:\n"
+    "        fcntl.flock(lfd, fcntl.LOCK_UN)\n"
+    "    finally:\n"
+    "        os.close(lfd)\n"
+    "sys.stdout.write('DIGEST_CHUNK_OK\\n')\n"
+)
+
+_SANDBOX_PUBLISH_COMMIT_SCRIPT = (
+    "import base64\n"
+    + _SANDBOX_FENCE_HELPERS
+    + "target, stage_name, expected_sha, b64_key = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
+    "my_ver, my_gen = int(sys.argv[5]), int(sys.argv[6])\n"
+    "enc_key = base64.b64decode(b64_key.encode('ascii'))\n"
+    "fdir, lock_path, ver_path, intent_path = _fence_paths(target)\n"
+    "stage_path = os.path.join(fdir, stage_name)\n"
+    "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
+    "try:\n"
+    "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
+    "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
+    "    if my_ver < cur_ver or my_gen < cur_gen:\n"
+    "        _unlink_quiet(stage_path)\n"
+    "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
+    "        sys.exit(42)\n"
+    "    with open(stage_path, 'rb') as sfh:\n"
+    "        cipher_bytes = sfh.read()\n"
+    "    raw = _xor_stream(cipher_bytes, enc_key)\n"
+    "    _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path)\n"
+    "    _unlink_quiet(stage_path)\n"
     "except SystemExit:\n"
+    "    _unlink_quiet(stage_path)\n"
     "    raise\n"
     "except Exception:\n"
-    "    _unlink_quiet(tmp_path)\n"
+    "    _unlink_quiet(stage_path)\n"
     "    raise\n"
     "finally:\n"
     "    try:\n"
@@ -218,12 +411,11 @@ _SANDBOX_PUBLISH_INLINE_SCRIPT = (
     "sys.stdout.write('DIGEST_PUBLISH_OK\\n')\n"
 )
 
-_SANDBOX_PUBLISH_FENCE_BEGIN_SCRIPT = (
+_HOST_PUBLISH_FROM_STAGE_SCRIPT = (
     _SANDBOX_FENCE_HELPERS
-    + "target = sys.argv[1]\n"
-    "my_ver, my_gen = int(sys.argv[2]), int(sys.argv[3])\n"
-    "parent = os.path.dirname(target) or '.'\n"
-    "base = os.path.basename(target)\n"
+    + "target, stage_path, expected_sha = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+    "my_ver, my_gen = int(sys.argv[4]), int(sys.argv[5])\n"
+    "extra_stage_dir = sys.argv[6] if len(sys.argv) > 6 else ''\n"
     "fdir, lock_path, ver_path, intent_path = _fence_paths(target)\n"
     "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
     "try:\n"
@@ -232,40 +424,9 @@ _SANDBOX_PUBLISH_FENCE_BEGIN_SCRIPT = (
     "    if my_ver < cur_ver or my_gen < cur_gen:\n"
     "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
     "        sys.exit(42)\n"
-    "    os.makedirs(parent, exist_ok=True)\n"
-    "    _write_fence_intent(fdir, intent_path, my_ver, my_gen, 'publish')\n"
-    "    _reap_older_tmps(parent, base, my_ver, my_gen)\n"
-    "    _reap_older_staged(fdir, my_ver, my_gen)\n"
-    "finally:\n"
-    "    try:\n"
-    "        fcntl.flock(lfd, fcntl.LOCK_UN)\n"
-    "    finally:\n"
-    "        os.close(lfd)\n"
-    "sys.stdout.write('DIGEST_FENCE_BEGIN_OK\\n')\n"
-)
-
-_SANDBOX_PUBLISH_FENCE_COMMIT_SCRIPT = (
-    _SANDBOX_FENCE_HELPERS
-    + "target, expected_sha = sys.argv[1], sys.argv[2]\n"
-    "my_ver, my_gen = int(sys.argv[3]), int(sys.argv[4])\n"
-    "parent = os.path.dirname(target) or '.'\n"
-    "base = os.path.basename(target)\n"
-    "fdir, lock_path, ver_path, intent_path = _fence_paths(target)\n"
-    "lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)\n"
-    "try:\n"
-    "    fcntl.flock(lfd, fcntl.LOCK_EX)\n"
-    "    cur_ver, cur_gen = _read_fence_watermark(ver_path, intent_path)\n"
-    "    if my_ver < cur_ver or my_gen < cur_gen:\n"
-    "        sys.stdout.write('DIGEST_STALE_VERSION\\n')\n"
-    "        sys.exit(42)\n"
-    "    with open(target, 'rb') as tfh:\n"
-    "        raw = tfh.read()\n"
-    "    if hashlib.sha256(raw).hexdigest() != expected_sha:\n"
-    "        raise ValueError('digest published file checksum mismatch')\n"
-    "    _fsync_dir(parent)\n"
-    "    _commit_fence_ver(fdir, ver_path, intent_path, my_ver, my_gen, 'publish')\n"
-    "    _reap_older_tmps(parent, base, my_ver, my_gen)\n"
-    "    _reap_older_staged(fdir, my_ver, my_gen)\n"
+    "    with open(stage_path, 'rb') as sfh:\n"
+    "        raw = sfh.read()\n"
+    "    _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir)\n"
     "finally:\n"
     "    try:\n"
     "        fcntl.flock(lfd, fcntl.LOCK_UN)\n"
@@ -517,29 +678,79 @@ async def _exec_digest_sandbox_cmd(backend: Any, cmd: str) -> tuple[int, str]:
     return exit_code, output
 
 
-async def _upload_final_bytes_isolated(
-    backend: Any,
+_HOST_PUBLISHER_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
+
+
+def _resolve_host_bind_mount_target(backend: Any, target_path: str) -> str | None:
+    """Resolve the host path when ``backend`` wraps a Docker bind-mount runtime.
+
+    In Docker bind-mount mode (``_dev_mode=True`` + ``_host_work_dir``), routing
+    publish/remove through an isolated host publisher subprocess avoids both
+    cross-device ``EXDEV`` between container ``/tmp`` and the bind mount and
+    ``DockerRuntime._host_write``'s in-place ``open(..., 'wb')`` truncation.
+    """
+    sandbox = getattr(backend, "sandbox", None)
+    runtime = getattr(sandbox, "runtime", None) if sandbox is not None else None
+    if runtime is None or not getattr(runtime, "_dev_mode", False):
+        return None
+    host_work_dir = getattr(runtime, "_host_work_dir", None)
+    host_resolve = getattr(runtime, "_host_resolve", None)
+    if not isinstance(host_work_dir, str) or not host_work_dir.strip() or not callable(host_resolve):
+        return None
+    resolved = host_resolve(target_path)
+    return str(resolved) if isinstance(resolved, str) and resolved else None
+
+
+async def _exec_isolated_host_publisher(script: str, args: list[str]) -> tuple[int, str]:
+    """Run an isolated host publisher subprocess with a minimal clean environment."""
+    clean_env = {k: os.environ[k] for k in _HOST_PUBLISHER_ENV_KEYS if os.environ.get(k)}
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        script,
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=clean_env,
+        start_new_session=True,
+    )
+    out_b, err_b = await proc.communicate()
+    exit_code = int(proc.returncode or 0)
+    output = (out_b + err_b).decode("utf-8", errors="replace")
+    return exit_code, output
+
+
+def _raise_for_publish_outcome(
+    exit_code: int,
+    output: str,
     *,
+    action: str,
     rel_path: str,
-    md_bytes: bytes,
+    expected_version: int,
+    writer_gen: int,
 ) -> None:
-    """Publish final digest bytes directly to ``rel_path`` via the existing backend/host
-    isolated upload interface (``SandboxBackend.aupload_files`` -> ``runtime.upload_file``),
-    without staging or writing plaintext temporary files inside the workspace."""
-    upload_fn = getattr(backend, "aupload_files", None)
-    if not callable(upload_fn):
-        raise RuntimeError(
-            f"Backend {type(backend).__name__} has no isolated publish interface (aupload_files) for {rel_path}"
+    if "DIGEST_STALE_DIRTY" in output:
+        raise StaleDigestWriteError(
+            f"Target-side fence detected stale {action} after replace and restored prior file for {rel_path} "
+            f"(version={expected_version}, writer_gen={writer_gen})",
+            file_dirty=True,
         )
-    responses = await upload_fn([(rel_path, md_bytes)])
-    if not isinstance(responses, (list, tuple)) or not responses:
-        raise RuntimeError(
-            f"Isolated digest publish returned no upload result for {rel_path}"
+    if "DIGEST_VERIFY_FAILED_DIRTY" in output or exit_code == _SANDBOX_FENCE_EXIT_VERIFY:
+        raise StaleDigestWriteError(
+            f"Target-side publish checksum verification failed and restored prior file for {rel_path} "
+            f"(version={expected_version}, writer_gen={writer_gen})",
+            file_dirty=True,
         )
-    first = responses[0]
-    err = first.get("error") if isinstance(first, dict) else getattr(first, "error", None)
-    if err:
-        raise RuntimeError(f"Isolated digest publish failed for {rel_path}: {err}")
+    if exit_code == _SANDBOX_FENCE_EXIT_STALE or "DIGEST_STALE_VERSION" in output:
+        raise StaleDigestWriteError(
+            f"Sandbox target-side fence rejected stale digest {action} for {rel_path} "
+            f"(version={expected_version}, writer_gen={writer_gen})",
+            file_dirty=False,
+        )
+    if exit_code != 0:
+        raise RuntimeError(
+            f"Atomic digest {action} failed for {rel_path} (exit_code={exit_code}): {output.strip()[:300]}"
+        )
 
 
 async def _publish_final_bytes_to_sandbox(
@@ -550,22 +761,47 @@ async def _publish_final_bytes_to_sandbox(
     expected_version: int,
     writer_gen: int,
     rel_path: str,
+    stage_path: str | None = None,
+    stage_dir_abs: str | None = None,
 ) -> None:
-    """Publish ONLY the final digest content with target-side version fencing.
+    """Publish ONLY the final digest content inside one target-side lock with zero workspace temp files.
 
-    - Small inline payloads fit inside one locked atomic sandbox command.
-    - Payloads above ``_INLINE_DIGEST_B64_LIMIT`` never stage chunks or write plaintext
-      temporary files in the workspace: target-side version fencing persists ``intent.json``
-      under ``fcntl.flock``, then the backend's isolated upload interface (``aupload_files``)
-      publishes the final file directly, and the locked commit fence verifies SHA-256 and
-      advances ``ver.json``.
+    - Never calls ``aupload_files`` / ``upload_file`` onto the formal path (which writes
+      ``.<name>.la-*`` temp files inside the workspace on Local/SSH or truncates the formal
+      file in place on Docker bind-mount).
+    - Stages outside the workspace (backend private ``stage_dir_abs`` or target private
+      fence directory ``fdir``), checks version + SHA-256 + replaces atomically via
+      ``os.replace`` inside ONE ``fcntl.flock``, and restores the prior formal file with
+      ``file_dirty=True`` on stale-after-replace or checksum verification failure.
     """
-    base = posixpath.basename(target_path) or "digest.md"
-    tmp_name = f".{base}.digest-publish.{int(expected_version)}.{int(writer_gen)}.{uuid4().hex[:8]}.tmp"
     expected_sha = hashlib.sha256(md_bytes).hexdigest()
-    inline_b64 = base64.b64encode(zlib.compress(md_bytes, level=6)).decode("ascii")
     ver_arg = str(int(expected_version))
     gen_arg = str(int(writer_gen))
+
+    host_bind_target = _resolve_host_bind_mount_target(backend, target_path)
+    if host_bind_target is not None and stage_path:
+        exit_code, output = await _exec_isolated_host_publisher(
+            _HOST_PUBLISH_FROM_STAGE_SCRIPT,
+            [
+                host_bind_target,
+                stage_path,
+                expected_sha,
+                ver_arg,
+                gen_arg,
+                stage_dir_abs or "",
+            ],
+        )
+        _raise_for_publish_outcome(
+            exit_code,
+            output,
+            action="publish",
+            rel_path=rel_path,
+            expected_version=expected_version,
+            writer_gen=writer_gen,
+        )
+        return
+
+    inline_b64 = base64.b64encode(zlib.compress(md_bytes, level=6)).decode("ascii")
     if len(inline_b64) <= _INLINE_DIGEST_B64_LIMIT:
         cmd = " ".join(
             [
@@ -573,7 +809,6 @@ async def _publish_final_bytes_to_sandbox(
                 "-c",
                 shlex.quote(_SANDBOX_PUBLISH_INLINE_SCRIPT),
                 shlex.quote(target_path),
-                shlex.quote(tmp_name),
                 shlex.quote(inline_b64),
                 shlex.quote(expected_sha),
                 shlex.quote(ver_arg),
@@ -581,74 +816,76 @@ async def _publish_final_bytes_to_sandbox(
             ]
         )
         exit_code, output = await _exec_digest_sandbox_cmd(backend, cmd)
-        if exit_code == _SANDBOX_FENCE_EXIT_STALE or "DIGEST_STALE_VERSION" in output:
-            raise StaleDigestWriteError(
-                f"Sandbox target-side fence rejected stale digest publish for {rel_path} "
-                f"(version={expected_version}, writer_gen={writer_gen})",
-                file_dirty=False,
-            )
-        if exit_code != 0:
-            raise RuntimeError(
-                f"Atomic digest publish failed for {rel_path} (exit_code={exit_code}): {output.strip()[:300]}"
-            )
+        _raise_for_publish_outcome(
+            exit_code,
+            output,
+            action="publish",
+            rel_path=rel_path,
+            expected_version=expected_version,
+            writer_gen=writer_gen,
+        )
         return
 
-    # Large-payload publish: NEVER write plaintext temp files or encrypted chunks in the sandbox.
-    # 1. Lock target fence and persist intent.json (zero body bytes sent to sandbox shell).
-    begin_cmd = " ".join(
-        [
-            "python3",
-            "-c",
-            shlex.quote(_SANDBOX_PUBLISH_FENCE_BEGIN_SCRIPT),
-            shlex.quote(target_path),
-            shlex.quote(ver_arg),
-            shlex.quote(gen_arg),
-        ]
-    )
-    exit_code, output = await _exec_digest_sandbox_cmd(backend, begin_cmd)
-    if exit_code == _SANDBOX_FENCE_EXIT_STALE or "DIGEST_STALE_VERSION" in output:
-        raise StaleDigestWriteError(
-            f"Sandbox target-side fence rejected stale digest publish begin for {rel_path} "
-            f"(version={expected_version}, writer_gen={writer_gen})",
-            file_dirty=False,
+    # Large-payload publish: mask payload with an ephemeral key kept strictly in backend memory
+    # and write chunks ONLY to the target-side private fence directory (outside workspace).
+    # Final version check, unmasking, SHA-256 verification, out-of-workspace staging, atomic
+    # os.replace, and post-replace verification all execute inside ONE target-side flock.
+    enc_key = os.urandom(32)
+    cipher_bytes = _xor_stream(md_bytes, enc_key)
+    stage_name = f".stage.{int(expected_version)}.{int(writer_gen)}.{uuid4().hex[:8]}.bin"
+    chunks = [
+        cipher_bytes[i : i + _PUBLISH_CHUNK_RAW_LIMIT]
+        for i in range(0, len(cipher_bytes), _PUBLISH_CHUNK_RAW_LIMIT)
+    ] or [b""]
+    for idx, raw_chunk in enumerate(chunks):
+        mode_flag = "first" if idx == 0 else "append"
+        b64_cchunk = base64.b64encode(raw_chunk).decode("ascii")
+        chunk_cmd = " ".join(
+            [
+                "python3",
+                "-c",
+                shlex.quote(_SANDBOX_PUBLISH_CHUNK_SCRIPT),
+                shlex.quote(target_path),
+                shlex.quote(stage_name),
+                shlex.quote(mode_flag),
+                shlex.quote(b64_cchunk),
+                shlex.quote(ver_arg),
+                shlex.quote(gen_arg),
+            ]
         )
-    if exit_code != 0:
-        raise RuntimeError(
-            f"Atomic digest publish fence begin failed for {rel_path} "
-            f"(exit_code={exit_code}): {output.strip()[:300]}"
+        exit_code, output = await _exec_digest_sandbox_cmd(backend, chunk_cmd)
+        _raise_for_publish_outcome(
+            exit_code,
+            output,
+            action=f"publish chunk {idx}",
+            rel_path=rel_path,
+            expected_version=expected_version,
+            writer_gen=writer_gen,
         )
 
-    # 2. Publish ONLY the final file directly via the backend/host isolated publish interface.
-    await _upload_final_bytes_isolated(
-        backend,
-        rel_path=rel_path,
-        md_bytes=md_bytes,
-    )
-
-    # 3. Verify final file SHA-256 and commit target fence version under flock.
+    b64_key = base64.b64encode(enc_key).decode("ascii")
     commit_cmd = " ".join(
         [
             "python3",
             "-c",
-            shlex.quote(_SANDBOX_PUBLISH_FENCE_COMMIT_SCRIPT),
+            shlex.quote(_SANDBOX_PUBLISH_COMMIT_SCRIPT),
             shlex.quote(target_path),
+            shlex.quote(stage_name),
             shlex.quote(expected_sha),
+            shlex.quote(b64_key),
             shlex.quote(ver_arg),
             shlex.quote(gen_arg),
         ]
     )
     exit_code, output = await _exec_digest_sandbox_cmd(backend, commit_cmd)
-    if exit_code == _SANDBOX_FENCE_EXIT_STALE or "DIGEST_STALE_VERSION" in output:
-        raise StaleDigestWriteError(
-            f"Sandbox target-side fence rejected stale digest commit for {rel_path} "
-            f"(version={expected_version}, writer_gen={writer_gen})",
-            file_dirty=False,
-        )
-    if exit_code != 0:
-        raise RuntimeError(
-            f"Atomic digest publish commit failed for {rel_path} "
-            f"(exit_code={exit_code}): {output.strip()[:300]}"
-        )
+    _raise_for_publish_outcome(
+        exit_code,
+        output,
+        action="publish commit",
+        rel_path=rel_path,
+        expected_version=expected_version,
+        writer_gen=writer_gen,
+    )
 
 
 async def _publish_remove_to_sandbox(
@@ -659,6 +896,26 @@ async def _publish_remove_to_sandbox(
     expected_version: int = 0,
     writer_gen: int = 0,
 ) -> None:
+    host_bind_target = _resolve_host_bind_mount_target(backend, target_path)
+    if host_bind_target is not None:
+        exit_code, output = await _exec_isolated_host_publisher(
+            _SANDBOX_REMOVE_SCRIPT,
+            [
+                host_bind_target,
+                str(int(expected_version)),
+                str(int(writer_gen)),
+            ],
+        )
+        _raise_for_publish_outcome(
+            exit_code,
+            output,
+            action="remove",
+            rel_path=rel_path,
+            expected_version=expected_version,
+            writer_gen=writer_gen,
+        )
+        return
+
     cmd = " ".join(
         [
             "python3",
@@ -670,17 +927,14 @@ async def _publish_remove_to_sandbox(
         ]
     )
     exit_code, output = await _exec_digest_sandbox_cmd(backend, cmd)
-    if exit_code == _SANDBOX_FENCE_EXIT_STALE or "DIGEST_STALE_VERSION" in output:
-        raise StaleDigestWriteError(
-            f"Sandbox target-side fence rejected stale digest remove for {rel_path} "
-            f"(version={expected_version}, writer_gen={writer_gen})",
-            file_dirty=False,
-        )
-    if exit_code != 0:
-        raise RuntimeError(
-            f"Atomic digest remove failed for {rel_path} "
-            f"(exit_code={exit_code}): {output.strip()[:300]}"
-        )
+    _raise_for_publish_outcome(
+        exit_code,
+        output,
+        action="remove",
+        rel_path=rel_path,
+        expected_version=expected_version,
+        writer_gen=writer_gen,
+    )
 
 
 async def _atomic_fenced_publish_on_backend(
@@ -741,6 +995,8 @@ async def _atomic_fenced_publish_on_backend(
                     expected_version=my_ver,
                     writer_gen=my_gen,
                     rel_path=rel_path,
+                    stage_path=stage_path,
+                    stage_dir_abs=stage_dir_abs,
                 )
                 _write_backend_gen(stage_dir_abs, my_ver, my_gen, "write", "committed")
                 _unlink_quiet_local(stage_path)
