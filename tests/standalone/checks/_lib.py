@@ -449,6 +449,7 @@ def ensure_oss_owner_secret(env_path: Path, *, num_bytes: int = 32) -> None:
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+    record_runtime_secret(OWNER_SECRET_ENV_KEY, secret_val)
 
 
 def _resolve_oss_owner_secret(
@@ -508,6 +509,27 @@ def _redact_secrets_text(text: str, env: Mapping[str, str]) -> str:
     return redacted
 
 
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(?:^|_)(?:"
+    r"TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|CREDENTIALS|"
+    r"API_KEY|APIKEY|ACCESS_KEY|ACCESS_KEY_ID|SECRET_KEY|SECRET_ACCESS_KEY|"
+    r"PRIVATE_KEY|ENCRYPTION_KEY|SIGNING_KEY|AUTH_KEY|BEARER|MINIO_ROOT_USER"
+    r")(?:$|_)",
+    re.IGNORECASE,
+)
+
+
+def _is_secret_env_key(key: str) -> bool:
+    upper = (key or "").strip().upper()
+    if not upper:
+        return False
+    if upper in SECRET_ENV_KEYS:
+        return True
+    if upper.endswith("_KEY_PREFIX"):
+        return False
+    return bool(_SECRET_ENV_KEY_RE.search(upper))
+
+
 def scan_artifacts_for_secrets(
     artifacts_dir: Path,
     env_path: Path,
@@ -518,18 +540,26 @@ def scan_artifacts_for_secrets(
 ) -> list[str]:
     """Scan text/log files in ``artifacts_dir`` for secret values from ``env_path`` and runtime sources.
 
-    Covers all ``SECRET_ENV_KEYS`` in ``env_path`` (including Research Host tokens and
-    ``LANGALPHA_OWNER_SECRET``), plus any runtime-generated credentials (access tokens,
-    WebSocket tickets, invite tokens, refresh cookies, passwords) recorded in
-    ``runtime_secrets_path`` / ``STANDALONE_RUNTIME_SECRETS_FILE`` or passed via
-    ``extra_secrets``.
+    Covers all ``SECRET_ENV_KEYS`` and any secret-named keys in ``env_path`` (including
+    Research Host tokens and ``LANGALPHA_OWNER_SECRET``), plus any runtime-generated
+    credentials (access tokens, WebSocket tickets, invite tokens, refresh cookies,
+    passwords) recorded in ``runtime_secrets_path`` / ``STANDALONE_RUNTIME_SECRETS_FILE``
+    or passed via ``extra_secrets``.
 
     Never returns or logs any secret value — only ``<relpath>: leaked <KEY>``.
     """
     env_map = load_env_file(env_path)
     secret_entries: list[tuple[str, str]] = []
+    seen_env_keys: set[str] = set()
     for key in SECRET_ENV_KEYS:
+        seen_env_keys.add(key)
         val = (env_map.get(key) or "").strip()
+        if len(val) >= min_secret_len:
+            secret_entries.append((key, val))
+    for key, raw_val in env_map.items():
+        if key in seen_env_keys or not _is_secret_env_key(key):
+            continue
+        val = (raw_val or "").strip()
         if len(val) >= min_secret_len:
             secret_entries.append((key, val))
 
@@ -562,11 +592,14 @@ def scan_artifacts_for_secrets(
         # Skip binary PostgreSQL custom dumps
         if path.suffix.lower() in (".dump", ".gz", ".tar", ".tgz", ".png", ".jpg"):
             continue
+        rel = str(path.relative_to(artifacts_dir))
         try:
             content = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
+            if (rel, "<unreadable>") not in seen_hits:
+                seen_hits.add((rel, "<unreadable>"))
+                hits.append(f"{rel}: unreadable")
             continue
-        rel = str(path.relative_to(artifacts_dir))
         for key, val in secret_entries:
             if val in content and (rel, key) not in seen_hits:
                 seen_hits.add((rel, key))

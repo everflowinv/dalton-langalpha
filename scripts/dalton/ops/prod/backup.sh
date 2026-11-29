@@ -71,7 +71,7 @@ if [[ "${TAG}" == "auto" ]]; then
 fi
 
 resolve_py() {
-    if [[ -n "${DALTON_REPO_PYTHON:-}" ]] && [[ -x "${DALTON_REPO_PYTHON}" ]]; then
+    if [[ -n "${DALTON_REPO_PYTHON:-}" ]]; then
         printf '%s\n' "${DALTON_REPO_PYTHON}"
     elif [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
         printf '%s\n' "${REPO_ROOT}/.venv/bin/python"
@@ -90,14 +90,132 @@ ASR_JOBS_DIR="${DALTON_ASR_JOBS_DIR:-${REPO_ROOT}/var/dalton/asr_jobs}"
 COMPOSE_FILES="${DALTON_BACKUP_COMPOSE_FILES:-docker-compose.yml:docker-compose.dalton.yml}"
 DETAIL_LOG="${DALTON_BACKUP_DETAIL_LOG:-${HOME}/Library/Logs/dalton-pg-backup-detail.log}"
 
+# Resolve backup set ID early so any early failure (python_check, dotenv parse error, unmounted drive)
+# still emits `set=<ID>` and deploy_main.sh aborts immediately instead of timing out.
+NEXT_ID_FILE="${DALTON_PG_BACKUP_NEXT_ID_FILE:-${HOME}/Library/Logs/.dalton-pg-backup.next-set-id}"
+ACTIVE_ID_FILE="${DALTON_PG_BACKUP_ACTIVE_ID_FILE:-${HOME}/Library/Logs/.dalton-pg-backup.active-set-id}"
+SET_ID_HINT=""
+if [[ -f "${NEXT_ID_FILE}" ]] && [[ ! -L "${NEXT_ID_FILE}" ]]; then
+    SET_ID_HINT="$(tr -d '[:space:]' < "${NEXT_ID_FILE}" 2>/dev/null || true)"
+    rm -f "${NEXT_ID_FILE}" 2>/dev/null || true
+fi
+if [[ -n "${SET_ID_HINT}" ]] && [[ "${SET_ID_HINT}" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; then
+    RUN_SET_ID="${SET_ID_HINT}"
+else
+    RUN_SET_ID="$(date +%Y%m%d-%H%M%S)"
+fi
+
+# Verify the selected Python interpreter can import python-dotenv before proceeding.
+# Never silently fall back to another interpreter when the selected one lacks python-dotenv.
+if [[ -z "${PY_BIN}" ]] || [[ ! -x "${PY_BIN}" ]]; then
+    echo "$(date '+%F %T') fail set=${RUN_SET_ID} python_check: Python 解释器不可执行 (${PY_BIN:-<empty>})；请用仓库 .venv 或设置 DALTON_REPO_PYTHON" >&2
+    exit 1
+fi
+if ! "${PY_BIN}" -c 'import dotenv' >/dev/null 2>&1; then
+    echo "$(date '+%F %T') fail set=${RUN_SET_ID} python_check: Python 解释器 (${PY_BIN}) 无法导入 python-dotenv；请用仓库 .venv 或设置 DALTON_REPO_PYTHON" >&2
+    exit 1
+fi
+
 cd "${REPO_ROOT}"
 
-# Load repo .env into subshell if present (for storage/postgres variables), without echoing secrets.
+# Explicit allowlist of Postgres, object-storage, and backup keys loaded from repo `.env`.
+# Parsed with python-dotenv (`dotenv_values(..., interpolate=True)`), never `source .env`,
+# so unquoted values containing spaces never trigger shell execution or exit 127.
+BACKUP_DOTENV_KEYS=(
+    DATABASE_URL
+    DB_HOST
+    DB_PORT
+    DB_NAME
+    DB_USER
+    DB_PASSWORD
+    DB_SSLMODE
+    POSTGRES_USER
+    POSTGRES_DB
+    POSTGRES_PASSWORD
+    DALTON_BACKUP_PG_DSN
+    STORAGE_PROVIDER
+    STORAGE_ENDPOINT_URL
+    STORAGE_BROWSER_ENDPOINT_URL
+    STORAGE_BUCKET_NAME
+    STORAGE_ACCESS_KEY_ID
+    STORAGE_SECRET_ACCESS_KEY
+    STORAGE_REGION
+    STORAGE_ADDRESSING_STYLE
+    STORAGE_KEY_PREFIX
+    STORAGE_PUBLIC_URL_BASE
+    DALTON_HOST_STORAGE_ENDPOINT_URL
+    S3_ENDPOINT_URL
+    S3_BUCKET_NAME
+    S3_ACCESS_KEY_ID
+    S3_SECRET_ACCESS_KEY
+    S3_REGION
+    S3_PUBLIC_URL_BASE
+    AWS_ACCESS_KEY_ID
+    AWS_SECRET_ACCESS_KEY
+    AWS_SESSION_TOKEN
+    AWS_DEFAULT_REGION
+    AWS_REGION
+    OSS_BUCKET_NAME
+    OSS_ENDPOINT
+    MINIO_ROOT_USER
+    MINIO_ROOT_PASSWORD
+    PUBLIC_APP_URL
+    DALTON_ASR_STORAGE_ENDPOINT_URL
+    DALTON_ASR_STORAGE_BUCKET_NAME
+    DALTON_ASR_STORAGE_ACCESS_KEY_ID
+    DALTON_ASR_STORAGE_SECRET_ACCESS_KEY
+    DALTON_ASR_STORAGE_REGION
+    DALTON_ASR_STORAGE_ADDRESSING_STYLE
+    DALTON_ASR_STORAGE_KEY_PREFIX
+    DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL
+    DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME
+    DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID
+    DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY
+    DALTON_CHAT_UPLOAD_STORAGE_REGION
+    DALTON_CHAT_UPLOAD_STORAGE_ADDRESSING_STYLE
+    DALTON_CHAT_UPLOAD_STORAGE_KEY_PREFIX
+    APP_ENV
+    DALTON_PROFILE
+    COMPOSE_PROJECT_NAME
+    COMPOSE_PROFILES
+    DALTON_BACKUP_MAX_MISSING_REFS
+    DALTON_BACKUP_LOCK_TIMEOUT_S
+    DALTON_BACKUP_PG_DUMP_TIMEOUT_S
+    DALTON_BACKUP_MIRROR_TIMEOUT_S
+    DALTON_BACKUP_SNAPSHOT_IMPORT_TIMEOUT_S
+    DALTON_BACKUP_SET_MODE
+    DALTON_PRUNE_SCRIPT
+    DALTON_BACKUP_ALERTS_FILE
+    DALTON_OPS_ALERTS_FILE
+)
+
+# Parse repo `.env` strictly via Python dotenv parser (allowlisted keys only, fail loud on syntax error).
 if [[ "${DALTON_BACKUP_LOAD_ENV:-1}" == "1" ]] && [[ -f "${REPO_ROOT}/.env" ]] && [[ ! -L "${REPO_ROOT}/.env" ]]; then
-    set -a
-    # shellcheck disable=SC1091
-    source "${REPO_ROOT}/.env" 2>/dev/null || true
-    set +a
+    BACKUP_ENV_KEY_ARGS=()
+    for _bk_key in "${BACKUP_DOTENV_KEYS[@]}"; do
+        BACKUP_ENV_KEY_ARGS+=(--allow-key "${_bk_key}")
+    done
+    ENV_ERR_TMP="$(mktemp "/tmp/backup-sh-dotenv-err.XXXXXX")"
+    trap 'rm -f "${ENV_ERR_TMP}" 2>/dev/null || true' EXIT
+    ENV_EXPORTS=""
+    set +e
+    ENV_EXPORTS="$("${PY_BIN}" "${BACKUP_LIB}" export-dotenv \
+        --env-file "${REPO_ROOT}/.env" \
+        "${BACKUP_ENV_KEY_ARGS[@]}" 2>"${ENV_ERR_TMP}")"
+    ENV_RC=$?
+    set -e
+    if [[ "${ENV_RC}" -ne 0 ]]; then
+        ENV_ERR_LINE="$(tr '\n' ' ' < "${ENV_ERR_TMP}" 2>/dev/null | sed -e 's/[[:space:]]*$//' || true)"
+        rm -f "${ENV_ERR_TMP}" 2>/dev/null || true
+        echo "$(date '+%F %T') fail set=${RUN_SET_ID} dotenv_parse: ${ENV_ERR_LINE}" >&2
+        exit "${ENV_RC}"
+    fi
+    rm -f "${ENV_ERR_TMP}" 2>/dev/null || true
+    trap - EXIT
+    if [[ -n "${ENV_EXPORTS}" ]]; then
+        eval "${ENV_EXPORTS}"
+    fi
+    unset ENV_EXPORTS
 fi
 
 if [[ "${DALTON_BACKUP_SET_MODE:-consistent}" == "legacy" ]]; then
@@ -111,22 +229,6 @@ if [[ "${DALTON_BACKUP_SET_MODE:-consistent}" == "legacy" ]]; then
     fi
     echo "$(date '+%F %T') ok $(du -h "${OUT}" | cut -f1) ${OUT}"
     exit 0
-fi
-
-# Resolve backup set ID BEFORE mount check so any early failure (including
-# unmounted external drive) still emits `set=<ID>` and deploy_main.sh aborts
-# immediately instead of waiting for the full backup timeout.
-NEXT_ID_FILE="${DALTON_PG_BACKUP_NEXT_ID_FILE:-${HOME}/Library/Logs/.dalton-pg-backup.next-set-id}"
-ACTIVE_ID_FILE="${DALTON_PG_BACKUP_ACTIVE_ID_FILE:-${HOME}/Library/Logs/.dalton-pg-backup.active-set-id}"
-SET_ID_HINT=""
-if [[ -f "${NEXT_ID_FILE}" ]] && [[ ! -L "${NEXT_ID_FILE}" ]]; then
-    SET_ID_HINT="$(tr -d '[:space:]' < "${NEXT_ID_FILE}" 2>/dev/null || true)"
-    rm -f "${NEXT_ID_FILE}" 2>/dev/null || true
-fi
-if [[ -n "${SET_ID_HINT}" ]] && [[ "${SET_ID_HINT}" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; then
-    RUN_SET_ID="${SET_ID_HINT}"
-else
-    RUN_SET_ID="$(date +%Y%m%d-%H%M%S)"
 fi
 
 # Verify external drive mount & standard layout before writing anything.
