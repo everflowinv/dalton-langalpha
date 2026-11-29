@@ -321,54 +321,95 @@ async def _drain_revoked_legacy_gws_deletes(
 
     eff_cal = str(calendar_id or "").strip()
     bridge_notified = False
-    try:
-        from src.dalton.capabilities import CapabilityId, has_capability
-        from src.dalton.settings import (
-            get_dalton_bridge_admin_token,
-            get_dalton_bridge_base_url,
-        )
+    bridge_drained = False
+    bridge_fence_required = False
+    bridge_url = ""
+    bridge_headers: dict[str, str] = {}
 
-        if has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
-            base_url = get_dalton_bridge_base_url().rstrip("/")
-            admin_tok = get_dalton_bridge_admin_token()
-            if base_url and admin_tok:
-                import httpx
+    from src.dalton.capabilities import CapabilityId, has_capability
+    from src.dalton.settings import (
+        get_dalton_bridge_admin_token,
+        get_dalton_bridge_base_url,
+    )
 
-                url = f"{base_url}{_LEGACY_GWS_FENCE_BRIDGE_PATH}"
-                headers = {
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {admin_tok}",
-                    "X-Dalton-Bridge-Token": admin_tok,
-                }
-                body = {
-                    "calendar_id": eff_cal,
-                    "revoked_lease_ids": lease_ids,
-                    "drain_timeout_s": max(0.5, float(drain_timeout_s)),
-                }
-                timeout_cfg = httpx.Timeout(
-                    connect=min(2.0, drain_timeout_s),
-                    read=max(2.0, drain_timeout_s + 1.0),
-                    write=min(2.0, drain_timeout_s),
-                    pool=min(2.0, drain_timeout_s),
+    if bridge_http_client is not None:
+        bridge_fence_required = True
+        base_url = (get_dalton_bridge_base_url() or "http://127.0.0.1:8960").rstrip("/")
+        admin_tok = get_dalton_bridge_admin_token() or "test-bridge-token"
+        bridge_url = f"{base_url}{_LEGACY_GWS_FENCE_BRIDGE_PATH}"
+        bridge_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {admin_tok}",
+            "X-Dalton-Bridge-Token": admin_tok,
+        }
+    elif has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
+        base_url = get_dalton_bridge_base_url().rstrip("/")
+        admin_tok = get_dalton_bridge_admin_token()
+        if base_url and admin_tok:
+            bridge_fence_required = True
+            bridge_url = f"{base_url}{_LEGACY_GWS_FENCE_BRIDGE_PATH}"
+            bridge_headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {admin_tok}",
+                "X-Dalton-Bridge-Token": admin_tok,
+            }
+
+    async def _probe_bridge_fence(budget_s: float) -> tuple[bool, bool]:
+        """Send fence request to bridge and return ``(http_ok, executor_confirmed_drained)``."""
+        if not bridge_fence_required or not bridge_url:
+            return False, True
+        try:
+            import httpx
+
+            eff_budget = max(0.1, float(budget_s))
+            body = {
+                "calendar_id": eff_cal,
+                "revoked_lease_ids": lease_ids,
+                "drain_timeout_s": max(0.1, eff_budget),
+            }
+            timeout_cfg = httpx.Timeout(
+                connect=min(2.0, eff_budget),
+                read=max(0.5, eff_budget + 1.0),
+                write=min(2.0, eff_budget),
+                pool=min(2.0, eff_budget),
+            )
+            if bridge_http_client is not None:
+                resp = await bridge_http_client.post(
+                    bridge_url, json=body, headers=bridge_headers, timeout=timeout_cfg
                 )
-                if bridge_http_client is not None:
-                    resp = await bridge_http_client.post(
-                        url, json=body, headers=headers, timeout=timeout_cfg
-                    )
-                else:
-                    async with httpx.AsyncClient(
-                        timeout=timeout_cfg, trust_env=False
-                    ) as owned:
-                        resp = await owned.post(url, json=body, headers=headers)
-                bridge_notified = 200 <= getattr(resp, "status_code", 500) < 300
-    except Exception:
-        logger.warning(
-            "[lifecycle] best-effort bridge legacy_gws fence notification failed for owner=%s",
-            owner_user_id,
-            exc_info=True,
-        )
+            else:
+                async with httpx.AsyncClient(
+                    timeout=timeout_cfg, trust_env=False
+                ) as owned:
+                    resp = await owned.post(bridge_url, json=body, headers=bridge_headers)
+            http_ok = 200 <= getattr(resp, "status_code", 500) < 300
+            if not http_ok:
+                return False, False
+            parsed: Any = None
+            try:
+                parsed = resp.json()
+            except Exception:
+                parsed = None
+            confirmed_drained = (
+                isinstance(parsed, Mapping)
+                and parsed.get("ok") is True
+                and parsed.get("drained") is True
+            )
+            return True, confirmed_drained
+        except Exception:
+            logger.warning(
+                "[lifecycle] bridge legacy_gws fence notification failed for owner=%s",
+                owner_user_id,
+                exc_info=True,
+            )
+            return False, False
 
     deadline = time.monotonic() + max(0.0, float(drain_timeout_s))
+    if bridge_fence_required:
+        bridge_notified, bridge_drained = await _probe_bridge_fence(max(0.1, drain_timeout_s))
+    else:
+        bridge_drained = True
+
     remaining = max(1, len(lease_ids))
     while True:
         try:
@@ -378,15 +419,28 @@ async def _drain_revoked_legacy_gws_deletes(
                 lease_ids=lease_ids or None,
             )
         except Exception:
+            remaining = max(1, len(lease_ids))
             break
-        if remaining <= 0 or time.monotonic() >= deadline:
+        if remaining <= 0 and (not bridge_fence_required or bridge_drained):
             break
-        await asyncio.sleep(max(0.01, float(poll_interval_s)))
+        left_s = deadline - time.monotonic()
+        if left_s <= 0:
+            break
+        await asyncio.sleep(min(max(0.01, float(poll_interval_s)), left_s))
+        if bridge_fence_required and not bridge_drained:
+            left_after_sleep = deadline - time.monotonic()
+            if left_after_sleep <= 0:
+                break
+            notified_now, drained_now = await _probe_bridge_fence(left_after_sleep)
+            bridge_notified = bridge_notified or notified_now
+            bridge_drained = bridge_drained or drained_now
 
+    fully_drained = (remaining <= 0) and (not bridge_fence_required or bridge_drained)
     return {
         "revoked_count": len(lease_ids),
         "bridge_notified": bridge_notified,
-        "drained": remaining <= 0,
+        "bridge_drained": bridge_drained,
+        "drained": fully_drained,
         "remaining": max(0, remaining),
     }
 
@@ -1261,6 +1315,7 @@ async def begin_disconnect_all_services(
                 )
                 purge_ids.append(extra_pid)
 
+    any_drain_timed_out = False
     timed_out_remaining = 0
     timed_out_cal_id = ""
     timed_out_notified = False
@@ -1271,10 +1326,11 @@ async def begin_disconnect_all_services(
             revoked_leases=batch_revoked,
         )
         if not drain_res.get("drained", False):
+            any_drain_timed_out = True
             timed_out_remaining += int(drain_res.get("remaining", 0) or 0)
             timed_out_cal_id = timed_out_cal_id or str(batch_cal_id or "")
             timed_out_notified = timed_out_notified or bool(drain_res.get("bridge_notified", False))
-    if timed_out_remaining > 0:
+    if any_drain_timed_out:
         logger.warning(
             "[integration-disconnect] legacy_gws delete drain timed out for batch owner=%s "
             "purge_ids=%s remaining=%s bridge_notified=%s",
@@ -1956,7 +2012,21 @@ async def finish_disconnect_locked(
                         owner_user_id=ledger.user_id,
                         calendar_id=eff_expected_cal_id or None,
                     )
-                    if inflight_cnt > 0:
+                    need_bridge_confirm = False
+                    if _drain_pass == 0:
+                        from src.dalton.capabilities import CapabilityId, has_capability
+                        from src.dalton.settings import (
+                            get_dalton_bridge_admin_token,
+                            get_dalton_bridge_base_url,
+                        )
+
+                        if (
+                            has_capability(CapabilityId.RESEARCHDATA_BRIDGE)
+                            and bool(get_dalton_bridge_base_url().strip())
+                            and bool(get_dalton_bridge_admin_token().strip())
+                        ):
+                            need_bridge_confirm = True
+                    if inflight_cnt > 0 or need_bridge_confirm:
                         pending_drain_target = (ledger.user_id, eff_expected_cal_id)
 
                 if pending_drain_target is None:

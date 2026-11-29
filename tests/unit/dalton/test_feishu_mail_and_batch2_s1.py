@@ -4017,15 +4017,18 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
     ws_root = tmp_path / "ws_r4_h1"
     ws_root.mkdir(parents=True)
 
-    # Verify default stage dir NEVER lands in `/tmp` or `ws_root`
+    # Verify default stage dir NEVER lands in `/tmp`, `_internal`, or `ws_root`
     default_stage_no_be = render_mod._digest_stage_dir(str(ws_root / "conversations/2026-11-28.md"))
     assert not default_stage_no_be.startswith("/tmp/")
     assert not default_stage_no_be.startswith(str(ws_root))
+    assert "_internal" not in default_stage_no_be
+    assert default_stage_no_be.startswith("/var/lib/dalton/digest-stage/")
     be_with_layout = SimpleNamespace(sandbox=SimpleNamespace(layout=SandboxLayout("/home/workspace")))
     default_stage_with_layout = render_mod._digest_stage_dir(
         "/home/workspace/ws1/conversations/2026-11-28.md", backend=be_with_layout
     )
-    assert default_stage_with_layout.startswith("/home/workspace/_internal/.dalton-digest-stage/")
+    assert default_stage_with_layout.startswith("/var/lib/dalton/digest-stage/")
+    assert "_internal" not in default_stage_with_layout
 
     stage_root = tmp_path / "backend_only_stage_root"
     stage_root.mkdir(parents=True)
@@ -4167,15 +4170,16 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
         assert "DIRTY_SECRET_SHOULD_NEVER_TOUCH_DISK" not in _all_text_under(stage_dir)
         assert list(stage_dir.glob("stage.*")) == []
 
-        # 2. Large-payload (> inline limit) staging lands strictly in backend-only stage_dir
+        # 2. Large-payload (> inline limit) staging lands strictly in server-only stage_dir
+        #    (never via sandbox.runtime.upload_file / _internal, never in workspace)
         #    and leftover stage files are reaped by newer writers.
         monkeypatch.setattr(render_mod, "_INLINE_DIGEST_B64_LIMIT", 8)
         exec_calls = 0
 
-        async def _fail_on_second_exec(cmd: str) -> SimpleNamespace:
+        async def _fail_on_third_exec(cmd: str) -> SimpleNamespace:
             nonlocal exec_calls
             exec_calls += 1
-            if exec_calls == 1:
+            if exec_calls <= 2:
                 return await _run_real_aexec(cmd)
             raise RuntimeError("simulated crash after large stage write")
 
@@ -4184,12 +4188,13 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
                 "ws-1",
                 rel_path,
                 "LARGE_DIRTY_PAYLOAD_XYZ",
-                backend=_make_backend(aexec_fn=_fail_on_second_exec),
+                backend=_make_backend(aexec_fn=_fail_on_third_exec),
                 write_guard=_make_guard(2, 2),
                 date_et="2026-11-28",
             )
         assert "LARGE_DIRTY_PAYLOAD_XYZ" not in _all_text_under(ws_root)
         assert any(p.name.startswith("stage.2.2.") for p in stage_dir.iterdir())
+        assert (stage_dir.stat().st_mode & 0o777) == 0o700
 
         monkeypatch.setattr(render_mod, "_INLINE_DIGEST_B64_LIMIT", 65536)
         await render_mod.write_conversation_file_to_backend(
@@ -4204,11 +4209,42 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
         assert "LARGE_DIRTY_PAYLOAD_XYZ" not in _all_text_under(stage_dir)
         assert list(stage_dir.glob("stage.*")) == []
 
-        # 3. Crash point during write: crash right AFTER 1st os.replace (formal target replaced)
-        #    and BEFORE 2nd os.replace (gen_path updated).
-        #    Target ALREADY holds CLEAN_V4_BODY -> ZERO old body readable!
-        async def _crash_after_target_replace(cmd: str) -> SimpleNamespace:
+        # 3a. Crash point A during write: killed BEFORE os.replace(apply_tmp, target)
+        #     (right after 1st os.replace writes pending fence to .digest-gen).
+        #     - ZERO temp files written in workspace!
+        #     - Stale writer (3, 3) arriving BEFORE retry is STILL rejected!
+        #     - Retry of (4, 4) recovers and publishes cleanly.
+        async def _crash_before_target_replace(cmd: str) -> SimpleNamespace:
             return await _run_crashing_aexec(cmd, crash_after_nth_replace=1)
+
+        with pytest.raises(RuntimeError, match="exit_code=99"):
+            await render_mod.write_conversation_file_to_backend(
+                "ws-1",
+                rel_path,
+                "CLEAN_V4_BODY",
+                backend=_make_backend(aexec_fn=_crash_before_target_replace),
+                write_guard=_make_guard(4, 4),
+                date_et="2026-11-28",
+            )
+        assert [p.name for p in (ws_root / "conversations").iterdir()] == ["2026-11-28.md"]
+        with pytest.raises(render_mod.StaleDigestWriteError) as exc_stale_a:
+            await render_mod.write_conversation_file_to_backend(
+                "ws-1",
+                rel_path,
+                "STALE_V3_DURING_PENDING_WRITE",
+                backend=_make_backend(),
+                write_guard=_make_guard(3, 3),
+                date_et="2026-11-28",
+            )
+        assert exc_stale_a.value.file_dirty is False
+        assert "STALE_V3_DURING_PENDING_WRITE" not in _all_text_under(ws_root)
+
+        # 3b. Crash point B during write: killed right AFTER 2nd os.replace (formal target replaced)
+        #     and BEFORE 3rd os.replace (gen_path updated to committed).
+        #     - Target ALREADY holds CLEAN_V4_BODY -> ZERO old body readable!
+        #     - Stale writer (3, 3) arriving IMMEDIATELY (before retry!) is rejected!
+        async def _crash_after_target_replace(cmd: str) -> SimpleNamespace:
+            return await _run_crashing_aexec(cmd, crash_after_nth_replace=2)
 
         with pytest.raises(RuntimeError, match="exit_code=99"):
             await render_mod.write_conversation_file_to_backend(
@@ -4220,8 +4256,19 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
                 date_et="2026-11-28",
             )
         assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN_V4_BODY"
+        with pytest.raises(render_mod.StaleDigestWriteError) as exc_v3_pre_retry:
+            await render_mod.write_conversation_file_to_backend(
+                "ws-1",
+                rel_path,
+                "STALE_V3_OVERWRITE_BEFORE_RETRY",
+                backend=_make_backend(),
+                write_guard=_make_guard(3, 3),
+                date_et="2026-11-28",
+            )
+        assert exc_v3_pre_retry.value.file_dirty is False
+        assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN_V4_BODY"
 
-        # Retry completes both target and gen_path, then stale writer (3, 3) is rejected.
+        # Retry completes both target and committed gen_path.
         await render_mod.write_conversation_file_to_backend(
             "ws-1",
             rel_path,
@@ -4230,20 +4277,11 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
             write_guard=_make_guard(4, 4),
             date_et="2026-11-28",
         )
-        with pytest.raises(render_mod.StaleDigestWriteError) as exc_v3:
-            await render_mod.write_conversation_file_to_backend(
-                "ws-1",
-                rel_path,
-                "STALE_V3_OVERWRITE_ATTEMPT",
-                backend=_make_backend(),
-                write_guard=_make_guard(3, 3),
-                date_et="2026-11-28",
-            )
-        assert exc_v3.value.file_dirty is False
         assert (ws_root / rel_path).read_text(encoding="utf-8") == "CLEAN_V4_BODY"
 
-        # 4. Crash point during remove: crash right AFTER os.unlink(target) and BEFORE gen_path update.
-        #    Target is ALREADY deleted -> ZERO old body readable!
+        # 4. Crash point during remove: killed right AFTER os.unlink(target) and BEFORE committed gen_path.
+        #    - Target is ALREADY deleted -> ZERO old body readable!
+        #    - Stale writer (4, 4) arriving IMMEDIATELY (before retry!) CANNOT resurrect target!
         async def _crash_after_unlink(cmd: str) -> SimpleNamespace:
             return await _run_crashing_aexec(cmd, crash_after_target_unlink=True)
 
@@ -4256,8 +4294,19 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
                 date_et="2026-11-28",
             )
         assert not (ws_root / rel_path).exists()
+        with pytest.raises(render_mod.StaleDigestWriteError) as exc_v4_pre_retry:
+            await render_mod.write_conversation_file_to_backend(
+                "ws-1",
+                rel_path,
+                "STALE_RESURRECT_BEFORE_RETRY",
+                backend=_make_backend(),
+                write_guard=_make_guard(4, 4),
+                date_et="2026-11-28",
+            )
+        assert exc_v4_pre_retry.value.file_dirty is False
+        assert not (ws_root / rel_path).exists()
 
-        # Retry completes remove & gen_path; stale writer (4, 4) cannot resurrect target!
+        # Retry completes remove & committed gen_path; stale writer (4, 4) still rejected!
         await render_mod.remove_conversation_file_from_backend(
             "ws-1",
             rel_path,
@@ -4277,6 +4326,7 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
         assert exc_v4.value.file_dirty is False
         assert not (ws_root / rel_path).exists()
         assert list(stage_dir.glob("stage.*")) == []
+        assert list(stage_dir.glob("apply.*")) == []
 
 
 @pytest.mark.asyncio
@@ -4544,12 +4594,34 @@ async def test_r4_h3_legacy_gws_delete_race_during_events_get_and_inflight_drain
         if coord_state["disconnected"]:
             return {"allowed": False, "code": "tracker_reconcile_owner_disconnected", "lease_id": None}
         lid = str(uuid4())
-        coord_state["leases"][lid] = {"calendar_id": calendar_id, "event_id": event_id, "status": "active"}
-        return {"allowed": True, "code": "ok", "lease_id": lid, "expires_at": None}
+        exp_iso = (datetime.now(UTC) + timedelta(seconds=float(ttl_seconds or 35.0))).isoformat()
+        coord_state["leases"][lid] = {
+            "calendar_id": calendar_id,
+            "event_id": event_id,
+            "status": "active",
+            "expires_at": exp_iso,
+        }
+        return {"allowed": True, "code": "ok", "lease_id": lid, "expires_at": exp_iso}
+
+    async def _sim_start_lease(
+        *, lease_id: str, owner_user_id: str, calendar_id: str, conn: Any = None
+    ) -> dict[str, Any]:
+        row = coord_state["leases"].get(lease_id)
+        if coord_state["disconnected"] or row is None or row["status"] != "active":
+            return {"allowed": False, "code": "tracker_reconcile_owner_disconnected", "lease_id": None}
+        row["status"] = "executing"
+        row["started_at"] = datetime.now(UTC).isoformat()
+        return {
+            "allowed": True,
+            "code": "ok",
+            "lease_id": lease_id,
+            "expires_at": row.get("expires_at"),
+            "started_at": row["started_at"],
+        }
 
     async def _sim_release_lease(*, lease_id: str, owner_user_id: str, conn: Any = None) -> bool:
         row = coord_state["leases"].get(lease_id)
-        if row is not None and row["status"] in ("active", "revoked"):
+        if row is not None and row["status"] in ("active", "executing", "revoked"):
             row["status"] = "released"
             return True
         return False
@@ -4561,7 +4633,7 @@ async def test_r4_h3_legacy_gws_delete_race_during_events_get_and_inflight_drain
         return sum(
             1
             for lid, row in coord_state["leases"].items()
-            if row["status"] in ("active", "revoked") and (not ids or lid in ids)
+            if row["status"] in ("active", "executing", "revoked") and (not ids or lid in ids)
         )
 
     app = FastAPI()
@@ -4596,6 +4668,7 @@ async def test_r4_h3_legacy_gws_delete_race_during_events_get_and_inflight_drain
         patch.object(integrations_db, "list_pending_tracker_reconcile_ledgers", autospec=True, side_effect=_sim_pending_ledgers),
         patch.object(integrations_db, "get_connection", autospec=True, return_value=None),
         patch.object(integrations_db, "acquire_tracker_calendar_delete_lease", autospec=True, side_effect=_sim_acquire_lease),
+        patch.object(integrations_db, "start_tracker_calendar_delete_lease", autospec=True, side_effect=_sim_start_lease),
         patch.object(integrations_db, "release_tracker_calendar_delete_lease", autospec=True, side_effect=_sim_release_lease),
         patch.object(bridge, "_exec_gws", create_autospec(bridge._exec_gws, side_effect=_exec_gws_case_a)),
     ):
@@ -4652,6 +4725,7 @@ async def test_r4_h3_legacy_gws_delete_race_during_events_get_and_inflight_drain
         patch.object(integrations_db, "list_pending_tracker_reconcile_ledgers", autospec=True, side_effect=_sim_pending_ledgers),
         patch.object(integrations_db, "get_connection", autospec=True, return_value=None),
         patch.object(integrations_db, "acquire_tracker_calendar_delete_lease", autospec=True, side_effect=_sim_acquire_lease),
+        patch.object(integrations_db, "start_tracker_calendar_delete_lease", autospec=True, side_effect=_sim_start_lease),
         patch.object(integrations_db, "release_tracker_calendar_delete_lease", autospec=True, side_effect=_sim_release_lease),
         patch.object(lc.db, "count_inflight_tracker_calendar_delete_leases", autospec=True, side_effect=_sim_count_inflight),
         patch("src.dalton.capabilities.has_capability", autospec=True, return_value=True),
@@ -4672,7 +4746,7 @@ async def test_r4_h3_legacy_gws_delete_race_during_events_get_and_inflight_drain
             coord_state["disconnected"] = True
             revoked_rows = []
             for lid, row in coord_state["leases"].items():
-                if row["status"] == "active":
+                if row["status"] in ("active", "executing"):
                     row["status"] = "revoked"
                     revoked_rows.append({"lease_id": lid, "calendar_id": cal_id})
             assert len(revoked_rows) == 1
@@ -4711,18 +4785,24 @@ async def test_r4_h3_legacy_gws_delete_race_during_events_get_and_inflight_drain
     async def _sim_acquire_and_fence(
         *, owner_user_id: str, calendar_id: str, event_id: str, ttl_seconds: float = 35.0, conn: Any = None
     ) -> dict[str, Any]:
-        coord_state["leases"][prespawn_lid] = {"calendar_id": calendar_id, "status": "revoked"}
+        exp_iso = (datetime.now(UTC) + timedelta(seconds=float(ttl_seconds or 35.0))).isoformat()
+        coord_state["leases"][prespawn_lid] = {
+            "calendar_id": calendar_id,
+            "status": "revoked",
+            "expires_at": exp_iso,
+        }
         # Simulate disconnect fence landing on the bridge right as the lease response returns
         await bridge.handle_tracker_calendar_legacy_gws_fence(
             {"calendar_id": calendar_id, "revoked_lease_ids": [prespawn_lid]}
         )
-        return {"allowed": True, "code": "ok", "lease_id": prespawn_lid, "expires_at": None}
+        return {"allowed": True, "code": "ok", "lease_id": prespawn_lid, "expires_at": exp_iso}
 
     with (
         patch.object(tc_router, "require_capability", autospec=True, return_value=None),
         patch.object(integrations_db, "list_pending_tracker_reconcile_ledgers", autospec=True, return_value=[]),
         patch.object(integrations_db, "get_connection", autospec=True, return_value=None),
         patch.object(integrations_db, "acquire_tracker_calendar_delete_lease", autospec=True, side_effect=_sim_acquire_and_fence),
+        patch.object(integrations_db, "start_tracker_calendar_delete_lease", autospec=True, side_effect=_sim_start_lease),
         patch.object(integrations_db, "release_tracker_calendar_delete_lease", autospec=True, side_effect=_sim_release_lease),
         patch.object(bridge, "_exec_gws", create_autospec(bridge._exec_gws, side_effect=_exec_gws_case_c)),
     ):

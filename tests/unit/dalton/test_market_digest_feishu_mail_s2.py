@@ -246,6 +246,32 @@ async def test_build_mail_bundle_all_seven_modes_and_prepare_body(
         ),
     }
 
+    bound_store: dict[str, dict[str, Any]] = {}
+
+    async def _fake_bind(
+        *,
+        execution_id: str,
+        user_id: str,
+        ingest_backend: str,
+        mode: str,
+        run_mode: str,
+        bound_provider_account_id: str,
+        bound_auth_epoch: int,
+        conn: Any = None,
+    ) -> dict[str, Any]:
+        _ = conn
+        if execution_id not in bound_store:
+            bound_store[execution_id] = {
+                "execution_id": execution_id,
+                "user_id": user_id,
+                "ingest_backend": ingest_backend,
+                "mode": mode,
+                "run_mode": run_mode,
+                "bound_provider_account_id": bound_provider_account_id,
+                "bound_auth_epoch": int(bound_auth_epoch),
+            }
+        return dict(bound_store[execution_id])
+
     with (
         patch.object(
             md_mail,
@@ -257,6 +283,16 @@ async def test_build_mail_bundle_all_seven_modes_and_prepare_body(
             "is_integration_epoch_revoked",
             create_autospec(integrations_db.is_integration_epoch_revoked, return_value=False),
         ),
+        patch.object(
+            md_mail,
+            "bind_market_digest_execution_epoch",
+            create_autospec(md_mail.bind_market_digest_execution_epoch, side_effect=_fake_bind),
+        ),
+        patch.object(
+            md_mail,
+            "verify_bound_feishu_mail_epoch",
+            create_autospec(md_mail.verify_bound_feishu_mail_epoch, return_value=None),
+        ),
     ):
         for backend_name, (
             exp_mode,
@@ -267,9 +303,11 @@ async def test_build_mail_bundle_all_seven_modes_and_prepare_body(
             has_pub,
         ) in expected_matrix.items():
             mock_fresh.reset_mock()
+            per_mode_exec_id = str(uuid.uuid4())
+            per_mode_ident = _sample_owner_identity(owner_id, per_mode_exec_id)
             monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", backend_name)
             bundle = await md_mail.build_market_digest_mail_bundle(
-                identity=ident,
+                identity=per_mode_ident,
                 period="AM",
                 public_client=pub_client,
             )
@@ -290,7 +328,7 @@ async def test_build_mail_bundle_all_seven_modes_and_prepare_body(
 
             claims = md_mail.verify_mail_exchange_handle(bundle["mail_exchange_handle"])
             assert claims["mode"] == exp_mode
-            assert claims["execution_id"] == exec_id
+            assert claims["execution_id"] == per_mode_exec_id
             if has_user:
                 assert claims["bound_auth_epoch"] == 11
                 assert claims["bound_provider_account_id"] == "ou_owner_1"
@@ -693,8 +731,16 @@ async def test_bridge_prepare_accepts_legacy_2key_and_v2_mail_bundle(tmp_path: P
         }
 
     with (
-        patch.object(bridge_mod, "_load_market_digest_prepare_config", return_value=loaded_cfg),
-        patch.object(bridge_mod, "_call_prepare_execution_inputs", side_effect=_fake_prepare),
+        patch.object(
+            bridge_mod,
+            "_load_market_digest_prepare_config",
+            create_autospec(bridge_mod._load_market_digest_prepare_config, return_value=loaded_cfg),
+        ),
+        patch.object(
+            bridge_mod,
+            "_call_prepare_execution_inputs",
+            create_autospec(bridge_mod._call_prepare_execution_inputs, side_effect=_fake_prepare),
+        ),
     ):
         # 1. Legacy 2-key request still accepted
         st1, p1 = await bridge.handle_market_digest_prepare(
@@ -778,7 +824,7 @@ def test_backfill_dedupe_keys_two_levels_and_idempotency(tmp_path: Path) -> None
     def _fake_gws_meta(eid: str) -> dict[str, Any]:
         if eid == "gmail-1":
             return {"payload": {"headers": [{"name": "Message-ID", "value": " <ABC-123@GS.COM> "}]}}
-        raise RuntimeError("deleted in gmail")
+        raise RuntimeError("HTTP 404: Requested entity was not found")
 
     r1 = fmi.backfill_dedupe_keys(conn, gws_get_metadata_fn=_fake_gws_meta)
     assert r1["ok"] is True
@@ -1024,14 +1070,15 @@ def test_3stage_commit_crash_replay_before_and_after_image_queue_and_index_pendi
     vec_conn = cli.init_db()
     out_file = cli.DIGEST_OUTPUT_DIR / "digest_2026-11-28_AM.json"
 
-    fake_embed = lambda texts, _cfg: [[0.1] * funda_ai.DIMS for _ in texts]
+    def _fake_embed(texts: list[str], _cfg: Any) -> list[list[float]]:
+        return [[0.1] * funda_ai.DIMS for _ in texts]
 
-    # Inject crash BEFORE STAGE_IMAGE_QUEUE -> neither dedupe nor committed should be written!
+    # Inject crash BEFORE STAGE_IMAGE_QUEUE -> neither dedupe nor committed nor live chunks/queue written!
     def _fault_before_img(point: str) -> None:
         if point == "before_stage_image_queue":
             raise RuntimeError("injected crash before STAGE_IMAGE_QUEUE")
 
-    with patch.object(cli, "embed_texts", side_effect=fake_embed):
+    with patch.object(cli, "embed_texts", create_autospec(cli.embed_texts, side_effect=_fake_embed)):
         with pytest.raises(RuntimeError, match="injected crash before STAGE_IMAGE_QUEUE"):
             cli._run_feishu_production_mailboxes(
                 proxy=fake_proxy,
@@ -1052,14 +1099,17 @@ def test_3stage_commit_crash_replay_before_and_after_image_queue_and_index_pendi
     assert rec_mid["status"] == "in_progress"
     assert rec_mid["stage_mask"] == fmi.STAGE_EMAIL_CHUNKS
     assert fmi.lookup_ingested_dedupe(vec_conn, rfc_message_id="<gs-semi-1@gs.com>", body_sha256="") is None
+    assert vec_conn.execute("SELECT COUNT(*) FROM email_chunks").fetchone()[0] == 0
     assert list((tmp_path / "state" / "research-images" / "queue").glob("*.json")) == []
+    assert not out_file.exists()
 
     # Inject crash AFTER STAGE_IMAGE_QUEUE (before STAGE_DIGEST_SNAPSHOT) -> Step 0 replays stage 2, stops before 3
+    # Live image queue MUST still be empty (staged artifact only, reader-invisible until commit!).
     def _fault_after_img(point: str) -> None:
         if point == "after_stage_image_queue":
             raise RuntimeError("injected crash after STAGE_IMAGE_QUEUE")
 
-    with patch.object(cli, "embed_texts", side_effect=fake_embed):
+    with patch.object(cli, "embed_texts", create_autospec(cli.embed_texts, side_effect=_fake_embed)):
         with pytest.raises(RuntimeError, match="injected crash after STAGE_IMAGE_QUEUE"):
             cli._run_feishu_production_mailboxes(
                 proxy=fake_proxy,
@@ -1073,12 +1123,15 @@ def test_3stage_commit_crash_replay_before_and_after_image_queue_and_index_pendi
                 vec_conn=vec_conn,
                 inject_fault_fn=_fault_after_img,
             )
-    # Queue JSON was durably persisted; still not marked committed yet!
-    assert len(list((tmp_path / "state" / "research-images" / "queue").glob("*.json"))) == 1
+    # Staged image artifact persisted in reader-invisible staged_artifacts; live queue still empty!
+    assert fmi.load_staged_artifact(tmp_path, "user", "u-msg-1", "image_job") is not None
+    assert list((tmp_path / "state" / "research-images" / "queue").glob("*.json")) == []
+    assert vec_conn.execute("SELECT COUNT(*) FROM email_chunks").fetchone()[0] == 0
+    assert not out_file.exists()
     assert prod_ledger.get_message("user", "u-msg-1")["status"] == "in_progress"
 
     # Next run with no fault: Step 0 completes u-msg-1 AND processes public p-msg-1 (funda-ai)!
-    with patch.object(cli, "embed_texts", side_effect=fake_embed):
+    with patch.object(cli, "embed_texts", create_autospec(cli.embed_texts, side_effect=_fake_embed)):
         res = cli._run_feishu_production_mailboxes(
             proxy=fake_proxy,
             mailboxes=["user", "public"],
@@ -1095,16 +1148,19 @@ def test_3stage_commit_crash_replay_before_and_after_image_queue_and_index_pendi
     assert prod_ledger.get_message("public", "p-msg-1")["status"] == "committed"
     assert fmi.lookup_ingested_dedupe(vec_conn, rfc_message_id="<gs-semi-1@gs.com>", body_sha256="") is not None
     assert fmi.lookup_ingested_dedupe(vec_conn, rfc_message_id="<funda-1@substack.com>", body_sha256="") is not None
-    # Both sales-notes and funda-ai image jobs persisted in queue
+    assert vec_conn.execute("SELECT COUNT(*) FROM email_chunks").fetchone()[0] >= 1
+    # Both sales-notes and funda-ai image jobs published to live queue ONLY after commit
     assert len(list((tmp_path / "state" / "research-images" / "queue").glob("*.json"))) == 2
 
     # funda_ai.Store.index_pending: simulate transient embedding failure -> returns partial;
     # next shift with 0 new emails still retries and completes indexing!
-    with patch.object(cli, "embed_texts", side_effect=RuntimeError("gemini 503")):
+    with patch.object(
+        cli, "embed_texts", create_autospec(cli.embed_texts, side_effect=RuntimeError("gemini 503"))
+    ):
         funda_fail = cli.run_funda_index_pending(cfg, received_count=1)
     assert funda_fail["ok"] is False and funda_fail["status"] == "partial"
 
-    with patch.object(cli, "embed_texts", side_effect=fake_embed):
+    with patch.object(cli, "embed_texts", create_autospec(cli.embed_texts, side_effect=_fake_embed)):
         funda_retry = cli.run_funda_index_pending(cfg, received_count=0)
     assert funda_retry["ok"] is True
     assert funda_retry["status"] == "ok"
@@ -1231,7 +1287,10 @@ def test_research_image_ingest_feishu_proxy_and_channel_paused_preserves_attempt
     # Stub embedding so zero external network calls happen
     import numpy as np
 
-    store.embed = lambda **_kw: np.ones(research_images.DIMS, dtype=np.float32)
+    def _fake_store_embed(*_args: Any, **_kw: Any) -> Any:
+        return np.ones(research_images.DIMS, dtype=np.float32)
+
+    store.embed = create_autospec(store.embed, side_effect=_fake_store_embed)
 
     feishu_job_payload = {
         "mime_payload": {"payload": {"mimeType": "text/plain", "headers": [], "body": {}}},
@@ -1384,7 +1443,13 @@ async def test_r4_codex_prereq2_disconnect_drain_timeout_and_inflight_lease_fenc
         async def _fake_lock(_pid: str) -> Any:
             yield True
 
-        with patch("src.dalton.services.integration_data_purge.try_purge_ledger_lock", _fake_lock):
+        from src.dalton.services import integration_data_purge as purge_mod
+
+        with patch.object(
+            purge_mod,
+            "try_purge_ledger_lock",
+            create_autospec(purge_mod.try_purge_ledger_lock, side_effect=_fake_lock),
+        ):
             with pytest.raises(lc.LegacyGwsDeleteDrainTimeoutError) as exc_info:
                 await lc.finish_disconnect_locked("purge-timeout-1")
     assert exc_info.value.remaining == 1
@@ -1421,17 +1486,24 @@ async def test_r4_codex_prereq2_disconnect_drain_timeout_and_inflight_lease_fenc
             return {}, None
         raise AssertionError(argv)
 
-    async def _slow_acquire(*_a: Any, **_kw: Any) -> tuple[str | None, Any]:
+    async def _slow_acquire(*_a: Any, **_kw: Any) -> tuple[dict[str, Any] | None, Any]:
         lease_entered.set()
         await release_lease.wait()
-        return "lease-inflight-1", None
+        return {
+            "lease_id": "lease-inflight-1",
+            "expires_at": datetime.now(UTC) + timedelta(seconds=30),
+        }, None
 
     async def _fake_release(lid: str, *_a: Any, **_kw: Any) -> None:
         released_leases.append(lid)
 
-    bridge._gcal_invoke = _fake_gcal_invoke
-    bridge._acquire_legacy_gws_delete_lease = _slow_acquire
-    bridge._release_legacy_gws_delete_lease = _fake_release
+    bridge._gcal_invoke = create_autospec(bridge._gcal_invoke, side_effect=_fake_gcal_invoke)
+    bridge._acquire_legacy_gws_delete_lease = create_autospec(
+        bridge._acquire_legacy_gws_delete_lease, side_effect=_slow_acquire
+    )
+    bridge._release_legacy_gws_delete_lease = create_autospec(
+        bridge._release_legacy_gws_delete_lease, side_effect=_fake_release
+    )
 
     del_task = asyncio.create_task(
         bridge._gcal_delete("gws", cal_id, {"event_id": "evt-1"}, 15.0, raw_caller_token="tok")
@@ -1496,7 +1568,16 @@ async def test_market_digest_tools_prepare_legacy_vs_v2_and_read_epoch_check(
             "authorize_market_digest_execution",
             create_autospec(md_tools.authorize_market_digest_execution, return_value={"ok": True}),
         ),
-        patch.object(md_tools, "_post_json", side_effect=_fake_post_json),
+        patch.object(
+            md_tools,
+            "_post_json",
+            create_autospec(md_tools._post_json, side_effect=_fake_post_json),
+        ),
+        patch.object(
+            md_mail,
+            "get_market_digest_execution_epoch_binding",
+            create_autospec(md_mail.get_market_digest_execution_epoch_binding, return_value=None),
+        ),
     ):
         # 1. Default legacy_gws sends exact 2-key body
         out_raw = await md_tool.ainvoke(
@@ -1524,3 +1605,824 @@ async def test_market_digest_tools_prepare_legacy_vs_v2_and_read_epoch_check(
             assert read_out["ok"] is False
             assert read_out["code"] == "integration_epoch_revoked"
 
+
+
+# ---------------------------------------------------------------------------
+# 7. Step 2 Round 2 Regression Tests (Items 2-8)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_s2_r2_item2_calendar_lease_atomic_start_expires_at_and_bridge_drained_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 2: Bridge retains expires_at, atomically registers start execution before events delete,
+    and disconnect waits for bridge JSON drained=true (not just HTTP 200), keeping pending drain on timeout."""
+    bridge_mod = _load_module("test_bridge_s2_r2_item2", SCRIPTS_DIR / "researchdata_bridge.py")
+    cal_id = "tracker-cal-r2@group.calendar.google.com"
+    owner_id = str(uuid.uuid4())
+    monkeypatch.setenv("DALTON_TRACKER_CALENDAR_OWNER_ID", owner_id)
+    monkeypatch.setenv("DALTON_GCAL_CALENDAR_ID", cal_id)
+
+    cfg = SimpleNamespace(admin_token="adm-tok", backend_internal_url="http://backend.local")
+    bridge = object.__new__(bridge_mod.ResearchDataBridge)
+    bridge.cfg = cfg
+    bridge._gcal_http = None
+    bridge._inflight_gcal_deletes = {}
+    bridge._revoked_gcal_delete_leases = bridge_mod.OrderedDict()
+    bridge._fenced_gcal_calendars = {}
+    bridge._fenced_gcal_all_ts = 0.0
+
+    # A. Acquire returns an already-expired expires_at -> bridge refuses without issuing events delete
+    delete_called = False
+
+    async def _fake_gcal_invoke(argv: list[str], _timeout: float, **_kw: Any) -> tuple[Any, Any]:
+        nonlocal delete_called
+        if "get" in argv:
+            return {
+                "id": "evt-r2",
+                "summary": "NVIDIA (NVDA) Earnings — Q3 FY27",
+                "description": "Created by Dalton earnings tracker",
+            }, None
+        if "delete" in argv:
+            delete_called = True
+            return {}, None
+        raise AssertionError(argv)
+
+    async def _acquire_expired(*_a: Any, **_kw: Any) -> tuple[dict[str, Any] | None, Any]:
+        return {
+            "lease_id": "lease-exp-1",
+            "expires_at": datetime.now(UTC) - timedelta(seconds=5),
+        }, None
+
+    released: list[str] = []
+
+    async def _fake_release(lid: str, *_a: Any, **_kw: Any) -> None:
+        released.append(lid)
+
+    bridge._gcal_invoke = create_autospec(bridge._gcal_invoke, side_effect=_fake_gcal_invoke)
+    bridge._acquire_legacy_gws_delete_lease = create_autospec(
+        bridge._acquire_legacy_gws_delete_lease, side_effect=_acquire_expired
+    )
+    bridge._release_legacy_gws_delete_lease = create_autospec(
+        bridge._release_legacy_gws_delete_lease, side_effect=_fake_release
+    )
+
+    res_exp = await bridge._gcal_delete("gws", cal_id, {"event_id": "evt-r2"}, 10.0, raw_caller_token="tok")
+    assert res_exp["ok"] is False
+    assert res_exp["error_code"] == "tracker_reconcile_owner_disconnected"
+    assert delete_called is False
+    assert released == ["lease-exp-1"]
+
+    # B. Acquire response arrives BEFORE fence notification, but backend already revoked lease:
+    #    atomic `_start_legacy_gws_delete_lease` returns refusal -> events delete NEVER issued!
+    async def _acquire_valid(*_a: Any, **_kw: Any) -> tuple[dict[str, Any] | None, Any]:
+        return {
+            "lease_id": "lease-revoked-race",
+            "expires_at": datetime.now(UTC) + timedelta(seconds=30),
+        }, None
+
+    async def _start_refused(*_a: Any, **_kw: Any) -> dict[str, Any] | None:
+        return bridge_mod._gcal_failure(
+            "tracker_reconcile_owner_disconnected",
+            "tracker_reconcile_owner_disconnected",
+            "revoked",
+            "权限或额度",
+        )
+
+    bridge._acquire_legacy_gws_delete_lease.side_effect = _acquire_valid
+    bridge._start_legacy_gws_delete_lease = create_autospec(
+        bridge._start_legacy_gws_delete_lease, side_effect=_start_refused
+    )
+    res_rev = await bridge._gcal_delete("gws", cal_id, {"event_id": "evt-r2"}, 10.0, raw_caller_token="tok")
+    assert res_rev["ok"] is False
+    assert res_rev["error_code"] == "tracker_reconcile_owner_disconnected"
+    assert delete_called is False
+
+    # C. Disconnect `_drain_revoked_legacy_gws_deletes`: bridge returns HTTP 200 with drained=false
+    #    even while DB remaining == 0 -> MUST NOT report drained=True!
+    import httpx
+
+    fake_http = create_autospec(httpx.AsyncClient, instance=True)
+    resp_not_drained = create_autospec(httpx.Response, instance=True)
+    resp_not_drained.status_code = 200
+    resp_not_drained.json.return_value = {"ok": True, "fenced": True, "drained": False}
+    fake_http.post.return_value = resp_not_drained
+
+    with patch.object(
+        lc.db,
+        "count_inflight_tracker_calendar_delete_leases",
+        create_autospec(lc.db.count_inflight_tracker_calendar_delete_leases, return_value=0),
+    ):
+        drain_fail = await lc._drain_revoked_legacy_gws_deletes(
+            owner_user_id=owner_id,
+            calendar_id=cal_id,
+            revoked_leases=[{"lease_id": "l-1"}],
+            drain_timeout_s=0.06,
+            poll_interval_s=0.02,
+            bridge_http_client=fake_http,
+        )
+    assert drain_fail["bridge_notified"] is True
+    assert drain_fail["bridge_drained"] is False
+    assert drain_fail["drained"] is False
+
+    # When bridge confirms drained=true AND DB remaining == 0 -> drained=True!
+    resp_drained = create_autospec(httpx.Response, instance=True)
+    resp_drained.status_code = 200
+    resp_drained.json.return_value = {"ok": True, "fenced": True, "drained": True}
+    fake_http.post.return_value = resp_drained
+
+    with patch.object(
+        lc.db,
+        "count_inflight_tracker_calendar_delete_leases",
+        create_autospec(lc.db.count_inflight_tracker_calendar_delete_leases, return_value=0),
+    ):
+        drain_ok = await lc._drain_revoked_legacy_gws_deletes(
+            owner_user_id=owner_id,
+            calendar_id=cal_id,
+            revoked_leases=[{"lease_id": "l-1"}],
+            drain_timeout_s=0.1,
+            poll_interval_s=0.02,
+            bridge_http_client=fake_http,
+        )
+    assert drain_ok["bridge_drained"] is True
+    assert drain_ok["drained"] is True
+
+
+@pytest.mark.asyncio
+async def test_s2_r2_item3_persistent_epoch_binding_across_workers_shadow_and_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 3: Original account & auth epoch persist in DB (not worker memory);
+    missing/mismatched binding refused in BOTH production & shadow modes; retry prepare never overwrites."""
+    owner_id = str(uuid.uuid4())
+    exec_id = str(uuid.uuid4())
+    monkeypatch.setenv("DALTON_MARKET_DIGEST_OWNER_ID", owner_id)
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "adm-secret-item3")
+    monkeypatch.setenv("DALTON_FEISHU_PUBLIC_MAILBOX_ID", "funda@everflowinv.com")
+
+    db_bindings: dict[str, dict[str, Any]] = {}
+
+    async def _db_bind(
+        *,
+        execution_id: str,
+        user_id: str,
+        ingest_backend: str,
+        mode: str,
+        run_mode: str,
+        bound_provider_account_id: str,
+        bound_auth_epoch: int,
+        conn: Any = None,
+    ) -> dict[str, Any]:
+        _ = conn
+        if execution_id not in db_bindings:
+            db_bindings[execution_id] = {
+                "execution_id": execution_id,
+                "user_id": user_id,
+                "ingest_backend": ingest_backend,
+                "mode": mode,
+                "run_mode": run_mode,
+                "bound_provider_account_id": bound_provider_account_id,
+                "bound_auth_epoch": int(bound_auth_epoch),
+            }
+        return dict(db_bindings[execution_id])
+
+    async def _db_get(execution_id: str, *, conn: Any = None) -> dict[str, Any] | None:
+        _ = conn
+        row = db_bindings.get(execution_id)
+        return dict(row) if row is not None else None
+
+    now = datetime.now(UTC)
+    fresh_ep1 = FreshAccessToken(
+        access_token="u-at-ep1",
+        provider="feishu",
+        service="mail",
+        oauth_client_id="cli_app",
+        provider_account_id="ou_acct_1",
+        auth_epoch=1,
+        token_generation=1,
+        granted_scopes=" ".join(sorted(FEISHU_MAIL_READONLY_SCOPES)),
+        expires_at=now + timedelta(seconds=3600),
+    )
+    fresh_ep2 = FreshAccessToken(
+        access_token="u-at-ep2",
+        provider="feishu",
+        service="mail",
+        oauth_client_id="cli_app",
+        provider_account_id="ou_acct_1",
+        auth_epoch=2,
+        token_generation=1,
+        granted_scopes=" ".join(sorted(FEISHU_MAIL_READONLY_SCOPES)),
+        expires_at=now + timedelta(seconds=3600),
+    )
+    conn_ep1 = _sample_feishu_conn_row(owner_id, account_id="ou_acct_1", auth_epoch=1)
+    conn_ep2 = _sample_feishu_conn_row(owner_id, account_id="ou_acct_1", auth_epoch=2)
+
+    ident = _sample_owner_identity(owner_id, exec_id)
+
+    # 1. Shadow mode (`shadow_compare_user_only`): missing binding on read MUST refuse!
+    monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", "shadow_compare_user_only")
+    with patch.object(
+        md_mail,
+        "get_market_digest_execution_epoch_binding",
+        create_autospec(md_mail.get_market_digest_execution_epoch_binding, side_effect=_db_get),
+    ):
+        with pytest.raises(md_mail.MailExchangeError) as exc_missing:
+            await md_mail.verify_execution_bound_epoch_if_applicable(
+                execution_id=exec_id,
+                user_id=owner_id,
+            )
+    assert exc_missing.value.code == "integration_epoch_revoked"
+
+    # 2. First prepare in shadow_compare_user_only binds (ou_acct_1, epoch=1) durably.
+    with (
+        patch.object(
+            md_mail,
+            "ensure_fresh_access_token",
+            create_autospec(md_mail.ensure_fresh_access_token, return_value=fresh_ep1),
+        ),
+        patch.object(
+            integrations_db,
+            "is_integration_epoch_revoked",
+            create_autospec(integrations_db.is_integration_epoch_revoked, return_value=False),
+        ),
+        patch.object(
+            integrations_db,
+            "get_connection",
+            create_autospec(integrations_db.get_connection, return_value=conn_ep1),
+        ),
+        patch.object(
+            md_mail,
+            "bind_market_digest_execution_epoch",
+            create_autospec(md_mail.bind_market_digest_execution_epoch, side_effect=_db_bind),
+        ),
+    ):
+        b1 = await md_mail.build_market_digest_mail_bundle(identity=ident, period="AM")
+    assert b1 is not None
+    assert db_bindings[exec_id]["bound_auth_epoch"] == 1
+
+    # 3. User disconnects & reconnects to auth_epoch=2:
+    #    - Retry prepare for SAME execution_id MUST fail and MUST NOT overwrite epoch=1!
+    #    - Read on another worker in shadow mode MUST also reject because original epoch=1 != 2!
+    with (
+        patch.object(
+            md_mail,
+            "ensure_fresh_access_token",
+            create_autospec(md_mail.ensure_fresh_access_token, return_value=fresh_ep2),
+        ),
+        patch.object(
+            integrations_db,
+            "is_integration_epoch_revoked",
+            create_autospec(integrations_db.is_integration_epoch_revoked, return_value=False),
+        ),
+        patch.object(
+            integrations_db,
+            "get_connection",
+            create_autospec(integrations_db.get_connection, return_value=conn_ep2),
+        ),
+        patch.object(
+            md_mail,
+            "bind_market_digest_execution_epoch",
+            create_autospec(md_mail.bind_market_digest_execution_epoch, side_effect=_db_bind),
+        ),
+        patch.object(
+            md_mail,
+            "get_market_digest_execution_epoch_binding",
+            create_autospec(md_mail.get_market_digest_execution_epoch_binding, side_effect=_db_get),
+        ),
+    ):
+        with pytest.raises(md_mail.MailExchangeError) as exc_retry:
+            await md_mail.build_market_digest_mail_bundle(identity=ident, period="AM")
+        assert exc_retry.value.code == "integration_epoch_revoked"
+        assert db_bindings[exec_id]["bound_auth_epoch"] == 1
+
+        with pytest.raises(md_mail.MailExchangeError) as exc_read:
+            await md_mail.verify_execution_bound_epoch_if_applicable(
+                execution_id=exec_id,
+                user_id=owner_id,
+            )
+        assert exc_read.value.code == "integration_epoch_revoked"
+
+
+def test_s2_r2_item4_staged_invisible_on_epoch_fail_and_parent_rejects_uncommitted_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 4: Before epoch check passes, vector DB/image queue/formal snapshot are untouched;
+    parent `_select_digest` rejects uncommitted snapshot without valid epoch-bound `mail_commit`,
+    and `_resume` completes staged batch under original epoch."""
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+
+    cli = _load_module("test_md_cli_s2_r2_item4", MD_CLI_PATH)
+    cli.DATA_ROOT = tmp_path
+    cli.WORKSPACE = tmp_path
+    cli.DB_PATH = tmp_path / "skills" / "market-digest" / "vectors.db"
+    cli.DIGEST_OUTPUT_DIR = tmp_path / "skills" / "market-digest" / "output"
+    cli.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cli.DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    fmi = cli.feishu_ingest_helpers()
+    import funda_ai
+
+    sales_eml = _make_eml_bytes(
+        sender="analyst@gs.com",
+        subject="GS Semi Note",
+        body_text="HBM demand remains strong across hyperscalers.",
+        message_id="<gs-item4@gs.com>",
+        html_body='<html><body><img src="cid:img4" width="300" height="200"/></body></html>',
+        inline_png_cid="img4",
+        inline_png_bytes=_make_png_bytes(),
+    )
+    now_ms = int(datetime(2026, 11, 28, 10, 0, tzinfo=UTC).timestamp() * 1000)
+
+    fake_proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    fake_proxy.list_messages.return_value = {"items": ["u-item4-1"], "has_more": False, "page_token": ""}
+    fake_proxy.get_message.return_value = {
+        "message_id": "u-item4-1",
+        "internal_date": str(now_ms),
+        "raw": _make_b64url(sales_eml),
+        "attachments": [],
+    }
+    # Simulate epoch revoked right at final pre-commit epoch check!
+    fake_proxy.check_epoch.side_effect = fmi.EpochRevokedError("integration_epoch_revoked")
+
+    cfg = {
+        "email_sources": {"domains": ["gs.com"], "priority_senders": ["gs"]},
+        "embedding": {"model": "gemini-embedding-2-preview"},
+    }
+    vec_conn = cli.init_db()
+    out_file = cli.DIGEST_OUTPUT_DIR / "digest_2026-11-28_AM.json"
+
+    def _fake_embed(texts: list[str], _cfg: Any) -> list[list[float]]:
+        return [[0.1] * funda_ai.DIMS for _ in texts]
+
+    with patch.object(cli, "embed_texts", create_autospec(cli.embed_texts, side_effect=_fake_embed)):
+        with pytest.raises(fmi.EpochRevokedError):
+            cli._run_feishu_production_mailboxes(
+                proxy=fake_proxy,
+                mailboxes=["user"],
+                config=cfg,
+                date_str="2026-11-28",
+                period="AM",
+                out_file=out_file,
+                prior_emails=[],
+                prior_chunks=0,
+                vec_conn=vec_conn,
+            )
+
+    # All 3 live reader-visible outputs MUST remain empty!
+    assert vec_conn.execute("SELECT COUNT(*) FROM email_chunks").fetchone()[0] == 0
+    assert vec_conn.execute("SELECT COUNT(*) FROM ingested_mail_dedupe").fetchone()[0] == 0
+    assert list((tmp_path / "state" / "research-images" / "queue").glob("*.json")) == []
+    assert not out_file.exists()
+    vec_conn.close()
+
+    # Part B: Parent `_select_digest` rejects uncommitted snapshot without valid epoch-bound `mail_commit`
+    mdi = _load_module("test_mdi_s2_r2_item4", SCRIPTS_DIR / "market_digest_inputs.py")
+    digest_dir = tmp_path / "parent_digest_out"
+    digest_dir.mkdir(parents=True)
+    snap_path = digest_dir / "digest_2026-11-28_AM.json"
+    snap_path.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "status": "emails_fetched",
+                "date": "2026-11-28",
+                "period": "AM",
+                "emails": [{"id": "e1", "from": "a@gs.com", "subject": "S", "body": "B"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    prepare_cfg = SimpleNamespace(digest_output_dir=digest_dir)
+    attempt = {
+        "period": "AM",
+        "started_hkt_date": "2026-11-28",
+        "started_unix": 0.0,
+        "may_cross_midnight": False,
+        "mail_epoch_binding": {
+            "mode": "user_only",
+            "run_mode": "production",
+            "ingest_backend": "feishu_user_only",
+            "bound_provider_account_id": "ou_1",
+            "bound_auth_epoch": 7,
+        },
+    }
+    doc, _raw, kind, err = mdi._select_digest(prepare_cfg, attempt, None)
+    assert doc is None and kind == "error" and err == "uncommitted_mail_batch"
+
+    # Wrong epoch in mail_commit is also rejected
+    snap_path.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "status": "emails_fetched",
+                "date": "2026-11-28",
+                "period": "AM",
+                "emails": [{"id": "e1", "from": "a@gs.com", "subject": "S", "body": "B"}],
+                "mail_commit": {
+                    "committed": True,
+                    "ingest_backend": "feishu_user_only",
+                    "bound_provider_account_id": "ou_1",
+                    "bound_auth_epoch": 8,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    doc2, _raw2, kind2, err2 = mdi._select_digest(prepare_cfg, attempt, None)
+    assert doc2 is None and kind2 == "error" and err2 == "uncommitted_mail_batch"
+
+    # Matching original epoch mail_commit is accepted!
+    snap_path.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "status": "emails_fetched",
+                "date": "2026-11-28",
+                "period": "AM",
+                "emails": [{"id": "e1", "from": "a@gs.com", "subject": "S", "body": "B"}],
+                "mail_commit": {
+                    "committed": True,
+                    "ingest_backend": "feishu_user_only",
+                    "bound_provider_account_id": "ou_1",
+                    "bound_auth_epoch": 7,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    doc3, _raw3, kind3, err3 = mdi._select_digest(prepare_cfg, attempt, None)
+    assert doc3 is not None and kind3 == "file" and err3 is None
+
+
+def test_s2_r2_item5_shadow_all_green_completeness_routing_and_six_shift_streak(
+    tmp_path: Path,
+) -> None:
+    """Item 5: all_green requires complete scan coverage on both paths, zero failed reads,
+    and identical source_type routing; incomplete shifts break and never count toward 6 consecutive shifts."""
+    fmi = _load_module("test_fmi_s2_r2_item5", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+
+    base_shadow = [
+        {
+            "mailbox_key": "user",
+            "feishu_message_id": "fm-1",
+            "source_type": "sales-notes",
+            "rfc_message_id": "m1@gs.com",
+            "body_sha256": "aaa",
+            "image_count": 0,
+        }
+    ]
+    base_prod = [
+        {
+            "id": "gm-1",
+            "source_type": "sales-notes",
+            "rfc_message_id": "m1@gs.com",
+            "body_sha256": "aaa",
+            "image_count": 0,
+        }
+    ]
+
+    # 1. Truncated shadow coverage -> NOT all_green
+    rep_trunc = fmi.build_shadow_compare_report(
+        shadow_items=base_shadow,
+        prod_items=base_prod,
+        date_str="2026-11-25",
+        period="AM",
+        ingest_backend="shadow_compare",
+        shadow_coverage={"pages": 25, "listed": 500, "more_unfetched": True, "failed_reads": 0},
+        prod_coverage={"more_unfetched": False, "failed_reads": 0},
+    )
+    assert rep_trunc["all_green"] is False
+    assert "shadow_coverage_incomplete" in rep_trunc["all_green_reasons"]
+
+    # 2. Detail read failure -> NOT all_green
+    rep_fail_read = fmi.build_shadow_compare_report(
+        shadow_items=base_shadow,
+        prod_items=base_prod,
+        date_str="2026-11-25",
+        period="PM",
+        ingest_backend="shadow_compare",
+        shadow_coverage={"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 1},
+        prod_coverage={"more_unfetched": False, "failed_reads": 0},
+        shadow_failed_reads=1,
+    )
+    assert rep_fail_read["all_green"] is False
+    assert "shadow_read_failed" in rep_fail_read["all_green_reasons"]
+
+    # 3. Source-type routing mismatch -> NOT all_green and auditable diff retained
+    rep_route_diff = fmi.build_shadow_compare_report(
+        shadow_items=base_shadow,
+        prod_items=[{**base_prod[0], "source_type": "funda-ai"}],
+        date_str="2026-11-26",
+        period="AM",
+        ingest_backend="shadow_compare",
+    )
+    assert rep_route_diff["all_green"] is False
+    assert "source_type_mismatch" in rep_route_diff["all_green_reasons"]
+    assert len(rep_route_diff["source_type_diffs"]) == 1
+    assert rep_route_diff["source_type_diffs"][0]["feishu_source_type"] == "sales-notes"
+    assert rep_route_diff["source_type_diffs"][0]["prod_source_type"] == "funda-ai"
+
+    # 4. Consecutive 6-shift counter: 5 green + 1 incomplete + 5 green -> streak is 5 (NOT 6)!
+    shifts = [
+        ("2026-11-20", "AM", True),
+        ("2026-11-20", "PM", True),
+        ("2026-11-21", "AM", True),
+        ("2026-11-21", "PM", True),
+        ("2026-11-22", "AM", True),
+        ("2026-11-22", "PM", False),  # incomplete shift breaks streak!
+        ("2026-11-23", "AM", True),
+        ("2026-11-23", "PM", True),
+        ("2026-11-24", "AM", True),
+        ("2026-11-24", "PM", True),
+        ("2026-11-25", "AM", True),
+    ]
+    for d_str, per, is_complete in shifts:
+        rep = fmi.build_shadow_compare_report(
+            shadow_items=base_shadow,
+            prod_items=base_prod,
+            date_str=d_str,
+            period=per,
+            ingest_backend="shadow_compare",
+            shadow_coverage={"more_unfetched": not is_complete, "failed_reads": 0},
+            prod_coverage={"more_unfetched": False, "failed_reads": 0},
+        )
+        fmi.write_shadow_compare_report(tmp_path, rep)
+    streak5 = fmi.count_consecutive_green_shadow_shifts(tmp_path, required=6)
+    assert streak5["consecutive_green"] == 5
+    assert streak5["ready_for_cutover"] is False
+
+    # Adding 6th consecutive complete green shift reaches ready_for_cutover=True
+    rep6 = fmi.build_shadow_compare_report(
+        shadow_items=base_shadow,
+        prod_items=base_prod,
+        date_str="2026-11-25",
+        period="PM",
+        ingest_backend="shadow_compare",
+        shadow_coverage={"more_unfetched": False, "failed_reads": 0},
+        prod_coverage={"more_unfetched": False, "failed_reads": 0},
+    )
+    fmi.write_shadow_compare_report(tmp_path, rep6)
+    streak6 = fmi.count_consecutive_green_shadow_shifts(tmp_path, required=6)
+    assert streak6["consecutive_green"] == 6
+    assert streak6["ready_for_cutover"] is True
+
+
+def test_s2_r2_item6_fixed_top_junction_floor_and_continuous_incoming_mail_during_resume(
+    tmp_path: Path,
+) -> None:
+    """Item 6: Persist fixed top_target_floor_ms across multi-shift top resumes; preserve uncovered
+    top gap when deep backfill finishes first, and catch continuous incoming mail without skipping."""
+    fmi = _load_module("test_fmi_s2_r2_item6", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    ledger = fmi.FeishuLedger(fmi.prod_ledger_path(tmp_path))
+
+    t0 = 2_000_000_000_000
+    hour = 3_600_000
+    initial_wm = t0 - 10 * hour
+
+    # Live mailbox list (newest first) that grows with continuous incoming mail between shifts!
+    mailbox_msgs: list[tuple[str, int]] = [
+        ("m1", t0 - 1 * hour),
+        ("m2", t0 - 2 * hour),
+        ("m3", t0 - 3 * hour),
+        ("m4", t0 - 70 * hour),  # below initial_wm - 48h -> finishes deep backfill
+    ]
+    ts_map = dict(mailbox_msgs)
+    all_seen: set[str] = set()
+
+    def _list_from_mailbox(
+        _mb: str,
+        *,
+        folder_id: str = "INBOX",
+        page_size: int = 20,
+        page_token: str | None = None,
+    ) -> dict[str, Any]:
+        _ = folder_id, page_size
+        # Page tokens point to a specific message ID (cursor after previous item) so prepending
+        # newer messages does not lose the resume position.
+        if page_token is None:
+            idx = 0
+        else:
+            ids_now = [m[0] for m in mailbox_msgs]
+            idx = ids_now.index(page_token)
+        item = mailbox_msgs[idx][0]
+        next_tok = mailbox_msgs[idx + 1][0] if idx + 1 < len(mailbox_msgs) else ""
+        return {"items": [item], "has_more": bool(next_tok), "page_token": next_tok}
+
+    fake_proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    fake_proxy.list_messages.side_effect = _list_from_mailbox
+
+    # Shift 1 (budget: top=1, backfill=1): scans m1 -> sets backfill_tok="m2", candidate_wm=t(m1);
+    # backfill scans m2 -> sets backfill_tok="m3".
+    fmi.scan_mailbox_folder(
+        proxy=fake_proxy,
+        ledger=ledger,
+        mailbox_key="user",
+        folder_id="INBOX",
+        initial_watermark_ms=initial_wm,
+        max_top_pages=1,
+        max_backfill_pages=1,
+        on_message_id=lambda mid: (all_seen.add(mid) or ts_map[mid]),
+    )
+    c1 = ledger.get_cursor("user", "INBOX")
+    assert c1 is not None and c1["backfill_page_token"] == "m3"
+    assert c1["candidate_new_watermark_ms"] == ts_map["m1"]
+
+    # Between Shift 1 and Shift 2: 2 new messages (new2, new1) arrive at the top!
+    mailbox_msgs = [("new2", t0 + 2 * hour), ("new1", t0 + 1 * hour)] + mailbox_msgs
+    ts_map.update({"new2": t0 + 2 * hour, "new1": t0 + 1 * hour})
+
+    # Shift 2 (budget: top=1, backfill=2):
+    # - Top scans new2 (stops before fixed junction floor t(m1)-10m!) -> persists top_resume_tok="new1"
+    #   AND fixed top_target_floor_ms = t(m1) - 10m!
+    # - Backfill scans m3, m4 -> FINISHES deep backfill while top_resume_tok is STILL pending!
+    fmi.scan_mailbox_folder(
+        proxy=fake_proxy,
+        ledger=ledger,
+        mailbox_key="user",
+        folder_id="INBOX",
+        initial_watermark_ms=initial_wm,
+        max_top_pages=1,
+        max_backfill_pages=2,
+        on_message_id=lambda mid: (all_seen.add(mid) or ts_map[mid]),
+    )
+    c2 = ledger.get_cursor("user", "INBOX")
+    assert c2 is not None
+    assert c2["backfill_page_token"] is None  # deep backfill finished first!
+    assert c2["top_resume_page_token"] == "new1"  # uncovered top gap preserved!
+    assert c2["top_target_floor_ms"] == ts_map["m1"] - fmi.TOP_JUNCTION_OVERLAP_10M_MS
+    assert c2["watermark_internal_date_ms"] == initial_wm  # watermark held until top debt closed!
+
+    # Between Shift 2 and Shift 3: ANOTHER continuous incoming message (new3) arrives at the top!
+    mailbox_msgs = [("new3", t0 + 3 * hour)] + mailbox_msgs
+    ts_map["new3"] = t0 + 3 * hour
+
+    # Shift 3 (budget: top=6, backfill=2):
+    # Resumes top_resume_tok="new1" down to FIXED top_target_floor_ms (catching new1, m1, m2),
+    # then sweeps page 1 with remaining budget to catch continuous incoming mail new3 down to new1!
+    r3 = fmi.scan_mailbox_folder(
+        proxy=fake_proxy,
+        ledger=ledger,
+        mailbox_key="user",
+        folder_id="INBOX",
+        initial_watermark_ms=initial_wm,
+        max_top_pages=6,
+        max_backfill_pages=2,
+        on_message_id=lambda mid: (all_seen.add(mid) or ts_map[mid]),
+    )
+    # EVERY single message (including new1 in the resumed gap AND new3 arrived during resume) was seen!
+    assert {"new3", "new2", "new1", "m1", "m2", "m3", "m4"}.issubset(all_seen)
+    c3 = r3["cursor"]
+    assert c3["top_resume_page_token"] is None
+    assert c3["top_target_floor_ms"] is None
+    assert c3["watermark_internal_date_ms"] == ts_map["new3"]
+
+
+def test_s2_r2_item7_backfill_keeps_transient_failures_retryable_and_upgrades_sha256_to_rfc(
+    tmp_path: Path,
+) -> None:
+    """Item 7: Transient gws errors (429/timeout/401) stay retryable without sha256 fallback;
+    confirmed 404/no-header uses sha256 fallback; existing sha256 row upgrades to standard RFC key."""
+    fmi = _load_module("test_fmi_s2_r2_item7", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    conn = sqlite3.connect(str(tmp_path / "vectors.db"))
+    conn.execute(
+        """
+        CREATE TABLE email_chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            date TEXT NOT NULL,
+            email_id TEXT,
+            message_id TEXT,
+            sender TEXT,
+            subject TEXT,
+            chunk_index INTEGER,
+            content TEXT NOT NULL
+        )
+        """
+    )
+    for eid, body in [
+        ("gm-rate-limit", "From: a@gs.com\nSubject: S1\n\nBody rate limited."),
+        ("gm-timeout", "From: a@gs.com\nSubject: S2\n\nBody timed out."),
+        ("gm-auth", "From: a@gs.com\nSubject: S3\n\nBody auth err."),
+        ("gm-no-hdr", "From: a@gs.com\nSubject: S4\n\nBody no header."),
+        ("gm-upgrade", "From: a@gs.com\nSubject: S5\n\nBody previously sha256."),
+    ]:
+        conn.execute(
+            "INSERT INTO email_chunks (date, email_id, message_id, sender, subject, chunk_index, content) VALUES (?,?,?,?,?,?,?)",
+            ("2026-11-28", eid, None, "a@gs.com", "S", 0, body),
+        )
+    conn.commit()
+    fmi.ensure_dedupe_table(conn)
+    # Pre-seed gm-upgrade with an existing sha256 fallback key
+    old_sha = fmi.canonical_body_sha256("Body previously sha256.")
+    fmi.record_ingested_dedupe(
+        conn,
+        dedupe_key=f"sha256:{old_sha}",
+        gmail_email_id="gm-upgrade",
+        rfc_message_id="",
+        body_sha256=old_sha,
+        source_channel="legacy_gws_backfill",
+        source_msg_id="gm-upgrade",
+    )
+
+    def _run1_meta(eid: str) -> dict[str, Any]:
+        if eid == "gm-rate-limit":
+            raise RuntimeError("HTTP 429 Too Many Requests: rate limit exceeded")
+        if eid == "gm-timeout":
+            raise TimeoutError("request timed out")
+        if eid == "gm-auth":
+            raise RuntimeError("HTTP 401 Unauthorized: token expired")
+        if eid == "gm-no-hdr":
+            return {"id": eid, "payload": {"headers": [{"name": "Subject", "value": "S4"}]}}
+        if eid == "gm-upgrade":
+            return {"id": eid, "payload": {"headers": [{"name": "Message-ID", "value": "<UPGRADED@GS.COM>"}]}}
+        raise AssertionError(eid)
+
+    r1 = fmi.backfill_dedupe_keys(conn, gws_get_metadata_fn=_run1_meta)
+    assert r1["ok"] is False
+    assert r1["retryable_errors"] == 3
+    assert r1["backfilled_sha256"] == 1  # ONLY gm-no-hdr got sha256 fallback!
+    assert r1["upgraded_rfc"] == 1  # gm-upgrade upgraded to standard RFC key!
+    # Transient failures MUST NOT have written sha256 fallback keys
+    for eid in ("gm-rate-limit", "gm-timeout", "gm-auth"):
+        row = conn.execute("SELECT 1 FROM ingested_mail_dedupe WHERE gmail_email_id = ?", (eid,)).fetchone()
+        assert row is None
+    # gm-upgrade now has standard rfc:upgraded@gs.com key
+    assert fmi.lookup_ingested_dedupe(conn, rfc_message_id="<upgraded@gs.com>", body_sha256="") is not None
+
+    # Second run after transient errors clear: all 3 retry and succeed with RFC keys!
+    def _run2_meta(eid: str) -> dict[str, Any]:
+        if eid in ("gm-rate-limit", "gm-timeout", "gm-auth"):
+            return {"id": eid, "payload": {"headers": [{"name": "Message-ID", "value": f"<{eid}@gs.com>"}]}}
+        if eid == "gm-no-hdr":
+            return {"id": eid, "payload": {"headers": [{"name": "Subject", "value": "S4"}]}}
+        raise AssertionError(f"should already have RFC key: {eid}")
+
+    r2 = fmi.backfill_dedupe_keys(conn, gws_get_metadata_fn=_run2_meta)
+    assert r2["ok"] is True
+    assert r2["retryable_errors"] == 0
+    assert r2["backfilled_rfc"] == 3
+    conn.close()
+
+
+def test_s2_r2_item8_self_test_requires_mailboxes_and_redacts_diagnostics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Item 8: self-test checks each required mailbox per mode, fails when proxy descriptor missing,
+    and emits only status & stable error codes (no Gemini key prefix, no raw SDK exception text)."""
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", "feishu_mail")
+    secret_key = "AIzaSySUPERSECRETKEY1234567890"
+    monkeypatch.setenv("GEMINI_API_KEY", secret_key)
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+
+    cli = _load_module("test_md_cli_s2_r2_item8", MD_CLI_PATH)
+    cli.DATA_ROOT = tmp_path
+    cli.WORKSPACE = tmp_path
+    cli.DB_PATH = tmp_path / "skills" / "market-digest" / "vectors.db"
+    cli.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cli.JSON_MODE = True
+
+    cfg = {
+        "email_sources": {"domains": ["gs.com"], "priority_senders": ["gs"]},
+        "embedding": {"model": "gemini-embedding-2-preview"},
+        "sections": [],
+    }
+    args = SimpleNamespace(mail_proxy_stdin=False)
+
+    # Inject a google.genai stub that raises an exception containing sensitive SDK text
+    class _BrokenModels:
+        def embed_content(self, **_kw: Any) -> Any:
+            raise RuntimeError("RAW_SDK_ERROR_LEAK api_key=AIzaSySUPERSECRET")
+
+    class _BrokenClient:
+        def __init__(self, **_kw: Any) -> None:
+            self.models = _BrokenModels()
+
+    fake_genai = SimpleNamespace(Client=_BrokenClient)
+    fake_google = SimpleNamespace(genai=fake_genai)
+
+    with patch.dict(sys.modules, {"google": fake_google, "google.genai": fake_genai}):
+        cli.cmd_self_test(args, cfg)
+
+    out_text = capsys.readouterr().out
+    payload = json.loads(out_text)
+    assert payload["ok"] is False
+    assert payload["backend"] == "feishu_mail"
+    checks = payload["checks"]
+    # Both required mailboxes for feishu_mail failed explicitly when proxy descriptor is missing!
+    assert checks["feishu_user_mailbox"] == {"ok": False, "error_code": "missing_mail_proxy_descriptor"}
+    assert checks["feishu_public_mailbox"] == {"ok": False, "error_code": "missing_mail_proxy_descriptor"}
+    # No key prefix and no raw SDK exception text anywhere in output!
+    assert "key_prefix" not in checks["gemini_api_key"]
+    assert checks["gemini_api_key"] == {"ok": True, "configured": True}
+    assert checks["gemini_embedding"] == {"ok": False, "error_code": "gemini_embedding_failed"}
+    assert "AIzaSy" not in out_text
+    assert "RAW_SDK_ERROR_LEAK" not in out_text

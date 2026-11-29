@@ -1276,6 +1276,111 @@ def _confirmed_digest_stdout(child: ChildResult, period: str) -> dict[str, Any] 
     return {"date": date_value, "status": str(status), "doc": doc}
 
 
+def _extract_mail_epoch_binding(mail_bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract non-secret original account & auth-epoch binding metadata from ``mail_bundle``."""
+    mode = str(mail_bundle.get("mode") or "").strip()
+    run_mode = str(mail_bundle.get("run_mode") or "").strip()
+    ingest_backend = str(mail_bundle.get("ingest_backend") or "").strip()
+    user_mb = mail_bundle.get("user_mailbox")
+    bound_epoch = 0
+    bound_acct = ""
+    if isinstance(user_mb, Mapping):
+        try:
+            bound_epoch = int(user_mb.get("auth_epoch") or 0)
+        except (TypeError, ValueError):
+            bound_epoch = 0
+        bound_acct = str(user_mb.get("provider_account_id") or "").strip()
+    handle = str(mail_bundle.get("mail_exchange_handle") or "").strip()
+    if handle and (bound_epoch <= 0 or not bound_acct):
+        try:
+            import base64 as _b64
+
+            body_b64 = handle.split(".", 1)[0]
+            pad = "=" * ((-len(body_b64)) % 4)
+            claims = json.loads(_b64.urlsafe_b64decode((body_b64 + pad).encode("ascii")).decode("utf-8"))
+            if isinstance(claims, Mapping):
+                if bound_epoch <= 0:
+                    bound_epoch = int(claims.get("bound_auth_epoch") or 0)
+                if not bound_acct:
+                    bound_acct = str(claims.get("bound_provider_account_id") or "").strip()
+        except Exception:
+            pass
+    return {
+        "mode": mode,
+        "run_mode": run_mode,
+        "ingest_backend": ingest_backend,
+        "bound_provider_account_id": bound_acct,
+        "bound_auth_epoch": bound_epoch,
+    }
+
+
+def _validate_mail_epoch_binding(raw: object) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        return None
+    mode = str(raw.get("mode") or "").strip()
+    run_mode = str(raw.get("run_mode") or "").strip()
+    ingest_backend = str(raw.get("ingest_backend") or "").strip()
+    if mode not in ("dual_feishu", "user_only", "public_only"):
+        return None
+    if run_mode not in ("shadow", "production"):
+        return None
+    if not ingest_backend:
+        return None
+    raw_epoch = raw.get("bound_auth_epoch")
+    if isinstance(raw_epoch, bool) or not isinstance(raw_epoch, int) or raw_epoch < 0:
+        return None
+    raw_acct = raw.get("bound_provider_account_id")
+    if not isinstance(raw_acct, str):
+        return None
+    return {
+        "mode": mode,
+        "run_mode": run_mode,
+        "ingest_backend": ingest_backend,
+        "bound_provider_account_id": raw_acct.strip(),
+        "bound_auth_epoch": raw_epoch,
+    }
+
+
+def _mail_epoch_bindings_match(existing: Mapping[str, Any], incoming: Mapping[str, Any]) -> bool:
+    if str(existing.get("mode") or "") != str(incoming.get("mode") or ""):
+        return False
+    if str(existing.get("mode") or "") in ("dual_feishu", "user_only") or int(
+        existing.get("bound_auth_epoch") or 0
+    ) > 0:
+        if int(existing.get("bound_auth_epoch") or 0) != int(incoming.get("bound_auth_epoch") or 0):
+            return False
+        if str(existing.get("bound_provider_account_id") or "") != str(
+            incoming.get("bound_provider_account_id") or ""
+        ):
+            return False
+    return True
+
+
+def _mail_commit_matches_binding(doc: Mapping[str, Any], binding: Mapping[str, Any]) -> bool:
+    """Verify a digest file carries a valid commit record bound to ``binding``'s original epoch."""
+    commit = doc.get("mail_commit")
+    if not isinstance(commit, Mapping) or commit.get("committed") is not True:
+        return False
+    if str(commit.get("ingest_backend") or "").strip() != str(binding.get("ingest_backend") or "").strip():
+        return False
+    uses_user = str(binding.get("mode") or "") in ("dual_feishu", "user_only") or int(
+        binding.get("bound_auth_epoch") or 0
+    ) > 0
+    if uses_user:
+        try:
+            commit_epoch = int(commit.get("bound_auth_epoch") or 0)
+        except (TypeError, ValueError):
+            return False
+        if commit_epoch != int(binding.get("bound_auth_epoch") or 0):
+            return False
+        exp_acct = str(binding.get("bound_provider_account_id") or "").strip()
+        if exp_acct and str(commit.get("bound_provider_account_id") or "").strip() != exp_acct:
+            return False
+    return True
+
+
 def _select_digest(
     config: PrepareConfig,
     attempt: Mapping[str, Any],
@@ -1284,6 +1389,7 @@ def _select_digest(
     """Return ``(doc, raw, kind, error)``. ``kind`` is file, empty, or error."""
 
     period = str(attempt["period"])
+    mail_binding = _validate_mail_epoch_binding(attempt.get("mail_epoch_binding"))
     if confirmed is not None:
         if confirmed["status"] in DIGEST_FILE_STATUSES:
             directory = config.digest_output_dir
@@ -1302,12 +1408,15 @@ def _select_digest(
         emails = doc.get("emails")
         if confirmed["status"] == DIGEST_EMPTY_STATUS and isinstance(emails, list) and not emails:
             return doc, raw, "empty", None
+        if mail_binding is not None and not _mail_commit_matches_binding(doc, mail_binding):
+            return None, None, "error", "uncommitted_mail_batch"
         return doc, raw, "file", None
     started = str(attempt["started_hkt_date"])
     primary_doc, primary_raw, primary_path, primary_error = _load_digest_file(config, started, period)
     if primary_error not in {None, "missing"}:
         return None, None, "error", "too_large" if primary_error == "too_large" else "invalid"
     secondary: tuple[dict[str, Any], bytes] | None = None
+    uncommitted_seen = False
     if attempt.get("may_cross_midnight"):
         next_day = _next_date(started)
         sec_doc, sec_raw, sec_path, sec_error = _load_digest_file(config, next_day, period)
@@ -1320,7 +1429,10 @@ def _select_digest(
             and sec_path is not None
             and _is_fresh(sec_path, float(attempt["started_unix"]))
         ):
-            secondary = (sec_doc, sec_raw)
+            if mail_binding is not None and not _mail_commit_matches_binding(sec_doc, mail_binding):
+                uncommitted_seen = True
+            else:
+                secondary = (sec_doc, sec_raw)
     primary = None
     if (
         primary_error is None
@@ -1329,13 +1441,18 @@ def _select_digest(
         and primary_path is not None
         and _is_fresh(primary_path, float(attempt["started_unix"]))
     ):
-        primary = (primary_doc, primary_raw)
+        if mail_binding is not None and not _mail_commit_matches_binding(primary_doc, mail_binding):
+            uncommitted_seen = True
+        else:
+            primary = (primary_doc, primary_raw)
     if primary and secondary:
         return None, None, "error", "ambiguous"
     if primary:
         return primary[0], primary[1], "file", None
     if secondary:
         return secondary[0], secondary[1], "file", None
+    if uncommitted_seen:
+        return None, None, "error", "uncommitted_mail_batch"
     if primary_path is not None and primary_error == "missing":
         return None, None, "error", "missing"
     return None, None, "error", "missing"
@@ -1578,6 +1695,10 @@ def _capture_digest(
         return "stop"
     if error == "too_large":
         _mark_unresolved(attempt, "digest_output_too_large", outcome="too_large")
+        _persist(state_root, attempt)
+        return "stop"
+    if error == "uncommitted_mail_batch":
+        _mark_unresolved(attempt, "uncommitted_mail_batch", outcome="uncommitted_mail_batch")
         _persist(state_root, attempt)
         return "stop"
     if kind == "file" and doc is not None:
@@ -2352,6 +2473,8 @@ def _digest_failure_reason(error: str | None, outcome: object) -> str:
         return "digest_output_too_large"
     if error == "ambiguous":
         return "digest_ambiguous_output"
+    if error == "uncommitted_mail_batch":
+        return "uncommitted_mail_batch"
     if error == "invalid":
         return "digest_invalid_output"
     if outcome == "timeout":
@@ -2442,8 +2565,19 @@ def _resume(
     attempt: dict[str, Any],
     runner: JsonCommandRunner,
     env_builder: NonarchiveEnvBuilder,
+    *,
+    mail_bundle: Mapping[str, Any] | None = None,
+    backend_base_url: str = "",
+    admin_token: str = "",
 ) -> dict[str, Any]:
-    """Continue one claimed batch. This never starts another digest command."""
+    """Continue one claimed batch.
+
+    For legacy Gmail attempts this never restarts the digest child. For Feishu
+    mail-staged attempts where the prior child exited before writing an
+    epoch-committed batch snapshot, recovery re-invokes the child under the
+    original bound epoch so Step 0 completes staged artifacts rather than
+    delivering a half-committed batch.
+    """
 
     _attach_state(attempt, state_root)
     if attempt.get("phase") == "complete":
@@ -2469,14 +2603,77 @@ def _resume(
             _mark_unresolved(attempt, "digest_child_may_still_be_running", outcome="still_running")
             _persist(state_root, attempt)
             return _public_from_attempt(attempt, digest_invoked=False, tmtb_invoked=False, reused=False)
+    digest_invoked = False
     if not _mail_terminal(attempt):
         if not _recover_digest_file(config, state_root, attempt):
-            return _public_from_attempt(attempt, digest_invoked=False, tmtb_invoked=False, reused=False)
+            existing_mail_binding = _validate_mail_epoch_binding(attempt.get("mail_epoch_binding"))
+            can_resume_feishu = (
+                existing_mail_binding is not None
+                and mail_bundle is not None
+                and attempt.get("digest", {}).get("outcome") != "revoked"
+            )
+            if not can_resume_feishu:
+                return _public_from_attempt(attempt, digest_invoked=False, tmtb_invoked=False, reused=False)
+            assert existing_mail_binding is not None
+            assert mail_bundle is not None
+            incoming_binding = _extract_mail_epoch_binding(mail_bundle)
+            if not _mail_epoch_bindings_match(existing_mail_binding, incoming_binding):
+                _mark_unresolved(attempt, "integration_epoch_revoked", outcome="revoked")
+                _persist(state_root, attempt)
+                return _public_from_attempt(attempt, digest_invoked=False, tmtb_invoked=False, reused=False)
+            digest_invoked = True
+            child_env = _child_env(config, env_builder)
+            attempt["mail_bundle"] = mail_bundle
+            mail_proxy: Any = None
+            stdin_bytes: bytes | None = None
+            try:
+                mail_proxy, stdin_bytes = _start_mail_uds_proxy(
+                    mail_bundle,
+                    backend_base_url=backend_base_url,
+                    admin_token=admin_token,
+                )
+                attempt["_mail_proxy"] = mail_proxy
+                child = _invoke(
+                    config,
+                    runner,
+                    _digest_argv(config, str(attempt["period"]), use_mail_proxy_stdin=True),
+                    child_env,
+                    lambda pid: _note_digest_spawn(state_root, attempt, pid),
+                    input_bytes=stdin_bytes,
+                )
+            except Exception:
+                _clear_dead_pid(attempt["digest"])
+                if attempt["digest"].get("still_running"):
+                    _mark_unresolved(attempt, "digest_child_may_still_be_running", outcome="still_running")
+                else:
+                    _mark_unresolved(attempt, "digest_runner_exception", outcome="runner_exception")
+                _persist(state_root, attempt)
+                return _public_from_attempt(attempt, digest_invoked=True, tmtb_invoked=False, reused=False)
+            finally:
+                proxy_revoked = bool(getattr(mail_proxy, "is_revoked", False)) if mail_proxy is not None else False
+                if mail_proxy is not None:
+                    try:
+                        mail_proxy.stop()
+                    except Exception:
+                        pass
+                attempt.pop("mail_bundle", None)
+                attempt.pop("_mail_proxy", None)
+            if proxy_revoked:
+                _mark_unresolved(attempt, "integration_epoch_revoked", outcome="revoked")
+                _persist(state_root, attempt)
+                return _public_from_attempt(attempt, digest_invoked=True, tmtb_invoked=False, reused=False)
+            parsed_stdout = _parse_json_object(child.stdout)
+            if isinstance(parsed_stdout, dict) and parsed_stdout.get("code") == "integration_epoch_revoked":
+                _mark_unresolved(attempt, "integration_epoch_revoked", outcome="revoked")
+                _persist(state_root, attempt)
+                return _public_from_attempt(attempt, digest_invoked=True, tmtb_invoked=False, reused=False)
+            if _capture_digest(config, state_root, attempt, child) != "ready":
+                return _public_from_attempt(attempt, digest_invoked=True, tmtb_invoked=False, reused=False)
     elif not _load_terminal_emails(config, state_root, attempt):
         return _public_from_attempt(attempt, digest_invoked=False, tmtb_invoked=False, reused=False)
     tmtb = attempt.get("tmtb")
     claimed = isinstance(tmtb, dict) and bool(tmtb.get("claimed"))
-    return _finish_tmtb(
+    finished = _finish_tmtb(
         config,
         state_root,
         attempt,
@@ -2484,6 +2681,9 @@ def _resume(
         env_builder,
         allow_call=not claimed,
     )
+    if digest_invoked:
+        finished["digest_invoked"] = True
+    return finished
 
 
 def _start_mail_uds_proxy(
@@ -2524,6 +2724,7 @@ def _begin(
     attempt = _new_attempt(config, period, hong_kong_date(now), now)
     _attach_state(attempt, state_root)
     if mail_bundle is not None:
+        attempt["mail_epoch_binding"] = _extract_mail_epoch_binding(mail_bundle)
         attempt["mail_bundle"] = mail_bundle
     _persist(state_root, attempt)
     if on_persisted is not None:
@@ -2817,11 +3018,15 @@ def _binding_refusal(code: str, automation_execution_id: str | None) -> dict[str
     }
 
 
+_OPTIONAL_BINDING_KEYS = frozenset({"mail_epoch_binding"})
+
+
 def _validated_binding(
     document: Mapping[str, Any],
     canonical_id: str,
 ) -> dict[str, Any] | None:
-    if set(document) != _BINDING_KEYS:
+    doc_keys = set(document)
+    if not _BINDING_KEYS.issubset(doc_keys) or not doc_keys.issubset(_BINDING_KEYS | _OPTIONAL_BINDING_KEYS):
         return None
     schema = document.get("schema")
     if schema != SCHEMA or isinstance(schema, bool):
@@ -2861,7 +3066,7 @@ def _validated_binding(
         hashes = _copy_hashes(raw_hashes)
         if hashes is None:
             return None
-    return {
+    out: dict[str, Any] = {
         "schema": SCHEMA,
         "automation_execution_id": canonical_id,
         "period": period,
@@ -2871,6 +3076,12 @@ def _validated_binding(
         "batch_id": batch_id,
         "hashes": hashes,
     }
+    if "mail_epoch_binding" in document:
+        validated_mb = _validate_mail_epoch_binding(document.get("mail_epoch_binding"))
+        if validated_mb is None:
+            return None
+        out["mail_epoch_binding"] = validated_mb
+    return out
 
 
 def _load_binding(
@@ -2912,7 +3123,7 @@ def _binding_from_attempt(
     batch_id = None
     if authoritative is not None and result.get("batch_id") == f"{period}/{authoritative}":
         batch_id = f"{period}/{authoritative}"
-    return {
+    out: dict[str, Any] = {
         "schema": SCHEMA,
         "automation_execution_id": automation_execution_id,
         "period": period,
@@ -2922,6 +3133,10 @@ def _binding_from_attempt(
         "batch_id": batch_id,
         "hashes": _copy_hashes(result.get("hashes")),
     }
+    mb = _validate_mail_epoch_binding(attempt.get("mail_epoch_binding"))
+    if mb is not None:
+        out["mail_epoch_binding"] = mb
+    return out
 
 
 def _merge_binding_metadata(
@@ -3122,7 +3337,33 @@ def _prepare_bound_execution(
                 period=period,
                 automation_execution_id=canonical_id,
             )
-        result = _resume(config, state_root, attempt, runner, env_builder)
+        bound_mail = _validate_mail_epoch_binding(
+            binding.get("mail_epoch_binding") or attempt.get("mail_epoch_binding")
+        )
+        if bound_mail is not None:
+            if mail_bundle is not None:
+                incoming_mail = _extract_mail_epoch_binding(mail_bundle)
+                if not _mail_epoch_bindings_match(bound_mail, incoming_mail):
+                    return _execution_refusal(
+                        "integration_epoch_revoked",
+                        period=period,
+                        automation_execution_id=canonical_id,
+                    )
+            if attempt.get("mail_epoch_binding") is None:
+                attempt["mail_epoch_binding"] = bound_mail
+        if mail_bundle is None:
+            result = _resume(config, state_root, attempt, runner, env_builder)
+        else:
+            result = _resume(
+                config,
+                state_root,
+                attempt,
+                runner,
+                env_builder,
+                mail_bundle=mail_bundle,
+                backend_base_url=backend_base_url,
+                admin_token=admin_token,
+            )
         _remember_binding(state_root, canonical_id, result)
         return _with_execution(result, canonical_id)
 
@@ -3138,8 +3379,28 @@ def _prepare_bound_execution(
                 period=period,
                 automation_execution_id=canonical_id,
             )
+        existing_mail = _validate_mail_epoch_binding(existing.get("mail_epoch_binding"))
+        if existing_mail is not None and mail_bundle is not None:
+            if not _mail_epoch_bindings_match(existing_mail, _extract_mail_epoch_binding(mail_bundle)):
+                return _execution_refusal(
+                    "integration_epoch_revoked",
+                    period=period,
+                    automation_execution_id=canonical_id,
+                )
         _bind_attempt(state_root, canonical_id, period, existing)
-        result = _resume(config, state_root, existing, runner, env_builder)
+        if mail_bundle is None:
+            result = _resume(config, state_root, existing, runner, env_builder)
+        else:
+            result = _resume(
+                config,
+                state_root,
+                existing,
+                runner,
+                env_builder,
+                mail_bundle=mail_bundle,
+                backend_base_url=backend_base_url,
+                admin_token=admin_token,
+            )
         _remember_binding(state_root, canonical_id, result)
         return _with_execution(result, canonical_id)
 

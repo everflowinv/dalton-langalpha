@@ -81,6 +81,8 @@ class LegacyDeleteLeaseRequest(BaseModel):
     calendar_id: str = ""
     event_id: str
     ttl_s: float = Field(default=35.0, ge=5.0, le=120.0)
+    action: str = "acquire"
+    lease_id: str | None = None
 
 
 class LegacyDeleteReleaseRequest(BaseModel):
@@ -589,12 +591,36 @@ async def tracker_calendar_legacy_delete_lease_endpoint(
             },
         )
 
-    res = await integrations_db.acquire_tracker_calendar_delete_lease(
-        owner_user_id=owner_id,
-        calendar_id=str(body.calendar_id or "").strip(),
-        event_id=str(body.event_id or "").strip(),
-        ttl_seconds=float(body.ttl_s),
-    )
+    eff_action = str(body.action or "acquire").strip().lower()
+    if eff_action not in ("acquire", "start"):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "invalid_lease_action",
+                "message": "action must be 'acquire' or 'start'.",
+            },
+        )
+    if eff_action == "start":
+        if not body.lease_id or not str(body.lease_id).strip():
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "missing_lease_id",
+                    "message": "lease_id is required when action='start'.",
+                },
+            )
+        res = await integrations_db.start_tracker_calendar_delete_lease(
+            lease_id=str(body.lease_id).strip(),
+            owner_user_id=owner_id,
+            calendar_id=str(body.calendar_id or "").strip(),
+        )
+    else:
+        res = await integrations_db.acquire_tracker_calendar_delete_lease(
+            owner_user_id=owner_id,
+            calendar_id=str(body.calendar_id or "").strip(),
+            event_id=str(body.event_id or "").strip(),
+            ttl_seconds=float(body.ttl_s),
+        )
     if res.get("allowed") is not True:
         return JSONResponse(
             status_code=200,
@@ -607,16 +633,19 @@ async def tracker_calendar_legacy_delete_lease_endpoint(
             },
             headers=_NO_STORE_HEADERS,
         )
+    data_out: dict[str, Any] = {
+        "allowed": True,
+        "lease_id": res.get("lease_id"),
+        "expires_at": res.get("expires_at"),
+    }
+    if res.get("started_at") is not None:
+        data_out["started_at"] = res.get("started_at")
     return JSONResponse(
         status_code=200,
         content={
             "ok": True,
             "status": "ok",
-            "data": {
-                "allowed": True,
-                "lease_id": res.get("lease_id"),
-                "expires_at": res.get("expires_at"),
-            },
+            "data": data_out,
         },
         headers=_NO_STORE_HEADERS,
     )

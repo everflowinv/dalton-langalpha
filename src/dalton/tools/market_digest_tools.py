@@ -251,32 +251,53 @@ def create_market_digest_tools() -> list[BaseTool]:
             )
             return _refuse("host_unavailable", "The prepared batch could not be read.")
         if parsed["action"] == "prepare":
-            if mail_bundle is not None and mail_bundle.get("mode") in ("dual_feishu", "user_only"):
-                try:
-                    await verify_execution_bound_epoch_if_applicable(
-                        execution_id=execution_id,
-                        user_id=identity["user_id"],
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except MailExchangeError as exc:
-                    logger.warning(
-                        "market_digest_inputs finish epoch check refused: code=%s",
-                        exc.code,
-                    )
-                    return _refuse(exc.code, exc.message)
-                except Exception as exc:
-                    logger.warning(
-                        "market_digest_inputs finish epoch check failed: %s",
-                        type(exc).__name__,
-                    )
-                    return _refuse(
-                        "read_unavailable",
-                        "The prepared batch could not be verified.",
-                    )
+            try:
+                await verify_execution_bound_epoch_if_applicable(
+                    execution_id=execution_id,
+                    user_id=identity["user_id"],
+                )
+            except asyncio.CancelledError:
+                raise
+            except MailExchangeError as exc:
+                logger.warning(
+                    "market_digest_inputs finish epoch check refused: code=%s",
+                    exc.code,
+                )
+                return _refuse(exc.code, exc.message)
+            except Exception as exc:
+                logger.warning(
+                    "market_digest_inputs finish epoch check failed: %s",
+                    type(exc).__name__,
+                )
+                return _refuse(
+                    "read_unavailable",
+                    "The prepared batch could not be verified.",
+                )
             return _finish_prepare(status, payload, parsed, execution_id)
         if status != 200 or not isinstance(payload, Mapping) or payload.get("ok") is not True:
             return _host_failure(payload, status)
+        try:
+            await verify_execution_bound_epoch_if_applicable(
+                execution_id=execution_id,
+                user_id=identity["user_id"],
+            )
+        except asyncio.CancelledError:
+            raise
+        except MailExchangeError as exc:
+            logger.warning(
+                "market_digest_inputs post-read epoch check refused: code=%s",
+                exc.code,
+            )
+            return _refuse(exc.code, exc.message)
+        except Exception as exc:
+            logger.warning(
+                "market_digest_inputs post-read epoch check failed: %s",
+                type(exc).__name__,
+            )
+            return _refuse(
+                "read_unavailable",
+                "The prepared batch could not be verified.",
+            )
         accepted = _accept_page(payload, parsed)
         if accepted is None:
             return _refuse(

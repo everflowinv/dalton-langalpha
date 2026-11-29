@@ -51,7 +51,8 @@ def upgrade() -> None:
             owner_user_id TEXT NOT NULL,
             event_id TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'active'
-                CHECK (status IN ('active', 'revoked', 'released')),
+                CHECK (status IN ('active', 'executing', 'revoked', 'released')),
+            started_at TIMESTAMPTZ NULL,
             expires_at TIMESTAMPTZ NOT NULL,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -62,13 +63,28 @@ def upgrade() -> None:
         """
         CREATE INDEX IF NOT EXISTS idx_tracker_cal_delete_leases_active
         ON dalton_tracker_calendar_delete_leases (owner_user_id, calendar_id, expires_at)
-        WHERE status IN ('active', 'revoked')
+        WHERE status IN ('active', 'executing', 'revoked')
+        """
+    )
+    op.execute(
+        """
+        CREATE TABLE IF NOT EXISTS dalton_market_digest_epoch_bindings (
+            execution_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            ingest_backend TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            run_mode TEXT NOT NULL,
+            bound_provider_account_id TEXT NOT NULL DEFAULT '',
+            bound_auth_epoch BIGINT NOT NULL DEFAULT 0,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
         """
     )
 
 
 def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
+    op.execute("DROP TABLE IF EXISTS dalton_market_digest_epoch_bindings")
     op.execute("DROP INDEX IF EXISTS idx_tracker_cal_delete_leases_active")
     op.execute("DROP TABLE IF EXISTS dalton_tracker_calendar_delete_leases")
     op.execute(

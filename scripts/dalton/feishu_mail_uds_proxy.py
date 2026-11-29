@@ -161,6 +161,22 @@ class FeishuMailReadOnlyUdsProxy:
         self._user_expires_at = float(user_mb.get("expires_at") or 0) if self._has_user else 0.0
         self._user_auth_epoch = int(user_mb.get("auth_epoch") or 0) if self._has_user else 0
         self._user_token_gen = int(user_mb.get("token_generation") or 0) if self._has_user else 0
+        self._bound_provider_account_id = (
+            str(user_mb.get("provider_account_id") or "").strip() if self._has_user else ""
+        )
+        # Fallback: decode non-secret binding claims from mail_exchange_handle body
+        if self._has_user and (not self._bound_provider_account_id or self._user_auth_epoch <= 0):
+            try:
+                body_b64 = self._handle.split(".", 1)[0]
+                pad = "=" * ((-len(body_b64)) % 4)
+                claims = json.loads(base64.urlsafe_b64decode((body_b64 + pad).encode("ascii")).decode("utf-8"))
+                if isinstance(claims, Mapping):
+                    if not self._bound_provider_account_id:
+                        self._bound_provider_account_id = str(claims.get("bound_provider_account_id") or "").strip()
+                    if self._user_auth_epoch <= 0:
+                        self._user_auth_epoch = int(claims.get("bound_auth_epoch") or 0)
+            except Exception:
+                pass
 
         self._tenant_token = str(pub_mb.get("tenant_access_token") or "") if self._has_public else ""
         self._tenant_expires_at = float(pub_mb.get("expires_at") or 0) if self._has_public else 0.0
@@ -205,6 +221,8 @@ class FeishuMailReadOnlyUdsProxy:
             "session_secret": self._session_secret,
             "has_user_mailbox": self._has_user,
             "has_public_mailbox": self._has_public,
+            "bound_auth_epoch": self._user_auth_epoch,
+            "bound_provider_account_id": self._bound_provider_account_id,
         }
 
     def start(self) -> dict[str, Any]:

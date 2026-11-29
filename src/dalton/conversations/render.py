@@ -66,40 +66,82 @@ class DigestWriteGuard(Protocol):
 
 _DIGEST_FENCE_STALE_EXIT = 42
 _INLINE_DIGEST_B64_LIMIT = 65536
-# Optional override (used by tests); default None resolves to a backend-only
-# directory outside both the workspace and sandbox-readable /tmp.
+_STAGE_CHUNK_B64_LIMIT = 49152
+# Optional override (used by tests); default None resolves to a permission-isolated
+# server-side directory (0o700, backend/root-only) strictly outside the workspace,
+# `_internal`, and `/tmp`.
 _DIGEST_STAGE_ROOT: str | None = None
-_DIGEST_FALLBACK_STAGE_ROOT = "/var/tmp/.dalton-digest-stage"
-_DIGEST_STAGE_WRITE_SCRIPT = (
-    "import base64, os, sys, zlib\n"
-    "stage_dir, stage_path, b64_data = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+_DIGEST_DEFAULT_STAGE_ROOT = "/var/lib/dalton/digest-stage"
+_DIGEST_STAGE_CHUNK_SCRIPT = (
+    "import os, sys\n"
+    "stage_dir, part_path, mode_flag, b64_chunk = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
+    "stage_root = os.path.dirname(os.path.abspath(stage_dir))\n"
+    "os.makedirs(stage_root, mode=0o700, exist_ok=True)\n"
+    "try:\n"
+    "    os.chmod(stage_root, 0o700)\n"
+    "except OSError:\n"
+    "    pass\n"
     "os.makedirs(stage_dir, mode=0o700, exist_ok=True)\n"
     "os.chmod(stage_dir, 0o700)\n"
-    "raw = zlib.decompress(base64.b64decode(b64_data.encode('ascii')))\n"
-    "fd = os.open(stage_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+    "flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if mode_flag == 'first' else os.O_APPEND)\n"
+    "fd = os.open(part_path, flags, 0o600)\n"
     "with os.fdopen(fd, 'wb') as fh:\n"
-    "    fh.write(raw)\n"
+    "    fh.write(b64_chunk.encode('ascii'))\n"
     "    fh.flush()\n"
     "    os.fsync(fh.fileno())\n"
 )
+_DIGEST_STAGE_FINISH_SCRIPT = (
+    "import base64, os, sys, zlib\n"
+    "stage_dir, part_path, stage_path = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+    "with open(part_path, 'rb') as pf:\n"
+    "    raw = zlib.decompress(base64.b64decode(pf.read()))\n"
+    "tmp_stage = f'{stage_path}.tmp.{os.getpid()}'\n"
+    "fd = os.open(tmp_stage, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+    "try:\n"
+    "    with os.fdopen(fd, 'wb') as fh:\n"
+    "        fh.write(raw)\n"
+    "        fh.flush()\n"
+    "        os.fsync(fh.fileno())\n"
+    "    os.replace(tmp_stage, stage_path)\n"
+    "    try:\n"
+    "        dfd = os.open(stage_dir, os.O_RDONLY)\n"
+    "        try:\n"
+    "            os.fsync(dfd)\n"
+    "        finally:\n"
+    "            os.close(dfd)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "finally:\n"
+    "    for p in (part_path, tmp_stage):\n"
+    "        try:\n"
+    "            os.unlink(p)\n"
+    "        except FileNotFoundError:\n"
+    "            pass\n"
+)
 _DIGEST_FENCE_SCRIPT = (
-    "import base64, fcntl, json, os, shutil, sys, zlib\n"
+    "import base64, errno, fcntl, json, os, shutil, sys, zlib\n"
     "action, target, stage_dir, payload_spec = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
     "my_ver, my_gen = int(sys.argv[5]), int(sys.argv[6])\n"
     "parent = os.path.dirname(target) or '.'\n"
     "base = os.path.basename(target)\n"
     "os.makedirs(parent, exist_ok=True)\n"
-    "os.makedirs(stage_dir, mode=0o700, exist_ok=True)\n"
+    "stage_dir_abs = os.path.abspath(stage_dir)\n"
+    "stage_root_abs = os.path.dirname(stage_dir_abs)\n"
+    "os.makedirs(stage_root_abs, mode=0o700, exist_ok=True)\n"
     "try:\n"
-    "    os.chmod(stage_dir, 0o700)\n"
+    "    os.chmod(stage_root_abs, 0o700)\n"
     "except OSError:\n"
     "    pass\n"
-    "lock_path = os.path.join(stage_dir, '.digest-lock')\n"
-    "gen_path = os.path.join(stage_dir, '.digest-gen')\n"
+    "os.makedirs(stage_dir_abs, mode=0o700, exist_ok=True)\n"
+    "try:\n"
+    "    os.chmod(stage_dir_abs, 0o700)\n"
+    "except OSError:\n"
+    "    pass\n"
+    "lock_path = os.path.join(stage_dir_abs, '.digest-lock')\n"
+    "gen_path = os.path.join(stage_dir_abs, '.digest-gen')\n"
     "legacy_gen_path = os.path.join(parent, f'.{base}.digest-gen')\n"
-    "apply_prefix = f'.{base}.digest-apply.'\n"
+    "legacy_apply_prefix = f'.{base}.digest-apply.'\n"
     "legacy_tmp_prefix = f'.{base}.digest-tmp.'\n"
-    "stage_dir_abs = os.path.abspath(stage_dir)\n"
     "stage_path = payload_spec[5:] if payload_spec.startswith('file:') else ''\n"
     "def _unlink_quiet(p):\n"
     "    if not p:\n"
@@ -123,70 +165,113 @@ _DIGEST_FENCE_SCRIPT = (
     "    return os.path.dirname(os.path.abspath(p)) == stage_dir_abs\n"
     "def _read_gen_file(path):\n"
     "    if not os.path.exists(path):\n"
-    "        return 0, 0\n"
+    "        return 0, 0, 'committed', ''\n"
     "    try:\n"
     "        raw = open(path, 'r', encoding='utf-8').read().strip()\n"
     "        if not raw:\n"
-    "            return 0, 0\n"
+    "            return 0, 0, 'committed', ''\n"
     "        if raw.startswith('{'):\n"
     "            obj = json.loads(raw)\n"
-    "            return int(obj.get('ver', 0)), int(obj.get('gen', 0))\n"
+    "            return (\n"
+    "                int(obj.get('ver', 0)),\n"
+    "                int(obj.get('gen', 0)),\n"
+    "                str(obj.get('status') or 'committed'),\n"
+    "                str(obj.get('action') or ''),\n"
+    "            )\n"
     "        parts = raw.split()\n"
     "        if len(parts) >= 2:\n"
-    "            return int(parts[0]), int(parts[1])\n"
+    "            return int(parts[0]), int(parts[1]), 'committed', ''\n"
     "    except Exception:\n"
     "        pass\n"
-    "    return 0, 0\n"
+    "    return 0, 0, 'committed', ''\n"
     "def _read_gen():\n"
-    "    v1, g1 = _read_gen_file(gen_path)\n"
-    "    v2, g2 = _read_gen_file(legacy_gen_path)\n"
-    "    return max(v1, v2), max(g1, g2)\n"
-    "def _write_gen(ver, gen, act):\n"
-    "    gen_tmp = f'{gen_path}.tmp.{os.getpid()}'\n"
+    "    v1, g1, st1, act1 = _read_gen_file(gen_path)\n"
+    "    v2, g2, st2, act2 = _read_gen_file(legacy_gen_path)\n"
+    "    if (v2, g2) > (v1, g1):\n"
+    "        return v2, g2, st2, act2\n"
+    "    return v1, g1, st1, act1\n"
+    "def _write_gen(ver, gen, act, status):\n"
+    "    gen_tmp = os.path.join(stage_dir_abs, f'.digest-gen.tmp.{os.getpid()}')\n"
     "    payload = json.dumps(\n"
-    "        {'ver': ver, 'gen': gen, 'status': 'committed', 'action': act},\n"
+    "        {'ver': ver, 'gen': gen, 'status': status, 'action': act},\n"
     "        separators=(',', ':'),\n"
     "    )\n"
     "    fd = os.open(gen_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
-    "    with os.fdopen(fd, 'w', encoding='utf-8') as gfh:\n"
-    "        gfh.write(payload + '\\n')\n"
-    "        gfh.flush()\n"
-    "        os.fsync(gfh.fileno())\n"
-    "    os.replace(gen_tmp, gen_path)\n"
-    "    _fsync_dir(stage_dir)\n"
+    "    try:\n"
+    "        with os.fdopen(fd, 'w', encoding='utf-8') as gfh:\n"
+    "            gfh.write(payload + '\\n')\n"
+    "            gfh.flush()\n"
+    "            os.fsync(gfh.fileno())\n"
+    "        os.replace(gen_tmp, gen_path)\n"
+    "        _fsync_dir(stage_dir_abs)\n"
+    "    except Exception:\n"
+    "        _unlink_quiet(gen_tmp)\n"
+    "        raise\n"
+    "def _match_workspace_owner(path):\n"
+    "    if os.geteuid() != 0:\n"
+    "        return\n"
+    "    try:\n"
+    "        st = os.stat(parent)\n"
+    "        os.chown(path, st.st_uid, st.st_gid)\n"
+    "        os.chmod(path, 0o644)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "def _publish_staged_file(apply_tmp, src_bytes, src_stage):\n"
+    "    try:\n"
+    "        _match_workspace_owner(apply_tmp)\n"
+    "        os.replace(apply_tmp, target)\n"
+    "        _fsync_dir(parent)\n"
+    "        _fsync_dir(stage_dir_abs)\n"
+    "    except OSError as exc:\n"
+    "        if exc.errno != errno.EXDEV:\n"
+    "            _unlink_quiet(apply_tmp)\n"
+    "            raise\n"
+    "        _unlink_quiet(apply_tmp)\n"
+    "        tfd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)\n"
+    "        with os.fdopen(tfd, 'wb') as tfh:\n"
+    "            if src_bytes is not None:\n"
+    "                tfh.write(src_bytes)\n"
+    "            else:\n"
+    "                with open(src_stage, 'rb') as sfh:\n"
+    "                    shutil.copyfileobj(sfh, tfh)\n"
+    "            tfh.flush()\n"
+    "            os.fsync(tfh.fileno())\n"
+    "        _match_workspace_owner(target)\n"
+    "        _fsync_dir(parent)\n"
     "def _materialize_bytes(data_bytes, ver, gen):\n"
-    "    apply_tmp = os.path.join(parent, f'{apply_prefix}{ver}.{gen}.{os.getpid()}')\n"
+    "    apply_tmp = os.path.join(stage_dir_abs, f'apply.{ver}.{gen}.{os.getpid()}')\n"
     "    try:\n"
     "        fd = os.open(apply_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
     "        with os.fdopen(fd, 'wb') as dfh:\n"
     "            dfh.write(data_bytes)\n"
     "            dfh.flush()\n"
     "            os.fsync(dfh.fileno())\n"
-    "        os.replace(apply_tmp, target)\n"
-    "        _fsync_dir(parent)\n"
+    "        _publish_staged_file(apply_tmp, data_bytes, None)\n"
     "    except Exception:\n"
     "        _unlink_quiet(apply_tmp)\n"
     "        raise\n"
     "def _materialize_file(src_stage, ver, gen):\n"
-    "    apply_tmp = os.path.join(parent, f'{apply_prefix}{ver}.{gen}.{os.getpid()}')\n"
+    "    apply_tmp = os.path.join(stage_dir_abs, f'apply.{ver}.{gen}.{os.getpid()}')\n"
     "    try:\n"
     "        fd = os.open(apply_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
     "        with open(src_stage, 'rb') as sfh, os.fdopen(fd, 'wb') as dfh:\n"
     "            shutil.copyfileobj(sfh, dfh)\n"
     "            dfh.flush()\n"
     "            os.fsync(dfh.fileno())\n"
-    "        os.replace(apply_tmp, target)\n"
-    "        _fsync_dir(parent)\n"
+    "        _publish_staged_file(apply_tmp, None, src_stage)\n"
     "    except Exception:\n"
     "        _unlink_quiet(apply_tmp)\n"
     "        raise\n"
-    "def _reap_old_files(floor_ver, floor_gen):\n"
+    "def _reap_old_files(floor_ver, floor_gen, *, include_equal=True):\n"
     "    try:\n"
-    "        names = os.listdir(stage_dir)\n"
+    "        names = os.listdir(stage_dir_abs)\n"
     "    except OSError:\n"
     "        names = []\n"
     "    for name in names:\n"
-    "        if not name.startswith('stage.'):\n"
+    "        if name.startswith('.digest-gen.tmp.'):\n"
+    "            _unlink_quiet(os.path.join(stage_dir_abs, name))\n"
+    "            continue\n"
+    "        if not (name.startswith('stage.') or name.startswith('apply.')):\n"
     "            continue\n"
     "        parts = name.split('.')\n"
     "        if len(parts) < 4:\n"
@@ -195,14 +280,15 @@ _DIGEST_FENCE_SCRIPT = (
     "            f_ver, f_gen = int(parts[1]), int(parts[2])\n"
     "        except ValueError:\n"
     "            continue\n"
-    "        if f_ver <= floor_ver or f_gen <= floor_gen:\n"
-    "            _unlink_quiet(os.path.join(stage_dir, name))\n"
+    "        stale = (f_ver <= floor_ver or f_gen <= floor_gen) if include_equal else (f_ver < floor_ver or f_gen < floor_gen)\n"
+    "        if stale:\n"
+    "            _unlink_quiet(os.path.join(stage_dir_abs, name))\n"
     "    try:\n"
     "        pnames = os.listdir(parent)\n"
     "    except OSError:\n"
     "        pnames = []\n"
     "    for name in pnames:\n"
-    "        if name.startswith(apply_prefix):\n"
+    "        if name.startswith(legacy_apply_prefix):\n"
     "            _unlink_quiet(os.path.join(parent, name))\n"
     "        elif name.startswith(legacy_tmp_prefix):\n"
     "            parts = name[len(legacy_tmp_prefix):].split('.')\n"
@@ -216,33 +302,41 @@ _DIGEST_FENCE_SCRIPT = (
     "with open(lock_path, 'a+', encoding='utf-8') as lfh:\n"
     "    fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)\n"
     "    try:\n"
-    "        cur_ver, cur_gen = _read_gen()\n"
+    "        cur_ver, cur_gen, cur_status, cur_action = _read_gen()\n"
     "        if my_ver < cur_ver or my_gen < cur_gen:\n"
+    "            if cur_status == 'pending' and cur_action == 'remove':\n"
+    "                _unlink_quiet(target)\n"
+    "                _fsync_dir(parent)\n"
     "            if _is_in_stage_dir(stage_path):\n"
     "                _unlink_quiet(stage_path)\n"
-    "            _reap_old_files(cur_ver, cur_gen)\n"
+    "            _reap_old_files(cur_ver, cur_gen, include_equal=False)\n"
     "            sys.stdout.write('DIGEST_FENCE_STALE\\n')\n"
     "            sys.exit(42)\n"
     "        if action == 'write':\n"
+    "            raw = None\n"
     "            if payload_spec.startswith('inline:'):\n"
     "                raw = zlib.decompress(base64.b64decode(payload_spec[7:].encode('ascii')))\n"
-    "                _materialize_bytes(raw, my_ver, my_gen)\n"
     "            elif stage_path:\n"
     "                if not _is_in_stage_dir(stage_path) or not os.path.exists(stage_path):\n"
     "                    raise FileNotFoundError(f'missing staged digest file: {stage_path}')\n"
-    "                _materialize_file(stage_path, my_ver, my_gen)\n"
     "            else:\n"
     "                raise ValueError('missing digest write payload')\n"
-    "            _write_gen(my_ver, my_gen, 'write')\n"
+    "            _write_gen(my_ver, my_gen, 'write', 'pending')\n"
+    "            if raw is not None:\n"
+    "                _materialize_bytes(raw, my_ver, my_gen)\n"
+    "            else:\n"
+    "                _materialize_file(stage_path, my_ver, my_gen)\n"
+    "            _write_gen(my_ver, my_gen, 'write', 'committed')\n"
     "            if _is_in_stage_dir(stage_path):\n"
     "                _unlink_quiet(stage_path)\n"
     "        elif action == 'remove':\n"
+    "            _write_gen(my_ver, my_gen, 'remove', 'pending')\n"
     "            _unlink_quiet(target)\n"
     "            _fsync_dir(parent)\n"
-    "            _write_gen(my_ver, my_gen, 'remove')\n"
+    "            _write_gen(my_ver, my_gen, 'remove', 'committed')\n"
     "        else:\n"
     "            raise ValueError(f'unknown action: {action}')\n"
-    "        _reap_old_files(my_ver, my_gen)\n"
+    "        _reap_old_files(my_ver, my_gen, include_equal=True)\n"
     "        sys.stdout.write('DIGEST_FENCE_OK\\n')\n"
     "    except SystemExit:\n"
     "        raise\n"
@@ -256,28 +350,19 @@ _DIGEST_FENCE_SCRIPT = (
 
 
 def _digest_stage_dir(target_path: str, backend: Any = None) -> str:
-    """Resolve a backend-only staging & fence metadata directory strictly outside
-    both the workspace and sandbox-readable ``/tmp``.
+    """Resolve a permission-isolated server-side staging & fence metadata directory.
 
-    Prefers ``<sandbox.layout.internal>/.dalton-digest-stage/<hash>`` (which is in
-    ``SandboxLayout.denied_directories`` and blocked by ``ProtectedPathMiddleware``),
-    falling back to ``<computer_root>/_internal/.dalton-digest-stage/<hash>`` or
-    ``/var/tmp/.dalton-digest-stage/<hash>``.
+    Always stays outside the workspace, ``_internal``, and ``/tmp``. Uses
+    ``_DIGEST_STAGE_ROOT`` when overridden (tests), otherwise
+    ``/var/lib/dalton/digest-stage/<hash>`` (created ``0o700`` by the backend/root
+    process so unprivileged sandbox runtime code cannot read staged content).
     """
+    _ = backend
     norm = posixpath.normpath(target_path)
     key = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
     if isinstance(_DIGEST_STAGE_ROOT, str) and _DIGEST_STAGE_ROOT.strip():
         return f"{_DIGEST_STAGE_ROOT.rstrip('/')}/{key}"
-    if backend is not None:
-        sandbox = getattr(backend, "sandbox", None)
-        layout = getattr(sandbox, "layout", None) if sandbox is not None else None
-        internal = getattr(layout, "internal", None) if layout is not None else None
-        if isinstance(internal, str) and internal.strip():
-            return f"{internal.rstrip('/')}/.dalton-digest-stage/{key}"
-        comp_root = getattr(backend, "computer_root", None)
-        if isinstance(comp_root, str) and comp_root.strip():
-            return f"{comp_root.rstrip('/')}/_internal/.dalton-digest-stage/{key}"
-    return f"{_DIGEST_FALLBACK_STAGE_ROOT}/{key}"
+    return f"{_DIGEST_DEFAULT_STAGE_ROOT}/{key}"
 
 
 def _resolve_sandbox_target_path(backend: Any, rel_path: str) -> str:
@@ -288,6 +373,19 @@ def _resolve_sandbox_target_path(backend: Any, rel_path: str) -> str:
     return rel_path
 
 
+async def _exec_digest_backend_cmd(backend: Any, cmd: str) -> int:
+    """Execute a backend digest fence/stage command as root when backed by a real SandboxRuntime."""
+    from ptc_agent.core.sandbox.runtime import SandboxRuntime
+
+    sandbox = getattr(backend, "sandbox", None)
+    runtime = getattr(sandbox, "runtime", None) if sandbox is not None else None
+    if isinstance(runtime, SandboxRuntime):
+        res = await runtime.exec_as_root(cmd, timeout=60)
+        return int(getattr(res, "exit_code", 1) or 0)
+    res = await backend.aexecute(cmd)
+    return int(getattr(res, "exit_code", 1) or 0)
+
+
 async def _stage_large_digest_backend_only(
     backend: Any,
     *,
@@ -295,36 +393,50 @@ async def _stage_large_digest_backend_only(
     stage_path: str,
     md_bytes: bytes,
 ) -> None:
-    """Upload a large digest payload into the backend-only stage directory (never ``/tmp``)."""
-    sandbox = getattr(backend, "sandbox", None)
-    runtime = getattr(sandbox, "runtime", None) if sandbox is not None else None
-    upload_fn = getattr(runtime, "upload_file", None) if runtime is not None else None
-    # Only call sandbox.runtime.upload_file on real SandboxLayout-backed sandboxes
-    from ptc_agent.core.paths import SandboxLayout
+    """Stage a large digest payload strictly into the permission-isolated server directory.
 
-    if (
-        sandbox is not None
-        and isinstance(getattr(sandbox, "layout", None), SandboxLayout)
-        and callable(upload_fn)
-    ):
-        await upload_fn(md_bytes, stage_path)
-        return
-    # Fallback: write directly inside the backend-only stage dir via aexecute
+    Never uploads through ``sandbox.runtime.upload_file`` and never writes to
+    ``_internal``, ``/tmp``, or the workspace directory.
+    """
     b64_payload = base64.b64encode(zlib.compress(md_bytes, level=6)).decode("ascii")
-    cmd = " ".join(
+    part_path = f"{stage_path}.z64.part"
+    chunks = [
+        b64_payload[i : i + _STAGE_CHUNK_B64_LIMIT]
+        for i in range(0, len(b64_payload), _STAGE_CHUNK_B64_LIMIT)
+    ] or [""]
+    for idx, chunk in enumerate(chunks):
+        mode_flag = "first" if idx == 0 else "append"
+        cmd = " ".join(
+            [
+                "python3",
+                "-c",
+                shlex.quote(_DIGEST_STAGE_CHUNK_SCRIPT),
+                shlex.quote(stage_dir),
+                shlex.quote(part_path),
+                shlex.quote(mode_flag),
+                shlex.quote(chunk),
+            ]
+        )
+        exit_code = await _exec_digest_backend_cmd(backend, cmd)
+        if exit_code != 0:
+            raise RuntimeError(
+                f"Failed to stage digest chunk {idx} into {stage_path} (exit_code={exit_code})"
+            )
+    finish_cmd = " ".join(
         [
             "python3",
             "-c",
-            shlex.quote(_DIGEST_STAGE_WRITE_SCRIPT),
+            shlex.quote(_DIGEST_STAGE_FINISH_SCRIPT),
             shlex.quote(stage_dir),
+            shlex.quote(part_path),
             shlex.quote(stage_path),
-            shlex.quote(b64_payload),
         ]
     )
-    res = await backend.aexecute(cmd)
-    exit_code = int(getattr(res, "exit_code", 1) or 0)
+    exit_code = await _exec_digest_backend_cmd(backend, finish_cmd)
     if exit_code != 0:
-        raise RuntimeError(f"Failed to stage large digest payload into {stage_path} (exit_code={exit_code})")
+        raise RuntimeError(
+            f"Failed to finalize staged digest payload into {stage_path} (exit_code={exit_code})"
+        )
 
 
 async def _atomic_fenced_publish_on_backend(
@@ -352,8 +464,7 @@ async def _atomic_fenced_publish_on_backend(
             str(int(writer_gen)),
         ]
     )
-    res = await backend.aexecute(cmd)
-    exit_code = int(getattr(res, "exit_code", 1) or 0)
+    exit_code = await _exec_digest_backend_cmd(backend, cmd)
     if exit_code == _DIGEST_FENCE_STALE_EXIT:
         raise StaleDigestWriteError(
             f"Aborted stale digest sandbox {action} for date_et={date_et} path={rel_path} "

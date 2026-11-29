@@ -217,6 +217,56 @@ def record_ingested_dedupe(
     conn.commit()
 
 
+def _is_gmail_message_not_found_error(exc: BaseException) -> bool:
+    """Return True ONLY when Gmail/gws confirms the message permanently does not exist (HTTP 404).
+
+    Transient errors (rate limits 429, timeouts, temporary auth 401/403, 5xx, network errors)
+    MUST return False so they stay retryable rather than silently degrading to a body-hash key.
+    """
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        status_code = getattr(exc, "code", None)
+    if isinstance(status_code, int):
+        if status_code == 404:
+            return True
+        if status_code in (401, 403, 408, 429, 500, 502, 503, 504):
+            return False
+    msg = str(exc or "").lower()
+    transient_markers = (
+        "429",
+        "rate limit",
+        "ratelimit",
+        "quota",
+        "too many requests",
+        "timeout",
+        "timed out",
+        "401",
+        "403",
+        "unauthorized",
+        "invalid_grant",
+        "token expired",
+        "auth",
+        "500",
+        "502",
+        "503",
+        "504",
+        "temporarily unavailable",
+        "connection reset",
+        "connection refused",
+        "network",
+    )
+    if any(m in msg for m in transient_markers):
+        return False
+    not_found_markers = (
+        "404",
+        "not found",
+        "notfound",
+        "requested entity was not found",
+        "message does not exist",
+    )
+    return any(m in msg for m in not_found_markers)
+
+
 def backfill_dedupe_keys(
     conn: sqlite3.Connection,
     *,
@@ -226,9 +276,13 @@ def backfill_dedupe_keys(
 
     Level 1: fetch RFC ``Message-ID`` via ``gws`` metadata get for each distinct ``email_id``,
              backfill ``email_chunks.message_id``, and insert ``rfc:<normalized_id>``.
-    Level 2: when ``Message-ID`` is missing or the message is gone from Gmail, reconstruct
-             full body by stripping ``chunk_email``'s ``From:/Subject:`` prefix and insert
-             ``sha256:<canonical_body_sha256>``.
+             Existing hash-fallback rows (``sha256:...`` without ``rfc_message_id``) remain
+             eligible for Level 1 upgrade to a standard RFC key.
+    Level 2: ONLY when Gmail confirms the message does not exist (404) or valid metadata
+             genuinely has no ``Message-ID`` header, reconstruct full body by stripping
+             ``chunk_email``'s ``From:/Subject:`` prefix and insert ``sha256:<canonical_body_sha256>``.
+             Transient failures (rate limit, timeout, temporary auth failure) are left retryable
+             and NEVER downgraded to a hash fallback key.
     """
     ensure_dedupe_table(conn)
     rows = conn.execute(
@@ -242,7 +296,9 @@ def backfill_dedupe_keys(
     total = len(rows)
     already_present = 0
     backfilled_rfc = 0
+    upgraded_rfc = 0
     backfilled_sha256 = 0
+    retryable_errors = 0
     errors = 0
 
     for (email_id,) in rows:
@@ -250,13 +306,18 @@ def backfill_dedupe_keys(
         # Skip manual sales-notes doc_keys (not Gmail message IDs)
         if eid.startswith("note:") or eid.startswith("feishu:") or eid.startswith("mbox-"):
             continue
-        existing = conn.execute(
-            "SELECT 1 FROM ingested_mail_dedupe WHERE gmail_email_id = ? OR source_msg_id = ?",
+        existing_rows = conn.execute(
+            "SELECT dedupe_key, rfc_message_id FROM ingested_mail_dedupe WHERE gmail_email_id = ? OR source_msg_id = ?",
             (eid, eid),
-        ).fetchone()
-        if existing is not None:
+        ).fetchall()
+        has_rfc_key = any(
+            str(r[0] or "").startswith("rfc:") or bool(str(r[1] or "").strip())
+            for r in existing_rows
+        )
+        if has_rfc_key:
             already_present += 1
             continue
+        has_existing_sha = any(str(r[0] or "").startswith("sha256:") for r in existing_rows)
 
         # Check if email_chunks already has a normalized RFC Message-ID stored
         chunk_rows = conn.execute(
@@ -273,22 +334,40 @@ def backfill_dedupe_keys(
         body_sha = canonical_body_sha256(reconstructed_body)
 
         norm_rfc = existing_mid
+        confirmed_missing_or_no_header = False
         if not norm_rfc:
             try:
                 meta = gws_get_metadata_fn(eid)
-                raw_headers = (
-                    (meta.get("payload") or {}).get("headers")
-                    if isinstance(meta, Mapping)
-                    else None
-                )
-                if isinstance(raw_headers, list):
-                    for h in raw_headers:
-                        if isinstance(h, Mapping) and str(h.get("name") or "").lower() == "message-id":
-                            norm_rfc = normalize_rfc_message_id(str(h.get("value") or ""))
-                            break
-            except Exception:
-                # Message physically deleted in Gmail or metadata unavailable -> Level 2 fallback
-                norm_rfc = ""
+            except Exception as exc:
+                if _is_gmail_message_not_found_error(exc):
+                    confirmed_missing_or_no_header = True
+                else:
+                    # Transient failure (rate limit, timeout, temporary auth failure, etc.):
+                    # keep retryable; never downgrade to a hash key.
+                    retryable_errors += 1
+                    errors += 1
+                    continue
+            else:
+                if isinstance(meta, Mapping):
+                    payload = meta.get("payload")
+                    raw_headers = payload.get("headers") if isinstance(payload, Mapping) else None
+                    if isinstance(raw_headers, list):
+                        for h in raw_headers:
+                            if isinstance(h, Mapping) and str(h.get("name") or "").lower() == "message-id":
+                                norm_rfc = normalize_rfc_message_id(str(h.get("value") or ""))
+                                break
+                        if not norm_rfc:
+                            confirmed_missing_or_no_header = True
+                    elif meta.get("id") or isinstance(payload, Mapping):
+                        confirmed_missing_or_no_header = True
+                    else:
+                        retryable_errors += 1
+                        errors += 1
+                        continue
+                else:
+                    retryable_errors += 1
+                    errors += 1
+                    continue
 
         if norm_rfc:
             conn.execute(
@@ -304,27 +383,47 @@ def backfill_dedupe_keys(
                 source_channel="legacy_gws_backfill",
                 source_msg_id=eid,
             )
+            if has_existing_sha:
+                conn.execute(
+                    """
+                    UPDATE ingested_mail_dedupe
+                    SET rfc_message_id = ?
+                    WHERE (gmail_email_id = ? OR source_msg_id = ?)
+                      AND dedupe_key LIKE 'sha256:%'
+                    """,
+                    (norm_rfc, eid, eid),
+                )
+                conn.commit()
+                upgraded_rfc += 1
             backfilled_rfc += 1
-        elif reconstructed_body:
-            record_ingested_dedupe(
-                conn,
-                dedupe_key=f"sha256:{body_sha}",
-                gmail_email_id=eid,
-                rfc_message_id="",
-                body_sha256=body_sha,
-                source_channel="legacy_gws_backfill",
-                source_msg_id=eid,
-            )
-            backfilled_sha256 += 1
+        elif confirmed_missing_or_no_header:
+            if has_existing_sha:
+                already_present += 1
+            elif reconstructed_body:
+                record_ingested_dedupe(
+                    conn,
+                    dedupe_key=f"sha256:{body_sha}",
+                    gmail_email_id=eid,
+                    rfc_message_id="",
+                    body_sha256=body_sha,
+                    source_channel="legacy_gws_backfill",
+                    source_msg_id=eid,
+                )
+                backfilled_sha256 += 1
+            else:
+                errors += 1
         else:
+            retryable_errors += 1
             errors += 1
 
     return {
-        "ok": True,
+        "ok": retryable_errors == 0 and errors == 0,
         "total_email_ids": total,
         "already_present": already_present,
         "backfilled_rfc": backfilled_rfc,
+        "upgraded_rfc": upgraded_rfc,
         "backfilled_sha256": backfilled_sha256,
+        "retryable_errors": retryable_errors,
         "errors": errors,
     }
 
@@ -390,6 +489,7 @@ class FeishuLedger:
                     folder_id TEXT NOT NULL,
                     watermark_internal_date_ms INTEGER NOT NULL,
                     top_resume_page_token TEXT,
+                    top_target_floor_ms INTEGER,
                     backfill_page_token TEXT,
                     backfill_target_floor_ms INTEGER,
                     candidate_new_watermark_ms INTEGER,
@@ -398,6 +498,12 @@ class FeishuLedger:
                 );
                 """
             )
+            cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(feishu_folder_cursors)").fetchall()
+            }
+            if "top_target_floor_ms" not in cols:
+                conn.execute("ALTER TABLE feishu_folder_cursors ADD COLUMN top_target_floor_ms INTEGER")
             conn.commit()
         if self.db_path.exists():
             os.chmod(self.db_path, 0o600)
@@ -417,6 +523,7 @@ class FeishuLedger:
         *,
         watermark_internal_date_ms: int,
         top_resume_page_token: str | None = None,
+        top_target_floor_ms: int | None = None,
         backfill_page_token: str | None = None,
         backfill_target_floor_ms: int | None = None,
         candidate_new_watermark_ms: int | None = None,
@@ -427,12 +534,13 @@ class FeishuLedger:
                 """
                 INSERT INTO feishu_folder_cursors (
                     mailbox_key, folder_id, watermark_internal_date_ms,
-                    top_resume_page_token, backfill_page_token,
+                    top_resume_page_token, top_target_floor_ms, backfill_page_token,
                     backfill_target_floor_ms, candidate_new_watermark_ms, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(mailbox_key, folder_id) DO UPDATE SET
                     watermark_internal_date_ms = excluded.watermark_internal_date_ms,
                     top_resume_page_token = excluded.top_resume_page_token,
+                    top_target_floor_ms = excluded.top_target_floor_ms,
                     backfill_page_token = excluded.backfill_page_token,
                     backfill_target_floor_ms = excluded.backfill_target_floor_ms,
                     candidate_new_watermark_ms = excluded.candidate_new_watermark_ms,
@@ -443,6 +551,7 @@ class FeishuLedger:
                     folder_id,
                     int(watermark_internal_date_ms),
                     top_resume_page_token,
+                    int(top_target_floor_ms) if top_target_floor_ms is not None else None,
                     backfill_page_token,
                     int(backfill_target_floor_ms) if backfill_target_floor_ms is not None else None,
                     int(candidate_new_watermark_ms) if candidate_new_watermark_ms is not None else None,
@@ -455,6 +564,7 @@ class FeishuLedger:
             "folder_id": folder_id,
             "watermark_internal_date_ms": int(watermark_internal_date_ms),
             "top_resume_page_token": top_resume_page_token,
+            "top_target_floor_ms": top_target_floor_ms,
             "backfill_page_token": backfill_page_token,
             "backfill_target_floor_ms": backfill_target_floor_ms,
             "candidate_new_watermark_ms": candidate_new_watermark_ms,
@@ -709,6 +819,11 @@ class FeishuMailProxyClient:
         )
         self.has_user_mailbox = bool(descriptor.get("has_user_mailbox"))
         self.has_public_mailbox = bool(descriptor.get("has_public_mailbox"))
+        try:
+            self.bound_auth_epoch = int(descriptor.get("bound_auth_epoch") or 0)
+        except (TypeError, ValueError):
+            self.bound_auth_epoch = 0
+        self.bound_provider_account_id = str(descriptor.get("bound_provider_account_id") or "").strip()
 
     def call(
         self,
@@ -1036,6 +1151,11 @@ def scan_mailbox_folder(
 
     watermark_ms = int(cursor["watermark_internal_date_ms"])
     top_resume_tok: str | None = cursor.get("top_resume_page_token") or None
+    top_floor_ms: int | None = (
+        int(cursor["top_target_floor_ms"])
+        if cursor.get("top_target_floor_ms") is not None
+        else None
+    )
     backfill_tok: str | None = cursor.get("backfill_page_token") or None
     backfill_floor_ms: int | None = (
         int(cursor["backfill_target_floor_ms"])
@@ -1053,12 +1173,13 @@ def scan_mailbox_folder(
     listed_count = 0
     more_unfetched = False
     seen_ids: set[str] = set()
+    seen_ts: dict[str, int] = {}
 
     # ---- Segment 1: Top New Mail Scan (independent budget = max_top_pages) ----
-    if backfill_tok is None:
-        # Case A: No active deep backfill cursor
+    if backfill_tok is None and top_resume_tok is None:
+        # Case A: Clean steady-state scan from page 1 down to (watermark_ms - 48h)
         floor_ms = watermark_ms - OVERLAP_48H_MS
-        page_tok = top_resume_tok
+        page_tok: str | None = None
         reached_floor = False
         last_next_tok: str | None = None
         last_has_more = False
@@ -1071,7 +1192,6 @@ def scan_mailbox_folder(
                 page_token=page_tok,
             )
             if page.get("_expired_page_token"):
-                # Restart from page 1 skipping committed IDs
                 page_tok = None
                 continue
             top_pages_used += 1
@@ -1101,11 +1221,13 @@ def scan_mailbox_folder(
                 watermark_ms = candidate_wm_ms
             candidate_wm_ms = None
             top_resume_tok = None
+            top_floor_ms = None
             ledger.upsert_cursor(
                 mailbox_key,
                 folder_id,
                 watermark_internal_date_ms=watermark_ms,
                 top_resume_page_token=None,
+                top_target_floor_ms=None,
                 backfill_page_token=None,
                 backfill_target_floor_ms=None,
                 candidate_new_watermark_ms=None,
@@ -1115,24 +1237,31 @@ def scan_mailbox_folder(
             backfill_tok = last_next_tok if last_has_more else None
             backfill_floor_ms = floor_ms if backfill_tok else None
             top_resume_tok = None
+            top_floor_ms = None
             more_unfetched = bool(backfill_tok)
             ledger.upsert_cursor(
                 mailbox_key,
                 folder_id,
                 watermark_internal_date_ms=watermark_ms,
                 top_resume_page_token=None,
+                top_target_floor_ms=None,
                 backfill_page_token=backfill_tok,
                 backfill_target_floor_ms=backfill_floor_ms,
                 candidate_new_watermark_ms=candidate_wm_ms,
             )
     else:
-        # Case B: Active deep backfill cursor exists -> top segment absorbs ONLY new mail
-        # down to (candidate_new_watermark_ms - 10 min) while keeping backfill_tok & floor UNCHANGED!
-        junction_base = candidate_wm_ms if candidate_wm_ms is not None else watermark_ms
-        junction_floor_ms = junction_base - TOP_JUNCTION_OVERLAP_10M_MS
+        # Case B: Active deep backfill cursor OR unfinished top-resume debt exists.
+        # Persist & preserve a FIXED junction lower bound (`top_target_floor_ms`) for the
+        # active top wave until that lower bound is actually reached; never replace it with
+        # a higher timestamp from an incomplete sweep.
+        started_from_resume = top_resume_tok is not None
+        if top_floor_ms is None:
+            junction_base = candidate_wm_ms if candidate_wm_ms is not None else watermark_ms
+            top_floor_ms = junction_base - TOP_JUNCTION_OVERLAP_10M_MS
         page_tok = top_resume_tok
+        sweeping_from_page_one = page_tok is None
         top_reached_junction = False
-        new_top_max = candidate_wm_ms
+        wave_top_max = candidate_wm_ms
         last_next_tok = None
         last_has_more = False
 
@@ -1144,7 +1273,9 @@ def scan_mailbox_folder(
                 page_token=page_tok,
             )
             if page.get("_expired_page_token"):
+                # Expired top cursor -> restart from page 1 with the SAME fixed top_floor_ms
                 page_tok = None
+                sweeping_from_page_one = True
                 continue
             top_pages_used += 1
             msg_ids, next_tok, has_more = _extract_list_items(page)
@@ -1153,14 +1284,20 @@ def scan_mailbox_folder(
 
             for mid in msg_ids:
                 if mid in seen_ids:
+                    known_ts = seen_ts.get(mid)
+                    if known_ts is not None and known_ts < top_floor_ms:
+                        top_reached_junction = True
                     continue
                 seen_ids.add(mid)
                 listed_count += 1
                 msg_ts = on_message_id(mid)
                 if msg_ts is not None:
-                    if new_top_max is None or msg_ts > new_top_max:
-                        new_top_max = msg_ts
-                    if msg_ts < junction_floor_ms:
+                    seen_ts[mid] = msg_ts
+                    # Only raise candidate ceiling from page-1 sweeps; resuming an older
+                    # mid-wave cursor must not advance past unseen mail arriving above it.
+                    if sweeping_from_page_one and (wave_top_max is None or msg_ts > wave_top_max):
+                        wave_top_max = msg_ts
+                    if msg_ts < top_floor_ms:
                         top_reached_junction = True
 
             if top_reached_junction or not has_more:
@@ -1168,13 +1305,83 @@ def scan_mailbox_folder(
                 break
             page_tok = next_tok
 
-        candidate_wm_ms = new_top_max
+        candidate_wm_ms = wave_top_max
         if top_reached_junction:
-            # Reached junction boundary -> clear top_resume_page_token so next shift starts at page 1 (§7.6)
+            # Current top wave reached its fixed junction lower bound -> clear top resume debt.
             top_resume_tok = None
+            top_floor_ms = None
+            # If backfill was ALREADY finished and we started mid-wave (so newer mail may have
+            # arrived above candidate_wm_ms while resuming), sweep from page 1 using any
+            # remaining top page budget down to (candidate_wm_ms - 10m), or mark more_unfetched
+            # while holding watermark at the covered candidate_wm_ms (never skipping newer mail).
+            if backfill_tok is None:
+                if candidate_wm_ms is not None and candidate_wm_ms > watermark_ms:
+                    watermark_ms = candidate_wm_ms
+                if started_from_resume and not sweeping_from_page_one:
+                    if top_pages_used < max_top_pages:
+                        fresh_floor_ms = watermark_ms - TOP_JUNCTION_OVERLAP_10M_MS
+                        fresh_tok: str | None = None
+                        fresh_reached = False
+                        fresh_max = watermark_ms
+                        fresh_last_tok: str | None = None
+                        fresh_has_more = False
+                        while top_pages_used < max_top_pages:
+                            fpage = proxy.list_messages(
+                                mailbox_key,
+                                folder_id=folder_id,
+                                page_size=20,
+                                page_token=fresh_tok,
+                            )
+                            if fpage.get("_expired_page_token"):
+                                fresh_tok = None
+                                continue
+                            top_pages_used += 1
+                            f_ids, f_next, f_more = _extract_list_items(fpage)
+                            fresh_last_tok = f_next
+                            fresh_has_more = f_more
+                            for mid in f_ids:
+                                if mid in seen_ids:
+                                    known_ts = seen_ts.get(mid)
+                                    if known_ts is not None:
+                                        if known_ts > fresh_max:
+                                            fresh_max = known_ts
+                                        if known_ts < fresh_floor_ms:
+                                            fresh_reached = True
+                                    continue
+                                seen_ids.add(mid)
+                                listed_count += 1
+                                msg_ts = on_message_id(mid)
+                                if msg_ts is not None:
+                                    seen_ts[mid] = msg_ts
+                                    if msg_ts > fresh_max:
+                                        fresh_max = msg_ts
+                                    if msg_ts < fresh_floor_ms:
+                                        fresh_reached = True
+                            if fresh_reached or not f_more:
+                                fresh_reached = True
+                                break
+                            fresh_tok = f_next
+                        if fresh_reached:
+                            watermark_ms = max(watermark_ms, fresh_max)
+                            candidate_wm_ms = None
+                        else:
+                            top_resume_tok = fresh_last_tok if fresh_has_more else None
+                            top_floor_ms = fresh_floor_ms if top_resume_tok else None
+                            candidate_wm_ms = fresh_max
+                            more_unfetched = bool(top_resume_tok)
+                    else:
+                        # No budget left to check newly arrived top mail this shift;
+                        # watermark stays at covered ceiling so next shift sweeps from page 1.
+                        candidate_wm_ms = None
+                        more_unfetched = True
+                else:
+                    candidate_wm_ms = None
         else:
             top_resume_tok = last_next_tok if last_has_more else None
-            more_unfetched = True
+            if top_resume_tok is None:
+                top_floor_ms = None
+            else:
+                more_unfetched = True
 
         # Preserve backfill_tok & backfill_floor_ms untouched!
         ledger.upsert_cursor(
@@ -1182,6 +1389,7 @@ def scan_mailbox_folder(
             folder_id,
             watermark_internal_date_ms=watermark_ms,
             top_resume_page_token=top_resume_tok,
+            top_target_floor_ms=top_floor_ms,
             backfill_page_token=backfill_tok,
             backfill_target_floor_ms=backfill_floor_ms,
             candidate_new_watermark_ms=candidate_wm_ms,
@@ -1235,6 +1443,7 @@ def scan_mailbox_folder(
                 folder_id,
                 watermark_internal_date_ms=watermark_ms,
                 top_resume_page_token=top_resume_tok,
+                top_target_floor_ms=top_floor_ms,
                 backfill_page_token=backfill_tok,
                 backfill_target_floor_ms=effective_floor,
                 candidate_new_watermark_ms=candidate_wm_ms,
@@ -1249,18 +1458,21 @@ def scan_mailbox_folder(
                     folder_id,
                     watermark_internal_date_ms=watermark_ms,
                     top_resume_page_token=None,
+                    top_target_floor_ms=None,
                     backfill_page_token=None,
                     backfill_target_floor_ms=None,
                     candidate_new_watermark_ms=None,
                 )
             else:
-                # Top resume still pending; clear backfill cursor and hold watermark until top finishes
+                # Top resume still pending; clear backfill cursor and HOLD watermark & fixed
+                # top_target_floor_ms until the uncovered top gap is closed.
                 more_unfetched = True
                 ledger.upsert_cursor(
                     mailbox_key,
                     folder_id,
                     watermark_internal_date_ms=watermark_ms,
                     top_resume_page_token=top_resume_tok,
+                    top_target_floor_ms=top_floor_ms,
                     backfill_page_token=None,
                     backfill_target_floor_ms=None,
                     candidate_new_watermark_ms=candidate_wm_ms,
@@ -1341,6 +1553,63 @@ def remove_staged_payload(path_str: str | None) -> None:
         pass
 
 
+def _staged_artifacts_dir(data_root: Path, mailbox_key: str, feishu_message_id: str) -> Path:
+    key_hash = hashlib.sha256(f"{mailbox_key}\0{feishu_message_id}".encode("utf-8")).hexdigest()[:24]
+    base = mail_ingest_state_dir(data_root) / "staged_artifacts"
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(base, 0o700)
+    d = base / key_hash
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(d, 0o700)
+    return d
+
+
+def write_staged_artifact(
+    data_root: Path,
+    mailbox_key: str,
+    feishu_message_id: str,
+    name: str,
+    payload: Mapping[str, Any],
+) -> Path:
+    """Persist one reader-invisible, replayable stage artifact (0600, fsynced)."""
+    d = _staged_artifacts_dir(data_root, mailbox_key, feishu_message_id)
+    path = d / f"{name}.json"
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(dict(payload), fh, ensure_ascii=False)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    return path
+
+
+def load_staged_artifact(
+    data_root: Path,
+    mailbox_key: str,
+    feishu_message_id: str,
+    name: str,
+) -> dict[str, Any] | None:
+    key_hash = hashlib.sha256(f"{mailbox_key}\0{feishu_message_id}".encode("utf-8")).hexdigest()[:24]
+    path = mail_ingest_state_dir(data_root) / "staged_artifacts" / key_hash / f"{name}.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def remove_staged_artifacts(data_root: Path, mailbox_key: str, feishu_message_id: str) -> None:
+    key_hash = hashlib.sha256(f"{mailbox_key}\0{feishu_message_id}".encode("utf-8")).hexdigest()[:24]
+    d = mail_ingest_state_dir(data_root) / "staged_artifacts" / key_hash
+    if d.is_dir():
+        import shutil
+
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def commit_staged_message(
     *,
     mail: dict[str, Any],
@@ -1352,16 +1621,24 @@ def commit_staged_message(
     stage_primary_fn: Callable[[dict[str, Any], str], dict[str, Any]],
     stage_image_queue_fn: Callable[[dict[str, Any], str, dict[str, Any]], Any],
     stage_snapshot_fn: Callable[[dict[str, Any], str, dict[str, Any]], None],
+    publish_fn: Callable[[dict[str, Any], str, dict[str, Any]], Any] | None = None,
+    data_root: Path | None = None,
     check_epoch_fn: Callable[[], None] | None = None,
     stage_mask: int = 0,
     staged_payload_path: str | None = None,
     inject_fault_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Execute per-source 3-stage idempotent commit, writing dedupe & committed ONLY after all 3 stages."""
+    """Execute per-source 3-stage idempotent staging + epoch-gated atomic publish.
+
+    All three stage callbacks write reader-invisible, replayable artifacts. Live
+    reader-visible stores (vector DB, image queue, batch snapshot, dedupe, and
+    ``committed`` ledger state) are ONLY published AFTER ``check_epoch_fn()``
+    succeeds for the bound original auth epoch.
+    """
     cur_mask = int(stage_mask)
     primary_meta: dict[str, Any] = {}
 
-    # Stage 1: STAGE_FUNDA_CAPTURE (funda-ai) or STAGE_EMAIL_CHUNKS (sales-notes)
+    # Stage 1: STAGE_FUNDA_CAPTURE (funda-ai) or STAGE_EMAIL_CHUNKS (sales-notes) -> staged only
     if not (cur_mask & STAGE_PRIMARY_ARCHIVE):
         if inject_fault_fn is not None:
             inject_fault_fn("before_stage_primary")
@@ -1370,12 +1647,8 @@ def commit_staged_message(
             inject_fault_fn("after_stage_primary")
         cur_mask |= STAGE_PRIMARY_ARCHIVE
         ledger.update_stage_mask(mailbox_key, feishu_message_id, cur_mask)
-    else:
-        # Re-hydrate lightweight metadata if replaying after Stage 1 already finished
-        if source_type == "funda-ai":
-            primary_meta = stage_primary_fn(mail, source_type) or {}
 
-    # Stage 2: STAGE_IMAGE_QUEUE (idempotent queue json write + fsync; plain-text sets bit directly)
+    # Stage 2: STAGE_IMAGE_QUEUE -> staged image job only (invisible to live queue)
     if not (cur_mask & STAGE_IMAGE_QUEUE):
         if inject_fault_fn is not None:
             inject_fault_fn("before_stage_image_queue")
@@ -1387,7 +1660,7 @@ def commit_staged_message(
         cur_mask |= STAGE_IMAGE_QUEUE
         ledger.update_stage_mask(mailbox_key, feishu_message_id, cur_mask)
 
-    # Stage 3: STAGE_DIGEST_SNAPSHOT (atomic fsync + rename digest_{date}_{period}.json)
+    # Stage 3: STAGE_DIGEST_SNAPSHOT -> staged snapshot entry only (invisible to formal digest file)
     if not (cur_mask & STAGE_DIGEST_SNAPSHOT):
         if inject_fault_fn is not None:
             inject_fault_fn("before_stage_snapshot")
@@ -1397,12 +1670,16 @@ def commit_staged_message(
         cur_mask |= STAGE_DIGEST_SNAPSHOT
         ledger.update_stage_mask(mailbox_key, feishu_message_id, cur_mask)
 
-    # Final pre-commit epoch check (§4.1(2) item 5)
+    # Final pre-commit epoch check (§4.1(2) item 5) BEFORE publishing to ANY reader-visible store!
+    if inject_fault_fn is not None:
+        inject_fault_fn("before_epoch_check")
     if check_epoch_fn is not None:
         check_epoch_fn()
 
-    # Final atomic commit: ONLY when all 3 stage bits are set!
+    # Final idempotent publish + atomic commit: ONLY when all 3 stage bits are set and epoch valid!
     assert (cur_mask & STAGE_ALL) == STAGE_ALL
+    if publish_fn is not None:
+        publish_fn(mail, source_type, primary_meta)
     record_ingested_dedupe(
         vec_conn,
         dedupe_key=str(mail["dedupe_key"]),
@@ -1414,6 +1691,8 @@ def commit_staged_message(
     )
     ledger.mark_committed(mailbox_key, feishu_message_id, stage_mask=STAGE_ALL)
     remove_staged_payload(staged_payload_path)
+    if data_root is not None:
+        remove_staged_artifacts(data_root, mailbox_key, feishu_message_id)
     return {"ok": True, "stage_mask": cur_mask, "primary_meta": primary_meta}
 
 
@@ -1429,8 +1708,19 @@ def build_shadow_compare_report(
     date_str: str,
     period: str,
     ingest_backend: str,
+    shadow_coverage: Mapping[str, Any] | None = None,
+    prod_coverage: Mapping[str, Any] | None = None,
+    shadow_failed_reads: int = 0,
+    prod_failed_reads: int = 0,
 ) -> dict[str, Any]:
-    """Compare shadow-scanned Feishu messages against production messages without logging bodies."""
+    """Compare shadow-scanned Feishu messages against production messages without logging bodies.
+
+    ``all_green`` requires ALL of:
+      1. Both shadow and production scans completed without pagination truncation;
+      2. Zero detail fetch failures on both shadow and production paths;
+      3. Zero production-only messages, zero body-hash diffs, zero image-count diffs,
+         and zero source-type routing diffs between matched messages.
+    """
     prod_by_rfc: dict[str, Mapping[str, Any]] = {}
     prod_by_sha: dict[str, Mapping[str, Any]] = {}
     for item in prod_items:
@@ -1446,6 +1736,7 @@ def build_shadow_compare_report(
     hash_only_samples: list[dict[str, Any]] = []
     body_hash_diff_samples: list[dict[str, Any]] = []
     image_count_diffs: list[dict[str, Any]] = []
+    source_type_diffs: list[dict[str, Any]] = []
     feishu_only: list[dict[str, Any]] = []
     matched_prod_keys: set[str] = set()
 
@@ -1455,11 +1746,24 @@ def build_shadow_compare_report(
         s_img = int(s.get("image_count") or 0)
         s_mid = str(s.get("feishu_message_id") or "")
         s_mb = str(s.get("mailbox_key") or "")
+        s_src = str(s.get("source_type") or "").strip()
 
         if s_rfc and s_rfc in prod_by_rfc:
             p = prod_by_rfc[s_rfc]
             matched_by_rfc += 1
             matched_prod_keys.add(f"rfc:{s_rfc}")
+            p_src = str(p.get("source_type") or "").strip()
+            if s_src != p_src:
+                source_type_diffs.append(
+                    {
+                        "mailbox_key": s_mb,
+                        "feishu_message_id": s_mid,
+                        "prod_id": str(p.get("id") or ""),
+                        "rfc_message_id": s_rfc,
+                        "feishu_source_type": s_src,
+                        "prod_source_type": p_src,
+                    }
+                )
             p_sha = str(p.get("body_sha256") or "")
             if p_sha and s_sha and p_sha != s_sha:
                 body_hash_diff_samples.append(
@@ -1486,6 +1790,18 @@ def build_shadow_compare_report(
             p = prod_by_sha[s_sha]
             matched_by_sha256 += 1
             matched_prod_keys.add(f"sha256:{s_sha}")
+            p_src = str(p.get("source_type") or "").strip()
+            if s_src != p_src:
+                source_type_diffs.append(
+                    {
+                        "mailbox_key": s_mb,
+                        "feishu_message_id": s_mid,
+                        "prod_id": str(p.get("id") or ""),
+                        "body_sha256": s_sha,
+                        "feishu_source_type": s_src,
+                        "prod_source_type": p_src,
+                    }
+                )
             hash_only_samples.append(
                 {
                     "mailbox_key": s_mb,
@@ -1510,7 +1826,7 @@ def build_shadow_compare_report(
                 {
                     "mailbox_key": s_mb,
                     "feishu_message_id": s_mid,
-                    "source_type": str(s.get("source_type") or ""),
+                    "source_type": s_src,
                     "dedupe_key": str(s.get("dedupe_key") or ""),
                     "rfc_message_id": s_rfc,
                     "internal_date_ms": int(s.get("internal_date_ms") or 0),
@@ -1533,13 +1849,40 @@ def build_shadow_compare_report(
                 }
             )
 
-    all_green = (
-        not prod_only
-        and not body_hash_diff_samples
-        and not image_count_diffs
+    s_cov = dict(shadow_coverage) if isinstance(shadow_coverage, Mapping) else {}
+    p_cov = dict(prod_coverage) if isinstance(prod_coverage, Mapping) else {}
+    shadow_more_unfetched = bool(
+        s_cov.get("more_unfetched") or s_cov.get("truncated") or s_cov.get("incomplete")
     )
+    prod_more_unfetched = bool(
+        p_cov.get("more_unfetched") or p_cov.get("truncated") or p_cov.get("incomplete")
+    )
+    eff_shadow_failed = max(int(shadow_failed_reads or 0), int(s_cov.get("failed_reads") or 0))
+    eff_prod_failed = max(int(prod_failed_reads or 0), int(p_cov.get("failed_reads") or 0))
+    shadow_scan_complete = (not shadow_more_unfetched) and (eff_shadow_failed == 0)
+    prod_scan_complete = (not prod_more_unfetched) and (eff_prod_failed == 0)
+
+    failure_reasons: list[str] = []
+    if shadow_more_unfetched:
+        failure_reasons.append("shadow_coverage_incomplete")
+    if prod_more_unfetched:
+        failure_reasons.append("prod_coverage_incomplete")
+    if eff_shadow_failed > 0:
+        failure_reasons.append("shadow_read_failed")
+    if eff_prod_failed > 0:
+        failure_reasons.append("prod_read_failed")
+    if prod_only:
+        failure_reasons.append("prod_only_messages")
+    if body_hash_diff_samples:
+        failure_reasons.append("body_hash_diff")
+    if image_count_diffs:
+        failure_reasons.append("image_count_diff")
+    if source_type_diffs:
+        failure_reasons.append("source_type_mismatch")
+
+    all_green = not failure_reasons
     return {
-        "schema": 1,
+        "schema": 2,
         "date": date_str,
         "period": period,
         "ingest_backend": ingest_backend,
@@ -1551,9 +1894,104 @@ def build_shadow_compare_report(
         "hash_only_samples": hash_only_samples,
         "body_hash_diff_samples": body_hash_diff_samples,
         "image_count_diffs": image_count_diffs,
+        "source_type_diffs": source_type_diffs,
         "feishu_only_messages": feishu_only,
         "prod_only_messages": prod_only,
+        "shadow_coverage": {
+            "pages": int(s_cov.get("pages") or 0),
+            "listed": int(s_cov.get("listed") or 0),
+            "more_unfetched": shadow_more_unfetched,
+            "failed_reads": eff_shadow_failed,
+            "mailboxes": dict(s_cov.get("mailboxes") or {}) if isinstance(s_cov.get("mailboxes"), Mapping) else {},
+        },
+        "prod_coverage": {
+            "pages": int(p_cov.get("pages") or 0),
+            "listed": int(p_cov.get("listed") or 0),
+            "more_unfetched": prod_more_unfetched,
+            "failed_reads": eff_prod_failed,
+        },
+        "shadow_scan_complete": shadow_scan_complete,
+        "prod_scan_complete": prod_scan_complete,
+        "failed_reads": eff_shadow_failed,
+        "prod_failed_reads": eff_prod_failed,
+        "all_green_reasons": failure_reasons,
         "all_green": all_green,
+    }
+
+
+def is_shadow_report_eligible_green(report: Mapping[str, Any]) -> bool:
+    """Return True iff a persisted shadow report represents a complete, all-green shift."""
+    if report.get("all_green") is not True:
+        return False
+    if report.get("shadow_scan_complete") is not True or report.get("prod_scan_complete") is not True:
+        return False
+    if int(report.get("failed_reads") or 0) > 0 or int(report.get("prod_failed_reads") or 0) > 0:
+        return False
+    s_cov = report.get("shadow_coverage")
+    p_cov = report.get("prod_coverage")
+    if isinstance(s_cov, Mapping) and (s_cov.get("more_unfetched") or s_cov.get("truncated")):
+        return False
+    if isinstance(p_cov, Mapping) and (p_cov.get("more_unfetched") or p_cov.get("truncated")):
+        return False
+    if report.get("prod_only_messages") or report.get("body_hash_diff_samples"):
+        return False
+    if report.get("image_count_diffs") or report.get("source_type_diffs"):
+        return False
+    return True
+
+
+def count_consecutive_green_shadow_shifts(
+    data_root: Path,
+    *,
+    required: int = 6,
+) -> dict[str, Any]:
+    """Count trailing consecutive complete all-green shifts in ``shadow_reports/`` (§7.2(3)).
+
+    Any incomplete shift (truncated coverage, detail read failure, routing mismatch, or
+    non-green report) breaks the streak and NEVER counts toward the required 6 shifts.
+    """
+    rep_dir = mail_ingest_state_dir(data_root) / "shadow_reports"
+    if not rep_dir.is_dir():
+        return {"consecutive_green": 0, "required": int(required), "ready_for_cutover": False, "shifts": []}
+
+    period_order = {"AM": 0, "PM": 1}
+    loaded: list[tuple[tuple[str, int, str], dict[str, Any]]] = []
+    for path in sorted(rep_dir.glob("shadow_*.json")):
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            loaded.append((("", 9, path.name), {"all_green": False, "file": path.name}))
+            continue
+        if not isinstance(doc, dict):
+            loaded.append((("", 9, path.name), {"all_green": False, "file": path.name}))
+            continue
+        d_str = str(doc.get("date") or "")
+        p_str = str(doc.get("period") or "").upper()
+        loaded.append(((d_str, period_order.get(p_str, 9), path.name), doc))
+
+    loaded.sort(key=lambda item: item[0])
+    streak = 0
+    shifts_summary: list[dict[str, Any]] = []
+    for _sort_key, doc in loaded:
+        eligible = is_shadow_report_eligible_green(doc)
+        if eligible:
+            streak += 1
+        else:
+            streak = 0
+        shifts_summary.append(
+            {
+                "date": doc.get("date"),
+                "period": doc.get("period"),
+                "eligible_green": eligible,
+                "all_green": bool(doc.get("all_green")),
+                "reasons": list(doc.get("all_green_reasons") or []),
+            }
+        )
+    return {
+        "consecutive_green": streak,
+        "required": int(required),
+        "ready_for_cutover": streak >= int(required),
+        "shifts": shifts_summary,
     }
 
 

@@ -128,4 +128,89 @@ async def authorize_market_digest_execution(
     return _deny("profile_invalid")
 
 
-__all__ = ["authorize_market_digest_execution"]
+async def bind_market_digest_execution_epoch(
+    *,
+    execution_id: str,
+    user_id: str,
+    ingest_backend: str,
+    mode: str,
+    run_mode: str,
+    bound_provider_account_id: str,
+    bound_auth_epoch: int,
+    conn: Any = None,
+) -> dict[str, Any]:
+    """Immutably bind a market-digest execution to its initial account & auth epoch.
+
+    Uses ``INSERT ... ON CONFLICT (execution_id) DO NOTHING`` followed by ``SELECT``
+    inside one transaction so retrying ``prepare`` can NEVER overwrite the first
+    snapshot's bound account/epoch.
+    """
+    eff_exec = str(execution_id or "").strip()
+    eff_uid = str(user_id or "").strip()
+    eff_acct = str(bound_provider_account_id or "").strip()
+    eff_epoch = int(bound_auth_epoch)
+    async with get_db_connection(conn) as owned:
+        async with owned.transaction():
+            async with owned.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO dalton_market_digest_epoch_bindings (
+                        execution_id, user_id, ingest_backend, mode, run_mode,
+                        bound_provider_account_id, bound_auth_epoch, created_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
+                    ON CONFLICT (execution_id) DO NOTHING
+                    """,
+                    (
+                        eff_exec,
+                        eff_uid,
+                        str(ingest_backend or "").strip(),
+                        str(mode or "").strip(),
+                        str(run_mode or "").strip(),
+                        eff_acct,
+                        eff_epoch,
+                    ),
+                )
+                await cur.execute(
+                    """
+                    SELECT execution_id, user_id, ingest_backend, mode, run_mode,
+                           bound_provider_account_id, bound_auth_epoch, created_at
+                    FROM dalton_market_digest_epoch_bindings
+                    WHERE execution_id = %s
+                    """,
+                    (eff_exec,),
+                )
+                row = await cur.fetchone()
+                assert row is not None
+                return dict(row)
+
+
+async def get_market_digest_execution_epoch_binding(
+    execution_id: str,
+    *,
+    conn: Any = None,
+) -> dict[str, Any] | None:
+    """Load the persisted account & auth epoch binding for ``execution_id``, or ``None``."""
+    eff_exec = str(execution_id or "").strip()
+    if not eff_exec:
+        return None
+    async with get_db_connection(conn) as owned:
+        async with owned.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT execution_id, user_id, ingest_backend, mode, run_mode,
+                       bound_provider_account_id, bound_auth_epoch, created_at
+                FROM dalton_market_digest_epoch_bindings
+                WHERE execution_id = %s
+                """,
+                (eff_exec,),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row is not None else None
+
+
+__all__ = [
+    "authorize_market_digest_execution",
+    "bind_market_digest_execution_epoch",
+    "get_market_digest_execution_epoch_binding",
+]

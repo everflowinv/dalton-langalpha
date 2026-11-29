@@ -13524,37 +13524,76 @@ class ResearchDataBridge:
         lease_req_started = time.monotonic()
         entry: dict[str, Any] = {
             "lease_id": "",
+            "expires_at": None,
             "calendar_id": calendar_id,
             "event_id": event_id,
             "task": None,
             "cancelled": False,
+            "executing": False,
             "done": asyncio.Event(),
         }
         cal_bucket = self._inflight_gcal_deletes.setdefault(calendar_id, {})
         cal_bucket[entry_key] = entry
         lease_id: str | None = None
+        lease_expires_at: datetime | None = None
         try:
-            lease_id, lease_err = await self._acquire_legacy_gws_delete_lease(
+            acquired, lease_err = await self._acquire_legacy_gws_delete_lease(
                 timeout_s, raw_caller_token, calendar_id, event_id
             )
             if lease_err is not None:
                 return lease_err
+            if isinstance(acquired, dict):
+                lease_id = str(acquired.get("lease_id") or "").strip() or None
+                lease_expires_at = acquired.get("expires_at")
+            else:
+                lease_id = str(acquired or "").strip() or None
             entry["lease_id"] = lease_id or ""
-            fenced_ts = max(
-                self._fenced_gcal_all_ts,
-                self._fenced_gcal_calendars.get(calendar_id, 0.0),
-            )
-            if (
-                entry["cancelled"]
-                or (lease_id and lease_id in self._revoked_gcal_delete_leases)
-                or fenced_ts >= lease_req_started
-            ):
+            entry["expires_at"] = lease_expires_at
+
+            def _is_locally_fenced_or_expired() -> bool:
+                fenced_ts = max(
+                    self._fenced_gcal_all_ts,
+                    self._fenced_gcal_calendars.get(calendar_id, 0.0),
+                )
+                expired = (
+                    lease_expires_at is not None
+                    and datetime.now(timezone.utc) >= lease_expires_at
+                )
+                return bool(
+                    entry["cancelled"]
+                    or (lease_id and lease_id in self._revoked_gcal_delete_leases)
+                    or fenced_ts >= lease_req_started
+                    or expired
+                )
+
+            if _is_locally_fenced_or_expired():
                 return _gcal_failure(
                     "tracker_reconcile_owner_disconnected",
                     "tracker_reconcile_owner_disconnected",
-                    "财报属主已断开且尚未重连原日历，已中止旧通道删除日程。",
+                    "财报属主已断开、租约已过期或已被撤销，已中止旧通道删除日程。",
                     "权限或额度",
                 )
+            # Atomically register execution start against the backend under the shared
+            # disconnect coordinator lock BEFORE spawning `gws calendar events delete`.
+            if lease_id:
+                start_err = await self._start_legacy_gws_delete_lease(
+                    lease_id,
+                    lease_expires_at,
+                    timeout_s,
+                    raw_caller_token,
+                    calendar_id,
+                    event_id,
+                )
+                if start_err is not None:
+                    return start_err
+                if _is_locally_fenced_or_expired():
+                    return _gcal_failure(
+                        "tracker_reconcile_owner_disconnected",
+                        "tracker_reconcile_owner_disconnected",
+                        "财报属主已断开、租约已过期或已被撤销，已中止旧通道删除日程。",
+                        "权限或额度",
+                    )
+            entry["executing"] = True
             delete_task = asyncio.create_task(
                 self._gcal_invoke(
                     [
@@ -14158,7 +14197,129 @@ class ResearchDataBridge:
                 "权限或额度",
             )
         raw_lid = data.get("lease_id")
-        return (str(raw_lid).strip() if raw_lid else ""), None
+        lease_id = str(raw_lid).strip() if raw_lid else ""
+        if not lease_id:
+            return {"lease_id": "", "expires_at": None}, None
+        raw_exp = data.get("expires_at")
+        expires_at_dt: datetime | None = None
+        if isinstance(raw_exp, str) and raw_exp.strip():
+            try:
+                parsed_dt = datetime.fromisoformat(raw_exp.strip().replace("Z", "+00:00"))
+                expires_at_dt = (
+                    parsed_dt
+                    if parsed_dt.tzinfo is not None
+                    else parsed_dt.replace(tzinfo=timezone.utc)
+                )
+            except ValueError:
+                expires_at_dt = None
+        if expires_at_dt is None:
+            return None, _gcal_failure(
+                "tracker_reconcile_status_unavailable",
+                "tracker_reconcile_status_unavailable",
+                "后端旧通道删除租约缺少有效 expires_at，已阻止删除日程。",
+                "上游不可用",
+            )
+        return {"lease_id": lease_id, "expires_at": expires_at_dt}, None
+
+    async def _start_legacy_gws_delete_lease(
+        self,
+        lease_id: str,
+        expires_at: datetime | None,
+        eff_timeout: float,
+        raw_caller_token: str | None,
+        calendar_id: str,
+        event_id: str,
+    ) -> dict[str, Any] | None:
+        """Atomically register execution start for an acquired lease immediately before ``events delete``."""
+        if expires_at is not None and datetime.now(timezone.utc) >= expires_at:
+            return _gcal_failure(
+                "tracker_reconcile_owner_disconnected",
+                "tracker_reconcile_owner_disconnected",
+                "旧通道删除执行租约在启动前已过期，已中止删除日程。",
+                "权限或额度",
+            )
+        token = (raw_caller_token or "").strip()
+        if not lease_id or not token or not self.cfg.backend_internal_url or not self.cfg.admin_token:
+            return _gcal_failure(
+                "tracker_reconcile_status_unavailable",
+                "tracker_reconcile_status_unavailable",
+                "无法登记旧通道删除开始执行（缺少租约或后端配置），已阻止删除日程。",
+                "权限或额度",
+            )
+        total_timeout = min(max(float(eff_timeout), 1.0), 15.0)
+        url = f"{self.cfg.backend_internal_url.rstrip('/')}/api/v1/dalton/mcp/tracker-calendar/legacy-delete-lease"
+        headers = {
+            "Content-Type": "application/json",
+            "X-Dalton-Bridge-Token": self.cfg.admin_token,
+            "X-Dalton-Caller-Scope": "per-request",
+            "X-Dalton-Caller-Token": token,
+        }
+        req_body = {
+            "action": "start",
+            "lease_id": lease_id,
+            "calendar_id": str(calendar_id or "").strip(),
+            "event_id": str(event_id or "").strip(),
+        }
+        import httpx
+
+        timeout_cfg = httpx.Timeout(
+            connect=min(5.0, total_timeout),
+            read=total_timeout,
+            write=total_timeout,
+            pool=min(5.0, total_timeout),
+        )
+        try:
+            client = self._gcal_http
+            if client is not None:
+                resp = await client.post(url, json=req_body, headers=headers, timeout=timeout_cfg)
+            else:
+                async with httpx.AsyncClient(timeout=timeout_cfg, trust_env=False) as owned:
+                    resp = await owned.post(url, json=req_body, headers=headers)
+        except Exception as exc:  # noqa: BLE001
+            return _gcal_failure(
+                "tracker_reconcile_status_unavailable",
+                "tracker_reconcile_status_unavailable",
+                "登记旧通道删除开始执行失败，已阻止删除日程。",
+                "上游不可用",
+                error=type(exc).__name__,
+            )
+        try:
+            parsed = resp.json()
+        except Exception:
+            return _gcal_failure(
+                "tracker_reconcile_status_unavailable",
+                "tracker_reconcile_status_unavailable",
+                "后端删除开始登记返回了非 JSON 响应，已阻止删除日程。",
+                "上游不可用",
+            )
+        if resp.status_code >= 400 or not isinstance(parsed, dict):
+            detail = parsed.get("detail") if isinstance(parsed, dict) else None
+            code = "not_authorized" if resp.status_code in (401, 403) else "upstream_error"
+            msg = "后端拒绝了旧通道删除开始执行登记。"
+            if isinstance(detail, dict):
+                code = str(detail.get("code") or code)
+                msg = str(detail.get("message") or msg)
+            elif isinstance(detail, str) and detail.strip():
+                msg = detail.strip()
+            category = "权限或额度" if resp.status_code in (401, 403) else "上游不可用"
+            return _gcal_failure(code, code, msg, category)
+        if parsed.get("ok") is not True or not isinstance(parsed.get("data"), dict):
+            if parsed.get("ok") is False:
+                return parsed
+            return _gcal_failure(
+                "tracker_reconcile_status_unavailable",
+                "tracker_reconcile_status_unavailable",
+                "后端删除开始登记响应无效，已阻止删除日程。",
+                "上游不可用",
+            )
+        if parsed["data"].get("allowed") is not True:
+            return _gcal_failure(
+                "tracker_reconcile_owner_disconnected",
+                "tracker_reconcile_owner_disconnected",
+                "财报属主已断开或租约已被撤销，已阻止删除日程。",
+                "权限或额度",
+            )
+        return None
 
     async def _release_legacy_gws_delete_lease(
         self,
@@ -27721,7 +27882,14 @@ _PREPARE_MAIL_PROD_SOURCES = frozenset(
 )
 _PREPARE_MAIL_SHADOW_SOURCES = frozenset({"dual_feishu", "user_only", "public_only"})
 _USER_MAILBOX_KEYS = frozenset(
-    {"access_token", "expires_at", "mailbox_id", "auth_epoch", "token_generation"}
+    {
+        "access_token",
+        "expires_at",
+        "mailbox_id",
+        "auth_epoch",
+        "token_generation",
+        "provider_account_id",
+    }
 )
 _PUBLIC_MAILBOX_KEYS = frozenset({"tenant_access_token", "expires_at", "mailbox_id"})
 

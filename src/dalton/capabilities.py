@@ -1919,6 +1919,8 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("tracker_calendar_router.py", "tracker_calendar_mcp_endpoint"): CapabilityId.FUND_AUTOMATIONS,
         ("tracker_calendar_router.py", "tracker_calendar_reconcile_status_endpoint"): CapabilityId.FUND_AUTOMATIONS,
         ("tracker_calendar_router.py", "tracker_calendar_reconcile_ack_endpoint"): CapabilityId.FUND_AUTOMATIONS,
+        ("tracker_calendar_router.py", "tracker_calendar_legacy_delete_lease_endpoint"): CapabilityId.FUND_AUTOMATIONS,
+        ("tracker_calendar_router.py", "tracker_calendar_legacy_delete_release_endpoint"): CapabilityId.FUND_AUTOMATIONS,
         # --- market_digest_mail_router.py (Everflow market-digest Feishu mail token exchange, §4.1(2)) ---
         ("market_digest_mail_router.py", "market_digest_mail_token_endpoint"): CapabilityId.FUND_AUTOMATIONS,
     }

@@ -8,7 +8,6 @@ Never logs tokens, secrets, or mail bodies.
 from __future__ import annotations
 
 import base64
-from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,7 +19,11 @@ import time
 from typing import Any
 
 from src.dalton.database import user_integrations as integrations_db
-from src.dalton.database.market_digest import authorize_market_digest_execution
+from src.dalton.database.market_digest import (
+    authorize_market_digest_execution,
+    bind_market_digest_execution_epoch,
+    get_market_digest_execution_epoch_binding,
+)
 from src.dalton.database.user_integrations import IntegrationStatus
 from src.dalton.integrations.constants import FEISHU_MAIL_READONLY_SCOPES
 from src.dalton.integrations.feishu_mail import (
@@ -43,7 +46,6 @@ logger = logging.getLogger(__name__)
 _HKDF_INFO = b"dalton-md-mail-exchange-v1"
 _HANDLE_TTL_SECONDS = 7500
 _MIN_TOKEN_REMAINING_SECONDS = 1800
-_MAX_BOUND_EPOCH_CACHE = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,32 +123,13 @@ class MailExchangeError(RuntimeError):
         self.status_code = int(status_code)
 
 
-# Bounded in-memory cache of bound user-mailbox epochs per execution_id so
-# `market_digest_inputs` can re-verify `bound_auth_epoch` on finish & read (§4.1(2) item 5).
-_EXECUTION_BOUND_EPOCHS: OrderedDict[str, tuple[str, str, int]] = OrderedDict()
-
-
-def record_execution_bound_epoch(
-    execution_id: str,
-    *,
-    user_id: str,
-    bound_provider_account_id: str,
-    bound_auth_epoch: int,
-) -> None:
-    if not execution_id or bound_auth_epoch <= 0:
-        return
-    _EXECUTION_BOUND_EPOCHS[execution_id] = (
-        user_id.strip().lower(),
-        bound_provider_account_id,
-        int(bound_auth_epoch),
-    )
-    _EXECUTION_BOUND_EPOCHS.move_to_end(execution_id)
-    while len(_EXECUTION_BOUND_EPOCHS) > _MAX_BOUND_EPOCH_CACHE:
-        _EXECUTION_BOUND_EPOCHS.popitem(last=False)
-
-
-def get_execution_bound_epoch(execution_id: str) -> tuple[str, str, int] | None:
-    return _EXECUTION_BOUND_EPOCHS.get(execution_id)
+def _binding_uses_user_mailbox(binding: Mapping[str, Any]) -> bool:
+    mode = str(binding.get("mode") or "").strip()
+    try:
+        epoch = int(binding.get("bound_auth_epoch") or 0)
+    except (TypeError, ValueError):
+        epoch = 0
+    return mode in ("dual_feishu", "user_only") or epoch > 0
 
 
 def _derive_hkdf_sha256_subkey(secret: str, *, info: bytes = _HKDF_INFO, length: int = 32) -> bytes:
@@ -364,14 +347,43 @@ async def verify_execution_bound_epoch_if_applicable(
     execution_id: str,
     user_id: str,
 ) -> None:
-    """Re-verify bound Feishu mail auth epoch on prepare finish & read (§4.1(2) item 5)."""
-    cached = get_execution_bound_epoch(execution_id)
-    if cached is not None:
-        bound_uid, bound_acct, bound_epoch = cached
-        if bound_uid != user_id.strip().lower():
+    """Re-verify the persisted original account & auth epoch on prepare finish, retry & read (§4.1(2) item 5).
+
+    Reads the durable binding from ``dalton_market_digest_epoch_bindings`` (never worker memory)
+    and enforces it for BOTH production and shadow modes whenever a user mailbox is involved.
+    Missing or mismatched bindings are rejected fail-closed.
+    """
+    persisted = await get_market_digest_execution_epoch_binding(execution_id)
+    backend = get_dalton_mail_ingest_backend()
+    spec = MAIL_INGEST_BACKEND_SPECS.get(backend)
+
+    if persisted is None:
+        if spec is not None and spec.uses_user_mailbox:
             raise MailExchangeError(
                 "integration_epoch_revoked",
-                "Execution user does not match bound Feishu mail owner.",
+                "Missing persistent Feishu mail epoch binding for this execution.",
+                status_code=403,
+            )
+        return
+
+    bound_uid = str(persisted.get("user_id") or "").strip().lower()
+    if bound_uid != user_id.strip().lower():
+        raise MailExchangeError(
+            "integration_epoch_revoked",
+            "Execution user does not match persisted Feishu mail owner binding.",
+            status_code=403,
+        )
+
+    if _binding_uses_user_mailbox(persisted):
+        bound_acct = str(persisted.get("bound_provider_account_id") or "").strip()
+        try:
+            bound_epoch = int(persisted.get("bound_auth_epoch") or 0)
+        except (TypeError, ValueError):
+            bound_epoch = 0
+        if not bound_acct or bound_epoch <= 0:
+            raise MailExchangeError(
+                "integration_epoch_revoked",
+                "Persisted Feishu mail epoch binding is incomplete.",
                 status_code=403,
             )
         await verify_bound_feishu_mail_epoch(
@@ -379,21 +391,12 @@ async def verify_execution_bound_epoch_if_applicable(
             bound_provider_account_id=bound_acct,
             bound_auth_epoch=bound_epoch,
         )
-        return
-    # If process restarted between prepare and read while running a user-mailbox mode,
-    # still verify the owner's Feishu mail connection is connected (never allow revoked read).
-    backend = get_dalton_mail_ingest_backend()
-    spec = MAIL_INGEST_BACKEND_SPECS.get(backend)
-    if spec is not None and spec.uses_user_mailbox and spec.run_mode == "production":
-        row = await integrations_db.get_connection(
-            user_id, "feishu", "mail", decrypt_tokens=False
+    elif spec is not None and spec.uses_user_mailbox:
+        raise MailExchangeError(
+            "integration_epoch_revoked",
+            "Persisted execution binding does not authorize user-mailbox access.",
+            status_code=403,
         )
-        if row is None or row.status != IntegrationStatus.CONNECTED:
-            raise MailExchangeError(
-                "integration_epoch_revoked",
-                "Feishu mail connection is no longer connected.",
-                status_code=403,
-            )
 
 
 async def build_market_digest_mail_bundle(
@@ -465,6 +468,7 @@ async def build_market_digest_mail_bundle(
             "mailbox_id": "me",
             "auth_epoch": bound_auth_epoch,
             "token_generation": int(fresh.token_generation),
+            "provider_account_id": bound_provider_account_id,
         }
 
     if spec.uses_public_mailbox:
@@ -479,6 +483,51 @@ async def build_market_digest_mail_bundle(
             "mailbox_id": mailbox_id,
         }
 
+    # Immutably bind this execution's original account & auth epoch in DB.
+    # Retrying `prepare` MUST NEVER overwrite an existing binding; if the original
+    # binding differs from the current account/epoch or has been revoked, refuse.
+    execution_id = str(identity["automation_execution_id"])
+    persisted = await bind_market_digest_execution_epoch(
+        execution_id=execution_id,
+        user_id=user_id,
+        ingest_backend=spec.ingest_backend,
+        mode=spec.mode,
+        run_mode=spec.run_mode,
+        bound_provider_account_id=bound_provider_account_id,
+        bound_auth_epoch=bound_auth_epoch,
+    )
+    persisted_uid = str(persisted.get("user_id") or "").strip().lower()
+    if persisted_uid != user_id.lower():
+        raise MailExchangeError(
+            "integration_epoch_revoked",
+            "Existing execution binding belongs to a different owner.",
+            status_code=403,
+        )
+    if _binding_uses_user_mailbox(persisted):
+        orig_acct = str(persisted.get("bound_provider_account_id") or "").strip()
+        orig_epoch = int(persisted.get("bound_auth_epoch") or 0)
+        if (
+            not spec.uses_user_mailbox
+            or orig_acct != bound_provider_account_id
+            or orig_epoch != bound_auth_epoch
+        ):
+            raise MailExchangeError(
+                "integration_epoch_revoked",
+                "Feishu mail account or auth epoch changed since this execution was first bound.",
+                status_code=403,
+            )
+        await verify_bound_feishu_mail_epoch(
+            user_id=user_id,
+            bound_provider_account_id=orig_acct,
+            bound_auth_epoch=orig_epoch,
+        )
+    elif spec.uses_user_mailbox:
+        raise MailExchangeError(
+            "integration_epoch_revoked",
+            "Execution was originally bound without a personal Feishu mail epoch.",
+            status_code=403,
+        )
+
     ref_now = int(time.time() if now_ts is None else now_ts)
     handle_claims = {
         "mode": spec.mode,
@@ -489,7 +538,7 @@ async def build_market_digest_mail_bundle(
         "thread_id": str(identity["thread_id"]),
         "run_id": str(identity["run_id"]),
         "automation_id": str(identity["turn_origin_automation_id"]),
-        "execution_id": str(identity["automation_execution_id"]),
+        "execution_id": execution_id,
         "period": period,
         "bound_provider_account_id": bound_provider_account_id,
         "bound_auth_epoch": bound_auth_epoch,
@@ -497,13 +546,6 @@ async def build_market_digest_mail_bundle(
         "exp": ref_now + _HANDLE_TTL_SECONDS,
     }
     handle = sign_mail_exchange_handle(handle_claims)
-    if spec.uses_user_mailbox and bound_auth_epoch > 0:
-        record_execution_bound_epoch(
-            str(identity["automation_execution_id"]),
-            user_id=user_id,
-            bound_provider_account_id=bound_provider_account_id,
-            bound_auth_epoch=bound_auth_epoch,
-        )
     return {
         "mode": spec.mode,
         "run_mode": spec.run_mode,

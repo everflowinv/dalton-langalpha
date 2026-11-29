@@ -74,6 +74,12 @@ class _NullCM:
     async def __aexit__(self, *_args: object) -> bool:
         return False
 
+    async def execute(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+    async def fetchone(self) -> None:
+        return None
+
 
 class _Conn:
     def transaction(self) -> _NullCM:
