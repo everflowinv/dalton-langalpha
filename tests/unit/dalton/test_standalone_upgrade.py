@@ -5237,3 +5237,468 @@ sys.exit(0)
     assert "EGRESS_RELAY_BASE_URL" in res.stdout, res.stdout
     assert "env_tokens.sh" in res.stdout, res.stdout
     assert "migrate_renamed_env_keys" in res.stdout, res.stdout
+
+
+def _active_env_lines(env_text: str) -> dict[str, list[str]]:
+    """Return active (non-comment, non-multiline-interior) top-level assignment lines per key."""
+    import re
+
+    line_re = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[=:](.*)$")
+    result: dict[str, list[str]] = {}
+    in_quote: str | None = None
+    for raw in env_text.splitlines():
+        if in_quote is not None:
+            if in_quote == "'":
+                if "'" in raw:
+                    in_quote = None
+            else:
+                i = 0
+                while i < len(raw):
+                    if raw[i] == "\\" and i + 1 < len(raw):
+                        i += 2
+                        continue
+                    if raw[i] == '"':
+                        in_quote = None
+                        break
+                    i += 1
+            continue
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = line_re.match(raw)
+        if not m:
+            continue
+        key, rhs = m.group(1), m.group(2).lstrip(" \t")
+        result.setdefault(key, []).append(raw)
+        if rhs.startswith("'"):
+            if rhs.find("'", 1) < 0:
+                in_quote = "'"
+        elif rhs.startswith('"'):
+            i = 1
+            closed = False
+            while i < len(rhs):
+                if rhs[i] == "\\" and i + 1 < len(rhs):
+                    i += 2
+                    continue
+                if rhs[i] == '"':
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                in_quote = '"'
+    return result
+
+
+def test_standalone_upgrade_releases_only_marked_defaults_and_preserves_unmarked_and_invite_domain(
+    tmp_path: Path,
+) -> None:
+    """Step 2c: default upgrade releases only `# generated-by: dalton-init-default` entries among
+    the 4 web-managed keys, preserves unmarked operator configs, preserves all
+    DALTON_INVITE_EMAIL_DOMAIN entries (even when marked), ignores markers inside quotes and
+    multiline values, and writes a 0600 `.upgrade-backup/.env.pre-unlock-*` backup before rewriting.
+    """
+    import stat
+
+    work_dir, release_dir, fake_bin, _trace = _make_fake_env(
+        tmp_path,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        migrate_rc=0,
+        drain_counts=("0",),
+    )
+    env_file = work_dir / ".env"
+    orig_text = env_file.read_text(encoding="utf-8") + (
+        "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+        "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+        "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n"
+        "DALTON_TIMEZONE=UTC # generated-by: dalton-init-default\n"
+        "BRAND_NAME=AcmeResearch\n"
+        'VITE_BRAND_NAME="Acme # generated-by: dalton-init-default"\n'
+        "DALTON_INVITE_EMAIL_DOMAIN=team.acme.example.com # generated-by: dalton-init-default\n"
+        "DALTON_EDGE_PORT=8088 # generated-by: dalton-init-default\n"
+        'APNS_PRIVATE_KEY="-----BEGIN KEY-----\n'
+        "BRAND_NAME=inside-multiline # generated-by: dalton-init-default\n"
+        '-----END KEY-----"\n'
+    )
+    env_file.write_text(orig_text, encoding="utf-8")
+    env_file.chmod(0o600)
+
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:/usr/bin:/bin",
+        "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5",
+    }
+    res = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(work_dir),
+            "--release-dir",
+            str(release_dir),
+            "--skip-build",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    updated_text = env_file.read_text(encoding="utf-8")
+    active = _active_env_lines(updated_text)
+    assert "SANDBOX_PROVIDER" not in active
+    assert "DALTON_TIMEZONE" not in active
+    assert "# unlocked-for-web-settings: SANDBOX_PROVIDER=docker # generated-by: dalton-init-default" in updated_text
+    assert "# unlocked-for-web-settings: DALTON_TIMEZONE=UTC # generated-by: dalton-init-default" in updated_text
+
+    # Unmarked operator entries, quoted literal containing marker text, all DALTON_INVITE_EMAIL_DOMAIN,
+    # non-target marked defaults, and multiline quoted values remain intact.
+    assert active["BRAND_NAME"] == ["BRAND_NAME=AcmeResearch"]
+    assert active["VITE_BRAND_NAME"] == ['VITE_BRAND_NAME="Acme # generated-by: dalton-init-default"']
+    assert active["DALTON_INVITE_EMAIL_DOMAIN"] == [
+        "DALTON_INVITE_EMAIL_DOMAIN=team.acme.example.com # generated-by: dalton-init-default"
+    ]
+    assert "DALTON_EDGE_PORT=8088 # generated-by: dalton-init-default" in active["DALTON_EDGE_PORT"]
+    assert "BRAND_NAME=inside-multiline # generated-by: dalton-init-default" in updated_text
+
+    pre_unlock_files = sorted((work_dir / ".upgrade-backup").glob(".env.pre-unlock-*"))
+    assert len(pre_unlock_files) == 1, pre_unlock_files
+    assert stat.S_IMODE(pre_unlock_files[0].stat().st_mode) == 0o600
+    assert pre_unlock_files[0].read_text(encoding="utf-8") == orig_text
+
+
+def test_standalone_upgrade_preserves_unmarked_settings_without_writing_pre_unlock_backup(
+    tmp_path: Path,
+) -> None:
+    """Step 2c: without `--unlock-web-settings`, unmarked operator entries (and mixed
+    marked+unmarked duplicate entries) stay untouched and no `.env.pre-unlock-*` file is created.
+    """
+    work_dir, release_dir, fake_bin, _trace = _make_fake_env(
+        tmp_path,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        migrate_rc=0,
+        drain_counts=("0",),
+    )
+    env_file = work_dir / ".env"
+    orig_text = env_file.read_text(encoding="utf-8") + (
+        "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+        "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+        "SANDBOX_PROVIDER=docker\n"
+        "BRAND_NAME=Dalton # generated-by: dalton-init-default\n"
+        "BRAND_NAME=OperatorOverride\n"
+        "VITE_BRAND_NAME=OperatorOverride\n"
+        "DALTON_TIMEZONE=Asia/Shanghai\n"
+        "DALTON_INVITE_EMAIL_DOMAIN=corp.example.com\n"
+    )
+    env_file.write_text(orig_text, encoding="utf-8")
+    env_file.chmod(0o600)
+
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:/usr/bin:/bin",
+        "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5",
+    }
+    res = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(work_dir),
+            "--release-dir",
+            str(release_dir),
+            "--skip-build",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    assert env_file.read_text(encoding="utf-8") == orig_text
+    assert list((work_dir / ".upgrade-backup").glob(".env.pre-unlock-*")) == []
+
+
+def test_standalone_upgrade_unlock_web_settings_flag_unlocks_four_keys_and_writes_0600_backup(
+    tmp_path: Path,
+) -> None:
+    """Step 2c: `--unlock-web-settings` explicitly unlocks SANDBOX_PROVIDER, BRAND_NAME,
+    VITE_BRAND_NAME, and DALTON_TIMEZONE (even without installer marker), preserves
+    DALTON_INVITE_EMAIL_DOMAIN, and writes a strict 0600 `.upgrade-backup/.env.pre-unlock-*`.
+    """
+    import stat
+
+    work_dir, release_dir, fake_bin, _trace = _make_fake_env(
+        tmp_path,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        migrate_rc=0,
+        drain_counts=("0",),
+    )
+    env_file = work_dir / ".env"
+    orig_text = env_file.read_text(encoding="utf-8") + (
+        "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+        "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+        "SANDBOX_PROVIDER=docker\n"
+        "BRAND_NAME=LegacyCorp\n"
+        "VITE_BRAND_NAME=LegacyCorp\n"
+        "DALTON_TIMEZONE=Asia/Shanghai\n"
+        "DALTON_INVITE_EMAIL_DOMAIN=team.legacy.example.com\n"
+    )
+    env_file.write_text(orig_text, encoding="utf-8")
+    # Even if .env starts overly permissive (0644), the pre-unlock backup must be strictly 0600.
+    env_file.chmod(0o644)
+
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:/usr/bin:/bin",
+        "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5",
+    }
+    res = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(work_dir),
+            "--release-dir",
+            str(release_dir),
+            "--skip-build",
+            "--unlock-web-settings",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    updated_text = env_file.read_text(encoding="utf-8")
+    active = _active_env_lines(updated_text)
+    for unlocked_key in ("SANDBOX_PROVIDER", "BRAND_NAME", "VITE_BRAND_NAME", "DALTON_TIMEZONE"):
+        assert unlocked_key not in active, f"{unlocked_key} should be unlocked in .env"
+    assert active["DALTON_INVITE_EMAIL_DOMAIN"] == [
+        "DALTON_INVITE_EMAIL_DOMAIN=team.legacy.example.com"
+    ]
+
+    pre_unlock_files = sorted((work_dir / ".upgrade-backup").glob(".env.pre-unlock-*"))
+    assert len(pre_unlock_files) == 1, pre_unlock_files
+    assert stat.S_IMODE(pre_unlock_files[0].stat().st_mode) == 0o600
+    assert pre_unlock_files[0].read_text(encoding="utf-8") == orig_text
+    assert ".env.pre-unlock-" in res.stdout
+
+
+def test_standalone_upgrade_abort_auto_restores_env_from_pre_unlock_backup(
+    tmp_path: Path,
+) -> None:
+    """Step 2c: mid-upgrade failure triggering `restore_pre_upgrade_files_and_images()`
+    automatically restores `.env` byte-for-byte from `.upgrade-backup/.env.pre-unlock-*`
+    (tested for both default marked release and `--unlock-web-settings`).
+    """
+    import stat
+
+    for case_name, extra_flags, extra_env in (
+        (
+            "default-marked-abort",
+            [],
+            "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n"
+            "DALTON_TIMEZONE=UTC # generated-by: dalton-init-default\n",
+        ),
+        (
+            "explicit-unlock-abort",
+            ["--unlock-web-settings"],
+            "SANDBOX_PROVIDER=docker\n"
+            "BRAND_NAME=CorpBrand\n"
+            "VITE_BRAND_NAME=CorpBrand\n"
+            "DALTON_TIMEZONE=America/New_York\n",
+        ),
+    ):
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        work_dir, release_dir, fake_bin, _trace = _make_fake_env(
+            case_dir,
+            compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+            pre_up="148",
+            pre_da="d046",
+            post_up="148",
+            post_da="d046",
+            drain_exit_rc=1,
+            drain_counts=("",),
+        )
+        env_file = work_dir / ".env"
+        orig_text = env_file.read_text(encoding="utf-8") + extra_env
+        env_file.write_text(orig_text, encoding="utf-8")
+        env_file.chmod(0o600)
+
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "3",
+            "DALTON_MIGRATE_DRAIN_EXEC_TIMEOUT_S": "2",
+            "DALTON_RECOVERY_HEALTH_RETRIES": "2",
+            "DALTON_RECOVERY_HEALTH_SLEEP_S": "0",
+        }
+        res = subprocess.run(
+            [
+                "bash",
+                str(_UPGRADE_SCRIPT),
+                "--work-dir",
+                str(work_dir),
+                "--release-dir",
+                str(release_dir),
+                "--skip-build",
+                *extra_flags,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode != 0, case_name
+        assert "ALREADY restored the pre-upgrade release files, .env" in res.stderr, (
+            f"{case_name}:\n{res.stderr}"
+        )
+
+        pre_unlock_files = sorted((work_dir / ".upgrade-backup").glob(".env.pre-unlock-*"))
+        assert len(pre_unlock_files) == 1, f"{case_name}: {pre_unlock_files}"
+        assert stat.S_IMODE(pre_unlock_files[0].stat().st_mode) == 0o600
+        assert pre_unlock_files[0].read_text(encoding="utf-8") == orig_text
+        # .env was automatically restored byte-for-byte from .env.pre-unlock-*
+        assert env_file.read_text(encoding="utf-8") == orig_text
+        assert "# unlocked-for-web-settings:" not in env_file.read_text(encoding="utf-8")
+
+
+def test_standalone_init_fresh_install_omits_web_settings_marks_defaults_and_compose_default(
+    tmp_path: Path,
+) -> None:
+    """Step 2c: fresh `init.sh` omits SANDBOX_PROVIDER, BRAND_NAME, VITE_BRAND_NAME,
+    DALTON_TIMEZONE, and loopback DALTON_INVITE_EMAIL_DOMAIN; marks remaining installer
+    defaults with `# generated-by: dalton-init-default`; and `docker-compose.core.yml`
+    omits default `SANDBOX_PROVIDER` injection while core config defaults to `docker`.
+    """
+    import yaml
+
+    from ptc_agent.config.utils import resolve_sandbox_provider
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        "#!/bin/bash\n"
+        'if [[ "${1:-}" == "version" ]]; then echo "28.0.1"; exit 0; fi\n'
+        'if [[ "${1:-}" == "compose" && "${2:-}" == "version" ]]; then echo "v2.24.4"; exit 0; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    py_link = fake_bin / "python3"
+    py_link.symlink_to(_REPO_ROOT / ".venv/bin/python")
+    base_env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+
+    def _stage_and_run(name: str, extra_args: list[str]) -> tuple[Path, str]:
+        inst = tmp_path / name
+        scripts_dir = inst / "scripts/standalone"
+        scripts_dir.mkdir(parents=True)
+        for fname in ("init.sh", "env_tokens.sh", "_compose_env.sh"):
+            dst = scripts_dir / fname
+            shutil.copy2(_REPO_ROOT / "scripts/standalone" / fname, dst)
+        shutil.copy2(_REPO_ROOT / ".env.core.example", inst / ".env.core.example")
+        res = subprocess.run(
+            [
+                "bash",
+                str(scripts_dir / "init.sh"),
+                "--non-interactive",
+                "--skip-sandbox-build",
+                *extra_args,
+            ],
+            cwd=str(inst),
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"{name}: stdout={res.stdout}\nstderr={res.stderr}"
+        env_path = inst / ".env"
+        return env_path, env_path.read_text(encoding="utf-8")
+
+    # 1. Loopback fresh install omits the 4 web-managed keys AND loopback DALTON_INVITE_EMAIL_DOMAIN.
+    _lb_path, lb_text = _stage_and_run("fresh-loopback", ["--domain", "localhost"])
+    lb_active = _active_env_lines(lb_text)
+    for omitted in (
+        "SANDBOX_PROVIDER",
+        "BRAND_NAME",
+        "VITE_BRAND_NAME",
+        "DALTON_TIMEZONE",
+        "DALTON_INVITE_EMAIL_DOMAIN",
+    ):
+        assert omitted not in lb_active, f"Loopback fresh install must omit {omitted}: {lb_active.get(omitted)}"
+
+    for marked_key in (
+        "APP_ENV",
+        "DALTON_PROFILE",
+        "DALTON_HOST_PLATFORM",
+        "HOST_MODE",
+        "COMPOSE_PROJECT_NAME",
+        "SANDBOX_DOCKER_NETWORK",
+        "SERVER_SANDBOX_URL",
+        "VITE_BRAND_MARK",
+        "VITE_DALTON_UI",
+        "DALTON_EDGE_PORT",
+        "DALTON_CORE_INTERNAL_SUBNET",
+        "DALTON_TRUSTED_PROXY_HOPS",
+        "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL",
+        "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME",
+        "DALTON_CAP_COMPANY_WIKI",
+        "DALTON_RESEARCH_HOST_URL",
+        "DALTON_TLS_CERT_DIR",
+    ):
+        assert marked_key in lb_active, f"Missing expected installer default {marked_key}"
+        assert lb_active[marked_key][-1].endswith("# generated-by: dalton-init-default"), (
+            f"Expected installer default marker on {marked_key}: {lb_active[marked_key]!r}"
+        )
+    assert not lb_active["DB_PASSWORD"][-1].endswith("# generated-by: dalton-init-default")
+
+    # 2. Public domain fresh install still omits the 4 keys, and writes marked DALTON_INVITE_EMAIL_DOMAIN.
+    _pub_path, pub_text = _stage_and_run("fresh-public", ["--domain", "dalton.example.com"])
+    pub_active = _active_env_lines(pub_text)
+    for omitted in ("SANDBOX_PROVIDER", "BRAND_NAME", "VITE_BRAND_NAME", "DALTON_TIMEZONE"):
+        assert omitted not in pub_active, f"Public fresh install must omit {omitted}"
+    assert pub_active["DALTON_INVITE_EMAIL_DOMAIN"] == [
+        "DALTON_INVITE_EMAIL_DOMAIN=team.dalton.example.com # generated-by: dalton-init-default"
+    ]
+
+    # 3. docker-compose.core.yml removes SANDBOX_PROVIDER injection; core YAML/code defaults to docker.
+    class _ComposeLoader(yaml.SafeLoader):
+        pass
+
+    def _passthrough(loader: yaml.SafeLoader, node: yaml.Node) -> object:
+        if isinstance(node, yaml.MappingNode):
+            return loader.construct_mapping(node)
+        if isinstance(node, yaml.SequenceNode):
+            return loader.construct_sequence(node)
+        return loader.construct_scalar(node)
+
+    _ComposeLoader.add_constructor("!reset", _passthrough)
+    _ComposeLoader.add_constructor("!override", _passthrough)
+
+    compose_cfg = yaml.load(
+        (_REPO_ROOT / "docker-compose.core.yml").read_text(encoding="utf-8"),
+        Loader=_ComposeLoader,
+    )
+    backend_env = compose_cfg["services"]["backend"]["environment"]
+    assert "SANDBOX_PROVIDER" not in backend_env
+
+    core_agent_cfg = yaml.safe_load(
+        (_REPO_ROOT / "agent_config.core.yaml").read_text(encoding="utf-8")
+    )
+    assert resolve_sandbox_provider(core_agent_cfg, autodetect=False, environ={}) == "docker"
+    assert resolve_sandbox_provider(core_agent_cfg, autodetect=True, environ={}) == "docker"

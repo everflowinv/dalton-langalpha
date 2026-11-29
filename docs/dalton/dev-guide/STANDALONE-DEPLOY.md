@@ -309,15 +309,16 @@ DALTON_OPERATOR_LLM_ENDPOINTS=https://llm-gateway.corp.internal/v1
 
 ### 5.3 合规标识与可选增强密钥
 
-在 `.env` 中按需补充以下配置，再执行 `docker compose ... up -d backend` 重建 `backend` 容器使新配置生效：
+在标准登录部署模式（`DALTON_AUTH_MODE=local`）下，管理员可直接前往网页 **「设置 → 团队管理 → 集成凭据」**（`/settings?tab=deploymentCredentials`）配置并测试下列常用集成凭据与全局项，保存后自动加密落库并同步至后端工作进程。全新安装执行 `scripts/standalone/init.sh` 时，脚本会将 `SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME`、`DALTON_TIMEZONE` 与回环默认 `DALTON_INVITE_EMAIL_DOMAIN` 交由代码默认值与网页管理，其余由安装器写入 `.env` 的默认项均在行尾标注 `# generated-by: dalton-init-default`。如需通过服务器 `.env` 固定特定配置，在 `.env` 中写入对应项后执行 `docker compose ... up -d backend` 重建 `backend` 容器即可生效（网页界面会同步以只读徽标展示该环境变量来源）：
 
-| 环境变量 | 用途 | 默认行为 |
+| 环境变量 | 用途 | 默认行为与生效说明 |
 |---|---|---|
-| `SEC_USER_AGENT` | 访问公开 SEC EDGAR（美国证券交易委员会电子数据收集分析检索系统）接口的合规身份，格式如 `Dalton ops@example.com` | 建议所有部署填写 |
-| `FMP_API_KEY` | 金融数据提供商 FMP（Financial Modeling Prep）密钥 | 留空时默认使用免密钥 Yahoo Finance 行情与 `dalton_sec` 美股财报工具 |
-| `TAVILY_API_KEY` / `SERPER_API_KEY` / `EXA_API_KEY` | 外网实时搜索密钥 | 填写任意一项后自动启用 `WebSearch`；留空时使用内置免密钥网页抓取器 |
-| `BRAND_NAME` / `VITE_BRAND_NAME` | 自定义站点与智能体品牌名 | 默认 `Dalton` |
-| `DALTON_TIMEZONE` | 部署默认时区与预算日结时区（如 `Asia/Shanghai`） | 默认 `UTC` |
+| `SEC_USER_AGENT` | 访问公开 SEC EDGAR（美国证券交易委员会电子数据收集分析检索系统）接口的合规身份，格式如 `Dalton ops@example.com` | 建议所有部署在网页填写；保存后后端与数据任务立即生效，新建或通过「管理计算机 → 更改规格」重新创建的工作区电脑加载新值 |
+| `FMP_API_KEY` | 金融数据提供商 FMP（Financial Modeling Prep）密钥 | 留空时默认使用免密钥 Yahoo Finance 行情与 `dalton_sec` 美股财报工具；网页保存或换钥后后端立即生效，存量托管沙箱可通过「管理计算机」新建或「更改规格」重新创建电脑加载新密钥 |
+| `TAVILY_API_KEY` / `SERPER_API_KEY` / `EXA_API_KEY` / `BOCHA_API_KEY` / `PARALLEL_API_KEY` / `FIRECRAWL_API_KEY` | 外网实时搜索与 Firecrawl 轮换密钥池 | 填写任意搜索引擎密钥后从下一轮对话起启用 `WebSearch`；留空时默认使用内置免密钥网页抓取器 |
+| `SANDBOX_PROVIDER` | 新建工作区电脑默认代码沙箱提供商（`docker` / `daytona` / `e2b`） | 默认 `docker`（由 `agent_config.core.yaml` 提供）；网页切换后对后续新建的工作区电脑生效 |
+| `BRAND_NAME` / `VITE_BRAND_NAME` | 自定义站点与智能体品牌名 | 默认 `Dalton`；网页修改 `BRAND_NAME` 后后端能力与分享载荷立即更新，如需在当前版本更新静态前端界面品牌，构建 `edge` 镜像时传入 `--build-arg VITE_BRAND_NAME=<品牌>` |
+| `DALTON_TIMEZONE` | 部署默认时区与预算日结时区（如 `Asia/Shanghai`） | 默认 `UTC`；网页保存后从下一轮对话及后续默认时区预算日切生效 |
 
 ### 5.4 可选能力：独立语音转写服务（`--profile transcription`）与对象存储初始化
 
@@ -393,13 +394,14 @@ docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core
 
 `healthz` 返回 `owner_lock_held: true`、`ffmpeg_available: true`、`ffprobe_available: true`，且能力列表中出现 `transcription` 即表示就绪。
 
-### 5.5 网页管理部署级集成凭据（Google OAuth 与飞书开放平台）
+### 5.5 网页管理部署级集成凭据与团队全局配置
 
-在标准登录部署模式（`DALTON_AUTH_MODE=local`）完成首位管理员创建与模型配置后，管理员可直接前往 **「设置 → 团队管理 → 集成凭据」**（`/settings?tab=deploymentCredentials`，页面内提供 `/help/get-started/admin-integrations/` 图文指南）加密配置以下部署级凭据并立即热生效：
+在标准登录部署模式（`DALTON_AUTH_MODE=local`）完成首位管理员创建与模型配置后，管理员可直接前往 **「设置 → 团队管理 → 集成凭据」**（`/settings?tab=deploymentCredentials`，页面内提供 `/help/get-started/admin-integrations/` 图文指南）加密配置并测试以下部署级凭据与全局开关：
 
 - **Google OAuth 2.0（开放授权协议）客户端凭据**：`DALTON_GOOGLE_OAUTH_CLIENT_ID` 与 `DALTON_GOOGLE_OAUTH_CLIENT_SECRET`。
   - **回调域名条件**：Google OAuth 2.0 Web 客户端要求由 `PUBLIC_APP_URL` 拼接生成的 Redirect URI（授权回调地址）为公网可达且具备 Public Suffix（公共顶级域名后缀，如 `.com`、`.cn`、`.org`）的 `https://` 地址，或 Google 允许的本机回环地址（`http://localhost` / `http://127.0.0.1` 配合 `DALTON_AUTH_MODE=local`）。企业内网部署如需启用 Google 连接器，可在企业公网主域名下分配内网解析子域（例如 `https://dalton.corp.example.com`）并搭配 `--tls-mode internal` 或 `--tls-mode custom`；使用裸局域网 IP 或 `.internal` 等私有后缀时，页面会展示具体原因横幅并置灰相关 Google 开关，模型对话与飞书自建应用照常可用。
 - **飞书开放平台应用与事件验签凭据**：企业自建应用双键 `DALTON_FEISHU_APP_ID` / `DALTON_FEISHU_APP_SECRET` 以及事件订阅验签双键 `DALTON_FEISHU_ENCRYPT_KEY` / `DALTON_FEISHU_VERIFICATION_TOKEN`。
+- **公开金融市场、搜索、代码沙箱、团队策略与外部扩展**：涵盖 `SEC_USER_AGENT`、`FMP_API_KEY`、五家搜索引擎密钥与 Firecrawl 轮换密钥池、`SANDBOX_PROVIDER` / `DAYTONA_API_KEY` / `E2B_API_KEY`、`BRAND_NAME` / `DALTON_TIMEZONE` / `DALTON_INVITE_EMAIL_DOMAIN` / 团队协作开关、插件市场与 APNs 移动推送。更新 `FMP_API_KEY` 或 `SEC_USER_AGENT` 后，可通过页面 **「管理计算机」** 入口新建工作区电脑，或对存量电脑执行 **「更改规格」** 重新创建以加载新密钥。
 
 所有在网页保存的凭据与审计记录均保存在 PostgreSQL 主库（`deployment_settings`、`dalton_deployment_settings_meta` 与 `dalton_deployment_settings_audit`），随 `scripts/standalone/backup.sh` 与 `restore.sh` 一并备份与恢复（解密依赖原 `.env` 中的 `BYOK_ENCRYPTION_KEY`）。
 
@@ -656,7 +658,7 @@ v1 的 `scripts/standalone/restore.sh` **只恢复到空的目标实例**（不�
 1. 先在临时目录解压并校验新版本发行包（不修改部署目录）；
 2. 调用**旧版** `scripts/standalone/backup.sh` 完成全量在线备份（若从早期 Batch 1 / `#480` 首次升级且旧目录尚无 `backup.sh`，则自动调用新发行包内的 `backup.sh` 备份旧栈）；
 3. 为旧版 `backend`、`edge`、`crawler` 镜像打上 `pre-upgrade-<时间戳>` 标签，并将旧版发行文件与原始 `.env`（权限 `0600`）快照保存到 `.upgrade-backup/<时间戳>/`；
-4. 替换部署目录中的发行文件（保留 `.env`、`backups/`、`.upgrade-backup/`、`.restore-backup/`、`deploy/standalone/certs/` 与 `deploy/standalone/extra/`），自动补齐缺失令牌（改名前的旧配置键原样保留，结束时提示如何改名），构建新镜像、执行 `migrate` 与 `minio-init`、滚动替换 `backend`（等待 `/health` 通过）、`crawler` 与 `edge`，最后执行一次普通 `docker compose -p <项目名> -f <文件>... --env-file .env up -d` 收敛全部服务，并完成健康探测与双链版本核验。
+4. 替换部署目录中的发行文件（保留 `.env`、`backups/`、`.upgrade-backup/`、`.restore-backup/`、`deploy/standalone/certs/` 与 `deploy/standalone/extra/`），按需释放带 `# generated-by: dalton-init-default` 标记（或经 `--unlock-web-settings` 显式指定）的 4 项网页可管默认项并提前保存 `0600` 权限备份 `.upgrade-backup/.env.pre-unlock-<时间戳>`，自动补齐缺失令牌（改名前的旧配置键原样保留，结束时提示如何改名），构建新镜像、执行 `migrate` 与 `minio-init`、滚动替换 `backend`（等待 `/health` 通过）、`crawler` 与 `edge`，最后执行一次普通 `docker compose -p <项目名> -f <文件>... --env-file .env up -d` 收敛全部服务，并完成健康探测与双链版本核验。
 
 #### 从 `#480`（Batch 1）首次升级与 Redis 7.4 → Valkey 8 卷迁移
 
@@ -733,6 +735,22 @@ bash /tmp/dalton-core-new/scripts/standalone/upgrade.sh \
 
 使用企业自有证书（`custom`）模式时，可附加 `--ca-file <企业CA.pem>` 完成升级后 HTTPS 探测。如需显式指定目标实例的 Docker Compose 项目名，可附加 `--project-name <项目名>`（优先级高于 `.env` 中的 `COMPOSE_PROJECT_NAME` 与部署目录名，并会透传给升级前调用的 `backup.sh`）。
 
+#### 安装器默认项标记与 `--unlock-web-settings` 解锁用法
+
+- **安装器默认项标记**：新装运行 `scripts/standalone/init.sh` 时，仍需写入 `.env` 的安装器默认项会在行尾标注 `# generated-by: dalton-init-default`，而 `SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME`、`DALTON_TIMEZONE` 与回环默认 `DALTON_INVITE_EMAIL_DOMAIN` 保持由代码默认值与网页界面管理。
+- **默认升级行为**：执行 `upgrade.sh` 时，脚本默认自动注释释放带有 `# generated-by: dalton-init-default` 标记的 `SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME`、`DALTON_TIMEZONE` 条目，同时原样保留无标记的运维手工配置与全部既有 `DALTON_INVITE_EMAIL_DOMAIN`（确保既有本地账号邮箱解析保持一致）。
+- **显式解锁历史 `.env` 项（`--unlock-web-settings`）**：从历史版本升级且希望将 `.env` 中原本由旧安装器或手工写入的 `SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME`、`DALTON_TIMEZONE` 转为网页「集成凭据」管理时，在升级命令中附加 `--unlock-web-settings`：
+  ```bash
+  cd /tmp/dalton-core-new
+  bash scripts/standalone/upgrade.sh \
+    --work-dir /opt/dalton \
+    --release-dir /tmp/dalton-core-new \
+    --backup-dir /var/backups/dalton \
+    --env-passphrase-file /etc/dalton/backup.pass \
+    --unlock-web-settings
+  ```
+- **改写前自动备份与中途失败还原**：只要本次升级释放或解锁了上述条目，脚本在改写 `.env` 之前会先写入 `0600` 权限的完整备份 `<部署目录>/.upgrade-backup/.env.pre-unlock-<时间戳>`。若升级在数据库迁移前异常中止并触发自动恢复（`restore_pre_upgrade_files_and_images()`），脚本会自动从该 `.env.pre-unlock-<时间戳>` 文件原样还原 `.env`。
+
 > **研究总监设置工具（归档与栅栏）发布说明**：核心安装不含渠道网关容器，经 `scripts/standalone/upgrade.sh` 一并更新 `backend` 与 `edge`（前端静态资源）即可完成发布，无新增数据库迁移；后端重启时启动钩子会自动将遗留在归档过渡态的电脑写回 `stopped`，并保留 `config.archiving` 栅栏直至提供商确认终态。若部署额外启用了渠道网关（`channel_gateway` 能力），请同步更新后端、前端与 `integrations/dalton-channel-gateway`。
 
 #### 升级失败回滚与双链迁移条件
@@ -748,6 +766,13 @@ bash /tmp/dalton-core-new/scripts/standalone/upgrade.sh \
   - **情形 A：上游链已推进（含“上游迁移成功、Dalton 迁移如 `d049` 随后失败”的半程失败，或“两条迁移链均成功”）**：即使新版尚未产生业务写入，也须执行完整恢复（仅回退 Dalton 迁移会遗留上游已提交的表结构变更）：先执行 `cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env` 从同一升级快照还原 `.env`，再使用 `rsync -a --delete`（带上述排除项）将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/` 并恢复 `pre-upgrade-<时间戳>` 镜像标签，最后按上文 §6.2「在已有实例上覆盖恢复（含升级迁移后回滚）」的人工步骤执行全量备份恢复（先核验升级前备份，确认本项目卷清单后 `down -v`，再用 `bash <部署目录>/scripts/standalone/restore.sh --work-dir <部署目录> --skip-edge-build ...` 恢复到空实例）；
   - **情形 B：可明确确认上游链未变化（`alembic_version` 与升级前及旧版 head 完全一致）、仅推进了可逆 Dalton 迁移（如 `d046 -> d049`）且新版尚未产生业务写入**：停止 `channel-gateway`（若启用）、`backend`、`crawler` 后，先按需导出新增审计表，再在维护容器执行 `alembic -c src/dalton/alembic.ini downgrade d046`；核对双链版本与旧版完全一致后，依次执行 `cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env` 从同一升级快照还原 `.env`，使用 `rsync -a --delete`（带上述排除项）将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/`，通过 `docker tag <镜像>:pre-upgrade-<时间戳> <镜像>:local` 恢复旧镜像并执行 `docker compose ... up -d`，即可无损回到与升级前逐行一致的状态；若新版已产生业务写入，则按情形 A 依次以部署目录绝对路径还原 `.env`、旧发行文件与旧镜像后使用 `restore.sh` 从升级前备份恢复；
 - **快照已创建、部署已被修改且迁移状态不确定（`migrate` 已启动后，迁移前或迁移后未能读到两条链的版本号，或者两条链版本号均未变化）**：由于部分上游迁移会在 `autocommit_block()` 前提交 DDL，版本号未变化仍可能存在表结构改动；仅当可明确确认本次升级无需运行任何上游迁移（`PRE_MIGRATE_UP` 已等于新包上游 `head`）、仅尝试执行了纯事务性 Dalton 迁移（如 `d049`）且失败后完整回滚、双链版本号与升级前完全一致时，直接依次以部署目录绝对路径从同一升级快照还原 `.env`（`cp <部署目录>/.upgrade-backup/<时间戳>/.env <部署目录>/.env && chmod 600 <部署目录>/.env`）、将 `<部署目录>/.upgrade-backup/<时间戳>/` 还原到 `<部署目录>/`、恢复 `pre-upgrade-<时间戳>` 镜像并重新 `up -d`；其余所有情况一律维持 `MIGRATION_STATE="unknown"`，先人工查询当前 `alembic_version` / `alembic_version_dalton` 及表结构并与升级前备份的 `manifest.json` 核对，确认表结构兼容时依次以绝对路径从同一升级快照还原 `.env`、旧发行文件与旧镜像并 `up -d`，存在表结构差异时依次还原 `.env`、旧发行文件与旧镜像后按 §6.2 人工步骤执行 `restore.sh` 恢复；
+- **升级后人工回退时补回已解锁的 `.env` 项**：升级成功完成后若需人工回退至旧版本，文件快照还原会保留当前 `.env`。如需恢复升级期间自动释放或经 `--unlock-web-settings` 解除锁定的 `SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME`、`DALTON_TIMEZONE`，先查看升级前自动保存的 `0600` 备份 `<部署目录>/.upgrade-backup/.env.pre-unlock-<时间戳>`（或升级前备份目录），将对应条目补回 `<部署目录>/.env`（或直接整份拷回原 `.env` 并保持 `chmod 600`），随后重建服务生效：
+  ```bash
+  # 查看升级前保留的 4 项原值
+  grep -E '^(SANDBOX_PROVIDER|BRAND_NAME|VITE_BRAND_NAME|DALTON_TIMEZONE)=' /opt/dalton/.upgrade-backup/.env.pre-unlock-<时间戳>
+  # 将所需条目补回 /opt/dalton/.env 后重建 backend 与 edge 容器
+  docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env up -d backend edge
+  ```
 - **旧配置名兼容与后续清理**：后端在启动时会自动兼容读取改名前的旧配置名并记录弃用警告（仅记录键名）；若升级或恢复完成后输出提示检测到旧配置名，可按提示运行 `scripts/standalone/env_tokens.sh` 中的 `migrate_renamed_env_keys`（含多行值等复杂语法时按提示手动更新）将 `.env` 清理为新名称。
 - **多账号微信迁移（`d049`）升级后外键校验**：`d049` 对热表新增外键采用 `NOT VALID` 以避免停机长锁；升级完成、服务健康后执行 `bash <部署目录>/scripts/standalone/validate_d049_fks.sh` 在独立短事务中逐条执行 `VALIDATE CONSTRAINT` 并确认 `pg_constraint.convalidated = true`。
 

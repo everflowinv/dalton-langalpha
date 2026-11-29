@@ -121,3 +121,38 @@ Google OAuth 2.0 Web 客户端要求由 `PUBLIC_APP_URL` 拼接生成的 Redirec
 - **恢复默认**：在网页保存过覆盖值后显示，点击后删除数据库覆盖行，恢复由部署形态默认值控制。
 
 保存或恢复默认成功后，当前浏览器会立即刷新能力列表；其他在线成员在切换回浏览器标签页或缓存满 60 秒后会自动同步最新能力状态。
+
+## 六、安装器默认项标记、升级解锁与人工回退
+
+在独立核心安装中，安装脚本与升级脚本为 `.env` 与网页配置之间的切换提供安全可控的过渡方式：
+
+### 1. 安装器默认项标记
+
+全新运行 `scripts/standalone/init.sh` 时，仍需写入 `.env` 的安装器默认项都会在行尾标注 `# generated-by: dalton-init-default`。`SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME` 与 `DALTON_TIMEZONE`{/* DALTON_DOC:core */}（以及本机回环默认的 `DALTON_INVITE_EMAIL_DOMAIN`）{/* /DALTON_DOC */}由后端默认值与网页「集成凭据」直接承接，初始化完成后即可在网页界面直接修改。
+
+### 2. 升级自动释放与 `--unlock-web-settings`
+
+- **默认升级**：执行 `scripts/standalone/upgrade.sh` 时，脚本自动注释释放带有 `# generated-by: dalton-init-default` 标记的 `SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME` 与 `DALTON_TIMEZONE` 条目，并原样保留无标记的运维手工配置{/* DALTON_DOC:core */}以及全部既有 `DALTON_INVITE_EMAIL_DOMAIN` 条目{/* /DALTON_DOC */}。
+- **显式解锁历史 `.env` 项**：希望将历史版本写入 `.env` 的 `SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME` 与 `DALTON_TIMEZONE` 一并交由网页管理时，在升级命令中附加 `--unlock-web-settings`：
+
+```bash
+bash scripts/standalone/upgrade.sh \
+  --work-dir /opt/dalton \
+  --release-dir /tmp/dalton-core-new \
+  --unlock-web-settings
+```
+
+### 3. 升级备份与人工回退补回 `.env` 项
+
+每次解锁改写 `.env` 之前，`upgrade.sh` 都会先写入权限为 `0600` 的完整备份 `.upgrade-backup/.env.pre-unlock-<时间戳>`。当升级在中途异常中止并触发自动恢复时，脚本会自动从该备份还原 `.env`。
+
+升级成功完成后若需人工回退到旧版本，可从 `.upgrade-backup/.env.pre-unlock-<时间戳>` 查阅并补回已释放或已解锁的 4 项配置（`SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME`、`DALTON_TIMEZONE`），再重建对应服务即可恢复原有环境变量配置：
+
+```bash
+# 查看升级前备份中的 4 项原值
+grep -E '^(SANDBOX_PROVIDER|BRAND_NAME|VITE_BRAND_NAME|DALTON_TIMEZONE)=' \
+  /opt/dalton/.upgrade-backup/.env.pre-unlock-<时间戳>
+
+# 补回 /opt/dalton/.env 后重建 backend 与 edge 容器
+docker compose up -d backend edge
+```

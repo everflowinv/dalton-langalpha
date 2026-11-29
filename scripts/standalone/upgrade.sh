@@ -44,6 +44,7 @@ PROJECT_NAME_ARG=""
 PROJECT_NAME_EXPLICIT=0
 CA_FILE=""
 SKIP_BUILD=0
+UNLOCK_WEB_SETTINGS=0
 BUILD_ARGS=()
 
 usage() {
@@ -64,6 +65,10 @@ Options:
   --ca-file <path>            CA certificate PEM file used to verify HTTPS in custom/auto mode.
   --build-arg <KEY=VAL>       Extra --build-arg passed to `docker compose build` (repeatable).
   --skip-build                Skip `docker compose build` (use when new images are already loaded).
+  --unlock-web-settings       Comment out SANDBOX_PROVIDER, BRAND_NAME, VITE_BRAND_NAME, and
+                              DALTON_TIMEZONE in .env (including unmarked entries) so they can
+                              be managed in the web UI; writes a 0600 backup to
+                              .upgrade-backup/.env.pre-unlock-<timestamp> before rewriting .env.
   -h, --help                  Show this help message.
 EOF
 }
@@ -162,6 +167,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-build)
       SKIP_BUILD=1
+      shift
+      ;;
+    --unlock-web-settings)
+      UNLOCK_WEB_SETTINGS=1
       shift
       ;;
     -h|--help)
@@ -296,6 +305,8 @@ for key in (
     "DB_NAME",
     "DALTON_RESEARCH_HOST_TOKEN",
     "DALTON_RESEARCH_ADMIN_TOKEN",
+    "SANDBOX_PROVIDER",
+    "DALTON_TIMEZONE",
 ):
     seen.add(key)
     print(key)
@@ -355,6 +366,9 @@ PRE_EDGE_TAG=""
 PRE_CRAWLER_TAG=""
 ENV_SNAPSHOT_FILE="${SNAPSHOT_DIR}/.env"
 ENV_SNAPSHOT_SAVED=0
+ENV_PRE_UNLOCK_FILE="${WORK_DIR}/.upgrade-backup/.env.pre-unlock-${UPGRADE_TS}"
+ENV_PRE_UNLOCK_SAVED=0
+UNLOCKED_WEB_KEYS=""
 ENV_MODIFIED=0
 SNAPSHOT_CREATED=0
 FILES_REPLACED=0
@@ -454,10 +468,18 @@ print_rollback_steps() {
 
   printf "  To roll back safely:\n" >&2
   local step_no=1
-  if [[ "$ENV_MODIFIED" -eq 1 && "$ENV_SNAPSHOT_SAVED" -eq 1 && -f "$ENV_SNAPSHOT_FILE" ]]; then
-    printf "    %d. Restore the pre-upgrade .env (before restoring release files and images):\n" "$step_no" >&2
-    printf "         %s && %s\n" "$(fmt_cmd cp "$ENV_SNAPSHOT_FILE" "$ENV_FILE")" "$(fmt_cmd chmod 600 "$ENV_FILE")" >&2
-    step_no=$(( step_no + 1 ))
+  if [[ "$ENV_MODIFIED" -eq 1 ]]; then
+    local manual_env_src=""
+    if [[ "$ENV_PRE_UNLOCK_SAVED" -eq 1 && -f "$ENV_PRE_UNLOCK_FILE" ]]; then
+      manual_env_src="$ENV_PRE_UNLOCK_FILE"
+    elif [[ "$ENV_SNAPSHOT_SAVED" -eq 1 && -f "$ENV_SNAPSHOT_FILE" ]]; then
+      manual_env_src="$ENV_SNAPSHOT_FILE"
+    fi
+    if [[ -n "$manual_env_src" ]]; then
+      printf "    %d. Restore the pre-upgrade .env (before restoring release files and images):\n" "$step_no" >&2
+      printf "         %s && %s\n" "$(fmt_cmd cp "$manual_env_src" "$ENV_FILE")" "$(fmt_cmd chmod 600 "$ENV_FILE")" >&2
+      step_no=$(( step_no + 1 ))
+    fi
   fi
   if [[ "$FILES_REPLACED" -eq 1 && "$SNAPSHOT_CREATED" -eq 1 && -d "$SNAPSHOT_DIR" ]]; then
     local rsync_cmd=(
@@ -695,6 +717,213 @@ if [[ -f "${WORK_DIR}/scripts/standalone/env_tokens.sh" ]]; then
   source "${WORK_DIR}/scripts/standalone/env_tokens.sh"
 fi
 
+# Release installer-default (or explicitly requested `--unlock-web-settings`) entries for
+# SANDBOX_PROVIDER, BRAND_NAME, VITE_BRAND_NAME, and DALTON_TIMEZONE so they can be
+# managed in the web UI. Always preserves unmarked operator entries in default mode,
+# always preserves all DALTON_INVITE_EMAIL_DOMAIN entries, and writes a 0600 backup to
+# `.upgrade-backup/.env.pre-unlock-<timestamp>` before rewriting `.env`.
+unlock_web_settings_env() {
+  local env_path="$1" pre_unlock_path="$2" unlock_all="$3"
+  python3 - "$env_path" "$pre_unlock_path" "$unlock_all" <<'PY'
+from __future__ import annotations
+
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+env_path, pre_unlock_path, unlock_all_raw = sys.argv[1], sys.argv[2], sys.argv[3]
+unlock_all = unlock_all_raw == "1"
+
+TARGET_KEYS = (
+    "SANDBOX_PROVIDER",
+    "BRAND_NAME",
+    "VITE_BRAND_NAME",
+    "DALTON_TIMEZONE",
+)
+TARGET_SET = frozenset(TARGET_KEYS)
+LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[=:](.*)$")
+MARKER_RE = re.compile(r"#\s*generated-by:\s*dalton-init-default(?:\s|$)")
+
+
+def _split_tail_and_quote(raw_rhs: str) -> tuple[str, str | None]:
+    """Return ``(tail_after_value, unclosed_quote_char)`` for an assignment RHS."""
+    rest = raw_rhs.lstrip(" \t")
+    if not rest:
+        return "", None
+    if rest[0] == "'":
+        end = rest.find("'", 1)
+        if end < 0:
+            return "", "'"
+        return rest[end + 1 :], None
+    if rest[0] == '"':
+        i = 1
+        while i < len(rest):
+            if rest[i] == "\\" and i + 1 < len(rest):
+                i += 2
+                continue
+            if rest[i] == '"':
+                return rest[i + 1 :], None
+            i += 1
+        return "", '"'
+    m_comment = re.search(r"[ \t]+#", rest)
+    if m_comment:
+        return rest[m_comment.start() :], None
+    if rest.startswith("#"):
+        return rest, None
+    return "", None
+
+
+def _close_multiline_quote(line: str, quote_char: str) -> tuple[bool, str]:
+    """Return ``(closed, tail_after_closing_quote)`` while inside a multiline quote."""
+    if quote_char == "'":
+        idx = line.find("'")
+        if idx >= 0:
+            return True, line[idx + 1 :]
+        return False, ""
+    i = 0
+    while i < len(line):
+        if line[i] == "\\" and i + 1 < len(line):
+            i += 2
+            continue
+        if line[i] == '"':
+            return True, line[i + 1 :]
+        i += 1
+    return False, ""
+
+
+def _line_ending(raw: str) -> str:
+    if raw.endswith("\r\n"):
+        return "\r\n"
+    if raw.endswith("\n"):
+        return "\n"
+    return ""
+
+
+orig_bytes = Path(env_path).read_bytes()
+text = orig_bytes.decode("utf-8")
+lines = text.splitlines(keepends=True)
+
+# Collect top-level assignment spans: key -> list of (start_idx, end_idx, has_marker)
+key_spans: dict[str, list[tuple[int, int, bool]]] = {}
+in_quote: str | None = None
+pending_span: tuple[int, str] | None = None
+
+for idx, raw in enumerate(lines):
+    body = raw.rstrip("\r\n")
+    if in_quote is not None:
+        closed, tail = _close_multiline_quote(body, in_quote)
+        if closed:
+            in_quote = None
+            if pending_span is not None:
+                start_idx, p_key = pending_span
+                if p_key in TARGET_SET:
+                    key_spans.setdefault(p_key, []).append(
+                        (start_idx, idx, bool(MARKER_RE.search(tail)))
+                    )
+                pending_span = None
+        continue
+
+    stripped = body.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    m = LINE_RE.match(body)
+    if not m:
+        continue
+    key, raw_rhs = m.group(1), m.group(2)
+    tail, unclosed = _split_tail_and_quote(raw_rhs)
+    if unclosed is not None:
+        in_quote = unclosed
+        pending_span = (idx, key)
+    elif key in TARGET_SET:
+        key_spans.setdefault(key, []).append((idx, idx, bool(MARKER_RE.search(tail))))
+
+unlocked_keys: list[str] = []
+comment_indices: set[int] = set()
+for key in TARGET_KEYS:
+    spans = key_spans.get(key)
+    if not spans:
+        continue
+    if unlock_all or all(has_marker for _, _, has_marker in spans):
+        unlocked_keys.append(key)
+        for start_idx, end_idx, _ in spans:
+            for line_idx in range(start_idx, end_idx + 1):
+                comment_indices.add(line_idx)
+
+if not unlocked_keys:
+    sys.exit(0)
+
+# 1. Write 0600 pre-unlock backup atomically BEFORE touching .env.
+bak_dir = os.path.dirname(pre_unlock_path)
+if bak_dir:
+    os.makedirs(bak_dir, mode=0o700, exist_ok=True)
+tmp_bak = f"{pre_unlock_path}.tmp-{os.getpid()}"
+fd_bak = os.open(tmp_bak, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    with os.fdopen(fd_bak, "wb") as out:
+        out.write(orig_bytes)
+        out.flush()
+        os.fsync(out.fileno())
+    os.chmod(tmp_bak, 0o600)
+    os.replace(tmp_bak, pre_unlock_path)
+except Exception:
+    try:
+        os.unlink(tmp_bak)
+    except OSError:
+        pass
+    raise
+
+# 2. Rewrite .env atomically commenting out only the released lines.
+new_lines: list[str] = []
+for idx, raw in enumerate(lines):
+    if idx in comment_indices:
+        nl = _line_ending(raw)
+        body = raw[: len(raw) - len(nl)] if nl else raw
+        new_lines.append(f"# unlocked-for-web-settings: {body}{nl}")
+    else:
+        new_lines.append(raw)
+
+st_info = os.stat(env_path)
+orig_mode = stat.S_IMODE(st_info.st_mode)
+orig_gid = st_info.st_gid
+target_mode = 0o600 if (orig_mode & 0o027) else orig_mode
+tmp_env = f"{env_path}.tmp-unlock-{os.getpid()}"
+fd_env = os.open(tmp_env, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    with os.fdopen(fd_env, "w", encoding="utf-8") as out:
+        out.writelines(new_lines)
+        out.flush()
+        os.fsync(out.fileno())
+    group_preserved = False
+    try:
+        os.chown(tmp_env, -1, orig_gid)
+        group_preserved = os.stat(tmp_env).st_gid == orig_gid
+    except OSError:
+        group_preserved = False
+    if not group_preserved:
+        target_mode = 0o600
+    os.chmod(tmp_env, target_mode)
+    os.replace(tmp_env, env_path)
+except Exception:
+    try:
+        os.unlink(tmp_env)
+    except OSError:
+        pass
+    raise
+
+print(" ".join(unlocked_keys))
+PY
+}
+
+unlocked_web_keys="$(unlock_web_settings_env "$ENV_FILE" "$ENV_PRE_UNLOCK_FILE" "$UNLOCK_WEB_SETTINGS")"
+if [[ -n "$unlocked_web_keys" ]]; then
+  ENV_PRE_UNLOCK_SAVED=1
+  ENV_MODIFIED=1
+  UNLOCKED_WEB_KEYS="$unlocked_web_keys"
+  ok "Released web-managed .env setting(s): ${UNLOCKED_WEB_KEYS} (pre-unlock backup saved to ${ENV_PRE_UNLOCK_FILE}, mode 0600)."
+fi
+
 # Ensure research-host auth tokens exist in .env for upgrades from pre-Batch-3a installs
 # (shared helper in scripts/standalone/env_tokens.sh: fills missing keys only, mode 600).
 added_rh_tokens="$(ensure_research_host_tokens "$ENV_FILE")"
@@ -830,8 +1059,14 @@ PY
 }
 
 restore_pre_upgrade_env() {
-  if [[ "$ENV_MODIFIED" -eq 1 && "$ENV_SNAPSHOT_SAVED" -eq 1 && -f "$ENV_SNAPSHOT_FILE" ]]; then
-    python3 - "$ENV_SNAPSHOT_FILE" "$ENV_FILE" <<'PY' || return 1
+  local restore_src=""
+  if [[ "$ENV_PRE_UNLOCK_SAVED" -eq 1 && -f "$ENV_PRE_UNLOCK_FILE" ]]; then
+    restore_src="$ENV_PRE_UNLOCK_FILE"
+  elif [[ "$ENV_MODIFIED" -eq 1 && "$ENV_SNAPSHOT_SAVED" -eq 1 && -f "$ENV_SNAPSHOT_FILE" ]]; then
+    restore_src="$ENV_SNAPSHOT_FILE"
+  fi
+  if [[ -n "$restore_src" ]]; then
+    python3 - "$restore_src" "$ENV_FILE" <<'PY' || return 1
 import os
 import shutil
 import stat
@@ -1400,6 +1635,9 @@ printf "\n== Upgrade Complete ==\n"
 printf "  Release SHA      : %s -> %s\n" "${PREV_RELEASE_SHA:-unknown}" "${NEW_RELEASE_SHA:-unknown}"
 printf "  Pre-upgrade bak  : %s\n" "$PRE_UPGRADE_BACKUP"
 printf "  Release snapshot : %s\n" "$SNAPSHOT_DIR"
+if [[ "$ENV_PRE_UNLOCK_SAVED" -eq 1 ]]; then
+  printf "  Pre-unlock .env  : %s\n" "$ENV_PRE_UNLOCK_FILE"
+fi
 printf "  Pre-upgrade tags : backend=%s edge=%s crawler=%s\n" \
   "${PRE_BACKEND_TAG:-none}" "${PRE_EDGE_TAG:-none}" "${PRE_CRAWLER_TAG:-none}"
 printf "  Schema versions  : upstream=%s, dalton=%s\n" "$UPSTREAM_VER" "$DALTON_VER"
@@ -1407,6 +1645,9 @@ printf "  Edge TLS mode    : %s\n" "$TLS_MODE"
 printf "\n  Next steps:\n"
 printf "  - Verify running containers: %s\n" "$(fmt_cmd docker compose "${COMPOSE_PRINT_ARGS[@]}" ps)"
 printf "  - Keep %s and %s until you confirm normal operation.\n" "$PRE_UPGRADE_BACKUP" "$SNAPSHOT_DIR"
+if [[ "$ENV_PRE_UNLOCK_SAVED" -eq 1 ]]; then
+  printf "  - Released .env keys (%s) for web UI management; pre-unlock backup kept at %s (mode 0600) for manual rollback.\n" "$UNLOCKED_WEB_KEYS" "$ENV_PRE_UNLOCK_FILE"
+fi
 if declare -F detect_renamed_env_keys >/dev/null 2>&1; then
   REMAINING_LEGACY_KEYS="$(detect_renamed_env_keys "$ENV_FILE" 2>/dev/null || true)"
   if [[ -n "$REMAINING_LEGACY_KEYS" ]]; then
