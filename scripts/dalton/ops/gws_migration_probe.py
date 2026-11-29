@@ -48,6 +48,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import time
@@ -108,6 +109,13 @@ def _make_check(
 
 class MailLockCheckError(RuntimeError):
     """Raised when mail prepare config, host service config, or lock files cannot be read or validated."""
+
+
+class DeploymentEnvFileError(RuntimeError):
+    """Raised when an explicitly specified deployment env file cannot be read or parsed."""
+
+
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def extract_database_name(database_url: str) -> str:
@@ -182,28 +190,76 @@ def _probe_flock_state(path: Path) -> bool:
         os.close(fd)
 
 
-def _read_simple_env_file(path: Path) -> dict[str, str]:
+def _parse_quoted_env_value(val: str, *, path: Path, lineno: int, strict: bool) -> str:
+    quote = val[0]
+    close_idx = -1
+    escaped = False
+    for idx in range(1, len(val)):
+        ch = val[idx]
+        if quote == '"' and escaped:
+            escaped = False
+            continue
+        if quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if ch == quote:
+            close_idx = idx
+            break
+    if close_idx == -1:
+        if strict:
+            raise ValueError(f"unterminated quote in env file at {path}:{lineno}")
+        return val
+    trailing = val[close_idx + 1 :].strip()
+    if trailing and not trailing.startswith("#"):
+        if strict:
+            raise ValueError(
+                f"invalid trailing characters after quoted value in env file at {path}:{lineno}"
+            )
+        return val
+    return val[1:close_idx]
+
+
+def _read_simple_env_file(path: Path, *, strict: bool = False) -> dict[str, str]:
     """Read simple ``KEY=VALUE`` lines from a regular env file without following symlinks."""
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise OSError(f"env file is not a regular file: {path}")
-    text = path.read_text(encoding="utf-8")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise OSError(f"env file is not a regular file: {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_bytes = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    text = raw_bytes.decode("utf-8")
     out: dict[str, str] = {}
-    for raw_line in text.splitlines():
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
         if line.startswith("export "):
             line = line[len("export ") :].strip()
         if "=" not in line:
+            if strict:
+                raise ValueError(f"invalid env file syntax at {path}:{lineno}: missing '='")
             continue
         key, val = line.split("=", 1)
         key = key.strip()
         val = val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-            val = val[1:-1]
-        if key:
-            out[key] = val
+        if not key or (strict and not _ENV_KEY_RE.match(key)):
+            if strict:
+                raise ValueError(f"invalid env file key at {path}:{lineno}")
+            continue
+        if val and val[0] in ("'", '"'):
+            val = _parse_quoted_env_value(val, path=path, lineno=lineno, strict=strict)
+        out[key] = val
     return out
 
 
@@ -216,22 +272,39 @@ def load_deployment_env(
 
     Already-exported process environment variables and explicit CLI flags always take
     precedence over the deployment ``.env`` file (Batch 1 leftover fix).
+
+    When an env file is explicitly specified (via ``env_file`` / ``--env-file`` or
+    ``DALTON_ENV_FILE``), any read or parse failure raises ``DeploymentEnvFileError``
+    instead of falling back to the current process environment.
     """
     target_env = os.environ if environ is None else environ
-    raw_explicit = (
-        str(env_file).strip()
-        if env_file is not None
-        else str(target_env.get("DALTON_ENV_FILE") or "").strip()
-    )
-    if raw_explicit:
+    is_explicit = False
+    if env_file is not None:
+        raw_explicit = str(env_file).strip()
+        if not raw_explicit:
+            raise DeploymentEnvFileError("explicit --env-file path is empty")
+        is_explicit = True
         candidate = Path(raw_explicit).expanduser()
     else:
-        candidate = REPO_ROOT / ".env"
+        raw_env_var = str(target_env.get("DALTON_ENV_FILE") or "").strip()
+        if raw_env_var:
+            is_explicit = True
+            candidate = Path(raw_env_var).expanduser()
+        else:
+            candidate = REPO_ROOT / ".env"
 
-    try:
-        loaded = _read_simple_env_file(candidate)
-    except OSError:
-        return {}
+    if is_explicit:
+        try:
+            loaded = _read_simple_env_file(candidate, strict=True)
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise DeploymentEnvFileError(
+                f"cannot load deployment env file {candidate}: {exc}"
+            ) from exc
+    else:
+        try:
+            loaded = _read_simple_env_file(candidate)
+        except (OSError, UnicodeError, ValueError):
+            return {}
     applied: dict[str, str] = {}
     for key, val in loaded.items():
         if key not in target_env or not str(target_env.get(key) or "").strip():
@@ -244,7 +317,7 @@ def _read_bridge_env_file(path: Path) -> dict[str, str]:
     """Read simple ``KEY=VALUE`` lines from a host bridge env file without following symlinks."""
     try:
         return _read_simple_env_file(path)
-    except (OSError, UnicodeError) as exc:
+    except (OSError, UnicodeError, ValueError) as exc:
         raise MailLockCheckError(f"cannot read bridge env file {path}: {exc}") from exc
 
 
@@ -2899,21 +2972,53 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _extract_cli_env_file(argv: Sequence[str] | None) -> Path | None:
     tokens = list(sys.argv[1:] if argv is None else argv)
-    for idx, tok in enumerate(tokens):
-        if tok == "--env-file" and idx + 1 < len(tokens):
+    found: Path | None = None
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            break
+        if tok == "--env-file":
+            if idx + 1 >= len(tokens):
+                raise DeploymentEnvFileError("explicit --env-file requires a path")
             val = tokens[idx + 1].strip()
-            return Path(val).expanduser() if val else None
+            if not val or val == "--":
+                raise DeploymentEnvFileError("explicit --env-file path is empty")
+            found = Path(val).expanduser()
+            idx += 2
+            continue
         if tok.startswith("--env-file="):
             val = tok.split("=", 1)[1].strip()
-            return Path(val).expanduser() if val else None
-    return None
+            if not val:
+                raise DeploymentEnvFileError("explicit --env-file path is empty")
+            found = Path(val).expanduser()
+            idx += 1
+            continue
+        idx += 1
+    return found
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     # Load shared deployment .env BEFORE parsing defaults so DALTON_TRACKER_CALENDAR_OWNER_ID,
     # DALTON_TRACKER_CALENDAR_AUTOMATION_ID, DB_*, etc. are populated without overriding
     # already-exported shell env vars or explicit CLI flags.
-    load_deployment_env(env_file=_extract_cli_env_file(argv))
+    try:
+        load_deployment_env(env_file=_extract_cli_env_file(argv))
+    except DeploymentEnvFileError as exc:
+        err_msg = str(exc)
+        print(err_msg, file=sys.stderr)
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error_code": "env_file_load_failed",
+                    "error": err_msg,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 1
     parser = build_parser()
     args = parser.parse_args(argv)
 

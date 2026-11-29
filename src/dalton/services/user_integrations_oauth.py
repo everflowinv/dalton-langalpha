@@ -70,7 +70,6 @@ from src.dalton.integrations.constants import (
     GOOGLE_GMAIL_MIN_SCOPES,
     GOOGLE_IDENTITY_SCOPES,
     GOOGLE_SCOPE_CALENDAR_EVENTS,
-    GOOGLE_SCOPE_CALENDAR_EVENTS_OWNED,
     GOOGLE_SCOPE_GMAIL_DRAFTS_CREATE,
     OAUTH_STATE_TTL_SECONDS,
     PENDING_CONFIRMATION_TTL_SECONDS,
@@ -672,21 +671,24 @@ async def _check_unexpected_google_write_scopes(
     granted_scopes: Collection[str],
     base_scopes: Collection[str],
     known_connections: Sequence[IntegrationRow] = (),
+    include_same_service_history: bool = False,
     conn: Any = None,
 ) -> list[str]:
     """Shared callback & refresh validator for Google write-scope escalation.
 
-    Allowed set = ``base_scopes ∪ {persisted scopes of same user's other connections under
-    the same (google_project, provider_account_id)}``. Queries ``db.list_user_connections``
+    Allowed set = ``base_scopes ∪ {persisted scopes of same user's connections under
+    the same (google_project, provider_account_id)}`` (excluding ``service`` unless
+    ``include_same_service_history=True``). Queries ``db.list_user_connections``
     only when ``granted_scopes`` contains a write scope not already covered by
     ``base_scopes`` and ``known_connections``.
     """
+    eff_exclude_service = None if include_same_service_history else service
     prelim_allowed = _allowed_google_scopes_for_account(
         base_scopes,
         other_persisted_connections=known_connections,
         google_project=google_project,
         provider_account_id=provider_account_id,
-        exclude_service=service,
+        exclude_service=eff_exclude_service,
     )
     prelim_unexpected = _unexpected_google_write_scopes(granted_scopes, prelim_allowed)
     if not prelim_unexpected:
@@ -699,7 +701,7 @@ async def _check_unexpected_google_write_scopes(
         other_persisted_connections=[*known_connections, *all_google_rows],
         google_project=google_project,
         provider_account_id=provider_account_id,
-        exclude_service=service,
+        exclude_service=eff_exclude_service,
     )
     return _unexpected_google_write_scopes(granted_scopes, full_allowed)
 
@@ -2385,18 +2387,20 @@ async def handle_oauth_callback(
 
         requested_list = _parse_scopes(state_row.requested_scopes)
         if norm_provider == "google":
-            google_base_scopes = list(requested_list)
-            if state_row.service == "calendar" and is_tracker_calendar_owner(state_row.user_id):
-                google_base_scopes.extend(
-                    [GOOGLE_SCOPE_CALENDAR_EVENTS, GOOGLE_SCOPE_CALENDAR_EVENTS_OWNED]
-                )
+            # Only allow tracker calendar write scopes when explicitly requested in this flow
+            # OR verifiable against persisted historical grants on the SAME (google_project, sub).
+            include_same_service_history = (
+                state_row.service == "calendar"
+                and is_tracker_calendar_owner(state_row.user_id)
+            )
             unexpected_writes = await _check_unexpected_google_write_scopes(
                 user_id=state_row.user_id,
                 service=state_row.service,
                 google_project=extract_google_project(client_id),
                 provider_account_id=provider_account_id,
                 granted_scopes=granted_list,
-                base_scopes=google_base_scopes,
+                base_scopes=requested_list,
+                include_same_service_history=include_same_service_history,
             )
             if unexpected_writes:
                 abandon_reason = "callback_unexpected_write_scopes"

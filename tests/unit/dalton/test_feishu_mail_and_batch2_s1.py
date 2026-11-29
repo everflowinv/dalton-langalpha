@@ -17,6 +17,8 @@ from contextlib import asynccontextmanager
 from dataclasses import replace as dc_replace
 from datetime import UTC, datetime, timedelta
 import importlib.util
+import json
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -866,6 +868,94 @@ async def test_probe_drain_counts_pending_waiting_and_running_and_loads_deployme
     )
     assert count == 2
     assert seen_sql[0][1][1] == ["pending", "waiting", "running"]
+
+
+def test_probe_explicit_env_file_read_or_parse_failure_aborts_before_db_or_bridge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    probe = _load_probe_module()
+
+    # Pre-populate process env with another environment's settings to prove the probe
+    # NEVER silently falls back to current process env when explicit --env-file fails.
+    monkeypatch.setenv("DB_NAME", "other_env_db")
+    monkeypatch.setenv("DALTON_BRIDGE_URL", "http://127.0.0.1:8960")
+    monkeypatch.setenv("DALTON_TRACKER_CALENDAR_OWNER_ID", "11111111-2222-3333-4444-555555555555")
+    monkeypatch.delenv("DALTON_ENV_FILE", raising=False)
+
+    drain_spy = create_autospec(probe.run_drain)
+    write_spy = create_autospec(probe.run_prod_write_roundtrip)
+    db_pool_spy = create_autospec(probe.open_probe_db_pool)
+    bridge_spy = create_autospec(probe.fetch_bridge_tracker_runtime_info)
+    monkeypatch.setattr(probe, "run_drain", drain_spy)
+    monkeypatch.setattr(probe, "run_prod_write_roundtrip", write_spy)
+    monkeypatch.setattr(probe, "open_probe_db_pool", db_pool_spy)
+    monkeypatch.setattr(probe, "fetch_bridge_tracker_runtime_info", bridge_spy)
+
+    missing_env = tmp_path / "does_not_exist.env"
+    dir_env = tmp_path / "dir.env"
+    dir_env.mkdir()
+    real_env = tmp_path / "real.env"
+    real_env.write_text("DB_NAME=target_db\n", encoding="utf-8")
+    symlink_env = tmp_path / "sym.env"
+    symlink_env.symlink_to(real_env)
+    bad_utf8_env = tmp_path / "bad_utf8.env"
+    bad_utf8_env.write_bytes(b"\xff\xfeDB_NAME=bad\n")
+    no_eq_env = tmp_path / "no_eq.env"
+    no_eq_env.write_text("DB_NAME=ok\nMALFORMED_LINE_WITHOUT_EQUALS\n", encoding="utf-8")
+    unclosed_quote_env = tmp_path / "unclosed.env"
+    unclosed_quote_env.write_text('DB_NAME="unterminated\n', encoding="utf-8")
+    bad_key_env = tmp_path / "bad_key.env"
+    bad_key_env.write_text("123BAD=value\n", encoding="utf-8")
+
+    failing_argvs: list[list[str]] = [
+        ["--env-file", str(missing_env), "drain", "--target", "calendar"],
+        [f"--env-file={missing_env}", "prod-write-roundtrip"],
+        ["--env-file", str(dir_env), "drain", "--target", "calendar"],
+        ["--env-file", str(symlink_env), "drain", "--target", "calendar"],
+        ["--env-file", str(bad_utf8_env), "drain", "--target", "calendar"],
+        ["--env-file", str(no_eq_env), "drain", "--target", "calendar"],
+        ["--env-file", str(unclosed_quote_env), "prod-write-roundtrip"],
+        ["--env-file", str(bad_key_env), "drain", "--target", "calendar"],
+        ["--env-file=", "drain", "--target", "calendar"],
+    ]
+
+    unreadable_env = tmp_path / "unreadable.env"
+    unreadable_env.write_text("DB_NAME=secret_db\n", encoding="utf-8")
+    chmod_tested = False
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        unreadable_env.chmod(0o000)
+        chmod_tested = True
+        failing_argvs.append(["--env-file", str(unreadable_env), "drain", "--target", "calendar"])
+
+    try:
+        for argv in failing_argvs:
+            rc = probe.main(argv)
+            captured = capsys.readouterr()
+            assert rc == 1, f"expected exit 1 for {argv}, got {rc}"
+            payload = json.loads(captured.out)
+            assert payload["ok"] is False
+            assert payload["error_code"] == "env_file_load_failed"
+            assert captured.err.strip()
+            drain_spy.assert_not_called()
+            write_spy.assert_not_called()
+            db_pool_spy.assert_not_called()
+            bridge_spy.assert_not_called()
+    finally:
+        if chmod_tested:
+            unreadable_env.chmod(0o600)
+
+    # Explicit DALTON_ENV_FILE pointing to missing/corrupt file also raises without mutating environ
+    fake_env = {"DALTON_ENV_FILE": str(missing_env), "DB_NAME": "other_env_db"}
+    with pytest.raises(probe.DeploymentEnvFileError):
+        probe.load_deployment_env(environ=fake_env)
+    assert fake_env == {"DALTON_ENV_FILE": str(missing_env), "DB_NAME": "other_env_db"}
+
+    # Implicit default REPO_ROOT/.env missing remains non-fatal when no explicit env file is given
+    monkeypatch.setattr(probe, "REPO_ROOT", tmp_path / "empty_repo")
+    default_env: dict[str, str] = {}
+    assert probe.load_deployment_env(environ=default_env) == {}
 
 
 def test_probe_400_day_window_uses_utc_across_dst_boundary() -> None:
