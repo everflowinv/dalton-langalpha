@@ -3531,6 +3531,7 @@ async def test_r3_render_canonical_lock_across_tmpdir_symlinks_and_cross_volume_
                 wrapper = (
                     "import os\n"
                     "_orig_stat = os.stat\n"
+                    "_orig_lstat = os.lstat\n"
                     f"_ws_r = {xdev_ws_real!r}\n"
                     f"_vol_stage_r = {xdev_stage_real!r}\n"
                     f"_allow_vol = {allow_vol_stage!r}\n"
@@ -3540,15 +3541,20 @@ async def test_r3_render_canonical_lock_across_tmpdir_symlinks_and_cross_volume_
                     "        self.st_dev = dev\n"
                     "    def __getattr__(self, name):\n"
                     "        return getattr(self._st, name)\n"
-                    "def _xdev_stat(p, *a, **kw):\n"
-                    "    st = _orig_stat(p, *a, **kw)\n"
-                    "    rp = os.path.realpath(os.path.abspath(str(p)))\n"
-                    "    if rp == _ws_r or rp.startswith(_ws_r + os.sep):\n"
-                    "        return _FakeStat(st, 999901)\n"
-                    "    if _allow_vol and (rp == _vol_stage_r or rp.startswith(_vol_stage_r + os.sep)):\n"
-                    "        return _FakeStat(st, 999901)\n"
-                    "    return _FakeStat(st, 111101)\n"
-                    "os.stat = _xdev_stat\n"
+                    "def _wrap_dev(fn):\n"
+                    "    def _wrapped(p, *a, **kw):\n"
+                    "        st = fn(p, *a, **kw)\n"
+                    "        ap = os.path.normpath(os.path.abspath(str(p)))\n"
+                    "        if ap.startswith('/var/'):\n"
+                    "            ap = '/private' + ap\n"
+                    "        if ap == _ws_r or ap.startswith(_ws_r + os.sep):\n"
+                    "            return _FakeStat(st, 999901)\n"
+                    "        if _allow_vol and (ap == _vol_stage_r or ap.startswith(_vol_stage_r + os.sep)):\n"
+                    "            return _FakeStat(st, 999901)\n"
+                    "        return _FakeStat(st, 111101)\n"
+                    "    return _wrapped\n"
+                    "os.stat = _wrap_dev(_orig_stat)\n"
+                    "os.lstat = _wrap_dev(_orig_lstat)\n"
                     + argv[2]
                 )
                 proc = await asyncio.create_subprocess_exec(
@@ -3602,3 +3608,192 @@ async def test_r3_render_canonical_lock_across_tmpdir_symlinks_and_cross_volume_
         )
         assert (xdev_ws / rel_path).read_text(encoding="utf-8") == "# SMALL_INLINE_XDEV_OK\n"
         assert [p.name for p in (xdev_ws / "conversations").iterdir()] == ["2026-11-29.md"]
+
+
+@pytest.mark.asyncio
+async def test_r4_render_fixed_fence_ignores_backend_var_dir_symlink_target_and_private_stage_subdir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 (Codex lines 11 & 15):
+    1. `_digest_fence_root()` is fixed to the backend private directory and does NOT vary
+       with `DALTON_BACKEND_VAR_DIR` (or `TMPDIR`).
+    2. When the target path's final component is a file symlink (`link.md -> real.md`),
+       the lock key, publish, and remove ALL act on the canonical realpath (`real.md`):
+       publish updates `real.md`, and remove deletes `real.md` (never leaving `real.md` behind).
+    3. When `DALTON_DIGEST_TARGET_STAGE_DIR` points to a world-accessible (`0o777`) shared
+       directory, publish creates and verifies a publisher-owned `0700` private subdirectory
+       inside it before staging plaintext and backup; a pre-planted symlink subdir is rejected.
+    """
+    import shlex
+    import stat as _stat
+    from src.dalton.conversations import render as render_mod
+    from src.ptc_agent.agent.backends.sandbox import SandboxBackend
+
+    # --- 1. _digest_fence_root() ignores DALTON_BACKEND_VAR_DIR and TMPDIR ---
+    monkeypatch.setattr(render_mod, "_DIGEST_FENCE_ROOT", None)
+    monkeypatch.setenv("DALTON_BACKEND_VAR_DIR", str(tmp_path / "var_backend_a"))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp_a"))
+    fence_a = render_mod._digest_fence_root()
+
+    monkeypatch.setenv("DALTON_BACKEND_VAR_DIR", str(tmp_path / "var_backend_b"))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp_b"))
+    fence_b = render_mod._digest_fence_root()
+
+    assert fence_a == fence_b
+    assert "var_backend_a" not in fence_a
+    assert "var_backend_b" not in fence_a
+
+    # --- 2. Final-component file symlink: publish & remove act on canonical realpath ---
+    fixed_fence_root = tmp_path / "r4_fixed_fence"
+    stage_root = tmp_path / "r4_stage_root"
+    monkeypatch.setattr(render_mod, "_DIGEST_FENCE_ROOT", str(fixed_fence_root))
+    monkeypatch.setattr(render_mod, "_DIGEST_STAGE_ROOT", str(stage_root))
+    monkeypatch.setattr(render_mod, "_DIGEST_TARGET_STAGE_DIR", None)
+
+    ws_dir = tmp_path / "ws_sym_file"
+    (ws_dir / "conversations").mkdir(parents=True)
+    real_backing = tmp_path / "real_backing_dir"
+    real_backing.mkdir(parents=True)
+    real_file = real_backing / "2026-11-29.real.md"
+    real_file.write_text("# INITIAL_REAL\n", encoding="utf-8")
+    link_file = ws_dir / "conversations" / "2026-11-29.md"
+    link_file.symlink_to(real_file)
+
+    async def _local_exec(cmd: str) -> SimpleNamespace:
+        argv = shlex.split(cmd)
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            *argv[1:],
+            cwd=str(ws_dir),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        return SimpleNamespace(
+            exit_code=int(proc.returncode or 0),
+            output=(out_b + err_b).decode("utf-8", errors="replace"),
+        )
+
+    be = create_autospec(SandboxBackend, instance=True)
+    be.normalize_path.side_effect = lambda rel: rel if rel.startswith("/") else str(ws_dir / rel)
+    be.aexecute.side_effect = _local_exec
+
+    def _guard(ver: int, gen: int) -> Any:
+        g = create_autospec(render_mod.DigestWriteGuard, instance=True)
+        g.expected_version = ver
+        g.writer_gen = gen
+        g.verify_before_file_write.return_value = None
+        return g
+
+    rel_path = "conversations/2026-11-29.md"
+    with (
+        patch.object(render_mod, "bulk_upsert_files", create_autospec(render_mod.bulk_upsert_files, return_value=1)),
+        patch.object(render_mod, "delete_file_rows", create_autospec(render_mod.delete_file_rows, return_value=1)),
+    ):
+        await render_mod.write_conversation_file_to_backend(
+            "ws-sym",
+            rel_path,
+            "# UPDATED_VIA_SYMLINK\n",
+            backend=be,
+            write_guard=_guard(1, 1),
+            date_et="2026-11-29",
+        )
+        # Publish updated the canonical real file while preserving the symlink!
+        assert link_file.is_symlink()
+        assert real_file.read_text(encoding="utf-8") == "# UPDATED_VIA_SYMLINK\n"
+        assert link_file.read_text(encoding="utf-8") == "# UPDATED_VIA_SYMLINK\n"
+
+        # Remove via symlink MUST unlink the canonical real file (never leaving real_file behind)!
+        await render_mod.remove_conversation_file_from_backend(
+            "ws-sym",
+            rel_path,
+            backend=be,
+            write_guard=_guard(2, 2),
+            date_et="2026-11-29",
+        )
+        assert not real_file.exists()
+        assert not link_file.exists()
+        assert len(list(fixed_fence_root.iterdir())) == 1
+
+        # --- 3. Shared 0777 staging dir uses a verified 0700 private subdirectory ---
+        shared_dir = tmp_path / "shared_tmp_like"
+        shared_dir.mkdir(mode=0o777)
+        os.chmod(shared_dir, 0o777)
+        assert (_stat.S_IMODE(os.lstat(shared_dir).st_mode) & 0o077) != 0
+
+        ws_priv = tmp_path / "ws_priv_stage"
+        (ws_priv / "conversations").mkdir(parents=True)
+        be_priv = create_autospec(SandboxBackend, instance=True)
+        be_priv.normalize_path.side_effect = lambda rel: rel if rel.startswith("/") else str(ws_priv / rel)
+
+        observed_stage_parents: list[str] = []
+
+        async def _observe_stage_exec(cmd: str) -> SimpleNamespace:
+            argv = shlex.split(cmd)
+            spy_prefix = (
+                "import os\n"
+                "_orig_replace = os.replace\n"
+                "def _spy_replace(src, dst):\n"
+                "    if '.pub.' in os.path.basename(str(src)):\n"
+                "        sys.stderr.write('STAGE_PARENT=' + os.path.dirname(str(src)) + '\\n')\n"
+                "    return _orig_replace(src, dst)\n"
+                "os.replace = _spy_replace\n"
+            )
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                "import sys\n" + spy_prefix + argv[2],
+                *argv[3:],
+                cwd=str(ws_priv),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out_b, err_b = await proc.communicate()
+            text = (out_b + err_b).decode("utf-8", errors="replace")
+            for line in text.splitlines():
+                if line.startswith("STAGE_PARENT="):
+                    observed_stage_parents.append(line.split("=", 1)[1].strip())
+            return SimpleNamespace(exit_code=int(proc.returncode or 0), output=text)
+
+        be_priv.aexecute.side_effect = _observe_stage_exec
+        monkeypatch.setattr(render_mod, "_DIGEST_TARGET_STAGE_DIR", str(shared_dir))
+
+        await render_mod.write_conversation_file_to_backend(
+            "ws-priv",
+            rel_path,
+            "# PRIVATE_STAGED_DIGEST\n",
+            backend=be_priv,
+            write_guard=_guard(1, 1),
+            date_et="2026-11-29",
+        )
+        assert len(observed_stage_parents) == 1
+        used_stage_dir = Path(observed_stage_parents[0])
+        uid = os.getuid()
+        assert used_stage_dir.resolve() == (shared_dir / f".dalton-digest-stage-{uid}").resolve()
+        assert used_stage_dir.resolve() != shared_dir.resolve()
+        lst = os.lstat(used_stage_dir)
+        assert _stat.S_ISDIR(lst.st_mode) and not _stat.S_ISLNK(lst.st_mode)
+        assert _stat.S_IMODE(lst.st_mode) == 0o700
+        assert (ws_priv / rel_path).read_text(encoding="utf-8") == "# PRIVATE_STAGED_DIGEST\n"
+
+        # Pre-planted symlink at `.dalton-digest-stage-<uid>` MUST be rejected!
+        evil_shared = tmp_path / "evil_shared_dir"
+        evil_shared.mkdir(mode=0o777)
+        attacker_dir = tmp_path / "attacker_target"
+        attacker_dir.mkdir(mode=0o777)
+        (evil_shared / f".dalton-digest-stage-{uid}").symlink_to(attacker_dir)
+
+        observed_stage_parents.clear()
+        monkeypatch.setattr(render_mod, "_DIGEST_TARGET_STAGE_DIR", str(evil_shared))
+        await render_mod.write_conversation_file_to_backend(
+            "ws-priv",
+            rel_path,
+            "# REJECT_SYMLINK_STAGE\n",
+            backend=be_priv,
+            write_guard=_guard(2, 2),
+            date_et="2026-11-29",
+        )
+        assert len(observed_stage_parents) == 1
+        assert Path(observed_stage_parents[0]).resolve() != attacker_dir.resolve()
+        assert list(attacker_dir.iterdir()) == []

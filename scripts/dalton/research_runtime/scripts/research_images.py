@@ -290,13 +290,14 @@ def enqueue(source,doc_key,kind,payload,metadata,root=None):
     return {'job':key,'status':'queued'}
 
 
-def drain(source=None,seconds=120,max_images=48,proxy_ctx=None):
+def drain(source=None,seconds=120,max_images=48,proxy_ctx=None,legacy_gmail_only=False):
     """Called by existing ingestion CLIs; worker has Pillow/PyMuPDF in wiki venv."""
     import subprocess
     args=['bash',str(CODE_ROOT/'scripts/research_images.sh'),'process','--seconds',str(seconds),'--max-images',str(max_images)]
     if source:args+=['--source',source]
+    if legacy_gmail_only:args.append('--legacy-gmail-only')
     stdin_text=None
-    if isinstance(proxy_ctx,dict) and proxy_ctx.get('uds_socket_path') and proxy_ctx.get('session_secret'):
+    if not legacy_gmail_only and isinstance(proxy_ctx,dict) and proxy_ctx.get('uds_socket_path') and proxy_ctx.get('session_secret'):
         args.append('--proxy-stdin')
         stdin_text=json.dumps({
             'uds_socket_path':proxy_ctx['uds_socket_path'],
@@ -310,7 +311,7 @@ def drain(source=None,seconds=120,max_images=48,proxy_ctx=None):
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__);sub=ap.add_subparsers(dest='command',required=True)
-    p=sub.add_parser('process');p.add_argument('--source',choices=SOURCES);p.add_argument('--seconds',type=int,default=120);p.add_argument('--max-images',type=int,default=48);p.add_argument('--retry',action='store_true');p.add_argument('--proxy-stdin',action='store_true')
+    p=sub.add_parser('process');p.add_argument('--source',choices=SOURCES);p.add_argument('--seconds',type=int,default=120);p.add_argument('--max-images',type=int,default=48);p.add_argument('--retry',action='store_true');p.add_argument('--proxy-stdin',action='store_true');p.add_argument('--legacy-gmail-only',action='store_true')
     for name in ('read','describe'):
         p=sub.add_parser(name);p.add_argument('--document',required=True)
     sub.add_parser('status')
@@ -324,7 +325,15 @@ def main():
                 if raw_in:
                     parsed=json.loads(raw_in)
                     if isinstance(parsed,dict):proxy_ctx=parsed
-            result=process(store,a.source,a.seconds,a.max_images,a.retry,proxy_ctx=proxy_ctx)
+            result=process(
+                store,
+                a.source,
+                a.seconds,
+                a.max_images,
+                a.retry,
+                proxy_ctx=proxy_ctx,
+                legacy_gmail_only=bool(getattr(a,'legacy_gmail_only',False)),
+            )
         elif a.command=='read':result=store.read(a.document)
         elif a.command=='describe':result=store.describe(a.document)
         else:

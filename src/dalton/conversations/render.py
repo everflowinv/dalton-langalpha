@@ -106,7 +106,7 @@ def _xor_stream(data: bytes, key: bytes) -> bytes:
 
 
 _SANDBOX_FENCE_HELPERS = (
-    "import fcntl, hashlib, json, os, sys\n"
+    "import fcntl, hashlib, json, os, stat, sys\n"
     "def _xor_stream(data, key):\n"
     "    if not data:\n"
     "        return b''\n"
@@ -123,6 +123,8 @@ _SANDBOX_FENCE_HELPERS = (
     "        pos += n\n"
     "        ctr += 1\n"
     "    return bytes(out)\n"
+    "def _canonical_target(target_p):\n"
+    "    return os.path.realpath(os.path.abspath(target_p))\n"
     "def _unlink_quiet(p):\n"
     "    if not p:\n"
     "        return\n"
@@ -140,7 +142,7 @@ _SANDBOX_FENCE_HELPERS = (
     "    except OSError:\n"
     "        pass\n"
     "def _fence_paths(target_p, fence_root=''):\n"
-    "    canon_target = os.path.realpath(os.path.abspath(target_p))\n"
+    "    canon_target = _canonical_target(target_p)\n"
     "    uid = os.getuid() if hasattr(os, 'getuid') else 0\n"
     "    if fence_root:\n"
     "        root = os.path.realpath(os.path.abspath(fence_root))\n"
@@ -238,24 +240,47 @@ _SANDBOX_FENCE_HELPERS = (
     "                return False\n"
     "        return True\n"
     "    uid = os.getuid() if hasattr(os, 'getuid') else 0\n"
+    "    priv_name = f'.dalton-digest-stage-{uid}'\n"
+    "    def _ensure_private_dir(base_cand, already_private=False):\n"
+    "        if not os.path.isdir(base_cand):\n"
+    "            os.makedirs(base_cand, mode=0o700, exist_ok=True)\n"
+    "        if not _outside(base_cand):\n"
+    "            return None\n"
+    "        if os.stat(base_cand).st_dev != parent_dev:\n"
+    "            return None\n"
+    "        if already_private or os.path.basename(os.path.normpath(base_cand)) == priv_name:\n"
+    "            priv_dir = base_cand\n"
+    "        else:\n"
+    "            priv_dir = os.path.join(base_cand, priv_name)\n"
+    "            os.makedirs(priv_dir, mode=0o700, exist_ok=True)\n"
+    "        lst = os.lstat(priv_dir)\n"
+    "        if not stat.S_ISDIR(lst.st_mode) or stat.S_ISLNK(lst.st_mode):\n"
+    "            return None\n"
+    "        if hasattr(os, 'getuid') and lst.st_uid != uid:\n"
+    "            return None\n"
+    "        if (lst.st_mode & 0o077) != 0:\n"
+    "            os.chmod(priv_dir, 0o700)\n"
+    "            lst = os.lstat(priv_dir)\n"
+    "            if not stat.S_ISDIR(lst.st_mode) or stat.S_ISLNK(lst.st_mode) or (lst.st_mode & 0o077) != 0:\n"
+    "                return None\n"
+    "        if not _outside(priv_dir) or lst.st_dev != parent_dev:\n"
+    "            return None\n"
+    "        return priv_dir\n"
     "    candidates = []\n"
     "    env_stage = os.environ.get('DALTON_DIGEST_TARGET_STAGE_DIR', '').strip()\n"
     "    if env_stage:\n"
-    "        candidates.append(env_stage)\n"
+    "        candidates.append((env_stage, False))\n"
     "    if extra_stage_dir:\n"
-    "        candidates.append(extra_stage_dir)\n"
-    "    candidates.append(fdir)\n"
+    "        candidates.append((extra_stage_dir, False))\n"
+    "    candidates.append((fdir, True))\n"
     "    home_dir = os.path.expanduser('~')\n"
     "    if home_dir and home_dir != '~':\n"
-    "        candidates.append(os.path.join(os.path.realpath(home_dir), f'.dalton-digest-stage-{uid}'))\n"
-    "    for cand in candidates:\n"
+    "        candidates.append((os.path.join(os.path.realpath(home_dir), priv_name), True))\n"
+    "    for cand, already_priv in candidates:\n"
     "        try:\n"
-    "            if not os.path.isdir(cand):\n"
-    "                os.makedirs(cand, mode=0o700, exist_ok=True)\n"
-    "            if not _outside(cand):\n"
-    "                continue\n"
-    "            if os.stat(cand).st_dev == parent_dev:\n"
-    "                return cand\n"
+    "            priv = _ensure_private_dir(cand, already_private=already_priv)\n"
+    "            if priv is not None:\n"
+    "                return priv\n"
     "        except OSError:\n"
     "            continue\n"
     "    sys.stdout.write(f'DIGEST_STAGE_DIR_UNAVAILABLE: {parent_real}\\n')\n"
@@ -274,6 +299,7 @@ _SANDBOX_FENCE_HELPERS = (
     "    except OSError:\n"
     "        pass\n"
     "def _publish_bytes_locked(target, raw, expected_sha, my_ver, my_gen, fdir, ver_path, intent_path, extra_stage_dir='', ws_root=''):\n"
+    "    target = _canonical_target(target)\n"
     "    parent = os.path.dirname(target) or '.'\n"
     "    base = os.path.basename(target)\n"
     "    if hashlib.sha256(raw).hexdigest() != expected_sha:\n"
@@ -344,7 +370,8 @@ _SANDBOX_FENCE_HELPERS = (
 _SANDBOX_PUBLISH_INLINE_SCRIPT = (
     "import base64, zlib\n"
     + _SANDBOX_FENCE_HELPERS
-    + "target, b64_zpayload, expected_sha = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+    + "target = _canonical_target(sys.argv[1])\n"
+    "b64_zpayload, expected_sha = sys.argv[2], sys.argv[3]\n"
     "my_ver, my_gen = int(sys.argv[4]), int(sys.argv[5])\n"
     "fence_root = sys.argv[6] if len(sys.argv) > 6 else ''\n"
     "extra_stage_dir = sys.argv[7] if len(sys.argv) > 7 else ''\n"
@@ -370,7 +397,8 @@ _SANDBOX_PUBLISH_INLINE_SCRIPT = (
 _SANDBOX_PUBLISH_CHUNK_SCRIPT = (
     "import base64\n"
     + _SANDBOX_FENCE_HELPERS
-    + "target, stage_name, mode_flag, b64_cchunk = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
+    + "target = _canonical_target(sys.argv[1])\n"
+    "stage_name, mode_flag, b64_cchunk = sys.argv[2], sys.argv[3], sys.argv[4]\n"
     "my_ver, my_gen = int(sys.argv[5]), int(sys.argv[6])\n"
     "fence_root = sys.argv[7] if len(sys.argv) > 7 else ''\n"
     "fdir, lock_path, ver_path, intent_path = _fence_paths(target, fence_root)\n"
@@ -401,7 +429,8 @@ _SANDBOX_PUBLISH_CHUNK_SCRIPT = (
 _SANDBOX_PUBLISH_COMMIT_SCRIPT = (
     "import base64\n"
     + _SANDBOX_FENCE_HELPERS
-    + "target, stage_name, expected_sha, b64_key = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
+    + "target = _canonical_target(sys.argv[1])\n"
+    "stage_name, expected_sha, b64_key = sys.argv[2], sys.argv[3], sys.argv[4]\n"
     "my_ver, my_gen = int(sys.argv[5]), int(sys.argv[6])\n"
     "fence_root = sys.argv[7] if len(sys.argv) > 7 else ''\n"
     "extra_stage_dir = sys.argv[8] if len(sys.argv) > 8 else ''\n"
@@ -438,7 +467,8 @@ _SANDBOX_PUBLISH_COMMIT_SCRIPT = (
 
 _HOST_PUBLISH_FROM_STAGE_SCRIPT = (
     _SANDBOX_FENCE_HELPERS
-    + "target, stage_path, expected_sha = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+    + "target = _canonical_target(sys.argv[1])\n"
+    "stage_path, expected_sha = sys.argv[2], sys.argv[3]\n"
     "my_ver, my_gen = int(sys.argv[4]), int(sys.argv[5])\n"
     "fence_root = sys.argv[6] if len(sys.argv) > 6 else ''\n"
     "extra_stage_dir = sys.argv[7] if len(sys.argv) > 7 else ''\n"
@@ -464,7 +494,7 @@ _HOST_PUBLISH_FROM_STAGE_SCRIPT = (
 
 _SANDBOX_REMOVE_SCRIPT = (
     _SANDBOX_FENCE_HELPERS
-    + "target = sys.argv[1]\n"
+    + "target = _canonical_target(sys.argv[1])\n"
     "my_ver, my_gen = int(sys.argv[2]), int(sys.argv[3])\n"
     "fence_root = sys.argv[4] if len(sys.argv) > 4 else ''\n"
     "parent = os.path.dirname(target) or '.'\n"
@@ -506,12 +536,14 @@ def _digest_stage_root() -> str:
 
 
 def _digest_fence_root() -> str:
-    """Resolve the fixed backend-controlled private lock & watermark root (independent of TMPDIR)."""
+    """Resolve the fixed backend-controlled private lock & watermark root.
+
+    Fixed under ``<REPO_ROOT>/var/dalton/digest-fence`` independent of both
+    ``TMPDIR`` and ``DALTON_BACKEND_VAR_DIR`` so two backend processes operating
+    on the same formal target always share ONE canonical lock directory.
+    """
     if isinstance(_DIGEST_FENCE_ROOT, str) and _DIGEST_FENCE_ROOT.strip():
         return os.path.realpath(os.path.abspath(_DIGEST_FENCE_ROOT.rstrip("/")))
-    env_var_dir = os.getenv("DALTON_BACKEND_VAR_DIR", "").strip()
-    if env_var_dir:
-        return os.path.realpath(os.path.abspath(f"{env_var_dir.rstrip('/')}/digest-fence"))
     from src.dalton.settings import REPO_ROOT
 
     return os.path.realpath(os.path.abspath(str(REPO_ROOT / "var" / "dalton" / "digest-fence")))

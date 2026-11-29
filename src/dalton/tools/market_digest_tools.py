@@ -43,9 +43,11 @@ _HTTP_TIMEOUT_S = 30.0
 # Host timeout_seconds is at most 3600, and digest and TMTB may each use one.
 # 2 * 3600 + 60 also leaves room for the execution lock.
 _PREPARE_HTTP_TIMEOUT_S = 7260.0
+_SHADOW_HTTP_TIMEOUT_S = 180.0
 _MAX_HOST_RESPONSE_BYTES = 128 * 1024
 _READ_PATH = "/internal/market-digest/read"
 _PREPARE_PATH = "/internal/market-digest/prepare"
+_SHADOW_COMPARE_PATH = "/internal/market-digest/shadow-compare"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
 _TOKEN = re.compile(r"^[A-Za-z0-9_]{1,64}$")
@@ -207,44 +209,17 @@ def create_market_digest_tools() -> list[BaseTool]:
                     return _refuse("host_unavailable", "The prepared batch could not be read.")
                 return _finish_prepare(status, payload, parsed, execution_id)
 
-            # Mode 2: shadow_compare / shadow_compare_user_only — Gmail production first,
-            # Feishu shadow scan second; never uses reuse_only and never blocks on token failure.
+            # Mode 2: shadow_compare / shadow_compare_user_only — Gmail production (digest + TMTB)
+            # runs and persists FIRST in its own subprocess with ZERO Feishu token calls beforehand;
+            # ONLY AFTER formal prepare returns do we acquire Feishu shadow credentials and run the
+            # independent deadline-bounded shadow subprocess so shadow timeout/failure NEVER affects
+            # the formal Gmail result.
             if ingest_backend in _GMAIL_PROD_SHADOW_BACKENDS:
-                mail_bundle: Mapping[str, Any] | None = None
-                shadow_failure: dict[str, Any] | None = None
-                try:
-                    mail_bundle = await build_market_digest_mail_bundle(
-                        identity=identity,
-                        period=parsed["period"],
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except MailExchangeError as exc:
-                    logger.warning(
-                        "market_digest_inputs shadow mail_bundle failed; continuing Gmail production: backend=%s code=%s",
-                        ingest_backend,
-                        exc.code,
-                    )
-                    shadow_failure = {
-                        "ingest_backend": ingest_backend,
-                        "reason": f"shadow_token_failed:{exc.code}",
-                    }
-                except Exception as exc:
-                    logger.warning(
-                        "market_digest_inputs shadow mail_bundle failed; continuing Gmail production: backend=%s err=%s",
-                        ingest_backend,
-                        type(exc).__name__,
-                    )
-                    shadow_failure = {
-                        "ingest_backend": ingest_backend,
-                        "reason": f"shadow_token_failed:{type(exc).__name__}",
-                    }
                 try:
                     status, payload = await _post_market_digest_prepare(
                         parsed,
                         execution_id,
-                        mail_bundle=mail_bundle,
-                        shadow_failure=shadow_failure,
+                        shadow_backend=ingest_backend,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -254,7 +229,59 @@ def create_market_digest_tools() -> list[BaseTool]:
                         type(exc).__name__,
                     )
                     return _refuse("host_unavailable", "The prepared batch could not be read.")
-                return _finish_prepare(status, payload, parsed, execution_id)
+                formal_response = _finish_prepare(status, payload, parsed, execution_id)
+
+                if (
+                    status == 200
+                    and isinstance(payload, Mapping)
+                    and payload.get("ok") is True
+                    and not payload.get("reused")
+                ):
+                    mail_bundle: Mapping[str, Any] | None = None
+                    shadow_failure: dict[str, Any] | None = None
+                    try:
+                        mail_bundle = await build_market_digest_mail_bundle(
+                            identity=identity,
+                            period=parsed["period"],
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except MailExchangeError as exc:
+                        logger.warning(
+                            "market_digest_inputs shadow mail_bundle failed after Gmail formal prepare: backend=%s code=%s",
+                            ingest_backend,
+                            exc.code,
+                        )
+                        shadow_failure = {
+                            "ingest_backend": ingest_backend,
+                            "reason": f"shadow_token_failed:{exc.code}",
+                        }
+                    except Exception as exc:
+                        logger.warning(
+                            "market_digest_inputs shadow mail_bundle failed after Gmail formal prepare: backend=%s err=%s",
+                            ingest_backend,
+                            type(exc).__name__,
+                        )
+                        shadow_failure = {
+                            "ingest_backend": ingest_backend,
+                            "reason": f"shadow_token_failed:{type(exc).__name__}",
+                        }
+                    try:
+                        await _post_market_digest_shadow_compare(
+                            parsed,
+                            execution_id,
+                            mail_bundle=mail_bundle,
+                            shadow_failure=shadow_failure,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "market_digest_inputs isolated shadow-compare call failed (formal Gmail unaffected): backend=%s err=%s",
+                            ingest_backend,
+                            type(exc).__name__,
+                        )
+                return formal_response
 
             # Mode 3: Feishu production modes — check & bind any reusable same-date/same-period
             # prepared batch FIRST (`reuse_only=True`) before requesting Feishu OAuth credentials,
@@ -391,6 +418,7 @@ async def _post_market_digest_prepare(
     mail_bundle: Mapping[str, Any] | None = None,
     reuse_only: bool = False,
     shadow_failure: Mapping[str, Any] | None = None,
+    shadow_backend: str | None = None,
 ) -> tuple[int, dict[str, Any] | None]:
     if reuse_only:
         body: dict[str, Any] = {
@@ -405,6 +433,13 @@ async def _post_market_digest_prepare(
             "period": parsed["period"],
             "automation_execution_id": execution_id,
             "shadow_failure": dict(shadow_failure),
+        }
+    elif shadow_backend is not None:
+        body = {
+            "schema_version": 2,
+            "period": parsed["period"],
+            "automation_execution_id": execution_id,
+            "shadow_backend": str(shadow_backend),
         }
     elif mail_bundle is None:
         # Legacy two-key request body for DALTON_MAIL_INGEST_BACKEND=legacy_gws (§4.1(2))
@@ -423,6 +458,35 @@ async def _post_market_digest_prepare(
         return await _post_json(_PREPARE_PATH, body, _PREPARE_HTTP_TIMEOUT_S)
     except httpx.TimeoutException:
         return 0, {"ok": False, "code": "prepare_unconfirmed"}
+
+
+async def _post_market_digest_shadow_compare(
+    parsed: Mapping[str, Any],
+    execution_id: str,
+    *,
+    mail_bundle: Mapping[str, Any] | None = None,
+    shadow_failure: Mapping[str, Any] | None = None,
+) -> tuple[int, dict[str, Any] | None]:
+    if shadow_failure is not None:
+        body: dict[str, Any] = {
+            "schema_version": 2,
+            "period": parsed["period"],
+            "automation_execution_id": execution_id,
+            "shadow_failure": dict(shadow_failure),
+        }
+    elif mail_bundle is not None:
+        body = {
+            "schema_version": 2,
+            "period": parsed["period"],
+            "automation_execution_id": execution_id,
+            "mail_bundle": dict(mail_bundle),
+        }
+    else:
+        return 0, {"ok": False, "code": "shadow_bundle_missing"}
+    try:
+        return await _post_json(_SHADOW_COMPARE_PATH, body, _SHADOW_HTTP_TIMEOUT_S)
+    except httpx.TimeoutException:
+        return 0, {"ok": False, "code": "shadow_compare_timeout"}
 
 
 async def _post_market_digest_read(

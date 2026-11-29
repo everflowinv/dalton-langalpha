@@ -311,7 +311,7 @@ def lookup_ingested_dedupe(
     norm_rfc = normalize_rfc_message_id(rfc_message_id)
     if norm_rfc:
         row = conn.execute(
-            "SELECT dedupe_key, gmail_email_id, rfc_message_id, body_sha256, source_channel, source_msg_id "
+            "SELECT dedupe_key, gmail_email_id, rfc_message_id, body_sha256, source_channel, source_msg_id, batch_id "
             "FROM ingested_mail_dedupe WHERE dedupe_key = ?",
             (f"rfc:{norm_rfc}",),
         ).fetchone()
@@ -323,10 +323,11 @@ def lookup_ingested_dedupe(
                 "body_sha256": row[3],
                 "source_channel": row[4],
                 "source_msg_id": row[5],
+                "batch_id": str(row[6] or ""),
             }
     if body_sha256:
         row = conn.execute(
-            "SELECT dedupe_key, gmail_email_id, rfc_message_id, body_sha256, source_channel, source_msg_id "
+            "SELECT dedupe_key, gmail_email_id, rfc_message_id, body_sha256, source_channel, source_msg_id, batch_id "
             "FROM ingested_mail_dedupe WHERE dedupe_key = ? OR (rfc_message_id = '' AND body_sha256 = ?)",
             (f"sha256:{body_sha256}", body_sha256),
         ).fetchone()
@@ -338,6 +339,7 @@ def lookup_ingested_dedupe(
                 "body_sha256": row[3],
                 "source_channel": row[4],
                 "source_msg_id": row[5],
+                "batch_id": str(row[6] or ""),
             }
     return None
 
@@ -386,11 +388,13 @@ def rollback_candidate_gmail_dedupe(
     keep_email_ids: Sequence[str] | set[str] | frozenset[str] = (),
     commit: bool = True,
 ) -> int:
-    """Remove Gmail dedupe rows belonging to a rejected candidate snapshot.
+    """Remove Gmail dedupe rows belonging strictly to a rejected candidate batch.
 
-    Preserves any Gmail email ID already present in the accepted formal snapshot
-    (``keep_email_ids``) so already-published emails remain deduped while unpublished
-    emails from the rejected candidate are re-ingested on the next run.
+    When ``batch_id`` is provided, ONLY rows tagged with that exact ``batch_id``
+    are removed (preserving any ID in ``keep_email_ids``) — never issuing an
+    unscoped second delete by email ID that could erase another published batch's
+    dedupe records. Legacy rows without ``batch_id`` are only touched when no
+    ``batch_id`` is available, and strictly scoped to ``COALESCE(batch_id, '') = ''``.
     """
     ensure_dedupe_table(conn)
     keep = {str(eid).strip() for eid in keep_email_ids if str(eid).strip()}
@@ -408,18 +412,23 @@ def rollback_candidate_gmail_dedupe(
             smid = str(row[2] or "").strip()
             if (gid and gid in keep) or (smid and smid in keep):
                 continue
-            cur = conn.execute("DELETE FROM ingested_mail_dedupe WHERE dedupe_key = ?", (dkey,))
+            cur = conn.execute(
+                "DELETE FROM ingested_mail_dedupe WHERE dedupe_key = ? AND batch_id = ?",
+                (dkey, bid),
+            )
             deleted += int(cur.rowcount or 0)
-    for raw_gid in gmail_email_ids:
-        gid = str(raw_gid or "").strip()
-        if not gid or gid in keep:
-            continue
-        cur = conn.execute(
-            "DELETE FROM ingested_mail_dedupe "
-            "WHERE source_channel = 'legacy_gws' AND (gmail_email_id = ? OR source_msg_id = ?)",
-            (gid, gid),
-        )
-        deleted += int(cur.rowcount or 0)
+    else:
+        for raw_gid in gmail_email_ids:
+            gid = str(raw_gid or "").strip()
+            if not gid or gid in keep:
+                continue
+            cur = conn.execute(
+                "DELETE FROM ingested_mail_dedupe "
+                "WHERE source_channel = 'legacy_gws' AND COALESCE(batch_id, '') = '' "
+                "AND (gmail_email_id = ? OR source_msg_id = ?)",
+                (gid, gid),
+            )
+            deleted += int(cur.rowcount or 0)
     if commit and deleted > 0:
         conn.commit()
     return deleted
@@ -988,6 +997,223 @@ class FeishuLedger:
         return None
 
 
+def load_latest_shadow_scan_state(
+    data_root: Path,
+    *,
+    ingest_backend: str,
+) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, set[str]]]:
+    """Restore shadow pagination cursors & seen message IDs from the latest successfully
+    written shadow compare report for ``ingest_backend``.
+
+    Failed reports (``shadow_failed is True`` or ``failed_reads > 0``) and incomplete
+    reports (``shift_succeeded is not True``) are ignored so a partial/failed scan or
+    failed report write NEVER advances the next shift's starting cursor.
+    """
+    rep_dir = mail_ingest_state_dir(data_root) / "shadow_reports"
+    if not rep_dir.is_dir():
+        return {}, {}
+    period_order = {"AM": 0, "PM": 1}
+    best_key: tuple[str, int, str, str] | None = None
+    best_state: Mapping[str, Any] | None = None
+    target_backend = str(ingest_backend or "").strip()
+    try:
+        paths = sorted(rep_dir.glob("shadow_*.json"))
+    except OSError:
+        return {}, {}
+    for p in paths:
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(doc, Mapping):
+            continue
+        if target_backend and str(doc.get("ingest_backend") or "").strip() != target_backend:
+            continue
+        if doc.get("shift_succeeded") is not True:
+            continue
+        if doc.get("shadow_failed") is True or int(doc.get("failed_reads") or 0) > 0:
+            continue
+        state = doc.get("shadow_scan_state")
+        if not isinstance(state, Mapping):
+            continue
+        d_str = str(doc.get("date") or "").strip()
+        per = str(doc.get("period") or "").strip().upper()
+        gen_at = str(doc.get("generated_at") or "").strip()
+        rank = (d_str, period_order.get(per, -1), gen_at, p.name)
+        if best_key is None or rank > best_key:
+            best_key = rank
+            best_state = state
+
+    if best_state is None:
+        return {}, {}
+
+    cursors: dict[tuple[str, str], dict[str, Any]] = {}
+    raw_cursors = best_state.get("cursors")
+    if isinstance(raw_cursors, Mapping):
+        for _k, cur in raw_cursors.items():
+            if not isinstance(cur, Mapping):
+                continue
+            mb = str(cur.get("mailbox_key") or "").strip()
+            fid = str(cur.get("folder_id") or "").strip()
+            if not mb or not fid:
+                continue
+            try:
+                wm = int(cur["watermark_internal_date_ms"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            cursors[(mb, fid)] = {
+                "mailbox_key": mb,
+                "folder_id": fid,
+                "watermark_internal_date_ms": wm,
+                "top_resume_page_token": cur.get("top_resume_page_token") or None,
+                "top_target_floor_ms": (
+                    int(cur["top_target_floor_ms"])
+                    if cur.get("top_target_floor_ms") is not None
+                    else None
+                ),
+                "backfill_page_token": cur.get("backfill_page_token") or None,
+                "backfill_target_floor_ms": (
+                    int(cur["backfill_target_floor_ms"])
+                    if cur.get("backfill_target_floor_ms") is not None
+                    else None
+                ),
+                "candidate_new_watermark_ms": (
+                    int(cur["candidate_new_watermark_ms"])
+                    if cur.get("candidate_new_watermark_ms") is not None
+                    else None
+                ),
+                "updated_at": str(cur.get("updated_at") or ""),
+            }
+
+    committed_ids: dict[str, set[str]] = {}
+    raw_committed = best_state.get("committed_ids")
+    if isinstance(raw_committed, Mapping):
+        for mb, ids in raw_committed.items():
+            mb_s = str(mb or "").strip()
+            if mb_s and isinstance(ids, list):
+                committed_ids[mb_s] = {str(x).strip() for x in ids if str(x).strip()}
+    return cursors, committed_ids
+
+
+class InMemoryShadowLedger:
+    """In-memory shadow scan ledger (zero SQLite writes).
+
+    Holds per-shift shadow messages and pagination cursors strictly in memory so a
+    mid-scan failure, timeout, epoch revocation, or report write failure NEVER mutates
+    on-disk state. Cross-shift pagination progress is serialized into the shadow compare
+    report via ``export_state()`` and restored ONLY from successfully written reports via
+    ``from_latest_report()``.
+    """
+
+    def __init__(
+        self,
+        *,
+        cursors: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+        committed_ids: Mapping[str, set[str]] | None = None,
+    ) -> None:
+        self._cursors: dict[tuple[str, str], dict[str, Any]] = {
+            (str(k[0]), str(k[1])): dict(v) for k, v in (cursors or {}).items()
+        }
+        self._committed_ids: dict[str, set[str]] = {
+            str(mb): set(ids) for mb, ids in (committed_ids or {}).items()
+        }
+        self._messages: dict[tuple[str, str], dict[str, Any]] = {}
+
+    @classmethod
+    def from_latest_report(
+        cls,
+        data_root: Path,
+        *,
+        ingest_backend: str,
+    ) -> InMemoryShadowLedger:
+        cursors, committed_ids = load_latest_shadow_scan_state(
+            data_root, ingest_backend=ingest_backend
+        )
+        return cls(cursors=cursors, committed_ids=committed_ids)
+
+    def get_cursor(self, mailbox_key: str, folder_id: str) -> dict[str, Any] | None:
+        cur = self._cursors.get((mailbox_key, folder_id))
+        return dict(cur) if cur is not None else None
+
+    def upsert_cursor(
+        self,
+        mailbox_key: str,
+        folder_id: str,
+        *,
+        watermark_internal_date_ms: int,
+        top_resume_page_token: str | None = None,
+        top_target_floor_ms: int | None = None,
+        backfill_page_token: str | None = None,
+        backfill_target_floor_ms: int | None = None,
+        candidate_new_watermark_ms: int | None = None,
+    ) -> dict[str, Any]:
+        rec = {
+            "mailbox_key": mailbox_key,
+            "folder_id": folder_id,
+            "watermark_internal_date_ms": int(watermark_internal_date_ms),
+            "top_resume_page_token": top_resume_page_token,
+            "top_target_floor_ms": int(top_target_floor_ms) if top_target_floor_ms is not None else None,
+            "backfill_page_token": backfill_page_token,
+            "backfill_target_floor_ms": (
+                int(backfill_target_floor_ms) if backfill_target_floor_ms is not None else None
+            ),
+            "candidate_new_watermark_ms": (
+                int(candidate_new_watermark_ms) if candidate_new_watermark_ms is not None else None
+            ),
+            "updated_at": utc_now_iso(),
+        }
+        self._cursors[(mailbox_key, folder_id)] = rec
+        return dict(rec)
+
+    def is_committed(self, mailbox_key: str, feishu_message_id: str) -> bool:
+        return feishu_message_id in self._committed_ids.get(mailbox_key, set())
+
+    def upsert_message(
+        self,
+        *,
+        mailbox_key: str,
+        feishu_message_id: str,
+        source_type: str,
+        dedupe_key: str,
+        rfc_message_id: str = "",
+        internal_date_ms: int = 0,
+        body_sha256: str = "",
+        image_count: int = 0,
+        stage_mask: int = 0,
+        status: str = "shadow_recorded",
+        batch_id: str = "",
+        committed_at: str = "",
+        **_extra: Any,
+    ) -> None:
+        self._messages[(mailbox_key, feishu_message_id)] = {
+            "mailbox_key": mailbox_key,
+            "feishu_message_id": feishu_message_id,
+            "source_type": source_type,
+            "dedupe_key": dedupe_key,
+            "rfc_message_id": rfc_message_id,
+            "internal_date_ms": int(internal_date_ms),
+            "body_sha256": body_sha256,
+            "image_count": int(image_count),
+            "stage_mask": int(stage_mask),
+            "status": status,
+            "batch_id": batch_id,
+            "committed_at": committed_at,
+        }
+        self._committed_ids.setdefault(mailbox_key, set()).add(feishu_message_id)
+
+    def export_state(self) -> dict[str, Any]:
+        return {
+            "cursors": {
+                f"{mb}:{fid}": dict(cur)
+                for (mb, fid), cur in sorted(self._cursors.items())
+            },
+            "committed_ids": {
+                mb: sorted(ids)[-2000:]
+                for mb, ids in sorted(self._committed_ids.items())
+            },
+        }
+
+
 def _iso_or_date_to_ms(raw: Any) -> int | None:
     if raw is None:
         return None
@@ -1054,9 +1280,11 @@ def compute_initial_production_watermark_ms(
     if prod_timestamps:
         candidates.append(max(prod_timestamps) - OVERLAP_48H_MS)
 
-    # 2. Earliest unmerged Feishu-only message from feishu_shadow_ledger.sqlite
+    # 2. Earliest unmerged Feishu-only message from feishu_shadow_ledger.sqlite or shadow_reports
     shadow_db = shadow_ledger_path(data_root)
-    if shadow_db.is_file():
+    rep_dir = mail_ingest_state_dir(data_root) / "shadow_reports"
+    has_rep_dir = rep_dir.is_dir()
+    if shadow_db.is_file() or has_rep_dir:
         ensure_dedupe_table(vec_conn)
         existing_keys = {
             str(r[0])
@@ -1076,13 +1304,40 @@ def compute_initial_production_watermark_ms(
                             existing_keys.add(f"sha256:{ak[len('body:'):]}")
             except sqlite3.Error:
                 pass
-        shadow_ledger = FeishuLedger(shadow_db)
-        earliest_shadow = shadow_ledger.earliest_unmerged_internal_date_ms(
-            mailbox_key,
-            existing_dedupe_keys=existing_keys,
-        )
-        if earliest_shadow is not None:
-            candidates.append(earliest_shadow - SHADOW_ONLY_LOOKBACK_1H_MS)
+        if shadow_db.is_file():
+            shadow_ledger = FeishuLedger(shadow_db)
+            earliest_shadow = shadow_ledger.earliest_unmerged_internal_date_ms(
+                mailbox_key,
+                existing_dedupe_keys=existing_keys,
+            )
+            if earliest_shadow is not None:
+                candidates.append(earliest_shadow - SHADOW_ONLY_LOOKBACK_1H_MS)
+        if has_rep_dir:
+            earliest_rep_ms: int | None = None
+            try:
+                rep_paths = sorted(rep_dir.glob("shadow_*.json"))
+            except OSError:
+                rep_paths = []
+            for rp in rep_paths:
+                try:
+                    rdoc = json.loads(rp.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(rdoc, Mapping) or rdoc.get("shift_succeeded") is not True:
+                    continue
+                for item in rdoc.get("feishu_only_messages") or ():
+                    if not isinstance(item, Mapping):
+                        continue
+                    if str(item.get("mailbox_key") or "").strip() != mailbox_key:
+                        continue
+                    dkey = str(item.get("dedupe_key") or "").strip()
+                    if not dkey or dkey in existing_keys:
+                        continue
+                    ts_ms = int(item.get("internal_date_ms") or 0)
+                    if ts_ms > 0 and (earliest_rep_ms is None or ts_ms < earliest_rep_ms):
+                        earliest_rep_ms = ts_ms
+            if earliest_rep_ms is not None:
+                candidates.append(earliest_rep_ms - SHADOW_ONLY_LOOKBACK_1H_MS)
 
     return max(0, min(candidates))
 

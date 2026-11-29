@@ -6388,19 +6388,49 @@ async def test_r2_shadow_modes_owner_disconnect_and_scan_failures_never_block_pr
             **kwargs: Any,
         ) -> Any:
             _ = kwargs
-            if "market_digest_cli.py" in " ".join(argv):
+            if "market_digest_cli.py" in " ".join(argv) and "shadow-compare" in argv:
                 assert input_bytes is not None
                 stdin_text = input_bytes.decode("utf-8")
                 buf = StringIO()
+                cmp_path = argv[argv.index("--compare-input") + 1] if "--compare-input" in argv else None
+                d_arg = argv[argv.index("--date") + 1] if "--date" in argv else today_hkt
                 args_ns = SimpleNamespace(
                     period=period_name,
+                    date=d_arg,
                     mail_proxy_stdin="--mail-proxy-stdin" in argv,
+                    compare_input=cmp_path,
+                )
+                with (
+                    patch.object(sys, "stdin", StringIO(stdin_text)),
+                    patch.object(cli, "JSON_MODE", True),
+                    patch.object(cli, "output", side_effect=lambda d: buf.write(json.dumps(d))),
+                ):
+                    cli.cmd_shadow_compare(args_ns, dict(cfg_dict))
+                return mdi.ChildResult(
+                    returncode=0,
+                    stdout=buf.getvalue(),
+                    stdout_truncated=False,
+                    stderr_byte_count=0,
+                    stderr_truncated=False,
+                    timed_out=False,
+                    pid=40050 + idx,
+                    still_running=False,
+                )
+            if "market_digest_cli.py" in " ".join(argv):
+                # Formal Gmail subprocess NEVER receives --mail-proxy-stdin or Feishu stdin!
+                assert "--mail-proxy-stdin" not in argv
+                assert input_bytes is None
+                buf = StringIO()
+                out_meta = argv[argv.index("--shadow-compare-out") + 1] if "--shadow-compare-out" in argv else None
+                args_ns = SimpleNamespace(
+                    period=period_name,
+                    mail_proxy_stdin=False,
+                    shadow_compare_out=out_meta,
                 )
                 gmail_item = _make_gmail_email(f"gmail-prod-{shadow_backend}-{idx}")
                 cfg_copy = dict(cfg_dict)
                 cfg_copy["_fetch_coverage"] = {"more_unfetched": False, "pages": 1, "listed": 1}
                 with (
-                    patch.object(sys, "stdin", StringIO(stdin_text)),
                     patch.object(cli, "JSON_MODE", True),
                     patch.object(cli, "fetch_new_emails", create_autospec(cli.fetch_new_emails, return_value=[gmail_item])),
                     patch.object(cli, "label_emails", create_autospec(cli.label_emails, side_effect=lambda ids, _l: labeled_ids.extend(ids))),
@@ -6456,6 +6486,7 @@ async def test_r2_shadow_modes_owner_disconnect_and_scan_failures_never_block_pr
             admin_token: str = "",
             reuse_only: bool = False,
             shadow_failure: dict[str, Any] | None = None,
+            shadow_backend: str | None = None,
         ) -> dict[str, Any]:
             return mdi.prepare_execution_inputs(
                 loaded_cfg,
@@ -6468,6 +6499,29 @@ async def test_r2_shadow_modes_owner_disconnect_and_scan_failures_never_block_pr
                 admin_token=admin_token,
                 reuse_only=reuse_only,
                 shadow_failure=shadow_failure,
+                shadow_backend=shadow_backend,
+            )
+
+        def _bridge_call_shadow(
+            loaded_cfg: Any,
+            per: str,
+            eid: str,
+            *,
+            mail_bundle: dict[str, Any] | None = None,
+            backend_base_url: str = "",
+            admin_token: str = "",
+            shadow_failure: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            return mdi.run_shadow_compare_inputs(
+                loaded_cfg,
+                per,
+                eid,
+                now=now_hkt,
+                runner=_real_cli_runner,
+                mail_bundle=mail_bundle,
+                backend_base_url=backend_base_url,
+                admin_token=admin_token,
+                shadow_failure=shadow_failure,
             )
 
         async def _post_via_bridge(path: str, body: Mapping[str, Any], timeout: float) -> tuple[int, dict[str, Any] | None]:
@@ -6475,9 +6529,12 @@ async def test_r2_shadow_modes_owner_disconnect_and_scan_failures_never_block_pr
             with (
                 patch.object(bridge_mod, "_load_market_digest_prepare_config", create_autospec(bridge_mod._load_market_digest_prepare_config, return_value=prep_cfg)),
                 patch.object(bridge_mod, "_call_prepare_execution_inputs", create_autospec(bridge_mod._call_prepare_execution_inputs, side_effect=_bridge_call_prepare)),
+                patch.object(bridge_mod, "_call_run_shadow_compare_inputs", create_autospec(bridge_mod._call_run_shadow_compare_inputs, side_effect=_bridge_call_shadow)),
             ):
                 if path == "/internal/market-digest/prepare":
                     return await server_obj.handle_market_digest_prepare(dict(body))
+                if path == "/internal/market-digest/shadow-compare":
+                    return await server_obj.handle_market_digest_shadow_compare(dict(body))
                 return await server_obj.handle_market_digest_read(dict(body))
 
         from src.dalton.tools import market_digest_tools as md_tools
@@ -6536,10 +6593,10 @@ async def test_r2_shadow_modes_owner_disconnect_and_scan_failures_never_block_pr
         assert "shadow_token_failed:feishu_mail_auth_unavailable" in rep_doc["all_green_reasons"]
         assert fmi.is_shadow_report_eligible_green(rep_doc) is False
 
-    # --- Part B: Shadow scan exception + candidate recovery failure + proxy.check_epoch revoked
-    # --- Part B: Shadow mode NEVER invokes candidate recovery (mode separation) AND shadow
-    #     scan / epoch failures inside cmd_digest NEVER abort Gmail production ---
+    # --- Part B: Separate formal `cmd_digest` + isolated `cmd_shadow_compare`:
+    #     NEVER invokes candidate recovery AND shadow scan / epoch failures NEVER abort Gmail production ---
     buf_b = StringIO()
+    buf_b_shadow = StringIO()
     gmail_b = {
         "id": "gmail-prod-scan-fail-1",
         "from": "analyst@gs.com",
@@ -6549,6 +6606,7 @@ async def test_r2_shadow_modes_owner_disconnect_and_scan_failures_never_block_pr
         "_mime_payload": {"payload": {"headers": [{"name": "Message-ID", "value": "<scan-fail@gs.com>"}]}},
     }
     exec_b = str(uuid.uuid4())
+    meta_b = tmp_path / "meta_b.json"
     fake_proxy_desc = {
         "uds_socket_path": "/tmp/unused.sock",
         "shared_secret": "sec",
@@ -6572,11 +6630,8 @@ async def test_r2_shadow_modes_owner_disconnect_and_scan_failures_never_block_pr
     )
     cfg_b = {**cfg_dict, "_fetch_coverage": {"more_unfetched": False, "pages": 1, "listed": 1}}
     with (
-        patch.object(sys, "stdin", StringIO(json.dumps(fake_proxy_desc) + "\n")),
         patch.object(cli, "JSON_MODE", True),
-        patch.object(fmi, "FeishuMailProxyClient", return_value=fake_proxy),
         patch.object(cli, "_recover_committed_candidate_snapshots", cand_recover_spy),
-        patch.object(cli, "_run_feishu_shadow_mailboxes", side_effect=RuntimeError("shadow scan boom")),
         patch.object(cli, "fetch_new_emails", create_autospec(cli.fetch_new_emails, return_value=[gmail_b])),
         patch.object(cli, "label_emails", create_autospec(cli.label_emails, side_effect=lambda ids, _l: labeled_b.extend(ids))),
         patch.object(cli, "index_raw_emails", create_autospec(cli.index_raw_emails, return_value=1)),
@@ -6585,18 +6640,32 @@ async def test_r2_shadow_modes_owner_disconnect_and_scan_failures_never_block_pr
         patch.object(cli, "ingest_funda_emails", create_autospec(cli.ingest_funda_emails, return_value={"received": 0, "status": "ok"})),
         patch.object(cli, "output", side_effect=lambda d: buf_b.write(json.dumps(d))),
     ):
-        cli.cmd_digest(SimpleNamespace(period="AM", mail_proxy_stdin=True), cfg_b)
+        cli.cmd_digest(SimpleNamespace(period="AM", mail_proxy_stdin=False, shadow_compare_out=str(meta_b)), cfg_b)
 
     out_b = json.loads(buf_b.getvalue())
     assert cand_recover_spy.call_count == 0
     assert out_b["ok"] is True
     assert out_b["status"] == "emails_fetched"
-    assert out_b["shadow_compare"]["ok"] is False
-    assert out_b["shadow_compare"]["all_green"] is False
-    assert "shadow_scan_failed:RuntimeError" in out_b["shadow_compare"]["all_green_reasons"]
+    assert "shadow_compare" not in out_b
     assert labeled_b == ["gmail-prod-scan-fail-1"]
 
-    # Also test shadow_scan RuntimeError when candidate recovery succeeded
+    with (
+        patch.object(sys, "stdin", StringIO(json.dumps(fake_proxy_desc) + "\n")),
+        patch.object(cli, "JSON_MODE", True),
+        patch.object(fmi, "FeishuMailProxyClient", return_value=fake_proxy),
+        patch.object(cli, "_run_feishu_shadow_mailboxes", side_effect=RuntimeError("shadow scan boom")),
+        patch.object(cli, "output", side_effect=lambda d: buf_b_shadow.write(json.dumps(d))),
+    ):
+        cli.cmd_shadow_compare(
+            SimpleNamespace(period="AM", date=today_hkt, mail_proxy_stdin=True, compare_input=str(meta_b)),
+            cfg_b,
+        )
+    out_b_shadow = json.loads(buf_b_shadow.getvalue())
+    assert out_b_shadow["shadow_compare"]["ok"] is False
+    assert out_b_shadow["shadow_compare"]["all_green"] is False
+    assert "shadow_scan_failed:RuntimeError" in out_b_shadow["shadow_compare"]["all_green_reasons"]
+
+    # Also test EpochRevokedError inside isolated cmd_shadow_compare
     buf_c = StringIO()
     exec_c = str(uuid.uuid4())
     fake_proxy_c = create_autospec(fmi.FeishuMailProxyClient, instance=True)
@@ -6605,28 +6674,17 @@ async def test_r2_shadow_modes_owner_disconnect_and_scan_failures_never_block_pr
     fake_proxy_c.ingest_backend = "shadow_compare"
     fake_proxy_c.execution_id = exec_c
     fake_proxy_c.check_epoch.side_effect = fmi.EpochRevokedError("revoked")
-    gmail_c = {
-        "id": "gmail-prod-scan-err-2",
-        "from": "analyst@gs.com",
-        "subject": "AM Gmail Note Despite Shadow Scan Crash",
-        "date": today_hkt,
-        "body": "GMAIL_BODY_SURVIVES_SHADOW_SCAN_CRASH",
-        "_mime_payload": {"payload": {"headers": [{"name": "Message-ID", "value": "<scan-err-2@gs.com>"}]}},
-    }
     with (
         patch.object(sys, "stdin", StringIO(json.dumps({**fake_proxy_desc, "execution_id": exec_c}) + "\n")),
         patch.object(cli, "JSON_MODE", True),
         patch.object(fmi, "FeishuMailProxyClient", return_value=fake_proxy_c),
         patch.object(cli, "_run_feishu_shadow_mailboxes", side_effect=fmi.EpochRevokedError("mid-scan revoked")),
-        patch.object(cli, "fetch_new_emails", create_autospec(cli.fetch_new_emails, return_value=[gmail_c])),
-        patch.object(cli, "label_emails", create_autospec(cli.label_emails, return_value=None)),
-        patch.object(cli, "index_raw_emails", create_autospec(cli.index_raw_emails, return_value=1)),
-        patch.object(cli, "queue_email_images", create_autospec(cli.queue_email_images, return_value=None)),
-        patch.object(cli, "process_image_queue", create_autospec(cli.process_image_queue, return_value={"status": "done"})),
-        patch.object(cli, "ingest_funda_emails", create_autospec(cli.ingest_funda_emails, return_value={"received": 0, "status": "ok"})),
         patch.object(cli, "output", side_effect=lambda d: buf_c.write(json.dumps(d))),
     ):
-        cli.cmd_digest(SimpleNamespace(period="PM", mail_proxy_stdin=True), cfg_b)
+        cli.cmd_shadow_compare(
+            SimpleNamespace(period="PM", date=today_hkt, mail_proxy_stdin=True, compare_input=str(meta_b)),
+            cfg_b,
+        )
 
     out_c = json.loads(buf_c.getvalue())
     assert out_c["ok"] is True
@@ -7742,6 +7800,87 @@ async def test_r3_legacy_gws_matches_main_branch_call_sequence_and_output(
     assert head_out == base_out
     assert head_snap == base_snap
 
+    # --- 4. Real image queue processing parity (Codex line 12): NO `paused` field in legacy_gws
+    #     and leftover Feishu image queue jobs are NEVER read or modified in legacy_gws! ---
+    img_base_mod = _load_git_ref_module(
+        base_ref, "scripts/dalton/research_runtime/scripts/research_image_ingest.py", base_dir, "img_ingest_base_r3"
+    )
+    img_head_mod = _load_module("test_img_ingest_head", RUNTIME_SCRIPTS_DIR / "research_image_ingest.py")
+    import research_images as _rimg
+    import numpy as _np
+
+    def _run_real_image_parity(cli_mod: Any, img_mod: Any, label: str, *, plant_feishu_job: bool = False) -> tuple[dict[str, Any], Path | None]:
+        home = tmp_path / f"cli_img_{label}"
+        out_dir = home / "skills" / "market-digest" / "output"
+        out_dir.mkdir(parents=True)
+        cli_mod.DATA_ROOT = home
+        cli_mod.WORKSPACE = home
+        cli_mod.DB_PATH = home / "skills" / "market-digest" / "vectors.db"
+        cli_mod.DIGEST_OUTPUT_DIR = out_dir
+        store = _rimg.ImageStore(home)
+        store.embed = create_autospec(store.embed, side_effect=lambda *_a, **_kw: _np.ones(_rimg.DIMS, dtype=_np.float32))
+        feishu_job_path: Path | None = None
+        if plant_feishu_job:
+            enq_f = _rimg.enqueue(
+                "sales-notes",
+                "feishu:user:leftover-1",
+                "feishu",
+                {
+                    "mime_payload": {"payload": {"mimeType": "text/plain", "headers": [], "body": {}}},
+                    "mailbox_key": "user",
+                    "feishu_message_id": "leftover-1",
+                    "attachments": [{"id": "att-leftover", "filename": "x.png", "mime_type": "image/png", "cid": ""}],
+                },
+                {"title": "Leftover Feishu", "date": today_hkt, "original_source": "gs@gs.com"},
+                root=home,
+            )
+            feishu_job_path = home / "state" / "research-images" / "queue" / f"{enq_f['job']}.json"
+
+        def _inproc_drain(source: str | None = None, **kw: Any) -> dict[str, Any]:
+            if kw.get("legacy_gmail_only"):
+                return img_mod.process(store, source=source, legacy_gmail_only=True)
+            return img_mod.process(store, source=source)
+
+        helper_stub = SimpleNamespace(
+            drain=_inproc_drain,
+            atomic_json=_rimg.atomic_json,
+            enqueue=_rimg.enqueue,
+        )
+        cfg_img = {
+            "gmail": {"label_id": "LBL_PROCESSED"},
+            "email_sources": {"domains": ["gs.com"], "priority_senders": []},
+            "embedding": {"model": "gemini-embedding-2-preview"},
+            "_fetch_coverage": {"more_unfetched": False, "pages": 1, "listed": 0},
+        }
+        buf_img = StringIO()
+        with (
+            patch.object(cli_mod, "JSON_MODE", True),
+            patch.object(cli_mod, "image_helpers", return_value=helper_stub),
+            patch.object(cli_mod, "fetch_new_emails", create_autospec(cli_mod.fetch_new_emails, return_value=[])),
+            patch.object(cli_mod, "ingest_funda_emails", create_autospec(cli_mod.ingest_funda_emails, return_value={"received": 0, "status": "ok"})),
+            patch.object(cli_mod, "output", side_effect=lambda d: buf_img.write(json.dumps(d))),
+        ):
+            cli_mod.cmd_digest(SimpleNamespace(period="AM", mail_proxy_stdin=False), cfg_img)
+        return json.loads(buf_img.getvalue()), feishu_job_path
+
+    base_img_out, _ = _run_real_image_parity(cli_base, img_base_mod, "base_empty")
+    head_img_out, _ = _run_real_image_parity(cli_head, img_head_mod, "head_empty")
+    assert head_img_out == base_img_out
+    assert "paused" not in head_img_out["image_ingestion"]["sources"]["sales-notes"]
+    assert "paused" not in head_img_out["image_ingestion"]["sources"]["funda-ai"]
+
+    # With a leftover Feishu job in queue/, legacy_gws MUST NOT read/modify it and output stays identical to main!
+    head_leftover_out, leftover_path = _run_real_image_parity(
+        cli_head, img_head_mod, "head_with_leftover_feishu", plant_feishu_job=True
+    )
+    assert leftover_path is not None and leftover_path.is_file()
+    leftover_doc = json.loads(leftover_path.read_text(encoding="utf-8"))
+    assert leftover_doc["attempts"] == 0
+    assert leftover_doc["results"] == {}
+    assert leftover_doc["status"] == "queued"
+    assert head_leftover_out == base_img_out
+    assert "paused" not in head_leftover_out["image_ingestion"]["sources"]["sales-notes"]
+
 
 @pytest.mark.asyncio
 async def test_r3_shadow_modes_gmail_first_deadline_and_persisted_failure_state(
@@ -7785,18 +7924,23 @@ async def test_r3_shadow_modes_gmail_first_deadline_and_persisted_failure_state(
     assert cli._feishu_shadow_scan_timeout_seconds({}) == 120.0
     assert cli._feishu_shadow_scan_timeout_seconds({"feishu_mail": {"shadow_scan_timeout_seconds": 45}}) == 45.0
 
-    # 2. Verify market_digest_tools.py skips reuse_only in shadow_compare & shadow_compare_user_only
+    # 2. Verify market_digest_tools.py skips reuse_only AND calls Gmail prepare BEFORE Feishu token
+    #    acquisition in both shadow_compare & shadow_compare_user_only!
     owner_id = str(uuid.uuid4())
     monkeypatch.setenv("DALTON_MARKET_DIGEST_OWNER_ID", owner_id)
     for backend_name in ("shadow_compare", "shadow_compare_user_only"):
         monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", backend_name)
         exec_id = str(uuid.uuid4())
         ident = _sample_owner_identity(owner_id, exec_id)
-        posted_bodies: list[dict[str, Any]] = []
+        posted_calls: list[tuple[str, dict[str, Any]]] = []
+        call_order: list[str] = []
 
         async def _fake_post(path: str, body: Mapping[str, Any], timeout: float) -> tuple[int, dict[str, Any]]:
-            _ = (path, timeout)
-            posted_bodies.append(dict(body))
+            _ = timeout
+            call_order.append(f"post:{path}")
+            posted_calls.append((path, dict(body)))
+            if path == "/internal/market-digest/shadow-compare":
+                return 200, {"ok": True, "shadow_compare": {"ok": False, "failed": True}}
             return 200, {
                 "ok": True,
                 "usable": True,
@@ -7810,6 +7954,11 @@ async def test_r3_shadow_modes_gmail_first_deadline_and_persisted_failure_state(
                 "hashes": {"input_sha256": "d" * 64},
             }
 
+        async def _fail_bundle(*a: Any, **kw: Any) -> Any:
+            _ = (a, kw)
+            call_order.append("build_mail_bundle")
+            raise md_mail.MailExchangeError("owner_disconnected", "Disconnected")
+
         tool_fn = md_tools.create_market_digest_tools()[0]
         with (
             patch.object(md_tools, "_server_identity", create_autospec(md_tools._server_identity, return_value=ident)),
@@ -7822,22 +7971,27 @@ async def test_r3_shadow_modes_gmail_first_deadline_and_persisted_failure_state(
             patch.object(
                 md_tools,
                 "build_market_digest_mail_bundle",
-                create_autospec(
-                    md_tools.build_market_digest_mail_bundle,
-                    side_effect=md_mail.MailExchangeError("owner_disconnected", "Disconnected"),
-                ),
+                create_autospec(md_tools.build_market_digest_mail_bundle, side_effect=_fail_bundle),
             ),
             patch.object(md_tools, "_post_json", create_autospec(md_tools._post_json, side_effect=_fake_post)),
         ):
             res_raw = await tool_fn.ainvoke({"period": "AM", "action": "prepare"}, config={"configurable": {}})
         assert json.loads(res_raw)["ok"] is True
-        assert len(posted_bodies) == 1
-        assert "reuse_only" not in posted_bodies[0]
-        assert posted_bodies[0]["shadow_failure"]["ingest_backend"] == backend_name
+        # Strict order: Gmail prepare FIRST -> Feishu token acquisition SECOND -> isolated shadow-compare THIRD!
+        assert call_order == [
+            "post:/internal/market-digest/prepare",
+            "build_mail_bundle",
+            "post:/internal/market-digest/shadow-compare",
+        ]
+        assert len(posted_calls) == 2
+        assert "reuse_only" not in posted_calls[0][1]
+        assert posted_calls[0][1]["shadow_backend"] == backend_name
+        assert posted_calls[1][1]["shadow_failure"]["ingest_backend"] == backend_name
 
-    # 3. Verify Gmail formal snapshot is written BEFORE shadow scan runs AND expired page-token
-    #    retries count toward the configurable shadow scan deadline -> `shadow_scan_timeout`!
+    # 3. Verify Gmail formal `cmd_digest` outputs & finishes BEFORE isolated `cmd_shadow_compare` runs,
+    #    AND expired page-token retries count toward the configurable shadow scan deadline -> `shadow_scan_timeout`!
     formal_snap = cli.DIGEST_OUTPUT_DIR / f"digest_{today_hkt}_AM.json"
+    meta_timeout_path = tmp_path / "meta_timeout.json"
     gmail_item = {
         "id": "gmail-before-shadow-1",
         "from": "analyst@gs.com",
@@ -7857,7 +8011,6 @@ async def test_r3_shadow_modes_gmail_first_deadline_and_persisted_failure_state(
 
     def _expired_token_slow(*a: Any, **kw: Any) -> dict[str, Any]:
         nonlocal formal_snapshot_existed_before_shadow
-        # Assert formal Gmail snapshot is ALREADY finalized on disk before first Feishu call!
         if formal_snap.is_file():
             doc_now = json.loads(formal_snap.read_text(encoding="utf-8"))
             if [e["id"] for e in doc_now.get("emails", [])] == ["gmail-before-shadow-1"] and "image_ingestion" in doc_now:
@@ -7886,9 +8039,7 @@ async def test_r3_shadow_modes_gmail_first_deadline_and_persisted_failure_state(
     buf_t = StringIO()
     labeled_t: list[str] = []
     with (
-        patch.object(sys, "stdin", StringIO(json.dumps(desc) + "\n")),
         patch.object(cli, "JSON_MODE", True),
-        patch.object(fmi, "FeishuMailProxyClient", return_value=fake_proxy),
         patch.object(cli, "fetch_new_emails", create_autospec(cli.fetch_new_emails, return_value=[gmail_item])),
         patch.object(cli, "label_emails", create_autospec(cli.label_emails, side_effect=lambda ids, _l: labeled_t.extend(ids))),
         patch.object(cli, "index_raw_emails", create_autospec(cli.index_raw_emails, return_value=1)),
@@ -7897,19 +8048,38 @@ async def test_r3_shadow_modes_gmail_first_deadline_and_persisted_failure_state(
         patch.object(cli, "ingest_funda_emails", create_autospec(cli.ingest_funda_emails, return_value={"received": 0, "status": "ok"})),
         patch.object(cli, "output", side_effect=lambda d: buf_t.write(json.dumps(d))),
     ):
-        cli.cmd_digest(SimpleNamespace(period="AM", mail_proxy_stdin=True), cfg_timeout)
+        cli.cmd_digest(
+            SimpleNamespace(period="AM", mail_proxy_stdin=False, shadow_compare_out=str(meta_timeout_path)),
+            cfg_timeout,
+        )
 
     out_t = json.loads(buf_t.getvalue())
-    assert formal_snapshot_existed_before_shadow is True
     assert out_t["ok"] is True
     assert out_t["status"] == "emails_fetched"
     assert labeled_t == ["gmail-before-shadow-1"]
-    assert out_t["shadow_compare"]["ok"] is False
-    assert out_t["shadow_compare"]["all_green"] is False
-    assert out_t["shadow_compare"]["shadow_error"] == "shadow_scan_timeout"
-    assert "shadow_scan_timeout" in out_t["shadow_compare"]["all_green_reasons"]
-    # Shadow mode NEVER creates or writes ingested_mail_dedupe or mail_commit!
+    assert "shadow_compare" not in out_t
+
+    buf_t_shadow = StringIO()
+    with (
+        patch.object(sys, "stdin", StringIO(json.dumps(desc) + "\n")),
+        patch.object(cli, "JSON_MODE", True),
+        patch.object(fmi, "FeishuMailProxyClient", return_value=fake_proxy),
+        patch.object(cli, "output", side_effect=lambda d: buf_t_shadow.write(json.dumps(d))),
+    ):
+        cli.cmd_shadow_compare(
+            SimpleNamespace(period="AM", date=today_hkt, mail_proxy_stdin=True, compare_input=str(meta_timeout_path)),
+            cfg_timeout,
+        )
+
+    out_t_shadow = json.loads(buf_t_shadow.getvalue())
+    assert formal_snapshot_existed_before_shadow is True
+    assert out_t_shadow["shadow_compare"]["ok"] is False
+    assert out_t_shadow["shadow_compare"]["all_green"] is False
+    assert out_t_shadow["shadow_compare"]["shadow_error"] == "shadow_scan_timeout"
+    assert "shadow_scan_timeout" in out_t_shadow["shadow_compare"]["all_green_reasons"]
+    # Shadow mode NEVER creates or writes ingested_mail_dedupe or mail_commit or shadow sqlite!
     assert not cli.DB_PATH.exists()
+    assert not fmi.shadow_ledger_path(tmp_path).exists()
     assert "mail_commit" not in json.loads(formal_snap.read_text(encoding="utf-8"))
 
     # 3b. Slow per-message `get_message` also respects the overall shadow scan deadline -> `shadow_scan_timeout`!
@@ -7995,6 +8165,34 @@ async def test_r3_shadow_modes_gmail_first_deadline_and_persisted_failure_state(
         _ = (env, timeout_seconds, stdout_limit_bytes, stderr_limit_bytes, input_bytes)
         if on_spawn:
             on_spawn(999993)
+        if "market_digest_cli.py" in argv[1] and "shadow-compare" in argv:
+            return mdi.ChildResult(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "date": "2026-11-29",
+                        "period": "AM",
+                        "shadow_compare": {
+                            "ok": False,
+                            "all_green": False,
+                            "shadow_error": "shadow_scan_failed:RuntimeError",
+                            "all_green_reasons": [
+                                "shadow_scan_failed:RuntimeError",
+                                "shadow_report_write_failed:PermissionError",
+                            ],
+                            "report_written": False,
+                            "report_write_error": "shadow_report_write_failed:PermissionError",
+                        },
+                    }
+                ),
+                stdout_truncated=False,
+                stderr_byte_count=0,
+                stderr_truncated=False,
+                timed_out=False,
+                pid=999995,
+                still_running=False,
+            )
         if "market_digest_cli.py" in argv[1]:
             snap = digest_out / "digest_2026-11-29_AM.json"
             snap.write_text(
@@ -8019,17 +8217,6 @@ async def test_r3_shadow_modes_gmail_first_deadline_and_persisted_failure_state(
                         "period": "AM",
                         "count": 1,
                         "output_file": str(snap),
-                        "shadow_compare": {
-                            "ok": False,
-                            "all_green": False,
-                            "shadow_error": "shadow_scan_failed:RuntimeError",
-                            "all_green_reasons": [
-                                "shadow_scan_failed:RuntimeError",
-                                "shadow_report_write_failed:PermissionError",
-                            ],
-                            "report_written": False,
-                            "report_write_error": "shadow_report_write_failed:PermissionError",
-                        },
                     }
                 ),
                 stdout_truncated=False,
@@ -8447,3 +8634,830 @@ def test_r3_feishu_mode_rejected_candidate_rolls_back_dedupe_and_mismatched_cand
     assert mdi._recover_committed_candidate_for_date(prep_cfg, "2026-11-29", "PM") is False
     assert not pm_formal.exists()
     vec_conn.close()
+
+
+@pytest.mark.asyncio
+async def test_r4_shadow_separate_process_no_new_emails_tmtb_unaffected_and_token_after_gmail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 (Codex line 7, highest priority):
+    1. In both `shadow_compare` and `shadow_compare_user_only`, formal Gmail digest + TMTB run
+       FIRST in their own subprocess (NO `--mail-proxy-stdin`, NO Feishu token beforehand).
+    2. Even when Gmail returns `no_new_emails` (no formal snapshot file on disk) and the
+       independent shadow subprocess times out (`timed_out=True`), formal Gmail (`no_new_emails`)
+       and TMTB STILL complete and return `ok=True, usable=True, preparation_status='ready'`,
+       while shadow timeout is recorded in `attempt['shadow_compare']` and disk report.
+    3. Feishu token acquisition (`build_market_digest_mail_bundle`) happens strictly AFTER the
+       formal Gmail prepare request has completed.
+    """
+    from datetime import timezone as _tz
+    from src.dalton.tools import market_digest_tools as md_tools
+
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+
+    owner_id = str(uuid.uuid4())
+    monkeypatch.setenv("DALTON_MARKET_DIGEST_OWNER_ID", owner_id)
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "adm-secret-r4")
+
+    mdi = _load_module("test_mdi_r4_sep", SCRIPTS_DIR / "market_digest_inputs.py")
+    bridge_mod = _load_module("test_bridge_r4_sep", SCRIPTS_DIR / "researchdata_bridge.py")
+    fmi = _load_module("test_fmi_r4_sep", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+
+    hkt = _tz(timedelta(hours=8))
+    now_hkt = datetime(2026, 11, 29, 9, 15, tzinfo=hkt)
+    today_hkt = now_hkt.strftime("%Y-%m-%d")
+
+    for shadow_backend in ("shadow_compare", "shadow_compare_user_only"):
+        monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", shadow_backend)
+        root = tmp_path / f"sep_{shadow_backend}"
+        skill_dir = root / "skills" / "market-digest"
+        (skill_dir / "scripts").mkdir(parents=True)
+        (skill_dir / "scripts" / "market_digest_cli.py").write_text("# stub\n", encoding="utf-8")
+        digest_out = skill_dir / "output"
+        digest_out.mkdir(parents=True)
+        tmtb_out = root / "tmtb_out"
+        tmtb_out.mkdir(parents=True)
+        tmtb_script = root / "tmtb.py"
+        tmtb_script.write_text("# stub\n", encoding="utf-8")
+        monkeypatch.setenv("DALTON_RESEARCH_HOME", str(root))
+
+        prep_cfg = mdi.PrepareConfig(
+            state_root=root / "state",
+            skill_dir=skill_dir,
+            tmtb_script=tmtb_script,
+            digest_output_dir=digest_out,
+            tmtb_output_dir=tmtb_out,
+            python_executable=Path(sys.executable),
+            repo_root=REPO_ROOT,
+        )
+        exec_id = str(uuid.uuid4())
+        timeline: list[str] = []
+        shadow_timeouts_seen: list[float] = []
+
+        def _sep_runner(
+            argv: list[str],
+            *,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            stdout_limit_bytes: int,
+            stderr_limit_bytes: int,
+            on_spawn: Any = None,
+            input_bytes: bytes | None = None,
+        ) -> Any:
+            _ = (env, stdout_limit_bytes, stderr_limit_bytes)
+            if "market_digest_cli.py" in argv[1] and "shadow-compare" in argv:
+                timeline.append("shadow_subprocess")
+                shadow_timeouts_seen.append(timeout_seconds)
+                assert "--mail-proxy-stdin" in argv
+                assert input_bytes is not None
+                # Simulate shadow scan/epoch check exhausting its independent deadline!
+                return mdi.ChildResult(
+                    returncode=None,
+                    stdout="",
+                    stdout_truncated=False,
+                    stderr_byte_count=0,
+                    stderr_truncated=False,
+                    timed_out=True,
+                    pid=70003,
+                    still_running=False,
+                )
+            if "market_digest_cli.py" in argv[1]:
+                timeline.append("gmail_formal_subprocess")
+                assert "--mail-proxy-stdin" not in argv
+                assert input_bytes is None
+                if on_spawn:
+                    on_spawn(70001)
+                # Empty batch (`no_new_emails`) — NO formal digest JSON file written!
+                return mdi.ChildResult(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "status": "no_new_emails",
+                            "date": today_hkt,
+                            "period": "AM",
+                            "count": 0,
+                            "mail_fetch": {"more_unfetched": False, "pages": 1, "listed": 0},
+                        }
+                    ),
+                    stdout_truncated=False,
+                    stderr_byte_count=0,
+                    stderr_truncated=False,
+                    timed_out=False,
+                    pid=70001,
+                    still_running=False,
+                )
+            timeline.append("tmtb_subprocess")
+            if on_spawn:
+                on_spawn(70002)
+            t_snap = tmtb_out / f"tmtb_{today_hkt}_AM.json"
+            t_snap.write_text(
+                json.dumps({"ok": True, "status": "no_new_docs", "date": today_hkt, "period": "AM", "docs": [], "pending_snippets": []}),
+                encoding="utf-8",
+            )
+            return mdi.ChildResult(
+                returncode=0,
+                stdout=json.dumps({"ok": True, "status": "no_new_docs", "date": today_hkt, "period": "AM", "output_file": str(t_snap)}),
+                stdout_truncated=False,
+                stderr_byte_count=0,
+                stderr_truncated=False,
+                timed_out=False,
+                pid=70002,
+                still_running=False,
+            )
+
+        cfg_stub = SimpleNamespace(
+            market_digest_state_root=prep_cfg.state_root,
+            market_digest_prepare_config=root / "prep.json",
+            backend_internal_url="http://127.0.0.1:8000",
+            admin_token="adm-secret-r4",
+        )
+        server_obj = object.__new__(bridge_mod.ResearchDataBridge)
+        server_obj.cfg = cfg_stub
+        fake_uds = SimpleNamespace(is_revoked=False, stop=lambda: None)
+
+        def _bridge_prep(loaded_cfg: Any, per: str, eid: str, **kw: Any) -> dict[str, Any]:
+            return mdi.prepare_execution_inputs(loaded_cfg, per, eid, now=now_hkt, runner=_sep_runner, env_builder=lambda *a, **k: {}, **kw)
+
+        def _bridge_shadow(loaded_cfg: Any, per: str, eid: str, **kw: Any) -> dict[str, Any]:
+            with patch.object(
+                mdi,
+                "_start_mail_uds_proxy",
+                create_autospec(mdi._start_mail_uds_proxy, return_value=(fake_uds, b'{"uds_socket_path":"/tmp/sh.sock"}\n')),
+            ):
+                return mdi.run_shadow_compare_inputs(loaded_cfg, per, eid, now=now_hkt, runner=_sep_runner, env_builder=lambda *a, **k: {}, **kw)
+
+        async def _post_bridge(path: str, body: Mapping[str, Any], timeout: float) -> tuple[int, dict[str, Any] | None]:
+            _ = timeout
+            with (
+                patch.object(bridge_mod, "_load_market_digest_prepare_config", create_autospec(bridge_mod._load_market_digest_prepare_config, return_value=prep_cfg)),
+                patch.object(bridge_mod, "_call_prepare_execution_inputs", create_autospec(bridge_mod._call_prepare_execution_inputs, side_effect=_bridge_prep)),
+                patch.object(bridge_mod, "_call_run_shadow_compare_inputs", create_autospec(bridge_mod._call_run_shadow_compare_inputs, side_effect=_bridge_shadow)),
+            ):
+                if path == "/internal/market-digest/prepare":
+                    return await server_obj.handle_market_digest_prepare(dict(body))
+                return await server_obj.handle_market_digest_shadow_compare(dict(body))
+
+        async def _build_shadow_bundle(*a: Any, **kw: Any) -> dict[str, Any]:
+            _ = (a, kw)
+            timeline.append("acquire_feishu_token")
+            return {
+                "mode": "user_only" if shadow_backend == "shadow_compare_user_only" else "dual_feishu",
+                "run_mode": "shadow",
+                "production_source": "legacy_gws",
+                "shadow_source": "user_only" if shadow_backend == "shadow_compare_user_only" else "dual_feishu",
+                "ingest_backend": shadow_backend,
+                "mail_exchange_handle": "h.s",
+                "user_mailbox": {"access_token": "u", "expires_at": int(now_hkt.timestamp()) + 3600, "mailbox_id": "me", "auth_epoch": 1, "token_generation": 1, "provider_account_id": "ou_1"},
+                "public_mailbox": (
+                    None
+                    if shadow_backend == "shadow_compare_user_only"
+                    else {"tenant_access_token": "t", "expires_at": int(now_hkt.timestamp()) + 3600, "mailbox_id": "pub@x.com"}
+                ),
+            }
+
+        tool_obj = md_tools.create_market_digest_tools()[0]
+        ident = _sample_owner_identity(owner_id, exec_id)
+        with (
+            patch.object(md_tools, "_server_identity", create_autospec(md_tools._server_identity, return_value=ident)),
+            patch.object(md_tools, "is_internal_or_admin", create_autospec(md_tools.is_internal_or_admin, return_value=True)),
+            patch.object(md_tools, "authorize_market_digest_execution", create_autospec(md_tools.authorize_market_digest_execution, return_value={"ok": True})),
+            patch.object(md_tools, "build_market_digest_mail_bundle", create_autospec(md_tools.build_market_digest_mail_bundle, side_effect=_build_shadow_bundle)),
+            patch.object(md_tools, "_post_json", create_autospec(md_tools._post_json, side_effect=_post_bridge)),
+        ):
+            res = json.loads(await tool_obj.ainvoke({"period": "AM", "action": "prepare"}, config={"configurable": {}}))
+
+        # Formal Gmail (`no_new_emails`) + TMTB SUCCEEDED completely despite shadow subprocess timeout!
+        assert res["ok"] is True
+        assert res["usable"] is True
+        assert res["preparation_status"] == "ready"
+        assert res["digest_outcome"] == "no_new_emails"
+        assert res["tmtb_invoked"] is True
+        # Strict execution order: Gmail formal -> TMTB -> Feishu token -> isolated shadow subprocess!
+        assert timeline == [
+            "gmail_formal_subprocess",
+            "tmtb_subprocess",
+            "acquire_feishu_token",
+            "shadow_subprocess",
+        ]
+        # Independent shadow subprocess timeout (150s default, NOT 900s formal timeout)
+        assert shadow_timeouts_seen == [mdi.DEFAULT_SHADOW_SUBPROCESS_TIMEOUT_SECONDS]
+        # Shadow timeout persisted on attempt + disk report
+        st = mdi.status_inputs(prep_cfg.state_root, "AM", date=today_hkt)
+        assert st["shadow_compare"]["failed"] is True
+        assert st["shadow_compare"]["reason"] == "shadow_scan_timeout"
+        assert st["shadow_compare"]["report_written"] is True
+        rep_p = fmi.mail_ingest_state_dir(root) / "shadow_reports" / f"shadow_{today_hkt}_AM_{exec_id}.json"
+        assert rep_p.is_file()
+        assert json.loads(rep_p.read_text(encoding="utf-8"))["shadow_error"] == "shadow_scan_timeout"
+
+
+def test_r4_gmail_modes_ignore_incomplete_feishu_attempt_without_touching_candidates_or_vectors_db(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R4 (Codex line 8):
+    When an incomplete Feishu production attempt exists for the current shift alongside a
+    committed Feishu candidate snapshot and `vectors.db`, switching to `legacy_gws` or either
+    shadow mode MUST log and ignore the incomplete Feishu attempt: NEVER scanning, promoting,
+    or deleting the Feishu candidate, and NEVER opening `vectors.db`.
+    """
+    from datetime import timezone as _tz
+    import logging as _logging
+    import sqlite3 as _sqlite3
+
+    mdi = _load_module("test_mdi_r4_ignore_feishu", SCRIPTS_DIR / "market_digest_inputs.py")
+    fmi = _load_module("test_fmi_r4_ignore_feishu", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    now_hkt = datetime(2026, 11, 29, 9, 30, tzinfo=_tz(timedelta(hours=8)))
+
+    for label, call_kw in [
+        ("legacy_gws", {}),
+        ("shadow_prepare", {"shadow_backend": "shadow_compare"}),
+        ("shadow_failure", {"shadow_failure": {"ingest_backend": "shadow_compare_user_only", "reason": "shadow_token_failed:disconnected"}}),
+    ]:
+        root = tmp_path / label
+        monkeypatch.setenv("DALTON_RESEARCH_HOME", str(root))
+        skill_dir = root / "skills" / "market-digest"
+        (skill_dir / "scripts").mkdir(parents=True)
+        (skill_dir / "scripts" / "market_digest_cli.py").write_text("# stub\n", encoding="utf-8")
+        digest_out = skill_dir / "output"
+        digest_out.mkdir(parents=True)
+        tmtb_out = root / "tmtb_out"
+        tmtb_out.mkdir(parents=True)
+        tmtb_script = root / "tmtb.py"
+        tmtb_script.write_text("# stub\n", encoding="utf-8")
+
+        # Plant a real vectors.db with a committed Feishu batch + matching candidate snapshot
+        vec_path = skill_dir / "vectors.db"
+        conn = _sqlite3.connect(str(vec_path))
+        fmi.ensure_batch_commit_table(conn)
+        fmi.record_batch_commit(
+            conn,
+            batch_id="feishu-cand-batch-1",
+            ingest_backend="feishu_user_only",
+            date_str="2026-11-29",
+            period="AM",
+            commit=True,
+        )
+        conn.close()
+        cand_file = digest_out / ".digest_2026-11-29_AM.json.candidate.feishu-cand-batch-1.999.tmp"
+        cand_content = json.dumps(
+            {
+                "ok": True,
+                "status": "emails_fetched",
+                "date": "2026-11-29",
+                "period": "AM",
+                "mail_commit": {"ingest_backend": "feishu_user_only", "batch_id": "feishu-cand-batch-1"},
+                "emails": [{"id": "feishu:user:cand-1", "from": "a@gs.com", "body": "CAND"}],
+            }
+        )
+        cand_file.write_text(cand_content, encoding="utf-8")
+
+        cfg = mdi.PrepareConfig(
+            state_root=root / "state",
+            skill_dir=skill_dir,
+            tmtb_script=tmtb_script,
+            digest_output_dir=digest_out,
+            tmtb_output_dir=tmtb_out,
+            python_executable=Path(sys.executable),
+            repo_root=REPO_ROOT,
+        )
+        mdi._mkdir(cfg.state_root)
+        # Seed an incomplete Feishu production attempt (digest_claimed)
+        att = mdi._new_attempt(cfg, "AM", "2026-11-29", now_hkt)
+        att["mail_production_source"] = "feishu_user_only"
+        att["phase"] = "digest_claimed"
+        mdi._persist(cfg.state_root, att)
+
+        def _gmail_runner(argv: list[str], **kw: Any) -> Any:
+            _ = kw
+            if "market_digest_cli.py" in argv[1] and "shadow-compare" in argv:
+                return mdi.ChildResult(
+                    returncode=0,
+                    stdout=json.dumps({"ok": True, "date": "2026-11-29", "period": "AM", "shadow_compare": {"ok": False, "all_green": False, "report_written": True, "shadow_error": "shadow_token_failed:disconnected", "all_green_reasons": ["shadow_token_failed:disconnected"]}}),
+                    stdout_truncated=False,
+                    stderr_byte_count=0,
+                    stderr_truncated=False,
+                    timed_out=False,
+                    pid=71003,
+                    still_running=False,
+                )
+            if "market_digest_cli.py" in argv[1]:
+                snap = digest_out / "digest_2026-11-29_AM.json"
+                snap.write_text(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "status": "emails_fetched",
+                            "date": "2026-11-29",
+                            "period": "AM",
+                            "emails": [{"id": "gmail-fresh-1", "from": "a@gs.com", "body": "GMAIL_FRESH"}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return mdi.ChildResult(
+                    returncode=0,
+                    stdout=json.dumps({"ok": True, "status": "emails_fetched", "date": "2026-11-29", "period": "AM", "count": 1, "output_file": str(snap)}),
+                    stdout_truncated=False,
+                    stderr_byte_count=0,
+                    stderr_truncated=False,
+                    timed_out=False,
+                    pid=71001,
+                    still_running=False,
+                )
+            t_snap = tmtb_out / "tmtb_2026-11-29_AM.json"
+            t_snap.write_text(json.dumps({"ok": True, "docs": [], "date": "2026-11-29", "period": "AM"}), encoding="utf-8")
+            return mdi.ChildResult(
+                returncode=0,
+                stdout=json.dumps({"ok": True, "status": "no_new_docs", "date": "2026-11-29", "period": "AM"}),
+                stdout_truncated=False,
+                stderr_byte_count=0,
+                stderr_truncated=False,
+                timed_out=False,
+                pid=71002,
+                still_running=False,
+            )
+
+        caplog.clear()
+        with (
+            caplog.at_level(_logging.INFO),
+            patch.object(
+                mdi,
+                "_recover_committed_candidates_for_attempt",
+                create_autospec(
+                    mdi._recover_committed_candidates_for_attempt,
+                    side_effect=AssertionError("Gmail mode must never touch Feishu candidate recovery"),
+                ),
+            ),
+            patch.object(
+                mdi,
+                "_batch_commit_info_ro",
+                create_autospec(
+                    mdi._batch_commit_info_ro,
+                    side_effect=AssertionError("Gmail mode must never open vectors.db"),
+                ),
+            ),
+        ):
+            res = mdi.prepare_execution_inputs(
+                cfg,
+                "AM",
+                str(uuid.uuid4()),
+                now=now_hkt,
+                runner=_gmail_runner,
+                env_builder=lambda *a, **k: {},
+                **call_kw,
+            )
+
+        assert res["ok"] is True and res["usable"] is True
+        # Feishu candidate file was NEVER promoted and NEVER deleted!
+        assert cand_file.is_file()
+        assert cand_file.read_text(encoding="utf-8") == cand_content
+        # Logged ignoring the incomplete Feishu attempt!
+        assert any("Ignoring incomplete Feishu-production attempt" in rec.message for rec in caplog.records)
+
+
+def test_r4_batch_exact_rollback_preserves_other_batches_and_failed_cleanup_preserves_candidate_without_relabel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 (Codex lines 9 & 10):
+    1. Batch-exact rollback (Codex line 10): when batch-A (published) owns `gmail-shared-1`
+       and rejected candidate batch-B also listed `gmail-shared-1` + `gmail-b-only`, rolling back
+       batch-B deletes ONLY batch-B's dedupe row and NEVER deletes batch-A's row!
+    2. Rollback failure preserves candidate & blocks relabeling (Codex line 9): when
+       `rollback_candidate_gmail_dedupe` fails with SQLite error, CLI does NOT delete the
+       candidate file, and `_filter_gmail_dedupe` ignores that unpublished batch's dedupe row!
+    3. Atomic replace failure preserves candidate & blocks relabeling (Codex line 9): when
+       `os.replace` raises `OSError` in BOTH CLI and host candidate recovery, the candidate is
+       preserved on disk for next recovery (NOT deleted!), and `_filter_gmail_dedupe` does not
+       relabel its unpublished emails.
+    """
+    import sqlite3 as _sqlite3
+
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+
+    cli = _load_module("test_cli_r4_rollback", MD_CLI_PATH)
+    mdi = _load_module("test_mdi_r4_rollback", SCRIPTS_DIR / "market_digest_inputs.py")
+    cli.DATA_ROOT = tmp_path
+    cli.WORKSPACE = tmp_path
+    cli.DB_PATH = tmp_path / "skills" / "market-digest" / "vectors.db"
+    cli.DIGEST_OUTPUT_DIR = tmp_path / "skills" / "market-digest" / "output"
+    cli.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cli.DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    fmi = cli.feishu_ingest_helpers()
+
+    vec_conn = cli.init_db()
+    # --- 1. Cross-batch isolation (Codex line 10) ---
+    dkey_shared, rfc_shared, sha_shared = fmi.compute_mail_dedupe_key("<shared@gs.com>", "SHARED_BODY")
+    dkey_b, rfc_b, sha_b = fmi.compute_mail_dedupe_key("<b-only@gs.com>", "B_ONLY_BODY")
+    # Batch A (published AM shift) inserted gmail-shared-1
+    fmi.record_ingested_dedupe(
+        vec_conn,
+        dedupe_key=dkey_shared,
+        gmail_email_id="gmail-shared-1",
+        rfc_message_id=rfc_shared,
+        body_sha256=sha_shared,
+        source_channel="legacy_gws",
+        source_msg_id="gmail-shared-1",
+        batch_id="batch-A-published",
+        commit=True,
+    )
+    # Batch B (rejected PM candidate) inserted gmail-b-only
+    fmi.record_ingested_dedupe(
+        vec_conn,
+        dedupe_key=dkey_b,
+        gmail_email_id="gmail-b-only",
+        rfc_message_id=rfc_b,
+        body_sha256=sha_b,
+        source_channel="legacy_gws",
+        source_msg_id="gmail-b-only",
+        batch_id="batch-B-rejected",
+        commit=True,
+    )
+    # Rolling back batch-B even if gmail_email_ids lists gmail-shared-1 MUST NOT delete batch-A's row!
+    deleted = fmi.rollback_candidate_gmail_dedupe(
+        vec_conn,
+        batch_id="batch-B-rejected",
+        gmail_email_ids=["gmail-shared-1", "gmail-b-only"],
+        keep_email_ids=(),
+        commit=True,
+    )
+    assert deleted == 1
+    assert fmi.lookup_ingested_dedupe(vec_conn, rfc_message_id=rfc_shared, body_sha256=sha_shared) is not None
+    assert fmi.lookup_ingested_dedupe(vec_conn, rfc_message_id=rfc_b, body_sha256=sha_b) is None
+
+    # --- 2. CLI rollback failure preserves candidate & blocks premature Gmail relabeling (Codex line 9) ---
+    am_formal = cli.DIGEST_OUTPUT_DIR / "digest_2026-11-29_AM.json"
+    am_formal.write_text(
+        json.dumps({"ok": True, "status": "emails_fetched", "date": "2026-11-29", "period": "AM", "emails": []}),
+        encoding="utf-8",
+    )
+    dkey_fail_rb, rfc_fail_rb, sha_fail_rb = fmi.compute_mail_dedupe_key("<fail-rb@gs.com>", "FAIL_RB_BODY")
+    fmi.record_batch_commit(
+        vec_conn,
+        batch_id="batch-fail-rb",
+        ingest_backend="legacy_gws_plus_feishu_public",
+        date_str="2026-11-29",
+        period="AM",
+        commit=True,
+    )
+    fmi.record_ingested_dedupe(
+        vec_conn,
+        dedupe_key=dkey_fail_rb,
+        gmail_email_id="gmail-fail-rb",
+        rfc_message_id=rfc_fail_rb,
+        body_sha256=sha_fail_rb,
+        source_channel="legacy_gws",
+        source_msg_id="gmail-fail-rb",
+        batch_id="batch-fail-rb",
+        commit=True,
+    )
+    cand_fail_rb = cli.DIGEST_OUTPUT_DIR / ".digest_2026-11-29_AM.json.candidate.batch-fail-rb.101.tmp"
+    cand_fail_rb.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "status": "emails_fetched",
+                "date": "2026-11-29",
+                "period": "AM",
+                "mail_commit": {"ingest_backend": "legacy_gws_plus_feishu_public", "batch_id": "batch-fail-rb"},
+                "emails": [{"id": "gmail-fail-rb", "from": "a@gs.com", "body": "FAIL_RB_BODY"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with patch.object(
+        fmi,
+        "rollback_candidate_gmail_dedupe",
+        create_autospec(fmi.rollback_candidate_gmail_dedupe, side_effect=_sqlite3.OperationalError("database is locked")),
+    ):
+        cli._promote_committed_candidates_for_file(am_formal, [cand_fail_rb], vec_conn, expected_date="2026-11-29", expected_period="AM")
+    # Candidate MUST be preserved after rollback failure!
+    assert cand_fail_rb.is_file()
+    unpub_ids = cli._collect_unpublished_candidate_batch_ids(cli.DIGEST_OUTPUT_DIR)
+    assert "batch-fail-rb" in unpub_ids
+    # Unpublished dedupe row MUST NOT skip or trigger Gmail relabeling!
+    mail_fail_rb = {
+        "id": "gmail-fail-rb",
+        "body": "FAIL_RB_BODY",
+        "_mime_payload": {"payload": {"headers": [{"name": "Message-ID", "value": "<fail-rb@gs.com>"}]}},
+    }
+    kept_rb, relabel_rb = cli._filter_gmail_dedupe([mail_fail_rb], vec_conn, unpublished_batch_ids=unpub_ids)
+    assert [e["id"] for e in kept_rb] == ["gmail-fail-rb"]
+    assert relabel_rb == []
+
+    # --- 3. Atomic replace failure preserves candidate in BOTH CLI and host (Codex line 9) ---
+    pm_formal = cli.DIGEST_OUTPUT_DIR / "digest_2026-11-29_PM.json"
+    assert not pm_formal.exists()
+    dkey_io, rfc_io, sha_io = fmi.compute_mail_dedupe_key("<io-fail@gs.com>", "IO_FAIL_BODY")
+    fmi.record_batch_commit(
+        vec_conn,
+        batch_id="batch-io-fail",
+        ingest_backend="legacy_gws_plus_feishu_public",
+        date_str="2026-11-29",
+        period="PM",
+        commit=True,
+    )
+    fmi.record_ingested_dedupe(
+        vec_conn,
+        dedupe_key=dkey_io,
+        gmail_email_id="gmail-io-fail",
+        rfc_message_id=rfc_io,
+        body_sha256=sha_io,
+        source_channel="legacy_gws",
+        source_msg_id="gmail-io-fail",
+        batch_id="batch-io-fail",
+        commit=True,
+    )
+    cand_io = cli.DIGEST_OUTPUT_DIR / ".digest_2026-11-29_PM.json.candidate.batch-io-fail.202.tmp"
+    cand_io.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "status": "emails_fetched",
+                "date": "2026-11-29",
+                "period": "PM",
+                "mail_commit": {"ingest_backend": "legacy_gws_plus_feishu_public", "batch_id": "batch-io-fail"},
+                "emails": [{"id": "gmail-io-fail", "from": "a@gs.com", "body": "IO_FAIL_BODY"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with patch.object(
+        cli,
+        "_promote_candidate_snapshot",
+        create_autospec(cli._promote_candidate_snapshot, side_effect=OSError("EIO")),
+    ):
+        promoted_cli = cli._promote_committed_candidates_for_file(
+            pm_formal, [cand_io], vec_conn, expected_date="2026-11-29", expected_period="PM"
+        )
+    assert promoted_cli is False
+    assert cand_io.is_file()
+
+    # Host-side recovery ALSO preserves candidate when os.replace raises OSError!
+    prep_cfg = mdi.PrepareConfig(
+        state_root=tmp_path / "host_st_io",
+        skill_dir=tmp_path / "skills" / "market-digest",
+        tmtb_script=tmp_path / "tmtb.py",
+        digest_output_dir=cli.DIGEST_OUTPUT_DIR,
+        tmtb_output_dir=tmp_path / "tmtb_out",
+        python_executable=Path(sys.executable),
+        repo_root=REPO_ROOT,
+    )
+    with patch.object(mdi.os, "replace", side_effect=OSError("EIO")):
+        promoted_host = mdi._recover_committed_candidate_for_date(prep_cfg, "2026-11-29", "PM")
+    assert promoted_host is False
+    assert cand_io.is_file()
+
+    # Unpublished candidate blocks premature Gmail relabeling until next recovery succeeds!
+    unpub_io = cli._collect_unpublished_candidate_batch_ids(cli.DIGEST_OUTPUT_DIR)
+    assert "batch-io-fail" in unpub_io
+    mail_io = {
+        "id": "gmail-io-fail",
+        "body": "IO_FAIL_BODY",
+        "_mime_payload": {"payload": {"headers": [{"name": "Message-ID", "value": "<io-fail@gs.com>"}]}},
+    }
+    kept_io, relabel_io = cli._filter_gmail_dedupe([mail_io], vec_conn, unpublished_batch_ids=unpub_io)
+    assert [e["id"] for e in kept_io] == ["gmail-io-fail"]
+    assert relabel_io == []
+
+    # Subsequent recovery succeeds using the preserved candidate!
+    assert mdi._recover_committed_candidate_for_date(prep_cfg, "2026-11-29", "PM") is True
+    assert pm_formal.is_file()
+    assert not cand_io.exists()
+    vec_conn.close()
+
+
+def test_r4_shadow_in_memory_pagination_resumes_only_from_written_report_and_failed_reads_marks_shift_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 (Codex lines 13 & 14):
+    1. In Gmail-production shadow modes, shadow scan keeps messages & pagination cursors strictly
+       in memory (NEVER creates/writes `feishu_shadow_ledger.sqlite`). If folder 2 fails or report
+       write fails, zero progress is persisted and the next shift resumes from the previous
+       successfully written report's cursor!
+    2. When a single Feishu message raises `RetryableMessageError` (`failed_reads > 0`) while
+       other messages succeed and the report is written, BOTH `shadow_summary` and persisted
+       `attempt['shadow_compare']` record `ok=False, failed=True, reason='shadow_read_failed'`
+       while preserving all collected comparison data in the written report on disk!
+    """
+    from datetime import timezone as _tz
+
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+
+    cli = _load_module("test_cli_r4_shadow_mem", MD_CLI_PATH)
+    mdi = _load_module("test_mdi_r4_shadow_mem", SCRIPTS_DIR / "market_digest_inputs.py")
+    cli.DATA_ROOT = tmp_path
+    cli.WORKSPACE = tmp_path
+    cli.DB_PATH = tmp_path / "skills" / "market-digest" / "vectors.db"
+    cli.DIGEST_OUTPUT_DIR = tmp_path / "skills" / "market-digest" / "output"
+    cli.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cli.DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    fmi = cli.feishu_ingest_helpers()
+
+    t1_ms = int(datetime(2026, 11, 29, 8, 0, tzinfo=UTC).timestamp() * 1000)
+    t2_ms = int(datetime(2026, 11, 29, 9, 0, tzinfo=UTC).timestamp() * 1000)
+    eml_1 = _make_eml_bytes(sender="a@gs.com", subject="Note 1", body_text="BODY_1", message_id="<m1@gs.com>")
+    eml_2 = _make_eml_bytes(sender="a@gs.com", subject="Note 2", body_text="BODY_2", message_id="<m2@gs.com>")
+
+    cfg_2folders = {
+        "email_sources": {"domains": ["gs.com"], "priority_senders": []},
+        "feishu_mail": {"user_folders": ["INBOX", "RESEARCH"], "max_top_pages": 1, "max_backfill_pages": 1},
+    }
+
+    # --- 1a. Folder 1 succeeds with a page token, Folder 2 raises -> ZERO sqlite created & ZERO cursor saved ---
+    proxy_fail_f2 = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy_fail_f2.execution_id = "exec-f2-fail"
+    proxy_fail_f2._deadline_monotonic = None
+
+    def _list_f2_fail(mb: str, *, folder_id: str, page_size: int = 20, page_token: str | None = None) -> dict[str, Any]:
+        _ = (mb, page_size, page_token)
+        if folder_id == "RESEARCH":
+            raise RuntimeError("folder2_boom")
+        return {"items": ["fm-1"], "has_more": True, "page_token": "tok_after_p1"}
+
+    proxy_fail_f2.list_messages.side_effect = _list_f2_fail
+    proxy_fail_f2.get_message.return_value = {"message_id": "fm-1", "internal_date": str(t1_ms), "raw": _make_b64url(eml_1), "attachments": []}
+
+    sum_f2 = cli._finalize_shadow_compare_after_gmail(
+        fmi=fmi,
+        proxy=proxy_fail_f2,
+        shadow_source="user_only",
+        ingest_backend="shadow_compare_user_only",
+        shadow_failure_reason=None,
+        config=cfg_2folders,
+        date_str="2026-11-29",
+        period="AM",
+        prod_compare_items=[],
+        prod_coverage={"more_unfetched": False, "pages": 1, "listed": 0},
+        execution_id="exec-f2-fail",
+    )
+    assert sum_f2["ok"] is False
+    assert sum_f2["shadow_error"] == "shadow_scan_failed:RuntimeError"
+    assert not fmi.shadow_ledger_path(tmp_path).exists()
+    # Loaded cursor state is still empty (failed report did NOT advance starting point)!
+    cursors_after_fail, _ = fmi.load_latest_shadow_scan_state(tmp_path, ingest_backend="shadow_compare_user_only")
+    assert cursors_after_fail == {}
+
+    # --- 1b. Report write failure ALSO leaves zero cursor progress on disk ---
+    proxy_ok_1 = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy_ok_1.execution_id = "exec-write-fail"
+    proxy_ok_1._deadline_monotonic = None
+    proxy_ok_1.list_messages.return_value = {"items": ["fm-1"], "has_more": False, "page_token": ""}
+    proxy_ok_1.get_message.return_value = {"message_id": "fm-1", "internal_date": str(t1_ms), "raw": _make_b64url(eml_1), "attachments": []}
+    cfg_1folder = {
+        "email_sources": {"domains": ["gs.com"], "priority_senders": []},
+        "feishu_mail": {"user_folders": ["INBOX"]},
+    }
+    with patch.object(
+        fmi,
+        "write_shadow_compare_report",
+        create_autospec(fmi.write_shadow_compare_report, side_effect=PermissionError("ro")),
+    ):
+        sum_wf = cli._finalize_shadow_compare_after_gmail(
+            fmi=fmi,
+            proxy=proxy_ok_1,
+            shadow_source="user_only",
+            ingest_backend="shadow_compare_user_only",
+            shadow_failure_reason=None,
+            config=cfg_1folder,
+            date_str="2026-11-29",
+            period="AM",
+            prod_compare_items=[],
+            prod_coverage={"more_unfetched": False, "pages": 1, "listed": 0},
+            execution_id="exec-write-fail",
+        )
+    assert sum_wf["ok"] is False
+    assert sum_wf["report_written"] is False
+    assert not fmi.shadow_ledger_path(tmp_path).exists()
+    cursors_after_wf, _ = fmi.load_latest_shadow_scan_state(tmp_path, ingest_backend="shadow_compare_user_only")
+    assert cursors_after_wf == {}
+
+    # --- 1c. Successful report write persists `shadow_scan_state` and next shift restores cursor from it! ---
+    proxy_ok_1.execution_id = "exec-shift-1-ok"
+    sum_ok1 = cli._finalize_shadow_compare_after_gmail(
+        fmi=fmi,
+        proxy=proxy_ok_1,
+        shadow_source="user_only",
+        ingest_backend="shadow_compare_user_only",
+        shadow_failure_reason=None,
+        config=cfg_1folder,
+        date_str="2026-11-29",
+        period="AM",
+        prod_compare_items=[
+            {
+                "id": "g-1",
+                "source_type": "sales-notes",
+                "rfc_message_id": "m1@gs.com",
+                "body_sha256": fmi.canonical_body_sha256("BODY_1"),
+                "image_count": 0,
+            }
+        ],
+        prod_coverage={"more_unfetched": False, "pages": 1, "listed": 1},
+        execution_id="exec-shift-1-ok",
+    )
+    assert sum_ok1["ok"] is True and sum_ok1["all_green"] is True
+    assert not fmi.shadow_ledger_path(tmp_path).exists()
+    cursors_after_ok, committed_after_ok = fmi.load_latest_shadow_scan_state(
+        tmp_path, ingest_backend="shadow_compare_user_only"
+    )
+    assert ("user", "INBOX") in cursors_after_ok
+    assert cursors_after_ok[("user", "INBOX")]["watermark_internal_date_ms"] >= t1_ms
+    assert "fm-1" in committed_after_ok.get("user", set())
+
+    # --- 2. Per-message RetryableMessageError (`failed_reads > 0`) marks shift FAILED while preserving data (Codex line 14) ---
+    proxy_partial = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy_partial.execution_id = "exec-partial-read"
+    proxy_partial._deadline_monotonic = None
+    proxy_partial.list_messages.return_value = {"items": ["fm-2", "fm-bad"], "has_more": False, "page_token": ""}
+
+    def _get_partial(mb: str, mid: str) -> dict[str, Any]:
+        _ = mb
+        if mid == "fm-bad":
+            raise fmi.RetryableMessageError("transient_500")
+        return {"message_id": "fm-2", "internal_date": str(t2_ms), "raw": _make_b64url(eml_2), "attachments": []}
+
+    proxy_partial.get_message.side_effect = _get_partial
+    sum_partial = cli._finalize_shadow_compare_after_gmail(
+        fmi=fmi,
+        proxy=proxy_partial,
+        shadow_source="user_only",
+        ingest_backend="shadow_compare_user_only",
+        shadow_failure_reason=None,
+        config=cfg_1folder,
+        date_str="2026-11-29",
+        period="PM",
+        prod_compare_items=[
+            {
+                "id": "g-2",
+                "source_type": "sales-notes",
+                "rfc_message_id": "m2@gs.com",
+                "body_sha256": fmi.canonical_body_sha256("BODY_2"),
+                "image_count": 0,
+            }
+        ],
+        prod_coverage={"more_unfetched": False, "pages": 1, "listed": 1},
+        execution_id="exec-partial-read",
+    )
+    assert sum_partial["ok"] is False
+    assert sum_partial["all_green"] is False
+    assert sum_partial["failed_reads"] == 1
+    assert sum_partial["shadow_error"] == "shadow_read_failed"
+    assert "shadow_read_failed" in sum_partial["all_green_reasons"]
+    assert sum_partial["matched_by_rfc"] == 1
+    assert sum_partial["report_written"] is True
+
+    # Host `_record_shadow_shift_outcome` persists failed=True, ok=False, reason='shadow_read_failed'
+    # AND keeps the collected report intact on disk!
+    state_root = tmp_path / "host_partial_state"
+    mdi._mkdir(state_root)
+    prep_cfg = mdi.PrepareConfig(
+        state_root=state_root,
+        skill_dir=tmp_path / "skills" / "market-digest",
+        tmtb_script=tmp_path / "tmtb.py",
+        digest_output_dir=cli.DIGEST_OUTPUT_DIR,
+        tmtb_output_dir=tmp_path / "tmtb_out",
+        python_executable=Path(sys.executable),
+        repo_root=REPO_ROOT,
+    )
+    att = mdi._new_attempt(prep_cfg, "PM", "2026-11-29", datetime(2026, 11, 29, 17, 0, tzinfo=_tz(timedelta(hours=8))))
+    mdi._record_shadow_shift_outcome(
+        prep_cfg,
+        state_root,
+        att,
+        period="PM",
+        exec_ident="exec-partial-read",
+        mail_bundle={"ingest_backend": "shadow_compare_user_only"},
+        eff_shadow_failure=None,
+        parsed_stdout={"ok": True, "shadow_compare": sum_partial},
+        child_timed_out=False,
+    )
+    sc = att["shadow_compare"]
+    assert sc["ok"] is False
+    assert sc["failed"] is True
+    assert sc["all_green"] is False
+    assert sc["reason"] == "shadow_read_failed"
+    assert sc["failed_reads"] == 1
+    assert sc["report_written"] is True
+    # Written report on disk preserves collected match data (NOT overwritten with empty report)!
+    rep_partial = json.loads(
+        (fmi.mail_ingest_state_dir(tmp_path) / "shadow_reports" / "shadow_2026-11-29_PM_exec-partial-read.json").read_text(encoding="utf-8")
+    )
+    assert rep_partial["matched_by_rfc"] == 1
+    assert rep_partial["shadow_total"] == 1
+    assert rep_partial["failed_reads"] == 1
+    assert rep_partial["shadow_failed"] is True
+    assert rep_partial["shadow_error"] == "shadow_read_failed"
