@@ -834,7 +834,7 @@ def test_migrating_deploy_aborts_before_backend_restart_leaves_prod_untouched_an
         with_migration_change=True,
         wait_idle_fail_after_first=True,
     )
-    res = _run_deploy(ctx, tmp_path, args="")
+    res = _run_deploy(ctx, tmp_path, args="--wait-full-idle")
     assert res.returncode != 0
 
     gw_dir = Path(ctx["gw_dir"])
@@ -1152,7 +1152,7 @@ def test_redeploy_after_migrating_wait_idle_abort_or_gateway_rollback_deploys_ga
         with_migration_change=True,
         wait_idle_fail_after_first=True,
     )
-    res_a1 = _run_deploy(ctx_a, case_a, args="")
+    res_a1 = _run_deploy(ctx_a, case_a, args="--wait-full-idle")
     assert res_a1.returncode != 0
     gw_dir_a = Path(ctx_a["gw_dir"])
     assert (gw_dir_a / "dist/index.mjs").read_text() == "v1-bundle\n"
@@ -1362,7 +1362,7 @@ set -uo pipefail
 DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{ctx['wait_idle']}"
-run_deploy_main --reuse-backup-minutes 60
+run_deploy_main --wait-full-idle --reuse-backup-minutes 60
 """
     proc = subprocess.Popen(
         ["bash", "-c", script],
@@ -1906,7 +1906,7 @@ set -uo pipefail
 DALTON_DEPLOY_LIB_ONLY=1
 source "{_DEPLOY_SCRIPT}"
 WAIT_IDLE_SCRIPT="{ctx['wait_idle']}"
-run_deploy_main --reuse-backup-minutes 60
+run_deploy_main --wait-full-idle --reuse-backup-minutes 60
 """
     proc = subprocess.Popen(
         ["bash", "-c", script],
@@ -2063,7 +2063,7 @@ def test_pre_ff_gateway_pending_persists_across_migrating_abort_and_first_time_f
         wait_idle_fail_after_first=True,
     )
     gw_dir2 = Path(ctx2["gw_dir"])
-    res2_abort = _run_deploy(ctx2, case2, args="")
+    res2_abort = _run_deploy(ctx2, case2, args="--wait-full-idle")
     assert res2_abort.returncode != 0
     assert (gw_dir2 / ".deploy-gateway-pending").exists()
     # Even if .deploy-deployed-tree were missing, .deploy-gateway-pending guarantees retry builds gateway

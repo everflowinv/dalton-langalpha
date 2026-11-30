@@ -632,9 +632,9 @@
 
 ---
 
-### 1.7 脚本覆写变量与 D6 合入增量变量归档账本（第 2 批复核定稿，共 202 项）
+### 1.7 脚本覆写变量与 D6 合入增量变量归档账本（第 2 批复核定稿，共 204 项）
 
-针对 §7 复核项 2 与静态对账单测 `tests/unit/dalton/test_deployment_credentials_env_inventory.py` 中的待复核集合，本节完成全仓 `scripts/standalone/*.sh`、`scripts/dalton/ops/**/*.sh`、`src/` 增量代码及插件 `mcp.json` 的逐项清点归档（本节独立列于 §1.6 之后，使基线表 §1.2–§1.5 的 460 项与单测保持一致，开发步骤 2a 将本账本合入静态单测的正式计数断言，全仓合计 662 项）。
+针对 §7 复核项 2 与静态对账单测 `tests/unit/dalton/test_deployment_credentials_env_inventory.py` 中的待复核集合，本节完成全仓 `scripts/standalone/*.sh`、`scripts/dalton/ops/**/*.sh`、`src/` 增量代码及插件 `mcp.json` 的逐项清点归档（本节独立列于 §1.6 之后，使基线表 §1.2–§1.5 的 460 项与单测保持一致，开发步骤 2a 将本账本合入静态单测的正式计数断言，全仓合计 664 项）。
 
 #### 1.7.1 §7 复核项 2 点名脚本变量定类明细
 
@@ -644,10 +644,10 @@
 | `DALTON_GATEWAY_WAIT_TIMEOUT` | `scripts/dalton/ops/prod/deploy_main.sh:35` | 默认 `60`（秒）；Everflow 生产发布脚本切换渠道网关后等待 `/health` 就绪时限 | **C3**（Mac 宿主机守护与灾备脚本） | 仅 Everflow 宿主机发布脚本读取，核心安装隐去 |
 | `DALTON_PG_BACKUP_DIR` | `scripts/dalton/ops/prod/db_offsite.sh:67`、`offsite-backup.env.example:66` | 默认 `${BACKUP_ROOT}/pg`；Everflow 异地灾备外置磁盘的 PostgreSQL 转储目录 | **C3**（Mac 宿主机守护与灾备脚本） | 仅宿主机异地备份脚本读取，核心安装隐去 |
 
-#### 1.7.2 全仓 Shell 脚本参数覆写变量完整归档（共 161 项：A6 20 项 + C3 141 项）
+#### 1.7.2 全仓 Shell 脚本参数覆写变量完整归档（共 163 项：A6 22 项 + C3 141 项）
 
-1. **独立核心安装维护脚本调优覆写项（`scripts/standalone/*.sh`，共 20 项 → 归入 A6）**：
-   - 升级排空与健康探测（`upgrade.sh`）：`DALTON_MIGRATE_DRAIN_TIMEOUT_S`、`DALTON_MIGRATE_DRAIN_EXEC_TIMEOUT_S`、`DALTON_ALEMBIC_QUERY_TIMEOUT_S`、`DALTON_POST_UPGRADE_HEALTH_RETRIES`、`DALTON_POST_UPGRADE_HEALTH_SLEEP_S`、`DALTON_RECOVERY_HEALTH_RETRIES`、`DALTON_RECOVERY_HEALTH_SLEEP_S`；
+1. **独立核心安装维护脚本调优覆写项（`scripts/standalone/*.sh`，共 22 项 → 归入 A6）**：
+   - 升级排空与健康探测（`upgrade.sh`，同时被生产 `deploy_main.sh` 共用）：`DALTON_DRAIN_DEADLINE_MIN`（默认 `15` 分钟，后端排空模式最长等待时限）、`DALTON_DRAIN_POLL_S`（默认 `30` 秒，后端排空状态轮询间隔）、`DALTON_MIGRATE_DRAIN_TIMEOUT_S`、`DALTON_MIGRATE_DRAIN_EXEC_TIMEOUT_S`、`DALTON_ALEMBIC_QUERY_TIMEOUT_S`、`DALTON_POST_UPGRADE_HEALTH_RETRIES`、`DALTON_POST_UPGRADE_HEALTH_SLEEP_S`、`DALTON_RECOVERY_HEALTH_RETRIES`、`DALTON_RECOVERY_HEALTH_SLEEP_S`；
    - 备份恢复与发布锁（`backup.sh`、`restore.sh`、`init.sh`）：`DALTON_BACKUP_LOCK_TIMEOUT_S`、`DALTON_BACKUP_MIRROR_TIMEOUT_S`、`DALTON_BACKUP_PG_DUMP_TIMEOUT_S`、`DALTON_BACKUP_SNAPSHOT_IMPORT_TIMEOUT_S`、`DALTON_PUBLISH_LOCK_FILE`、`DALTON_PUBLISH_LOCK_MISSING_PID_GRACE_S`、`DALTON_PUBLISH_LOCK_WAIT_S`、`DALTON_CHAT_UPLOAD_STORAGE_BUCKET`（桶名兼容回退项）；
    - 迁移前外键一致性校验（`validate_d049_fks.sh`）：`DALTON_ENV_FILE`、`DALTON_FK_VALIDATE_DSN`、`DALTON_FK_VALIDATE_LOCK_TIMEOUT`、`DALTON_PROJECT_NAME`、`DALTON_WORK_DIR`。
 2. **Everflow 宿主机生产发布、切换、回滚、看门狗与异地灾备脚本专属覆写项（`scripts/dalton/ops/**/*.sh` 与 `scripts/dalton/docker_build_backend.sh`，共 141 项 → 归入 C3）**：

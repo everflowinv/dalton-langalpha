@@ -1632,7 +1632,7 @@ def test_bridge_rechecks_backend_idle_after_host_and_bridge_ready_before_restart
         busy_after_bridge=True,
         wait_idle_fail_after_bridge=False,
     )
-    res1 = _run_deploy(ctx1, c1, args=["--bridge"])
+    res1 = _run_deploy(ctx1, c1, args=["--bridge", "--wait-full-idle"])
     assert res1.returncode == 0, res1.stdout + res1.stderr
     assert "work started during research-host/bridge restart; waiting for idle again" in res1.stdout
 
@@ -1654,7 +1654,7 @@ def test_bridge_rechecks_backend_idle_after_host_and_bridge_ready_before_restart
         busy_after_bridge=True,
         wait_idle_fail_after_bridge=True,
     )
-    res2 = _run_deploy(ctx2, c2, args=["--bridge"])
+    res2 = _run_deploy(ctx2, c2, args=["--bridge", "--wait-full-idle"])
     assert res2.returncode != 0
     assert "still busy after research-host/bridge restart: reverting (backend not restarted)" in res2.stdout
     assert subprocess.check_output(["git", "-C", str(ctx2["repo"]), "rev-parse", "HEAD"], text=True).strip() == ctx2["v1"]

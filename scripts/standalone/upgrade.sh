@@ -1921,12 +1921,177 @@ recover_previous_services_after_abort() {
   info "Verifying restored previous services (${STOPPED_SERVICES[*]}) are running and pass their /health endpoints (up to ${health_retries} attempts)..."
   if wait_services_healthy "$health_retries" "$health_sleep" "${STOPPED_SERVICES[@]}"; then
     AUTO_HEALTH_OK=1
+    stop_backend_drain_if_started
     ok "Restored previous services (${STOPPED_SERVICES[*]}) are healthy."
     return 0
   fi
   err "Restored previous services did not pass health check after ${health_retries} attempts (unhealthy/not running: ${LAST_UNHEALTHY_SERVICES:-unknown})."
   return 1
 }
+
+BACKEND_DRAIN_STARTED=0
+
+stop_backend_drain_if_started() {
+  if [[ "${BACKEND_DRAIN_STARTED:-0}" != "1" ]]; then
+    return 0
+  fi
+  BACKEND_DRAIN_STARTED=0
+  local stop_out="" stop_rc=0
+  set +e
+  stop_out="$(compose_cmd exec -T backend /app/.venv/bin/python -m src.server.ops.drain stop 2>&1)"
+  stop_rc=$?
+  set -e
+  if [[ "$stop_rc" -eq 0 ]]; then
+    ok "Backend drain mode cleared."
+  elif [[ "$stop_rc" -ne 3 ]]; then
+    warn "Could not clear backend drain mode automatically (exit ${stop_rc}: ${stop_out:-no output})."
+  fi
+  return 0
+}
+
+drain_backend_before_stop() {
+  local running_svcs=""
+  set +e
+  running_svcs="$(compose_cmd ps --status running --services 2>/dev/null)"
+  set -e
+  if ! grep -qx "backend" <<<"$running_svcs"; then
+    return 0
+  fi
+
+  local deadline_min="${DALTON_DRAIN_DEADLINE_MIN:-15}"
+  local poll_s="${DALTON_DRAIN_POLL_S:-30}"
+  if [[ ! "$deadline_min" =~ ^[1-9][0-9]*$ ]]; then
+    deadline_min=15
+  fi
+  if [[ ! "$poll_s" =~ ^[0-9]+$ ]]; then
+    poll_s=30
+  fi
+
+  local start_out="" start_rc=0
+  set +e
+  start_out="$(compose_cmd exec -T backend /app/.venv/bin/python -m src.server.ops.drain start --deadline-minutes "$deadline_min" --reason "standalone upgrade" --initiator "upgrade.sh" 2>&1)"
+  start_rc=$?
+  set -e
+  if [[ "$start_rc" -eq 0 ]]; then
+    BACKEND_DRAIN_STARTED=1
+    info "Backend drain mode started (deadline=${deadline_min}m, poll=${poll_s}s)..."
+  elif [[ "$start_rc" -eq 3 ]] || grep -q "No module named" <<<"$start_out"; then
+    warn "Backend drain table/module not yet available on running container; continuing without drain wait."
+    return 0
+  else
+    warn "Could not start backend drain mode (exit ${start_rc}); checking status before stopping backend."
+  fi
+
+  local py_bin=""
+  if command -v python3 >/dev/null 2>&1; then
+    py_bin="python3"
+  elif command -v python >/dev/null 2>&1; then
+    py_bin="python"
+  else
+    warn "No host python found to parse backend drain status; continuing with service stop."
+    return 0
+  fi
+
+  local deadline_epoch=$(( $(date +%s) + deadline_min * 60 ))
+  local status_out="" status_rc=0 parsed="" parse_rc=0
+  local summary_line="" item_lines="" line=""
+  local _tag="" idle="0" expired="0" draining="0" rem="-1" conv="0" sub="0" run_auto="0" pend_auto="0"
+  local now_epoch=0 wall_rem=0 display_rem=0 sleep_s=0
+
+  while true; do
+    set +e
+    status_out="$(compose_cmd exec -T backend /app/.venv/bin/python -m src.server.ops.drain status 2>/dev/null)"
+    status_rc=$?
+    set -e
+    if [[ "$status_rc" -ne 0 || -z "$status_out" ]]; then
+      warn "Backend drain status unavailable (exit ${status_rc}); continuing with service stop."
+      return 0
+    fi
+    set +e
+    parsed="$(printf '%s' "$status_out" | "$py_bin" -B -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+req = ("in_progress_conversations", "in_progress_subagents", "running_automations", "pending_automations")
+if not all(k in data for k in req):
+    sys.exit(1)
+conv = int(data["in_progress_conversations"])
+sub = int(data["in_progress_subagents"])
+run_auto = int(data["running_automations"])
+pend_auto = int(data["pending_automations"])
+idle = 1 if (conv == 0 and sub == 0 and run_auto == 0) else 0
+expired = 1 if data.get("expired") else 0
+draining = 1 if data.get("draining") else 0
+rem_raw = data.get("remaining_seconds")
+rem = int(rem_raw) if isinstance(rem_raw, (int, float)) and not isinstance(rem_raw, bool) else -1
+print(f"SUMMARY|{idle}|{expired}|{draining}|{rem}|{conv}|{sub}|{run_auto}|{pend_auto}")
+def clean(val):
+    return str(val if val is not None else "").replace("|", "/").replace("\n", " ").replace("\r", " ").strip()
+for item in data.get("in_progress_items") or []:
+    if isinstance(item, dict):
+        kind = clean(item.get("kind") or "work")
+        user = clean(item.get("user") or "unknown")
+        title = clean(item.get("title") or "(untitled)")
+        started = clean(item.get("started_at") or "unknown")
+        print(f"ITEM|{kind}|{user}|{title}|{started}")
+' 2>/dev/null)"
+    parse_rc=$?
+    set -e
+    if [[ "$parse_rc" -ne 0 || -z "$parsed" ]]; then
+      warn "Backend drain status output non-JSON; continuing with service stop."
+      return 0
+    fi
+
+    summary_line=""
+    item_lines=""
+    while IFS= read -r line; do
+      case "$line" in
+        SUMMARY\|*) summary_line="$line" ;;
+        ITEM\|*) item_lines="${item_lines:+${item_lines}$'\n'}${line}" ;;
+      esac
+    done <<<"$parsed"
+
+    IFS='|' read -r _tag idle expired draining rem conv sub run_auto pend_auto <<<"$summary_line"
+    if [[ "$idle" == "1" ]]; then
+      ok "Backend drain idle (conversations=0, subagents=0, running_automations=0, pending_automations=${pend_auto}); proceeding to stop services."
+      return 0
+    fi
+
+    now_epoch="$(date +%s)"
+    wall_rem=$(( deadline_epoch - now_epoch ))
+    if [[ "$expired" == "1" || ( "$rem" -ge 0 && "$rem" -le 0 ) || "$wall_rem" -le 0 ]]; then
+      warn "Backend drain deadline reached (${deadline_min}m) with in-progress work remaining (conversations=${conv}, subagents=${sub}, running_automations=${run_auto}, pending_automations=${pend_auto}); proceeding with upgrade."
+      if [[ -n "$item_lines" ]]; then
+        local _ikind="" _iuser="" _ititle="" _istart=""
+        while IFS= read -r line; do
+          [[ -n "$line" ]] || continue
+          IFS='|' read -r _tag _ikind _iuser _ititle _istart <<<"$line"
+          warn "  interrupted [${_ikind}] user=${_iuser} title=${_ititle} started_at=${_istart}"
+        done <<<"$item_lines"
+      fi
+      return 0
+    fi
+
+    display_rem="$wall_rem"
+    if [[ "$rem" -gt 0 && "$rem" -lt "$display_rem" ]]; then
+      display_rem="$rem"
+    fi
+    info "Draining backend: conversations=${conv} subagents=${sub} running_automations=${run_auto} pending_automations=${pend_auto} (remaining=${display_rem}s)"
+    sleep_s="$poll_s"
+    if [[ "$sleep_s" -gt "$display_rem" ]]; then
+      sleep_s="$display_rem"
+    fi
+    if [[ "$sleep_s" -gt 0 ]]; then
+      sleep "$sleep_s"
+    fi
+  done
+}
+
+drain_backend_before_stop
 
 info "Stopping application services before database migrations (prevents lock contention on hot tables)..."
 MIG_DB_USER="$(read_env_file_var "$ENV_FILE" "DB_USER" "postgres")"
@@ -2068,6 +2233,7 @@ if [[ "$backend_healthy" -ne 1 ]]; then
   exit 1
 fi
 ok "New backend is healthy."
+stop_backend_drain_if_started
 
 compose_cmd up -d --no-deps --force-recreate crawler
 compose_cmd up -d --no-deps --force-recreate edge

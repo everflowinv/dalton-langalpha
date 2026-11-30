@@ -1023,7 +1023,7 @@ exec "{real_git}" "$@"
     res = _run_deploy(
         ctx,
         tmp_path,
-        args="--reuse-backup-minutes 60",
+        args="--wait-full-idle --reuse-backup-minutes 60",
         dalton_fn=f'echo "read_dalton" >> "{order_log}"; printf "d040"',
         upstream_fn=f'echo "read_upstream" >> "{order_log}"; printf "146"',
     )
@@ -1042,7 +1042,7 @@ exec "{real_git}" "$@"
     res_busy = _run_deploy(
         ctx,
         tmp_path,
-        args="--reuse-backup-minutes 60",
+        args="--wait-full-idle --reuse-backup-minutes 60",
         dalton_fn=f'echo "read_dalton" >> "{order_log}"; printf "d040"',
         upstream_fn=f'echo "read_upstream" >> "{order_log}"; printf "146"',
     )
