@@ -22,6 +22,11 @@ from src.dalton.database.automation_reports import (
     submit_automation_report,
 )
 from src.dalton.notify.card_normalize import normalize_feishu_cards
+from src.dalton.notify.card_validate import (
+    CardValidationError,
+    format_validation_errors_summary,
+    validate_feishu_cards,
+)
 from src.dalton.notify.dispatch import dispatch_automation_report
 
 logger = logging.getLogger(__name__)
@@ -57,6 +62,7 @@ def create_automation_report_tools() -> list[BaseTool]:
         """Submit Schema 2.0 cards or a failure text for this server-started automation, or read that report's delivery progress.
         Only that run can call it. An external member cannot. Reuse one report_run_id for the same report. no, no_change, and no-change store nothing.
         A `text` body is Markdown up to 40000 characters, mutually exclusive with `cards` and `failure_text`, and is delivered as plain text rather than a card.
+        Before saving, submitted cards are checked for card format compliance; if any card is invalid, nothing is saved or sent and the response returns status "card_invalid" with the exact element location and how to fix it—fix the cards and resubmit with the same report_run_id.
 
         Args:
             action: "submit" or "status".
@@ -141,6 +147,17 @@ def create_automation_report_tools() -> list[BaseTool]:
         card_warnings: list[str] = []
         if isinstance(cards, list):
             normalized_cards, card_warnings = normalize_feishu_cards(cards)
+            has_other_body = (
+                (isinstance(failure_text, str) and bool(failure_text.strip()))
+                or (isinstance(text, str) and bool(text.strip()))
+            )
+            if material == "yes" and normalized_cards and not has_other_body:
+                card_errors = validate_feishu_cards(normalized_cards, normalize=False)
+                if card_errors:
+                    return _card_invalid(
+                        report_run_id=report_run_id,
+                        errors=card_errors,
+                    )
         try:
             result = await submit_automation_report(
                 user_id=identity["user_id"],
@@ -249,6 +266,26 @@ def _refuse(action: str, code: str, error: str) -> str:
             "code": code,
             "delivery_confirmed": False,
             "error": error,
+        },
+        ensure_ascii=False,
+    )
+
+
+def _card_invalid(
+    *,
+    report_run_id: str,
+    errors: Sequence[CardValidationError],
+) -> str:
+    return json.dumps(
+        {
+            "ok": False,
+            "action": "submit",
+            "status": "card_invalid",
+            "code": "card_invalid",
+            "delivery_confirmed": False,
+            "report_run_id": report_run_id,
+            "error": format_validation_errors_summary(errors),
+            "errors": [err.to_dict() for err in errors],
         },
         ensure_ascii=False,
     )

@@ -35,6 +35,7 @@ from src.dalton.llm.model_prefs import (
     resolve_dalton_notify_targets,
 )
 from src.dalton.notify.card_normalize import normalize_feishu_card
+from src.dalton.notify.card_validate import log_feishu_card_rejection
 from src.dalton.notify.channel_transport import (
     GATEWAY_DELIVERY_READ_TIMEOUT_S,
     UNCERTAIN_NOTIFY_ERROR_CODES,
@@ -6478,6 +6479,22 @@ async def _dispatch_one_saved_report_target(
                     expected_attempt_count=claimed_attempt,
                 )
             return False
+        if kind == "failed" and channel == "feishu":
+            err_msg = _extract_native_target_error_message(target, transport)
+            if err_msg:
+                raw_payload = row.get("payload_json")
+                report_profile = (
+                    str(raw_payload.get("profile") or "").strip()
+                    if isinstance(raw_payload, Mapping)
+                    else ""
+                )
+                log_feishu_card_rejection(
+                    profile=report_profile,
+                    error_message=err_msg,
+                    error_code=code or "target_failed",
+                    execution_id=execution_id,
+                    target=target,
+                )
         await _mark_saved_report_row(
             marker,
             execution_id,

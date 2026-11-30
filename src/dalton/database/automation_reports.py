@@ -49,6 +49,10 @@ from src.dalton.data_jobs.notification_payloads import (
     split_feishu_card_to_chunks,
 )
 from src.dalton.notify.card_normalize import normalize_feishu_cards
+from src.dalton.notify.card_validate import (
+    format_feishu_rejection_reason,
+    log_feishu_card_rejection,
+)
 from src.dalton.notify.channel_transport import UNCERTAIN_NOTIFY_ERROR_CODES
 from src.server.database.pool import get_db_connection
 
@@ -466,7 +470,13 @@ def failure_alert_text(
             attempt = int(row.get("attempt_count") or 0)
         except (TypeError, ValueError):
             attempt = 0
-        lines.append(f"- {target}: {code} attempt {attempt}")
+        line = f"- {target}: {code} attempt {attempt}"
+        raw_error_message = str(row.get("error_message") or "").strip()
+        if raw_error_message:
+            reason = format_feishu_rejection_reason(raw_error_message)
+            if reason:
+                line = f"{line} ({reason})"
+        lines.append(line)
     return "\n".join(lines)
 
 
@@ -2323,6 +2333,101 @@ def _report_rows_of(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return selected
 
 
+def _canonical_channel_target_address(channel: str, target: str) -> str | None:
+    """Derive ``dalton_channel_deliveries.target_address`` for a report target."""
+    ch = str(channel or "").strip().lower()
+    parts = str(target or "").strip().split(":", 2)
+    if len(parts) != 3 or parts[0].strip().lower() != ch:
+        return None
+    kind = parts[1].strip().lower()
+    ident = parts[2].strip()
+    if not ident:
+        return None
+    if kind in {"chat", "channel"}:
+        return f"{ch}:{ident}"
+    if kind == "user":
+        return f"{ch}:@me"
+    return None
+
+
+async def _enrich_terminal_rows_with_channel_errors(
+    cur: Any,
+    terminal_rows: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Attach persisted ``dalton_channel_deliveries.error_message`` to terminal rows."""
+    from src.dalton.data_jobs.notification_payloads import (
+        DataTaskArtifactError,
+        normalize_run_uuid,
+    )
+
+    enriched: list[dict[str, Any]] = []
+    for row in terminal_rows:
+        copied = dict(row)
+        if str(copied.get("error_message") or "").strip():
+            enriched.append(copied)
+            continue
+        exec_id = str(copied.get("execution_id") or "").strip()
+        channel = str(copied.get("channel") or "").strip().lower()
+        target = str(copied.get("target") or "").strip()
+        if not (exec_id and channel and target):
+            enriched.append(copied)
+            continue
+        try:
+            norm_run_id = normalize_run_uuid(exec_id)
+        except DataTaskArtifactError:
+            enriched.append(copied)
+            continue
+        payload = _payload_dict(copied.get("payload_json"))
+        persisted_keys = payload.get("reconcile_delivery_keys")
+        delivery_keys = (
+            [str(k).strip() for k in persisted_keys if isinstance(k, str) and str(k).strip()]
+            if isinstance(persisted_keys, list)
+            else []
+        )
+        fetched: Any = None
+        if delivery_keys:
+            await cur.execute(
+                """
+                SELECT error_message
+                FROM dalton_channel_deliveries
+                WHERE delivery_key = ANY(%s)
+                  AND kind = 'data_task'
+                  AND run_id = %s
+                  AND status = 'failed'
+                  AND COALESCE(error_message, '') <> ''
+                ORDER BY delivery_key ASC
+                LIMIT 1
+                """,
+                (delivery_keys, norm_run_id),
+            )
+            fetched = await cur.fetchone()
+        else:
+            canonical_target = _canonical_channel_target_address(channel, target)
+            if canonical_target:
+                await cur.execute(
+                    """
+                    SELECT error_message
+                    FROM dalton_channel_deliveries
+                    WHERE kind = 'data_task'
+                      AND run_id = %s
+                      AND platform = %s
+                      AND target_address = %s
+                      AND status = 'failed'
+                      AND COALESCE(error_message, '') <> ''
+                    ORDER BY delivery_key ASC
+                    LIMIT 1
+                    """,
+                    (norm_run_id, channel, canonical_target),
+                )
+                fetched = await cur.fetchone()
+        if isinstance(fetched, Mapping):
+            err_msg = str(fetched.get("error_message") or "").strip()
+            if err_msg:
+                copied["error_message"] = err_msg
+        enriched.append(copied)
+    return enriched
+
+
 async def _ensure_report_failure_alert_locked(
     cur: Any,
     owned: Any,
@@ -2420,10 +2525,11 @@ async def _ensure_report_failure_alert_locked(
             ok=True,
             targets=skipped,
         )
+    enriched_terminal = await _enrich_terminal_rows_with_channel_errors(cur, terminal)
     expected = build_failure_alert_payload(
         report_payload=report_payload,
         execution_id=stored_execution,
-        terminal_rows=terminal,
+        terminal_rows=enriched_terminal,
         failure_targets=alert_targets,
     )
     by_target = {str(row.get("target") or "").strip(): row for row in rows}
@@ -2478,6 +2584,21 @@ async def _ensure_report_failure_alert_locked(
             expected,
         ):
             raise _FailureAlertConflict()
+    if created:
+        profile_name = str(report_payload.get("profile") or "").strip()
+        for row in enriched_terminal:
+            if str(row.get("channel") or "").strip().lower() != "feishu":
+                continue
+            row_err_msg = str(row.get("error_message") or "").strip()
+            if not row_err_msg:
+                continue
+            log_feishu_card_rejection(
+                profile=profile_name,
+                error_message=row_err_msg,
+                error_code=str(row.get("error_code") or "").strip() or None,
+                execution_id=stored_execution,
+                target=str(row.get("target") or "").strip() or None,
+            )
     return _alert_result(
         "created" if created else "exists",
         ok=True,
