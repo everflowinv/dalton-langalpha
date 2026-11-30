@@ -314,22 +314,14 @@ source scripts/dalton/ops/prod/_research_host_handoff_lib.sh && \
   rh_acquire_ops_lock "manual_switch_b4" && \
   rh_persist_recovery_bin "$(git rev-parse HEAD)" && \
   rh_verify_recovery_manifest var/dalton/cutover-snapshots/recovery-bin --require-batch4 && \
-  eval "$(PYTHONPATH=. .venv/bin/python -c '
-import json, shlex, sys
-from scripts.dalton.ops.prod.migrate_automation_instructions_b4 import compute_plan_sha256, _validate_plan_payload
-plan = json.load(open(sys.argv[1], encoding="utf-8"))
-_validate_plan_payload(plan)
-recorded = str(plan.get("plan_sha256") or "").strip().lower()
-expected = compute_plan_sha256(plan)
-if not recorded or recorded != expected:
-    raise SystemExit(
-        f"计划文件 {sys.argv[1]} 缺少或未刷新 plan_sha256（recorded={recorded or None}, expected={expected}），"
-        "请先执行 migrate_automation_instructions_b4.py --seal-plan --plan-file 后再重试第 1 步"
-    )
-plan_id = str(plan["plan_id"])
-print(f"PLAN_ID={shlex.quote(plan_id)}")
-print(f"PLAN_SHA256={shlex.quote(recorded)}")
-' "${PLAN_FILE}")" && \
+  unset PLAN_ID PLAN_SHA256 && \
+  PLAN_VARS="$(PYTHONPATH=. .venv/bin/python scripts/dalton/ops/prod/migrate_automation_instructions_b4.py \
+    --verify-plan \
+    --plan-file "${PLAN_FILE}" \
+    --format-shell)" && \
+  eval "${PLAN_VARS}" && \
+  [ -n "${PLAN_ID:-}" ] && \
+  [ -n "${PLAN_SHA256:-}" ] && \
   .venv/bin/python scripts/dalton/ops/prod/preflight.py verify-switch-ready \
     --repo "$(pwd)" \
     --lock-fd 8 \
@@ -529,21 +521,15 @@ rh_require_ops_lock_held && \
 
 ```bash
 rh_require_ops_lock_held && \
-  eval "$(PYTHONPATH=. .venv/bin/python -c '
-import json, shlex, sys
-from scripts.dalton.ops.prod.migrate_automation_instructions_b4 import compute_plan_sha256, _validate_plan_payload
-plan = json.load(open(sys.argv[1], encoding="utf-8"))
-_validate_plan_payload(plan)
-recorded = str(plan.get("plan_sha256") or "").strip().lower()
-expected = compute_plan_sha256(plan)
-if not recorded or recorded != expected:
-    raise SystemExit(
-        f"计划文件 {sys.argv[1]} 的 plan_sha256 缺失或与当前内容不一致（recorded={recorded or None}, expected={expected}）"
-    )
-plan_id = str(plan["plan_id"])
-print(f"PLAN_ID={shlex.quote(plan_id)}")
-print(f"PLAN_SHA256={shlex.quote(recorded)}")
-' "${PLAN_FILE}")" && \
+  STEP6_PLAN_VARS="$(PYTHONPATH=. .venv/bin/python scripts/dalton/ops/prod/migrate_automation_instructions_b4.py \
+    --verify-plan \
+    --plan-file "${PLAN_FILE}" \
+    --expected-plan-id "${PLAN_ID:-}" \
+    --expected-plan-sha256 "${PLAN_SHA256:-}" \
+    --format-shell)" && \
+  eval "${STEP6_PLAN_VARS}" && \
+  [ -n "${PLAN_ID:-}" ] && \
+  [ -n "${PLAN_SHA256:-}" ] && \
   ARCHIVE_FILE="var/dalton/cutover-snapshots/research-host/automation-instructions-b4-archive-${PLAN_ID}.json" && \
   RECEIPT_FILE="var/dalton/cutover-snapshots/research-host/automation-instructions-b4-receipt-${PLAN_ID}.json" && \
   .venv/bin/python scripts/dalton/ops/prod/preflight.py journal-set \

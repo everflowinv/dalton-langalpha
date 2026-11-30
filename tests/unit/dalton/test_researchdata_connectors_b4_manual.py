@@ -7515,3 +7515,249 @@ def test_r8_codex_high2_preflight_blocks_outdated_8950_before_prepare_probe_and_
     )
     assert health_fail.returncode != 0
     assert "alphaengine-mcp health: failed" in health_fail.stdout
+
+
+def test_r10_codex_high_runbook_step1_and_step6_verify_plan_command_chains(
+    tmp_path: Path,
+) -> None:
+    """Round 10 Codex High: execute the ACTUAL Step 1 and Step 6 bash command chains extracted
+    verbatim from BATCH4_CONNECTORS_SWITCH_RUNBOOK.md and verify:
+    1. Neither block uses `eval "$(...)"` (swallowed Python exit code anti-pattern);
+    2. Step 1 rejects pending rows, stale/missing plan_sha256, and missing plan files (non-zero exit,
+       `verify-switch-ready` never passes, stale PLAN_ID/PLAN_SHA256 cleared), and passes on a sealed plan;
+    3. Step 6 rejects pending rows, stale/missing plan_sha256, empty/stale/mismatched PLAN_ID/PLAN_SHA256
+       (non-zero exit, `handoff-journal.json` untouched, `--apply` never called), and passes only when
+       the plan on disk matches the sealed zero-pending plan verified in Step 1."""
+    runbook_text = RUNBOOK_B4_MD.read_text(encoding="utf-8")
+
+    # Extract actual Step 1 bash block
+    m_step1 = re.search(
+        r"### 第 1 步：[^\n]*\n.*?```bash\n(.*?)\n```",
+        runbook_text,
+        re.DOTALL,
+    )
+    assert m_step1 is not None, "Could not locate Step 1 bash block in runbook"
+    step1_cmd = m_step1.group(1)
+    assert 'eval "$(' not in step1_cmd
+    assert "--verify-plan" in step1_cmd
+
+    # Extract actual Step 6 item 5 bash block (journal-set pending + --apply)
+    step6_blocks = re.findall(r"```bash\n(.*?)\n```", runbook_text, re.DOTALL)
+    step6_matches = [
+        b
+        for b in step6_blocks
+        if "automation_migration_state=pending" in b and "--apply" in b
+    ]
+    assert len(step6_matches) == 1, f"Expected exactly 1 Step 6 migration bash block, found {len(step6_matches)}"
+    step6_cmd = step6_matches[0]
+    assert 'eval "$(' not in step6_cmd
+    assert "--verify-plan" in step6_cmd
+    assert "--expected-plan-id" in step6_cmd
+    assert "--expected-plan-sha256" in step6_cmd
+
+    h = _build_b4_harness(tmp_path)
+    mig_mod = _load_module("dalton_migrate_b4_r10", MIGRATE_B4_PY)
+
+    # Set up `.venv/bin/python` inside h["repo"] so runbook commands run verbatim from h["repo"].
+    # Intercept ONLY `migrate_automation_instructions_b4.py --apply` to record invocations without a live DB;
+    # every other invocation (`--verify-plan`, `preflight.py`, etc.) runs the real script via sys.executable.
+    apply_calls_file = tmp_path / "step6_apply_calls.json"
+    venv_bin = h["repo"] / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    _write_exec(
+        venv_bin / "python",
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import json, os, sys
+            from pathlib import Path
+
+            args = sys.argv[1:]
+            if (
+                len(args) >= 2
+                and args[0].endswith("migrate_automation_instructions_b4.py")
+                and "--apply" in args
+            ):
+                log_p = Path({str(apply_calls_file)!r})
+                calls = json.loads(log_p.read_text(encoding="utf-8")) if log_p.is_file() else []
+                calls.append(args)
+                log_p.write_text(json.dumps(calls, indent=2), encoding="utf-8")
+                print(json.dumps({{"ok": True, "mode": "apply", "updated_count": 1}}))
+                sys.exit(0)
+            os.execv({sys.executable!r}, [{sys.executable!r}] + args)
+            """
+        ),
+    )
+
+    # Provide a tiny `git` shim for Step 1's `rh_persist_recovery_bin "$(git rev-parse HEAD)"`
+    shim_bin = tmp_path / "runbook_bin"
+    shim_bin.mkdir()
+    _write_exec(
+        shim_bin / "git",
+        "#!/bin/bash\n"
+        'if [ "$1" = "rev-parse" ] && [ "$2" = "HEAD" ]; then echo "0123456789abcdef0123456789abcdef01234567"; exit 0; fi\n'
+        'exec /usr/bin/git "$@"\n',
+    )
+    run_env = {
+        **h["env"],
+        "PATH": f"{shim_bin}:{h['env'].get('PATH', '')}",
+        "DALTON_PYTHON_BIN": str(venv_bin / "python"),
+    }
+
+    # Build a real schema-2 plan using plan_migration_from_rows
+    sample_row = {
+        "automation_id": "auto-r10-runbook-1",
+        "user_id": "user-1",
+        "name": "weekly-report",
+        "status": "active",
+        "instruction": "Use tools.researchdata.finance(route='cn-hk', operation='filings') to fetch disclosures.",
+        "additional_context": None,
+        "updated_at": "2026-11-30T00:00:00Z",
+    }
+    pending_plan = mig_mod.plan_migration_from_rows([sample_row], plan_id="plan-r10-pending")
+    assert pending_plan["rows"][0]["decision"] == "pending"
+    assert pending_plan["plan_sha256"] == mig_mod.compute_plan_sha256(pending_plan)
+
+    sealed_plan_path = h["cutover_dir"] / "plan-r10-sealed.json"
+    edited_plan = json.loads(json.dumps(pending_plan))
+    edited_plan["plan_id"] = "plan-r10-sealed"
+    edited_plan["rows"][0]["decision"] = "apply"
+    edited_plan["plan_sha256"] = mig_mod.compute_plan_sha256(edited_plan)
+    sealed_plan_path.write_text(json.dumps(edited_plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    sealed_plan_path.chmod(0o600)
+
+    stale_plan_path = h["cutover_dir"] / "plan-r10-stale.json"
+    stale_plan = json.loads(json.dumps(edited_plan))
+    stale_plan["plan_sha256"] = "0" * 64
+    stale_plan_path.write_text(json.dumps(stale_plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    stale_plan_path.chmod(0o600)
+
+    pending_plan_path = h["cutover_dir"] / "plan-r10-pending.json"
+    pending_plan_path.write_text(json.dumps(pending_plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    pending_plan_path.chmod(0o600)
+
+    other_sealed_path = h["cutover_dir"] / "plan-r10-other.json"
+    other_plan = json.loads(json.dumps(edited_plan))
+    other_plan["plan_id"] = "plan-r10-other"
+    other_plan["plan_sha256"] = mig_mod.compute_plan_sha256(other_plan)
+    other_sealed_path.write_text(json.dumps(other_plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    other_sealed_path.chmod(0o600)
+
+    def _run_step1(plan_path: Path, *, pre_plan_id: str = "stale-id", pre_plan_sha: str = "stale-sha") -> subprocess.CompletedProcess[str]:
+        script = (
+            f'cd "{h["repo"]}"\n'
+            f'PLAN_FILE="{plan_path}"\n'
+            f'PLAN_ID="{pre_plan_id}"\n'
+            f'PLAN_SHA256="{pre_plan_sha}"\n'
+            f"{step1_cmd}\n"
+            "rc=$?\n"
+            'echo "__AFTER_STEP1__ rc=$rc PLAN_ID=${PLAN_ID:-} PLAN_SHA256=${PLAN_SHA256:-}"\n'
+            "exit $rc\n"
+        )
+        return subprocess.run(
+            ["/bin/bash", "-c", script],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=25,
+            check=False,
+        )
+
+    # --- Step 1 negative cases (actual runbook command chain) ---
+    # 1a) Re-generated plan with valid self-digest but `pending` row -> MUST fail Step 1
+    r1_pending = _run_step1(pending_plan_path)
+    assert r1_pending.returncode != 0, r1_pending.stdout + r1_pending.stderr
+    assert "pending" in r1_pending.stderr
+    assert '"ok": true' not in r1_pending.stdout
+    assert "PLAN_ID= PLAN_SHA256=" in r1_pending.stdout
+
+    # 1b) Unsealed / stale plan_sha256 -> MUST fail Step 1 and clear stale PLAN_ID/PLAN_SHA256
+    r1_stale = _run_step1(stale_plan_path)
+    assert r1_stale.returncode != 0, r1_stale.stdout + r1_stale.stderr
+    assert "plan_sha256" in r1_stale.stderr
+    assert '"ok": true' not in r1_stale.stdout
+    assert "PLAN_ID= PLAN_SHA256=" in r1_stale.stdout
+
+    # 1c) Missing plan file -> MUST fail Step 1
+    r1_missing = _run_step1(h["cutover_dir"] / "does-not-exist.json")
+    assert r1_missing.returncode != 0, r1_missing.stdout + r1_missing.stderr
+    assert '"ok": true' not in r1_missing.stdout
+
+    # 1d) Valid sealed zero-pending schema-2 plan -> Step 1 passes and exports verified ID & SHA256
+    r1_ok = _run_step1(sealed_plan_path)
+    assert r1_ok.returncode == 0, r1_ok.stdout + r1_ok.stderr
+    assert '"ok": true' in r1_ok.stdout
+    assert f"PLAN_ID={edited_plan['plan_id']} PLAN_SHA256={edited_plan['plan_sha256']}" in r1_ok.stdout
+
+    # --- Step 6 negative & positive cases (actual runbook command chain) ---
+    # Prepare in-progress switch_b4 journal state (as after Steps 2-5)
+    snap = _create_b4_pre_snapshot(h)
+    _set_b4_steady_state(h, snap, op_id="sw4-r10-step6")
+    # Re-open in-progress switch_b4 state with gate closed
+    j_init = json.loads(h["journal_file"].read_text(encoding="utf-8"))
+    j_init["completed"] = False
+    j_init["phase"] = "switching_alphaengine_owner"
+    h["journal_file"].write_text(json.dumps(j_init, indent=2) + "\n", encoding="utf-8")
+
+    def _run_step6(plan_path: Path, *, plan_id: str, plan_sha: str) -> subprocess.CompletedProcess[str]:
+        script = (
+            f'cd "{h["repo"]}"\n'
+            'source scripts/dalton/ops/prod/_research_host_handoff_lib.sh\n'
+            'rh_acquire_ops_lock "manual_switch_b4"\n'
+            'OP_ID="sw4-r10-step6"\n'
+            f'PLAN_FILE="{plan_path}"\n'
+            f'PLAN_ID="{plan_id}"\n'
+            f'PLAN_SHA256="{plan_sha}"\n'
+            f"{step6_cmd}\n"
+            "rc=$?\n"
+            "rh_release_ops_lock || true\n"
+            "exit $rc\n"
+        )
+        return subprocess.run(
+            ["/bin/bash", "-c", script],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=25,
+            check=False,
+        )
+
+    before_journal = h["journal_file"].read_text(encoding="utf-8")
+
+    # 2a) Stale plan_sha256 -> Step 6 MUST fail without touching journal or calling --apply
+    r6_stale = _run_step6(stale_plan_path, plan_id=edited_plan["plan_id"], plan_sha=edited_plan["plan_sha256"])
+    assert r6_stale.returncode != 0, r6_stale.stdout + r6_stale.stderr
+    assert "plan_sha256" in r6_stale.stderr
+    assert h["journal_file"].read_text(encoding="utf-8") == before_journal
+    assert not apply_calls_file.exists()
+
+    # 2b) Plan containing `pending` row -> Step 6 MUST fail without touching journal or calling --apply
+    r6_pending = _run_step6(pending_plan_path, plan_id=pending_plan["plan_id"], plan_sha=pending_plan["plan_sha256"])
+    assert r6_pending.returncode != 0, r6_pending.stdout + r6_pending.stderr
+    assert "pending" in r6_pending.stderr
+    assert h["journal_file"].read_text(encoding="utf-8") == before_journal
+    assert not apply_calls_file.exists()
+
+    # 2c) Empty PLAN_ID/PLAN_SHA256 (e.g. Step 1 skipped or failed) -> MUST fail without touching journal or calling --apply
+    r6_empty = _run_step6(sealed_plan_path, plan_id="", plan_sha="")
+    assert r6_empty.returncode != 0, r6_empty.stdout + r6_empty.stderr
+    assert h["journal_file"].read_text(encoding="utf-8") == before_journal
+    assert not apply_calls_file.exists()
+
+    # 2d) Plan on disk swapped to another sealed plan (different ID/SHA from Step 1) -> MUST fail without touching journal or calling --apply
+    r6_swapped = _run_step6(other_sealed_path, plan_id=edited_plan["plan_id"], plan_sha=edited_plan["plan_sha256"])
+    assert r6_swapped.returncode != 0, r6_swapped.stdout + r6_swapped.stderr
+    assert "不一致" in r6_swapped.stderr
+    assert h["journal_file"].read_text(encoding="utf-8") == before_journal
+    assert not apply_calls_file.exists()
+
+    # 2e) Exact verified sealed plan matching Step 1's PLAN_ID & PLAN_SHA256 -> Step 6 registers & applies
+    r6_ok = _run_step6(sealed_plan_path, plan_id=edited_plan["plan_id"], plan_sha=edited_plan["plan_sha256"])
+    assert r6_ok.returncode == 0, r6_ok.stdout + r6_ok.stderr
+    j_after = json.loads(h["journal_file"].read_text(encoding="utf-8"))
+    assert j_after["automation_migration_plan_id"] == edited_plan["plan_id"]
+    assert j_after["automation_migration_plan_sha256"] == edited_plan["plan_sha256"]
+    assert j_after["automation_migration_state"] == "applied"
+    apply_calls = json.loads(apply_calls_file.read_text(encoding="utf-8"))
+    assert len(apply_calls) == 1
+    assert "--apply" in apply_calls[0] and str(sealed_plan_path) in apply_calls[0]

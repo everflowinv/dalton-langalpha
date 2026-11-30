@@ -57,6 +57,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 import tempfile
 import uuid
@@ -2988,6 +2989,31 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Offline validation of a human-reviewed --plan-file (zero pending rows) and atomic refresh of plan_sha256.",
     )
+    mode.add_argument(
+        "--verify-plan",
+        action="store_true",
+        help=(
+            "Offline read-only validation of a sealed --plan-file: checks schema_version (1 or 2), "
+            "zero pending rows, canonical plan_sha256, and optional expected plan_id/plan_sha256."
+        ),
+    )
+    parser.add_argument(
+        "--format-shell",
+        action="store_true",
+        help="For --verify-plan: emit shell-quoted PLAN_ID=... and PLAN_SHA256=... assignments on stdout.",
+    )
+    parser.add_argument(
+        "--expected-plan-id",
+        type=str,
+        default=None,
+        help="For --verify-plan: require the verified plan_id to match this exact ID.",
+    )
+    parser.add_argument(
+        "--expected-plan-sha256",
+        type=str,
+        default=None,
+        help="For --verify-plan: require the verified plan_sha256 to match this exact SHA-256 digest.",
+    )
     parser.add_argument(
         "--out",
         type=Path,
@@ -3071,7 +3097,79 @@ def _parse_cli_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--seal-plan requires --plan-file <plan.json>")
         if len(args.plan_files) > 1:
             parser.error("--seal-plan accepts only one --plan-file")
+    if args.verify_plan:
+        if args.plan_file is None:
+            parser.error("--verify-plan requires --plan-file <plan.json>")
+        if len(args.plan_files) > 1:
+            parser.error("--verify-plan accepts only one --plan-file")
+    elif args.format_shell or args.expected_plan_id is not None or args.expected_plan_sha256 is not None:
+        parser.error("--format-shell, --expected-plan-id, and --expected-plan-sha256 require --verify-plan")
     return args
+
+
+def verify_plan_file(
+    plan_path: Path,
+    *,
+    expected_plan_id: str | None = None,
+    expected_plan_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Offline read-only verification of a reviewed & sealed migration plan.
+
+    Verifies:
+    - File exists and parses as a JSON object;
+    - ``schema_version`` is supported (1 or 2);
+    - ``_validate_plan_payload(plan_data)`` passes AND zero rows remain ``"pending"``;
+    - ``plan_sha256`` is present and matches ``compute_plan_sha256(plan_data)``;
+    - When supplied, ``plan_id`` and ``plan_sha256`` exactly match ``expected_plan_id``
+      and ``expected_plan_sha256``.
+    """
+    p = plan_path.expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"计划文件不存在: {p}")
+    plan_data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(plan_data, dict):
+        raise ValueError(f"计划文件根节点必须为 JSON 对象: {p}")
+    if plan_data.get("schema_version") not in (1, 2):
+        raise ValueError(
+            f"计划文件 schema_version 不受支持: {plan_data.get('schema_version')!r}（仅支持 1 或 2）"
+        )
+    actionable, unconfirmed_ids, declined_ids, no_change_ids = _validate_plan_payload(plan_data)
+    if unconfirmed_ids:
+        raise ValueError(
+            f"计划文件仍有未审阅的 pending 条目（{len(unconfirmed_ids)} 条: "
+            f"{', '.join(unconfirmed_ids[:10])}），请完成审阅并执行 --seal-plan 后再继续"
+        )
+    recorded = str(plan_data.get("plan_sha256") or "").strip().lower()
+    expected = compute_plan_sha256(plan_data)
+    if not recorded or recorded != expected:
+        raise ValueError(
+            f"计划文件 {p} 缺少或未刷新 plan_sha256（recorded={recorded or None}, expected={expected}），"
+            "请先执行 migrate_automation_instructions_b4.py --seal-plan --plan-file 后再重试"
+        )
+    plan_id = str(plan_data["plan_id"]).strip()
+    if expected_plan_id is not None:
+        exp_id = expected_plan_id.strip()
+        if not exp_id or plan_id != exp_id:
+            raise ValueError(
+                f"计划文件 plan_id 与已校验记录不一致（expected={exp_id or None}, actual={plan_id}）"
+            )
+    if expected_plan_sha256 is not None:
+        exp_sha = expected_plan_sha256.strip().lower()
+        if not exp_sha or recorded != exp_sha:
+            raise ValueError(
+                f"计划文件 plan_sha256 与已校验记录不一致（expected={exp_sha or None}, actual={recorded}）"
+            )
+    return {
+        "mode": "verify_plan",
+        "ok": True,
+        "plan_id": plan_id,
+        "schema_version": plan_data.get("schema_version"),
+        "plan_sha256": recorded,
+        "apply_count": len(actionable),
+        "skip_count": len(declined_ids),
+        "no_change_count": len(no_change_ids),
+        "plan_file": str(p),
+    }
 
 
 def seal_plan_file(plan_path: Path) -> dict[str, Any]:
@@ -3106,6 +3204,22 @@ def seal_plan_file(plan_path: Path) -> dict[str, Any]:
 
 async def _async_main(argv: Sequence[str] | None = None) -> int:
     args = _parse_cli_args(argv)
+    if args.verify_plan:
+        try:
+            summary = verify_plan_file(
+                args.plan_file,
+                expected_plan_id=args.expected_plan_id,
+                expected_plan_sha256=args.expected_plan_sha256,
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"计划校验失败：{exc}", file=sys.stderr)
+            return 1
+        if args.format_shell:
+            print(f"PLAN_ID={shlex.quote(summary['plan_id'])}")
+            print(f"PLAN_SHA256={shlex.quote(summary['plan_sha256'])}")
+        else:
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
     if args.seal_plan:
         summary = seal_plan_file(args.plan_file)
         print(json.dumps(summary, indent=2, ensure_ascii=False))
