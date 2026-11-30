@@ -26,6 +26,7 @@ from typing import Any, Callable, Optional, Sequence
 import psycopg
 
 from src.server.database.backend_drain import (
+    DEFAULT_LEASE_GRACE_MINUTES,
     DrainTableMissingError,
     get_drain_status,
     mark_drain_restarting,
@@ -115,6 +116,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional caller-chosen drain identifier (auto-generated UUID if omitted).",
     )
+    p_start.add_argument(
+        "--lease-grace-minutes",
+        type=_positive_int,
+        default=DEFAULT_LEASE_GRACE_MINUTES,
+        help=f"Extra minutes past deadline_minutes that claims stay blocked during restart handoff (default: {DEFAULT_LEASE_GRACE_MINUTES}).",
+    )
+    p_start.add_argument(
+        "--heartbeat-ttl-seconds",
+        type=_positive_int,
+        default=None,
+        help="Optional liveness TTL in seconds for automated deploy scripts (refreshed by status --heartbeat-drain-id).",
+    )
     _add_common(p_start)
 
     p_restarting = subparsers.add_parser(
@@ -130,6 +143,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = subparsers.add_parser(
         "status", help="Print JSON drain status and live workload counts."
+    )
+    p_status.add_argument(
+        "--heartbeat-drain-id",
+        default=None,
+        help="Refresh heartbeat_at for this drain_id while reading status.",
     )
     _add_common(p_status)
 
@@ -192,6 +210,8 @@ async def run_cli_async(
                 )
                 payload = await start_drain(
                     deadline_minutes=args.deadline_minutes,
+                    lease_grace_minutes=args.lease_grace_minutes,
+                    heartbeat_ttl_seconds=args.heartbeat_ttl_seconds,
                     reason=args.reason,
                     initiator=initiator,
                     drain_id=args.drain_id,
@@ -208,6 +228,7 @@ async def run_cli_async(
                 payload = await get_drain_status(
                     target=args.target,
                     include_items=True,
+                    heartbeat_drain_id=args.heartbeat_drain_id,
                     conn=conn,
                 )
             elif args.command == "stop":

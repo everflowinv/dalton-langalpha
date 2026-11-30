@@ -95,9 +95,15 @@ class WakeupSweeper:
         from src.server.database.wakeups import fire as fire_db
 
         counts = {"fired": 0, "skipped": 0, "lapses": 0, "expired": 0, "orders": 0}
-        # DALTON-HOOK(backend-drain): pause wakeup sweeps while Postgres drain mode is active
+        # DALTON-HOOK(backend-drain): during drain, skip timer/lapse/expiry but still durably capture filled order wakeups into hook_outbox (delivery stays held by outbox drain gate)
         if await is_backend_draining(ignore_closed_pool=True):
-            logger.info(f"{_LOG} Backend is draining; skipping wakeup sweep")
+            try:
+                counts["orders"] = len(await fire_db.fire_order_wakeups())
+            except Exception:
+                logger.error(f"{_LOG} order wakeups failed during drain", exc_info=True)
+            logger.info(
+                f"{_LOG} Backend is draining; skipped timer/lapse/expiry sweep (orders_captured={counts['orders']})"
+            )
             return counts
         try:
             slots = await fire_db.fire_due_slots()

@@ -258,8 +258,11 @@ class AutomationScheduler:
         loop, since its webhooks can take a channel's timeout each and must
         not hold up the next claim."""
         now = datetime.now(timezone.utc)
-        # DALTON-HOOK(backend-drain): pause claiming new scheduled automations while Postgres drain mode is active
-        from src.server.database.backend_drain import is_backend_draining
+        # DALTON-HOOK(backend-drain): pause claiming new scheduled automations while Postgres drain mode is active, and replay deferred price hits after drain ends
+        from src.server.database.backend_drain import (
+            claim_deferred_price_triggers,
+            is_backend_draining,
+        )
 
         if await is_backend_draining(now=now, ignore_closed_pool=True):
             logger.info("[SCHEDULER] Backend is draining; skipping claim of due automations")
@@ -269,6 +272,17 @@ class AutomationScheduler:
                 now=now,
                 server_id=self._server_id,
             )
+            try:
+                deferred_price = await claim_deferred_price_triggers(
+                    server_id=self._server_id,
+                )
+                if deferred_price:
+                    logger.info(
+                        f"[SCHEDULER] Replayed {len(deferred_price)} deferred price automation(s) after drain"
+                    )
+                    claimed.extend(deferred_price)
+            except Exception:
+                logger.exception("[SCHEDULER] Failed to replay deferred price triggers")
         if claimed:
             logger.info(f"[SCHEDULER] Claimed {len(claimed)} due automations")
 

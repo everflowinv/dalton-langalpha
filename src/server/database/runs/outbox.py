@@ -362,6 +362,16 @@ async def claim_outbox_jobs(
     excluded = list(excluded_hook_types or [])
     async with pool.get_db_connection() as conn:
         async with conn.transaction():
+            # DALTON-HOOK(backend-drain): hold wakeup & market_target outbox claims while backend is draining
+            from src.server.database.backend_drain import (
+                DRAIN_OUTBOX_HOOK_TYPES,
+                is_draining_in_txn,
+            )
+
+            if await is_draining_in_txn(conn):
+                for _ht in DRAIN_OUTBOX_HOOK_TYPES:
+                    if _ht not in excluded:
+                        excluded.append(_ht)
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
                     f"""

@@ -356,11 +356,6 @@ async def fire_targets(
         return []
     async with get_db_connection() as conn:
         async with conn.transaction():
-            # DALTON-HOOK(backend-drain): serialize price target hit claim against drain start under shared xact lock
-            from src.server.database.backend_drain import is_draining_in_txn
-
-            if await is_draining_in_txn(conn):
-                return []
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
                     f"""

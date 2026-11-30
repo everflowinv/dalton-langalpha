@@ -610,6 +610,10 @@ async def claim_dalton_price_move_firing(
 
     async with get_db_connection() as conn:
         async with conn.transaction():
+            from src.server.database.backend_drain import is_draining_in_txn
+
+            if await is_draining_in_txn(conn):
+                return None, False
             async with conn.cursor() as cur:
                 await cur.execute(
                     """
@@ -685,6 +689,15 @@ async def try_trigger_dalton_price_move(
     ``dalton_price_move_firings`` unique-constraint insert + execution claim in
     a single Postgres transaction, and writes the Redis key after commit.
     """
+    from src.server.database.backend_drain import is_backend_draining
+
+    if await is_backend_draining(ignore_closed_pool=True):
+        logger.info(
+            "[DaltonPriceTrigger] Backend is draining; deferring price-move automation %s",
+            automation.get("automation_id"),
+        )
+        return False
+
     symbol = config.symbol.upper()
     today_iso = trading_session_date(symbol, config.market, now)
     if today_iso is None:

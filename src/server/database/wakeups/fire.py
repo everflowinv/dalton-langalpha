@@ -137,11 +137,6 @@ async def fire_price_wakeups(
         return []
     async with get_db_connection() as conn:
         async with conn.transaction():
-            # DALTON-HOOK(backend-drain): serialize price wakeup fire against drain start under shared xact lock
-            from src.server.database.backend_drain import is_draining_in_txn
-
-            if await is_draining_in_txn(conn):
-                return []
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
                     f"""
@@ -200,11 +195,6 @@ async def fire_order_wakeups(
     scope = "" if attempt_ids is None else "AND w2.attempt_id = ANY(%(attempts)s::uuid[])"
     async with get_db_connection(conn) as conn:
         async with conn.transaction():
-            # DALTON-HOOK(backend-drain): serialize order wakeup fire against drain start under shared xact lock
-            from src.server.database.backend_drain import is_draining_in_txn
-
-            if await is_draining_in_txn(conn):
-                return []
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
                     f"""
