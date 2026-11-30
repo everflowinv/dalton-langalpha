@@ -568,6 +568,9 @@ class _FakeJournalCursor:
     async def fetchone(self) -> dict[str, Any] | None:
         return self._result
 
+    async def fetchall(self) -> list[dict[str, Any]]:
+        return []
+
 
 class _FakeJournalConn:
     def __init__(self, journal: _FakeJournal) -> None:

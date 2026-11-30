@@ -125,11 +125,12 @@ class _FakeCursor:
             and Decimal(str(rec.get("notional_usd") or "0")) == Decimal("0")
         )
 
-    def _attempt_already_settled(self, inv_id: str, attempt: int) -> bool:
-        for (a_inv, a_att, _seq), rec in self._store.attempts.items():
+    def _settled_call_seqs(self, inv_id: str, attempt: int) -> list[int]:
+        seqs: list[int] = []
+        for (a_inv, a_att, a_seq), rec in self._store.attempts.items():
             if a_inv == inv_id and a_att == attempt and not self._is_unsettled_placeholder(rec):
-                return True
-        return False
+                seqs.append(a_seq)
+        return sorted(seqs)
 
     def _upsert_attempt(
         self,
@@ -191,9 +192,6 @@ class _FakeCursor:
         provider: str | None = None,
         billing_type: str | None = None,
     ) -> list[dict[str, Any]]:
-        inv_id = str(parent["invocation_id"])
-        if self._attempt_already_settled(inv_id, attempt):
-            return []
         records = json.loads(records_json)
         written: list[dict[str, Any]] = []
         for item in records:
@@ -340,15 +338,17 @@ class _FakeCursor:
             self._one = dict(row) if row is not None else None
             return
 
-        if text.startswith("SELECT STATE FROM DALTON_LLM_JOURNAL WHERE INVOCATION_ID = %S AND ATTEMPT = %S FOR UPDATE"):
+        if text.startswith("SELECT STATE FROM DALTON_LLM_JOURNAL WHERE INVOCATION_ID = %S FOR UPDATE"):
             row = rows.get(str(params[0]))
-            if row is not None and int(row.get("attempt") or 1) == int(params[1]):
+            if row is not None:
                 self._one = {"state": row.get("state")}
             return
 
-        if text.startswith("SELECT 1 AS SETTLED FROM DALTON_LLM_JOURNAL_ATTEMPTS"):
-            if self._attempt_already_settled(str(params[0]), int(params[1])):
-                self._one = {"settled": 1}
+        if text.startswith("SELECT CALL_SEQ FROM DALTON_LLM_JOURNAL_ATTEMPTS"):
+            self._many = [
+                {"call_seq": seq}
+                for seq in self._settled_call_seqs(str(params[0]), int(params[1]))
+            ]
             return
 
         if text.startswith("INSERT INTO DALTON_LLM_JOURNAL"):
@@ -465,9 +465,13 @@ class _FakeCursor:
         if "SET STATE = 'DONE'" in text:
             has_attempts_cte = "DALTON_LLM_JOURNAL_ATTEMPTS" in text
             upd_part = text.split("RECORDED_ATTEMPT")[0] if has_attempts_cte else text
+            has_usage_param = "USAGE = " in upd_part
             has_cost_params = "CASH_USD = COALESCE(CASH_USD, 0) + %S" in upd_part
             has_model_param = "MODEL_KEY = COALESCE(%S, MODEL_KEY)" in upd_part
-            idx = 2
+            idx = 1
+            usage_idx = idx if has_usage_param else None
+            if has_usage_param:
+                idx += 1
             cash_val = Decimal("0")
             notional_val = Decimal("0")
             if has_cost_params:
@@ -493,22 +497,27 @@ class _FakeCursor:
                 ):
                     updated_parent = True
                     resp_val = json.loads(params[0]) if params[0] is not None else None
-                    usage_val = json.loads(params[1]) if params[1] is not None else {}
-                    if "FROM (VALUES (%S::JSONB)) AS D(U)" in upd_part:
-                        usage_val = self._merge_usage_dicts_sql_equiv(
-                            row.get("usage"),
-                            usage_val,
-                            strip_credential_holder="- 'CREDENTIAL_USER_ID'" in upd_part,
+                    if usage_idx is not None:
+                        usage_val = (
+                            json.loads(params[usage_idx])
+                            if params[usage_idx] is not None
+                            else {}
                         )
-                    elif "COALESCE(USAGE" in upd_part and isinstance(row.get("usage"), dict):
-                        merged_u = dict(row["usage"])
-                        merged_u.update(usage_val)
-                        usage_val = merged_u
+                        if "FROM (VALUES (%S::JSONB)) AS D(U)" in upd_part:
+                            usage_val = self._merge_usage_dicts_sql_equiv(
+                                row.get("usage"),
+                                usage_val,
+                                strip_credential_holder="- 'CREDENTIAL_USER_ID'" in upd_part,
+                            )
+                        elif "COALESCE(USAGE" in upd_part and isinstance(row.get("usage"), dict):
+                            merged_u = dict(row["usage"])
+                            merged_u.update(usage_val)
+                            usage_val = merged_u
+                        row["usage"] = usage_val
                     row.update(
                         state="done",
                         completed_at=now,
                         response=resp_val,
-                        usage=usage_val,
                         cash_usd=Decimal(str(row.get("cash_usd") or "0")) + cash_val,
                         notional_usd=Decimal(str(row.get("notional_usd") or "0")) + notional_val,
                         provider=prov_val or row.get("provider"),
@@ -534,16 +543,31 @@ class _FakeCursor:
             return
 
         if "UPDATE DALTON_LLM_JOURNAL" in text and "SET STATE = %S" in text:
-            upd_part = text.split("ALREADY_SETTLED")[0]
+            has_attempts_cte = "DALTON_LLM_JOURNAL_ATTEMPTS" in text
+            upd_part = text.split("RECORDED_ATTEMPT")[0] if has_attempts_cte else text
+            has_cost_params = "CASH_USD = COALESCE(CASH_USD, 0) + COALESCE(%S, 0)" in upd_part
             has_usage_param = "USAGE = " in upd_part
             has_provider_param = "PROVIDER = COALESCE(%S, PROVIDER)" in upd_part
-            idx = 5
+            has_model_param = "MODEL_KEY = COALESCE(%S, MODEL_KEY)" in upd_part
+            idx = 3
+            add_cash = Decimal("0")
+            add_notional = Decimal("0")
+            if has_cost_params:
+                add_cash = Decimal(str(params[idx])) if params[idx] is not None else Decimal("0")
+                add_notional = (
+                    Decimal(str(params[idx + 1])) if params[idx + 1] is not None else Decimal("0")
+                )
+                idx += 2
             usage_idx = idx if has_usage_param else None
             if has_usage_param:
                 idx += 1
             prov_idx = idx if has_provider_param else None
             if has_provider_param:
                 idx += 2
+            model_val = None
+            if has_model_param:
+                model_val = params[idx]
+                idx += 1
             upd_inv_idx = idx
             inv_id = str(params[upd_inv_idx])
             attempt = int(params[upd_inv_idx + 1])
@@ -556,8 +580,6 @@ class _FakeCursor:
                     and row.get("state") in ("pending", "indeterminate")
                 ):
                     updated_parent = True
-                    add_cash = Decimal(str(params[3])) if params[3] is not None else Decimal("0")
-                    add_notional = Decimal(str(params[4])) if params[4] is not None else Decimal("0")
                     row.update(
                         state=params[0],
                         completed_at=now,
@@ -584,8 +606,10 @@ class _FakeCursor:
                             row["provider"] = params[prov_idx]
                         if params[prov_idx + 1] is not None:
                             row["billing_type"] = params[prov_idx + 1]
+                    if model_val is not None:
+                        row["model_key"] = model_val
                     self._one = dict(row)
-                if "DALTON_LLM_JOURNAL_ATTEMPTS" in text:
+                if has_attempts_cte:
                     # params end with (..., [prov, btype,] records_json, inv_id, att)
                     att_prov = params[prov_idx] if prov_idx is not None else None
                     att_btype = params[prov_idx + 1] if prov_idx is not None else None

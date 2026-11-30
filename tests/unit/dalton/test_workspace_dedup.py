@@ -4081,9 +4081,9 @@ async def test_deployment_key_journal_leaves_credential_holder_empty(
     j_cur.fetchone.side_effect = [
         {"invocation_id": "lj1:test", "user_id": USER_CALLER, "state": "pending", "attempt": 1},
         {"state": "pending"},
-        None,
         {"invocation_id": "lj1:test", "user_id": USER_CALLER, "state": "done", "usage": {}},
     ]
+    j_cur.fetchall.return_value = []
     j_conn = create_autospec(psycopg.AsyncConnection, instance=True)
     j_conn.cursor.return_value = j_cur
 

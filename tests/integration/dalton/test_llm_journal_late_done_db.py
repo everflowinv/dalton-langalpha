@@ -261,3 +261,417 @@ async def test_overlapping_indeterminate_and_done_counts_cost_once(
     assert Decimal(str(attempts[0]["cash_usd"])) == Decimal("0.5")
     assert Decimal(str(attempts[0]["notional_usd"])) == Decimal("0.7")
     assert attempts[0]["usage_known"] is True
+
+
+async def test_partial_settlement_bills_only_placeholder_call_seq(
+    patched_get_db_connection,
+):
+    """When one attempt already has a costed `call_seq=1` and a zero-cost
+    unknown-usage placeholder `call_seq=2`, a late `done` carrying real costs
+    for both must only add `call_seq=2`'s delta to the parent row and upgrade
+    `call_seq=2` in the attempt ledger."""
+    inv = "test-partial-seq-" + uuid.uuid4().hex
+    attempt = await _claim(inv)
+
+    call1_usage = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+    call2_usage = {"input_tokens": 150, "output_tokens": 50, "total_tokens": 200}
+
+    await complete_journal_failed(
+        inv,
+        attempt=attempt,
+        error_kind="cancelled",
+        error_text="cancelled during second upstream call",
+        state="indeterminate",
+        usage=call1_usage,
+        cash_usd=Decimal("0.3"),
+        notional_usd=Decimal("0.4"),
+        usage_known=False,
+        unknown_usage_calls=1,
+        call_records=[
+            {
+                "call_seq": 1,
+                "outcome": "done",
+                "error_kind": None,
+                "usage": call1_usage,
+                "cash_usd": Decimal("0.3"),
+                "notional_usd": Decimal("0.4"),
+                "usage_known": True,
+                "unknown_usage_calls": 0,
+            },
+            {
+                "call_seq": 2,
+                "outcome": "indeterminate",
+                "error_kind": "cancelled",
+                "usage": {"usage_known": False, "unknown_usage_calls": 1},
+                "cash_usd": Decimal("0"),
+                "notional_usd": Decimal("0"),
+                "usage_known": False,
+                "unknown_usage_calls": 1,
+            },
+        ],
+    )
+
+    mid_attempts = await _fetch_attempts(patched_get_db_connection, inv, attempt)
+    assert len(mid_attempts) == 2
+    assert Decimal(str(mid_attempts[0]["cash_usd"])) == Decimal("0.3")
+    assert mid_attempts[0]["usage_known"] is True
+    assert Decimal(str(mid_attempts[1]["cash_usd"])) == Decimal("0")
+    assert mid_attempts[1]["usage_known"] is False
+
+    await complete_journal_done(
+        inv,
+        attempt=attempt,
+        response={"text": "ok-both"},
+        usage={
+            "input_tokens": 250,
+            "output_tokens": 70,
+            "total_tokens": 320,
+            "per_call_usages": [call1_usage, call2_usage],
+        },
+        cash_usd=Decimal("0.8"),
+        notional_usd=Decimal("1.1"),
+        call_records=[
+            {
+                "call_seq": 1,
+                "outcome": "done",
+                "error_kind": None,
+                "usage": call1_usage,
+                "cash_usd": Decimal("0.3"),
+                "notional_usd": Decimal("0.4"),
+                "usage_known": True,
+                "unknown_usage_calls": 0,
+            },
+            {
+                "call_seq": 2,
+                "outcome": "done",
+                "error_kind": None,
+                "usage": call2_usage,
+                "cash_usd": Decimal("0.5"),
+                "notional_usd": Decimal("0.7"),
+                "usage_known": True,
+                "unknown_usage_calls": 0,
+            },
+        ],
+    )
+
+    row = await fetch_journal_entry(inv)
+    assert row is not None
+    assert row["state"] == "done"
+    assert row["response"] == {"text": "ok-both"}
+    assert Decimal(str(row["cash_usd"])) == Decimal("0.8")
+    assert Decimal(str(row["notional_usd"])) == Decimal("1.1")
+    assert row["usage"]["input_tokens"] == 250
+    assert row["usage"]["output_tokens"] == 70
+    assert row["usage"]["total_tokens"] == 320
+    per_call = row["usage"]["per_call_usages"]
+    assert len(per_call) == 2
+    assert [int(c["total_tokens"]) for c in per_call] == [120, 200]
+
+    attempts = await _fetch_attempts(patched_get_db_connection, inv, attempt)
+    assert len(attempts) == 2
+    assert attempts[0]["call_seq"] == 1
+    assert Decimal(str(attempts[0]["cash_usd"])) == Decimal("0.3")
+    assert Decimal(str(attempts[0]["notional_usd"])) == Decimal("0.4")
+    assert attempts[0]["usage_known"] is True
+    assert attempts[0]["usage"]["total_tokens"] == 120
+
+    assert attempts[1]["call_seq"] == 2
+    assert attempts[1]["outcome"] == "done"
+    assert attempts[1]["error_kind"] is None
+    assert Decimal(str(attempts[1]["cash_usd"])) == Decimal("0.5")
+    assert Decimal(str(attempts[1]["notional_usd"])) == Decimal("0.7")
+    assert attempts[1]["usage_known"] is True
+    assert attempts[1]["unknown_usage_calls"] == 0
+    assert attempts[1]["usage"]["total_tokens"] == 200
+
+
+async def test_second_attempt_late_done_preserves_usage_without_double_merge(
+    patched_get_db_connection,
+):
+    """On `attempt > 1` with `attempt_usage`, when a costed `indeterminate`
+    already merged the 2nd attempt's cost and usage into the parent row, a late
+    `done` must keep accumulated token counts and `per_call_usages` intact
+    without merging the 2nd attempt a second time."""
+    inv = "test-att2-usage-" + uuid.uuid4().hex
+    attempt1 = await _claim(inv)
+    assert attempt1 == 1
+
+    u1 = {"input_tokens": 50, "output_tokens": 10, "total_tokens": 60}
+    await complete_journal_failed(
+        inv,
+        attempt=attempt1,
+        error_kind="timeout",
+        error_text="attempt 1 timed out after tokens reported",
+        state="indeterminate",
+        usage=u1,
+        cash_usd=Decimal("0.2"),
+        notional_usd=Decimal("0.3"),
+    )
+
+    action, reclaimed = await claim_journal_invocation(
+        invocation_id=inv,
+        user_id=None,
+        scope_ref="test:late-done",
+        purpose="test",
+        model_key="claude-opus-5-5",
+        provider="anthropic",
+        billing_type="cash",
+        request_hash="h-" + inv,
+        resend_indeterminate=True,
+    )
+    assert action == "claimed"
+    attempt2 = int(reclaimed["attempt"])
+    assert attempt2 == 2
+
+    u2 = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+    merged_u = {
+        "input_tokens": 150,
+        "output_tokens": 30,
+        "total_tokens": 180,
+        "per_call_usages": [u1, u2],
+    }
+
+    await complete_journal_failed(
+        inv,
+        attempt=attempt2,
+        error_kind="cancelled",
+        error_text="attempt 2 cancelled after provider usage arrived",
+        state="indeterminate",
+        usage=merged_u,
+        attempt_usage=u2,
+        cash_usd=Decimal("0.5"),
+        notional_usd=Decimal("0.7"),
+    )
+
+    await complete_journal_done(
+        inv,
+        attempt=attempt2,
+        response={"text": "ok-attempt-2"},
+        usage=merged_u,
+        attempt_usage=u2,
+        cash_usd=Decimal("0.5"),
+        notional_usd=Decimal("0.7"),
+    )
+
+    row = await fetch_journal_entry(inv)
+    assert row is not None
+    assert row["state"] == "done"
+    assert row["attempt"] == 2
+    assert row["response"] == {"text": "ok-attempt-2"}
+    assert Decimal(str(row["cash_usd"])) == Decimal("0.7")
+    assert Decimal(str(row["notional_usd"])) == Decimal("1.0")
+    assert row["usage"]["input_tokens"] == 150
+    assert row["usage"]["output_tokens"] == 30
+    assert row["usage"]["total_tokens"] == 180
+    per_call = row["usage"]["per_call_usages"]
+    assert len(per_call) == 2
+    assert [int(c["total_tokens"]) for c in per_call] == [60, 120]
+
+    att1_rows = await _fetch_attempts(patched_get_db_connection, inv, attempt1)
+    assert len(att1_rows) == 1
+    assert Decimal(str(att1_rows[0]["cash_usd"])) == Decimal("0.2")
+    assert Decimal(str(att1_rows[0]["notional_usd"])) == Decimal("0.3")
+    assert att1_rows[0]["usage"]["total_tokens"] == 60
+
+    att2_rows = await _fetch_attempts(patched_get_db_connection, inv, attempt2)
+    assert len(att2_rows) == 1
+    assert Decimal(str(att2_rows[0]["cash_usd"])) == Decimal("0.5")
+    assert Decimal(str(att2_rows[0]["notional_usd"])) == Decimal("0.7")
+    assert att2_rows[0]["usage_known"] is True
+    assert att2_rows[0]["usage"]["total_tokens"] == 120
+
+
+async def test_duplicate_indeterminate_writeback_adds_cost_once(
+    patched_get_db_connection,
+):
+    """Executing the same costed `indeterminate` writeback twice on the current
+    attempt must count the cost and usage only once on both the parent row and
+    the attempt ledger."""
+    inv = "test-dup-indet-" + uuid.uuid4().hex
+    attempt = await _claim(inv)
+    usage = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+
+    for _ in range(2):
+        res = await complete_journal_failed(
+            inv,
+            attempt=attempt,
+            error_kind="cancelled",
+            error_text="cancelled after provider usage arrived",
+            state="indeterminate",
+            usage=usage,
+            cash_usd=Decimal("0.5"),
+            notional_usd=Decimal("0.7"),
+        )
+        assert res is not None
+        assert res["state"] == "indeterminate"
+
+    row = await fetch_journal_entry(inv)
+    assert row is not None
+    assert row["state"] == "indeterminate"
+    assert Decimal(str(row["cash_usd"])) == Decimal("0.5")
+    assert Decimal(str(row["notional_usd"])) == Decimal("0.7")
+    assert row["usage"]["input_tokens"] == 100
+    assert row["usage"]["output_tokens"] == 20
+    assert row["usage"]["total_tokens"] == 120
+
+    attempts = await _fetch_attempts(patched_get_db_connection, inv, attempt)
+    assert len(attempts) == 1
+    assert Decimal(str(attempts[0]["cash_usd"])) == Decimal("0.5")
+    assert Decimal(str(attempts[0]["notional_usd"])) == Decimal("0.7")
+    assert attempts[0]["usage_known"] is True
+
+
+async def test_overlapping_stale_attempt_writebacks_after_takeover_count_cost_once(
+    patched_get_db_connection,
+    test_db_uri: str,
+):
+    """After a newer attempt takes over the parent row (`attempt=2`), two
+    concurrent connections writing back the superseded `attempt=1` (`indeterminate`
+    and `done`) must still serialize on the parent row lock (`WHERE invocation_id`)
+    so the late attempt's cost and usage fold into the parent row exactly once
+    without clobbering `attempt=2`'s state or response."""
+    inv = "test-stale-overlap-" + uuid.uuid4().hex
+    attempt1 = await _claim(inv)
+    assert attempt1 == 1
+
+    # Age attempt 1 past stale_after_s and reclaim as attempt 2 (inserts crash
+    # placeholder for attempt 1 and bumps parent to attempt 2 pending).
+    async with patched_get_db_connection() as setup_conn:
+        async with setup_conn.transaction():
+            await setup_conn.execute(
+                """
+                UPDATE dalton_llm_journal
+                SET claimed_at = NOW() - INTERVAL '1 hour'
+                WHERE invocation_id = %s
+                """,
+                (inv,),
+            )
+
+    action, reclaimed = await claim_journal_invocation(
+        invocation_id=inv,
+        user_id=None,
+        scope_ref="test:late-done",
+        purpose="test",
+        model_key="claude-opus-5-5",
+        provider="anthropic",
+        billing_type="cash",
+        request_hash="h-" + inv,
+        stale_after_s=1,
+        resend_indeterminate=True,
+    )
+    assert action == "claimed"
+    assert int(reclaimed["attempt"]) == 2
+    assert reclaimed["state"] == "pending"
+
+    usage_a1 = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+    conn_a_wrote = asyncio.Event()
+    release_conn_a = asyncio.Event()
+
+    async def _run_conn_a() -> dict | None:
+        async with await psycopg.AsyncConnection.connect(
+            test_db_uri, autocommit=False
+        ) as conn_a:
+            async with conn_a.transaction():
+                res = await complete_journal_failed(
+                    inv,
+                    attempt=attempt1,
+                    error_kind="cancelled",
+                    error_text="stale attempt 1 cancelled",
+                    state="indeterminate",
+                    usage=usage_a1,
+                    cash_usd=Decimal("0.5"),
+                    notional_usd=Decimal("0.7"),
+                    conn=conn_a,
+                )
+                conn_a_wrote.set()
+                await asyncio.wait_for(release_conn_a.wait(), timeout=10)
+                return res
+
+    conn_b_pid_ready = asyncio.Event()
+    conn_b_pid: int | None = None
+
+    async def _run_conn_b() -> dict | None:
+        nonlocal conn_b_pid
+        async with await psycopg.AsyncConnection.connect(
+            test_db_uri, autocommit=False
+        ) as conn_b:
+            conn_b_pid = conn_b.info.backend_pid
+            conn_b_pid_ready.set()
+            async with conn_b.transaction():
+                return await complete_journal_done(
+                    inv,
+                    attempt=attempt1,
+                    response={"text": "stale-attempt-1"},
+                    usage=usage_a1,
+                    cash_usd=Decimal("0.5"),
+                    notional_usd=Decimal("0.7"),
+                    conn=conn_b,
+                )
+
+    task_a = asyncio.create_task(_run_conn_a())
+    task_b: asyncio.Task[dict | None] | None = None
+    try:
+        await asyncio.wait_for(conn_a_wrote.wait(), timeout=5)
+
+        task_b = asyncio.create_task(_run_conn_b())
+        await asyncio.wait_for(conn_b_pid_ready.wait(), timeout=5)
+        assert conn_b_pid is not None
+
+        deadline = asyncio.get_running_loop().time() + 5.0
+        blocked = False
+        while asyncio.get_running_loop().time() < deadline:
+            async with patched_get_db_connection() as obs_conn:
+                async with obs_conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        """
+                        SELECT wait_event_type
+                        FROM pg_stat_activity
+                        WHERE datname = current_database()
+                          AND pid = %s
+                          AND wait_event_type = 'Lock'
+                        """,
+                        (conn_b_pid,),
+                    )
+                    if await cur.fetchone() is not None:
+                        blocked = True
+                        break
+            await asyncio.sleep(0.02)
+
+        assert blocked, "Conn B did not block on Conn A's parent row lock after takeover"
+        assert not task_b.done()
+
+        release_conn_a.set()
+        res_a = await asyncio.wait_for(task_a, timeout=5)
+        res_b = await asyncio.wait_for(task_b, timeout=5)
+    finally:
+        release_conn_a.set()
+        for t in (task_a, task_b):
+            if t is not None and not t.done():
+                t.cancel()
+                try:
+                    await t
+                except BaseException:
+                    pass
+
+    # Neither stale writeback may claim ownership of attempt 2's parent row.
+    assert res_a is None
+    assert res_b is None
+
+    row = await fetch_journal_entry(inv)
+    assert row is not None
+    assert row["attempt"] == 2
+    assert row["state"] == "pending"
+    assert row["response"] is None
+    assert Decimal(str(row["cash_usd"])) == Decimal("0.5")
+    assert Decimal(str(row["notional_usd"])) == Decimal("0.7")
+    assert row["usage"]["input_tokens"] == 100
+    assert row["usage"]["output_tokens"] == 20
+    assert row["usage"]["total_tokens"] == 120
+    assert len(row["usage"]["per_call_usages"]) == 1
+
+    attempts = await _fetch_attempts(patched_get_db_connection, inv, attempt1)
+    assert len(attempts) == 1
+    assert Decimal(str(attempts[0]["cash_usd"])) == Decimal("0.5")
+    assert Decimal(str(attempts[0]["notional_usd"])) == Decimal("0.7")
+    assert attempts[0]["usage_known"] is True
+    assert attempts[0]["usage"]["total_tokens"] == 120
