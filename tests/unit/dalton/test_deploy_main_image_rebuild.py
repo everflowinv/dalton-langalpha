@@ -525,7 +525,7 @@ case "${{1:-}}" in
       fi
       echo "Successfully built ${{cand_img:-dalton-langalpha-backend:latest}}"
       exit 0
-    elif [[ "$*" == *" run --rm --no-deps -T "* ]] && [[ "$*" == *"--entrypoint  backend "* ]]; then
+    elif [[ "$*" == *" run --rm --no-deps -T "* ]] && [[ "$*" == *"--entrypoint  -e PYTHONPATH=/app/src backend "* ]]; then
       cand_img=""
       cname=""
       prev=""

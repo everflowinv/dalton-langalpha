@@ -1782,9 +1782,13 @@ _rebuild_backend_image_if_needed() {
   import_container_name="dalton-import-check-$$"
   ACTIVE_IMPORT_CHECK_CONTAINER="$import_container_name"
   echo "$(date '+%T') verifying Python imports inside candidate image ${IMAGE_CANDIDATE_TAG} (container=${import_container_name}, timeout=${BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT}s)"
+  # The image installs the root package (ptc_agent) editable only when the entrypoint's
+  # `uv run` starts; bare .venv python needs /app/src on its path, as the server has at runtime.
   _run_cmd_in_pgid_with_timeout "$BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT" 0 "$check_out_file" \
     docker compose "${BACKEND_COMPOSE_ARGS[@]}" -f "$candidate_override_file" \
-    run --rm --no-deps -T --name "$import_container_name" --entrypoint "" backend /app/.venv/bin/python -B -c "$BACKEND_IMAGE_IMPORT_CHECK_CODE" || check_rc=$?
+    run --rm --no-deps -T --name "$import_container_name" --entrypoint "" \
+    -e PYTHONPATH=/app/src \
+    backend /app/.venv/bin/python -B -c "$BACKEND_IMAGE_IMPORT_CHECK_CODE" || check_rc=$?
   cleanup_rc=0
   _cleanup_import_check_container "$import_container_name" || cleanup_rc=$?
   if [ "$cleanup_rc" -eq 0 ]; then
