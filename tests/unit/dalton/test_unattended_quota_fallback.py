@@ -2012,3 +2012,147 @@ def test_d10_channel_notice_omits_passed_or_legacy_recovery_times():
         reset_at=now - timedelta(minutes=5), now=now, tz=timezone.utc,
     )
     assert "预计" not in passed and "冷却中" in passed
+
+
+def test_format_unattended_quota_notice_omits_passed_reset_at() -> None:
+    """`format_unattended_quota_notice` omits '预计 ... 恢复' once `reset_at` has passed."""
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+
+    future_no_fb = uf.format_unattended_quota_notice(
+        "subscription_quota_exhausted",
+        model_name="claude-opus-5-5-oauth",
+        reset_at=now + timedelta(hours=1),
+        now=now,
+    )
+    assert "预计" in future_no_fb and "恢复" in future_no_fb
+
+    future_with_fb = uf.format_unattended_quota_notice(
+        "subscription_quota_exhausted",
+        model_name="claude-opus-5-5-oauth",
+        reset_at=now + timedelta(hours=1),
+        fallback_model="gemini-4-hydrogen-high-oauth",
+        now=now,
+    )
+    assert "预计" in future_with_fb and "gemini-4-hydrogen-high-oauth" in future_with_fb
+
+    for stale_reset in (now, now - timedelta(minutes=5)):
+        passed_no_fb = uf.format_unattended_quota_notice(
+            "subscription_quota_exhausted",
+            model_name="claude-opus-5-5-oauth",
+            reset_at=stale_reset,
+            now=now,
+        )
+        assert "预计" not in passed_no_fb
+        assert "恢复时间未知" in passed_no_fb
+
+        passed_with_fb = uf.format_unattended_quota_notice(
+            "subscription_quota_exhausted",
+            model_name="claude-opus-5-5-oauth",
+            reset_at=stale_reset,
+            fallback_model="gemini-4-hydrogen-high-oauth",
+            now=now,
+        )
+        assert "预计" not in passed_with_fb
+        assert "恢复时间未知" in passed_with_fb
+        assert "gemini-4-hydrogen-high-oauth" in passed_with_fb
+
+
+@pytest.mark.asyncio
+async def test_legacy_cooldown_record_with_only_refusal_until_stays_in_cooldown_and_reset_at_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy Redis cooldown record carrying only `refusal.until` (no `provider_reset_at`):
+    still judged as active cooldown, with `reset_at is None` and no '预计' ETA in message."""
+    user_id = "user-legacy-until"
+    model_name = "gpt-6.2-sol-oauth"
+    provider = "codex-oauth"
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    conn_row = {
+        "account_id": "acct-legacy-1",
+        "email": "legacy@everflow.test",
+        "plan_type": "pro",
+        "expires_at": now + timedelta(hours=2),
+        "updated_at": now - timedelta(hours=1),
+        "needs_reauth_at": None,
+        "last_error_code": None,
+        "is_live": True,
+    }
+    monkeypatch.setattr(
+        oauth_tokens_db,
+        "get_oauth_connection",
+        create_autospec(oauth_tokens_db.get_oauth_connection, instance=False, return_value=conn_row),
+    )
+    monkeypatch.setattr(
+        uf,
+        "_resolve_model_subscription_info",
+        create_autospec(
+            uf._resolve_model_subscription_info,
+            instance=False,
+            return_value=(provider, provider, "gpt-6.2-sol", False),
+        ),
+    )
+
+    cred_id = uf.resolve_oauth_credential_id_from_row(conn_row)
+    cooldown_key = uf.build_quota_cooldown_key(
+        user_id=user_id,
+        model_name=model_name,
+        provider=provider,
+        credential_id=cred_id,
+        account_id="acct-legacy-1",
+    )
+    assert cooldown_key is not None
+
+    redis_store: dict[str, Any] = {}
+
+    class _FakeRedis:
+        async def get(self, key: str) -> Any:
+            return redis_store.get(key)
+
+    from src.utils.cache import redis_cache as redis_cache_mod
+
+    monkeypatch.setattr(
+        redis_cache_mod,
+        "get_cache_client",
+        create_autospec(redis_cache_mod.get_cache_client, instance=False, return_value=_FakeRedis()),
+    )
+
+    # 1) Legacy record: only refusal.until, no provider_reset_at -> still cooling down, reset_at is None
+    redis_store[cooldown_key] = {
+        "expires_at": (now + timedelta(minutes=30)).timestamp(),
+        "refusal": {
+            "reason": "plan_limit",
+            "until": (now + timedelta(minutes=30)).isoformat(),
+        },
+    }
+    avail_legacy = await uf.inspect_subscription_availability(user_id, model_name, now=now)
+    assert avail_legacy.available is False
+    assert avail_legacy.kind == "quota_cooldown"
+    assert avail_legacy.refusal_code == "plan_limit"
+    assert avail_legacy.reset_at is None
+    assert "预计" not in (avail_legacy.message or "")
+    assert "恢复时间未知" in (avail_legacy.message or "")
+
+    # 2) Control: provider_reset_at already passed while internal expires_at is still active ->
+    #    still cooling down, message omits "预计"
+    passed_reset = now - timedelta(minutes=5)
+    redis_store[cooldown_key] = {
+        "expires_at": (now + timedelta(minutes=20)).timestamp(),
+        "provider_reset_at": passed_reset.isoformat(),
+        "refusal": {"reason": "plan_limit", "until": passed_reset.isoformat()},
+    }
+    avail_passed = await uf.inspect_subscription_availability(user_id, model_name, now=now)
+    assert avail_passed.available is False
+    assert avail_passed.kind == "quota_cooldown"
+    assert "预计" not in (avail_passed.message or "")
+    assert "恢复时间未知" in (avail_passed.message or "")
+
+
+def test_legacy_record_with_credential_reason_rerenders_as_auth_notice():
+    """Records saved before `notice_kind` existed: a credential-shaped reason stays an auth notice."""
+    from src.dalton.llm.unattended_fallback import _resolve_record_notice_kind
+
+    assert _resolve_record_notice_kind({"reason": "missing_refresh_token"}) == "oauth_auth_unavailable"
+    assert _resolve_record_notice_kind({"reason": "needs_reauth"}) == "oauth_auth_unavailable"
+    assert _resolve_record_notice_kind({"reason": "plan_limit"}) == "subscription_quota_exhausted"
+    assert _resolve_record_notice_kind({"reason": "out_of_credit"}) == "subscription_quota_exhausted"
+    assert _resolve_record_notice_kind({"notice_kind": "subscription_quota_exhausted", "reason": "needs_reauth"}) == "subscription_quota_exhausted"

@@ -1491,6 +1491,7 @@ async def resolve_turn_config_with_automation_inheritance(
                             "fallback_model": chosen,
                             "provider": primary_avail.provider,
                             "reason": primary_avail.refusal_code or kind,
+                            "notice_kind": kind,
                             "reset_at": (
                                 primary_avail.reset_at.isoformat()
                                 if primary_avail.reset_at is not None
@@ -1509,6 +1510,7 @@ async def resolve_turn_config_with_automation_inheritance(
                             "fallback_model": chosen,
                             "provider": primary_avail.provider,
                             "reason": primary_avail.refusal_code or kind,
+                            "notice_kind": kind,
                             "notice": format_unattended_quota_notice(
                                 kind,
                                 model_name=primary_probe_model,

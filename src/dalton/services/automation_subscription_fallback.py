@@ -430,6 +430,7 @@ async def resolve_with_subscription_fallback(
                 "fallback_model": chosen_model,
                 "provider": failed_provider,
                 "reason": reason,
+                "notice_kind": "oauth_auth_unavailable",
                 "reset_at": None,
                 "notice": format_channel_quota_fallback_notice(
                     original_model=orig_label,
@@ -619,6 +620,7 @@ async def resolve_automation_turn_llm_config(
                             "fallback_model": chosen,
                             "provider": avail.provider,
                             "reason": avail.refusal_code or kind,
+                            "notice_kind": kind,
                             "reset_at": (
                                 avail.reset_at.isoformat() if avail.reset_at is not None else None
                             ),
@@ -635,6 +637,7 @@ async def resolve_automation_turn_llm_config(
                             "fallback_model": chosen,
                             "provider": avail.provider,
                             "reason": avail.refusal_code or kind,
+                            "notice_kind": kind,
                             "notice": format_unattended_quota_notice(
                                 kind,
                                 model_name=probe_model,

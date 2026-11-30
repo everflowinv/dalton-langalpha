@@ -16980,13 +16980,19 @@ async def _update_inbound_progress_once(
                             if (
                                 isinstance(fb_meta, dict)
                                 and fb_meta.get("scope") == "channel_chat"
-                                and isinstance(fb_meta.get("notice"), str)
-                                and fb_meta["notice"].strip()
                             ):
-                                channel_fallback_notice = fb_meta["notice"].strip()
-                                raw_fb_model = fb_meta.get("fallback_model")
-                                if isinstance(raw_fb_model, str) and raw_fb_model.strip():
-                                    channel_fallback_model = raw_fb_model.strip()
+                                from src.dalton.llm.unattended_fallback import (
+                                    format_channel_fallback_notice_from_record,
+                                )
+
+                                rendered_notice = format_channel_fallback_notice_from_record(
+                                    fb_meta
+                                )
+                                if rendered_notice:
+                                    channel_fallback_notice = rendered_notice
+                                    raw_fb_model = fb_meta.get("fallback_model")
+                                    if isinstance(raw_fb_model, str) and raw_fb_model.strip():
+                                        channel_fallback_model = raw_fb_model.strip()
                         except Exception:
                             logger.debug(
                                 "Could not read channel subscription_fallback notice for run_id=%s",
