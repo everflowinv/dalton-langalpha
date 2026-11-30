@@ -888,8 +888,23 @@ async def complete_journal_done(
                         completed_at = NOW(),
                         response = %s::jsonb,
                         usage = {usage_clause},
-                        cash_usd = COALESCE(cash_usd, 0) + %s,
-                        notional_usd = COALESCE(notional_usd, 0) + %s,
+                        -- A late `done` after this same attempt was already marked
+                        -- `indeterminate` (which folded the attempt's cost in) must not
+                        -- add the cost a second time; the response is still written.
+                        cash_usd = COALESCE(cash_usd, 0) + CASE WHEN state = 'indeterminate' AND EXISTS (
+                            SELECT 1 FROM dalton_llm_journal_attempts a0
+                            WHERE a0.invocation_id = dalton_llm_journal.invocation_id
+                              AND a0.attempt = dalton_llm_journal.attempt
+                              AND NOT (a0.error_kind = 'crash' AND a0.usage_known = FALSE
+                                       AND a0.cash_usd = 0 AND a0.notional_usd = 0)
+                        ) THEN 0 ELSE %s END,
+                        notional_usd = COALESCE(notional_usd, 0) + CASE WHEN state = 'indeterminate' AND EXISTS (
+                            SELECT 1 FROM dalton_llm_journal_attempts a0
+                            WHERE a0.invocation_id = dalton_llm_journal.invocation_id
+                              AND a0.attempt = dalton_llm_journal.attempt
+                              AND NOT (a0.error_kind = 'crash' AND a0.usage_known = FALSE
+                                       AND a0.cash_usd = 0 AND a0.notional_usd = 0)
+                        ) THEN 0 ELSE %s END,
                         provider = COALESCE(%s, provider),
                         billing_type = COALESCE(%s, billing_type),
                         error_kind = NULL,
