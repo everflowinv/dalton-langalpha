@@ -26,8 +26,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 字段见 [references/sector-fields.md](references/sector-fields.md)，要点：
 
 - `name` / `name_zh` / `kind`（`sector` | `theme` | `value_chain`）/ `definition` / `boundaries`（明确纳入与排除，防止与相邻单元重叠）/ `coverage_stage: "onboarding"` / `one_liner`（≤200 字一句话）必写；
-- `scope.regions` 与 `scope.markets`、`value_chain`（产业链环节，按上下游顺序）、`wiki_slug`（共享 wiki 的行业目录，只读映射）按实际填写；`research_tz`（IANA 时区）**P3 起参与本行业的议程到期计算**（日期按它解释，带时区偏移的时刻原样生效；未填写时退回用户时区），仅影响行业议程，公司路径仍按公司/交易所规则；
-- `members`：成员公司清单——每项 `name` 必填，`ticker` / `unit_id` 可选（没有就省略，**不得为行业或未确认的成员编造 ticker**），`scope`（关联范围，如"只计 AI 加速卡收入"）/ `reason` / `valid_until` 可选（一家公司可属多个行业，各关系标各自范围），`workspace_created` 默认 false。**登记成员不自动创建公司工作区**：是否建工作区由 Home 决定，建好后把对应成员 `workspace_created` 改 true。
+- `scope.regions` 与 `scope.markets`、`value_chain`（产业链环节，按上下游顺序；在 `note` 中写明行业集中度、利润池落在哪一环与进入壁垒）、`wiki_slug`（共享 wiki 的行业目录，只读映射）按实际填写；`research_tz`（IANA 时区）**P3 起参与本行业的议程到期计算**（日期按它解释，带时区偏移的时刻原样生效；未填写时退回用户时区），仅影响行业议程，公司路径仍按公司/交易所规则；
+- `members`：成员公司清单——每项 `name` 必填，`ticker` / `unit_id` 可选（没有就省略，**不得为行业或未确认的成员编造 ticker**），`scope`（关联范围，如"只计 AI 加速卡收入"）/ `note`（按“实际怎么赚钱”标注成员的商业模式原型，见 `references/sector-fields.md` 行业镜头规范）/ `reason` / `valid_until` 可选（一家公司可属多个行业，各关系标各自范围），`workspace_created` 默认 false。**登记成员不自动创建公司工作区**：是否建工作区由 Home 决定，建好后把对应成员 `workspace_created` 改 true。
 - 示例 create 值：
 
 ```json
@@ -61,7 +61,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 - 支柱写行业核心假设、周期位置、预期差；阈值用行业级指标（量价、产能利用率、资本开支增速），不用公司目标价；
 - **不强制公司专属字段**：`house_view.target`（目标价）不写——首期不做行业 House View，`house_view` 写 `stance`/`conviction`（没有预期差就 `no_view`/`none`）与 `summary` 即可；
-- 证据引用行业来源（协会统计 `official_data`、监管原文、卖方行业报告），figures 的口径与期间照实拆。
+- 证据引用行业来源（协会统计 `official_data`、监管原文、卖方行业报告），figures 的口径与期间照实拆；市场规模写明自建测算或外推数及截至日期（12 个月有效期），行业估值镜头、来源层级、必守规则及未建档行业的现场七节镜头按 `references/sector-fields.md` 执行。
 
 ### 第 3 步：行业版 `agenda`
 

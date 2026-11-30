@@ -1,6 +1,6 @@
 # 初次覆盖 D 支线规则：估值历史与可比分析（`branch-valuation-history.md`）
 
-本文件定义 `initial-coverage` workflow 阶段 1D「估值历史与可比支线」（输出 `research/<D>-ic/valuation.md` 与 `research/<D>-ic/comps.xlsx`）的 6 条核心规则。执行前先读 `.agents/skills/dalton-conventions/SKILL.md` 与 `.agents/skills/comps-analysis/SKILL.md`。
+本文件定义 `initial-coverage` workflow 阶段 1D「估值历史与可比支线」（输出 `research/<D>-ic/valuation.md` 与 `research/<D>-ic/comps.xlsx`）的 6 条核心规则。执行前先读 `.agents/skills/dalton-conventions/SKILL.md` 与 `.agents/skills/dalton-comps-analysis/SKILL.md`。
 
 ---
 
@@ -49,10 +49,10 @@ $$\ln\left(\frac{P_1}{P_0}\right) = \ln\left(\frac{\text{EPS}_1}{\text{EPS}_0}\r
 
 ---
 
-## 4. 可比公司估值表（复用 `comps-analysis` 输出 `comps.xlsx`）
+## 4. 可比公司估值表（复用 `dalton-comps-analysis` 输出 `comps.xlsx`）
 
-- 严格调用并遵循 `.agents/skills/comps-analysis/SKILL.md` 的方法（初次覆盖采用 **screen-grade** 精度即可，重在同口径横向可比与统计汇总）。
-- **同业样本选择**：至少包含 **3 家以上一档直接可比公司（Tier-1 Peers）**（若有二档生态或跨市场可比公司可分档列示，并说明选取理由）。
+- 严格调用并遵循 `.agents/skills/dalton-comps-analysis/SKILL.md` 的方法（初次覆盖采用 **screen-grade** 精度即可，重在同口径横向可比与统计汇总）。
+- **同业样本选择与口径对齐**：至少包含 **3 家以上一档直接可比公司（Tier-1 Peers）**（若有二档生态或跨市场可比公司可分档列示，并说明选取理由）。采用 P/E 目标或同业 P/E 比较时，对公司调整后 EPS 逐项判定接受还是拒绝，股权激励费用（SBC）是否剔除由本方决定，并确保同一张表内所有同业倍数使用同一盈利口径。
 - **输出要求**：
   1. 生成带动态公式与统计汇总行（Max、75th Percentile、Median、Mean、25th Percentile、Min）的工作簿 `research/<D>-ic/comps.xlsx`；
   2. 在 `research/<D>-ic/valuation.md` 中内嵌 Markdown 摘要表（包含：代码、市值、EV、未来两年收入增速、毛利率、EBITDA/营业利润率、NTM P/E、NTM EV/EBITDA、NTM EV/Sales、PEG），每个同业数字标明数据日期与来源。

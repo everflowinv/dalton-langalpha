@@ -50,12 +50,13 @@ Conviction Call（高确信度投资建议）是 Dalton 研究体系的最高级
 3. **为什么错误定价至今仍存、何时因何催化剂纠正？**（从惯性外推 / 拥挤交易 / 旧叙事锚定 / 近因偏差 / 卖方覆盖盲区中指明原因，并给出带具体日期窗口与置信度的重估催化剂）
 
 ### Step 4：可证伪主张（Falsifiable Claims，2–5 条）
-列出支撑本次 Call 的 2–5 条核心可证伪主张，每条必填 7 列：
+列出支撑本次 Call 的 2–5 条核心可证伪主张——**每条主张都必须承重，删掉任一条推荐结论就会改变**（不放凑数主张）。每条必填 7 列：
 `主张｜今日证据｜证据标签（事实/公司表态/一致预期/模型推导/判断/假设）｜若为真的财务/估值含义｜检验指标｜证伪条件（量化阈值）｜揭晓时间窗口`
 
 ### Step 5：三档情景与 `thesis.underwriting` 赔率卡计算
 1. 构建 **Bear / Base / Bull** 三档情景并写入 `thesis.underwriting`（字段结构见 `.agents/skills/dalton-knowledge/references/structured-write-example.md`）：
    - 每档 `states[]` 必须写明：情景名称 `name`（`bear` / `base` / `bull`）、成立与失效条件 `condition`、计算定义 `calc`（`method="eps_pe"` 时填目标期 `period`、盈利口径 `basis`、EPS 区间 `eps`、估值倍数区间 `multiple` 与来源引用 `sources`；完整覆盖有已登记模型时优先用 `method="reference"`，填 `price_range` 与指向 `data/models.json` 已登记模型工作表单元格的 `ref`，如 `"model/META-model-v01.xlsx#Valuation!G18"`，或指向 `thesis.evidence` 中计算类证据的 `ref`），以及期限内每股现金回报 `cash_return_per_share` 与关联分歧 `debate_ids`。
+   - **悲观情景生存检查（`protection.survival`）**：核验公司在低谷期的流动性、债务契约（covenant）余量以及持有期内的债务到期墙，确认无需稀释性融资即可撑过低谷。
    - **情景权重区间可选**（`weight_bounds`）：仅在有客观依据（历史基率或二元事件，填 `bear`、`base`、`bull` 区间与 `rationale`、`sources`；若为风险中性期权隐含概率，必须在 `rationale` 中写明“风险中性”且仅作展示参考，不能支撑 `high` 确信）时填写，严禁编造无来源的概率点值。
 2. **先调用 `knowledge_update(doc="thesis", dry_run=True, ...)` 查看赔率计算摘要**（严禁心算）：
    - 直接读取返回摘要中的：三情景价格区间与含现金终值、达标终值、两行固定测试权重（`base` 权重占 25% 与 50%）下的盈亏平衡所需概率（中点与自洽端点展示区间）、全部权重组合是否都过最低回报要求、最不利情景相对基准股价的不利变动幅度、估值倍数变动占目标回报比例及标签、基准股价是否过期。
@@ -70,12 +71,13 @@ Conviction Call（高确信度投资建议）是 Dalton 研究体系的最高级
 - **拟对冲风险**（板块 Beta / 大盘利率敏感度 / 单一原材料或汇率 / 竞争对手配对）
 - **对冲工具 / 配对标的**（行业 ETF、同组空头配对 Peer Pair、或期权结构）
 - **对冲成本、基差风险（Basis Risk）、残余风险与对冲失效情景**
-- **替代方案**：显式对比“直接缩小仓位（Down-sizing）”与“上对冲”的优劣。
+- **替代方案与否决红线**：显式对比“直接缩小仓位（Down-sizing）”与“上对冲”的优劣；**若某对冲方案会把核心建仓理由本身抵消掉，直接否掉该对冲，改为缩小仓位**。
 
-### Step 8：退出与监控机制（Exit & Monitoring）
-1. **三类退出边界**：止损复核线（Stop-loss review level）、基本面重估线（Reassessment level）、时间止损（Time stop：若至 `<YYYY-MM-DD>` 催化剂仍未兑现则无条件复盘退出）。
-2. **监控表（6 列齐全）**：`触发事件｜监控指标｜量化阈值｜数据来源｜日期或窗口｜正反两边各怎么做（若达标如何加仓/持有 vs 若破线如何减仓/止损）`（同步写入 `thesis.house_view.flip_conditions`）。
-3. **“什么会让我们改变主意”**：用一段话清晰定义空头（或反方）获胜的标志。
+### Step 8：退出、监控与交接跟踪（Exit, Monitoring & Handoff）
+1. **三类退出边界与跳空风险**：止损复核线（Stop-loss review level）、基本面重估线（Reassessment level）、时间止损（Time stop：若至 `<YYYY-MM-DD>` 催化剂仍未兑现则无条件复盘退出）。凡依赖财报、监管裁决等明确日期事件的仓位，估算最坏亏损时须按**跳空后的价格**而非止损挂单价计量（跳空风险）。
+2. **监控表（6 列齐全）**：`触发事件｜监控指标｜量化阈值｜数据来源｜日期或窗口｜正反两边各怎么做（若达标如何加仓/持有 vs 若破线如何减仓/止损）`（同步写入 `thesis.house_view.flip_conditions`）。**Step 4 的每条主张必须至少对应一个监控触发项**。
+3. **“什么会让我们改变主意”**：直接从 Step 4 各条主张的证伪条件列提炼成一段话，清晰定义反方获胜的标志。
+4. **交接给持续跟踪**：在 Step 9 写入知识层时完成交接映射——Step 4 主张写入 `thesis.pillars`，证伪条件写入各支柱的 `break`（证伪）阈值，监控触发项写入 `agenda` 的验证项或唤醒条件并标明**首次复核日期**，供 `dalton-thesis-delta` 持续盯盘。
 
 ### Step 9：撰写草稿、质检、更新知识层与发布审批
 1. 按 [templates/call.md](templates/call.md) 写入 `drafts/<YYYY-MM-DD>-call-<TICKER>.md`（赔率卡数字直接取 `knowledge_update(doc="thesis", dry_run=True)` 的计算摘要）。

@@ -9,7 +9,7 @@
 | 章节 | 规则摘要 | 上游真源路径 | JSON 路径 / 行号 |
 |---|---|---|---|
 | §1 角色与边界 | 基本面多头导向、不强迫看多、决策推导链与不参与的举证责任、PM 决定交易 | <!-- DALTON_CAP:researchdata_bridge -->`/Users/everflow/Projects/dalton-research-agent-os/deploy/phase9/p9a-research-playbook-v1.json`<!-- DALTON_CAP_ELSE -->`deploy/phase9/p9a-research-playbook-v1.json`<!-- /DALTON_CAP --><br>`docs/dalton/blueprint.md` | `$.investor_mandate` (L5–28)<br>§3.1 (L190–215) |
-| §2 与 `research-conventions` 的关系 | 6 项主题优先级对照表 | `docs/dalton/dev-guide/P0D-P1-data-and-onboarding.md` | §P1.1 (L911–921) |
+| §2 就绪等级、证据标签与判断边界 | readiness posture 五级定义、七类证据标签入口与判断/篇幅/语言边界 | `docs/dalton/dev-guide/P0D-P1-data-and-onboarding.md` | §P1.1 (L911–921) |
 | §3 八条底线 | 数字带来源/期间/口径、模型只由证据改动、五词结论、完整空方、来源身份、先量化异动、只写重要变化、诚实边界 | `docs/dalton/blueprint.md`<br>`p9a-research-playbook-v1.json` | §3.1 (L190–215)<br>`$.non_negotiables` (L29–42) |
 | §4 按任务找参考 | 任务到 `references/*.md` 的路由表 | `docs/dalton/dev-guide/P0D-P1-data-and-onboarding.md` | §P1.1 (L899–905) |
 | §5 合规口径 | 专家访谈、管理层交流<!-- DALTON_CAP:guidepoint -->、Guidepoint <!-- /DALTON_CAP -->合规可用；标身份不写姓名；单源估计<!-- DALTON_CAP:guidepoint -->；Guidepoint ≤20 词<!-- /DALTON_CAP --> | `~/.openclaw/workspace/skills/bullbear-discussion/references/common_task.md`<br>`docs/dalton/dev-guide/P0D-P1-data-and-onboarding.md` | L136–154 (尤其 L139)<br>§P1.1 (L922–930) |

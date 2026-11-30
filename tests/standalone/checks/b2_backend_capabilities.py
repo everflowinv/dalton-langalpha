@@ -48,7 +48,7 @@ DEFAULT_USER_ID = "local-dev-user"
 HTTP_TIMEOUT_S = 30.0
 DOCKER_TIMEOUT_S = 120.0
 REQUIRED_DALTON_REVISIONS = ("d045", "d047")
-EXPECTED_CORE_DEFAULT_CAPABILITIES: list[str] = ["company_wiki"]
+EXPECTED_CORE_DEFAULT_CAPABILITIES: list[str] = ["company_wiki", "upstream_research_skills"]
 _DALTON_REV_RE = re.compile(r"\b(d\d+)\b")
 
 

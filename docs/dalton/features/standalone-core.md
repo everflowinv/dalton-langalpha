@@ -254,7 +254,8 @@ class CapabilityId(StrEnum):
     DATA_JOBS            = "data_jobs"             # 确定性定时数据采集任务与看板源
     FUND_AUTOMATIONS     = "fund_automations"      # 内部定时简报模板、市场摘要与播客周报工具
     PROBLEM_REPORTS      = "problem_reports"       # 内部运行问题工单上报工具（report_issue）
-    NATIVE_OAUTH_SYNC    = "native_oauth_sync"     # 私有订阅 OAuth 模型目录与同步面板
+    NATIVE_OAUTH_SYNC        = "native_oauth_sync"         # 私有订阅 OAuth 模型目录与同步面板
+    UPSTREAM_RESEARCH_SKILLS = "upstream_research_skills"  # 上游 langalpha-research 技能包与上游 onboarding（Core 默认开，Everflow 默认关）
 ```
 
 - **首阶段部署静态固定与多进程一致性**：第 ① 阶段所有能力开关随容器部署配置静态确定（修改能力需重启后端容器），`effective_capabilities()` 通过纯函数计算并产出确定性的 `capabilities_fingerprint()` 短哈希，天然保证 `--workers 2` 多进程间视图一致；后台定时循环继续复用现有的 PostgreSQL / Redis 分布式锁。第 ② 阶段引入在线插件热安装时，将另行设计跨进程配置广播、已建立的 MCP 连接撤销（`src/ptc_agent/core/mcp_registry.py:841-879`）与在线沙箱热同步。

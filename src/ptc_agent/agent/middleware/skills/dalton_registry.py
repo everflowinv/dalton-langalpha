@@ -59,12 +59,50 @@ def _is_transcription_switch_on() -> bool:
         in _TRANSCRIPTION_SWITCH_VALUES
     )
 
-# Upstream task skills a Dalton skill already does inside the Dalton loop
-# (knowledge layer, five-word verdict, language review, completion contract).
-# Left in the registry, the model can route a covered company's task to the
-# upstream one and the loop breaks: no verdict, no thesis update, output in
-# DOCX. Building blocks Dalton workflows call by path (research-conventions,
-# check-model, model-update, 3-statements, dcf-model, comps-analysis) stay.
+# Feature-flagged Dalton skills (mirroring upstream `market-watch`).
+_DALTON_SKILL_FEATURES: Mapping[str, str] = MappingProxyType(
+    {
+        "dalton-market-watch": "market_watch",
+    }
+)
+
+# All 21 skills in the upstream `langalpha-research` bundle. Gated on
+# `CapabilityId.UPSTREAM_RESEARCH_SKILLS` (Standalone Core default on,
+# Everflow default off) so Everflow production routes every research task
+# through Dalton's own skills while Standalone Core preserves upstream defaults.
+UPSTREAM_RESEARCH_BUNDLE_SKILLS: frozenset[str] = frozenset({
+    "research-conventions",
+    "comps-analysis",
+    "dcf-model",
+    "earnings-preview",
+    "company-profile",
+    "idea-generation",
+    "check-model",
+    "morning-note",
+    "catalyst-calendar",
+    "check-deck",
+    "thesis-tracker",
+    "portfolio-diagnosis",
+    "model-update",
+    "impact-analysis",
+    "trade-pitch",
+    "3-statements",
+    "earnings-analysis",
+    "sector-overview",
+    "competitive-analysis",
+    "initiating-coverage",
+    "market-watch",
+})
+
+# Upstream `onboarding` (in `langalpha-service`) fires at the exact same
+# first-run moment as `dalton-onboarding` and routes to brokerage connect.
+# Gate it on the same `UPSTREAM_RESEARCH_SKILLS` capability so Everflow drops
+# it from every registry accessor without hiding the rest of `langalpha-service`.
+UPSTREAM_RESEARCH_GATED_SKILLS: frozenset[str] = UPSTREAM_RESEARCH_BUNDLE_SKILLS | frozenset({
+    "onboarding",
+})
+
+# Backward-compatible subset of upstream task skills superseded by Dalton workflows.
 SUPERSEDED_UPSTREAM_SKILLS: frozenset[str] = frozenset({
     "thesis-tracker",        # dalton-thesis-delta + dalton-knowledge + dalton-agenda
     "earnings-analysis",     # dalton-earnings-flash + dalton-earnings-deep
@@ -72,40 +110,40 @@ SUPERSEDED_UPSTREAM_SKILLS: frozenset[str] = frozenset({
     "morning-note",          # dalton-thesis-delta + dalton-stock-move + weekly push
     "catalyst-calendar",     # dalton-earnings-calendar + agenda watch events
     "initiating-coverage",   # dalton-initial-coverage + dalton-full-coverage
-    "company-profile",       # dalton-company-background
+    "company-profile",       # dalton-company-background + dalton-company-profile
     "trade-pitch",           # dalton-call + dalton-bullbear
     "sector-overview",       # dalton-init-sector + dalton-topic-research
 })
 
 # (skill_name, command, requires)
 _DALTON_SKILL_SPECS: tuple[tuple[str, str | None, tuple[str, ...]], ...] = (
-    ("dalton-conventions", None, ("research-conventions",)),
-    ("dalton-init-company", "dalton-init-company", ("dalton-conventions", "research-conventions")),
-    ("dalton-init-sector", None, ("dalton-conventions", "research-conventions", "dalton-knowledge")),
-    ("dalton-knowledge", None, ("dalton-conventions", "research-conventions")),
-    ("dalton-publish", "dalton-publish", ("dalton-conventions", "research-conventions")),
-    ("dalton-agenda", None, ("dalton-conventions", "research-conventions")),
-    ("dalton-research-director", "dalton-director", ("dalton-conventions", "research-conventions")),
-    ("dalton-financial-lenses", "dalton-financial-lenses", ("dalton-conventions", "research-conventions")),
-    ("dalton-model", "dalton-model", ("dalton-conventions", "research-conventions")),
-    ("dalton-company-background", "dalton-company-background", ("dalton-conventions", "research-conventions")),
-    ("dalton-bullbear", "bullbear", ("dalton-conventions", "research-conventions", _RW)),
-    ("dalton-initial-coverage", "initial-coverage", ("dalton-conventions", "research-conventions", _RW)),
-    ("dalton-full-coverage", "full-coverage", ("dalton-conventions", "research-conventions", "dalton-model", _RW)),
-    ("dalton-earnings-calendar", "dalton-earnings-calendar", ("dalton-conventions", "research-conventions")),
-    ("dalton-earnings-preview", "dalton-earnings-preview", ("dalton-conventions", "research-conventions")),
-    ("dalton-earnings-flash", "dalton-earnings-flash", ("dalton-conventions", "research-conventions")),
-    ("dalton-earnings-deep", "dalton-earnings-deep", ("dalton-conventions", "research-conventions", "dalton-model", _RW)),
-    ("dalton-stock-move", "dalton-stock-move", ("dalton-conventions", "research-conventions")),
-    ("dalton-thesis-delta", "dalton-thesis-delta", ("dalton-conventions", "research-conventions")),
-    ("dalton-bullbear-tracker", None, ("dalton-thesis-delta", "dalton-conventions", "research-conventions")),
-    ("dalton-sector-delta", None, ("dalton-conventions", "research-conventions", "dalton-knowledge", "dalton-agenda")),
-    ("dalton-filing-review", "dalton-filing-review", ("dalton-conventions", "research-conventions")),
-    ("dalton-weekly-review", "weekly-review", ("dalton-conventions", "research-conventions", _RW)),
-    ("dalton-topic-research", "topic-research", ("dalton-conventions", "research-conventions", _RW)),
-    ("dalton-call", "dalton-call", ("dalton-conventions", "research-conventions")),
-    ("dalton-pm-qa", "pm-qa", ("dalton-conventions", "research-conventions")),
-    ("dalton-transcript-polish", "transcribe", ("dalton-conventions", "research-conventions")),
+    ("dalton-conventions", None, ()),
+    ("dalton-init-company", "dalton-init-company", ("dalton-conventions",)),
+    ("dalton-init-sector", None, ("dalton-conventions", "dalton-knowledge")),
+    ("dalton-knowledge", None, ("dalton-conventions", "dalton-idea-generation")),
+    ("dalton-publish", "dalton-publish", ("dalton-conventions",)),
+    ("dalton-agenda", None, ("dalton-conventions",)),
+    ("dalton-research-director", "dalton-director", ("dalton-conventions",)),
+    ("dalton-financial-lenses", "dalton-financial-lenses", ("dalton-conventions",)),
+    ("dalton-model", "dalton-model", ("dalton-conventions",)),
+    ("dalton-company-background", "dalton-company-background", ("dalton-conventions",)),
+    ("dalton-bullbear", "bullbear", ("dalton-conventions", _RW)),
+    ("dalton-initial-coverage", "initial-coverage", ("dalton-conventions", "dalton-comps-analysis", _RW)),
+    ("dalton-full-coverage", "full-coverage", ("dalton-conventions", "dalton-model", "dalton-comps-analysis", _RW)),
+    ("dalton-earnings-calendar", "dalton-earnings-calendar", ("dalton-conventions",)),
+    ("dalton-earnings-preview", "dalton-earnings-preview", ("dalton-conventions",)),
+    ("dalton-earnings-flash", "dalton-earnings-flash", ("dalton-conventions",)),
+    ("dalton-earnings-deep", "dalton-earnings-deep", ("dalton-conventions", "dalton-model", _RW)),
+    ("dalton-stock-move", "dalton-stock-move", ("dalton-conventions",)),
+    ("dalton-thesis-delta", "dalton-thesis-delta", ("dalton-conventions",)),
+    ("dalton-bullbear-tracker", None, ("dalton-thesis-delta", "dalton-conventions")),
+    ("dalton-sector-delta", None, ("dalton-conventions", "dalton-knowledge", "dalton-agenda")),
+    ("dalton-filing-review", "dalton-filing-review", ("dalton-conventions",)),
+    ("dalton-weekly-review", "weekly-review", ("dalton-conventions", _RW)),
+    ("dalton-topic-research", "topic-research", ("dalton-conventions", _RW)),
+    ("dalton-call", "dalton-call", ("dalton-conventions",)),
+    ("dalton-pm-qa", "pm-qa", ("dalton-conventions",)),
+    ("dalton-transcript-polish", "transcribe", ("dalton-conventions",)),
     ("dalton-ai-finance-daily", None, ()),
     ("dalton-market-digest", None, ()),
     ("dalton-us-weekly-movers", None, ("dalton-bullbear-tracker",)),
@@ -127,10 +165,20 @@ _DALTON_SKILL_SPECS: tuple[tuple[str, str | None, tuple[str, ...]], ...] = (
     ("dalton-option-put-skew", None, ()),
     ("dalton-short-screen", None, ()),
     ("dalton-bdc-analyst", None, ()),
-    ("dalton-wiki-auto-ingest", None, ("dalton-conventions", "research-conventions")),
+    ("dalton-wiki-auto-ingest", None, ("dalton-conventions",)),
     ("dalton-podcast-weekly", None, ()),  # DALTON-HOOK(skills-registry)
     ("dalton-language", None, ()),
     ("dalton-onboarding", None, ()),
+    # Retained & adapted research utility skills (copied from langalpha-research)
+    ("dalton-comps-analysis", "dalton-comps-analysis", ("dalton-conventions",)),
+    ("dalton-idea-generation", "dalton-idea-generation", ("dalton-conventions", "dalton-knowledge")),
+    ("dalton-competitive-analysis", "dalton-competitive-analysis", ("dalton-conventions",)),
+    ("dalton-check-model", "dalton-check-model", ("dalton-conventions",)),
+    ("dalton-check-deck", "dalton-check-deck", ("dalton-conventions",)),
+    ("dalton-impact-analysis", "dalton-impact-analysis", ("dalton-conventions",)),
+    ("dalton-company-profile", "dalton-company-profile", ("dalton-conventions",)),
+    ("dalton-portfolio-diagnosis", "dalton-portfolio-diagnosis", ("dalton-conventions",)),
+    ("dalton-market-watch", "dalton-market-watch", ("dalton-conventions",)),
 )
 
 
@@ -159,7 +207,7 @@ DALTON_SKILL_CAPABILITY_MAP: Mapping[
     str, CapabilityId | tuple[CapabilityId, ...] | None
 ] = MappingProxyType(
     {
-        # --- Core investment research skeleton (30 skills) ---
+        # --- Core investment research skeleton (39 skills) ---
         "dalton-conventions": CORE_CAPABILITY,
         "dalton-init-company": CORE_CAPABILITY,
         "dalton-init-sector": CORE_CAPABILITY,
@@ -190,6 +238,15 @@ DALTON_SKILL_CAPABILITY_MAP: Mapping[
         "dalton-bdc-analyst": CORE_CAPABILITY,
         "dalton-language": CORE_CAPABILITY,
         "dalton-onboarding": CORE_CAPABILITY,
+        "dalton-comps-analysis": CORE_CAPABILITY,
+        "dalton-idea-generation": CORE_CAPABILITY,
+        "dalton-competitive-analysis": CORE_CAPABILITY,
+        "dalton-check-model": CORE_CAPABILITY,
+        "dalton-check-deck": CORE_CAPABILITY,
+        "dalton-impact-analysis": CORE_CAPABILITY,
+        "dalton-company-profile": CORE_CAPABILITY,
+        "dalton-portfolio-diagnosis": CORE_CAPABILITY,
+        "dalton-market-watch": CORE_CAPABILITY,
         # --- Optional / Everflow-coupled skills (22 skills) ---
         "dalton-transcript-polish": CapabilityId.TRANSCRIPTION,
         "dalton-bullbear-tracker": CapabilityId.FUND_AUTOMATIONS,
@@ -297,6 +354,7 @@ def build_dalton_skill_definitions(
             description=read_skill_description(name, skills_dir=skills_dir),
             skill_md_path=f"skills/{name}/SKILL.md",
             command=command,
+            feature=_DALTON_SKILL_FEATURES.get(name),
             requires=requires,
             hidden=is_dalton_skill_hidden(name, name in _HIDDEN_DALTON_SKILLS),
             system_gate=_skill_capability_gate(name),

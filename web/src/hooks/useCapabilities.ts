@@ -41,6 +41,8 @@ export const CAPABILITY_IDS = [
   'feishu_calendar',
   'feishu_mail',
   'google_gmail',
+  // DALTON-HOOK(standalone-core): gate upstream langalpha-research bundle & onboarding
+  'upstream_research_skills',
 ] as const;
 
 export type CapabilityId = (typeof CAPABILITY_IDS)[number];
@@ -86,11 +88,15 @@ export const EVERFLOW_DEFAULT_CAPABILITIES: readonly CapabilityId[] = [
 ];
 
 /**
- * Core build default capability set (`company_wiki` is enabled by default in
- * Standalone Core; optional Everflow capabilities remain disabled until
- * `/api/v1/dalton/capabilities` confirms otherwise).
+ * Core build default capability set (`company_wiki` and `upstream_research_skills`
+ * are enabled by default in Standalone Core; optional Everflow capabilities remain
+ * disabled until `/api/v1/dalton/capabilities` confirms otherwise).
  */
-export const CORE_DEFAULT_CAPABILITIES: readonly CapabilityId[] = ['company_wiki'];
+export const CORE_DEFAULT_CAPABILITIES: readonly CapabilityId[] = [
+  'company_wiki',
+  // DALTON-HOOK(standalone-core): enabled by default in Standalone Core
+  'upstream_research_skills',
+];
 
 export const EVERFLOW_DEFAULT_CAPABILITY_SET: ReadonlySet<CapabilityId> = new Set(
   EVERFLOW_DEFAULT_CAPABILITIES,

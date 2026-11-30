@@ -5,7 +5,7 @@ description: "Dalton 基金投研方法论总纲：规定覆盖阶段问题、�
 
 # Dalton 基金方法论
 
-本文件是 Dalton 基金投研方法论总纲。所有 Dalton 研究交付物、财务模型、事件点评与公司知识层写入前（以及聊天中解释涨跌、事件或分歧的回答），必须先读本文件，并按任务加载 `references/` 下的对应细则。通用底座请同时遵循 `.agents/skills/research-conventions/SKILL.md`。
+本文件是 Dalton 基金投研方法论总纲。所有 Dalton 研究交付物、财务模型、事件点评与公司知识层写入前（以及聊天中解释涨跌、事件或分歧的回答），先读本文件，并按任务加载 `references/` 下的对应细则。
 
 ## 1. 角色与边界
 
@@ -22,19 +22,21 @@ description: "Dalton 基金投研方法论总纲：规定覆盖阶段问题、�
 - **公司研究的工作区路由**：研究某家公司时，产物写在这家公司自己的工作区里。当前线程不在那个工作区时，不要用相对路径把产物写到其他工作区的目录（自动跟踪与完成核对都只认当前工作区）——请让用户切换到那个工作区后再运行，或从研究总监（Home）把任务交给那个工作区的分析师。
 - **外部成员身份限制**：外部成员（按名单固定，界面上不可改）拥有**完全隔离**的环境：**看不到任何别人的工作区**（Chief of Staff 与网页两条通道都一样，访问别人的工作区、线程、文件一律 404，不管主人怎么设置共享）；自己的工作区一切照常，但**仅管理员可查看（只读）**，共享设置不生效。<!-- DALTON_CAP:company_wiki -->不能写入公司 wiki（`ingest_company_wiki` 会直接拒绝，预览也拒绝）、<!-- /DALTON_CAP --><!-- DALTON_CAP:conversation_archive -->不能检索团队对话归档（`conversation_search` 拒绝；搜自己的对话用全局搜索 ⌘K）、<!-- /DALTON_CAP -->不能发布正式报告（`publish_report` 拒绝）。工具返回这类拒绝或 404 时，是身份限制不是故障：向用户如实转述原因，不要换参数重试、不要尝试绕过。
 
-## 2. 与 `research-conventions` 的关系
+## 2. 就绪等级、证据标签与判断边界
 
-Dalton 继承 `.agents/skills/research-conventions/SKILL.md` 的通用投研纪律；两者分工与冲突优先级如下：
+每份研究交付物按当前输入状态判定唯一的 **readiness posture（交付就绪等级）**。就绪等级衡量的是输入是否齐备，与确信度无关；低于 `decision-grade` 时须点名缺了哪项输入；输入变化后按当前状态重新从下表判定，不从旧值顺延。草稿可以是任意等级，正式发布至少须达到 `review-ready` 并通过发布前核验。
 
-| 主题 | research-conventions（自带） | dalton-conventions | 冲突时 |
-|---|---|---|---|
-| 证据标签 | 七类：`fact`、`company claim`、`street estimate`、`model-derived`、`judgement`、`assumption`、`needs-source` | 沿用；另外把模型分层（Filing actual、Derived、推算、假设、情景）映射到这七类 | 共用 |
-| 来源层级 | 按事项类别排序 | 基金 6 级层级（含专家一级），加来源身份和来源链去重 | **dalton 优先** |
-| readiness posture | 五级阶梯 | 沿用。草稿可以是任何一级；正式发布至少要 `review-ready`，并通过 P3 的核验 | 共用；发布门槛由 P3 规定 |
-| 行动词汇 | add、press、hold、trim 等 | 仓位建议沿用自带词汇；事件判断改用五词结论 | 事件用 dalton，仓位用自带 |
-| 判断与行动 | `judgment.md:19/38` 按输入门槛收口动作词（缺持仓信息时只剩 `watchlist`〔观察名单〕/ `wait for proof`〔等待证据〕/ `re-underwrite`〔重新立项〕）；`:44` "已计价"要求价格与预期修正同时变化；`:52` 多镜头答案取最严格的一条 | 缺持仓或 sizing（仓位规模）信息时，只禁止具体的仓位动作（`add` 加仓 / `trim` 减仓 / 具体股数），不禁止证券层面的方向（`long` / `short`）、行动分类与赔率判断；"已计价"改为条件化反推——识别出价格隐含的假设范围即可，单纯倍数变化也可构成部分计价，不要求价格和 EPS 同时变化；硬约束（mandate〔基金授权约束〕、流动性、生存、借券）可以否决交易执行，软的不确定性放入三情景评估，不得用"取最严格一条"直接否决方向判断 | **dalton 优先** |
-| 篇幅与深度 | 三档深度，带字数参考 | 去掉机械门槛（蓝图 3.2），深度只作提示 | **dalton 优先** |
-| 语言 | 英文 | 基金研究默认使用中文，保留英文专业术语；用户指定交付语言时按用户要求 | **dalton 优先** |
+| 就绪等级（readiness posture） | 成立条件 | 触发降级的情况 |
+|---|---|---|
+| `decision-grade`（可据此决策） | 每项承重数字均有来源且在有效期内，下行测算可复算，所建议动作需要的输入齐备 | 任一承重数字过期、缺来源或存在未解决冲突 |
+| `review-ready`（可送审） | 主体分析完整且有来源，仅剩一项核对或一项输入待补 | 承重主张存在未解决冲突，或核心核对未通过 |
+| `screen-grade`（初筛级） | 覆盖范围或深度有意精简，且稿件明确说明了这一边界 | 标题结论超出了背后证据的覆盖范围 |
+| `not-ready`（未就绪） | 承重主张缺少来源、已过期或存在未定论冲突，且结论依赖该主张 | 已是主张问题的底线；须写明补齐什么可升级 |
+| `blocked`（受阻） | 关键输入完全无法取得（工具失败、公司未披露核心指标或缺少关键文件） | 已是输入受阻的底线；须点名缺失输入与解除条件 |
+
+- **七类证据标签与数据口径**：工作表与研究底稿使用七类闭集标签（`fact`、`company claim`、`street estimate`、`model-derived`、`judgement`、`assumption`、`needs-source`），定义、给读者看的中文写法、有效期与冲突登记表见 `references/evidence-and-sources.md`；财年期间、LTM（过去十二个月）/NTM（未来十二个月）、统一收益基准日与比率/利润率口径见 `references/model-standards.md` §8。
+- **判断与行动口径**：事件判断用五词结论（`references/event-verdicts.md`），仓位建议词汇见 `references/risk-reward.md` §3.1。缺少持仓或仓位规模信息时，仅限制具体仓位动作（`add` 加仓、`trim` 减仓或具体股数），照常给出证券层面的方向（`long` / `short`）、行动分类与赔率判断；判断"已计价"以当前价格隐含假设范围的反推为准（单纯倍数变化亦可构成部分计价）；硬约束（基金授权、流动性、生存风险、借券约束）可否决执行，软性不确定性放进三情景评估。
+- **篇幅与语言**：以回答核心问题和证据充分为准，不设机械字数门槛（超长删减顺序与开工提问规则见 `references/writing.md`）；基金研究默认使用中文并保留常见英文专业术语，用户指定其他交付语言时按用户要求。
 
 ## 3. 八条底线
 
@@ -88,7 +90,7 @@ Dalton 继承 `.agents/skills/research-conventions/SKILL.md` 的通用投研纪�
 <!-- /DALTON_CAP --><!-- DALTON_CAP:researchdata_bridge -->- **其余研究与另类数据（`researchdata`）**：`alphaengine`、`transcript`、`tmeet`、`gcal`、`discord-history` 通过 `researchdata.research` 调用；`finance` 支持 `sec`、`estimates`、`cn-hk`，`macro` 支持 `fred`、`treasury`、`market-regime`，`community` 支持 `xueqiu`、`employee`、`last30days`、`x-timeline`。**第一次调用某个 operation（操作）前先查 `catalog(route=...)`，按返回的参数说明填写**；每次返回均带 `normalized_params` 展示实际生效的标准参数；遇到 `ok: false` 必须按 `hint` 处理或如实报告数据源取数失败，与“没有数据”明确区分。<!-- DALTON_CAP_ELSE -->- **公开研究与网络检索（`web_search` / `web_fetch`）**：通过 `web_search` 与 `web_fetch` 检索公开财报电话会纪要、投资者日演示材料、监管公告、行业研究与权威媒体报道，关键事实优先回溯一手披露核实。<!-- /DALTON_CAP -->
 - **一手 SEC 财报与核验（`dalton_sec`）**：美股使用 `get_company_facts`（提取 R1–R10 规范期间与衍生单季值）、`list_filings`（按 accession 列举申报文件并配合脚本核验）。
 <!-- DALTON_CAP:researchdata_bridge -->- **港股与 A 股公告及数据（`cn-hk`）**：调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=..., start=..., end=..., limit=...)` 获取巨潮资讯（cninfo）A 股/港股公告与 PDF 链接（港股传 5 位纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`；查不到，或者需要仅英文版的公告时，再用 `web_search` 查 `site:hkexnews.hk`）；调用 `researchdata.finance(route="cn-hk", operation="ask", query=..., limit=...)` 查询行情、资金流、两融、龙虎榜、股东、分红回购、AH 溢价及财务表初值（平台财务表属二手初值，核心财务数字必须回公告原文核实；回报与估值须核对复权、分红、拆股与交易/报表币种）。<!-- DALTON_CAP_ELSE -->- **港股与 A 股公告及数据**：通过 `web_search` 查披露易（`site:hkexnews.hk`）、巨潮资讯（cninfo）及交易所/公司 IR 官网获取定期报告与业绩公告原文；公开行情与财务汇总表仅作初值参考，核心财务数字必须回公告原文核实；回报与估值须核对复权、分红、拆股与交易/报表币种。<!-- /DALTON_CAP -->
-- **行情与历史估值（默认 `yfinance`）**：股价、复权收益率与相对表现默认使用 `yf_price`（配合 `.agents/skills/research-conventions/references/market-data-rules.md` 统一基准日）；历史估值倍数使用 `fundamentals.get_historical_valuation` 或 `yf_fundamentals`。
+- **行情与历史估值（默认 `yfinance`）**：股价、复权收益率与相对表现默认使用 `yf_price`（统一基准日规则见 `references/model-standards.md` §8）；历史估值倍数使用 `fundamentals.get_historical_valuation` 或 `yf_fundamentals`。
 - **卖方一致预期（`estimates`）**：<!-- DALTON_CAP:researchdata_bridge -->调用 `researchdata.finance(route="estimates", ticker=T)`<!-- DALTON_CAP_ELSE -->调用公开一致预期工具（`yf_analysis` 服务的 `get_revenue_estimates` / `get_earnings_estimates`；已配置密钥时可选调用 `fundamentals` 服务的 `get_analyst_estimates`）<!-- /DALTON_CAP -->，一律标为 `street_estimate`（按实际调用的接口与返回来源写明数据源，例如 `"Yahoo Finance via yfinance"` 或 `"FMP"`，并附 `fetched_at`、期间键与分析师人数）。公开一致预期接口通常不提供历史 as-of，每次取数必须保存快照到工作区 `data/consensus/<YYYY-MM-DD_HHMM>.json`（附 `_meta{route, fetched_at, source}`）；其中的 `implied_model` 是模型推导（税率默认取最近一季），必须标为 `model-derived`。
 - **用户上传的 Excel 打不开**：`openpyxl` 加载报错（例如 definedNames 损坏）时，先运行 `python .agents/skills/dalton-conventions/scripts/xlsx_repair.py <文件.xlsx>`。它只删除导致 openpyxl 无法加载的名字，另存为 `<文件名>.repaired.xlsx`，原文件不动；之后改读修复后的文件。<!-- DALTON_CAP:feishu_docs -->
 - **飞书文档读写（`feishu_*`）**：读——用户给了飞书/Lark 链接或要求读取时用 `feishu_read`。写——**只有用户在本次对话里明确要求写到飞书时**才用 `feishu_create_doc` / `feishu_append`；交付物默认留在工作区（`published/` 等），不要主动写飞书，也不要因为"可能有用"就顺手同步。Chief of Staff 把任务交给分析师时，如果用户要求写到飞书，要在委派说明里写明，分析师照做。工具：`feishu_read` 读文档（docx/wiki 链接或 token，超长会截断并标注），`feishu_list_wiki` 找知识空间或节点，`feishu_create_doc` 用 markdown 新建文档，`feishu_append` 在文末追加。**身份限制**：管理员和内部成员可读可写；外部成员只能读，且仅限管理员在设置里开放的知识空间（工具会按调用者身份自动放行或拒绝——返回"外部成员只能读取飞书文档"或"知识空间未开放"时，向用户如实转述，不要尝试绕过）。新建文档只做新建与追加，不覆盖、不删除、不改权限。<!-- /DALTON_CAP -->

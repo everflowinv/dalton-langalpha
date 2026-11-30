@@ -212,6 +212,24 @@ def build_tool_signature_registry() -> dict[str, set[str]]:
             if t_name and isinstance(props, dict):
                 registry[f"{server_name}.{t_name}"] = set(props.keys())
 
+    # 8. Bundled market/yfinance MCP servers (`@mcp.tool()` signatures parsed via AST)
+    for mcp_path, mod_prefix in (
+        (REPO_ROOT / "plugins" / "yfinance" / "yf_price_mcp_server.py", "yf_price"),
+        (REPO_ROOT / "plugins" / "langalpha_market_data" / "price_data_mcp_server.py", "price_data"),
+    ):
+        if mcp_path.is_file():
+            tree = ast.parse(mcp_path.read_text(encoding="utf-8"), filename=str(mcp_path))
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                    _is_mcp_tool_decorator(d) for d in node.decorator_list
+                ):
+                    params = {
+                        a.arg
+                        for a in (node.args.posonlyargs + node.args.args + node.args.kwonlyargs)
+                    }
+                    registry[node.name] = set(params)
+                    registry[f"{mod_prefix}.{node.name}"] = set(params)
+
     return registry
 
 

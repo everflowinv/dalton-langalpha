@@ -266,13 +266,14 @@ class TestCapabilityRegistry:
         app_env: str,
         dalton_profile: str | None,
     ) -> None:
-        # Batch 3 (§6.4): open-source `company_wiki` is enabled by default in Core;
+        # Standalone Core enables `company_wiki` and `upstream_research_skills` by default;
         # every other optional/proprietary capability defaults off.
         _clean_cap_env(monkeypatch, app_env=app_env, dalton_profile=dalton_profile)
         caps = effective_capabilities()
-        assert caps == frozenset({CapabilityId.COMPANY_WIKI})
+        expected_core = frozenset({CapabilityId.COMPANY_WIKI, CapabilityId.UPSTREAM_RESEARCH_SKILLS})
+        assert caps == expected_core
         for cap in CapabilityId:
-            expected = cap is CapabilityId.COMPANY_WIKI
+            expected = cap in expected_core
             assert has_capability(cap) is expected
 
     @pytest.mark.parametrize("app_env", ["dalton", ""])
@@ -283,9 +284,13 @@ class TestCapabilityRegistry:
     ) -> None:
         _clean_cap_env(monkeypatch, app_env=app_env)
         caps = effective_capabilities()
-        expected = frozenset(CapabilityId) - {CapabilityId.TRANSCRIPTION}
+        expected = frozenset(CapabilityId) - {
+            CapabilityId.TRANSCRIPTION,
+            CapabilityId.UPSTREAM_RESEARCH_SKILLS,
+        }
         assert caps == expected
         assert has_capability(CapabilityId.TRANSCRIPTION) is False
+        assert has_capability(CapabilityId.UPSTREAM_RESEARCH_SKILLS) is False
         assert has_capability(CapabilityId.PROBLEM_REPORTS) is True
         assert has_capability(CapabilityId.RESEARCHDATA_BRIDGE) is True
         assert has_capability(CapabilityId.CHANNEL_GATEWAY) is True
@@ -358,7 +363,7 @@ class TestCapabilityRegistry:
 
         # In Everflow process, asking for explicit CORE must NOT inherit Everflow's conversations/data_jobs
         explicit_core = effective_capabilities(profile=DeploymentProfile.CORE)
-        assert explicit_core == true_core_caps == frozenset({CapabilityId.COMPANY_WIKI})
+        assert explicit_core == true_core_caps == frozenset({CapabilityId.COMPANY_WIKI, CapabilityId.UPSTREAM_RESEARCH_SKILLS})
         assert capabilities_fingerprint(explicit_core) == true_core_fp
 
         # In Core process, asking for explicit EVERFLOW must read Everflow's conversations/data_jobs
@@ -400,7 +405,7 @@ class TestCapabilityRegistry:
                 return_value=True,
             ),
         )
-        assert effective_capabilities() == frozenset({CapabilityId.COMPANY_WIKI})
+        assert effective_capabilities() == frozenset({CapabilityId.COMPANY_WIKI, CapabilityId.UPSTREAM_RESEARCH_SKILLS})
 
         # Batch 3 + Batch 4: decoupled research connector capabilities run without RESEARCHDATA_BRIDGE
         for cap in decoupled_research_caps:
@@ -416,7 +421,9 @@ class TestCapabilityRegistry:
         # its own switch + dedicated ASR storage.
         monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
         caps_transcription_only = effective_capabilities()
-        assert caps_transcription_only == frozenset({CapabilityId.TRANSCRIPTION, CapabilityId.COMPANY_WIKI})
+        assert caps_transcription_only == frozenset(
+            {CapabilityId.TRANSCRIPTION, CapabilityId.COMPANY_WIKI, CapabilityId.UPSTREAM_RESEARCH_SKILLS}
+        )
 
         monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "true")
         caps = effective_capabilities()
@@ -1139,7 +1146,7 @@ class TestDaltonRoutesRegistrationGate:
         assert resp.status_code == 200
         body = resp.json()
         assert body["profile"] == "core"
-        assert body["capabilities"] == ["company_wiki"]
+        assert body["capabilities"] == ["company_wiki", "upstream_research_skills"]
         assert body["brand_name"] == "Dalton"
         assert body["brand"] == {"name": "Dalton"}
         assert body["fingerprint"] == capabilities_fingerprint()
@@ -2740,12 +2747,12 @@ class TestBatch3BackendTextAndSkillGates:
         _clean_cap_env(monkeypatch, app_env="core")
         core_caps = effective_capabilities()
 
-        # All 30 Core-visible Dalton skills assemble cleanly with 0 proprietary hits
+        # All 39 Core-visible Dalton skills assemble cleanly with 0 proprietary hits
         core_skills = sorted(
             name for name in dr_mod.DALTON_SKILL_DEFINITIONS
             if dr_mod.is_dalton_skill_enabled(name)
         )
-        assert len(core_skills) == 30
+        assert len(core_skills) == 39
         assert "dalton-13f-tracker" not in core_skills
         assert "dalton-bullbear-tracker" not in core_skills
 
@@ -3444,3 +3451,120 @@ class TestDeploymentCredentialsReadContract:
         assert app_res.source == "saved"
         assert app_res.ready is False
         assert dict(app_res.values) == {}
+
+
+class TestUpstreamResearchSkillsGate:
+    """Verify `langalpha-research` bundle and upstream `onboarding` hiding under Everflow."""
+
+    _RETAINED_DALTON_SKILLS = (
+        "dalton-comps-analysis",
+        "dalton-idea-generation",
+        "dalton-competitive-analysis",
+        "dalton-check-model",
+        "dalton-check-deck",
+        "dalton-impact-analysis",
+        "dalton-company-profile",
+        "dalton-portfolio-diagnosis",
+        "dalton-market-watch",
+    )
+
+    @pytest.mark.asyncio
+    async def test_everflow_hides_upstream_research_bundle_and_onboarding_while_keeping_service_and_dalton(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ptc_agent.agent.middleware.skills.dalton_registry import (
+            UPSTREAM_RESEARCH_BUNDLE_SKILLS,
+            UPSTREAM_RESEARCH_GATED_SKILLS,
+        )
+        from ptc_agent.agent.middleware.skills.registry import (
+            get_command_to_skill_map,
+            get_skill,
+            get_skill_registry,
+            list_skills,
+            skills_outside_sandbox,
+        )
+        from ptc_agent.config.plugins import bundled_skill_dirs, bundles
+        from src.dalton.capabilities import (
+            is_bundled_plugin_enabled_by_capability,
+            is_upstream_research_skills_enabled,
+        )
+        from src.server.services.plugins.bundled import list_bundled
+
+        _clean_cap_env(monkeypatch, app_env="dalton")
+        assert is_upstream_research_skills_enabled() is False
+        assert is_bundled_plugin_enabled_by_capability("langalpha-research") is False
+        assert is_bundled_plugin_enabled_by_capability("langalpha-service") is True
+        assert is_bundled_plugin_enabled_by_capability("langalpha-deliverables") is True
+        assert is_bundled_plugin_enabled_by_capability("dalton") is True
+
+        bundle_names = {b.name for b in bundles()}
+        assert "langalpha_research" not in bundle_names
+        assert {"langalpha_service", "langalpha_deliverables", "dalton"}.issubset(bundle_names)
+        bundled_items = await list_bundled()
+        assert "langalpha-research" not in {item.name for item in bundled_items}
+        assert all("langalpha_research" not in str(d) for d in bundled_skill_dirs())
+
+        listed_names = {s["name"] for s in list_skills()}
+        active_registry = get_skill_registry()
+        cmd_map = get_command_to_skill_map()
+        outside = skills_outside_sandbox()
+
+        for hidden_name in UPSTREAM_RESEARCH_GATED_SKILLS:
+            assert get_skill(hidden_name) is None, hidden_name
+            assert hidden_name not in active_registry, hidden_name
+            assert hidden_name not in listed_names, hidden_name
+            assert hidden_name not in cmd_map.values(), hidden_name
+            assert hidden_name in outside, hidden_name
+        assert "onboarding" in UPSTREAM_RESEARCH_GATED_SKILLS
+        assert len(UPSTREAM_RESEARCH_BUNDLE_SKILLS) == 21
+
+        # Non-research upstream bundles (service, deliverables) stay active
+        for kept_upstream in ("run-workflow", "langalpha-doc", "order-execution", "xlsx", "pdf"):
+            assert get_skill(kept_upstream) is not None, kept_upstream
+            assert kept_upstream not in outside, kept_upstream
+
+        # All 8 unflagged retained dalton-* skills stay active and synced to sandbox;
+        # dalton-market-watch follows the market_watch feature flag (Product Decision 1b).
+        for dalton_name in self._RETAINED_DALTON_SKILLS:
+            if dalton_name == "dalton-market-watch":
+                assert dalton_name in get_skill_registry(feature_resolver=lambda key: True)
+                continue
+            assert get_skill(dalton_name) is not None, dalton_name
+            assert dalton_name in listed_names, dalton_name
+            assert dalton_name not in outside, dalton_name
+
+    def test_core_and_explicit_override_enable_upstream_research_skills(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ptc_agent.agent.middleware.skills.registry import (
+            get_skill,
+            list_skills,
+            skills_outside_sandbox,
+        )
+        from ptc_agent.config.plugins import bundles
+        from src.dalton.capabilities import is_upstream_research_skills_enabled
+
+        _clean_cap_env(monkeypatch, app_env="core")
+        assert is_upstream_research_skills_enabled() is True
+        assert "langalpha_research" in {b.name for b in bundles()}
+        assert get_skill("research-conventions") is not None
+        assert get_skill("comps-analysis") is not None
+        assert get_skill("onboarding") is not None
+        assert "comps-analysis" in {s["name"] for s in list_skills()}
+        assert "comps-analysis" not in skills_outside_sandbox()
+
+        # Explicit override re-enables under Everflow
+        _clean_cap_env(monkeypatch, app_env="dalton")
+        monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
+        assert is_upstream_research_skills_enabled() is True
+        assert "langalpha_research" in {b.name for b in bundles()}
+        assert get_skill("comps-analysis") is not None
+        assert get_skill("onboarding") is not None
+
+        # Pure OSS (DALTON_ENABLED=false) keeps upstream research skills enabled
+        _clean_cap_env(monkeypatch, app_env="dalton")
+        monkeypatch.setenv("DALTON_ENABLED", "false")
+        assert is_upstream_research_skills_enabled() is True
+        assert "langalpha_research" in {b.name for b in bundles()}

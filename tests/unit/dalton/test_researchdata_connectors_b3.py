@@ -2244,7 +2244,7 @@ async def test_shared_capability_env_disables_backend_and_research_host_together
     assert p_rh.returncode == 0, p_rh.stderr
     res_be = json.loads(p_be.stdout.strip())
     res_rh = json.loads(p_rh.stdout.strip())
-    assert res_be == res_rh == {"profile": "core", "caps": []}
+    assert res_be == res_rh == {"profile": "core", "caps": ["upstream_research_skills"]}
 
     # 2. HTTP enforcement via isolated environ dict (never mutates global os.environ)
     cfg = build_config_from_env(env_file=str(host_env), repo_env_file=str(shared_env), environ={})
@@ -4056,7 +4056,7 @@ async def test_r2_workflow_server_discovery_overwrites_caller_and_aligns_check_d
 
     _clean_profile_env(monkeypatch, profile="core")
     core_caps = effective_capabilities()
-    assert core_caps == frozenset({CapabilityId.COMPANY_WIKI})
+    assert core_caps == frozenset({CapabilityId.COMPANY_WIKI, CapabilityId.UPSTREAM_RESEARCH_SKILLS})
 
     # Item 5: Core default assembled workflow.js has zero proprietary connector names
     wf_js = read_assembled_text(

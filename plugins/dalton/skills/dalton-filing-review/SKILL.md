@@ -38,7 +38,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - **分部与会计政策**：分部报告口径调整、收入确认或折旧年限等会计估计变化；
    - **或有事项（Commitments & Contingencies）**：未决诉讼、监管调查、赔偿计提区间变化；
    - **回购、股本与 RPO/递延收入**：期末及期后最新普通股股数、回购执行金额与剩余授权、RPO（剩余履约义务）与递延收入增速；
-   - **XBRL 数字入库与模型联动**：新季度财务数字用 `dalton_sec.get_company_facts` 提取（严格遵守：单季 Q 只配约 90 天的 3 个月口径，Q4 = FY − 9M 标 `derived_filing_actual`），更新到 `drivers` 的最新读数；若该公司已有财务模型（`model/<TICKER>-model-v*.xlsx`），在 `agenda` 中新增“10-Q/10-K 发布后模型待更新”验证项（或按 `model-update` 生成映射表交 PM 决定是否写入新版本）。
+   - **XBRL 数字入库与模型联动**：新季度财务数字用 `dalton_sec.get_company_facts` 提取（严格遵守：单季 Q 只配约 90 天的 3 个月口径，Q4 = FY − 9M 标 `derived_filing_actual`），更新到 `drivers` 的最新读数；若该公司已有财务模型（`model/<TICKER>-model-v*.xlsx`），在 `agenda` 中新增“10-Q/10-K 发布后模型待更新”验证项（或按 `.agents/skills/dalton-model/SKILL.md` 更新模型并记录未写入项）。
 2. **8-K（及 6-K）**：
    - 按具体 Item 号审阅：
      - `Item 1.01 / 1.02`：签署或终止重大最终协议（交易对手、金额、期限、约束条款）；
