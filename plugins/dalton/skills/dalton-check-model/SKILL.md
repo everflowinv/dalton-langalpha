@@ -9,7 +9,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 Two different things can be wrong with a model: the arithmetic, and the underwriting. A model whose formulas are flawless can still be built on a figure that contradicts the filing it cites, or on an estimate nobody refreshed after the last print. This skill tests both, and ends in a report a reader can act on rather than a list of cells.
 
-Evidence labels, source tiers, staleness, the readiness posture and intake limits: `.agents/skills/dalton-conventions/SKILL.md` and `references/evidence-and-sources.md`, read before the first finding.
+Evidence labels, source tiers, staleness, the readiness posture and intake limits: `.agents/skills/dalton-conventions/SKILL.md` and `.agents/skills/dalton-conventions/references/evidence-and-sources.md`, read before the first finding.
 
 ## Step 1: Ingest and scope the audit
 

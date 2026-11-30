@@ -35,7 +35,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 4. **基线快照**：
    - 读取工作区 `thesis.md`、`debate.md`、`drivers.md`、`management.md`；
    - 取公司上一季财报给出的最新官方指引作为比较基线；
-   - <!-- DALTON_CAP:researchdata_bridge -->调用 `researchdata.finance(route="estimates", ticker=T)` 获取一致预期快照<!-- DALTON_CAP_ELSE -->通过公开市场数据与一致预期工具（如 Yahoo Finance 与公开行情接口）获取一致预期快照<!-- /DALTON_CAP -->，并按 P0-D.6 规范落盘到 `data/consensus/<YYYY-MM-DD_HHMM>.json`；同步通过流通股与空头数据工具拉取并冻结财报前流通股与空头持仓数据（供财报后深度点评归因持仓拥挤度）。
+   - <!-- DALTON_CAP:researchdata_bridge -->调用 `researchdata.finance(route="estimates", ticker=T)` 获取一致预期快照<!-- DALTON_CAP_ELSE -->通过公开市场数据与一致预期工具（如 Yahoo Finance 与公开行情接口）获取一致预期快照<!-- /DALTON_CAP -->，并按 P0-D.6 规范落盘到 `data/consensus/<YYYY-MM-DD_HHMM>.json`；同步通过流通股与空头数据工具拉取财报前流通股与空头持仓数据，连同数据所属时点与取数时间冻结写入 `research/<D>-preview-<季度>/positioning.json`（供财报后深度点评归因持仓拥挤度）。
 
 ### Step 2：优先级 1 —— Buyside Bogey 与高频数字 Color（投入最大检索精力）
 
@@ -82,14 +82,14 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - 称为“共享 narrative”至少需要 **≥2 个独立原始来源**支持；同一份卖方报告被<!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->邮件、TMTB、FUNDA AI、X <!-- DALTON_CAP_ELSE -->多家媒体、资讯摘要或 X <!-- /DALTON_CAP -->转述只算 **1 条来源链**；
    - 仅单一来源支持的标“**单源观点**”；点赞量、转发量不证明机构共识。
 4. **可观察验证点、电话会必听问题与事前冻结（`frozen_pre_event=true`）**：
-   - 每个核心 debate 必须绑定一个**本次财报可观察的验证点**（及管理层电话会最需关注的 3–4 个核心问题：为什么重要、什么回答证实、什么回答证伪、需要警惕的回避措辞）；近期重大新闻争议同样转成具体电话会问题并在财报后逐条结案；
+   - 每个核心 debate 必须绑定一个**本次财报可观察的验证点**（及管理层电话会最需关注的 3–4 个核心问题：为什么重要、什么回答证实、什么回答证伪、需要警惕的回避措辞）；近期重大新闻争议中可验证的要点，同步纳入 `predictions.json` 或 `agenda` 待验证项，以便财报后深度点评按既有对账步骤逐条结案；
    - 只能长期验证、本季财报无法证伪的条件单独列出；
    - 对照工作区 `debate.md`，写明本轮分歧与知识层现有 debate 的对应关系，并在收尾（Step 8 第 5 项）将本次财报前的预期门槛写入 `debate` 的 `debates[].expectations[]` 数组中 `frozen_pre_event=true` 的事前冻结条目（含 `metric`、`period`、`unit`、`street`/`buyside`/`house` 各带 `value`、`basis`、`as_of`、`sources`，以及 `event_id`、官方财报发布时刻 `t0`、严格早于 `t0` 的三个时间戳 `published_at`、`acquired_at`、`frozen_at` 与 `reconstructed: false`；完整样例见 `.agents/skills/dalton-knowledge/references/structured-write-example.md`），防止财报后用事后评论倒推事前 bogey。
 
 ### Step 6：情景与反应框架
 
 1. **Bull / Base / Bear 三情景表**：以“真实预期门槛（bar）”为基准（而非去年同期），列出三情景下的：`收入｜EPS/核心利润｜关键驱动｜管理层会怎么说（Management tell）｜证伪点｜可能的股价反应`，并指出哪类弱业绩可买（weak print buyable）、哪类强业绩易冲高回落（strong print fadeable）。
-2. **历史财报反应与当前计价**：列出过去 4–8 次财报相对于门槛的结果、次日涨跌幅、**次日走势后续延续还是反转**及驱动原因，并单写一句说明当前股价已计价了什么。
+2. **历史财报反应**：列出过去 4–8 次财报相对于门槛的结果、次日（T+1）涨跌幅、**后续（T+5 与 T+20 交易日）延续还是反转**及驱动原因（当前股价定价锚统一写在报告开头的核心门槛句，不重复展开）。
 3. **期权隐含波动与交易面**：
    - 调用 `get_options_chain`（筛选跨过财报日的最近到期日与平值附近行权价，分别取 `call` 和 `put`）与 `get_options_snapshot`；取价时优先采用最新买卖报价的中价，若报价带盘口过期标记则不当作最新成交；
    - 计算平值跨式组合中价除以现价（`straddle mid / spot`），必须写明**到期日与剩余期限**；

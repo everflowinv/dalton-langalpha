@@ -56,8 +56,9 @@ export const PERSONAL_INTEGRATION_CAPABILITIES: readonly CapabilityId[] = [
 
 /**
  * Everflow build default capability set (all optional capabilities except
- * opt-in `transcription`). Used on first paint in Everflow builds so existing
- * Everflow views render immediately with zero flicker or extra wait.
+ * opt-in `transcription`, `problem_reports`, and `upstream_research_skills`).
+ * Used on first paint in Everflow builds so existing Everflow views render
+ * immediately with zero flicker or extra wait.
  */
 export const EVERFLOW_DEFAULT_CAPABILITIES: readonly CapabilityId[] = [
   'researchdata_bridge',

@@ -658,19 +658,35 @@ from src.dalton.capabilities import is_upstream_research_skills_enabled  # noqa:
 
 from .dalton_registry import (  # noqa: E402
     DALTON_SKILL_DEFINITIONS,
-    UPSTREAM_RESEARCH_GATED_SKILLS,
+    SUPERSEDED_UPSTREAM_SKILLS,
+    UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS,
 )
 
 SKILL_REGISTRY.update(DALTON_SKILL_DEFINITIONS)
-# DALTON-HOOK(skills-registry): gate the upstream langalpha-research bundle (and
-# upstream onboarding) on CapabilityId.UPSTREAM_RESEARCH_SKILLS (Core default on,
-# Everflow default off), so when off they drop out of every accessor (listings,
-# slash commands, explicit additional_context requests, and sandbox sync) while
-# staying in the catalog so filesystem discovery never re-adds them as user skills.
+# DALTON-HOOK(skills-registry): stack two kill switches on upstream skills so
+# hidden skills drop out of every accessor (listings, slash commands, explicit
+# additional_context requests, and sandbox sync) while staying in the catalog
+# so filesystem discovery never re-adds them as user skills:
+# 1. `SUPERSEDED_UPSTREAM_SKILLS` (9 upstream task skills replaced by Dalton
+#    workflows) stay unconditionally off in both Core and Everflow.
+# 2. `UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS` (the remaining 12 research
+#    skills + upstream `onboarding`) follow `CapabilityId.UPSTREAM_RESEARCH_SKILLS`
+#    (Core default on, Everflow default off).
 import dataclasses as _dataclasses  # noqa: E402
 
 
-for _gated_upstream in UPSTREAM_RESEARCH_GATED_SKILLS:
+def _superseded_gate() -> bool:
+    return False
+
+
+for _superseded in SUPERSEDED_UPSTREAM_SKILLS:
+    if _superseded in SKILL_REGISTRY:
+        SKILL_REGISTRY[_superseded] = _dataclasses.replace(
+            SKILL_REGISTRY[_superseded],
+            system_gate=_superseded_gate,
+        )
+
+for _gated_upstream in UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS:
     if _gated_upstream in SKILL_REGISTRY:
         SKILL_REGISTRY[_gated_upstream] = _dataclasses.replace(
             SKILL_REGISTRY[_gated_upstream],

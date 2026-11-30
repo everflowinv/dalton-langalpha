@@ -63,7 +63,7 @@ Only after the interview questions in Steps 2–4 are answered (or if the user e
 4. **`.agents/user/profile/user.json`**: preserve any existing `name`, `timezone`, or `locale` values — filling `timezone` from `<user_identity>` when currently blank — and set `"onboarding_completed": true`.
 5. **Summarize, note undo path & propose 3 first tasks**:
    - Briefly confirm what you saved (2–3 sentences); if holdings or watchlists were imported, tell the user they can edit or undo the import anytime in Settings or by asking in chat.
-   - Propose **exactly 3 concrete, structured first research tasks** using real tickers and numbers from their profile (research only, no live trades): e.g., (1) a holdings/concentration risk check via `dalton-portfolio-diagnosis` if positions are concentrated, (2) a deep-dive matched to their profile in a dedicated workspace using `manage_workspaces(action="create")` and `delegate_to_analyst`, and (3) a briefing on today's moves across their watchlist/markets. Also recommend one scheduled automation matching their `proactivity` preference.
+   - Propose **2–3 concrete first research tasks** tailored to whatever profile facts were collected (research only, no live trades): when holdings or watchlists are present, ground suggestions in those real tickers and weights (e.g., a concentration/risk check via `dalton-portfolio-diagnosis`, a deep-dive in a dedicated workspace using `manage_workspaces(action="create")` and `delegate_to_analyst`, or a briefing on today's moves); if the user skipped holdings, base suggestions on their stated markets/sectors or a quick market overview. Recommend one scheduled automation only when `proactivity` was captured and is `proactive` or `when_needed` (skip when `on_request` or uncollected).
 
 ---
 

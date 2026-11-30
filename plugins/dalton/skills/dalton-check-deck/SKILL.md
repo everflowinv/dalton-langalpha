@@ -9,7 +9,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 QC that ends in a decision. Finding a discrepancy is the easy half; the work is saying what it proves, how confident we are, and whether the deck can go out. Every consequential finding carries a confidence label, and the pass ends in one readiness posture for the whole document.
 
-Evidence labels, source tiers, staleness, the readiness posture and intake limits: `.agents/skills/dalton-conventions/SKILL.md` and `references/evidence-and-sources.md`, read before the first finding. Follow `.agents/skills/dalton-conventions/references/writing.md` for citations and save standalone QC reports under `research/`.
+Evidence labels, source tiers, staleness, the readiness posture and intake limits: `.agents/skills/dalton-conventions/SKILL.md` and `.agents/skills/dalton-conventions/references/evidence-and-sources.md`, read before the first finding. Follow `.agents/skills/dalton-conventions/references/writing.md` for citations and save standalone QC reports under `research/`.
 
 ## Step 1: Establish the artifact set and the evidence rules
 

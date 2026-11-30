@@ -9,7 +9,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 Who competes, on what, and which advantages survive. The product is a comparison, so the comparison has to be real: same period, same metric definition, same basis, with each figure's provenance visible. A table of numbers that were measured differently looks like analysis and is not one.
 
-Evidence labels, source tiers, staleness, the readiness posture and intake limits: `.agents/skills/dalton-conventions/SKILL.md` and `references/evidence-and-sources.md`, read before the first deliverable. Follow `.agents/skills/dalton-conventions/references/writing.md` for citations and save standalone outputs under `research/`.
+Evidence labels, source tiers, staleness, the readiness posture and intake limits: `.agents/skills/dalton-conventions/SKILL.md` and `.agents/skills/dalton-conventions/references/evidence-and-sources.md`, read before the first deliverable. Follow `.agents/skills/dalton-conventions/references/writing.md` for citations and save standalone outputs under `research/`.
 
 ## Reference files
 
@@ -171,7 +171,7 @@ M&A transactions with their multiples and the strategic logic, partnership and i
 | Scale economies | unit cost at volume, minimum efficient scale | | |
 | Intangible assets | brand, proprietary data, licences, patents | | |
 
-A `Strong` with an empty observed column is an opinion in a table. Keep the observation and the rating in separate columns so a reader can disagree with the second while keeping the first. How far the evidence lets the language go: `evidence.md`.
+A `Strong` with an empty observed column is an opinion in a table. Keep the observation and the rating in separate columns so a reader can disagree with the second while keeping the first. How far the evidence lets the language go: `.agents/skills/dalton-conventions/references/evidence-and-sources.md` (§8).
 
 **Then three things:** the durable advantages, mapped to the rows above; the structural vulnerabilities that are hard to fix; and the current state against the trajectory, which is where the two diverge.
 
@@ -196,7 +196,7 @@ Verify before delivery. Deck and document formatting has its own checklist in `.
 
 **Provenance**
 - Every figure carries an as-of and one evidence label.
-- Every number cites its source in `[Company] [Document] ([Date])` form.
+- Every number cites its source following `.agents/skills/dalton-conventions/references/writing.md` (§4).
 - Missing metrics read `not disclosed` with a table note saying what was searched, and no cell holds an unlabelled estimate.
 - Values taken from user-supplied files match those files exactly, and one metric shows one value everywhere it appears.
 
@@ -204,4 +204,4 @@ Verify before delivery. Deck and document formatting has its own checklist in `.
 - Moat ratings sit beside their observed evidence.
 - Scenario probabilities sum to one, or the weighting is withheld.
 - The comparison table's rows merge only where the hub's row-merge discipline allows.
-- The artifact is inside its depth band and states its readiness posture.
+- The artifact states its readiness posture and meets its scope without padding.

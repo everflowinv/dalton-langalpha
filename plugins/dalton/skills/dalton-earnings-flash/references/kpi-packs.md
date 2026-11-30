@@ -1,19 +1,19 @@
 # 行业核心经营 KPI 清单（`kpi-packs.md`）
 
-本文件供 `dalton-earnings-preview`（Step 7）、`dalton-earnings-flash`（Step 6）与 `dalton-earnings-deep`（第二节、第三节）按行业选取 **3–6 个关键经营 KPI**。
+本文件供 `dalton-earnings-preview`（Step 7）、`dalton-earnings-flash`（Step 6）与 `dalton-earnings-deep`（第二节、第三节）按行业选取关键经营 KPI 与统一取数口径（入选数量按各调用技能自身要求执行）。
 
 ---
 
 ## 一、选表总则与可比性断点
 
-1. **公司自身披露口径优先**：优先选用公司管理层在财报新闻稿、补充财务表（Financial Supplement）和指引中反复强调、以及卖方重点跟踪的 3–6 个经营指标，不机械照搬通用清单；行业重要但公司未披露的指标单独列为**数据需求**（不估算填表）。
+1. **公司自身披露口径优先**：优先选用公司管理层在财报新闻稿、补充财务表（Financial Supplement）和指引中反复强调、以及卖方重点跟踪的核心经营指标，不机械照搬通用清单；行业重要但公司未披露的指标单独列为**数据需求**（不估算填表）。
 2. **必须包含三期对比**：每个入选 KPI 尽可能列出：**当季实际值、当季同比（YoY）、当季环比（QoQ）、上一季同比增速（Prior-Quarter YoY）**。
 3. **显式标注可比性断点（Comparability Break）**：
    - 若公司在本季更改了 KPI 统计口径（如付费用户定义、ARR 口径、将某业务并入/移出某分部、并购并表或剥离出表、会计准则变更），必须在指标旁显式标注 `[口径变更/不可直接同比]` 并说明调整内容，严禁将不同口径的历史数据直接拼成连续增速。
 
 ---
 
-## 二、分行业核心 KPI 清单（3–6 项）
+## 二、分行业核心 KPI 参考清单
 
 ### 1. 软件与 SaaS（Software / Cloud / SaaS）
 - **ARR（Annual Recurring Revenue）** 与 **Net New ARR**（净新增 ARR）

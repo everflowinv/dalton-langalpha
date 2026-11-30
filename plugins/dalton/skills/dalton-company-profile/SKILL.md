@@ -11,7 +11,7 @@ A single slide that answers "what is this company" for a reader with thirty seco
 
 Build it with the `pptx` skill (save standalone outputs under `research/`). Its geometry, palette, build-script discipline and verification scripts all apply unchanged, and this file only describes what goes inside that frame. Reach for `html-report` instead when the answer wants two pages of prose, and `dalton-comps-analysis` when the question is how the company prices against its peers rather than what it is.
 
-Evidence labels, source tiers, staleness, the readiness posture and intake limits: `.agents/skills/dalton-conventions/SKILL.md` and `references/evidence-and-sources.md`, read before the first deliverable.
+Evidence labels, source tiers, staleness, the readiness posture and intake limits: `.agents/skills/dalton-conventions/SKILL.md` and `.agents/skills/dalton-conventions/references/evidence-and-sources.md`, read before the first deliverable.
 
 ## Scope
 
@@ -146,7 +146,7 @@ If a quadrant still runs short, the facts usually missing are segment percentage
 
 ## Build script
 
-**The chart series comes from Python, not from the direct tool.** `get_daily_prices` answers in Markdown, and past fourteen trading days that answer is a summary rather than the rows, so a year of closes never reaches the build script through it. Pull the series with `get_stock_data` on the price-data MCP server instead: it returns `{symbol, interval, currency, timezone, count, data, source}`, where `data` is a list of `{date, open, high, low, close, volume}` bars, oldest first. The research step keeps the two fields the chart reads and writes them to `<ticker>/prices.json`; the axis range then comes from the data, never from a typed bound.
+**The chart series comes from Python, not from the direct tool.** `get_daily_prices` answers in Markdown, and past fourteen trading days that answer is a summary rather than the rows, so a year of closes never reaches the build script through it. Pull the series with `get_stock_data` on the price-data MCP server instead: it returns `{symbol, interval, currency, timezone, count, data, source}`, where `data` is a list of `{date, open, high, low, close, volume}` bars, oldest first. The research step keeps the two fields the chart reads and writes them to `research/<ticker>/prices.json`; the axis range then comes from the data, never from a typed bound.
 
 ```python
 import json
@@ -154,7 +154,7 @@ from tools.price_data import get_stock_data
 
 bars = get_stock_data("ACME", interval="1day",
                       start_date="2025-09-05", end_date="2026-09-05")["data"]
-with open("acme/prices.json", "w") as f:
+with open("research/acme/prices.json", "w") as f:
     json.dump([{"date": b["date"], "close": b["close"]} for b in bars], f)
 ```
 
@@ -162,7 +162,7 @@ with open("acme/prices.json", "w") as f:
 const PptxGenJS = require("pptxgenjs");
 const fs = require("fs");
 
-const prices = JSON.parse(fs.readFileSync("acme/prices.json", "utf8"));
+const prices = JSON.parse(fs.readFileSync("research/acme/prices.json", "utf8"));
 const months = prices.map((p) => p.date);
 const closes = prices.map((p) => p.close);
 const lo = Math.floor(Math.min(...closes) * 0.9), hi = Math.ceil(Math.max(...closes) * 1.1);
@@ -229,10 +229,11 @@ slide.addChart(pptx.ChartType.line, [{ name: "ACME", labels: months, values: clo
     valGridLine: { color: RULE, style: "solid", size: 1 }, catGridLine: { style: "none" } }
 );
 
-slide.addText("Source: company filings, fundamentals MCP server, get_stock_data. Prices as of 2026-09-05.",
+// Slide footer stays concise (document + as-of date); keep full traceable citations in research/<ticker>/sources.md per dalton-conventions/references/writing.md.
+slide.addText("Source: ACME FY25 10-K, 2Q26 10-Q, market price data as of 2026-09-05.",
   { x: M, y: 6.95, w: CONTENT_W, h: 0.3, fontFace: FONT, fontSize: 10, color: MUTED });
 
-pptx.writeFile({ fileName: "acme/acme_profile.pptx" })
+pptx.writeFile({ fileName: "research/acme/acme_profile.pptx" })
   .then(() => console.log("written"));
 ```
 

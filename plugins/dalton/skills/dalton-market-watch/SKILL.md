@@ -12,7 +12,7 @@ current price, a level check, an intraday move, a "where is it trading
 now", register the central tickers so fresh quotes arrive automatically
 and your numbers never go stale mid-task.
 
-Evidence labels, source tiers, staleness, the readiness posture and intake limits: `.agents/skills/dalton-conventions/SKILL.md` and `references/evidence-and-sources.md`, read before a price you pulled here lands in a deliverable.
+Evidence labels, source tiers, staleness, the readiness posture and intake limits: `.agents/skills/dalton-conventions/SKILL.md` and `.agents/skills/dalton-conventions/references/evidence-and-sources.md`, read before a price you pulled here lands in a deliverable.
 
 ## When to use
 

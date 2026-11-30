@@ -3538,33 +3538,147 @@ class TestUpstreamResearchSkillsGate:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        from ptc_agent.agent.middleware.skills.dalton_registry import (
+            SUPERSEDED_UPSTREAM_SKILLS,
+            UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS,
+        )
         from ptc_agent.agent.middleware.skills.registry import (
+            get_command_to_skill_map,
             get_skill,
+            get_skill_registry,
             list_skills,
             skills_outside_sandbox,
         )
         from ptc_agent.config.plugins import bundles
-        from src.dalton.capabilities import is_upstream_research_skills_enabled
+        from src.dalton.capabilities import (
+            effective_capabilities,
+            is_bundled_plugin_enabled_by_capability,
+            is_upstream_research_skills_enabled,
+        )
 
         _clean_cap_env(monkeypatch, app_env="core")
         assert is_upstream_research_skills_enabled() is True
         assert "langalpha_research" in {b.name for b in bundles()}
-        assert get_skill("research-conventions") is not None
-        assert get_skill("comps-analysis") is not None
-        assert get_skill("onboarding") is not None
-        assert "comps-analysis" in {s["name"] for s in list_skills()}
-        assert "comps-analysis" not in skills_outside_sandbox()
 
-        # Explicit override re-enables under Everflow
+        core_listed = {s["name"] for s in list_skills()}
+        core_registry = get_skill_registry()
+        core_cmds = get_command_to_skill_map()
+        core_outside = skills_outside_sandbox()
+
+        # Decision 1: all 9 SUPERSEDED_UPSTREAM_SKILLS stay hidden in Core too
+        assert len(SUPERSEDED_UPSTREAM_SKILLS) == 9
+        for sup_name in SUPERSEDED_UPSTREAM_SKILLS:
+            assert get_skill(sup_name) is None, sup_name
+            assert sup_name not in core_registry, sup_name
+            assert sup_name not in core_listed, sup_name
+            assert sup_name not in core_cmds.values(), sup_name
+            assert sup_name in core_outside, sup_name
+
+        # Non-superseded 12 research skills + onboarding stay enabled in Core
+        assert len(UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS) == 13
+        for kept_name in UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS:
+            if kept_name == "market-watch":
+                assert kept_name in get_skill_registry(feature_resolver=lambda k: True)
+                continue
+            assert get_skill(kept_name) is not None, kept_name
+            if kept_name != "onboarding":
+                assert kept_name in core_listed, kept_name
+                assert kept_name not in core_outside, kept_name
+
+        # Explicit override re-enables the 12+1 under Everflow, still hiding the 9 superseded
         _clean_cap_env(monkeypatch, app_env="dalton")
         monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
         assert is_upstream_research_skills_enabled() is True
         assert "langalpha_research" in {b.name for b in bundles()}
         assert get_skill("comps-analysis") is not None
         assert get_skill("onboarding") is not None
+        for sup_name in SUPERSEDED_UPSTREAM_SKILLS:
+            assert get_skill(sup_name) is None, sup_name
 
-        # Pure OSS (DALTON_ENABLED=false) keeps upstream research skills enabled
+        # Pure OSS (DALTON_ENABLED=false): direct call and explicit effective_capabilities() agree
         _clean_cap_env(monkeypatch, app_env="dalton")
         monkeypatch.setenv("DALTON_ENABLED", "false")
+        oss_caps = effective_capabilities()
+        assert oss_caps == frozenset()
         assert is_upstream_research_skills_enabled() is True
+        assert is_upstream_research_skills_enabled(capabilities=oss_caps) is True
+        assert is_bundled_plugin_enabled_by_capability("langalpha-research") is True
+        assert is_bundled_plugin_enabled_by_capability("langalpha-research", capabilities=oss_caps) is True
         assert "langalpha_research" in {b.name for b in bundles()}
+
+    def test_dalton_market_watch_injects_body_and_instruction_in_everflow(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import ptc_agent.agent.middleware.skills.registry as reg_mod
+        from ptc_agent.agent.middleware.skills.content import SkillRequest, build_skill_content
+
+        _clean_cap_env(monkeypatch, app_env="dalton")
+        monkeypatch.setattr(reg_mod, "is_feature_enabled_system", lambda key: key == "market_watch")
+
+        instruction = (
+            "Market watch mode is on for this message. If the central tickers are not yet "
+            "registered, register them with watch_market."
+        )
+        # Upstream market-watch is blocked in Everflow
+        assert build_skill_content([SkillRequest("market-watch", instruction)]) is None
+        # Dalton replacement loads cleanly and carries the watch instruction
+        loaded = build_skill_content([SkillRequest("dalton-market-watch", instruction)])
+        assert loaded is not None
+        assert loaded.loaded_skill_names == ["dalton-market-watch"]
+        assert f"[Instruction: {instruction}]" in loaded.content
+        assert "dalton-conventions" in loaded.content
+
+    @pytest.mark.asyncio
+    async def test_sandbox_sync_excludes_hidden_and_prunes_upgraded_platform_lock_while_keeping_user_skills(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ptc_agent.config.plugins import bundled_skill_dirs
+        from ptc_agent.core.sandbox.assets import _collect_local_skill_names, _prune_remote_skills
+        from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+
+        _clean_cap_env(monkeypatch, app_env="dalton")
+
+        # 1. Fresh sandbox sync: local skill set excludes all 21 upstream research skills & onboarding
+        local_names = await _collect_local_skill_names(
+            [str(d) for d in bundled_skill_dirs()],
+            disabled=frozenset(),
+        )
+        assert "comps-analysis" not in local_names
+        assert "research-conventions" not in local_names
+        assert "onboarding" not in local_names
+        assert "dalton-comps-analysis" in local_names
+        assert "dalton-conventions" in local_names
+
+        # 2. Upgraded sandbox: platform-locked hidden skills are pruned; agent-installed user skill is preserved
+        sandbox = create_autospec(PTCSandbox, instance=True)
+        sandbox.runtime = type("Rt", (), {"exec": object()})()
+        sandbox.layout = type("Lay", (), {"skills": "/home/workspace/.agents/skills"})()
+        sandbox.als_directory.return_value = [
+            {"name": "comps-analysis", "is_dir": True, "path": "/home/workspace/.agents/skills/comps-analysis"},
+            {"name": "dalton-comps-analysis", "is_dir": True, "path": "/home/workspace/.agents/skills/dalton-comps-analysis"},
+            {"name": "my-custom-skill", "is_dir": True, "path": "/home/workspace/.agents/skills/my-custom-skill"},
+            {"name": "untracked-legacy", "is_dir": True, "path": "/home/workspace/.agents/skills/untracked-legacy"},
+        ]
+        removed_cmds: list[str] = []
+
+        async def _fake_runtime_call(_fn, cmd, **_kw):
+            removed_cmds.append(cmd)
+            return type("Res", (), {"exit_code": 0, "stderr": ""})()
+
+        sandbox._runtime_call.side_effect = _fake_runtime_call
+        existing_lock = {
+            "comps-analysis": {"owner": "platform", "source": "bundled", "sourceType": "local"},
+            "dalton-comps-analysis": {"owner": "platform", "source": "bundled", "sourceType": "local"},
+            "my-custom-skill": {"owner": "user", "source": "user/repo", "sourceType": "github"},
+        }
+        failed = await _prune_remote_skills(sandbox, local_names, existing_lock=existing_lock)
+        assert failed == set()
+        assert removed_cmds == ["rm -rf /home/workspace/.agents/skills/comps-analysis"]
+
+        # 3. Missing lockfile preserves all directories (safe ownership boundary)
+        removed_cmds.clear()
+        failed_no_lock = await _prune_remote_skills(sandbox, local_names, existing_lock=None)
+        assert failed_no_lock == set()
+        assert removed_cmds == []

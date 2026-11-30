@@ -15,7 +15,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 **行业不采集单公司证券数据**（见行业议程任务说明）：SEC filing、港 A 公告、财报窗口、一致预期与股价都不采集——成员公司的这类事件由**公司侧**的 `dalton-<t>-watch` / `dalton-<t>-delta` 发现一次，再经跨单元联动向本行业产生待复核/更新候选；本技能绝不为成员公司重复采集证券类材料。<!-- DALTON_CAP:alphaengine -->`alphaengine` 的“覆盖边界”窗口模型按单一公司查询词维护游标，行业多检索词无法复用该状态，暂不扫描（`packet` 的 `skipped` 有说明）。<!-- /DALTON_CAP -->
 
 - **零成本预检与 `<dalton_wake>`**：每周 cron（`dalton-sector-<slug>-delta.json`，北京时间 11:00）唤醒后线程首条上下文包含 `<dalton_wake>`（`probe` 为 `"schedule"`，`kind` 为 `"sector_delta"`），无信号的轮次在预检就被记 `skip`、花费为 0。
-- **无重要变化不打扰 PM**：所有来源取数成功且判定不属于重要变化时，只记一条 `NO_CHANGE` 结论<!-- DALTON_CAP:sales_notes|tmtb|funda_ai|guidepoint -->并 `commit --material no`<!-- /DALTON_CAP -->，**绝不向 PM 推送消息**。
+- **无重要变化不打扰 PM**：所有来源取数成功且判定不属于重要变化时，只记一条 `NO_CHANGE` 结论<!-- DALTON_CAP:sales_notes|tmtb|funda_ai|guidepoint -->并 `commit --material no`<!-- /DALTON_CAP -->，**绝不向 PM 推送消息**。出现行业级冲击时，按 `.agents/skills/dalton-conventions/references/writing.md` §1 将一、二、三阶影响分行写进增量笔记。
 
 ## 三步执行流程
 
@@ -38,7 +38,7 @@ python3 .agents/skills/dalton-sector-delta/scripts/collect_sector.py collect \
 ### 第 3 步：有增量时（material=yes）
 
 1. 读 `packet.md`，按证据对行业论点的影响分流：只影响成员公司的证据经 `delegate` 交回 Home 转公司分析师（行业工作区不改公司知识）；影响行业层面的（政策、供需、产业链格局、跨成员共性变化）才进入本工作区的知识更新。
-2. 经 `knowledge_update` 更新 `thesis` / `debate` / `agenda`（必要时 `drivers` 指标读数），写增量笔记 `research/<YYYY-MM-DD>-delta.md`（必须非空、在开头写明本轮覆盖的期间 `since` → `until`〔如 `本轮覆盖的期间：2026-10-16 至 2026-10-23`〕，引用 `packet` 的文档 `id`，成员公司相关证据注明“已转公司侧”）；对行业级冲击按**一阶（直接量价/成本）、二阶（供应链/替代/竞争格局）与三阶（资本开支周期/估值锚）**分行拆解。
+2. 经 `knowledge_update` 更新 `thesis` / `debate` / `agenda`（必要时 `drivers` 指标读数），写增量笔记 `research/<YYYY-MM-DD>-delta.md`（必须非空、在开头写明本轮覆盖的期间 `since` → `until`〔如 `本轮覆盖的期间：2026-10-16 至 2026-10-23`〕，引用 `packet` 的文档 `id`，成员公司相关证据注明“已转公司侧”）。
 3. `commit --material yes --summary "<一句话结论>"`，并调用 `knowledge_append_verdict` 写五词结论（`trigger.kind="internal_material"`，`trigger.ref` 填信号 id 或 packet run_id）。
 
 ### 收尾门禁：汇报完成前必须过完成契约（`dalton_check_done`）
@@ -61,7 +61,7 @@ python3 .agents/skills/dalton-sector-delta/scripts/collect_sector.py collect \
 ### 第 3 步：有增量时（material=yes）
 
 1. 按证据对行业论点的影响分流：只影响单个成员公司的证据经 `delegate` 交回 Home 转公司分析师（行业工作区不改公司知识）；影响行业层面的（政策、供需、产业链格局、跨成员共性变化）才进入本工作区的知识更新。
-2. 经 `knowledge_update` 更新 `thesis` / `debate` / `agenda`（必要时 `drivers` 指标读数），写增量笔记 `research/<YYYY-MM-DD>-delta.md`（必须非空、在开头写明本轮覆盖的期间 `since` → `until`〔如 `本轮覆盖的期间：2026-10-16 至 2026-10-23`〕，附上公开来源链接，成员公司相关证据注明“已转公司侧”）；对行业级冲击按**一阶（直接量价/成本）、二阶（供应链/替代/竞争格局）与三阶（资本开支周期/估值锚）**分行拆解。
+2. 经 `knowledge_update` 更新 `thesis` / `debate` / `agenda`（必要时 `drivers` 指标读数），写增量笔记 `research/<YYYY-MM-DD>-delta.md`（必须非空、在开头写明本轮覆盖的期间 `since` → `until`〔如 `本轮覆盖的期间：2026-10-16 至 2026-10-23`〕，附上公开来源链接，成员公司相关证据注明“已转公司侧”）。
 3. 调用 `knowledge_append_verdict` 写五词结论（`trigger.kind="agenda"` 或 `"indicator"`，`trigger.ref` 填信号 id）。
 
 ### 收尾门禁：汇报完成前必须过完成契约（`dalton_check_done`）

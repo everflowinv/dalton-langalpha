@@ -1732,12 +1732,6 @@ def is_mcp_server_enabled_by_capability(
     req = MCP_SERVER_CAPABILITY_MAP.get(cleaned)
     if req is None:
         return True
-    if req is CapabilityId.UPSTREAM_RESEARCH_SKILLS:
-        return is_upstream_research_skills_enabled(
-            capabilities=capabilities,
-            profile=profile,
-            environ=environ,
-        )
     active = (
         effective_capabilities(profile=profile, environ=environ)
         if capabilities is None
@@ -1754,19 +1748,20 @@ def is_upstream_research_skills_enabled(
 ) -> bool:
     """Return True when the upstream ``langalpha-research`` bundle (and upstream ``onboarding``) is active.
 
-    - Pure upstream OSS (``DALTON_ENABLED=false``): always True so upstream defaults stay intact.
+    - Pure upstream OSS (``DALTON_ENABLED=false``): always True so upstream defaults stay intact
+      regardless of whether the caller passes ``capabilities=effective_capabilities()`` or ``None``.
     - Standalone Core (``DALTON_PROFILE=core``): defaults True.
     - Everflow (``DALTON_PROFILE=everflow``): defaults False (overridable via ``DALTON_CAP_UPSTREAM_RESEARCH_SKILLS``).
     """
     from src.dalton.settings import is_dalton_enabled
 
-    if capabilities is not None:
-        return CapabilityId.UPSTREAM_RESEARCH_SKILLS in capabilities
     if environ is not None and "DALTON_ENABLED" in environ:
         if environ["DALTON_ENABLED"].strip().lower() not in ("1", "true", "yes"):
             return True
     elif not is_dalton_enabled():
         return True
+    if capabilities is not None:
+        return CapabilityId.UPSTREAM_RESEARCH_SKILLS in capabilities
     active = effective_capabilities(profile=profile, environ=environ)
     return CapabilityId.UPSTREAM_RESEARCH_SKILLS in active
 

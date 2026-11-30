@@ -94,15 +94,8 @@ UPSTREAM_RESEARCH_BUNDLE_SKILLS: frozenset[str] = frozenset({
     "market-watch",
 })
 
-# Upstream `onboarding` (in `langalpha-service`) fires at the exact same
-# first-run moment as `dalton-onboarding` and routes to brokerage connect.
-# Gate it on the same `UPSTREAM_RESEARCH_SKILLS` capability so Everflow drops
-# it from every registry accessor without hiding the rest of `langalpha-service`.
-UPSTREAM_RESEARCH_GATED_SKILLS: frozenset[str] = UPSTREAM_RESEARCH_BUNDLE_SKILLS | frozenset({
-    "onboarding",
-})
-
 # Backward-compatible subset of upstream task skills superseded by Dalton workflows.
+# Always hidden in every Dalton profile (both Core and Everflow) via `_superseded_gate`.
 SUPERSEDED_UPSTREAM_SKILLS: frozenset[str] = frozenset({
     "thesis-tracker",        # dalton-thesis-delta + dalton-knowledge + dalton-agenda
     "earnings-analysis",     # dalton-earnings-flash + dalton-earnings-deep
@@ -114,6 +107,20 @@ SUPERSEDED_UPSTREAM_SKILLS: frozenset[str] = frozenset({
     "trade-pitch",           # dalton-call + dalton-bullbear
     "sector-overview",       # dalton-init-sector + dalton-topic-research
 })
+
+# Upstream `onboarding` (in `langalpha-service`) fires at the exact same
+# first-run moment as `dalton-onboarding` and routes to brokerage connect.
+# Full set hidden in Everflow (all 21 `langalpha-research` skills + `onboarding`).
+UPSTREAM_RESEARCH_GATED_SKILLS: frozenset[str] = UPSTREAM_RESEARCH_BUNDLE_SKILLS | frozenset({
+    "onboarding",
+})
+
+# Subset controlled by `CapabilityId.UPSTREAM_RESEARCH_SKILLS` (Core default on,
+# Everflow default off): the 12 non-superseded research skills plus `onboarding`.
+# The 9 `SUPERSEDED_UPSTREAM_SKILLS` remain unconditionally hidden in Core too.
+UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS: frozenset[str] = (
+    UPSTREAM_RESEARCH_BUNDLE_SKILLS - SUPERSEDED_UPSTREAM_SKILLS
+) | frozenset({"onboarding"})
 
 # (skill_name, command, requires)
 _DALTON_SKILL_SPECS: tuple[tuple[str, str | None, tuple[str, ...]], ...] = (

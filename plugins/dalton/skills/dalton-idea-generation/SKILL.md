@@ -9,7 +9,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 A funnel, not a screen dump. A name that clears a filter is a **candidate**: it has earned the next hour of work, nothing more. The output is a short ranked list where each name says why it surfaced, what would have to be true, and what would kill it, plus the names that screened well and were rejected, which is where most of the learning sits.
 
-Evidence labels, source tiers, staleness, the readiness posture and intake limits: `.agents/skills/dalton-conventions/SKILL.md` and `references/evidence-and-sources.md`, read before the first deliverable.
+Evidence labels, source tiers, staleness, the readiness posture and intake limits: `.agents/skills/dalton-conventions/SKILL.md` and `.agents/skills/dalton-conventions/references/evidence-and-sources.md`, read before the first deliverable.
 
 ## Step 1: Mandate and universe
 

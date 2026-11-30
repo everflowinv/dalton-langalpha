@@ -9,7 +9,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 One object carries this skill: the **transmission chain**, written as event, channel, driver, line item, action. A shock reaches a share price only by reaching a named landing, a financial line item or the valuation input a discount rate moves directly, so a claim that cannot name where it lands is a mood about a theme and does not ship. This is the work between the daily note, which says something happened, and the models, which say what a company is worth.
 
-Evidence labels, source tiers, staleness, the readiness posture and intake limits: `.agents/skills/dalton-conventions/SKILL.md` and `references/evidence-and-sources.md`, read before the first deliverable. Follow `.agents/skills/dalton-conventions/references/writing.md` for citations.
+Evidence labels, source tiers, staleness, the readiness posture and intake limits: `.agents/skills/dalton-conventions/SKILL.md` and `.agents/skills/dalton-conventions/references/evidence-and-sources.md`, read before the first deliverable. Follow `.agents/skills/dalton-conventions/references/writing.md` for citations.
 
 **The exposure map is the default output.** Absent a position list the user supplied, the report names candidates in research-queue language and says in one sentence what would convert the screen into an action. Every name in it is a research candidate until the user says otherwise.
 
@@ -96,7 +96,7 @@ For each name in the top rows, pull three readings against the freeze-time as-of
 - **The revision direction**, from the dated rating changes since the event in `yf_analysis` MCP `get_upgrades_downgrades` (`gradedate`, `fromgrade`, `tograde`) against the current consensus in `get_earnings_estimates`; no tool carries a consensus time series, so a row that needs the estimate level before the event labels it an evidence gap rather than inferring it.
 - **The multiple against its own range**, from `get_financial_ratios`: `priceToEarningsRatio` in the `ratios` list, `evToEBITDA` in `key_metrics`.
 
-Then assess what is priced in per `.agents/skills/dalton-conventions/SKILL.md` (§2) and `references/risk-reward.md` (§2):
+Then assess what is priced in per `.agents/skills/dalton-conventions/SKILL.md` (§2) and `.agents/skills/dalton-conventions/references/risk-reward.md` (§2):
 
 - **Priced in**: both the move and the revisions carry the channel's effect, and the row says which move and which revisions.
 - **Needs proof**: anything short of both, with the print, filing or release that would put the claim in the numbers and its date.
@@ -138,4 +138,4 @@ The metric is the one the channel moves first, so the row is the channel's tell 
 
 **Action.** One verb from the closed vocabulary, gated by the inputs in hand. With an exposure map and no holdings, the honest verbs are `watchlist`, `wait for proof` and `re-underwrite`, each naming its trigger level or dated proof point. This skill produces analysis and stops short of personalised investment advice and execution instructions.
 
-**Done when** the answer sits in the first two sentences, posture and depth travel together in one sentence near the top, every monitoring row carries all five fields, the missing-evidence block is present, every action verb has its inputs in hand, and the artifact sits inside its depth band.
+**Done when** the answer sits in the first two sentences, readiness posture is stated near the top, every monitoring row carries all five fields, the missing-evidence block is present, and every action verb has its inputs in hand.

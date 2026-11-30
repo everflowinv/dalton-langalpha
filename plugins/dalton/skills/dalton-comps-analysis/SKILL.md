@@ -9,7 +9,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 A comps table is arithmetic anyone can do and data discipline almost nobody does. The multiples are the easy half: the work is in which companies belong in the set, whether each number measures the same thing over the same period, and how old it is. The steps below build the table in the order those questions have to be answered.
 
-Evidence labels, source tiers, staleness, the readiness posture and intake limits: `.agents/skills/dalton-conventions/SKILL.md` and `references/evidence-and-sources.md`, read before the first figure enters the table. Follow `.agents/skills/dalton-conventions/references/writing.md` for citations and save standalone outputs under `research/` (or the caller's specified path).
+Evidence labels, source tiers, staleness, the readiness posture and intake limits: `.agents/skills/dalton-conventions/SKILL.md` and `.agents/skills/dalton-conventions/references/evidence-and-sources.md`, read before the first figure enters the table. Follow `.agents/skills/dalton-conventions/references/writing.md` for citations and save standalone outputs under `research/` (or the caller's specified path).
 
 Period labels, per-company LTM windows, NTM as four quarterly estimates, and one common base date for every comparative return are binding here: `.agents/skills/dalton-conventions/references/model-standards.md` (§8), read before the first pull. Step 3 adds no rule of its own and says only which of those period cases a comps table selects.
 
@@ -92,7 +92,7 @@ The freshness threshold for each data type and the conflict register are in `.ag
 | Two to four quarters | `aging`: usable for direction, with the reason beside the row saying why the peer has not reported |
 | Beyond four quarters | not usable in a tier 1 statistic without a stated bridge: an interim update, a pre-announcement, or a calendarised partial year. Without the bridge the peer moves to tier 2 or out |
 
-When two sources disagree on the same figure, name both, select by the source tiers in `evidence.md`, and disclose the discrepancy. Two figures averaged into a third that nobody reports is the failure this rule exists to prevent.
+When two sources disagree on the same figure, name both, select by the source tiers in `.agents/skills/dalton-conventions/references/evidence-and-sources.md` (§1, §3), and disclose the discrepancy. Two figures averaged into a third that nobody reports is the failure this rule exists to prevent.
 
 **Done when** every fundamentals cell has an as-of, every price-derived figure has a retrieval date, and no tier 1 row is beyond four quarters old without a bridge.
 
