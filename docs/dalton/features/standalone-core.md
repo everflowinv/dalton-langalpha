@@ -244,7 +244,7 @@ flowchart LR
      ```bash
      bash scripts/standalone/pg_incremental_backup.sh --work-dir /opt/dalton --full --tag init
      ```
-- **如何定时与部署前留点**：在 `crontab` 中配置每日定时（与每日 `02:30` 的一致性备份 `backup.sh` 错开，每周首run自动做全量、其余日子做增量、默认保留 4 周）：
+- **如何定时与部署前留点**：在 `crontab` 中配置每日定时（与每日 `02:30` 的一致性备份 `backup.sh` 错开，每周首次运行自动做全量、其余日子做增量，默认保留 2 份全量及所属增量，每次先清理已过期旧链再按预估大小 × 1.2 核验空间）：
   ```cron
   30 4 * * * cd /opt/dalton && /usr/bin/env bash scripts/standalone/pg_incremental_backup.sh --work-dir /opt/dalton >> /var/log/dalton/pg-basebackup.log 2>&1
   ```

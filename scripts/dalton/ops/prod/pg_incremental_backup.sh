@@ -31,13 +31,13 @@ BACKUP_ROOT="${DALTON_BACKUP_ROOT:-${EXT_MOUNT_ROOT}/Dalton/backups}"
 BASE_BACKUP_DIR="${DALTON_PG_BASE_BACKUP_DIR:-${BACKUP_ROOT}/pg-base}"
 RESTORE_ROOT="${DALTON_PG_BASE_RESTORE_DIR:-${BACKUP_ROOT}/pg-restore}"
 PG_CONTAINER="${DALTON_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}"
-RETAIN_WEEKS="${DALTON_PG_BASE_RETAIN_WEEKS:-4}"
-MIN_FREE_GB="${DALTON_PG_BASE_MIN_FREE_GB:-50}"
+RETAIN_FULLS="${DALTON_PG_BASE_RETAIN_FULLS:-${DALTON_PG_BASE_RETAIN_WEEKS:-2}}"
+MIN_FREE_GB="${DALTON_PG_BASE_MIN_FREE_GB:-0}"
 DETAIL_LOG="${DALTON_PG_BASEBACKUP_DETAIL_LOG:-${HOME}/Library/Logs/dalton-pg-basebackup-detail.log}"
 
 usage() {
   cat <<'EOF'
-Usage: pg_incremental_backup.sh [--full | --incremental] [--tag <label>] [--backup-dir <dir>] [--pg-container <name>] [--retain-weeks <N>] [--min-free-gb <N>]
+Usage: pg_incremental_backup.sh [--full | --incremental] [--tag <label>] [--backup-dir <dir>] [--pg-container <name>] [--retain-fulls <N>] [--min-free-gb <N>]
 EOF
 }
 
@@ -75,12 +75,16 @@ while [[ $# -gt 0 ]]; do
       PG_CONTAINER="${1#--pg-container=}"
       shift
       ;;
-    --retain-weeks)
-      RETAIN_WEEKS="$2"
+    --retain-fulls|--retain-weeks)
+      RETAIN_FULLS="$2"
       shift 2
       ;;
+    --retain-fulls=*)
+      RETAIN_FULLS="${1#--retain-fulls=}"
+      shift
+      ;;
     --retain-weeks=*)
-      RETAIN_WEEKS="${1#--retain-weeks=}"
+      RETAIN_FULLS="${1#--retain-weeks=}"
       shift
       ;;
     --min-free-gb)
@@ -196,7 +200,7 @@ CMD=(
   --pg-container "${PG_CONTAINER}"
   --mode "${MODE}"
   --tag "${TAG}"
-  --retain-full-weeks "${RETAIN_WEEKS}"
+  --retain-fulls "${RETAIN_FULLS}"
   --min-free-gb "${MIN_FREE_GB}"
   --tool-mode docker
   --pg-host "127.0.0.1"

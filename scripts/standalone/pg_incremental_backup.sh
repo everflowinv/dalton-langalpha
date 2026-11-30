@@ -24,8 +24,8 @@ PG_CONTAINER=""
 BACKUP_DIR="${DALTON_PG_BASE_BACKUP_DIR:-}"
 MODE="auto"
 TAG="scheduled"
-RETAIN_WEEKS="${DALTON_PG_BASE_RETAIN_WEEKS:-4}"
-MIN_FREE_GB="${DALTON_PG_BASE_MIN_FREE_GB:-1}"
+RETAIN_FULLS="${DALTON_PG_BASE_RETAIN_FULLS:-${DALTON_PG_BASE_RETAIN_WEEKS:-2}}"
+MIN_FREE_GB="${DALTON_PG_BASE_MIN_FREE_GB:-0}"
 TOOL_MODE="${DALTON_PG_BASE_TOOL_MODE:-auto}"
 PG_BIN_DIR="${DALTON_PG_BIN_DIR:-}"
 PG_HOST="127.0.0.1"
@@ -46,8 +46,8 @@ Options:
   --full                   Force a full base backup.
   --incremental            Force an incremental backup based on the latest verified backup_manifest.
   --tag <label>            Tag label (e.g. scheduled, deploy, init, manual-check).
-  --retain-weeks <N>       Weeks to keep full backup chains (default: 4).
-  --min-free-gb <N>        Minimum free disk space floor in GB (default: 1).
+  --retain-fulls <N>       Number of verified full backup chains to retain (default: 2).
+  --min-free-gb <N>        Optional extra free disk space floor in GB (default: 0; uses 1.2x estimated backup size).
   --tool-mode <mode>       Execution mode: auto | docker | host (default: auto).
   --pg-bin-dir <dir>       Host PostgreSQL 18 bin directory (optional, used in host/auto fallback).
   --pg-host <host>         Host PostgreSQL address for host mode (default: 127.0.0.1).
@@ -115,12 +115,16 @@ while [[ $# -gt 0 ]]; do
       TAG="${1#--tag=}"
       shift
       ;;
-    --retain-weeks)
-      RETAIN_WEEKS="$2"
+    --retain-fulls|--retain-weeks)
+      RETAIN_FULLS="$2"
       shift 2
       ;;
+    --retain-fulls=*)
+      RETAIN_FULLS="${1#--retain-fulls=}"
+      shift
+      ;;
     --retain-weeks=*)
-      RETAIN_WEEKS="${1#--retain-weeks=}"
+      RETAIN_FULLS="${1#--retain-weeks=}"
       shift
       ;;
     --min-free-gb)
@@ -255,7 +259,7 @@ CMD=(
   --pg-container "${PG_CONTAINER}"
   --mode "${MODE}"
   --tag "${TAG}"
-  --retain-full-weeks "${RETAIN_WEEKS}"
+  --retain-fulls "${RETAIN_FULLS}"
   --min-free-gb "${MIN_FREE_GB}"
   --tool-mode "${TOOL_MODE}"
   --pg-host "${PG_HOST}"

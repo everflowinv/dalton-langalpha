@@ -7,6 +7,7 @@ import datetime as dt
 import fcntl
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -262,11 +263,11 @@ def test_chain_strict_verified_bool_and_manifest_sha256_integrity(tmp_path: Path
 # ---------------------------------------------------------------------------
 
 
-def test_select_and_prune_backups_child_first_and_4_week_retention(tmp_path: Path) -> None:
+def test_select_and_prune_backups_child_first_and_2_full_retention(tmp_path: Path) -> None:
     utc = dt.timezone.utc
     now = dt.datetime(2026, 12, 28, 10, 0, 0, tzinfo=utc)
 
-    for age in (42, 35, 28, 21, 14, 7, 0):
+    for age in (21, 14, 7, 0):
         ts = now - dt.timedelta(days=age)
         fid = f"full-age-{age:02d}d"
         _make_record(tmp_path, backup_id=fid, kind="full", completed_at=ts)
@@ -288,72 +289,113 @@ def test_select_and_prune_backups_child_first_and_4_week_retention(tmp_path: Pat
         )
 
     records = pg_lib.load_backup_records(tmp_path)
-    plan = pg_lib.select_backups_to_prune(records, retain_full_weeks=4, now=now)
+    # Default retention keeps the newest 2 verified full backups and all of their incrementals.
+    plan = pg_lib.select_backups_to_prune(records, now=now)
 
-    # full-age-28d has children at 27d & 26d (still within 28d cutoff) -> entire 28d chain is kept!
-    # Only chains whose full AND all incrementals are strictly <= cutoff (42d, 35d) are pruned.
-    assert set(plan.kept_full_ids) == {"full-age-28d", "full-age-21d", "full-age-14d", "full-age-07d", "full-age-00d"}
-    assert set(plan.pruned_full_ids) == {"full-age-42d", "full-age-35d"}
+    assert set(plan.kept_full_ids) == {"full-age-07d", "full-age-00d"}
+    assert set(plan.pruned_full_ids) == {"full-age-21d", "full-age-14d"}
     # Child-first invariant: deeper child incr-*-2 MUST be deleted before incr-*-1, and both before full-*!
-    assert plan.prune_ids.index("incr-age-42d-2") < plan.prune_ids.index("incr-age-42d-1")
-    assert plan.prune_ids.index("incr-age-42d-1") < plan.prune_ids.index("full-age-42d")
-    assert plan.prune_ids.index("incr-age-35d-2") < plan.prune_ids.index("incr-age-35d-1")
-    assert plan.prune_ids.index("incr-age-35d-1") < plan.prune_ids.index("full-age-35d")
+    assert plan.prune_ids.index("incr-age-21d-2") < plan.prune_ids.index("incr-age-21d-1")
+    assert plan.prune_ids.index("incr-age-21d-1") < plan.prune_ids.index("full-age-21d")
+    assert plan.prune_ids.index("incr-age-14d-2") < plan.prune_ids.index("incr-age-14d-1")
+    assert plan.prune_ids.index("incr-age-14d-1") < plan.prune_ids.index("full-age-14d")
 
-    stats = pg_lib.prune_expired_backups(tmp_path, retain_full_weeks=4, now=now)
+    stats = pg_lib.prune_expired_backups(tmp_path, now=now)
     assert stats["pruned_count"] == 6
-    assert stats["kept_count"] == 15
+    assert stats["kept_count"] == 6
     assert stats["warnings"] == []
 
 
-def test_prune_preserves_chain_when_full_metadata_corrupt_or_child_unexpired(tmp_path: Path) -> None:
+def test_prune_preserves_entire_chain_when_metadata_missing_or_corrupt(tmp_path: Path) -> None:
     utc = dt.timezone.utc
     now = dt.datetime(2026, 12, 28, 10, 0, 0, tzinfo=utc)
 
-    # 1. Recent full (10d ago) whose meta JSON is corrupted -> its incremental MUST NOT be pruned!
-    _make_record(tmp_path, backup_id="full-recent", kind="full", completed_at=now - dt.timedelta(days=10))
-    _make_record(
-        tmp_path,
-        backup_id="incr-under-corrupt-full",
-        kind="incremental",
-        completed_at=now - dt.timedelta(days=9),
-        chain_full_id="full-recent",
-        parent_id="full-recent",
-    )
-    (tmp_path / pg_lib.META_DIRNAME / "full-recent.json").write_text("{corrupt json", encoding="utf-8")
+    # Case A: Leaf incremental directory exists on disk with MISSING metadata JSON.
+    # Because its owning chain cannot be determined, pruning MUST pause and preserve its parent & full!
+    dir_a = tmp_path / "case_missing_leaf_meta"
+    for age, label in ((21, "old"), (7, "mid"), (0, "new")):
+        ts = now - dt.timedelta(days=age)
+        fid = f"full-{label}"
+        _make_record(dir_a, backup_id=fid, kind="full", completed_at=ts)
+        i1 = _make_record(
+            dir_a,
+            backup_id=f"incr-{label}-1",
+            kind="incremental",
+            completed_at=ts + dt.timedelta(days=1),
+            chain_full_id=fid,
+            parent_id=fid,
+        )
+        _make_record(
+            dir_a,
+            backup_id=f"incr-{label}-2",
+            kind="incremental",
+            completed_at=ts + dt.timedelta(days=2),
+            chain_full_id=fid,
+            parent_id=i1.backup_id,
+        )
+    # Delete leaf metadata of the expired chain -> cannot attribute incr-old-2 -> pause pruning!
+    (dir_a / pg_lib.META_DIRNAME / "incr-old-2.json").unlink()
 
-    # 2. Expired full (30d ago) that STILL has an unexpired incremental (20d ago) -> whole chain KEPT!
-    _make_record(tmp_path, backup_id="full-mixed", kind="full", completed_at=now - dt.timedelta(days=30))
-    _make_record(
-        tmp_path,
-        backup_id="incr-mixed-still-fresh",
-        kind="incremental",
-        completed_at=now - dt.timedelta(days=20),
-        chain_full_id="full-mixed",
-        parent_id="full-mixed",
-    )
+    stats_a = pg_lib.prune_expired_backups(dir_a, retain_full_count=2, now=now)
+    assert stats_a["pruned_ids"] == []
+    assert (dir_a / "full-old").is_dir()
+    assert (dir_a / "incr-old-1").is_dir()
+    assert (dir_a / "incr-old-2").is_dir()
+    assert any("missing_meta_for_backup_dir:incr-old-2" in w for w in stats_a["warnings"])
+    assert any("prune_paused_unattributed_meta" in w for w in stats_a["warnings"])
 
-    # 3. Clean newest baseline (1d ago) + genuinely expired complete closed chain (40d & 39d ago)
-    _make_record(tmp_path, backup_id="full-newest", kind="full", completed_at=now - dt.timedelta(days=1))
-    _make_record(tmp_path, backup_id="full-old-clean", kind="full", completed_at=now - dt.timedelta(days=40))
+    # Case B: Leaf incremental metadata is corrupt (non-bool verified) BUT partial JSON identifies parent_id/chain_full_id.
+    # The owning chain (parent incremental + root full) MUST be protected with warning, while an unrelated
+    # clean expired chain (full-ancient) is still pruned cleanly!
+    dir_b = tmp_path / "case_corrupt_attributed_leaf"
+    for age, label in ((28, "ancient"), (21, "corrupt-chain"), (7, "mid"), (0, "new")):
+        ts = now - dt.timedelta(days=age)
+        fid = f"full-{label}"
+        _make_record(dir_b, backup_id=fid, kind="full", completed_at=ts)
+        i1 = _make_record(
+            dir_b,
+            backup_id=f"incr-{label}-1",
+            kind="incremental",
+            completed_at=ts + dt.timedelta(days=1),
+            chain_full_id=fid,
+            parent_id=fid,
+        )
+        if label == "corrupt-chain":
+            i2 = _make_record(
+                dir_b,
+                backup_id="incr-corrupt-chain-2",
+                kind="incremental",
+                completed_at=ts + dt.timedelta(days=2),
+                chain_full_id=fid,
+                parent_id=i1.backup_id,
+            )
+            bad_meta = i2.to_dict()
+            bad_meta["verified"] = "yes"  # invalid non-bool triggers BackupRecord.from_dict failure
+            (dir_b / pg_lib.META_DIRNAME / "incr-corrupt-chain-2.json").write_text(
+                json.dumps(bad_meta), encoding="utf-8"
+            )
+    # Also add a corrupt full metadata whose incremental references it
+    _make_record(dir_b, backup_id="full-bad-root", kind="full", completed_at=now - dt.timedelta(days=35))
     _make_record(
-        tmp_path,
-        backup_id="incr-old-clean",
+        dir_b,
+        backup_id="incr-under-bad-root",
         kind="incremental",
-        completed_at=now - dt.timedelta(days=39),
-        chain_full_id="full-old-clean",
-        parent_id="full-old-clean",
+        completed_at=now - dt.timedelta(days=34),
+        chain_full_id="full-bad-root",
+        parent_id="full-bad-root",
     )
+    (dir_b / pg_lib.META_DIRNAME / "full-bad-root.json").write_text("{corrupt json", encoding="utf-8")
 
-    stats = pg_lib.prune_expired_backups(tmp_path, retain_full_weeks=4, now=now)
-    # ONLY the genuinely expired complete closed chain is removed
-    assert stats["pruned_ids"] == ["incr-old-clean", "full-old-clean"]
-    assert (tmp_path / "full-recent").is_dir()
-    assert (tmp_path / "incr-under-corrupt-full").is_dir()
-    assert (tmp_path / "full-mixed").is_dir()
-    assert (tmp_path / "incr-mixed-still-fresh").is_dir()
-    assert any("full-recent.json" in w for w in stats["warnings"])
-    assert any("incr-under-corrupt-full" in w for w in stats["warnings"])
+    stats_b = pg_lib.prune_expired_backups(dir_b, retain_full_count=2, now=now)
+    # ONLY full-ancient + incr-ancient-1 are removed; corrupt-chain & bad-root chains are preserved!
+    assert stats_b["pruned_ids"] == ["incr-ancient-1", "full-ancient"]
+    assert (dir_b / "full-corrupt-chain").is_dir()
+    assert (dir_b / "incr-corrupt-chain-1").is_dir()
+    assert (dir_b / "incr-corrupt-chain-2").is_dir()
+    assert (dir_b / "full-bad-root").is_dir()
+    assert (dir_b / "incr-under-bad-root").is_dir()
+    assert any("incr-corrupt-chain-2.json" in w for w in stats_b["warnings"])
+    assert any("full-bad-root.json" in w for w in stats_b["warnings"])
 
 
 def test_safe_child_path_rejects_traversal(tmp_path: Path) -> None:
@@ -875,7 +917,7 @@ def test_run_restore_fail_closed_zero_writes_same_fs_and_verify_failure_cleanup(
     assert len(created_sub) == 1
     assert not created_sub[0].exists()
 
-    # 7. Manual cleanup text quotes paths with spaces, uses docker rm -f -v, and includes DB-only positioning note
+    # 7. Manual cleanup text quotes paths with spaces, reuses container-root rm, uses docker rm -f -v, and includes DB-only positioning note
     report = pg_lib.format_restore_text_report(
         {
             "target_backup_id": "incr-1",
@@ -883,13 +925,16 @@ def test_run_restore_fail_closed_zero_writes_same_fs_and_verify_failure_cleanup(
             "combined_dir": "/Volumes/My SSD/backups/pg-restore/restore 1",
             "container_name": "dalton-pg-restore-1",
             "container_id": "cid-123",
+            "docker_image": "dalton-postgres:18-pgvector",
+            "run_record": "/Volumes/My SSD/backups/pg-restore/.runs/tok1.json",
             "cleaned_up": False,
             "cleanup_requested": False,
             "tables": [],
         }
     )
     assert "docker rm -f -v cid-123" in report
-    assert "rm -rf -- '/Volumes/My SSD/backups/pg-restore/restore 1'" in report
+    assert "docker run --rm --user 0:0 -v '/Volumes/My SSD/backups/pg-restore:/restore_root' --entrypoint rm dalton-postgres:18-pgvector -rf '/restore_root/restore 1'" in report
+    assert "rm -f -- '/Volumes/My SSD/backups/pg-restore/.runs/tok1.json'" in report
     assert "docker volume rm" not in report
     assert "仅包含 PostgreSQL 数据库" in report
     assert "数据库 + 对象存储" in report
@@ -1044,6 +1089,212 @@ def test_run_restore_excludes_verified_tool_restore_container_and_protects_compo
             run_fn=create_autospec(subprocess.run, side_effect=_sim_docker),
             disk_usage_fn=mock_usage_ok,
         )
+    del live_restore_containers["spoofed-pg"]
+
+    # Step D: Prefix-only container ID MUST NOT match (requires exact full container ID equality)!
+    full_64_cid = "a" * 64
+    prefix_token = "11223344556677889900aabbccddeeff"
+    pg_lib.atomic_write_json(
+        restore_root / pg_lib.RESTORE_RUNS_DIRNAME / f"{prefix_token}.json",
+        {
+            "run_token": prefix_token,
+            "container_id": full_64_cid[:12],  # prefix only!
+            "container_name": "prefix-mismatch-pg",
+            "combined_dir": str(restore_root / "prefix-sub"),
+        },
+    )
+    live_restore_containers["prefix-mismatch-pg"] = {
+        "id": full_64_cid,
+        "label": prefix_token,
+        "mount": str(restore_root / "prefix-sub"),
+    }
+    with pytest.raises(pg_lib.RestoreSafetyError, match="生产容器挂载路径"):
+        pg_lib.run_restore(
+            base_dir=base_dir,
+            restore_root=restore_root,
+            source_pg_container="src-pg-1",
+            compose_project="myproj",
+            container_name="drill-blocked-prefix",
+            cleanup=True,
+            run_fn=create_autospec(subprocess.run, side_effect=_sim_docker),
+            disk_usage_fn=mock_usage_ok,
+        )
+    del live_restore_containers["prefix-mismatch-pg"]
+    (restore_root / pg_lib.RESTORE_RUNS_DIRNAME / f"{prefix_token}.json").unlink()
+
+    # Step E: Concurrent drill writes its .runs/<token>.json AFTER run_restore starts (during docker ps)
+    #         -> on-demand lookup by label MUST recognize it and succeed!
+    conc_token = "fedcba98765432100123456789abcdef"
+    conc_cid = "b" * 64
+
+    def _sim_docker_with_late_drill(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:2] == ["docker", "ps"] and "status=running" in cmd:
+            # Simulate another drill launching & persisting its run record concurrently right before ps returns
+            pg_lib.atomic_write_json(
+                restore_root / pg_lib.RESTORE_RUNS_DIRNAME / f"{conc_token}.json",
+                {
+                    "run_token": conc_token,
+                    "container_id": conc_cid,
+                    "container_name": "concurrent-drill-pg",
+                    "combined_dir": str(restore_root / "conc-sub"),
+                },
+            )
+            live_restore_containers["concurrent-drill-pg"] = {
+                "id": conc_cid,
+                "label": conc_token,
+                "mount": str(restore_root / "conc-sub"),
+            }
+        return _sim_docker(cmd, **kwargs)
+
+    res3 = pg_lib.run_restore(
+        base_dir=base_dir,
+        restore_root=restore_root,
+        source_pg_container="src-pg-1",
+        compose_project="myproj",
+        container_name="drill-concurrent-ok",
+        cleanup=True,
+        run_fn=create_autospec(subprocess.run, side_effect=_sim_docker_with_late_drill),
+        disk_usage_fn=mock_usage_ok,
+    )
+    assert res3["cleaned_up"] is True
+
+    # Step F: Read-only archive shared lock is acquired BEFORE chain validation & BEFORE creating restore_root.
+    #         If the target backup disappears before lock acquisition, restore fails with ZERO disk writes at restore_root!
+    fresh_restore_root = tmp_path / "pg-restore-fresh-never-created"
+    with pytest.raises(pg_lib.BackupChainError, match="未找到指定备份"):
+        pg_lib.run_restore(
+            base_dir=base_dir,
+            restore_root=fresh_restore_root,
+            target_id="incr-pruned-before-lock",
+            source_pg_container="src-pg-1",
+            compose_project="myproj",
+            cleanup=True,
+            run_fn=create_autospec(subprocess.run, side_effect=_sim_docker),
+            disk_usage_fn=mock_usage_ok,
+        )
+    assert not fresh_restore_root.exists()
+
+
+def test_run_backup_prunes_before_space_check_uses_1_2x_estimate_and_reports_manual_chains(tmp_path: Path) -> None:
+    utc = dt.timezone.utc
+    now = dt.datetime(2026, 12, 28, 9, 30, 0, tzinfo=utc)
+    base_dir = tmp_path / "pg-base"
+
+    # 1. Dynamic space estimation: full -> last full * 1.2, incremental -> last incremental * 1.2, fallback -> cluster * 1.2
+    rec_full = _make_record(
+        base_dir,
+        backup_id="full-1",
+        kind="full",
+        completed_at=now - dt.timedelta(days=21),
+        size_bytes=32 * 1024**3,
+    )
+    rec_incr = _make_record(
+        base_dir,
+        backup_id="incr-1",
+        kind="incremental",
+        completed_at=now - dt.timedelta(days=20),
+        chain_full_id="full-1",
+        parent_id="full-1",
+        size_bytes=500 * 1024**2,
+    )
+    # Without history -> uses cluster size * 1.2
+    assert pg_lib.compute_required_free_bytes(kind="full", records=[], cluster_size_bytes=10 * 1024**3) == math.ceil(
+        10 * 1024**3 * 1.2
+    )
+    assert pg_lib.compute_required_free_bytes(
+        kind="incremental", records=[], cluster_size_bytes=10 * 1024**3
+    ) == math.ceil(10 * 1024**3 * 1.2)
+    # With history -> full uses last full * 1.2; incremental uses last incremental * 1.2
+    assert pg_lib.compute_required_free_bytes(
+        kind="full", records=[rec_full, rec_incr], cluster_size_bytes=10 * 1024**3
+    ) == math.ceil(32 * 1024**3 * 1.2)
+    assert pg_lib.compute_required_free_bytes(
+        kind="incremental", records=[rec_full, rec_incr], cluster_size_bytes=32 * 1024**3
+    ) == math.ceil(500 * 1024**2 * 1.2)
+
+    # 2. Prune-first recovers tight disk: 3 fulls exist (retain_full_count=2), disk is tight until full-1 is pruned!
+    _make_record(
+        base_dir,
+        backup_id="full-2",
+        kind="full",
+        completed_at=now - dt.timedelta(days=14),
+        size_bytes=2 * 1024**3,
+    )
+    _make_record(
+        base_dir,
+        backup_id="full-3",
+        kind="full",
+        completed_at=now - dt.timedelta(days=1),
+        size_bytes=2 * 1024**3,
+    )
+
+    def _dynamic_disk_usage(_p: Path) -> _DiskUsage:
+        # Tight (100 MiB free) while expired full-1 is still on disk; roomy (5 GiB free) once pruned!
+        if (base_dir / "full-1").exists():
+            return _DiskUsage(total=500 * 1024**3, used=499 * 1024**3, free=100 * 1024**2)
+        return _DiskUsage(total=500 * 1024**3, used=495 * 1024**3, free=5 * 1024**3)
+
+    def _fake_docker_backup(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["docker", "inspect", "-f"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="dalton-postgres:18-pgvector\n", stderr="")
+        if cmd[:2] == ["docker", "exec"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="on|180006|2147483648|7440000000000000001|false\n", stderr=""
+            )
+        if "test -f /probe/" in " ".join(cmd):
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "pg_basebackup" in cmd:
+            d_idx = cmd.index("-D")
+            stage_path = base_dir / cmd[d_idx + 1].removeprefix("/backups/")
+            stage_path.mkdir(parents=True, exist_ok=True)
+            (stage_path / "PG_VERSION").write_text("18\n", encoding="utf-8")
+            (stage_path / "backup_manifest").write_text(
+                json.dumps({"PostgreSQL-Backup-Manifest-Version": 2, "System-Identifier": 7440000000000000001}) + "\n",
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "pg_verifybackup" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    res = pg_lib.run_backup(
+        base_dir=base_dir,
+        pg_container="pg-1",
+        mode="full",
+        tag="tight-disk",
+        retain_full_count=2,
+        min_free_gb=0,
+        now=now,
+        run_fn=create_autospec(subprocess.run, side_effect=_fake_docker_backup),
+        disk_usage_fn=create_autospec(shutil.disk_usage, side_effect=_dynamic_disk_usage),
+    )
+    assert res["verified"] is True
+    assert "full-1" in res["prune"]["pre_pruned_ids"]
+    assert not (base_dir / "full-1").exists()
+
+    # 3. Still insufficient space after pre-backup prune -> fails with required, available, and manually deletable old chain!
+    always_low_usage = create_autospec(
+        shutil.disk_usage,
+        return_value=_DiskUsage(total=500 * 1024**3, used=499 * 1024**3, free=100 * 1024**2),
+    )
+    with pytest.raises(pg_lib.InsufficientSpaceError) as exc_info:
+        pg_lib.run_backup(
+            base_dir=base_dir,
+            pg_container="pg-1",
+            mode="full",
+            tag="no-space",
+            retain_full_count=2,
+            min_free_gb=0,
+            now=now + dt.timedelta(hours=1),
+            run_fn=create_autospec(subprocess.run, side_effect=_fake_docker_backup),
+            disk_usage_fn=always_low_usage,
+        )
+    msg = str(exc_info.value)
+    assert "现有可用" in msg
+    assert "本次需要" in msg
+    assert "可手动删除的旧链" in msg
+    assert "full-3" in msg  # older of the 2 remaining chains is suggested; newest res['backup_id'] is NOT!
+    assert res["backup_id"] not in msg
 
 
 # ---------------------------------------------------------------------------
@@ -2064,6 +2315,8 @@ def test_pg_basebackup_launchd_plist_template_valid_and_staggered(tmp_path: Path
     ]
     assert parsed["EnvironmentVariables"]["DALTON_PG_BASE_BACKUP_DIR"] == "/Volumes/EveSSD/Dalton/backups/pg-base"
     assert parsed["EnvironmentVariables"]["DALTON_PG_BASE_RESTORE_DIR"] == "/Volumes/EveSSD/Dalton/backups/pg-restore"
+    assert parsed["EnvironmentVariables"]["DALTON_PG_BASE_RETAIN_FULLS"] == "2"
+    assert "DALTON_PG_BASE_MIN_FREE_GB" not in parsed["EnvironmentVariables"]
 
     sched = parsed["StartCalendarInterval"]
     old_parsed = plistlib.loads(

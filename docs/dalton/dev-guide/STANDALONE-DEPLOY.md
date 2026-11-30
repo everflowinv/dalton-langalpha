@@ -677,7 +677,7 @@ v1 的 `scripts/standalone/restore.sh` **只恢复到空的目标实例**（不�
 
 #### 2. 配置每日定时与部署前手动增量
 
-1. 在 `crontab -e` 中加入每日任务（与 `02:30` 的 `backup.sh` 错开；每个 ISO 自然周首次运行自动做全量，其余日子基于上一份 `backup_manifest` 做增量，经 `pg_verifybackup` 校验通过后发布并保留 4 周）：
+1. 在 `crontab -e` 中加入每日任务（与 `02:30` 的 `backup.sh` 错开；每个 ISO 自然周首次运行自动做全量，其余日子基于上一份 `backup_manifest` 做增量，经 `pg_verifybackup` 校验通过后发布，默认保留 2 份全量及所属增量，每次先清理已过期旧链再按预估大小 × 1.2 核验空间）：
    ```cron
    30 4 * * * cd /opt/dalton && /usr/bin/env bash scripts/standalone/pg_incremental_backup.sh --work-dir /opt/dalton >> /var/log/dalton/pg-basebackup.log 2>&1
    ```

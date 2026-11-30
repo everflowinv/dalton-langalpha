@@ -18,10 +18,11 @@
   - 备份前通过 `SELECT EXISTS(...)` 检查 `pg_tablespace` 确认仅使用 `pg_default` 与 `pg_global`（发现外置表空间时拒绝并提示先迁移清理），并在备份前后核对 `pg_control_system()` 的 `system_identifier` 与 `backup_manifest` 一致，确保增量链始终属于同一数据库集群；
   - 备份先写入同卷 `.staging/` 目录，经 `pg_verifybackup` 校验通过后原子移入正式目录，同时记录 `backup_manifest` 的 SHA-256 摘要供后续选父与恢复逐份核验；
   - Docker 工具容器以调用者的宿主 `uid:gid`（`--user`）运行，使生成的备份目录归属当前运维用户，方便后续增量、恢复与清理。
-- **保留策略与并发锁**：
-  - 全量备份保留 **4 周**（可通过 `--retain-weeks` 调整），始终保留最新一份有效全量；
-  - 仅删除整条链（全量及其全部增量）都明确过期且依赖完整的历史链，按「子节点优先（最深层增量先删）、最后删全量」顺序清理；遇到元数据缺失或损坏时保留相关文件并输出告警；
-  - 锁文件采用 `O_NOFOLLOW` 打开并核验为普通文件：备份/清理持独占锁（`LOCK_EX`），恢复在完成全部只读安全校验后于隔离恢复根内建锁，并强制获取备份归档共享锁（`LOCK_SH`）后再开始合成。
+- **保留策略、先清理后查空间与并发锁**：
+  - 全量备份保留 **2 份**（约两周，可通过 `--retain-fulls` / `DALTON_PG_BASE_RETAIN_FULLS` 调整），每份增量保留至其所属全量被清理为止；
+  - 每次备份在同一独占锁内**先执行过期清理**（仅删除整条明确过期且依赖完整的旧链，按「子节点优先、最后删全量」顺序删除），再按 **本次备份预估大小 × 1.2** 检查剩余空间（全量按上一份全量大小估、增量按上一份增量大小估、无历史时按数据库大小估）；若空间仍不足则报错并列出需要空间、现有空间及可手动删除的旧链；
+  - 遇到任意备份的元数据缺失或损坏时，保护其所在链上的父增量与全量（归属无法判定时暂停本次清理）并输出告警；
+  - 锁文件采用 `O_NOFOLLOW` 打开并核验为普通文件：备份/清理持独占锁（`LOCK_EX`），恢复先以只读方式获取备份归档共享锁（`LOCK_SH`）再校验目标链与空间，全部通过后才创建隔离恢复目录与恢复锁。
 
 ---
 
@@ -145,8 +146,8 @@ bash scripts/standalone/pg_incremental_restore.sh \
 ### 4.2 生产隔离与资源清理保护
 
 - **配置固定恢复根与先校验后写入**：恢复根固定取自配置值（`DALTON_PG_BASE_RESTORE_DIR` 或默认 `pg-restore/`），入口统一拒绝自定义输出目录、自定义卷名与 `~` 路径，先解析一次绝对真实路径并用于全部校验与执行；校验全量通过前保持磁盘零写入。
-- **全机运行中数据库与当前 Compose 项目保护**：共享库采用动态发现机制，始终检查本机所有运行中的 PostgreSQL 容器与当前 Compose 项目（独立核心安装通过 `scripts/standalone/_compose_env.sh` 读取 `.env` 中的 `COMPOSE_PROJECT_NAME`）的容器及卷挂载源路径；由本工具自身创建的临时恢复容器通过 Docker 标签与恢复根 `.runs/<token>.json` 运行记录双重核验后自动排除，既支持连续或并发演练，又阻断任何与真实业务数据库挂载重叠的写入。
-- **全过程异常清理与绑定挂载直启**：异常清理覆盖 `pg_combinebackup` 合成与 `pg_verifybackup` 校验全过程，按本次运行记录的容器与合成目录分别删除并核验；临时容器使用 `docker rm -f -v` 连同匿名卷一并移除，手动清理命令自动对路径做 shell 安全引用。
+- **全机运行中数据库与当前 Compose 项目保护**：共享库采用动态发现机制，始终检查本机所有运行中的 PostgreSQL 容器与当前 Compose 项目（独立核心安装通过 `scripts/standalone/_compose_env.sh` 读取 `.env` 中的 `COMPOSE_PROJECT_NAME`）的容器及卷挂载源路径；由本工具自身创建的临时恢复容器按 Docker 标签即时读取恢复根 `.runs/<token>.json` 运行记录并核对完整容器 ID 后自动排除，既支持连续或并发演练，又阻断任何与真实业务数据库挂载重叠的写入。
+- **全过程异常清理与统一权限处理**：异常清理覆盖 `pg_combinebackup` 合成与 `pg_verifybackup` 校验全过程，按本次运行记录的容器与合成目录分别删除并核验；临时容器使用 `docker rm -f -v` 连同匿名卷一并移除，手动清理命令复用与自动清理相同的容器内 root 权限处理（删除绑定挂载的数据目录）并对路径做 shell 安全引用。
 
 ---
 
@@ -168,8 +169,9 @@ bash scripts/standalone/pg_incremental_restore.sh \
 |---|---|---|---|
 | `DALTON_PG_BASE_BACKUP_DIR` | Core: `<work-dir>/backups/pg-base`；Everflow: `/Volumes/EveSSD/Dalton/backups/pg-base` | 通用 | 增量物理备份根目录（备份脚本与运维状态导出共用） |
 | `DALTON_PG_BASE_RESTORE_DIR` | Core: `<work-dir>/backups/pg-restore`；Everflow: `/Volumes/EveSSD/Dalton/backups/pg-restore` | 通用 | 隔离恢复根目录 |
-| `DALTON_PG_BASE_RETAIN_WEEKS` | `4` | 通用 | 全量备份链保留周数 |
-| `DALTON_PG_BASE_MIN_FREE_GB` | Core: `1`；Everflow: `50` | 通用 | 备份前目标盘最低可用空间下限（GB），并与库体积动态乘数取较大值 |
+| `DALTON_PG_BASE_RETAIN_FULLS` | `2` | 通用 | 保留的已校验全量备份份数（约两周；每份增量保留到所属全量被清理为止） |
+| `DALTON_PG_BASE_RETAIN_WEEKS` | 兼容回退 | 通用 | 旧版兼容变量（当 `DALTON_PG_BASE_RETAIN_FULLS` 未设置时作为保留份数回退） |
+| `DALTON_PG_BASE_MIN_FREE_GB` | `0`（按预估大小 × 1.2） | 通用 | 可选额外最低可用空间下限（GB），与「本次预估大小 × 1.2」取较大值 |
 | `DALTON_PG_BASE_TOOL_MODE` | `auto` | 通用 | 工具执行模式（`auto` / `docker` / `host`） |
 | `DALTON_PG_BIN_DIR` | 空（自动检索） | 通用 | 宿主机 PostgreSQL 18 客户端工具目录 |
 | `DALTON_PG_BASEBACKUP_DETAIL_LOG` | `~/Library/Logs/dalton-pg-basebackup-detail.log` | Everflow 生产 | Everflow 宿主机详细错误日志文件 |

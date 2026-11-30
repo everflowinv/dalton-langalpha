@@ -40,9 +40,11 @@ import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 SCHEMA_VERSION = 1
-DEFAULT_RETAIN_FULL_WEEKS = 4
-DEFAULT_FULL_FREE_MULTIPLIER = 1.25
-DEFAULT_INCR_FREE_MULTIPLIER = 0.50
+DEFAULT_RETAIN_FULL_COUNT = 2
+DEFAULT_RETAIN_FULL_WEEKS = DEFAULT_RETAIN_FULL_COUNT  # backward-compatible alias
+DEFAULT_BACKUP_FREE_MULTIPLIER = 1.20
+DEFAULT_FULL_FREE_MULTIPLIER = DEFAULT_BACKUP_FREE_MULTIPLIER
+DEFAULT_INCR_FREE_MULTIPLIER = DEFAULT_BACKUP_FREE_MULTIPLIER
 DEFAULT_RESTORE_FREE_MULTIPLIER = 1.20
 DEFAULT_MIN_FREE_BYTES_FLOOR = 64 * 1024 * 1024  # 64 MiB safety floor
 DEFAULT_READY_TIMEOUT_S = 180
@@ -422,36 +424,158 @@ def backup_base_lock(base_dir: Path, *, exclusive: bool = True) -> Iterator[Path
 
 
 @contextmanager
-def restore_locks(restore_root: Path, base_dir: Path) -> Iterator[Path]:
-    """Acquire restore's lock inside validated ``restore_root`` AND mandatory shared lock on ``base_dir``.
+def archive_shared_lock(base_dir: Path) -> Iterator[Path]:
+    """Acquire a strictly read-only shared lock on ``base_dir/.pg-basebackup.lock``.
 
-    Both lock files are opened with ``O_NOFOLLOW`` and verified to be regular files.
-    ``base_dir/.pg-basebackup.lock`` is opened strictly read-only (never created or written);
-    if it is missing, a symlink, not a regular file, or cannot be locked, raises
-    :class:`RestoreSafetyError` immediately so restore never runs without concurrent prune protection.
+    Opens with ``O_RDONLY | O_NOFOLLOW`` and verifies a regular file (never creates or writes
+    anything on disk). Raises :class:`RestoreSafetyError` if the lock file is missing, a symlink,
+    not a regular file, or cannot be locked.
     """
-    restore_lock_path = restore_root / LOCK_FILENAME
     base_lock_path = base_dir / LOCK_FILENAME
+    bfd = _open_lock_file_nofollow(base_lock_path, create=False, error_cls=RestoreSafetyError)
+    try:
+        try:
+            fcntl.flock(bfd, fcntl.LOCK_SH)
+        except OSError as exc:
+            raise RestoreSafetyError(f"无法获取备份归档共享锁 {base_lock_path}：{exc}") from exc
+        try:
+            yield base_lock_path
+        finally:
+            fcntl.flock(bfd, fcntl.LOCK_UN)
+    finally:
+        os.close(bfd)
+
+
+@contextmanager
+def restore_root_lock(restore_root: Path) -> Iterator[Path]:
+    """Acquire a shared lock on ``restore_root/.pg-basebackup.lock`` after ``restore_root`` is validated."""
+    restore_lock_path = restore_root / LOCK_FILENAME
     rfd = _open_lock_file_nofollow(restore_lock_path, create=True, error_cls=RestoreSafetyError)
     try:
-        fcntl.flock(rfd, fcntl.LOCK_SH)
-        bfd = _open_lock_file_nofollow(base_lock_path, create=False, error_cls=RestoreSafetyError)
         try:
-            try:
-                fcntl.flock(bfd, fcntl.LOCK_SH)
-            except OSError as exc:
-                raise RestoreSafetyError(f"无法获取备份归档共享锁 {base_lock_path}：{exc}") from exc
-            try:
-                yield restore_lock_path
-            finally:
-                fcntl.flock(bfd, fcntl.LOCK_UN)
+            fcntl.flock(rfd, fcntl.LOCK_SH)
+        except OSError as exc:
+            raise RestoreSafetyError(f"无法获取恢复根目录锁 {restore_lock_path}：{exc}") from exc
+        try:
+            yield restore_lock_path
         finally:
-            os.close(bfd)
-    finally:
-        try:
             fcntl.flock(rfd, fcntl.LOCK_UN)
-        finally:
-            os.close(rfd)
+    finally:
+        os.close(rfd)
+
+
+@contextmanager
+def restore_locks(restore_root: Path, base_dir: Path) -> Iterator[Path]:
+    """Acquire read-only shared lock on ``base_dir`` first, then restore lock inside ``restore_root``."""
+    with archive_shared_lock(base_dir):
+        with restore_root_lock(restore_root) as restore_lock_path:
+            yield restore_lock_path
+
+
+def _scan_backup_metadata(
+    base_dir: Path,
+) -> tuple[list[BackupRecord], list[str], set[str], list[str]]:
+    """Load valid backup records while tracking corrupt metadata, missing metadata, and unattributed issues.
+
+    Returns ``(records, warnings, protected_ids, unattributed_issues)``.
+    Whenever an incremental backup's metadata is missing or corrupt:
+    - If its ``chain_full_id`` or ``parent_id`` can be recovered and resolved to a known record,
+      the owning chain (parent incrementals and root full) is protected and a warning is emitted.
+    - If chain ownership cannot be determined, the issue is recorded in ``unattributed_issues``
+      so retention pruning pauses completely rather than risking deletion of an ancestor.
+    """
+    meta_dir = base_dir / META_DIRNAME
+    records: list[BackupRecord] = []
+    warnings: list[str] = []
+    protected_ids: set[str] = set()
+    unattributed_issues: list[str] = []
+    valid_ids: set[str] = set()
+    attributed_meta_stems: set[str] = set()
+    partial_links: list[tuple[str, str | None, str | None]] = []
+
+    if meta_dir.is_dir():
+        for path in sorted(meta_dir.glob("*.json")):
+            if not path.is_file() or path.is_symlink():
+                issue = f"corrupt_meta_entry:{path.name}:not_regular_file"
+                warnings.append(issue)
+                protected_ids.add(path.stem)
+                if not path.stem.startswith("full-"):
+                    unattributed_issues.append(issue)
+                continue
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, Mapping):
+                    raise ValueError("metadata is not a JSON object")
+                rec = BackupRecord.from_dict(raw)
+                records.append(rec)
+                valid_ids.add(rec.backup_id)
+            except Exception as exc:
+                issue = f"corrupt_meta:{path.name}:{type(exc).__name__}"
+                warnings.append(issue)
+                protected_ids.add(path.stem)
+                p_kind = ""
+                p_chain: str | None = None
+                p_parent: str | None = None
+                try:
+                    partial = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(partial, Mapping):
+                        raw_kind = partial.get("kind")
+                        if isinstance(raw_kind, str):
+                            p_kind = raw_kind.strip().lower()
+                        for k in ("backup_id", "chain_full_id", "parent_id"):
+                            v = partial.get(k)
+                            if isinstance(v, str) and v.strip():
+                                protected_ids.add(v.strip())
+                        raw_chain = partial.get("chain_full_id")
+                        if isinstance(raw_chain, str) and raw_chain.strip():
+                            p_chain = raw_chain.strip()
+                        raw_parent = partial.get("parent_id")
+                        if isinstance(raw_parent, str) and raw_parent.strip():
+                            p_parent = raw_parent.strip()
+                except Exception:
+                    pass
+
+                is_full_root = (
+                    (p_kind == "full" or (not p_kind and path.stem.startswith("full-")))
+                    and not p_parent
+                )
+                if is_full_root:
+                    attributed_meta_stems.add(path.stem)
+                elif p_chain or p_parent:
+                    partial_links.append((path.name, p_chain, p_parent))
+                    attributed_meta_stems.add(path.stem)
+                else:
+                    unattributed_issues.append(f"corrupt_meta_unattributed:{path.name}")
+
+    # Verify any partial incremental links actually resolve to a known record or full ID;
+    # if neither chain_full_id nor parent_id matches any valid record, pause pruning defensively.
+    valid_full_ids = {r.backup_id for r in records if r.kind == "full"}
+    for fname, p_chain, p_parent in partial_links:
+        resolved_chain = bool(p_chain and p_chain in valid_full_ids)
+        resolved_parent = bool(p_parent and p_parent in valid_ids)
+        if not (resolved_chain or resolved_parent):
+            unattributed_issues.append(f"corrupt_meta_unresolved_chain:{fname}")
+
+    if base_dir.is_dir():
+        for entry in sorted(base_dir.iterdir()):
+            name = entry.name
+            if name in (META_DIRNAME, STAGING_DIRNAME, STATUS_FILENAME, LOCK_FILENAME):
+                continue
+            is_named_backup = name.startswith("full-") or name.startswith("incr-")
+            is_manifest_dir = (
+                entry.is_dir()
+                and not entry.is_symlink()
+                and (entry / "backup_manifest").is_file()
+            )
+            if (is_named_backup or is_manifest_dir) and name not in valid_ids:
+                issue = f"missing_meta_for_backup_dir:{name}"
+                warnings.append(issue)
+                protected_ids.add(name)
+                if not name.startswith("full-") and name not in attributed_meta_stems:
+                    unattributed_issues.append(issue)
+
+    records.sort(key=lambda r: (r.completed_at or r.created_at, r.backup_id))
+    return records, warnings, protected_ids, unattributed_issues
 
 
 def load_backup_records_with_errors(
@@ -462,48 +586,7 @@ def load_backup_records_with_errors(
     Returns ``(records, warnings, protected_ids)`` so retention pruning never deletes backups
     whose owning full metadata or sibling metadata is missing/corrupt.
     """
-    meta_dir = base_dir / META_DIRNAME
-    records: list[BackupRecord] = []
-    warnings: list[str] = []
-    protected_ids: set[str] = set()
-    valid_ids: set[str] = set()
-
-    if meta_dir.is_dir():
-        for path in sorted(meta_dir.glob("*.json")):
-            if not path.is_file() or path.is_symlink():
-                warnings.append(f"corrupt_meta_entry:{path.name}:not_regular_file")
-                protected_ids.add(path.stem)
-                continue
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(raw, Mapping):
-                    raise ValueError("metadata is not a JSON object")
-                rec = BackupRecord.from_dict(raw)
-                records.append(rec)
-                valid_ids.add(rec.backup_id)
-            except Exception as exc:
-                warnings.append(f"corrupt_meta:{path.name}:{type(exc).__name__}")
-                protected_ids.add(path.stem)
-                try:
-                    partial = json.loads(path.read_text(encoding="utf-8"))
-                    if isinstance(partial, Mapping):
-                        for k in ("backup_id", "chain_full_id", "parent_id"):
-                            v = partial.get(k)
-                            if isinstance(v, str) and v.strip():
-                                protected_ids.add(v.strip())
-                except Exception:
-                    pass
-
-    if base_dir.is_dir():
-        for entry in sorted(base_dir.iterdir()):
-            name = entry.name
-            if name in (META_DIRNAME, STAGING_DIRNAME, STATUS_FILENAME, LOCK_FILENAME):
-                continue
-            if (name.startswith("full-") or name.startswith("incr-")) and name not in valid_ids:
-                warnings.append(f"missing_meta_for_backup_dir:{name}")
-                protected_ids.add(name)
-
-    records.sort(key=lambda r: (r.completed_at or r.created_at, r.backup_id))
+    records, warnings, protected_ids, _unattributed = _scan_backup_metadata(base_dir)
     return records, warnings, protected_ids
 
 
@@ -792,28 +875,41 @@ def _compute_chain_depths(records: Sequence[BackupRecord]) -> dict[str, int]:
 def select_backups_to_prune(
     records: Sequence[BackupRecord],
     *,
-    retain_full_weeks: int = DEFAULT_RETAIN_FULL_WEEKS,
+    retain_full_count: int | None = None,
+    retain_full_weeks: int | None = None,
     now: dt.datetime | None = None,
     protected_ids: Sequence[str] = (),
+    unattributed_issues: Sequence[str] = (),
 ) -> PrunePlan:
     """Select ONLY explicitly expired, dependency-closed complete chains (child-first order).
 
     Retention contract:
-    - Full backups are retained for ``retain_full_weeks`` weeks (default 4 weeks = 28 days).
-    - The single newest verified full backup is ALWAYS kept so pruning never leaves the archive
-      without a valid baseline.
+    - Retain the newest ``retain_full_count`` verified full backups (default ``2``, approx. 2 weeks;
+      ``retain_full_weeks`` is accepted as a backward-compatible count alias when ``retain_full_count``
+      is omitted).
+    - Every incremental backup is retained until its owning full backup is pruned.
+    - When ANY incremental or unknown-kind backup has missing/corrupt metadata whose owning chain
+      cannot be determined (``unattributed_issues`` non-empty), pruning pauses completely and emits
+      warnings so no ancestor incremental or root full can ever be deleted.
+    - When a corrupt/missing metadata record CAN be attributed to a chain (or any node in a chain is
+      in ``protected_ids``), the entire chain (all parent incrementals and its root full) is kept
+      with a warning.
     - A chain (owning full + all its incrementals) is pruned ONLY when:
-      1. The owning full record exists, is not the newest verified full, is not in ``protected_ids``,
-         and has a valid completion timestamp strictly at or before ``cutoff``;
-      2. Every incremental referencing that ``chain_full_id`` also has a valid completion timestamp
-         at or before ``cutoff``, is not in ``protected_ids``, and traces cleanly via ``parent_id``
-         back to the owning full (closed chain, zero missing/corrupt siblings).
-    - Any incremental whose owning full metadata is missing or corrupt is KEPT with a warning.
+      1. The owning full is verified, has a valid completion timestamp, falls outside the newest
+         ``retain_full_count`` verified fulls, and is not in the protected chains/IDs;
+      2. Every incremental referencing that ``chain_full_id`` has a valid completion timestamp,
+         is unprotected, and traces cleanly via ``parent_id`` back to the owning full;
+      3. No record outside that chain references any node in that chain via ``parent_id``.
     """
-    weeks = max(1, int(retain_full_weeks))
-    now_utc = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
-    cutoff = now_utc - dt.timedelta(days=weeks * 7)
+    _ = now  # retained in signature for backward compatibility
+    raw_keep = (
+        retain_full_count
+        if retain_full_count is not None
+        else (retain_full_weeks if retain_full_weeks is not None else DEFAULT_RETAIN_FULL_COUNT)
+    )
+    keep_fulls = max(1, int(raw_keep))
     protected_set = {str(x).strip() for x in protected_ids if x and str(x).strip()}
+    unattributed_list = [str(x).strip() for x in unattributed_issues if x and str(x).strip()]
 
     by_id = {r.backup_id: r for r in records}
     full_records = [r for r in records if r.kind == "full"]
@@ -824,8 +920,53 @@ def select_backups_to_prune(
         )
     )
 
+    if unattributed_list:
+        pause_warnings = [f"prune_paused_unattributed_meta:{issue}" for issue in unattributed_list]
+        return PrunePlan(
+            prune_ids=(),
+            keep_ids=tuple(sorted(r.backup_id for r in records)),
+            pruned_full_ids=(),
+            kept_full_ids=tuple(sorted(r.backup_id for r in full_records)),
+            warnings=tuple(pause_warnings),
+        )
+
+    # Transitively expand protected_ids across parent_id links and owning full chains so that
+    # corrupt/missing metadata on ANY child protects its parent incrementals and root full.
+    protected_chains: set[str] = set()
+    for pid in list(protected_set):
+        rec = by_id.get(pid)
+        if rec is not None:
+            protected_chains.add(rec.chain_full_id)
+            protected_set.add(rec.chain_full_id)
+            seen_anc: set[str] = set()
+            cur: BackupRecord | None = rec
+            while cur is not None:
+                if cur.backup_id in seen_anc:
+                    break
+                seen_anc.add(cur.backup_id)
+                protected_set.add(cur.backup_id)
+                protected_chains.add(cur.chain_full_id)
+                protected_set.add(cur.chain_full_id)
+                if cur.kind == "full" or not cur.parent_id:
+                    break
+                cur = by_id.get(cur.parent_id)
+        else:
+            protected_chains.add(pid)
+            for r in records:
+                if r.chain_full_id == pid or r.parent_id == pid:
+                    protected_chains.add(r.chain_full_id)
+                    protected_set.add(r.chain_full_id)
+
+    # Guard against cross-chain parent references.
+    for rec in records:
+        if rec.kind != "full" and rec.parent_id:
+            parent = by_id.get(rec.parent_id)
+            if parent is not None and parent.chain_full_id != rec.chain_full_id:
+                protected_chains.add(rec.chain_full_id)
+                protected_chains.add(parent.chain_full_id)
+
     verified_fulls = [r for r in full_records if r.verified is True]
-    newest_verified_full_id = verified_fulls[-1].backup_id if verified_fulls else None
+    retained_verified_full_ids = {r.backup_id for r in verified_fulls[-keep_fulls:]}
 
     incrs_by_full: dict[str, list[BackupRecord]] = {}
     for rec in records:
@@ -838,10 +979,14 @@ def select_backups_to_prune(
 
     for rec in full_records:
         ts = parse_iso_utc(rec.completed_at or rec.created_at)
-        if rec.backup_id == newest_verified_full_id:
+        if rec.backup_id in retained_verified_full_ids:
             kept_full_ids.add(rec.backup_id)
             continue
-        if rec.backup_id in protected_set:
+        if rec.verified is not True:
+            kept_full_ids.add(rec.backup_id)
+            warnings.append(f"prune_skipped_unverified_full:{rec.backup_id}")
+            continue
+        if rec.backup_id in protected_set or rec.backup_id in protected_chains:
             kept_full_ids.add(rec.backup_id)
             warnings.append(f"prune_skipped_protected_full:{rec.backup_id}")
             continue
@@ -849,44 +994,39 @@ def select_backups_to_prune(
             kept_full_ids.add(rec.backup_id)
             warnings.append(f"prune_skipped_unparseable_timestamp:{rec.backup_id}")
             continue
-        if ts > cutoff:
-            kept_full_ids.add(rec.backup_id)
-            continue
 
-        # Owning full is explicitly expired; confirm every member of its chain is ALSO
-        # explicitly expired, unprotected, and traces cleanly back to this full.
+        # Owning full is explicitly expired (outside the newest keep_fulls verified fulls);
+        # confirm every member of its chain is unprotected and traces cleanly back to this full.
         members = incrs_by_full.get(rec.backup_id, [])
-        chain_closed_and_expired = True
+        chain_closed = True
         for m in members:
             m_ts = parse_iso_utc(m.completed_at or m.created_at)
             if m.backup_id in protected_set:
                 warnings.append(f"prune_skipped_protected_member:{rec.backup_id}:{m.backup_id}")
-                chain_closed_and_expired = False
+                chain_closed = False
                 break
-            if m_ts is None or m_ts > cutoff:
-                if m_ts is None:
-                    warnings.append(f"prune_skipped_unparseable_member_ts:{rec.backup_id}:{m.backup_id}")
-                chain_closed_and_expired = False
+            if m_ts is None:
+                warnings.append(f"prune_skipped_unparseable_member_ts:{rec.backup_id}:{m.backup_id}")
+                chain_closed = False
                 break
-            # Walk parent_id links to verify closed dependency chain to rec.backup_id
             seen: set[str] = set()
             cur: BackupRecord | None = m
             while cur is not None and cur.kind != "full":
-                if cur.backup_id in seen or not cur.parent_id:
-                    chain_closed_and_expired = False
+                if cur.backup_id in seen or not cur.parent_id or cur.backup_id in protected_set:
+                    chain_closed = False
                     break
                 seen.add(cur.backup_id)
                 parent = by_id.get(cur.parent_id)
                 if parent is None or parent.chain_full_id != rec.backup_id:
-                    chain_closed_and_expired = False
+                    chain_closed = False
                     break
                 cur = parent
-            if not chain_closed_and_expired or cur is None or cur.backup_id != rec.backup_id:
+            if not chain_closed or cur is None or cur.backup_id != rec.backup_id:
                 warnings.append(f"prune_skipped_unclosed_chain:{rec.backup_id}:{m.backup_id}")
-                chain_closed_and_expired = False
+                chain_closed = False
                 break
 
-        if chain_closed_and_expired:
+        if chain_closed:
             pruned_full_ids.append(rec.backup_id)
         else:
             kept_full_ids.add(rec.backup_id)
@@ -931,16 +1071,22 @@ def select_backups_to_prune(
 def prune_expired_backups(
     base_dir: Path,
     *,
-    retain_full_weeks: int = DEFAULT_RETAIN_FULL_WEEKS,
+    retain_full_count: int | None = None,
+    retain_full_weeks: int | None = None,
     now: dt.datetime | None = None,
+    extra_protected_ids: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Apply :func:`select_backups_to_prune` on disk under ``base_dir`` (child-first, path-guarded)."""
-    records, load_warnings, protected_ids = load_backup_records_with_errors(base_dir)
+    records, load_warnings, protected_ids, unattributed_issues = _scan_backup_metadata(base_dir)
+    all_protected = set(protected_ids)
+    all_protected.update(str(x).strip() for x in extra_protected_ids if x and str(x).strip())
     plan = select_backups_to_prune(
         records,
+        retain_full_count=retain_full_count,
         retain_full_weeks=retain_full_weeks,
         now=now,
-        protected_ids=sorted(protected_ids),
+        protected_ids=sorted(all_protected),
+        unattributed_issues=unattributed_issues,
     )
     all_warnings = list(load_warnings) + list(plan.warnings)
     for w in all_warnings:
@@ -1010,19 +1156,95 @@ def resolve_restore_chain(
         ) from exc
 
 
+def estimate_next_backup_bytes(
+    *,
+    kind: str,
+    records: Sequence[BackupRecord] = (),
+    cluster_size_bytes: int | None = None,
+) -> tuple[int, str]:
+    """Estimate the size of the upcoming backup in bytes.
+
+    - ``full``: latest verified full backup's size (fallback to ``cluster_size_bytes``).
+    - ``incremental``: latest verified incremental backup's size (fallback to ``cluster_size_bytes``).
+    """
+    verified_same_kind = [
+        r
+        for r in records
+        if r.verified is True and r.kind == kind and r.size_bytes > 0
+    ]
+    verified_same_kind.sort(
+        key=lambda r: (
+            parse_iso_utc(r.completed_at or r.created_at)
+            or dt.datetime.min.replace(tzinfo=dt.timezone.utc),
+            r.backup_id,
+        )
+    )
+    if verified_same_kind:
+        ref = verified_same_kind[-1]
+        return ref.size_bytes, f"last_{kind}:{ref.backup_id}"
+    if cluster_size_bytes is not None and cluster_size_bytes > 0:
+        return int(cluster_size_bytes), "cluster_size"
+    return 0, "floor"
+
+
 def compute_required_free_bytes(
     *,
     kind: str,
+    records: Sequence[BackupRecord] = (),
     cluster_size_bytes: int | None = None,
     min_free_gb: float = 0.0,
 ) -> int:
-    """Compute required free bytes on destination filesystem before starting backup."""
+    """Compute required free bytes = max(floor, ceil(estimated_backup_bytes * 1.2))."""
     floor = max(DEFAULT_MIN_FREE_BYTES_FLOOR, int(max(0.0, float(min_free_gb)) * 1024 * 1024 * 1024))
-    if cluster_size_bytes is None or cluster_size_bytes <= 0:
+    est_bytes, _basis = estimate_next_backup_bytes(
+        kind=kind,
+        records=records,
+        cluster_size_bytes=cluster_size_bytes,
+    )
+    if est_bytes <= 0:
         return floor
-    mult = DEFAULT_FULL_FREE_MULTIPLIER if kind == "full" else DEFAULT_INCR_FREE_MULTIPLIER
-    dynamic_req = int(math.ceil(cluster_size_bytes * mult))
+    dynamic_req = int(math.ceil(est_bytes * DEFAULT_BACKUP_FREE_MULTIPLIER))
     return max(floor, dynamic_req)
+
+
+def describe_manual_deletable_chains(
+    records: Sequence[BackupRecord],
+    *,
+    active_full_id: str | None = None,
+) -> list[str]:
+    """List older backup chains (excluding the newest verified full and active parent chain)
+    that an operator may manually delete if disk space remains insufficient after automatic pruning.
+    """
+    fulls = [r for r in records if r.kind == "full"]
+    fulls.sort(
+        key=lambda r: (
+            parse_iso_utc(r.completed_at or r.created_at)
+            or dt.datetime.min.replace(tzinfo=dt.timezone.utc),
+            r.backup_id,
+        )
+    )
+    verified_fulls = [r for r in fulls if r.verified is True]
+    protected: set[str] = set()
+    if verified_fulls:
+        protected.add(verified_fulls[-1].backup_id)
+    if active_full_id:
+        protected.add(active_full_id)
+
+    by_chain: dict[str, list[BackupRecord]] = {}
+    for rec in records:
+        by_chain.setdefault(rec.chain_full_id, []).append(rec)
+
+    descriptions: list[str] = []
+    for frec in fulls:
+        if frec.backup_id in protected:
+            continue
+        members = by_chain.get(frec.backup_id, [frec])
+        total_bytes = sum(max(0, m.size_bytes) for m in members)
+        descriptions.append(
+            f"{frec.backup_id}（完成于 {frec.completed_at or frec.created_at or 'unknown'}，"
+            f"共 {len(members)} 份，合计 {format_human_bytes(total_bytes)}）"
+        )
+    return descriptions
 
 
 def compute_required_restore_free_bytes(chain_total_bytes: int) -> int:
@@ -1035,6 +1257,7 @@ def check_free_space(
     *,
     required_bytes: int,
     disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
+    detail_suffix: str = "",
 ) -> tuple[int, int]:
     """Verify ``target_path``'s filesystem has at least ``required_bytes`` free."""
     probe = target_path
@@ -1046,10 +1269,11 @@ def check_free_space(
     usage = disk_usage_fn(probe)
     free_bytes = int(getattr(usage, "free", 0))
     if free_bytes < required_bytes:
+        extra = f"；{detail_suffix}" if detail_suffix else ""
         raise InsufficientSpaceError(
             f"目标路径 {target_path} 剩余空间不足："
-            f"可用 {format_human_bytes(free_bytes)} ({free_bytes} bytes)，"
-            f"需要 {format_human_bytes(required_bytes)} ({required_bytes} bytes)"
+            f"现有可用 {format_human_bytes(free_bytes)} ({free_bytes} bytes)，"
+            f"本次需要 {format_human_bytes(required_bytes)} ({required_bytes} bytes){extra}"
         )
     return free_bytes, required_bytes
 
@@ -1447,6 +1671,48 @@ def list_compose_project_volumes(
     return [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
 
 
+_SAFE_RUN_TOKEN_RE = re.compile(r"^[0-9a-fA-F]{16,64}$")
+
+
+def load_restore_run_record_by_token(restore_root: Path, run_token: str) -> dict[str, Any] | None:
+    """Read-only on-demand lookup of ``restore_root/.runs/<run_token>.json`` (O_NOFOLLOW, regular file)."""
+    tok = (run_token or "").strip()
+    if not tok or not _SAFE_RUN_TOKEN_RE.fullmatch(tok):
+        return None
+    runs_dir = restore_root / RESTORE_RUNS_DIRNAME
+    if runs_dir.is_symlink() or not runs_dir.is_dir():
+        return None
+    rec_path = runs_dir / f"{tok}.json"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(rec_path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            raw = json.load(fh)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None
+    if not isinstance(raw, dict):
+        return None
+    rec_tok = str(raw.get("run_token") or "").strip()
+    cid = str(raw.get("container_id") or "").strip()
+    cname = str(raw.get("container_name") or "").strip()
+    cdir = str(raw.get("combined_dir") or "").strip()
+    if rec_tok == tok and cid and cname and cdir:
+        return raw
+    return None
+
+
 def load_restore_run_records(restore_root: Path) -> dict[str, dict[str, Any]]:
     """Read-only load of per-run restore records under ``restore_root/.runs/*.json``."""
     runs_dir = restore_root / RESTORE_RUNS_DIRNAME
@@ -1454,39 +1720,27 @@ def load_restore_run_records(restore_root: Path) -> dict[str, dict[str, Any]]:
         return {}
     records: dict[str, dict[str, Any]] = {}
     for path in sorted(runs_dir.glob("*.json")):
-        if path.is_symlink() or not path.is_file():
-            continue
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if not isinstance(raw, dict):
-            continue
-        tok = str(raw.get("run_token") or "").strip()
-        cid = str(raw.get("container_id") or "").strip()
-        cname = str(raw.get("container_name") or "").strip()
-        cdir = str(raw.get("combined_dir") or "").strip()
-        if tok and cid and cname and cdir and path.stem == tok:
-            records[tok] = raw
+        rec = load_restore_run_record_by_token(restore_root, path.stem)
+        if rec is not None:
+            records[path.stem] = rec
     return records
 
 
 def is_verified_tool_restore_container(
     container_name: str,
     *,
-    run_records: Mapping[str, Mapping[str, Any]],
     restore_root: Path,
+    run_records: Mapping[str, Mapping[str, Any]] | None = None,
     docker_bin: str = "docker",
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> bool:
-    """Return True iff ``container_name`` carries a restore-run label matching a persisted run record & ID.
+    """Return True iff ``container_name`` carries a restore-run label matching a persisted run record & full ID.
 
-    Verifies BOTH the Docker container's ``dalton.pg_restore_run`` label AND the on-disk per-run
-    record under ``restore_root/.runs/<token>.json`` (matching exact container ID, container name,
-    and combined directory inside ``restore_root``). Never relies on container name alone.
+    Reads ``restore_root/.runs/<label_token>.json`` on demand by the container's live
+    ``dalton.pg_restore_run`` Docker label (closing the concurrent-drill race window) and
+    requires exact full container ID equality (no prefix matching), matching container name,
+    and combined directory directly inside ``restore_root``.
     """
-    if not run_records:
-        return False
     res = run_fn(
         [
             docker_bin,
@@ -1510,7 +1764,11 @@ def is_verified_tool_restore_container(
     label_token = label_token.strip()
     if not actual_id or not label_token:
         return False
-    rec = run_records.get(label_token)
+    rec: Mapping[str, Any] | None = load_restore_run_record_by_token(restore_root, label_token)
+    if rec is None and run_records is not None:
+        candidate = run_records.get(label_token)
+        if isinstance(candidate, Mapping):
+            rec = candidate
     if not isinstance(rec, Mapping):
         return False
     rec_cname = str(rec.get("container_name") or "").strip()
@@ -1518,7 +1776,8 @@ def is_verified_tool_restore_container(
     rec_cdir = str(rec.get("combined_dir") or "").strip()
     if rec_cname != container_name or not rec_cid or not rec_cdir:
         return False
-    if not (actual_id == rec_cid or actual_id.startswith(rec_cid) or rec_cid.startswith(actual_id)):
+    # Exact full container ID comparison (never allow prefix/truncated ID matches).
+    if actual_id != rec_cid:
         return False
     resolved_root = restore_root.resolve(strict=False)
     resolved_cdir = Path(rec_cdir).resolve(strict=False)
@@ -1995,13 +2254,42 @@ def _is_missing_wal_summary_error(detail: str) -> bool:
     )
 
 
+def _build_space_detail_suffix(
+    *,
+    kind: str,
+    records: Sequence[BackupRecord],
+    cluster_size_bytes: int | None,
+    active_full_id: str | None,
+    pre_pruned_ids: Sequence[str],
+) -> str:
+    est_bytes, basis = estimate_next_backup_bytes(
+        kind=kind,
+        records=records,
+        cluster_size_bytes=cluster_size_bytes,
+    )
+    parts: list[str] = [
+        f"估算依据={basis}（预估大小 {format_human_bytes(est_bytes)} × {DEFAULT_BACKUP_FREE_MULTIPLIER:g}）"
+    ]
+    if pre_pruned_ids:
+        parts.append(f"本次已先清理过期备份 {len(pre_pruned_ids)} 份（{', '.join(pre_pruned_ids)}）")
+    else:
+        parts.append("已执行过期清理（当前无已过期的完整旧链可自动删除）")
+    manual_chains = describe_manual_deletable_chains(records, active_full_id=active_full_id)
+    if manual_chains:
+        parts.append("可手动删除的旧链：" + "；".join(manual_chains))
+    else:
+        parts.append("当前无额外可手动删除的旧链（仅剩最新基准链），请清理外置盘其他文件或扩容")
+    return "；".join(parts)
+
+
 def run_backup(
     *,
     base_dir: Path,
     pg_container: str,
     mode: str = "auto",
     tag: str = "scheduled",
-    retain_full_weeks: int = DEFAULT_RETAIN_FULL_WEEKS,
+    retain_full_count: int | None = None,
+    retain_full_weeks: int | None = None,
     min_free_gb: float = 0.0,
     tool_mode: str = "auto",
     host_pg_bin_dir: str | None = None,
@@ -2017,6 +2305,14 @@ def run_backup(
     disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
 ) -> dict[str, Any]:
     """Execute one verified full or incremental PostgreSQL 18 physical backup."""
+    eff_retain_fulls = max(
+        1,
+        int(
+            retain_full_count
+            if retain_full_count is not None
+            else (retain_full_weeks if retain_full_weeks is not None else DEFAULT_RETAIN_FULL_COUNT)
+        ),
+    )
     clean_tag = sanitize_tag(tag)
     base_dir = canonicalize_no_tilde_path(base_dir, label="备份根目录", error_cls=BackupError)
     base_dir.mkdir(parents=True, exist_ok=True)
@@ -2124,14 +2420,41 @@ def run_backup(
                         "请核对目标数据库或使用独立备份目录。"
                     )
 
+            # Prune explicitly expired complete chains BEFORE checking free space so tight disks recover automatically.
+            pre_prune_stats = prune_expired_backups(
+                base_dir,
+                retain_full_count=eff_retain_fulls,
+                now=started_utc,
+                extra_protected_ids=(decision.chain_full_id,) if decision.chain_full_id else (),
+            )
+            records = load_backup_records(base_dir)
+
             req_bytes = compute_required_free_bytes(
                 kind=chosen_kind,
+                records=records,
                 cluster_size_bytes=cluster_size_bytes,
                 min_free_gb=min_free_gb,
             )
+            space_detail = _build_space_detail_suffix(
+                kind=chosen_kind,
+                records=records,
+                cluster_size_bytes=cluster_size_bytes,
+                active_full_id=decision.chain_full_id,
+                pre_pruned_ids=pre_prune_stats["pruned_ids"],
+            )
             # Check free space on the actual staging directory (and base_dir).
-            check_free_space(staging_root, required_bytes=req_bytes, disk_usage_fn=disk_usage_fn)
-            check_free_space(base_dir, required_bytes=req_bytes, disk_usage_fn=disk_usage_fn)
+            check_free_space(
+                staging_root,
+                required_bytes=req_bytes,
+                disk_usage_fn=disk_usage_fn,
+                detail_suffix=space_detail,
+            )
+            check_free_space(
+                base_dir,
+                required_bytes=req_bytes,
+                disk_usage_fn=disk_usage_fn,
+                detail_suffix=space_detail,
+            )
 
             eff_tool_mode, host_bin_dir = resolve_tool_mode(
                 tool_mode,
@@ -2211,11 +2534,29 @@ def run_backup(
                         backup_id = f"{backup_id}-{secrets.token_hex(2)}"
                     full_req_bytes = compute_required_free_bytes(
                         kind="full",
+                        records=records,
                         cluster_size_bytes=cluster_size_bytes,
                         min_free_gb=min_free_gb,
                     )
-                    check_free_space(staging_root, required_bytes=full_req_bytes, disk_usage_fn=disk_usage_fn)
-                    check_free_space(base_dir, required_bytes=full_req_bytes, disk_usage_fn=disk_usage_fn)
+                    full_space_detail = _build_space_detail_suffix(
+                        kind="full",
+                        records=records,
+                        cluster_size_bytes=cluster_size_bytes,
+                        active_full_id=None,
+                        pre_pruned_ids=pre_prune_stats["pruned_ids"],
+                    )
+                    check_free_space(
+                        staging_root,
+                        required_bytes=full_req_bytes,
+                        disk_usage_fn=disk_usage_fn,
+                        detail_suffix=full_space_detail,
+                    )
+                    check_free_space(
+                        base_dir,
+                        required_bytes=full_req_bytes,
+                        disk_usage_fn=disk_usage_fn,
+                        detail_suffix=full_space_detail,
+                    )
                     stage_name = f"{backup_id}.tmp.{os.getpid()}.{secrets.token_hex(3)}"
                     stage_rel = f"{STAGING_DIRNAME}/{stage_name}"
                     stage_dir = base_dir / stage_rel
@@ -2286,11 +2627,22 @@ def run_backup(
             )
             atomic_write_json(base_dir / META_DIRNAME / f"{backup_id}.json", record.to_dict())
 
-            prune_stats = prune_expired_backups(
+            post_prune_stats = prune_expired_backups(
                 base_dir,
-                retain_full_weeks=retain_full_weeks,
+                retain_full_count=eff_retain_fulls,
                 now=dt.datetime.now(dt.timezone.utc),
             )
+            combined_pruned = list(pre_prune_stats["pruned_ids"]) + list(post_prune_stats["pruned_ids"])
+            combined_warnings = list(pre_prune_stats["warnings"]) + list(post_prune_stats["warnings"])
+            prune_stats = {
+                "pruned_ids": combined_pruned,
+                "pre_pruned_ids": list(pre_prune_stats["pruned_ids"]),
+                "post_pruned_ids": list(post_prune_stats["pruned_ids"]),
+                "pruned_count": len(combined_pruned),
+                "kept_count": post_prune_stats["kept_count"],
+                "kept_full_ids": post_prune_stats["kept_full_ids"],
+                "warnings": combined_warnings,
+            }
             updated_records = load_backup_records(base_dir)
             status_payload = build_status_summary(
                 updated_records,
@@ -2479,6 +2831,34 @@ def collect_major_table_counts(
     return rows
 
 
+def build_docker_rm_dir_cmd(
+    combined_dir: Path,
+    *,
+    docker_image: str,
+    docker_bin: str = "docker",
+) -> list[str]:
+    """Build the scoped container-root command to remove a bind-mounted restore data directory.
+
+    Reused by both automatic cleanup and the printed manual cleanup command so Linux deployments
+    (where the PostgreSQL container changes ownership of the bind-mounted data directory to uid 999
+    with mode 0700) clean up cleanly without requiring host sudo.
+    """
+    return [
+        docker_bin,
+        "run",
+        "--rm",
+        "--user",
+        "0:0",
+        "-v",
+        f"{combined_dir.parent.resolve(strict=False)}:/restore_root",
+        "--entrypoint",
+        "rm",
+        docker_image,
+        "-rf",
+        f"/restore_root/{combined_dir.name}",
+    ]
+
+
 def _cleanup_restore_resources(
     *,
     container_id: str | None,
@@ -2523,20 +2903,13 @@ def _cleanup_restore_resources(
                 try:
                     shutil.rmtree(combined_dir)
                 except OSError as exc:
-                    # If postgres container changed ownership to uid 999 on Linux, remove via scoped helper.
+                    # If postgres container changed ownership to uid 999 on Linux, remove via scoped root helper.
                     rm_res = run_fn(
-                        [
-                            docker_bin,
-                            "run",
-                            "--rm",
-                            "-v",
-                            f"{combined_dir.parent.resolve()}:/restore_root",
-                            "--entrypoint",
-                            "rm",
-                            docker_image,
-                            "-rf",
-                            f"/restore_root/{combined_dir.name}",
-                        ],
+                        build_docker_rm_dir_cmd(
+                            combined_dir,
+                            docker_image=docker_image,
+                            docker_bin=docker_bin,
+                        ),
                         capture_output=True,
                         text=True,
                         check=False,
@@ -2617,7 +2990,6 @@ def run_restore(
     existing_containers = list_existing_docker_containers(docker_bin=docker_bin, run_fn=run_fn)
     existing_set = set(existing_containers)
     existing_volumes = set(list_existing_docker_volumes(docker_bin=docker_bin, run_fn=run_fn))
-    existing_run_records = load_restore_run_records(eff_restore_root)
 
     all_running_pg = list_running_postgres_containers(docker_bin=docker_bin, run_fn=run_fn)
     clean_src = (source_pg_container or "").strip()
@@ -2625,7 +2997,6 @@ def run_restore(
     for cname in all_running_pg:
         if cname != clean_src and is_verified_tool_restore_container(
             cname,
-            run_records=existing_run_records,
             restore_root=eff_restore_root,
             docker_bin=docker_bin,
             run_fn=run_fn,
@@ -2704,8 +3075,7 @@ def run_restore(
     run_token = secrets.token_hex(16)
     eff_container = (container_name or "").strip() or f"dalton-pg-restore-{stamp.lower()}-{rand_id}"
 
-    # 3. Read-only target validation (base_dir, restore_root, output_dir, container)
-    #    BEFORE reading backup records or creating any directory/lock file.
+    # 3. Read-only target validation BEFORE acquiring locks or creating any directory/lock file.
     pre_output = eff_restore_root / f"restore-preflight-{stamp}-{rand_id}"
     validate_restore_targets(
         restore_root=eff_restore_root,
@@ -2718,101 +3088,89 @@ def run_restore(
         existing_containers=existing_containers,
     )
 
-    # 4. Read-only chain integrity check (manifest + SHA-256 + verified bool) & pre-restore space check.
-    records = load_backup_records(base_dir)
-    chain = resolve_restore_chain(records, base_dir=base_dir, target_id=target_id)
-    target = chain[-1]
-
-    eff_output = eff_restore_root / f"restore-{target.backup_id}-{stamp}-{rand_id}"
-    validate_restore_targets(
-        restore_root=eff_restore_root,
-        output_dir=eff_output,
-        container_name=eff_container,
-        base_dir=base_dir,
-        forbidden_containers=forbidden_containers,
-        forbidden_volumes=forbidden_volumes,
-        forbidden_mount_paths=forbidden_mount_paths,
-        existing_containers=existing_containers,
-    )
-
-    chain_total_bytes = sum(
-        max(dir_size_bytes(record_backup_dir(base_dir, r)), r.size_bytes)
-        for r in chain
-    )
-    req_restore_bytes = compute_required_restore_free_bytes(chain_total_bytes)
-    check_free_space(eff_restore_root, required_bytes=req_restore_bytes, disk_usage_fn=disk_usage_fn)
-
-    # Verify archive lock file exists as a regular non-symlink file BEFORE creating restore_root.
-    base_lock_probe = base_dir / LOCK_FILENAME
-    try:
-        probe_fd = _open_lock_file_nofollow(base_lock_probe, create=False, error_cls=RestoreSafetyError)
-    except RestoreSafetyError:
-        raise
-    else:
-        os.close(probe_fd)
-
-    # 5. All read-only safety, filesystem, chain, space, and lock checks passed.
-    #    Create isolated restore_root now, verify device ID again, and place lock inside restore_root.
-    eff_restore_root.mkdir(parents=True, exist_ok=True)
-    if resolve_existing_device_id(eff_restore_root, stat_fn=stat_fn) != base_dev:
-        raise RestoreSafetyError(
-            f"创建恢复根目录 {eff_restore_root} 后设备号与备份根目录 {base_dir} 不一致，拒绝继续恢复。"
-        )
-
     created_container_id: str | None = None
     created_combined_dir: Path | None = None
     run_record_path: Path | None = None
     succeeded = False
 
     try:
-        with restore_locks(eff_restore_root, base_dir):
-            # Re-verify chain under lock so concurrent pruning cannot have altered any link.
-            chain = resolve_restore_chain(
-                load_backup_records(base_dir), base_dir=base_dir, target_id=target.backup_id
-            )
+        # 4. Acquire read-only archive shared lock FIRST (zero writes on disk), then validate target chain
+        #    and free space under the lock so concurrent pruning cannot invalidate the target between
+        #    validation and restore-root creation.
+        with archive_shared_lock(base_dir):
+            records = load_backup_records(base_dir)
+            chain = resolve_restore_chain(records, base_dir=base_dir, target_id=target_id)
             target = chain[-1]
 
-            can_bind_base = probe_docker_bind_mount_readonly(
-                base_dir,
-                f"{chain[0].backup_id}/backup_manifest",
-                docker_image=docker_image,
-                docker_bin=docker_bin,
-                run_fn=run_fn,
+            eff_output = eff_restore_root / f"restore-{target.backup_id}-{stamp}-{rand_id}"
+            validate_restore_targets(
+                restore_root=eff_restore_root,
+                output_dir=eff_output,
+                container_name=eff_container,
+                base_dir=base_dir,
+                forbidden_containers=forbidden_containers,
+                forbidden_volumes=forbidden_volumes,
+                forbidden_mount_paths=forbidden_mount_paths,
+                existing_containers=existing_containers,
             )
-            can_bind_out = probe_docker_bind_mount(
-                eff_restore_root,
-                docker_image=docker_image,
-                docker_bin=docker_bin,
-                run_fn=run_fn,
+
+            chain_total_bytes = sum(
+                max(dir_size_bytes(record_backup_dir(base_dir, r)), r.size_bytes)
+                for r in chain
             )
-            if not (can_bind_base and can_bind_out):
-                raise BackupError(
-                    f"Docker 无法绑定挂载备份目录或恢复目录（{base_dir} / {eff_restore_root}）；"
-                    "请先完成 Colima 外置盘挂载配置，或在可直接挂载该目录的另一台机器上执行恢复。"
+            req_restore_bytes = compute_required_restore_free_bytes(chain_total_bytes)
+            check_free_space(eff_restore_root, required_bytes=req_restore_bytes, disk_usage_fn=disk_usage_fn)
+
+            # 5. All read-only safety, archive-lock, chain, and space checks passed.
+            #    Create isolated restore_root now, verify device ID again, and lock restore_root.
+            eff_restore_root.mkdir(parents=True, exist_ok=True)
+            if resolve_existing_device_id(eff_restore_root, stat_fn=stat_fn) != base_dev:
+                raise RestoreSafetyError(
+                    f"创建恢复根目录 {eff_restore_root} 后设备号与备份根目录 {base_dir} 不一致，拒绝继续恢复。"
                 )
 
-            # Mark combined_dir before synthesis so failures during combine OR verify are always cleaned up.
-            created_combined_dir = eff_output
-            _run_pg_combinebackup(
-                tool_mode="docker",
-                host_bin_dir=None,
-                docker_bin=docker_bin,
-                docker_image=docker_image,
-                base_dir=base_dir,
-                chain=chain,
-                output_dir=eff_output,
-                run_fn=run_fn,
-            )
+            with restore_root_lock(eff_restore_root):
+                can_bind_base = probe_docker_bind_mount_readonly(
+                    base_dir,
+                    f"{chain[0].backup_id}/backup_manifest",
+                    docker_image=docker_image,
+                    docker_bin=docker_bin,
+                    run_fn=run_fn,
+                )
+                can_bind_out = probe_docker_bind_mount(
+                    eff_restore_root,
+                    docker_image=docker_image,
+                    docker_bin=docker_bin,
+                    run_fn=run_fn,
+                )
+                if not (can_bind_base and can_bind_out):
+                    raise BackupError(
+                        f"Docker 无法绑定挂载备份目录或恢复目录（{base_dir} / {eff_restore_root}）；"
+                        "请先完成 Colima 外置盘挂载配置，或在可直接挂载该目录的另一台机器上执行恢复。"
+                    )
 
-            _run_pg_verifybackup(
-                tool_mode="docker",
-                host_bin_dir=None,
-                docker_bin=docker_bin,
-                docker_image=docker_image,
-                mount_root=eff_restore_root,
-                rel_backup_path=eff_output.name,
-                run_fn=run_fn,
-            )
+                # Mark combined_dir before synthesis so failures during combine OR verify are always cleaned up.
+                created_combined_dir = eff_output
+                _run_pg_combinebackup(
+                    tool_mode="docker",
+                    host_bin_dir=None,
+                    docker_bin=docker_bin,
+                    docker_image=docker_image,
+                    base_dir=base_dir,
+                    chain=chain,
+                    output_dir=eff_output,
+                    run_fn=run_fn,
+                )
+
+                _run_pg_verifybackup(
+                    tool_mode="docker",
+                    host_bin_dir=None,
+                    docker_bin=docker_bin,
+                    docker_image=docker_image,
+                    mount_root=eff_restore_root,
+                    rel_backup_path=eff_output.name,
+                    run_fn=run_fn,
+                )
 
         # Shared lock released; combined_dir is verified and mounted directly via bind mount.
         mount_arg = f"{eff_output.resolve()}:/var/lib/postgresql/data"
@@ -2915,6 +3273,7 @@ def run_restore(
             "combined_dir": str(eff_output.resolve()),
             "container_name": eff_container,
             "container_id": created_container_id,
+            "docker_image": docker_image,
             "run_token": run_token,
             "run_record": str(run_record_path),
             "tool_mode": "docker",
@@ -2978,11 +3337,17 @@ def format_restore_text_report(result: Mapping[str, Any]) -> str:
     else:
         cname = str(result["container_name"])
         cid = str(result.get("container_id") or cname)
+        combined_path = Path(str(result["combined_dir"]))
+        docker_img = str(result.get("docker_image") or "dalton-postgres:18-pgvector")
+        rm_dir_cmd = " ".join(
+            shlex.quote(tok)
+            for tok in build_docker_rm_dir_cmd(combined_path, docker_image=docker_img)
+        )
         lines.append("")
         lines.append(f"Inspect: docker exec -it {shlex.quote(cname)} psql -U postgres -d postgres")
         rm_parts = [
             f"docker rm -f -v {shlex.quote(cid)}",
-            f"rm -rf -- {shlex.quote(str(result['combined_dir']))}",
+            rm_dir_cmd,
         ]
         if result.get("run_record"):
             rm_parts.append(f"rm -f -- {shlex.quote(str(result['run_record']))}")
@@ -3034,12 +3399,17 @@ def read_env_file_pg_fields(env_path: Path) -> dict[str, str]:
 
 
 def _cmd_backup(args: argparse.Namespace) -> int:
+    retain_count = (
+        int(args.retain_fulls)
+        if args.retain_fulls is not None
+        else (int(args.retain_full_weeks) if args.retain_full_weeks is not None else DEFAULT_RETAIN_FULL_COUNT)
+    )
     result = run_backup(
         base_dir=Path(args.base_dir),
         pg_container=args.pg_container,
         mode=args.mode,
         tag=args.tag,
-        retain_full_weeks=int(args.retain_full_weeks),
+        retain_full_count=retain_count,
         min_free_gb=float(args.min_free_gb),
         tool_mode=args.tool_mode,
         host_pg_bin_dir=args.pg_bin_dir or None,
@@ -3112,7 +3482,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_bak.add_argument("--pg-container", required=True)
     p_bak.add_argument("--mode", default="auto", choices=("auto", "full", "incremental"))
     p_bak.add_argument("--tag", default="scheduled")
-    p_bak.add_argument("--retain-full-weeks", type=int, default=DEFAULT_RETAIN_FULL_WEEKS)
+    p_bak.add_argument("--retain-fulls", type=int, default=None)
+    p_bak.add_argument("--retain-full-weeks", type=int, default=None)
     p_bak.add_argument("--min-free-gb", type=float, default=0.0)
     p_bak.add_argument("--tool-mode", default="auto", choices=("auto", "docker", "host"))
     p_bak.add_argument("--pg-bin-dir", default="")
