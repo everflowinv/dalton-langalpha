@@ -47,6 +47,23 @@ class CallerIdentity:
             return f"user:{self.user}"
         return "anonymous"
 
+    @property
+    def workspace_caller_key(self) -> str:
+        """Workspace-first rate-limit bucket key matching legacy bridge ``_resolve_caller_routing``.
+
+        Precedence: verified ``ws:<workspace>`` -> verified ``user:<user>`` -> ``unsigned``.
+        """
+        if self.verified:
+            if self.workspace:
+                return f"ws:{self.workspace}"
+            if self.user:
+                return f"user:{self.user}"
+        return "unsigned"
+
+    @property
+    def is_automation(self) -> bool:
+        return bool(self.verified and self.run_origin == "automation")
+
 
 def extract_bearer_or_header(request: Request, header_name: str) -> str:
     """Extract token from ``Authorization: Bearer <tok>`` or a dedicated header."""

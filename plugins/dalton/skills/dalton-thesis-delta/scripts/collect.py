@@ -631,11 +631,53 @@ RESEARCHDATA_TRANSPORT_UNCONFIGURED = "researchdata_transport_unconfigured"
 
 
 def resolve_researchdata_transport() -> dict[str, Any]:
-    """选定 researchdata 调用路：DALTON_RESEARCHDATA_URL 桥优先（覆盖），否则包装模块。
+    """选定采集传输路：工作区已挂载专用连接器时直接就绪，否则回退至 DALTON_RESEARCHDATA_URL 或 legacy tools.researchdata。
 
     Returns:
-        {"mode": "bridge"|"wrapper"|None, "call": url或callable, "error": 不可用原因}。
+        {"mode": "dedicated"|"bridge"|"wrapper"|None, "call": url或callable, "error": 不可用原因}。
     """
+    config_path = os.environ.get(
+        "PTC_WORKSPACE_CONFIG", ".agents/tools/mcp_client_config.json"
+    )
+    dedicated_servers = {
+        "dalton_alphaengine",
+        "dalton_company_wiki",
+        "dalton_guidepoint",
+        "dalton_sales_notes",
+        "dalton_tmtb",
+        "dalton_funda_ai",
+        "dalton_research_all",
+        "dalton_sec",
+        "dalton_macro",
+        "dalton_estimates",
+        "dalton_cnhk",
+        "dalton_market_regime",
+        "dalton_community",
+        "dalton_office",
+    }
+    try:
+        import mcp_client as mcp_client_module  # type: ignore
+    except Exception:  # noqa: BLE001
+        mcp_client_module = None
+    flagged = (
+        getattr(mcp_client_module, "call_mcp_tool_with_error_flag", None)
+        if mcp_client_module is not None
+        else None
+    )
+    try:
+        with open(config_path, encoding="utf-8") as fh:
+            cfg_probe = json.load(fh)
+        if (
+            isinstance(cfg_probe, dict)
+            and isinstance(cfg_probe.get("servers"), dict)
+            and RESEARCHDATA_SERVER not in cfg_probe["servers"]
+            and (set(cfg_probe["servers"].keys()) & dedicated_servers)
+            and callable(flagged)
+        ):
+            return {"mode": "dedicated", "call": flagged, "error": ""}
+    except (OSError, ValueError):
+        pass
+
     bridge_url = os.environ.get("DALTON_RESEARCHDATA_URL", "").strip()
     if bridge_url:
         return {"mode": "bridge", "call": bridge_url, "error": ""}
@@ -648,17 +690,12 @@ def resolve_researchdata_transport() -> dict[str, Any]:
             "call": None,
             "error": f"无法导入沙箱包装模块 tools.{RESEARCHDATA_SERVER}（{str(e)[:200]}）",
         }
-    try:
-        import mcp_client as mcp_client_module  # type: ignore # 包装模块经它调 MCP，缺它时包装模块只剩会抛错的桩
-    except Exception as e:  # noqa: BLE001
+    if mcp_client_module is None:
         return {
             "mode": None,
             "call": None,
-            "error": f"沙箱缺少 mcp_client 运行时（{str(e)[:200]}），包装模块无法调用 MCP",
+            "error": "沙箱缺少 mcp_client 运行时，包装模块无法调用 MCP",
         }
-    config_path = os.environ.get(
-        "PTC_WORKSPACE_CONFIG", ".agents/tools/mcp_client_config.json"
-    )
     # 配置读不到时不能认为包装模块可用：没有它，启用集合未知、每次调用都会
     # 在运行时里失败——启动即报配置错误，而不是 7 个来源各失败一次。
     try:
@@ -1029,16 +1066,17 @@ def _call_dedicated_connector(
 
 
 def call_bridge_jsonrpc(tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
-    """按来源选择实际入口：`<server>.<tool>` 直接调用对应独立连接器（不依赖 researchdata 转发）；未迁移来源（如 alphaengine / sec / estimates / cn-hk）走 HTTP 桥显式覆盖或 tools.researchdata。"""
+    """按来源选择实际入口：专用连接器最高优先（`<server>.<tool>` 或 `connector_transport` 映射），仅在专用连接器缺席时回退至 `DALTON_RESEARCHDATA_URL` 或 legacy `researchdata`。"""
     if "." in tool_name:
         server_name, mcp_tool = tool_name.split(".", 1)
         return _call_dedicated_connector(server_name, mcp_tool, arguments)
-    if os.environ.get("DALTON_RESEARCHDATA_URL", "").strip():
-        transport = resolve_researchdata_transport()
-        return _call_bridge_http(transport["call"], tool_name, arguments, timeout)
     dedicated_res = _try_dedicated_connector_call(tool_name, arguments)
     if dedicated_res is not None:
         return dedicated_res
+    if os.environ.get("DALTON_RESEARCHDATA_URL", "").strip():
+        return _call_bridge_http(
+            os.environ["DALTON_RESEARCHDATA_URL"].strip(), tool_name, arguments, timeout
+        )
     transport = resolve_researchdata_transport()
     if transport["mode"] == "bridge":
         return _call_bridge_http(transport["call"], tool_name, arguments, timeout)

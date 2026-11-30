@@ -105,8 +105,9 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
 每家公司单独查询，保持五类来源完整，严禁把多家公司合并到同一次查询中：
 
 1. **AlphaEngine（外部研报与新闻数据库）卖方研报与新闻点评**：
-   - 先用批量脚本在代码沙箱（脚本运行隔离环境）内通过 `tools.researchdata` 串行扫描 Core（持仓 Core 优先，其余 Core 随后）。每家查 2 次（研报/纪要类 `["sell_side_report", "sell_side_comment", "meeting_minutes"]` 与新闻/公告类 `["news", "announcement"]`），相关命中不足 3 条且存在另一语种别名时自动补查 1 次。
-   - 单日检索额度约 190 次。若返回额度上限或无权访问错误，脚本立刻以退出码 `3` 停止：保留已保存的 `ae/*.json`，**停止后续公司的 AlphaEngine 检索（不再重试 AlphaEngine）**，继续完成其余来源与成稿，并将未查 AlphaEngine 的公司如实列入飞书文档「口径与缺口」。若出现登录过期类报错，按需对话模式提示用户重新认证后再补跑；定时自动化模式下同样停止 AlphaEngine 检索并记入「口径与缺口」，若全部关键来源均受阻则提交**失败说明**。
+<!-- DALTON_CAP:batch4_connectors -->   - 先用批量脚本在代码沙箱（脚本运行隔离环境）内通过 `dalton_alphaengine` 串行扫描 Core（持仓 Core 优先，其余 Core 随后）。每家查 2 次（研报/纪要类 `["sell_side_report", "sell_side_comment", "meeting_minutes"]` 与新闻/公告类 `["news", "announcement"]`），相关命中不足 3 条且存在另一语种别名时自动补查 1 次。
+<!-- DALTON_CAP_ELSE -->   - 先用批量脚本在代码沙箱（脚本运行隔离环境）内通过 `tools.researchdata` 串行扫描 Core（持仓 Core 优先，其余 Core 随后）。每家查 2 次（研报/纪要类 `["sell_side_report", "sell_side_comment", "meeting_minutes"]` 与新闻/公告类 `["news", "announcement"]`），相关命中不足 3 条且存在另一语种别名时自动补查 1 次。
+<!-- /DALTON_CAP -->   - 单日检索额度约 190 次。若返回额度上限或无权访问错误，脚本立刻以退出码 `3` 停止：保留已保存的 `ae/*.json`，**停止后续公司的 AlphaEngine 检索（不再重试 AlphaEngine）**，继续完成其余来源与成稿，并将未查 AlphaEngine 的公司如实列入飞书文档「口径与缺口」。若出现登录过期类报错，按需对话模式提示用户重新认证后再补跑；定时自动化模式下同样停止 AlphaEngine 检索并记入「口径与缺口」，若全部关键来源均受阻则提交**失败说明**。
 
    ```bash
    python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_weekly_cli.py \
@@ -116,9 +117,19 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
      --date-from <search_from> --date-to <search_to> --tier Core
    ```
 
-   - 直接在沙箱外或单家补查时使用 `research` 工具（`get_document` 每次运行严格控制在 8 篇以内；日常先看 `ae-digest` 子命令输出的摘要挑重点，再按需拉取全文）：
-
-   ```python
+<!-- DALTON_CAP:batch4_connectors -->   - 直接在沙箱外或单家补查时使用 `dalton_alphaengine` 工具（`get_document` 每次运行严格控制在 8 篇以内；日常先看 `ae-digest` 子命令输出的摘要挑重点，再按需拉取全文）：
+<!-- DALTON_CAP_ELSE -->   - 直接在沙箱外或单家补查时使用 `research` 工具（`get_document` 每次运行严格控制在 8 篇以内；日常先看 `ae-digest` 子命令输出的摘要挑重点，再按需拉取全文）：
+<!-- /DALTON_CAP -->
+<!-- DALTON_CAP:batch4_connectors -->   ```python
+   dalton_alphaengine.search_library(
+       query="Alphabet",
+       start="2026-10-08",
+       end="2026-10-17",
+       limit=20,
+       params={"document_categories": ["sell_side_report", "sell_side_comment", "meeting_minutes"], "sort": "relevance"},
+   )
+   ```
+<!-- DALTON_CAP_ELSE -->   ```python
    research(
        route="alphaengine",
        operation="search_library",
@@ -129,15 +140,20 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
        params={"document_categories": ["sell_side_report", "sell_side_comment", "meeting_minutes"], "sort": "relevance"},
    )
    ```
-
-   ```python
+<!-- /DALTON_CAP -->
+<!-- DALTON_CAP:batch4_connectors -->   ```python
+   dalton_alphaengine.get_document(
+       params={"doc_id": "123456", "content_field": "original_text", "offset": 0, "max_chars": 30000},
+   )
+   ```
+<!-- DALTON_CAP_ELSE -->   ```python
    research(
        route="alphaengine",
        operation="get_document",
        params={"doc_id": "123456", "content_field": "original_text", "offset": 0, "max_chars": 30000},
    )
    ```
-
+<!-- /DALTON_CAP -->
 2. **内部库（`dalton_sales_notes` 卖方销售邮件、`dalton_tmtb` TMT 行业资讯库、`dalton_funda_ai` 基本面研究库、`dalton_company_wiki` 公司 Wiki）**：
    - 运行沙箱脚本一次扫完全部 `targets.json`（内部通过对应独立研究连接器取数）：
 
@@ -170,8 +186,9 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
    )
    ```
 
-4. **X（原 Twitter 社交平台，`community` 路由 `x-timeline` 为主，`x_search` 辅助）**：
-   - 批量抓取原帖并按浏览量与点赞数倒序排列阅读；港股、A 股或易混代码（如 `$BZ`）自动使用脚本内置的 `X_QUERY` 关键词表达式：
+<!-- DALTON_CAP:batch4_connectors -->4. **X（原 Twitter 社交平台，`dalton_community.x_timeline` 为主，`x_search` 辅助）**：
+<!-- DALTON_CAP_ELSE -->4. **X（原 Twitter 社交平台，`community` 路由 `x-timeline` 为主，`x_search` 辅助）**：
+<!-- /DALTON_CAP -->   - 批量抓取原帖并按浏览量与点赞数倒序排列阅读；港股、A 股或易混代码（如 `$BZ`）自动使用脚本内置的 `X_QUERY` 关键词表达式：
 
    ```bash
    python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_weekly_cli.py \
@@ -183,7 +200,16 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
 
    - 单家补充调用形式：
 
-   ```python
+<!-- DALTON_CAP:batch4_connectors -->   ```python
+   dalton_community.x_timeline(
+       operation="search",
+       query="$GOOGL",
+       since="2026-10-08",
+       until="2026-10-17",
+       count=40,
+   )
+   ```
+<!-- DALTON_CAP_ELSE -->   ```python
    community(
        route="x-timeline",
        operation="search",
@@ -193,7 +219,7 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
        count=40,
    )
    ```
-
+<!-- /DALTON_CAP -->
    ```python
    x_search(
        query="GOOGL Alphabet",
@@ -204,8 +230,9 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
 
    - `x_search` 为合成检索，仅作交叉参考；结论须与行情及一手来源一致，有出入时弃用并在「口径与缺口」说明。
 
-5. **雪球（`community` 路由 `xueqiu`，仅作散户情绪参考）**：
-   - 批量抓取雪球帖并本地按 `since` 过滤和 `view_count` 倒序排列（港股自动补全 5 位代码如 `03690`，A 股自动转为 `SH`/`SZ` 前缀）。
+<!-- DALTON_CAP:batch4_connectors -->5. **雪球（`dalton_community.xueqiu`，仅作散户情绪参考）**：
+<!-- DALTON_CAP_ELSE -->5. **雪球（`community` 路由 `xueqiu`，仅作散户情绪参考）**：
+<!-- /DALTON_CAP -->   - 批量抓取雪球帖并本地按 `since` 过滤和 `view_count` 倒序排列（港股自动补全 5 位代码如 `03690`，A 股自动转为 `SH`/`SZ` 前缀）。
    - **抽样范围说明**：`xueqiu` 接口仅接受 `ticker` 与 `pages`，属于「近期帖子抽样（最近 N 页，可能遗漏较早热帖）」；`xq` 子命令把接口原始响应完整存入 `xq/<code>.json`，再把过滤排序后的窗口摘要另存为 `xq/<code>.summary.json`。若调用失败或返回为空，严禁写成「无讨论」，必须在文档「口径与缺口」如实说明调用失败或无返回，并明示雪球为近期帖子抽样：
 
    ```bash
@@ -216,7 +243,14 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
      --since <search_from> --tier Core
    ```
 
-   ```python
+<!-- DALTON_CAP:batch4_connectors -->   ```python
+   dalton_community.xueqiu(
+       operation="posts",
+       ticker="03690",
+       pages=2,
+   )
+   ```
+<!-- DALTON_CAP_ELSE -->   ```python
    community(
        route="xueqiu",
        operation="posts",
@@ -224,7 +258,7 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
        pages=2,
    )
    ```
-
+<!-- /DALTON_CAP -->
 **每家 Core 必须回答的问题**：
 1. 区间内涨跌和同组对比；
 2. 哪一天放量或明显偏离同组；

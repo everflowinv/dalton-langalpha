@@ -58,8 +58,9 @@ python3 .agents/skills/dalton-wiki-auto-ingest/scripts/wiki_ingest.py \
   --all-non-bot
 ```
 
-`fetch` 调用 `research(route="discord-history", operation="list_messages", channel_id=..., after=<游标>, limit=100)`。单页 `has_more` 为 true 时用本页最大 ID 继续翻页，最多 100 页。达到上限时状态写入 `continue_after`（下一页的 after），`errors` 与 `summary` 写明「本轮未读完，下次继续」。已取到的消息照常处理，游标停在还没标记的第一条。
-
+<!-- DALTON_CAP:batch4_connectors -->`fetch` 调用 `dalton_discord_history.research(route="discord-history", operation="list_messages", channel_id=..., after=<游标>, limit=100)`。单页 `has_more` 为 true 时用本页最大 ID 继续翻页，最多 100 页。达到上限时状态写入 `continue_after`（下一页的 after），`errors` 与 `summary` 写明「本轮未读完，下次继续」。已取到的消息照常处理，游标停在还没标记的第一条。
+<!-- DALTON_CAP_ELSE -->`fetch` 调用 `research(route="discord-history", operation="list_messages", channel_id=..., after=<游标>, limit=100)`。单页 `has_more` 为 true 时用本页最大 ID 继续翻页，最多 100 页。达到上限时状态写入 `continue_after`（下一页的 after），`errors` 与 `summary` 写明「本轮未读完，下次继续」。已取到的消息照常处理，游标停在还没标记的第一条。
+<!-- /DALTON_CAP -->
 返回的 `messages` 先是 `pending_messages`，再是新消息。每处理完一条就 `mark`，再处理下一条。
 
 `read_ok` 为 false：保留队列，处理已经列出的消息，然后提交 `summary` 的文字。不把失败当成没有新消息。

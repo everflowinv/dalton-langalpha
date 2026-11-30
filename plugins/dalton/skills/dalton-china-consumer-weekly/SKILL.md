@@ -45,14 +45,16 @@ B 和 C 入库要带 `--cross-check`。本周没有印证就传 `none`，这条�
 
 进归因要同时有：可核对数字、口径与期间、基数或同比基准。
 
-AlphaEngine：`research(route="alphaengine", operation="search_library", query=..., start=..., end=..., limit=20, params={"sort": "relevance", "industry_names": [...]})`，再 `get_document`。带 query 时 sort 只用 `relevance`。纪要和点评只取最近 2 周，更旧的标「背景，非本周增量」。
-
+<!-- DALTON_CAP:batch4_connectors -->AlphaEngine：`dalton_alphaengine.search_library(query=..., start=..., end=..., limit=20, params={"sort": "relevance", "industry_names": [...]})`，再 `dalton_alphaengine.get_document`。带 query 时 sort 只用 `relevance`。纪要和点评只取最近 2 周，更旧的标「背景，非本周增量」。
+<!-- DALTON_CAP_ELSE -->AlphaEngine：`research(route="alphaengine", operation="search_library", query=..., start=..., end=..., limit=20, params={"sort": "relevance", "industry_names": [...]})`，再 `get_document`。带 query 时 sort 只用 `relevance`。纪要和点评只取最近 2 周，更旧的标「背景，非本周增量」。
+<!-- /DALTON_CAP -->
 Guidepoint：`dalton_guidepoint.search_library(query=..., start=..., end=..., limit=30, params={"keywords": [...], "recency_bias": 50})`。三个角度：价格与批价、单店与单位经济性、渠道与竞争。优先本周，否则最近 2 周并标背景，再没有就写「本周无相关新增访谈」。逐字引用不超过 20 个英文词，并附 source attribution。不写专家姓名。
 
 网页：`web_search(query, start_date=START, end_date=END, time_range="week")`。`topic` 可以不传。
 
-公告：`finance(route="cn-hk", operation="filings", ticker=..., start=..., end=...)`。社区：`community(route="xueqiu", operation="search", query=...)` 或 `community(route="last30days", operation="search", query=..., days=7, plan={"subqueries": [{"search_query": "...", "ranking_query": "..."}]})`。社区内容只作发现，销量、价格和份额用一手来源。
-
+<!-- DALTON_CAP:batch4_connectors -->公告：`dalton_cnhk.filings(ticker=..., start=..., end=...)`。社区：`dalton_community.xueqiu(operation="search", query=...)` 或 `dalton_community.last30days(operation="search", query=..., days=7, plan={"subqueries": [{"search_query": "...", "ranking_query": "..."}]})`。社区内容只作发现，销量、价格和份额用一手来源。
+<!-- DALTON_CAP_ELSE -->公告：`finance(route="cn-hk", operation="filings", ticker=..., start=..., end=...)`。社区：`community(route="xueqiu", operation="search", query=...)` 或 `community(route="last30days", operation="search", query=..., days=7, plan={"subqueries": [{"search_query": "...", "ranking_query": "..."}]})`。社区内容只作发现，销量、价格和份额用一手来源。
+<!-- /DALTON_CAP -->
 行情命令走腾讯前复权：`proxy.finance.qq.com` 的 qfq kline，报价 `qt.gtimg.cn`。
 
 ## 1. 自检
@@ -136,8 +138,9 @@ python3 .agents/skills/dalton-china-consumer-weekly/scripts/china_consumer_weekl
 
 `perf` 的 `price_as_of` 要等于本周周五。`requested_as_of` 只是请求日。不等就再跑一次 `sync-prices --force` 和 `perf`。仍然不等，看 `holiday_note` 和 `missing_count`，第一段写 `price_as_of`，全文按实际行情日期叙述。
 
-成稿补扫周日 08:00 采集之后的公告：`finance(route="cn-hk", operation="filings", ticker=..., start=采集时刻, end=成稿时刻)`。命中的用 `add-note` 入库。
-
+<!-- DALTON_CAP:batch4_connectors -->成稿补扫周日 08:00 采集之后的公告：`dalton_cnhk.filings(ticker=..., start=采集时刻, end=成稿时刻)`。命中的用 `add-note` 入库。
+<!-- DALTON_CAP_ELSE -->成稿补扫周日 08:00 采集之后的公告：`finance(route="cn-hk", operation="filings", ticker=..., start=采集时刻, end=成稿时刻)`。命中的用 `add-note` 入库。
+<!-- /DALTON_CAP -->
 卡片按 `templates/weekly-card.md` 写到 `temp/china-consumer-weekly/<friday>-card.md`。全文按 `templates/weekly-report.md` 写到 `temp/china-consumer-weekly/<friday>.md`。卡片最后一节是待验证。不用 Markdown 表格，正文不出现 `$`。数字、股票代码与期间格式见 dalton-conventions 技能的 `references/writing.md` §5。
 
 ```bash

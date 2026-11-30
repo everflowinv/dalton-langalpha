@@ -7702,6 +7702,13 @@ class ResearchDataBridge:
         self._route_metrics: dict[str, dict[str, int]] = {}
         self._legacy_forwarded_calls_by_route: dict[str, dict[str, int]] = {}
         self._legacy_forwarded_ingests_by_target: dict[str, dict[str, int]] = {}
+        self._forwarding_metrics_lock = threading.Lock()
+        self._forwarding_metrics_persisted: bool = False
+        self._previous_boot_id: str | None = None
+        self._previous_boot_final_counters: dict[str, Any] | None = None
+        self._cumulative_forwarded_calls_by_route: dict[str, dict[str, int]] = {}
+        self._cumulative_forwarded_ingests_by_target: dict[str, dict[str, int]] = {}
+        self._init_forwarding_metrics_ledger()
         if not getattr(cfg, "admin_token", ""):
             logger.warning(
                 "DALTON_BRIDGE_ADMIN_TOKEN is not set (checked env and ~/.config/dalton/researchdata-bridge.env); "
@@ -7832,6 +7839,151 @@ class ResearchDataBridge:
         if is_5xx:
             bucket["server_5xx"] += 1
 
+    def _forwarding_metrics_ledger_path(self) -> Path:
+        raw_override = str(os.environ.get("DALTON_BRIDGE_FORWARDING_METRICS_FILE") or "").strip()
+        if raw_override:
+            return Path(raw_override).expanduser().resolve()
+        raw_dir = getattr(getattr(self, "cfg", None), "cache_dir", None)
+        base_dir = (
+            Path(raw_dir)
+            if isinstance(raw_dir, (Path, str)) and str(raw_dir)
+            else Path(os.path.expanduser("~/Library/Caches/dalton-researchdata-bridge"))
+        )
+        return (base_dir / "legacy_forwarding_metrics.json").expanduser().resolve()
+
+    @staticmethod
+    def _clone_counter_map(raw: Any) -> dict[str, dict[str, int]]:
+        out: dict[str, dict[str, int]] = {}
+        if not isinstance(raw, dict):
+            return out
+        for k, v in raw.items():
+            if not isinstance(v, dict):
+                continue
+            clean: dict[str, int] = {}
+            for mk, mv in v.items():
+                if not isinstance(mv, bool) and isinstance(mv, (int, float)):
+                    clean[str(mk)] = max(0, int(mv))
+            out[str(k)] = clean
+        return out
+
+    def _persist_forwarding_metrics_locked(self) -> bool:
+        path = self._forwarding_metrics_ledger_path()
+        payload = {
+            "schema_version": 1,
+            "current_boot_id": str(getattr(self, "boot_id", "") or ""),
+            "previous_boot_id": getattr(self, "_previous_boot_id", None),
+            "previous_boot_final_counters": getattr(self, "_previous_boot_final_counters", None),
+            "current_boot_counters": {
+                "route_metrics": self._clone_counter_map(
+                    getattr(self, "_route_metrics", {})
+                ),
+                "legacy_forwarded_calls_by_route": self._clone_counter_map(
+                    getattr(self, "_legacy_forwarded_calls_by_route", {})
+                ),
+                "legacy_forwarded_ingests_by_target": self._clone_counter_map(
+                    getattr(self, "_legacy_forwarded_ingests_by_target", {})
+                ),
+            },
+            "cumulative_forwarded_calls_by_route": self._clone_counter_map(
+                getattr(self, "_cumulative_forwarded_calls_by_route", {})
+            ),
+            "cumulative_forwarded_ingests_by_target": self._clone_counter_map(
+                getattr(self, "_cumulative_forwarded_ingests_by_target", {})
+            ),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+            rendered = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(rendered)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, path)
+            except BaseException:
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+                raise
+            self._forwarding_metrics_persisted = True
+            return True
+        except OSError as exc:
+            logger.warning("Failed to persist bridge forwarding metrics ledger (%s): %s", path, exc)
+            self._forwarding_metrics_persisted = False
+            return False
+
+    def _init_forwarding_metrics_ledger(self) -> None:
+        """Load persisted cross-restart forwarding ledger and link previous boot_id final counters."""
+        lock = getattr(self, "_forwarding_metrics_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._forwarding_metrics_lock = lock
+        with lock:
+            path = self._forwarding_metrics_ledger_path()
+            if path.is_file():
+                try:
+                    disk = json.loads(path.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    logger.warning("Could not parse bridge forwarding metrics ledger %s: %s", path, exc)
+                    disk = None
+                if isinstance(disk, dict) and disk.get("schema_version") == 1:
+                    prev_boot = str(disk.get("current_boot_id") or "").strip() or None
+                    if prev_boot and prev_boot != self.boot_id:
+                        self._previous_boot_id = prev_boot
+                        prev_counters = disk.get("current_boot_counters")
+                        if isinstance(prev_counters, dict):
+                            self._previous_boot_final_counters = {
+                                "boot_id": prev_boot,
+                                "route_metrics": self._clone_counter_map(
+                                    prev_counters.get("route_metrics")
+                                ),
+                                "legacy_forwarded_calls_by_route": self._clone_counter_map(
+                                    prev_counters.get("legacy_forwarded_calls_by_route")
+                                ),
+                                "legacy_forwarded_ingests_by_target": self._clone_counter_map(
+                                    prev_counters.get("legacy_forwarded_ingests_by_target")
+                                ),
+                            }
+                    self._cumulative_forwarded_calls_by_route = self._clone_counter_map(
+                        disk.get("cumulative_forwarded_calls_by_route")
+                    )
+                    self._cumulative_forwarded_ingests_by_target = self._clone_counter_map(
+                        disk.get("cumulative_forwarded_ingests_by_target")
+                    )
+            self._persist_forwarding_metrics_locked()
+
+    def _bump_forwarding_bucket(
+        self,
+        store: dict[str, dict[str, int]],
+        key: str,
+        *,
+        ok: bool,
+        is_probe: bool,
+        is_timeout: bool,
+        is_5xx: bool,
+    ) -> None:
+        bucket = store.setdefault(key, self._new_bridge_metric_bucket())
+        if is_probe:
+            bucket["probe"] = int(bucket.get("probe", 0)) + 1
+            if ok:
+                bucket["probe_ok"] = int(bucket.get("probe_ok", 0)) + 1
+        else:
+            bucket["real"] = int(bucket.get("real", 0)) + 1
+            if ok:
+                bucket["real_ok"] = int(bucket.get("real_ok", 0)) + 1
+        if not ok:
+            bucket["failures"] = int(bucket.get("failures", 0)) + 1
+        if is_timeout:
+            bucket["timeouts"] = int(bucket.get("timeouts", 0)) + 1
+        if is_5xx:
+            bucket["server_5xx"] = int(bucket.get("server_5xx", 0)) + 1
+
     def _record_forwarded_call_metric(
         self,
         route: str,
@@ -7842,23 +7994,33 @@ class ResearchDataBridge:
         is_5xx: bool = False,
     ) -> None:
         key = str(route or "unknown").strip().lower() or "unknown"
-        bucket = self._legacy_forwarded_calls_by_route.setdefault(
-            key, self._new_bridge_metric_bucket()
-        )
-        if is_probe:
-            bucket["probe"] += 1
-            if ok:
-                bucket["probe_ok"] += 1
-        else:
-            bucket["real"] += 1
-            if ok:
-                bucket["real_ok"] += 1
-        if not ok:
-            bucket["failures"] += 1
-        if is_timeout:
-            bucket["timeouts"] += 1
-        if is_5xx:
-            bucket["server_5xx"] += 1
+        lock = getattr(self, "_forwarding_metrics_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._forwarding_metrics_lock = lock
+        with lock:
+            self._bump_forwarding_bucket(
+                self._legacy_forwarded_calls_by_route,
+                key,
+                ok=ok,
+                is_probe=is_probe,
+                is_timeout=is_timeout,
+                is_5xx=is_5xx,
+            )
+            cum_calls = getattr(self, "_cumulative_forwarded_calls_by_route", None)
+            if cum_calls is None:
+                cum_calls = {}
+                self._cumulative_forwarded_calls_by_route = cum_calls
+            self._bump_forwarding_bucket(
+                cum_calls,
+                key,
+                ok=ok,
+                is_probe=is_probe,
+                is_timeout=is_timeout,
+                is_5xx=is_5xx,
+            )
+            if getattr(self, "cfg", None) is not None and getattr(self, "boot_id", None):
+                self._persist_forwarding_metrics_locked()
 
     def _record_forwarded_ingest_metric(
         self,
@@ -7870,23 +8032,33 @@ class ResearchDataBridge:
         is_5xx: bool = False,
     ) -> None:
         key = str(target or "unknown").strip().lower() or "unknown"
-        bucket = self._legacy_forwarded_ingests_by_target.setdefault(
-            key, self._new_bridge_metric_bucket()
-        )
-        if is_probe:
-            bucket["probe"] += 1
-            if ok:
-                bucket["probe_ok"] += 1
-        else:
-            bucket["real"] += 1
-            if ok:
-                bucket["real_ok"] += 1
-        if not ok:
-            bucket["failures"] += 1
-        if is_timeout:
-            bucket["timeouts"] += 1
-        if is_5xx:
-            bucket["server_5xx"] += 1
+        lock = getattr(self, "_forwarding_metrics_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._forwarding_metrics_lock = lock
+        with lock:
+            self._bump_forwarding_bucket(
+                self._legacy_forwarded_ingests_by_target,
+                key,
+                ok=ok,
+                is_probe=is_probe,
+                is_timeout=is_timeout,
+                is_5xx=is_5xx,
+            )
+            cum_ingests = getattr(self, "_cumulative_forwarded_ingests_by_target", None)
+            if cum_ingests is None:
+                cum_ingests = {}
+                self._cumulative_forwarded_ingests_by_target = cum_ingests
+            self._bump_forwarding_bucket(
+                cum_ingests,
+                key,
+                ok=ok,
+                is_probe=is_probe,
+                is_timeout=is_timeout,
+                is_5xx=is_5xx,
+            )
+            if getattr(self, "cfg", None) is not None and getattr(self, "boot_id", None):
+                self._persist_forwarding_metrics_locked()
 
     def route_metrics_snapshot(self) -> dict[str, dict[str, int]]:
         return {k: dict(v) for k, v in self._route_metrics.items()}
@@ -7896,6 +8068,31 @@ class ResearchDataBridge:
 
     def legacy_forwarded_ingests_snapshot(self) -> dict[str, dict[str, int]]:
         return {k: dict(v) for k, v in self._legacy_forwarded_ingests_by_target.items()}
+
+    def previous_boot_final_counters_snapshot(self) -> dict[str, Any] | None:
+        prev = getattr(self, "_previous_boot_final_counters", None)
+        if not isinstance(prev, dict):
+            return None
+        return {
+            "boot_id": str(prev.get("boot_id") or ""),
+            "route_metrics": self._clone_counter_map(prev.get("route_metrics")),
+            "legacy_forwarded_calls_by_route": self._clone_counter_map(
+                prev.get("legacy_forwarded_calls_by_route")
+            ),
+            "legacy_forwarded_ingests_by_target": self._clone_counter_map(
+                prev.get("legacy_forwarded_ingests_by_target")
+            ),
+        }
+
+    def cumulative_forwarding_counters_snapshot(self) -> dict[str, dict[str, dict[str, int]]]:
+        return {
+            "legacy_forwarded_calls_by_route": self._clone_counter_map(
+                getattr(self, "_cumulative_forwarded_calls_by_route", {})
+            ),
+            "legacy_forwarded_ingests_by_target": self._clone_counter_map(
+                getattr(self, "_cumulative_forwarded_ingests_by_target", {})
+            ),
+        }
 
     def _alphaengine_cache_db_path(self) -> Path:
         raw_db = getattr(self.cfg, "alphaengine_cache_db", None)
@@ -8108,6 +8305,32 @@ class ResearchDataBridge:
             )
 
         try:
+            # Re-read ownership journal, target_owner, and handoff receipt AFTER acquiring the
+            # exclusive lock so we never act on stale pre-lock state (e.g. a receipt consumed or
+            # ownership transferred while waiting for the lock).
+            env = self._effective_capability_env()
+            journal = lock_mod.read_ownership_journal(environ=env)
+            receipt = lock_mod.read_handoff_receipt(cache_db)
+            target_owner = self._alphaengine_target_owner()
+            strict_ownership = self._alphaengine_strict_ownership_required(
+                journal=journal, receipt=receipt
+            )
+            if target_owner != lock_mod.OWNER_LEGACY_BRIDGE:
+                if lock.held:
+                    try:
+                        lock.release()
+                    except Exception:
+                        pass
+                self._alphaengine_standby = True
+                self._alphaengine_recovery_failed = False
+                self._alphaengine_recovery_error = None
+                self._alphaengine_cache_bypass = False
+                return {
+                    "ok": True,
+                    "standby": True,
+                    "owner_lock_held": self._alphaengine_lock_held(),
+                    "target_owner": target_owner,
+                }
             cache = self._get_alphaengine_search_cache()
             if hasattr(cache, "set_lock_check"):
                 cache.set_lock_check(self._alphaengine_lock_held)
@@ -9670,6 +9893,8 @@ class ResearchDataBridge:
                 is_probe=is_controlled_probe,
                 is_5xx=(status_code >= 500),
             )
+            if is_controlled_probe:
+                out["controlled_probe"] = True
             return status_code, out
         eff_code = status_code if status_code >= 400 else 502
         self._record_forwarded_ingest_metric(
@@ -22470,6 +22695,7 @@ class ResearchDataBridge:
             "user": parsed["user_id"],
             "workspace": parsed["workspace_id"],
             "thread": parsed["thread_id"],
+            "automation_execution_id": parsed["execution_id"],
         }
         try:
             result = await asyncio.to_thread(
@@ -22487,6 +22713,79 @@ class ResearchDataBridge:
             logger.warning("ai-finance prepare failed: %s", type(exc).__name__)
             return _ai_finance_unavailable("prepare_failed")
         return _ai_finance_response(result, failed_code="prepare_failed")
+
+    async def handle_ai_finance_prepare_probe(
+        self,
+        body: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Controlled, non-mutating readiness probe for `POST /internal/ai-finance/prepare-probe`.
+
+        Verifies configured owner, loads and validates `DALTON_AI_FINANCE_CONFIG`, constructs the
+        real `_ai_finance_transport` callback, and executes read-only `auth_status` through it
+        without creating or mutating any files under `state_root`.
+        """
+        _ = body
+        access = _ai_finance_access()
+        configured = access.configured_owner_user_id()
+        if configured is None:
+            return _ai_finance_unavailable("not_configured")
+        config_path = getattr(self.cfg, "ai_finance_config", None)
+        if not isinstance(config_path, Path):
+            return _ai_finance_unavailable("not_configured")
+        try:
+            await asyncio.to_thread(access.load_operator_config, config_path)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("ai-finance prepare-probe config failed: %s", type(exc).__name__)
+            return _ai_finance_unavailable("config_invalid")
+
+        cutover_state = self._resolve_cutover_state()
+        if cutover_state == "cutover_mode_conflict":
+            return 503, {
+                "ok": False,
+                "probe": True,
+                "code": "cutover_mode_conflict",
+                "cutover_state": cutover_state,
+                "error": "AI-finance callback blocked by cutover_mode_conflict.",
+            }
+        transport_target = (
+            "research_host_8951"
+            if cutover_state in ("b4_forwarding", "b4_discord_only")
+            else "legacy_bridge_8960"
+        )
+        loop = asyncio.get_running_loop()
+        caller = {
+            "user": configured,
+            "workspace": "ops-controlled-probe",
+            "thread": "ops-controlled-probe",
+        }
+        transport = _ai_finance_transport(self, loop, caller, controlled_probe=True)
+        try:
+            auth_status = await asyncio.to_thread(transport, "auth_status", {}, 15.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            err_code = getattr(exc, "code", None) or "prepare_probe_failed"
+            logger.warning("ai-finance prepare-probe callback failed: %s (%s)", type(exc).__name__, err_code)
+            return 503, {
+                "ok": False,
+                "probe": True,
+                "code": str(err_code),
+                "config_loaded": True,
+                "cutover_state": cutover_state,
+                "transport_target": transport_target,
+                "error": f"AI-finance AlphaEngine callback failed ({err_code}).",
+            }
+        return 200, {
+            "ok": True,
+            "code": "ok",
+            "probe": True,
+            "config_loaded": True,
+            "cutover_state": cutover_state,
+            "transport_target": transport_target,
+            "auth_status": auth_status,
+        }
 
     async def handle_ai_finance_read(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Handle `POST /internal/ai-finance/read`.
@@ -23477,21 +23776,141 @@ def _ai_finance_signal_child_env(cfg: Any, loaded: Any) -> dict[str, str]:
     )
 
 
+def _sign_ai_finance_caller_token(
+    identity: Mapping[str, str],
+    *,
+    admin_secret: str,
+    ttl_s: float = 300.0,
+) -> str | None:
+    """Sign `X-Dalton-Caller-Token` preserving AI Finance caller identity across `:8951/mcp/alphaengine`."""
+    if not admin_secret:
+        return None
+    try:
+        from src.dalton.sandbox_caller_identity import sign_caller_token
+    except Exception:
+        return None
+    claims: dict[str, Any] = {
+        "user": str(identity.get("user") or "").strip(),
+        "workspace": str(identity.get("workspace") or "").strip(),
+        "thread": str(identity.get("thread") or "").strip(),
+        "run_origin": "automation",
+    }
+    if identity.get("automation_execution_id"):
+        claims["automation_execution_id"] = str(identity["automation_execution_id"]).strip()
+    return sign_caller_token(
+        claims,
+        exp=time.time() + max(60.0, float(ttl_s)),
+        admin_token=admin_secret,
+    )
+
+
 def _ai_finance_transport(
     bridge: ResearchDataBridge,
     loop: asyncio.AbstractEventLoop,
     caller: Mapping[str, str],
+    *,
+    controlled_probe: bool = False,
 ) -> Any:
-    """Sync scanner callback. One submit, then the current bridge call."""
+    """Sync scanner callback driven uniformly by `resolve_connector_cutover_state()`.
+
+    - In `b4_forwarding` / `b4_discord_only`: calls `:8951/mcp/alphaengine` directly with
+      `DALTON_RESEARCH_HOST_TOKEN`, signed `X-Dalton-Caller-Token` (preserving user/workspace/thread
+      identity), and explicit request timeout, keeping single-wait `get_document` timeout semantics
+      and working seamlessly even after `:8960` switches to `discord_only`.
+    - In `b3b_steady` (pre-cutover or `B4 -> b3b_steady` rollback): retains the centralized
+      legacy `bridge.handle_tools_call(...)` fallback.
+    - In `cutover_mode_conflict`: fails closed (`AeCallError("cutover_mode_conflict")`).
+    """
     access = _ai_finance_access()
     identity = {
         "user": caller["user"],
         "workspace": caller["workspace"],
         "thread": caller["thread"],
     }
+    token_identity = dict(identity)
+    if caller.get("automation_execution_id"):
+        token_identity["automation_execution_id"] = str(caller["automation_execution_id"])
+
+    async def _call_research_host_alphaengine(
+        params: dict[str, Any],
+        timeout_s: float,
+    ) -> dict[str, Any]:
+        env = bridge._effective_capability_env()
+        base_url = (
+            str(getattr(bridge.cfg, "research_host_url", "") or "").strip()
+            or str(env.get("DALTON_RESEARCH_HOST_URL") or "").strip()
+            or str(env.get("DALTON_RESEARCH_HOST_BASE_URL") or "").strip()
+            or "http://127.0.0.1:8951"
+        ).rstrip("/")
+        if base_url.endswith("/mcp/alphaengine"):
+            endpoint = base_url
+        else:
+            endpoint = f"{base_url}/mcp/alphaengine"
+        host_token = (
+            str(getattr(bridge.cfg, "research_host_token", "") or "").strip()
+            or str(env.get("DALTON_RESEARCH_HOST_TOKEN") or "").strip()
+        )
+        admin_secret = (
+            str(getattr(bridge.cfg, "research_host_admin_token", "") or "").strip()
+            or str(env.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+            or str(getattr(bridge.cfg, "admin_token", "") or "").strip()
+            or str(env.get("DALTON_BRIDGE_ADMIN_TOKEN") or "").strip()
+        )
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-Dalton-Request-Timeout-Ms": str(max(50, int(round(float(timeout_s) * 1000)))),
+        }
+        if host_token:
+            headers["Authorization"] = f"Bearer {host_token}"
+        caller_tok = _sign_ai_finance_caller_token(
+            token_identity,
+            admin_secret=admin_secret,
+            ttl_s=max(120.0, float(timeout_s) + 60.0),
+        )
+        if caller_tok:
+            headers["X-Dalton-Caller-Token"] = caller_tok
+            headers["X-Dalton-Caller-Scope"] = "per-request"
+        if controlled_probe:
+            headers["X-Dalton-Ops-Controlled-Probe"] = "1"
+        rpc_body = {
+            "jsonrpc": "2.0",
+            "id": uuid.uuid4().hex,
+            "method": "tools/call",
+            "params": params,
+        }
+        shared_http = getattr(bridge, "_research_host_http", None)
+        if shared_http is not None:
+            resp = await shared_http.post(
+                endpoint,
+                json=rpc_body,
+                headers=headers,
+                timeout=max(0.05, float(timeout_s)),
+            )
+            data = resp.json()
+            return data if isinstance(data, dict) else {"error": {"message": "invalid_jsonrpc"}}
+        import httpx
+
+        async with httpx.AsyncClient(
+            timeout=max(0.05, float(timeout_s)),
+            trust_env=False,
+        ) as client:
+            resp = await client.post(endpoint, json=rpc_body, headers=headers)
+            data = resp.json()
+            return data if isinstance(data, dict) else {"error": {"message": "invalid_jsonrpc"}}
 
     def transport(tool: str, arguments: dict[str, Any], timeout: float = 150) -> dict[str, Any]:
+        cutover_state = bridge._resolve_cutover_state()
+        if cutover_state == "cutover_mode_conflict":
+            raise access.AeCallError("cutover_mode_conflict")
+        use_dedicated = cutover_state in ("b4_forwarding", "b4_discord_only")
+
         def submit(params: dict[str, Any]) -> Any:
+            if use_dedicated:
+                return asyncio.run_coroutine_threadsafe(
+                    _call_research_host_alphaengine(params, float(timeout)),
+                    loop,
+                )
             return asyncio.run_coroutine_threadsafe(
                 bridge.handle_tools_call(
                     uuid.uuid4().hex,
@@ -23506,6 +23925,7 @@ def _ai_finance_transport(
             tool=tool,
             arguments=arguments,
             timeout=float(timeout),
+            use_dedicated_connector=use_dedicated,
         )
 
     return transport
@@ -28852,6 +29272,10 @@ async def _handle_client(
                 "status": "cutover_mode_conflict" if is_conflict else ("draining" if is_draining else "ok"),
                 "draining": is_draining,
                 "boot_id": bridge.boot_id,
+                "previous_boot_id": getattr(bridge, "_previous_boot_id", None),
+                "forwarding_metrics_persisted": bool(getattr(bridge, "_forwarding_metrics_persisted", False)),
+                "previous_boot_final_counters": bridge.previous_boot_final_counters_snapshot(),
+                "forwarding_counters_cumulative": bridge.cumulative_forwarding_counters_snapshot(),
                 "metrics_since": bridge.metrics_since,
                 "mcp_mode": mcp_mode,
                 "server_version": bridge.server_version,
@@ -29544,6 +29968,39 @@ async def _handle_client(
                 )
                 return
             code, payload = await bridge.handle_market_digest_read(digest_body)
+            status_label = {
+                200: "OK",
+                400: "Bad Request",
+                405: "Method Not Allowed",
+                409: "Conflict",
+                503: "Service Unavailable",
+            }.get(code, "Bad Gateway")
+            await _send_http(writer, code, status_label, payload)
+            return
+
+        # POST /internal/ai-finance/prepare-probe. Controlled read-only ops probe (admin token only).
+        if path == "/internal/ai-finance/prepare-probe":
+            if method != "POST":
+                await _send_http(
+                    writer,
+                    405,
+                    "Method Not Allowed",
+                    {"ok": False, "error": "Method Not Allowed"},
+                )
+                return
+            probe_body: dict[str, Any] = {}
+            if body_bytes.strip():
+                try:
+                    parsed_probe = json.loads(body_bytes.decode("utf-8"))
+                    if not isinstance(parsed_probe, dict):
+                        raise ValueError("Expected JSON object")
+                    probe_body = parsed_probe
+                except Exception:
+                    await _send_http(
+                        writer, 400, "Bad Request", {"ok": False, "error": "Parse error"}
+                    )
+                    return
+            code, payload = await bridge.handle_ai_finance_prepare_probe(probe_body)
             status_label = {
                 200: "OK",
                 400: "Bad Request",

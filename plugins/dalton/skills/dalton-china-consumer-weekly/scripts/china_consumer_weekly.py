@@ -1089,6 +1089,34 @@ def cmd_subsectors(args):
     emit({"ok": True, "count": len(s["subsectors"]), "subsectors": s["subsectors"]}, args.json)
 
 
+def _resolve_plan_entry(server_name: str) -> str:
+    helper_path = (
+        Path(__file__).resolve().parents[2]
+        / "dalton-conventions"
+        / "scripts"
+        / "connector_transport.py"
+    )
+    if helper_path.is_file():
+        spec = importlib.util.spec_from_file_location("_dalton_ct_ccw", helper_path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            fn = getattr(mod, "resolve_batch4_plan_entry", None)
+            if callable(fn):
+                return str(fn(server_name))
+    raw_b4 = os.environ.get("DALTON_BATCH4_CONNECTORS_ENABLED", "").strip().lower()
+    raw_mode = os.environ.get("DALTON_BRIDGE_MCP_MODE", "").strip().lower()
+    if raw_b4 in {"1", "true", "yes", "on"} and raw_mode not in {"", "full"}:
+        return "dedicated"
+    if raw_b4 in {"", "0", "false", "no", "off"} and raw_mode in {"", "full"}:
+        return "legacy"
+    return "unavailable"
+
+
+def _is_batch4_server_active(server_name: str) -> bool:
+    return _resolve_plan_entry(server_name) == "dedicated"
+
+
 def cmd_plan(args):
     u = universe()
     subs = subsectors()["subsectors"]
@@ -1098,6 +1126,66 @@ def cmd_plan(args):
     if all(load_prices(spec["symbol"]) for spec in BENCH.values()):
         price_as_of = common_benchmark_date(as_of)
     windows = collection_windows(as_of, price_as_of)
+    ae_entry = _resolve_plan_entry("dalton_alphaengine")
+    cnhk_entry = _resolve_plan_entry("dalton_cnhk")
+    comm_entry = _resolve_plan_entry("dalton_community")
+    if ae_entry == "dedicated":
+        ae_lane = {
+            "lane": "AlphaEngine 卖方点评与路演纪要",
+            "tool": "dalton_alphaengine.search_library",
+            "call": "dalton_alphaengine.search_library(query=..., start=..., end=..., limit=20, params={\"sort\": \"relevance\", \"industry_names\": [...]})，再 dalton_alphaengine.get_document",
+        }
+    elif ae_entry == "legacy":
+        ae_lane = {  # b3b_steady-compat
+            "lane": "AlphaEngine 卖方点评与路演纪要",
+            "tool": "research",
+            "call": "research(route=\"alphaengine\", operation=\"search_library\", query=..., start=..., end=..., limit=20, params={\"sort\": \"relevance\", \"industry_names\": [...]})，再 operation=\"get_document\"",
+        }
+    else:
+        ae_lane = {
+            "lane": "AlphaEngine 卖方点评与路演纪要",
+            "tool": None,
+            "unavailable": True,
+            "call": "当前未挂载 dalton_alphaengine 且旧桥不可用，跳过 AlphaEngine 检索并记录缺口",
+        }
+    if cnhk_entry == "dedicated":
+        cnhk_lane = {
+            "lane": "公司公告与业绩",
+            "tool": "dalton_cnhk.filings",
+            "call": "dalton_cnhk.filings(ticker=..., start=..., end=...) 或 dalton_cnhk.ask(query=..., ticker=...)",
+        }
+    elif cnhk_entry == "legacy":
+        cnhk_lane = {  # b3b_steady-compat
+            "lane": "公司公告与业绩",
+            "tool": "finance",
+            "call": "finance(route=\"cn-hk\", operation=\"filings\" 或 \"ask\", ticker=..., start=..., end=...)",
+        }
+    else:
+        cnhk_lane = {
+            "lane": "公司公告与业绩",
+            "tool": None,
+            "unavailable": True,
+            "call": "当前未挂载 dalton_cnhk 且旧桥不可用，改用公开公告渠道并记录缺口",
+        }
+    if comm_entry == "dedicated":
+        comm_lane = {
+            "lane": "社区与渠道",
+            "tool": "dalton_community.xueqiu",
+            "call": "dalton_community.xueqiu(operation=\"search\", query=...) 或 dalton_community.last30days(query=..., days=7)",
+        }
+    elif comm_entry == "legacy":
+        comm_lane = {  # b3b_steady-compat
+            "lane": "社区与渠道",
+            "tool": "community",
+            "call": "community(route=\"xueqiu\" 或 \"last30days\", operation=\"search\", query=..., days=7)",
+        }
+    else:
+        comm_lane = {
+            "lane": "社区与渠道",
+            "tool": None,
+            "unavailable": True,
+            "call": "当前未挂载 dalton_community 且旧桥不可用，跳过社区检索并记录缺口",
+        }
     emit({"ok": True, "as_of": as_of, "friday": friday.isoformat(),
           "requested_as_of": args.as_of, "price_as_of": price_as_of,
           "report_run_id": f"china-consumer-weekly-{friday.isoformat()}",
@@ -1107,21 +1195,15 @@ def cmd_plan(args):
           "lanes": [
               {"lane": "行情与技术面", "cmd": ["sync-prices", "perf", "index", "tech", "diff"]},
               {"lane": "大宗成本", "cmd": ["commodities"]},
-              {"lane": "AlphaEngine 卖方点评与路演纪要",
-               "tool": "research",
-               "call": "research(route=\"alphaengine\", operation=\"search_library\", query=..., start=..., end=..., limit=20, params={\"sort\": \"relevance\", \"industry_names\": [...]})，再 operation=\"get_document\""},
+              ae_lane,
               {"lane": "Guidepoint 专家访谈",
                "tool": "dalton_guidepoint.search_library",
                "call": "dalton_guidepoint.search_library(query=..., start=..., end=..., limit=30, params={\"keywords\": [...], \"recency_bias\": 50})"},
-              {"lane": "公司公告与业绩",
-               "tool": "finance",
-               "call": "finance(route=\"cn-hk\", operation=\"filings\" 或 \"ask\", ticker=..., start=..., end=...)"},
+              cnhk_lane,
               {"lane": "全网实时检索",
                "tool": "web_search",
                "call": "web_search(query=..., start_date=..., end_date=..., time_range=\"week\")"},
-              {"lane": "社区与渠道",
-               "tool": "community",
-               "call": "community(route=\"xueqiu\" 或 \"last30days\", operation=\"search\", query=..., days=7)"},
+              comm_lane,
           ],
           "queries": [{"key": s["key"], "name_cn": s["name_cn"],
                        "alphaengine": s.get("alphaengine_queries", []),

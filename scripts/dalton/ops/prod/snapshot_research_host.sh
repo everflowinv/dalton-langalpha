@@ -21,6 +21,7 @@ MODE="create"
 VERIFY_DIR=""
 OUT_DIR=""
 LABEL=""
+STAGE=""
 PRINT_PATH=0
 OUT_JSON=0
 
@@ -42,6 +43,7 @@ Default mode creates an atomic snapshot under:
 
 Options:
   --label TAG                    Optional suffix tag (e.g. precheck, cutover)
+  --stage STAGE                  Snapshot stage (b3b_pre | b4_pre | b5_pre)
   --out-dir DIR                  Write snapshot to an explicit target directory
   --verify DIR                   Verify SHA-256 manifest of an existing snapshot
   --latest                       Print path to the latest valid snapshot
@@ -67,6 +69,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --label=*)
       LABEL="${1#--label=}"
+      shift
+      ;;
+    --stage)
+      STAGE="${2:?missing --stage value}"
+      shift 2
+      ;;
+    --stage=*)
+      STAGE="${1#--stage=}"
       shift
       ;;
     --out-dir)
@@ -146,6 +156,9 @@ done
 case "${MODE}" in
   verify)
     args=(--snapshot-dir "${VERIFY_DIR}")
+    if [[ -n "${STAGE}" ]]; then
+      args+=(--stage "${STAGE}")
+    fi
     if [[ "${OUT_JSON}" -eq 1 ]]; then
       args+=(--json)
     fi
@@ -158,6 +171,9 @@ case "${MODE}" in
     args=()
     if [[ -n "${LABEL}" ]]; then
       args+=(--label "${LABEL}")
+    fi
+    if [[ -n "${STAGE}" ]]; then
+      args+=(--stage "${STAGE}")
     fi
     if [[ -n "${OUT_DIR}" ]]; then
       args+=(--out-dir "${OUT_DIR}")

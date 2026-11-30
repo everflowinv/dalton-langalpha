@@ -145,9 +145,11 @@ class FairConcurrencyLimiter:
         max_inflight: int = 6,
         max_inflight_per_caller: int = 2,
         automation_reserved: int = 2,
+        max_inflight_unsigned: int = 1,
     ) -> None:
         self.max_inflight = max(1, int(max_inflight))
         self.max_inflight_per_caller = max(1, int(max_inflight_per_caller))
+        self.max_inflight_unsigned = max(1, int(max_inflight_unsigned))
         self.automation_reserved = max(0, min(int(automation_reserved), self.max_inflight - 1))
         self._cond = asyncio.Condition()
         self._inflight: int = 0
@@ -162,7 +164,12 @@ class FairConcurrencyLimiter:
             interactive_cap = self.max_inflight - self.automation_reserved
             if self._interactive_inflight >= interactive_cap:
                 return False
-        if self._per_caller.get(caller_key, 0) >= self.max_inflight_per_caller:
+        per_caller_cap = (
+            self.max_inflight_unsigned
+            if caller_key in ("unsigned", "anonymous")
+            else self.max_inflight_per_caller
+        )
+        if self._per_caller.get(caller_key, 0) >= per_caller_cap:
             return False
         return True
 
@@ -1149,6 +1156,24 @@ class AlphaEngineConnector:
                     res["hint"] = _ae_cache.STALE_CURSOR_NOTE
         return res
 
+    def _resolve_rate_limit_bucket(self, caller_key: str) -> tuple[str, bool]:
+        """Resolve `(bucket_key, is_automation)` matching legacy bridge `_resolve_caller_routing`.
+
+        Uses the HMAC-verified `CURRENT_CALLER_IDENTITY` populated by host dispatch so
+        concurrent workspaces belonging to the same user receive independent `ws:<workspace>`
+        rate-limit buckets and never contend on a shared `user:<user>` slot. Unverified
+        requests always share the `unsigned` interactive bucket.
+        """
+        verified = CURRENT_CALLER_IDENTITY.get()
+        if verified is not None:
+            if not verified.verified:
+                return "unsigned", False
+            return verified.workspace_caller_key, verified.is_automation
+        ck = str(caller_key or "").strip()
+        if not ck or ck in ("anonymous", "unsigned"):
+            return "unsigned", False
+        return ck, False
+
     def _resolve_caller_identity(self, caller_key: str) -> dict[str, str]:
         """Resolve verified caller identity (`user`, `workspace`, `thread`).
 
@@ -1365,7 +1390,8 @@ class AlphaEngineConnector:
         async def _execute_upstream() -> dict[str, Any]:
             try:
                 rem_q = _remaining_or_timeout(deadline_mono, label="AlphaEngine queue")
-                async with self.limiter.acquire(caller_key, timeout_s=rem_q):
+                rate_bucket, is_auto = self._resolve_rate_limit_bucket(caller_key)
+                async with self.limiter.acquire(rate_bucket, is_automation=is_auto, timeout_s=rem_q):
                     rem_up = _remaining_or_timeout(deadline_mono, label="AlphaEngine upstream")
                     res = await self._call_upstream_mcp("search_library", upstream_params, timeout_s=rem_up)
             except (asyncio.TimeoutError, httpx.TimeoutException):
@@ -1619,7 +1645,8 @@ class AlphaEngineConnector:
                     page_params["cursor"] = cursor
                 try:
                     rem_q = _remaining_or_timeout(deadline_mono, label="AlphaEngine transcript queue")
-                    async with self.limiter.acquire(caller_key, timeout_s=rem_q):
+                    rate_bucket, is_auto = self._resolve_rate_limit_bucket(caller_key)
+                    async with self.limiter.acquire(rate_bucket, is_automation=is_auto, timeout_s=rem_q):
                         rem_up = _remaining_or_timeout(deadline_mono, label="AlphaEngine transcript page")
                         primary = await self._call_upstream_mcp("search_library", page_params, timeout_s=rem_up)
                 except (asyncio.TimeoutError, httpx.TimeoutException):
@@ -1949,6 +1976,7 @@ class AlphaEngineConnector:
             doc_first_open: bool | None = None
             meta_doc_id = ""
 
+            rate_bucket, is_auto = self._resolve_rate_limit_bucket(caller_key)
             if op == "search_library":
                 res = await self._run_search_library_cached(arguments, caller_key=caller_key, deadline_mono=deadline_mono)
             elif op == "transcript":
@@ -1969,7 +1997,7 @@ class AlphaEngineConnector:
                     return {"ok": False, "status": "invalid_arguments", "error_code": "invalid_arguments", "error": "list_filters(watchlist_stocks) requires params.group_id"}
                 params["filter_type"] = ftype
                 rem_q = _remaining_or_timeout(deadline_mono, label="AlphaEngine list_filters queue")
-                async with self.limiter.acquire(caller_key, timeout_s=rem_q):
+                async with self.limiter.acquire(rate_bucket, is_automation=is_auto, timeout_s=rem_q):
                     rem_up = _remaining_or_timeout(deadline_mono, label="AlphaEngine list_filters")
                     res = await self._call_upstream_mcp("list_filters", params, timeout_s=rem_up)
             elif op in ("get_document", "get_document_info", "list_attachments"):
@@ -1982,7 +2010,7 @@ class AlphaEngineConnector:
                 params["doc_id"] = doc_id
                 meta_doc_id = doc_id
                 rem_q = _remaining_or_timeout(deadline_mono, label=f"AlphaEngine {op} queue")
-                async with self.limiter.acquire(caller_key, timeout_s=rem_q):
+                async with self.limiter.acquire(rate_bucket, is_automation=is_auto, timeout_s=rem_q):
                     rem_up = _remaining_or_timeout(deadline_mono, label=f"AlphaEngine {op}")
                     res = await self._call_upstream_mcp(op, params, timeout_s=rem_up)
                 if op == "get_document" and res.get("ok"):
@@ -2002,7 +2030,7 @@ class AlphaEngineConnector:
                     return {"ok": False, "status": "invalid_arguments", "error_code": "invalid_arguments", "error": "get_recording_task requires params.roadshow_id"}
                 params["roadshow_id"] = roadshow_id
                 rem_q = _remaining_or_timeout(deadline_mono, label="AlphaEngine get_recording_task queue")
-                async with self.limiter.acquire(caller_key, timeout_s=rem_q):
+                async with self.limiter.acquire(rate_bucket, is_automation=is_auto, timeout_s=rem_q):
                     rem_up = _remaining_or_timeout(deadline_mono, label="AlphaEngine get_recording_task")
                     res = await self._call_upstream_mcp(op, params, timeout_s=rem_up)
             elif op == "list_recording_tasks":
@@ -2016,14 +2044,14 @@ class AlphaEngineConnector:
                 if arguments.get("limit") is not None and "limit" not in params:
                     params["limit"] = max(1, min(100, int(arguments["limit"])))
                 rem_q = _remaining_or_timeout(deadline_mono, label="AlphaEngine list_recording_tasks queue")
-                async with self.limiter.acquire(caller_key, timeout_s=rem_q):
+                async with self.limiter.acquire(rate_bucket, is_automation=is_auto, timeout_s=rem_q):
                     rem_up = _remaining_or_timeout(deadline_mono, label="AlphaEngine list_recording_tasks")
                     res = await self._call_upstream_mcp(op, params, timeout_s=rem_up)
             else:
                 # get_recording_status / auth_status
                 params = dict(arguments.get("params") or {})
                 rem_q = _remaining_or_timeout(deadline_mono, label=f"AlphaEngine {op} queue")
-                async with self.limiter.acquire(caller_key, timeout_s=rem_q):
+                async with self.limiter.acquire(rate_bucket, is_automation=is_auto, timeout_s=rem_q):
                     rem_up = _remaining_or_timeout(deadline_mono, label=f"AlphaEngine {op}")
                     res = await self._call_upstream_mcp(op, params, timeout_s=rem_up)
 

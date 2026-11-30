@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
 import hashlib
@@ -45,6 +45,7 @@ from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
+from zoneinfo import ZoneInfo
 
 # Strictly prevent read-only preflight and helpers from writing __pycache__ into production trees.
 sys.dont_write_bytecode = True
@@ -84,10 +85,36 @@ _PLACEHOLDER_RE = re.compile(r"__[A-Z][A-Z0-9_]*__")
 DEFAULT_OWNERSHIP_REL_PATH = Path(
     "var/dalton/cutover-snapshots/research-host/handoff-journal.json"
 )
+DEFAULT_BASELINE_SNAPSHOT_REL_PATH = Path(
+    "var/dalton/cutover-snapshots/research-host/baseline-snapshot.json"
+)
+DEFAULT_B4_FORWARDING_BASELINE_REL_PATH = Path(
+    "var/dalton/cutover-snapshots/research-host/b4-forwarding-baseline.json"
+)
 DEFAULT_BUDGETS_REL_PATH = Path(
     "var/dalton/cutover-snapshots/research-host/timing-budgets.env"
 )
 DEFAULT_ADMISSION_REL_PATH = Path("var/dalton/maintenance-admission.json")
+DEFAULT_SHORT_OBSERVATION_REL_PATH = Path("var/dalton/short_observation_metrics.json")
+
+DEFAULT_SHORT_OBS_MIN_EFFECTIVE_SECONDS: float = 3 * 24 * 3600.0
+BATCH3B_REQUIRED_HOST_CONNECTORS: tuple[str, ...] = (
+    "company-wiki",
+    "guidepoint",
+    "sales-notes",
+    "tmtb",
+    "funda-ai",
+    "federated",
+)
+PUBLIC_STDIO_REQUIRED_SOURCES: tuple[str, ...] = ("dalton_sec", "dalton_macro")
+ALPHAENGINE_PATH_ENV_KEYS: tuple[str, ...] = (
+    "DALTON_ALPHAENGINE_CACHE_DB",
+    "DALTON_BRIDGE_USAGE_FILE",
+    "DALTON_ALPHAENGINE_USAGE_FILE",
+    "DALTON_ALPHAENGINE_QUERY_LOG_DIR",
+)
+VALID_SNAPSHOT_STAGES: frozenset[str] = frozenset({"b3b_pre", "b4_pre", "b5_pre"})
+VALID_BATCH_NAMES: frozenset[str] = frozenset({"b3b", "b4", "b5"})
 
 EXTRA_PLUGIN_NAMES: tuple[str, ...] = (
     "dalton-funda-ai",
@@ -134,6 +161,9 @@ _CONTROL_SCAN_BASE_KEYS: tuple[str, ...] = (
     "DALTON_RESEARCH_HOST_BASE_URL",
     "DALTON_BRIDGE_ENV_FILE",
     "DALTON_GUIDEPOINT_MCP_URL",
+    "DALTON_BATCH4_CONNECTORS_ENABLED",
+    "DALTON_BRIDGE_MCP_MODE",
+    "DALTON_DISCORD_BRIDGE_MCP_URL",
 )
 
 _GUARDED_ACTIONS: frozenset[str] = frozenset(
@@ -158,6 +188,14 @@ RECOVERY_REQUIRED_FILES: tuple[str, ...] = (
     "wait_backend_idle.sh",
     "preflight.py",
     "guidepoint_lock.py",
+)
+RECOVERY_OPTIONAL_BATCH_FILES: tuple[str, ...] = (
+    "rollback_batch4_connectors.sh",
+    "alphaengine_lock.py",
+)
+RECOVERY_BATCH4_REQUIRED_FILES: tuple[str, ...] = (
+    *RECOVERY_REQUIRED_FILES,
+    *RECOVERY_OPTIONAL_BATCH_FILES,
 )
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SECRET_KEY_HINT_RE = re.compile(r"(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|AUTH)", re.IGNORECASE)
@@ -377,6 +415,7 @@ def _http_request_with_headers(
     body: bytes | None = None,
     timeout_s: float = 5.0,
     capture_headers: bool = True,
+    in_memory_headers: bool = False,
 ) -> tuple[int | None, Any, dict[str, str], str | None]:
     req_headers = dict(headers or {})
     if body is not None and "Content-Type" not in req_headers:
@@ -394,23 +433,30 @@ def _http_request_with_headers(
         ]
         cfg_path: str | None = None
         hdr_path: str | None = None
+        stdin_cfg: str | None = None
         try:
             if req_headers:
-                fd, cfg_path = tempfile.mkstemp(prefix=".dalton-curl-", suffix=".cfg")
-                try:
-                    os.fchmod(fd, 0o600)
-                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                        for k, v in req_headers.items():
-                            esc = _curl_escape_cfg_val(f"{k}: {v}")
-                            fh.write(f'header = "{esc}"\n')
-                        fh.flush()
-                except Exception:
+                cfg_lines = [
+                    f'header = "{_curl_escape_cfg_val(f"{k}: {v}")}"\n'
+                    for k, v in req_headers.items()
+                ]
+                if in_memory_headers:
+                    stdin_cfg = "".join(cfg_lines)
+                    cmd.extend(["-K", "-"])
+                else:
+                    fd, cfg_path = tempfile.mkstemp(prefix=".dalton-curl-", suffix=".cfg")
                     try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                    raise
-                cmd.extend(["-K", cfg_path])
+                        os.fchmod(fd, 0o600)
+                        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                            fh.writelines(cfg_lines)
+                            fh.flush()
+                    except Exception:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                        raise
+                    cmd.extend(["-K", cfg_path])
             if capture_headers:
                 h_fd, hdr_path = tempfile.mkstemp(prefix=".dalton-curl-", suffix=".hdr")
                 try:
@@ -424,7 +470,7 @@ def _http_request_with_headers(
             if body is not None:
                 cmd.extend(["--data-binary", body.decode("utf-8", errors="replace")])
             cmd.extend(["-w", "\n%{http_code}", url])
-            rc, out, err = _run_cmd(cmd, timeout_s=max(5.0, timeout_s + 2.0))
+            rc, out, err = _run_cmd(cmd, timeout_s=max(5.0, timeout_s + 2.0), stdin_text=stdin_cfg)
             resp_headers: dict[str, str] = {}
             if hdr_path and os.path.isfile(hdr_path):
                 try:
@@ -489,6 +535,7 @@ def _http_request(
     headers: Mapping[str, str] | None = None,
     body: bytes | None = None,
     timeout_s: float = 5.0,
+    in_memory_headers: bool = False,
 ) -> tuple[int | None, Any, str | None]:
     code, parsed, _resp_headers, err = _http_request_with_headers(
         method,
@@ -497,6 +544,7 @@ def _http_request(
         body=body,
         timeout_s=timeout_s,
         capture_headers=False,
+        in_memory_headers=in_memory_headers,
     )
     return code, parsed, err
 
@@ -507,12 +555,14 @@ def _run_cmd(
     env: Mapping[str, str] | None = None,
     cwd: Path | str | None = None,
     timeout_s: float = 15.0,
+    stdin_text: str | None = None,
 ) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(
             list(argv),
             env=dict(env) if env is not None else None,
             cwd=str(cwd) if cwd is not None else None,
+            input=stdin_text,
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -574,6 +624,30 @@ def _import_guidepoint_lock(repo_root: Path | None = None) -> Any:
         if cand.is_file():
             return _load_module_from_path("_dalton_worktree_guidepoint_lock", cand)
     raise ImportError("guidepoint_lock.py not found in recovery-bin or repo research_runtime")
+
+
+def _import_alphaengine_lock(repo_root: Path | None = None) -> Any:
+    """Load `alphaengine_lock.py` (fail-closed in recovery-bin; never fall back to worktree)."""
+    sys.dont_write_bytecode = True
+    sibling = Path(__file__).resolve().parent / "alphaengine_lock.py"
+    if _is_running_from_recovery_bin():
+        if not sibling.is_file() or sibling.is_symlink():
+            raise ImportError(
+                f"same-batch recovery-bin alphaengine_lock.py missing: {sibling} (refusing worktree fallback)"
+            )
+        return _load_module_from_path("_dalton_recovery_alphaengine_lock", sibling)
+
+    if sibling.is_file():
+        return _load_module_from_path("_dalton_recovery_alphaengine_lock", sibling)
+
+    candidates: list[Path] = []
+    if repo_root is not None:
+        candidates.append(repo_root / "scripts" / "dalton" / "research_runtime" / "alphaengine_lock.py")
+    candidates.append(_default_repo_root() / "scripts" / "dalton" / "research_runtime" / "alphaengine_lock.py")
+    for cand in candidates:
+        if cand.is_file():
+            return _load_module_from_path("_dalton_worktree_alphaengine_lock", cand)
+    raise ImportError("alphaengine_lock.py not found in recovery-bin or repo research_runtime")
 
 
 def _import_bridge_subprocess_env(repo_root: Path | None = None) -> Any:
@@ -831,10 +905,20 @@ class PreflightConfig:
     ps_bin: str = "ps"
     docker_bin: str = "docker"
     uid: str = ""
+    edge_url: str = "http://127.0.0.1:8088"
+    short_observation_file: Path | None = None
+    plan_file: Path | None = None
+    min_effective_obs_seconds: float = DEFAULT_SHORT_OBS_MIN_EFFECTIVE_SECONDS
 
     @property
     def repo_env_file(self) -> Path:
         return self.repo_root / ".env"
+
+    @property
+    def effective_short_observation_file(self) -> Path:
+        if self.short_observation_file is not None:
+            return self.short_observation_file.expanduser().resolve()
+        return (self.repo_root / DEFAULT_SHORT_OBSERVATION_REL_PATH).resolve()
 
     @property
     def bridge_env_file(self) -> Path:
@@ -2402,13 +2486,17 @@ def _check_env_override_scan(cfg: PreflightConfig, *, mode: str = "switch") -> d
     lc_env: dict[str, str] = {}
     lc_getenv_failed_keys: list[str] = []
     for key in sorted(scan_keys):
-        rc, out, _ = _run_cmd([cfg.launchctl_bin, "getenv", key])
+        rc, out, err = _run_cmd([cfg.launchctl_bin, "getenv", key])
+        err_s = err.strip()
+        out_s = out.strip()
         if rc != 0:
-            lc_getenv_failed_keys.append(key)
+            # On macOS, `launchctl getenv <unset_key>` can exit non-zero with empty stdout/stderr.
+            # Treat that as unset; only report real read failures (missing binary/timeout/OS error/stderr).
+            if rc in (124, 126, 127) or err_s:
+                lc_getenv_failed_keys.append(f"{key}({err_s or f'rc={rc}'})")
             continue
-        val = out.strip()
-        if val:
-            lc_env[key] = val
+        if out_s:
+            lc_env[key] = out_s
     if lc_getenv_failed_keys:
         warnings.append(
             f"launchctl getenv failed for {len(lc_getenv_failed_keys)} key(s): "
@@ -2486,8 +2574,964 @@ def _check_env_override_scan(cfg: PreflightConfig, *, mode: str = "switch") -> d
     return _result("env_override_scan", "ok", "no conflicting env overrides found")
 
 
+def _parse_iso_utc_strict(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _merge_utc_intervals(intervals: list[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:
+    cleaned = sorted((s, e) for s, e in intervals if e > s)
+    if not cleaned:
+        return []
+    merged: list[tuple[datetime, datetime]] = [cleaned[0]]
+    for s, e in cleaned[1:]:
+        ps, pe = merged[-1]
+        if s <= pe:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _subtract_utc_intervals(
+    base_start: datetime,
+    base_end: datetime,
+    gaps: list[tuple[datetime, datetime]],
+) -> list[tuple[datetime, datetime]]:
+    if base_end <= base_start:
+        return []
+    clamped = _merge_utc_intervals(
+        [(max(base_start, s), min(base_end, e)) for s, e in gaps if e > base_start and s < base_end]
+    )
+    out: list[tuple[datetime, datetime]] = []
+    cursor = base_start
+    for gs, ge in clamped:
+        if gs > cursor:
+            out.append((cursor, gs))
+        cursor = max(cursor, ge)
+    if cursor < base_end:
+        out.append((cursor, base_end))
+    return out
+
+
+def _overlap_seconds(
+    observed: list[tuple[datetime, datetime]],
+    win_start: datetime,
+    win_end: datetime,
+) -> float:
+    if win_end <= win_start:
+        return 0.0
+    total = 0.0
+    for os_dt, oe_dt in observed:
+        s = max(os_dt, win_start)
+        e = min(oe_dt, win_end)
+        if e > s:
+            total += (e - s).total_seconds()
+    return total
+
+
+def _compute_observed_calendar_coverage(
+    t_live_dt: datetime,
+    last_dt: datetime,
+    gap_intervals: list[tuple[datetime, datetime]],
+) -> tuple[float, list[str]]:
+    """Return `(weekday_observed_seconds_cst, completed_saturday_dates)` over `[t_live_dt, last_dt]`.
+
+    Weekdays are Monday-Friday in `Asia/Shanghai`.
+    A completed Saturday scheduled-task window spans Saturday 09:00 `Asia/Shanghai`
+    (`dalton-earnings-calendar`) through Saturday 09:10 `America/New_York` (`T58` + 600s limit)
+    with full continuous observation (<= 5s missing).
+    """
+    sh_tz = ZoneInfo("Asia/Shanghai")
+    ny_tz = ZoneInfo("America/New_York")
+    observed = _subtract_utc_intervals(t_live_dt, last_dt, gap_intervals)
+    if not observed:
+        return 0.0, []
+
+    start_day = t_live_dt.astimezone(sh_tz).date()
+    end_day = last_dt.astimezone(sh_tz).date()
+    weekday_obs_s = 0.0
+    completed_saturdays: list[str] = []
+
+    day = start_day
+    while day <= end_day:
+        if day.weekday() < 5:
+            d_start = datetime(day.year, day.month, day.day, 0, 0, 0, tzinfo=sh_tz).astimezone(timezone.utc)
+            next_day = day + timedelta(days=1)
+            d_end = datetime(next_day.year, next_day.month, next_day.day, 0, 0, 0, tzinfo=sh_tz).astimezone(timezone.utc)
+            weekday_obs_s += _overlap_seconds(observed, d_start, d_end)
+        elif day.weekday() == 5:
+            sat_start = datetime(day.year, day.month, day.day, 9, 0, 0, tzinfo=sh_tz).astimezone(timezone.utc)
+            sat_end = datetime(day.year, day.month, day.day, 9, 10, 0, tzinfo=ny_tz).astimezone(timezone.utc)
+            req_s = (sat_end - sat_start).total_seconds()
+            if sat_start >= t_live_dt and sat_end <= last_dt:
+                obs_sat_s = _overlap_seconds(observed, sat_start, sat_end)
+                if obs_sat_s >= req_s - 5.0:
+                    completed_saturdays.append(day.isoformat())
+        day += timedelta(days=1)
+
+    return weekday_obs_s, completed_saturdays
+
+
+def _inspect_alphaengine_lock_strict(
+    cache_db: Path | str,
+    *,
+    repo_root: Path,
+) -> dict[str, Any]:
+    """Strictly inspect `.alphaengine.owner.lock` kernel flock state and metadata without swallowing errors."""
+    ae_mod = _import_alphaengine_lock(repo_root)
+    lock_file = ae_mod.resolve_alphaengine_lock_file(cache_db)
+    info: dict[str, Any] = {
+        "lock_file": str(lock_file),
+        "exists": False,
+        "readable": False,
+        "locked": None,
+        "meta": None,
+        "meta_service": "",
+        "error": None,
+    }
+    try:
+        exists = lock_file.exists()
+    except OSError as exc:
+        info["error"] = f"cannot stat lock file {lock_file}: {exc}"
+        return info
+    if not exists:
+        if lock_file.is_symlink():
+            info["error"] = f"broken symlink lock file: {lock_file}"
+            return info
+        info["locked"] = False
+        return info
+
+    info["exists"] = True
+    if lock_file.is_symlink() or not lock_file.is_file():
+        info["error"] = f"lock file is not a regular file: {lock_file}"
+        return info
+
+    fd: int | None = None
+    try:
+        fd = os.open(str(lock_file), os.O_RDONLY)
+        try:
+            # Shared non-blocking lock probe: fails with BlockingIOError iff an active holder holds LOCK_EX,
+            # while never acquiring an exclusive lock on an idle lock file during read-only preflight/dry-run.
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            info["locked"] = True
+        else:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            info["locked"] = False
+    except OSError as exc:
+        info["error"] = f"cannot open/probe lock file {lock_file}: {exc}"
+        return info
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    try:
+        raw = lock_file.read_text(encoding="utf-8").strip()
+        info["readable"] = True
+    except OSError as exc:
+        info["error"] = f"cannot read lock metadata {lock_file}: {exc}"
+        return info
+
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            if info["locked"] is True:
+                info["error"] = f"corrupt JSON metadata in held lock file {lock_file}: {exc}"
+        else:
+            if isinstance(parsed, dict):
+                info["meta"] = parsed
+                info["meta_service"] = str(parsed.get("service") or parsed.get("holder") or "").strip()
+            elif info["locked"] is True:
+                info["error"] = f"non-object metadata in held lock file {lock_file}"
+    return info
+
+
+def _classify_alphaengine_lock_service(meta_service: str, ae_mod: Any) -> str | None:
+    svc = str(meta_service or "").strip()
+    if not svc:
+        return None
+    if svc == ae_mod.OWNER_RESEARCH_HOST or "8951" in svc or "research_host" in svc or "research-host" in svc:
+        return ae_mod.OWNER_RESEARCH_HOST
+    if svc == ae_mod.OWNER_LEGACY_BRIDGE or "8960" in svc or "legacy_bridge" in svc or "researchdata-bridge" in svc:
+        return ae_mod.OWNER_LEGACY_BRIDGE
+    return None
+
+
+def _check_b4_short_observation_metrics(cfg: PreflightConfig) -> dict[str, str]:
+    """Read-only verification of `short_observation_metrics.json` since `t_metrics_live` (§6.5 (1) #1-2)."""
+    obs_path = cfg.effective_short_observation_file
+    if not obs_path.is_file():
+        return _result("short_observation_metrics", "fail", f"missing short observation metrics file: {obs_path}")
+    try:
+        data = json.loads(obs_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return _result("short_observation_metrics", "fail", f"invalid JSON in {obs_path}: {exc}")
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        return _result("short_observation_metrics", "fail", f"unsupported schema_version in {obs_path}")
+
+    errors: list[str] = []
+    t_live_raw = data.get("t_metrics_live")
+    t_live_dt = _parse_iso_utc_strict(t_live_raw)
+    if t_live_dt is None:
+        errors.append("t_metrics_live is missing or invalid (observation baseline not established)")
+    last_dt = _parse_iso_utc_strict(data.get("last_sample_at"))
+    if last_dt is None:
+        errors.append("last_sample_at is missing or invalid")
+    if data.get("last_sample_valid") is not True:
+        errors.append(f"last_sample_valid={data.get('last_sample_valid')!r} (expected True)")
+
+    raw_eff = data.get("effective_observation_seconds")
+    raw_unobs = data.get("unobserved_seconds", 0.0)
+    if isinstance(raw_eff, bool) or not isinstance(raw_eff, (int, float)) or float(raw_eff) < 0:
+        errors.append(f"invalid effective_observation_seconds={raw_eff!r}")
+        eff_s = 0.0
+    else:
+        eff_s = float(raw_eff)
+    if isinstance(raw_unobs, bool) or not isinstance(raw_unobs, (int, float)) or float(raw_unobs) < 0:
+        errors.append(f"invalid unobserved_seconds={raw_unobs!r}")
+        unobs_s = 0.0
+    else:
+        unobs_s = float(raw_unobs)
+
+    windows = data.get("unobserved_windows")
+    win_sum = 0.0
+    gap_intervals: list[tuple[datetime, datetime]] = []
+    if isinstance(windows, list):
+        for idx, w in enumerate(windows):
+            if not isinstance(w, dict):
+                errors.append(f"unobserved_windows[{idx}] is not an object")
+                continue
+            dur = w.get("duration_seconds", 0.0)
+            if isinstance(dur, bool) or not isinstance(dur, (int, float)) or float(dur) < 0:
+                errors.append(f"unobserved_windows[{idx}] invalid duration_seconds={dur!r}")
+            else:
+                win_sum += float(dur)
+            ws = _parse_iso_utc_strict(w.get("start"))
+            we = _parse_iso_utc_strict(w.get("end"))
+            if ws is not None and we is not None and we > ws:
+                gap_intervals.append((ws, we))
+    elif windows is not None:
+        errors.append("unobserved_windows must be a list")
+
+    deducted_unobs_s = max(unobs_s, win_sum)
+    computed_eff_s = eff_s
+    weekday_obs_s = 0.0
+    completed_saturdays: list[str] = []
+    if t_live_dt is not None and last_dt is not None:
+        wall_span_s = max(0.0, (last_dt - t_live_dt).total_seconds())
+        net_wall_s = max(0.0, wall_span_s - deducted_unobs_s)
+        if eff_s > net_wall_s + 5.0:
+            errors.append(
+                f"effective_observation_seconds ({eff_s:.1f}s) exceeds wall_span - unobserved ({net_wall_s:.1f}s)"
+            )
+        computed_eff_s = min(eff_s, net_wall_s)
+        raw_weekday_s, completed_saturdays = _compute_observed_calendar_coverage(
+            t_live_dt,
+            last_dt,
+            gap_intervals,
+        )
+        weekday_obs_s = min(raw_weekday_s, computed_eff_s)
+
+    min_req_s = max(0.0, float(cfg.min_effective_obs_seconds))
+    if computed_eff_s < min_req_s:
+        errors.append(
+            f"effective observation duration after deducting unobserved windows ({computed_eff_s:.1f}s, "
+            f"unobserved={deducted_unobs_s:.1f}s) < required {min_req_s:.1f}s"
+        )
+    if t_live_dt is not None and last_dt is not None:
+        if weekday_obs_s < min_req_s:
+            errors.append(
+                f"weekday (Mon-Fri Asia/Shanghai) observed duration ({weekday_obs_s:.1f}s) "
+                f"< required {min_req_s:.1f}s (weekend hours do not substitute for 3 full weekdays)"
+            )
+        if not completed_saturdays:
+            errors.append(
+                "missing at least 1 complete continuously observed Saturday scheduled-task window "
+                "(Sat 09:00 Asia/Shanghai through Sat 09:10 America/New_York)"
+            )
+
+    if data.get("launchd_abnormal_exits") is not None:
+        try:
+            abn = int(data.get("launchd_abnormal_exits"))
+        except (TypeError, ValueError):
+            errors.append(f"invalid launchd_abnormal_exits={data.get('launchd_abnormal_exits')!r}")
+        else:
+            if abn != 0:
+                errors.append(f"launchd_abnormal_exits={abn} (expected 0)")
+
+    if data.get("rollbacks_count") is not None:
+        try:
+            rb_cnt = int(data.get("rollbacks_count"))
+        except (TypeError, ValueError):
+            errors.append(f"invalid rollbacks_count={data.get('rollbacks_count')!r}")
+        else:
+            if rb_cnt != 0:
+                errors.append(f"rollbacks_count={rb_cnt} (expected 0)")
+
+    services = data.get("services")
+    if not isinstance(services, dict):
+        errors.append("missing services block")
+        services = {}
+
+    for svc_key in ("research_host_8951", "legacy_bridge_8960"):
+        svc = services.get(svc_key)
+        if not isinstance(svc, dict):
+            errors.append(f"missing service stats for {svc_key}")
+            continue
+        if int(svc.get("http_200_samples", 0) or 0) <= 0:
+            errors.append(f"{svc_key} has 0 http_200_samples")
+        if int(svc.get("non_200_samples", 0) or 0) > 0:
+            errors.append(f"{svc_key} has non_200_samples={svc.get('non_200_samples')}")
+        if int(svc.get("draining_true_samples", 0) or 0) > 0:
+            errors.append(f"{svc_key} has draining_true_samples={svc.get('draining_true_samples')}")
+        if svc.get("last_http_status") != 200:
+            errors.append(f"{svc_key} last_http_status={svc.get('last_http_status')!r} != 200")
+        if svc.get("last_draining") is not False:
+            errors.append(f"{svc_key} last_draining={svc.get('last_draining')!r} != False")
+
+    rh_acc = (services.get("research_host_8951") or {}).get("accumulated") or {}
+    conn_metrics = rh_acc.get("connector_metrics") if isinstance(rh_acc, dict) else {}
+    if not isinstance(conn_metrics, dict):
+        conn_metrics = {}
+    high_freq_ok_total = 0
+    total_real_req = 0
+    total_timeouts = 0
+    for cid in BATCH3B_REQUIRED_HOST_CONNECTORS:
+        bucket = conn_metrics.get(cid)
+        if not isinstance(bucket, dict):
+            errors.append(f"research_host_8951 connector {cid} missing from accumulated connector_metrics")
+            continue
+        ok_cnt = int(bucket.get("ok", 0) or 0)
+        req_cnt = int(bucket.get("requests", ok_cnt) or 0)
+        err_5xx = int(bucket.get("server_5xx", 0) or 0)
+        to_cnt = int(bucket.get("timeouts", 0) or 0)
+        if ok_cnt < 1:
+            errors.append(f"connector {cid} real ok samples={ok_cnt} (< 1)")
+        if err_5xx > 0:
+            errors.append(f"connector {cid} server_5xx={err_5xx} (expected 0)")
+        high_freq_ok_total += ok_cnt
+        total_real_req += max(req_cnt, ok_cnt)
+        total_timeouts += to_cnt
+    if high_freq_ok_total < 20:
+        errors.append(
+            f"Batch 3b host connectors combined real ok samples={high_freq_ok_total} (< 20)"
+        )
+    if total_real_req > 0 and (total_timeouts / total_real_req) > 0.02:
+        errors.append(
+            f"host connector timeout rate {total_timeouts}/{total_real_req} ({100.0 * total_timeouts / total_real_req:.2f}%) > 2.0%"
+        )
+
+    # Check 5xx on all observed research_host connector & ingest buckets
+    for map_name in ("connector_metrics", "ingest_metrics"):
+        m_obj = rh_acc.get(map_name) if isinstance(rh_acc, dict) else None
+        if isinstance(m_obj, dict):
+            for k, b in m_obj.items():
+                if isinstance(b, dict) and int(b.get("server_5xx", 0) or 0) > 0:
+                    errors.append(f"research_host_8951 {map_name}.{k} server_5xx={b.get('server_5xx')} > 0")
+
+    # Legacy bridge transitional forwarding failure check (must be 0)
+    lb_acc = (services.get("legacy_bridge_8960") or {}).get("accumulated") or {}
+    if isinstance(lb_acc, dict):
+        for fwd_field in ("legacy_forwarded_calls_by_route", "legacy_forwarded_ingests_by_target"):
+            fwd_map = lb_acc.get(fwd_field)
+            if isinstance(fwd_map, dict):
+                for r_key, b in fwd_map.items():
+                    if not isinstance(b, dict):
+                        continue
+                    fail_cnt = int(b.get("failures", 0) or 0)
+                    s5xx = int(b.get("server_5xx", 0) or 0)
+                    if fail_cnt > 0 or s5xx > 0:
+                        errors.append(
+                            f"legacy_bridge_8960 {fwd_field}.{r_key} has failures={fail_cnt}, server_5xx={s5xx} (expected 0)"
+                        )
+        route_map = lb_acc.get("route_metrics")
+        if isinstance(route_map, dict):
+            for r_key, b in route_map.items():
+                if isinstance(b, dict) and int(b.get("server_5xx", 0) or 0) > 0:
+                    errors.append(f"legacy_bridge_8960 route_metrics.{r_key} server_5xx={b.get('server_5xx')} > 0")
+
+    # Public stdio sources (`dalton_sec`, `dalton_macro`)
+    if data.get("public_stdio_observable") is not True:
+        errors.append(
+            f"public_stdio_observable={data.get('public_stdio_observable')!r} "
+            f"(reason={data.get('public_stdio_unobservable_reason')!r})"
+        )
+    stdio_map = data.get("public_stdio_sources")
+    if not isinstance(stdio_map, dict):
+        errors.append("missing public_stdio_sources")
+        stdio_map = {}
+    for src_id in PUBLIC_STDIO_REQUIRED_SOURCES:
+        s_entry = stdio_map.get(src_id)
+        if not isinstance(s_entry, dict):
+            errors.append(f"missing public_stdio_sources.{src_id}")
+            continue
+        if s_entry.get("baseline_established") is not True:
+            errors.append(f"public_stdio_sources.{src_id} baseline_established != True")
+        s_acc = s_entry.get("accumulated") or {}
+        s_ok = int(s_acc.get("ok", 0) or 0) if isinstance(s_acc, dict) else 0
+        if s_ok < 1:
+            errors.append(f"public_stdio_sources.{src_id} real ok samples={s_ok} (< 1)")
+
+    # Guidepoint persisted refresh metrics
+    gp = data.get("guidepoint")
+    if not isinstance(gp, dict):
+        errors.append("missing guidepoint observation metrics")
+    else:
+        if gp.get("owner_lock_held") is not True:
+            errors.append(f"guidepoint.owner_lock_held={gp.get('owner_lock_held')!r} (expected True)")
+        if gp.get("standby") is not False:
+            errors.append(f"guidepoint.standby={gp.get('standby')!r} (expected False)")
+        if int(gp.get("owner_lock_violation_samples", 0) or 0) > 0:
+            errors.append(f"guidepoint.owner_lock_violation_samples={gp.get('owner_lock_violation_samples')} > 0")
+        if int(gp.get("refresh_success_delta", 0) or 0) < 10:
+            errors.append(f"guidepoint.refresh_success_delta={gp.get('refresh_success_delta')} (< 10)")
+        if int(gp.get("post_refresh_search_ok_delta", 0) or 0) < 10:
+            errors.append(
+                f"guidepoint.post_refresh_search_ok_delta={gp.get('post_refresh_search_ok_delta')} (< 10)"
+            )
+        if int(gp.get("refresh_error_count", 0) or 0) > 0:
+            errors.append(f"guidepoint.refresh_error_count={gp.get('refresh_error_count')} (expected 0)")
+        if int(gp.get("tmp_files_count", 0) or 0) > 0:
+            errors.append(f"guidepoint.tmp_files_count={gp.get('tmp_files_count')} (expected 0)")
+
+    if errors:
+        return _result("short_observation_metrics", "fail", "; ".join(errors))
+    return _result(
+        "short_observation_metrics",
+        "ok",
+        f"effective={computed_eff_s:.0f}s, weekdays_cst={weekday_obs_s:.0f}s >= {min_req_s:.0f}s, "
+        f"saturdays={completed_saturdays}, deducted_unobserved={deducted_unobs_s:.0f}s, "
+        f"host_ok={high_freq_ok_total}, guidepoint_refresh_delta={gp.get('refresh_success_delta')}",
+    )
+
+
+def _check_b4_alphaengine_owner_lock_8960(cfg: PreflightConfig) -> dict[str, str]:
+    """Verify live `:8960` physically holds `.alphaengine.owner.lock` and `:8951` AlphaEngine is standby (§6.5 (1) #4)."""
+    errors: list[str] = []
+    b_url = f"{cfg.bridge_url.rstrip('/')}/healthz"
+    b_code, b_body, b_err = _http_request("GET", b_url, timeout_s=5.0)
+    if b_err or b_code != 200 or not isinstance(b_body, dict):
+        errors.append(f"bridge {b_url} unreachable or invalid (code={b_code}, err={b_err})")
+    else:
+        if b_body.get("ok") is False:
+            errors.append("bridge /healthz ok=False")
+        if b_body.get("draining") is True:
+            errors.append("bridge /healthz draining=True (expected False)")
+        ae_block = b_body.get("alphaengine")
+        if not isinstance(ae_block, dict):
+            errors.append("bridge /healthz missing alphaengine status block")
+        else:
+            if ae_block.get("owner_lock_held") is not True:
+                errors.append(
+                    f"bridge alphaengine.owner_lock_held={ae_block.get('owner_lock_held')!r} (expected True)"
+                )
+            if ae_block.get("standby") is True:
+                errors.append("bridge alphaengine.standby=True (expected False)")
+            if ae_block.get("draining") is True:
+                errors.append("bridge alphaengine.draining=True (expected False)")
+
+    rh_url = f"{cfg.research_host_url.rstrip('/')}/healthz"
+    rh_code, rh_body, rh_err = _http_request("GET", rh_url, timeout_s=5.0)
+    if rh_err or rh_code != 200 or not isinstance(rh_body, dict):
+        errors.append(f"research-host {rh_url} unreachable or invalid (code={rh_code}, err={rh_err})")
+    else:
+        if rh_body.get("ok") is not True:
+            errors.append(f"research-host /healthz ok={rh_body.get('ok')!r} (expected True)")
+        if rh_body.get("draining") is True:
+            errors.append("research-host /healthz draining=True (expected False)")
+        probes = rh_body.get("probes") if isinstance(rh_body.get("probes"), dict) else {}
+        gp_p = probes.get("guidepoint") if isinstance(probes.get("guidepoint"), dict) else None
+        if not isinstance(gp_p, dict) or gp_p.get("owner_lock_held") is not True or gp_p.get("standby") is True:
+            errors.append("research-host probes.guidepoint must report owner_lock_held=True and standby=False")
+        ae_p = probes.get("alphaengine") if isinstance(probes.get("alphaengine"), dict) else None
+        if not isinstance(ae_p, dict):
+            errors.append("research-host /healthz missing probes.alphaengine")
+        else:
+            if ae_p.get("owner_lock_held") is not False:
+                errors.append(
+                    f"research-host probes.alphaengine.owner_lock_held={ae_p.get('owner_lock_held')!r} (expected False)"
+                )
+            if ae_p.get("standby") is not True:
+                errors.append(
+                    f"research-host probes.alphaengine.standby={ae_p.get('standby')!r} (expected True)"
+                )
+
+    # Strictly inspect the physical `.alphaengine.owner.lock` kernel flock & holder metadata
+    try:
+        ae_mod = _import_alphaengine_lock(cfg.repo_root)
+        b_env = _parse_simple_env_file(cfg.bridge_env_file) if cfg.bridge_env_file.is_file() else {}
+        cache_db = str(b_env.get("DALTON_ALPHAENGINE_CACHE_DB") or "").strip()
+        if not cache_db:
+            errors.append(f"cannot resolve DALTON_ALPHAENGINE_CACHE_DB from {cfg.bridge_env_file}")
+        else:
+            lock_info = _inspect_alphaengine_lock_strict(cache_db, repo_root=cfg.repo_root)
+            if lock_info.get("error"):
+                errors.append(f".alphaengine.owner.lock inspection error: {lock_info['error']}")
+            elif not lock_info.get("exists"):
+                errors.append(f".alphaengine.owner.lock missing: {lock_info['lock_file']}")
+            elif lock_info.get("locked") is not True:
+                errors.append(
+                    f".alphaengine.owner.lock is not held (locked={lock_info.get('locked')!r}, file={lock_info['lock_file']})"
+                )
+            else:
+                classified = _classify_alphaengine_lock_service(str(lock_info.get("meta_service") or ""), ae_mod)
+                if classified != ae_mod.OWNER_LEGACY_BRIDGE:
+                    errors.append(
+                        f".alphaengine.owner.lock holder metadata={lock_info.get('meta_service')!r} "
+                        f"(expected {ae_mod.OWNER_LEGACY_BRIDGE!r})"
+                    )
+    except Exception as exc:
+        errors.append(f"failed inspecting .alphaengine.owner.lock: {type(exc).__name__}: {exc}")
+
+    if errors:
+        return _result("alphaengine_owner_lock_8960", "fail", "; ".join(errors))
+    return _result(
+        "alphaengine_owner_lock_8960",
+        "ok",
+        ":8960 physically holds .alphaengine.owner.lock (draining=false); :8951 holds guidepoint lock with alphaengine standby=true",
+    )
+
+
+def _check_b4_two_sided_alphaengine_paths(cfg: PreflightConfig) -> dict[str, str]:
+    """Verify research-host.env and researchdata-bridge.env are 0600 and agree on all 4 AlphaEngine paths (§6.5 (3) #3)."""
+    errors: list[str] = []
+    rh_env_path = cfg.research_host_env_file
+    br_env_path = cfg.bridge_env_file
+
+    for label, env_path in (("research-host.env", rh_env_path), ("researchdata-bridge.env", br_env_path)):
+        if not env_path.is_file():
+            errors.append(f"missing {label}: {env_path}")
+            continue
+        mode = stat.S_IMODE(env_path.stat().st_mode)
+        if mode != 0o600:
+            errors.append(f"{label} ({env_path}) mode is {oct(mode)}, expected 0o600")
+
+    if errors:
+        return _result("two_sided_alphaengine_paths", "fail", "; ".join(errors))
+
+    rh_vals = _parse_simple_env_file(rh_env_path)
+    br_vals = _parse_simple_env_file(br_env_path)
+
+    ae_mod = _import_alphaengine_lock(cfg.repo_root)
+    rh_resolved: dict[str, Path] = {}
+    br_resolved: dict[str, Path] = {}
+    for key in ALPHAENGINE_PATH_ENV_KEYS:
+        rv = str(rh_vals.get(key) or "").strip()
+        bv = str(br_vals.get(key) or "").strip()
+        if not rv:
+            errors.append(f"research-host.env missing explicit {key}")
+        elif not _is_literal_abs_path(rv):
+            errors.append(f"research-host.env {key} must be a literal absolute path")
+        else:
+            rh_resolved[key] = Path(rv).expanduser().resolve()
+        if not bv:
+            errors.append(f"researchdata-bridge.env missing explicit {key}")
+        elif not _is_literal_abs_path(bv):
+            errors.append(f"researchdata-bridge.env {key} must be a literal absolute path")
+        else:
+            br_resolved[key] = Path(bv).expanduser().resolve()
+
+    if not errors:
+        for key in ALPHAENGINE_PATH_ENV_KEYS:
+            if rh_resolved[key] != br_resolved[key]:
+                errors.append(
+                    f"{key} mismatch: research-host={rh_resolved[key]} vs bridge={br_resolved[key]}"
+                )
+        rh_lock = ae_mod.resolve_alphaengine_lock_file(rh_resolved["DALTON_ALPHAENGINE_CACHE_DB"])
+        br_lock = ae_mod.resolve_alphaengine_lock_file(br_resolved["DALTON_ALPHAENGINE_CACHE_DB"])
+        if rh_lock != br_lock:
+            errors.append(f".alphaengine.owner.lock path mismatch: {rh_lock} vs {br_lock}")
+
+    if errors:
+        return _result("two_sided_alphaengine_paths", "fail", "; ".join(errors))
+    return _result(
+        "two_sided_alphaengine_paths",
+        "ok",
+        f"both env files 0600; all 4 AlphaEngine asset paths and .alphaengine.owner.lock ({rh_lock}) match",
+    )
+
+
+def _check_b4_web_releases_and_live_tag(cfg: PreflightConfig) -> dict[str, str]:
+    """Verify `web/releases/current` artifacts AND parity against live `<edge_url>/version.json`."""
+    base_res = _check_web_releases_current(cfg)
+    if base_res["status"] != "ok":
+        return _result("web_releases_current_and_live_tag", "fail", base_res["detail"])
+
+    current_link = cfg.repo_root / "web" / "releases" / "current"
+    disk_ver_path = current_link.resolve() / "version.json"
+    disk_ver, disk_err = _parse_frontend_version_json(disk_ver_path)
+    if disk_err or disk_ver is None:
+        return _result("web_releases_current_and_live_tag", "fail", f"invalid disk version.json: {disk_err}")
+
+    edge_ver_url = f"{cfg.edge_url.rstrip('/')}/version.json"
+    code, live_body, err = _http_request("GET", edge_ver_url, timeout_s=5.0)
+    if err or code != 200 or not isinstance(live_body, dict):
+        return _result(
+            "web_releases_current_and_live_tag",
+            "fail",
+            f"live frontend {edge_ver_url} failed (code={code}, err={err})",
+        )
+    diffs = _diff_frontend_version_json(disk_ver, live_body, expected_label="disk_current", actual_label="live_edge")
+    if diffs:
+        return _result(
+            "web_releases_current_and_live_tag",
+            "fail",
+            f"web/releases/current/version.json disagrees with live {edge_ver_url}: {'; '.join(diffs)}",
+        )
+    build_id = str(disk_ver.get("build") or disk_ver.get("buildId") or disk_ver.get("version") or "ok")
+    return _result(
+        "web_releases_current_and_live_tag",
+        "ok",
+        f"{base_res['detail']}; matches live {edge_ver_url} (build={build_id})",
+    )
+
+
+def _check_b4_automation_migration_plan(cfg: PreflightConfig) -> dict[str, str]:
+    """Verify every row in the Batch 4 automation migration plan has `decision` in {'apply', 'skip'}."""
+    plan_path = cfg.plan_file
+    if plan_path is None:
+        return _result(
+            "automation_migration_plan",
+            "fail",
+            "missing --plan-file <reviewed_plan.json> (required for --batch4 preflight)",
+        )
+    p = plan_path.expanduser().resolve()
+    if not p.is_file():
+        return _result("automation_migration_plan", "fail", f"plan file not found: {p}")
+    try:
+        plan = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return _result("automation_migration_plan", "fail", f"invalid plan JSON ({p}): {exc}")
+    if not isinstance(plan, dict):
+        return _result("automation_migration_plan", "fail", f"plan JSON root must be an object ({p})")
+    rows = plan.get("rows")
+    if not isinstance(rows, list):
+        return _result("automation_migration_plan", "fail", f"plan JSON missing 'rows' list ({p})")
+
+    apply_cnt = 0
+    skip_cnt = 0
+    bad_rows: list[str] = []
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            bad_rows.append(f"rows[{idx}](not_object)")
+            continue
+        auto_id = str(row.get("automation_id") or f"idx_{idx}")
+        decision = row.get("decision")
+        if decision == "apply":
+            apply_cnt += 1
+        elif decision == "skip":
+            skip_cnt += 1
+        else:
+            bad_rows.append(f"{auto_id}:decision={decision!r}")
+
+    if bad_rows:
+        return _result(
+            "automation_migration_plan",
+            "fail",
+            f"unreviewed or invalid decision(s) in {p.name}: {', '.join(bad_rows[:10])} (must be 'apply' or 'skip')",
+        )
+    return _result(
+        "automation_migration_plan",
+        "ok",
+        f"{p.name}: total={len(rows)} (apply={apply_cnt}, skip={skip_cnt}, pending=0)",
+    )
+
+
+def _collect_readonly_control_env_sources(
+    cfg: PreflightConfig,
+    caps_mod: Any,
+    repo_vals: Mapping[str, str],
+    *,
+    mode: str = "batch4",
+) -> tuple[dict[str, dict[str, str]], list[str]]:
+    """Read-only scan of `launchctl getenv`, `com.dalton.*.plist`, and service process envs for control keys."""
+    scan_keys: set[str] = set(_CONTROL_SCAN_BASE_KEYS)
+    for k in repo_vals:
+        if caps_mod.is_capability_control_env_key(k):
+            scan_keys.add(k)
+    for k in getattr(caps_mod, "CAPABILITY_CONTROL_ENV_KEYS", ()):
+        scan_keys.add(str(k))
+    for cap_id in caps_mod.CapabilityId:
+        scan_keys.add(f"DALTON_CAP_{cap_id.name}")
+
+    extra_sources: dict[str, dict[str, str]] = {}
+    warnings: list[str] = []
+
+    # 1. launchctl getenv
+    lc_env: dict[str, str] = {}
+    lc_failed: list[str] = []
+    for key in sorted(scan_keys):
+        rc, out, err = _run_cmd([cfg.launchctl_bin, "getenv", key])
+        err_s = err.strip()
+        out_s = out.strip()
+        if rc != 0:
+            # Empty stdout & stderr with non-zero rc means the key is unset in launchd.
+            # Only treat missing launchctl, timeout, OS error, or non-empty stderr as a real read failure.
+            if rc in (124, 126, 127) or err_s:
+                lc_failed.append(f"{key}({err_s or f'rc={rc}'})")
+            continue
+        if out_s:
+            lc_env[key] = out_s
+    if lc_failed:
+        warnings.append(
+            f"launchctl getenv failed for {len(lc_failed)} key(s): {', '.join(lc_failed[:3])}"
+        )
+    if lc_env:
+        extra_sources["launchctl_getenv"] = lc_env
+
+    # 2. com.dalton.*.plist in plist_dir
+    if cfg.plist_dir.is_dir():
+        for pp in sorted(cfg.plist_dir.glob("com.dalton.*.plist")):
+            ev, perr = _load_plist_env_vars_strict(pp)
+            if perr is not None:
+                warnings.append(f"could not read plist {pp.name}: {perr}")
+                continue
+            if ev:
+                extra_sources[f"plist:{pp.name}"] = ev
+
+    # 3. Running process environments for bridge and research-host
+    for label in ("com.dalton.researchdata-bridge", "com.dalton.research-host"):
+        pid, state, detail = _get_service_pid_readonly(cfg, label)
+        if state == "error":
+            warnings.append(f"could not inspect launchd state for {label}: {detail}")
+            continue
+        if state in ("no_pid", "not_loaded"):
+            continue
+        assert pid is not None
+        rc, out, err = _run_cmd([cfg.ps_bin, "-wwwE", "-p", str(pid)])
+        if rc != 0 or not out.strip():
+            warnings.append(f"could not read process env for {label} (pid={pid}): {err.strip() or f'rc={rc}'}")
+            continue
+        proc_vars = _extract_proc_env_vars(out, scan_keys)
+        if label == "com.dalton.researchdata-bridge" and "DALTON_GUIDEPOINT_MCP_URL" in proc_vars:
+            proc_vars = {k: v for k, v in proc_vars.items() if k != "DALTON_GUIDEPOINT_MCP_URL"}
+        if proc_vars:
+            extra_sources[f"proc:{label}(pid={pid})"] = proc_vars
+
+    return extra_sources, warnings
+
+
+def _check_b4_pre_cutover_ingest_preview(cfg: PreflightConfig) -> dict[str, str]:
+    """Read-only zero-disk-write pre-cutover verification of `:8951` direct ingest, `:8960` forwarded ingest, and `:8960` AI Finance prepare-probe."""
+    repo_vals = _parse_simple_env_file(cfg.repo_env_file) if cfg.repo_env_file.is_file() else {}
+    rh_vals = _parse_simple_env_file(cfg.research_host_env_file) if cfg.research_host_env_file.is_file() else {}
+    br_vals = _parse_simple_env_file(cfg.bridge_env_file) if cfg.bridge_env_file.is_file() else {}
+
+    rh_admin_tok = (
+        str(rh_vals.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+        or str(repo_vals.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+    )
+    br_admin_tok = (
+        str(br_vals.get("DALTON_BRIDGE_ADMIN_TOKEN") or "").strip()
+        or str(repo_vals.get("DALTON_BRIDGE_ADMIN_TOKEN") or "").strip()
+    )
+
+    errors: list[str] = []
+    if not rh_admin_tok:
+        errors.append(f"missing DALTON_RESEARCH_ADMIN_TOKEN in {cfg.research_host_env_file}")
+    if not br_admin_tok:
+        errors.append(f"missing DALTON_BRIDGE_ADMIN_TOKEN in {cfg.bridge_env_file}")
+    if errors:
+        return _result("pre_cutover_ingest_preview", "fail", "; ".join(errors))
+
+    rh_base = cfg.research_host_url.rstrip("/")
+    br_base = cfg.bridge_url.rstrip("/")
+
+    def _read_bridge_probe_ingest_counts() -> tuple[dict[str, int] | None, str | None]:
+        code, body, err = _http_request(
+            "GET", f"{br_base}/healthz", timeout_s=5.0, in_memory_headers=True
+        )
+        if err or code != 200 or not isinstance(body, dict):
+            return None, f"GET {br_base}/healthz failed (code={code}, err={err})"
+        raw_map = body.get("legacy_forwarded_ingests_by_target")
+        if raw_map is None:
+            return {}, None
+        if not isinstance(raw_map, dict):
+            return None, f"invalid legacy_forwarded_ingests_by_target type: {type(raw_map).__name__}"
+        out_counts: dict[str, int] = {}
+        for k, v in raw_map.items():
+            if isinstance(v, dict):
+                out_counts[str(k)] = int(v.get("probe", 0) or 0)
+        return out_counts, None
+
+    before_probe_counts, before_err = _read_bridge_probe_ingest_counts()
+    if before_err is not None:
+        errors.append(before_err)
+
+    for kind, path in (("wiki", "/ingest/wiki"), ("sales-notes", "/ingest/sales-notes")):
+        code, body, err = _http_request(
+            "POST",
+            f"{rh_base}{path}",
+            headers={
+                "Authorization": f"Bearer {rh_admin_tok}",
+                "Content-Type": "application/json",
+                "X-Dalton-Ops-Controlled-Probe": "1",
+            },
+            body=_build_ingest_preview_body_bytes(kind),
+            timeout_s=10.0,
+            in_memory_headers=True,
+        )
+        if err or code != 200 or not isinstance(body, dict) or body.get("ok") is not True:
+            errors.append(f"research-host {path} dry_run preview failed (HTTP {code}, err={err}, body={body})")
+        elif body.get("status") != "preview" and body.get("dry_run") is not True:
+            errors.append(f"research-host {path} did not confirm preview/dry_run ({body})")
+
+    bridge_probe_acked: dict[str, bool] = {}
+    for kind, path in (("wiki", "/wiki/ingest"), ("sales-notes", "/sales-notes/ingest")):
+        code, body, err = _http_request(
+            "POST",
+            f"{br_base}{path}",
+            headers={
+                "Authorization": f"Bearer {br_admin_tok}",
+                "X-Dalton-Bridge-Token": br_admin_tok,
+                "Content-Type": "application/json",
+                "X-Dalton-Ops-Controlled-Probe": "1",
+            },
+            body=_build_ingest_preview_body_bytes(kind),
+            timeout_s=10.0,
+            in_memory_headers=True,
+        )
+        if err or code != 200 or not isinstance(body, dict) or body.get("ok") is not True:
+            errors.append(f"bridge {path} controlled-probe forwarding preview failed (HTTP {code}, err={err}, body={body})")
+        elif body.get("status") != "preview" and body.get("dry_run") is not True:
+            errors.append(f"bridge {path} did not confirm preview/dry_run ({body})")
+        else:
+            bridge_probe_acked[kind] = body.get("controlled_probe") is True
+
+    after_probe_counts, after_err = _read_bridge_probe_ingest_counts()
+    if after_err is not None:
+        errors.append(after_err)
+    elif before_probe_counts is not None and after_probe_counts is not None:
+        for kind in ("wiki", "sales-notes"):
+            if kind not in bridge_probe_acked:
+                continue
+            probe_delta = after_probe_counts.get(kind, 0) - before_probe_counts.get(kind, 0)
+            if not bridge_probe_acked[kind] and probe_delta < 1:
+                errors.append(
+                    f"bridge {kind} ingest preview did not provide controlled-probe attribution "
+                    f"(controlled_probe!=true and probe counter delta={probe_delta})"
+                )
+
+    # Also verify live :8960 has the non-mutating AI Finance prepare-probe endpoint loaded BEFORE downtime,
+    # so early fast-reopen rollback probes will never hit 404 against an outdated bridge process.
+    p_code, p_body, p_err = _http_request(
+        "POST",
+        f"{br_base}/internal/ai-finance/prepare-probe",
+        headers={
+            "Authorization": f"Bearer {br_admin_tok}",
+            "X-Dalton-Bridge-Token": br_admin_tok,
+            "Content-Type": "application/json",
+            "X-Dalton-Ops-Controlled-Probe": "1",
+        },
+        body=b"{}",
+        timeout_s=10.0,
+        in_memory_headers=True,
+    )
+    if p_err or p_code != 200 or not isinstance(p_body, dict) or p_body.get("ok") is not True:
+        errors.append(
+            f"bridge /internal/ai-finance/prepare-probe not ready before downtime (HTTP {p_code}, err={p_err}, body={p_body}); "
+            f"deploy updated bridge probe endpoint before starting Batch 4 cutover"
+        )
+    elif p_body.get("config_loaded") is not True:
+        errors.append(f"bridge /internal/ai-finance/prepare-probe did not confirm config_loaded=true ({p_body})")
+    elif str(p_body.get("transport_target") or "").strip() != "legacy_bridge_8960":
+        errors.append(
+            f"bridge /internal/ai-finance/prepare-probe transport_target={p_body.get('transport_target')!r} "
+            f"(expected 'legacy_bridge_8960' in pre-cutover b3b_steady)"
+        )
+
+    if errors:
+        return _result("pre_cutover_ingest_preview", "fail", "; ".join(errors))
+    return _result(
+        "pre_cutover_ingest_preview",
+        "ok",
+        "direct :8951/ingest/{wiki,sales-notes}, forwarded :8960/{wiki,sales-notes}/ingest (controlled-probe attributed), and :8960/internal/ai-finance/prepare-probe (legacy_bridge_8960) verified read-only without temp files",
+    )
+
+
+def _check_b4_cutover_mode_and_env_conflicts(cfg: PreflightConfig) -> dict[str, str]:
+    """Verify shared `.env` resolves to valid pre-cutover `b3b_steady` with zero control-key conflicts across env/launchd/plist."""
+    caps_mod, prof_mod = _import_capabilities(cfg.repo_root)
+    repo_vals = _parse_simple_env_file(cfg.repo_env_file)
+    profile = prof_mod.resolve_profile(
+        app_env=repo_vals.get("APP_ENV"),
+        dalton_profile=repo_vals.get("DALTON_PROFILE"),
+    )
+    state = caps_mod.resolve_connector_cutover_state(profile=profile, environ=repo_vals)
+
+    errors: list[str] = []
+    if state is caps_mod.ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+        errors.append("cutover_mode_conflict in repository .env (DALTON_BATCH4_CONNECTORS_ENABLED vs DALTON_BRIDGE_MCP_MODE)")
+    elif state is not caps_mod.ConnectorCutoverState.B3B_STEADY:
+        errors.append(f"expected pre-cutover state 'b3b_steady', got {state.value!r}")
+
+    extra_sources, read_failures = _collect_readonly_control_env_sources(
+        cfg,
+        caps_mod,
+        repo_vals,
+        mode="batch4",
+    )
+    for rf in read_failures:
+        errors.append(f"env scan source read failure: {rf}")
+
+    seen_conflicts: set[tuple[str, str, str]] = set()
+    svc_targets: list[tuple[str, Path | None]] = []
+    if cfg.research_host_env_file.is_file():
+        svc_targets.append(("research-host.env", cfg.research_host_env_file))
+    if cfg.bridge_env_file.is_file():
+        svc_targets.append(("researchdata-bridge.env", cfg.bridge_env_file))
+    if not svc_targets:
+        svc_targets.append(("env", None))
+
+    for idx, (svc_label, svc_path) in enumerate(svc_targets):
+        conflicts = caps_mod.find_capability_env_conflicts(
+            repo_env_file=cfg.repo_env_file,
+            service_env_file=svc_path,
+            environ={},
+            extra_sources=extra_sources if idx == 0 else None,
+            expected_bridge_env_file=cfg.bridge_env_file,
+        )
+        for c in conflicts:
+            src_name = str(c.get("source") or svc_label)
+            key_name = str(c.get("key") or "")
+            reason = str(c.get("reason") or "")
+            sig = (src_name, key_name, reason)
+            if sig in seen_conflicts:
+                continue
+            seen_conflicts.add(sig)
+            errors.append(
+                f"{src_name} {key_name}={_sanitize_diag_value(key_name, c.get('value'))} ({reason})"
+            )
+
+    if errors:
+        return _result("cutover_mode_and_env_conflicts", "fail", "; ".join(errors))
+    return _result(
+        "cutover_mode_and_env_conflicts",
+        "ok",
+        f"profile={profile.value}, cutover_state={state.value}, zero control-key conflicts (env/launchctl/plist scanned)",
+    )
+
+
 def run_preflight(mode: str, cfg: PreflightConfig, *, report_json: bool = False) -> tuple[int, list[dict[str, str]]]:
-    """Execute preflight checks for `stage-a` or `switch` mode."""
+    """Execute preflight checks for `stage-a`, `switch`, or `batch4` mode."""
     if mode == "stage-a":
         checks: list[tuple[str, Callable[[PreflightConfig], dict[str, str]]]] = [
             ("backend_admission_gate", _check_backend_admission_gate),
@@ -2509,6 +3553,16 @@ def run_preflight(mode: str, cfg: PreflightConfig, *, report_json: bool = False)
             ("two_sided_guidepoint_paths", lambda c: _check_two_sided_guidepoint_paths(c, mode="switch")),
             ("three_way_capability_parity", _check_three_way_capability_parity),
             ("env_override_scan", lambda c: _check_env_override_scan(c, mode="switch")),
+        ]
+    elif mode == "batch4":
+        checks = [
+            ("short_observation_metrics", _check_b4_short_observation_metrics),
+            ("alphaengine_owner_lock_8960", _check_b4_alphaengine_owner_lock_8960),
+            ("two_sided_alphaengine_paths", _check_b4_two_sided_alphaengine_paths),
+            ("web_releases_current_and_live_tag", _check_b4_web_releases_and_live_tag),
+            ("automation_migration_plan", _check_b4_automation_migration_plan),
+            ("cutover_mode_and_env_conflicts", _check_b4_cutover_mode_and_env_conflicts),
+            ("pre_cutover_ingest_preview", _check_b4_pre_cutover_ingest_preview),
         ]
     else:
         raise ValueError(f"Unsupported preflight mode: {mode!r}")
@@ -2747,6 +3801,13 @@ def _coerce_journal_value(raw: str) -> Any:
         return False
     if raw == "null":
         return None
+    if raw.startswith("[") and raw.endswith("]"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return parsed
+        except ValueError:
+            pass
     return raw
 
 
@@ -2784,6 +3845,23 @@ def cmd_journal_set(args: argparse.Namespace) -> int:
         if updates_map.get("completed") is True:
             print(
                 "ERROR: refusing to write target_owner and completed=true in the same operation",
+                file=sys.stderr,
+            )
+            return 1
+
+    if "alphaengine_target_owner" in updates_map:
+        ae_owner_val = str(updates_map["alphaengine_target_owner"] or "").strip()
+        ae_valid = ("legacy_bridge_8960", "research_host_8951")
+        if ae_owner_val not in ae_valid:
+            print(
+                f"ERROR: invalid alphaengine_target_owner {updates_map['alphaengine_target_owner']!r}; "
+                f"expected one of {list(ae_valid)}",
+                file=sys.stderr,
+            )
+            return 2
+        if updates_map.get("completed") is True:
+            print(
+                "ERROR: refusing to write alphaengine_target_owner and completed=true in the same operation",
                 file=sys.stderr,
             )
             return 1
@@ -2908,9 +3986,18 @@ def _atomic_swap_paths(src: Path, dst: Path) -> None:
     )
 
 
-def _write_recovery_manifest_dir(rec_dir: Path, source_commit: str) -> None:
+def _write_recovery_manifest_dir(
+    rec_dir: Path,
+    source_commit: str,
+    *,
+    extra_files: Sequence[str] = (),
+) -> None:
     files_meta: dict[str, dict[str, Any]] = {}
-    for name in RECOVERY_REQUIRED_FILES:
+    ordered_names = list(RECOVERY_REQUIRED_FILES)
+    for name in extra_files:
+        if name not in ordered_names:
+            ordered_names.append(name)
+    for name in ordered_names:
         fp = rec_dir / name
         if fp.is_symlink() or not fp.is_file():
             raise FileNotFoundError(f"missing or non-regular file for manifest: {fp}")
@@ -2934,7 +4021,11 @@ def _write_recovery_manifest_dir(rec_dir: Path, source_commit: str) -> None:
     _fsync_dir(rec_dir, strict=True)
 
 
-def _verify_recovery_manifest_dir(rec_dir: Path) -> list[str]:
+def _verify_recovery_manifest_dir(
+    rec_dir: Path,
+    *,
+    require_batch4: bool = False,
+) -> list[str]:
     manifest_path = rec_dir / "recovery-manifest.json"
     if not manifest_path.is_file():
         return [f"missing recovery-manifest.json in {rec_dir}"]
@@ -2949,16 +4040,18 @@ def _verify_recovery_manifest_dir(rec_dir: Path) -> list[str]:
         return ["recovery-manifest.json has no files entries"]
 
     errors: list[str] = []
-    required_set = set(RECOVERY_REQUIRED_FILES)
+    required_set = set(RECOVERY_BATCH4_REQUIRED_FILES if require_batch4 else RECOVERY_REQUIRED_FILES)
+    allowed_set = set(RECOVERY_REQUIRED_FILES) | set(RECOVERY_OPTIONAL_BATCH_FILES)
     manifest_keys = set(files_meta.keys())
     missing_entries = sorted(required_set - manifest_keys)
-    extra_entries = sorted(manifest_keys - required_set)
+    extra_entries = sorted(manifest_keys - allowed_set)
     if missing_entries:
         errors.append(f"manifest missing required file entry(ies): {', '.join(missing_entries)}")
     if extra_entries:
         errors.append(f"manifest contains unexpected file entry(ies): {', '.join(extra_entries)}")
 
-    for name in RECOVERY_REQUIRED_FILES:
+    check_names = list(dict.fromkeys([*required_set, *sorted(manifest_keys & allowed_set)]))
+    for name in check_names:
         info = files_meta.get(name)
         if not isinstance(info, dict):
             if name not in missing_entries:
@@ -2988,6 +4081,7 @@ def publish_recovery_bin_atomic(
     src_dir: Path,
     gp_lock_src: Path,
     source_commit: str,
+    ae_lock_src: Path | None = None,
 ) -> Path:
     """Atomically stage, fsync, verify, and publish `<repo>/var/dalton/cutover-snapshots/recovery-bin`.
 
@@ -3014,6 +4108,16 @@ def publish_recovery_bin_atomic(
     for name, (sp, _mode) in src_map.items():
         if not sp.is_file():
             raise FileNotFoundError(f"missing required recovery file ({name}): {sp}")
+
+    extra_names: list[str] = []
+    b4_rb_src = src_dir / "rollback_batch4_connectors.sh"
+    if b4_rb_src.is_file():
+        src_map["rollback_batch4_connectors.sh"] = (b4_rb_src, 0o700)
+        extra_names.append("rollback_batch4_connectors.sh")
+    eff_ae_src = ae_lock_src if ae_lock_src is not None else (gp_lock_src.parent / "alphaengine_lock.py")
+    if eff_ae_src.is_file():
+        src_map["alphaengine_lock.py"] = (eff_ae_src, 0o600)
+        extra_names.append("alphaengine_lock.py")
 
     new_rel_dir = Path(tempfile.mkdtemp(prefix=".recovery-bin.rel.", dir=str(snapshots_root)))
     tmp_link = snapshots_root / f".recovery-bin.link.{os.getpid()}.{secrets.token_hex(4)}"
@@ -3045,7 +4149,7 @@ def publish_recovery_bin_atomic(
                 raise
             os.chmod(dst, mode)
 
-        _write_recovery_manifest_dir(new_rel_dir, source_commit)
+        _write_recovery_manifest_dir(new_rel_dir, source_commit, extra_files=extra_names)
         verify_errors = _verify_recovery_manifest_dir(new_rel_dir)
         if verify_errors:
             raise RuntimeError("staged recovery-bin failed manifest verification: " + "; ".join(verify_errors))
@@ -3155,12 +4259,18 @@ def cmd_recovery_publish(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo).expanduser().resolve() if args.repo else _default_repo_root()
     src_dir = Path(args.src_dir).expanduser().resolve()
     gp_lock_src = Path(args.gp_lock_src).expanduser().resolve()
+    ae_lock_src = (
+        Path(args.ae_lock_src).expanduser().resolve()
+        if getattr(args, "ae_lock_src", None)
+        else None
+    )
     try:
         publish_recovery_bin_atomic(
             repo_root=repo_root,
             src_dir=src_dir,
             gp_lock_src=gp_lock_src,
             source_commit=str(args.source_commit or "unknown"),
+            ae_lock_src=ae_lock_src,
         )
     except Exception as exc:
         print(f"ERROR: atomic recovery-bin publish failed: {exc}", file=sys.stderr)
@@ -3191,7 +4301,10 @@ def cmd_manifest_write(args: argparse.Namespace) -> int:
 
 def cmd_manifest_verify(args: argparse.Namespace) -> int:
     rec_dir = Path(args.recovery_dir).expanduser().resolve()
-    errors = _verify_recovery_manifest_dir(rec_dir)
+    errors = _verify_recovery_manifest_dir(
+        rec_dir,
+        require_batch4=bool(getattr(args, "require_batch4", False)),
+    )
     if errors:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
@@ -3514,7 +4627,25 @@ def _build_preflight_parser() -> argparse.ArgumentParser:
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--stage-a", action="store_true", help="Run Stage A preflight checks")
     mode.add_argument("--switch", action="store_true", help="Run Stage B switch preflight checks")
+    mode.add_argument("--batch4", action="store_true", help="Run Batch 4 cutover read-only preflight checks")
     p.add_argument("--report-json", action="store_true", help="Run all checks and emit JSON report")
+    p.add_argument("--edge-url", default="http://127.0.0.1:8088", help="Live frontend edge URL for /version.json check")
+    p.add_argument(
+        "--short-observation-file",
+        default=None,
+        help="Override short_observation_metrics.json path for --batch4",
+    )
+    p.add_argument(
+        "--plan-file",
+        default=None,
+        help="Reviewed Batch 4 automation migration plan JSON path for --batch4",
+    )
+    p.add_argument(
+        "--min-effective-obs-seconds",
+        type=float,
+        default=DEFAULT_SHORT_OBS_MIN_EFFECTIVE_SECONDS,
+        help="Minimum effective observation duration in seconds for --batch4 (default: 259200 = 3 workdays)",
+    )
     p.add_argument(
         "--expect-admission",
         choices=("any", "paused", "open"),
@@ -3689,8 +4820,9 @@ def _resolve_snapshot_sources(
     proxy_plist = eff_plist_dir / "com.dalton.guidepoint-mcp-proxy.plist"
     bridge_plist = eff_plist_dir / "com.dalton.researchdata-bridge.plist"
     rh_plist = eff_plist_dir / "com.dalton.research-host.plist"
+    host_task_daemon_plist = eff_plist_dir / "com.dalton.host-task-daemon.plist"
 
-    # Reuse preflight's legacy proxy path resolver (including guidepoint_mcp.env overrides)
+    # Reuse preflight's path resolvers (including research-host plist when proxy plist is retired)
     # whenever tokens_file or guidepoint_env is not explicitly overridden.
     eff_gp_env: Path
     eff_tokens: Path
@@ -3701,6 +4833,7 @@ def _resolve_snapshot_sources(
         bse_mod = _import_bridge_subprocess_env(repo_abs)
         gl_mod = _import_guidepoint_lock(repo_abs)
         bridge_vals = _parse_simple_env_file(eff_bridge_env)
+        rh_vals = _parse_simple_env_file(eff_rh_env)
         resolved_proxy = bse_mod.resolve_legacy_proxy_effective_paths(
             repo_root=repo_abs,
             home_dir=home_abs,
@@ -3709,10 +4842,19 @@ def _resolve_snapshot_sources(
             guidepoint_env_path=guidepoint_env,
         )
         eff_proxy_env = dict(resolved_proxy.get("effective_env") or {"HOME": str(home_abs)})
+        if not proxy_plist.is_file() and rh_plist.is_file():
+            rh_plist_ev, _rh_err = _load_plist_env_vars_strict(rh_plist)
+            if rh_plist_ev:
+                for k in ("GUIDEPOINT_TOKENS_FILE", "DALTON_GUIDEPOINT_TOKENS_FILE", "DALTON_RESEARCH_HOME", "GUIDEPOINT_ENV_FILE"):
+                    if rh_plist_ev.get(k):
+                        eff_proxy_env[k] = rh_plist_ev[k]
+            for k in ("GUIDEPOINT_TOKENS_FILE", "DALTON_GUIDEPOINT_TOKENS_FILE", "DALTON_RESEARCH_HOME", "GUIDEPOINT_ENV_FILE"):
+                if rh_vals.get(k) and k not in eff_proxy_env:
+                    eff_proxy_env[k] = rh_vals[k]
         eff_gp_env = (
             guidepoint_env.expanduser().resolve()
             if guidepoint_env is not None
-            else Path(str(resolved_proxy["guidepoint_env_file"])).expanduser().resolve()
+            else Path(str(eff_proxy_env.get("GUIDEPOINT_ENV_FILE") or resolved_proxy["guidepoint_env_file"])).expanduser().resolve()
         )
         eff_tokens = (
             tokens_file.expanduser().resolve()
@@ -3734,13 +4876,16 @@ def _resolve_snapshot_sources(
         "plist_proxy": proxy_plist,
         "plist_bridge": bridge_plist,
         "plist_research_host": rh_plist,
+        "plist_host_task_daemon": host_task_daemon_plist,
         "guidepoint_tokens": eff_tokens,
         "handoff_journal": eff_journal,
         "web_releases_current": eff_web_cur,
     }
 
 
-def _snapshot_entry_rel_path(key: str) -> str:
+def _snapshot_entry_rel_path(key: str, *, snapshot_stage: str | None = None) -> str:
+    if key == "handoff_journal" and snapshot_stage in ("b4_pre", "b5_pre"):
+        return "files/pre_handoff_journal.json"
     mapping = {
         "repo_env": "files/repo.env",
         "bridge_env": "files/researchdata-bridge.env",
@@ -3749,6 +4894,7 @@ def _snapshot_entry_rel_path(key: str) -> str:
         "plist_proxy": "files/plists/com.dalton.guidepoint-mcp-proxy.plist",
         "plist_bridge": "files/plists/com.dalton.researchdata-bridge.plist",
         "plist_research_host": "files/plists/com.dalton.research-host.plist",
+        "plist_host_task_daemon": "files/plists/com.dalton.host-task-daemon.plist",
         "guidepoint_tokens": "files/guidepoint_mcp_tokens.json",
         "handoff_journal": "files/handoff-journal.json",
     }
@@ -3895,7 +5041,11 @@ def _verify_snapshot_frontend_target(
     return errors
 
 
-def verify_cutover_snapshot(snapshot_dir: Path | str) -> list[str]:
+def verify_cutover_snapshot(
+    snapshot_dir: Path | str,
+    *,
+    expected_stage: str | None = None,
+) -> list[str]:
     """Verify a cutover snapshot directory against its `snapshot-manifest.json` SHA-256 list."""
     snap_path = Path(snapshot_dir).expanduser().resolve()
     if not snap_path.is_dir():
@@ -3913,6 +5063,18 @@ def verify_cutover_snapshot(snapshot_dir: Path | str) -> list[str]:
     if not isinstance(entries, dict) or not entries:
         return [f"{SNAPSHOT_MANIFEST_NAME} has no file entries"]
 
+    errors: list[str] = []
+    manifest_stage = str(manifest.get("snapshot_stage") or "").strip() or None
+    clean_expected = str(expected_stage or "").strip() or None
+    if clean_expected is not None:
+        if clean_expected not in VALID_SNAPSHOT_STAGES:
+            return [f"unsupported expected_stage: {clean_expected!r}"]
+        if manifest_stage != clean_expected:
+            errors.append(
+                f"snapshot_stage mismatch: expected={clean_expected!r} actual={manifest_stage!r}"
+            )
+    eff_stage = clean_expected or manifest_stage
+
     required_keys = {
         "repo_env",
         "plist_proxy",
@@ -3921,10 +5083,53 @@ def verify_cutover_snapshot(snapshot_dir: Path | str) -> list[str]:
         "guidepoint_tokens",
         "handoff_journal",
     }
+    if eff_stage == "b5_pre":
+        required_keys.add("plist_host_task_daemon")
+
+    if eff_stage in ("b4_pre", "b5_pre"):
+        mandatory_existing: tuple[str, ...] = (
+            "repo_env",
+            "plist_bridge",
+            "plist_research_host",
+            "guidepoint_tokens",
+            "handoff_journal",
+        )
+        mandatory_absent: tuple[str, ...] = (
+            ("plist_proxy", "plist_host_task_daemon")
+            if eff_stage == "b5_pre"
+            else ("plist_proxy",)
+        )
+    else:
+        mandatory_existing = SNAPSHOT_MANDATORY_EXISTING_KEYS
+        mandatory_absent = ()
+
     missing_keys = sorted(required_keys - set(entries.keys()))
-    errors: list[str] = []
     if missing_keys:
         errors.append(f"manifest missing required key(s): {', '.join(missing_keys)}")
+
+    if eff_stage in ("b4_pre", "b5_pre"):
+        hj_info = entries.get("handoff_journal")
+        if isinstance(hj_info, dict):
+            if str(hj_info.get("rel_path") or "") != "files/pre_handoff_journal.json":
+                errors.append(
+                    f"stage {eff_stage} requires handoff_journal rel_path='files/pre_handoff_journal.json', "
+                    f"got {hj_info.get('rel_path')!r}"
+                )
+            if hj_info.get("archive_only") is not True:
+                errors.append(
+                    f"stage {eff_stage} requires handoff_journal archive_only=true, "
+                    f"got {hj_info.get('archive_only')!r}"
+                )
+            if hj_info.get("existed") is not True:
+                errors.append(
+                    f"stage {eff_stage} requires handoff_journal existed=true (pre_handoff_journal.json archive mandatory)"
+                )
+        if eff_stage == "b5_pre":
+            bm = str(manifest.get("bridge_mcp_mode") or "").strip().lower()
+            if bm not in ("forward_migrated", "discord_only"):
+                errors.append(
+                    f"stage b5_pre requires bridge_mcp_mode in ('forward_migrated', 'discord_only'), got {bm!r}"
+                )
 
     for key, info in entries.items():
         if not isinstance(info, dict):
@@ -3940,11 +5145,13 @@ def verify_cutover_snapshot(snapshot_dir: Path | str) -> list[str]:
             continue
         fp = snap_path / rel
         if not existed:
-            if key in SNAPSHOT_MANDATORY_EXISTING_KEYS:
+            if key in mandatory_existing:
                 errors.append(f"mandatory rollback file {key} marked existed=false in manifest")
             if fp.exists() or fp.is_symlink():
                 errors.append(f"entry {key} marked existed=false but file present: {rel}")
             continue
+        if key in mandatory_absent:
+            errors.append(f"stage {eff_stage} requires {key} existed=false in manifest, got existed=true")
         if fp.is_symlink() or not fp.is_file():
             errors.append(f"missing or non-regular snapshot file for {key}: {rel}")
             continue
@@ -3959,6 +5166,13 @@ def verify_cutover_snapshot(snapshot_dir: Path | str) -> list[str]:
         actual_sha = _sha256_file(fp)
         if actual_sha != expected_sha:
             errors.append(f"sha256 mismatch for {key}: expected={expected_sha[:12]} actual={actual_sha[:12]}")
+        if key == "handoff_journal" and eff_stage in ("b4_pre", "b5_pre"):
+            try:
+                hj_parsed = json.loads(fp.read_text(encoding="utf-8"))
+                if not isinstance(hj_parsed, dict):
+                    errors.append(f"archived {rel} must be a JSON object")
+            except Exception as exc:
+                errors.append(f"archived {rel} is not valid JSON: {exc}")
 
     web_info = manifest.get("web_releases_current")
     if not isinstance(web_info, dict):
@@ -4016,6 +5230,7 @@ def create_cutover_snapshot(
     home_dir: Path,
     out_dir: Path | None = None,
     label: str = "",
+    snapshot_stage: str | None = None,
     plist_dir: Path | None = None,
     repo_env: Path | None = None,
     bridge_env: Path | None = None,
@@ -4031,6 +5246,9 @@ def create_cutover_snapshot(
     clean_label = str(label or "").strip()
     if clean_label and not _SNAPSHOT_LABEL_RE.fullmatch(clean_label):
         raise ValueError(f"invalid snapshot label: {clean_label!r}")
+    clean_stage = str(snapshot_stage or "").strip() or None
+    if clean_stage is not None and clean_stage not in VALID_SNAPSHOT_STAGES:
+        raise ValueError(f"invalid snapshot_stage: {clean_stage!r} (expected one of {sorted(VALID_SNAPSHOT_STAGES)})")
 
     snapshots_root = repo_abs / "var" / "dalton" / "cutover-snapshots"
     now_utc = datetime.now(timezone.utc)
@@ -4067,8 +5285,25 @@ def create_cutover_snapshot(
         web_releases_current=web_releases_current,
     )
 
+    if clean_stage in ("b4_pre", "b5_pre"):
+        mandatory_existing: tuple[str, ...] = (
+            "repo_env",
+            "plist_bridge",
+            "plist_research_host",
+            "guidepoint_tokens",
+            "handoff_journal",
+        )
+        mandatory_absent: tuple[str, ...] = (
+            ("plist_proxy", "plist_host_task_daemon")
+            if clean_stage == "b5_pre"
+            else ("plist_proxy",)
+        )
+    else:
+        mandatory_existing = SNAPSHOT_MANDATORY_EXISTING_KEYS
+        mandatory_absent = ()
+
     missing_mandatory: list[str] = []
-    for req_key in SNAPSHOT_MANDATORY_EXISTING_KEYS:
+    for req_key in mandatory_existing:
         req_path = sources[req_key]
         if not req_path.is_file():
             missing_mandatory.append(f"{req_key} ({req_path})")
@@ -4076,6 +5311,23 @@ def create_cutover_snapshot(
         raise FileNotFoundError(
             "refusing to publish incomplete snapshot; missing mandatory file(s): "
             + ", ".join(missing_mandatory)
+        )
+    if clean_stage in ("b4_pre", "b5_pre"):
+        hj_data, hj_err = _read_journal_strict(sources["handoff_journal"])
+        if hj_err is not None or hj_data is None:
+            raise ValueError(
+                f"refusing to publish {clean_stage} snapshot with invalid handoff-journal.json "
+                f"({sources['handoff_journal']}): {hj_err or 'missing'}"
+            )
+    unexpected_present: list[str] = []
+    for abs_key in mandatory_absent:
+        abs_path = sources[abs_key]
+        if abs_path.exists() or abs_path.is_symlink():
+            unexpected_present.append(f"{abs_key} ({abs_path})")
+    if unexpected_present:
+        raise ValueError(
+            f"refusing to publish {clean_stage} snapshot; expected absent file(s) present: "
+            + ", ".join(unexpected_present)
         )
     tok_ok, _tok_ts, tok_reason = _inspect_guidepoint_tokens_file(sources["guidepoint_tokens"])
     if not tok_ok:
@@ -4096,7 +5348,7 @@ def create_cutover_snapshot(
         os.chmod(files_dir, 0o700)
         os.chmod(plists_dir, 0o700)
 
-        file_keys = (
+        file_keys_list: list[str] = [
             "repo_env",
             "bridge_env",
             "research_host_env",
@@ -4106,11 +5358,15 @@ def create_cutover_snapshot(
             "plist_research_host",
             "guidepoint_tokens",
             "handoff_journal",
-        )
+        ]
+        if clean_stage == "b5_pre":
+            file_keys_list.insert(file_keys_list.index("plist_research_host") + 1, "plist_host_task_daemon")
+
         files_meta: dict[str, dict[str, Any]] = {}
-        for key in file_keys:
+        for key in file_keys_list:
             src = sources[key]
-            rel = _snapshot_entry_rel_path(key)
+            rel = _snapshot_entry_rel_path(key, snapshot_stage=clean_stage)
+            archive_only = key == "handoff_journal" and clean_stage in ("b4_pre", "b5_pre")
             if src.is_file():
                 raw = src.read_bytes()
                 st_src = src.stat()
@@ -4135,7 +5391,7 @@ def create_cutover_snapshot(
                             pass
                     raise
                 os.chmod(dst, 0o600)
-                files_meta[key] = {
+                entry_meta: dict[str, Any] = {
                     "rel_path": rel,
                     "source_path": str(src),
                     "existed": True,
@@ -4144,8 +5400,11 @@ def create_cutover_snapshot(
                     "size": len(raw),
                     "sha256": _sha256_file(dst),
                 }
+                if archive_only:
+                    entry_meta["archive_only"] = True
+                files_meta[key] = entry_meta
             else:
-                files_meta[key] = {
+                entry_meta = {
                     "rel_path": rel,
                     "source_path": str(src),
                     "existed": False,
@@ -4154,6 +5413,9 @@ def create_cutover_snapshot(
                     "size": 0,
                     "sha256": None,
                 }
+                if archive_only:
+                    entry_meta["archive_only"] = True
+                files_meta[key] = entry_meta
 
         web_cur = sources["web_releases_current"]
         web_meta: dict[str, Any] = {
@@ -4221,6 +5483,13 @@ def create_cutover_snapshot(
             "files": files_meta,
             "web_releases_current": web_meta,
         }
+        if clean_stage is not None:
+            manifest["snapshot_stage"] = clean_stage
+        if clean_stage == "b5_pre":
+            repo_env_vals = _parse_simple_env_file(sources["repo_env"])
+            manifest["bridge_mcp_mode"] = str(
+                repo_env_vals.get("DALTON_BRIDGE_MCP_MODE") or "forward_migrated"
+            ).strip().lower()
         manifest_path = tmp_dir / SNAPSHOT_MANIFEST_NAME
         _atomic_write_text(
             manifest_path,
@@ -4234,7 +5503,7 @@ def create_cutover_snapshot(
         _fsync_dir(tmp_dir, strict=True)
 
         # Verify hash manifest BEFORE publishing
-        pre_errs = verify_cutover_snapshot(tmp_dir)
+        pre_errs = verify_cutover_snapshot(tmp_dir, expected_stage=clean_stage)
         if pre_errs:
             raise RuntimeError("snapshot verification failed before rename: " + "; ".join(pre_errs))
 
@@ -4243,7 +5512,7 @@ def create_cutover_snapshot(
         _fsync_dir(parent_dir, strict=True)
 
         # Post-rename verification on final path
-        post_errs = verify_cutover_snapshot(final_dir)
+        post_errs = verify_cutover_snapshot(final_dir, expected_stage=clean_stage)
         if post_errs:
             raise RuntimeError("snapshot verification failed after rename: " + "; ".join(post_errs))
         return final_dir, manifest
@@ -4286,13 +5555,17 @@ def _inspect_guidepoint_tokens_file(
         return True, None, "no_timestamp"
 
 
-def find_latest_cutover_snapshot(repo_root: Path) -> tuple[Path | None, str | None]:
+def find_latest_cutover_snapshot(
+    repo_root: Path,
+    *,
+    allowed_stages: set[str | None] | None = None,
+) -> tuple[Path | None, str | None]:
     """Locate the newest valid cutover snapshot under `<repo>/var/dalton/cutover-snapshots/`."""
     snapshots_root = repo_root.expanduser().resolve() / "var" / "dalton" / "cutover-snapshots"
     if not snapshots_root.is_dir():
         return None, f"snapshots directory does not exist: {snapshots_root}"
 
-    candidates: list[tuple[str, str, Path]] = []
+    candidates: list[tuple[str, str, Path, str | None]] = []
     for entry in snapshots_root.iterdir():
         if entry.name.startswith(".") or entry.name in SNAPSHOT_RESERVED_DIRS:
             continue
@@ -4302,21 +5575,32 @@ def find_latest_cutover_snapshot(repo_root: Path) -> tuple[Path | None, str | No
         if not m_path.is_file():
             continue
         created_at = ""
+        snap_stage: str | None = None
         try:
             data = json.loads(m_path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 created_at = str(data.get("created_at") or "")
+                raw_st = str(data.get("snapshot_stage") or "").strip()
+                snap_stage = raw_st or None
         except Exception:
             created_at = ""
-        candidates.append((created_at, entry.name, entry))
+            snap_stage = None
+        if allowed_stages is not None and snap_stage not in allowed_stages:
+            continue
+        candidates.append((created_at, entry.name, entry, snap_stage))
 
     if not candidates:
-        return None, f"no valid cutover snapshots found under {snapshots_root}"
+        stage_hint = (
+            f" matching stages {sorted('none' if s is None else s for s in allowed_stages)}"
+            if allowed_stages is not None
+            else ""
+        )
+        return None, f"no valid cutover snapshots{stage_hint} found under {snapshots_root}"
 
     candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
     failures: list[str] = []
-    for _created_at, _name, cand in candidates:
-        errs = verify_cutover_snapshot(cand)
+    for _created_at, _name, cand, snap_stage in candidates:
+        errs = verify_cutover_snapshot(cand, expected_stage=snap_stage)
         if not errs:
             return cand, None
         failures.append(f"{cand.name}: {'; '.join(errs)}")
@@ -4330,21 +5614,27 @@ def restore_cutover_snapshot(
     snapshot_dir: Path | str,
     *,
     dry_run: bool = False,
+    expected_stage: str | None = None,
+    preserve_live_journal: bool | None = None,
 ) -> list[str]:
-    """Atomically restore config/plists/journal/web release from a verified snapshot.
+    """Atomically restore config/plists/web release from a verified snapshot.
 
     Preserves newer valid `guidepoint_mcp_tokens.json` on disk (comparing `obtained_at`,
     falling back to mtime) so rotated refresh tokens are never overwritten; only restores
     the snapshot token file when the live file is missing, corrupted, or strictly older.
+    For Batch 4+ snapshots (or entries marked `archive_only: true` / when
+    `preserve_live_journal=True`), leaves the live `handoff-journal.json` untouched so
+    active rollback progress survives mid-restore interruptions.
     Fails closed if the snapshot's `web/releases/current` target release directory is missing.
     """
     snap_path = Path(snapshot_dir).expanduser().resolve()
-    errs = verify_cutover_snapshot(snap_path)
+    errs = verify_cutover_snapshot(snap_path, expected_stage=expected_stage)
     if errs:
         raise RuntimeError(f"refusing to restore invalid snapshot {snap_path}: " + "; ".join(errs))
 
     manifest = json.loads((snap_path / SNAPSHOT_MANIFEST_NAME).read_text(encoding="utf-8"))
     files_meta: dict[str, dict[str, Any]] = manifest["files"]
+    manifest_stage = str(manifest.get("snapshot_stage") or "").strip() or None
     actions: list[str] = []
 
     restore_order = (
@@ -4355,6 +5645,7 @@ def restore_cutover_snapshot(
         "plist_proxy",
         "plist_bridge",
         "plist_research_host",
+        "plist_host_task_daemon",
         "guidepoint_tokens",
         "handoff_journal",
     )
@@ -4366,6 +5657,18 @@ def restore_cutover_snapshot(
         info = files_meta[key]
         target = Path(str(info["source_path"])).expanduser()
         existed = bool(info["existed"])
+        if key == "handoff_journal" or info.get("archive_only") is True:
+            should_preserve = (
+                preserve_live_journal is True
+                or info.get("archive_only") is True
+                or manifest_stage in ("b4_pre", "b5_pre")
+                or str(info.get("rel_path") or "") == "files/pre_handoff_journal.json"
+            )
+            if should_preserve:
+                actions.append(
+                    f"keep-live {key}: {target} (archive_only; preserving live handoff-journal.json)"
+                )
+                continue
         if key == "guidepoint_tokens":
             live_ok, live_ts, live_src = _inspect_guidepoint_tokens_file(target)
             snap_fp = snap_path / str(info["rel_path"])
@@ -4466,6 +5769,7 @@ def cmd_snapshot_create(args: argparse.Namespace) -> int:
             home_dir=home_dir,
             out_dir=Path(args.out_dir) if args.out_dir else None,
             label=str(args.label or ""),
+            snapshot_stage=str(getattr(args, "stage", None) or "").strip() or None,
             plist_dir=Path(args.plist_dir) if args.plist_dir else None,
             repo_env=Path(args.repo_env) if args.repo_env else None,
             bridge_env=Path(args.bridge_env) if args.bridge_env else None,
@@ -4487,6 +5791,8 @@ def cmd_snapshot_create(args: argparse.Namespace) -> int:
     saved = [k for k, v in manifest["files"].items() if v.get("existed")]
     absent = [k for k, v in manifest["files"].items() if not v.get("existed")]
     print(f"SNAPSHOT_OK: {final_dir}")
+    if manifest.get("snapshot_stage"):
+        print(f"  snapshot_stage: {manifest['snapshot_stage']}")
     print(f"  saved_files ({len(saved)}): {', '.join(saved) if saved else 'none'}")
     print(f"  absent_files ({len(absent)}): {', '.join(absent) if absent else 'none'}")
     web_info = manifest.get("web_releases_current") or {}
@@ -4499,7 +5805,8 @@ def cmd_snapshot_create(args: argparse.Namespace) -> int:
 
 
 def cmd_snapshot_verify(args: argparse.Namespace) -> int:
-    errs = verify_cutover_snapshot(Path(args.snapshot_dir))
+    expected_stage = str(getattr(args, "stage", None) or "").strip() or None
+    errs = verify_cutover_snapshot(Path(args.snapshot_dir), expected_stage=expected_stage)
     if errs:
         for e in errs:
             print(f"ERROR: {e}", file=sys.stderr)
@@ -4515,7 +5822,11 @@ def cmd_snapshot_verify(args: argparse.Namespace) -> int:
 
 def cmd_snapshot_latest(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo).expanduser().resolve() if args.repo else _default_repo_root()
-    latest, err = find_latest_cutover_snapshot(repo_root)
+    raw_allowed = getattr(args, "allowed_stages", None)
+    allowed_stages: set[str | None] | None = None
+    if raw_allowed:
+        allowed_stages = {None if str(s).strip().lower() == "none" else str(s).strip() for s in raw_allowed}
+    latest, err = find_latest_cutover_snapshot(repo_root, allowed_stages=allowed_stages)
     if err or latest is None:
         print(f"ERROR: {err}", file=sys.stderr)
         return 1
@@ -4524,10 +5835,14 @@ def cmd_snapshot_latest(args: argparse.Namespace) -> int:
 
 
 def cmd_snapshot_restore(args: argparse.Namespace) -> int:
+    expected_stage = str(getattr(args, "stage", None) or "").strip() or None
+    preserve_live = True if getattr(args, "preserve_live_journal", False) else None
     try:
         actions = restore_cutover_snapshot(
             Path(args.snapshot_dir),
             dry_run=bool(args.dry_run),
+            expected_stage=expected_stage,
+            preserve_live_journal=preserve_live,
         )
     except Exception as exc:
         print(f"ERROR: snapshot restore failed: {exc}", file=sys.stderr)
@@ -4638,6 +5953,37 @@ def cmd_gate_verify(args: argparse.Namespace) -> int:
     def _docker_runner(d_args: list[str], timeout_s: float) -> tuple[int, str, str]:
         return _run_cmd([docker_bin, *d_args], timeout_s=timeout_s)
 
+    allow_container_env_fb = bool(getattr(args, "fallback_container_env", False))
+    container_tok_fetched = False
+    container_tok_cached: str = ""
+
+    def _fetch_container_service_token_in_memory() -> str:
+        nonlocal container_tok_fetched, container_tok_cached
+        if container_tok_fetched:
+            return container_tok_cached
+        container_tok_fetched = True
+        if not allow_container_env_fb or not str(args.container_name or "").strip():
+            return ""
+        # Query live container environment strictly in memory (never logged or written to disk).
+        rc_i, out_i, _ = _docker_runner(
+            ["inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", str(args.container_name)],
+            5.0,
+        )
+        if rc_i == 0 and out_i:
+            for line in out_i.splitlines():
+                if line.startswith("INTERNAL_SERVICE_TOKEN="):
+                    val = line.split("=", 1)[1].strip()
+                    if val:
+                        container_tok_cached = val
+                        return container_tok_cached
+        rc_e, out_e, _ = _docker_runner(
+            ["exec", str(args.container_name), "printenv", "INTERNAL_SERVICE_TOKEN"],
+            5.0,
+        )
+        if rc_e == 0 and out_e.strip():
+            container_tok_cached = out_e.strip().splitlines()[0].strip()
+        return container_tok_cached
+
     saw_unauthorized = False
 
     def _http_requester(
@@ -4660,9 +6006,11 @@ def cmd_gate_verify(args: argparse.Namespace) -> int:
         if code == 401:
             attempt_saw_401 = True
             primary_tok = str(headers.get("X-Service-Token") or "").strip()
+            tried_toks: set[str] = {primary_tok}
             for fb_tok in fallback_svc_toks:
-                if fb_tok == primary_tok:
+                if fb_tok in tried_toks:
                     continue
+                tried_toks.add(fb_tok)
                 fb_headers = dict(headers)
                 fb_headers["X-Service-Token"] = fb_tok
                 code, parsed, err = _http_request(
@@ -4676,6 +6024,20 @@ def cmd_gate_verify(args: argparse.Namespace) -> int:
                     if code is not None:
                         attempt_saw_401 = False
                     break
+            if attempt_saw_401 and allow_container_env_fb:
+                c_tok = _fetch_container_service_token_in_memory()
+                if c_tok and c_tok not in tried_toks:
+                    c_headers = dict(headers)
+                    c_headers["X-Service-Token"] = c_tok
+                    code, parsed, err = _http_request(
+                        method,
+                        url,
+                        headers=c_headers,
+                        body=body,
+                        timeout_s=timeout_s,
+                    )
+                    if code != 401 and code is not None:
+                        attempt_saw_401 = False
         if attempt_saw_401:
             saw_unauthorized = True
         return code, (parsed if isinstance(parsed, dict) else None), (err or "")
@@ -4941,6 +6303,63 @@ def _run_probe_with_retries(
         if attempt < attempts and retry_delay > 0:
             time.sleep(retry_delay)
     return {"probe": name, "status": "fail", "detail": last_detail}
+
+
+def build_wiki_ingest_preview_payload(*, nonce: str | None = None) -> dict[str, Any]:
+    """Build a valid non-writing `dry_run=true` preview payload accepted by `WikiStore._ingest_sync`."""
+    tag = (str(nonce).strip() if nonce else "") or secrets.token_hex(8)
+    return {
+        "target_type": "company",
+        "target": "ops-probe",
+        "content_type": "note",
+        "date": "2026-01-01",
+        "content": f"Dalton controlled ops wiki preview probe (dry_run only, nonce={tag}).",
+        "dry_run": True,
+    }
+
+
+def build_sales_notes_ingest_preview_payload(*, nonce: str | None = None) -> dict[str, Any]:
+    """Build a valid non-writing `dry_run=true` preview payload accepted by `SalesNotesStore._ingest_sales_note_sync`."""
+    tag = (str(nonce).strip() if nonce else "") or secrets.token_hex(8)
+    return {
+        "institution": "DaltonOpsProbe",
+        "title": "Controlled Ops Preview Probe",
+        "date": "2026-01-01",
+        "content": f"Dalton controlled ops sales-note preview probe (dry_run only, nonce={tag}).",
+        "dry_run": True,
+    }
+
+
+def build_ai_finance_prepare_probe_payload(*, avoid_owner_id: str | None = None) -> dict[str, Any]:
+    """Build a valid-schema, non-mutating probe payload for `POST /internal/ai-finance/prepare`.
+
+    Uses a sentinel non-owner UUID so a healthy configured service validates admin auth,
+    request schema, and configured owner before returning HTTP 409 `owner_mismatch` without
+    mutating any batch files on disk.
+    """
+    sentinel = "00000000-0000-4000-8000-000000000000"
+    if avoid_owner_id and str(avoid_owner_id).strip().lower() == sentinel:
+        sentinel = "00000000-0000-4000-8000-000000000001"
+    now_hkt = datetime.now(ZoneInfo("Asia/Hong_Kong")).replace(microsecond=0).isoformat()
+    return {
+        "automation_execution_id": sentinel,
+        "scheduled_at": now_hkt,
+        "started_at": now_hkt,
+        "owner_user_id": sentinel,
+        "user_id": sentinel,
+        "workspace_id": sentinel,
+        "thread_id": sentinel,
+        "profile": "ai-finance-daily",
+    }
+
+
+def _build_ingest_preview_body_bytes(kind: str) -> bytes:
+    payload = (
+        build_wiki_ingest_preview_payload()
+        if kind == "wiki"
+        else build_sales_notes_ingest_preview_payload()
+    )
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
 def cmd_probe_services(args: argparse.Namespace) -> int:
@@ -5210,6 +6629,296 @@ def cmd_probe_services(args: argparse.Namespace) -> int:
         if not args.skip_backend:
             probes.append(("backend_health", _probe_backend_health))
 
+    if args.target in ("batch4", "b3b-steady"):
+        rh_admin_tok = (
+            str(rh_vals.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+            or str(repo_vals.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+        )
+        bridge_admin_tok = (
+            str(bridge_vals.get("DALTON_BRIDGE_ADMIN_TOKEN") or "").strip()
+            or str(repo_vals.get("DALTON_BRIDGE_ADMIN_TOKEN") or "").strip()
+        )
+
+        def _probe_rh_b4_healthz() -> tuple[bool, str]:
+            code, body, err = _http_request("GET", f"{rh_base}/healthz", timeout_s=timeout_s)
+            if err or code != 200 or not isinstance(body, dict):
+                return False, f"GET {rh_base}/healthz -> {code} ({err or 'bad response'})"
+            if body.get("ok") is not True or body.get("draining") is True:
+                return False, f"research-host /healthz ok={body.get('ok')!r} draining={body.get('draining')!r}"
+            pb = body.get("probes") if isinstance(body.get("probes"), dict) else {}
+            gp = pb.get("guidepoint") if isinstance(pb.get("guidepoint"), dict) else {}
+            ae = pb.get("alphaengine") if isinstance(pb.get("alphaengine"), dict) else {}
+            if gp.get("owner_lock_held") is not True or gp.get("standby") is True:
+                return False, f"guidepoint lock not held on :8951 ({gp})"
+            if args.target == "batch4":
+                if ae.get("owner_lock_held") is not True or ae.get("standby") is True:
+                    return False, f"alphaengine lock not held on :8951 ({ae})"
+                return True, "research-host :8951 healthy (draining=false, guidepoint & alphaengine locks held)"
+            if ae.get("owner_lock_held") is True:
+                return False, f"alphaengine lock unexpectedly held on :8951 in b3b-steady ({ae})"
+            return True, "research-host :8951 healthy (draining=false, guidepoint lock held, alphaengine standby)"
+
+        def _probe_bridge_b4_healthz() -> tuple[bool, str]:
+            code, body, err = _http_request("GET", f"{bridge_base}/healthz", timeout_s=timeout_s)
+            if err or code != 200 or not isinstance(body, dict):
+                return False, f"GET {bridge_base}/healthz -> {code} ({err or 'bad response'})"
+            if body.get("ok") is False or body.get("draining") is True:
+                return False, f"bridge /healthz ok={body.get('ok')!r} draining={body.get('draining')!r}"
+            ae = body.get("alphaengine") if isinstance(body.get("alphaengine"), dict) else {}
+            mcp_mode = str(body.get("mcp_mode") or "").strip().lower()
+            if args.target == "batch4":
+                if ae.get("owner_lock_held") is True:
+                    return False, "bridge :8960 unexpectedly holds alphaengine lock in batch4"
+                if mcp_mode and mcp_mode != "forward_migrated":
+                    return False, f"bridge :8960 mcp_mode={mcp_mode!r} (expected 'forward_migrated')"
+                return True, f"bridge :8960 healthy (mcp_mode={mcp_mode or 'forward_migrated'}, alphaengine released)"
+            if ae.get("owner_lock_held") is not True:
+                return False, f"bridge :8960 does not hold alphaengine lock in b3b-steady ({ae})"
+            if mcp_mode and mcp_mode != "full":
+                return False, f"bridge :8960 mcp_mode={mcp_mode!r} (expected 'full')"
+            return True, "bridge :8960 healthy (mcp_mode=full, alphaengine lock held)"
+
+        def _make_rh_mcp_probe(endpoint_path: str, tool_name: str, arguments: dict[str, Any], req_id: int) -> Callable[[], tuple[bool, str]]:
+            def _run() -> tuple[bool, str]:
+                if not rh_tok:
+                    return False, f"missing DALTON_RESEARCH_HOST_TOKEN in {rh_env_path}"
+                rpc = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": arguments},
+                    }
+                ).encode("utf-8")
+                code, body, err = _http_request(
+                    "POST",
+                    f"{rh_base}{endpoint_path}",
+                    headers={
+                        "Authorization": f"Bearer {rh_tok}",
+                        "Content-Type": "application/json",
+                        "X-Dalton-Ops-Controlled-Probe": "1",
+                    },
+                    body=rpc,
+                    timeout_s=timeout_s,
+                )
+                if err or code != 200:
+                    return False, f"{endpoint_path} {tool_name} -> HTTP {code} ({err or 'error'})"
+                inner, m_err = _extract_mcp_payload(body)
+                if m_err or inner is None:
+                    return False, f"{endpoint_path} {tool_name} failed: {m_err}"
+                if inner.get("ok") is False:
+                    return False, f"{endpoint_path} {tool_name} error: {inner.get('error_code') or inner.get('error')}"
+                return True, f"research-host {endpoint_path} {tool_name} succeeded"
+            return _run
+
+        def _make_rh_ingest_probe(ingest_path: str) -> Callable[[], tuple[bool, str]]:
+            kind = "wiki" if ingest_path.rstrip("/").endswith("/wiki") else "sales-notes"
+
+            def _run() -> tuple[bool, str]:
+                if not rh_admin_tok:
+                    return False, f"missing DALTON_RESEARCH_ADMIN_TOKEN in {rh_env_path}"
+                code, body, err = _http_request(
+                    "POST",
+                    f"{rh_base}{ingest_path}",
+                    headers={
+                        "Authorization": f"Bearer {rh_admin_tok}",
+                        "Content-Type": "application/json",
+                        "X-Dalton-Ops-Controlled-Probe": "1",
+                    },
+                    body=_build_ingest_preview_body_bytes(kind),
+                    timeout_s=timeout_s,
+                )
+                if err or code != 200:
+                    return False, f"research-host {ingest_path} dry_run -> HTTP {code} ({err or body})"
+                if not isinstance(body, dict) or body.get("ok") is not True:
+                    return False, f"research-host {ingest_path} dry_run error: {body}"
+                if body.get("status") != "preview" and body.get("dry_run") is not True:
+                    return False, f"research-host {ingest_path} did not confirm preview/dry_run: {body}"
+                return True, f"research-host {ingest_path} dry_run preview succeeded (HTTP 200)"
+            return _run
+
+        def _make_bridge_ingest_fwd_probe(channel: str) -> Callable[[], tuple[bool, str]]:
+            ingest_path = f"/{channel}/ingest"
+            kind = "wiki" if channel == "wiki" else "sales-notes"
+
+            def _run() -> tuple[bool, str]:
+                if not bridge_admin_tok:
+                    return False, f"missing DALTON_BRIDGE_ADMIN_TOKEN in {bridge_env_path}"
+                code, body, err = _http_request(
+                    "POST",
+                    f"{bridge_base}{ingest_path}",
+                    headers={
+                        "Authorization": f"Bearer {bridge_admin_tok}",
+                        "X-Dalton-Bridge-Token": bridge_admin_tok,
+                        "Content-Type": "application/json",
+                        "X-Dalton-Ops-Controlled-Probe": "1",
+                    },
+                    body=_build_ingest_preview_body_bytes(kind),
+                    timeout_s=timeout_s,
+                )
+                if err or code != 200:
+                    return False, f"bridge {ingest_path} controlled probe -> HTTP {code} ({err or body})"
+                if not isinstance(body, dict) or body.get("ok") is not True:
+                    return False, f"bridge {ingest_path} controlled probe error: {body}"
+                if body.get("status") != "preview" and body.get("dry_run") is not True:
+                    return False, f"bridge {ingest_path} did not confirm preview/dry_run: {body}"
+                return True, f"bridge {ingest_path} controlled-probe forwarding succeeded (HTTP 200)"
+            return _run
+
+        def _probe_bridge_ai_finance_prepare() -> tuple[bool, str]:
+            if not bridge_admin_tok:
+                return False, f"missing DALTON_BRIDGE_ADMIN_TOKEN in {bridge_env_path}"
+            configured_owner = (
+                str(bridge_vals.get("DALTON_AI_FINANCE_OWNER_USER_ID") or "").strip()
+                or str(repo_vals.get("DALTON_AI_FINANCE_OWNER_USER_ID") or "").strip()
+            )
+            hdrs = {
+                "Authorization": f"Bearer {bridge_admin_tok}",
+                "X-Dalton-Bridge-Token": bridge_admin_tok,
+                "Content-Type": "application/json",
+                "X-Dalton-Ops-Controlled-Probe": "1",
+            }
+            # 1) Keep auth + schema + owner gate probe on /internal/ai-finance/prepare
+            probe_body = json.dumps(
+                build_ai_finance_prepare_probe_payload(avoid_owner_id=configured_owner),
+                ensure_ascii=False,
+            ).encode("utf-8")
+            code, body, err = _http_request(
+                "POST",
+                f"{bridge_base}/internal/ai-finance/prepare",
+                headers=hdrs,
+                body=probe_body,
+                timeout_s=timeout_s,
+            )
+            if err or code is None:
+                return False, f"bridge /internal/ai-finance/prepare unreachable: {err}"
+            gate_ok = (
+                (code == 200 and isinstance(body, dict) and body.get("ok") is True)
+                or (code == 409 and isinstance(body, dict) and body.get("code") == "owner_mismatch")
+            )
+            if not gate_ok:
+                return False, f"bridge /internal/ai-finance/prepare gate check failed -> HTTP {code} ({body})"
+
+            # 2) Controlled non-mutating callback probe exercising real config load + _ai_finance_transport
+            expected_target = "research_host_8951" if args.target == "batch4" else "legacy_bridge_8960"
+            p_code, p_body, p_err = _http_request(
+                "POST",
+                f"{bridge_base}/internal/ai-finance/prepare-probe",
+                headers=hdrs,
+                body=b"{}",
+                timeout_s=timeout_s,
+            )
+            if p_err or p_code != 200 or not isinstance(p_body, dict) or p_body.get("ok") is not True:
+                return (
+                    False,
+                    f"bridge /internal/ai-finance/prepare-probe failed -> HTTP {p_code} ({p_err or p_body})",
+                )
+            if p_body.get("config_loaded") is not True:
+                return False, f"bridge /internal/ai-finance/prepare-probe did not confirm config_loaded=true ({p_body})"
+            actual_target = str(p_body.get("transport_target") or "").strip()
+            if actual_target != expected_target:
+                return (
+                    False,
+                    f"bridge /internal/ai-finance/prepare-probe transport_target={actual_target!r} "
+                    f"(expected {expected_target!r} for target={args.target!r})",
+                )
+            return (
+                True,
+                f"bridge /internal/ai-finance/prepare gate + real callback probe verified "
+                f"(config_loaded=true, transport_target={actual_target})",
+            )
+
+        def _probe_bridge_forward_and_reject() -> tuple[bool, str]:
+            if not bridge_tok:
+                return False, f"missing DALTON_BRIDGE_TOKEN in {bridge_env_path}"
+            hdrs = {
+                "Authorization": f"Bearer {bridge_tok}",
+                "Content-Type": "application/json",
+                "X-Dalton-Ops-Controlled-Probe": "1",
+            }
+            # 1) Forwarded route (company-wiki or alphaengine) succeeds under controlled probe
+            fwd_rpc = json.dumps(
+                build_legacy_bridge_probe_rpc("alphaengine", "search_library", query, req_id=31, limit=1)
+            ).encode("utf-8")
+            code, body, err = _http_request("POST", f"{bridge_base}/mcp", headers=hdrs, body=fwd_rpc, timeout_s=timeout_s)
+            if err or code != 200:
+                return False, f"bridge forwarded alphaengine probe -> HTTP {code} ({err or 'error'})"
+            inner, m_err = _extract_mcp_payload(body)
+            if m_err or inner is None or inner.get("ok") is False:
+                return False, f"bridge forwarded alphaengine probe failed: {m_err or inner}"
+            # 2) Rejected route (`sec` / `catalog`) returns route_migrated
+            rej_rpc = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 32,
+                    "method": "tools/call",
+                    "params": {"name": "catalog", "arguments": {}},
+                }
+            ).encode("utf-8")
+            r_code, r_body, r_err = _http_request("POST", f"{bridge_base}/mcp", headers=hdrs, body=rej_rpc, timeout_s=timeout_s)
+            if r_err or r_code is None:
+                return False, f"bridge rejected catalog probe failed: {r_err}"
+            raw_text = json.dumps(r_body, ensure_ascii=False) if isinstance(r_body, (dict, list)) else str(r_body)
+            if "route_migrated" not in raw_text:
+                return False, f"bridge catalog probe did not return route_migrated (HTTP {r_code})"
+            return True, "bridge :8960 forward_migrated three-state verified (forwarded alphaengine OK, catalog route_migrated)"
+
+        def _probe_bridge_b3b_alphaengine() -> tuple[bool, str]:
+            if not bridge_tok:
+                return False, f"missing DALTON_BRIDGE_TOKEN in {bridge_env_path}"
+            rpc = json.dumps(
+                build_legacy_bridge_probe_rpc("alphaengine", "search_library", query, req_id=41, limit=1)
+            ).encode("utf-8")
+            code, body, err = _http_request(
+                "POST",
+                f"{bridge_base}/mcp",
+                headers={
+                    "Authorization": f"Bearer {bridge_tok}",
+                    "Content-Type": "application/json",
+                    "X-Dalton-Ops-Controlled-Probe": "1",
+                },
+                body=rpc,
+                timeout_s=timeout_s,
+            )
+            if err or code != 200:
+                return False, f"bridge b3b alphaengine search_library -> HTTP {code} ({err or 'error'})"
+            inner, m_err = _extract_mcp_payload(body)
+            if m_err or inner is None or inner.get("ok") is False:
+                return False, f"bridge b3b alphaengine failed: {m_err or inner}"
+            return True, "bridge :8960 local alphaengine search_library succeeded"
+
+        if args.target == "batch4":
+            probes = [
+                ("research_host_healthz", _probe_rh_b4_healthz),
+                ("bridge_healthz", _probe_bridge_b4_healthz),
+                ("company_wiki_search", _make_rh_mcp_probe("/mcp/company-wiki", "search", {"query": query, "limit": 1}, 1)),
+                ("guidepoint_search_library", _make_rh_mcp_probe("/mcp/guidepoint", "search_library", {"query": query, "limit": 1}, 2)),
+                ("alphaengine_search_library", _make_rh_mcp_probe("/mcp/alphaengine", "search_library", {"query": query, "limit": 1}, 3)),
+                ("estimates_consensus", _make_rh_mcp_probe("/mcp/estimates", "consensus", {"ticker": "META"}, 4)),
+                ("market_regime_snapshot", _make_rh_mcp_probe("/mcp/market-regime", "snapshot", {}, 5)),
+                ("research_host_wiki_ingest", _make_rh_ingest_probe("/ingest/wiki")),
+                ("research_host_sales_notes_ingest", _make_rh_ingest_probe("/ingest/sales-notes")),
+                ("bridge_forward_migrated_three_state", _probe_bridge_forward_and_reject),
+                ("bridge_wiki_ingest_forward", _make_bridge_ingest_fwd_probe("wiki")),
+                ("bridge_sales_notes_ingest_forward", _make_bridge_ingest_fwd_probe("sales-notes")),
+                ("ai_finance_prepare", _probe_bridge_ai_finance_prepare),
+            ]
+        else:
+            probes = [
+                ("research_host_healthz", _probe_rh_b4_healthz),
+                ("bridge_healthz", _probe_bridge_b4_healthz),
+                ("company_wiki_search", _make_rh_mcp_probe("/mcp/company-wiki", "search", {"query": query, "limit": 1}, 1)),
+                ("guidepoint_search_library", _make_rh_mcp_probe("/mcp/guidepoint", "search_library", {"query": query, "limit": 1}, 2)),
+                ("research_host_wiki_ingest", _make_rh_ingest_probe("/ingest/wiki")),
+                ("research_host_sales_notes_ingest", _make_rh_ingest_probe("/ingest/sales-notes")),
+                ("bridge_alphaengine_search_library", _probe_bridge_b3b_alphaengine),
+                ("bridge_wiki_ingest_forward", _make_bridge_ingest_fwd_probe("wiki")),
+                ("bridge_sales_notes_ingest_forward", _make_bridge_ingest_fwd_probe("sales-notes")),
+                ("ai_finance_prepare", _probe_bridge_ai_finance_prepare),
+            ]
+        if not args.skip_backend:
+            probes.append(("backend_health", _probe_backend_health))
+
     failed = False
     for name, fn in probes:
         res = _run_probe_with_retries(name, fn, retries=retries, retry_delay=retry_delay)
@@ -5228,12 +6937,14 @@ def cmd_probe_services(args: argparse.Namespace) -> int:
 
 
 def _check_healthz_owner_lock(target: str, body: Any) -> tuple[bool, str]:
-    """Validate Guidepoint lock ownership from a `/healthz` JSON payload."""
+    """Validate Guidepoint / AlphaEngine lock ownership from a `/healthz` JSON payload."""
     if not isinstance(body, dict):
         return False, "healthz body is not a JSON object"
     if body.get("ok") is not True:
         return False, f"healthz ok={body.get('ok')!r} (expected True)"
-    if target == "research-host":
+    if body.get("draining") is True:
+        return False, "draining=True (expected False)"
+    if target in ("research-host", "batch4-research-host"):
         probes_block = body.get("probes")
         if not isinstance(probes_block, dict):
             return False, "healthz missing probes object"
@@ -5247,20 +6958,47 @@ def _check_healthz_owner_lock(target: str, body: Any) -> tuple[bool, str]:
             )
         if gp_block.get("standby") is True:
             return False, "probes.guidepoint.standby=True (expected False)"
+        if target == "batch4-research-host":
+            ae_block = probes_block.get("alphaengine")
+            if not isinstance(ae_block, dict):
+                return False, "healthz missing probes.alphaengine object"
+            if ae_block.get("owner_lock_held") is not True:
+                return (
+                    False,
+                    f"probes.alphaengine.owner_lock_held={ae_block.get('owner_lock_held')!r} (expected True)",
+                )
+            if ae_block.get("standby") is True:
+                return False, "probes.alphaengine.standby=True (expected False)"
+            return True, "probes.guidepoint and probes.alphaengine owner_lock_held=True"
         return True, "probes.guidepoint.owner_lock_held=True"
+    if target == "legacy-bridge-alphaengine":
+        ae_block = body.get("alphaengine")
+        if not isinstance(ae_block, dict):
+            return False, "healthz missing alphaengine object"
+        if ae_block.get("owner_lock_held") is not True:
+            return (
+                False,
+                f"alphaengine.owner_lock_held={ae_block.get('owner_lock_held')!r} (expected True)",
+            )
+        if ae_block.get("standby") is True:
+            return False, "alphaengine.standby=True (expected False)"
+        return True, "alphaengine.owner_lock_held=True"
     if body.get("owner_lock_held") is not True:
         return False, f"owner_lock_held={body.get('owner_lock_held')!r} (expected True)"
-    if body.get("draining") is True:
-        return False, "draining=True (expected False)"
     if body.get("standby") is True:
         return False, "standby=True (expected False)"
     return True, "owner_lock_held=True"
 
 
 def cmd_wait_owner(args: argparse.Namespace) -> int:
-    """Bounded poll on `/healthz` until the target service is healthy and holds `.guidepoint.owner.lock`."""
+    """Bounded poll on `/healthz` until the target service is healthy and holds required owner lock(s)."""
     target = str(args.target)
-    default_url = "http://127.0.0.1:8951" if target == "research-host" else "http://127.0.0.1:8943"
+    if target in ("research-host", "batch4-research-host"):
+        default_url = "http://127.0.0.1:8951"
+    elif target == "legacy-bridge-alphaengine":
+        default_url = "http://127.0.0.1:8960"
+    else:
+        default_url = "http://127.0.0.1:8943"
     base_url = str(args.url or default_url).rstrip("/")
     timeout_s = max(0.5, float(args.timeout))
     poll_s = max(0.05, float(args.poll_interval))
@@ -6291,25 +8029,58 @@ def cmd_verify_frontend_version(args: argparse.Namespace) -> int:
         time.sleep(min(poll_s, max(0.01, deadline - time.monotonic())))
 
 
+def _resolve_alphaengine_cache_db_for_ops(
+    args: argparse.Namespace,
+    repo_root: Path,
+    home_dir: Path,
+) -> Path:
+    ae_mod = _import_alphaengine_lock(repo_root)
+    merged: dict[str, str] = {}
+    bridge_env = (
+        Path(args.bridge_env).expanduser().resolve()
+        if getattr(args, "bridge_env", None)
+        else (home_dir / ".config" / "dalton" / "researchdata-bridge.env")
+    )
+    rh_env = (
+        Path(args.research_host_env).expanduser().resolve()
+        if getattr(args, "research_host_env", None)
+        else (home_dir / ".config" / "dalton" / "research-host.env")
+    )
+    for p in (bridge_env, rh_env):
+        if p.is_file():
+            for k, v in _parse_simple_env_file(p).items():
+                if v and k not in merged:
+                    merged[k] = v
+    if getattr(args, "cache_db", None):
+        return Path(args.cache_db).expanduser().resolve()
+    return ae_mod.resolve_alphaengine_cache_db(environ=merged or os.environ)
+
+
 def cmd_wait_lock_free(args: argparse.Namespace) -> int:
-    """Poll until `.guidepoint.owner.lock` is not held by any process (non-blocking flock probe)."""
+    """Poll until `.guidepoint.owner.lock` or `.alphaengine.owner.lock` is free (non-blocking flock probe)."""
     repo_root = Path(args.repo).expanduser().resolve() if args.repo else _default_repo_root()
     home_dir = Path(args.home).expanduser().resolve() if args.home else Path.home().resolve()
     timeout_s = max(0.2, float(args.timeout))
     poll_s = max(0.05, float(args.poll_interval))
+    lock_kind = str(getattr(args, "lock", "guidepoint") or "guidepoint").strip().lower()
 
     try:
-        tokens_path = _resolve_tokens_path_for_ops(args, repo_root, home_dir)
-        gl = _import_guidepoint_lock(repo_root)
-        lock_file = gl.resolve_guidepoint_lock_file(tokens_path)
+        if lock_kind == "alphaengine":
+            cache_db = _resolve_alphaengine_cache_db_for_ops(args, repo_root, home_dir)
+            ae_mod = _import_alphaengine_lock(repo_root)
+            lock_file = ae_mod.resolve_alphaengine_lock_file(cache_db)
+        else:
+            tokens_path = _resolve_tokens_path_for_ops(args, repo_root, home_dir)
+            gl = _import_guidepoint_lock(repo_root)
+            lock_file = gl.resolve_guidepoint_lock_file(tokens_path)
     except Exception as exc:
-        print(f"ERROR: failed to resolve Guidepoint owner lock path: {exc}", file=sys.stderr)
+        print(f"ERROR: failed to resolve {lock_kind} owner lock path: {exc}", file=sys.stderr)
         return 1
 
     deadline = time.monotonic() + timeout_s
     while True:
         if not lock_file.exists():
-            print(json.dumps({"ok": True, "lock_file": str(lock_file), "free": True}, ensure_ascii=False))
+            print(json.dumps({"ok": True, "lock": lock_kind, "lock_file": str(lock_file), "free": True}, ensure_ascii=False))
             return 0
         fd: int | None = None
         try:
@@ -6319,10 +8090,10 @@ def cmd_wait_lock_free(args: argparse.Namespace) -> int:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             except OSError:
                 pass
-            print(json.dumps({"ok": True, "lock_file": str(lock_file), "free": True}, ensure_ascii=False))
+            print(json.dumps({"ok": True, "lock": lock_kind, "lock_file": str(lock_file), "free": True}, ensure_ascii=False))
             return 0
         except FileNotFoundError:
-            print(json.dumps({"ok": True, "lock_file": str(lock_file), "free": True}, ensure_ascii=False))
+            print(json.dumps({"ok": True, "lock": lock_kind, "lock_file": str(lock_file), "free": True}, ensure_ascii=False))
             return 0
         except BlockingIOError:
             pass
@@ -6341,11 +8112,2033 @@ def cmd_wait_lock_free(args: argparse.Namespace) -> int:
                 holder = ""
             detail = f" ({holder})" if holder else ""
             print(
-                f"ERROR: Guidepoint owner lock {lock_file} is still held after {timeout_s:.1f}s{detail}",
+                f"ERROR: {lock_kind} owner lock {lock_file} is still held after {timeout_s:.1f}s{detail}",
                 file=sys.stderr,
             )
             return 1
         time.sleep(min(poll_s, max(0.01, deadline - time.monotonic())))
+
+
+def _read_baseline_snapshot_strict(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    if not path.exists() and not path.is_symlink():
+        return None, None
+    if not path.is_file():
+        return None, f"baseline-snapshot.json is not a regular file: {path}"
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return None, f"failed reading baseline-snapshot.json ({path}): {exc}"
+    if not isinstance(parsed, dict):
+        return None, f"baseline-snapshot.json root must be a JSON object ({path})"
+    return parsed, None
+
+
+def cmd_baseline_read(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo).expanduser().resolve() if args.repo else _default_repo_root()
+    b_path = repo_root / DEFAULT_BASELINE_SNAPSHOT_REL_PATH
+    data, err = _read_baseline_snapshot_strict(b_path)
+    if err is not None:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    if data is None:
+        data = {}
+    if args.key:
+        val = data.get(args.key)
+        if val is None:
+            print("")
+        elif isinstance(val, (dict, list)):
+            print(json.dumps(val, ensure_ascii=False))
+        else:
+            print(str(val))
+    else:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_baseline_set(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo).expanduser().resolve() if args.repo else _default_repo_root()
+    lock_file, _, _, _ = _canonical_ops_paths(repo_root)
+    b_path = repo_root / DEFAULT_BASELINE_SNAPSHOT_REL_PATH
+    lock_fd = int(args.lock_fd) if getattr(args, "lock_fd", None) is not None else None
+    init_if_missing = bool(getattr(args, "init_if_missing", False))
+    force = bool(getattr(args, "force", False))
+
+    try:
+        with _hold_or_verify_ops_lock(lock_file, lock_fd=lock_fd, caller_tag="preflight:baseline-set"):
+            existing, err = _read_baseline_snapshot_strict(b_path)
+            if err is not None:
+                print(f"ERROR: {err}", file=sys.stderr)
+                return 1
+            if init_if_missing and existing is not None:
+                expected_ab = str(args.active_batch or "b3b").strip()
+                cur_ab = str(existing.get("active_batch") or "").strip()
+                cur_pt = existing.get("pending_transition")
+                if cur_ab != expected_ab or cur_pt is not None:
+                    print(
+                        f"ERROR: baseline-snapshot.json already exists with active_batch={cur_ab!r}, "
+                        f"pending_transition={cur_pt!r}; refusing to overwrite with --init-if-missing",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if args.print_json:
+                    print(json.dumps(existing, ensure_ascii=False))
+                return 0
+
+            current: dict[str, Any] = dict(existing) if existing is not None else {
+                "active_batch": "b3b",
+                "rollback_snapshot_dir": None,
+                "pending_transition": None,
+            }
+            if args.active_batch is not None:
+                ab = str(args.active_batch).strip()
+                if ab not in VALID_BATCH_NAMES:
+                    print(f"ERROR: invalid active_batch {ab!r} (expected one of {sorted(VALID_BATCH_NAMES)})", file=sys.stderr)
+                    return 2
+                current["active_batch"] = ab
+                if ab in ("b4", "b5"):
+                    current["legacy_8943_rollback_retired"] = True
+            if args.rollback_snapshot_dir is not None:
+                rs = str(args.rollback_snapshot_dir).strip()
+                current["rollback_snapshot_dir"] = None if rs in ("", "null", "None") else rs
+            if args.pending_transition_json is not None:
+                pt_raw = str(args.pending_transition_json).strip()
+                if pt_raw in ("", "null", "None"):
+                    current["pending_transition"] = None
+                else:
+                    try:
+                        pt_obj = json.loads(pt_raw)
+                    except ValueError as exc:
+                        print(f"ERROR: invalid --pending-transition-json: {exc}", file=sys.stderr)
+                        return 2
+                    if not isinstance(pt_obj, dict):
+                        print("ERROR: --pending-transition-json must decode to a JSON object or null", file=sys.stderr)
+                        return 2
+                    if (
+                        not force
+                        and str(pt_obj.get("op") or "").strip() == "switch"
+                        and isinstance(current.get("pending_transition"), dict)
+                    ):
+                        print(
+                            f"ERROR: refusing to overwrite existing pending_transition "
+                            f"{current.get('pending_transition')!r} with a new switch transition",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    current["pending_transition"] = pt_obj
+                    p_from = str(pt_obj.get("from_batch") or "").strip()
+                    p_to = str(pt_obj.get("to_batch") or "").strip()
+                    if p_from in ("b4", "b5") or p_to in ("b4", "b5"):
+                        current["legacy_8943_rollback_retired"] = True
+            # Once legacy :8943 rollback is retired, keep it permanently retired.
+            if existing is not None and existing.get("legacy_8943_rollback_retired") is True:
+                current["legacy_8943_rollback_retired"] = True
+            current["updated_at"] = datetime.now(timezone.utc).isoformat()
+            _atomic_write_text(
+                b_path,
+                json.dumps(current, ensure_ascii=False, indent=2) + "\n",
+                mode=0o600,
+            )
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    if args.print_json:
+        print(json.dumps(current, ensure_ascii=False))
+    return 0
+
+
+def cmd_verify_switch_ready(args: argparse.Namespace) -> int:
+    """Strictly verify steady pre-cutover state under `.ops.lock` before snapshot creation or switch transition."""
+    repo_root = Path(args.repo).expanduser().resolve() if args.repo else _default_repo_root()
+    lock_file, j_path, _, _ = _canonical_ops_paths(repo_root)
+    b_path = repo_root / DEFAULT_BASELINE_SNAPSHOT_REL_PATH
+    lock_fd = int(args.lock_fd) if getattr(args, "lock_fd", None) is not None else None
+    from_batch = str(args.from_batch or "b3b").strip()
+    to_batch = str(args.to_batch or "b4").strip()
+
+    errors: list[str] = []
+    out_info: dict[str, Any] = {
+        "ok": False,
+        "from_batch": from_batch,
+        "to_batch": to_batch,
+    }
+    try:
+        with _hold_or_verify_ops_lock(lock_file, lock_fd=lock_fd, caller_tag="preflight:verify-switch-ready"):
+            baseline, b_err = _read_baseline_snapshot_strict(b_path)
+            if b_err is not None:
+                errors.append(b_err)
+            elif baseline is None:
+                errors.append(f"baseline-snapshot.json missing ({b_path}); initialize steady pointer first")
+            else:
+                ab = str(baseline.get("active_batch") or "").strip()
+                pt = baseline.get("pending_transition")
+                out_info["active_batch"] = ab
+                out_info["pending_transition"] = pt
+                if ab != from_batch:
+                    errors.append(f"active_batch={ab!r} (expected steady {from_batch!r})")
+                if pt is not None:
+                    errors.append(f"pending_transition is not null ({pt!r}); resolve or rollback existing transition first")
+
+            journal, j_err = _read_journal_strict(j_path)
+            if j_err is not None:
+                errors.append(j_err)
+            elif journal is None:
+                errors.append(f"handoff-journal.json missing ({j_path}); refusing uninitialized switch")
+            else:
+                out_info["journal_operation"] = journal.get("operation")
+                out_info["journal_completed"] = journal.get("completed")
+                if journal.get("completed") is not True:
+                    errors.append(
+                        f"handoff-journal.json is incomplete (operation={journal.get('operation')!r}, "
+                        f"completed={journal.get('completed')!r}); resolve existing operation before starting switch"
+                    )
+    except RuntimeError as exc:
+        errors.append(str(exc))
+
+    out_info["ok"] = len(errors) == 0
+    out_info["errors"] = errors
+    if args.json:
+        print(json.dumps(out_info, ensure_ascii=False, indent=2))
+    elif errors:
+        for e in errors:
+            print(f"ERROR: {e}", file=sys.stderr)
+    else:
+        print(
+            f"SWITCH_READY_OK: active_batch={from_batch}, pending_transition=null, "
+            f"journal_completed=true (ready for {from_batch}->{to_batch})"
+        )
+    return 0 if out_info["ok"] else 1
+
+
+_ROLLBACK_SCRIPT_SPECS: dict[str, dict[str, Any]] = {
+    "rollback_batch4_connectors.sh": {
+        "expected_stage": "b4_pre",
+        "from_batch": "b4",
+        "to_batch": "b3b",
+        "switch_op": "switch_b4",
+        "rollback_op": "rollback_b4",
+        "journal_ops": ("switch_b4", "rollback_b4"),
+    },
+    "rollback_batch5_connectors.sh": {
+        "expected_stage": "b5_pre",
+        "from_batch": "b5",
+        "to_batch": "b4",
+        "switch_op": "switch_b5",
+        "rollback_op": "rollback_b5",
+        "journal_ops": ("switch_b5", "rollback_b5"),
+    },
+}
+
+
+def verify_rollback_target(
+    *,
+    repo_root: Path,
+    script_name: str,
+    snapshot_dir: Path | str | None = None,
+    expected_stage: str | None = None,
+    operation_id: str | None = None,
+) -> tuple[bool, dict[str, Any], list[str]]:
+    """Single-level rollback batch guard (`preflight.py verify-rollback-target`, §6.5 (1) #2)."""
+    base_script = Path(str(script_name or "").strip()).name
+    repo_abs = repo_root.expanduser().resolve()
+    b_path = repo_abs / DEFAULT_BASELINE_SNAPSHOT_REL_PATH
+    _, j_path, _, _ = _canonical_ops_paths(repo_abs)
+
+    if base_script == "rollback_research_host.sh":
+        baseline, b_err = _read_baseline_snapshot_strict(b_path)
+        if b_err is not None:
+            return False, {}, [b_err]
+        journal, j_err = _read_journal_strict(j_path)
+        if j_err is not None:
+            return False, {}, [j_err]
+        journal = journal or {}
+
+        if isinstance(baseline, dict):
+            if baseline.get("legacy_8943_rollback_retired") is True:
+                return (
+                    False,
+                    {
+                        "active_batch": baseline.get("active_batch"),
+                        "legacy_8943_rollback_retired": True,
+                    },
+                    [
+                        "single-level rollback guard blocked legacy rollback_research_host.sh: "
+                        "legacy :8943 rollback path is permanently retired after Batch 4 cutover started; "
+                        "use rollback_batch4_connectors.sh instead"
+                    ],
+                )
+            active_batch = str(baseline.get("active_batch") or "").strip()
+            pending = baseline.get("pending_transition")
+            if active_batch in ("b4", "b5"):
+                target_script = (
+                    "rollback_batch5_connectors.sh" if active_batch == "b5" else "rollback_batch4_connectors.sh"
+                )
+                return (
+                    False,
+                    {"active_batch": active_batch, "pending_transition": pending},
+                    [
+                        f"single-level rollback guard blocked legacy rollback_research_host.sh: "
+                        f"active_batch={active_batch!r}; use {target_script} instead"
+                    ],
+                )
+            if isinstance(pending, dict):
+                p_from = str(pending.get("from_batch") or "").strip()
+                p_to = str(pending.get("to_batch") or "").strip()
+                if p_from in ("b4", "b5") or p_to in ("b4", "b5"):
+                    target_script = (
+                        "rollback_batch5_connectors.sh"
+                        if "b5" in (p_from, p_to)
+                        else "rollback_batch4_connectors.sh"
+                    )
+                    return (
+                        False,
+                        {"active_batch": active_batch, "pending_transition": pending},
+                        [
+                            f"single-level rollback guard blocked legacy rollback_research_host.sh: "
+                            f"pending_transition={p_from}->{p_to}; use {target_script} instead"
+                        ],
+                    )
+        j_op = str(journal.get("operation") or "").strip()
+        j_completed = journal.get("completed")
+        if j_op in ("switch_b4", "rollback_b4", "switch_b5", "rollback_b5"):
+            target_script = (
+                "rollback_batch5_connectors.sh" if j_op.endswith("_b5") else "rollback_batch4_connectors.sh"
+            )
+            return (
+                False,
+                {"journal_operation": j_op, "journal_completed": j_completed},
+                [
+                    f"single-level rollback guard blocked legacy rollback_research_host.sh: "
+                    f"handoff-journal records Batch 4/5 operation={j_op!r} (completed={j_completed!r}); "
+                    f"legacy :8943 rollback is retired; use {target_script} instead"
+                ],
+            )
+        if snapshot_dir is not None and str(snapshot_dir).strip():
+            snap_p = Path(snapshot_dir).expanduser().resolve()
+            m_path = snap_p / SNAPSHOT_MANIFEST_NAME
+            if m_path.is_file():
+                try:
+                    m_obj = json.loads(m_path.read_text(encoding="utf-8"))
+                except Exception:
+                    m_obj = {}
+                if isinstance(m_obj, dict):
+                    s_stage = str(m_obj.get("snapshot_stage") or "").strip()
+                    if s_stage in ("b4_pre", "b5_pre"):
+                        target_script = (
+                            "rollback_batch5_connectors.sh"
+                            if s_stage == "b5_pre"
+                            else "rollback_batch4_connectors.sh"
+                        )
+                        return (
+                            False,
+                            {"snapshot_dir": str(snap_p), "snapshot_stage": s_stage},
+                            [
+                                f"legacy rollback_research_host.sh refuses stage={s_stage!r} snapshot {snap_p}; "
+                                f"use {target_script} instead"
+                            ],
+                        )
+        return (
+            True,
+            {
+                "ok": True,
+                "script": base_script,
+                "expected_stage": "b3b_pre",
+                "from_batch": "b3b",
+                "to_batch": "legacy",
+                "snapshot_dir": str(Path(snapshot_dir).expanduser().resolve()) if snapshot_dir else "",
+            },
+            [],
+        )
+
+    spec = _ROLLBACK_SCRIPT_SPECS.get(base_script)
+    if spec is None:
+        return False, {}, [f"unsupported rollback script for guard: {base_script!r}"]
+
+    req_stage: str = spec["expected_stage"]
+    from_batch: str = spec["from_batch"]
+    to_batch: str = spec["to_batch"]
+    switch_op: str = spec["switch_op"]
+    rollback_op: str = spec["rollback_op"]
+    allowed_ops: tuple[str, ...] = spec["journal_ops"]
+
+    if expected_stage and str(expected_stage).strip() != req_stage:
+        return (
+            False,
+            {},
+            [f"script {base_script} requires stage {req_stage!r}, got {expected_stage!r}"],
+        )
+
+    baseline, b_err = _read_baseline_snapshot_strict(b_path)
+    if b_err is not None:
+        return False, {}, [b_err]
+    if baseline is None:
+        return False, {}, [f"baseline-snapshot.json missing ({b_path}); refusing unguarded rollback"]
+
+    journal, j_err = _read_journal_strict(j_path)
+    if j_err is not None:
+        return False, {}, [j_err]
+    journal = journal or {}
+
+    active_batch = str(baseline.get("active_batch") or "").strip()
+    pending = baseline.get("pending_transition")
+    rb_snap_recorded = str(baseline.get("rollback_snapshot_dir") or "").strip() or None
+    j_op = str(journal.get("operation") or "").strip()
+    j_completed = journal.get("completed")
+    j_snap = str(journal.get("snapshot_dir") or "").strip() or None
+    j_op_id = str(journal.get("operation_id") or "").strip() or None
+    j_prev_op_id = str(journal.get("previous_operation_id") or "").strip() or None
+
+    if pending is not None and not isinstance(pending, dict):
+        return (
+            False,
+            {"active_batch": active_batch, "pending_transition": pending},
+            [f"invalid non-object pending_transition in baseline-snapshot.json: {pending!r}"],
+        )
+
+    p_from = str(pending.get("from_batch") or "").strip() if isinstance(pending, dict) else ""
+    p_to = str(pending.get("to_batch") or "").strip() if isinstance(pending, dict) else ""
+    p_op = str(pending.get("op") or "").strip() if isinstance(pending, dict) else ""
+    p_snap = str(pending.get("snapshot_dir") or "").strip() or None if isinstance(pending, dict) else None
+    p_op_id = str(pending.get("operation_id") or "").strip() or None if isinstance(pending, dict) else None
+    p_prev_op_id = str(pending.get("previous_operation_id") or "").strip() or None if isinstance(pending, dict) else None
+    p_origin = str(pending.get("origin_transition") or "").strip() if isinstance(pending, dict) else ""
+    j_origin = str(journal.get("origin_transition") or "").strip()
+    effective_origin = p_origin or j_origin
+
+    other_batch_ops = tuple(
+        op
+        for s_name, s_spec in _ROLLBACK_SCRIPT_SPECS.items()
+        if s_name != base_script
+        for op in s_spec["journal_ops"]
+    )
+
+    # Strict combination validation of active_batch + pending_transition + journal operation/completed.
+    # Require positive current-operation evidence (matching batch operation, non-empty operation_id,
+    # matching snapshot), listing supported mid-registration interruption states as narrow exceptions:
+    #   1) steady_completed_switch: active_batch==b4, pending is None, completed switch_b4 journal.
+    #   2) steady_rollback_reg_interrupted: active_batch==b4, pending is None, rollback_b4 journal
+    #      written (completed=False) right before pending_transition write failed/interrupted.
+    #   3) early_switch_active: active_batch==b3b, pending switch b3b->b4, incomplete switch_b4 journal.
+    #   4) early_switch_step2_interrupted: active_batch==b3b, pending switch b3b->b4 written by Step 2
+    #      baseline-set BEFORE journal-set updated the prior completed journal (including a prior
+    #      completed rollback_b4 or switch_b4 audit journal; completed journal IDs/paths are audit-only).
+    #   5) early_rollback_reg_interrupted: active_batch==b3b, pending still switch b3b->b4, rollback_b4
+    #      journal written (completed=False) with previous_operation_id matching pending.operation_id
+    #      and same snapshot_dir right before pending_transition was rewritten to op=rollback.
+    #   6) early_rollback_pending: active_batch==b3b, pending rollback b4->b3b with origin b3b->b4,
+    #      incomplete rollback_b4 journal.
+    #   7) rollback_pending: active_batch in (b4, b3b), pending rollback b4->b3b, incomplete rollback_b4.
+    #   8) pointer_already_reverted: active_batch==b3b, pending is None, incomplete rollback_b4 journal.
+    steady_completed_switch = (
+        active_batch == from_batch
+        and pending is None
+        and j_op == switch_op
+        and j_completed is True
+        and bool(j_op_id)
+    )
+    steady_rollback_reg_interrupted = (
+        active_batch == from_batch
+        and pending is None
+        and j_op == rollback_op
+        and j_completed is False
+        and bool(j_op_id)
+    )
+    steady_matches = steady_completed_switch or steady_rollback_reg_interrupted
+
+    early_switch_active = (
+        active_batch == to_batch
+        and isinstance(pending, dict)
+        and (p_from, p_to) == (to_batch, from_batch)
+        and p_op == "switch"
+        and bool(p_op_id)
+        and bool(p_snap)
+        and j_op == switch_op
+        and j_completed is False
+    )
+    early_switch_step2_interrupted = (
+        active_batch == to_batch
+        and isinstance(pending, dict)
+        and (p_from, p_to) == (to_batch, from_batch)
+        and p_op == "switch"
+        and bool(p_op_id)
+        and bool(p_snap)
+        and j_completed is True
+        and j_op not in other_batch_ops
+    )
+    early_rollback_reg_interrupted = (
+        active_batch == to_batch
+        and isinstance(pending, dict)
+        and (p_from, p_to) == (to_batch, from_batch)
+        and p_op == "switch"
+        and bool(p_op_id)
+        and bool(p_snap)
+        and j_op == rollback_op
+        and j_completed is False
+        and bool(j_op_id)
+        and bool(j_snap)
+        and j_origin == f"{to_batch}->{from_batch}"
+        and bool(j_prev_op_id)
+        and j_prev_op_id == p_op_id
+    )
+    early_rollback_pending = (
+        active_batch == to_batch
+        and isinstance(pending, dict)
+        and (p_from, p_to) == (from_batch, to_batch)
+        and p_op == "rollback"
+        and bool(p_op_id)
+        and bool(p_snap)
+        and effective_origin == f"{to_batch}->{from_batch}"
+        and j_op == rollback_op
+        and j_completed is False
+    )
+    early_switch_pending = (
+        early_switch_active
+        or early_switch_step2_interrupted
+        or early_rollback_reg_interrupted
+        or early_rollback_pending
+    )
+    rollback_pending = (
+        active_batch in (from_batch, to_batch)
+        and isinstance(pending, dict)
+        and (p_from, p_to) == (from_batch, to_batch)
+        and p_op == "rollback"
+        and bool(p_op_id)
+        and bool(p_snap)
+        and j_op == rollback_op
+        and j_completed is False
+    )
+    pointer_already_reverted = (
+        active_batch == to_batch
+        and pending is None
+        and j_op == rollback_op
+        and j_completed is False
+        and bool(j_op_id)
+        and bool(j_snap)
+    )
+
+    if not (steady_matches or early_switch_pending or rollback_pending or pointer_already_reverted):
+        return (
+            False,
+            {
+                "active_batch": active_batch,
+                "pending_transition": pending,
+                "journal_operation": j_op,
+                "journal_completed": j_completed,
+                "journal_operation_id": j_op_id,
+            },
+            [
+                f"cross-batch, unverified, or invalid rollback state blocked: script={base_script} handles {from_batch}->{to_batch}, "
+                f"but baseline active_batch={active_batch!r}, pending_transition={pending!r}, "
+                f"journal=({j_op!r}, completed={j_completed!r}, operation_id={j_op_id!r})"
+            ],
+        )
+
+    # Strict operation_id consistency across active state & caller arg.
+    # Completed historical journals (e.g. a prior completed rollback_b4 during Step-2 re-cutover)
+    # are audit-only and MUST NOT constrain a newer pending_transition.
+    if early_switch_step2_interrupted:
+        expected_op_id = p_op_id
+        accepted_op_ids: set[str] = {p_op_id} if p_op_id else set()
+        effective_prev_op_id = None
+    elif early_rollback_reg_interrupted:
+        # Narrow mid-registration rerun exception: journal has the new rollback operation_id linked
+        # via previous_operation_id == pending.operation_id (same operation chain).
+        expected_op_id = j_op_id
+        accepted_op_ids = {x for x in (j_op_id, j_prev_op_id) if x}
+        effective_prev_op_id = j_prev_op_id
+    else:
+        journal_is_active = (
+            steady_matches
+            or early_switch_active
+            or early_rollback_pending
+            or rollback_pending
+            or pointer_already_reverted
+        )
+        if isinstance(pending, dict) and journal_is_active:
+            if not p_op_id or not j_op_id:
+                return (
+                    False,
+                    {
+                        "pending_operation_id": p_op_id,
+                        "journal_operation_id": j_op_id,
+                    },
+                    [
+                        f"missing required operation_id in active transition "
+                        f"(pending_transition={p_op_id!r}, handoff-journal={j_op_id!r}); refusing rollback"
+                    ],
+                )
+            if p_op_id != j_op_id:
+                return (
+                    False,
+                    {
+                        "pending_operation_id": p_op_id,
+                        "journal_operation_id": j_op_id,
+                    },
+                    [
+                        f"operation_id mismatch between pending_transition ({p_op_id!r}) "
+                        f"and handoff-journal.json ({j_op_id!r}); refusing rollback until state is reconciled"
+                    ],
+                )
+        expected_op_id = p_op_id or (j_op_id if journal_is_active else None)
+        if not expected_op_id:
+            return (
+                False,
+                {
+                    "active_batch": active_batch,
+                    "journal_operation": j_op,
+                    "journal_operation_id": j_op_id,
+                },
+                ["missing required operation_id in current cutover/rollback state; refusing unverified rollback"],
+            )
+        effective_prev_op_id = p_prev_op_id or j_prev_op_id
+        accepted_op_ids = {expected_op_id}
+        if j_op == rollback_op and effective_prev_op_id:
+            accepted_op_ids.add(effective_prev_op_id)
+
+    req_op_id = str(operation_id or "").strip() or None
+    if req_op_id is not None:
+        if req_op_id not in accepted_op_ids:
+            return (
+                False,
+                {
+                    "requested_operation_id": req_op_id,
+                    "expected_operation_id": expected_op_id,
+                },
+                [
+                    f"operation_id mismatch: requested {req_op_id!r}, "
+                    f"but current state records {expected_op_id!r} (refusing stale/mismatched operation)"
+                ],
+            )
+
+    # Strict unique recorded snapshot path verification (reject unrecorded or conflicting snapshots).
+    # In early_switch_step2_interrupted, completed prior journal's snapshot_dir is historical audit data.
+    recorded_snaps: dict[str, Path] = {}
+    if p_snap:
+        recorded_snaps["pending_transition.snapshot_dir"] = Path(p_snap).expanduser().resolve()
+    if rb_snap_recorded:
+        recorded_snaps["baseline.rollback_snapshot_dir"] = Path(rb_snap_recorded).expanduser().resolve()
+    if j_snap and not early_switch_step2_interrupted and j_op in allowed_ops:
+        recorded_snaps["journal.snapshot_dir"] = Path(j_snap).expanduser().resolve()
+
+    if not recorded_snaps:
+        return (
+            False,
+            {"active_batch": active_batch, "pending_transition": pending},
+            [
+                "no registered snapshot_dir found in baseline-snapshot.json, pending_transition, "
+                "or matching handoff-journal.json (refusing unregistered snapshot)"
+            ],
+        )
+
+    if (steady_matches or pointer_already_reverted) and not j_snap:
+        return (
+            False,
+            {"active_batch": active_batch, "journal_operation": j_op},
+            ["missing required snapshot_dir in handoff-journal.json for active cutover/rollback state"],
+        )
+
+    distinct_recorded = set(recorded_snaps.values())
+    if len(distinct_recorded) > 1:
+        detail_pairs = ", ".join(f"{k}={v}" for k, v in recorded_snaps.items())
+        return (
+            False,
+            {"recorded_snapshots": {k: str(v) for k, v in recorded_snaps.items()}},
+            [f"conflicting registered snapshot paths ({detail_pairs}); refusing rollback"],
+        )
+
+    expected_snap_path = next(iter(distinct_recorded))
+    if snapshot_dir is not None and str(snapshot_dir).strip():
+        resolved_snap = Path(snapshot_dir).expanduser().resolve()
+        if resolved_snap != expected_snap_path:
+            return (
+                False,
+                {"snapshot_dir": str(resolved_snap), "expected_snapshot_dir": str(expected_snap_path)},
+                [
+                    f"snapshot mismatch: passed {resolved_snap}, but registered state "
+                    f"records {expected_snap_path} (refusing stale or mismatched snapshot)"
+                ],
+            )
+    else:
+        resolved_snap = expected_snap_path
+
+    snap_errs = verify_cutover_snapshot(resolved_snap, expected_stage=req_stage)
+    if snap_errs:
+        return (
+            False,
+            {"snapshot_dir": str(resolved_snap), "expected_stage": req_stage},
+            [f"snapshot verification failed ({req_stage}): " + "; ".join(snap_errs)],
+        )
+
+    info = {
+        "ok": True,
+        "script": base_script,
+        "expected_stage": req_stage,
+        "from_batch": from_batch,
+        "to_batch": to_batch,
+        "snapshot_dir": str(resolved_snap),
+        "active_batch": active_batch,
+        "pending_transition": pending,
+        "journal_operation": j_op,
+        "journal_completed": j_completed,
+        "operation_id": expected_op_id or "",
+        "previous_operation_id": effective_prev_op_id or "",
+        "origin_transition": effective_origin or (f"{to_batch}->{from_batch}" if early_switch_pending else ""),
+        "pointer_already_reverted": pointer_already_reverted,
+        "early_switch_pending": early_switch_pending,
+        "early_rollback_registration_interrupted": early_rollback_reg_interrupted,
+    }
+    return True, info, []
+
+
+def cmd_verify_rollback_target(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo).expanduser().resolve() if args.repo else _default_repo_root()
+    ok, info, errs = verify_rollback_target(
+        repo_root=repo_root,
+        script_name=str(args.script),
+        snapshot_dir=args.snapshot_dir,
+        expected_stage=args.expected_stage,
+        operation_id=getattr(args, "operation_id", None),
+    )
+    if not ok:
+        if args.json:
+            print(json.dumps({"ok": False, "errors": errs, **info}, ensure_ascii=False, indent=2))
+        else:
+            for e in errs:
+                print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+    else:
+        print(f"ROLLBACK_TARGET_OK: {info['snapshot_dir']} ({info['from_batch']}->{info['to_batch']}, stage={info['expected_stage']})")
+    return 0
+
+
+def _extract_real_counter_map_strict(
+    raw_map: Any,
+    *,
+    label: str,
+) -> tuple[dict[str, int] | None, list[str]]:
+    """Strictly parse `{route_or_target: {'real': int, ...}}` without defaulting missing maps or fields."""
+    if not isinstance(raw_map, dict):
+        return None, [f"missing or non-object counter map: {label}"]
+    out: dict[str, int] = {}
+    errs: list[str] = []
+    for k, v in raw_map.items():
+        if not isinstance(v, dict):
+            errs.append(f"{label}.{k} is not an object")
+            continue
+        raw_real = v.get("real")
+        if isinstance(raw_real, bool) or not isinstance(raw_real, int) or raw_real < 0:
+            errs.append(f"{label}.{k}.real is missing or invalid ({raw_real!r})")
+            continue
+        out[str(k)] = int(raw_real)
+    if errs:
+        return None, errs
+    return out, []
+
+
+def record_b4_forwarding_baseline(
+    *,
+    repo_root: Path,
+    short_observation_file: Path | None = None,
+    bridge_url: str = "http://127.0.0.1:8960",
+    lock_fd: int | None = None,
+    reset_window: bool = False,
+    reset_reason: str = "",
+) -> tuple[bool, dict[str, Any], list[str]]:
+    """Capture B4 cutover completion baseline (or verifiable window reset) from `short_observation_metrics.json` & `:8960/healthz`."""
+    repo_abs = repo_root.expanduser().resolve()
+    lock_file, j_path, _, _ = _canonical_ops_paths(repo_abs)
+    b_path = repo_abs / DEFAULT_BASELINE_SNAPSHOT_REL_PATH
+    obs_path = (
+        short_observation_file.expanduser().resolve()
+        if short_observation_file is not None
+        else (repo_abs / DEFAULT_SHORT_OBSERVATION_REL_PATH)
+    )
+    out_path = repo_abs / DEFAULT_B4_FORWARDING_BASELINE_REL_PATH
+    errors: list[str] = []
+
+    baseline, b_err = _read_baseline_snapshot_strict(b_path)
+    if b_err is not None:
+        errors.append(b_err)
+    elif baseline is None:
+        errors.append(f"baseline-snapshot.json missing: {b_path}")
+    else:
+        if str(baseline.get("active_batch") or "").strip() != "b4":
+            errors.append(f"baseline active_batch={baseline.get('active_batch')!r} (expected 'b4')")
+        if baseline.get("pending_transition") is not None:
+            errors.append(f"baseline has unfinished pending_transition={baseline.get('pending_transition')!r}")
+
+    journal, j_err = _read_journal_strict(j_path)
+    if j_err is not None:
+        errors.append(j_err)
+    elif journal is None:
+        errors.append(f"handoff-journal.json missing: {j_path}")
+    else:
+        j_op = str(journal.get("operation") or "").strip()
+        j_op_id = str(journal.get("operation_id") or "").strip()
+        if j_op != "switch_b4":
+            errors.append(f"handoff-journal.json operation={j_op!r} (expected 'switch_b4')")
+        if not j_op_id:
+            errors.append("handoff-journal.json missing non-empty operation_id for switch_b4")
+        if reset_window and journal.get("completed") is not True:
+            errors.append(
+                f"--reset-window requires completed switch_b4 journal (got completed={journal.get('completed')!r})"
+            )
+
+    if not obs_path.is_file():
+        return False, {}, errors + [f"short_observation_metrics.json missing: {obs_path}"]
+    try:
+        obs = json.loads(obs_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, {}, errors + [f"short_observation_metrics.json unreadable/invalid JSON ({obs_path}): {exc}"]
+    if not isinstance(obs, dict) or obs.get("schema_version") != 1:
+        return False, {}, errors + [f"unsupported schema_version in {obs_path}"]
+
+    t_live = obs.get("t_metrics_live")
+    last_sample_at = obs.get("last_sample_at")
+    if _parse_iso_utc_strict(t_live) is None:
+        errors.append("t_metrics_live is missing or invalid")
+    if _parse_iso_utc_strict(last_sample_at) is None:
+        errors.append("last_sample_at is missing or invalid")
+    if obs.get("last_sample_valid") is not True:
+        errors.append(f"last_sample_valid={obs.get('last_sample_valid')!r} (expected True)")
+
+    raw_eff = obs.get("effective_observation_seconds")
+    raw_unobs = obs.get("unobserved_seconds")
+    raw_samples = obs.get("total_samples")
+    if isinstance(raw_eff, bool) or not isinstance(raw_eff, (int, float)) or float(raw_eff) < 0:
+        errors.append(f"invalid effective_observation_seconds={raw_eff!r}")
+    if isinstance(raw_unobs, bool) or not isinstance(raw_unobs, (int, float)) or float(raw_unobs) < 0:
+        errors.append(f"invalid unobserved_seconds={raw_unobs!r}")
+    if isinstance(raw_samples, bool) or not isinstance(raw_samples, int) or raw_samples < 1:
+        errors.append(f"invalid total_samples={raw_samples!r}")
+
+    lb_svc = ((obs.get("services") or {}).get("legacy_bridge_8960")) if isinstance(obs.get("services"), dict) else None
+    calls_base: dict[str, int] | None = None
+    ingests_base: dict[str, int] | None = None
+    cum_calls_base: dict[str, int] | None = None
+    cum_ingests_base: dict[str, int] | None = None
+    if not isinstance(lb_svc, dict):
+        errors.append("missing services.legacy_bridge_8960 in short_observation_metrics.json")
+    else:
+        acc = lb_svc.get("accumulated")
+        if not isinstance(acc, dict):
+            errors.append("missing services.legacy_bridge_8960.accumulated")
+        else:
+            calls_base, c_errs = _extract_real_counter_map_strict(
+                acc.get("legacy_forwarded_calls_by_route"),
+                label="accumulated.legacy_forwarded_calls_by_route",
+            )
+            ingests_base, i_errs = _extract_real_counter_map_strict(
+                acc.get("legacy_forwarded_ingests_by_target"),
+                label="accumulated.legacy_forwarded_ingests_by_target",
+            )
+            errors.extend(c_errs)
+            errors.extend(i_errs)
+        last_cum = lb_svc.get("last_cumulative_counters")
+        if isinstance(last_cum, dict):
+            if isinstance(last_cum.get("legacy_forwarded_calls_by_route"), dict):
+                cum_calls_base, _ = _extract_real_counter_map_strict(
+                    last_cum.get("legacy_forwarded_calls_by_route"),
+                    label="last_cumulative_counters.legacy_forwarded_calls_by_route",
+                )
+            if isinstance(last_cum.get("legacy_forwarded_ingests_by_target"), dict):
+                cum_ingests_base, _ = _extract_real_counter_map_strict(
+                    last_cum.get("legacy_forwarded_ingests_by_target"),
+                    label="last_cumulative_counters.legacy_forwarded_ingests_by_target",
+                )
+
+    code, live_h, err = _http_request("GET", f"{bridge_url.rstrip('/')}/healthz", timeout_s=5.0)
+    if err or code != 200 or not isinstance(live_h, dict):
+        errors.append(f"GET {bridge_url.rstrip('/')}/healthz failed (code={code}, err={err})")
+    else:
+        if live_h.get("ok") is not True or live_h.get("draining") is True:
+            errors.append(f"bridge /healthz not ready (ok={live_h.get('ok')!r}, draining={live_h.get('draining')!r})")
+        live_cum = live_h.get("forwarding_counters_cumulative")
+        if isinstance(live_cum, dict):
+            if cum_calls_base is None and isinstance(live_cum.get("legacy_forwarded_calls_by_route"), dict):
+                cum_calls_base, _ = _extract_real_counter_map_strict(
+                    live_cum.get("legacy_forwarded_calls_by_route"),
+                    label="live_healthz.forwarding_counters_cumulative.legacy_forwarded_calls_by_route",
+                )
+            if cum_ingests_base is None and isinstance(live_cum.get("legacy_forwarded_ingests_by_target"), dict):
+                cum_ingests_base, _ = _extract_real_counter_map_strict(
+                    live_cum.get("legacy_forwarded_ingests_by_target"),
+                    label="live_healthz.forwarding_counters_cumulative.legacy_forwarded_ingests_by_target",
+                )
+
+    if errors:
+        return False, {}, errors
+
+    assert isinstance(lb_svc, dict) and calls_base is not None and ingests_base is not None
+    assert isinstance(journal, dict)
+    cur_op_id = str(journal.get("operation_id") or "").strip()
+
+    recorded_at = datetime.now(timezone.utc).isoformat()
+    snapshot_fields: dict[str, Any] = {
+        "recorded_at": recorded_at,
+        "t_metrics_live": t_live,
+        "baseline_last_sample_at": last_sample_at,
+        "baseline_effective_observation_seconds": float(raw_eff),
+        "baseline_unobserved_seconds": float(raw_unobs),
+        "baseline_total_samples": int(raw_samples),
+        "baseline_boot_id_8960": str(lb_svc.get("last_boot_id") or "").strip(),
+        "baseline_boot_changes_8960": int(lb_svc.get("boot_changes", 0) or 0),
+        "baseline_reconciled_boot_changes_8960": int(lb_svc.get("reconciled_boot_changes", 0) or 0),
+        "baseline_unreconciled_boot_change_count_8960": int(
+            lb_svc.get("unreconciled_boot_change_count", 0) or 0
+        ),
+        "baseline_legacy_forwarded_calls_by_route": calls_base,
+        "baseline_legacy_forwarded_ingests_by_target": ingests_base,
+    }
+    if cum_calls_base is not None:
+        snapshot_fields["baseline_cumulative_calls_by_route"] = cum_calls_base
+    if cum_ingests_base is not None:
+        snapshot_fields["baseline_cumulative_ingests_by_target"] = cum_ingests_base
+
+    switch_baseline = dict(snapshot_fields)
+    window_reset_count = 0
+    window_reset_history: list[dict[str, Any]] = []
+
+    try:
+        with _hold_or_verify_ops_lock(lock_file, lock_fd=lock_fd, caller_tag="preflight:record-b4-forwarding-baseline"):
+            if reset_window:
+                if not out_path.is_file():
+                    return False, {}, [
+                        f"--reset-window requires an existing switch baseline at {out_path}"
+                    ]
+                try:
+                    prev_doc = json.loads(out_path.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    return False, {}, [f"existing baseline unreadable ({out_path}): {exc}"]
+                if not isinstance(prev_doc, dict) or prev_doc.get("schema_version") != 1:
+                    return False, {}, [f"existing baseline has invalid schema ({out_path})"]
+                prev_op_id = str(prev_doc.get("operation_id") or "").strip()
+                if prev_op_id != cur_op_id:
+                    return False, {}, [
+                        f"cannot --reset-window: existing baseline belongs to operation_id={prev_op_id!r}, "
+                        f"but current switch_b4 journal records {cur_op_id!r}"
+                    ]
+                if isinstance(prev_doc.get("switch_baseline"), dict):
+                    switch_baseline = dict(prev_doc["switch_baseline"])
+                else:
+                    switch_baseline = {
+                        k: v
+                        for k, v in prev_doc.items()
+                        if k
+                        not in (
+                            "schema_version",
+                            "operation_id",
+                            "switch_baseline",
+                            "window_reset_count",
+                            "window_reset_history",
+                        )
+                    }
+                prev_hist = prev_doc.get("window_reset_history")
+                if isinstance(prev_hist, list):
+                    window_reset_history = [dict(x) for x in prev_hist if isinstance(x, dict)]
+                window_reset_count = int(prev_doc.get("window_reset_count", 0) or 0) + 1
+                window_reset_history.append(
+                    {
+                        "reset_index": window_reset_count,
+                        "reset_at": recorded_at,
+                        "reason": str(reset_reason or "manual_window_reset").strip(),
+                        "previous_recorded_at": prev_doc.get("recorded_at"),
+                        "previous_last_sample_at": prev_doc.get("baseline_last_sample_at"),
+                        "previous_total_samples": prev_doc.get("baseline_total_samples"),
+                        "previous_unobserved_seconds": prev_doc.get("baseline_unobserved_seconds"),
+                        "new_last_sample_at": last_sample_at,
+                    }
+                )
+                window_reset_history = window_reset_history[-50:]
+
+            payload = {
+                "schema_version": 1,
+                "operation_id": cur_op_id,
+                **snapshot_fields,
+                "switch_baseline": switch_baseline,
+                "window_reset_count": window_reset_count,
+                "window_reset_history": window_reset_history,
+            }
+            _atomic_write_text(
+                out_path,
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                mode=0o600,
+            )
+    except RuntimeError as exc:
+        return False, {}, [str(exc)]
+    return True, {"ok": True, "path": str(out_path), **payload}, []
+
+
+def cmd_record_b4_forwarding_baseline(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo).expanduser().resolve() if args.repo else _default_repo_root()
+    obs_file = Path(args.short_observation_file).expanduser().resolve() if args.short_observation_file else None
+    lock_fd = int(args.lock_fd) if getattr(args, "lock_fd", None) is not None else None
+    ok, payload, errs = record_b4_forwarding_baseline(
+        repo_root=repo_root,
+        short_observation_file=obs_file,
+        bridge_url=str(args.bridge_url or "http://127.0.0.1:8960"),
+        lock_fd=lock_fd,
+        reset_window=bool(getattr(args, "reset_window", False)),
+        reset_reason=str(getattr(args, "reason", "") or ""),
+    )
+    if not ok:
+        for e in errs:
+            print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+    if args.print_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"B4_FORWARDING_BASELINE_OK: {payload['path']}")
+    return 0
+
+
+def evaluate_b4_forwarding_exit(
+    *,
+    repo_root: Path,
+    short_observation_file: Path | None = None,
+    forwarding_baseline_file: Path | None = None,
+    bridge_url: str = "http://127.0.0.1:8960",
+    min_days: float = 14.0,
+    max_stale_seconds: float = 300.0,
+    now_dt: datetime | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Fail-closed 14-day completeness & zero-forwarding gate for Chapter 4 (`forward_migrated -> discord_only`).
+
+    Refuses to pass whenever any period in the 14-day window lacks sampling, cross-restart
+    accumulation is discontinuous/reset, required counter fields are missing, or records are unreadable.
+    """
+    repo_abs = repo_root.expanduser().resolve()
+    b_path = repo_abs / DEFAULT_BASELINE_SNAPSHOT_REL_PATH
+    _, j_path, _, _ = _canonical_ops_paths(repo_abs)
+    obs_path = (
+        short_observation_file.expanduser().resolve()
+        if short_observation_file is not None
+        else (repo_abs / DEFAULT_SHORT_OBSERVATION_REL_PATH)
+    )
+    fwd_base_path = (
+        forwarding_baseline_file.expanduser().resolve()
+        if forwarding_baseline_file is not None
+        else (repo_abs / DEFAULT_B4_FORWARDING_BASELINE_REL_PATH)
+    )
+
+    errors: list[str] = []
+    gaps: list[dict[str, Any]] = []
+    nonzero_calls_delta: dict[str, int] = {}
+    nonzero_ingests_delta: dict[str, int] = {}
+    live_nonzero_calls_delta: dict[str, int] = {}
+    live_nonzero_ingests_delta: dict[str, int] = {}
+    window_info: dict[str, Any] = {}
+
+    def _finish() -> tuple[bool, dict[str, Any]]:
+        ok = (
+            len(errors) == 0
+            and len(gaps) == 0
+            and len(nonzero_calls_delta) == 0
+            and len(nonzero_ingests_delta) == 0
+            and len(live_nonzero_calls_delta) == 0
+            and len(live_nonzero_ingests_delta) == 0
+        )
+        return ok, {
+            "ok": ok,
+            "eligible": ok,
+            "window": window_info,
+            "gaps": gaps,
+            "errors": errors,
+            "nonzero_real_calls_delta": nonzero_calls_delta,
+            "nonzero_real_ingests_delta": nonzero_ingests_delta,
+            "live_nonzero_real_calls_delta": live_nonzero_calls_delta,
+            "live_nonzero_real_ingests_delta": live_nonzero_ingests_delta,
+        }
+
+    # 1. Verify active batch & completed switch_b4 journal
+    baseline, b_err = _read_baseline_snapshot_strict(b_path)
+    if b_err is not None:
+        errors.append(b_err)
+    elif baseline is None:
+        errors.append(f"baseline-snapshot.json missing: {b_path}")
+    else:
+        if str(baseline.get("active_batch") or "").strip() != "b4":
+            errors.append(f"baseline active_batch={baseline.get('active_batch')!r} (expected 'b4')")
+        if baseline.get("pending_transition") is not None:
+            errors.append(f"baseline has unfinished pending_transition={baseline.get('pending_transition')!r}")
+
+    journal, j_err = _read_journal_strict(j_path)
+    if j_err is not None:
+        errors.append(j_err)
+    elif journal is None:
+        errors.append(f"handoff-journal.json missing: {j_path}")
+    else:
+        if str(journal.get("operation") or "").strip() != "switch_b4" or journal.get("completed") is not True:
+            errors.append(
+                f"handoff-journal.json does not confirm completed switch_b4 "
+                f"(operation={journal.get('operation')!r}, completed={journal.get('completed')!r})"
+            )
+
+    # 2. Load B4 forwarding completion baseline (recorded at Step 10)
+    fwd_base: dict[str, Any] | None = None
+    if not fwd_base_path.is_file():
+        errors.append(f"B4 forwarding baseline missing: {fwd_base_path} (run record-b4-forwarding-baseline at B4 completion)")
+    else:
+        try:
+            raw_fb = json.loads(fwd_base_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"B4 forwarding baseline unreadable/corrupt JSON ({fwd_base_path}): {exc}")
+        else:
+            if not isinstance(raw_fb, dict) or raw_fb.get("schema_version") != 1:
+                errors.append(f"B4 forwarding baseline has invalid schema ({fwd_base_path})")
+            else:
+                fwd_base = raw_fb
+
+    # 3. Load short_observation_metrics.json strictly
+    obs: dict[str, Any] | None = None
+    if not obs_path.is_file():
+        errors.append(f"short_observation_metrics.json missing: {obs_path}")
+    else:
+        try:
+            raw_obs = json.loads(obs_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"short_observation_metrics.json unreadable/corrupt JSON ({obs_path}): {exc}")
+        else:
+            if not isinstance(raw_obs, dict) or raw_obs.get("schema_version") != 1:
+                errors.append(f"short_observation_metrics.json has invalid schema ({obs_path})")
+            else:
+                obs = raw_obs
+
+    if fwd_base is None or obs is None:
+        return _finish()
+
+    # 3b. Verify forwarding baseline belongs to the CURRENT completed switch_b4 operation_id
+    cur_journal_op_id = str((journal or {}).get("operation_id") or "").strip() if isinstance(journal, dict) else ""
+    base_op_id = str(fwd_base.get("operation_id") or "").strip()
+    if not cur_journal_op_id:
+        errors.append("handoff-journal.json missing non-empty operation_id for current completed switch_b4")
+    if not base_op_id:
+        errors.append("B4 forwarding baseline missing non-empty operation_id")
+    elif cur_journal_op_id and base_op_id != cur_journal_op_id:
+        errors.append(
+            f"B4 forwarding baseline operation_id mismatch: baseline={base_op_id!r} vs "
+            f"current completed switch_b4 journal={cur_journal_op_id!r} (stale baseline from prior cutover)"
+        )
+
+    # 4. Cross-restart & continuity checks
+    base_t_live = _parse_iso_utc_strict(fwd_base.get("t_metrics_live"))
+    cur_t_live = _parse_iso_utc_strict(obs.get("t_metrics_live"))
+    if base_t_live is None or cur_t_live is None or base_t_live != cur_t_live:
+        errors.append(
+            f"observation series discontinuity: t_metrics_live changed from "
+            f"{fwd_base.get('t_metrics_live')!r} to {obs.get('t_metrics_live')!r} (metrics file reset or recreated)"
+        )
+
+    base_sample_dt = _parse_iso_utc_strict(fwd_base.get("baseline_last_sample_at"))
+    rec_dt = _parse_iso_utc_strict(fwd_base.get("recorded_at"))
+    last_sample_dt = _parse_iso_utc_strict(obs.get("last_sample_at"))
+    if base_sample_dt is None or rec_dt is None:
+        errors.append("B4 forwarding baseline timestamps are missing or invalid")
+    if last_sample_dt is None:
+        errors.append("short_observation_metrics.json last_sample_at is missing or invalid")
+    if obs.get("last_sample_valid") is not True:
+        errors.append(f"last_sample_valid={obs.get('last_sample_valid')!r} (expected True)")
+
+    ref_now = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    if last_sample_dt is not None and max_stale_seconds > 0:
+        stale_s = (ref_now - last_sample_dt).total_seconds()
+        if stale_s > float(max_stale_seconds):
+            gaps.append(
+                {
+                    "kind": "stale_tail_gap",
+                    "start": last_sample_dt.isoformat(),
+                    "end": ref_now.isoformat(),
+                    "duration_seconds": round(stale_s, 3),
+                    "reason": f"last_sample_at is stale by {stale_s:.1f}s (> {max_stale_seconds:.0f}s)",
+                }
+            )
+
+    base_samples = fwd_base.get("baseline_total_samples")
+    cur_samples = obs.get("total_samples")
+    if (
+        isinstance(base_samples, bool)
+        or not isinstance(base_samples, int)
+        or isinstance(cur_samples, bool)
+        or not isinstance(cur_samples, int)
+        or cur_samples <= base_samples
+    ):
+        errors.append(
+            f"sample counter discontinuity: total_samples={cur_samples!r} vs baseline={base_samples!r}"
+        )
+
+    base_eff = fwd_base.get("baseline_effective_observation_seconds")
+    cur_eff = obs.get("effective_observation_seconds")
+    base_unobs = fwd_base.get("baseline_unobserved_seconds")
+    cur_unobs = obs.get("unobserved_seconds")
+    if (
+        isinstance(base_eff, bool)
+        or not isinstance(base_eff, (int, float))
+        or isinstance(cur_eff, bool)
+        or not isinstance(cur_eff, (int, float))
+    ):
+        errors.append("effective_observation_seconds missing or invalid")
+        delta_eff_s = -1.0
+    else:
+        delta_eff_s = float(cur_eff) - float(base_eff)
+        if delta_eff_s < 0:
+            errors.append(
+                f"effective_observation_seconds regressed ({cur_eff} < baseline {base_eff})"
+            )
+
+    if (
+        isinstance(base_unobs, bool)
+        or not isinstance(base_unobs, (int, float))
+        or isinstance(cur_unobs, bool)
+        or not isinstance(cur_unobs, (int, float))
+    ):
+        errors.append("unobserved_seconds missing or invalid")
+        delta_unobs_s = -1.0
+    else:
+        delta_unobs_s = float(cur_unobs) - float(base_unobs)
+        if delta_unobs_s < 0:
+            errors.append(f"unobserved_seconds regressed ({cur_unobs} < baseline {base_unobs})")
+
+    # 5. Window completeness & missing-sampling gap detection
+    req_seconds = max(0.0, float(min_days) * 86400.0)
+    win_start_dt: datetime | None = None
+    if base_sample_dt is not None and rec_dt is not None and last_sample_dt is not None:
+        win_start = max(base_sample_dt, rec_dt)
+        win_start_dt = win_start
+        wall_span_s = (last_sample_dt - win_start).total_seconds()
+        window_info = {
+            "operation_id": base_op_id,
+            "b4_window_start": win_start.isoformat(),
+            "last_sample_at": last_sample_dt.isoformat(),
+            "elapsed_calendar_days": round(wall_span_s / 86400.0, 3),
+            "required_days": float(min_days),
+            "delta_effective_observation_seconds": round(delta_eff_s, 3),
+            "delta_unobserved_seconds": round(delta_unobs_s, 3),
+            "window_reset_count": int(fwd_base.get("window_reset_count", 0) or 0),
+        }
+        if wall_span_s < req_seconds:
+            gaps.append(
+                {
+                    "kind": "insufficient_window_duration",
+                    "start": win_start.isoformat(),
+                    "end": last_sample_dt.isoformat(),
+                    "duration_seconds": round(max(0.0, req_seconds - wall_span_s), 3),
+                    "reason": f"elapsed {wall_span_s / 86400.0:.2f}d < required {min_days:.1f}d",
+                }
+            )
+
+        raw_windows = obs.get("unobserved_windows")
+        if not isinstance(raw_windows, list):
+            errors.append("unobserved_windows missing or not a list in short_observation_metrics.json")
+        else:
+            for idx, w in enumerate(raw_windows):
+                if not isinstance(w, dict):
+                    errors.append(f"unobserved_windows[{idx}] is not an object")
+                    continue
+                ws = _parse_iso_utc_strict(w.get("start"))
+                we = _parse_iso_utc_strict(w.get("end"))
+                if ws is None or we is None:
+                    errors.append(f"unobserved_windows[{idx}] has invalid timestamps")
+                    continue
+                if we > win_start and ws < last_sample_dt:
+                    gaps.append(
+                        {
+                            "kind": "unobserved_window",
+                            "start": ws.isoformat(),
+                            "end": we.isoformat(),
+                            "duration_seconds": round(float(w.get("duration_seconds") or (we - ws).total_seconds()), 3),
+                            "reason": str(w.get("reason") or "sampling_gap"),
+                        }
+                    )
+
+        if delta_unobs_s > 0.0 and not any(g["kind"] == "unobserved_window" for g in gaps):
+            gaps.append(
+                {
+                    "kind": "unobserved_seconds_increased",
+                    "start": win_start.isoformat(),
+                    "end": last_sample_dt.isoformat(),
+                    "duration_seconds": round(delta_unobs_s, 3),
+                    "reason": f"unobserved_seconds increased by {delta_unobs_s:.1f}s during B4 window (rolled past window ring buffer)",
+                }
+            )
+
+        if delta_eff_s >= 0.0 and wall_span_s > 0.0:
+            missing_eff_s = wall_span_s - delta_eff_s
+            if missing_eff_s > 5.0:
+                gaps.append(
+                    {
+                        "kind": "effective_coverage_shortfall",
+                        "start": win_start.isoformat(),
+                        "end": last_sample_dt.isoformat(),
+                        "duration_seconds": round(missing_eff_s, 3),
+                        "reason": (
+                            f"effective observation delta ({delta_eff_s:.1f}s) is {missing_eff_s:.1f}s "
+                            f"shorter than wall span ({wall_span_s:.1f}s)"
+                        ),
+                    }
+                )
+            elif delta_eff_s < req_seconds:
+                gaps.append(
+                    {
+                        "kind": "effective_duration_shortfall",
+                        "start": win_start.isoformat(),
+                        "end": last_sample_dt.isoformat(),
+                        "duration_seconds": round(req_seconds - delta_eff_s, 3),
+                        "reason": f"effective observation delta ({delta_eff_s:.1f}s) < required {req_seconds:.1f}s",
+                    }
+                )
+
+    # 6. Strict cross-restart accumulated forwarding counter delta (baseline subtracted)
+    services = obs.get("services")
+    lb_svc = services.get("legacy_bridge_8960") if isinstance(services, dict) else None
+    if not isinstance(lb_svc, dict):
+        errors.append("missing services.legacy_bridge_8960 in short_observation_metrics.json")
+        return _finish()
+
+    base_boot_changes = fwd_base.get("baseline_boot_changes_8960")
+    cur_boot_changes = lb_svc.get("boot_changes")
+    if (
+        isinstance(base_boot_changes, bool)
+        or not isinstance(base_boot_changes, int)
+        or isinstance(cur_boot_changes, bool)
+        or not isinstance(cur_boot_changes, int)
+        or cur_boot_changes < base_boot_changes
+    ):
+        errors.append(
+            f"boot_changes discontinuity for legacy_bridge_8960: current={cur_boot_changes!r} < baseline={base_boot_changes!r}"
+        )
+    boot_changes_delta: int | None = (
+        int(cur_boot_changes) - int(base_boot_changes)
+        if isinstance(cur_boot_changes, int)
+        and not isinstance(cur_boot_changes, bool)
+        and isinstance(base_boot_changes, int)
+        and not isinstance(base_boot_changes, bool)
+        else None
+    )
+    window_info["boot_changes_8960_delta"] = boot_changes_delta
+
+    # Fail-closed check for unreconciled restarts (restarts without persisted previous-boot final counters)
+    # and same-boot counter regressions inside the B4 observation window.
+    unrec_gaps_added = 0
+    raw_unrec_list = lb_svc.get("unreconciled_boot_changes")
+    if isinstance(raw_unrec_list, list):
+        for idx, item in enumerate(raw_unrec_list):
+            if not isinstance(item, dict):
+                errors.append(f"legacy_bridge_8960.unreconciled_boot_changes[{idx}] is not an object")
+                continue
+            u_end = _parse_iso_utc_strict(item.get("end"))
+            if win_start_dt is None or u_end is None or u_end > win_start_dt:
+                unrec_gaps_added += 1
+                gaps.append(
+                    {
+                        "kind": "unreconciled_bridge_restart",
+                        "start": str(item.get("start") or ""),
+                        "end": str(item.get("end") or ""),
+                        "duration_seconds": 0.0,
+                        "reason": (
+                            f"bridge :8960 restarted ({item.get('prev_boot_id')} -> {item.get('cur_boot_id')}) "
+                            f"without reconciled previous-boot final counters ({item.get('reason')}); "
+                            f"pre-restart forwarding traffic cannot be proven zero"
+                        ),
+                    }
+                )
+
+    base_unrec_cnt = fwd_base.get("baseline_unreconciled_boot_change_count_8960", 0)
+    cur_unrec_cnt = lb_svc.get("unreconciled_boot_change_count", 0)
+    if (
+        isinstance(base_unrec_cnt, int)
+        and not isinstance(base_unrec_cnt, bool)
+        and isinstance(cur_unrec_cnt, int)
+        and not isinstance(cur_unrec_cnt, bool)
+    ):
+        if cur_unrec_cnt < base_unrec_cnt:
+            errors.append(
+                f"unreconciled_boot_change_count regressed ({cur_unrec_cnt} < baseline {base_unrec_cnt})"
+            )
+        elif cur_unrec_cnt > base_unrec_cnt and unrec_gaps_added == 0:
+            unrec_gaps_added += cur_unrec_cnt - base_unrec_cnt
+            gaps.append(
+                {
+                    "kind": "unreconciled_bridge_restart",
+                    "start": str(win_start_dt.isoformat() if win_start_dt else ""),
+                    "end": str(obs.get("last_sample_at") or ""),
+                    "duration_seconds": 0.0,
+                    "reason": (
+                        f"unreconciled_boot_change_count increased by {cur_unrec_cnt - base_unrec_cnt} "
+                        f"during B4 window (rolled past ring buffer)"
+                    ),
+                }
+            )
+
+    if boot_changes_delta is not None and boot_changes_delta > 0:
+        base_rec_cnt = fwd_base.get("baseline_reconciled_boot_changes_8960")
+        cur_rec_cnt = lb_svc.get("reconciled_boot_changes")
+        if (
+            isinstance(base_rec_cnt, bool)
+            or not isinstance(base_rec_cnt, int)
+            or isinstance(cur_rec_cnt, bool)
+            or not isinstance(cur_rec_cnt, int)
+            or cur_rec_cnt < base_rec_cnt
+            or (cur_rec_cnt - base_rec_cnt) < boot_changes_delta
+        ):
+            if unrec_gaps_added == 0:
+                gaps.append(
+                    {
+                        "kind": "unreconciled_bridge_restart",
+                        "start": str(win_start_dt.isoformat() if win_start_dt else ""),
+                        "end": str(obs.get("last_sample_at") or ""),
+                        "duration_seconds": 0.0,
+                        "reason": (
+                            f"legacy_bridge_8960 had {boot_changes_delta} boot_id change(s) in B4 window, "
+                            f"but reconciled_boot_changes delta ({cur_rec_cnt!r} - {base_rec_cnt!r}) does not "
+                            f"account for every restart; pre-restart traffic may have been lost"
+                        ),
+                    }
+                )
+
+    raw_regs = lb_svc.get("counter_regressions")
+    if isinstance(raw_regs, list):
+        for idx, reg in enumerate(raw_regs):
+            if not isinstance(reg, dict):
+                errors.append(f"legacy_bridge_8960.counter_regressions[{idx}] is not an object")
+                continue
+            r_at = _parse_iso_utc_strict(reg.get("at"))
+            if win_start_dt is None or r_at is None or r_at > win_start_dt:
+                errors.append(
+                    f"counter regression in {reg.get('field')}.{reg.get('key')}.{reg.get('metric')}: "
+                    f"{reg.get('prev')} -> {reg.get('current')} ({reg.get('reason')})"
+                )
+
+    if lb_svc.get("last_http_status") != 200 or lb_svc.get("last_draining") is not False:
+        errors.append(
+            f"legacy_bridge_8960 unhealthy at last sample "
+            f"(last_http_status={lb_svc.get('last_http_status')!r}, last_draining={lb_svc.get('last_draining')!r})"
+        )
+
+    lb_acc = lb_svc.get("accumulated")
+    if not isinstance(lb_acc, dict):
+        errors.append("missing services.legacy_bridge_8960.accumulated")
+        return _finish()
+
+    cur_calls, cc_errs = _extract_real_counter_map_strict(
+        lb_acc.get("legacy_forwarded_calls_by_route"),
+        label="accumulated.legacy_forwarded_calls_by_route",
+    )
+    cur_ingests, ci_errs = _extract_real_counter_map_strict(
+        lb_acc.get("legacy_forwarded_ingests_by_target"),
+        label="accumulated.legacy_forwarded_ingests_by_target",
+    )
+    errors.extend(cc_errs)
+    errors.extend(ci_errs)
+
+    base_calls = fwd_base.get("baseline_legacy_forwarded_calls_by_route")
+    base_ingests = fwd_base.get("baseline_legacy_forwarded_ingests_by_target")
+    if not isinstance(base_calls, dict) or not isinstance(base_ingests, dict):
+        errors.append("B4 forwarding baseline missing baseline counter maps")
+    else:
+        if cur_calls is not None:
+            for k in sorted(set(cur_calls.keys()) | set(base_calls.keys())):
+                cv = cur_calls.get(k)
+                bv = int(base_calls.get(k, 0))
+                if cv is None:
+                    errors.append(f"accumulated.legacy_forwarded_calls_by_route.{k} disappeared since baseline")
+                elif cv < bv:
+                    errors.append(
+                        f"accumulated.legacy_forwarded_calls_by_route.{k}.real regressed ({cv} < baseline {bv})"
+                    )
+                elif cv > bv:
+                    nonzero_calls_delta[k] = cv - bv
+        if cur_ingests is not None:
+            for k in sorted(set(cur_ingests.keys()) | set(base_ingests.keys())):
+                cv = cur_ingests.get(k)
+                bv = int(base_ingests.get(k, 0))
+                if cv is None:
+                    errors.append(f"accumulated.legacy_forwarded_ingests_by_target.{k} disappeared since baseline")
+                elif cv < bv:
+                    errors.append(
+                        f"accumulated.legacy_forwarded_ingests_by_target.{k}.real regressed ({cv} < baseline {bv})"
+                    )
+                elif cv > bv:
+                    nonzero_ingests_delta[k] = cv - bv
+
+    # 7. Cross-check live :8960/healthz (ensures no uncollected forwarding since last sample)
+    h_code, live_h, h_err = _http_request("GET", f"{bridge_url.rstrip('/')}/healthz", timeout_s=5.0)
+    if h_err or h_code != 200 or not isinstance(live_h, dict):
+        errors.append(f"GET {bridge_url.rstrip('/')}/healthz failed (code={h_code}, err={h_err})")
+    else:
+        live_boot = str(live_h.get("boot_id") or "").strip()
+        obs_boot = str(lb_svc.get("last_boot_id") or "").strip()
+        live_calls, lc_errs = _extract_real_counter_map_strict(
+            live_h.get("legacy_forwarded_calls_by_route"),
+            label="live_healthz.legacy_forwarded_calls_by_route",
+        )
+        live_ingests, li_errs = _extract_real_counter_map_strict(
+            live_h.get("legacy_forwarded_ingests_by_target"),
+            label="live_healthz.legacy_forwarded_ingests_by_target",
+        )
+        errors.extend(lc_errs)
+        errors.extend(li_errs)
+        last_raw = lb_svc.get("last_raw_counters") if isinstance(lb_svc.get("last_raw_counters"), dict) else {}
+        if not live_boot:
+            errors.append("live :8960/healthz missing boot_id")
+        elif obs_boot and live_boot != obs_boot:
+            gaps.append(
+                {
+                    "kind": "uncollected_bridge_restart",
+                    "start": str(obs.get("last_sample_at") or ""),
+                    "end": ref_now.isoformat(),
+                    "duration_seconds": 0.0,
+                    "reason": (
+                        f"live :8960 boot_id ({live_boot}) differs from last sampled boot_id ({obs_boot}); "
+                        "wait for exporter sample to confirm restart continuity"
+                    ),
+                }
+            )
+            if live_calls is not None:
+                for k, v in live_calls.items():
+                    if v > 0:
+                        live_nonzero_calls_delta[k] = v
+            if live_ingests is not None:
+                for k, v in live_ingests.items():
+                    if v > 0:
+                        live_nonzero_ingests_delta[k] = v
+        else:
+            raw_calls_map = last_raw.get("legacy_forwarded_calls_by_route")
+            raw_ingests_map = last_raw.get("legacy_forwarded_ingests_by_target")
+            if live_calls is not None:
+                prev_raw_calls = (
+                    {str(k): int(v.get("real", 0)) for k, v in raw_calls_map.items() if isinstance(v, dict)}
+                    if isinstance(raw_calls_map, dict)
+                    else {}
+                )
+                for k in sorted(set(live_calls.keys()) | set(prev_raw_calls.keys())):
+                    v = live_calls.get(k)
+                    pv = prev_raw_calls.get(k, 0)
+                    if v is None:
+                        if pv > 0:
+                            errors.append(
+                                f"live :8960/healthz legacy_forwarded_calls_by_route.{k}.real disappeared "
+                                f"(last_sample={pv}) on same boot_id={live_boot}"
+                            )
+                    elif v < pv:
+                        errors.append(
+                            f"live :8960/healthz legacy_forwarded_calls_by_route.{k}.real regressed "
+                            f"({v} < last_sample {pv}) on same boot_id={live_boot}"
+                        )
+                    elif v > pv:
+                        live_nonzero_calls_delta[k] = v - pv
+            if live_ingests is not None:
+                prev_raw_ingests = (
+                    {str(k): int(v.get("real", 0)) for k, v in raw_ingests_map.items() if isinstance(v, dict)}
+                    if isinstance(raw_ingests_map, dict)
+                    else {}
+                )
+                for k in sorted(set(live_ingests.keys()) | set(prev_raw_ingests.keys())):
+                    v = live_ingests.get(k)
+                    pv = prev_raw_ingests.get(k, 0)
+                    if v is None:
+                        if pv > 0:
+                            errors.append(
+                                f"live :8960/healthz legacy_forwarded_ingests_by_target.{k}.real disappeared "
+                                f"(last_sample={pv}) on same boot_id={live_boot}"
+                            )
+                    elif v < pv:
+                        errors.append(
+                            f"live :8960/healthz legacy_forwarded_ingests_by_target.{k}.real regressed "
+                            f"({v} < last_sample {pv}) on same boot_id={live_boot}"
+                        )
+                    elif v > pv:
+                        live_nonzero_ingests_delta[k] = v - pv
+
+        # Optional cross-check against persisted cross-restart cumulative ledger on live :8960/healthz
+        live_cum = live_h.get("forwarding_counters_cumulative")
+        base_cum_calls = fwd_base.get("baseline_cumulative_calls_by_route")
+        base_cum_ingests = fwd_base.get("baseline_cumulative_ingests_by_target")
+        if isinstance(live_cum, dict):
+            if isinstance(base_cum_calls, dict) and isinstance(live_cum.get("legacy_forwarded_calls_by_route"), dict):
+                lc_cum, lc_cum_errs = _extract_real_counter_map_strict(
+                    live_cum.get("legacy_forwarded_calls_by_route"),
+                    label="live_healthz.forwarding_counters_cumulative.legacy_forwarded_calls_by_route",
+                )
+                errors.extend(lc_cum_errs)
+                if lc_cum is not None:
+                    for k in sorted(set(lc_cum.keys()) | set(base_cum_calls.keys())):
+                        cv = lc_cum.get(k, 0)
+                        bv = int(base_cum_calls.get(k, 0))
+                        if cv < bv:
+                            errors.append(
+                                f"live cumulative legacy_forwarded_calls_by_route.{k}.real regressed ({cv} < baseline {bv})"
+                            )
+                        elif cv > bv and k not in live_nonzero_calls_delta and k not in nonzero_calls_delta:
+                            live_nonzero_calls_delta[k] = cv - bv
+            if isinstance(base_cum_ingests, dict) and isinstance(live_cum.get("legacy_forwarded_ingests_by_target"), dict):
+                li_cum, li_cum_errs = _extract_real_counter_map_strict(
+                    live_cum.get("legacy_forwarded_ingests_by_target"),
+                    label="live_healthz.forwarding_counters_cumulative.legacy_forwarded_ingests_by_target",
+                )
+                errors.extend(li_cum_errs)
+                if li_cum is not None:
+                    for k in sorted(set(li_cum.keys()) | set(base_cum_ingests.keys())):
+                        cv = li_cum.get(k, 0)
+                        bv = int(base_cum_ingests.get(k, 0))
+                        if cv < bv:
+                            errors.append(
+                                f"live cumulative legacy_forwarded_ingests_by_target.{k}.real regressed ({cv} < baseline {bv})"
+                            )
+                        elif cv > bv and k not in live_nonzero_ingests_delta and k not in nonzero_ingests_delta:
+                            live_nonzero_ingests_delta[k] = cv - bv
+
+    return _finish()
+
+
+def cmd_check_forwarding_exit(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo).expanduser().resolve() if args.repo else _default_repo_root()
+    obs_file = Path(args.short_observation_file).expanduser().resolve() if args.short_observation_file else None
+    base_file = Path(args.baseline_file).expanduser().resolve() if args.baseline_file else None
+    now_dt = _parse_iso_utc_strict(args.now_iso) if getattr(args, "now_iso", None) else None
+    ok, report = evaluate_b4_forwarding_exit(
+        repo_root=repo_root,
+        short_observation_file=obs_file,
+        forwarding_baseline_file=base_file,
+        bridge_url=str(args.bridge_url or "http://127.0.0.1:8960"),
+        min_days=float(args.min_days),
+        max_stale_seconds=float(args.max_stale_seconds),
+        now_dt=now_dt,
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        if ok:
+            print(
+                f"FORWARDING_EXIT_OK: eligible=true, elapsed_days={report['window'].get('elapsed_calendar_days')}, "
+                f"gaps=0, nonzero_real_delta=0"
+            )
+        else:
+            print("FORWARDING_EXIT_BLOCKED: eligible=false", file=sys.stderr)
+            for e in report["errors"]:
+                print(f"  ERROR: {e}", file=sys.stderr)
+            for g in report["gaps"]:
+                print(f"  GAP ({g.get('kind')}): {g.get('start')} -> {g.get('end')} ({g.get('duration_seconds')}s): {g.get('reason')}", file=sys.stderr)
+            if report["nonzero_real_calls_delta"]:
+                print(f"  NONZERO_REAL_CALLS_DELTA: {report['nonzero_real_calls_delta']}", file=sys.stderr)
+            if report["nonzero_real_ingests_delta"]:
+                print(f"  NONZERO_REAL_INGESTS_DELTA: {report['nonzero_real_ingests_delta']}", file=sys.stderr)
+    return 0 if ok else 1
+
+
+def cmd_alphaengine_lock_holder(args: argparse.Namespace) -> int:
+    """Inspect actual `.alphaengine.owner.lock` kernel lock & metadata, service liveness, and handoff receipt (§6.5 (3) #3).
+
+    Kernel file lock state and lock metadata are authoritative. When lock state is unknown,
+    holder cannot be confirmed, or kernel lock state contradicts `/healthz` (including when
+    a live process holds the kernel lock but its `/healthz` times out), exits non-zero with
+    `branch="ERROR"` so callers preserve admission pause and current services instead of
+    falling through to Branch C. In Branch C, any service whose `/healthz` is unreachable is
+    additionally verified via `launchctl` process state so a live-but-timed-out process is
+    never silently booted out without draining.
+    """
+    repo_root = Path(args.repo).expanduser().resolve() if args.repo else _default_repo_root()
+    home_dir = Path(args.home).expanduser().resolve() if args.home else Path.home().resolve()
+    rh_base = str(args.research_host_url or "http://127.0.0.1:8951").rstrip("/")
+    br_base = str(args.bridge_url or "http://127.0.0.1:8960").rstrip("/")
+    op_id = str(getattr(args, "operation_id", "") or "").strip()
+    require_valid_receipt = bool(getattr(args, "require_valid_receipt", False))
+
+    rh_code, rh_body, rh_err = _http_request("GET", f"{rh_base}/healthz", timeout_s=3.0)
+    br_code, br_body, br_err = _http_request("GET", f"{br_base}/healthz", timeout_s=3.0)
+
+    rh_alive = rh_code == 200 and isinstance(rh_body, dict)
+    br_alive = br_code == 200 and isinstance(br_body, dict)
+
+    probe_cfg = PreflightConfig(
+        repo_root=repo_root,
+        home_dir=home_dir,
+        plist_dir=home_dir / "Library" / "LaunchAgents",
+        backend_url="http://127.0.0.1:8000",
+        proxy_url="http://127.0.0.1:8943",
+        bridge_url=br_base,
+        research_host_url=rh_base,
+        budgets_file=repo_root / DEFAULT_BUDGETS_REL_PATH,
+        launchctl_bin=os.environ.get("LAUNCHCTL_BIN", "launchctl"),
+        uid=os.environ.get("DALTON_LAUNCHD_UID", ""),
+    )
+    rh_pid: int | None = None
+    rh_proc_state = "running" if rh_alive else "unknown"
+    rh_proc_detail: str | None = None
+    br_pid: int | None = None
+    br_proc_state = "running" if br_alive else "unknown"
+    br_proc_detail: str | None = None
+    if not rh_alive:
+        rh_pid, rh_proc_state, rh_proc_detail = _get_service_pid_readonly(
+            probe_cfg, "com.dalton.research-host"
+        )
+    if not br_alive:
+        br_pid, br_proc_state, br_proc_detail = _get_service_pid_readonly(
+            probe_cfg, "com.dalton.researchdata-bridge"
+        )
+
+    rh_ae = ((rh_body.get("probes") or {}).get("alphaengine") or {}) if rh_alive and isinstance(rh_body.get("probes"), dict) else {}
+    br_ae = (br_body.get("alphaengine") or {}) if br_alive and isinstance(br_body.get("alphaengine"), dict) else {}
+
+    rh_held = rh_alive and rh_ae.get("owner_lock_held") is True
+    br_held = br_alive and br_ae.get("owner_lock_held") is True
+    br_sealed = bool(br_ae.get("sealed", False)) or bool(br_ae.get("draining", False)) or bool(br_body.get("draining", False) if br_alive else False)
+
+    def _emit_error(error_msg: str, *, holder: str = "unknown", lock_info: dict[str, Any] | None = None, receipt: dict[str, Any] | None = None, receipt_ok: bool = False) -> int:
+        li = lock_info or {}
+        out = {
+            "ok": False,
+            "holder": holder,
+            "branch": "ERROR",
+            "error": error_msg,
+            "research_host_alive": rh_alive,
+            "research_host_process_state": rh_proc_state,
+            "research_host_pid": rh_pid,
+            "research_host_holds_lock": rh_held,
+            "bridge_alive": br_alive,
+            "bridge_process_state": br_proc_state,
+            "bridge_pid": br_pid,
+            "bridge_holds_lock": br_held,
+            "bridge_draining_or_sealed": br_sealed,
+            "lock_file_locked": li.get("locked"),
+            "lock_file": li.get("lock_file"),
+            "lock_meta": li.get("meta"),
+            "receipt_valid": bool(receipt_ok),
+            "receipt": receipt,
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        print(f"ERROR: {error_msg}", file=sys.stderr)
+        return 1
+
+    try:
+        ae_mod = _import_alphaengine_lock(repo_root)
+        cache_db = _resolve_alphaengine_cache_db_for_ops(args, repo_root, home_dir)
+        lock_info = _inspect_alphaengine_lock_strict(cache_db, repo_root=repo_root)
+        receipt = ae_mod.read_handoff_receipt(cache_db)
+        if op_id:
+            receipt_valid = bool(ae_mod.is_handoff_receipt_valid(receipt, expected_operation_id=op_id))
+        elif isinstance(receipt, dict):
+            receipt_valid = (
+                receipt.get("sealed") is True
+                and receipt.get("consumed") is not True
+                and int(receipt.get("wal_checkpoint_busy", 1)) == 0
+            )
+        else:
+            receipt_valid = False
+    except Exception as exc:
+        return _emit_error(f"failed inspecting .alphaengine.owner.lock: {type(exc).__name__}: {exc}")
+
+    if lock_info.get("error"):
+        return _emit_error(
+            f"cannot reliably inspect .alphaengine.owner.lock: {lock_info['error']}",
+            lock_info=lock_info,
+            receipt=receipt,
+        )
+
+    if rh_held and br_held:
+        return _emit_error(
+            "contradictory healthz: both :8951 and :8960 report alphaengine.owner_lock_held=true",
+            holder="conflict",
+            lock_info=lock_info,
+            receipt=receipt,
+        )
+
+    lock_locked = lock_info.get("locked")
+    lock_meta = lock_info.get("meta") if isinstance(lock_info.get("meta"), dict) else None
+    lock_meta_svc = str(lock_info.get("meta_service") or "").strip()
+
+    if lock_locked is None:
+        return _emit_error(
+            "kernel .alphaengine.owner.lock state is unknown; refusing to select rollback branch",
+            lock_info=lock_info,
+            receipt=receipt,
+        )
+
+    if lock_locked is True:
+        meta_holder = _classify_alphaengine_lock_service(lock_meta_svc, ae_mod)
+        if meta_holder is None:
+            return _emit_error(
+                f"kernel .alphaengine.owner.lock is HELD ({lock_info.get('lock_file')}), "
+                f"but lock metadata cannot confirm holder (meta={lock_meta!r}); refusing Branch C",
+                holder="unknown",
+                lock_info=lock_info,
+                receipt=receipt,
+            )
+        if meta_holder == ae_mod.OWNER_RESEARCH_HOST:
+            if br_held:
+                return _emit_error(
+                    "contradiction: kernel .alphaengine.owner.lock metadata names research_host_8951, "
+                    "but :8960/healthz claims owner_lock_held=true",
+                    holder="conflict",
+                    lock_info=lock_info,
+                    receipt=receipt,
+                )
+            if not rh_alive:
+                return _emit_error(
+                    f"kernel .alphaengine.owner.lock is HELD by research_host_8951, "
+                    f"but :8951/healthz is unreachable/timed out (code={rh_code}, err={rh_err}); "
+                    f"refusing Branch C to avoid booting out active lock holder without handoff",
+                    holder="research_host_8951",
+                    lock_info=lock_info,
+                    receipt=receipt,
+                )
+            if not rh_held:
+                return _emit_error(
+                    "contradiction: kernel .alphaengine.owner.lock is HELD by research_host_8951, "
+                    "but :8951/healthz reports probes.alphaengine.owner_lock_held=false",
+                    holder="research_host_8951",
+                    lock_info=lock_info,
+                    receipt=receipt,
+                )
+            holder = "research_host_8951"
+            branch = "A"
+        else:
+            if rh_held:
+                return _emit_error(
+                    "contradiction: kernel .alphaengine.owner.lock metadata names legacy_bridge_8960, "
+                    "but :8951/healthz claims owner_lock_held=true",
+                    holder="conflict",
+                    lock_info=lock_info,
+                    receipt=receipt,
+                )
+            if not br_alive:
+                return _emit_error(
+                    f"kernel .alphaengine.owner.lock is HELD by legacy_bridge_8960, "
+                    f"but :8960/healthz is unreachable/timed out (code={br_code}, err={br_err}); "
+                    f"refusing Branch C to avoid booting out active lock holder without handoff",
+                    holder="legacy_bridge_8960",
+                    lock_info=lock_info,
+                    receipt=receipt,
+                )
+            if not br_held:
+                return _emit_error(
+                    "contradiction: kernel .alphaengine.owner.lock is HELD by legacy_bridge_8960, "
+                    "but :8960/healthz reports alphaengine.owner_lock_held=false",
+                    holder="legacy_bridge_8960",
+                    lock_info=lock_info,
+                    receipt=receipt,
+                )
+            holder = "legacy_bridge_8960"
+            branch = "B"
+    else:
+        # Kernel lock is confirmed free (or lock file absent)
+        if rh_held or br_held:
+            claimed = "research_host_8951" if rh_held else "legacy_bridge_8960"
+            return _emit_error(
+                f"contradiction: {claimed}/healthz reports owner_lock_held=true, "
+                f"but kernel .alphaengine.owner.lock ({lock_info.get('lock_file')}) is NOT held",
+                holder="conflict",
+                lock_info=lock_info,
+                receipt=receipt,
+            )
+        if not br_alive and br_proc_state not in ("not_loaded", "no_pid"):
+            return _emit_error(
+                f"legacy bridge :8960 /healthz is unreachable/timed out (code={br_code}, err={br_err}), "
+                f"but launchd process state is {br_proc_state!r} (pid={br_pid}, detail={br_proc_detail}); "
+                f"refusing Branch C un-drained bootout while process may still handle forwarding/ingest",
+                holder="none",
+                lock_info=lock_info,
+                receipt=receipt,
+                receipt_ok=receipt_valid,
+            )
+        if not rh_alive and rh_proc_state not in ("not_loaded", "no_pid"):
+            return _emit_error(
+                f"research-host :8951 /healthz is unreachable/timed out (code={rh_code}, err={rh_err}), "
+                f"but launchd process state is {rh_proc_state!r} (pid={rh_pid}, detail={rh_proc_detail}); "
+                f"refusing Branch C un-drained bootout while process may still hold Guidepoint lock or serve requests",
+                holder="none",
+                lock_info=lock_info,
+                receipt=receipt,
+                receipt_ok=receipt_valid,
+            )
+        holder = "none"
+        branch = "C"
+
+    if require_valid_receipt and not receipt_valid:
+        return _emit_error(
+            f"handoff receipt validation failed (receipt_valid=false, operation_id={op_id!r}); "
+            f"do not proceed with normal handoff — inspect receipt or follow Appendix A.2 crash recovery",
+            holder=holder,
+            lock_info=lock_info,
+            receipt=receipt,
+            receipt_ok=False,
+        )
+
+    out = {
+        "ok": True,
+        "holder": holder,
+        "branch": branch,
+        "research_host_alive": rh_alive,
+        "research_host_process_state": rh_proc_state,
+        "research_host_pid": rh_pid,
+        "research_host_holds_lock": rh_held,
+        "bridge_alive": br_alive,
+        "bridge_process_state": br_proc_state,
+        "bridge_pid": br_pid,
+        "bridge_holds_lock": br_held,
+        "bridge_draining_or_sealed": br_sealed,
+        "lock_file_locked": bool(lock_locked),
+        "lock_file": lock_info.get("lock_file"),
+        "lock_meta": lock_meta,
+        "receipt_valid": receipt_valid,
+        "receipt": receipt,
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _resolve_admin_token_for_prepare_handoff(
+    *,
+    target: str,
+    args: argparse.Namespace,
+    repo_root: Path,
+    home_dir: Path,
+) -> list[tuple[str, str]]:
+    candidates: list[tuple[str, str]] = []
+    if target == "legacy-bridge":
+        key = "DALTON_BRIDGE_ADMIN_TOKEN"
+        env_p = (
+            Path(args.bridge_env).expanduser().resolve()
+            if getattr(args, "bridge_env", None)
+            else (home_dir / ".config" / "dalton" / "researchdata-bridge.env")
+        )
+        snap_rel = "files/researchdata-bridge.env"
+    else:
+        key = "DALTON_RESEARCH_ADMIN_TOKEN"
+        env_p = (
+            Path(args.research_host_env).expanduser().resolve()
+            if getattr(args, "research_host_env", None)
+            else (home_dir / ".config" / "dalton" / "research-host.env")
+        )
+        snap_rel = "files/research-host.env"
+
+    repo_env_p = (
+        Path(args.repo_env).expanduser().resolve()
+        if getattr(args, "repo_env", None)
+        else (repo_root / ".env")
+    )
+    cur_tok = str(_parse_simple_env_file(env_p).get(key) or "").strip()
+    if not cur_tok:
+        cur_tok = str(_parse_simple_env_file(repo_env_p).get(key) or "").strip()
+    if cur_tok:
+        candidates.append(("current", cur_tok))
+
+    snap_dir = getattr(args, "snapshot_dir", None)
+    if snap_dir:
+        snap_path = Path(snap_dir).expanduser().resolve()
+        if not verify_cutover_snapshot(snap_path):
+            snap_tok = str(_parse_simple_env_file(snap_path / snap_rel).get(key) or "").strip()
+            if not snap_tok:
+                snap_tok = str(_parse_simple_env_file(snap_path / "files/repo.env").get(key) or "").strip()
+            if snap_tok and snap_tok != cur_tok:
+                candidates.append(("snapshot", snap_tok))
+    return candidates
+
+
+def cmd_prepare_alphaengine_handoff(args: argparse.Namespace) -> int:
+    """Invoke `POST /admin/alphaengine/prepare-handoff` on the live lock holder and verify completion."""
+    repo_root = Path(args.repo).expanduser().resolve() if args.repo else _default_repo_root()
+    home_dir = Path(args.home).expanduser().resolve() if args.home else Path.home().resolve()
+    target = str(args.target)
+    default_url = "http://127.0.0.1:8960" if target == "legacy-bridge" else "http://127.0.0.1:8951"
+    base_url = str(args.url or default_url).rstrip("/")
+    timeout_s = max(1.0, float(args.timeout))
+    op_id = str(args.operation_id or "").strip() or f"handoff-{secrets.token_hex(6)}"
+
+    tokens = _resolve_admin_token_for_prepare_handoff(
+        target=target, args=args, repo_root=repo_root, home_dir=home_dir
+    )
+    if not tokens:
+        print(f"ERROR: missing admin token for {target} prepare-handoff", file=sys.stderr)
+        return 1
+
+    req_body = json.dumps({"operation_id": op_id, "timeout_s": timeout_s}).encode("utf-8")
+    last_code: int | None = None
+    last_body: Any = None
+    last_err: str | None = None
+    for idx, (_src, tok) in enumerate(tokens):
+        code, body, err = _http_request(
+            "POST",
+            f"{base_url}/admin/alphaengine/prepare-handoff",
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Content-Type": "application/json",
+            },
+            body=req_body,
+            timeout_s=timeout_s + 5.0,
+        )
+        last_code, last_body, last_err = code, body, err
+        if code in (401, 403) and idx + 1 < len(tokens):
+            continue
+        break
+
+    if last_err or last_code != 200 or not isinstance(last_body, dict):
+        print(
+            f"ERROR: prepare-handoff failed on {target} ({base_url}): "
+            f"HTTP {last_code}, err={last_err}, body={last_body}",
+            file=sys.stderr,
+        )
+        return 1
+
+    checks_failed: list[str] = []
+    if last_body.get("handoff_ready") is not True:
+        checks_failed.append(f"handoff_ready={last_body.get('handoff_ready')!r}")
+    if int(last_body.get("alphaengine_bg_tasks", 0) or 0) != 0:
+        checks_failed.append(f"alphaengine_bg_tasks={last_body.get('alphaengine_bg_tasks')!r}")
+    if int(last_body.get("alphaengine_active_write_threads", 0) or 0) != 0:
+        checks_failed.append(f"alphaengine_active_write_threads={last_body.get('alphaengine_active_write_threads')!r}")
+    if last_body.get("usage_synced") is not True:
+        checks_failed.append(f"usage_synced={last_body.get('usage_synced')!r}")
+    if int(last_body.get("wal_checkpoint_busy", 1)) != 0:
+        checks_failed.append(f"wal_checkpoint_busy={last_body.get('wal_checkpoint_busy')!r}")
+    if int(last_body.get("tmp_files_count", 0) or 0) != 0:
+        checks_failed.append(f"tmp_files_count={last_body.get('tmp_files_count')!r}")
+
+    # Persisted receipt on disk for the current operation_id is MANDATORY before bootout
+    try:
+        ae_mod = _import_alphaengine_lock(repo_root)
+        cache_db = _resolve_alphaengine_cache_db_for_ops(args, repo_root, home_dir)
+        receipt_path = ae_mod.resolve_alphaengine_receipt_file(cache_db)
+    except Exception as exc:
+        checks_failed.append(
+            f"failed resolving persisted handoff receipt path: {type(exc).__name__}: {exc}"
+        )
+    else:
+        if not receipt_path.is_file():
+            checks_failed.append(
+                f"persisted handoff receipt missing on disk: {receipt_path}"
+            )
+        else:
+            try:
+                raw_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                checks_failed.append(
+                    f"persisted handoff receipt unreadable or corrupt JSON ({receipt_path}): {exc}"
+                )
+            else:
+                if not isinstance(raw_receipt, dict):
+                    checks_failed.append(
+                        f"persisted handoff receipt is not a JSON object ({receipt_path})"
+                    )
+                elif not ae_mod.is_handoff_receipt_valid(raw_receipt, expected_operation_id=op_id):
+                    got_op = raw_receipt.get("operation_id")
+                    checks_failed.append(
+                        f"persisted handoff receipt invalid or operation_id mismatch "
+                        f"(expected={op_id!r}, got={got_op!r}, sealed={raw_receipt.get('sealed')!r}, "
+                        f"wal_checkpoint_busy={raw_receipt.get('wal_checkpoint_busy')!r}, "
+                        f"consumed={raw_receipt.get('consumed')!r})"
+                    )
+
+    if checks_failed:
+        print(
+            f"ERROR: prepare-handoff response did not meet completion contract on {target}: "
+            + "; ".join(checks_failed),
+            file=sys.stderr,
+        )
+        return 1
+
+    print(json.dumps({"ok": True, "target": target, "operation_id": op_id, **last_body}, ensure_ascii=False, indent=2))
+    return 0
 
 
 def _build_subcommand_parser() -> argparse.ArgumentParser:
@@ -6370,6 +10163,7 @@ def _build_subcommand_parser() -> argparse.ArgumentParser:
     p_rp.add_argument("--repo", required=True)
     p_rp.add_argument("--src-dir", required=True)
     p_rp.add_argument("--gp-lock-src", required=True)
+    p_rp.add_argument("--ae-lock-src", default=None)
     p_rp.add_argument("--source-commit", required=True)
 
     p_mw = sub.add_parser("manifest-write")
@@ -6379,6 +10173,7 @@ def _build_subcommand_parser() -> argparse.ArgumentParser:
 
     p_mv = sub.add_parser("manifest-verify")
     p_mv.add_argument("--recovery-dir", required=True)
+    p_mv.add_argument("--require-batch4", action="store_true")
 
     p_ab = sub.add_parser("approve-budgets")
     p_ab.add_argument("--repo", required=True)
@@ -6411,6 +10206,7 @@ def _build_subcommand_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--home", default=None)
     p_sc.add_argument("--out-dir", default=None)
     p_sc.add_argument("--label", default="")
+    p_sc.add_argument("--stage", default=None, choices=("b3b_pre", "b4_pre", "b5_pre"))
     p_sc.add_argument("--plist-dir", default=None)
     p_sc.add_argument("--repo-env", default=None)
     p_sc.add_argument("--bridge-env", default=None)
@@ -6424,13 +10220,23 @@ def _build_subcommand_parser() -> argparse.ArgumentParser:
 
     p_sv = sub.add_parser("snapshot-verify")
     p_sv.add_argument("--snapshot-dir", required=True)
+    p_sv.add_argument("--stage", default=None, choices=("b3b_pre", "b4_pre", "b5_pre"))
     p_sv.add_argument("--json", action="store_true")
 
     p_sl = sub.add_parser("snapshot-latest")
     p_sl.add_argument("--repo", required=True)
+    p_sl.add_argument(
+        "--allowed-stage",
+        dest="allowed_stages",
+        action="append",
+        default=None,
+        choices=("none", "b3b_pre", "b4_pre", "b5_pre"),
+    )
 
     p_sr = sub.add_parser("snapshot-restore")
     p_sr.add_argument("--snapshot-dir", required=True)
+    p_sr.add_argument("--stage", default=None, choices=("b3b_pre", "b4_pre", "b5_pre"))
+    p_sr.add_argument("--preserve-live-journal", action="store_true")
     p_sr.add_argument("--dry-run", action="store_true")
 
     p_gst = sub.add_parser("gate-status")
@@ -6461,11 +10267,12 @@ def _build_subcommand_parser() -> argparse.ArgumentParser:
     p_gver.add_argument("--deadline-s", type=float, default=30.0)
     p_gver.add_argument("--poll-interval-s", type=float, default=1.0)
     p_gver.add_argument("--allow-unavailable", action="store_true")
+    p_gver.add_argument("--fallback-container-env", action="store_true")
 
     p_ps = sub.add_parser("probe-services")
     p_ps.add_argument("--repo", required=True)
     p_ps.add_argument("--home", default=None)
-    p_ps.add_argument("--target", required=True, choices=("legacy", "research-host"))
+    p_ps.add_argument("--target", required=True, choices=("legacy", "research-host", "batch4", "b3b-steady"))
     p_ps.add_argument("--backend-url", default="http://127.0.0.1:8000")
     p_ps.add_argument("--proxy-url", default="http://127.0.0.1:8943")
     p_ps.add_argument("--bridge-url", default="http://127.0.0.1:8960")
@@ -6481,7 +10288,11 @@ def _build_subcommand_parser() -> argparse.ArgumentParser:
     p_ps.add_argument("--json", action="store_true")
 
     p_wo = sub.add_parser("wait-owner")
-    p_wo.add_argument("--target", required=True, choices=("legacy", "research-host"))
+    p_wo.add_argument(
+        "--target",
+        required=True,
+        choices=("legacy", "research-host", "batch4-research-host", "legacy-bridge-alphaengine"),
+    )
     p_wo.add_argument("--url", default=None)
     p_wo.add_argument("--timeout", type=float, default=30.0)
     p_wo.add_argument("--poll-interval", type=float, default=0.5)
@@ -6531,14 +10342,88 @@ def _build_subcommand_parser() -> argparse.ArgumentParser:
     p_wl = sub.add_parser("wait-lock-free")
     p_wl.add_argument("--repo", required=True)
     p_wl.add_argument("--home", default=None)
+    p_wl.add_argument("--lock", default="guidepoint", choices=("guidepoint", "alphaengine"))
     p_wl.add_argument("--plist-dir", default=None)
     p_wl.add_argument("--repo-env", default=None)
     p_wl.add_argument("--bridge-env", default=None)
     p_wl.add_argument("--research-host-env", default=None)
     p_wl.add_argument("--guidepoint-env", default=None)
     p_wl.add_argument("--tokens-file", default=None)
+    p_wl.add_argument("--cache-db", default=None)
     p_wl.add_argument("--timeout", type=float, default=15.0)
     p_wl.add_argument("--poll-interval", type=float, default=0.2)
+
+    p_br = sub.add_parser("baseline-read")
+    p_br.add_argument("--repo", required=True)
+    p_br.add_argument("--key", default=None)
+
+    p_bs = sub.add_parser("baseline-set")
+    p_bs.add_argument("--repo", required=True)
+    p_bs.add_argument("--lock-fd", type=int, default=None)
+    p_bs.add_argument("--active-batch", default=None)
+    p_bs.add_argument("--rollback-snapshot-dir", default=None)
+    p_bs.add_argument("--pending-transition-json", default=None)
+    p_bs.add_argument("--init-if-missing", action="store_true")
+    p_bs.add_argument("--force", action="store_true")
+    p_bs.add_argument("--print-json", action="store_true")
+
+    p_vsr = sub.add_parser("verify-switch-ready")
+    p_vsr.add_argument("--repo", required=True)
+    p_vsr.add_argument("--lock-fd", type=int, default=None)
+    p_vsr.add_argument("--from-batch", default="b3b")
+    p_vsr.add_argument("--to-batch", default="b4")
+    p_vsr.add_argument("--json", action="store_true")
+
+    p_vrt = sub.add_parser("verify-rollback-target")
+    p_vrt.add_argument("--repo", required=True)
+    p_vrt.add_argument("--script", required=True)
+    p_vrt.add_argument("--expected-stage", default=None, choices=("b3b_pre", "b4_pre", "b5_pre"))
+    p_vrt.add_argument("--snapshot-dir", default=None)
+    p_vrt.add_argument("--operation-id", default=None)
+    p_vrt.add_argument("--json", action="store_true")
+
+    p_rbfb = sub.add_parser("record-b4-forwarding-baseline")
+    p_rbfb.add_argument("--repo", required=True)
+    p_rbfb.add_argument("--lock-fd", type=int, default=None)
+    p_rbfb.add_argument("--short-observation-file", default=None)
+    p_rbfb.add_argument("--bridge-url", default="http://127.0.0.1:8960")
+    p_rbfb.add_argument("--reset-window", action="store_true")
+    p_rbfb.add_argument("--reason", default="")
+    p_rbfb.add_argument("--print-json", action="store_true")
+
+    p_cfe = sub.add_parser("check-forwarding-exit")
+    p_cfe.add_argument("--repo", required=True)
+    p_cfe.add_argument("--short-observation-file", default=None)
+    p_cfe.add_argument("--baseline-file", default=None)
+    p_cfe.add_argument("--bridge-url", default="http://127.0.0.1:8960")
+    p_cfe.add_argument("--min-days", type=float, default=14.0)
+    p_cfe.add_argument("--max-stale-seconds", type=float, default=300.0)
+    p_cfe.add_argument("--now-iso", default=None)
+    p_cfe.add_argument("--json", action="store_true")
+
+    p_alh = sub.add_parser("alphaengine-lock-holder")
+    p_alh.add_argument("--repo", required=True)
+    p_alh.add_argument("--home", default=None)
+    p_alh.add_argument("--bridge-env", default=None)
+    p_alh.add_argument("--research-host-env", default=None)
+    p_alh.add_argument("--cache-db", default=None)
+    p_alh.add_argument("--bridge-url", default="http://127.0.0.1:8960")
+    p_alh.add_argument("--research-host-url", default="http://127.0.0.1:8951")
+    p_alh.add_argument("--operation-id", default="")
+    p_alh.add_argument("--require-valid-receipt", action="store_true")
+
+    p_pah = sub.add_parser("prepare-alphaengine-handoff")
+    p_pah.add_argument("--repo", required=True)
+    p_pah.add_argument("--home", default=None)
+    p_pah.add_argument("--target", required=True, choices=("legacy-bridge", "research-host"))
+    p_pah.add_argument("--url", default=None)
+    p_pah.add_argument("--operation-id", default="")
+    p_pah.add_argument("--timeout", type=float, default=30.0)
+    p_pah.add_argument("--repo-env", default=None)
+    p_pah.add_argument("--bridge-env", default=None)
+    p_pah.add_argument("--research-host-env", default=None)
+    p_pah.add_argument("--cache-db", default=None)
+    p_pah.add_argument("--snapshot-dir", default=None)
 
     return p
 
@@ -6569,6 +10454,14 @@ _SUBCOMMANDS = frozenset(
         "drain-bridge",
         "verify-frontend-version",
         "wait-lock-free",
+        "baseline-read",
+        "baseline-set",
+        "verify-switch-ready",
+        "verify-rollback-target",
+        "record-b4-forwarding-baseline",
+        "check-forwarding-exit",
+        "alphaengine-lock-holder",
+        "prepare-alphaengine-handoff",
     }
 )
 
@@ -6625,6 +10518,22 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_verify_frontend_version(ns)
         if ns.subcommand == "wait-lock-free":
             return cmd_wait_lock_free(ns)
+        if ns.subcommand == "baseline-read":
+            return cmd_baseline_read(ns)
+        if ns.subcommand == "baseline-set":
+            return cmd_baseline_set(ns)
+        if ns.subcommand == "verify-switch-ready":
+            return cmd_verify_switch_ready(ns)
+        if ns.subcommand == "verify-rollback-target":
+            return cmd_verify_rollback_target(ns)
+        if ns.subcommand == "record-b4-forwarding-baseline":
+            return cmd_record_b4_forwarding_baseline(ns)
+        if ns.subcommand == "check-forwarding-exit":
+            return cmd_check_forwarding_exit(ns)
+        if ns.subcommand == "alphaengine-lock-holder":
+            return cmd_alphaengine_lock_holder(ns)
+        if ns.subcommand == "prepare-alphaengine-handoff":
+            return cmd_prepare_alphaengine_handoff(ns)
         return 2
 
     ns = _build_preflight_parser().parse_args(args_list)
@@ -6650,6 +10559,16 @@ def main(argv: list[str] | None = None) -> int:
         if ns.archived_plist_dir
         else None
     )
+    short_obs_file = (
+        Path(ns.short_observation_file).expanduser().resolve()
+        if ns.short_observation_file
+        else None
+    )
+    plan_file = (
+        Path(ns.plan_file).expanduser().resolve()
+        if ns.plan_file
+        else None
+    )
 
     cfg = PreflightConfig(
         repo_root=repo_root,
@@ -6670,9 +10589,18 @@ def main(argv: list[str] | None = None) -> int:
         ps_bin=os.environ.get("PS_BIN", "ps"),
         docker_bin=os.environ.get("DOCKER_BIN", "docker"),
         uid=os.environ.get("DALTON_LAUNCHD_UID", ""),
+        edge_url=ns.edge_url,
+        short_observation_file=short_obs_file,
+        plan_file=plan_file,
+        min_effective_obs_seconds=float(ns.min_effective_obs_seconds),
     )
 
-    mode = "stage-a" if ns.stage_a else "switch"
+    if ns.stage_a:
+        mode = "stage-a"
+    elif ns.batch4:
+        mode = "batch4"
+    else:
+        mode = "switch"
     rc, results = run_preflight(mode, cfg, report_json=ns.report_json)
     if ns.report_json:
         out_obj: dict[str, Any] = {

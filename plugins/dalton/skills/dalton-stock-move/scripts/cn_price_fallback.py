@@ -2,7 +2,7 @@
 """cn_price_fallback.py — 港股/A 股日线坏数据识别与 cn-hk 备用行情源。
 
 线上事故（线程 63711ab2、fd9e3baa）：yfinance 的 2525.HK 日线从 10-26 起一直
-停在 HK$15.47、成交量为 0，而腾讯备用行情（researchdata 桥的 cn-hk 路由）是
+停在 HK$15.47、成交量为 0，而腾讯备用行情（dalton_cnhk.quote 连接器）是
 对的；分析师每次都要手动倒推。本模块把"识别 + 标注"固化下来，原则是
 不破坏历史：
 
@@ -185,7 +185,7 @@ def build_cn_hk_quote_request(ticker: str) -> tuple[str, dict[str, Any]]:
     """构造 cn-hk quote 的 (tool_name, arguments)，与桥的 ROUTE_CONTRACT_SPECS 对齐。"""
     return (
         "finance",
-        {"route": "cn-hk", "operation": "quote", "ticker": ticker},
+        {"route": "cn-hk", "operation": "quote", "ticker": ticker},  # b3b_steady-compat
     )
 
 
@@ -249,36 +249,65 @@ def _http_bridge_call(bridge_url: str, tool: str, arguments: dict[str, Any]) -> 
     return result.get("structuredContent")
 
 
-def _wrapper_call(tool: str, arguments: dict[str, Any]) -> Any:
-    from tools import researchdata as wrapper  # type: ignore
+def _load_connector_transport() -> Any | None:
+    import importlib.util
+    from pathlib import Path
 
-    import mcp_client as mcp_client_module  # type: ignore
-
-    flagged = getattr(mcp_client_module, "call_mcp_tool_with_error_flag", None)
-    if callable(flagged):
-        result = flagged("researchdata", tool, arguments)
-        if isinstance(result, tuple) and len(result) == 2 and result[0]:
-            return None
-        return result[1] if isinstance(result, tuple) else result
-    call_fn = getattr(wrapper, "_call_mcp_tool", None)
-    if not callable(call_fn):
+    helper_path = (
+        Path(__file__).resolve().parents[2]
+        / "dalton-conventions"
+        / "scripts"
+        / "connector_transport.py"
+    )
+    if not helper_path.is_file():
         return None
-    return call_fn(tool, arguments)
+    spec = importlib.util.spec_from_file_location("_dalton_connector_transport_cnhk", helper_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _wrapper_call(tool: str, arguments: dict[str, Any]) -> Any:
+    """Invoke `dalton_cnhk.quote` (dedicated Batch 4 connector) via `connector_transport` with `b3b_steady` fallback."""
+    ct = _load_connector_transport()
+    if ct is not None and hasattr(ct, "call_finance_route"):
+        route = str(arguments.get("route") or "cn-hk").strip()
+        op = str(arguments.get("operation") or "quote").strip()
+        call_args = {k: v for k, v in arguments.items() if k not in ("route", "operation")}
+        wrapped = ct.call_finance_route(route, op, call_args)
+        if isinstance(wrapped, dict) and isinstance(wrapped.get("data"), dict):
+            return wrapped["data"]
+        return wrapped
+    try:
+        from tools.dalton_cnhk import quote as cnhk_quote  # type: ignore[import-not-found]
+
+        return cnhk_quote(ticker=arguments.get("ticker", ""))
+    except Exception:
+        return None
 
 
 def call_cn_hk_quote(ticker: str) -> dict[str, Any] | None:
-    """调用 cn-hk quote（现有备用源），返回 `parse_cn_hk_quote` 的规格或 None。
+    """调用 dalton_cnhk.quote（专用连接器优先，b3b_steady 经 connector_transport 回退），返回 `parse_cn_hk_quote` 的规格或 None。
 
     arguments 之外的失败都吞掉并返回 None——备用源不可用时调用方保留原数据
     并如实注明，不让脚本崩溃。
     """
     tool_name, arguments = build_cn_hk_quote_request(ticker)
     try:
-        bridge_url = os.environ.get("DALTON_RESEARCHDATA_URL", "").strip()
-        if bridge_url:
-            payload = _http_bridge_call(bridge_url, tool_name, arguments)
+        ct = _load_connector_transport()
+        if ct is not None and hasattr(ct, "call_finance_route"):
+            op = str(arguments.get("operation") or "quote").strip()
+            call_args = {k: v for k, v in arguments.items() if k not in ("route", "operation")}
+            wrapped = ct.call_finance_route("cn-hk", op, call_args)
+            payload = wrapped.get("data") if isinstance(wrapped, dict) and isinstance(wrapped.get("data"), dict) else wrapped
         else:
-            payload = _wrapper_call(tool_name, arguments)
+            bridge_url = os.environ.get("DALTON_RESEARCHDATA_URL", "").strip()  # b3b_steady-compat
+            if bridge_url:
+                payload = _http_bridge_call(bridge_url, tool_name, arguments)
+            else:
+                payload = _wrapper_call(tool_name, arguments)
     except Exception:
         return None
     if not isinstance(payload, dict) or payload.get("ok") is False:

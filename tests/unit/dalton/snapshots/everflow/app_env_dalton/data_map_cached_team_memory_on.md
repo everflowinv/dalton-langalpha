@@ -1,15 +1,15 @@
 ## Dalton 数据地图
 ### 1. 直接工具与对话归档
-- `conversation_search`(团队对话归档|未体检):团队过往事实、预测、假设、观点、问题、决定、待办卡片及原话，查既有看法并对比变化(仅团队记忆开启时可用)。
-  - 归档统计：覆盖 `暂无` | 共 **0** 张（fact:0 estimate:0 model_assumption:0 opinion:0 question:0 decision:0 todo:0）| Top10：暂无。
+- `conversation_search`(团队对话归档|未体检):团队过往事实、预测、假设、观点、问题、决定、待办卡片及原话，查既有看法并对比变化。
+  - 归档统计：覆盖 `暂无` | 共 **0** 张（fact:0 estimate:0 model_assumption:0 opinion:0 question:0 decision:0 todo:0）。
 - `WebSearch`(全网新闻|未体检):公开媒体报道、突发新闻与监管动态，查盘前盘后催化与公开事件。
-- `x_search`(X社媒检索|可用):X实时讨论、管理层/KOL发言与第一反应(只引带链接帖)，查情绪与传闻。
-- `market_quotes`(行情与K线|未体检|`get_quote/get_daily_prices/get_market_overview`):美/港/A股及指数报价与日K；期货/大宗(NQ=F、ES=F、CL=F、GC=F)、^TNX与VIX(延迟15分)；extended_hours=True含美股盘外分时。
+- `x_search`(X社媒检索|可用):X实时讨论、管理层/KOL发言与第一反应，查情绪与传闻。
+- `market_quotes`(行情与K线|未体检|`get_quote/get_daily_prices/get_market_overview`):美/港/A股及指数报价与日K；期货/大宗、^TNX与VIX；extended_hours=True含美股盘外分时。
 - `company_options_screener`(公司与期权选股|未体检|`get_company_overview/get_options_chain/screen_stocks`):公司基本面快照、美股期权链及选股，用于公司画像与期权波动。
-- `sec_filings`(SEC XBRL与报表|未体检|`get_sec_filing`):美股报表原文直接查 `get_sec_filing`；归一化XBRL财务事实(含重述)经 `ExecuteCode` 调用 `tools.dalton_sec.get_company_facts`。
+- `sec_filings`(SEC XBRL与报表|未体检|`get_sec_filing`):美股报表原文直接查 `get_sec_filing`；归一化XBRL财务事实经 `ExecuteCode` 调用 `tools.dalton_sec.get_company_facts`。
 
 ### 2. 研究库与金融/宏观/社区路由（经 `ExecuteCode` 调用 `researchdata` 的 `research`、`finance`、`macro` 或 `community`）
-- `all`[research/跨库初筛|未体检]:四库+卖方/专家联搜，不确定资料在哪时初筛。(四库+AE+GP,不含transcript)
+- `all`[research/跨库初筛|未体检]:四库+卖方/专家联搜，不确定资料在哪时初筛。
 - `alphaengine`[research/卖方研报|可用]:文档、机构/个人会议、录制状态、词典。(search_library后get_document)
 - `guidepoint`[research/专家访谈|可用]:供应链/渠道/竞品专家访谈，查产业景气与格局。(匿名引职务,原话≤20词)
 - `transcript`[research/业绩会转写|未体检]:财报电话会与回访，清单定位后另读正文，核对管理层原话、指引与Q&A。(all不含,须单调)
@@ -27,6 +27,7 @@
 - `employee`[community/员工评论|未体检]:员工侧情绪与组织变化。(blind/summary免费;付费须allow_paid=True)
 - `last30days`[community/跨平台社区情绪|未体检]:跨平台与StockTwits/Polymarket情绪。(query+days≤30)
 - `x-timeline`[community/X固定账号时间线|未体检]:固定账号建不漏底表；跨账号观点与媒体补充用x_search。(tweets/tweet/thread/search,count≤100;与x_search按原帖URL去重)
+- `tmeet`[research/腾讯会议录制纪要|未体检]:检索并读取腾讯会议录制的会议纪要与逐字稿，用于周度内部会议复盘。(operation=auth_status|record_search|record_content)
 - `gcal`[research/Richard 财报日历|未体检]:只读写 Richard 财报跟踪日历上的 tracker 事件，支持 health_check 自检。日历 ID 来自服务端或宿主机配置。(不并入 all;日历 ID 不由调用方传入;删除前核对 tracker 标记;自检使用只读 health_check)
 
 ### 3. 明确没有的数据（切勿以为查过）

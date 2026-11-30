@@ -10,7 +10,7 @@
 # JSON config check via stdin & force-recreate), build web/releases/<build-id>/ & gateway,
 # restart services, verify /health & /version.json, then clear pending image state and verify removal.
 # 首次上线本版脚本时，目标提交不应同时改动镜像构建输入。
-# Usage: deploy_main.sh [--bridge] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
+# Usage: deploy_main.sh [--bridge] [--research-host] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
 # --reuse-backup-minutes N: reuse ' ok ' dump <= N min old when both migration chains match
 #             TARGET heads; otherwise take a fresh backup.
 # --recreate: recreate backend/crawler containers with explicit Compose files after config check.
@@ -62,11 +62,11 @@ BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT="${DALTON_BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT:
 BACKEND_IMAGE_IMPORT_CHECK_CODE='import uvloop, uvicorn, src.dalton.crawl_service, src.dalton.crawl_service.__main__, src.dalton.download_ticket, src.server.http_protocol, src.server.app'
 CONTAINER_LOG_DIR="${DALTON_CONTAINER_LOG_DIR:-${HOME:-/tmp}/Library/Logs/Dalton/containers}"
 CONTAINER_LOG_RETENTION_DAYS=14
-BRIDGE=0; GATEWAY=0; RECREATE=0; EXPECT=""; REUSE_BACKUP_MIN=""
+BRIDGE=0; RESEARCH_HOST=0; GATEWAY=0; RECREATE=0; EXPECT=""; REUSE_BACKUP_MIN=""
 
 usage() {
   cat <<'EOF'
-Usage: deploy_main.sh [--bridge] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
+Usage: deploy_main.sh [--bridge] [--research-host] [--gateway] [--recreate] [--expect-migration dNNN] [--reuse-backup-minutes N]
   Waits for backend idle, reads pre-deploy DB revisions, fetches origin once and pins
   TARGET=origin/dalton/main, verifies HEAD is an ancestor of TARGET and migration directories
   are clean (ignoring __pycache__/ and *.pyc), re-checks migration directories and heads right
@@ -111,6 +111,9 @@ Usage: deploy_main.sh [--bridge] [--gateway] [--recreate] [--expect-migration dN
                             research_host_8951 and legacy_proxy_8943) and com.dalton.researchdata-bridge (kickstart
                             + /healthz with 35s/req, 120s total budget requiring ok:true and initialized server_version),
                             then re-check backend idle before touching backend.
+  --research-host           Update com.dalton.research-host (self-test, pin expected Guidepoint ownership, drain,
+                            kickstart with confirmed new-PID check, /healthz, then re-check backend idle before
+                            touching backend).
   --gateway                 Force build and restart of com.dalton.channel-gateway (auto when integrations/dalton-channel-gateway/ changes).
   --first-releases-rollout [--pre-ff <sha>]
                             One-time first rollout from legacy web/dist to web/releases/current after fast-forward.
@@ -121,6 +124,7 @@ parse_deploy_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --bridge) BRIDGE=1;;
+      --research-host) RESEARCH_HOST=1;;
       --gateway) GATEWAY=1;;
       --recreate) RECREATE=1;;
       --expect-migration)
@@ -4291,7 +4295,7 @@ _self_test_uses_repo_venv() {
   if _service_uses_repo_venv "bridge"; then
     return 0
   fi
-  if [ "${BRIDGE:-0}" = "1" ] && _service_uses_repo_venv "research_host"; then
+  if { [ "${BRIDGE:-0}" = "1" ] || [ "${RESEARCH_HOST:-0}" = "1" ]; } && _service_uses_repo_venv "research_host"; then
     return 0
   fi
   return 1
@@ -7247,6 +7251,180 @@ ensure_everflow_host_platform_env() {
   return 0
 }
 
+_cutover_shared_lock_file() {
+  if [ -n "${DALTON_OPS_LOCK_FILE:-}" ]; then
+    printf '%s' "${DALTON_OPS_LOCK_FILE}"
+  else
+    printf '%s' "${REPO_ROOT}/var/dalton/cutover-snapshots/research-host/.ops.lock"
+  fi
+}
+
+_verify_inherited_cutover_lock_fd8() {
+  local ops_lock_file="" py=""
+  ops_lock_file="$(_cutover_shared_lock_file)"
+  [ -n "$ops_lock_file" ] || return 1
+  py=$(_resolve_deploy_python) || return 1
+  "$py" - "$ops_lock_file" <<'PY'
+import fcntl
+import os
+import sys
+
+lock_file = sys.argv[1]
+try:
+    path_st = os.stat(lock_file)
+    fd_st = os.fstat(8)
+except OSError:
+    sys.exit(1)
+if (fd_st.st_dev, fd_st.st_ino) != (path_st.st_dev, path_st.st_ino):
+    sys.exit(1)
+probe_fd = None
+try:
+    probe_fd = os.open(lock_file, os.O_RDONLY)
+    try:
+        fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        try:
+            fcntl.flock(probe_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        sys.exit(1)
+except OSError:
+    sys.exit(1)
+finally:
+    if probe_fd is not None:
+        try:
+            os.close(probe_fd)
+        except OSError:
+            pass
+try:
+    fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    sys.exit(1)
+PY
+}
+
+_acquire_cutover_lock_for_deploy() {
+  local ops_lock_file="" ops_lock_dir="" py=""
+  ops_lock_file="$(_cutover_shared_lock_file)"
+  if [ -z "$ops_lock_file" ]; then
+    return 0
+  fi
+  if [ "${DALTON_OPS_LOCK_HELD_FD:-}" = "8" ] && _verify_inherited_cutover_lock_fd8 2>/dev/null; then
+    DEPLOY_OPS_LOCK_OWNED=0
+    return 0
+  fi
+  ops_lock_dir=$(dirname "$ops_lock_file")
+  if ! mkdir -p "$ops_lock_dir" 2>/dev/null; then
+    echo "ERROR: failed to create ops lock directory ${ops_lock_dir}" >&2
+    return 1
+  fi
+  chmod 0700 "$ops_lock_dir" 2>/dev/null || true
+  py=$(_resolve_deploy_python) || return 1
+  if ! exec 8<>"$ops_lock_file"; then
+    echo "ERROR: failed to open shared ops lock file ${ops_lock_file}" >&2
+    return 1
+  fi
+  if ! "$py" - "$ops_lock_file" "$$" "$REPO_ROOT" <<'PY'
+import datetime
+import fcntl
+import os
+import sys
+
+lock_file, pid_str, repo_root = sys.argv[1:4]
+try:
+    fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    holder = ""
+    try:
+        with open(lock_file, encoding="utf-8") as fh:
+            holder = fh.read().strip()
+    except OSError:
+        holder = ""
+    detail = f" ({holder})" if holder else ""
+    print(
+        f"ERROR: refusing deploy because a research-host cutover/rollback holds shared ops lock {lock_file}{detail}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+os.ftruncate(8, 0)
+os.lseek(8, 0, os.SEEK_SET)
+ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+os.write(8, f"pid={pid_str} started={ts} repo={repo_root} caller=deploy_main\n".encode("utf-8"))
+os.fsync(8)
+PY
+  then
+    { exec 8>&-; } 2>/dev/null || true
+    return 1
+  fi
+  DEPLOY_OPS_LOCK_OWNED=1
+  export DALTON_OPS_LOCK_HELD_FD=8
+  export DALTON_OPS_LOCK_FILE="$ops_lock_file"
+  export DALTON_OPS_LOCK_OWNER_PID="$$"
+  return 0
+}
+
+_release_cutover_lock_for_deploy() {
+  if [ "${DEPLOY_OPS_LOCK_OWNED:-0}" = "1" ]; then
+    { exec 8>&-; } 2>/dev/null || true
+    DEPLOY_OPS_LOCK_OWNED=0
+    unset DALTON_OPS_LOCK_HELD_FD
+    unset DALTON_OPS_LOCK_OWNER_PID
+  fi
+  return 0
+}
+
+_check_connectors_cutover_guard() {
+  local _rh_cutover_dir="${REPO_ROOT}/var/dalton/cutover-snapshots/research-host"
+  if [ ! -f "${_rh_cutover_dir}/baseline-snapshot.json" ] && [ ! -f "${_rh_cutover_dir}/handoff-journal.json" ]; then
+    return 0
+  fi
+  local _cutover_py="${REPO_ROOT}/.venv/bin/python"
+  [ -x "$_cutover_py" ] || _cutover_py="$(command -v python3 2>/dev/null || true)"
+  if [ -z "$_cutover_py" ]; then
+    return 0
+  fi
+  local _cutover_guard_msg=""
+  if ! _cutover_guard_msg="$("$_cutover_py" -B - "${_rh_cutover_dir}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+d = Path(sys.argv[1])
+b = d / "baseline-snapshot.json"
+if b.is_file():
+    try:
+        bd = json.loads(b.read_text(encoding="utf-8"))
+        if isinstance(bd, dict) and bd.get("pending_transition") is not None:
+            print(f"baseline-snapshot.json has active pending_transition={bd.get('pending_transition')!r}")
+            sys.exit(1)
+    except Exception as exc:
+        print(f"baseline-snapshot.json unreadable: {exc}")
+        sys.exit(1)
+j = d / "handoff-journal.json"
+if j.is_file():
+    try:
+        jd = json.loads(j.read_text(encoding="utf-8"))
+        if (
+            isinstance(jd, dict)
+            and jd.get("completed") is False
+            and str(jd.get("operation") or "").strip() in ("switch_b4", "rollback_b4", "switch_b5", "rollback_b5")
+        ):
+            print(f"handoff-journal.json has incomplete operation={jd.get('operation')!r}")
+            sys.exit(1)
+    except Exception as exc:
+        print(f"handoff-journal.json unreadable: {exc}")
+        sys.exit(1)
+PY
+)"; then
+    echo "ERROR: refusing routine deploy during incomplete connectors cutover/rollback (${_cutover_guard_msg}). Complete cutover or run rollback script first." >&2
+    return 1
+  fi
+  return 0
+}
+
 _acquire_deploy_lock() {
   local lock_file="${DEPLOY_LOCK_FILE}" lock_dir="" py=""
   if [ -z "$lock_file" ]; then
@@ -7319,6 +7497,13 @@ PY
   export DALTON_DEPLOY_LOCK_HELD_FD=9
   export DALTON_DEPLOY_LOCK_FILE="$lock_file"
   export DALTON_DEPLOY_LOCK_OWNER_PID="$$"
+  if ! _acquire_cutover_lock_for_deploy; then
+    exec 9>&-
+    DEPLOY_LOCK_OWNED=0
+    unset DALTON_DEPLOY_LOCK_HELD_FD
+    unset DALTON_DEPLOY_LOCK_OWNER_PID
+    return 1
+  fi
   return 0
 }
 
@@ -7410,9 +7595,18 @@ if f"pid={owner_pid}" not in content:
     print(f"ERROR: inherited deploy lock fd 9 does not match DALTON_DEPLOY_LOCK_OWNER_PID={owner_pid}; please re-run deploy_main.sh directly.", file=sys.stderr)
     sys.exit(1)
 PY
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    return "$rc"
+  fi
+  if [ "${DALTON_OPS_LOCK_HELD_FD:-}" = "8" ] && _verify_inherited_cutover_lock_fd8 2>/dev/null; then
+    return 0
+  fi
+  _acquire_cutover_lock_for_deploy || return 1
 }
 
 release_deploy_lock() {
+  _release_cutover_lock_for_deploy || true
   if [ "${DEPLOY_LOCK_OWNED:-0}" = "1" ]; then
     exec 9>&-
     DEPLOY_LOCK_OWNED=0
@@ -7649,6 +7843,7 @@ run_deploy_main() {
 
   if [ -n "${DALTON_DEPLOY_REEXECED:-}" ] && [ -n "${DALTON_DEPLOY_STATE_FILE:-}" ]; then
     _verify_inherited_deploy_lock || exit 1
+    _check_connectors_cutover_guard || { release_deploy_lock || true; exit 1; }
     _load_deploy_reexec_state "$DALTON_DEPLOY_STATE_FILE" || exit 1
     if [ "$DALTON_DEPLOY_REEXECED" != "$TARGET" ]; then
       echo "ERROR: DALTON_DEPLOY_REEXECED (${DALTON_DEPLOY_REEXECED}) does not match state TARGET (${TARGET})" >&2
@@ -7696,6 +7891,11 @@ run_deploy_main() {
     echo "$(date '+%T') resumed re-executed deploy script for ${TARGET} (protocol=${DEPLOY_RESUME_PROTOCOL}, PRE_FF=${PRE_FF}, backup=${DEPLOY_BACKUP_STATUS:-done})"
   else
     _acquire_deploy_lock || exit 1
+    if ! _check_connectors_cutover_guard; then
+      release_deploy_lock || true
+      trap - INT TERM
+      exit 1
+    fi
     if ! _reject_if_pending_backend_image_state_exists; then
       release_deploy_lock || true
       trap - INT TERM
@@ -8223,7 +8423,7 @@ run_deploy_main() {
     printf '%s\n' "$uv_sync_out" | tail -2
   fi
   if [ "$uv_sync_rc" -ne 0 ]; then
-    if [ "$BRIDGE" = "1" ] || _self_test_uses_repo_venv; then
+    if [ "$BRIDGE" = "1" ] || [ "$RESEARCH_HOST" = "1" ] || _self_test_uses_repo_venv; then
       echo "ERROR: host venv sync failed (exit=${uv_sync_rc}): reverting (backend not restarted)" >&2
       revert_deploy
       release_deploy_lock || true
@@ -8233,14 +8433,14 @@ run_deploy_main() {
     fi
   fi
   # Pre-deploy offline import & config self-test: always check researchdata-bridge (backend /health
-  # depends on it), and check research-host as well when --bridge is passed and loaded in launchd.
+  # depends on it), and check research-host as well when --bridge or --research-host is passed.
   if ! run_bridge_self_test; then
     echo "ERROR: researchdata-bridge pre-deploy self-test failed: reverting (backend not restarted)" >&2
     revert_deploy
     release_deploy_lock || true
     exit 1
   fi
-  if [ "$BRIDGE" = "1" ]; then
+  if [ "$BRIDGE" = "1" ] || [ "$RESEARCH_HOST" = "1" ]; then
     if _is_research_host_loaded; then
       research_host_loaded=1
       if ! run_research_host_self_test; then
@@ -8249,6 +8449,11 @@ run_deploy_main() {
         release_deploy_lock || true
         exit 1
       fi
+    elif [ "$RESEARCH_HOST" = "1" ]; then
+      echo "ERROR: --research-host requested, but com.dalton.research-host is not loaded in launchd: reverting (backend not restarted)" >&2
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
     else
       research_host_loaded=0
       echo "research-host (com.dalton.research-host) is not loaded in launchd; skipping self-test and restart"
@@ -8390,7 +8595,7 @@ run_deploy_main() {
     exit 1
   fi
 
-  if [ "$BRIDGE" = "1" ]; then
+  if [ "$BRIDGE" = "1" ] || [ "$RESEARCH_HOST" = "1" ]; then
     if [ "$research_host_loaded" = "1" ]; then
       if ! EXPECTED_GUIDEPOINT_OWNER=$(_resolve_expected_guidepoint_owner); then
         echo "ERROR: cannot confirm Guidepoint ownership before restarting research-host: reverting (backend not restarted)" >&2
@@ -8457,31 +8662,35 @@ run_deploy_main() {
         exit 1
       fi
     fi
-    echo "$(date '+%T') restarting researchdata-bridge"
-    BRIDGE_TOUCHED=1
-    if ! launchctl kickstart -k "gui/$(id -u)/com.dalton.researchdata-bridge"; then
-      echo "ERROR: researchdata-bridge kickstart failed: reverting" >&2
-      revert_deploy
-      release_deploy_lock || true
-      exit 1
-    fi
-    if ! wait_bridge_health; then
-      echo "ERROR: researchdata-bridge health check failed: reverting" >&2
-      revert_deploy
-      release_deploy_lock || true
-      exit 1
-    fi
-    launchctl list | grep researchdata-bridge || true
-    # Re-check backend idle AFTER research-host & researchdata-bridge are ready and BEFORE touching backend.
-    while busy; do
-      echo "$(date '+%T') work started during research-host/bridge restart; waiting for idle again"
-      bash "$WAIT_IDLE_SCRIPT" || {
-        echo "still busy after research-host/bridge restart: reverting (backend not restarted)"
+    if [ "$BRIDGE" = "1" ]; then
+      echo "$(date '+%T') restarting researchdata-bridge"
+      BRIDGE_TOUCHED=1
+      if ! launchctl kickstart -k "gui/$(id -u)/com.dalton.researchdata-bridge"; then
+        echo "ERROR: researchdata-bridge kickstart failed: reverting" >&2
         revert_deploy
         release_deploy_lock || true
         exit 1
-      }
-    done
+      fi
+      if ! wait_bridge_health; then
+        echo "ERROR: researchdata-bridge health check failed: reverting" >&2
+        revert_deploy
+        release_deploy_lock || true
+        exit 1
+      fi
+      launchctl list | grep researchdata-bridge || true
+    fi
+    if [ "$research_host_loaded" = "1" ] || [ "$BRIDGE" = "1" ]; then
+      # Re-check backend idle AFTER research-host & researchdata-bridge are ready and BEFORE touching backend.
+      while busy; do
+        echo "$(date '+%T') work started during research-host/bridge restart; waiting for idle again"
+        bash "$WAIT_IDLE_SCRIPT" || {
+          echo "still busy after research-host/bridge restart: reverting (backend not restarted)"
+          revert_deploy
+          release_deploy_lock || true
+          exit 1
+        }
+      done
+    fi
   fi
 
   if [ "$IMAGE_REBUILT" = "1" ]; then

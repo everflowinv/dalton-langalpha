@@ -32,8 +32,9 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 1. **窗口定义**：
    - `end`：最近一个完整交易日收盘日期（`YYYY-MM-DD`）；
    - `base`：上周同一工作日收盘日期（默认 `end` 往前 7–8 个自然日，对齐 1W 完整交易周）；
-   - 港股、A 股或美股休市日在周会稿开头注明，休市市场不参与当周横截面比较；港股与 A 股覆盖标的全量接入深度检索（<!-- DALTON_CAP:researchdata_bridge -->除内部研究库、AlphaEngine、新闻与 X 外，统一通过 `researchdata.finance(route="cn-hk", operation="filings"|"ask", ...)` 检索巨潮/港股公告、资金流、两融、龙虎榜、回购分红与 AH 溢价，港股披露易未覆盖时用 `web_search` 查 HKEXnews 原文链接；平台财务表仅作二手初值，核心财务数回公告核实<!-- DALTON_CAP_ELSE -->除公开新闻、卖方点评与 X 外，统一通过 `web_search` 与 `web_fetch` 检索港交所披露易 `site:hkexnews.hk`、巨潮资讯网及公司 IR 法定公告原文，核实业绩、回购分红与核心财务数字<!-- /DALTON_CAP -->，回报核对复权、分红、拆股与币种）。
-2. **覆盖名单路径**：`Home/dalton/coverage.yaml`（工作区内相对路径 `dalton/coverage.yaml`）。
+<!-- DALTON_CAP:batch4_connectors -->   - 港股、A 股或美股休市日在周会稿开头注明，休市市场不参与当周横截面比较；港股与 A 股覆盖标的全量接入深度检索（<!-- DALTON_CAP:cn_hk -->除内部研究库、AlphaEngine、新闻与 X 外，统一通过 `dalton_cnhk`（`filings` / `ask`）检索巨潮/港股公告、资金流、两融、龙虎榜、回购分红与 AH 溢价，港股披露易未覆盖时用 `web_search` 查 HKEXnews 原文链接；平台财务表仅作二手初值，核心财务数回公告核实<!-- DALTON_CAP_ELSE -->除公开新闻、卖方点评与 X 外，统一通过 `web_search` 与 `web_fetch` 检索港交所披露易 `site:hkexnews.hk`、巨潮资讯网及公司 IR 法定公告原文，核实业绩、回购分红与核心财务数字<!-- /DALTON_CAP -->，回报核对复权、分红、拆股与币种）。
+<!-- DALTON_CAP_ELSE -->   - 港股、A 股或美股休市日在周会稿开头注明，休市市场不参与当周横截面比较；港股与 A 股覆盖标的全量接入深度检索（<!-- DALTON_CAP:researchdata_bridge -->除内部研究库、AlphaEngine、新闻与 X 外，统一通过 `researchdata.finance(route="cn-hk", operation="filings"|"ask", ...)` 检索巨潮/港股公告、资金流、两融、龙虎榜、回购分红与 AH 溢价，港股披露易未覆盖时用 `web_search` 查 HKEXnews 原文链接；平台财务表仅作二手初值，核心财务数回公告核实<!-- DALTON_CAP_ELSE -->除公开新闻、卖方点评与 X 外，统一通过 `web_search` 与 `web_fetch` 检索港交所披露易 `site:hkexnews.hk`、巨潮资讯网及公司 IR 法定公告原文，核实业绩、回购分红与核心财务数字<!-- /DALTON_CAP -->，回报核对复权、分红、拆股与币种）。
+<!-- /DALTON_CAP -->2. **覆盖名单路径**：`Home/dalton/coverage.yaml`（工作区内相对路径 `dalton/coverage.yaml`）。
 
 ### 第 2 步：启动 `weekly-coverage-review` Workflow
 
@@ -68,8 +69,9 @@ Workflow 不可用时：
    - 只对阶段 1 命中的 Watch 公司派 `dalton-evidence` 子智能体（超出 64 槽位上限的余下命中公司写进“口径与缺口”，下次优先）；
    - 按 `.agents/skills/dalton-weekly-review/references/watch-rules.md` 检索并写 `dalton/research/weekly-<end>/watch-<TICKER>.md`。
 4. **阶段 4：汇总与 Conviction Call（`汇总与 call`）**：
-   - **周报开头先写“市场状态”小段**：调用 `macro(route="market-regime", operation="snapshot")` 以及 `macro(route="market-regime", operation="crowding", top=5, order="high")`、`macro(route="market-regime", operation="crowding", top=5, order="low")`，在周会稿开头增加“市场状态”一小段，概述美股顶部/底部阶段与提醒、动量、A 股/港股/亚洲读数以及指数拥挤度最高/最低的前 5 个板块（标明数据日期；若 `stale=true` 则在周会稿文末“口径与缺口”节〔承担报告 `## 附注` 的作用〕或推送稿 `## 来源` 节注明数据滞后，正文不写 `stale=true` 或 `as_of` 字段名）；
-   - 对 Core 中标记 `call_candidate: true` 的公司（最多 3 家）按 `.agents/skills/dalton-call/SKILL.md` 做六条证据门禁与 `thesis.underwriting` 赔率核对，输出 `call-<TICKER>.md`（不过门槛即输出《门禁未通过声明》：缺口 + 已完成的赔率卡与三层保护）；
+<!-- DALTON_CAP:batch4_connectors -->   - <!-- DALTON_CAP:data_jobs -->**周报开头先写“市场状态”小段**：调用 `dalton_market_regime.snapshot()` 以及 `dalton_market_regime.crowding(top=5, order="high")`、`dalton_market_regime.crowding(top=5, order="low")`，在周会稿开头增加“市场状态”一小段，概述美股顶部/底部阶段与提醒、动量、A 股/港股/亚洲读数以及指数拥挤度最高/最低的前 5 个板块（标明数据日期；若 `stale=true` 则在周会稿文末“口径与缺口”节〔承担报告 `## 附注` 的作用〕或推送稿 `## 来源` 节注明数据滞后，正文不写 `stale=true` 或 `as_of` 字段名）；<!-- /DALTON_CAP -->
+<!-- DALTON_CAP_ELSE -->   - **周报开头先写“市场状态”小段**：调用 `macro(route="market-regime", operation="snapshot")` 以及 `macro(route="market-regime", operation="crowding", top=5, order="high")`、`macro(route="market-regime", operation="crowding", top=5, order="low")`，在周会稿开头增加“市场状态”一小段，概述美股顶部/底部阶段与提醒、动量、A 股/港股/亚洲读数以及指数拥挤度最高/最低的前 5 个板块（标明数据日期；若 `stale=true` 则在周会稿文末“口径与缺口”节〔承担报告 `## 附注` 的作用〕或推送稿 `## 来源` 节注明数据滞后，正文不写 `stale=true` 或 `as_of` 字段名）；
+<!-- /DALTON_CAP -->   - 对 Core 中标记 `call_candidate: true` 的公司（最多 3 家）按 `.agents/skills/dalton-call/SKILL.md` 做六条证据门禁与 `thesis.underwriting` 赔率核对，输出 `call-<TICKER>.md`（不过门槛即输出《门禁未通过声明》：缺口 + 已完成的赔率卡与三层保护）；
    - 按 `.agents/skills/dalton-weekly-review/templates/weekly.md` 汇总全部材料、各公司本周 `verdicts.md` 与 `proposals/`，生成周会稿 `dalton/drafts/<end>-weekly.md`；**若本月触发了月度复盘（判断标准见下方"每月第一期周报附月度复盘"），本阶段负责把复盘一节追加到周会稿末尾，并单独写入归档文件 `dalton/drafts/<YYYY-MM>-monthly-review.md`**。
 
 ### 第 3 步：提案交办（`delegate_to_analyst`）与议程批注（`dalton_agenda_note`）

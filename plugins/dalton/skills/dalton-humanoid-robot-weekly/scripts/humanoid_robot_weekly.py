@@ -136,6 +136,36 @@ def window(as_of: str | None = None, days: int = 7) -> dict[str, Any]:
     }
 
 
+def _resolve_community_entry() -> str:
+    import os
+
+    helper_path = (
+        Path(__file__).resolve().parents[2]
+        / "dalton-conventions"
+        / "scripts"
+        / "connector_transport.py"
+    )
+    if helper_path.is_file():
+        spec = importlib.util.spec_from_file_location("_dalton_ct_hrw", helper_path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            fn = getattr(mod, "resolve_batch4_plan_entry", None)
+            if callable(fn):
+                return str(fn("dalton_community"))
+    raw_b4 = os.environ.get("DALTON_BATCH4_CONNECTORS_ENABLED", "").strip().lower()
+    raw_mode = os.environ.get("DALTON_BRIDGE_MCP_MODE", "").strip().lower()
+    if raw_b4 in {"1", "true", "yes", "on"} and raw_mode not in {"", "full"}:
+        return "dedicated"
+    if raw_b4 in {"", "0", "false", "no", "off"} and raw_mode in {"", "full"}:
+        return "legacy"
+    return "unavailable"
+
+
+def _is_batch4_community_active() -> bool:
+    return _resolve_community_entry() == "dedicated"
+
+
 def build_plan(as_of: str | None, days: int) -> dict[str, Any]:
     span = window(as_of, days)
     start = span["start_date"]
@@ -157,17 +187,42 @@ def build_plan(as_of: str | None, days: int) -> dict[str, Any]:
         }
         for item in GUIDEPOINT_QUERIES
     ]
-    timeline_calls = [
-        {
-            "route": "x-timeline",
-            "operation": "tweets",
-            "handle": handle,
-            "since": start,
-            "until": end,
-            "count": 20,
-        }
-        for handle in X_HANDLES
-    ]
+    comm_entry = _resolve_community_entry()
+    timeline_calls: list[dict[str, Any]] = []
+    for handle in X_HANDLES:
+        if comm_entry == "dedicated":
+            timeline_calls.append(
+                {
+                    "connector": "dalton_community",
+                    "tool": "x_timeline",
+                    "operation": "tweets",
+                    "handle": handle,
+                    "since": start,
+                    "until": end,
+                    "count": 20,
+                }
+            )
+        elif comm_entry == "legacy":
+            timeline_calls.append(
+                {  # b3b_steady-compat
+                    "route": "x-timeline",
+                    "operation": "tweets",
+                    "handle": handle,
+                    "since": start,
+                    "until": end,
+                    "count": 20,
+                }
+            )
+        else:
+            timeline_calls.append(
+                {
+                    "unavailable": True,
+                    "connector": "dalton_community",
+                    "tool": "x_timeline",
+                    "handle": handle,
+                    "reason": "community_connector_unavailable",
+                }
+            )
     return {
         "ok": True,
         "version": VERSION,

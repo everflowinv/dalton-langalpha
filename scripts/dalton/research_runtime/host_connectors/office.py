@@ -66,11 +66,13 @@ _GCAL_DEFAULT_LIMIT = 50
 _GCAL_MAX_LIMIT = 250
 _GCAL_MAX_WINDOW = timedelta(days=400)
 _GCAL_ALLOWED_OPS = frozenset({"list_events", "insert_event", "delete_event", "health_check"})
+_GCAL_LEGACY_ADMIN_OPS = _GCAL_ALLOWED_OPS | frozenset({"get_event"})
 _GCAL_COMMON_KEYS = {"route", "operation", "timeout", "mode"}
 _GCAL_OP_KEYS = {
     "list_events": {"query", "time_min", "time_max", "limit"},
     "insert_event": {"summary", "description", "start", "end"},
     "delete_event": {"event_id"},
+    "get_event": {"event_id"},
     "health_check": set(),
 }
 
@@ -359,6 +361,7 @@ def _gcal_missing(operation: str, arguments: dict[str, Any]) -> str | None:
         "list_events": ("time_min", "time_max"),
         "insert_event": ("summary", "description", "start", "end"),
         "delete_event": ("event_id",),
+        "get_event": ("event_id",),
         "health_check": (),
     }.get(operation)
     if required is None:
@@ -922,13 +925,43 @@ class OfficeConnector:
         out["data"] = {"calendar_ok": False, "backend": "legacy_gws"}
         return out
 
+    async def _gcal_get_event(
+        self,
+        bin_path: str,
+        calendar_id: str,
+        arguments: dict[str, Any],
+        deadline_mono: float,
+    ) -> dict[str, Any]:
+        event_id = arguments.get("event_id")
+        if not isinstance(event_id, str) or _GCAL_EVENT_ID_RE.fullmatch(event_id) is None:
+            return _gcal_param_error(_GCAL_HINT_EVENT_ID)
+        parsed, failure = await self._gcal_invoke(
+            [
+                bin_path, "calendar", "events", "get",
+                "--params", _gcal_json({"calendarId": calendar_id, "eventId": event_id}),
+            ],
+            deadline_mono,
+            allow_empty=False,
+        )
+        if failure is not None:
+            return failure
+        event = _gcal_normalize_event(parsed)
+        if event is None and isinstance(parsed, dict):
+            event = _gcal_normalize_event(parsed.get("event") or parsed.get("data"))
+        if event is None:
+            return _gcal_failure("invalid_response", "invalid_response", _GCAL_HINT_RESPONSE, "上游不可用")
+        return {"ok": True, "status": "ok", "data": event}
+
     async def _run_gcal_local(
         self,
         operation: str,
         arguments: dict[str, Any],
         deadline_mono: float,
+        *,
+        allow_admin_ops: bool = False,
     ) -> dict[str, Any]:
-        if operation not in _GCAL_ALLOWED_OPS:
+        allowed_ops = _GCAL_LEGACY_ADMIN_OPS if allow_admin_ops else _GCAL_ALLOWED_OPS
+        if operation not in allowed_ops:
             return _gcal_param_error("gcal 只提供 list_events、insert_event、delete_event、health_check。")
         extra = _gcal_reject_extras(operation, arguments)
         if extra is not None:
@@ -954,6 +987,8 @@ class OfficeConnector:
             return await self._gcal_list(bin_path, calendar_id, arguments, deadline_mono)
         if operation == "insert_event":
             return await self._gcal_insert(bin_path, calendar_id, arguments, deadline_mono)
+        if operation == "get_event":
+            return await self._gcal_get_event(bin_path, calendar_id, arguments, deadline_mono)
         return await self._gcal_delete(bin_path, calendar_id, arguments, deadline_mono)
 
     async def _gcal_forward_to_backend(
@@ -1061,7 +1096,7 @@ class OfficeConnector:
     async def handle_tracker_calendar_legacy_gws(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """`POST /internal/tracker-calendar/legacy-gws` (admin token + FUND_AUTOMATIONS gated)."""
         operation = str(body.get("operation") or "").strip()
-        if operation not in _GCAL_ALLOWED_OPS:
+        if operation not in _GCAL_LEGACY_ADMIN_OPS:
             return 400, {"ok": False, "error": "Unsupported tracker calendar operation."}
         raw_args = body.get("arguments")
         arguments = dict(raw_args) if isinstance(raw_args, dict) else {}
@@ -1071,7 +1106,12 @@ class OfficeConnector:
             timeout_s = 25.0
         deadline_mono = time.monotonic() + timeout_s
         try:
-            payload = await self._run_gcal_local(operation, arguments, deadline_mono)
+            payload = await self._run_gcal_local(
+                operation,
+                arguments,
+                deadline_mono,
+                allow_admin_ops=True,
+            )
         except asyncio.TimeoutError:
             payload = _gcal_failure("timeout", "timeout", _GCAL_HINT_TIMEOUT, "上游不可用")
             if operation == "health_check":
