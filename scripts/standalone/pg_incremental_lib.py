@@ -495,7 +495,16 @@ def _scan_backup_metadata(
 
     if meta_dir.is_dir():
         for path in sorted(meta_dir.glob("*.json")):
-            if not path.is_file() or path.is_symlink():
+            try:
+                is_reg = path.is_file() and not path.is_symlink()
+            except OSError as exc:
+                issue = f"corrupt_meta_entry:{path}:OSError:{exc}"
+                warnings.append(issue)
+                protected_ids.add(path.stem)
+                if not path.stem.startswith("full-"):
+                    unattributed_issues.append(issue)
+                continue
+            if not is_reg:
                 issue = f"corrupt_meta_entry:{path.name}:not_regular_file"
                 warnings.append(issue)
                 protected_ids.add(path.stem)
@@ -559,15 +568,24 @@ def _scan_backup_metadata(
     if base_dir.is_dir():
         for entry in sorted(base_dir.iterdir()):
             name = entry.name
-            if name in (META_DIRNAME, STAGING_DIRNAME, STATUS_FILENAME, LOCK_FILENAME):
+            if name in (META_DIRNAME, STAGING_DIRNAME, STATUS_FILENAME, LOCK_FILENAME) or name in valid_ids:
                 continue
             is_named_backup = name.startswith("full-") or name.startswith("incr-")
-            is_manifest_dir = (
-                entry.is_dir()
-                and not entry.is_symlink()
-                and (entry / "backup_manifest").is_file()
-            )
-            if (is_named_backup or is_manifest_dir) and name not in valid_ids:
+            is_manifest_dir = False
+            if not is_named_backup:
+                try:
+                    is_manifest_dir = (
+                        entry.is_dir()
+                        and not entry.is_symlink()
+                        and (entry / "backup_manifest").is_file()
+                    )
+                except OSError as exc:
+                    issue = f"unreadable_backup_entry:{entry}:OSError:{exc}"
+                    warnings.append(issue)
+                    protected_ids.add(name)
+                    unattributed_issues.append(issue)
+                    continue
+            if is_named_backup or is_manifest_dir:
                 issue = f"missing_meta_for_backup_dir:{name}"
                 warnings.append(issue)
                 protected_ids.add(name)
@@ -601,24 +619,37 @@ def record_backup_dir(base_dir: Path, record: BackupRecord) -> Path:
     return safe_child_path(base_dir, record.backup_id)
 
 
-def record_has_valid_manifest(base_dir: Path, record: BackupRecord) -> bool:
+def check_record_manifest_status(base_dir: Path, record: BackupRecord) -> tuple[bool, str | None]:
+    """Verify a backup's on-disk directory and ``backup_manifest`` SHA-256 without raising on I/O or parse errors.
+
+    Returns ``(True, None)`` when intact, or ``(False, detail_with_path)`` whenever path resolution,
+    file status checks (``stat`` / symlink), digest parsing, or manifest reads fail.
+    """
+    manifest_hint = base_dir / record.backup_id / "backup_manifest"
     try:
         bdir = record_backup_dir(base_dir, record)
-    except BackupChainError:
-        return False
-    if bdir.is_symlink() or not bdir.is_dir():
-        return False
-    manifest = bdir / "backup_manifest"
-    if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size <= 0:
-        return False
-    expected_sha = (record.manifest_sha256 or "").strip().lower()
-    if not _SHA256_HEX_RE.fullmatch(expected_sha):
-        return False
-    try:
+        manifest = bdir / "backup_manifest"
+        manifest_hint = manifest
+        if bdir.is_symlink() or not bdir.is_dir():
+            return False, f"path={bdir}:missing_or_not_dir"
+        if manifest.is_symlink() or not manifest.is_file():
+            return False, f"path={manifest}:missing_or_not_file"
+        if manifest.stat().st_size <= 0:
+            return False, f"path={manifest}:empty_manifest"
+        expected_sha = (record.manifest_sha256 or "").strip().lower()
+        if not _SHA256_HEX_RE.fullmatch(expected_sha):
+            return False, f"path={manifest}:invalid_recorded_sha256"
         actual_sha = compute_file_sha256(manifest)
-    except OSError:
-        return False
-    return actual_sha == expected_sha
+        if actual_sha != expected_sha:
+            return False, f"path={manifest}:sha256_mismatch"
+        return True, None
+    except (BackupChainError, OSError, ValueError) as exc:
+        return False, f"path={manifest_hint}:{type(exc).__name__}:{exc}"
+
+
+def record_has_valid_manifest(base_dir: Path, record: BackupRecord) -> bool:
+    ok, _detail = check_record_manifest_status(base_dir, record)
+    return ok
 
 
 def read_manifest_system_identifier(manifest_path: Path) -> str | None:
@@ -661,12 +692,17 @@ def validate_backup_chain(
             if not rec.manifest_path:
                 raise BackupChainError(f"备份节点缺少 backup_manifest 路径：{rec.backup_id!r}")
             return
-        bdir = record_backup_dir(base_dir, rec)
-        if bdir.is_symlink() or not bdir.is_dir():
-            raise BackupChainError(f"备份节点目录不存在或为符号链接：{rec.backup_id!r}")
-        manifest = bdir / "backup_manifest"
-        if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size <= 0:
-            raise BackupChainError(f"备份节点缺少有效的 backup_manifest：{rec.backup_id!r}")
+        try:
+            bdir = record_backup_dir(base_dir, rec)
+            if bdir.is_symlink() or not bdir.is_dir():
+                raise BackupChainError(f"备份节点目录不存在或为符号链接：{rec.backup_id!r}")
+            manifest = bdir / "backup_manifest"
+            if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size <= 0:
+                raise BackupChainError(f"备份节点缺少有效的 backup_manifest：{rec.backup_id!r}")
+        except OSError as exc:
+            raise BackupChainError(
+                f"无法访问备份节点 {rec.backup_id!r} 的目录或 backup_manifest：{exc}"
+            ) from exc
         expected_sha = (rec.manifest_sha256 or "").strip().lower()
         if not _SHA256_HEX_RE.fullmatch(expected_sha):
             raise BackupChainError(
@@ -972,12 +1008,16 @@ def select_backups_to_prune(
                 protected_chains.add(rec.chain_full_id)
                 protected_chains.add(parent.chain_full_id)
 
-    def _has_live_manifest(rec: BackupRecord) -> bool:
+    def _check_live_manifest(rec: BackupRecord) -> tuple[bool, str | None]:
         if manifest_valid_fn is not None:
-            return bool(manifest_valid_fn(rec))
+            try:
+                ok = bool(manifest_valid_fn(rec))
+                return ok, (None if ok else f"path={rec.manifest_path or rec.backup_id}:manifest_check_failed")
+            except (BackupChainError, OSError, ValueError) as exc:
+                return False, f"path={rec.manifest_path or rec.backup_id}:{type(exc).__name__}:{exc}"
         if base_dir is not None:
-            return record_has_valid_manifest(base_dir, rec)
-        return True
+            return check_record_manifest_status(base_dir, rec)
+        return True, None
 
     # Only full backups whose directory & manifest are CURRENTLY valid count toward the retention quota.
     valid_fulls: list[BackupRecord] = []
@@ -988,10 +1028,12 @@ def select_backups_to_prune(
             continue
         if parse_iso_utc(rec.completed_at or rec.created_at) is None:
             continue
-        if not _has_live_manifest(rec):
+        is_valid_manifest, detail = _check_live_manifest(rec)
+        if not is_valid_manifest:
             damaged_full_ids.add(rec.backup_id)
             protected_chains.add(rec.backup_id)
-            warnings.append(f"prune_damaged_full_not_counted:{rec.backup_id}")
+            suffix = f":{detail}" if detail else ""
+            warnings.append(f"prune_damaged_full_not_counted:{rec.backup_id}{suffix}")
             continue
         valid_fulls.append(rec)
 

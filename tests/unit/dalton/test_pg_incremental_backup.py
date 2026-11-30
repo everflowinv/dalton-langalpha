@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import namedtuple
 import datetime as dt
+import errno
 import fcntl
 import importlib.util
 import json
@@ -449,6 +450,108 @@ def test_prune_damaged_full_not_counted_toward_retention_quota(tmp_path: Path) -
     assert stats_b["pruned_ids"] == []
     assert (dir_b / "full-1").is_dir()
     assert any("prune_damaged_full_not_counted:full-2" in w for w in stats_b["warnings"])
+
+
+def test_run_backup_succeeds_and_warns_with_path_when_old_manifest_raises_eio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex R7 high: injecting OSError(EIO) on an old full backup's backup_manifest stat()/read
+    MUST NOT abort a new backup; the unreadable full does not consume a retention slot, neither it
+    nor an older valid chain (full-1 + incr-1) is deleted, and warnings include the manifest path.
+    """
+    utc = dt.timezone.utc
+    now = dt.datetime(2026, 11, 28, 9, 30, 0, tzinfo=utc)
+    base_dir = tmp_path / "pg-base"
+    _make_record(base_dir, backup_id="full-1", kind="full", completed_at=now - dt.timedelta(days=14))
+    _make_record(
+        base_dir,
+        backup_id="incr-1",
+        kind="incremental",
+        completed_at=now - dt.timedelta(days=13),
+        chain_full_id="full-1",
+        parent_id="full-1",
+    )
+    _make_record(base_dir, backup_id="full-2", kind="full", completed_at=now - dt.timedelta(days=7))
+    bad_manifest = (base_dir / "full-2" / "backup_manifest").resolve()
+
+    orig_path_stat = Path.stat
+
+    def _eio_stat(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.resolve(strict=False) == bad_manifest:
+            raise OSError(errno.EIO, "Input/output error", str(self))
+        return orig_path_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", _eio_stat)
+
+    def _fake_docker_ok(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["docker", "inspect", "-f"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="dalton-postgres:18-pgvector\n", stderr="")
+        if cmd[:2] == ["docker", "exec"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="on|180006|104857600|7440000000000000001|false\n", stderr=""
+            )
+        if "test -f /probe/" in " ".join(cmd):
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "pg_basebackup" in cmd:
+            d_idx = cmd.index("-D")
+            stage_path = base_dir / cmd[d_idx + 1].removeprefix("/backups/")
+            stage_path.mkdir(parents=True, exist_ok=True)
+            (stage_path / "PG_VERSION").write_text("18\n", encoding="utf-8")
+            (stage_path / "backup_manifest").write_text(
+                json.dumps({"PostgreSQL-Backup-Manifest-Version": 2, "System-Identifier": 7440000000000000001}) + "\n",
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "pg_verifybackup" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    mock_usage = create_autospec(
+        shutil.disk_usage,
+        return_value=_DiskUsage(total=500 * 1024**3, used=10 * 1024**3, free=490 * 1024**3),
+    )
+
+    res = pg_lib.run_backup(
+        base_dir=base_dir,
+        pg_container="pg-1",
+        mode="full",
+        tag="eio-resilient",
+        retain_full_count=2,
+        min_free_gb=0,
+        now=now,
+        run_fn=create_autospec(subprocess.run, side_effect=_fake_docker_ok),
+        disk_usage_fn=mock_usage,
+    )
+    assert res["verified"] is True
+    assert res["prune"]["pruned_ids"] == []
+    # Neither full-2 (EIO-damaged) nor full-1/incr-1 (older valid chain) was deleted!
+    assert (base_dir / "full-1").is_dir()
+    assert (base_dir / "incr-1").is_dir()
+    assert (base_dir / "full-2").is_dir()
+    assert (base_dir / pg_lib.META_DIRNAME / "full-2.json").is_file()
+    assert any(
+        "prune_damaged_full_not_counted:full-2" in w and str(bad_manifest) in w and "OSError" in w
+        for w in res["prune"]["warnings"]
+    )
+
+    # Also verify OSError during manifest content read (compute_file_sha256) is caught cleanly with path in warning
+    monkeypatch.setattr(Path, "stat", orig_path_stat)
+    orig_sha = pg_lib.compute_file_sha256
+
+    def _eio_sha(path: Path) -> str:
+        if path.resolve(strict=False) == bad_manifest:
+            raise OSError(errno.EIO, "Input/output error", str(path))
+        return orig_sha(path)
+
+    monkeypatch.setattr(pg_lib, "compute_file_sha256", _eio_sha)
+    prune_stats = pg_lib.prune_expired_backups(base_dir, retain_full_count=2, now=now)
+    assert prune_stats["pruned_ids"] == []
+    assert (base_dir / "full-1").is_dir()
+    assert (base_dir / "full-2").is_dir()
+    assert any(
+        "prune_damaged_full_not_counted:full-2" in w and str(bad_manifest) in w and "OSError" in w
+        for w in prune_stats["warnings"]
+    )
 
 
 def test_safe_child_path_rejects_traversal(tmp_path: Path) -> None:
