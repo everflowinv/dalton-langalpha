@@ -503,7 +503,7 @@ def _is_gmail_message_not_found_error(exc: BaseException) -> bool:
     return False
 
 
-def _extract_valid_gmail_headers(meta: Any) -> list[Mapping[str, Any]] | None:
+def extract_valid_gmail_headers(meta: Any) -> list[Mapping[str, Any]] | None:
     """Return validated Gmail metadata headers list, or None if response is incomplete/malformed."""
     if not isinstance(meta, Mapping):
         return None
@@ -525,6 +525,9 @@ def _extract_valid_gmail_headers(meta: Any) -> list[Mapping[str, Any]] | None:
             return None
         valid.append(h)
     return valid
+
+
+_extract_valid_gmail_headers = extract_valid_gmail_headers
 
 
 def backfill_dedupe_keys(
@@ -2426,15 +2429,16 @@ def build_shadow_compare_report(
       3. Zero production-only messages, zero body-hash diffs, zero image-count diffs,
          and zero source-type routing diffs between matched messages.
     """
-    prod_by_rfc: dict[str, Mapping[str, Any]] = {}
-    prod_by_sha: dict[str, Mapping[str, Any]] = {}
-    for item in prod_items:
+    prod_list = list(prod_items)
+    prod_by_rfc: dict[str, list[int]] = {}
+    prod_no_rfc_by_sha: dict[str, list[int]] = {}
+    for idx, item in enumerate(prod_list):
         rfc = normalize_rfc_message_id(str(item.get("rfc_message_id") or ""))
         bsha = str(item.get("body_sha256") or "")
         if rfc:
-            prod_by_rfc[rfc] = item
-        if bsha:
-            prod_by_sha[bsha] = item
+            prod_by_rfc.setdefault(rfc, []).append(idx)
+        elif bsha:
+            prod_no_rfc_by_sha.setdefault(bsha, []).append(idx)
 
     matched_by_rfc = 0
     matched_by_sha256 = 0
@@ -2443,7 +2447,9 @@ def build_shadow_compare_report(
     image_count_diffs: list[dict[str, Any]] = []
     source_type_diffs: list[dict[str, Any]] = []
     feishu_only: list[dict[str, Any]] = []
-    matched_prod_keys: set[str] = set()
+    # Track matched production items 1-to-1 by entry index (each Gmail message ID is distinct),
+    # so one Feishu message can never offset two Gmail messages.
+    matched_prod_indices: set[int] = set()
 
     for s in shadow_items:
         s_rfc = normalize_rfc_message_id(str(s.get("rfc_message_id") or ""))
@@ -2454,9 +2460,12 @@ def build_shadow_compare_report(
         s_src = str(s.get("source_type") or "").strip()
 
         if s_rfc and s_rfc in prod_by_rfc:
-            p = prod_by_rfc[s_rfc]
+            rfc_candidates = prod_by_rfc[s_rfc]
+            unmatched_rfc = [idx for idx in rfc_candidates if idx not in matched_prod_indices]
+            matched_idx = unmatched_rfc[0] if unmatched_rfc else rfc_candidates[0]
+            p = prod_list[matched_idx]
             matched_by_rfc += 1
-            matched_prod_keys.add(f"rfc:{s_rfc}")
+            matched_prod_indices.add(matched_idx)
             p_src = str(p.get("source_type") or "").strip()
             if s_src != p_src:
                 source_type_diffs.append(
@@ -2491,10 +2500,35 @@ def build_shadow_compare_report(
                         "prod_images": p_img,
                     }
                 )
-        elif s_sha and s_sha in prod_by_sha:
-            p = prod_by_sha[s_sha]
+        elif s_sha and s_sha in prod_no_rfc_by_sha:
+            unmatched_sha = [
+                idx for idx in prod_no_rfc_by_sha[s_sha] if idx not in matched_prod_indices
+            ]
+            if not unmatched_sha:
+                feishu_only.append(
+                    {
+                        "mailbox_key": s_mb,
+                        "feishu_message_id": s_mid,
+                        "source_type": s_src,
+                        "dedupe_key": str(s.get("dedupe_key") or ""),
+                        "rfc_message_id": s_rfc,
+                        "internal_date_ms": int(s.get("internal_date_ms") or 0),
+                        "image_count": s_img,
+                    }
+                )
+                continue
+            same_src_idx = next(
+                (
+                    idx
+                    for idx in unmatched_sha
+                    if str(prod_list[idx].get("source_type") or "").strip() == s_src
+                ),
+                None,
+            )
+            matched_idx = same_src_idx if same_src_idx is not None else unmatched_sha[0]
+            p = prod_list[matched_idx]
             matched_by_sha256 += 1
-            matched_prod_keys.add(f"sha256:{s_sha}")
+            matched_prod_indices.add(matched_idx)
             p_src = str(p.get("source_type") or "").strip()
             if s_src != p_src:
                 source_type_diffs.append(
@@ -2511,6 +2545,7 @@ def build_shadow_compare_report(
                 {
                     "mailbox_key": s_mb,
                     "feishu_message_id": s_mid,
+                    "prod_id": str(p.get("id") or ""),
                     "body_sha256": s_sha,
                     "reason": "no_rfc_message_id_matched_by_hash",
                 }
@@ -2540,11 +2575,10 @@ def build_shadow_compare_report(
             )
 
     prod_only: list[dict[str, Any]] = []
-    for p in prod_items:
-        p_rfc = normalize_rfc_message_id(str(p.get("rfc_message_id") or ""))
-        p_sha = str(p.get("body_sha256") or "")
-        key = f"rfc:{p_rfc}" if p_rfc else f"sha256:{p_sha}"
-        if key not in matched_prod_keys:
+    for idx, p in enumerate(prod_list):
+        if idx not in matched_prod_indices:
+            p_rfc = normalize_rfc_message_id(str(p.get("rfc_message_id") or ""))
+            p_sha = str(p.get("body_sha256") or "")
             prod_only.append(
                 {
                     "id": str(p.get("id") or ""),

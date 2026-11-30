@@ -2587,9 +2587,10 @@ def _fetch_gmail_message_full_readonly(msg_id):
         "--params",
         json.dumps({"userId": "me", "id": eid, "format": "full"}),
     )
+    fmi = feishu_ingest_helpers()
     if not isinstance(msg, dict) or not isinstance(msg.get("payload"), dict):
         raise ValueError("InvalidGmailMessagePayload")
-    if not isinstance(msg["payload"].get("headers"), list):
+    if fmi.extract_valid_gmail_headers(msg) is None:
         raise ValueError("InvalidGmailMessageHeaders")
     return msg
 
@@ -2654,36 +2655,36 @@ def _extract_shadow_compare_from_formal_digest(
                 if isinstance(img_job, dict)
                 else ""
             )
-            if mime_payload is None and job_key:
-                if queue_resolved is None:
-                    return None, prod_coverage, "shadow_sample_extract_failed:ImageJobUnavailable"
+            if mime_payload is None and job_key and queue_resolved is not None:
                 qpath = (queue_dir / f"{job_key}.json").resolve()
-                if not qpath.is_relative_to(queue_resolved) or not qpath.is_file():
-                    return None, prod_coverage, "shadow_sample_extract_failed:ImageJobUnavailable"
-                with open(qpath, encoding="utf-8") as qfh:
-                    qdoc = json.load(qfh)
-                if not isinstance(qdoc, dict):
-                    return None, prod_coverage, "shadow_sample_extract_failed:ImageJobInvalid"
-                if qdoc.get("kind") == "gmail" and isinstance(qdoc.get("payload"), dict):
-                    mime_payload = qdoc["payload"]
-                else:
-                    return None, prod_coverage, "shadow_sample_extract_failed:ImageJobUnavailable"
+                if qpath.is_relative_to(queue_resolved) and qpath.is_file():
+                    with open(qpath, encoding="utf-8") as qfh:
+                        qdoc = json.load(qfh)
+                    if not isinstance(qdoc, dict):
+                        return None, prod_coverage, "shadow_sample_extract_failed:ImageJobInvalid"
+                    if qdoc.get("kind") == "gmail" and isinstance(qdoc.get("payload"), dict):
+                        mime_payload = qdoc["payload"]
 
             formal_body = str(e.get("body") or "")
             expected_len = int(e.get("body_length") or 0)
+            if expected_len < 0:
+                return None, prod_coverage, "shadow_formal_output_invalid"
             research_eligible = e.get("research_eligible") is not False
 
             needs_refetch = mime_payload is None
             if not needs_refetch:
                 payload_node = mime_payload.get("payload")
-                headers_ok = isinstance(payload_node, dict) and isinstance(payload_node.get("headers"), list)
+                headers_ok = fmi.extract_valid_gmail_headers(mime_payload) is not None
                 extracted_disk_body = extract_body(payload_node) if isinstance(payload_node, dict) else ""
                 body_incomplete = (
-                    not extracted_disk_body
-                    and (
-                        (not research_eligible)
-                        or (not formal_body and expected_len > 0)
-                        or (len(formal_body) < expected_len)
+                    (expected_len > 0 and len(extracted_disk_body) < expected_len)
+                    or (
+                        not extracted_disk_body
+                        and (
+                            (not research_eligible)
+                            or (not formal_body and expected_len > 0)
+                            or (len(formal_body) < expected_len)
+                        )
                     )
                 )
                 if not headers_ok or body_incomplete:
@@ -2701,9 +2702,10 @@ def _extract_shadow_compare_from_formal_digest(
                 if (
                     not isinstance(fetched_msg, dict)
                     or not isinstance(fetched_msg.get("payload"), dict)
-                    or not isinstance(fetched_msg["payload"].get("headers"), list)
                 ):
                     return None, prod_coverage, "shadow_gmail_refetch_failed:InvalidPayload"
+                if fmi.extract_valid_gmail_headers(fetched_msg) is None:
+                    return None, prod_coverage, "shadow_gmail_refetch_failed:InvalidHeaders"
                 mime_payload = fetched_msg
                 refetched_from_gmail = True
 
@@ -2712,6 +2714,8 @@ def _extract_shadow_compare_from_formal_digest(
             if refetched_from_gmail:
                 if expected_len > 0 and not extracted_body:
                     return None, prod_coverage, "shadow_gmail_refetch_failed:EmptyBody"
+                if expected_len > 0 and len(extracted_body) < expected_len:
+                    return None, prod_coverage, "shadow_gmail_refetch_failed:TruncatedBody"
                 body_text = extracted_body
             else:
                 body_text = extracted_body if extracted_body else formal_body

@@ -4208,9 +4208,13 @@ def run_shadow_compare_inputs(
             formal_coverage: Mapping[str, Any] | None = _sanitize_mail_fetch(
                 digest_section.get("mail_fetch")
             )
-            if archived_digest.is_file() and not archived_digest.is_symlink():
-                formal_digest_path = archived_digest
-            elif digest_section.get("outcome") == DIGEST_EMPTY_STATUS:
+            recorded_digest_sha = (
+                result_hashes.get("digest_source_sha256")
+                if isinstance(result_hashes, Mapping)
+                else None
+            )
+            digest_outcome = digest_section.get("outcome")
+            if digest_outcome == DIGEST_EMPTY_STATUS and not recorded_digest_sha:
                 if formal_coverage is None:
                     return _reject_shadow(
                         "empty_shift_coverage_missing",
@@ -4218,6 +4222,17 @@ def run_shadow_compare_inputs(
                         phase=phase,
                     )
                 formal_empty_shift = True
+            elif (
+                isinstance(recorded_digest_sha, str)
+                and recorded_digest_sha.strip()
+                and archived_digest.is_file()
+                and not archived_digest.is_symlink()
+            ):
+                formal_digest_path = archived_digest
+                if digest_outcome == "reused_existing" and formal_coverage is None:
+                    # Do not fall back to the archived digest's stale mail_fetch when the current
+                    # reused_existing run lacked valid coverage; force prod_coverage_missing.
+                    formal_coverage = {}
             else:
                 return _reject_shadow(
                     "formal_archive_missing",
