@@ -2590,12 +2590,40 @@ def _write_snapshots(state_root: Path, attempt: dict[str, Any]) -> dict[str, Any
     return hashes
 
 
-def _hashes_match(state_root: Path, attempt: Mapping[str, Any]) -> bool:
+def _resolve_authoritative_date(
+    attempt: Mapping[str, Any],
+    result: Mapping[str, Any],
+) -> tuple[str | None, str | None]:
+    """Return ``(authoritative_date, error_reason)``, rejecting any conflict or malformed date."""
+    raw_attempt = attempt.get("authoritative_date")
+    raw_result = result.get("authoritative_date")
+    attempt_date = _valid_date(raw_attempt)
+    result_date = _valid_date(raw_result)
+    if raw_attempt is not None and attempt_date is None:
+        return None, "authoritative_date_invalid"
+    if raw_result is not None and result_date is None:
+        return None, "authoritative_date_invalid"
+    if attempt_date is not None and result_date is not None and attempt_date != result_date:
+        return None, "authoritative_date_mismatch"
+    resolved = attempt_date or result_date
+    if resolved is None:
+        return None, "authoritative_date_missing"
+    return resolved, None
+
+
+def _hashes_match(
+    state_root: Path,
+    attempt: Mapping[str, Any],
+    *,
+    expected_date: str | None = None,
+) -> bool:
     result = attempt.get("result")
     if not isinstance(result, dict):
         return False
-    authoritative = result.get("authoritative_date") or attempt.get("authoritative_date")
-    if not isinstance(authoritative, str) or _valid_date(authoritative) is None:
+    authoritative, date_err = _resolve_authoritative_date(attempt, result)
+    if date_err is not None or authoritative is None:
+        return False
+    if expected_date is not None and authoritative != expected_date:
         return False
     recorded = result.get("hashes")
     if not isinstance(recorded, dict) or not isinstance(recorded.get("input_sha256"), str):
@@ -3004,6 +3032,11 @@ def _sanitize_mail_fetch(raw: object) -> dict[str, Any] | None:
         return None
     if "more_unfetched" not in raw or not isinstance(raw.get("more_unfetched"), bool):
         return None
+    if "failed_reads" not in raw:
+        return None
+    raw_failed = raw.get("failed_reads")
+    if isinstance(raw_failed, bool) or not isinstance(raw_failed, int) or raw_failed < 0:
+        return None
 
     def _nn_int(value: object) -> int:
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -3014,7 +3047,7 @@ def _sanitize_mail_fetch(raw: object) -> dict[str, Any] | None:
         "pages": _nn_int(raw.get("pages")),
         "listed": _nn_int(raw.get("listed")),
         "more_unfetched": bool(raw.get("more_unfetched")),
-        "failed_reads": _nn_int(raw.get("failed_reads")),
+        "failed_reads": raw_failed,
     }
 
 
@@ -3171,6 +3204,8 @@ def _record_shadow_shift_outcome(
         if isinstance(eff_shadow_failure, Mapping)
         else ""
     )
+    if child_timed_out and not host_reason:
+        host_reason = "shadow_scan_timeout"
     child_error = (
         str(child_shadow.get("shadow_error") or "").strip()[:200]
         if child_shadow is not None
@@ -3234,7 +3269,7 @@ def _record_shadow_shift_outcome(
         or (failed_reads > 0)
         or (prod_failed_reads > 0)
     )
-    force_overwrite = bool(host_reason == "integration_epoch_revoked")
+    force_overwrite = bool(host_reason or child_timed_out or not report_written)
 
     if failed and (not report_written or force_overwrite):
         retry_reason = primary_reason or "shadow_failed"
@@ -4165,23 +4200,25 @@ def run_shadow_compare_inputs(
                     phase=phase,
                 )
 
-            date_str = _valid_date(attempt.get("authoritative_date")) or _valid_date(
-                result_section.get("authoritative_date")
-            )
-            binding_date = _valid_date(binding.get("authoritative_date"))
+            raw_binding_date = binding.get("authoritative_date")
+            binding_date = _valid_date(raw_binding_date)
+            if raw_binding_date is not None and binding_date is None:
+                return _reject_shadow(
+                    "formal_batch_incomplete",
+                    "The execution binding does not have a valid authoritative date.",
+                    reason="authoritative_date_invalid",
+                    phase=phase,
+                )
+            date_str, date_err = _resolve_authoritative_date(attempt, result_section)
             if date_str is None or (binding_date is not None and binding_date != date_str):
                 return _reject_shadow(
                     "formal_batch_incomplete",
                     "The bound formal batch does not have a matching authoritative date.",
-                    reason=(
-                        "authoritative_date_mismatch"
-                        if date_str is not None
-                        else "authoritative_date_missing"
-                    ),
+                    reason=date_err or "authoritative_date_mismatch",
                     phase=phase,
                 )
 
-            if not _hashes_match(state_root, attempt):
+            if not _hashes_match(state_root, attempt, expected_date=date_str):
                 return _reject_shadow(
                     "snapshot_hash_mismatch",
                     "The archived formal batch snapshots failed integrity verification.",

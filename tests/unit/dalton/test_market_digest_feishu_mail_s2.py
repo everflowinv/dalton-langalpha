@@ -8887,7 +8887,7 @@ async def test_r4_shadow_separate_process_no_new_emails_tmtb_unaffected_and_toke
                             "date": today_hkt,
                             "period": "AM",
                             "count": 0,
-                            "mail_fetch": {"more_unfetched": False, "pages": 1, "listed": 0},
+                            "mail_fetch": {"more_unfetched": False, "pages": 1, "listed": 0, "failed_reads": 0},
                         }
                     ),
                     stdout_truncated=False,
@@ -9511,7 +9511,7 @@ def test_r4_shadow_in_memory_pagination_resumes_only_from_written_report_and_fai
                 "image_count": 0,
             }
         ],
-        prod_coverage={"more_unfetched": False, "pages": 1, "listed": 1},
+        prod_coverage={"more_unfetched": False, "pages": 1, "listed": 1, "failed_reads": 0},
         execution_id="exec-shift-1-ok",
     )
     assert sum_ok1["ok"] is True and sum_ok1["all_green"] is True
@@ -9554,7 +9554,7 @@ def test_r4_shadow_in_memory_pagination_resumes_only_from_written_report_and_fai
                 "image_count": 0,
             }
         ],
-        prod_coverage={"more_unfetched": False, "pages": 1, "listed": 1},
+        prod_coverage={"more_unfetched": False, "pages": 1, "listed": 1, "failed_reads": 0},
         execution_id="exec-partial-read",
     )
     assert sum_partial["ok"] is False
@@ -10604,6 +10604,7 @@ def test_r5_shadow_sampling_runs_after_formal_persist_and_any_failure_marks_shif
         "date": today_hkt,
         "body": "BODY_1_EXACT",
         "_mime_payload": {
+            "id": "gmail-r6-samp-1",
             "payload": {
                 "mimeType": "multipart/mixed",
                 "headers": [{"name": "Message-ID", "value": "<samp-r6-1@gs.com>"}],
@@ -10631,6 +10632,7 @@ def test_r5_shadow_sampling_runs_after_formal_persist_and_any_failure_marks_shif
         "source": "funda-ai",
         "original_path": "state/funda-ai/originals/funda2.json",
         "_mime_payload": {
+            "id": "gmail-r6-samp-2",
             "payload": {
                 "mimeType": "text/plain",
                 "headers": [{"name": "Message-ID", "value": "<samp-r6-2@substack.com>"}],
@@ -13105,4 +13107,1065 @@ def test_shadow_accuracy_r2_empty_shift_ignores_unhashed_archive_and_reused_exis
     rep_reused_p = fmi.mail_ingest_state_dir(tmp_path) / "shadow_reports" / f"shadow_{today_hkt}_PM_{exec_reused}.json"
     assert rep_reused_p.is_file()
     assert fmi.is_shadow_report_eligible_green(json.loads(rep_reused_p.read_text(encoding="utf-8"))) is False
+    assert never_spawn.call_count == 0
+
+
+def test_shadow_accuracy_r3_dedupe_cross_folder_feishu_and_order_independent_pairing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shadow accuracy R3 Item 1 (Codex Medium #1 & Low #1):
+    1. Cross-folder duplicate Feishu message ID: two no-RFC identical-body Gmail emails while
+       Feishu received only ONE message returned by BOTH INBOX and ARCHIVE folders MUST dedupe by
+       `(mailbox_key, feishu_message_id)` and leave 1 Gmail email in `prod_only_messages` -> FAIL.
+    2. Direct `build_shadow_compare_report` also dedupes `(mailbox_key, feishu_message_id)` and
+       marks missing `feishu_message_id` as failed (`shadow_item_missing_message_id`).
+    3. Order-independent no-RFC pairing prioritizes `(body_sha256, source_type, image_count)`:
+       two identical-body, same-source messages with `image_count` 0 and 1 listed in opposite
+       orders match cleanly with zero `image_count_diffs` (`all_green=True`); mixed exact + diff
+       candidates also yield identical diff counts regardless of scan order.
+    """
+    import base64 as _b64
+    from datetime import timezone as _tz
+    from io import StringIO
+
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+
+    cli = _load_module("test_cli_shadow_r3_item1", MD_CLI_PATH)
+    cli.DATA_ROOT = tmp_path
+    cli.WORKSPACE = tmp_path
+    cli.DB_PATH = tmp_path / "skills" / "market-digest" / "vectors.db"
+    cli.DIGEST_OUTPUT_DIR = tmp_path / "skills" / "market-digest" / "output"
+    cli.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cli.DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    fmi = cli.feishu_ingest_helpers()
+
+    hkt = _tz(timedelta(hours=8))
+    now_hkt = datetime(2026, 11, 30, 9, 40, tzinfo=hkt)
+    today_hkt = now_hkt.strftime("%Y-%m-%d")
+    now_ms = int(now_hkt.timestamp() * 1000)
+
+    dup_body = "Identical no-RFC flash note body for cross-folder dedupe test."
+    body_sha = fmi.canonical_body_sha256(dup_body)
+
+    # --- 1. End-to-end multi-folder CLI shadow scan returning same `feishu_message_id` twice ---
+    formal_doc = {
+        "ok": True,
+        "status": "emails_fetched",
+        "date": today_hkt,
+        "period": "AM",
+        "count": 2,
+        "mail_fetch": {"pages": 1, "listed": 2, "more_unfetched": False, "failed_reads": 0},
+        "emails": [
+            {
+                "id": "gmail-r3-cf-1",
+                "from": "analyst@gs.com",
+                "subject": "Flash 1",
+                "date": "Mon, 30 Nov 2026 00:10:00 +0000",
+                "is_priority": True,
+                "body_length": len(dup_body),
+                "image_job": {"status": "no_images"},
+                "source": "sales-notes",
+                "document_id": None,
+                "original_path": None,
+                "research_eligible": True,
+                "body": dup_body,
+            },
+            {
+                "id": "gmail-r3-cf-2",
+                "from": "analyst@gs.com",
+                "subject": "Flash 2",
+                "date": "Mon, 30 Nov 2026 00:11:00 +0000",
+                "is_priority": True,
+                "body_length": len(dup_body),
+                "image_job": {"status": "no_images"},
+                "source": "sales-notes",
+                "document_id": None,
+                "original_path": None,
+                "research_eligible": True,
+                "body": dup_body,
+            },
+        ],
+    }
+    formal_path = cli.DIGEST_OUTPUT_DIR / f"digest_{today_hkt}_AM.json"
+    formal_path.write_text(json.dumps(formal_doc), encoding="utf-8")
+
+    gmail_no_rfc = {
+        eid: {
+            "id": eid,
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [
+                    {"name": "From", "value": "analyst@gs.com"},
+                    {"name": "Subject", "value": f"Flash {i}"},
+                    {"name": "Date", "value": "Mon, 30 Nov 2026 00:10:00 +0000"},
+                ],
+                "body": {"data": _b64.urlsafe_b64encode(dup_body.encode("utf-8")).decode("ascii")},
+            },
+        }
+        for i, eid in enumerate(("gmail-r3-cf-1", "gmail-r3-cf-2"), start=1)
+    }
+    raw_feishu_eml = (
+        "From: analyst@gs.com\r\n"
+        "Subject: Flash 1\r\n"
+        "Date: Mon, 30 Nov 2026 00:10:00 +0000\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"{dup_body}"
+    ).encode("utf-8")
+    feishu_single = {
+        "message_id": "fm-cf-only-1",
+        "internal_date": str(now_ms),
+        "raw": _b64.urlsafe_b64encode(raw_feishu_eml).decode("ascii"),
+    }
+
+    fake_proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    fake_proxy.production_source = "legacy_gws"
+    fake_proxy.shadow_source = "user_only"
+    fake_proxy.ingest_backend = "shadow_compare_user_only"
+    fake_proxy.execution_id = "exec-r3-cross-folder-dup"
+    # BOTH INBOX and ARCHIVE return the EXACT SAME `fm-cf-only-1`!
+    fake_proxy.list_messages.side_effect = lambda _mb, folder_id, **_kw: {
+        "items": ["fm-cf-only-1"],
+        "has_more": False,
+        "page_token": "",
+    }
+    fake_proxy.get_message.side_effect = lambda _mb, mid: feishu_single
+    fake_proxy.check_epoch.return_value = {"ok": True}
+
+    cfg = {
+        "gmail": {"label_id": "LBL_PROCESSED"},
+        "email_sources": {"domains": ["gs.com"], "priority_senders": ["analyst"]},
+        "embedding": {"model": "gemini-embedding-2-preview"},
+        "feishu_mail": {"user_folders": ["INBOX", "ARCHIVE"]},
+    }
+    desc = {
+        "uds_socket_path": "/tmp/fake_r3_cf.sock",
+        "session_secret": "sec",
+        "production_source": "legacy_gws",
+        "shadow_source": "user_only",
+        "ingest_backend": "shadow_compare_user_only",
+        "execution_id": "exec-r3-cross-folder-dup",
+    }
+    buf = StringIO()
+    with (
+        patch.object(sys, "stdin", StringIO(json.dumps(desc) + "\n")),
+        patch.object(cli, "JSON_MODE", True),
+        patch.object(
+            cli,
+            "gws_run",
+            create_autospec(cli.gws_run, side_effect=lambda *args: gmail_no_rfc[json.loads(args[5])["id"]]),
+        ),
+        patch.object(fmi, "FeishuMailProxyClient", create_autospec(fmi.FeishuMailProxyClient, return_value=fake_proxy)),
+        patch.object(cli, "output", create_autospec(cli.output, side_effect=lambda d: buf.write(json.dumps(d)))),
+    ):
+        cli.cmd_shadow_compare(
+            SimpleNamespace(period="AM", date=today_hkt, mail_proxy_stdin=True, formal_digest_file=str(formal_path)),
+            dict(cfg),
+        )
+    sc_cf = json.loads(buf.getvalue())["shadow_compare"]
+    assert sc_cf["all_green"] is False
+    assert sc_cf["shadow_total"] == 1
+    assert sc_cf["prod_total"] == 2
+    assert sc_cf["matched_by_sha256"] == 1
+    assert sc_cf["prod_only_count"] == 1
+    assert "prod_only_messages" in sc_cf["all_green_reasons"]
+    rep_cf_p = fmi.mail_ingest_state_dir(tmp_path) / "shadow_reports" / f"shadow_{today_hkt}_AM_exec-r3-cross-folder-dup.json"
+    assert fmi.is_shadow_report_eligible_green(json.loads(rep_cf_p.read_text(encoding="utf-8"))) is False
+
+    # --- 2. Direct `build_shadow_compare_report` dedupe + missing feishu_message_id ---
+    cov_ok = {"pages": 1, "listed": 2, "more_unfetched": False, "failed_reads": 0}
+    prod_two = [
+        {"id": "g-1", "source_type": "sales-notes", "rfc_message_id": "", "body_sha256": body_sha, "image_count": 0},
+        {"id": "g-2", "source_type": "sales-notes", "rfc_message_id": "", "body_sha256": body_sha, "image_count": 0},
+    ]
+    dup_feishu_item = {
+        "mailbox_key": "user",
+        "feishu_message_id": "fm-same-1",
+        "source_type": "sales-notes",
+        "rfc_message_id": "",
+        "body_sha256": body_sha,
+        "image_count": 0,
+    }
+    rep_dup = fmi.build_shadow_compare_report(
+        shadow_items=[dup_feishu_item, dict(dup_feishu_item)],
+        prod_items=prod_two,
+        date_str=today_hkt,
+        period="AM",
+        ingest_backend="shadow_compare_user_only",
+        shadow_coverage=cov_ok,
+        prod_coverage=cov_ok,
+        shift_succeeded=True,
+    )
+    assert rep_dup["all_green"] is False
+    assert rep_dup["shadow_total"] == 1
+    assert rep_dup["matched_by_sha256"] == 1
+    assert len(rep_dup["prod_only_messages"]) == 1
+    assert "prod_only_messages" in rep_dup["all_green_reasons"]
+
+    rep_missing_id = fmi.build_shadow_compare_report(
+        shadow_items=[{**dup_feishu_item, "feishu_message_id": ""}],
+        prod_items=[prod_two[0]],
+        date_str=today_hkt,
+        period="AM",
+        ingest_backend="shadow_compare_user_only",
+        shadow_coverage=cov_ok,
+        prod_coverage=cov_ok,
+        shift_succeeded=True,
+    )
+    assert rep_missing_id["all_green"] is False
+    assert "shadow_item_missing_message_id" in rep_missing_id["all_green_reasons"]
+
+    # --- 3. Order-independent pairing by `(body_sha256, source_type, image_count)` ---
+    prod_img_pair = [
+        {"id": "g-img-0", "source_type": "sales-notes", "rfc_message_id": "", "body_sha256": body_sha, "image_count": 0},
+        {"id": "g-img-1", "source_type": "sales-notes", "rfc_message_id": "", "body_sha256": body_sha, "image_count": 1},
+    ]
+    shadow_img_rev = [
+        {"mailbox_key": "user", "feishu_message_id": "fm-img-1", "source_type": "sales-notes", "rfc_message_id": "", "body_sha256": body_sha, "image_count": 1},
+        {"mailbox_key": "user", "feishu_message_id": "fm-img-0", "source_type": "sales-notes", "rfc_message_id": "", "body_sha256": body_sha, "image_count": 0},
+    ]
+    for p_ord in (prod_img_pair, list(reversed(prod_img_pair))):
+        for s_ord in (shadow_img_rev, list(reversed(shadow_img_rev))):
+            rep_ord = fmi.build_shadow_compare_report(
+                shadow_items=s_ord,
+                prod_items=p_ord,
+                date_str=today_hkt,
+                period="PM",
+                ingest_backend="shadow_compare_user_only",
+                shadow_coverage=cov_ok,
+                prod_coverage=cov_ok,
+                shift_succeeded=True,
+            )
+            assert rep_ord["all_green"] is True
+            assert rep_ord["matched_by_sha256"] == 2
+            assert rep_ord["image_count_diffs"] == []
+            assert rep_ord["source_type_diffs"] == []
+            assert fmi.is_shadow_report_eligible_green(rep_ord) is True
+
+    # Mixed exact match (img=0) + mismatched item (img=2 vs 1): scan order must NOT steal exact match
+    shadow_mixed = [
+        {"mailbox_key": "user", "feishu_message_id": "fm-mix-2", "source_type": "sales-notes", "rfc_message_id": "", "body_sha256": body_sha, "image_count": 2},
+        {"mailbox_key": "user", "feishu_message_id": "fm-mix-0", "source_type": "sales-notes", "rfc_message_id": "", "body_sha256": body_sha, "image_count": 0},
+    ]
+    rep_mix_a = fmi.build_shadow_compare_report(
+        shadow_items=shadow_mixed,
+        prod_items=prod_img_pair,
+        date_str=today_hkt,
+        period="PM",
+        ingest_backend="shadow_compare_user_only",
+        shadow_coverage=cov_ok,
+        prod_coverage=cov_ok,
+        shift_succeeded=True,
+    )
+    rep_mix_b = fmi.build_shadow_compare_report(
+        shadow_items=list(reversed(shadow_mixed)),
+        prod_items=list(reversed(prod_img_pair)),
+        date_str=today_hkt,
+        period="PM",
+        ingest_backend="shadow_compare_user_only",
+        shadow_coverage=cov_ok,
+        prod_coverage=cov_ok,
+        shift_succeeded=True,
+    )
+    assert rep_mix_a["all_green"] is False and rep_mix_b["all_green"] is False
+    assert len(rep_mix_a["image_count_diffs"]) == 1
+    assert len(rep_mix_b["image_count_diffs"]) == 1
+    assert rep_mix_a["image_count_diffs"] == rep_mix_b["image_count_diffs"]
+
+
+def test_shadow_accuracy_r3_mime_payload_id_validation_local_and_refetch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shadow accuracy R3 Item 2 (Codex Medium #2):
+    1. When FUNDA original is missing and shadow falls back to a reused `image_job` queue JSON
+       whose Gmail payload `id` belongs to a DIFFERENT email, shadow MUST NOT accept the wrong
+       local payload; it MUST refetch by the formal Gmail `id`.
+    2. Same when local `original_path` JSON has a mismatched or missing `id`.
+    3. If Gmail refetch returns a payload with missing `id` or another email's `id`, shadow MUST
+       fail the shift (both via `_fetch_gmail_message_full_readonly` / `gws_run` and via custom
+       `fetch_gmail_message_fn`).
+    """
+    import base64 as _b64
+    from datetime import timezone as _tz
+    from io import StringIO
+
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+
+    cli = _load_module("test_cli_shadow_r3_item2", MD_CLI_PATH)
+    cli.DATA_ROOT = tmp_path
+    cli.WORKSPACE = tmp_path
+    cli.DB_PATH = tmp_path / "skills" / "market-digest" / "vectors.db"
+    cli.DIGEST_OUTPUT_DIR = tmp_path / "skills" / "market-digest" / "output"
+    cli.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cli.DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    fmi = cli.feishu_ingest_helpers()
+
+    hkt = _tz(timedelta(hours=8))
+    now_hkt = datetime(2026, 11, 30, 9, 45, tzinfo=hkt)
+    today_hkt = now_hkt.strftime("%Y-%m-%d")
+    now_ms = int(now_hkt.timestamp() * 1000)
+
+    body_new = "FUNDA_AI_NEW_DELIVERY_BODY_CONTENT"
+    body_old = "FUNDA_AI_OLD_REUSED_JOB_BODY_CONTENT"
+
+    # Reused image job belongs to OLD Gmail message `gmail-funda-old-1`, while formal digest is `gmail-funda-new-2`
+    q_dir = tmp_path / "state" / "research-images" / "queue"
+    q_dir.mkdir(parents=True, exist_ok=True)
+    (q_dir / "funda-reused-job.json").write_text(
+        json.dumps(
+            {
+                "kind": "gmail",
+                "payload": {
+                    "id": "gmail-funda-old-1",
+                    "payload": {
+                        "mimeType": "text/plain",
+                        "headers": [
+                            {"name": "From", "value": "fundaai@substack.com"},
+                            {"name": "Subject", "value": "Funda Reused"},
+                            {"name": "Message-ID", "value": "<funda-old-1@substack.com>"},
+                        ],
+                        "body": {"data": _b64.urlsafe_b64encode(body_old.encode("utf-8")).decode("ascii")},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    formal_funda = cli.DIGEST_OUTPUT_DIR / f"digest_{today_hkt}_AM.json"
+    formal_funda_doc = {
+        "ok": True,
+        "status": "emails_fetched",
+        "date": today_hkt,
+        "period": "AM",
+        "count": 1,
+        "mail_fetch": {"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
+        "emails": [
+            {
+                "id": "gmail-funda-new-2",
+                "from": "fundaai@substack.com",
+                "subject": "Funda Reused",
+                "date": "Mon, 30 Nov 2026 00:30:00 +0000",
+                "is_priority": False,
+                "body_length": len(body_new),
+                "image_job": {"status": "queued", "job": "funda-reused-job"},
+                "source": "funda-ai",
+                "document_id": "funda:42",
+                "original_path": "state/funda-ai/originals/missing_original.json",
+                "research_eligible": True,
+                "body": body_new,
+            }
+        ],
+    }
+    formal_funda.write_text(json.dumps(formal_funda_doc), encoding="utf-8")
+
+    def _gmail_msg(msg_id: Any, rfc: str, body: str, *, omit_id: bool = False) -> dict[str, Any]:
+        doc: dict[str, Any] = {
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [
+                    {"name": "From", "value": "fundaai@substack.com"},
+                    {"name": "Subject", "value": "Funda Reused"},
+                    {"name": "Message-ID", "value": rfc},
+                ],
+                "body": {"data": _b64.urlsafe_b64encode(body.encode("utf-8")).decode("ascii")},
+            }
+        }
+        if not omit_id:
+            doc["id"] = msg_id
+        return doc
+
+    def _feishu_funda(rfc: str, body: str) -> dict[str, Any]:
+        raw_eml = (
+            f"From: fundaai@substack.com\r\n"
+            f"Subject: Funda Reused\r\n"
+            f"Date: Mon, 30 Nov 2026 00:30:00 +0000\r\n"
+            f"Message-ID: {rfc}\r\n"
+            f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+            f"{body}"
+        ).encode("utf-8")
+        return {
+            "message_id": "fm-funda-new-2",
+            "internal_date": str(now_ms),
+            "raw": _b64.urlsafe_b64encode(raw_eml).decode("ascii"),
+        }
+
+    def _run_shadow(exec_id: str, gws_return: dict[str, Any], feishu_rfc: str, feishu_body: str) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+        fake_proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+        fake_proxy.production_source = "legacy_gws"
+        fake_proxy.shadow_source = "user_only"
+        fake_proxy.ingest_backend = "shadow_compare_user_only"
+        fake_proxy.execution_id = exec_id
+        fake_proxy.list_messages.return_value = {"items": ["fm-funda-new-2"], "has_more": False, "page_token": ""}
+        fake_proxy.get_message.return_value = _feishu_funda(feishu_rfc, feishu_body)
+        fake_proxy.check_epoch.return_value = {"ok": True}
+        desc = {
+            "uds_socket_path": f"/tmp/fake_{exec_id}.sock",
+            "session_secret": "sec",
+            "production_source": "legacy_gws",
+            "shadow_source": "user_only",
+            "ingest_backend": "shadow_compare_user_only",
+            "execution_id": exec_id,
+        }
+        cfg = {
+            "gmail": {"label_id": "LBL_PROCESSED"},
+            "email_sources": {"domains": ["gs.com", "substack.com"], "priority_senders": []},
+            "embedding": {"model": "gemini-embedding-2-preview"},
+        }
+        requested_ids: list[str] = []
+
+        def _gws_side(*args: Any) -> dict[str, Any]:
+            requested_ids.append(json.loads(args[5])["id"])
+            return gws_return
+
+        buf = StringIO()
+        with (
+            patch.object(sys, "stdin", StringIO(json.dumps(desc) + "\n")),
+            patch.object(cli, "JSON_MODE", True),
+            patch.object(cli, "gws_run", create_autospec(cli.gws_run, side_effect=_gws_side)),
+            patch.object(fmi, "FeishuMailProxyClient", create_autospec(fmi.FeishuMailProxyClient, return_value=fake_proxy)),
+            patch.object(cli, "output", create_autospec(cli.output, side_effect=lambda d: buf.write(json.dumps(d)))),
+        ):
+            cli.cmd_shadow_compare(
+                SimpleNamespace(period="AM", date=today_hkt, mail_proxy_stdin=True, formal_digest_file=str(formal_funda)),
+                dict(cfg),
+            )
+        sc = json.loads(buf.getvalue())["shadow_compare"]
+        rep_p = fmi.mail_ingest_state_dir(tmp_path) / "shadow_reports" / f"shadow_{today_hkt}_AM_{exec_id}.json"
+        return sc, json.loads(rep_p.read_text(encoding="utf-8")), requested_ids
+
+    # 1a. Mismatched local `image_job` payload triggers refetch by formal ID `gmail-funda-new-2` -> all_green!
+    sc_ok, rep_ok, req_ok = _run_shadow(
+        "exec-r3-id-refetch-ok",
+        _gmail_msg("gmail-funda-new-2", "<funda-new-2@substack.com>", body_new),
+        "<funda-new-2@substack.com>",
+        body_new,
+    )
+    assert req_ok == ["gmail-funda-new-2"]
+    assert sc_ok["ok"] is True and sc_ok["all_green"] is True
+    assert fmi.is_shadow_report_eligible_green(rep_ok) is True
+
+    # 1b. Refetch returns payload with DIFFERENT `id` (even if Feishu matched that wrong payload) -> FAIL!
+    sc_wrong, rep_wrong, req_wrong = _run_shadow(
+        "exec-r3-refetch-wrong-id",
+        _gmail_msg("gmail-funda-old-1", "<funda-old-1@substack.com>", body_old),
+        "<funda-old-1@substack.com>",
+        body_old,
+    )
+    assert req_wrong == ["gmail-funda-new-2"]
+    assert sc_wrong["ok"] is False and sc_wrong["all_green"] is False
+    assert sc_wrong["shadow_error"] == "shadow_gmail_refetch_failed:ValueError"
+    assert fmi.is_shadow_report_eligible_green(rep_wrong) is False
+
+    # 1c. Refetch returns payload with MISSING `id` -> FAIL!
+    sc_noid, rep_noid, req_noid = _run_shadow(
+        "exec-r3-refetch-missing-id",
+        _gmail_msg(None, "<funda-new-2@substack.com>", body_new, omit_id=True),
+        "<funda-new-2@substack.com>",
+        body_new,
+    )
+    assert req_noid == ["gmail-funda-new-2"]
+    assert sc_noid["ok"] is False and sc_noid["all_green"] is False
+    assert sc_noid["shadow_error"] == "shadow_gmail_refetch_failed:ValueError"
+    assert fmi.is_shadow_report_eligible_green(rep_noid) is False
+
+    # 2. Local `original_path` with mismatched `id` also triggers refetch; custom fetcher returning wrong/missing `id` -> `IdMismatch`!
+    bad_orig = tmp_path / "state" / "funda-ai" / "originals" / "wrong_orig.json"
+    bad_orig.parent.mkdir(parents=True, exist_ok=True)
+    bad_orig.write_text(json.dumps(_gmail_msg("gmail-other-id", "<other@substack.com>", body_new)), encoding="utf-8")
+    doc_bad_orig = json.loads(json.dumps(formal_funda_doc))
+    doc_bad_orig["emails"][0]["original_path"] = "state/funda-ai/originals/wrong_orig.json"
+
+    refetch_calls: list[str] = []
+
+    def _custom_wrong_id(eid: str) -> dict[str, Any]:
+        refetch_calls.append(eid)
+        return _gmail_msg("gmail-still-wrong", "<funda-new-2@substack.com>", body_new)
+
+    items_w, _cov_w, err_w = cli._extract_shadow_compare_from_formal_digest(
+        doc_bad_orig,
+        data_root=tmp_path,
+        fetch_gmail_message_fn=_custom_wrong_id,
+    )
+    assert refetch_calls == ["gmail-funda-new-2"]
+    assert items_w is None
+    assert err_w == "shadow_gmail_refetch_failed:IdMismatch"
+
+    items_m, _cov_m, err_m = cli._extract_shadow_compare_from_formal_digest(
+        doc_bad_orig,
+        data_root=tmp_path,
+        fetch_gmail_message_fn=lambda _eid: _gmail_msg(None, "<funda-new-2@substack.com>", body_new, omit_id=True),
+    )
+    assert items_m is None
+    assert err_m == "shadow_gmail_refetch_failed:IdMismatch"
+
+
+def test_shadow_accuracy_r3_failed_reads_missing_or_wrong_type_fails_shift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shadow accuracy R3 Item 3 (Codex Medium #3):
+    `failed_reads` MUST be an explicit non-negative int. Missing `failed_reads` or wrong types
+    (e.g. `"1"`, `"0"`, `True`, `False`, `-1`, `None`) MUST NOT be coerced to 0:
+    1. `_sanitize_mail_fetch` rejects them (`None`).
+    2. `reused_existing` with missing `failed_reads` or `failed_reads="1"` passes `{}` and fails
+       the shift (`prod_coverage_missing`, `all_green=False`).
+    3. `build_shadow_compare_report` rejects missing or wrong-type `failed_reads` on both
+       `prod_coverage` and `shadow_coverage`.
+    """
+    import base64 as _b64
+    from datetime import timezone as _tz
+    from io import StringIO
+
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+
+    mdi = _load_module("test_mdi_shadow_r3_item3", SCRIPTS_DIR / "market_digest_inputs.py")
+    cli = _load_module("test_cli_shadow_r3_item3", MD_CLI_PATH)
+    cli.DATA_ROOT = tmp_path
+    cli.WORKSPACE = tmp_path
+    cli.DB_PATH = tmp_path / "skills" / "market-digest" / "vectors.db"
+    cli.DIGEST_OUTPUT_DIR = tmp_path / "skills" / "market-digest" / "output"
+    cli.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cli.DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    fmi = cli.feishu_ingest_helpers()
+
+    # 1. Unit checks on `_sanitize_mail_fetch`
+    assert mdi._sanitize_mail_fetch({"pages": 1, "listed": 0, "more_unfetched": False, "failed_reads": 0}) == {
+        "pages": 1,
+        "listed": 0,
+        "more_unfetched": False,
+        "failed_reads": 0,
+    }
+    assert mdi._sanitize_mail_fetch({"pages": 1, "listed": 2, "more_unfetched": False, "failed_reads": 2}) == {
+        "pages": 1,
+        "listed": 2,
+        "more_unfetched": False,
+        "failed_reads": 2,
+    }
+    for bad_cov in (
+        {"pages": 1, "listed": 0, "more_unfetched": False},  # missing failed_reads
+        {"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": "1"},  # string "1"
+        {"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": "0"},  # string "0"
+        {"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": None},  # None
+        {"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": True},  # bool True
+        {"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": False},  # bool False
+        {"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": -1},  # negative
+    ):
+        assert mdi._sanitize_mail_fetch(bad_cov) is None
+
+    # 2. Direct `build_shadow_compare_report` rejects missing/wrong-type `failed_reads`
+    good_cov = {"pages": 1, "listed": 0, "more_unfetched": False, "failed_reads": 0}
+    for bad_cov in (
+        {"pages": 1, "listed": 0, "more_unfetched": False},
+        {"pages": 1, "listed": 0, "more_unfetched": False, "failed_reads": "1"},
+        {"pages": 1, "listed": 0, "more_unfetched": False, "failed_reads": "0"},
+        {"pages": 1, "listed": 0, "more_unfetched": False, "failed_reads": False},
+        {"pages": 1, "listed": 0, "more_unfetched": False, "failed_reads": -1},
+    ):
+        rep_p = fmi.build_shadow_compare_report(
+            shadow_items=[],
+            prod_items=[],
+            date_str="2026-11-30",
+            period="AM",
+            ingest_backend="shadow_compare_user_only",
+            shadow_coverage=good_cov,
+            prod_coverage=bad_cov,
+            shift_succeeded=True,
+        )
+        assert rep_p["all_green"] is False
+        assert "prod_coverage_missing" in rep_p["all_green_reasons"]
+        assert fmi.is_shadow_report_eligible_green(rep_p) is False
+
+        rep_s = fmi.build_shadow_compare_report(
+            shadow_items=[],
+            prod_items=[],
+            date_str="2026-11-30",
+            period="AM",
+            ingest_backend="shadow_compare_user_only",
+            shadow_coverage=bad_cov,
+            prod_coverage=good_cov,
+            shift_succeeded=True,
+        )
+        assert rep_s["all_green"] is False
+        assert "shadow_coverage_missing" in rep_s["all_green_reasons"]
+        assert fmi.is_shadow_report_eligible_green(rep_s) is False
+
+    # 3. End-to-end `reused_existing` with missing `failed_reads` and with `failed_reads: "1"` -> FAIL!
+    hkt = _tz(timedelta(hours=8))
+    now_hkt = datetime(2026, 11, 30, 10, 0, tzinfo=hkt)
+    today_hkt = now_hkt.strftime("%Y-%m-%d")
+    now_ms = int(now_hkt.timestamp() * 1000)
+
+    skill_dir = tmp_path / "skills" / "market-digest"
+    (skill_dir / "scripts").mkdir(parents=True, exist_ok=True)
+    (skill_dir / "scripts" / "market_digest_cli.py").write_text("# stub\n", encoding="utf-8")
+    tmtb_script = tmp_path / "tmtb.py"
+    tmtb_script.write_text("# stub\n", encoding="utf-8")
+
+    body_txt = "REUSED_BODY_FOR_BAD_FAILED_READS_TEST"
+    gmail_full = {
+        "id": "gmail-r3-fr-1",
+        "payload": {
+            "mimeType": "text/plain",
+            "headers": [
+                {"name": "From", "value": "analyst@gs.com"},
+                {"name": "Subject", "value": "Prior"},
+                {"name": "Message-ID", "value": "<r3-fr-1@gs.com>"},
+            ],
+            "body": {"data": _b64.urlsafe_b64encode(body_txt.encode("utf-8")).decode("ascii")},
+        },
+    }
+    raw_eml = (
+        b"From: analyst@gs.com\r\n"
+        b"Subject: Prior\r\n"
+        b"Date: Mon, 30 Nov 2026 01:00:00 +0000\r\n"
+        b"Message-ID: <r3-fr-1@gs.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        + body_txt.encode("utf-8")
+    )
+
+    for tag, bad_mail_fetch in (
+        ("missing_fr", {"pages": 1, "listed": 0, "more_unfetched": False}),
+        ("str_fr", {"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": "1"}),
+    ):
+        d_out = tmp_path / f"digest_out_{tag}"
+        t_out = tmp_path / f"tmtb_out_{tag}"
+        d_out.mkdir(parents=True, exist_ok=True)
+        t_out.mkdir(parents=True, exist_ok=True)
+        cfg_case = mdi.PrepareConfig(
+            state_root=tmp_path / f"state_{tag}",
+            skill_dir=skill_dir,
+            tmtb_script=tmtb_script,
+            digest_output_dir=d_out,
+            tmtb_output_dir=t_out,
+            python_executable=Path(sys.executable),
+            repo_root=REPO_ROOT,
+        )
+        prior_file = d_out / f"digest_{today_hkt}_AM.json"
+        prior_file.write_text(
+            json.dumps(
+                {
+                    "ok": True,
+                    "status": "emails_fetched",
+                    "date": today_hkt,
+                    "period": "AM",
+                    "count": 1,
+                    "mail_fetch": {"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
+                    "emails": [
+                        {
+                            "id": "gmail-r3-fr-1",
+                            "from": "analyst@gs.com",
+                            "subject": "Prior",
+                            "date": "Mon, 30 Nov 2026 01:00:00 +0000",
+                            "is_priority": True,
+                            "body_length": len(body_txt),
+                            "image_job": {"status": "no_images"},
+                            "source": "sales-notes",
+                            "document_id": None,
+                            "original_path": None,
+                            "research_eligible": True,
+                            "body": body_txt,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        exec_id = str(uuid.uuid4())
+        captured_argv: list[str] = []
+
+        def _runner(
+            argv: list[str],
+            *,
+            input_bytes: bytes | None = None,
+            _prior: Path = prior_file,
+            _bad_mf: dict[str, Any] = bad_mail_fetch,
+            _exec: str = exec_id,
+            _cap: list[str] = captured_argv,
+            **_kw: Any,
+        ) -> Any:
+            if "market_digest_cli.py" in argv[1] and "shadow-compare" in argv:
+                _cap.extend(argv)
+                assert input_bytes is not None
+                fd_path = argv[argv.index("--formal-digest-file") + 1]
+                fcov = argv[argv.index("--formal-coverage-json") + 1] if "--formal-coverage-json" in argv else None
+                fake_proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+                fake_proxy.production_source = "legacy_gws"
+                fake_proxy.shadow_source = "user_only"
+                fake_proxy.ingest_backend = "shadow_compare_user_only"
+                fake_proxy.execution_id = _exec
+                fake_proxy.list_messages.return_value = {"items": ["fm-r3-fr-1"], "has_more": False, "page_token": ""}
+                fake_proxy.get_message.return_value = {
+                    "message_id": "fm-r3-fr-1",
+                    "internal_date": str(now_ms),
+                    "raw": _b64.urlsafe_b64encode(raw_eml).decode("ascii"),
+                }
+                fake_proxy.check_epoch.return_value = {"ok": True}
+                buf_s = StringIO()
+                with (
+                    patch.object(sys, "stdin", StringIO(input_bytes.decode("utf-8"))),
+                    patch.object(cli, "JSON_MODE", True),
+                    patch.object(cli, "gws_run", create_autospec(cli.gws_run, return_value=gmail_full)),
+                    patch.object(fmi, "FeishuMailProxyClient", create_autospec(fmi.FeishuMailProxyClient, return_value=fake_proxy)),
+                    patch.object(cli, "output", create_autospec(cli.output, side_effect=lambda d: buf_s.write(json.dumps(d)))),
+                ):
+                    cli.cmd_shadow_compare(
+                        SimpleNamespace(
+                            period="AM",
+                            date=today_hkt,
+                            mail_proxy_stdin=True,
+                            formal_digest_file=fd_path,
+                            formal_empty_shift=False,
+                            formal_coverage_json=fcov,
+                        ),
+                        {
+                            "gmail": {"label_id": "LBL_PROCESSED"},
+                            "email_sources": {"domains": ["gs.com"], "priority_senders": ["analyst"]},
+                            "embedding": {"model": "gemini-embedding-2-preview"},
+                        },
+                    )
+                return mdi.ChildResult(
+                    returncode=0,
+                    stdout=buf_s.getvalue(),
+                    stdout_truncated=False,
+                    stderr_byte_count=0,
+                    stderr_truncated=False,
+                    timed_out=False,
+                    pid=94003,
+                    still_running=False,
+                )
+            if "market_digest_cli.py" in argv[1]:
+                return mdi.ChildResult(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "status": "reused_existing",
+                            "date": today_hkt,
+                            "period": "AM",
+                            "count": 1,
+                            "output_file": str(_prior),
+                            "mail_fetch": _bad_mf,
+                        }
+                    ),
+                    stdout_truncated=False,
+                    stderr_byte_count=0,
+                    stderr_truncated=False,
+                    timed_out=False,
+                    pid=94001,
+                    still_running=False,
+                )
+            return mdi.ChildResult(
+                returncode=0,
+                stdout=json.dumps({"ok": True, "status": "no_new_docs", "date": today_hkt, "period": "AM"}),
+                stdout_truncated=False,
+                stderr_byte_count=0,
+                stderr_truncated=False,
+                timed_out=False,
+                pid=94002,
+                still_running=False,
+            )
+
+        prep = mdi.prepare_execution_inputs(
+            cfg_case, "AM", exec_id, now=now_hkt, runner=_runner, env_builder=lambda *a, **k: {}
+        )
+        assert prep["ok"] is True
+        assert prep["digest_outcome"] == "reused_existing"
+
+        fake_uds = SimpleNamespace(is_revoked=False, stop=lambda: None)
+        s_desc = json.dumps(
+            {
+                "uds_socket_path": f"/tmp/fake_{tag}.sock",
+                "session_secret": "sec",
+                "production_source": "legacy_gws",
+                "shadow_source": "user_only",
+                "ingest_backend": "shadow_compare_user_only",
+                "execution_id": exec_id,
+            }
+        ).encode("utf-8") + b"\n"
+        with patch.object(
+            mdi,
+            "_start_mail_uds_proxy",
+            create_autospec(mdi._start_mail_uds_proxy, return_value=(fake_uds, s_desc)),
+        ):
+            sh = mdi.run_shadow_compare_inputs(
+                cfg_case,
+                "AM",
+                exec_id,
+                now=now_hkt,
+                runner=_runner,
+                env_builder=lambda *a, **k: {},
+                mail_bundle={"ingest_backend": "shadow_compare_user_only"},
+            )
+        assert "--formal-coverage-json" in captured_argv
+        assert json.loads(captured_argv[captured_argv.index("--formal-coverage-json") + 1]) == {}
+        assert sh["shadow_compare"]["all_green"] is False
+        assert "prod_coverage_missing" in sh["shadow_compare"]["all_green_reasons"]
+        rep_p = fmi.mail_ingest_state_dir(tmp_path) / "shadow_reports" / f"shadow_{today_hkt}_AM_{exec_id}.json"
+        assert fmi.is_shadow_report_eligible_green(json.loads(rep_p.read_text(encoding="utf-8"))) is False
+
+
+def test_shadow_accuracy_r3_timeout_rerun_overwrites_stale_green_report_and_date_conflict_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shadow accuracy R3 Item 4 & Low #2 (Codex Medium #4 & Low #2):
+    1. Same-execution rerun timeout: first shadow run writes an eligible green report on disk;
+       second shadow run for the SAME `execution_id` times out before writing a report -> host
+       MUST atomically overwrite the stale green report on disk with a failed `shadow_scan_timeout`
+       report so the cutover probe no longer counts the shift as green.
+    2. Conflicting authoritative dates between `attempt['authoritative_date']` and
+       `attempt['result']['authoritative_date']` when BOTH date archives exist and binding matches
+       `attempt['authoritative_date']` -> `_hashes_match` returns False AND `run_shadow_compare_inputs`
+       rejects (`formal_batch_incomplete` / `authoritative_date_mismatch`) without spawning shadow.
+    """
+    from datetime import timezone as _tz
+
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_SCRIPTS_DIR))
+
+    mdi = _load_module("test_mdi_shadow_r3_item4", SCRIPTS_DIR / "market_digest_inputs.py")
+    fmi = _load_module("test_fmi_shadow_r3_item4", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+
+    hkt = _tz(timedelta(hours=8))
+    now_day1 = datetime(2026, 11, 29, 9, 30, tzinfo=hkt)
+    now_day2 = datetime(2026, 11, 30, 9, 30, tzinfo=hkt)
+    date_1 = "2026-11-29"
+    date_2 = "2026-11-30"
+
+    skill_dir = tmp_path / "skills" / "market-digest"
+    (skill_dir / "scripts").mkdir(parents=True, exist_ok=True)
+    (skill_dir / "scripts" / "market_digest_cli.py").write_text("# stub\n", encoding="utf-8")
+    tmtb_script = tmp_path / "tmtb.py"
+    tmtb_script.write_text("# stub\n", encoding="utf-8")
+
+    d_out = tmp_path / "digest_out"
+    t_out = tmp_path / "tmtb_out"
+    d_out.mkdir(parents=True, exist_ok=True)
+    t_out.mkdir(parents=True, exist_ok=True)
+    cfg = mdi.PrepareConfig(
+        state_root=tmp_path / "state_r3_item4",
+        skill_dir=skill_dir,
+        tmtb_script=tmtb_script,
+        digest_output_dir=d_out,
+        tmtb_output_dir=t_out,
+        python_executable=Path(sys.executable),
+        repo_root=REPO_ROOT,
+    )
+
+    def _make_formal_runner(d_str: str) -> Any:
+        def _run(argv: list[str], **_kw: Any) -> Any:
+            if "market_digest_cli.py" in argv[1]:
+                snap = d_out / f"digest_{d_str}_AM.json"
+                snap.write_text(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "status": "emails_fetched",
+                            "date": d_str,
+                            "period": "AM",
+                            "count": 1,
+                            "mail_fetch": {"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
+                            "emails": [{"id": f"g-{d_str}", "from": "a@gs.com", "body": f"BODY_{d_str}", "body_length": len(f"BODY_{d_str}")}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return mdi.ChildResult(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "status": "emails_fetched",
+                            "date": d_str,
+                            "period": "AM",
+                            "count": 1,
+                            "output_file": str(snap),
+                            "mail_fetch": {"pages": 1, "listed": 1, "more_unfetched": False, "failed_reads": 0},
+                        }
+                    ),
+                    stdout_truncated=False,
+                    stderr_byte_count=0,
+                    stderr_truncated=False,
+                    timed_out=False,
+                    pid=95001,
+                    still_running=False,
+                )
+            return mdi.ChildResult(
+                returncode=0,
+                stdout=json.dumps({"ok": True, "status": "no_new_docs", "date": d_str, "period": "AM"}),
+                stdout_truncated=False,
+                stderr_byte_count=0,
+                stderr_truncated=False,
+                timed_out=False,
+                pid=95002,
+                still_running=False,
+            )
+
+        return _run
+
+    # Prepare formal batch for date_2
+    exec_timeout = str(uuid.uuid4())
+    prep_2 = mdi.prepare_execution_inputs(
+        cfg, "AM", exec_timeout, now=now_day2, runner=_make_formal_runner(date_2), env_builder=lambda *a, **k: {}
+    )
+    assert prep_2["ok"] is True
+
+    # --- 1. First shadow run writes green report; second rerun on SAME execution_id times out ---
+    fake_uds = SimpleNamespace(is_revoked=False, stop=lambda: None)
+    s_desc = json.dumps({"execution_id": exec_timeout, "ingest_backend": "shadow_compare_user_only"}).encode("utf-8") + b"\n"
+
+    def _green_shadow_runner(argv: list[str], **_kw: Any) -> Any:
+        assert "shadow-compare" in argv
+        green_rep = fmi.build_shadow_compare_report(
+            shadow_items=[],
+            prod_items=[],
+            date_str=date_2,
+            period="AM",
+            ingest_backend="shadow_compare_user_only",
+            shadow_coverage={"pages": 1, "listed": 0, "more_unfetched": False, "failed_reads": 0},
+            prod_coverage={"pages": 1, "listed": 0, "more_unfetched": False, "failed_reads": 0},
+            shift_succeeded=True,
+            execution_id=exec_timeout,
+        )
+        fmi.write_shadow_compare_report(tmp_path, green_rep, shift_succeeded=True)
+        return mdi.ChildResult(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "ok": True,
+                    "date": date_2,
+                    "period": "AM",
+                    "shadow_compare": {
+                        "ok": True,
+                        "all_green": True,
+                        "all_green_reasons": [],
+                        "report_written": True,
+                        "failed_reads": 0,
+                        "prod_failed_reads": 0,
+                    },
+                }
+            ),
+            stdout_truncated=False,
+            stderr_byte_count=0,
+            stderr_truncated=False,
+            timed_out=False,
+            pid=95010,
+            still_running=False,
+        )
+
+    def _timeout_shadow_runner(argv: list[str], **_kw: Any) -> Any:
+        assert "shadow-compare" in argv
+        return mdi.ChildResult(
+            returncode=None,
+            stdout="",
+            stdout_truncated=False,
+            stderr_byte_count=0,
+            stderr_truncated=False,
+            timed_out=True,
+            pid=95011,
+            still_running=False,
+        )
+
+    with patch.object(
+        mdi,
+        "_start_mail_uds_proxy",
+        create_autospec(mdi._start_mail_uds_proxy, return_value=(fake_uds, s_desc)),
+    ):
+        sh_green = mdi.run_shadow_compare_inputs(
+            cfg,
+            "AM",
+            exec_timeout,
+            now=now_day2,
+            runner=_green_shadow_runner,
+            env_builder=lambda *a, **k: {},
+            mail_bundle={"ingest_backend": "shadow_compare_user_only"},
+        )
+    assert sh_green["ok"] is True
+    assert sh_green["shadow_compare"]["all_green"] is True
+    rep_path = fmi.mail_ingest_state_dir(tmp_path) / "shadow_reports" / f"shadow_{date_2}_AM_{exec_timeout}.json"
+    assert rep_path.is_file()
+    assert fmi.is_shadow_report_eligible_green(json.loads(rep_path.read_text(encoding="utf-8"))) is True
+    assert fmi.count_consecutive_green_shadow_shifts(tmp_path, required=1)["ready_for_cutover"] is True
+
+    # Rerun same execution_id and time out -> MUST atomically overwrite stale green report on disk!
+    with patch.object(
+        mdi,
+        "_start_mail_uds_proxy",
+        create_autospec(mdi._start_mail_uds_proxy, return_value=(fake_uds, s_desc)),
+    ):
+        sh_timeout = mdi.run_shadow_compare_inputs(
+            cfg,
+            "AM",
+            exec_timeout,
+            now=now_day2,
+            runner=_timeout_shadow_runner,
+            env_builder=lambda *a, **k: {},
+            mail_bundle={"ingest_backend": "shadow_compare_user_only"},
+        )
+    assert sh_timeout["ok"] is True
+    assert sh_timeout["shadow_compare"]["failed"] is True
+    assert sh_timeout["shadow_compare"]["all_green"] is False
+    assert sh_timeout["shadow_compare"]["reason"] == "shadow_scan_timeout"
+    assert sh_timeout["shadow_compare"]["report_written"] is True
+    overwritten = json.loads(rep_path.read_text(encoding="utf-8"))
+    assert overwritten["all_green"] is False
+    assert overwritten["shadow_failed"] is True
+    assert overwritten["shadow_error"] == "shadow_scan_timeout"
+    assert "shadow_scan_timeout" in overwritten["all_green_reasons"]
+    assert fmi.is_shadow_report_eligible_green(overwritten) is False
+    assert fmi.count_consecutive_green_shadow_shifts(tmp_path, required=1)["ready_for_cutover"] is False
+
+    # --- 2. Conflicting authoritative dates between `attempt` and `result` (both archives exist) ---
+    exec_day1 = str(uuid.uuid4())
+    prep_1 = mdi.prepare_execution_inputs(
+        cfg, "AM", exec_day1, now=now_day1, runner=_make_formal_runner(date_1), env_builder=lambda *a, **k: {}
+    )
+    assert prep_1["ok"] is True
+    # Both `batches/AM/2026-11-29/digest_source.json` and `batches/AM/2026-11-30/digest_source.json` exist!
+    assert (cfg.state_root / "batches" / "AM" / date_1 / "digest_source.json").is_file()
+    assert (cfg.state_root / "batches" / "AM" / date_2 / "digest_source.json").is_file()
+
+    # Corrupt persisted day-2 attempt so `attempt.authoritative_date == date_1` (matching mutated binding)
+    # while `result.authoritative_date == date_2` (whose hashes match day-2 archive).
+    binding_2, _ = mdi._load_binding(cfg.state_root, exec_timeout)
+    assert binding_2 is not None
+    att_2, _ = mdi._load_bound_attempt(cfg.state_root, binding_2)
+    assert att_2 is not None
+    binding_2["authoritative_date"] = date_1
+    binding_2["batch_id"] = f"AM/{date_1}"
+    mdi._write_binding(cfg.state_root, binding_2)
+    att_2["authoritative_date"] = date_1
+    assert att_2["result"]["authoritative_date"] == date_2
+    mdi._save_attempt(cfg.state_root, att_2)
+
+    assert mdi._hashes_match(cfg.state_root, att_2) is False
+    never_spawn = create_autospec(
+        mdi.run_json_command,
+        side_effect=AssertionError("shadow subprocess must not run on authoritative_date conflict"),
+    )
+    sh_conflict = mdi.run_shadow_compare_inputs(
+        cfg,
+        "AM",
+        exec_timeout,
+        now=now_day2,
+        runner=never_spawn,
+        env_builder=lambda *a, **k: {},
+        mail_bundle={"ingest_backend": "shadow_compare_user_only"},
+    )
+    assert sh_conflict["ok"] is False
+    assert sh_conflict["code"] == "formal_batch_incomplete"
+    assert sh_conflict["reason"] == "authoritative_date_mismatch"
     assert never_spawn.call_count == 0
