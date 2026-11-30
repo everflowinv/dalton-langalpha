@@ -1695,7 +1695,7 @@ async def resolve_turn_config_with_automation_inheritance(
                             f"({exc.detail.get('type')}); this turn runs the account default"
                         )
                         default_probe_model: str | None = None
-                        if quota_fallback_on:
+                        if unattended_quota_on:  # account-default probe is lane 136 unattended-only; channel turns keep main's order
                             default_pref_for_probe = await _get_default_pref_for_probe()
                             default_probe_model = thread_model.effective_default_model(
                                 default_pref_for_probe
@@ -1726,7 +1726,7 @@ async def resolve_turn_config_with_automation_inheritance(
                                     reason=default_detail.get("type"),
                                     exc_to_raise=default_exc,
                                 )
-                        if quota_fallback_on:
+                        if unattended_quota_on:  # account-default probe is lane 136 unattended-only; channel turns keep main's order
                             resolved_default_model = (
                                 (default_captured[-1] if default_captured else None)
                                 or getattr(getattr(default_cfg, "llm", None), "name", None)
