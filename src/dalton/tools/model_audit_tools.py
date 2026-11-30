@@ -2030,10 +2030,17 @@ async def _default_url_fetcher(url: str) -> tuple[str | None, str | None]:
 
 
 async def _fetch_default_research_host_facts(ticker: str) -> tuple[list[dict[str, Any]], str | None]:
-    """Fetch disclosures via Batch 4 connectors (no legacy bridge route calls).
+    """Fetch disclosures with cutover-state-aware routing.
 
-    - ``CN_HK`` tickers: ``dalton-research-host`` ``/mcp/cnhk`` native ``filings`` tool.
-    - US/SEC tickers: public ``dalton_sec`` EDGAR connector via ``_fetch_default_sec_facts()``.
+    - ``CN_HK`` tickers:
+      - In Batch 4 (``b4_forwarding`` / ``b4_discord_only``): ``dalton-research-host`` ``/mcp/cnhk``
+        native ``filings`` tool.
+      - In pre-cutover ``b3b_steady`` (or rollback): centralized dual-state CN/HK fallback via
+        ``src.dalton.autonomy.probes.cnhk.build_cnhk_filings_request(..., use_connector=False)``
+        and ``resolve_researchdata_endpoint_and_token()`` so D11 works even before Batch 4 cutover.
+      - In ``cutover_mode_conflict``: fail closed.
+    - US/SEC tickers: public ``dalton_sec`` EDGAR connector via ``_fetch_default_sec_facts()``
+      (already active in both ``b3b_steady`` and Batch 4).
     """
     if not (
         has_capability(CapabilityId.RESEARCHDATA_BRIDGE) or has_capability(CapabilityId.CN_HK)
@@ -2057,47 +2064,66 @@ async def _fetch_default_research_host_facts(ticker: str) -> tuple[list[dict[str
     if not use_cn_hk:
         return await _fetch_default_sec_facts(ticker)
 
-    try:
-        from src.dalton.settings import (
-            get_dalton_research_host_base_url,
-            get_dalton_research_host_token,
-        )
+    if cutover_state is ConnectorCutoverState.CORE_SPLIT_PUBLIC:
+        return [], "research_host capability disabled"
 
-        base_url = get_dalton_research_host_base_url().strip()
-        token = get_dalton_research_host_token().strip()
+    use_b4_connector = cutover_state in (
+        ConnectorCutoverState.B4_FORWARDING,
+        ConnectorCutoverState.B4_DISCORD_ONLY,
+    )
+    try:
+        if use_b4_connector:
+            from src.dalton.settings import (
+                get_dalton_research_host_base_url,
+                get_dalton_research_host_token,
+            )
+
+            base_url = get_dalton_research_host_base_url().strip()
+            token = get_dalton_research_host_token().strip()
+            endpoint = f"{base_url.rstrip('/')}/mcp/cnhk" if base_url else ""
+        else:
+            from src.dalton.data_map import resolve_researchdata_endpoint_and_token
+
+            endpoint, token, _handoff = resolve_researchdata_endpoint_and_token()
+            endpoint = str(endpoint or "").strip()
+            token = str(token or "").strip()
     except Exception as exc:
         logger.warning(
             "[model_audit] Failed to resolve research-host connector endpoint",
             exc_info=True,
         )
         return [], f"研究宿主连接器地址解析失败({type(exc).__name__}: {exc})"
-    if not base_url:
+    if not endpoint:
         return [], "研究宿主连接器未配置"
 
-    endpoint = f"{base_url.rstrip('/')}/mcp/cnhk"
+    from src.dalton.autonomy.probes.cnhk import build_cnhk_filings_request
 
     def _call_cnhk_connector_sync() -> list[dict[str, Any]]:
         import urllib.request
 
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         start_iso = f"{datetime.now(timezone.utc).year - 2}-01-01"
+        tool_name, tool_args = build_cnhk_filings_request(
+            ticker,
+            start_iso,
+            now_iso,
+            limit=10,
+            use_connector=use_b4_connector,
+        )
         payload = {
             "jsonrpc": "2.0",
             "id": f"model-audit-facts-{ticker}",
             "method": "tools/call",
             "params": {
-                "name": "filings",
-                "arguments": {
-                    "ticker": ticker,
-                    "start": start_iso,
-                    "end": now_iso,
-                    "limit": 10,
-                },
+                "name": tool_name,
+                "arguments": tool_args,
             },
         }
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
+            if not use_b4_connector:
+                headers["X-Dalton-Bridge-Token"] = token
         req = urllib.request.Request(
             endpoint,
             data=json.dumps(payload).encode("utf-8"),

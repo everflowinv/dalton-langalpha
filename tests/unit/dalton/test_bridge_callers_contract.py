@@ -74,6 +74,11 @@ DOCUMENTED_TOOLS_CALL_EXCEPTIONS: dict[str, str] = {
     "scripts/dalton/realrun/g4_autonomy.py": (
         "Historical G4 real-run evidence script (_check_live_internal_literature_today), not production runtime."
     ),
+    "scripts/dalton/ops/prod/migrate_automation_instructions_b4.py": (
+        "Batch 4 offline automation instruction migration tool; references 'tools/call' only inside "
+        "read-only regex/AST detectors for legacy JSON-RPC envelopes in stored instructions and never "
+        "issues live bridge HTTP requests."
+    ),
     "scripts/dalton/research_runtime/scripts/data_gateway.py": (
         "Migrated OpenClaw downstream MCP gateway inside research_runtime: invokes upstream MCP servers "
         "(per data_sources.json) rather than calling Dalton's HTTP bridge route contract."
@@ -746,10 +751,12 @@ def test_preflight_probe_services_legacy_requests_match_bridge_route_contract() 
 async def test_model_audit_research_host_requests_match_bridge_route_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify model_audit_tools._fetch_default_research_host_facts uses Batch 4 connectors (/mcp/cnhk + dalton_sec)."""
+    """Verify model_audit_tools._fetch_default_research_host_facts uses Batch 4 connectors in B4
+    (`/mcp/cnhk` + `dalton_sec`) AND falls back cleanly to legacy bridge CN/HK in pre-cutover `b3b_steady`."""
     import io
     import urllib.request
 
+    from src.dalton import data_map
     from src.dalton import settings as dalton_settings
     from src.dalton.tools import model_audit_tools
 
@@ -803,7 +810,22 @@ async def test_model_audit_research_host_requests_match_bridge_route_contract(
         "get_dalton_research_host_token",
         create_autospec(dalton_settings.get_dalton_research_host_token, return_value="rh-tok-test"),
     )
+    monkeypatch.setattr(
+        data_map,
+        "resolve_researchdata_endpoint_and_token",
+        create_autospec(
+            data_map.resolve_researchdata_endpoint_and_token,
+            return_value=("http://127.0.0.1:8960/mcp", "br-tok-test", set()),
+        ),
+    )
     monkeypatch.setattr(urllib.request, "urlopen", create_autospec(urllib.request.urlopen, side_effect=_fake_urlopen))
+
+    # 1) Batch 4 active (`b4_forwarding`) -> CN/HK calls `:8951/mcp/cnhk` native `filings`; US calls `dalton_sec`
+    monkeypatch.setenv("APP_ENV", "dalton")
+    monkeypatch.setenv("DALTON_PROFILE", "everflow")
+    monkeypatch.setenv("DALTON_BATCH3_CONNECTORS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "forward_migrated")
 
     facts_us, _err_us = await model_audit_tools._fetch_default_research_host_facts("NVDA")
     assert facts_us == []
@@ -817,3 +839,20 @@ async def test_model_audit_research_host_requests_match_bridge_route_contract(
     assert captured[0][1]["arguments"]["ticker"] == "0700.HK"
     assert "start" in captured[0][1]["arguments"] and "end" in captured[0][1]["arguments"]
     assert "route" not in captured[0][1]["arguments"]
+
+    # 2) Pre-cutover `b3b_steady` (Batch 4 connectors NOT enabled on :8951 yet) -> CN/HK falls back to
+    #    contract-valid legacy bridge call; US still uses `dalton_sec`
+    captured.clear()
+    sec_calls.clear()
+    monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "false")
+    monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "full")
+
+    await model_audit_tools._fetch_default_research_host_facts("NVDA")
+    await model_audit_tools._fetch_default_research_host_facts("0700.HK")
+    assert sec_calls == ["NVDA"]
+    assert len(captured) == 1
+    assert captured[0][0] == "http://127.0.0.1:8960/mcp"
+    assert_valid_bridge_call(captured[0][1]["name"], captured[0][1]["arguments"])
+    assert captured[0][1]["name"] == "finance"
+    assert captured[0][1]["arguments"]["route"] == "cn-hk"
+    assert captured[0][1]["arguments"]["operation"] == "filings"
