@@ -107,7 +107,8 @@ Usage: deploy_main.sh [--bridge] [--research-host] [--gateway] [--recreate] [--e
   after backend health passes, and records the deployed tree hash in .deploy-deployed-tree
   whenever integrations/dalton-channel-gateway/ differs from .deploy-deployed-tree or
   PRE_FF..TARGET changes integrations/dalton-channel-gateway/ or --gateway is given.
-  --reuse-backup-minutes N  Reuse last ' ok ' dump <= N min old only when DB revisions match TARGET heads.
+  --reuse-backup-minutes N  Reuse last ' ok ' dump <= N min old when DB revisions match TARGET heads, or (migrating
+                            deploy) when the dump itself was taken at the database's current migration heads.
   --expect-migration dNNN   Verify post-deploy dalton migration starts with dNNN.
   --recreate                Recreate backend/crawler containers using explicit Compose files after config check.
   --bridge                  Update com.dalton.research-host (pin expected Guidepoint ownership + drain + kickstart
@@ -1792,9 +1793,13 @@ _rebuild_backend_image_if_needed() {
   import_container_name="dalton-import-check-$$"
   ACTIVE_IMPORT_CHECK_CONTAINER="$import_container_name"
   echo "$(date '+%T') verifying Python imports inside candidate image ${IMAGE_CANDIDATE_TAG} (container=${import_container_name}, timeout=${BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT}s)"
+  # The image installs the root package (ptc_agent) editable only when the entrypoint's
+  # `uv run` starts; bare .venv python needs /app/src on its path, as the server has at runtime.
   _run_cmd_in_pgid_with_timeout "$BACKEND_IMAGE_IMPORT_CHECK_TIMEOUT" 0 "$check_out_file" \
     docker compose "${BACKEND_COMPOSE_ARGS[@]}" -f "$candidate_override_file" \
-    run --rm --no-deps -T --name "$import_container_name" --entrypoint "" backend /app/.venv/bin/python -B -c "$BACKEND_IMAGE_IMPORT_CHECK_CODE" || check_rc=$?
+    run --rm --no-deps -T --name "$import_container_name" --entrypoint "" \
+    -e PYTHONPATH=/app/src \
+    backend /app/.venv/bin/python -B -c "$BACKEND_IMAGE_IMPORT_CHECK_CODE" || check_rc=$?
   cleanup_rc=0
   _cleanup_import_check_container "$import_container_name" || cleanup_rc=$?
   if [ "$cleanup_rc" -eq 0 ]; then
@@ -6583,6 +6588,20 @@ revert_deploy() {
 # epoch seconds); prints nothing and returns 1 otherwise.
 # Accepts both legacy ("YYYY-mm-dd HH:MM:SS ok  <size> <path>") and consistent backup-set
 # ("YYYY-mm-dd HH:MM:SS ok  <size> <path> set=<id>") formats.
+# Print "dalton=<rev> upstream=<rev>" read from the alembic version tables inside a pg_dump
+# custom-format file (streamed into the postgres container, which has pg_restore; the small
+# alembic tables sort early, so this reads only the start of the file).
+_dump_migration_heads() {
+  local dump="$1" out="" dalton="" upstream=""
+  [ -f "$dump" ] || return 1
+  out=$(docker exec -i dalton-langalpha-postgres-1 sh -c 'pg_restore -a -t alembic_version_dalton -f - 2>/dev/null' < "$dump" | awk '/^COPY public\.alembic_version_dalton /{f=1;next} f&&/^\\\./{exit} f{print $1}' | head -1) || return 1
+  dalton="$out"
+  out=$(docker exec -i dalton-langalpha-postgres-1 sh -c 'pg_restore -a -t alembic_version -f - 2>/dev/null' < "$dump" | awk '/^COPY public\.alembic_version /{f=1;next} f&&/^\\\./{exit} f{print $1}' | head -1) || return 1
+  upstream="$out"
+  [ -n "$dalton" ] && [ -n "$upstream" ] || return 1
+  printf 'dalton=%s upstream=%s\n' "$dalton" "$upstream"
+}
+
 recent_ok_backup() {
   local log="$1" max_min="$2" now="$3" line ts epoch
   line=$(tail -1 "$log" 2>/dev/null) || return 1
@@ -8124,8 +8143,32 @@ run_deploy_main() {
 
     reused=""
     local reuse_verify_failed=0
-    if [ -z "$resumed_completed_backup" ] && [ "$resuming_active_wait" -eq 0 ] && [ -n "$REUSE_BACKUP_MIN" ] && no_pending_migrations "$TARGET"; then
+    local reuse_mode=""
+    if [ -z "$resumed_completed_backup" ] && [ "$resuming_active_wait" -eq 0 ] && [ -n "$REUSE_BACKUP_MIN" ]; then
+      if no_pending_migrations "$TARGET"; then
+        reuse_mode="no_migrations"
+      elif [ -n "${PRE_FF_DALTON_REV:-}" ] && [ -n "${PRE_FF_UPSTREAM_REV:-}" ]; then
+        # A migrating deploy may reuse a recent dump only when the dump itself was taken at
+        # the database's current migration heads (e.g. a retry after a deploy that reverted
+        # before migrating). The dump is then still the exact pre-migration restore point.
+        reuse_mode="dump_at_current_heads"
+      fi
+    fi
+    if [ -n "$reuse_mode" ]; then
       reused=$(recent_ok_backup "$LOG" "$REUSE_BACKUP_MIN" "$(date +%s)") || reused=""
+      if [ -n "$reused" ] && [ "$reuse_mode" = "dump_at_current_heads" ]; then
+        local dump_heads="" reused_dump=""
+        reused_dump=$(printf '%s\n' "$reused" | awk '{for (i=1;i<=NF;i++) if ($i ~ /\.dump$/) {print $i; exit}}')
+        if [ -n "$reused_dump" ] && dump_heads=$(_dump_migration_heads "$reused_dump"); then
+          if [ "$dump_heads" != "dalton=${PRE_FF_DALTON_REV} upstream=${PRE_FF_UPSTREAM_REV}" ]; then
+            echo "backup: cannot reuse candidate backup (dump taken at ${dump_heads:-unknown heads}, database now at dalton=${PRE_FF_DALTON_REV} upstream=${PRE_FF_UPSTREAM_REV}); taking a fresh one"
+            reused=""
+          fi
+        else
+          echo "backup: cannot reuse candidate backup (migration heads inside the dump unreadable); taking a fresh one"
+          reused=""
+        fi
+      fi
       if [ -n "$reused" ]; then
         local reuse_verify_err=""
         if ! reuse_verify_err=$(_verify_completed_backup_artifact "$reused" 2>&1); then
@@ -8143,7 +8186,11 @@ run_deploy_main() {
       echo "backup: resuming completed deploy backup (id=${tracked_wait_id:-tracked}): $resumed_completed_backup"
     elif [ -n "$reused" ]; then
       DEPLOY_BACKUP_STATUS="reused"
-      echo "backup: reusing (no migrations to deploy, dump within ${REUSE_BACKUP_MIN} min): $reused"
+      if [ "$reuse_mode" = "dump_at_current_heads" ]; then
+        echo "backup: reusing (dump taken at the current migration heads, within ${REUSE_BACKUP_MIN} min): $reused"
+      else
+        echo "backup: reusing (no migrations to deploy, dump within ${REUSE_BACKUP_MIN} min): $reused"
+      fi
     else
       if [ -n "$REUSE_BACKUP_MIN" ] && [ "$reuse_verify_failed" -eq 0 ]; then
         echo "backup: cannot reuse (migrations to deploy or no ok dump within ${REUSE_BACKUP_MIN} min); taking a fresh one"
