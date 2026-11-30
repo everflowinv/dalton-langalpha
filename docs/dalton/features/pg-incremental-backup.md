@@ -2,6 +2,8 @@
 
 本文档说明 Dalton 的 PostgreSQL 18 增量物理备份与恢复能力，覆盖 **Everflow 生产环境** 与 **独立核心安装（Standalone Core）** 两种形态。核心实现集中于 `scripts/standalone/pg_incremental_lib.py`，两套形态共用同一套备份、校验、保留清理与恢复演练逻辑。
 
+> **能力定位**：增量物理备份**仅包含 PostgreSQL 数据库**，用于部署前快速还原点与快速数据库恢复；**整机灾难恢复**以现有的「数据库 + 对象存储」一致性备份集为准（Everflow 生产每日 `03:00` 照常运行，独立核心安装以 `scripts/standalone/backup.sh` / `restore.sh` 为准）。恢复脚本输出中也会同步提示该定位。
+
 ---
 
 ## 1. 方案概览
@@ -143,8 +145,8 @@ bash scripts/standalone/pg_incremental_restore.sh \
 ### 4.2 生产隔离与资源清理保护
 
 - **配置固定恢复根与先校验后写入**：恢复根固定取自配置值（`DALTON_PG_BASE_RESTORE_DIR` 或默认 `pg-restore/`），入口统一拒绝自定义输出目录、自定义卷名与 `~` 路径，先解析一次绝对真实路径并用于全部校验与执行；校验全量通过前保持磁盘零写入。
-- **全机运行中数据库挂载保护**：恢复保护范围始终检查本机所有运行中的 PostgreSQL 容器（包括多 Compose 项目）与受保护数据卷的挂载源路径；遇到容器或卷挂载信息查询失败、空挂载列表或找不到运行中数据库时立即拒绝，同时拒绝与任意在用挂载路径重叠的目标。
-- **全过程异常清理与绑定挂载直启**：异常清理覆盖 `pg_combinebackup` 合成与 `pg_verifybackup` 校验全过程，按容器与合成目录分别处理失败；临时容器使用 `docker rm -f -v` 连同匿名卷一并移除，手动清理命令自动对路径做 shell 安全引用。
+- **全机运行中数据库与当前 Compose 项目保护**：共享库采用动态发现机制，始终检查本机所有运行中的 PostgreSQL 容器与当前 Compose 项目（独立核心安装通过 `scripts/standalone/_compose_env.sh` 读取 `.env` 中的 `COMPOSE_PROJECT_NAME`）的容器及卷挂载源路径；由本工具自身创建的临时恢复容器通过 Docker 标签与恢复根 `.runs/<token>.json` 运行记录双重核验后自动排除，既支持连续或并发演练，又阻断任何与真实业务数据库挂载重叠的写入。
+- **全过程异常清理与绑定挂载直启**：异常清理覆盖 `pg_combinebackup` 合成与 `pg_verifybackup` 校验全过程，按本次运行记录的容器与合成目录分别删除并核验；临时容器使用 `docker rm -f -v` 连同匿名卷一并移除，手动清理命令自动对路径做 shell 安全引用。
 
 ---
 

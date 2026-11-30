@@ -53,27 +53,21 @@ LOCK_FILENAME = ".pg-basebackup.lock"
 META_DIRNAME = "meta"
 STAGING_DIRNAME = ".staging"
 STATUS_FILENAME = "status.json"
+RESTORE_RUNS_DIRNAME = ".runs"
 RESTORE_RUN_LABEL_KEY = "dalton.pg_restore_run"
+RESTORE_SCOPE_NOTE = (
+    "本恢复结果仅包含 PostgreSQL 数据库，用于部署前还原点核验与快速数据库恢复；"
+    "整机灾难恢复请以「数据库 + 对象存储」一致性备份集为准。"
+)
 
-# Protected production names & paths that restore MUST refuse to touch.
-DEFAULT_FORBIDDEN_CONTAINER_NAMES: frozenset[str] = frozenset(
-    {
-        "dalton-langalpha-postgres-1",
-        "langalpha-postgres-1",
-        "postgres",
-    }
-)
-DEFAULT_FORBIDDEN_VOLUME_NAMES: frozenset[str] = frozenset(
-    {
-        "langalpha-postgresql-data",
-        "dalton-langalpha_langalpha-postgresql-data",
-        "dalton_langalpha-postgresql-data",
-    }
-)
+# Generic non-deployment-specific safeguards; live container & compose-project mounts are collected dynamically.
+DEFAULT_FORBIDDEN_CONTAINER_NAMES: frozenset[str] = frozenset({"postgres"})
+DEFAULT_FORBIDDEN_VOLUME_NAMES: frozenset[str] = frozenset()
 DEFAULT_FORBIDDEN_VOLUME_SUFFIXES: tuple[str, ...] = (
-    "langalpha-postgresql-data",
     "_postgresql-data",
     "-postgresql-data",
+    "_pgdata",
+    "-pgdata",
 )
 DEFAULT_FORBIDDEN_PATHS: frozenset[str] = frozenset(
     {
@@ -1385,6 +1379,152 @@ def list_running_postgres_containers(
     return found
 
 
+def list_compose_project_postgres_containers(
+    compose_project: str,
+    *,
+    docker_bin: str = "docker",
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> list[str]:
+    """List all PostgreSQL containers (running or stopped) belonging to ``compose_project``."""
+    proj = (compose_project or "").strip()
+    if not proj:
+        return []
+    res = run_fn(
+        [
+            docker_bin,
+            "ps",
+            "-a",
+            "--filter",
+            f"label=com.docker.compose.project={proj}",
+            "--filter",
+            "label=com.docker.compose.service=postgres",
+            "--format",
+            "{{.Names}}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RestoreSafetyError(
+            f"无法查询 Compose 项目 {proj!r} 的 PostgreSQL 容器，拒绝继续恢复："
+            f"{(res.stderr or res.stdout or '').strip()}"
+        )
+    return [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+
+
+def list_compose_project_volumes(
+    compose_project: str,
+    *,
+    docker_bin: str = "docker",
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> list[str]:
+    """List Docker volumes labeled with ``com.docker.compose.project=<compose_project>``."""
+    proj = (compose_project or "").strip()
+    if not proj:
+        return []
+    res = run_fn(
+        [
+            docker_bin,
+            "volume",
+            "ls",
+            "--filter",
+            f"label=com.docker.compose.project={proj}",
+            "--format",
+            "{{.Name}}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RestoreSafetyError(
+            f"无法查询 Compose 项目 {proj!r} 的数据卷，拒绝继续恢复："
+            f"{(res.stderr or res.stdout or '').strip()}"
+        )
+    return [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+
+
+def load_restore_run_records(restore_root: Path) -> dict[str, dict[str, Any]]:
+    """Read-only load of per-run restore records under ``restore_root/.runs/*.json``."""
+    runs_dir = restore_root / RESTORE_RUNS_DIRNAME
+    if runs_dir.is_symlink() or not runs_dir.is_dir():
+        return {}
+    records: dict[str, dict[str, Any]] = {}
+    for path in sorted(runs_dir.glob("*.json")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        tok = str(raw.get("run_token") or "").strip()
+        cid = str(raw.get("container_id") or "").strip()
+        cname = str(raw.get("container_name") or "").strip()
+        cdir = str(raw.get("combined_dir") or "").strip()
+        if tok and cid and cname and cdir and path.stem == tok:
+            records[tok] = raw
+    return records
+
+
+def is_verified_tool_restore_container(
+    container_name: str,
+    *,
+    run_records: Mapping[str, Mapping[str, Any]],
+    restore_root: Path,
+    docker_bin: str = "docker",
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> bool:
+    """Return True iff ``container_name`` carries a restore-run label matching a persisted run record & ID.
+
+    Verifies BOTH the Docker container's ``dalton.pg_restore_run`` label AND the on-disk per-run
+    record under ``restore_root/.runs/<token>.json`` (matching exact container ID, container name,
+    and combined directory inside ``restore_root``). Never relies on container name alone.
+    """
+    if not run_records:
+        return False
+    res = run_fn(
+        [
+            docker_bin,
+            "inspect",
+            "-f",
+            f'{{{{.Id}}}}|{{{{index .Config.Labels "{RESTORE_RUN_LABEL_KEY}"}}}}',
+            container_name,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if res.returncode != 0:
+        return False
+    raw_out = (res.stdout or "").strip()
+    if "|" not in raw_out:
+        return False
+    actual_id, label_token = raw_out.split("|", 1)
+    actual_id = actual_id.strip()
+    label_token = label_token.strip()
+    if not actual_id or not label_token:
+        return False
+    rec = run_records.get(label_token)
+    if not isinstance(rec, Mapping):
+        return False
+    rec_cname = str(rec.get("container_name") or "").strip()
+    rec_cid = str(rec.get("container_id") or "").strip()
+    rec_cdir = str(rec.get("combined_dir") or "").strip()
+    if rec_cname != container_name or not rec_cid or not rec_cdir:
+        return False
+    if not (actual_id == rec_cid or actual_id.startswith(rec_cid) or rec_cid.startswith(actual_id)):
+        return False
+    resolved_root = restore_root.resolve(strict=False)
+    resolved_cdir = Path(rec_cdir).resolve(strict=False)
+    return resolved_cdir.parent == resolved_root
+
+
 def is_container_running(
     container_name: str,
     *,
@@ -2344,10 +2484,11 @@ def _cleanup_restore_resources(
     container_id: str | None,
     combined_dir: Path | None,
     docker_image: str,
+    run_record_path: Path | None = None,
     docker_bin: str = "docker",
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, dict[str, Any]]:
-    """Remove only resources created during this restore run, handling each resource independently."""
+    """Remove only resources recorded for this restore run, handling each resource independently."""
     results: dict[str, dict[str, Any]] = {}
 
     if container_id:
@@ -2414,6 +2555,13 @@ def _cleanup_restore_resources(
             "error": None if removed else err,
         }
 
+    # Remove per-run record only after all created resources of this run are cleanly removed.
+    if run_record_path is not None and all(bool(v.get("removed")) for v in results.values()):
+        try:
+            run_record_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     return results
 
 
@@ -2425,6 +2573,7 @@ def run_restore(
     container_name: str | None = None,
     docker_image: str = "dalton-postgres:18-pgvector",
     source_pg_container: str | None = None,
+    compose_project: str | None = None,
     pg_user: str = "postgres",
     pg_db: str = "postgres",
     pg_password: str = "",
@@ -2439,8 +2588,9 @@ def run_restore(
 
     Bind-mount only (never copies data into Docker volumes) and strict read-only preflight:
     - Rejects literal ``~`` paths and symlinks; canonicalizes ``base_dir`` and ``restore_root`` once.
-    - Always inspects ALL running PostgreSQL containers on the host (never skips other Compose
-      projects even when ``source_pg_container`` is specified).
+    - Protects ALL running non-restore PostgreSQL containers on the host PLUS the current Compose
+      project's PostgreSQL containers and volumes, while excluding temporary restore containers
+      created by this tool (verified via both Docker label and ``restore_root/.runs/<token>.json``).
     - ZERO directories, lock files, bind probes, or containers are created until every safety,
       filesystem device-ID, chain integrity, and free-space check passes.
     """
@@ -2462,29 +2612,53 @@ def run_restore(
             f"(st_dev={base_dev}) 不在同一文件系统，拒绝继续恢复。"
         )
 
-    # 2. Fail-closed protection scope: ALWAYS inspect ALL running PostgreSQL containers on this host
-    #    (plus any specified source_pg_container and any existing default forbidden containers).
+    # 2. Fail-closed protection scope: ALL running PostgreSQL containers on this host (excluding
+    #    verified tool-created temporary restore containers) + current Compose project + source_pg_container.
     existing_containers = list_existing_docker_containers(docker_bin=docker_bin, run_fn=run_fn)
     existing_set = set(existing_containers)
     existing_volumes = set(list_existing_docker_volumes(docker_bin=docker_bin, run_fn=run_fn))
+    existing_run_records = load_restore_run_records(eff_restore_root)
 
     all_running_pg = list_running_postgres_containers(docker_bin=docker_bin, run_fn=run_fn)
-    forbidden_containers: list[str] = list(DEFAULT_FORBIDDEN_CONTAINER_NAMES) + list(all_running_pg)
-    live_pg_containers: list[str] = list(all_running_pg)
+    clean_src = (source_pg_container or "").strip()
+    protected_running_pg: list[str] = []
+    for cname in all_running_pg:
+        if cname != clean_src and is_verified_tool_restore_container(
+            cname,
+            run_records=existing_run_records,
+            restore_root=eff_restore_root,
+            docker_bin=docker_bin,
+            run_fn=run_fn,
+        ):
+            continue
+        protected_running_pg.append(cname)
 
-    if source_pg_container and source_pg_container.strip():
-        src_name = source_pg_container.strip()
-        forbidden_containers.append(src_name)
-        if src_name not in existing_set:
+    compose_proj_containers = list_compose_project_postgres_containers(
+        compose_project or "", docker_bin=docker_bin, run_fn=run_fn
+    )
+    compose_proj_volumes = list_compose_project_volumes(
+        compose_project or "", docker_bin=docker_bin, run_fn=run_fn
+    )
+
+    forbidden_containers: list[str] = (
+        list(DEFAULT_FORBIDDEN_CONTAINER_NAMES)
+        + list(protected_running_pg)
+        + list(compose_proj_containers)
+    )
+    live_pg_containers: list[str] = list(protected_running_pg)
+
+    if clean_src:
+        forbidden_containers.append(clean_src)
+        if clean_src not in existing_set:
             raise RestoreSafetyError(
-                f"找不到指定的源 PostgreSQL 容器 {src_name!r}，无法核验生产挂载路径，拒绝继续恢复。"
+                f"找不到指定的源 PostgreSQL 容器 {clean_src!r}，无法核验生产挂载路径，拒绝继续恢复。"
             )
-        if not is_container_running(src_name, docker_bin=docker_bin, run_fn=run_fn):
+        if not is_container_running(clean_src, docker_bin=docker_bin, run_fn=run_fn):
             raise RestoreSafetyError(
-                f"指定的源 PostgreSQL 容器 {src_name!r} 未处于运行状态，无法核验生产挂载路径，拒绝继续恢复。"
+                f"指定的源 PostgreSQL 容器 {clean_src!r} 未处于运行状态，无法核验生产挂载路径，拒绝继续恢复。"
             )
-        if src_name not in live_pg_containers:
-            live_pg_containers.append(src_name)
+        if clean_src not in live_pg_containers:
+            live_pg_containers.append(clean_src)
 
     for def_cname in sorted(DEFAULT_FORBIDDEN_CONTAINER_NAMES):
         if def_cname in existing_set and def_cname not in live_pg_containers:
@@ -2500,7 +2674,7 @@ def run_restore(
     containers_to_inspect = sorted(
         {c for c in forbidden_containers if c in existing_set} | set(live_pg_containers)
     )
-    forbidden_volumes: list[str] = list(DEFAULT_FORBIDDEN_VOLUME_NAMES)
+    forbidden_volumes: list[str] = list(DEFAULT_FORBIDDEN_VOLUME_NAMES) + list(compose_proj_volumes)
     mounted_volumes: set[str] = set()
     forbidden_mount_paths: list[str] = []
     for cname in containers_to_inspect:
@@ -2587,6 +2761,7 @@ def run_restore(
 
     created_container_id: str | None = None
     created_combined_dir: Path | None = None
+    run_record_path: Path | None = None
     succeeded = False
 
     try:
@@ -2642,7 +2817,7 @@ def run_restore(
         # Shared lock released; combined_dir is verified and mounted directly via bind mount.
         mount_arg = f"{eff_output.resolve()}:/var/lib/postgresql/data"
 
-        # Create first (captures exact container ID even if start fails), then start.
+        # Create first (captures exact container ID even if start fails), persist per-run record, then start.
         create_res = run_fn(
             [
                 docker_bin,
@@ -2671,6 +2846,20 @@ def run_restore(
                 f"{(create_res.stderr or create_res.stdout or '').strip()}"
             )
         created_container_id = create_res.stdout.strip().splitlines()[-1].strip()
+
+        run_record_path = eff_restore_root / RESTORE_RUNS_DIRNAME / f"{run_token}.json"
+        atomic_write_json(
+            run_record_path,
+            {
+                "run_token": run_token,
+                "container_id": created_container_id,
+                "container_name": eff_container,
+                "combined_dir": str(eff_output.resolve()),
+                "restore_root": str(eff_restore_root.resolve()),
+                "target_backup_id": target.backup_id,
+                "created_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+            },
+        )
 
         start_res = run_fn(
             [docker_bin, "start", created_container_id],
@@ -2711,6 +2900,7 @@ def run_restore(
                 container_id=created_container_id,
                 combined_dir=created_combined_dir,
                 docker_image=docker_image,
+                run_record_path=run_record_path,
                 docker_bin=docker_bin,
                 run_fn=run_fn,
             )
@@ -2725,10 +2915,13 @@ def run_restore(
             "combined_dir": str(eff_output.resolve()),
             "container_name": eff_container,
             "container_id": created_container_id,
+            "run_token": run_token,
+            "run_record": str(run_record_path),
             "tool_mode": "docker",
             "cleanup_requested": bool(cleanup),
             "cleaned_up": cleaned_up,
             "cleanup_results": cleanup_results,
+            "scope_note": RESTORE_SCOPE_NOTE,
             "tables": table_counts,
         }
     finally:
@@ -2737,6 +2930,7 @@ def run_restore(
                 container_id=created_container_id,
                 combined_dir=created_combined_dir,
                 docker_image=docker_image,
+                run_record_path=run_record_path,
                 docker_bin=docker_bin,
                 run_fn=run_fn,
             )
@@ -2770,9 +2964,8 @@ def format_restore_text_report(result: Mapping[str, Any]) -> str:
         f"Restore OK: target={result['target_backup_id']} chain={' -> '.join(result['chain'])}",
         f"Combined dir: {result['combined_dir']}",
         f"Temp container: {result['container_name']} (id={result.get('container_id') or ''}, cleaned_up={result['cleaned_up']})",
+        f"Note: {result.get('scope_note') or RESTORE_SCOPE_NOTE}",
     ]
-    if result.get("temp_volume"):
-        lines.append(f"Temp volume: {result['temp_volume']}")
     tables = result.get("tables") or []
     lines.append(f"Major public tables ({len(tables)}):")
     for row in tables:
@@ -2791,6 +2984,8 @@ def format_restore_text_report(result: Mapping[str, Any]) -> str:
             f"docker rm -f -v {shlex.quote(cid)}",
             f"rm -rf -- {shlex.quote(str(result['combined_dir']))}",
         ]
+        if result.get("run_record"):
+            rm_parts.append(f"rm -f -- {shlex.quote(str(result['run_record']))}")
         lines.append(f"Cleanup: {' && '.join(rm_parts)}")
     return "\n".join(lines)
 
@@ -2870,6 +3065,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         container_name=args.container_name or None,
         docker_image=args.docker_image,
         source_pg_container=args.source_pg_container or None,
+        compose_project=args.project_name or None,
         pg_user=args.pg_user,
         pg_db=args.pg_db,
         pg_password=os.environ.get("PGPASSWORD", ""),
@@ -2935,6 +3131,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--container-name", default="")
     p_res.add_argument("--docker-image", default="dalton-postgres:18-pgvector")
     p_res.add_argument("--source-pg-container", default="")
+    p_res.add_argument("--project-name", default="")
     p_res.add_argument("--pg-user", default="postgres")
     p_res.add_argument("--pg-db", default="postgres")
     p_res.add_argument("--ready-timeout", type=int, default=DEFAULT_READY_TIMEOUT_S)

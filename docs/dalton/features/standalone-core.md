@@ -227,6 +227,34 @@ flowchart LR
    - 短期访问令牌采用 `JWT_SIGNING_SECRET` 签发的 JWT（JSON Web Token，JSON 网络签名令牌）；刷新会话存于 `dalton_local_sessions`，每次刷新执行令牌轮换（Rotation）并支持服务端单会话或全账号即时撤销（密码修改或管理员踢出时立即失效全部旧会话）。
    - 会话 Cookie 固定设置 `HttpOnly; SameSite=Lax; Path=/api/v1/dalton/auth`，在 HTTPS 部署下强制附加 `Secure` 属性。后续阶段接入外部企业身份源时，首个管理员自举将严格绑定可信发行方（`iss`）与已验签主体标识（`sub`）。
 
+### 2.5 PostgreSQL 18 增量物理备份与快速数据库恢复（可选补充）
+
+- **能力定位**：增量物理备份（`scripts/standalone/pg_incremental_backup.sh` 与 `pg_incremental_restore.sh`）**仅包含 PostgreSQL 数据库**，用于部署/升级前快速还原点与快速数据库恢复；**整机灾难恢复**以现有的 `scripts/standalone/backup.sh` 与 `restore.sh`（「数据库 + 对象存储 + Caddy + `.env`」一致性备份集）为准（每日定时照常运行）。
+- **如何开启**（零停机）：
+  1. 在线开启 PostgreSQL 18 WAL 摘要并重载配置（每条 `ALTER SYSTEM` 单独一个 `-c`），确认 `pg_available_wal_summaries()` 非空（`summary_count >= 1`）：
+     ```bash
+     docker compose exec postgres psql -U postgres -d postgres \
+       -c "ALTER SYSTEM SET summarize_wal = on" \
+       -c "ALTER SYSTEM SET wal_summary_keep_time = '14d'" \
+       -c "SELECT pg_reload_conf()"
+     docker compose exec postgres psql -U postgres -d postgres \
+       -c "SELECT count(*) AS summary_count FROM pg_available_wal_summaries();"
+     ```
+  2. 执行首份全量物理备份（默认写入 `<部署目录>/backups/pg-base`，按 `.env` 中 `COMPOSE_PROJECT_NAME` 经 `_compose_env.sh` 定位当前项目的 `postgres` 容器）：
+     ```bash
+     bash scripts/standalone/pg_incremental_backup.sh --work-dir /opt/dalton --full --tag init
+     ```
+- **如何定时与部署前留点**：在 `crontab` 中配置每日定时（与每日 `02:30` 的一致性备份 `backup.sh` 错开，每周首run自动做全量、其余日子做增量、默认保留 4 周）：
+  ```cron
+  30 4 * * * cd /opt/dalton && /usr/bin/env bash scripts/standalone/pg_incremental_backup.sh --work-dir /opt/dalton >> /var/log/dalton/pg-basebackup.log 2>&1
+  ```
+  升级或部署前可手动执行一次分钟级增量留点：`bash scripts/standalone/pg_incremental_backup.sh --work-dir /opt/dalton --incremental --tag deploy`。
+- **如何恢复与演练**：在隔离恢复根（默认 `<部署目录>/backups/pg-restore`）合成并在全新临时容器中启动验证主要表行数，同时自动保护本机所有运行中数据库与当前 Compose 项目挂载：
+  ```bash
+  bash scripts/standalone/pg_incremental_restore.sh --work-dir /opt/dalton --cleanup
+  ```
+  完整参数、保留策略与故障排查见 [docs/dalton/features/pg-incremental-backup.md](./pg-incremental-backup.md) 与 [docs/dalton/dev-guide/STANDALONE-DEPLOY.md](../dev-guide/STANDALONE-DEPLOY.md)。
+
 ---
 
 ## 3. “没装就不出现”的统一机制（Capability Registry）

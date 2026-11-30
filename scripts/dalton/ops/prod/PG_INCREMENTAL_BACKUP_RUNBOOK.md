@@ -2,6 +2,8 @@
 
 本手册用于在 Everflow 生产 Mac（PostgreSQL 18.6 容器 `dalton-langalpha-postgres-1`，镜像 `dalton-postgres:18-pgvector`，数据卷 `langalpha-postgresql-data`）上启用每周全量 + 每天增量的物理备份。
 
+> **能力定位**：增量物理备份**仅包含 PostgreSQL 数据库**，用于部署前快速还原点与快速数据库恢复；**整机灾难恢复**以现有的「数据库 + 对象存储」一致性备份集为准（每日 `03:00` 照常运行）。
+
 架构特点：
 - **容器模式 + Colima 外置盘直挂**：在 D11 停机窗口内为 Colima 配置 `/Volumes/EveSSD/Dalton/backups` 可写挂载后，备份与恢复均在工具容器中运行（`pg_basebackup` 加入 `dalton-langalpha-postgres-1` 容器网络经回环 `127.0.0.1:5432` 拉取并直接写入挂载的外置盘目录，恢复容器直接绑定挂载外置盘合成目录），无需宿主机 PostgreSQL 客户端，也无需向容器卷复制数据。
 - **PostgreSQL 18 原生增量基础备份**：开启 `summarize_wal = on`、`wal_summary_keep_time = '14d'`、`archive_mode = off`；每份备份用 `pg_basebackup -Fp -X stream` 自带备份期间 WAL，全量可直接恢复，增量经 `pg_combinebackup` 与所属全量链合成后恢复到该份备份完成时刻。

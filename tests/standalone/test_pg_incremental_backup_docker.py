@@ -333,6 +333,7 @@ def test_real_postgres18_full_plus_incremental_backup_and_restore(tmp_path: Path
         restored = json.loads(rest_proc.stdout)
         assert restored["chain"] == [full_id, incr_id]
         assert {"table": "drill_items", "row_count": 4} in restored["tables"]
+        assert "PostgreSQL" in str(restored.get("scope_note") or "")
 
         restored_rows = _psql(
             restore_container,
@@ -374,6 +375,7 @@ def test_real_postgres18_full_plus_incremental_backup_and_restore(tmp_path: Path
         )
         assert clean_proc.returncode == 0, f"restore --cleanup failed: {clean_proc.stdout}\n{clean_proc.stderr}"
         assert "Restore OK:" in clean_proc.stdout
+        assert "仅包含 PostgreSQL 数据库" in clean_proc.stdout
         assert "drill_items" in clean_proc.stdout
         assert "combined_dir: removed" in clean_proc.stdout
         assert "container: removed" in clean_proc.stdout

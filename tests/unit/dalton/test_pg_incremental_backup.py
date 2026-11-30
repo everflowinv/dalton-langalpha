@@ -369,29 +369,45 @@ def test_safe_child_path_rejects_traversal(tmp_path: Path) -> None:
 
 
 def test_validate_restore_targets_refuses_prod_mounts_subpaths_and_containers(tmp_path: Path) -> None:
+    # Shared library MUST NOT hardcode Everflow production container or volume names
+    assert not any("dalton-langalpha" in c for c in pg_lib.DEFAULT_FORBIDDEN_CONTAINER_NAMES)
+    assert not any("dalton-langalpha" in v for v in pg_lib.DEFAULT_FORBIDDEN_VOLUME_NAMES)
+    assert not any("langalpha" in v for v in pg_lib.DEFAULT_FORBIDDEN_VOLUME_NAMES)
+
     base_dir = tmp_path / "pg-base"
     base_dir.mkdir()
     restore_root = tmp_path / "pg-restore"
-    prod_vol_path = tmp_path / "docker-volumes" / "langalpha-postgresql-data" / "_data"
+    prod_vol_path = tmp_path / "docker-volumes" / "myproj_postgresql-data" / "_data"
     prod_bind_path = tmp_path / "prod-bind-pgdata"
 
-    # Production container name rejected
+    # Dynamically discovered live container name rejected
     with pytest.raises(pg_lib.RestoreSafetyError, match="生产容器"):
         pg_lib.validate_restore_targets(
             restore_root=restore_root,
             output_dir=restore_root / "restore-1",
-            container_name="dalton-langalpha-postgres-1",
+            container_name="myproj-postgres-1",
+            base_dir=base_dir,
+            forbidden_containers=["myproj-postgres-1"],
+        )
+
+    # Generic postgres container name rejected
+    with pytest.raises(pg_lib.RestoreSafetyError, match="生产容器"):
+        pg_lib.validate_restore_targets(
+            restore_root=restore_root,
+            output_dir=restore_root / "restore-1",
+            container_name="postgres",
             base_dir=base_dir,
         )
 
-    # Production volume name rejected
+    # Dynamically discovered or suffixed postgres volume name rejected
     with pytest.raises(pg_lib.RestoreSafetyError, match="生产数据卷"):
         pg_lib.validate_restore_targets(
             restore_root=restore_root,
             output_dir=restore_root / "restore-1",
             container_name="dalton-pg-restore-safe",
-            volume_name="dalton-langalpha_langalpha-postgresql-data",
+            volume_name="myproj_postgresql-data",
             base_dir=base_dir,
+            forbidden_volumes=["myproj_postgresql-data"],
         )
 
     # Subpath inside a production volume mountpoint rejected
@@ -859,7 +875,7 @@ def test_run_restore_fail_closed_zero_writes_same_fs_and_verify_failure_cleanup(
     assert len(created_sub) == 1
     assert not created_sub[0].exists()
 
-    # 7. Manual cleanup text quotes paths with spaces and uses docker rm -f -v (no temp_volume)
+    # 7. Manual cleanup text quotes paths with spaces, uses docker rm -f -v, and includes DB-only positioning note
     report = pg_lib.format_restore_text_report(
         {
             "target_backup_id": "incr-1",
@@ -875,6 +891,159 @@ def test_run_restore_fail_closed_zero_writes_same_fs_and_verify_failure_cleanup(
     assert "docker rm -f -v cid-123" in report
     assert "rm -rf -- '/Volumes/My SSD/backups/pg-restore/restore 1'" in report
     assert "docker volume rm" not in report
+    assert "仅包含 PostgreSQL 数据库" in report
+    assert "数据库 + 对象存储" in report
+
+
+def test_run_restore_excludes_verified_tool_restore_container_and_protects_compose_project(tmp_path: Path) -> None:
+    """Reproduces the remote drill failure: a previous restore container left running under restore_root
+    MUST be excluded from forbidden mounts ONLY when BOTH its Docker label AND on-disk run record match,
+    while a spoofed label or Compose project container remains strictly protected.
+    """
+    base_dir = tmp_path / "pg-base"
+    restore_root = tmp_path / "pg-restore"
+    _make_record(
+        base_dir,
+        backup_id="full-1",
+        kind="full",
+        completed_at=dt.datetime(2026, 11, 30, 9, 30, 0, tzinfo=dt.timezone.utc),
+        size_bytes=1024 * 1024,
+    )
+    mock_usage_ok = create_autospec(
+        shutil.disk_usage,
+        return_value=_DiskUsage(total=500 * 1024**3, used=10 * 1024**3, free=490 * 1024**3),
+    )
+
+    # Track containers created during runs to simulate real Docker state across consecutive restores
+    live_restore_containers: dict[str, dict[str, str]] = {}
+    rm_calls: list[list[str]] = []
+    next_cid_num = [1]
+
+    def _sim_docker(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["docker", "ps", "-a"]:
+            if any("com.docker.compose.project=myproj" in tok for tok in cmd):
+                return subprocess.CompletedProcess(cmd, 0, stdout="src-pg-1\n", stderr="")
+            names = ["src-pg-1", *live_restore_containers.keys()]
+            return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(names) + "\n", stderr="")
+        if cmd[:2] == ["docker", "ps"]:
+            lines = ["src-pg-1|dalton-postgres:18-pgvector|postgres"]
+            for cname in live_restore_containers:
+                lines.append(f"{cname}|dalton-postgres:18-pgvector|")
+            return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(lines) + "\n", stderr="")
+        if cmd[:3] == ["docker", "volume", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="myproj_pgdata\n", stderr="")
+        if cmd[:3] == ["docker", "volume", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="/var/lib/docker/volumes/myproj_pgdata/_data\n", stderr="")
+        if cmd[:3] == ["docker", "inspect", "-f"]:
+            fmt = cmd[3]
+            target = cmd[4]
+            if "{{.State.Running}}" in fmt:
+                return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+            if "{{.Id}}|" in fmt:
+                if target in live_restore_containers:
+                    info = live_restore_containers[target]
+                    return subprocess.CompletedProcess(cmd, 0, stdout=f"{info['id']}|{info['label']}\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="src-cid-000|\n", stderr="")
+            if "Mounts" in fmt:
+                if target == "src-pg-1":
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="volume|myproj_pgdata|/var/lib/docker/volumes/myproj_pgdata/_data\n", stderr=""
+                    )
+                if target in live_restore_containers:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=f"bind||{live_restore_containers[target]['mount']}\n", stderr=""
+                    )
+        if "test -f " in " ".join(cmd) and "/probe/" in " ".join(cmd):
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "pg_combinebackup" in cmd:
+            o_idx = cmd.index("-o")
+            sub = restore_root / cmd[o_idx + 1].removeprefix("/restore_root/")
+            sub.mkdir(parents=True, exist_ok=True)
+            (sub / "PG_VERSION").write_text("18\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "pg_verifybackup" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        if cmd[:2] == ["docker", "create"]:
+            cname = cmd[cmd.index("--name") + 1]
+            lbl = cmd[cmd.index("--label") + 1].split("=", 1)[1]
+            mnt = cmd[cmd.index("-v") + 1].split(":", 1)[0]
+            cid = f"cid-restore-{next_cid_num[0]:04d}"
+            next_cid_num[0] += 1
+            live_restore_containers[cname] = {"id": cid, "label": lbl, "mount": mnt}
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{cid}\n", stderr="")
+        if cmd[:2] == ["docker", "start"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{cmd[2]}\n", stderr="")
+        if cmd[:2] == ["docker", "exec"]:
+            sql = cmd[-1]
+            if "pg_is_in_recovery" in sql:
+                return subprocess.CompletedProcess(cmd, 0, stdout="ready|1\n", stderr="")
+            if "FROM pg_class" in sql:
+                return subprocess.CompletedProcess(cmd, 0, stdout="drill_items\n", stderr="")
+            if "SELECT count(*)" in sql:
+                return subprocess.CompletedProcess(cmd, 0, stdout="4\n", stderr="")
+        if cmd[:2] == ["docker", "rm"]:
+            rm_calls.append(list(cmd))
+            target_cid = cmd[-1]
+            for cname, info in list(live_restore_containers.items()):
+                if info["id"] == target_cid:
+                    del live_restore_containers[cname]
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{target_cid}\n", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    # Step A: Restore #1 WITHOUT --cleanup (leaves container running + writes .runs/<tok1>.json)
+    res1 = pg_lib.run_restore(
+        base_dir=base_dir,
+        restore_root=restore_root,
+        source_pg_container="src-pg-1",
+        compose_project="myproj",
+        container_name="drill-keep-1",
+        cleanup=False,
+        run_fn=create_autospec(subprocess.run, side_effect=_sim_docker),
+        disk_usage_fn=mock_usage_ok,
+    )
+    assert res1["cleaned_up"] is False
+    assert Path(res1["run_record"]).is_file()
+    assert "仅包含 PostgreSQL 数据库" in res1["scope_note"]
+    assert "drill-keep-1" in live_restore_containers
+
+    # Step B: Restore #2 WITH --cleanup while drill-keep-1 is STILL running -> MUST SUCCEED!
+    res2 = pg_lib.run_restore(
+        base_dir=base_dir,
+        restore_root=restore_root,
+        source_pg_container="src-pg-1",
+        compose_project="myproj",
+        container_name="drill-clean-2",
+        cleanup=True,
+        run_fn=create_autospec(subprocess.run, side_effect=_sim_docker),
+        disk_usage_fn=mock_usage_ok,
+    )
+    assert res2["cleaned_up"] is True
+    assert not Path(res2["combined_dir"]).exists()
+    assert not Path(res2["run_record"]).exists()
+    # Restore #1's container, directory, and run record remain untouched!
+    assert "drill-keep-1" in live_restore_containers
+    assert Path(res1["combined_dir"]).is_dir()
+    assert Path(res1["run_record"]).is_file()
+    assert rm_calls == [["docker", "rm", "-f", "-v", res2["container_id"]]]
+
+    # Step C: Spoofed container carrying a fake dalton.pg_restore_run label (NO matching run record on disk)
+    #         MUST remain protected and block restore into its mounted restore_root!
+    live_restore_containers["spoofed-pg"] = {
+        "id": "cid-spoof-9999",
+        "label": "forged-token-not-on-disk",
+        "mount": str(restore_root / "spoofed-sub"),
+    }
+    with pytest.raises(pg_lib.RestoreSafetyError, match="生产容器挂载路径"):
+        pg_lib.run_restore(
+            base_dir=base_dir,
+            restore_root=restore_root,
+            source_pg_container="src-pg-1",
+            compose_project="myproj",
+            container_name="drill-blocked-3",
+            cleanup=True,
+            run_fn=create_autospec(subprocess.run, side_effect=_sim_docker),
+            disk_usage_fn=mock_usage_ok,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1100,7 +1269,7 @@ case "$cmd" in
       echo "core-drill-pg-1"
       exit 0
     fi
-    if [[ "$*" == *"status=running"* && "$*" == *"Config"* || "$*" == *"status=running"* && "$*" == *"{{.Image}}"* ]]; then
+    if [[ "$*" == *"status=running"* && "$*" == *"{{.Image}}"* ]]; then
       echo "dalton-langalpha-postgres-1|dalton-postgres:18-pgvector|postgres"
       echo "core-drill-pg-1|dalton-postgres:18-pgvector|postgres"
       exit 0
@@ -1123,6 +1292,10 @@ case "$cmd" in
     fi
     if [[ "$*" == *"State.Running"* ]]; then
       echo "true"
+      exit 0
+    fi
+    if [[ "$*" == *"{{.Id}}|"* ]]; then
+      echo "stub-live-cid|"
       exit 0
     fi
     if [[ "$*" == *"Mounts"* ]]; then
@@ -1388,11 +1561,12 @@ def test_shell_entrypoints_help_and_stubbed_end_to_end(tmp_path: Path) -> None:
     )
     assert r_sr.returncode == 0, f"standalone restore failed: {r_sr.stdout}\n{r_sr.stderr}"
     assert "Restore OK:" in r_sr.stdout
+    assert "仅包含 PostgreSQL 数据库" in r_sr.stdout
     assert "drill_items" in r_sr.stdout
     assert "combined_dir: removed" in r_sr.stdout
     assert "RM: -f -v stub-cid-001" in stub_log.read_text(encoding="utf-8")
 
-    # Prod restore -> exits 0 and prints table counts
+    # Prod restore -> exits 0 and prints table counts + DB-only positioning note
     r_pr = subprocess.run(
         ["bash", str(PROD_RESTORE_SH), "--cleanup"],
         env=env,
@@ -1402,6 +1576,7 @@ def test_shell_entrypoints_help_and_stubbed_end_to_end(tmp_path: Path) -> None:
     )
     assert r_pr.returncode == 0, f"prod restore failed: {r_pr.stdout}\n{r_pr.stderr}"
     assert "Restore OK:" in r_pr.stdout
+    assert "仅包含 PostgreSQL 数据库" in r_pr.stdout
     assert "drill_items" in r_pr.stdout
 
 

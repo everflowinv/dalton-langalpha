@@ -15,6 +15,8 @@ umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LIB_PY="${SCRIPT_DIR}/pg_incremental_lib.py"
+# shellcheck source=scripts/standalone/_compose_env.sh
+source "${SCRIPT_DIR}/_compose_env.sh"
 WORK_DIR="${DALTON_WORK_DIR:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 ENV_FILE="${DALTON_ENV_FILE:-}"
 PROJECT_NAME="${DALTON_PROJECT_NAME:-}"
@@ -183,13 +185,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 PY_BIN="$(command -v python3 || echo /usr/bin/python3)"
-WORK_DIR="$(cd "$WORK_DIR" && pwd)"
+WORK_DIR="$("${PY_BIN}" "${LIB_PY}" canonical-path --label "工作目录" --path "${WORK_DIR}")"
 if [[ -z "$ENV_FILE" ]]; then
   ENV_FILE="${WORK_DIR}/.env"
 fi
 if [[ -z "$BACKUP_DIR" ]]; then
   BACKUP_DIR="${WORK_DIR}/backups/pg-base"
 fi
+BACKUP_DIR="$("${PY_BIN}" "${LIB_PY}" canonical-path --label "备份根目录" --path "${BACKUP_DIR}")"
 
 PG_USER="${PGUSER:-postgres}"
 PG_DB="${PGDATABASE:-postgres}"
@@ -197,8 +200,11 @@ PG_PASSWORD_VAL="${PGPASSWORD:-}"
 ENV_PROJECT_NAME=""
 ENV_PG_PORT=""
 if [[ -f "$ENV_FILE" ]] && [[ ! -L "$ENV_FILE" ]]; then
+  RAW_ENV_PROJECT="$(standalone_read_env_file_var "${ENV_FILE}" "COMPOSE_PROJECT_NAME" "")"
+  if [[ -n "$RAW_ENV_PROJECT" ]]; then
+    ENV_PROJECT_NAME="$(standalone_normalize_env_project_name "${RAW_ENV_PROJECT}")"
+  fi
   ENV_LINES="$("${PY_BIN}" "${LIB_PY}" read-env-pg --env-file "${ENV_FILE}")"
-  ENV_PROJECT_NAME="$(printf '%s\n' "${ENV_LINES}" | sed -n '1p')"
   PG_USER="$(printf '%s\n' "${ENV_LINES}" | sed -n '2p')"
   PG_DB="$(printf '%s\n' "${ENV_LINES}" | sed -n '3p')"
   if [[ -z "${PG_PASSWORD_VAL}" ]]; then
@@ -212,10 +218,14 @@ fi
 PG_USER="${PG_USER:-postgres}"
 PG_DB="${PG_DB:-postgres}"
 
+if [[ -z "$PROJECT_NAME" ]] && [[ -n "$ENV_PROJECT_NAME" ]]; then
+  PROJECT_NAME="${ENV_PROJECT_NAME}"
+fi
+if [[ -n "$PROJECT_NAME" ]]; then
+  standalone_validate_project_name "${PROJECT_NAME}" "COMPOSE_PROJECT_NAME"
+fi
+
 if [[ -z "$PG_CONTAINER" ]]; then
-  if [[ -z "$PROJECT_NAME" ]] && [[ -n "$ENV_PROJECT_NAME" ]]; then
-    PROJECT_NAME="${ENV_PROJECT_NAME}"
-  fi
   if [[ -n "$PROJECT_NAME" ]]; then
     # Strictly scope to the named Compose project; never fall back to another project's postgres.
     MATCHED_RAW="$(docker ps --filter "label=com.docker.compose.project=${PROJECT_NAME}" --filter "label=com.docker.compose.service=postgres" --format '{{.Names}}' || true)"
