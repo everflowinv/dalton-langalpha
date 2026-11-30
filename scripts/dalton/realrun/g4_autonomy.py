@@ -83,6 +83,7 @@ from scripts.dalton.realrun.check_env import (  # noqa: E402
     _restore_subagent_state,
     _snapshot_api_keys_state,
     _snapshot_subagent_state,
+    is_batch4_cutover_active,
 )
 from scripts.dalton.realrun.journal_dump import build_dsn_from_env  # noqa: E402
 
@@ -509,13 +510,20 @@ def _check_live_internal_literature_today(
     bridge route, and trigger internal probe when docs exist, scoping signal assertions
     strictly to the current execution (Review Item 9).
     """
+    batch4_enabled = is_batch4_cutover_active()
     bridge_token = _read_bridge_token()
-    if not bridge_token:
+    host_token = _read_research_host_token() or bridge_token
+    if batch4_enabled:
+        if not host_token:
+            raise RuntimeError(
+                "DALTON_RESEARCH_HOST_TOKEN is missing (~/.config/dalton/research-host.env or env); "
+                "refusing to skip internal literature check silently (Review Item 9)."
+            )
+    elif not bridge_token:
         raise RuntimeError(
             "DALTON_BRIDGE_TOKEN is missing (~/.config/dalton/researchdata-bridge.env or env); "
             "refusing to skip internal literature check silently (Review Item 9)."
         )
-    host_token = _read_research_host_token() or bridge_token
     host_base = os.environ.get("DALTON_RESEARCH_HOST_URL", research_host_base_url).rstrip("/")
     bridge_mcp_url = f"{bridge_base_url.rstrip('/')}/mcp/{bridge_token}"
     host_headers = {"Authorization": f"Bearer {host_token}", "Content-Type": "application/json"}
@@ -526,6 +534,47 @@ def _check_live_internal_literature_today(
 
     with httpx.Client(timeout=20.0, trust_env=False) as http_client:
         for ticker in ("META", "GOOGL"):
+            alphaengine_check: tuple[str, str, dict[str, str], dict[str, Any]] = (
+                (
+                    "dalton_alphaengine",
+                    f"{host_base}/mcp/alphaengine",
+                    host_headers,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": f"g4-internal-alphaengine-{ticker}",
+                        "method": "tools/call",
+                        "params": {
+                            "name": "search_library",
+                            "arguments": {
+                                "ticker": ticker,
+                                "query": ticker,
+                                "limit": 10,
+                            },
+                        },
+                    },
+                )
+                if batch4_enabled
+                else (
+                    "alphaengine",
+                    bridge_mcp_url,
+                    {"Content-Type": "application/json"},
+                    {
+                        "jsonrpc": "2.0",
+                        "id": f"g4-internal-alphaengine-{ticker}",
+                        "method": "tools/call",
+                        "params": {
+                            "name": "research",
+                            "arguments": {
+                                "route": "alphaengine",
+                                "operation": "search_library",
+                                "ticker": ticker,
+                                "query": ticker,
+                                "limit": 10,
+                            },
+                        },
+                    },
+                )
+            )
             checks: list[tuple[str, str, dict[str, str], dict[str, Any]]] = [
                 (
                     "dalton_sales_notes",
@@ -555,26 +604,7 @@ def _check_live_internal_literature_today(
                         },
                     },
                 ),
-                (
-                    "alphaengine",
-                    bridge_mcp_url,
-                    {"Content-Type": "application/json"},
-                    {
-                        "jsonrpc": "2.0",
-                        "id": f"g4-internal-alphaengine-{ticker}",
-                        "method": "tools/call",
-                        "params": {
-                            "name": "research",
-                            "arguments": {
-                                "route": "alphaengine",
-                                "operation": "search_library",
-                                "ticker": ticker,
-                                "query": ticker,
-                                "limit": 10,
-                            },
-                        },
-                    },
-                ),
+                alphaengine_check,
             ]
             for label, url, hdrs, payload in checks:
                 resp = http_client.post(url, json=payload, headers=hdrs)

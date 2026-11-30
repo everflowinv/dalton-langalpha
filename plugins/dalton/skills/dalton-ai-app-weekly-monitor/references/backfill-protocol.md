@@ -99,8 +99,9 @@ python3 .agents/skills/dalton-ai-app-weekly-monitor/scripts/ai_application_weekl
 
 财务：业绩新闻稿与财报原文里公司自己写的同比百分比 > 自己算。XBRL 里 Q2、Q3 常常是累计口径，脚本相减容易算错。
 
-取数路径：美股走 SEC 10-Q/10-K（`finance(route="sec", operation="list-filings")`）加 AlphaEngine 电话会转写；港股走港交所公告加 AlphaEngine；A 股走巨潮定期报告与业绩说明会记录。
-
+<!-- DALTON_CAP:batch4_connectors -->取数路径：美股走 SEC 10-Q/10-K（`dalton_sec.list_filings`）加 AlphaEngine 电话会转写（`dalton_alphaengine.transcript`）；港股走港交所公告加 AlphaEngine；A 股走巨潮定期报告与业绩说明会记录。
+<!-- DALTON_CAP_ELSE -->取数路径：美股走 SEC 10-Q/10-K（`finance(route="sec", operation="list-filings")`）加 AlphaEngine 电话会转写；港股走港交所公告加 AlphaEngine；A 股走巨潮定期报告与业绩说明会记录。
+<!-- /DALTON_CAP -->
 ## 五、缺口怎么标
 
 确认某格拿不到时，`mark-gap` 必填 `--reason` 和 `--checked-source`：查过哪些来源才判定缺失。

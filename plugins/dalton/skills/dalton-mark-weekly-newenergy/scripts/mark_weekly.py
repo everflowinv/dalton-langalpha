@@ -504,24 +504,117 @@ def run_check(workspace: Path, end: dt.date, *, which: str = "original") -> dict
     return result
 
 
-def _ae_call(query: str, start: str, end: str, limit: int, categories: list[str] | None) -> dict[str, Any]:
+def _resolve_alphaengine_entry() -> str:
+    import importlib.util
+    import os
+
+    helper_path = (
+        Path(__file__).resolve().parents[2]
+        / "dalton-conventions"
+        / "scripts"
+        / "connector_transport.py"
+    )
+    if helper_path.is_file():
+        spec = importlib.util.spec_from_file_location("_dalton_ct_mw", helper_path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            fn = getattr(mod, "resolve_batch4_plan_entry", None)
+            if callable(fn):
+                return str(fn("dalton_alphaengine"))
+    raw_b4 = os.environ.get("DALTON_BATCH4_CONNECTORS_ENABLED", "").strip().lower()
+    raw_mode = os.environ.get("DALTON_BRIDGE_MCP_MODE", "").strip().lower()
+    if raw_b4 in {"1", "true", "yes", "on"} and raw_mode not in {"", "full"}:
+        return "dedicated"
+    if raw_b4 in {"", "0", "false", "no", "off"} and raw_mode in {"", "full"}:
+        return "legacy"
+    return "unavailable"
+
+
+def _is_batch4_alphaengine_active() -> bool:
+    return _resolve_alphaengine_entry() == "dedicated"
+
+
+def _build_get_document_plan(entry: str | None = None) -> dict[str, Any]:
+    sample_params = {
+        "doc_id": "290001790954279_inst_134249",
+        "content_field": "original_text",
+        "offset": 0,
+        "max_chars": 30000,
+    }
+    resolved = entry or _resolve_alphaengine_entry()
+    if resolved == "dedicated":
+        return {
+            "max": 6,
+            "note": "全文在 ExecuteCode 里调用 dalton_alphaengine.get_document。doc_id 用检索命中的编号。下面的编号是样例。",
+            "server": "dalton_alphaengine",
+            "tool": "get_document",
+            "arguments": {"params": sample_params},
+        }
+    if resolved == "legacy":
+        return {  # b3b_steady-compat
+            "max": 6,
+            "note": "全文在 ExecuteCode 里调用 research。doc_id 用检索命中的编号。下面的编号是桥的样例。",
+            "call": {
+                "route": "alphaengine",
+                "operation": "get_document",
+                "params": sample_params,
+            },
+        }
+    return {
+        "max": 6,
+        "unavailable": True,
+        "note": "当前未挂载 dalton_alphaengine 且旧桥不可用，跳过卖方全文读取并记录缺口。",
+    }
+
+
+def _ae_call(
+    query: str,
+    start: str,
+    end: str,
+    limit: int,
+    categories: list[str] | None,
+    *,
+    entry: str | None = None,
+) -> dict[str, Any]:
     params: dict[str, Any] = {"sort": "relevance"}
     if categories is not None:
         params["document_categories"] = list(categories)
+    resolved = entry or _resolve_alphaengine_entry()
+    if resolved == "dedicated":
+        return {
+            "server": "dalton_alphaengine",
+            "tool": "search_library",
+            "arguments": {
+                "query": query,
+                "start": start,
+                "end": end,
+                "limit": limit,
+                "params": params,
+            },
+        }
+    if resolved == "legacy":
+        return {  # b3b_steady-compat
+            "route": "alphaengine",
+            "operation": "search_library",
+            "query": query,
+            "start": start,
+            "end": end,
+            "limit": limit,
+            "params": params,
+        }
     return {
-        "route": "alphaengine",
-        "operation": "search_library",
-        "query": query,
-        "start": start,
-        "end": end,
-        "limit": limit,
-        "params": params,
+        "unavailable": True,
+        "server": "dalton_alphaengine",
+        "tool": "search_library",
+        "reason": "alphaengine_connector_unavailable",
     }
 
 
 def build_plan(end: dt.date) -> dict[str, Any]:
     cfg = load_targets()
     window = make_window(end)
+    ae_entry = _resolve_alphaengine_entry()
     alphaengine: list[dict[str, Any]] = []
     for company in cfg["companies"]:
         for kind, categories in (("sell", SELL), ("news", NEWS)):
@@ -530,7 +623,14 @@ def build_plan(end: dt.date) -> dict[str, Any]:
                     "key": f"{company['name']}|{kind}",
                     "company": company["name"],
                     "kind": kind,
-                    "call": _ae_call(company["ae_q"], window["date_from"], window["date_to"], 8, categories),
+                    "call": _ae_call(
+                        company["ae_q"],
+                        window["date_from"],
+                        window["date_to"],
+                        8,
+                        categories,
+                        entry=ae_entry,
+                    ),
                 }
             )
     for item in cfg["industry_queries"]:
@@ -539,7 +639,14 @@ def build_plan(end: dt.date) -> dict[str, Any]:
                 "key": f"industry|{item['topic']}|{item['q']}",
                 "topic": item["topic"],
                 "kind": "industry",
-                "call": _ae_call(item["q"], window["date_from"], window["date_to"], 10, None),
+                "call": _ae_call(
+                    item["q"],
+                    window["date_from"],
+                    window["date_to"],
+                    10,
+                    None,
+                    entry=ae_entry,
+                ),
             }
         )
     web_search: list[dict[str, Any]] = []
@@ -606,20 +713,7 @@ def build_plan(end: dt.date) -> dict[str, Any]:
             "companies": internal_companies,
         },
         "web_search": web_search,
-        "get_document": {
-            "max": 6,
-            "note": "全文在 ExecuteCode 里调用 research。doc_id 用检索命中的编号。下面的编号是桥的样例。",
-            "call": {
-                "route": "alphaengine",
-                "operation": "get_document",
-                "params": {
-                    "doc_id": "290001790954279_inst_134249",
-                    "content_field": "original_text",
-                    "offset": 0,
-                    "max_chars": 30000,
-                },
-            },
-        },
+        "get_document": _build_get_document_plan(entry=ae_entry),
         "raw_path": run_rel(end, "raw.json"),
         "after_prices": (
             "prices 和 earnings 之后先 assemble。"
@@ -1925,6 +2019,11 @@ MAIL_SOURCE_SERVERS: dict[str, str] = {
 
 
 def _call_research(arguments: dict[str, Any]) -> dict[str, Any]:
+    if arguments.get("unavailable") is True:
+        return {
+            "ok": False,
+            "error": str(arguments.get("reason") or "alphaengine_connector_unavailable"),
+        }
     server = arguments.get("server")
     tool = arguments.get("tool")
     if isinstance(server, str) and server and isinstance(tool, str) and tool:

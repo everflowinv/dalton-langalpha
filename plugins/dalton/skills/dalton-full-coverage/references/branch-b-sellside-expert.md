@@ -8,19 +8,25 @@
 
 <!-- DALTON_CAP:alphaengine -->### B1. AlphaEngine 卖方研报与纪要精读
 1. **按需分别查词典过滤器（切勿混用）**：
-   - 友好文档大类：`researchdata.research(route="alphaengine", operation="list_filters", params={"filter_type": "categories"})`（无参 `list_filters()` 仅返回 `categories`，可直接用于 `params.document_categories`）；
+<!-- DALTON_CAP:batch4_connectors -->   - 友好文档大类：`dalton_alphaengine.list_filters(params={"filter_type": "categories"})`（无参 `list_filters()` 仅返回 `categories`，可直接用于 `params.document_categories`）；
+   - 细粒度二级分类 `type_ids`：`dalton_alphaengine.list_filters(params={"filter_type": "document_types", "document_code": "summary"})`；
+   - 行业词典（用于文档搜索 `industry_names`，`industry_ids` 仅用于录制任务，均不是 `type_ids`）：`dalton_alphaengine.list_filters(params={"filter_type": "industries"})`。
+2. **按类别分次检索**：每次只查一个类别（外资深度报告 `foreign_report`、卖方研报与点评 `sell_side_report`/`sell_side_comment`、会议/调研纪要 `meeting_minutes`、本机构会议 `institution_meetings`、专家库 `expert_library` 分开检索，避免 `institution_meetings` 与非会议分类同用触发 `E_SCOPE_CONFLICT`），调用 `dalton_alphaengine.search_library(query=..., start=..., end=..., params={"document_categories": [...], "sort": "relevance"})`（或传 `type_ids`；时间范围通过顶层 `start` 与 `end` 传入，默认覆盖过去 12 个月；有关键词时 `sort` 必须为 `"relevance"`）。
+3. **核心结论必须 `get_document` 读全文**：`search_library` 仅用于召回，严禁只看标题或 snippet 下结论。专家库或机构会议材料可先调用 `dalton_alphaengine.get_document_info` 查看文档类型、页数与已读状态，再挑出 6–10 篇代表性多空研报与纪要调用 `dalton_alphaengine.get_document`（`content_field` 仅接受 `"auto"|"original_text"|"content"|"digest"|"digest_cn"|"main_point"|"question_answer"`，按 `next_offset` 续读直到 `complete=true` 或 `next_offset` 为空）读取正文；注意基础信息查询不能声称保证免费。
+<!-- DALTON_CAP_ELSE -->   - 友好文档大类：`researchdata.research(route="alphaengine", operation="list_filters", params={"filter_type": "categories"})`（无参 `list_filters()` 仅返回 `categories`，可直接用于 `params.document_categories`）；
    - 细粒度二级分类 `type_ids`：`researchdata.research(route="alphaengine", operation="list_filters", params={"filter_type": "document_types", "document_code": "summary"})`；
    - 行业词典（用于文档搜索 `industry_names`，`industry_ids` 仅用于录制任务，均不是 `type_ids`）：`researchdata.research(route="alphaengine", operation="list_filters", params={"filter_type": "industries"})`。
 2. **按类别分次检索**：每次只查一个类别（外资深度报告 `foreign_report`、卖方研报与点评 `sell_side_report`/`sell_side_comment`、会议/调研纪要 `meeting_minutes`、本机构会议 `institution_meetings`、专家库 `expert_library` 分开检索，避免 `institution_meetings` 与非会议分类同用触发 `E_SCOPE_CONFLICT`），调用 `researchdata.research(route="alphaengine", operation="search_library", query=..., start=..., end=..., params={"document_categories": [...], "sort": "relevance"})`（或传 `type_ids`；时间范围通过顶层 `start` 与 `end` 传入，默认覆盖过去 12 个月；有关键词时 `sort` 必须为 `"relevance"`）。
 3. **核心结论必须 `get_document` 读全文**：`search_library` 仅用于召回，严禁只看标题或 snippet 下结论。专家库或机构会议材料可先调用 `operation="get_document_info"` 查看文档类型、页数与已读状态，再挑出 6–10 篇代表性多空研报与纪要调用 `operation="get_document"`（`content_field` 仅接受 `"auto"|"original_text"|"content"|"digest"|"digest_cn"|"main_point"|"question_answer"`，按 `next_offset` 续读直到 `complete=true` 或 `next_offset` 为空）读取正文；注意基础信息查询不能声称保证免费。
-4. **逐篇结构化记录**：机构名称、署名分析师、发布日期、标题、`doc_id`、核心论点与关键假设、评级与目标价（如有）。<!-- DALTON_CAP_ELSE -->### B1. 公开卖方观点与会议纪要精读
+<!-- /DALTON_CAP -->4. **逐篇结构化记录**：机构名称、署名分析师、发布日期、标题、`doc_id`、核心论点与关键假设、评级与目标价（如有）。<!-- DALTON_CAP_ELSE -->### B1. 公开卖方观点与会议纪要精读
 1. **分主题检索公开卖方点评与机构观点**：使用 `web_search` 与 `web_fetch` 按评级变动、目标价调整、盈利预测修正与深度点评等主题检索过去 12 个月主流券商与外资行的公开观点。
 2. **精读核心全文**：挑选 6–10 篇代表性多空点评、公开会议纪要或深度机构文章读取原文，严禁只看搜索摘要下结论。
 3. **逐篇结构化记录**：机构名称、署名分析师（如有）、发布日期、标题与原始 URL、核心论点与关键假设、评级与目标价（如有）。<!-- /DALTON_CAP -->
 
 ### B2. 卖方一致预期地图与分歧点
-- **一致预期基准**：结合 <!-- DALTON_CAP:researchdata_bridge -->`researchdata.finance(route="estimates", ticker=T)`<!-- DALTON_CAP_ELSE -->`yf_analysis` / `fundamentals` 一致预期接口<!-- /DALTON_CAP --> 与卖方模型，列出未来两年（`0y`、`+1y`）营业收入、核心分部收入、营业利润率、EPS 及核心 KPI 的卖方一致预期中位数与高低区间，标明日期与分析师家数。
-- **2–4 个核心分歧点**：找出卖方之间明确打架的 2–4 个关键变量，每个写清：乐观派（Bull）假设多少、依据是什么；悲观派（Bear）假设多少、依据是什么。
+<!-- DALTON_CAP:batch4_connectors -->- **一致预期基准**：结合 <!-- DALTON_CAP:estimates -->`dalton_estimates.consensus(ticker=T)`<!-- DALTON_CAP_ELSE -->`yf_analysis` / `fundamentals` 一致预期接口<!-- /DALTON_CAP --> 与卖方模型，列出未来两年（`0y`、`+1y`）营业收入、核心分部收入、营业利润率、EPS 及核心 KPI 的卖方一致预期中位数与高低区间，标明日期与分析师家数。
+<!-- DALTON_CAP_ELSE -->- **一致预期基准**：结合 <!-- DALTON_CAP:researchdata_bridge -->`researchdata.finance(route="estimates", ticker=T)`<!-- DALTON_CAP_ELSE -->`yf_analysis` / `fundamentals` 一致预期接口<!-- /DALTON_CAP --> 与卖方模型，列出未来两年（`0y`、`+1y`）营业收入、核心分部收入、营业利润率、EPS 及核心 KPI 的卖方一致预期中位数与高低区间，标明日期与分析师家数。
+<!-- /DALTON_CAP -->- **2–4 个核心分歧点**：找出卖方之间明确打架的 2–4 个关键变量，每个写清：乐观派（Bull）假设多少、依据是什么；悲观派（Bear）假设多少、依据是什么。
 - **过去 12 个月评级与目标价变化路径**：梳理过去一年主要外资行/大行何时上调或下调了评级与目标价、从多少调到多少、当时的核心理由是什么。
 - **最近一次集体预期修正的触发事件**：卖方最近一次普遍上修或下修盈利预测是由哪次财报、指引或行业事件触发的。
 

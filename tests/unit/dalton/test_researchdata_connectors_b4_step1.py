@@ -336,8 +336,8 @@ def test_group_a_core_discord_history_three_cases_and_alphaengine_decoupled(
     monkeypatch.setenv("DALTON_CAP_CHANNEL_DISCORD", "true")
 
     monkeypatch.setenv("DALTON_DISCORD_BRIDGE_MCP_URL", "http://discord-bridge:8960/mcp")
-    assert is_mcp_server_enabled_by_capability("dalton_discord_history") is True
-    assert is_bundled_plugin_enabled_by_capability("dalton-discord-history") is True
+    assert is_mcp_server_enabled_by_capability("dalton_discord_history") is False
+    assert is_bundled_plugin_enabled_by_capability("dalton-discord-history") is False
 
     monkeypatch.setenv("DALTON_DISCORD_BRIDGE_MCP_URL", "")
     assert is_mcp_server_enabled_by_capability("dalton_discord_history") is False
@@ -2076,7 +2076,11 @@ def test_item14_real_core_release_package_export_and_public_scan(tmp_path: Path)
         check=False,
     )
     assert proc.returncode == 0, f"package_release.sh failed: {proc.stdout}\n{proc.stderr}"
-    assert (export_dir / "plugins" / "dalton_discord_history").is_dir()
+    assert not (export_dir / "plugins" / "dalton_discord_history").exists()
+    assert (export_dir / "plugins" / "dalton_sec").is_dir()
+    assert (export_dir / "plugins" / "dalton_macro").is_dir()
+    assert (export_dir / "plugins" / "dalton_company_wiki").is_dir()
+    assert (export_dir / "plugins" / "dalton_research_all").is_dir()
     assert not (export_dir / "scripts" / "dalton" / "researchdata_bridge.py").exists()
     assert not (export_dir / "scripts" / "dalton" / "research_runtime" / "host_connectors").exists()
 

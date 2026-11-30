@@ -12,9 +12,11 @@ AlphaEngine 新文档先看摘要。只挑带新数字的，最多 3 篇读全�
 
 ### 第 4 条（SEC 新公告）
 
-- 8-K 先看条目号（item），`finance(route="sec", operation="eight-k", ticker="META", limit=2)`。
+<!-- DALTON_CAP:batch4_connectors -->- 8-K 先看条目号（item），`dalton_sec.list_eight_k_events(ticker="META", limit=2)`。
+- 财报 8-K 用 `dalton_sec.get_filing_attachments(ticker="META", form="8-K")` 列出最新一份的附件，再读 99.1 新闻稿。
+<!-- DALTON_CAP_ELSE -->- 8-K 先看条目号（item），`finance(route="sec", operation="eight-k", ticker="META", limit=2)`。
 - 财报 8-K 用 `finance(route="sec", operation="attachments", ticker="META", form="8-K")` 列出最新一份的附件，再读 99.1 新闻稿。
-- 融资文件 S-3ASR、424B2、424B5、FWP 同样读附件，记下金额、品种和利率。META 不设专门的 10-Q 检索词表。
+<!-- /DALTON_CAP -->- 融资文件 S-3ASR、424B2、424B5、FWP 同样读附件，记下金额、品种和利率。META 不设专门的 10-Q 检索词表。
 
 ### 第 7 条（专家访谈）
 

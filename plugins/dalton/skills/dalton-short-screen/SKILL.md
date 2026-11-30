@@ -19,8 +19,9 @@ description: "四维做空风险初筛：核查会计红旗 10 项、高管薪�
 4. **边际变化比绝对值更重要**：重点跟踪最近 2–3 个报告期的会计指标、合同资产/负债与资本化趋势变化。
 5. **外国私人发行人适配**：使用 `20-F` 替代 `10-K`、`6-K` 替代 `10-Q`；无 `DEF 14A` 时，直接审阅 `20-F` 的 `Item 6.B`（Compensation）获取高管薪酬与激励条款。
 6. **诚实标注数据缺口**：拿不到的数据写「本轮未取得」并说明原因；通路受限或无覆盖的平台直接写「未覆盖」（例如 Reddit 当前无通路，报告里必须明确写明「Reddit 未覆盖」，严禁写成「查过没有」或尝试伪造 UA/代理/cookie 绕过）。
-7. **多源交叉验证**：社交与职场负面评价须多平台交叉印证；单一来源不足以下定论<!-- DALTON_CAP:researchdata_bridge -->；`researchdata` 返回 `ok: false` 时按 `hint` 调整重试，仍失败则如实标注未取得<!-- /DALTON_CAP -->。
-
+<!-- DALTON_CAP:batch4_connectors -->7. **多源交叉验证**：社交与职场负面评价须多平台交叉印证；单一来源不足以下定论<!-- DALTON_CAP:community_sources -->；连接器返回 `ok: false` 时按 `hint` 调整重试，仍失败则如实标注未取得<!-- /DALTON_CAP -->。
+<!-- DALTON_CAP_ELSE -->7. **多源交叉验证**：社交与职场负面评价须多平台交叉印证；单一来源不足以下定论<!-- DALTON_CAP:researchdata_bridge -->；`researchdata` 返回 `ok: false` 时按 `hint` 调整重试，仍失败则如实标注未取得<!-- /DALTON_CAP -->。
+<!-- /DALTON_CAP -->
 ---
 
 ## 四个维度的取数与核查要点
@@ -28,7 +29,92 @@ description: "四维做空风险初筛：核查会计红旗 10 项、高管薪�
 ### 维度 1：会计红旗分析（10 项必查）
 
 - **数据源**：美国本土公司读最新 `10-K`（近 2 期）+ `10-Q`（近 3 期）；外国私人发行人（如 BABA、PDD、JD、TCOM、BIDU）读 `20-F` + `6-K`。
+<!-- DALTON_CAP:batch4_connectors -->- **Dalton 取数调用**：
+
+```python
+# 1. 检索监管申报列表（美股本土 10-K/10-Q；外国发行人改传 forms="20-F,6-K"）
+dalton_sec.list_filings(ticker="{TICKER}", forms="10-K,10-Q", limit=10)
+
+# 2. 结构化三表、财务比率与 XBRL 事实
+dalton_sec.get_company_facts(ticker="{TICKER}")
+dalton_sec.get_financials(ticker="{TICKER}", form="10-K", limit=5, statement="all")
+dalton_sec.get_ratios(ticker="{TICKER}")
+
+# 3. 分 Item 读取正文（10-K Item 7 MD&A / Item 8 附注；10-Q Part I Item 2）
+dalton_sec.read_filing_item(ticker="{TICKER}", form="10-K", item="7", max_chars=40000)
+dalton_sec.read_filing_item(ticker="{TICKER}", form="10-Q", item="2", max_chars=40000)
+
+# 4. 全文关键词定位（收入确认、资本化、关联方、审计师等）
+dalton_sec.search_filing_text(ticker="{TICKER}", form="10-K", query="revenue recognition")
+dalton_sec.search_filing_text(ticker="{TICKER}", form="10-K", query="capitalized")
+
+# 5. 自然语言事实检索
+dalton_sec.search_smart_facts(ticker="{TICKER}", query="contract assets and contract liabilities", limit=10)
+```
+
+- **10 项必查清单**（完整细则见 [`references/four-dimensions.md`](references/four-dimensions.md)）：
+  1. 收入确认政策（激进确认、YoY 变更、合同资产 vs 合同负债剪刀差）
+  2. 一次性 / 非经常性收益（占税前利润比例、是否掩盖主业恶化）
+  3. 资本化 vs 费用化（研发/内部软件资本化比例、折旧摊销年限延长）
+  4. 应收账款质量（DSO 趋势 vs 收入增速、坏账准备比例、关联方应收）
+  5. 存货质量（DIO 趋势、存货减值、原材料/在制品/成品结构）
+  6. **现金流与利润质差**：不重复重写公式，**直接调用 `.agents/skills/dalton-financial-lenses/SKILL.md` 的盈利质量脚本 `earnings_quality.py`** 计算 Sloan 应计比率、`CFO / NI` 比率与现金转换周期 `CCC`，并结合财务附注核查 CFO 与净利润主要差异项及 SBC 加回后的真实盈利。
+  7. 自由裁量假设（商誉减值 DCF 假设、长期资产减值触发、Level 3 公允价值资产占比）
+  8. 表外项目（租赁义务、VIE、担保/承诺/或有负债、非合并合营/联营）
+  9. **偿债能力与现金流健康度**：不重复重写公式，**净现金/净负债双口径与“大存大贷”检查直接参照 `.agents/skills/dalton-financial-lenses/SKILL.md` 的 `netcash.py`**（Definition A/B、营运资本、其他应收/应付 >20% 预警），再补充 `Net Debt / EBITDA`、FCF 趋势、FCF Yield、Interest Coverage（EBIT / Interest Expense）与 Debt Maturity Profile（近 1–2 年到期债务）。
+  10. 边际变化（近 2–3 期趋势、会计政策/估计突然变更、审计师更换或保留意见）
+
+### 维度 2：高管薪酬与激励分析（`DEF 14A` / 外国发行人 `20-F Item 6.B`）
+
+- **数据源**：最新 Proxy Statement（`DEF 14A`）；**外国私人发行人无 `DEF 14A` 时改查 `20-F` 的 `Item 6.B`（Compensation）**。`DEF 14A` 篇幅较长时先用 `search-text` 定位 CD&A 与 Summary Compensation Table，禁止用 `WebFetch` 猜 SEC URL。
 - **Dalton 取数调用**：
+
+```python
+dalton_sec.list_filings(ticker="{TICKER}", forms="DEF 14A", limit=2)
+dalton_sec.search_filing_text(ticker="{TICKER}", form="DEF 14A", query="Summary Compensation Table")
+dalton_sec.search_filing_text(ticker="{TICKER}", form="DEF 14A", query="threshold")
+# 外国发行人无 DEF 14A 时读 20-F（先取完整 Item 6，再在正文内定位 6.B Compensation 小节）：
+dalton_sec.read_filing_item(ticker="{TICKER}", form="20-F", item="6", max_chars=40000)
+```
+
+- **必查内容**：CEO/CFO 总薪酬结构及比例；短期/长期激励挂钩的**全部财务与经营 KPI、权重、考核周期、threshold / target / maximum 门槛及对应 payout 倍数、peer group 与 Non-GAAP 调整项具体定义**（不可概括）；红旗信号（过度挂钩收入、大额 discretionary bonus、宽泛 Non-GAAP、绝对股价替代相对 TSR、加速 vesting / golden parachute）；过去 3 年 realized pay 与股价对齐度及 Say-on-Pay 投票结果（详情见 [`references/four-dimensions.md`](references/four-dimensions.md)）。
+
+### 维度 3：管理层与董事会变动（过去 2 年）
+
+- **数据源**：最近 2 份 Proxy Statement 董事/高管名单对比 + `8-K`（重点 Item 5.02）+ 两年新闻检索。
+- **Dalton 取数调用**：
+
+```python
+dalton_sec.list_eight_k_events(ticker="{TICKER}", limit=20)
+dalton_sec.list_filings(ticker="{TICKER}", forms="8-K", limit=20)
+web_search(query='"{COMPANY}" executive departure OR "CFO change" OR "board change"', start_date="<YYYY-MM-DD(两年前)>", end_date="<YYYY-MM-DD(今天)>")
+```
+
+- **必查内容**：高管离任/新任清单（CFO、Chief Accounting Officer / Controller 变更为重大红旗）；董事会独立董事比例、审计委员会变更、激进投资人（activist investor）进入董事会；离职理由模式（如模糊的 "spend more time with family"、短期密集离职、新任高管集中来自同一关联背景）。
+
+### 维度 4：社交媒体、员工、产品口碑与专家信号
+
+<!-- DALTON_CAP:community_sources -->- **数据源与 Dalton 路由（付费源默认关闭，不绕过未覆盖平台）**：
+
+| 来源 | Dalton 调用 | 关键规则 |
+|---|---|---|
+| Blind（免费） | `dalton_community.employee(operation="blind", company="{COMPANY}", pages=2)`<br>`dalton_community.employee(operation="summary", company="{COMPANY}", pages=40)` | Blind 第 31 条起正文为锁死占位文本（`body_locked: true`），只信评分与前 30 条；附原帖/聚合来源 URL |
+| Indeed / Glassdoor（付费） | **默认不开启** | 仅当用户明确要求时才可传 `allow_paid=True` 调用 `operation="indeed"` 或 `operation="glassdoor"`；否则可先用 `web_search` 查公开可见评分与公司主页 URL |
+| X / Twitter | `dalton_community.x_timeline(operation="search", query='"{COMPANY}" (fraud OR short OR "red flag")', since="<两年前>", until="<今天>", count=25)`<br>辅以 `web_search(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前>", end_date="<今天>")` | 按原帖 status URL 去重，记录发布时间；不依赖 `last30days` 替代 X 检索 |
+| 投资者社区（StockTwits / HN / YouTube / 新闻） | `dalton_community.last30days(operation="search", query="{COMPANY} {TICKER}", days=30, quick=True)` | 仅作近 30 天社区情绪与焦点证据 |
+| Reddit | **当前无通路** | 报告中**必须明写「Reddit 未覆盖」**，严禁伪造 UA/代理/cookie/RSS |
+| 新闻 / 监管 / 诉讼 / 做空报告 | `web_search(query='"{COMPANY}" ("SEC investigation" OR restatement OR whistleblower OR "auditor resigned" OR "short report")', start_date="<两年前>", end_date="<今天>")`<br>需要读报告或公告全文时调用 `WebFetch(url="<具体URL>", prompt="提取核心指控、诉讼进展或薪酬评价")` | 必须核对结果发布日期；所有 URL 均须来自搜索或工具返回 |
+<!-- DALTON_CAP:guidepoint -->| Guidepoint 专家访谈 | `dalton_guidepoint.search_library(query="{COMPANY} competitive position customer churn management execution", limit=8, params={"keywords": ["{TICKER}"]})` | 重点查客户流失/砍单、渠道压货、管理层与财务文化、份额变化；verbatim 引文 ≤20 词并附 `source_attribution.markdown`；无结果时放宽到行业/竞品查 1 次，仍无则写「Guidepoint 无覆盖」 |<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->- **数据源与检索方式（不绕过未覆盖平台）**：
+
+| 来源 | 检索调用 | 关键规则 |
+|---|---|---|
+| 员工口碑（Blind / Glassdoor / PayScale / Levels.fyi / WARN） | `web_search(query='"{COMPANY}" (Blind OR Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs)', start_date="<两年前>", end_date="<今天>")`<br>需要读公开页面时调用 `WebFetch` | 记录公开可见评分、裁员记录与高频投诉词，每条附来源 URL |
+| X / Twitter | `x_search(query='"{COMPANY}" (fraud OR short OR "red flag")', from_date="<两年前>", to_date="<今天>")`<br>辅以 `web_search(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前>", end_date="<今天>")` | 按原帖 status URL 去重，记录发布时间 |
+| 投资者社区（StockTwits / HN / YouTube / 垂直论坛） | `web_search(query='"{COMPANY}" "{TICKER}" (StockTwits OR "Hacker News" OR "short thesis")', start_date="<近30天>", end_date="<今天>")` | 仅作近 30 天社区情绪与焦点证据 |
+| Reddit | **当前无通路** | 报告中**必须明写「Reddit 未覆盖」**，严禁伪造 UA/代理/cookie/RSS |
+| 新闻 / 监管 / 诉讼 / 做空报告 | `web_search(query='"{COMPANY}" ("SEC investigation" OR restatement OR whistleblower OR "auditor resigned" OR "short report")', start_date="<两年前>", end_date="<今天>")`<br>需要读报告或公告全文时调用 `WebFetch(url="<具体URL>", prompt="提取核心指控、诉讼进展或薪酬评价")` | 必须核对结果发布日期；所有 URL 均须来自搜索或工具返回 |
+| 产业链与一线公开访谈 | `web_search(query='"{COMPANY}" (customer churn OR channel inventory OR former executive interview OR supply chain)', start_date="<两年前>", end_date="<今天>")` + `WebFetch` | 重点查客户流失/砍单、渠道压货、管理层与财务文化、份额变化；每条附来源 URL，无结果则写「公开一线访谈无覆盖」 |<!-- /DALTON_CAP -->
+<!-- DALTON_CAP_ELSE -->- **Dalton 取数调用**：
 
 <!-- DALTON_CAP:researchdata_bridge -->```python
 # 1. 检索监管申报列表（美股本土 10-K/10-Q；外国发行人改传 form="20-F" / form="6-K"）
@@ -126,7 +212,7 @@ web_search(query='"{COMPANY}" executive departure OR "CFO change" OR "board chan
 | Reddit | **当前无通路** | 报告中**必须明写「Reddit 未覆盖」**，严禁伪造 UA/代理/cookie/RSS |
 | 新闻 / 监管 / 诉讼 / 做空报告 | `web_search(query='"{COMPANY}" ("SEC investigation" OR restatement OR whistleblower OR "auditor resigned" OR "short report")', start_date="<两年前>", end_date="<今天>")`<br>需要读报告或公告全文时调用 `WebFetch(url="<具体URL>", prompt="提取核心指控、诉讼进展或薪酬评价")` | 必须核对结果发布日期；所有 URL 均须来自搜索或工具返回 |
 | 产业链与一线公开访谈 | `web_search(query='"{COMPANY}" (customer churn OR channel inventory OR former executive interview OR supply chain)', start_date="<两年前>", end_date="<今天>")` + `WebFetch` | 重点查客户流失/砍单、渠道压货、管理层与财务文化、份额变化；每条附来源 URL，无结果则写「公开一线访谈无覆盖」 |<!-- /DALTON_CAP -->
-
+<!-- /DALTON_CAP -->
 ---
 
 ## 做空数据（Short Interest & Short Volume）

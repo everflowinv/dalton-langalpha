@@ -42,14 +42,16 @@ _KWARG_NAME_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)")
 
 
 def _is_mcp_tool_decorator(dec: ast.expr) -> bool:
-    """Return True if AST decorator node is `@mcp.tool()` or `@mcp.tool`."""
+    """Return True if AST decorator node is `@mcp.tool()`, `@mcp.tool`, or `@_extended_sec_tool()`."""
     target = dec.func if isinstance(dec, ast.Call) else dec
-    return (
+    if (
         isinstance(target, ast.Attribute)
         and isinstance(target.value, ast.Name)
         and target.value.id == "mcp"
         and target.attr == "tool"
-    )
+    ):
+        return True
+    return isinstance(target, ast.Name) and target.id == "_extended_sec_tool"
 
 
 def _collect_sec_mcp_functions() -> tuple[dict[str, set[str]], set[str]]:
@@ -178,7 +180,7 @@ def build_tool_signature_registry() -> dict[str, set[str]]:
         registry[f"researchdata.{tool_short}"] = set(params)
         registry[tool_short] = set(params)
 
-    # 7. Six Batch 3b split research connectors from their real MCP `list_tools()` schemas.
+    # 7. Batch 3b & Batch 4 split research connectors from their real MCP `list_tools()` schemas.
     from src.dalton.capabilities import CapabilityId
     from src.dalton.research_host.federated import FederatedResearchConnector
     from src.dalton.research_host.connector_registry import ConnectorRegistry
@@ -187,8 +189,14 @@ def build_tool_signature_registry() -> dict[str, set[str]]:
     host_connectors_dir = REPO_ROOT / "scripts" / "dalton" / "research_runtime" / "host_connectors"
     if str(host_connectors_dir) not in sys.path:
         sys.path.insert(0, str(host_connectors_dir))
+    import alphaengine as ae_connector_mod
+    import cnhk as cnhk_connector_mod
+    import community as community_connector_mod
+    import estimates as estimates_connector_mod
     import guidepoint as gp_connector_mod
     import library_connectors as lib_connectors_mod
+    import market_regime as mr_connector_mod
+    import office as office_connector_mod
 
     all_caps = frozenset(CapabilityId)
     split_connectors: list[tuple[str, list[dict[str, Any]]]] = [
@@ -203,6 +211,16 @@ def build_tool_signature_registry() -> dict[str, set[str]]:
                 ConnectorRegistry(), object.__new__(OpenWikiStore)
             ).list_tools(active_caps=all_caps),
         ),
+        ("dalton_alphaengine", object.__new__(ae_connector_mod.AlphaEngineConnector).list_tools()),
+        ("dalton_office", object.__new__(office_connector_mod.OfficeConnector).list_tools()),
+        ("dalton_estimates", object.__new__(estimates_connector_mod.EstimatesConnector).list_tools()),
+        ("dalton_cnhk", object.__new__(cnhk_connector_mod.CnHkConnector).list_tools()),
+        (
+            "dalton_market_regime",
+            object.__new__(mr_connector_mod.MarketRegimeConnector).list_tools(),
+        ),
+        ("dalton_community", object.__new__(community_connector_mod.CommunityConnector).list_tools()),
+        ("dalton_discord_history", [rb._DISCORD_ONLY_STATIC_TOOL]),
     ]
     for server_name, tool_specs in split_connectors:
         for spec in tool_specs:

@@ -13,9 +13,11 @@ AlphaEngine 新文档先看摘要。只挑带新数字的，最多 2 篇读全�
 ### 第 4 条（SEC 新公告）
 
 - 重点核查 `8-K` 与 `99.1` 附件。
-- `8-K` 先看条目号（item），`finance(route="sec", operation="eight-k", ticker="SPCX", limit=2)`。
+<!-- DALTON_CAP:batch4_connectors -->- `8-K` 先看条目号（item），`dalton_sec.list_eight_k_events(ticker="SPCX", limit=2)`。
+- 用 `dalton_sec.get_filing_attachments(ticker="SPCX", form="8-K")` 列出最新一份的附件，再读 `99.1` 新闻稿，提取收入、盈利、算力、资本开支与估值/融资条款。
+<!-- DALTON_CAP_ELSE -->- `8-K` 先看条目号（item），`finance(route="sec", operation="eight-k", ticker="SPCX", limit=2)`。
 - 用 `finance(route="sec", operation="attachments", ticker="SPCX", form="8-K")` 列出最新一份的附件，再读 `99.1` 新闻稿，提取收入、盈利、算力、资本开支与估值/融资条款。
-
+<!-- /DALTON_CAP -->
 ### 第 7 条（专家访谈）
 
 专家访谈和管理层交流按已确认的合规范围使用。写法注明日期和自述身份，并说明与公司披露、第三方数据、其他专家是对得上还是有冲突。有新披露出来后，把专家关于发射频率、Starlink 增速、算力投入与资本开支的说法逐条核对，更新「专家来源可靠性」。

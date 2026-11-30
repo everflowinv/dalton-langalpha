@@ -1698,12 +1698,7 @@ def is_mcp_server_enabled_by_capability(
     ):
         return False
     if cleaned == "dalton_discord_history":
-        if cutover_state is ConnectorCutoverState.CORE_SPLIT_PUBLIC:
-            if not is_discord_history_connector_url_valid(
-                profile=DeploymentProfile.CORE, environ=environ
-            ):
-                return False
-        elif cutover_state in (
+        if cutover_state in (
             ConnectorCutoverState.B4_FORWARDING,
             ConnectorCutoverState.B4_DISCORD_ONLY,
         ):
@@ -1763,12 +1758,7 @@ def is_bundled_plugin_enabled_by_capability(
     ):
         return False
     if normalized == "dalton-discord-history":
-        if cutover_state is ConnectorCutoverState.CORE_SPLIT_PUBLIC:
-            if not is_discord_history_connector_url_valid(
-                profile=DeploymentProfile.CORE, environ=environ
-            ):
-                return False
-        elif cutover_state in (
+        if cutover_state in (
             ConnectorCutoverState.B4_FORWARDING,
             ConnectorCutoverState.B4_DISCORD_ONLY,
         ):

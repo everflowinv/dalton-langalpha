@@ -88,9 +88,40 @@ def now_hk() -> datetime:
     return datetime.now(HONG_KONG)
 
 
+def _load_connector_transport() -> Any | None:
+    import importlib.util
+
+    helper_path = (
+        Path(__file__).resolve().parents[2]
+        / "dalton-conventions"
+        / "scripts"
+        / "connector_transport.py"
+    )
+    if not helper_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_dalton_connector_transport_wiki", helper_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def call_research(**arguments: Any) -> dict[str, Any]:
-    """Call ``research`` from the sandbox researchdata tool and return an object."""
-    from tools.researchdata import research
+    """Call ``dalton_discord_history.research`` (dedicated transition connector), falling back via ``connector_transport`` in ``b3b_steady``."""
+    try:
+        from tools.dalton_discord_history import research  # type: ignore[import-not-found]
+    except ImportError:
+        ct = _load_connector_transport()
+        if ct is not None and hasattr(ct, "call_discord_history"):
+            op = str(arguments.get("operation") or "list_messages")
+            call_args = {k: v for k, v in arguments.items() if k not in ("route", "operation")}
+            wrapped = ct.call_discord_history(call_args, operation=op)
+            if isinstance(wrapped, dict) and isinstance(wrapped.get("data"), dict):
+                return wrapped["data"]
+            if isinstance(wrapped, dict):
+                return wrapped
+        raise
 
     result = research(**arguments)
     if isinstance(result, str):

@@ -352,18 +352,18 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     baseline_total = sum(len(inv[c]) for c in categories)
     assert baseline_total == 460, f"Expected 460 baseline env keys across A/B/C/D, got {baseline_total}"
 
-    # §1.7 incremental ledger: 27 standalone A6 (+7 pg incremental backup/restore, lane 141) + 149 ops C3 (+1 DALTON_PG_BASEBACKUP_DETAIL_LOG + 7 export_ops_status.py keys, lane 141) + 41 src/plugin additions = 217
+    # §1.7 incremental ledger: 27 standalone A6 (+7 pg incremental backup/restore, lane 141) + 149 ops C3 (+1 DALTON_PG_BASEBACKUP_DETAIL_LOG + 7 export_ops_status.py keys, lane 141) + 8 batch-4 cutover/rollback keys (lane 119) + 41 src/plugin additions = 225
     assert len(inv["1_7_2_a6"]) == 27, f"Expected 27 §1.7.2 A6 keys, got {len(inv['1_7_2_a6'])}"
-    assert len(inv["1_7_2_c3"]) == 149, f"Expected 149 §1.7.2 C3 keys, got {len(inv['1_7_2_c3'])}"
+    assert len(inv["1_7_2_c3"]) == 157, f"Expected 157 §1.7.2 C3 keys, got {len(inv['1_7_2_c3'])}"
     assert len(inv["1_7_3"]) == 41, f"Expected 41 §1.7.3 src/plugin keys, got {len(inv['1_7_3'])}"
     assert inv["1_7_2_a6"] & inv["1_7_2_c3"] == set()
     assert (inv["1_7_2_a6"] | inv["1_7_2_c3"]) & inv["1_7_3"] == set()
-    assert len(inv["1_7"]) == 217, f"Expected 217 §1.7 archived keys, got {len(inv['1_7'])}"
+    assert len(inv["1_7"]) == 225, f"Expected 225 §1.7 archived keys, got {len(inv['1_7'])}"
 
     baseline_all = inv["A"] | inv["B"] | inv["C"] | inv["D"]
     overlap_17 = baseline_all & inv["1_7"]
     assert overlap_17 == set(), f"§1.7 overlaps §1.2-§1.5 baseline: {sorted(overlap_17)}"
-    assert len(baseline_all | inv["1_7"]) == 677
+    assert len(baseline_all | inv["1_7"]) == 685
 
     b1_catalog_names = {spec.name for spec in BATCH1_FIELD_SPECS}
     assert len(b1_catalog_names) == 6

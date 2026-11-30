@@ -1965,7 +1965,7 @@ def test_guidepoint_ownership_pinned_before_restart_and_fails_closed_when_unconf
         }
     )
 
-    # Case 1: corrupt handoff-journal.json on production checkout -> aborts BEFORE drain or kickstart
+    # Case 1a: corrupt handoff-journal.json -> fails closed at startup cutover guard BEFORE drain/kickstart
     c1 = tmp_path / "corrupt_before_restart"
     c1.mkdir()
     ctx1 = _setup_bridge_deploy_env(
@@ -1976,11 +1976,29 @@ def test_guidepoint_ownership_pinned_before_restart_and_fails_closed_when_unconf
     )
     res1 = _run_deploy(ctx1, c1, args=["--bridge"])
     assert res1.returncode != 0
-    assert "cannot confirm expected Guidepoint ownership before restarting research-host" in res1.stderr
-    events1 = Path(ctx1["events_trace"]).read_text().splitlines()
-    assert not any("drain" in e for e in events1), f"Should not drain when ownership unconfirmable: {events1}"
+    assert "handoff-journal.json unreadable" in res1.stderr
+    events1_path = Path(ctx1["events_trace"])
+    events1 = events1_path.read_text().splitlines() if events1_path.exists() else []
+    assert not any("drain" in e for e in events1), f"Should not drain when journal corrupt: {events1}"
     assert not any("kickstart:research-host" in e for e in events1), f"Should not kickstart: {events1}"
     assert not any(e.startswith("docker:restart") for e in events1)
+
+    # Case 1b: missing handoff-journal.json on production checkout -> aborts in Guidepoint ownership pin BEFORE drain or kickstart
+    c1b = tmp_path / "missing_before_restart"
+    c1b.mkdir()
+    ctx1b = _setup_bridge_deploy_env(
+        c1b,
+        research_host_loaded=True,
+        create_host_connectors_dir=True,
+        handoff_target_owner=None,
+    )
+    res1b = _run_deploy(ctx1b, c1b, args=["--bridge"])
+    assert res1b.returncode != 0
+    assert "cannot confirm expected Guidepoint ownership before restarting research-host" in res1b.stderr
+    events1b = Path(ctx1b["events_trace"]).read_text().splitlines()
+    assert not any("drain" in e for e in events1b), f"Should not drain when ownership unconfirmable: {events1b}"
+    assert not any("kickstart:research-host" in e for e in events1b), f"Should not kickstart: {events1b}"
+    assert not any(e.startswith("docker:restart") for e in events1b)
 
     # Case 2: journal confirmed as research_host_8951 before restart, vanishes during forward kickstart
     c2 = tmp_path / "vanish_on_forward"

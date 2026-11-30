@@ -95,7 +95,14 @@ def _load_script_module(name: str, path: Path) -> Any:
 
 def _clean_cap_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for k in list(os.environ):
-        if k.startswith(("DALTON_", "APP_ENV", "PYTHON_DOTENV", "GUIDEPOINT_")):
+        if k.startswith(("DALTON_", "APP_ENV", "PYTHON_DOTENV", "GUIDEPOINT_")) or k in (
+            "http_proxy",
+            "https_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+        ):
             monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "0")
 
