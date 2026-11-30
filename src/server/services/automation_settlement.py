@@ -174,8 +174,10 @@ async def settle(
     release_pre_start_signals: bool = False,
     # DALTON-HOOK(coverage-units): allow caller to narrow/specify source statuses without relaxing policy defaults
     from_statuses: Optional[tuple[ExecutionStatus, ...]] = None,
-    # DALTON-HOOK(dalton-notify): honor persisted one-shot schedule action during rollback recovery
+    # DALTON-HOOK(dalton-notify): honor persisted one-shot schedule action during rollback recovery and re-read pending_settlement under FOR UPDATE
     schedule_override: Optional[exec_db.ScheduleAction] = None,
+    prefer_pending_settlement: bool = False,
+    settled_outcome_out: Optional[list[Outcome]] = None,
     # DALTON-HOOK(automation-capacity-retry): in-lock capacity guards, capacity-pending skip, in-tx thread reset, and durable failure notification
     expected_wait_reason: Optional[str] = None,
     expected_claim_token: Any = exec_db.UNSET_CLAIM_TOKEN,
@@ -321,6 +323,93 @@ async def settle(
     if allow_capacity_pending:
         extra_settle_kwargs["allow_capacity_pending"] = True
 
+    # DALTON-HOOK(dalton-notify): under FOR UPDATE, re-read pending_settlement on run-less recovery/abandoned/timeout settlements
+    from src.dalton.settings import is_failure_notice_enabled
+
+    if (
+        is_failure_notice_enabled()
+        and run_id is None
+        and (prefer_pending_settlement or outcome in (Outcome.INTERRUPTED, Outcome.TIMEOUT))
+    ):
+        async def _resolve_pending_in_lock(
+            locked_prior: Dict[str, Any],
+        ) -> Optional[Dict[str, Any]]:
+            nonlocal outcome, policy, error, excerpt, thread_id, workspace_id
+            nonlocal release_pre_start_signals, delivery, skip_reason
+            from src.dalton.notify.failure_receipts import read_pending_settlement
+
+            pending = read_pending_settlement(
+                {"automation_execution_id": execution_id, **locked_prior}
+            )
+            if pending is None:
+                return None
+            pending_outcome = ledger_outcome(None, pending_settlement=pending)
+            if pending_outcome is None:
+                return None
+            owner = str(automation.get("user_id") or "")
+            pending_outcome = await _as_suspended(pending_outcome, owner)
+            pending_policy = POLICIES[pending_outcome]
+            eff_error = (
+                str(pending["error"])
+                if pending.get("error") is not None
+                else pending_policy.error
+            )
+            eff_excerpt = (
+                str(pending["excerpt"])
+                if pending.get("excerpt") is not None
+                else excerpt
+            )
+            eff_thread_id = thread_id or (
+                str(pending["thread_id"]) if pending.get("thread_id") else None
+            )
+            eff_workspace_id = workspace_id or (
+                str(pending["workspace_id"]) if pending.get("workspace_id") else None
+            )
+            eff_release_signals = bool(
+                release_pre_start_signals
+                or pending.get("release_pre_start_signals") is True
+            )
+            eff_delivery = delivery or automation_delivery.read_stamp(
+                locked_prior.get("delivery"), execution_id
+            )
+            saved_sched = pending.get("schedule_action")
+            if (
+                isinstance(saved_sched, str)
+                and saved_sched in exec_db._SCHEDULE_SQL
+                and pending_outcome is not Outcome.SUSPENDED
+            ):
+                eff_schedule: Optional[exec_db.ScheduleAction] = saved_sched  # type: ignore[assignment]
+            else:
+                eff_schedule = schedule_action(
+                    pending_policy,
+                    automation,
+                    outcome=pending_outcome,
+                    excerpt=eff_excerpt,
+                )
+            outcome = pending_outcome
+            policy = pending_policy
+            error = eff_error
+            excerpt = eff_excerpt
+            thread_id = eff_thread_id
+            workspace_id = eff_workspace_id
+            release_pre_start_signals = eff_release_signals
+            delivery = eff_delivery
+            skip_reason = pending_policy.skip_reason
+            return {
+                "to": pending_policy.status,
+                "strike": pending_policy.strike,
+                "schedule": eff_schedule,
+                "fields": {
+                    "conversation_thread_id": eff_thread_id,
+                    "result_excerpt": eff_excerpt,
+                    "error_message": eff_error,
+                    "skip_reason": pending_policy.skip_reason,
+                    "failure_reason": pending_policy.failure_reason,
+                },
+            }
+
+        extra_settle_kwargs["resolve_pending_in_lock"] = _resolve_pending_in_lock
+
     row = await exec_db.settle_execution(
         execution_id,
         automation_id=str(automation["automation_id"]),
@@ -350,7 +439,9 @@ async def settle(
             f"execution_id={execution_id} was already settled or moved on"
         )
         return False
-    # DALTON-HOOK(dalton-notify): drop any process-local unpersisted pending_settlement after commit
+    # DALTON-HOOK(dalton-notify): record actual committed outcome and remove spooled pending_settlement after commit
+    if settled_outcome_out is not None:
+        settled_outcome_out.append(outcome)
     from src.dalton.notify.failure_receipts import clear_unpersisted_pending_settlement
 
     clear_unpersisted_pending_settlement(execution_id)
@@ -1075,6 +1166,14 @@ async def settle_by_run(
         settle_kwargs["check_run_state_in_lock"] = check_run_state_in_lock
     if reset_prestart_thread_status:
         settle_kwargs["reset_prestart_thread_status"] = True
+    # DALTON-HOOK(dalton-notify): re-check pending_settlement inside FOR UPDATE on run-less recovery settlements
+    settled_outcomes: list[Outcome] = []
+    if run is None and run_id is None:
+        from src.dalton.settings import is_failure_notice_enabled
+
+        if is_failure_notice_enabled():
+            settle_kwargs["prefer_pending_settlement"] = True
+            settle_kwargs["settled_outcome_out"] = settled_outcomes
     settled = await settle(
         automation, execution_id, outcome,
         thread_id=thread_id, run_id=run_id, workspace_id=workspace_id,
@@ -1082,7 +1181,9 @@ async def settle_by_run(
         delivery=delivery, final_text=final_text,
         **settle_kwargs,
     )
-    return outcome if settled else None
+    if not settled:
+        return None
+    return settled_outcomes[-1] if settled_outcomes else outcome
 
 
 # --- DALTON-HOOK(automation-continuation-identity): unified background hold, timeout, and race-safe settlement ---
@@ -1100,6 +1201,8 @@ async def _settle_timeout_for_run(
     exec_row: Optional[Mapping[str, Any]] = None,
     # DALTON-HOOK(automation-capacity-retry): allow run-less timeout settlement to reset pre-START thread status in-tx
     reset_prestart_thread_status: bool = False,
+    # DALTON-HOOK(dalton-notify): surface actual committed outcome when pending_settlement overrides timeout inside row lock
+    settled_outcome_out: Optional[list[Outcome]] = None,
 ) -> bool:
     """Settle a stalled execution with no live turn that exceeded its timeout cap."""
     if run is None and run_id:
@@ -1116,6 +1219,13 @@ async def _settle_timeout_for_run(
         settle_kwargs["expected_run_id"] = expected_run_id
     if reset_prestart_thread_status:
         settle_kwargs["reset_prestart_thread_status"] = True
+    if run is None and run_id is None:
+        from src.dalton.settings import is_failure_notice_enabled
+
+        if is_failure_notice_enabled():
+            settle_kwargs["prefer_pending_settlement"] = True
+            if settled_outcome_out is not None:
+                settle_kwargs["settled_outcome_out"] = settled_outcome_out
     return await settle(
         automation,
         execution_id,
@@ -1237,6 +1347,7 @@ async def _resolve_execution_settlement(
             reset_prestart_thread_status=reset_prestart_thread_status,
         )
     if timed_out:
+        timeout_outcomes: list[Outcome] = []
         settled = await _settle_timeout_for_run(
             automation,
             execution_id,
@@ -1248,8 +1359,11 @@ async def _resolve_execution_settlement(
             expected_run_id=expected_run_id,
             exec_row=exec_row,
             reset_prestart_thread_status=reset_prestart_thread_status,
+            settled_outcome_out=timeout_outcomes,
         )
-        return Outcome.TIMEOUT if settled else None
+        if not settled:
+            return None
+        return timeout_outcomes[-1] if timeout_outcomes else Outcome.TIMEOUT
     return await settle_by_run(
         automation,
         execution_id,
@@ -1283,9 +1397,16 @@ async def settle_abandoned(
     workspace_id = row.get("workspace_id") or automation.get("workspace_id")
     if row["status"] == "waiting":
         # DALTON-HOOK(automation-capacity-retry): reset pre-START thread status in-tx for run-less abandoned waiting rows
+        # DALTON-HOOK(dalton-notify): check pending_settlement inside FOR UPDATE before skipping a waiting row
         waiting_kwargs: Dict[str, Any] = {}
+        waiting_outcomes: list[Outcome] = []
         if run_id is None:
             waiting_kwargs["reset_prestart_thread_status"] = True
+            from src.dalton.settings import is_failure_notice_enabled
+
+            if is_failure_notice_enabled():
+                waiting_kwargs["prefer_pending_settlement"] = True
+                waiting_kwargs["settled_outcome_out"] = waiting_outcomes
         settled = await settle(
             automation, execution_id, Outcome.SKIPPED,
             thread_id=thread_id, run_id=run_id, workspace_id=workspace_id,
@@ -1293,7 +1414,9 @@ async def settle_abandoned(
             expected_run_id=run_id,
             **waiting_kwargs,
         )
-        return Outcome.SKIPPED if settled else None
+        if not settled:
+            return None
+        return waiting_outcomes[-1] if waiting_outcomes else Outcome.SKIPPED
     run = await exec_db.get_settling_run(run_id) if run_id else None
     return await _resolve_execution_settlement(
         automation,

@@ -819,8 +819,8 @@ def _bounded_text(text: str, *, max_chars: int) -> str:
 def _deduplicate_leading_notice(
     notice: str, existing: str | None, *, max_chars: int | None = None
 ) -> str | None:
-    """Return the subset of *notice* lines not already present at the start of *existing*,
-    or ``None`` when *existing* already starts with the entire notice (or its truncated form)."""
+    """Return *notice* unless *existing* already begins with the full notice
+    (or its truncated form when *max_chars* is set)."""
     stripped_notice = notice.strip()
     if not stripped_notice:
         return None
@@ -835,19 +835,6 @@ def _deduplicate_leading_notice(
         truncated = stripped_notice[: max_chars - 1].rstrip() + "…"
         if stripped_existing == truncated:
             return None
-    notice_lines = [ln.strip() for ln in stripped_notice.splitlines() if ln.strip()]
-    existing_lines = [ln.strip() for ln in stripped_existing.splitlines() if ln.strip()]
-    if len(notice_lines) > 1 and existing_lines:
-        notice_set = set(notice_lines)
-        leading_seen: set[str] = set()
-        for line in existing_lines:
-            if line in notice_set:
-                leading_seen.add(line)
-            else:
-                break
-        if leading_seen:
-            missing = [ln for ln in notice_lines if ln not in leading_seen]
-            return "\n".join(missing) if missing else None
     return stripped_notice
 
 

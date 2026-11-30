@@ -941,6 +941,66 @@ async def test_internal_llm_complete_switch_off_and_on_whitelist_structured_only
 
     # B) Switch ON + plain 429 / free-form "billing" text -> NO fallback
     monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
+    journal_rows: dict[str, dict[str, Any]] = {}
+
+    async def _fake_claim_journal(**kwargs: Any) -> tuple[str, dict[str, Any]]:
+        inv_id = str(kwargs["invocation_id"])
+        existing = journal_rows.get(inv_id)
+        if existing and existing["state"] == "done":
+            return "done", dict(existing)
+        if existing and existing["state"] == "pending":
+            return "in_flight", dict(existing)
+        attempt = int(existing["attempt"]) + 1 if existing else 1
+        row = {
+            "invocation_id": inv_id,
+            "model_key": kwargs["model_key"],
+            "provider": kwargs.get("provider"),
+            "billing_type": kwargs.get("billing_type") or "oauth",
+            "request_hash": kwargs["request_hash"],
+            "state": "pending",
+            "attempt": attempt,
+            "response": None,
+            "usage": {},
+        }
+        journal_rows[inv_id] = row
+        return "claimed", dict(row)
+
+    async def _fake_done_journal(inv_id: str, **kwargs: Any) -> dict[str, Any]:
+        row = journal_rows[inv_id]
+        row["state"] = "done"
+        row["response"] = kwargs.get("response")
+        if kwargs.get("model_key"):
+            row["model_key"] = kwargs["model_key"]
+        return dict(row)
+
+    async def _fake_fail_journal(inv_id: str, **kwargs: Any) -> dict[str, Any]:
+        row = journal_rows[inv_id]
+        row["state"] = kwargs.get("state", "failed")
+        row["error_kind"] = kwargs.get("error_kind")
+        if kwargs.get("model_key"):
+            row["model_key"] = kwargs["model_key"]
+        return dict(row)
+
+    monkeypatch.setattr(
+        complete_mod,
+        "claim_journal_invocation",
+        create_autospec(complete_mod.claim_journal_invocation, instance=False, side_effect=_fake_claim_journal),
+    )
+    monkeypatch.setattr(
+        complete_mod,
+        "complete_journal_done",
+        create_autospec(complete_mod.complete_journal_done, instance=False, side_effect=_fake_done_journal),
+    )
+    monkeypatch.setattr(
+        complete_mod,
+        "complete_journal_failed",
+        create_autospec(complete_mod.complete_journal_failed, instance=False, side_effect=_fake_fail_journal),
+    )
+    monkeypatch.setattr(
+        complete_mod,
+        "record_journal_replay",
+        create_autospec(complete_mod.record_journal_replay, instance=False, return_value=None),
+    )
     monkeypatch.setattr(
         uf,
         "inspect_subscription_availability",
@@ -973,8 +1033,10 @@ async def test_internal_llm_complete_switch_off_and_on_whitelist_structured_only
     assert resp_plain.ok is False
     assert len(plain_calls) == 1
     assert plain_calls[0]["ignore_custom_models"] is True
+    assert plain_calls[0]["skip_journal"] is True
 
     # C) Switch ON + structured plan_limit -> falls back in admin whitelist order with ignore_custom_models=True
+    journal_rows.clear()
     on_calls: list[dict[str, Any]] = []
 
     async def _complete_on(**kwargs: Any) -> complete_mod.DaltonCompleteResult:
@@ -1008,6 +1070,10 @@ async def test_internal_llm_complete_switch_off_and_on_whitelist_structured_only
         "gemini-4-argon-medium-oauth",
     ]
     assert all(c["ignore_custom_models"] is True for c in on_calls)
+    assert len(journal_rows) == 1
+    only_row = next(iter(journal_rows.values()))
+    assert only_row["state"] == "done"
+    assert only_row["model_key"] == "gemini-4-argon-medium-oauth"
 
 
 # ---------------------------------------------------------------------------
@@ -1794,80 +1860,104 @@ async def test_internal_llm_complete_checks_original_journal_before_switching_mo
         purpose="host_dedup_test",
     )
 
-    # Case A: Original request already DONE -> must replay requested_model, never switch
+    # Case A: Original request already DONE -> replays cached response directly, never calls provider
+    orig_claim = complete_mod.claim_journal_invocation
     monkeypatch.setattr(
-        internal_llm_router,
-        "inspect_existing_completion_journal",
+        complete_mod,
+        "record_journal_replay",
+        create_autospec(complete_mod.record_journal_replay, instance=False, return_value=None),
+    )
+    monkeypatch.setattr(
+        complete_mod,
+        "claim_journal_invocation",
         create_autospec(
-            complete_mod.inspect_existing_completion_journal,
+            orig_claim,
             instance=False,
-            return_value=("done", {"state": "done"}),
+            return_value=(
+                "done",
+                {
+                    "state": "done",
+                    "model_key": "gemini-4-hydrogen-high-oauth",
+                    "provider": "antigravity-oauth",
+                    "billing_type": "oauth",
+                    "response": {"kind": "text", "text": "cached-answer"},
+                    "usage": {},
+                    "attempt": 1,
+                },
+            ),
         ),
     )
     done_calls: list[dict[str, Any]] = []
 
-    async def _complete_done(**kwargs: Any) -> complete_mod.DaltonCompleteResult:
+    async def _complete_should_not_run(**kwargs: Any) -> complete_mod.DaltonCompleteResult:
         done_calls.append(kwargs)
-        return complete_mod.DaltonCompleteResult(
-            ok=True,
-            status="done",
-            model=kwargs["model"],
-            text="cached-answer",
-            replayed=True,
-            cached=True,
-        )
+        raise AssertionError("provider must not be called when journal is already done/in_flight")
 
     monkeypatch.setattr(
         internal_llm_router,
         "dalton_complete",
-        create_autospec(complete_mod.dalton_complete, instance=False, side_effect=_complete_done),
+        create_autospec(complete_mod.dalton_complete, instance=False, side_effect=_complete_should_not_run),
     )
     resp_done = await internal_llm_router.internal_llm_complete(req)
     assert resp_done.ok is True
     assert resp_done.model == "gemini-4-hydrogen-high-oauth"
-    assert [c["model"] for c in done_calls] == ["gemini-4-hydrogen-high-oauth"]
+    assert resp_done.text == "cached-answer"
+    assert done_calls == []
 
-    # Case B: Original request IN_FLIGHT -> must keep requested_model and return in_flight
+    # Case B: Original request IN_FLIGHT -> returns in_flight immediately, never calls provider
     monkeypatch.setattr(
-        internal_llm_router,
-        "inspect_existing_completion_journal",
+        complete_mod,
+        "claim_journal_invocation",
         create_autospec(
-            complete_mod.inspect_existing_completion_journal,
+            orig_claim,
             instance=False,
-            return_value=("in_flight", {"state": "pending"}),
+            return_value=(
+                "in_flight",
+                {
+                    "state": "pending",
+                    "model_key": "gemini-4-hydrogen-high-oauth",
+                    "provider": "antigravity-oauth",
+                    "billing_type": "oauth",
+                    "attempt": 1,
+                },
+            ),
         ),
-    )
-    inflight_calls: list[dict[str, Any]] = []
-
-    async def _complete_inflight(**kwargs: Any) -> complete_mod.DaltonCompleteResult:
-        inflight_calls.append(kwargs)
-        return complete_mod.DaltonCompleteResult(
-            ok=False,
-            status="in_flight",
-            model=kwargs["model"],
-            error_kind="in_flight",
-            error="in flight",
-        )
-
-    monkeypatch.setattr(
-        internal_llm_router,
-        "dalton_complete",
-        create_autospec(complete_mod.dalton_complete, instance=False, side_effect=_complete_inflight),
     )
     resp_inflight = await internal_llm_router.internal_llm_complete(req)
     assert resp_inflight.ok is False
     assert resp_inflight.status == "in_flight"
-    assert [c["model"] for c in inflight_calls] == ["gemini-4-hydrogen-high-oauth"]
+    assert resp_inflight.model == "gemini-4-hydrogen-high-oauth"
+    assert done_calls == []
 
-    # Case C: Original request has no active record ("proceed") -> switches to Codex
+    # Case C: Original request claimed -> switches to Codex and records actual model in journal
+    completed_writes: list[dict[str, Any]] = []
     monkeypatch.setattr(
-        internal_llm_router,
-        "inspect_existing_completion_journal",
+        complete_mod,
+        "claim_journal_invocation",
         create_autospec(
-            complete_mod.inspect_existing_completion_journal,
+            orig_claim,
             instance=False,
-            return_value=("proceed", None),
+            return_value=(
+                "claimed",
+                {
+                    "state": "pending",
+                    "model_key": "gemini-4-hydrogen-high-oauth",
+                    "provider": "antigravity-oauth",
+                    "billing_type": "oauth",
+                    "attempt": 1,
+                },
+            ),
         ),
+    )
+
+    async def _record_done(inv_id: str, **kwargs: Any) -> dict[str, Any]:
+        completed_writes.append({"invocation_id": inv_id, **kwargs})
+        return {"invocation_id": inv_id, "state": "done"}
+
+    monkeypatch.setattr(
+        complete_mod,
+        "complete_journal_done",
+        create_autospec(complete_mod.complete_journal_done, instance=False, side_effect=_record_done),
     )
     proceed_calls: list[dict[str, Any]] = []
 
@@ -1889,6 +1979,8 @@ async def test_internal_llm_complete_checks_original_journal_before_switching_mo
     assert resp_proceed.ok is True
     assert resp_proceed.model == "gpt-6.2-sol-oauth"
     assert [c["model"] for c in proceed_calls] == ["gpt-6.2-sol-oauth"]
+    assert len(completed_writes) == 1
+    assert completed_writes[0]["model_key"] == "gpt-6.2-sol-oauth"
 
 
 @pytest.mark.asyncio
@@ -2025,18 +2117,28 @@ async def test_wakeup_default_fallback_checks_pre_dispatch_cooldown_on_and_off(
         "resolve_model_billing_and_provider",
         lambda m: ("oauth", catalog_entries[m]["provider"]) if m in catalog_entries else ("cash", "openai"),
     )
+    def _fake_sub_info_item1(
+        model_name: str,
+        *,
+        prefs: Any = None,
+        ignore_custom_models: bool = False,
+    ) -> tuple[str | None, str, str, bool]:
+        if model_name in catalog_entries:
+            return (
+                catalog_entries[model_name]["provider"],
+                catalog_entries[model_name]["provider"],
+                catalog_entries[model_name]["model_id"],
+                False,
+            )
+        return (None, "openai", model_name, True)
+
     monkeypatch.setattr(
         uf,
         "_resolve_model_subscription_info",
-        lambda m, **_kw: (
-            (
-                catalog_entries[m]["provider"],
-                catalog_entries[m]["provider"],
-                catalog_entries[m]["model_id"],
-                False,
-            )
-            if m in catalog_entries
-            else (None, "openai", m, True)
+        create_autospec(
+            uf._resolve_model_subscription_info,
+            instance=False,
+            side_effect=_fake_sub_info_item1,
         ),
     )
     monkeypatch.setattr(
@@ -2227,9 +2329,11 @@ async def test_wakeup_default_fallback_checks_pre_dispatch_cooldown_on_and_off(
 async def test_internal_llm_complete_dedups_across_fallback_models_and_switch_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Item 2: Duplicate host /internal/llm/complete requests must detect done/in_flight
-    journals recorded under fallback models even after the primary's cooldown expires,
-    while switch OFF preserves exact existing single-model behavior."""
+    """R2 Items 1 & 2: Primary and fallback attempts share one journal record keyed by the
+    original request (requested_model + purpose + prompts + schema), claimed atomically BEFORE
+    selecting a model; independent requests for different requested models never share records;
+    journal read/claim failures return a retryable error without calling any provider; switch OFF
+    preserves exact existing single-model behavior."""
     pool = [
         "gemini-4-hydrogen-high-oauth",
         "gpt-6.2-sol-oauth",
@@ -2260,16 +2364,33 @@ async def test_internal_llm_complete_dedups_across_fallback_models_and_switch_of
     monkeypatch.setattr(
         complete_mod,
         "resolve_model_billing_and_provider",
-        lambda m: ("oauth", catalog_entries[m]["provider"]),
+        create_autospec(
+            complete_mod.resolve_model_billing_and_provider,
+            instance=False,
+            side_effect=lambda model_key: ("oauth", catalog_entries[model_key]["provider"]),
+        ),
     )
+
+    def _fake_sub_info_item2(
+        model_name: str,
+        *,
+        prefs: Any = None,
+        ignore_custom_models: bool = False,
+    ) -> tuple[str | None, str, str, bool]:
+        return (
+            catalog_entries[model_name]["provider"],
+            catalog_entries[model_name]["provider"],
+            catalog_entries[model_name]["model_id"],
+            False,
+        )
+
     monkeypatch.setattr(
         uf,
         "_resolve_model_subscription_info",
-        lambda m, **_kw: (
-            catalog_entries[m]["provider"],
-            catalog_entries[m]["provider"],
-            catalog_entries[m]["model_id"],
-            False,
+        create_autospec(
+            uf._resolve_model_subscription_info,
+            instance=False,
+            side_effect=_fake_sub_info_item2,
         ),
     )
     monkeypatch.setattr(
@@ -2278,159 +2399,134 @@ async def test_internal_llm_complete_dedups_across_fallback_models_and_switch_of
         create_autospec(access_tiers.get_primary_admin_user_id, instance=False, return_value="admin-1"),
     )
 
-    req = internal_llm_router.InternalLLMCompleteRequest(
+    journal_store: dict[str, dict[str, Any]] = {}
+
+    async def _store_claim(**kwargs: Any) -> tuple[str, dict[str, Any]]:
+        inv_id = str(kwargs["invocation_id"])
+        existing = journal_store.get(inv_id)
+        if existing is not None:
+            if existing["request_hash"] != kwargs["request_hash"]:
+                return "conflict", dict(existing)
+            if existing["state"] == "done":
+                return "done", dict(existing)
+            if existing["state"] == "pending":
+                return "in_flight", dict(existing)
+            if existing["state"] == "indeterminate":
+                return "indeterminate", dict(existing)
+        attempt = int(existing["attempt"]) + 1 if existing else 1
+        row = {
+            "invocation_id": inv_id,
+            "user_id": kwargs["user_id"],
+            "scope_ref": kwargs["scope_ref"],
+            "purpose": kwargs["purpose"],
+            "model_key": kwargs["model_key"],
+            "provider": kwargs.get("provider"),
+            "billing_type": kwargs.get("billing_type") or "oauth",
+            "request_hash": kwargs["request_hash"],
+            "state": "pending",
+            "attempt": attempt,
+            "response": None,
+            "usage": {},
+            "notional_usd": 0,
+        }
+        journal_store[inv_id] = row
+        return "claimed", dict(row)
+
+    async def _store_done(inv_id: str, **kwargs: Any) -> dict[str, Any]:
+        row = journal_store[inv_id]
+        row["state"] = "done"
+        row["response"] = kwargs.get("response")
+        if kwargs.get("model_key"):
+            row["model_key"] = kwargs["model_key"]
+        if kwargs.get("provider"):
+            row["provider"] = kwargs["provider"]
+        return dict(row)
+
+    async def _store_failed(inv_id: str, **kwargs: Any) -> dict[str, Any]:
+        row = journal_store[inv_id]
+        row["state"] = kwargs.get("state", "failed")
+        row["error_kind"] = kwargs.get("error_kind")
+        if kwargs.get("model_key"):
+            row["model_key"] = kwargs["model_key"]
+        return dict(row)
+
+    orig_claim = complete_mod.claim_journal_invocation
+    monkeypatch.setattr(
+        complete_mod,
+        "claim_journal_invocation",
+        create_autospec(orig_claim, instance=False, side_effect=_store_claim),
+    )
+    monkeypatch.setattr(
+        complete_mod,
+        "complete_journal_done",
+        create_autospec(complete_mod.complete_journal_done, instance=False, side_effect=_store_done),
+    )
+    monkeypatch.setattr(
+        complete_mod,
+        "complete_journal_failed",
+        create_autospec(complete_mod.complete_journal_failed, instance=False, side_effect=_store_failed),
+    )
+    monkeypatch.setattr(
+        complete_mod,
+        "record_journal_replay",
+        create_autospec(complete_mod.record_journal_replay, instance=False, return_value=None),
+    )
+
+    req_a = internal_llm_router.InternalLLMCompleteRequest(
         model="gemini-4-hydrogen-high-oauth",
         user_prompt="translate-podcast-episode-42",
         purpose="podcast_translate",
     )
+    req_b = internal_llm_router.InternalLLMCompleteRequest(
+        model="gpt-6.2-sol-oauth",
+        user_prompt="translate-podcast-episode-42",
+        purpose="podcast_translate",
+    )
 
-    # Case A (Switch ON): Codex completed earlier; primary Gemini cooldown has NOW expired (available=True).
-    # Duplicate request must replay Codex's journal entry instead of calling Gemini again.
     orig_inspect = uf.inspect_subscription_availability
     monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
-    monkeypatch.setattr(
-        uf,
-        "inspect_subscription_availability",
-        create_autospec(
-            orig_inspect,
-            instance=False,
-            side_effect=lambda uid, mk, **_kw: uf.SubscriptionAvailability(
-                available=True, provider=catalog_entries[mk]["provider"], model_name=mk
-            ),
-        ),
-    )
 
-    async def _journal_codex_done(**kwargs: Any) -> tuple[str, dict[str, Any] | None]:
-        if kwargs["model_key"] == "gpt-6.2-sol-oauth":
-            return ("done", {"state": "done", "model_key": "gpt-6.2-sol-oauth"})
-        return ("proceed", None)
+    # Case A (Concurrency race): Req A1 claims the single journal row BEFORE model selection while
+    # Gemini is in cooldown; while Req A1 pauses in inspect_subscription_availability, Gemini's
+    # cooldown expires and Req A2 arrives for the same original request -> Req A2 immediately sees
+    # in_flight and NEVER calls Gemini or Codex!
+    import asyncio
 
-    monkeypatch.setattr(
-        internal_llm_router,
-        "inspect_existing_completion_journal",
-        create_autospec(
-            complete_mod.inspect_existing_completion_journal,
-            instance=False,
-            side_effect=_journal_codex_done,
-        ),
-    )
-    done_calls: list[dict[str, Any]] = []
+    req1_paused = asyncio.Event()
+    release_req1 = asyncio.Event()
+    cooldown_state = {"gemini_cooled": True}
 
-    async def _complete_replay_codex(**kwargs: Any) -> complete_mod.DaltonCompleteResult:
-        done_calls.append(kwargs)
-        return complete_mod.DaltonCompleteResult(
-            ok=True,
-            status="done",
-            model=kwargs["model"],
-            text="codex-cached-translation",
-            replayed=True,
-            cached=True,
-        )
-
-    monkeypatch.setattr(
-        internal_llm_router,
-        "dalton_complete",
-        create_autospec(complete_mod.dalton_complete, instance=False, side_effect=_complete_replay_codex),
-    )
-    resp_done = await internal_llm_router.internal_llm_complete(req)
-    assert resp_done.ok is True
-    assert resp_done.status == "done"
-    assert resp_done.model == "gpt-6.2-sol-oauth"
-    assert resp_done.text == "codex-cached-translation"
-    assert [c["model"] for c in done_calls] == ["gpt-6.2-sol-oauth"]
-
-    # Case B (Switch ON): Codex is currently IN_FLIGHT; Gemini is available -> returns in_flight, no LLM call.
-    async def _journal_codex_inflight(**kwargs: Any) -> tuple[str, dict[str, Any] | None]:
-        if kwargs["model_key"] == "gpt-6.2-sol-oauth":
-            return ("in_flight", {"state": "pending", "model_key": "gpt-6.2-sol-oauth"})
-        return ("proceed", None)
-
-    monkeypatch.setattr(
-        internal_llm_router,
-        "inspect_existing_completion_journal",
-        create_autospec(
-            complete_mod.inspect_existing_completion_journal,
-            instance=False,
-            side_effect=_journal_codex_inflight,
-        ),
-    )
-    inflight_calls: list[dict[str, Any]] = []
-
-    async def _complete_inflight_codex(**kwargs: Any) -> complete_mod.DaltonCompleteResult:
-        inflight_calls.append(kwargs)
-        return complete_mod.DaltonCompleteResult(
-            ok=False,
-            status="in_flight",
-            model=kwargs["model"],
-            error_kind="in_flight",
-            error="in flight",
-        )
-
-    monkeypatch.setattr(
-        internal_llm_router,
-        "dalton_complete",
-        create_autospec(complete_mod.dalton_complete, instance=False, side_effect=_complete_inflight_codex),
-    )
-    resp_inflight = await internal_llm_router.internal_llm_complete(req)
-    assert resp_inflight.ok is False
-    assert resp_inflight.status == "in_flight"
-    assert resp_inflight.model == "gpt-6.2-sol-oauth"
-    assert [c["model"] for c in inflight_calls] == ["gpt-6.2-sol-oauth"]
-
-    # Case C (Switch ON): Runtime fallback race — Gemini fails plan_limit while Codex finished
-    # concurrently and then entered cooldown; runtime fallback replays Codex instead of calling Argon.
-    journal_phase = {"after_primary": False}
-
-    async def _journal_race(**kwargs: Any) -> tuple[str, dict[str, Any] | None]:
-        if journal_phase["after_primary"] and kwargs["model_key"] == "gpt-6.2-sol-oauth":
-            return ("done", {"state": "done", "model_key": "gpt-6.2-sol-oauth"})
-        return ("proceed", None)
-
-    monkeypatch.setattr(
-        internal_llm_router,
-        "inspect_existing_completion_journal",
-        create_autospec(
-            complete_mod.inspect_existing_completion_journal,
-            instance=False,
-            side_effect=_journal_race,
-        ),
-    )
-    monkeypatch.setattr(
-        uf,
-        "inspect_subscription_availability",
-        create_autospec(
-            orig_inspect,
-            instance=False,
-            side_effect=lambda uid, mk, **_kw: uf.SubscriptionAvailability(
-                available=(mk != "gpt-6.2-sol-oauth"),
-                kind="quota_cooldown" if mk == "gpt-6.2-sol-oauth" else None,
-                refusal_code="plan_limit" if mk == "gpt-6.2-sol-oauth" else None,
-                provider=catalog_entries[mk]["provider"],
+    async def _avail_with_race(uid: str, mk: str, **_kw: Any) -> uf.SubscriptionAvailability:
+        if mk == "gemini-4-hydrogen-high-oauth" and cooldown_state["gemini_cooled"]:
+            req1_paused.set()
+            await release_req1.wait()
+            return uf.SubscriptionAvailability(
+                available=False,
+                kind="quota_cooldown",
+                refusal_code="plan_limit",
+                provider="antigravity-oauth",
+                cooldown_key="quota:admin-1:antigravity-oauth:vendor:google",
                 model_name=mk,
-            ),
-        ),
+            )
+        return uf.SubscriptionAvailability(
+            available=True, provider=catalog_entries[mk]["provider"], model_name=mk
+        )
+
+    monkeypatch.setattr(
+        uf,
+        "inspect_subscription_availability",
+        create_autospec(orig_inspect, instance=False, side_effect=_avail_with_race),
     )
     race_calls: list[dict[str, Any]] = []
 
     async def _complete_race(**kwargs: Any) -> complete_mod.DaltonCompleteResult:
         race_calls.append(kwargs)
-        if kwargs["model"] == "gemini-4-hydrogen-high-oauth":
-            journal_phase["after_primary"] = True
-            return complete_mod.DaltonCompleteResult(
-                ok=False,
-                status="failed",
-                model=kwargs["model"],
-                refusal_reason="plan_limit",
-                quota_or_auth_trigger=True,
-                error="plan_limit",
-            )
         return complete_mod.DaltonCompleteResult(
             ok=True,
             status="done",
             model=kwargs["model"],
-            text="codex-raced-result",
-            replayed=True,
-            cached=True,
+            provider=catalog_entries[kwargs["model"]]["provider"],
+            text=f"answer-from-{kwargs['model']}",
         )
 
     monkeypatch.setattr(
@@ -2438,23 +2534,79 @@ async def test_internal_llm_complete_dedups_across_fallback_models_and_switch_of
         "dalton_complete",
         create_autospec(complete_mod.dalton_complete, instance=False, side_effect=_complete_race),
     )
-    resp_race = await internal_llm_router.internal_llm_complete(req)
-    assert resp_race.ok is True
-    assert resp_race.model == "gpt-6.2-sol-oauth"
-    assert [c["model"] for c in race_calls] == [
-        "gemini-4-hydrogen-high-oauth",
-        "gpt-6.2-sol-oauth",
-    ]
 
-    # Case D (Switch OFF): Never inspects cross-model journals; calls requested_model directly.
+    task_a1 = asyncio.create_task(internal_llm_router.internal_llm_complete(req_a))
+    await req1_paused.wait()
+    # Cooldown ends before Req A1 has even selected Codex; Req A2 arrives concurrently
+    cooldown_state["gemini_cooled"] = False
+    resp_a2 = await internal_llm_router.internal_llm_complete(req_a)
+    assert resp_a2.ok is False
+    assert resp_a2.status == "in_flight"
+    assert race_calls == []
+
+    # Now let Req A1 finish on fallback Codex; journal records actual model = Codex under Req A's key
+    release_req1.set()
+    resp_a1 = await task_a1
+    assert resp_a1.ok is True
+    assert resp_a1.model == "gpt-6.2-sol-oauth"
+    assert resp_a1.text == "answer-from-gpt-6.2-sol-oauth"
+    assert [c["model"] for c in race_calls] == ["gpt-6.2-sol-oauth"]
+    assert len(journal_store) == 1
+    assert next(iter(journal_store.values()))["model_key"] == "gpt-6.2-sol-oauth"
+
+    # Case B: Duplicate Req A after primary cooldown expired -> replays Codex answer from Req A's
+    # single journal record without calling ANY provider.
+    resp_a3 = await internal_llm_router.internal_llm_complete(req_a)
+    assert resp_a3.ok is True
+    assert resp_a3.status == "done"
+    assert resp_a3.model == "gpt-6.2-sol-oauth"
+    assert resp_a3.text == "answer-from-gpt-6.2-sol-oauth"
+    assert len(race_calls) == 1  # Zero additional provider calls
+
+    # Case C: Independent request explicitly requesting Codex (same prompts/purpose/schema)
+    # must NOT share Req A's record; it claims its own journal key and runs independently.
+    resp_b = await internal_llm_router.internal_llm_complete(req_b)
+    assert resp_b.ok is True
+    assert resp_b.model == "gpt-6.2-sol-oauth"
+    assert len(journal_store) == 2
+    assert len(race_calls) == 2
+
+    # Case D (Item 2): Journal read/claim failure returns retryable error without calling provider.
+    journal_store.clear()
+    monkeypatch.setattr(
+        complete_mod,
+        "claim_journal_invocation",
+        create_autospec(
+            orig_claim,
+            instance=False,
+            side_effect=RuntimeError("pg connection refused"),
+        ),
+    )
+    err_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        internal_llm_router,
+        "dalton_complete",
+        create_autospec(
+            complete_mod.dalton_complete,
+            instance=False,
+            side_effect=lambda **kw: err_calls.append(kw),
+        ),
+    )
+    resp_jerr = await internal_llm_router.internal_llm_complete(req_a)
+    assert resp_jerr.ok is False
+    assert resp_jerr.status == "failed"
+    assert resp_jerr.error is not None and "journal_unavailable" in resp_jerr.error
+    assert err_calls == []
+
+    # Case E (Switch OFF): Never calls claim_completion_journal; calls requested_model directly.
     monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "0")
     monkeypatch.setattr(
         internal_llm_router,
-        "inspect_existing_completion_journal",
+        "claim_completion_journal",
         create_autospec(
-            complete_mod.inspect_existing_completion_journal,
+            complete_mod.claim_completion_journal,
             instance=False,
-            side_effect=AssertionError("must not inspect cross-model journals when switch is OFF"),
+            side_effect=AssertionError("must not pre-claim journal when switch is OFF"),
         ),
     )
     off_calls: list[dict[str, Any]] = []
@@ -2473,8 +2625,9 @@ async def test_internal_llm_complete_dedups_across_fallback_models_and_switch_of
         "dalton_complete",
         create_autospec(complete_mod.dalton_complete, instance=False, side_effect=_complete_off),
     )
-    resp_off = await internal_llm_router.internal_llm_complete(req)
+    resp_off = await internal_llm_router.internal_llm_complete(req_a)
     assert resp_off.ok is True
     assert resp_off.model == "gemini-4-hydrogen-high-oauth"
     assert [c["model"] for c in off_calls] == ["gemini-4-hydrogen-high-oauth"]
     assert "ignore_custom_models" not in off_calls[0]
+    assert "skip_journal" not in off_calls[0]

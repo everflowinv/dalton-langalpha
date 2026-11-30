@@ -1313,6 +1313,357 @@ async def inspect_existing_completion_journal(
     )
 
 
+@dataclass(frozen=True)
+class ClaimedCompletionJournal:
+    """Handle for a journal row atomically claimed for an original completion request."""
+
+    invocation_id: str
+    request_hash: str
+    scope_ref: str
+    attempt: int
+    requested_model: str
+    claimed_row: dict[str, Any]
+    user_id: str
+    provider: str | None = None
+    billing_type: str = "oauth"
+
+
+async def claim_completion_journal(
+    *,
+    user_id: str,
+    purpose: str,
+    requested_model: str,
+    user_prompt: str,
+    system_prompt: str | None = None,
+    response_schema: Type[BaseModel] | dict[str, Any] | None = None,
+    reasoning_effort: str | None = None,
+    slot: Literal["background", "primary"] = "background",
+    scope_ref: str | None = None,
+    workspace_id: str | None = None,
+    thread_id: str | None = None,
+    invocation_id: str | None = None,
+    stale_after_s: int = 900,
+    resend_indeterminate: bool = False,
+    resend_max_attempts: int | None = None,
+    ignore_custom_models: bool = False,
+) -> tuple[str, DaltonCompleteResult | None, ClaimedCompletionJournal | None]:
+    """Atomically claim the single journal record keyed by the original request.
+
+    Returns ``(action, early_result, claimed)``:
+    - ``("claimed", None, ClaimedCompletionJournal)`` when this caller owns the row
+      and may proceed to select a model (primary or fallback) and call the provider.
+    - ``("done", DaltonCompleteResult, None)`` when a replayable finished response exists.
+    - ``("in_flight" | "indeterminate" | "conflict", DaltonCompleteResult, None)`` when
+      another worker owns the call or prior state forbids automatic resend.
+    """
+    eff_user_id = str(user_id).strip()
+    if not eff_user_id:
+        raise ValueError("user_id is required")
+    req_model = str(requested_model or "").strip()
+    if not req_model:
+        raise ValueError("requested_model is required")
+
+    billing_type, provider, _, _ = await _resolve_model_pricing_identity(
+        req_model,
+        user_id=eff_user_id,
+        ignore_custom_models=ignore_custom_models,
+    )
+    eff_scope, inv_id, request_hash = _resolve_completion_scope_and_invocation(
+        purpose=purpose,
+        model_key=req_model,
+        user_prompt=user_prompt,
+        system_prompt=system_prompt,
+        response_schema=response_schema,
+        reasoning_effort=reasoning_effort,
+        slot=slot,
+        scope_ref=scope_ref,
+        workspace_id=workspace_id,
+        thread_id=thread_id,
+        invocation_id=invocation_id,
+    )
+    claim_action, claimed_row = await claim_journal_invocation(
+        invocation_id=inv_id,
+        user_id=eff_user_id,
+        scope_ref=eff_scope,
+        purpose=purpose,
+        model_key=req_model,
+        provider=provider,
+        billing_type=billing_type,
+        request_hash=request_hash,
+        stale_after_s=stale_after_s,
+        resend_indeterminate=resend_indeterminate,
+        resend_max_attempts=resend_max_attempts,
+    )
+    attempt = int(claimed_row.get("attempt") or 1)
+    recorded_model = str(claimed_row.get("model_key") or req_model)
+    recorded_provider = claimed_row.get("provider") or provider
+    recorded_billing = str(claimed_row.get("billing_type") or billing_type)
+
+    if claim_action == "done" and is_journal_response_replayable(claimed_row.get("response")):
+        try:
+            await record_journal_replay(inv_id)
+        except Exception as exc:
+            logger.debug("[DaltonComplete] record_journal_replay failed for %s: %s", inv_id, exc)
+        restored_data, restored_text = _deserialize_cached_response(
+            claimed_row.get("response"), response_schema
+        )
+        return (
+            "done",
+            DaltonCompleteResult(
+                ok=True,
+                status="done",
+                data=restored_data,
+                text=restored_text,
+                model=recorded_model,
+                provider=recorded_provider,
+                billing_type=recorded_billing,
+                usage=claimed_row.get("usage") if isinstance(claimed_row.get("usage"), dict) else {},
+                cash_usd=0.0,
+                notional_usd=float(Decimal(str(claimed_row.get("notional_usd") or "0"))),
+                replayed=True,
+                cached=True,
+                invocation_id=inv_id,
+                attempt=attempt,
+            ),
+            None,
+        )
+
+    if claim_action in ("in_flight", "indeterminate", "conflict"):
+        err_msg = (
+            "该请求正在由另一个进程执行中，请稍候。"
+            if claim_action == "in_flight"
+            else (
+                "上次请求的结果未确认，供应商可能已计费。"
+                "重新发起可能产生额外费用。用量按实际发出的请求逐次记录，结果未确认的用量单独标记。"
+                if claim_action == "indeterminate"
+                else f"Journal invocation_id {inv_id} collided with mismatched request_hash"
+            )
+        )
+        return (
+            claim_action,
+            DaltonCompleteResult(
+                ok=False,
+                status=claim_action,
+                model=recorded_model,
+                provider=recorded_provider,
+                billing_type=recorded_billing,
+                invocation_id=inv_id,
+                attempt=attempt,
+                error_kind=str(claimed_row.get("error_kind") or claim_action),
+                error=err_msg,
+            ),
+            None,
+        )
+
+    return (
+        "claimed",
+        None,
+        ClaimedCompletionJournal(
+            invocation_id=inv_id,
+            request_hash=request_hash,
+            scope_ref=eff_scope,
+            attempt=attempt,
+            requested_model=req_model,
+            claimed_row=dict(claimed_row),
+            user_id=eff_user_id,
+            provider=provider,
+            billing_type=billing_type,
+        ),
+    )
+
+
+async def finalize_claimed_completion_journal(
+    claimed: ClaimedCompletionJournal,
+    result: DaltonCompleteResult | None,
+    *,
+    actual_model: str | None = None,
+    cancelled: bool = False,
+    unexpected_error: BaseException | None = None,
+    provider_call_entered: bool = False,
+    force_indeterminate: bool = False,
+    accumulated_usage: dict[str, Any] | None = None,
+    total_cash_usd: Decimal | None = None,
+    total_notional_usd: Decimal | None = None,
+    persist_raw: bool = True,
+    persist_response: bool = True,
+) -> DaltonCompleteResult | None:
+    """Finalize a pre-claimed completion journal row with the actual model and outcome.
+
+    Returns ``result`` unchanged on normal completion, or an ``indeterminate``
+    ``DaltonCompleteResult`` if persisting a ``done`` row fails after provider return.
+    """
+    eff_model = (
+        str(actual_model or "").strip()
+        or (str(result.model or "").strip() if result is not None else "")
+        or claimed.requested_model
+    )
+    eff_provider = (
+        result.provider
+        if result is not None and result.provider
+        else claimed.provider
+    )
+    eff_billing = (
+        result.billing_type
+        if result is not None and result.billing_type
+        else claimed.billing_type
+    )
+    usage_dict = (
+        dict(accumulated_usage)
+        if isinstance(accumulated_usage, dict)
+        else (dict(result.usage) if result is not None and isinstance(result.usage, dict) else {})
+    )
+    cash_dec = (
+        total_cash_usd
+        if total_cash_usd is not None
+        else Decimal(str(result.cash_usd if result is not None else 0))
+    )
+    notional_dec = (
+        total_notional_usd
+        if total_notional_usd is not None
+        else Decimal(str(result.notional_usd if result is not None else 0))
+    )
+
+    if result is not None and result.ok and not cancelled and unexpected_error is None:
+        raw_out: Any = result.data if result.data is not None else (result.text or "")
+        db_resp, _, _ = _serialize_response_payload(raw_out)
+        journal_resp = (
+            None
+            if not persist_response
+            else (db_resp if persist_raw else _redact_response_for_journal(db_resp))
+        )
+        merged_prior = claimed.attempt > 1 and has_reported_token_usage(
+            claimed.claimed_row.get("usage")
+        )
+        journal_usage = (
+            _merge_attempt_usage(claimed.claimed_row.get("usage"), usage_dict)
+            if merged_prior
+            else usage_dict
+        )
+        extra_done_kwargs: dict[str, Any] = {}
+        if merged_prior or claimed.attempt > 1:
+            extra_done_kwargs["attempt_usage"] = usage_dict
+        try:
+            await complete_journal_done(
+                claimed.invocation_id,
+                attempt=claimed.attempt,
+                response=journal_resp,
+                usage=journal_usage,
+                cash_usd=cash_dec,
+                notional_usd=notional_dec,
+                model_key=eff_model,
+                provider=eff_provider,
+                billing_type=eff_billing,
+                **extra_done_kwargs,
+            )
+            return result
+        except Exception as journal_exc:
+            logger.error(
+                "[DaltonComplete] complete_journal_done failed for %s (model=%s): %s",
+                claimed.invocation_id,
+                eff_model,
+                journal_exc,
+            )
+            try:
+                await complete_journal_failed(
+                    claimed.invocation_id,
+                    attempt=claimed.attempt,
+                    error_kind="post_call_error",
+                    error_text=sanitize_error_text(journal_exc, max_len=240),
+                    state="indeterminate",
+                    usage=journal_usage,
+                    cash_usd=cash_dec,
+                    notional_usd=notional_dec,
+                    model_key=eff_model,
+                    provider=eff_provider,
+                    billing_type=eff_billing,
+                )
+            except Exception as fail_exc:
+                logger.error(
+                    "[DaltonComplete] complete_journal_failed after done error failed for %s: %s",
+                    claimed.invocation_id,
+                    fail_exc,
+                )
+            return DaltonCompleteResult(
+                ok=False,
+                status="indeterminate",
+                model=eff_model,
+                provider=eff_provider,
+                billing_type=eff_billing,
+                usage=usage_dict,
+                cash_usd=float(cash_dec),
+                notional_usd=float(notional_dec),
+                invocation_id=claimed.invocation_id,
+                attempt=claimed.attempt,
+                error_kind="post_call_error",
+                error=sanitize_error_text(journal_exc, max_len=240),
+            )
+
+    if cancelled:
+        target_state = "indeterminate" if (provider_call_entered or force_indeterminate) else "failed"
+        err_kind = "cancelled"
+        err_text = "CancelledError"
+    elif unexpected_error is not None:
+        target_state = "indeterminate" if (provider_call_entered or force_indeterminate) else "failed"
+        err_kind = type(unexpected_error).__name__
+        err_text = sanitize_error_text(unexpected_error, max_len=240)
+    elif result is not None:
+        target_state = (
+            "indeterminate"
+            if (force_indeterminate or result.status == "indeterminate")
+            else "failed"
+        )
+        err_kind = str(result.error_kind or result.status or "failed")
+        err_text = str(result.error or err_kind)
+    else:
+        target_state = "indeterminate" if force_indeterminate else "failed"
+        err_kind = "failed"
+        err_text = "failed"
+
+    merged_prior_fail = (
+        claimed.attempt > 1
+        and has_reported_token_usage(claimed.claimed_row.get("usage"))
+        and bool(usage_dict)
+    )
+    journal_fail_usage: dict[str, Any] | None = None
+    if target_state == "indeterminate" or has_reported_token_usage(usage_dict):
+        journal_fail_usage = (
+            _merge_attempt_usage(claimed.claimed_row.get("usage"), usage_dict)
+            if merged_prior_fail
+            else dict(usage_dict)
+        )
+    extra_fail_kwargs: dict[str, Any] = {}
+    if merged_prior_fail or (claimed.attempt > 1 and journal_fail_usage is not None):
+        extra_fail_kwargs["attempt_usage"] = usage_dict
+    try:
+        coro = complete_journal_failed(
+            claimed.invocation_id,
+            attempt=claimed.attempt,
+            error_kind=err_kind,
+            error_text=err_text,
+            state=target_state,
+            usage=journal_fail_usage,
+            cash_usd=cash_dec,
+            notional_usd=notional_dec,
+            model_key=eff_model,
+            provider=eff_provider,
+            billing_type=eff_billing,
+            **extra_fail_kwargs,
+        )
+        if cancelled:
+            await asyncio.wait_for(coro, timeout=_CANCEL_SETTLE_TIMEOUT_S)
+        else:
+            await coro
+    except Exception as journal_exc:
+        logger.error(
+            "[DaltonComplete] complete_journal_failed failed for %s (model=%s, %s): %s",
+            claimed.invocation_id,
+            eff_model,
+            err_kind,
+            journal_exc,
+        )
+    return result
+
+
 async def dalton_complete(
     llm_service: Any = None,
     *,

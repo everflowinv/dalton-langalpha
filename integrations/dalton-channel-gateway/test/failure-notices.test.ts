@@ -811,4 +811,245 @@ describe("failure notice gateway route & automation finish 503", () => {
       await app.stop();
     }
   });
+
+  it("periodic sweeper recovers DB finishing runs via listFinishingAutomationRuns with dedup and skips when switch is OFF", async () => {
+    const execId = "aaaaaaaa-1111-4222-8333-444444444444";
+    const dbRow = {
+      execution_id: execId,
+      user_id: "user-1",
+      workspace_id: null,
+      thread_id: "thread-db-1",
+      run_id: null,
+      automation_name: "DB Finishing Brief",
+      entries: ["feishu:@me"],
+      status: "finishing" as const,
+      finish_status: "failed" as const,
+      final_text: null,
+      failure_notice_enabled: true,
+      targets: [
+        {
+          entry: "feishu:@me",
+          address: "feishu:@me",
+          name: "Alice DM",
+          ok: true,
+          message: null,
+        },
+      ],
+    };
+
+    // Case A: Switch OFF (failure_notice_enabled: false) -> periodic sweeper skips DB recovery
+    const backendOff = createMockBackend();
+    backendOff.listFinishingAutomationRuns = vi.fn(async () => ({
+      automation_runs: [dbRow],
+      failure_notice_enabled: false,
+    }));
+    const finishSpyOff = vi.spyOn(backendOff, "finishAutomationRun");
+    const feishuOff = new FakeChannelAdapter("feishu");
+    const appOff = makeApp(
+      backendOff,
+      new Map<ChannelPlatform, ChannelAdapter>([["feishu", feishuOff]]),
+    );
+    try {
+      const settledOff = await appOff.agentRoutes.flushPendingFinalizations({
+        fromPeriodicSweeper: true,
+      });
+      expect(settledOff).toBe(0);
+      expect(finishSpyOff).not.toHaveBeenCalled();
+    } finally {
+      appOff.agentRoutes.dispose();
+    }
+
+    // Case B: Switch ON -> periodic sweeper lists DB finishing runs even when pendingFinalizations
+    // is empty, executes finish delivery with dedup, and seals the run with mark_finished=true.
+    const dbState: { status: "finishing" | "finished" } = { status: "finishing" };
+    const backendOn = createMockBackend();
+    backendOn.listFinishingAutomationRuns = vi.fn(async () => ({
+      automation_runs: dbState.status === "finishing" ? [dbRow] : [],
+      failure_notice_enabled: true,
+    }));
+    const finishSpyOn = vi
+      .spyOn(backendOn, "finishAutomationRun")
+      .mockImplementation(async (id, req) => {
+        if (req.mark_finished) {
+          dbState.status = "finished";
+        }
+        return {
+          status: 200,
+          data: {
+            execution_id: id,
+            user_id: "user-1",
+            workspace_id: null,
+            thread_id: "thread-db-1",
+            automation_name: "DB Finishing Brief",
+            status: dbState.status,
+            previous_status: "finishing",
+            finish_status: "failed",
+            final_text: null,
+            targets: req.targets ?? [],
+          },
+        };
+      });
+    const feishuOn = new FakeChannelAdapter("feishu");
+    const appOn = createGatewayApp({
+      config: loadConfig({
+        GATEWAY_HOST: "127.0.0.1",
+        GATEWAY_PORT: "0",
+        DALTON_GATEWAY_MODE: "outgoing",
+        INTERNAL_SERVICE_TOKEN: TEST_SERVICE_TOKEN,
+        DALTON_BACKEND_URL: "http://127.0.0.1:8000",
+        DALTON_PENDING_FINALIZE_FLUSH_INTERVAL_MS: "25",
+      }),
+      backend: backendOn,
+      adapters: new Map<ChannelPlatform, ChannelAdapter>([["feishu", feishuOn]]),
+    });
+    await appOn.start();
+    try {
+      expect(appOn.agentRoutes.pendingFinalizations.size).toBe(0);
+      const deadline = Date.now() + 2_000;
+      while (dbState.status !== "finished" && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(dbState.status).toBe("finished");
+      expect(finishSpyOn).toHaveBeenCalledTimes(1);
+      expect(finishSpyOn.mock.calls[0]?.[1]?.mark_finished).toBe(true);
+      expect(feishuOn.sentTexts.length).toBe(1);
+    } finally {
+      await appOn.stop();
+    }
+  });
+
+  it("periodic sweeper skips in-memory pendingFinalizations whose notBefore has not elapsed", async () => {
+    const backend = createMockBackend();
+    const finishSpy = vi.spyOn(backend, "finishAutomationRun");
+    const feishu = new FakeChannelAdapter("feishu");
+    const app = makeApp(
+      backend,
+      new Map<ChannelPlatform, ChannelAdapter>([["feishu", feishu]]),
+    );
+    try {
+      const futureExec = "bbbbbbbb-1111-4222-8333-444444444444";
+      app.agentRoutes.pendingFinalizations.set(futureExec, {
+        executionId: futureExec,
+        userId: "user-1",
+        status: "failed",
+        threadId: "thread-1",
+        finalText: null,
+        targets: [],
+        attempts: 1,
+        notBefore: Date.now() + 60_000,
+        failureNoticeEnabled: true,
+      });
+
+      const skipped = await app.agentRoutes.flushPendingFinalizations({
+        fromPeriodicSweeper: true,
+      });
+      expect(skipped).toBe(0);
+      expect(finishSpy).not.toHaveBeenCalled();
+      expect(app.agentRoutes.pendingFinalizations.has(futureExec)).toBe(true);
+
+      // Once notBefore has elapsed, flush settles it immediately
+      app.agentRoutes.pendingFinalizations.get(futureExec)!.notBefore = Date.now() - 1;
+      const settled = await app.agentRoutes.flushPendingFinalizations({
+        fromPeriodicSweeper: true,
+      });
+      expect(settled).toBe(1);
+      expect(finishSpy).toHaveBeenCalledTimes(1);
+      expect(app.agentRoutes.pendingFinalizations.has(futureExec)).toBe(false);
+    } finally {
+      app.agentRoutes.dispose();
+    }
+  });
+
+  it("leased HttpBackendClient attaches X-Gateway-Epoch on finishAutomationRun and listFinishingAutomationRuns and rejects stale or lost lease", async () => {
+    const { HttpBackendClient } = await import("../src/backend-client.js");
+    const { StaleGatewayEpochError } = await import("../src/gateway-lease.js");
+    const seenHeaders: Array<{ url: string; epoch: string | null }> = [];
+    let respondStale = false;
+
+    const fakeFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headersObj = (init?.headers ?? {}) as Record<string, string>;
+      seenHeaders.push({
+        url: String(input),
+        epoch: headersObj["X-Gateway-Epoch"] ?? null,
+      });
+      if (respondStale) {
+        return new Response(
+          JSON.stringify({
+            code: "stale_gateway_epoch",
+            message: "Gateway epoch 7 is stale",
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (String(input).endsWith("/automation-runs/finishing")) {
+        return new Response(
+          JSON.stringify({
+            automation_runs: [],
+            failure_notice_enabled: true,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          execution_id: "cccccccc-1111-4222-8333-444444444444",
+          user_id: "user-1",
+          workspace_id: null,
+          thread_id: "thread-1",
+          automation_name: "Epoch Test",
+          status: "finished",
+          previous_status: "finishing",
+          finish_status: "failed",
+          final_text: null,
+          targets: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const client = new HttpBackendClient({
+      baseUrl: "http://127.0.0.1:8000",
+      serviceToken: TEST_SERVICE_TOKEN,
+      fetchImpl: fakeFetch,
+    });
+    const leaseLostSpy = vi.fn();
+    client.setOnStaleGatewayEpoch(leaseLostSpy);
+    client.setGatewayEpoch(7);
+
+    await client.listFinishingAutomationRuns();
+    await client.finishAutomationRun(
+      "cccccccc-1111-4222-8333-444444444444",
+      { status: "failed", mark_finished: true },
+      "user-1",
+    );
+    expect(seenHeaders.map((h) => h.epoch)).toEqual(["7", "7"]);
+
+    // Backend rejects stale epoch with 409 -> throws StaleGatewayEpochError and notifies lease loss
+    respondStale = true;
+    await expect(
+      client.finishAutomationRun(
+        "cccccccc-1111-4222-8333-444444444444",
+        { status: "failed", mark_finished: true },
+        "user-1",
+      ),
+    ).rejects.toBeInstanceOf(StaleGatewayEpochError);
+    expect(leaseLostSpy).toHaveBeenCalledTimes(1);
+
+    // After lease is cleared (null), client refuses to send finish/list requests at all
+    const callsBeforeLost = (fakeFetch as unknown as ReturnType<typeof vi.fn>).mock.calls.length;
+    client.setGatewayEpoch(null);
+    await expect(
+      client.finishAutomationRun(
+        "cccccccc-1111-4222-8333-444444444444",
+        { status: "failed", mark_finished: true },
+        "user-1",
+      ),
+    ).rejects.toBeInstanceOf(StaleGatewayEpochError);
+    await expect(client.listFinishingAutomationRuns()).rejects.toBeInstanceOf(
+      StaleGatewayEpochError,
+    );
+    expect((fakeFetch as unknown as ReturnType<typeof vi.fn>).mock.calls.length).toBe(
+      callsBeforeLost,
+    );
+  });
 });

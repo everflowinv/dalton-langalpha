@@ -83,6 +83,8 @@ export interface PendingAutomationFinalizeRecord {
   finalText: string | null;
   targets: AutomationRunTargetRecord[];
   attempts: number;
+  notBefore?: number;
+  failureNoticeEnabled?: boolean;
 }
 
 const MAX_PENDING_FINALIZE_RETRIES = 3;
@@ -182,17 +184,13 @@ export class AgentRoutesHandler {
       return;
     }
     const timer = setInterval(() => {
-      if (
-        this.disposed ||
-        this.pendingFinalizeSweepInFlight ||
-        this.pendingFinalizations.size === 0
-      ) {
+      if (this.disposed || this.pendingFinalizeSweepInFlight) {
         return;
       }
       this.pendingFinalizeSweepInFlight = true;
-      void this.flushPendingFinalizations()
+      void this.flushPendingFinalizations({ fromPeriodicSweeper: true })
         .catch(() => {
-          // Entries stay in pendingFinalizations for subsequent sweep ticks.
+          // Entries stay pending for subsequent sweep ticks.
         })
         .finally(() => {
           this.pendingFinalizeSweepInFlight = false;
@@ -228,30 +226,33 @@ export class AgentRoutesHandler {
   }
 
   private recordPendingFinalization(
-    record: Omit<PendingAutomationFinalizeRecord, "attempts">,
+    record: Omit<PendingAutomationFinalizeRecord, "attempts" | "notBefore">,
     scheduleAutoRetry = true,
   ): void {
     const prev = this.pendingFinalizations.get(record.executionId);
+    const nextAttempts = (prev?.attempts ?? 0) + 1;
+    const willScheduleShortRetry =
+      scheduleAutoRetry &&
+      !this.disposed &&
+      nextAttempts <= MAX_PENDING_FINALIZE_RETRIES;
+    const delayIdx = Math.min(
+      Math.max(0, nextAttempts - 1),
+      PENDING_FINALIZE_RETRY_DELAYS_MS.length - 1,
+    );
+    const delayMs = PENDING_FINALIZE_RETRY_DELAYS_MS[delayIdx]!;
     const next: PendingAutomationFinalizeRecord = {
       ...record,
-      attempts: (prev?.attempts ?? 0) + 1,
+      attempts: nextAttempts,
+      notBefore: willScheduleShortRetry ? Date.now() + delayMs : 0,
     };
     this.pendingFinalizations.set(record.executionId, next);
-    if (!scheduleAutoRetry || this.disposed) {
-      return;
-    }
-    if (next.attempts > MAX_PENDING_FINALIZE_RETRIES) {
+    if (!willScheduleShortRetry) {
       return;
     }
     const existingTimer = this.pendingFinalizeTimers.get(record.executionId);
     if (existingTimer) {
       clearTimeout(existingTimer);
     }
-    const delayIdx = Math.min(
-      Math.max(0, next.attempts - 1),
-      PENDING_FINALIZE_RETRY_DELAYS_MS.length - 1,
-    );
-    const delayMs = PENDING_FINALIZE_RETRY_DELAYS_MS[delayIdx]!;
     const timer = setTimeout(() => {
       this.pendingFinalizeTimers.delete(record.executionId);
       if (this.disposed) return;
@@ -267,7 +268,10 @@ export class AgentRoutesHandler {
    * Recovery entry point for an unfinished I-8 `mark_finished=true` write.
    * Returns true if the run is now finalized (or no longer exists), false if still pending.
    */
-  async retryPendingFinalization(executionId: string): Promise<boolean> {
+  async retryPendingFinalization(
+    executionId: string,
+    options?: { scheduleAutoRetry?: boolean },
+  ): Promise<boolean> {
     const rec = this.pendingFinalizations.get(executionId);
     if (!rec) {
       return true;
@@ -306,8 +310,9 @@ export class AgentRoutesHandler {
             threadId: rec.threadId,
             finalText: rec.finalText,
             targets: rec.targets,
+            failureNoticeEnabled: rec.failureNoticeEnabled,
           },
-          true,
+          options?.scheduleAutoRetry ?? true,
         );
         return false;
       }
@@ -317,14 +322,30 @@ export class AgentRoutesHandler {
     }
   }
 
-  async flushPendingFinalizations(): Promise<number> {
+  async flushPendingFinalizations(options?: {
+    fromPeriodicSweeper?: boolean;
+  }): Promise<number> {
     if (this.disposed) {
       return 0;
     }
+    const now = Date.now();
     let settled = 0;
     for (const executionId of [...this.pendingFinalizations.keys()]) {
       if (this.disposed) {
         break;
+      }
+      const rec = this.pendingFinalizations.get(executionId);
+      if (!rec) {
+        continue;
+      }
+      if (options?.fromPeriodicSweeper && rec.failureNoticeEnabled === false) {
+        continue;
+      }
+      if (typeof rec.notBefore === "number" && rec.notBefore > now) {
+        continue;
+      }
+      if (this.activeFinishExecutors.has(executionId)) {
+        continue;
       }
       try {
         if (await this.retryPendingFinalization(executionId)) {
@@ -332,9 +353,74 @@ export class AgentRoutesHandler {
         }
       } catch (err) {
         if (isStaleGatewayEpochError(err)) {
-          break;
+          return settled;
         }
         // Keep iterating remaining pending entries.
+      }
+    }
+
+    if (
+      !this.disposed &&
+      typeof this.backend.listFinishingAutomationRuns === "function"
+    ) {
+      let dbFinishing: Awaited<
+        ReturnType<NonNullable<BackendClient["listFinishingAutomationRuns"]>>
+      >;
+      try {
+        dbFinishing = await this.backend.listFinishingAutomationRuns();
+      } catch (err) {
+        if (isStaleGatewayEpochError(err)) {
+          return settled;
+        }
+        return settled;
+      }
+      if (dbFinishing.failure_notice_enabled === true) {
+        for (const autoRun of dbFinishing.automation_runs ?? []) {
+          if (this.disposed) {
+            break;
+          }
+          if (autoRun.status !== "finishing") {
+            continue;
+          }
+          const canonicalId = this.canonicalAutomationExecutionId(
+            autoRun.execution_id,
+          );
+          if (
+            this.activeFinishExecutors.has(canonicalId) ||
+            this.pendingFinalizations.has(canonicalId)
+          ) {
+            continue;
+          }
+          try {
+            await this.executeAutomationRunFinish({
+              executionId: canonicalId,
+              userId: autoRun.user_id,
+              threadId: autoRun.thread_id,
+              runId: autoRun.run_id ?? null,
+              initialSnapshots: autoRun.chart_snapshots,
+              outboundBlocked: autoRun.outbound_blocked,
+              hasPersonalIntegrationData: autoRun.has_personal_integration_data,
+              automationName: autoRun.automation_name,
+              finishStatus: autoRun.finish_status ?? "completed",
+              finalText: autoRun.final_text,
+              strictDeliverableTextEnabled:
+                autoRun.strict_deliverable_text_enabled ??
+                dbFinishing.strict_deliverable_text_enabled,
+              failureNoticeEnabled:
+                autoRun.failure_notice_enabled ??
+                dbFinishing.failure_notice_enabled,
+              targets: autoRun.targets ?? [],
+            });
+            if (!this.pendingFinalizations.has(canonicalId)) {
+              settled += 1;
+            }
+          } catch (err) {
+            if (isStaleGatewayEpochError(err)) {
+              break;
+            }
+            // Keep iterating remaining finishing rows.
+          }
+        }
       }
     }
     return settled;
@@ -1328,7 +1414,9 @@ export class AgentRoutesHandler {
       if (delayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
-      await this.retryPendingFinalization(canonicalId);
+      await this.retryPendingFinalization(canonicalId, {
+        scheduleAutoRetry: false,
+      });
     }
     return detailed.targets;
   }
@@ -1818,6 +1906,7 @@ export class AgentRoutesHandler {
                 threadId,
                 finalText,
                 targets: results,
+                failureNoticeEnabled: params.failureNoticeEnabled === true,
               },
               !params.isRecovery,
             );

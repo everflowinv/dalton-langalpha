@@ -800,6 +800,7 @@ async def complete_journal_done(
     usage: dict[str, Any] | None = None,
     cash_usd: Decimal = Decimal("0"),
     notional_usd: Decimal = Decimal("0"),
+    model_key: str | None = None,
     provider: str | None = None,
     billing_type: str | None = None,
     stamp_credential_holder: bool = True,
@@ -863,6 +864,17 @@ async def complete_journal_done(
             else "%s::jsonb"
         )
 
+    model_update_sql = ""
+    model_update_params: tuple[Any, ...] = ()
+    attempt_model_sql = "j.model_key"
+    attempt_model_params: tuple[Any, ...] = ()
+    if model_key is not None and str(model_key).strip():
+        eff_model_key = str(model_key).strip()
+        model_update_sql = ",\n                        model_key = COALESCE(%s, model_key)"
+        model_update_params = (eff_model_key,)
+        attempt_model_sql = "COALESCE(%s::text, j.model_key)"
+        attempt_model_params = (eff_model_key,)
+
     async def _do_update(c: Any) -> dict[str, Any] | None:
         async with c.cursor(row_factory=dict_row) as cur:
             await cur.execute(
@@ -878,7 +890,7 @@ async def complete_journal_done(
                         provider = COALESCE(%s, provider),
                         billing_type = COALESCE(%s, billing_type),
                         error_kind = NULL,
-                        error_text = NULL
+                        error_text = NULL{model_update_sql}
                     -- Only the attempt that claimed the row writes it back. A stale
                     -- mark (pending -> indeterminate) keeps the attempt number, so
                     -- that attempt may still settle it; a takeover bumps the attempt
@@ -915,7 +927,7 @@ async def complete_journal_done(
                         j.user_id,
                         j.scope_ref,
                         j.purpose,
-                        j.model_key,
+                        {attempt_model_sql},
                         COALESCE(r.provider, %s::text, j.provider),
                         COALESCE(r.billing_type, %s::text, j.billing_type),
                         r.outcome,
@@ -944,7 +956,8 @@ async def complete_journal_done(
                       ON j.invocation_id = v.inv_id
                     WHERE NOT EXISTS (SELECT 1 FROM already_settled)
                     ON CONFLICT (invocation_id, attempt, call_seq) DO UPDATE
-                    SET provider = EXCLUDED.provider,
+                    SET model_key = EXCLUDED.model_key,
+                        provider = EXCLUDED.provider,
                         billing_type = EXCLUDED.billing_type,
                         outcome = EXCLUDED.outcome,
                         error_kind = EXCLUDED.error_kind,
@@ -970,10 +983,12 @@ async def complete_journal_done(
                     notional_usd,
                     provider,
                     billing_type,
+                    *model_update_params,
                     invocation_id,
                     int(attempt),
                     invocation_id,
                     int(attempt),
+                    *attempt_model_params,
                     provider,
                     billing_type,
                     records_json,
@@ -1035,6 +1050,7 @@ async def complete_journal_failed(
     usage: dict[str, Any] | None = None,
     cash_usd: Decimal | None = None,
     notional_usd: Decimal | None = None,
+    model_key: str | None = None,
     provider: str | None = None,
     billing_type: str | None = None,
     stamp_credential_holder: bool = True,
@@ -1137,6 +1153,17 @@ async def complete_journal_failed(
         attempt_billing_sql = "COALESCE(r.billing_type, %s::text, j.billing_type)"
         attempt_identity_params = (provider, billing_type)
 
+    model_update_sql = ""
+    model_update_params: tuple[Any, ...] = ()
+    attempt_model_sql = "j.model_key"
+    attempt_model_params: tuple[Any, ...] = ()
+    if model_key is not None and str(model_key).strip():
+        eff_model_key = str(model_key).strip()
+        model_update_sql = ",\n                        model_key = COALESCE(%s, model_key)"
+        model_update_params = (eff_model_key,)
+        attempt_model_sql = "COALESCE(%s::text, j.model_key)"
+        attempt_model_params = (eff_model_key,)
+
     async def _do_update(c: Any) -> dict[str, Any] | None:
         async with c.cursor(row_factory=dict_row) as cur:
             await cur.execute(
@@ -1148,7 +1175,7 @@ async def complete_journal_failed(
                         error_kind = %s,
                         error_text = %s,
                         cash_usd = COALESCE(cash_usd, 0) + COALESCE(%s, 0),
-                        notional_usd = COALESCE(notional_usd, 0) + COALESCE(%s, 0){usage_sql}{provider_update_sql}
+                        notional_usd = COALESCE(notional_usd, 0) + COALESCE(%s, 0){usage_sql}{provider_update_sql}{model_update_sql}
                     -- Only the attempt that claimed the row writes it back. A stale
                     -- mark (pending -> indeterminate) keeps the attempt number, so
                     -- that attempt may still settle it; a takeover bumps the attempt
@@ -1185,7 +1212,7 @@ async def complete_journal_failed(
                         j.user_id,
                         j.scope_ref,
                         j.purpose,
-                        j.model_key,
+                        {attempt_model_sql},
                         {attempt_provider_sql},
                         {attempt_billing_sql},
                         r.outcome,
@@ -1214,7 +1241,8 @@ async def complete_journal_failed(
                       ON j.invocation_id = v.inv_id
                     WHERE NOT EXISTS (SELECT 1 FROM already_settled)
                     ON CONFLICT (invocation_id, attempt, call_seq) DO UPDATE
-                    SET provider = EXCLUDED.provider,
+                    SET model_key = EXCLUDED.model_key,
+                        provider = EXCLUDED.provider,
                         billing_type = EXCLUDED.billing_type,
                         outcome = EXCLUDED.outcome,
                         error_kind = EXCLUDED.error_kind,
@@ -1241,10 +1269,12 @@ async def complete_journal_failed(
                     notional_usd,
                     *usage_params,
                     *provider_update_params,
+                    *model_update_params,
                     invocation_id,
                     int(attempt),
                     invocation_id,
                     int(attempt),
+                    *attempt_model_params,
                     *attempt_identity_params,
                     records_json,
                     invocation_id,

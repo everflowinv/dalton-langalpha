@@ -920,10 +920,17 @@ async def _lifespan(app: FastAPI):
     except Exception as e:  # diagnostics must never block startup
         logger.warning(f"Failed to start RedisDiagnosticsService: {e}")
 
-    # DALTON-HOOK(dalton-notify): start periodic durable failure-notice sweeper (PG SKIP LOCKED across workers)
+    # DALTON-HOOK(dalton-notify): replay host-local pending_settlement spool on startup and start periodic failure-notice sweeper
     try:
-        from src.dalton.notify.failure_receipts import FailureNoticeSweeper
+        from src.dalton.notify.failure_receipts import (
+            FailureNoticeSweeper,
+            flush_unpersisted_pending_settlements,
+            has_spooled_pending_settlements,
+        )
+        from src.dalton.settings import is_failure_notice_enabled
 
+        if is_failure_notice_enabled() and has_spooled_pending_settlements():
+            await flush_unpersisted_pending_settlements()
         FailureNoticeSweeper.get_instance().start()
     except Exception as e:
         logger.warning(f"Failed to start FailureNoticeSweeper: {e}")
