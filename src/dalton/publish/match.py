@@ -61,17 +61,31 @@ UNIT_BASE: dict[str, tuple[float, str]] = {
     "HKD_100mn": (1e8, "HKD"),
     "HKD_bn": (1e9, "HKD"),
     "CNY": (1.0, "CNY"),
+    "CNY_10k": (1e4, "CNY"),
     "CNY_mn": (1e6, "CNY"),
     "CNY_100mn": (1e8, "CNY"),
     "CNY_bn": (1e9, "CNY"),
+    "RMB": (1.0, "CNY"),
+    "RMB_10k": (1e4, "CNY"),
+    "RMB_mn": (1e6, "CNY"),
+    "RMB_100mn": (1e8, "CNY"),
+    "RMB_bn": (1e9, "CNY"),
+    "元": (1.0, "CNY"),
+    "万元": (1e4, "CNY"),
+    "百万元": (1e6, "CNY"),
+    "亿元": (1e8, "CNY"),
     "unknown_mn": (1e6, "unknown_currency"),
     "unknown_100mn": (1e8, "unknown_currency"),
     "unknown_bn": (1e9, "unknown_currency"),
     "pct": (1.0, "pct"),
     "%": (1.0, "pct"),
+    "％": (1.0, "pct"),
+    "百分比": (1.0, "pct"),
+    "百分点": (1.0, "pct"),
     "pp": (1.0, "pct"),
     "bp": (0.01, "pct"),
     "bps": (0.01, "pct"),
+    "基点": (0.01, "pct"),
     "x": (1.0, "x"),
     "count": (1.0, "count"),
     "count_mn": (1e6, "count"),
@@ -109,6 +123,96 @@ _MARGIN_WORDS = (
     "渗透率",
     "margin",
 )
+_VARIANCE_WORDS = (
+    "差异",
+    "偏离",
+    "预期差",
+    "超预期",
+    "低于预期",
+    "高于预期",
+    "较一致预期",
+    "较市场预期",
+    "较预期",
+    "较指引",
+    "较共识",
+    "差额",
+    "差值",
+    "beat",
+    "miss",
+    "variance",
+    "surprise",
+    "spread",
+    "vs consensus",
+    "vs est",
+    "above consensus",
+    "below consensus",
+)
+_SHARE_METRIC_RE = re.compile(
+    r"占比|占.{0,6}(?:收入|营收|比|总额|总计|股本)|份额|市占率|比重|比例|share\s+of|%\s+of",
+    re.IGNORECASE,
+)
+_NON_GAAP_RE = re.compile(
+    r"(?:non[\s\-_]*gaap|非\s*gaap|非通用会计准则|经调整|调整后|adjusted|\badj\.?(?![a-z])|non[\s\-_]*ifrs|非\s*ifrs)",
+    re.IGNORECASE,
+)
+_GAAP_RE = re.compile(
+    r"(?:(?<![a-z])gaap(?![a-z])|通用会计准则|(?<![a-z])ifrs(?![a-z]))",
+    re.IGNORECASE,
+)
+_GUIDANCE_QUAL_RE = re.compile(
+    r"(?:指引|guidance|展望|outlook|中点|midpoint)",
+    re.IGNORECASE,
+)
+_CONSENSUS_QUAL_RE = re.compile(
+    r"(?:一致预期|市场预期|共识|consensus|street)",
+    re.IGNORECASE,
+)
+_METRIC_OVERLAP_STOPWORDS = frozenset(
+    {
+        "同比",
+        "环比",
+        "增速",
+        "增长",
+        "一季度",
+        "二季度",
+        "三季度",
+        "四季度",
+        "gaap",
+        "non",
+        "ifrs",
+        "adjusted",
+        "adj",
+        "usd",
+        "cny",
+        "hkd",
+        "rmb",
+        "total",
+        "company",
+        "group",
+        "指引",
+        "预期",
+        "一致预期",
+        "市场预期",
+        "经调整",
+        "调整后",
+        "中点",
+        "差异",
+        "占比",
+        "分部",
+    }
+)
+
+
+def _extract_accounting_basis(text: str) -> str:
+    """Return ``'non_gaap'``, ``'gaap'``, or ``''`` for accounting basis qualifiers in ``text``."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    if _NON_GAAP_RE.search(s):
+        return "non_gaap"
+    if _GAAP_RE.search(s):
+        return "gaap"
+    return ""
 
 
 @dataclasses.dataclass
@@ -293,6 +397,16 @@ def metrics_match(
     if has_margin_1 != has_margin_2:
         return False
 
+    # Prevent matching a level metric ("总营收") against a variance / beat-miss metric ("总营收指引中点较一致预期差异")
+    has_var_1 = any(w in s1 for w in _VARIANCE_WORDS)
+    has_var_2 = any(w in s2 for w in _VARIANCE_WORDS)
+    if has_var_1 != has_var_2:
+        return False
+
+    # Prevent matching a level metric ("广告收入") against a share/proportion metric ("广告收入占比")
+    if bool(_SHARE_METRIC_RE.search(s1)) != bool(_SHARE_METRIC_RE.search(s2)):
+        return False
+
     # Prevent matching a level metric ("EPS") against a sensitivity/delta expression ("费用每多 100 亿美元 EPS")
     sens_re = re.compile(
         r"每\s*(?:多|少|增|减|变动|提升|下降|上升|提高|降低|\+|-|\d)|敏感|弹性|sensitivity|per\s+\d",
@@ -301,25 +415,59 @@ def metrics_match(
     if bool(sens_re.search(s1)) != bool(sens_re.search(s2)):
         return False
 
+    # Accounting basis (GAAP vs Non-GAAP / 经调整): Non-GAAP never matches GAAP or unqualified GAAP metrics
+    b1 = _extract_accounting_basis(s1)
+    b2 = _extract_accounting_basis(s2)
+    if (b1 == "non_gaap") != (b2 == "non_gaap"):
+        return False
+    if b1 and b2 and b1 != b2:
+        return False
+
+    # Guidance vs consensus must not cross-match
+    has_guid_1 = bool(_GUIDANCE_QUAL_RE.search(s1))
+    has_guid_2 = bool(_GUIDANCE_QUAL_RE.search(s2))
+    has_cons_1 = bool(_CONSENSUS_QUAL_RE.search(s1))
+    has_cons_2 = bool(_CONSENSUS_QUAL_RE.search(s2))
+    if (has_guid_1 and has_cons_2 and not has_cons_1) or (
+        has_guid_2 and has_cons_1 and not has_cons_2
+    ):
+        return False
+
+    # Segment qualifier mismatch (both identified and different -> distinct metrics)
+    seg1 = _extract_segment_qualifier(s1)
+    seg2 = _extract_segment_qualifier(s2)
+    if seg1 and seg2 and seg1 != seg2:
+        return False
+
+    # Check known canonical metric groups BEFORE substring/token overlap so distinct
+    # financial lines sharing only a qualifier token (e.g. "GAAP 营业利润" vs "GAAP 净利润")
+    # never falsely match.
+    g1 = _specific_text_metric_group(s1, aliases)
+    g2 = _specific_text_metric_group(s2, aliases)
+    known_groups = (
+        set(DEFAULT_METRIC_ALIASES.keys())
+        | set((aliases or {}).keys())
+        | {"rpo", "pretax_income", "total_expense", "tax_rate", "shares"}
+    )
+    if g1 in known_groups and g2 in known_groups:
+        if g1 == g2:
+            return True
+        if {g1, g2} <= {"revenue", "cloud_revenue"} and ("cloud" in s1 or "云" in s1) and ("cloud" in s2 or "云" in s2):
+            return True
+        if {g1, g2} <= {"revenue", "aws_revenue"} and "aws" in s1 and "aws" in s2:
+            return True
+        return False
+
     if _alias_in_metric(s1, s2) or _alias_in_metric(s2, s1):
         return True
-    g1 = canonical_metric_group(s1, aliases)
-    g2 = canonical_metric_group(s2, aliases)
-    if g1 and g2 and g1 == g2:
+    cg1 = canonical_metric_group(s1, aliases)
+    cg2 = canonical_metric_group(s2, aliases)
+    if cg1 and cg2 and cg1 == cg2:
         return True
-    # Token overlap check for Chinese/English compound metrics
+    # Token overlap check for custom Chinese/English compound metrics
     tokens1 = set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]{2,}", s1))
     tokens2 = set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]{2,}", s2))
-    common = tokens1 & tokens2 - {
-        "同比",
-        "环比",
-        "增速",
-        "增长",
-        "一季度",
-        "二季度",
-        "三季度",
-        "四季度",
-    }
+    common = tokens1 & tokens2 - _METRIC_OVERLAP_STOPWORDS
     return len(common) > 0
 
 
@@ -706,6 +854,28 @@ _BUILTIN_KNOWN_SEGMENTS: tuple[tuple[str, str], ...] = (
     ("gaming", "gaming"),
     ("professional visualization", "professional_visualization"),
     ("automotive", "automotive"),
+    # Generic bilingual business segment qualifiers
+    ("核心本地商业", "core_local_commerce"),
+    ("core local commerce", "core_local_commerce"),
+    ("新业务", "new_initiatives"),
+    ("new initiatives", "new_initiatives"),
+    ("餐饮外卖", "food_delivery"),
+    ("外卖业务", "food_delivery"),
+    ("即时配送", "instant_delivery"),
+    ("到店酒旅", "instore_hotel"),
+    ("到店业务", "instore_hotel"),
+    ("闪购", "flash_purchase"),
+    ("云业务", "cloud"),
+    ("智能云", "cloud"),
+    ("电商业务", "ecommerce"),
+    ("跨境电商", "cross_border_ecommerce"),
+    ("增值服务", "vas"),
+    ("游戏业务", "gaming"),
+    ("金融科技", "fintech"),
+    ("企业服务", "enterprise"),
+    ("国际业务", "international"),
+    ("海外业务", "international"),
+    ("国内业务", "domestic"),
 )
 
 
@@ -717,8 +887,11 @@ def _extract_segment_qualifier(raw_metric: str) -> str:
     for phrase, canon_id in sorted(
         _BUILTIN_KNOWN_SEGMENTS, key=lambda kv: len(kv[0]), reverse=True
     ):
-        pat = rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])"
-        if re.search(pat, low):
+        if phrase[0].isascii():
+            pat = rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])"
+            if re.search(pat, low):
+                return canon_id
+        elif phrase in low:
             return canon_id
     return ""
 
@@ -737,8 +910,7 @@ def _same_text_metric(
         return False
 
     # Share/proportion words ("占收入", "占比") vs level/growth metric
-    share_re = re.compile(r"占比|占.{0,6}(?:收入|营收|比|总额)|share\s+of", re.IGNORECASE)
-    if bool(share_re.search(s1)) != bool(share_re.search(s2)):
+    if bool(_SHARE_METRIC_RE.search(s1)) != bool(_SHARE_METRIC_RE.search(s2)):
         return False
 
     g1 = _specific_text_metric_group(s1, aliases)
@@ -761,12 +933,216 @@ def _same_text_metric(
     elif g1 != g2 and g1 not in s2 and g2 not in s1:
         return False
 
-    # Segment qualifier check: skip conflict ONLY when BOTH sides identify a segment and their canonical ids differ
+    # Segment qualifier check: a segment metric never equals a different segment or a consolidated metric
     seg1 = _extract_segment_qualifier(m1)
     seg2 = _extract_segment_qualifier(m2)
-    if seg1 and seg2 and seg1 != seg2:
+    if seg1 != seg2:
         return False
     return True
+
+
+def metrics_strictly_same(
+    m1: str,
+    m2: str,
+    aliases: dict[str, list[str]] | None = None,
+    *,
+    for_conflict: bool = False,
+) -> bool:
+    """Strict same-metric check requiring both names to be present and agree on concept, basis, and segment.
+
+    When ``for_conflict=True``, guidance vs actual and consensus vs actual are also treated as
+    distinct items so they never produce false ``source_conflict`` findings.
+    """
+    if not (m1 or "").strip() or not (m2 or "").strip():
+        return False
+    if not _same_text_metric(m1, m2, aliases):
+        return False
+    if for_conflict:
+        s1 = " ".join(m1.lower().split())
+        s2 = " ".join(m2.lower().split())
+        if bool(_GUIDANCE_QUAL_RE.search(s1)) != bool(_GUIDANCE_QUAL_RE.search(s2)):
+            return False
+        if bool(_CONSENSUS_QUAL_RE.search(s1)) != bool(_CONSENSUS_QUAL_RE.search(s2)):
+            return False
+    return True
+
+
+@dataclasses.dataclass(frozen=True)
+class _RawSourceItem:
+    """Normalized raw numeric item extracted from a cited source for derived-percentage verification."""
+
+    value: float
+    unit: str
+    scale: float
+    currency: str | None
+    metric: str
+    period: str
+    source_id: str
+    label: str = ""
+
+
+_PCT_RANGE_RE = re.compile(
+    r"(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*[-–~至]\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*"
+    r"(千亿|百亿|百万|万亿|亿|万|billion|million|bn|mn|CNY_mn|CNY_100mn|CNY_bn|USD_mn|USD_bn|HKD_mn|HKD_bn|元|美元|港元)?",
+    re.IGNORECASE,
+)
+
+
+def _strip_pct_qualifiers(metric: str) -> str:
+    """Strip variance/growth/margin/share/guidance/consensus words to isolate the underlying base metric."""
+    s = " ".join((metric or "").lower().split())
+    for w in (*_VARIANCE_WORDS, *_GROWTH_WORDS):
+        s = s.replace(w, " ")
+    s = _SHARE_METRIC_RE.sub(" ", s)
+    s = _GUIDANCE_QUAL_RE.sub(" ", s)
+    s = _CONSENSUS_QUAL_RE.sub(" ", s)
+    # Margin -> underlying numerator (e.g. "营业利润率" -> "营业利润", "operating margin" -> "operating")
+    s = s.replace("毛利率", "毛利").replace("净利率", "净利润").replace("利润率", "利润")
+    s = re.sub(r"\bmargin\b", " ", s, flags=re.IGNORECASE)
+    return " ".join(s.split()).strip(" ()（）-—")
+
+
+def _classify_derived_pct_kind(fig: ExtractedFigure) -> str:
+    """Return ``'variance'``, ``'growth'``, ``'ratio'``, or ``''`` for a percentage figure."""
+    if fig.unit not in ("pct", "bp", "bps"):
+        return ""
+    m_low = (fig.metric or "").lower()
+    s_low = str((fig.location or {}).get("sentence") or "").lower()
+    combined = f"{m_low} {s_low}"
+    if any(w in m_low for w in _VARIANCE_WORDS) or any(
+        w in s_low for w in ("较一致预期", "较市场预期", "较预期", "较指引", "预期差", "差异", "偏离", "超预期", "低于预期", "vs consensus")
+    ):
+        return "variance"
+    if any(w in m_low for w in _GROWTH_WORDS) or any(
+        w in combined for w in ("同比", "环比", "增速", "yoy", "qoq")
+    ):
+        return "growth"
+    if any(w in m_low for w in _MARGIN_WORDS) or _SHARE_METRIC_RE.search(m_low) or _SHARE_METRIC_RE.search(s_low):
+        return "ratio"
+    return ""
+
+
+def _try_compute_derived_pct_from_items(
+    fig: ExtractedFigure,
+    items: list[_RawSourceItem],
+    *,
+    metric_aliases: dict[str, list[str]] | None = None,
+) -> tuple[bool, str, str]:
+    """Attempt to recompute a percentage figure (variance/growth/share/margin) from raw source items.
+
+    Returns ``(matched, ref, excerpt)``. Only compares compatible dimensions and matching base metrics/periods.
+    """
+    calc_kind = _classify_derived_pct_kind(fig)
+    if not calc_kind or len(items) < 2:
+        return False, "", ""
+
+    fig_p = normalize_period(fig.period)
+    base_metric = _strip_pct_qualifiers(fig.metric)
+    base_group = _specific_text_metric_group(base_metric, metric_aliases) if base_metric else ""
+    fig_pct_val = fig.value * 0.01 if fig.unit in ("bp", "bps") else fig.value
+    tol_pct = (
+        max(0.005, 0.5 * (10.0 ** (-fig.decimals)) * 0.01)
+        if fig.unit in ("bp", "bps")
+        else max(0.05, 0.5 * (10.0 ** (-fig.decimals)))
+    )
+
+    # Convert each raw item to its base monetary/count value
+    converted: list[tuple[_RawSourceItem, float, str, str]] = []
+    for it in items:
+        if it.unit in ("pct", "%", "bp", "bps", "x"):
+            continue
+        bval, bdim = _to_base(it.value, it.unit, it.scale, it.currency)
+        if bdim in ("unknown_currency", "unknown_per_share", "pct", "x"):
+            continue
+        it_p = normalize_period(it.period)
+        converted.append((it, bval, bdim, it_p))
+
+    if len(converted) < 2:
+        return False, "", ""
+
+    def _matches_base(it_metric: str) -> bool:
+        if not base_metric:
+            return True
+        if not it_metric:
+            return False
+        stripped_it = _strip_pct_qualifiers(it_metric)
+        if not stripped_it:
+            return False
+        if base_group and _specific_text_metric_group(stripped_it, metric_aliases) == base_group:
+            return True
+        return metrics_match(base_metric, stripped_it, metric_aliases)
+
+    allow_unsigned_diff = calc_kind == "variance" and fig_pct_val > 0 and any(
+        w in f"{fig.metric} {(fig.location or {}).get('sentence', '')}".lower()
+        for w in ("差异", "偏离", "差幅", "variance", "diff", "gap")
+    )
+
+    for i in range(len(converted)):
+        it_a, val_a, dim_a, p_a = converted[i]
+        for j in range(len(converted)):
+            if i == j:
+                continue
+            it_b, val_b, dim_b, p_b = converted[j]
+            if dim_a != dim_b or val_b == 0:
+                continue
+
+            if calc_kind == "variance":
+                if fig_p:
+                    if (p_a and p_a != fig_p) or (p_b and p_b != fig_p):
+                        continue
+                if base_metric and not (_matches_base(it_a.metric) and _matches_base(it_b.metric)):
+                    continue
+                if abs(val_a - val_b) == 0 and abs(fig_pct_val) > tol_pct:
+                    continue
+                signed_pct = ((val_a - val_b) / abs(val_b)) * 100.0
+                if abs(fig_pct_val - signed_pct) <= tol_pct * 1.0001 or (
+                    allow_unsigned_diff and abs(fig_pct_val - abs(signed_pct)) <= tol_pct * 1.0001
+                ):
+                    ref = it_a.source_id if it_a.source_id == it_b.source_id else f"{it_a.source_id},{it_b.source_id}"
+                    return (
+                        True,
+                        ref,
+                        f"由来源原始值计算验证：({it_a.value} {it_a.unit} - {it_b.value} {it_b.unit}) / {it_b.value} {it_b.unit} = {signed_pct:.2f}%",
+                    )
+
+            elif calc_kind == "growth":
+                if not p_a or not p_b or p_a == p_b:
+                    continue
+                if fig_p and p_a != fig_p:
+                    continue
+                if base_metric and not (_matches_base(it_a.metric) and _matches_base(it_b.metric)):
+                    continue
+                growth_pct = ((val_a - val_b) / abs(val_b)) * 100.0
+                if abs(fig_pct_val - growth_pct) <= tol_pct * 1.0001:
+                    ref = it_a.source_id if it_a.source_id == it_b.source_id else f"{it_a.source_id},{it_b.source_id}"
+                    return (
+                        True,
+                        ref,
+                        f"由来源原始值计算增速：({p_a} {it_a.value} {it_a.unit} / {p_b} {it_b.value} {it_b.unit} - 1) = {growth_pct:.2f}%",
+                    )
+
+            elif calc_kind == "ratio":
+                if fig_p:
+                    if (p_a and p_a != fig_p) or (p_b and p_b != fig_p):
+                        continue
+                elif p_a and p_b and p_a != p_b:
+                    continue
+                if val_b <= 0:
+                    continue
+                # Require numerator to match base metric or denominator to be revenue/total
+                den_group = _specific_text_metric_group(it_b.metric, metric_aliases) if it_b.metric else ""
+                if base_metric and not _matches_base(it_a.metric) and den_group != "revenue":
+                    continue
+                ratio_pct = (val_a / val_b) * 100.0
+                if abs(fig_pct_val - ratio_pct) <= tol_pct * 1.0001:
+                    ref = it_a.source_id if it_a.source_id == it_b.source_id else f"{it_a.source_id},{it_b.source_id}"
+                    return (
+                        True,
+                        ref,
+                        f"由来源原始值计算比率：{it_a.value} {it_a.unit} / {it_b.value} {it_b.unit} = {ratio_pct:.2f}%",
+                    )
+
+    return False, "", ""
 
 
 def _inspect_text_source(
@@ -799,7 +1175,7 @@ def _inspect_text_source(
                 continue
             seg1 = _extract_segment_qualifier(fig.metric)
             seg2 = _extract_segment_qualifier(sf.metric)
-            if seg1 and seg2 and seg1 != seg2:
+            if seg1 != seg2:
                 continue
         sf_p = normalize_period(sf.period)
         if fig_p:
@@ -808,18 +1184,39 @@ def _inspect_text_source(
             if not sf_p and all_body_periods and fig_p not in all_body_periods:
                 continue
         ok_val, _, _ = values_within_tolerance(
-            fig, sf.value, sf.unit, sf.scale
+            fig, sf.value, sf.unit, sf.scale, src_currency=sf.currency
         )
         if ok_val:
             excerpt = str(sf.location.get("sentence") or body[:160]).strip()
             return True, excerpt[:200], None, "", []
 
+    # Derived percentage pass: if fig is a variance/growth/ratio pct, check if computable from raw figures in body
+    if fig.unit in ("pct", "bp", "bps"):
+        raw_items = [
+            _RawSourceItem(
+                value=sf.value,
+                unit=sf.unit,
+                scale=sf.scale,
+                currency=sf.currency,
+                metric=sf.metric,
+                period=sf.period or (next(iter(all_body_periods)) if len(all_body_periods) == 1 else ""),
+                source_id=source_id,
+            )
+            for sf in src_figures
+            if not sf.exempt
+        ]
+        d_ok, _d_ref, d_excerpt = _try_compute_derived_pct_from_items(
+            fig, raw_items, metric_aliases=metric_aliases
+        )
+        if d_ok:
+            return True, d_excerpt[:200], None, "", []
+
     cands: list[MatchCandidate] = []
     best_reason: str | None = None
     best_hint: str = ""
 
-    # Second pass: classify discrepancies. In unstructured text, only report source_conflict
-    # when both metric name and unit positively locate the same metric and the value disagrees.
+    # Second pass: classify discrepancies. Only report source_conflict when the EXACT same metric,
+    # same period, and compatible dimension exist in the source and the value disagrees.
     for sf in src_figures:
         if sf.exempt:
             continue
@@ -829,7 +1226,7 @@ def _inspect_text_source(
 
         sf_p = normalize_period(sf.period)
         ok_val, unit_mis, _ = values_within_tolerance(
-            fig, sf.value, sf.unit, sf.scale
+            fig, sf.value, sf.unit, sf.scale, src_currency=sf.currency
         )
 
         # Period compatibility check (L36: period mismatch is unverified, NOT contradicted)
@@ -865,8 +1262,11 @@ def _inspect_text_source(
                         )
                     )
                 continue
+            if not sf_p and not all_body_periods:
+                # Source has no period at all: cannot confirm same period -> never raise conflict
+                continue
 
-        if not _same_text_metric(fig.metric, sf.metric, metric_aliases):
+        if not metrics_strictly_same(fig.metric, sf.metric, metric_aliases, for_conflict=True):
             continue
 
         fig_base, fig_dim = _to_base(fig.value, fig.unit, fig.scale, fig.currency)
@@ -875,7 +1275,7 @@ def _inspect_text_source(
             fig, fig_base, fig_dim, sf.unit, sf.scale, sf_base, sf_dim
         )
 
-        if unit_mis or not dims_ok:
+        if unit_mis:
             best_reason = best_reason or "unverified"
             best_hint = best_hint or "脚注指向的证据量纲与正文不一致"
             cands.append(
@@ -888,6 +1288,9 @@ def _inspect_text_source(
                     why=f"单位/量纲不匹配：正文为 {fig.raw} ({fig.unit})，来源 {source_id} 为 {sf.raw} ({sf.unit})",
                 )
             )
+        elif not dims_ok:
+            # Completely incompatible dimensions (e.g. pct vs CNY_mn) mean this is not the same item
+            continue
         else:
             best_reason = "source_conflict"
             best_hint = f"数值与来源 {source_id} 冲突"
@@ -903,7 +1306,7 @@ def _inspect_text_source(
             )
 
     if best_reason is None:
-        return False, "", "unverified", "来源文本中未找到匹配的指标与单位", cands
+        return False, "", "unverified", "来源里没有这一项", cands
 
     return False, "", best_reason, best_hint, cands
 
@@ -1992,7 +2395,7 @@ def match_figures(
                     figure=fig,
                     matched=False,
                     reason="unverified",
-                    hint=f"事实台账 {lookup_key} 指标（{f_metric}）与正文（{fig.metric}）不一致",
+                    hint=f"来源里没有这一项（事实台账 {lookup_key} 指标 {f_metric} 与正文 {fig.metric} 不一致）",
                 )
             f_period = normalize_period(frow.get("period"))
             fig_p = normalize_period(fig.period)
@@ -2001,7 +2404,7 @@ def match_figures(
                     figure=fig,
                     matched=False,
                     reason="unverified",
-                    hint=f"事实台账 {lookup_key} 期间（{f_period}）与正文（{fig_p}）不一致",
+                    hint=f"来源里没有这一项（事实台账 {lookup_key} 期间 {f_period} 与正文 {fig_p} 不一致）",
                 )
             f_val = float(frow["value"])
             f_unit = str(frow.get("unit") or "other")
@@ -2022,12 +2425,28 @@ def match_figures(
             dims_ok = _are_dimensions_compatible(
                 fig, fig_base, fig_dim, f_unit, 1.0, f_base, f_dim
             )
-            if unit_mis or not dims_ok:
+            if unit_mis:
                 return MatchOutcome(
                     figure=fig,
                     matched=False,
                     reason="unverified",
                     hint=f"事实台账 {lookup_key} 量纲（{f_unit}）与正文（{fig.unit}）不一致",
+                )
+            if not dims_ok or not metrics_strictly_same(
+                fig.metric, f_metric, metric_aliases, for_conflict=True
+            ):
+                return MatchOutcome(
+                    figure=fig,
+                    matched=False,
+                    reason="unverified",
+                    hint=f"来源里没有这一项（事实台账 {lookup_key} 指标或量纲与正文不对应）",
+                )
+            if fig_p and not f_period:
+                return MatchOutcome(
+                    figure=fig,
+                    matched=False,
+                    reason="unverified",
+                    hint=f"来源里没有这一项（事实台账 {lookup_key} 未标注期间）",
                 )
             return MatchOutcome(
                 figure=fig,
@@ -2074,63 +2493,111 @@ def match_figures(
                     ],
                 )
 
-            cands: list[MatchCandidate] = []
-            has_source_conflict = False
-            mismatch_hint = ""
+            fact_text = str(ev.get("fact") or "")
+            ev_period = normalize_period(ev.get("period"))
+            fact_periods = source_cache.periods(fact_text) if fact_text else frozenset()
+            fig_p = normalize_period(fig.period)
+
+            parsed_efs: list[tuple[str, str, float, str, str | None]] = []
             for ef in ev.get("figures") or []:
-                if not isinstance(ef, dict):
+                if not isinstance(ef, dict) or ef.get("value") is None:
                     continue
-                ef_metric = str(ef.get("metric") or "")
-                ef_period = normalize_period(ef.get("period"))
-                ef_val = float(ef.get("value", 0.0))
+                try:
+                    ef_val = float(ef["value"])
+                except (TypeError, ValueError):
+                    continue
+                ef_metric = str(ef.get("metric") or "").strip()
+                ef_period = normalize_period(ef.get("period")) or ev_period
                 ef_unit_raw = ef.get("unit") or "other"
+                ef_cur: str | None = None
                 if isinstance(ef_unit_raw, _PerShareUnit):
                     ef_unit: str = ef_unit_raw
+                    ef_cur = ef_unit_raw.currency
                 else:
                     ef_unit = str(ef_unit_raw)
                     if ef_unit == "per_share":
-                        ef_cur = _resolve_ef_per_share_currency(
-                            ef, ev, source_cache
-                        )
+                        ef_cur = _resolve_ef_per_share_currency(ef, ev, source_cache)
                         ef_unit = _PerShareUnit("per_share", currency=ef_cur)
+                parsed_efs.append((ef_metric, ef_period, ef_val, ef_unit, ef_cur))
 
-                if not metrics_match(fig.metric, ef_metric, metric_aliases):
-                    continue
-
-                fig_p = normalize_period(fig.period)
-                ok_val, unit_mis, _ = values_within_tolerance(fig, ef_val, ef_unit)
-
-                if fig_p and ef_period and fig_p != ef_period:
-                    if ok_val:
-                        mismatch_hint = mismatch_hint or "脚注指向的证据期间与正文不一致"
-                        cands.append(
-                            MatchCandidate(
-                                kind="evidence",
-                                id=eid,
-                                value=ef_val,
-                                unit=ef_unit,
-                                period=ef_period,
-                                why=f"期间不匹配：正文为 {fig_p}，来源 {eid} 为 {ef_period}",
-                            )
-                        )
-                    continue
-
+            # Pass 1: Positive match on structured figures[] — require compatible metric and period
+            for ef_metric, ef_period, ef_val, ef_unit, ef_cur in parsed_efs:
+                if fig.metric and ef_metric:
+                    if not metrics_match(fig.metric, ef_metric, metric_aliases):
+                        continue
+                    if _extract_segment_qualifier(fig.metric) != _extract_segment_qualifier(ef_metric):
+                        continue
+                if fig_p:
+                    if ef_period and ef_period != fig_p:
+                        continue
+                    if not ef_period and fact_periods and fig_p not in fact_periods:
+                        continue
+                ok_val, _, _ = values_within_tolerance(
+                    fig, ef_val, ef_unit, src_currency=ef_cur
+                )
                 if ok_val:
                     return MatchOutcome(
                         figure=fig,
                         matched=True,
                         kind="evidence",
                         ref=eid,
-                        excerpt=str(ev.get("fact") or ""),
+                        excerpt=fact_text,
                     )
 
+            # Pass 2: Discrepancy classification on structured figures[] — ONLY compare same-metric,
+            # same-period entries; never turn an unrelated figure into a conflict or false unit mismatch.
+            cands: list[MatchCandidate] = []
+            has_source_conflict = False
+            mismatch_hint = ""
+            for ef_metric, ef_period, ef_val, ef_unit, ef_cur in parsed_efs:
+                if not metrics_strictly_same(
+                    fig.metric, ef_metric, metric_aliases, for_conflict=True
+                ):
+                    continue
+                ok_val, unit_mis, _ = values_within_tolerance(
+                    fig, ef_val, ef_unit, src_currency=ef_cur
+                )
+                if fig_p:
+                    if ef_period and ef_period != fig_p:
+                        if ok_val:
+                            mismatch_hint = mismatch_hint or "脚注指向的证据期间与正文不一致"
+                            cands.append(
+                                MatchCandidate(
+                                    kind="evidence",
+                                    id=eid,
+                                    value=ef_val,
+                                    unit=ef_unit,
+                                    period=ef_period,
+                                    why=f"期间不匹配：正文为 {fig_p}，来源 {eid} 为 {ef_period}",
+                                )
+                            )
+                        continue
+                    if not ef_period:
+                        if fact_periods and fig_p not in fact_periods:
+                            if ok_val:
+                                other_p = sorted(fact_periods)[0]
+                                mismatch_hint = mismatch_hint or "脚注指向的证据期间与正文不一致"
+                                cands.append(
+                                    MatchCandidate(
+                                        kind="evidence",
+                                        id=eid,
+                                        value=ef_val,
+                                        unit=ef_unit,
+                                        period=other_p,
+                                        why=f"期间不匹配：正文为 {fig_p}，来源 {eid} 为 {other_p}",
+                                    )
+                                )
+                            continue
+                        if not fact_periods:
+                            # Period unconfirmed in source -> never emit conflict
+                            continue
+
                 fig_base, fig_dim = _to_base(fig.value, fig.unit, fig.scale, fig.currency)
-                ef_base, ef_dim = _to_base(ef_val, ef_unit, 1.0)
+                ef_base, ef_dim = _to_base(ef_val, ef_unit, 1.0, ef_cur)
                 dims_ok = _are_dimensions_compatible(
                     fig, fig_base, fig_dim, ef_unit, 1.0, ef_base, ef_dim
                 )
-
-                if unit_mis or not dims_ok:
+                if unit_mis:
                     mismatch_hint = mismatch_hint or "脚注指向的证据量纲与正文不一致"
                     cands.append(
                         MatchCandidate(
@@ -2142,6 +2609,9 @@ def match_figures(
                             why=f"单位/量纲不匹配：正文为 {fig.raw} ({fig.unit})，来源 {eid} 为 {ef_val} {ef_unit}",
                         )
                     )
+                elif not dims_ok:
+                    # Incompatible dimension (e.g. pct vs CNY_mn) is not the same item
+                    continue
                 else:
                     has_source_conflict = True
                     cands.append(
@@ -2155,8 +2625,47 @@ def match_figures(
                         )
                     )
 
-            # Also inspect evidence fact text if structured figures[] did not match
-            fact_text = str(ev.get("fact") or "")
+            # Derived percentage computation from structured figures[] + fact_text (variance/growth/share/margin)
+            if not has_source_conflict and fig.unit in ("pct", "bp", "bps"):
+                ev_raw_items: list[_RawSourceItem] = [
+                    _RawSourceItem(
+                        value=ef_val,
+                        unit=ef_unit,
+                        scale=1.0,
+                        currency=ef_cur,
+                        metric=ef_metric,
+                        period=ef_period,
+                        source_id=eid,
+                    )
+                    for ef_metric, ef_period, ef_val, ef_unit, ef_cur in parsed_efs
+                ]
+                if fact_text:
+                    for sf in source_cache.figures(fact_text):
+                        if not sf.exempt:
+                            ev_raw_items.append(
+                                _RawSourceItem(
+                                    value=sf.value,
+                                    unit=sf.unit,
+                                    scale=sf.scale,
+                                    currency=sf.currency,
+                                    metric=sf.metric,
+                                    period=sf.period or ev_period,
+                                    source_id=eid,
+                                )
+                            )
+                d_ok, _d_ref, d_excerpt = _try_compute_derived_pct_from_items(
+                    fig, ev_raw_items, metric_aliases=metric_aliases
+                )
+                if d_ok:
+                    return MatchOutcome(
+                        figure=fig,
+                        matched=True,
+                        kind="derived",
+                        ref=eid,
+                        excerpt=d_excerpt,
+                    )
+
+            # Also inspect evidence fact text if structured figures[] did not reach a conclusion
             if not cands and fact_text:
                 f_hit, f_excerpt, f_reason, f_hint, f_cands = _inspect_text_source(
                     fig,
@@ -2627,6 +3136,132 @@ def match_figures(
             if matched_out is not None:
                 outcomes.append(matched_out)
                 continue
+            # Cross-target derived percentage check (e.g. [引用1][引用2] providing guidance + consensus)
+            if (
+                len(targets) >= 2
+                and fig.unit in ("pct", "bp", "bps")
+                and not any(o.reason == "source_conflict" for o in failed_outs)
+            ):
+                combined_raw: list[_RawSourceItem] = []
+                for t in targets:
+                    if t.startswith("evidence:"):
+                        eid = t.split(":", 1)[1].strip()
+                        ev = evidence_by_id.get(eid)
+                        if not ev:
+                            norm_eid = eid.replace("-", "").upper()
+                            for k_id, v_ev in evidence_by_id.items():
+                                if k_id.replace("-", "").upper() == norm_eid:
+                                    ev = v_ev
+                                    eid = k_id
+                                    break
+                        if ev and not _is_legacy_thesis_evidence(ev):
+                            ev_p = normalize_period(ev.get("period"))
+                            for ef in ev.get("figures") or []:
+                                if isinstance(ef, dict) and ef.get("value") is not None:
+                                    try:
+                                        combined_raw.append(
+                                            _RawSourceItem(
+                                                value=float(ef["value"]),
+                                                unit=str(ef.get("unit") or "other"),
+                                                scale=1.0,
+                                                currency=None,
+                                                metric=str(ef.get("metric") or ""),
+                                                period=normalize_period(ef.get("period")) or ev_p,
+                                                source_id=eid,
+                                            )
+                                        )
+                                    except (TypeError, ValueError):
+                                        pass
+                            ftxt = str(ev.get("fact") or "")
+                            if ftxt:
+                                for sf in source_cache.figures(ftxt):
+                                    if not sf.exempt:
+                                        combined_raw.append(
+                                            _RawSourceItem(
+                                                value=sf.value,
+                                                unit=sf.unit,
+                                                scale=sf.scale,
+                                                currency=sf.currency,
+                                                metric=sf.metric,
+                                                period=sf.period or ev_p,
+                                                source_id=eid,
+                                            )
+                                        )
+                    elif t.startswith("prov:"):
+                        pid = t.split(":", 1)[1].strip()
+                        prec = prov_map.get(pid)
+                        if not prec:
+                            for k, v in prov_map.items():
+                                if k.startswith(pid):
+                                    prec, pid = v, k
+                                    break
+                        if prec and not _is_draft_provenance_record(prec, draft_path):
+                            btxt = str(
+                                prec.get("body")
+                                or prec.get("body_inline")
+                                or prec.get("result_snippet")
+                                or ""
+                            )
+                            if btxt:
+                                b_periods = source_cache.periods(btxt)
+                                def_p = next(iter(b_periods)) if len(b_periods) == 1 else ""
+                                for sf in source_cache.figures(btxt):
+                                    if not sf.exempt:
+                                        combined_raw.append(
+                                            _RawSourceItem(
+                                                value=sf.value,
+                                                unit=sf.unit,
+                                                scale=sf.scale,
+                                                currency=sf.currency,
+                                                metric=sf.metric,
+                                                period=sf.period or def_p,
+                                                source_id=pid,
+                                            )
+                                        )
+                    elif t.startswith("f:"):
+                        fid = t[2:].strip()
+                        frow = facts_map.get(fid)
+                        if frow and frow.get("value") is not None:
+                            combined_raw.append(
+                                _RawSourceItem(
+                                    value=float(frow["value"]),
+                                    unit=str(frow.get("unit") or "other"),
+                                    scale=1.0,
+                                    currency=frow.get("currency"),
+                                    metric=str(frow.get("metric") or ""),
+                                    period=normalize_period(frow.get("period")),
+                                    source_id=fid,
+                                )
+                            )
+                    elif t.startswith("model:"):
+                        m_spec = t.split(":", 1)[1].strip()
+                        c_info = cells_map.get(m_spec) or cells_map.get(_normalize_model_spec(m_spec))
+                        if c_info and not c_info.get("error") and c_info.get("value") is not None:
+                            combined_raw.append(
+                                _RawSourceItem(
+                                    value=float(c_info["value"]),
+                                    unit=str(c_info.get("unit") or "other"),
+                                    scale=1.0,
+                                    currency=c_info.get("currency"),
+                                    metric=str(c_info.get("metric") or ""),
+                                    period=normalize_period(c_info.get("period")),
+                                    source_id=m_spec,
+                                )
+                            )
+                d_ok, d_ref, d_excerpt = _try_compute_derived_pct_from_items(
+                    fig, combined_raw, metric_aliases=metric_aliases
+                )
+                if d_ok:
+                    outcomes.append(
+                        MatchOutcome(
+                            figure=fig,
+                            matched=True,
+                            kind="derived",
+                            ref=d_ref,
+                            excerpt=d_excerpt,
+                        )
+                    )
+                    continue
             if failed_outs:
                 outcomes.append(_merge_failed_outcomes(fig, failed_outs))
                 continue
@@ -2635,7 +3270,7 @@ def match_figures(
                     figure=fig,
                     matched=False,
                     reason="unverified",
-                    hint=f"脚注来源 {targets[0]} 中未找到匹配指标或数值",
+                    hint=f"来源里没有这一项（{targets[0]}）",
                 )
             )
             continue

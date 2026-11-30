@@ -123,7 +123,8 @@ publish:
     - "gpt-6.2-sol-oauth"
     - "claude-opus-5-5-oauth"
   audit_timeout_s: 300
-  audit_concurrency: 4
+  audit_concurrency: 8
+  audit_judge_batch_size: 50
   audit_total_timeout_s: 1800
   approval_ttl_hours: 168
   max_file_bytes: 20971520

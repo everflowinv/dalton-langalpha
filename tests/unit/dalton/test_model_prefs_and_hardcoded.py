@@ -229,7 +229,8 @@ def test_settings_defaults_empty_when_dalton_yaml_missing_and_single_assist_sour
     assert empty_cfg.publish.audit_model == ""
     assert empty_cfg.publish.audit_fallback_models == []
     assert empty_cfg.publish.audit_timeout_s == 300.0
-    assert empty_cfg.publish.audit_concurrency == 4
+    assert empty_cfg.publish.audit_concurrency == 8
+    assert empty_cfg.publish.audit_judge_batch_size == 50
     assert empty_cfg.publish.audit_total_timeout_s == 1800.0
     assert empty_cfg.publish.reviewer_models == []
     assert empty_cfg.conversations.embedding_model == ""

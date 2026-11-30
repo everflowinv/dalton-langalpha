@@ -122,7 +122,8 @@ class DaltonPublishConfig(BaseModel):
     language_model: str = ""
     audit_fallback_models: list[str] = Field(default_factory=list)
     audit_timeout_s: float = Field(default=300.0, gt=0)
-    audit_concurrency: int = Field(default=4, ge=1, le=16)
+    audit_concurrency: int = Field(default=8, ge=1, le=32)
+    audit_judge_batch_size: int = Field(default=50, ge=1, le=100)
     # Wall-time budget for one whole audit (extraction, labelling, matching, judge), seconds.
     audit_total_timeout_s: float = Field(default=1800.0, gt=0)
     audit_prompt_version: str = "audit_v1"

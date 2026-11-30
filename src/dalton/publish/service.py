@@ -37,6 +37,7 @@ from src.dalton.publish.audit import (
     format_audit_summary_from_dict,
     render_annotated_draft,
     render_audit_md,
+    serialize_paragraph_cache,
     try_load_reusable_audit_from_md,
 )
 from src.dalton.publish.files import (
@@ -66,7 +67,7 @@ from src.dalton.publish.numbers import (
     parse_footnotes,
 )
 from src.dalton.publish.review import ReviewBundle, run_review
-from src.dalton.settings import get_dalton_config
+from src.dalton.settings import get_dalton_audit_cache_hmac_key, get_dalton_config
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
@@ -83,6 +84,13 @@ def _derive_sidecar_paths(draft_path: str) -> tuple[str, str]:
     stem = p.stem
     parent = str(p.parent) if str(p.parent) != "." else "drafts"
     return f"{parent}/{stem}.audit.md", f"{parent}/{stem}.annotated.md"
+
+
+def _derive_para_cache_path(draft_path: str) -> str:
+    p = Path(draft_path)
+    stem = p.stem
+    parent = str(p.parent) if str(p.parent) != "." else "drafts"
+    return f"{parent}/{stem}.audit.cache.json"
 
 
 async def _read_optional_text(backend: Any, path: str) -> str | None:
@@ -1028,7 +1036,9 @@ async def run_check_draft(
         backend, draft_text, facts_text
     )
     audit_path, annotated_path = _derive_sidecar_paths(draft_path)
+    para_cache_path = _derive_para_cache_path(draft_path)
     existing_audit_md = await _read_optional_text(backend, audit_path)
+    existing_para_cache = await _read_optional_text(backend, para_cache_path)
     # A5: the reusable-audit hash re-serialises every input (all provenance
     # bodies included), so it runs in a subprocess with its own capped sub-budget
     # when an existing sidecar is present.
@@ -1102,6 +1112,8 @@ async def run_check_draft(
             user_id=user_id,
             workspace_id=workspace_id,
             thread_id=thread_id,
+            previous_paragraph_cache=existing_para_cache,
+            require_paragraph_cache_hmac=bool(get_dalton_audit_cache_hmac_key()),
             deadline=audit_deadline,
         )
     except AuditBuildTimeout as e:
@@ -1114,6 +1126,10 @@ async def run_check_draft(
     annotated_md = await asyncio.to_thread(render_annotated_draft, draft_text, audit)
     await backend.awrite_text(audit_path, audit_md)
     await backend.awrite_text(annotated_path, annotated_md)
+    if audit.paragraph_cache:
+        await backend.awrite_text(
+            para_cache_path, serialize_paragraph_cache(audit.paragraph_cache)
+        )
 
     unrecalc_lead = f"{'；'.join(unrecalc_warnings)}。" if unrecalc_warnings else ""
     facts_suffix = f"（{facts_notice}）" if facts_notice else ""
@@ -1882,7 +1898,9 @@ async def _run_publish_state_machine(
                 backend, thesis_doc, draft_path=draft_path
             )
         audit_path, annotated_path = _derive_sidecar_paths(draft_path)
+        para_cache_path = _derive_para_cache_path(draft_path)
         existing_audit_md = await _read_optional_text(backend, audit_path)
+        existing_para_cache = await _read_optional_text(backend, para_cache_path)
         audit = None
         if existing_audit_md:
             cache_check_deadline = min(
@@ -1923,6 +1941,8 @@ async def _run_publish_state_machine(
                     user_id=user_id,
                     workspace_id=workspace_id,
                     thread_id=thread_id,
+                    previous_paragraph_cache=existing_para_cache,
+                    require_paragraph_cache_hmac=True,
                     deadline=audit_deadline,
                 )
             except AuditBuildTimeout as e:
@@ -1948,6 +1968,10 @@ async def _run_publish_state_machine(
             await backend.awrite_text(
                 annotated_path, await asyncio.to_thread(render_annotated_draft, draft_text, audit)
             )
+            if audit.paragraph_cache and get_dalton_audit_cache_hmac_key() is not None:
+                await backend.awrite_text(
+                    para_cache_path, serialize_paragraph_cache(audit.paragraph_cache)
+                )
         else:
             audit.unrecalculated_model_warnings = unrecalc_warnings
             if unrecalc_warnings and any(
