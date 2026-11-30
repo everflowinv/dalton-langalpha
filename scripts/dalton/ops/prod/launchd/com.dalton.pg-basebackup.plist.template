@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchAgent template for daily PostgreSQL 18 incremental physical backup (04:30 local time,
+  staggered from com.dalton.pg-backup at 03:00 and com.dalton.db-offsite at 03:40).
+  Takes a full base backup on the first run of each ISO week and incremental backups on other days.
+  Install to ~/Library/LaunchAgents/com.dalton.pg-basebackup.plist:
+    1. Replace __REPO__, __HOME__, and __LOG_DIR__ with host paths.
+    2. Load with: launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.dalton.pg-basebackup.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.dalton.pg-basebackup</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>__REPO__/scripts/dalton/ops/prod/pg_incremental_backup.sh</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>__REPO__</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/opt/postgresql@18/bin:/usr/local/opt/postgresql@18/bin:/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HOME</key>
+        <string>__HOME__</string>
+        <key>DALTON_EXTERNAL_MOUNT_ROOT</key>
+        <string>/Volumes/EveSSD</string>
+        <key>DALTON_BACKUP_ROOT</key>
+        <string>/Volumes/EveSSD/Dalton/backups</string>
+        <key>DALTON_PG_BASE_BACKUP_DIR</key>
+        <string>/Volumes/EveSSD/Dalton/backups/pg-base</string>
+        <key>DALTON_PG_BASE_RETAIN_WEEKS</key>
+        <string>4</string>
+        <key>DALTON_PG_BASE_MIN_FREE_GB</key>
+        <string>50</string>
+    </dict>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>4</integer>
+        <key>Minute</key>
+        <integer>30</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>__LOG_DIR__/dalton-pg-basebackup.log</string>
+    <key>StandardErrorPath</key>
+    <string>__LOG_DIR__/dalton-pg-basebackup.log</string>
+</dict>
+</plist>

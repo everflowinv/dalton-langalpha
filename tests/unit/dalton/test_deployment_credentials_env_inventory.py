@@ -290,18 +290,18 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     baseline_total = sum(len(inv[c]) for c in categories)
     assert baseline_total == 460, f"Expected 460 baseline env keys across A/B/C/D, got {baseline_total}"
 
-    # §1.7 incremental ledger: 20 standalone A6 + 141 ops C3 (+DALTON_FROZEN_PACK_SPACE_MULTIPLIER, PR #529; +11 deploy_main image/bridge overrides and DALTON_PYPI_MIRROR, lane 126) + 41 src/plugin additions (15 from research bridge batch 4 + 3 from personal email batch 2 + 1 channel quota fallback) = 202
-    assert len(inv["1_7_2_a6"]) == 20, f"Expected 20 §1.7.2 A6 keys, got {len(inv['1_7_2_a6'])}"
-    assert len(inv["1_7_2_c3"]) == 141, f"Expected 141 §1.7.2 C3 keys, got {len(inv['1_7_2_c3'])}"
+    # §1.7 incremental ledger: 26 standalone A6 (+6 pg incremental backup/restore, lane 141) + 142 ops C3 (+1 DALTON_PG_BASEBACKUP_DETAIL_LOG, lane 141) + 41 src/plugin additions = 209
+    assert len(inv["1_7_2_a6"]) == 26, f"Expected 26 §1.7.2 A6 keys, got {len(inv['1_7_2_a6'])}"
+    assert len(inv["1_7_2_c3"]) == 142, f"Expected 142 §1.7.2 C3 keys, got {len(inv['1_7_2_c3'])}"
     assert len(inv["1_7_3"]) == 41, f"Expected 41 §1.7.3 src/plugin keys, got {len(inv['1_7_3'])}"
     assert inv["1_7_2_a6"] & inv["1_7_2_c3"] == set()
     assert (inv["1_7_2_a6"] | inv["1_7_2_c3"]) & inv["1_7_3"] == set()
-    assert len(inv["1_7"]) == 202, f"Expected 202 §1.7 archived keys, got {len(inv['1_7'])}"
+    assert len(inv["1_7"]) == 209, f"Expected 209 §1.7 archived keys, got {len(inv['1_7'])}"
 
     baseline_all = inv["A"] | inv["B"] | inv["C"] | inv["D"]
     overlap_17 = baseline_all & inv["1_7"]
     assert overlap_17 == set(), f"§1.7 overlaps §1.2-§1.5 baseline: {sorted(overlap_17)}"
-    assert len(baseline_all | inv["1_7"]) == 662
+    assert len(baseline_all | inv["1_7"]) == 669
 
     b1_catalog_names = {spec.name for spec in BATCH1_FIELD_SPECS}
     assert len(b1_catalog_names) == 6
