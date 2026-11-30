@@ -1193,8 +1193,9 @@ def run_backup(
             if chosen_kind == "incremental" and summarize_wal != "on":
                 raise BackupError(
                     "summarize_wal is off on the PostgreSQL server. Enable it online with: "
-                    "ALTER SYSTEM SET summarize_wal = on; ALTER SYSTEM SET wal_summary_keep_time = '14d'; "
-                    "SELECT pg_reload_conf();"
+                    "psql -c \"ALTER SYSTEM SET summarize_wal = on\" "
+                    "-c \"ALTER SYSTEM SET wal_summary_keep_time = '14d'\" -c \"SELECT pg_reload_conf()\" "
+                    "(each ALTER SYSTEM in its own -c)."
                 )
 
             req_bytes = compute_required_free_bytes(

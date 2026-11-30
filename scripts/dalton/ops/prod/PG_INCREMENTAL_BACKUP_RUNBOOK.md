@@ -55,11 +55,13 @@
 
 ## 1. 在线开启 `summarize_wal` 并设置保留窗口（零停机）
 
-执行以下 SQL（仅触发 `SIGHUP` 重载，保持所有现有连接正常）：
+执行以下命令（每条 `ALTER SYSTEM` 单独一个 `-c`：它不能和其他语句放在同一个事务里；`pg_reload_conf()` 只重载配置，现有连接照常工作）：
 
 ```bash
-docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -c \
-  "ALTER SYSTEM SET summarize_wal = on; ALTER SYSTEM SET wal_summary_keep_time = '14d'; SELECT pg_reload_conf();"
+docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres \
+  -c "ALTER SYSTEM SET summarize_wal = on" \
+  -c "ALTER SYSTEM SET wal_summary_keep_time = '14d'" \
+  -c "SELECT pg_reload_conf()"
 ```
 
 **预期输出**：
@@ -84,8 +86,10 @@ docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -c \
 
 **失败回退**：
 ```bash
-docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -c \
-  "ALTER SYSTEM RESET summarize_wal; ALTER SYSTEM RESET wal_summary_keep_time; SELECT pg_reload_conf();"
+docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres \
+  -c "ALTER SYSTEM RESET summarize_wal" \
+  -c "ALTER SYSTEM RESET wal_summary_keep_time" \
+  -c "SELECT pg_reload_conf()"
 ```
 执行后立即恢复默认关闭状态，对运行中业务零影响。
 

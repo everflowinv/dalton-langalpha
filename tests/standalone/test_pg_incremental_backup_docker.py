@@ -159,13 +159,14 @@ def test_real_postgres18_full_plus_incremental_backup_and_restore(tmp_path: Path
             raise AssertionError("Source postgres:18 container did not become ready in time")
 
         # 1. Enable summarize_wal + wal_summary_keep_time online (no restart)
-        _psql(
-            src_container,
-            "ALTER SYSTEM SET summarize_wal = on; "
-            "ALTER SYSTEM SET wal_summary_keep_time = '14d'; "
-            "SELECT pg_reload_conf();",
-            password=pg_password,
-        )
+        # ALTER SYSTEM cannot run inside a transaction block, so each statement
+        # goes in its own psql call (same as the runbook).
+        for stmt in (
+            "ALTER SYSTEM SET summarize_wal = on",
+            "ALTER SYSTEM SET wal_summary_keep_time = '14d'",
+            "SELECT pg_reload_conf()",
+        ):
+            _psql(src_container, stmt, password=pg_password)
         assert _psql(src_container, "SHOW summarize_wal;", password=pg_password) == "on"
         assert _psql(src_container, "SHOW archive_mode;", password=pg_password) == "off"
 
