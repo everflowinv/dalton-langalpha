@@ -880,141 +880,170 @@ async def complete_journal_done(
 
     async def _do_update(c: Any) -> dict[str, Any] | None:
         async with c.cursor(row_factory=dict_row) as cur:
+            # Lock the parent row for this attempt first so any concurrent
+            # `complete_journal_failed(..., state='indeterminate')` on the same
+            # attempt commits before we inspect `dalton_llm_journal_attempts`.
             await cur.execute(
-                f"""
-                WITH updated_journal AS (
+                """
+                SELECT state
+                FROM dalton_llm_journal
+                WHERE invocation_id = %s AND attempt = %s
+                FOR UPDATE
+                """,
+                (invocation_id, int(attempt)),
+            )
+            await cur.fetchone()
+
+            # Read the attempt's settled status in the next statement (a fresh
+            # READ COMMITTED snapshot after the parent row lock) so parent row
+            # billing and attempt-ledger insertion share one decision.
+            await cur.execute(
+                """
+                SELECT 1 AS settled
+                FROM dalton_llm_journal_attempts
+                WHERE invocation_id = %s
+                  AND attempt = %s
+                  AND (
+                      cash_usd <> 0
+                      OR notional_usd <> 0
+                      OR usage_known = TRUE
+                  )
+                LIMIT 1
+                """,
+                (invocation_id, int(attempt)),
+            )
+            already_settled = (await cur.fetchone()) is not None
+
+            if already_settled:
+                await cur.execute(
+                    f"""
                     UPDATE dalton_llm_journal
                     SET state = 'done',
                         completed_at = NOW(),
                         response = %s::jsonb,
                         usage = {usage_clause},
-                        -- A late `done` after this same attempt was already marked
-                        -- `indeterminate` (which folded the attempt's cost in) must not
-                        -- add the cost a second time; the response is still written.
-                        cash_usd = COALESCE(cash_usd, 0) + CASE WHEN state = 'indeterminate' AND EXISTS (
-                            SELECT 1 FROM dalton_llm_journal_attempts a0
-                            WHERE a0.invocation_id = dalton_llm_journal.invocation_id
-                              AND a0.attempt = dalton_llm_journal.attempt
-                              AND NOT (a0.error_kind = 'crash' AND a0.usage_known = FALSE
-                                       AND a0.cash_usd = 0 AND a0.notional_usd = 0)
-                        ) THEN 0 ELSE %s END,
-                        notional_usd = COALESCE(notional_usd, 0) + CASE WHEN state = 'indeterminate' AND EXISTS (
-                            SELECT 1 FROM dalton_llm_journal_attempts a0
-                            WHERE a0.invocation_id = dalton_llm_journal.invocation_id
-                              AND a0.attempt = dalton_llm_journal.attempt
-                              AND NOT (a0.error_kind = 'crash' AND a0.usage_known = FALSE
-                                       AND a0.cash_usd = 0 AND a0.notional_usd = 0)
-                        ) THEN 0 ELSE %s END,
                         provider = COALESCE(%s, provider),
                         billing_type = COALESCE(%s, billing_type),
                         error_kind = NULL,
                         error_text = NULL{model_update_sql}
-                    -- Only the attempt that claimed the row writes it back. A stale
-                    -- mark (pending -> indeterminate) keeps the attempt number, so
-                    -- that attempt may still settle it; a takeover bumps the attempt
-                    -- and shuts the older worker out of updating state/response while
-                    -- `recorded_attempt` + `late_parent_sync` below settle its unique
-                    -- attempt cost and fold its cost/usage back into the parent row.
                     WHERE invocation_id = %s AND attempt = %s
                       AND state IN ('pending', 'indeterminate')
                     RETURNING *
-                ),
-                already_settled AS (
-                    SELECT 1
-                    FROM dalton_llm_journal_attempts a
-                    WHERE a.invocation_id = %s
-                      AND a.attempt = %s
-                      AND NOT (
-                          a.error_kind = 'crash'
-                          AND a.usage_known = FALSE
-                          AND a.cash_usd = 0
-                          AND a.notional_usd = 0
-                      )
-                    LIMIT 1
-                ),
-                recorded_attempt AS (
-                    INSERT INTO dalton_llm_journal_attempts (
-                        invocation_id, attempt, call_seq, user_id, scope_ref, purpose, model_key,
-                        provider, billing_type, outcome, error_kind, usage,
-                        cash_usd, notional_usd, usage_known, unknown_usage_calls, occurred_at
-                    )
-                    SELECT
-                        j.invocation_id,
-                        v.att,
-                        r.call_seq,
-                        j.user_id,
-                        j.scope_ref,
-                        j.purpose,
-                        COALESCE(r.model_key, {attempt_model_sql}),
-                        COALESCE(r.provider, %s::text, j.provider),
-                        COALESCE(r.billing_type, %s::text, j.billing_type),
-                        r.outcome,
-                        r.error_kind,
-                        r.usage,
-                        COALESCE(r.cash_usd, 0),
-                        COALESCE(r.notional_usd, 0),
-                        COALESCE(r.usage_known, TRUE),
-                        COALESCE(r.unknown_usage_calls, 0),
-                        COALESCE(r.occurred_at, j.claimed_at, NOW())
-                    FROM dalton_llm_journal j
-                    CROSS JOIN jsonb_to_recordset(%s::jsonb) AS r(
-                        call_seq INT,
-                        model_key TEXT,
-                        provider TEXT,
-                        billing_type TEXT,
-                        outcome TEXT,
-                        error_kind TEXT,
-                        usage JSONB,
-                        cash_usd NUMERIC,
-                        notional_usd NUMERIC,
-                        usage_known BOOLEAN,
-                        unknown_usage_calls INT,
-                        occurred_at TIMESTAMPTZ
-                    )
-                    JOIN (VALUES (%s::text, %s::int)) AS v(inv_id, att)
-                      ON j.invocation_id = v.inv_id
-                    WHERE NOT EXISTS (SELECT 1 FROM already_settled)
-                    ON CONFLICT (invocation_id, attempt, call_seq) DO UPDATE
-                    SET model_key = EXCLUDED.model_key,
-                        provider = EXCLUDED.provider,
-                        billing_type = EXCLUDED.billing_type,
-                        outcome = EXCLUDED.outcome,
-                        error_kind = EXCLUDED.error_kind,
-                        usage = EXCLUDED.usage,
-                        cash_usd = EXCLUDED.cash_usd,
-                        notional_usd = EXCLUDED.notional_usd,
-                        usage_known = EXCLUDED.usage_known,
-                        unknown_usage_calls = EXCLUDED.unknown_usage_calls,
-                        occurred_at = EXCLUDED.occurred_at
-                    WHERE dalton_llm_journal_attempts.error_kind = 'crash'
-                      AND dalton_llm_journal_attempts.usage_known = FALSE
-                      AND dalton_llm_journal_attempts.cash_usd = 0
-                      AND dalton_llm_journal_attempts.notional_usd = 0
-                    RETURNING invocation_id, attempt, call_seq, usage, cash_usd, notional_usd
-                ),
-                {_LATE_PARENT_SYNC_CTES}
-                SELECT * FROM updated_journal
-                """,
-                (
-                    resp_json,
-                    usage_param_json,
-                    cash_usd,
-                    notional_usd,
-                    provider,
-                    billing_type,
-                    *model_update_params,
-                    invocation_id,
-                    int(attempt),
-                    invocation_id,
-                    int(attempt),
-                    *attempt_model_params,
-                    provider,
-                    billing_type,
-                    records_json,
-                    invocation_id,
-                    int(attempt),
-                ),
-            )
+                    """,
+                    (
+                        resp_json,
+                        usage_param_json,
+                        provider,
+                        billing_type,
+                        *model_update_params,
+                        invocation_id,
+                        int(attempt),
+                    ),
+                )
+            else:
+                await cur.execute(
+                    f"""
+                    WITH updated_journal AS (
+                        UPDATE dalton_llm_journal
+                        SET state = 'done',
+                            completed_at = NOW(),
+                            response = %s::jsonb,
+                            usage = {usage_clause},
+                            cash_usd = COALESCE(cash_usd, 0) + %s,
+                            notional_usd = COALESCE(notional_usd, 0) + %s,
+                            provider = COALESCE(%s, provider),
+                            billing_type = COALESCE(%s, billing_type),
+                            error_kind = NULL,
+                            error_text = NULL{model_update_sql}
+                        -- Only the attempt that claimed the row writes it back. A stale
+                        -- mark (pending -> indeterminate) keeps the attempt number, so
+                        -- that attempt may still settle it; a takeover bumps the attempt
+                        -- and shuts the older worker out of updating state/response while
+                        -- `recorded_attempt` + `late_parent_sync` below settle its unique
+                        -- attempt cost and fold its cost/usage back into the parent row.
+                        WHERE invocation_id = %s AND attempt = %s
+                          AND state IN ('pending', 'indeterminate')
+                        RETURNING *
+                    ),
+                    recorded_attempt AS (
+                        INSERT INTO dalton_llm_journal_attempts (
+                            invocation_id, attempt, call_seq, user_id, scope_ref, purpose, model_key,
+                            provider, billing_type, outcome, error_kind, usage,
+                            cash_usd, notional_usd, usage_known, unknown_usage_calls, occurred_at
+                        )
+                        SELECT
+                            j.invocation_id,
+                            v.att,
+                            r.call_seq,
+                            j.user_id,
+                            j.scope_ref,
+                            j.purpose,
+                            COALESCE(r.model_key, {attempt_model_sql}),
+                            COALESCE(r.provider, %s::text, j.provider),
+                            COALESCE(r.billing_type, %s::text, j.billing_type),
+                            r.outcome,
+                            r.error_kind,
+                            r.usage,
+                            COALESCE(r.cash_usd, 0),
+                            COALESCE(r.notional_usd, 0),
+                            COALESCE(r.usage_known, TRUE),
+                            COALESCE(r.unknown_usage_calls, 0),
+                            COALESCE(r.occurred_at, j.claimed_at, NOW())
+                        FROM dalton_llm_journal j
+                        CROSS JOIN jsonb_to_recordset(%s::jsonb) AS r(
+                            call_seq INT,
+                            model_key TEXT,
+                            provider TEXT,
+                            billing_type TEXT,
+                            outcome TEXT,
+                            error_kind TEXT,
+                            usage JSONB,
+                            cash_usd NUMERIC,
+                            notional_usd NUMERIC,
+                            usage_known BOOLEAN,
+                            unknown_usage_calls INT,
+                            occurred_at TIMESTAMPTZ
+                        )
+                        JOIN (VALUES (%s::text, %s::int)) AS v(inv_id, att)
+                          ON j.invocation_id = v.inv_id
+                        ON CONFLICT (invocation_id, attempt, call_seq) DO UPDATE
+                        SET model_key = EXCLUDED.model_key,
+                            provider = EXCLUDED.provider,
+                            billing_type = EXCLUDED.billing_type,
+                            outcome = EXCLUDED.outcome,
+                            error_kind = EXCLUDED.error_kind,
+                            usage = EXCLUDED.usage,
+                            cash_usd = EXCLUDED.cash_usd,
+                            notional_usd = EXCLUDED.notional_usd,
+                            usage_known = EXCLUDED.usage_known,
+                            unknown_usage_calls = EXCLUDED.unknown_usage_calls,
+                            occurred_at = EXCLUDED.occurred_at
+                        WHERE dalton_llm_journal_attempts.usage_known = FALSE
+                          AND dalton_llm_journal_attempts.cash_usd = 0
+                          AND dalton_llm_journal_attempts.notional_usd = 0
+                        RETURNING invocation_id, attempt, call_seq, usage, cash_usd, notional_usd
+                    ),
+                    {_LATE_PARENT_SYNC_CTES}
+                    SELECT * FROM updated_journal
+                    """,
+                    (
+                        resp_json,
+                        usage_param_json,
+                        cash_usd,
+                        notional_usd,
+                        provider,
+                        billing_type,
+                        *model_update_params,
+                        invocation_id,
+                        int(attempt),
+                        *attempt_model_params,
+                        provider,
+                        billing_type,
+                        records_json,
+                        invocation_id,
+                        int(attempt),
+                    ),
+                )
             row = await cur.fetchone()
             if row is None:
                 logger.warning(
@@ -1026,7 +1055,8 @@ async def complete_journal_done(
             return dict(row) if row else None
 
     if conn is not None:
-        return await _do_update(conn)
+        async with conn.transaction():
+            return await _do_update(conn)
     async with get_db_connection() as db_conn:
         async with db_conn.transaction():
             return await _do_update(db_conn)
@@ -1185,6 +1215,20 @@ async def complete_journal_failed(
 
     async def _do_update(c: Any) -> dict[str, Any] | None:
         async with c.cursor(row_factory=dict_row) as cur:
+            if state == "indeterminate":
+                # Lock the parent row first so concurrent `complete_journal_done`
+                # and `complete_journal_failed(..., state='indeterminate')` on
+                # the same attempt serialize cleanly.
+                await cur.execute(
+                    """
+                    SELECT state
+                    FROM dalton_llm_journal
+                    WHERE invocation_id = %s AND attempt = %s
+                    FOR UPDATE
+                    """,
+                    (invocation_id, int(attempt)),
+                )
+                await cur.fetchone()
             await cur.execute(
                 f"""
                 WITH updated_journal AS (
@@ -1210,11 +1254,10 @@ async def complete_journal_failed(
                     FROM dalton_llm_journal_attempts a
                     WHERE a.invocation_id = %s
                       AND a.attempt = %s
-                      AND NOT (
-                          a.error_kind = 'crash'
-                          AND a.usage_known = FALSE
-                          AND a.cash_usd = 0
-                          AND a.notional_usd = 0
+                      AND (
+                          a.cash_usd <> 0
+                          OR a.notional_usd <> 0
+                          OR a.usage_known = TRUE
                       )
                     LIMIT 1
                 ),
@@ -1272,8 +1315,7 @@ async def complete_journal_failed(
                         usage_known = EXCLUDED.usage_known,
                         unknown_usage_calls = EXCLUDED.unknown_usage_calls,
                         occurred_at = EXCLUDED.occurred_at
-                    WHERE dalton_llm_journal_attempts.error_kind = 'crash'
-                      AND dalton_llm_journal_attempts.usage_known = FALSE
+                    WHERE dalton_llm_journal_attempts.usage_known = FALSE
                       AND dalton_llm_journal_attempts.cash_usd = 0
                       AND dalton_llm_journal_attempts.notional_usd = 0
                     RETURNING invocation_id, attempt, call_seq, usage, cash_usd, notional_usd
@@ -1312,7 +1354,8 @@ async def complete_journal_failed(
             return dict(row) if row else None
 
     if conn is not None:
-        return await _do_update(conn)
+        async with conn.transaction():
+            return await _do_update(conn)
     async with get_db_connection() as db_conn:
         async with db_conn.transaction():
             return await _do_update(db_conn)

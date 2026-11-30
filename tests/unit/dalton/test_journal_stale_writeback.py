@@ -14,12 +14,14 @@ against a real Postgres still need a live check (lead, temp database).
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from decimal import Decimal
 
 from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import create_autospec
 
+import psycopg
 import pytest
 
 from src.dalton.database import llm_journal as journal_mod
@@ -91,6 +93,10 @@ class _FakeConn:
 
     def cursor(self, **kwargs: Any) -> _FakeCursor:
         return _FakeCursor(self._store)
+
+    @asynccontextmanager
+    async def transaction(self):
+        yield None
 
 
 def _pending_row(invocation_id: str, attempt: int) -> dict[str, Any]:
@@ -352,3 +358,133 @@ async def test_dalton_complete_passes_claimed_attempt_to_failed(
     failed.assert_awaited_once()
     assert failed.call_args.kwargs["attempt"] == 2
     done.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_done_locks_parent_then_checks_attempts_in_transaction() -> None:
+    """`complete_journal_done` runs in a transaction/savepoint, locks the
+    parent row with `FOR UPDATE` first, reads `dalton_llm_journal_attempts` in
+    the next statement, and branches both parent billing and attempt insertion
+    from that single decision."""
+    for settled_row, expect_cost_added in (
+        ({"settled": 1}, False),
+        (None, True),
+    ):
+        executed: list[tuple[str, tuple[Any, ...]]] = []
+        tx_entered = 0
+        cur = create_autospec(psycopg.AsyncCursor, instance=True)
+        cur.__aenter__.return_value = cur
+        cur.__aexit__.return_value = None
+
+        async def _exec(sql: str, params: tuple[Any, ...] = ()) -> None:
+            executed.append((sql, tuple(params)))
+
+        cur.execute.side_effect = _exec
+        cur.fetchone.side_effect = [
+            {"state": "indeterminate"},
+            settled_row,
+            {"invocation_id": "inv-lock-1", "state": "done", "attempt": 1},
+        ]
+
+        @asynccontextmanager
+        async def _tx():
+            nonlocal tx_entered
+            tx_entered += 1
+            yield None
+
+        conn = create_autospec(psycopg.AsyncConnection, instance=True)
+        conn.cursor.return_value = cur
+        conn.transaction.side_effect = _tx
+
+        res = await journal_mod.complete_journal_done(
+            "inv-lock-1",
+            attempt=1,
+            response={"text": "ok"},
+            usage={"total_tokens": 10},
+            cash_usd=Decimal("0.5"),
+            notional_usd=Decimal("0.7"),
+            conn=conn,
+        )
+        assert res is not None and res["state"] == "done"
+        assert tx_entered == 1
+        assert len(executed) == 3
+
+        lock_sql, lock_params = executed[0]
+        assert "FROM dalton_llm_journal" in lock_sql
+        assert "WHERE invocation_id = %s AND attempt = %s" in lock_sql
+        assert "FOR UPDATE" in lock_sql
+        assert lock_params == ("inv-lock-1", 1)
+
+        check_sql, check_params = executed[1]
+        assert "FROM dalton_llm_journal_attempts" in check_sql
+        assert "cash_usd <> 0" in check_sql
+        assert "notional_usd <> 0" in check_sql
+        assert "usage_known = TRUE" in check_sql
+        assert check_params == ("inv-lock-1", 1)
+
+        upd_sql, _upd_params = executed[2]
+        assert "EXISTS" not in upd_sql or "NOT EXISTS" in upd_sql
+        if expect_cost_added:
+            assert "cash_usd = COALESCE(cash_usd, 0) + %s" in upd_sql
+            assert "INSERT INTO dalton_llm_journal_attempts" in upd_sql
+            assert "error_kind = 'crash'" not in upd_sql
+            assert "dalton_llm_journal_attempts.usage_known = FALSE" in upd_sql
+        else:
+            assert "cash_usd" not in upd_sql
+            assert "notional_usd" not in upd_sql
+            assert "INSERT INTO dalton_llm_journal_attempts" not in upd_sql
+
+
+@pytest.mark.asyncio
+async def test_failed_indeterminate_locks_parent_in_transaction() -> None:
+    """`complete_journal_failed(..., state='indeterminate')` locks the parent
+    row first inside a transaction/savepoint so it serializes against a
+    concurrent `complete_journal_done` on the same attempt."""
+    executed: list[tuple[str, tuple[Any, ...]]] = []
+    tx_entered = 0
+    cur = create_autospec(psycopg.AsyncCursor, instance=True)
+    cur.__aenter__.return_value = cur
+    cur.__aexit__.return_value = None
+
+    async def _exec(sql: str, params: tuple[Any, ...] = ()) -> None:
+        executed.append((sql, tuple(params)))
+
+    cur.execute.side_effect = _exec
+    cur.fetchone.side_effect = [
+        {"state": "pending"},
+        {"invocation_id": "inv-lock-2", "state": "indeterminate", "attempt": 1},
+    ]
+
+    @asynccontextmanager
+    async def _tx():
+        nonlocal tx_entered
+        tx_entered += 1
+        yield None
+
+    conn = create_autospec(psycopg.AsyncConnection, instance=True)
+    conn.cursor.return_value = cur
+    conn.transaction.side_effect = _tx
+
+    res = await journal_mod.complete_journal_failed(
+        "inv-lock-2",
+        attempt=1,
+        error_kind="cancelled",
+        error_text="cancelled",
+        state="indeterminate",
+        cash_usd=Decimal("0.5"),
+        notional_usd=Decimal("0.7"),
+        conn=conn,
+    )
+    assert res is not None and res["state"] == "indeterminate"
+    assert tx_entered == 1
+    assert len(executed) == 2
+
+    lock_sql, lock_params = executed[0]
+    assert "FROM dalton_llm_journal" in lock_sql
+    assert "WHERE invocation_id = %s AND attempt = %s" in lock_sql
+    assert "FOR UPDATE" in lock_sql
+    assert lock_params == ("inv-lock-2", 1)
+
+    upd_sql, _ = executed[1]
+    assert "UPDATE dalton_llm_journal" in upd_sql
+    assert "error_kind = 'crash'" not in upd_sql

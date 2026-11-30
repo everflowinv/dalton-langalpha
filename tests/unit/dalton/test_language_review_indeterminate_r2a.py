@@ -15,6 +15,7 @@ error, and every other purpose keeps the old guard.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import sys
 from datetime import datetime, timezone
@@ -574,6 +575,10 @@ class _FakeJournalConn:
 
     def cursor(self, **kwargs: Any) -> _FakeJournalCursor:
         return _FakeJournalCursor(self._journal)
+
+    @asynccontextmanager
+    async def transaction(self):
+        yield None
 
 
 def _wire_real_journal(

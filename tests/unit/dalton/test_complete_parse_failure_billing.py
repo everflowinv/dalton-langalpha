@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
@@ -117,17 +118,16 @@ class _FakeCursor:
     async def __aexit__(self, *args: Any) -> None:
         return None
 
-    def _is_crash_placeholder(self, rec: dict[str, Any]) -> bool:
+    def _is_unsettled_placeholder(self, rec: dict[str, Any]) -> bool:
         return (
-            rec.get("error_kind") == "crash"
-            and rec.get("usage_known") is False
+            rec.get("usage_known") is False
             and Decimal(str(rec.get("cash_usd") or "0")) == Decimal("0")
             and Decimal(str(rec.get("notional_usd") or "0")) == Decimal("0")
         )
 
     def _attempt_already_settled(self, inv_id: str, attempt: int) -> bool:
         for (a_inv, a_att, _seq), rec in self._store.attempts.items():
-            if a_inv == inv_id and a_att == attempt and not self._is_crash_placeholder(rec):
+            if a_inv == inv_id and a_att == attempt and not self._is_unsettled_placeholder(rec):
                 return True
         return False
 
@@ -176,7 +176,7 @@ class _FakeCursor:
             return candidate
         if insert_only:
             return None
-        if self._is_crash_placeholder(existing):
+        if self._is_unsettled_placeholder(existing):
             self._store.attempts[key] = candidate
             return candidate
         return None
@@ -340,6 +340,17 @@ class _FakeCursor:
             self._one = dict(row) if row is not None else None
             return
 
+        if text.startswith("SELECT STATE FROM DALTON_LLM_JOURNAL WHERE INVOCATION_ID = %S AND ATTEMPT = %S FOR UPDATE"):
+            row = rows.get(str(params[0]))
+            if row is not None and int(row.get("attempt") or 1) == int(params[1]):
+                self._one = {"state": row.get("state")}
+            return
+
+        if text.startswith("SELECT 1 AS SETTLED FROM DALTON_LLM_JOURNAL_ATTEMPTS"):
+            if self._attempt_already_settled(str(params[0]), int(params[1])):
+                self._one = {"settled": 1}
+            return
+
         if text.startswith("INSERT INTO DALTON_LLM_JOURNAL"):
             inv_id = str(params[0])
             if inv_id not in rows:
@@ -452,8 +463,26 @@ class _FakeCursor:
             return
 
         if "SET STATE = 'DONE'" in text:
-            inv_id = str(params[6])
-            attempt = int(params[7])
+            has_attempts_cte = "DALTON_LLM_JOURNAL_ATTEMPTS" in text
+            upd_part = text.split("RECORDED_ATTEMPT")[0] if has_attempts_cte else text
+            has_cost_params = "CASH_USD = COALESCE(CASH_USD, 0) + %S" in upd_part
+            has_model_param = "MODEL_KEY = COALESCE(%S, MODEL_KEY)" in upd_part
+            idx = 2
+            cash_val = Decimal("0")
+            notional_val = Decimal("0")
+            if has_cost_params:
+                cash_val = Decimal(str(params[idx] or "0"))
+                notional_val = Decimal(str(params[idx + 1] or "0"))
+                idx += 2
+            prov_val = params[idx]
+            btype_val = params[idx + 1]
+            idx += 2
+            model_val = None
+            if has_model_param:
+                model_val = params[idx]
+                idx += 1
+            inv_id = str(params[idx])
+            attempt = int(params[idx + 1])
             row = rows.get(inv_id)
             if row is not None:
                 parent_snapshot = dict(row)
@@ -465,7 +494,6 @@ class _FakeCursor:
                     updated_parent = True
                     resp_val = json.loads(params[0]) if params[0] is not None else None
                     usage_val = json.loads(params[1]) if params[1] is not None else {}
-                    upd_part = text.split("ALREADY_SETTLED")[0]
                     if "FROM (VALUES (%S::JSONB)) AS D(U)" in upd_part:
                         usage_val = self._merge_usage_dicts_sql_equiv(
                             row.get("usage"),
@@ -481,23 +509,25 @@ class _FakeCursor:
                         completed_at=now,
                         response=resp_val,
                         usage=usage_val,
-                        cash_usd=Decimal(str(row.get("cash_usd") or "0")) + Decimal(str(params[2] or "0")),
-                        notional_usd=Decimal(str(row.get("notional_usd") or "0")) + Decimal(str(params[3] or "0")),
-                        provider=params[4] or row.get("provider"),
-                        billing_type=params[5] or row.get("billing_type"),
+                        cash_usd=Decimal(str(row.get("cash_usd") or "0")) + cash_val,
+                        notional_usd=Decimal(str(row.get("notional_usd") or "0")) + notional_val,
+                        provider=prov_val or row.get("provider"),
+                        billing_type=btype_val or row.get("billing_type"),
                         error_kind=None,
                         error_text=None,
                     )
+                    if model_val is not None:
+                        row["model_key"] = model_val
                     self._one = dict(row)
-                if "DALTON_LLM_JOURNAL_ATTEMPTS" in text:
-                    # params: (..., inv_id[8], att[9], provider[10], billing_type[11], records_json[12], inv_id[13], att[14])
+                if has_attempts_cte:
+                    # params end with (..., [model_key,] provider, billing_type, records_json, inv_id, att)
                     written = self._record_call_records(
                         parent=parent_snapshot,
                         attempt=int(params[-1]),
-                        records_json=str(params[12]),
+                        records_json=str(params[-3]),
                         now=now,
-                        provider=params[10],
-                        billing_type=params[11],
+                        provider=params[-5],
+                        billing_type=params[-4],
                     )
                     if not updated_parent and "LATE_PARENT_SYNC" in text:
                         self._apply_late_parent_sync(row, written)
@@ -695,6 +725,10 @@ class _FakeConn:
 
     def cursor(self, **_kwargs: Any) -> _FakeCursor:
         return _FakeCursor(self._store)
+
+    @asynccontextmanager
+    async def transaction(self):
+        yield None
 
 
 def _wire_journal_and_budget(
