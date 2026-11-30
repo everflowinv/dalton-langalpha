@@ -147,10 +147,33 @@ local function epoch_to_iso(ts)
     end
     return string.format('%04d-%02d-%02dT%02d:%02d:%02d+00:00', y, m, d, hh, mm, ss)
 end
-local function sync_refusal_until(tbl, eff_exp)
-    -- DALTON-HOOK(antigravity-series): keep refusal.until aligned when cooldown expires_at is extended
+local function has_provider_reset(tbl)
+    -- DALTON-HOOK(quota-exhaustion): distinguish genuine provider reset timestamps from
+    -- explicit null / legacy expires_at-only records so Lua never fabricates refusal.until.
+    local pr = tbl['provider_reset_at']
+    if pr == cjson.null then
+        return false
+    end
+    if type(pr) == 'string' and pr ~= '' then
+        return true
+    end
+    if type(pr) == 'number' then
+        return true
+    end
     local ref = tbl['refusal']
-    if type(ref) == 'table' and (ref['until'] ~= nil or ref['reason'] == 'plan_limit') then
+    if type(ref) == 'table' and type(ref['until']) == 'string' and ref['until'] ~= '' then
+        return true
+    end
+    return false
+end
+local function sync_refusal_until(tbl, eff_exp)
+    -- DALTON-HOOK(antigravity-series): keep refusal.until aligned when cooldown expires_at is extended,
+    -- only when the record carries a provider-reported reset timestamp.
+    if not has_provider_reset(tbl) then
+        return
+    end
+    local ref = tbl['refusal']
+    if type(ref) == 'table' and ((type(ref['until']) == 'string' and ref['until'] ~= '') or ref['reason'] == 'plan_limit') then
         ref['until'] = epoch_to_iso(eff_exp)
     end
 end
@@ -225,10 +248,89 @@ def _extract_exc_refusal_reason(exc: BaseException) -> str | None:  # DALTON-HOO
     return ref.reason if ref is not None else None
 
 
+def _parse_stored_provider_reset_at(  # DALTON-HOOK(quota-exhaustion)
+    raw: Any,
+) -> datetime | None:
+    """Parse a stored ``provider_reset_at`` or ``refusal.until`` value into a UTC datetime."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, datetime):
+        return raw.replace(tzinfo=timezone.utc) if raw.tzinfo is None else raw.astimezone(timezone.utc)
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not math.isfinite(val) or val <= 0:
+            return None
+        try:
+            return datetime.fromtimestamp(val, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        iso = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+        try:
+            dt = datetime.fromisoformat(iso)
+        except ValueError:
+            return None
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return None
+
+
+def _extract_payload_provider_reset_at(  # DALTON-HOOK(quota-exhaustion)
+    data: Any,
+) -> datetime | None:
+    """Extract only a genuine provider-reported reset timestamp from a Redis cooldown payload.
+
+    Returns ``None`` for legacy ``expires_at``-only records and for records whose
+    ``provider_reset_at`` is explicitly ``None``.
+    """
+    if not isinstance(data, dict):
+        return None
+    if "provider_reset_at" in data:
+        return _parse_stored_provider_reset_at(data.get("provider_reset_at"))
+    raw_refusal = data.get("refusal")
+    if isinstance(raw_refusal, dict) and "until" in raw_refusal:
+        return _parse_stored_provider_reset_at(raw_refusal.get("until"))
+    return None
+
+
+def _extract_exc_provider_reset_state(  # DALTON-HOOK(quota-exhaustion)
+    exc: BaseException, *, now_epoch: float | None = None
+) -> tuple[datetime | None, bool]:
+    """Return ``(provider_reset_at, is_synthetic)`` for ``exc``.
+
+    ``is_synthetic`` is ``True`` whenever ``exc`` carries no provider-reported recovery
+    timestamp so internal cooldown deadlines are never surfaced as a provider ETA.
+    """
+    if bool(getattr(exc, "_dalton_reset_at_synthetic", False)):
+        return None, True
+    cached_reset = _parse_stored_provider_reset_at(
+        getattr(exc, "_dalton_provider_reset_at", None)
+    )
+    if cached_reset is not None:
+        return cached_reset, False
+    now = time.time() if now_epoch is None else now_epoch
+    from src.llms.provider_errors import read_refusal
+
+    extracted = ModelResilienceMiddleware._extract_provider_reset_at(
+        exc, read_refusal(exc), now_epoch=now
+    )
+    if extracted is not None:
+        return extracted, False
+    return None, True
+
+
 def _sync_refusal_dict_until(  # DALTON-HOOK(antigravity-series)
     payload: dict[str, Any], expires_at: float
 ) -> None:
-    """Keep embedded ``refusal.until`` aligned when a cooldown record's ``expires_at`` is extended."""
+    """Keep embedded ``refusal.until`` aligned when a cooldown record's ``expires_at`` is extended.
+
+    Never fabricates ``refusal.until`` when the record has no provider-reported reset time.
+    """
+    # DALTON-HOOK(quota-exhaustion): do not populate refusal.until from internal deadlines
+    if _extract_payload_provider_reset_at(payload) is None:
+        return
     ref = payload.get("refusal")
     if not isinstance(ref, dict):
         return
@@ -246,9 +348,10 @@ def _with_synced_refusal_until(  # DALTON-HOOK(antigravity-series)
 
     if not isinstance(refusal, ProviderRefusal):
         return refusal
-    if refusal.until is None and refusal.reason != "plan_limit":
+    # DALTON-HOOK(quota-exhaustion): never fabricate until when refusal has no existing reset time
+    if refusal.until is None:
         return refusal
-    if refusal.until is not None and refusal.until.timestamp() >= expires_at:
+    if refusal.until.timestamp() >= expires_at:
         return refusal
     return ProviderRefusal(
         refusal.reason,
@@ -532,11 +635,16 @@ class _RemoteQuotaExhaustedError(RuntimeError):  # DALTON-HOOK(quota-exhaustion)
         *,
         expires_at: float | None = None,
         provider_refusal: Any = None,
+        provider_reset_at: datetime | None = None,
+        reset_at_synthetic: bool = False,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.expires_at = expires_at
         self.provider_refusal = provider_refusal
+        # DALTON-HOOK(quota-exhaustion): carry provider-reset provenance across wrappers
+        self._dalton_provider_reset_at = provider_reset_at
+        self._dalton_reset_at_synthetic = bool(reset_at_synthetic)
 
 #: The ``response_metadata`` key naming the fallback that wrote an answer. Its
 #: usage counts that model's tokens, so compaction measures nothing for the
@@ -1055,6 +1163,8 @@ class ModelResilienceMiddleware(AgentMiddleware):
 
         refills_at_mono, orig_exc = remembered
         status = extract_status_code(orig_exc)
+        # DALTON-HOOK(quota-exhaustion): keep provider-reset provenance across skip wrappers
+        provider_reset_at, reset_at_synthetic = _extract_exc_provider_reset_state(orig_exc)
 
         if isinstance(orig_exc, _RemoteQuotaExhaustedError):
             eff_status = status if isinstance(status, int) else 429
@@ -1074,6 +1184,8 @@ class ModelResilienceMiddleware(AgentMiddleware):
                             eff_status,
                             expires_at=expires_at,
                             provider_refusal=frozen_refusal,
+                            provider_reset_at=provider_reset_at,
+                            reset_at_synthetic=reset_at_synthetic,
                         ),
                         eff_status,
                     )
@@ -1083,6 +1195,8 @@ class ModelResilienceMiddleware(AgentMiddleware):
                         eff_status,
                         expires_at=orig_exc.expires_at,
                         provider_refusal=frozen_refusal,
+                        provider_reset_at=provider_reset_at,
+                        reset_at_synthetic=reset_at_synthetic,
                     ),
                     eff_status,
                 )
@@ -1105,7 +1219,12 @@ class ModelResilienceMiddleware(AgentMiddleware):
             )
             return (
                 _RemoteQuotaExhaustedError(
-                    msg, eff_status, expires_at=exp_ts, provider_refusal=frozen_refusal
+                    msg,
+                    eff_status,
+                    expires_at=exp_ts,
+                    provider_refusal=frozen_refusal,
+                    provider_reset_at=provider_reset_at,
+                    reset_at_synthetic=reset_at_synthetic,
                 ),
                 eff_status,
             )
@@ -1117,6 +1236,8 @@ class ModelResilienceMiddleware(AgentMiddleware):
                     eff_status,
                     expires_at=expires_at,
                     provider_refusal=frozen_refusal,
+                    provider_reset_at=provider_reset_at,
+                    reset_at_synthetic=reset_at_synthetic,
                 ),
                 eff_status,
             )
@@ -1529,10 +1650,7 @@ class ModelResilienceMiddleware(AgentMiddleware):
                 setattr(exc, "_dalton_provider_reset_at", provider_reset_dt)
             except Exception:
                 pass
-        elif (
-            frozen_refusal is not None
-            and getattr(frozen_refusal, "until", None) is not None
-        ):
+        else:
             try:
                 setattr(exc, "_dalton_reset_at_synthetic", True)
             except Exception:
@@ -1611,19 +1729,21 @@ class ModelResilienceMiddleware(AgentMiddleware):
         status_code = raw_status if isinstance(raw_status, int) else 429
         # DALTON-HOOK(quota-exhaustion): distinguish internal cooldown deadline (`expires_at`)
         # from provider-reported recovery time (`provider_reset_at`) when hydrating from Redis.
-        # Legacy pre-structured records (no `provider_reset_at` and no dict `refusal`) still use
-        # `expires_at` as their reset timestamp.
+        # Legacy unstructured records (no `provider_reset_at` and no dict `refusal`) retain
+        # UI plan_limit classification/reset compatibility via `expires_at`, while marking
+        # `reset_at_synthetic=True` so channel fallback notices omit any fabricated ETA.
         raw_refusal = data.get("refusal")
-        if "provider_reset_at" in data:
-            has_provider_reset = data.get("provider_reset_at") is not None
-        elif isinstance(raw_refusal, dict):
-            has_provider_reset = raw_refusal.get("until") is not None
-        else:
-            has_provider_reset = isinstance(expires_at, (int, float))
+        provider_reset_dt = _extract_payload_provider_reset_at(data)
+        has_provider_reset = provider_reset_dt is not None
+        legacy_unstructured = (
+            "provider_reset_at" not in data
+            and not isinstance(raw_refusal, dict)
+            and isinstance(expires_at, (int, float))
+        )
         provider_refusal = self._deserialize_provider_refusal(
             raw_refusal,
             status_code=status_code,
-            expires_at=exp_ts if has_provider_reset else None,
+            expires_at=exp_ts if (has_provider_reset or legacy_unstructured) else None,
         )
         msg = str(data.get("message") or format_quota_cooldown_message(name, exp_ts))
         refusal = _RemoteQuotaExhaustedError(
@@ -1631,12 +1751,9 @@ class ModelResilienceMiddleware(AgentMiddleware):
             status_code,
             expires_at=exp_ts,
             provider_refusal=provider_refusal,
+            provider_reset_at=provider_reset_dt,
+            reset_at_synthetic=not has_provider_reset,
         )
-        if not has_provider_reset:
-            try:
-                setattr(refusal, "_dalton_reset_at_synthetic", True)
-            except Exception:
-                pass
         self._remember_quota_exhausted_local(
             scope_key,
             remaining,
@@ -1858,23 +1975,43 @@ class ModelResilienceMiddleware(AgentMiddleware):
         *,
         frozen_refusal: Any = None,
         frozen_expires_at: float | None = None,
+        now_epoch: float | None = None,
     ) -> None:
         """Benches ``scope_key`` without shortening or downgrading an active cooldown."""
+        from src.llms.provider_errors import ProviderRefusal
+
         now_mono = time.monotonic()
         incoming_mono = now_mono + horizon
+        # DALTON-HOOK(quota-exhaustion): preserve provider-reset provenance across local bench
+        # wrapping and merges so synthetic/internal deadlines never leak as provider ETAs.
+        inc_provider_reset, inc_reset_synthetic = _extract_exc_provider_reset_state(
+            exc, now_epoch=now_epoch
+        )
         cached: Exception = exc
         if frozen_refusal is not None and frozen_refusal.reason in ("plan_limit", "rate_limited"):
             status = extract_status_code(exc)
             eff_status = status if isinstance(status, int) else 429
+            eff_refusal = frozen_refusal
+            if (
+                inc_reset_synthetic
+                and not isinstance(exc, _RemoteQuotaExhaustedError)
+                and isinstance(frozen_refusal, ProviderRefusal)
+                and frozen_refusal.until is not None
+            ):
+                eff_refusal = ProviderRefusal(
+                    frozen_refusal.reason,
+                    tier=frozen_refusal.tier,
+                    window=frozen_refusal.window,
+                    until=None,
+                )
             cached = _RemoteQuotaExhaustedError(
                 str(exc),
                 eff_status,
                 expires_at=frozen_expires_at,
-                provider_refusal=frozen_refusal,
+                provider_refusal=eff_refusal,
+                provider_reset_at=inc_provider_reset,
+                reset_at_synthetic=inc_reset_synthetic,
             )
-            # DALTON-HOOK(quota-exhaustion): preserve synthetic-reset marker across local bench wrapper
-            if getattr(exc, "_dalton_reset_at_synthetic", False):
-                setattr(cached, "_dalton_reset_at_synthetic", True)
         benched = self._quota_exhausted.get(scope_key)
         if benched is not None and now_mono < benched[0]:
             # DALTON-HOOK(antigravity-series): merge local cooldown without shortening, downgrading, or desyncing refusal.until
@@ -1899,13 +2036,23 @@ class ModelResilienceMiddleware(AgentMiddleware):
                     )
                 ):
                     new_exp = float(frozen_expires_at)
+                    existing_provider_reset, existing_reset_synthetic = (
+                        _extract_exc_provider_reset_state(existing_exc, now_epoch=now_epoch)
+                    )
+                    updated_refusal = (
+                        existing_exc.provider_refusal
+                        if existing_reset_synthetic
+                        else _with_synced_refusal_until(
+                            existing_exc.provider_refusal, new_exp
+                        )
+                    )
                     updated_existing = _RemoteQuotaExhaustedError(
                         str(existing_exc),
                         existing_exc.status_code,
                         expires_at=new_exp,
-                        provider_refusal=_with_synced_refusal_until(
-                            existing_exc.provider_refusal, new_exp
-                        ),
+                        provider_refusal=updated_refusal,
+                        provider_reset_at=existing_provider_reset,
+                        reset_at_synthetic=existing_reset_synthetic,
                     )
                 self._quota_exhausted[scope_key] = (incoming_mono, updated_existing)
                 return
@@ -1923,13 +2070,21 @@ class ModelResilienceMiddleware(AgentMiddleware):
                 )
             ):
                 eff_exp = float(existing_exc.expires_at)
+                cached_provider_reset, cached_reset_synthetic = (
+                    _extract_exc_provider_reset_state(cached, now_epoch=now_epoch)
+                )
+                updated_refusal = (
+                    cached.provider_refusal
+                    if cached_reset_synthetic
+                    else _with_synced_refusal_until(cached.provider_refusal, eff_exp)
+                )
                 cached = _RemoteQuotaExhaustedError(
                     str(cached),
                     cached.status_code,
                     expires_at=eff_exp,
-                    provider_refusal=_with_synced_refusal_until(
-                        cached.provider_refusal, eff_exp
-                    ),
+                    provider_refusal=updated_refusal,
+                    provider_reset_at=cached_provider_reset,
+                    reset_at_synthetic=cached_reset_synthetic,
                 )
             self._quota_exhausted[scope_key] = (eff_mono, cached)
             return
@@ -1959,6 +2114,7 @@ class ModelResilienceMiddleware(AgentMiddleware):
             exc,
             frozen_refusal=frozen_refusal,
             frozen_expires_at=frozen_expires_at,
+            now_epoch=now,
         )
         redis_key = self._quota_redis_key(name, client)
         if redis_key is None:
@@ -2004,6 +2160,7 @@ class ModelResilienceMiddleware(AgentMiddleware):
             exc,
             frozen_refusal=frozen_refusal,
             frozen_expires_at=frozen_expires_at,
+            now_epoch=now,
         )
         redis_key = self._quota_redis_key(name, client)
         if redis_key is None:
@@ -2636,6 +2793,7 @@ class ModelResilienceMiddleware(AgentMiddleware):
                         f"{active_name} 订阅额度冷却中",
                         429,
                         provider_refusal=ProviderRefusal("plan_limit"),
+                        reset_at_synthetic=True,
                     )
             else:
                 ans, failed_rec = await self._acall_single_candidate(

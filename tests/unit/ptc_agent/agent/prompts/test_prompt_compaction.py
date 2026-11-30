@@ -57,6 +57,8 @@ def test_merged_rules_render_in_both_modes(guidance, role):
 def test_task_tool_uses_the_same_status_sentence():
     assert _SHARED_STATUS in TASK_TOOL_DESCRIPTION
     assert '"update" (append instructions to a running task; cannot stop a task)' in TASK_TOOL_DESCRIPTION
+    assert (
+        '"resume" (continue a finished or stopped task from its checkpoint, with its prior context intact)'
+        in TASK_TOOL_DESCRIPTION
+    )
     assert '"stop" (end a running task; "resume" can continue it later)' in TASK_TOOL_DESCRIPTION
-    assert "completed or stopped task" not in TASK_TOOL_DESCRIPTION
-    assert "iterate on a completed task" not in TASK_TOOL_DESCRIPTION

@@ -1186,6 +1186,11 @@ def extract_reset_at_from_exception(exc: BaseException | None) -> datetime | Non
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         if not getattr(current, "_dalton_reset_at_synthetic", False):
+            provider_reset = getattr(current, "_dalton_provider_reset_at", None)
+            if provider_reset is not None:
+                parsed_pr = _parse_iso_or_epoch(provider_reset)
+                if parsed_pr is not None:
+                    return parsed_pr
             refusal = read_refusal(current)
             if refusal is not None and getattr(refusal, "until", None) is not None:
                 parsed = _parse_iso_or_epoch(refusal.until)

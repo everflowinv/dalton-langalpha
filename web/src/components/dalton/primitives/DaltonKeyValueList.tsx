@@ -129,7 +129,14 @@ export function DaltonKeyValueGrid({
   return (
     <div className={cn('settings-card grid gap-3 px-4 py-3', gridCols, className)}>
       {items.map((item, idx) => (
-        <div key={idx} data-testid={item.testId} className="min-w-0 space-y-0.5">
+        // The settings-card divider rule (`.settings-card > * + *`) is for stacked rows; grid
+        // cells sit side by side, so it would draw a stray line above every cell after the first.
+        <div
+          key={idx}
+          data-testid={item.testId}
+          className="min-w-0 space-y-0.5"
+          style={{ borderTop: 'none' }}
+        >
           <div
             className="text-[11px] font-medium uppercase tracking-wider"
             style={{ color: 'var(--color-text-tertiary)' }}

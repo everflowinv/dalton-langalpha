@@ -336,7 +336,7 @@ class TestDispatchAndDeliveryPrompt:
                 assert phrase not in prompt, phrase
 
     def test_update_and_resume_status_is_the_same_in_both_modes(self):
-        """Update is for a running task; resume is only when the tool marks it recoverable."""
+        """Update/stop target running tasks; resume continues finished or stopped tasks from checkpoint unless user-cancelled."""
         loader = init_loader()
         kwargs = dict(subagent_summary="")
         detailed = loader.get_system_prompt(**guidance_template_vars("detailed"), **kwargs)

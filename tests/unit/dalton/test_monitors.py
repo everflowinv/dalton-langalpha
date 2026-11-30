@@ -4829,9 +4829,10 @@ def _setup_legacy_migration_db(
             if (
                 "INSERT INTO SHARE_LINKS AS L (CODE, WORKSPACE_ID, KIND, PATH, DRIVE_ENTRY_ID)"
                 in upper
-                or "INSERT INTO SHARE_LINKS AS L (CODE, WORKSPACE_ID, KIND, PATH)" in upper
             ):
-                code, ws_id, _kind, path = params[:4]
+                code, ws_id, kind, path, drive_entry_id = params
+                assert kind == "file"
+                assert drive_entry_id is None
                 existing = _find_link_by_path(ws_id, path)
                 if existing is not None:
                     cur._rows = []

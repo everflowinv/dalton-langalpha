@@ -3237,3 +3237,450 @@ def test_out_of_range_reset_value_is_unparseable_not_fatal() -> None:
     assert ModelResilienceMiddleware._parse_provider_reset_value("1e30", now) is None
     future = ModelResilienceMiddleware._parse_provider_reset_value(now + 600, now)
     assert future is not None
+
+
+@pytest.mark.asyncio
+async def test_legacy_expires_at_only_record_omits_eta_in_mid_turn_channel_fallback_notice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy Redis cooldown records containing only `expires_at` preserve plan_limit
+    classification, skip behavior, and Web UI compatibility, while mid-turn channel
+    fallback notices omit recovery time instead of surfacing `expires_at` as an ETA."""
+    from src.dalton.llm import oauth_refresh as oauth_refresh_mod
+    from src.llms import provider_errors as pe_mod
+    from src.ptc_agent.agent.middleware.model_resilience import quota_redis_key
+    from src.utils.cache import redis_cache as redis_cache_mod
+
+    monkeypatch.setenv("DALTON_CHANNEL_QUOTA_FALLBACK_ENABLED", "1")
+    monkeypatch.setattr(
+        uf,
+        "get_admin_subscription_whitelist",
+        lambda: ["claude-opus-5-5-oauth", "gemini-4-hydrogen-high-oauth"],
+    )
+    monkeypatch.setattr(
+        uf,
+        "is_verified_system_subscription_model",
+        lambda m: m.endswith("-oauth"),
+    )
+
+    user_id = "user-legacy-eta"
+    model_a = "claude-opus-5-5-oauth"
+    model_b = "gemini-4-hydrogen-high-oauth"
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    exp_dt = now + timedelta(hours=2)
+    exp_ts = exp_dt.timestamp()
+
+    client_a = _FakeOAuthClient(model_a, provider="claude-oauth")
+    client_b = _FakeOAuthClient(model_b, provider="antigravity-oauth")
+
+    def _fake_rebuild_spec(client: Any) -> Any:
+        if client is client_a:
+            return SimpleNamespace(
+                user_id=user_id,
+                provider="claude-oauth",
+                model_name=model_a,
+                credential_id="cred-a",
+                custom_entry=None,
+            )
+        return SimpleNamespace(
+            user_id=user_id,
+            provider="antigravity-oauth",
+            model_name=model_b,
+            credential_id="cred-b",
+            custom_entry=None,
+        )
+
+    monkeypatch.setattr(oauth_refresh_mod, "oauth_rebuild_spec", _fake_rebuild_spec)
+    redis_key_a = quota_redis_key(model_a, client_a, user_id=user_id)
+    assert redis_key_a is not None
+
+    redis_store: dict[str, Any] = {
+        redis_key_a: {
+            "expires_at": exp_ts,
+            "model": model_a,
+        }
+    }
+
+    class _FakeRedis:
+        async def get(self, key: str) -> Any:
+            val = redis_store.get(key)
+            return dict(val) if isinstance(val, dict) else val
+
+        async def set(self, key: str, value: Any, ttl: int | None = None) -> bool:
+            redis_store[key] = dict(value) if isinstance(value, dict) else value
+            return True
+
+    monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: _FakeRedis())
+
+    async def _admit_all(
+        *,
+        subject_user_id: str,
+        candidate_model: str,
+        payer_user_id: str | None = None,
+        allowed_pool: Sequence[str] | None = None,
+        ignore_custom_models: bool = True,
+        policy: Any = None,
+        model_pref: Mapping[str, Any] | None = None,
+        conn: Any = None,
+        require_policy_fn: Any = None,
+        availability_fn: Any = None,
+        resolve_route_fn: Any = None,
+    ) -> uf.FallbackAdmissionResult:
+        return uf.FallbackAdmissionResult(
+            admitted=True,
+            model_name=candidate_model,
+            billing="oauth",
+            route=RouteFingerprint(
+                model_key=candidate_model,
+                provider="antigravity-oauth",
+                model_id=candidate_model,
+                bound_base_url="https://antigravity.example",
+                key_fingerprint="fp-b",
+                billing="oauth",
+            ),
+        )
+
+    async def _build_client(model_name: str) -> Any:
+        return client_b if model_name == model_b else client_a
+
+    ctrl = uf.ChannelTurnQuotaFallbackController(
+        user_id=user_id,
+        payer_user_id=user_id,
+        platform="feishu",
+        original_model=model_a,
+        acquire_candidate_fn=create_autospec(
+            uf.acquire_fallback_candidate_live, side_effect=_admit_all
+        ),
+    )
+    ctrl._build_candidate_client = create_autospec(
+        ctrl._build_candidate_client, side_effect=_build_client
+    )
+    mw = ModelResilienceMiddleware(
+        primary_name=model_a,
+        primary_client=client_a,
+        fallbacks=[],
+        max_retries=0,
+        user_id=user_id,
+        channel_quota_fallback=ctrl,
+    )
+
+    dialed: list[str] = []
+
+    async def _handler(req: Any) -> Any:
+        dialed.append(req.model.model)
+        return SimpleNamespace(result=[AIMessage(content=f"ok:{req.model.model}")])
+
+    res = await mw.awrap_model_call(_FakeModelRequest(client_a), _handler)
+    assert res.result[0].content == f"ok:{model_b}"
+    assert dialed == [model_b]
+    assert ctrl.active_record is not None
+    assert ctrl.active_record["fallback_model"] == model_b
+    assert ctrl.active_record["reset_at"] is None
+    assert "预计" not in ctrl.active_record["notice"]
+
+    # Web/non-channel path still preserves legacy plan_limit classification & UI until compat
+    mw_ui = ModelResilienceMiddleware(
+        primary_name=model_a,
+        primary_client=client_a,
+        fallbacks=[],
+        max_retries=0,
+        user_id=user_id,
+    )
+    with pytest.raises(Exception) as caught:
+        await mw_ui.awrap_model_call(_FakeModelRequest(client_a), _handler)
+    ui_refusal = pe_mod.read_refusal(caught.value)
+    assert ui_refusal is not None
+    assert ui_refusal.reason == "plan_limit"
+    assert ui_refusal.until == exp_dt
+    assert uf.extract_reset_at_from_exception(caught.value) is None
+
+
+@pytest.mark.asyncio
+async def test_plan_limit_with_null_provider_reset_extended_by_longer_rate_limited_omits_eta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A `plan_limit` with `provider_reset_at: null` extended by a longer `rate_limited`
+    keeps its extended internal cooldown and `plan_limit` classification across Redis merge,
+    local cache merge, and benched-refusal wrapping, without fabricating `refusal.until` or
+    showing a recovery time in pre-dispatch or mid-turn channel fallback notices."""
+    import httpx
+    import openai
+
+    from src.dalton.llm import oauth_refresh as oauth_refresh_mod
+    from src.llms import provider_errors as pe_mod
+    from src.ptc_agent.agent.middleware.model_resilience import (
+        DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS,
+        _UPSERT_QUOTA_COOLDOWN_LUA,
+        quota_redis_key,
+    )
+    from src.server.database import oauth_tokens as oauth_tokens_db
+    from src.utils.cache import redis_cache as redis_cache_mod
+
+    assert "has_provider_reset" in _UPSERT_QUOTA_COOLDOWN_LUA
+    assert "cjson.null" in _UPSERT_QUOTA_COOLDOWN_LUA
+
+    monkeypatch.setenv("DALTON_CHANNEL_QUOTA_FALLBACK_ENABLED", "1")
+    monkeypatch.setattr(
+        uf,
+        "get_admin_subscription_whitelist",
+        lambda: ["claude-opus-5-5-oauth", "gemini-4-hydrogen-high-oauth"],
+    )
+    monkeypatch.setattr(
+        uf,
+        "is_verified_system_subscription_model",
+        lambda m: m.endswith("-oauth"),
+    )
+
+    user_id = "user-merge-null-reset"
+    model_a = "claude-opus-5-5-oauth"
+    model_b = "gemini-4-hydrogen-high-oauth"
+    provider_a = "claude-oauth"
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    now_ts = now.timestamp()
+    conn_row = {
+        "account_id": "acct-merge-a",
+        "email": "merge@everflow.test",
+        "plan_type": "max",
+        "expires_at": now + timedelta(hours=4),
+        "updated_at": now,
+        "needs_reauth_at": None,
+        "last_error_code": None,
+        "is_live": True,
+    }
+    monkeypatch.setattr(
+        oauth_tokens_db,
+        "get_oauth_connection",
+        create_autospec(oauth_tokens_db.get_oauth_connection, instance=False, return_value=conn_row),
+    )
+    monkeypatch.setattr(
+        uf,
+        "_resolve_model_subscription_info",
+        lambda m, **_kw: (
+            (provider_a, provider_a, "claude-opus-5-5", False)
+            if m == model_a
+            else ("antigravity-oauth", "antigravity-oauth", "gemini-4-hydrogen-high", False)
+        ),
+    )
+
+    client_a = _FakeOAuthClient(model_a, provider=provider_a)
+    client_b = _FakeOAuthClient(model_b, provider="antigravity-oauth")
+    cred_id = uf.resolve_oauth_credential_id_from_row(conn_row)
+
+    def _fake_rebuild_spec(client: Any) -> Any:
+        if client is client_a:
+            return SimpleNamespace(
+                user_id=user_id,
+                provider=provider_a,
+                model_name=model_a,
+                credential_id=cred_id,
+                custom_entry=None,
+            )
+        return SimpleNamespace(
+            user_id=user_id,
+            provider="antigravity-oauth",
+            model_name=model_b,
+            credential_id="cred-b",
+            custom_entry=None,
+        )
+
+    monkeypatch.setattr(oauth_refresh_mod, "oauth_rebuild_spec", _fake_rebuild_spec)
+    redis_key_a = quota_redis_key(model_a, client_a, user_id=user_id)
+    assert redis_key_a is not None
+
+    redis_store: dict[str, Any] = {}
+
+    class _FakeRedis:
+        async def get(self, key: str) -> Any:
+            val = redis_store.get(key)
+            return dict(val) if isinstance(val, dict) else val
+
+        async def set(self, key: str, value: Any, ttl: int | None = None) -> bool:
+            redis_store[key] = dict(value) if isinstance(value, dict) else value
+            return True
+
+    monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: _FakeRedis())
+
+    async def _admit_all(
+        *,
+        subject_user_id: str,
+        candidate_model: str,
+        payer_user_id: str | None = None,
+        allowed_pool: Sequence[str] | None = None,
+        ignore_custom_models: bool = True,
+        policy: Any = None,
+        model_pref: Mapping[str, Any] | None = None,
+        conn: Any = None,
+        require_policy_fn: Any = None,
+        availability_fn: Any = None,
+        resolve_route_fn: Any = None,
+    ) -> uf.FallbackAdmissionResult:
+        return uf.FallbackAdmissionResult(
+            admitted=True,
+            model_name=candidate_model,
+            billing="oauth",
+            route=RouteFingerprint(
+                model_key=candidate_model,
+                provider="antigravity-oauth",
+                model_id=candidate_model,
+                bound_base_url="https://antigravity.example",
+                key_fingerprint="fp-b",
+                billing="oauth",
+            ),
+        )
+
+    async def _build_client(model_name: str) -> Any:
+        return client_b if model_name == model_b else client_a
+
+    def _make_ctrl() -> uf.ChannelTurnQuotaFallbackController:
+        ctrl = uf.ChannelTurnQuotaFallbackController(
+            user_id=user_id,
+            payer_user_id=user_id,
+            platform="feishu",
+            original_model=model_a,
+            acquire_candidate_fn=create_autospec(
+                uf.acquire_fallback_candidate_live, side_effect=_admit_all
+            ),
+        )
+        ctrl._build_candidate_client = create_autospec(
+            ctrl._build_candidate_client, side_effect=_build_client
+        )
+        return ctrl
+
+    async def _handler(req: Any) -> Any:
+        return SimpleNamespace(result=[AIMessage(content=f"ok:{req.model.model}")])
+
+    req_http = httpx.Request("POST", "https://example.invalid/v1/messages")
+    bare_plan_limit = _QuotaRefusalError(
+        "Subscription quota exhausted for this window",
+        status_code=429,
+        refusal=ProviderRefusal("plan_limit"),
+    )
+    longer_rate_limited = openai.RateLimitError(
+        "Error code: 429 - rate limit exceeded",
+        response=httpx.Response(429, request=req_http, headers={"Retry-After": "7200"}),
+        body={"error": {"code": "rate_limit_exceeded", "message": "rate limit exceeded"}},
+    )
+
+    # 1. plan_limit (provider_reset_at=None, 10m TTL) extended by longer rate_limited (2h)
+    ctrl_local = _make_ctrl()
+    mw_local = ModelResilienceMiddleware(
+        primary_name=model_a,
+        primary_client=client_a,
+        fallbacks=[],
+        max_retries=0,
+        user_id=user_id,
+        channel_quota_fallback=ctrl_local,
+    )
+    h_pl, fr_pl, fe_pl = mw_local._evaluate_cooldown(bare_plan_limit, now_epoch=now_ts)
+    assert h_pl == float(DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS)
+    await mw_local._aremember_quota_exhausted(
+        model_a,
+        h_pl,
+        bare_plan_limit,
+        client_a,
+        frozen_refusal=fr_pl,
+        frozen_expires_at=fe_pl,
+        now_epoch=now_ts,
+    )
+    assert redis_store[redis_key_a]["provider_reset_at"] is None
+    assert "until" not in redis_store[redis_key_a]["refusal"]
+
+    await mw_local._aremember_quota_exhausted(
+        model_a,
+        7200.0,
+        longer_rate_limited,
+        client_a,
+        now_epoch=now_ts,
+    )
+    merged = redis_store[redis_key_a]
+    assert merged["expires_at"] == pytest.approx(now_ts + 7200.0)
+    assert merged["provider_reset_at"] is None
+    assert merged["refusal"]["reason"] == "plan_limit"
+    assert "until" not in merged["refusal"]
+
+    # Local cache & benched refusal wrapper preserve synthetic marker without fabricating until
+    scope_a = mw_local._quota_scope_key(model_a, client_a)
+    benched_local, _ = mw_local._build_benched_refusal(model_a, mw_local._quota_exhausted[scope_a])
+    local_refusal = pe_mod.read_refusal(benched_local)
+    assert local_refusal is not None and local_refusal.reason == "plan_limit"
+    assert local_refusal.until is None
+    assert uf.extract_reset_at_from_exception(benched_local) is None
+
+    # Mid-turn channel fallback using local cache omits ETA
+    res_local = await mw_local.awrap_model_call(_FakeModelRequest(client_a), _handler)
+    assert res_local.result[0].content == f"ok:{model_b}"
+    assert ctrl_local.active_record is not None
+    assert ctrl_local.active_record["reset_at"] is None
+    assert "预计" not in ctrl_local.active_record["notice"]
+
+    # Fresh worker hydrating merged Redis record also omits ETA in mid-turn fallback
+    ctrl_remote = _make_ctrl()
+    mw_remote = ModelResilienceMiddleware(
+        primary_name=model_a,
+        primary_client=client_a,
+        fallbacks=[],
+        max_retries=0,
+        user_id=user_id,
+        channel_quota_fallback=ctrl_remote,
+    )
+    res_remote = await mw_remote.awrap_model_call(_FakeModelRequest(client_a), _handler)
+    assert res_remote.result[0].content == f"ok:{model_b}"
+    assert ctrl_remote.active_record is not None
+    assert ctrl_remote.active_record["reset_at"] is None
+    assert "预计" not in ctrl_remote.active_record["notice"]
+
+    # Pre-dispatch availability inspection omits ETA as well
+    avail = await uf.inspect_subscription_availability(
+        user_id, model_a, now=now + timedelta(seconds=30)
+    )
+    assert avail.available is False
+    assert avail.kind == "quota_cooldown"
+    assert avail.refusal_code == "plan_limit"
+    assert avail.reset_at is None
+    assert "预计" not in (avail.message or "")
+
+    # 2. Reverse order: longer rate_limited (2h) first, then plan_limit with provider_reset_at=None
+    redis_store.clear()
+    ctrl_rev = _make_ctrl()
+    mw_rev = ModelResilienceMiddleware(
+        primary_name=model_a,
+        primary_client=client_a,
+        fallbacks=[],
+        max_retries=0,
+        user_id=user_id,
+        channel_quota_fallback=ctrl_rev,
+    )
+    await mw_rev._aremember_quota_exhausted(
+        model_a,
+        7200.0,
+        longer_rate_limited,
+        client_a,
+        now_epoch=now_ts,
+    )
+    bare_plan_limit_2 = _QuotaRefusalError(
+        "Subscription quota exhausted for this window",
+        status_code=429,
+        refusal=ProviderRefusal("plan_limit"),
+    )
+    h_pl2, fr_pl2, fe_pl2 = mw_rev._evaluate_cooldown(bare_plan_limit_2, now_epoch=now_ts)
+    assert h_pl2 is not None
+    await mw_rev._aremember_quota_exhausted(
+        model_a,
+        h_pl2,
+        bare_plan_limit_2,
+        client_a,
+        frozen_refusal=fr_pl2,
+        frozen_expires_at=fe_pl2,
+        now_epoch=now_ts,
+    )
+    merged_rev = redis_store[redis_key_a]
+    assert merged_rev["expires_at"] == pytest.approx(now_ts + 7200.0)
+    assert merged_rev["provider_reset_at"] is None
+    assert merged_rev["refusal"]["reason"] == "plan_limit"
+    assert "until" not in merged_rev["refusal"]
+
+    res_rev = await mw_rev.awrap_model_call(_FakeModelRequest(client_a), _handler)
+    assert res_rev.result[0].content == f"ok:{model_b}"
+    assert ctrl_rev.active_record is not None
+    assert ctrl_rev.active_record["reset_at"] is None
+    assert "预计" not in ctrl_rev.active_record["notice"]
