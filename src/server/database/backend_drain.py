@@ -1309,7 +1309,7 @@ async def get_drain_status(
                                 'unknown'
                             ) AS user_display,
                             COALESCE(NULLIF(ct.title, ''), o.hook_type) AS title,
-                            COALESCE(o.updated_at, o.created_at) AS started_at
+                            o.created_at AS started_at
                         FROM hook_outbox o
                         LEFT JOIN conversation_threads ct
                           ON ct.conversation_thread_id = o.conversation_thread_id
@@ -1318,7 +1318,7 @@ async def get_drain_status(
                         WHERE o.hook_type = ANY(%s::varchar[])
                           AND o.status = 'claimed'
                           AND o.lease_expires_at > NOW()
-                        ORDER BY COALESCE(o.updated_at, o.created_at) ASC NULLS LAST
+                        ORDER BY o.created_at ASC NULLS LAST
                         """,
                         (list(DRAIN_OUTBOX_HOOK_TYPES),),
                     )
