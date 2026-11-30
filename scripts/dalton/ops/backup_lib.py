@@ -2971,7 +2971,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_mount = sub.add_parser("verify-mount")
     p_mount.add_argument("--mount-root", required=True)
-    p_mount.add_argument("--target-path", nargs="+", default=[])
+    p_mount.add_argument("--target-path", nargs="+", action="extend", default=[])
     p_mount.add_argument("--backups-root", default="")
     p_mount.set_defaults(func=_cmd_verify_mount)
 
