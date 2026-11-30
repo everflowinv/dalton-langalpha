@@ -257,6 +257,7 @@ CURRENT_STEP="init"
 ROLLBACK_EXIT_REPORTED=0
 ROLLBACK_CLEAN_EXIT=0
 GATE_CLOSE_STARTED=0
+ROLLBACK_INTENT_WRITTEN=0
 
 record_failure_journal_state() {
   local step="$1"
@@ -264,6 +265,9 @@ record_failure_journal_state() {
   local next_cmd="$3"
   local hint="$4"
   if [[ "${RH_OPS_LOCK_HELD:-0}" -ne 1 ]]; then
+    return 0
+  fi
+  if [[ "${ROLLBACK_INTENT_WRITTEN:-0}" -ne 1 ]]; then
     return 0
   fi
   local step_slug=""
@@ -452,6 +456,16 @@ report_unexpected_exit() {
     gate_banner="OPEN (${RH_ADMISSION_FILE})"
   else
     next_cmd="PYTHONDONTWRITEBYTECODE=1 ${RH_PYTHON_BIN} -B ${RH_PREFLIGHT_PY} gate-set --repo ${RH_REPO_ROOT} --paused true --pause-host-direct true --operation rollback_b4 --reason manual_emergency_close --no-db-lock && ${rerun_cmd}"
+  fi
+  if [[ "${ROLLBACK_INTENT_WRITTEN:-0}" -ne 1 ]]; then
+    echo "" >&2
+    echo "================================================================" >&2
+    echo "ROLLBACK B4 INTERRUPTED BEFORE STATE CHANGE AT STEP: ${step}" >&2
+    echo "GATE STATE: ${gate_banner} (unchanged)" >&2
+    echo "未做任何改动 (ZERO state modified: handoff-journal.json, baseline-snapshot.json, admission gate, and services remain untouched)." >&2
+    echo "Reason: ${reason} (exit=${code})" >&2
+    echo "================================================================" >&2
+    return 0
   fi
   record_failure_journal_state "${step}" "${cur_gate}" "${next_cmd}" "${reason} (exit=${code})"
   echo "" >&2
@@ -642,6 +656,7 @@ fi
 trap on_exit_trap EXIT
 trap 'on_signal_exit INT 130' INT
 trap 'on_signal_exit TERM 143' TERM
+trap 'on_signal_exit HUP 129' HUP
 CURRENT_STEP="0/7 acquire-ops-lock"
 rh_acquire_ops_lock "rollback_batch4_connectors" || { ROLLBACK_EXIT_REPORTED=1; exit 1; }
 
@@ -649,20 +664,22 @@ rh_acquire_ops_lock "rollback_batch4_connectors" || { ROLLBACK_EXIT_REPORTED=1; 
 CURRENT_STEP="0/7 verify-rollback-target"
 run_guard_verify_and_load || { ROLLBACK_EXIT_REPORTED=1; exit 1; }
 
-# Reuse existing incomplete rollback_b4 operation_id (and linked previous_operation_id) on rerun;
-# otherwise generate a fresh rollback operation_id linked to the operation being rolled back.
+# Reuse existing incomplete rollback_b4 operation_id (and linked previous_operation_id) ONLY on rollback resume;
+# when starting a new rollback from switch_b4 (or Step-2 interrupted switch), always build the new rollback chain
+# directly from the current switch operation_id (never inherit a stale previous_operation_id from an earlier round).
 OP_ID=""
-PREV_OP_ID="${GUARD_PREV_OPERATION_ID:-}"
+PREV_OP_ID=""
 EXISTING_OP="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key operation 2>/dev/null || true)"
 EXISTING_COMPLETED="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key completed 2>/dev/null || true)"
 EXISTING_PROBES_VERIFIED="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key b3b_probes_verified 2>/dev/null || true)"
 if [[ "${EXISTING_OP}" == "rollback_b4" && "${EXISTING_COMPLETED}" == "false" ]]; then
   OP_ID="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key operation_id 2>/dev/null || true)"
+  PREV_OP_ID="${GUARD_PREV_OPERATION_ID:-}"
   if [[ -z "${PREV_OP_ID}" ]]; then
     PREV_OP_ID="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key previous_operation_id 2>/dev/null || true)"
   fi
 else
-  if [[ -z "${PREV_OP_ID}" && -n "${GUARD_OPERATION_ID:-}" ]]; then
+  if [[ -n "${GUARD_OPERATION_ID:-}" ]]; then
     PREV_OP_ID="${GUARD_OPERATION_ID}"
   fi
 fi
@@ -679,6 +696,7 @@ fi
 MIG_STATE="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key automation_migration_state 2>/dev/null || true)"
 MIG_OP_ID="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key automation_migration_operation_id 2>/dev/null || true)"
 MIG_PLAN_ID="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key automation_migration_plan_id 2>/dev/null || true)"
+MIG_PLAN_SHA256_RECORDED="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key automation_migration_plan_sha256 2>/dev/null || true)"
 MIG_ARCHIVE_RECORDED="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key automation_migration_archive 2>/dev/null || true)"
 MIG_RECEIPT_FILE="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key automation_migration_receipt 2>/dev/null || true)"
 
@@ -706,6 +724,7 @@ if [[ ( "${MIG_STATE}" == "rolled_back" || "${MIG_STATE}" == "not_needed" ) && "
   MIG_STATE=""
   MIG_OP_ID=""
   MIG_PLAN_ID=""
+  MIG_PLAN_SHA256_RECORDED=""
   MIG_ARCHIVE_RECORDED=""
   MIG_RECEIPT_FILE=""
   CLEAR_STALE_MIG_FIELDS_ON_WRITE=1
@@ -713,6 +732,7 @@ elif [[ "${IS_PRIOR_COMPLETED_NON_CURRENT_JOURNAL}" -eq 1 && ( -z "${MIG_STATE}"
   MIG_STATE=""
   MIG_OP_ID=""
   MIG_PLAN_ID=""
+  MIG_PLAN_SHA256_RECORDED=""
   MIG_ARCHIVE_RECORDED=""
   MIG_RECEIPT_FILE=""
   CLEAR_STALE_MIG_FIELDS_ON_WRITE=1
@@ -991,43 +1011,157 @@ if [[ "${MIGRATION_NEEDS_ROLLBACK}" -eq 1 ]]; then
       MIG_STATE="rolled_back"
       MIGRATION_NEEDS_ROLLBACK=0
     elif [[ "${MIG_STATE}" == "pending" && ${#PLAN_FILES[@]} -gt 0 ]]; then
-      all_plans_exist=1
+      plan_bind_err=""
+      plan_bind_err="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B - \
+        "${RH_JOURNAL_FILE}" "${MIG_PLAN_ID}" "${MIG_PLAN_SHA256_RECORDED}" "${PLAN_FILES[@]}" <<'PY' 2>&1 || true
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+journal_path = Path(sys.argv[1])
+expected_plan_id = str(sys.argv[2] or "").strip()
+expected_plan_sha_raw = str(sys.argv[3] or "").strip()
+passed_paths = [str(p) for p in sys.argv[4:] if str(p).strip()]
+
+def _compute_plan_sha256(obj):
+    body = {k: v for k, v in obj.items() if k != "plan_sha256"}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+def _parse_recorded_paths(j_path):
+    if not j_path.is_file():
+        return []
+    try:
+        data = json.loads(j_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    raw = data.get("automation_migration_plan_files")
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    if isinstance(raw, str) and raw.strip():
+        return [p.strip() for p in raw.split(",") if p.strip()]
+    return []
+
+def _parse_expected_shas(raw_sha):
+    if not raw_sha:
+        return []
+    if raw_sha.startswith("["):
+        try:
+            arr = json.loads(raw_sha)
+            if isinstance(arr, list):
+                return [str(x).strip().lower() for x in arr if str(x).strip()]
+        except Exception:
+            pass
+    return [p.strip().lower() for p in raw_sha.split(",") if p.strip()]
+
+recorded_raw = _parse_recorded_paths(journal_path)
+if not recorded_raw:
+    print("ERR:handoff-journal.json 未登记 automation_migration_plan_files，无法核验 --plan-file 归属")
+    sys.exit(0)
+
+try:
+    recorded_resolved = sorted({str(Path(p).expanduser().resolve()) for p in recorded_raw})
+    passed_resolved = sorted({str(Path(p).expanduser().resolve()) for p in passed_paths})
+except Exception as exc:
+    print(f"ERR:计划文件路径解析失败 ({exc})")
+    sys.exit(0)
+
+if passed_resolved != recorded_resolved:
+    print(
+        f"ERR:传入的 --plan-file 集合与登记不一致；应传入已登记的计划文件: {', '.join(recorded_raw)}"
+    )
+    sys.exit(0)
+
+expected_shas = _parse_expected_shas(expected_plan_sha_raw)
+actual_shas = []
+total_apply_rows = 0
+
+for pf_str in passed_paths:
+    pf = Path(pf_str)
+    if not pf.is_file():
+        print(f"ERR:计划文件不存在 ({pf_str})；请找回已登记的计划文件: {', '.join(recorded_raw)}")
+        sys.exit(0)
+    try:
+        plan_obj = json.loads(pf.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"ERR:计划文件不是合法 JSON ({pf_str}: {exc})")
+        sys.exit(0)
+    if not isinstance(plan_obj, dict) or plan_obj.get("schema_version") != 1:
+        print(f"ERR:计划文件 schema_version 非法 ({pf_str})")
+        sys.exit(0)
+    pid = str(plan_obj.get("plan_id") or "").strip()
+    if not pid:
+        print(f"ERR:计划文件缺少 plan_id ({pf_str})")
+        sys.exit(0)
+    if expected_plan_id and pid != expected_plan_id:
+        print(
+            f"ERR:计划文件 plan_id={pid} 与登记的 automation_migration_plan_id={expected_plan_id} 不一致；"
+            f"应传入已登记的计划文件: {', '.join(recorded_raw)}"
+        )
+        sys.exit(0)
+    recorded_in_file = str(plan_obj.get("plan_sha256") or "").strip().lower()
+    computed = _compute_plan_sha256(plan_obj).lower()
+    if not recorded_in_file or recorded_in_file != computed:
+        print(f"ERR:计划文件内容摘要校验失败 ({pf_str}: 声明 {recorded_in_file or '空'} != 实际 {computed})")
+        sys.exit(0)
+    rows = plan_obj.get("rows")
+    if not isinstance(rows, list):
+        print(f"ERR:计划文件缺少 rows 列表 ({pf_str})")
+        sys.exit(0)
+    for row in rows:
+        if isinstance(row, dict) and str(row.get("decision") or "").strip().lower() == "apply":
+            total_apply_rows += 1
+    actual_shas.append(computed)
+
+if expected_shas:
+    if sorted(actual_shas) != sorted(expected_shas):
+        print(
+            f"ERR:计划文件内容摘要与登记的 automation_migration_plan_sha256 不一致 "
+            f"(实际={','.join(sorted(actual_shas))}, 登记={','.join(sorted(expected_shas))})；"
+            f"应传入原始已审阅的计划文件: {', '.join(recorded_raw)}"
+        )
+        sys.exit(0)
+elif total_apply_rows == 0:
+    print(
+        f"ERR:计划文件全部为 skip（0 条 apply 行）且缺少 automation_migration_plan_sha256 绑定，"
+        f"拒绝仅凭空计划放行 --verify-unapplied；应传入原始已审阅计划文件: {', '.join(recorded_raw)}"
+    )
+    sys.exit(0)
+
+print("OK")
+PY
+)"
+      if [[ "${plan_bind_err}" != "OK" ]]; then
+        plan_bind_reason="${plan_bind_err#ERR:}"
+        fail_pre_mutation_reject \
+          "0/7 verify-migration-plan-binding" \
+          "${plan_bind_reason:-计划文件归属与摘要核验失败}，拒绝查询数据库、改写日志或落闸。"
+      fi
+      echo "  Migration state is pending with no archive on disk; verified plan binding/digests and running read-only --verify-unapplied check before mutating state..."
+      verify_cmd=()
+      if [[ -n "${DALTON_MIGRATE_B4_BIN:-}" ]]; then
+        verify_cmd=("${DALTON_MIGRATE_B4_BIN}" --verify-unapplied)
+      else
+        verify_cmd=("${RH_PYTHON_BIN}" "${MIGRATE_B4_PY}" --verify-unapplied)
+      fi
       for pf in "${PLAN_FILES[@]}"; do
-        if [[ ! -f "${pf}" ]]; then
-          all_plans_exist=0
-          break
-        fi
+        verify_cmd+=(--plan-file "${pf}")
       done
-      if [[ "${all_plans_exist}" -eq 1 ]]; then
-        echo "  Migration state is pending with no archive on disk; running read-only --verify-unapplied check before mutating state..."
-        verify_cmd=()
-        if [[ -n "${DALTON_MIGRATE_B4_BIN:-}" ]]; then
-          verify_cmd=("${DALTON_MIGRATE_B4_BIN}" --verify-unapplied)
-        else
-          verify_cmd=("${RH_PYTHON_BIN}" "${MIGRATE_B4_PY}" --verify-unapplied)
-        fi
-        for pf in "${PLAN_FILES[@]}"; do
-          verify_cmd+=(--plan-file "${pf}")
-        done
-        verify_rc=0
-        set +e
-        PYTHONPATH="${RH_REPO_ROOT}" "${verify_cmd[@]}" >/dev/null 2>&1
-        verify_rc=$?
-        set -e
-        if [[ "${verify_rc}" -eq 0 ]]; then
-          echo "  Read-only DB verification confirmed 0 rows were modified by --apply; will record automation_migration_state=rolled_back."
-          MIG_MARK_ROLLED_BACK_AFTER_JOURNAL=1
-          MIG_STATE="rolled_back"
-          MIGRATION_NEEDS_ROLLBACK=0
-        else
-          fail_pre_mutation_reject \
-            "0/7 rollback-automations-archive-missing" \
-            "定时任务迁移状态为 pending、存档缺失且只读 --verify-unapplied 未能证明数据库未改动 (rc=${verify_rc})，拒绝修改日志或落闸；请先核查 automations 表并找回存档后再重跑。"
-        fi
+      verify_rc=0
+      set +e
+      PYTHONPATH="${RH_REPO_ROOT}" "${verify_cmd[@]}" >/dev/null 2>&1
+      verify_rc=$?
+      set -e
+      if [[ "${verify_rc}" -eq 0 ]]; then
+        echo "  Read-only DB verification confirmed 0 rows were modified by --apply; will record automation_migration_state=rolled_back."
+        MIG_MARK_ROLLED_BACK_AFTER_JOURNAL=1
+        MIG_STATE="rolled_back"
+        MIGRATION_NEEDS_ROLLBACK=0
       else
         fail_pre_mutation_reject \
           "0/7 rollback-automations-archive-missing" \
-          "已登记定时任务迁移 (state=${MIG_STATE}, archive=${ARCHIVE_FILE:-unset}) 但存档与计划文件均缺失，无法执行 --verify-unapplied，拒绝修改日志或落闸。"
+          "定时任务迁移状态为 pending、存档缺失且只读 --verify-unapplied 未能证明数据库未改动 (rc=${verify_rc})，拒绝修改日志或落闸；请先核查 automations 表并找回存档后再重跑。"
       fi
     else
       fail_pre_mutation_reject \
@@ -1153,6 +1287,7 @@ if [[ "${CLEAR_STALE_MIG_FIELDS_ON_WRITE}" -eq 1 ]]; then
     automation_migration_operation_id=null
     automation_migration_state=null
     automation_migration_plan_id=null
+    automation_migration_plan_sha256=null
     automation_migration_archive=null
     automation_migration_receipt=null
     automation_migration_plan_files=null
@@ -1162,6 +1297,7 @@ elif [[ "${MIG_MARK_ROLLED_BACK_AFTER_JOURNAL}" -eq 1 ]]; then
 fi
 rh_journal_set "${journal_init_pairs[@]}" >/dev/null \
   || fail_pre_gate_registration "1/7 write-journal" "Failed to persist rollback_b4 intent to handoff-journal.json."
+ROLLBACK_INTENT_WRITTEN=1
 
 # Always persist rollback pending_transition BEFORE closing the admission gate (unless pointer already reverted),
 # preserving origin_transition & previous_operation_id so reruns still recognize the same operation chain.
@@ -1742,7 +1878,7 @@ rh_baseline_set \
 
 if [[ "${KEEP_ADMISSION_PAUSED}" -eq 1 ]]; then
   CURRENT_STEP="7/7 mark-gate-paused"
-  reopen_next_cmd="PYTHONDONTWRITEBYTECODE=1 ${RH_PYTHON_BIN} -B ${RH_PREFLIGHT_PY} gate-set --repo ${RH_REPO_ROOT} --paused false --pause-host-direct false --operation rollback_b4 --reason rollback_b4_manual_open && PYTHONDONTWRITEBYTECODE=1 ${RH_PYTHON_BIN} -B ${RH_PREFLIGHT_PY} gate-verify --repo ${RH_REPO_ROOT} --expected-paused false --backend-url ${BACKEND_URL} && PYTHONDONTWRITEBYTECODE=1 ${RH_PYTHON_BIN} -B ${RH_PREFLIGHT_PY} journal-set --repo ${RH_REPO_ROOT} phase=completed completed=true gate_state=open b3b_probes_verified=null automation_migration_operation_id=null automation_migration_state=null automation_migration_plan_id=null automation_migration_archive=null automation_migration_receipt=null automation_migration_plan_files=null"
+  reopen_next_cmd="PYTHONDONTWRITEBYTECODE=1 ${RH_PYTHON_BIN} -B ${RH_PREFLIGHT_PY} gate-set --repo ${RH_REPO_ROOT} --paused false --pause-host-direct false --operation rollback_b4 --reason rollback_b4_manual_open && PYTHONDONTWRITEBYTECODE=1 ${RH_PYTHON_BIN} -B ${RH_PREFLIGHT_PY} gate-verify --repo ${RH_REPO_ROOT} --expected-paused false --backend-url ${BACKEND_URL} && PYTHONDONTWRITEBYTECODE=1 ${RH_PYTHON_BIN} -B ${RH_PREFLIGHT_PY} journal-set --repo ${RH_REPO_ROOT} phase=completed completed=true gate_state=open b3b_probes_verified=null automation_migration_operation_id=null automation_migration_state=null automation_migration_plan_id=null automation_migration_plan_sha256=null automation_migration_archive=null automation_migration_receipt=null automation_migration_plan_files=null"
   rh_journal_set \
     phase=completed_gate_paused \
     completed=false \
@@ -1794,6 +1930,7 @@ rh_journal_set \
   automation_migration_operation_id=null \
   automation_migration_state=null \
   automation_migration_plan_id=null \
+  automation_migration_plan_sha256=null \
   automation_migration_archive=null \
   automation_migration_receipt=null \
   automation_migration_plan_files=null \

@@ -149,9 +149,11 @@ _INFRA_EXEMPT_FILES: frozenset[str] = frozenset(
         "scripts/dalton/research_runtime/host_connectors/cnhk.py",
         "scripts/dalton/research_runtime/host_connectors/estimates.py",
         "scripts/dalton/research_runtime/host_connectors/market_regime.py",
-        # Migration scripts (inherently contain legacy pattern regexes / rewrite tables)
+        # Migration & pre-cutover ops scripts (inherently reference legacy patterns / probe `:8960`
+        # forwarding & rollback readiness before Batch 4 cutover and Step C bridge retirement)
         "scripts/dalton/ops/prod/migrate_automation_instructions_b4.py",
         "scripts/dalton/ops/prod/migrate_automation_research_calls.py",
+        "scripts/dalton/ops/prod/preflight.py",
         # Step 3 pending realrun probes (explicitly scheduled in design §6.5 Step 3)
         "scripts/dalton/realrun/g4_autonomy.py",
         "scripts/dalton/realrun/g7_bridge.py",

@@ -3889,6 +3889,17 @@ def cmd_journal_set(args: argparse.Namespace) -> int:
                     )
                     return 1
             current: dict[str, Any] = dict(existing) if existing is not None else {}
+            new_op = str(updates_map.get("operation") or "").strip()
+            old_op = str(current.get("operation") or "").strip()
+            new_op_id = str(updates_map.get("operation_id") or "").strip()
+            old_op_id = str(current.get("operation_id") or "").strip()
+            if (
+                new_op.startswith("switch_")
+                and "previous_operation_id" not in updates_map
+                and (new_op != old_op or (new_op_id and new_op_id != old_op_id))
+            ):
+                # Starting a fresh forward switch must never inherit an older rollback's previous_operation_id.
+                current["previous_operation_id"] = None
             for k, v in updates:
                 current[k] = v
             current["updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -8702,9 +8713,12 @@ def verify_rollback_target(
                 },
                 ["missing required operation_id in current cutover/rollback state; refusing unverified rollback"],
             )
-        effective_prev_op_id = p_prev_op_id or j_prev_op_id
+        is_rollback_resume = (j_op == rollback_op and j_completed is False) or (
+            isinstance(pending, dict) and p_op == "rollback"
+        )
+        effective_prev_op_id = (p_prev_op_id or j_prev_op_id) if is_rollback_resume else None
         accepted_op_ids = {expected_op_id}
-        if j_op == rollback_op and effective_prev_op_id:
+        if is_rollback_resume and effective_prev_op_id:
             accepted_op_ids.add(effective_prev_op_id)
 
     req_op_id = str(operation_id or "").strip() or None

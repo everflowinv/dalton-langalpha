@@ -966,7 +966,13 @@ class AlphaEngineConnector:
             {
                 "name": "auth_status",
                 "description": "Check AlphaEngine desktop login / MCP authentication status.",
-                "inputSchema": {"type": "object", "properties": {}},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "read_only": {"type": "boolean"},
+                        "params": shared_params,
+                    },
+                },
             },
             {
                 "name": "transcript",
@@ -2050,10 +2056,14 @@ class AlphaEngineConnector:
             else:
                 # get_recording_status / auth_status
                 params = dict(arguments.get("params") or {})
+                if op == "auth_status" and arguments.get("read_only") is True:
+                    params["read_only"] = True
                 rem_q = _remaining_or_timeout(deadline_mono, label=f"AlphaEngine {op} queue")
                 async with self.limiter.acquire(rate_bucket, is_automation=is_auto, timeout_s=rem_q):
                     rem_up = _remaining_or_timeout(deadline_mono, label=f"AlphaEngine {op}")
                     res = await self._call_upstream_mcp(op, params, timeout_s=rem_up)
+                if op == "auth_status" and params.get("read_only") is True:
+                    return res
 
             # Append canonical per-call JSONL usage ledger entry (shared with legacy bridge & usage report)
             cache_status = str((res.get("_bridge_cache") or {}).get("status") or "")

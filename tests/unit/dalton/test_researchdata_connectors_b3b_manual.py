@@ -2171,7 +2171,9 @@ def test_probe_services_legacy_proxy_decodes_sse_responses(
             body: bytes | None = None,
             timeout_s: float = 5.0,
             capture_headers: bool = True,
+            in_memory_headers: bool = False,
         ) -> tuple[int | None, Any, dict[str, str], str | None]:
+            _ = (timeout_s, capture_headers, in_memory_headers)
             hdrs = {k.lower(): v for k, v in (headers or {}).items()}
             if url.endswith(":8943/healthz"):
                 return 200, {"ok": True, "owner_lock_held": True, "draining": False, "in_flight": 0}, {}, None
@@ -2751,7 +2753,9 @@ def test_legacy_proxy_controlled_refresh_uses_mcp_session_handshake_with_real_pa
         body: bytes | None = None,
         timeout_s: float = 5.0,
         capture_headers: bool = True,
+        in_memory_headers: bool = False,
     ) -> tuple[int | None, Any, dict[str, str], str | None]:
+        _ = (timeout_s, capture_headers, in_memory_headers)
         hdrs = {k.lower(): v for k, v in (headers or {}).items()}
         if method == "GET" and url.endswith("/healthz"):
             events.append(f"healthz:draining={state['draining']}")

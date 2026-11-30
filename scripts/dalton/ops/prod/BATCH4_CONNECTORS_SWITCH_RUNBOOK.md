@@ -503,6 +503,7 @@ rh_require_ops_lock_held && \
 ```bash
 rh_require_ops_lock_held && \
   PLAN_ID="$(.venv/bin/python -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["plan_id"])' "${PLAN_FILE}")" && \
+  PLAN_SHA256="$(.venv/bin/python -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["plan_sha256"])' "${PLAN_FILE}")" && \
   ARCHIVE_FILE="var/dalton/cutover-snapshots/research-host/automation-instructions-b4-archive-${PLAN_ID}.json" && \
   RECEIPT_FILE="var/dalton/cutover-snapshots/research-host/automation-instructions-b4-receipt-${PLAN_ID}.json" && \
   .venv/bin/python scripts/dalton/ops/prod/preflight.py journal-set \
@@ -511,6 +512,7 @@ rh_require_ops_lock_held && \
     automation_migration_operation_id="${OP_ID}" \
     automation_migration_state=pending \
     automation_migration_plan_id="${PLAN_ID}" \
+    automation_migration_plan_sha256="${PLAN_SHA256}" \
     automation_migration_archive="${ARCHIVE_FILE}" \
     automation_migration_receipt="${RECEIPT_FILE}" \
     automation_migration_plan_files="${PLAN_FILE}" && \
@@ -746,7 +748,7 @@ PYTHONPATH=. .venv/bin/python scripts/dalton/ops/prod/migrate_automation_instruc
 
 ### 3.3 按实际持锁方的三种恢复分支与三处中断点重跑机制
 
-`rollback_batch4_connectors.sh` 获取 `.ops.lock` 后在锁内调用 `preflight.py verify-rollback-target` 校验当前批次、未完成操作及快照路径，拒绝误传旧快照或跨批调用；先原子写入 `operation=rollback_b4`、`completed=false`，落闸并确认后端空闲；再以内核 `.alphaengine.owner.lock` 实际锁状态与持锁方元数据为主判断恢复分支（当锁状态未知、持锁方无法确认或与健康检查矛盾/超时时，保持暂停准入与服务现状并立即报错退出，跳过拆装）：
+`rollback_batch4_connectors.sh` 获取 `.ops.lock` 后在锁内调用 `preflight.py verify-rollback-target` 校验当前批次、未完成操作及快照路径，拒绝误传旧快照或跨批调用；随后在首次写入 `handoff-journal.json` 之前先完成存档、计划摘要归属与缺存档只读 `--verify-unapplied` 校验（该窗口内任一拒绝或信号中断均原样退出，对日志、指针、准入闸与服务零改动）；校验全部通过后再原子写入 `operation=rollback_b4`、`completed=false`，落闸并确认后端空闲；再以内核 `.alphaengine.owner.lock` 实际锁状态与持锁方元数据为主判断恢复分支（当锁状态未知、持锁方无法确认或与健康检查矛盾/超时时，保持暂停准入与服务现状并立即报错退出，跳过拆装）：
 
 1. **分支 A（`:8951` 当前持有 `.alphaengine.owner.lock`）**：先排空并停服非持锁方 `:8960`，再对持锁方 `:8951` 完成 Guidepoint `TTL <= 60s` 受控刷新与 `POST :8951/admin/alphaengine/prepare-handoff`（核验 HTTP 返回与磁盘持久化回执均匹配当前 `operation_id`、`wal_checkpoint_busy == 0`），随后停服 `:8951` 并确认双锁释放。
 2. **分支 B（`:8960` 仍持有 `.alphaengine.owner.lock`，即正向早期中断）**：先对 AlphaEngine 待命态的 `:8951` 完成 Guidepoint 临期刷新与停服；若 `:8960` 配置与 `SNAP_B4_DIR` 一致且处于健康未封存态则直接保留在线，否则先对持锁的 `:8960` 执行 `drain-bridge` 与 `prepare-handoff` 确认 `handoff_ready == true` 与磁盘回执后再停服重载。

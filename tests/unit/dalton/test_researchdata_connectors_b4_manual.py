@@ -4172,8 +4172,21 @@ def test_ai_finance_prepare_probe_exercises_real_config_and_transport_routing(
     # 2) b3b_steady -> real _ai_finance_transport calls local bridge.handle_tools_call
     local_calls: list[dict[str, Any]] = []
 
-    async def _fake_local_tools_call(req_id: str, params: dict[str, Any], *, caller_identity: dict[str, str]) -> dict[str, Any]:
-        local_calls.append({"req_id": req_id, "params": params, "caller_identity": caller_identity})
+    async def _fake_local_tools_call(
+        req_id: str,
+        params: dict[str, Any],
+        *,
+        caller_identity: dict[str, str],
+        is_controlled_probe: bool | None = None,
+    ) -> dict[str, Any]:
+        local_calls.append(
+            {
+                "req_id": req_id,
+                "params": params,
+                "caller_identity": caller_identity,
+                "is_controlled_probe": is_controlled_probe,
+            }
+        )
         return ready_envelope
 
     b_b3b = object.__new__(rb.ResearchDataBridge)
@@ -6643,3 +6656,571 @@ async def test_r5_codex_high5_batch4_probes_zero_server_side_writes(
     assert md_store_existing.mail_db.read_bytes() == mail_db_before_bytes
     assert md_store_existing.mail_db.stat().st_mtime_ns == mail_db_before_mtime
     assert sorted(p.relative_to(existing_md_root).as_posix() for p in existing_md_root.rglob("*")) == md_files_before
+
+
+# ---------------------------------------------------------------------------
+# Round 6: Codex High #1-#3 + Grok High
+# ---------------------------------------------------------------------------
+
+
+def test_r6_codex_high1_second_cutover_after_rollback_step6_migration_rollback_succeeds(
+    tmp_path: Path,
+) -> None:
+    """Codex R5 High #1:
+    Full cycle: Round 1 switch + rollback completes (leaving `previous_operation_id` on completed
+    `rollback_b4` journal) -> Round 2 starts new `switch_b4` and completes Step 6 migration ->
+    one-click rollback MUST build its chain from Round 2's `switch_b4.operation_id` (never inherit
+    Round 1's `previous_operation_id`) and succeed. Also verifies resilience if a legacy Round 2
+    `switch_b4` journal already contains a stale `previous_operation_id` from Round 1.
+    """
+    mig_mod = _load_module("dalton_migrate_b4_r6_h1", MIGRATE_B4_PY)
+
+    # Part A: Real Round 1 rollback -> real preflight.py journal-set for Round 2 -> Step 6 -> Round 2 rollback
+    h = _build_b4_harness(tmp_path / "full_two_rounds")
+    snap1 = _create_b4_pre_snapshot(h)
+    _set_b4_steady_state(h, snap1, op_id="sw4-round1-full")
+    h["set_ae_lock"]("research_host_8951")
+    r_rb1 = subprocess.run(
+        ["/bin/bash", str(ROLLBACK_B4_SH), str(snap1), "--skip-idle-wait", "--no-db-lock"],
+        env=h["env"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert r_rb1.returncode == 0, r_rb1.stdout + r_rb1.stderr
+    j_after_rb1 = json.loads(h["journal_file"].read_text(encoding="utf-8"))
+    assert j_after_rb1["operation"] == "rollback_b4"
+    assert j_after_rb1["completed"] is True
+    assert j_after_rb1["previous_operation_id"] == "sw4-round1-full"
+
+    # Now start Round 2 switch_b4 via real `preflight.py journal-set` -> MUST clear stale previous_operation_id!
+    snap2 = _create_b4_pre_snapshot(h)
+    r_jset = subprocess.run(
+        [
+            sys.executable,
+            str(PREFLIGHT_PY),
+            "journal-set",
+            "--repo",
+            str(h["repo"]),
+            "operation=switch_b4",
+            "operation_id=sw4-round2-full",
+            f"snapshot_dir={snap2}",
+            "completed=false",
+            "phase=step2_intent",
+        ],
+        env=h["env"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert r_jset.returncode == 0, r_jset.stdout + r_jset.stderr
+    j_r2 = json.loads(h["journal_file"].read_text(encoding="utf-8"))
+    assert j_r2.get("previous_operation_id") is None
+
+    # Register Round 2 Step 6 migration and enter switch pending / post-Step-6 state
+    plan_obj = json.loads(h["plan_file"].read_text(encoding="utf-8"))
+    plan_sha = mig_mod.compute_plan_sha256(plan_obj)
+    arch2 = h["cutover_dir"] / "archive-round2.json"
+    _write_valid_migration_archive(arch2, [h["plan_file"]])
+    h["baseline_file"].write_text(
+        json.dumps(
+            {
+                "active_batch": "b3b",
+                "rollback_snapshot_dir": None,
+                "pending_transition": {
+                    "op": "switch",
+                    "from_batch": "b3b",
+                    "to_batch": "b4",
+                    "snapshot_dir": str(snap2),
+                    "operation_id": "sw4-round2-full",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_jset_mig = subprocess.run(
+        [
+            sys.executable,
+            str(PREFLIGHT_PY),
+            "journal-set",
+            "--repo",
+            str(h["repo"]),
+            "automation_migration_operation_id=sw4-round2-full",
+            "automation_migration_state=applied",
+            f"automation_migration_plan_id={plan_obj['plan_id']}",
+            f"automation_migration_plan_sha256={plan_sha}",
+            f"automation_migration_archive={arch2}",
+            f"automation_migration_plan_files={h['plan_file']}",
+        ],
+        env=h["env"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert r_jset_mig.returncode == 0, r_jset_mig.stdout + r_jset_mig.stderr
+
+    r_rb2 = subprocess.run(
+        ["/bin/bash", str(ROLLBACK_B4_SH), str(snap2), "--skip-idle-wait", "--no-db-lock"],
+        env=h["env"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert r_rb2.returncode == 0, r_rb2.stdout + r_rb2.stderr
+    assert "ROLLBACK_B4_OK" in r_rb2.stdout
+    assert json.loads(h["migrate_log"].read_text(encoding="utf-8"))[:3] == ["--rollback", "--archive", str(arch2)]
+    j_after_rb2 = json.loads(h["journal_file"].read_text(encoding="utf-8"))
+    assert j_after_rb2["previous_operation_id"] == "sw4-round2-full"
+    assert j_after_rb2["completed"] is True
+
+    # Part B: Even if a legacy journal ALREADY had stale previous_operation_id="sw4-round1-stale"
+    # alongside Round 2's switch_b4 + Step 6 migration, rollback MUST ignore the stale previous_operation_id!
+    h2 = _build_b4_harness(tmp_path / "stale_prev_id_on_switch")
+    snap_s = _create_b4_pre_snapshot(h2)
+    arch_s = h2["cutover_dir"] / "archive-stale-prev.json"
+    _write_valid_migration_archive(arch_s, [h2["plan_file"]])
+    _set_b4_steady_state(
+        h2,
+        snap_s,
+        op_id="sw4-round2-stale",
+        journal_extra={
+            "previous_operation_id": "sw4-round1-stale",
+            "automation_migration_operation_id": "sw4-round2-stale",
+            "automation_migration_state": "applied",
+            "automation_migration_plan_id": "plan-b4-001",
+            "automation_migration_archive": str(arch_s),
+            "automation_migration_plan_files": [str(h2["plan_file"])],
+        },
+    )
+    h2["set_ae_lock"]("research_host_8951")
+    r_rb_s = subprocess.run(
+        ["/bin/bash", str(ROLLBACK_B4_SH), str(snap_s), "--skip-idle-wait", "--no-db-lock"],
+        env=h2["env"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert r_rb_s.returncode == 0, r_rb_s.stdout + r_rb_s.stderr
+    assert "ROLLBACK_B4_OK" in r_rb_s.stdout
+    j_s_done = json.loads(h2["journal_file"].read_text(encoding="utf-8"))
+    assert j_s_done["previous_operation_id"] == "sw4-round2-stale"
+
+
+@pytest.mark.asyncio
+async def test_r6_codex_high2_alphaengine_readonly_auth_status_zero_writes_on_token_update_and_expiring_account(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex R5 High #2:
+    1) Real `alphaengine-mcp/server.mjs` `authStatus({ read_only: true }, mgr)` performs ZERO writes
+       (no keychain.save, no account state file write, no alert marker files, no expiry alerts) in BOTH:
+       - Scenario A: desktop token updated with newer `exp` than keychain/state file;
+       - Scenario B: account expiring inside alert window with no prior alert today.
+    2) Real `ResearchDataBridge.handle_ai_finance_prepare_probe()` sends `auth_status` with
+       `{"read_only": True}` and writes ZERO files (`alphaengine_usage.jsonl` untouched/absent).
+    """
+    import shutil
+    from unittest.mock import create_autospec
+
+    node_bin = shutil.which("node")
+    assert node_bin, "node binary required to verify alphaengine-mcp/server.mjs read_only auth_status"
+
+    server_mjs = (
+        REPO_ROOT / "scripts" / "dalton" / "research_runtime" / "scripts" / "alphaengine-mcp" / "server.mjs"
+    )
+    state_dir = tmp_path / "ae_state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    node_script = tmp_path / "verify_readonly_auth_status.mjs"
+    node_script.write_text(
+        f"""
+import assert from "node:assert/strict";
+import {{ existsSync, readdirSync, writeFileSync, readFileSync }} from "node:fs";
+import path from "node:path";
+import {{ createAccountManager, authStatus }} from {json.dumps(server_mjs.as_uri())};
+
+const baseDir = {json.dumps(str(state_dir))};
+const nowSec = Math.floor(Date.now() / 1000);
+
+// Scenario A: Desktop token has NEWER exp than keychain & state file -> read_only must NOT write keychain or stateFile
+const stateFileA = path.join(baseDir, "state_a.json");
+const kcSavesA = [];
+const alertsA = [];
+const mgrA = createAccountManager({{
+  stateFile: stateFileA,
+  nowMs: () => nowSec * 1000,
+  readDesktopSnapshot: () => ({{
+    appRunning: true,
+    candidates: [{{
+      userId: "u-updated",
+      nickname: "UpdatedUser",
+      phoneLast4: "1234",
+      token: "tok-new-desktop",
+      exp: nowSec + 86400 * 10,
+    }}],
+  }}),
+  keychain: {{
+    load: () => ({{
+      userId: "u-updated",
+      nickname: "UpdatedUser",
+      phoneLast4: "1234",
+      token: "tok-old-kc",
+      exp: nowSec + 3600,
+    }}),
+    save: (...args) => {{ kcSavesA.push(args); return true; }},
+    remove: () => true,
+  }},
+  sendAlert: async (...args) => {{ alertsA.push(args); return true; }},
+}});
+const resA = await authStatus({{ read_only: true }}, mgrA);
+assert.equal(resA.status, "ready");
+assert.equal(resA.authenticated, true);
+assert.equal(resA.read_only, true);
+assert.equal(kcSavesA.length, 0, "read_only auth_status must not save updated token to keychain");
+assert.equal(existsSync(stateFileA), false, "read_only auth_status must not create stateFile");
+assert.equal(alertsA.length, 0, "read_only auth_status must not send alerts");
+
+// Scenario B: Account expiring within alert window & no alert sent today -> read_only must NOT create markers or alert
+const stateFileB = path.join(baseDir, "state_b.json");
+const initialStateB = JSON.stringify({{
+  version: 2,
+  last_used_user_id: "u-expiring",
+  accounts: {{
+    "u-expiring": {{
+      user_id: "u-expiring",
+      nickname: "ExpiringUser",
+      phone_last4: "5678",
+      exp: nowSec + 3600,
+      quota: {{ search: {{ exhausted_at: null }}, read: {{ exhausted_at: null }} }},
+      last_expiry_alert_date: null,
+      updated_at: new Date(nowSec * 1000).toISOString(),
+    }},
+  }},
+}}, null, 2) + "\\n";
+writeFileSync(stateFileB, initialStateB, "utf8");
+const kcSavesB = [];
+const alertsB = [];
+const mgrB = createAccountManager({{
+  stateFile: stateFileB,
+  nowMs: () => nowSec * 1000,
+  readDesktopSnapshot: () => ({{ appRunning: false, candidates: [] }}),
+  keychain: {{
+    load: (uid) => uid === "u-expiring" ? ({{
+      userId: "u-expiring",
+      nickname: "ExpiringUser",
+      phoneLast4: "5678",
+      token: "tok-expiring",
+      exp: nowSec + 3600,
+    }}) : null,
+    save: (...args) => {{ kcSavesB.push(args); return true; }},
+    remove: () => true,
+  }},
+  sendAlert: async (...args) => {{ alertsB.push(args); return true; }},
+}});
+const resB = await authStatus({{ read_only: true }}, mgrB);
+await new Promise((r) => setTimeout(r, 50));
+assert.equal(resB.status, "ready");
+assert.equal(resB.authenticated, true);
+assert.equal(resB.read_only, true);
+assert.equal(kcSavesB.length, 0);
+assert.equal(alertsB.length, 0, "read_only auth_status must not fire expiring-account alert");
+assert.equal(readFileSync(stateFileB, "utf8"), initialStateB, "stateFileB must remain byte-unchanged");
+assert.equal(existsSync(path.join(baseDir, "alphaengine_alert_markers")), false, "alert markers dir must not be created");
+assert.deepEqual(readdirSync(baseDir).sort(), ["state_b.json"]);
+console.log("READONLY_AUTH_STATUS_OK");
+""",
+        encoding="utf-8",
+    )
+    r_node = subprocess.run(
+        [node_bin, str(node_script)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert r_node.returncode == 0, r_node.stdout + r_node.stderr
+    assert "READONLY_AUTH_STATUS_OK" in r_node.stdout
+
+    # Part 2: Python bridge handle_ai_finance_prepare_probe passes read_only=True & skips alphaengine_usage.jsonl
+    bridge_mod = _load_module("dalton_bridge_r6_h2", REPO_ROOT / "scripts" / "dalton" / "researchdata_bridge.py")
+    cfg_file = tmp_path / "ai_finance_cfg.yaml"
+    cfg_file.write_text("owner_user_id: user-1\n", encoding="utf-8")
+    usage_jsonl = tmp_path / "alphaengine_usage.jsonl"
+
+    b = bridge_mod.ResearchDataBridge.__new__(bridge_mod.ResearchDataBridge)
+    b.cfg = type(
+        "Cfg",
+        (),
+        {
+            "ai_finance_config": cfg_file,
+            "alphaengine_usage_file": usage_jsonl,
+            "cache_dir": tmp_path,
+        },
+    )()
+
+    seen_calls: list[tuple[str, dict[str, Any], float]] = []
+
+    def _fake_transport(tool: str, arguments: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
+        seen_calls.append((tool, dict(arguments), timeout))
+        return {"status": "ready", "authenticated": True, "read_only": True}
+
+    fake_access = type(
+        "FakeAccess",
+        (),
+        {
+            "configured_owner_user_id": staticmethod(lambda: "user-1"),
+            "load_operator_config": staticmethod(lambda _p: {"ok": True}),
+        },
+    )()
+    monkeypatch.setattr(bridge_mod, "_ai_finance_access", lambda: fake_access)
+    monkeypatch.setattr(b, "_resolve_cutover_state", lambda: "b3b_steady")
+    monkeypatch.setattr(
+        bridge_mod,
+        "_ai_finance_transport",
+        create_autospec(bridge_mod._ai_finance_transport, return_value=_fake_transport),
+    )
+
+    status_code, payload = await b.handle_ai_finance_prepare_probe({})
+    assert status_code == 200 and payload["ok"] is True
+    assert seen_calls == [("auth_status", {"read_only": True}, 15.0)]
+    # Also verify _record_alphaengine_usage skips read_only auth_status completely
+    await b._record_alphaengine_usage(
+        operation="auth_status",
+        arguments={"route": "alphaengine", "operation": "auth_status", "params": {"read_only": True}},
+        ok=True,
+        error_category=None,
+        count=0,
+        caller={"user": "user-1"},
+    )
+    assert not usage_jsonl.exists(), "read_only auth_status probe must not write alphaengine_usage.jsonl"
+
+
+def test_r6_codex_high3_missing_archive_pending_rejects_wrong_plan_and_all_skip_plan_pre_mutation(
+    tmp_path: Path,
+) -> None:
+    """Codex R5 High #3:
+    When `automation_migration_state=pending` and archive + zero-update receipt are absent:
+      1) Passing a DIFFERENT `--plan-file` (wrong path / wrong plan_id) is rejected BEFORE running
+         `--verify-unapplied`, BEFORE mutating journal/pointer/gate, and prints which plan file to pass.
+      2) Replacing the plan file with an all-`skip` (0 apply rows) plan is rejected BEFORE running
+         `--verify-unapplied` or mutating state (both WITH and WITHOUT `automation_migration_plan_sha256`).
+      3) Passing the exact registered plan matching `plan_id` + `plan_sha256` passes binding, runs
+         `--verify-unapplied`, and succeeds.
+    """
+    mig_mod = _load_module("dalton_migrate_b4_r6_h3", MIGRATE_B4_PY)
+
+    def _setup_pending_missing_archive(sub: str, *, include_sha: bool) -> tuple[dict[str, Any], Path, str]:
+        h = _build_b4_harness(tmp_path / sub)
+        snap = _create_b4_pre_snapshot(h)
+        plan_obj = json.loads(h["plan_file"].read_text(encoding="utf-8"))
+        plan_sha = mig_mod.compute_plan_sha256(plan_obj)
+        h["baseline_file"].write_text(
+            json.dumps(
+                {
+                    "active_batch": "b3b",
+                    "rollback_snapshot_dir": None,
+                    "pending_transition": {
+                        "op": "switch",
+                        "from_batch": "b3b",
+                        "to_batch": "b4",
+                        "snapshot_dir": str(snap),
+                        "operation_id": f"sw4-planbind-{sub}",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        j_doc: dict[str, Any] = {
+            "operation": "switch_b4",
+            "operation_id": f"sw4-planbind-{sub}",
+            "snapshot_dir": str(snap),
+            "completed": False,
+            "automation_migration_operation_id": f"sw4-planbind-{sub}",
+            "automation_migration_state": "pending",
+            "automation_migration_plan_id": plan_obj["plan_id"],
+            "automation_migration_archive": str(h["cutover_dir"] / "never-created-archive.json"),
+            "automation_migration_plan_files": [str(h["plan_file"])],
+        }
+        if include_sha:
+            j_doc["automation_migration_plan_sha256"] = plan_sha
+        h["journal_file"].write_text(json.dumps(j_doc), encoding="utf-8")
+        return h, snap, plan_sha
+
+    # Case 1: Wrong --plan-file passed -> rejected pre-mutation, DB NOT queried, hints expected plan!
+    h1, snap1, _ = _setup_pending_missing_archive("wrong_plan", include_sha=True)
+    other_plan = h1["cutover_dir"] / "other-round-plan.json"
+    other_payload: dict[str, Any] = {
+        "schema_version": 1,
+        "plan_id": "plan-b4-other",
+        "rows": [
+            {
+                "automation_id": "auto-other",
+                "decision": "apply",
+                "original_instruction": "old",
+                "target_instruction": "new",
+            }
+        ],
+    }
+    other_payload["plan_sha256"] = mig_mod.compute_plan_sha256(other_payload)
+    other_plan.write_text(json.dumps(other_payload), encoding="utf-8")
+
+    b1_before = h1["baseline_file"].read_text(encoding="utf-8")
+    j1_before = h1["journal_file"].read_text(encoding="utf-8")
+    a1_before = h1["adm_file"].read_text(encoding="utf-8")
+    r_wrong = subprocess.run(
+        [
+            "/bin/bash",
+            str(ROLLBACK_B4_SH),
+            str(snap1),
+            "--plan-file",
+            str(other_plan),
+            "--skip-idle-wait",
+            "--no-db-lock",
+        ],
+        env=h1["env"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert r_wrong.returncode != 0
+    assert "0/7 verify-migration-plan-binding" in r_wrong.stderr
+    assert str(h1["plan_file"]) in r_wrong.stderr
+    assert not h1["migrate_log"].exists(), "must not run --verify-unapplied when plan binding fails"
+    assert h1["baseline_file"].read_text(encoding="utf-8") == b1_before
+    assert h1["journal_file"].read_text(encoding="utf-8") == j1_before
+    assert h1["adm_file"].read_text(encoding="utf-8") == a1_before
+
+    # Case 2: All-skip plan overwriting the same path -> rejected BOTH with sha256 AND without sha256!
+    for sub_name, inc_sha in (("all_skip_with_sha", True), ("all_skip_without_sha", False)):
+        h2, snap2, _ = _setup_pending_missing_archive(sub_name, include_sha=inc_sha)
+        skip_payload: dict[str, Any] = {
+            "schema_version": 1,
+            "plan_id": "plan-b4-001",
+            "rows": [
+                {
+                    "automation_id": "auto-1",
+                    "decision": "skip",
+                    "original_instruction": "noop",
+                    "target_instruction": "noop",
+                }
+            ],
+        }
+        skip_payload["plan_sha256"] = mig_mod.compute_plan_sha256(skip_payload)
+        h2["plan_file"].write_text(json.dumps(skip_payload), encoding="utf-8")
+        j2_before = h2["journal_file"].read_text(encoding="utf-8")
+        a2_before = h2["adm_file"].read_text(encoding="utf-8")
+        r_skip = subprocess.run(
+            ["/bin/bash", str(ROLLBACK_B4_SH), str(snap2), "--skip-idle-wait", "--no-db-lock"],
+            env=h2["env"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert r_skip.returncode != 0, f"{sub_name}: all-skip plan must be rejected"
+        assert "0/7 verify-migration-plan-binding" in r_skip.stderr
+        assert not h2["migrate_log"].exists()
+        assert h2["journal_file"].read_text(encoding="utf-8") == j2_before
+        assert h2["adm_file"].read_text(encoding="utf-8") == a2_before
+
+    # Case 3: Exact registered plan matching plan_id + plan_sha256 -> runs --verify-unapplied & succeeds!
+    h3, snap3, _ = _setup_pending_missing_archive("exact_registered_plan", include_sha=True)
+    r_ok = subprocess.run(
+        ["/bin/bash", str(ROLLBACK_B4_SH), str(snap3), "--skip-idle-wait", "--no-db-lock"],
+        env=h3["env"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+    assert "ROLLBACK_B4_OK" in r_ok.stdout
+    assert json.loads(h3["migrate_log"].read_text(encoding="utf-8")) == [
+        "--verify-unapplied",
+        "--plan-file",
+        str(h3["plan_file"]),
+    ]
+
+
+def test_r6_grok_high_pre_registration_sigterm_leaves_completed_switch_b4_journal_untouched(
+    tmp_path: Path,
+) -> None:
+    """Grok R5 High:
+    If SIGTERM / Ctrl-C arrives during Step 0 (after acquiring `.ops.lock` and installing signal traps,
+    BEFORE `1/7 write-journal` writes `operation=rollback_b4`), the rollback script MUST NOT mutate
+    `handoff-journal.json`, `baseline-snapshot.json`, or `cutover_admission.json`, MUST release
+    `.ops.lock`, and MUST report `"未做任何改动"`.
+    """
+    h = _build_b4_harness(tmp_path / "sigterm_pre_reg")
+    snap = _create_b4_pre_snapshot(h)
+    mig_mod = _load_module("dalton_migrate_b4_r6_grok", MIGRATE_B4_PY)
+    plan_obj = json.loads(h["plan_file"].read_text(encoding="utf-8"))
+    plan_sha = mig_mod.compute_plan_sha256(plan_obj)
+    _set_b4_steady_state(
+        h,
+        snap,
+        op_id="sw4-healthy-b4",
+        journal_extra={
+            "automation_migration_operation_id": "sw4-healthy-b4",
+            "automation_migration_state": "pending",
+            "automation_migration_plan_id": plan_obj["plan_id"],
+            "automation_migration_plan_sha256": plan_sha,
+            "automation_migration_archive": str(h["cutover_dir"] / "no-archive.json"),
+            "automation_migration_plan_files": [str(h["plan_file"])],
+        },
+    )
+    h["set_ae_lock"]("research_host_8951")
+
+    # Replace DALTON_MIGRATE_B4_BIN with a stub that signals readiness via marker file then sleeps
+    # so we deterministically send SIGTERM right inside Step 0 (before 1/7 write-journal!).
+    entered_marker = tmp_path / "entered_step0_verify.marker"
+    slow_mig = tmp_path / "slow_migrate_stub.sh"
+    slow_mig.write_text(
+        "#!/usr/bin/env bash\n"
+        f'touch "{entered_marker}"\n'
+        "sleep 30\n",
+        encoding="utf-8",
+    )
+    slow_mig.chmod(0o755)
+
+    before_journal = h["journal_file"].read_text(encoding="utf-8")
+    before_baseline = h["baseline_file"].read_text(encoding="utf-8")
+    before_adm = h["adm_file"].read_text(encoding="utf-8")
+
+    proc = subprocess.Popen(
+        ["/bin/bash", str(ROLLBACK_B4_SH), str(snap), "--skip-idle-wait", "--no-db-lock"],
+        env={**h["env"], "DALTON_MIGRATE_B4_BIN": str(slow_mig)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        dl = time.monotonic() + 15.0
+        while time.monotonic() < dl and not entered_marker.is_file():
+            time.sleep(0.05)
+        assert entered_marker.is_file(), "rollback script never reached Step 0 --verify-unapplied"
+        os.killpg(proc.pid, signal.SIGTERM)
+        _out, err = proc.communicate(timeout=15)
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            proc.wait(timeout=5)
+
+    assert proc.returncode != 0
+    assert "未做任何改动" in err or "INTERRUPTED BEFORE STATE CHANGE" in err, err
+    # Byte-for-byte zero mutation: healthy completed switch_b4 journal MUST remain completed=True!
+    assert h["journal_file"].read_text(encoding="utf-8") == before_journal
+    assert h["baseline_file"].read_text(encoding="utf-8") == before_baseline
+    assert h["adm_file"].read_text(encoding="utf-8") == before_adm
+    j_after = json.loads(h["journal_file"].read_text(encoding="utf-8"))
+    assert j_after["operation"] == "switch_b4"
+    assert j_after["completed"] is True

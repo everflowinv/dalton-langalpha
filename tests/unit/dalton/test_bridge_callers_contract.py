@@ -746,14 +746,15 @@ def test_preflight_probe_services_legacy_requests_match_bridge_route_contract() 
 async def test_model_audit_research_host_requests_match_bridge_route_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify model_audit_tools._fetch_default_research_host_facts sends contract-valid bridge calls."""
+    """Verify model_audit_tools._fetch_default_research_host_facts uses Batch 4 connectors (/mcp/cnhk + dalton_sec)."""
     import io
     import urllib.request
 
-    from src.dalton import data_map
+    from src.dalton import settings as dalton_settings
     from src.dalton.tools import model_audit_tools
 
-    captured: list[dict[str, Any]] = []
+    captured: list[tuple[str, dict[str, Any]]] = []
+    sec_calls: list[str] = []
 
     class _FakeResp(io.BytesIO):
         def __enter__(self) -> "_FakeResp":
@@ -766,14 +767,21 @@ async def test_model_audit_research_host_requests_match_bridge_route_contract(
         del timeout
         body = json.loads((req.data or b"{}").decode("utf-8"))
         assert body["method"] == "tools/call"
-        params = body["params"]
-        assert_valid_bridge_call(params["name"], params["arguments"])
-        captured.append(params)
+        captured.append((req.full_url, body["params"]))
         return _FakeResp(
             json.dumps(
                 {"jsonrpc": "2.0", "id": body["id"], "result": {"structuredContent": {"facts": []}}}
             ).encode("utf-8")
         )
+
+    async def _fake_sec(
+        ticker: str,
+        *,
+        fiscal_year_end_month: int | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        del fiscal_year_end_month
+        sec_calls.append(ticker)
+        return [], None
 
     monkeypatch.setattr(
         model_audit_tools,
@@ -781,22 +789,31 @@ async def test_model_audit_research_host_requests_match_bridge_route_contract(
         create_autospec(model_audit_tools.has_capability, return_value=True),
     )
     monkeypatch.setattr(
-        data_map,
-        "resolve_researchdata_endpoint_and_token",
-        create_autospec(
-            data_map.resolve_researchdata_endpoint_and_token,
-            return_value=("http://127.0.0.1:8960/mcp", "tok-test", {}),
-        ),
+        model_audit_tools,
+        "_fetch_default_sec_facts",
+        create_autospec(model_audit_tools._fetch_default_sec_facts, side_effect=_fake_sec),
     )
-    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(
+        dalton_settings,
+        "get_dalton_research_host_base_url",
+        create_autospec(dalton_settings.get_dalton_research_host_base_url, return_value="http://127.0.0.1:8951"),
+    )
+    monkeypatch.setattr(
+        dalton_settings,
+        "get_dalton_research_host_token",
+        create_autospec(dalton_settings.get_dalton_research_host_token, return_value="rh-tok-test"),
+    )
+    monkeypatch.setattr(urllib.request, "urlopen", create_autospec(urllib.request.urlopen, side_effect=_fake_urlopen))
 
     facts_us, _err_us = await model_audit_tools._fetch_default_research_host_facts("NVDA")
     assert facts_us == []
     facts_hk, _err_hk = await model_audit_tools._fetch_default_research_host_facts("0700.HK")
     assert facts_hk == []
 
-    assert [c["name"] for c in captured] == ["finance", "finance"]
-    assert captured[0]["arguments"]["route"] == "sec"
-    assert captured[0]["arguments"]["operation"] == "financials"
-    assert captured[1]["arguments"]["route"] == "cn-hk"
-    assert captured[1]["arguments"]["operation"] == "filings"
+    assert sec_calls == ["NVDA"]
+    assert len(captured) == 1
+    assert captured[0][0] == "http://127.0.0.1:8951/mcp/cnhk"
+    assert captured[0][1]["name"] == "filings"
+    assert captured[0][1]["arguments"]["ticker"] == "0700.HK"
+    assert "start" in captured[0][1]["arguments"] and "end" in captured[0][1]["arguments"]
+    assert "route" not in captured[0][1]["arguments"]

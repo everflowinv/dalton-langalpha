@@ -2280,7 +2280,7 @@ ALPHAENGINE_OPERATION_NESTED_PARAMS: dict[str, list[str]] = {
         "limit",
         "offset",
     ],
-    "auth_status": [],
+    "auth_status": ["read_only"],
 }
 
 ALPHAENGINE_ACCEPTED_NESTED_PARAMS_UNION: list[str] = list(
@@ -13105,6 +13105,12 @@ class ResearchDataBridge:
         breaker_open: bool = False,
         first_open: bool | None = None,
     ) -> None:
+        if operation == "auth_status" and isinstance(arguments, Mapping):
+            raw_p = arguments.get("params")
+            if arguments.get("read_only") is True or (
+                isinstance(raw_p, Mapping) and raw_p.get("read_only") is True
+            ):
+                return
         entry = _legacy_shared.build_alphaengine_usage_entry(
             operation=operation,
             arguments=arguments,
@@ -22924,7 +22930,7 @@ class ResearchDataBridge:
         }
         transport = _ai_finance_transport(self, loop, caller, controlled_probe=True)
         try:
-            auth_status = await asyncio.to_thread(transport, "auth_status", {}, 15.0)
+            auth_status = await asyncio.to_thread(transport, "auth_status", {"read_only": True}, 15.0)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -24073,11 +24079,14 @@ def _ai_finance_transport(
                     _call_research_host_alphaengine(params, float(timeout)),
                     loop,
                 )
+            call_kwargs: dict[str, Any] = {"caller_identity": dict(identity)}
+            if controlled_probe:
+                call_kwargs["is_controlled_probe"] = True
             return asyncio.run_coroutine_threadsafe(
                 bridge.handle_tools_call(
                     uuid.uuid4().hex,
                     params,
-                    caller_identity=dict(identity),
+                    **call_kwargs,
                 ),
                 loop,
             )
