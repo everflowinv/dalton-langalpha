@@ -1775,8 +1775,8 @@ def _shadow_compare_argv(
         argv.extend(["--formal-digest-file", str(formal_digest_path)])
     elif formal_empty_shift:
         argv.append("--formal-empty-shift")
-        if isinstance(formal_coverage, Mapping):
-            argv.extend(["--formal-coverage-json", json.dumps(dict(formal_coverage), ensure_ascii=False)])
+    if isinstance(formal_coverage, Mapping):
+        argv.extend(["--formal-coverage-json", json.dumps(dict(formal_coverage), ensure_ascii=False)])
     return argv
 
 
@@ -1957,10 +1957,12 @@ def _capture_digest(
         return "stop"
     if kind == "file" and doc is not None:
         outcome = "recovered"
+        sanitized_fetch = None
         if confirmed is not None and confirmed["date"] == doc.get("date"):
             outcome = str(confirmed["status"])
             if outcome == "already_fetched":
                 outcome = "reused_existing"
+            sanitized_fetch = _sanitize_mail_fetch(confirmed["doc"].get("mail_fetch"))
         emails = list(doc["emails"])
         if outcome == DIGEST_EMPTY_STATUS and emails:
             outcome = "recovered"
@@ -1972,6 +1974,10 @@ def _capture_digest(
             funda_ingestion=doc.get("funda_ingestion"),
             image_ingestion=doc.get("image_ingestion"),
         )
+        if sanitized_fetch is not None:
+            attempt["digest"]["mail_fetch"] = sanitized_fetch
+        else:
+            attempt["digest"].pop("mail_fetch", None)
         attempt["_digest_doc"] = doc
         attempt["_digest_raw"] = raw
         _write_date_index(attempt)
@@ -4102,57 +4108,122 @@ def run_shadow_compare_inputs(
     try:
         _mkdir(state_root)
         with _shadow_lock(state_root, selected):
-            attempt: dict[str, Any] | None = None
-            binding, b_status = _load_binding(state_root, canonical)
-            if b_status == "ok" and binding is not None and binding.get("period") == selected:
-                loaded_att, err = _load_bound_attempt(state_root, binding)
-                if err is None and loaded_att is not None:
-                    attempt = loaded_att
-            if attempt is None:
-                attempt = _covering_attempt(state_root, selected, hong_kong_date(current))
-            if attempt is None:
-                shadow_backend = str(
-                    (shadow_failure.get("ingest_backend") if isinstance(shadow_failure, Mapping) else "")
-                    or ((mail_bundle or {}).get("ingest_backend") if isinstance(mail_bundle, Mapping) else "")
-                    or "shadow_compare"
-                ).strip() or "shadow_compare"
-                if isinstance(shadow_failure, Mapping):
-                    _ensure_failed_shadow_report_on_disk(
-                        checked,
-                        date_str=hong_kong_date(current),
-                        period=selected,
-                        ingest_backend=shadow_backend,
-                        reason=str(shadow_failure.get("reason") or "shadow_failed"),
-                        execution_id=canonical,
-                    )
-                return {
+            def _reject_shadow(
+                code: str,
+                error: str,
+                *,
+                reason: str | None = None,
+                phase: object = None,
+            ) -> dict[str, Any]:
+                payload: dict[str, Any] = {
                     "ok": False,
-                    "code": "attempt_missing",
+                    "code": code,
+                    "reason": reason or code,
+                    "error": error,
                     "period": selected,
                     "automation_execution_id": canonical,
                 }
-            date_str = str(attempt.get("authoritative_date") or attempt["started_hkt_date"])
+                if phase is not None:
+                    payload["phase"] = phase
+                return payload
+
+            binding, b_status = _load_binding(state_root, canonical)
+            if b_status == "missing":
+                return _reject_shadow(
+                    "binding_missing",
+                    "The execution binding does not exist; formal prepare has not completed for this execution.",
+                )
+            if b_status != "ok" or binding is None:
+                return _reject_shadow(
+                    "binding_corrupt",
+                    "The execution binding could not be validated.",
+                )
+            if binding.get("period") != selected:
+                return _reject_shadow(
+                    "binding_period_mismatch",
+                    "The requested period does not match the bound execution.",
+                )
+            attempt, err = _load_bound_attempt(state_root, binding)
+            if err is not None or attempt is None:
+                code = err or "attempt_missing"
+                return _reject_shadow(
+                    code,
+                    "The bound formal attempt could not be loaded.",
+                )
+
+            phase = attempt.get("phase")
+            result_section = attempt.get("result")
+            if (
+                phase != "complete"
+                or not isinstance(result_section, Mapping)
+                or result_section.get("ok") is not True
+            ):
+                return _reject_shadow(
+                    "formal_batch_incomplete",
+                    "The bound formal batch has not completed yet.",
+                    reason=f"formal_batch_incomplete:{phase or 'unknown'}",
+                    phase=phase,
+                )
+
+            date_str = _valid_date(attempt.get("authoritative_date")) or _valid_date(
+                result_section.get("authoritative_date")
+            )
+            binding_date = _valid_date(binding.get("authoritative_date"))
+            if date_str is None or (binding_date is not None and binding_date != date_str):
+                return _reject_shadow(
+                    "formal_batch_incomplete",
+                    "The bound formal batch does not have a matching authoritative date.",
+                    reason=(
+                        "authoritative_date_mismatch"
+                        if date_str is not None
+                        else "authoritative_date_missing"
+                    ),
+                    phase=phase,
+                )
+
+            if not _hashes_match(state_root, attempt):
+                return _reject_shadow(
+                    "snapshot_hash_mismatch",
+                    "The archived formal batch snapshots failed integrity verification.",
+                    phase=phase,
+                )
+            binding_hashes = binding.get("hashes")
+            result_hashes = result_section.get("hashes")
+            if (
+                isinstance(binding_hashes, Mapping)
+                and isinstance(result_hashes, Mapping)
+                and binding_hashes.get("input_sha256") != result_hashes.get("input_sha256")
+            ):
+                return _reject_shadow(
+                    "snapshot_hash_mismatch",
+                    "The execution binding hash does not match the archived formal batch.",
+                    phase=phase,
+                )
+
             batch_dir = _batch_dir(state_root, selected, date_str)
             archived_digest = batch_dir / "digest_source.json"
             digest_section = attempt.get("digest") if isinstance(attempt.get("digest"), Mapping) else {}
             formal_digest_path: Path | None = None
             formal_empty_shift = False
-            formal_coverage: Mapping[str, Any] | None = None
+            formal_coverage: Mapping[str, Any] | None = _sanitize_mail_fetch(
+                digest_section.get("mail_fetch")
+            )
             if archived_digest.is_file() and not archived_digest.is_symlink():
                 formal_digest_path = archived_digest
             elif digest_section.get("outcome") == DIGEST_EMPTY_STATUS:
+                if formal_coverage is None:
+                    return _reject_shadow(
+                        "empty_shift_coverage_missing",
+                        "The bound empty formal shift does not have persisted mail_fetch coverage.",
+                        phase=phase,
+                    )
                 formal_empty_shift = True
-                raw_cov = digest_section.get("mail_fetch")
-                if isinstance(raw_cov, Mapping):
-                    formal_coverage = dict(raw_cov)
-            elif checked.digest_output_dir is not None:
-                direct_digest = checked.digest_output_dir / f"digest_{date_str}_{selected}.json"
-                if direct_digest.is_file() and not direct_digest.is_symlink():
-                    formal_digest_path = direct_digest
-            if formal_digest_path is None and not formal_empty_shift:
-                # Non-empty shift whose formal output file is missing: pass expected path so
-                # the shadow subprocess explicitly records failure instead of empty-green.
-                formal_digest_path = archived_digest
+            else:
+                return _reject_shadow(
+                    "formal_archive_missing",
+                    "The bound formal batch does not have an archived digest_source.json.",
+                    phase=phase,
+                )
             shadow_state = _run_isolated_shadow_subprocess(
                 checked,
                 state_root,
