@@ -1893,12 +1893,16 @@ recreate_edge() {
 
 wait_backend_health() {
   local ok=0 code rc i
-  for i in $(seq 1 80); do
+  # The production backend takes ~90s+ to serve after a recreate (entrypoint migrations + uv run),
+  # and longer under VM memory pressure; 11-30 D10 reverted on a too-short wait. Default ~10 min.
+  local tries="${DALTON_BACKEND_HEALTH_WAIT_TRIES:-200}"
+  case "$tries" in ''|*[!0-9]*|0) tries=200 ;; esac
+  for i in $(seq 1 "$tries"); do
     if health; then
       ok=1
       break
     fi
-    [ "$i" -lt 80 ] && sleep 3
+    [ "$i" -lt "$tries" ] && sleep 3
   done
   code=$(curl -s -m3 --noproxy '*' -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/health)
   rc=$?
