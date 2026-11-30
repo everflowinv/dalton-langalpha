@@ -243,7 +243,7 @@ def test_catches_spcx_hr_with_content_and_returns_actionable_chinese_message() -
     assert err.tag == "hr"
     assert err.issue == "disallowed_property"
     assert err.property == "content"
-    assert "第 1 张卡 body.elements[8]（hr 分割线）不支持 content 属性" in err.message
+    assert "第 1 张卡片 body.elements[8]（hr 分割线）不支持 content 属性" in err.message
     assert "markdown" in err.message
 
     summary = format_validation_errors_summary(errors)
@@ -558,7 +558,7 @@ def test_parse_feishu_rejection_error_handles_gateway_receipt_partial_and_surrog
     assert detail.tag == "hr"
     assert detail.property_name == "content"
     formatted = format_feishu_rejection_reason(gateway_msg)
-    assert formatted == "飞书错误码=200621, 路径=body.elements[8](tag=hr), 属性=content"
+    assert formatted == "飞书错误码=200621, 元素路径=body.elements[8](tag=hr), 属性=content"
 
     # Explicit feishu_code takes precedence even when raw message omits numeric code
     msg_without_code = (
@@ -568,7 +568,7 @@ def test_parse_feishu_rejection_error_handles_gateway_receipt_partial_and_surrog
     formatted_explicit = format_feishu_rejection_reason(
         msg_without_code, feishu_code="200621"
     )
-    assert formatted_explicit == "飞书错误码=200621, 路径=body.elements[8](tag=hr), 属性=content"
+    assert formatted_explicit == "飞书错误码=200621, 元素路径=body.elements[8](tag=hr), 属性=content"
 
     # Partial parse (only property, missing code & path) preserves raw text
     partial_msg = "invalid value, property: color must be valid enum"
@@ -589,7 +589,7 @@ def test_parse_feishu_rejection_error_handles_gateway_receipt_partial_and_surrog
     assert parse_feishu_rejection_error(body_with_other_digits).feishu_code == "200621"
     assert (
         format_feishu_rejection_reason(body_with_other_digits)
-        == "飞书错误码=200621, 路径=body.elements[8](tag=hr), 属性=content"
+        == "飞书错误码=200621, 元素路径=body.elements[8](tag=hr), 属性=content"
     )
 
     digits_before_tag = "upstream code=230099 failed (feishu_code=200621)"
@@ -706,7 +706,7 @@ def test_failure_alert_text_scopes_feishu_parsing_to_feishu_channel_only() -> No
     assert "飞书" not in lines[3]
     assert lines[4] == (
         "- feishu:chat:oc_a: unavailable attempt 3 "
-        "(飞书错误码=200621, 路径=body.elements[8](tag=hr), 属性=content)"
+        "(飞书错误码=200621, 元素路径=body.elements[8](tag=hr), 属性=content)"
     )
     assert lines[5] == (
         "- feishu:chat:oc_b: unavailable attempt 3 "
@@ -920,5 +920,5 @@ async def test_enrich_terminal_rows_reads_persisted_channel_error_message() -> N
         failure_targets=["discord:user:424242424242424242"],
     )
     assert "飞书错误码=200621" in alert["failure_text"]
-    assert "路径=body.elements[8](tag=hr)" in alert["failure_text"]
+    assert "元素路径=body.elements[8](tag=hr)" in alert["failure_text"]
     assert "属性=content" in alert["failure_text"]

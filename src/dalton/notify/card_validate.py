@@ -141,14 +141,14 @@ TAG_RULES: dict[str, TagRule] = {
         disallowed_properties=frozenset({"text"}),
         required_any_of=(frozenset({"content", "i18n_content"}),),
         property_hints={
-            "text": "markdown 元素使用 content（或 i18n_content）放正文，不支持 text 属性，请把 text 改成 content。",
+            "text": "请把正文移到 content（或 i18n_content，多语言正文）属性。",
         },
     ),
     "div": TagRule(
         label_zh="文本块",
         disallowed_properties=frozenset({"content"}),
         property_hints={
-            "content": 'div 元素不支持直接写 content，请把文字放到 text（如 {"tag": "plain_text", "content": "..."}）里，或直接改用 markdown 元素。',
+            "content": '请把文字放到 text 属性（如 {"tag": "plain_text", "content": "..."}），或改用 markdown 元素。',
         },
     ),
     "hr": TagRule(
@@ -192,8 +192,8 @@ TAG_RULES: dict[str, TagRule] = {
         disallowed_properties=frozenset({"url", "src"}),
         required_any_of=(frozenset({"img_key", "i18n_img_key"}),),
         property_hints={
-            "url": "img 元素不支持直接写外部 url，必须传已上传的 img_key（或 i18n_img_key）；如果要放网页链接，请改用 markdown 链接。",
-            "src": "img 元素不支持 src，必须传已上传的 img_key（或 i18n_img_key）；如果要放网页链接，请改用 markdown 链接。",
+            "url": "请改用已上传图片的 img_key（或 i18n_img_key）；若要放网页链接，请改用 markdown 元素。",
+            "src": "请改用已上传图片的 img_key（或 i18n_img_key）；若要放网页链接，请改用 markdown 元素。",
         },
     ),
     "note": TagRule(
@@ -213,7 +213,7 @@ TAG_RULES: dict[str, TagRule] = {
         disallowed_properties=frozenset({"content"}),
         required_any_of=(frozenset({"text", "icon"}),),
         property_hints={
-            "content": 'button 元素用 text（如 {"tag": "plain_text", "content": "..."}）放按钮文字，不支持 content 属性。',
+            "content": '请把按钮文字放到 text 属性（如 {"tag": "plain_text", "content": "..."}）。',
         },
     ),
     "table": TagRule(
@@ -318,8 +318,8 @@ def _loc_prefix(card_index: int, path: str, tag: str | None = None) -> str:
         rule = TAG_RULES.get(tag)
         label = f"（{tag} {rule.label_zh}）" if rule else f"（{tag}）"
     if path:
-        return f"第 {card_index} 张卡 {path}{label}"
-    return f"第 {card_index} 张卡{label}"
+        return f"第 {card_index} 张卡片 {path}{label}"
+    return f"第 {card_index} 张卡片{label}"
 
 
 def _validate_inline_text_obj(
@@ -339,8 +339,8 @@ def _validate_inline_text_obj(
                 issue="invalid_type",
                 property=None,
                 message=(
-                    f"{_loc_prefix(card_index, path)} 必须是文本对象"
-                    '（如 {"tag": "plain_text", "content": "..."}）。'
+                    f"{_loc_prefix(card_index, path)} 必须是文本对象，"
+                    '请改为如 {"tag": "plain_text", "content": "..."}。'
                 ),
             )
         )
@@ -357,8 +357,8 @@ def _validate_inline_text_obj(
                 issue="invalid_tag",
                 property="tag",
                 message=(
-                    f"{_loc_prefix(card_index, path)} 的 tag 不合法"
-                    f"（当前为 {raw_tag!r}），此处只支持 {allowed_str}。"
+                    f"{_loc_prefix(card_index, path)} 的 tag（组件类型）当前为 {raw_tag!r}，"
+                    f"请改为 {allowed_str}。"
                 ),
             )
         )
@@ -376,7 +376,7 @@ def _validate_inline_text_obj(
                 tag=tag,
                 issue="invalid_type",
                 property="content",
-                message=f"{_loc_prefix(card_index, path, tag)} 的 content 必须是字符串。",
+                message=f"{_loc_prefix(card_index, path, tag)}的 content 属性必须是字符串。",
             )
         )
 
@@ -434,7 +434,7 @@ def _check_properties(
                     tag=tag,
                     issue="missing_required",
                     property=primary,
-                    message=f"{_loc_prefix(card_index, path, tag)}缺少必填属性（需提供 {choices}）。",
+                    message=f"{_loc_prefix(card_index, path, tag)}缺少必填属性，请补充 {choices}。",
                 )
             )
 
@@ -453,7 +453,7 @@ def _validate_header(
                 tag="header",
                 issue="invalid_type",
                 property=None,
-                message=f"{_loc_prefix(card_index, 'header', 'header')}必须是对象，请改为包含 title 的字典。",
+                message=f"{_loc_prefix(card_index, 'header', 'header')}必须是对象，请改为包含 title 属性的对象。",
             )
         )
         return
@@ -508,8 +508,8 @@ def _validate_header(
                             issue="invalid_type",
                             property=None,
                             message=(
-                                f'{_loc_prefix(card_index, entry_path, "text_tag")}必须是对象'
-                                '（包含 tag: "text_tag" 和 text）。'
+                                f'{_loc_prefix(card_index, entry_path, "text_tag")}必须是对象，'
+                                '请改为包含 tag: "text_tag" 和 text 属性的对象。'
                             ),
                         )
                     )
@@ -528,8 +528,8 @@ def _validate_header(
                             issue="disallowed_child",
                             property="tag",
                             message=(
-                                f"{_loc_prefix(card_index, entry_path)} 的 tag 必须为 text_tag"
-                                f"（当前为 {entry.get('tag')!r}）。"
+                                f"{_loc_prefix(card_index, entry_path)} 的 tag 当前为 {entry.get('tag')!r}，"
+                                "请改为 text_tag。"
                             ),
                         )
                     )
@@ -570,7 +570,7 @@ def _validate_element(
                 tag="unknown",
                 issue="invalid_type",
                 property=None,
-                message=f"{_loc_prefix(card_index, path)} 必须是包含 tag 字段的对象。",
+                message=f"{_loc_prefix(card_index, path)} 必须是包含 tag 属性的对象。",
             )
         )
         return
@@ -585,7 +585,7 @@ def _validate_element(
                 tag="unknown",
                 issue="missing_required",
                 property="tag",
-                message=f"{_loc_prefix(card_index, path)} 缺少 tag 属性，请指定合法的飞书组件 tag（如 markdown、div、hr、column_set）。",
+                message=f"{_loc_prefix(card_index, path)} 缺少 tag（组件类型）属性，请补充合法的 tag（如 markdown、div、hr、column_set）。",
             )
         )
         return
@@ -594,11 +594,11 @@ def _validate_element(
         if parent_tag and tag in forbidden_tags:
             hint = f"{parent_tag} 内不能嵌套 {tag}，请把 {tag} 移到卡片 body.elements 顶层。"
         elif tag == "column":
-            hint = "column 只能放在 column_set.columns 里面，不能直接放在当前容器中。"
+            hint = "请把 column 放到 column_set.columns 列表内。"
         elif tag == "header":
-            hint = "header 只能放在卡片顶层，不能放进 body.elements 里面。"
+            hint = "请把 header 放到卡片顶层。"
         elif tag == "text_tag":
-            hint = "text_tag 只能放在 header.text_tag_list 里面。"
+            hint = "请把 text_tag 放到 header.text_tag_list 列表内。"
         else:
             common = sorted(
                 allowed_tags
@@ -619,7 +619,7 @@ def _validate_element(
                     "lark_md",
                 }
             )
-            hint = f"请改用当前位置支持的标签（如 {', '.join(common)}）。"
+            hint = f"请改用当前位置支持的 tag（如 {', '.join(common)}）。"
         errors.append(
             CardValidationError(
                 card_index=card_index,
@@ -627,7 +627,7 @@ def _validate_element(
                 tag=tag,
                 issue="disallowed_child",
                 property="tag",
-                message=f"{_loc_prefix(card_index, path, tag)}不允许出现在此位置。{hint}",
+                message=f"{_loc_prefix(card_index, path, tag)}不能放在当前位置。{hint}",
             )
         )
         return
@@ -659,7 +659,7 @@ def _validate_element(
                     tag=tag,
                     issue="invalid_type",
                     property="content",
-                    message=f"{_loc_prefix(card_index, path, tag)}的 content 必须是字符串。",
+                    message=f"{_loc_prefix(card_index, path, tag)}的 content 属性必须是字符串。",
                 )
             )
     elif tag == "div":
@@ -681,7 +681,7 @@ def _validate_element(
                         tag="div",
                         issue="invalid_type",
                         property="fields",
-                        message=f"{_loc_prefix(card_index, path, 'div')}的 fields 必须是列表。",
+                        message=f"{_loc_prefix(card_index, path, 'div')}的 fields 属性必须是列表。",
                     )
                 )
             else:
@@ -695,7 +695,7 @@ def _validate_element(
                                 tag="div",
                                 issue="invalid_type",
                                 property="fields",
-                                message=f"{_loc_prefix(card_index, f_path)} 必须是对象（包含 is_short 和 text）。",
+                                message=f"{_loc_prefix(card_index, f_path)} 必须是对象（包含 is_short 和 text 属性）。",
                             )
                         )
                         continue
@@ -729,7 +729,7 @@ def _validate_element(
                     tag="img",
                     issue="invalid_type",
                     property="img_key",
-                    message=f"{_loc_prefix(card_index, path, 'img')}的 img_key 必须是字符串。",
+                    message=f"{_loc_prefix(card_index, path, 'img')}的 img_key 属性必须是字符串。",
                 )
             )
     elif tag == "table":
@@ -746,7 +746,7 @@ def _validate_element(
                         tag="table",
                         issue="invalid_type",
                         property=list_prop,
-                        message=f"{_loc_prefix(card_index, path, 'table')}的 {list_prop} 必须是列表。",
+                        message=f"{_loc_prefix(card_index, path, 'table')}的 {list_prop} 属性必须是列表。",
                     )
                 )
     elif tag == "chart":
@@ -762,7 +762,7 @@ def _validate_element(
                     tag="chart",
                     issue="invalid_type",
                     property="chart_spec",
-                    message=f"{_loc_prefix(card_index, path, 'chart')}的 chart_spec 必须是图表配置对象。",
+                    message=f"{_loc_prefix(card_index, path, 'chart')}的 chart_spec 属性必须是图表配置对象。",
                 )
             )
     elif tag == "collapsible_panel":
@@ -776,7 +776,7 @@ def _validate_element(
                         tag="collapsible_panel",
                         issue="invalid_type",
                         property="header",
-                        message=f"{_loc_prefix(card_index, path, 'collapsible_panel')}的 header 必须是对象。",
+                        message=f"{_loc_prefix(card_index, path, 'collapsible_panel')}的 header 属性必须是对象。",
                     )
                 )
             else:
@@ -826,7 +826,7 @@ def _validate_element(
                         tag=tag,
                         issue="invalid_type",
                         property=list_key,
-                        message=f"{_loc_prefix(card_index, path, tag)}的 {list_key} 必须是列表。",
+                        message=f"{_loc_prefix(card_index, path, tag)}的 {list_key} 属性必须是列表。",
                     )
                 )
                 continue
@@ -877,7 +877,7 @@ def validate_feishu_card(
                 tag="card",
                 issue="invalid_type",
                 property=None,
-                message=f"第 {card_index} 张卡必须是 JSON 对象（字典）。",
+                message=f"第 {card_index} 张卡片必须是 JSON（键值映射）对象。",
             )
         )
         return errors
@@ -896,8 +896,8 @@ def validate_feishu_card(
                 issue="invalid_schema",
                 property="schema",
                 message=(
-                    f'第 {card_index} 张卡的 schema 必须为 "2.0"'
-                    f'（当前为 {schema_val!r}），请把顶层 schema 设为 "2.0"。'
+                    f'第 {card_index} 张卡片的 schema（卡片结构版本）当前为 {schema_val!r}，'
+                    '请设为 "2.0"。'
                 ),
             )
         )
@@ -915,7 +915,7 @@ def validate_feishu_card(
                 tag="card",
                 issue="missing_required",
                 property="body",
-                message=f"第 {card_index} 张卡缺少 body 对象（Schema 2.0 必须包含 body.elements 列表）。",
+                message=f"第 {card_index} 张卡片缺少 body 属性，请补充包含 elements 列表的 body 对象。",
             )
         )
     else:
@@ -928,7 +928,7 @@ def validate_feishu_card(
                     tag="body",
                     issue="missing_required",
                     property="elements",
-                    message=f"第 {card_index} 张卡 body.elements 必须是非空列表，请至少放入一个正文元素。",
+                    message=f"第 {card_index} 张卡片的 body.elements 必须是非空列表，请至少放入一个正文元素。",
                 )
             )
         else:
@@ -957,7 +957,7 @@ def validate_feishu_card(
                 tag="card",
                 issue="not_json_serializable",
                 property=None,
-                message=f"第 {card_index} 张卡包含无法序列化为 JSON 的内容，请检查字段值类型。",
+                message=f"第 {card_index} 张卡片包含无法转为 JSON 的内容，请检查属性值类型。",
             )
         )
     else:
@@ -970,9 +970,9 @@ def validate_feishu_card(
                     issue="card_too_large",
                     property=None,
                     message=(
-                        f"第 {card_index} 张卡序列化后为 {serialized_bytes} 字节，"
-                        f"超过飞书单卡上限 {max_bytes} 字节。"
-                        f"请把内容拆成多张卡片放进 cards 列表后再提交。"
+                        f"第 {card_index} 张卡片转为 JSON 后为 {serialized_bytes} 字节，"
+                        f"超过飞书单张卡片上限 {max_bytes} 字节，"
+                        f"请拆成多张卡片放进 cards 列表后再提交。"
                     ),
                 )
             )
@@ -988,9 +988,9 @@ def validate_feishu_card(
                     issue="too_many_elements",
                     property="elements",
                     message=(
-                        f"第 {card_index} 张卡共有 {element_count} 个元素，"
-                        f"超过飞书单卡上限 {max_elements} 个元素。"
-                        f"请精简元素数量或拆成多张卡片后再提交。"
+                        f"第 {card_index} 张卡片共有 {element_count} 个元素，"
+                        f"超过飞书单张卡片上限 {max_elements} 个，"
+                        f"请精简元素或拆成多张卡片后再提交。"
                     ),
                 )
             )
@@ -1238,7 +1238,7 @@ def format_feishu_rejection_reason(
         if detail.feishu_code:
             parts.append(f"飞书错误码={detail.feishu_code}")
         if detail.element_path:
-            path_part = f"路径={detail.element_path}"
+            path_part = f"元素路径={detail.element_path}"
             if detail.tag:
                 path_part += f"(tag={detail.tag})"
             parts.append(path_part)
