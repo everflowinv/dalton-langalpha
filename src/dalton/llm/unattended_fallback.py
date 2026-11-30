@@ -634,7 +634,10 @@ async def inspect_subscription_availability(
         reset_at=reset_at,
         cooldown_key=cooldown_key,
         message=format_unattended_quota_notice(
-            "subscription_quota_exhausted", model_name=mk, reset_at=reset_at
+            "subscription_quota_exhausted",
+            model_name=mk,
+            reset_at=reset_at,
+            now=now_dt,
         ),
         model_name=mk,
     )
@@ -1075,12 +1078,30 @@ async def acquire_fallback_candidate_live(
 # ---------------------------------------------------------------------------
 
 
+def _utc_now() -> datetime:
+    """Return current UTC timestamp (separated for deterministic clock injection in tests)."""
+    return datetime.now(timezone.utc)
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _extract_record_reset_at(record: Mapping[str, Any]) -> datetime | None:
+    if "provider_reset_at" in record:
+        return _parse_iso_or_epoch(record.get("provider_reset_at"))
+    return _parse_iso_or_epoch(record.get("reset_at"))
+
+
 def format_unattended_quota_notice(
     kind: str,
     *,
     model_name: str,
     reset_at: datetime | None = None,
     fallback_model: str | None = None,
+    now: datetime | None = None,
 ) -> str:
     """Format accurate user-visible notice distinguishing auth failure vs quota cooldown."""
     label = model_name or "当前订阅模型"
@@ -1088,8 +1109,11 @@ def format_unattended_quota_notice(
         if fallback_model:
             return f"{label} 的登录授权已失效，本次已改用 {fallback_model}；请到设置里重新连接授权。"
         return f"{label} 的登录授权已失效，需要到设置里重新连接授权后才能继续运行。"
-    if reset_at is not None:
-        when = reset_at.astimezone(_HKT).strftime("%Y-%m-%d %H:%M") + " HKT"
+    now_utc = _ensure_utc(now) if now is not None else _utc_now()
+    reset_utc = _ensure_utc(reset_at) if reset_at is not None else None
+    # A provider reset time that has already passed is not an "expected recovery" time.
+    if reset_utc is not None and reset_utc > now_utc:
+        when = reset_utc.astimezone(_HKT).strftime("%Y-%m-%d %H:%M") + " HKT"
         if fallback_model:
             return f"{label} 订阅额度已用完（预计 {when} 恢复），本次已改用 {fallback_model}。"
         return f"{label} 订阅额度已用完，预计 {when} 恢复。"
@@ -1148,11 +1172,12 @@ def format_channel_quota_fallback_notice(
     fb_label = _resolve_model_display_name(fallback_model)
     if kind == "oauth_auth_unavailable":
         return f"（注：{orig_label} 订阅授权暂不可用，本条由 {fb_label} 代答）"
-    now_utc = now or datetime.now(timezone.utc)
+    now_utc = _ensure_utc(now) if now is not None else _utc_now()
+    reset_utc = _ensure_utc(reset_at) if reset_at is not None else None
     # A provider reset time that has already passed is not an "expected recovery" time.
-    if reset_at is not None and reset_at > now_utc:
+    if reset_utc is not None and reset_utc > now_utc:
         target_tz = tz or _resolve_notice_timezone()
-        reset_local = reset_at.astimezone(target_tz)
+        reset_local = reset_utc.astimezone(target_tz)
         now_local = now_utc.astimezone(target_tz)
         when = (
             reset_local.strftime("%H:%M")
@@ -1161,6 +1186,51 @@ def format_channel_quota_fallback_notice(
         )
         return f"（注：{orig_label} 订阅额度冷却中，预计 {when} 恢复，本条由 {fb_label} 代答）"
     return f"（注：{orig_label} 订阅额度冷却中，本条由 {fb_label} 代答）"
+
+
+def format_channel_fallback_notice_from_record(
+    record: Mapping[str, Any] | None,
+    *,
+    default_original_model: str | None = None,
+    now: datetime | None = None,
+    tz: Any = None,
+) -> str | None:
+    """Render a channel fallback notice from structured record fields at send time.
+
+    Re-formats from ``original_model``, ``fallback_model``, ``reason``, and
+    ``provider_reset_at`` / ``reset_at`` against ``now`` so a provider recovery time
+    that has elapsed between switch time and delivery time is never surfaced.
+    Falls back to a pre-rendered ``notice`` only for minimal/legacy records that carry
+    an explicit ``notice`` without structured ``reset_at`` / ``provider_reset_at``.
+    """
+    if not isinstance(record, Mapping):
+        return None
+    orig_model = (
+        str(record.get("original_model") or "").strip()
+        or str(default_original_model or "").strip()
+    )
+    fb_model = str(record.get("fallback_model") or "").strip()
+    raw_notice = record.get("notice")
+    cached_notice = (
+        raw_notice.strip()
+        if isinstance(raw_notice, str) and raw_notice.strip()
+        else None
+    )
+    has_structured_reset = "provider_reset_at" in record or "reset_at" in record
+    if orig_model and fb_model and (has_structured_reset or cached_notice is None):
+        kind = ChannelTurnQuotaFallbackController._reason_to_notice_kind(
+            record.get("reason")
+        )
+        reset_at = _extract_record_reset_at(record)
+        return format_channel_quota_fallback_notice(
+            original_model=orig_model,
+            fallback_model=fb_model,
+            kind=kind,
+            reset_at=reset_at,
+            now=now,
+            tz=tz,
+        )
+    return cached_notice
 
 
 CHANNEL_FALLBACK_NOTICE_KEY_PREFIX = "notice:model_fallback:"
@@ -1288,8 +1358,8 @@ class ChannelTurnQuotaFallbackController:
                 str(self.active_record.get("original_model") or "").strip()
                 or self.original_model
             )
-            self._original_failure_reset_at = _parse_iso_or_epoch(
-                self.active_record.get("reset_at")
+            self._original_failure_reset_at = _extract_record_reset_at(
+                self.active_record
             )
             raw_reason = self.active_record.get("reason")
             self._original_failure_reason = (
@@ -1324,12 +1394,20 @@ class ChannelTurnQuotaFallbackController:
             return "oauth_auth_unavailable"
         return "subscription_quota_exhausted"
 
-    def current_notice(self) -> str | None:
-        if isinstance(self.active_record, Mapping):
-            raw = self.active_record.get("notice")
-            if isinstance(raw, str) and raw.strip():
-                return raw.strip()
-        return None
+    def current_notice(
+        self,
+        *,
+        now: datetime | None = None,
+        tz: Any = None,
+    ) -> str | None:
+        if not isinstance(self.active_record, Mapping):
+            return None
+        return format_channel_fallback_notice_from_record(
+            self.active_record,
+            default_original_model=self._original_failure_model or self.original_model,
+            now=now,
+            tz=tz,
+        )
 
     def current_fallback_model(self) -> str | None:
         if isinstance(self.active_record, Mapping):
@@ -1343,9 +1421,11 @@ class ChannelTurnQuotaFallbackController:
         *,
         thread_id: str | None,
         run_id: str | None,
+        now: datetime | None = None,
+        tz: Any = None,
     ) -> tuple[str, str] | None:
         """Return ``(delivery_key, notice_text)`` for the active fallback model, if any."""
-        notice = self.current_notice()
+        notice = self.current_notice(now=now, tz=tz)
         fb_model = self.current_fallback_model()
         if not notice or not fb_model:
             return None
@@ -1594,7 +1674,7 @@ class ChannelTurnQuotaFallbackController:
             )
         elif self.active_record is not None:
             orig = str(self.active_record.get("original_model") or merged.get("original_model") or "")
-            orig_reset = _parse_iso_or_epoch(self.active_record.get("reset_at"))
+            orig_reset = _extract_record_reset_at(self.active_record)
             orig_reason = self.active_record.get("reason") or merged.get("reason")
             orig_kind = self._reason_to_notice_kind(orig_reason)
             merged["original_model"] = orig
@@ -1651,7 +1731,7 @@ class ChannelTurnQuotaFallbackController:
             eff_reset = (
                 self._original_failure_reset_at
                 if self._original_failure_captured
-                else _parse_iso_or_epoch(updated.get("reset_at"))
+                else _extract_record_reset_at(updated)
             )
             updated["reset_at"] = eff_reset.isoformat() if eff_reset is not None else None
             kind = (

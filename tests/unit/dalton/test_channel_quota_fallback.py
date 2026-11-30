@@ -3684,3 +3684,218 @@ async def test_plan_limit_with_null_provider_reset_extended_by_longer_rate_limit
     assert ctrl_rev.active_record is not None
     assert ctrl_rev.active_record["reset_at"] is None
     assert "预计" not in ctrl_rev.active_record["notice"]
+
+
+@pytest.mark.asyncio
+async def test_channel_notice_reformats_at_send_time_when_crossing_recovery_timestamp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the clock crosses `reset_at` between notice generation (switch time) and
+    delivery (`current_notice`, `send_message`, `finalization`, `update_inbound_progress`),
+    the sent notice is re-formatted from structured fields and drops the passed ETA."""
+    monkeypatch.setattr(
+        dalton_settings_mod,
+        "get_dalton_config",
+        lambda: _make_dalton_config_with_pool([], tz="Asia/Shanghai"),
+    )
+    monkeypatch.setattr(config_env, "CHANNEL_GATEWAY_URL", "http://gateway.test")
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "svc-token-0123456789abcdef0123456789abcdef")
+
+    t_gen = datetime(2026, 11, 30, 6, 0, tzinfo=timezone.utc)      # 14:00 HKT
+    reset_at = datetime(2026, 11, 30, 6, 10, tzinfo=timezone.utc)  # 14:10 HKT
+    t_before = datetime(2026, 11, 30, 6, 5, tzinfo=timezone.utc)   # 14:05 HKT (before reset)
+    t_after = datetime(2026, 11, 30, 6, 15, tzinfo=timezone.utc)   # 14:15 HKT (after reset)
+    clock_box = {"now": t_gen}
+
+    monkeypatch.setattr(
+        uf,
+        "_utc_now",
+        create_autospec(uf._utc_now, side_effect=lambda: clock_box["now"]),
+    )
+
+    generated_notice = uf.format_channel_quota_fallback_notice(
+        original_model="claude-opus-5-5-oauth",
+        fallback_model="gemini-4-hydrogen-high-oauth",
+        kind="subscription_quota_exhausted",
+        reset_at=reset_at,
+        now=t_gen,
+    )
+    assert "预计 14:10 恢复" in generated_notice
+
+    ctrl = uf.ChannelTurnQuotaFallbackController(
+        user_id="user-1",
+        platform="feishu",
+        original_model="claude-opus-5-5-oauth",
+        initial_record={
+            "scope": "channel_chat",
+            "platform": "feishu",
+            "original_model": "claude-opus-5-5-oauth",
+            "fallback_model": "gemini-4-hydrogen-high-oauth",
+            "reason": "plan_limit",
+            "reset_at": reset_at.isoformat(),
+            "notice": generated_notice,
+        },
+    )
+
+    # 1. Before recovery time: still shows estimated recovery time
+    clock_box["now"] = t_before
+    notice_before = ctrl.current_notice() or ""
+    assert "预计 14:10 恢复" in notice_before
+    delivery_before = ctrl.current_notice_delivery(thread_id="th-1", run_id="run-1")
+    assert delivery_before is not None and "预计 14:10 恢复" in delivery_before[1]
+
+    # 2. Cross recovery time before sending: cached active_record["notice"] still holds the old text,
+    #    but current_notice(), current_notice_delivery(), and real send_message drop the passed ETA!
+    clock_box["now"] = t_after
+    assert ctrl.active_record is not None
+    assert "预计 14:10 恢复" in ctrl.active_record["notice"]
+
+    notice_after = ctrl.current_notice() or ""
+    assert "预计" not in notice_after
+    assert "14:10" not in notice_after
+    assert "订阅额度冷却中" in notice_after
+    assert uf._resolve_model_display_name("claude-opus-5-5-oauth") in notice_after
+    assert uf._resolve_model_display_name("gemini-4-hydrogen-high-oauth") in notice_after
+
+    delivery_after = ctrl.current_notice_delivery(thread_id="th-1", run_id="run-1")
+    assert delivery_after is not None
+    assert delivery_after[1] == notice_after
+
+    captured_payloads: list[dict[str, Any]] = []
+    responses_queue = [
+        httpx.Response(200, json={"status": "sent", "duplicate": False, "address": "feishu:@me", "current": True}),
+        httpx.Response(200, json={"status": "sent", "duplicate": False, "address": "feishu:@me", "current": True}),
+    ]
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        captured_payloads.append(json.loads(request.content.decode("utf-8")))
+        return responses_queue.pop(0)
+
+    transport = httpx.MockTransport(_handle_request)
+    monkeypatch.setattr(
+        messaging_tools_mod,
+        "_client",
+        create_autospec(messaging_tools_mod._client, side_effect=lambda: httpx.AsyncClient(transport=transport)),
+    )
+    send_tool = {t.name: t for t in build_messaging_tools("analyst")}["send_message"]
+    await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": "分析结论"}, "id": "tc-cross-1", "type": "tool_call"},
+        config={
+            "configurable": {
+                "user_id": "user-1",
+                "thread_id": "th-cross",
+                "run_id": "run-cross",
+                "workspace_id": "ws-1",
+                "platform": "feishu",
+                "dalton_channel_quota_fallback": ctrl,
+            }
+        },
+    )
+    assert len(captured_payloads) == 2
+    sent_notice_text = captured_payloads[0]["text"]
+    assert sent_notice_text == notice_after
+    assert "预计" not in sent_notice_text
+    assert "14:10" not in sent_notice_text
+    assert captured_payloads[1]["text"] == "分析结论"
+
+    # 3. Finalization also re-formats notice at finalize time instead of persisting stale cached text
+    monkeypatch.setattr(
+        runs_finalization,
+        "_turn_images",
+        create_autospec(runs_finalization._turn_images, return_value={}),
+    )
+    monkeypatch.setattr(
+        runs_finalization,
+        "_producer_record",
+        create_autospec(runs_finalization._producer_record, return_value=None),
+    )
+    meta: dict[str, Any] = {
+        "user_id": "user-1",
+        "start_time": 0.0,
+        "channel_quota_fallback": ctrl,
+    }
+    outcome = await runs_finalization.assemble_finalize_artifacts(
+        ("th-cross", str(uuid4())),
+        metadata=meta,
+        status="completed",
+        phase="complete",
+        interrupt_reason=None,
+        pause_message=None,
+        error=None,
+        handler=None,
+        cancelled_by_user=False,
+        workspace_id="ws-1",
+        recorded_as="user-1",
+        stop_events=None,
+        exc=None,
+    )
+    assert meta["persisted_channel_fallback_notice"] == notice_after
+    assert outcome.metadata["subscription_fallback"]["notice"] == notice_after
+    assert "预计" not in meta["persisted_channel_fallback_notice"]
+
+    # 4. Inbound progress DB poll re-formats even when stored DB notice still carries stale ETA
+    run_uuid = str(uuid4())
+    stale_db_fb_meta = {
+        "scope": "channel_chat",
+        "platform": "feishu",
+        "original_model": "claude-opus-5-5-oauth",
+        "fallback_model": "gemini-4-hydrogen-high-oauth",
+        "reason": "plan_limit",
+        "reset_at": reset_at.isoformat(),
+        "notice": generated_notice,
+    }
+
+    class _FakeCursor:
+        def __init__(self) -> None:
+            self._one: dict[str, Any] | None = None
+
+        async def __aenter__(self) -> _FakeCursor:
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool:
+            return False
+
+        async def execute(self, sql: str, params: Any = ()) -> None:
+            norm = " ".join(sql.split()).upper()
+            self._one = None
+            if "SELECT EXISTS (" in norm and "STATUS = 'IN_FLIGHT'" in norm:
+                self._one = {"in_flight": False}
+            elif "SELECT EXISTS (" in norm and "STATUS = 'UNKNOWN'" in norm:
+                self._one = {"has_unknown_text": False}
+            elif "AS CNT" in norm:
+                self._one = {"cnt": 0}
+            elif "HAS_DELIVERED_CURRENT_AGENT_SEND" in norm:
+                self._one = {
+                    "has_delivered_current_agent_send": False,
+                    "has_delivered_current_files_only": False,
+                    "has_failed_current_agent_send": False,
+                    "has_unresolved_current_agent_send_images": False,
+                    "unresolved_current_agent_sends": [],
+                }
+            elif "METADATA -> 'SUBSCRIPTION_FALLBACK'" in norm:
+                self._one = {"subscription_fallback": stale_db_fb_meta}
+
+        async def fetchone(self) -> dict[str, Any] | None:
+            return self._one
+
+    class _FakeTx:
+        async def __aenter__(self) -> _FakeTx:
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool:
+            return False
+
+    class _FakeConn:
+        def transaction(self) -> _FakeTx:
+            return _FakeTx()
+
+        def cursor(self, row_factory: Any = None) -> _FakeCursor:
+            return _FakeCursor()
+
+    res_progress = await cg_db._update_inbound_progress_once(
+        run_id=run_uuid,
+        conn=_FakeConn(),
+    )
+    assert res_progress["channel_fallback_notice"] == notice_after
+    assert "预计" not in res_progress["channel_fallback_notice"]
+    assert "14:10" not in res_progress["channel_fallback_notice"]

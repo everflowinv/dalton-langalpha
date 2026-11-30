@@ -283,11 +283,17 @@ async def assemble_finalize_artifacts(
     ch_fb_ctrl = metadata.get("channel_quota_fallback")
     ch_fb_rec = getattr(ch_fb_ctrl, "active_record", None) if ch_fb_ctrl is not None else None
     if isinstance(ch_fb_rec, dict) and ch_fb_rec.get("scope") == "channel_chat":
-        persist_metadata["subscription_fallback"] = dict(ch_fb_rec)
-        ch_fb_notice = ch_fb_rec.get("notice")
+        persisted_fb_rec = dict(ch_fb_rec)
+        current_notice_fn = getattr(ch_fb_ctrl, "current_notice", None)
+        ch_fb_notice = (
+            current_notice_fn() if callable(current_notice_fn) else ch_fb_rec.get("notice")
+        )
         if isinstance(ch_fb_notice, str) and ch_fb_notice.strip():
-            metadata["persisted_channel_fallback_notice"] = ch_fb_notice.strip()
-        ch_fb_model = ch_fb_rec.get("fallback_model")
+            fresh_notice = ch_fb_notice.strip()
+            persisted_fb_rec["notice"] = fresh_notice
+            metadata["persisted_channel_fallback_notice"] = fresh_notice
+        persist_metadata["subscription_fallback"] = persisted_fb_rec
+        ch_fb_model = persisted_fb_rec.get("fallback_model")
         if isinstance(ch_fb_model, str) and ch_fb_model.strip():
             metadata["persisted_channel_fallback_model"] = ch_fb_model.strip()
     elif ch_fb_ctrl is not None and getattr(ch_fb_ctrl, "cleared_by_original_model", False):

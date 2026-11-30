@@ -208,6 +208,9 @@ NO_USER_CREDENTIAL = {
     ("POST", "/api/v1/dalton/integrations/feishu/events"),
     ("POST", "/api/v1/dalton/integrations/internal/feishu/events"),
     ("POST", "/api/v1/dalton/mcp/tracker-calendar"),
+    # DALTON-HOOK(personal-integrations): internal bridge token-exchange endpoint for market-digest
+    # mail ingest, protected by X-Dalton-Bridge-Token + signed mail_exchange_handle (no user session credential).
+    ("POST", "/api/v1/dalton/internal/market-digest/mail-token"),
 }
 
 
