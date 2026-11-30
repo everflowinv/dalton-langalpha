@@ -598,11 +598,11 @@ async def inspect_subscription_availability(
             refusal_code = raw_reason.strip()
     # Only surface provider-reported recovery times in notices; never expose
     # internal cooldown deadlines (`expires_at`) as a provider ETA.
+    # Records written before `provider_reset_at` existed carry only `refusal.until`, which a
+    # merge with a longer internal cooldown may have overwritten, so they show no ETA at all.
     reset_at: datetime | None = None
     if "provider_reset_at" in data:
         reset_at = _parse_iso_or_epoch(data.get("provider_reset_at"))
-    elif isinstance(refusal_raw, Mapping) and "until" in refusal_raw:
-        reset_at = _parse_iso_or_epoch(refusal_raw.get("until"))
 
     # Primary switch-trigger checks strictly require a structured terminal quota/auth refusal
     # reason (same judgment as is_quota_or_auth_switch_trigger): plain 429 / rate_limited /
@@ -1148,10 +1148,12 @@ def format_channel_quota_fallback_notice(
     fb_label = _resolve_model_display_name(fallback_model)
     if kind == "oauth_auth_unavailable":
         return f"（注：{orig_label} 订阅授权暂不可用，本条由 {fb_label} 代答）"
-    if reset_at is not None:
+    now_utc = now or datetime.now(timezone.utc)
+    # A provider reset time that has already passed is not an "expected recovery" time.
+    if reset_at is not None and reset_at > now_utc:
         target_tz = tz or _resolve_notice_timezone()
         reset_local = reset_at.astimezone(target_tz)
-        now_local = (now or datetime.now(timezone.utc)).astimezone(target_tz)
+        now_local = now_utc.astimezone(target_tz)
         when = (
             reset_local.strftime("%H:%M")
             if reset_local.date() == now_local.date()
