@@ -15,11 +15,10 @@
 #             TARGET heads; otherwise take a fresh backup.
 # --recreate: recreate backend/crawler containers with explicit Compose files after config check.
 # --bridge:   update com.dalton.research-host (:8951: -B --self-test, pin Guidepoint owner, drain,
-#             kickstart + new-PID check, :8951/healthz matching pinned owner), then
-#             com.dalton.alphaengine-mcp (:8950: kickstart + read-only /mcp tools/list check when
-#             loaded in launchd), then com.dalton.researchdata-bridge (:8960: -B --self-test,
-#             kickstart, :8960/healthz ok:true & server_version!=unknown, 35s/req, 120s budget),
-#             then re-check backend idle before backend restart/health.
+#             kickstart + new-PID check, :8951/healthz matching pinned owner), com.dalton.alphaengine-mcp
+#             (:8950: kickstart + read-only /mcp tools/list when loaded), then com.dalton.researchdata-bridge
+#             (:8960: -B --self-test, kickstart, :8960/healthz ok:true & server_version!=unknown, 35s/req,
+#             120s budget), then re-check backend idle before backend restart/health.
 # --gateway:  build integrations/dalton-channel-gateway/ inside .deploy-releases/<id>/
 #             before backend restart, atomically switch .deploy-current (symlinking dist
 #             and node_modules), verify import, kickstart com.dalton.channel-gateway,
@@ -5674,7 +5673,7 @@ wait_alphaengine_mcp_health() {
 _format_deploy_record() {
   local cur_head="${1:-unknown}" extra="${2:-}"
   local target_ref="${TARGET:-$cur_head}"
-  local rec="部署记录: PRE_FF=${PRE_FF:-未知}, TARGET=${target_ref:-未知}, HEAD=${cur_head}, backend_touched=${BACKEND_TOUCHED}, crawler_touched=${CRAWLER_TOUCHED}, edge_touched=${EDGE_TOUCHED}, bridge_touched=${BRIDGE_TOUCHED}, research_host_touched=${RESEARCH_HOST_TOUCHED}, research_host_drained=${RESEARCH_HOST_DRAINED}, research_host_restart_initiated=${RESEARCH_HOST_RESTART_INITIATED:-0}, research_host_replaced=${RESEARCH_HOST_REPLACED:-0}, research_host_replacement_state=${RESEARCH_HOST_REPLACEMENT_STATE:-none}, research_host_restarted=${RESEARCH_HOST_RESTARTED}, image_rebuilt=${IMAGE_REBUILT}, gateway_switched=${GATEWAY_SWITCHED}, alphaengine_mcp_touched=${ALPHAENGINE_MCP_TOUCHED}"
+  local rec="部署记录: PRE_FF=${PRE_FF:-未知}, TARGET=${target_ref:-未知}, HEAD=${cur_head}, backend_touched=${BACKEND_TOUCHED}, crawler_touched=${CRAWLER_TOUCHED}, edge_touched=${EDGE_TOUCHED}, bridge_touched=${BRIDGE_TOUCHED}, research_host_touched=${RESEARCH_HOST_TOUCHED}, research_host_drained=${RESEARCH_HOST_DRAINED}, research_host_restart_initiated=${RESEARCH_HOST_RESTART_INITIATED:-0}, research_host_replaced=${RESEARCH_HOST_REPLACED:-0}, research_host_replacement_state=${RESEARCH_HOST_REPLACEMENT_STATE:-none}, research_host_restarted=${RESEARCH_HOST_RESTARTED}, alphaengine_mcp_touched=${ALPHAENGINE_MCP_TOUCHED}, image_rebuilt=${IMAGE_REBUILT}, gateway_switched=${GATEWAY_SWITCHED}"
   if [ -n "$extra" ]; then
     rec="${rec}, ${extra}"
   fi
