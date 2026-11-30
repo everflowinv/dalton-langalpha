@@ -51,7 +51,7 @@ from src.dalton.data_jobs.notification_payloads import (
 from src.dalton.notify.card_normalize import normalize_feishu_cards
 from src.dalton.notify.card_validate import (
     format_feishu_rejection_reason,
-    log_feishu_card_rejection,
+    sanitize_rejection_error_text,
 )
 from src.dalton.notify.channel_transport import UNCERTAIN_NOTIFY_ERROR_CODES
 from src.server.database.pool import get_db_connection
@@ -466,14 +466,25 @@ def failure_alert_text(
     for row in ordered:
         target = str(row.get("target") or "").strip()
         code = str(row.get("error_code") or "").strip().lower()
+        channel = str(row.get("channel") or "").strip().lower()
+        if not channel and ":" in target:
+            channel = target.split(":", 1)[0].strip().lower()
         try:
             attempt = int(row.get("attempt_count") or 0)
         except (TypeError, ValueError):
             attempt = 0
         line = f"- {target}: {code} attempt {attempt}"
         raw_error_message = str(row.get("error_message") or "").strip()
-        if raw_error_message:
-            reason = format_feishu_rejection_reason(raw_error_message)
+        explicit_feishu_code = row.get("feishu_code") or row.get("platform_error_code")
+        if channel == "feishu" and (raw_error_message or explicit_feishu_code):
+            reason = format_feishu_rejection_reason(
+                raw_error_message,
+                feishu_code=explicit_feishu_code,
+            )
+            if reason:
+                line = f"{line} ({reason})"
+        elif raw_error_message:
+            reason = sanitize_rejection_error_text(raw_error_message)
             if reason:
                 line = f"{line} ({reason})"
         lines.append(line)
@@ -2146,11 +2157,10 @@ def _alert_result(
     }
 
 
-def _failure_alert_payload_matches(
+def _failure_alert_payload_matches_single(
     stored: Mapping[str, Any],
     expected: Mapping[str, Any],
 ) -> bool:
-    """True when ``stored`` is the same notice, ignoring later reconcile stamps."""
     if stored.get("source") != FAILURE_ALERT_SOURCE:
         return False
     for key in (
@@ -2179,6 +2189,26 @@ def _failure_alert_payload_matches(
     return list(stored.get("target_snapshot") or []) == list(
         expected.get("target_snapshot") or []
     )
+
+
+def _failure_alert_payload_matches(
+    stored: Mapping[str, Any],
+    expected: Mapping[str, Any],
+    *,
+    legacy_expected: Mapping[str, Any] | None = None,
+) -> bool:
+    """True when ``stored`` is the same notice, ignoring later reconcile stamps.
+
+    Also matches an existing pre-upgrade alert whose text equals ``legacy_expected``
+    (before persisted channel rejection reasons were appended).
+    """
+    if _failure_alert_payload_matches_single(stored, expected):
+        return True
+    if legacy_expected is not None and _failure_alert_payload_matches_single(
+        stored, legacy_expected
+    ):
+        return True
+    return False
 
 
 class _ReconcileLockSetChanged(Exception):
@@ -2532,6 +2562,12 @@ async def _ensure_report_failure_alert_locked(
         terminal_rows=enriched_terminal,
         failure_targets=alert_targets,
     )
+    legacy_expected = build_failure_alert_payload(
+        report_payload=report_payload,
+        execution_id=stored_execution,
+        terminal_rows=terminal,
+        failure_targets=alert_targets,
+    )
     by_target = {str(row.get("target") or "").strip(): row for row in rows}
     for target in alert_targets:
         existing = by_target.get(target)
@@ -2540,6 +2576,7 @@ async def _ensure_report_failure_alert_locked(
         if not _failure_alert_payload_matches(
             _payload_dict(existing.get("payload_json")),
             expected,
+            legacy_expected=legacy_expected,
         ):
             raise _FailureAlertConflict()
     encoded = json.dumps(expected, ensure_ascii=False)
@@ -2582,23 +2619,9 @@ async def _ensure_report_failure_alert_locked(
         if len(matched) != 1 or not _failure_alert_payload_matches(
             _payload_dict(matched[0].get("payload_json")),
             expected,
+            legacy_expected=legacy_expected,
         ):
             raise _FailureAlertConflict()
-    if created:
-        profile_name = str(report_payload.get("profile") or "").strip()
-        for row in enriched_terminal:
-            if str(row.get("channel") or "").strip().lower() != "feishu":
-                continue
-            row_err_msg = str(row.get("error_message") or "").strip()
-            if not row_err_msg:
-                continue
-            log_feishu_card_rejection(
-                profile=profile_name,
-                error_message=row_err_msg,
-                error_code=str(row.get("error_code") or "").strip() or None,
-                execution_id=stored_execution,
-                target=str(row.get("target") or "").strip() or None,
-            )
     return _alert_result(
         "created" if created else "exists",
         ok=True,

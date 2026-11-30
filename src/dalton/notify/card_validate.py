@@ -3,6 +3,11 @@
 Shared layer module (profile/capability agnostic): validates normalized Feishu
 Schema 2.0 cards before ``automation_report`` saves or dispatches them, and
 parses Feishu rejection messages for failure alerts and structured diagnostics.
+
+Design principle: only block constructs known to be rejected by Feishu
+(known-disallowed properties, missing required properties, documented forbidden
+container nesting, and card size/element ceilings). Unlisted properties are
+allowed so valid Schema 2.0 extensions are never falsely blocked.
 """
 
 from __future__ import annotations
@@ -26,48 +31,7 @@ FEISHU_CARD_MAX_BYTES = 30_720
 FEISHU_CARD_MAX_ELEMENTS = 200
 MAX_RAW_REJECTION_CHARS = 300
 
-_COMMON_ELEMENT_PROPS = frozenset({"tag", "element_id", "margin"})
-
-CARD_ROOT_ALLOWED_PROPERTIES = frozenset(
-    {
-        "schema",
-        "config",
-        "header",
-        "body",
-        "card_link",
-        "i18n_header",
-        "i18n_elements",
-        "elements",
-    }
-)
-
-BODY_ALLOWED_PROPERTIES = frozenset(
-    {
-        "direction",
-        "padding",
-        "horizontal_spacing",
-        "vertical_spacing",
-        "horizontal_align",
-        "vertical_align",
-        "elements",
-    }
-)
-
-COLLAPSIBLE_HEADER_ALLOWED_PROPERTIES = frozenset(
-    {
-        "title",
-        "background_color",
-        "vertical_align",
-        "padding",
-        "position",
-        "width",
-        "icon",
-        "icon_position",
-        "icon_expanded_angle",
-    }
-)
-
-# Tags allowed as body/container child elements in Feishu Card JSON 2.0.
+# Tags allowed as top-level body elements in Feishu Card JSON 2.0.
 BODY_ALLOWED_CHILD_TAGS = frozenset(
     {
         # Display components
@@ -106,6 +70,31 @@ BODY_ALLOWED_CHILD_TAGS = frozenset(
     }
 )
 
+# Documented Feishu Card JSON 2.0 container nesting prohibitions:
+# - column: cannot nest table or form
+# - collapsible_panel: cannot nest table, form, or collapsible_panel
+# - interactive_container: cannot nest table, form, interactive_container, or collapsible_panel
+# - form: cannot nest table, form, collapsible_panel, or interactive_container
+_COLUMN_FORBIDDEN_CHILD_TAGS = frozenset({"table", "form"})
+_COLLAPSIBLE_PANEL_FORBIDDEN_CHILD_TAGS = frozenset(
+    {"table", "form", "collapsible_panel"}
+)
+_INTERACTIVE_CONTAINER_FORBIDDEN_CHILD_TAGS = frozenset(
+    {"table", "form", "interactive_container", "collapsible_panel"}
+)
+_FORM_FORBIDDEN_CHILD_TAGS = frozenset(
+    {"table", "form", "collapsible_panel", "interactive_container"}
+)
+
+COLUMN_ALLOWED_CHILD_TAGS = BODY_ALLOWED_CHILD_TAGS - _COLUMN_FORBIDDEN_CHILD_TAGS
+COLLAPSIBLE_PANEL_ALLOWED_CHILD_TAGS = (
+    BODY_ALLOWED_CHILD_TAGS - _COLLAPSIBLE_PANEL_FORBIDDEN_CHILD_TAGS
+)
+INTERACTIVE_CONTAINER_ALLOWED_CHILD_TAGS = (
+    BODY_ALLOWED_CHILD_TAGS - _INTERACTIVE_CONTAINER_FORBIDDEN_CHILD_TAGS
+)
+FORM_ALLOWED_CHILD_TAGS = BODY_ALLOWED_CHILD_TAGS - _FORM_FORBIDDEN_CHILD_TAGS
+
 _NOTE_CHILD_TAGS = frozenset(
     {"plain_text", "lark_md", "markdown", "img", "standard_icon", "custom_icon"}
 )
@@ -134,66 +123,58 @@ _ICON_TAGS = frozenset({"standard_icon", "custom_icon"})
 class TagRule:
     """Declarative Feishu Card JSON 2.0 validation rule for a single tag.
 
-    ``allowed_properties=None`` means permissive (skip unknown-property checks
-    for tags whose full Schema 2.0 property set is intentionally left open).
+    Uses a blocklist (``disallowed_properties``) rather than an allowlist so
+    unlisted Feishu properties are always permitted.
     """
 
     label_zh: str
-    allowed_properties: frozenset[str] | None = None
+    disallowed_properties: frozenset[str] = frozenset()
     required_properties: frozenset[str] = frozenset()
+    required_any_of: tuple[frozenset[str], ...] = ()
     allowed_child_tags: frozenset[str] | None = None
+    forbidden_child_tags: frozenset[str] = frozenset()
     child_list_keys: tuple[str, ...] = ()
     property_hints: Mapping[str, str] = field(default_factory=dict)
 
 
-# Central rule table keyed by tag. Add new tags or refine properties here.
+# Central rule table keyed by tag. Add new known-invalid properties or nesting rules here.
 TAG_RULES: dict[str, TagRule] = {
     "header": TagRule(
         label_zh="卡片标题栏",
-        allowed_properties=frozenset(
-            {
-                "title",
-                "subtitle",
-                "text_tag_list",
-                "i18n_text_tag_list",
-                "template",
-                "icon",
-                "ud_icon",
-                "padding",
-                "element_id",
-            }
-        ),
         required_properties=frozenset({"title"}),
     ),
     "markdown": TagRule(
         label_zh="Markdown 文本",
-        allowed_properties=_COMMON_ELEMENT_PROPS
-        | frozenset(
-            {
-                "content",
-                "text_align",
-                "text_size",
-                "text_color",
-                "icon",
-                "href",
-            }
-        ),
-        required_properties=frozenset({"content"}),
+        disallowed_properties=frozenset({"text"}),
+        required_any_of=(frozenset({"content", "i18n_content"}),),
         property_hints={
-            "text": "markdown 元素使用 content 放正文，不支持 text 属性，请把 text 改成 content。",
+            "text": "markdown 元素使用 content（或 i18n_content）放正文，不支持 text 属性，请把 text 改成 content。",
         },
     ),
     "div": TagRule(
         label_zh="文本块",
-        allowed_properties=_COMMON_ELEMENT_PROPS
-        | frozenset({"text", "fields", "icon", "extra"}),
+        disallowed_properties=frozenset({"content"}),
         property_hints={
             "content": 'div 元素不支持直接写 content，请把文字放到 text（如 {"tag": "plain_text", "content": "..."}）里，或直接改用 markdown 元素。',
         },
     ),
     "hr": TagRule(
         label_zh="分割线",
-        allowed_properties=_COMMON_ELEMENT_PROPS,
+        disallowed_properties=frozenset(
+            {
+                "content",
+                "text",
+                "elements",
+                "fields",
+                "actions",
+                "columns",
+                "rows",
+                "title",
+                "subtitle",
+                "url",
+                "img_key",
+            }
+        ),
         allowed_child_tags=frozenset(),
         property_hints={
             "content": "分割线不能带文字，请删掉 content，或改用 markdown 元素放文字。",
@@ -202,240 +183,96 @@ TAG_RULES: dict[str, TagRule] = {
     ),
     "column_set": TagRule(
         label_zh="分栏容器",
-        allowed_properties=_COMMON_ELEMENT_PROPS
-        | frozenset(
-            {
-                "flex_mode",
-                "background_style",
-                "horizontal_spacing",
-                "horizontal_align",
-                "action",
-                "behaviors",
-                "columns",
-            }
-        ),
         required_properties=frozenset({"columns"}),
         allowed_child_tags=frozenset({"column"}),
         child_list_keys=("columns",),
     ),
     "column": TagRule(
         label_zh="分栏列",
-        allowed_properties=_COMMON_ELEMENT_PROPS
-        | frozenset(
-            {
-                "width",
-                "weight",
-                "vertical_align",
-                "vertical_spacing",
-                "background_style",
-                "padding",
-                "horizontal_align",
-                "horizontal_spacing",
-                "direction",
-                "action",
-                "behaviors",
-                "elements",
-            }
-        ),
         required_properties=frozenset({"elements"}),
-        allowed_child_tags=BODY_ALLOWED_CHILD_TAGS,
+        allowed_child_tags=COLUMN_ALLOWED_CHILD_TAGS,
+        forbidden_child_tags=_COLUMN_FORBIDDEN_CHILD_TAGS,
         child_list_keys=("elements",),
     ),
     "img": TagRule(
         label_zh="图片",
-        allowed_properties=_COMMON_ELEMENT_PROPS
-        | frozenset(
-            {
-                "img_key",
-                "alt",
-                "title",
-                "corner_radius",
-                "scale_type",
-                "size",
-                "transparent",
-                "preview",
-                "mode",
-                "compact_width",
-                "custom_width",
-            }
-        ),
-        required_properties=frozenset({"img_key"}),
+        disallowed_properties=frozenset({"url", "src"}),
+        required_any_of=(frozenset({"img_key", "i18n_img_key"}),),
         property_hints={
-            "url": "img 元素不支持直接写外部 url，必须传已上传的 img_key；如果要放网页链接，请改用 markdown 链接。",
-            "src": "img 元素不支持 src，必须传已上传的 img_key；如果要放网页链接，请改用 markdown 链接。",
+            "url": "img 元素不支持直接写外部 url，必须传已上传的 img_key（或 i18n_img_key）；如果要放网页链接，请改用 markdown 链接。",
+            "src": "img 元素不支持 src，必须传已上传的 img_key（或 i18n_img_key）；如果要放网页链接，请改用 markdown 链接。",
         },
     ),
     "note": TagRule(
         label_zh="备注栏",
-        allowed_properties=_COMMON_ELEMENT_PROPS | frozenset({"elements"}),
         required_properties=frozenset({"elements"}),
         allowed_child_tags=_NOTE_CHILD_TAGS,
         child_list_keys=("elements",),
     ),
     "action": TagRule(
         label_zh="操作栏",
-        allowed_properties=_COMMON_ELEMENT_PROPS | frozenset({"layout", "actions"}),
         required_properties=frozenset({"actions"}),
         allowed_child_tags=_ACTION_CHILD_TAGS,
         child_list_keys=("actions",),
     ),
     "button": TagRule(
         label_zh="按钮",
-        allowed_properties=_COMMON_ELEMENT_PROPS
-        | frozenset(
-            {
-                "text",
-                "type",
-                "size",
-                "width",
-                "icon",
-                "hover_tips",
-                "disabled",
-                "disabled_tips",
-                "confirm",
-                "behaviors",
-                "url",
-                "multi_url",
-                "value",
-                "complex_interaction",
-                "name",
-                "form_action_type",
-            }
-        ),
-        required_properties=frozenset({"text"}),
+        disallowed_properties=frozenset({"content"}),
+        required_any_of=(frozenset({"text", "icon"}),),
         property_hints={
             "content": 'button 元素用 text（如 {"tag": "plain_text", "content": "..."}）放按钮文字，不支持 content 属性。',
         },
     ),
     "table": TagRule(
         label_zh="表格",
-        allowed_properties=_COMMON_ELEMENT_PROPS
-        | frozenset(
-            {
-                "page_size",
-                "row_height",
-                "freeze_first_column",
-                "header_style",
-                "columns",
-                "rows",
-            }
-        ),
         required_properties=frozenset({"columns", "rows"}),
     ),
     "chart": TagRule(
         label_zh="图表",
-        allowed_properties=_COMMON_ELEMENT_PROPS
-        | frozenset(
-            {
-                "aspect_ratio",
-                "color_theme",
-                "chart_spec",
-                "preview",
-                "height",
-            }
-        ),
         required_properties=frozenset({"chart_spec"}),
     ),
     "collapsible_panel": TagRule(
         label_zh="折叠面板",
-        allowed_properties=_COMMON_ELEMENT_PROPS
-        | frozenset(
-            {
-                "expanded",
-                "background_color",
-                "header",
-                "border",
-                "vertical_spacing",
-                "horizontal_spacing",
-                "horizontal_align",
-                "vertical_align",
-                "padding",
-                "direction",
-                "elements",
-            }
-        ),
         required_properties=frozenset({"elements"}),
-        allowed_child_tags=BODY_ALLOWED_CHILD_TAGS,
+        allowed_child_tags=COLLAPSIBLE_PANEL_ALLOWED_CHILD_TAGS,
+        forbidden_child_tags=_COLLAPSIBLE_PANEL_FORBIDDEN_CHILD_TAGS,
         child_list_keys=("elements",),
     ),
     "interactive_container": TagRule(
         label_zh="交互容器",
-        allowed_properties=_COMMON_ELEMENT_PROPS
-        | frozenset(
-            {
-                "width",
-                "height",
-                "background_style",
-                "has_border",
-                "border_color",
-                "corner_radius",
-                "padding",
-                "direction",
-                "horizontal_spacing",
-                "vertical_spacing",
-                "horizontal_align",
-                "vertical_align",
-                "behaviors",
-                "hover_tips",
-                "disabled",
-                "disabled_tips",
-                "confirm",
-                "elements",
-            }
-        ),
         required_properties=frozenset({"elements"}),
-        allowed_child_tags=BODY_ALLOWED_CHILD_TAGS,
+        allowed_child_tags=INTERACTIVE_CONTAINER_ALLOWED_CHILD_TAGS,
+        forbidden_child_tags=_INTERACTIVE_CONTAINER_FORBIDDEN_CHILD_TAGS,
         child_list_keys=("elements",),
     ),
     "form": TagRule(
         label_zh="表单容器",
-        allowed_properties=_COMMON_ELEMENT_PROPS
-        | frozenset(
-            {
-                "name",
-                "direction",
-                "padding",
-                "horizontal_spacing",
-                "vertical_spacing",
-                "horizontal_align",
-                "vertical_align",
-                "elements",
-            }
-        ),
         required_properties=frozenset({"name", "elements"}),
-        allowed_child_tags=BODY_ALLOWED_CHILD_TAGS,
+        allowed_child_tags=FORM_ALLOWED_CHILD_TAGS,
+        forbidden_child_tags=_FORM_FORBIDDEN_CHILD_TAGS,
         child_list_keys=("elements",),
     ),
     "plain_text": TagRule(
         label_zh="纯文本",
-        allowed_properties=frozenset(
-            {"tag", "content", "lines", "text_size", "text_color", "text_align", "i18n"}
-        ),
-        required_properties=frozenset({"content"}),
+        required_any_of=(frozenset({"content", "i18n_content", "i18n"}),),
     ),
     "lark_md": TagRule(
         label_zh="Markdown 文本",
-        allowed_properties=frozenset(
-            {"tag", "content", "lines", "text_size", "text_color", "text_align"}
-        ),
-        required_properties=frozenset({"content"}),
+        required_any_of=(frozenset({"content", "i18n_content", "i18n"}),),
     ),
     "text_tag": TagRule(
         label_zh="标题标签",
-        allowed_properties=frozenset({"tag", "element_id", "text", "color"}),
         required_properties=frozenset({"text"}),
     ),
     "standard_icon": TagRule(
         label_zh="标准图标",
-        allowed_properties=frozenset({"tag", "token", "color", "size"}),
         required_properties=frozenset({"token"}),
     ),
     "custom_icon": TagRule(
         label_zh="自定义图标",
-        allowed_properties=frozenset({"tag", "img_key", "size"}),
-        required_properties=frozenset({"img_key"}),
+        required_any_of=(frozenset({"img_key", "i18n_img_key"}),),
     ),
-    # Less common official Card 2.0 components: keep property sets permissive.
+    # Other official Card 2.0 components: permissive on properties.
     "img_combination": TagRule(label_zh="多图混排"),
     "person": TagRule(label_zh="人员组件"),
     "person_list": TagRule(label_zh="人员列表"),
@@ -509,8 +346,8 @@ def _validate_inline_text_obj(
                 issue="invalid_type",
                 property=None,
                 message=(
-                    f'{_loc_prefix(card_index, path)} 必须是文本对象'
-                    f'（如 {{"tag": "plain_text", "content": "..."}}）。'
+                    f"{_loc_prefix(card_index, path)} 必须是文本对象"
+                    '（如 {"tag": "plain_text", "content": "..."}）。'
                 ),
             )
         )
@@ -535,8 +372,10 @@ def _validate_inline_text_obj(
         return
     rule = TAG_RULES.get(tag)
     if rule is not None:
-        _check_properties(node, rule=rule, card_index=card_index, path=path, tag=tag, errors=errors)
-    if "content" in node and not isinstance(node.get("content"), str):
+        _check_properties(
+            node, rule=rule, card_index=card_index, path=path, tag=tag, errors=errors
+        )
+    if "content" in node and node.get("content") is not None and not isinstance(node.get("content"), str):
         errors.append(
             CardValidationError(
                 card_index=card_index,
@@ -558,25 +397,21 @@ def _check_properties(
     tag: str,
     errors: list[CardValidationError],
 ) -> None:
-    if rule.allowed_properties is not None:
+    if rule.disallowed_properties:
         for key in node:
-            if not isinstance(key, str) or key not in rule.allowed_properties:
-                hint = rule.property_hints.get(str(key))
+            if isinstance(key, str) and key in rule.disallowed_properties:
+                hint = rule.property_hints.get(key)
                 if hint:
                     msg = f"{_loc_prefix(card_index, path, tag)}不支持 {key} 属性。{hint}"
                 else:
-                    allowed_sample = ", ".join(sorted(rule.allowed_properties - {"tag"}))
-                    msg = (
-                        f"{_loc_prefix(card_index, path, tag)}不支持 {key} 属性。"
-                        f"请删掉 {key}（该标签可用属性：{allowed_sample or '仅 tag'}）。"
-                    )
+                    msg = f"{_loc_prefix(card_index, path, tag)}不支持 {key} 属性，请删掉 {key}。"
                 errors.append(
                     CardValidationError(
                         card_index=card_index,
                         path=path,
                         tag=tag,
-                        issue="unknown_property",
-                        property=str(key),
+                        issue="disallowed_property",
+                        property=key,
                         message=msg,
                     )
                 )
@@ -591,6 +426,22 @@ def _check_properties(
                     issue="missing_required",
                     property=req,
                     message=f"{_loc_prefix(card_index, path, tag)}缺少必填属性 {req}，请补充 {req}。",
+                )
+            )
+
+    for group in rule.required_any_of:
+        if not any(k in node and node.get(k) is not None for k in group):
+            ordered = sorted(group)
+            primary = ordered[0]
+            choices = " 或 ".join(ordered)
+            errors.append(
+                CardValidationError(
+                    card_index=card_index,
+                    path=path,
+                    tag=tag,
+                    issue="missing_required",
+                    property=primary,
+                    message=f"{_loc_prefix(card_index, path, tag)}缺少必填属性（需提供 {choices}）。",
                 )
             )
 
@@ -714,6 +565,8 @@ def _validate_element(
     card_index: int,
     path: str,
     allowed_tags: frozenset[str],
+    parent_tag: str | None = None,
+    forbidden_tags: frozenset[str] = frozenset(),
     errors: list[CardValidationError],
 ) -> None:
     if not isinstance(raw_el, Mapping):
@@ -745,14 +598,34 @@ def _validate_element(
         return
 
     if tag not in allowed_tags:
-        if tag == "column":
+        if parent_tag and tag in forbidden_tags:
+            hint = f"{parent_tag} 内不能嵌套 {tag}，请把 {tag} 移到卡片 body.elements 顶层。"
+        elif tag == "column":
             hint = "column 只能放在 column_set.columns 里面，不能直接放在当前容器中。"
         elif tag == "header":
             hint = "header 只能放在卡片顶层，不能放进 body.elements 里面。"
         elif tag == "text_tag":
             hint = "text_tag 只能放在 header.text_tag_list 里面。"
         else:
-            common = sorted(allowed_tags & {"markdown", "div", "hr", "column_set", "collapsible_panel", "img", "note", "action", "button", "table", "chart", "column", "plain_text", "lark_md"})
+            common = sorted(
+                allowed_tags
+                & {
+                    "markdown",
+                    "div",
+                    "hr",
+                    "column_set",
+                    "collapsible_panel",
+                    "img",
+                    "note",
+                    "action",
+                    "button",
+                    "table",
+                    "chart",
+                    "column",
+                    "plain_text",
+                    "lark_md",
+                }
+            )
             hint = f"请改用当前位置支持的标签（如 {', '.join(common)}）。"
         errors.append(
             CardValidationError(
@@ -781,7 +654,11 @@ def _validate_element(
 
     # Tag-specific value type checks for key properties
     if tag in ("markdown", "plain_text", "lark_md"):
-        if "content" in raw_el and raw_el.get("content") is not None and not isinstance(raw_el.get("content"), str):
+        if (
+            "content" in raw_el
+            and raw_el.get("content") is not None
+            and not isinstance(raw_el.get("content"), str)
+        ):
             errors.append(
                 CardValidationError(
                     card_index=card_index,
@@ -847,7 +724,11 @@ def _validate_element(
                 errors=errors,
             )
     elif tag == "img":
-        if "img_key" in raw_el and raw_el.get("img_key") is not None and not isinstance(raw_el.get("img_key"), str):
+        if (
+            "img_key" in raw_el
+            and raw_el.get("img_key") is not None
+            and not isinstance(raw_el.get("img_key"), str)
+        ):
             errors.append(
                 CardValidationError(
                     card_index=card_index,
@@ -860,7 +741,11 @@ def _validate_element(
             )
     elif tag == "table":
         for list_prop in ("columns", "rows"):
-            if list_prop in raw_el and raw_el.get(list_prop) is not None and not isinstance(raw_el.get(list_prop), list):
+            if (
+                list_prop in raw_el
+                and raw_el.get(list_prop) is not None
+                and not isinstance(raw_el.get(list_prop), list)
+            ):
                 errors.append(
                     CardValidationError(
                         card_index=card_index,
@@ -872,7 +757,11 @@ def _validate_element(
                     )
                 )
     elif tag == "chart":
-        if "chart_spec" in raw_el and raw_el.get("chart_spec") is not None and not isinstance(raw_el.get("chart_spec"), Mapping):
+        if (
+            "chart_spec" in raw_el
+            and raw_el.get("chart_spec") is not None
+            and not isinstance(raw_el.get("chart_spec"), Mapping)
+        ):
             errors.append(
                 CardValidationError(
                     card_index=card_index,
@@ -898,18 +787,6 @@ def _validate_element(
                     )
                 )
             else:
-                for key in panel_header:
-                    if not isinstance(key, str) or key not in COLLAPSIBLE_HEADER_ALLOWED_PROPERTIES:
-                        errors.append(
-                            CardValidationError(
-                                card_index=card_index,
-                                path=f"{path}.header",
-                                tag="collapsible_panel",
-                                issue="unknown_property",
-                                property=str(key),
-                                message=f"{_loc_prefix(card_index, f'{path}.header')}（折叠面板标题栏）不支持 {key} 属性，请删掉 {key}。",
-                            )
-                        )
                 if "title" in panel_header and panel_header.get("title") is not None:
                     _validate_inline_text_obj(
                         panel_header["title"],
@@ -939,7 +816,11 @@ def _validate_element(
 
     # Validate nested child lists according to the rule table
     if rule.child_list_keys:
-        child_allowed = rule.allowed_child_tags if rule.allowed_child_tags is not None else BODY_ALLOWED_CHILD_TAGS
+        child_allowed = (
+            rule.allowed_child_tags
+            if rule.allowed_child_tags is not None
+            else BODY_ALLOWED_CHILD_TAGS
+        )
         for list_key in rule.child_list_keys:
             if list_key not in raw_el or raw_el.get(list_key) is None:
                 continue
@@ -962,26 +843,22 @@ def _validate_element(
                     card_index=card_index,
                     path=f"{path}.{list_key}[{idx}]",
                     allowed_tags=child_allowed,
+                    parent_tag=tag,
+                    forbidden_tags=rule.forbidden_child_tags,
                     errors=errors,
                 )
 
 
 def _count_card_elements(elements: Sequence[Any]) -> int:
-    """Recursively count Feishu component elements inside a card body."""
-    total = 0
+    """Count card elements matching gateway ``countCardBodyElements`` (top-level + ``action.actions``)."""
+    total = len(elements)
     for raw_el in elements:
-        total += 1
         if not isinstance(raw_el, Mapping):
             continue
         raw_tag = raw_el.get("tag")
         tag = raw_tag.strip().lower() if isinstance(raw_tag, str) else ""
-        rule = TAG_RULES.get(tag)
-        if rule is None or not rule.child_list_keys:
-            continue
-        for list_key in rule.child_list_keys:
-            children = raw_el.get(list_key)
-            if isinstance(children, list):
-                total += _count_card_elements(children)
+        if tag == "action" and isinstance(raw_el.get("actions"), list):
+            total += len(raw_el["actions"])
     return total
 
 
@@ -1016,20 +893,6 @@ def validate_feishu_card(
         normalize_feishu_card(card)[0] if normalize else dict(card)
     )
 
-    # Top-level property checks
-    for key in target_card:
-        if not isinstance(key, str) or key not in CARD_ROOT_ALLOWED_PROPERTIES:
-            errors.append(
-                CardValidationError(
-                    card_index=card_index,
-                    path=str(key),
-                    tag="card",
-                    issue="unknown_property",
-                    property=str(key),
-                    message=f"第 {card_index} 张卡顶层不支持 {key} 属性，请删掉 {key}。",
-                )
-            )
-
     schema_val = target_card.get("schema")
     if schema_val != "2.0":
         errors.append(
@@ -1041,7 +904,7 @@ def validate_feishu_card(
                 property="schema",
                 message=(
                     f'第 {card_index} 张卡的 schema 必须为 "2.0"'
-                    f"（当前为 {schema_val!r}），请把顶层 schema 设为 \"2.0\"。"
+                    f'（当前为 {schema_val!r}），请把顶层 schema 设为 "2.0"。'
                 ),
             )
         )
@@ -1059,22 +922,10 @@ def validate_feishu_card(
                 tag="card",
                 issue="missing_required",
                 property="body",
-                message=f'第 {card_index} 张卡缺少 body 对象（Schema 2.0 必须包含 body.elements 列表）。',
+                message=f"第 {card_index} 张卡缺少 body 对象（Schema 2.0 必须包含 body.elements 列表）。",
             )
         )
     else:
-        for key in body:
-            if not isinstance(key, str) or key not in BODY_ALLOWED_PROPERTIES:
-                errors.append(
-                    CardValidationError(
-                        card_index=card_index,
-                        path=f"body.{key}",
-                        tag="body",
-                        issue="unknown_property",
-                        property=str(key),
-                        message=f"第 {card_index} 张卡 body 不支持 {key} 属性，请删掉 {key}。",
-                    )
-                )
         raw_elements = body.get("elements")
         if not isinstance(raw_elements, list) or not raw_elements:
             errors.append(
@@ -1105,7 +956,7 @@ def validate_feishu_card(
                 target_card, ensure_ascii=False, separators=(",", ":")
             ).encode("utf-8")
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, UnicodeEncodeError):
         errors.append(
             CardValidationError(
                 card_index=card_index,
@@ -1229,8 +1080,29 @@ class FeishuRejectionDetail:
         return bool(self.feishu_code or self.element_path or self.property_name)
 
 
+def sanitize_rejection_error_text(
+    raw: Any,
+    max_chars: int = MAX_RAW_REJECTION_CHARS,
+) -> str:
+    """Return UTF-8-safe, single-line, length-capped error text (strips lone surrogates)."""
+    safe_utf8 = str(raw or "").encode("utf-8", errors="replace").decode("utf-8")
+    compact = re.sub(r"\s+", " ", safe_utf8).strip()
+    if len(compact) <= max_chars:
+        return compact
+    return compact[: max(0, max_chars - 1)].rstrip() + "…"
+
+
+def _clean_optional_code(value: Any) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return str(value) if value > 0 else None
+    cleaned = sanitize_rejection_error_text(value, max_chars=32)
+    return cleaned if cleaned else None
+
+
 def _normalize_feishu_error_path(raw_path: str) -> tuple[str | None, str | None]:
-    cleaned = raw_path.strip().rstrip(".,;；")
+    cleaned = sanitize_rejection_error_text(raw_path, max_chars=256).rstrip(".,;；")
     if not cleaned:
         return None, None
     tag_match = _FEISHU_PATH_TAG_RE.search(cleaned)
@@ -1256,21 +1128,23 @@ def _normalize_feishu_error_path(raw_path: str) -> tuple[str | None, str | None]
     return out or None, tag
 
 
-def _clean_raw_error_text(raw: str, max_chars: int = MAX_RAW_REJECTION_CHARS) -> str:
-    compact = re.sub(r"\s+", " ", str(raw or "")).strip()
-    if len(compact) <= max_chars:
-        return compact
-    return compact[: max(0, max_chars - 1)].rstrip() + "…"
+def parse_feishu_rejection_error(
+    error_message: str | None,
+    *,
+    feishu_code: str | int | None = None,
+) -> FeishuRejectionDetail:
+    """Extract Feishu error code, element path, tag, and property from error text.
 
-
-def parse_feishu_rejection_error(error_message: str | None) -> FeishuRejectionDetail:
-    """Extract Feishu error code, element path, tag, and property from error text."""
+    An explicit ``feishu_code`` (e.g. forwarded in gateway receipt) takes
+    precedence over codes parsed from the error text.
+    """
+    explicit_code = _clean_optional_code(feishu_code)
     raw_full = str(error_message or "").strip()
-    cleaned_raw = _clean_raw_error_text(raw_full)
+    cleaned_raw = sanitize_rejection_error_text(raw_full)
     if not raw_full:
-        return FeishuRejectionDetail(raw_message="")
+        return FeishuRejectionDetail(feishu_code=explicit_code, raw_message="")
 
-    feishu_code: str | None = None
+    resolved_code: str | None = explicit_code
     search_text = raw_full
 
     # Handle JSON-encoded error payloads from formatFeishuApiError
@@ -1280,27 +1154,30 @@ def parse_feishu_rejection_error(error_message: str | None) -> FeishuRejectionDe
         except ValueError:
             parsed_json = None
         if isinstance(parsed_json, Mapping):
-            raw_code = parsed_json.get("feishu_code") or parsed_json.get("code")
-            if isinstance(raw_code, int) and raw_code > 0:
-                feishu_code = str(raw_code)
-            elif isinstance(raw_code, str) and raw_code.strip().isdigit():
-                feishu_code = raw_code.strip()
+            if resolved_code is None:
+                raw_code = parsed_json.get("feishu_code") or parsed_json.get("code")
+                if isinstance(raw_code, int) and raw_code > 0:
+                    resolved_code = str(raw_code)
+                elif isinstance(raw_code, str) and raw_code.strip().isdigit():
+                    resolved_code = raw_code.strip()
             msg_parts = [
-                str(parsed_json.get(k) or "").strip()
+                sanitize_rejection_error_text(parsed_json.get(k), max_chars=500)
                 for k in ("feishu_msg", "message", "msg")
                 if str(parsed_json.get(k) or "").strip()
             ]
             if msg_parts:
                 search_text = " ".join(msg_parts)
 
-    if feishu_code is None:
+    search_text = search_text.encode("utf-8", errors="replace").decode("utf-8")
+
+    if resolved_code is None:
         m = (
             _FEISHU_CODE_LABELED_RE.search(search_text)
             or _FEISHU_CODE_BRACKET_RE.search(search_text)
             or _FEISHU_KNOWN_NUMERIC_CODE_RE.search(search_text)
         )
         if m:
-            feishu_code = m.group(1)
+            resolved_code = m.group(1)
 
     prop_match = _FEISHU_PROPERTY_RE.search(search_text)
     property_name = prop_match.group(1).strip() if prop_match else None
@@ -1320,7 +1197,7 @@ def parse_feishu_rejection_error(error_message: str | None) -> FeishuRejectionDe
         element_path, tag = _normalize_feishu_error_path(raw_path_segment)
 
     return FeishuRejectionDetail(
-        feishu_code=feishu_code,
+        feishu_code=resolved_code,
         element_path=element_path,
         tag=tag,
         property_name=property_name,
@@ -1328,10 +1205,14 @@ def parse_feishu_rejection_error(error_message: str | None) -> FeishuRejectionDe
     )
 
 
-def format_feishu_rejection_reason(error_message: str | None) -> str:
-    """Format parsed Feishu rejection details for failure alerts; fall back to raw text."""
-    detail = parse_feishu_rejection_error(error_message)
-    if not detail.raw_message:
+def format_feishu_rejection_reason(
+    error_message: str | None,
+    *,
+    feishu_code: str | int | None = None,
+) -> str:
+    """Format parsed Feishu rejection details for failure alerts; preserve raw text when partial or unparsed."""
+    detail = parse_feishu_rejection_error(error_message, feishu_code=feishu_code)
+    if not detail.raw_message and not detail.feishu_code:
         return ""
 
     parts: list[str] = []
@@ -1347,7 +1228,10 @@ def format_feishu_rejection_reason(error_message: str | None) -> str:
 
     if not parts:
         return f"飞书返回: {detail.raw_message}"
-    if not detail.element_path and not detail.property_name:
+    complete_parse = bool(
+        detail.feishu_code and detail.element_path and detail.property_name
+    )
+    if not complete_parse and detail.raw_message:
         parts.append(f"原文={detail.raw_message}")
     return ", ".join(parts)
 
@@ -1356,12 +1240,13 @@ def log_feishu_card_rejection(
     *,
     profile: str,
     error_message: str | None,
+    feishu_code: str | int | None = None,
     error_code: str | None = None,
     execution_id: str | None = None,
     target: str | None = None,
 ) -> FeishuRejectionDetail:
     """Emit one structured diagnostic log entry when Feishu rejects a report card."""
-    detail = parse_feishu_rejection_error(error_message)
+    detail = parse_feishu_rejection_error(error_message, feishu_code=feishu_code)
     effective_code = detail.feishu_code or (str(error_code or "").strip() or None)
     record: dict[str, Any] = {
         "event": "feishu_card_rejected",
@@ -1385,18 +1270,21 @@ def log_feishu_card_rejection(
 
 __all__ = [
     "BODY_ALLOWED_CHILD_TAGS",
-    "BODY_ALLOWED_PROPERTIES",
-    "CARD_ROOT_ALLOWED_PROPERTIES",
+    "COLLAPSIBLE_PANEL_ALLOWED_CHILD_TAGS",
+    "COLUMN_ALLOWED_CHILD_TAGS",
     "CardValidationError",
     "FEISHU_CARD_MAX_BYTES",
     "FEISHU_CARD_MAX_ELEMENTS",
+    "FORM_ALLOWED_CHILD_TAGS",
     "FeishuRejectionDetail",
+    "INTERACTIVE_CONTAINER_ALLOWED_CHILD_TAGS",
     "TAG_RULES",
     "TagRule",
     "format_feishu_rejection_reason",
     "format_validation_errors_summary",
     "log_feishu_card_rejection",
     "parse_feishu_rejection_error",
+    "sanitize_rejection_error_text",
     "validate_feishu_card",
     "validate_feishu_cards",
 ]

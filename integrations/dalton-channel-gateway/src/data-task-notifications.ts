@@ -208,6 +208,7 @@ function classifyAdapterError(err: unknown): {
   code: string;
   denyCode?: string;
   errorDetail?: string;
+  platformErrorCode?: number | string;
   message: string;
 } {
   if (err instanceof ChannelDeliveryError) {
@@ -216,6 +217,7 @@ function classifyAdapterError(err: unknown): {
       code: err.code,
       denyCode: err.denyCode,
       errorDetail: err.errorDetail,
+      platformErrorCode: err.platformErrorCode,
       message: err.message,
     };
   }
@@ -1984,6 +1986,13 @@ export class DataTaskNotificationService {
           const classified = classifyAdapterError(sendErr);
           const itemStatus =
             classified.outcome === "unknown" ? "unknown" : "failed";
+          const platformErrorCode =
+            classified.platformErrorCode !== undefined
+              ? String(classified.platformErrorCode)
+              : undefined;
+          const platformCodeField = platformErrorCode
+            ? { platform_error_code: platformErrorCode }
+            : {};
           try {
             await this.recordValidatedDeliveryProgress(
               {
@@ -2005,6 +2014,7 @@ export class DataTaskNotificationService {
               duplicate: false,
               platform_message_ids: [],
               code: "delivery_uncertain",
+              ...platformCodeField,
               message: classified.message,
             });
             return {
@@ -2013,6 +2023,7 @@ export class DataTaskNotificationService {
                 ok: false,
                 status: "unknown",
                 code: "delivery_uncertain",
+                ...platformCodeField,
                 message: classified.message,
                 run_id: runId,
                 target,
@@ -2030,6 +2041,7 @@ export class DataTaskNotificationService {
             duplicate: false,
             platform_message_ids: [],
             code: classified.code,
+            ...platformCodeField,
             message: classified.message,
           });
           return {
@@ -2038,6 +2050,7 @@ export class DataTaskNotificationService {
               ok: false,
               status: itemStatus,
               code: classified.code,
+              ...platformCodeField,
               message: classified.message,
               run_id: runId,
               target,

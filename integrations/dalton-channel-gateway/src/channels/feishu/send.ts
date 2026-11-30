@@ -419,6 +419,7 @@ export function classifyFeishuDeliveryError(
       const wrapped = new ChannelDeliveryError(err.message, {
         outcome: "failed",
         code: err.code,
+        platformErrorCode: err.platformErrorCode,
       });
       const existingCode = DELIVERY_ERROR_FEISHU_CODES.get(err);
       if (existingCode !== undefined) {
@@ -436,6 +437,10 @@ export function classifyFeishuDeliveryError(
       : typeof meta.feishuCode === "string" && /^\d+$/.test(meta.feishuCode)
         ? Number.parseInt(meta.feishuCode, 10)
         : undefined;
+  const platformErrorCode =
+    numericFeishuCode !== undefined && numericFeishuCode !== 0
+      ? numericFeishuCode
+      : undefined;
 
   const attachFeishuCode = (
     deliveryErr: ChannelDeliveryError,
@@ -447,7 +452,12 @@ export function classifyFeishuDeliveryError(
   };
 
   const detailMsg = meta.feishuMsg || meta.message || defaultPrefix;
-  const formattedMsg = `${defaultPrefix}: ${detailMsg}`;
+  const codeTag =
+    platformErrorCode !== undefined &&
+    !detailMsg.includes(String(platformErrorCode))
+      ? ` (feishu_code=${platformErrorCode})`
+      : "";
+  const formattedMsg = `${defaultPrefix}${codeTag}: ${detailMsg}`;
 
   if (
     meta.httpStatus === 429 ||
@@ -458,6 +468,7 @@ export function classifyFeishuDeliveryError(
       new ChannelDeliveryError(formattedMsg, {
         outcome: "rate_limited",
         code: "rate_limited",
+        platformErrorCode,
       }),
     );
   }
@@ -471,6 +482,7 @@ export function classifyFeishuDeliveryError(
       new ChannelDeliveryError(formattedMsg, {
         outcome: "failed",
         code: "target_not_found",
+        platformErrorCode,
       }),
     );
   }
@@ -485,6 +497,7 @@ export function classifyFeishuDeliveryError(
       new ChannelDeliveryError(formattedMsg, {
         outcome: "failed",
         code: "not_allowed",
+        platformErrorCode,
       }),
     );
   }
@@ -503,6 +516,7 @@ export function classifyFeishuDeliveryError(
       new ChannelDeliveryError(formattedMsg, {
         outcome: stage === "upload" ? "failed" : "unknown",
         code: "unavailable",
+        platformErrorCode,
       }),
     );
   }
@@ -517,6 +531,7 @@ export function classifyFeishuDeliveryError(
       new ChannelDeliveryError(formattedMsg, {
         outcome: "failed",
         code: "unavailable",
+        platformErrorCode,
       }),
     );
   }
@@ -525,6 +540,7 @@ export function classifyFeishuDeliveryError(
     new ChannelDeliveryError(formattedMsg, {
       outcome: stage === "upload" ? "failed" : "unknown",
       code: "unavailable",
+      platformErrorCode,
     }),
   );
 }
