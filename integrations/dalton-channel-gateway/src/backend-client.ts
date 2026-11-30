@@ -907,6 +907,7 @@ export interface RecoverAutomationRunRow {
   targets: AutomationRunTargetRecord[];
   strict_deliverable_text_enabled?: boolean;
   failure_notice_enabled?: boolean;
+  updated_at?: string | null;
 }
 
 export interface I7RecoverResponse {

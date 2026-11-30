@@ -3740,7 +3740,13 @@ async def test_finish_and_list_finishing_automation_runs_enforce_gateway_epoch_a
     from src.dalton.database import weixin_multi_account as wx_db
 
     exec_id = str(uuid4())
-    active_epoch = {"value": 5}
+    lease_state: dict[str, Any] = {
+        "epoch": 5,
+        "expires_at": NOW + timedelta(seconds=30),
+        "db_now": NOW,
+        "advance_on_row_lock": timedelta(0),
+        "epoch_after_row_lock": None,
+    }
     rows_state: dict[str, dict[str, Any]] = {
         exec_id: {
             "execution_id": exec_id,
@@ -3756,6 +3762,7 @@ async def test_finish_and_list_finishing_automation_runs_enforce_gateway_epoch_a
         }
     }
     db_queries: list[str] = []
+    tx_rollbacks = 0
 
     class _FakeEpochCursor:
         def __init__(self) -> None:
@@ -3771,7 +3778,15 @@ async def test_finish_and_list_finishing_automation_runs_enforce_gateway_epoch_a
             s = " ".join(str(sql).split())
             db_queries.append(s)
             self._rows = []
-            if "FROM dalton_channel_automation_runs WHERE status = 'finishing'" in s:
+            if "FROM dalton_channel_gateway_lease" in s:
+                self._rows = [
+                    {
+                        "epoch": lease_state["epoch"],
+                        "expires_at": lease_state["expires_at"],
+                        "db_now": lease_state["db_now"],
+                    }
+                ]
+            elif "FROM dalton_channel_automation_runs WHERE status = 'finishing'" in s:
                 self._rows = [
                     dict(r) for r in rows_state.values() if r.get("status") == "finishing"
                 ]
@@ -3779,6 +3794,10 @@ async def test_finish_and_list_finishing_automation_runs_enforce_gateway_epoch_a
                 eid = str(params[0])
                 if eid in rows_state:
                     self._rows = [dict(rows_state[eid])]
+                if lease_state["advance_on_row_lock"]:
+                    lease_state["db_now"] = lease_state["db_now"] + lease_state["advance_on_row_lock"]
+                if lease_state["epoch_after_row_lock"] is not None:
+                    lease_state["epoch"] = lease_state["epoch_after_row_lock"]
             elif "UPDATE dalton_channel_automation_runs SET status = 'finished'" in s:
                 eid = str(params[-1])
                 rows_state[eid]["status"] = "finished"
@@ -3797,7 +3816,15 @@ async def test_finish_and_list_finishing_automation_runs_enforce_gateway_epoch_a
     class _FakeEpochConn:
         @asynccontextmanager
         async def transaction(self):
-            yield
+            nonlocal tx_rollbacks
+            snapshot = {k: dict(v) for k, v in rows_state.items()}
+            try:
+                yield
+            except Exception:
+                tx_rollbacks += 1
+                rows_state.clear()
+                rows_state.update(snapshot)
+                raise
 
         def cursor(self, **_kw: Any) -> _FakeEpochCursor:
             return _FakeEpochCursor()
@@ -3806,28 +3833,7 @@ async def test_finish_and_list_finishing_automation_runs_enforce_gateway_epoch_a
     async def _fake_get_db(existing: Any = None):
         yield existing if existing is not None else _FakeEpochConn()
 
-    async def _fake_verify_epoch(
-        cur: Any,
-        gateway_epoch: int | None,
-        *,
-        required: bool = False,
-        platform: str | None = None,
-        enforce_post_lease_for_non_weixin: bool = True,
-    ) -> int | None:
-        if gateway_epoch is None:
-            if required:
-                raise wx_db.StaleGatewayEpochError("Missing X-Gateway-Epoch header")
-            return None
-        if int(gateway_epoch) != active_epoch["value"]:
-            raise wx_db.StaleGatewayEpochError("Stale gateway epoch")
-        return int(gateway_epoch)
-
     monkeypatch.setattr(cg_mod, "get_db_connection", _fake_get_db)
-    monkeypatch.setattr(
-        wx_db,
-        "verify_gateway_epoch_in_tx",
-        create_autospec(wx_db.verify_gateway_epoch_in_tx, side_effect=_fake_verify_epoch),
-    )
 
     # 1. Switch OFF: list_finishing_automation_runs returns empty with zero DB queries
     monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "0")
@@ -3856,13 +3862,62 @@ async def test_finish_and_list_finishing_automation_runs_enforce_gateway_epoch_a
         )
     assert rows_state[exec_id]["status"] == "finishing"
 
-    # 4. Route-level HTTP 409 stale_gateway_epoch check & valid epoch commit
+    # 4. R3 Decision #3: Lease valid at Level 0b FOR SHARE check, but expires while waiting on
+    #    execution FOR UPDATE row lock -> post-lock recheck rejects, rolls back, and returns 409.
     svc_tok = "t" * 40
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", svc_tok)
     app = FastAPI()
     app.include_router(cr_mod.channels_router)
     client = TestClient(app)
 
+    db_queries.clear()
+    rollbacks_before = tx_rollbacks
+    lease_state["db_now"] = NOW
+    lease_state["expires_at"] = NOW + timedelta(seconds=10)
+    lease_state["advance_on_row_lock"] = timedelta(seconds=15)
+    expired_after_lock_http = client.post(
+        f"/channels/internal/automation-runs/{exec_id}/finish",
+        json={"status": "failed", "mark_finished": True},
+        headers={"X-Service-Token": svc_tok, "X-Gateway-Epoch": "5"},
+    )
+    assert expired_after_lock_http.status_code == 409
+    assert expired_after_lock_http.json().get("code") == "stale_gateway_epoch"
+    assert rows_state[exec_id]["status"] == "finishing"
+    assert tx_rollbacks == rollbacks_before + 1
+    # Verify lock order: initial FOR SHARE precedes FOR UPDATE, post-lock recheck has no FOR SHARE,
+    # and UPDATE SET status = 'finished' was never executed.
+    lease_idxs = [i for i, q in enumerate(db_queries) if "FROM dalton_channel_gateway_lease" in q]
+    row_lock_idx = next(
+        i for i, q in enumerate(db_queries)
+        if "FROM dalton_channel_automation_runs WHERE execution_id = %s FOR UPDATE" in q
+    )
+    assert len(lease_idxs) == 2
+    assert lease_idxs[0] < row_lock_idx < lease_idxs[1]
+    assert "FOR SHARE" in db_queries[lease_idxs[0]]
+    assert "FOR SHARE" not in db_queries[lease_idxs[1]]
+    assert not any("UPDATE dalton_channel_automation_runs SET status = 'finished'" in q for q in db_queries)
+
+    # Also verify epoch mismatch detected after row lock rolls back with 409
+    lease_state["db_now"] = NOW
+    lease_state["expires_at"] = NOW + timedelta(seconds=30)
+    lease_state["advance_on_row_lock"] = timedelta(0)
+    lease_state["epoch_after_row_lock"] = 6
+    epoch_changed_http = client.post(
+        f"/channels/internal/automation-runs/{exec_id}/finish",
+        json={"status": "failed", "mark_finished": True},
+        headers={"X-Service-Token": svc_tok, "X-Gateway-Epoch": "5"},
+    )
+    assert epoch_changed_http.status_code == 409
+    assert epoch_changed_http.json().get("code") == "stale_gateway_epoch"
+    assert rows_state[exec_id]["status"] == "finishing"
+
+    # Reset lease to valid epoch 5 for remaining assertions
+    lease_state["epoch"] = 5
+    lease_state["epoch_after_row_lock"] = None
+    lease_state["db_now"] = NOW
+    lease_state["expires_at"] = NOW + timedelta(seconds=30)
+
+    # 5. Route-level HTTP 409 stale_gateway_epoch check & valid epoch commit
     stale_http = client.post(
         f"/channels/internal/automation-runs/{exec_id}/finish",
         json={"status": "failed", "mark_finished": True},
@@ -3879,6 +3934,7 @@ async def test_finish_and_list_finishing_automation_runs_enforce_gateway_epoch_a
     assert ok_list_http.status_code == 200
     assert len(ok_list_http.json()["automation_runs"]) == 1
 
+    db_queries.clear()
     ok_finish_http = client.post(
         f"/channels/internal/automation-runs/{exec_id}/finish",
         json={"status": "failed", "mark_finished": True},
@@ -3887,3 +3943,289 @@ async def test_finish_and_list_finishing_automation_runs_enforce_gateway_epoch_a
     assert ok_finish_http.status_code == 200
     assert ok_finish_http.json()["status"] == "finished"
     assert rows_state[exec_id]["status"] == "finished"
+    lease_idxs_ok = [i for i, q in enumerate(db_queries) if "FROM dalton_channel_gateway_lease" in q]
+    update_idx_ok = next(
+        i for i, q in enumerate(db_queries)
+        if "UPDATE dalton_channel_automation_runs SET status = 'finished'" in q
+    )
+    assert len(lease_idxs_ok) == 2 and lease_idxs_ok[1] < update_idx_ok
+
+
+@pytest.mark.asyncio
+async def test_persist_pending_settlement_spools_before_retry_and_dual_worker_recovery_orders(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """R3 Decision #1: On first DB failure, persist_pending_settlement atomically spools
+    (0600) to disk BEFORE retrying DB writes, and deletes the spool file once DB write
+    succeeds. Covers both dual-worker recovery orders:
+    - Order A: Sweeper regains DB during original worker's retry backoff -> reads spool
+      inside FOR UPDATE row lock and settles as LIMITED; original worker's retry sees
+      terminal status and does not overwrite or leave stale spool files.
+    - Order B: Original worker's retry succeeds before sweeper runs -> writes DB and
+      deletes spool file; sweeper reads pending_settlement from DB under FOR UPDATE."""
+    import asyncio
+    import stat
+
+    from src.dalton.database import automation_recycle as recycle_mod
+    from src.server.database import automation_executions as exec_db
+    from src.server.services import account as account_mod
+    from src.server.services import automation_outcomes as outcomes_mod
+    from src.server.services import automation_settlement as settle_mod
+    from src.server.services import webhook_client as wh_mod
+
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "1")
+    monkeypatch.setenv("DALTON_BACKEND_VAR_DIR", str(tmp_path))
+    spool_dir = fr_mod.get_pending_settlement_spool_dir()
+
+    db = _InMemoryFailureNoticeDB(now=NOW)
+    conn = db.make_conn()
+    user_id = "user-dual-worker"
+    open_id = "ou_dual_worker"
+    auto_id = str(uuid4())
+    db.add_identity(user_id, "feishu", open_id)
+    db.user_prefs[user_id] = {
+        "model_preference": {
+            "dalton_notify_enabled": True,
+            "dalton_notify_targets": [f"feishu:user:{open_id}"],
+        }
+    }
+    one_shot_auto = {
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "name": "Dual Worker Quota Task",
+        "trigger_type": "price",
+        "trigger_config": {"retrigger": {"mode": "one_shot"}},
+        "instruction": "Check NVDA",
+        "thread_strategy": "new",
+        "workspace_id": None,
+        "delivery_config": None,
+        "metadata": None,
+    }
+    pending_rec = fr_mod.build_pending_settlement_record(
+        outcome="limited",
+        failure_reason="usage_limit",
+        is_quota_limit=True,
+        schedule_policy="close_alert",
+        schedule_action="close_price",
+        error="Monthly quota reached",
+    )
+
+    standing = create_autospec(account_mod.Standing, instance=True)
+    standing.suspended = False
+    monkeypatch.setattr(
+        settle_mod,
+        "read_standing",
+        create_autospec(settle_mod.read_standing, return_value=standing),
+    )
+    wh_double = create_autospec(wh_mod.WebhookClient, instance=True)
+    wh_double.fire_event.return_value = None
+    monkeypatch.setattr(settle_mod, "WebhookClient", lambda: wh_double)
+    monkeypatch.setattr(
+        fr_mod,
+        "wake_failure_notice_dispatcher",
+        create_autospec(fr_mod.wake_failure_notice_dispatcher, return_value=None),
+    )
+
+    settled_log: list[dict[str, Any]] = []
+
+    async def _in_lock_settle_exec(
+        eid: str,
+        *,
+        automation_id: str,
+        from_statuses: Any,
+        to: str,
+        strike: Any = None,
+        schedule: Any = None,
+        resolve_pending_in_lock: Any = None,
+        in_transaction: Any = None,
+        **fields: Any,
+    ) -> dict[str, Any] | None:
+        prior = dict(db.automation_executions[eid])
+        if prior["status"] not in from_statuses:
+            return None
+        eff_to = to
+        eff_strike = strike
+        eff_schedule = schedule
+        eff_fields = dict(fields)
+        if resolve_pending_in_lock is not None and prior.get("conversation_response_id") is None:
+            override = await resolve_pending_in_lock(prior)
+            if isinstance(override, dict):
+                eff_to = override.get("to", eff_to)
+                eff_strike = override.get("strike", eff_strike)
+                eff_schedule = override.get("schedule", eff_schedule)
+                if isinstance(override.get("fields"), dict):
+                    eff_fields.update(override["fields"])
+        settled_log.append(
+            {
+                "eid": eid,
+                "to": eff_to,
+                "schedule": eff_schedule,
+                "failure_reason": eff_fields.get("failure_reason"),
+                "error_message": eff_fields.get("error_message"),
+            }
+        )
+        db.automation_executions[eid]["status"] = eff_to
+        db.automation_executions[eid]["failure_reason"] = eff_fields.get("failure_reason")
+        row = {
+            "automation_execution_id": eid,
+            "automation_id": automation_id,
+            "status": eff_to,
+            "settled_from": prior["status"],
+            "delivery": prior.get("delivery"),
+            "conversation_thread_id": None,
+            "conversation_response_id": None,
+            "previous_failure_reason": None,
+            "previous_delivery_result": None,
+        }
+        if in_transaction is not None:
+            await in_transaction(conn, row)
+        return row
+
+    monkeypatch.setattr(
+        exec_db,
+        "settle_execution",
+        create_autospec(exec_db.settle_execution, side_effect=_in_lock_settle_exec),
+    )
+
+    # --- Order A: Sweeper regains DB during Worker A's retry backoff ---
+    exec_a = str(uuid4())
+    db.automation_executions[exec_a] = {
+        "automation_execution_id": exec_a,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "conversation_thread_id": None,
+        "conversation_response_id": None,
+        "delivery": None,
+    }
+    worker_a_failed_first = asyncio.Event()
+    allow_worker_a_retry = asyncio.Event()
+    worker_a_attempts = 0
+
+    @asynccontextmanager
+    async def _db_conn_order_a(existing: Any = None):
+        nonlocal worker_a_attempts
+        if existing is not None:
+            yield existing
+            return
+        if not allow_worker_a_retry.is_set() and worker_a_attempts == 0:
+            worker_a_attempts += 1
+            raise psycopg.OperationalError("worker A initial DB outage")
+        yield conn
+
+    monkeypatch.setattr(fr_mod, "get_db_connection", _db_conn_order_a)
+    monkeypatch.setattr(recycle_mod, "get_db_connection", _db_conn_order_a)
+
+    orig_sleep = asyncio.sleep
+
+    async def _controlled_sleep(delay: float) -> None:
+        worker_a_failed_first.set()
+        await allow_worker_a_retry.wait()
+        await orig_sleep(0)
+
+    monkeypatch.setattr(fr_mod.asyncio, "sleep", _controlled_sleep)
+
+    worker_a_task = asyncio.create_task(
+        fr_mod.persist_pending_settlement(
+            exec_a,
+            pending_rec,
+            max_attempts=3,
+            backoff_seconds=(0.1, 0.2),
+        )
+    )
+    await worker_a_failed_first.wait()
+
+    # Spool file MUST already exist with 0600 permissions BEFORE Worker A retries DB!
+    spool_a = spool_dir / f"{exec_a}.json"
+    assert spool_a.exists()
+    assert stat.S_IMODE(spool_a.stat().st_mode) == 0o600
+    assert db.automation_executions[exec_a]["delivery"] is None
+
+    # Worker B (sweeper) regains DB first and settles timeout -> reads spool inside FOR UPDATE!
+    sweeper_outcomes: list[outcomes_mod.Outcome] = []
+    sweeper_ok = await settle_mod._settle_timeout_for_run(
+        one_shot_auto,
+        exec_a,
+        None,
+        thread_id=None,
+        workspace_id=None,
+        exec_row=db.automation_executions[exec_a],
+        settled_outcome_out=sweeper_outcomes,
+    )
+    assert sweeper_ok is True
+    assert sweeper_outcomes == [outcomes_mod.Outcome.LIMITED]
+    assert settled_log[-1]["failure_reason"] == "usage_limit"
+    assert settled_log[-1]["schedule"] == "close_price"
+    assert not spool_a.exists()
+    assert any(n.get("subject_id") == exec_a for n in db.notices.values())
+
+    # Now unblock Worker A's retry -> sees row is terminal, returns False, leaves no spool file
+    allow_worker_a_retry.set()
+    worker_a_res = await worker_a_task
+    assert worker_a_res is False
+    assert not spool_a.exists()
+    assert db.automation_executions[exec_a]["status"] == "failed"
+    assert db.automation_executions[exec_a]["failure_reason"] == "usage_limit"
+
+    # --- Order B: Worker A's retry succeeds BEFORE Sweeper runs ---
+    monkeypatch.setattr(fr_mod.asyncio, "sleep", orig_sleep)
+    exec_b = str(uuid4())
+    db.automation_executions[exec_b] = {
+        "automation_execution_id": exec_b,
+        "automation_id": auto_id,
+        "user_id": user_id,
+        "status": "running",
+        "conversation_thread_id": None,
+        "conversation_response_id": None,
+        "delivery": None,
+    }
+    order_b_attempts = 0
+    saw_spool_before_retry_b = False
+
+    @asynccontextmanager
+    async def _db_conn_order_b(existing: Any = None):
+        nonlocal order_b_attempts, saw_spool_before_retry_b
+        if existing is not None:
+            yield existing
+            return
+        order_b_attempts += 1
+        if order_b_attempts == 1:
+            raise psycopg.OperationalError("transient attempt 1 failure")
+        if order_b_attempts == 2:
+            saw_spool_before_retry_b = (spool_dir / f"{exec_b}.json").exists()
+        yield conn
+
+    monkeypatch.setattr(fr_mod, "get_db_connection", _db_conn_order_b)
+    monkeypatch.setattr(recycle_mod, "get_db_connection", _db_conn_order_b)
+
+    persisted_b = await fr_mod.persist_pending_settlement(
+        exec_b,
+        pending_rec,
+        max_attempts=3,
+        backoff_seconds=(0.0, 0.0),
+    )
+    assert persisted_b is True
+    assert saw_spool_before_retry_b is True
+    # Spool file removed immediately once DB write succeeded; DB holds pending_settlement
+    assert not (spool_dir / f"{exec_b}.json").exists()
+    assert isinstance(db.automation_executions[exec_b]["delivery"], dict)
+    assert "pending_settlement" in db.automation_executions[exec_b]["delivery"]
+
+    # Sweeper subsequently runs and consumes pending_settlement from DB under FOR UPDATE
+    sweeper_outcomes_b: list[outcomes_mod.Outcome] = []
+    sweeper_ok_b = await settle_mod._settle_timeout_for_run(
+        one_shot_auto,
+        exec_b,
+        None,
+        thread_id=None,
+        workspace_id=None,
+        exec_row=db.automation_executions[exec_b],
+        settled_outcome_out=sweeper_outcomes_b,
+    )
+    assert sweeper_ok_b is True
+    assert sweeper_outcomes_b == [outcomes_mod.Outcome.LIMITED]
+    assert settled_log[-1]["failure_reason"] == "usage_limit"
+    assert settled_log[-1]["schedule"] == "close_price"
+    assert "pending_settlement" not in (db.automation_executions[exec_b].get("delivery") or {})
+    assert any(n.get("subject_id") == exec_b for n in db.notices.values())

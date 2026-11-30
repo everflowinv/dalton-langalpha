@@ -752,11 +752,13 @@ def _normalize_attempt_call_records(
             rec_cash = Decimal(str(rec.get("cash_usd") or "0"))
             rec_notional = Decimal(str(rec.get("notional_usd") or "0"))
             raw_u = rec.get("usage")
+            rec_model = rec.get("model_key")
             rec_prov = rec.get("provider")
             rec_btype = rec.get("billing_type")
             normalized.append(
                 {
                     "call_seq": max(1, int(rec.get("call_seq") or idx)),
+                    "model_key": str(rec_model).strip() if isinstance(rec_model, str) and rec_model.strip() else None,
                     "provider": str(rec_prov) if isinstance(rec_prov, str) and rec_prov else None,
                     "billing_type": str(rec_btype) if isinstance(rec_btype, str) and rec_btype else None,
                     "outcome": outcome,
@@ -774,6 +776,7 @@ def _normalize_attempt_call_records(
     return [
         {
             "call_seq": 1,
+            "model_key": None,
             "provider": None,
             "billing_type": None,
             "outcome": default_outcome,
@@ -927,7 +930,7 @@ async def complete_journal_done(
                         j.user_id,
                         j.scope_ref,
                         j.purpose,
-                        {attempt_model_sql},
+                        COALESCE(r.model_key, {attempt_model_sql}),
                         COALESCE(r.provider, %s::text, j.provider),
                         COALESCE(r.billing_type, %s::text, j.billing_type),
                         r.outcome,
@@ -941,6 +944,7 @@ async def complete_journal_done(
                     FROM dalton_llm_journal j
                     CROSS JOIN jsonb_to_recordset(%s::jsonb) AS r(
                         call_seq INT,
+                        model_key TEXT,
                         provider TEXT,
                         billing_type TEXT,
                         outcome TEXT,
@@ -1212,7 +1216,7 @@ async def complete_journal_failed(
                         j.user_id,
                         j.scope_ref,
                         j.purpose,
-                        {attempt_model_sql},
+                        COALESCE(r.model_key, {attempt_model_sql}),
                         {attempt_provider_sql},
                         {attempt_billing_sql},
                         r.outcome,
@@ -1226,6 +1230,7 @@ async def complete_journal_failed(
                     FROM dalton_llm_journal j
                     CROSS JOIN jsonb_to_recordset(%s::jsonb) AS r(
                         call_seq INT,
+                        model_key TEXT,
                         provider TEXT,
                         billing_type TEXT,
                         outcome TEXT,

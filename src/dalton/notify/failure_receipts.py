@@ -403,21 +403,27 @@ async def persist_pending_settlement(
     """Persist ``pending_settlement`` into ``automation_executions.delivery``.
 
     When ``conn is None``, retries transiently failing DB writes up to ``max_attempts``
-    times with bounded backoff. If all attempts fail while ``is_failure_notice_enabled()``
-    is True, logs an error and writes the record atomically (mode ``0600``) to the
-    host-local spool directory under ``var/dalton/`` for replay on backend startup
-    and failure-notice sweeper ticks.
+    times with bounded backoff. On the first DB write failure while
+    ``is_failure_notice_enabled()`` is True, atomically writes the record (mode
+    ``0600``) to the host-local spool directory under ``var/dalton/`` before sleeping
+    and retrying so another worker on the same host that regains DB access first can
+    immediately read it under its ``FOR UPDATE`` row lock. Once a retry writes to DB
+    (or confirms the execution row is already terminal/missing), the local spool file
+    is removed; if all retries fail, the spool file remains for startup/sweeper replay.
     """
     exec_uuid = _normalize_uuid(execution_id)
     if exec_uuid is None or not isinstance(record, Mapping):
         return False
     payload_json = json.dumps(dict(record), ensure_ascii=False)
     eff_max = 1 if conn is not None else max(1, int(max_attempts))
+    notice_enabled = is_failure_notice_enabled()
+    spooled_path: Path | None = None
 
     for attempt in range(1, eff_max + 1):
         try:
+            row_terminal_or_missing = False
             async with get_db_connection(conn) as owned:
-                async with owned.cursor() as cur:
+                async with owned.cursor(row_factory=dict_row) as cur:
                     await cur.execute(
                         """
                         UPDATE automation_executions
@@ -433,8 +439,48 @@ async def persist_pending_settlement(
                         (payload_json, exec_uuid),
                     )
                     updated = cur.rowcount > 0
+                    if not updated and spooled_path is not None:
+                        await cur.execute(
+                            """
+                            SELECT status
+                            FROM automation_executions
+                            WHERE automation_execution_id = %s::uuid
+                            """,
+                            (exec_uuid,),
+                        )
+                        status_row = await cur.fetchone()
+                        if status_row is None:
+                            row_terminal_or_missing = True
+                        else:
+                            row_status = (
+                                status_row.get("status")
+                                if isinstance(status_row, Mapping)
+                                else (status_row[0] if status_row else None)
+                            )
+                            row_terminal_or_missing = (
+                                str(row_status or "") not in _UNSETTLED_EXECUTION_STATUSES
+                            )
+            if updated and conn is None and (spooled_path is not None or notice_enabled):
+                _remove_spooled_pending_settlement(exec_uuid, spool_dir=spool_dir)
+            elif not updated and spooled_path is not None and row_terminal_or_missing:
+                _remove_spooled_pending_settlement(exec_uuid, spool_dir=spool_dir)
             return updated
         except Exception as exc:
+            if notice_enabled and conn is None and spooled_path is None:
+                try:
+                    spooled_path = _write_spooled_pending_settlement(
+                        exec_uuid, record, spool_dir=spool_dir
+                    )
+                except Exception as spool_exc:
+                    logger.error(
+                        "[FAILURE_NOTICE] Failed writing local spool on DB persist error for "
+                        "execution_id=%s (attempt %d/%d, db=%s, spool=%s)",
+                        exec_uuid,
+                        attempt,
+                        eff_max,
+                        type(exc).__name__,
+                        type(spool_exc).__name__,
+                    )
             if attempt < eff_max:
                 logger.warning(
                     "[FAILURE_NOTICE] Failed to persist pending_settlement for execution_id=%s "
@@ -451,27 +497,23 @@ async def persist_pending_settlement(
                     if delay_s > 0:
                         await asyncio.sleep(delay_s)
                 continue
-            if is_failure_notice_enabled() and conn is None:
-                try:
-                    spool_path = _write_spooled_pending_settlement(
-                        exec_uuid, record, spool_dir=spool_dir
-                    )
+            if notice_enabled and conn is None:
+                if spooled_path is not None:
                     logger.error(
                         "[FAILURE_NOTICE] Exhausted %d attempt(s) persisting pending_settlement for "
-                        "execution_id=%s (%s); spooled atomically to %s for startup/sweeper replay",
+                        "execution_id=%s (%s); retained atomic local spool %s for startup/sweeper replay",
                         eff_max,
                         exec_uuid,
                         type(exc).__name__,
-                        spool_path.name,
+                        spooled_path.name,
                     )
-                except Exception as spool_exc:
+                else:
                     logger.error(
                         "[FAILURE_NOTICE] Exhausted %d attempt(s) persisting pending_settlement for "
-                        "execution_id=%s (%s) AND failed writing local spool (%s)",
+                        "execution_id=%s (%s) AND failed writing local spool",
                         eff_max,
                         exec_uuid,
                         type(exc).__name__,
-                        type(spool_exc).__name__,
                     )
             else:
                 logger.warning(

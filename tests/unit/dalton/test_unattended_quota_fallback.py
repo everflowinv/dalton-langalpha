@@ -568,19 +568,39 @@ async def test_pre_dispatch_policy_refuses_second_model_and_picks_third(
     from src.llms.llm import LLM as LLMFactory
 
     monkeypatch.setattr(LLMFactory, "get_model_config", classmethod(lambda cls: fake_mc))
+    def _resolve_billing_and_provider(model_key: str) -> tuple[str, str]:
+        return ("oauth", catalog_entries[model_key]["provider"])
+
+    def _resolve_sub_info(
+        model_name: str,
+        *,
+        prefs: Any = None,
+        ignore_custom_models: bool = False,
+    ) -> tuple[str | None, str, str, bool]:
+        _ = (prefs, ignore_custom_models)
+        return (
+            catalog_entries[model_name]["provider"],
+            catalog_entries[model_name]["provider"],
+            catalog_entries[model_name]["model_id"],
+            False,
+        )
+
     monkeypatch.setattr(
         complete_mod,
         "resolve_model_billing_and_provider",
-        lambda m: ("oauth", catalog_entries[m]["provider"]),
+        create_autospec(
+            complete_mod.resolve_model_billing_and_provider,
+            instance=False,
+            side_effect=_resolve_billing_and_provider,
+        ),
     )
     monkeypatch.setattr(
         uf,
         "_resolve_model_subscription_info",
-        lambda m, **_kw: (
-            catalog_entries[m]["provider"],
-            catalog_entries[m]["provider"],
-            catalog_entries[m]["model_id"],
-            False,
+        create_autospec(
+            uf._resolve_model_subscription_info,
+            instance=False,
+            side_effect=_resolve_sub_info,
         ),
     )
 
@@ -676,19 +696,39 @@ async def test_pre_dispatch_all_cooled_down_plain_429_refresh_unavailable_and_sw
     from src.llms.llm import LLM as LLMFactory
 
     monkeypatch.setattr(LLMFactory, "get_model_config", classmethod(lambda cls: fake_mc))
+    def _resolve_billing_and_provider(model_key: str) -> tuple[str, str]:
+        return ("oauth", catalog_entries[model_key]["provider"])
+
+    def _resolve_sub_info(
+        model_name: str,
+        *,
+        prefs: Any = None,
+        ignore_custom_models: bool = False,
+    ) -> tuple[str | None, str, str, bool]:
+        _ = (prefs, ignore_custom_models)
+        return (
+            catalog_entries[model_name]["provider"],
+            catalog_entries[model_name]["provider"],
+            catalog_entries[model_name]["model_id"],
+            False,
+        )
+
     monkeypatch.setattr(
         complete_mod,
         "resolve_model_billing_and_provider",
-        lambda m: ("oauth", catalog_entries[m]["provider"]),
+        create_autospec(
+            complete_mod.resolve_model_billing_and_provider,
+            instance=False,
+            side_effect=_resolve_billing_and_provider,
+        ),
     )
     monkeypatch.setattr(
         uf,
         "_resolve_model_subscription_info",
-        lambda m, **_kw: (
-            catalog_entries[m]["provider"],
-            catalog_entries[m]["provider"],
-            catalog_entries[m]["model_id"],
-            False,
+        create_autospec(
+            uf._resolve_model_subscription_info,
+            instance=False,
+            side_effect=_resolve_sub_info,
         ),
     )
     orig_require_policy = account_svc.require_policy
@@ -1317,19 +1357,39 @@ async def test_rate_limited_candidate_skipped_for_next_available_model(
     from src.llms.llm import LLM as LLMFactory
 
     monkeypatch.setattr(LLMFactory, "get_model_config", classmethod(lambda cls: fake_mc))
+    def _resolve_billing_and_provider(model_key: str) -> tuple[str, str]:
+        return ("oauth", catalog_entries[model_key]["provider"])
+
+    def _resolve_sub_info(
+        model_name: str,
+        *,
+        prefs: Any = None,
+        ignore_custom_models: bool = False,
+    ) -> tuple[str | None, str, str, bool]:
+        _ = (prefs, ignore_custom_models)
+        return (
+            catalog_entries[model_name]["provider"],
+            catalog_entries[model_name]["provider"],
+            catalog_entries[model_name]["model_id"],
+            False,
+        )
+
     monkeypatch.setattr(
         complete_mod,
         "resolve_model_billing_and_provider",
-        lambda m: ("oauth", catalog_entries[m]["provider"]),
+        create_autospec(
+            complete_mod.resolve_model_billing_and_provider,
+            instance=False,
+            side_effect=_resolve_billing_and_provider,
+        ),
     )
     monkeypatch.setattr(
         uf,
         "_resolve_model_subscription_info",
-        lambda m, **_kw: (
-            catalog_entries[m]["provider"],
-            catalog_entries[m]["provider"],
-            catalog_entries[m]["model_id"],
-            False,
+        create_autospec(
+            uf._resolve_model_subscription_info,
+            instance=False,
+            side_effect=_resolve_sub_info,
         ),
     )
 
@@ -1458,19 +1518,39 @@ async def test_reasoning_effort_rewritten_variant_reverified_against_whitelist_p
     from src.llms.llm import LLM as LLMFactory
 
     monkeypatch.setattr(LLMFactory, "get_model_config", classmethod(lambda cls: fake_mc))
+    def _resolve_billing_and_provider(model_key: str) -> tuple[str, str]:
+        return ("oauth", catalog_entries[model_key]["provider"])
+
+    def _resolve_sub_info(
+        model_name: str,
+        *,
+        prefs: Any = None,
+        ignore_custom_models: bool = False,
+    ) -> tuple[str | None, str, str, bool]:
+        _ = (prefs, ignore_custom_models)
+        return (
+            catalog_entries[model_name]["provider"],
+            catalog_entries[model_name]["provider"],
+            catalog_entries[model_name]["model_id"],
+            False,
+        )
+
     monkeypatch.setattr(
         complete_mod,
         "resolve_model_billing_and_provider",
-        lambda m: ("oauth", catalog_entries[m]["provider"]),
+        create_autospec(
+            complete_mod.resolve_model_billing_and_provider,
+            instance=False,
+            side_effect=_resolve_billing_and_provider,
+        ),
     )
     monkeypatch.setattr(
         uf,
         "_resolve_model_subscription_info",
-        lambda m, **_kw: (
-            catalog_entries[m]["provider"],
-            catalog_entries[m]["provider"],
-            catalog_entries[m]["model_id"],
-            False,
+        create_autospec(
+            uf._resolve_model_subscription_info,
+            instance=False,
+            side_effect=_resolve_sub_info,
         ),
     )
 
@@ -1806,19 +1886,39 @@ async def test_internal_llm_complete_checks_original_journal_before_switching_mo
     from src.llms.llm import LLM as LLMFactory
 
     monkeypatch.setattr(LLMFactory, "get_model_config", classmethod(lambda cls: fake_mc))
+    def _resolve_billing_and_provider(model_key: str) -> tuple[str, str]:
+        return ("oauth", catalog_entries[model_key]["provider"])
+
+    def _resolve_sub_info(
+        model_name: str,
+        *,
+        prefs: Any = None,
+        ignore_custom_models: bool = False,
+    ) -> tuple[str | None, str, str, bool]:
+        _ = (prefs, ignore_custom_models)
+        return (
+            catalog_entries[model_name]["provider"],
+            catalog_entries[model_name]["provider"],
+            catalog_entries[model_name]["model_id"],
+            False,
+        )
+
     monkeypatch.setattr(
         complete_mod,
         "resolve_model_billing_and_provider",
-        lambda m: ("oauth", catalog_entries[m]["provider"]),
+        create_autospec(
+            complete_mod.resolve_model_billing_and_provider,
+            instance=False,
+            side_effect=_resolve_billing_and_provider,
+        ),
     )
     monkeypatch.setattr(
         uf,
         "_resolve_model_subscription_info",
-        lambda m, **_kw: (
-            catalog_entries[m]["provider"],
-            catalog_entries[m]["provider"],
-            catalog_entries[m]["model_id"],
-            False,
+        create_autospec(
+            uf._resolve_model_subscription_info,
+            instance=False,
+            side_effect=_resolve_sub_info,
         ),
     )
     from src.dalton import access_tiers
@@ -2631,3 +2731,524 @@ async def test_internal_llm_complete_dedups_across_fallback_models_and_switch_of
     assert [c["model"] for c in off_calls] == ["gemini-4-hydrogen-high-oauth"]
     assert "ignore_custom_models" not in off_calls[0]
     assert "skip_journal" not in off_calls[0]
+
+
+@pytest.mark.asyncio
+async def test_internal_llm_complete_cancel_before_and_after_upstream_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 Decision #5: Cancelling after claim_completion_journal but BEFORE an upstream
+    provider request is actually sent (during availability check or inside dalton_complete's
+    pre-send pricing/config resolution) must finalize the shared journal as retryable
+    'failed' (not 'pending' or 'indeterminate'), so the next identical request can re-claim
+    and run. Cancelling AFTER the upstream call is entered still marks 'indeterminate'."""
+    import asyncio
+
+    from src.dalton import access_tiers
+    from src.dalton.app import internal_llm_router
+    from src.dalton.llm import complete as complete_mod
+    from src.llms.llm import LLM as LLMFactory
+    from src.server.services.llm.service import LLMService
+
+    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
+    pool = ["gemini-4-hydrogen-high-oauth", "gpt-6.2-sol-oauth"]
+    monkeypatch.setattr(
+        dalton_settings_mod, "get_dalton_config", lambda: _make_dalton_config_with_pool(pool)
+    )
+    monkeypatch.setattr(
+        internal_llm_router, "get_allowed_host_oauth_models", lambda: frozenset(pool)
+    )
+    catalog_entries = {
+        "gemini-4-hydrogen-high-oauth": {
+            "provider": "antigravity-oauth",
+            "model_id": "gemini-4-hydrogen-high",
+        },
+        "gpt-6.2-sol-oauth": {"provider": "codex-oauth", "model_id": "gpt-6.2-sol"},
+    }
+    fake_mc = _make_fake_model_config(catalog_entries)
+    monkeypatch.setattr(LLMFactory, "get_model_config", classmethod(lambda cls: fake_mc))
+
+    def _resolve_billing(model_key: str) -> tuple[str, str]:
+        return ("oauth", catalog_entries[model_key]["provider"])
+
+    def _resolve_sub_info(
+        model_name: str,
+        *,
+        prefs: Any = None,
+        ignore_custom_models: bool = False,
+    ) -> tuple[str | None, str, str, bool]:
+        _ = (prefs, ignore_custom_models)
+        return (
+            catalog_entries[model_name]["provider"],
+            catalog_entries[model_name]["provider"],
+            catalog_entries[model_name]["model_id"],
+            False,
+        )
+
+    monkeypatch.setattr(
+        complete_mod,
+        "resolve_model_billing_and_provider",
+        create_autospec(
+            complete_mod.resolve_model_billing_and_provider,
+            instance=False,
+            side_effect=_resolve_billing,
+        ),
+    )
+    monkeypatch.setattr(
+        uf,
+        "_resolve_model_subscription_info",
+        create_autospec(
+            uf._resolve_model_subscription_info,
+            instance=False,
+            side_effect=_resolve_sub_info,
+        ),
+    )
+    monkeypatch.setattr(
+        access_tiers,
+        "get_primary_admin_user_id",
+        create_autospec(access_tiers.get_primary_admin_user_id, instance=False, return_value="admin-cancel"),
+    )
+
+    journal_store: dict[str, dict[str, Any]] = {}
+
+    async def _claim_in_mem(
+        *,
+        invocation_id: str,
+        user_id: str | None,
+        scope_ref: str,
+        purpose: str,
+        model_key: str,
+        provider: str | None,
+        billing_type: str | None,
+        request_hash: str,
+        stale_after_s: int = 900,
+        resend_indeterminate: bool = False,
+        resend_max_attempts: int | None = None,
+        stamp_credential_holder: bool = True,
+        conn: Any = None,
+    ) -> tuple[str, dict[str, Any]]:
+        _ = (stale_after_s, resend_indeterminate, resend_max_attempts, stamp_credential_holder, conn)
+        existing = journal_store.get(invocation_id)
+        if existing is None:
+            row = {
+                "invocation_id": invocation_id,
+                "user_id": user_id,
+                "scope_ref": scope_ref,
+                "purpose": purpose,
+                "model_key": model_key,
+                "provider": provider,
+                "billing_type": billing_type,
+                "request_hash": request_hash,
+                "state": "pending",
+                "attempt": 1,
+                "response": None,
+                "usage": {},
+                "notional_usd": "0",
+            }
+            journal_store[invocation_id] = row
+            return "claimed", dict(row)
+        state = existing["state"]
+        if state == "done":
+            return "done", dict(existing)
+        if state == "pending":
+            return "in_flight", dict(existing)
+        if state == "indeterminate":
+            return "indeterminate", dict(existing)
+        # state == "failed": re-claim cleanly with attempt + 1
+        existing["state"] = "pending"
+        existing["attempt"] = int(existing["attempt"]) + 1
+        return "claimed", dict(existing)
+
+    async def _done_in_mem(invocation_id: str, **kwargs: Any) -> dict[str, Any]:
+        row = journal_store[invocation_id]
+        row["state"] = "done"
+        row["response"] = kwargs.get("response")
+        if kwargs.get("model_key"):
+            row["model_key"] = kwargs["model_key"]
+        return dict(row)
+
+    async def _fail_in_mem(invocation_id: str, **kwargs: Any) -> dict[str, Any]:
+        row = journal_store[invocation_id]
+        row["state"] = kwargs.get("state", "failed")
+        row["error_kind"] = kwargs.get("error_kind")
+        return dict(row)
+
+    monkeypatch.setattr(
+        complete_mod,
+        "claim_journal_invocation",
+        create_autospec(complete_mod.claim_journal_invocation, instance=False, side_effect=_claim_in_mem),
+    )
+    monkeypatch.setattr(
+        complete_mod,
+        "complete_journal_done",
+        create_autospec(complete_mod.complete_journal_done, instance=False, side_effect=_done_in_mem),
+    )
+    monkeypatch.setattr(
+        complete_mod,
+        "complete_journal_failed",
+        create_autospec(complete_mod.complete_journal_failed, instance=False, side_effect=_fail_in_mem),
+    )
+    monkeypatch.setattr(
+        complete_mod,
+        "record_journal_replay",
+        create_autospec(complete_mod.record_journal_replay, instance=False, return_value=None),
+    )
+
+    # Case A: Cancel during inspect_subscription_availability (after claim, before dalton_complete)
+    req_a = internal_llm_router.InternalLLMCompleteRequest(
+        model="gemini-4-hydrogen-high-oauth",
+        user_prompt="cancel before avail",
+        purpose="r3_cancel_test_a",
+    )
+
+    async def _cancel_on_avail(
+        user_id: str,
+        model_name: str,
+        *,
+        prefs: Any = None,
+        ignore_custom_models: bool = False,
+        include_any_cooldown: bool = False,
+    ) -> uf.SubscriptionAvailability:
+        _ = (user_id, model_name, prefs, ignore_custom_models, include_any_cooldown)
+        raise asyncio.CancelledError()
+
+    orig_inspect_avail = uf.inspect_subscription_availability
+    monkeypatch.setattr(
+        uf,
+        "inspect_subscription_availability",
+        create_autospec(orig_inspect_avail, instance=False, side_effect=_cancel_on_avail),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await internal_llm_router.internal_llm_complete(req_a)
+
+    assert len(journal_store) == 1
+    row_a = next(iter(journal_store.values()))
+    assert row_a["state"] == "failed"
+    assert row_a["error_kind"] == "cancelled"
+
+    # Next identical request re-claims (attempt=2) and succeeds!
+    async def _avail_ok(
+        user_id: str,
+        model_name: str,
+        *,
+        prefs: Any = None,
+        ignore_custom_models: bool = False,
+        include_any_cooldown: bool = False,
+    ) -> uf.SubscriptionAvailability:
+        _ = (user_id, prefs, ignore_custom_models, include_any_cooldown)
+        return uf.SubscriptionAvailability(
+            available=True,
+            provider=catalog_entries[model_name]["provider"],
+            model_name=model_name,
+        )
+
+    monkeypatch.setattr(
+        uf,
+        "inspect_subscription_availability",
+        create_autospec(orig_inspect_avail, instance=False, side_effect=_avail_ok),
+    )
+
+    fake_llm_service = create_autospec(LLMService, instance=True)
+    fake_llm_service.complete.return_value = ("recovered-after-cancel", {"input_tokens": 10, "output_tokens": 5})
+
+    from ptc_agent import config as ptc_cfg_mod
+    from src.server.services.llm import service as llm_svc_mod
+
+    monkeypatch.setattr(
+        ptc_cfg_mod,
+        "load_from_files",
+        create_autospec(ptc_cfg_mod.load_from_files, instance=False, return_value={}),
+    )
+    monkeypatch.setattr(llm_svc_mod, "LLMService", lambda **kw: fake_llm_service)
+
+    retry_a = await internal_llm_router.internal_llm_complete(req_a)
+    assert retry_a.ok is True
+    assert retry_a.text == "recovered-after-cancel"
+    assert row_a["state"] == "done"
+    assert row_a["attempt"] == 2
+
+    # Case B: Cancel INSIDE real dalton_complete during _resolve_model_pricing_identity (pre-send!)
+    req_b = internal_llm_router.InternalLLMCompleteRequest(
+        model="gemini-4-hydrogen-high-oauth",
+        user_prompt="cancel during pricing resolution",
+        purpose="r3_cancel_test_b",
+    )
+    orig_pricing_resolver = complete_mod._resolve_model_pricing_identity
+    pricing_calls = 0
+
+    async def _pricing_cancel_second_call(
+        model_key: str,
+        *,
+        user_id: str | None,
+        ignore_custom_models: bool = False,
+    ) -> tuple[str, str, str | None, str | None]:
+        nonlocal pricing_calls
+        pricing_calls += 1
+        # 1st call is inside claim_completion_journal; 2nd call is inside dalton_complete before send
+        if pricing_calls == 2:
+            raise asyncio.CancelledError()
+        return ("oauth", catalog_entries[model_key]["provider"], catalog_entries[model_key]["model_id"], catalog_entries[model_key]["provider"])
+
+    monkeypatch.setattr(
+        complete_mod,
+        "_resolve_model_pricing_identity",
+        create_autospec(orig_pricing_resolver, instance=False, side_effect=_pricing_cancel_second_call),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await internal_llm_router.internal_llm_complete(req_b)
+
+    row_b = [r for r in journal_store.values() if r["purpose"] == "r3_cancel_test_b"][0]
+    assert row_b["state"] == "failed"
+    assert row_b["error_kind"] == "cancelled"
+
+    # Retry succeeds cleanly on attempt=2
+    retry_b = await internal_llm_router.internal_llm_complete(req_b)
+    assert retry_b.ok is True
+    assert row_b["state"] == "done"
+    assert row_b["attempt"] == 2
+
+    # Case C: Cancel AFTER upstream provider call is entered -> must mark 'indeterminate'
+    req_c = internal_llm_router.InternalLLMCompleteRequest(
+        model="gemini-4-hydrogen-high-oauth",
+        user_prompt="cancel mid upstream request",
+        purpose="r3_cancel_test_c",
+    )
+    fake_llm_service_cancel = create_autospec(LLMService, instance=True)
+    fake_llm_service_cancel.complete.side_effect = asyncio.CancelledError()
+    monkeypatch.setattr(llm_svc_mod, "LLMService", lambda **kw: fake_llm_service_cancel)
+
+    with pytest.raises(asyncio.CancelledError):
+        await internal_llm_router.internal_llm_complete(req_c)
+
+    row_c = [r for r in journal_store.values() if r["purpose"] == "r3_cancel_test_c"][0]
+    assert row_c["state"] == "indeterminate"
+    assert row_c["error_kind"] == "cancelled"
+
+    # Next identical request returns indeterminate without calling provider again
+    fake_llm_service_cancel.complete.reset_mock()
+    retry_c = await internal_llm_router.internal_llm_complete(req_c)
+    assert retry_c.ok is False
+    assert retry_c.status == "indeterminate"
+    assert fake_llm_service_cancel.complete.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_internal_llm_complete_enforces_cash_budget_and_records_per_call_details(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 Codex Medium #4 & #5:
+    - Cash model in internal_llm.allowed_models with unattended fallback ON still enforces
+      _check_cash_budget_admission even though dalton_complete runs with skip_journal=True.
+    - Primary quota failure followed by fallback success passes per-upstream-call call_records
+      (distinct model_key, outcome, occurred_at) to complete_journal_done."""
+    from src.dalton import access_tiers
+    from src.dalton.app import internal_llm_router
+    from src.dalton.llm import complete as complete_mod
+    from src.llms.llm import LLM as LLMFactory
+    from src.server.services.llm.service import LLMService
+    from ptc_agent import config as ptc_cfg_mod
+    from src.server.services.llm import service as llm_svc_mod
+
+    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
+    pool = ["cash-payg-model", "gemini-4-hydrogen-high-oauth", "gpt-6.2-sol-oauth"]
+    monkeypatch.setattr(
+        dalton_settings_mod, "get_dalton_config", lambda: _make_dalton_config_with_pool(pool)
+    )
+    monkeypatch.setattr(
+        internal_llm_router, "get_allowed_host_oauth_models", lambda: frozenset(pool)
+    )
+    catalog_entries = {
+        "cash-payg-model": {"provider": "openai", "model_id": "gpt-4o", "billing": "platform"},
+        "gemini-4-hydrogen-high-oauth": {
+            "provider": "antigravity-oauth",
+            "model_id": "gemini-4-hydrogen-high",
+            "billing": "oauth",
+        },
+        "gpt-6.2-sol-oauth": {
+            "provider": "codex-oauth",
+            "model_id": "gpt-6.2-sol",
+            "billing": "oauth",
+        },
+    }
+    fake_mc = _make_fake_model_config(catalog_entries)
+    monkeypatch.setattr(LLMFactory, "get_model_config", classmethod(lambda cls: fake_mc))
+
+    def _resolve_billing(model_key: str) -> tuple[str, str]:
+        e = catalog_entries[model_key]
+        return (e["billing"], e["provider"])
+
+    async def _resolve_pricing(
+        model_key: str,
+        *,
+        user_id: str | None,
+        ignore_custom_models: bool = False,
+    ) -> tuple[str, str, str | None, str | None]:
+        _ = (user_id, ignore_custom_models)
+        e = catalog_entries[model_key]
+        return (e["billing"], e["provider"], e["model_id"], e["provider"])
+
+    def _resolve_sub_info(
+        model_name: str,
+        *,
+        prefs: Any = None,
+        ignore_custom_models: bool = False,
+    ) -> tuple[str | None, str, str, bool]:
+        _ = (prefs, ignore_custom_models)
+        e = catalog_entries[model_name]
+        sub_id = e["provider"] if e["billing"] == "oauth" else None
+        return (sub_id, e["provider"], e["model_id"], False)
+
+    monkeypatch.setattr(
+        complete_mod,
+        "resolve_model_billing_and_provider",
+        create_autospec(
+            complete_mod.resolve_model_billing_and_provider,
+            instance=False,
+            side_effect=_resolve_billing,
+        ),
+    )
+    monkeypatch.setattr(
+        complete_mod,
+        "_resolve_model_pricing_identity",
+        create_autospec(
+            complete_mod._resolve_model_pricing_identity,
+            instance=False,
+            side_effect=_resolve_pricing,
+        ),
+    )
+    monkeypatch.setattr(
+        uf,
+        "_resolve_model_subscription_info",
+        create_autospec(
+            uf._resolve_model_subscription_info,
+            instance=False,
+            side_effect=_resolve_sub_info,
+        ),
+    )
+    monkeypatch.setattr(
+        access_tiers,
+        "get_primary_admin_user_id",
+        create_autospec(access_tiers.get_primary_admin_user_id, instance=False, return_value="admin-budget"),
+    )
+
+    done_records: list[dict[str, Any]] = []
+    fail_records: list[dict[str, Any]] = []
+
+    async def _claim_stub(**kwargs: Any) -> tuple[str, dict[str, Any]]:
+        return (
+            "claimed",
+            {
+                "invocation_id": kwargs["invocation_id"],
+                "model_key": kwargs["model_key"],
+                "provider": kwargs["provider"],
+                "billing_type": kwargs["billing_type"],
+                "state": "pending",
+                "attempt": 1,
+                "usage": {},
+            },
+        )
+
+    async def _done_stub(invocation_id: str, **kwargs: Any) -> dict[str, Any]:
+        done_records.append({"invocation_id": invocation_id, **kwargs})
+        return {"invocation_id": invocation_id, "state": "done"}
+
+    async def _fail_stub(invocation_id: str, **kwargs: Any) -> dict[str, Any]:
+        fail_records.append({"invocation_id": invocation_id, **kwargs})
+        return {"invocation_id": invocation_id, "state": kwargs.get("state", "failed")}
+
+    monkeypatch.setattr(
+        complete_mod,
+        "claim_journal_invocation",
+        create_autospec(complete_mod.claim_journal_invocation, instance=False, side_effect=_claim_stub),
+    )
+    monkeypatch.setattr(
+        complete_mod,
+        "complete_journal_done",
+        create_autospec(complete_mod.complete_journal_done, instance=False, side_effect=_done_stub),
+    )
+    monkeypatch.setattr(
+        complete_mod,
+        "complete_journal_failed",
+        create_autospec(complete_mod.complete_journal_failed, instance=False, side_effect=_fail_stub),
+    )
+
+    async def _avail_all_ok(
+        user_id: str,
+        model_name: str,
+        *,
+        prefs: Any = None,
+        ignore_custom_models: bool = False,
+        include_any_cooldown: bool = False,
+    ) -> uf.SubscriptionAvailability:
+        _ = (user_id, prefs, ignore_custom_models, include_any_cooldown)
+        return uf.SubscriptionAvailability(
+            available=True,
+            provider=catalog_entries[model_name]["provider"],
+            model_name=model_name,
+        )
+
+    monkeypatch.setattr(
+        uf,
+        "inspect_subscription_availability",
+        create_autospec(uf.inspect_subscription_availability, instance=False, side_effect=_avail_all_ok),
+    )
+
+    budget_mock = create_autospec(
+        complete_mod._check_cash_budget_admission,
+        instance=False,
+        return_value=(False, "budget_exhausted", "今日现金额度已用完"),
+    )
+    monkeypatch.setattr(complete_mod, "_check_cash_budget_admission", budget_mock)
+
+    provider_llm = create_autospec(LLMService, instance=True)
+    monkeypatch.setattr(
+        ptc_cfg_mod,
+        "load_from_files",
+        create_autospec(ptc_cfg_mod.load_from_files, instance=False, return_value={}),
+    )
+    monkeypatch.setattr(llm_svc_mod, "LLMService", lambda **kw: provider_llm)
+
+    # Part A: Pay-as-you-go cash model is gated by _check_cash_budget_admission despite skip_journal=True
+    req_cash = internal_llm_router.InternalLLMCompleteRequest(
+        model="cash-payg-model",
+        user_prompt="cash prompt",
+        purpose="r3_cash_budget",
+    )
+    resp_cash = await internal_llm_router.internal_llm_complete(req_cash)
+    assert resp_cash.ok is False
+    assert resp_cash.status == "budget_exhausted"
+    assert budget_mock.call_count == 1
+    assert provider_llm.complete.call_count == 0
+    assert len(fail_records) == 1
+    assert fail_records[0]["state"] == "failed"
+
+    # Part B: Primary quota/auth failure + fallback success records BOTH upstream calls in call_records
+    from src.server.services.oauth_health import OAuthReauthRequired
+
+    async def _llm_primary_fail_then_fallback(**kwargs: Any) -> tuple[str, dict[str, Any]]:
+        if kwargs.get("request_model") == "gemini-4-hydrogen-high-oauth":
+            raise OAuthReauthRequired("antigravity-oauth", "token expired")
+        return ("fallback-ok", {"input_tokens": 120, "output_tokens": 40})
+
+    provider_llm.complete.side_effect = _llm_primary_fail_then_fallback
+    req_fb = internal_llm_router.InternalLLMCompleteRequest(
+        model="gemini-4-hydrogen-high-oauth",
+        user_prompt="fallback call records test",
+        purpose="r3_call_records",
+    )
+    resp_fb = await internal_llm_router.internal_llm_complete(req_fb)
+    assert resp_fb.ok is True
+    assert resp_fb.model == "gpt-6.2-sol-oauth"
+    assert len(done_records) == 1
+    recs = done_records[0].get("call_records")
+    assert isinstance(recs, list) and len(recs) == 2
+    assert recs[0]["call_seq"] == 1
+    assert recs[0]["model_key"] == "gemini-4-hydrogen-high-oauth"
+    assert recs[0]["outcome"] in ("failed", "indeterminate")
+    assert recs[0]["occurred_at"] is not None
+    assert recs[1]["call_seq"] == 2
+    assert recs[1]["model_key"] == "gpt-6.2-sol-oauth"
+    assert recs[1]["outcome"] == "done"
+    assert recs[1]["occurred_at"] is not None
+    assert recs[1]["occurred_at"] >= recs[0]["occurred_at"]
+    assert done_records[0]["model_key"] == "gpt-6.2-sol-oauth"

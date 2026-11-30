@@ -89,6 +89,21 @@ export interface PendingAutomationFinalizeRecord {
 
 const MAX_PENDING_FINALIZE_RETRIES = 3;
 const PENDING_FINALIZE_RETRY_DELAYS_MS = [1_500, 5_000, 15_000] as const;
+const PERIODIC_DB_RECOVERY_FORCE_SEAL_MIN_AGE_MS = 60_000;
+
+function isRecentTimestamp(
+  iso: string | null | undefined,
+  thresholdMs: number,
+): boolean {
+  if (typeof iso !== "string" || !iso.trim()) {
+    return false;
+  }
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) {
+    return false;
+  }
+  return Date.now() - parsed < thresholdMs;
+}
 
 function isTransientFinishBackendError(err: unknown): boolean {
   if (isLeaseSafetyMarginPauseError(err) || isStaleGatewayEpochError(err)) {
@@ -122,6 +137,23 @@ export class AgentRoutesHandler {
    * Distinguishes Shape A (claim & execute) from Shape B (concurrent caller sees mid-post rows).
    */
   readonly activeFinishExecutors = new Set<string>();
+  private readonly finishExecutorOwners = new Map<string, symbol>();
+
+  private tryAcquireFinishExecutor(executionId: string, owner: symbol): boolean {
+    if (this.activeFinishExecutors.has(executionId)) {
+      return false;
+    }
+    this.activeFinishExecutors.add(executionId);
+    this.finishExecutorOwners.set(executionId, owner);
+    return true;
+  }
+
+  private releaseFinishExecutor(executionId: string, owner: symbol): void {
+    if (this.finishExecutorOwners.get(executionId) === owner) {
+      this.finishExecutorOwners.delete(executionId);
+      this.activeFinishExecutors.delete(executionId);
+    }
+  }
 
   /**
    * Process-local pending `:charts` I-7 receipts whose platform send succeeded
@@ -270,16 +302,20 @@ export class AgentRoutesHandler {
    */
   async retryPendingFinalization(
     executionId: string,
-    options?: { scheduleAutoRetry?: boolean },
+    options?: {
+      scheduleAutoRetry?: boolean;
+      callerHoldsExecutionLock?: boolean;
+    },
   ): Promise<boolean> {
     const rec = this.pendingFinalizations.get(executionId);
     if (!rec) {
       return true;
     }
-    if (this.activeFinishExecutors.has(executionId)) {
+    const acquiredHere = !options?.callerHoldsExecutionLock;
+    const lockOwner = Symbol("retry-finalize");
+    if (acquiredHere && !this.tryAcquireFinishExecutor(executionId, lockOwner)) {
       return false;
     }
-    this.activeFinishExecutors.add(executionId);
     try {
       const finalized = await this.backend.finishAutomationRun(
         rec.executionId,
@@ -318,12 +354,15 @@ export class AgentRoutesHandler {
       }
       throw err;
     } finally {
-      this.activeFinishExecutors.delete(executionId);
+      if (acquiredHere) {
+        this.releaseFinishExecutor(executionId, lockOwner);
+      }
     }
   }
 
   async flushPendingFinalizations(options?: {
     fromPeriodicSweeper?: boolean;
+    recoveryRetryDelayMs?: number;
   }): Promise<number> {
     if (this.disposed) {
       return 0;
@@ -338,10 +377,12 @@ export class AgentRoutesHandler {
       if (!rec) {
         continue;
       }
-      if (options?.fromPeriodicSweeper && rec.failureNoticeEnabled === false) {
-        continue;
-      }
-      if (typeof rec.notBefore === "number" && rec.notBefore > now) {
+      if (
+        options?.fromPeriodicSweeper &&
+        rec.attempts <= MAX_PENDING_FINALIZE_RETRIES &&
+        typeof rec.notBefore === "number" &&
+        rec.notBefore > now
+      ) {
         continue;
       }
       if (this.activeFinishExecutors.has(executionId)) {
@@ -392,7 +433,7 @@ export class AgentRoutesHandler {
             continue;
           }
           try {
-            await this.executeAutomationRunFinish({
+            const outcome = await this.executeAutomationRunFinishInternal({
               executionId: canonicalId,
               userId: autoRun.user_id,
               threadId: autoRun.thread_id,
@@ -409,9 +450,12 @@ export class AgentRoutesHandler {
               failureNoticeEnabled:
                 autoRun.failure_notice_enabled ??
                 dbFinishing.failure_notice_enabled,
+              recoveryRetryDelayMs: options?.recoveryRetryDelayMs,
+              fromPeriodicSweeper: options?.fromPeriodicSweeper === true,
+              updatedAt: autoRun.updated_at ?? null,
               targets: autoRun.targets ?? [],
             });
-            if (!this.pendingFinalizations.has(canonicalId)) {
+            if (outcome.settled && !this.pendingFinalizations.has(canonicalId)) {
               settled += 1;
             }
           } catch (err) {
@@ -1213,8 +1257,18 @@ export class AgentRoutesHandler {
     // BW2: Acquire in-process execution ownership synchronously BEFORE the first `await`
     // (I-8 `finishAutomationRun`) so two concurrent `/finish` calls cannot both pass the
     // active check before I-8 returns.
+    const lockOwner = Symbol("http-finish");
+    if (!this.tryAcquireFinishExecutor(lockExecutionId, lockOwner)) {
+      return {
+        status: 503,
+        data: {
+          detail:
+            "Another finish request is already delivering this automation run; retry finish to settle.",
+          retryable: true,
+        },
+      };
+    }
     const heldLockIds = new Set<string>([lockExecutionId]);
-    this.activeFinishExecutors.add(lockExecutionId);
     try {
       let claimed: Awaited<ReturnType<BackendClient["finishAutomationRun"]>>;
       try {
@@ -1272,7 +1326,7 @@ export class AgentRoutesHandler {
       const resolvedExecutionId =
         claimed.data.execution_id?.trim() || lockExecutionId;
       if (!heldLockIds.has(resolvedExecutionId)) {
-        if (this.activeFinishExecutors.has(resolvedExecutionId)) {
+        if (!this.tryAcquireFinishExecutor(resolvedExecutionId, lockOwner)) {
           return {
             status: 503,
             data: {
@@ -1291,7 +1345,6 @@ export class AgentRoutesHandler {
           };
         }
         heldLockIds.add(resolvedExecutionId);
-        this.activeFinishExecutors.add(resolvedExecutionId);
       }
 
       // Shape A: execute finish deliveries and finalize in DB
@@ -1347,14 +1400,14 @@ export class AgentRoutesHandler {
       return { status: 200, data: { targets: detailed.targets } };
     } finally {
       for (const id of heldLockIds) {
-        this.activeFinishExecutors.delete(id);
+        this.releaseFinishExecutor(id, lockOwner);
       }
     }
   }
 
   /**
    * Shared executor for Shape A of `POST /agent/automation-runs/{execution_id}/finish`
-   * and startup recovery of `dalton_channel_automation_runs` in `status == 'finishing'` (§5.2 Step 2.4).
+   * and startup/periodic recovery of `dalton_channel_automation_runs` in `status == 'finishing'` (§5.2 Step 2.4).
    */
   async executeAutomationRunFinish(params: {
     executionId: string;
@@ -1370,55 +1423,160 @@ export class AgentRoutesHandler {
     strictDeliverableTextEnabled?: boolean;
     failureNoticeEnabled?: boolean;
     recoveryRetryDelayMs?: number;
+    fromPeriodicSweeper?: boolean;
+    updatedAt?: string | null;
     targets: AutomationRunTargetRecord[];
   }): Promise<AgentAutomationRunFinishTargetRow[]> {
+    const res = await this.executeAutomationRunFinishInternal(params);
+    return res.targets;
+  }
+
+  private async executeAutomationRunFinishInternal(params: {
+    executionId: string;
+    userId: string;
+    threadId: string | null;
+    runId?: string | null;
+    initialSnapshots?: ChartSnapshotItem[];
+    outboundBlocked?: boolean;
+    hasPersonalIntegrationData?: boolean;
+    automationName: string;
+    finishStatus: AgentAutomationRunFinishRequest["status"];
+    finalText: string | null;
+    strictDeliverableTextEnabled?: boolean;
+    failureNoticeEnabled?: boolean;
+    recoveryRetryDelayMs?: number;
+    fromPeriodicSweeper?: boolean;
+    updatedAt?: string | null;
+    targets: AutomationRunTargetRecord[];
+  }): Promise<{
+    targets: AgentAutomationRunFinishTargetRow[];
+    settled: boolean;
+  }> {
     const canonicalId = this.canonicalAutomationExecutionId(params.executionId);
-    if (this.activeFinishExecutors.has(canonicalId)) {
-      return params.targets.map((t) => ({
-        entry: t.entry,
-        address: t.address ?? null,
-        name: t.name ?? null,
-        reached: Boolean(t.reached),
-        via: t.via ?? null,
-        error: t.error ?? (t.ok === false ? (t.message ?? "Target could not be resolved.") : null),
-      }));
+    const lockOwner = Symbol(
+      params.fromPeriodicSweeper ? "periodic-recovery-finish" : "startup-recovery-finish",
+    );
+    if (!this.tryAcquireFinishExecutor(canonicalId, lockOwner)) {
+      return {
+        targets: params.targets.map((t) => ({
+          entry: t.entry,
+          address: t.address ?? null,
+          name: t.name ?? null,
+          reached: Boolean(t.reached),
+          via: t.via ?? null,
+          error:
+            t.error ??
+            (t.ok === false ? (t.message ?? "Target could not be resolved.") : null),
+        })),
+        settled: false,
+      };
     }
-    let detailed = await this.executeAutomationRunFinishDetailed({
-      ...params,
-      executionId: canonicalId,
-      failureNoticeEnabled: params.failureNoticeEnabled === true,
-      isRecovery: true,
-      forceSealNoticeFailure: false,
-    });
-    if (detailed.noticeRetryable && !detailed.replayPending && !detailed.chartsInFlight) {
-      const delayMs =
-        typeof params.recoveryRetryDelayMs === "number" && params.recoveryRetryDelayMs >= 0
-          ? params.recoveryRetryDelayMs
-          : 500;
-      if (delayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+
+    try {
+      let detailed = await this.executeAutomationRunFinishDetailed(
+        {
+          ...params,
+          executionId: canonicalId,
+          failureNoticeEnabled: params.failureNoticeEnabled === true,
+          isRecovery: true,
+          forceSealNoticeFailure: false,
+        },
+        { callerHoldsExecutionLock: true },
+      );
+
+      if (detailed.noticeRetryable && !detailed.replayPending && !detailed.chartsInFlight) {
+        // Periodic DB recovery must not force-seal a freshly entered `finishing` run while
+        // the backend is still in its normal retry window; only force-seal once stale.
+        const allowForceSeal =
+          !params.fromPeriodicSweeper ||
+          !isRecentTimestamp(params.updatedAt, PERIODIC_DB_RECOVERY_FORCE_SEAL_MIN_AGE_MS);
+        if (!allowForceSeal) {
+          return { targets: detailed.targets, settled: false };
+        }
+
+        const delayMs =
+          typeof params.recoveryRetryDelayMs === "number" && params.recoveryRetryDelayMs >= 0
+            ? params.recoveryRetryDelayMs
+            : 500;
+        if (delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+        if (this.disposed) {
+          return { targets: detailed.targets, settled: false };
+        }
+
+        let refreshedTargets = params.targets;
+        if (typeof this.backend.listFinishingAutomationRuns === "function") {
+          let dbRecheck: Awaited<
+            ReturnType<NonNullable<BackendClient["listFinishingAutomationRuns"]>>
+          >;
+          try {
+            dbRecheck = await this.backend.listFinishingAutomationRuns();
+          } catch (err) {
+            if (isStaleGatewayEpochError(err)) {
+              throw err;
+            }
+            // Transient DB recheck failure: leave unsealed for the next recovery pass.
+            return { targets: detailed.targets, settled: false };
+          }
+          if (params.fromPeriodicSweeper && dbRecheck.failure_notice_enabled !== true) {
+            return { targets: detailed.targets, settled: false };
+          }
+          const matchingRow = (dbRecheck.automation_runs ?? []).find(
+            (row) =>
+              this.canonicalAutomationExecutionId(row.execution_id) === canonicalId &&
+              row.status === "finishing",
+          );
+          if (!matchingRow) {
+            // Already finished or removed in DB; do not re-deliver or force-seal.
+            this.clearPendingFinalization(canonicalId);
+            return { targets: detailed.targets, settled: true };
+          }
+          if (Array.isArray(matchingRow.targets)) {
+            refreshedTargets = matchingRow.targets;
+          }
+        }
+
+        detailed = await this.executeAutomationRunFinishDetailed(
+          {
+            ...params,
+            executionId: canonicalId,
+            targets: refreshedTargets,
+            failureNoticeEnabled: params.failureNoticeEnabled === true,
+            isRecovery: true,
+            forceSealNoticeFailure: true,
+          },
+          { callerHoldsExecutionLock: true },
+        );
       }
-      detailed = await this.executeAutomationRunFinishDetailed({
-        ...params,
-        executionId: canonicalId,
-        failureNoticeEnabled: params.failureNoticeEnabled === true,
-        isRecovery: true,
-        forceSealNoticeFailure: true,
-      });
-    }
-    if (detailed.finalizeRetryable) {
-      const delayMs =
-        typeof params.recoveryRetryDelayMs === "number" && params.recoveryRetryDelayMs >= 0
-          ? params.recoveryRetryDelayMs
-          : 500;
-      if (delayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+
+      if (detailed.finalizeRetryable) {
+        const delayMs =
+          typeof params.recoveryRetryDelayMs === "number" && params.recoveryRetryDelayMs >= 0
+            ? params.recoveryRetryDelayMs
+            : 500;
+        if (delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+        if (!this.disposed) {
+          const retried = await this.retryPendingFinalization(canonicalId, {
+            scheduleAutoRetry: !params.fromPeriodicSweeper,
+            callerHoldsExecutionLock: true,
+          });
+          return { targets: detailed.targets, settled: retried };
+        }
+        return { targets: detailed.targets, settled: false };
       }
-      await this.retryPendingFinalization(canonicalId, {
-        scheduleAutoRetry: false,
-      });
+
+      const settled =
+        !detailed.replayPending &&
+        !detailed.chartsInFlight &&
+        !detailed.noticeRetryable &&
+        !detailed.finalizeRetryable;
+      return { targets: detailed.targets, settled };
+    } finally {
+      this.releaseFinishExecutor(canonicalId, lockOwner);
     }
-    return detailed.targets;
   }
 
   private async executeAutomationRunFinishDetailed(
@@ -1460,8 +1618,26 @@ export class AgentRoutesHandler {
     } = params;
 
     const acquiredHere = !opts?.callerHoldsExecutionLock;
-    if (acquiredHere) {
-      this.activeFinishExecutors.add(executionId);
+    const lockOwner = Symbol("detail-finish");
+    if (acquiredHere && !this.tryAcquireFinishExecutor(executionId, lockOwner)) {
+      return {
+        targets: targets.map((t) => ({
+          entry: t.entry,
+          address: t.address ?? null,
+          name: t.name ?? null,
+          reached: Boolean(t.reached),
+          via: t.via ?? null,
+          error:
+            t.error ??
+            (t.ok === false ? (t.message ?? "Target could not be resolved.") : null),
+        })),
+        replayPending: false,
+        chartsInFlight: false,
+        noticeRetryable: true,
+        finalizeRetryable: false,
+        replayRetryable: false,
+        replayHttpStatus: null,
+      };
     }
     try {
       const results: AutomationRunTargetRecord[] = [];
@@ -1934,7 +2110,7 @@ export class AgentRoutesHandler {
       };
     } finally {
       if (acquiredHere) {
-        this.activeFinishExecutors.delete(executionId);
+        this.releaseFinishExecutor(executionId, lockOwner);
       }
     }
   }

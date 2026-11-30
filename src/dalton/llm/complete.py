@@ -748,6 +748,7 @@ def _build_attempt_call_records(
         out.append(
             {
                 "call_seq": idx,
+                "model_key": effective_model,
                 "provider": rec_pprov,
                 "billing_type": rec_btype,
                 "outcome": row_outcome,
@@ -774,6 +775,7 @@ def _build_attempt_call_records(
             [
                 {
                     "call_seq": 1,
+                    "model_key": effective_model,
                     "outcome": fallback_outcome,
                     "error_kind": fallback_error_kind,
                     "usage": dict(fallback_usage) if isinstance(fallback_usage, dict) else fallback_usage,
@@ -1484,6 +1486,8 @@ async def finalize_claimed_completion_journal(
     accumulated_usage: dict[str, Any] | None = None,
     total_cash_usd: Decimal | None = None,
     total_notional_usd: Decimal | None = None,
+    call_records: list[dict[str, Any]] | None = None,
+    unknown_usage_calls: int | None = None,
     persist_raw: bool = True,
     persist_response: bool = True,
 ) -> DaltonCompleteResult | None:
@@ -1542,6 +1546,22 @@ async def finalize_claimed_completion_journal(
         extra_done_kwargs: dict[str, Any] = {}
         if merged_prior or claimed.attempt > 1:
             extra_done_kwargs["attempt_usage"] = usage_dict
+        eff_done_unknown = (
+            max(0, int(unknown_usage_calls))
+            if unknown_usage_calls is not None
+            else sum(
+                max(0, int(r.get("unknown_usage_calls") or 0))
+                for r in (call_records or [])
+                if isinstance(r, dict)
+            )
+        )
+        if eff_done_unknown > 0:
+            extra_done_kwargs["unknown_usage_calls"] = eff_done_unknown
+        if call_records:
+            extra_done_kwargs["call_records"] = call_records
+            first_occ = call_records[0].get("occurred_at")
+            if first_occ is not None:
+                extra_done_kwargs["occurred_at"] = first_occ
         try:
             await complete_journal_done(
                 claimed.invocation_id,
@@ -1564,6 +1584,12 @@ async def finalize_claimed_completion_journal(
                 journal_exc,
             )
             try:
+                post_err_kwargs: dict[str, Any] = {}
+                if call_records:
+                    post_err_kwargs["call_records"] = call_records
+                    first_occ = call_records[0].get("occurred_at")
+                    if first_occ is not None:
+                        post_err_kwargs["occurred_at"] = first_occ
                 await complete_journal_failed(
                     claimed.invocation_id,
                     attempt=claimed.attempt,
@@ -1576,6 +1602,7 @@ async def finalize_claimed_completion_journal(
                     model_key=eff_model,
                     provider=eff_provider,
                     billing_type=eff_billing,
+                    **post_err_kwargs,
                 )
             except Exception as fail_exc:
                 logger.error(
@@ -1634,6 +1661,23 @@ async def finalize_claimed_completion_journal(
     extra_fail_kwargs: dict[str, Any] = {}
     if merged_prior_fail or (claimed.attempt > 1 and journal_fail_usage is not None):
         extra_fail_kwargs["attempt_usage"] = usage_dict
+    eff_fail_unknown = (
+        max(0, int(unknown_usage_calls))
+        if unknown_usage_calls is not None
+        else sum(
+            max(0, int(r.get("unknown_usage_calls") or 0))
+            for r in (call_records or [])
+            if isinstance(r, dict)
+        )
+    )
+    if unknown_usage_calls is not None or call_records:
+        extra_fail_kwargs["unknown_usage_calls"] = eff_fail_unknown
+        extra_fail_kwargs["usage_known"] = eff_fail_unknown == 0
+    if call_records:
+        extra_fail_kwargs["call_records"] = call_records
+        first_occ = call_records[0].get("occurred_at")
+        if first_occ is not None:
+            extra_fail_kwargs["occurred_at"] = first_occ
     try:
         coro = complete_journal_failed(
             claimed.invocation_id,
@@ -1693,6 +1737,8 @@ async def dalton_complete(
     persist_raw: bool = True,
     persist_response: bool = True,
     skip_journal: bool = False,
+    enforce_cash_budget: bool | None = None,
+    journal_trace: dict[str, Any] | None = None,
     deadline: float | None = None,
 ) -> DaltonCompleteResult:
     """Execute a server-side one-shot LLM call with budget gating and Postgres journal idempotency (G1.3, P0N.7).
@@ -1745,6 +1791,8 @@ async def dalton_complete(
             persist_raw=persist_raw,
             persist_response=persist_response,
             skip_journal=skip_journal,
+            enforce_cash_budget=enforce_cash_budget,
+            journal_trace=journal_trace,
             deadline=deadline,
         )
 
@@ -1778,8 +1826,14 @@ async def _dalton_complete_impl(
     persist_raw: bool = True,
     persist_response: bool = True,
     skip_journal: bool = False,
+    enforce_cash_budget: bool | None = None,
+    journal_trace: dict[str, Any] | None = None,
     deadline: float | None = None,
 ) -> DaltonCompleteResult:
+    if journal_trace is not None:
+        journal_trace["handled"] = True
+        journal_trace["provider_call_entered"] = False
+        journal_trace.setdefault("call_records", [])
     effective_model = (model or request_model or "").strip()
     if not effective_model:
         try:
@@ -1966,7 +2020,10 @@ async def _dalton_complete_impl(
         )
         == "subscription"
     )
-    if not is_subscription_call and not skip_journal:
+    should_check_cash_budget = (
+        (not skip_journal) if enforce_cash_budget is None else bool(enforce_cash_budget)
+    )
+    if not is_subscription_call and should_check_cash_budget:
         try:
             admitted, err_kind, err_msg = await _check_cash_budget_admission(
                 eff_user_id,
@@ -2126,6 +2183,8 @@ async def _dalton_complete_impl(
 
         attempt_started_at = _utc_now()
         llm_call_entered = True
+        if journal_trace is not None:
+            journal_trace["provider_call_entered"] = True
         with collect_api_call_usage(is_unbilled_error=_is_unbilled_provider_error) as collected_usages:
             raw_result = await asyncio.wait_for(
                 llm_service.complete(
@@ -2253,6 +2312,24 @@ async def _dalton_complete_impl(
                 **extra_done_kwargs,
             )
 
+        if journal_trace is not None:
+            journal_trace["call_records"] = done_call_records or [
+                {
+                    "call_seq": 1,
+                    "model_key": effective_model,
+                    "provider": provider,
+                    "billing_type": billing_type,
+                    "outcome": "done",
+                    "error_kind": None,
+                    "usage": dict(usage_dict),
+                    "cash_usd": cash_dec,
+                    "notional_usd": notional_dec,
+                    "usage_known": attempt_unknown_calls == 0,
+                    "unknown_usage_calls": attempt_unknown_calls,
+                    "occurred_at": attempt_started_at,
+                }
+            ]
+
         return DaltonCompleteResult(
             ok=True,
             status="done",
@@ -2277,7 +2354,7 @@ async def _dalton_complete_impl(
             pricing_model_id=pricing_model_id,
             pricing_provider=pricing_provider,
         )
-        if not skip_journal:
+        if not skip_journal or journal_trace is not None:
             try:
                 if not llm_call_completed:
                     exc_usage = _extract_usage_from_exception(cancel_exc, collected_usages)
@@ -2382,40 +2459,75 @@ async def _dalton_complete_impl(
                                 u_blob.pop("pricing_failed_models", None)
                                 u_blob.pop("conservative_floor_usd", None)
 
-                extra_cancel_kwargs: dict[str, Any] = {
-                    "usage_known": not final_attempt_unknown,
-                    "unknown_usage_calls": attempt_unknown_calls,
-                }
-                if provider:
-                    extra_cancel_kwargs["provider"] = provider
-                if billing_type:
-                    extra_cancel_kwargs["billing_type"] = billing_type
-                if llm_user_id is None:
-                    extra_cancel_kwargs["stamp_credential_holder"] = False
-                if merged_prior_cancel or (attempt > 1 and attempt_cancel_usage is not None):
-                    extra_cancel_kwargs["attempt_usage"] = attempt_cancel_usage
-                if cancel_call_records:
-                    extra_cancel_kwargs["call_records"] = cancel_call_records
-                    extra_cancel_kwargs["occurred_at"] = (
-                        cancel_call_records[0].get("occurred_at") or attempt_started_at
+                if journal_trace is not None:
+                    journal_trace["provider_call_entered"] = cancel_state == "indeterminate"
+                    journal_trace["cancel_state"] = cancel_state
+                    journal_trace["usage"] = (
+                        dict(attempt_cancel_usage)
+                        if isinstance(attempt_cancel_usage, dict)
+                        else {}
                     )
-                elif attempt_started_at is not None:
-                    extra_cancel_kwargs["occurred_at"] = attempt_started_at
+                    journal_trace["cash_usd"] = cash_dec or Decimal("0")
+                    journal_trace["notional_usd"] = notional_dec or Decimal("0")
+                    if cancel_state == "indeterminate":
+                        journal_trace["call_records"] = cancel_call_records or [
+                            {
+                                "call_seq": 1,
+                                "model_key": effective_model,
+                                "provider": provider,
+                                "billing_type": billing_type,
+                                "outcome": "indeterminate",
+                                "error_kind": cancel_error_kind,
+                                "usage": (
+                                    dict(attempt_cancel_usage)
+                                    if isinstance(attempt_cancel_usage, dict)
+                                    else attempt_cancel_usage
+                                ),
+                                "cash_usd": cash_dec or Decimal("0"),
+                                "notional_usd": notional_dec or Decimal("0"),
+                                "usage_known": not final_attempt_unknown,
+                                "unknown_usage_calls": attempt_unknown_calls,
+                                "occurred_at": attempt_started_at,
+                            }
+                        ]
+                    else:
+                        journal_trace["call_records"] = []
 
-                await asyncio.wait_for(
-                    complete_journal_failed(
-                        inv_id,
-                        attempt=attempt,
-                        error_kind=cancel_error_kind,
-                        error_text="CancelledError",
-                        state=cancel_state,
-                        usage=journal_cancel_usage,
-                        cash_usd=cash_dec,
-                        notional_usd=notional_dec,
-                        **extra_cancel_kwargs,
-                    ),
-                    timeout=_CANCEL_SETTLE_TIMEOUT_S,
-                )
+                if not skip_journal:
+                    extra_cancel_kwargs: dict[str, Any] = {
+                        "usage_known": not final_attempt_unknown,
+                        "unknown_usage_calls": attempt_unknown_calls,
+                    }
+                    if provider:
+                        extra_cancel_kwargs["provider"] = provider
+                    if billing_type:
+                        extra_cancel_kwargs["billing_type"] = billing_type
+                    if llm_user_id is None:
+                        extra_cancel_kwargs["stamp_credential_holder"] = False
+                    if merged_prior_cancel or (attempt > 1 and attempt_cancel_usage is not None):
+                        extra_cancel_kwargs["attempt_usage"] = attempt_cancel_usage
+                    if cancel_call_records:
+                        extra_cancel_kwargs["call_records"] = cancel_call_records
+                        extra_cancel_kwargs["occurred_at"] = (
+                            cancel_call_records[0].get("occurred_at") or attempt_started_at
+                        )
+                    elif attempt_started_at is not None:
+                        extra_cancel_kwargs["occurred_at"] = attempt_started_at
+
+                    await asyncio.wait_for(
+                        complete_journal_failed(
+                            inv_id,
+                            attempt=attempt,
+                            error_kind=cancel_error_kind,
+                            error_text="CancelledError",
+                            state=cancel_state,
+                            usage=journal_cancel_usage,
+                            cash_usd=cash_dec,
+                            notional_usd=notional_dec,
+                            **extra_cancel_kwargs,
+                        ),
+                        timeout=_CANCEL_SETTLE_TIMEOUT_S,
+                    )
             except Exception as journal_exc:
                 logger.error(
                     "[DaltonComplete] complete_journal_failed on cancellation failed for %s: %s",
@@ -2654,6 +2766,27 @@ async def _dalton_complete_impl(
             exc_refusal = read_refusal(exc)
             exc_refusal_reason = exc_refusal.reason if exc_refusal is not None else None
             exc_quota_or_auth = is_quota_or_auth_switch_trigger(exc)
+        if journal_trace is not None:
+            journal_trace["call_records"] = fail_call_records or [
+                {
+                    "call_seq": 1,
+                    "model_key": effective_model,
+                    "provider": provider,
+                    "billing_type": billing_type,
+                    "outcome": target_state,
+                    "error_kind": error_kind,
+                    "usage": (
+                        dict(attempt_fail_usage)
+                        if isinstance(attempt_fail_usage, dict)
+                        else attempt_fail_usage
+                    ),
+                    "cash_usd": cash_dec or Decimal("0"),
+                    "notional_usd": notional_dec or Decimal("0"),
+                    "usage_known": not final_attempt_unknown,
+                    "unknown_usage_calls": attempt_unknown_calls,
+                    "occurred_at": attempt_started_at,
+                }
+            ]
         return _finish(
             DaltonCompleteResult(
                 ok=False,

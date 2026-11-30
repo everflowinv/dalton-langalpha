@@ -277,11 +277,32 @@ async def internal_llm_complete(
 
     active_model = requested_model
     actual_model = requested_model
-    provider_call_entered = False
+    active_call_trace: dict[str, Any] | None = None
     any_indeterminate = False
     accumulated_usage: dict[str, Any] = {}
+    accumulated_call_records: list[dict[str, Any]] = []
     total_cash = Decimal("0")
     total_notional = Decimal("0")
+
+    def _append_trace_call_records(trace: dict[str, Any] | None) -> None:
+        if not isinstance(trace, dict):
+            return
+        recs = trace.get("call_records")
+        if not isinstance(recs, list):
+            return
+        for rec in recs:
+            if not isinstance(rec, dict):
+                continue
+            item = dict(rec)
+            item["call_seq"] = len(accumulated_call_records) + 1
+            accumulated_call_records.append(item)
+
+    def _did_active_call_enter_provider(trace: dict[str, Any] | None) -> bool:
+        if trace is None:
+            return False
+        if trace.get("handled"):
+            return bool(trace.get("provider_call_entered"))
+        return bool(trace.get("provider_call_entered", True))
 
     try:
         primary_avail = await inspect_subscription_availability(
@@ -310,7 +331,7 @@ async def internal_llm_complete(
                     break
 
         actual_model = active_model
-        provider_call_entered = True
+        active_call_trace = {}
         result = await dalton_complete(
             user_id=primary_admin_id,
             system_prompt=payload.system_prompt,
@@ -322,7 +343,11 @@ async def internal_llm_complete(
             timeout_s=payload.timeout_s,
             ignore_custom_models=True,
             skip_journal=True,
+            enforce_cash_budget=True,
+            journal_trace=active_call_trace,
         )
+        _append_trace_call_records(active_call_trace)
+        active_call_trace = None
         actual_model = result.model or active_model
         if result.status == "indeterminate":
             any_indeterminate = True
@@ -359,6 +384,8 @@ async def internal_llm_complete(
                 )
                 if not cand_avail.available:
                     continue
+                actual_model = cand_model
+                active_call_trace = {}
                 cand_res = await dalton_complete(
                     user_id=primary_admin_id,
                     system_prompt=payload.system_prompt,
@@ -370,7 +397,11 @@ async def internal_llm_complete(
                     timeout_s=payload.timeout_s,
                     ignore_custom_models=True,
                     skip_journal=True,
+                    enforce_cash_budget=True,
+                    journal_trace=active_call_trace,
                 )
+                _append_trace_call_records(active_call_trace)
+                active_call_trace = None
                 result = cand_res
                 actual_model = cand_res.model or cand_model
                 if cand_res.status == "indeterminate":
@@ -401,33 +432,51 @@ async def internal_llm_complete(
             accumulated_usage=accumulated_usage,
             total_cash_usd=total_cash,
             total_notional_usd=total_notional,
+            call_records=accumulated_call_records or None,
         )
         if finalized is not None:
             result = finalized
     except asyncio.CancelledError:
+        entered = _did_active_call_enter_provider(active_call_trace)
+        if isinstance(active_call_trace, dict):
+            _append_trace_call_records(active_call_trace)
+            trace_usage = active_call_trace.get("usage")
+            if isinstance(trace_usage, dict) and trace_usage:
+                accumulated_usage = (
+                    _merge_attempt_usage(accumulated_usage, trace_usage)
+                    if accumulated_usage
+                    else dict(trace_usage)
+                )
+            total_cash += Decimal(str(active_call_trace.get("cash_usd") or 0))
+            total_notional += Decimal(str(active_call_trace.get("notional_usd") or 0))
         await finalize_claimed_completion_journal(
             claimed_journal,
             None,
             actual_model=actual_model,
             cancelled=True,
-            provider_call_entered=provider_call_entered,
+            provider_call_entered=entered,
             force_indeterminate=any_indeterminate,
             accumulated_usage=accumulated_usage,
             total_cash_usd=total_cash,
             total_notional_usd=total_notional,
+            call_records=accumulated_call_records or None,
         )
         raise
     except Exception as exc:
+        entered = _did_active_call_enter_provider(active_call_trace)
+        if isinstance(active_call_trace, dict):
+            _append_trace_call_records(active_call_trace)
         await finalize_claimed_completion_journal(
             claimed_journal,
             None,
             actual_model=actual_model,
             unexpected_error=exc,
-            provider_call_entered=provider_call_entered,
+            provider_call_entered=entered,
             force_indeterminate=any_indeterminate,
             accumulated_usage=accumulated_usage,
             total_cash_usd=total_cash,
             total_notional_usd=total_notional,
+            call_records=accumulated_call_records or None,
         )
         raise
 

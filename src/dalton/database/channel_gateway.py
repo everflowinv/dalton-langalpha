@@ -19247,6 +19247,12 @@ async def finish_automation_run(
                             "final_text": row.get("final_text"),
                             "targets": list(row.get("targets") or []),
                         }
+                    if gateway_epoch is not None or require_gateway_epoch:
+                        await wx_db.recheck_gateway_epoch_in_tx(
+                            cur,
+                            gateway_epoch,
+                            required=require_gateway_epoch,
+                        )
                     eff_targets = (
                         targets if targets is not None else list(row.get("targets") or [])
                     )
