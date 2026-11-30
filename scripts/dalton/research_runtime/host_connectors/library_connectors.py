@@ -212,6 +212,24 @@ class MarketDigestPartitionStore:
         cfg = self._load_embedding_config()
         return self._call_module_embed(mod, "embed_query", query, cfg)
 
+    @staticmethod
+    def _email_chunks_visibility_clause(conn: sqlite3.Connection) -> str:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(email_chunks)").fetchall()}
+        if "batch_id" not in cols:
+            return "1=1"
+        has_commits = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='email_batch_commits'"
+            ).fetchone()
+            is not None
+        )
+        if not has_commits:
+            return "COALESCE(batch_id,'')=''"
+        return (
+            "(COALESCE(batch_id,'')='' OR EXISTS ("
+            "SELECT 1 FROM email_batch_commits c WHERE c.batch_id=email_chunks.batch_id))"
+        )
+
     def _sales_notes_hybrid_or_semantic_search(
         self,
         lib: research_library_mod.Library,
@@ -282,6 +300,7 @@ class MarketDigestPartitionStore:
                 sql_params: list[Any] = []
                 if raw:
                     clauses.append(KEY_SQL + " NOT LIKE 'alphaengine:%'")
+                    clauses.append(self._email_chunks_visibility_clause(conn))
                 if start:
                     clauses.append("date>=?")
                     sql_params.append(start)

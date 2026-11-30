@@ -179,6 +179,27 @@ export function LocalAuthProvider({ children }: { children: React.ReactNode }) {
     setNeedsBootstrap(false);
   }, []);
 
+  const recheckSession = useCallback(async (): Promise<boolean> => {
+    try {
+      const refreshed = await localRefresh();
+      if (refreshed?.access_token) {
+        const uid = parseJwtSubject(refreshed.access_token);
+        publishLocalToken(refreshed.access_token, uid, refreshed.expires_in);
+        setUserId(uid);
+        setSentryUser(uid);
+        return true;
+      }
+      clearLocalSessionState();
+      return false;
+    } catch (err) {
+      if (err instanceof LocalAuthError && (err.status === 401 || err.status === 403)) {
+        clearLocalSessionState();
+        return false;
+      }
+      return true;
+    }
+  }, [clearLocalSessionState]);
+
   const noop = useCallback(() => Promise.resolve(), []);
 
   const value: AuthContextValue = {
@@ -195,6 +216,7 @@ export function LocalAuthProvider({ children }: { children: React.ReactNode }) {
     resendConfirmation: noop,
     verifyEmailOtp: noop,
     updatePassword: noop,
+    recheckSession,
     changePassword,
     bootstrapAdmin,
     markBootstrapCompleted,

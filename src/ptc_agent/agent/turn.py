@@ -93,4 +93,6 @@ def build_model_resilience_middleware(
         # Every stack built from this config mounts compaction outside
         # resilience exactly when it is on.
         compacts_overflow=config.compaction.enabled,
+        # DALTON-HOOK(quota-exhaustion): attach per-turn channel quota fallback controller when admitted
+        channel_quota_fallback=getattr(config, "_dalton_channel_quota_fallback", None),
     )

@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from collections.abc import Mapping
 from datetime import datetime, timezone
+import hashlib
 import importlib.util
 import io
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -26,6 +29,7 @@ from typing import Any
 import zipfile
 
 from lxml import etree
+import openpyxl
 from openpyxl.utils.cell import column_index_from_string, coordinate_from_string, get_column_letter
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -2697,6 +2701,7 @@ def _render_remaining_issues_md(
     failed_stages: list[str],
     candidate_sha256: str | None,
     *,
+    audit_possible_mismatches: list[str] | None = None,
     needs_excel_recalc_note: bool = False,
     full_calc_on_load: bool = False,
     recalc_skipped: bool = False,
@@ -2710,6 +2715,10 @@ def _render_remaining_issues_md(
         )
         prefix = f"[{item['check_id']} | 本轮可修未消]"
         lines.append(f"> - `{prefix}` {loc} {item['message']}".strip())
+    for pm in list(audit_possible_mismatches or ()):
+        pm_s = str(pm or "").strip()
+        if pm_s:
+            lines.append(f"> - `[历史数字核验 | 待核对 POSSIBLE_MISMATCH]` {pm_s}")
     short_sha = (candidate_sha256 or "unknown")[:12]
     for st in failed_stages:
         lines.append(
@@ -2853,27 +2862,967 @@ def _render_summary_10lines(
     return "\n".join(lines)
 
 
+_COORD_SIMPLE_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?(\d+)$")
+_CELL_REF_SCAN_RE = re.compile(r"(?:'([^']+)'!|([A-Za-z0-9_.\- ]+)!)?\$?([A-Za-z]{1,3})\$?(\d+)")
+_AUDIT_MD_COUNTS_RE = re.compile(
+    r"MATCH\s*=\s*`?(\d+)`?\s*\|\s*POSSIBLE_MISMATCH\s*=\s*`?(\d+)`?\s*\|\s*MISSING_EVIDENCE\s*=\s*`?(\d+)`?"
+)
+_AUDIT_MD_SHA_RE = re.compile(
+    r"model_sha256\*{0,2}\s*[：:]\s*`?([0-9a-f]{64})`?",
+    re.IGNORECASE,
+)
+_SHA64_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
+_META_SHEET_SKIP_TOKENS: tuple[str, ...] = (
+    "readme",
+    "changelog",
+    "change log",
+    "consensus",
+    "valuation",
+    "sotp",
+    "checks",
+)
+
+
+def _detect_sheet_historical_columns(
+    ws: Any,
+    cols_meta: Mapping[str, Any] | None = None,
+) -> tuple[int, dict[int, dict[str, Any]], list[str]]:
+    """Identify historical actual period columns on worksheet ``ws``.
+
+    Includes:
+    - Any non-forecast column whose fingerprint ``cols_meta`` kind is ``annual`` or ``quarter``;
+    - Any column whose header ``model_fingerprint.parse_period_header`` recognizes as an actual
+      period (including ``annual``, ``quarter``, and ``cumulative`` such as ``6M``/``9M``/``H1``/``1H``/``YTD``).
+
+    Unrecognized non-empty columns in the header row are returned as informational notes in
+    ``unrecognized_columns`` and never raise errors.
+    """
+    best_hdr_row = 1
+    best_parsed: dict[int, dict[str, Any]] = {}
+    max_r = min(7, int(getattr(ws, "max_row", 0) or 0) + 1)
+    max_c = int(getattr(ws, "max_column", 0) or 0) + 1
+    for r_h in range(1, max_r):
+        found: dict[int, dict[str, Any]] = {}
+        for c_h in range(2, max_c):
+            raw_h = ws.cell(r_h, c_h).value
+            if raw_h is None:
+                continue
+            p = model_fingerprint.parse_extended_period_header(raw_h)
+            if isinstance(p, dict):
+                col_l = openpyxl.utils.get_column_letter(c_h).upper()
+                found[c_h] = {**p, "col": col_l, "col_idx": c_h}
+        if len(found) > len(best_parsed):
+            best_parsed = found
+            best_hdr_row = r_h
+
+    # Merge any annual/quarter columns recorded in fingerprint cols_meta
+    if isinstance(cols_meta, Mapping):
+        for col_l, cinfo in cols_meta.items():
+            if not isinstance(cinfo, Mapping):
+                continue
+            if cinfo.get("kind") in ("annual", "quarter", "cumulative"):
+                try:
+                    c_idx = openpyxl.utils.column_index_from_string(str(col_l).upper())
+                except Exception:
+                    continue
+                if c_idx not in best_parsed:
+                    best_parsed[c_idx] = {
+                        **dict(cinfo),
+                        "col": str(col_l).upper(),
+                        "col_idx": c_idx,
+                    }
+
+    hist_cols: dict[int, dict[str, Any]] = {
+        c_idx: info
+        for c_idx, info in best_parsed.items()
+        if not bool(info.get("is_forecast"))
+    }
+    unrecognized: list[str] = []
+    if best_parsed:
+        min_p = min(best_parsed.keys())
+        max_p = max(best_parsed.keys())
+        for c_u in range(min_p, max_c):
+            if c_u in best_parsed:
+                continue
+            raw_hdr = ws.cell(best_hdr_row, c_u).value
+            if raw_hdr is None or not str(raw_hdr).strip():
+                continue
+            low_h = str(raw_hdr).strip().lower()
+            if c_u > max_p and any(k in low_h for k in ("note", "source", "comment", "备注", "来源", "出处")):
+                continue
+            col_l = openpyxl.utils.get_column_letter(c_u).upper()
+            unrecognized.append(f"{ws.title}!{col_l} ({str(raw_hdr).strip()})")
+    return best_hdr_row, hist_cols, unrecognized
+
+
+def _extract_historical_cell_values(
+    workbook_path: Path,
+    *,
+    ticker: str = "",
+) -> dict[str, Any]:
+    """Read actual cell values across all historical period columns of ``workbook_path``."""
+    if not workbook_path.is_file():
+        return {"ok": False, "values": {}, "unrecognized_columns": [], "reason": f"workbook_missing: {workbook_path}"}
+    try:
+        wb_v = openpyxl.load_workbook(workbook_path, data_only=True)
+        wb_f = openpyxl.load_workbook(workbook_path, data_only=False)
+    except Exception as exc:
+        return {"ok": False, "values": {}, "unrecognized_columns": [], "reason": f"workbook_unreadable: {exc}"}
+
+    try:
+        values: dict[tuple[str, int, str], Any] = {}
+        unrecognized_all: list[str] = []
+        tk_low = str(ticker or "").strip().lower()
+        # Compare all non-metadata sheets that have period headers (restrict to target ticker sheets if multi-company)
+        candidate_sheets = [
+            sname
+            for sname in wb_v.sheetnames
+            if not any(tok in sname.lower() for tok in _META_SHEET_SKIP_TOKENS)
+        ]
+        if tk_low:
+            ticker_sheets = [
+                s for s in candidate_sheets
+                if (f"- {tk_low}" in s.lower() or f"_{tk_low}" in s.lower() or s.lower() == tk_low or f"{tk_low} " in s.lower())
+            ]
+            if ticker_sheets:
+                candidate_sheets = ticker_sheets
+
+        for sname in candidate_sheets:
+            ws_v = wb_v[sname]
+            ws_f = wb_f[sname]
+            hdr_row, hist_cols, unrec = _detect_sheet_historical_columns(ws_v)
+            unrecognized_all.extend(unrec)
+            if not hist_cols:
+                continue
+            # Build stable per-column period key (period_norm + basis_note + occurrence)
+            seen_pkeys: dict[str, int] = {}
+            col_pkeys: dict[int, str] = {}
+            for c_idx in sorted(hist_cols.keys()):
+                info = hist_cols[c_idx]
+                base_k = f"{info.get('normalized') or info.get('raw')}|{info.get('basis_note') or ''}"
+                occ = seen_pkeys.get(base_k, 0)
+                seen_pkeys[base_k] = occ + 1
+                col_pkeys[c_idx] = f"{base_k}#{occ}" if occ > 0 else base_k
+
+            for r in range(hdr_row + 1, ws_v.max_row + 1):
+                for c_idx, pkey in col_pkeys.items():
+                    v = ws_v.cell(r, c_idx).value
+                    raw_f = ws_f.cell(r, c_idx).value
+                    is_formula = isinstance(raw_f, str) and raw_f.startswith("=")
+                    if v is None and raw_f is not None and not is_formula:
+                        v = raw_f
+                    if v is None and is_formula:
+                        # Uncached formula in a historical column: never drop it silently!
+                        values[(sname, r, pkey)] = {
+                            "value": None,
+                            "formula": raw_f.strip(),
+                            "uncached_formula": True,
+                            "col": hist_cols[c_idx]["col"],
+                            "period": str(hist_cols[c_idx].get("normalized") or hist_cols[c_idx].get("raw") or ""),
+                        }
+                        continue
+                    if v is None or (isinstance(v, str) and not v.strip()):
+                        continue
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        norm_v: Any = float(v)
+                    else:
+                        norm_v = str(v).strip()
+                    values[(sname, r, pkey)] = {
+                        "value": norm_v,
+                        "formula": raw_f.strip() if is_formula else None,
+                        "uncached_formula": False,
+                        "col": hist_cols[c_idx]["col"],
+                        "period": str(hist_cols[c_idx].get("normalized") or hist_cols[c_idx].get("raw") or ""),
+                    }
+        return {
+            "ok": True,
+            "values": values,
+            "unrecognized_columns": unrecognized_all,
+            "reason": None,
+        }
+    finally:
+        wb_v.close()
+        wb_f.close()
+
+
+def _cell_values_equal(a: Any, b: Any) -> bool:
+    if isinstance(a, float) and isinstance(b, float):
+        if math.isnan(a) or math.isnan(b):
+            return False
+        return a == b
+    return a == b
+
+
+def _compare_adjacent_historical_cells(
+    prev_path: Path | None,
+    cur_path: Path | None,
+    *,
+    ticker: str = "",
+    expected_prev_sha: str | None = None,
+    expected_cur_sha: str | None = None,
+) -> dict[str, Any]:
+    """Directly compare actual cell values across all historical columns between two adjacent candidates.
+
+    Does NOT trust any ledger flags (`reused_from_prior_round`, `historical_touched`, etc.).
+    Any added, removed, or modified historical cell value sets ``historical_changed=True``.
+    """
+    if prev_path is None or not prev_path.is_file():
+        return {
+            "ok": False,
+            "historical_changed": True,
+            "changed_cells": ["<prev_candidate_missing>"],
+            "unrecognized_columns": [],
+            "reason": f"previous candidate missing on disk: {prev_path}",
+        }
+    if cur_path is None or not cur_path.is_file():
+        return {
+            "ok": False,
+            "historical_changed": True,
+            "changed_cells": ["<cur_candidate_missing>"],
+            "unrecognized_columns": [],
+            "reason": f"current candidate missing on disk: {cur_path}",
+        }
+    try:
+        live_prev_sha = model_fingerprint.file_sha256(prev_path).lower()
+        live_cur_sha = model_fingerprint.file_sha256(cur_path).lower()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "historical_changed": True,
+            "changed_cells": ["<candidate_hash_failed>"],
+            "unrecognized_columns": [],
+            "reason": f"failed to hash candidate workbooks: {exc}",
+        }
+    want_prev = str(expected_prev_sha or "").strip().lower()
+    if want_prev and live_prev_sha != want_prev:
+        return {
+            "ok": False,
+            "historical_changed": True,
+            "changed_cells": ["<prev_candidate_sha_mismatch>"],
+            "unrecognized_columns": [],
+            "reason": f"previous candidate SHA mismatch: disk={live_prev_sha[:12]} vs expected={want_prev[:12]}",
+        }
+    want_cur = str(expected_cur_sha or "").strip().lower()
+    if want_cur and live_cur_sha != want_cur:
+        return {
+            "ok": False,
+            "historical_changed": True,
+            "changed_cells": ["<cur_candidate_sha_mismatch>"],
+            "unrecognized_columns": [],
+            "reason": f"current candidate SHA mismatch: disk={live_cur_sha[:12]} vs expected={want_cur[:12]}",
+        }
+
+    prev_ext = _extract_historical_cell_values(prev_path, ticker=ticker)
+    if not prev_ext.get("ok"):
+        return {
+            "ok": False,
+            "historical_changed": True,
+            "changed_cells": ["<prev_extract_failed>"],
+            "unrecognized_columns": [],
+            "reason": str(prev_ext.get("reason") or "prev_extract_failed"),
+        }
+    cur_ext = _extract_historical_cell_values(cur_path, ticker=ticker)
+    if not cur_ext.get("ok"):
+        return {
+            "ok": False,
+            "historical_changed": True,
+            "changed_cells": ["<cur_extract_failed>"],
+            "unrecognized_columns": [],
+            "reason": str(cur_ext.get("reason") or "cur_extract_failed"),
+        }
+
+    prev_vals: dict[tuple[str, int, str], dict[str, Any]] = prev_ext["values"]
+    cur_vals: dict[tuple[str, int, str], dict[str, Any]] = cur_ext["values"]
+    all_keys = sorted(set(prev_vals.keys()) | set(cur_vals.keys()))
+    changed: list[str] = []
+    for k in all_keys:
+        sh, r_idx, pkey = k
+        p_ent = prev_vals.get(k)
+        c_ent = cur_vals.get(k)
+        if p_ent is None and c_ent is not None:
+            changed.append(f"{sh}!{c_ent['col']}{r_idx}")
+        elif p_ent is not None and c_ent is None:
+            changed.append(f"{sh}!{p_ent['col']}{r_idx}")
+        elif p_ent is not None and c_ent is not None:
+            if p_ent.get("uncached_formula") or c_ent.get("uncached_formula"):
+                # Actual value cannot be confirmed without cached result -> require fresh audit evidence
+                changed.append(f"{sh}!{c_ent['col']}{r_idx}")
+            elif not _cell_values_equal(p_ent["value"], c_ent["value"]):
+                changed.append(f"{sh}!{c_ent['col']}{r_idx}")
+
+    unrec = list(dict.fromkeys([*(prev_ext.get("unrecognized_columns") or []), *(cur_ext.get("unrecognized_columns") or [])]))
+    return {
+        "ok": True,
+        "historical_changed": bool(changed),
+        "changed_cells": changed,
+        "unrecognized_columns": unrec,
+        "reason": None,
+    }
+
+
+def _inspect_coord_map_historical_edits(
+    candidate_path: Path,
+    coord_map_path: Path | None,
+    *,
+    ticker: str = "",
+    expected_candidate_sha: str | None = None,
+    coord_map_doc: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed inspection of whether ``coord_map`` touched any historical actual or derived cell.
+
+    Returns ``{ok, touched_historical, cells, coord_map_sha256, coord_map_bound, reason}``.
+    Missing/corrupt coord_map, candidate SHA mismatch, or fingerprint failure all fail closed
+    (``ok=False, touched_historical=True``) so callers re-run ``check_model_numbers``.
+    """
+    if not candidate_path.is_file():
+        return {
+            "ok": False,
+            "touched_historical": True,
+            "cells": ["<candidate_missing>"],
+            "coord_map_sha256": None,
+            "coord_map_bound": False,
+            "reason": "candidate_missing",
+        }
+    try:
+        live_cand_sha = model_fingerprint.file_sha256(candidate_path).lower()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "touched_historical": True,
+            "cells": ["<candidate_unreadable>"],
+            "coord_map_sha256": None,
+            "coord_map_bound": False,
+            "reason": f"candidate_unreadable: {exc}",
+        }
+    want_sha = str(expected_candidate_sha or "").strip().lower()
+    if want_sha and live_cand_sha != want_sha:
+        return {
+            "ok": False,
+            "touched_historical": True,
+            "cells": ["<candidate_sha_mismatch>"],
+            "coord_map_sha256": None,
+            "coord_map_bound": False,
+            "reason": f"candidate_sha_mismatch: expected={want_sha[:12]} live={live_cand_sha[:12]}",
+        }
+
+    cm_sha: str | None = None
+    cm_obj: dict[str, Any] | None = coord_map_doc if isinstance(coord_map_doc, dict) else None
+    if coord_map_path is not None:
+        if not coord_map_path.is_file():
+            return {
+                "ok": False,
+                "touched_historical": True,
+                "cells": ["<coord_map_missing>"],
+                "coord_map_sha256": None,
+                "coord_map_bound": False,
+                "reason": "coord_map_missing",
+            }
+        try:
+            cm_sha = model_fingerprint.file_sha256(coord_map_path).lower()
+            parsed = json.loads(coord_map_path.read_text(encoding="utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("coord_map.json root must be a JSON object")
+            cm_obj = parsed
+        except Exception as exc:
+            return {
+                "ok": False,
+                "touched_historical": True,
+                "cells": ["<coord_map_corrupt>"],
+                "coord_map_sha256": cm_sha,
+                "coord_map_bound": False,
+                "reason": f"coord_map_corrupt: {exc}",
+            }
+
+    if not isinstance(cm_obj, dict):
+        return {
+            "ok": False,
+            "touched_historical": True,
+            "cells": ["<coord_map_missing>"],
+            "coord_map_sha256": cm_sha,
+            "coord_map_bound": False,
+            "reason": "coord_map_missing",
+        }
+
+    # Verify candidate SHA binding when coord_map records an output/model SHA
+    cm_out_sha = str(
+        cm_obj.get("output_sha256")
+        or cm_obj.get("candidate_sha256")
+        or cm_obj.get("model_sha256")
+        or ""
+    ).strip().lower()
+    if cm_out_sha and cm_out_sha != live_cand_sha:
+        return {
+            "ok": False,
+            "touched_historical": True,
+            "cells": ["<coord_map_candidate_mismatch>"],
+            "coord_map_sha256": cm_sha,
+            "coord_map_bound": False,
+            "reason": f"coord_map output_sha256 ({cm_out_sha[:12]}) != candidate ({live_cand_sha[:12]})",
+        }
+    cm_bound = bool(cm_out_sha and cm_out_sha == live_cand_sha)
+
+    if not isinstance(cm_obj.get("touched_cells"), dict) and not isinstance(cm_obj.get("rollover_actual_cells"), dict):
+        return {
+            "ok": False,
+            "touched_historical": True,
+            "cells": ["<coord_map_incomplete>"],
+            "coord_map_sha256": cm_sha,
+            "coord_map_bound": cm_bound,
+            "reason": "coord_map missing touched_cells",
+        }
+
+    touched_hist: set[str] = set()
+    # Any explicitly registered rollover actual cells/cols are historical by definition
+    for sh, cells in (cm_obj.get("rollover_actual_cells") or {}).items():
+        if isinstance(cells, list):
+            for c in cells:
+                cs = str(c).strip().upper()
+                if cs:
+                    touched_hist.add(f"{sh}!{cs}")
+    for sh, cols in (cm_obj.get("rollover_actual_cols") or {}).items():
+        if isinstance(cols, list):
+            for col in cols:
+                cs = str(col).strip().upper()
+                if cs:
+                    touched_hist.add(f"{sh}!{cs}:*")
+
+    try:
+        cand_fp = model_fingerprint.build_fingerprint(candidate_path, ticker=ticker or None)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "touched_historical": True,
+            "cells": sorted(touched_hist) or ["<fingerprint_failed>"],
+            "coord_map_sha256": cm_sha,
+            "coord_map_bound": cm_bound,
+            "reason": f"fingerprint_failed: {exc}",
+        }
+
+    sheets_fp = cand_fp.get("sheets") or {}
+    unrecognized_cols: list[str] = []
+    # Also load workbook headers so parse_period_header recognizes cumulative actuals (6M/9M/H1/1H/YTD)
+    wb_hdr = openpyxl.load_workbook(candidate_path, data_only=True)
+    try:
+        def _sheet_hist_col_letters(sh_name: str, cols_meta: Mapping[str, Any]) -> set[str]:
+            letters: set[str] = {
+                str(col_l).upper()
+                for col_l, cinfo in cols_meta.items()
+                if isinstance(cinfo, dict)
+                and cinfo.get("kind") in ("annual", "quarter", "cumulative")
+                and not cinfo.get("is_forecast")
+            }
+            if sh_name in wb_hdr.sheetnames:
+                _, hcols, unrec = _detect_sheet_historical_columns(wb_hdr[sh_name], cols_meta)
+                letters.update(info["col"] for info in hcols.values())
+                unrecognized_cols.extend(unrec)
+            return letters
+
+        raw_touched = cm_obj.get("touched_cells") or {}
+        if isinstance(raw_touched, dict):
+            for sh, cells in raw_touched.items():
+                if not isinstance(cells, list) or not cells:
+                    continue
+                low_sh = str(sh).lower()
+                if any(skip in low_sh for skip in _META_SHEET_SKIP_TOKENS):
+                    continue
+                sh_data = sheets_fp.get(sh)
+                if not isinstance(sh_data, dict):
+                    return {
+                        "ok": False,
+                        "touched_historical": True,
+                        "cells": sorted(touched_hist) or [f"{sh}!<sheet_unmapped>"],
+                        "coord_map_sha256": cm_sha,
+                        "coord_map_bound": cm_bound,
+                        "reason": f"touched sheet {sh!r} not found in candidate fingerprint",
+                    }
+                cols_meta = (sh_data.get("period_axis") or {}).get("columns") or {}
+                hist_col_letters = _sheet_hist_col_letters(str(sh), cols_meta)
+                if not cols_meta and not hist_col_letters:
+                    return {
+                        "ok": False,
+                        "touched_historical": True,
+                        "cells": sorted(touched_hist) or [f"{sh}!<period_axis_missing>"],
+                        "coord_map_sha256": cm_sha,
+                        "coord_map_bound": cm_bound,
+                        "reason": f"touched sheet {sh!r} has no detected period columns",
+                    }
+                for c in cells:
+                    cs = str(c).strip().upper()
+                    m = _COORD_SIMPLE_RE.match(cs)
+                    if not m:
+                        touched_hist.add(f"{sh}!{cs}")
+                    elif m.group(1).upper() in hist_col_letters:
+                        touched_hist.add(f"{sh}!{cs}")
+
+        # Also inspect added_period_cols for any historical period columns
+        for sh, cols in (cm_obj.get("added_period_cols") or {}).items():
+            if not isinstance(cols, list) or not cols:
+                continue
+            sh_data = sheets_fp.get(sh)
+            cols_meta = ((sh_data or {}).get("period_axis") or {}).get("columns") or {}
+            hist_col_letters = _sheet_hist_col_letters(str(sh), cols_meta)
+            for col in cols:
+                cu = str(col).strip().upper()
+                if cu in hist_col_letters:
+                    touched_hist.add(f"{sh}!{cu}:*")
+    finally:
+        wb_hdr.close()
+
+    return {
+        "ok": True,
+        "touched_historical": bool(touched_hist),
+        "cells": sorted(touched_hist),
+        "unrecognized_columns": list(dict.fromkeys(unrecognized_cols)),
+        "coord_map_sha256": cm_sha,
+        "coord_map_bound": cm_bound,
+        "reason": None,
+    }
+
+
+def _coord_map_touched_historical_cells(
+    candidate_path: Path,
+    coord_map: dict[str, Any] | None,
+    *,
+    ticker: str = "",
+) -> list[str]:
+    """Return sorted ``Sheet!Cell`` refs where ``coord_map`` touched historical actual or derived-quarter cells."""
+    info = _inspect_coord_map_historical_edits(
+        candidate_path,
+        None,
+        ticker=ticker,
+        coord_map_doc=coord_map,
+    )
+    return list(info["cells"])
+
+
+def _format_audit_possible_mismatch(it: Mapping[str, Any]) -> str:
+    """Format a POSSIBLE_MISMATCH audit item with cell, citation, model value, source value, and excerpt."""
+    cell_ref = f"`{it.get('sheet')}!{it.get('cell')}`"
+    period = str(it.get("period") or "")
+    label = str(it.get("label") or "")
+    cite = str(it.get("citation_note") or it.get("source") or "未标出处").strip()
+    mod_v = it.get("model_value")
+    exp_v = it.get("expected_value")
+    mod_s = f"{float(mod_v):,.2f}" if isinstance(mod_v, (int, float)) and not isinstance(mod_v, bool) else str(mod_v)
+    exp_s = f"{float(exp_v):,.2f}" if isinstance(exp_v, (int, float)) and not isinstance(exp_v, bool) else "N/A"
+    quote_s = str(it.get("quote") or "").strip().replace("\n", " ")
+    if len(quote_s) > 180:
+        quote_s = quote_s[:177] + "..."
+    excerpt_part = f" | 原文摘录：{quote_s}" if quote_s else ""
+    return f"{cell_ref}（{period} {label}）| 所标出处：{cite} | 模型值：{mod_s} | 原文折算值：{exp_s}{excerpt_part}"
+
+
+def validate_audit_report_payload(
+    adoc: Any,
+    am_text: str,
+    *,
+    expected_sha: str | None = None,
+) -> dict[str, Any]:
+    """Single shared validator for ``model-audit.json`` + ``model-audit.md``.
+
+    Strictly parses the candidate ``model_sha256`` field (never arbitrary substring),
+    recomputes ``MATCH`` / ``POSSIBLE_MISMATCH`` / ``MISSING_EVIDENCE`` counts and
+    ``checked_count`` directly from ``items``, and verifies JSON summary, Markdown
+    summary, and details agree.
+    """
+    errors: list[str] = []
+    if not isinstance(adoc, dict):
+        return {
+            "ok": False,
+            "errors": ["model-audit.json root must be a JSON object"],
+            "model_sha256": None,
+            "counts": None,
+            "checked_count": 0,
+            "possible_mismatch_items": [],
+            "missing_evidence_items": [],
+            "doc": None,
+        }
+
+    a_sha = str(adoc.get("model_sha256") or "").strip().lower()
+    if not _SHA64_RE.match(a_sha):
+        errors.append(f"model-audit.json missing valid 64-hex model_sha256: {a_sha!r}")
+    want_sha = str(expected_sha or "").strip().lower()
+    if want_sha and a_sha and a_sha != want_sha:
+        errors.append(f"model-audit.json model_sha256 ({a_sha}) != expected ({want_sha})")
+
+    # Strictly parse model_sha256 field in model-audit.md (never arbitrary substring match)
+    m_sha = _AUDIT_MD_SHA_RE.search(am_text or "")
+    if not m_sha:
+        errors.append("model-audit.md missing structured 64-hex model_sha256 field")
+    elif a_sha and m_sha.group(1).lower() != a_sha:
+        errors.append(
+            f"model-audit.md model_sha256 ({m_sha.group(1).lower()}) != model-audit.json ({a_sha})"
+        )
+
+    # Recompute counts and checked_count strictly from `items`
+    raw_items = adoc.get("items")
+    recomputed = {"MATCH": 0, "POSSIBLE_MISMATCH": 0, "MISSING_EVIDENCE": 0}
+    possible_mismatch_items: list[str] = []
+    missing_items: list[str] = []
+    if not isinstance(raw_items, list):
+        errors.append("model-audit.json missing 'items' list")
+        recomputed_checked = 0
+    else:
+        recomputed_checked = len(raw_items)
+        for idx, it in enumerate(raw_items):
+            if not isinstance(it, dict):
+                errors.append(f"model-audit.json items[{idx}] must be an object")
+                continue
+            v = str(it.get("verdict") or "").strip()
+            if v not in recomputed:
+                errors.append(f"model-audit.json items[{idx}] has invalid verdict {v!r}")
+                continue
+            recomputed[v] += 1
+            if v == "POSSIBLE_MISMATCH":
+                possible_mismatch_items.append(_format_audit_possible_mismatch(it))
+            elif v == "MISSING_EVIDENCE":
+                brief = f"`{it.get('sheet')}!{it.get('cell')}`（{it.get('period')} {it.get('label')}）：{it.get('reason')}"
+                missing_items.append(brief)
+
+    a_counts = adoc.get("counts") or {}
+    norm_counts: dict[str, int] = {}
+    for ck in ("MATCH", "POSSIBLE_MISMATCH", "MISSING_EVIDENCE"):
+        v = a_counts.get(ck)
+        if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+            errors.append(f"model-audit.json missing non-negative integer count {ck!r}")
+        else:
+            norm_counts[ck] = int(v)
+
+    if isinstance(raw_items, list) and len(norm_counts) == 3:
+        for ck in ("MATCH", "POSSIBLE_MISMATCH", "MISSING_EVIDENCE"):
+            if norm_counts[ck] != recomputed[ck]:
+                errors.append(
+                    f"model-audit.json count mismatch for {ck}: summary={norm_counts[ck]} vs recomputed_from_items={recomputed[ck]}"
+                )
+        raw_checked = adoc.get("checked_count")
+        if raw_checked is not None:
+            if not isinstance(raw_checked, int) or isinstance(raw_checked, bool) or int(raw_checked) != recomputed_checked:
+                errors.append(
+                    f"model-audit.json checked_count ({raw_checked!r}) != len(items) ({recomputed_checked})"
+                )
+
+    m_cnt = _AUDIT_MD_COUNTS_RE.search(am_text or "")
+    if not m_cnt:
+        errors.append("model-audit.md missing summary counts line (MATCH / POSSIBLE_MISMATCH / MISSING_EVIDENCE)")
+    else:
+        md_counts = {
+            "MATCH": int(m_cnt.group(1)),
+            "POSSIBLE_MISMATCH": int(m_cnt.group(2)),
+            "MISSING_EVIDENCE": int(m_cnt.group(3)),
+        }
+        compare_target = recomputed if isinstance(raw_items, list) else norm_counts
+        if len(compare_target) == 3:
+            for ck in ("MATCH", "POSSIBLE_MISMATCH", "MISSING_EVIDENCE"):
+                if md_counts[ck] != compare_target[ck]:
+                    errors.append(
+                        f"model-audit.md count mismatch for {ck}: md={md_counts[ck]} vs items={compare_target[ck]}"
+                    )
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "model_sha256": a_sha or None,
+        "counts": dict(recomputed) if isinstance(raw_items, list) else (norm_counts if len(norm_counts) == 3 else None),
+        "checked_count": recomputed_checked,
+        "possible_mismatch_items": possible_mismatch_items,
+        "missing_evidence_items": missing_items,
+        "doc": adoc,
+    }
+
+
+def _validate_audit_report_on_disk(
+    dump_dir: Path,
+    *,
+    expected_sha: str | None = None,
+) -> dict[str, Any]:
+    """Verify ``model-audit.json`` and ``model-audit.md`` on disk via ``validate_audit_report_payload``."""
+    aj_p = dump_dir / "model-audit.json"
+    am_p = dump_dir / "model-audit.md"
+    if not aj_p.is_file() or aj_p.stat().st_size == 0 or not am_p.is_file() or am_p.stat().st_size == 0:
+        return {
+            "ok": False,
+            "errors": [f"missing non-empty model-audit.json/.md in {dump_dir}"],
+            "model_sha256": None,
+            "counts": None,
+            "checked_count": 0,
+            "possible_mismatch_items": [],
+            "missing_evidence_items": [],
+            "doc": None,
+        }
+    try:
+        adoc = json.loads(aj_p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {
+            "ok": False,
+            "errors": [f"corrupt model-audit.json: {exc}"],
+            "model_sha256": None,
+            "counts": None,
+            "checked_count": 0,
+            "possible_mismatch_items": [],
+            "missing_evidence_items": [],
+            "doc": None,
+        }
+    am_text = am_p.read_text(encoding="utf-8")
+    return validate_audit_report_payload(adoc, am_text, expected_sha=expected_sha)
+
+
+def _direct_predecessor_audit_info(
+    ledger: Mapping[str, Any] | None,
+    *,
+    current_round_index: int | None = None,
+) -> dict[str, Any]:
+    """Return direct predecessor round's verified audit ``evidence_model_sha256`` (never skips rounds)."""
+    if not isinstance(ledger, Mapping):
+        return {"valid": False, "reason": "ledger_missing"}
+    rounds = ledger.get("rounds")
+    if not isinstance(rounds, list) or not rounds:
+        return {"valid": False, "reason": "rounds_empty"}
+    prev_idx = (len(rounds) - 1) if current_round_index is None else (current_round_index - 1)
+    if prev_idx < 0 or prev_idx >= len(rounds):
+        return {"valid": False, "reason": "no_direct_predecessor"}
+    prev = rounds[prev_idx]
+    if not isinstance(prev, Mapping):
+        return {"valid": False, "reason": "corrupt_predecessor_round"}
+    prev_failed = [str(s).strip() for s in (prev.get("failed_stages") or []) if str(s).strip()]
+    if "audit" in prev_failed:
+        return {"valid": False, "reason": "predecessor_audit_failed"}
+    prev_aud = (prev.get("evidence") or {}).get("audit")
+    if not isinstance(prev_aud, Mapping):
+        return {"valid": False, "reason": "predecessor_missing_audit_evidence"}
+    prev_counts = prev_aud.get("counts") or {}
+    if not all(
+        isinstance(prev_counts.get(ck), int) and not isinstance(prev_counts.get(ck), bool) and int(prev_counts[ck]) >= 0
+        for ck in ("MATCH", "POSSIBLE_MISMATCH", "MISSING_EVIDENCE")
+    ):
+        return {"valid": False, "reason": "predecessor_audit_counts_invalid"}
+    prev_ev_sha = str(prev_aud.get("evidence_model_sha256") or "").strip().lower()
+    prev_mod_sha = str(prev.get("model_sha256") or "").strip().lower()
+    if not _SHA64_RE.match(prev_ev_sha) or not _SHA64_RE.match(prev_mod_sha):
+        return {"valid": False, "reason": "predecessor_invalid_sha"}
+    return {
+        "valid": True,
+        "evidence_model_sha256": prev_ev_sha,
+        "predecessor_model_sha256": prev_mod_sha,
+        "predecessor_candidate_path": str(prev.get("candidate_path") or "").strip() or None,
+        "predecessor_index": prev_idx,
+    }
+
+
+def _extract_review_pack_details(
+    candidate_path: Path | None,
+    ticker: str,
+    coord_map: dict[str, Any] | None,
+    dynamic_refs: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Read touched driver/guidance rows, changelog, dynamic ref deps, and key forecast formulas."""
+    details: dict[str, Any] = {
+        "drivers_and_guidance": [],
+        "changelog_lines": [],
+        "dynamic_dep_excerpts": [],
+        "key_forecast_formulas": [],
+    }
+    if candidate_path is None or not candidate_path.is_file():
+        return details
+
+    try:
+        cand_fp = model_fingerprint.build_fingerprint(candidate_path, ticker=ticker or None)
+    except Exception:
+        return details
+
+    cm = coord_map if isinstance(coord_map, dict) else {}
+    touched_by_sh: dict[str, set[str]] = {}
+    for sh, cs in (cm.get("touched_cells") or {}).items():
+        if isinstance(cs, list):
+            touched_by_sh[str(sh)] = {str(x).strip().upper() for x in cs if str(x).strip()}
+
+    sheets_fp = cand_fp.get("sheets") or {}
+    # 1. Touched/added driver assumptions & guidance rows + key forecast formulas
+    for sh, sh_data in sheets_fp.items():
+        if not isinstance(sh_data, dict):
+            continue
+        low_sh = sh.lower()
+        if any(skip in low_sh for skip in ("readme", "changelog", "change log")):
+            continue
+        cells_fp = sh_data.get("cells") or {}
+        lim = sh_data.get("line_item_map") or {}
+        p_axis = sh_data.get("period_axis") or {}
+        cols_meta = p_axis.get("columns") or {}
+        forecast_cols = [
+            col_l
+            for col_l, cinfo in cols_meta.items()
+            if isinstance(cinfo, dict) and cinfo.get("is_forecast")
+        ]
+        touched_sh = touched_by_sh.get(sh, set())
+        is_guidance_sh = "guidance" in low_sh or "指引" in low_sh
+        for coord in sorted(touched_sh)[:40]:
+            cmeta = cells_fp.get(coord)
+            if not isinstance(cmeta, dict):
+                continue
+            cat = str(cmeta.get("category") or "")
+            if is_guidance_sh or cat in ("driver_input", "guidance_input", "input"):
+                m = _COORD_SIMPLE_RE.match(coord)
+                r_lbl = ""
+                p_lbl = ""
+                if m:
+                    r_lbl = str((lim.get(m.group(2)) or {}).get("label") or "")
+                    p_lbl = str((cols_meta.get(m.group(1)) or {}).get("raw") or m.group(1))
+                val_s = cmeta.get("formula") or cmeta.get("cached_value")
+                details["drivers_and_guidance"].append(
+                    f"`{sh}!{coord}` ({p_lbl} | {r_lbl or cat}): `{val_s}`"
+                )
+
+        # Sample key revenue/profit/EPS forecast formulas on target Model sheet
+        if low_sh.startswith("model") and forecast_cols:
+            anchors = sh_data.get("semantic_anchors") or {}
+            sample_cols = forecast_cols[:3]
+            for anchor_key, label_zh in (
+                ("total_revenue_row", "总收入"),
+                ("gross_profit_row", "毛利"),
+                ("operating_income_row", "营业利润"),
+                ("net_income_row", "净利润"),
+                ("eps_row", "每股收益"),
+            ):
+                r_idx = anchors.get(anchor_key)
+                if not r_idx:
+                    continue
+                row_samples: list[str] = []
+                for fc in sample_cols:
+                    cmeta = cells_fp.get(f"{fc}{r_idx}")
+                    if isinstance(cmeta, dict):
+                        p_raw = str((cols_meta.get(fc) or {}).get("raw") or fc)
+                        f_txt = cmeta.get("formula")
+                        v_txt = cmeta.get("cached_value")
+                        row_samples.append(f"{p_raw}: `{f_txt or v_txt}` (值={v_txt})")
+                if row_samples:
+                    details["key_forecast_formulas"].append(
+                        f"- **{sh} 行 {r_idx}（{label_zh}）**：" + "；".join(row_samples)
+                    )
+
+    # 2. Extract README & Changelog latest entries directly via openpyxl
+    try:
+        wb = openpyxl.load_workbook(candidate_path, data_only=True, read_only=True)
+        try:
+            for sname in wb.sheetnames:
+                low = sname.lower()
+                if "changelog" in low or "change log" in low or "readme" in low:
+                    ws = wb[sname]
+                    row_texts: list[str] = []
+                    for row in ws.iter_rows(min_row=1, max_row=40, values_only=True):
+                        parts = [str(v).strip() for v in row if v is not None and str(v).strip()]
+                        if parts:
+                            row_texts.append(" | ".join(parts[:6]))
+                    details["changelog_lines"] = row_texts[-15:]
+                    break
+        finally:
+            wb.close()
+    except Exception:
+        pass
+
+    # 3. Dynamic ref upstream & downstream dependency excerpts
+    if dynamic_refs:
+        # Build reverse dependency index on target sheets
+        downstream: dict[tuple[str, str], list[str]] = {}
+        for sh, sh_data in sheets_fp.items():
+            if not isinstance(sh_data, dict):
+                continue
+            for coord, cmeta in (sh_data.get("cells") or {}).items():
+                f_txt = cmeta.get("formula") if isinstance(cmeta, dict) else None
+                if not isinstance(f_txt, str):
+                    continue
+                for m_ref in _CELL_REF_SCAN_RE.finditer(f_txt):
+                    ref_sh = (m_ref.group(1) or m_ref.group(2) or sh).strip()
+                    ref_coord = f"{m_ref.group(3).upper()}{m_ref.group(4)}"
+                    downstream.setdefault((ref_sh, ref_coord), []).append(f"{sh}!{coord}")
+
+        for d in dynamic_refs[:30]:
+            d_sh = str(d.get("sheet") or "")
+            d_cell = str(d.get("cell") or "").upper()
+            d_form = str(d.get("formula") or "")
+            up_refs: list[str] = []
+            for m_ref in _CELL_REF_SCAN_RE.finditer(d_form):
+                r_sh = (m_ref.group(1) or m_ref.group(2) or d_sh).strip()
+                r_coord = f"{m_ref.group(3).upper()}{m_ref.group(4)}"
+                r_val = ((sheets_fp.get(r_sh) or {}).get("cells") or {}).get(r_coord, {}).get("cached_value")
+                up_refs.append(f"{r_sh}!{r_coord}={r_val!r}")
+            down_refs = downstream.get((d_sh, d_cell), [])[:5]
+            details["dynamic_dep_excerpts"].append(
+                {
+                    "sheet": d_sh,
+                    "cell": d_cell,
+                    "formula": d_form,
+                    "upstream": up_refs[:8],
+                    "downstream": down_refs,
+                }
+            )
+    return details
+
+
 def _render_review_pack_md(
     result: dict[str, Any],
     ticker: str,
     summary_10lines: str,
+    *,
+    candidate_path: Path | None = None,
+    coord_map: dict[str, Any] | None = None,
+    user_request: str | None = None,
 ) -> str:
+    dyn = result.get("dynamic_refs") or []
+    details = _extract_review_pack_details(candidate_path, ticker, coord_map, dyn)
     lines = [
-        f"# Read-Only Model Review Pack ({ticker.upper()})",
+        f"# 模型只读审查摘录（{ticker.upper()}）",
         "",
         f"- **model_sha256**: `{result['candidate_sha256']}`",
         "",
-        "## 1. Key Summary",
+        "## 1. 关键数字变更摘要",
         summary_10lines,
         "",
-        "## 2. Dynamic References (`INDIRECT` / `OFFSET`)",
+        "## 2. 本轮新增/修改的驱动假设、管理层指引与变更记录",
     ]
-    dyn = result.get("dynamic_refs") or []
-    if not dyn:
-        lines.append("- None")
+    if details["drivers_and_guidance"]:
+        for item in details["drivers_and_guidance"][:30]:
+            lines.append(f"- {item}")
+    else:
+        lines.append("- 本轮未检测到单独标注的驱动假设或指引输入格变更。")
+    if details["changelog_lines"]:
+        lines.append("")
+        lines.append("### 变更记录（README & Changelog）")
+        for cl in details["changelog_lines"]:
+            lines.append(f"- {cl}")
+    lines.extend(
+        [
+            "",
+            "## 3. 动态引用公式（`INDIRECT` / `OFFSET`）及上下游依赖、关键预测行公式抽样",
+            "### 动态引用公式与依赖摘录",
+        ]
+    )
+    if not details["dynamic_dep_excerpts"] and not dyn:
+        lines.append("- 无动态引用公式。")
+    elif details["dynamic_dep_excerpts"]:
+        for d in details["dynamic_dep_excerpts"]:
+            up_s = ", ".join(d["upstream"]) if d["upstream"] else "无静态解析上游"
+            down_s = ", ".join(d["downstream"]) if d["downstream"] else "无直接下游引用"
+            lines.append(
+                f"- `{d['sheet']}!{d['cell']}`: `{d['formula']}` | 上游：{up_s} | 下游：{down_s}"
+            )
     else:
         for d in dyn[:30]:
             lines.append(f"- `{d['sheet']}!{d['cell']}`: `{d['formula']}`")
+    lines.append("")
+    lines.append("### 关键收入/利润/每股收益预测行公式抽样")
+    if details["key_forecast_formulas"]:
+        lines.extend(details["key_forecast_formulas"])
+    else:
+        lines.append("- 未定位到标准预测行锚点。")
+    if user_request and str(user_request).strip():
+        lines.extend(
+            [
+                "",
+                "## 4. 用户原始要求",
+                "<user_verbatim_request>",
+                str(user_request).strip(),
+                "</user_verbatim_request>",
+            ]
+        )
     lines.append("")
     return "\n".join(lines)
 
@@ -2993,6 +3942,8 @@ def write_check_and_ledger(
     append_revision: bool = False,
     failed_stages: list[str] | None = None,
     manual: bool = False,
+    enabled_stages: list[str] | None = None,
+    user_request: str | None = None,
 ) -> dict[str, Any]:
     """Run C01-C14, write ``model_dump/{model-check.md,model-review-pack.md,remaining-issues.md,model-verification.json}``."""
     if manual and isinstance(run_id, str) and run_id.strip():
@@ -3080,7 +4031,25 @@ def write_check_and_ledger(
 
     check_md_path.write_text(_render_check_md(res, ticker, f_stages, run_id=eff_run_id), encoding="utf-8")
     summary_10 = _render_summary_10lines(res, ticker, cons_diff if cons_valid else None)
-    review_pack_path.write_text(_render_review_pack_md(res, ticker, summary_10), encoding="utf-8")
+    eff_user_req = user_request
+    if not eff_user_req:
+        req_file = dump_dir / "user-request.txt"
+        if req_file.is_file():
+            try:
+                eff_user_req = req_file.read_text(encoding="utf-8").strip() or None
+            except Exception:
+                eff_user_req = None
+    review_pack_path.write_text(
+        _render_review_pack_md(
+            res,
+            ticker,
+            summary_10,
+            candidate_path=cand,
+            coord_map=cm,
+            user_request=eff_user_req,
+        ),
+        encoding="utf-8",
+    )
 
     has_open = (len(actionable_list) > 0) or (len(f_stages) > 0)
     cand_full_calc_actual = bool(res.get("full_calc_on_load"))
@@ -3144,6 +4113,12 @@ def write_check_and_ledger(
     }
     rounds.append(round_entry)
 
+    raw_en_stages = (
+        enabled_stages
+        if enabled_stages is not None
+        else ((existing or {}).get("enabled_stages") or [])
+    )
+    eff_enabled = list(dict.fromkeys(["check", "consensus", *raw_en_stages]))
     ledger = {
         "schema_version": 2,
         "workflow": workflow,
@@ -3154,7 +4129,7 @@ def write_check_and_ledger(
         "baseline_sha256": res.get("baseline_sha256"),
         "calc_engine": "libreoffice",
         "independent_verify": False,
-        "enabled_stages": ["check", "consensus"],
+        "enabled_stages": eff_enabled,
         "fix_rounds": eff_fix_rounds,
         "failed_stages": f_stages,
         "missing_required_sheets": list(res.get("missing_required_sheets") or []),
@@ -3180,6 +4155,283 @@ def write_check_and_ledger(
     }
 
 
+def update_p1_ledger(
+    *,
+    workspace_dir: str | Path,
+    ticker: str,
+    research_dir: str | Path,
+    candidate_path: str | Path,
+    enabled_stages: list[str] | None = None,
+    audit_failed: bool = False,
+    audit_reused_sha: str | None = None,
+    review_result: dict[str, Any] | None = None,
+    review_failed: bool = False,
+    review_mode: str | None = None,
+    review_note: str | None = None,
+    modeling_model: str | None = None,
+    reviewer_model: str | None = None,
+    review_attached_files: list[dict[str, Any]] | None = None,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Attach P1 Stage 4 (hint-only audit) and Stage 5 (review) evidence or failure records to ``model-verification.json``."""
+    ws = Path(workspace_dir).expanduser().resolve()
+    rdir = Path(research_dir).expanduser().resolve()
+    dump_dir = rdir / "model_dump"
+    ledger_path = dump_dir / "model-verification.json"
+    rem_path = dump_dir / "remaining-issues.md"
+    cand = Path(candidate_path).expanduser().resolve()
+
+    ledger = _load_existing_ledger(ledger_path)
+    if not isinstance(ledger, dict):
+        raise ValueError(f"missing or corrupt ledger: {ledger_path}")
+    rounds = list(ledger.get("rounds") or [])
+    if not rounds:
+        raise ValueError("ledger rounds[] is empty")
+
+    cand_sha = model_fingerprint.file_sha256(cand) if cand.is_file() else str(ledger.get("final_model_sha256") or "")
+    last_round = dict(rounds[-1])
+    evidence = dict(last_round.get("evidence") or {})
+    f_stages = [str(s).strip() for s in (last_round.get("failed_stages") or []) if str(s).strip()]
+
+    eff_enabled = list(
+        dict.fromkeys(
+            [
+                "check",
+                "consensus",
+                *(enabled_stages or ledger.get("enabled_stages") or ["audit", "review"]),
+            ]
+        )
+    )
+
+    p1_open_findings: list[dict[str, Any]] = []
+    audit_possible_mismatch_items: list[str] = []
+
+    # --- Stage 4: hint-only audit (never adds actionable / never triggers fix loop) ---
+    audit_report_info: dict[str, Any] | None = None
+    if "audit" in eff_enabled:
+        audit_json_p = dump_dir / "model-audit.json"
+        audit_md_p = dump_dir / "model-audit.md"
+        if audit_failed:
+            if "audit" not in f_stages:
+                f_stages.append("audit")
+            evidence.pop("audit", None)
+        elif audit_reused_sha:
+            # Direct adjacent-round report_revision audit reuse (never trusts ledger flags):
+            # 1) Direct predecessor round (rounds[-2]) must hold valid audit evidence;
+            # 2) Directly compare historical column cell values between predecessor candidate and
+            #    current candidate on disk (zero historical changes required);
+            # 3) Disk model-audit.json/.md must validate (including recomputed 3-state counts).
+            pred = _direct_predecessor_audit_info(ledger, current_round_index=len(rounds) - 1)
+            want_reuse_sha = str(audit_reused_sha).strip().lower()
+            prev_cand_p = (
+                _resolve_ws_path(ws, pred.get("predecessor_candidate_path"))
+                if pred.get("valid")
+                else None
+            )
+            hist_cmp = (
+                _compare_adjacent_historical_cells(
+                    prev_cand_p,
+                    cand,
+                    ticker=ticker,
+                    expected_prev_sha=pred.get("predecessor_model_sha256"),
+                    expected_cur_sha=cand_sha,
+                )
+                if pred.get("valid")
+                else {"ok": False, "historical_changed": True, "changed_cells": [], "reason": str(pred.get("reason") or "invalid_predecessor")}
+            )
+            disk_aud = (
+                _validate_audit_report_on_disk(dump_dir, expected_sha=pred["evidence_model_sha256"])
+                if pred.get("valid")
+                else {"ok": False, "errors": [str(pred.get("reason") or "invalid_predecessor")]}
+            )
+            reuse_valid = (
+                bool(pred.get("valid"))
+                and pred.get("evidence_model_sha256") == want_reuse_sha
+                and str(last_round.get("kind") or "") == "report_revision"
+                and bool(hist_cmp.get("ok"))
+                and not bool(hist_cmp.get("historical_changed"))
+                and bool(disk_aud.get("ok"))
+                and disk_aud.get("counts") is not None
+            )
+            if reuse_valid:
+                audit_report_info = disk_aud
+                audit_possible_mismatch_items = list(disk_aud.get("possible_mismatch_items") or [])
+                evidence["audit"] = {
+                    "path": _rel_or_str(audit_json_p, ws),
+                    "md_path": _rel_or_str(audit_md_p, ws),
+                    "evidence_model_sha256": pred["evidence_model_sha256"],
+                    "predecessor_model_sha256": pred["predecessor_model_sha256"],
+                    "counts": dict(disk_aud["counts"]),
+                    "hint_only": True,
+                }
+                if "audit" in f_stages:
+                    f_stages.remove("audit")
+            else:
+                if "audit" not in f_stages:
+                    f_stages.append("audit")
+                evidence.pop("audit", None)
+        else:
+            disk_aud = _validate_audit_report_on_disk(dump_dir, expected_sha=cand_sha)
+            if disk_aud.get("ok") and disk_aud.get("counts") is not None:
+                audit_report_info = disk_aud
+                norm_counts = dict(disk_aud["counts"])
+                audit_possible_mismatch_items = list(disk_aud.get("possible_mismatch_items") or [])
+                evidence["audit"] = {
+                    "path": _rel_or_str(audit_json_p, ws),
+                    "md_path": _rel_or_str(audit_md_p, ws),
+                    "evidence_model_sha256": str(disk_aud["model_sha256"]),
+                    "counts": norm_counts,
+                    "hint_only": True,
+                }
+                if "audit" in f_stages:
+                    f_stages.remove("audit")
+            else:
+                if "audit" not in f_stages:
+                    f_stages.append("audit")
+                evidence.pop("audit", None)
+
+    # --- Stage 5: review ---
+    eff_review_mode = review_mode or ledger.get("review_mode")
+    eff_review_note = review_note if review_note is not None else ledger.get("review_note")
+    if eff_review_mode == "same_family_fallback" and not (eff_review_note and "未能异族审查" in str(eff_review_note)):
+        eff_review_note = "未能异族审查（当前仅单一模型家族可用，已按同家族回退执行）"
+
+    if "review" in eff_enabled:
+        review_pack_p = dump_dir / "model-review-pack.md"
+        if review_failed or not isinstance(review_result, dict):
+            if "review" not in f_stages:
+                f_stages.append("review")
+            evidence.pop("review", None)
+        else:
+            verdict = str(review_result.get("verdict") or "").strip().lower()
+            must_fix = [str(x).strip() for x in (review_result.get("must_fix") or []) if str(x).strip()]
+            notes = [str(x).strip() for x in (review_result.get("notes") or []) if str(x).strip()]
+            if verdict not in ("pass", "revise"):
+                if "review" not in f_stages:
+                    f_stages.append("review")
+                evidence.pop("review", None)
+            else:
+                if must_fix and verdict == "pass":
+                    verdict = "revise"
+                rp_file_sha: str | None = None
+                if review_pack_p.is_file() and review_pack_p.stat().st_size > 0:
+                    rp_file_sha = hashlib.sha256(review_pack_p.read_bytes()).hexdigest()
+                rev_ev: dict[str, Any] = {
+                    "review_pack_path": _rel_or_str(review_pack_p, ws) if review_pack_p.is_file() else None,
+                    "review_pack_sha256": rp_file_sha,
+                    "evidence_model_sha256": cand_sha,
+                    "verdict": verdict,
+                    "summary": str(review_result.get("summary") or "").strip(),
+                    "must_fix_count": len(must_fix),
+                    "must_fix": must_fix,
+                    "notes_count": len(notes),
+                    "notes": notes,
+                    "review_mode": eff_review_mode,
+                    "modeling_model": modeling_model,
+                    "reviewer_model": reviewer_model,
+                    "review_note": eff_review_note,
+                }
+                if isinstance(review_attached_files, list) and review_attached_files:
+                    rev_ev["attached_files"] = list(review_attached_files)
+                    for att in review_attached_files:
+                        if (
+                            isinstance(att, dict)
+                            and Path(str(att.get("path") or "")).name.lower() == "model-review-pack.md"
+                        ):
+                            inj_sha = str(att.get("injected_sha256") or "").strip().lower()
+                            if att.get("exists") and _SHA64_RE.match(inj_sha):
+                                rev_ev["injected_review_pack_sha256"] = inj_sha
+                            break
+                evidence["review"] = rev_ev
+                if "review" in f_stages:
+                    f_stages.remove("review")
+                for mf in must_fix:
+                    _add_finding(p1_open_findings, "REVIEW", "actionable", mf)
+
+    # Determine whether any check actionable issues, review must_fix, failed stages,
+    # or hint-only POSSIBLE_MISMATCH items need to be surfaced in remaining-issues.md.
+    chk_counts = (evidence.get("check") or {}).get("counts") or last_round.get("counts") or {}
+    chk_actionable = int(chk_counts.get("actionable", 0)) if isinstance(chk_counts, dict) else 0
+    has_open = (
+        (chk_actionable > 0)
+        or (len(p1_open_findings) > 0)
+        or (len(f_stages) > 0)
+        or (len(audit_possible_mismatch_items) > 0)
+    )
+
+    if ledger.get("final_status") == "failed_unusable":
+        final_status = "failed_unusable"
+    elif has_open:
+        final_status = "delivered_with_open_issues"
+        existing_rem_lines: list[str] = []
+        if rem_path.is_file():
+            for ln in rem_path.read_text(encoding="utf-8").splitlines():
+                if (
+                    ln.startswith("> - ")
+                    and "[阶段降级记录]" not in ln
+                    and "[AUDIT" not in ln
+                    and "[历史数字核验" not in ln
+                    and "[REVIEW" not in ln
+                ):
+                    existing_rem_lines.append(ln)
+        rem_text = _render_remaining_issues_md(
+            p1_open_findings,
+            f_stages,
+            cand_sha,
+            audit_possible_mismatches=audit_possible_mismatch_items,
+        )
+        if existing_rem_lines:
+            rem_text = rem_text.rstrip() + "\n" + "\n".join(existing_rem_lines) + "\n"
+        rem_path.write_text(rem_text, encoding="utf-8")
+    else:
+        final_status = "pass"
+        if rem_path.exists():
+            rem_path.unlink()
+
+    last_round["failed_stages"] = f_stages
+    last_round["evidence"] = evidence
+    if run_id and not last_round.get("run_id"):
+        last_round["run_id"] = run_id
+    rounds[-1] = last_round
+
+    ledger["enabled_stages"] = eff_enabled
+    ledger["failed_stages"] = f_stages
+    ledger["rounds"] = rounds
+    ledger["final_status"] = final_status
+    ledger["remaining_issues_path"] = _rel_or_str(rem_path, ws) if has_open else None
+    if eff_review_mode:
+        ledger["review_mode"] = eff_review_mode
+    if eff_review_note:
+        ledger["review_note"] = eff_review_note
+    if modeling_model:
+        ledger["modeling_model"] = modeling_model
+    if reviewer_model:
+        ledger["reviewer_model"] = reviewer_model
+    if run_id and not ledger.get("run_id"):
+        ledger["run_id"] = run_id
+
+    ledger_path.write_text(json.dumps(ledger, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return {
+        "status": "ok",
+        "final_status": final_status,
+        "enabled_stages": eff_enabled,
+        "failed_stages": f_stages,
+        "p1_actionable_count": len(p1_open_findings),
+        "p1_actionable_issues": [f["message"] for f in p1_open_findings],
+        "audit_counts": (audit_report_info or {}).get("counts"),
+        "audit_model_sha256": (audit_report_info or {}).get("model_sha256"),
+        "audit_possible_mismatch_items": list(audit_possible_mismatch_items),
+        "audit_missing_evidence_items": list((audit_report_info or {}).get("missing_evidence_items") or []),
+        "review_mode": eff_review_mode,
+        "review_note": eff_review_note,
+        "modeling_model": modeling_model or ledger.get("modeling_model"),
+        "reviewer_model": reviewer_model or ledger.get("reviewer_model"),
+        "ledger_path": str(ledger_path),
+        "remaining_issues_path": str(rem_path) if has_open else None,
+        "ledger": ledger,
+    }
+
+
 def write_fallback_ledger(
     *,
     workspace_dir: str | Path,
@@ -3196,6 +4448,7 @@ def write_fallback_ledger(
     fix_rounds: int | None = None,
     reason: str | None = None,
     manual: bool = False,
+    enabled_stages: list[str] | None = None,
 ) -> dict[str, Any]:
     """Write ``model-verification.json`` & ``remaining-issues.md`` when stage reports were never created (§3.2)."""
     if manual and isinstance(run_id, str) and run_id.strip():
@@ -3305,6 +4558,75 @@ def write_fallback_ledger(
     if "check" not in f_stages and not check_matched:
         f_stages.append("check")
 
+    raw_fb_en = (
+        enabled_stages
+        if enabled_stages is not None
+        else ((existing or {}).get("enabled_stages") or [])
+    )
+    eff_enabled = list(dict.fromkeys(["check", "consensus", *raw_fb_en]))
+    prior_last_round = (
+        existing.get("rounds")[-1]
+        if isinstance(existing, dict)
+        and isinstance(existing.get("rounds"), list)
+        and existing.get("rounds")
+        and isinstance(existing.get("rounds")[-1], dict)
+        else {}
+    )
+    prior_ev = prior_last_round.get("evidence") if isinstance(prior_last_round.get("evidence"), dict) else {}
+    prior_round_sha = str(prior_last_round.get("model_sha256") or "").strip().lower()
+    audit_possible_mismatch_items: list[str] = []
+
+    if "audit" in eff_enabled and "audit" not in f_stages:
+        audit_json_p = dump_dir / "model-audit.json"
+        audit_md_p = dump_dir / "model-audit.md"
+        disk_aud = (
+            _validate_audit_report_on_disk(dump_dir, expected_sha=cand_sha)
+            if cand_sha
+            else {"ok": False}
+        )
+        if disk_aud.get("ok") and disk_aud.get("counts") is not None:
+            evidence["audit"] = {
+                "path": _rel_or_str(audit_json_p, ws),
+                "md_path": _rel_or_str(audit_md_p, ws),
+                "evidence_model_sha256": str(disk_aud["model_sha256"]),
+                "counts": dict(disk_aud["counts"]),
+                "hint_only": True,
+            }
+            audit_possible_mismatch_items = list(disk_aud.get("possible_mismatch_items") or [])
+        else:
+            prev_aud = prior_ev.get("audit")
+            prev_aud_sha = (
+                str(prev_aud.get("evidence_model_sha256") or "").strip().lower()
+                if isinstance(prev_aud, dict)
+                else ""
+            )
+            disk_aud_prev = (
+                _validate_audit_report_on_disk(dump_dir, expected_sha=prev_aud_sha)
+                if (cand_sha and prior_round_sha == cand_sha.lower() and prev_aud_sha)
+                else {"ok": False}
+            )
+            if disk_aud_prev.get("ok") and disk_aud_prev.get("counts") is not None:
+                preserved_aud = dict(prev_aud)
+                preserved_aud["evidence_model_sha256"] = str(disk_aud_prev["model_sha256"])
+                preserved_aud["counts"] = dict(disk_aud_prev["counts"])
+                preserved_aud["hint_only"] = True
+                evidence["audit"] = preserved_aud
+                audit_possible_mismatch_items = list(disk_aud_prev.get("possible_mismatch_items") or [])
+            else:
+                f_stages.append("audit")
+
+    if "review" in eff_enabled and "review" not in f_stages:
+        prev_rev = prior_ev.get("review")
+        prev_rev_sha = (
+            str(prev_rev.get("evidence_model_sha256") or "").strip().lower()
+            if isinstance(prev_rev, dict)
+            else ""
+        )
+        if cand_sha and prev_rev_sha == cand_sha.lower():
+            evidence["review"] = dict(prev_rev)
+        else:
+            f_stages.append("review")
+
     round_entry = {
         "round_index": len(rounds) + 1,
         "kind": kind,
@@ -3335,13 +4657,37 @@ def write_fallback_ledger(
             "actionable",
             f"full-coverage ({eff_mode}) missing required worksheets per model-spec.md: {', '.join(missing_required_sheets)}",
         )
+    preserved_rev = evidence.get("review")
+    if isinstance(preserved_rev, dict):
+        for mf in preserved_rev.get("must_fix") or ():
+            mf_s = str(mf or "").strip()
+            if mf_s:
+                _add_finding(fallback_findings, "REVIEW", "actionable", mf_s)
+    existing_rem_lines: list[str] = []
+    if cand_sha and prior_round_sha == cand_sha.lower() and rem_path.is_file():
+        for ln in rem_path.read_text(encoding="utf-8").splitlines():
+            if (
+                ln.startswith("> - ")
+                and "[阶段降级记录]" not in ln
+                and "[补充说明]" not in ln
+                and "[不可读错误]" not in ln
+                and "[公式重算提示]" not in ln
+                and "[AUDIT" not in ln
+                and "[历史数字核验" not in ln
+                and "[REVIEW" not in ln
+                and (not missing_required_sheets or "[C01 " not in ln)
+            ):
+                existing_rem_lines.append(ln)
     rem_text = _render_remaining_issues_md(
         fallback_findings,
         f_stages,
         cand_sha,
+        audit_possible_mismatches=audit_possible_mismatch_items,
         needs_excel_recalc_note=needs_excel_recalc_fb,
         full_calc_on_load=needs_excel_recalc_fb,
     )
+    if existing_rem_lines:
+        rem_text = rem_text.rstrip() + "\n" + "\n".join(existing_rem_lines) + "\n"
     if reason:
         rem_text += f"> - `[补充说明]` {reason}\n"
     if not ok_read:
@@ -3360,7 +4706,7 @@ def write_fallback_ledger(
         "baseline_sha256": base_sha or (existing or {}).get("baseline_sha256"),
         "calc_engine": "libreoffice",
         "independent_verify": False,
-        "enabled_stages": list((existing or {}).get("enabled_stages") or ["check", "consensus"]),
+        "enabled_stages": eff_enabled,
         "fix_rounds": eff_fix,
         "failed_stages": f_stages,
         "missing_required_sheets": missing_required_sheets,
@@ -3370,6 +4716,11 @@ def write_fallback_ledger(
         "final_model_sha256": cand_sha if ok_read else None,
         "remaining_issues_path": _rel_or_str(rem_path, ws),
     }
+    if isinstance(preserved_rev, dict):
+        for rk in ("review_mode", "review_note", "modeling_model", "reviewer_model"):
+            rv = preserved_rev.get(rk) or (existing or {}).get(rk)
+            if rv:
+                ledger[rk] = rv
     ledger_path.write_text(json.dumps(ledger, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     return {
@@ -3628,6 +4979,264 @@ def verify_done(
                     errors.append("completed stage 'consensus' missing evidence_model_sha256 in ledger")
                 elif final_model_sha and str(ev_c_sha).lower() != final_model_sha:
                     errors.append(f"consensus evidence sha {ev_c_sha} != final_model_sha256 {final_model_sha}")
+            elif st == "audit":
+                ev_audit = evidence.get("audit") or {}
+                disk_aud = _validate_audit_report_on_disk(dump_dir)
+                if not disk_aud.get("ok"):
+                    for aerr in disk_aud.get("errors") or ():
+                        errors.append(f"completed stage 'audit': {aerr}")
+                else:
+                    a_sha = str(disk_aud["model_sha256"] or "").strip().lower()
+                    ev_a_sha = str(ev_audit.get("evidence_model_sha256") or "").strip().lower()
+                    if not ev_a_sha:
+                        errors.append("completed stage 'audit' missing evidence_model_sha256 in ledger")
+                    elif a_sha and ev_a_sha != a_sha:
+                        errors.append(f"audit evidence sha {ev_a_sha} != model-audit.json model_sha256 {a_sha}")
+                    # Counts consistency between model-audit.json, model-audit.md (verified above), and ledger
+                    a_counts = disk_aud["counts"] or {}
+                    l_counts = ev_audit.get("counts") or {}
+                    for ck in ("MATCH", "POSSIBLE_MISMATCH", "MISSING_EVIDENCE"):
+                        if ck not in l_counts or int(l_counts[ck]) != int(a_counts[ck]):
+                            errors.append(
+                                f"model-audit.json count mismatch for {ck}: report={a_counts.get(ck)} vs ledger={l_counts.get(ck)}"
+                            )
+                    if int(a_counts.get("POSSIBLE_MISMATCH") or 0) > 0:
+                        if final_status != "delivered_with_open_issues":
+                            errors.append(
+                                f"final_status={final_status!r} conflicts with POSSIBLE_MISMATCH={a_counts['POSSIBLE_MISMATCH']} (must surface in remaining-issues.md)"
+                            )
+                        else:
+                            rem_lines = rem_text.splitlines()
+                            pm_raw_items = [
+                                it
+                                for it in ((disk_aud.get("doc") or {}).get("items") or ())
+                                if isinstance(it, dict) and str(it.get("verdict") or "").strip() == "POSSIBLE_MISMATCH"
+                            ]
+                            for pm_it in pm_raw_items:
+                                cell_ref = f"{pm_it.get('sheet')}!{pm_it.get('cell')}"
+                                cite_s = str(pm_it.get("citation_note") or pm_it.get("source") or "").strip()
+                                mod_v = pm_it.get("model_value")
+                                exp_v = pm_it.get("expected_value")
+                                quote_s = str(pm_it.get("quote") or "").strip().replace("\n", " ")
+                                if not cite_s or cite_s in ("none", "未标出处"):
+                                    errors.append(
+                                        f"POSSIBLE_MISMATCH for {cell_ref} missing cited source in model-audit.json"
+                                    )
+                                if not (isinstance(mod_v, (int, float)) and not isinstance(mod_v, bool)):
+                                    errors.append(
+                                        f"POSSIBLE_MISMATCH for {cell_ref} missing numeric model_value in model-audit.json"
+                                    )
+                                if not (isinstance(exp_v, (int, float)) and not isinstance(exp_v, bool)):
+                                    errors.append(
+                                        f"POSSIBLE_MISMATCH for {cell_ref} missing numeric expected_value in model-audit.json"
+                                    )
+                                if not quote_s:
+                                    errors.append(
+                                        f"POSSIBLE_MISMATCH for {cell_ref} missing source excerpt quote in model-audit.json"
+                                    )
+                                matched_lines = [
+                                    ln for ln in rem_lines if "POSSIBLE_MISMATCH" in ln and cell_ref in ln
+                                ]
+                                if not matched_lines:
+                                    errors.append(
+                                        f"remaining-issues.md missing POSSIBLE_MISMATCH entry for {cell_ref}"
+                                    )
+                                    continue
+                                line_blob = "\n".join(matched_lines)
+                                if cite_s and cite_s not in line_blob:
+                                    errors.append(
+                                        f"remaining-issues.md POSSIBLE_MISMATCH for {cell_ref} missing cited source ({cite_s})"
+                                    )
+                                if isinstance(mod_v, (int, float)) and not isinstance(mod_v, bool):
+                                    mod_fmt = f"{float(mod_v):,.2f}"
+                                    if mod_fmt not in line_blob and str(mod_v) not in line_blob:
+                                        errors.append(
+                                            f"remaining-issues.md POSSIBLE_MISMATCH for {cell_ref} missing model value ({mod_fmt})"
+                                        )
+                                if isinstance(exp_v, (int, float)) and not isinstance(exp_v, bool):
+                                    exp_fmt = f"{float(exp_v):,.2f}"
+                                    if exp_fmt not in line_blob and str(exp_v) not in line_blob:
+                                        errors.append(
+                                            f"remaining-issues.md POSSIBLE_MISMATCH for {cell_ref} missing source value ({exp_fmt})"
+                                        )
+                                if quote_s:
+                                    q_trunc = (quote_s[:177] + "...") if len(quote_s) > 180 else quote_s
+                                    if "原文摘录：" not in line_blob or (q_trunc not in line_blob and quote_s not in line_blob):
+                                        errors.append(
+                                            f"remaining-issues.md POSSIBLE_MISMATCH for {cell_ref} missing source excerpt"
+                                        )
+                    # Direct adjacent-round version chaining (NEVER trusts ledger flags):
+                    # Either matches final_model_sha256 directly, OR walks every adjacent pair
+                    # of rounds back to an anchor round directly audited with model_sha256 == a_sha,
+                    # requiring a full 64-hex candidate SHA on EVERY hop and exact historical cell equality.
+                    if final_model_sha and a_sha and a_sha != final_model_sha:
+                        if str(last_round.get("kind") or "") != "report_revision":
+                            errors.append(
+                                f"stale model-audit.json: audit sha ({a_sha}) != final_model_sha256 ({final_model_sha})"
+                            )
+                        else:
+                            chain_ok = False
+                            idx = len(rounds) - 1
+                            while idx >= 0:
+                                cur_r = rounds[idx] if isinstance(rounds[idx], dict) else {}
+                                cur_mod_sha = str(cur_r.get("model_sha256") or "").strip().lower()
+                                cur_cand_p = _resolve_ws_path(ws, cur_r.get("candidate_path"))
+                                cur_failed = [
+                                    str(s).strip()
+                                    for s in (cur_r.get("failed_stages") or [])
+                                    if str(s).strip()
+                                ]
+                                cur_aud = (cur_r.get("evidence") or {}).get("audit")
+                                if "audit" in cur_failed or not isinstance(cur_aud, dict):
+                                    errors.append(
+                                        f"report_revision audit chain broken at round {idx}: missing or failed audit evidence"
+                                    )
+                                    break
+                                if not _SHA64_RE.match(cur_mod_sha):
+                                    errors.append(
+                                        f"report_revision audit chain broken at round {idx}: missing or invalid 64-hex model_sha256 ({cur_mod_sha!r})"
+                                    )
+                                    break
+                                cur_ev_sha = str(cur_aud.get("evidence_model_sha256") or "").strip().lower()
+                                cur_cnts = cur_aud.get("counts") or {}
+                                if cur_ev_sha != a_sha:
+                                    errors.append(
+                                        f"report_revision audit chain broken at round {idx}: evidence_model_sha256 ({cur_ev_sha[:12]}) != {a_sha[:12]}"
+                                    )
+                                    break
+                                if not all(
+                                    isinstance(cur_cnts.get(ck), int) and not isinstance(cur_cnts.get(ck), bool) and int(cur_cnts[ck]) >= 0
+                                    for ck in ("MATCH", "POSSIBLE_MISMATCH", "MISSING_EVIDENCE")
+                                ):
+                                    errors.append(
+                                        f"report_revision audit chain broken at round {idx}: invalid audit counts ({cur_cnts!r})"
+                                    )
+                                    break
+                                if cur_cand_p is None or not cur_cand_p.is_file():
+                                    errors.append(
+                                        f"report_revision audit chain broken at round {idx}: candidate workbook missing on disk ({cur_r.get('candidate_path')!r})"
+                                    )
+                                    break
+                                # Reached anchor round directly audited against a_sha
+                                if cur_mod_sha == a_sha:
+                                    live_anchor_sha = model_fingerprint.file_sha256(cur_cand_p).lower()
+                                    if live_anchor_sha != a_sha:
+                                        errors.append(
+                                            f"report_revision audit chain broken at anchor round {idx}: disk SHA ({live_anchor_sha[:12]}) != audit SHA ({a_sha[:12]})"
+                                        )
+                                        break
+                                    chain_ok = True
+                                    break
+                                # Otherwise this round MUST be a report_revision whose historical cells
+                                # match its direct predecessor rounds[idx - 1] on disk with full 64-hex SHAs.
+                                if str(cur_r.get("kind") or "") != "report_revision":
+                                    errors.append(
+                                        f"report_revision audit chain broken at round {idx}: non-revision round {cur_mod_sha[:12]} != {a_sha[:12]}"
+                                    )
+                                    break
+                                if idx == 0:
+                                    errors.append(
+                                        "report_revision audit chain reached round 0 without finding direct audited anchor"
+                                    )
+                                    break
+                                prev_r = rounds[idx - 1] if isinstance(rounds[idx - 1], dict) else {}
+                                prev_mod_sha = str(prev_r.get("model_sha256") or "").strip().lower()
+                                if not _SHA64_RE.match(prev_mod_sha):
+                                    errors.append(
+                                        f"report_revision audit chain broken at round {idx}: predecessor round {idx - 1} missing or invalid 64-hex model_sha256 ({prev_mod_sha!r})"
+                                    )
+                                    break
+                                prev_cand_p = _resolve_ws_path(ws, prev_r.get("candidate_path"))
+                                cmp = _compare_adjacent_historical_cells(
+                                    prev_cand_p,
+                                    cur_cand_p,
+                                    ticker=want_tk or ledger_tk,
+                                    expected_prev_sha=prev_mod_sha,
+                                    expected_cur_sha=cur_mod_sha,
+                                )
+                                if not cmp.get("ok"):
+                                    errors.append(
+                                        f"report_revision audit chain broken at round {idx}: cannot compare adjacent candidates ({cmp.get('reason')})"
+                                    )
+                                    break
+                                if cmp.get("historical_changed"):
+                                    errors.append(
+                                        f"report_revision audit chain broken at round {idx}: modified historical cells ({', '.join((cmp.get('changed_cells') or [])[:5])}) without fresh model-audit.json"
+                                    )
+                                    break
+                                idx -= 1
+                            if not chain_ok and not any("report_revision" in e for e in errors):
+                                errors.append(
+                                    f"report_revision reused model-audit.json ({a_sha[:12]}) has no unbroken chain to a valid audited round"
+                                )
+            elif st == "review":
+                rp_p = dump_dir / "model-review-pack.md"
+                ev_rev = evidence.get("review") or {}
+                if not rp_p.is_file() or rp_p.stat().st_size == 0:
+                    errors.append(f"completed stage 'review' missing non-empty {rp_p}")
+                else:
+                    rp_bytes = rp_p.read_bytes()
+                    rp_text = rp_bytes.decode("utf-8", errors="replace")
+                    m_rp_sha = _AUDIT_MD_SHA_RE.search(rp_text)
+                    if not m_rp_sha:
+                        errors.append(
+                            "model-review-pack.md missing structured full 64-hex model_sha256 metadata field"
+                        )
+                    elif final_model_sha and m_rp_sha.group(1).lower() != final_model_sha:
+                        errors.append(
+                            f"model-review-pack.md model_sha256 ({m_rp_sha.group(1).lower()}) != final_model_sha256 ({final_model_sha})"
+                        )
+                    live_rp_sha = hashlib.sha256(rp_bytes).hexdigest().lower()
+                    recorded_rp_sha = str(ev_rev.get("review_pack_sha256") or "").strip().lower()
+                    if recorded_rp_sha and live_rp_sha != recorded_rp_sha:
+                        errors.append(
+                            f"model-review-pack.md file digest ({live_rp_sha[:12]}) != ledger review_pack_sha256 ({recorded_rp_sha[:12]})"
+                        )
+                    att_list = ev_rev.get("attached_files")
+                    rp_att = None
+                    if isinstance(att_list, list):
+                        for att in att_list:
+                            if not isinstance(att, dict):
+                                continue
+                            att_p = str(att.get("path") or "").strip()
+                            if att_p and Path(att_p).name.lower() == "model-review-pack.md":
+                                rp_att = att
+                                break
+                    if rp_att is None:
+                        errors.append(
+                            "completed stage 'review' missing injected attachment record for model-review-pack.md"
+                        )
+                    elif not rp_att.get("exists"):
+                        errors.append(
+                            f"completed stage 'review' failed to read model-review-pack.md at injection (status={rp_att.get('status')!r})"
+                        )
+                    else:
+                        att_inj_sha = str(rp_att.get("injected_sha256") or "").strip().lower()
+                        if not _SHA64_RE.match(att_inj_sha):
+                            errors.append(
+                                "completed stage 'review' missing valid 64-hex injected_sha256 for model-review-pack.md"
+                            )
+                        elif live_rp_sha != att_inj_sha:
+                            errors.append(
+                                f"model-review-pack.md file digest ({live_rp_sha[:12]}) != injected_sha256 ({att_inj_sha[:12]})"
+                            )
+                ev_r_sha = str(ev_rev.get("evidence_model_sha256") or "").strip().lower()
+                if not ev_r_sha:
+                    errors.append("completed stage 'review' missing evidence_model_sha256 in ledger")
+                elif final_model_sha and ev_r_sha != final_model_sha:
+                    errors.append(f"review evidence sha {ev_r_sha} != final_model_sha256 {final_model_sha}")
+                r_verdict = str(ev_rev.get("verdict") or "").strip().lower()
+                if r_verdict not in ("pass", "revise"):
+                    errors.append(f"completed stage 'review' invalid verdict: {r_verdict!r}")
+                elif final_status == "pass" and (r_verdict != "pass" or int(ev_rev.get("must_fix_count") or 0) != 0):
+                    errors.append(
+                        f"final_status='pass' conflicts with review verdict={r_verdict!r}, must_fix_count={ev_rev.get('must_fix_count')}"
+                    )
+                r_mode = str(ev_rev.get("review_mode") or ledger.get("review_mode") or "").strip()
+                if r_mode == "same_family_fallback":
+                    r_note = str(ev_rev.get("review_note") or ledger.get("review_note") or "")
+                    if "未能异族审查" not in r_note:
+                        errors.append("same_family_fallback review must record '未能异族审查' note in ledger")
 
         # Deep-update note rules (§3.2 item 3)
         effective_wf = want_wf or ledger_wf
@@ -3704,6 +5313,8 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--kind", default="modeling", choices=["modeling", "report_revision"])
     p_chk.add_argument("--append-revision", action="store_true")
     p_chk.add_argument("--failed-stages", default="")
+    p_chk.add_argument("--enabled-stages", default="")
+    p_chk.add_argument("--user-request", default=None)
     p_chk.add_argument("--summary", action="store_true")
 
     p_wl = sub.add_parser("write-ledger", help="Write fallback ledger & remaining-issues.md when reports were never generated")
@@ -3713,6 +5324,7 @@ def main(argv: list[str] | None = None) -> int:
     p_wl.add_argument("--candidate", required=True)
     p_wl.add_argument("--kind", default="modeling", choices=["modeling", "report_revision"])
     p_wl.add_argument("--failed-stages", required=True)
+    p_wl.add_argument("--enabled-stages", default="")
     p_wl.add_argument("--run-id", default=None)
     p_wl.add_argument("--manual", action="store_true", help="Pure manual run: write run_id=null without reading .progress.json or existing ledger")
     p_wl.add_argument("--progress-path", default=None)
@@ -3721,6 +5333,32 @@ def main(argv: list[str] | None = None) -> int:
     p_wl.add_argument("--baseline", default=None)
     p_wl.add_argument("--fix-rounds", type=int, default=None)
     p_wl.add_argument("--reason", default=None)
+
+    p_p1 = sub.add_parser("update-p1", help="Update terminal ledger with P1 audit and independent review results")
+    p_p1.add_argument("--workspace", required=True)
+    p_p1.add_argument("--ticker", required=True)
+    p_p1.add_argument("--research-dir", required=True)
+    p_p1.add_argument("--candidate", required=True)
+    p_p1.add_argument("--enabled-stages", default="check,consensus,audit,review")
+    p_p1.add_argument("--audit-failed", action="store_true")
+    p_p1.add_argument("--audit-reused-sha", default=None)
+    p_p1.add_argument("--review-json", default=None, help="JSON string or file path for model-reviewer verdict")
+    p_p1.add_argument("--review-failed", action="store_true")
+    p_p1.add_argument("--review-mode", default=None)
+    p_p1.add_argument("--review-note", default=None)
+    p_p1.add_argument("--modeling-model", default=None)
+    p_p1.add_argument("--reviewer-model", default=None)
+    p_p1.add_argument("--review-attached-files-json", default=None)
+    p_p1.add_argument("--run-id", default=None)
+
+    p_ht = sub.add_parser("check-hist-touched", help="Directly compare historical column cell values against predecessor candidate and check audit reuse eligibility")
+    p_ht.add_argument("--candidate", required=True)
+    p_ht.add_argument("--coord-map", default=None)
+    p_ht.add_argument("--prev-candidate", default=None)
+    p_ht.add_argument("--workspace", default=".")
+    p_ht.add_argument("--ticker", default="")
+    p_ht.add_argument("--research-dir", default=None)
+    p_ht.add_argument("--expected-candidate-sha", default=None)
 
     p_sh = sub.add_parser("check-sheets", help="Independently verify required worksheets directly on candidate .xlsx")
     p_sh.add_argument("--candidate", required=True)
@@ -3740,6 +5378,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "check":
         f_list = [s.strip() for s in args.failed_stages.split(",") if s.strip()]
+        en_list = [s.strip() for s in args.enabled_stages.split(",") if s.strip()] or None
         try:
             res = write_check_and_ledger(
                 workspace_dir=args.workspace,
@@ -3758,6 +5397,8 @@ def main(argv: list[str] | None = None) -> int:
                 append_revision=args.append_revision,
                 failed_stages=f_list,
                 manual=args.manual,
+                enabled_stages=en_list,
+                user_request=args.user_request,
             )
         except ValueError as exc:
             print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
@@ -3769,8 +5410,147 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0 if res["readable"] else 1
 
+    if args.cmd == "update-p1":
+        en_list = [s.strip() for s in args.enabled_stages.split(",") if s.strip()] or None
+        rev_obj: dict[str, Any] | None = None
+        if args.review_json:
+            rp = Path(args.review_json)
+            raw_rev = rp.read_text(encoding="utf-8") if rp.is_file() else args.review_json
+            try:
+                parsed_rev = json.loads(raw_rev)
+                if isinstance(parsed_rev, dict):
+                    rev_obj = parsed_rev
+            except Exception:
+                rev_obj = None
+        rev_att_list: list[dict[str, Any]] | None = None
+        if args.review_attached_files_json:
+            try:
+                parsed_att = json.loads(args.review_attached_files_json)
+                if isinstance(parsed_att, list):
+                    rev_att_list = [x for x in parsed_att if isinstance(x, dict)]
+            except Exception:
+                rev_att_list = None
+        try:
+            res = update_p1_ledger(
+                workspace_dir=args.workspace,
+                ticker=args.ticker,
+                research_dir=args.research_dir,
+                candidate_path=args.candidate,
+                enabled_stages=en_list,
+                audit_failed=args.audit_failed,
+                audit_reused_sha=args.audit_reused_sha,
+                review_result=rev_obj,
+                review_failed=args.review_failed,
+                review_mode=args.review_mode,
+                review_note=args.review_note,
+                modeling_model=args.modeling_model,
+                reviewer_model=args.reviewer_model,
+                review_attached_files=rev_att_list,
+                run_id=args.run_id,
+            )
+        except ValueError as exc:
+            print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        out = {k: v for k, v in res.items() if k != "ledger"}
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "check-hist-touched":
+        ws_ht = Path(args.workspace).expanduser().resolve()
+        cand_ht = Path(args.candidate).expanduser()
+        if not cand_ht.is_absolute():
+            cand_ht = (ws_ht / cand_ht).resolve()
+        can_reuse = False
+        prior_audit_sha = None
+        pred_model_sha = None
+        reuse_reason = None
+        prev_cand_ht: Path | None = None
+        if args.prev_candidate:
+            raw_prev = Path(args.prev_candidate).expanduser()
+            prev_cand_ht = raw_prev.resolve() if raw_prev.is_absolute() else (ws_ht / raw_prev).resolve()
+
+        pred: dict[str, Any] = {"valid": False, "reason": "research_dir_not_provided"}
+        dump_p: Path | None = None
+        if args.research_dir:
+            raw_rd = Path(args.research_dir).expanduser()
+            rd_ht = raw_rd.resolve() if raw_rd.is_absolute() else (ws_ht / raw_rd).resolve()
+            dump_p = rd_ht / "model_dump"
+            ldg = _load_existing_ledger(dump_p / "model-verification.json")
+            cur_idx = None
+            if isinstance(ldg, dict) and isinstance(ldg.get("rounds"), list) and ldg["rounds"]:
+                cand_sha_live = (
+                    model_fingerprint.file_sha256(cand_ht).lower()
+                    if cand_ht.is_file()
+                    else ""
+                )
+                last_r = ldg["rounds"][-1]
+                if isinstance(last_r, dict) and str(last_r.get("model_sha256") or "").lower() == cand_sha_live:
+                    cur_idx = len(ldg["rounds"]) - 1
+            pred = _direct_predecessor_audit_info(ldg, current_round_index=cur_idx)
+            if pred.get("valid") and prev_cand_ht is None and pred.get("predecessor_candidate_path"):
+                prev_cand_ht = _resolve_ws_path(ws_ht, pred.get("predecessor_candidate_path"))
+
+        if prev_cand_ht is not None:
+            cmp_ht = _compare_adjacent_historical_cells(
+                prev_cand_ht,
+                cand_ht,
+                ticker=args.ticker,
+                expected_prev_sha=pred.get("predecessor_model_sha256") if pred.get("valid") else None,
+                expected_cur_sha=args.expected_candidate_sha,
+            )
+            hist_info = {
+                "ok": bool(cmp_ht.get("ok")),
+                "touched_historical": bool(cmp_ht.get("historical_changed")),
+                "cells": list(cmp_ht.get("changed_cells") or []),
+                "unrecognized_columns": list(cmp_ht.get("unrecognized_columns") or []),
+                "reason": cmp_ht.get("reason"),
+            }
+        elif args.coord_map:
+            hist_info = _inspect_coord_map_historical_edits(
+                cand_ht,
+                Path(args.coord_map),
+                ticker=args.ticker,
+                expected_candidate_sha=args.expected_candidate_sha,
+            )
+        else:
+            hist_info = {
+                "ok": False,
+                "touched_historical": True,
+                "cells": ["<prev_candidate_missing>"],
+                "unrecognized_columns": [],
+                "reason": "prev_candidate_missing",
+            }
+
+        reuse_reason = hist_info.get("reason")
+        if dump_p is not None:
+            if pred.get("valid"):
+                prior_audit_sha = pred["evidence_model_sha256"]
+                pred_model_sha = pred["predecessor_model_sha256"]
+                disk_aud = _validate_audit_report_on_disk(dump_p, expected_sha=prior_audit_sha)
+                if (
+                    hist_info.get("ok")
+                    and not hist_info.get("touched_historical")
+                    and disk_aud.get("ok")
+                    and disk_aud.get("counts") is not None
+                ):
+                    can_reuse = True
+                elif not disk_aud.get("ok"):
+                    reuse_reason = "; ".join(disk_aud.get("errors") or ["prior_audit_disk_invalid"])
+            else:
+                reuse_reason = str(pred.get("reason") or "predecessor_invalid")
+        out_ht = {
+            **hist_info,
+            "can_reuse_audit": can_reuse,
+            "prior_audit_sha": prior_audit_sha,
+            "predecessor_model_sha256": pred_model_sha,
+            "reuse_reason": reuse_reason,
+        }
+        print(json.dumps(out_ht, ensure_ascii=False))
+        return 0
+
     if args.cmd == "write-ledger":
         f_list = [s.strip() for s in args.failed_stages.split(",") if s.strip()]
+        en_list = [s.strip() for s in args.enabled_stages.split(",") if s.strip()] or None
         try:
             res = write_fallback_ledger(
                 workspace_dir=args.workspace,
@@ -3787,6 +5567,7 @@ def main(argv: list[str] | None = None) -> int:
                 fix_rounds=args.fix_rounds,
                 reason=args.reason,
                 manual=args.manual,
+                enabled_stages=en_list,
             )
         except ValueError as exc:
             print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)

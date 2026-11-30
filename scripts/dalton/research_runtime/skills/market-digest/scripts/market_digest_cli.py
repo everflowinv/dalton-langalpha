@@ -389,6 +389,19 @@ def init_db():
     return conn
 
 
+def init_feishu_db():
+    """Initialize ``vectors.db`` plus Feishu production tables and migrations.
+
+    Called exclusively from Feishu production / catchup / dedupe-backfill entrypoints
+    so ``legacy_gws`` and Gmail body indexing never create or alter Feishu tables.
+    """
+    conn = init_db()
+    fmi = feishu_ingest_helpers()
+    fmi.ensure_batch_commit_table(conn)
+    fmi.ensure_dedupe_table(conn)
+    return conn
+
+
 def store_chunks(conn, chunks, embeddings):
     """Store chunks with their embeddings."""
     import numpy as np
@@ -468,27 +481,45 @@ def chunk_email(email, date_str, max_chunk_chars=1500):
     return chunks
 
 
-def store_email_chunks(conn, chunks, embeddings):
+def store_email_chunks(conn, chunks, embeddings, *, batch_id=None, commit=True):
     """Store raw email chunks with embeddings into email_chunks table."""
     import numpy as np
 
     for chunk, emb in zip(chunks, embeddings):
         emb_blob = np.array(emb, dtype=np.float32).tobytes()
-        conn.execute(
-            """INSERT INTO email_chunks (date, email_id, message_id, sender, subject, chunk_index, content, embedding)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                chunk["date"],
-                chunk.get("email_id"),
-                chunk.get("message_id"),
-                chunk.get("sender"),
-                chunk.get("subject"),
-                chunk.get("chunk_index", 0),
-                chunk["content"],
-                emb_blob
+        if batch_id is None:
+            conn.execute(
+                """INSERT INTO email_chunks (date, email_id, message_id, sender, subject, chunk_index, content, embedding)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    chunk["date"],
+                    chunk.get("email_id"),
+                    chunk.get("message_id"),
+                    chunk.get("sender"),
+                    chunk.get("subject"),
+                    chunk.get("chunk_index", 0),
+                    chunk["content"],
+                    emb_blob,
+                )
             )
-        )
-    conn.commit()
+        else:
+            conn.execute(
+                """INSERT INTO email_chunks (date, email_id, message_id, sender, subject, chunk_index, content, embedding, batch_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    chunk["date"],
+                    chunk.get("email_id"),
+                    chunk.get("message_id"),
+                    chunk.get("sender"),
+                    chunk.get("subject"),
+                    chunk.get("chunk_index", 0),
+                    chunk["content"],
+                    emb_blob,
+                    batch_id,
+                )
+            )
+    if commit:
+        conn.commit()
 
 
 def index_raw_emails(emails, date_str, config):
@@ -577,6 +608,13 @@ def chunk_digest(digest_text, date_str, period, config):
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
+def feishu_ingest_helpers():
+    if str(CODE_ROOT / "scripts") not in sys.path:
+        sys.path.insert(0, str(CODE_ROOT / "scripts"))
+    import feishu_mail_ingest
+    return feishu_mail_ingest
+
+
 def image_helpers():
     if str(CODE_ROOT / "scripts") not in sys.path:
         sys.path.insert(0, str(CODE_ROOT / "scripts"))
@@ -584,20 +622,44 @@ def image_helpers():
     return research_images
 
 
-def process_image_queue():
+def process_image_queue(proxy_ctx=None):
     helper = image_helpers()
-    sales = helper.drain("sales-notes")
-    funda = helper.drain("funda-ai")
+    if proxy_ctx is None:
+        sales = helper.drain("sales-notes", legacy_gmail_only=True)
+        funda = helper.drain("funda-ai", legacy_gmail_only=True)
+    else:
+        sales = helper.drain("sales-notes", proxy_ctx=proxy_ctx)
+        funda = helper.drain("funda-ai", proxy_ctx=proxy_ctx)
     return {"ok": sales.get("ok", False) and funda.get("ok", False),
             "status": "ok" if all(x.get("status") == "ok" for x in (sales, funda)) else "partial",
             "sources": {"sales-notes": sales, "funda-ai": funda}}
+
+
+def run_funda_index_pending(config, received_count=0):
+    """Run ``funda_ai.Store.index_pending(..., max_docs=20)`` whenever new docs arrived or DB exists (§3.2(3))."""
+    if str(CODE_ROOT / "scripts") not in sys.path:
+        sys.path.insert(0, str(CODE_ROOT / "scripts"))
+    from funda_ai import Store, MODEL, DIMS
+    store = Store(DATA_ROOT)
+    if received_count <= 0 and not store.db.exists():
+        return {"ok": True, "status": "empty", "received": 0}
+    try:
+        result = store.index_pending(
+            lambda texts: embed_texts(texts, {"embedding": {"model": MODEL, "dimensions": DIMS}}),
+            max_docs=20,
+        )
+        result["status"] = "partial" if result.get("pending_documents") or result.get("status") == "pending" else "ok"
+        return {**result, "received": int(received_count)}
+    except (Exception, SystemExit) as exc:
+        return {"ok": False, "status": "partial", "received": int(received_count), "error": type(exc).__name__,
+                "hint": "FUNDA AI 原件和正文已保存；embedding 待下次 digest 或 funda_ai.sh index 重试。"}
 
 
 def ingest_funda_emails(emails, config):
     """Archive before labelling; provider failures leave a retryable local backlog."""
     if str(CODE_ROOT / "scripts") not in sys.path:
         sys.path.insert(0, str(CODE_ROOT / "scripts"))
-    from funda_ai import Store, is_funda, MODEL, DIMS
+    from funda_ai import Store, is_funda
     store = Store(DATA_ROOT)
     selected = [e for e in emails if is_funda(e)]
     for mail in selected:
@@ -605,15 +667,7 @@ def ingest_funda_emails(emails, config):
         mail.update(source="funda-ai", document_id=captured["document_id"],
                     image_job=captured.get("image_job"), original_path=captured["original_path"],
                     research_eligible=not bool(captured.get("skipped")))
-    if not selected and not store.db.exists():
-        return {"ok": True, "status": "empty", "received": 0}
-    try:
-        result = store.index_pending(lambda texts: embed_texts(texts, {"embedding": {"model": MODEL, "dimensions": DIMS}}), max_docs=20)
-        result["status"] = "partial" if result.get("pending_documents") or result.get("status") == "pending" else "ok"
-        return {**result, "received": len(selected)}
-    except (Exception, SystemExit) as exc:
-        return {"ok": False, "status": "partial", "received": len(selected), "error": type(exc).__name__,
-                "hint": "FUNDA AI 原件和正文已保存；embedding 待下次 digest 或 funda_ai.sh index 重试。"}
+    return run_funda_index_pending(config, received_count=len(selected))
 
 
 def queue_email_images(email, date_str):
@@ -628,12 +682,1996 @@ def queue_email_images(email, date_str):
         "date_basis": "继承邮件入库批次日期", "gmail_message_id": email["id"]}, root=DATA_ROOT)
 
 
-def cmd_digest(args, config):
-    """Fetch new emails and output structured digest data."""
-    period = args.period.upper()
-    if period not in ("AM", "PM"):
-        fail("Period must be AM or PM")
+def queue_feishu_sales_images(email, date_str):
+    """Persist research-images queue job for a Feishu sales-notes email with fsync (§3.2(3))."""
+    if not email.get("_mime_payload"):
+        return {"status": "no_images"}
+    helper = image_helpers()
+    from research_image_ingest import feishu_items
+    mb_key = str(email.get("_feishu_mailbox_key") or email.get("mailbox_key") or "").strip()
+    feishu_payload = {
+        "mime_payload": email["_mime_payload"],
+        "mailbox_key": mb_key,
+        "feishu_message_id": email.get("_feishu_message_id", ""),
+        "attachments": email.get("_feishu_attachments") or [],
+    }
+    meta = {
+        "title": email["subject"],
+        "date": date_str,
+        "original_source": email["from"],
+        "date_basis": "继承邮件入库批次日期",
+        "mailbox_key": mb_key,
+        "feishu_message_id": email.get("_feishu_message_id", ""),
+    }
+    if mb_key == "user":
+        feishu_payload["source_channel"] = "feishu_user"
+        meta["source_channel"] = "feishu_user"
+    if not feishu_items(feishu_payload):
+        return {"status": "no_images"}
+    return helper.enqueue(
+        "sales-notes",
+        email["id"],
+        "feishu",
+        feishu_payload,
+        meta,
+        root=DATA_ROOT,
+    )
 
+
+def _read_mail_proxy_descriptor_stdin_safe(use_stdin):
+    """Parse ``--mail-proxy-stdin`` without calling ``fail()``, returning ``(desc, error_code)``."""
+    if not use_stdin:
+        return None, None
+    try:
+        raw = sys.stdin.readline().strip()
+    except Exception:
+        return None, "malformed_mail_proxy_descriptor"
+    if not raw:
+        return None, "missing_mail_proxy_descriptor"
+    try:
+        desc = json.loads(raw)
+        if not isinstance(desc, dict):
+            return None, "malformed_mail_proxy_descriptor"
+        if (
+            desc.get("shadow_failed") is True
+            and desc.get("production_source") == "legacy_gws"
+            and str(desc.get("ingest_backend") or "") in ("shadow_compare", "shadow_compare_user_only")
+            and str(desc.get("shadow_error") or "").strip()
+        ):
+            return desc, None
+        if not str(desc.get("uds_socket_path") or "").strip():
+            return None, "malformed_mail_proxy_descriptor"
+        return desc, None
+    except Exception:
+        return None, "malformed_mail_proxy_descriptor"
+
+
+def _read_mail_proxy_descriptor_stdin(use_stdin):
+    desc, err = _read_mail_proxy_descriptor_stdin_safe(use_stdin)
+    if err == "missing_mail_proxy_descriptor":
+        fail("Missing mail proxy descriptor on stdin")
+    if err is not None:
+        fail("Malformed mail proxy descriptor on stdin")
+    return desc
+
+
+def _extract_gmail_rfc_message_id(mail):
+    headers = (mail.get("_mime_payload") or {}).get("payload", {}).get("headers") or []
+    for h in headers:
+        if isinstance(h, dict) and str(h.get("name") or "").lower() == "message-id":
+            return str(h.get("value") or "").strip()
+    return ""
+
+
+def _build_email_summary_entry(e):
+    entry = {
+        "id": e["id"],
+        "from": e["from"],
+        "subject": e["subject"] if e.get("research_eligible", True) else "FUNDA AI 非研究邮件（已排除）",
+        "date": e["date"],
+        "is_priority": bool(e.get("is_priority", False)),
+        "body_length": len(e.get("body", "")),
+        "image_job": e.get("image_job"),
+        "source": e.get("source", "sales-notes"),
+        "document_id": e.get("document_id"),
+        "original_path": e.get("original_path"),
+        "research_eligible": e.get("research_eligible", True),
+        "body": (e.get("body", "") if e.get("source") == "funda-ai" else e.get("body", "")[:50000]) if e.get("research_eligible", True) else ""
+    }
+    mb = str(e.get("mailbox_key") or e.get("_mailbox_key") or "").strip()
+    if mb:
+        entry["mailbox_key"] = mb
+        entry["source_channel"] = f"feishu_{mb}"
+    return entry
+
+
+def _committed_snapshot_backup_path(out_file):
+    """Sidecar path preserving the last committed snapshot for ``out_file``."""
+    return out_file.with_name(f".{out_file.name}.last_committed.json")
+
+
+_CANDIDATE_SNAPSHOT_NAME_RE = re.compile(
+    r"^\.(digest_(\d{4}-\d{2}-\d{2})_(AM|PM)\.json)\.candidate\.[^/]+\.tmp$"
+)
+_FORMAL_SNAPSHOT_NAME_RE = re.compile(
+    r"^digest_(\d{4}-\d{2}-\d{2})_(AM|PM)\.json$"
+)
+
+
+def _batch_commit_info(vec_conn, batch_id):
+    """Return ``(rowid, committed_at, date_str, period)`` for a committed ``batch_id``, or ``None``."""
+    bid = str(batch_id or "").strip()
+    if not bid or vec_conn is None:
+        return None
+    try:
+        cols = {
+            str(r[1])
+            for r in vec_conn.execute("PRAGMA table_info(email_batch_commits)").fetchall()
+        }
+        if not cols:
+            return None
+        row = vec_conn.execute(
+            "SELECT rowid, committed_at, date_str, period FROM email_batch_commits WHERE batch_id = ?",
+            (bid,),
+        ).fetchone()
+    except Exception:
+        return None
+    if row is None:
+        return None
+    return (
+        int(row[0]),
+        str(row[1] or ""),
+        str(row[2] or "").strip(),
+        str(row[3] or "").strip().upper(),
+    )
+
+
+def _batch_commit_order(vec_conn, batch_id):
+    """Return monotonic ``(rowid, committed_at)`` for a committed ``batch_id``, or ``None``."""
+    info = _batch_commit_info(vec_conn, batch_id)
+    if info is None:
+        return None
+    return (info[0], info[1])
+
+
+def _fsync_dir_quiet(dir_path):
+    try:
+        dfd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def _promote_committed_candidates_for_file(out_file, cand_paths, vec_conn, *, expected_date="", expected_period=""):
+    """Promote the newest SQLite-committed candidate for ``out_file`` when safe.
+
+    Safe promotion rules (Feishu production modes only):
+    - Promote ONLY when ``out_file`` is missing, unreadable/invalid, holds an uncommitted
+      ``mail_commit``, or holds a strictly older committed ``batch_id`` than the candidate.
+    - NEVER overwrite a valid pure-Gmail formal snapshot (readable dict without ``mail_commit``);
+      when a candidate is rejected for this reason, roll back its unpublished Gmail dedupe rows
+      in ``ingested_mail_dedupe`` and delete the rejected candidate file so those emails are
+      re-ingested rather than skipped and relabeled.
+    - Always delete used/superseded candidates once handled.
+    """
+    out_is_pure_gmail = False
+    out_order = None
+    out_doc = None
+    if out_file.exists():
+        try:
+            with open(out_file, encoding="utf-8") as fh:
+                out_doc = json.load(fh)
+        except (json.JSONDecodeError, UnicodeError, OSError):
+            out_doc = None
+        if isinstance(out_doc, dict):
+            out_commit = out_doc.get("mail_commit")
+            if isinstance(out_commit, dict):
+                out_order = _batch_commit_order(vec_conn, out_commit.get("batch_id"))
+            else:
+                out_is_pure_gmail = True
+
+    committed_candidates = []
+    for cp in cand_paths:
+        try:
+            with open(cp, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (json.JSONDecodeError, UnicodeError, OSError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        doc_date = str(doc.get("date") or "").strip()
+        doc_period = str(doc.get("period") or "").strip().upper()
+        if expected_date and doc_date != expected_date:
+            continue
+        if expected_period and doc_period != expected_period:
+            continue
+        commit = doc.get("mail_commit")
+        if not isinstance(commit, dict):
+            continue
+        info = _batch_commit_info(vec_conn, commit.get("batch_id"))
+        if info is None:
+            continue
+        row_date, row_period = info[2], info[3]
+        if expected_date and row_date and row_date != expected_date:
+            continue
+        if expected_period and row_period and row_period != expected_period:
+            continue
+        committed_candidates.append(((info[0], info[1]), cp.name, cp, doc))
+
+    if not committed_candidates:
+        return False
+
+    if out_is_pure_gmail:
+        fmi = feishu_ingest_helpers()
+        keep_ids = {
+            str(e.get("id") or "").strip()
+            for e in ((out_doc.get("emails") or []) if isinstance(out_doc, dict) else [])
+            if isinstance(e, dict) and str(e.get("id") or "").strip()
+        }
+        for _order, _name, cp, cand_doc in committed_candidates:
+            cand_commit = cand_doc.get("mail_commit") or {}
+            cand_bid = str(cand_commit.get("batch_id") or "").strip()
+            rollback_ok = False
+            if vec_conn is not None and cand_bid:
+                try:
+                    fmi.rollback_candidate_gmail_dedupe(
+                        vec_conn,
+                        batch_id=cand_bid,
+                        keep_email_ids=keep_ids,
+                        commit=True,
+                    )
+                    rollback_ok = True
+                except Exception as exc:
+                    log(f"Failed rolling back Gmail dedupe for rejected candidate {cp.name}: {exc}")
+            # Only delete the rejected candidate AFTER its batch-scoped dedupe rollback succeeded;
+            # on failure, preserve the candidate so rerun retries rollback and blocks premature relabeling.
+            if rollback_ok:
+                try:
+                    cp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return False
+
+    committed_candidates.sort(key=lambda item: (item[0], item[1]))
+    best_order, _best_name, best_cp, best_doc = committed_candidates[-1]
+    needs_promote = out_order is None or best_order > out_order
+    promoted = False
+    if needs_promote:
+        _preserve_committed_snapshot_backup(out_file, vec_conn)
+        try:
+            _promote_candidate_snapshot(best_cp, out_file, result_data=best_doc)
+            log(f"Recovered committed candidate snapshot {best_cp.name} -> {out_file.name}")
+            promoted = True
+        except OSError as exc:
+            log(f"Preserving candidate snapshot {best_cp.name} after atomic replace failure ({exc})")
+            promoted = False
+
+    if promoted:
+        # Promotion succeeded: best_cp has been renamed onto out_file; clean superseded older candidates.
+        for _order, _name, cp, _doc in committed_candidates:
+            if cp == best_cp:
+                continue
+            try:
+                cp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    elif not needs_promote:
+        # Formal snapshot already contains this or a strictly newer committed batch -> safe to clean.
+        for order, _name, cp, _doc in committed_candidates:
+            if out_order is not None and order <= out_order:
+                try:
+                    cp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    else:
+        # Atomic replace failed: preserve best_cp (and any candidate newer than out_order) for next recovery!
+        if out_order is not None:
+            for order, _name, cp, _doc in committed_candidates:
+                if order <= out_order and cp != best_cp:
+                    try:
+                        cp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+    return promoted
+
+
+def _collect_unpublished_candidate_batch_ids(output_dir):
+    """Return batch_ids of surviving candidate snapshots whose batch is NOT yet published in formal JSON.
+
+    Prevents uncommitted/failed-replace/failed-rollback candidate dedupe rows from causing Gmail
+    to skip & relabel emails that have not yet entered a formal snapshot.
+    """
+    parent = Path(output_dir)
+    if not parent.is_dir():
+        return set()
+    formal_batch_ids = {}
+    unpublished = set()
+    try:
+        cand_paths = sorted(parent.glob(".digest_*.json.candidate.*.tmp"))
+    except OSError:
+        return set()
+    for cp in cand_paths:
+        m = _CANDIDATE_SNAPSHOT_NAME_RE.match(cp.name)
+        if not m:
+            continue
+        formal_name = m.group(1)
+        try:
+            with open(cp, encoding="utf-8") as fh:
+                cand_doc = json.load(fh)
+        except (json.JSONDecodeError, UnicodeError, OSError):
+            continue
+        if not isinstance(cand_doc, dict):
+            continue
+        commit = cand_doc.get("mail_commit")
+        if not isinstance(commit, dict):
+            continue
+        cand_bid = str(commit.get("batch_id") or "").strip()
+        if not cand_bid:
+            continue
+        if formal_name not in formal_batch_ids:
+            formal_bid = ""
+            formal_path = parent / formal_name
+            if formal_path.is_file():
+                try:
+                    with open(formal_path, encoding="utf-8") as fh:
+                        fdoc = json.load(fh)
+                    if isinstance(fdoc, dict) and isinstance(fdoc.get("mail_commit"), dict):
+                        formal_bid = str(fdoc["mail_commit"].get("batch_id") or "").strip()
+                except (json.JSONDecodeError, UnicodeError, OSError):
+                    formal_bid = ""
+            formal_batch_ids[formal_name] = formal_bid
+        if formal_batch_ids[formal_name] != cand_bid:
+            unpublished.add(cand_bid)
+    return unpublished
+
+
+def _recover_all_committed_candidate_snapshots(output_dir, vec_conn):
+    """Scan ``output_dir`` and promote committed candidate snapshots across ALL dates and periods.
+
+    Because ``ingested_mail_dedupe`` spans dates and AM/PM shifts, recovering any leftover
+    committed candidate to its own ``digest_<date>_<period>.json`` BEFORE applying Gmail
+    dedupe guarantees that dedupe-skipped emails are never absent from formal snapshots.
+    """
+    parent = Path(output_dir)
+    if not parent.is_dir():
+        return False
+    groups = {}
+    for cp in sorted(parent.glob(".digest_*.json.candidate.*.tmp")):
+        m = _CANDIDATE_SNAPSHOT_NAME_RE.match(cp.name)
+        if not m:
+            continue
+        formal_name, c_date, c_period = m.group(1), m.group(2), m.group(3)
+        groups.setdefault((formal_name, c_date, c_period), []).append(cp)
+
+    any_promoted = False
+    for (formal_name, c_date, c_period), cands in sorted(groups.items()):
+        target_out = parent / formal_name
+        if _promote_committed_candidates_for_file(
+            target_out,
+            cands,
+            vec_conn,
+            expected_date=c_date,
+            expected_period=c_period,
+        ):
+            any_promoted = True
+    return any_promoted
+
+
+def _recover_committed_candidate_snapshots(out_file, vec_conn, *, expected_date="", expected_period=""):
+    """Promote any committed candidate snapshot left behind for ``out_file`` or sibling dates/slots."""
+    parent = out_file.parent
+    if not parent.is_dir():
+        return False
+    any_promoted = _recover_all_committed_candidate_snapshots(parent, vec_conn)
+    eff_date = str(expected_date or "").strip()
+    eff_period = str(expected_period or "").strip().upper()
+    if not eff_date or not eff_period:
+        m = _FORMAL_SNAPSHOT_NAME_RE.match(out_file.name)
+        if m:
+            eff_date = eff_date or m.group(1)
+            eff_period = eff_period or m.group(2)
+    pattern = f".{out_file.name}.candidate.*.tmp"
+    remaining = sorted(parent.glob(pattern))
+    if remaining:
+        if _promote_committed_candidates_for_file(
+            out_file,
+            remaining,
+            vec_conn,
+            expected_date=eff_date,
+            expected_period=eff_period,
+        ):
+            any_promoted = True
+    return any_promoted
+
+
+def _snapshot_is_committed(doc, vec_conn):
+    if not isinstance(doc, dict):
+        return False
+    commit = doc.get("mail_commit")
+    if isinstance(commit, dict):
+        bid = str(commit.get("batch_id") or "").strip()
+        fmi = feishu_ingest_helpers()
+        return bool(bid and fmi.get_batch_commit(vec_conn, bid) is not None)
+    return True
+
+
+def _preserve_committed_snapshot_backup(out_file, vec_conn):
+    """Persist a durable backup of ``out_file`` if it holds a committed snapshot."""
+    if not out_file.exists():
+        return
+    try:
+        with open(out_file, encoding="utf-8") as f:
+            prior = json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return
+    if _snapshot_is_committed(prior, vec_conn):
+        image_helpers().atomic_json(_committed_snapshot_backup_path(out_file), prior)
+
+
+def _load_committed_prior_snapshot(
+    out_file,
+    vec_conn,
+    *,
+    expected_date="",
+    expected_period="",
+):
+    """Load prior formal digest JSON for merge ONLY when its batch commit record exists (Feishu production modes).
+
+    - Recovers and promotes any committed candidate snapshot left behind across dates/slots
+      before replacing ``out_file`` so committed batches are never lost on rerun.
+    - Pure Gmail snapshots (without ``mail_commit``) are accepted as before and never overwritten.
+    - Feishu snapshots (with ``mail_commit``) are accepted ONLY when ``mail_commit.batch_id``
+      is present in SQLite ``email_batch_commits``.
+    - If ``out_file`` is missing, unreadable, or holds an uncommitted snapshot, falls back to
+      the last committed snapshot sidecar (verified against ``email_batch_commits``) so
+      previously committed emails are never lost across an interrupted incremental batch.
+    - Stored sell-side emails from Feishu personal mailbox are treated identically to
+      Gmail / public-mailbox research data and reused normally.
+    """
+    _recover_committed_candidate_snapshots(
+        out_file,
+        vec_conn,
+        expected_date=expected_date,
+        expected_period=expected_period,
+    )
+
+    def _read_if_committed(path):
+        if not path.exists():
+            return None, 0, None
+        try:
+            with open(path, encoding="utf-8") as f:
+                doc = json.load(f)
+        except (json.JSONDecodeError, UnicodeError, OSError) as e:
+            log(f"Existing {path.name} unreadable ({e}); treating as empty")
+            return None, 0, "unreadable"
+        if not isinstance(doc, dict):
+            return None, 0, "invalid"
+        commit = doc.get("mail_commit")
+        if isinstance(commit, dict):
+            bid = str(commit.get("batch_id") or "").strip()
+            fmi = feishu_ingest_helpers()
+            if not bid or fmi.get_batch_commit(vec_conn, bid) is None:
+                log(f"Skipping uncommitted prior snapshot {path.name} (batch_id={bid or 'missing'})")
+                return None, 0, "uncommitted_mail_batch"
+        emails = [e for e in (doc.get("emails") or []) if isinstance(e, dict)]
+        chunks = int(doc.get("raw_chunks_indexed") or 0)
+        return emails, chunks, None
+
+    emails, chunks, reason = _read_if_committed(out_file)
+    if emails is not None:
+        return emails, chunks, None
+    backup_path = _committed_snapshot_backup_path(out_file)
+    b_emails, b_chunks, b_reason = _read_if_committed(backup_path)
+    if b_emails is not None:
+        log(f"Recovered prior committed snapshot for {out_file.name} from committed backup")
+        return b_emails, b_chunks, None
+    return [], 0, reason or b_reason
+
+
+def _build_digest_snapshot_payload(
+    prior_emails,
+    new_summaries,
+    *,
+    date_str,
+    period,
+    total_chunks,
+    funda_ingestion,
+    mail_fetch,
+    image_ingestion=None,
+    mail_commit=None,
+):
+    seen = set()
+    merged = []
+    for e in prior_emails + new_summaries:
+        eid = e.get("id")
+        if eid in seen:
+            continue
+        seen.add(eid)
+        merged.append(e)
+    result_data = {
+        "ok": True,
+        "status": "emails_fetched",
+        "date": date_str,
+        "period": period,
+        "count": len(merged),
+        "priority_count": sum(1 for e in merged if e.get("is_priority")),
+        "raw_chunks_indexed": total_chunks,
+        "image_ingestion": image_ingestion if image_ingestion is not None else {"status": "pending"},
+        "funda_ingestion": funda_ingestion,
+        "mail_fetch": mail_fetch,
+        "emails": merged,
+    }
+    if mail_commit is not None:
+        result_data["mail_commit"] = dict(mail_commit)
+    return merged, result_data
+
+
+def _write_candidate_snapshot(out_file, result_data, *, batch_id):
+    """Write a candidate snapshot to a hidden temp file without overwriting ``out_file``."""
+    safe_bid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(batch_id or "batch"))
+    cand_path = out_file.with_name(f".{out_file.name}.candidate.{safe_bid}.{os.getpid()}.tmp")
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(cand_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(result_data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        _fsync_dir_quiet(out_file.parent)
+    except Exception:
+        try:
+            cand_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return cand_path
+
+
+def _promote_candidate_snapshot(cand_path, out_file, result_data=None):
+    """Atomically replace ``out_file`` from ``cand_path`` after batch commit succeeded."""
+    os.replace(cand_path, out_file)
+    _fsync_dir_quiet(out_file.parent)
+    if isinstance(result_data, dict):
+        image_helpers().atomic_json(_committed_snapshot_backup_path(out_file), result_data)
+
+
+def _merge_digest_snapshot(
+    out_file,
+    prior_emails,
+    new_summaries,
+    *,
+    date_str,
+    period,
+    total_chunks,
+    funda_ingestion,
+    mail_fetch,
+    image_ingestion=None,
+    mail_commit=None,
+):
+    merged, result_data = _build_digest_snapshot_payload(
+        prior_emails,
+        new_summaries,
+        date_str=date_str,
+        period=period,
+        total_chunks=total_chunks,
+        funda_ingestion=funda_ingestion,
+        mail_fetch=mail_fetch,
+        image_ingestion=image_ingestion,
+        mail_commit=mail_commit,
+    )
+    image_helpers().atomic_json(out_file, result_data)
+    return merged, result_data
+
+
+def _build_mail_commit_record(proxy, *, date_str, period, batch_id=None):
+    """Build snapshot batch reference metadata (commit truth lives ONLY in SQLite ``email_batch_commits``)."""
+    return {
+        "ingest_backend": str(getattr(proxy, "ingest_backend", "") or ""),
+        "mode": str(getattr(proxy, "mode", "") or ""),
+        "run_mode": str(getattr(proxy, "run_mode", "") or ""),
+        "batch_id": str(batch_id or f"{date_str}_{period}"),
+    }
+
+
+def _feishu_folders_for_mailbox(config, mailbox_key):
+    fcfg = config.get("feishu_mail") or {}
+    key = "user_folders" if mailbox_key == "user" else "public_folders"
+    folders = fcfg.get(key)
+    if isinstance(folders, list) and folders:
+        return [str(f).strip() for f in folders if str(f).strip()]
+    return ["INBOX"]
+
+
+def _feishu_page_budgets(config):
+    fcfg = config.get("feishu_mail") or {}
+    fmi = feishu_ingest_helpers()
+    max_top = int(fcfg.get("max_top_pages") or fmi.DEFAULT_MAX_TOP_PAGES)
+    max_bf = int(fcfg.get("max_backfill_pages") or fmi.DEFAULT_MAX_BACKFILL_PAGES)
+    return max(1, max_top), max(1, max_bf)
+
+
+def _feishu_shadow_scan_timeout_seconds(config, *, override=None):
+    fmi = feishu_ingest_helpers()
+    default_s = float(getattr(fmi, "DEFAULT_SHADOW_SCAN_TIMEOUT_SECONDS", 120.0))
+    if override is not None:
+        try:
+            val = float(override)
+            if val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    env_raw = str(os.environ.get("MARKET_DIGEST_SHADOW_SCAN_TIMEOUT_SECONDS", "")).strip()
+    if env_raw:
+        try:
+            val = float(env_raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    fcfg = config.get("feishu_mail") or {}
+    cfg_raw = fcfg.get("shadow_scan_timeout_seconds")
+    if cfg_raw is not None:
+        try:
+            val = float(cfg_raw)
+            if val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    return default_s
+
+
+def _index_single_sales_email(email, date_str, config, vec_conn):
+    """Deterministically clean partial chunks for ``email['id']`` then insert & commit Layer 1 chunks."""
+    chunks = chunk_email(email, date_str)
+    if not chunks:
+        return 0
+    rfc_mid = email.get("rfc_message_id") or ""
+    for c in chunks:
+        c["message_id"] = rfc_mid
+    embeddings = embed_texts([c["content"] for c in chunks], config)
+    vec_conn.execute("DELETE FROM email_chunks WHERE email_id = ?", (email["id"],))
+    store_email_chunks(vec_conn, chunks, embeddings)
+    return len(chunks)
+
+
+def _finalize_staged_feishu_messages(staged_items, ledger, fmi):
+    """Mark staged Feishu messages committed and remove staging ONLY after formal snapshot
+    and all stage artifacts are durable and recoverable."""
+    for item in staged_items:
+        mb = item["mailbox_key"]
+        fmsg_id = item["feishu_message_id"]
+        ledger.mark_committed(mb, fmsg_id, stage_mask=fmi.STAGE_ALL)
+        fmi.remove_staged_payload(item.get("staged_payload_path"))
+        fmi.remove_staged_artifacts(DATA_ROOT, mb, fmsg_id)
+
+
+def _commit_feishu_production_batch(
+    prod_res,
+    *,
+    proxy,
+    config,
+    date_str,
+    period,
+    out_file,
+    vec_conn,
+    funda_ingestion=None,
+    image_ingestion=None,
+    write_snapshot=True,
+    finalize_staging=True,
+    write_batch_commit_record=True,
+    inject_fault_fn=None,
+):
+    """Commit a staged Feishu production batch with a single durable SQLite commit record.
+
+    Strict crash-safe ordering:
+      1. Live authorization check via UDS proxy (stops & alarms if auth revoked/invalid);
+      2. Write ``email_chunks`` (tagged with ``batch_id``) + ``ingested_mail_dedupe`` and commit
+         SQLite data tx (chunks remain reader-invisible until step 5 writes ``email_batch_commits``);
+      3. Publish ``funda-ai`` archive and live ``research-images`` queue (idempotent);
+      4. Stage candidate JSON snapshot in a temporary file without overwriting the previous
+         committed ``out_file`` (and back up any existing committed ``out_file``);
+      5. ONLY AFTER all stage artifacts & candidate snapshot are durable, write the single
+         persisted ``email_batch_commits`` record shared by readers, merge, and recovery;
+      6. Atomically replace ``out_file`` from the candidate snapshot after step 5 succeeds;
+      7. ONLY AFTER step 6 succeeds (when ``finalize_staging=True``), mark staged messages
+         ``committed`` and remove staged payloads & artifacts.
+    """
+    import uuid as _uuid
+
+    if str(CODE_ROOT / "scripts") not in sys.path:
+        sys.path.insert(0, str(CODE_ROOT / "scripts"))
+    from funda_ai import Store as FundaStore
+
+    fmi = feishu_ingest_helpers()
+    fmi.ensure_batch_commit_table(vec_conn)
+    fmi.ensure_dedupe_table(vec_conn)
+    ledger = fmi.FeishuLedger(fmi.prod_ledger_path(DATA_ROOT))
+    funda_store = FundaStore(DATA_ROOT)
+
+    staged_items = list(prod_res.get("staged_items") or [])
+    prior_emails = list(prod_res.get("prior_emails") or [])
+    prior_chunks = int(prod_res.get("prior_chunks") or 0)
+
+    if inject_fault_fn is not None:
+        inject_fault_fn("before_batch_epoch_check")
+    if proxy is not None and hasattr(proxy, "check_epoch"):
+        proxy.check_epoch()
+
+    if not staged_items:
+        prod_res["committed"] = True
+        return prod_res
+
+    if inject_fault_fn is not None:
+        inject_fault_fn("before_batch_commit")
+
+    commit_batch_id = f"{date_str}_{period}_{_uuid.uuid4().hex[:8]}"
+    mail_commit = _build_mail_commit_record(
+        proxy,
+        date_str=date_str,
+        period=period,
+        batch_id=commit_batch_id,
+    )
+
+    chunks_added = 0
+    # Step 1: Write SQLite email_chunks (invisible until email_batch_commits) + dedupe
+    try:
+        for item in staged_items:
+            mb = item["mailbox_key"]
+            fmsg_id = item["feishu_message_id"]
+            stype = item["source_type"]
+            m = item["mail"]
+            staged_primary = fmi.load_staged_artifact(DATA_ROOT, mb, fmsg_id, "primary")
+            staged_snap = fmi.load_staged_artifact(DATA_ROOT, mb, fmsg_id, "snapshot_entry")
+
+            if stype != "funda-ai":
+                if (
+                    isinstance(staged_primary, dict)
+                    and isinstance(staged_primary.get("chunks"), list)
+                    and isinstance(staged_primary.get("embeddings"), list)
+                ):
+                    chunks = staged_primary["chunks"]
+                    embeddings = staged_primary["embeddings"]
+                    if chunks:
+                        vec_conn.execute("DELETE FROM email_chunks WHERE email_id = ?", (m["id"],))
+                        store_email_chunks(
+                            vec_conn,
+                            chunks,
+                            embeddings,
+                            batch_id=commit_batch_id,
+                            commit=False,
+                        )
+                    chunks_added += len(chunks)
+                else:
+                    chunks = chunk_email(m, date_str)
+                    rfc_mid = m.get("rfc_message_id") or ""
+                    for c in chunks:
+                        c["message_id"] = rfc_mid
+                    embeddings = embed_texts([c["content"] for c in chunks], config) if chunks else []
+                    if chunks:
+                        vec_conn.execute("DELETE FROM email_chunks WHERE email_id = ?", (m["id"],))
+                        store_email_chunks(
+                            vec_conn,
+                            chunks,
+                            embeddings,
+                            batch_id=commit_batch_id,
+                            commit=False,
+                        )
+                    chunks_added += len(chunks)
+
+            fmi.record_ingested_dedupe(
+                vec_conn,
+                dedupe_key=str(m["dedupe_key"]),
+                gmail_email_id=None,
+                rfc_message_id=str(m.get("rfc_message_id") or ""),
+                body_sha256=str(m.get("body_sha256") or ""),
+                source_channel=f"feishu_{mb}",
+                source_msg_id=f"{mb}:{fmsg_id}",
+                commit=False,
+            )
+
+            summary = (
+                dict(staged_snap["summary"])
+                if isinstance(staged_snap, dict) and isinstance(staged_snap.get("summary"), dict)
+                else _build_email_summary_entry(m)
+            )
+            item["summary"] = summary
+
+        vec_conn.commit()
+    except Exception:
+        try:
+            vec_conn.rollback()
+        except Exception:
+            pass
+        raise
+
+    # Step 2: Publish funda-ai archive & live image queue BEFORE writing batch commit record
+    if inject_fault_fn is not None:
+        inject_fault_fn("before_stage_publish")
+    for item in staged_items:
+        stype = item["source_type"]
+        m = item["mail"]
+        if stype == "funda-ai":
+            cap = funda_store.capture(
+                m,
+                raw=m.get("_raw_eml_bytes"),
+                received_at=str(m.get("internal_date_ms") or ""),
+                enqueue_images=False,
+            )
+            m.update(
+                source="funda-ai",
+                document_id=cap.get("document_id"),
+                original_path=cap.get("original_path"),
+                research_eligible=not bool(cap.get("skipped")),
+            )
+            if not cap.get("skipped") and cap.get("doc_id_int") is not None:
+                orig_rel = cap.get("original_path")
+                orig_path = (DATA_ROOT / orig_rel) if orig_rel else None
+                img_job = funda_store.enqueue_images_for_doc(
+                    cap["doc_id_int"],
+                    {"title": m.get("subject", ""), "date": date_str},
+                    m,
+                    orig_path,
+                    raw=m.get("_raw_eml_bytes"),
+                )
+                if img_job is not None:
+                    m["image_job"] = img_job
+            item["summary"] = _build_email_summary_entry(m)
+        else:
+            img_job = queue_feishu_sales_images(m, date_str)
+            if img_job is not None:
+                m["image_job"] = img_job
+                item["summary"]["image_job"] = img_job
+
+    total_chunks = prior_chunks + chunks_added
+    final_summaries = [item["summary"] for item in staged_items]
+    # Step 3: Stage candidate JSON snapshot in a temporary file WITHOUT overwriting any prior
+    # committed ``out_file`` until ``email_batch_commits`` is durably persisted.
+    cand_path = None
+    if write_snapshot and out_file is not None:
+        _preserve_committed_snapshot_backup(out_file, vec_conn)
+        merged_emails, result_data = _build_digest_snapshot_payload(
+            prior_emails,
+            final_summaries,
+            date_str=date_str,
+            period=period,
+            total_chunks=total_chunks,
+            funda_ingestion=funda_ingestion or {"status": "pending"},
+            mail_fetch=prod_res.get("coverage"),
+            image_ingestion=image_ingestion,
+            mail_commit=mail_commit,
+        )
+        cand_path = _write_candidate_snapshot(out_file, result_data, batch_id=commit_batch_id)
+    else:
+        seen_ids = set()
+        merged_emails = []
+        for e in prior_emails + final_summaries:
+            eid = e.get("id")
+            if eid in seen_ids:
+                continue
+            seen_ids.add(eid)
+            merged_emails.append(e)
+        result_data = None
+
+    db_committed = False
+    try:
+        if inject_fault_fn is not None:
+            if write_snapshot and cand_path is not None:
+                inject_fault_fn("after_candidate_snapshot_before_batch_commit")
+                inject_fault_fn("after_snapshot_rename_before_db_commit")
+            if write_batch_commit_record:
+                inject_fault_fn("after_db_commit_before_batch_commit_record")
+                inject_fault_fn("after_stage_publish_before_batch_commit_record")
+
+        # Step 4: Write SINGLE persisted batch commit record ONLY AFTER email_chunks, funda-ai,
+        # live image queue, and candidate JSON snapshot are ALL durably persisted!
+        if write_batch_commit_record:
+            fmi.record_batch_commit(
+                vec_conn,
+                batch_id=commit_batch_id,
+                ingest_backend=mail_commit["ingest_backend"],
+                date_str=date_str,
+                period=period,
+                commit=True,
+            )
+            db_committed = True
+
+        if inject_fault_fn is not None and db_committed and cand_path is not None:
+            inject_fault_fn("after_batch_commit_before_snapshot_replace")
+
+        # Step 5: Atomically replace formal ``out_file`` ONLY AFTER commit record succeeded!
+        if cand_path is not None and out_file is not None:
+            _promote_candidate_snapshot(cand_path, out_file, result_data=result_data)
+            cand_path = None
+    except Exception:
+        if not db_committed and cand_path is not None:
+            try:
+                cand_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+    # Step 6: ONLY AFTER commit record & formal snapshot replace succeeded (`finalize_staging=True`),
+    # finalize staging!
+    if finalize_staging:
+        _finalize_staged_feishu_messages(staged_items, ledger, fmi)
+
+    prod_res["chunks_added"] = chunks_added
+    prod_res["total_chunks"] = total_chunks
+    prod_res["merged_summaries"] = merged_emails
+    prod_res["mail_commit"] = mail_commit
+    prod_res["result_data"] = result_data
+    prod_res["committed"] = True
+    return prod_res
+
+
+def _run_feishu_production_mailboxes(
+    *,
+    proxy,
+    mailboxes,
+    config,
+    date_str,
+    period,
+    out_file,
+    prior_emails,
+    prior_chunks,
+    vec_conn,
+    inject_fault_fn=None,
+    commit_batch=True,
+    write_snapshot=True,
+    finalize_staging=True,
+    write_batch_commit_record=True,
+):
+    """Scan & 3-stage stage production Feishu mailboxes using ``feishu_ledger.sqlite``.
+
+    Personal and public Feishu mailboxes share the same recovery and commit semantics
+    (stored sell-side mail is company research data).
+    """
+    if str(CODE_ROOT / "scripts") not in sys.path:
+        sys.path.insert(0, str(CODE_ROOT / "scripts"))
+    from funda_ai import is_funda, mime_payload as funda_mime_payload
+    from research_image_ingest import feishu_items
+
+    fmi = feishu_ingest_helpers()
+    fmi.ensure_batch_commit_table(vec_conn)
+    fmi.ensure_dedupe_table(vec_conn)
+    ledger = fmi.FeishuLedger(fmi.prod_ledger_path(DATA_ROOT))
+    domains = config["email_sources"]["domains"]
+    priority_names = [n.lower() for n in config["email_sources"]["priority_senders"]]
+    max_top_pages, max_bf_pages = _feishu_page_budgets(config)
+
+    batch_id = f"{date_str}_{period}"
+    staged_emails = []
+    staged_items = []
+    staged_id_map = {}
+    prod_compare_items = []
+    funda_received = 0
+    coverage = {"pages": 0, "listed": 0, "more_unfetched": False, "failed_reads": 0, "mailboxes": {}}
+    running_summaries = list(prior_emails)
+    running_chunks = int(prior_chunks)
+
+    def _run_3stage_stage_only(mail, source_type, mailbox_key, fmsg_id, cur_mask, staged_path):
+        nonlocal funda_received, running_summaries
+
+        from_lower = mail["from"].lower()
+        mail["is_priority"] = any(name in from_lower for name in priority_names)
+        mail["source"] = source_type
+        mail.setdefault("research_eligible", True)
+        mail["mailbox_key"] = mailbox_key
+
+        def _stage_primary(m, stype):
+            if stype == "funda-ai":
+                fmi.write_staged_artifact(
+                    DATA_ROOT,
+                    mailbox_key,
+                    fmsg_id,
+                    "primary",
+                    {
+                        "source_type": "funda-ai",
+                        "received_at": str(m.get("internal_date_ms") or ""),
+                    },
+                )
+                return {"staged": True, "source_type": "funda-ai"}
+            chunks = chunk_email(m, date_str)
+            rfc_mid = m.get("rfc_message_id") or ""
+            for c in chunks:
+                c["message_id"] = rfc_mid
+            embeddings = embed_texts([c["content"] for c in chunks], config) if chunks else []
+            fmi.write_staged_artifact(
+                DATA_ROOT,
+                mailbox_key,
+                fmsg_id,
+                "primary",
+                {
+                    "source_type": "sales-notes",
+                    "chunks": chunks,
+                    "embeddings": [list(vec) for vec in embeddings],
+                },
+            )
+            return {"staged": True, "chunks_count": len(chunks)}
+
+        def _stage_images(m, stype, _primary_meta):
+            feishu_payload = {
+                "mime_payload": m.get("_mime_payload") or {},
+                "mailbox_key": mailbox_key,
+                "feishu_message_id": fmsg_id,
+                "attachments": m.get("_feishu_attachments") or [],
+            }
+            items = feishu_items(feishu_payload)
+            fmi.write_staged_artifact(
+                DATA_ROOT,
+                mailbox_key,
+                fmsg_id,
+                "image_job",
+                {
+                    "source_type": stype,
+                    "date": date_str,
+                    "image_count": len(items),
+                    "has_images": bool(items),
+                },
+            )
+            return {"staged": True, "image_count": len(items)} if items else None
+
+        def _stage_snapshot(m, stype, _primary_meta):
+            summary = _build_email_summary_entry(m)
+            fmi.write_staged_artifact(
+                DATA_ROOT,
+                mailbox_key,
+                fmsg_id,
+                "snapshot_entry",
+                {
+                    "source_type": stype,
+                    "date": date_str,
+                    "period": period,
+                    "summary": summary,
+                },
+            )
+
+        fmi.commit_staged_message(
+            mail=mail,
+            source_type=source_type,
+            mailbox_key=mailbox_key,
+            feishu_message_id=fmsg_id,
+            ledger=ledger,
+            vec_conn=vec_conn,
+            stage_primary_fn=_stage_primary,
+            stage_image_queue_fn=_stage_images,
+            stage_snapshot_fn=_stage_snapshot,
+            publish_fn=None,
+            data_root=DATA_ROOT,
+            check_epoch_fn=None,
+            stage_mask=cur_mask,
+            staged_payload_path=staged_path,
+            inject_fault_fn=inject_fault_fn,
+            defer_batch_commit=True,
+        )
+
+        # Rebuild summary entry from persisted snapshot_entry artifact
+        snap_art = fmi.load_staged_artifact(DATA_ROOT, mailbox_key, fmsg_id, "snapshot_entry")
+        summary = (
+            dict(snap_art["summary"])
+            if isinstance(snap_art, dict) and isinstance(snap_art.get("summary"), dict)
+            else _build_email_summary_entry(mail)
+        )
+        seen_ids_local = {e.get("id") for e in running_summaries}
+        if summary.get("id") not in seen_ids_local:
+            running_summaries.append(summary)
+
+        if source_type == "funda-ai":
+            funda_received += 1
+        staged_emails.append(mail)
+        item_rec = {
+            "mail": mail,
+            "source_type": source_type,
+            "mailbox_key": mailbox_key,
+            "feishu_message_id": fmsg_id,
+            "staged_payload_path": staged_path,
+            "summary": summary,
+            "internal_date_ms": int(mail.get("internal_date_ms") or 0),
+        }
+        staged_items.append(item_rec)
+        staged_id_map[(mailbox_key, fmsg_id)] = item_rec
+        feishu_payload = {
+            "mime_payload": mail["_mime_payload"],
+            "mailbox_key": mailbox_key,
+            "feishu_message_id": fmsg_id,
+            "attachments": mail.get("_feishu_attachments") or [],
+        }
+        prod_compare_items.append({
+            "id": mail["id"],
+            "source_type": source_type,
+            "rfc_message_id": mail.get("rfc_message_id", ""),
+            "body_sha256": mail.get("body_sha256", ""),
+            "image_count": len(feishu_items(feishu_payload)),
+        })
+
+    for mailbox_key in mailboxes:
+        # Step 0: Replay in_progress and retryable_error rows uniformly for both mailboxes.
+        for rec in ledger.list_incomplete_messages(mailbox_key):
+            fmsg_id = str(rec["feishu_message_id"])
+            status = str(rec["status"])
+            staged_path = rec.get("staged_payload_path")
+
+            if status == "in_progress":
+                staged_mail = fmi.load_staged_payload(staged_path) if staged_path else None
+                if staged_mail is None:
+                    try:
+                        detail = proxy.get_message(mailbox_key, fmsg_id)
+                        staged_mail = fmi.parse_feishu_raw_message(
+                            detail,
+                            mailbox_key=mailbox_key,
+                            feishu_message_id=fmsg_id,
+                            mime_payload_fn=funda_mime_payload,
+                        )
+                        staged_path = fmi.write_staged_payload(
+                            DATA_ROOT,
+                            mailbox_key,
+                            fmsg_id,
+                            staged_mail,
+                        )
+                    except fmi.RetryableMessageError:
+                        coverage["failed_reads"] += 1
+                        continue
+                # Always re-classify in_progress messages against the CURRENT whitelist and funda-ai rules;
+                # never reuse a stale ledger source_type or force-fallback to "sales-notes".
+                stype = fmi.classify_feishu_mail(
+                    staged_mail,
+                    mailbox_key=mailbox_key,
+                    domains=domains,
+                    is_funda_fn=is_funda,
+                )
+                if stype is None:
+                    fmi.remove_staged_payload(staged_path)
+                    fmi.remove_staged_artifacts(DATA_ROOT, mailbox_key, fmsg_id)
+                    ledger.upsert_message(
+                        mailbox_key=mailbox_key,
+                        feishu_message_id=fmsg_id,
+                        source_type="ignored",
+                        dedupe_key=str(staged_mail.get("dedupe_key") or rec.get("dedupe_key") or ""),
+                        rfc_message_id=str(staged_mail.get("rfc_message_id") or rec.get("rfc_message_id") or ""),
+                        internal_date_ms=int(staged_mail.get("internal_date_ms") or rec.get("internal_date_ms") or 0),
+                        body_sha256=str(staged_mail.get("body_sha256") or rec.get("body_sha256") or ""),
+                        stage_mask=fmi.STAGE_ALL,
+                        staged_payload_path=None,
+                        status="committed",
+                        batch_id=batch_id,
+                        committed_at=fmi.utc_now_iso(),
+                    )
+                    continue
+                old_stype = str(rec.get("source_type") or "")
+                cur_mask = int(rec.get("stage_mask") or 0)
+                if old_stype != stype:
+                    if old_stype:
+                        fmi.remove_staged_artifacts(DATA_ROOT, mailbox_key, fmsg_id)
+                        cur_mask = 0
+                    ledger.upsert_message(
+                        mailbox_key=mailbox_key,
+                        feishu_message_id=fmsg_id,
+                        source_type=stype,
+                        dedupe_key=str(staged_mail.get("dedupe_key") or rec.get("dedupe_key") or ""),
+                        rfc_message_id=str(staged_mail.get("rfc_message_id") or rec.get("rfc_message_id") or ""),
+                        internal_date_ms=int(staged_mail.get("internal_date_ms") or rec.get("internal_date_ms") or 0),
+                        body_sha256=str(staged_mail.get("body_sha256") or rec.get("body_sha256") or ""),
+                        stage_mask=cur_mask,
+                        staged_payload_path=staged_path,
+                        status="in_progress",
+                        batch_id=batch_id,
+                    )
+                if (cur_mask & fmi.STAGE_PRIMARY_ARCHIVE) and fmi.load_staged_artifact(DATA_ROOT, mailbox_key, fmsg_id, "primary") is None:
+                    cur_mask &= ~fmi.STAGE_PRIMARY_ARCHIVE
+                if (cur_mask & fmi.STAGE_IMAGE_QUEUE) and fmi.load_staged_artifact(DATA_ROOT, mailbox_key, fmsg_id, "image_job") is None:
+                    cur_mask &= ~fmi.STAGE_IMAGE_QUEUE
+                if (cur_mask & fmi.STAGE_DIGEST_SNAPSHOT) and fmi.load_staged_artifact(DATA_ROOT, mailbox_key, fmsg_id, "snapshot_entry") is None:
+                    cur_mask &= ~fmi.STAGE_DIGEST_SNAPSHOT
+                _run_3stage_stage_only(staged_mail, stype, mailbox_key, fmsg_id, cur_mask, staged_path)
+            elif status == "retryable_error":
+                try:
+                    detail = proxy.get_message(mailbox_key, fmsg_id)
+                    mail = fmi.parse_feishu_raw_message(
+                        detail,
+                        mailbox_key=mailbox_key,
+                        feishu_message_id=fmsg_id,
+                        mime_payload_fn=funda_mime_payload,
+                    )
+                except fmi.RetryableMessageError:
+                    coverage["failed_reads"] += 1
+                    continue
+                stype = fmi.classify_feishu_mail(mail, mailbox_key=mailbox_key, domains=domains, is_funda_fn=is_funda)
+                if stype is None:
+                    ledger.mark_committed(mailbox_key, fmsg_id, stage_mask=fmi.STAGE_ALL)
+                    continue
+                if fmi.lookup_ingested_dedupe(vec_conn, rfc_message_id=mail["rfc_message_id"], body_sha256=mail["body_sha256"]):
+                    ledger.mark_committed(mailbox_key, fmsg_id, stage_mask=fmi.STAGE_ALL)
+                    continue
+                staged_path = fmi.write_staged_payload(
+                    DATA_ROOT,
+                    mailbox_key,
+                    fmsg_id,
+                    mail,
+                )
+                ledger.upsert_message(
+                    mailbox_key=mailbox_key,
+                    feishu_message_id=fmsg_id,
+                    source_type=stype,
+                    dedupe_key=mail["dedupe_key"],
+                    rfc_message_id=mail["rfc_message_id"],
+                    internal_date_ms=mail["internal_date_ms"],
+                    body_sha256=mail["body_sha256"],
+                    stage_mask=0,
+                    staged_payload_path=staged_path,
+                    status="in_progress",
+                    batch_id=batch_id,
+                )
+                _run_3stage_stage_only(mail, stype, mailbox_key, fmsg_id, 0, staged_path)
+
+        initial_wm = fmi.compute_initial_production_watermark_ms(DATA_ROOT, vec_conn, mailbox_key)
+        mb_cov = {"pages": 0, "listed": 0, "more_unfetched": False}
+
+        def _handle_one_prod_id(fmsg_id, _mb=mailbox_key):
+            already = staged_id_map.get((_mb, fmsg_id))
+            if already is not None:
+                return int(already.get("internal_date_ms") or 0) or None
+            existing_rec = ledger.get_message(_mb, fmsg_id)
+            if existing_rec is not None and existing_rec.get("status") == "committed":
+                return int(existing_rec.get("internal_date_ms") or 0) or None
+            try:
+                detail = proxy.get_message(_mb, fmsg_id)
+                mail = fmi.parse_feishu_raw_message(
+                    detail,
+                    mailbox_key=_mb,
+                    feishu_message_id=fmsg_id,
+                    mime_payload_fn=funda_mime_payload,
+                )
+            except fmi.RetryableMessageError:
+                coverage["failed_reads"] += 1
+                ledger.upsert_message(
+                    mailbox_key=_mb,
+                    feishu_message_id=fmsg_id,
+                    source_type="",
+                    dedupe_key="",
+                    rfc_message_id="",
+                    internal_date_ms=0,
+                    stage_mask=0,
+                    staged_payload_path=None,
+                    status="retryable_error",
+                    batch_id=batch_id,
+                )
+                return None
+
+            internal_ms = int(mail["internal_date_ms"])
+            stype = fmi.classify_feishu_mail(mail, mailbox_key=_mb, domains=domains, is_funda_fn=is_funda)
+            if stype is None:
+                ledger.upsert_message(
+                    mailbox_key=_mb,
+                    feishu_message_id=fmsg_id,
+                    source_type="ignored",
+                    dedupe_key=mail["dedupe_key"],
+                    rfc_message_id=mail["rfc_message_id"],
+                    internal_date_ms=internal_ms,
+                    body_sha256=mail["body_sha256"],
+                    stage_mask=fmi.STAGE_ALL,
+                    status="committed",
+                    batch_id=batch_id,
+                    committed_at=fmi.utc_now_iso(),
+                )
+                return internal_ms
+
+            if fmi.lookup_ingested_dedupe(vec_conn, rfc_message_id=mail["rfc_message_id"], body_sha256=mail["body_sha256"]):
+                ledger.upsert_message(
+                    mailbox_key=_mb,
+                    feishu_message_id=fmsg_id,
+                    source_type=stype,
+                    dedupe_key=mail["dedupe_key"],
+                    rfc_message_id=mail["rfc_message_id"],
+                    internal_date_ms=internal_ms,
+                    body_sha256=mail["body_sha256"],
+                    stage_mask=fmi.STAGE_ALL,
+                    status="committed",
+                    batch_id=batch_id,
+                    committed_at=fmi.utc_now_iso(),
+                )
+                return internal_ms
+
+            staged_path = fmi.write_staged_payload(
+                DATA_ROOT,
+                _mb,
+                fmsg_id,
+                mail,
+            )
+            ledger.upsert_message(
+                mailbox_key=_mb,
+                feishu_message_id=fmsg_id,
+                source_type=stype,
+                dedupe_key=mail["dedupe_key"],
+                rfc_message_id=mail["rfc_message_id"],
+                internal_date_ms=internal_ms,
+                body_sha256=mail["body_sha256"],
+                stage_mask=0,
+                staged_payload_path=staged_path,
+                status="in_progress",
+                batch_id=batch_id,
+            )
+            _run_3stage_stage_only(mail, stype, _mb, fmsg_id, 0, staged_path)
+            return internal_ms
+
+        for folder_id in _feishu_folders_for_mailbox(config, mailbox_key):
+            scan_res = fmi.scan_mailbox_folder(
+                proxy=proxy,
+                ledger=ledger,
+                mailbox_key=mailbox_key,
+                folder_id=folder_id,
+                initial_watermark_ms=initial_wm,
+                max_top_pages=max_top_pages,
+                max_backfill_pages=max_bf_pages,
+                on_message_id=_handle_one_prod_id,
+            )
+            mb_cov["pages"] += scan_res["pages"]
+            mb_cov["listed"] += scan_res["listed"]
+            mb_cov["more_unfetched"] = mb_cov["more_unfetched"] or bool(scan_res["more_unfetched"])
+
+        coverage["mailboxes"][mailbox_key] = mb_cov
+        coverage["pages"] += mb_cov["pages"]
+        coverage["listed"] += mb_cov["listed"]
+        coverage["more_unfetched"] = coverage["more_unfetched"] or mb_cov["more_unfetched"]
+
+    prod_res = {
+        "emails": staged_emails,
+        "staged_items": staged_items,
+        "mailboxes": list(mailboxes),
+        "prior_emails": list(prior_emails),
+        "prior_chunks": int(prior_chunks),
+        "prod_compare_items": prod_compare_items,
+        "funda_received": funda_received,
+        "chunks_added": 0,
+        "coverage": coverage,
+        "merged_summaries": running_summaries,
+        "total_chunks": running_chunks,
+        "committed": False,
+    }
+    if commit_batch:
+        _commit_feishu_production_batch(
+            prod_res,
+            proxy=proxy,
+            config=config,
+            date_str=date_str,
+            period=period,
+            out_file=out_file,
+            vec_conn=vec_conn,
+            write_snapshot=write_snapshot,
+            finalize_staging=finalize_staging,
+            write_batch_commit_record=write_batch_commit_record,
+            inject_fault_fn=inject_fault_fn,
+        )
+    return prod_res
+
+
+def _run_feishu_shadow_mailboxes(
+    *,
+    proxy,
+    shadow_mailboxes,
+    config,
+    date_str,
+    period,
+    prod_compare_items,
+    ingest_backend,
+    prod_coverage=None,
+    write_report=False,
+    execution_id="",
+    shadow_timeout_seconds=None,
+):
+    """Run shadow scan strictly into ``feishu_shadow_ledger.sqlite``; never touches production state.
+
+    Enforces an overall wall-clock deadline (default 120s, configurable via
+    ``config['feishu_mail']['shadow_scan_timeout_seconds']`` or ``shadow_timeout_seconds``)
+    covering all mailbox scans, page-token retries, and per-message fetches.
+    By default (``write_report=False``), builds the shadow compare report in memory and returns it
+    under ``_report`` so the caller writes the finalized report explicitly.
+    """
+    if str(CODE_ROOT / "scripts") not in sys.path:
+        sys.path.insert(0, str(CODE_ROOT / "scripts"))
+    from funda_ai import is_funda, mime_payload as funda_mime_payload
+    from research_image_ingest import feishu_items
+
+    fmi = feishu_ingest_helpers()
+    use_in_memory_shadow = ingest_backend in ("shadow_compare", "shadow_compare_user_only")
+    if use_in_memory_shadow:
+        shadow_ledger = fmi.InMemoryShadowLedger.from_latest_report(
+            DATA_ROOT, ingest_backend=ingest_backend
+        )
+    else:
+        shadow_ledger = fmi.FeishuLedger(fmi.shadow_ledger_path(DATA_ROOT))
+    domains = config["email_sources"]["domains"]
+    max_top_pages, max_bf_pages = _feishu_page_budgets(config)
+    timeout_s = _feishu_shadow_scan_timeout_seconds(config, override=shadow_timeout_seconds)
+    deadline_mono = time.monotonic() + timeout_s
+    now_ms = int(time.time() * 1000)
+    batch_id = f"shadow_{date_str}_{period}"
+    shadow_items = []
+    failed_reads = 0
+    shadow_coverage = {
+        "pages": 0,
+        "listed": 0,
+        "more_unfetched": False,
+        "failed_reads": 0,
+        "mailboxes": {},
+    }
+
+    has_deadline_attr = hasattr(proxy, "_deadline_monotonic")
+    prev_deadline = getattr(proxy, "_deadline_monotonic", None) if has_deadline_attr else None
+    if has_deadline_attr:
+        proxy._deadline_monotonic = deadline_mono
+
+    try:
+        for mailbox_key in shadow_mailboxes:
+            if time.monotonic() >= deadline_mono:
+                raise fmi.ShadowScanTimeoutError("shadow_scan_timeout")
+            initial_wm = now_ms - fmi.OVERLAP_48H_MS
+            mb_cov = {"pages": 0, "listed": 0, "more_unfetched": False}
+
+            def _handle_one_shadow_id(fmsg_id, _mb=mailbox_key):
+                nonlocal failed_reads
+                if time.monotonic() >= deadline_mono:
+                    raise fmi.ShadowScanTimeoutError("shadow_scan_timeout")
+                try:
+                    detail = proxy.get_message(_mb, fmsg_id)
+                    if time.monotonic() >= deadline_mono:
+                        raise fmi.ShadowScanTimeoutError("shadow_scan_timeout")
+                    mail = fmi.parse_feishu_raw_message(
+                        detail,
+                        mailbox_key=_mb,
+                        feishu_message_id=fmsg_id,
+                        mime_payload_fn=funda_mime_payload,
+                    )
+                except fmi.RetryableMessageError:
+                    failed_reads += 1
+                    return None
+
+                internal_ms = int(mail["internal_date_ms"])
+                stype = fmi.classify_feishu_mail(mail, mailbox_key=_mb, domains=domains, is_funda_fn=is_funda)
+                if stype is None:
+                    return internal_ms
+                feishu_payload = {
+                    "mime_payload": mail["_mime_payload"],
+                    "mailbox_key": _mb,
+                    "feishu_message_id": fmsg_id,
+                    "attachments": mail.get("_feishu_attachments") or [],
+                }
+                img_cnt = len(feishu_items(feishu_payload))
+                shadow_ledger.upsert_message(
+                    mailbox_key=_mb,
+                    feishu_message_id=fmsg_id,
+                    source_type=stype,
+                    dedupe_key=mail["dedupe_key"],
+                    rfc_message_id=mail["rfc_message_id"],
+                    internal_date_ms=internal_ms,
+                    body_sha256=mail["body_sha256"],
+                    image_count=img_cnt,
+                    stage_mask=fmi.STAGE_ALL,
+                    status="shadow_recorded",
+                    batch_id=batch_id,
+                    committed_at=fmi.utc_now_iso(),
+                )
+                shadow_items.append({
+                    "mailbox_key": _mb,
+                    "feishu_message_id": fmsg_id,
+                    "source_type": stype,
+                    "dedupe_key": mail["dedupe_key"],
+                    "rfc_message_id": mail["rfc_message_id"],
+                    "body_sha256": mail["body_sha256"],
+                    "internal_date_ms": internal_ms,
+                    "image_count": img_cnt,
+                })
+                return internal_ms
+
+            for folder_id in _feishu_folders_for_mailbox(config, mailbox_key):
+                if time.monotonic() >= deadline_mono:
+                    raise fmi.ShadowScanTimeoutError("shadow_scan_timeout")
+                scan_res = fmi.scan_mailbox_folder(
+                    proxy=proxy,
+                    ledger=shadow_ledger,
+                    mailbox_key=mailbox_key,
+                    folder_id=folder_id,
+                    initial_watermark_ms=initial_wm,
+                    max_top_pages=max_top_pages,
+                    max_backfill_pages=max_bf_pages,
+                    on_message_id=_handle_one_shadow_id,
+                    deadline_monotonic=deadline_mono,
+                )
+                mb_cov["pages"] += int(scan_res.get("pages") or 0)
+                mb_cov["listed"] += int(scan_res.get("listed") or 0)
+                mb_cov["more_unfetched"] = mb_cov["more_unfetched"] or bool(scan_res.get("more_unfetched"))
+
+            shadow_coverage["mailboxes"][mailbox_key] = mb_cov
+            shadow_coverage["pages"] += mb_cov["pages"]
+            shadow_coverage["listed"] += mb_cov["listed"]
+            shadow_coverage["more_unfetched"] = shadow_coverage["more_unfetched"] or mb_cov["more_unfetched"]
+    finally:
+        if has_deadline_attr:
+            proxy._deadline_monotonic = prev_deadline
+
+    shadow_coverage["failed_reads"] = failed_reads
+
+    # In feishu_user_prod_plus_public_shadow, compare public-mailbox shadow items specifically
+    # against funda-ai items produced by the user-mailbox production branch (§4.1(2) item 1).
+    effective_prod = (
+        [p for p in prod_compare_items if p.get("source_type") == "funda-ai"]
+        if ingest_backend == "feishu_user_prod_plus_public_shadow"
+        else list(prod_compare_items)
+    )
+    report = fmi.build_shadow_compare_report(
+        shadow_items=shadow_items,
+        prod_items=effective_prod,
+        date_str=date_str,
+        period=period,
+        ingest_backend=ingest_backend,
+        shadow_coverage=shadow_coverage,
+        prod_coverage=prod_coverage,
+        shadow_failed_reads=failed_reads,
+        shift_succeeded=False,
+        execution_id=str(execution_id or getattr(proxy, "execution_id", "") or "").strip(),
+    )
+    if use_in_memory_shadow and hasattr(shadow_ledger, "export_state"):
+        report["shadow_scan_state"] = shadow_ledger.export_state()
+    shadow_failed_reads = int(report.get("failed_reads") or 0)
+    prod_failed_reads = int(report.get("prod_failed_reads") or 0)
+    has_read_failures = (shadow_failed_reads > 0) or (prod_failed_reads > 0)
+    read_failure_error = None
+    if shadow_failed_reads > 0 and prod_failed_reads > 0:
+        read_failure_error = "shadow_and_prod_read_failed"
+    elif shadow_failed_reads > 0:
+        read_failure_error = "shadow_read_failed"
+    elif prod_failed_reads > 0:
+        read_failure_error = "prod_read_failed"
+    if has_read_failures:
+        report["shadow_failed"] = True
+        report["shadow_error"] = read_failure_error
+    if write_report:
+        fmi.write_shadow_compare_report(DATA_ROOT, report)
+    summary_out = {
+        "ok": not has_read_failures,
+        "all_green": report["all_green"],
+        "all_green_reasons": report["all_green_reasons"],
+        "shadow_scan_complete": report["shadow_scan_complete"],
+        "prod_scan_complete": report["prod_scan_complete"],
+        "more_unfetched": shadow_coverage["more_unfetched"],
+        "shadow_total": report["shadow_total"],
+        "prod_total": report["prod_total"],
+        "matched_by_rfc": report["matched_by_rfc"],
+        "matched_by_sha256": report["matched_by_sha256"],
+        "hash_only_count": len(report["hash_only_samples"]),
+        "body_hash_diff_count": len(report["body_hash_diff_samples"]),
+        "source_type_diff_count": len(report["source_type_diffs"]),
+        "feishu_only_count": len(report["feishu_only_messages"]),
+        "prod_only_count": len(report["prod_only_messages"]),
+        "image_diff_count": len(report["image_count_diffs"]),
+        "failed_reads": report["failed_reads"],
+        "prod_failed_reads": report["prod_failed_reads"],
+        "_report": report,
+    }
+    if has_read_failures:
+        summary_out["shadow_error"] = read_failure_error
+    return summary_out
+
+
+def _filter_gmail_dedupe(emails, vec_conn, *, unpublished_batch_ids=()):
+    """Split Gmail emails into ``(new_emails, dedupe_relabel_ids)`` using ``ingested_mail_dedupe`` (§3.2(3)).
+
+    Any dedupe row tagged with a ``batch_id`` in ``unpublished_batch_ids`` (from a surviving
+    candidate whose rollback or atomic replace failed) is ignored so unpublished emails are
+    never skipped or falsely relabeled in Gmail.
+    """
+    fmi = feishu_ingest_helpers()
+    unpub = {str(b).strip() for b in (unpublished_batch_ids or ()) if str(b).strip()}
+    new_emails = []
+    relabel_ids = []
+    for e in emails:
+        rfc_raw = _extract_gmail_rfc_message_id(e)
+        dkey, norm_rfc, body_sha = fmi.compute_mail_dedupe_key(rfc_raw, e.get("body", ""))
+        e["rfc_message_id"] = norm_rfc
+        e["dedupe_key"] = dkey
+        e["body_sha256"] = body_sha
+        hit = fmi.lookup_ingested_dedupe(vec_conn, rfc_message_id=norm_rfc, body_sha256=body_sha)
+        if hit is not None:
+            hit_bid = str(hit.get("batch_id") or "").strip()
+            if hit_bid and hit_bid in unpub:
+                new_emails.append(e)
+            else:
+                relabel_ids.append(e["id"])
+        else:
+            new_emails.append(e)
+    return new_emails, relabel_ids
+
+
+def _build_failed_shadow_result(
+    *,
+    fmi,
+    date_str,
+    period,
+    ingest_backend,
+    reason,
+    prod_compare_items,
+    prod_coverage,
+    execution_id,
+):
+    report = fmi.build_failed_shadow_compare_report(
+        date_str=date_str,
+        period=period,
+        ingest_backend=ingest_backend,
+        reason=reason,
+        prod_items=prod_compare_items,
+        prod_coverage=prod_coverage,
+        execution_id=execution_id,
+        shift_succeeded=False,
+    )
+    summary = {
+        "ok": False,
+        "all_green": False,
+        "all_green_reasons": list(report["all_green_reasons"]),
+        "shadow_error": report["shadow_error"],
+        "shadow_scan_complete": False,
+        "prod_scan_complete": report["prod_scan_complete"],
+        "more_unfetched": True,
+        "shadow_total": 0,
+        "prod_total": report["prod_total"],
+        "matched_by_rfc": 0,
+        "matched_by_sha256": 0,
+        "hash_only_count": 0,
+        "body_hash_diff_count": 0,
+        "source_type_diff_count": 0,
+        "feishu_only_count": 0,
+        "prod_only_count": len(report["prod_only_messages"]),
+        "image_diff_count": 0,
+        "failed_reads": report["failed_reads"],
+        "prod_failed_reads": report["prod_failed_reads"],
+    }
+    return summary, report
+
+
+def _run_shadow_branch_safely(
+    *,
+    fmi,
+    proxy,
+    shadow_source,
+    ingest_backend,
+    is_gmail_prod_shadow,
+    shadow_failure_reason,
+    config,
+    date_str,
+    period,
+    prod_compare_items,
+    prod_coverage,
+    execution_id,
+):
+    """Run shadow compare without ever failing Gmail production in shadow modes."""
+    if shadow_source is None:
+        return None, None
+    if shadow_failure_reason:
+        return _build_failed_shadow_result(
+            fmi=fmi,
+            date_str=date_str,
+            period=period,
+            ingest_backend=ingest_backend,
+            reason=shadow_failure_reason,
+            prod_compare_items=prod_compare_items,
+            prod_coverage=prod_coverage,
+            execution_id=execution_id,
+        )
+    if proxy is None:
+        return _build_failed_shadow_result(
+            fmi=fmi,
+            date_str=date_str,
+            period=period,
+            ingest_backend=ingest_backend,
+            reason="shadow_proxy_unavailable",
+            prod_compare_items=prod_compare_items,
+            prod_coverage=prod_coverage,
+            execution_id=execution_id,
+        )
+    shadow_mailboxes = (
+        ["user", "public"]
+        if shadow_source == "dual_feishu"
+        else (["user"] if shadow_source == "user_only" else ["public"])
+    )
+    try:
+        shadow_summary = _run_feishu_shadow_mailboxes(
+            proxy=proxy,
+            shadow_mailboxes=shadow_mailboxes,
+            config=config,
+            date_str=date_str,
+            period=period,
+            prod_compare_items=prod_compare_items,
+            ingest_backend=ingest_backend,
+            prod_coverage=prod_coverage,
+            write_report=False,
+            execution_id=execution_id,
+        )
+        pending_shadow_report = shadow_summary.pop("_report", None)
+        return shadow_summary, pending_shadow_report
+    except fmi.ShadowScanTimeoutError:
+        log("Shadow compare scan timed out; recording failed shadow compare and continuing formal digest production")
+        return _build_failed_shadow_result(
+            fmi=fmi,
+            date_str=date_str,
+            period=period,
+            ingest_backend=ingest_backend,
+            reason="shadow_scan_timeout",
+            prod_compare_items=prod_compare_items,
+            prod_coverage=prod_coverage,
+            execution_id=execution_id,
+        )
+    except fmi.EpochRevokedError:
+        if not is_gmail_prod_shadow:
+            raise
+        log("Shadow Feishu authorization revoked; recording failed shadow compare and continuing Gmail production")
+        return _build_failed_shadow_result(
+            fmi=fmi,
+            date_str=date_str,
+            period=period,
+            ingest_backend=ingest_backend,
+            reason="integration_epoch_revoked",
+            prod_compare_items=prod_compare_items,
+            prod_coverage=prod_coverage,
+            execution_id=execution_id,
+        )
+    except Exception as exc:
+        reason = f"shadow_scan_failed:{type(exc).__name__}"
+        log(f"Shadow compare scan failed ({reason}); continuing formal digest production")
+        return _build_failed_shadow_result(
+            fmi=fmi,
+            date_str=date_str,
+            period=period,
+            ingest_backend=ingest_backend,
+            reason=reason,
+            prod_compare_items=prod_compare_items,
+            prod_coverage=prod_coverage,
+            execution_id=execution_id,
+        )
+
+
+def _write_shadow_report_safely(fmi, pending_shadow_report, *, is_gmail_prod_shadow):
+    """Persist shadow compare report and return ``(written_ok, write_error)``."""
+    if pending_shadow_report is None:
+        return True, None
+    try:
+        fmi.write_shadow_compare_report(
+            DATA_ROOT, pending_shadow_report, shift_succeeded=True
+        )
+        return True, None
+    except Exception as exc:
+        if not is_gmail_prod_shadow:
+            raise
+        err_code = f"shadow_report_write_failed:{type(exc).__name__}"
+        log(f"Failed to persist shadow compare report ({err_code}; continuing Gmail production): {exc}")
+        return False, err_code
+
+
+def _finalize_shadow_compare_after_gmail(
+    *,
+    fmi,
+    proxy,
+    shadow_source,
+    ingest_backend,
+    shadow_failure_reason,
+    config,
+    date_str,
+    period,
+    prod_compare_items,
+    prod_coverage,
+    execution_id,
+):
+    """Run Feishu shadow scan + epoch check + report write strictly in the isolated shadow process.
+
+    Never writes, promotes, or modifies formal snapshots or Gmail dedupe tables.
+    Returns ``shadow_summary`` with explicit ``report_written`` and error fields so the
+    host can persist any failure reason (including report write failure) with the shift state.
+    """
+    timeout_s = _feishu_shadow_scan_timeout_seconds(config)
+    overall_deadline = time.monotonic() + timeout_s
+    shadow_summary, pending_shadow_report = _run_shadow_branch_safely(
+        fmi=fmi,
+        proxy=proxy,
+        shadow_source=shadow_source,
+        ingest_backend=ingest_backend,
+        is_gmail_prod_shadow=True,
+        shadow_failure_reason=shadow_failure_reason,
+        config=config,
+        date_str=date_str,
+        period=period,
+        prod_compare_items=prod_compare_items,
+        prod_coverage=prod_coverage,
+        execution_id=execution_id,
+    )
+    should_check_epoch = (
+        proxy is not None
+        and shadow_failure_reason is None
+        and (
+            shadow_summary is None
+            or shadow_summary.get("ok") is True
+            or int(shadow_summary.get("failed_reads") or 0) > 0
+            or int(shadow_summary.get("prod_failed_reads") or 0) > 0
+        )
+    )
+    if should_check_epoch:
+        has_dl = hasattr(proxy, "_deadline_monotonic")
+        prev_dl = getattr(proxy, "_deadline_monotonic", None) if has_dl else None
+        if has_dl:
+            proxy._deadline_monotonic = overall_deadline
+        try:
+            if time.monotonic() >= overall_deadline:
+                raise fmi.ShadowScanTimeoutError("shadow_scan_timeout")
+            proxy.check_epoch()
+        except Exception as exc:
+            err_reason = (
+                "shadow_scan_timeout"
+                if isinstance(exc, fmi.ShadowScanTimeoutError)
+                else (
+                    "integration_epoch_revoked"
+                    if isinstance(exc, fmi.EpochRevokedError)
+                    else f"shadow_epoch_check_failed:{type(exc).__name__}"
+                )
+            )
+            if (
+                shadow_summary is not None
+                and pending_shadow_report is not None
+                and (
+                    int(shadow_summary.get("failed_reads") or 0) > 0
+                    or int(shadow_summary.get("prod_failed_reads") or 0) > 0
+                )
+            ):
+                # Preserve already-collected shadow data while recording the epoch check failure too
+                shadow_summary["ok"] = False
+                shadow_summary["all_green"] = False
+                shadow_summary["shadow_error"] = err_reason
+                s_reasons = list(shadow_summary.get("all_green_reasons") or [])
+                if err_reason not in s_reasons:
+                    s_reasons.insert(0, err_reason)
+                shadow_summary["all_green_reasons"] = s_reasons
+                pending_shadow_report["shadow_failed"] = True
+                pending_shadow_report["shadow_error"] = err_reason
+                pending_shadow_report["all_green"] = False
+                r_reasons = list(pending_shadow_report.get("all_green_reasons") or [])
+                if err_reason not in r_reasons:
+                    r_reasons.insert(0, err_reason)
+                pending_shadow_report["all_green_reasons"] = r_reasons
+            else:
+                shadow_summary, pending_shadow_report = _build_failed_shadow_result(
+                    fmi=fmi,
+                    date_str=date_str,
+                    period=period,
+                    ingest_backend=ingest_backend,
+                    reason=err_reason,
+                    prod_compare_items=prod_compare_items,
+                    prod_coverage=prod_coverage,
+                    execution_id=execution_id,
+                )
+        finally:
+            if has_dl:
+                proxy._deadline_monotonic = prev_dl
+
+    written_ok, write_err = _write_shadow_report_safely(
+        fmi, pending_shadow_report, is_gmail_prod_shadow=True
+    )
+    if shadow_summary is not None:
+        shadow_summary["report_written"] = bool(written_ok)
+        if not written_ok:
+            err_code = write_err or "shadow_report_write_failed"
+            shadow_summary["ok"] = False
+            shadow_summary["all_green"] = False
+            shadow_summary["report_write_error"] = err_code
+            if not shadow_summary.get("shadow_error"):
+                shadow_summary["shadow_error"] = err_code
+            reasons = list(shadow_summary.get("all_green_reasons") or [])
+            if err_code not in reasons:
+                reasons.append(err_code)
+            shadow_summary["all_green_reasons"] = reasons
+    return shadow_summary
+
+
+def _extract_shadow_compare_from_formal_digest(formal_doc, *, data_root=None):
+    """Extract Gmail production compare items strictly inside the isolated shadow subprocess
+    from the already-persisted formal digest JSON and read-only formal artifacts on disk.
+
+    Never mutates formal files and never raises; returns ``(items, prod_coverage, error_code)``.
+    Any schema, artifact-read, or extraction error clears partial items and returns an explicit
+    ``error_code`` so the shift's shadow compare is marked failed rather than empty-green.
+    """
+    if not isinstance(formal_doc, dict) or not isinstance(formal_doc.get("emails"), list):
+        return None, None, "shadow_formal_output_invalid"
+    raw_cov = formal_doc.get("mail_fetch")
+    prod_coverage = dict(raw_cov) if isinstance(raw_cov, dict) else None
+    root = Path(data_root) if data_root is not None else DATA_ROOT
+    queue_dir = root / "state" / "research-images" / "queue"
+    try:
+        fmi = feishu_ingest_helpers()
+        from research_image_ingest import gmail_items
+
+        root_resolved = root.resolve()
+        queue_resolved = queue_dir.resolve() if queue_dir.exists() else None
+        items = []
+        for e in formal_doc["emails"]:
+            if not isinstance(e, dict):
+                return None, prod_coverage, "shadow_formal_output_invalid"
+            eid = str(e.get("id") or "")
+            source_type = str(e.get("source") or "sales-notes").strip() or "sales-notes"
+            mime_payload = None
+
+            orig_rel = e.get("original_path")
+            if isinstance(orig_rel, str) and orig_rel.strip():
+                orig_p = Path(orig_rel.strip())
+                if not orig_p.is_absolute():
+                    orig_p = root / orig_p
+                orig_resolved = orig_p.resolve()
+                if orig_resolved.is_relative_to(root_resolved) and orig_resolved.is_file():
+                    if orig_resolved.suffix.lower() == ".json":
+                        with open(orig_resolved, encoding="utf-8") as ofh:
+                            parsed_orig = json.load(ofh)
+                        if isinstance(parsed_orig, dict):
+                            mime_payload = parsed_orig
+
+            img_job = e.get("image_job")
+            job_key = (
+                str(img_job.get("job") or "").strip()
+                if isinstance(img_job, dict)
+                else ""
+            )
+            if mime_payload is None and job_key:
+                if queue_resolved is None:
+                    return None, prod_coverage, "shadow_sample_extract_failed:ImageJobUnavailable"
+                qpath = (queue_dir / f"{job_key}.json").resolve()
+                if not qpath.is_relative_to(queue_resolved) or not qpath.is_file():
+                    return None, prod_coverage, "shadow_sample_extract_failed:ImageJobUnavailable"
+                with open(qpath, encoding="utf-8") as qfh:
+                    qdoc = json.load(qfh)
+                if not isinstance(qdoc, dict):
+                    return None, prod_coverage, "shadow_sample_extract_failed:ImageJobInvalid"
+                if qdoc.get("kind") == "gmail" and isinstance(qdoc.get("payload"), dict):
+                    mime_payload = qdoc["payload"]
+
+            if mime_payload is not None:
+                rfc_raw = _extract_gmail_rfc_message_id({"_mime_payload": mime_payload})
+            else:
+                rfc_raw = str(e.get("rfc_message_id") or "").strip()
+
+            body_text = str(e.get("body") or "")
+            expected_len = int(e.get("body_length") or 0)
+            if mime_payload is not None and (
+                (not body_text and expected_len > 0) or len(body_text) < expected_len
+            ):
+                extracted_body = extract_body(mime_payload.get("payload", {}))
+                if extracted_body:
+                    body_text = extracted_body
+
+            _dkey, norm_rfc, body_sha = fmi.compute_mail_dedupe_key(rfc_raw, body_text)
+            if mime_payload is not None:
+                image_count = len(gmail_items(mime_payload))
+            elif job_key:
+                return None, prod_coverage, "shadow_sample_extract_failed:ImageJobUnavailable"
+            else:
+                image_count = 0
+
+            items.append({
+                "id": eid,
+                "source_type": source_type,
+                "rfc_message_id": norm_rfc,
+                "body_sha256": body_sha,
+                "image_count": image_count,
+            })
+        return items, prod_coverage, None
+    except Exception as exc:
+        log(f"Shadow compare item extraction from formal output failed ({type(exc).__name__})")
+        return None, prod_coverage, f"shadow_sample_extract_failed:{type(exc).__name__}"
+
+
+def _run_gmail_formal_digest_core(period, config):
+    """Verbatim main-branch (legacy_gws) Gmail production digest flow.
+
+    Does NOT touch Feishu tokens, shadow sampling, shadow sidecar files, candidate snapshots,
+    ``email_batch_commits``, ``.last_committed.json``, or ``ingested_mail_dedupe``.
+    Returns ``(date_str, out_payload)``.
+    """
     hkt = timezone(timedelta(hours=8))
     now = datetime.now(hkt)
     date_str = now.strftime("%Y-%m-%d")
@@ -664,9 +2702,7 @@ def cmd_digest(args, config):
     if not emails:
         images = process_image_queue()
         if prior_emails:
-            # Nothing new, but an earlier run already consumed emails for this
-            # slot. Hand them back so the caller can finish the digest.
-            output({
+            return date_str, {
                 "ok": True,
                 "status": "reused_existing",
                 "date": date_str,
@@ -678,24 +2714,33 @@ def cmd_digest(args, config):
                 "funda_ingestion": funda_ingestion,
                 "mail_fetch": config.get("_fetch_coverage"),
                 "output_file": str(out_file),
-                "senders": [e.get("from", "") for e in prior_emails]
-            })
-            return
-        output({"ok": True, "status": "no_new_emails", "date": date_str, "period": period, "count": 0, "image_ingestion": images, "funda_ingestion": funda_ingestion, "mail_fetch": config.get("_fetch_coverage")})
-        return
+                "senders": [e.get("from", "") for e in prior_emails],
+            }
+        return date_str, {
+            "ok": True,
+            "status": "no_new_emails",
+            "date": date_str,
+            "period": period,
+            "count": 0,
+            "image_ingestion": images,
+            "funda_ingestion": funda_ingestion,
+            "mail_fetch": config.get("_fetch_coverage"),
+        }
 
     # Mark priority senders
     priority_names = [n.lower() for n in config["email_sources"]["priority_senders"]]
-    for email in emails:
-        from_lower = email["from"].lower()
-        email["is_priority"] = any(name in from_lower for name in priority_names)
+    for email_item in emails:
+        from_lower = email_item["from"].lower()
+        email_item["is_priority"] = any(name in from_lower for name in priority_names)
         # Durable capture precedes Gmail labelling; retries never need to unlabel mail.
-        if email.get("source") != "funda-ai":
-            email["source"] = "sales-notes"
-            email["image_job"] = queue_email_images(email, date_str)
+        if email_item.get("source") != "funda-ai":
+            email_item["source"] = "sales-notes"
+            email_item["image_job"] = queue_email_images(email_item, date_str)
 
     # Layer 1: Index raw email full-text immediately
-    raw_chunks_count = index_raw_emails([e for e in emails if e.get("source") != "funda-ai"], date_str, config)
+    raw_chunks_count = index_raw_emails(
+        [e for e in emails if e.get("source") != "funda-ai"], date_str, config
+    )
     log(f"Indexed {raw_chunks_count} raw email chunks (Layer 1)")
 
     # Output email data for the cron agent to analyze
@@ -713,7 +2758,7 @@ def cmd_digest(args, config):
             "document_id": e.get("document_id"),
             "original_path": e.get("original_path"),
             "research_eligible": e.get("research_eligible", True),
-            "body": (e.get("body", "") if e.get("source") == "funda-ai" else e.get("body", "")[:50000]) if e.get("research_eligible", True) else ""
+            "body": (e.get("body", "") if e.get("source") == "funda-ai" else e.get("body", "")[:50000]) if e.get("research_eligible", True) else "",
         })
 
     # Merge with anything a previous run already consumed for this slot, oldest
@@ -721,12 +2766,12 @@ def cmd_digest(args, config):
     # will not return them a second time.
     seen = set()
     merged_emails = []
-    for e in prior_emails + email_summaries:
-        eid = e.get("id")
+    for item in prior_emails + email_summaries:
+        eid = item.get("id")
         if eid in seen:
             continue
         seen.add(eid)
-        merged_emails.append(e)
+        merged_emails.append(item)
     total_chunks = prior_chunks + raw_chunks_count
 
     result_data = {
@@ -740,11 +2785,10 @@ def cmd_digest(args, config):
         "image_ingestion": {"status": "pending"},
         "funda_ingestion": funda_ingestion,
         "mail_fetch": config.get("_fetch_coverage"),
-        "emails": merged_emails
+        "emails": merged_emails,
     }
 
-    # Write full JSON to file to avoid stdout buffer truncation (large outputs
-    # can exceed the exec tool's poll buffer and lose the beginning of the data).
+    # Write full JSON to file to avoid stdout buffer truncation.
     image_helpers().atomic_json(out_file, result_data)
 
     # Durable digest + FUNDA archive are committed before the existing Gmail label.
@@ -756,8 +2800,7 @@ def cmd_digest(args, config):
     result_data["image_ingestion"] = images
     image_helpers().atomic_json(out_file, result_data)
 
-    # Print a compact summary to stdout (small enough to never truncate)
-    output({
+    return date_str, {
         "ok": True,
         "status": "emails_fetched",
         "date": date_str,
@@ -771,8 +2814,650 @@ def cmd_digest(args, config):
         "funda_ingestion": funda_ingestion,
         "mail_fetch": config.get("_fetch_coverage"),
         "output_file": str(out_file),
-        "senders": [e.get("from", "") for e in merged_emails]
+        "senders": [e.get("from", "") for e in merged_emails],
+    }
+
+
+def cmd_shadow_compare(args, config):
+    """Run Feishu shadow scan + epoch check + report write in its OWN isolated subprocess.
+
+    Strictly separated from ``cmd_digest`` so Gmail formal production & TMTB have already
+    finished and persisted before this process starts; reads its production baseline strictly
+    from the already-persisted formal output file (or empty-shift metadata) without requiring
+    any shadow work inside the formal Gmail subprocess.
+    """
+    import uuid as _uuid
+
+    period = args.period.upper()
+    if period not in ("AM", "PM"):
+        fail("Period must be AM or PM")
+
+    hkt = timezone(timedelta(hours=8))
+    date_str = str(getattr(args, "date", None) or "").strip() or datetime.now(hkt).strftime("%Y-%m-%d")
+
+    proxy_desc = _read_mail_proxy_descriptor_stdin(getattr(args, "mail_proxy_stdin", True))
+    fmi = feishu_ingest_helpers()
+    shadow_failure_reason = None
+    if isinstance(proxy_desc, dict) and proxy_desc.get("shadow_failed") is True:
+        proxy = None
+        shadow_source = str(proxy_desc.get("shadow_source") or "dual_feishu").strip() or "dual_feishu"
+        ingest_backend = str(proxy_desc.get("ingest_backend") or "shadow_compare").strip() or "shadow_compare"
+        shadow_failure_reason = str(proxy_desc.get("shadow_error") or "shadow_failed").strip()
+        current_execution_id = (
+            str(proxy_desc.get("execution_id") or "").strip()
+            or str(os.environ.get("DALTON_MARKET_DIGEST_EXECUTION_ID", "")).strip()
+            or f"run-{_uuid.uuid4().hex}"
+        )
+    else:
+        proxy = fmi.FeishuMailProxyClient(proxy_desc) if proxy_desc is not None else None
+        shadow_source = (
+            proxy.shadow_source
+            if proxy is not None and proxy.shadow_source
+            else (
+                "user_only"
+                if (proxy is not None and proxy.ingest_backend == "shadow_compare_user_only")
+                else "dual_feishu"
+            )
+        )
+        ingest_backend = (
+            proxy.ingest_backend
+            if proxy is not None and proxy.ingest_backend
+            else "shadow_compare"
+        )
+        current_execution_id = (
+            str(getattr(proxy, "execution_id", "") or "").strip()
+            if proxy is not None
+            else ""
+        ) or str(os.environ.get("DALTON_MARKET_DIGEST_EXECUTION_ID", "")).strip() or f"run-{_uuid.uuid4().hex}"
+
+    prod_compare_items = []
+    prod_coverage = None
+    compare_input_error = None
+    formal_digest_file = getattr(args, "formal_digest_file", None)
+    formal_empty_shift = bool(getattr(args, "formal_empty_shift", False))
+    formal_coverage_json = getattr(args, "formal_coverage_json", None)
+
+    if formal_empty_shift:
+        prod_compare_items = []
+        if formal_coverage_json:
+            try:
+                parsed_cov = json.loads(formal_coverage_json)
+                if isinstance(parsed_cov, dict):
+                    prod_coverage = parsed_cov
+                else:
+                    compare_input_error = "shadow_formal_coverage_invalid"
+            except Exception:
+                compare_input_error = "shadow_formal_coverage_invalid"
+    elif formal_digest_file:
+        fp = Path(formal_digest_file)
+        if not fp.is_file():
+            compare_input_error = "shadow_formal_output_missing"
+            log("Formal digest output file missing; marking shift shadow compare failed")
+        else:
+            try:
+                with open(fp, encoding="utf-8") as fh:
+                    formal_doc = json.load(fh)
+            except Exception as exc:
+                compare_input_error = f"shadow_formal_output_read_failed:{type(exc).__name__}"
+                log(
+                    f"Could not read formal digest output file ({type(exc).__name__}); marking shift shadow compare failed"
+                )
+            else:
+                extracted_items, extracted_cov, extract_err = _extract_shadow_compare_from_formal_digest(
+                    formal_doc,
+                    data_root=DATA_ROOT,
+                )
+                if extract_err is not None:
+                    compare_input_error = extract_err
+                    if isinstance(extracted_cov, dict):
+                        prod_coverage = extracted_cov
+                else:
+                    prod_compare_items = extracted_items or []
+                    prod_coverage = extracted_cov
+                    if (
+                        not getattr(args, "date", None)
+                        and isinstance(formal_doc, dict)
+                        and isinstance(formal_doc.get("date"), str)
+                        and formal_doc["date"].strip()
+                    ):
+                        date_str = formal_doc["date"].strip()
+    else:
+        compare_input_error = "shadow_formal_output_missing"
+
+    if compare_input_error and not shadow_failure_reason:
+        shadow_failure_reason = compare_input_error
+
+    shadow_summary = _finalize_shadow_compare_after_gmail(
+        fmi=fmi,
+        proxy=proxy,
+        shadow_source=shadow_source,
+        ingest_backend=ingest_backend,
+        shadow_failure_reason=shadow_failure_reason,
+        config=config,
+        date_str=date_str,
+        period=period,
+        prod_compare_items=prod_compare_items,
+        prod_coverage=prod_coverage,
+        execution_id=current_execution_id,
+    )
+    output({
+        "ok": True,
+        "date": date_str,
+        "period": period,
+        "shadow_compare": shadow_summary,
     })
+
+
+def cmd_digest(args, config, *, inject_fault_fn=None):
+    """Fetch new emails and output structured digest data across 3 strictly separated modes:
+    1. ``legacy_gws``: verbatim main-branch Gmail flow (zero Feishu state/candidates/dedupe).
+    2. ``shadow_compare`` / ``shadow_compare_user_only``: identical verbatim Gmail formal flow ONLY
+       in this process (zero shadow sampling or shadow file writes); Feishu shadow scan runs in its
+       own separate ``shadow-compare`` subprocess AFTER formal Gmail + TMTB have completed and
+       persisted on the host.
+    3. Feishu production modes (``feishu_user_only``, ``feishu_user_prod_plus_public_shadow``,
+       ``feishu_mail``, ``legacy_gws_plus_feishu_public``): two-phase commit, candidate recovery,
+       and cross-channel dedupe.
+    """
+    import uuid as _uuid
+
+    period = args.period.upper()
+    if period not in ("AM", "PM"):
+        fail("Period must be AM or PM")
+
+    # ---- Mode 1 (legacy_gws) & Mode 2 formal Gmail subprocess (no --mail-proxy-stdin) ----
+    if not getattr(args, "mail_proxy_stdin", False):
+        _date_str, out_payload = _run_gmail_formal_digest_core(period, config)
+        output(out_payload)
+        return
+
+    proxy_desc = _read_mail_proxy_descriptor_stdin(True)
+    fmi = feishu_ingest_helpers()
+    if isinstance(proxy_desc, dict) and proxy_desc.get("shadow_failed") is True:
+        production_source = "legacy_gws"
+        proxy = None
+        shadow_source = None
+        ingest_backend = str(proxy_desc.get("ingest_backend") or "shadow_compare").strip() or "shadow_compare"
+        current_execution_id = (
+            str(proxy_desc.get("execution_id") or "").strip()
+            or str(os.environ.get("DALTON_MARKET_DIGEST_EXECUTION_ID", "")).strip()
+            or f"run-{_uuid.uuid4().hex}"
+        )
+    else:
+        proxy = fmi.FeishuMailProxyClient(proxy_desc) if proxy_desc is not None else None
+        production_source = proxy.production_source if proxy is not None else "legacy_gws"
+        shadow_source = proxy.shadow_source if proxy is not None else None
+        ingest_backend = proxy.ingest_backend if proxy is not None else "legacy_gws"
+        current_execution_id = (
+            str(getattr(proxy, "execution_id", "") or "").strip()
+            if proxy is not None
+            else ""
+        ) or str(os.environ.get("DALTON_MARKET_DIGEST_EXECUTION_ID", "")).strip() or f"run-{_uuid.uuid4().hex}"
+
+    # Formal Gmail process NEVER runs Feishu shadow scan or shadow sampling in-process; shadow runs
+    # in its own isolated `shadow-compare` subprocess AFTER Gmail + TMTB have completed.
+    if production_source == "legacy_gws":
+        _date_str, out_payload = _run_gmail_formal_digest_core(period, config)
+        output(out_payload)
+        return
+
+    # ---- Mode 3: Feishu production modes ----
+    hkt = timezone(timedelta(hours=8))
+    now = datetime.now(hkt)
+    date_str = now.strftime("%Y-%m-%d")
+
+    log(f"Running digest for {date_str} {period} (backend={ingest_backend})")
+
+    DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    out_file = DIGEST_OUTPUT_DIR / f"digest_{date_str}_{period}.json"
+
+    vec_conn = init_feishu_db()
+    try:
+        prior_emails, prior_chunks, _prior_skip = _load_committed_prior_snapshot(
+            out_file,
+            vec_conn,
+            expected_date=date_str,
+            expected_period=period,
+        )
+        if prior_emails:
+            log(f"Found existing committed {out_file.name} with {len(prior_emails)} email(s); will merge")
+
+        # ---- Pure Feishu production modes: feishu_mail | feishu_user_only | feishu_user_prod_plus_public_shadow ----
+        if production_source in ("feishu_mail", "feishu_user_only"):
+            assert proxy is not None
+            prod_mailboxes = ["user", "public"] if production_source == "feishu_mail" else ["user"]
+            prod_res = _run_feishu_production_mailboxes(
+                proxy=proxy,
+                mailboxes=prod_mailboxes,
+                config=config,
+                date_str=date_str,
+                period=period,
+                out_file=out_file,
+                prior_emails=prior_emails,
+                prior_chunks=prior_chunks,
+                vec_conn=vec_conn,
+                commit_batch=False,
+                inject_fault_fn=inject_fault_fn,
+            )
+            shadow_summary, pending_shadow_report = _run_shadow_branch_safely(
+                fmi=fmi,
+                proxy=proxy,
+                shadow_source=shadow_source,
+                ingest_backend=ingest_backend,
+                is_gmail_prod_shadow=False,
+                shadow_failure_reason=None,
+                config=config,
+                date_str=date_str,
+                period=period,
+                prod_compare_items=prod_res["prod_compare_items"],
+                prod_coverage=prod_res["coverage"],
+                execution_id=current_execution_id,
+            )
+            # Atomic batch-level auth check + SQLite commit + stage publish + durable batch commit record
+            _commit_feishu_production_batch(
+                prod_res,
+                proxy=proxy,
+                config=config,
+                date_str=date_str,
+                period=period,
+                out_file=out_file,
+                vec_conn=vec_conn,
+                write_snapshot=True,
+                finalize_staging=True,
+                write_batch_commit_record=True,
+                inject_fault_fn=inject_fault_fn,
+            )
+            funda_ingestion = run_funda_index_pending(config, received_count=prod_res["funda_received"])
+            images = process_image_queue(proxy_ctx=proxy_desc)
+            if not prod_res["emails"]:
+                if pending_shadow_report is not None:
+                    fmi.write_shadow_compare_report(
+                        DATA_ROOT, pending_shadow_report, shift_succeeded=True
+                    )
+                if prior_emails:
+                    out_payload = {
+                        "ok": True,
+                        "status": "reused_existing",
+                        "date": date_str,
+                        "period": period,
+                        "count": len(prior_emails),
+                        "priority_count": sum(1 for e in prior_emails if e.get("is_priority")),
+                        "raw_chunks_indexed": prior_chunks,
+                        "image_ingestion": images,
+                        "funda_ingestion": funda_ingestion,
+                        "mail_fetch": prod_res["coverage"],
+                        "output_file": str(out_file),
+                        "senders": [e.get("from", "") for e in prior_emails],
+                    }
+                    if shadow_summary is not None:
+                        out_payload["shadow_compare"] = shadow_summary
+                    output(out_payload)
+                    return
+                out_payload = {
+                    "ok": True,
+                    "status": "no_new_emails",
+                    "date": date_str,
+                    "period": period,
+                    "count": 0,
+                    "image_ingestion": images,
+                    "funda_ingestion": funda_ingestion,
+                    "mail_fetch": prod_res["coverage"],
+                }
+                if shadow_summary is not None:
+                    out_payload["shadow_compare"] = shadow_summary
+                output(out_payload)
+                return
+
+            merged_emails, result_data = _merge_digest_snapshot(
+                out_file,
+                prod_res["merged_summaries"],
+                [],
+                date_str=date_str,
+                period=period,
+                total_chunks=prod_res["total_chunks"],
+                funda_ingestion=funda_ingestion,
+                mail_fetch=prod_res["coverage"],
+                image_ingestion=images,
+                mail_commit=prod_res.get("mail_commit") or _build_mail_commit_record(proxy, date_str=date_str, period=period),
+            )
+            if pending_shadow_report is not None:
+                fmi.write_shadow_compare_report(
+                    DATA_ROOT, pending_shadow_report, shift_succeeded=True
+                )
+            out_payload = {
+                "ok": True,
+                "status": "emails_fetched",
+                "date": date_str,
+                "period": period,
+                "count": len(merged_emails),
+                "new_count": len(prod_res["emails"]),
+                "carried_over_count": len(merged_emails) - len(prod_res["emails"]),
+                "priority_count": sum(1 for e in merged_emails if e.get("is_priority")),
+                "raw_chunks_indexed": prod_res["total_chunks"],
+                "image_ingestion": images,
+                "funda_ingestion": funda_ingestion,
+                "mail_fetch": prod_res["coverage"],
+                "output_file": str(out_file),
+                "senders": [e.get("from", "") for e in merged_emails],
+            }
+            if shadow_summary is not None:
+                out_payload["shadow_compare"] = shadow_summary
+            output(out_payload)
+            return
+
+        # ---- Mode 3 mixed path: legacy_gws_plus_feishu_public ----
+        unpublished_batch_ids = _collect_unpublished_candidate_batch_ids(DIGEST_OUTPUT_DIR)
+        raw_gmail_emails = fetch_new_emails(config)
+        emails, dedupe_relabel_ids = _filter_gmail_dedupe(
+            raw_gmail_emails, vec_conn, unpublished_batch_ids=unpublished_batch_ids
+        )
+
+        # In legacy_gws_plus_feishu_public, funda-ai comes directly from Feishu public mailbox (mode="public_only").
+        # Keep public mailbox staged payloads & snapshot_entry intact (`finalize_staging=False`) until
+        # the mixed formal snapshot AND single batch commit record are durably persisted!
+        feishu_pub_res = None
+        if production_source == "legacy_gws_plus_feishu_public":
+            assert proxy is not None
+            feishu_pub_res = _run_feishu_production_mailboxes(
+                proxy=proxy,
+                mailboxes=["public"],
+                config=config,
+                date_str=date_str,
+                period=period,
+                out_file=out_file,
+                prior_emails=prior_emails,
+                prior_chunks=prior_chunks,
+                vec_conn=vec_conn,
+                commit_batch=True,
+                write_snapshot=False,
+                finalize_staging=False,
+                write_batch_commit_record=False,
+                inject_fault_fn=inject_fault_fn,
+            )
+            if inject_fault_fn is not None:
+                inject_fault_fn("after_public_commit_before_mixed_snapshot")
+            # Re-check Gmail emails against dedupe after Feishu public ingested funda-ai
+            emails, extra_relabel = _filter_gmail_dedupe(
+                emails, vec_conn, unpublished_batch_ids=unpublished_batch_ids
+            )
+            dedupe_relabel_ids.extend(extra_relabel)
+
+        funda_ingestion = ingest_funda_emails(emails, config)
+        if feishu_pub_res is not None and feishu_pub_res["funda_received"] > 0:
+            funda_ingestion = run_funda_index_pending(
+                config,
+                received_count=int(funda_ingestion.get("received") or 0) + feishu_pub_res["funda_received"],
+            )
+
+        if not emails and not (feishu_pub_res and feishu_pub_res["emails"]):
+            if dedupe_relabel_ids:
+                label_emails(dedupe_relabel_ids, config["gmail"]["label_id"])
+            if proxy is not None:
+                proxy.check_epoch()
+            images = process_image_queue(proxy_ctx=proxy_desc)
+            if prior_emails:
+                output({
+                    "ok": True,
+                    "status": "reused_existing",
+                    "date": date_str,
+                    "period": period,
+                    "count": len(prior_emails),
+                    "priority_count": sum(1 for e in prior_emails if e.get("is_priority")),
+                    "raw_chunks_indexed": prior_chunks,
+                    "image_ingestion": images,
+                    "funda_ingestion": funda_ingestion,
+                    "mail_fetch": config.get("_fetch_coverage"),
+                    "output_file": str(out_file),
+                    "senders": [e.get("from", "") for e in prior_emails],
+                })
+                return
+            output({
+                "ok": True,
+                "status": "no_new_emails",
+                "date": date_str,
+                "period": period,
+                "count": 0,
+                "image_ingestion": images,
+                "funda_ingestion": funda_ingestion,
+                "mail_fetch": config.get("_fetch_coverage"),
+            })
+            return
+
+        # Mark priority senders & enqueue images for Gmail sales-notes emails
+        priority_names = [n.lower() for n in config["email_sources"]["priority_senders"]]
+        for email_item in emails:
+            from_lower = email_item["from"].lower()
+            email_item["is_priority"] = any(name in from_lower for name in priority_names)
+            if email_item.get("source") != "funda-ai":
+                email_item["source"] = "sales-notes"
+                email_item["image_job"] = queue_email_images(email_item, date_str)
+
+        raw_chunks_count = index_raw_emails([e for e in emails if e.get("source") != "funda-ai"], date_str, config)
+        log(f"Indexed {raw_chunks_count} raw email chunks (Layer 1)")
+
+        email_summaries = [_build_email_summary_entry(e) for e in emails]
+        base_prior = feishu_pub_res["merged_summaries"] if feishu_pub_res is not None else prior_emails
+        base_chunks = feishu_pub_res["total_chunks"] if feishu_pub_res is not None else prior_chunks
+        total_chunks = base_chunks + raw_chunks_count
+
+        if proxy is not None:
+            proxy.check_epoch()
+
+        mixed_batch_id = (
+            str((feishu_pub_res.get("mail_commit") or {}).get("batch_id") or "").strip()
+            if feishu_pub_res is not None
+            else ""
+        ) or f"{date_str}_{period}_{_uuid.uuid4().hex[:8]}"
+        mail_commit_rec = _build_mail_commit_record(
+            proxy,
+            date_str=date_str,
+            period=period,
+            batch_id=mixed_batch_id,
+        )
+
+        _preserve_committed_snapshot_backup(out_file, vec_conn)
+        merged_emails, result_data = _build_digest_snapshot_payload(
+            base_prior,
+            email_summaries,
+            date_str=date_str,
+            period=period,
+            total_chunks=total_chunks,
+            funda_ingestion=funda_ingestion,
+            mail_fetch=config.get("_fetch_coverage"),
+            mail_commit=mail_commit_rec,
+        )
+        mixed_cand = _write_candidate_snapshot(
+            out_file, result_data, batch_id=mail_commit_rec["batch_id"]
+        )
+        fmi.ensure_dedupe_table(vec_conn)
+        fmi.ensure_batch_commit_table(vec_conn)
+        db_committed = False
+        try:
+            # Commit newly ingested Gmail dedupe rows AND batch commit record in ONE atomic SQLite tx
+            for e in emails:
+                fmi.record_ingested_dedupe(
+                    vec_conn,
+                    dedupe_key=e["dedupe_key"],
+                    gmail_email_id=e["id"],
+                    rfc_message_id=e.get("rfc_message_id", ""),
+                    body_sha256=e.get("body_sha256", ""),
+                    source_channel="legacy_gws",
+                    source_msg_id=e["id"],
+                    batch_id=mail_commit_rec["batch_id"],
+                    commit=False,
+                )
+            fmi.record_batch_commit(
+                vec_conn,
+                batch_id=mail_commit_rec["batch_id"],
+                ingest_backend=mail_commit_rec["ingest_backend"],
+                date_str=date_str,
+                period=period,
+                commit=False,
+            )
+            if inject_fault_fn is not None:
+                inject_fault_fn("after_candidate_snapshot_before_batch_commit")
+                inject_fault_fn("after_snapshot_rename_before_db_commit")
+            vec_conn.commit()
+            db_committed = True
+            if inject_fault_fn is not None:
+                inject_fault_fn("after_batch_commit_before_snapshot_replace")
+            _promote_candidate_snapshot(mixed_cand, out_file, result_data=result_data)
+            mixed_cand = None
+        except Exception:
+            if not db_committed:
+                try:
+                    vec_conn.rollback()
+                except Exception:
+                    pass
+                if mixed_cand is not None:
+                    try:
+                        mixed_cand.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            # Once db_committed is True, preserve mixed_cand so rerun recovers & promotes it
+            raise
+
+        # ONLY AFTER mixed formal snapshot & SQLite commit record succeeded, finalize public staging!
+        if feishu_pub_res is not None and feishu_pub_res.get("staged_items"):
+            pub_ledger = fmi.FeishuLedger(fmi.prod_ledger_path(DATA_ROOT))
+            _finalize_staged_feishu_messages(feishu_pub_res["staged_items"], pub_ledger, fmi)
+
+        # Label both newly ingested Gmail emails AND rollback-deduped emails (§3.2(3) item 2)
+        all_label_ids = [e["id"] for e in emails] + dedupe_relabel_ids
+        if all_label_ids:
+            label_emails(all_label_ids, config["gmail"]["label_id"])
+
+        images = process_image_queue(proxy_ctx=proxy_desc)
+        result_data["image_ingestion"] = images
+        image_helpers().atomic_json(out_file, result_data)
+
+        output({
+            "ok": True,
+            "status": "emails_fetched",
+            "date": date_str,
+            "period": period,
+            "count": len(merged_emails),
+            "new_count": len(email_summaries) + (len(feishu_pub_res["emails"]) if feishu_pub_res else 0),
+            "carried_over_count": len(merged_emails) - len(email_summaries) - (len(feishu_pub_res["emails"]) if feishu_pub_res else 0),
+            "priority_count": sum(1 for e in merged_emails if e.get("is_priority")),
+            "raw_chunks_indexed": total_chunks,
+            "image_ingestion": images,
+            "funda_ingestion": funda_ingestion,
+            "mail_fetch": config.get("_fetch_coverage"),
+            "output_file": str(out_file),
+            "senders": [e.get("from", "") for e in merged_emails],
+        })
+    except fmi.EpochRevokedError:
+        print(
+            "ALARM: Feishu mail authorization invalid, disconnected, or switched; stopping digest fetch.",
+            file=sys.stderr,
+        )
+        output({
+            "ok": False,
+            "code": "integration_epoch_revoked",
+            "error": "Feishu mail authorization epoch was revoked during ingestion.",
+        })
+        sys.exit(1)
+    finally:
+        vec_conn.close()
+
+
+def cmd_backfill_dedupe_keys(args, config):
+    """Idempotently backfill ``ingested_mail_dedupe`` from existing ``email_chunks`` (§3.2(3) item 2)."""
+    _ = args, config
+    fmi = feishu_ingest_helpers()
+    conn = init_feishu_db()
+    try:
+        def _gws_get_metadata(eid):
+            return gws_run(
+                "gmail",
+                "users",
+                "messages",
+                "get",
+                "--params",
+                json.dumps(
+                    {
+                        "userId": "me",
+                        "id": eid,
+                        "format": "metadata",
+                        "metadataHeaders": ["Message-ID", "Date", "From", "Subject"],
+                    }
+                ),
+            )
+
+        res = fmi.backfill_dedupe_keys(conn, gws_get_metadata_fn=_gws_get_metadata)
+        output(res)
+    finally:
+        conn.close()
+
+
+def cmd_catchup_feishu(args, config):
+    """Catch up Feishu-only messages from saved ``feishu_ledger.sqlite`` watermarks after rollback (§7.4).
+
+    Merges prior formal JSON only when its batch commit record exists in ``email_batch_commits``.
+    """
+    period = args.period.upper()
+    if period not in ("AM", "PM"):
+        fail("Period must be AM or PM")
+    proxy_desc = _read_mail_proxy_descriptor_stdin(getattr(args, "mail_proxy_stdin", False))
+    if proxy_desc is None:
+        fail("catchup-feishu requires --mail-proxy-stdin")
+    fmi = feishu_ingest_helpers()
+    proxy = fmi.FeishuMailProxyClient(proxy_desc)
+    mailboxes = []
+    if proxy.has_user_mailbox:
+        mailboxes.append("user")
+    if proxy.has_public_mailbox:
+        mailboxes.append("public")
+    if not mailboxes:
+        fail("No Feishu mailboxes enabled in proxy descriptor")
+    hkt = timezone(timedelta(hours=8))
+    date_str = datetime.now(hkt).strftime("%Y-%m-%d")
+    DIGEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    out_file = DIGEST_OUTPUT_DIR / f"digest_{date_str}_{period}.json"
+    vec_conn = init_feishu_db()
+    try:
+        prior_emails, prior_chunks, prior_skip_reason = _load_committed_prior_snapshot(out_file, vec_conn)
+        res = _run_feishu_production_mailboxes(
+            proxy=proxy,
+            mailboxes=mailboxes,
+            config=config,
+            date_str=date_str,
+            period=period,
+            out_file=out_file,
+            prior_emails=prior_emails,
+            prior_chunks=prior_chunks,
+            vec_conn=vec_conn,
+        )
+        funda_ingestion = run_funda_index_pending(config, received_count=res["funda_received"])
+        images = process_image_queue(proxy_ctx=proxy_desc)
+        out_payload = {
+            "ok": True,
+            "status": "catchup_complete",
+            "date": date_str,
+            "period": period,
+            "caught_up_count": len(res["emails"]),
+            "raw_chunks_indexed": res["chunks_added"],
+            "funda_ingestion": funda_ingestion,
+            "image_ingestion": images,
+            "mail_fetch": res["coverage"],
+        }
+        if prior_skip_reason:
+            out_payload["skipped_prior_reason"] = prior_skip_reason
+        output(out_payload)
+    except fmi.EpochRevokedError:
+        print(
+            "ALARM: Feishu mail authorization invalid, disconnected, or switched; stopping catchup fetch.",
+            file=sys.stderr,
+        )
+        output({
+            "ok": False,
+            "code": "integration_epoch_revoked",
+            "error": "Feishu mail authorization epoch was revoked during catchup.",
+        })
+        sys.exit(1)
+    finally:
+        vec_conn.close()
 
 
 def cmd_search(args, config):
@@ -1294,69 +3979,255 @@ def _extract_mbox_by_type(msg, target_type):
     return ""
 
 
-def cmd_self_test(args, config):
-    """Verify all dependencies and connectivity."""
+_SELF_TEST_BACKEND_SPEC = {
+    "legacy_gws": (True, ()),
+    "shadow_compare": (True, ("user", "public")),
+    "shadow_compare_user_only": (True, ("user",)),
+    "feishu_user_only": (False, ("user",)),
+    "feishu_user_prod_plus_public_shadow": (False, ("user", "public")),
+    "feishu_mail": (False, ("user", "public")),
+    "legacy_gws_plus_feishu_public": (True, ("public",)),
+}
+
+
+def _stable_self_test_error_code(exc, *, default):
+    """Map an exception to a stable, non-sensitive diagnostic error code (never raw SDK text)."""
+    name = type(exc).__name__.lower()
+    if "epochrevoked" in name:
+        return "integration_epoch_revoked"
+    if "timeout" in name:
+        return "timeout"
+    if "filenotfound" in name:
+        return "binary_not_found"
+    if "permission" in name:
+        return "permission_denied"
+    if "connection" in name or "socket" in name:
+        return "connection_error"
+    return default
+
+
+def _validate_self_test_config(cfg):
+    if not isinstance(cfg, dict):
+        return None, "config_invalid_schema"
+    es = cfg.get("email_sources")
+    emb = cfg.get("embedding")
+    sections = cfg.get("sections", [])
+    if (
+        not isinstance(es, dict)
+        or not isinstance(es.get("domains"), list)
+        or not isinstance(es.get("priority_senders"), list)
+        or not isinstance(emb, dict)
+        or not isinstance(emb.get("model"), str)
+        or not emb.get("model", "").strip()
+        or not isinstance(sections, list)
+    ):
+        return None, "config_invalid_schema"
+    return cfg, None
+
+
+def _load_config_safe():
+    """Load config.json without calling ``fail()`` or raising uncaught JSON/IO/UTF-8 errors."""
+    if not CONFIG_PATH.exists():
+        return None, "config_not_found"
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except UnicodeDecodeError:
+        return None, "config_invalid_utf8"
+    except json.JSONDecodeError:
+        return None, "config_invalid_json"
+    except OSError:
+        return None, "config_unreadable"
+    return _validate_self_test_config(cfg)
+
+
+def cmd_self_test(args, config=None):
+    """Verify all dependencies and connectivity (channel-aware for legacy_gws / shadow / feishu).
+
+    All failures (including empty/malformed proxy descriptor, corrupt config JSON, and
+    unsupported backend) go through ONE unified JSON/text output and non-zero exit path.
+    Outputs only check status and stable error codes — never key prefixes or raw SDK exception text.
+    """
     results = {}
-
-    # 1. Check gws CLI
-    try:
-        version = subprocess.run(["gws", "--version"], capture_output=True, text=True, timeout=10)
-        results["gws_cli"] = {"ok": True, "version": version.stdout.strip()}
-    except Exception as e:
-        results["gws_cli"] = {"ok": False, "error": str(e), "hint": "Install gws: npm i -g @googleworkspace/cli"}
-
-    # 2. Check gws auth
-    try:
-        auth = gws_run("auth", "status")
-        has_token = auth.get("has_refresh_token", False)
-        scope_count = auth.get("scope_count", 0)
-        results["gws_auth"] = {"ok": has_token and scope_count > 0, "scopes": scope_count}
-    except Exception as e:
-        results["gws_auth"] = {"ok": False, "error": str(e), "hint": "Run: gws auth login -s gmail"}
-
-    # 3. Check GEMINI_API_KEY
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if api_key:
-        results["gemini_api_key"] = {"ok": True, "key_prefix": api_key[:8] + "..."}
+    proxy_desc, proxy_err = _read_mail_proxy_descriptor_stdin_safe(
+        getattr(args, "mail_proxy_stdin", False)
+    )
+    if config is None:
+        eff_config, cfg_err = _load_config_safe()
     else:
-        results["gemini_api_key"] = {"ok": False, "hint": "Export GEMINI_API_KEY"}
+        eff_config, cfg_err = _validate_self_test_config(config)
 
-    # 4. Check Gemini embedding
-    if api_key:
+    backend = (
+        str(proxy_desc.get("ingest_backend") or "").strip().lower()
+        if proxy_desc is not None
+        else (os.environ.get("DALTON_MAIL_INGEST_BACKEND", "").strip().lower() or "legacy_gws")
+    )
+
+    if proxy_err is not None:
+        results["mail_proxy_descriptor"] = {"ok": False, "error_code": proxy_err}
+    if cfg_err is not None:
+        results["config"] = {"ok": False, "error_code": cfg_err}
+
+    spec = _SELF_TEST_BACKEND_SPEC.get(backend)
+    if spec is None:
+        results["backend"] = {"ok": False, "error_code": "unsupported_backend"}
+    elif proxy_err is None:
+        uses_gws, required_feishu_mailboxes = spec
+        uses_feishu = bool(required_feishu_mailboxes)
+
+        if uses_gws:
+            # 1. Check gws CLI
+            try:
+                version = subprocess.run(["gws", "--version"], capture_output=True, text=True, timeout=10)
+                if version.returncode == 0:
+                    results["gws_cli"] = {"ok": True}
+                else:
+                    results["gws_cli"] = {"ok": False, "error_code": "gws_cli_nonzero_exit"}
+            except Exception as e:
+                results["gws_cli"] = {
+                    "ok": False,
+                    "error_code": _stable_self_test_error_code(e, default="gws_cli_unavailable"),
+                }
+
+            # 2. Check gws auth
+            try:
+                auth = gws_run("auth", "status")
+                has_token = bool(auth.get("has_refresh_token", False))
+                scope_count = int(auth.get("scope_count", 0) or 0)
+                if has_token and scope_count > 0:
+                    results["gws_auth"] = {"ok": True, "scopes": scope_count}
+                else:
+                    results["gws_auth"] = {"ok": False, "error_code": "gws_auth_not_ready"}
+            except Exception as e:
+                results["gws_auth"] = {
+                    "ok": False,
+                    "error_code": _stable_self_test_error_code(e, default="gws_auth_failed"),
+                }
+
+        if uses_feishu:
+            fmi = feishu_ingest_helpers()
+            if proxy_desc is None:
+                for mb in required_feishu_mailboxes:
+                    results[f"feishu_{mb}_mailbox"] = {
+                        "ok": False,
+                        "error_code": "missing_mail_proxy_descriptor",
+                    }
+            else:
+                proxy = fmi.FeishuMailProxyClient(proxy_desc)
+                for mb in required_feishu_mailboxes:
+                    has_mb = proxy.has_user_mailbox if mb == "user" else proxy.has_public_mailbox
+                    if not has_mb:
+                        results[f"feishu_{mb}_mailbox"] = {
+                            "ok": False,
+                            "error_code": f"{mb}_mailbox_not_in_proxy",
+                        }
+                        continue
+                    try:
+                        folders = proxy.list_folders(mb)
+                        results[f"feishu_{mb}_mailbox"] = {"ok": True, "folders": len(folders)}
+                    except Exception as e:
+                        results[f"feishu_{mb}_mailbox"] = {
+                            "ok": False,
+                            "error_code": _stable_self_test_error_code(
+                                e, default=f"feishu_{mb}_mailbox_probe_failed"
+                            ),
+                        }
+            try:
+                ledger_p = (
+                    fmi.shadow_ledger_path(DATA_ROOT)
+                    if backend in ("shadow_compare", "shadow_compare_user_only")
+                    else fmi.prod_ledger_path(DATA_ROOT)
+                )
+                fmi.FeishuLedger(ledger_p)
+                results["feishu_ledger"] = {"ok": True}
+            except Exception as e:
+                results["feishu_ledger"] = {
+                    "ok": False,
+                    "error_code": _stable_self_test_error_code(e, default="feishu_ledger_unavailable"),
+                }
+
+        # 3. Check GEMINI_API_KEY (never emit key fragments)
+        api_key = os.environ.get("GEMINI_API_KEY")
+        if api_key:
+            results["gemini_api_key"] = {"ok": True, "configured": True}
+        else:
+            results["gemini_api_key"] = {"ok": False, "error_code": "gemini_api_key_missing"}
+
+        # 4. Check Gemini embedding (never emit raw SDK exception text)
+        if api_key and eff_config is not None:
+            try:
+                from google import genai
+                client = genai.Client(api_key=api_key)
+                r = client.models.embed_content(
+                    model=api_model(eff_config["embedding"]["model"]),
+                    contents="test",
+                    config={"task_type": "RETRIEVAL_QUERY"}
+                )
+                dim = len(r.embeddings[0].values)
+                results["gemini_embedding"] = {"ok": True, "model": eff_config["embedding"]["model"], "dimensions": dim}
+            except Exception as e:
+                results["gemini_embedding"] = {
+                    "ok": False,
+                    "error_code": _stable_self_test_error_code(e, default="gemini_embedding_failed"),
+                }
+        elif not api_key:
+            results["gemini_embedding"] = {"ok": False, "error_code": "gemini_api_key_missing"}
+        else:
+            results["gemini_embedding"] = {"ok": False, "error_code": cfg_err or "config_invalid_schema"}
+
+        # 5. Check SQLite (vectors.db; only initialize/query Feishu tables in Feishu production modes)
         try:
-            from google import genai
-            client = genai.Client(api_key=api_key)
-            r = client.models.embed_content(
-                model=api_model(config["embedding"]["model"]),
-                contents="test",
-                config={"task_type": "RETRIEVAL_QUERY"}
+            is_feishu_prod_backend = backend in (
+                "feishu_mail",
+                "feishu_user_only",
+                "feishu_user_prod_plus_public_shadow",
+                "legacy_gws_plus_feishu_public",
             )
-            dim = len(r.embeddings[0].values)
-            results["gemini_embedding"] = {"ok": True, "model": config["embedding"]["model"], "dimensions": dim}
+            conn = init_feishu_db() if is_feishu_prod_backend else init_db()
+            count = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            has_dedupe = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingested_mail_dedupe'"
+                ).fetchone()
+                is not None
+            )
+            dedupe_count = (
+                conn.execute("SELECT COUNT(*) FROM ingested_mail_dedupe").fetchone()[0]
+                if has_dedupe
+                else 0
+            )
+            results["vector_db"] = {"ok": True, "chunks": count, "dedupe_keys": dedupe_count}
+            conn.close()
         except Exception as e:
-            results["gemini_embedding"] = {"ok": False, "error": str(e)}
+            results["vector_db"] = {
+                "ok": False,
+                "error_code": _stable_self_test_error_code(e, default="vector_db_unavailable"),
+            }
+
+        # 6. Check config
+        if eff_config is not None:
+            results["config"] = {
+                "ok": True,
+                "domains": len(eff_config["email_sources"]["domains"]),
+                "priority_senders": len(eff_config["email_sources"]["priority_senders"]),
+                "sections": len(eff_config.get("sections", []))
+            }
+
+    all_ok = bool(results) and all(v.get("ok", False) for v in results.values())
+    payload = {"ok": all_ok, "backend": backend, "checks": results}
+    if JSON_MODE:
+        output(payload)
     else:
-        results["gemini_embedding"] = {"ok": False, "hint": "Needs GEMINI_API_KEY"}
-
-    # 5. Check SQLite
-    try:
-        conn = init_db()
-        count = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-        results["vector_db"] = {"ok": True, "path": str(DB_PATH), "chunks": count}
-        conn.close()
-    except Exception as e:
-        results["vector_db"] = {"ok": False, "error": str(e)}
-
-    # 6. Check config
-    results["config"] = {
-        "ok": True,
-        "domains": len(config["email_sources"]["domains"]),
-        "priority_senders": len(config["email_sources"]["priority_senders"]),
-        "sections": len(config.get("sections", []))
-    }
-
-    all_ok = all(v.get("ok", False) for v in results.values())
-    output({"ok": all_ok, "checks": results})
+        print(f"backend: {backend}")
+        print(f"ok: {all_ok}")
+        for name, check in results.items():
+            if check.get("ok"):
+                print(f"  [OK] {name}")
+            else:
+                code = str(check.get("error_code") or "check_failed")
+                print(f"  [FAIL] {name}: {code}")
+    if not all_ok:
+        sys.exit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -1378,6 +4249,24 @@ def main():
     # digest
     p_digest = sub.add_parser("digest", help="Fetch & process new sales emails")
     p_digest.add_argument("--period", required=True, choices=["AM", "PM", "am", "pm"])
+    p_digest.add_argument("--mail-proxy-stdin", action="store_true", help="Read Feishu UDS proxy descriptor JSON from stdin")
+
+    # shadow-compare (isolated subprocess for shadow modes)
+    p_shadow = sub.add_parser("shadow-compare", help="Run isolated Feishu shadow scan & compare report after formal Gmail digest")
+    p_shadow.add_argument("--period", required=True, choices=["AM", "PM", "am", "pm"])
+    p_shadow.add_argument("--date", help="Shift date YYYY-MM-DD")
+    p_shadow.add_argument("--mail-proxy-stdin", action="store_true", help="Read Feishu UDS proxy descriptor JSON from stdin")
+    p_shadow.add_argument("--formal-digest-file", help="Path to persisted formal digest JSON file to extract Gmail baseline from (read-only)")
+    p_shadow.add_argument("--formal-empty-shift", action="store_true", help="Formal Gmail shift completed with no_new_emails (no digest JSON file written)")
+    p_shadow.add_argument("--formal-coverage-json", help="Optional JSON string carrying formal Gmail mail_fetch coverage for empty shifts")
+
+    # backfill-dedupe-keys
+    sub.add_parser("backfill-dedupe-keys", help="Backfill RFC Message-ID & body SHA-256 dedupe keys in vectors.db")
+
+    # catchup-feishu
+    p_catchup = sub.add_parser("catchup-feishu", help="Catch up Feishu-only emails from saved production watermarks")
+    p_catchup.add_argument("--period", required=True, choices=["AM", "PM", "am", "pm"])
+    p_catchup.add_argument("--mail-proxy-stdin", action="store_true", help="Read Feishu UDS proxy descriptor JSON from stdin")
 
     # search
     p_search = sub.add_parser("search", help="Semantic search market memory")
@@ -1419,7 +4308,8 @@ def main():
     p_note.add_argument("--dry-run", action="store_true", help="只显示分块和写入位置")
 
     # self-test
-    sub.add_parser("self-test", help="Verify connectivity")
+    p_st = sub.add_parser("self-test", help="Verify connectivity")
+    p_st.add_argument("--mail-proxy-stdin", action="store_true", help="Read Feishu UDS proxy descriptor JSON from stdin")
 
     args = parser.parse_args()
     JSON_MODE = args.json
@@ -1429,10 +4319,20 @@ def main():
         parser.print_help()
         sys.exit(0)
 
+    if args.command == "self-test":
+        cmd_self_test(args, None)
+        return
+
     config = load_config()
 
     if args.command == "digest":
         cmd_digest(args, config)
+    elif args.command == "shadow-compare":
+        cmd_shadow_compare(args, config)
+    elif args.command == "backfill-dedupe-keys":
+        cmd_backfill_dedupe_keys(args, config)
+    elif args.command == "catchup-feishu":
+        cmd_catchup_feishu(args, config)
     elif args.command == "search":
         cmd_search(args, config)
     elif args.command == "index":
@@ -1441,8 +4341,6 @@ def main():
         cmd_backfill(args, config)
     elif args.command == "add-note":
         cmd_add_note(args, config)
-    elif args.command == "self-test":
-        cmd_self_test(args, config)
     else:
         parser.print_help()
 

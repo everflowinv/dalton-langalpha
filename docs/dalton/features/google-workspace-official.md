@@ -29,7 +29,7 @@
 2. **`market-digest`（市场晨晚报）、`funda-ai` 与 `research_image_ingest` 直接改读上述两个飞书邮箱，脱离 Gmail 且免受 2027-02-01 Google 截止日期限制**：
    - 本人飞书邮箱采用该属主用户的飞书个人 OAuth 授权（`user_access_token`，用户访问令牌）只读拉取；
    - 公司飞书公共邮箱采用 Dalton 飞书企业自建应用身份（`tenant_access_token`，租户访问令牌）只读拉取，由飞书管理员在后台将该公共邮箱单独纳入应用的数据权限范围；长班次运行中个人用户令牌与应用租户令牌按各自真实剩余寿命独立续期，且由宿主机父进程只读代理持有令牌代发只读请求；
-   - 现有团队投研检索库与原件归档（`vectors.db`、`state/funda-ai/`、`state/research-images/`、`digest_*.json`、`emails.json`）数据源自企业自有飞书邮箱，按团队知识库规则长期保留供跨月检索。
+   - 现有团队投研检索库与原件归档（`vectors.db`、`state/funda-ai/`、`state/research-images/`、`digest_*.json`、`emails.json`）数据源自企业自有飞书邮箱；**按用户 2026-11-28 决定，晨晚报属主飞书个人邮箱按白名单卖方域名拉取入库的卖方邮件统一按公司研究资料处理（与原 Gmail 来源完全一致）**：入库后长期保留并供后续班次、按日期读取、`catchup-feishu`、跨班图片队列与研究库检索正常复用；属主断开或换绑飞书邮箱时停止后续拉取并完整保留已存研究资料，确需清理特定账号已存邮件时由管理员通过专用运维命令（默认只读预览条目数与邮件 ID，`--apply` 执行）单独发起。
 3. **Google 渠道聚焦三项明确用途（其中仅财报日历迁移受 2027-02-01 截止日期约束）**：
    - ① **个人 Google 日历对话连接**（私密会话查询、新建、修改、删除事件与提醒）；
    - ② **`richard-earnings` 财报日历迁移**（保留沙箱 `call_research(route="gcal")` 入口，由宿主机研究桥在 HTTP〔Hypertext Transfer Protocol，超文本传输协议〕分发层透传原签名请求头转发至后端门控切往官方 Google Calendar MCP，返回前仍经桥上 `_gcal_finish` 封装信封与脱敏，于 **2027-01-15** 前完成切流）；
@@ -272,8 +272,8 @@
      4. **父进程本地只读代理持有令牌（子进程物理隔离个人发信权限）**：
         - `DALTON_BRIDGE_ADMIN_TOKEN`、`user_access_token` 与 `tenant_access_token` 全程仅驻留于宿主机父进程（`researchdata_bridge.py` / `market_digest_inputs.py`）内存中；`scripts/dalton/market_digest_inputs.py:1400-1424` 保持 `_child_env` 最小环境白名单，父进程为当次运行创建权限 `0600` 的临时本地 Unix 域套接字（UDS，Unix Domain Socket，本地进程间通信套接字）**只读动作代理**，经标准输入流（`stdin`）仅向拉取子进程与图片入库子进程传入本地代理路径及单次会话口令；
         - 本地 UDS 代理仅开放四个只读动作（`list_folders`、`list_messages`、`get_message`、`get_attachment_download_url`，且个人邮箱路径锁定 `"me"`、公共邮箱路径锁定 `DALTON_FEISHU_PUBLIC_MAILBOX_ID`，其余路径直接返回 `403`）。即便属主为个人对话开启了档位 2「允许发信」，后台拉取与图片子进程也仅能通过本地代理执行只读拉取。
-     5. **宿主机运行期纪元存活检查与即时停用**：
-        - 父进程代理在含 `user_mailbox` 模式下每累计转发 **5 页列表请求（或每满 60 秒）**以及子进程请求提交批次归档前，向后端 `mail-token` 发送 `check_only=true` 纪元核验；一旦收到 `integration_epoch_revoked`，父进程立即擦除内存令牌并通知子进程中止丢弃未提交批次，后端在 `market_digest_tools.py` 的 `read` 与收尾阶段同步复核 `bound_auth_epoch` 有效。
+     5. **宿主机拉取期授权有效检查与即时停用报警**：
+        - 拉取期间始终使用当前有效授权：父进程代理在含 `user_mailbox` 模式下每累计转发 **5 页列表请求（或每满 60 秒）**以及子进程请求提交批次归档前，向后端 `mail-token` 发送 `check_only=true` 实时核验；一旦授权失效、断开或换号收到 `integration_epoch_revoked`，父进程立即擦除内存令牌、输出 `ALARM` 报警并停止本班拉取。已提交落盘的研究库批次按公司研究资料长期保留，供后续执行、按日期读取、`catchup-feishu`、跨班图片队列与研究库检索照常复用。
 
 ---
 
@@ -404,7 +404,7 @@ flowchart TD
 ### 4.5 线上数据清除、方案 2A 后缀脱敏与备份恢复前置重连（第 1 批起交付）
 
 #### （1）数据存储口径与备份恢复前置清空规则
-1. **企业自有飞书双邮箱数据（晨晚报、`funda-ai`、`research_image_ingest`）**：源自企业自有飞书租户与成员飞书邮箱，宿主机 `DALTON_RESEARCH_HOME` 下的 `vectors.db`、`state/funda-ai/index.sqlite`、`originals/`、`state/research-images/`、`digest_*.json`、`emails.json` 按团队知识库规则长期保留。
+1. **企业自有飞书双邮箱投研数据（晨晚报、`funda-ai`、`research_image_ingest`，按用户 2026-11-28 决定）**：属主飞书个人邮箱按白名单卖方域名拉取入库的卖方邮件与公共邮箱 `funda-ai` 邮件统一按公司研究资料处理（与原 Gmail 来源完全一致）。宿主机 `DALTON_RESEARCH_HOME` 下的 `vectors.db`、`state/funda-ai/index.sqlite`、`originals/`、`state/research-images/`、`digest_*.json`、`emails.json` 按团队知识库规则长期保留，供后续执行、按日期读取、`catchup-feishu`、跨班图片队列与研究库检索正常复用。属主断开或换绑飞书邮箱时停止后续拉取（拉取期若授权失效、断开或换号立即停止本班并输出 `ALARM` 报警），已存研究资料照常保留；极少数确需按账号删除已存研究邮件的场景由管理员按运维步骤处理。
 2. **个人日历与邮箱对话及派生数据（Google 与飞书统一线上清除口径）**：
    - LangGraph（有状态智能体图编排框架）线程检查点（`checkpoints` / `checkpoint_blobs` / `checkpoint_writes`）、应用库提问表 `conversation_queries.content` 与回放记录按现状明文保存；
    - 对话归档抽卡（`src/dalton/conversations/`）与 `BaseStore` 长期记忆在入口直接跳过 `has_personal_integration_data = TRUE` 的私密线程；
@@ -768,17 +768,21 @@ flowchart LR
 
 ---
 
-### 8.4 已决定事项（2026-11-26 用户拍板）
+### 8.4 已决定事项（2026-11-26 与 2026-11-28 用户拍板）
 
-以下两项设计取舍已于 2026-11-26 由用户拍板定案，全文第 1–8 节均已按此落地：
+以下三项设计取舍已由用户拍板定案，全文第 1–8 节均已按此落地：
 
-1. **第 1 项（已决定）：仅清理线上数据，检查点明文存储，各类备份按现有 8 周周期自然过期**
+1. **第 1 项（2026-11-26 已决定）：仅清理线上个人对话数据，检查点明文存储，各类备份按现有 8 周周期自然过期**
    - 检查点（`checkpoints` / `checkpoint_blobs` / `checkpoint_writes`）与提问表（`conversation_queries.content`）按现状明文存储；
-   - 主动断开连接（含确认「换账号」切换至另一外部账号）或收到官方确认的用户本人撤权时清理旧账号线上关联数据并销毁旧连接凭据（主动断开与撤权按账本旧 `auth_epoch` 限定删除连接行，显式换账号按「封锁并替换 → 清旧后缀 → 解封」保留新连接；管理员轮换 OAuth 客户端后同一 `sub` 重新授权原地重绑并保留历史对话）；从数据库备份恢复时，在数据库迁移完成后、启动后端服务与定时调度之前，在同一组前置语句将存量 `dalton_user_integrations` 连接行统一清空令牌密文并置为需重新连接（`status = 'needs_reauth'`），一并清空清除账本旧票密文、`dalton_user_integration_oauth_states` 与 `supabase` 待确认暂存记录，所有恢复行均需重新网页授权后方可使用；
+   - 主动断开连接（含确认「换账号」切换至另一外部账号）或收到官方确认的用户本人撤权时清理旧账号线上关联私密对话数据并销毁旧连接凭据（主动断开与撤权按账本旧 `auth_epoch` 限定删除连接行，显式换账号按「封锁并替换 → 清旧后缀 → 解封」保留新连接；管理员轮换 OAuth 客户端后同一 `sub` 重新授权原地重绑并保留历史对话）；从数据库备份恢复时，在数据库迁移完成后、启动后端服务与定时调度之前，在同一组前置语句将存量 `dalton_user_integrations` 连接行统一清空令牌密文并置为需重新连接（`status = 'needs_reauth'`），一并清空清除账本旧票密文、`dalton_user_integration_oauth_states` 与 `supabase` 待确认暂存记录，所有恢复行均需重新网页授权后方可使用；
    - 数据库备份、配置备份与异地备份照常保留，维持现有脚本、备份范围与保留周期（8 周）自然过期。
-2. **第 2 项（已决定）：方案 2A——同一私密线程从首次触碰轮次起后缀清除，首次触碰时在会话内提示**
+2. **第 2 项（2026-11-26 已决定）：方案 2A——同一私密线程从首次触碰轮次起后缀清除，首次触碰时在会话内提示**
    - 支持用户在当前私密线程直接调用个人日历与邮箱，首次触碰时在会话内展示明确提示（说明本线程仅限本人私密访问；断开该连接时将从本轮起向后清除同线程已产生的后续对话内容，纯研究讨论建议另开新线程）；
    - 主动断开连接（含确认换绑另一外部账号）或收到官方确认的用户本人撤权时，按清除开始时该线程已存在的轮次闭区间 `[first_touched_turn_index, purge_start_max_turn_index]`，将该后缀内全部轮次（普通用户提问、`conversation_queries.content`、运行插话、模型回答、`AIMessage.tool_calls` 参数、工具输出、回放切片、插话 outbox、Redis 按 `run_id` 事件流、后缀内全服务审批记录及合并了触碰后内容的压缩摘要三处副本）替换为脱敏态，首次触碰之前的纯研究轮次及解封后继续产生或截断重编辑的新轮次正常保留与可搜索。
+3. **第 3 项（2026-11-28 已决定）：晨晚报属主飞书个人邮箱拉取的卖方邮件按公司研究资料处理**
+   - 仅拉取白名单卖方域名邮件（现有分流规则保持不变），存入研究库后长期保留，可被后续执行、按日期读取、`catchup-feishu`、跨班图片队列与研究库检索正常复用，与纯 Gmail 及公共邮箱产物同等对待；
+   - 属主断开或换绑飞书邮箱时停止后续拉取（下一班起使用最新有效授权或停止拉取），已存研究资料照常保留；极少数确需删除特定账号已存研究邮件的场景由管理员按运维步骤处理；
+   - 拉取期间始终校验当前授权有效；授权失效、断开或换号时立即停止本班拉取并输出 `ALARM` 报警。
 
 ---
 

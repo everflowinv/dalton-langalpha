@@ -35,6 +35,7 @@ source "${SCRIPT_DIR}/_compose_env.sh"
 ENV_FILE="${REPO_ROOT}/.env"
 ENV_EXAMPLE="${REPO_ROOT}/.env.core.example"
 DEFAULT_CORE_INTERNAL_SUBNET="172.31.250.0/24"
+INIT_DEFAULT_MARKER="# generated-by: dalton-init-default"
 
 NON_INTERACTIVE=0
 DOMAIN_ARG=""
@@ -777,7 +778,11 @@ configure_public_domain_local_auth() {
 }
 
 write_env_key() {
-  local key="$1" val="$2"
+  local key="$1" val="$2" suffix="${3:-}"
+  local rendered="$val"
+  if [[ -n "$suffix" ]]; then
+    rendered="${val} ${suffix}"
+  fi
   local env_dir tmp orig_mode="600"
   env_dir="$(dirname "$ENV_FILE")"
   if [[ -f "$ENV_FILE" ]]; then
@@ -786,7 +791,7 @@ write_env_key() {
   tmp="$(mktemp "${env_dir}/.env.tmp.XXXXXX")"
   chmod 600 "$tmp"
   if [[ -f "$ENV_FILE" ]]; then
-    awk -v k="$key" -v v="$val" '
+    awk -v k="$key" -v v="$rendered" '
       BEGIN { replaced = 0 }
       {
         line = $0
@@ -813,7 +818,7 @@ write_env_key() {
       }
     ' "$ENV_FILE" > "$tmp"
   else
-    printf '%s=%s\n' "$key" "$val" > "$tmp"
+    printf '%s=%s\n' "$key" "$rendered" > "$tmp"
   fi
   chmod "$orig_mode" "$tmp"
   mv "$tmp" "$ENV_FILE"
@@ -853,13 +858,13 @@ remove_env_key() {
 }
 
 set_env_if_empty() {
-  local key="$1" val="$2"
+  local key="$1" val="$2" suffix="${3:-}"
   local cur
   cur="$(get_env_value "$key")"
   if [[ -n "$cur" ]]; then
     return 1
   fi
-  write_env_key "$key" "$val"
+  write_env_key "$key" "$val" "$suffix"
   return 0
 }
 
@@ -1098,48 +1103,48 @@ main() {
   # Per-instance project & sandbox network name
   local default_project project_name
   default_project="$(sanitize_project_name "$(basename "$(cd "$(dirname "$ENV_FILE")" && pwd)")")"
-  set_env_if_empty "COMPOSE_PROJECT_NAME" "$default_project" || true
+  set_env_if_empty "COMPOSE_PROJECT_NAME" "$default_project" "$INIT_DEFAULT_MARKER" || true
   project_name="$(get_env_value "COMPOSE_PROJECT_NAME")"
   project_name="${project_name:-$default_project}"
-  set_env_if_empty "SANDBOX_DOCKER_NETWORK" "${project_name}_sandbox" || true
+  set_env_if_empty "SANDBOX_DOCKER_NETWORK" "${project_name}_sandbox" "$INIT_DEFAULT_MARKER" || true
 
-  # Ensure Standalone Core profile & networking defaults (without clobbering existing values)
-  set_env_if_empty "APP_ENV" "core" || true
-  set_env_if_empty "DALTON_PROFILE" "core" || true
-  local existing_host_platform detected_host_platform
+  # Ensure Standalone Core profile & networking defaults (without clobbering existing values).
+  # SANDBOX_PROVIDER, BRAND_NAME, VITE_BRAND_NAME, and DALTON_TIMEZONE stay omitted on fresh
+  # installs so code/YAML defaults apply and administrators can edit them in the web UI.
+  set_env_if_empty "APP_ENV" "core" "$INIT_DEFAULT_MARKER" || true
+  set_env_if_empty "DALTON_PROFILE" "core" "$INIT_DEFAULT_MARKER" || true
+  local existing_host_platform detected_host_platform normalized_host_platform
   existing_host_platform="$(get_env_value "DALTON_HOST_PLATFORM")"
   if [[ -n "$existing_host_platform" ]]; then
-    existing_host_platform="$(validate_host_platform "$existing_host_platform" "DALTON_HOST_PLATFORM in .env")"
-    write_env_key "DALTON_HOST_PLATFORM" "$existing_host_platform"
+    normalized_host_platform="$(validate_host_platform "$existing_host_platform" "DALTON_HOST_PLATFORM in .env")"
+    if [[ "$normalized_host_platform" != "$existing_host_platform" ]]; then
+      write_env_key "DALTON_HOST_PLATFORM" "$normalized_host_platform"
+    fi
   else
     detected_host_platform="$(detect_host_platform)"
-    write_env_key "DALTON_HOST_PLATFORM" "$detected_host_platform"
+    write_env_key "DALTON_HOST_PLATFORM" "$detected_host_platform" "$INIT_DEFAULT_MARKER"
   fi
-  set_env_if_empty "HOST_MODE" "oss" || true
-  set_env_if_empty "SANDBOX_PROVIDER" "docker" || true
+  set_env_if_empty "HOST_MODE" "oss" "$INIT_DEFAULT_MARKER" || true
   migrate_renamed_env_keys "$ENV_FILE" >/dev/null
   # The rename migration can skip a file it cannot rewrite safely; a kept former name
   # then supplies the value, so do not write a default that would conflict with it.
   if [[ -z "$(get_env_value "EGRESS_RELAY_BASE_URL")" ]]; then
-    set_env_if_empty "SERVER_SANDBOX_URL" "http://backend:8000" || true
+    set_env_if_empty "SERVER_SANDBOX_URL" "http://backend:8000" "$INIT_DEFAULT_MARKER" || true
   fi
-  set_env_if_empty "BRAND_NAME" "Dalton" || true
-  set_env_if_empty "VITE_BRAND_NAME" "Dalton" || true
-  set_env_if_empty "VITE_BRAND_MARK" "langalpha" || true
-  set_env_if_empty "VITE_DALTON_UI" "true" || true
-  set_env_if_empty "DALTON_TIMEZONE" "UTC" || true
-  set_env_if_empty "DALTON_EDGE_PORT" "8088" || true
+  set_env_if_empty "VITE_BRAND_MARK" "langalpha" "$INIT_DEFAULT_MARKER" || true
+  set_env_if_empty "VITE_DALTON_UI" "true" "$INIT_DEFAULT_MARKER" || true
+  set_env_if_empty "DALTON_EDGE_PORT" "8088" "$INIT_DEFAULT_MARKER" || true
   # Single source of truth: docker-compose.core.yml derives DALTON_TRUSTED_PROXIES
   # directly from DALTON_CORE_INTERNAL_SUBNET so the two never drift.
-  set_env_if_empty "DALTON_CORE_INTERNAL_SUBNET" "$DEFAULT_CORE_INTERNAL_SUBNET" || true
+  set_env_if_empty "DALTON_CORE_INTERNAL_SUBNET" "$DEFAULT_CORE_INTERNAL_SUBNET" "$INIT_DEFAULT_MARKER" || true
   remove_env_key "DALTON_TRUSTED_PROXIES"
-  set_env_if_empty "DALTON_TRUSTED_PROXY_HOPS" "1" || true
-  set_env_if_empty "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL" "http://minio:9000" || true
-  set_env_if_empty "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME" "chat-uploads" || true
-  set_env_if_empty "DALTON_CHAT_UPLOAD_STORAGE_REGION" "us-east-1" || true
-  set_env_if_empty "DALTON_CHAT_UPLOAD_STORAGE_ADDRESSING_STYLE" "path" || true
-  set_env_if_empty "DALTON_CAP_COMPANY_WIKI" "true" || true
-  set_env_if_empty "DALTON_RESEARCH_HOST_URL" "http://research-host:8951" || true
+  set_env_if_empty "DALTON_TRUSTED_PROXY_HOPS" "1" "$INIT_DEFAULT_MARKER" || true
+  set_env_if_empty "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL" "http://minio:9000" "$INIT_DEFAULT_MARKER" || true
+  set_env_if_empty "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME" "chat-uploads" "$INIT_DEFAULT_MARKER" || true
+  set_env_if_empty "DALTON_CHAT_UPLOAD_STORAGE_REGION" "us-east-1" "$INIT_DEFAULT_MARKER" || true
+  set_env_if_empty "DALTON_CHAT_UPLOAD_STORAGE_ADDRESSING_STYLE" "path" "$INIT_DEFAULT_MARKER" || true
+  set_env_if_empty "DALTON_CAP_COMPANY_WIKI" "true" "$INIT_DEFAULT_MARKER" || true
+  set_env_if_empty "DALTON_RESEARCH_HOST_URL" "http://research-host:8951" "$INIT_DEFAULT_MARKER" || true
 
   local edge_port tls_bind http_port https_port public_url invite_domain cert_dir compose_file tls_overlay_file
   edge_port="$(get_env_value "DALTON_EDGE_PORT")"
@@ -1198,7 +1203,9 @@ main() {
   compose_file="$(standalone_build_compose_file_value "$tls_mode" "$domain" "$effective_bind")"
 
   if [[ "$domain_class" == "loopback" ]] || is_ip_address "$domain"; then
-    invite_domain="team.dalton.local"
+    # Omit the default `team.dalton.local` on loopback/IP installs so backend defaults apply
+    # and DALTON_INVITE_EMAIL_DOMAIN stays editable in the web UI.
+    invite_domain=""
   else
     invite_domain="team.${domain}"
   fi
@@ -1216,7 +1223,9 @@ main() {
   if [[ "$force_network_update" -eq 1 ]]; then
     write_env_key "PUBLIC_APP_URL" "$public_url"
     write_env_key "SERVER_BASE_URL" "$public_url"
-    write_env_key "DALTON_INVITE_EMAIL_DOMAIN" "$invite_domain"
+    if [[ -n "$invite_domain" ]]; then
+      write_env_key "DALTON_INVITE_EMAIL_DOMAIN" "$invite_domain" "$INIT_DEFAULT_MARKER"
+    fi
   elif ! is_loopback_domain "$domain"; then
     local cur_pub cur_srv cur_inv
     cur_pub="$(get_env_value "PUBLIC_APP_URL")"
@@ -1228,19 +1237,18 @@ main() {
     if [[ -z "$cur_srv" || "$cur_srv" == "http://127.0.0.1:8088" || "$cur_srv" == "http://127.0.0.1:${edge_port}" ]]; then
       write_env_key "SERVER_BASE_URL" "$public_url"
     fi
-    if [[ -z "$cur_inv" || "$cur_inv" == "team.dalton.local" ]]; then
-      write_env_key "DALTON_INVITE_EMAIL_DOMAIN" "$invite_domain"
+    if [[ -n "$invite_domain" && ( -z "$cur_inv" || "$cur_inv" == "team.dalton.local" ) ]]; then
+      write_env_key "DALTON_INVITE_EMAIL_DOMAIN" "$invite_domain" "$INIT_DEFAULT_MARKER"
     fi
   else
     set_env_if_empty "PUBLIC_APP_URL" "$public_url" || true
     set_env_if_empty "SERVER_BASE_URL" "$public_url" || true
-    set_env_if_empty "DALTON_INVITE_EMAIL_DOMAIN" "$invite_domain" || true
   fi
 
   if [[ -n "$TLS_CERT_DIR_ARG" ]]; then
     write_env_key "DALTON_TLS_CERT_DIR" "$TLS_CERT_DIR_ARG"
   else
-    set_env_if_empty "DALTON_TLS_CERT_DIR" "./deploy/standalone/certs" || true
+    set_env_if_empty "DALTON_TLS_CERT_DIR" "./deploy/standalone/certs" "$INIT_DEFAULT_MARKER" || true
   fi
   cert_dir="$(get_env_value "DALTON_TLS_CERT_DIR")"
   cert_dir="${cert_dir:-./deploy/standalone/certs}"

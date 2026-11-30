@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib  # DALTON-HOOK(workflow-attach-files)
 import json
+import posixpath  # DALTON-HOOK(workflow-attach-files)
+import re  # DALTON-HOOK(workflow-attach-files)
 import time
 from collections.abc import Coroutine
 from dataclasses import dataclass, field
@@ -182,6 +185,15 @@ class _ChildRun:
     # declared that are missing or empty on disk — set only on an otherwise
     # ok child, where it means the dispatch is partial, not done (R3a #5).
     partial_artifacts: list[str] = field(default_factory=list)
+    # DALTON-HOOK(workflow-attach-files): read-only workspace files injected
+    # into the child prompt with SHA-256 digests and truncation metadata.
+    attached_files: list[dict[str, Any]] = field(default_factory=list)
+    # DALTON-HOOK(subagent-quota-fallback): tracks whether this child already
+    # spent its single allowed $0 subscription-pool model switch (pre-dispatch or runtime).
+    quota_fallback_used: bool = False
+    # DALTON-HOOK(subagent-cross-family-reviewer): actual effective model name
+    # that executed this child (reflects any pre-dispatch/runtime fallback or override).
+    actual_model: str | None = None
 
     @property
     def duration_s(self) -> float:
@@ -209,6 +221,8 @@ class _ChildRun:
             # DALTON-HOOK(workflow-journal): named here so the run's own
             # record says which declared deliverables are missing or empty.
             "partial_artifacts": list(self.partial_artifacts),
+            # DALTON-HOOK(workflow-attach-files): metadata for injected attachments.
+            **({"attached_files": list(self.attached_files)} if self.attached_files else {}),
             "error": error,
             "truncated": self.truncated,
             "full_result_ref": {"task_id": task_id} if task_id else None,
@@ -216,6 +230,482 @@ class _ChildRun:
             "ended_at": self.ended_at,
             "duration_s": self.duration_s,
         }
+
+
+# DALTON-HOOK(workflow-attach-files): read-only workspace attachment loader
+# with deterministic budget enforcement, diff-detail section preservation, and
+# 70%/30% head/tail fallback truncation for non-diff attachments.
+_ATTACH_RETRY_RESERVE_CHARS = 2000
+_DIFF_SECTION_HEADING_RE = re.compile(
+    r"(?:差异明细|POSSIBLE_MISMATCH|待核对差异|超阈值差异|核心指标对比)",
+    re.IGNORECASE,
+)
+_MD_SUBHEADING_RE = re.compile(r"^#{2,4}\s+(.+)$")
+_AUDIT_SUMMARY_LINE_RE = re.compile(r"^\s*[-*]\s*\*\*核验汇总\*\*")
+_MD_TABLE_SEP_LINE_RE = re.compile(r"^\s*\|[\s|:\-—–]+\|\s*$")
+
+
+def _split_diff_attachment(content: str) -> dict[str, Any] | None:
+    """Identify protected diff-detail sections or ``POSSIBLE_MISMATCH`` rows in an attachment."""
+    lines = content.splitlines(keepends=True)
+    if not lines:
+        return None
+
+    # Mode 1: explicit Markdown subsections (## / ### / ####) where at least one is a diff-detail section
+    preamble_lines: list[str] = []
+    sections: list[dict[str, Any]] = []
+    cur_sec: dict[str, Any] | None = None
+    for ln in lines:
+        m = _MD_SUBHEADING_RE.match(ln.strip())
+        if m:
+            if cur_sec is not None:
+                sections.append(cur_sec)
+            title = m.group(1).strip()
+            cur_sec = {
+                "title": title,
+                "heading": ln.strip(),
+                "lines": [ln],
+                "is_diff": bool(_DIFF_SECTION_HEADING_RE.search(title)),
+            }
+        elif cur_sec is not None:
+            cur_sec["lines"].append(ln)
+        else:
+            preamble_lines.append(ln)
+    if cur_sec is not None:
+        sections.append(cur_sec)
+
+    if any(s["is_diff"] for s in sections):
+        preamble = "".join(preamble_lines)
+        for s in sections:
+            s["text"] = "".join(s["lines"])
+        # Also protect any standalone POSSIBLE_MISMATCH lines inside non-diff sections if not already covered
+        diff_text_combined = "".join(s["text"] for s in sections if s["is_diff"])
+        extra_pm_lines: list[str] = []
+        for s in sections:
+            if s["is_diff"]:
+                continue
+            for ln in s["lines"][1:]:
+                if (
+                    "POSSIBLE_MISMATCH" in ln
+                    and not _AUDIT_SUMMARY_LINE_RE.match(ln)
+                    and ln.strip()
+                    and ln.strip() not in diff_text_combined
+                ):
+                    extra_pm_lines.append(ln)
+        return {
+            "mode": "sections",
+            "preamble": preamble,
+            "sections": sections,
+            "extra_pm_lines": extra_pm_lines,
+        }
+
+    # Mode 2: no dedicated diff heading, but body contains POSSIBLE_MISMATCH table rows or list items
+    pm_indices = [
+        idx
+        for idx, ln in enumerate(lines)
+        if "POSSIBLE_MISMATCH" in ln and not _AUDIT_SUMMARY_LINE_RE.match(ln)
+    ]
+    if not pm_indices:
+        return None
+
+    # Locate header block: everything up to table header + separator (if present before first PM row),
+    # or leading non-data header lines before the first table/bullet body row.
+    header_end = 0
+    for idx, ln in enumerate(lines):
+        if _MD_TABLE_SEP_LINE_RE.match(ln):
+            header_end = idx + 1
+            break
+    if header_end == 0:
+        first_pm = pm_indices[0]
+        for idx in range(first_pm):
+            if lines[idx].lstrip().startswith(("#", "- **", "* **")) or not lines[idx].strip():
+                header_end = idx + 1
+            else:
+                break
+
+    header_lines = lines[:header_end]
+    body_lines = lines[header_end:]
+    pm_set = {i - header_end for i in pm_indices if i >= header_end}
+    if not pm_set:
+        return None
+    return {
+        "mode": "rows",
+        "header": "".join(header_lines),
+        "body_lines": body_lines,
+        "pm_indices": sorted(pm_set),
+    }
+
+
+def _protected_attachment_min_chars(path: str, content: str) -> int:
+    """Minimum character reservation needed to preserve complete diff-detail content and notice."""
+    spec = _split_diff_attachment(content)
+    if spec is None:
+        return 0
+    notice_pad = len(path) + 220
+    if spec["mode"] == "sections":
+        diff_len = sum(len(s["text"]) for s in spec["sections"] if s["is_diff"])
+        extra_len = sum(len(ln) for ln in spec["extra_pm_lines"])
+        return min(len(content), len(spec["preamble"]) + diff_len + extra_len + notice_pad)
+    pm_len = sum(len(spec["body_lines"][i]) for i in spec["pm_indices"])
+    return min(len(content), len(spec["header"]) + pm_len + notice_pad)
+
+
+def _truncate_attachment_body(
+    path: str, content: str, quota: int
+) -> tuple[str, bool, list[str], bool]:
+    """Truncate ``content`` within ``quota`` chars.
+
+    When diff-detail sections or ``POSSIBLE_MISMATCH`` rows are present, preserves them
+    completely and truncates ONLY other paragraphs/rows with an explicit notice naming
+    the truncated parts. Otherwise keeps 70% head + 30% tail.
+
+    Returns ``(body_text, was_truncated, truncated_sections, diff_details_preserved)``.
+    """
+    orig_len = len(content)
+    spec = _split_diff_attachment(content)
+    if orig_len <= quota:
+        return content, False, [], bool(spec is not None)
+
+    if spec is not None and spec["mode"] == "sections":
+        preamble = spec["preamble"]
+        sections = spec["sections"]
+        extra_pm_block = "".join(spec["extra_pm_lines"])
+        diff_len = sum(len(s["text"]) for s in sections if s["is_diff"]) + len(extra_pm_block)
+
+        def _notice_for(trunc_names: list[str], omitted_chars: int) -> str:
+            names_str = "、".join(trunc_names) if trunc_names else "其余非差异段落"
+            return (
+                f"\n...[附件 {path} 已按 max_prompt_chars 截断：差异明细段已完整保留；"
+                f"被截断部分：{names_str}（原长 {orig_len} 字符，省略 {max(0, omitted_chars)} 字符）]...\n"
+            )
+
+        all_other_names = [s["title"] for s in sections if not s["is_diff"]]
+        probe_notice = _notice_for(all_other_names, orig_len)
+        eff_preamble = preamble
+        if len(eff_preamble) + diff_len + len(probe_notice) > quota:
+            # Keep diff sections intact first; trim preamble only if needed
+            pre_cap = max(0, quota - diff_len - len(probe_notice))
+            eff_preamble = preamble[:pre_cap]
+
+        if diff_len + len(probe_notice) <= quota:
+            other_budget = max(0, quota - len(eff_preamble) - diff_len - len(probe_notice))
+            out_parts: list[str] = [eff_preamble] if eff_preamble else []
+            truncated_names: list[str] = []
+            used_other = 0
+            for s in sections:
+                if s["is_diff"]:
+                    out_parts.append(s["text"])
+                    continue
+                stxt = s["text"]
+                rem = other_budget - used_other
+                if len(stxt) <= rem:
+                    out_parts.append(stxt)
+                    used_other += len(stxt)
+                else:
+                    truncated_names.append(s["title"])
+                    if rem > len(s["heading"]) + 16:
+                        out_parts.append(stxt[:rem])
+                        used_other += rem
+            if extra_pm_block:
+                out_parts.append(extra_pm_block)
+            if not truncated_names and len(eff_preamble) < len(preamble):
+                truncated_names.append("报告头摘要")
+            kept_body_len = sum(len(p) for p in out_parts)
+            notice = _notice_for(truncated_names, orig_len - kept_body_len)
+            final_text = "".join(out_parts) + notice
+            # Trim non-diff portion if exact notice length slightly exceeded quota
+            if len(final_text) > quota and truncated_names:
+                out_strict: list[str] = [eff_preamble] if eff_preamble else []
+                for s in sections:
+                    if s["is_diff"]:
+                        out_strict.append(s["text"])
+                if extra_pm_block:
+                    out_strict.append(extra_pm_block)
+                notice = _notice_for(all_other_names, orig_len - sum(len(p) for p in out_strict))
+                final_text = "".join(out_strict) + notice
+                truncated_names = all_other_names or truncated_names
+            return final_text, True, truncated_names, True
+
+    if spec is not None and spec["mode"] == "rows":
+        header = spec["header"]
+        body_lines = spec["body_lines"]
+        pm_idx_set = set(spec["pm_indices"])
+        pm_lines = [body_lines[i] for i in spec["pm_indices"]]
+        pm_text = "".join(pm_lines)
+        other_lines = [ln for idx, ln in enumerate(body_lines) if idx not in pm_idx_set]
+        n_diff = len(pm_lines)
+
+        def _rows_notice(omitted_rows: int, omitted_chars: int) -> str:
+            return (
+                f"\n...[附件 {path} 已按 max_prompt_chars 截断：差异明细段（POSSIBLE_MISMATCH，共 {n_diff} 条）已完整保留；"
+                f"被截断部分：其余非差异明细行（省略 {max(0, omitted_rows)} 行 / {max(0, omitted_chars)} 字符）]...\n"
+            )
+
+        probe_notice = _rows_notice(len(other_lines), orig_len)
+        eff_header = header
+        if len(eff_header) + len(pm_text) + len(probe_notice) > quota:
+            hdr_cap = max(0, quota - len(pm_text) - len(probe_notice))
+            eff_header = header[:hdr_cap]
+
+        if len(pm_text) + len(probe_notice) <= quota:
+            other_budget = max(0, quota - len(eff_header) - len(pm_text) - len(probe_notice))
+            kept_other: list[str] = []
+            used_other = 0
+            for ln in other_lines:
+                if used_other + len(ln) <= other_budget:
+                    kept_other.append(ln)
+                    used_other += len(ln)
+                else:
+                    break
+            omitted_rows = len(other_lines) - len(kept_other)
+            kept_len = len(eff_header) + len(pm_text) + used_other
+            notice = _rows_notice(omitted_rows, orig_len - kept_len)
+            final_text = f"{eff_header}{pm_text}{''.join(kept_other)}{notice}"
+            return final_text, True, ["其余非差异明细行"], True
+
+    notice_template = (
+        f"\n...[附件 {path} 已按 max_prompt_chars 截断：原长 {orig_len} 字符，已省略中间 {{omitted}} 字符]...\n"
+    )
+    probe_notice = notice_template.format(omitted=orig_len)
+    if quota <= len(probe_notice) + 2:
+        short_notice = f"[附件 {path} 已按 max_prompt_chars 截断：原长 {orig_len} 字符]"
+        return short_notice[: max(0, quota)], True, ["全文"], False
+    keep_total = max(0, quota - len(probe_notice))
+    head_len = int(keep_total * 0.7)
+    tail_len = max(0, keep_total - head_len)
+    omitted = max(0, orig_len - head_len - tail_len)
+    notice = notice_template.format(omitted=omitted)
+    # Re-adjust if exact omitted digits changed notice length slightly
+    if head_len + tail_len + len(notice) > quota:
+        excess = head_len + tail_len + len(notice) - quota
+        if tail_len >= excess:
+            tail_len -= excess
+        else:
+            head_len = max(0, head_len - (excess - tail_len))
+            tail_len = 0
+        omitted = max(0, orig_len - head_len - tail_len)
+        notice = notice_template.format(omitted=omitted)
+    head = content[:head_len] if head_len > 0 else ""
+    tail = content[-tail_len:] if tail_len > 0 else ""
+    return f"{head}{notice}{tail}", True, ["中间段落"], False
+
+
+async def _inject_attached_files(
+    backend: Any,
+    attach_files: list[str],
+    *,
+    raw_prompt: str,
+    schema: dict[str, Any] | None,
+    caps: WorkflowOrchestrationConfig,
+    expected_candidate_sha: str | None = None,
+    require_candidate_sha: bool = False,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Read ``attach_files`` ONCE read-only from workspace, verify candidate-SHA binding on
+    that exact read when ``require_candidate_sha`` / ``expected_candidate_sha`` is set,
+    enforce char budget, and append XML blocks."""
+    from src.dalton.workflows.modeling_probe import (
+        MODEL_REPORT_BASENAMES,
+        report_matches_candidate_sha,
+    )
+
+    base_composed = compose_child_prompt(raw_prompt, schema)
+    schema_overhead = len(base_composed) - len(raw_prompt)
+    # Reserve 2,000 chars for potential single schema validation_error retry
+    # plus a small separator margin so composed prompt stays strictly <= caps.max_prompt_chars.
+    available_budget = max(
+        0,
+        caps.max_prompt_chars - len(raw_prompt) - schema_overhead - _ATTACH_RETRY_RESERVE_CHARS,
+    )
+
+    # Single-read invariant: read each attached file ONCE and derive candidate-SHA binding,
+    # SHA-256 digest, and (optionally truncated) injected body from that exact read.
+    loaded: list[dict[str, Any]] = []
+    for path in attach_files:
+        text: str | None = None
+        try:
+            text = await backend.aread_text(path)
+        except Exception:
+            text = None
+        if text is None or not text.strip():
+            loaded.append(
+                {
+                    "path": path,
+                    "exists": False,
+                    "status": "missing",
+                    "sha256": None,
+                    "text": None,
+                    "original_chars": 0,
+                    "priority": 0,
+                }
+            )
+            continue
+
+        base_name = posixpath.basename(path).lower()
+        if (require_candidate_sha or expected_candidate_sha) and base_name in MODEL_REPORT_BASENAMES:
+            if not expected_candidate_sha or not report_matches_candidate_sha(
+                path, text, expected_candidate_sha
+            ):
+                loaded.append(
+                    {
+                        "path": path,
+                        "exists": False,
+                        "status": "stale_model_sha256",
+                        "sha256": None,
+                        "text": None,
+                        "original_chars": 0,
+                        "priority": 0,
+                    }
+                )
+                continue
+
+        sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        is_review_pack = base_name == "model-review-pack.md"
+        loaded.append(
+            {
+                "path": path,
+                "exists": True,
+                "status": "ok",
+                "sha256": sha,
+                "text": text,
+                "original_chars": len(text),
+                "protected_chars": _protected_attachment_min_chars(path, text),
+                "priority": 0 if is_review_pack else 1,
+            }
+        )
+
+    def _wrap(entry: dict[str, Any], body: str | None) -> str:
+        if not entry["exists"]:
+            if entry.get("status") == "stale_model_sha256":
+                return (
+                    f'<attached_file path="{entry["path"]}" status="stale_model_sha256">'
+                    f"[附件未绑定当前候选模型哈希，按本轮缺证据处理：{entry['path']}]"
+                    "</attached_file>"
+                )
+            return f'<attached_file path="{entry["path"]}" status="missing">[文件未生成：{entry["path"]}]</attached_file>'
+        return (
+            f'<attached_file path="{entry["path"]}" sha256="{entry["sha256"]}">\n'
+            f"{body or ''}\n"
+            "</attached_file>"
+        )
+
+    # First check if all files fit verbatim
+    verbatim_blocks = [_wrap(e, e["text"]) for e in loaded]
+    full_joined = "\n\n".join(verbatim_blocks)
+    if len(full_joined) + 2 <= available_budget:
+        meta = [
+            {
+                "path": e["path"],
+                "sha256": e["sha256"],
+                "injected_sha256": e["sha256"],
+                "exists": e["exists"],
+                "status": e.get("status", "ok" if e["exists"] else "missing"),
+                "truncated": False,
+                "original_chars": e["original_chars"],
+                "included_chars": e["original_chars"],
+            }
+            for e in loaded
+        ]
+        return f"{raw_prompt}\n\n{full_joined}", meta
+
+    # Controlled budget allocation: keep missing notices, prioritize model-review-pack.md
+    # and shorter files verbatim; truncate oversized files with 70%/30% head/tail split.
+    sep_cost = 2 * max(0, len(loaded))
+    wrapper_overhead = sum(len(_wrap(e, "")) for e in loaded)
+    content_budget = max(0, available_budget - sep_cost - wrapper_overhead)
+
+    existing_indices = [i for i, e in enumerate(loaded) if e["exists"]]
+    # Priority order: model-review-pack.md first, then shorter files first
+    ordered_indices = sorted(
+        existing_indices,
+        key=lambda i: (loaded[i]["priority"], loaded[i]["original_chars"], i),
+    )
+
+    allocations: dict[int, int] = {}
+    remaining_budget = content_budget
+    # First pass: model-review-pack.md keeps full content if it fits within budget
+    # while leaving room for other files' protected diff-detail blocks + minimal slice.
+    unresolved: list[int] = []
+    for idx in ordered_indices:
+        orig_len = loaded[idx]["original_chars"]
+        if loaded[idx]["priority"] == 0:
+            other_floor = sum(
+                max(400, loaded[j].get("protected_chars", 0))
+                for j in ordered_indices
+                if j != idx and j not in allocations
+            )
+            pack_cap = max(0, remaining_budget - other_floor)
+            if orig_len <= pack_cap:
+                allocations[idx] = orig_len
+                remaining_budget -= orig_len
+                continue
+        unresolved.append(idx)
+
+    # Second pass: reserve floors for files carrying protected diff-detail sections
+    # (e.g., POSSIBLE_MISMATCH entries in model-audit.md) so diff details are injected in full.
+    floors: dict[int, int] = {}
+    for idx in unresolved:
+        pmin = min(loaded[idx]["original_chars"], int(loaded[idx].get("protected_chars", 0)))
+        if pmin > 0:
+            grant = min(pmin, remaining_budget)
+            floors[idx] = grant
+            remaining_budget -= grant
+        else:
+            floors[idx] = 0
+
+    # Third pass: water-filling extra budget across unresolved files (shorter remaining need first)
+    unresolved.sort(key=lambda i: (loaded[i]["original_chars"] - floors[i], i))
+    for pos, idx in enumerate(unresolved):
+        left = len(unresolved) - pos
+        fair_extra = remaining_budget // max(1, left)
+        need_extra = max(0, loaded[idx]["original_chars"] - floors[idx])
+        if need_extra <= fair_extra:
+            allocations[idx] = floors[idx] + need_extra
+            remaining_budget -= need_extra
+        else:
+            allocations[idx] = floors[idx] + fair_extra
+            remaining_budget -= fair_extra
+
+    rendered_blocks: list[str] = []
+    meta_out: list[dict[str, Any]] = []
+    for i, entry in enumerate(loaded):
+        if not entry["exists"]:
+            rendered_blocks.append(_wrap(entry, None))
+            meta_out.append(
+                {
+                    "path": entry["path"],
+                    "sha256": None,
+                    "injected_sha256": None,
+                    "exists": False,
+                    "status": entry.get("status", "missing"),
+                    "truncated": False,
+                    "original_chars": 0,
+                    "included_chars": 0,
+                }
+            )
+            continue
+        quota = allocations.get(i, 0)
+        body_text, was_truncated, truncated_sections, diff_preserved = _truncate_attachment_body(
+            entry["path"], entry["text"], quota
+        )
+        rendered_blocks.append(_wrap(entry, body_text))
+        meta_item: dict[str, Any] = {
+            "path": entry["path"],
+            "sha256": entry["sha256"],
+            "injected_sha256": hashlib.sha256(body_text.encode("utf-8")).hexdigest(),
+            "exists": True,
+            "status": "ok",
+            "truncated": was_truncated,
+            "original_chars": entry["original_chars"],
+            "included_chars": len(body_text),
+        }
+        if truncated_sections:
+            meta_item["truncated_sections"] = truncated_sections
+        if entry.get("protected_chars", 0) > 0:
+            meta_item["diff_details_preserved"] = diff_preserved
+        meta_out.append(meta_item)
+
+    joined_blocks = "\n\n".join(rendered_blocks)
+    return f"{raw_prompt}\n\n{joined_blocks}", meta_out
 
 
 def _stop_targets_this_run() -> bool:
@@ -302,6 +792,200 @@ class WorkflowDriver:
         # DALTON-HOOK(modeling-error-class): remember the most recent child error
         # by label so workflow scripts can classify real failure causes accurately.
         self._last_child_error_by_label: dict[str, dict[str, Any]] = {}
+        # DALTON-HOOK(subagent-cross-family-reviewer): bind the actual model that
+        # wrote each verified candidate workbook SHA (including timed-out writers
+        # adopted after disk probe) and track the latest independent model review.
+        self._modeling_writer_by_sha: dict[str, str] = {}
+        self._modeling_writer_unknown_shas: set[str] = set()
+        self._last_writer_dispatch: dict[str, Any] | None = None
+        self._last_modeling_writer_model: str | None = None
+        self._modeling_writer_model_unknown: bool = False
+        self._latest_model_reviewer_meta: dict[str, Any] | None = None
+        self._latest_review_attached_files: list[dict[str, Any]] = []
+
+    @staticmethod
+    def _is_modeling_writer_dispatch(
+        subagent_type: str,
+        label: str,
+        result: Any,
+    ) -> bool:
+        if subagent_type != "general-purpose":
+            return False
+        is_writer_label = (
+            label in ("建模与扩列", "建模与一致预期对照", "模型构建与落盘", "一致预期对照", "模型联动修订")
+            or label.startswith("模型修改 ")
+        )
+        is_writer_result = isinstance(result, dict) and bool(
+            result.get("candidate_path")
+            or (result.get("changed") is True and result.get("model_path"))
+        )
+        return is_writer_label or is_writer_result
+
+    def _writer_model_for_candidate_sha(
+        self,
+        candidate_sha: str | None,
+    ) -> tuple[str | None, bool]:
+        """Return ``(writer_model, is_unknown)`` strictly bound to ``candidate_sha``."""
+        sha_clean = str(candidate_sha or "").strip().lower()
+        if len(sha_clean) == 64:
+            if sha_clean in self._modeling_writer_by_sha:
+                return self._modeling_writer_by_sha[sha_clean], False
+            # Missing writer evidence for THIS verified SHA -> preserve unknown (never inherit older SHA!)
+            return None, True
+        if self._modeling_writer_model_unknown:
+            return None, True
+        return self._last_modeling_writer_model, False
+
+    def _resolve_modeling_enabled_stages(self) -> list[str]:
+        # DALTON-HOOK(dalton-tools): enable P1 modeling stages strictly based on
+        # server-mounted `check_model_numbers` tool and compiled `dalton-model-reviewer`.
+        stages = ["check", "consensus"]
+        subagent_tools = getattr(self.spec.dispatcher, "subagent_tools", None)
+        if isinstance(subagent_tools, dict):
+            gp_tools = subagent_tools.get("general-purpose") or ()
+            if "check_model_numbers" in gp_tools:
+                stages.append("audit")
+        subagent_types = getattr(self.spec.dispatcher, "subagent_types", None) or ()
+        if "dalton-model-reviewer" in subagent_types:
+            stages.append("review")
+        return stages
+
+    def _actual_child_model(self, subagent_type: str, task: BackgroundTask | None) -> str | None:
+        # DALTON-HOOK(subagent-cross-family-reviewer): read the actual executed model
+        # (including any pre-dispatch/runtime fallback or override) for a child task.
+        runs_on = getattr(task, "runs_on", None) if task is not None else None
+        if runs_on is not None:
+            if isinstance(runs_on, dict):
+                rn = str(runs_on.get("name") or runs_on.get("id") or "").strip()
+                if rn:
+                    return rn
+            else:
+                rn = str(getattr(runs_on, "name", "") or "").strip()
+                if rn:
+                    return rn
+        mw = getattr(self.spec.dispatcher, "middleware", None)
+        name_for = getattr(mw, "model_name_for", None) if mw is not None else None
+        if callable(name_for):
+            nm = str(name_for(subagent_type) or "").strip()
+            if nm:
+                return nm
+        return None
+
+    @staticmethod
+    def _compute_reviewer_meta(
+        modeling_model: str | None,
+        reviewer_model: str | None,
+    ) -> dict[str, Any] | None:
+        m_mod = str(modeling_model or "").strip()
+        r_mod = str(reviewer_model or "").strip()
+        if not m_mod and not r_mod:
+            return None
+        from src.dalton.llm.role_policy import family_of
+
+        mod_fam = family_of(m_mod) if m_mod else "unknown"
+        rev_fam = family_of(r_mod) if r_mod else "unknown"
+        is_cross = (
+            bool(m_mod and r_mod)
+            and mod_fam != "unknown"
+            and rev_fam != "unknown"
+            and mod_fam != rev_fam
+        )
+        return {
+            "modeling_model": m_mod or None,
+            "modeling_family": mod_fam,
+            "reviewer_model": r_mod or None,
+            "reviewer_family": rev_fam,
+            "review_mode": "cross_family" if is_cross else "same_family_fallback",
+            "review_note": (
+                None
+                if is_cross
+                else f"未能异族审查（建模模型 {m_mod or '未知'} 与审查模型 {r_mod or '未知'} 同家族或未能判定异族）"
+            ),
+        }
+
+    def _resolve_model_reviewer_meta(self) -> dict[str, Any] | None:
+        # DALTON-HOOK(subagent-cross-family-reviewer): inspect live modeling vs
+        # dalton-model-reviewer models so the workflow ledger records accurate
+        # review_mode ("cross_family" vs "same_family_fallback" with "未能异族审查").
+        if self._latest_model_reviewer_meta is not None:
+            return dict(self._latest_model_reviewer_meta)
+        try:
+            mw = getattr(self.spec.dispatcher, "middleware", None)
+            if mw is None:
+                return None
+            name_for = getattr(mw, "model_name_for", None)
+            if not callable(name_for):
+                return None
+            modeling_model = (
+                None
+                if self._modeling_writer_model_unknown
+                else (
+                    self._last_modeling_writer_model
+                    or str(name_for("general-purpose") or "").strip()
+                )
+            )
+            reviewer_model = str(name_for("dalton-model-reviewer") or "").strip()
+            return self._compute_reviewer_meta(modeling_model, reviewer_model)
+        except Exception:
+            return None
+
+    async def _pick_dynamic_model_reviewer(
+        self,
+        actual_modeling_model: str,
+    ) -> Any:
+        # DALTON-HOOK(subagent-cross-family-reviewer): when the modeling writer
+        # child actually ran on a different model than configured (e.g. after a
+        # quota fallback into the default reviewer's family), pick a verified
+        # available cross-family (or same-family other) TaskModel at dispatch time.
+        try:
+            mw = getattr(self.spec.dispatcher, "middleware", None)
+            if mw is None:
+                return None
+            task_models = getattr(mw, "task_models", None)
+            if task_models is None or not callable(getattr(task_models, "resolve", None)):
+                return None
+            from ptc_agent.agent.middleware.model_resilience import check_oauth_quota_cooldown
+            from ptc_agent.config.agent import TaskAsk, TaskModelRefused
+            from src.server.services.llm.subagents import (
+                select_verified_model_reviewer_candidate,
+            )
+
+            raw_user = (self.spec.base_configurable or {}).get("user_id")
+            user_id = str(raw_user).strip() or None if raw_user is not None else None
+            model_pref = getattr(task_models, "_model_pref", None) or {}
+            policy = getattr(task_models, "_policy", None)
+
+            async def _verify_cand(cand_name: str) -> Any:
+                resolved = await task_models.resolve(
+                    TaskAsk(model=cand_name), "dalton-model-reviewer"
+                )
+                if resolved is None or isinstance(resolved, TaskModelRefused):
+                    return None
+                if getattr(resolved, "client", None) is not None:
+                    cd = await check_oauth_quota_cooldown(
+                        resolved.client, model_name=resolved.name, user_id=user_id
+                    )
+                    if cd:
+                        return None
+                return resolved
+
+            _chosen, verified_tm, _meta = await select_verified_model_reviewer_candidate(
+                actual_modeling_model,
+                user_id=user_id,
+                model_pref=model_pref if isinstance(model_pref, dict) else {},
+                policy=policy,
+                verify_candidate=_verify_cand,
+            )
+            if verified_tm is not None and not isinstance(verified_tm, bool):
+                return verified_tm
+            return None
+        except Exception as exc:
+            logger.debug(
+                "[workflow] dynamic model reviewer selection skipped",
+                modeling_model=actual_modeling_model,
+                error=str(exc),
+            )
+            return None
 
     def _start_modeling_lock_heartbeat(self) -> None:
         # DALTON-HOOK(modeling-lock): renew the short modeling lock lease while running.
@@ -425,6 +1109,10 @@ class WorkflowDriver:
                     # heartbeat lease-loss can cancel immediately.
                     self._start_modeling_lock_heartbeat()
                     ws_root = getattr(self.spec.backend, "workspace_dir", None)
+                    # DALTON-HOOK(subagent-cross-family-reviewer): derive live
+                    # modeling vs model-reviewer model metadata and enabled P1 stages.
+                    reviewer_meta = self._resolve_model_reviewer_meta()
+                    modeling_enabled_stages = self._resolve_modeling_enabled_stages()
                     script_args = bind_script_run_context(
                         self.spec.script_args,
                         run_id=self.wf_task_id,
@@ -435,6 +1123,8 @@ class WorkflowDriver:
                             if isinstance(ws_root, str) and ws_root.strip()
                             else None
                         ),
+                        model_reviewer_meta=reviewer_meta,
+                        modeling_enabled_stages=modeling_enabled_stages,
                     )
                     script_task = asyncio.create_task(
                         run_workflow_script(
@@ -660,6 +1350,17 @@ class WorkflowDriver:
         from src.dalton.workflows.modeling_probe import probe_model_candidate
 
         raw_spec = dict(spec or {})
+        if raw_spec.get("action") == "update_p1":
+            # DALTON-HOOK(subagent-cross-family-reviewer): stamp the actual runtime
+            # writer and reviewer models and injected attachment digests onto update_p1.
+            if self._latest_model_reviewer_meta is not None:
+                live_rm = self._latest_model_reviewer_meta
+                raw_spec["modeling_model"] = live_rm.get("modeling_model")
+                raw_spec["reviewer_model"] = live_rm.get("reviewer_model")
+                raw_spec["review_mode"] = live_rm.get("review_mode")
+                raw_spec["review_note"] = live_rm.get("review_note")
+            if self._latest_review_attached_files:
+                raw_spec["review_attached_files"] = list(self._latest_review_attached_files)
         if raw_spec.get("require_receipt", True) or raw_spec.get("ledger_path"):
             raw_spec["expected_run_id"] = self.wf_task_id
             raw_spec["bound_run_dir"] = self.base_rel
@@ -673,6 +1374,34 @@ class WorkflowDriver:
             raw_spec,
             last_dispatch_error=last_err,
         )
+        # DALTON-HOOK(subagent-cross-family-reviewer): bind the verified candidate SHA
+        # on disk to its actual writer model (including timed-out writers adopted after probe).
+        if (
+            not raw_spec.get("action")
+            and isinstance(result, dict)
+            and result.get("verified")
+            and result.get("readable")
+            and result.get("run_matched")
+        ):
+            probed_sha = str(result.get("model_sha256") or "").strip().lower()
+            if len(probed_sha) == 64:
+                if probed_sha in self._modeling_writer_by_sha:
+                    self._last_modeling_writer_model = self._modeling_writer_by_sha[probed_sha]
+                    self._modeling_writer_model_unknown = False
+                elif probed_sha in self._modeling_writer_unknown_shas:
+                    self._last_modeling_writer_model = None
+                    self._modeling_writer_model_unknown = True
+                elif not result.get("unchanged_prior_pair"):
+                    last_w = self._last_writer_dispatch
+                    last_w_model = str((last_w or {}).get("actual_model") or "").strip() or None
+                    if last_w_model:
+                        self._modeling_writer_by_sha[probed_sha] = last_w_model
+                        self._last_modeling_writer_model = last_w_model
+                        self._modeling_writer_model_unknown = False
+                    else:
+                        self._modeling_writer_unknown_shas.add(probed_sha)
+                        self._last_modeling_writer_model = None
+                        self._modeling_writer_model_unknown = True
         return engine_safe(result)
 
     async def agent(self, prompt: str, opts: dict[str, Any]) -> Any:
@@ -707,6 +1436,49 @@ class WorkflowDriver:
         label = rec["label"] or prompt[:60]
         schema = rec["schema"]
 
+        # DALTON-HOOK(workflow-attach-files): compute review_draft candidate SHA ONCE
+        # and reuse that exact 64-hex digest across attachment injection, reviewer
+        # family selection, journal recording, and terminal verification.
+        review_draft_path = rec.get("review_draft")
+        resolved_review_draft_sha: str | None = None
+        if review_draft_path:
+            draft_path_s = str(review_draft_path)
+            try:
+                resolved_review_draft_sha = (
+                    await digest_paths(self.spec.backend, [draft_path_s])
+                ).get(draft_path_s)
+            except Exception as error:
+                logger.warning(
+                    "[workflow] review draft hash failed",
+                    extra={
+                        "path": draft_path_s,
+                        "label": label,
+                        "error": str(error),
+                    },
+                )
+                resolved_review_draft_sha = None
+        rec["_resolved_review_draft_sha"] = resolved_review_draft_sha
+
+        prompt_body = rec.get("raw_prompt", prompt)
+        attached_files_meta: list[dict[str, Any]] = []
+        attach_paths = rec.get("attach_files") or []
+        if attach_paths:
+            prompt_body, attached_files_meta = await _inject_attached_files(
+                self.spec.backend,
+                list(attach_paths),
+                raw_prompt=prompt_body,
+                schema=schema,
+                caps=self.spec.caps,
+                expected_candidate_sha=resolved_review_draft_sha,
+                require_candidate_sha=bool(review_draft_path),
+            )
+            rec["prompt"] = compose_child_prompt(prompt_body, schema)
+            rec["attached_files"] = attached_files_meta
+            try:
+                check_prompt_cap(rec["prompt"], self.spec.caps)
+            except DispatchValidationError as error:
+                raise WorkflowHostError(str(error)) from error
+
         # DALTON-HOOK(workflow-resume): a dispatch this run is resuming from
         # the previous run's journal never reaches the dispatcher — the cap
         # below counts real children only, so a replayed run keeps its budget.
@@ -715,13 +1487,61 @@ class WorkflowDriver:
         )
         if replay_entry is not None:
             self._last_child_error_by_label.pop(label, None)  # DALTON-HOOK(modeling-error-class)
+            # DALTON-HOOK(subagent-cross-family-reviewer): bind writer model strictly
+            # to verified candidate SHA and ALWAYS recompute family on replay rather
+            # than restoring stale model_reviewer_meta from an earlier run.
+            replayed_res = replay_entry.get("result")
+            replayed_actual = str(replay_entry.get("actual_model") or "").strip() or None
+            if rec["subagent_type"] == "dalton-model-reviewer":
+                replayed_draft_sha = (
+                    resolved_review_draft_sha
+                    or str(replay_entry.get("draft_sha256") or "").strip().lower()
+                    or None
+                )
+                eff_m, is_unk = self._writer_model_for_candidate_sha(replayed_draft_sha)
+                if replayed_actual:
+                    self._latest_model_reviewer_meta = self._compute_reviewer_meta(
+                        None if is_unk else eff_m, replayed_actual
+                    )
+                else:
+                    self._latest_model_reviewer_meta = {
+                        "modeling_model": None if is_unk else eff_m,
+                        "modeling_family": "unknown",
+                        "reviewer_model": None,
+                        "reviewer_family": "unknown",
+                        "review_mode": "same_family_fallback",
+                        "review_note": "未能异族审查（续跑日志缺少实际用模记录，保留未知状态）",
+                    }
+                replayed_att = replay_entry.get("attached_files")
+                if isinstance(replayed_att, list) and replayed_att:
+                    self._latest_review_attached_files = list(replayed_att)
+                elif attached_files_meta:
+                    self._latest_review_attached_files = list(attached_files_meta)
+            elif replay_entry.get("is_modeling_writer") or self._is_modeling_writer_dispatch(
+                rec["subagent_type"], label, replayed_res
+            ):
+                replayed_cand_sha = str(replay_entry.get("candidate_sha256") or "").strip().lower()
+                if len(replayed_cand_sha) != 64 and isinstance(replayed_res, dict):
+                    replayed_cand_sha = str(replayed_res.get("model_sha256") or "").strip().lower()
+                if replayed_actual:
+                    if len(replayed_cand_sha) == 64:
+                        self._modeling_writer_by_sha[replayed_cand_sha] = replayed_actual
+                        self._modeling_writer_unknown_shas.discard(replayed_cand_sha)
+                    self._last_modeling_writer_model = replayed_actual
+                    self._modeling_writer_model_unknown = False
+                else:
+                    if len(replayed_cand_sha) == 64:
+                        self._modeling_writer_unknown_shas.add(replayed_cand_sha)
+                    self._last_modeling_writer_model = None
+                    self._modeling_writer_model_unknown = True
+
             self._emitter.log(
                 f"[resume] 复用派发记录：{label}（产物哈希一致，未重新派发）"
             )
             await self._journal.record_replay(
                 replay_entry, seq=seq, label=label, phase=phase
             )
-            return engine_safe(replay_entry.get("result"))
+            return engine_safe(replayed_res)
 
         # DALTON-HOOK(workflow-journal): the replay lookup above awaits, so
         # the admission-time cap check may be stale by the time it returns —
@@ -735,6 +1555,48 @@ class WorkflowDriver:
         self._dispatched += 1
         self._journal.dispatched = self._dispatched
 
+        # DALTON-HOOK(subagent-cross-family-reviewer): when dispatching
+        # dalton-model-reviewer, pick a verified-available model from a different
+        # family than the ACTUAL model bound to THIS verified candidate SHA.
+        initial_model_override: Any = None
+        eff_modeling_for_review: str | None = None
+        if rec["subagent_type"] == "dalton-model-reviewer":
+            mw_for_rev = getattr(self.spec.dispatcher, "middleware", None)
+            name_for_rev = getattr(mw_for_rev, "model_name_for", None) if mw_for_rev is not None else None
+            bound_writer, writer_unk = self._writer_model_for_candidate_sha(
+                resolved_review_draft_sha
+            )
+            if not writer_unk:
+                eff_modeling_for_review = bound_writer or (
+                    None
+                    if resolved_review_draft_sha
+                    else (
+                        str(name_for_rev("general-purpose") or "").strip()
+                        if callable(name_for_rev)
+                        else ""
+                    )
+                ) or None
+            rec["_eff_modeling_for_review"] = eff_modeling_for_review
+            default_rev_name = (
+                str(name_for_rev("dalton-model-reviewer") or "").strip() if callable(name_for_rev) else ""
+            )
+            if eff_modeling_for_review:
+                from src.dalton.llm.role_policy import family_of
+
+                m_fam = family_of(eff_modeling_for_review)
+                r_fam = family_of(default_rev_name) if default_rev_name else "unknown"
+                if (
+                    not default_rev_name
+                    or default_rev_name == eff_modeling_for_review
+                    or m_fam == "unknown"
+                    or r_fam == "unknown"
+                    or m_fam == r_fam
+                ):
+                    initial_model_override = await self._pick_dynamic_model_reviewer(
+                        eff_modeling_for_review
+                    )
+
+        active_model_override: Any = initial_model_override
         child = await self._dispatch_child(
             seq=seq,
             rec=rec,
@@ -743,7 +1605,80 @@ class WorkflowDriver:
             phase=phase,
             schema=schema,
             check_files=rec["check_files"],
+            model_override=active_model_override,
+            allow_quota_fallback=True,
         )
+        if child.quota_fallback_used and getattr(child.task, "runs_on", None) is not None:
+            active_model_override = child.task.runs_on
+
+        # DALTON-HOOK(subagent-quota-fallback): when a workflow child fails due
+        # to subscription quota cooldown, retry ONCE on the next usable model
+        # from the authorized $0 subscription pool — sharing that single switch
+        # budget with pre-dispatch quota fallback (`child.quota_fallback_used`).
+        if (
+            child.status != "ok"
+            and child.status != "invalid_schema"
+            and not child.partial_artifacts
+            and not child.quota_fallback_used
+            and not self._cap_reached()
+        ):
+            retry_model = await self._pick_subscription_quota_retry_model(
+                rec["subagent_type"], child
+            )
+            if retry_model is not None:
+                self._emitter.log(
+                    f"[quota-retry] 子任务「{label}」遇到订阅额度冷却，改用订阅池模型 {retry_model.name} 重试一次"
+                )
+                self._dispatched += 1
+                self._journal.dispatched = self._dispatched
+                active_model_override = retry_model
+                child = await self._dispatch_child(
+                    seq=self._next_seq(),
+                    rec=rec,
+                    prompt=rec["prompt"],
+                    label=label,
+                    phase=phase,
+                    schema=schema,
+                    check_files=rec["check_files"],
+                    model_override=active_model_override,
+                    allow_quota_fallback=False,
+                )
+                child.quota_fallback_used = True
+
+        # DALTON-HOOK(subagent-cross-family-reviewer): record writer attempts even
+        # on timeout/partial so subsequent disk-verified candidate adoption binds
+        # the actual final writer model to its verified candidate SHA.
+        def _record_child_model_binding(completed: _ChildRun) -> None:
+            if rec["subagent_type"] == "dalton-model-reviewer":
+                if completed.status == "ok" and not completed.partial_artifacts:
+                    actual_rev = completed.actual_model
+                    if eff_modeling_for_review or actual_rev:
+                        self._latest_model_reviewer_meta = self._compute_reviewer_meta(
+                            eff_modeling_for_review, actual_rev
+                        )
+                    self._latest_review_attached_files = list(completed.attached_files or attached_files_meta)
+            elif self._is_modeling_writer_dispatch(rec["subagent_type"], label, completed.parsed):
+                self._last_writer_dispatch = {
+                    "seq": completed.seq,
+                    "label": label,
+                    "actual_model": completed.actual_model,
+                }
+                if completed.status == "ok" and not completed.partial_artifacts:
+                    cand_sha_v = str(rec.get("_last_verified_cand_sha") or "").strip().lower()
+                    if completed.actual_model:
+                        if len(cand_sha_v) == 64:
+                            self._modeling_writer_by_sha[cand_sha_v] = completed.actual_model
+                            self._modeling_writer_unknown_shas.discard(cand_sha_v)
+                        self._last_modeling_writer_model = completed.actual_model
+                        self._modeling_writer_model_unknown = False
+                    else:
+                        if len(cand_sha_v) == 64:
+                            self._modeling_writer_unknown_shas.add(cand_sha_v)
+                        self._last_modeling_writer_model = None
+                        self._modeling_writer_model_unknown = True
+
+        _record_child_model_binding(child)
+
         if schema is None:
             # DALTON-HOOK(workflow-journal): `engine_safe` guards the engine
             # boundary — an empty string in a child's answer would deadlock
@@ -763,7 +1698,7 @@ class WorkflowDriver:
         if self._cap_reached():
             return None
         retry_prompt = compose_child_prompt(
-            prompt, schema, validation_error=child.error
+            prompt_body, schema, validation_error=child.error
         )
         try:
             # The retry is a dispatch like any other, so it clears the same cap
@@ -774,6 +1709,8 @@ class WorkflowDriver:
             raise WorkflowHostError(str(error)) from error
         self._dispatched += 1
         self._journal.dispatched = self._dispatched
+        # Grok R2 #6 fix: keep the already-selected $0 pool model (`active_model_override`)
+        # on schema retry instead of reverting to the cooled-down initial model.
         retry = await self._dispatch_child(
             seq=self._next_seq(),
             rec=rec,
@@ -782,7 +1719,10 @@ class WorkflowDriver:
             phase=phase,
             schema=schema,
             check_files=rec["check_files"],
+            model_override=active_model_override,
+            allow_quota_fallback=not child.quota_fallback_used,
         )
+        _record_child_model_binding(retry)
         # DALTON-HOOK(workflow-journal): the retry inherits the partial gate
         # too — a redispatch whose artifacts are still missing still hands
         # the script null.
@@ -791,6 +1731,71 @@ class WorkflowDriver:
             if retry.schema_valid and not retry.partial_artifacts
             else None
         )
+
+    async def _pick_subscription_quota_retry_model(
+        self,
+        subagent_type: str,
+        failed_child: _ChildRun,
+    ) -> Any:
+        # DALTON-HOOK(subagent-quota-fallback): check if failed_child hit
+        # subscription quota cooldown and pick one usable $0 subscription pool
+        # model to retry with.
+        try:
+            from src.dalton.settings import is_dalton_enabled
+
+            if not is_dalton_enabled():
+                return None
+            from src.dalton.llm.subagent_quota_fallback import (
+                is_quota_fallback_eligible,
+                resolve_subscription_pool_fallback,
+            )
+            from src.dalton.workflows.modeling_probe import classify_workflow_error
+
+            err_text = str(failed_child.error or "")
+            if (
+                classify_workflow_error(failed_child.status, err_text) != "quota_exhausted"
+                or not is_quota_fallback_eligible(None, err_text)
+            ):
+                return None
+
+            mw = getattr(self.spec.dispatcher, "middleware", None)
+            if mw is None:
+                return None
+            raw_user = (self.spec.base_configurable or {}).get("user_id")
+            user_id = str(raw_user).strip() or None if raw_user is not None else None
+            runs_on = getattr(failed_child.task, "runs_on", None) if failed_child.task else None
+            model_name_for = getattr(mw, "model_name_for", None)
+            model_client_for = getattr(mw, "model_client_for", None)
+            failed_name = (
+                str(getattr(runs_on, "name", "") or "")
+                or (model_name_for(subagent_type) if callable(model_name_for) else "")
+            )
+            failed_client = (
+                getattr(runs_on, "client", None)
+                or (model_client_for(subagent_type) if callable(model_client_for) else None)
+            )
+            excluded: list[str] = [failed_name] if failed_name else []
+            default_name = model_name_for(subagent_type) if callable(model_name_for) else ""
+            if default_name and default_name not in excluded:
+                excluded.append(default_name)
+
+            picked, _err = await resolve_subscription_pool_fallback(
+                mw,
+                subagent_type,
+                failed_client=failed_client,
+                failed_model_name=failed_name,
+                quota_msg=err_text,
+                user_id=user_id,
+                excluded_models=excluded,
+            )
+            return picked
+        except Exception as exc:
+            logger.debug(
+                "[workflow] subscription quota retry lookup skipped",
+                subagent_type=subagent_type,
+                error=str(exc),
+            )
+            return None
 
     async def _dispatch_child(
         self,
@@ -802,19 +1807,17 @@ class WorkflowDriver:
         phase: str | None,
         schema: dict[str, Any] | None,
         check_files: bool,
+        model_override: Any = None,  # DALTON-HOOK(subagent-quota-fallback)
+        allow_quota_fallback: bool = True,  # DALTON-HOOK(subagent-quota-fallback)
     ) -> _ChildRun:
         sem = self._sem
         if sem is None:
             raise RuntimeError("workflow driver has not started")
-        # DALTON-HOOK(reviewer-contract): the caller-computed draft hash for a
-        # reviewer dispatch — hashed here from the file, never taken from any
-        # child's word, and stamped onto the journal record so dalton_check_done
-        # can bind the review to the exact draft (prompt review batch 1 round 2
-        # #1). Computed BEFORE the dispatch: the digest is of the draft as it
-        # stood when the reviewer was sent; a file that cannot be read records
-        # None and the closing check fails closed on the missing binding.
-        review_draft_sha: str | None = None
-        if rec.get("review_draft"):
+        # DALTON-HOOK(reviewer-contract): reuse the SINGLE caller-computed draft
+        # SHA computed in agent() ahead of attachment injection so injection,
+        # journal, ledger, and verify-done all bind to the exact same candidate SHA.
+        review_draft_sha: str | None = rec.get("_resolved_review_draft_sha")
+        if review_draft_sha is None and "_resolved_review_draft_sha" not in rec and rec.get("review_draft"):
             draft_path = str(rec["review_draft"])
             try:
                 digests = await digest_paths(self.spec.backend, [draft_path])
@@ -834,6 +1837,7 @@ class WorkflowDriver:
             phase=phase,
             subagent_type=rec["subagent_type"],
             started_at=time.time(),
+            attached_files=list(rec.get("attached_files") or ()),  # DALTON-HOOK(workflow-attach-files)
         )
         # DALTON-HOOK(workflow-journal): the pending record lands BEFORE the
         # dispatch — a worker dying mid-child leaves an un-replayable marker
@@ -842,8 +1846,15 @@ class WorkflowDriver:
             {
                 "seq": seq,
                 "label": label,
+                "subagent_type": rec["subagent_type"],
                 "phase": phase,
                 "prompt_sha256": self._journal.prompt_hash(rec["prompt"]),
+                # DALTON-HOOK(workflow-attach-files): persist attachment digests in journal.
+                **(
+                    {"attached_files": list(run.attached_files)}
+                    if run.attached_files
+                    else {}
+                ),
                 "status": "pending",
                 "recorded_at": time.time(),
             }
@@ -858,22 +1869,44 @@ class WorkflowDriver:
                 # Children carry the LAUNCHING turn's run stamp — the same
                 # stamp a Task-tool subagent of that turn would get — so the
                 # standard turn collector claims, drains, and bills them.
-                run.task = await self.spec.dispatcher.dispatch(
-                    subagent_type=rec["subagent_type"],
-                    description=label,
-                    prompt=prompt,
-                    run_id=self.spec.run_task.spawned_run_id,
-                    owner_task_id=self.wf_task_id,
-                    base_configurable=self.spec.base_configurable,
-                    time_limit=self._child_time_limit(),
+                import inspect as _inspect
+
+                _disp_kwargs: dict[str, Any] = {
+                    "subagent_type": rec["subagent_type"],
+                    "description": label,
+                    "prompt": prompt,
+                    "run_id": self.spec.run_task.spawned_run_id,
+                    "owner_task_id": self.wf_task_id,
+                    "base_configurable": self.spec.base_configurable,
+                    "time_limit": self._child_time_limit(),
+                }
+                if self.spec.run_task.task_run_id:
                     # DALTON-HOOK(budget): link workflow child runs to this
                     # driver's task_run_id in subagent_runs.replay_facts.
-                    **(
-                        {"workflow_driver_run_id": self.spec.run_task.task_run_id}
-                        if self.spec.run_task.task_run_id
-                        else {}
-                    ),
+                    _disp_kwargs["workflow_driver_run_id"] = self.spec.run_task.task_run_id
+                try:
+                    _disp_params = _inspect.signature(self.spec.dispatcher.dispatch).parameters
+                    _has_varkw = any(
+                        p.kind == _inspect.Parameter.VAR_KEYWORD
+                        for p in _disp_params.values()
+                    )
+                except (TypeError, ValueError):
+                    _disp_params = {}
+                    _has_varkw = False
+                # DALTON-HOOK(subagent-quota-fallback): enforce $0 subscription-pool-only
+                # fallback and single-switch budget on workflow children.
+                if model_override is not None and (_has_varkw or "model_override" in _disp_params):
+                    _disp_kwargs["model_override"] = model_override
+                if _has_varkw or "subscription_pool_only" in _disp_params:
+                    _disp_kwargs["subscription_pool_only"] = True
+                if _has_varkw or "allow_quota_fallback" in _disp_params:
+                    _disp_kwargs["allow_quota_fallback"] = allow_quota_fallback
+
+                run.task = await self.spec.dispatcher.dispatch(**_disp_kwargs)
+                run.quota_fallback_used = bool(
+                    getattr(run.task, "quota_fallback_used", False)
                 )
+                run.actual_model = self._actual_child_model(rec["subagent_type"], run.task)
                 await self._emitter.emit(
                     "child_started",
                     seq=seq,
@@ -999,6 +2032,7 @@ class WorkflowDriver:
                 {
                     "seq": seq,
                     "label": label,
+                    "subagent_type": rec["subagent_type"],
                     "phase": phase,
                     "prompt_sha256": self._journal.prompt_hash(rec["prompt"]),
                     "status": "partial",
@@ -1008,6 +2042,12 @@ class WorkflowDriver:
                     # DALTON-HOOK(reviewer-contract): caller-computed binding.
                     "draft_sha256": review_draft_sha,
                     "review_draft": rec.get("review_draft"),
+                    # DALTON-HOOK(workflow-attach-files): persist attachment digests in journal.
+                    **(
+                        {"attached_files": list(run.attached_files)}
+                        if run.attached_files
+                        else {}
+                    ),
                     "missing_artifacts": list(run.partial_artifacts),
                     "error": run.error,
                     "replayable": False,
@@ -1018,16 +2058,44 @@ class WorkflowDriver:
             result_value = run.parsed if schema is not None else run.content
             result_value = engine_safe(result_value)
             records = await artifact_records(self.spec.backend, result_value)
+            is_writer_disp = self._is_modeling_writer_dispatch(
+                rec["subagent_type"], label, result_value
+            )
+            verified_cand_sha: str | None = None
+            if is_writer_disp and isinstance(result_value, dict):
+                cand_rel = str(
+                    result_value.get("candidate_path") or result_value.get("model_path") or ""
+                ).strip()
+                if cand_rel and records:
+                    for art_rec in records:
+                        if isinstance(art_rec, dict) and str(art_rec.get("path") or "").strip() == cand_rel:
+                            verified_cand_sha = str(art_rec.get("sha256") or "").strip() or None
+                            break
+                if not verified_cand_sha:
+                    verified_cand_sha = str(result_value.get("model_sha256") or "").strip() or None
+            rec["_last_verified_cand_sha"] = verified_cand_sha
+            rev_meta_journal: dict[str, Any] | None = None
+            if rec["subagent_type"] == "dalton-model-reviewer":
+                eff_mod_rev = rec.get("_eff_modeling_for_review")
+                if eff_mod_rev or run.actual_model:
+                    rev_meta_journal = self._compute_reviewer_meta(eff_mod_rev, run.actual_model)
             await self._journal.append(
                 {
                     "seq": seq,
                     "label": label,
+                    "subagent_type": rec["subagent_type"],
                     "phase": phase,
                     "prompt_sha256": self._journal.prompt_hash(rec["prompt"]),
                     "status": "ok",
                     "result": result_value,
                     "result_kind": "parsed" if schema is not None else "text",
                     "artifacts": records or [],
+                    # DALTON-HOOK(subagent-cross-family-reviewer): persist actual model
+                    # & reviewer metadata with verified candidate hash so resume never loses them.
+                    **({"actual_model": run.actual_model} if run.actual_model else {}),
+                    **({"is_modeling_writer": True} if is_writer_disp else {}),
+                    **({"candidate_sha256": verified_cand_sha} if verified_cand_sha else {}),
+                    **({"model_reviewer_meta": rev_meta_journal} if rev_meta_journal else {}),
                     # DALTON-HOOK(reviewer-contract): caller-computed binding
                     # of a reviewer dispatch to the draft it reviewed. A
                     # reviewDraft whose hash could not be computed is never
@@ -1035,18 +2103,38 @@ class WorkflowDriver:
                     # the draft that is actually there (round 3 #5).
                     "draft_sha256": review_draft_sha,
                     "review_draft": rec.get("review_draft"),
+                    # DALTON-HOOK(workflow-attach-files): persist attachment digests in journal.
+                    **(
+                        {"attached_files": list(run.attached_files)}
+                        if run.attached_files
+                        else {}
+                    ),
                     "replayable": records is not None
                     and not (rec.get("review_draft") and review_draft_sha is None),
                     "recorded_at": time.time(),
                 }
             )
         else:
+            is_writer_non_ok = self._is_modeling_writer_dispatch(
+                rec["subagent_type"], label, None
+            )
             await self._journal.append(
                 {
                     "seq": seq,
                     "label": label,
+                    "subagent_type": rec["subagent_type"],
                     "phase": phase,
                     "prompt_sha256": self._journal.prompt_hash(rec["prompt"]),
+                    # DALTON-HOOK(subagent-cross-family-reviewer): record actual model
+                    # even on timeout/error so timed-out writer provenance is preserved.
+                    **({"actual_model": run.actual_model} if run.actual_model else {}),
+                    **({"is_modeling_writer": True} if is_writer_non_ok else {}),
+                    # DALTON-HOOK(workflow-attach-files): persist attachment digests in journal.
+                    **(
+                        {"attached_files": list(run.attached_files)}
+                        if run.attached_files
+                        else {}
+                    ),
                     "status": run.status,
                     "error": run.to_record()["error"],
                     "recorded_at": time.time(),

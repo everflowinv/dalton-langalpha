@@ -1611,15 +1611,19 @@ class TestRound2Fixes:
         await release_subagent_slot(t2)
 
     @pytest.mark.asyncio
-    async def test_workflow_child_queued_heartbeat_propagates_to_parent_workflow_task(
+    async def test_workflow_child_queued_settles_archives_and_bills_under_orphan_collector(
         self,
         monkeypatch: pytest.MonkeyPatch,
         fast_polling: ControllableClock,
     ) -> None:
-        """Fix 2: While a workflow child is queued, polling calls registry.note_alive(task)
-        without pre-writing task.alive_at, so the parent workflow task's alive_at is updated.
-        """
-        import time as _time
+        """#919 replaced note_alive/alive_at idle timeouts with writer-clock
+        waiting: a workflow child queued for a slot waits until the slot opens,
+        and once both child and parent settle, the orphan collector archives
+        their events and bills their usage."""
+        from ptc_agent.agent.middleware.background_subagent import tail_drain
+        from src.server.services.background_registry_store import BackgroundRegistryStore
+        from src.server.services.report_back import subagent as report_back_subagent
+        from src.server.services.runs import subagent_archive, subagent_collection
 
         cache, _ = make_fake_cache()
         monkeypatch.setattr(subagent_slots, "get_cache_client", lambda: cache)
@@ -1628,6 +1632,8 @@ class TestRound2Fixes:
             "get_subagent_limits",
             lambda: SubagentLimits(max_running_per_thread=1, max_running_global=24),
         )
+        monkeypatch.setattr(tail_drain, "longest_writer_clock", lambda: 5.0)
+        monkeypatch.setattr(tail_drain, "STOP_UNWIND_S", 1.0)
 
         mw = FakeMiddleware(thread_id="thread-wf-hb")
         holder = await mw.registry.register(
@@ -1656,23 +1662,123 @@ class TestRound2Fixes:
         )
         assert child_lease is not None and child_lease.is_queued
 
-        # Backdate alive_at by 10s (> 5s _ALIVE_STAMP_INTERVAL_S) on both child and parent
-        stale_ts = _time.time() - 10.0
-        parent_wf.alive_at = stale_ts
-        child.alive_at = stale_ts
+        response_id = "resp-wf-queued-1"
+        parent_wf.collector_response_id = response_id
+        parent_wf.task_run_id = "tr-wf-parent"
+        parent_wf.sse_drain_complete.set()
+        child.task_run_id = "tr-wf-child"
+        child.sse_drain_complete.set()
 
-        wait_task = asyncio.create_task(
-            subagent_slots.wait_for_subagent_slot(child, registry=mw.registry)
+        async def _run_child() -> dict[str, Any]:
+            try:
+                await subagent_slots.wait_for_subagent_slot(child, registry=mw.registry)
+                child.captured_event_count = 1
+                child.per_call_records = [{"model": "test-model", "input_tokens": 12}]
+                return {"success": True, "result": "child-done"}
+            finally:
+                await release_subagent_slot(child)
+
+        async def _run_parent() -> dict[str, Any]:
+            await child.asyncio_task  # type: ignore[misc]
+            parent_wf.captured_event_count = 1
+            parent_wf.per_call_records = [{"model": "test-model", "input_tokens": 8}]
+            return {"success": True, "result": "parent-done"}
+
+        child.asyncio_task = asyncio.create_task(_run_child())
+        parent_wf.asyncio_task = asyncio.create_task(_run_parent())
+
+        store = BackgroundRegistryStore()
+        store._registries["thread-wf-hb"] = mw.registry
+        monkeypatch.setattr(BackgroundRegistryStore, "get_instance", classmethod(lambda cls: store))
+        monkeypatch.setattr(subagent_collection, "get_cache_client", lambda: cache)
+
+        archived_batches: list[list[dict[str, Any]]] = []
+        billed_task_ids: list[str] = []
+
+        async def _fake_replay_into(buf: Any, task: Any) -> None:
+            buf.unwritten.append({"event": "subagent_done", "task_id": task.task_id})
+
+        async def _fake_persist_collected(
+            events: list[dict[str, Any]],
+            resp_id: str,
+            thread_id: str,
+            workspace_id: str,
+            *,
+            sandbox: Any = None,
+        ) -> bool:
+            archived_batches.append(list(events))
+            return True
+
+        async def _fake_persist_usage(
+            resp_id: str,
+            tasks: list[Any],
+            thread_id: str,
+            workspace_id: str,
+            recorded_as: str,
+            *,
+            is_byok: bool = False,
+        ) -> None:
+            for t in tasks:
+                if t.per_call_records and t.task_id not in billed_task_ids:
+                    billed_task_ids.append(t.task_id)
+
+        monkeypatch.setattr(subagent_collection, "_replay_into", _fake_replay_into)
+        monkeypatch.setattr(
+            subagent_archive,
+            "persist_collected_events",
+            create_autospec(
+                subagent_archive.persist_collected_events,
+                side_effect=_fake_persist_collected,
+            ),
+        )
+        monkeypatch.setattr(
+            subagent_collection,
+            "persist_subagent_usage",
+            create_autospec(
+                subagent_collection.persist_subagent_usage,
+                side_effect=_fake_persist_usage,
+            ),
+        )
+        monkeypatch.setattr(
+            subagent_collection,
+            "delete_task_keys_if_owned",
+            create_autospec(
+                subagent_collection.delete_task_keys_if_owned,
+                return_value=None,
+            ),
+        )
+        monkeypatch.setattr(
+            report_back_subagent,
+            "publish_cleared_wake_if_no_open_job",
+            create_autospec(
+                report_back_subagent.publish_cleared_wake_if_no_open_job,
+                return_value=None,
+            ),
+        )
+
+        collector_task = asyncio.create_task(
+            subagent_collection.collect_orphaned_subagent_results(
+                thread_id="thread-wf-hb",
+                response_id=response_id,
+                unwritten=[],
+                tasks=[parent_wf],
+                workspace_id="ws-wf",
+                recorded_as="user-wf",
+            )
         )
         await asyncio.sleep(0.04)
-
-        # Both child.alive_at and parent_wf.alive_at must have been refreshed while queued
-        assert child.alive_at > stale_ts + 5.0
-        assert parent_wf.alive_at > stale_ts + 5.0
+        # Still queued without requiring note_alive / alive_at.
+        assert child_lease.is_queued
+        assert not hasattr(mw.registry, "note_alive")
+        assert not hasattr(parent_wf, "alive_at")
 
         await release_subagent_slot(holder)
-        await asyncio.wait_for(wait_task, timeout=1.0)
-        await release_subagent_slot(child)
+        await asyncio.wait_for(collector_task, timeout=2.0)
+
+        assert child.completed and parent_wf.completed
+        archived_ids = {ev["task_id"] for batch in archived_batches for ev in batch}
+        assert {parent_wf.task_id, child.task_id} == archived_ids
+        assert {parent_wf.task_id, child.task_id} == set(billed_task_ids)
 
     @pytest.mark.asyncio
     async def test_cancel_or_lost_response_during_initial_acquire_leaves_no_residual_members(

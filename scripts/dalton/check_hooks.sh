@@ -299,9 +299,6 @@ ALLOWED_HOOKS=(
   # ffprobe the ASR pipeline probes recording duration with
   # (Dockerfile.sandbox).
   "sandbox-ffprobe"
-  # The sandbox image installs edgartools for the dalton-13f-tracker skill,
-  # pinned to uv.lock (Dockerfile.sandbox, _defaults.py, test_dependency_pins.py).
-  "sandbox-edgartools"
   # P6b: scrapling's browser/stealth tiers delegate to the dedicated crawl
   # service container (docker-compose.dalton.yml `crawler`,
   # src/dalton/crawl_service/) when crawler.browser_service_url is set — the
@@ -626,6 +623,19 @@ ALLOWED_HOOKS=(
   # (success, failure, timeout) across mcp_client_runtime, ProvenanceMiddleware, trace.py,
   # and command settle separately from data-map probes.
   "public-stdio-metrics"
+  # Backend image rebuild speedup (lane 126 r7): classic-builder-compatible pnpm/uv/browser
+  # layers without BuildKit cache mounts, optional DALTON_PYPI_MIRROR (empty by default =
+  # upstream PyPI; when set, installs only hash-verified platform wheels from the mirror with
+  # --require-hashes --only-binary :all: and finishes sdist/local editable packages from official
+  # PyPI), bounded retries for browser downloads, and .dockerignore exclusions for var/ and
+  # web/releases/.
+  "backend-build-speed"
+  # Modeling v2 P1a: read-only workflow attachment injection (attachFiles),
+  # zero-tool model reviewer compilation (tools: []), and dynamic cross-family
+  # model selection based on the actual modeling subagent effective model.
+  "workflow-attach-files"
+  "toolless-reviewer"
+  "subagent-cross-family-reviewer"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

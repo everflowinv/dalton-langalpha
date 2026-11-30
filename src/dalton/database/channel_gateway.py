@@ -11665,13 +11665,16 @@ async def authorize_and_claim_delivery(
                         }
 
                 # Guard final text fallback (`fallback:<run_id>`) when an `unknown` current-turn text delivery exists (§1.3.3).
-                # Independent DM deliverable keys (`deliverables:` / `deliverables-links:`) deduplicate via `prior_run_files`
-                # and are excluded from body-text deduplication.
+                # Independent DM deliverable keys (`deliverables:` / `deliverables-links:`) and standalone model-fallback
+                # notices (`notice:model_fallback:`) are excluded from body-text accounting and deduplication.
                 is_deliverables_key = cleaned_key.startswith(
                     ("deliverables:", "deliverables-links:")
                 )
+                is_non_body_key = is_deliverables_key or cleaned_key.startswith(
+                    "notice:model_fallback:"
+                )
                 effective_has_non_empty_text = (
-                    False if is_deliverables_key else bool(has_non_empty_text)
+                    False if is_non_body_key else bool(has_non_empty_text)
                 )
                 if (
                     cleaned_key.startswith("fallback:")
@@ -14705,7 +14708,9 @@ async def _update_delivery_progress_once(
                 will_increment_sent_count = bool(
                     bool(row.get("is_current"))
                     and bool(row.get("has_non_empty_text"))
-                    and not cleaned_key.startswith(("deliverables:", "deliverables-links:"))
+                    and not cleaned_key.startswith(
+                        ("deliverables:", "deliverables-links:", "notice:model_fallback:")
+                    )
                     and new_status in ("sent", "partial")
                     and prev_status not in ("sent", "partial")
                     and run_id_val
@@ -16952,9 +16957,46 @@ async def _update_inbound_progress_once(
                                         if merged_entry_imgs:
                                             item_entry["captured_images"] = merged_entry_imgs
 
+                channel_fallback_notice: str | None = None
+                channel_fallback_model: str | None = None
+                if effective_run_id:
+                    norm_fb_rid = normalize_uuid(effective_run_id)
+                    if norm_fb_rid:
+                        try:
+                            await cur.execute(
+                                """
+                                SELECT metadata -> 'subscription_fallback' AS subscription_fallback
+                                FROM conversation_responses
+                                WHERE conversation_response_id = %s::uuid
+                                """,
+                                (norm_fb_rid,),
+                            )
+                            fb_row = await cur.fetchone()
+                            fb_meta = (
+                                fb_row.get("subscription_fallback")
+                                if isinstance(fb_row, dict)
+                                else None
+                            )
+                            if (
+                                isinstance(fb_meta, dict)
+                                and fb_meta.get("scope") == "channel_chat"
+                                and isinstance(fb_meta.get("notice"), str)
+                                and fb_meta["notice"].strip()
+                            ):
+                                channel_fallback_notice = fb_meta["notice"].strip()
+                                raw_fb_model = fb_meta.get("fallback_model")
+                                if isinstance(raw_fb_model, str) and raw_fb_model.strip():
+                                    channel_fallback_model = raw_fb_model.strip()
+                        except Exception:
+                            logger.debug(
+                                "Could not read channel subscription_fallback notice for run_id=%s",
+                                effective_run_id,
+                                exc_info=True,
+                            )
+
                 from src.dalton.settings import is_strict_deliverable_text_enabled
 
-                return {
+                progress_result: dict[str, Any] = {
                     "ok": True,
                     "run_id": effective_run_id,
                     "has_in_flight_current_text": has_in_flight,
@@ -16971,6 +17013,11 @@ async def _update_inbound_progress_once(
                     "session_is_current_for_interrupt": session_is_current_for_interrupt,
                     "strict_deliverable_text_enabled": is_strict_deliverable_text_enabled(),
                 }
+                if channel_fallback_notice:
+                    progress_result["channel_fallback_notice"] = channel_fallback_notice
+                    if channel_fallback_model:
+                        progress_result["channel_fallback_model"] = channel_fallback_model
+                return progress_result
 
 
 async def reconcile_steer(
@@ -19523,4 +19570,30 @@ async def get_execution_agent_send_delivery_status(
         "has_delivered_files_only": has_delivered_files and not has_delivered_text,
         "delivered_text_delivery_keys": delivered_text_keys,
     }
+
+
+async def get_channel_delivery_status(
+    delivery_key: str,
+    *,
+    conn: Any = None,
+) -> str | None:
+    """Return the persisted status of ``delivery_key`` from ``dalton_channel_deliveries``, or None."""
+    cleaned_key = str(delivery_key or "").strip()
+    if not cleaned_key:
+        return None
+    async with get_db_connection(conn) as owned_conn:
+        async with owned_conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT status
+                FROM dalton_channel_deliveries
+                WHERE delivery_key = %s
+                """,
+                (cleaned_key,),
+            )
+            row = await cur.fetchone()
+    if not row:
+        return None
+    status = str(row.get("status") or "").strip().lower()
+    return status or None
 

@@ -485,6 +485,7 @@ export function createMockBackend(): MockBackend {
       if (
         lastUpdate?.status === "sent" &&
         (req.delivery_key.startsWith("notice:partial:") ||
+          req.delivery_key.startsWith("notice:model_fallback:") ||
           req.delivery_key.endsWith(":command") ||
           req.delivery_key.endsWith(":merged_forward_unsupported") ||
           (req.delivery_key.startsWith("fallback:") &&

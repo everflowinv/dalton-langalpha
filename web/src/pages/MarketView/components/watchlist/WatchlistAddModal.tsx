@@ -36,10 +36,15 @@ export function WatchlistAddModal({
 
   if (!open) return null;
 
-  const parsedTickers = tickersInput
-    .split(/[\s,，;；]+/)
-    .map((s) => s.trim().toUpperCase())
-    .filter(Boolean);
+  const parsedTickers = Array.from(
+    new Set(
+      tickersInput
+        .split(/[\r\n\s,，;；\t]+/)
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean),
+    ),
+  );
+  const isBatchInput = /[\r\n]/.test(tickersInput) || parsedTickers.length > 1;
 
   const resetAndClose = () => {
     setTickersInput('');
@@ -64,11 +69,11 @@ export function WatchlistAddModal({
         setErrorMsg(prev.precheck_error || t('marketView:watchlist.errors.previewFailed'));
         return;
       }
-      if (prev.requires_confirmation) {
+      if (prev.requires_confirmation || isBatchInput) {
         setPreview(prev);
         return;
       }
-      // Exempt add (<=5 net-new tickers, no pause override): submit raw request without snapshot_id
+      // Exempt single-ticker add: submit raw request without snapshot_id
       await mutateWatchlist({
         action: 'add',
         tickers: prev.target_tickers.length > 0 ? prev.target_tickers : parsedTickers,
@@ -95,10 +100,18 @@ export function WatchlistAddModal({
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      await mutateWatchlist({
-        action: 'add',
-        snapshot_id: preview.snapshot_id ?? undefined,
-      });
+      const payload =
+        preview.requires_confirmation && preview.snapshot_id
+          ? {
+              action: 'add' as const,
+              snapshot_id: preview.snapshot_id,
+            }
+          : {
+              action: 'add' as const,
+              tickers: preview.target_tickers.length > 0 ? preview.target_tickers : parsedTickers,
+              tier,
+            };
+      await mutateWatchlist(payload);
       onSuccess();
       resetAndClose();
     } catch (err) {
@@ -150,15 +163,27 @@ export function WatchlistAddModal({
         {!preview ? (
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
-              <label className="block text-xs font-medium mb-1.5" style={{ color: 'var(--color-text-secondary)' }}>
+              <label
+                htmlFor="watchlist-add-tickers-input"
+                className="block text-xs font-medium mb-1.5"
+                style={{ color: 'var(--color-text-secondary)' }}
+              >
                 {t('marketView:watchlist.addModal.tickersLabel')}
               </label>
-              <input
-                type="text"
+              <textarea
+                id="watchlist-add-tickers-input"
+                data-testid="watchlist-add-tickers-textarea"
+                rows={4}
                 value={tickersInput}
                 onChange={(e) => setTickersInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && parsedTickers.length > 0 && !submitting) {
+                    e.preventDefault();
+                    e.currentTarget.form?.requestSubmit();
+                  }
+                }}
                 placeholder={t('marketView:watchlist.addModal.tickersPlaceholder')}
-                className="w-full px-3 py-2 text-sm rounded-md border focus:outline-none"
+                className="w-full px-3 py-2 text-sm font-mono rounded-md border resize-y min-h-[88px] focus:outline-none"
                 style={{
                   backgroundColor: 'var(--color-bg-input)',
                   borderColor: 'var(--color-border-muted)',
@@ -166,6 +191,17 @@ export function WatchlistAddModal({
                 }}
                 autoFocus
               />
+              {parsedTickers.length > 0 && (
+                <div
+                  data-testid="watchlist-add-parsed-count"
+                  className="mt-1 text-[11px] truncate"
+                  style={{ color: 'var(--color-text-tertiary)' }}
+                >
+                  {t('marketView:watchlist.addModal.parsedCount', { count: parsedTickers.length })}
+                  {' · '}
+                  <span className="font-mono">{parsedTickers.slice(0, 8).join(', ')}{parsedTickers.length > 8 ? '…' : ''}</span>
+                </div>
+              )}
             </div>
 
             <div>
@@ -227,10 +263,23 @@ export function WatchlistAddModal({
             <div className="text-sm font-medium" style={{ color: 'var(--color-text-primary)' }}>
               {preview.card_title || t('marketView:watchlist.confirmModal.title')}
             </div>
-            {preview.card_description && (
-              <p className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
-                {preview.card_description}
-              </p>
+            <p className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+              {preview.card_description ||
+                t('marketView:watchlist.addModal.batchPreviewSummary', {
+                  count: preview.target_tickers.length || parsedTickers.length,
+                  tier: t(TIER_KEY_MAP[tier]),
+                })}
+            </p>
+            {preview.not_found && preview.not_found.length > 0 && (
+              <div
+                data-testid="watchlist-add-preview-not-found"
+                className="text-xs"
+                style={{ color: 'var(--color-warning)' }}
+              >
+                {t('marketView:watchlist.addModal.notFoundTickers', {
+                  tickers: preview.not_found.join(', '),
+                })}
+              </div>
             )}
             <div className="rounded-md border p-2.5 space-y-1.5 max-h-48 overflow-y-auto" style={{ borderColor: 'var(--color-border-muted)' }}>
               {preview.affected_tickers.map((item) => (

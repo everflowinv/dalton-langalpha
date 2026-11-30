@@ -36,6 +36,7 @@ os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
@@ -266,6 +267,28 @@ _dalton_chat_upload_cleanup_task: asyncio.Task | None = None
 _dalton_team_catalog_follow_task: asyncio.Task | None = None
 # DALTON-HOOK(watchlist): hold strong reference to one-shot startup outbox reconcile scan
 _dalton_watchlist_reconcile_startup_task: asyncio.Task | None = None
+
+
+# DALTON-HOOK(standalone-core): boot deployment credentials and unconditionally normalize
+# SEC_USER_AGENT + EDGAR_IDENTITY (precedence, whitespace and ${...} placeholder cleanup)
+# before load_from_files expands MCP configs, covering snapshot-read fallback to env vars.
+async def _boot_credentials_and_normalize_sec_identity():
+    from src.dalton.deployment_credentials.hooks import sync_sec_identity_env
+    from src.data_client.edgar_access import edgar_identity
+    from src.server.services import setup_settings
+
+    config_reading = await setup_settings.boot()
+    before = (os.environ.get("SEC_USER_AGENT"), os.environ.get("EDGAR_IDENTITY"))
+    sync_sec_identity_env()
+    identity = edgar_identity()
+    raw_sec = (os.environ.get("SEC_USER_AGENT") or "").strip()
+    if raw_sec.startswith("${") and raw_sec.endswith("}"):
+        os.environ["SEC_USER_AGENT"] = identity
+    if before != (os.environ.get("SEC_USER_AGENT"), os.environ.get("EDGAR_IDENTITY")):
+        from ptc_agent.config.file_utils import clear_config_cache
+
+        clear_config_cache()
+    return config_reading
 
 
 async def _close_db_pools() -> None:
@@ -542,7 +565,9 @@ async def _lifespan(app: FastAPI):
     # environment value, so they have to be there before config is loaded.
     from src.server.services import setup_settings
 
-    config_reading = await setup_settings.boot()
+    # DALTON-HOOK(standalone-core): boot credentials and unconditionally normalize
+    # EDGAR_IDENTITY before load_from_files expands plugins/langalpha_market_data/mcp.json.
+    config_reading = await _boot_credentials_and_normalize_sec_identity()
 
     # Initialize PTC Agent configuration and session service
     try:
@@ -1905,18 +1930,40 @@ async def _sandbox_failure_handler(request: Request, exc: Exception) -> JSONResp
     )
 
 
+# The most of one refused text a 422 quotes back.
+_QUOTED_BACK_CHARS = 2000
+
+
+def _quoted_back(value: Any) -> Any:
+    """What a 422 says of a refused request, each long text in it cut short."""
+    if isinstance(value, bytes):
+        # Read as text here: the encoder decodes bytes strictly, so a cut that
+        # splits a character, or a body that is no UTF-8, would end as a 500.
+        return value[:_QUOTED_BACK_CHARS].decode(errors="replace")
+    if isinstance(value, str) and len(value) > _QUOTED_BACK_CHARS:
+        return value[:_QUOTED_BACK_CHARS]
+    if isinstance(value, dict):
+        return {k: _quoted_back(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_quoted_back(v) for v in value]
+    return value
+
+
 async def _request_validation_handler(
     request: Request, exc: RequestValidationError
 ) -> JSONResponse:
-    """FastAPI's own 422, with any non-finite number it quotes back as null.
+    """FastAPI's own 422, with any non-finite number it quotes back as null
+    and any long text it quotes back cut short.
 
     A body is read by Python's JSON, which takes a raw ``NaN`` or
     ``Infinity``, and an error that quotes the value it refused cannot be
-    written as JSON with one in it: the 422 would end as a 500."""
-    return JSONResponse(
-        status_code=422,
-        content={"detail": drop_non_finite(jsonable_encoder(exc.errors()))},
-    )
+    written as JSON with one in it: the 422 would end as a 500. A body may
+    also carry megabytes in one field (a picture as base64), and an error
+    quotes the field it refused, or the whole body: sent back whole, a
+    refused request would cost its size again to answer."""
+    # Cut before it is encoded: a body that is no JSON is quoted as its bytes.
+    detail = jsonable_encoder(_quoted_back(exc.errors()))
+    return JSONResponse(status_code=422, content={"detail": drop_non_finite(detail)})
 
 
 async def _policy_denied_handler(request: Request, exc: PolicyDenied):

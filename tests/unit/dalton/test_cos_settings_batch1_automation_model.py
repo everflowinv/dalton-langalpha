@@ -850,10 +850,13 @@ async def test_first_turn_resolve_ptc_turn_llm_config_ignores_owner_shadowed_cus
         "read_user_subagents",
         create_autospec(llm_config_mod.read_user_subagents, return_value=([], {}, {})),
     )
+    from ptc_agent.agent.subagents.merge import ResolvedSubagents
+
+    empty_roster = ResolvedSubagents(definitions={}, enabled=())
     monkeypatch.setattr(
         llm_config_mod,
         "resolve_user_subagents",
-        create_autospec(llm_config_mod.resolve_user_subagents, return_value={}),
+        create_autospec(llm_config_mod.resolve_user_subagents, return_value=empty_roster),
     )
     monkeypatch.setattr(
         llm_config_mod,
@@ -899,7 +902,7 @@ async def test_first_turn_resolve_ptc_turn_llm_config_ignores_owner_shadowed_cus
             self.claude_code_pins = None
             self.search_api = "none"
             self.search_depth = "basic"
-            self.subagents = SimpleNamespace(resolved={})
+            self.subagents = SimpleNamespace(resolved=empty_roster)
 
         def model_copy(self, deep: bool = True) -> "_FakeBaseConfig":
             return _FakeBaseConfig()

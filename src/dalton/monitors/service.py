@@ -90,10 +90,9 @@ from src.server.preview_proxy.artifacts import (
     _content_type,
     _etag_matches,
     _headers,
-    _is_html,
     _valid_path,
 )
-from src.server.preview_proxy.page_bridge import bridge_for, with_bridge
+from src.server.preview_proxy.page_bridge import bridge_for, is_html as _is_html, with_bridge
 from src.server.services.artifacts import snapshot as artifact_snapshot
 from src.server.services.artifacts.manifest import REASON_LOADED
 from src.server.services.artifacts.reader import ReadMode, Reader

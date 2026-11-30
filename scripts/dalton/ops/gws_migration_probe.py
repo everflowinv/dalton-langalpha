@@ -24,10 +24,13 @@ Subcommands:
     explicit HTTP 404/410 on ``get_event`` plus complete paginated ``list_events``
     read-back; and exits non-zero with sanitized ``recovery_info`` whenever any step is
     uncertain.
-  - ``drain``: polls PostgreSQL ``automation_executions`` (and host prepare locks
+  - ``drain``: polls PostgreSQL ``automation_executions`` (waiting on all unsettled
+    ``pending``, ``waiting``, and ``running`` executions, plus host prepare locks
     ``locks/prepare_<period>.lock`` + ``locks/execution_<id>.lock`` +
     ``state/research-images/worker.lock`` for ``--target mail``) until idle, exiting 2
     on timeout and 1 if lock files or host config cannot be read.
+  - ``mail-shadow-streak``: accounts consecutive green market-digest shadow shifts
+    against live cron schedules and execution terminal states.
 
 Never prints or logs OAuth tokens, refresh tokens, client secrets, raw full calendar IDs,
 or full event contents.
@@ -45,6 +48,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import time
@@ -63,6 +67,7 @@ BRIDGE_LEGACY_GWS_PATH = "/internal/tracker-calendar/legacy-gws"
 DRAIN_TIMEOUT_EXIT_CODE = 2
 READONLY_SKIP_REASON = "跳过：只读核验不执行写入往返（请显式运行 prod-write-roundtrip）"
 _ET = ZoneInfo("America/New_York")
+_UNSETTLED_EXECUTION_STATUSES: tuple[str, ...] = ("pending", "waiting", "running")
 
 # UTC query window span for B1: 399 days in UTC is strictly <= TRACKER_GCAL_MAX_WINDOW (400d)
 # across every EST/EDT DST transition and strictly > 366d so it always spans both EST and EDT.
@@ -104,6 +109,13 @@ def _make_check(
 
 class MailLockCheckError(RuntimeError):
     """Raised when mail prepare config, host service config, or lock files cannot be read or validated."""
+
+
+class DeploymentEnvFileError(RuntimeError):
+    """Raised when an explicitly specified deployment env file cannot be read or parsed."""
+
+
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def extract_database_name(database_url: str) -> str:
@@ -178,35 +190,135 @@ def _probe_flock_state(path: Path) -> bool:
         os.close(fd)
 
 
-def _read_bridge_env_file(path: Path) -> dict[str, str]:
-    """Read simple ``KEY=VALUE`` lines from a host bridge env file without following symlinks."""
-    try:
-        st = os.lstat(path)
-    except OSError as exc:
-        raise MailLockCheckError(f"cannot stat bridge env file {path}: {exc}") from exc
+def _parse_quoted_env_value(val: str, *, path: Path, lineno: int, strict: bool) -> str:
+    quote = val[0]
+    close_idx = -1
+    escaped = False
+    for idx in range(1, len(val)):
+        ch = val[idx]
+        if quote == '"' and escaped:
+            escaped = False
+            continue
+        if quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if ch == quote:
+            close_idx = idx
+            break
+    if close_idx == -1:
+        if strict:
+            raise ValueError(f"unterminated quote in env file at {path}:{lineno}")
+        return val
+    trailing = val[close_idx + 1 :].strip()
+    if trailing and not trailing.startswith("#"):
+        if strict:
+            raise ValueError(
+                f"invalid trailing characters after quoted value in env file at {path}:{lineno}"
+            )
+        return val
+    return val[1:close_idx]
+
+
+def _read_simple_env_file(path: Path, *, strict: bool = False) -> dict[str, str]:
+    """Read simple ``KEY=VALUE`` lines from a regular env file without following symlinks."""
+    st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise MailLockCheckError(f"bridge env file is not a regular file: {path}")
+        raise OSError(f"env file is not a regular file: {path}")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise MailLockCheckError(f"cannot read bridge env file {path}: {exc}") from exc
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise OSError(f"env file is not a regular file: {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_bytes = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    text = raw_bytes.decode("utf-8")
     out: dict[str, str] = {}
-    for raw_line in text.splitlines():
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
         if line.startswith("export "):
             line = line[len("export ") :].strip()
         if "=" not in line:
+            if strict:
+                raise ValueError(f"invalid env file syntax at {path}:{lineno}: missing '='")
             continue
         key, val = line.split("=", 1)
         key = key.strip()
         val = val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-            val = val[1:-1]
-        if key:
-            out[key] = val
+        if not key or (strict and not _ENV_KEY_RE.match(key)):
+            if strict:
+                raise ValueError(f"invalid env file key at {path}:{lineno}")
+            continue
+        if val and val[0] in ("'", '"'):
+            val = _parse_quoted_env_value(val, path=path, lineno=lineno, strict=strict)
+        out[key] = val
     return out
+
+
+def load_deployment_env(
+    *,
+    env_file: Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Load deployment ``.env`` values into ``environ`` using ``setdefault`` semantics.
+
+    Already-exported process environment variables and explicit CLI flags always take
+    precedence over the deployment ``.env`` file (Batch 1 leftover fix).
+
+    When an env file is explicitly specified (via ``env_file`` / ``--env-file`` or
+    ``DALTON_ENV_FILE``), any read or parse failure raises ``DeploymentEnvFileError``
+    instead of falling back to the current process environment.
+    """
+    target_env = os.environ if environ is None else environ
+    is_explicit = False
+    if env_file is not None:
+        raw_explicit = str(env_file).strip()
+        if not raw_explicit:
+            raise DeploymentEnvFileError("explicit --env-file path is empty")
+        is_explicit = True
+        candidate = Path(raw_explicit).expanduser()
+    else:
+        raw_env_var = str(target_env.get("DALTON_ENV_FILE") or "").strip()
+        if raw_env_var:
+            is_explicit = True
+            candidate = Path(raw_env_var).expanduser()
+        else:
+            candidate = REPO_ROOT / ".env"
+
+    if is_explicit:
+        try:
+            loaded = _read_simple_env_file(candidate, strict=True)
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise DeploymentEnvFileError(
+                f"cannot load deployment env file {candidate}: {exc}"
+            ) from exc
+    else:
+        try:
+            loaded = _read_simple_env_file(candidate)
+        except (OSError, UnicodeError, ValueError):
+            return {}
+    applied: dict[str, str] = {}
+    for key, val in loaded.items():
+        if key not in target_env or not str(target_env.get(key) or "").strip():
+            target_env[key] = val
+            applied[key] = val
+    return applied
+
+
+def _read_bridge_env_file(path: Path) -> dict[str, str]:
+    """Read simple ``KEY=VALUE`` lines from a host bridge env file without following symlinks."""
+    try:
+        return _read_simple_env_file(path)
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise MailLockCheckError(f"cannot read bridge env file {path}: {exc}") from exc
 
 
 def _load_host_bridge_env(*, bridge_env_file: Path | None = None) -> dict[str, str]:
@@ -456,9 +568,9 @@ async def _count_running_executions(
                 SELECT COUNT(*)::int AS running_count
                 FROM automation_executions
                 WHERE automation_id = ANY(%s::uuid[])
-                  AND status = 'running'
+                  AND status = ANY(%s::text[])
                 """,
-                (ids,),
+                (ids, list(_UNSETTLED_EXECUTION_STATUSES)),
             )
             row = await cur.fetchone()
             return int(row["running_count"]) if row else 0
@@ -2703,9 +2815,93 @@ def _resolve_drain_automation_ids(target: str, explicit: Sequence[str] | None) -
     return ids
 
 
+async def run_mail_shadow_streak_check(
+    *,
+    required: int = 6,
+    ingest_backend: str | None = None,
+    as_of: datetime | None = None,
+    holiday_dates: Sequence[str] = (),
+    research_home: Path | None = None,
+    bridge_env_file: Path | None = None,
+    conn: Any = None,
+) -> tuple[int, dict[str, Any]]:
+    """Evaluate consecutive green shadow shifts using live DB cron schedules & execution outcomes."""
+    from datetime import timedelta as _timedelta
+
+    from src.dalton.database.market_digest import (
+        load_market_digest_shift_schedules_and_outcomes,
+    )
+
+    eff_as_of = as_of if as_of is not None else datetime.now(UTC)
+    if eff_as_of.tzinfo is None:
+        eff_as_of = eff_as_of.replace(tzinfo=UTC)
+    data_root = resolve_mail_research_home(
+        research_home=research_home,
+        bridge_env_file=bridge_env_file,
+    )
+    lookback_since = eff_as_of - _timedelta(days=max(28, int(required) * 5))
+
+    async def _query() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        return await load_market_digest_shift_schedules_and_outcomes(
+            since=lookback_since,
+            conn=conn,
+        )
+
+    if conn is None:
+        async with open_probe_db_pool():
+            schedules, outcomes = await _query()
+    else:
+        schedules, outcomes = await _query()
+
+    if not schedules:
+        return 1, {
+            "ok": False,
+            "error": "no_active_market_digest_schedules",
+            "data_root": str(data_root),
+            "as_of": eff_as_of.isoformat(),
+            "consecutive_green": 0,
+            "required": int(required),
+            "ready_for_cutover": False,
+            "schedules": [],
+            "shifts": [],
+        }
+
+    runtime_scripts = str(
+        (Path(__file__).resolve().parents[3] / "scripts" / "dalton" / "research_runtime" / "scripts").resolve()
+    )
+    if runtime_scripts not in sys.path:
+        sys.path.insert(0, runtime_scripts)
+    import feishu_mail_ingest as fmi
+
+    streak = fmi.count_consecutive_green_shadow_shifts(
+        data_root,
+        required=int(required),
+        schedules=schedules,
+        as_of=eff_as_of,
+        holiday_dates=list(holiday_dates),
+        execution_outcomes=outcomes,
+        ingest_backend=(str(ingest_backend).strip() or None) if ingest_backend else None,
+    )
+    payload = {
+        "ok": True,
+        "data_root": str(data_root),
+        "as_of": eff_as_of.isoformat(),
+        "schedules": schedules,
+        **streak,
+    }
+    return (0 if streak.get("ready_for_cutover") else 2), payload
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Google Workspace official MCP migration probe & drain CLI (Everflow ops)."
+        description="Google Workspace official MCP migration probe, drill & drain CLI (Everflow ops).",
+        # The --env-file pre-scan only knows full option names; abbreviations must not slip past it.
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--env-file",
+        default="",
+        help="Optional deployment .env file to load before reading defaults (process env & CLI flags take precedence).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -2747,7 +2943,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_drain = sub.add_parser(
         "drain",
-        help="Poll until target automation executions and host locks finish (exits 2 on timeout).",
+        help="Poll until target automation executions (pending/waiting/running) and host locks finish (exits 2 on timeout).",
     )
     p_drain.add_argument("--target", choices=("calendar", "mail"), required=True)
     p_drain.add_argument("--wait-seconds", type=int, default=600)
@@ -2760,10 +2956,71 @@ def build_parser() -> argparse.ArgumentParser:
         "--bridge-env-file", default=os.getenv("DALTON_BRIDGE_ENV_FILE", "")
     )
 
+    p_streak = sub.add_parser(
+        "mail-shadow-streak",
+        help="Account consecutive green market-digest shadow shifts against live cron schedules and execution terminal states (exits 0 when ready, 2 when not yet ready).",
+    )
+    p_streak.add_argument("--required", type=int, default=6)
+    p_streak.add_argument("--backend", default="")
+    p_streak.add_argument("--as-of", default="", help="Optional ISO-8601 timestamp (defaults to now UTC).")
+    p_streak.add_argument("--holiday", action="append", default=[], help="Off-day date YYYY-MM-DD (repeatable).")
+    p_streak.add_argument("--research-home", default="")
+    p_streak.add_argument(
+        "--bridge-env-file", default=os.getenv("DALTON_BRIDGE_ENV_FILE", "")
+    )
+
     return parser
 
 
+def _extract_cli_env_file(argv: Sequence[str] | None) -> Path | None:
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    found: Path | None = None
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            break
+        if tok == "--env-file":
+            if idx + 1 >= len(tokens):
+                raise DeploymentEnvFileError("explicit --env-file requires a path")
+            val = tokens[idx + 1].strip()
+            if not val or val == "--":
+                raise DeploymentEnvFileError("explicit --env-file path is empty")
+            found = Path(val).expanduser()
+            idx += 2
+            continue
+        if tok.startswith("--env-file="):
+            val = tok.split("=", 1)[1].strip()
+            if not val:
+                raise DeploymentEnvFileError("explicit --env-file path is empty")
+            found = Path(val).expanduser()
+            idx += 1
+            continue
+        idx += 1
+    return found
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    # Load shared deployment .env BEFORE parsing defaults so DALTON_TRACKER_CALENDAR_OWNER_ID,
+    # DALTON_TRACKER_CALENDAR_AUTOMATION_ID, DB_*, etc. are populated without overriding
+    # already-exported shell env vars or explicit CLI flags.
+    try:
+        load_deployment_env(env_file=_extract_cli_env_file(argv))
+    except DeploymentEnvFileError as exc:
+        err_msg = str(exc)
+        print(err_msg, file=sys.stderr)
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error_code": "env_file_load_failed",
+                    "error": err_msg,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 1
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -2800,6 +3057,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 poll_interval=args.poll_interval,
                 prepare_config_path=prep_cfg,
                 state_root=sr,
+                research_home=home,
+                bridge_env_file=benv,
+            )
+        )
+    elif args.command == "mail-shadow-streak":
+        home = Path(args.research_home).expanduser() if args.research_home else None
+        benv = Path(args.bridge_env_file).expanduser() if args.bridge_env_file else None
+        as_of_dt: datetime | None = None
+        if str(args.as_of or "").strip():
+            as_of_dt = datetime.fromisoformat(str(args.as_of).strip().replace("Z", "+00:00"))
+        code, payload = asyncio.run(
+            run_mail_shadow_streak_check(
+                required=int(args.required),
+                ingest_backend=str(args.backend or "").strip() or None,
+                as_of=as_of_dt,
+                holiday_dates=list(args.holiday or []),
                 research_home=home,
                 bridge_env_file=benv,
             )

@@ -336,14 +336,16 @@ class TestDispatchAndDeliveryPrompt:
                 assert phrase not in prompt, phrase
 
     def test_update_and_resume_status_is_the_same_in_both_modes(self):
-        """Update is for a running task; resume is only when the tool marks it recoverable."""
+        """Update/stop target running tasks; resume continues finished or stopped tasks from checkpoint unless user-cancelled."""
         loader = init_loader()
         kwargs = dict(subagent_summary="")
         detailed = loader.get_system_prompt(**guidance_template_vars("detailed"), **kwargs)
         lean = loader.get_system_prompt(**guidance_template_vars("lean"), **kwargs)
         status = (
-            "更新用于正在运行的任务；恢复仅用于工具明确标为可恢复的任务。"
-            "用户取消的任务不自动恢复或重新派发。"
+            '更新（`action="update"`）用于向正在运行的任务追加指令；'
+            '停止（`action="stop"`）用于终止正在运行的任务；'
+            '恢复（`action="resume"`）用于从断点继续已完成或已停止的任务。'
+            "用户取消的任务未经用户明确要求不自动恢复或重新派发。"
             "因超时、额度或执行中断而停止的任务，按返回的原因和恢复说明处理。"
         )
         assert status in detailed

@@ -17,6 +17,9 @@ import type { StructuredError } from '@/utils/rateLimitError';
 import { claudeCodeRefusal } from '@/lib/claudeCode';
 import type { AssistantMessage, ChatMessage } from '@/types/chat';
 import { invalidateReportedLayers } from '@/pages/MarketView/utils/chartLayerCache';
+// DALTON-HOOK(watchlist): parse live watchlist tool results and refresh personal watchlist caches
+import { parseWatchlistToolResultEvent } from '@/lib/dalton/watchlistEvents';
+import { queryKeys } from '@/lib/queryKeys';
 import { CREDIT_STOP_ERROR_TYPE, isDeliveredNotice, isDeliveredReport, isDeliveredSteer } from '@/types/sse';
 import { setStoredThreadId } from '../../hooks/utils/threadStorage';
 import { createAssistantMessage, updateMessage } from '../../hooks/utils/messageHelpers';
@@ -193,6 +196,8 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
 
   // Those calls still to answer, by call id.
   const pendingRefreshCalls = new Map<string, RefreshOnResult>();
+  // DALTON-HOOK(watchlist): fallback per-processor dedup set when runtime ref is omitted
+  const localAppliedWatchlistCalls = new Set<string>();
 
   const browserUse = new BrowserUseWatch();
 
@@ -1319,6 +1324,43 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
             rt.onWorkspaceCreated({ workspaceId: parsed.workspace_id, question: parsed.question });
           }
         } catch { /* not JSON, ignore */ }
+      }
+
+      // DALTON-HOOK(watchlist): forward live & reconnected watchlist tool results once per (run, tool_call_id) and invalidate custom-column caches
+      if (event.content != null && event._replay !== true) {
+        const wlEvent = parseWatchlistToolResultEvent(event.content);
+        if (wlEvent) {
+          const appliedSet = rt.appliedWatchlistToolCallIdsRef?.current ?? localAppliedWatchlistCalls;
+          const runKey = String(
+            event.run_id ||
+              rt.currentRunIdRef?.current ||
+              rt.latestRunIdRef?.current ||
+              assistantMessageId ||
+              'turn',
+          );
+          const callKey = String(
+            toolCallId ||
+              event.tool_call_id ||
+              event.id ||
+              `${wlEvent.type}:${typeof event.content === 'string' ? event.content : ''}`,
+          );
+          const dedupKey = `${runKey}::${callKey}`;
+          if (!appliedSet.has(dedupKey)) {
+            if (appliedSet.size >= 256) {
+              const oldest = appliedSet.values().next().value;
+              if (oldest !== undefined) appliedSet.delete(oldest);
+            }
+            appliedSet.add(dedupKey);
+            if (wlEvent.type === 'watchlist_custom_column_created' && rt.queryClient) {
+              void rt.queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistCustomColumns() });
+              void rt.queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlistMetricsAll() });
+              void rt.queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlist() });
+            }
+            if (rt.onWatchlistToolResult) {
+              rt.onWatchlistToolResult(wlEvent);
+            }
+          }
+        }
       }
 
       // Write the dispatch's outcome onto the approved card: the thread it

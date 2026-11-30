@@ -621,20 +621,74 @@ def is_dalton_enabled() -> bool:
     return get_dalton_config().enabled
 
 
+def _parse_dalton_bool_env(raw: str) -> bool:
+    """Parse an explicit Dalton feature-flag env value (``1`` / ``true`` / ``yes``)."""
+    return raw.strip().lower() in ("1", "true", "yes")
+
+
+def resolve_runtime_boolean_setting(
+    name: str,
+    *,
+    input_kind: str = "boolean",
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+    host_mode: str | None = None,
+) -> bool:
+    """Shared runtime resolver for Dalton boolean switches (used by runtime callers and admin GET).
+
+    Evaluates the active process environment (``os.environ`` unless overridden), profile YAML
+    defaults, explicit empty-string semantics, and ``HOST_MODE`` gates identically across runtime
+    and admin status views.
+    """
+    env = os.environ if environ is None else environ
+    active_host_mode = HOST_MODE if host_mode is None else host_mode
+
+    if name == "DALTON_BUDGET_GATE":
+        return active_host_mode == "oss" and (env.get("DALTON_BUDGET_GATE") or "").strip() == "1"
+
+    if name == "DALTON_ARTIFACT_PUBLISHING_ENABLED":
+        env_flag = env.get("DALTON_ARTIFACT_PUBLISHING_ENABLED")
+        if env_flag is not None:
+            return _parse_dalton_bool_env(env_flag)
+        cfg = get_profile_dalton_config(profile) if profile is not None else get_dalton_config()
+        return bool(cfg.artifact_publishing.enabled)
+
+    if name == "DALTON_COLLEAGUE_DISPATCH_ENABLED":
+        from src.dalton.capabilities import CapabilityId, effective_capabilities
+
+        caps = effective_capabilities(profile=profile, environ=env)
+        if CapabilityId.COLLEAGUE_SHARING not in caps:
+            return False
+        env_flag = env.get("DALTON_COLLEAGUE_DISPATCH_ENABLED")
+        if env_flag is not None:
+            return _parse_dalton_bool_env(env_flag)
+        cfg = get_profile_dalton_config(profile) if profile is not None else get_dalton_config()
+        return bool(cfg.colleague_dispatch.enabled)
+
+    if name.startswith("DALTON_CAP_"):
+        from src.dalton.capabilities import CapabilityId, effective_capabilities
+
+        cap_slug = name[len("DALTON_CAP_") :].lower()
+        try:
+            cap_id = CapabilityId(cap_slug)
+        except ValueError:
+            cap_id = None
+        if cap_id is not None:
+            return cap_id in effective_capabilities(profile=profile, environ=env)
+
+    raw = env.get(name)
+    if input_kind == "boolean_one":
+        return raw is not None and raw.strip() == "1"
+    return raw is not None and raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 def is_colleague_dispatch_enabled() -> bool:
     """Whether colleague workspace task dispatch & questioning (d020) is enabled.
 
     Requires ``CapabilityId.COLLEAGUE_SHARING`` to be active in addition to the
     dispatch toggle (§2.3, §5.2.4).
     """
-    from src.dalton.capabilities import CapabilityId, has_capability
-
-    if not has_capability(CapabilityId.COLLEAGUE_SHARING):
-        return False
-    env_flag = os.getenv("DALTON_COLLEAGUE_DISPATCH_ENABLED")
-    if env_flag is not None:
-        return env_flag.strip().lower() in ("1", "true", "yes")
-    return get_dalton_config().colleague_dispatch.enabled
+    return resolve_runtime_boolean_setting("DALTON_COLLEAGUE_DISPATCH_ENABLED")
 
 
 def is_computer_cli_tokens_enabled() -> bool:
@@ -647,10 +701,7 @@ def is_computer_cli_tokens_enabled() -> bool:
 
 def is_artifact_publishing_enabled() -> bool:
     """Whether #666's artifact publishing, versions and file comments are enabled (sync3 B11)."""
-    env_flag = os.getenv("DALTON_ARTIFACT_PUBLISHING_ENABLED")
-    if env_flag is not None:
-        return env_flag.strip().lower() in ("1", "true", "yes")
-    return get_dalton_config().artifact_publishing.enabled
+    return resolve_runtime_boolean_setting("DALTON_ARTIFACT_PUBLISHING_ENABLED")
 
 
 def is_problem_reports_enabled() -> bool:
@@ -731,7 +782,7 @@ def get_dalton_backend_var_dir() -> str:
 
 def is_budget_gate_enabled() -> bool:
     """Whether LocalBudgetPort is active (OSS mode + DALTON_BUDGET_GATE=1)."""
-    return HOST_MODE == "oss" and os.getenv("DALTON_BUDGET_GATE", "").strip() == "1"
+    return resolve_runtime_boolean_setting("DALTON_BUDGET_GATE")
 
 
 is_dalton_budget_gate_enabled = is_budget_gate_enabled
@@ -1245,6 +1296,42 @@ def get_tracker_calendar_automation_id() -> str | None:
         return str(uuid.UUID(raw))
     except (TypeError, ValueError, AttributeError):
         return raw
+
+
+def get_feishu_public_mailbox_id() -> str:
+    """Return ``DALTON_FEISHU_PUBLIC_MAILBOX_ID`` from deployment config (empty string if unset).
+
+    Read-only deployment configuration; never editable from the web UI (§3.2(2)).
+    """
+    return os.getenv("DALTON_FEISHU_PUBLIC_MAILBOX_ID", "").strip()
+
+
+VALID_MAIL_INGEST_BACKENDS: frozenset[str] = frozenset(
+    {
+        "legacy_gws",
+        "shadow_compare",
+        "shadow_compare_user_only",
+        "feishu_user_only",
+        "feishu_user_prod_plus_public_shadow",
+        "feishu_mail",
+        "legacy_gws_plus_feishu_public",
+    }
+)
+
+
+def get_dalton_mail_ingest_backend() -> str:
+    """Return the market-digest mail ingest backend channel (§4.1(2), §7.4).
+
+    Defaults to ``legacy_gws`` when unset so production Gmail behavior remains
+    unchanged until shadow compare or production cutover is explicitly configured.
+    Any unknown non-empty value raises ``ValueError`` (fail closed).
+    """
+    raw = os.getenv("DALTON_MAIL_INGEST_BACKEND", "").strip().lower()
+    if not raw:
+        return "legacy_gws"
+    if raw in VALID_MAIL_INGEST_BACKENDS:
+        return raw
+    raise ValueError(f"Unsupported DALTON_MAIL_INGEST_BACKEND value: {raw!r}")
 
 
 def get_internal_service_token() -> str:
@@ -2422,5 +2509,33 @@ def is_unattended_quota_fallback_enabled() -> bool:
         "autonomy",
         "unattended_quota_fallback_enabled",
         default=False,
+    )
+
+
+def is_channel_quota_fallback_enabled(*, platform: str | None = None) -> bool:
+    """Switch for single-turn ``$0`` subscription quota fallback on channel human chat turns.
+
+    Requires ``CapabilityId.CHANNEL_GATEWAY`` (and the specific channel capability when
+    ``platform`` is provided). Reads ``DALTON_CHANNEL_QUOTA_FALLBACK_ENABLED`` -> YAML
+    ``channels.quota_fallback_enabled`` -> profile default (``True`` on
+    ``DeploymentProfile.EVERFLOW``, ``False`` on ``DeploymentProfile.CORE``).
+    """
+    from src.dalton.capabilities import CapabilityId, has_capability
+
+    if not has_capability(CapabilityId.CHANNEL_GATEWAY):
+        return False
+    if platform is not None:
+        plat_cap = {
+            "feishu": CapabilityId.CHANNEL_FEISHU,
+            "weixin": CapabilityId.CHANNEL_WEIXIN,
+            "discord": CapabilityId.CHANNEL_DISCORD,
+        }.get(str(platform).strip().lower())
+        if plat_cap is not None and not has_capability(plat_cap):
+            return False
+    default_val = resolve_profile() is DeploymentProfile.EVERFLOW
+    return _parse_bool_env_or_channels_yaml(
+        "DALTON_CHANNEL_QUOTA_FALLBACK_ENABLED",
+        "quota_fallback_enabled",
+        default=default_val,
     )
 

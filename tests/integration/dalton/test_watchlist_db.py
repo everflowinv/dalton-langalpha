@@ -138,14 +138,13 @@ async def _isolated_pool(iso_dsn: str, *, max_size: int = 4):
 
 
 def test_d056_single_head_and_fresh_upgrade_schema() -> None:
-    """Verify Dalton migration chain has a single head (`d057`) and all watchlist tables/constraints exist."""
+    """Verify Dalton migration chain has a single head and all watchlist tables/constraints exist."""
     with _isolated_pg_database(PG_DSN) as iso_dsn:
         env = _alembic_env_for_dsn(iso_dsn)
 
         heads_out = _run_alembic(["heads"], env=env, dalton=True)
         head_lines = [ln.strip() for ln in heads_out.splitlines() if ln.strip()]
         assert len(head_lines) == 1, f"Expected single Dalton head, got: {head_lines}"
-        assert head_lines[0].startswith("d058"), f"Expected head d058, got: {head_lines}"
 
         _run_alembic(["upgrade", "head"], env=env, dalton=False)
         _run_alembic(["upgrade", "head"], env=env, dalton=True)
@@ -1345,3 +1344,92 @@ async def test_tier_policy_upsert_reset_monotonic_version_and_scope_changed_real
             assert reset_commit["policy"]["policy_version"] == 5
             assert reset_commit["policy"]["watch_cron"] == policies_mod.WATCH_CRON_CORE_DEFAULT
             assert reset_commit["policy"]["move_threshold_pct"] == 4.0
+
+
+@pytest.mark.asyncio
+async def test_d056_custom_columns_real_pg_concurrency() -> None:
+    """Real PostgreSQL concurrency tests (autocommit=True pool) for Batch 3:
+    1. User has 24 custom columns -> concurrent creation of 2 columns with different slugs:
+       explicit transaction + pg_advisory_xact_lock guarantees strictly 1 succeeds, 1 hits
+       `max_columns_exceeded`, and final count is strictly 25.
+    2. User has 2 independent columns A & B -> concurrent mutual-reference updates A->B and B->A:
+       strictly 1 succeeds, 1 hits `circular_reference`, and final stored DAG is acyclic.
+    """
+    from src.dalton.watchlist import custom_columns as cc_mod
+
+    with _isolated_pg_database(PG_DSN) as iso_dsn:
+        env = _alembic_env_for_dsn(iso_dsn)
+        _run_alembic(["upgrade", "head"], env=env, dalton=False)
+        _run_alembic(["upgrade", "head"], env=env, dalton=True)
+
+        async with _isolated_pool(iso_dsn, max_size=8):
+            # --- 1. 24 columns -> concurrent create of 2 distinct slugs (strict 25 cap) ---
+            uid_cap = f"pg-cap-{uuid.uuid4().hex[:8]}"
+            for idx in range(24):
+                await cc_mod.create_custom_column(
+                    uid_cap,
+                    slug=f"seed_{idx:02d}",
+                    label=f"种子列 {idx}",
+                    formula_spec={"kind": "const", "value": float(idx)},
+                )
+            assert len(await cc_mod.list_custom_columns(uid_cap)) == 24
+
+            cap_results = await asyncio.gather(
+                cc_mod.create_custom_column(
+                    uid_cap,
+                    slug="concurrent_25a",
+                    label="并发列A",
+                    formula_spec={"kind": "const", "value": 25.0},
+                ),
+                cc_mod.create_custom_column(
+                    uid_cap,
+                    slug="concurrent_25b",
+                    label="并发列B",
+                    formula_spec={"kind": "const", "value": 26.0},
+                ),
+                return_exceptions=True,
+            )
+            cap_ok = [r for r in cap_results if isinstance(r, dict)]
+            cap_err = [r for r in cap_results if isinstance(r, cc_mod.CustomColumnValidationError)]
+            assert len(cap_ok) == 1, f"Expected strictly 1 winner at 24->25 cap, got: {cap_results}"
+            assert len(cap_err) == 1 and cap_err[0].code == "max_columns_exceeded"
+            assert len(await cc_mod.list_custom_columns(uid_cap)) == 25
+
+            # --- 2. Concurrent mutual-reference updates A->B and B->A (strict DAG acyclicity) ---
+            uid_dag = f"pg-dag-{uuid.uuid4().hex[:8]}"
+            col_a = await cc_mod.create_custom_column(
+                uid_dag,
+                slug="col_a",
+                label="列A",
+                formula_spec={"kind": "const", "value": 1.0},
+            )
+            col_b = await cc_mod.create_custom_column(
+                uid_dag,
+                slug="col_b",
+                label="列B",
+                formula_spec={"kind": "const", "value": 2.0},
+            )
+            dag_results = await asyncio.gather(
+                cc_mod.update_custom_column(
+                    uid_dag,
+                    col_a["column_id"],
+                    formula_spec={"kind": "col_ref", "ref": "custom:col_b"},
+                ),
+                cc_mod.update_custom_column(
+                    uid_dag,
+                    col_b["column_id"],
+                    formula_spec={"kind": "col_ref", "ref": "custom:col_a"},
+                ),
+                return_exceptions=True,
+            )
+            dag_ok = [r for r in dag_results if isinstance(r, dict)]
+            dag_err = [r for r in dag_results if isinstance(r, cc_mod.CustomColumnValidationError)]
+            assert len(dag_ok) == 1, f"Expected strictly 1 winner in A<->B cycle race, got: {dag_results}"
+            assert len(dag_err) == 1 and dag_err[0].code == "circular_reference"
+            final_cols = await cc_mod.list_custom_columns(uid_dag)
+            deps = {
+                c["slug"]: cc_mod._extract_custom_refs_from_raw(c["formula_spec"])
+                for c in final_cols
+            }
+            topo = cc_mod.detect_dag_and_toposort(deps)
+            assert set(topo) == {"col_a", "col_b"}

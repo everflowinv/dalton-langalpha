@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef } from 'react';
-import { useLocation, useNavigate, useSearchParams } from 'react-router';
+import { Navigate, useLocation, useNavigate, useSearchParams } from 'react-router';
 import { useScrollMemory } from '@/lib/scrollMemory';
 import { useUser } from '@/hooks/useUser';
 import { usePreferences } from '@/hooks/usePreferences';
@@ -23,10 +23,15 @@ import { DaltonTeamMembersPanel } from './panels/dalton/DaltonTeamMembersPanel';
 import { DaltonTeamOpsPanel } from './panels/dalton/DaltonTeamOpsPanel';
 import { DaltonInlineNotice } from '@/components/dalton/primitives';
 import { SettingsRail, useDaltonSettingsVisibility } from './components/SettingsRail';
+import { usePortalHost, type PortalStatus } from '@/components/AccountPortal/PortalHost';
+import { ExternalRedirect } from '@/components/ExternalRedirect';
+import { PORTAL_TAB, portalSettingsPath, portalUrl } from '@/components/AccountPortal/portalPaths';
+import { cn } from '@/lib/utils';
 import ComputersDialogHost from '@/pages/ChatAgent/components/ComputersDialogHost';
-import { useCloseComputersOnLeave } from '@/pages/ChatAgent/hooks/computerPanelStore';
+import { closeComputerSpec, closeComputersPanel, useCloseComputersOnLeave } from '@/pages/ChatAgent/hooks/computerPanelStore';
 import {
-  readSection,
+  portalPageFor,
+  readSettingsView,
   resolveRequestedSection,
   resolveScrollAnchor,
   sectionDescKey, // DALTON-HOOK(standalone-core)
@@ -35,6 +40,7 @@ import {
   type Section,
   type SectionMeta,
 } from './sections';
+import { arrivesAway, noteFramed } from './arrivedAway';
 import '@/styles/pageRail.css';
 import './Settings.css';
 
@@ -90,6 +96,36 @@ function SectionBody({ section }: { section: Section }) {
 }
 
 /**
+ * Where the account portal's frame is laid (components/AccountPortal/PortalHost),
+ * and what shows until the portal is ready: a section's head and rows, so a
+ * cold start reads as the section loading rather than an empty page.
+ */
+function PortalSlot({ status, setSlot, page }: { status: PortalStatus; setSlot: (el: HTMLElement | null) => void; page: string }) {
+  const { t } = useTranslation();
+  return (
+    <div ref={setSlot} className="settings-portal-slot">
+      {/* A column like a native section's, never seen: the portal's page is
+          laid out in its padding, so the two line up to the pixel. */}
+      <div data-portal-probe className="settings-column settings-portal-probe" aria-hidden="true" />
+      {status === 'stuck' ? (
+        <div className="settings-portal-status">
+          <p>{t('settings:portal.unavailable')}</p>
+          <a href={portalUrl(page)} target="_blank" rel="noopener noreferrer">{t('settings:portal.openInNewTab')}</a>
+        </div>
+      ) : status !== 'ready' && (
+        <div className="settings-column" aria-busy="true">
+          <header className="settings-head" aria-hidden="true">
+            <div className="page-head-title"><SkeletonBar style={{ width: '28%' }} /></div>
+            <div className="settings-head-def mt-2"><SkeletonBar style={{ width: '52%' }} /></div>
+          </header>
+          <SettingsSkeleton />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
  * A rail of sections beside one content column, as Plugins lays out. The URL
  * is the whole state: `?tab=` the section, and a hash the setting the search
  * jumped to, which is brought into view and marked for a moment.
@@ -114,33 +150,59 @@ function Settings() {
     open: isTeamManagementSection,
   });
   const { t } = useTranslation();
+  const portal = usePortalHost();
+  const view = readSettingsView(searchParams, hash, portal !== null, daltonVisibility);
+  // Arriving on a portal page where its pages do not open here goes to the
+  // portal itself. A window narrowed past the phone width on one keeps the
+  // app, on Settings' own first section, rather than unloading it.
+  const arrivedAway = arrivesAway(view, location.key);
+  useEffect(() => {
+    if (view.kind === 'portal') noteFramed(location.key);
+  }, [view.kind, location.key]);
+  const section = view.kind === 'section' ? view.section : null;
 
   // DALTON-HOOK(settings-reorg): hold skeleton while tier/coverage permission resolves; redirect unauthorized direct visits cleanly using unified visibility
   // DALTON-HOOK(standalone-core): hold lightweight skeleton only during Core build initial capability fetch
   // DALTON-HOOK(deployment-credentials): allow single-user OSS mode to open static guidance page without redirect
   const allowOssDeploymentCredentials = requestedSection === 'deploymentCredentials' && daltonVisibility.isSingleUserOss === true;
-  const awaitingTier = Boolean(requestedMeta?.minTier && !allowOssDeploymentCredentials && daltonVisibility.callerTierPending);
-  const awaitingCoverage = Boolean(requestedMeta?.coverageUnitsOnly && daltonVisibility.coverageUnitsPending);
-  const awaitingCapabilities = Boolean(daltonVisibility.capabilitiesLoading);
-  const unauthorizedDaltonAuth = Boolean(requestedMeta?.daltonAuthOnly && !isDaltonAuth);
+  const awaitingTier = Boolean(view.kind === 'section' && requestedMeta?.minTier && !allowOssDeploymentCredentials && daltonVisibility.callerTierPending);
+  const awaitingCoverage = Boolean(view.kind === 'section' && requestedMeta?.coverageUnitsOnly && daltonVisibility.coverageUnitsPending);
+  const awaitingCapabilities = Boolean(view.kind === 'section' && daltonVisibility.capabilitiesLoading);
+  const unauthorizedDaltonAuth = Boolean(view.kind === 'section' && requestedMeta?.daltonAuthOnly && !isDaltonAuth);
   const unauthorizedTier = Boolean(
+    view.kind === 'section' &&
     requestedMeta?.minTier &&
     !allowOssDeploymentCredentials &&
     !daltonVisibility.callerTierPending &&
     !tierSatisfies(daltonVisibility.callerTier, requestedMeta.minTier),
   );
   const disabledCoverage = Boolean(
+    view.kind === 'section' &&
     requestedMeta?.coverageUnitsOnly &&
     !daltonVisibility.coverageUnitsPending &&
     daltonVisibility.coverageUnitsEnabled !== true,
   );
   const accessDenied = unauthorizedTier || unauthorizedDaltonAuth;
 
-  const section = readSection(searchParams, hash, daltonVisibility);
   const displaySection =
-    (awaitingTier || awaitingCoverage) && requestedSection ? requestedSection : section;
+    section !== null && (awaitingTier || awaitingCoverage) && requestedSection
+      ? requestedSection
+      : section;
+  // A section the portal's own pages have replaced (a bookmarked `?tab=plan`)
+  // opens the page that replaced it.
+  const replacedBy = displaySection && portal?.nav ? portalPageFor(displaySection) : undefined;
+  // Settings lists the portal's pages, so the portal starts loading as it opens.
+  const want = portal?.want;
+  useEffect(() => want?.(), [want]);
   const pageRef = useRef<HTMLDivElement>(null);
-  useScrollMemory(pageRef, `page:settings:${displaySection}`);
+  useScrollMemory(pageRef, `page:settings:${displaySection ?? PORTAL_TAB}`);
+  // A dialog opened from a section (Change spec's upgrade link) would cover
+  // the portal page it led to.
+  useEffect(() => {
+    if (view.kind !== 'portal') return;
+    closeComputersPanel();
+    closeComputerSpec();
+  }, [view.kind]);
   const isLoading =
     isUserLoading || isPrefsLoading || awaitingTier || awaitingCoverage || awaitingCapabilities;
 
@@ -215,6 +277,14 @@ function Settings() {
     };
   }, [location.key, hash, section, isLoading, focusSetting]);
 
+  if (view.kind === 'away') return arrivedAway ? <ExternalRedirect to={portalUrl(view.page)} /> : <Navigate to="/settings" replace />;
+  if (replacedBy) return <Navigate to={portalSettingsPath(replacedBy)} replace />;
+
+  const railView =
+    view.kind === 'section' && displaySection
+      ? { kind: 'section' as const, section: displaySection }
+      : view;
+
   return (
     <div className="settings-page">
       {/* Doubles as the window titlebar in the desktop shell; inert
@@ -222,9 +292,9 @@ function Settings() {
           them, so it stays put once the page is scrolled. */}
       <div className="chrome-drag-strip" aria-hidden="true" />
       <div className="settings-body">
-        <SettingsRail section={displaySection} />
-        <div ref={pageRef} className="settings-scroll">
-          <div className="settings-column">
+        <SettingsRail view={railView} />
+        <div ref={pageRef} className={cn('settings-scroll', view.kind === 'portal' && 'settings-scroll--portal')}>
+          {view.kind === 'section' && displaySection && <div className="settings-column">
             <header className="settings-head">
               <h1 className="page-head-title">{t(SECTIONS[displaySection].labelKey)}</h1>
               <p className="settings-head-def">{t(sectionDescKey(displaySection, daltonVisibility), { brand: BRAND_NAME })}</p> {/* DALTON-HOOK(brand-name) DALTON-HOOK(standalone-core) */}
@@ -244,12 +314,13 @@ function Settings() {
               {isLoading || accessDenied || disabledCoverage ? (
                 <SettingsSkeleton />
               ) : (
-                <div key={section} className="settings-content">
-                  <SectionBody section={section} />
+                <div key={displaySection} className="settings-content">
+                  <SectionBody section={displaySection} />
                 </div>
               )}
             </SwapCell>
-          </div>
+          </div>}
+          {view.kind === 'portal' && portal && <PortalSlot status={portal.status} setSlot={portal.setSlot} page={view.page} />}
         </div>
       </div>
       {/* The Computers panel, opened from the Computers section's rows, and

@@ -53,7 +53,10 @@ const EXPECTED = ['index', 'rolldown-runtime', 'vendor-react']
 // sync15 S1 (#894–#912, upstream strings in the eager zh-CN catalog and entry code): production
 // build measured 502.5 kB gz on 2026-11-29; raised to 505. Trimming the eager zh-CN catalog
 // (PIPELINE P3 首屏体积瘦身) is the way back under 500.
-const MAX_EAGER_KB = 505
+// D10 (sync15b upstream entry code + watchlist batch 3 / credentials 2b-2c / mailbox batch 2):
+// production build measured 509.7 kB gz on 2026-11-29 (eager zh-CN catalog +0.5 kB raw, the rest
+// entry code); raised to 512. The same P3 trimming item covers the way back.
+const MAX_EAGER_KB = 512
 
 // DALTON-HOOK(frontend-release-dir): fall back to DALTON_VITE_OUT_DIR so shared `pnpm build` checks the staged release dir
 const outDir = process.argv[2] || (process.env.DALTON_VITE_OUT_DIR || '').trim() || 'dist'

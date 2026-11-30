@@ -1094,6 +1094,9 @@ class LocalRunExecutor:
         outbound_blocked: Optional[bool] = None,
         # DALTON-HOOK(deliverable-text): pass per-message captured images on run_end
         images_by_message: Optional[Dict[str, Dict[str, str]]] = None,
+        # DALTON-HOOK(quota-exhaustion): pass plain-text channel fallback notice and model on run_end
+        channel_fallback_notice: Optional[str] = None,
+        channel_fallback_model: Optional[str] = None,
     ) -> None:
         """Write the closing frames to the per-run Stream (I6), exactly once.
 
@@ -1140,6 +1143,8 @@ class LocalRunExecutor:
             chart_layers=chart_layers,  # DALTON-HOOK(channel-chart-snapshot)
             outbound_blocked=outbound_blocked,  # DALTON-HOOK(channel-chart-snapshot)
             images_by_message=images_by_message,  # DALTON-HOOK(deliverable-text)
+            channel_fallback_notice=channel_fallback_notice,  # DALTON-HOOK(quota-exhaustion)
+            channel_fallback_model=channel_fallback_model,  # DALTON-HOOK(quota-exhaustion)
             redis_event_ttl=self.redis_event_ttl,
             max_stored_messages=self.max_stored_messages,
         )
@@ -1533,6 +1538,9 @@ class LocalRunExecutor:
                 outbound_blocked=metadata.get("persisted_outbound_blocked"),
                 # DALTON-HOOK(deliverable-text): forward per-message captured images on run_end
                 images_by_message=metadata.get("persisted_images_by_message"),
+                # DALTON-HOOK(quota-exhaustion): forward channel fallback notice and model on run_end
+                channel_fallback_notice=metadata.get("persisted_channel_fallback_notice"),
+                channel_fallback_model=metadata.get("persisted_channel_fallback_model"),
             )
 
             if status == "completed" and completion_callback:

@@ -4,7 +4,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import aclosing, contextmanager
 from functools import partial
-from typing import Annotated, Any, NotRequired, TypedDict, cast
+from typing import Any, NotRequired, TypedDict, cast
 
 import structlog
 from langchain.agents import create_agent
@@ -39,7 +39,10 @@ from ptc_agent.agent.middleware.background_subagent.registry import (
     BackgroundTaskRegistry,
     TransportLostError,
 )
-from ptc_agent.agent.middleware.background_subagent.task import BackgroundTask
+from ptc_agent.agent.middleware.background_subagent.task import (
+    BackgroundTask,
+    TaskAction,
+)
 from ptc_agent.agent.middleware.background_subagent.token_forwarder import (
     _SubagentTokenForwarder,
 )
@@ -185,25 +188,24 @@ _EXCLUDED_STATE_KEYS = {"messages", "todos", "structured_response"}
 
 # DALTON-HOOK(user-visible-text): the task-card title is user-visible. The
 # Args line below is the one description of `description` (one sentence, the
-# user's language, no internal id or tool name). The parameter annotations
-# do not repeat it.
-# DALTON-HOOK(prompt-compaction): update is running-only; resume is only for a
-# task the tool marks recoverable. The prompt arg names the parameter; the
-# items under 派发任务 live in <subagent_coordination>.
-# DALTON-HOOK(subagent-cancel): update appends instructions to a running task
-# and does not stop it; stopping uses ThreadStatus's stop.
+# user's language, no internal id or tool name).
+# DALTON-HOOK(prompt-compaction): the prompt arg points to "派发任务" in
+# <subagent_coordination>; user-cancelled tasks are not resumed without user
+# instruction.
+# DALTON-HOOK(subagent-cancel): Task(action="stop") is the primary stop entry
+# (update cannot stop a task); user-cancelled tasks are not auto-resumed.
 # DALTON-HOOK(computer-cli-tokens-off): omit `la models list` when CLI tokens are off.
-TASK_TOOL_DESCRIPTION = """Launch a subagent for complex, multi-step tasks.
+TASK_TOOL_DESCRIPTION = """Launch a subagent for complex, multi-step tasks, and message, resume or stop one you launched.
 
 Use for: Complex tasks, isolated research, context-heavy operations.
 NOT for: Simple 1-2 tool operations (do directly).
 
 Args:
-    description: Short title shown on the task card, in the user's language: one brief sentence saying what the work is doing. Do not include internal ids or tool names.
-    prompt: The subagent's instructions. It sees nothing of this conversation, so this prompt is the whole task. Include every item required under "派发任务" in <subagent_coordination> in the system prompt.
+    description: Short title shown on the task card, in the user's language: one brief sentence saying what the work is doing. Do not include internal ids or tool names. Required for "init".
+    prompt: The subagent's instructions. It sees nothing of this conversation, so this prompt is the whole task. Include every item required under "派发任务" in <subagent_coordination> in the system prompt. Required for "init", "update" and "resume".
     subagent_type: Which subagent to use (e.g. "general-purpose"). Required for "init".
-    action: "init" (new task, default), "update" (append instructions to a running task; to stop it, use ThreadStatus's stop), or "resume". 更新用于正在运行的任务；恢复仅用于工具明确标为可恢复的任务。用户取消的任务不自动恢复或重新派发。因超时、额度或执行中断而停止的任务，按返回的原因和恢复说明处理。
-    task_id: The target task's short alphanumeric ID. Required for "update" and "resume".
+    action: "init" (new task, default), "update" (append instructions to a running task; cannot stop a task), "resume" (continue a finished or stopped task from its checkpoint, with its prior context intact), "stop" (end a running task; "resume" can continue it later). 用户取消的任务未经用户明确要求不自动恢复或重新派发。因超时、额度或执行中断而停止的任务，按返回的原因和恢复说明处理。
+    task_id: The target task's short alphanumeric ID. Required for "update", "resume" and "stop".
     model: Run this task on another model instead of the subagent's own. Pass it only when the user asks for a model or a skill's procedure names one. On resume, omitted keeps the model the task last ran on.
     effort: How much work the subagent puts in: low, medium, high, xhigh or max. More than thinking: lower levels make fewer tool calls, keep to what was asked and may skip a search or a check; higher ones explore further, verify their work and persist longer, at more time and cost. Omitted, it runs at its own. Low to high covers most work, and medium is a good default where the model offers it; xhigh only when a task needs more than high gives. Frontier models offer every level; some open models, DeepSeek among them, have no medium. A level the model lacks runs at the next one below, and the reply says which. On resume, omitted keeps the effort the task last ran at.
 
@@ -596,15 +598,12 @@ async def arun_subagent_streaming(
                             await registry.flush_held_delta(bg_task, due_only=True)
                         except Exception as exc:
                             logger.debug("Subagent delta flush failed", error=str(exc))
-                    # A beat wakes the flush above and tells the orphan
-                    # collector the model call it beats for is still running.
+                    # A beat only wakes the flush above.
                     if (
                         mode == "custom"
                         and isinstance(data, dict)
                         and data.get("type") == HEARTBEAT_EVENT_TYPE
                     ):
-                        if bg_task is not None:
-                            await registry.note_alive(bg_task)
                         continue
                     if mode == "values":
                         last_state = data
@@ -837,35 +836,16 @@ def _create_task_tool(
         return md
 
     def task(
-        # DALTON-HOOK(user-visible-text): described once, in TASK_TOOL_DESCRIPTION.
-        description: str,
-        prompt: Annotated[
-            str,
-            "Detailed instructions for the subagent to execute",
-        ],
-        subagent_type: Annotated[
-            str | None,
-            "The type of subagent to use. Required for init action.",
-        ] = None,
-        action: Annotated[
-            str,
-            "'init' (default), 'update', or 'resume'",
-        ] = "init",
-        task_id: Annotated[
-            str | None,
-            "Task ID. Required for update and resume actions.",
-        ] = None,
-        model: Annotated[
-            str | None,
-            # DALTON-HOOK(computer-cli-tokens-off): omit `la models list` when CLI tokens are off.
-            "Model key to run on; only when the user asks for one or a skill's procedure names one.",
-        ] = None,
-        effort: Annotated[
-            DelegatedEffort | None,
-            "How much work the subagent puts in; omitted, its own effort on init and the last run's on resume.",
-        ] = None,
+        description: str | None = None,
+        prompt: str | None = None,
+        subagent_type: str | None = None,
+        action: TaskAction = "init",
+        task_id: str | None = None,
+        model: str | None = None,
+        effort: DelegatedEffort | None = None,
         runtime: ToolRuntime = None,  # type: ignore[assignment]
     ) -> str | ToolMessage | Command:
+        prompt = prompt or ""
         # Resolve subagent_type based on action
         effective_type = subagent_type
         if action == "update" or action == "resume":
@@ -943,35 +923,16 @@ def _create_task_tool(
         return return_command_with_state_update(result, runtime.tool_call_id)
 
     async def atask(
-        # DALTON-HOOK(user-visible-text): described once, in TASK_TOOL_DESCRIPTION.
-        description: str,
-        prompt: Annotated[
-            str,
-            "Detailed instructions for the subagent to execute",
-        ],
-        subagent_type: Annotated[
-            str | None,
-            "The type of subagent to use. Required for init action.",
-        ] = None,
-        action: Annotated[
-            str,
-            "'init' (default), 'update', or 'resume'",
-        ] = "init",
-        task_id: Annotated[
-            str | None,
-            "Task ID. Required for update and resume actions.",
-        ] = None,
-        model: Annotated[
-            str | None,
-            # DALTON-HOOK(computer-cli-tokens-off): omit `la models list` when CLI tokens are off.
-            "Model key to run on; only when the user asks for one or a skill's procedure names one.",
-        ] = None,
-        effort: Annotated[
-            DelegatedEffort | None,
-            "How much work the subagent puts in; omitted, its own effort on init and the last run's on resume.",
-        ] = None,
+        description: str | None = None,
+        prompt: str | None = None,
+        subagent_type: str | None = None,
+        action: TaskAction = "init",
+        task_id: str | None = None,
+        model: str | None = None,
+        effort: DelegatedEffort | None = None,
         runtime: ToolRuntime = None,  # type: ignore[assignment]
     ) -> str | ToolMessage | Command:
+        prompt = prompt or ""
         # Resolve subagent_type based on action
         effective_type = subagent_type
 

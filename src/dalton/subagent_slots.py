@@ -526,15 +526,6 @@ class SubagentSlotLease:
                     raise asyncio.CancelledError(
                         "Subagent cancelled while queued for slot"
                     )
-                # Delegate liveness stamping to registry.note_alive(task) without
-                # pre-writing task.alive_at, so workflow child heartbeats propagate
-                # to the owning workflow task (registry.note_alive skips propagation
-                # if task.alive_at was updated < 5s ago).
-                if registry is not None and hasattr(registry, "note_alive"):
-                    with contextlib.suppress(Exception):
-                        await registry.note_alive(task)
-                else:
-                    task.alive_at = self.clock()
                 if await self.try_acquire_once(mode="acquire"):
                     now = self.clock()
                     task.last_updated_at = now
@@ -543,11 +534,6 @@ class SubagentSlotLease:
                         and getattr(task, "stop_at", None) is None
                     ):
                         task.stop_at = deferred_stop_at + max(0.0, now - wait_started)
-                    if registry is not None and hasattr(registry, "note_alive"):
-                        with contextlib.suppress(Exception):
-                            await registry.note_alive(task)
-                    else:
-                        task.alive_at = now
                     break
         except asyncio.CancelledError:
             await self.release()

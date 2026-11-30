@@ -2283,9 +2283,18 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("workspace_file_download.py", "download_workspace_file_with_ticket"): CORE_CAPABILITY,  # one-time ticket from download-url
         ("chat_uploads.py", "get_chat_upload_endpoint"): CORE_CAPABILITY,
         ("chat_uploads.py", "cancel_chat_upload_endpoint"): CORE_CAPABILITY,
-        # --- watchlist.py (Personal Watchlist three-tier & outbox reconciler) ---
+        # --- watchlist.py (Personal Watchlist three-tier, custom columns, view presets, export & outbox reconciler) ---
         ("watchlist.py", "get_watchlist_endpoint"): CORE_CAPABILITY,
         ("watchlist.py", "get_watchlist_metrics_endpoint"): CORE_CAPABILITY,
+        ("watchlist.py", "list_watchlist_custom_columns_endpoint"): CORE_CAPABILITY,
+        ("watchlist.py", "create_watchlist_custom_column_endpoint"): CORE_CAPABILITY,
+        ("watchlist.py", "update_watchlist_custom_column_endpoint"): CORE_CAPABILITY,
+        ("watchlist.py", "delete_watchlist_custom_column_endpoint"): CORE_CAPABILITY,
+        ("watchlist.py", "list_watchlist_views_endpoint"): CORE_CAPABILITY,
+        ("watchlist.py", "create_watchlist_view_endpoint"): CORE_CAPABILITY,
+        ("watchlist.py", "update_watchlist_view_endpoint"): CORE_CAPABILITY,
+        ("watchlist.py", "delete_watchlist_view_endpoint"): CORE_CAPABILITY,
+        ("watchlist.py", "export_watchlist_csv_endpoint"): CORE_CAPABILITY,
         ("watchlist.py", "get_watchlist_tier_policies_endpoint"): CORE_CAPABILITY,
         ("watchlist.py", "preview_watchlist_tier_policy_endpoint"): CORE_CAPABILITY,
         ("watchlist.py", "update_watchlist_tier_policy_endpoint"): CORE_CAPABILITY,
@@ -2325,6 +2334,8 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("integrations_router.py", "feishu_integration_internal_events_endpoint"): CORE_CAPABILITY,
         # --- tracker_calendar_router.py (Everflow earnings tracker gate, §5.3, §6 item 2) ---
         ("tracker_calendar_router.py", "tracker_calendar_mcp_endpoint"): CapabilityId.FUND_AUTOMATIONS,
+        # --- market_digest_mail_router.py (Everflow market-digest Feishu mail token exchange, §4.1(2)) ---
+        ("market_digest_mail_router.py", "market_digest_mail_token_endpoint"): CapabilityId.FUND_AUTOMATIONS,
     }
 )
 

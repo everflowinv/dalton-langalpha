@@ -78,12 +78,13 @@ DEFAULT_DEPENDENCIES = [
     # Pinned to the version uv.lock gives the server, so a rebuilt image
     # cannot move the sandbox's Yahoo client ahead of it.
     "yfinance==1.8.0",
-    # DALTON-HOOK(sandbox-edgartools): SEC EDGAR client for the dalton-13f-tracker
-    # skill, pinned to uv.lock.
-    "edgartools==5.62.1",
     # market_protocol's session calendars, which tell the market-data servers
     # whether a bar has settled.
     "exchange-calendars==4.13.2",
+    # edgar_engine's EDGAR client, which the fundamentals server's ownership
+    # tools read through when no LangAlpha Data is configured. Pinned to the
+    # version uv.lock gives the server, as yfinance is.
+    "edgartools==5.62.1",
     # Visualization
     "matplotlib",
     "seaborn",

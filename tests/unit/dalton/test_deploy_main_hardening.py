@@ -423,6 +423,12 @@ exit 0
         (gw_seed / "tsconfig.json").write_text('{"compilerOptions":{}}\n')
         (gw_seed / "src/main.ts").write_text("export const v = 1;\n")
 
+    (seed / "scripts/dalton/research_runtime").mkdir(parents=True, exist_ok=True)
+    (seed / "scripts/dalton/research_runtime/.keep").write_text("")
+    (seed / "scripts/dalton/researchdata_bridge.py").write_text(
+        "import sys\nif '--self-test' in sys.argv:\n    print('researchdata-bridge self-test ok')\n    sys.exit(0)\n"
+    )
+
     subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
     subprocess.run(["git", "-C", str(seed), "commit", "-q", "-m", "v1"], check=True)
     subprocess.run(["git", "-C", str(seed), "branch", "-M", "dalton/main"], check=True)
@@ -431,6 +437,8 @@ exit 0
 
     repo = tmp_path / "repo"
     subprocess.run(["git", "clone", "-q", "-b", "dalton/main", str(origin), str(repo)], check=True)
+    (repo / ".venv/bin").mkdir(parents=True, exist_ok=True)
+    (repo / ".venv/bin/python").symlink_to(sys.executable)
     subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
 
@@ -574,9 +582,12 @@ case "${{1:-}}" in
         echo "{now_str} ok  16G /backups/fresh-${{n}}.dump" >> "{backup_log}"
       fi
       exit 0
-    elif [[ "$*" == *"com.dalton.researchdata-bridge"* ]] || [[ "$*" == *"com.dalton.channel-gateway"* ]]; then
+    elif [[ "$*" == *"com.dalton.researchdata-bridge"* ]] || [[ "$*" == *"com.dalton.channel-gateway"* ]] || [[ "$*" == *"com.dalton.research-host"* ]]; then
       exit 0
     fi
+    ;;
+  print)
+    exit 1
     ;;
   list)
     echo "123 0 com.dalton.researchdata-bridge"
@@ -640,7 +651,7 @@ case "${{1:-}}" in
     fi
     ;;
   compose)
-    if [ "${{2:-}}" = "config" ] && [ "${{3:-}}" = "--services" ]; then
+    if [[ "$*" == *"config --services"* ]]; then
       echo "backend"
       echo "crawler"
       exit 0
@@ -650,7 +661,7 @@ case "${{1:-}}" in
       echo "    volumes:"
       echo "      - ./web/releases:/srv-releases:ro"
       exit 0
-    elif [ "${{2:-}}" = "up" ]; then
+    elif [ "${{2:-}}" = "up" ] || [[ "$*" == *" up "* ]]; then
       cur_target=$(readlink "{repo}/web/releases/current" 2>/dev/null || echo none)
       echo "docker_compose_up:$*:current=${{cur_target}}" >> "{events_trace}"
       exit 0
@@ -672,6 +683,10 @@ if [[ "$*" == *":8000/health"* ]]; then
     exit 22
   fi
   echo "200"
+  exit 0
+fi
+if [[ "$*" == *":8960/healthz"* ]]; then
+  echo '{{"ok":true,"draining":false,"server_version":"1.0.0"}}'
   exit 0
 fi
 if [[ "$*" == *":8962/health"* ]]; then
@@ -802,6 +817,8 @@ def _wrapper_env_and_cmd(
         "DALTON_ALEMBIC_QUERY_RETRY_DELAY_S": "0",
         "DALTON_GATEWAY_WAIT_TIMEOUT": "20",
         "DALTON_GATEWAY_POLL_INTERVAL": "0",
+        "DALTON_BRIDGE_POLL_INTERVAL": "0",
+        "DALTON_RESEARCH_HOST_POLL_INTERVAL": "0",
     }
     if extra_env:
         env.update(extra_env)

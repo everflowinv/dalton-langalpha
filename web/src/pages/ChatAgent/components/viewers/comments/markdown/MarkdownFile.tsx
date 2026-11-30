@@ -50,6 +50,7 @@ export function MarkdownFile({ content, comments, onOpenFile, onAnchorLink, rend
           strategy={strategy}
           target={comments}
           modeHint={t('pageViewer:comments.modeHintMarkdown')}
+          touchHint={t('pageViewer:comments.modeHintMarkdownTouch')}
           title={markdownTitle}
         />
       )}

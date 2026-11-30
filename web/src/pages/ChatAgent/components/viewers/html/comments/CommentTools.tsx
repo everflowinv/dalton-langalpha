@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowUp, Check, CircleAlert, MessageSquare, MessageSquarePlus } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { TFunction } from 'i18next';
@@ -24,13 +24,18 @@ import { SendingGlyph } from './SendingGlyph';
 import { sameTarget, targetKey, threadOf } from '../../../artifactComments/destinations';
 import { useCommentDestinations } from '../../../artifactComments/useCommentDestinations';
 import { useOtherTimeframeRecords } from '../../../artifactComments/useOtherTimeframes';
+import { useCommentSurface } from './commentSurface';
 import type { CommentUi } from './useCommentUi';
 import './CommentTools.css';
 
 interface CommentToolsProps {
   tabId: string;
   workspaceId: string;
-  /** What the comments are on, as the tab holds it: an HTML file, or a chart. */
+  /**
+   * What the comments are on, as the tab holds it: an HTML file, or a chart.
+   * How they read is the surface's, as for the layer (`CommentSurface`): read
+   * only offers no mode and no Send all, and only the comments it shows count.
+   */
   target: ArtifactTarget;
   ui: CommentUi;
   /**
@@ -270,7 +275,7 @@ function SendAll({ comments, artifactId, workspaceId, doc, sends, bar, besideHol
       setBusy(false);
       // DALTON-HOOK(mobile-web): shared outcome formatter with MobileHtmlOverflowMenu
       setOutcome(summarizeSendAllOutcome(t, locale, outcomes, sender));
-      refreshArtifactComments(queryClient, [{ artifactId, workspaceId }], ALL);
+      refreshArtifactComments(queryClient, [{ artifactId, workspaceId, kind: doc.kind }], ALL);
     });
   };
 
@@ -350,16 +355,22 @@ function SendAll({ comments, artifactId, workspaceId, doc, sends, bar, besideHol
  * layer over it shows: the one the tab opened, or another a link led to.
  */
 export function CommentTools({
-  tabId, workspaceId, target, ui, variant = 'crumb', modeDisabled = false, modeTitle,
+  tabId, workspaceId, target, ui, variant = 'crumb', modeDisabled: modeOff = false, modeTitle,
 }: CommentToolsProps): React.ReactElement {
   const { t } = useTranslation();
+  const { readOnly, allowCleanup, shows } = useCommentSurface();
+  const modeDisabled = modeOff || readOnly;
+  // DALTON-HOOK(artifact-publishing-off): hide the point-and-click mode entry on deployment-disabled
+  // cleanup-only surfaces while keeping the historical comment list button visible.
+  const hideModeButton = readOnly === true && allowCleanup === true;
   const rootDir = useWorkspaceFolders()?.rootDir;
   const opened = targetFor(target.kind, target.path, rootDir);
   const doc: ArtifactTarget = { kind: opened.kind, path: ui.docOf(tabId, opened.path) };
   const recordQuery = useArtifactRecord(workspaceId, doc);
   const artifact = recordQuery.data;
   const commentsQuery = useArtifactComments(artifact?.artifact_id);
-  const comments = artifact === null ? NONE : commentsQuery.data;
+  const recorded = artifact === null ? NONE : commentsQuery.data;
+  const comments = useMemo(() => (recorded && shows ? recorded.filter(shows) : recorded), [recorded, shows]);
   // A chart counts every timeframe of its ticker, each kept on a record of
   // its own: its pins show only on their own, so the count says what the
   // others hold. This timeframe's comes from its comments, which move first.
@@ -377,7 +388,7 @@ export function CommentTools({
       : openLabel;
   // Drawn once there is something to say: the counts, or that they could not be read.
   const counts = (comments || failed) && <Counts open={open} unread={unread} bar={variant === 'bar'} failed={failed} />;
-  const sendAll = comments && artifact && (
+  const sendAll = !readOnly && comments && artifact && (
     <SendAll
       comments={comments}
       artifactId={artifact.artifact_id}
@@ -396,18 +407,20 @@ export function CommentTools({
     // with no chat beside (a phone).
     return (
       <>
-        <button
-          type="button"
-          onClick={() => ui.setMode(tabId, !mode)}
-          disabled={modeDisabled}
-          className={cn('chart-tool-btn', mode && 'chart-tool-btn-active')}
-          aria-pressed={mode}
-          aria-keyshortcuts="C"
-          aria-label={t('pageViewer:comments.comment')}
-          title={modeTitle ?? t('pageViewer:comments.modeTitle')}
-        >
-          <MessageSquarePlus size={14} />
-        </button>
+        {!hideModeButton && (
+          <button
+            type="button"
+            onClick={() => ui.setMode(tabId, !mode)}
+            disabled={modeDisabled}
+            className={cn('chart-tool-btn', mode && 'chart-tool-btn-active')}
+            aria-pressed={mode}
+            aria-keyshortcuts="C"
+            aria-label={t('pageViewer:comments.comment')}
+            title={modeTitle ?? t('pageViewer:comments.modeTitle')}
+          >
+            <MessageSquarePlus size={14} />
+          </button>
+        )}
         <button
           type="button"
           onClick={() => ui.setList(tabId, !listOpen)}
@@ -429,22 +442,24 @@ export function CommentTools({
     // mode's label folds away like theirs.
     return (
       <>
-        <Button
-          type="button"
-          variant={mode ? 'default' : 'outline'}
-          size="sm"
-          onClick={() => ui.setMode(tabId, !mode)}
-          disabled={modeDisabled}
-          // Its own edge while on, so the button keeps its size as it toggles.
-          className={cn(BAR_BUTTON, mode && 'border border-(--color-btn-primary-bg)')}
-          aria-pressed={mode}
-          aria-keyshortcuts="C"
-          aria-label={t('pageViewer:comments.comment')}
-          title={modeTitle ?? t('pageViewer:comments.modeTitle')}
-        >
-          <MessageSquarePlus className="h-3.5 w-3.5" />
-          <span className="hidden sm:inline">{t('pageViewer:comments.comment')}</span>
-        </Button>
+        {!hideModeButton && (
+          <Button
+            type="button"
+            variant={mode ? 'default' : 'outline'}
+            size="sm"
+            onClick={() => ui.setMode(tabId, !mode)}
+            disabled={modeDisabled}
+            // Its own edge while on, so the button keeps its size as it toggles.
+            className={cn(BAR_BUTTON, mode && 'border border-(--color-btn-primary-bg)')}
+            aria-pressed={mode}
+            aria-keyshortcuts="C"
+            aria-label={t('pageViewer:comments.comment')}
+            title={modeTitle ?? t('pageViewer:comments.modeTitle')}
+          >
+            <MessageSquarePlus className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">{t('pageViewer:comments.comment')}</span>
+          </Button>
+        )}
         <Button
           type="button"
           variant="outline"
@@ -466,21 +481,23 @@ export function CommentTools({
 
   return (
     <>
-      <button
-        type="button"
-        onClick={() => ui.setMode(tabId, !mode)}
-        disabled={modeDisabled}
-        // DALTON-HOOK(mobile-web): expand coarse-pointer touch target on comment mode button
-        className={cn('page-comment-mode-btn tap-target press shrink-0', mode && 'is-on')}
-        aria-pressed={mode}
-        aria-keyshortcuts="C"
-        // DALTON-HOOK(mobile-web): preserve accessible name when the text label hides on narrow phones
-        aria-label={t('pageViewer:comments.comment')}
-        title={modeTitle ?? t('pageViewer:comments.modeTitle')}
-      >
-        <MessageSquarePlus className="h-3.5 w-3.5" />
-        <span>{t('pageViewer:comments.comment')}</span>
-      </button>
+      {!hideModeButton && (
+        <button
+          type="button"
+          onClick={() => ui.setMode(tabId, !mode)}
+          disabled={modeDisabled}
+          // DALTON-HOOK(mobile-web): expand coarse-pointer touch target on comment mode button
+          className={cn('page-comment-mode-btn tap-target press shrink-0', mode && 'is-on')}
+          aria-pressed={mode}
+          aria-keyshortcuts="C"
+          // DALTON-HOOK(mobile-web): preserve accessible name when the text label hides on narrow phones
+          aria-label={t('pageViewer:comments.comment')}
+          title={modeTitle ?? t('pageViewer:comments.modeTitle')}
+        >
+          <MessageSquarePlus className="h-3.5 w-3.5" />
+          <span>{t('pageViewer:comments.comment')}</span>
+        </button>
+      )}
       <button
         type="button"
         onClick={() => ui.setList(tabId, !listOpen)}

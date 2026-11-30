@@ -661,12 +661,14 @@ class Library:
             key='alphaengine:'+document.split(':')[1]
         elif re.fullmatch(r'mail:\d+',document):
             if source!='sales-notes':raise ValueError('文档属于 sales-notes')
-            row=conn.execute('SELECT '+KEY_SQL+' AS doc_key FROM email_chunks WHERE id=?',(int(document.split(':')[1]),)).fetchone()
+            vis=self._email_chunks_visibility_clause(conn)
+            row=conn.execute('SELECT '+KEY_SQL+' AS doc_key FROM email_chunks WHERE id=? AND '+vis,(int(document.split(':')[1]),)).fetchone()
             if row is None or row['doc_key'].startswith('alphaengine:'):raise ValueError('邮件不存在或来源不符')
             key=row['doc_key']
         else:raise ValueError('需要搜索返回的 mail:/tmtb:/digest: 文档 ID')
         # 按 KEY_SQL 表达式比较走不了索引，1.5GB 的库每次读都要全表扫（实测 20–50 秒）；拆成可走索引的等价条件
-        sel='SELECT *, '+KEY_SQL+' AS doc_key FROM email_chunks WHERE '
+        vis=self._email_chunks_visibility_clause(conn)
+        sel='SELECT *, '+KEY_SQL+' AS doc_key FROM email_chunks WHERE '+vis+' AND '
         rows=conn.execute(sel+'message_id=? UNION ALL '+sel+"email_id=? AND COALESCE(message_id,'')='' "
                           +("UNION ALL "+sel+"id=? AND COALESCE(message_id,'')='' AND COALESCE(email_id,'')='' " if key.startswith('row:') else '')
                           +'ORDER BY chunk_index,id',(key,key)+((int(key[4:]),) if key.startswith('row:') else ())).fetchall()
@@ -694,6 +696,16 @@ class Library:
         result.update(page('\n\n'.join(parts),p));result['stored_chunks']=len(parts)
         result['read_note']='按原分块顺序读取全部已存内容；保留重复上下文头。历史导入可能截断，非未截断原件保证。'
         return {'ok':True,'status':'partial' if warnings else 'ok','document':result,'warnings':warnings}
+
+    @staticmethod
+    def _email_chunks_visibility_clause(conn):
+        cols={str(r[1]) for r in conn.execute('PRAGMA table_info(email_chunks)').fetchall()}
+        if 'batch_id' not in cols:
+            return '1=1'
+        has_commits=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='email_batch_commits'").fetchone() is not None
+        if not has_commits:
+            return "COALESCE(batch_id,'')=''"
+        return "(COALESCE(batch_id,'')='' OR EXISTS (SELECT 1 FROM email_batch_commits c WHERE c.batch_id=email_chunks.batch_id))"
 
     @staticmethod
     def digest_meta(row):
@@ -727,7 +739,9 @@ class Library:
             for layer in layers:
                 raw=layer=='raw'; table='email_chunks' if raw else 'chunks'
                 clauses=[];params=[]
-                if raw:clauses.append(KEY_SQL+(' LIKE ' if source=='tmtb' else ' NOT LIKE ')+"'alphaengine:%'")
+                if raw:
+                    clauses.append(KEY_SQL+(' LIKE ' if source=='tmtb' else ' NOT LIKE ')+"'alphaengine:%'")
+                    clauses.append(self._email_chunks_visibility_clause(conn))
                 if start:clauses.append('date>=?');params.append(start)
                 if end:clauses.append('date<=?');params.append(end)
                 if p.get('sender'):

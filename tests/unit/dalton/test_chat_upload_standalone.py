@@ -8,6 +8,7 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -920,7 +921,10 @@ class TestSandboxNetworkAndInitScript:
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 k, v = line.split("=", 1)
-                out[k.strip()] = v.strip()
+                v = v.strip()
+                if v and v[0] not in ("'", '"'):
+                    v = re.split(r"\s+#", v, maxsplit=1)[0].strip()
+                out[k.strip()] = v
             return out
 
         first = _parse_env(env_path)
@@ -983,7 +987,10 @@ class TestSandboxNetworkAndInitScript:
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 k, v = line.split("=", 1)
-                out[k.strip()] = v.strip()
+                v = v.strip()
+                if v and v[0] not in ("'", '"'):
+                    v = re.split(r"\s+#", v, maxsplit=1)[0].strip()
+                out[k.strip()] = v
             return out
 
         # 1. --env-file flag is removed
@@ -1346,7 +1353,6 @@ class TestSandboxNetworkAndInitScript:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Decision 2 + r3 #6: DALTON_TRUSTED_PROXIES derives from DALTON_CORE_INTERNAL_SUBNET so changing subnet keeps both aligned."""
-        import re
         from types import SimpleNamespace
         import yaml
 
@@ -1382,7 +1388,10 @@ class TestSandboxNetworkAndInitScript:
             for line in path.read_text(encoding="utf-8").splitlines():
                 if line and not line.startswith("#") and "=" in line:
                     k, v = line.split("=", 1)
-                    out[k.strip()] = v.strip()
+                    v = v.strip()
+                    if v and v[0] not in ("'", '"'):
+                        v = re.split(r"\s+#", v, maxsplit=1)[0].strip()
+                    out[k.strip()] = v
             return out
 
         def _resolve_compose_expr(expr: str, env_map: dict[str, str]) -> str:
@@ -5265,7 +5274,10 @@ class TestSandboxNetworkAndInitScript:
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 k, v = line.split("=", 1)
-                out[k.strip()] = v.strip()
+                v = v.strip()
+                if v and v[0] not in ("'", '"'):
+                    v = re.split(r"\s+#", v, maxsplit=1)[0].strip()
+                out[k.strip()] = v
             return out
 
         for idx, v6_loopback in enumerate(
@@ -5643,7 +5655,6 @@ class TestSandboxNetworkAndInitScript:
         3. STANDALONE-DEPLOY.md sections 3.2, 3.4, 4.1 match the r17 guidance.
         """
         import json
-        import re
         import shutil
         import tarfile
         import yaml

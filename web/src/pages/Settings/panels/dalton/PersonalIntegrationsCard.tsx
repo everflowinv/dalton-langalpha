@@ -84,7 +84,7 @@ const SERVICE_META: Record<
   },
   'feishu:mail': {
     title: '飞书邮箱',
-    subtitle: '在私密对话中检索和阅读本人飞书邮件，按需开启二次确认发信。',
+    subtitle: '连接本人飞书邮箱并查看授权状态（当前为只读授权）。',
     capability: 'feishu_mail',
   },
   'google:mail': {
@@ -395,7 +395,15 @@ export function PersonalIntegrationsCard() {
       if (errorCode === 'missing_required_scopes') {
         setBanner({
           tone: 'warning',
-          text: '授权时请勾选「日历事件」等基础权限，重新点击连接即可完成配置。',
+          text:
+            cbService === 'mail'
+              ? '授权时请勾选「邮箱读取」等基础权限，重新点击连接即可完成配置。'
+              : '授权时请勾选「日历事件」等基础权限，重新点击连接即可完成配置。',
+        });
+      } else if (errorCode === 'unexpected_write_scopes') {
+        setBanner({
+          tone: 'warning',
+          text: 'Google 返回了未请求的写入权限，为安全起见本次连接未保存；请先在 Google 账号权限页撤销旧授权后再重新连接。',
         });
       } else if (errorCode === 'missing_refresh_token_on_account_switch') {
         setBanner({
@@ -959,6 +967,18 @@ export function PersonalIntegrationsCard() {
       (data?.active_purges?.length ?? 0) > 0,
   );
 
+  const hasVisibleFeishuMail = visibleRows.some(
+    (row) => row.provider === 'feishu' && row.service === 'mail',
+  );
+  const hasVisibleGoogleMail = visibleRows.some(
+    (row) => row.provider === 'google' && row.service === 'mail',
+  );
+  const cardDescription = hasVisibleGoogleMail
+    ? '授权连接你的个人日历或邮箱，查看连接与授权状态。'
+    : hasVisibleFeishuMail
+      ? '授权连接你的个人日历或飞书邮箱，管理连接与授权状态。'
+      : '授权连接你的个人 Google 日历或飞书日历，在私密对话中查看日程和空闲时间。';
+
   if (!anyCapEnabled && !hasExistingHistory && !displayBanner && !isLoading) {
     return null;
   }
@@ -967,7 +987,7 @@ export function PersonalIntegrationsCard() {
     <DaltonSettingsCard
       id="dalton-personal-integrations"
       title="个人日历与邮箱连接"
-      description="授权连接你的个人 Google 日历或飞书日历，在私密对话中查看日程和空闲时间。"
+      description={cardDescription}
       layout="padded"
       bodyClassName="space-y-4"
       action={
@@ -1109,7 +1129,9 @@ export function PersonalIntegrationsCard() {
                       {conn && conn.status === 'needs_reauth' && !conn.client_rotated && (
                         <span className="block text-(--color-warning)">
                           {conn.last_error_code === 'missing_required_scopes'
-                            ? '请重新授权并勾选「日历事件」权限。'
+                            ? row.service === 'mail'
+                              ? '请重新授权并勾选邮箱读取权限。'
+                              : '请重新授权并勾选「日历事件」权限。'
                             : '当前授权已失效，点击「重新授权」即可恢复使用。'}
                         </span>
                       )}
