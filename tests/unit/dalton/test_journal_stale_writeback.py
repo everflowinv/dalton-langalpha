@@ -366,12 +366,25 @@ async def test_dalton_complete_passes_claimed_attempt_to_failed(
 @pytest.mark.asyncio
 async def test_done_locks_parent_then_checks_attempts_in_transaction() -> None:
     """`complete_journal_done` runs in a transaction/savepoint, locks the
-    parent row by `invocation_id` with `FOR UPDATE` first, reads settled
-    `call_seq`s from `dalton_llm_journal_attempts` in the next statement, and
-    branches both parent billing/usage and attempt insertion from that single
-    per-call_seq decision."""
-    for settled_rows, expect_cost_added in (
-        ([{"call_seq": 1}], False),
+    parent row by `invocation_id` with `FOR UPDATE` first, reads existing
+    attempt detail rows from `dalton_llm_journal_attempts` in the next
+    statement, and branches both parent billing/usage and attempt insertion
+    from that single per-call_seq decision."""
+    for existing_rows, expect_cost_added in (
+        (
+            [
+                {
+                    "attempt": 2,
+                    "call_seq": 1,
+                    "cash_usd": Decimal("0.5"),
+                    "notional_usd": Decimal("0.7"),
+                    "usage_known": True,
+                    "unknown_usage_calls": 0,
+                    "usage": {"total_tokens": 10},
+                }
+            ],
+            False,
+        ),
         ([], True),
     ):
         executed: list[tuple[str, tuple[Any, ...]]] = []
@@ -388,7 +401,7 @@ async def test_done_locks_parent_then_checks_attempts_in_transaction() -> None:
             {"state": "indeterminate"},
             {"invocation_id": "inv-lock-1", "state": "done", "attempt": 2},
         ]
-        cur.fetchall.return_value = settled_rows
+        cur.fetchall.return_value = existing_rows
 
         @asynccontextmanager
         async def _tx():
@@ -422,12 +435,10 @@ async def test_done_locks_parent_then_checks_attempts_in_transaction() -> None:
         assert lock_params == ("inv-lock-1",)
 
         check_sql, check_params = executed[1]
-        assert "SELECT call_seq" in check_sql
+        assert "SELECT attempt, call_seq, cash_usd, notional_usd, usage_known, unknown_usage_calls, usage" in check_sql
         assert "FROM dalton_llm_journal_attempts" in check_sql
-        assert "cash_usd <> 0" in check_sql
-        assert "notional_usd <> 0" in check_sql
-        assert "usage_known = TRUE" in check_sql
-        assert check_params == ("inv-lock-1", 2)
+        assert "WHERE invocation_id = %s" in check_sql
+        assert check_params == ("inv-lock-1",)
 
         upd_sql, _upd_params = executed[2]
         assert "WHERE invocation_id = %s AND attempt = %s" in upd_sql
@@ -447,11 +458,24 @@ async def test_done_locks_parent_then_checks_attempts_in_transaction() -> None:
 @pytest.mark.asyncio
 async def test_failed_indeterminate_locks_parent_in_transaction() -> None:
     """`complete_journal_failed(..., state='indeterminate')` locks the parent
-    row by `invocation_id` first inside a transaction/savepoint, reads settled
-    `call_seq`s, and skips parent cost/usage addition when already settled."""
-    for settled_rows, expect_cost_added in (
+    row by `invocation_id` first inside a transaction/savepoint, reads existing
+    detail rows, and skips parent cost/usage addition when already settled."""
+    for existing_rows, expect_cost_added in (
         ([], True),
-        ([{"call_seq": 1}], False),
+        (
+            [
+                {
+                    "attempt": 1,
+                    "call_seq": 1,
+                    "cash_usd": Decimal("0.5"),
+                    "notional_usd": Decimal("0.7"),
+                    "usage_known": True,
+                    "unknown_usage_calls": 0,
+                    "usage": {"total_tokens": 10},
+                }
+            ],
+            False,
+        ),
     ):
         executed: list[tuple[str, tuple[Any, ...]]] = []
         tx_entered = 0
@@ -467,7 +491,7 @@ async def test_failed_indeterminate_locks_parent_in_transaction() -> None:
             {"state": "pending"},
             {"invocation_id": "inv-lock-2", "state": "indeterminate", "attempt": 1},
         ]
-        cur.fetchall.return_value = settled_rows
+        cur.fetchall.return_value = existing_rows
 
         @asynccontextmanager
         async def _tx():
@@ -502,9 +526,9 @@ async def test_failed_indeterminate_locks_parent_in_transaction() -> None:
         assert lock_params == ("inv-lock-2",)
 
         check_sql, check_params = executed[1]
-        assert "SELECT call_seq" in check_sql
+        assert "SELECT attempt, call_seq, cash_usd, notional_usd, usage_known, unknown_usage_calls, usage" in check_sql
         assert "FROM dalton_llm_journal_attempts" in check_sql
-        assert check_params == ("inv-lock-2", 1)
+        assert check_params == ("inv-lock-2",)
 
         upd_sql, _ = executed[2]
         assert "UPDATE dalton_llm_journal" in upd_sql
@@ -522,9 +546,10 @@ async def test_failed_indeterminate_locks_parent_in_transaction() -> None:
 
 @pytest.mark.asyncio
 async def test_done_partial_settlement_adds_only_unsettled_call_seq_delta() -> None:
-    """When `call_seq=1` is already settled and `call_seq=2` is unsettled,
-    `complete_journal_done` adds only `call_seq=2`'s cost and usage delta to
-    the parent row and inserts/upgrades only `call_seq=2` in the attempt ledger."""
+    """When `call_seq=1` is already settled and `call_seq=2` is an unsettled
+    placeholder, `complete_journal_done` adds only `call_seq=2`'s cost and usage
+    delta, refreshes unknown-usage flags from the settled detail rows, and
+    inserts/upgrades only `call_seq=2` in the attempt ledger."""
     import json
 
     executed: list[tuple[str, tuple[Any, ...]]] = []
@@ -540,7 +565,28 @@ async def test_done_partial_settlement_adds_only_unsettled_call_seq_delta() -> N
         {"state": "indeterminate"},
         {"invocation_id": "inv-partial-1", "state": "done", "attempt": 1},
     ]
-    cur.fetchall.return_value = [{"call_seq": 1}]
+    u1 = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+    u2 = {"input_tokens": 150, "output_tokens": 50, "total_tokens": 200}
+    cur.fetchall.return_value = [
+        {
+            "attempt": 1,
+            "call_seq": 1,
+            "cash_usd": Decimal("0.3"),
+            "notional_usd": Decimal("0.4"),
+            "usage_known": True,
+            "unknown_usage_calls": 0,
+            "usage": u1,
+        },
+        {
+            "attempt": 1,
+            "call_seq": 2,
+            "cash_usd": Decimal("0"),
+            "notional_usd": Decimal("0"),
+            "usage_known": False,
+            "unknown_usage_calls": 1,
+            "usage": {"usage_known": False, "unknown_usage_calls": 1},
+        },
+    ]
 
     @asynccontextmanager
     async def _tx():
@@ -549,9 +595,6 @@ async def test_done_partial_settlement_adds_only_unsettled_call_seq_delta() -> N
     conn = create_autospec(psycopg.AsyncConnection, instance=True)
     conn.cursor.return_value = cur
     conn.transaction.side_effect = _tx
-
-    u1 = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
-    u2 = {"input_tokens": 150, "output_tokens": 50, "total_tokens": 200}
 
     res = await journal_mod.complete_journal_done(
         "inv-partial-1",
@@ -577,7 +620,187 @@ async def test_done_partial_settlement_adds_only_unsettled_call_seq_delta() -> N
     assert delta_usage["output_tokens"] == 50
     assert delta_usage["total_tokens"] == 200
     assert delta_usage["per_call_usages"] == [u2]
+    assert delta_usage["usage_known"] is True
+    assert delta_usage["unknown_usage_calls"] == 0
     assert upd_params[2] == Decimal("0.5")
     assert upd_params[3] == Decimal("0.7")
     unsettled_records = json.loads(upd_params[-3])
     assert [r["call_seq"] for r in unsettled_records] == [2]
+
+
+@pytest.mark.asyncio
+async def test_partial_token_placeholder_repeat_and_upgrade_delta_plan() -> None:
+    """Repeating a zero-cost `usage_known=False` placeholder with partial tokens
+    yields zero token delta and no extra `per_call_usages`; upgrading it later
+    yields only the token difference (`new - old`) and replaces `per_call_usages`
+    from the post-settlement detail rows."""
+    import json
+
+    u1 = {"input_tokens": 50, "output_tokens": 10, "total_tokens": 60}
+    existing_rows = [
+        {
+            "attempt": 1,
+            "call_seq": 1,
+            "cash_usd": Decimal("0.2"),
+            "notional_usd": Decimal("0.3"),
+            "usage_known": True,
+            "unknown_usage_calls": 0,
+            "usage": u1,
+        },
+        {
+            "attempt": 2,
+            "call_seq": 1,
+            "cash_usd": Decimal("0"),
+            "notional_usd": Decimal("0"),
+            "usage_known": False,
+            "unknown_usage_calls": 1,
+            "usage": {"total_tokens": 10},
+        },
+    ]
+
+    # 1. Repeat with identical partial tokens -> 0 token delta, no per_call_usages appended
+    executed_rep: list[tuple[str, tuple[Any, ...]]] = []
+    cur_rep = create_autospec(psycopg.AsyncCursor, instance=True)
+    cur_rep.__aenter__.return_value = cur_rep
+    cur_rep.__aexit__.return_value = None
+
+    async def _exec_rep(sql: str, params: tuple[Any, ...] = ()) -> None:
+        executed_rep.append((sql, tuple(params)))
+
+    cur_rep.execute.side_effect = _exec_rep
+    cur_rep.fetchone.side_effect = [
+        {"state": "indeterminate"},
+        {"invocation_id": "inv-pt-1", "state": "indeterminate", "attempt": 2},
+    ]
+    cur_rep.fetchall.return_value = existing_rows
+
+    @asynccontextmanager
+    async def _tx():
+        yield None
+
+    conn_rep = create_autospec(psycopg.AsyncConnection, instance=True)
+    conn_rep.cursor.return_value = cur_rep
+    conn_rep.transaction.side_effect = _tx
+
+    await journal_mod.complete_journal_failed(
+        "inv-pt-1",
+        attempt=2,
+        error_kind="cancelled",
+        error_text="repeat partial placeholder",
+        state="indeterminate",
+        usage={"total_tokens": 70, "usage_known": False, "unknown_usage_calls": 1},
+        attempt_usage={"total_tokens": 10},
+        cash_usd=Decimal("0"),
+        notional_usd=Decimal("0"),
+        usage_known=False,
+        unknown_usage_calls=1,
+        conn=conn_rep,
+    )
+    rep_sql, rep_params = executed_rep[2]
+    rep_delta = json.loads(rep_params[5])
+    assert "total_tokens" not in rep_delta
+    assert "per_call_usages" not in rep_delta
+    assert rep_delta["usage_known"] is False
+    assert rep_delta["unknown_usage_calls"] == 1
+    assert "jsonb_concat(CASE WHEN dalton_llm_journal.usage" in rep_sql
+
+    # 2. Upgrade with higher final tokens -> delta = new - old, replace per_call_usages
+    executed_upg: list[tuple[str, tuple[Any, ...]]] = []
+    cur_upg = create_autospec(psycopg.AsyncCursor, instance=True)
+    cur_upg.__aenter__.return_value = cur_upg
+    cur_upg.__aexit__.return_value = None
+
+    async def _exec_upg(sql: str, params: tuple[Any, ...] = ()) -> None:
+        executed_upg.append((sql, tuple(params)))
+
+    cur_upg.execute.side_effect = _exec_upg
+    cur_upg.fetchone.side_effect = [
+        {"state": "indeterminate"},
+        {"invocation_id": "inv-pt-1", "state": "done", "attempt": 2},
+    ]
+    cur_upg.fetchall.return_value = existing_rows
+    conn_upg = create_autospec(psycopg.AsyncConnection, instance=True)
+    conn_upg.cursor.return_value = cur_upg
+    conn_upg.transaction.side_effect = _tx
+
+    final_u2 = {"input_tokens": 10, "output_tokens": 15, "total_tokens": 25}
+    await journal_mod.complete_journal_done(
+        "inv-pt-1",
+        attempt=2,
+        response={"text": "ok"},
+        usage={"input_tokens": 60, "output_tokens": 25, "total_tokens": 85},
+        attempt_usage=final_u2,
+        cash_usd=Decimal("0.4"),
+        notional_usd=Decimal("0.6"),
+        conn=conn_upg,
+    )
+    upg_sql, upg_params = executed_upg[2]
+    upg_delta = json.loads(upg_params[1])
+    assert upg_delta["input_tokens"] == 10
+    assert upg_delta["output_tokens"] == 15
+    assert upg_delta["total_tokens"] == 15  # 25 - 10
+    assert upg_delta["per_call_usages"] == [u1, final_u2]
+    assert upg_delta["usage_known"] is True
+    assert upg_delta["unknown_usage_calls"] == 0
+    assert "jsonb_concat(CASE WHEN dalton_llm_journal.usage" not in upg_sql.split("late_parent_sync AS (")[0]
+
+
+@pytest.mark.asyncio
+async def test_first_writeback_uses_call_records_even_when_outer_args_are_default() -> None:
+    """When `call_records` is provided on the first writeback with default outer
+    `cash_usd`/`notional_usd`/`usage`, parent costs and usage are derived from
+    `call_records` instead of outer defaults."""
+    import json
+
+    executed: list[tuple[str, tuple[Any, ...]]] = []
+    cur = create_autospec(psycopg.AsyncCursor, instance=True)
+    cur.__aenter__.return_value = cur
+    cur.__aexit__.return_value = None
+
+    async def _exec(sql: str, params: tuple[Any, ...] = ()) -> None:
+        executed.append((sql, tuple(params)))
+
+    cur.execute.side_effect = _exec
+    cur.fetchone.side_effect = [
+        {"state": "pending"},
+        {"invocation_id": "inv-rec-1", "state": "done", "attempt": 1},
+    ]
+    cur.fetchall.return_value = []
+
+    @asynccontextmanager
+    async def _tx():
+        yield None
+
+    conn = create_autospec(psycopg.AsyncConnection, instance=True)
+    conn.cursor.return_value = cur
+    conn.transaction.side_effect = _tx
+
+    u1 = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+    await journal_mod.complete_journal_done(
+        "inv-rec-1",
+        attempt=1,
+        response={"text": "ok"},
+        call_records=[
+            {
+                "call_seq": 1,
+                "outcome": "done",
+                "usage": u1,
+                "cash_usd": Decimal("0.3"),
+                "notional_usd": Decimal("0.4"),
+                "usage_known": True,
+                "unknown_usage_calls": 0,
+            }
+        ],
+        conn=conn,
+    )
+    upd_sql, upd_params = executed[2]
+    assert "FROM (VALUES (%s::jsonb)) AS d(u)" in upd_sql
+    delta_usage = json.loads(upd_params[1])
+    assert delta_usage["input_tokens"] == 100
+    assert delta_usage["output_tokens"] == 20
+    assert delta_usage["total_tokens"] == 120
+    assert delta_usage["per_call_usages"] == [u1]
+    assert delta_usage["usage_known"] is True
+    assert delta_usage["unknown_usage_calls"] == 0
+    assert upd_params[2] == Decimal("0.3")
+    assert upd_params[3] == Decimal("0.4")

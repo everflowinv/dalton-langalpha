@@ -363,6 +363,8 @@ async def test_partial_settlement_bills_only_placeholder_call_seq(
     assert row["usage"]["input_tokens"] == 250
     assert row["usage"]["output_tokens"] == 70
     assert row["usage"]["total_tokens"] == 320
+    assert row["usage"]["usage_known"] is True
+    assert row["usage"]["unknown_usage_calls"] == 0
     per_call = row["usage"]["per_call_usages"]
     assert len(per_call) == 2
     assert [int(c["total_tokens"]) for c in per_call] == [120, 200]
@@ -675,3 +677,362 @@ async def test_overlapping_stale_attempt_writebacks_after_takeover_count_cost_on
     assert Decimal(str(attempts[0]["notional_usd"])) == Decimal("0.7")
     assert attempts[0]["usage_known"] is True
     assert attempts[0]["usage"]["total_tokens"] == 120
+
+
+async def test_zero_cost_partial_token_placeholder_repeat_and_upgrade_counts_delta_once(
+    patched_get_db_connection,
+):
+    """Trigger 1 (r6): repeating a zero-cost `usage_known=False` `indeterminate`
+    carrying partial tokens on `attempt=2` must not double-count tokens or append
+    duplicate `per_call_usages`; upgrading it later must add only the token delta
+    (`new - old`) and keep parent and detail rows consistent."""
+    inv = "test-partial-tok-placeholder-" + uuid.uuid4().hex
+    attempt1 = await _claim(inv)
+    assert attempt1 == 1
+
+    u1 = {"input_tokens": 50, "output_tokens": 10, "total_tokens": 60}
+    await complete_journal_failed(
+        inv,
+        attempt=attempt1,
+        error_kind="timeout",
+        error_text="attempt 1 timed out after tokens reported",
+        state="indeterminate",
+        usage=u1,
+        cash_usd=Decimal("0.2"),
+        notional_usd=Decimal("0.3"),
+    )
+
+    action, reclaimed = await claim_journal_invocation(
+        invocation_id=inv,
+        user_id=None,
+        scope_ref="test:late-done",
+        purpose="test",
+        model_key="claude-opus-5-5",
+        provider="anthropic",
+        billing_type="cash",
+        request_hash="h-" + inv,
+        resend_indeterminate=True,
+    )
+    assert action == "claimed"
+    attempt2 = int(reclaimed["attempt"])
+    assert attempt2 == 2
+
+    partial_u2 = {"total_tokens": 10}
+    for _ in range(2):
+        res = await complete_journal_failed(
+            inv,
+            attempt=attempt2,
+            error_kind="cancelled",
+            error_text="attempt 2 cancelled with partial tokens and zero cost",
+            state="indeterminate",
+            usage={
+                "input_tokens": 50,
+                "output_tokens": 10,
+                "total_tokens": 70,
+                "usage_known": False,
+                "unknown_usage_calls": 1,
+            },
+            attempt_usage=partial_u2,
+            cash_usd=Decimal("0"),
+            notional_usd=Decimal("0"),
+            usage_known=False,
+            unknown_usage_calls=1,
+        )
+        assert res is not None
+        assert res["state"] == "indeterminate"
+
+    mid_row = await fetch_journal_entry(inv)
+    assert mid_row is not None
+    assert Decimal(str(mid_row["cash_usd"])) == Decimal("0.2")
+    assert Decimal(str(mid_row["notional_usd"])) == Decimal("0.3")
+    assert mid_row["usage"]["input_tokens"] == 50
+    assert mid_row["usage"]["output_tokens"] == 10
+    assert mid_row["usage"]["total_tokens"] == 70
+    assert mid_row["usage"]["usage_known"] is False
+    assert mid_row["usage"]["unknown_usage_calls"] == 1
+    mid_per_call = mid_row["usage"]["per_call_usages"]
+    assert len(mid_per_call) == 2
+    assert [int(c["total_tokens"]) for c in mid_per_call] == [60, 10]
+
+    mid_att2 = await _fetch_attempts(patched_get_db_connection, inv, attempt2)
+    assert len(mid_att2) == 1
+    assert Decimal(str(mid_att2[0]["cash_usd"])) == Decimal("0")
+    assert Decimal(str(mid_att2[0]["notional_usd"])) == Decimal("0")
+    assert mid_att2[0]["usage_known"] is False
+    assert mid_att2[0]["unknown_usage_calls"] == 1
+    assert mid_att2[0]["usage"]["total_tokens"] == 10
+
+    # Now upgrade the partial-token placeholder with final cost and tokens.
+    final_u2 = {"input_tokens": 10, "output_tokens": 15, "total_tokens": 25}
+    done_res = await complete_journal_done(
+        inv,
+        attempt=attempt2,
+        response={"text": "ok-upgraded"},
+        usage={
+            "input_tokens": 60,
+            "output_tokens": 25,
+            "total_tokens": 85,
+            "per_call_usages": [u1, final_u2],
+        },
+        attempt_usage=final_u2,
+        cash_usd=Decimal("0.4"),
+        notional_usd=Decimal("0.6"),
+    )
+    assert done_res is not None
+    assert done_res["state"] == "done"
+
+    row = await fetch_journal_entry(inv)
+    assert row is not None
+    assert row["state"] == "done"
+    assert Decimal(str(row["cash_usd"])) == Decimal("0.6")
+    assert Decimal(str(row["notional_usd"])) == Decimal("0.9")
+    assert row["usage"]["input_tokens"] == 60
+    assert row["usage"]["output_tokens"] == 25
+    assert row["usage"]["total_tokens"] == 85
+    assert row["usage"]["usage_known"] is True
+    assert row["usage"]["unknown_usage_calls"] == 0
+    per_call = row["usage"]["per_call_usages"]
+    assert len(per_call) == 2
+    assert [int(c["total_tokens"]) for c in per_call] == [60, 25]
+
+    att1_rows = await _fetch_attempts(patched_get_db_connection, inv, attempt1)
+    att2_rows = await _fetch_attempts(patched_get_db_connection, inv, attempt2)
+    assert len(att1_rows) == 1 and len(att2_rows) == 1
+    all_details = att1_rows + att2_rows
+    assert sum(Decimal(str(r["cash_usd"])) for r in all_details) == Decimal(str(row["cash_usd"]))
+    assert sum(Decimal(str(r["notional_usd"])) for r in all_details) == Decimal(str(row["notional_usd"]))
+    assert sum(int(r["usage"]["total_tokens"]) for r in all_details) == row["usage"]["total_tokens"]
+    assert all(r["usage_known"] is True and r["unknown_usage_calls"] == 0 for r in all_details)
+
+
+async def test_first_writeback_with_call_records_uses_records_over_default_outer_args(
+    patched_get_db_connection,
+):
+    """Trigger 2 (r6): on the first writeback when `call_records` carries real
+    cost and tokens while outer `cash_usd`/`notional_usd`/`usage` use defaults,
+    both `complete_journal_done` and `complete_journal_failed` must derive parent
+    costs, tokens, `per_call_usages`, and unknown-usage flags from `call_records`."""
+    u1 = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+    u2 = {"input_tokens": 150, "output_tokens": 50, "total_tokens": 200}
+
+    # Case A: first writeback is `complete_journal_done` with outer defaults
+    inv_done = "test-records-default-done-" + uuid.uuid4().hex
+    att_done = await _claim(inv_done)
+    await complete_journal_done(
+        inv_done,
+        attempt=att_done,
+        response={"text": "ok-from-records"},
+        call_records=[
+            {
+                "call_seq": 1,
+                "outcome": "done",
+                "usage": u1,
+                "cash_usd": Decimal("0.3"),
+                "notional_usd": Decimal("0.4"),
+                "usage_known": True,
+                "unknown_usage_calls": 0,
+            },
+            {
+                "call_seq": 2,
+                "outcome": "done",
+                "usage": u2,
+                "cash_usd": Decimal("0.5"),
+                "notional_usd": Decimal("0.7"),
+                "usage_known": True,
+                "unknown_usage_calls": 0,
+            },
+        ],
+    )
+
+    done_row = await fetch_journal_entry(inv_done)
+    assert done_row is not None
+    assert done_row["state"] == "done"
+    assert Decimal(str(done_row["cash_usd"])) == Decimal("0.8")
+    assert Decimal(str(done_row["notional_usd"])) == Decimal("1.1")
+    assert done_row["usage"]["input_tokens"] == 250
+    assert done_row["usage"]["output_tokens"] == 70
+    assert done_row["usage"]["total_tokens"] == 320
+    assert done_row["usage"]["usage_known"] is True
+    assert done_row["usage"]["unknown_usage_calls"] == 0
+    done_per_call = done_row["usage"]["per_call_usages"]
+    assert len(done_per_call) == 2
+    assert [int(c["total_tokens"]) for c in done_per_call] == [120, 200]
+
+    done_details = await _fetch_attempts(patched_get_db_connection, inv_done, att_done)
+    assert len(done_details) == 2
+    assert sum(Decimal(str(r["cash_usd"])) for r in done_details) == Decimal(str(done_row["cash_usd"]))
+    assert sum(Decimal(str(r["notional_usd"])) for r in done_details) == Decimal(str(done_row["notional_usd"]))
+    assert sum(int(r["usage"]["total_tokens"]) for r in done_details) == done_row["usage"]["total_tokens"]
+
+    # Case B: first writeback is `complete_journal_failed(..., state='indeterminate')`
+    # with outer defaults and mixed settled + unknown placeholder call_records
+    inv_fail = "test-records-default-fail-" + uuid.uuid4().hex
+    att_fail = await _claim(inv_fail)
+    mixed_records = [
+        {
+            "call_seq": 1,
+            "outcome": "done",
+            "usage": u1,
+            "cash_usd": Decimal("0.3"),
+            "notional_usd": Decimal("0.4"),
+            "usage_known": True,
+            "unknown_usage_calls": 0,
+        },
+        {
+            "call_seq": 2,
+            "outcome": "indeterminate",
+            "error_kind": "timeout",
+            "usage": {"usage_known": False, "unknown_usage_calls": 1},
+            "cash_usd": Decimal("0"),
+            "notional_usd": Decimal("0"),
+            "usage_known": False,
+            "unknown_usage_calls": 1,
+        },
+    ]
+    for _ in range(2):
+        await complete_journal_failed(
+            inv_fail,
+            attempt=att_fail,
+            error_kind="timeout",
+            error_text="second call timed out",
+            state="indeterminate",
+            call_records=mixed_records,
+        )
+
+    fail_row = await fetch_journal_entry(inv_fail)
+    assert fail_row is not None
+    assert fail_row["state"] == "indeterminate"
+    assert Decimal(str(fail_row["cash_usd"])) == Decimal("0.3")
+    assert Decimal(str(fail_row["notional_usd"])) == Decimal("0.4")
+    assert fail_row["usage"]["input_tokens"] == 100
+    assert fail_row["usage"]["output_tokens"] == 20
+    assert fail_row["usage"]["total_tokens"] == 120
+    assert fail_row["usage"]["usage_known"] is False
+    assert fail_row["usage"]["unknown_usage_calls"] == 1
+    fail_per_call = fail_row["usage"]["per_call_usages"]
+    assert len(fail_per_call) == 1
+    assert [int(c["total_tokens"]) for c in fail_per_call] == [120]
+
+    fail_details = await _fetch_attempts(patched_get_db_connection, inv_fail, att_fail)
+    assert len(fail_details) == 2
+    assert sum(Decimal(str(r["cash_usd"])) for r in fail_details) == Decimal(str(fail_row["cash_usd"]))
+    assert sum(Decimal(str(r["notional_usd"])) for r in fail_details) == Decimal(str(fail_row["notional_usd"]))
+    assert sum(int(r["unknown_usage_calls"]) for r in fail_details) == fail_row["usage"]["unknown_usage_calls"]
+
+
+async def test_partial_settlement_refreshes_parent_unknown_usage_flags_after_placeholder_upgrade(
+    patched_get_db_connection,
+):
+    """Trigger 3 (r6): when the initial `indeterminate` stamps
+    `usage_known=False` and `unknown_usage_calls=1` onto the parent row alongside
+    a placeholder `call_seq=2`, a subsequent `done` that settles `call_seq=2` must
+    recompute parent unknown-usage flags from the settled detail rows so cached
+    replays do not carry stale unknown-usage markers."""
+    inv = "test-refresh-unknown-flags-" + uuid.uuid4().hex
+    attempt = await _claim(inv)
+
+    call1_usage = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+    call2_usage = {"input_tokens": 150, "output_tokens": 50, "total_tokens": 200}
+
+    await complete_journal_failed(
+        inv,
+        attempt=attempt,
+        error_kind="cancelled",
+        error_text="cancelled during second upstream call",
+        state="indeterminate",
+        usage={**call1_usage, "usage_known": False, "unknown_usage_calls": 1},
+        cash_usd=Decimal("0.3"),
+        notional_usd=Decimal("0.4"),
+        usage_known=False,
+        unknown_usage_calls=1,
+        call_records=[
+            {
+                "call_seq": 1,
+                "outcome": "done",
+                "error_kind": None,
+                "usage": call1_usage,
+                "cash_usd": Decimal("0.3"),
+                "notional_usd": Decimal("0.4"),
+                "usage_known": True,
+                "unknown_usage_calls": 0,
+            },
+            {
+                "call_seq": 2,
+                "outcome": "indeterminate",
+                "error_kind": "cancelled",
+                "usage": {"usage_known": False, "unknown_usage_calls": 1},
+                "cash_usd": Decimal("0"),
+                "notional_usd": Decimal("0"),
+                "usage_known": False,
+                "unknown_usage_calls": 1,
+            },
+        ],
+    )
+
+    mid_row = await fetch_journal_entry(inv)
+    assert mid_row is not None
+    assert mid_row["state"] == "indeterminate"
+    assert mid_row["usage"]["usage_known"] is False
+    assert mid_row["usage"]["unknown_usage_calls"] == 1
+    assert Decimal(str(mid_row["cash_usd"])) == Decimal("0.3")
+    assert Decimal(str(mid_row["notional_usd"])) == Decimal("0.4")
+    assert mid_row["usage"]["total_tokens"] == 120
+    assert len(mid_row["usage"]["per_call_usages"]) == 1
+
+    await complete_journal_done(
+        inv,
+        attempt=attempt,
+        response={"text": "ok-cleared"},
+        usage={
+            "input_tokens": 250,
+            "output_tokens": 70,
+            "total_tokens": 320,
+            "per_call_usages": [call1_usage, call2_usage],
+        },
+        cash_usd=Decimal("0.8"),
+        notional_usd=Decimal("1.1"),
+        call_records=[
+            {
+                "call_seq": 1,
+                "outcome": "done",
+                "error_kind": None,
+                "usage": call1_usage,
+                "cash_usd": Decimal("0.3"),
+                "notional_usd": Decimal("0.4"),
+                "usage_known": True,
+                "unknown_usage_calls": 0,
+            },
+            {
+                "call_seq": 2,
+                "outcome": "done",
+                "error_kind": None,
+                "usage": call2_usage,
+                "cash_usd": Decimal("0.5"),
+                "notional_usd": Decimal("0.7"),
+                "usage_known": True,
+                "unknown_usage_calls": 0,
+            },
+        ],
+    )
+
+    row = await fetch_journal_entry(inv)
+    assert row is not None
+    assert row["state"] == "done"
+    assert row["response"] == {"text": "ok-cleared"}
+    assert Decimal(str(row["cash_usd"])) == Decimal("0.8")
+    assert Decimal(str(row["notional_usd"])) == Decimal("1.1")
+    assert row["usage"]["input_tokens"] == 250
+    assert row["usage"]["output_tokens"] == 70
+    assert row["usage"]["total_tokens"] == 320
+    assert row["usage"]["usage_known"] is True
+    assert row["usage"]["unknown_usage_calls"] == 0
+    per_call = row["usage"]["per_call_usages"]
+    assert len(per_call) == 2
+    assert [int(c["total_tokens"]) for c in per_call] == [120, 200]
+
+    details = await _fetch_attempts(patched_get_db_connection, inv, attempt)
+    assert len(details) == 2
+    assert sum(Decimal(str(r["cash_usd"])) for r in details) == Decimal(str(row["cash_usd"]))
+    assert sum(Decimal(str(r["notional_usd"])) for r in details) == Decimal(str(row["notional_usd"]))
+    assert sum(int(r["usage"]["total_tokens"]) for r in details) == row["usage"]["total_tokens"]
+    assert all(r["usage_known"] is True and r["unknown_usage_calls"] == 0 for r in details)

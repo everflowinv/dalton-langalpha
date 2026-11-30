@@ -253,6 +253,8 @@ class _FakeCursor:
         delta: Any,
         *,
         strip_credential_holder: bool = False,
+        replace_per_call_usages: bool = False,
+        explicit_per_call_usages: bool = False,
     ) -> dict[str, Any]:
         tok_keys = (
             "input_tokens",
@@ -269,13 +271,31 @@ class _FakeCursor:
         d_dict = dict(delta) if isinstance(delta, dict) else {}
         merged = {**b_dict, **d_dict}
         for k in tok_keys:
+            merged.pop(k, None)
             bv = b_dict.get(k)
             dv = d_dict.get(k)
             b_num = bv if isinstance(bv, (int, float)) and not isinstance(bv, bool) else 0
             d_num = dv if isinstance(dv, (int, float)) and not isinstance(dv, bool) else 0
             if b_num + d_num > 0:
                 merged[k] = b_num + d_num
-        combined_calls = cls._extract_calls_from_usage(b_dict) + cls._extract_calls_from_usage(d_dict)
+        merged.pop("per_call_usages", None)
+        if replace_per_call_usages:
+            raw_d_calls = d_dict.get("per_call_usages")
+            combined_calls = (
+                [dict(c) for c in raw_d_calls if isinstance(c, dict)]
+                if isinstance(raw_d_calls, list)
+                else []
+            )
+        elif explicit_per_call_usages:
+            raw_d_calls = d_dict.get("per_call_usages")
+            d_calls = (
+                [dict(c) for c in raw_d_calls if isinstance(c, dict)]
+                if isinstance(raw_d_calls, list)
+                else []
+            )
+            combined_calls = cls._extract_calls_from_usage(b_dict) + d_calls
+        else:
+            combined_calls = cls._extract_calls_from_usage(b_dict) + cls._extract_calls_from_usage(d_dict)
         if combined_calls:
             merged["per_call_usages"] = combined_calls
         if strip_credential_holder:
@@ -283,48 +303,27 @@ class _FakeCursor:
         return merged
 
     @classmethod
-    def _apply_late_parent_sync(cls, row: dict[str, Any], written: list[dict[str, Any]]) -> None:
+    def _apply_late_parent_sync(
+        cls,
+        row: dict[str, Any],
+        written: list[dict[str, Any]],
+        *,
+        add_cash: Decimal,
+        add_notional: Decimal,
+        delta_usage: dict[str, Any],
+        replace_per_call_usages: bool = False,
+    ) -> None:
         if not written:
-            return
-        tok_keys = (
-            "input_tokens",
-            "output_tokens",
-            "total_tokens",
-            "cached_tokens",
-            "cache_5m_tokens",
-            "cache_1h_tokens",
-            "reasoning_tokens",
-            "audio_input_tokens",
-            "audio_output_tokens",
-        )
-        add_cash = sum((Decimal(str(r.get("cash_usd") or "0")) for r in written), Decimal("0"))
-        add_notional = sum((Decimal(str(r.get("notional_usd") or "0")) for r in written), Decimal("0"))
-        add_tokens: dict[str, int | float] = {}
-        add_calls: list[dict[str, Any]] = []
-        for r in sorted(written, key=lambda item: int(item.get("call_seq") or 1)):
-            ru = r.get("usage")
-            if isinstance(ru, dict):
-                for k in tok_keys:
-                    v = ru.get(k)
-                    if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                        add_tokens[k] = add_tokens.get(k, 0) + v
-                add_calls.extend(cls._extract_calls_from_usage(ru))
-        if add_cash <= Decimal("0") and add_notional <= Decimal("0") and not add_tokens:
             return
         row["cash_usd"] = Decimal(str(row.get("cash_usd") or "0")) + add_cash
         row["notional_usd"] = Decimal(str(row.get("notional_usd") or "0")) + add_notional
-        if add_tokens:
-            base_u = dict(row.get("usage") or {})
-            for k in tok_keys:
-                bv = base_u.get(k)
-                b_num = bv if isinstance(bv, (int, float)) and not isinstance(bv, bool) else 0
-                tot = b_num + add_tokens.get(k, 0)
-                if tot > 0:
-                    base_u[k] = tot
-            combined_calls = cls._extract_calls_from_usage(row.get("usage")) + add_calls
-            if combined_calls:
-                base_u["per_call_usages"] = combined_calls
-            row["usage"] = base_u
+        row["usage"] = cls._merge_usage_dicts_sql_equiv(
+            row.get("usage"),
+            delta_usage,
+            strip_credential_holder=False,
+            replace_per_call_usages=replace_per_call_usages,
+            explicit_per_call_usages=True,
+        )
 
     async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
         text = " ".join(sql.split()).upper()
@@ -344,11 +343,16 @@ class _FakeCursor:
                 self._one = {"state": row.get("state")}
             return
 
-        if text.startswith("SELECT CALL_SEQ FROM DALTON_LLM_JOURNAL_ATTEMPTS"):
-            self._many = [
-                {"call_seq": seq}
-                for seq in self._settled_call_seqs(str(params[0]), int(params[1]))
+        if text.startswith("SELECT ATTEMPT, CALL_SEQ") and "FROM DALTON_LLM_JOURNAL_ATTEMPTS" in text:
+            target_inv = str(params[0])
+            matched = [
+                dict(rec)
+                for (a_inv, _a_att, _a_seq), rec in sorted(
+                    self._store.attempts.items(), key=lambda kv: (kv[0][1], kv[0][2])
+                )
+                if a_inv == target_inv
             ]
+            self._many = matched
             return
 
         if text.startswith("INSERT INTO DALTON_LLM_JOURNAL"):
@@ -504,10 +508,15 @@ class _FakeCursor:
                             else {}
                         )
                         if "FROM (VALUES (%S::JSONB)) AS D(U)" in upd_part:
+                            replace_pc = (
+                                "JSONB_CONCAT(CASE WHEN DALTON_LLM_JOURNAL.USAGE" not in upd_part
+                            )
                             usage_val = self._merge_usage_dicts_sql_equiv(
                                 row.get("usage"),
                                 usage_val,
                                 strip_credential_holder="- 'CREDENTIAL_USER_ID'" in upd_part,
+                                replace_per_call_usages=replace_pc,
+                                explicit_per_call_usages=True,
                             )
                         elif "COALESCE(USAGE" in upd_part and isinstance(row.get("usage"), dict):
                             merged_u = dict(row["usage"])
@@ -538,8 +547,17 @@ class _FakeCursor:
                         provider=params[-5],
                         billing_type=params[-4],
                     )
-                    if not updated_parent and "LATE_PARENT_SYNC" in text:
-                        self._apply_late_parent_sync(row, written)
+                    if not updated_parent and "LATE_PARENT_SYNC AS (" in text:
+                        late_idx = idx + 2
+                        late_part = text.split("LATE_PARENT_SYNC AS (")[-1]
+                        self._apply_late_parent_sync(
+                            row,
+                            written,
+                            add_cash=Decimal(str(params[late_idx] or "0")),
+                            add_notional=Decimal(str(params[late_idx + 1] or "0")),
+                            delta_usage=json.loads(params[late_idx + 2]),
+                            replace_per_call_usages="JSONB_CONCAT(CASE WHEN J.USAGE" not in late_part,
+                        )
             return
 
         if "UPDATE DALTON_LLM_JOURNAL" in text and "SET STATE = %S" in text:
@@ -591,10 +609,15 @@ class _FakeCursor:
                     if usage_idx is not None:
                         usage_val = json.loads(params[usage_idx])
                         if "FROM (VALUES (%S::JSONB)) AS D(U)" in upd_part:
+                            replace_pc = (
+                                "JSONB_CONCAT(CASE WHEN DALTON_LLM_JOURNAL.USAGE" not in upd_part
+                            )
                             usage_val = self._merge_usage_dicts_sql_equiv(
                                 row.get("usage"),
                                 usage_val,
                                 strip_credential_holder="- 'CREDENTIAL_USER_ID'" in upd_part,
+                                replace_per_call_usages=replace_pc,
+                                explicit_per_call_usages=True,
                             )
                         elif "COALESCE(USAGE" in upd_part and isinstance(row.get("usage"), dict):
                             merged_u = dict(row["usage"])
@@ -621,8 +644,17 @@ class _FakeCursor:
                         provider=att_prov,
                         billing_type=att_btype,
                     )
-                    if not updated_parent and "LATE_PARENT_SYNC" in text:
-                        self._apply_late_parent_sync(row, written)
+                    if not updated_parent and "LATE_PARENT_SYNC AS (" in text:
+                        late_idx = upd_inv_idx + 2
+                        late_part = text.split("LATE_PARENT_SYNC AS (")[-1]
+                        self._apply_late_parent_sync(
+                            row,
+                            written,
+                            add_cash=Decimal(str(params[late_idx] or "0")),
+                            add_notional=Decimal(str(params[late_idx + 1] or "0")),
+                            delta_usage=json.loads(params[late_idx + 2]),
+                            replace_per_call_usages="JSONB_CONCAT(CASE WHEN J.USAGE" not in late_part,
+                        )
             return
 
         if "SET USAGE = COALESCE(USAGE" in text and "REPLAY_COUNT" in text:
