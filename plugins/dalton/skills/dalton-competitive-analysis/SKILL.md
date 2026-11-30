@@ -32,14 +32,14 @@ The as-of is the fiscal period for a reported figure, the publication date for a
 
 ### When a competitor metric does not exist
 
-Label the gap rather than filling it. The cell reads `not disclosed`, and the table note says what was searched. Where the missing metric is load-bearing, meaning the ranking or the moat conclusion moves without it, take one of the two exits in the unsupported-claim rule (`.agents/skills/dalton-conventions/references/evidence-and-sources.md` §8): drop the conclusion that rests on it, or carry a bound ("the range consistent with the reported total is A to B"), label it `assumption`, and re-read the posture from the ladder in `.agents/skills/dalton-conventions/SKILL.md` (§2) against the new input state.
+Label the gap rather than filling it. Following `.agents/skills/dalton-conventions/references/evidence-and-sources.md` (§7), use `not obtained in this run`（本轮未取得）when retrieval did not return the metric, and reserve `not disclosed`（公司未披露）for items confirmed absent from primary filings; note what was searched in the table note. Where the missing metric is load-bearing, meaning the ranking or the moat conclusion moves without it, take one of the two exits in the unsupported-claim rule (`.agents/skills/dalton-conventions/references/evidence-and-sources.md` §8): drop the conclusion that rests on it, or carry a bound ("the range consistent with the reported total is A to B"), label it `assumption`, and re-read the posture from the ladder in `.agents/skills/dalton-conventions/SKILL.md` (§2) against the new input state.
 
 ### Comparability
 
 - **Periods match.** Every competitor metric comes from the same fiscal period, and an exception is flagged in the cell: "(FY24)" against "(H1 2024)". Fiscal-period labelling, LTM and NTM windows, one common base date for comparative returns, and margin numerator and denominator pairing: `.agents/skills/dalton-conventions/references/model-standards.md` (§8).
 - **Definitions match.** One calculation methodology across the set, stated once where two companies would define the metric differently.
 - **Currency normalised.** Convert to USD for international sets, and note the rate and the date used.
-- Missing data reads `not disclosed` per the gap rule in Step 1.
+- Missing data reads `not obtained in this run` (or `not disclosed` once confirmed absent from primary filings) per `.agents/skills/dalton-conventions/references/evidence-and-sources.md` (§7).
 - **Every number cites its source**, following `.agents/skills/dalton-conventions/references/writing.md` (§4).
 
 ### Source files provided by the user

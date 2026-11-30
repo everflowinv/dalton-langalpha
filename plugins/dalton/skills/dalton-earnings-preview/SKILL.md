@@ -82,7 +82,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - 称为“共享 narrative”至少需要 **≥2 个独立原始来源**支持；同一份卖方报告被<!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->邮件、TMTB、FUNDA AI、X <!-- DALTON_CAP_ELSE -->多家媒体、资讯摘要或 X <!-- /DALTON_CAP -->转述只算 **1 条来源链**；
    - 仅单一来源支持的标“**单源观点**”；点赞量、转发量不证明机构共识。
 4. **可观察验证点、电话会必听问题与事前冻结（`frozen_pre_event=true`）**：
-   - 每个核心 debate 必须绑定一个**本次财报可观察的验证点**（及管理层电话会最需关注的 3–4 个核心问题：为什么重要、什么回答证实、什么回答证伪、需要警惕的回避措辞）；近期重大新闻争议中可验证的要点，同步纳入 `predictions.json` 或 `agenda` 待验证项，以便财报后深度点评按既有对账步骤逐条结案；
+   - 每个核心 debate 必须绑定一个**本次财报可观察的验证点**（及管理层电话会最需关注的 3–4 个核心问题：为什么重要、什么回答证实、什么回答证伪、需要警惕的回避措辞）；近期重大新闻争议中可随本次财报或指引直接检验的量化预测写入 `predictions.json`（财报后由 `reconcile.py` 逐条对账），其余定性或跨季跟踪问题写入 `agenda`（`next_validations` / `open_questions`），由财报后深度点评按验证项编号在议程更新步骤结案；
    - 只能长期验证、本季财报无法证伪的条件单独列出；
    - 对照工作区 `debate.md`，写明本轮分歧与知识层现有 debate 的对应关系，并在收尾（Step 8 第 5 项）将本次财报前的预期门槛写入 `debate` 的 `debates[].expectations[]` 数组中 `frozen_pre_event=true` 的事前冻结条目（含 `metric`、`period`、`unit`、`street`/`buyside`/`house` 各带 `value`、`basis`、`as_of`、`sources`，以及 `event_id`、官方财报发布时刻 `t0`、严格早于 `t0` 的三个时间戳 `published_at`、`acquired_at`、`frozen_at` 与 `reconstructed: false`；完整样例见 `.agents/skills/dalton-knowledge/references/structured-write-example.md`），防止财报后用事后评论倒推事前 bogey。
 

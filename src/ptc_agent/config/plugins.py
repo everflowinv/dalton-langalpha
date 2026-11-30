@@ -353,6 +353,56 @@ def bundled_skill_dirs() -> list[Path]:
     return [d for b in bundles() if (d := b.path / "skills").is_dir()]
 
 
+def disabled_bundled_plugin_skill_names() -> frozenset[str]:
+    """Skill directory names shipped by hidden/disabled upstream bundled plugins.
+
+    DALTON-HOOK(standalone-core): lets sandbox pruning remove skills from hidden
+    bundles (such as ``langalpha-research`` under Everflow) as well as hidden
+    upstream skills shipped inside enabled bundles (``onboarding`` under Everflow
+    and superseded upstream skills in every profile) on upgraded sandboxes even
+    when ``skills-lock.json`` is missing, unreadable, or lacks entries for them,
+    without guessing ownership of arbitrary unknown directories.
+    """
+    from src.dalton.capabilities import (
+        CapabilityId,
+        has_capability,
+        is_bundled_plugin_enabled_by_capability,
+    )
+    from ptc_agent.agent.middleware.skills.dalton_registry import (
+        SUPERSEDED_UPSTREAM_SKILLS,
+        UPSTREAM_RESEARCH_GATED_SKILLS,
+    )
+
+    upstream_research_on = has_capability(CapabilityId.UPSTREAM_RESEARCH_SKILLS)
+    names: set[str] = set()
+    for path in _bundle_dirs():
+        manifest, _ = _read_json(path / "plugin.json")
+        manifest = manifest or {}
+        cap_key = (
+            manifest.get("name")
+            if isinstance(manifest.get("name"), str) and manifest.get("name")
+            else path.name
+        )
+        bundle_disabled = not is_bundled_plugin_enabled_by_capability(cap_key)
+        skills_dir = path / "skills"
+        if not skills_dir.is_dir():
+            continue
+        try:
+            for child in skills_dir.iterdir():
+                if not (child.is_dir() and (child / "SKILL.md").is_file()):
+                    continue
+                if bundle_disabled:
+                    names.add(child.name)
+                elif child.name in SUPERSEDED_UPSTREAM_SKILLS or (
+                    not upstream_research_on
+                    and child.name in UPSTREAM_RESEARCH_GATED_SKILLS
+                ):
+                    names.add(child.name)
+        except OSError as exc:
+            logger.warning("disabled bundled plugin: cannot read %s: %s", skills_dir, exc)
+    return frozenset(names)
+
+
 @functools.lru_cache(maxsize=1)
 def skills_needing_own_data() -> frozenset[str]:
     """Shipped skills whose work is the sender's own data (their profile,

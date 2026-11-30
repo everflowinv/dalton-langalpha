@@ -2480,7 +2480,7 @@ async function runModelingPipeline(ctx) {
   if (deepNotes && candidatePath && finalStatus !== 'failed_unusable') {
     const deltaPhase = setPhase('模型变动拆解')
     const deltaPrompt = [
-      `${extraCtx}基于最终候选模型 ${candidatePath}（sha256：${modelSha || '见账本'}）与起点模型 ${baselinePath || startModelPath}，结合 ${checkMdPath} 与 ${consensusMdPath}，撰写新旧版本每股收益（EPS）变动拆解与估值变化说明至 ${modelDeltaPath}（至少 50 字节；不修改模型文件）。`,
+      `${extraCtx}基于最终候选模型 ${candidatePath}（sha256：${modelSha || '见账本'}）与起点模型 ${baselinePath || startModelPath}，结合 ${checkMdPath} 与 ${consensusMdPath}，按 .agents/skills/dalton-model/references/forecast-rules.md 第 13 节输出当季预测偏差分解与预测变动桥（Estimate Walk）及估值变化说明至 ${modelDeltaPath}（至少 50 字节；不修改模型文件）。`,
       `返回 JSON：files（含 ${modelDeltaPath}）与 summary。`,
     ].join('\n')
 

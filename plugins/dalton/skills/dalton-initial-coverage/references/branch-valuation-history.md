@@ -52,7 +52,7 @@ $$\ln\left(\frac{P_1}{P_0}\right) = \ln\left(\frac{\text{EPS}_1}{\text{EPS}_0}\r
 ## 4. 可比公司估值表（复用 `dalton-comps-analysis` 输出 `comps.xlsx`）
 
 - **两阶段分工**：取数阶段仅收集原始数据、可比清单与选取理由并写入 `research/<D>-ic/valuation-data.json`（不写正式稿、不建 `comps.xlsx`）；写稿阶段基于 `valuation-data.json` 严格遵循 `.agents/skills/dalton-comps-analysis/SKILL.md` 输出 `research/<D>-ic/comps.xlsx` 与 `research/<D>-ic/valuation.md`（初次覆盖采用 **screen-grade** 精度，重在同口径横向可比与统计汇总）。
-- **同业样本选择与口径对齐**：优先选取 **3 家以上一档直接可比公司（Tier-1 Peers）**；若直接可比不足 3 家，按 `dalton-comps-analysis` 规则补充具名的二档/替代可比并分档列示，仍交付 `comps.xlsx`，同时将可比部分就绪等级标为 `screen-grade` 并注明哪些分位数统计不可用。采用 P/E 目标或同业 P/E 比较时，对公司调整后 EPS 逐项判定接受还是拒绝，股权激励费用（SBC）是否剔除由本方决定，并确保同一张表内所有同业倍数使用同一盈利口径。
+- **同业样本选择与口径对齐**：优先选取 **3 家以上一档直接可比公司（Tier-1 Peers）**；若直接可比不足 3 家（含 0 家），按 `dalton-comps-analysis` 规则将具名的二档/替代可比放在独立分档区（不混入一档分位数统计），仍交付 `comps.xlsx`，同时将可比部分就绪等级标为 `screen-grade`；当一档样本不足 3 家或标的分母为负/不可得时，将不适用的汇总分位数、隐含估值单元格及 `Checks` 表对应核对行标为 `N/A`（注明原因，不留空、不按失败阻断）。采用 P/E 目标或同业 P/E 比较时，对公司调整后 EPS 逐项判定接受还是拒绝，股权激励费用（SBC）是否剔除由本方决定，并确保同一张表内所有同业倍数使用同一盈利口径。
 - **输出要求**：
   1. 生成带动态公式与统计汇总行（Max、75th Percentile、Median、Mean、25th Percentile、Min）的工作簿 `research/<D>-ic/comps.xlsx`；
   2. 在 `research/<D>-ic/valuation.md` 中内嵌 Markdown 摘要表（包含：代码、市值、EV、未来两年收入增速、毛利率、EBITDA/营业利润率、NTM P/E、NTM EV/EBITDA、NTM EV/Sales、PEG），每个同业数字标明数据日期与来源。

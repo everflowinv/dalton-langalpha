@@ -41,7 +41,7 @@
   - 扩展条件格式（`<extLst>` / `x14`）变动在检查报告末尾如实提示。
 
 **6. 记录与交付**
-- 在 `README & Changelog`（或原 `Change Log`）写明版本号、日期、基线文件、补充的实际值、新增期间、修改的驱动假设及理由、结构调整与一致预期差异理由，并附**「本轮拿到但未写入模型的信息」清单**（将本轮每项新数据点归入五类：已写入 / 仅记录备查 / 模型无对应行 / 需补假设 / 需结构重建，未写入项逐条列明），再按 `.agents/skills/dalton-model/SKILL.md` 完成 `knowledge_update(doc="models")` 登记与 `dalton_check_done` 核对。
+- 在 `README & Changelog`（或原 `Change Log`）写明版本号、日期、基线文件、补充的实际值、新增期间、修改的驱动假设及理由、结构调整与一致预期差异理由，并附**「本轮拿到但未写入模型的实质信息」清单**（仅列影响判断的新信息点，说明未入表原因如缺少对应行/需补假设/需结构重建及下次跟进动作），再按 `.agents/skills/dalton-model/SKILL.md` 完成 `knowledge_update(doc="models")` 登记与 `dalton_check_done` 核对。
 
 ## 注意
 

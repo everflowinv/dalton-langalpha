@@ -3651,12 +3651,15 @@ class TestUpstreamResearchSkillsGate:
         assert "dalton-comps-analysis" in local_names
         assert "dalton-conventions" in local_names
 
-        # 2. Upgraded sandbox: platform-locked hidden skills are pruned; agent-installed user skill is preserved
+        # 2. Upgraded sandbox: platform-locked hidden skills AND missing-lock-entry hidden
+        #    bundle/upstream skills are pruned; user-owned & unknown dirs are preserved.
         sandbox = create_autospec(PTCSandbox, instance=True)
         sandbox.runtime = type("Rt", (), {"exec": object()})()
         sandbox.layout = type("Lay", (), {"skills": "/home/workspace/.agents/skills"})()
         sandbox.als_directory.return_value = [
             {"name": "comps-analysis", "is_dir": True, "path": "/home/workspace/.agents/skills/comps-analysis"},
+            {"name": "research-conventions", "is_dir": True, "path": "/home/workspace/.agents/skills/research-conventions"},
+            {"name": "onboarding", "is_dir": True, "path": "/home/workspace/.agents/skills/onboarding"},
             {"name": "dalton-comps-analysis", "is_dir": True, "path": "/home/workspace/.agents/skills/dalton-comps-analysis"},
             {"name": "my-custom-skill", "is_dir": True, "path": "/home/workspace/.agents/skills/my-custom-skill"},
             {"name": "untracked-legacy", "is_dir": True, "path": "/home/workspace/.agents/skills/untracked-legacy"},
@@ -3668,6 +3671,7 @@ class TestUpstreamResearchSkillsGate:
             return type("Res", (), {"exit_code": 0, "stderr": ""})()
 
         sandbox._runtime_call.side_effect = _fake_runtime_call
+        # Lock has comps-analysis as platform, omits research-conventions & onboarding
         existing_lock = {
             "comps-analysis": {"owner": "platform", "source": "bundled", "sourceType": "local"},
             "dalton-comps-analysis": {"owner": "platform", "source": "bundled", "sourceType": "local"},
@@ -3675,10 +3679,122 @@ class TestUpstreamResearchSkillsGate:
         }
         failed = await _prune_remote_skills(sandbox, local_names, existing_lock=existing_lock)
         assert failed == set()
-        assert removed_cmds == ["rm -rf /home/workspace/.agents/skills/comps-analysis"]
+        assert set(removed_cmds) == {
+            "rm -rf /home/workspace/.agents/skills/comps-analysis",
+            "rm -rf /home/workspace/.agents/skills/research-conventions",
+            "rm -rf /home/workspace/.agents/skills/onboarding",
+        }
 
-        # 3. Missing lockfile preserves all directories (safe ownership boundary)
+        # 3. Missing/unreadable lockfile (None): still prunes known hidden bundle/upstream
+        #    skills while preserving unknown directories.
         removed_cmds.clear()
         failed_no_lock = await _prune_remote_skills(sandbox, local_names, existing_lock=None)
         assert failed_no_lock == set()
-        assert removed_cmds == []
+        assert set(removed_cmds) == {
+            "rm -rf /home/workspace/.agents/skills/comps-analysis",
+            "rm -rf /home/workspace/.agents/skills/research-conventions",
+            "rm -rf /home/workspace/.agents/skills/onboarding",
+        }
+
+        # 4. Explicit user ownership in lock protects even a colliding name
+        removed_cmds.clear()
+        user_owned_lock = {
+            "comps-analysis": {"owner": "user", "source": "user/repo", "sourceType": "github"},
+            "onboarding": {"owner": "user", "source": "user/repo", "sourceType": "github"},
+        }
+        failed_user_owned = await _prune_remote_skills(
+            sandbox, local_names, existing_lock=user_owned_lock
+        )
+        assert failed_user_owned == set()
+        assert removed_cmds == ["rm -rf /home/workspace/.agents/skills/research-conventions"]
+
+    @pytest.mark.asyncio
+    async def test_sandbox_sync_fails_and_retries_when_hidden_skill_prune_fails(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from ptc_agent.config.core import (
+            CoreConfig,
+            DaytonaConfig,
+            FilesystemConfig,
+            LoggingConfig,
+            MCPConfig,
+            SandboxConfig,
+            SecurityConfig,
+        )
+        from ptc_agent.core.project_context import ProjectContext
+        from ptc_agent.core.sandbox.migration import CURRENT_LAYOUT_VERSION
+        from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+        from ptc_agent.core.sandbox.runtime import SandboxRuntime
+        from tests.unit.core.sandbox.fake_provider import fake_provider
+
+        _clean_cap_env(monkeypatch, app_env="dalton")
+
+        config = CoreConfig(
+            sandbox=SandboxConfig(daytona=DaytonaConfig(api_key="test-key")),
+            security=SecurityConfig(),
+            mcp=MCPConfig(servers=[]),
+            logging=LoggingConfig(),
+            filesystem=FilesystemConfig(),
+        )
+        with patch(
+            "ptc_agent.core.sandbox.ptc_sandbox.create_provider",
+            return_value=fake_provider(),
+        ):
+            sandbox = PTCSandbox(config=config)
+        sandbox._work_dir = "/home/workspace"
+        sandbox.mcp_registry = create_autospec(sandbox.mcp_registry, instance=True) if sandbox.mcp_registry is not None else type("Reg", (), {})()
+        sandbox._compute_tool_schema_hash = lambda: "schema"
+        runtime = create_autospec(SandboxRuntime, instance=True)
+        runtime.working_dir = "/home/workspace"
+        sandbox.runtime = runtime
+        sandbox._wait_ready = AsyncMock()
+        sandbox.ensure_sandbox_ready = AsyncMock()
+        sandbox._prune_disabled_tool_modules = AsyncMock()
+        sandbox._read_unified_manifest = AsyncMock(return_value=None)
+        sandbox._install_tool_modules = AsyncMock()
+        sandbox._start_internal_mcp_servers = AsyncMock()
+        sandbox._write_unified_manifest = AsyncMock()
+        sandbox._cleanup_legacy_manifests = AsyncMock()
+        sandbox._upload_mcp_server_files_impl = AsyncMock(return_value=set())
+        sandbox._prune_mcp_server_files = AsyncMock()
+        sandbox._upload_internal_packages = AsyncMock()
+        sandbox._download_skills_lock = AsyncMock(return_value=None)
+        sandbox._upload_skills = AsyncMock(return_value=({}, set()))
+
+        skill_dir = tmp_path / "skills" / "dalton-conventions"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("---\nname: dalton-conventions\n---\nBody.\n")
+        project = ProjectContext("ws-1", "acme-ab12")
+
+        # Attempt 1: prune fails on a hidden skill -> sync must fail and skip writing manifest
+        sandbox._prune_remote_skills = AsyncMock(return_value={"comps-analysis"})
+        with patch(
+            "ptc_agent.core.sandbox.assets.run_layout_migrations",
+            AsyncMock(return_value=CURRENT_LAYOUT_VERSION),
+        ):
+            with pytest.raises(RuntimeError, match="Failed to prune hidden/stale sandbox skills"):
+                await sandbox.sync_sandbox_assets(
+                    reusing_sandbox=True,
+                    project=project,
+                    skill_dirs=[str(tmp_path / "skills")],
+                )
+        sandbox._write_unified_manifest.assert_not_awaited()
+        # _upload_skills still received failed_prunes so lock ownership is preserved for retry
+        assert sandbox._upload_skills.await_args.kwargs["failed_prunes"] == {"comps-analysis"}
+
+        # Attempt 2: prune succeeds on retry -> manifest is written cleanly
+        sandbox._prune_remote_skills = AsyncMock(return_value=set())
+        with patch(
+            "ptc_agent.core.sandbox.assets.run_layout_migrations",
+            AsyncMock(return_value=CURRENT_LAYOUT_VERSION),
+        ):
+            await sandbox.sync_sandbox_assets(
+                reusing_sandbox=True,
+                project=project,
+                skill_dirs=[str(tmp_path / "skills")],
+            )
+        sandbox._write_unified_manifest.assert_awaited_once()

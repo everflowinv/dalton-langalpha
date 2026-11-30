@@ -36,7 +36,7 @@ from tools.price_data import get_stock_data, get_asset_data  # fallback bars; cr
 - **Prices**: one `get_multiple_stocks_history(symbols, period="1y")` holding every position, the benchmark, and any currency pairs, with crypto as `BTC-USD` and pairs as `HKDUSD=X`. It keys results by canonical symbol (`600519.SH`, `HKD-USD`), not always your spelling. Retry what lands in `errors` with `get_stock_data`, or `get_asset_data("BTCUSD", "crypto")` and `get_asset_data("HKDUSD", "forex")`. When a server is missing from `<mcp-servers>`, use the other.
 - **Benchmark**: the one for the market holding the most weight. US `SPY`, Hong Kong `2800.HK`, mainland China `510300.SH`, Japan `1306.T`, Europe `EXSA.DE`.
 - **Base currency**: the currency most of the value is in. Convert every other series at the pair's daily close, forward-filled, inverting the reverse pair when the direct one fails.
-- **Value and weights**: quantity times the latest close, or the broker's market value. Cash counts toward the total.
+- **Value and weights**: for share-count rows (`quantity > 0`), use quantity times the latest close. For weight-only rows stored per `dalton-onboarding` (`quantity: 0` with user-confirmed weight recorded in `notes`), read the confirmed weight from `notes`: when the entire portfolio is weight-only, normalize those weights and replay concentration, exposure, and risk directly on them; when share-count rows and weight-only rows are mixed and cannot be placed on one common value base, disclose coverage explicitly in `Data` and compute aggregate metrics only over the verifiable slice. Cash counts toward the total.
 - **Concentration**: the largest position's weight, the top five's combined weight, and effective N (1 / Σw² over invested positions). A broad index ETF is diversified on its own, so judge single-name risk without it.
 - **Exposure**:
   - Sector: from `sector`, or for an ETF its `category`.
@@ -65,7 +65,7 @@ Worth a finding: a position over about 20% (a broad index ETF aside); effective 
 
 ## 4. Write it
 
-Deliver in Chinese by default per `.agents/skills/dalton-conventions/SKILL.md` (matching the user's language if they write in English). Follow the Dalton PM boundary (`dalton-conventions` §2): provide objective diagnosis and research follow-ups only, leaving final sizing and trading decisions to the user / PM. Keep the summary concise and scannable (at most one small table):
+Deliver in Chinese by default per `.agents/skills/dalton-conventions/SKILL.md` (matching the user's language if they write in English). Follow the Dalton PM boundary (`dalton-conventions/references/risk-reward.md` §5): provide objective diagnosis and research follow-ups only, leaving final sizing and trading decisions to the user / PM. Keep the summary concise and scannable (at most one small table):
 
 - **结论（Headline）**：一句话点出当前组合最核心的发现及关键数字。
 - **关键诊断（Findings）**：3–5 条要点，最重要的放前面；每条带具体数字以及对照基准（用户风险偏好、基准指数或上表区间）；组合健康之处可简短写明。

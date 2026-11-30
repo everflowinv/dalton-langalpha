@@ -1,6 +1,6 @@
 ---
 name: dalton-company-profile
-description: "制作一页公司概览页（含业务简介、财务摘要、股价走势图与关键事实四象限）或紧凑公司简介段。需要快速出具公司一页纸或快照时使用。"
+description: "制作一页公司概览 pptx（业务、财务、股价图与关键事实四象限）或紧凑简介段，只做事实基线不给观点；需九节文字基本面速览用 dalton-company-background。"
 ---
 
 # Company Profile
@@ -46,7 +46,7 @@ Asking after the research is doing the research twice.
 | EV/Revenue | computed from `enterpriseValue` and the revenue line, since no tool returns the ratio |
 | Share count and float | `get_shares_float` (`outstandingShares`, `floatShares`, `freeFloat`) |
 | Insider buying and selling | `get_insider_trades` (transactions plus the buy/sell statistics) |
-| Institutional holdings | `yf_analysis` MCP `get_institutional_holders` (`holder`, `shares`, `value`, `pctheld`), labelled with the record's `date_reported`, which is the filing quarter and not today; empty data is a company with none reported rather than an evidence gap |
+| Institutional holdings | `yf_analysis` MCP `get_institutional_holders` (`holder`, `shares`, `value`, `pctheld`), labelled with the record's `date_reported`, which is the filing quarter and not today; empty data reads `not obtained / none returned` unless filing coverage confirms no institutional filings exist |
 | Named officers | `get_key_executives` |
 | One year of daily closes for the price chart | `get_stock_data` from the price-data MCP server (`interval="1day"`), called inside `execute_code` so the rows land in Python where the chart step can save them |
 | Business description, segment and geographic mix | `get_sec_filing` (10-K, Item 1 Business and MD&A) |
@@ -264,7 +264,7 @@ Quadrant 4 has no share price, so it becomes holders and history: top five holde
 
 ## Compact profile
 
-When the profile has to sit inside a memo, a deck or a chat message rather than on its own page, compress it to one paragraph in a fixed order: what the company does and how it makes money, scale (revenue, growth, margin) with the period, the balance-sheet and positioning facts that bear on the reader's decision, the valuation context with its as-of, and the one thing that would change the picture. Two hundred words or fewer, every number carrying its period and source, and the same never-silently-omit list applies: what is not sourced is named in the last sentence.
+When the profile has to sit inside a memo, a deck or a chat message rather than on its own page, compress it to one concise paragraph in a fixed order: what the company does and how it makes money, scale (revenue, growth, margin) with the period, the balance-sheet and positioning facts that bear on the reader's decision, the valuation context with its as-of, and the one thing that would change the picture. Every number carries its period and source, and the same never-silently-omit list applies: what is not sourced is named in the last sentence.
 
 ## Profile decks
 

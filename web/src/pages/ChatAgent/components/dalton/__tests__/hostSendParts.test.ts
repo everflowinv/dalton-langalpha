@@ -22,7 +22,7 @@ describe('hostSendParts — market-watch skill selection & deduplication', () =>
     });
   });
 
-  it('deduplicates against both /market-watch and /dalton-market-watch pills in present', () => {
+  it('deduplicates against active watchSkillName only and never drops dalton-market-watch for stale market-watch', () => {
     const withDaltonPill = hostSendParts(
       true,
       [{ type: 'skills', name: 'dalton-market-watch' }],
@@ -31,13 +31,19 @@ describe('hostSendParts — market-watch skill selection & deduplication', () =>
     );
     expect(withDaltonPill.contexts).toEqual([]);
 
-    const withUpstreamPill = hostSendParts(
+    // A stale hidden `market-watch` entry in `present` must NOT suppress `dalton-market-watch`
+    const withStaleUpstream = hostSendParts(
       true,
       [{ type: 'skills', name: 'market-watch' }],
       [],
       'dalton-market-watch',
     );
-    expect(withUpstreamPill.contexts).toEqual([]);
+    expect(withStaleUpstream.contexts).toHaveLength(1);
+    expect(withStaleUpstream.contexts[0]).toMatchObject({
+      type: 'skills',
+      name: 'dalton-market-watch',
+      instruction: expect.stringContaining('watch_market'),
+    });
   });
 
   it('emits no watch skill when watching is false', () => {

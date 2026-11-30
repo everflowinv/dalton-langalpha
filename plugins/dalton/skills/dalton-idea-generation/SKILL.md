@@ -17,9 +17,9 @@ Follow intake discipline in `.agents/skills/dalton-conventions/references/writin
 
 | Slot | Default when unstated |
 |---|---|
-| Mandate and vehicle | long-only fundamental |
+| Mandate and vehicle | long-biased fundamental（多头偏重基本面策略，对齐 `dalton-conventions` 默认投资框架） |
 | Objective | absolute return over a multi-quarter horizon |
-| Direction | long, plus shorts only where the mandate allows them |
+| Direction | long and short（未指定方向时同时运行多头与空头原型，并在交付中注明默认设定） |
 | Horizon | two to eight quarters, which is what the screens below are calibrated for |
 | Geography and listing | the user's home market, primary listings |
 | Market-cap range | above the liquidity floor, otherwise unrestricted |

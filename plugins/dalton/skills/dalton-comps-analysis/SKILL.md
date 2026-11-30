@@ -216,7 +216,7 @@ Apply the selected statistic to the subject's own metric, on the same basis and 
 
 ## Step 9: Sanity checks and the failure list
 
-- **Margin ordering**: gross margin above EBITDA margin above net margin, always, by definition. A violation is a data error
+- **Margin ordering**: typically gross margin above EBITDA margin above net margin. Treat an inversion as a sanity-check prompt—verify whether D&A in COGS, non-operating gains, or a mixed GAAP vs adjusted basis explains it before flagging a data error
 - **Multiple ranges**: EV/Revenue usually 0.5x to 20x and wildly sector-dependent, EV/EBITDA usually 8x to 25x, P/E usually 10x to 50x against the growth rate. Outside those, find the reason before shipping the cell
 - **Growth against multiple**: higher growth generally carries a higher multiple. A high-growth name at the bottom of the range is either a finding or an error, and it is worth knowing which
 - **A P/E above 100x** with no hypergrowth story, and a negative-EBITDA company carrying an EBITDA multiple, are both cells that should not have been computed
@@ -267,11 +267,11 @@ Every comps workbook carries a `Checks` sheet. The four-column layout, the verdi
 | Enterprise value reconciles | Same, for enterprise value against its reference; column C tests `<0.02` | WARN |
 | Diluted share count exceeds basic | `=MIN(<diluted block> - <basic block>)`; column C tests `>=0` | FAIL |
 | Multiples equal EV or price over the denominator | For each multiple column, the largest absolute difference across the peer block between the multiple cell and enterprise value (or price) divided by its metric | FAIL |
-| Median and mean rows are formulas over the tier 1 block | Median cell minus `=MEDIAN(<tier 1 block>)`, and mean cell minus `=AVERAGE(<tier 1 block>)`, one row each | FAIL |
-| Target implied value ties to the chosen multiple | Implied value minus (the selected statistic times the target's metric) | FAIL |
-| Implied equity value ties to the bridge | Implied equity value minus (implied EV - net debt - other claims) | FAIL |
+| Median and mean rows are formulas over the tier 1 block | Median cell minus `=MEDIAN(<tier 1 block>)`, and mean cell minus `=AVERAGE(<tier 1 block>)`, one row each (mark `N/A` when fewer than three tier 1 peers survive and headline stats are not computed) | FAIL / N/A |
+| Target implied value ties to the chosen multiple | Implied value minus (the selected statistic times the target's metric); mark `N/A` when no valid tier 1 statistic or positive target denominator exists | FAIL / N/A |
+| Implied equity value ties to the bridge | Implied equity value minus (implied EV - net debt - other claims); mark `N/A` when implied EV is unavailable | FAIL / N/A |
 
-The build script writes this sheet **last**, once the peer block and the statistics rows exist and their row positions are locked, so the check formulas point at final addresses. Links into another workbook are `audit.py`'s job, under `references_external`, so no row here counts them. A FAIL blocks delivery: fix the sheet, not the check. A WARN either gets a fix or gets its reason in column D and one sentence in the delivery saying why the table is right and the band is not.
+The build script writes this sheet **last**, once the peer block and the statistics rows exist and their row positions are locked, so the check formulas point at final addresses. Links into another workbook are `audit.py`'s job, under `references_external`, so no row here counts them. A FAIL blocks delivery: fix the sheet, not the check. A WARN either gets a fix or gets its reason in column D and one sentence in the delivery saying why the table is right and the band is not. In `screen-grade` runs with fewer than three tier 1 peers (including zero tier 1 peers) or an invalid/negative target denominator, keep named tier 2 or substitute peers in a separate block (never blending them into tier 1 percentiles), label unavailable summary stats and implied-value cells explicitly rather than leaving them blank, and mark the affected tier 1 statistics or implied-value check rows `N/A` with the reason in column D so `Overall` reflects the valid checks cleanly.
 
 ## Output Checklist
 

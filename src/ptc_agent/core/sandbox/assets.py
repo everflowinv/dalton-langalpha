@@ -1150,8 +1150,10 @@ async def sync_sandbox_assets(
             failed_prunes = await sandbox._prune_remote_skills(
                 local_skill_names, existing_lock=existing_lock
             )
-            if failed_prunes:
-                skill_prune_failures.update(failed_prunes)
+            # DALTON-HOOK(standalone-core): real non-empty prune failures fail the skills sync so it retries
+            prune_failed_set = failed_prunes if isinstance(failed_prunes, set) else set()
+            if prune_failed_set:
+                skill_prune_failures.update(prune_failed_set)
             skills_mod = local_manifest["modules"].get("skills", {})
             if skills_mod.get("files"):
                 merged_lock, collisions = await sandbox._upload_skills(
@@ -1159,12 +1161,17 @@ async def sync_sandbox_assets(
                     manifest=skills_mod,  # type: ignore[arg-type]
                     existing_lock=existing_lock,
                     disabled=disabled_skills,
-                    failed_prunes=failed_prunes,
+                    failed_prunes=prune_failed_set,
                 )
                 skill_collisions.update(collisions)
                 # Build complete skills cache from merged lock data
                 if merged_lock:
                     sandbox._build_complete_skills_cache(skills_mod, merged_lock)
+            if prune_failed_set:
+                raise RuntimeError(
+                    "Failed to prune hidden/stale sandbox skills: "
+                    + ", ".join(sorted(prune_failed_set))
+                )
 
         # Group 1: independent uploads in parallel
         parallel_uploads: list[tuple[str, Any]] = []
@@ -1533,8 +1540,13 @@ async def _prune_remote_skills(
     retain retry state in the manifest (DALTON-HOOK(standalone-core)).
     """
     from ptc_agent.agent.middleware.skills.lock import is_agent_installed, is_linked
+    # DALTON-HOOK(standalone-core): identify skills belonging to capability-disabled bundles
+    # from the bundle manifests on disk so old sandboxes with missing/unreadable/incomplete
+    # lock files still prune hidden bundle skills without touching arbitrary unknown dirs.
+    from ptc_agent.config.plugins import disabled_bundled_plugin_skill_names
 
-    if existing_lock is None:
+    disabled_bundle_skills = disabled_bundled_plugin_skill_names() - local_skill_names
+    if existing_lock is None and not disabled_bundle_skills:
         # Every entry would be preserved below, so the listing buys nothing;
         # on a new sandbox or unreadable lock we never guess ownership by name.
         return set()
@@ -1555,23 +1567,27 @@ async def _prune_remote_skills(
         if name in local_skill_names:
             continue  # Current platform skill — will be re-uploaded
 
-        # Unknown skill — check lock for ownership
-        lock_entry = existing_lock.get(name)
-        if lock_entry is None:
-            # Not in lock — unknown origin, preserve (safe default)
+        lock_entry = existing_lock.get(name) if existing_lock is not None else None
+        if lock_entry is not None:
+            if is_agent_installed(lock_entry):
+                # Agent-installed — no server-side source of truth, never prune
+                logger.debug("Preserving agent-installed skill", skill=name)
+                continue
+            if is_linked(lock_entry):
+                # Two-way synced workspace skill — the reconciler is its sole
+                # writer/pruner; a disabled linked row keeps its files on purpose.
+                logger.debug("Preserving linked workspace skill", skill=name)
+                continue
+            # Platform or server-managed skill no longer in local set — stale
+            # (deleted or disabled server-side), prune it
+            targets.append((name, entry["path"]))
+        elif name in disabled_bundle_skills:
+            # DALTON-HOOK(standalone-core): known skill from a capability-disabled bundle;
+            # prune even when lock is missing, unreadable, or lacks this entry.
+            targets.append((name, entry["path"]))
+        else:
+            # Unknown origin and not a disabled bundle skill — preserve (safe default)
             continue
-        if is_agent_installed(lock_entry):
-            # Agent-installed — no server-side source of truth, never prune
-            logger.debug("Preserving agent-installed skill", skill=name)
-            continue
-        if is_linked(lock_entry):
-            # Two-way synced workspace skill — the reconciler is its sole
-            # writer/pruner; a disabled linked row keeps its files on purpose.
-            logger.debug("Preserving linked workspace skill", skill=name)
-            continue
-        # Platform or server-managed skill no longer in local set — stale
-        # (deleted or disabled server-side), prune it
-        targets.append((name, entry["path"]))
 
     if not targets:
         return set()

@@ -59,7 +59,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 2. **事件或预检唤醒**：先读 `agenda.md`，再读唤醒原因关联的支柱与驱动。
 3. **撰写正式报告**：先读 `thesis.md`、`debate.md`、`management.md` 及 `model/` 当前版本。
 
-## 3. 硬性不变量（违反时工具拒写）
+## 3. 硬性不变量与支柱合成规范（1–4 条违反时工具拒写，3.1 节为共享方法论规范）
 
 1. **证据台账只追加（`append_only_violation`）**：`thesis.evidence` 的已有条目必须原样保留在原位置；更正旧证据时，用 `append` 新增一条并填 `supersedes: "E-YYYYMMDD-NN"`。
 2. **正式版本只经发布写入（`official_is_publish_only`）**：`thesis.official` 代表 PM 批准的正式 House View 快照，只能由 `publish_report(..., updates_thesis=True)` 写入，工具路径一律禁止修改。
@@ -69,7 +69,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 - **每条支柱必须可证伪**：写清可观测的验证指标以及确认、预警、证伪三条量化阈值，避免写成无法检验的口号。
 - **支柱状态八词（`status`）**：`strengthening`（强化）、`intact`（成立）、`watch`（观察）、`impaired`（受损）、`broken`（证伪）、`changed`（逻辑转向）、`untested`（待验证）、`retired`（退役）。
-- **合成状态（`aggregate_status`）对齐规则**（由核心支柱 `priority="core"` 决定；校验器在偏离且未填 `aggregate_override` 时输出警告、不拒写，研究口径须严格对齐，按以下优先级从高到低判定）：
+- **合成状态（`aggregate_status`）对齐规则**（由核心支柱 `priority="core"` 决定；校验器当前在核心支柱为 `impaired` / `broken` 而 `aggregate_status` 仍为 `strengthening` / `intact` 且未填 `aggregate_override` 时输出警告、不拒写，研究口径统一按以下四级优先级从高到低判定）：
   1. 任一核心支柱为 `broken` → `aggregate_status` 设为 `broken`；
   2. 否则任一核心支柱为 `changed` → 设为 `changed`；
   3. 否则 ≥2 条核心支柱为 `impaired` → 设为 `impaired`；

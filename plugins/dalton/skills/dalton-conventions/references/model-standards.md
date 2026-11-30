@@ -41,7 +41,7 @@
 | 模型分层（Model Layer） | 定义与纪律 | 对应底稿证据标签 |
 |---|---|---|
 | **1. Filing Actual（一手披露值）** | 法定财报底表或附注直接披露的原始数字 | `fact` |
-| **2. Derived Filing Actual（披露衍生值）** | 由一手披露数纯算术推导的值（如 `FY−9M` 单季值、同比增速、毛利率、`FCF = CFO − Capex`） | 纯算术填 `fact`；含口径调整填 `model-derived` |
+| **2. Derived Filing Actual（披露衍生值）** | 由一手披露数纯算术推导的值（如 `FY−9M` 单季值、同比增速、毛利率、`FCF = CFO − Capex`） | 纯算术底稿填 `fact`（入库 `figures.label` 填 `estimate` 并附计算式与一手来源）；含口径调整填 `model-derived` |
 | **3. Imputed / Residual（推算与分摊值）** | 用披露总数减去已知分部得出的残差，或按某种比例分摊的估算值。**严禁把残差或按比例分摊的数冒充公司直接披露数！** | `model-derived` |
 | **4. Explicit Assumption（显式预测假设）** | 分析师在预测期设定的核心驱动参数（如增速、Take rate、费用率、税率） | `assumption` / `judgement` |
 | **5. Scenario Output（情景输出）** | 在 Bull / Base / Bear 情景下由公式联动算出的预测期财务结果与估值 | `model-derived` |
