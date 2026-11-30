@@ -244,7 +244,7 @@ async def test_price_and_wakeup_claimers_respect_drain_and_recover_once(
             )
             VALUES
                 (%s, %s, 'NVDA Price Alert', 'nvda.json', 'price', '{}'::jsonb, 'check nvda', 'active', %s),
-                (%s, %s, 'NVDA Drop 4%', 'nvda-move.json', 'price', '{}'::jsonb, 'check move', 'active', %s)
+                (%s, %s, 'NVDA Drop 4%%', 'nvda-move.json', 'price', '{}'::jsonb, 'check move', 'active', %s)
             """,
             (price_auto_id, user_id, workspace_id, dalton_move_auto_id, user_id, workspace_id),
         )
