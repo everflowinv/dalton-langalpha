@@ -35,6 +35,7 @@ export class ChannelDeliveryError extends Error {
   readonly retryable?: boolean;
   readonly denyCode?: string;
   readonly errorDetail?: string;
+  readonly platformErrorCode?: number | string;
 
   constructor(
     message: string,
@@ -45,6 +46,7 @@ export class ChannelDeliveryError extends Error {
       retryable?: boolean;
       denyCode?: string;
       errorDetail?: string;
+      platformErrorCode?: number | string;
     },
   ) {
     super(message);
@@ -55,6 +57,7 @@ export class ChannelDeliveryError extends Error {
     this.retryable = options.retryable;
     this.denyCode = options.denyCode;
     this.errorDetail = options.errorDetail;
+    this.platformErrorCode = options.platformErrorCode;
   }
 }
 
