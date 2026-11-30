@@ -484,8 +484,12 @@ def failure_alert_text(
                     feishu_code=explicit_feishu_code,
                 )
             except Exception:
-                fallback = sanitize_rejection_error_text(raw_error_message)
-                reason = f"飞书返回: {fallback}" if fallback else ""
+                try:
+                    fallback = sanitize_rejection_error_text(raw_error_message)
+                except Exception:
+                    # The alert must still go out; drop the unformattable error text.
+                    fallback = ""
+                reason = f"飞书返回: {fallback}" if fallback else "飞书拒收（错误原文无法解析）"
         elif raw_error_message:
             try:
                 reason = sanitize_rejection_error_text(raw_error_message)

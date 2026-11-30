@@ -1254,8 +1254,12 @@ def format_feishu_rejection_reason(
             parts.append(f"原文={detail.raw_message}")
         return ", ".join(parts)
     except Exception:
-        fallback = sanitize_rejection_error_text(error_message)
-        return f"飞书返回: {fallback}" if fallback else ""
+        try:
+            fallback = sanitize_rejection_error_text(error_message)
+        except Exception:
+            # Never let error-text cleanup stop the owner alert.
+            fallback = ""
+        return f"飞书返回: {fallback}" if fallback else "飞书拒收（错误原文无法解析）"
 
 
 def log_feishu_card_rejection(
