@@ -25,6 +25,7 @@ TARGET_ID=""
 CONTAINER_NAME=""
 VOLUME_NAME=""
 DOCKER_IMAGE="dalton-postgres:18-pgvector"
+PROJECT_NAME=""
 SOURCE_PG_CONTAINER=""
 TOOL_MODE="${DALTON_PG_BASE_TOOL_MODE:-auto}"
 PG_BIN_DIR="${DALTON_PG_BIN_DIR:-}"
@@ -46,6 +47,7 @@ Options:
   --container-name <name>       Temporary container name (must be new and outside protected production names).
   --volume-name <name>          Optional temporary volume name when bind-mount fallback is used.
   --docker-image <image>        PostgreSQL 18 image for temporary container (default: dalton-postgres:18-pgvector).
+  --project-name <name>         Docker Compose project name used to locate the running postgres container.
   --source-pg-container <name>  Live postgres container name to protect from reuse and mount overlap.
   --tool-mode <mode>            Execution mode: auto | docker | host (default: auto).
   --pg-bin-dir <dir>            Host PostgreSQL 18 bin directory (optional).
@@ -126,6 +128,14 @@ while [[ $# -gt 0 ]]; do
       DOCKER_IMAGE="${1#--docker-image=}"
       shift
       ;;
+    --project-name)
+      PROJECT_NAME="$2"
+      shift 2
+      ;;
+    --project-name=*)
+      PROJECT_NAME="${1#--project-name=}"
+      shift
+      ;;
     --source-pg-container)
       SOURCE_PG_CONTAINER="$2"
       shift 2
@@ -193,8 +203,10 @@ fi
 PG_USER="${PGUSER:-postgres}"
 PG_DB="${PGDATABASE:-postgres}"
 PG_PASSWORD_VAL="${PGPASSWORD:-}"
+ENV_PROJECT_NAME=""
 if [[ -f "$ENV_FILE" ]] && [[ ! -L "$ENV_FILE" ]]; then
   ENV_LINES="$("${PY_BIN}" "${LIB_PY}" read-env-pg --env-file "${ENV_FILE}")"
+  ENV_PROJECT_NAME="$(printf '%s\n' "${ENV_LINES}" | sed -n '1p')"
   PG_USER="$(printf '%s\n' "${ENV_LINES}" | sed -n '2p')"
   PG_DB="$(printf '%s\n' "${ENV_LINES}" | sed -n '3p')"
   if [[ -z "${PG_PASSWORD_VAL}" ]]; then
@@ -203,6 +215,35 @@ if [[ -f "$ENV_FILE" ]] && [[ ! -L "$ENV_FILE" ]]; then
 fi
 PG_USER="${PG_USER:-postgres}"
 PG_DB="${PG_DB:-postgres}"
+
+if [[ -z "$SOURCE_PG_CONTAINER" ]]; then
+  if [[ -z "$PROJECT_NAME" ]] && [[ -n "$ENV_PROJECT_NAME" ]]; then
+    PROJECT_NAME="${ENV_PROJECT_NAME}"
+  fi
+  if [[ -n "$PROJECT_NAME" ]]; then
+    if ! MATCHED_RAW="$(docker ps --filter "label=com.docker.compose.project=${PROJECT_NAME}" --filter "label=com.docker.compose.service=postgres" --format '{{.Names}}')"; then
+      echo "ERROR: docker ps failed while locating postgres container for compose project '${PROJECT_NAME}'" >&2
+      exit 1
+    fi
+    MATCHED_COUNT="$(printf '%s\n' "${MATCHED_RAW}" | sed '/^$/d' | wc -l | tr -d ' ')"
+    if [[ "${MATCHED_COUNT}" -ne 1 ]]; then
+      echo "ERROR: compose project '${PROJECT_NAME}' matched ${MATCHED_COUNT} running postgres containers (expected 1); pass --source-pg-container <name>" >&2
+      exit 1
+    fi
+    SOURCE_PG_CONTAINER="$(printf '%s\n' "${MATCHED_RAW}" | sed '/^$/d' | head -n 1)"
+  else
+    if ! MATCHED_RAW="$(docker ps --filter "label=com.docker.compose.service=postgres" --format '{{.Names}}')"; then
+      echo "ERROR: docker ps failed while locating running postgres container" >&2
+      exit 1
+    fi
+    MATCHED_COUNT="$(printf '%s\n' "${MATCHED_RAW}" | sed '/^$/d' | wc -l | tr -d ' ')"
+    if [[ "${MATCHED_COUNT}" -ne 1 ]]; then
+      echo "ERROR: found ${MATCHED_COUNT} running postgres containers (expected 1); pass --project-name <project> or --source-pg-container <name>" >&2
+      exit 1
+    fi
+    SOURCE_PG_CONTAINER="$(printf '%s\n' "${MATCHED_RAW}" | sed '/^$/d' | head -n 1)"
+  fi
+fi
 
 CMD=(
   "${PY_BIN}" "${LIB_PY}" restore

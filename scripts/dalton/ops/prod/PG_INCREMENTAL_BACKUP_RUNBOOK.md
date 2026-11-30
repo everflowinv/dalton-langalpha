@@ -52,8 +52,9 @@
    ```
    **预期输出**：打印出单个 IPv4 网关地址（例如 `172.18.0.1`）。
 
-   确认该单地址仅授权给 `postgres` 用户的 `replication` 连接，追加带标记的 `/32` 规则并在线重载：
+   确认该单地址为合法 IPv4 且仅授权给 `postgres` 用户的 `replication` 连接，追加带标记的 `/32` 规则并在线重载：
    ```bash
+   [[ "${BRIDGE_GW}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || { echo "无效 IPv4 网关地址：${BRIDGE_GW}"; exit 1; }
    docker exec dalton-langalpha-postgres-1 sh -c \
      "printf 'host replication postgres %s/32 scram-sha-256 # dalton-pg-basebackup-host\n' '${BRIDGE_GW}' >> \"\$PGDATA/pg_hba.conf\""
    docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -c "SELECT pg_reload_conf();"
@@ -106,6 +107,12 @@ docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -c \
 - `summarize_wal`: `on`
 - `wal_summary_keep_time`: `14d`
 - `archive_mode`: `off`
+
+查看 WAL 摘要视图就绪情况（`walsummarizer` 后台进程会在下次检查点或 WAL 切换后产出记录；如当前刚开启为空，执行第 2 步 `pg_basebackup` 时会自动触发检查点并生成首条摘要）：
+```bash
+docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -c \
+  "SELECT count(*) AS summary_count, min(start_lsn), max(end_lsn) FROM pg_available_wal_summaries();"
+```
 
 **失败回退**：
 ```bash

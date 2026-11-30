@@ -51,6 +51,7 @@ import fcntl
 import http.client
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -419,6 +420,28 @@ def _format_human_bytes_compact(num_bytes: int) -> str:
     return f"{int(num_bytes)}B"
 
 
+def _extract_plist_backup_dir_arg(pdata: Any) -> str:
+    """Extract ``--backup-dir <dir>`` or ``--backup-dir=<dir>`` from launchd ``ProgramArguments``."""
+    if not isinstance(pdata, dict):
+        return ""
+    prog_args = pdata.get("ProgramArguments")
+    if not isinstance(prog_args, list):
+        return ""
+    found = ""
+    i = 0
+    while i < len(prog_args):
+        tok = prog_args[i]
+        if isinstance(tok, str):
+            if tok == "--backup-dir" and i + 1 < len(prog_args) and isinstance(prog_args[i + 1], str):
+                found = prog_args[i + 1].strip()
+                i += 2
+                continue
+            if tok.startswith("--backup-dir="):
+                found = tok.split("=", 1)[1].strip()
+        i += 1
+    return found
+
+
 def resolve_pg_basebackup_dir(
     *,
     explicit_dir: Path | None = None,
@@ -430,9 +453,10 @@ def resolve_pg_basebackup_dir(
     Precedence:
       1. Explicit caller argument (``explicit_dir``)
       2. ``DALTON_PG_BASE_BACKUP_DIR`` in environment
-      3. ``EnvironmentVariables.DALTON_PG_BASE_BACKUP_DIR`` in ``com.dalton.pg-basebackup.plist``
-      4. ``${DALTON_BACKUP_ROOT}/pg-base`` (from env or plist)
-      5. ``${DALTON_EXTERNAL_MOUNT_ROOT}/Dalton/backups/pg-base`` (default ``/Volumes/EveSSD/Dalton/backups/pg-base``)
+      3. ``--backup-dir`` in ``com.dalton.pg-basebackup.plist`` ``ProgramArguments``
+      4. ``EnvironmentVariables.DALTON_PG_BASE_BACKUP_DIR`` in ``com.dalton.pg-basebackup.plist``
+      5. ``${DALTON_BACKUP_ROOT}/pg-base`` (from env or plist)
+      6. ``${DALTON_EXTERNAL_MOUNT_ROOT}/Dalton/backups/pg-base`` (default ``/Volumes/EveSSD/Dalton/backups/pg-base``)
     """
     if explicit_dir is not None:
         return Path(explicit_dir).expanduser()
@@ -441,10 +465,15 @@ def resolve_pg_basebackup_dir(
     if raw_env:
         return Path(raw_env).expanduser()
     plist_env: dict[str, Any] = {}
+    plist_cli_dir = ""
     if plist_file is not None:
         pdata = load_plist_dict(plist_file)
-        if isinstance(pdata, dict) and isinstance(pdata.get("EnvironmentVariables"), dict):
-            plist_env = pdata["EnvironmentVariables"]
+        if isinstance(pdata, dict):
+            plist_cli_dir = _extract_plist_backup_dir_arg(pdata)
+            if isinstance(pdata.get("EnvironmentVariables"), dict):
+                plist_env = pdata["EnvironmentVariables"]
+    if plist_cli_dir:
+        return Path(plist_cli_dir).expanduser()
     raw_plist_dir = str(plist_env.get("DALTON_PG_BASE_BACKUP_DIR") or "").strip()
     if raw_plist_dir:
         return Path(raw_plist_dir).expanduser()
@@ -479,11 +508,11 @@ def _compact_basebackup_entry(raw: Any) -> tuple[dict[str, Any] | None, str | No
         return None, f"invalid_kind:{bid}"
 
     raw_size = raw.get("size_bytes", 0)
-    if isinstance(raw_size, bool):
+    if isinstance(raw_size, bool) or (isinstance(raw_size, float) and not math.isfinite(raw_size)):
         return None, f"invalid_size_bytes:{bid}"
     try:
         size_bytes = int(raw_size if raw_size is not None else 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, f"invalid_size_bytes:{bid}"
     if size_bytes < 0:
         return None, f"negative_size_bytes:{bid}"
@@ -572,7 +601,11 @@ def _load_pg_basebackup_state(
                 if isinstance(raw_err, str) and raw_err.strip():
                     summary["last_error"] = raw_err.strip()
                 for field_name in ("latest_full", "latest_incremental", "latest_verified"):
-                    entry, err_reason = _compact_basebackup_entry(loaded.get(field_name))
+                    try:
+                        entry, err_reason = _compact_basebackup_entry(loaded.get(field_name))
+                    except Exception as exc:
+                        corrupt.append(f"status.json:{field_name}:{type(exc).__name__}")
+                        continue
                     if err_reason:
                         corrupt.append(f"status.json:{field_name}:{err_reason}")
                     else:
@@ -589,10 +622,10 @@ def _load_pg_basebackup_state(
             summary["initialized"] = True
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
+                comp, err_reason = _compact_basebackup_entry(raw)
             except Exception as exc:
                 corrupt.append(f"meta/{path.name}:{type(exc).__name__}")
                 continue
-            comp, err_reason = _compact_basebackup_entry(raw)
             if err_reason or comp is None:
                 corrupt.append(f"meta/{path.name}:{err_reason or 'invalid'}")
                 continue
@@ -2613,7 +2646,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--pg-backup-log", type=Path, default=defaults["pg_backup_log"])
     parser.add_argument("--pg-backup-plist", type=Path, default=defaults["pg_backup_plist"])
-    parser.add_argument("--pg-basebackup-dir", type=Path, default=defaults["pg_basebackup_dir"])
+    parser.add_argument("--pg-basebackup-dir", type=Path, default=None)
     parser.add_argument("--pg-basebackup-plist", type=Path, default=defaults["pg_basebackup_plist"])
     parser.add_argument("--pg-basebackup-alert-state", type=Path, default=defaults["pg_basebackup_alert_state"])
     parser.add_argument("--watchdog-plist", type=Path, default=defaults["watchdog_plist"])
@@ -2650,6 +2683,11 @@ def build_cli_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_cli_parser().parse_args(argv)
+    eff_pg_basebackup_plist = args.pg_basebackup_plist.expanduser()
+    eff_pg_basebackup_dir = resolve_pg_basebackup_dir(
+        explicit_dir=args.pg_basebackup_dir,
+        plist_file=eff_pg_basebackup_plist,
+    )
     payload = export_once(
         output_path=args.output.expanduser(),
         pg_backup_log_file=args.pg_backup_log.expanduser(),
@@ -2665,8 +2703,8 @@ def main(argv: list[str] | None = None) -> int:
         public_stdio_metrics_path=args.public_stdio_metrics.expanduser(),
         research_host_health_url=str(args.research_host_health_url or "").strip(),
         legacy_bridge_health_url=str(args.legacy_bridge_health_url or "").strip(),
-        pg_basebackup_dir=args.pg_basebackup_dir.expanduser(),
-        pg_basebackup_plist_file=args.pg_basebackup_plist.expanduser(),
+        pg_basebackup_dir=eff_pg_basebackup_dir,
+        pg_basebackup_plist_file=eff_pg_basebackup_plist,
         pg_basebackup_alert_state_file=args.pg_basebackup_alert_state.expanduser(),
     )
     if args.print_json:

@@ -175,9 +175,7 @@ fi
 # Always verify external drive mount and identical device ID across backup root, .staging, and restore root.
 if ! MOUNT_ERR="$("${PY_BIN}" "${BACKUP_LIB}" verify-mount \
     --mount-root "${EXT_MOUNT_ROOT}" \
-    --target-path "${BASE_BACKUP_DIR}" \
-    --target-path "${BASE_BACKUP_DIR}/.staging" \
-    --target-path "${RESTORE_ROOT}" 2>&1)"; then
+    --target-path "${BASE_BACKUP_DIR}" "${BASE_BACKUP_DIR}/.staging" "${RESTORE_ROOT}" 2>&1)"; then
   MOUNT_ERR_LINE="$(printf '%s\n' "${MOUNT_ERR}" | tr '\n' ' ' | sed -e 's/[[:space:]]*$//')"
   echo "$(date '+%F %T') fail mount_check: ${MOUNT_ERR_LINE}"
   exit 1

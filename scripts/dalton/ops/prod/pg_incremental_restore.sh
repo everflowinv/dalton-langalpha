@@ -85,9 +85,7 @@ fi
 
 if ! MOUNT_ERR="$("${PY_BIN}" "${BACKUP_LIB}" verify-mount \
     --mount-root "${EXT_MOUNT_ROOT}" \
-    --target-path "${EFF_BACKUP_DIR}" \
-    --target-path "${EFF_BACKUP_DIR}/.staging" \
-    --target-path "${EFF_RESTORE_ROOT}" 2>&1)"; then
+    --target-path "${EFF_BACKUP_DIR}" "${EFF_BACKUP_DIR}/.staging" "${EFF_RESTORE_ROOT}" 2>&1)"; then
   echo "ERROR: 外置盘挂载检查失败：${MOUNT_ERR}" >&2
   exit 1
 fi

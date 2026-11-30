@@ -23,12 +23,14 @@ from contextlib import contextmanager
 import dataclasses
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -85,6 +87,7 @@ DEFAULT_FORBIDDEN_PATHS: frozenset[str] = frozenset(
 _SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 _SAFE_BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _PG_VERSION_NUM_RE = re.compile(r"(\d+)(?:\.\d+)?")
 _ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
@@ -132,6 +135,7 @@ class BackupRecord:
     pg_version: str = "18"
     tool_mode: str = "docker"
     system_identifier: str = ""
+    manifest_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -152,6 +156,7 @@ class BackupRecord:
             "pg_version": self.pg_version,
             "tool_mode": self.tool_mode,
             "system_identifier": self.system_identifier,
+            "manifest_sha256": self.manifest_sha256,
         }
 
     @classmethod
@@ -168,9 +173,23 @@ class BackupRecord:
         if parent_id is not None and not _SAFE_BACKUP_ID_RE.fullmatch(parent_id):
             raise ValueError(f"Invalid parent_id for backup {backup_id!r}: {parent_id!r}")
         raw_size = data.get("size_bytes", 0)
-        if isinstance(raw_size, bool):
+        if isinstance(raw_size, bool) or (isinstance(raw_size, float) and not math.isfinite(raw_size)):
             raise ValueError(f"Invalid size_bytes for backup {backup_id!r}")
         size_bytes = max(0, int(raw_size or 0))
+        raw_verified = data.get("verified", False)
+        if not isinstance(raw_verified, bool):
+            raise ValueError(
+                f"Invalid verified flag for backup {backup_id!r}: expected boolean, got {raw_verified!r}"
+            )
+        raw_sha = data.get("manifest_sha256", "")
+        if raw_sha is None:
+            manifest_sha256 = ""
+        elif isinstance(raw_sha, str):
+            manifest_sha256 = raw_sha.strip().lower()
+            if manifest_sha256 and not _SHA256_HEX_RE.fullmatch(manifest_sha256):
+                raise ValueError(f"Invalid manifest_sha256 for backup {backup_id!r}: {raw_sha!r}")
+        else:
+            raise ValueError(f"Invalid manifest_sha256 type for backup {backup_id!r}: {type(raw_sha).__name__}")
         return cls(
             backup_id=backup_id,
             kind=kind,
@@ -181,13 +200,14 @@ class BackupRecord:
             completed_at=str(data.get("completed_at") or data.get("created_at") or "").strip(),
             size_bytes=size_bytes,
             human_size=str(data.get("human_size") or format_human_bytes(size_bytes)),
-            verified=bool(data.get("verified", False)),
+            verified=raw_verified,
             verified_at=str(data["verified_at"]).strip() if data.get("verified_at") else None,
             backup_path=str(data.get("backup_path") or "").strip(),
             manifest_path=str(data.get("manifest_path") or "").strip(),
             pg_version=str(data.get("pg_version") or "18").strip(),
             tool_mode=str(data.get("tool_mode") or "docker").strip(),
             system_identifier=str(data.get("system_identifier") or "").strip(),
+            manifest_sha256=manifest_sha256,
         )
 
 
@@ -311,9 +331,21 @@ def atomic_write_json(path: Path, payload: Mapping[str, Any], *, mode: int = 0o6
                 pass
 
 
+def compute_file_sha256(path: Path) -> str:
+    """Return lowercase 64-char hex SHA-256 digest of ``path``."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 @contextmanager
 def backup_base_lock(base_dir: Path, *, exclusive: bool = True) -> Iterator[Path]:
-    """Acquire ``fcntl.flock`` (exclusive for backup/prune, shared for restore reads)."""
+    """Acquire ``fcntl.flock`` on ``base_dir/.pg-basebackup.lock`` (for backup/prune)."""
     base_dir.mkdir(parents=True, exist_ok=True)
     lock_path = base_dir / LOCK_FILENAME
     lock_mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
@@ -323,6 +355,33 @@ def backup_base_lock(base_dir: Path, *, exclusive: bool = True) -> Iterator[Path
             yield lock_path
         finally:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def restore_locks(restore_root: Path, base_dir: Path) -> Iterator[Path]:
+    """Acquire restore's lock inside validated ``restore_root``, plus read-only shared lock on ``base_dir``.
+
+    NEVER creates or writes any file inside ``base_dir``: only opens an existing regular
+    ``base_dir/.pg-basebackup.lock`` read-only with ``LOCK_SH`` to prevent concurrent pruning
+    from deleting backup links while ``pg_combinebackup`` reads them.
+    """
+    restore_lock_path = restore_root / LOCK_FILENAME
+    base_lock_path = base_dir / LOCK_FILENAME
+    with restore_lock_path.open("a+", encoding="utf-8") as rfh:
+        fcntl.flock(rfh.fileno(), fcntl.LOCK_SH)
+        bfh = None
+        try:
+            if base_lock_path.is_file() and not base_lock_path.is_symlink():
+                bfh = base_lock_path.open("rb")
+                fcntl.flock(bfh.fileno(), fcntl.LOCK_SH)
+            yield restore_lock_path
+        finally:
+            if bfh is not None:
+                try:
+                    fcntl.flock(bfh.fileno(), fcntl.LOCK_UN)
+                finally:
+                    bfh.close()
+            fcntl.flock(rfh.fileno(), fcntl.LOCK_UN)
 
 
 def load_backup_records(base_dir: Path) -> list[BackupRecord]:
@@ -357,7 +416,16 @@ def record_has_valid_manifest(base_dir: Path, record: BackupRecord) -> bool:
     if bdir.is_symlink() or not bdir.is_dir():
         return False
     manifest = bdir / "backup_manifest"
-    return (not manifest.is_symlink()) and manifest.is_file() and manifest.stat().st_size > 0
+    if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size <= 0:
+        return False
+    expected_sha = (record.manifest_sha256 or "").strip().lower()
+    if not _SHA256_HEX_RE.fullmatch(expected_sha):
+        return False
+    try:
+        actual_sha = compute_file_sha256(manifest)
+    except OSError:
+        return False
+    return actual_sha == expected_sha
 
 
 def read_manifest_system_identifier(manifest_path: Path) -> str | None:
@@ -384,18 +452,42 @@ def validate_backup_chain(
 ) -> list[BackupRecord]:
     """Validate the complete chain ``[full, incr_1, ..., target]`` from root full to ``target``.
 
-    Verifies every link has a safe backup ID, ``verified=True``, an intact ``backup_manifest``
-    on disk, continuous ``parent_id`` links back to a ``full`` root, consistent ``chain_full_id``,
-    and consistent ``system_identifier`` when recorded.
+    Verifies every link has a safe backup ID, strictly boolean ``verified is True``, an intact
+    ``backup_manifest`` on disk matching its recorded ``manifest_sha256``, continuous ``parent_id``
+    links back to a ``full`` root, consistent ``chain_full_id``, and consistent
+    ``system_identifier`` when recorded.
     """
     by_id = {r.backup_id: r for r in records}
 
-    def _has_manifest(rec: BackupRecord) -> bool:
+    def _verify_manifest(rec: BackupRecord) -> None:
         if manifest_exists_fn is not None:
-            return bool(manifest_exists_fn(rec))
-        if base_dir is not None:
-            return record_has_valid_manifest(base_dir, rec)
-        return bool(rec.manifest_path)
+            if not bool(manifest_exists_fn(rec)):
+                raise BackupChainError(f"备份节点缺少目录或 backup_manifest：{rec.backup_id!r}")
+            return
+        if base_dir is None:
+            if not rec.manifest_path:
+                raise BackupChainError(f"备份节点缺少 backup_manifest 路径：{rec.backup_id!r}")
+            return
+        bdir = record_backup_dir(base_dir, rec)
+        if bdir.is_symlink() or not bdir.is_dir():
+            raise BackupChainError(f"备份节点目录不存在或为符号链接：{rec.backup_id!r}")
+        manifest = bdir / "backup_manifest"
+        if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size <= 0:
+            raise BackupChainError(f"备份节点缺少有效的 backup_manifest：{rec.backup_id!r}")
+        expected_sha = (rec.manifest_sha256 or "").strip().lower()
+        if not _SHA256_HEX_RE.fullmatch(expected_sha):
+            raise BackupChainError(
+                f"备份节点缺少有效的 manifest_sha256 摘要记录：{rec.backup_id!r}"
+            )
+        try:
+            actual_sha = compute_file_sha256(manifest)
+        except OSError as exc:
+            raise BackupChainError(f"无法读取备份节点 backup_manifest ({rec.backup_id!r})：{exc}") from exc
+        if actual_sha != expected_sha:
+            raise BackupChainError(
+                f"备份节点 {rec.backup_id!r} 的 backup_manifest SHA-256 摘要不匹配"
+                f"（记录 {expected_sha[:12]}...，实际 {actual_sha[:12]}...）"
+            )
 
     chain: list[BackupRecord] = []
     seen: set[str] = set()
@@ -405,10 +497,9 @@ def validate_backup_chain(
         if cur.backup_id in seen:
             raise BackupChainError(f"备份链存在循环引用：{cur.backup_id!r}")
         seen.add(cur.backup_id)
-        if not cur.verified:
+        if cur.verified is not True:
             raise BackupChainError(f"备份链包含未通过 pg_verifybackup 校验的节点：{cur.backup_id!r}")
-        if not _has_manifest(cur):
-            raise BackupChainError(f"备份节点缺少目录或 backup_manifest：{cur.backup_id!r}")
+        _verify_manifest(cur)
         chain.append(cur)
         if cur.kind == "full":
             if cur.parent_id is not None:
@@ -720,12 +811,17 @@ def resolve_restore_chain(
             raise BackupChainError("未找到校验通过的可用备份。")
         target = verified[-1]
 
-    return validate_backup_chain(
-        records,
-        target,
-        base_dir=base_dir,
-        manifest_exists_fn=manifest_exists_fn,
-    )
+    try:
+        return validate_backup_chain(
+            records,
+            target,
+            base_dir=base_dir,
+            manifest_exists_fn=manifest_exists_fn,
+        )
+    except BackupChainError as exc:
+        raise BackupChainError(
+            f"恢复链完整性校验失败（{exc}）；请下一次改做全量（运行 --full）。"
+        ) from exc
 
 
 def compute_required_free_bytes(
@@ -778,6 +874,30 @@ def _paths_overlap(a: Path, b: Path) -> bool:
     return ra == rb or rb in ra.parents or ra in rb.parents
 
 
+def resolve_existing_device_id(
+    path: Path,
+    *,
+    stat_fn: Callable[[Path], Any] = os.stat,
+) -> int:
+    """Return ``st_dev`` for ``path`` (or its nearest existing ancestor) without creating anything."""
+    probe = path.expanduser()
+    # Refuse any symlink component on the existing prefix so a path cannot silently jump filesystems.
+    check = probe
+    while not check.exists():
+        if check.is_symlink():
+            raise RestoreSafetyError(f"路径包含符号链接，拒绝继续：{check}")
+        parent = check.parent
+        if parent == check:
+            break
+        check = parent
+    if check.is_symlink():
+        raise RestoreSafetyError(f"路径为符号链接，拒绝继续：{check}")
+    try:
+        return int(stat_fn(check).st_dev)
+    except OSError as exc:
+        raise RestoreSafetyError(f"无法核验路径所在文件系统设备号（{path}）：{exc}") from exc
+
+
 def validate_restore_targets(
     *,
     restore_root: Path,
@@ -792,7 +912,7 @@ def validate_restore_targets(
 ) -> None:
     """Refuse any restore target that threatens production volumes, mounts, containers, or non-empty dirs.
 
-    MUST be called before creating any directory, container, or volume.
+    MUST be called before creating any directory, lock file, container, or volume.
     """
     clean_container = (container_name or "").strip()
     if not clean_container or not _SAFE_IDENT_RE.fullmatch(clean_container):
@@ -841,8 +961,13 @@ def validate_restore_targets(
         if str(candidate) in DEFAULT_FORBIDDEN_PATHS:
             raise RestoreSafetyError(f"拒绝向受保护系统路径恢复：{candidate}")
 
+    resolved_base: Path | None = None
     if base_dir is not None:
+        if base_dir.is_symlink():
+            raise RestoreSafetyError(f"备份根目录不得为符号链接：{base_dir}")
         resolved_base = base_dir.resolve(strict=False)
+        if str(resolved_base) in DEFAULT_FORBIDDEN_PATHS:
+            raise RestoreSafetyError(f"拒绝使用受保护系统路径作为备份根目录：{resolved_base}")
         if _paths_overlap(resolved_out, resolved_base) or _paths_overlap(resolved_root, resolved_base):
             raise RestoreSafetyError(
                 f"恢复根目录/目标目录不得与备份归档目录 {resolved_base} 重叠：{resolved_root}"
@@ -853,6 +978,10 @@ def validate_restore_targets(
         if not raw_str:
             continue
         mp = Path(raw_str)
+        if resolved_base is not None and _paths_overlap(resolved_base, mp):
+            raise RestoreSafetyError(
+                f"备份根目录与生产数据卷或生产容器挂载路径（{mp}）重叠，拒绝继续：{resolved_base}"
+            )
         if _paths_overlap(resolved_root, mp) or _paths_overlap(resolved_out, mp):
             raise RestoreSafetyError(
                 f"拒绝向生产数据卷或生产容器挂载路径（{mp}）及其子路径恢复：{resolved_out}"
@@ -941,6 +1070,42 @@ def probe_docker_bind_mount(
         sentinel_host.unlink(missing_ok=True)
 
 
+def probe_docker_bind_mount_readonly(
+    host_dir: Path,
+    rel_existing_file: str,
+    *,
+    docker_image: str,
+    docker_bin: str = "docker",
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> bool:
+    """Return True when ``docker run -v <host_dir>:/probe:ro`` sees ``rel_existing_file`` (zero writes)."""
+    clean_rel = str(rel_existing_file or "").strip().lstrip("/")
+    if not clean_rel or ".." in Path(clean_rel).parts:
+        return False
+    try:
+        res = run_fn(
+            [
+                docker_bin,
+                "run",
+                "--rm",
+                "-v",
+                f"{host_dir.resolve()}:/probe:ro",
+                "--entrypoint",
+                "sh",
+                docker_image,
+                "-c",
+                f"test -f {shlex.quote(f'/probe/{clean_rel}')}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
 def inspect_container_image(
     container_name: str,
     *,
@@ -981,9 +1146,79 @@ def list_existing_docker_containers(
     return [ln.strip() for ln in (c_res.stdout or "").splitlines() if ln.strip()]
 
 
+def list_running_postgres_containers(
+    *,
+    docker_bin: str = "docker",
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> list[str]:
+    """List running Docker Compose postgres containers; raises :class:`RestoreSafetyError` on error."""
+    res = run_fn(
+        [
+            docker_bin,
+            "ps",
+            "--filter",
+            "label=com.docker.compose.service=postgres",
+            "--format",
+            "{{.Names}}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RestoreSafetyError(
+            f"无法查询运行中的 PostgreSQL 容器，拒绝继续恢复：{(res.stderr or res.stdout or '').strip()}"
+        )
+    return [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+
+
+def is_container_running(
+    container_name: str,
+    *,
+    docker_bin: str = "docker",
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> bool:
+    """Return True iff ``container_name`` is currently running; raises :class:`RestoreSafetyError` on inspect failure."""
+    res = run_fn(
+        [docker_bin, "inspect", "-f", "{{.State.Running}}", container_name],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RestoreSafetyError(
+            f"无法确认 PostgreSQL 容器 {container_name!r} 的运行状态，拒绝继续恢复："
+            f"{(res.stderr or res.stdout or '').strip()}"
+        )
+    return (res.stdout or "").strip().lower() == "true"
+
+
+def list_existing_docker_volumes(
+    *,
+    docker_bin: str = "docker",
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> list[str]:
+    """List existing Docker volume names; raises :class:`RestoreSafetyError` if enumeration fails."""
+    v_res = run_fn(
+        [docker_bin, "volume", "ls", "--format", "{{.Name}}"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if v_res.returncode != 0:
+        raise RestoreSafetyError(
+            f"无法列举现有 Docker 数据卷，拒绝继续恢复：{(v_res.stderr or v_res.stdout or '').strip()}"
+        )
+    return [ln.strip() for ln in (v_res.stdout or "").splitlines() if ln.strip()]
+
+
 def inspect_container_mounts(
     container_name: str,
     *,
+    strict: bool = False,
     docker_bin: str = "docker",
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> tuple[list[str], list[str]]:
@@ -1002,6 +1237,11 @@ def inspect_container_mounts(
         check=False,
     )
     if res.returncode != 0:
+        if strict:
+            raise RestoreSafetyError(
+                f"无法检查 PostgreSQL 容器 {container_name!r} 的挂载配置，拒绝继续恢复："
+                f"{(res.stderr or res.stdout or '').strip()}"
+            )
         return [], []
     vol_names: list[str] = []
     source_paths: list[str] = []
@@ -1017,16 +1257,21 @@ def inspect_container_mounts(
             vol_names.append(mname)
         if msrc:
             source_paths.append(msrc)
+    if strict and not source_paths:
+        raise RestoreSafetyError(
+            f"PostgreSQL 容器 {container_name!r} 返回空挂载列表，无法确认生产数据目录，拒绝继续恢复。"
+        )
     return vol_names, source_paths
 
 
 def inspect_volume_mountpoints(
     volume_names: Sequence[str],
     *,
+    strict: bool = False,
     docker_bin: str = "docker",
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> list[str]:
-    """Return host mountpoint paths for any existing named volumes."""
+    """Return host mountpoint paths for named volumes; fails closed when ``strict=True``."""
     paths: list[str] = []
     for vol in volume_names:
         clean = str(vol or "").strip()
@@ -1041,6 +1286,11 @@ def inspect_volume_mountpoints(
         )
         if res.returncode == 0 and (res.stdout or "").strip():
             paths.append(res.stdout.strip())
+        elif strict:
+            raise RestoreSafetyError(
+                f"无法核验受保护数据卷 {clean!r} 的挂载路径，拒绝继续恢复："
+                f"{(res.stderr or res.stdout or 'empty mountpoint').strip()}"
+            )
     return paths
 
 
@@ -1436,12 +1686,14 @@ def run_backup(
                 pg_container, docker_bin=docker_bin, run_fn=run_fn
             )
 
-            # Query summarize_wal, pg_version, cluster size, and cluster system_identifier.
+            # Query summarize_wal, pg_version, cluster size, system_identifier, and external tablespaces.
             probe_sql = (
                 "SELECT current_setting('summarize_wal') || '|' || "
                 "current_setting('server_version_num') || '|' || "
                 "COALESCE((SELECT sum(pg_database_size(oid)) FROM pg_database), 0) || '|' || "
-                "(SELECT system_identifier::text FROM pg_control_system());"
+                "(SELECT system_identifier::text FROM pg_control_system()) || '|' || "
+                "COALESCE((SELECT string_agg(spcname, ',' ORDER BY spcname) "
+                "FROM pg_tablespace WHERE spcname NOT IN ('pg_default', 'pg_global')), '');"
             )
             probe_out = query_postgres_in_container(
                 pg_container,
@@ -1453,11 +1705,23 @@ def run_backup(
                 run_fn=run_fn,
             )
             parts = probe_out.split("|")
-            summarize_wal = parts[0].strip().lower() if len(parts) >= 1 else ""
-            server_ver_num = int(parts[1].strip()) if len(parts) >= 2 and parts[1].strip().isdigit() else 180000
-            cluster_size_bytes = int(parts[2].strip()) if len(parts) >= 3 and parts[2].strip().isdigit() else None
-            server_sysid = parts[3].strip() if len(parts) >= 4 else ""
+            if len(parts) < 5:
+                raise BackupError(
+                    f"数据库前置探测输出不完整，无法确认 pg_tablespace 与集群标识：{probe_out!r}"
+                )
+            summarize_wal = parts[0].strip().lower()
+            server_ver_num = int(parts[1].strip()) if parts[1].strip().isdigit() else 180000
+            cluster_size_bytes = int(parts[2].strip()) if parts[2].strip().isdigit() else None
+            server_sysid = parts[3].strip()
+            custom_tablespaces = [t.strip() for t in parts[4].split(",") if t.strip()]
             pg_major = str(server_ver_num // 10000)
+
+            if custom_tablespaces:
+                raise BackupError(
+                    "检测到不受支持的外置表空间"
+                    f"（pg_tablespace: {', '.join(custom_tablespaces)}）；"
+                    "当前物理备份仅支持 pg_default 与 pg_global，请先迁移或清理外置表空间后再执行备份。"
+                )
 
             if server_ver_num < MIN_PG_MAJOR_VERSION * 10000:
                 raise BackupError(
@@ -1567,6 +1831,8 @@ def run_backup(
             os.replace(stage_dir, final_dir)
             stage_dir = None
 
+            manifest_file = final_dir / "backup_manifest"
+            manifest_sha256 = compute_file_sha256(manifest_file)
             size_bytes = dir_size_bytes(final_dir)
             completed_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
             record = BackupRecord(
@@ -1582,10 +1848,11 @@ def run_backup(
                 verified=True,
                 verified_at=verified_at,
                 backup_path=str(final_dir.resolve()),
-                manifest_path=str((final_dir / "backup_manifest").resolve()),
+                manifest_path=str(manifest_file.resolve()),
                 pg_version=pg_major,
                 tool_mode=eff_tool_mode,
                 system_identifier=eff_sysid,
+                manifest_sha256=manifest_sha256,
             )
             atomic_write_json(base_dir / META_DIRNAME / f"{backup_id}.json", record.to_dict())
 
@@ -1677,6 +1944,34 @@ def _run_pg_combinebackup(
         raise BackupError(f"pg_combinebackup failed (rc={res.returncode}): {detail}")
 
 
+def _verify_temp_volume_ownership(
+    volume_name: str,
+    *,
+    run_token: str,
+    docker_bin: str = "docker",
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    """Confirm ``volume_name`` carries this run's unique label before writing, mounting, or deleting."""
+    label_res = run_fn(
+        [
+            docker_bin,
+            "volume",
+            "inspect",
+            "-f",
+            f'{{{{index .Labels "{RESTORE_RUN_LABEL_KEY}"}}}}',
+            volume_name,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if label_res.returncode != 0 or (label_res.stdout or "").strip() != run_token:
+        raise RestoreSafetyError(
+            f"临时卷 {volume_name!r} 未持有本次运行标记（{RESTORE_RUN_LABEL_KEY}），拒绝写入或清理。"
+        )
+
+
 def create_exclusive_temp_volume(
     volume_name: str,
     *,
@@ -1710,25 +2005,14 @@ def create_exclusive_temp_volume(
             f"创建临时 Docker 卷 {volume_name!r} 失败：{(create_res.stderr or create_res.stdout or '').strip()}"
         )
     created_name = (create_res.stdout or "").strip() or volume_name
-
-    label_res = run_fn(
-        [
-            docker_bin,
-            "volume",
-            "inspect",
-            "-f",
-            f'{{{{index .Labels "{RESTORE_RUN_LABEL_KEY}"}}}}',
-            created_name,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
-    if label_res.returncode != 0 or (label_res.stdout or "").strip() != run_token:
+    try:
+        _verify_temp_volume_ownership(
+            created_name, run_token=run_token, docker_bin=docker_bin, run_fn=run_fn
+        )
+    except RestoreSafetyError as exc:
         raise RestoreSafetyError(
             f"临时卷 {created_name!r} 已存在（未持有本次运行标记），拒绝写入或清理已有卷。"
-        )
+        ) from exc
     return created_name
 
 
@@ -1886,57 +2170,99 @@ def _cleanup_restore_resources(
     volume_name: str | None,
     combined_dir: Path | None,
     docker_image: str,
+    run_token: str | None = None,
     docker_bin: str = "docker",
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, dict[str, Any]]:
-    """Remove only resources created during this restore run, verifying each deletion individually."""
+    """Remove only resources created during this restore run, handling each resource independently."""
     results: dict[str, dict[str, Any]] = {}
 
     if container_id:
-        res = run_fn([docker_bin, "rm", "-f", container_id], capture_output=True, text=True, check=False)
-        results["container"] = {
-            "id": container_id,
-            "removed": res.returncode == 0,
-            "error": None if res.returncode == 0 else (res.stderr or res.stdout or f"rc={res.returncode}").strip(),
-        }
+        try:
+            # Pass -v so any anonymous volume declared by the PG18 image is removed with the container.
+            res = run_fn(
+                [docker_bin, "rm", "-f", "-v", container_id],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            results["container"] = {
+                "id": container_id,
+                "removed": res.returncode == 0,
+                "error": (
+                    None
+                    if res.returncode == 0
+                    else (res.stderr or res.stdout or f"rc={res.returncode}").strip()
+                ),
+            }
+        except Exception as exc:
+            results["container"] = {
+                "id": container_id,
+                "removed": False,
+                "error": str(exc),
+            }
 
     if volume_name:
-        res = run_fn([docker_bin, "volume", "rm", volume_name], capture_output=True, text=True, check=False)
-        results["volume"] = {
-            "name": volume_name,
-            "removed": res.returncode == 0,
-            "error": None if res.returncode == 0 else (res.stderr or res.stdout or f"rc={res.returncode}").strip(),
-        }
+        try:
+            if run_token:
+                _verify_temp_volume_ownership(
+                    volume_name, run_token=run_token, docker_bin=docker_bin, run_fn=run_fn
+                )
+            res = run_fn(
+                [docker_bin, "volume", "rm", volume_name],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            results["volume"] = {
+                "name": volume_name,
+                "removed": res.returncode == 0,
+                "error": (
+                    None
+                    if res.returncode == 0
+                    else (res.stderr or res.stdout or f"rc={res.returncode}").strip()
+                ),
+            }
+        except Exception as exc:
+            results["volume"] = {
+                "name": volume_name,
+                "removed": False,
+                "error": str(exc),
+            }
 
     if combined_dir is not None:
         err: str | None = None
-        if combined_dir.exists():
-            try:
-                shutil.rmtree(combined_dir)
-            except OSError as exc:
-                # If postgres container changed ownership to uid 999 on Linux, remove via scoped helper.
-                rm_res = run_fn(
-                    [
-                        docker_bin,
-                        "run",
-                        "--rm",
-                        "-v",
-                        f"{combined_dir.parent.resolve()}:/restore_root",
-                        "--entrypoint",
-                        "rm",
-                        docker_image,
-                        "-rf",
-                        f"/restore_root/{combined_dir.name}",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if rm_res.returncode != 0:
-                    err = f"host={exc}; docker={(rm_res.stderr or rm_res.stdout or '').strip()}"
-        removed = not combined_dir.exists()
-        if not removed and err is None:
-            err = f"directory still exists after removal attempt: {combined_dir}"
+        try:
+            if combined_dir.exists():
+                try:
+                    shutil.rmtree(combined_dir)
+                except OSError as exc:
+                    # If postgres container changed ownership to uid 999 on Linux, remove via scoped helper.
+                    rm_res = run_fn(
+                        [
+                            docker_bin,
+                            "run",
+                            "--rm",
+                            "-v",
+                            f"{combined_dir.parent.resolve()}:/restore_root",
+                            "--entrypoint",
+                            "rm",
+                            docker_image,
+                            "-rf",
+                            f"/restore_root/{combined_dir.name}",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if rm_res.returncode != 0:
+                        err = f"host={exc}; docker={(rm_res.stderr or rm_res.stdout or '').strip()}"
+            removed = not combined_dir.exists()
+            if not removed and err is None:
+                err = f"directory still exists after removal attempt: {combined_dir}"
+        except Exception as exc:
+            removed = False
+            err = str(exc)
         results["combined_dir"] = {
             "path": str(combined_dir),
             "removed": removed,
@@ -1965,8 +2291,13 @@ def run_restore(
     docker_bin: str = "docker",
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
+    stat_fn: Callable[[Path], Any] = os.stat,
 ) -> dict[str, Any]:
-    """Combine a full+incremental chain into an isolated unique directory and boot a temp container."""
+    """Combine a full+incremental chain into an isolated unique directory and boot a temp container.
+
+    Strict read-only preflight invariant: ZERO directories, lock files, bind probes, containers,
+    or volumes are created until every container/volume/mount/filesystem/chain/space check passes.
+    """
     base_dir = base_dir.expanduser()
     eff_restore_root = (
         restore_root.expanduser()
@@ -1974,134 +2305,214 @@ def run_restore(
         else (base_dir.parent / "pg-restore")
     )
 
+    # 1. Read-only base_dir & same-filesystem (st_dev) checks BEFORE touching anything on disk.
+    if base_dir.is_symlink() or not base_dir.is_dir():
+        raise RestoreSafetyError(f"备份根目录不存在、非目录或为符号链接：{base_dir}")
+    if eff_restore_root.is_symlink():
+        raise RestoreSafetyError(f"恢复根目录不得为符号链接：{eff_restore_root}")
+    base_dev = resolve_existing_device_id(base_dir, stat_fn=stat_fn)
+    restore_dev = resolve_existing_device_id(eff_restore_root, stat_fn=stat_fn)
+    if restore_dev != base_dev:
+        raise RestoreSafetyError(
+            f"恢复根目录 {eff_restore_root} (st_dev={restore_dev}) 与备份根目录 {base_dir} "
+            f"(st_dev={base_dev}) 不在同一文件系统，拒绝继续恢复。"
+        )
+
+    # 2. Fail-closed production container & mount discovery (ZERO writes if anything is unclear).
+    existing_containers = list_existing_docker_containers(docker_bin=docker_bin, run_fn=run_fn)
+    existing_set = set(existing_containers)
+    existing_volumes = set(list_existing_docker_volumes(docker_bin=docker_bin, run_fn=run_fn))
+
+    forbidden_containers: list[str] = list(DEFAULT_FORBIDDEN_CONTAINER_NAMES)
+    live_pg_containers: list[str] = []
+    if source_pg_container and source_pg_container.strip():
+        src_name = source_pg_container.strip()
+        forbidden_containers.append(src_name)
+        if src_name not in existing_set:
+            raise RestoreSafetyError(
+                f"找不到指定的源 PostgreSQL 容器 {src_name!r}，无法核验生产挂载路径，拒绝继续恢复。"
+            )
+        if not is_container_running(src_name, docker_bin=docker_bin, run_fn=run_fn):
+            raise RestoreSafetyError(
+                f"指定的源 PostgreSQL 容器 {src_name!r} 未处于运行状态，无法核验生产挂载路径，拒绝继续恢复。"
+            )
+        live_pg_containers.append(src_name)
+    else:
+        discovered = list_running_postgres_containers(docker_bin=docker_bin, run_fn=run_fn)
+        live_pg_containers.extend(discovered)
+        for def_cname in sorted(DEFAULT_FORBIDDEN_CONTAINER_NAMES):
+            if def_cname in existing_set and def_cname not in live_pg_containers:
+                if is_container_running(def_cname, docker_bin=docker_bin, run_fn=run_fn):
+                    live_pg_containers.append(def_cname)
+        if not live_pg_containers:
+            raise RestoreSafetyError(
+                "未找到正在运行的 PostgreSQL 容器，无法确认生产数据目录与卷挂载，拒绝继续恢复"
+                "（请确认数据库正在运行或传入 --source-pg-container 指定）。"
+            )
+        forbidden_containers.extend(live_pg_containers)
+
+    containers_to_inspect = sorted(
+        {c for c in forbidden_containers if c in existing_set} | set(live_pg_containers)
+    )
+    forbidden_volumes: list[str] = list(DEFAULT_FORBIDDEN_VOLUME_NAMES)
+    mounted_volumes: set[str] = set()
+    forbidden_mount_paths: list[str] = []
+    for cname in containers_to_inspect:
+        c_vols, c_srcs = inspect_container_mounts(
+            cname, strict=True, docker_bin=docker_bin, run_fn=run_fn
+        )
+        forbidden_volumes.extend(c_vols)
+        mounted_volumes.update(c_vols)
+        forbidden_mount_paths.extend(c_srcs)
+
+    volumes_to_inspect = sorted(
+        mounted_volumes | {v for v in forbidden_volumes if v in existing_volumes}
+    )
+    if volumes_to_inspect:
+        forbidden_mount_paths.extend(
+            inspect_volume_mountpoints(
+                volumes_to_inspect, strict=True, docker_bin=docker_bin, run_fn=run_fn
+            )
+        )
+    if not forbidden_mount_paths:
+        raise RestoreSafetyError(
+            "无法从正在运行的 PostgreSQL 容器或数据卷获取有效挂载路径，拒绝继续恢复。"
+        )
+
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%SZ")
     rand_id = secrets.token_hex(6)
     run_token = secrets.token_hex(16)
-
-    # Collect production container & mount protections before touching anything on disk.
-    forbidden_containers: list[str] = list(DEFAULT_FORBIDDEN_CONTAINER_NAMES)
-    if source_pg_container and source_pg_container.strip():
-        forbidden_containers.append(source_pg_container.strip())
-
-    existing_containers = list_existing_docker_containers(docker_bin=docker_bin, run_fn=run_fn)
-    existing_set = set(existing_containers)
-
-    forbidden_volumes: list[str] = list(DEFAULT_FORBIDDEN_VOLUME_NAMES)
-    forbidden_mount_paths: list[str] = []
-    for cname in sorted(set(forbidden_containers)):
-        if cname in existing_set:
-            c_vols, c_srcs = inspect_container_mounts(cname, docker_bin=docker_bin, run_fn=run_fn)
-            forbidden_volumes.extend(c_vols)
-            forbidden_mount_paths.extend(c_srcs)
-    forbidden_mount_paths.extend(
-        inspect_volume_mountpoints(sorted(set(forbidden_volumes)), docker_bin=docker_bin, run_fn=run_fn)
-    )
-
     eff_container = (container_name or "").strip() or f"dalton-pg-restore-{stamp.lower()}-{rand_id}"
     candidate_volume = (volume_name or "").strip() or f"dalton-pg-restore-vol-{stamp.lower()}-{rand_id}"
+
+    # 3. Read-only target validation (base_dir, restore_root, output_dir, container, volume)
+    #    BEFORE reading backup records or creating any directory/lock file.
+    pre_output = eff_restore_root / f"restore-preflight-{stamp}-{rand_id}"
+    validate_restore_targets(
+        restore_root=eff_restore_root,
+        output_dir=pre_output,
+        container_name=eff_container,
+        volume_name=candidate_volume,
+        base_dir=base_dir,
+        forbidden_containers=forbidden_containers,
+        forbidden_volumes=forbidden_volumes,
+        forbidden_mount_paths=forbidden_mount_paths,
+        existing_containers=existing_containers,
+    )
+
+    # 4. Read-only chain integrity check (manifest + SHA-256 + verified bool) & pre-restore space check.
+    records = load_backup_records(base_dir)
+    chain = resolve_restore_chain(records, base_dir=base_dir, target_id=target_id)
+    target = chain[-1]
+
+    eff_output = eff_restore_root / f"restore-{target.backup_id}-{stamp}-{rand_id}"
+    validate_restore_targets(
+        restore_root=eff_restore_root,
+        output_dir=eff_output,
+        container_name=eff_container,
+        volume_name=candidate_volume,
+        base_dir=base_dir,
+        forbidden_containers=forbidden_containers,
+        forbidden_volumes=forbidden_volumes,
+        forbidden_mount_paths=forbidden_mount_paths,
+        existing_containers=existing_containers,
+    )
+
+    chain_total_bytes = sum(
+        max(dir_size_bytes(record_backup_dir(base_dir, r)), r.size_bytes)
+        for r in chain
+    )
+    req_restore_bytes = compute_required_restore_free_bytes(chain_total_bytes)
+    check_free_space(eff_restore_root, required_bytes=req_restore_bytes, disk_usage_fn=disk_usage_fn)
+
+    # 5. All read-only safety, filesystem, chain, and space checks passed.
+    #    Create isolated restore_root now, verify device ID again, and place lock inside restore_root.
+    eff_restore_root.mkdir(parents=True, exist_ok=True)
+    if resolve_existing_device_id(eff_restore_root, stat_fn=stat_fn) != base_dev:
+        raise RestoreSafetyError(
+            f"创建恢复根目录 {eff_restore_root} 后设备号与备份根目录 {base_dir} 不一致，拒绝继续恢复。"
+        )
 
     created_container_id: str | None = None
     created_volume_name: str | None = None
     created_combined_dir: Path | None = None
     can_bind_out = False
     eff_tool_mode = "docker"
+    succeeded = False
 
-    # Hold shared lock while selecting chain and running pg_combinebackup so concurrent
-    # retention pruning cannot delete any backup link being read.
-    with backup_base_lock(base_dir, exclusive=False):
-        records = load_backup_records(base_dir)
-        chain = resolve_restore_chain(records, base_dir=base_dir, target_id=target_id)
-        target = chain[-1]
+    try:
+        with restore_locks(eff_restore_root, base_dir):
+            # Re-verify chain under lock so concurrent pruning cannot have altered any link.
+            chain = resolve_restore_chain(
+                load_backup_records(base_dir), base_dir=base_dir, target_id=target.backup_id
+            )
+            target = chain[-1]
 
-        eff_output = eff_restore_root / f"restore-{target.backup_id}-{stamp}-{rand_id}"
-        validate_restore_targets(
-            restore_root=eff_restore_root,
-            output_dir=eff_output,
-            container_name=eff_container,
-            volume_name=candidate_volume,
-            base_dir=base_dir,
-            forbidden_containers=forbidden_containers,
-            forbidden_volumes=forbidden_volumes,
-            forbidden_mount_paths=forbidden_mount_paths,
-            existing_containers=existing_containers,
-        )
-
-        # Pre-restore free space check on restore_root: >= chain_total_bytes * 1.2
-        chain_total_bytes = sum(
-            max(dir_size_bytes(record_backup_dir(base_dir, r)), r.size_bytes)
-            for r in chain
-        )
-        req_restore_bytes = compute_required_restore_free_bytes(chain_total_bytes)
-        check_free_space(eff_restore_root, required_bytes=req_restore_bytes, disk_usage_fn=disk_usage_fn)
-
-        # All safety & space checks passed; create isolated restore root now.
-        eff_restore_root.mkdir(parents=True, exist_ok=True)
-
-        can_bind_base = probe_docker_bind_mount(
-            base_dir / STAGING_DIRNAME,
-            docker_image=docker_image,
-            docker_bin=docker_bin,
-            run_fn=run_fn,
-        )
-        can_bind_out = probe_docker_bind_mount(
-            eff_restore_root,
-            docker_image=docker_image,
-            docker_bin=docker_bin,
-            run_fn=run_fn,
-        )
-        requested_mode = (tool_mode or "auto").strip().lower()
-        if requested_mode == "docker":
-            if not (can_bind_base and can_bind_out):
-                raise BackupError(
-                    f"Docker 无法挂载 {base_dir} 或 {eff_restore_root}；"
-                    "请使用 --tool-mode host 或选择 Docker 可挂载的恢复根目录。"
-                )
-            eff_tool_mode, host_bin_dir = "docker", None
-        elif requested_mode == "host":
-            eff_tool_mode, host_bin_dir = resolve_tool_mode(
-                "host",
-                probe_dir=eff_restore_root,
+            can_bind_base = probe_docker_bind_mount_readonly(
+                base_dir,
+                f"{chain[0].backup_id}/backup_manifest",
                 docker_image=docker_image,
-                host_pg_bin_dir=host_pg_bin_dir,
                 docker_bin=docker_bin,
                 run_fn=run_fn,
             )
-        else:
-            if can_bind_base and can_bind_out:
-                eff_tool_mode, host_bin_dir = "docker", None
-            else:
-                host_bin_dir = detect_host_pg_bin_dir(host_pg_bin_dir, run_fn=run_fn)
-                if host_bin_dir is None:
+            can_bind_out = probe_docker_bind_mount(
+                eff_restore_root,
+                docker_image=docker_image,
+                docker_bin=docker_bin,
+                run_fn=run_fn,
+            )
+            requested_mode = (tool_mode or "auto").strip().lower()
+            if requested_mode == "docker":
+                if not (can_bind_base and can_bind_out):
                     raise BackupError(
-                        "Docker 无法挂载备份/恢复目录且宿主机未检测到 PostgreSQL 18 客户端。"
+                        f"Docker 无法挂载 {base_dir} 或 {eff_restore_root}；"
+                        "请使用 --tool-mode host 或选择 Docker 可挂载的恢复根目录。"
                     )
-                eff_tool_mode = "host"
+                eff_tool_mode, host_bin_dir = "docker", None
+            elif requested_mode == "host":
+                eff_tool_mode, host_bin_dir = resolve_tool_mode(
+                    "host",
+                    probe_dir=eff_restore_root,
+                    docker_image=docker_image,
+                    host_pg_bin_dir=host_pg_bin_dir,
+                    docker_bin=docker_bin,
+                    run_fn=run_fn,
+                )
+            else:
+                if can_bind_base and can_bind_out:
+                    eff_tool_mode, host_bin_dir = "docker", None
+                else:
+                    host_bin_dir = detect_host_pg_bin_dir(host_pg_bin_dir, run_fn=run_fn)
+                    if host_bin_dir is None:
+                        raise BackupError(
+                            "Docker 无法挂载备份/恢复目录且宿主机未检测到 PostgreSQL 18 客户端。"
+                        )
+                    eff_tool_mode = "host"
 
-        _run_pg_combinebackup(
-            tool_mode=eff_tool_mode,
-            host_bin_dir=host_bin_dir,
-            docker_bin=docker_bin,
-            docker_image=docker_image,
-            base_dir=base_dir,
-            chain=chain,
-            output_dir=eff_output,
-            run_fn=run_fn,
-        )
-        created_combined_dir = eff_output
+            # Mark combined_dir before synthesis so failures during combine OR verify are always cleaned up.
+            created_combined_dir = eff_output
+            _run_pg_combinebackup(
+                tool_mode=eff_tool_mode,
+                host_bin_dir=host_bin_dir,
+                docker_bin=docker_bin,
+                docker_image=docker_image,
+                base_dir=base_dir,
+                chain=chain,
+                output_dir=eff_output,
+                run_fn=run_fn,
+            )
 
-        _run_pg_verifybackup(
-            tool_mode=eff_tool_mode,
-            host_bin_dir=host_bin_dir,
-            docker_bin=docker_bin,
-            docker_image=docker_image,
-            mount_root=eff_restore_root,
-            rel_backup_path=eff_output.name,
-            run_fn=run_fn,
-        )
+            _run_pg_verifybackup(
+                tool_mode=eff_tool_mode,
+                host_bin_dir=host_bin_dir,
+                docker_bin=docker_bin,
+                docker_image=docker_image,
+                mount_root=eff_restore_root,
+                rel_backup_path=eff_output.name,
+                run_fn=run_fn,
+            )
 
-    # Shared lock released; combined_dir is now completely self-contained.
-    succeeded = False
-    try:
+        # Shared lock released; combined_dir is verified and completely self-contained.
         if can_bind_out:
             mount_arg = f"{eff_output.resolve()}:/var/lib/postgresql/data"
         else:
@@ -2111,11 +2522,17 @@ def run_restore(
                 docker_bin=docker_bin,
                 run_fn=run_fn,
             )
+            _verify_temp_volume_ownership(
+                created_volume_name, run_token=run_token, docker_bin=docker_bin, run_fn=run_fn
+            )
             _copy_dir_into_temp_volume(
                 eff_output,
                 created_volume_name,
                 docker_image=docker_image,
                 docker_bin=docker_bin,
+            )
+            _verify_temp_volume_ownership(
+                created_volume_name, run_token=run_token, docker_bin=docker_bin, run_fn=run_fn
             )
             mount_arg = f"{created_volume_name}:/var/lib/postgresql/data"
 
@@ -2189,6 +2606,7 @@ def run_restore(
                 volume_name=created_volume_name,
                 combined_dir=created_combined_dir,
                 docker_image=docker_image,
+                run_token=run_token,
                 docker_bin=docker_bin,
                 run_fn=run_fn,
             )
@@ -2217,6 +2635,7 @@ def run_restore(
                 volume_name=created_volume_name,
                 combined_dir=created_combined_dir,
                 docker_image=docker_image,
+                run_token=run_token,
                 docker_bin=docker_bin,
                 run_fn=run_fn,
             )
@@ -2256,14 +2675,14 @@ def format_restore_text_report(result: Mapping[str, Any]) -> str:
             status_lbl = "removed" if detail.get("removed") else f"FAILED ({detail.get('error')})"
             lines.append(f"  {res_key}: {status_lbl}")
     else:
-        cname = result["container_name"]
-        cid = result.get("container_id") or cname
+        cname = str(result["container_name"])
+        cid = str(result.get("container_id") or cname)
         lines.append("")
-        lines.append(f"Inspect: docker exec -it {cname} psql -U postgres -d postgres")
-        rm_parts = [f"docker rm -f {cid}"]
+        lines.append(f"Inspect: docker exec -it {shlex.quote(cname)} psql -U postgres -d postgres")
+        rm_parts = [f"docker rm -f -v {shlex.quote(cid)}"]
         if result.get("temp_volume"):
-            rm_parts.append(f"docker volume rm {result['temp_volume']}")
-        rm_parts.append(f"rm -rf {result['combined_dir']}")
+            rm_parts.append(f"docker volume rm {shlex.quote(str(result['temp_volume']))}")
+        rm_parts.append(f"rm -rf -- {shlex.quote(str(result['combined_dir']))}")
         lines.append(f"Cleanup: {' && '.join(rm_parts)}")
     return "\n".join(lines)
 

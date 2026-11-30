@@ -380,9 +380,9 @@ def test_real_postgres18_full_plus_incremental_backup_and_restore(tmp_path: Path
         assert "combined_dir: removed" in clean_proc.stdout
         assert "container: removed" in clean_proc.stdout
     finally:
-        subprocess.run(["docker", "rm", "-f", restore_cleanup_container], capture_output=True, check=False)
-        subprocess.run(["docker", "rm", "-f", restore_container], capture_output=True, check=False)
-        subprocess.run(["docker", "rm", "-f", src_container], capture_output=True, check=False)
+        subprocess.run(["docker", "rm", "-f", "-v", restore_cleanup_container], capture_output=True, check=False)
+        subprocess.run(["docker", "rm", "-f", "-v", restore_container], capture_output=True, check=False)
+        subprocess.run(["docker", "rm", "-f", "-v", src_container], capture_output=True, check=False)
         if restore_temp_volume:
             subprocess.run(["docker", "volume", "rm", "-f", restore_temp_volume], capture_output=True, check=False)
         if work_root.exists():
