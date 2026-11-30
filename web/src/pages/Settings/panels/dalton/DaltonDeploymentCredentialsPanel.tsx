@@ -1,11 +1,32 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState, type CSSProperties } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Copy, ExternalLink, FlaskConical, ShieldAlert } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  FlaskConical,
+  Monitor,
+  ShieldAlert,
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Loader } from '@/components/ui/loader';
+import { Select } from '@/components/ui/select';
 import { ToggleSwitch } from '@/components/ui/switch';
+import { Textarea } from '@/components/ui/textarea';
 import {
   DaltonInlineNotice,
   DaltonLoadingRow,
@@ -23,15 +44,23 @@ import {
   parseDeploymentSettingsError,
   testDeploymentCredentials,
   updateDeploymentSettings,
+  type CloudSandboxProvider,
   type CredentialSource,
   type DeploymentCredentialProbeResponse,
   type DeploymentSettingField,
   type DeploymentSettingsResponse,
+  type DeploymentSettingsUpdatePayload,
+  type FirecrawlKeyPoolItem,
   type ParsedDeploymentSettingsError,
   type ProbeTarget,
+  type SandboxProviderOption,
+  type SearchProviderRouteStatus,
 } from '@/lib/dalton/deploymentCredentials';
 import { queryKeys } from '@/lib/queryKeys';
+import { openComputersPanel } from '@/pages/ChatAgent/hooks/computerPanelStore';
+import { FirecrawlKeyPoolField } from './components/FirecrawlKeyPoolField';
 
+// ── Batch 1 keys ────────────────────────────────────────────────────────────
 const GOOGLE_ID_KEY = 'DALTON_GOOGLE_OAUTH_CLIENT_ID';
 const GOOGLE_SECRET_KEY = 'DALTON_GOOGLE_OAUTH_CLIENT_SECRET';
 const FEISHU_APP_ID_KEY = 'DALTON_FEISHU_APP_ID';
@@ -39,12 +68,114 @@ const FEISHU_APP_SECRET_KEY = 'DALTON_FEISHU_APP_SECRET';
 const FEISHU_ENCRYPT_KEY = 'DALTON_FEISHU_ENCRYPT_KEY';
 const FEISHU_VERIFY_TOKEN_KEY = 'DALTON_FEISHU_VERIFICATION_TOKEN';
 
-type EditableGroup = 'google_oauth' | 'feishu_app' | 'feishu_event';
+// ── Batch 2 keys ────────────────────────────────────────────────────────────
+const SEC_USER_AGENT_KEY = 'SEC_USER_AGENT';
+const FMP_API_KEY = 'FMP_API_KEY';
+
+const TAVILY_API_KEY = 'TAVILY_API_KEY';
+const SERPER_API_KEY = 'SERPER_API_KEY';
+const EXA_API_KEY = 'EXA_API_KEY';
+const BOCHA_API_KEY = 'BOCHA_API_KEY';
+const PARALLEL_API_KEY = 'PARALLEL_API_KEY';
+const FIRECRAWL_API_KEY = 'FIRECRAWL_API_KEY';
+
+const SANDBOX_PROVIDER_KEY = 'SANDBOX_PROVIDER';
+const DAYTONA_API_KEY = 'DAYTONA_API_KEY';
+const E2B_API_KEY = 'E2B_API_KEY';
+
+const BRAND_NAME_KEY = 'BRAND_NAME';
+const DALTON_TIMEZONE_KEY = 'DALTON_TIMEZONE';
+const DALTON_INVITE_EMAIL_DOMAIN_KEY = 'DALTON_INVITE_EMAIL_DOMAIN';
+const DALTON_DISABLED_PROVIDERS_KEY = 'DALTON_DISABLED_PROVIDERS';
+const DALTON_ASSIST_FALLBACK_MODEL_KEY = 'DALTON_ASSIST_FALLBACK_MODEL';
+const DALTON_BUDGET_GATE_KEY = 'DALTON_BUDGET_GATE';
+const DALTON_ARTIFACT_PUBLISHING_ENABLED_KEY = 'DALTON_ARTIFACT_PUBLISHING_ENABLED';
+const DALTON_CAP_COLLEAGUE_SHARING_KEY = 'DALTON_CAP_COLLEAGUE_SHARING';
+const DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY = 'DALTON_COLLEAGUE_DISPATCH_ENABLED';
+
+const PLUGIN_MARKETPLACE_URL_KEY = 'PLUGIN_MARKETPLACE_URL';
+const PLUGIN_MARKETPLACE_TOKEN_KEY = 'PLUGIN_MARKETPLACE_TOKEN';
+
+const APNS_KEY_ID_KEY = 'APNS_KEY_ID';
+const APNS_TEAM_ID_KEY = 'APNS_TEAM_ID';
+const APNS_PRIVATE_KEY_KEY = 'APNS_PRIVATE_KEY';
+const APNS_BUNDLE_IDS_KEY = 'APNS_BUNDLE_IDS';
+
+const SEARCH_ENGINE_ITEMS: ReadonlyArray<{ key: string; target: ProbeTarget }> = [
+  { key: TAVILY_API_KEY, target: 'tavily' },
+  { key: SERPER_API_KEY, target: 'serper' },
+  { key: EXA_API_KEY, target: 'exa' },
+  { key: BOCHA_API_KEY, target: 'bocha' },
+  { key: PARALLEL_API_KEY, target: 'parallel' },
+];
+
+const CLOUD_SANDBOX_ITEMS: ReadonlyArray<{
+  provider: CloudSandboxProvider;
+  key: string;
+  target: ProbeTarget;
+}> = [
+  { provider: 'daytona', key: DAYTONA_API_KEY, target: 'daytona' },
+  { provider: 'e2b', key: E2B_API_KEY, target: 'e2b' },
+];
+
+const GENERAL_POLICY_TEXT_KEYS: readonly string[] = [
+  BRAND_NAME_KEY,
+  DALTON_TIMEZONE_KEY,
+  DALTON_INVITE_EMAIL_DOMAIN_KEY,
+  DALTON_DISABLED_PROVIDERS_KEY,
+  DALTON_ASSIST_FALLBACK_MODEL_KEY,
+];
+
+const GENERAL_POLICY_TOGGLE_KEYS: readonly string[] = [
+  DALTON_BUDGET_GATE_KEY,
+  DALTON_ARTIFACT_PUBLISHING_ENABLED_KEY,
+  DALTON_CAP_COLLEAGUE_SHARING_KEY,
+  DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
+];
+
+type EditableGroup =
+  | 'google_oauth'
+  | 'feishu_app'
+  | 'feishu_event'
+  | 'sec_identity'
+  | 'fmp'
+  | 'tavily'
+  | 'serper'
+  | 'exa'
+  | 'bocha'
+  | 'parallel'
+  | 'sandbox_provider'
+  | 'daytona'
+  | 'e2b'
+  | 'brand_name'
+  | 'timezone'
+  | 'invite_domain'
+  | 'disabled_providers'
+  | 'assist_fallback'
+  | 'plugin_marketplace'
+  | 'apns';
 
 const GROUP_FIELDS: Record<EditableGroup, readonly string[]> = {
   google_oauth: [GOOGLE_ID_KEY, GOOGLE_SECRET_KEY],
   feishu_app: [FEISHU_APP_ID_KEY, FEISHU_APP_SECRET_KEY],
   feishu_event: [FEISHU_ENCRYPT_KEY, FEISHU_VERIFY_TOKEN_KEY],
+  sec_identity: [SEC_USER_AGENT_KEY],
+  fmp: [FMP_API_KEY],
+  tavily: [TAVILY_API_KEY],
+  serper: [SERPER_API_KEY],
+  exa: [EXA_API_KEY],
+  bocha: [BOCHA_API_KEY],
+  parallel: [PARALLEL_API_KEY],
+  sandbox_provider: [SANDBOX_PROVIDER_KEY],
+  daytona: [DAYTONA_API_KEY],
+  e2b: [E2B_API_KEY],
+  brand_name: [BRAND_NAME_KEY],
+  timezone: [DALTON_TIMEZONE_KEY],
+  invite_domain: [DALTON_INVITE_EMAIL_DOMAIN_KEY],
+  disabled_providers: [DALTON_DISABLED_PROVIDERS_KEY],
+  assist_fallback: [DALTON_ASSIST_FALLBACK_MODEL_KEY],
+  plugin_marketplace: [PLUGIN_MARKETPLACE_URL_KEY, PLUGIN_MARKETPLACE_TOKEN_KEY],
+  apns: [APNS_KEY_ID_KEY, APNS_TEAM_ID_KEY, APNS_PRIVATE_KEY_KEY, APNS_BUNDLE_IDS_KEY],
 };
 
 const FIELD_TO_GROUP: Record<string, EditableGroup> = {
@@ -54,6 +185,66 @@ const FIELD_TO_GROUP: Record<string, EditableGroup> = {
   [FEISHU_APP_SECRET_KEY]: 'feishu_app',
   [FEISHU_ENCRYPT_KEY]: 'feishu_event',
   [FEISHU_VERIFY_TOKEN_KEY]: 'feishu_event',
+  [SEC_USER_AGENT_KEY]: 'sec_identity',
+  [FMP_API_KEY]: 'fmp',
+  [TAVILY_API_KEY]: 'tavily',
+  [SERPER_API_KEY]: 'serper',
+  [EXA_API_KEY]: 'exa',
+  [BOCHA_API_KEY]: 'bocha',
+  [PARALLEL_API_KEY]: 'parallel',
+  [SANDBOX_PROVIDER_KEY]: 'sandbox_provider',
+  [DAYTONA_API_KEY]: 'daytona',
+  [E2B_API_KEY]: 'e2b',
+  [BRAND_NAME_KEY]: 'brand_name',
+  [DALTON_TIMEZONE_KEY]: 'timezone',
+  [DALTON_INVITE_EMAIL_DOMAIN_KEY]: 'invite_domain',
+  [DALTON_DISABLED_PROVIDERS_KEY]: 'disabled_providers',
+  [DALTON_ASSIST_FALLBACK_MODEL_KEY]: 'assist_fallback',
+  [PLUGIN_MARKETPLACE_URL_KEY]: 'plugin_marketplace',
+  [PLUGIN_MARKETPLACE_TOKEN_KEY]: 'plugin_marketplace',
+  [APNS_KEY_ID_KEY]: 'apns',
+  [APNS_TEAM_ID_KEY]: 'apns',
+  [APNS_PRIVATE_KEY_KEY]: 'apns',
+  [APNS_BUNDLE_IDS_KEY]: 'apns',
+};
+
+const PROBE_TARGETS: readonly ProbeTarget[] = [
+  'google_oauth',
+  'feishu_app',
+  'fmp',
+  'tavily',
+  'serper',
+  'exa',
+  'bocha',
+  'parallel',
+  'daytona',
+  'e2b',
+  'plugin_marketplace',
+];
+
+const GROUP_TO_PROBE_TARGET: Partial<Record<EditableGroup, ProbeTarget>> = {
+  google_oauth: 'google_oauth',
+  feishu_app: 'feishu_app',
+  fmp: 'fmp',
+  tavily: 'tavily',
+  serper: 'serper',
+  exa: 'exa',
+  bocha: 'bocha',
+  parallel: 'parallel',
+  daytona: 'daytona',
+  e2b: 'e2b',
+  plugin_marketplace: 'plugin_marketplace',
+};
+
+const SINGLE_KEY_PROBE_KEY: Partial<Record<ProbeTarget, string>> = {
+  fmp: FMP_API_KEY,
+  tavily: TAVILY_API_KEY,
+  serper: SERPER_API_KEY,
+  exa: EXA_API_KEY,
+  bocha: BOCHA_API_KEY,
+  parallel: PARALLEL_API_KEY,
+  daytona: DAYTONA_API_KEY,
+  e2b: E2B_API_KEY,
 };
 
 /**
@@ -70,6 +261,10 @@ function isGoogleConnectorSwitch(field: DeploymentSettingField): boolean {
   return GOOGLE_CONNECTOR_SWITCH_KEYS.has(field.name) || field.section === 'calendar_mail';
 }
 
+const MASKED_TEXTAREA_STYLE: CSSProperties & { WebkitTextSecurity: string } = {
+  WebkitTextSecurity: 'disc',
+};
+
 const SOURCE_TONE: Record<CredentialSource, DaltonStatusTone> = {
   env: 'accent',
   saved: 'success',
@@ -80,10 +275,17 @@ const SOURCE_TONE: Record<CredentialSource, DaltonStatusTone> = {
 
 function sourceBadgeLabel(
   source: CredentialSource,
-  t: (key: string) => string,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+  lockedEnvKey?: string | null,
+  fieldName?: string,
 ): string {
   switch (source) {
     case 'env':
+      if (lockedEnvKey && lockedEnvKey !== fieldName) {
+        return t('settings:dalton.deploymentCredentials.sourceEnvWithKey', {
+          envKey: lockedEnvKey,
+        });
+      }
       return t('settings:dalton.deploymentCredentials.sourceEnv');
     case 'saved':
       return t('settings:dalton.deploymentCredentials.sourceSaved');
@@ -134,8 +336,12 @@ function FieldStatusBadge({
   }
   if (field?.configured) {
     const shortSource = sourceShortLabel(source, t);
+    const aliasTag =
+      source === 'env' && field.locked_by_env_key && field.locked_by_env_key !== field.name
+        ? ` (${field.locked_by_env_key})`
+        : '';
     const label = shortSource
-      ? `${t('settings:dalton.deploymentCredentials.fieldConfigured')} · ${shortSource}`
+      ? `${t('settings:dalton.deploymentCredentials.fieldConfigured')} · ${shortSource}${aliasTag}`
       : t('settings:dalton.deploymentCredentials.fieldConfigured');
     return <DaltonStatusBadge tone={SOURCE_TONE[source]} label={label} testId={testId} />;
   }
@@ -145,6 +351,23 @@ function FieldStatusBadge({
       label={t('settings:dalton.deploymentCredentials.fieldUnset')}
       testId={testId}
     />
+  );
+}
+
+function EnvLockedHint({
+  envKey,
+  testId,
+}: {
+  envKey?: string | null;
+  testId?: string;
+}) {
+  const { t } = useTranslation();
+  return (
+    <DaltonInlineNotice tone="info" testId={testId}>
+      {envKey
+        ? t('settings:dalton.deploymentCredentials.envLockedHintWithKey', { envKey })
+        : t('settings:dalton.deploymentCredentials.envLockedHint')}
+    </DaltonInlineNotice>
   );
 }
 
@@ -245,8 +468,70 @@ function formatSaveErrorMessage(
     if (parsed.code === 'feishu_bot_readonly_in_batch1') {
       return t('settings:dalton.deploymentCredentials.errFeishuVaultReadonly');
     }
+    if (parsed.code === 'cloud_computers_reconnect_at_risk') {
+      return t('settings:dalton.deploymentCredentials.errCloudRotationRequired', {
+        count: parsed.affectedComputers ?? 1,
+      });
+    }
   }
   if (parsed.status === 422) {
+    if (parsed.reasons.includes('active_sandbox_provider_key_required')) {
+      return t('settings:dalton.deploymentCredentials.errActiveSandboxKeyRequired');
+    }
+    if (parsed.reasons.includes('token_reentry_required_on_url_change')) {
+      return t('settings:dalton.deploymentCredentials.errMarketplaceTokenReentry');
+    }
+    if (parsed.reasons.includes('url_contains_userinfo')) {
+      return t('settings:dalton.deploymentCredentials.errMarketplaceUserinfo');
+    }
+    if (parsed.reasons.includes('invalid_marketplace_url')) {
+      return t('settings:dalton.deploymentCredentials.errMarketplaceInvalidUrl');
+    }
+    if (parsed.reasons.includes('token_requires_github_repo')) {
+      return t('settings:dalton.deploymentCredentials.errMarketplaceTokenGithubOnly');
+    }
+    if (parsed.reasons.includes('invalid_sec_user_agent')) {
+      return t('settings:dalton.deploymentCredentials.errInvalidSecUserAgent');
+    }
+    if (parsed.reasons.includes('invalid_sandbox_provider')) {
+      return t('settings:dalton.deploymentCredentials.errInvalidSandboxProvider');
+    }
+    if (parsed.reasons.includes('invalid_timezone')) {
+      return t('settings:dalton.deploymentCredentials.errInvalidTimezone');
+    }
+    if (parsed.reasons.includes('invalid_domain')) {
+      return t('settings:dalton.deploymentCredentials.errInvalidDomain');
+    }
+    if (parsed.reasons.includes('invalid_provider_id')) {
+      return t('settings:dalton.deploymentCredentials.errInvalidProviderId');
+    }
+    if (
+      parsed.reasons.includes('forbidden_model_variant') ||
+      parsed.reasons.includes('unknown_model')
+    ) {
+      return t('settings:dalton.deploymentCredentials.errInvalidAssistModel');
+    }
+    if (parsed.reasons.includes('invalid_apns_id')) {
+      return t('settings:dalton.deploymentCredentials.errInvalidApnsId');
+    }
+    if (parsed.reasons.includes('invalid_apns_private_key')) {
+      return t('settings:dalton.deploymentCredentials.errInvalidApnsPrivateKey');
+    }
+    if (parsed.reasons.includes('invalid_bundle_id')) {
+      return t('settings:dalton.deploymentCredentials.errInvalidBundleId');
+    }
+    if (parsed.reasons.includes('prerequisite_capability_disabled')) {
+      return t('settings:dalton.deploymentCredentials.errPrerequisiteCapability');
+    }
+    if (parsed.reasons.includes('pool_size_exceeded')) {
+      return t('settings:dalton.deploymentCredentials.errPoolSizeExceeded');
+    }
+    if (parsed.reasons.includes('invalid_slot_reference')) {
+      return t('settings:dalton.deploymentCredentials.errInvalidSlotReference');
+    }
+    if (parsed.reasons.includes('use_key_pools_field')) {
+      return t('settings:dalton.deploymentCredentials.errUseKeyPoolsField');
+    }
     if (parsed.reasons.includes('incomplete_credential_group')) {
       return t('settings:dalton.deploymentCredentials.errIncompleteGroup');
     }
@@ -269,13 +554,20 @@ function formatSaveErrorMessage(
 
 function formatProbeErrorMessage(
   parsed: ParsedDeploymentSettingsError,
-  t: (key: string) => string,
+  t: (key: string, opts?: Record<string, unknown>) => string,
 ): string {
   if (parsed.isTimeout) {
     return t('settings:dalton.deploymentCredentials.probeClientTimeout');
   }
   if (parsed.isNetworkError) {
     return t('settings:dalton.deploymentCredentials.probeRequestNetworkError');
+  }
+  if (parsed.status === 409 && parsed.code === 'revision_conflict') {
+    return parsed.currentRevision !== undefined
+      ? t('settings:dalton.deploymentCredentials.errRevisionConflictWithRev', {
+          revision: parsed.currentRevision,
+        })
+      : t('settings:dalton.deploymentCredentials.errRevisionConflict');
   }
   if (parsed.status === 401 || parsed.status === 403) {
     return t('settings:dalton.deploymentCredentials.probeAuthError');
@@ -327,6 +619,42 @@ function formatProbeMessage(
         text: t('settings:dalton.deploymentCredentials.probeIncomplete'),
       };
     }
+    if (result.detail_code === 'url_contains_userinfo') {
+      return {
+        tone: 'warning',
+        text: t('settings:dalton.deploymentCredentials.errMarketplaceUserinfo'),
+      };
+    }
+    if (result.detail_code === 'invalid_marketplace_url') {
+      return {
+        tone: 'warning',
+        text: t('settings:dalton.deploymentCredentials.errMarketplaceInvalidUrl'),
+      };
+    }
+    if (result.detail_code === 'token_requires_github_repo') {
+      return {
+        tone: 'warning',
+        text: t('settings:dalton.deploymentCredentials.errMarketplaceTokenGithubOnly'),
+      };
+    }
+    if (result.detail_code === 'token_reentry_required_on_url_change') {
+      return {
+        tone: 'warning',
+        text: t('settings:dalton.deploymentCredentials.errMarketplaceTokenReentry'),
+      };
+    }
+    if (result.detail_code === 'egress_blocked') {
+      return {
+        tone: 'error',
+        text: t('settings:dalton.deploymentCredentials.probeEgressBlocked'),
+      };
+    }
+    if (result.detail_code === 'invalid_slot_reference') {
+      return {
+        tone: 'warning',
+        text: t('settings:dalton.deploymentCredentials.errInvalidSlotReference'),
+      };
+    }
     return {
       tone: 'warning',
       text: t('settings:dalton.deploymentCredentials.probeFormatInvalid'),
@@ -349,6 +677,12 @@ function formatProbeMessage(
     return {
       tone: 'error',
       text: t('settings:dalton.deploymentCredentials.probeFeishuInvalidSecret'),
+    };
+  }
+  if (result.detail_code === 'marketplace_access_denied') {
+    return {
+      tone: 'error',
+      text: t('settings:dalton.deploymentCredentials.probeMarketplaceAccessDenied'),
     };
   }
   return {
@@ -395,7 +729,9 @@ function CopyableUrlRow({
           variant="outline"
           size="sm"
           disabled={!url}
-          onClick={() => { void handleCopy(); }}
+          onClick={() => {
+            void handleCopy();
+          }}
           data-testid={`${testId}-copy`}
           className="h-8 shrink-0 gap-1.5 text-xs"
         >
@@ -415,7 +751,11 @@ function CopyableUrlRow({
 function OssLoginModeRequiredView() {
   const { t } = useTranslation();
   return (
-    <div id="dalton-deployment-credentials" className="space-y-6" data-testid="deployment-credentials-oss-notice">
+    <div
+      id="dalton-deployment-credentials"
+      className="space-y-6"
+      data-testid="deployment-credentials-oss-notice"
+    >
       <DaltonSettingsCard
         title={t('settings:dalton.deploymentCredentials.ossTitle')}
         description={t('settings:dalton.deploymentCredentials.ossDesc')}
@@ -432,7 +772,7 @@ function OssLoginModeRequiredView() {
               {t('settings:dalton.deploymentCredentials.ossStepsHeading')}
             </p>
             <pre className="overflow-x-auto rounded-md border border-[var(--color-border-muted)] bg-[var(--color-bg-elevated)] p-3 font-mono text-xs text-[var(--color-text-primary)]">
-{`bash scripts/standalone/init.sh --domain research.example.com --tls-mode auto`}
+              {`bash scripts/standalone/init.sh --domain research.example.com --tls-mode auto`}
             </pre>
             <p>{t('settings:dalton.deploymentCredentials.ossLocalLoopbackHint')}</p>
           </div>
@@ -461,6 +801,16 @@ function resolveGroupSource(
   return match?.source ?? 'unset';
 }
 
+function resolveGroupLockedEnvKey(
+  fields: readonly DeploymentSettingField[],
+  groupName: string,
+): string | null {
+  const match = fields.find(
+    (f) => f.credential_group === groupName && f.locked_by_env_key,
+  );
+  return match?.locked_by_env_key ?? null;
+}
+
 function findField(
   fields: readonly DeploymentSettingField[],
   name: string,
@@ -468,12 +818,27 @@ function findField(
   return fields.find((f) => f.name === name);
 }
 
+interface PendingCloudRotationConfirm {
+  provider: CloudSandboxProvider;
+  count: number;
+  payload: DeploymentSettingsUpdatePayload;
+}
+
+interface PendingMarketplaceRebindConfirm {
+  mode: 'save' | 'probe';
+  targetUrl: string;
+  clearingToken: boolean;
+  payload?: DeploymentSettingsUpdatePayload;
+  probeValues?: Record<string, string | null>;
+  expectedRevision: number;
+}
+
 /** Lazy-loaded Settings -> Team Management -> Integration Credentials panel (§2.2, §5). */
 export default function DaltonDeploymentCredentialsPanel() {
   const { t, i18n } = useTranslation();
   const queryClient = useQueryClient();
   const identity = useCallerIdentity();
-  const { profile, brandName } = useCapabilities();
+  const { profile, brandName, hasCapability } = useCapabilities();
   const baseId = useId();
 
   const isOssMode =
@@ -484,7 +849,7 @@ export default function DaltonDeploymentCredentialsPanel() {
   const canFetchSettings =
     !isOssMode && identity.status === 'ready' && identity.isAdmin;
 
-  // Draft values keyed by env name (inputs always stay unprefilled; drafts hold only user edits).
+  // Draft values keyed by env name.
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   // Each edited group records the revision active when editing began so concurrent saves never bypass 409.
   const [draftBaseRevisions, setDraftBaseRevisions] = useState<
@@ -495,6 +860,24 @@ export default function DaltonDeploymentCredentialsPanel() {
     text: string;
     showRefresh?: boolean;
   } | null>(null);
+  const [pendingApplyTarget, setPendingApplyTarget] = useState<{
+    revision: number;
+    savedAtSeq: number;
+  } | null>(null);
+  const [poolSaveSuccessSeq, setPoolSaveSuccessSeq] = useState(0);
+
+  // Card E collapsible groups: plugin_marketplace expanded by default, apns collapsed by default (§5.2.1).
+  const [marketplaceOpen, setMarketplaceOpen] = useState(true);
+  const [apnsOpen, setApnsOpen] = useState(false);
+  const [apnsPrivateKeyRevealed, setApnsPrivateKeyRevealed] = useState(false);
+  const [marketplaceClearTokenOnRebind, setMarketplaceClearTokenOnRebind] = useState(false);
+
+  // Confirmation dialogs for cloud sandbox key rotation & plugin marketplace URL rebind.
+  const [pendingCloudRotation, setPendingCloudRotation] =
+    useState<PendingCloudRotationConfirm | null>(null);
+  const [pendingMarketplaceRebind, setPendingMarketplaceRebind] =
+    useState<PendingMarketplaceRebindConfirm | null>(null);
+
   const [probeResults, setProbeResults] = useState<
     Partial<
       Record<
@@ -507,49 +890,53 @@ export default function DaltonDeploymentCredentialsPanel() {
     Partial<Record<ProbeTarget, { revision: number; snapshotSeq: number; text: string }>>
   >({});
   const [probingTarget, setProbingTarget] = useState<ProbeTarget | null>(null);
-  // Monotonic per-group epoch ensures any edit, discard, rebase, or refresh supersedes in-flight probes.
-  const probeEpochRef = useRef<Record<ProbeTarget, number>>({
-    google_oauth: 0,
-    feishu_app: 0,
-  });
+
+  // Monotonic per-target epoch ensures any edit, discard, rebase, or refresh supersedes in-flight probes.
+  const probeEpochRef = useRef<Record<string, number>>({});
   const probeAbortRef = useRef<Partial<Record<ProbeTarget, AbortController>>>({});
-  // Monotonic fetch sequence expires prior probe verdicts on every refresh even when server revision is unchanged (e.g. Vault rotation).
+  // Monotonic fetch sequence expires prior probe verdicts on every refresh even when server revision is unchanged.
   const snapshotSeqRef = useRef(0);
   const [snapshotSeq, setSnapshotSeq] = useState(0);
 
-  const invalidateProbeForGroup = (group: EditableGroup) => {
-    if (group !== 'google_oauth' && group !== 'feishu_app') return;
-    probeEpochRef.current[group] += 1;
-    const activeController = probeAbortRef.current[group];
+  const invalidateProbeForTarget = (target: ProbeTarget) => {
+    probeEpochRef.current[target] = (probeEpochRef.current[target] ?? 0) + 1;
+    const activeController = probeAbortRef.current[target];
     if (activeController) {
-      delete probeAbortRef.current[group];
+      delete probeAbortRef.current[target];
       activeController.abort();
     }
-    setProbingTarget((cur) => (cur === group ? null : cur));
+    setProbingTarget((cur) => (cur === target ? null : cur));
     setProbeResults((prev) => {
-      if (!prev[group]) return prev;
+      if (!prev[target]) return prev;
       const next = { ...prev };
-      delete next[group];
+      delete next[target];
       return next;
     });
     setProbeErrors((prev) => {
-      if (!prev[group]) return prev;
+      if (!prev[target]) return prev;
       const next = { ...prev };
-      delete next[group];
+      delete next[target];
       return next;
     });
   };
 
+  const invalidateProbeForGroup = (group: EditableGroup) => {
+    const target = GROUP_TO_PROBE_TARGET[group];
+    if (target) invalidateProbeForTarget(target);
+  };
+
   const invalidateAllProbes = () => {
-    invalidateProbeForGroup('google_oauth');
-    invalidateProbeForGroup('feishu_app');
+    for (const target of PROBE_TARGETS) {
+      invalidateProbeForTarget(target);
+    }
   };
 
   useEffect(() => {
     const activeProbes = probeAbortRef.current;
     return () => {
-      activeProbes.google_oauth?.abort();
-      activeProbes.feishu_app?.abort();
+      for (const ctrl of Object.values(activeProbes)) {
+        ctrl?.abort();
+      }
     };
   }, []);
 
@@ -566,20 +953,62 @@ export default function DaltonDeploymentCredentialsPanel() {
     retry: false,
   });
 
+  useEffect(() => {
+    if (
+      pendingApplyTarget === null ||
+      !settingsQuery.data ||
+      settingsQuery.isError ||
+      snapshotSeq <= pendingApplyTarget.savedAtSeq
+    ) {
+      return;
+    }
+    const appliedRev = settingsQuery.data.applied_revision;
+    const serverPending = settingsQuery.data.pending_apply;
+    if (
+      typeof appliedRev === 'number' &&
+      appliedRev >= pendingApplyTarget.revision &&
+      serverPending === false
+    ) {
+      const confirmedRevision = pendingApplyTarget.revision;
+      setPendingApplyTarget(null);
+      setStatusNotice({
+        tone: 'success',
+        text: t('settings:dalton.deploymentCredentials.saveSuccess', {
+          revision: confirmedRevision,
+        }),
+      });
+    }
+  }, [pendingApplyTarget, settingsQuery.data, settingsQuery.isError, snapshotSeq, t]);
+
   const saveMutation = useMutation({
-    mutationFn: (payload: Parameters<typeof updateDeploymentSettings>[0]) =>
+    mutationFn: (payload: DeploymentSettingsUpdatePayload) =>
       updateDeploymentSettings(payload),
     onSuccess: (res, variables) => {
+      const submittedKeys = Object.keys(variables.values);
       const touchedGroups = new Set<EditableGroup>();
+      for (const key of submittedKeys) {
+        const grp = FIELD_TO_GROUP[key];
+        if (grp) touchedGroups.add(grp);
+      }
+      const apnsTouched = touchedGroups.has('apns');
       setDrafts((prev) => {
         const next = { ...prev };
-        for (const key of Object.keys(variables.values)) {
+        for (const key of submittedKeys) {
           delete next[key];
-          const grp = FIELD_TO_GROUP[key];
-          if (grp) touchedGroups.add(grp);
+        }
+        if (apnsTouched) {
+          for (const apnsKey of GROUP_FIELDS.apns) {
+            delete next[apnsKey];
+          }
         }
         return next;
       });
+      if (touchedGroups.has('plugin_marketplace')) {
+        setMarketplaceClearTokenOnRebind(false);
+      }
+      if (apnsTouched) {
+        setApnsPrivateKeyRevealed(false);
+      }
       if (touchedGroups.size > 0) {
         setDraftBaseRevisions((prev) => {
           const next = { ...prev };
@@ -592,26 +1021,43 @@ export default function DaltonDeploymentCredentialsPanel() {
           invalidateProbeForGroup(grp);
         }
       }
-      if (res.pending_apply) {
-        setStatusNotice({
-          tone: 'warning',
-          text: t('settings:dalton.deploymentCredentials.savePendingApply', {
-            revision: res.revision,
-          }),
-        });
-      } else {
-        setStatusNotice({
-          tone: 'success',
-          text: t('settings:dalton.deploymentCredentials.saveSuccess', {
-            revision: res.revision,
-          }),
-        });
+      if (variables.key_pools && 'firecrawl_keys' in variables.key_pools) {
+        setPoolSaveSuccessSeq((seq) => seq + 1);
       }
+      const targetRevision = res.revision;
+      const savedAtSeq = snapshotSeqRef.current;
+      setPendingApplyTarget((prev) => ({
+        revision: prev === null ? targetRevision : Math.max(prev.revision, targetRevision),
+        savedAtSeq,
+      }));
+      setStatusNotice({
+        tone: 'warning',
+        text: t('settings:dalton.deploymentCredentials.savePendingApply', {
+          revision: targetRevision,
+        }),
+      });
       void queryClient.invalidateQueries({ queryKey: queryKeys.dalton.deploymentSettings() });
       void queryClient.invalidateQueries({ queryKey: queryKeys.dalton.capabilities() });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
       const parsed = parseDeploymentSettingsError(err);
+      // Fallback: if backend reports concurrent cloud computers at risk, surface the rotation confirmation dialog.
+      if (
+        parsed.status === 409 &&
+        parsed.code === 'cloud_computers_reconnect_at_risk' &&
+        !variables.confirm_cloud_key_rotation
+      ) {
+        const provider: CloudSandboxProvider =
+          parsed.settingName === E2B_API_KEY || E2B_API_KEY in variables.values
+            ? 'e2b'
+            : 'daytona';
+        setPendingCloudRotation({
+          provider,
+          count: parsed.affectedComputers ?? 1,
+          payload: { ...variables, confirm_cloud_key_rotation: true },
+        });
+        return;
+      }
       setStatusNotice({
         tone: 'error',
         text: formatSaveErrorMessage(parsed, t),
@@ -634,18 +1080,23 @@ export default function DaltonDeploymentCredentialsPanel() {
     );
   }
 
-  if (settingsQuery.isError || !settingsQuery.data) {
+  if (settingsQuery.isError) {
     const parsed = parseDeploymentSettingsError(settingsQuery.error);
     if (parsed.status === 403 && parsed.code === 'login_mode_required') {
       return <OssLoginModeRequiredView />;
     }
+  }
+
+  if (!settingsQuery.data) {
     return (
       <div id="dalton-deployment-credentials" className="space-y-6">
         <DaltonSettingsCard
           title={t('settings:section.deploymentCredentials')}
           action={
             <DaltonRefreshButton
-              onClick={() => { void settingsQuery.refetch(); }}
+              onClick={() => {
+                void settingsQuery.refetch();
+              }}
               busy={settingsQuery.isFetching}
             />
           }
@@ -658,9 +1109,11 @@ export default function DaltonDeploymentCredentialsPanel() {
     );
   }
 
+  const hasRefreshError = settingsQuery.isError;
   const data = settingsQuery.data;
   const fields = data.fields;
 
+  // Batch 1 fields
   const googleIdField = findField(fields, GOOGLE_ID_KEY);
   const googleSecretField = findField(fields, GOOGLE_SECRET_KEY);
   const feishuIdField = findField(fields, FEISHU_APP_ID_KEY);
@@ -679,9 +1132,60 @@ export default function DaltonDeploymentCredentialsPanel() {
     feishuAppSource === 'vault_error';
   const feishuEventReadonly = feishuEventSource === 'env';
 
-  const booleanFields = fields.filter(
-    (f) => f.input_kind === 'boolean' || f.input_kind === 'boolean_one',
+  // Personal connector capability switches (kept separate from Card D general_policy toggles)
+  const connectorBooleanFields = fields.filter(
+    (f) =>
+      (f.input_kind === 'boolean' || f.input_kind === 'boolean_one') &&
+      f.section !== 'general_policy',
   );
+
+  // Batch 2 section presence flags (keeps Batch 1-only responses & tests clean)
+  const hasMarketSecSection = fields.some((f) => f.section === 'market_sec');
+  const hasWebSearchSection = fields.some((f) => f.section === 'web_search');
+  const hasSandboxSection = fields.some((f) => f.section === 'sandbox');
+  const hasGeneralPolicySection = fields.some((f) => f.section === 'general_policy');
+  const hasExtensionsPushSection = fields.some((f) => f.section === 'extensions_push');
+
+  // Batch 2 Card A fields
+  const secField = findField(fields, SEC_USER_AGENT_KEY);
+  const fmpField = findField(fields, FMP_API_KEY);
+
+  // Batch 2 Card B fields
+  const firecrawlField = findField(fields, FIRECRAWL_API_KEY);
+  const searchRouting = data.search_routing;
+
+  // Batch 2 Card C fields
+  const sandboxProviderField = findField(fields, SANDBOX_PROVIDER_KEY);
+  const requiredCloudSet = new Set<CloudSandboxProvider>(data.required_cloud_providers ?? []);
+  const effectiveSandboxProvider = (
+    (SANDBOX_PROVIDER_KEY in drafts
+      ? drafts[SANDBOX_PROVIDER_KEY]
+      : sandboxProviderField?.value) || 'docker'
+  ).toLowerCase() as SandboxProviderOption;
+  const isCloudProviderRequired = (provider: CloudSandboxProvider): boolean =>
+    requiredCloudSet.has(provider) || effectiveSandboxProvider === provider;
+
+  // Batch 2 Card D fields
+  const colleagueSharingField = findField(fields, DALTON_CAP_COLLEAGUE_SHARING_KEY);
+  const colleagueSharingReady =
+    typeof colleagueSharingField?.effective_value === 'boolean'
+      ? colleagueSharingField.effective_value
+      : hasCapability('colleague_sharing');
+
+  // Batch 2 Card E fields
+  const marketplaceUrlField = findField(fields, PLUGIN_MARKETPLACE_URL_KEY);
+  const marketplaceTokenField = findField(fields, PLUGIN_MARKETPLACE_TOKEN_KEY);
+  const marketplaceSource = resolveGroupSource(fields, 'plugin_marketplace');
+  const marketplaceLockedEnvKey = resolveGroupLockedEnvKey(fields, 'plugin_marketplace');
+  const marketplaceReadonly = marketplaceSource === 'env';
+
+  const apnsKeyIdField = findField(fields, APNS_KEY_ID_KEY);
+  const apnsTeamIdField = findField(fields, APNS_TEAM_ID_KEY);
+  const apnsPrivateKeyField = findField(fields, APNS_PRIVATE_KEY_KEY);
+  const apnsBundleIdsField = findField(fields, APNS_BUNDLE_IDS_KEY);
+  const apnsSource = resolveGroupSource(fields, 'apns');
+  const apnsLockedEnvKey = resolveGroupLockedEnvKey(fields, 'apns');
+  const apnsReadonly = apnsSource === 'env';
 
   // Profile and brand always come from the single frontend capability source (`useCapabilities()`).
   const profileLabel =
@@ -690,6 +1194,14 @@ export default function DaltonDeploymentCredentialsPanel() {
       : brandName;
 
   const getDraftValue = (name: string): string => drafts[name] ?? '';
+
+  const getTextOrCurrentValue = (
+    name: string,
+    field: DeploymentSettingField | undefined,
+  ): string => {
+    if (name in drafts) return drafts[name];
+    return field?.value ?? '';
+  };
 
   const setDraft = (name: string, val: string) => {
     const group = FIELD_TO_GROUP[name];
@@ -720,6 +1232,12 @@ export default function DaltonDeploymentCredentialsPanel() {
       delete next[group];
       return next;
     });
+    if (group === 'plugin_marketplace') {
+      setMarketplaceClearTokenOnRebind(false);
+    }
+    if (group === 'apns') {
+      setApnsPrivateKeyRevealed(false);
+    }
     invalidateProbeForGroup(group);
   };
 
@@ -728,6 +1246,88 @@ export default function DaltonDeploymentCredentialsPanel() {
     invalidateProbeForGroup(group);
   };
 
+  const getProbeResult = (target: ProbeTarget) =>
+    probeResults[target]?.revision === data.revision &&
+    probeResults[target]?.snapshotSeq === snapshotSeq
+      ? probeResults[target]?.result
+      : undefined;
+
+  const getProbeError = (target: ProbeTarget) =>
+    probeErrors[target]?.revision === data.revision &&
+    probeErrors[target]?.snapshotSeq === snapshotSeq
+      ? probeErrors[target]?.text
+      : undefined;
+
+  const executeProbe = async (
+    target: ProbeTarget,
+    probePayload: Record<string, string | null>,
+    options: { expectedRevision?: number; confirmUrlRebind?: boolean } = {},
+  ) => {
+    const requestRevision = data.revision;
+    const requestSnapshotSeq = snapshotSeqRef.current;
+    const runEpoch = (probeEpochRef.current[target] ?? 0) + 1;
+    probeEpochRef.current[target] = runEpoch;
+    probeAbortRef.current[target]?.abort();
+    const controller = new AbortController();
+    probeAbortRef.current[target] = controller;
+
+    setProbingTarget(target);
+    setProbeResults((prev) => {
+      if (!prev[target]) return prev;
+      const next = { ...prev };
+      delete next[target];
+      return next;
+    });
+    setProbeErrors((prev) => {
+      if (!prev[target]) return prev;
+      const next = { ...prev };
+      delete next[target];
+      return next;
+    });
+
+    const isCurrentProbe = () =>
+      probeEpochRef.current[target] === runEpoch &&
+      snapshotSeqRef.current === requestSnapshotSeq;
+
+    try {
+      const res = await testDeploymentCredentials(target, probePayload, {
+        signal: controller.signal,
+        ...(options.expectedRevision !== undefined
+          ? { expectedRevision: options.expectedRevision }
+          : {}),
+        ...(options.confirmUrlRebind ? { confirmUrlRebind: true } : {}),
+      });
+      if (!isCurrentProbe()) return;
+      setProbeResults((prev) => ({
+        ...prev,
+        [target]: {
+          revision: requestRevision,
+          snapshotSeq: requestSnapshotSeq,
+          result: res,
+        },
+      }));
+    } catch (err) {
+      if (!isCurrentProbe()) return;
+      const parsed = parseDeploymentSettingsError(err);
+      setProbeErrors((prev) => ({
+        ...prev,
+        [target]: {
+          revision: requestRevision,
+          snapshotSeq: requestSnapshotSeq,
+          text: formatProbeErrorMessage(parsed, t),
+        },
+      }));
+    } finally {
+      if (probeAbortRef.current[target] === controller) {
+        delete probeAbortRef.current[target];
+      }
+      if (probeEpochRef.current[target] === runEpoch) {
+        setProbingTarget((cur) => (cur === target ? null : cur));
+      }
+    }
+  };
+
+  // ── Batch 1 handlers ──────────────────────────────────────────────────────
   const googleDraftStale = isGroupDraftStale('google_oauth');
   const feishuAppDraftStale = isGroupDraftStale('feishu_app');
   const feishuEventDraftStale = isGroupDraftStale('feishu_event');
@@ -802,84 +1402,274 @@ export default function DaltonDeploymentCredentialsPanel() {
     });
   };
 
-  const handleRunProbe = async (target: ProbeTarget) => {
-    const requestRevision = data.revision;
-    const requestSnapshotSeq = snapshotSeqRef.current;
-    // Stamp each probe with a monotonic group epoch so stale results after edits, discards, or refreshes are ignored.
-    const runEpoch = probeEpochRef.current[target] + 1;
-    probeEpochRef.current[target] = runEpoch;
-    probeAbortRef.current[target]?.abort();
-    const controller = new AbortController();
-    probeAbortRef.current[target] = controller;
-
-    setProbingTarget(target);
-    setProbeResults((prev) => {
-      if (!prev[target]) return prev;
-      const next = { ...prev };
-      delete next[target];
-      return next;
-    });
-    setProbeErrors((prev) => {
-      if (!prev[target]) return prev;
-      const next = { ...prev };
-      delete next[target];
-      return next;
-    });
-
-    const isCurrentProbe = () =>
-      probeEpochRef.current[target] === runEpoch &&
-      snapshotSeqRef.current === requestSnapshotSeq;
-
-    try {
-      const probePayload =
-        target === 'google_oauth'
-          ? buildPairedGroupPayload(
-              GOOGLE_ID_KEY,
-              GOOGLE_SECRET_KEY,
-              googleIdField,
-              googleSecretField,
-              drafts,
-            )
-          : buildPairedGroupPayload(
-              FEISHU_APP_ID_KEY,
-              FEISHU_APP_SECRET_KEY,
-              feishuIdField,
-              feishuSecretField,
-              drafts,
-            );
-      const res = await testDeploymentCredentials(target, probePayload, {
-        signal: controller.signal,
-      });
-      if (!isCurrentProbe()) return;
-      setProbeResults((prev) => ({
-        ...prev,
-        [target]: {
-          revision: requestRevision,
-          snapshotSeq: requestSnapshotSeq,
-          result: res,
-        },
-      }));
-    } catch (err) {
-      if (!isCurrentProbe()) return;
-      const parsed = parseDeploymentSettingsError(err);
-      setProbeErrors((prev) => ({
-        ...prev,
-        [target]: {
-          revision: requestRevision,
-          snapshotSeq: requestSnapshotSeq,
-          text: formatProbeErrorMessage(parsed, t),
-        },
-      }));
-    } finally {
-      if (probeAbortRef.current[target] === controller) {
-        delete probeAbortRef.current[target];
-      }
-      if (probeEpochRef.current[target] === runEpoch) {
-        setProbingTarget((cur) => (cur === target ? null : cur));
-      }
-    }
+  const handleRunBatch1Probe = async (target: 'google_oauth' | 'feishu_app') => {
+    const probePayload =
+      target === 'google_oauth'
+        ? buildPairedGroupPayload(
+            GOOGLE_ID_KEY,
+            GOOGLE_SECRET_KEY,
+            googleIdField,
+            googleSecretField,
+            drafts,
+          )
+        : buildPairedGroupPayload(
+            FEISHU_APP_ID_KEY,
+            FEISHU_APP_SECRET_KEY,
+            feishuIdField,
+            feishuSecretField,
+            drafts,
+          );
+    await executeProbe(target, probePayload);
   };
 
+  // ── Batch 2 single-field & probe handlers ─────────────────────────────────
+  const handleSaveSingleSecret = (key: string, group: EditableGroup) => {
+    setStatusNotice(null);
+    const trimmed = getDraftValue(key).trim();
+    if (!trimmed) return;
+    saveMutation.mutate({
+      expected_revision: draftBaseRevisions[group] ?? data.revision,
+      values: { [key]: trimmed },
+    });
+  };
+
+  const handleClearSingleKey = (key: string, group: EditableGroup) => {
+    setStatusNotice(null);
+    invalidateProbeForGroup(group);
+    saveMutation.mutate({
+      expected_revision: draftBaseRevisions[group] ?? data.revision,
+      values: { [key]: null },
+    });
+  };
+
+  const handleSaveSingleText = (
+    key: string,
+    group: EditableGroup,
+    field: DeploymentSettingField | undefined,
+  ) => {
+    setStatusNotice(null);
+    const raw = getTextOrCurrentValue(key, field).trim();
+    saveMutation.mutate({
+      expected_revision: draftBaseRevisions[group] ?? data.revision,
+      values: { [key]: raw || null },
+    });
+  };
+
+  const handleRunSingleKeyProbe = async (target: ProbeTarget) => {
+    const keyName = SINGLE_KEY_PROBE_KEY[target];
+    if (!keyName) return;
+    const trimmed = getDraftValue(keyName).trim();
+    const probePayload: Record<string, string | null> = trimmed ? { [keyName]: trimmed } : {};
+    await executeProbe(target, probePayload, { expectedRevision: data.revision });
+  };
+
+  // ── Card B: Firecrawl key pool save ───────────────────────────────────────
+  const handleSaveFirecrawlPool = (
+    items: FirecrawlKeyPoolItem[] | null,
+    expectedRevision: number,
+  ) => {
+    setStatusNotice(null);
+    saveMutation.mutate({
+      expected_revision: expectedRevision,
+      values: {},
+      key_pools: { firecrawl_keys: items },
+    });
+  };
+
+  // ── Card C: Cloud sandbox key save / clear with rotation confirmation ─────
+  const handleSaveCloudKey = (provider: CloudSandboxProvider, key: string) => {
+    setStatusNotice(null);
+    const trimmed = getDraftValue(key).trim();
+    if (!trimmed) return;
+    const existingCount = data.existing_cloud_computer_counts?.[provider] ?? 0;
+    const payload: DeploymentSettingsUpdatePayload = {
+      expected_revision: draftBaseRevisions[provider] ?? data.revision,
+      values: { [key]: trimmed },
+    };
+    if (existingCount > 0) {
+      setPendingCloudRotation({
+        provider,
+        count: existingCount,
+        payload: { ...payload, confirm_cloud_key_rotation: true },
+      });
+      return;
+    }
+    saveMutation.mutate(payload);
+  };
+
+  const handleClearCloudKey = (provider: CloudSandboxProvider, key: string) => {
+    if (isCloudProviderRequired(provider)) return;
+    setStatusNotice(null);
+    invalidateProbeForGroup(provider);
+    const existingCount = data.existing_cloud_computer_counts?.[provider] ?? 0;
+    const payload: DeploymentSettingsUpdatePayload = {
+      expected_revision: draftBaseRevisions[provider] ?? data.revision,
+      values: { [key]: null },
+    };
+    if (existingCount > 0) {
+      setPendingCloudRotation({
+        provider,
+        count: existingCount,
+        payload: { ...payload, confirm_cloud_key_rotation: true },
+      });
+      return;
+    }
+    saveMutation.mutate(payload);
+  };
+
+  // ── Card E: Plugin Marketplace URL rebind + token re-entry confirmation ───
+  const existingMarketplaceUrl = marketplaceUrlField?.value ?? '';
+  const currentMarketplaceUrl = getTextOrCurrentValue(
+    PLUGIN_MARKETPLACE_URL_KEY,
+    marketplaceUrlField,
+  ).trim();
+  const marketplaceTokenDraft = getDraftValue(PLUGIN_MARKETPLACE_TOKEN_KEY).trim();
+  const marketplaceUrlChangedWithSavedToken = Boolean(
+    marketplaceTokenField?.configured &&
+      marketplaceTokenField.source === 'saved' &&
+      currentMarketplaceUrl &&
+      currentMarketplaceUrl !== existingMarketplaceUrl,
+  );
+
+  const handleSaveMarketplace = () => {
+    setStatusNotice(null);
+    const expectedRevision = draftBaseRevisions.plugin_marketplace ?? data.revision;
+    if (marketplaceUrlChangedWithSavedToken) {
+      if (!marketplaceTokenDraft && !marketplaceClearTokenOnRebind) {
+        setStatusNotice({
+          tone: 'warning',
+          text: t('settings:dalton.deploymentCredentials.errMarketplaceTokenReentry'),
+        });
+        return;
+      }
+      const values: Record<string, string | null> = {
+        [PLUGIN_MARKETPLACE_URL_KEY]: currentMarketplaceUrl,
+        [PLUGIN_MARKETPLACE_TOKEN_KEY]: marketplaceClearTokenOnRebind
+          ? null
+          : marketplaceTokenDraft,
+      };
+      setPendingMarketplaceRebind({
+        mode: 'save',
+        targetUrl: currentMarketplaceUrl,
+        clearingToken: marketplaceClearTokenOnRebind,
+        payload: {
+          expected_revision: expectedRevision,
+          values,
+          confirm_url_rebind: true,
+        },
+        expectedRevision,
+      });
+      return;
+    }
+
+    const values: Record<string, string | null> = {};
+    if (PLUGIN_MARKETPLACE_URL_KEY in drafts || !marketplaceUrlField?.configured) {
+      values[PLUGIN_MARKETPLACE_URL_KEY] = currentMarketplaceUrl || null;
+    }
+    if (marketplaceTokenDraft) {
+      values[PLUGIN_MARKETPLACE_TOKEN_KEY] = marketplaceTokenDraft;
+    }
+    if (Object.keys(values).length === 0) return;
+    saveMutation.mutate({
+      expected_revision: expectedRevision,
+      values,
+    });
+  };
+
+  const handleClearMarketplace = () => {
+    setStatusNotice(null);
+    invalidateProbeForGroup('plugin_marketplace');
+    setMarketplaceClearTokenOnRebind(false);
+    saveMutation.mutate({
+      expected_revision: draftBaseRevisions.plugin_marketplace ?? data.revision,
+      values: {
+        [PLUGIN_MARKETPLACE_URL_KEY]: null,
+        [PLUGIN_MARKETPLACE_TOKEN_KEY]: null,
+      },
+    });
+  };
+
+  const handleProbeMarketplace = async () => {
+    if (marketplaceUrlChangedWithSavedToken) {
+      if (!marketplaceTokenDraft && !marketplaceClearTokenOnRebind) {
+        setProbeErrors((prev) => ({
+          ...prev,
+          plugin_marketplace: {
+            revision: data.revision,
+            snapshotSeq,
+            text: t('settings:dalton.deploymentCredentials.errMarketplaceTokenReentry'),
+          },
+        }));
+        return;
+      }
+      setPendingMarketplaceRebind({
+        mode: 'probe',
+        targetUrl: currentMarketplaceUrl,
+        clearingToken: marketplaceClearTokenOnRebind,
+        probeValues: {
+          [PLUGIN_MARKETPLACE_URL_KEY]: currentMarketplaceUrl,
+          [PLUGIN_MARKETPLACE_TOKEN_KEY]: marketplaceClearTokenOnRebind
+            ? null
+            : marketplaceTokenDraft,
+        },
+        expectedRevision: data.revision,
+      });
+      return;
+    }
+
+    const probeValues: Record<string, string | null> = {};
+    if (PLUGIN_MARKETPLACE_URL_KEY in drafts) {
+      probeValues[PLUGIN_MARKETPLACE_URL_KEY] = currentMarketplaceUrl || null;
+    }
+    if (marketplaceTokenDraft) {
+      probeValues[PLUGIN_MARKETPLACE_TOKEN_KEY] = marketplaceTokenDraft;
+    }
+    await executeProbe('plugin_marketplace', probeValues, {
+      expectedRevision: data.revision,
+    });
+  };
+
+  // ── Card E: APNs 4-key group save / clear ─────────────────────────────────
+  const handleSaveApns = () => {
+    setStatusNotice(null);
+    const values: Record<string, string | null> = {};
+    const keyId = getTextOrCurrentValue(APNS_KEY_ID_KEY, apnsKeyIdField).trim();
+    const teamId = getTextOrCurrentValue(APNS_TEAM_ID_KEY, apnsTeamIdField).trim();
+    const privateKey = getDraftValue(APNS_PRIVATE_KEY_KEY).trim();
+    const bundleIds = getTextOrCurrentValue(APNS_BUNDLE_IDS_KEY, apnsBundleIdsField).trim();
+
+    if (keyId) values[APNS_KEY_ID_KEY] = keyId;
+    else if (!apnsKeyIdField?.configured) values[APNS_KEY_ID_KEY] = null;
+
+    if (teamId) values[APNS_TEAM_ID_KEY] = teamId;
+    else if (!apnsTeamIdField?.configured) values[APNS_TEAM_ID_KEY] = null;
+
+    if (privateKey) values[APNS_PRIVATE_KEY_KEY] = privateKey;
+    else if (!apnsPrivateKeyField?.configured) values[APNS_PRIVATE_KEY_KEY] = null;
+
+    if (bundleIds) values[APNS_BUNDLE_IDS_KEY] = bundleIds;
+    else if (!apnsBundleIdsField?.configured) values[APNS_BUNDLE_IDS_KEY] = null;
+
+    saveMutation.mutate({
+      expected_revision: draftBaseRevisions.apns ?? data.revision,
+      values,
+    });
+  };
+
+  const handleClearApns = () => {
+    setStatusNotice(null);
+    saveMutation.mutate({
+      expected_revision: draftBaseRevisions.apns ?? data.revision,
+      values: {
+        [APNS_KEY_ID_KEY]: null,
+        [APNS_TEAM_ID_KEY]: null,
+        [APNS_PRIVATE_KEY_KEY]: null,
+        [APNS_BUNDLE_IDS_KEY]: null,
+      },
+    });
+  };
+
+  // ── Boolean toggle handlers ───────────────────────────────────────────────
   const handleToggleBoolean = (field: DeploymentSettingField, nextChecked: boolean) => {
     setStatusNotice(null);
     const encoded =
@@ -907,27 +1697,28 @@ export default function DaltonDeploymentCredentialsPanel() {
   const isZh = i18n.language.startsWith('zh');
   const googleProbing = probingTarget === 'google_oauth';
   const feishuAppProbing = probingTarget === 'feishu_app';
-  // Probe outputs expire whenever the server revision advances or a fresh settings snapshot is fetched.
-  const googleProbe =
-    probeResults.google_oauth?.revision === data.revision &&
-    probeResults.google_oauth?.snapshotSeq === snapshotSeq
-      ? probeResults.google_oauth.result
-      : undefined;
-  const googleProbeError =
-    probeErrors.google_oauth?.revision === data.revision &&
-    probeErrors.google_oauth?.snapshotSeq === snapshotSeq
-      ? probeErrors.google_oauth.text
-      : undefined;
-  const feishuProbe =
-    probeResults.feishu_app?.revision === data.revision &&
-    probeResults.feishu_app?.snapshotSeq === snapshotSeq
-      ? probeResults.feishu_app.result
-      : undefined;
-  const feishuProbeError =
-    probeErrors.feishu_app?.revision === data.revision &&
-    probeErrors.feishu_app?.snapshotSeq === snapshotSeq
-      ? probeErrors.feishu_app.text
-      : undefined;
+
+  const googleProbe = getProbeResult('google_oauth');
+  const googleProbeError = getProbeError('google_oauth');
+  const feishuProbe = getProbeResult('feishu_app');
+  const feishuProbeError = getProbeError('feishu_app');
+  const fmpProbe = getProbeResult('fmp');
+  const fmpProbeError = getProbeError('fmp');
+  const marketplaceProbe = getProbeResult('plugin_marketplace');
+  const marketplaceProbeError = getProbeError('plugin_marketplace');
+
+  const serverPendingApply =
+    Boolean(data.pending_apply) ||
+    (typeof data.applied_revision === 'number' && data.applied_revision < data.revision);
+  const localPendingApply =
+    pendingApplyTarget !== null &&
+    (hasRefreshError ||
+      snapshotSeq <= pendingApplyTarget.savedAtSeq ||
+      typeof data.applied_revision !== 'number' ||
+      data.applied_revision < pendingApplyTarget.revision ||
+      data.pending_apply !== false);
+  const showPendingApplyBanner = serverPendingApply || localPendingApply;
+  const pendingBannerRevision = Math.max(pendingApplyTarget?.revision ?? 0, data.revision);
 
   const renderStaleDraftBanner = (group: EditableGroup) => {
     const baseRev = draftBaseRevisions[group];
@@ -970,8 +1761,46 @@ export default function DaltonDeploymentCredentialsPanel() {
     );
   };
 
+  const generalPolicyTextHint = (key: string): string | null => {
+    switch (key) {
+      case BRAND_NAME_KEY:
+        return t('settings:dalton.deploymentCredentials.brandNameHint');
+      case DALTON_TIMEZONE_KEY:
+        return t('settings:dalton.deploymentCredentials.timezoneHint');
+      case DALTON_INVITE_EMAIL_DOMAIN_KEY:
+        return t('settings:dalton.deploymentCredentials.inviteEmailDomainHint');
+      case DALTON_DISABLED_PROVIDERS_KEY:
+        return t('settings:dalton.deploymentCredentials.disabledProvidersHint');
+      case DALTON_ASSIST_FALLBACK_MODEL_KEY:
+        return t('settings:dalton.deploymentCredentials.assistFallbackHint');
+      default:
+        return null;
+    }
+  };
+
+  const generalPolicyPlaceholder = (key: string): string => {
+    switch (key) {
+      case BRAND_NAME_KEY:
+        return profile === 'core' ? 'Dalton' : brandName;
+      case DALTON_TIMEZONE_KEY:
+        return profile === 'core' ? 'UTC' : 'Asia/Shanghai';
+      case DALTON_INVITE_EMAIL_DOMAIN_KEY:
+        return 'team.dalton.local';
+      case DALTON_DISABLED_PROVIDERS_KEY:
+        return 'provider-a,provider-b';
+      case DALTON_ASSIST_FALLBACK_MODEL_KEY:
+        return 'model-a,model-b';
+      default:
+        return '';
+    }
+  };
+
   return (
-    <div id="dalton-deployment-credentials" className="space-y-6" data-testid="deployment-credentials-panel">
+    <div
+      id="dalton-deployment-credentials"
+      className="space-y-6"
+      data-testid="deployment-credentials-panel"
+    >
       {/* Top status bar: deployment profile, encryption readiness, revision */}
       <DaltonSettingsCard
         title={t('settings:dalton.deploymentCredentials.statusTitle')}
@@ -1020,7 +1849,37 @@ export default function DaltonDeploymentCredentialsPanel() {
             label={`v${data.revision}`}
             testId="deployment-credentials-revision-badge"
           />
+          {showPendingApplyBanner && (
+            <DaltonStatusBadge
+              tone="warning"
+              dot
+              label={t('settings:dalton.deploymentCredentials.pendingApplyBadge')}
+              testId="deployment-credentials-pending-apply-badge"
+            />
+          )}
         </div>
+        {showPendingApplyBanner && (
+          <div className="mt-3">
+            <DaltonInlineNotice
+              tone="warning"
+              testId="deployment-credentials-pending-apply-banner"
+            >
+              {t('settings:dalton.deploymentCredentials.pendingApplyBanner', {
+                revision: pendingBannerRevision,
+              })}
+            </DaltonInlineNotice>
+          </div>
+        )}
+        {hasRefreshError && (
+          <div className="mt-3">
+            <DaltonInlineNotice
+              tone="error"
+              testId="deployment-credentials-refresh-error"
+            >
+              {t('settings:dalton.deploymentCredentials.loadError')}
+            </DaltonInlineNotice>
+          </div>
+        )}
         {statusNotice && (
           <div className="mt-3">
             <DaltonInlineNotice
@@ -1050,7 +1909,7 @@ export default function DaltonDeploymentCredentialsPanel() {
         )}
       </DaltonSettingsCard>
 
-      {/* Group 1: Google OAuth 2.0 client credentials */}
+      {/* Batch 1 · Group 1: Google OAuth 2.0 client credentials */}
       <DaltonSettingsCard
         id="deployment-credentials-google"
         testId="google-oauth-card"
@@ -1058,7 +1917,7 @@ export default function DaltonDeploymentCredentialsPanel() {
         description={t('settings:dalton.deploymentCredentials.googleDesc')}
         action={
           <div className="flex flex-wrap items-center gap-1.5">
-            {booleanFields.length === 0 && (
+            {connectorBooleanFields.length === 0 && (
               <DaltonStatusBadge
                 tone="neutral"
                 label={t('settings:dalton.deploymentCredentials.personalConnectorComingSoonBadge')}
@@ -1075,6 +1934,8 @@ export default function DaltonDeploymentCredentialsPanel() {
         }
       >
         <div className="space-y-4">
+          {googleSource === 'env' && <EnvLockedHint testId="google-oauth-env-locked-notice" />}
+
           {!data.google_redirect_uri_eligible && (
             <DaltonInlineNotice tone="warning" testId="google-redirect-uri-ineligible-banner">
               <div className="space-y-1">
@@ -1086,8 +1947,11 @@ export default function DaltonDeploymentCredentialsPanel() {
             </DaltonInlineNotice>
           )}
 
-          {booleanFields.length === 0 && (
-            <p className="text-xs text-[var(--color-text-tertiary)]" data-testid="google-callback-availability-hint">
+          {connectorBooleanFields.length === 0 && (
+            <p
+              className="text-xs text-[var(--color-text-tertiary)]"
+              data-testid="google-callback-availability-hint"
+            >
               {t('settings:dalton.deploymentCredentials.googleCallbackComingSoonHint')}
             </p>
           )}
@@ -1180,7 +2044,9 @@ export default function DaltonDeploymentCredentialsPanel() {
               variant="outline"
               size="sm"
               disabled={probingTarget !== null || saveMutation.isPending}
-              onClick={() => { void handleRunProbe('google_oauth'); }}
+              onClick={() => {
+                void handleRunBatch1Probe('google_oauth');
+              }}
               data-testid="test-google-oauth-btn"
               className="gap-1.5"
             >
@@ -1221,7 +2087,7 @@ export default function DaltonDeploymentCredentialsPanel() {
         </div>
       </DaltonSettingsCard>
 
-      {/* Group 2: Feishu Open Platform App & Event Verification Credentials */}
+      {/* Batch 1 · Group 2: Feishu Open Platform App & Event Verification Credentials */}
       <DaltonSettingsCard
         id="deployment-credentials-feishu"
         testId="feishu-credentials-card"
@@ -1229,7 +2095,7 @@ export default function DaltonDeploymentCredentialsPanel() {
         description={t('settings:dalton.deploymentCredentials.feishuDesc')}
         action={
           <div className="flex flex-wrap items-center gap-1.5">
-            {booleanFields.length === 0 && (
+            {connectorBooleanFields.length === 0 && (
               <DaltonStatusBadge
                 tone="neutral"
                 label={t('settings:dalton.deploymentCredentials.personalConnectorComingSoonBadge')}
@@ -1246,9 +2112,14 @@ export default function DaltonDeploymentCredentialsPanel() {
         }
       >
         <div className="space-y-5">
+          {feishuAppSource === 'env' && <EnvLockedHint testId="feishu-app-env-locked-notice" />}
+
           <div className="space-y-3">
-            {booleanFields.length === 0 && (
-              <p className="text-xs text-[var(--color-text-tertiary)]" data-testid="feishu-callback-availability-hint">
+            {connectorBooleanFields.length === 0 && (
+              <p
+                className="text-xs text-[var(--color-text-tertiary)]"
+                data-testid="feishu-callback-availability-hint"
+              >
                 {t('settings:dalton.deploymentCredentials.feishuCallbackComingSoonHint')}
               </p>
             )}
@@ -1371,7 +2242,9 @@ export default function DaltonDeploymentCredentialsPanel() {
                   saveMutation.isPending ||
                   feishuAppSource === 'vault_error'
                 }
-                onClick={() => { void handleRunProbe('feishu_app'); }}
+                onClick={() => {
+                  void handleRunBatch1Probe('feishu_app');
+                }}
                 data-testid="test-feishu-app-btn"
                 className="gap-1.5"
               >
@@ -1431,6 +2304,10 @@ export default function DaltonDeploymentCredentialsPanel() {
                 testId="feishu-event-source-badge"
               />
             </div>
+
+            {feishuEventSource === 'env' && (
+              <EnvLockedHint testId="feishu-event-env-locked-notice" />
+            )}
 
             {renderStaleDraftBanner('feishu_event')}
 
@@ -1540,11 +2417,11 @@ export default function DaltonDeploymentCredentialsPanel() {
         description={t('settings:dalton.deploymentCredentials.switchesDesc')}
         layout="rows"
       >
-        {booleanFields.length > 0 ? (
-          booleanFields.map((field) => {
+        {connectorBooleanFields.length > 0 ? (
+          connectorBooleanFields.map((field) => {
             const googleBlocked =
               isGoogleConnectorSwitch(field) && !data.google_redirect_uri_eligible;
-            const checked = field.value === 'true' || field.value === '1';
+            const checked = Boolean(field.effective_value);
             const disabled = field.readonly || googleBlocked || saveMutation.isPending;
             const label = isZh ? field.label_zh : field.label_en;
             return (
@@ -1654,6 +2531,1413 @@ export default function DaltonDeploymentCredentialsPanel() {
           </>
         )}
       </DaltonSettingsCard>
+
+      {/* ── Batch 2 · Card A: Public Market Data & SEC Compliance Identity (`market_sec`) ── */}
+      {hasMarketSecSection && (
+        <DaltonSettingsCard
+          id="deployment-credentials-market-sec"
+          testId="market-sec-card"
+          title={t('settings:dalton.deploymentCredentials.cardATitle')}
+          description={t('settings:dalton.deploymentCredentials.cardADesc')}
+        >
+          <div className="space-y-5">
+            {/* SEC_USER_AGENT */}
+            {secField && (
+              <div className="space-y-2.5" data-testid="sec-identity-section">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor={`${baseId}-sec-ua`}
+                    className="text-xs font-medium text-[var(--color-text-primary)]"
+                  >
+                    {isZh ? secField.label_zh : secField.label_en}
+                  </label>
+                  <DaltonStatusBadge
+                    tone={SOURCE_TONE[secField.source]}
+                    dot
+                    label={sourceBadgeLabel(
+                      secField.source,
+                      t,
+                      secField.locked_by_env_key,
+                      SEC_USER_AGENT_KEY,
+                    )}
+                    testId="sec-identity-source-badge"
+                  />
+                </div>
+                {secField.source === 'env' && (
+                  <EnvLockedHint
+                    envKey={secField.locked_by_env_key}
+                    testId="sec-identity-env-locked-notice"
+                  />
+                )}
+                {renderStaleDraftBanner('sec_identity')}
+                <Input
+                  id={`${baseId}-sec-ua`}
+                  type="text"
+                  value={getTextOrCurrentValue(SEC_USER_AGENT_KEY, secField)}
+                  disabled={secField.readonly || saveMutation.isPending}
+                  onChange={(e) => setDraft(SEC_USER_AGENT_KEY, e.target.value)}
+                  placeholder="DaltonResearch sec-contact@example.com"
+                  autoComplete="off"
+                  data-testid="input-SEC_USER_AGENT"
+                />
+                <p className="text-xs text-[var(--color-text-tertiary)]">
+                  {t('settings:dalton.deploymentCredentials.secUserAgentHint')}
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={
+                      secField.readonly ||
+                      isGroupDraftStale('sec_identity') ||
+                      saveMutation.isPending ||
+                      !(SEC_USER_AGENT_KEY in drafts)
+                    }
+                    onClick={() =>
+                      handleSaveSingleText(SEC_USER_AGENT_KEY, 'sec_identity', secField)
+                    }
+                    data-testid="save-SEC_USER_AGENT-btn"
+                  >
+                    {t('settings:dalton.deploymentCredentials.saveSetting')}
+                  </Button>
+                  {secField.source === 'saved' && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      disabled={isGroupDraftStale('sec_identity') || saveMutation.isPending}
+                      onClick={() =>
+                        handleClearSingleKey(SEC_USER_AGENT_KEY, 'sec_identity')
+                      }
+                      data-testid="clear-SEC_USER_AGENT-btn"
+                    >
+                      {t('settings:dalton.deploymentCredentials.restoreDefault')}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {secField && fmpField && <hr className="border-[var(--color-border-muted)]" />}
+
+            {/* FMP_API_KEY */}
+            {fmpField && (
+              <div className="space-y-2.5" data-testid="fmp-key-section">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor={`${baseId}-fmp-key`}
+                    className="text-xs font-medium text-[var(--color-text-primary)]"
+                  >
+                    {isZh ? fmpField.label_zh : fmpField.label_en}
+                  </label>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <FieldStatusBadge field={fmpField} testId={`field-status-${FMP_API_KEY}`} />
+                    <DaltonStatusBadge
+                      tone={SOURCE_TONE[fmpField.source]}
+                      dot
+                      label={sourceBadgeLabel(fmpField.source, t)}
+                      testId="fmp-source-badge"
+                    />
+                  </div>
+                </div>
+                {fmpField.source === 'env' && (
+                  <EnvLockedHint testId="fmp-env-locked-notice" />
+                )}
+                {renderStaleDraftBanner('fmp')}
+                <Input
+                  id={`${baseId}-fmp-key`}
+                  type="password"
+                  value={getDraftValue(FMP_API_KEY)}
+                  disabled={
+                    fmpField.readonly || probingTarget === 'fmp' || saveMutation.isPending
+                  }
+                  onChange={(e) => setDraft(FMP_API_KEY, e.target.value)}
+                  placeholder={resolveFieldPlaceholder(fmpField, {
+                    readonly: fmpField.readonly,
+                    secret: true,
+                    emptyPlaceholder: t('settings:dalton.deploymentCredentials.secretEmptyPlaceholder'),
+                    t,
+                  })}
+                  autoComplete="new-password"
+                  data-testid="input-FMP_API_KEY"
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={
+                      fmpField.readonly ||
+                      isGroupDraftStale('fmp') ||
+                      probingTarget === 'fmp' ||
+                      saveMutation.isPending ||
+                      !getDraftValue(FMP_API_KEY).trim()
+                    }
+                    onClick={() => handleSaveSingleSecret(FMP_API_KEY, 'fmp')}
+                    data-testid="save-FMP_API_KEY-btn"
+                  >
+                    {t('settings:dalton.deploymentCredentials.saveKey')}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={
+                      probingTarget !== null ||
+                      saveMutation.isPending ||
+                      (!fmpField.configured && !getDraftValue(FMP_API_KEY).trim())
+                    }
+                    onClick={() => {
+                      void handleRunSingleKeyProbe('fmp');
+                    }}
+                    data-testid="test-FMP_API_KEY-btn"
+                    className="gap-1.5"
+                  >
+                    {probingTarget === 'fmp' ? (
+                      <Loader size={12} label={t('settings:dalton.deploymentCredentials.testing')} />
+                    ) : (
+                      <FlaskConical className="h-3.5 w-3.5" />
+                    )}
+                    <span>{t('settings:dalton.deploymentCredentials.testConnectivity')}</span>
+                  </Button>
+                  {fmpField.source === 'saved' && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      disabled={
+                        isGroupDraftStale('fmp') ||
+                        probingTarget === 'fmp' ||
+                        saveMutation.isPending
+                      }
+                      onClick={() => handleClearSingleKey(FMP_API_KEY, 'fmp')}
+                      data-testid="clear-FMP_API_KEY-btn"
+                    >
+                      {t('settings:dalton.deploymentCredentials.clearKey')}
+                    </Button>
+                  )}
+                </div>
+                {fmpProbe && (
+                  <DaltonInlineNotice
+                    tone={formatProbeMessage(fmpProbe, t).tone}
+                    testId="fmp-probe-result"
+                  >
+                    {formatProbeMessage(fmpProbe, t).text}
+                  </DaltonInlineNotice>
+                )}
+                {fmpProbeError && (
+                  <DaltonInlineNotice tone="error" testId="fmp-probe-error">
+                    {fmpProbeError}
+                  </DaltonInlineNotice>
+                )}
+              </div>
+            )}
+
+            {/* Effective scope notice + Manage Computers action entry (§2.2, §2.4.2) */}
+            <DaltonInlineNotice
+              tone="info"
+              testId="market-sec-effect-notice"
+              action={
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 gap-1.5 text-xs shrink-0"
+                  data-testid="open-computers-panel-btn"
+                  onClick={() => openComputersPanel({ view: 'list' })}
+                >
+                  <Monitor className="h-3.5 w-3.5" />
+                  <span>{t('settings:dalton.deploymentCredentials.manageComputers')}</span>
+                </Button>
+              }
+            >
+              {t('settings:dalton.deploymentCredentials.marketSecEffectNotice')}
+            </DaltonInlineNotice>
+          </div>
+        </DaltonSettingsCard>
+      )}
+
+      {/* ── Batch 2 · Card B: Web Search & Crawl (`web_search`) ── */}
+      {hasWebSearchSection && (
+        <DaltonSettingsCard
+          id="deployment-credentials-web-search"
+          testId="web-search-card"
+          title={t('settings:dalton.deploymentCredentials.cardBTitle')}
+          description={t('settings:dalton.deploymentCredentials.cardBDesc')}
+        >
+          <div className="space-y-5">
+            <DaltonInlineNotice tone="info" testId="web-search-routing-hint">
+              {searchRouting
+                ? searchRouting.primary_provider
+                  ? t('settings:dalton.deploymentCredentials.searchRoutingHintResolved', {
+                      primary:
+                        searchRouting.primary_display_name || searchRouting.primary_provider,
+                      configured: searchRouting.configured_search_api,
+                    })
+                  : t('settings:dalton.deploymentCredentials.searchRoutingHintNone', {
+                      configured: searchRouting.configured_search_api,
+                    })
+                : profile === 'core'
+                  ? t('settings:dalton.deploymentCredentials.searchRoutingHintCore')
+                  : t('settings:dalton.deploymentCredentials.searchRoutingHintEverflow')}
+            </DaltonInlineNotice>
+
+            <div className="space-y-4">
+              {SEARCH_ENGINE_ITEMS.map(({ key, target }) => {
+                const field = findField(fields, key);
+                if (!field) return null;
+                const group = target as EditableGroup;
+                const isProbing = probingTarget === target;
+                const probeRes = getProbeResult(target);
+                const probeErr = getProbeError(target);
+                const routeStatus: SearchProviderRouteStatus =
+                  searchRouting?.providers?.[target]?.status ?? 'standby';
+                const routeTone: DaltonStatusTone =
+                  routeStatus === 'primary'
+                    ? 'success'
+                    : routeStatus === 'selectable'
+                      ? 'accent'
+                      : 'neutral';
+                const routeLabel =
+                  routeStatus === 'primary'
+                    ? t('settings:dalton.deploymentCredentials.searchRouteDefaultPrimary')
+                    : routeStatus === 'selectable'
+                      ? t('settings:dalton.deploymentCredentials.searchRouteSelectable')
+                      : t('settings:dalton.deploymentCredentials.searchRouteStandby');
+
+                return (
+                  <div
+                    key={key}
+                    className="space-y-2 rounded-md border border-[var(--color-border-muted)] p-3"
+                    data-testid={`search-provider-row-${key}`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor={`${baseId}-${key}`}
+                        className="text-xs font-medium text-[var(--color-text-primary)]"
+                      >
+                        {isZh ? field.label_zh : field.label_en}
+                      </label>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <FieldStatusBadge field={field} testId={`field-status-${key}`} />
+                        <DaltonStatusBadge
+                          tone={routeTone}
+                          label={routeLabel}
+                          testId={`search-route-badge-${key}`}
+                        />
+                      </div>
+                    </div>
+
+                    {field.source === 'env' && (
+                      <EnvLockedHint testId={`env-locked-notice-${key}`} />
+                    )}
+
+                    {renderStaleDraftBanner(group)}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Input
+                        id={`${baseId}-${key}`}
+                        type="password"
+                        value={getDraftValue(key)}
+                        disabled={field.readonly || isProbing || saveMutation.isPending}
+                        onChange={(e) => setDraft(key, e.target.value)}
+                        placeholder={resolveFieldPlaceholder(field, {
+                          readonly: field.readonly,
+                          secret: true,
+                          emptyPlaceholder: t(
+                            'settings:dalton.deploymentCredentials.secretEmptyPlaceholder',
+                          ),
+                          t,
+                        })}
+                        autoComplete="new-password"
+                        className="flex-1 min-w-[200px]"
+                        data-testid={`input-${key}`}
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={
+                          field.readonly ||
+                          isGroupDraftStale(group) ||
+                          isProbing ||
+                          saveMutation.isPending ||
+                          !getDraftValue(key).trim()
+                        }
+                        onClick={() => handleSaveSingleSecret(key, group)}
+                        data-testid={`save-${key}-btn`}
+                      >
+                        {t('settings:dalton.deploymentCredentials.saveKey')}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={
+                          probingTarget !== null ||
+                          saveMutation.isPending ||
+                          (!field.configured && !getDraftValue(key).trim())
+                        }
+                        onClick={() => {
+                          void handleRunSingleKeyProbe(target);
+                        }}
+                        data-testid={`test-${key}-btn`}
+                        className="gap-1.5"
+                      >
+                        {isProbing ? (
+                          <Loader
+                            size={12}
+                            label={t('settings:dalton.deploymentCredentials.testing')}
+                          />
+                        ) : (
+                          <FlaskConical className="h-3.5 w-3.5" />
+                        )}
+                        <span>{t('settings:dalton.deploymentCredentials.testConnectivity')}</span>
+                      </Button>
+                      {field.source === 'saved' && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={
+                            isGroupDraftStale(group) || isProbing || saveMutation.isPending
+                          }
+                          onClick={() => handleClearSingleKey(key, group)}
+                          data-testid={`clear-${key}-btn`}
+                        >
+                          {t('settings:dalton.deploymentCredentials.clearKey')}
+                        </Button>
+                      )}
+                    </div>
+
+                    {probeRes && (
+                      <DaltonInlineNotice
+                        tone={formatProbeMessage(probeRes, t).tone}
+                        testId={`${target}-probe-result`}
+                      >
+                        {formatProbeMessage(probeRes, t).text}
+                      </DaltonInlineNotice>
+                    )}
+                    {probeErr && (
+                      <DaltonInlineNotice tone="error" testId={`${target}-probe-error`}>
+                        {probeErr}
+                      </DaltonInlineNotice>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {firecrawlField && (
+              <>
+                <hr className="border-[var(--color-border-muted)]" />
+                <FirecrawlKeyPoolField
+                  field={firecrawlField}
+                  revision={data.revision}
+                  snapshotSeq={snapshotSeq}
+                  poolSaveSuccessSeq={poolSaveSuccessSeq}
+                  busy={saveMutation.isPending}
+                  onSavePool={handleSaveFirecrawlPool}
+                  formatProbeVerdict={(res) => formatProbeMessage(res, t)}
+                  formatProbeError={(parsed) => formatProbeErrorMessage(parsed, t)}
+                />
+              </>
+            )}
+          </div>
+        </DaltonSettingsCard>
+      )}
+
+      {/* ── Batch 2 · Card C: Code Execution Sandbox & Cloud Provider Keys (`sandbox`) ── */}
+      {hasSandboxSection && (
+        <DaltonSettingsCard
+          id="deployment-credentials-sandbox"
+          testId="sandbox-card"
+          title={t('settings:dalton.deploymentCredentials.cardCTitle')}
+          description={t('settings:dalton.deploymentCredentials.cardCDesc')}
+        >
+          <div className="space-y-5">
+            <DaltonInlineNotice tone="info" testId="sandbox-provider-effect-notice">
+              {t('settings:dalton.deploymentCredentials.sandboxProviderEffectNotice')}
+            </DaltonInlineNotice>
+
+            {/* SANDBOX_PROVIDER */}
+            {sandboxProviderField && (
+              <div className="space-y-2.5" data-testid="sandbox-provider-section">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor={`${baseId}-sandbox-provider`}
+                    className="text-xs font-medium text-[var(--color-text-primary)]"
+                  >
+                    {isZh ? sandboxProviderField.label_zh : sandboxProviderField.label_en}
+                  </label>
+                  <DaltonStatusBadge
+                    tone={SOURCE_TONE[sandboxProviderField.source]}
+                    dot
+                    label={sourceBadgeLabel(sandboxProviderField.source, t)}
+                    testId="sandbox-provider-source-badge"
+                  />
+                </div>
+                {sandboxProviderField.source === 'env' && (
+                  <EnvLockedHint testId="sandbox-provider-env-locked-notice" />
+                )}
+                {renderStaleDraftBanner('sandbox_provider')}
+                <div className="flex flex-wrap items-center gap-2">
+                  <Select
+                    id={`${baseId}-sandbox-provider`}
+                    value={effectiveSandboxProvider}
+                    disabled={sandboxProviderField.readonly || saveMutation.isPending}
+                    onChange={(e) => setDraft(SANDBOX_PROVIDER_KEY, e.target.value)}
+                    className="w-56"
+                    data-testid="select-SANDBOX_PROVIDER"
+                  >
+                    <option value="docker">Docker</option>
+                    <option value="daytona">Daytona</option>
+                    <option value="e2b">E2B</option>
+                  </Select>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={
+                      sandboxProviderField.readonly ||
+                      isGroupDraftStale('sandbox_provider') ||
+                      saveMutation.isPending ||
+                      !(SANDBOX_PROVIDER_KEY in drafts)
+                    }
+                    onClick={() =>
+                      handleSaveSingleText(
+                        SANDBOX_PROVIDER_KEY,
+                        'sandbox_provider',
+                        sandboxProviderField,
+                      )
+                    }
+                    data-testid="save-SANDBOX_PROVIDER-btn"
+                  >
+                    {t('settings:dalton.deploymentCredentials.saveSetting')}
+                  </Button>
+                  {sandboxProviderField.source === 'saved' && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      disabled={
+                        isGroupDraftStale('sandbox_provider') || saveMutation.isPending
+                      }
+                      onClick={() =>
+                        handleClearSingleKey(SANDBOX_PROVIDER_KEY, 'sandbox_provider')
+                      }
+                      data-testid="clear-SANDBOX_PROVIDER-btn"
+                    >
+                      {t('settings:dalton.deploymentCredentials.restoreDefault')}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <hr className="border-[var(--color-border-muted)]" />
+
+            {/* Cloud provider API keys (DAYTONA_API_KEY, E2B_API_KEY) */}
+            <div className="space-y-4">
+              {CLOUD_SANDBOX_ITEMS.map(({ provider, key, target }) => {
+                const field = findField(fields, key);
+                if (!field) return null;
+                const isProbing = probingTarget === target;
+                const probeRes = getProbeResult(target);
+                const probeErr = getProbeError(target);
+                const clearBlocked = isCloudProviderRequired(provider);
+                const existingCount = data.existing_cloud_computer_counts?.[provider] ?? 0;
+
+                return (
+                  <div
+                    key={key}
+                    className="space-y-2 rounded-md border border-[var(--color-border-muted)] p-3"
+                    data-testid={`cloud-sandbox-row-${provider}`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor={`${baseId}-${key}`}
+                        className="text-xs font-medium text-[var(--color-text-primary)]"
+                      >
+                        {isZh ? field.label_zh : field.label_en}
+                      </label>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {existingCount > 0 && (
+                          <DaltonStatusBadge
+                            tone="neutral"
+                            label={t('settings:dalton.deploymentCredentials.cloudExistingCount', {
+                              count: existingCount,
+                            })}
+                            testId={`cloud-existing-count-${provider}`}
+                          />
+                        )}
+                        <FieldStatusBadge field={field} testId={`field-status-${key}`} />
+                      </div>
+                    </div>
+
+                    {field.source === 'env' && (
+                      <EnvLockedHint testId={`env-locked-notice-${key}`} />
+                    )}
+
+                    {renderStaleDraftBanner(provider)}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Input
+                        id={`${baseId}-${key}`}
+                        type="password"
+                        value={getDraftValue(key)}
+                        disabled={field.readonly || isProbing || saveMutation.isPending}
+                        onChange={(e) => setDraft(key, e.target.value)}
+                        placeholder={resolveFieldPlaceholder(field, {
+                          readonly: field.readonly,
+                          secret: true,
+                          emptyPlaceholder: t(
+                            'settings:dalton.deploymentCredentials.secretEmptyPlaceholder',
+                          ),
+                          t,
+                        })}
+                        autoComplete="new-password"
+                        className="flex-1 min-w-[200px]"
+                        data-testid={`input-${key}`}
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={
+                          field.readonly ||
+                          isGroupDraftStale(provider) ||
+                          isProbing ||
+                          saveMutation.isPending ||
+                          !getDraftValue(key).trim()
+                        }
+                        onClick={() => handleSaveCloudKey(provider, key)}
+                        data-testid={`save-${key}-btn`}
+                      >
+                        {t('settings:dalton.deploymentCredentials.saveKey')}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={
+                          probingTarget !== null ||
+                          saveMutation.isPending ||
+                          (!field.configured && !getDraftValue(key).trim())
+                        }
+                        onClick={() => {
+                          void handleRunSingleKeyProbe(target);
+                        }}
+                        data-testid={`test-${key}-btn`}
+                        className="gap-1.5"
+                      >
+                        {isProbing ? (
+                          <Loader
+                            size={12}
+                            label={t('settings:dalton.deploymentCredentials.testing')}
+                          />
+                        ) : (
+                          <FlaskConical className="h-3.5 w-3.5" />
+                        )}
+                        <span>{t('settings:dalton.deploymentCredentials.testConnectivity')}</span>
+                      </Button>
+                      {field.source === 'saved' && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={
+                            clearBlocked ||
+                            isGroupDraftStale(provider) ||
+                            isProbing ||
+                            saveMutation.isPending
+                          }
+                          onClick={() => handleClearCloudKey(provider, key)}
+                          data-testid={`clear-${key}-btn`}
+                        >
+                          {t('settings:dalton.deploymentCredentials.clearKey')}
+                        </Button>
+                      )}
+                    </div>
+
+                    {field.source === 'saved' && clearBlocked && (
+                      <p
+                        className="text-xs text-[var(--color-text-tertiary)]"
+                        data-testid={`cloud-clear-blocked-${provider}`}
+                      >
+                        {t('settings:dalton.deploymentCredentials.cloudClearBlockedHint')}
+                      </p>
+                    )}
+
+                    {probeRes && (
+                      <DaltonInlineNotice
+                        tone={formatProbeMessage(probeRes, t).tone}
+                        testId={`${target}-probe-result`}
+                      >
+                        {formatProbeMessage(probeRes, t).text}
+                      </DaltonInlineNotice>
+                    )}
+                    {probeErr && (
+                      <DaltonInlineNotice tone="error" testId={`${target}-probe-error`}>
+                        {probeErr}
+                      </DaltonInlineNotice>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </DaltonSettingsCard>
+      )}
+
+      {/* ── Batch 2 · Card D: Brand, Team Policies & Collaboration Toggles (`general_policy`) ── */}
+      {hasGeneralPolicySection && (
+        <DaltonSettingsCard
+          id="deployment-credentials-general-policy"
+          testId="general-policy-card"
+          title={t('settings:dalton.deploymentCredentials.cardDTitle')}
+          description={t('settings:dalton.deploymentCredentials.cardDDesc')}
+        >
+          <div className="space-y-5">
+            {/* Text settings */}
+            <div className="space-y-4">
+              {GENERAL_POLICY_TEXT_KEYS.map((key) => {
+                const field = findField(fields, key);
+                if (!field) return null;
+                const group = FIELD_TO_GROUP[key];
+                const hint = generalPolicyTextHint(key);
+                return (
+                  <div
+                    key={key}
+                    className="space-y-2"
+                    data-testid={`general-policy-field-${key}`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor={`${baseId}-${key}`}
+                        className="text-xs font-medium text-[var(--color-text-primary)]"
+                      >
+                        {isZh ? field.label_zh : field.label_en}
+                      </label>
+                      <DaltonStatusBadge
+                        tone={SOURCE_TONE[field.source]}
+                        dot
+                        label={sourceBadgeLabel(field.source, t)}
+                        testId={`source-badge-${key}`}
+                      />
+                    </div>
+                    {field.source === 'env' && (
+                      <EnvLockedHint testId={`env-locked-notice-${key}`} />
+                    )}
+                    {group && renderStaleDraftBanner(group)}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Input
+                        id={`${baseId}-${key}`}
+                        type="text"
+                        value={getTextOrCurrentValue(key, field)}
+                        disabled={field.readonly || saveMutation.isPending}
+                        onChange={(e) => setDraft(key, e.target.value)}
+                        placeholder={generalPolicyPlaceholder(key)}
+                        autoComplete="off"
+                        className="flex-1 min-w-[200px]"
+                        data-testid={`input-${key}`}
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={
+                          field.readonly ||
+                          (group ? isGroupDraftStale(group) : false) ||
+                          saveMutation.isPending ||
+                          !(key in drafts)
+                        }
+                        onClick={() => group && handleSaveSingleText(key, group, field)}
+                        data-testid={`save-${key}-btn`}
+                      >
+                        {t('settings:dalton.deploymentCredentials.saveSetting')}
+                      </Button>
+                      {field.source === 'saved' && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={
+                            (group ? isGroupDraftStale(group) : false) || saveMutation.isPending
+                          }
+                          onClick={() => group && handleClearSingleKey(key, group)}
+                          data-testid={`clear-${key}-btn`}
+                        >
+                          {t('settings:dalton.deploymentCredentials.restoreDefault')}
+                        </Button>
+                      )}
+                    </div>
+                    {hint && (
+                      <p
+                        className="text-xs text-[var(--color-text-tertiary)]"
+                        data-testid={`hint-${key}`}
+                      >
+                        {hint}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <hr className="border-[var(--color-border-muted)]" />
+
+            {/* Boolean / boolean_one policy toggles */}
+            <div className="divide-y divide-[var(--color-border-muted)]">
+              {GENERAL_POLICY_TOGGLE_KEYS.map((key) => {
+                const field = findField(fields, key);
+                if (!field) return null;
+                const label = isZh ? field.label_zh : field.label_en;
+                const checked = Boolean(field.effective_value);
+                const dispatchBlocked =
+                  key === DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY && !colleagueSharingReady;
+                const disabled = field.readonly || dispatchBlocked || saveMutation.isPending;
+
+                return (
+                  <div
+                    key={key}
+                    className="settings-row is-inline py-3 first:pt-0 last:pb-0"
+                    data-testid={`switch-row-${key}`}
+                  >
+                    <div className="settings-row-text">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="settings-row-label">{label}</span>
+                        <DaltonStatusBadge
+                          tone={SOURCE_TONE[field.source]}
+                          label={sourceBadgeLabel(field.source, t)}
+                          testId={`source-badge-${key}`}
+                        />
+                      </div>
+                      {field.source === 'env' && (
+                        <p className="settings-row-desc">
+                          {t('settings:dalton.deploymentCredentials.envLockedHint')}
+                        </p>
+                      )}
+                      {dispatchBlocked && (
+                        <p
+                          className="settings-row-desc"
+                          data-testid="colleague-dispatch-prerequisite-hint"
+                        >
+                          {t('settings:dalton.deploymentCredentials.colleagueDispatchPrereqHint')}
+                        </p>
+                      )}
+                    </div>
+                    <div className="settings-row-control flex items-center gap-2">
+                      {field.source === 'saved' && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={saveMutation.isPending}
+                          onClick={() => handleResetBoolean(field)}
+                          data-testid={`reset-switch-${key}`}
+                        >
+                          {t('settings:dalton.deploymentCredentials.restoreDefault')}
+                        </Button>
+                      )}
+                      <ToggleSwitch
+                        id={`${baseId}-sw-${key}`}
+                        checked={checked}
+                        disabled={disabled}
+                        ariaLabel={label}
+                        onChange={() => handleToggleBoolean(field, !checked)}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </DaltonSettingsCard>
+      )}
+
+      {/* ── Batch 2 · Card E: External Plugin Marketplace & Mobile Push (`extensions_push`) ── */}
+      {hasExtensionsPushSection && (
+        <DaltonSettingsCard
+          id="deployment-credentials-extensions-push"
+          testId="extensions-push-card"
+          title={t('settings:dalton.deploymentCredentials.cardETitle')}
+          description={t('settings:dalton.deploymentCredentials.cardEDesc')}
+        >
+          <div className="space-y-4">
+            {/* Collapsible group 1: plugin_marketplace */}
+            {(marketplaceUrlField || marketplaceTokenField) && (
+              <div
+                className="rounded-md border border-[var(--color-border-muted)]"
+                data-testid="plugin-marketplace-section"
+              >
+                <button
+                  type="button"
+                  onClick={() => setMarketplaceOpen((open) => !open)}
+                  aria-expanded={marketplaceOpen}
+                  data-testid="toggle-marketplace-section"
+                  className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left"
+                >
+                  <div className="flex items-center gap-2">
+                    {marketplaceOpen ? (
+                      <ChevronDown className="h-4 w-4 text-[var(--color-text-tertiary)]" />
+                    ) : (
+                      <ChevronRight className="h-4 w-4 text-[var(--color-text-tertiary)]" />
+                    )}
+                    <span className="text-xs font-medium text-[var(--color-text-primary)]">
+                      {t('settings:dalton.deploymentCredentials.marketplaceGroupTitle')}
+                    </span>
+                  </div>
+                  <DaltonStatusBadge
+                    tone={SOURCE_TONE[marketplaceSource]}
+                    dot
+                    label={sourceBadgeLabel(
+                      marketplaceSource,
+                      t,
+                      marketplaceLockedEnvKey,
+                      PLUGIN_MARKETPLACE_URL_KEY,
+                    )}
+                    testId="plugin-marketplace-source-badge"
+                  />
+                </button>
+
+                {marketplaceOpen && (
+                  <div
+                    className="space-y-3 border-t border-[var(--color-border-muted)] p-3"
+                    data-testid="plugin-marketplace-body"
+                  >
+                    <p className="text-xs text-[var(--color-text-tertiary)]">
+                      {t('settings:dalton.deploymentCredentials.marketplacePureHttpsHint')}
+                    </p>
+
+                    {marketplaceSource === 'env' && (
+                      <EnvLockedHint
+                        envKey={marketplaceLockedEnvKey}
+                        testId="plugin-marketplace-env-locked-notice"
+                      />
+                    )}
+
+                    {marketplaceUrlField?.value_error && (
+                      <DaltonInlineNotice tone="warning" testId="marketplace-value-error-notice">
+                        {t('settings:dalton.deploymentCredentials.errMarketplaceInvalidUrl')}
+                      </DaltonInlineNotice>
+                    )}
+
+                    {renderStaleDraftBanner('plugin_marketplace')}
+
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <label
+                            htmlFor={`${baseId}-mp-url`}
+                            className="text-xs font-medium text-[var(--color-text-secondary)]"
+                          >
+                            {isZh
+                              ? (marketplaceUrlField?.label_zh ?? '外部插件市场目录地址')
+                              : (marketplaceUrlField?.label_en ?? 'Plugin Marketplace Catalog URL')}
+                          </label>
+                          <FieldStatusBadge
+                            field={marketplaceUrlField}
+                            testId={`field-status-${PLUGIN_MARKETPLACE_URL_KEY}`}
+                          />
+                        </div>
+                        <Input
+                          id={`${baseId}-mp-url`}
+                          type="url"
+                          value={getTextOrCurrentValue(
+                            PLUGIN_MARKETPLACE_URL_KEY,
+                            marketplaceUrlField,
+                          )}
+                          disabled={
+                            marketplaceReadonly ||
+                            probingTarget === 'plugin_marketplace' ||
+                            saveMutation.isPending
+                          }
+                          onChange={(e) => setDraft(PLUGIN_MARKETPLACE_URL_KEY, e.target.value)}
+                          placeholder="https://github.com/org/plugins"
+                          autoComplete="off"
+                          data-testid="input-PLUGIN_MARKETPLACE_URL"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <label
+                            htmlFor={`${baseId}-mp-token`}
+                            className="text-xs font-medium text-[var(--color-text-secondary)]"
+                          >
+                            {isZh
+                              ? (marketplaceTokenField?.label_zh ?? '私有插件市场只读令牌')
+                              : (marketplaceTokenField?.label_en ??
+                                'Plugin Marketplace Read-Only Token')}
+                          </label>
+                          <FieldStatusBadge
+                            field={marketplaceTokenField}
+                            testId={`field-status-${PLUGIN_MARKETPLACE_TOKEN_KEY}`}
+                          />
+                        </div>
+                        <Input
+                          id={`${baseId}-mp-token`}
+                          type="password"
+                          value={getDraftValue(PLUGIN_MARKETPLACE_TOKEN_KEY)}
+                          disabled={
+                            marketplaceReadonly ||
+                            marketplaceClearTokenOnRebind ||
+                            probingTarget === 'plugin_marketplace' ||
+                            saveMutation.isPending
+                          }
+                          onChange={(e) => setDraft(PLUGIN_MARKETPLACE_TOKEN_KEY, e.target.value)}
+                          placeholder={resolveFieldPlaceholder(marketplaceTokenField, {
+                            readonly: marketplaceReadonly,
+                            secret: true,
+                            emptyPlaceholder: t(
+                              'settings:dalton.deploymentCredentials.secretEmptyPlaceholder',
+                            ),
+                            t,
+                          })}
+                          autoComplete="new-password"
+                          data-testid="input-PLUGIN_MARKETPLACE_TOKEN"
+                        />
+                      </div>
+                    </div>
+
+                    {marketplaceUrlChangedWithSavedToken && (
+                      <DaltonInlineNotice
+                        tone="warning"
+                        testId="marketplace-url-change-token-notice"
+                      >
+                        <div className="space-y-2">
+                          <div>
+                            {t('settings:dalton.deploymentCredentials.marketplaceUrlChangeNotice')}
+                          </div>
+                          <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={marketplaceClearTokenOnRebind}
+                              onChange={(e) =>
+                                setMarketplaceClearTokenOnRebind(e.target.checked)
+                              }
+                              data-testid="marketplace-clear-token-checkbox"
+                            />
+                            <span>
+                              {t(
+                                'settings:dalton.deploymentCredentials.marketplaceClearTokenOption',
+                              )}
+                            </span>
+                          </label>
+                        </div>
+                      </DaltonInlineNotice>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={
+                          marketplaceReadonly ||
+                          isGroupDraftStale('plugin_marketplace') ||
+                          probingTarget === 'plugin_marketplace' ||
+                          saveMutation.isPending ||
+                          (!(PLUGIN_MARKETPLACE_URL_KEY in drafts) &&
+                            !marketplaceTokenDraft &&
+                            !marketplaceClearTokenOnRebind)
+                        }
+                        onClick={handleSaveMarketplace}
+                        data-testid="save-plugin-marketplace-btn"
+                      >
+                        {t('settings:dalton.deploymentCredentials.saveGroup')}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={
+                          probingTarget !== null ||
+                          saveMutation.isPending ||
+                          (!marketplaceUrlField?.configured && !currentMarketplaceUrl)
+                        }
+                        onClick={() => {
+                          void handleProbeMarketplace();
+                        }}
+                        data-testid="test-plugin-marketplace-btn"
+                        className="gap-1.5"
+                      >
+                        {probingTarget === 'plugin_marketplace' ? (
+                          <Loader
+                            size={12}
+                            label={t('settings:dalton.deploymentCredentials.testing')}
+                          />
+                        ) : (
+                          <FlaskConical className="h-3.5 w-3.5" />
+                        )}
+                        <span>{t('settings:dalton.deploymentCredentials.testConnectivity')}</span>
+                      </Button>
+                      {marketplaceSource === 'saved' && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={
+                            isGroupDraftStale('plugin_marketplace') ||
+                            probingTarget === 'plugin_marketplace' ||
+                            saveMutation.isPending
+                          }
+                          onClick={handleClearMarketplace}
+                          data-testid="clear-plugin-marketplace-btn"
+                        >
+                          {t('settings:dalton.deploymentCredentials.clearGroup')}
+                        </Button>
+                      )}
+                    </div>
+
+                    {marketplaceProbe && (
+                      <DaltonInlineNotice
+                        tone={formatProbeMessage(marketplaceProbe, t).tone}
+                        testId="plugin-marketplace-probe-result"
+                      >
+                        {formatProbeMessage(marketplaceProbe, t).text}
+                      </DaltonInlineNotice>
+                    )}
+                    {marketplaceProbeError && (
+                      <DaltonInlineNotice tone="error" testId="plugin-marketplace-probe-error">
+                        {marketplaceProbeError}
+                      </DaltonInlineNotice>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Collapsible group 2: apns (collapsed by default per §5.2.1) */}
+            {(apnsKeyIdField || apnsTeamIdField || apnsPrivateKeyField || apnsBundleIdsField) && (
+              <div
+                className="rounded-md border border-[var(--color-border-muted)]"
+                data-testid="apns-section"
+              >
+                <button
+                  type="button"
+                  onClick={() =>
+                    setApnsOpen((open) => {
+                      if (open) setApnsPrivateKeyRevealed(false);
+                      return !open;
+                    })
+                  }
+                  aria-expanded={apnsOpen}
+                  data-testid="toggle-apns-section"
+                  className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left"
+                >
+                  <div className="flex items-center gap-2">
+                    {apnsOpen ? (
+                      <ChevronDown className="h-4 w-4 text-[var(--color-text-tertiary)]" />
+                    ) : (
+                      <ChevronRight className="h-4 w-4 text-[var(--color-text-tertiary)]" />
+                    )}
+                    <span className="text-xs font-medium text-[var(--color-text-primary)]">
+                      {t('settings:dalton.deploymentCredentials.apnsGroupTitle')}
+                    </span>
+                  </div>
+                  <DaltonStatusBadge
+                    tone={SOURCE_TONE[apnsSource]}
+                    dot
+                    label={sourceBadgeLabel(apnsSource, t, apnsLockedEnvKey)}
+                    testId="apns-source-badge"
+                  />
+                </button>
+
+                {apnsOpen && (
+                  <div
+                    className="space-y-3 border-t border-[var(--color-border-muted)] p-3"
+                    data-testid="apns-section-body"
+                  >
+                    <p className="text-xs text-[var(--color-text-tertiary)]">
+                      {t('settings:dalton.deploymentCredentials.apnsGroupDesc')}
+                    </p>
+
+                    {apnsSource === 'env' && (
+                      <EnvLockedHint
+                        envKey={apnsLockedEnvKey}
+                        testId="apns-env-locked-notice"
+                      />
+                    )}
+
+                    {renderStaleDraftBanner('apns')}
+
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <label
+                            htmlFor={`${baseId}-apns-key-id`}
+                            className="text-xs font-medium text-[var(--color-text-secondary)]"
+                          >
+                            {isZh
+                              ? (apnsKeyIdField?.label_zh ?? 'APNs 密钥标识（Key ID）')
+                              : (apnsKeyIdField?.label_en ?? 'APNs Key ID')}
+                          </label>
+                          <FieldStatusBadge
+                            field={apnsKeyIdField}
+                            testId={`field-status-${APNS_KEY_ID_KEY}`}
+                          />
+                        </div>
+                        <Input
+                          id={`${baseId}-apns-key-id`}
+                          type="text"
+                          value={getTextOrCurrentValue(APNS_KEY_ID_KEY, apnsKeyIdField)}
+                          disabled={apnsReadonly || saveMutation.isPending}
+                          onChange={(e) => setDraft(APNS_KEY_ID_KEY, e.target.value)}
+                          placeholder="AB12CD34EF"
+                          autoComplete="off"
+                          data-testid="input-APNS_KEY_ID"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <label
+                            htmlFor={`${baseId}-apns-team-id`}
+                            className="text-xs font-medium text-[var(--color-text-secondary)]"
+                          >
+                            {isZh
+                              ? (apnsTeamIdField?.label_zh ?? 'Apple 开发者团队 ID（Team ID）')
+                              : (apnsTeamIdField?.label_en ?? 'Apple Team ID')}
+                          </label>
+                          <FieldStatusBadge
+                            field={apnsTeamIdField}
+                            testId={`field-status-${APNS_TEAM_ID_KEY}`}
+                          />
+                        </div>
+                        <Input
+                          id={`${baseId}-apns-team-id`}
+                          type="text"
+                          value={getTextOrCurrentValue(APNS_TEAM_ID_KEY, apnsTeamIdField)}
+                          disabled={apnsReadonly || saveMutation.isPending}
+                          onChange={(e) => setDraft(APNS_TEAM_ID_KEY, e.target.value)}
+                          placeholder="9876543210"
+                          autoComplete="off"
+                          data-testid="input-APNS_TEAM_ID"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <label
+                          htmlFor={`${baseId}-apns-private-key`}
+                          className="text-xs font-medium text-[var(--color-text-secondary)]"
+                        >
+                          {isZh
+                            ? (apnsPrivateKeyField?.label_zh ?? 'APNs .p8 私钥（PEM）')
+                            : (apnsPrivateKeyField?.label_en ?? 'APNs .p8 Private Key (PEM)')}
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          {!apnsReadonly && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              disabled={saveMutation.isPending}
+                              onClick={() => setApnsPrivateKeyRevealed((v) => !v)}
+                              aria-pressed={apnsPrivateKeyRevealed}
+                              aria-label={
+                                apnsPrivateKeyRevealed
+                                  ? t('settings:dalton.deploymentCredentials.hideSecret')
+                                  : t('settings:dalton.deploymentCredentials.showSecret')
+                              }
+                              data-testid="toggle-apns-private-key-visibility"
+                              className="h-6 gap-1 px-1.5 text-xs text-[var(--color-text-tertiary)]"
+                            >
+                              {apnsPrivateKeyRevealed ? (
+                                <EyeOff className="h-3.5 w-3.5" />
+                              ) : (
+                                <Eye className="h-3.5 w-3.5" />
+                              )}
+                              <span>
+                                {apnsPrivateKeyRevealed
+                                  ? t('settings:dalton.deploymentCredentials.hideSecret')
+                                  : t('settings:dalton.deploymentCredentials.showSecret')}
+                              </span>
+                            </Button>
+                          )}
+                          <FieldStatusBadge
+                            field={apnsPrivateKeyField}
+                            testId={`field-status-${APNS_PRIVATE_KEY_KEY}`}
+                          />
+                        </div>
+                      </div>
+                      <Textarea
+                        id={`${baseId}-apns-private-key`}
+                        rows={4}
+                        value={getDraftValue(APNS_PRIVATE_KEY_KEY)}
+                        disabled={apnsReadonly || saveMutation.isPending}
+                        onChange={(e) => setDraft(APNS_PRIVATE_KEY_KEY, e.target.value)}
+                        placeholder={resolveFieldPlaceholder(apnsPrivateKeyField, {
+                          readonly: apnsReadonly,
+                          secret: true,
+                          emptyPlaceholder:
+                            '-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----',
+                          t,
+                        })}
+                        autoComplete="off"
+                        spellCheck={false}
+                        style={apnsPrivateKeyRevealed ? undefined : MASKED_TEXTAREA_STYLE}
+                        data-masked={apnsPrivateKeyRevealed ? 'false' : 'true'}
+                        className="font-mono text-xs"
+                        data-testid="input-APNS_PRIVATE_KEY"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <label
+                          htmlFor={`${baseId}-apns-bundle-ids`}
+                          className="text-xs font-medium text-[var(--color-text-secondary)]"
+                        >
+                          {isZh
+                            ? (apnsBundleIdsField?.label_zh ?? '允许推送的客户端 Bundle ID 列表')
+                            : (apnsBundleIdsField?.label_en ?? 'Allowed APNs Bundle IDs')}
+                        </label>
+                        <FieldStatusBadge
+                          field={apnsBundleIdsField}
+                          testId={`field-status-${APNS_BUNDLE_IDS_KEY}`}
+                        />
+                      </div>
+                      <Input
+                        id={`${baseId}-apns-bundle-ids`}
+                        type="text"
+                        value={getTextOrCurrentValue(APNS_BUNDLE_IDS_KEY, apnsBundleIdsField)}
+                        disabled={apnsReadonly || saveMutation.isPending}
+                        onChange={(e) => setDraft(APNS_BUNDLE_IDS_KEY, e.target.value)}
+                        placeholder="com.example.app"
+                        autoComplete="off"
+                        data-testid="input-APNS_BUNDLE_IDS"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={
+                          apnsReadonly || isGroupDraftStale('apns') || saveMutation.isPending
+                        }
+                        onClick={handleSaveApns}
+                        data-testid="save-apns-btn"
+                      >
+                        {t('settings:dalton.deploymentCredentials.saveGroup')}
+                      </Button>
+                      {apnsSource === 'saved' && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={isGroupDraftStale('apns') || saveMutation.isPending}
+                          onClick={handleClearApns}
+                          data-testid="clear-apns-btn"
+                        >
+                          {t('settings:dalton.deploymentCredentials.clearGroup')}
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </DaltonSettingsCard>
+      )}
+
+      {/* Confirmation Dialog 1: Cloud sandbox key rotation with existing cloud computers */}
+      <Dialog
+        open={pendingCloudRotation !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingCloudRotation(null);
+        }}
+      >
+        <DialogContent variant="centered" data-testid="cloud-key-rotation-dialog">
+          <DialogHeader>
+            <DialogTitle>
+              {t('settings:dalton.deploymentCredentials.cloudRotationDialogTitle')}
+            </DialogTitle>
+            <DialogDescription>
+              {t('settings:dalton.deploymentCredentials.cloudRotationDialogDesc', {
+                count: pendingCloudRotation?.count ?? 0,
+              })}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setPendingCloudRotation(null)}
+              data-testid="cancel-cloud-rotation-btn"
+            >
+              {t('common.cancel')}
+            </Button>
+            <Button
+              type="button"
+              disabled={saveMutation.isPending}
+              onClick={() => {
+                if (!pendingCloudRotation) return;
+                const { payload } = pendingCloudRotation;
+                setPendingCloudRotation(null);
+                saveMutation.mutate(payload);
+              }}
+              data-testid="confirm-cloud-rotation-btn"
+            >
+              {t('settings:dalton.deploymentCredentials.cloudRotationConfirmBtn')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Confirmation Dialog 2: Plugin marketplace URL change with existing private token */}
+      <Dialog
+        open={pendingMarketplaceRebind !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingMarketplaceRebind(null);
+        }}
+      >
+        <DialogContent variant="centered" data-testid="marketplace-rebind-dialog">
+          <DialogHeader>
+            <DialogTitle>
+              {t('settings:dalton.deploymentCredentials.marketplaceRebindDialogTitle')}
+            </DialogTitle>
+            <DialogDescription>
+              {pendingMarketplaceRebind?.clearingToken
+                ? t('settings:dalton.deploymentCredentials.marketplaceRebindClearDesc', {
+                    url: pendingMarketplaceRebind.targetUrl,
+                  })
+                : t('settings:dalton.deploymentCredentials.marketplaceRebindDesc', {
+                    url: pendingMarketplaceRebind?.targetUrl ?? '',
+                  })}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setPendingMarketplaceRebind(null)}
+              data-testid="cancel-marketplace-rebind-btn"
+            >
+              {t('common.cancel')}
+            </Button>
+            <Button
+              type="button"
+              disabled={saveMutation.isPending || probingTarget === 'plugin_marketplace'}
+              onClick={() => {
+                if (!pendingMarketplaceRebind) return;
+                const action = pendingMarketplaceRebind;
+                setPendingMarketplaceRebind(null);
+                if (action.mode === 'save' && action.payload) {
+                  saveMutation.mutate(action.payload);
+                } else if (action.mode === 'probe' && action.probeValues) {
+                  void executeProbe('plugin_marketplace', action.probeValues, {
+                    expectedRevision: action.expectedRevision,
+                    confirmUrlRebind: true,
+                  });
+                }
+              }}
+              data-testid="confirm-marketplace-rebind-btn"
+            >
+              {t('settings:dalton.deploymentCredentials.marketplaceRebindConfirmBtn')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

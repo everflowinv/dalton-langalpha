@@ -229,6 +229,11 @@ def _read(loaded: Mapping[str, Any], body: str, plan: AgentPlan) -> None:
     tools, servers = _tools(loaded.get("tools"), plan)
     if tools is not None:
         fields["tools"] = tools
+    # DALTON-HOOK(toolless-reviewer): recognize explicit toolless: true flag so
+    # zero-tool bundled reviewers compile with tools == [] without warning.
+    if loaded.get("toolless") is True:
+        fields["toolless"] = True
+        fields["tools"] = []
     model = _model(loaded.get("model"), plan)
     if model is not None:
         fields["model"] = model
@@ -266,7 +271,7 @@ def _read(loaded: Mapping[str, Any], body: str, plan: AgentPlan) -> None:
         fields["preferred_connectors"] = list(dict.fromkeys([*fields.get("preferred_connectors", []), *servers]))
     plan.fields = fields
 
-    ignored = [str(k) for k in loaded if k not in (*_VALUE_KEYS, *_QUIET_KEYS, "description", "tools", "model", "skills")]
+    ignored = [str(k) for k in loaded if k not in (*_VALUE_KEYS, *_QUIET_KEYS, "description", "tools", "toolless", "model", "skills")]  # DALTON-HOOK(toolless-reviewer)
     if ignored:
         plan.diagnostics.append(_diag(
             plan.name, "keys_ignored",

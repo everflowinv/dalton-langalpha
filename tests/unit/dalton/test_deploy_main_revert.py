@@ -157,6 +157,8 @@ apply_backend() {{ echo "apply_backend" >> "{trace_log}"; return 0; }}
 apply_crawler() {{ echo "apply_crawler" >> "{trace_log}"; return 0; }}
 recreate_edge() {{ echo "recreate_edge" >> "{trace_log}"; return 0; }}
 wait_backend_health() {{ echo "wait_backend_health" >> "{trace_log}"; return 0; }}
+wait_bridge_health() {{ echo "wait_bridge_health" >> "{trace_log}"; return 0; }}
+wait_research_host_health() {{ echo "wait_research_host_health" >> "{trace_log}"; return 0; }}
 wait_crawler_health() {{ echo "wait_crawler_health" >> "{trace_log}"; return 0; }}
 wait_edge_ready() {{ echo "wait_edge_ready" >> "{trace_log}"; return 0; }}
 run_public_edge_check() {{ echo "run_public_edge_check" >> "{trace_log}"; return 0; }}
@@ -353,6 +355,11 @@ exit 0
 """
     )
     (seed / "scripts/dalton/check_public_edge.sh").write_text("#!/bin/bash\necho 'edge ok'\nexit 0\n")
+    (seed / "scripts/dalton/research_runtime").mkdir(parents=True, exist_ok=True)
+    (seed / "scripts/dalton/research_runtime/.keep").write_text("")
+    (seed / "scripts/dalton/researchdata_bridge.py").write_text(
+        "import sys\nif '--self-test' in sys.argv:\n    print('researchdata-bridge self-test ok')\n    sys.exit(0)\n"
+    )
     subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
     subprocess.run(["git", "-C", str(seed), "commit", "-q", "-m", "v1"], check=True)
     subprocess.run(["git", "-C", str(seed), "branch", "-M", "dalton/main"], check=True)
@@ -360,6 +367,8 @@ exit 0
 
     repo = tmp_path / "repo"
     subprocess.run(["git", "clone", "-q", "-b", "dalton/main", str(origin), str(repo)], check=True)
+    (repo / ".venv/bin").mkdir(parents=True, exist_ok=True)
+    (repo / ".venv/bin/python").symlink_to(_REPO_ROOT / ".venv/bin/python")
     subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
 
@@ -769,9 +778,17 @@ exit 0
 
     trace_lines = trace.read_text().splitlines()
     backend_logs_idx = trace_lines.index("docker:logs --timestamps dalton-langalpha-backend-1")
-    backend_up_idx = trace_lines.index("docker:compose up -d --no-deps backend")
+    backend_up_idx = next(
+        i
+        for i, line in enumerate(trace_lines)
+        if "-f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps backend" in line
+    )
     crawler_logs_idx = trace_lines.index("docker:logs --timestamps dalton-langalpha-crawler-1")
-    crawler_up_idx = trace_lines.index("docker:compose up -d --no-deps --no-build crawler")
+    crawler_up_idx = next(
+        i
+        for i, line in enumerate(trace_lines)
+        if "-f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps --no-build crawler" in line
+    )
     assert backend_logs_idx < backend_up_idx
     assert crawler_logs_idx < crawler_up_idx
 
@@ -940,6 +957,11 @@ exit 0
 """
     )
     (seed / "scripts/dalton/check_public_edge.sh").write_text("#!/bin/bash\necho 'edge ok'\nexit 0\n")
+    (seed / "scripts/dalton/research_runtime").mkdir(parents=True, exist_ok=True)
+    (seed / "scripts/dalton/research_runtime/.keep").write_text("")
+    (seed / "scripts/dalton/researchdata_bridge.py").write_text(
+        "import sys\nif '--self-test' in sys.argv:\n    print('researchdata-bridge self-test ok')\n    sys.exit(0)\n"
+    )
     subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
     subprocess.run(["git", "-C", str(seed), "commit", "-q", "-m", "v1"], check=True)
     subprocess.run(["git", "-C", str(seed), "branch", "-M", "dalton/main"], check=True)
@@ -947,6 +969,8 @@ exit 0
 
     repo = tmp_path / "repo"
     subprocess.run(["git", "clone", "-q", "-b", "dalton/main", str(origin), str(repo)], check=True)
+    (repo / ".venv/bin").mkdir(parents=True, exist_ok=True)
+    (repo / ".venv/bin/python").symlink_to(_REPO_ROOT / ".venv/bin/python")
 
     fake_bin, _ = _make_fake_docker(tmp_path, dalton_out="", upstream_out="", dalton_rc=1, upstream_rc=1)
     backup_log = tmp_path / "pg-backup.log"
@@ -1069,6 +1093,11 @@ exit 0
 """
     )
     (seed / "scripts/dalton/check_public_edge.sh").write_text("#!/bin/bash\necho 'edge fail'\nexit 1\n")
+    (seed / "scripts/dalton/research_runtime").mkdir(parents=True, exist_ok=True)
+    (seed / "scripts/dalton/research_runtime/.keep").write_text("")
+    (seed / "scripts/dalton/researchdata_bridge.py").write_text(
+        "import sys\nif '--self-test' in sys.argv:\n    print('researchdata-bridge self-test ok')\n    sys.exit(0)\n"
+    )
     subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
     subprocess.run(["git", "-C", str(seed), "commit", "-q", "-m", "v1 base d046"], check=True)
     subprocess.run(["git", "-C", str(seed), "branch", "-M", "dalton/main"], check=True)
@@ -1085,6 +1114,8 @@ exit 0
 
     repo = tmp_path / "repo"
     subprocess.run(["git", "clone", "-q", "-b", "dalton/main", str(origin), str(repo)], check=True)
+    (repo / ".venv/bin").mkdir(parents=True, exist_ok=True)
+    (repo / ".venv/bin/python").symlink_to(_REPO_ROOT / ".venv/bin/python")
     subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
     assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == v2_with_d047

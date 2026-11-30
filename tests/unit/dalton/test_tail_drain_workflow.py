@@ -400,8 +400,7 @@ async def test_a_writer_past_its_own_deadline_discards_naming_the_basis(monkeypa
     """Fail-closed kept: a workflow writer past its own stop_at deadline that
     refuses to unwind when stopped raises TimeoutError naming run_id."""
     monkeypatch.setattr(tail_drain, "TAIL_DRAIN_SLACK_S", 0.01)
-    monkeypatch.setattr(tail_drain, "CANCEL_UNWIND_TIMEOUT", 0.02)
-    monkeypatch.setattr(tail_drain, "SUBAGENT_CLOSE_TIMEOUT_S", 0.0)
+    monkeypatch.setattr(tail_drain, "STOP_UNWIND_S", 0.02)
 
     async def _stubborn() -> None:
         try:
@@ -441,13 +440,12 @@ async def test_a_writer_past_its_own_deadline_discards_naming_the_basis(monkeypa
 @pytest.mark.asyncio
 async def test_a_persistently_unreadable_workflow_ledger_fails_closed_at_a_fixed_deadline(monkeypatch):
     """When a writer has no stop_at of its own, drain_tail_writers anchors its
-    fallback deadline at the drain's start (_longest_writer_clock) and never
+    fallback deadline at the drain's start (longest_writer_clock) and never
     recomputes it on later loop iterations — so a stubborn writer still fails
     closed at the fixed anchor."""
     monkeypatch.setattr(tail_drain, "TAIL_DRAIN_SLACK_S", 0.01)
-    monkeypatch.setattr(tail_drain, "CANCEL_UNWIND_TIMEOUT", 0.02)
-    monkeypatch.setattr(tail_drain, "SUBAGENT_CLOSE_TIMEOUT_S", 0.0)
-    monkeypatch.setattr(tail_drain, "_longest_writer_clock", lambda: 0.05)
+    monkeypatch.setattr(tail_drain, "STOP_UNWIND_S", 0.02)
+    monkeypatch.setattr(tail_drain, "longest_writer_clock", lambda: 0.05)
 
     async def _stubborn() -> None:
         try:
@@ -563,8 +561,7 @@ async def test_subagent_timed_out_after_slot_queue_marks_timed_out_not_cancelled
         lambda: SimpleNamespace(run_timeout=0.05),
     )
     monkeypatch.setattr(tail_drain, "TAIL_DRAIN_SLACK_S", 0.0)
-    monkeypatch.setattr(tail_drain, "CANCEL_UNWIND_TIMEOUT", 0.2)
-    monkeypatch.setattr(tail_drain, "SUBAGENT_CLOSE_TIMEOUT_S", 0.0)
+    monkeypatch.setattr(tail_drain, "STOP_UNWIND_S", 0.2)
 
     class _Ledger:
         def __init__(self) -> None:

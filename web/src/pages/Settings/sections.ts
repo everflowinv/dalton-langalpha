@@ -39,6 +39,7 @@ import { canShowDaltonInviteAdminCard } from './panels/dalton/DaltonInvitesCard'
 import { canShowDaltonFeishuScopesCard } from './panels/dalton/FeishuReadScopesCard';
 import { canShowDaltonWeixinBindCard } from './panels/dalton/weixinVisibility'; // DALTON-HOOK(weixin-multi-account)
 import { buildDeploymentCredentialsSearchKeywords } from './panels/dalton/deploymentCredentialsVisibility'; // DALTON-HOOK(deployment-credentials)
+import { readPortalPage } from '@/components/AccountPortal/portalPaths';
 
 /** Discord channels card & search visibility: requires verified admin tier and channel_discord capability. */
 export function canShowDaltonDiscordChannelsCard(
@@ -82,6 +83,10 @@ export interface SectionMeta {
   capability?: CapabilityRequirement;
   /** What a hosted server's operator decides, so only a self-hosted build shows it. */
   selfHostedOnly?: boolean;
+  /** Only a way out to the account portal: the portal page (a path in the
+   *  portal) that takes its place once the portal has listed its own pages,
+   *  which then open inside Settings. */
+  portalPage?: string;
 }
 
 // DALTON-HOOK(settings-reorg): Personal vs Team Management groups & minTier section metadata
@@ -101,7 +106,8 @@ export const SECTIONS = {
   model: { labelKey: 'settings:section.model', descKey: 'settings:sectionDesc.model', icon: Cpu },
   server: { labelKey: 'settings:section.server', descKey: 'settings:definition.server', icon: ServerCog, selfHostedOnly: true },
   budget: { labelKey: 'settings:section.budget', descKey: 'settings:sectionDesc.budget', icon: Wallet },
-  integrations: { labelKey: 'settings:section.integrations', descKey: 'settings:sectionDesc.integrations', icon: Plug },
+  // DALTON-HOOK(personal-integrations): non-platform Dalton builds render native Integrations; hosted platform portal replaces it when listed
+  integrations: { labelKey: 'settings:section.integrations', descKey: 'settings:sectionDesc.integrations', icon: Plug, portalPage: '/integrations' },
   // DALTON-HOOK(watchlist): Personal tier monitoring policies are always available in Coverage section (Everflow & Core)
   coverage: { labelKey: 'settings:section.coverage', descKey: 'settings:sectionDesc.coverage', icon: Layers },
   // Team Management settings
@@ -116,6 +122,13 @@ export const SECTIONS = {
 } satisfies Record<string, SectionMeta>;
 
 export type Section = keyof typeof SECTIONS;
+
+/** The portal page that replaces the section once the portal has listed its
+ *  pages, for a section that is only a way out to the portal. */
+export function portalPageFor(section: Section): string | undefined {
+  const meta: SectionMeta = SECTIONS[section];
+  return meta.portalPage;
+}
 
 /** Whether `callerTier` satisfies `minTier`. Fails closed on null/undefined/error. */
 export function tierSatisfies(
@@ -180,10 +193,23 @@ export function sectionShown(
   return true;
 }
 
-export const GROUPS: readonly { labelKey: string; sections: readonly Section[] }[] = [
+/** Whether the section is offered in Settings' rail, its search and the
+ *  command palette: not one the portal's pages replace once they are listed. */
+export function sectionOffered(
+  section: Section,
+  portalListed: boolean,
+  ctx?: DaltonSettingVisibilityContext | null,
+): boolean {
+  return sectionShown(section, ctx) && !(portalListed && portalPageFor(section) !== undefined);
+}
+
+/** The rail's groups. `portalAfter` is where the account portal's pages for
+ *  the account itself join the group, and the portal's other groups follow it. */
+export const GROUPS: readonly { labelKey: string; sections: readonly Section[]; portalAfter?: Section }[] = [
   {
     labelKey: 'settings:group.personal',
     sections: ['account', 'preferences', 'general', 'chat', 'computers', 'model', 'server', 'budget', 'integrations', 'coverage'],
+    portalAfter: 'preferences',
   },
   {
     labelKey: 'settings:group.team',
@@ -349,7 +375,7 @@ export const SETTINGS = {
   daltonDiscordChannels: { section: 'teamChannels', anchor: 'dalton-discord-channels', labelKey: 'settings:dalton.discordChannelsLabel', descKey: 'settings:dalton.discordChannelsDesc', keywords: 'Discord 频道 团队频道 群报告 频道绑定 discord channels', capability: 'channel_discord', visibleWhen: canShowDaltonDiscordChannelsCard },
   daltonSystemJobs: { section: 'teamChannels', anchor: 'dalton-system-jobs', labelKey: 'settings:dalton.systemJobsLabel', descKey: 'settings:dalton.systemJobsDesc', keywords: '自动巡检 团队公共任务 知识库同步 研报增量扫描 公司近况巡检 system jobs cron', capability: 'data_jobs' },
   // DALTON-HOOK(deployment-credentials): register neutral base keywords; channel tokens appended dynamically by capability
-  daltonDeploymentCredentials: { section: 'deploymentCredentials', anchor: 'dalton-deployment-credentials', labelKey: 'settings:dalton.deploymentCredentialsLabel', descKey: 'settings:dalton.deploymentCredentialsDesc', keywords: '集成凭据 部署凭据 OAuth Google 日历 邮箱 搜索 数据源 SEC FMP integration credentials calendar email' },
+  daltonDeploymentCredentials: { section: 'deploymentCredentials', anchor: 'dalton-deployment-credentials', labelKey: 'settings:dalton.deploymentCredentialsLabel', descKey: 'settings:dalton.deploymentCredentialsDesc', keywords: '集成凭据 部署凭据 OAuth Google 日历 邮箱 搜索 数据源 SEC FMP Tavily Serper Exa Bocha Parallel Firecrawl 沙箱 Daytona E2B 品牌 时区 插件市场 APNs integration credentials calendar email search sandbox marketplace timezone brand' },
 
   tradingPermission: { section: 'trading', anchor: TRADING_PERMISSION_ANCHOR, labelKey: 'settings:tradingPermission.title', descKey: 'settings:tradingPermission.desc' },
   experiments: { section: 'experiments', anchor: 'experiments', labelKey: 'settings:experiments', descKey: 'settings:experimentsIntro' },
@@ -557,4 +583,27 @@ export function readSection(
       (s): s is Section => Boolean(s && sectionShown(s, ctx)),
     ) ?? 'account'
   );
+}
+
+/**
+ * What Settings shows, read from its address once: a section of its own, or a
+ * page of the account portal (`?tab=console&page=`). `away` is a portal page
+ * where its pages do not open in Settings (a phone, or a desktop app too old
+ * to send the portal's ways out to the system browser), which
+ * goes to the portal itself at the same page.
+ */
+export type SettingsView =
+  | { kind: 'section'; section: Section }
+  | { kind: 'portal'; page: string }
+  | { kind: 'away'; page: string };
+
+export function readSettingsView(
+  params: URLSearchParams,
+  hash: string,
+  portalHere: boolean,
+  ctx?: DaltonSettingVisibilityContext | null,
+): SettingsView {
+  const page = readPortalPage(params);
+  if (page !== null) return portalHere ? { kind: 'portal', page } : { kind: 'away', page };
+  return { kind: 'section', section: readSection(params, hash, ctx) };
 }

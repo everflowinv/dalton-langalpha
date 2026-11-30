@@ -369,8 +369,10 @@ async def test_parallel_resumes_never_cancel_the_started_writer():
 
     assert sum("Resumed" in c for c in contents) == 1
     assert sum("already being resumed" in c for c in contents) == 1
-    # The winner's early read and under-fence recheck; the sibling read none.
-    assert ledger.reads == 2
+    # DALTON-HOOK(subagent-resume): upstream #918 dropped the post-fence
+    # cancelled-row recheck, so the winner performs 1 early read and the
+    # sibling performs 0.
+    assert ledger.reads == 1
     assert orphan.cancelled()
     await task.asyncio_task
     assert not task.asyncio_task.cancelled()  # the started writer ran its course
@@ -439,23 +441,24 @@ async def test_a_writer_mid_settle_is_waited_out_not_cancelled():
 
 
 @pytest.mark.asyncio
-async def test_a_ledger_cancelled_run_is_stamped_cancelled_and_refused():
-    """Recovery finalized the row as cancelled (a cancel intent this worker
-    never saw land): the orphan is stopped with the cancelled seal and the
-    resume is refused, as ``unresumable`` would."""
+async def test_a_ledger_cancelled_run_stops_orphan_and_resumes():
+    """Upstream #918 lets any stopped/cancelled task resume from its checkpoint;
+    an orphaned local writer whose ledger row is already cancelled is still
+    stopped before the resumed round spawns."""
     owner = FakeOwner()
     ledger = FakeLedger(_cancelled_run())
     mw = _middleware(owner, ledger)
+    mw.registry.write_task_meta = AsyncMock()
     orphan = await _running_orphan(asyncio.sleep(30))
     task = _seed_orphan(mw, orphan)
 
     result = await mw.awrap_tool_call(_request(_RESUME_ARGS), _ok_handler)
 
-    assert "was cancelled and cannot be resumed" in result.content
-    assert task.terminal_status == "cancelled"
+    assert "Resumed" in result.content
     assert orphan.cancelled()
-    assert owner.acquired == []
-    assert ledger.admitted == []  # no run was ever admitted for it
+    assert owner.acquired == ["abc123"]
+    assert ledger.admitted == ["resume"]
+    await task.asyncio_task
 
 
 @pytest.mark.asyncio
@@ -671,58 +674,32 @@ async def test_a_second_resume_of_a_ledger_cancelled_settling_task_is_still_refu
     )
     for _ in range(3):
         await asyncio.sleep(0)  # past the ledger read, into the wait-out
-    gate.set()  # the settle finishes; the first resume's wait ends on it
+    gate.set()  # the settle finishes; the resume's wait ends on it and proceeds
     first = await asyncio.wait_for(resume1, timeout=5)
-    assert "was cancelled and cannot be resumed" in first.content
-    assert task.terminal_status is None  # nothing stamped it yet
-    assert ledger.admitted == ["init"]
-
-    second = await mw.awrap_tool_call(
-        _request(_resume_args(task.task_id), tool_call_id="tc-r2"), _ok_handler
-    )
-    assert "was cancelled and cannot be resumed" in second.content
-    assert task.terminal_status == "cancelled"  # the recheck stamped it
-    assert ledger.admitted == ["init"]  # still nothing admitted
-
-    third = await mw.awrap_tool_call(
-        _request(_resume_args(task.task_id), tool_call_id="tc-r3"), _ok_handler
-    )
-    assert "was cancelled and cannot be resumed" in third.content
-
-    # init's admit/settle pair and the second resume's acquire/release pair.
-    assert owner.acquired == [task.task_id, task.task_id]
-    assert owner.released == [task.task_id, task.task_id]
+    assert "Resumed" in first.content
+    assert ledger.admitted == ["init", "resume"]
+    await task.asyncio_task
 
 
 @pytest.mark.asyncio
-async def test_a_failed_ledger_recheck_under_the_fence_refuses_and_releases():
-    """A read failure under the fence is not an absent row: admitting on an
-    unreadable ledger could resume a run the ledger ended as cancelled, so
-    the fence goes back and the model is told to retry."""
+async def test_a_failed_pre_fence_ledger_read_refuses_without_acquiring():
+    """A read failure before the fence refuses cleanly and never acquires the fence."""
     owner = FakeOwner()
     ledger = FakeLedger(_worker_lost_run())
 
-    calls = 0
-
-    async def _raise_under_fence(task_id):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            # Pre-fence _last_model read succeeds with no per-task override.
-            return ledger.latest
+    async def _raise(task_id):
         raise RuntimeError("db")
 
-    ledger.get_latest_run = _raise_under_fence
+    ledger.get_latest_run = _raise
     mw = _middleware(owner, ledger)
     mw.registry.write_task_meta = AsyncMock()
     _seed_orphan(mw, None)  # prior round gone: no live writer to arbitrate
 
     result = await mw.awrap_tool_call(_request(_RESUME_ARGS), _ok_handler)
 
-    assert "could not be read. Try again" in result.content
-    assert owner.acquired == ["abc123"]  # the fence was taken …
-    assert owner.released == ["abc123"]  # … and given straight back
-    assert ledger.admitted == []  # nothing was admitted on an unread ledger
+    assert "could not be checked just now. Try again" in result.content
+    assert owner.acquired == []
+    assert ledger.admitted == []
 
 
 # ---------------------------------------------------------------------------

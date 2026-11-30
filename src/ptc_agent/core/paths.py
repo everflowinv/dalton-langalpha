@@ -551,6 +551,25 @@ DEFAULT_LAYOUT: SandboxLayout = SandboxLayout.default()
 # space, not a place on the computer, so it is no part of the layout.
 DRIVE_PERSONAL: str = "personal"
 
+
+def drive_file_path(path: str) -> str:
+    """A file's path in the user's own Drive space as the agent's file tools
+    take it: the same in every workspace folder and in Home, so no turn needs
+    a prefix or a computer to name it."""
+    return f"{SandboxLayout.DRIVE_DIR}/{DRIVE_PERSONAL}/{path}"
+
+
+# The folder under the Drive whose ``<comment id>/<name>`` reads a Drive
+# comment's picture. It is no space: nothing lists it and nothing is written
+# there.
+DRIVE_COMMENTS: str = ".comments"
+
+
+def drive_comment_folder(comment_id: str) -> str:
+    """Where Read opens a Drive comment's pictures, as ``drive_file_path``
+    names a file: the same from every workspace folder and from Home."""
+    return f"{SandboxLayout.DRIVE_DIR}/{DRIVE_COMMENTS}/{comment_id}"
+
 # Agent infrastructure is toggleable in listings but hidden in completions.
 AGENT_SYSTEM_DIRS: frozenset[str] = frozenset({
     SandboxLayout.SYSTEM_DIR,

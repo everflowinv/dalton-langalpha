@@ -1207,6 +1207,7 @@ async def resolve_turn_config_with_automation_inheritance(
     requested_model: str | None,
     held_model: str | None,
     from_service: bool,
+    service_token_verified: bool = False,
     is_server_retry: bool = False,
     retry_of_run_id: str | None = None,
     retry_source_execution_id: str | None = None,
@@ -1319,11 +1320,14 @@ async def resolve_turn_config_with_automation_inheritance(
         return await _effective_resolve(model_name)
 
     from src.dalton.llm.unattended_fallback import (
+        ChannelTurnQuotaFallbackController,
         acquire_fallback_candidate_live,
+        format_channel_quota_fallback_notice,
         format_unattended_quota_notice,
         inspect_subscription_availability,
         is_terminal_auth_http_error,
         is_unattended_turn,
+        resolve_eligible_channel_quota_fallback_platform,
         resolve_unattended_fallback_chain,
         route_fingerprint_to_dict,
     )
@@ -1339,6 +1343,14 @@ async def resolve_turn_config_with_automation_inheritance(
             from_service=from_service,
         )
     )
+    channel_platform = resolve_eligible_channel_quota_fallback_platform(
+        request,
+        service_token_verified=service_token_verified,
+        retry_of_run_id=retry_of_run_id,
+        unattended_eligible=unattended_quota_on,
+    )
+    channel_quota_on = channel_platform is not None
+    quota_fallback_on = unattended_quota_on or channel_quota_on
 
     # Once a continuation is linked to an automation execution, its model and
     # reasoning effort come solely from the execution snapshot — ignoring
@@ -1358,28 +1370,66 @@ async def resolve_turn_config_with_automation_inheritance(
         else held_model
     )
 
-    # Pre-dispatch structured cooldown check when unattended quota fallback is enabled.
     _cached_default_pref_for_probe: dict[str, Any] | None = None
+    cached_channel_prefs: dict[str, Any] = (
+        dict(prefs) if isinstance(prefs, Mapping) else {}
+    )
+    primary_probe_model_resolved: str | None = (
+        inherited_model or effective_requested_model or effective_held_model
+    )
+
+    def _attach_channel_controller(
+        cfg_obj: Any,
+        *,
+        orig_model: str | None = None,
+        prefs_map: Mapping[str, Any] | None = None,
+        initial_rec: Mapping[str, Any] | None = None,
+    ) -> Any:
+        if not channel_quota_on or not channel_platform or cfg_obj is None:
+            return cfg_obj
+        ctrl = ChannelTurnQuotaFallbackController(
+            user_id=user_id,
+            payer_user_id=eff_payer_id,
+            platform=channel_platform,
+            original_model=(
+                orig_model
+                or primary_probe_model_resolved
+                or getattr(getattr(cfg_obj, "llm", None), "name", None)
+            ),
+            model_pref=prefs_map if prefs_map is not None else cached_channel_prefs,
+            reasoning_effort=getattr(request, "reasoning_effort", None),
+            fast_mode=getattr(request, "fast_mode", None),
+            initial_record=initial_rec,
+        )
+        try:
+            setattr(cfg_obj, "_dalton_channel_quota_fallback", ctrl)
+        except Exception:
+            pass
+        return cfg_obj
 
     async def _get_default_pref_for_probe() -> dict[str, Any]:
-        nonlocal _cached_default_pref_for_probe
+        nonlocal _cached_default_pref_for_probe, cached_channel_prefs
         if _cached_default_pref_for_probe is None:
             pref_for_probe = (
                 prefs
                 if prefs is not None
                 else await user_models.get_model_preference(user_id)
             )
+            cached_channel_prefs = (
+                dict(pref_for_probe) if isinstance(pref_for_probe, Mapping) else {}
+            )
             _cached_default_pref_for_probe = (
                 {
                     k: v
-                    for k, v in pref_for_probe.items()
+                    for k, v in cached_channel_prefs.items()
                     if k not in ("custom_models", "custom_providers")
                 }
                 if inherited_system_only
-                else pref_for_probe
+                else cached_channel_prefs
             )
         return _cached_default_pref_for_probe
 
+    # Pre-dispatch structured cooldown check when unattended or channel quota fallback is enabled.
     async def _try_pre_dispatch_cooldown_fallback(probe_model: str | None) -> Any | None:
         if not probe_model:
             return None
@@ -1439,18 +1489,39 @@ async def resolve_turn_config_with_automation_inheritance(
                 if primary_avail.kind == "auth_unavailable"
                 else "subscription_quota_exhausted"
             )
-            record: dict[str, Any] = {
-                "original_model": probe_model,
-                "fallback_model": chosen,
-                "provider": primary_avail.provider,
-                "reason": primary_avail.refusal_code or kind,
-                "notice": format_unattended_quota_notice(
-                    kind,
-                    model_name=probe_model,
-                    reset_at=primary_avail.reset_at,
-                    fallback_model=chosen,
-                ),
-            }
+            if channel_quota_on:
+                record: dict[str, Any] = {
+                    "scope": "channel_chat",
+                    "platform": channel_platform,
+                    "original_model": probe_model,
+                    "fallback_model": chosen,
+                    "provider": primary_avail.provider,
+                    "reason": primary_avail.refusal_code or kind,
+                    "reset_at": (
+                        primary_avail.reset_at.isoformat()
+                        if primary_avail.reset_at is not None
+                        else None
+                    ),
+                    "notice": format_channel_quota_fallback_notice(
+                        original_model=probe_model,
+                        fallback_model=chosen,
+                        kind=kind,
+                        reset_at=primary_avail.reset_at,
+                    ),
+                }
+            else:
+                record = {
+                    "original_model": probe_model,
+                    "fallback_model": chosen,
+                    "provider": primary_avail.provider,
+                    "reason": primary_avail.refusal_code or kind,
+                    "notice": format_unattended_quota_notice(
+                        kind,
+                        model_name=probe_model,
+                        reset_at=primary_avail.reset_at,
+                        fallback_model=chosen,
+                    ),
+                }
             if final_admission.route is not None:
                 record["selected_route"] = route_fingerprint_to_dict(
                     final_admission.route
@@ -1459,10 +1530,15 @@ async def resolve_turn_config_with_automation_inheritance(
                 record["execution_id"] = str(target_exec["automation_execution_id"])
             if on_fallback is not None:
                 on_fallback(record)
-            return cfg
+            return _attach_channel_controller(
+                cfg,
+                orig_model=probe_model,
+                prefs_map=default_pref_for_probe,
+                initial_rec=record,
+            )
         return None
 
-    if unattended_quota_on and flagged_subscription is None:
+    if quota_fallback_on and flagged_subscription is None:
         default_pref_for_probe = await _get_default_pref_for_probe()
         primary_probe_model = (
             inherited_model
@@ -1470,6 +1546,7 @@ async def resolve_turn_config_with_automation_inheritance(
             or effective_held_model
             or thread_model.effective_default_model(default_pref_for_probe)
         )
+        primary_probe_model_resolved = primary_probe_model
         pre_cfg = await _try_pre_dispatch_cooldown_fallback(primary_probe_model)
         if pre_cfg is not None:
             return pre_cfg
@@ -1512,14 +1589,15 @@ async def resolve_turn_config_with_automation_inheritance(
             failed_provider=failed_provider,
             reason=reason,
             resolve_candidate=(
-                _resolve_unattended_candidate if unattended_quota_on else _effective_resolve
+                _resolve_unattended_candidate if quota_fallback_on else _effective_resolve
             ),
             exc_to_raise=exc_to_raise,
             model_resolves_fn=model_resolves,
             failed_subject=failed_subject,
             ignore_custom_models=inherited_system_only,
-            unattended_gate=unattended_quota_on,
+            unattended_gate=quota_fallback_on,
             payer_user_id=eff_payer_id,
+            channel_platform=channel_platform if channel_quota_on else None,
         )
         if target_exec and target_exec.get("automation_execution_id"):
             record = {
@@ -1528,12 +1606,17 @@ async def resolve_turn_config_with_automation_inheritance(
             }
         if on_fallback is not None:
             on_fallback(record)
-        return cfg
+        return _attach_channel_controller(
+            cfg,
+            orig_model=orig or failed_subject,
+            prefs_map=default_pref_map,
+            initial_rec=record,
+        )
 
-    effective_fallback_eligible = fallback_eligible or unattended_quota_on
+    effective_fallback_eligible = fallback_eligible or quota_fallback_on
 
     def _is_sub_unavailable_for_turn(exc: HTTPException) -> bool:
-        if unattended_quota_on:
+        if quota_fallback_on:
             return is_terminal_auth_http_error(exc)
         return is_subscription_unavailable_error(exc)
 
@@ -1580,13 +1663,20 @@ async def resolve_turn_config_with_automation_inheritance(
             )
         with capture_resolved_effective_model() as captured_model:
             try:
-                return await thread_model.resolve_turn_config(
+                resolved_cfg = await thread_model.resolve_turn_config(
                     user_id,
                     thread_id,
                     named=effective_requested_model,
                     held=effective_held_model,
                     fall_back=False,
                     resolve=_tracked_resolve,
+                )
+                return _attach_channel_controller(
+                    resolved_cfg,
+                    orig_model=(
+                        (captured_model[-1] if captured_model else None)
+                        or primary_probe_model_resolved
+                    ),
                 )
             except HTTPException as exc:
                 if not _is_sub_unavailable_for_turn(exc):
@@ -1605,7 +1695,7 @@ async def resolve_turn_config_with_automation_inheritance(
                             f"({exc.detail.get('type')}); this turn runs the account default"
                         )
                         default_probe_model: str | None = None
-                        if unattended_quota_on:
+                        if quota_fallback_on:
                             default_pref_for_probe = await _get_default_pref_for_probe()
                             default_probe_model = thread_model.effective_default_model(
                                 default_pref_for_probe
@@ -1636,7 +1726,7 @@ async def resolve_turn_config_with_automation_inheritance(
                                     reason=default_detail.get("type"),
                                     exc_to_raise=default_exc,
                                 )
-                        if unattended_quota_on:
+                        if quota_fallback_on:
                             resolved_default_model = (
                                 (default_captured[-1] if default_captured else None)
                                 or getattr(getattr(default_cfg, "llm", None), "name", None)
@@ -1650,7 +1740,13 @@ async def resolve_turn_config_with_automation_inheritance(
                                 )
                                 if post_default_cfg is not None:
                                     return post_default_cfg
-                        return default_cfg
+                        return _attach_channel_controller(
+                            default_cfg,
+                            orig_model=(
+                                (default_captured[-1] if default_captured else None)
+                                or primary_probe_model_resolved
+                            ),
+                        )
                     raise
                 detail = exc.detail if isinstance(exc.detail, dict) else {}
                 rejected_model = (
@@ -1667,13 +1763,20 @@ async def resolve_turn_config_with_automation_inheritance(
 
     try:
         with capture_resolved_effective_model() as captured_model:
-            return await thread_model.resolve_turn_config(
+            resolved_inh = await thread_model.resolve_turn_config(
                 user_id,
                 thread_id,
                 named=inherited_model,
                 held=effective_held_model,
                 fall_back=False if effective_fallback_eligible else from_service,
                 resolve=_tracked_resolve,
+            )
+            return _attach_channel_controller(
+                resolved_inh,
+                orig_model=(
+                    (captured_model[-1] if captured_model else None)
+                    or inherited_model
+                ),
             )
     except HTTPException as exc:
         if _is_sub_unavailable_for_turn(exc):
@@ -1700,7 +1803,7 @@ async def resolve_turn_config_with_automation_inheritance(
             f"thread={thread_id} cannot serve ({reason}); falling back to "
             f"thread/default model resolution"
         )
-        return await thread_model.resolve_turn_config(
+        resolved_fb = await thread_model.resolve_turn_config(
             user_id,
             thread_id,
             named=None,
@@ -1708,6 +1811,7 @@ async def resolve_turn_config_with_automation_inheritance(
             fall_back=from_service,
             resolve=_effective_resolve,
         )
+        return _attach_channel_controller(resolved_fb)
 
 
 def _extract_eligible_execution_and_model(

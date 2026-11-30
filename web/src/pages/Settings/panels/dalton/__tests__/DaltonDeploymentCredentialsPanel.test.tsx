@@ -23,10 +23,21 @@ const mocks = vi.hoisted(() => ({
   isSingleUserOss: false,
   isMultiUserAuth: true,
   isDaltonAuth: true,
+  capabilities: new Set<CapabilityId>(['company_wiki']),
   fetchMock: vi.fn<typeof fetchDeploymentSettings>(),
   updateMock: vi.fn<typeof updateDeploymentSettings>(),
   testMock: vi.fn<typeof testDeploymentCredentials>(),
+  openComputersPanelMock: vi.fn(),
 }));
+
+vi.mock('@/pages/ChatAgent/hooks/computerPanelStore', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/pages/ChatAgent/hooks/computerPanelStore')>();
+  return {
+    ...actual,
+    openComputersPanel: (...args: Parameters<typeof actual.openComputersPanel>) =>
+      mocks.openComputersPanelMock(...args),
+  };
+});
 
 vi.mock('@/config/daltonAuth', () => ({
   get DALTON_AUTH_MODE() {
@@ -45,14 +56,13 @@ vi.mock('@/config/daltonAuth', () => ({
 
 vi.mock('@/hooks/useCapabilities', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/hooks/useCapabilities')>();
-  const caps = new Set<CapabilityId>(['company_wiki']);
   return {
     ...actual,
     useCapabilities: () => ({
       profile: mocks.profile,
-      capabilities: caps,
+      capabilities: mocks.capabilities,
       hasCapability: (req: Parameters<typeof actual.hasRequiredCapability>[1]) =>
-        actual.hasRequiredCapability(caps, req),
+        actual.hasRequiredCapability(mocks.capabilities, req),
       brandName: mocks.brandName,
       fingerprint: 'fp-test',
       tickerLogosEnabled: false,
@@ -269,9 +279,11 @@ afterEach(async () => {
   mocks.isSingleUserOss = false;
   mocks.isMultiUserAuth = true;
   mocks.isDaltonAuth = true;
+  mocks.capabilities = new Set<CapabilityId>(['company_wiki']);
   mocks.fetchMock.mockReset();
   mocks.updateMock.mockReset();
   mocks.testMock.mockReset();
+  mocks.openComputersPanelMock.mockReset();
   await i18n.changeLanguage('en-US');
 });
 
@@ -319,6 +331,7 @@ describe('DaltonDeploymentCredentialsPanel', () => {
         readonly: false,
         updated_at: null,
         value: 'false',
+        effective_value: false,
       },
     ];
     mocks.fetchMock.mockResolvedValueOnce(
@@ -820,5 +833,1517 @@ describe('DaltonDeploymentCredentialsPanel', () => {
       expect(mocks.fetchMock).toHaveBeenCalledTimes(2);
     });
     expect(screen.queryByTestId('feishu-app-probe-result')).not.toBeInTheDocument();
+  });
+});
+
+function makeBatch2Fields(
+  overrides: Partial<Record<string, Partial<DeploymentSettingField>>> = {},
+): DeploymentSettingField[] {
+  const b2: DeploymentSettingField[] = [
+    {
+      name: 'SEC_USER_AGENT',
+      section: 'market_sec',
+      label_zh: 'SEC EDGAR 合规身份（User-Agent）',
+      label_en: 'SEC EDGAR Identity (User-Agent)',
+      secret: false,
+      credential_group: 'sec_identity',
+      pair_with: null,
+      input_kind: 'text',
+      requires_restart: 'sandbox_hint',
+      test_kind: null,
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+    },
+    {
+      name: 'FMP_API_KEY',
+      section: 'market_sec',
+      label_zh: 'FMP 金融行情与财务 API 密钥',
+      label_en: 'FMP Financial Data API Key',
+      secret: true,
+      credential_group: 'fmp',
+      pair_with: null,
+      input_kind: 'secret',
+      requires_restart: 'sandbox_hint',
+      test_kind: 'fmp',
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+    },
+    {
+      name: 'TAVILY_API_KEY',
+      section: 'web_search',
+      label_zh: 'Tavily 网页搜索 API 密钥',
+      label_en: 'Tavily Search API Key',
+      secret: true,
+      credential_group: 'tavily',
+      pair_with: null,
+      input_kind: 'secret',
+      requires_restart: 'next_turn',
+      test_kind: 'tavily',
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+    },
+    {
+      name: 'SERPER_API_KEY',
+      section: 'web_search',
+      label_zh: 'Serper Google 搜索 API 密钥',
+      label_en: 'Serper Search API Key',
+      secret: true,
+      credential_group: 'serper',
+      pair_with: null,
+      input_kind: 'secret',
+      requires_restart: 'next_turn',
+      test_kind: 'serper',
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+    },
+    {
+      name: 'EXA_API_KEY',
+      section: 'web_search',
+      label_zh: 'Exa 语义搜索 API 密钥',
+      label_en: 'Exa Search API Key',
+      secret: true,
+      credential_group: 'exa',
+      pair_with: null,
+      input_kind: 'secret',
+      requires_restart: 'next_turn',
+      test_kind: 'exa',
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+    },
+    {
+      name: 'BOCHA_API_KEY',
+      section: 'web_search',
+      label_zh: '博查（Bocha）中文搜索 API 密钥',
+      label_en: 'Bocha Search API Key',
+      secret: true,
+      credential_group: 'bocha',
+      pair_with: null,
+      input_kind: 'secret',
+      requires_restart: 'next_turn',
+      test_kind: 'bocha',
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+    },
+    {
+      name: 'PARALLEL_API_KEY',
+      section: 'web_search',
+      label_zh: 'Parallel 网页深度检索 API 密钥',
+      label_en: 'Parallel Search API Key',
+      secret: true,
+      credential_group: 'parallel',
+      pair_with: null,
+      input_kind: 'secret',
+      requires_restart: 'next_turn',
+      test_kind: 'parallel',
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+    },
+    {
+      name: 'FIRECRAWL_API_KEY',
+      section: 'web_search',
+      label_zh: 'Firecrawl 网页抓取密钥池',
+      label_en: 'Firecrawl API Key Pool',
+      secret: true,
+      credential_group: 'firecrawl_keys',
+      pair_with: null,
+      input_kind: 'secret_list',
+      requires_restart: 'none',
+      test_kind: 'firecrawl_keys',
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      slot_count: 0,
+      slots: [],
+      max_web_slots: 16,
+      env_exceeds_web_limit: false,
+      pool_warning: null,
+    },
+    {
+      name: 'SANDBOX_PROVIDER',
+      section: 'sandbox',
+      label_zh: '默认代码执行沙箱提供商',
+      label_en: 'Default Sandbox Provider',
+      secret: false,
+      credential_group: null,
+      pair_with: null,
+      input_kind: 'select',
+      requires_restart: 'new_sandbox',
+      test_kind: null,
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: 'docker',
+    },
+    {
+      name: 'DAYTONA_API_KEY',
+      section: 'sandbox',
+      label_zh: 'Daytona 云沙箱 API 密钥',
+      label_en: 'Daytona API Key',
+      secret: true,
+      credential_group: 'daytona',
+      pair_with: null,
+      input_kind: 'secret',
+      requires_restart: 'new_sandbox',
+      test_kind: 'daytona',
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+    },
+    {
+      name: 'E2B_API_KEY',
+      section: 'sandbox',
+      label_zh: 'E2B 云沙箱 API 密钥',
+      label_en: 'E2B API Key',
+      secret: true,
+      credential_group: 'e2b',
+      pair_with: null,
+      input_kind: 'secret',
+      requires_restart: 'new_sandbox',
+      test_kind: 'e2b',
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+    },
+    {
+      name: 'BRAND_NAME',
+      section: 'general_policy',
+      label_zh: '系统显示品牌名称',
+      label_en: 'Display Brand Name',
+      secret: false,
+      credential_group: null,
+      pair_with: null,
+      input_kind: 'text',
+      requires_restart: 'rebuild_edge',
+      test_kind: null,
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+    },
+    {
+      name: 'DALTON_TIMEZONE',
+      section: 'general_policy',
+      label_zh: '部署默认时区（IANA）',
+      label_en: 'Deployment Default Timezone (IANA)',
+      secret: false,
+      credential_group: null,
+      pair_with: null,
+      input_kind: 'text',
+      requires_restart: 'next_turn',
+      test_kind: null,
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+    },
+    {
+      name: 'DALTON_INVITE_EMAIL_DOMAIN',
+      section: 'general_policy',
+      label_zh: '本地账号默认内部邮箱域名后缀',
+      label_en: 'Local Account Default Email Domain',
+      secret: false,
+      credential_group: null,
+      pair_with: null,
+      input_kind: 'text',
+      requires_restart: 'none',
+      test_kind: null,
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+    },
+    {
+      name: 'DALTON_DISABLED_PROVIDERS',
+      section: 'general_policy',
+      label_zh: '全局熔断禁用模型供应商列表',
+      label_en: 'Globally Disabled Model Providers',
+      secret: false,
+      credential_group: null,
+      pair_with: null,
+      input_kind: 'text',
+      requires_restart: 'none',
+      test_kind: null,
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+    },
+    {
+      name: 'DALTON_ASSIST_FALLBACK_MODEL',
+      section: 'general_policy',
+      label_zh: '辅助任务兜底模型列表',
+      label_en: 'Assist Task Fallback Models',
+      secret: false,
+      credential_group: null,
+      pair_with: null,
+      input_kind: 'text',
+      requires_restart: 'none',
+      test_kind: null,
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+    },
+    {
+      name: 'DALTON_BUDGET_GATE',
+      section: 'general_policy',
+      label_zh: '团队每日费用硬门禁开关',
+      label_en: 'Team Daily Budget Hard Gate',
+      secret: false,
+      credential_group: null,
+      pair_with: null,
+      input_kind: 'boolean_one',
+      requires_restart: 'none',
+      test_kind: null,
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+      effective_value: false,
+    },
+    {
+      name: 'DALTON_ARTIFACT_PUBLISHING_ENABLED',
+      section: 'general_policy',
+      label_zh: '产物发布、版本与划词评论总开关',
+      label_en: 'Artifact Publishing & Comments',
+      secret: false,
+      credential_group: null,
+      pair_with: null,
+      input_kind: 'boolean',
+      requires_restart: 'next_turn',
+      test_kind: null,
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+      effective_value: true,
+    },
+    {
+      name: 'DALTON_CAP_COLLEAGUE_SHARING',
+      section: 'general_policy',
+      label_zh: '同事工作区共享与跨区访问能力',
+      label_en: 'Colleague Workspace Sharing',
+      secret: false,
+      credential_group: null,
+      pair_with: null,
+      input_kind: 'boolean',
+      requires_restart: 'next_turn',
+      test_kind: null,
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+      effective_value: false,
+    },
+    {
+      name: 'DALTON_COLLEAGUE_DISPATCH_ENABLED',
+      section: 'general_policy',
+      label_zh: '研究总监向同事工作区派活开关',
+      label_en: 'Colleague Workspace Task Dispatch',
+      secret: false,
+      credential_group: null,
+      pair_with: null,
+      input_kind: 'boolean',
+      requires_restart: 'next_turn',
+      test_kind: null,
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+      effective_value: false,
+    },
+    {
+      name: 'PLUGIN_MARKETPLACE_URL',
+      section: 'extensions_push',
+      label_zh: '外部插件市场目录地址',
+      label_en: 'Plugin Marketplace Catalog URL',
+      secret: false,
+      credential_group: 'plugin_marketplace',
+      pair_with: 'PLUGIN_MARKETPLACE_TOKEN',
+      input_kind: 'url',
+      requires_restart: 'none',
+      test_kind: 'plugin_marketplace',
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+    },
+    {
+      name: 'PLUGIN_MARKETPLACE_TOKEN',
+      section: 'extensions_push',
+      label_zh: '私有插件市场只读令牌',
+      label_en: 'Plugin Marketplace Read-Only Token',
+      secret: true,
+      credential_group: 'plugin_marketplace',
+      pair_with: 'PLUGIN_MARKETPLACE_URL',
+      input_kind: 'secret',
+      requires_restart: 'none',
+      test_kind: 'plugin_marketplace',
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+    },
+    {
+      name: 'APNS_KEY_ID',
+      section: 'extensions_push',
+      label_zh: 'APNs 密钥标识（Key ID）',
+      label_en: 'APNs Key ID',
+      secret: false,
+      credential_group: 'apns',
+      pair_with: null,
+      input_kind: 'text',
+      requires_restart: 'none',
+      test_kind: null,
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+    },
+    {
+      name: 'APNS_TEAM_ID',
+      section: 'extensions_push',
+      label_zh: 'Apple 开发者团队 ID（Team ID）',
+      label_en: 'Apple Team ID',
+      secret: false,
+      credential_group: 'apns',
+      pair_with: null,
+      input_kind: 'text',
+      requires_restart: 'none',
+      test_kind: null,
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+    },
+    {
+      name: 'APNS_PRIVATE_KEY',
+      section: 'extensions_push',
+      label_zh: 'APNs .p8 私钥（PEM）',
+      label_en: 'APNs .p8 Private Key (PEM)',
+      secret: true,
+      credential_group: 'apns',
+      pair_with: null,
+      input_kind: 'textarea',
+      requires_restart: 'none',
+      test_kind: null,
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+    },
+    {
+      name: 'APNS_BUNDLE_IDS',
+      section: 'extensions_push',
+      label_zh: '允许推送的客户端 Bundle ID 列表',
+      label_en: 'Allowed APNs Bundle IDs',
+      secret: false,
+      credential_group: 'apns',
+      pair_with: null,
+      input_kind: 'text',
+      requires_restart: 'none',
+      test_kind: null,
+      batch: 2,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+    },
+  ];
+  return [
+    ...makeBaseFields(overrides),
+    ...b2.map((f) => (overrides[f.name] ? { ...f, ...overrides[f.name] } : f)),
+  ];
+}
+
+describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
+  it('Card A opens Computers dialog via Manage Computers button and shows env alias lock on SEC_USER_AGENT', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.fetchMock.mockResolvedValueOnce(
+      makeResponse({
+        revision: 11,
+        fields: makeBatch2Fields({
+          SEC_USER_AGENT: {
+            source: 'env',
+            readonly: true,
+            configured: true,
+            value: 'AcmeDesk sec@acme.example',
+            locked_by_env_key: 'EDGAR_IDENTITY',
+          },
+          FMP_API_KEY: {
+            source: 'env',
+            readonly: true,
+            configured: true,
+          },
+        }),
+      }),
+    );
+
+    renderPanel();
+
+    const cardA = await screen.findByTestId('market-sec-card');
+    expect(cardA).toBeInTheDocument();
+
+    // Blue env-locked badge names the alias variable and shows standard .env unlock hint
+    expect(screen.getByTestId('sec-identity-source-badge')).toHaveTextContent('EDGAR_IDENTITY');
+    expect(screen.getByTestId('sec-identity-env-locked-notice')).toHaveTextContent(
+      'docker compose up -d backend',
+    );
+    expect(screen.getByTestId('input-SEC_USER_AGENT')).toBeDisabled();
+    expect(screen.getByTestId('input-SEC_USER_AGENT')).toHaveValue('AcmeDesk sec@acme.example');
+    expect(screen.getByTestId('input-FMP_API_KEY')).toBeDisabled();
+    expect(screen.getByTestId('input-FMP_API_KEY')).toHaveAttribute('placeholder', '••••••••');
+
+    // Manage Computers action invokes openComputersPanel({ view: 'list' })
+    const manageBtn = screen.getByTestId('open-computers-panel-btn');
+    fireEvent.click(manageBtn);
+    expect(mocks.openComputersPanelMock).toHaveBeenCalledWith({ view: 'list' });
+  });
+
+  it('Card C disables clear for required cloud providers and opens rotation confirmation dialog when cloud computers exist', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.fetchMock.mockResolvedValue(
+      makeResponse({
+        revision: 12,
+        required_cloud_providers: ['e2b'],
+        existing_cloud_computer_counts: { daytona: 3, e2b: 0 },
+        fields: makeBatch2Fields({
+          SANDBOX_PROVIDER: {
+            source: 'unset',
+            value: 'docker',
+          },
+          E2B_API_KEY: {
+            source: 'saved',
+            readonly: false,
+            configured: true,
+          },
+          DAYTONA_API_KEY: {
+            source: 'saved',
+            readonly: false,
+            configured: true,
+          },
+        }),
+      }),
+    );
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 13,
+      changed: ['DAYTONA_API_KEY'],
+      pending_apply: false,
+      warnings: [],
+    });
+
+    renderPanel();
+    await screen.findByTestId('sandbox-card');
+
+    // E2B is required via YAML offered_providers -> clear button disabled with explanation even with 0 computers
+    expect(screen.getByTestId('clear-E2B_API_KEY-btn')).toBeDisabled();
+    expect(screen.getByTestId('cloud-clear-blocked-e2b')).toHaveTextContent('YAML');
+
+    // Daytona has 3 existing computers -> rotating key opens confirmation dialog before calling PUT
+    fireEvent.change(screen.getByTestId('input-DAYTONA_API_KEY'), {
+      target: { value: 'test-daytona-rotated-0002' },
+    });
+    fireEvent.click(screen.getByTestId('save-DAYTONA_API_KEY-btn'));
+
+    const dialog = await screen.findByTestId('cloud-key-rotation-dialog');
+    expect(dialog).toHaveTextContent('3');
+    expect(mocks.updateMock).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId('confirm-cloud-rotation-btn'));
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 12,
+        values: { DAYTONA_API_KEY: 'test-daytona-rotated-0002' },
+        confirm_cloud_key_rotation: true,
+      });
+    });
+  });
+
+  it('Card B Firecrawl key pool supports 16-slot web editing, compact save via key_pools, and revision-fenced slot probing', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.fetchMock.mockResolvedValue(
+      makeResponse({
+        revision: 15,
+        fields: makeBatch2Fields({
+          FIRECRAWL_API_KEY: {
+            source: 'saved',
+            readonly: false,
+            configured: true,
+            slot_count: 2,
+            slots: [
+              { slot: 1, key: 'FIRECRAWL_API_KEY', configured: true },
+              { slot: 2, key: 'FIRECRAWL_API_KEY_2', configured: true },
+            ],
+            max_web_slots: 16,
+            env_exceeds_web_limit: false,
+            pool_warning: null,
+          },
+        }),
+      }),
+    );
+    mocks.testMock.mockResolvedValueOnce({
+      ok: true,
+      network_reachable: true,
+      credentials_valid: true,
+      verdict: 'valid',
+      detail_code: 'vendor_verified',
+    });
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 16,
+      changed: ['FIRECRAWL_API_KEY', 'FIRECRAWL_API_KEY_2'],
+      pending_apply: false,
+      warnings: [],
+    });
+
+    renderPanel();
+    await screen.findByTestId('firecrawl-key-pool-section');
+
+    // Probing saved slot #2 sends expectedRevision and slot: 2
+    fireEvent.click(screen.getByTestId('firecrawl-test-slot-2'));
+    await screen.findByTestId('firecrawl-slot-probe-result-2');
+    expect(mocks.testMock).toHaveBeenCalledWith(
+      'firecrawl_keys',
+      {},
+      expect.objectContaining({
+        expectedRevision: 15,
+        slot: 2,
+        signal: expect.any(AbortSignal),
+      }),
+    );
+
+    // Add slots up to 16 -> add button disables at 16
+    for (let i = 3; i <= 16; i += 1) {
+      fireEvent.click(screen.getByTestId('firecrawl-add-slot-btn'));
+    }
+    expect(screen.getByTestId('firecrawl-add-slot-btn')).toBeDisabled();
+    expect(screen.getByTestId('firecrawl-slot-row-16')).toBeInTheDocument();
+
+    // Remove slot #1 -> fill slot #15 -> save via key_pools.firecrawl_keys preserving slot #2
+    fireEvent.click(screen.getByTestId('firecrawl-remove-slot-1'));
+    fireEvent.change(screen.getByTestId('firecrawl-slot-input-2'), {
+      target: { value: 'fc-new-key-0003' },
+    });
+    fireEvent.click(screen.getByTestId('firecrawl-save-pool-btn'));
+
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 15,
+        values: {},
+        key_pools: {
+          firecrawl_keys: [
+            { keep_slot: 2, source_revision: 15 },
+            { value: 'fc-new-key-0003' },
+          ],
+        },
+      });
+    });
+  });
+
+  it('Card B Firecrawl key pool renders >16 env slots read-only with limit & backup-without-primary notices and supports slot probing', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const envSlots = Array.from({ length: 18 }, (_, i) => ({
+      slot: i + 1,
+      key: i === 0 ? 'FIRECRAWL_API_KEY' : `FIRECRAWL_API_KEY_${i + 1}`,
+      configured: true,
+    }));
+    mocks.fetchMock.mockResolvedValueOnce(
+      makeResponse({
+        revision: 20,
+        fields: makeBatch2Fields({
+          FIRECRAWL_API_KEY: {
+            source: 'env',
+            readonly: true,
+            configured: true,
+            slot_count: 18,
+            slots: envSlots,
+            max_web_slots: 16,
+            env_exceeds_web_limit: true,
+            pool_warning: 'env_backup_without_primary',
+          },
+        }),
+      }),
+    );
+    mocks.testMock.mockResolvedValueOnce({
+      ok: true,
+      network_reachable: true,
+      credentials_valid: true,
+      verdict: 'valid',
+      detail_code: 'vendor_verified',
+    });
+
+    renderPanel();
+    await screen.findByTestId('firecrawl-env-slots-list');
+
+    expect(screen.getByTestId('firecrawl-pool-source-badge')).toHaveTextContent(
+      '由服务器环境变量提供（只读）',
+    );
+    expect(screen.getByTestId('firecrawl-env-exceeds-limit-notice')).toHaveTextContent('18');
+    expect(screen.getByTestId('firecrawl-backup-without-primary-notice')).toHaveTextContent(
+      'FIRECRAWL_API_KEY',
+    );
+    expect(screen.getByTestId('firecrawl-env-slot-row-18')).toBeInTheDocument();
+    expect(screen.queryByTestId('firecrawl-add-slot-btn')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('firecrawl-test-slot-18'));
+    await screen.findByTestId('firecrawl-slot-probe-result-18');
+    expect(mocks.testMock).toHaveBeenCalledWith(
+      'firecrawl_keys',
+      {},
+      expect.objectContaining({ expectedRevision: 20, slot: 18 }),
+    );
+  });
+
+  it('Card D gates colleague dispatch on colleague_sharing and Card E enforces marketplace URL rebind confirmation & collapsed APNs group', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.capabilities = new Set<CapabilityId>(['company_wiki']);
+    mocks.fetchMock.mockResolvedValue(
+      makeResponse({
+        revision: 21,
+        fields: makeBatch2Fields({
+          PLUGIN_MARKETPLACE_URL: {
+            source: 'saved',
+            readonly: false,
+            configured: true,
+            value: 'https://github.com/org/old-plugins',
+          },
+          PLUGIN_MARKETPLACE_TOKEN: {
+            source: 'saved',
+            readonly: false,
+            configured: true,
+          },
+          APNS_KEY_ID: {
+            source: 'env',
+            readonly: true,
+            configured: true,
+            value: 'AB12CD34EF',
+            locked_by_env_key: 'APNS_PRIVATE_KEY_PATH',
+          },
+          APNS_TEAM_ID: {
+            source: 'env',
+            readonly: true,
+            configured: true,
+            value: '9876543210',
+            locked_by_env_key: 'APNS_PRIVATE_KEY_PATH',
+          },
+          APNS_PRIVATE_KEY: {
+            source: 'env',
+            readonly: true,
+            configured: true,
+            locked_by_env_key: 'APNS_PRIVATE_KEY_PATH',
+          },
+          APNS_BUNDLE_IDS: {
+            source: 'env',
+            readonly: true,
+            configured: true,
+            value: 'com.example.app',
+            locked_by_env_key: 'APNS_PRIVATE_KEY_PATH',
+          },
+        }),
+      }),
+    );
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 22,
+      changed: ['PLUGIN_MARKETPLACE_URL', 'PLUGIN_MARKETPLACE_TOKEN'],
+      pending_apply: false,
+      warnings: [],
+    });
+
+    renderPanel();
+    await screen.findByTestId('general-policy-card');
+
+    // Card D: colleague dispatch toggle is disabled when colleague_sharing capability is off
+    const dispatchRow = screen.getByTestId('switch-row-DALTON_COLLEAGUE_DISPATCH_ENABLED');
+    expect(dispatchRow.querySelector('button[role="switch"]')).toBeDisabled();
+    expect(screen.getByTestId('colleague-dispatch-prerequisite-hint')).toBeInTheDocument();
+
+    // Card E: APNs is collapsed by default and expands to show env-locked APNS_PRIVATE_KEY_PATH notice
+    expect(screen.queryByTestId('apns-section-body')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('toggle-apns-section'));
+    expect(screen.getByTestId('apns-section-body')).toBeInTheDocument();
+    expect(screen.getByTestId('apns-env-locked-notice')).toHaveTextContent('APNS_PRIVATE_KEY_PATH');
+    expect(screen.getByTestId('input-APNS_PRIVATE_KEY')).toBeDisabled();
+
+    // Card E: Changing marketplace URL while a saved token exists requires token re-entry + confirmation dialog
+    fireEvent.change(screen.getByTestId('input-PLUGIN_MARKETPLACE_URL'), {
+      target: { value: 'https://github.com/org/new-plugins' },
+    });
+    expect(screen.getByTestId('marketplace-url-change-token-notice')).toBeInTheDocument();
+
+    // Saving without re-entering token shows warning and does not call PUT
+    fireEvent.click(screen.getByTestId('save-plugin-marketplace-btn'));
+    expect(mocks.updateMock).not.toHaveBeenCalled();
+
+    // Re-enter token -> opens rebind confirmation dialog -> confirm submits confirm_url_rebind: true
+    fireEvent.change(screen.getByTestId('input-PLUGIN_MARKETPLACE_TOKEN'), {
+      target: { value: 'ghp_reentered_token_0001' },
+    });
+    fireEvent.click(screen.getByTestId('save-plugin-marketplace-btn'));
+    const rebindDialog = await screen.findByTestId('marketplace-rebind-dialog');
+    expect(rebindDialog).toHaveTextContent('https://github.com/org/new-plugins');
+
+    fireEvent.click(screen.getByTestId('confirm-marketplace-rebind-btn'));
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 21,
+        values: {
+          PLUGIN_MARKETPLACE_URL: 'https://github.com/org/new-plugins',
+          PLUGIN_MARKETPLACE_TOKEN: 'ghp_reentered_token_0001',
+        },
+        confirm_url_rebind: true,
+      });
+    });
+  });
+
+  it('Card B Firecrawl pool clears stale slot selections on concurrent [A,B,C]->[B,C,D] change and keeps only newly entered plaintext keys', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const rev10Response = makeResponse({
+      revision: 10,
+      applied_revision: 10,
+      pending_apply: false,
+      fields: makeBatch2Fields({
+        FIRECRAWL_API_KEY: {
+          source: 'saved',
+          readonly: false,
+          configured: true,
+          slot_count: 3,
+          slots: [
+            { slot: 1, key: 'FIRECRAWL_API_KEY', configured: true, revision: 10 },
+            { slot: 2, key: 'FIRECRAWL_API_KEY_2', configured: true, revision: 10 },
+            { slot: 3, key: 'FIRECRAWL_API_KEY_3', configured: true, revision: 10 },
+          ],
+          max_web_slots: 16,
+          env_exceeds_web_limit: false,
+          pool_warning: null,
+        },
+      }),
+    });
+    const rev11Response = makeResponse({
+      revision: 11,
+      applied_revision: 11,
+      pending_apply: false,
+      fields: makeBatch2Fields({
+        FIRECRAWL_API_KEY: {
+          source: 'saved',
+          readonly: false,
+          configured: true,
+          slot_count: 3,
+          slots: [
+            { slot: 1, key: 'FIRECRAWL_API_KEY', configured: true, revision: 11 },
+            { slot: 2, key: 'FIRECRAWL_API_KEY_2', configured: true, revision: 11 },
+            { slot: 3, key: 'FIRECRAWL_API_KEY_3', configured: true, revision: 11 },
+          ],
+          max_web_slots: 16,
+          env_exceeds_web_limit: false,
+          pool_warning: null,
+        },
+      }),
+    });
+    mocks.fetchMock.mockResolvedValueOnce(rev10Response).mockResolvedValue(rev11Response);
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 12,
+      changed: ['FIRECRAWL_API_KEY', 'FIRECRAWL_API_KEY_2', 'FIRECRAWL_API_KEY_3'],
+      pending_apply: false,
+      warnings: [],
+    });
+
+    renderPanel();
+    await screen.findByTestId('firecrawl-key-pool-section');
+
+    // Admin edits based on rev 10 ([A,B,C]): remove slot #1 (A), replace slot #2 with plaintext, add extra plaintext
+    fireEvent.click(screen.getByTestId('firecrawl-remove-slot-1'));
+    fireEvent.change(screen.getByTestId('firecrawl-slot-input-1'), {
+      target: { value: 'fc-replaced-plaintext-01' },
+    });
+    fireEvent.click(screen.getByTestId('firecrawl-add-slot-btn'));
+    fireEvent.change(screen.getByTestId('firecrawl-slot-input-3'), {
+      target: { value: 'fc-added-plaintext-02' },
+    });
+
+    // Server concurrently moved to rev 11 ([B,C,D]); admin refreshes
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await screen.findByTestId('firecrawl_keys-stale-draft-notice');
+    expect(screen.getByTestId('firecrawl-save-pool-btn')).toBeDisabled();
+
+    // Keep draft: marks rev-11 slots (#1..#3) as pending confirmation (Keep / Delete),
+    // preserves only the 2 newly entered plaintext keys as rows #4 and #5, and keeps Save disabled
+    fireEvent.click(screen.getByTestId('firecrawl_keys-rebase-draft-btn'));
+    await screen.findByTestId('firecrawl_keys-rebased-slots-notice');
+
+    expect(screen.getByTestId('firecrawl-slot-row-1')).toHaveAttribute('data-pending-confirm', 'true');
+    expect(screen.getByTestId('firecrawl-slot-row-2')).toHaveAttribute('data-pending-confirm', 'true');
+    expect(screen.getByTestId('firecrawl-slot-row-3')).toHaveAttribute('data-pending-confirm', 'true');
+    expect(screen.getByTestId('firecrawl-slot-badge-1')).toHaveTextContent('待确认');
+    expect(screen.getByTestId('firecrawl-slot-badge-2')).toHaveTextContent('待确认');
+    expect(screen.getByTestId('firecrawl-slot-badge-3')).toHaveTextContent('待确认');
+    expect(screen.getByTestId('firecrawl-slot-input-1')).toHaveValue('');
+    expect(screen.getByTestId('firecrawl-slot-input-2')).toHaveValue('');
+    expect(screen.getByTestId('firecrawl-slot-input-3')).toHaveValue('');
+    expect(screen.getByTestId('firecrawl-slot-input-4')).toHaveValue('fc-replaced-plaintext-01');
+    expect(screen.getByTestId('firecrawl-slot-input-5')).toHaveValue('fc-added-plaintext-02');
+    expect(screen.getByTestId('firecrawl-save-pool-btn')).toBeDisabled();
+    expect(screen.getByTestId('firecrawl-clear-all-btn')).toBeDisabled();
+
+    // Confirm Keep on slot #1 -> still 2 pending, Save and Clear All remain disabled
+    fireEvent.click(screen.getByTestId('firecrawl-confirm-keep-slot-1'));
+    expect(screen.getByTestId('firecrawl-slot-row-1')).toHaveAttribute('data-pending-confirm', 'false');
+    expect(screen.getByTestId('firecrawl-save-pool-btn')).toBeDisabled();
+    expect(screen.getByTestId('firecrawl-clear-all-btn')).toBeDisabled();
+
+    // Confirm Keep on slot #2 -> still 1 pending, Save and Clear All remain disabled
+    fireEvent.click(screen.getByTestId('firecrawl-confirm-keep-slot-2'));
+    expect(screen.getByTestId('firecrawl-slot-row-2')).toHaveAttribute('data-pending-confirm', 'false');
+    expect(screen.getByTestId('firecrawl-save-pool-btn')).toBeDisabled();
+    expect(screen.getByTestId('firecrawl-clear-all-btn')).toBeDisabled();
+
+    // Confirm Delete on slot #3 -> all latest slots confirmed, Save and Clear All become enabled
+    fireEvent.click(screen.getByTestId('firecrawl-confirm-delete-slot-3'));
+    expect(screen.getByTestId('firecrawl-save-pool-btn')).not.toBeDisabled();
+    expect(screen.getByTestId('firecrawl-clear-all-btn')).not.toBeDisabled();
+    fireEvent.click(screen.getByTestId('firecrawl-save-pool-btn'));
+
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 11,
+        values: {},
+        key_pools: {
+          firecrawl_keys: [
+            { keep_slot: 1, source_revision: 11 },
+            { keep_slot: 2, source_revision: 11 },
+            { value: 'fc-replaced-plaintext-01' },
+            { value: 'fc-added-plaintext-02' },
+          ],
+        },
+      });
+    });
+  });
+
+  it('Card B Firecrawl clear-all requires all rebased latest slots to be confirmed before submitting null pool', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const rev10Response = makeResponse({
+      revision: 10,
+      applied_revision: 10,
+      pending_apply: false,
+      fields: makeBatch2Fields({
+        FIRECRAWL_API_KEY: {
+          source: 'saved',
+          readonly: false,
+          configured: true,
+          slot_count: 2,
+          slots: [
+            { slot: 1, key: 'FIRECRAWL_API_KEY', configured: true, revision: 10 },
+            { slot: 2, key: 'FIRECRAWL_API_KEY_2', configured: true, revision: 10 },
+          ],
+          max_web_slots: 16,
+          env_exceeds_web_limit: false,
+          pool_warning: null,
+        },
+      }),
+    });
+    const rev11Response = makeResponse({
+      revision: 11,
+      applied_revision: 11,
+      pending_apply: false,
+      fields: makeBatch2Fields({
+        FIRECRAWL_API_KEY: {
+          source: 'saved',
+          readonly: false,
+          configured: true,
+          slot_count: 2,
+          slots: [
+            { slot: 1, key: 'FIRECRAWL_API_KEY', configured: true, revision: 11 },
+            { slot: 2, key: 'FIRECRAWL_API_KEY_2', configured: true, revision: 11 },
+          ],
+          max_web_slots: 16,
+          env_exceeds_web_limit: false,
+          pool_warning: null,
+        },
+      }),
+    });
+    mocks.fetchMock.mockResolvedValueOnce(rev10Response).mockResolvedValue(rev11Response);
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 12,
+      changed: ['FIRECRAWL_API_KEY', 'FIRECRAWL_API_KEY_2'],
+      pending_apply: false,
+      warnings: [],
+    });
+
+    renderPanel();
+    await screen.findByTestId('firecrawl-key-pool-section');
+
+    // Make local draft dirty on rev 10, then refresh into rev 11
+    fireEvent.change(screen.getByTestId('firecrawl-slot-input-1'), {
+      target: { value: 'fc-local-draft-01' },
+    });
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await screen.findByTestId('firecrawl_keys-stale-draft-notice');
+    expect(screen.getByTestId('firecrawl-clear-all-btn')).toBeDisabled();
+
+    // Keep draft -> latest slots #1/#2 are pending confirmation, clear-all must stay blocked
+    fireEvent.click(screen.getByTestId('firecrawl_keys-rebase-draft-btn'));
+    await screen.findByTestId('firecrawl_keys-rebased-slots-notice');
+    const clearAllBtn = screen.getByTestId('firecrawl-clear-all-btn');
+    expect(clearAllBtn).toBeDisabled();
+    fireEvent.click(clearAllBtn);
+    expect(mocks.updateMock).not.toHaveBeenCalled();
+
+    // Confirm slot #1 only -> slot #2 still pending, clear-all remains disabled
+    fireEvent.click(screen.getByTestId('firecrawl-confirm-keep-slot-1'));
+    expect(screen.getByTestId('firecrawl-clear-all-btn')).toBeDisabled();
+    fireEvent.click(screen.getByTestId('firecrawl-clear-all-btn'));
+    expect(mocks.updateMock).not.toHaveBeenCalled();
+
+    // Confirm slot #2 -> all latest slots confirmed, clear-all becomes enabled and submits null pool
+    fireEvent.click(screen.getByTestId('firecrawl-confirm-keep-slot-2'));
+    expect(screen.getByTestId('firecrawl-clear-all-btn')).not.toBeDisabled();
+    fireEvent.click(screen.getByTestId('firecrawl-clear-all-btn'));
+
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 11,
+        values: {},
+        key_pools: { firecrawl_keys: null },
+      });
+    });
+  });
+
+  it('Card B shows primary search unavailable on Everflow when backend reports primary_provider=null', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.profile = 'everflow';
+    mocks.fetchMock.mockResolvedValueOnce(
+      makeResponse({
+        profile: 'everflow',
+        revision: 14,
+        fields: makeBatch2Fields(),
+        search_routing: {
+          configured_search_api: 'gemini_grounding',
+          primary_provider: null,
+          primary_display_name: null,
+          providers: {
+            gemini_grounding: {
+              display_name: 'Gemini Grounding',
+              primary: false,
+              selectable: false,
+              status: 'standby',
+            },
+            tavily: { display_name: 'Tavily', primary: false, selectable: false, status: 'standby' },
+            serper: { display_name: 'Serper', primary: false, selectable: false, status: 'standby' },
+            bocha: { display_name: 'Bocha', primary: false, selectable: false, status: 'standby' },
+            exa: { display_name: 'Exa', primary: false, selectable: false, status: 'standby' },
+            parallel: { display_name: 'Parallel', primary: false, selectable: false, status: 'standby' },
+          },
+        },
+      }),
+    );
+
+    renderPanel();
+    await screen.findByTestId('web-search-card');
+
+    const hint = screen.getByTestId('web-search-routing-hint');
+    expect(hint).toHaveTextContent('gemini_grounding');
+    expect(hint).toHaveTextContent('尚未配置可用的默认主搜索服务商');
+    expect(hint).not.toHaveTextContent('当前生效默认主搜索服务商为 Gemini Grounding');
+  });
+
+  it('Card B renders backend-resolved primary search provider and member selectability (Bocha + Exa only)', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.fetchMock.mockResolvedValueOnce(
+      makeResponse({
+        revision: 14,
+        fields: makeBatch2Fields({
+          BOCHA_API_KEY: { source: 'saved', configured: true },
+          EXA_API_KEY: { source: 'saved', configured: true },
+        }),
+        search_routing: {
+          configured_search_api: 'tavily',
+          primary_provider: 'bocha',
+          primary_display_name: 'Bocha',
+          providers: {
+            tavily: { display_name: 'Tavily', primary: false, selectable: false, status: 'standby' },
+            serper: { display_name: 'Serper', primary: false, selectable: false, status: 'standby' },
+            bocha: { display_name: 'Bocha', primary: true, selectable: true, status: 'primary' },
+            exa: { display_name: 'Exa', primary: false, selectable: true, status: 'selectable' },
+            parallel: { display_name: 'Parallel', primary: false, selectable: false, status: 'standby' },
+          },
+        },
+      }),
+    );
+
+    renderPanel();
+    await screen.findByTestId('web-search-card');
+
+    expect(screen.getByTestId('web-search-routing-hint')).toHaveTextContent('Bocha');
+    expect(screen.getByTestId('web-search-routing-hint')).toHaveTextContent('tavily');
+    // Bocha is primary per backend manifest resolver even though Exa appears earlier in the form list
+    expect(screen.getByTestId('search-route-badge-BOCHA_API_KEY')).toHaveTextContent('当前默认主搜索');
+    expect(screen.getByTestId('search-route-badge-EXA_API_KEY')).toHaveTextContent('成员可选');
+    expect(screen.getByTestId('search-route-badge-TAVILY_API_KEY')).toHaveTextContent('待配置');
+  });
+
+  it('Card C opens rotation confirmation dialog on first web write when existing cloud computers exist (migrating from .env)', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.fetchMock.mockResolvedValue(
+      makeResponse({
+        revision: 16,
+        existing_cloud_computer_counts: { daytona: 2, e2b: 0 },
+        fields: makeBatch2Fields({
+          DAYTONA_API_KEY: {
+            source: 'unset',
+            readonly: false,
+            configured: false,
+          },
+        }),
+      }),
+    );
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 17,
+      changed: ['DAYTONA_API_KEY'],
+      pending_apply: false,
+      warnings: [],
+    });
+
+    renderPanel();
+    await screen.findByTestId('sandbox-card');
+
+    fireEvent.change(screen.getByTestId('input-DAYTONA_API_KEY'), {
+      target: { value: 'daytona-first-web-write-0001' },
+    });
+    fireEvent.click(screen.getByTestId('save-DAYTONA_API_KEY-btn'));
+
+    const dialog = await screen.findByTestId('cloud-key-rotation-dialog');
+    expect(dialog).toHaveTextContent('2');
+    expect(mocks.updateMock).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId('confirm-cloud-rotation-btn'));
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 16,
+        values: { DAYTONA_API_KEY: 'daytona-first-web-write-0001' },
+        confirm_cloud_key_rotation: true,
+      });
+    });
+  });
+
+  it('Card D renders backend-resolved effective_value across Core/Everflow defaults and env truthy forms while source controls restore-default', async () => {
+    await i18n.changeLanguage('zh-CN');
+    // Core defaults: artifact publishing ON (unset), colleague sharing OFF (unset), budget gate env '1' -> ON
+    mocks.profile = 'core';
+    mocks.fetchMock.mockResolvedValueOnce(
+      makeResponse({
+        profile: 'core',
+        revision: 18,
+        fields: makeBatch2Fields({
+          DALTON_ARTIFACT_PUBLISHING_ENABLED: {
+            source: 'unset',
+            readonly: false,
+            configured: false,
+            value: null,
+            effective_value: true,
+          },
+          DALTON_CAP_COLLEAGUE_SHARING: {
+            source: 'unset',
+            readonly: false,
+            configured: false,
+            value: null,
+            effective_value: false,
+          },
+          DALTON_BUDGET_GATE: {
+            source: 'env',
+            readonly: true,
+            configured: true,
+            value: '1',
+            effective_value: true,
+          },
+        }),
+      }),
+    );
+
+    const { unmount } = renderPanel();
+    await screen.findByTestId('general-policy-card');
+
+    const artifactSwitchCore = screen
+      .getByTestId('switch-row-DALTON_ARTIFACT_PUBLISHING_ENABLED')
+      .querySelector('button[role="switch"]');
+    expect(artifactSwitchCore).toHaveAttribute('aria-checked', 'true');
+    expect(screen.queryByTestId('reset-switch-DALTON_ARTIFACT_PUBLISHING_ENABLED')).not.toBeInTheDocument();
+
+    const sharingSwitchCore = screen
+      .getByTestId('switch-row-DALTON_CAP_COLLEAGUE_SHARING')
+      .querySelector('button[role="switch"]');
+    expect(sharingSwitchCore).toHaveAttribute('aria-checked', 'false');
+
+    const budgetSwitchCore = screen
+      .getByTestId('switch-row-DALTON_BUDGET_GATE')
+      .querySelector('button[role="switch"]');
+    expect(budgetSwitchCore).toHaveAttribute('aria-checked', 'true');
+    expect(budgetSwitchCore).toBeDisabled();
+    expect(screen.queryByTestId('reset-switch-DALTON_BUDGET_GATE')).not.toBeInTheDocument();
+
+    unmount();
+
+    // Everflow defaults: colleague sharing ON (unset), artifact publishing OFF (unset), env 'YES' -> ON, saved -> shows restore-default
+    mocks.profile = 'everflow';
+    mocks.fetchMock.mockResolvedValueOnce(
+      makeResponse({
+        profile: 'everflow',
+        revision: 19,
+        fields: makeBatch2Fields({
+          DALTON_ARTIFACT_PUBLISHING_ENABLED: {
+            source: 'unset',
+            readonly: false,
+            configured: false,
+            value: null,
+            effective_value: false,
+          },
+          DALTON_CAP_COLLEAGUE_SHARING: {
+            source: 'unset',
+            readonly: false,
+            configured: false,
+            value: null,
+            effective_value: true,
+          },
+          DALTON_COLLEAGUE_DISPATCH_ENABLED: {
+            source: 'saved',
+            readonly: false,
+            configured: true,
+            value: 'true',
+            effective_value: true,
+          },
+        }),
+      }),
+    );
+
+    renderPanel();
+    await screen.findByTestId('general-policy-card');
+
+    const artifactSwitchEf = screen
+      .getByTestId('switch-row-DALTON_ARTIFACT_PUBLISHING_ENABLED')
+      .querySelector('button[role="switch"]');
+    expect(artifactSwitchEf).toHaveAttribute('aria-checked', 'false');
+
+    const sharingSwitchEf = screen
+      .getByTestId('switch-row-DALTON_CAP_COLLEAGUE_SHARING')
+      .querySelector('button[role="switch"]');
+    expect(sharingSwitchEf).toHaveAttribute('aria-checked', 'true');
+    expect(screen.queryByTestId('reset-switch-DALTON_CAP_COLLEAGUE_SHARING')).not.toBeInTheDocument();
+
+    const dispatchSwitchEf = screen
+      .getByTestId('switch-row-DALTON_COLLEAGUE_DISPATCH_ENABLED')
+      .querySelector('button[role="switch"]');
+    expect(dispatchSwitchEf).toHaveAttribute('aria-checked', 'true');
+    expect(dispatchSwitchEf).not.toBeDisabled();
+    expect(screen.getByTestId('reset-switch-DALTON_COLLEAGUE_DISPATCH_ENABLED')).toBeInTheDocument();
+  });
+
+  it('keeps pending-apply banner across manual refresh until GET confirms applied_revision reaches target revision', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const initialRes = makeResponse({
+      revision: 24,
+      applied_revision: 24,
+      pending_apply: false,
+      fields: makeBatch2Fields(),
+    });
+    const pendingRes = makeResponse({
+      revision: 25,
+      applied_revision: 24,
+      pending_apply: true,
+      fields: makeBatch2Fields({ BRAND_NAME: { source: 'saved', configured: true, value: 'Acme' } }),
+    });
+    const appliedRes = makeResponse({
+      revision: 25,
+      applied_revision: 25,
+      pending_apply: false,
+      fields: makeBatch2Fields({ BRAND_NAME: { source: 'saved', configured: true, value: 'Acme' } }),
+    });
+    mocks.fetchMock
+      .mockResolvedValueOnce(initialRes)
+      .mockResolvedValueOnce(pendingRes)
+      .mockResolvedValueOnce(pendingRes)
+      .mockResolvedValue(appliedRes);
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 25,
+      changed: ['BRAND_NAME'],
+      pending_apply: true,
+      warnings: ['local_refresh_deferred'],
+    });
+
+    renderPanel();
+    await screen.findByTestId('general-policy-card');
+    expect(screen.queryByTestId('deployment-credentials-pending-apply-banner')).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId('input-BRAND_NAME'), { target: { value: 'Acme' } });
+    fireEvent.click(screen.getByTestId('save-BRAND_NAME-btn'));
+
+    await screen.findByTestId('deployment-credentials-pending-apply-banner');
+    expect(screen.getByTestId('deployment-credentials-pending-apply-badge')).toBeInTheDocument();
+
+    // First manual refresh: server still at applied_revision=24 (< 25) -> banner MUST persist
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await waitFor(() => {
+      expect(mocks.fetchMock).toHaveBeenCalledTimes(3);
+    });
+    expect(screen.getByTestId('deployment-credentials-pending-apply-banner')).toBeInTheDocument();
+    expect(screen.getByTestId('deployment-credentials-pending-apply-badge')).toBeInTheDocument();
+
+    // Second manual refresh: server confirms applied_revision=25 and pending_apply=false -> banner clears
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('deployment-credentials-pending-apply-banner')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('deployment-credentials-pending-apply-badge')).not.toBeInTheDocument();
+  });
+
+  it('keeps pending-apply banner and shows refresh error when manual refresh fails, then clears after retry confirms', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const initialRes = makeResponse({
+      revision: 24,
+      applied_revision: 24,
+      pending_apply: false,
+      fields: makeBatch2Fields(),
+    });
+    const pendingRes = makeResponse({
+      revision: 25,
+      applied_revision: 24,
+      pending_apply: true,
+      fields: makeBatch2Fields({ BRAND_NAME: { source: 'saved', configured: true, value: 'Acme' } }),
+    });
+    const appliedRes = makeResponse({
+      revision: 25,
+      applied_revision: 25,
+      pending_apply: false,
+      fields: makeBatch2Fields({ BRAND_NAME: { source: 'saved', configured: true, value: 'Acme' } }),
+    });
+    mocks.fetchMock
+      .mockResolvedValueOnce(initialRes)
+      .mockResolvedValueOnce(pendingRes)
+      .mockRejectedValueOnce(new Error('HTTP 500'))
+      .mockResolvedValueOnce(pendingRes)
+      .mockResolvedValue(appliedRes);
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 25,
+      changed: ['BRAND_NAME'],
+      pending_apply: true,
+      warnings: ['local_refresh_deferred'],
+    });
+
+    renderPanel();
+    await screen.findByTestId('general-policy-card');
+
+    fireEvent.change(screen.getByTestId('input-BRAND_NAME'), { target: { value: 'Acme' } });
+    fireEvent.click(screen.getByTestId('save-BRAND_NAME-btn'));
+
+    await screen.findByTestId('deployment-credentials-pending-apply-banner');
+    await waitFor(() => {
+      expect(mocks.fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    // Manual refresh fails -> refresh error appears while pending-apply banner & badge remain visible
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await screen.findByTestId('deployment-credentials-refresh-error');
+    expect(screen.getByTestId('deployment-credentials-pending-apply-banner')).toBeInTheDocument();
+    expect(screen.getByTestId('deployment-credentials-pending-apply-badge')).toBeInTheDocument();
+
+    // First retry succeeds but still at applied_revision=24 -> refresh error clears, pending-apply persists
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('deployment-credentials-refresh-error')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('deployment-credentials-pending-apply-banner')).toBeInTheDocument();
+
+    // Second retry confirms applied_revision=25 and pending_apply=false -> pending-apply clears
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('deployment-credentials-pending-apply-banner')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('deployment-credentials-pending-apply-badge')).not.toBeInTheDocument();
+  });
+
+  it('tracks target revision on save and refuses to show applied notice when another worker lags and auto-refresh fails', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const initialRes = makeResponse({
+      revision: 24,
+      applied_revision: 24,
+      pending_apply: false,
+      fields: makeBatch2Fields(),
+    });
+    const peerLaggingRes = makeResponse({
+      revision: 25,
+      applied_revision: 24,
+      pending_apply: true,
+      fields: makeBatch2Fields({ BRAND_NAME: { source: 'saved', configured: true, value: 'Acme' } }),
+    });
+    const allSyncedRes = makeResponse({
+      revision: 25,
+      applied_revision: 25,
+      pending_apply: false,
+      fields: makeBatch2Fields({ BRAND_NAME: { source: 'saved', configured: true, value: 'Acme' } }),
+    });
+    mocks.fetchMock
+      .mockResolvedValueOnce(initialRes)
+      .mockRejectedValueOnce(new Error('HTTP 500'))
+      .mockResolvedValueOnce(peerLaggingRes)
+      .mockResolvedValue(allSyncedRes);
+    // Saving worker applied rev 25 locally while another active worker is still on rev 24;
+    // even if PUT returned pending_apply=false, the UI tracks target revision 25 until GET confirms.
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 25,
+      changed: ['BRAND_NAME'],
+      pending_apply: false,
+      warnings: [],
+    });
+
+    renderPanel();
+    await screen.findByTestId('general-policy-card');
+    expect(screen.queryByTestId('deployment-credentials-pending-apply-banner')).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId('input-BRAND_NAME'), { target: { value: 'Acme' } });
+    fireEvent.click(screen.getByTestId('save-BRAND_NAME-btn'));
+
+    // Auto-refresh after save fails while cache still holds old rev 24 (pending_apply: false):
+    // page MUST keep pending-apply banner for v25, show refresh error, and NOT show "已生效".
+    await screen.findByTestId('deployment-credentials-refresh-error');
+    expect(screen.getByTestId('deployment-credentials-pending-apply-banner')).toHaveTextContent('v25');
+    expect(screen.getByTestId('deployment-credentials-pending-apply-badge')).toBeInTheDocument();
+    expect(screen.getByTestId('deployment-credentials-notice')).not.toHaveTextContent('已生效');
+
+    // Manual refresh succeeds but peer worker is still at applied_revision=24 -> banner persists, still not "已生效"
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('deployment-credentials-refresh-error')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('deployment-credentials-pending-apply-banner')).toHaveTextContent('v25');
+    expect(screen.queryByTestId('deployment-credentials-notice')).not.toBeInTheDocument();
+
+    // Next manual refresh confirms all workers reached applied_revision=25 and pending_apply=false ->
+    // pending-apply clears and "已加密保存并生效" notice is finally displayed.
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('deployment-credentials-pending-apply-banner')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('deployment-credentials-pending-apply-badge')).not.toBeInTheDocument();
+    expect(screen.getByTestId('deployment-credentials-notice')).toHaveTextContent(
+      '已加密保存并生效（当前版本 v25）',
+    );
+  });
+
+  it('Card E APNs private key uses default-masked multiline input, preserves PEM newlines, and clears draft after save', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.fetchMock.mockResolvedValue(
+      makeResponse({
+        revision: 30,
+        applied_revision: 30,
+        pending_apply: false,
+        fields: makeBatch2Fields(),
+      }),
+    );
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 31,
+      changed: ['APNS_KEY_ID', 'APNS_TEAM_ID', 'APNS_PRIVATE_KEY', 'APNS_BUNDLE_IDS'],
+      pending_apply: false,
+      warnings: [],
+    });
+
+    renderPanel();
+    await screen.findByTestId('extensions-push-card');
+
+    fireEvent.click(screen.getByTestId('toggle-apns-section'));
+    const pemInput = screen.getByTestId('input-APNS_PRIVATE_KEY');
+    expect(pemInput.tagName).toBe('TEXTAREA');
+    expect(pemInput).toHaveAttribute('data-masked', 'true');
+
+    // Toggle visibility reveals and hides again
+    fireEvent.click(screen.getByTestId('toggle-apns-private-key-visibility'));
+    expect(pemInput).toHaveAttribute('data-masked', 'false');
+
+    const samplePem =
+      '-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEH\n-----END PRIVATE KEY-----';
+    fireEvent.change(screen.getByTestId('input-APNS_KEY_ID'), { target: { value: 'AB12CD34EF' } });
+    fireEvent.change(screen.getByTestId('input-APNS_TEAM_ID'), { target: { value: '9876543210' } });
+    fireEvent.change(pemInput, { target: { value: samplePem } });
+    fireEvent.change(screen.getByTestId('input-APNS_BUNDLE_IDS'), {
+      target: { value: 'com.example.app' },
+    });
+
+    fireEvent.click(screen.getByTestId('save-apns-btn'));
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 30,
+        values: {
+          APNS_KEY_ID: 'AB12CD34EF',
+          APNS_TEAM_ID: '9876543210',
+          APNS_PRIVATE_KEY: samplePem,
+          APNS_BUNDLE_IDS: 'com.example.app',
+        },
+      });
+    });
+
+    // After save success, draft is cleared and input reverts to masked
+    await waitFor(() => {
+      expect(screen.getByTestId('input-APNS_PRIVATE_KEY')).toHaveValue('');
+      expect(screen.getByTestId('input-APNS_PRIVATE_KEY')).toHaveAttribute('data-masked', 'true');
+    });
+
+    // Pasting a new private key after revealing and saving stays masked
+    const nextPem =
+      '-----BEGIN PRIVATE KEY-----\nNEXTKEYLINE1234567890\n-----END PRIVATE KEY-----';
+    fireEvent.change(screen.getByTestId('input-APNS_PRIVATE_KEY'), { target: { value: nextPem } });
+    expect(screen.getByTestId('input-APNS_PRIVATE_KEY')).toHaveValue(nextPem);
+    expect(screen.getByTestId('input-APNS_PRIVATE_KEY')).toHaveAttribute('data-masked', 'true');
   });
 });

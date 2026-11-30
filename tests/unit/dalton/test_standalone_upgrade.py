@@ -39,6 +39,7 @@ def _make_fake_env(
     drain_sleep_s: float = 0.0,
     alembic_sleep_s: float = 0.0,
     up_rc: int = 0,
+    build_rc: int = 0,
     health_rc: int = 0,
     docker_tag_rc: int = 0,
     running_services: str | None = None,
@@ -179,8 +180,11 @@ if [[ "${{1:-}}" == "compose" ]]; then
       echo "img1234567890"
       exit 0
       ;;
-    stop|build)
+    stop)
       exit 0
+      ;;
+    build)
+      exit {build_rc}
       ;;
     up)
       exit {up_rc}
@@ -5237,3 +5241,1403 @@ sys.exit(0)
     assert "EGRESS_RELAY_BASE_URL" in res.stdout, res.stdout
     assert "env_tokens.sh" in res.stdout, res.stdout
     assert "migrate_renamed_env_keys" in res.stdout, res.stdout
+
+
+def _active_env_lines(env_text: str) -> dict[str, list[str]]:
+    """Return active (non-comment, non-multiline-interior) top-level assignment lines per key."""
+    import re
+
+    line_re = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[=:](.*)$")
+    result: dict[str, list[str]] = {}
+    in_quote: str | None = None
+
+    def _find_unescaped(s: str, start: int, q: str) -> int:
+        i = start
+        while i < len(s):
+            if s[i] == "\\" and i + 1 < len(s):
+                i += 2
+                continue
+            if s[i] == q:
+                return i
+            i += 1
+        return -1
+
+    for raw in env_text.splitlines():
+        if in_quote is not None:
+            if _find_unescaped(raw, 0, in_quote) >= 0:
+                in_quote = None
+            continue
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = line_re.match(raw)
+        if not m:
+            continue
+        key, rhs = m.group(1), m.group(2).lstrip(" \t")
+        result.setdefault(key, []).append(raw)
+        if rhs.startswith(("'", '"')):
+            q = rhs[0]
+            if _find_unescaped(rhs, 1, q) < 0:
+                in_quote = q
+    return result
+
+
+def test_standalone_upgrade_releases_only_marked_defaults_and_preserves_unmarked_and_invite_domain(
+    tmp_path: Path,
+) -> None:
+    """Step 2c: default upgrade releases only `# generated-by: dalton-init-default` entries among
+    the 4 web-managed keys, preserves unmarked operator configs, preserves all
+    DALTON_INVITE_EMAIL_DOMAIN entries (even when marked), ignores markers inside quotes and
+    multiline values, and writes a 0600 `.upgrade-backup/.env.pre-unlock-*` backup before rewriting.
+    """
+    import stat
+
+    work_dir, release_dir, fake_bin, _trace = _make_fake_env(
+        tmp_path,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        migrate_rc=0,
+        drain_counts=("0",),
+    )
+    env_file = work_dir / ".env"
+    orig_text = env_file.read_text(encoding="utf-8") + (
+        "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+        "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+        "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n"
+        "DALTON_TIMEZONE=UTC # generated-by: dalton-init-default\n"
+        "BRAND_NAME=AcmeResearch\n"
+        'VITE_BRAND_NAME="Acme # generated-by: dalton-init-default"\n'
+        "DALTON_INVITE_EMAIL_DOMAIN=team.acme.example.com # generated-by: dalton-init-default\n"
+        "DALTON_EDGE_PORT=8088 # generated-by: dalton-init-default\n"
+        'APNS_PRIVATE_KEY="-----BEGIN KEY-----\n'
+        "BRAND_NAME=inside-multiline # generated-by: dalton-init-default\n"
+        '-----END KEY-----"\n'
+    )
+    env_file.write_text(orig_text, encoding="utf-8")
+    env_file.chmod(0o600)
+
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:/usr/bin:/bin",
+        "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5",
+    }
+    res = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(work_dir),
+            "--release-dir",
+            str(release_dir),
+            "--skip-build",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    updated_text = env_file.read_text(encoding="utf-8")
+    active = _active_env_lines(updated_text)
+    assert "SANDBOX_PROVIDER" not in active
+    assert "DALTON_TIMEZONE" not in active
+    assert "# unlocked-for-web-settings: SANDBOX_PROVIDER=docker # generated-by: dalton-init-default" in updated_text
+    assert "# unlocked-for-web-settings: DALTON_TIMEZONE=UTC # generated-by: dalton-init-default" in updated_text
+
+    # Unmarked operator entries, quoted literal containing marker text, all DALTON_INVITE_EMAIL_DOMAIN,
+    # non-target marked defaults, and multiline quoted values remain intact.
+    assert active["BRAND_NAME"] == ["BRAND_NAME=AcmeResearch"]
+    assert active["VITE_BRAND_NAME"] == ['VITE_BRAND_NAME="Acme # generated-by: dalton-init-default"']
+    assert active["DALTON_INVITE_EMAIL_DOMAIN"] == [
+        "DALTON_INVITE_EMAIL_DOMAIN=team.acme.example.com # generated-by: dalton-init-default"
+    ]
+    assert "DALTON_EDGE_PORT=8088 # generated-by: dalton-init-default" in active["DALTON_EDGE_PORT"]
+    assert "BRAND_NAME=inside-multiline # generated-by: dalton-init-default" in updated_text
+
+    pre_unlock_files = sorted((work_dir / ".upgrade-backup").glob(".env.pre-unlock-*"))
+    assert len(pre_unlock_files) == 1, pre_unlock_files
+    assert stat.S_IMODE(pre_unlock_files[0].stat().st_mode) == 0o600
+    assert pre_unlock_files[0].read_text(encoding="utf-8") == orig_text
+
+
+def test_standalone_upgrade_preserves_unmarked_settings_without_writing_pre_unlock_backup(
+    tmp_path: Path,
+) -> None:
+    """Step 2c: without `--unlock-web-settings`, unmarked operator entries (and mixed
+    marked+unmarked duplicate entries) stay untouched and no `.env.pre-unlock-*` file is created.
+    """
+    work_dir, release_dir, fake_bin, _trace = _make_fake_env(
+        tmp_path,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        migrate_rc=0,
+        drain_counts=("0",),
+    )
+    env_file = work_dir / ".env"
+    orig_text = env_file.read_text(encoding="utf-8") + (
+        "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+        "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+        "SANDBOX_PROVIDER=docker\n"
+        "BRAND_NAME=Dalton # generated-by: dalton-init-default\n"
+        "BRAND_NAME=OperatorOverride\n"
+        "VITE_BRAND_NAME=OperatorOverride\n"
+        "DALTON_TIMEZONE=Asia/Shanghai\n"
+        "DALTON_INVITE_EMAIL_DOMAIN=corp.example.com\n"
+    )
+    env_file.write_text(orig_text, encoding="utf-8")
+    env_file.chmod(0o600)
+
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:/usr/bin:/bin",
+        "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5",
+    }
+    res = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(work_dir),
+            "--release-dir",
+            str(release_dir),
+            "--skip-build",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    assert env_file.read_text(encoding="utf-8") == orig_text
+    assert list((work_dir / ".upgrade-backup").glob(".env.pre-unlock-*")) == []
+
+
+def test_standalone_upgrade_unlock_web_settings_flag_unlocks_four_keys_and_writes_0600_backup(
+    tmp_path: Path,
+) -> None:
+    """Step 2c: `--unlock-web-settings` explicitly unlocks SANDBOX_PROVIDER, BRAND_NAME,
+    VITE_BRAND_NAME, and DALTON_TIMEZONE (even without installer marker), preserves
+    DALTON_INVITE_EMAIL_DOMAIN, and writes a strict 0600 `.upgrade-backup/.env.pre-unlock-*`.
+    """
+    import stat
+
+    work_dir, release_dir, fake_bin, _trace = _make_fake_env(
+        tmp_path,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        migrate_rc=0,
+        drain_counts=("0",),
+    )
+    env_file = work_dir / ".env"
+    orig_text = env_file.read_text(encoding="utf-8") + (
+        "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+        "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+        "SANDBOX_PROVIDER=docker\n"
+        "BRAND_NAME=LegacyCorp\n"
+        "VITE_BRAND_NAME=LegacyCorp\n"
+        "DALTON_TIMEZONE=Asia/Shanghai\n"
+        "DALTON_INVITE_EMAIL_DOMAIN=team.legacy.example.com\n"
+    )
+    env_file.write_text(orig_text, encoding="utf-8")
+    # Even if .env starts overly permissive (0644), the pre-unlock backup must be strictly 0600.
+    env_file.chmod(0o644)
+
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:/usr/bin:/bin",
+        "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5",
+    }
+    res = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(work_dir),
+            "--release-dir",
+            str(release_dir),
+            "--skip-build",
+            "--unlock-web-settings",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    updated_text = env_file.read_text(encoding="utf-8")
+    active = _active_env_lines(updated_text)
+    for unlocked_key in ("SANDBOX_PROVIDER", "BRAND_NAME", "VITE_BRAND_NAME", "DALTON_TIMEZONE"):
+        assert unlocked_key not in active, f"{unlocked_key} should be unlocked in .env"
+    assert active["DALTON_INVITE_EMAIL_DOMAIN"] == [
+        "DALTON_INVITE_EMAIL_DOMAIN=team.legacy.example.com"
+    ]
+
+    pre_unlock_files = sorted((work_dir / ".upgrade-backup").glob(".env.pre-unlock-*"))
+    assert len(pre_unlock_files) == 1, pre_unlock_files
+    assert stat.S_IMODE(pre_unlock_files[0].stat().st_mode) == 0o600
+    assert pre_unlock_files[0].read_text(encoding="utf-8") == orig_text
+    assert ".env.pre-unlock-" in res.stdout
+
+
+def test_standalone_upgrade_abort_auto_restores_env_from_pre_unlock_backup(
+    tmp_path: Path,
+) -> None:
+    """Step 2c: mid-upgrade failure triggering `restore_pre_upgrade_files_and_images()`
+    automatically restores `.env` byte-for-byte from `.upgrade-backup/.env.pre-unlock-*`
+    (tested for both default marked release and `--unlock-web-settings`).
+    """
+    import stat
+
+    for case_name, extra_flags, extra_env in (
+        (
+            "default-marked-abort",
+            [],
+            "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n"
+            "DALTON_TIMEZONE=UTC # generated-by: dalton-init-default\n",
+        ),
+        (
+            "explicit-unlock-abort",
+            ["--unlock-web-settings"],
+            "SANDBOX_PROVIDER=docker\n"
+            "BRAND_NAME=CorpBrand\n"
+            "VITE_BRAND_NAME=CorpBrand\n"
+            "DALTON_TIMEZONE=America/New_York\n",
+        ),
+    ):
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        work_dir, release_dir, fake_bin, _trace = _make_fake_env(
+            case_dir,
+            compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+            pre_up="148",
+            pre_da="d046",
+            post_up="148",
+            post_da="d046",
+            drain_exit_rc=1,
+            drain_counts=("",),
+        )
+        env_file = work_dir / ".env"
+        orig_text = env_file.read_text(encoding="utf-8") + extra_env
+        env_file.write_text(orig_text, encoding="utf-8")
+        env_file.chmod(0o600)
+
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "3",
+            "DALTON_MIGRATE_DRAIN_EXEC_TIMEOUT_S": "2",
+            "DALTON_RECOVERY_HEALTH_RETRIES": "2",
+            "DALTON_RECOVERY_HEALTH_SLEEP_S": "0",
+        }
+        res = subprocess.run(
+            [
+                "bash",
+                str(_UPGRADE_SCRIPT),
+                "--work-dir",
+                str(work_dir),
+                "--release-dir",
+                str(release_dir),
+                "--skip-build",
+                *extra_flags,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode != 0, case_name
+        assert "ALREADY restored the pre-upgrade release files, .env" in res.stderr, (
+            f"{case_name}:\n{res.stderr}"
+        )
+
+        pre_unlock_files = sorted((work_dir / ".upgrade-backup").glob(".env.pre-unlock-*"))
+        assert len(pre_unlock_files) == 1, f"{case_name}: {pre_unlock_files}"
+        assert stat.S_IMODE(pre_unlock_files[0].stat().st_mode) == 0o600
+        assert pre_unlock_files[0].read_text(encoding="utf-8") == orig_text
+        # .env was automatically restored byte-for-byte from .env.pre-unlock-*
+        assert env_file.read_text(encoding="utf-8") == orig_text
+        assert "# unlocked-for-web-settings:" not in env_file.read_text(encoding="utf-8")
+
+
+def test_standalone_init_fresh_install_omits_web_settings_marks_defaults_and_compose_default(
+    tmp_path: Path,
+) -> None:
+    """Step 2c: fresh `init.sh` omits SANDBOX_PROVIDER, BRAND_NAME, VITE_BRAND_NAME,
+    DALTON_TIMEZONE, and loopback DALTON_INVITE_EMAIL_DOMAIN; marks remaining installer
+    defaults with `# generated-by: dalton-init-default`; and `docker-compose.core.yml`
+    omits default `SANDBOX_PROVIDER` injection while core config defaults to `docker`.
+    """
+    import yaml
+
+    from ptc_agent.config.utils import resolve_sandbox_provider
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        "#!/bin/bash\n"
+        'if [[ "${1:-}" == "version" ]]; then echo "28.0.1"; exit 0; fi\n'
+        'if [[ "${1:-}" == "compose" && "${2:-}" == "version" ]]; then echo "v2.24.4"; exit 0; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    py_link = fake_bin / "python3"
+    py_link.symlink_to(_REPO_ROOT / ".venv/bin/python")
+    base_env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+
+    def _stage_and_run(name: str, extra_args: list[str]) -> tuple[Path, str]:
+        inst = tmp_path / name
+        scripts_dir = inst / "scripts/standalone"
+        scripts_dir.mkdir(parents=True)
+        for fname in ("init.sh", "env_tokens.sh", "_compose_env.sh"):
+            dst = scripts_dir / fname
+            shutil.copy2(_REPO_ROOT / "scripts/standalone" / fname, dst)
+        shutil.copy2(_REPO_ROOT / ".env.core.example", inst / ".env.core.example")
+        res = subprocess.run(
+            [
+                "bash",
+                str(scripts_dir / "init.sh"),
+                "--non-interactive",
+                "--skip-sandbox-build",
+                *extra_args,
+            ],
+            cwd=str(inst),
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"{name}: stdout={res.stdout}\nstderr={res.stderr}"
+        env_path = inst / ".env"
+        return env_path, env_path.read_text(encoding="utf-8")
+
+    # 1. Loopback fresh install omits the 4 web-managed keys AND loopback DALTON_INVITE_EMAIL_DOMAIN.
+    _lb_path, lb_text = _stage_and_run("fresh-loopback", ["--domain", "localhost"])
+    lb_active = _active_env_lines(lb_text)
+    for omitted in (
+        "SANDBOX_PROVIDER",
+        "BRAND_NAME",
+        "VITE_BRAND_NAME",
+        "DALTON_TIMEZONE",
+        "DALTON_INVITE_EMAIL_DOMAIN",
+    ):
+        assert omitted not in lb_active, f"Loopback fresh install must omit {omitted}: {lb_active.get(omitted)}"
+
+    for marked_key in (
+        "APP_ENV",
+        "DALTON_PROFILE",
+        "DALTON_HOST_PLATFORM",
+        "HOST_MODE",
+        "COMPOSE_PROJECT_NAME",
+        "SANDBOX_DOCKER_NETWORK",
+        "SERVER_SANDBOX_URL",
+        "VITE_BRAND_MARK",
+        "VITE_DALTON_UI",
+        "DALTON_EDGE_PORT",
+        "DALTON_CORE_INTERNAL_SUBNET",
+        "DALTON_TRUSTED_PROXY_HOPS",
+        "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL",
+        "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME",
+        "DALTON_CAP_COMPANY_WIKI",
+        "DALTON_RESEARCH_HOST_URL",
+        "DALTON_TLS_CERT_DIR",
+    ):
+        assert marked_key in lb_active, f"Missing expected installer default {marked_key}"
+        assert lb_active[marked_key][-1].endswith("# generated-by: dalton-init-default"), (
+            f"Expected installer default marker on {marked_key}: {lb_active[marked_key]!r}"
+        )
+    assert not lb_active["DB_PASSWORD"][-1].endswith("# generated-by: dalton-init-default")
+
+    # 2. Public domain fresh install still omits the 4 keys, and writes marked DALTON_INVITE_EMAIL_DOMAIN.
+    _pub_path, pub_text = _stage_and_run("fresh-public", ["--domain", "dalton.example.com"])
+    pub_active = _active_env_lines(pub_text)
+    for omitted in ("SANDBOX_PROVIDER", "BRAND_NAME", "VITE_BRAND_NAME", "DALTON_TIMEZONE"):
+        assert omitted not in pub_active, f"Public fresh install must omit {omitted}"
+    assert pub_active["DALTON_INVITE_EMAIL_DOMAIN"] == [
+        "DALTON_INVITE_EMAIL_DOMAIN=team.dalton.example.com # generated-by: dalton-init-default"
+    ]
+
+    # 3. docker-compose.core.yml removes SANDBOX_PROVIDER injection; core YAML/code defaults to docker.
+    class _ComposeLoader(yaml.SafeLoader):
+        pass
+
+    def _passthrough(loader: yaml.SafeLoader, node: yaml.Node) -> object:
+        if isinstance(node, yaml.MappingNode):
+            return loader.construct_mapping(node)
+        if isinstance(node, yaml.SequenceNode):
+            return loader.construct_sequence(node)
+        return loader.construct_scalar(node)
+
+    _ComposeLoader.add_constructor("!reset", _passthrough)
+    _ComposeLoader.add_constructor("!override", _passthrough)
+
+    compose_cfg = yaml.load(
+        (_REPO_ROOT / "docker-compose.core.yml").read_text(encoding="utf-8"),
+        Loader=_ComposeLoader,
+    )
+    backend_env = compose_cfg["services"]["backend"]["environment"]
+    assert "SANDBOX_PROVIDER" not in backend_env
+
+    core_agent_cfg = yaml.safe_load(
+        (_REPO_ROOT / "agent_config.core.yaml").read_text(encoding="utf-8")
+    )
+    assert resolve_sandbox_provider(core_agent_cfg, autodetect=False, environ={}) == "docker"
+    assert resolve_sandbox_provider(core_agent_cfg, autodetect=True, environ={}) == "docker"
+
+
+def test_standalone_upgrade_build_failure_auto_restores_env_byte_for_byte(
+    tmp_path: Path,
+) -> None:
+    """Step 2c r2 #1: once `.env` is rewritten (default marked release or
+    `--unlock-web-settings`), ANY subsequent failure — including `docker compose build`
+    failure before migrations or an unrecovered `migrate` failure — automatically restores
+    `.env` byte-for-byte from the 0600 `.upgrade-backup/.env.pre-unlock-*` backup.
+    """
+    import stat
+
+    cases = (
+        (
+            "build-fail-default-marked",
+            [],
+            dict(build_rc=1, migrate_rc=0, pre_da="d046", post_da="d049"),
+            "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n"
+            "DALTON_TIMEZONE=UTC # generated-by: dalton-init-default\n",
+            False,
+        ),
+        (
+            "build-fail-explicit-unlock",
+            ["--unlock-web-settings"],
+            dict(build_rc=1, migrate_rc=0, pre_da="d046", post_da="d049"),
+            "SANDBOX_PROVIDER=docker\n"
+            "BRAND_NAME=CorpBrand\n"
+            "VITE_BRAND_NAME=CorpBrand\n"
+            "DALTON_TIMEZONE=Asia/Shanghai\n",
+            False,
+        ),
+        (
+            "migrate-unknown-fail-explicit-unlock",
+            ["--unlock-web-settings", "--skip-build"],
+            dict(build_rc=0, migrate_rc=1, pre_da="d042", post_da="d042"),
+            "SANDBOX_PROVIDER=docker\n"
+            "BRAND_NAME=CorpBrand\n",
+            True,
+        ),
+    )
+
+    for case_name, extra_flags, fake_kwargs, extra_env, skip_build in cases:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        work_dir, release_dir, fake_bin, _trace = _make_fake_env(
+            case_dir,
+            compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+            pre_up="148",
+            post_up="148",
+            drain_counts=("0",),
+            **fake_kwargs,
+        )
+        env_file = work_dir / ".env"
+        # Omit DALTON_RESEARCH_HOST_TOKEN intentionally so ensure_research_host_tokens also
+        # runs after unlock; restoration from .env.pre-unlock-* must still match original bytes.
+        orig_bytes = (env_file.read_text(encoding="utf-8") + extra_env).encode("utf-8")
+        env_file.write_bytes(orig_bytes)
+        env_file.chmod(0o600)
+
+        cmd = [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(work_dir),
+            "--release-dir",
+            str(release_dir),
+            *extra_flags,
+        ]
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "3",
+        }
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        assert res.returncode != 0, f"{case_name} unexpectedly succeeded:\n{res.stdout}\n{res.stderr}"
+        assert "Automatically restored" in res.stderr, f"{case_name}:\n{res.stderr}"
+        assert "already automatically restored" in res.stderr, f"{case_name}:\n{res.stderr}"
+        if not skip_build:
+            assert "Building updated service images" in res.stdout, res.stdout
+
+        pre_unlock_files = sorted((work_dir / ".upgrade-backup").glob(".env.pre-unlock-*"))
+        assert len(pre_unlock_files) == 1, f"{case_name}: {pre_unlock_files}"
+        assert stat.S_IMODE(pre_unlock_files[0].stat().st_mode) == 0o600
+        backup_bytes = pre_unlock_files[0].read_bytes()
+        assert backup_bytes == orig_bytes
+        # .env on disk matches the 0600 backup byte-for-byte
+        assert env_file.read_bytes() == backup_bytes
+        assert env_file.read_bytes() == orig_bytes
+
+
+def test_standalone_upgrade_default_mode_handles_single_quote_multiline_and_skips_unsafe(
+    tmp_path: Path,
+) -> None:
+    """Step 2c r3/r4 (default mode): keeps inner lines of ordinary multiline single-quoted
+    values untouched, comments all lines of a marked multiline target value, and skips
+    rewriting with a NOTICE (no backup, `.env` byte-for-byte unchanged) whenever any
+    single-quoted value or target key assignment contains `\\'` or unparseable quoting.
+    """
+    import stat
+
+    # Part A: valid ordinary multiline single-quoted values (without `\'`).
+    dir_ok = tmp_path / "default-sq-literal"
+    dir_ok.mkdir()
+    work_ok, release_ok, fake_bin_ok, _trace_ok = _make_fake_env(
+        dir_ok,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        migrate_rc=0,
+        drain_counts=("0",),
+    )
+    env_ok = work_ok / ".env"
+    orig_ok = env_ok.read_text(encoding="utf-8") + (
+        "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+        "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+        "CUSTOM_MULTILINE='first line\n"
+        "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n"
+        "BRAND_NAME=InsideOther # generated-by: dalton-init-default\n"
+        "end of custom'\n"
+        "LITERAL_BACKSLASH='contains \\ inside'\n"
+        "BRAND_NAME='Acme\n"
+        "Research' # generated-by: dalton-init-default\n"
+        "DALTON_TIMEZONE=UTC # generated-by: dalton-init-default\n"
+    )
+    env_ok.write_text(orig_ok, encoding="utf-8")
+    env_ok.chmod(0o600)
+
+    res_ok = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(work_ok),
+            "--release-dir",
+            str(release_ok),
+            "--skip-build",
+        ],
+        env={**os.environ, "PATH": f"{fake_bin_ok}:/usr/bin:/bin", "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ok.returncode == 0, f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}"
+    updated_ok = env_ok.read_text(encoding="utf-8")
+    # Inner lines of CUSTOM_MULTILINE remain intact (not commented out)
+    assert (
+        "CUSTOM_MULTILINE='first line\n"
+        "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n"
+        "BRAND_NAME=InsideOther # generated-by: dalton-init-default\n"
+        "end of custom'\n"
+    ) in updated_ok
+    # LITERAL_BACKSLASH (no `\'`) closed on its own line without swallowing BRAND_NAME
+    assert "LITERAL_BACKSLASH='contains \\ inside'\n" in updated_ok
+    # Marked multiline BRAND_NAME has BOTH lines commented out cleanly
+    assert "# unlocked-for-web-settings: BRAND_NAME='Acme\n" in updated_ok
+    assert "# unlocked-for-web-settings: Research' # generated-by: dalton-init-default\n" in updated_ok
+    assert "# unlocked-for-web-settings: DALTON_TIMEZONE=UTC # generated-by: dalton-init-default\n" in updated_ok
+    active_ok = _active_env_lines(updated_ok)
+    assert "BRAND_NAME" not in active_ok
+    assert "DALTON_TIMEZONE" not in active_ok
+    assert "SANDBOX_PROVIDER" not in active_ok
+    assert active_ok["LITERAL_BACKSLASH"] == ["LITERAL_BACKSLASH='contains \\ inside'"]
+    pre_ok = sorted((work_ok / ".upgrade-backup").glob(".env.pre-unlock-*"))
+    assert len(pre_ok) == 1
+    assert stat.S_IMODE(pre_ok[0].stat().st_mode) == 0o600
+    assert pre_ok[0].read_text(encoding="utf-8") == orig_ok
+
+    # Part B: unsafe/ambiguous syntax (including `\'` in any single-quoted value or in a
+    # target key assignment, or an unclosed single quote) -> `.env` byte-for-byte unchanged,
+    # NOTICE printed with manual key names, and no pre-unlock backup written.
+    for case_name, bad_snippet in (
+        (
+            "default-unsafe-bs-sq-boundary",
+            "CUSTOM='prefix\\'\n"
+            "BRAND_NAME=inside # generated-by: dalton-init-default\n"
+            "# tail'\n",
+        ),
+        (
+            "default-unsafe-trailing-after-bs-sq",
+            "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n"
+            "BRAND_NAME='O\\'Reilly\n"
+            "Research' # generated-by: dalton-init-default\n",
+        ),
+        (
+            "default-unsafe-target-unquoted-bs-sq",
+            "BRAND_NAME=O\\'Reilly # generated-by: dalton-init-default\n",
+        ),
+        (
+            "default-unsafe-unclosed-sq",
+            "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n"
+            "BROKEN_QUOTE='never closed\n",
+        ),
+    ):
+        dir_bad = tmp_path / case_name
+        dir_bad.mkdir()
+        work_bad, release_bad, fake_bin_bad, _trace_bad = _make_fake_env(
+            dir_bad,
+            compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+            pre_up="148",
+            pre_da="d046",
+            post_up="148",
+            post_da="d049",
+            migrate_rc=0,
+            drain_counts=("0",),
+        )
+        env_bad = work_bad / ".env"
+        orig_bad_bytes = (
+            env_bad.read_text(encoding="utf-8")
+            + "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+            + "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+            + bad_snippet
+        ).encode("utf-8")
+        env_bad.write_bytes(orig_bad_bytes)
+        env_bad.chmod(0o600)
+
+        res_bad = subprocess.run(
+            [
+                "bash",
+                str(_UPGRADE_SCRIPT),
+                "--work-dir",
+                str(work_bad),
+                "--release-dir",
+                str(release_bad),
+                "--skip-build",
+            ],
+            env={**os.environ, "PATH": f"{fake_bin_bad}:/usr/bin:/bin", "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_bad.returncode == 0, f"{case_name}\nstdout:\n{res_bad.stdout}\nstderr:\n{res_bad.stderr}"
+        assert "NOTICE: unlock_web_settings_env skipped" in res_bad.stderr, case_name
+        for key_name in ("SANDBOX_PROVIDER", "BRAND_NAME", "VITE_BRAND_NAME", "DALTON_TIMEZONE"):
+            assert key_name in res_bad.stderr, f"{case_name}: missing {key_name} in NOTICE"
+        assert env_bad.read_bytes() == orig_bad_bytes, case_name
+        assert list((work_bad / ".upgrade-backup").glob(".env.pre-unlock-*")) == [], case_name
+
+
+def test_standalone_upgrade_unlock_flag_handles_single_quote_multiline_and_skips_unsafe(
+    tmp_path: Path,
+) -> None:
+    """Step 2c r3/r4 (`--unlock-web-settings` mode): comments out ordinary multiline target
+    assignments completely, keeps target-looking lines inside another key's multiline
+    single-quoted value intact, and leaves `.env` byte-for-byte untouched with a NOTICE
+    (no backup) whenever any single-quoted value or target assignment contains `\\'`,
+    trailing non-comment text after a closing quote, or unexpected continuation lines.
+    """
+    import stat
+
+    # Part A: ordinary multiline single-quoted values without `\'`.
+    dir_ok = tmp_path / "unlock-sq-literal"
+    dir_ok.mkdir()
+    work_ok, release_ok, fake_bin_ok, _trace_ok = _make_fake_env(
+        dir_ok,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        migrate_rc=0,
+        drain_counts=("0",),
+    )
+    env_ok = work_ok / ".env"
+    orig_ok = env_ok.read_text(encoding="utf-8") + (
+        "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+        "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+        "OTHER_CERT='header\n"
+        "SANDBOX_PROVIDER=docker\n"
+        "footer'\n"
+        "BRAND_NAME='Acme Research'\n"
+        "API_TOKEN=must-stay-active\n"
+        "VITE_BRAND_NAME='Line 1\n"
+        "Line 2 continuation'\n"
+        "DALTON_TIMEZONE='Asia/Shanghai'\n"
+    )
+    env_ok.write_text(orig_ok, encoding="utf-8")
+    env_ok.chmod(0o600)
+
+    res_ok = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(work_ok),
+            "--release-dir",
+            str(release_ok),
+            "--skip-build",
+            "--unlock-web-settings",
+        ],
+        env={**os.environ, "PATH": f"{fake_bin_ok}:/usr/bin:/bin", "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ok.returncode == 0, f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}"
+    updated_ok = env_ok.read_text(encoding="utf-8")
+    # OTHER_CERT and its inner SANDBOX_PROVIDER=docker line remain untouched
+    assert "OTHER_CERT='header\nSANDBOX_PROVIDER=docker\nfooter'\n" in updated_ok
+    assert "# unlocked-for-web-settings: BRAND_NAME='Acme Research'\n" in updated_ok
+    assert "API_TOKEN=must-stay-active\n" in updated_ok
+    # BOTH lines of VITE_BRAND_NAME are commented out; no stray continuation line remains
+    assert "# unlocked-for-web-settings: VITE_BRAND_NAME='Line 1\n" in updated_ok
+    assert "# unlocked-for-web-settings: Line 2 continuation'\n" in updated_ok
+    assert "\nLine 2 continuation'\n" not in updated_ok
+    assert "# unlocked-for-web-settings: DALTON_TIMEZONE='Asia/Shanghai'\n" in updated_ok
+    active_ok = _active_env_lines(updated_ok)
+    assert "BRAND_NAME" not in active_ok
+    assert "VITE_BRAND_NAME" not in active_ok
+    assert "DALTON_TIMEZONE" not in active_ok
+    assert "SANDBOX_PROVIDER" not in active_ok
+    assert active_ok["API_TOKEN"] == ["API_TOKEN=must-stay-active"]
+    pre_ok = sorted((work_ok / ".upgrade-backup").glob(".env.pre-unlock-*"))
+    assert len(pre_ok) == 1
+    assert stat.S_IMODE(pre_ok[0].stat().st_mode) == 0o600
+    assert pre_ok[0].read_text(encoding="utf-8") == orig_ok
+
+    # Part B: unsafe/ambiguous single-quote or `\'` syntax under --unlock-web-settings ->
+    # `.env` byte-for-byte unchanged, NOTICE printed, and no pre-unlock backup written.
+    for case_name, bad_snippet in (
+        (
+            "unlock-unsafe-bs-sq-boundary",
+            "CUSTOM='prefix\\'\n"
+            "BRAND_NAME=inside\n"
+            "# tail'\n",
+        ),
+        (
+            "unlock-unsafe-target-bs-sq",
+            "BRAND_NAME='O\\'\n"
+            "API_TOKEN=must-stay-active\n",
+        ),
+        (
+            "unlock-unsafe-target-double-quoted-bs-sq",
+            'BRAND_NAME="O\\\'Reilly"\n'
+            "API_TOKEN=must-stay-active\n",
+        ),
+        (
+            "unlock-unsafe-trailing-after-bs-sq",
+            "BRAND_NAME='Line 1 with \\' trailing\n"
+            "Line 2 continuation'\n",
+        ),
+        (
+            "unlock-unsafe-trailing-concat",
+            "SANDBOX_PROVIDER=docker\n"
+            "TRICKY='part1'part2\n",
+        ),
+    ):
+        dir_bad = tmp_path / case_name
+        dir_bad.mkdir()
+        work_bad, release_bad, fake_bin_bad, _trace_bad = _make_fake_env(
+            dir_bad,
+            compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+            pre_up="148",
+            pre_da="d046",
+            post_up="148",
+            post_da="d049",
+            migrate_rc=0,
+            drain_counts=("0",),
+        )
+        env_bad = work_bad / ".env"
+        orig_bad_bytes = (
+            env_bad.read_text(encoding="utf-8")
+            + "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+            + "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+            + bad_snippet
+        ).encode("utf-8")
+        env_bad.write_bytes(orig_bad_bytes)
+        env_bad.chmod(0o600)
+
+        res_bad = subprocess.run(
+            [
+                "bash",
+                str(_UPGRADE_SCRIPT),
+                "--work-dir",
+                str(work_bad),
+                "--release-dir",
+                str(release_bad),
+                "--skip-build",
+                "--unlock-web-settings",
+            ],
+            env={**os.environ, "PATH": f"{fake_bin_bad}:/usr/bin:/bin", "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_bad.returncode == 0, f"{case_name}\nstdout:\n{res_bad.stdout}\nstderr:\n{res_bad.stderr}"
+        assert "NOTICE: unlock_web_settings_env skipped" in res_bad.stderr, case_name
+        for key_name in ("SANDBOX_PROVIDER", "BRAND_NAME", "VITE_BRAND_NAME", "DALTON_TIMEZONE"):
+            assert key_name in res_bad.stderr, f"{case_name}: missing {key_name} in NOTICE"
+        assert env_bad.read_bytes() == orig_bad_bytes, case_name
+        assert list((work_bad / ".upgrade-backup").glob(".env.pre-unlock-*")) == [], case_name
+
+
+def test_standalone_upgrade_build_failure_and_stage_rm_failure_both_fail_still_restores_env(
+    tmp_path: Path,
+) -> None:
+    """Step 2c r3 #1: when `--release-tar` build fails AND removing the temporary staging
+    directory also fails inside the EXIT trap, `cleanup()` restores `.env` byte-for-byte
+    BEFORE attempting `rm -rf`, handles the `rm` failure without `set -e` aborting, still
+    prints the rollback guide, and preserves the original build failure exit code.
+    """
+    import shutil
+    import stat
+    import tarfile
+
+    case_dir = tmp_path / "build-and-stage-rm-fail"
+    case_dir.mkdir()
+    work_dir, release_dir, fake_bin, _trace = _make_fake_env(
+        case_dir,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        build_rc=17,
+        migrate_rc=0,
+        drain_counts=("0",),
+    )
+
+    # Package release_dir as a tarball so upgrade.sh sets STAGE_RELEASE via mktemp -d.
+    release_tar = case_dir / "dalton-core-release.tar.gz"
+    with tarfile.open(release_tar, "w:gz") as tf:
+        for item in sorted(release_dir.iterdir()):
+            tf.add(item, arcname=item.name)
+
+    # Intercept `rm` so removing the unpacked STAGE_RELEASE directory fails with exit 1,
+    # while delegating all other `rm` calls to /bin/rm.
+    rm_trace = case_dir / "rm_stage_failed.log"
+    fake_rm = fake_bin / "rm"
+    fake_rm.write_text(
+        f"""#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ -d "$arg" && -f "$arg/docker-compose.core.yml" ]]; then
+    printf '%s\\n' "$arg" >> "{rm_trace}"
+    echo "rm: cannot remove '$arg': Permission denied" >&2
+    exit 1
+  fi
+done
+exec /bin/rm "$@"
+""",
+        encoding="utf-8",
+    )
+    fake_rm.chmod(0o755)
+
+    env_file = work_dir / ".env"
+    orig_bytes = (
+        env_file.read_text(encoding="utf-8")
+        + "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n"
+        + "DALTON_TIMEZONE=UTC # generated-by: dalton-init-default\n"
+    ).encode("utf-8")
+    env_file.write_bytes(orig_bytes)
+    env_file.chmod(0o600)
+
+    try:
+        res = subprocess.run(
+            [
+                "bash",
+                str(_UPGRADE_SCRIPT),
+                "--work-dir",
+                str(work_dir),
+                "--release-tar",
+                str(release_tar),
+            ],
+            env={
+                **os.environ,
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+                "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "3",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        # Original build exit code (17) is preserved — not replaced by rm's exit 1 or 0.
+        assert res.returncode == 17, f"expected rc=17, got {res.returncode}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+        # Confirm our fake rm actually intercepted STAGE_RELEASE removal and failed.
+        assert rm_trace.exists() and rm_trace.read_text(encoding="utf-8").strip(), "fake rm did not intercept STAGE_RELEASE"
+        assert "Automatically restored" in res.stderr, res.stderr
+        assert "Failed to remove temporary staging directory" in res.stderr, res.stderr
+        assert res.stderr.index("Automatically restored") < res.stderr.index(
+            "Failed to remove temporary staging directory"
+        ), res.stderr
+        assert "UPGRADE FAILED — ROLLBACK GUIDE" in res.stderr, res.stderr
+        assert "already automatically restored" in res.stderr, res.stderr
+
+        pre_unlock_files = sorted((work_dir / ".upgrade-backup").glob(".env.pre-unlock-*"))
+        assert len(pre_unlock_files) == 1
+        assert stat.S_IMODE(pre_unlock_files[0].stat().st_mode) == 0o600
+        assert pre_unlock_files[0].read_bytes() == orig_bytes
+        assert env_file.read_bytes() == orig_bytes
+    finally:
+        if rm_trace.exists():
+            for line in rm_trace.read_text(encoding="utf-8").splitlines():
+                stage_path = Path(line.strip())
+                if stage_path.is_dir():
+                    shutil.rmtree(stage_path, ignore_errors=True)
+
+
+def test_standalone_upgrade_skipped_env_parser_leaves_env_untouched_and_reports_missing_tokens(
+    tmp_path: Path,
+) -> None:
+    """Step 2c r3 #2: when `unlock_web_settings_env` decides to preserve `.env` due to
+    unrecognized syntax (e.g. standalone `OPTIONAL_PROXY` line or trailing text after
+    closing `'`), subsequent steps including research-host token backfill MUST NOT
+    modify `.env` (byte-for-byte unchanged), and the upgrade summary lists the missing
+    token name(s) for the operator to add manually.
+    """
+    cases = (
+        (
+            "unrecognized-both-tokens-missing",
+            "OPTIONAL_PROXY\n"
+            "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n",
+            ("DALTON_RESEARCH_HOST_TOKEN", "DALTON_RESEARCH_ADMIN_TOKEN"),
+            (),
+        ),
+        (
+            "unrecognized-only-admin-token-missing",
+            "OPTIONAL_PROXY\n"
+            "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+            "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n",
+            ("DALTON_RESEARCH_ADMIN_TOKEN",),
+            ("DALTON_RESEARCH_HOST_TOKEN",),
+        ),
+    )
+
+    for case_name, extra_env, expected_missing, expected_present in cases:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        work_dir, release_dir, fake_bin, _trace = _make_fake_env(
+            case_dir,
+            compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+            pre_up="148",
+            pre_da="d046",
+            post_up="148",
+            post_da="d049",
+            migrate_rc=0,
+            drain_counts=("0",),
+        )
+        env_file = work_dir / ".env"
+        # Ensure neither research-host token is pre-populated in base fixture
+        base_lines = [
+            ln
+            for ln in env_file.read_text(encoding="utf-8").splitlines(keepends=True)
+            if not ln.startswith(("DALTON_RESEARCH_HOST_TOKEN=", "DALTON_RESEARCH_ADMIN_TOKEN="))
+        ]
+        orig_bytes = ("".join(base_lines) + extra_env).encode("utf-8")
+        env_file.write_bytes(orig_bytes)
+        env_file.chmod(0o600)
+
+        res = subprocess.run(
+            [
+                "bash",
+                str(_UPGRADE_SCRIPT),
+                "--work-dir",
+                str(work_dir),
+                "--release-dir",
+                str(release_dir),
+                "--skip-build",
+            ],
+            env={**os.environ, "PATH": f"{fake_bin}:/usr/bin:/bin", "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"{case_name}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+        # .env MUST remain byte-for-byte unchanged — no unlock and no token backfill rewrite
+        assert env_file.read_bytes() == orig_bytes, f"{case_name}: .env was modified"
+        assert list((work_dir / ".upgrade-backup").glob(".env.pre-unlock-*")) == [], case_name
+        assert "NOTICE: unlock_web_settings_env skipped" in res.stderr, case_name
+        assert "Generated missing research-host token" not in res.stdout, case_name
+
+        # End summary lists the missing token name(s) for manual addition
+        summary_lines = [
+            ln for ln in res.stdout.splitlines() if "manually add missing token(s):" in ln
+        ]
+        assert len(summary_lines) == 1, f"{case_name} missing manual-token summary:\n{res.stdout}"
+        summary_line = summary_lines[0]
+        for tok in expected_missing:
+            assert tok in summary_line, f"{case_name}: {tok} not in {summary_line!r}"
+        for tok in expected_present:
+            assert tok not in summary_line, f"{case_name}: {tok} unexpectedly in {summary_line!r}"
+
+
+def test_standalone_upgrade_aborts_before_migrate_when_research_host_tokens_missing_and_env_skipped(
+    tmp_path: Path,
+) -> None:
+    """Step 2c r4 #2: when `.env` enters the preserved branch (unrecognized syntax) and
+    required research-host tokens are missing:
+    - If target deployment includes `research-host` and company-wiki is enabled (default),
+      upgrade MUST abort BEFORE stopping services or running database migrations, leave `.env`
+      byte-for-byte unchanged, and print missing token names + manual addition instructions.
+    - If company-wiki is explicitly disabled (`DALTON_CAP_COMPANY_WIKI=' false '`), upgrade
+      warns and continues normally while leaving `.env` unchanged.
+    """
+    # Part A: research-host present + company-wiki enabled (default) -> abort before stop/migrate.
+    abort_cases = (
+        (
+            "wiki-enabled-missing-host-and-admin",
+            "OPTIONAL_PROXY\n"
+            "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n",
+            ("DALTON_RESEARCH_HOST_TOKEN", "DALTON_RESEARCH_ADMIN_TOKEN"),
+            (),
+        ),
+        (
+            "wiki-enabled-missing-host-only",
+            "OPTIONAL_PROXY\n"
+            "DALTON_RESEARCH_ADMIN_TOKEN=existing-ra-token-0123456789abcdef\n"
+            "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n",
+            ("DALTON_RESEARCH_HOST_TOKEN",),
+            ("DALTON_RESEARCH_ADMIN_TOKEN",),
+        ),
+        (
+            "wiki-enabled-missing-admin-only",
+            "OPTIONAL_PROXY\n"
+            "DALTON_RESEARCH_HOST_TOKEN=existing-rh-token-0123456789abcdef\n"
+            "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n",
+            ("DALTON_RESEARCH_ADMIN_TOKEN",),
+            ("DALTON_RESEARCH_HOST_TOKEN",),
+        ),
+    )
+    for case_name, extra_env, expected_missing, expected_present in abort_cases:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        work_dir, release_dir, fake_bin, trace = _make_fake_env(
+            case_dir,
+            compose_services="postgres\nredis\nbackend\ncrawler\nresearch-host\nedge\n",
+            pre_up="148",
+            pre_da="d046",
+            post_up="148",
+            post_da="d049",
+            migrate_rc=0,
+            drain_counts=("0",),
+        )
+        env_file = work_dir / ".env"
+        base_lines = [
+            ln
+            for ln in env_file.read_text(encoding="utf-8").splitlines(keepends=True)
+            if not ln.startswith(("DALTON_RESEARCH_HOST_TOKEN=", "DALTON_RESEARCH_ADMIN_TOKEN="))
+        ]
+        orig_bytes = ("".join(base_lines) + extra_env).encode("utf-8")
+        env_file.write_bytes(orig_bytes)
+        env_file.chmod(0o600)
+
+        res = subprocess.run(
+            [
+                "bash",
+                str(_UPGRADE_SCRIPT),
+                "--work-dir",
+                str(work_dir),
+                "--release-dir",
+                str(release_dir),
+                "--skip-build",
+            ],
+            env={**os.environ, "PATH": f"{fake_bin}:/usr/bin:/bin", "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode != 0, f"{case_name} unexpectedly succeeded:\n{res.stdout}\n{res.stderr}"
+        assert env_file.read_bytes() == orig_bytes, f"{case_name}: .env was modified"
+        assert list((work_dir / ".upgrade-backup").glob(".env.pre-unlock-*")) == [], case_name
+        assert "Upgrade aborted BEFORE stopping services or migrating the database" in res.stderr, (
+            f"{case_name}:\n{res.stderr}"
+        )
+        assert "openssl rand -hex 32" in res.stderr, f"{case_name}:\n{res.stderr}"
+        abort_header = next(
+            ln for ln in res.stderr.splitlines() if "Upgrade aborted BEFORE stopping services" in ln
+        )
+        for tok in expected_missing:
+            assert tok in abort_header, f"{case_name}: {tok} missing from {abort_header!r}"
+            assert f"{tok}=<64-char-hex-token>" in res.stderr, f"{case_name}:\n{res.stderr}"
+        for tok in expected_present:
+            assert tok not in abort_header, f"{case_name}: {tok} unexpectedly in {abort_header!r}"
+
+        trace_lines = trace.read_text(encoding="utf-8").splitlines()
+        assert not any(" stop " in ln for ln in trace_lines), f"{case_name}: {trace_lines}"
+        assert not any("pg_stat_activity" in ln for ln in trace_lines), f"{case_name}: {trace_lines}"
+        assert not any(" run --rm migrate" in ln for ln in trace_lines), f"{case_name}: {trace_lines}"
+        assert not any(" up -d" in ln for ln in trace_lines), f"{case_name}: {trace_lines}"
+
+    # Part B: research-host present, company-wiki disabled -> warn and continue normally.
+    dir_disabled = tmp_path / "wiki-disabled-missing-tokens"
+    dir_disabled.mkdir()
+    w_d, r_d, fb_d, tr_d = _make_fake_env(
+        dir_disabled,
+        compose_services="postgres\nredis\nbackend\ncrawler\nresearch-host\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        migrate_rc=0,
+        drain_counts=("0",),
+    )
+    fd_d = fb_d / "docker"
+    fd_d.write_text(
+        fd_d.read_text(encoding="utf-8").replace(
+            '      if [[ "$joined" == *"/health"* ]]; then',
+            """      if [[ "$joined" == *"research-host"* && "$joined" == *"/healthz"* ]]; then
+        echo "disabled"
+        exit 0
+      fi
+      if [[ "$joined" == *"/health"* ]]; then""",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    env_d = w_d / ".env"
+    base_d = [
+        ln
+        for ln in env_d.read_text(encoding="utf-8").splitlines(keepends=True)
+        if not ln.startswith(("DALTON_RESEARCH_HOST_TOKEN=", "DALTON_RESEARCH_ADMIN_TOKEN="))
+    ]
+    orig_d_bytes = (
+        "".join(base_d)
+        + "OPTIONAL_PROXY\n"
+        + "DALTON_CAP_COMPANY_WIKI=' false '\n"
+        + "SANDBOX_PROVIDER=docker # generated-by: dalton-init-default\n"
+    ).encode("utf-8")
+    env_d.write_bytes(orig_d_bytes)
+    env_d.chmod(0o600)
+
+    res_d = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(w_d),
+            "--release-dir",
+            str(r_d),
+            "--skip-build",
+        ],
+        env={
+            **os.environ,
+            "PATH": f"{fb_d}:/usr/bin:/bin",
+            "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5",
+            "DALTON_POST_UPGRADE_HEALTH_RETRIES": "1",
+            "DALTON_POST_UPGRADE_HEALTH_SLEEP_S": "0",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_d.returncode == 0, f"stdout:\n{res_d.stdout}\nstderr:\n{res_d.stderr}"
+    assert env_d.read_bytes() == orig_d_bytes
+    assert "company-wiki is disabled; continuing upgrade" in res_d.stderr
+    assert "DALTON_RESEARCH_HOST_TOKEN" in res_d.stderr
+    assert "DALTON_RESEARCH_ADMIN_TOKEN" in res_d.stderr
+    assert any(" run --rm migrate" in ln for ln in tr_d.read_text(encoding="utf-8").splitlines())
+
+
+def test_standalone_upgrade_missing_token_detector_resolves_compose_interpolation(
+    tmp_path: Path,
+) -> None:
+    """Step 2c r4 #3: missing research-host token detection resolves Docker Compose `${...}`
+    interpolations against the current environment and earlier `.env` assignments:
+    - Interpolation resolving to empty (e.g. `${WIKI_ADMIN_TOKEN:-}` with unset var, or
+      `${EMPTY_VAR-fallback}` when `EMPTY_VAR=` is empty, or `${UNSET:?err}`) counts as missing.
+    - Interpolation resolving to a non-empty value (from shell env, earlier `.env`, or a
+      non-empty `:-` default) counts as present, and `probe_service_health_once` uses the
+      resolved token value.
+    """
+    # Case A: `${WIKI_ADMIN_TOKEN:-}` with WIKI_ADMIN_TOKEN unset + research-host enabled ->
+    # detects DALTON_RESEARCH_ADMIN_TOKEN as missing and aborts before migrate.
+    dir_a = tmp_path / "interp-empty-abort"
+    dir_a.mkdir()
+    w_a, r_a, fb_a, tr_a = _make_fake_env(
+        dir_a,
+        compose_services="postgres\nredis\nbackend\ncrawler\nresearch-host\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        migrate_rc=0,
+        drain_counts=("0",),
+    )
+    env_a = w_a / ".env"
+    orig_a_bytes = (
+        env_a.read_text(encoding="utf-8")
+        + "OPTIONAL_PROXY\n"
+        + "DALTON_RESEARCH_HOST_TOKEN=existing-host-token-0123456789abcdef\n"
+        + "DALTON_RESEARCH_ADMIN_TOKEN=${WIKI_ADMIN_TOKEN:-}\n"
+    ).encode("utf-8")
+    env_a.write_bytes(orig_a_bytes)
+    env_a.chmod(0o600)
+
+    clean_env_a = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("WIKI_ADMIN_TOKEN", "WIKI_HOST_TOKEN")
+    }
+    clean_env_a["PATH"] = f"{fb_a}:/usr/bin:/bin"
+    clean_env_a["DALTON_MIGRATE_DRAIN_TIMEOUT_S"] = "5"
+
+    res_a = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(w_a),
+            "--release-dir",
+            str(r_a),
+            "--skip-build",
+        ],
+        env=clean_env_a,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_a.returncode != 0, f"stdout:\n{res_a.stdout}\nstderr:\n{res_a.stderr}"
+    assert env_a.read_bytes() == orig_a_bytes
+    abort_line = next(
+        ln for ln in res_a.stderr.splitlines() if "Upgrade aborted BEFORE stopping services" in ln
+    )
+    assert "DALTON_RESEARCH_ADMIN_TOKEN" in abort_line
+    assert "DALTON_RESEARCH_HOST_TOKEN" not in abort_line
+    assert not any(" run --rm migrate" in ln for ln in tr_a.read_text(encoding="utf-8").splitlines())
+
+    # Case B: `${EMPTY_VAR-fallback}` where EMPTY_VAR= is empty in .env AND `${UNSET:?err}` ->
+    # both resolve to empty/unresolved and are reported missing (no research-host -> summary).
+    dir_b = tmp_path / "interp-dash-and-required"
+    dir_b.mkdir()
+    w_b, r_b, fb_b, _tr_b = _make_fake_env(
+        dir_b,
+        compose_services="postgres\nredis\nbackend\ncrawler\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        migrate_rc=0,
+        drain_counts=("0",),
+    )
+    env_b = w_b / ".env"
+    orig_b_bytes = (
+        env_b.read_text(encoding="utf-8")
+        + "OPTIONAL_PROXY\n"
+        + "EMPTY_VAR=\n"
+        + 'DALTON_RESEARCH_HOST_TOKEN="${EMPTY_VAR-fallback-unused}"\n'
+        + "DALTON_RESEARCH_ADMIN_TOKEN=${UNSET_REQ_TOKEN:?must be set}\n"
+    ).encode("utf-8")
+    env_b.write_bytes(orig_b_bytes)
+    env_b.chmod(0o600)
+
+    clean_env_b = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("EMPTY_VAR", "UNSET_REQ_TOKEN")
+    }
+    clean_env_b["PATH"] = f"{fb_b}:/usr/bin:/bin"
+    clean_env_b["DALTON_MIGRATE_DRAIN_TIMEOUT_S"] = "5"
+
+    res_b = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(w_b),
+            "--release-dir",
+            str(r_b),
+            "--skip-build",
+        ],
+        env=clean_env_b,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_b.returncode == 0, f"stdout:\n{res_b.stdout}\nstderr:\n{res_b.stderr}"
+    assert env_b.read_bytes() == orig_b_bytes
+    summary_b = next(ln for ln in res_b.stdout.splitlines() if "manually add missing token(s):" in ln)
+    assert "DALTON_RESEARCH_HOST_TOKEN" in summary_b
+    assert "DALTON_RESEARCH_ADMIN_TOKEN" in summary_b
+
+    # Case C: tokens resolved from shell env + earlier `.env` assignment (with research-host
+    # enabled) -> neither token reported missing, upgrade succeeds, and `/mcp/company-wiki`
+    # probe receives the resolved host token value.
+    dir_c = tmp_path / "interp-resolved-ok"
+    dir_c.mkdir()
+    w_c, r_c, fb_c, _tr_c = _make_fake_env(
+        dir_c,
+        compose_services="postgres\nredis\nbackend\ncrawler\nresearch-host\nedge\n",
+        pre_up="148",
+        pre_da="d046",
+        post_up="148",
+        post_da="d049",
+        migrate_rc=0,
+        drain_counts=("0",),
+    )
+    probe_tok_file = dir_c / "probe_tok.txt"
+    fd_c = fb_c / "docker"
+    fd_c.write_text(
+        fd_c.read_text(encoding="utf-8").replace(
+            '      if [[ "$joined" == *"/health"* ]]; then',
+            f"""      if [[ "$joined" == *"research-host"* && "$joined" == *"/healthz"* ]]; then
+        echo "enabled"
+        exit 0
+      fi
+      if [[ "$joined" == *"research-host"* && "$joined" == *"/mcp/company-wiki"* ]]; then
+        printf '%s' "${{DALTON_RH_PROBE_TOKEN:-}}" > "{probe_tok_file}"
+        if [[ "${{DALTON_RH_PROBE_TOKEN:-}}" != "shell-host-secret-999" ]]; then
+          exit 1
+        fi
+        exit 0
+      fi
+      if [[ "$joined" == *"/health"* ]]; then""",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    env_c = w_c / ".env"
+    orig_c_bytes = (
+        env_c.read_text(encoding="utf-8")
+        + "OPTIONAL_PROXY\n"
+        + "DOTENV_ADMIN_SECRET=dotenv-admin-secret-888\n"
+        + "DALTON_RESEARCH_HOST_TOKEN=${WIKI_HOST_TOKEN:-}\n"
+        + "DALTON_RESEARCH_ADMIN_TOKEN=${DOTENV_ADMIN_SECRET:-}\n"
+    ).encode("utf-8")
+    env_c.write_bytes(orig_c_bytes)
+    env_c.chmod(0o600)
+
+    env_c_proc = {
+        **os.environ,
+        "PATH": f"{fb_c}:/usr/bin:/bin",
+        "WIKI_HOST_TOKEN": "shell-host-secret-999",
+        "DALTON_MIGRATE_DRAIN_TIMEOUT_S": "5",
+        "DALTON_POST_UPGRADE_HEALTH_RETRIES": "1",
+        "DALTON_POST_UPGRADE_HEALTH_SLEEP_S": "0",
+    }
+    res_c = subprocess.run(
+        [
+            "bash",
+            str(_UPGRADE_SCRIPT),
+            "--work-dir",
+            str(w_c),
+            "--release-dir",
+            str(r_c),
+            "--skip-build",
+        ],
+        env=env_c_proc,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_c.returncode == 0, f"stdout:\n{res_c.stdout}\nstderr:\n{res_c.stderr}"
+    assert env_c.read_bytes() == orig_c_bytes
+    assert "manually add missing token(s)" not in res_c.stdout
+    assert probe_tok_file.read_text(encoding="utf-8") == "shell-host-secret-999"

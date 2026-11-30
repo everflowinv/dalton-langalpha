@@ -841,11 +841,29 @@ for (const [label, text] of [['core', coreOut], ['everflow', efOut]]) {
     'http://localhost',
     'DALTON_AUTH_MODE=local',
     '事件订阅上线后再登记请求地址',
+    'SEC_USER_AGENT',
+    'FMP_API_KEY',
+    '管理计算机',
+    'FIRECRAWL_API_KEY',
+    'SANDBOX_PROVIDER',
+    'DAYTONA_API_KEY',
+    'E2B_API_KEY',
+    'PLUGIN_MARKETPLACE_URL',
+    'APNS_PRIVATE_KEY',
+    'docker compose up -d backend',
   ]) {
     if (!text.includes(required)) {
       throw new Error(`${label} admin-integrations.mdx missing required content: ${required}`);
     }
   }
+}
+
+// Core conditional block includes DALTON_INVITE_EMAIL_DOMAIN only in Core output
+if (!coreOut.includes('DALTON_INVITE_EMAIL_DOMAIN')) {
+  throw new Error('Core admin-integrations.mdx missing DALTON_INVITE_EMAIL_DOMAIN guidance');
+}
+if (efOut.includes('DALTON_INVITE_EMAIL_DOMAIN')) {
+  throw new Error('Everflow admin-integrations.mdx leaked Core-only DALTON_INVITE_EMAIL_DOMAIN block');
 }
 
 // Everflow conditional block appears only in Everflow output, never in Core output

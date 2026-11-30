@@ -128,6 +128,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=None, help="Bind port (default from DALTON_RESEARCH_HOST_PORT or 8951)")
     parser.add_argument("--env-file", default=None, help="Optional host env file (connection/token/path settings only)")
     parser.add_argument("--repo-env-file", default=None, help="Optional shared backend .env file path")
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Verify module imports and configuration parsing without binding ports or touching data",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -136,6 +141,19 @@ def main(argv: list[str] | None = None) -> int:
         cfg.host = args.host
     if args.port:
         cfg.port = int(args.port)
+
+    if args.self_test:
+        for raw_p in cfg.extra_python_paths:
+            p = raw_p.strip()
+            if p and p not in sys.path:
+                sys.path.insert(0, p)
+        for mod_name in cfg.extra_modules:
+            importlib.import_module(mod_name)
+        loaded_extra = ",".join(cfg.extra_modules) if cfg.extra_modules else "none"
+        print(
+            f"research-host self-test ok (host={cfg.host}, port={cfg.port}, extra_modules={loaded_extra})"
+        )
+        return 0
 
     configure_uv_threadpool_size()
     app = create_app(cfg)

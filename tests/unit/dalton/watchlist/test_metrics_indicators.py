@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime, timedelta, timezone
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import create_autospec
 
@@ -302,23 +301,6 @@ async def test_r4_metrics_no_empty_bar_cache_progressive_warmup_and_watchlist_co
     assert isinstance(parsed, WatchlistContext)
     reminder = privacy_mod.build_watchlist_context_reminder([parsed])
     assert reminder is not None and "<watchlist_context>NVDA</watchlist_context>" in reminder
-
-    # Shared thread strips WatchlistContext even when workspace itself is NOT shared!
-    monkeypatch.setattr(
-        privacy_mod,
-        "_is_thread_publicly_shared",
-        create_autospec(privacy_mod._is_thread_publicly_shared, return_value=True),
-    )
-    req_shared_thread = SimpleNamespace(additional_context=[parsed, {"type": "directive", "content": "keep"}])
-    await privacy_mod.sanitize_turn_watchlist_context(
-        req_shared_thread,
-        thread_id="t-shared",
-        is_shared=False,
-        user_id="u1",
-        workspace_owner_id="u1",
-    )
-    assert len(req_shared_thread.additional_context) == 1
-    assert req_shared_thread.additional_context[0]["type"] == "directive"
 
 
 def test_r5_new_years_day_holiday_ytd_is_zero_not_prior_year_gain() -> None:

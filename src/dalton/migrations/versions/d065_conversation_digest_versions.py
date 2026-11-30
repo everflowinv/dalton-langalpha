@@ -1,0 +1,44 @@
+"""Dalton d065: per-(user_id, date_et) conversation digest version & writer lease table.
+
+Coordinates concurrent personal-integration purges for the same member that hit
+the same daily conversation digest report without holding PostgreSQL advisory
+locks across sandbox I/O (Batch 1 leftover).
+
+Revision ID: d065
+Revises: d064
+Create Date: 2026-11-28
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from alembic import op
+
+revision: str = "d065"
+down_revision: str | None = "d064"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+
+def upgrade() -> None:
+    op.execute("SET LOCAL lock_timeout = '5s'")
+    op.execute(
+        """
+        CREATE TABLE IF NOT EXISTS dalton_conversation_digest_versions (
+            user_id TEXT NOT NULL,
+            date_et DATE NOT NULL,
+            version BIGINT NOT NULL DEFAULT 0,
+            rendered_version BIGINT NOT NULL DEFAULT 0,
+            writer_gen BIGINT NOT NULL DEFAULT 0,
+            inflight_until TIMESTAMPTZ,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (user_id, date_et)
+        )
+        """
+    )
+
+
+def downgrade() -> None:
+    op.execute("SET LOCAL lock_timeout = '5s'")
+    op.execute("DROP TABLE IF EXISTS dalton_conversation_digest_versions")

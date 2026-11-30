@@ -13,10 +13,16 @@ from ptc_agent.agent.prompts import guidance_template_vars, init_loader
 
 _BASE = dict(current_time="2026-10-03 11:00 ET", subagent_summary="")
 
-_STATUS = (
-    "更新用于正在运行的任务；恢复仅用于工具明确标为可恢复的任务。"
-    "用户取消的任务不自动恢复或重新派发。"
+_SHARED_STATUS = (
+    "用户取消的任务未经用户明确要求不自动恢复或重新派发。"
     "因超时、额度或执行中断而停止的任务，按返回的原因和恢复说明处理。"
+)
+
+_STATUS = (
+    '更新（`action="update"`）用于向正在运行的任务追加指令；'
+    '停止（`action="stop"`）用于终止正在运行的任务；'
+    '恢复（`action="resume"`）用于从断点继续已完成或已停止的任务。'
+    + _SHARED_STATUS
 )
 
 _BOTH_MODES = (
@@ -49,6 +55,10 @@ def test_merged_rules_render_in_both_modes(guidance, role):
 
 
 def test_task_tool_uses_the_same_status_sentence():
-    assert _STATUS in TASK_TOOL_DESCRIPTION
-    assert "completed or stopped task" not in TASK_TOOL_DESCRIPTION
-    assert "iterate on a completed task" not in TASK_TOOL_DESCRIPTION
+    assert _SHARED_STATUS in TASK_TOOL_DESCRIPTION
+    assert '"update" (append instructions to a running task; cannot stop a task)' in TASK_TOOL_DESCRIPTION
+    assert (
+        '"resume" (continue a finished or stopped task from its checkpoint, with its prior context intact)'
+        in TASK_TOOL_DESCRIPTION
+    )
+    assert '"stop" (end a running task; "resume" can continue it later)' in TASK_TOOL_DESCRIPTION

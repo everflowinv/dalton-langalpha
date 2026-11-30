@@ -107,6 +107,288 @@ def _candidate_names_and_clients(
     return ordered_names, clients_by_name
 
 
+async def resolve_subscription_pool_fallback(
+    mw: Any,
+    subagent_type: str,
+    *,
+    failed_client: Any = None,
+    failed_model_name: str = "",
+    quota_msg: str = "",
+    user_id: str | None = None,
+    excluded_models: Sequence[str] | None = None,
+    preferred_order: Sequence[str] | None = None,
+    allowed_pool: Sequence[str] | None = None,
+    availability_fn: Any = None,
+    acquire_fn: Any = None,
+) -> tuple[TaskModel | None, str]:
+    """Select the next usable model from the authorized ``$0`` subscription pool.
+
+    Reuses lane 104's ``unattended_fallback`` pool resolution and structured cooldown
+    probing (``resolve_unattended_fallback_chain``, ``inspect_subscription_availability``,
+    and ``acquire_fallback_candidate_live``). Every candidate MUST belong to the resolved
+    ``$0`` subscription pool and pass the same admission gate (paid models are never chosen).
+    """
+    from ptc_agent.agent.middleware.model_resilience import check_oauth_quota_cooldown
+    from src.dalton.llm.unattended_fallback import (
+        acquire_fallback_candidate_live,
+        inspect_subscription_availability,
+        resolve_unattended_fallback_chain,
+    )
+
+    failed_name = _client_model_name(failed_client, failed_model_name)
+    excluded = {str(m).strip() for m in (excluded_models or ()) if str(m).strip()}
+    if failed_name:
+        excluded.add(failed_name)
+
+    skip_keys: list[str] = []
+    _avail_probe = availability_fn or inspect_subscription_availability
+    if user_id and failed_name:
+        try:
+            primary_avail = await _avail_probe(
+                str(user_id),
+                failed_name,
+                client=failed_client,
+                ignore_custom_models=True,
+                include_any_cooldown=True,
+            )
+            if primary_avail.cooldown_key:
+                skip_keys.append(primary_avail.cooldown_key)
+        except Exception:
+            pass
+
+    pool_candidates = resolve_unattended_fallback_chain(
+        primary_model=failed_name or None,
+        allowed_pool=allowed_pool,
+        skip_cooldown_keys=skip_keys,
+        user_id=user_id,
+    )
+    pool_candidates = [c for c in pool_candidates if c not in excluded]
+    pool_whitelist: set[str] = set(pool_candidates)
+    if allowed_pool is not None:
+        pool_whitelist.update(str(m).strip() for m in allowed_pool if str(m).strip())
+    if preferred_order:
+        pool_set = set(pool_candidates)
+        ordered: list[str] = []
+        for pref in preferred_order:
+            clean = str(pref or "").strip()
+            if clean in pool_set and clean not in ordered:
+                ordered.append(clean)
+        for cand in pool_candidates:
+            if cand not in ordered:
+                ordered.append(cand)
+        pool_candidates = ordered
+    if not pool_candidates:
+        return None, f"{quota_msg}（已授权 $0 订阅池无其他可用模型）" if quota_msg else "已授权 $0 订阅池无其他可用模型"
+
+    _, clients_by_name = _candidate_names_and_clients(mw, failed_name)
+    task_models = getattr(mw, "task_models", None)
+    _acquire = acquire_fn or acquire_fallback_candidate_live
+    tried_details: list[str] = []
+
+    def _is_custom_shadowed(model_key: str) -> bool:
+        if task_models is None:
+            return False
+        pref = getattr(task_models, "_model_pref", None)
+        if not isinstance(pref, dict) or not pref:
+            return False
+        try:
+            from src.server.services.llm import user_models
+
+            if user_models.custom_model(pref, model_key) is not None:
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _verify_client_zero_dollar_route(
+        picked_tm: TaskModel,
+    ) -> tuple[bool, str]:
+        """Strictly verify the FINAL resolved TaskModel & client against real factory fields.
+
+        Real factory metadata (``src/llms/llm.py:969,1095`` & ``task_model.py:381``):
+        - ``TaskModel.is_custom_model`` and ``client.metadata["is_custom_model"]``
+        - ``client.metadata["billing_type"]`` (MUST equal ``"oauth"``; fail closed if missing!)
+        - ``client.metadata["manifest_model"]`` (MUST be in ``$0`` whitelist & system subscription catalog)
+        - ``client.metadata["provider_route"]`` (must not point to an off-manifest custom endpoint)
+        """
+        from src.dalton.llm.unattended_fallback import is_verified_system_subscription_model
+        from src.llms.llm import ROUTE_ENDPOINT_SEP
+        from src.llms.model_identity import client_is_custom_model
+
+        client = getattr(picked_tm, "client", None)
+        if client is None:
+            return False, "缺少客户端对象"
+        if bool(getattr(picked_tm, "is_custom_model", False)):
+            return False, "命中用户自定义模型(TaskModel.is_custom_model)"
+        if client_is_custom_model(client) is True:
+            return False, "命中用户自定义模型(client.metadata.is_custom_model)"
+        meta = getattr(client, "metadata", None)
+        if not isinstance(meta, dict):
+            return False, "客户端缺少计费路由元数据"
+        if meta.get("is_custom_model") or meta.get("custom_model") or meta.get("custom_provider"):
+            return False, "命中自定义模型或自定义供应商"
+        b_type = str(meta.get("billing_type") or "").strip().lower()
+        if b_type != "oauth":
+            return False, f"客户端计费路由非 OAuth 订阅({b_type or 'missing_billing_type'})"
+        prov_route = str(meta.get("provider_route") or "").strip()
+        if prov_route and ROUTE_ENDPOINT_SEP in prov_route:
+            return False, f"客户端指向非目录端点({prov_route})"
+        manifest_m = str(meta.get("manifest_model") or "").strip()
+        if not manifest_m:
+            return False, "客户端缺少目录模型标识(manifest_model)"
+        if (
+            manifest_m not in pool_whitelist
+            or _is_custom_shadowed(manifest_m)
+            or not is_verified_system_subscription_model(manifest_m)
+        ):
+            return False, f"客户端目录模型 {manifest_m} 不在 $0 系统订阅白名单内"
+        client_cat = catalog_model(client)
+        if client_cat:
+            if (
+                client_cat not in pool_whitelist
+                or _is_custom_shadowed(client_cat)
+                or not is_verified_system_subscription_model(client_cat)
+            ):
+                return False, f"客户端实际模型 {client_cat} 不在 $0 订阅白名单内"
+        return True, ""
+
+    from src.dalton.llm.unattended_fallback import is_verified_system_subscription_model
+
+    for cand_name in pool_candidates:
+        if _is_custom_shadowed(cand_name):
+            tried_details.append(f"{cand_name}(被同名自定义模型覆盖)")
+            continue
+
+        # Step 1: Resolve the EXACT TaskModel + client object FIRST so admission & dispatch
+        # always operate on the exact same client instance.
+        picked: TaskModel | None = None
+        if task_models is not None and callable(getattr(task_models, "resolve", None)):
+            try:
+                resolved = await task_models.resolve(
+                    TaskAsk(model=cand_name), subagent_type
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[SubagentQuotaFallback] Subscription pool candidate resolution raised; skipping",
+                    subagent_type=subagent_type,
+                    candidate=cand_name,
+                    error=str(exc),
+                )
+                tried_details.append(f"{cand_name}(解析异常)")
+                continue
+            if resolved is None:
+                tried_details.append(f"{cand_name}(与原模型相同)")
+                continue
+            if isinstance(resolved, TaskModelRefused):
+                reason = getattr(resolved, "reason", None) or "不可用"
+                tried_details.append(f"{cand_name}({reason})")
+                continue
+            picked = resolved
+        else:
+            cand_client = clients_by_name.get(cand_name)
+            if cand_client is None:
+                tried_details.append(f"{cand_name}(无可用客户端)")
+                continue
+            picked = TaskModel(
+                name=cand_name,
+                display_name=cand_name,
+                client=cand_client,
+                guidance=None,
+                model=None,
+            )
+
+        # Step 2: Verify the exact resolved TaskModel & client's real factory billing_type,
+        # is_custom_model, manifest_model, and catalog identity (fail closed on missing fields).
+        final_name = str(picked.name or "").strip()
+        if not final_name or final_name in excluded:
+            tried_details.append(f"{cand_name}(最终映射模型无效或已排除)")
+            continue
+        if _is_custom_shadowed(final_name):
+            tried_details.append(f"{final_name}(被同名自定义模型覆盖)")
+            continue
+        if final_name not in pool_whitelist or not is_verified_system_subscription_model(final_name):
+            tried_details.append(f"{cand_name}->{final_name}(不在 $0 订阅白名单内)")
+            continue
+        client_ok, client_reason = _verify_client_zero_dollar_route(picked)
+        if not client_ok:
+            tried_details.append(f"{final_name}({client_reason})")
+            continue
+
+        # Step 3: Live admission bound to THIS exact resolved client object & final model name.
+        if user_id or acquire_fn is not None:
+            _base_avail = availability_fn or inspect_subscription_availability
+
+            async def _client_bound_avail(
+                subj_uid: str,
+                m_name: str,
+                *args: Any,
+                _bound_client: Any = picked.client,
+                **kwargs: Any,
+            ) -> Any:
+                kwargs["client"] = _bound_client
+                return await _base_avail(subj_uid, m_name, *args, **kwargs)
+
+            try:
+                admission = await _acquire(
+                    subject_user_id=str(user_id or ""),
+                    candidate_model=final_name,
+                    allowed_pool=allowed_pool,
+                    availability_fn=_client_bound_avail,
+                )
+                if not admission.admitted:
+                    tried_details.append(f"{final_name}({admission.reason or '未通过准入'})")
+                    continue
+                if getattr(admission, "billing", None) not in ("oauth", "subscription"):
+                    tried_details.append(f"{final_name}(非 $0 订阅计费路由)")
+                    continue
+                adm_route = getattr(admission, "route", None)
+                if adm_route is not None:
+                    r_bill = str(getattr(adm_route, "billing", "") or "").strip().lower()
+                    if r_bill and r_bill not in ("oauth", "subscription"):
+                        tried_details.append(f"{final_name}(准入路由非 OAuth 订阅:{r_bill})")
+                        continue
+                    r_prov = str(getattr(adm_route, "provider", "") or "").strip().lower()
+                    c_prov = str((getattr(picked.client, "metadata", None) or {}).get("pricing_provider") or "").strip().lower()
+                    if r_prov and c_prov and r_prov != c_prov:
+                        tried_details.append(f"{final_name}(客户端供应商 {c_prov} 与准入路由 {r_prov} 不一致)")
+                        continue
+            except Exception as exc:
+                logger.warning(
+                    "[SubagentQuotaFallback] Subscription pool admission check failed; skipping",
+                    subagent_type=subagent_type,
+                    candidate=final_name,
+                    error=str(exc),
+                )
+                tried_details.append(f"{final_name}(准入检查异常)")
+                continue
+
+        # Step 4: Verify live cooldown on THIS exact same client object.
+        cand_cooldown = await check_oauth_quota_cooldown(
+            picked.client,
+            model_name=final_name,
+            user_id=user_id,
+        )
+        if cand_cooldown:
+            tried_details.append(f"{final_name}(额度冷却中)")
+            continue
+
+        logger.warning(
+            "[SubagentQuotaFallback] Switching subagent to $0 subscription pool model",
+            subagent_type=subagent_type,
+            from_model=failed_name or "default",
+            to_model=final_name,
+        )
+        return picked, ""
+
+    detail_str = "、".join(tried_details[:6])
+    suffix = (
+        f"（已尝试 $0 订阅池 {detail_str}，均不可用或处于额度冷却）"
+        if detail_str
+        else "（已授权 $0 订阅池无可用模型）"
+    )
+    return None, f"{quota_msg}{suffix}" if quota_msg else suffix.strip("（）")
+
+
 async def resolve_subagent_quota_fallback(
     mw: Any,
     subagent_type: str,
@@ -116,8 +398,18 @@ async def resolve_subagent_quota_fallback(
     quota_msg: str,
     cooldown_reason: str | None = None,
     user_id: str | None = None,
+    include_subscription_pool: bool = True,
+    subscription_pool_only: bool = False,
+    allowed_pool: Sequence[str] | None = None,
+    availability_fn: Any = None,
+    acquire_fn: Any = None,
 ) -> tuple[TaskModel | None, str]:
     """Find the first non-cooled-down fallback ``TaskModel`` for a subagent dispatch.
+
+    When ``subscription_pool_only=True`` (always enforced for workflow subagents),
+    EVERY candidate — including entries from ``mw.fallback_models`` — must pass
+    the authorized ``$0`` subscription pool membership and live admission check
+    so paid models are never selected.
 
     Returns ``(fallback_task_model, "")`` on success, or ``(None, error_message)``
     when the cooldown is not eligible for fallback or no usable fallback is available.
@@ -129,8 +421,20 @@ async def resolve_subagent_quota_fallback(
 
     failed_name = _client_model_name(failed_client, failed_model_name)
     candidates, clients_by_name = _candidate_names_and_clients(mw, failed_name)
-    if not candidates:
-        return None, f"{quota_msg}（当前无可用回退模型）"
+
+    if subscription_pool_only:
+        return await resolve_subscription_pool_fallback(
+            mw,
+            subagent_type,
+            failed_client=failed_client,
+            failed_model_name=failed_name,
+            quota_msg=quota_msg,
+            user_id=user_id,
+            preferred_order=candidates,
+            allowed_pool=allowed_pool,
+            availability_fn=availability_fn,
+            acquire_fn=acquire_fn,
+        )
 
     task_models = getattr(mw, "task_models", None)
     tried_details: list[str] = []
@@ -190,6 +494,34 @@ async def resolve_subagent_quota_fallback(
             cooldown_reason=quota_msg[:200],
         )
         return picked, ""
+
+    # Fall back to the authorized $0 subscription pool (lane 104) when the
+    # configured fallback list is empty or exhausted.
+    if include_subscription_pool:
+        pool_tm, pool_err = await resolve_subscription_pool_fallback(
+            mw,
+            subagent_type,
+            failed_client=failed_client,
+            failed_model_name=failed_name,
+            quota_msg=quota_msg,
+            user_id=user_id,
+            excluded_models=candidates,
+        )
+        if pool_tm is not None:
+            return pool_tm, ""
+        if not candidates and pool_err:
+            # Keep the stable "no fallback available" wording users and tests rely on, and append
+            # what the $0 subscription pool tried.
+            pool_detail = (
+                pool_err[len(quota_msg):].strip().strip("（）")
+                if quota_msg and pool_err.startswith(quota_msg)
+                else pool_err.strip().strip("（）")
+            )
+            detail = f"；{pool_detail}" if pool_detail else ""
+            return None, f"{quota_msg}（当前无可用回退模型{detail}）"
+
+    if not candidates:
+        return None, f"{quota_msg}（当前无可用回退模型）"
 
     detail_str = "、".join(tried_details[:6])
     suffix = (

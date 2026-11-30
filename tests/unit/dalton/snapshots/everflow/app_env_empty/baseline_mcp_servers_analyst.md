@@ -93,7 +93,7 @@ Returns:
 
 fundamentals: Raw fundamental data, analyst estimates and ratings, ownership, and technical indicators for multi-year analysis
   Instructions: Use for financial statements, ratios, growth metrics, valuation data, analyst estimates, ratings and price targets, earnings surprises, insider trades, dividends/splits, shares float, key executives, and technical indicators. Returns raw JSON for programmatic analysis, charting, and model building.
-  - Tools: 12 tools available
+  - Tools: 15 tools available
 
 macro: Economic indicators, treasury rates, earnings calendar, and macro events
   Instructions: Use for macro-economic data: GDP, CPI, unemployment, treasury yield curve, risk-free rate for DCF, earnings calendar by date range, and economic event calendar. Returns raw JSON.

@@ -100,6 +100,13 @@ DELIVERABLE_EXCLUDED_DIRS: frozenset[str] = frozenset(
     }
 )
 
+# The workspace's own notes and instruction files at the workspace root (``agent.md`` is seeded in
+# every workspace and updated by the agent itself). Editing them is bookkeeping, not a deliverable,
+# so a turn that updates them never attaches them to a channel reply. Compared case-insensitively.
+DELIVERABLE_EXCLUDED_ROOT_FILES: frozenset[str] = frozenset(
+    {"agent.md", "agents.md", "claude.md", "memory.md"}
+)
+
 DELIVERABLE_EXCLUDED_EXTENSIONS: frozenset[str] = frozenset(
     {
         ".html",
@@ -238,6 +245,8 @@ def _check_single_path_allowlist(rel_path: str) -> tuple[bool, str | None]:
             return False, "invalid_path_segment"
         if part.startswith(".") or part in DELIVERABLE_EXCLUDED_DIRS:
             return False, "excluded_directory_or_hidden"
+    if len(parts) == 1 and parts[0].lower() in DELIVERABLE_EXCLUDED_ROOT_FILES:
+        return False, "workspace_notes_file"
     _, ext = os.path.splitext(parts[-1])
     ext_lower = ext.lower()
     if not ext_lower or ext_lower in DELIVERABLE_EXCLUDED_EXTENSIONS:

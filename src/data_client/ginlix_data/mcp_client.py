@@ -26,6 +26,14 @@ from .v2_routes import GinlixDataV2Routes, path_segment
 
 logger = logging.getLogger(__name__)
 
+
+# DALTON-HOOK(standalone-core): shared non-blank / non-placeholder config check
+# used by both host data_tokens.configured() and sandbox MCP ownership tools.
+def is_configured_value(value: str | None) -> bool:
+    """Return True when *value* is non-blank and not an unexpanded ``${...}`` placeholder."""
+    cleaned = (value or "").strip()
+    return bool(cleaned) and not (cleaned.startswith("${") and cleaned.endswith("}"))
+
 # ---------------------------------------------------------------------------
 # Interval mapping (shared with MCP server for validation)
 # ---------------------------------------------------------------------------

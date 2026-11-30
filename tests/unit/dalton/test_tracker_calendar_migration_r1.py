@@ -377,6 +377,17 @@ async def test_historical_write_scope_without_explicit_request_or_after_owner_ch
         "get_connection",
         create_autospec(integrations_db.get_connection, return_value=None),
     )
+    gmail_sibling_row = _make_integration_row(
+        service="mail",
+        scopes=f"openid email https://www.googleapis.com/auth/gmail.readonly {GOOGLE_SCOPE_CALENDAR_EVENTS}",
+        calendar_id="",
+        write_authorized=None,
+    )
+    monkeypatch.setattr(
+        integrations_db,
+        "list_user_connections",
+        create_autospec(integrations_db.list_user_connections, return_value=[gmail_sibling_row]),
+    )
     monkeypatch.setattr(
         integrations_db,
         "delete_oauth_state",
@@ -533,6 +544,394 @@ async def test_historical_write_scope_without_explicit_request_or_after_owner_ch
         user_id=OWNER_ID,
     )
     assert conv_downgrade["tracker_calendar_write_authorized"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unexpected_write_scope",
+    [GOOGLE_SCOPE_CALENDAR_EVENTS, GOOGLE_SCOPE_CALENDAR_EVENTS_OWNED],
+)
+async def test_tracker_owner_first_readonly_connect_rejects_unrequested_calendar_write_scopes(
+    monkeypatch: pytest.MonkeyPatch,
+    unexpected_write_scope: str,
+) -> None:
+    """Owner connecting google/calendar for the FIRST time as read-only has no persisted
+    historical grant under (google_project, sub), so any unrequested calendar.events /
+    calendar.events.owned returned by Google MUST be rejected without saving tokens.
+    """
+    _install_google_creds(monkeypatch)
+    now = datetime.now(UTC)
+
+    ro_state = OAuthStateRow(
+        state_hash="f" * 64,
+        user_id=OWNER_ID,
+        auth_mode="oss",
+        session_id=None,
+        user_email="owner@example.test",
+        provider="google",
+        service="calendar",
+        oauth_client_id=CLIENT_ID,
+        intent="connect",
+        requested_scopes=f"openid email {GOOGLE_SCOPE_CALENDAR_LIST_RO} {GOOGLE_SCOPE_CALENDAR_EVENTS_RO}",
+        redirect_uri="https://dalton.everflowinv.com/api/v1/dalton/integrations/google/callback",
+        return_to="/settings?tab=integrations",
+        expires_at=now + timedelta(minutes=5),
+        created_at=now,
+        code_verifier="verifier-first-ro",
+    )
+    monkeypatch.setattr(
+        oauth_svc,
+        "_claim_google_oauth_state_coordinated",
+        create_autospec(
+            oauth_svc._claim_google_oauth_state_coordinated,
+            return_value=(ro_state, False, False),
+        ),
+    )
+    monkeypatch.setattr(
+        oauth_svc,
+        "_verify_original_session_for_callback",
+        create_autospec(oauth_svc._verify_original_session_for_callback, return_value=None),
+    )
+    monkeypatch.setattr(
+        integrations_db,
+        "has_running_local_purge_for_service",
+        create_autospec(integrations_db.has_running_local_purge_for_service, return_value=False),
+    )
+    monkeypatch.setattr(
+        integrations_db,
+        "has_other_user_google_account_claim",
+        create_autospec(integrations_db.has_other_user_google_account_claim, return_value=False),
+    )
+    monkeypatch.setattr(
+        integrations_db,
+        "list_user_connections",
+        create_autospec(integrations_db.list_user_connections, return_value=[]),
+    )
+    monkeypatch.setattr(
+        integrations_db,
+        "delete_oauth_state",
+        create_autospec(integrations_db.delete_oauth_state, return_value=None),
+    )
+
+    finalize_spy = create_autospec(oauth_svc._finalize_connection)
+    stage_spy = create_autospec(oauth_svc._stage_pending_confirmation)
+    abandon_spy = create_autospec(oauth_svc._revoke_abandoned_google_token)
+    monkeypatch.setattr(oauth_svc, "_finalize_connection", finalize_spy)
+    monkeypatch.setattr(oauth_svc, "_stage_pending_confirmation", stage_spy)
+    monkeypatch.setattr(oauth_svc, "_revoke_abandoned_google_token", abandon_spy)
+
+    g_client = create_autospec(GoogleOAuthClient, instance=True)
+    g_client.exchange_code.return_value = OAuthTokenResponse(
+        access_token=ACCESS_TOKEN,
+        refresh_token=REFRESH_TOKEN,
+        expires_at=now + timedelta(hours=1),
+        scope=f"openid email {GOOGLE_SCOPE_CALENDAR_LIST_RO} {GOOGLE_SCOPE_CALENDAR_EVENTS_RO} {unexpected_write_scope}",
+        id_token="fake.id.token",
+    )
+    g_client.verify_id_token.return_value = GoogleIdTokenClaims(
+        sub=PROD_GOOGLE_SUB,
+        email="owner@example.test",
+        email_verified=True,
+        aud=CLIENT_ID,
+        iss="https://accounts.google.com",
+        exp=int((now + timedelta(hours=1)).timestamp()),
+    )
+
+    cb_res = await oauth_svc.handle_oauth_callback(
+        provider="google",
+        code="auth-code-first-ro",
+        state="raw-state-first-ro",
+        google_client=g_client,
+        revoker=create_autospec(RemoteRevoker, instance=True),
+    )
+    assert cb_res.status == "error"
+    assert cb_res.error_code == "unexpected_write_scopes"
+    finalize_spy.assert_not_awaited()
+    stage_spy.assert_not_awaited()
+    abandon_spy.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unexpected_write_scope",
+    [GOOGLE_SCOPE_CALENDAR_EVENTS, GOOGLE_SCOPE_CALENDAR_EVENTS_OWNED],
+)
+async def test_tracker_owner_account_switch_readonly_rejects_unrequested_calendar_write_scopes(
+    monkeypatch: pytest.MonkeyPatch,
+    unexpected_write_scope: str,
+) -> None:
+    """When tracker owner switches Google account as read-only, historical write grants
+    persisted under the OLD Google account (PROD_GOOGLE_SUB) MUST NOT authorize unrequested
+    calendar.events / calendar.events.owned returned for the NEW Google account.
+    """
+    _install_google_creds(monkeypatch)
+    now = datetime.now(UTC)
+
+    old_cal_row = _make_integration_row(
+        service="calendar",
+        provider_account_id=PROD_GOOGLE_SUB,
+        scopes=f"openid email {GOOGLE_SCOPE_CALENDAR_LIST_RO} {GOOGLE_SCOPE_CALENDAR_EVENTS} {GOOGLE_SCOPE_CALENDAR_EVENTS_OWNED}",
+        write_authorized=True,
+    )
+    old_mail_row = _make_integration_row(
+        service="mail",
+        provider_account_id=PROD_GOOGLE_SUB,
+        scopes=f"openid email https://www.googleapis.com/auth/gmail.readonly {GOOGLE_SCOPE_CALENDAR_EVENTS} {GOOGLE_SCOPE_CALENDAR_EVENTS_OWNED}",
+        calendar_id="",
+        write_authorized=None,
+    )
+
+    switch_state = OAuthStateRow(
+        state_hash="s" * 64,
+        user_id=OWNER_ID,
+        auth_mode="oss",
+        session_id=None,
+        user_email="owner@example.test",
+        provider="google",
+        service="calendar",
+        oauth_client_id=CLIENT_ID,
+        intent="switch_account",
+        requested_scopes=f"openid email {GOOGLE_SCOPE_CALENDAR_LIST_RO} {GOOGLE_SCOPE_CALENDAR_EVENTS_RO}",
+        redirect_uri="https://dalton.everflowinv.com/api/v1/dalton/integrations/google/callback",
+        return_to="/settings?tab=integrations",
+        expires_at=now + timedelta(minutes=5),
+        created_at=now,
+        code_verifier="verifier-switch-ro",
+        baseline_existed=True,
+        baseline_oauth_client_id=CLIENT_ID,
+        baseline_provider_account_id=PROD_GOOGLE_SUB,
+        baseline_auth_epoch=1,
+    )
+    monkeypatch.setattr(
+        oauth_svc,
+        "_claim_google_oauth_state_coordinated",
+        create_autospec(
+            oauth_svc._claim_google_oauth_state_coordinated,
+            return_value=(switch_state, False, False),
+        ),
+    )
+    monkeypatch.setattr(
+        oauth_svc,
+        "_verify_original_session_for_callback",
+        create_autospec(oauth_svc._verify_original_session_for_callback, return_value=None),
+    )
+    monkeypatch.setattr(
+        integrations_db,
+        "has_running_local_purge_for_service",
+        create_autospec(integrations_db.has_running_local_purge_for_service, return_value=False),
+    )
+    monkeypatch.setattr(
+        integrations_db,
+        "has_other_user_google_account_claim",
+        create_autospec(integrations_db.has_other_user_google_account_claim, return_value=False),
+    )
+    monkeypatch.setattr(
+        integrations_db,
+        "list_user_connections",
+        create_autospec(
+            integrations_db.list_user_connections,
+            return_value=[old_cal_row, old_mail_row],
+        ),
+    )
+    monkeypatch.setattr(
+        integrations_db,
+        "delete_oauth_state",
+        create_autospec(integrations_db.delete_oauth_state, return_value=None),
+    )
+
+    finalize_spy = create_autospec(oauth_svc._finalize_connection)
+    stage_spy = create_autospec(oauth_svc._stage_pending_confirmation)
+    abandon_spy = create_autospec(oauth_svc._revoke_abandoned_google_token)
+    monkeypatch.setattr(oauth_svc, "_finalize_connection", finalize_spy)
+    monkeypatch.setattr(oauth_svc, "_stage_pending_confirmation", stage_spy)
+    monkeypatch.setattr(oauth_svc, "_revoke_abandoned_google_token", abandon_spy)
+
+    g_client = create_autospec(GoogleOAuthClient, instance=True)
+    g_client.exchange_code.return_value = OAuthTokenResponse(
+        access_token=ACCESS_TOKEN,
+        refresh_token=REFRESH_TOKEN,
+        expires_at=now + timedelta(hours=1),
+        scope=f"openid email {GOOGLE_SCOPE_CALENDAR_LIST_RO} {GOOGLE_SCOPE_CALENDAR_EVENTS_RO} {unexpected_write_scope}",
+        id_token="fake.id.token.switched",
+    )
+    g_client.verify_id_token.return_value = GoogleIdTokenClaims(
+        sub="google-sub-switched-new-account",
+        email="owner-new@example.test",
+        email_verified=True,
+        aud=CLIENT_ID,
+        iss="https://accounts.google.com",
+        exp=int((now + timedelta(hours=1)).timestamp()),
+    )
+
+    cb_res = await oauth_svc.handle_oauth_callback(
+        provider="google",
+        code="auth-code-switch-ro",
+        state="raw-state-switch-ro",
+        google_client=g_client,
+        revoker=create_autospec(RemoteRevoker, instance=True),
+    )
+    assert cb_res.status == "error"
+    assert cb_res.error_code == "unexpected_write_scopes"
+    finalize_spy.assert_not_awaited()
+    stage_spy.assert_not_awaited()
+    abandon_spy.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_tracker_owner_same_account_historical_calendar_write_and_explicit_write_request_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Positive controls:
+    1. Owner re-connecting google/calendar as read-only on the SAME (google_project, sub)
+       where a persisted google/calendar row holds calendar.events (without a Gmail sibling)
+       is allowed and converges tracker_calendar_write_authorized=False.
+    2. Owner explicitly requesting calendar.events on first connect is allowed and sets
+       tracker_calendar_write_authorized=True.
+    """
+    _install_google_creds(monkeypatch)
+    now = datetime.now(UTC)
+
+    existing_cal_row = _make_integration_row(
+        service="calendar",
+        provider_account_id=PROD_GOOGLE_SUB,
+        scopes=f"openid email {GOOGLE_SCOPE_CALENDAR_LIST_RO} {GOOGLE_SCOPE_CALENDAR_EVENTS}",
+        write_authorized=True,
+    )
+    ro_state = OAuthStateRow(
+        state_hash="r" * 64,
+        user_id=OWNER_ID,
+        auth_mode="oss",
+        session_id=None,
+        user_email="owner@example.test",
+        provider="google",
+        service="calendar",
+        oauth_client_id=CLIENT_ID,
+        intent="connect",
+        requested_scopes=f"openid email {GOOGLE_SCOPE_CALENDAR_LIST_RO} {GOOGLE_SCOPE_CALENDAR_EVENTS_RO}",
+        redirect_uri="https://dalton.everflowinv.com/api/v1/dalton/integrations/google/callback",
+        return_to="/settings?tab=integrations",
+        expires_at=now + timedelta(minutes=5),
+        created_at=now,
+        code_verifier="verifier-reauth-ro",
+    )
+    monkeypatch.setattr(
+        oauth_svc,
+        "_claim_google_oauth_state_coordinated",
+        create_autospec(
+            oauth_svc._claim_google_oauth_state_coordinated,
+            return_value=(ro_state, False, False),
+        ),
+    )
+    monkeypatch.setattr(
+        oauth_svc,
+        "_verify_original_session_for_callback",
+        create_autospec(oauth_svc._verify_original_session_for_callback, return_value=None),
+    )
+    monkeypatch.setattr(
+        integrations_db,
+        "has_running_local_purge_for_service",
+        create_autospec(integrations_db.has_running_local_purge_for_service, return_value=False),
+    )
+    monkeypatch.setattr(
+        integrations_db,
+        "has_other_user_google_account_claim",
+        create_autospec(integrations_db.has_other_user_google_account_claim, return_value=False),
+    )
+    monkeypatch.setattr(
+        integrations_db,
+        "get_connection",
+        create_autospec(integrations_db.get_connection, return_value=existing_cal_row),
+    )
+    monkeypatch.setattr(
+        integrations_db,
+        "list_user_connections",
+        create_autospec(integrations_db.list_user_connections, return_value=[existing_cal_row]),
+    )
+    monkeypatch.setattr(
+        integrations_db,
+        "delete_oauth_state",
+        create_autospec(integrations_db.delete_oauth_state, return_value=None),
+    )
+
+    captured: dict[str, Any] = {}
+
+    async def _fake_finalize(**kwargs: Any) -> tuple[IntegrationRow, None]:
+        captured.clear()
+        captured.update(kwargs)
+        return (
+            _make_integration_row(
+                user_id=kwargs["user_id"],
+                scopes=kwargs["granted_scopes"],
+                write_authorized=bool(kwargs["preferences"].get("tracker_calendar_write_authorized")),
+            ),
+            None,
+        )
+
+    monkeypatch.setattr(
+        oauth_svc,
+        "_finalize_connection",
+        create_autospec(oauth_svc._finalize_connection, side_effect=_fake_finalize),
+    )
+
+    g_client = create_autospec(GoogleOAuthClient, instance=True)
+    g_client.exchange_code.return_value = OAuthTokenResponse(
+        access_token=ACCESS_TOKEN,
+        refresh_token=REFRESH_TOKEN,
+        expires_at=now + timedelta(hours=1),
+        scope=f"openid email {GOOGLE_SCOPE_CALENDAR_LIST_RO} {GOOGLE_SCOPE_CALENDAR_EVENTS}",
+        id_token="fake.id.token",
+    )
+    g_client.verify_id_token.return_value = GoogleIdTokenClaims(
+        sub=PROD_GOOGLE_SUB,
+        email="owner@example.test",
+        email_verified=True,
+        aud=CLIENT_ID,
+        iss="https://accounts.google.com",
+        exp=int((now + timedelta(hours=1)).timestamp()),
+    )
+
+    # 1. Same-account historical calendar.events allowed, downgraded to write_authorized=False
+    cb_same = await oauth_svc.handle_oauth_callback(
+        provider="google",
+        code="auth-code-same-ro",
+        state="raw-state-same-ro",
+        google_client=g_client,
+        revoker=create_autospec(RemoteRevoker, instance=True),
+    )
+    assert cb_same.status == "connected"
+    assert captured["preferences"]["tracker_calendar_write_authorized"] is False
+
+    # 2. First connect with explicit calendar.events request is allowed and write_authorized=True
+    write_state = OAuthStateRow(
+        state_hash="w" * 64,
+        user_id=OWNER_ID,
+        auth_mode="oss",
+        session_id=None,
+        user_email="owner@example.test",
+        provider="google",
+        service="calendar",
+        oauth_client_id=CLIENT_ID,
+        intent="connect",
+        requested_scopes=f"openid email {GOOGLE_SCOPE_CALENDAR_LIST_RO} {GOOGLE_SCOPE_CALENDAR_EVENTS_RO} {GOOGLE_SCOPE_CALENDAR_EVENTS}",
+        redirect_uri="https://dalton.everflowinv.com/api/v1/dalton/integrations/google/callback",
+        return_to="/settings?tab=integrations",
+        expires_at=now + timedelta(minutes=5),
+        created_at=now,
+        code_verifier="verifier-first-write",
+    )
+    oauth_svc._claim_google_oauth_state_coordinated.return_value = (write_state, False, False)  # type: ignore[attr-defined]
+    integrations_db.get_connection.return_value = None  # type: ignore[attr-defined]
+    integrations_db.list_user_connections.return_value = []  # type: ignore[attr-defined]
+
+    cb_write = await oauth_svc.handle_oauth_callback(
+        provider="google",
+        code="auth-code-first-write",
+        state="raw-state-first-write",
+        google_client=g_client,
+        revoker=create_autospec(RemoteRevoker, instance=True),
+    )
+    assert cb_write.status == "connected"
+    assert captured["preferences"]["tracker_calendar_write_authorized"] is True
 
 
 # ---------------------------------------------------------------------------

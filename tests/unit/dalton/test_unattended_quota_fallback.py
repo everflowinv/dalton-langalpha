@@ -3705,3 +3705,22 @@ async def test_internal_llm_complete_cancel_after_provider_success_before_done_w
     assert retry_d.ok is False
     assert retry_d.status == "indeterminate"
     assert fake_llm_d.complete.call_count == 0
+
+
+def test_d10_channel_notice_omits_passed_or_legacy_recovery_times():
+    """The channel notice names a recovery time only when the provider gave one that is still ahead."""
+    from datetime import datetime, timedelta, timezone
+
+    from src.dalton.llm.unattended_fallback import format_channel_quota_fallback_notice
+
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    future = format_channel_quota_fallback_notice(
+        original_model="claude-opus-5-5", fallback_model="gemini-4-neon",
+        reset_at=now + timedelta(hours=1), now=now, tz=timezone.utc,
+    )
+    assert "预计 13:00 恢复" in future
+    passed = format_channel_quota_fallback_notice(
+        original_model="claude-opus-5-5", fallback_model="gemini-4-neon",
+        reset_at=now - timedelta(minutes=5), now=now, tz=timezone.utc,
+    )
+    assert "预计" not in passed and "冷却中" in passed

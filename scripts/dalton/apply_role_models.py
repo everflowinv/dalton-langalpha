@@ -32,9 +32,14 @@ from src.dalton.settings import get_dalton_settings  # noqa: E402
 
 AGENT_CONFIG_PATH = REPO_ROOT / "agent_config.dalton.yaml"
 REVIEWER_MD_PATH = REPO_ROOT / "plugins" / "dalton" / "agents" / "dalton-reviewer.md"
+# Excluded from static frontmatter model writes: dalton-model-reviewer chooses a
+# cross-family model dynamically per turn based on the actual modeling subagent model.
+EXCLUDED_DYNAMIC_REVIEWER_AGENTS = frozenset({"dalton-model-reviewer.md"})
 
 
 def _update_reviewer_frontmatter_model(md_path: Path, new_model: str) -> bool:
+    if md_path.name in EXCLUDED_DYNAMIC_REVIEWER_AGENTS:
+        return False
     if not md_path.exists():
         return False
     text = md_path.read_text(encoding="utf-8")

@@ -447,6 +447,15 @@ class PTCSandbox:
         }
         if type(self.provider).trusted_host(self.config.sandbox):
             env_vars.update(self._deployment_env_vars(platform_secret_bindings))
+        # DALTON-HOOK(standalone-core): propagate whether deployment hosted data
+        # token issuance is configured so fundamentals MCP in the sandbox uses
+        # the same hosted-access predicate at startup as server-side discovery.
+        from src.server.services import data_tokens
+
+        if data_tokens.configured():
+            env_vars["LANGALPHA_DATA_HOSTED_ACCESS"] = "1"
+        else:
+            env_vars.pop("LANGALPHA_DATA_HOSTED_ACCESS", None)
         # DALTON-HOOK(bridge-admin-token): the final scrub — by value, whatever
         # key carried it — over the merged env and the servers it came from.
         from src.dalton.settings import sanitize_sandbox_env_vars

@@ -85,6 +85,18 @@ _MONTH_YEAR_RE = re.compile(
     re.IGNORECASE,
 )
 _ANNUAL_RE = re.compile(r"^\s*(?:FY|CY)?\s*'?((?:19|20)\d{2}|\d{2})\s*([AEFP])?\s*$", re.IGNORECASE)
+_CUMULATIVE_FIRST_RE = re.compile(
+    r"^\s*(H1|1H|H2|2H|6M|9M|YTD)\s*['\-/\s]?(?:FY|CY)?\s*'?(\d{2}|\d{4})\s*([AEFP])?\s*$",
+    re.IGNORECASE,
+)
+_Y_FIRST_CUM_RE = re.compile(
+    r"^\s*(FY|CY)?\s*'?(\d{2}|\d{4})\s*['\-/\s]?(H1|1H|H2|2H|6M|9M|YTD)\s*([AEFP])?\s*$",
+    re.IGNORECASE,
+)
+_PERIOD_BASIS_SUFFIX_RE = re.compile(
+    r"\s*[\(（]\s*((?:旧口径|新口径|原口径|重述前|重述后|重述|重分类|原披露|restated|old(?:\s+basis|\s+segment)?|new(?:\s+basis|\s+segment)?|legacy(?:\s+basis)?|prior(?:\s+basis)?|original(?:\s+basis)?|reclassified|as\s+reported))\s*[\)）]\s*$",
+    re.IGNORECASE,
+)
 _QUALIFIED_NAME_RE = re.compile(
     r"(?:'((?:[^']|'')+)'|([A-Za-z_][A-Za-z0-9_.\-]*))!([A-Za-z_][A-Za-z0-9_.]*)\b"
 )
@@ -235,6 +247,22 @@ def _expand_year(raw: str) -> int:
 
 
 def parse_period_header(val: Any) -> dict[str, Any] | None:
+    """Parse standard annual/quarter period headers (P0 shared fingerprint behavior)."""
+    return _parse_period_header_impl(val, include_cumulative=False, strip_basis_suffix=False)
+
+
+def parse_extended_period_header(val: Any) -> dict[str, Any] | None:
+    """Parse period headers including cumulative periods (6M/9M/H1/1H/H2/2H/YTD)
+    and trailing segment-basis parentheticals for P1 audit & adjacent comparison."""
+    return _parse_period_header_impl(val, include_cumulative=True, strip_basis_suffix=True)
+
+
+def _parse_period_header_impl(
+    val: Any,
+    *,
+    include_cumulative: bool = False,
+    strip_basis_suffix: bool = False,
+) -> dict[str, Any] | None:
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
@@ -252,13 +280,80 @@ def parse_period_header(val: Any) -> dict[str, Any] | None:
     text = " ".join(str(val).strip().split())
     if not text or _CAGR_DELTA_RE.search(text):
         return None
+    raw_text = text
+    basis_note: str | None = None
+    if strip_basis_suffix:
+        m_basis = _PERIOD_BASIS_SUFFIX_RE.search(text)
+        if m_basis:
+            basis_note = m_basis.group(1).strip()
+            text = text[: m_basis.start()].strip()
+            if not text:
+                return None
+
+    def _with_basis(entry: dict[str, Any]) -> dict[str, Any]:
+        entry["raw"] = raw_text
+        if basis_note:
+            entry["basis_note"] = basis_note
+        return entry
+
+    if include_cumulative:
+        m_cum = _CUMULATIVE_FIRST_RE.match(text)
+        if m_cum:
+            tag = m_cum.group(1).upper()
+            yr = _expand_year(m_cum.group(2))
+            suf = (m_cum.group(3) or "").upper()
+            if 1990 <= yr <= 2100:
+                if tag in ("H1", "1H", "6M"):
+                    norm_c, months = f"6M{yr}", 6
+                elif tag == "9M":
+                    norm_c, months = f"9M{yr}", 9
+                elif tag in ("H2", "2H"):
+                    norm_c, months = f"2H{yr}", 6
+                else:
+                    norm_c, months = f"YTD{yr}", None
+                return _with_basis(
+                    {
+                        "raw": raw_text,
+                        "kind": "cumulative",
+                        "year": yr,
+                        "quarter": None,
+                        "months": months,
+                        "is_forecast": suf in ("E", "F", "P"),
+                        "normalized": norm_c,
+                    }
+                )
+        m_ycum = _Y_FIRST_CUM_RE.match(text)
+        if m_ycum:
+            yr = _expand_year(m_ycum.group(2))
+            tag = m_ycum.group(3).upper()
+            suf = (m_ycum.group(4) or "").upper()
+            if 1990 <= yr <= 2100:
+                if tag in ("H1", "1H", "6M"):
+                    norm_c, months = f"6M{yr}", 6
+                elif tag == "9M":
+                    norm_c, months = f"9M{yr}", 9
+                elif tag in ("H2", "2H"):
+                    norm_c, months = f"2H{yr}", 6
+                else:
+                    norm_c, months = f"YTD{yr}", None
+                return _with_basis(
+                    {
+                        "raw": raw_text,
+                        "kind": "cumulative",
+                        "year": yr,
+                        "quarter": None,
+                        "months": months,
+                        "is_forecast": suf in ("E", "F", "P"),
+                        "normalized": norm_c,
+                    }
+                )
     for rx in (_Q_FISCAL_FIRST_RE, _FQ_PREFIX_RE):
         m = rx.match(text)
         if m:
             q = int(m.group(1))
             yr = _expand_year(m.group(2))
             suf = (m.group(3) or "").upper()
-            return {
+            return _with_basis({
                 "raw": text,
                 "kind": "quarter",
                 "year": yr,
@@ -266,14 +361,14 @@ def parse_period_header(val: Any) -> dict[str, Any] | None:
                 "is_forecast": suf in ("E", "F", "P"),
                 "is_fiscal_labeled": True,
                 "normalized": f"{q}Q{yr % 100:02d}",
-            }
+            })
     for rx in (_Q_FIRST_RE, _Q_PREFIX_RE):
         m = rx.match(text)
         if m:
             q = int(m.group(1))
             yr = _expand_year(m.group(2))
             suf = (m.group(3) or "").upper()
-            return {
+            return _with_basis({
                 "raw": text,
                 "kind": "quarter",
                 "year": yr,
@@ -281,14 +376,14 @@ def parse_period_header(val: Any) -> dict[str, Any] | None:
                 "is_forecast": suf in ("E", "F", "P"),
                 "is_fiscal_labeled": False,
                 "normalized": f"{q}Q{yr % 100:02d}",
-            }
+            })
     m = _Y_FIRST_Q_RE.match(text)
     if m:
         prefix = (m.group(1) or "").upper()
         yr = _expand_year(m.group(2))
         q = int(m.group(3))
         suf = (m.group(4) or "").upper()
-        return {
+        return _with_basis({
             "raw": text,
             "kind": "quarter",
             "year": yr,
@@ -296,7 +391,7 @@ def parse_period_header(val: Any) -> dict[str, Any] | None:
             "is_forecast": suf in ("E", "F", "P"),
             "is_fiscal_labeled": prefix == "FY",
             "normalized": f"{q}Q{yr % 100:02d}",
-        }
+        })
     m = _MONTH_YEAR_RE.match(text)
     if m:
         mo_key = m.group(1).lower()[:3]
@@ -305,7 +400,7 @@ def parse_period_header(val: Any) -> dict[str, Any] | None:
             yr = _expand_year(m.group(2))
             q = ((end_mo - 1) // 3) + 1
             suf = (m.group(3) or "").upper()
-            return {
+            return _with_basis({
                 "raw": text,
                 "kind": "quarter",
                 "year": yr,
@@ -314,7 +409,7 @@ def parse_period_header(val: Any) -> dict[str, Any] | None:
                 "is_forecast": suf in ("E", "F", "P"),
                 "is_fiscal_labeled": False,
                 "normalized": f"{q}Q{yr % 100:02d}",
-            }
+            })
     m = _ANNUAL_RE.match(text)
     if m:
         yr_s = m.group(1)
@@ -323,14 +418,14 @@ def parse_period_header(val: Any) -> dict[str, Any] | None:
             return None
         yr = _expand_year(yr_s)
         if 1990 <= yr <= 2100:
-            return {
+            return _with_basis({
                 "raw": text,
                 "kind": "annual",
                 "year": yr,
                 "quarter": None,
                 "is_forecast": suf in ("E", "F", "P"),
                 "normalized": f"FY{yr}",
-            }
+            })
     return None
 
 

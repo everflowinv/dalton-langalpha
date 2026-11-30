@@ -88,6 +88,8 @@ def load_env_file(env_path: Path) -> dict[str, str]:
             continue
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             value = value[1:-1]
+        elif value and value[0] not in ("'", '"'):
+            value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
         result[key] = value
     return result
 

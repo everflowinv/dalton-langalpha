@@ -5,7 +5,10 @@ import {
   type I4StateResponse,
 } from "./backend-client.js";
 import { canViewPlatformChat, type ChannelAdapter } from "./channels/adapter.js";
-import { AUTOMATION_EMPTY_AFTER_TOOLS_SUMMARY } from "./shared/deliverable-text.js";
+import {
+  AUTOMATION_EMPTY_AFTER_TOOLS_SUMMARY,
+  isChannelFallbackNoticeDeliveryKey,
+} from "./shared/deliverable-text.js";
 import {
   deliverTurnChartsAndWidgets,
   extractRunChartsAndWidgetsFromReplay,
@@ -478,6 +481,7 @@ export class AgentRoutesHandler {
     body: AgentSendRequest,
   ): Promise<{ status: number; data: AgentSendResponse }> {
     const deliveryKey = DeliveryService.makeAgentSendDeliveryKey(body);
+    const isModelFallbackNotice = isChannelFallbackNoticeDeliveryKey(deliveryKey);
     const trimmedTarget =
       typeof body.target === "string" ? body.target.trim() : "";
     const hasExplicitTarget = trimmedTarget.length > 0;
@@ -495,7 +499,7 @@ export class AgentRoutesHandler {
       body.automation_execution_id.trim().length > 0;
     const result = await this.deliveryService.executeDelivery({
       deliveryKey,
-      kind: "agent_send",
+      kind: isModelFallbackNotice ? "notice" : "agent_send",
       userId,
       threadId: body.thread_id,
       workspaceId: body.workspace_id ?? null,
@@ -504,15 +508,32 @@ export class AgentRoutesHandler {
       platform: effectivePlatform,
       target: body.target ?? null,
       text: body.text ?? "",
-      files: body.files ?? [],
+      files: isModelFallbackNotice ? [] : (body.files ?? []),
       replyToMessageId: null,
-      newThread: Boolean(body.new_thread),
-      activityOrigin:
-        isAutomationSend || hasExplicitTarget ? "notification" : "conversation",
-      retryDedupByTarget: Boolean(body.retry_dedup_by_target),
-      payloadDigest: body.payload_digest ?? null,
-      sourceMessageId: body.source_message_id ?? null,
-      capturedImages: body.captured_images ?? null,
+      newThread: isModelFallbackNotice ? false : Boolean(body.new_thread),
+      activityOrigin: isModelFallbackNotice
+        ? "none"
+        : isAutomationSend || hasExplicitTarget
+          ? "notification"
+          : "conversation",
+      retryDedupByTarget: isModelFallbackNotice
+        ? false
+        : Boolean(body.retry_dedup_by_target),
+      payloadDigest: isModelFallbackNotice ? null : (body.payload_digest ?? null),
+      sourceMessageId: isModelFallbackNotice
+        ? null
+        : (body.source_message_id ?? null),
+      capturedImages: isModelFallbackNotice
+        ? null
+        : (body.captured_images ?? null),
+      channelFallbackNotice:
+        isModelFallbackNotice || isAutomationSend
+          ? null
+          : (body.channel_fallback_notice ?? null),
+      channelFallbackNoticeKey:
+        isModelFallbackNotice || isAutomationSend
+          ? null
+          : (body.channel_fallback_notice_key ?? null),
     });
     return { status: 200, data: result };
   }

@@ -28,12 +28,15 @@ from src.dalton.deployment_credentials.catalog import (
 )
 from src.dalton.deployment_credentials.snapshot import (
     build_snapshot,
+    get_applied_revision,
     get_credential_group,
     get_marketplace_credentials,
+    mark_applied_revision,
     preload_feishu_vault_pair,
     set_active_snapshot,
 )
 from src.dalton.deployment_credentials.store import read_settings_snapshot
+from src.dalton.deployment_credentials.worker_status import report_worker_applied_state
 from src.dalton.sec_identity import resolve_sec_user_agent
 from src.dalton.services.channel_vault_credentials import DEDICATED_FEISHU_VAULT_KEYS
 from src.dalton.settings import get_dalton_config, is_dalton_enabled
@@ -312,6 +315,7 @@ def commit_and_notify_boot_loaded(
     commit_dalton_snapshot(state)
     sec_changed = sync_sec_identity_env()
     on_deployment_settings_boot_loaded(exported | sec_changed, rows, state.revision)
+    mark_applied_revision(state.revision)
     return sec_changed
 
 
@@ -333,6 +337,29 @@ async def on_deployment_settings_refreshed(
         _sync_marketplace_env_mirrors()
 
 
+async def report_dalton_boot_applied(state: DaltonReadState | None) -> None:
+    """Publish this worker's boot-applied revision heartbeat when Dalton mode is active."""
+    if state is None:
+        return
+    await report_worker_applied_state(applied_revision=state.revision, unapplied=False)
+
+
+async def report_dalton_refresh_failed(state: DaltonReadState | None = None) -> None:
+    """Publish this worker's pending/unapplied heartbeat when ``apply.refresh()`` fails.
+
+    Reports the worker's last applied revision even when failure occurs before
+    reading a new snapshot (``state is None``), keeping the worker visible in
+    cross-worker aggregation while it continues serving stale config.
+    """
+    _ = state
+    if not is_dalton_enabled():
+        return
+    await report_worker_applied_state(
+        applied_revision=get_applied_revision(),
+        unapplied=True,
+    )
+
+
 async def notify_dalton_refreshed(
     state: DaltonReadState | None,
     changed: set[str],
@@ -342,6 +369,8 @@ async def notify_dalton_refreshed(
     if state is None:
         return
     await on_deployment_settings_refreshed(changed, rows, state.revision)
+    mark_applied_revision(state.revision)
+    await report_worker_applied_state(applied_revision=state.revision, unapplied=False)
 
 
 async def on_vault_secrets_changed(secret_names: Iterable[str]) -> None:

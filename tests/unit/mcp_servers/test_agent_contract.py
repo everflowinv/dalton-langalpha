@@ -41,14 +41,22 @@ _SERVERS = {
 
 # Target is ~800 chars (AGENT_CONTRACT.md); the hard cap leaves slight headroom.
 _MAX_DOCSTRING_CHARS = 920
-# DALTON-HOOK(stock-move-upgrade): upstream #698 docstrings for these four tools
-# are 885–894 chars before Dalton's extended_hours/adjusted parameter lines.
-_DALTON_HOOKED_DOCSTRING_CAPS = {
-    ("price_data", "get_stock_data"): 1050,
-    ("price_data", "get_asset_data"): 1050,
-    ("fundamentals", "get_financial_statements"): 1000,
-    ("yf_price", "get_stock_history"): 1150,
-    ("yf_price", "get_multiple_stocks_history"): 1200,
+# The ownership tools' docstrings carry the full row shape (and a paged read's paging contract beside it), each
+# held to its own cap.
+_LONG_DOCSTRINGS = {
+    "fundamentals:get_institutional_holders": 1600,
+    "fundamentals:get_manager_holdings": 1750,
+    "fundamentals:get_mutual_fund_holders": 1200,
+    "fundamentals:get_insider_roster": 1050,
+    "fundamentals:get_ownership_breakdown": 1000,
+    "fundamentals:get_proposed_insider_sales": 1450,
+    # DALTON-HOOK(stock-move-upgrade): upstream #698 docstrings for these tools
+    # are 885–894 chars before Dalton's extended_hours/adjusted parameter lines.
+    "price_data:get_stock_data": 1050,
+    "price_data:get_asset_data": 1050,
+    "fundamentals:get_financial_statements": 1000,
+    "yf_price:get_stock_history": 1150,
+    "yf_price:get_multiple_stocks_history": 1200,
 }
 
 # Section headers that terminate the codegen Returns: capture and tend to rot.
@@ -112,10 +120,8 @@ def test_docstring_contract(server, name, description, schema):
     )
 
     # Moderate length: docstrings ship in prompts across ~60 tools.
-    cap = _DALTON_HOOKED_DOCSTRING_CAPS.get((server, name), _MAX_DOCSTRING_CHARS)
-    assert len(description) <= cap, (
-        f"{server}:{name} docstring is {len(description)} chars (cap {cap})"
-    )
+    cap = _LONG_DOCSTRINGS.get(f"{server}:{name}", _MAX_DOCSTRING_CHARS)
+    assert len(description) <= cap, f"{server}:{name} docstring is {len(description)} chars (cap {cap})"
 
 
 # ── Content pin: the tuned wording itself ────────────────────────────────────

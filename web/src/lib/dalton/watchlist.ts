@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useQuery, useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { api } from '@/api/client';
 import { queryKeys } from '@/lib/queryKeys';
@@ -9,10 +9,38 @@ import {
   parsePriceTimestampMs,
   shouldPreferIncomingPrice,
 } from '@/lib/dalton/quotes/quoteMerge';
+import {
+  CUSTOM_COLUMN_PREFIX,
+  customColumnKey,
+  customColumnSlug,
+  isCustomColumnKey,
+  parseWatchlistToolResultEvent,
+  type WatchlistChatToolEvent,
+  type WatchlistCustomColumn,
+  type WatchlistCustomColumnCreatedEvent,
+  type WatchlistCustomColumnFormat,
+  type WatchlistCustomColumnKey,
+  type WatchlistTableStateDirective,
+  type WatchlistTableStateEvent,
+  type WatchlistTier,
+} from './watchlistEvents';
 
-export { parsePriceTimestampMs };
-
-export type WatchlistTier = 'core' | 'watch' | 'radar';
+export {
+  CUSTOM_COLUMN_PREFIX,
+  customColumnKey,
+  customColumnSlug,
+  isCustomColumnKey,
+  parsePriceTimestampMs,
+  parseWatchlistToolResultEvent,
+  type WatchlistChatToolEvent,
+  type WatchlistCustomColumn,
+  type WatchlistCustomColumnCreatedEvent,
+  type WatchlistCustomColumnFormat,
+  type WatchlistCustomColumnKey,
+  type WatchlistTableStateDirective,
+  type WatchlistTableStateEvent,
+  type WatchlistTier,
+};
 
 export const WATCHLIST_TIERS: readonly WatchlistTier[] = ['core', 'watch', 'radar'] as const;
 
@@ -173,7 +201,41 @@ export interface PersonalWatchlistSummary {
     groups: number;
   };
   tier_policies?: Record<WatchlistTier, WatchlistTierPolicy>;
+  custom_columns?: WatchlistCustomColumn[];
   pending_reconcile_count?: number;
+}
+
+export interface WatchlistCustomColumnsResponse {
+  ok: boolean;
+  user_id?: string;
+  columns: WatchlistCustomColumn[];
+  count: number;
+}
+
+export interface WatchlistViewStateSnapshot {
+  tier_filter?: WatchlistTier | 'all';
+  sort_field?: string | null;
+  sort_dir?: 'asc' | 'desc';
+  grouped_by_tier?: boolean;
+  holdings_only?: boolean;
+}
+
+export interface WatchlistViewPreset {
+  view_id: string;
+  user_id?: string;
+  name: string;
+  is_default: boolean;
+  columns: WatchlistAnyColumnKey[];
+  view_state: WatchlistViewStateSnapshot;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface WatchlistViewsResponse {
+  ok: boolean;
+  user_id?: string;
+  views: WatchlistViewPreset[];
+  count: number;
 }
 
 export type WatchlistPriceSource = 'snapshot' | 'daily_close';
@@ -206,6 +268,7 @@ export interface WatchlistMetricRow {
   pe_fy2?: number | null;
   eps_growth_fy2?: number | null;
   valuation?: WatchlistValuationMeta | null;
+  custom_columns?: Record<string, number | null>;
 }
 
 export interface WatchlistMetricsSummary {
@@ -223,9 +286,14 @@ export interface WatchlistMetricsSummary {
 export interface WatchlistMetricsResponse {
   ok: boolean;
   items: Record<string, WatchlistMetricRow>;
+  custom_columns?: WatchlistCustomColumn[];
+  custom_columns_error?: string | null;
+  custom_columns_error_code?: string | null;
   pending_symbols: string[];
   pending_valuation_symbols?: string[];
   snapshot_pending_symbols?: string[];
+  pending_custom_column_symbols?: string[];
+  pending_benchmark_symbols?: string[];
   summary?: WatchlistMetricsSummary;
   as_of: string;
 }
@@ -325,7 +393,7 @@ export interface WatchlistMutateResponse {
   workspace_notice?: string | null;
 }
 
-/** Built-in watchlist column keys (Batch 1 + Batch 2 public consensus valuation columns). */
+/** Built-in watchlist column keys (Batch 1 + Batch 2 public consensus valuation + Batch 3 optional columns). */
 export type WatchlistColumnKey =
   | 'tier'
   | 'price'
@@ -341,8 +409,13 @@ export type WatchlistColumnKey =
   | 'range_52w'
   | 'rsi_14d'
   | 'rsi_30d'
+  | 'vol_ratio_5_20'
   | 'market_cap'
-  | 'next_earnings';
+  | 'next_earnings'
+  | 'peer_group'
+  | 'tags';
+
+export type WatchlistAnyColumnKey = WatchlistColumnKey | WatchlistCustomColumnKey;
 
 export const ALL_WATCHLIST_COLUMNS: readonly WatchlistColumnKey[] = [
   'tier',
@@ -359,12 +432,117 @@ export const ALL_WATCHLIST_COLUMNS: readonly WatchlistColumnKey[] = [
   'range_52w',
   'rsi_14d',
   'rsi_30d',
+  'vol_ratio_5_20',
   'market_cap',
   'next_earnings',
+  'peer_group',
+  'tags',
 ] as const;
 
 /** Kept as alias for backwards compatibility with Batch-1 imports. */
 export const BATCH1_WATCHLIST_COLUMNS: readonly WatchlistColumnKey[] = ALL_WATCHLIST_COLUMNS;
+
+/** Built-in sortable columns aligned 1:1 with backend `TABLE_SORTABLE_BUILTIN_COLUMNS` (includes `tags`). */
+export const SORTABLE_BUILTIN_WATCHLIST_COLUMNS: readonly ('ticker' | WatchlistColumnKey)[] = [
+  'ticker',
+  ...ALL_WATCHLIST_COLUMNS,
+] as const;
+
+const BUILTIN_COLUMN_SET = new Set<string>(ALL_WATCHLIST_COLUMNS);
+const SORTABLE_BUILTIN_COLUMN_SET = new Set<string>(SORTABLE_BUILTIN_WATCHLIST_COLUMNS);
+const COLUMN_ALIASES: Record<string, string> = {
+  position_52w: 'range_52w',
+};
+
+export function isBuiltinWatchlistColumn(key: string): key is WatchlistColumnKey {
+  return BUILTIN_COLUMN_SET.has(key);
+}
+
+export function isSortableWatchlistColumn(key: string): boolean {
+  const trimmed = key.trim();
+  if (!trimmed) return false;
+  if (trimmed === 'symbol_name' || trimmed === 'ticker') return true;
+  const aliased = COLUMN_ALIASES[trimmed] ?? trimmed;
+  return SORTABLE_BUILTIN_COLUMN_SET.has(aliased) || isCustomColumnKey(aliased);
+}
+
+export function canonicalizeWatchlistColumnKey(raw: string): WatchlistAnyColumnKey | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'symbol_name') return null;
+  const aliased = COLUMN_ALIASES[trimmed] ?? trimmed;
+  if (isBuiltinWatchlistColumn(aliased)) return aliased;
+  if (isCustomColumnKey(aliased)) return aliased;
+  return null;
+}
+
+export interface WatchlistTableUiState {
+  visibleColumns: WatchlistAnyColumnKey[];
+  sortField: 'ticker' | WatchlistAnyColumnKey | null;
+  sortDir: 'asc' | 'desc';
+  tierFilter: WatchlistTier | 'all';
+}
+
+export function applyWatchlistTableStateDirective(
+  current: WatchlistTableUiState,
+  directive: WatchlistTableStateDirective,
+): WatchlistTableUiState {
+  let visibleColumns: WatchlistAnyColumnKey[] = directive.reset
+    ? [...DEFAULT_WATCHLIST_COLUMNS]
+    : [...current.visibleColumns];
+  let sortField: 'ticker' | WatchlistAnyColumnKey | null = directive.reset ? null : current.sortField;
+  let sortDir: 'asc' | 'desc' = directive.reset ? 'desc' : current.sortDir;
+  let tierFilter: WatchlistTier | 'all' = directive.reset ? 'all' : current.tierFilter;
+
+  if (
+    directive.tier_filter === 'all' ||
+    directive.tier_filter === 'core' ||
+    directive.tier_filter === 'watch' ||
+    directive.tier_filter === 'radar'
+  ) {
+    tierFilter = directive.tier_filter;
+  }
+
+  if (Array.isArray(directive.show_columns) && directive.show_columns.length > 0) {
+    const existing = new Set<string>(visibleColumns);
+    for (const raw of directive.show_columns) {
+      if (typeof raw !== 'string') continue;
+      const canon = canonicalizeWatchlistColumnKey(raw);
+      if (canon && !existing.has(canon)) {
+        existing.add(canon);
+        visibleColumns.push(canon);
+      }
+    }
+  }
+
+  if (Array.isArray(directive.hide_columns) && directive.hide_columns.length > 0) {
+    const toHide = new Set<string>();
+    for (const raw of directive.hide_columns) {
+      if (typeof raw !== 'string') continue;
+      const canon = canonicalizeWatchlistColumnKey(raw);
+      if (canon) toHide.add(canon);
+    }
+    if (toHide.size > 0) {
+      const remaining = visibleColumns.filter((c) => !toHide.has(c));
+      if (remaining.length > 0) {
+        visibleColumns = remaining;
+      }
+    }
+  }
+
+  if (directive.sort && typeof directive.sort.column === 'string') {
+    const rawSort = directive.sort.column.trim();
+    const mappedSort =
+      rawSort === 'symbol_name' || rawSort === 'ticker'
+        ? 'ticker'
+        : canonicalizeWatchlistColumnKey(rawSort);
+    if (mappedSort) {
+      sortField = mappedSort;
+      sortDir = directive.sort.direction === 'asc' ? 'asc' : 'desc';
+    }
+  }
+
+  return { visibleColumns, sortField, sortDir, tierFilter };
+}
 
 export const DEFAULT_WATCHLIST_COLUMNS: readonly WatchlistColumnKey[] = [
   'tier',
@@ -464,6 +642,111 @@ export function useWatchlistTierPolicies(enabled = true) {
     staleTime: 30_000,
     retry: 1,
   });
+}
+
+export async function fetchWatchlistCustomColumns(): Promise<WatchlistCustomColumnsResponse> {
+  const { data } = await api.get<WatchlistCustomColumnsResponse>('/api/v1/dalton/watchlist/custom-columns');
+  return data;
+}
+
+export async function deleteWatchlistCustomColumn(columnId: string): Promise<{ ok: boolean; deleted?: boolean; column_id?: string; slug?: string }> {
+  const { data } = await api.delete<{ ok: boolean; deleted?: boolean; column_id?: string; slug?: string }>(
+    `/api/v1/dalton/watchlist/custom-columns/${encodeURIComponent(columnId)}`,
+  );
+  return data;
+}
+
+export function useWatchlistCustomColumns(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.dalton.watchlistCustomColumns(),
+    queryFn: fetchWatchlistCustomColumns,
+    enabled: enabled && isDaltonBuild,
+    staleTime: 30_000,
+    retry: 1,
+  });
+}
+
+export async function fetchWatchlistViews(): Promise<WatchlistViewsResponse> {
+  const { data } = await api.get<WatchlistViewsResponse>('/api/v1/dalton/watchlist/views');
+  return data;
+}
+
+export async function createWatchlistView(body: {
+  name: string;
+  columns: readonly string[];
+  view_state?: WatchlistViewStateSnapshot;
+  is_default?: boolean;
+}): Promise<{ ok: boolean; view: WatchlistViewPreset }> {
+  const { data } = await api.post<{ ok: boolean; view: WatchlistViewPreset }>(
+    '/api/v1/dalton/watchlist/views',
+    body,
+  );
+  return data;
+}
+
+export async function updateWatchlistView(
+  viewId: string,
+  body: {
+    name?: string;
+    columns?: readonly string[];
+    view_state?: WatchlistViewStateSnapshot;
+    is_default?: boolean;
+  },
+): Promise<{ ok: boolean; view: WatchlistViewPreset }> {
+  const { data } = await api.patch<{ ok: boolean; view: WatchlistViewPreset }>(
+    `/api/v1/dalton/watchlist/views/${encodeURIComponent(viewId)}`,
+    body,
+  );
+  return data;
+}
+
+export async function deleteWatchlistView(
+  viewId: string,
+): Promise<{ ok: boolean; deleted?: boolean; view_id?: string }> {
+  const { data } = await api.delete<{ ok: boolean; deleted?: boolean; view_id?: string }>(
+    `/api/v1/dalton/watchlist/views/${encodeURIComponent(viewId)}`,
+  );
+  return data;
+}
+
+export function useWatchlistViews(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.dalton.watchlistViews(),
+    queryFn: fetchWatchlistViews,
+    enabled: enabled && isDaltonBuild,
+    staleTime: 30_000,
+    retry: 1,
+  });
+}
+
+export async function exportWatchlistCsv(options: {
+  tier?: WatchlistTier | 'all';
+  columns?: readonly string[];
+  includeCustomColumns?: boolean;
+  locale?: string;
+} = {}): Promise<{ blob: Blob; filename: string; pendingCount: number }> {
+  const params: Record<string, string | boolean> = {};
+  if (options.tier && options.tier !== 'all') params.tier = options.tier;
+  if (options.columns && options.columns.length > 0) params.columns = options.columns.join(',');
+  if (options.includeCustomColumns !== undefined) {
+    params.include_custom_columns = options.includeCustomColumns;
+  }
+  if (options.locale) {
+    params.locale = options.locale;
+  }
+  const resp = await api.get<Blob>('/api/v1/dalton/watchlist/export', {
+    params,
+    responseType: 'blob',
+  });
+  const blob = resp.data instanceof Blob ? resp.data : new Blob([String(resp.data ?? '')], { type: 'text/csv;charset=utf-8' });
+  const headers = resp.headers as Record<string, unknown> | undefined;
+  const disposition = String(headers?.['content-disposition'] ?? headers?.['Content-Disposition'] ?? '');
+  const match = /filename="?([^";]+)"?/i.exec(disposition);
+  const rawPendingCount = Number(
+    headers?.['x-watchlist-export-pending-count'] ?? headers?.['X-Watchlist-Export-Pending-Count'] ?? 0,
+  );
+  const pendingCount = Number.isFinite(rawPendingCount) && rawPendingCount > 0 ? Math.floor(rawPendingCount) : 0;
+  return { blob, filename: match?.[1] || 'watchlist.csv', pendingCount };
 }
 
 export function flattenWatchlistCompanies(
@@ -584,6 +867,30 @@ function mergeMetricRow(
     ? (nextRow.eps_growth_fy2 ?? null)
     : (nextRow.eps_growth_fy2 ?? prevRow.eps_growth_fy2);
 
+  const mergedCustomColumns =
+    nextRow.custom_columns !== undefined || prevRow.custom_columns !== undefined
+      ? (() => {
+          const prevCols = prevRow.custom_columns ?? {};
+          const nextCols = nextRow.custom_columns ?? {};
+          const keys =
+            options.allowClearEarnings && nextRow.custom_columns !== undefined
+              ? new Set(Object.keys(nextCols))
+              : new Set([...Object.keys(prevCols), ...Object.keys(nextCols)]);
+          const outCols: Record<string, number | null> = {};
+          for (const slug of keys) {
+            const nextVal = nextCols[slug];
+            const prevVal = prevCols[slug];
+            outCols[slug] =
+              nextVal !== undefined && nextVal !== null
+                ? nextVal
+                : options.allowClearEarnings
+                  ? (nextVal ?? null)
+                  : (prevVal ?? null);
+          }
+          return outCols;
+        })()
+      : undefined;
+
   return {
     ...prevRow,
     ...nextRow,
@@ -613,6 +920,7 @@ function mergeMetricRow(
     ...(peFy2 !== undefined ? { pe_fy2: peFy2 } : {}),
     ...(epsGrowthFy2 !== undefined ? { eps_growth_fy2: epsGrowthFy2 } : {}),
     ...(valuation !== undefined ? { valuation } : {}),
+    ...(mergedCustomColumns !== undefined ? { custom_columns: mergedCustomColumns } : {}),
   };
 }
 
@@ -662,6 +970,7 @@ function collectPendingSubsetSymbols(data: WatchlistMetricsResponse | undefined)
   for (const sym of [
     ...(data?.pending_symbols ?? []),
     ...(data?.pending_valuation_symbols ?? []),
+    ...(data?.pending_custom_column_symbols ?? []),
   ]) {
     const trimmed = sym.trim();
     const up = trimmed.toUpperCase();
@@ -670,7 +979,30 @@ function collectPendingSubsetSymbols(data: WatchlistMetricsResponse | undefined)
       out.push(trimmed);
     }
   }
+  if (out.length === 0 && (data?.pending_benchmark_symbols?.length ?? 0) > 0) {
+    for (const [sym, row] of Object.entries(data?.items ?? {})) {
+      if (row?.is_private) continue;
+      const trimmed = sym.trim();
+      const up = trimmed.toUpperCase();
+      if (trimmed && !seen.has(up)) {
+        seen.add(up);
+        out.push(trimmed);
+      }
+    }
+  }
   return out;
+}
+
+function isCustomColumnTimeoutResponse(data: WatchlistMetricsResponse | undefined): boolean {
+  if (!data) return false;
+  if (data.custom_columns_error_code === 'eval_timeout') return true;
+  if (
+    Boolean(data.custom_columns_error) &&
+    ((data.pending_custom_column_symbols?.length ?? 0) > 0 || (data.pending_symbols?.length ?? 0) > 0)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /** Merge a pending-only subset poll response into the full cached metrics response without clobbering existing values with nulls. */
@@ -693,13 +1025,45 @@ export function mergeWatchlistMetricsResponse(
     prev.snapshot_pending_symbols || subset.snapshot_pending_symbols
       ? mergePendingList(prev.snapshot_pending_symbols, subset.snapshot_pending_symbols, polledSet)
       : undefined;
+  const nextPendingCustomColumns =
+    prev.pending_custom_column_symbols || subset.pending_custom_column_symbols
+      ? mergePendingList(prev.pending_custom_column_symbols, subset.pending_custom_column_symbols, polledSet)
+      : undefined;
+  const nextPendingBenchmarks =
+    subset.pending_benchmark_symbols !== undefined
+      ? subset.pending_benchmark_symbols
+      : prev.pending_benchmark_symbols;
+  const hasRemainingPendingCustom = (nextPendingCustomColumns?.length ?? 0) > 0;
+  const nextCustomColumnsError = hasRemainingPendingCustom
+    ? (subset.custom_columns_error ?? prev.custom_columns_error ?? null)
+    : subset.custom_columns_error !== undefined
+      ? subset.custom_columns_error
+      : prev.custom_columns_error;
+  const nextCustomColumnsErrorCode = hasRemainingPendingCustom
+    ? (subset.custom_columns_error_code ?? prev.custom_columns_error_code ?? null)
+    : subset.custom_columns_error_code !== undefined
+      ? subset.custom_columns_error_code
+      : subset.custom_columns_error === null
+        ? null
+        : prev.custom_columns_error_code;
+  const nextCustomColumns =
+    subset.custom_columns !== undefined ? subset.custom_columns : prev.custom_columns;
   return {
     ...prev,
     ok: prev.ok && subset.ok,
     items: mergedItems,
     pending_symbols: nextPending,
+    ...(nextCustomColumns !== undefined ? { custom_columns: nextCustomColumns } : {}),
     ...(nextPendingValuation !== undefined ? { pending_valuation_symbols: nextPendingValuation } : {}),
     ...(nextSnapshotPending !== undefined ? { snapshot_pending_symbols: nextSnapshotPending } : {}),
+    ...(nextPendingCustomColumns !== undefined
+      ? { pending_custom_column_symbols: nextPendingCustomColumns }
+      : {}),
+    ...(nextPendingBenchmarks !== undefined ? { pending_benchmark_symbols: nextPendingBenchmarks } : {}),
+    ...(nextCustomColumnsError !== undefined ? { custom_columns_error: nextCustomColumnsError } : {}),
+    ...(nextCustomColumnsErrorCode !== undefined
+      ? { custom_columns_error_code: nextCustomColumnsErrorCode }
+      : {}),
     summary: recomputeSummaryFromItems(prev.summary ?? subset.summary, mergedItems),
     as_of: subset.as_of || prev.as_of,
   };
@@ -891,13 +1255,30 @@ export function usePersonalWatchlistMetrics(
   });
 
   const pendingKey = collectPendingSubsetSymbols(query.data).join(',');
+  const pollBatchLimitRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (!isEnabled || !pendingKey) return;
+    pollBatchLimitRef.current = null;
+  }, [normalizedKey]);
+
+  useEffect(() => {
+    if (!isEnabled || !pendingKey) {
+      pollBatchLimitRef.current = null;
+      return;
+    }
     let cancelled = false;
     let timerId: ReturnType<typeof setTimeout> | null = null;
     let currentPending = pendingKey.split(',').filter(Boolean);
     const key = queryKeys.dalton.watchlistMetrics(normalizedKey);
+
+    const initialData = queryClient.getQueryData<WatchlistMetricsResponse>(key);
+    if (
+      isCustomColumnTimeoutResponse(initialData) &&
+      currentPending.length > 1 &&
+      (pollBatchLimitRef.current === null || pollBatchLimitRef.current >= currentPending.length)
+    ) {
+      pollBatchLimitRef.current = Math.max(1, Math.floor(currentPending.length / 2));
+    }
 
     const scheduleNext = () => {
       if (cancelled || currentPending.length === 0) return;
@@ -907,7 +1288,11 @@ export function usePersonalWatchlistMetrics(
           scheduleNext();
           return;
         }
-        const batch = currentPending;
+        const limit = pollBatchLimitRef.current;
+        const batch =
+          limit !== null && currentPending.length > limit
+            ? currentPending.slice(0, limit)
+            : currentPending;
         const state = getMetricsOrderState(queryClient, normalizedKey);
         const gen = ++state.nextGen;
         try {
@@ -922,6 +1307,13 @@ export function usePersonalWatchlistMetrics(
             return;
           }
           state.appliedGen = gen;
+          const subsetTimedOut =
+            isCustomColumnTimeoutResponse(subset) &&
+            ((subset.pending_custom_column_symbols?.length ?? 0) > 0 ||
+              (subset.pending_symbols?.length ?? 0) > 0);
+          if (subsetTimedOut && batch.length > 1) {
+            pollBatchLimitRef.current = Math.max(1, Math.floor(batch.length / 2));
+          }
           let mergedPending: string[] = collectPendingSubsetSymbols(subset);
           queryClient.setQueryData<WatchlistMetricsResponse>(key, (prev) => {
             const merged = prev ? mergeWatchlistMetricsResponse(prev, subset, batch) : subset;
@@ -929,7 +1321,9 @@ export function usePersonalWatchlistMetrics(
             return merged;
           });
           currentPending = mergedPending;
-          if (currentPending.length > 0 && currentPending.join(',') === pendingKey) {
+          if (currentPending.length === 0) {
+            pollBatchLimitRef.current = null;
+          } else if (currentPending.join(',') === pendingKey) {
             scheduleNext();
           }
         } catch {

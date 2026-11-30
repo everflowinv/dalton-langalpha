@@ -3085,3 +3085,15 @@ async def test_bt1_feishu_pending_topics_initiator_first_cap_warning_and_paginat
     assert res_overflow.get("pending_candidates_truncated") is True
     assert res_overflow.get("pending_candidates_has_more") is True
     assert any("pending" in rec.message.lower() and "oc_grp_overflow" in rec.message for rec in caplog.records)
+
+
+def test_workspace_notes_files_are_never_auto_attached(tmp_path):
+    """agent.md / memory.md (and AGENTS.md / CLAUDE.md) at the workspace root are the agent's own
+    notes; a turn that updates them must not attach them to a channel reply (11-29 Feishu report)."""
+    from src.dalton.channel_deliverables import _check_single_path_allowlist
+
+    for name in ("agent.md", "AGENTS.md", "Agent.md", "memory.md", "CLAUDE.md"):
+        assert _check_single_path_allowlist(name) == (False, "workspace_notes_file")
+    # Same names inside a folder are ordinary files.
+    assert _check_single_path_allowlist("reports/agent.md") == (True, None)
+    assert _check_single_path_allowlist("report.md") == (True, None)

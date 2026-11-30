@@ -145,6 +145,9 @@ async def dispatch_background_subagent(
     time_limit: float | None = None,
     workflow_driver_run_id: str | None = None,  # DALTON-HOOK(budget)
     graph_on: Any = None,  # DALTON-HOOK(subagent-quota-fallback)
+    model_override: Any = None,  # DALTON-HOOK(subagent-quota-fallback)
+    subscription_pool_only: bool = False,  # DALTON-HOOK(subagent-quota-fallback)
+    allow_quota_fallback: bool = True,  # DALTON-HOOK(subagent-quota-fallback)
 ) -> BackgroundTask:
     """Register and spawn a background subagent without a Task tool call.
 
@@ -163,7 +166,15 @@ async def dispatch_background_subagent(
         )
     # Built on first use, so before anything is registered or admitted: a
     # build that raises must leave no run without a writer.
-    subagent_graph = subagent_graphs[subagent_type]
+    # DALTON-HOOK(subagent-quota-fallback): allow workflow driver one-shot retry
+    # on an explicit $0 subscription-pool fallback model.
+    fallback_runs_on: Any = None
+    quota_fallback_switched = False
+    if model_override is not None and callable(graph_on):
+        subagent_graph = graph_on(subagent_type, model_override)
+        fallback_runs_on = model_override
+    else:
+        subagent_graph = subagent_graphs[subagent_type]
 
     # DALTON-HOOK(quota-exhaustion): refuse before registering/spawning when an
     # OAuth subscription model has an active Redis quota cooldown.
@@ -171,12 +182,29 @@ async def dispatch_background_subagent(
     user_id = str(raw_user).strip() or None if raw_user is not None else None
     model_client_for = getattr(mw, "model_client_for", None)
     target_client = (
-        model_client_for(subagent_type) if callable(model_client_for) else None
+        getattr(model_override, "client", None)
+        if model_override is not None
+        else (
+            model_client_for(subagent_type) if callable(model_client_for) else None
+        )
     ) or getattr(subagent_graph, "default_model", None)
     check_quota_detail = getattr(mw, "check_dispatch_quota_detail", None)
     check_quota = getattr(mw, "check_dispatch_quota", None)
     quota_reason: str | None = None
-    if callable(check_quota_detail) and "check_dispatch_quota" not in getattr(mw, "__dict__", {}):
+    if model_override is not None:
+        if target_client is not None:
+            from ptc_agent.agent.middleware.model_resilience import (
+                check_oauth_quota_cooldown_info,
+            )
+
+            quota_msg, quota_reason = await check_oauth_quota_cooldown_info(
+                target_client,
+                model_name=str(getattr(model_override, "name", "") or ""),
+                user_id=user_id,
+            )
+        else:
+            quota_msg = None
+    elif callable(check_quota_detail) and "check_dispatch_quota" not in getattr(mw, "__dict__", {}):
         quota_msg, quota_reason = await check_quota_detail(
             subagent_type, user_id=user_id, client=target_client
         )
@@ -194,12 +222,12 @@ async def dispatch_background_subagent(
         )
     else:
         quota_msg = None
-    fallback_runs_on: Any = None  # DALTON-HOOK(subagent-quota-fallback)
     if quota_msg:
         # DALTON-HOOK(subagent-quota-fallback): switch to the next usable model
-        # in the configured fallback chain ONLY on explicit quota/balance
-        # exhaustion (never on ordinary rate_limited throttling).
-        if callable(graph_on):
+        # in the authorized $0 subscription pool ONLY on explicit quota/balance
+        # exhaustion (never on ordinary rate_limited throttling), at most once
+        # per workflow child (shared with runtime quota retry in WorkflowDriver).
+        if allow_quota_fallback and model_override is None and callable(graph_on):
             # DALTON-HOOK(subagent-quota-fallback): gate automatic subagent fallback behind Dalton feature flag
             from src.dalton.settings import is_dalton_enabled
 
@@ -217,6 +245,7 @@ async def dispatch_background_subagent(
             failed_model_name = (
                 model_name_for(subagent_type) if callable(model_name_for) else ""
             )
+            eff_pool_only = bool(subscription_pool_only or owner_task_id is not None)
             fallback_tm, err_msg = await resolve_subagent_quota_fallback(
                 mw,
                 subagent_type,
@@ -225,10 +254,12 @@ async def dispatch_background_subagent(
                 quota_msg=quota_msg,
                 cooldown_reason=quota_reason,
                 user_id=user_id,
+                subscription_pool_only=eff_pool_only,
             )
             if fallback_tm is not None:
                 subagent_graph = graph_on(subagent_type, fallback_tm)
                 fallback_runs_on = fallback_tm
+                quota_fallback_switched = True
             else:
                 raise SpawnError(err_msg)
         else:
@@ -245,6 +276,8 @@ async def dispatch_background_subagent(
     )
     if fallback_runs_on is not None:  # DALTON-HOOK(subagent-quota-fallback)
         task.runs_on = fallback_runs_on
+    if quota_fallback_switched:  # DALTON-HOOK(subagent-quota-fallback)
+        task.quota_fallback_used = True
 
     # The entry is returned only on success, so a raise from here on leaves one
     # nobody can name — this id was minted above rather than handed in.
@@ -340,11 +373,17 @@ class SubagentDispatcher:
         thread_id: str,
         *,
         graph_on: Any = None,  # DALTON-HOOK(subagent-quota-fallback)
+        subagent_tools: Mapping[str, frozenset[str]] | None = None,  # DALTON-HOOK(dalton-tools)
     ) -> None:
         self.middleware = middleware
         self.subagent_graphs = subagent_graphs
         self.thread_id = thread_id
         self._graph_on = graph_on  # DALTON-HOOK(subagent-quota-fallback)
+        self.subagent_tools = (  # DALTON-HOOK(dalton-tools)
+            {k: frozenset(v) for k, v in subagent_tools.items()}
+            if subagent_tools is not None
+            else None
+        )
 
     @property
     def registry(self) -> Any:
@@ -365,6 +404,9 @@ class SubagentDispatcher:
         base_configurable: dict[str, Any] | None = None,
         time_limit: float | None = None,
         workflow_driver_run_id: str | None = None,  # DALTON-HOOK(budget)
+        model_override: Any = None,  # DALTON-HOOK(subagent-quota-fallback)
+        subscription_pool_only: bool = False,  # DALTON-HOOK(subagent-quota-fallback)
+        allow_quota_fallback: bool = True,  # DALTON-HOOK(subagent-quota-fallback)
     ) -> BackgroundTask:
         return await dispatch_background_subagent(
             self.middleware,
@@ -379,4 +421,7 @@ class SubagentDispatcher:
             time_limit=time_limit,
             workflow_driver_run_id=workflow_driver_run_id,  # DALTON-HOOK(budget)
             graph_on=self._graph_on,  # DALTON-HOOK(subagent-quota-fallback)
+            model_override=model_override,  # DALTON-HOOK(subagent-quota-fallback)
+            subscription_pool_only=subscription_pool_only,  # DALTON-HOOK(subagent-quota-fallback)
+            allow_quota_fallback=allow_quota_fallback,  # DALTON-HOOK(subagent-quota-fallback)
         )

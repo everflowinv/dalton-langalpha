@@ -11,31 +11,33 @@ from collections.abc import Callable, Iterator, Mapping
 from types import MappingProxyType
 from typing import Any
 
-from src.dalton.profile import is_core_profile
+from src.dalton.profile import DeploymentProfile, is_core_profile, resolve_profile
 from src.tools.web.manifest import (
     CAPABILITY_SEARCH,
     CapabilitySpec,
     LevelSpec,
     WebProviderSpec,
+    get_capability,
     providers_with_capability,
 )
 
 
+def normalize_search_provider_name(provider: str | None) -> str:
+    """Normalize a configured or requested search provider name by trimming whitespace."""
+    if provider is None:
+        return ""
+    return str(provider).strip()
+
+
 def _current_search_api() -> str:
-    """Resolve the active search_api from ``src.config.tool_settings``."""
+    """Resolve the normalized active search_api from ``src.config.tool_settings``."""
     from src.config.tool_settings import get_search_api
 
-    return str(get_search_api())
+    return normalize_search_provider_name(get_search_api())
 
 
-def register_gemini_grounding_web_provider(
-    providers: Mapping[str, WebProviderSpec],
-) -> Mapping[str, WebProviderSpec]:
-    """Return ``providers`` with ``gemini_grounding`` when ``search_api`` selects it."""
-    if _current_search_api() != "gemini_grounding" or "gemini_grounding" in providers:
-        return providers
-    extended = dict(providers)
-    extended["gemini_grounding"] = WebProviderSpec(
+def _build_gemini_grounding_spec() -> WebProviderSpec:
+    return WebProviderSpec(
         name="gemini_grounding",
         display_name="Gemini Grounding",
         env_key="GEMINI_API_KEY",
@@ -60,6 +62,16 @@ def register_gemini_grounding_web_provider(
             }
         ),
     )
+
+
+def register_gemini_grounding_web_provider(
+    providers: Mapping[str, WebProviderSpec],
+) -> Mapping[str, WebProviderSpec]:
+    """Return ``providers`` with ``gemini_grounding`` when ``search_api`` selects it."""
+    if _current_search_api() != "gemini_grounding" or "gemini_grounding" in providers:
+        return providers
+    extended = dict(providers)
+    extended["gemini_grounding"] = _build_gemini_grounding_spec()
     return MappingProxyType(extended)
 
 
@@ -101,11 +113,39 @@ def register_gemini_grounding_search_builder(
     return _GeminiGroundingBuilderRegistry(builders)
 
 
-def _provider_has_credentials(spec: WebProviderSpec) -> bool:
+def _provider_has_credentials(
+    spec: WebProviderSpec,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
     """Return ``True`` when a provider needs no key or its configured ``env_key`` is set."""
     if not spec.env_key:
         return True
-    return bool(os.getenv(spec.env_key, "").strip())
+    env = os.environ if environ is None else environ
+    return bool(env.get(spec.env_key, "").strip())
+
+
+def resolve_registered_search_provider(
+    provider: str | None,
+    *,
+    builders: Mapping[str, Callable[..., Any]] | None = None,
+) -> tuple[str, CapabilitySpec | None]:
+    """Normalize ``provider`` and check both runtime search registries.
+
+    Shared by ``get_web_search_tool`` and admin status ``GET`` so provider name
+    normalization and runtime registry availability always reach the same result.
+    """
+    name = normalize_search_provider_name(provider)
+    if not name:
+        return "", None
+    if builders is None:
+        from src.tools.web.search import _PROVIDER_BUILDERS
+
+        builders = _PROVIDER_BUILDERS
+    cap = get_capability(name, CAPABILITY_SEARCH)
+    if cap is None or name not in builders:
+        return name, None
+    return name, cap
 
 
 def resolve_available_search_provider(
@@ -113,6 +153,7 @@ def resolve_available_search_provider(
     *,
     builders: Mapping[str, Callable[..., Any]] | None = None,
     fallback_any: bool = True,
+    environ: Mapping[str, str] | None = None,
 ) -> str | None:
     """Return the first search provider with a registered builder and available credentials.
 
@@ -127,7 +168,9 @@ def resolve_available_search_provider(
         builders = _PROVIDER_BUILDERS
 
     search_providers = providers_with_capability(CAPABILITY_SEARCH)
-    preferred = (provider if provider is not None else _current_search_api()).strip()
+    preferred = normalize_search_provider_name(
+        provider if provider is not None else _current_search_api()
+    )
 
     candidates: list[str] = []
     if preferred:
@@ -138,11 +181,12 @@ def resolve_available_search_provider(
                 candidates.append(name)
 
     for name in candidates:
-        spec = search_providers.get(name)
-        if spec is None or name not in builders:
+        resolved_name, cap = resolve_registered_search_provider(name, builders=builders)
+        spec = search_providers.get(resolved_name) if cap is not None else None
+        if spec is None:
             continue
-        if _provider_has_credentials(spec):
-            return name
+        if _provider_has_credentials(spec, environ=environ):
+            return resolved_name
     return None
 
 
@@ -151,6 +195,7 @@ def has_available_search_provider(
     *,
     builders: Mapping[str, Callable[..., Any]] | None = None,
     fallback_any: bool = True,
+    environ: Mapping[str, str] | None = None,
 ) -> bool:
     """Return ``True`` when a usable search provider is available for the current config."""
     return (
@@ -158,6 +203,7 @@ def has_available_search_provider(
             provider=provider,
             builders=builders,
             fallback_any=fallback_any,
+            environ=environ,
         )
         is not None
     )
@@ -167,18 +213,124 @@ def resolve_web_search_provider_for_agent(
     provider: str | None = None,
     *,
     fallback_any: bool = True,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> str | None:
     """Return the search provider an agent/subagent should register ``WebSearch`` with, or ``None``.
 
     - In ``everflow`` profile: preserves existing behavior verbatim (always
-      registers ``WebSearch`` with ``provider``).
+      registers ``WebSearch`` with normalized ``provider``).
     - In ``core`` profile: registers ``WebSearch`` only when a search provider
       actually has credentials available; returns ``None`` otherwise so
       ``WebSearch`` is omitted while ``WebFetch`` remains registered.
     """
-    if not is_core_profile():
-        return provider or ""
-    return resolve_available_search_provider(provider=provider, fallback_any=fallback_any)
+    is_core = is_core_profile() if profile is None else (profile is DeploymentProfile.CORE)
+    if not is_core:
+        return normalize_search_provider_name(provider)
+    return resolve_available_search_provider(
+        provider=provider,
+        fallback_any=fallback_any,
+        environ=environ,
+    )
+
+
+def _runtime_search_api() -> str:
+    """Return the active runtime ``search_api`` from ``setup.agent_config`` (or tool settings)."""
+    from src.server.app import setup as server_setup
+
+    cfg = getattr(server_setup, "agent_config", None)
+    cfg_search_api = getattr(cfg, "search_api", None) if cfg is not None else None
+    normalized_cfg = normalize_search_provider_name(cfg_search_api)
+    if normalized_cfg:
+        return normalized_cfg
+    return _current_search_api() or "tavily"
+
+
+def resolve_deployment_search_routing(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+    configured_search_api: str | None = None,
+    runtime_search_api: str | None = None,
+) -> dict[str, Any]:
+    """Resolve the active runtime primary search provider and per-provider member selectability.
+
+    Reads the worker's currently applied runtime configuration (``setup.agent_config.search_api``
+    and ``os.environ`` unless explicitly overridden) and delegates directly to
+    ``resolve_web_search_provider_for_agent`` and ``resolve_registered_search_provider``
+    so admin UI status matches actual runtime tool construction and never synthesizes
+    unregistered providers or anticipates unapplied DB drafts.
+    """
+    from src.tools.web.search import _PROVIDER_BUILDERS
+
+    active_profile = resolve_profile() if profile is None else profile
+    env = os.environ if environ is None else environ
+    configured = (
+        normalize_search_provider_name(
+            configured_search_api if configured_search_api is not None else _current_search_api()
+        )
+        or "tavily"
+    )
+    active_search_api = (
+        normalize_search_provider_name(
+            runtime_search_api
+            if runtime_search_api is not None
+            else (
+                configured_search_api
+                if configured_search_api is not None
+                else _runtime_search_api()
+            )
+        )
+        or configured
+    )
+
+    search_providers = providers_with_capability(CAPABILITY_SEARCH)
+
+    candidate_primary = (
+        resolve_web_search_provider_for_agent(
+            active_search_api,
+            profile=active_profile,
+            environ=env,
+        )
+        or None
+    )
+    resolved_primary, primary_cap = resolve_registered_search_provider(
+        candidate_primary,
+        builders=_PROVIDER_BUILDERS,
+    )
+    primary_spec = search_providers.get(resolved_primary) if primary_cap is not None else None
+    primary_available = bool(
+        primary_cap is not None
+        and primary_spec is not None
+        and _provider_has_credentials(primary_spec, environ=env)
+    )
+    primary = resolved_primary if primary_available else None
+    primary_display_name = (
+        primary_spec.display_name
+        if (primary_available and primary_spec is not None)
+        else None
+    )
+
+    providers_view: dict[str, dict[str, Any]] = {}
+    for name, spec in search_providers.items():
+        _, cap = resolve_registered_search_provider(name, builders=_PROVIDER_BUILDERS)
+        has_creds = _provider_has_credentials(spec, environ=env)
+        selectable = bool(cap is not None and has_creds)
+        is_primary = bool(primary == name and selectable)
+        status = "primary" if is_primary else ("selectable" if selectable else "standby")
+        providers_view[name] = {
+            "display_name": spec.display_name,
+            "primary": is_primary,
+            "selectable": selectable,
+            "status": status,
+        }
+
+    return {
+        "configured_search_api": configured,
+        "primary_provider": primary,
+        "primary_display_name": primary_display_name,
+        "providers": providers_view,
+    }
 
 
 def resolve_subagent_search_pair(

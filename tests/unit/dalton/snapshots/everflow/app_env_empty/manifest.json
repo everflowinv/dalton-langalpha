@@ -844,6 +844,7 @@
     "automation_report",
     "check_draft",
     "check_language",
+    "check_model_numbers",
     "colleague_workspace",
     "conversation_search",
     "dalton_calendar",
@@ -886,7 +887,10 @@
     "report_issue",
     "schedule_wakeup",
     "screen_stocks",
-    "switch_thread_model"
+    "switch_thread_model",
+    "watchlist_apply_table_state",
+    "watchlist_create_custom_column",
+    "watchlist_query_metrics"
   ],
   "main_tools_chief_of_staff": [
     "AskUserQuestion",
@@ -964,7 +968,10 @@
     "report_issue",
     "schedule_wakeup",
     "screen_stocks",
-    "switch_thread_model"
+    "switch_thread_model",
+    "watchlist_apply_table_state",
+    "watchlist_create_custom_column",
+    "watchlist_query_metrics"
   ],
   "mcp_servers": [
     {
@@ -1081,6 +1088,7 @@
       "command": "uv",
       "enabled": true,
       "env_keys": [
+        "EDGAR_IDENTITY",
         "FMP_API_KEY",
         "LANGALPHA_DATA_URL"
       ],
@@ -1244,6 +1252,7 @@
       "WebSearch",
       "Write",
       "check_language",
+      "check_model_numbers",
       "get_company_overview",
       "get_daily_prices",
       "get_market_overview",

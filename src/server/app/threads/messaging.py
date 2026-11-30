@@ -647,10 +647,15 @@ async def _handle_send_message(
             raw_request and raw_request.headers.get("X-Dispatch") == "background"
         )
         # DALTON-HOOK(standalone-core): reuse unified strict service-token check for from_service and is_server_retry
-        from src.dalton.auth.dispatch import resolve_messaging_service_flags
+        # DALTON-HOOK(quota-exhaustion): compute strict service_token_verified separately from from_service for channel chat fallback gating
+        from src.dalton.auth.dispatch import (
+            is_verified_service_token_request,
+            resolve_messaging_service_flags,
+        )
         from_service, is_server_retry = resolve_messaging_service_flags(
             is_internal=is_internal, is_dispatch=is_dispatch, sent_token=_req_token, configured_token=_svc_token
         )
+        service_token_verified = is_verified_service_token_request(_req_token, _svc_token)
 
         flagged_subscription: tuple[object, str | None] | None = None
         needs_plan = HOST_MODE == "platform" and not auth.is_byok and not auth.has_oauth
@@ -667,22 +672,38 @@ async def _handle_send_message(
             subscription = SUBSCRIPTIONS.get(flagged["provider"]) if flagged else None
             if subscription is not None:
                 # DALTON-HOOK(automation-subscription-fallback): defer flagged-subscription gate for automation notification turns
+                # DALTON-HOOK(quota-exhaustion): also defer flagged-subscription gate for eligible channel human chat turns (strictly service-token verified)
+                from src.dalton.llm.unattended_fallback import (
+                    resolve_eligible_channel_quota_fallback_platform,
+                )
                 from src.dalton.services.automation_thread_model import (
                     is_automation_notification_turn,
                 )
 
-                if (not is_dispatch or is_internal) and await is_automation_notification_turn(
-                    thread_id=thread_id,
-                    request=request,
-                    from_service=from_service,
-                    is_server_retry=is_server_retry,
-                    retry_of_run_id=retry_of_run_id,
-                    # DALTON-HOOK(cos-settings-tools): enforce known_execution_id from /retry on flagged-subscription gate
-                    **(
-                        {"known_execution_id": retry_source_execution_id}
-                        if retry_source_execution_id
-                        else {}
-                    ),
+                _is_channel_fallback_turn = (
+                    (not is_dispatch or is_internal)
+                    and resolve_eligible_channel_quota_fallback_platform(
+                        request,
+                        service_token_verified=service_token_verified,
+                        retry_of_run_id=retry_of_run_id,
+                    )
+                    is not None
+                )
+                if _is_channel_fallback_turn or (
+                    (not is_dispatch or is_internal)
+                    and await is_automation_notification_turn(
+                        thread_id=thread_id,
+                        request=request,
+                        from_service=from_service,
+                        is_server_retry=is_server_retry,
+                        retry_of_run_id=retry_of_run_id,
+                        # DALTON-HOOK(cos-settings-tools): enforce known_execution_id from /retry on flagged-subscription gate
+                        **(
+                            {"known_execution_id": retry_source_execution_id}
+                            if retry_source_execution_id
+                            else {}
+                        ),
+                    )
                 ):
                     flagged_subscription = (subscription, flagged["last_error_code"])
                 else:
@@ -1039,6 +1060,7 @@ async def _handle_send_message(
                 requested_model=requested_model,
                 held_model=held_model,
                 from_service=from_service,
+                service_token_verified=service_token_verified,  # DALTON-HOOK(quota-exhaustion)
                 is_server_retry=is_server_retry,
                 retry_of_run_id=retry_of_run_id,
                 # DALTON-HOOK(quota-exhaustion): pass payer_user_id for pre-dispatch unattended fallback admission
@@ -1056,6 +1078,12 @@ async def _handle_send_message(
             )
         # DALTON-HOOK(cos-settings-tools): HITL resume and web /retry of an automation execution use the execution snapshot and must not stamp the composer's selected model onto the thread
         if (request.hitl_response or retry_of_run_id) and automation_run_ctx.get("automation_source_execution_id"):
+            named_model = None
+        # DALTON-HOOK(quota-exhaustion): single-turn channel quota fallback must never overwrite the thread's saved default model
+        if fallback_records and any(
+            isinstance(rec, dict) and rec.get("scope") == "channel_chat"
+            for rec in fallback_records
+        ):
             named_model = None
 
         # is_byok is True only when the stamped credential_source confirms the user
@@ -1201,6 +1229,7 @@ async def _handle_send_message(
         config=config,
         dispatched=is_dispatch,
         from_server=is_internal,
+        service_token_verified=service_token_verified,  # DALTON-HOOK(quota-exhaustion)
         named_model=named_model,
         # A report-back summary owes its pair's watch clear, so its finalize
         # must see the pair.

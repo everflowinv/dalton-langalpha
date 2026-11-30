@@ -372,6 +372,8 @@ export interface AgentSendRequest {
   payload_digest?: string | null;
   source_message_id?: string | null;
   captured_images?: Record<string, string> | null;
+  channel_fallback_notice?: string | null;
+  channel_fallback_notice_key?: string | null;
 }
 
 export interface TurnDeliverableItem {
@@ -414,6 +416,7 @@ export interface AgentSendResponse {
   duplicate: boolean;
   message: string;
   files: AgentSendFileOutcome[];
+  channel_fallback_notice_delivered?: boolean;
 }
 
 export interface AgentTargetItem {

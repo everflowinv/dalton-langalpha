@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import type { AgentRoutesHandler } from "./agent-routes.js";
 import {
+  buildChannelFallbackNoticeDeliveryKey,
   buildImageCorrectionText,
   containsUnresolvedSandboxImagePath,
   DeliverableTextAccumulator,
@@ -4693,6 +4694,8 @@ export class ChannelGatewayOrchestrator {
     let progressRecorded = false;
     let interruptCleared = false;
     let runStartedCallbackInvoked = false;
+    let runEndChannelFallbackNotice: string | null = null;
+    let runEndChannelFallbackModel: string | null = null;
 
     for await (const sse of params.events) {
       if (sse.event === ":comment") {
@@ -4959,6 +4962,18 @@ export class ChannelGatewayOrchestrator {
         deliverableAcc.pushEvent("run_end", payload);
         if (typeof payload.outbound_blocked === "boolean") {
           runEndOutboundBlocked = payload.outbound_blocked;
+        }
+        if (
+          typeof payload.channel_fallback_notice === "string" &&
+          payload.channel_fallback_notice.trim().length > 0
+        ) {
+          runEndChannelFallbackNotice = payload.channel_fallback_notice.trim();
+        }
+        if (
+          typeof payload.channel_fallback_model === "string" &&
+          payload.channel_fallback_model.trim().length > 0
+        ) {
+          runEndChannelFallbackModel = payload.channel_fallback_model.trim();
         }
         continue;
       }
@@ -5388,6 +5403,10 @@ export class ChannelGatewayOrchestrator {
       prog.strict_deliverable_text_enabled ??
       resolved.strict_deliverable_text_enabled ??
       true;
+    const turnChannelFallbackNotice =
+      prog.channel_fallback_notice ?? runEndChannelFallbackNotice;
+    const turnChannelFallbackModel =
+      prog.channel_fallback_model ?? runEndChannelFallbackModel;
     const trimmedAssistant = resolveChannelFallbackText({
       extractedText: assistantText,
       sawBusinessToolCall: extractedDeliverable.sawBusinessToolCall,
@@ -5435,6 +5454,8 @@ export class ChannelGatewayOrchestrator {
         resolvedImageUrls: liveResolvedImageUrls,
         resolvedImagesByMessage: liveResolvedImagesByMessage,
         toolCallMessageIds: liveToolCallMessageIds,
+        channelFallbackNotice: turnChannelFallbackNotice,
+        channelFallbackModel: turnChannelFallbackModel,
       });
       if (!settledOk) {
         fallbackDeliveryFailed = true;
@@ -5496,6 +5517,8 @@ export class ChannelGatewayOrchestrator {
         activityOrigin: params.isAttachedStream ? "replay" : "conversation",
         assistantText: trimmedAssistant,
         deliverables: runEndDeliverables,
+        channelFallbackNotice: turnChannelFallbackNotice,
+        channelFallbackModel: turnChannelFallbackModel,
       });
       if (!delivOk) {
         fallbackDeliveryFailed = true;
@@ -7330,6 +7353,10 @@ export class ChannelGatewayOrchestrator {
       }
     }
 
+    const replayChannelFallbackNotice = prog.channel_fallback_notice ?? null;
+    const replayChannelFallbackModel = prog.channel_fallback_model ?? null;
+    const replayChannelFallbackTurnKey =
+      resolvedRunId ?? `turn:${turnIndex ?? "latest"}`;
     const effectiveFallbackText = resolveChannelFallbackText({
       extractedText: foundText,
       sawBusinessToolCall: foundSawBusinessToolCall,
@@ -7384,6 +7411,9 @@ export class ChannelGatewayOrchestrator {
         resolvedImageUrls: replayResolvedImageUrls,
         resolvedImagesByMessage: replayResolvedImagesByMessage,
         toolCallMessageIds: foundToolCallMsgIds,
+        channelFallbackNotice: replayChannelFallbackNotice,
+        channelFallbackModel: replayChannelFallbackModel,
+        channelFallbackTurnKey: replayChannelFallbackTurnKey,
       });
       if (!settledOk) {
         fallbackTextDeliveryFailed = true;
@@ -7413,6 +7443,9 @@ export class ChannelGatewayOrchestrator {
             activityOrigin ?? (isBackgroundRun ? "notification" : "replay"),
           assistantText: trimmed,
           deliverables: replayDeliverables,
+          channelFallbackNotice: replayChannelFallbackNotice,
+          channelFallbackModel: replayChannelFallbackModel,
+          channelFallbackTurnKey: replayChannelFallbackTurnKey,
         });
         if (!delivOk) {
           fallbackTextDeliveryFailed = true;
@@ -9080,6 +9113,8 @@ export class ChannelGatewayOrchestrator {
         ) {
           keepFallbackPending = true;
         } else {
+          const bgChannelFallbackNotice = prog.channel_fallback_notice ?? null;
+          const bgChannelFallbackModel = prog.channel_fallback_model ?? null;
           const trimmed = resolveChannelFallbackText({
             extractedText: assistantText,
             sawBusinessToolCall: bgExtracted.sawBusinessToolCall,
@@ -9125,6 +9160,8 @@ export class ChannelGatewayOrchestrator {
               resolvedImageUrls: bgResolvedImageUrls,
               resolvedImagesByMessage: bgResolvedImagesByMessage,
               toolCallMessageIds: bgToolCallMessageIds,
+              channelFallbackNotice: bgChannelFallbackNotice,
+              channelFallbackModel: bgChannelFallbackModel,
             });
             if (settledOk) {
               handle.pendingReplayFallbacks?.delete(runId);
@@ -9168,6 +9205,8 @@ export class ChannelGatewayOrchestrator {
               activityOrigin: "notification",
               assistantText: trimmed,
               deliverables: runEndDeliverables,
+              channelFallbackNotice: bgChannelFallbackNotice,
+              channelFallbackModel: bgChannelFallbackModel,
             });
             if (!delivOk) {
               keepFallbackPending = true;
@@ -10962,6 +11001,9 @@ export class ChannelGatewayOrchestrator {
     activityOrigin?: DeliveryActivityOrigin | null;
     assistantText: string;
     deliverables: TurnDeliverableItem[];
+    channelFallbackNotice?: string | null;
+    channelFallbackModel?: string | null;
+    channelFallbackTurnKey?: string | null;
   }): Promise<boolean> {
     if (
       !params.targetAddress.endsWith(":@me") ||
@@ -11052,6 +11094,22 @@ export class ChannelGatewayOrchestrator {
           });
           plannedBytes += item.size;
         }
+      }
+
+      if (filesToAttach.length > 0 || linkOnlyFiles.length > 0) {
+        await this.ensureChannelFallbackNotice({
+          notice: params.channelFallbackNotice,
+          fallbackModel: params.channelFallbackModel,
+          turnKey: params.channelFallbackTurnKey ?? params.runId,
+          userId: params.userId,
+          threadId: params.threadId,
+          runId: params.runId,
+          platform: params.platform,
+          targetAddress: params.targetAddress,
+          threadScopeKey: params.threadScopeKey ?? null,
+          sourceScopeKey: params.sourceScopeKey ?? params.threadScopeKey ?? null,
+          sourceGeneration: params.sourceGeneration ?? null,
+        });
       }
 
       const finalRes = await this.executeDeliverableFallbackWithPersonalRedirect({
@@ -11408,6 +11466,9 @@ export class ChannelGatewayOrchestrator {
     resolvedImageUrls?: Record<string, string>;
     resolvedImagesByMessage?: Record<string, Record<string, string>>;
     toolCallMessageIds?: Record<string, string>;
+    channelFallbackNotice?: string | null;
+    channelFallbackModel?: string | null;
+    channelFallbackTurnKey?: string | null;
   }): Promise<boolean> {
     let needsPartialNotice = false;
     const deliverAgentSendImageCorrections = async (): Promise<boolean> => {
@@ -11475,6 +11536,20 @@ export class ChannelGatewayOrchestrator {
         return false;
       }
     } else if (params.sentToCurrentCount === 0) {
+      await this.ensureChannelFallbackNotice({
+        notice: params.channelFallbackNotice,
+        fallbackModel: params.channelFallbackModel,
+        turnKey: params.channelFallbackTurnKey ?? params.runId ?? params.partialNoticeKeyId,
+        userId: params.userId,
+        threadId: params.threadId,
+        runId: params.runId,
+        platform: params.platform,
+        targetAddress: params.targetAddress,
+        replyToMessageId: params.replyToMessageId ?? null,
+        threadScopeKey: params.threadScopeKey ?? null,
+        sourceScopeKey: params.sourceScopeKey ?? params.threadScopeKey ?? null,
+        sourceGeneration: params.sourceGeneration ?? null,
+      });
       let deliveryRes = await this.deliveryService.executeDelivery({
         deliveryKey: params.fallbackDeliveryKey,
         kind: "fallback",
@@ -11698,6 +11773,49 @@ export class ChannelGatewayOrchestrator {
       replyToMessageId: event.messageId,
       threadScopeKey: event.threadScopeKey,
     });
+  }
+
+  private async ensureChannelFallbackNotice(params: {
+    notice?: string | null;
+    fallbackModel?: string | null;
+    turnKey?: string | null;
+    userId: string;
+    threadId: string | null;
+    runId: string | null;
+    platform: ChannelPlatform;
+    targetAddress: string;
+    replyToMessageId?: string | null;
+    threadScopeKey?: string | null;
+    sourceScopeKey?: string | null;
+    sourceGeneration?: number | null;
+  }): Promise<boolean> {
+    const cleanNotice = (params.notice ?? "").trim();
+    if (!cleanNotice) {
+      return true;
+    }
+    const deliveryKey = buildChannelFallbackNoticeDeliveryKey({
+      threadId: params.threadId,
+      turnId: (params.runId ?? "").trim() || (params.turnKey ?? "").trim() || "unknown",
+      fallbackModel: params.fallbackModel,
+      notice: cleanNotice,
+    });
+    if (!deliveryKey) {
+      return true;
+    }
+    const outcome = await this.deliveryService.ensureChannelFallbackNotice({
+      deliveryKey,
+      notice: cleanNotice,
+      userId: params.userId,
+      threadId: params.threadId,
+      runId: params.runId,
+      platform: params.platform,
+      targetAddress: params.targetAddress,
+      replyToMessageId: params.replyToMessageId ?? null,
+      threadScopeKey: params.threadScopeKey ?? null,
+      sourceScopeKey: params.sourceScopeKey ?? params.threadScopeKey ?? null,
+      sourceGeneration: params.sourceGeneration ?? null,
+    });
+    return outcome.ok;
   }
 
   private async sendNoticeDeliveryOutcome(options: {

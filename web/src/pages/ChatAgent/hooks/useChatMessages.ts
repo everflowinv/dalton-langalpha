@@ -24,6 +24,8 @@ import {
 import { createdThreadIdForTuning, createdThreadIdFromSend, type CreatedThreadTuning } from '@/lib/dalton/threadTuningDalton';
 // DALTON-HOOK(model-picker-races): resolve live composer tuning/Antigravity variant on queued sends and sanitize Antigravity effort via useCapabilities()
 import { useDaltonQueuedSendTuning } from '@/lib/dalton/threadModelDalton';
+// DALTON-HOOK(watchlist): live watchlist tool result callback type for MarketView chat integration
+import type { WatchlistChatToolEvent } from '@/lib/dalton/watchlistEvents';
 import { queryKeys } from '@/lib/queryKeys';
 import { randomUUID } from '@/lib/randomUUID'; // DALTON-HOOK(fork-message-identifiers)
 import { holdReload } from '@/lib/reloadHolds';
@@ -182,6 +184,8 @@ export interface ChatMessagesOptions {
   onBrowserUse?: ((use: BrowserUse) => void) | null;
   clearSubagentCards?: (() => void) | null;
   onWorkspaceCreated?: ((info: { workspaceId: string; question: string }) => void) | null;
+  // DALTON-HOOK(watchlist): live callback for watchlist_apply_table_state / watchlist_create_custom_column results
+  onWatchlistToolResult?: ((event: WatchlistChatToolEvent) => void) | null;
   platform?: string | null;
   readComposerOptions?: (() => ModelOptions | undefined) | null;
   /** Whether a send the server did not keep goes back to the composer
@@ -206,6 +210,8 @@ export function useChatMessages(
     onBrowserUse = null,
     clearSubagentCards = null,
     onWorkspaceCreated = null,
+    // DALTON-HOOK(watchlist): forward live watchlist tool result callback into StreamRuntime
+    onWatchlistToolResult = null,
     platform = null,
     readComposerOptions = null,
     returnsUnsent = null,
@@ -608,6 +614,8 @@ export function useChatMessages(
   // Set by handleApprovePTCAgent, consumed by tool_call_result handler in the stream processor.
   // Maps tool_call_id → proposalId for exact matching (safe under concurrent dispatches).
   const pendingPTCBackfillRef = useRef<Map<string, string>>(new Map());
+  // DALTON-HOOK(watchlist): track applied (run, tool_call_id) keys so reconnected watchlist tool results apply once per turn
+  const appliedWatchlistToolCallIdsRef = useRef<Set<string>>(new Set());
 
   // Track the last received SSE event ID for reconnection
   const lastEventIdRef = useRef<number | string | null>(null);
@@ -872,6 +880,8 @@ export function useChatMessages(
     t,
     updateSubagentCard,
     onWorkspaceCreated,
+    // DALTON-HOOK(watchlist): expose live watchlist tool result handler on StreamRuntime
+    onWatchlistToolResult,
     streamingThreadIdRef,
     mainStreamAbortRef,
     isReconnectingOwnerRef,
@@ -921,6 +931,8 @@ export function useChatMessages(
     lastEventIdRef,
     renderedInterruptIdsRef,
     pendingPTCBackfillRef,
+    // DALTON-HOOK(watchlist): expose applied watchlist tool-call dedup ref on StreamRuntime
+    appliedWatchlistToolCallIdsRef,
     historyLoadingRef,
     historyLoadedKeyRef,
     historyHasUnresolvedInterruptRef,

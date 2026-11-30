@@ -22,6 +22,102 @@ import structlog
 logger = structlog.get_logger(__name__)
 
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
+_MODEL_CHECK_META_RE = re.compile(r"<!--\s*model-check-meta:\s*(\{.*?\})\s*-->")
+_CANDIDATE_SHA_FIELD_RE = re.compile(
+    r"(?:^|\n)\s*(?:-\s*)?\*{0,2}(?:model_sha256|candidate_sha256)\*{0,2}\s*[：:]\s*`?([0-9a-f]{12,64})`?",
+    re.IGNORECASE,
+)
+_CANDIDATE_FILE_SHA_RE = re.compile(
+    r"(?:^|\n)\s*-\s*\*{0,2}候选文件\*{0,2}\s*[：:][^\n]*?sha256\s*[：:]\s*([0-9a-f]{12,64})",
+    re.IGNORECASE,
+)
+_CONSENSUS_MODEL_LINE_RE = re.compile(
+    r"(?:^|\n)\s*-\s*\*{0,2}Model\*{0,2}\s*[：:]\s*`[^`]+`\s*[\(（]\s*`?(?:sha256\s*[：:]\s*)?([0-9a-f]{12,64})`?\s*[\)）]",
+    re.IGNORECASE,
+)
+MODEL_REPORT_BASENAMES: frozenset[str] = frozenset(
+    {
+        "model-check.md",
+        "model-review-pack.md",
+        "model-audit.md",
+        "consensus-diff.md",
+    }
+)
+
+
+def extract_report_candidate_sha(rel_path: str, text: str) -> str | None:
+    """Strictly parse the candidate/model SHA-256 metadata field from a model report Markdown file.
+
+    NEVER performs arbitrary substring matching (so a ``baseline_sha256`` mentioning the current
+    candidate in an older ``model-check.md`` can never falsely satisfy candidate binding).
+    """
+    if not text:
+        return None
+    base = Path(str(rel_path or "")).name.lower()
+
+    # 1. model-check.md structured HTML comment meta (takes precedence; excludes baseline_sha256)
+    m_meta = _MODEL_CHECK_META_RE.search(text)
+    if m_meta:
+        try:
+            parsed = json.loads(m_meta.group(1))
+            if isinstance(parsed, dict):
+                csha = str(parsed.get("candidate_sha256") or "").strip().lower()
+                if re.fullmatch(r"[0-9a-f]{12,64}", csha):
+                    return csha
+        except Exception:
+            pass
+
+    # 2. Explicit candidate/model SHA header field (`- **model_sha256**: ...` or `- **candidate_sha256**: ...`)
+    m_field = _CANDIDATE_SHA_FIELD_RE.search(text)
+    if m_field:
+        return m_field.group(1).strip().lower()
+
+    # 3. `model-check.md` candidate file header line (`- **候选文件**：... (sha256: ...)`)
+    m_cand = _CANDIDATE_FILE_SHA_RE.search(text)
+    if m_cand:
+        return m_cand.group(1).strip().lower()
+
+    # 4. `consensus-diff.md` header line (`- Model: ... (<hex>)`)
+    if base == "consensus-diff.md":
+        m_cons = _CONSENSUS_MODEL_LINE_RE.search(text)
+        if m_cons:
+            return m_cons.group(1).strip().lower()
+
+    return None
+
+
+def report_matches_candidate_sha(rel_path: str, text: str, expected_sha: str) -> bool:
+    """Return True iff the report's parsed candidate SHA field strictly matches ``expected_sha``."""
+    want = str(expected_sha or "").strip().lower()
+    if not _SHA_RE.match(want):
+        return False
+    found = extract_report_candidate_sha(rel_path, text)
+    if not found:
+        return False
+    if len(found) == 64:
+        return found == want
+    base = Path(str(rel_path or "")).name.lower()
+    if base == "consensus-diff.md" and len(found) >= 12:
+        return want.startswith(found)
+    return False
+
+
+def _load_model_check_module() -> Any:
+    import sys as _sys
+
+    scripts_dir = str(
+        Path(__file__).resolve().parents[3]
+        / "plugins"
+        / "dalton"
+        / "skills"
+        / "dalton-model"
+        / "scripts"
+    )
+    if scripts_dir not in _sys.path:
+        _sys.path.insert(0, scripts_dir)
+    import model_check  # type: ignore[import-not-found]
+
+    return model_check
 
 _HTTP_402_RE = re.compile(
     r"(?:(?:http|status(?:_code)?|error(?:[\s_]+code)?|code)\s*[:=#]?\s*402\b|\b402\s+payment\s+required\b)",
@@ -1001,6 +1097,357 @@ async def _probe_via_local_fs(
     }
 
 
+async def _run_modeling_helper_action(
+    backend: Any,
+    spec: dict[str, Any],
+) -> dict[str, Any]:
+    """Handle deterministic P1 host actions (cleanup_temp_files, check_hist_touched, update_p1)."""
+    action = str(spec.get("action") or "").strip()
+    workspace_dir = str(spec.get("workspace_dir") or ".")
+    execute = getattr(backend, "aexecute", None)
+    ws_root_raw = getattr(backend, "workspace_dir", None) or getattr(backend, "root_dir", None)
+
+    if action == "cleanup_temp_files":
+        norm = _norm_rel_path(spec.get("candidate_path") or spec.get("path"), workspace_dir)
+        want_rid = str(spec.get("expected_run_id") or "").strip()
+        if not norm:
+            return {"ok": False, "status": "skipped", "reason": "candidate_path_missing", "cleaned": []}
+        if not want_rid:
+            return {"ok": False, "status": "skipped", "reason": "expected_run_id_missing", "cleaned": []}
+        if callable(execute):
+            parts = [
+                f"{_workspace_cd(backend)}python3 .agents/skills/dalton-model/scripts/model_edit.py cleanup-temp-files",
+                f"--model {shlex.quote(norm)}",
+                "--workspace-dir .",
+                f"--expected-run-id {shlex.quote(want_rid)}",
+            ]
+            try:
+                resp = await execute(" ".join(parts))
+                output = str(getattr(resp, "output", "") or "").strip()
+                if int(getattr(resp, "exit_code", 1)) == 0 and output:
+                    data = json.loads(output)
+                    return {"ok": True, **data}
+            except Exception as exc:
+                return {"ok": False, "status": "error", "error": str(exc), "cleaned": []}
+            return {"ok": False, "status": "error", "cleaned": []}
+        if ws_root_raw:
+            import sys as _sys
+
+            scripts_dir = str(
+                Path(__file__).resolve().parents[3]
+                / "plugins"
+                / "dalton"
+                / "skills"
+                / "dalton-model"
+                / "scripts"
+            )
+            if scripts_dir not in _sys.path:
+                _sys.path.insert(0, scripts_dir)
+            import model_edit  # type: ignore[import-not-found]
+
+            ws_p = Path(str(ws_root_raw)).expanduser().resolve()
+            res = model_edit.cleanup_receipt_temp_files(
+                ws_p / norm,
+                workspace_dir=ws_p,
+                expected_run_id=want_rid,
+            )
+            return {"ok": True, **res}
+        return {"ok": False, "status": "skipped", "cleaned": []}
+
+    if action == "check_hist_touched":
+        norm = _norm_rel_path(spec.get("candidate_path") or spec.get("path"), workspace_dir)
+        cm_norm = _norm_rel_path(spec.get("coord_map_path"), workspace_dir)
+        prev_norm = _norm_rel_path(spec.get("prev_candidate_path"), workspace_dir)
+        rdir_norm = _norm_rel_path(spec.get("research_dir"), workspace_dir)
+        want_sha = _valid_sha(spec.get("expected_candidate_sha"))
+        tk = str(spec.get("ticker") or "").strip().upper()
+        if not norm:
+            return {"ok": False, "touched_historical": True, "can_reuse_audit": False, "cells": []}
+        if callable(execute):
+            parts = [
+                f"{_workspace_cd(backend)}python3 .agents/skills/dalton-model/scripts/model_check.py check-hist-touched",
+                f"--candidate {shlex.quote(norm)}",
+                "--workspace .",
+                f"--ticker {shlex.quote(tk)}",
+            ]
+            if cm_norm:
+                parts.append(f"--coord-map {shlex.quote(cm_norm)}")
+            if prev_norm:
+                parts.append(f"--prev-candidate {shlex.quote(prev_norm)}")
+            if rdir_norm:
+                parts.append(f"--research-dir {shlex.quote(rdir_norm)}")
+            if want_sha:
+                parts.append(f"--expected-candidate-sha {shlex.quote(want_sha)}")
+            try:
+                resp = await execute(" ".join(parts))
+                output = str(getattr(resp, "output", "") or "").strip()
+                if int(getattr(resp, "exit_code", 1)) == 0 and output:
+                    data = json.loads(output)
+                    return {**data, "ok": bool(data.get("ok", True))}
+            except Exception as exc:
+                return {"ok": False, "touched_historical": True, "can_reuse_audit": False, "cells": [], "error": str(exc)}
+            return {"ok": False, "touched_historical": True, "can_reuse_audit": False, "cells": []}
+        if ws_root_raw:
+            model_check = _load_model_check_module()
+            import model_fingerprint  # type: ignore[import-not-found]
+
+            ws_p = Path(str(ws_root_raw)).expanduser().resolve()
+            cand_p = ws_p / norm
+            can_reuse = False
+            prior_audit_sha = None
+            pred_model_sha = None
+            prev_cand_p: Path | None = (ws_p / prev_norm) if prev_norm else None
+            pred: dict[str, Any] = {"valid": False, "reason": "research_dir_not_provided"}
+            dump_p: Path | None = None
+            if rdir_norm:
+                dump_p = ws_p / rdir_norm / "model_dump"
+                ldg = model_check._load_existing_ledger(dump_p / "model-verification.json")
+                cur_idx = None
+                if isinstance(ldg, dict) and isinstance(ldg.get("rounds"), list) and ldg["rounds"]:
+                    cand_live = model_fingerprint.file_sha256(cand_p).lower() if cand_p.is_file() else ""
+                    last_r = ldg["rounds"][-1]
+                    if isinstance(last_r, dict) and str(last_r.get("model_sha256") or "").lower() == cand_live:
+                        cur_idx = len(ldg["rounds"]) - 1
+                pred = model_check._direct_predecessor_audit_info(ldg, current_round_index=cur_idx)
+                if pred.get("valid") and prev_cand_p is None and pred.get("predecessor_candidate_path"):
+                    prev_cand_p = model_check._resolve_ws_path(ws_p, pred.get("predecessor_candidate_path"))
+
+            if prev_cand_p is not None:
+                cmp_res = model_check._compare_adjacent_historical_cells(
+                    prev_cand_p,
+                    cand_p,
+                    ticker=tk,
+                    expected_prev_sha=pred.get("predecessor_model_sha256") if pred.get("valid") else None,
+                    expected_cur_sha=want_sha,
+                )
+                hist_info = {
+                    "ok": bool(cmp_res.get("ok")),
+                    "touched_historical": bool(cmp_res.get("historical_changed")),
+                    "cells": list(cmp_res.get("changed_cells") or []),
+                    "unrecognized_columns": list(cmp_res.get("unrecognized_columns") or []),
+                    "reason": cmp_res.get("reason"),
+                }
+            elif cm_norm:
+                hist_info = model_check._inspect_coord_map_historical_edits(
+                    cand_p,
+                    ws_p / cm_norm,
+                    ticker=tk,
+                    expected_candidate_sha=want_sha,
+                )
+            else:
+                hist_info = {
+                    "ok": False,
+                    "touched_historical": True,
+                    "cells": ["<prev_candidate_missing>"],
+                    "unrecognized_columns": [],
+                    "reason": "prev_candidate_missing",
+                }
+
+            reuse_reason = hist_info.get("reason")
+            if dump_p is not None:
+                if pred.get("valid"):
+                    prior_audit_sha = pred["evidence_model_sha256"]
+                    pred_model_sha = pred["predecessor_model_sha256"]
+                    disk_aud = model_check._validate_audit_report_on_disk(
+                        dump_p, expected_sha=prior_audit_sha
+                    )
+                    if (
+                        hist_info.get("ok")
+                        and not hist_info.get("touched_historical")
+                        and disk_aud.get("ok")
+                        and disk_aud.get("counts") is not None
+                    ):
+                        can_reuse = True
+                    elif not disk_aud.get("ok"):
+                        reuse_reason = "; ".join(disk_aud.get("errors") or ["prior_audit_disk_invalid"])
+                else:
+                    reuse_reason = str(pred.get("reason") or "predecessor_invalid")
+            return {
+                **hist_info,
+                "can_reuse_audit": can_reuse,
+                "prior_audit_sha": prior_audit_sha,
+                "predecessor_model_sha256": pred_model_sha,
+                "reuse_reason": reuse_reason,
+            }
+        return {"ok": False, "touched_historical": True, "can_reuse_audit": False, "cells": []}
+
+    if action == "read_audit_report":
+        rdir_norm = _norm_rel_path(spec.get("research_dir"), workspace_dir)
+        want_sha = _valid_sha(spec.get("expected_model_sha256"))
+        if not rdir_norm:
+            return {"ok": False, "errors": ["missing research_dir"]}
+        dump_rel = f"{rdir_norm.rstrip('/')}/model_dump"
+        aj_rel = f"{dump_rel}/model-audit.json"
+        am_rel = f"{dump_rel}/model-audit.md"
+        aj_txt = await _backend_read_text_opt(backend, aj_rel, ws_root_raw)
+        am_txt = await _backend_read_text_opt(backend, am_rel, ws_root_raw)
+        if not aj_txt or not am_txt:
+            return {"ok": False, "errors": ["missing model-audit.json or model-audit.md"]}
+        try:
+            adoc = json.loads(aj_txt)
+        except Exception as exc:
+            return {"ok": False, "errors": [f"corrupt model-audit.json: {exc}"]}
+        model_check = _load_model_check_module()
+        v_res = model_check.validate_audit_report_payload(adoc, am_txt, expected_sha=want_sha)
+        return {
+            "ok": bool(v_res.get("ok")),
+            "errors": list(v_res.get("errors") or []),
+            "model_sha256": v_res.get("model_sha256"),
+            "counts": v_res.get("counts"),
+            "checked_count": int(v_res.get("checked_count") or 0),
+            "possible_mismatch_items": list(v_res.get("possible_mismatch_items") or []),
+            "missing_evidence_items": list(v_res.get("missing_evidence_items") or []),
+        }
+
+    if action == "verify_review_attachments":
+        raw_paths = spec.get("paths") or []
+        want_sha = _valid_sha(spec.get("expected_model_sha256"))
+        valid_paths: list[str] = []
+        stale_or_missing: list[dict[str, str]] = []
+        for rp in raw_paths:
+            norm_p = _norm_rel_path(rp, workspace_dir)
+            if not norm_p:
+                continue
+            txt = await _backend_read_text_opt(backend, norm_p, ws_root_raw)
+            if not txt or not txt.strip():
+                stale_or_missing.append({"path": norm_p, "reason": "missing"})
+                continue
+            if want_sha:
+                # Strictly parse the report's candidate SHA metadata field (never arbitrary substring!)
+                matched_sha = report_matches_candidate_sha(norm_p, txt, want_sha)
+                if not matched_sha:
+                    stale_or_missing.append({"path": norm_p, "reason": "stale_model_sha256"})
+                    continue
+            valid_paths.append(norm_p)
+        return {
+            "ok": True,
+            "valid_paths": valid_paths,
+            "stale_or_missing": stale_or_missing,
+        }
+
+    if action == "update_p1":
+        norm = _norm_rel_path(spec.get("candidate_path") or spec.get("path"), workspace_dir)
+        rdir_norm = _norm_rel_path(spec.get("research_dir"), workspace_dir)
+        tk = str(spec.get("ticker") or "").strip().upper()
+        en_stages = spec.get("enabled_stages") or ["check", "consensus", "audit", "review"]
+        audit_failed = bool(spec.get("audit_failed"))
+        audit_reused_sha = _valid_sha(spec.get("audit_reused_sha"))
+        review_result = spec.get("review_result") if isinstance(spec.get("review_result"), dict) else None
+        review_failed = bool(spec.get("review_failed"))
+        review_mode = str(spec.get("review_mode") or "").strip() or None
+        review_note = str(spec.get("review_note") or "").strip() or None
+        modeling_model = str(spec.get("modeling_model") or "").strip() or None
+        reviewer_model = str(spec.get("reviewer_model") or "").strip() or None
+        review_attached_files = (
+            list(spec.get("review_attached_files"))
+            if isinstance(spec.get("review_attached_files"), list)
+            else None
+        )
+        want_rid = str(spec.get("expected_run_id") or "").strip() or None
+        if not norm or not rdir_norm:
+            return {"ok": False, "error": "missing candidate_path or research_dir"}
+        if callable(execute):
+            parts = [
+                f"{_workspace_cd(backend)}python3 .agents/skills/dalton-model/scripts/model_check.py update-p1",
+                "--workspace .",
+                f"--ticker {shlex.quote(tk)}",
+                f"--research-dir {shlex.quote(rdir_norm)}",
+                f"--candidate {shlex.quote(norm)}",
+                f"--enabled-stages {shlex.quote(','.join(str(s) for s in en_stages))}",
+            ]
+            if audit_failed:
+                parts.append("--audit-failed")
+            if audit_reused_sha:
+                parts.append(f"--audit-reused-sha {shlex.quote(audit_reused_sha)}")
+            if review_failed:
+                parts.append("--review-failed")
+            elif review_result is not None:
+                parts.append(f"--review-json {shlex.quote(json.dumps(review_result, ensure_ascii=False))}")
+            if review_mode:
+                parts.append(f"--review-mode {shlex.quote(review_mode)}")
+            if review_note:
+                parts.append(f"--review-note {shlex.quote(review_note)}")
+            if modeling_model:
+                parts.append(f"--modeling-model {shlex.quote(modeling_model)}")
+            if reviewer_model:
+                parts.append(f"--reviewer-model {shlex.quote(reviewer_model)}")
+            if review_attached_files:
+                parts.append(
+                    f"--review-attached-files-json {shlex.quote(json.dumps(review_attached_files, ensure_ascii=False))}"
+                )
+            if want_rid:
+                parts.append(f"--run-id {shlex.quote(want_rid)}")
+            try:
+                resp = await execute(" ".join(parts))
+                output = str(getattr(resp, "output", "") or "").strip()
+                if int(getattr(resp, "exit_code", 1)) == 0 and output:
+                    data = json.loads(output)
+                    return {"ok": True, **data}
+                return {"ok": False, "error": output[:300]}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        if ws_root_raw:
+            import sys as _sys
+
+            scripts_dir = str(
+                Path(__file__).resolve().parents[3]
+                / "plugins"
+                / "dalton"
+                / "skills"
+                / "dalton-model"
+                / "scripts"
+            )
+            if scripts_dir not in _sys.path:
+                _sys.path.insert(0, scripts_dir)
+            import model_check  # type: ignore[import-not-found]
+
+            ws_p = Path(str(ws_root_raw)).expanduser().resolve()
+            res = model_check.update_p1_ledger(
+                workspace_dir=ws_p,
+                ticker=tk,
+                research_dir=ws_p / rdir_norm,
+                candidate_path=ws_p / norm,
+                enabled_stages=[str(s) for s in en_stages],
+                audit_failed=audit_failed,
+                audit_reused_sha=audit_reused_sha,
+                review_result=review_result,
+                review_failed=review_failed,
+                review_mode=review_mode,
+                review_note=review_note,
+                modeling_model=modeling_model,
+                reviewer_model=reviewer_model,
+                review_attached_files=review_attached_files,
+                run_id=want_rid,
+            )
+            return {"ok": True, **{k: v for k, v in res.items() if k != "ledger"}}
+        return {"ok": False, "error": "backend supports neither aexecute nor local workspace root"}
+
+    return {"ok": False, "error": f"unknown action: {action}"}
+
+
+async def _backend_read_text_opt(
+    backend: Any,
+    rel_path: str,
+    ws_root_raw: Any,
+) -> str | None:
+    aread = getattr(backend, "aread_text", None)
+    if callable(aread):
+        try:
+            txt = await aread(rel_path)
+            if isinstance(txt, str):
+                return txt
+        except Exception:
+            pass
+    if ws_root_raw:
+        p = Path(str(ws_root_raw)).expanduser().resolve() / rel_path
+        if p.is_file():
+            try:
+                return p.read_text(encoding="utf-8")
+            except OSError:
+                pass
+    return None
+
+
 async def probe_model_candidate(
     backend: Any,
     spec: dict[str, Any],
@@ -1012,8 +1459,18 @@ async def probe_model_candidate(
     Checks file existence, workbook readability, SHA-256 digest, and (when
     ``require_receipt`` is true) matching publish receipt ``run_id`` + SHA-256
     (+ optional ``coord_map.json`` triple-binding and optional terminal
-    ``model-verification.json`` ledger verification).
+    ``model-verification.json`` ledger verification). Also serves deterministic
+    P1 helper actions (``cleanup_temp_files``, ``check_hist_touched``, ``update_p1``,
+    ``read_audit_report``, ``verify_review_attachments``).
     """
+    if isinstance(spec, dict) and spec.get("action") in (
+        "cleanup_temp_files",
+        "check_hist_touched",
+        "update_p1",
+        "read_audit_report",
+        "verify_review_attachments",
+    ):
+        return await _run_modeling_helper_action(backend, spec)
     workspace_dir = str(spec.get("workspace_dir") or ".")
     norm = _norm_rel_path(spec.get("candidate_path"), workspace_dir)
     want_rid = str(spec.get("expected_run_id") or "").strip()

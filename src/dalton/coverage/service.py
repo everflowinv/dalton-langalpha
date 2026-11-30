@@ -1721,16 +1721,24 @@ async def _user_workspace_tickers(user_id: str) -> dict[str, str]:
     try:
         from src.server.database import workspace as ws_db
 
-        rows, _ = await ws_db.list_workspaces(user_id=uid, limit=500)
+        rows, _ = await ws_db.get_workspaces_for_user(
+            user_id=uid,
+            limit=None,
+            include_deleted=False,
+            include_home=False,
+        )
         out: dict[str, str] = {}
         for r in rows or []:
             if not isinstance(r, Mapping):
+                continue
+            row_uid = str(r.get("user_id") or "").strip()
+            if row_uid and row_uid != uid:
                 continue
             if str(r.get("status") or "").lower() == "deleted":
                 continue
             name = str(r.get("name") or "").strip().upper()
             ws_id = str(r.get("workspace_id") or "").strip()
-            if name and name != "HOME" and ws_id:
+            if name and name != "HOME" and ws_id and name not in out:
                 out[name] = ws_id
         return out
     except Exception:
@@ -1787,6 +1795,13 @@ async def list_user_coverage_summary(user_id: str) -> dict[str, Any]:
         uid, companies, raw_rows=rows
     )
     for comp_with_meta in companies:
+        ws_obj = comp_with_meta.get("workspace")
+        ws_id_val = (
+            str(ws_obj.get("workspace_id") or "").strip() or None
+            if isinstance(ws_obj, Mapping)
+            else None
+        )
+        comp_with_meta["workspace_id"] = ws_id_val
         c_tier = str(comp_with_meta.get("tier") or "").strip().lower()
         if c_tier == "core":
             core_list.append(comp_with_meta)
@@ -1902,17 +1917,31 @@ def _build_upsert_rows_from_existing(
                 comp["name"] = str(item["name"])
             if item.get("market") and not comp.get("market"):
                 comp["market"] = str(item["market"])
+            matched_ws_id = str(ws_by_ticker.get(sym) or "").strip() or None
+            if matched_ws_id:
+                ws_obj = (
+                    dict(comp["workspace"])
+                    if isinstance(comp.get("workspace"), Mapping)
+                    else {"name": sym}
+                )
+                if not str(ws_obj.get("workspace_id") or "").strip():
+                    ws_obj["name"] = str(ws_obj.get("name") or sym)
+                    ws_obj["status"] = "active"
+                    ws_obj["workspace_id"] = matched_ws_id
+                    comp["workspace"] = ws_obj
             comp.pop("group_stale", None)
             comp.pop("group_stale_ids", None)
         else:
             peer_grp = str(item.get("industry") or item.get("sector") or "").strip()
+            matched_ws_id = str(ws_by_ticker.get(sym) or "").strip() or None
             comp = make_new_company_dict(
                 sym,
                 name=str(item.get("name") or sym),
                 tier=norm_tier,
                 market=str(item.get("market") or infer_market(sym)),
                 peer_group=peer_grp,
-                has_active_workspace=sym in ws_by_ticker,
+                has_active_workspace=bool(matched_ws_id),
+                workspace_id=matched_ws_id,
             )
             eff_source = norm_source
             eff_group_id = gid_clean
