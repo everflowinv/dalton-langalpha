@@ -102,6 +102,8 @@ _POSIX_AND_TOOL_VARS: frozenset[str] = frozenset(
         "PGPORT",
         "PGDATABASE",
         "PGSSLMODE",
+        "LAUNCHCTL_BIN",
+        "PSQL_BIN",
         "AWS_DEFAULT_REGION",
         "AWS_SESSION_TOKEN",
         "AWS_PROFILE",
@@ -188,9 +190,11 @@ def _parse_env_example(path: Path) -> set[str]:
     return keys
 
 
-def _scan_python_src_env_keys() -> dict[str, list[str]]:
+def _scan_python_paths_env_keys(py_paths: list[Path]) -> dict[str, list[str]]:
     found: dict[str, list[str]] = {}
-    for py_path in sorted((REPO_ROOT / "src").rglob("*.py")):
+    for py_path in sorted(py_paths):
+        if not py_path.is_file():
+            continue
         try:
             tree = ast.parse(py_path.read_text(encoding="utf-8", errors="ignore"))
         except SyntaxError:
@@ -231,6 +235,24 @@ def _scan_python_src_env_keys() -> dict[str, list[str]]:
             if key and _ENV_NAME_RE.match(key) and key not in _POSIX_AND_TOOL_VARS:
                 found.setdefault(key, []).append(rel)
     return found
+
+
+def _scan_python_src_env_keys() -> dict[str, list[str]]:
+    return _scan_python_paths_env_keys(list((REPO_ROOT / "src").rglob("*.py")))
+
+
+def _scan_scripts_python_env_keys() -> dict[str, list[str]]:
+    """Scan Python scripts under ``scripts/standalone/`` and core ops backup/status Python entrypoints."""
+    paths = list((REPO_ROOT / "scripts" / "standalone").glob("*.py"))
+    paths.extend(
+        [
+            REPO_ROOT / "scripts" / "dalton" / "ops" / "backup_lib.py",
+            REPO_ROOT / "scripts" / "dalton" / "ops" / "prod" / "export_ops_status.py",
+            REPO_ROOT / "scripts" / "dalton" / "ops" / "prod" / "local_backup_set.py",
+            REPO_ROOT / "scripts" / "dalton" / "ops" / "prod" / "offsite_sync.py",
+        ]
+    )
+    return _scan_python_paths_env_keys(paths)
 
 
 def _scan_web_src_vite_keys() -> dict[str, list[str]]:
@@ -290,18 +312,18 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     baseline_total = sum(len(inv[c]) for c in categories)
     assert baseline_total == 460, f"Expected 460 baseline env keys across A/B/C/D, got {baseline_total}"
 
-    # §1.7 incremental ledger: 26 standalone A6 (+6 pg incremental backup/restore, lane 141) + 142 ops C3 (+1 DALTON_PG_BASEBACKUP_DETAIL_LOG, lane 141) + 41 src/plugin additions = 209
+    # §1.7 incremental ledger: 26 standalone A6 (+6 pg incremental backup/restore, lane 141) + 149 ops C3 (+1 DALTON_PG_BASEBACKUP_DETAIL_LOG + 7 export_ops_status.py keys, lane 141) + 41 src/plugin additions = 216
     assert len(inv["1_7_2_a6"]) == 26, f"Expected 26 §1.7.2 A6 keys, got {len(inv['1_7_2_a6'])}"
-    assert len(inv["1_7_2_c3"]) == 142, f"Expected 142 §1.7.2 C3 keys, got {len(inv['1_7_2_c3'])}"
+    assert len(inv["1_7_2_c3"]) == 149, f"Expected 149 §1.7.2 C3 keys, got {len(inv['1_7_2_c3'])}"
     assert len(inv["1_7_3"]) == 41, f"Expected 41 §1.7.3 src/plugin keys, got {len(inv['1_7_3'])}"
     assert inv["1_7_2_a6"] & inv["1_7_2_c3"] == set()
     assert (inv["1_7_2_a6"] | inv["1_7_2_c3"]) & inv["1_7_3"] == set()
-    assert len(inv["1_7"]) == 209, f"Expected 209 §1.7 archived keys, got {len(inv['1_7'])}"
+    assert len(inv["1_7"]) == 216, f"Expected 216 §1.7 archived keys, got {len(inv['1_7'])}"
 
     baseline_all = inv["A"] | inv["B"] | inv["C"] | inv["D"]
     overlap_17 = baseline_all & inv["1_7"]
     assert overlap_17 == set(), f"§1.7 overlaps §1.2-§1.5 baseline: {sorted(overlap_17)}"
-    assert len(baseline_all | inv["1_7"]) == 669
+    assert len(baseline_all | inv["1_7"]) == 676
 
     b1_catalog_names = {spec.name for spec in BATCH1_FIELD_SPECS}
     assert len(b1_catalog_names) == 6
@@ -355,4 +377,13 @@ def test_source_and_shell_env_reads_are_reconciled_with_design_inventory() -> No
     missing_overrides = sorted(k for k in override_keys if not _is_in_inventory(k, inv))
     assert missing_overrides == [], (
         f"Unclassified shell override env keys outside §1.2-§1.7/§7: {missing_overrides}"
+    )
+
+    # 5. Python env reads in scripts/standalone/*.py and ops backup/status scripts (100% in §1.2-§1.7)
+    script_py_keys = _scan_scripts_python_env_keys()
+    assert len(script_py_keys) >= 20
+    missing_script_py = sorted(k for k in script_py_keys if not _is_in_inventory(k, inv))
+    assert missing_script_py == [], (
+        "Unclassified scripts/ Python env keys (add to §1/§1.6/§1.7/§7): "
+        + ", ".join(f"{k} ({script_py_keys[k][0]})" for k in missing_script_py)
     )

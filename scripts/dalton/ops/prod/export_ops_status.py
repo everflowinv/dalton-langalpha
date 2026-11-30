@@ -73,6 +73,8 @@ DEFAULT_REDIS_ALERT_COOLDOWN_SECONDS = 1800
 PG_BASEBACKUP_LABEL = "com.dalton.pg-basebackup"
 DEFAULT_PG_BASEBACKUP_INCR_MAX_AGE_HOURS = 36.0
 DEFAULT_PG_BASEBACKUP_FULL_MAX_AGE_HOURS = 8 * 24.0
+DEFAULT_PG_BASEBACKUP_WEEKLY_FULL_EXEMPT_HOURS = 24.0
+DEFAULT_PG_BASEBACKUP_WEEKLY_FULL_INCR_GRACE_HOURS = 60.0
 DEFAULT_PG_BASEBACKUP_ALERT_COOLDOWN_SECONDS = 6 * 3600
 DEFAULT_GATEWAY_URL = "http://127.0.0.1:8962"
 DEFAULT_RESEARCH_HOST_HEALTH_URL = "http://127.0.0.1:8951/healthz"
@@ -417,29 +419,123 @@ def _format_human_bytes_compact(num_bytes: int) -> str:
     return f"{int(num_bytes)}B"
 
 
-def _compact_basebackup_entry(raw: Any) -> dict[str, Any] | None:
+def resolve_pg_basebackup_dir(
+    *,
+    explicit_dir: Path | None = None,
+    plist_file: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> Path:
+    """Resolve ``pg-base`` directory using the exact same configuration hierarchy as ``pg_incremental_backup.sh``.
+
+    Precedence:
+      1. Explicit caller argument (``explicit_dir``)
+      2. ``DALTON_PG_BASE_BACKUP_DIR`` in environment
+      3. ``EnvironmentVariables.DALTON_PG_BASE_BACKUP_DIR`` in ``com.dalton.pg-basebackup.plist``
+      4. ``${DALTON_BACKUP_ROOT}/pg-base`` (from env or plist)
+      5. ``${DALTON_EXTERNAL_MOUNT_ROOT}/Dalton/backups/pg-base`` (default ``/Volumes/EveSSD/Dalton/backups/pg-base``)
+    """
+    if explicit_dir is not None:
+        return Path(explicit_dir).expanduser()
+    em = os.environ if env is None else env
+    raw_env = (em.get("DALTON_PG_BASE_BACKUP_DIR") or "").strip()
+    if raw_env:
+        return Path(raw_env).expanduser()
+    plist_env: dict[str, Any] = {}
+    if plist_file is not None:
+        pdata = load_plist_dict(plist_file)
+        if isinstance(pdata, dict) and isinstance(pdata.get("EnvironmentVariables"), dict):
+            plist_env = pdata["EnvironmentVariables"]
+    raw_plist_dir = str(plist_env.get("DALTON_PG_BASE_BACKUP_DIR") or "").strip()
+    if raw_plist_dir:
+        return Path(raw_plist_dir).expanduser()
+    backup_root = (
+        (em.get("DALTON_BACKUP_ROOT") or "").strip()
+        or str(plist_env.get("DALTON_BACKUP_ROOT") or "").strip()
+    )
+    if backup_root:
+        return Path(backup_root).expanduser() / "pg-base"
+    ext_root = (
+        (em.get("DALTON_EXTERNAL_MOUNT_ROOT") or "").strip()
+        or str(plist_env.get("DALTON_EXTERNAL_MOUNT_ROOT") or "").strip()
+        or "/Volumes/EveSSD"
+    )
+    return Path(ext_root).expanduser() / "Dalton" / "backups" / "pg-base"
+
+
+def _compact_basebackup_entry(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate one backup record field-by-field; never raises on malformed JSON values."""
+    if raw is None:
+        return None, None
     if not isinstance(raw, dict):
-        return None
-    bid = str(raw.get("backup_id") or "").strip()
-    if not bid:
-        return None
-    size_bytes = max(0, int(raw.get("size_bytes") or 0))
-    human_size = str(raw.get("human_size") or _format_human_bytes_compact(size_bytes)).strip()
-    completed_at = str(raw.get("completed_at") or raw.get("created_at") or "").strip() or None
-    return {
-        "backup_id": bid,
-        "kind": str(raw.get("kind") or "").strip().lower() or None,
-        "tag": str(raw.get("tag") or "scheduled").strip(),
-        "completed_at": completed_at,
-        "size_bytes": size_bytes,
-        "human_size": human_size,
-        "verified": bool(raw.get("verified", False)),
-        "verified_at": str(raw.get("verified_at") or "").strip() or None,
-    }
+        return None, "record_not_object"
+    raw_bid = raw.get("backup_id")
+    if not isinstance(raw_bid, str) or not raw_bid.strip():
+        return None, "missing_backup_id"
+    bid = raw_bid.strip()
+
+    raw_kind = raw.get("kind")
+    kind = raw_kind.strip().lower() if isinstance(raw_kind, str) else ""
+    if kind not in ("full", "incremental"):
+        return None, f"invalid_kind:{bid}"
+
+    raw_size = raw.get("size_bytes", 0)
+    if isinstance(raw_size, bool):
+        return None, f"invalid_size_bytes:{bid}"
+    try:
+        size_bytes = int(raw_size if raw_size is not None else 0)
+    except (TypeError, ValueError):
+        return None, f"invalid_size_bytes:{bid}"
+    if size_bytes < 0:
+        return None, f"negative_size_bytes:{bid}"
+
+    raw_completed = raw.get("completed_at") or raw.get("created_at")
+    completed_ts = _parse_pg_basebackup_ts(raw_completed)
+    if completed_ts is None:
+        return None, f"invalid_completed_at:{bid}"
+    completed_at = str(raw_completed).strip()
+
+    raw_verified = raw.get("verified", False)
+    if not isinstance(raw_verified, bool):
+        return None, f"invalid_verified:{bid}"
+
+    raw_human = raw.get("human_size")
+    human_size = (
+        raw_human.strip()
+        if isinstance(raw_human, str) and raw_human.strip()
+        else _format_human_bytes_compact(size_bytes)
+    )
+    raw_tag = raw.get("tag")
+    tag = raw_tag.strip() if isinstance(raw_tag, str) and raw_tag.strip() else "scheduled"
+    raw_ver_at = raw.get("verified_at")
+    verified_at = raw_ver_at.strip() if isinstance(raw_ver_at, str) and raw_ver_at.strip() else None
+
+    return (
+        {
+            "backup_id": bid,
+            "kind": kind,
+            "tag": tag,
+            "completed_at": completed_at,
+            "size_bytes": size_bytes,
+            "human_size": human_size,
+            "verified": raw_verified,
+            "verified_at": verified_at,
+        },
+        None,
+    )
 
 
-def _load_pg_basebackup_state(base_dir: Path) -> dict[str, Any]:
-    """Read ``status.json`` and fall back to scanning ``meta/*.json`` under ``base_dir``."""
+def _iso_week_pair(ts: datetime, tz: Any) -> tuple[int, int]:
+    iso = ts.astimezone(tz).isocalendar()
+    return (int(iso.year), int(iso.week))
+
+
+def _load_pg_basebackup_state(
+    base_dir: Path,
+    *,
+    now: datetime | None = None,
+    tz: Any = UTC,
+) -> dict[str, Any]:
+    """Read ``status.json`` and scan ``meta/*.json`` under ``base_dir``, isolating corrupt records."""
     summary: dict[str, Any] = {
         "initialized": False,
         "last_run_at": None,
@@ -448,60 +544,92 @@ def _load_pg_basebackup_state(base_dir: Path) -> dict[str, Any]:
         "latest_full": None,
         "latest_incremental": None,
         "latest_verified": None,
+        "verified_fulls_this_week": 0,
+        "corrupt_records": [],
     }
     if not base_dir.is_dir():
         return summary
 
+    now_utc = (now or datetime.now(UTC)).astimezone(UTC)
+    cur_week = _iso_week_pair(now_utc, tz)
+    corrupt: list[str] = []
+
     status_path = base_dir / "status.json"
     if status_path.is_file():
+        summary["initialized"] = True
         try:
             loaded = json.loads(status_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                summary["initialized"] = True
-                summary["last_run_at"] = loaded.get("last_run_at")
-                summary["last_run_ok"] = loaded.get("last_run_ok")
-                summary["last_error"] = loaded.get("last_error")
-                summary["latest_full"] = _compact_basebackup_entry(loaded.get("latest_full"))
-                summary["latest_incremental"] = _compact_basebackup_entry(loaded.get("latest_incremental"))
-                summary["latest_verified"] = _compact_basebackup_entry(loaded.get("latest_verified"))
-        except Exception:
-            pass
+            if not isinstance(loaded, dict):
+                corrupt.append("status.json:not_object")
+            else:
+                raw_last_run = loaded.get("last_run_at")
+                if isinstance(raw_last_run, str) and _parse_pg_basebackup_ts(raw_last_run) is not None:
+                    summary["last_run_at"] = raw_last_run.strip()
+                raw_ok = loaded.get("last_run_ok")
+                if isinstance(raw_ok, bool):
+                    summary["last_run_ok"] = raw_ok
+                raw_err = loaded.get("last_error")
+                if isinstance(raw_err, str) and raw_err.strip():
+                    summary["last_error"] = raw_err.strip()
+                for field_name in ("latest_full", "latest_incremental", "latest_verified"):
+                    entry, err_reason = _compact_basebackup_entry(loaded.get(field_name))
+                    if err_reason:
+                        corrupt.append(f"status.json:{field_name}:{err_reason}")
+                    else:
+                        summary[field_name] = entry
+        except Exception as exc:
+            corrupt.append(f"status.json:{type(exc).__name__}")
 
     meta_dir = base_dir / "meta"
+    meta_entries: list[dict[str, Any]] = []
     if meta_dir.is_dir():
-        entries: list[dict[str, Any]] = []
         for path in sorted(meta_dir.glob("*.json")):
             if not path.is_file() or path.is_symlink():
                 continue
+            summary["initialized"] = True
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
+            except Exception as exc:
+                corrupt.append(f"meta/{path.name}:{type(exc).__name__}")
                 continue
-            comp = _compact_basebackup_entry(raw)
-            if comp is not None:
-                entries.append(comp)
-        if entries:
-            summary["initialized"] = True
-            entries.sort(
-                key=lambda e: (
-                    _parse_pg_basebackup_ts(e.get("completed_at")) or datetime.min.replace(tzinfo=UTC),
-                    str(e.get("backup_id") or ""),
-                )
-            )
-            verified_entries = [e for e in entries if e.get("verified") is True]
-            fulls = [e for e in entries if e.get("kind") == "full"]
-            verified_fulls = [e for e in verified_entries if e.get("kind") == "full"]
-            incrs = [e for e in entries if e.get("kind") == "incremental"]
-            verified_incrs = [e for e in verified_entries if e.get("kind") == "incremental"]
+            comp, err_reason = _compact_basebackup_entry(raw)
+            if err_reason or comp is None:
+                corrupt.append(f"meta/{path.name}:{err_reason or 'invalid'}")
+                continue
+            meta_entries.append(comp)
 
-            if summary["latest_full"] is None and (verified_fulls or fulls):
-                summary["latest_full"] = (verified_fulls or fulls)[-1]
-            if summary["latest_incremental"] is None and (verified_incrs or incrs):
-                summary["latest_incremental"] = (verified_incrs or incrs)[-1]
-            if summary["latest_verified"] is None and verified_entries:
-                summary["latest_verified"] = verified_entries[-1]
-            if summary["last_run_at"] is None:
-                summary["last_run_at"] = entries[-1].get("completed_at")
+    if meta_entries:
+        meta_entries.sort(
+            key=lambda e: (
+                _parse_pg_basebackup_ts(e.get("completed_at")) or datetime.min.replace(tzinfo=UTC),
+                str(e.get("backup_id") or ""),
+            )
+        )
+        verified_entries = [e for e in meta_entries if e.get("verified") is True]
+        fulls = [e for e in meta_entries if e.get("kind") == "full"]
+        verified_fulls = [e for e in verified_entries if e.get("kind") == "full"]
+        incrs = [e for e in meta_entries if e.get("kind") == "incremental"]
+        verified_incrs = [e for e in verified_entries if e.get("kind") == "incremental"]
+
+        if summary["latest_full"] is None and (verified_fulls or fulls):
+            summary["latest_full"] = (verified_fulls or fulls)[-1]
+        if summary["latest_incremental"] is None and (verified_incrs or incrs):
+            summary["latest_incremental"] = (verified_incrs or incrs)[-1]
+        if summary["latest_verified"] is None and verified_entries:
+            summary["latest_verified"] = verified_entries[-1]
+        if summary["last_run_at"] is None:
+            summary["last_run_at"] = meta_entries[-1].get("completed_at")
+
+        summary["verified_fulls_this_week"] = sum(
+            1
+            for e in verified_fulls
+            if (ts := _parse_pg_basebackup_ts(e.get("completed_at"))) is not None
+            and _iso_week_pair(ts, tz) == cur_week
+        )
+    elif isinstance(summary["latest_full"], dict) and summary["latest_full"].get("verified") is True:
+        fts = _parse_pg_basebackup_ts(summary["latest_full"].get("completed_at"))
+        if fts is not None and _iso_week_pair(fts, tz) == cur_week:
+            summary["verified_fulls_this_week"] = 1
 
     if summary["latest_verified"] is None:
         cands = [
@@ -517,6 +645,8 @@ def _load_pg_basebackup_state(base_dir: Path) -> dict[str, Any]:
                 )
             )
             summary["latest_verified"] = cands[-1]
+
+    summary["corrupt_records"] = corrupt
     return summary
 
 
@@ -525,23 +655,35 @@ def evaluate_pg_basebackup_staleness(
     latest_full: dict[str, Any] | None,
     latest_incremental: dict[str, Any] | None,
     latest_verified: dict[str, Any] | None = None,
+    verified_fulls_this_week: int | None = None,
     enabled: bool = True,
     now: datetime | None = None,
+    tz: Any = UTC,
     incr_max_age_hours: float = DEFAULT_PG_BASEBACKUP_INCR_MAX_AGE_HOURS,
     full_max_age_hours: float = DEFAULT_PG_BASEBACKUP_FULL_MAX_AGE_HOURS,
+    weekly_full_exempt_hours: float = DEFAULT_PG_BASEBACKUP_WEEKLY_FULL_EXEMPT_HOURS,
+    weekly_full_incr_grace_hours: float = DEFAULT_PG_BASEBACKUP_WEEKLY_FULL_INCR_GRACE_HOURS,
 ) -> list[dict[str, Any]]:
-    """Evaluate staleness rules (>36h without verified recent backup or >8d without verified full).
+    """Evaluate staleness rules (>36h without verified incremental or >8d without verified full).
 
-    A verified weekly full backup also resets the 36-hour recent-backup clock so
-    full-backup days do not produce false incremental-overdue alerts.
+    Incremental timing rule:
+    - Always timed strictly against ``latest_incremental`` (threshold: 36 hours).
+    - **Weekly full-day exemption**: ONLY when the current ISO week has **exactly 1** verified
+      full backup completed within the last 24 hours (``weekly_full_exempt_hours``) AND any prior
+      verified incremental is within 60 hours (``weekly_full_incr_grace_hours``, or no incremental
+      exists yet during initial week-1 bootstrap). Repeated full backups in the same week
+      (``verified_fulls_this_week >= 2``) never suppress ``incremental_overdue``.
     """
+    _ = latest_verified  # Retained in signature for backward compatibility; timing uses latest_full & latest_incremental.
     if not enabled:
         return []
     now_utc = (now or datetime.now(UTC)).astimezone(UTC)
+    cur_week = _iso_week_pair(now_utc, tz)
     issues: list[dict[str, Any]] = []
 
     full_ok = isinstance(latest_full, dict) and latest_full.get("verified") is True
     full_ts = _parse_pg_basebackup_ts(latest_full.get("completed_at")) if full_ok else None
+    full_age_h: float | None = None
     if not full_ok or full_ts is None:
         issues.append(
             {
@@ -562,39 +704,39 @@ def evaluate_pg_basebackup_staleness(
                 }
             )
 
-    eff_latest = latest_verified
-    if eff_latest is None:
-        cands = [
-            e
-            for e in (latest_full, latest_incremental)
-            if isinstance(e, dict) and e.get("verified") is True
-        ]
-        if cands:
-            cands.sort(
-                key=lambda e: (
-                    _parse_pg_basebackup_ts(e.get("completed_at")) or datetime.min.replace(tzinfo=UTC),
-                    str(e.get("backup_id") or ""),
-                )
-            )
-            eff_latest = cands[-1]
+    incr_ok = isinstance(latest_incremental, dict) and latest_incremental.get("verified") is True
+    incr_ts = _parse_pg_basebackup_ts(latest_incremental.get("completed_at")) if incr_ok else None
+    incr_age_h = ((now_utc - incr_ts).total_seconds() / 3600.0) if incr_ts is not None else None
 
-    recent_ok = isinstance(eff_latest, dict) and eff_latest.get("verified") is True
-    recent_ts = _parse_pg_basebackup_ts(eff_latest.get("completed_at")) if recent_ok else None
-    if not recent_ok or recent_ts is None:
-        issues.append(
-            {
-                "reason": "incremental_overdue",
-                "detail": f"超过 {incr_max_age_hours:.0f} 小时无校验通过的增量/全量物理备份（尚未发现有效备份）",
-            }
-        )
-    else:
-        recent_age_h = (now_utc - recent_ts).total_seconds() / 3600.0
-        if recent_age_h > float(incr_max_age_hours):
+    eff_week_fulls = (
+        int(verified_fulls_this_week)
+        if verified_fulls_this_week is not None
+        else (1 if (full_ts is not None and _iso_week_pair(full_ts, tz) == cur_week) else 0)
+    )
+    weekly_full_day_exempt = bool(
+        full_ok
+        and full_ts is not None
+        and full_age_h is not None
+        and _iso_week_pair(full_ts, tz) == cur_week
+        and eff_week_fulls == 1
+        and 0.0 <= full_age_h <= float(weekly_full_exempt_hours)
+        and (incr_age_h is None or incr_age_h <= float(weekly_full_incr_grace_hours))
+    )
+
+    if not weekly_full_day_exempt:
+        if not incr_ok or incr_age_h is None:
+            issues.append(
+                {
+                    "reason": "incremental_overdue",
+                    "detail": f"超过 {incr_max_age_hours:.0f} 小时无校验通过的增量物理备份（尚未发现有效增量）",
+                }
+            )
+        elif incr_age_h > float(incr_max_age_hours):
             issues.append(
                 {
                     "reason": "incremental_overdue",
                     "detail": (
-                        f"距最近校验通过的物理备份已过 {recent_age_h:.1f} 小时"
+                        f"距最近校验通过的增量物理备份已过 {incr_age_h:.1f} 小时"
                         f"（阈值 {incr_max_age_hours:.0f} 小时）"
                     ),
                 }
@@ -615,7 +757,7 @@ def _format_basebackup_part(label: str, entry: dict[str, Any] | None, tz: Any) -
 
 def inspect_pg_basebackup_job(
     *,
-    pg_basebackup_dir: Path,
+    pg_basebackup_dir: Path | None,
     pg_basebackup_plist_file: Path,
     now: datetime | None = None,
     launchctl_bin: str | None = None,
@@ -640,7 +782,9 @@ def inspect_pg_basebackup_job(
         "latest_full": None,
         "latest_incremental": None,
         "latest_verified": None,
+        "verified_fulls_this_week": 0,
         "stale_reasons": [],
+        "corrupt_records": [],
         "last_run_ok": None,
     }
     try:
@@ -662,10 +806,24 @@ def inspect_pg_basebackup_job(
     except Exception:
         pass
 
-    state = _load_pg_basebackup_state(pg_basebackup_dir)
+    tz = resolve_host_tzinfo(localtime_path=localtime_path, fallback_now=now)
+    eff_dir = resolve_pg_basebackup_dir(
+        explicit_dir=pg_basebackup_dir,
+        plist_file=pg_basebackup_plist_file,
+    )
+    try:
+        state = _load_pg_basebackup_state(eff_dir, now=now, tz=tz)
+    except Exception as exc:
+        job["status"] = "partial" if job["status"] == "on" else "unknown"
+        job["last_result"] = _scrub_local_paths(f"状态读取异常：{type(exc).__name__}")
+        job["corrupt_records"] = [f"load_error:{type(exc).__name__}"]
+        return job
+
     job["latest_full"] = state["latest_full"]
     job["latest_incremental"] = state["latest_incremental"]
     job["latest_verified"] = state["latest_verified"]
+    job["verified_fulls_this_week"] = state["verified_fulls_this_week"]
+    job["corrupt_records"] = state["corrupt_records"]
     job["last_run_at"] = state["last_run_at"]
     job["last_run_ok"] = state["last_run_ok"]
 
@@ -674,14 +832,15 @@ def inspect_pg_basebackup_job(
         latest_full=state["latest_full"],
         latest_incremental=state["latest_incremental"],
         latest_verified=state["latest_verified"],
+        verified_fulls_this_week=state["verified_fulls_this_week"],
         enabled=enabled,
         now=now,
+        tz=tz,
         incr_max_age_hours=incr_max_age_hours,
         full_max_age_hours=full_max_age_hours,
     )
     job["stale_reasons"] = [i["reason"] for i in issues]
 
-    tz = resolve_host_tzinfo(localtime_path=localtime_path, fallback_now=now)
     if enabled:
         parts = [
             _format_basebackup_part("全量", state["latest_full"], tz),
@@ -689,11 +848,13 @@ def inspect_pg_basebackup_job(
         ]
         if state["last_run_ok"] is False:
             parts.append("最近一次运行失败")
+        if state["corrupt_records"]:
+            parts.append(f"忽略损坏元数据 {len(state['corrupt_records'])} 条")
         if issues:
             parts.append("超期：" + "；".join(i["detail"] for i in issues))
             if job["status"] == "on":
                 job["status"] = "partial"
-        elif state["last_run_ok"] is False and job["status"] == "on":
+        elif (state["last_run_ok"] is False or state["corrupt_records"]) and job["status"] == "on":
             job["status"] = "partial"
         job["last_result"] = _scrub_local_paths("；".join(parts))
 
@@ -705,6 +866,7 @@ def evaluate_pg_basebackup_alerts(
     *,
     state: dict[str, Any] | None = None,
     now: datetime | None = None,
+    tz: Any = UTC,
     incr_max_age_hours: float = DEFAULT_PG_BASEBACKUP_INCR_MAX_AGE_HOURS,
     full_max_age_hours: float = DEFAULT_PG_BASEBACKUP_FULL_MAX_AGE_HOURS,
     cooldown_seconds: int = DEFAULT_PG_BASEBACKUP_ALERT_COOLDOWN_SECONDS,
@@ -725,8 +887,10 @@ def evaluate_pg_basebackup_alerts(
         latest_full=job.get("latest_full"),
         latest_incremental=job.get("latest_incremental"),
         latest_verified=job.get("latest_verified"),
+        verified_fulls_this_week=job.get("verified_fulls_this_week"),
         enabled=enabled,
         now=now_utc,
+        tz=tz,
         incr_max_age_hours=incr_max_age_hours,
         full_max_age_hours=full_max_age_hours,
     )
@@ -764,6 +928,7 @@ def dispatch_pg_basebackup_alerts(
     service_token: str = "",
     gateway_env_file: Path | None = None,
     now: datetime | None = None,
+    tz: Any = UTC,
     incr_max_age_hours: float = DEFAULT_PG_BASEBACKUP_INCR_MAX_AGE_HOURS,
     full_max_age_hours: float = DEFAULT_PG_BASEBACKUP_FULL_MAX_AGE_HOURS,
     cooldown_seconds: int = DEFAULT_PG_BASEBACKUP_ALERT_COOLDOWN_SECONDS,
@@ -783,6 +948,7 @@ def dispatch_pg_basebackup_alerts(
         job,
         state=state,
         now=now,
+        tz=tz,
         incr_max_age_hours=incr_max_age_hours,
         full_max_age_hours=full_max_age_hours,
         cooldown_seconds=cooldown_seconds,
@@ -1040,11 +1206,13 @@ def collect_ops_jobs(
         ),
     ]
     if pg_basebackup_dir is not None or pg_basebackup_plist_file is not None:
+        eff_plist = pg_basebackup_plist_file or Path(
+            os.path.expanduser("~/Library/LaunchAgents/com.dalton.pg-basebackup.plist")
+        )
         jobs.append(
             inspect_pg_basebackup_job(
-                pg_basebackup_dir=pg_basebackup_dir or Path("/Volumes/EveSSD/Dalton/backups/pg-base"),
-                pg_basebackup_plist_file=pg_basebackup_plist_file
-                or Path(os.path.expanduser("~/Library/LaunchAgents/com.dalton.pg-basebackup.plist")),
+                pg_basebackup_dir=pg_basebackup_dir,
+                pg_basebackup_plist_file=eff_plist,
                 now=now,
                 launchctl_bin=launchctl_bin,
                 uid=uid,
@@ -2250,18 +2418,15 @@ def resolve_default_paths() -> dict[str, Path]:
                 os.path.expanduser("~/Library/Logs/dalton-pg-backup.log"),
             )
         ).expanduser(),
-        "pg_basebackup_dir": Path(
-            os.environ.get(
-                "DALTON_PG_BASE_BACKUP_DIR",
-                "/Volumes/EveSSD/Dalton/backups/pg-base",
-            )
-        ).expanduser(),
-        "pg_basebackup_plist": Path(
-            os.environ.get(
-                "DALTON_PG_BASEBACKUP_PLIST_FILE",
-                str(launch_agents / "com.dalton.pg-basebackup.plist"),
-            )
-        ).expanduser(),
+        "pg_basebackup_plist": (
+            _pg_basebackup_plist := Path(
+                os.environ.get(
+                    "DALTON_PG_BASEBACKUP_PLIST_FILE",
+                    str(launch_agents / "com.dalton.pg-basebackup.plist"),
+                )
+            ).expanduser()
+        ),
+        "pg_basebackup_dir": resolve_pg_basebackup_dir(plist_file=_pg_basebackup_plist),
         "pg_basebackup_alert_state": Path(
             os.environ.get(
                 "DALTON_PG_BASEBACKUP_ALERT_STATE_FILE",
@@ -2355,15 +2520,22 @@ def export_once(
     )
     for j in jobs:
         if j.get("key") == "ops-pg-basebackup":
-            dispatch_pg_basebackup_alerts(
-                j,
-                state_file=pg_basebackup_alert_state_file,
-                gateway_url=gateway_url,
-                service_token=service_token,
-                gateway_env_file=gateway_env_file,
-                now=now,
-                sender=alert_sender,
-            )
+            try:
+                dispatch_pg_basebackup_alerts(
+                    j,
+                    state_file=pg_basebackup_alert_state_file,
+                    gateway_url=gateway_url,
+                    service_token=service_token,
+                    gateway_env_file=gateway_env_file,
+                    now=now,
+                    tz=resolve_host_tzinfo(localtime_path=localtime_path, fallback_now=now),
+                    sender=alert_sender,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[export_ops_status] pg_basebackup alert dispatch failed: %s",
+                    type(exc).__name__,
+                )
             break
     redis_diag_summary: dict[str, Any] | None = None
     if redis_diag_dir is not None and redis_diag_dir.is_dir():

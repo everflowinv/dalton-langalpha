@@ -2,9 +2,9 @@
 # Everflow production PostgreSQL 18 incremental physical backup wrapper.
 #
 # Weekly full + daily incremental physical backups stored on external SSD
-# (`/Volumes/EveSSD/Dalton/backups/pg-base` by default). Delegates core backup,
-# verification, metadata publication, and 4-week retention pruning to shared
-# `scripts/standalone/pg_incremental_lib.py`.
+# (`/Volumes/EveSSD/Dalton/backups/pg-base` by default). Always verifies that
+# the backup root, `.staging`, and restore root reside on the mounted external
+# drive before delegating to shared `scripts/standalone/pg_incremental_lib.py`.
 #
 # Usage:
 #   bash scripts/dalton/ops/prod/pg_incremental_backup.sh
@@ -16,7 +16,7 @@
 set -euo pipefail
 umask 077
 
-export PATH="/opt/homebrew/opt/postgresql@18/bin:/usr/local/opt/postgresql@18/bin:/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+export PATH="${PATH:+${PATH}:}/opt/homebrew/opt/postgresql@18/bin:/usr/local/opt/postgresql@18/bin:/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OPS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -26,10 +26,10 @@ INCR_LIB="${REPO_ROOT}/scripts/standalone/pg_incremental_lib.py"
 
 MODE="auto"
 TAG="scheduled"
-SKIP_MOUNT_CHECK=0
 EXT_MOUNT_ROOT="${DALTON_EXTERNAL_MOUNT_ROOT:-/Volumes/EveSSD}"
 BACKUP_ROOT="${DALTON_BACKUP_ROOT:-${EXT_MOUNT_ROOT}/Dalton/backups}"
 BASE_BACKUP_DIR="${DALTON_PG_BASE_BACKUP_DIR:-${BACKUP_ROOT}/pg-base}"
+RESTORE_ROOT="${DALTON_PG_BASE_RESTORE_DIR:-${BACKUP_ROOT}/pg-restore}"
 PG_CONTAINER="${DALTON_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}"
 RETAIN_WEEKS="${DALTON_PG_BASE_RETAIN_WEEKS:-4}"
 MIN_FREE_GB="${DALTON_PG_BASE_MIN_FREE_GB:-50}"
@@ -39,7 +39,7 @@ DETAIL_LOG="${DALTON_PG_BASEBACKUP_DETAIL_LOG:-${HOME}/Library/Logs/dalton-pg-ba
 
 usage() {
   cat <<'EOF'
-Usage: pg_incremental_backup.sh [--full | --incremental] [--tag <label>] [--backup-dir <dir>] [--retain-weeks <N>] [--min-free-gb <N>] [--tool-mode auto|docker|host] [--skip-mount-check]
+Usage: pg_incremental_backup.sh [--full | --incremental] [--tag <label>] [--backup-dir <dir>] [--pg-container <name>] [--retain-weeks <N>] [--min-free-gb <N>] [--tool-mode auto|docker|host] [--pg-bin-dir <dir>]
 EOF
 }
 
@@ -109,10 +109,6 @@ while [[ $# -gt 0 ]]; do
       PG_BIN_DIR="${1#--pg-bin-dir=}"
       shift
       ;;
-    --skip-mount-check)
-      SKIP_MOUNT_CHECK=1
-      shift
-      ;;
     -h|--help)
       usage
       exit 0
@@ -176,15 +172,15 @@ if [[ "${DALTON_BACKUP_LOAD_ENV:-1}" == "1" ]] && [[ -f "${REPO_ROOT}/.env" ]] &
   fi
 fi
 
-# Verify external SSD mount before writing anything.
-if [[ "${SKIP_MOUNT_CHECK}" != "1" ]]; then
-  if ! MOUNT_ERR="$("${PY_BIN}" "${BACKUP_LIB}" verify-mount \
-      --mount-root "${EXT_MOUNT_ROOT}" \
-      --target-path "${BASE_BACKUP_DIR}" 2>&1)"; then
-    MOUNT_ERR_LINE="$(printf '%s\n' "${MOUNT_ERR}" | tr '\n' ' ' | sed -e 's/[[:space:]]*$//')"
-    echo "$(date '+%F %T') fail mount_check: ${MOUNT_ERR_LINE}"
-    exit 1
-  fi
+# Always verify external drive mount and identical device ID across backup root, .staging, and restore root.
+if ! MOUNT_ERR="$("${PY_BIN}" "${BACKUP_LIB}" verify-mount \
+    --mount-root "${EXT_MOUNT_ROOT}" \
+    --target-path "${BASE_BACKUP_DIR}" \
+    --target-path "${BASE_BACKUP_DIR}/.staging" \
+    --target-path "${RESTORE_ROOT}" 2>&1)"; then
+  MOUNT_ERR_LINE="$(printf '%s\n' "${MOUNT_ERR}" | tr '\n' ' ' | sed -e 's/[[:space:]]*$//')"
+  echo "$(date '+%F %T') fail mount_check: ${MOUNT_ERR_LINE}"
+  exit 1
 fi
 
 PG_USER_VAL="${DB_USER:-${POSTGRES_USER:-postgres}}"
@@ -209,13 +205,14 @@ CMD=(
   --pg-port "${PG_PORT_VAL}"
   --pg-user "${PG_USER_VAL}"
   --pg-db "${PG_DB_VAL}"
+  --output-format summary
 )
 if [[ -n "${PG_BIN_DIR}" ]]; then
   CMD+=(--pg-bin-dir "${PG_BIN_DIR}")
 fi
 
 set +e
-JSON_OUT="$(PGPASSWORD="${PG_PASSWORD_VAL}" "${CMD[@]}" 2>"${ERR_TMP}")"
+SUMMARY_OUT="$(PGPASSWORD="${PG_PASSWORD_VAL}" "${CMD[@]}" 2>"${ERR_TMP}")"
 RC=$?
 set -e
 
@@ -223,15 +220,13 @@ if [[ -s "${ERR_TMP}" ]]; then
   cat "${ERR_TMP}" >> "${DETAIL_LOG}" 2>/dev/null || true
 fi
 
-if [[ "${RC}" -ne 0 ]] || [[ -z "${JSON_OUT}" ]]; then
+if [[ "${RC}" -ne 0 ]] || [[ -z "${SUMMARY_OUT}" ]]; then
   ERR_LINE="$(tail -n 1 "${ERR_TMP}" 2>/dev/null | tr '\n' ' ' || true)"
   echo "$(date '+%F %T') fail rc=${RC} mode=${MODE} tag=${TAG} ${ERR_LINE}"
-  exit "${RC:-1}"
+  if [[ "${RC}" -ne 0 ]]; then
+    exit "${RC}"
+  fi
+  exit 1
 fi
 
-SUMMARY_LINE="$(printf '%s' "${JSON_OUT}" | "${PY_BIN}" -c '
-import json, sys
-d = json.load(sys.stdin)
-print(f"{d[\"human_size\"]} {d[\"backup_path\"]} id={d[\"backup_id\"]} kind={d[\"kind\"]} tag={d[\"tag\"]} verified={str(bool(d[\"verified\"])).lower()}")
-')"
-echo "$(date '+%F %T') ok  ${SUMMARY_LINE}"
+printf '%s\n' "${SUMMARY_OUT}"

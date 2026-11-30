@@ -9,32 +9,45 @@
 - **备份机制**：基于 PostgreSQL 18 原生增量基础备份（`summarize_wal = on`、`wal_summary_keep_time = '14d'`、`archive_mode = off`）。
 - **周期策略**：
   - **每周全量**：每个 ISO 自然周首次运行时自动执行一次全量物理备份（`pg_basebackup -Fp -X stream`）。
-  - **每天增量**：本周已有校验通过的全量备份时，自动基于当前链最新一份备份的 `backup_manifest` 执行增量备份（`pg_basebackup -Fp -X stream --incremental=...`）。
+  - **每天增量**：本周已有完整且校验通过的备份链时，自动基于当前链最新一份备份的 `backup_manifest` 执行增量备份（`pg_basebackup -Fp -X stream --incremental=...`）；自动模式若发现链中任意节点缺失或损坏，自动改做全量以重建完整链。
   - **部署前手动增量**：通过 `--incremental --tag deploy` 手动触发一次增量备份，通常数分钟内完成。
-- **独立可恢复性**：每份全量与增量备份均使用 `-X stream` 自带备份窗口内的 WAL，可恢复到任一份已校验备份的完成时刻。
-- **强制校验与原子发布**：每份备份先写入同卷 `.staging/` 目录，经 `pg_verifybackup` 校验通过后才原子移入正式目录并写入元数据。
-- **保留策略**：全量备份保留 **4 周**（可通过 `--retain-weeks` 调整），同时始终保留最新一份有效全量；每份增量随所属全量一起保留，在所属全量过期时按「先删增量、再删全量」的顺序整链清理。
+- **可恢复性**：每份备份均使用 `-X stream` 自带备份窗口内的 WAL；全量备份可直接启动恢复，增量备份经 `pg_combinebackup` 将所属全量与后续增量整链合成后恢复到该份备份的完成时刻。
+- **强制校验、集群核对与原子发布**：
+  - 备份前后均核对集群 `pg_control_system()` 的 `system_identifier` 与 `backup_manifest` 一致，确保增量链始终属于同一数据库集群；
+  - 备份先写入同卷 `.staging/` 目录，经 `pg_verifybackup` 校验通过后原子移入正式目录并写入元数据；
+  - Docker 工具容器以调用者的宿主 `uid:gid`（`--user`）运行，使生成的备份目录归属当前运维用户，方便后续增量、恢复与清理。
+- **保留策略与并发锁**：
+  - 全量备份保留 **4 周**（可通过 `--retain-weeks` 调整），始终保留最新一份有效全量；
+  - 每份增量随所属全量一起保留，在所属全量过期时按「子节点优先（最深层增量先删）、最后删全量」的顺序整链清理；
+  - 备份/清理持独占锁（`LOCK_EX`），恢复从选链到 `pg_combinebackup` 读完源文件期间持共享锁（`LOCK_SH`），确保并发恢复期间读取中的历史链完整稳定。
 
 ---
 
 ## 2. 目录结构与文件布局
 
-默认备份根目录：
-- **Everflow 生产**：`/Volumes/EveSSD/Dalton/backups/pg-base`（可通过 `DALTON_PG_BASE_BACKUP_DIR` 覆盖）
-- **独立核心安装**：`<work-dir>/backups/pg-base`（可通过 `--backup-dir` 或 `DALTON_PG_BASE_BACKUP_DIR` 覆盖）
+默认备份与恢复目录：
+- **Everflow 生产**：
+  - 备份根目录：`/Volumes/EveSSD/Dalton/backups/pg-base`（由 `DALTON_PG_BASE_BACKUP_DIR` 控制）
+  - 隔离恢复根目录：`/Volumes/EveSSD/Dalton/backups/pg-restore`（由 `DALTON_PG_BASE_RESTORE_DIR` 控制）
+- **独立核心安装**：
+  - 备份根目录：`<work-dir>/backups/pg-base`
+  - 隔离恢复根目录：`<work-dir>/backups/pg-restore`
 
 目录内容：
 ```text
 pg-base/
-├── full-20261130-043000Z/          # 完整纯格式（plain）PG 备份目录，含 backup_manifest 与 pg_wal/
-├── incr-20261201-043000Z/          # 增量纯格式 PG 备份目录，含 backup_manifest 与 pg_wal/
+├── full-20261130-043000Z/          # 纯格式（plain）全量 PG 备份目录，含 backup_manifest 与 pg_wal/
+├── incr-20261201-043000Z/          # 纯格式增量 PG 备份目录，含 backup_manifest 与 pg_wal/
 ├── incr-20261201-120000Z-deploy/   # 部署前手动增量备份
 ├── meta/
-│   ├── full-20261130-043000Z.json  # 备份元数据（类型、链归属、大小、校验结果）
+│   ├── full-20261130-043000Z.json  # 备份元数据（类型、链归属、system_identifier、大小、校验结果）
 │   └── incr-20261201-043000Z.json
 ├── status.json                     # 最新一次运行与最近全量/增量摘要（供运维状态监控读取）
 ├── .staging/                       # 同卷临时暂存目录
-└── .pg-basebackup.lock             # 互斥文件锁（串行化并发备份与清理）
+└── .pg-basebackup.lock             # 文件锁（串行化备份/清理并保护恢复读取）
+
+pg-restore/
+└── restore-<target_id>-<ts>-<rand>/  # 每次恢复由程序自动新建的唯一合成子目录
 ```
 
 > 元数据存放在独立的 `meta/` 目录，使每个 PostgreSQL 备份目录保持纯粹，直接支持原生 `pg_verifybackup` 与 `pg_combinebackup`。
@@ -45,25 +58,24 @@ pg-base/
 
 ### 3.1 开启 PostgreSQL 18 `summarize_wal`（零停机）
 
-在首次使用增量备份前，对目标 PostgreSQL 18 实例执行一次在线配置重载：
+在首次使用增量备份前，对目标 PostgreSQL 18 实例执行一次在线配置重载（每条 `ALTER SYSTEM` 单独一个 `-c`）：
 
-```sql
-ALTER SYSTEM SET summarize_wal = on;
-ALTER SYSTEM SET wal_summary_keep_time = '14d';
-SELECT pg_reload_conf();
+```bash
+psql -U postgres -d postgres \
+  -c "ALTER SYSTEM SET summarize_wal = on" \
+  -c "ALTER SYSTEM SET wal_summary_keep_time = '14d'" \
+  -c "SELECT pg_reload_conf()"
 ```
 
-确认摘要生效：
-```sql
-SHOW summarize_wal;
-SHOW wal_summary_keep_time;
-SELECT count(*) FROM pg_available_wal_summaries();
+核对参数生效：
+```bash
+psql -U postgres -d postgres -c "SHOW summarize_wal; SHOW wal_summary_keep_time;"
 ```
 
 ### 3.2 Everflow 生产用法
 
 ```bash
-# 自动模式（本周尚无有效全量则做全量，已有则做增量）
+# 自动模式（本周尚无有效全量或链有缺损则做全量，完整则做增量）
 bash scripts/dalton/ops/prod/pg_incremental_backup.sh
 
 # 强制全量备份
@@ -73,7 +85,7 @@ bash scripts/dalton/ops/prod/pg_incremental_backup.sh --full --tag init
 bash scripts/dalton/ops/prod/pg_incremental_backup.sh --incremental --tag deploy
 ```
 
-定时调度使用 `scripts/dalton/ops/prod/launchd/com.dalton.pg-basebackup.plist.template`（默认每天 `04:30` 运行，与 `03:00` 的 `com.dalton.pg-backup` 和 `03:40` 的 `com.dalton.db-offsite` 错开）。完整启用步骤见 [PG_INCREMENTAL_BACKUP_RUNBOOK.md](../../../scripts/dalton/ops/prod/PG_INCREMENTAL_BACKUP_RUNBOOK.md)。
+生产入口每次运行均强制校验 `/Volumes/EveSSD` 已挂载，且备份根、`.staging` 与恢复根均位于同一外置盘设备。定时调度使用 `scripts/dalton/ops/prod/launchd/com.dalton.pg-basebackup.plist.template`（每天 `04:30` 运行，与 `03:00` 的 `com.dalton.pg-backup` 和 `03:40` 的 `com.dalton.db-offsite` 错开）。完整启用步骤见 [PG_INCREMENTAL_BACKUP_RUNBOOK.md](../../../scripts/dalton/ops/prod/PG_INCREMENTAL_BACKUP_RUNBOOK.md)。
 
 ### 3.3 独立核心安装（Standalone Core）用法
 
@@ -81,9 +93,10 @@ bash scripts/dalton/ops/prod/pg_incremental_backup.sh --incremental --tag deploy
 # 自动模式（默认写入 <work-dir>/backups/pg-base）
 bash scripts/standalone/pg_incremental_backup.sh --work-dir /opt/dalton
 
-# 指定备份目录并执行强制全量
+# 指定 Compose 项目与备份目录执行强制全量
 bash scripts/standalone/pg_incremental_backup.sh \
   --work-dir /opt/dalton \
+  --project-name dalton \
   --backup-dir /mnt/backups/pg-base \
   --full --tag init
 
@@ -93,32 +106,31 @@ bash scripts/standalone/pg_incremental_backup.sh \
   --incremental --tag deploy
 ```
 
-Linux 服务器可通过 `cron` 或 `systemd timer` 每日定时调用上述脚本（无需修改 `docker-compose.yml` 或 `docker-compose.core.yml`，默认通过同镜像临时容器共享 PostgreSQL 网络命名空间执行 `pg_basebackup`）。
+指定 `--project-name`（或 `.env` 中的 `COMPOSE_PROJECT_NAME`）时，脚本严格定位该项目下运行中的 `postgres` 容器，确保连接目标准确。
 
 ### 3.4 工具执行模式说明
 
 脚本支持 `--tool-mode auto|docker|host`（对应 `DALTON_PG_BASE_TOOL_MODE`，默认 `auto`）：
-- **`docker` 模式**：使用与 PostgreSQL 容器相同的镜像通过 `docker run --rm --network container:<postgres_container>` 执行 `pg_basebackup` / `pg_verifybackup` / `pg_combinebackup`，直接经容器内回环地址 `127.0.0.1:5432` 连接，无需宿主机安装 PostgreSQL 18 客户端。
-- **`host` 模式**：使用宿主机本地 PostgreSQL 18+ 客户端工具（自动检索 `DALTON_PG_BIN_DIR`、`/opt/homebrew/opt/postgresql@18/bin`、`/usr/lib/postgresql/18/bin` 与 `PATH`），经 `127.0.0.1:${PG_HOST_PORT:-5432}` 连接并直接写入外置盘，适合 macOS Colima 仅挂载用户目录的场景。
-- **`auto` 模式**：先探测 Docker 能否直接挂载备份目录，可用时走 `docker` 模式，否则自动切换 `host` 模式；若两者均不可用则立即报错并给出操作提示。
+- **`docker` 模式**：使用与 PostgreSQL 容器相同的镜像通过 `docker run --rm --user <uid>:<gid> --network container:<postgres_container>` 执行 `pg_basebackup` / `pg_verifybackup` / `pg_combinebackup`，直接经容器内回环地址 `127.0.0.1:5432` 连接。
+- **`host` 模式**：使用宿主机本地 PostgreSQL 18+ 客户端工具（自动检索 `DALTON_PG_BIN_DIR`、`/opt/homebrew/opt/postgresql@18/bin`、`/usr/lib/postgresql/18/bin` 与 `PATH`），先通过宿主机 TCP 核对 `system_identifier` 与目标容器一致后再执行备份并直接写入外置盘。
+- **`auto` 模式**：先探测 Docker 能否直接挂载备份目录，可用时走 `docker` 模式，否则自动切换 `host` 模式。
 
 ---
 
 ## 4. 如何恢复与演练
 
-恢复脚本会将指定备份（默认最新一份校验通过的备份）对应的整条链（`全量 -> 增量 1 -> ... -> 目标备份`）通过 `pg_combinebackup` 合成到一个全新的空目录，先运行 `pg_verifybackup` 验证合成结果，再在**全新的临时容器**中启动 PostgreSQL 18，等待 WAL 恢复完成后打印各主要 `public` 表行数。
+恢复脚本先从全量根逐份校验整条依赖链（每份 `backup_manifest` 存在、已通过 `pg_verifybackup`、父子连续、`system_identifier` 一致），再在隔离恢复根目录（默认 `pg-restore/`）下自动创建唯一子目录，核验目标盘可用空间 ≥ 备份链总大小 × 1.2，使用 `pg_combinebackup` 合成并通过 `pg_verifybackup` 校验，最后在全新的临时容器中启动 PostgreSQL 18，等待恢复完成后打印各主要 `public` 表行数。
 
 ### 4.1 演练与恢复命令
 
-**Everflow 生产（演练后自动清理临时容器）**：
+**Everflow 生产（演练后自动清理容器、临时卷与合成目录）**：
 ```bash
-# 恢复最新一份备份并在核对行数后自动清理临时容器
+# 恢复最新一份备份并在核对行数后自动清理本次创建的全部临时资源
 bash scripts/dalton/ops/prod/pg_incremental_restore.sh --cleanup
 
-# 恢复到指定历史增量节点，并保留临时容器以便人工核查数据
+# 恢复到指定历史增量节点，并保留临时容器以便人工核查数据（结束后按脚本打印的 Cleanup 命令清理）
 bash scripts/dalton/ops/prod/pg_incremental_restore.sh \
-  --target incr-20261201-043000Z \
-  --output-dir /Volumes/EveSSD/Dalton/backups/pg-base-drill-01
+  --target incr-20261201-043000Z
 ```
 
 **独立核心安装**：
@@ -126,26 +138,27 @@ bash scripts/dalton/ops/prod/pg_incremental_restore.sh \
 bash scripts/standalone/pg_incremental_restore.sh \
   --work-dir /opt/dalton \
   --backup-dir /opt/dalton/backups/pg-base \
+  --restore-root /opt/dalton/backups/pg-restore \
   --cleanup
 ```
 
-### 4.2 生产数据卷保护机制
+### 4.2 生产隔离与资源清理保护
 
-恢复脚本在合成和启动前执行严格的目标校验：
-- 仅接受全新且为空的输出目录，同时要求输出目录位于备份归档目录之外；
-- 仅接受全新且唯一命名的临时容器与临时卷；
-- 检测到目标命中生产容器名（如 `dalton-langalpha-postgres-1`、`postgres`）、生产数据卷名（如 `langalpha-postgresql-data` 或当前源数据库容器挂载的卷）或系统受保护目录时，立即报错退出并保持原环境不变。
+- **隔离恢复根**：恢复目标固定由程序在 `--restore-root` 下创建带时间戳和随机后缀的唯一子目录，检查未通过前保持磁盘零写入。
+- **生产挂载与卷保护**：自动采集生产容器（及 `--source-pg-container`）的卷名、卷挂载点与绑定挂载源路径，凡与生产容器名、生产卷名、生产挂载路径及其子路径重叠的目标均立即拒绝。
+- **本次创建资源独占清理**：临时容器通过 `docker create` 获取精确容器 ID 后再启动；需要临时 Docker 卷时携带本次唯一随机标签创建并核验归属后才写入；`--cleanup` 仅按本次创建的容器 ID、卷名和合成子目录逐项删除并分别核验删除结果。
 
 ---
 
 ## 5. 运维状态与超期告警（Everflow 生产）
 
-`scripts/dalton/ops/prod/export_ops_status.py` 新增 `ops-pg-basebackup` 运维任务项，每 60 秒读取 `pg-base/status.json`（及 `meta/*.json`）与 `com.dalton.pg-basebackup` 状态：
-- **状态展示**：记录最近一次全量与最近一次增量的完成时间、大小、是否通过 `pg_verifybackup` 校验，以及下一次定时运行时间。
+`scripts/dalton/ops/prod/export_ops_status.py` 提供 `ops-pg-basebackup` 运维任务项，每 60 秒读取备份目录（按 `DALTON_PG_BASE_BACKUP_DIR` → `com.dalton.pg-basebackup.plist` 配置 → `${DALTON_BACKUP_ROOT}/pg-base` 与备份脚本共用同一路径配置）：
+- **状态展示**：输出最近一次全量与最近一次增量的完成时间、大小、校验状态及下次计划时间；对每条元数据逐字段校验，坏记录仅反映在本任务状态中，其余运维状态正常导出。
 - **超期告警阈值**：
-  - 超过 **36 小时**没有校验通过的新备份（含全量或增量；全量备份日会重置 36 小时计时窗口，避免误报）；
-  - 超过 **8 天**没有校验通过的全量备份。
-- **告警通道与去重**：复用现有本机渠道网关 `POST /internal/ops-alerts`（`code: "backup_failed"`）投递，内置 6 小时冷却状态文件（`var/dalton/ops/pg_basebackup_alert_state.json`），恢复正常后自动重置。
+  - **全量超期（8 天）**：距最近校验通过的全量备份超过 8 天（192 小时）时触发 `full_overdue`；
+  - **增量超期（36 小时）**：严格按最近校验通过的**增量备份**计时，超过 36 小时触发 `incremental_overdue`。
+  - **每周全量当天豁免规则**：仅当当前 ISO 自然周内**恰好存在 1 份**校验通过的全量备份、该全量完成时间在 24 小时以内、且上一份增量距今在 60 小时以内（或首周尚未产生增量）时，给予 24 小时豁免窗口，避免每周全量当天误报；同一周内连续做多份全量时仍按 36 小时对增量计时。
+- **告警通道与去重**：复用本机渠道网关 `POST /internal/ops-alerts`（`code: "backup_failed"`）投递，内置 6 小时冷却状态文件（`var/dalton/ops/pg_basebackup_alert_state.json`），恢复正常后自动重置。
 
 ---
 
@@ -153,13 +166,15 @@ bash scripts/standalone/pg_incremental_restore.sh \
 
 | 变量名 | 默认值 | 适用范围 | 说明 |
 |---|---|---|---|
-| `DALTON_PG_BASE_BACKUP_DIR` | Core: `<work-dir>/backups/pg-base`；Everflow: `/Volumes/EveSSD/Dalton/backups/pg-base` | 通用 | 增量物理备份根目录 |
+| `DALTON_PG_BASE_BACKUP_DIR` | Core: `<work-dir>/backups/pg-base`；Everflow: `/Volumes/EveSSD/Dalton/backups/pg-base` | 通用 | 增量物理备份根目录（备份脚本与运维状态导出共用） |
+| `DALTON_PG_BASE_RESTORE_DIR` | Core: `<work-dir>/backups/pg-restore`；Everflow: `/Volumes/EveSSD/Dalton/backups/pg-restore` | 通用 | 隔离恢复根目录 |
 | `DALTON_PG_BASE_RETAIN_WEEKS` | `4` | 通用 | 全量备份链保留周数 |
 | `DALTON_PG_BASE_MIN_FREE_GB` | Core: `1`；Everflow: `50` | 通用 | 备份前目标盘最低可用空间下限（GB），并与库体积动态乘数取较大值 |
 | `DALTON_PG_BASE_TOOL_MODE` | `auto` | 通用 | 工具执行模式（`auto` / `docker` / `host`） |
 | `DALTON_PG_BIN_DIR` | 空（自动检索） | 通用 | 宿主机 PostgreSQL 18 客户端工具目录 |
-| `DALTON_PG_BASE_RESTORE_DIR` | 自动生成临时目录 | 通用 | 恢复脚本 `pg_combinebackup` 默认输出目录 |
 | `DALTON_PG_BASEBACKUP_DETAIL_LOG` | `~/Library/Logs/dalton-pg-basebackup-detail.log` | Everflow 生产 | Everflow 宿主机详细错误日志文件 |
+| `DALTON_PG_BASEBACKUP_PLIST_FILE` | `~/Library/LaunchAgents/com.dalton.pg-basebackup.plist` | Everflow 生产 | `export_ops_status.py` 读取的 launchd plist 路径 |
+| `DALTON_PG_BASEBACKUP_ALERT_STATE_FILE` | `var/dalton/ops/pg_basebackup_alert_state.json` | Everflow 生产 | `export_ops_status.py` 告警冷却状态文件路径 |
 
 ---
 

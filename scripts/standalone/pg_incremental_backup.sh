@@ -28,6 +28,7 @@ TOOL_MODE="${DALTON_PG_BASE_TOOL_MODE:-auto}"
 PG_BIN_DIR="${DALTON_PG_BIN_DIR:-}"
 PG_HOST="127.0.0.1"
 PG_PORT="${PG_HOST_PORT:-5432}"
+PG_PORT_EXPLICIT=0
 DOCKER_IMAGE=""
 
 usage() {
@@ -38,7 +39,7 @@ Options:
   --work-dir <dir>         Deployment directory containing .env (default: repo root).
   --env-file <path>        Explicit .env file path (default: <work-dir>/.env).
   --backup-dir <dir>       Backup directory (default: <work-dir>/backups/pg-base or DALTON_PG_BASE_BACKUP_DIR).
-  --project-name <name>    Docker Compose project name (used to locate the postgres container).
+  --project-name <name>    Docker Compose project name (fails if no running postgres exists in this project).
   --pg-container <name>    Explicit PostgreSQL Docker container name.
   --full                   Force a full base backup.
   --incremental            Force an incremental backup based on the latest verified backup_manifest.
@@ -154,10 +155,12 @@ while [[ $# -gt 0 ]]; do
       ;;
     --pg-port)
       PG_PORT="$2"
+      PG_PORT_EXPLICIT=1
       shift 2
       ;;
     --pg-port=*)
       PG_PORT="${1#--pg-port=}"
+      PG_PORT_EXPLICIT=1
       shift
       ;;
     --docker-image)
@@ -188,43 +191,48 @@ if [[ -z "$BACKUP_DIR" ]]; then
   BACKUP_DIR="${WORK_DIR}/backups/pg-base"
 fi
 
-PG_USER="postgres"
-PG_DB="postgres"
-PG_PASSWORD_VAL=""
-if [[ -f "$ENV_FILE" ]] && [[ -f "${SCRIPT_DIR}/storage_config.py" ]]; then
-  if PG_CFG_JSON="$("${PY_BIN}" "${SCRIPT_DIR}/storage_config.py" resolve-pg-config --env-file "$ENV_FILE" --default-host postgres --caller backup 2>/dev/null)"; then
-    PG_USER="$(printf '%s' "$PG_CFG_JSON" | "${PY_BIN}" -c 'import json,sys; print(json.load(sys.stdin).get("user") or "postgres")')"
-    PG_DB="$(printf '%s' "$PG_CFG_JSON" | "${PY_BIN}" -c 'import json,sys; print(json.load(sys.stdin).get("dbname") or "postgres")')"
-    PG_PASSWORD_VAL="$(printf '%s' "$PG_CFG_JSON" | "${PY_BIN}" -c 'import json,sys; print(json.load(sys.stdin).get("password") or "")')"
+PG_USER="${PGUSER:-postgres}"
+PG_DB="${PGDATABASE:-postgres}"
+PG_PASSWORD_VAL="${PGPASSWORD:-}"
+ENV_PROJECT_NAME=""
+ENV_PG_PORT=""
+if [[ -f "$ENV_FILE" ]] && [[ ! -L "$ENV_FILE" ]]; then
+  ENV_LINES="$("${PY_BIN}" "${LIB_PY}" read-env-pg --env-file "${ENV_FILE}")"
+  ENV_PROJECT_NAME="$(printf '%s\n' "${ENV_LINES}" | sed -n '1p')"
+  PG_USER="$(printf '%s\n' "${ENV_LINES}" | sed -n '2p')"
+  PG_DB="$(printf '%s\n' "${ENV_LINES}" | sed -n '3p')"
+  if [[ -z "${PG_PASSWORD_VAL}" ]]; then
+    PG_PASSWORD_VAL="$(printf '%s\n' "${ENV_LINES}" | sed -n '4p')"
+  fi
+  ENV_PG_PORT="$(printf '%s\n' "${ENV_LINES}" | sed -n '5p')"
+  if [[ "$PG_PORT_EXPLICIT" -eq 0 ]] && [[ -n "$ENV_PG_PORT" ]]; then
+    PG_PORT="${ENV_PG_PORT}"
   fi
 fi
+PG_USER="${PG_USER:-postgres}"
+PG_DB="${PG_DB:-postgres}"
 
 if [[ -z "$PG_CONTAINER" ]]; then
-  if [[ -z "$PROJECT_NAME" ]] && [[ -f "$ENV_FILE" ]]; then
-    PROJECT_NAME="$("${PY_BIN}" - "$ENV_FILE" <<'PY'
-import re, sys
-for raw in open(sys.argv[1], encoding="utf-8"):
-    line = raw.strip()
-    if not line or line.startswith("#"):
-        continue
-    m = re.match(r"^(?:export\s+)?COMPOSE_PROJECT_NAME\s*=\s*(.+)$", line)
-    if m:
-        val = m.group(1).strip().strip('"').strip("'")
-        if val:
-            print(val)
-            break
-PY
-)"
+  if [[ -z "$PROJECT_NAME" ]] && [[ -n "$ENV_PROJECT_NAME" ]]; then
+    PROJECT_NAME="${ENV_PROJECT_NAME}"
   fi
   if [[ -n "$PROJECT_NAME" ]]; then
-    PG_CONTAINER="$(docker ps --filter "label=com.docker.compose.project=${PROJECT_NAME}" --filter "label=com.docker.compose.service=postgres" --format '{{.Names}}' | head -n 1 || true)"
-  fi
-  if [[ -z "$PG_CONTAINER" ]]; then
-    PG_CONTAINER="$(docker ps --filter "label=com.docker.compose.service=postgres" --format '{{.Names}}' | head -n 1 || true)"
-  fi
-  if [[ -z "$PG_CONTAINER" ]]; then
-    echo "$(date '+%F %T') fail could not locate a running postgres container; pass --pg-container <name>" >&2
-    exit 1
+    # Strictly scope to the named Compose project; never fall back to another project's postgres.
+    MATCHED_RAW="$(docker ps --filter "label=com.docker.compose.project=${PROJECT_NAME}" --filter "label=com.docker.compose.service=postgres" --format '{{.Names}}' || true)"
+    MATCHED_COUNT="$(printf '%s\n' "${MATCHED_RAW}" | sed '/^$/d' | wc -l | tr -d ' ')"
+    if [[ "${MATCHED_COUNT}" -ne 1 ]]; then
+      echo "$(date '+%F %T') fail compose project '${PROJECT_NAME}' matched ${MATCHED_COUNT} running postgres containers (expected 1); pass --pg-container <name>" >&2
+      exit 1
+    fi
+    PG_CONTAINER="$(printf '%s\n' "${MATCHED_RAW}" | sed '/^$/d' | head -n 1)"
+  else
+    MATCHED_RAW="$(docker ps --filter "label=com.docker.compose.service=postgres" --format '{{.Names}}' || true)"
+    MATCHED_COUNT="$(printf '%s\n' "${MATCHED_RAW}" | sed '/^$/d' | wc -l | tr -d ' ')"
+    if [[ "${MATCHED_COUNT}" -ne 1 ]]; then
+      echo "$(date '+%F %T') fail found ${MATCHED_COUNT} running postgres containers (expected 1); pass --project-name <project> or --pg-container <name>" >&2
+      exit 1
+    fi
+    PG_CONTAINER="$(printf '%s\n' "${MATCHED_RAW}" | sed '/^$/d' | head -n 1)"
   fi
 fi
 
@@ -244,6 +252,7 @@ CMD=(
   --pg-port "${PG_PORT}"
   --pg-user "${PG_USER}"
   --pg-db "${PG_DB}"
+  --output-format summary
 )
 if [[ -n "$PG_BIN_DIR" ]]; then
   CMD+=(--pg-bin-dir "${PG_BIN_DIR}")
@@ -253,19 +262,17 @@ if [[ -n "$DOCKER_IMAGE" ]]; then
 fi
 
 set +e
-JSON_OUT="$(PGPASSWORD="${PG_PASSWORD_VAL}" "${CMD[@]}" 2>"${ERR_TMP}")"
+SUMMARY_OUT="$(PGPASSWORD="${PG_PASSWORD_VAL}" "${CMD[@]}" 2>"${ERR_TMP}")"
 RC=$?
 set -e
 
-if [[ "${RC}" -ne 0 ]] || [[ -z "${JSON_OUT}" ]]; then
+if [[ "${RC}" -ne 0 ]] || [[ -z "${SUMMARY_OUT}" ]]; then
   ERR_LINE="$(tail -n 1 "${ERR_TMP}" 2>/dev/null | tr '\n' ' ' || true)"
   echo "$(date '+%F %T') fail rc=${RC} mode=${MODE} tag=${TAG} ${ERR_LINE}"
-  exit "${RC:-1}"
+  if [[ "${RC}" -ne 0 ]]; then
+    exit "${RC}"
+  fi
+  exit 1
 fi
 
-SUMMARY_LINE="$(printf '%s' "${JSON_OUT}" | "${PY_BIN}" -c '
-import json, sys
-d = json.load(sys.stdin)
-print(f"{d[\"human_size\"]} {d[\"backup_path\"]} id={d[\"backup_id\"]} kind={d[\"kind\"]} tag={d[\"tag\"]} verified={str(bool(d[\"verified\"])).lower()}")
-')"
-echo "$(date '+%F %T') ok  ${SUMMARY_LINE}"
+printf '%s\n' "${SUMMARY_OUT}"

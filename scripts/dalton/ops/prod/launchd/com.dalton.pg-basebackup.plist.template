@@ -31,6 +31,8 @@
         <string>/Volumes/EveSSD/Dalton/backups</string>
         <key>DALTON_PG_BASE_BACKUP_DIR</key>
         <string>/Volumes/EveSSD/Dalton/backups/pg-base</string>
+        <key>DALTON_PG_BASE_RESTORE_DIR</key>
+        <string>/Volumes/EveSSD/Dalton/backups/pg-restore</string>
         <key>DALTON_PG_BASE_RETAIN_WEEKS</key>
         <string>4</string>
         <key>DALTON_PG_BASE_MIN_FREE_GB</key>

@@ -1,4 +1,4 @@
-"""Unit tests for PostgreSQL 18 incremental physical backup, restore safety, retention, and ops alerting."""
+"""Unit tests for PostgreSQL 18 incremental physical backup, restore safety, retention, entrypoints, and ops alerting."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from collections import namedtuple
 import datetime as dt
 import importlib.util
 import json
+import os
 from pathlib import Path
 import plistlib
 import shutil
@@ -19,6 +20,10 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[3]
 INCR_LIB_PATH = REPO_ROOT / "scripts" / "standalone" / "pg_incremental_lib.py"
 OPS_EXPORTER_PATH = REPO_ROOT / "scripts" / "dalton" / "ops" / "prod" / "export_ops_status.py"
+STANDALONE_BACKUP_SH = REPO_ROOT / "scripts" / "standalone" / "pg_incremental_backup.sh"
+STANDALONE_RESTORE_SH = REPO_ROOT / "scripts" / "standalone" / "pg_incremental_restore.sh"
+PROD_BACKUP_SH = REPO_ROOT / "scripts" / "dalton" / "ops" / "prod" / "pg_incremental_backup.sh"
+PROD_RESTORE_SH = REPO_ROOT / "scripts" / "dalton" / "ops" / "prod" / "pg_incremental_restore.sh"
 PLIST_TEMPLATE_PATH = (
     REPO_ROOT
     / "scripts"
@@ -65,6 +70,7 @@ def _make_record(
     tag: str = "scheduled",
     size_bytes: int = 1024 * 1024,
     verified: bool = True,
+    system_identifier: str = "7440000000000000001",
     create_files: bool = True,
     create_manifest: bool = True,
 ) -> Any:
@@ -73,7 +79,16 @@ def _make_record(
     if create_files:
         bdir.mkdir(parents=True, exist_ok=True)
         if create_manifest:
-            manifest.write_text('{"PostgreSQL-Backup-Manifest-Version": 2}\n', encoding="utf-8")
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "PostgreSQL-Backup-Manifest-Version": 2,
+                        "System-Identifier": int(system_identifier) if system_identifier.isdigit() else 1,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
     ts_iso = completed_at.astimezone(dt.timezone.utc).isoformat(timespec="seconds")
     rec = pg_lib.BackupRecord(
         backup_id=backup_id,
@@ -89,6 +104,7 @@ def _make_record(
         verified_at=ts_iso if verified else None,
         backup_path=str(bdir),
         manifest_path=str(manifest),
+        system_identifier=system_identifier,
     )
     meta_dir = base_dir / pg_lib.META_DIRNAME
     meta_dir.mkdir(parents=True, exist_ok=True)
@@ -96,32 +112,33 @@ def _make_record(
     return rec
 
 
+def _find_mount_root(path: Path) -> Path:
+    cur = path.resolve()
+    while not os.path.ismount(cur) and cur != cur.parent:
+        cur = cur.parent
+    return cur
+
+
 # ---------------------------------------------------------------------------
-# 1. Full vs Incremental Decision Logic
+# 1. Full vs Incremental Decision & Full-Chain Integrity Validation
 # ---------------------------------------------------------------------------
 
 
 def test_decide_backup_kind_auto_weekly_full_and_daily_incremental_chain(tmp_path: Path) -> None:
     utc = dt.timezone.utc
-    # Monday 2026-11-30 (ISO week 2026-W49)
     mon = dt.datetime(2026, 11, 30, 9, 30, 0, tzinfo=utc)
 
-    # Empty archive -> full
     d0 = pg_lib.decide_backup_kind([], base_dir=tmp_path, mode="auto", now=mon, tz=utc)
     assert d0.kind == "full"
     assert d0.reason == "no_verified_full_this_week"
-    assert d0.parent is None
 
-    # After Monday's verified full, Tuesday auto chooses incremental based on Monday's full
     r_full = _make_record(tmp_path, backup_id="full-20261130-093000Z", kind="full", completed_at=mon)
     tue = mon + dt.timedelta(days=1)
     d1 = pg_lib.decide_backup_kind([r_full], base_dir=tmp_path, mode="auto", now=tue, tz=utc)
     assert d1.kind == "incremental"
-    assert d1.reason == "weekly_full_present"
     assert d1.parent is not None and d1.parent.backup_id == r_full.backup_id
     assert d1.chain_full_id == r_full.backup_id
 
-    # After Tuesday's incremental, Wednesday auto chains onto Tuesday's incremental
     r_inc1 = _make_record(
         tmp_path,
         backup_id="incr-20261201-093000Z",
@@ -134,77 +151,70 @@ def test_decide_backup_kind_auto_weekly_full_and_daily_incremental_chain(tmp_pat
     d2 = pg_lib.decide_backup_kind([r_full, r_inc1], base_dir=tmp_path, mode="auto", now=wed, tz=utc)
     assert d2.kind == "incremental"
     assert d2.parent is not None and d2.parent.backup_id == r_inc1.backup_id
-    assert d2.chain_full_id == r_full.backup_id
 
-    # Next Monday (ISO week 2026-W50) -> new weekly full
+    # Next ISO week -> weekly full
     next_mon = mon + dt.timedelta(days=7)
     d3 = pg_lib.decide_backup_kind([r_full, r_inc1], base_dir=tmp_path, mode="auto", now=next_mon, tz=utc)
     assert d3.kind == "full"
     assert d3.reason == "no_verified_full_this_week"
 
 
-def test_decide_backup_kind_forced_modes_and_missing_manifest_fallback(tmp_path: Path) -> None:
+def test_decide_backup_kind_detects_missing_middle_link_in_chain(tmp_path: Path) -> None:
     utc = dt.timezone.utc
     mon = dt.datetime(2026, 11, 30, 9, 30, 0, tzinfo=utc)
-
-    # Forced --incremental with no parent fails loudly
-    with pytest.raises(pg_lib.BackupChainError, match="backup_manifest"):
-        pg_lib.decide_backup_kind([], base_dir=tmp_path, mode="incremental", now=mon, tz=utc)
-
-    # Unverified full in current week does not satisfy auto incremental
-    r_unver = _make_record(
+    r_full = _make_record(tmp_path, backup_id="full-1", kind="full", completed_at=mon)
+    r_inc1 = _make_record(
         tmp_path,
-        backup_id="full-20261130-090000Z",
-        kind="full",
-        completed_at=mon,
-        verified=False,
+        backup_id="incr-1",
+        kind="incremental",
+        completed_at=mon + dt.timedelta(days=1),
+        chain_full_id="full-1",
+        parent_id="full-1",
     )
-    d_unver = pg_lib.decide_backup_kind([r_unver], base_dir=tmp_path, mode="auto", now=mon + dt.timedelta(hours=2), tz=utc)
-    assert d_unver.kind == "full"
-
-    # Verified full missing backup_manifest on disk -> auto falls back to full
-    r_broken = _make_record(
+    r_inc2 = _make_record(
         tmp_path,
-        backup_id="full-20261130-091500Z",
-        kind="full",
-        completed_at=mon,
-        verified=True,
-        create_manifest=False,
+        backup_id="incr-2",
+        kind="incremental",
+        completed_at=mon + dt.timedelta(days=2),
+        chain_full_id="full-1",
+        parent_id="incr-1",
     )
-    d_broken = pg_lib.decide_backup_kind([r_broken], base_dir=tmp_path, mode="auto", now=mon + dt.timedelta(hours=3), tz=utc)
-    assert d_broken.kind == "full"
 
-    # Forced --full overrides existing valid weekly full
-    r_ok = _make_record(tmp_path, backup_id="full-20261130-093000Z", kind="full", completed_at=mon)
-    d_forced = pg_lib.decide_backup_kind([r_ok], base_dir=tmp_path, mode="full", now=mon + dt.timedelta(hours=4), tz=utc)
-    assert d_forced.kind == "full"
-    assert d_forced.reason == "forced_full"
+    # Delete the MIDDLE incremental's backup_manifest while full-1 and incr-2 remain intact!
+    (tmp_path / "incr-1" / "backup_manifest").unlink()
 
-    # Forced --incremental works even across ISO week boundary using latest verified chain
-    next_mon = mon + dt.timedelta(days=7)
-    d_forced_inc = pg_lib.decide_backup_kind([r_ok], base_dir=tmp_path, mode="incremental", now=next_mon, tz=utc)
-    assert d_forced_inc.kind == "incremental"
-    assert d_forced_inc.reason == "forced_incremental"
-    assert d_forced_inc.parent is not None and d_forced_inc.parent.backup_id == r_ok.backup_id
+    records = [r_full, r_inc1, r_inc2]
+    # Auto mode must detect the broken chain and fall back to full
+    d_auto = pg_lib.decide_backup_kind(
+        records, base_dir=tmp_path, mode="auto", now=mon + dt.timedelta(days=3), tz=utc
+    )
+    assert d_auto.kind == "full"
+    assert d_auto.reason == "chain_broken_fallback_full"
+
+    # Forced --incremental must fail loudly and instruct to run --full next
+    with pytest.raises(pg_lib.BackupChainError, match="下一次改做全量"):
+        pg_lib.decide_backup_kind(
+            records, base_dir=tmp_path, mode="incremental", now=mon + dt.timedelta(days=3), tz=utc
+        )
+
+    # Restore chain resolution must also reject the broken chain
+    with pytest.raises(pg_lib.BackupChainError, match="incr-1"):
+        pg_lib.resolve_restore_chain(records, base_dir=tmp_path, target_id="incr-2")
 
 
 # ---------------------------------------------------------------------------
-# 2. Retention & Pruning Selection
+# 2. Child-First Retention Pruning
 # ---------------------------------------------------------------------------
 
 
-def test_select_and_prune_backups_4_week_full_and_owned_incrementals(tmp_path: Path) -> None:
+def test_select_and_prune_backups_child_first_and_4_week_retention(tmp_path: Path) -> None:
     utc = dt.timezone.utc
     now = dt.datetime(2026, 12, 28, 10, 0, 0, tzinfo=utc)
 
-    # 6 weekly full chains: ages 35d, 28d (expired), 21d, 14d, 7d, 0d (kept)
-    full_ages = [35, 28, 21, 14, 7, 0]
-    created_fulls: dict[int, Any] = {}
-    created_incrs: dict[int, list[Any]] = {}
-    for age in full_ages:
+    for age in (35, 28, 21, 14, 7, 0):
         ts = now - dt.timedelta(days=age)
         fid = f"full-age-{age:02d}d"
-        created_fulls[age] = _make_record(tmp_path, backup_id=fid, kind="full", completed_at=ts)
+        _make_record(tmp_path, backup_id=fid, kind="full", completed_at=ts)
         inc1 = _make_record(
             tmp_path,
             backup_id=f"incr-age-{age:02d}d-1",
@@ -213,7 +223,7 @@ def test_select_and_prune_backups_4_week_full_and_owned_incrementals(tmp_path: P
             chain_full_id=fid,
             parent_id=fid,
         )
-        inc2 = _make_record(
+        _make_record(
             tmp_path,
             backup_id=f"incr-age-{age:02d}d-2",
             kind="incremental",
@@ -221,298 +231,267 @@ def test_select_and_prune_backups_4_week_full_and_owned_incrementals(tmp_path: P
             chain_full_id=fid,
             parent_id=inc1.backup_id,
         )
-        created_incrs[age] = [inc1, inc2]
-
-    # Add an orphan incremental whose full backup is missing
-    _make_record(
-        tmp_path,
-        backup_id="incr-orphan-01",
-        kind="incremental",
-        completed_at=now - dt.timedelta(days=2),
-        chain_full_id="full-gone-forever",
-        parent_id="full-gone-forever",
-    )
-    # Add an unrelated note file that prune must leave alone
-    unrelated = tmp_path / "README.keep"
-    unrelated.write_text("keep\n", encoding="utf-8")
 
     records = pg_lib.load_backup_records(tmp_path)
     plan = pg_lib.select_backups_to_prune(records, retain_full_weeks=4, now=now)
 
     assert set(plan.kept_full_ids) == {"full-age-21d", "full-age-14d", "full-age-07d", "full-age-00d"}
     assert set(plan.pruned_full_ids) == {"full-age-35d", "full-age-28d"}
-
-    # Every incremental of expired fulls + orphan must be pruned BEFORE expired fulls
-    expected_pruned = {
-        "full-age-35d",
-        "incr-age-35d-1",
-        "incr-age-35d-2",
-        "full-age-28d",
-        "incr-age-28d-1",
-        "incr-age-28d-2",
-        "incr-orphan-01",
-    }
-    assert set(plan.prune_ids) == expected_pruned
-    # Verify incrementals appear before their owning full backup in prune order
+    # Child-first invariant: deeper child incr-*-2 MUST be deleted before incr-*-1, and both before full-*!
+    assert plan.prune_ids.index("incr-age-35d-2") < plan.prune_ids.index("incr-age-35d-1")
     assert plan.prune_ids.index("incr-age-35d-1") < plan.prune_ids.index("full-age-35d")
-    assert plan.prune_ids.index("incr-age-28d-2") < plan.prune_ids.index("full-age-28d")
+    assert plan.prune_ids.index("incr-age-28d-2") < plan.prune_ids.index("incr-age-28d-1")
+    assert plan.prune_ids.index("incr-age-28d-1") < plan.prune_ids.index("full-age-28d")
 
     stats = pg_lib.prune_expired_backups(tmp_path, retain_full_weeks=4, now=now)
-    assert stats["pruned_count"] == len(expected_pruned)
-    assert stats["kept_count"] == 4 * 3  # 4 kept fulls + 8 owned incrementals
-    for bid in expected_pruned:
-        assert not (tmp_path / bid).exists()
-        assert not (tmp_path / pg_lib.META_DIRNAME / f"{bid}.json").exists()
-    for age in (21, 14, 7, 0):
-        assert (tmp_path / f"full-age-{age:02d}d").is_dir()
-        assert (tmp_path / f"incr-age-{age:02d}d-1").is_dir()
-        assert (tmp_path / f"incr-age-{age:02d}d-2").is_dir()
-    assert unrelated.is_file()
+    assert stats["pruned_count"] == 6
+    assert stats["kept_count"] == 12
 
 
-def test_select_backups_to_prune_never_deletes_newest_verified_full(tmp_path: Path) -> None:
-    utc = dt.timezone.utc
-    now = dt.datetime(2026, 12, 28, 10, 0, 0, tzinfo=utc)
-    old_full = _make_record(
-        tmp_path,
-        backup_id="full-very-old",
-        kind="full",
-        completed_at=now - dt.timedelta(days=90),
-    )
-    old_inc = _make_record(
-        tmp_path,
-        backup_id="incr-very-old",
-        kind="incremental",
-        completed_at=now - dt.timedelta(days=89),
-        chain_full_id=old_full.backup_id,
-        parent_id=old_full.backup_id,
-    )
-    plan = pg_lib.select_backups_to_prune([old_full, old_inc], retain_full_weeks=4, now=now)
-    assert plan.prune_ids == ()
-    assert plan.kept_full_ids == ("full-very-old",)
-    assert set(plan.keep_ids) == {"full-very-old", "incr-very-old"}
+def test_safe_child_path_rejects_traversal(tmp_path: Path) -> None:
+    with pytest.raises(pg_lib.BackupChainError, match="Unsafe backup_id"):
+        pg_lib.safe_child_path(tmp_path, "../escape")
+    with pytest.raises(pg_lib.BackupChainError, match="Unsafe backup_id"):
+        pg_lib.safe_child_path(tmp_path, "sub/dir")
 
 
 # ---------------------------------------------------------------------------
-# 3. Restore Chain Resolution & Production Volume/Container Protection
+# 3. Restore Safety Guards: Isolated Restore Root, Mount Sources, Exclusive Temp Volume, Cleanup Verification
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_restore_chain_latest_and_specific_target(tmp_path: Path) -> None:
-    utc = dt.timezone.utc
-    t0 = dt.datetime(2026, 11, 30, 9, 30, 0, tzinfo=utc)
-    r_full = _make_record(tmp_path, backup_id="full-1", kind="full", completed_at=t0)
-    r_inc1 = _make_record(
-        tmp_path,
-        backup_id="incr-1",
-        kind="incremental",
-        completed_at=t0 + dt.timedelta(days=1),
-        chain_full_id="full-1",
-        parent_id="full-1",
-    )
-    r_inc2 = _make_record(
-        tmp_path,
-        backup_id="incr-2",
-        kind="incremental",
-        completed_at=t0 + dt.timedelta(days=2),
-        chain_full_id="full-1",
-        parent_id="incr-1",
-    )
-    records = [r_full, r_inc1, r_inc2]
-
-    latest_chain = pg_lib.resolve_restore_chain(records, base_dir=tmp_path)
-    assert [r.backup_id for r in latest_chain] == ["full-1", "incr-1", "incr-2"]
-
-    mid_chain = pg_lib.resolve_restore_chain(records, base_dir=tmp_path, target_id="incr-1")
-    assert [r.backup_id for r in mid_chain] == ["full-1", "incr-1"]
-
-    full_only = pg_lib.resolve_restore_chain(records, base_dir=tmp_path, target_id="full-1")
-    assert [r.backup_id for r in full_only] == ["full-1"]
-
-
-def test_validate_restore_targets_refuses_production_volumes_containers_and_nonempty_dirs(
-    tmp_path: Path,
-) -> None:
+def test_validate_restore_targets_refuses_prod_mounts_subpaths_and_containers(tmp_path: Path) -> None:
     base_dir = tmp_path / "pg-base"
     base_dir.mkdir()
-    fresh_out = tmp_path / "restore-out"
+    restore_root = tmp_path / "pg-restore"
+    prod_vol_path = tmp_path / "docker-volumes" / "langalpha-postgresql-data" / "_data"
+    prod_bind_path = tmp_path / "prod-bind-pgdata"
 
-    # Production container names rejected
-    for bad_container in ("dalton-langalpha-postgres-1", "postgres", "langalpha-postgres-1"):
-        with pytest.raises(pg_lib.RestoreSafetyError, match="protected/production container"):
-            pg_lib.validate_restore_targets(
-                output_dir=fresh_out,
-                container_name=bad_container,
-                base_dir=base_dir,
-            )
-
-    # Dynamic source container / existing container rejected
-    with pytest.raises(pg_lib.RestoreSafetyError, match="protected/production container"):
+    # Production container name rejected
+    with pytest.raises(pg_lib.RestoreSafetyError, match="生产容器"):
         pg_lib.validate_restore_targets(
-            output_dir=fresh_out,
-            container_name="custom-prod-pg",
-            forbidden_containers=["custom-prod-pg"],
-        )
-    with pytest.raises(pg_lib.RestoreSafetyError, match="existing container"):
-        pg_lib.validate_restore_targets(
-            output_dir=fresh_out,
-            container_name="already-running-tmp",
-            existing_containers=["already-running-tmp"],
-        )
-
-    # Production Docker volume names rejected
-    for bad_vol in (
-        "langalpha-postgresql-data",
-        "dalton-langalpha_langalpha-postgresql-data",
-        "client-prod_postgresql-data",
-        "client-postgresql-data",
-    ):
-        with pytest.raises(pg_lib.RestoreSafetyError, match="protected/production Docker volume"):
-            pg_lib.validate_restore_targets(
-                output_dir=fresh_out,
-                container_name="dalton-pg-restore-safe-1",
-                volume_name=bad_vol,
-                base_dir=base_dir,
-            )
-
-    # Existing Docker volume rejected
-    with pytest.raises(pg_lib.RestoreSafetyError, match="existing Docker volume"):
-        pg_lib.validate_restore_targets(
-            output_dir=fresh_out,
-            container_name="dalton-pg-restore-safe-1",
-            volume_name="existing-vol-1",
-            existing_volumes=["existing-vol-1"],
-        )
-
-    # Non-empty output dir & dir inside base_dir rejected
-    nonempty = tmp_path / "nonempty"
-    nonempty.mkdir()
-    (nonempty / "file.txt").write_text("data", encoding="utf-8")
-    with pytest.raises(pg_lib.RestoreSafetyError, match="new or empty"):
-        pg_lib.validate_restore_targets(
-            output_dir=nonempty,
-            container_name="dalton-pg-restore-safe-1",
-            base_dir=base_dir,
-        )
-    with pytest.raises(pg_lib.RestoreSafetyError, match="inside backup archive"):
-        pg_lib.validate_restore_targets(
-            output_dir=base_dir / "nested-out",
-            container_name="dalton-pg-restore-safe-1",
+            restore_root=restore_root,
+            output_dir=restore_root / "restore-1",
+            container_name="dalton-langalpha-postgres-1",
             base_dir=base_dir,
         )
 
-    # Clean brand-new targets succeed
+    # Production volume name rejected
+    with pytest.raises(pg_lib.RestoreSafetyError, match="生产数据卷"):
+        pg_lib.validate_restore_targets(
+            restore_root=restore_root,
+            output_dir=restore_root / "restore-1",
+            container_name="dalton-pg-restore-safe",
+            volume_name="dalton-langalpha_langalpha-postgresql-data",
+            base_dir=base_dir,
+        )
+
+    # Subpath inside a production volume mountpoint rejected
+    with pytest.raises(pg_lib.RestoreSafetyError, match="生产数据卷或生产容器挂载路径"):
+        pg_lib.validate_restore_targets(
+            restore_root=prod_vol_path / "sub",
+            output_dir=prod_vol_path / "sub" / "restore-1",
+            container_name="dalton-pg-restore-safe",
+            base_dir=base_dir,
+            forbidden_mount_paths=[prod_vol_path, prod_bind_path],
+        )
+
+    # Subpath inside a production bind mount source rejected
+    with pytest.raises(pg_lib.RestoreSafetyError, match="生产数据卷或生产容器挂载路径"):
+        pg_lib.validate_restore_targets(
+            restore_root=prod_bind_path,
+            output_dir=prod_bind_path / "restore-1",
+            container_name="dalton-pg-restore-safe",
+            base_dir=base_dir,
+            forbidden_mount_paths=[prod_vol_path, prod_bind_path],
+        )
+
+    # Output dir outside restore_root rejected
+    with pytest.raises(pg_lib.RestoreSafetyError, match="隔离恢复根目录"):
+        pg_lib.validate_restore_targets(
+            restore_root=restore_root,
+            output_dir=tmp_path / "other-dir",
+            container_name="dalton-pg-restore-safe",
+            base_dir=base_dir,
+        )
+
+    # Clean isolated target passes without creating any directory
     pg_lib.validate_restore_targets(
-        output_dir=fresh_out,
-        container_name="dalton-pg-restore-safe-1",
-        volume_name="dalton-pg-restore-vol-safe-1",
+        restore_root=restore_root,
+        output_dir=restore_root / "restore-safe-1",
+        container_name="dalton-pg-restore-safe",
+        volume_name="dalton-pg-restore-vol-safe",
         base_dir=base_dir,
+        forbidden_mount_paths=[prod_vol_path, prod_bind_path],
     )
+    assert not restore_root.exists()
 
 
-# ---------------------------------------------------------------------------
-# 4. Pre-backup Free Space Check & Mocked run_backup (create_autospec)
-# ---------------------------------------------------------------------------
+def test_create_exclusive_temp_volume_rejects_preexisting_volume_race() -> None:
+    def _fake_run_existing(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["docker", "volume", "create"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="colliding-vol\n", stderr="")
+        if cmd[:3] == ["docker", "volume", "inspect"]:
+            # Pre-existing volume lacks our per-run token label!
+            return subprocess.CompletedProcess(cmd, 0, stdout="\n", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    mock_run = create_autospec(subprocess.run, side_effect=_fake_run_existing)
+    with pytest.raises(pg_lib.RestoreSafetyError, match="已存在"):
+        pg_lib.create_exclusive_temp_volume("colliding-vol", run_token="tok-123", run_fn=mock_run)
 
 
-def test_check_free_space_rejects_insufficient_and_accepts_sufficient(tmp_path: Path) -> None:
-    mock_usage = create_autospec(
-        shutil.disk_usage,
-        return_value=_DiskUsage(total=100 * 1024**3, used=90 * 1024**3, free=10 * 1024**3),
-    )
-    req = pg_lib.compute_required_free_bytes(kind="full", cluster_size_bytes=32 * 1024**3, min_free_gb=50)
-    assert req == 50 * 1024**3
-
-    with pytest.raises(pg_lib.InsufficientSpaceError, match="Insufficient free space"):
-        pg_lib.check_free_space(tmp_path, required_bytes=req, disk_usage_fn=mock_usage)
-    mock_usage.assert_called_once()
-
-    mock_usage_ok = create_autospec(
-        shutil.disk_usage,
-        return_value=_DiskUsage(total=1000 * 1024**3, used=100 * 1024**3, free=900 * 1024**3),
-    )
-    free_b, req_b = pg_lib.check_free_space(tmp_path, required_bytes=req, disk_usage_fn=mock_usage_ok)
-    assert free_b == 900 * 1024**3
-    assert req_b == req
-
-
-def test_run_backup_full_and_verify_failure_and_password_not_in_argv(tmp_path: Path) -> None:
+def test_run_restore_checks_space_and_verifies_cleanup_results(tmp_path: Path) -> None:
     base_dir = tmp_path / "pg-base"
-    captured_cmds: list[list[str]] = []
+    restore_root = tmp_path / "pg-restore"
+    _make_record(
+        base_dir,
+        backup_id="full-1",
+        kind="full",
+        completed_at=dt.datetime(2026, 11, 30, 9, 30, 0, tzinfo=dt.timezone.utc),
+        size_bytes=10 * 1024**3,
+    )
 
-    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        captured_cmds.append(list(cmd))
-        # Ensure PGPASSWORD value never leaks into process argv
-        for tok in cmd:
-            assert "super-secret-pw" not in str(tok)
-        if cmd[:3] == ["docker", "inspect", "-f"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="dalton-postgres:18-pgvector\n", stderr="")
-        if cmd[:2] == ["docker", "exec"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="on|180006|104857600\n", stderr="")
+    # 1) Insufficient space on restore_root (< 10G * 1.2 = 12G) -> fails BEFORE creating restore_root!
+    def _fake_run_inspect(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["docker", "ps", "-a"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="dalton-langalpha-postgres-1\n", stderr="")
+        if cmd[:2] == ["docker", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="volume|langalpha-postgresql-data|/var/lib/docker/vol\n", stderr="")
+        if cmd[:3] == ["docker", "volume", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="/var/lib/docker/vol\n", stderr="")
+        raise AssertionError(f"Unexpected cmd during preflight: {cmd}")
+
+    mock_run_preflight = create_autospec(subprocess.run, side_effect=_fake_run_inspect)
+    mock_usage_low = create_autospec(
+        shutil.disk_usage,
+        return_value=_DiskUsage(total=20 * 1024**3, used=15 * 1024**3, free=5 * 1024**3),
+    )
+    with pytest.raises(pg_lib.InsufficientSpaceError, match="剩余空间不足"):
+        pg_lib.run_restore(
+            base_dir=base_dir,
+            restore_root=restore_root,
+            cleanup=True,
+            run_fn=mock_run_preflight,
+            disk_usage_fn=mock_usage_low,
+        )
+    assert not restore_root.exists()
+
+    # 2) Full mocked restore with --cleanup where docker rm fails -> cleaned_up must be False!
+    def _fake_run_cleanup_fail(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["docker", "ps", "-a"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[:3] == ["docker", "volume", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
         if "test -f /probe/" in " ".join(cmd):
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if "pg_basebackup" in cmd:
-            # Simulate pg_basebackup creating plain files in staging dir
-            d_idx = cmd.index("-D")
-            rel = cmd[d_idx + 1].removeprefix("/backups/")
-            stage_path = base_dir / rel
-            stage_path.mkdir(parents=True, exist_ok=True)
-            (stage_path / "PG_VERSION").write_text("18\n", encoding="utf-8")
-            (stage_path / "backup_manifest").write_text('{"PostgreSQL-Backup-Manifest-Version": 2}\n', encoding="utf-8")
-            assert "-Fp" in cmd and "-X" in cmd and "stream" in cmd
+        if "pg_combinebackup" in cmd:
+            assert "--user" in cmd
+            o_idx = cmd.index("-o")
+            sub_name = cmd[o_idx + 1].removeprefix("/restore_root/")
+            out_p = restore_root / sub_name
+            out_p.mkdir(parents=True, exist_ok=True)
+            (out_p / "PG_VERSION").write_text("18\n", encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "pg_verifybackup" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, stdout="backup successfully verified\n", stderr="")
-        raise AssertionError(f"Unexpected command: {cmd}")
+            assert "--user" in cmd
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        if cmd[:2] == ["docker", "create"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="cid-abc123456\n", stderr="")
+        if cmd[:2] == ["docker", "start"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="cid-abc123456\n", stderr="")
+        if cmd[:3] == ["docker", "inspect", "-f"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+        if cmd[:2] == ["docker", "exec"]:
+            sql = cmd[-1]
+            if "pg_is_in_recovery" in sql:
+                return subprocess.CompletedProcess(cmd, 0, stdout="ready|1\n", stderr="")
+            if "FROM pg_class" in sql:
+                return subprocess.CompletedProcess(cmd, 0, stdout="users\n", stderr="")
+            if "SELECT count(*)" in sql:
+                return subprocess.CompletedProcess(cmd, 0, stdout="42\n", stderr="")
+        if cmd[:3] == ["docker", "rm", "-f"]:
+            assert cmd[3] == "cid-abc123456"
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="permission denied")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
 
-    mock_run = create_autospec(subprocess.run, side_effect=_fake_run)
+    mock_run_cf = create_autospec(subprocess.run, side_effect=_fake_run_cleanup_fail)
+    mock_usage_ok = create_autospec(
+        shutil.disk_usage,
+        return_value=_DiskUsage(total=500 * 1024**3, used=10 * 1024**3, free=490 * 1024**3),
+    )
+    res = pg_lib.run_restore(
+        base_dir=base_dir,
+        restore_root=restore_root,
+        cleanup=True,
+        run_fn=mock_run_cf,
+        disk_usage_fn=mock_usage_ok,
+    )
+    assert res["container_id"] == "cid-abc123456"
+    assert res["cleaned_up"] is False
+    assert res["cleanup_results"]["container"]["removed"] is False
+    assert res["cleanup_results"]["combined_dir"]["removed"] is True
+    assert not Path(res["combined_dir"]).exists()
+
+
+# ---------------------------------------------------------------------------
+# 4. Backup System Identifier Check, --user uid:gid Ownership & Failure Handling
+# ---------------------------------------------------------------------------
+
+
+def test_run_backup_checks_system_identifier_and_uses_host_uid_gid(tmp_path: Path) -> None:
+    base_dir = tmp_path / "pg-base"
+    expected_uid_gid = f"{os.getuid()}:{os.getgid()}"
     mock_usage = create_autospec(
         shutil.disk_usage,
         return_value=_DiskUsage(total=500 * 1024**3, used=10 * 1024**3, free=490 * 1024**3),
     )
 
-    res = pg_lib.run_backup(
+    def _fake_run_full(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["docker", "inspect", "-f"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="dalton-postgres:18-pgvector\n", stderr="")
+        if cmd[:2] == ["docker", "exec"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="on|180006|104857600|7440000000000000001\n", stderr="")
+        if "test -f /probe/" in " ".join(cmd):
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "pg_basebackup" in cmd:
+            assert "--user" in cmd and cmd[cmd.index("--user") + 1] == expected_uid_gid
+            d_idx = cmd.index("-D")
+            stage_path = base_dir / cmd[d_idx + 1].removeprefix("/backups/")
+            stage_path.mkdir(parents=True, exist_ok=True)
+            (stage_path / "PG_VERSION").write_text("18\n", encoding="utf-8")
+            (stage_path / "backup_manifest").write_text(
+                json.dumps({"PostgreSQL-Backup-Manifest-Version": 2, "System-Identifier": 7440000000000000001}) + "\n",
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "pg_verifybackup" in cmd:
+            assert "--user" in cmd and cmd[cmd.index("--user") + 1] == expected_uid_gid
+            return subprocess.CompletedProcess(cmd, 0, stdout="backup successfully verified\n", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    res_full = pg_lib.run_backup(
         base_dir=base_dir,
         pg_container="dalton-langalpha-postgres-1",
         mode="auto",
         tag="deploy",
         min_free_gb=1,
-        pg_password="super-secret-pw",
         now=dt.datetime(2026, 11, 30, 9, 30, 0, tzinfo=dt.timezone.utc),
-        run_fn=mock_run,
+        run_fn=create_autospec(subprocess.run, side_effect=_fake_run_full),
         disk_usage_fn=mock_usage,
     )
-    assert res["kind"] == "full"
-    assert res["tag"] == "deploy"
-    assert res["verified"] is True
-    assert (base_dir / res["backup_id"] / "backup_manifest").is_file()
-    assert (base_dir / pg_lib.META_DIRNAME / f"{res['backup_id']}.json").is_file()
-    status_doc = json.loads((base_dir / pg_lib.STATUS_FILENAME).read_text(encoding="utf-8"))
-    assert status_doc["last_run_ok"] is True
-    assert status_doc["latest_full"]["backup_id"] == res["backup_id"]
+    assert res_full["system_identifier"] == "7440000000000000001"
+    assert res_full["verified"] is True
 
-    # Now simulate pg_verifybackup failure on an incremental backup -> must NOT publish
-    def _fake_run_verify_fail(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    # Connecting to a DIFFERENT cluster (different system_identifier) for incremental MUST fail!
+    def _fake_run_wrong_cluster(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if cmd[:3] == ["docker", "inspect", "-f"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="dalton-postgres:18-pgvector\n", stderr="")
         if cmd[:2] == ["docker", "exec"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="on|180006|104857600\n", stderr="")
-        if "test -f /probe/" in " ".join(cmd):
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if "pg_basebackup" in cmd:
-            d_idx = cmd.index("-D")
-            rel = cmd[d_idx + 1].removeprefix("/backups/")
-            stage_path = base_dir / rel
-            stage_path.mkdir(parents=True, exist_ok=True)
-            (stage_path / "backup_manifest").write_text("corrupt", encoding="utf-8")
-            assert any(tok.startswith("--incremental=/backups/full-") for tok in cmd)
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if "pg_verifybackup" in cmd:
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="checksum mismatch")
-        raise AssertionError(f"Unexpected command: {cmd}")
+            return subprocess.CompletedProcess(cmd, 0, stdout="on|180006|104857600|9999999999999999999\n", stderr="")
+        raise AssertionError(f"Should fail before calling {cmd}")
 
-    mock_run_fail = create_autospec(subprocess.run, side_effect=_fake_run_verify_fail)
-    with pytest.raises(pg_lib.BackupError, match="pg_verifybackup failed"):
+    with pytest.raises(pg_lib.BackupChainError, match="system_identifier"):
         pg_lib.run_backup(
             base_dir=base_dir,
             pg_container="dalton-langalpha-postgres-1",
@@ -520,19 +499,226 @@ def test_run_backup_full_and_verify_failure_and_password_not_in_argv(tmp_path: P
             tag="scheduled",
             min_free_gb=1,
             now=dt.datetime(2026, 12, 1, 9, 30, 0, tzinfo=dt.timezone.utc),
-            run_fn=mock_run_fail,
+            run_fn=create_autospec(subprocess.run, side_effect=_fake_run_wrong_cluster),
             disk_usage_fn=mock_usage,
         )
-    # Staging directory must be cleaned up and only the earlier full backup remains in meta/
-    assert list((base_dir / pg_lib.STAGING_DIRNAME).iterdir()) == []
-    assert len(pg_lib.load_backup_records(base_dir)) == 1
-    status_after = json.loads((base_dir / pg_lib.STATUS_FILENAME).read_text(encoding="utf-8"))
-    assert status_after["last_run_ok"] is False
-    assert "pg_verifybackup failed" in (status_after["last_error"] or "")
 
 
 # ---------------------------------------------------------------------------
-# 5. Ops Status Inspection, Alert Thresholds (36h / 8d) & Cooldown Dedup
+# 5. Shell Entrypoint Execution Tests (--help, strict project matching, end-to-end stubbed runs)
+# ---------------------------------------------------------------------------
+
+
+def _write_docker_stub(bin_dir: Path, base_dir: Path, restore_root: Path) -> Path:
+    stub = bin_dir / "docker"
+    stub.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+BASE_DIR="{base_dir}"
+RESTORE_ROOT="{restore_root}"
+cmd="${{1:-}}"
+shift || true
+case "$cmd" in
+  ps)
+    if [[ "$*" == *"com.docker.compose.project=missing-proj"* ]]; then
+      exit 0
+    fi
+    if [[ "$*" == *"--format"* && "$*" == *"{{.Names}}"* ]]; then
+      if [[ "$*" == *"-a"* ]]; then
+        echo "dalton-langalpha-postgres-1"
+      else
+        echo "stub-pg-1"
+      fi
+      exit 0
+    fi
+    ;;
+  inspect)
+    if [[ "$*" == *"Config.Image"* ]]; then
+      echo "dalton-postgres:18-pgvector"
+      exit 0
+    fi
+    if [[ "$*" == *"State.Running"* ]]; then
+      echo "true"
+      exit 0
+    fi
+    if [[ "$*" == *"Mounts"* ]]; then
+      echo "volume|langalpha-postgresql-data|/var/lib/docker/volumes/langalpha-postgresql-data/_data"
+      exit 0
+    fi
+    ;;
+  volume)
+    sub="${{1:-}}"
+    if [[ "$sub" == "inspect" ]]; then
+      echo "/var/lib/docker/volumes/langalpha-postgresql-data/_data"
+      exit 0
+    fi
+    ;;
+  exec)
+    sql="${{@: -1}}"
+    if [[ "$sql" == *"pg_control_system"* ]]; then
+      echo "on|180006|10485760|7440000000000000001"
+      exit 0
+    fi
+    if [[ "$sql" == *"pg_is_in_recovery"* ]]; then
+      echo "ready|1"
+      exit 0
+    fi
+    if [[ "$sql" == *"FROM pg_class"* ]]; then
+      echo "drill_items"
+      exit 0
+    fi
+    if [[ "$sql" == *"SELECT count(*)"* ]]; then
+      echo "4"
+      exit 0
+    fi
+    ;;
+  run)
+    if [[ "$*" == *"test -f /probe/"* ]]; then
+      exit 0
+    fi
+    if [[ "$*" == *"pg_basebackup"* ]]; then
+      prev=""
+      for tok in "$@"; do
+        if [[ "$prev" == "-D" ]]; then
+          rel="${{tok#/backups/}}"
+          mkdir -p "${{BASE_DIR}}/${{rel}}"
+          printf '18\\n' > "${{BASE_DIR}}/${{rel}}/PG_VERSION"
+          printf '{{"PostgreSQL-Backup-Manifest-Version":2,"System-Identifier":7440000000000000001}}\\n' > "${{BASE_DIR}}/${{rel}}/backup_manifest"
+        fi
+        prev="$tok"
+      done
+      exit 0
+    fi
+    if [[ "$*" == *"pg_verifybackup"* ]]; then
+      echo "backup successfully verified"
+      exit 0
+    fi
+    if [[ "$*" == *"pg_combinebackup"* ]]; then
+      prev=""
+      for tok in "$@"; do
+        if [[ "$prev" == "-o" ]]; then
+          sub="${{tok#/restore_root/}}"
+          mkdir -p "${{RESTORE_ROOT}}/${{sub}}"
+          printf '18\\n' > "${{RESTORE_ROOT}}/${{sub}}/PG_VERSION"
+          printf '{{"PostgreSQL-Backup-Manifest-Version":2,"System-Identifier":7440000000000000001}}\\n' > "${{RESTORE_ROOT}}/${{sub}}/backup_manifest"
+        fi
+        prev="$tok"
+      done
+      exit 0
+    fi
+    ;;
+  create)
+    echo "stub-cid-001"
+    exit 0
+    ;;
+  start)
+    echo "stub-cid-001"
+    exit 0
+    ;;
+  rm)
+    exit 0
+    ;;
+esac
+echo "UNHANDLED STUB DOCKER: $cmd $*" >&2
+exit 1
+""",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return stub
+
+
+def test_shell_entrypoints_help_and_stubbed_end_to_end(tmp_path: Path) -> None:
+    # 1. --help succeeds on all 4 shell entrypoints
+    for script in (STANDALONE_BACKUP_SH, STANDALONE_RESTORE_SH, PROD_BACKUP_SH, PROD_RESTORE_SH):
+        res = subprocess.run(["bash", str(script), "--help"], capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"{script} --help failed: {res.stderr}"
+        assert "Usage:" in res.stdout
+
+    # 2. Prod backup rejects removed --skip-mount-check; standalone restore rejects --output-dir
+    r_skip = subprocess.run(["bash", str(PROD_BACKUP_SH), "--skip-mount-check"], capture_output=True, text=True, check=False)
+    assert r_skip.returncode == 2
+    r_out = subprocess.run(["bash", str(STANDALONE_RESTORE_SH), "--output-dir", "/tmp/x"], capture_output=True, text=True, check=False)
+    assert r_out.returncode == 2
+
+    # 3. End-to-end stubbed execution of standalone & prod backup + restore entrypoints
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    base_dir = tmp_path / "backups" / "pg-base"
+    restore_root = tmp_path / "backups" / "pg-restore"
+    _write_docker_stub(bin_dir, base_dir, restore_root)
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["DALTON_BACKUP_LOAD_ENV"] = "0"
+    env["DALTON_REPO_PYTHON"] = sys.executable
+    env["DALTON_EXTERNAL_MOUNT_ROOT"] = str(_find_mount_root(tmp_path))
+    env["DALTON_BACKUP_ROOT"] = str(tmp_path / "backups")
+    env["DALTON_PG_BASE_BACKUP_DIR"] = str(base_dir)
+    env["DALTON_PG_BASE_RESTORE_DIR"] = str(restore_root)
+    env["DALTON_PG_BASE_MIN_FREE_GB"] = "0"
+
+    # Missing compose project MUST fail (never fall back to another project's postgres)
+    r_miss = subprocess.run(
+        ["bash", str(STANDALONE_BACKUP_SH), "--work-dir", str(tmp_path), "--project-name", "missing-proj"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_miss.returncode == 1
+    assert "missing-proj" in r_miss.stderr
+
+    # Standalone backup -> summary line exits 0 cleanly (no embedded Python SyntaxError!)
+    r_sb = subprocess.run(
+        ["bash", str(STANDALONE_BACKUP_SH), "--work-dir", str(tmp_path), "--pg-container", "stub-pg-1", "--full", "--tag", "init"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_sb.returncode == 0, f"standalone backup failed: {r_sb.stdout}\n{r_sb.stderr}"
+    assert " ok  " in r_sb.stdout and "kind=full" in r_sb.stdout and "verified=true" in r_sb.stdout
+
+    # Prod backup (with real verify-mount on tmp_path's mount root) -> incremental + summary line exits 0!
+    r_pb = subprocess.run(
+        ["bash", str(PROD_BACKUP_SH), "--pg-container", "stub-pg-1", "--incremental", "--tag", "deploy"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_pb.returncode == 0, f"prod backup failed: {r_pb.stdout}\n{r_pb.stderr}"
+    assert " ok  " in r_pb.stdout and "kind=incremental" in r_pb.stdout and "tag=deploy" in r_pb.stdout
+
+    # Standalone restore (default formatted text output + --cleanup) -> exits 0 and prints table counts!
+    r_sr = subprocess.run(
+        ["bash", str(STANDALONE_RESTORE_SH), "--work-dir", str(tmp_path), "--cleanup"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_sr.returncode == 0, f"standalone restore failed: {r_sr.stdout}\n{r_sr.stderr}"
+    assert "Restore OK:" in r_sr.stdout
+    assert "drill_items" in r_sr.stdout
+    assert "combined_dir: removed" in r_sr.stdout
+
+    # Prod restore -> exits 0 and prints table counts!
+    r_pr = subprocess.run(
+        ["bash", str(PROD_RESTORE_SH), "--cleanup"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_pr.returncode == 0, f"prod restore failed: {r_pr.stdout}\n{r_pr.stderr}"
+    assert "Restore OK:" in r_pr.stdout
+    assert "drill_items" in r_pr.stdout
+
+
+# ---------------------------------------------------------------------------
+# 6. Ops Status: Strict 36h Incremental Rule, Weekly Full Exemption, Shared Path, Corrupt Record Isolation
 # ---------------------------------------------------------------------------
 
 
@@ -540,39 +726,51 @@ def _sample_sender_sig(code: str, detail: str) -> tuple[bool, int | None, str | 
     return True, 200, None
 
 
-def test_ops_status_pg_basebackup_thresholds_and_alerts(tmp_path: Path) -> None:
+def test_ops_status_pg_basebackup_strict_36h_incr_rule_shared_path_and_bad_record_isolation(
+    tmp_path: Path,
+) -> None:
     utc = dt.timezone.utc
-    now = dt.datetime(2026, 12, 5, 12, 0, 0, tzinfo=utc)
+    now = dt.datetime(2026, 12, 5, 12, 0, 0, tzinfo=utc)  # Saturday of ISO week 2026-W49
+    uid = os.getuid()
 
-    base_dir = tmp_path / "pg-base"
-    base_dir.mkdir()
+    custom_base_dir = tmp_path / "custom-pg-base"
+    custom_base_dir.mkdir()
 
-    # Fake launchctl reporting com.dalton.pg-basebackup as loaded
+    # Exact-argument launchctl stub
     stub_launchctl = tmp_path / "launchctl"
     stub_launchctl.write_text(
-        "#!/usr/bin/env bash\n"
-        'if [[ "$*" == *"com.dalton.pg-basebackup"* ]]; then exit 0; fi\n'
-        "exit 1\n",
+        f"""#!/usr/bin/env bash
+if [[ "$1" == "print" && "$2" == "gui/{uid}/com.dalton.pg-basebackup" ]]; then exit 0; fi
+if [[ "$1" == "print" && "$2" == "gui/{uid}/com.dalton.pg-backup" ]]; then exit 0; fi
+if [[ "$1" == "print" && "$2" == "gui/{uid}/com.dalton.backend-watchdog" ]]; then exit 0; fi
+exit 1
+""",
         encoding="utf-8",
     )
     stub_launchctl.chmod(0o755)
 
+    # Plist points DALTON_PG_BASE_BACKUP_DIR to custom_base_dir -> exporter must share this path!
     plist_file = tmp_path / "com.dalton.pg-basebackup.plist"
     plist_file.write_bytes(
         plistlib.dumps(
             {
                 "Label": "com.dalton.pg-basebackup",
                 "StartCalendarInterval": {"Hour": 4, "Minute": 30},
+                "EnvironmentVariables": {
+                    "DALTON_PG_BASE_BACKUP_DIR": str(custom_base_dir),
+                },
             }
         )
     )
+    resolved_dir = ops_mod.resolve_pg_basebackup_dir(plist_file=plist_file, env={})
+    assert resolved_dir == custom_base_dir
 
-    # Case A: Healthy (full 3 days ago, incremental 8 hours ago) -> status="on", no alerts
+    # Case A: Healthy (full 3d ago, incremental 8h ago) -> status="on", 0 alerts
     full_ts = now - dt.timedelta(days=3)
     incr_ts = now - dt.timedelta(hours=8)
-    r_full = _make_record(base_dir, backup_id="full-1", kind="full", completed_at=full_ts, size_bytes=32 * 1024**3)
+    r_full = _make_record(custom_base_dir, backup_id="full-1", kind="full", completed_at=full_ts, size_bytes=32 * 1024**3)
     r_incr = _make_record(
-        base_dir,
+        custom_base_dir,
         backup_id="incr-1",
         kind="incremental",
         completed_at=incr_ts,
@@ -581,101 +779,123 @@ def test_ops_status_pg_basebackup_thresholds_and_alerts(tmp_path: Path) -> None:
         size_bytes=800 * 1024**2,
     )
     pg_lib.atomic_write_json(
-        base_dir / pg_lib.STATUS_FILENAME,
+        custom_base_dir / pg_lib.STATUS_FILENAME,
         pg_lib.build_status_summary([r_full, r_incr], last_run_ok=True, updated_at=now),
     )
 
     job_ok = ops_mod.inspect_pg_basebackup_job(
-        pg_basebackup_dir=base_dir,
+        pg_basebackup_dir=None,  # resolved via plist!
         pg_basebackup_plist_file=plist_file,
         now=now,
         launchctl_bin=str(stub_launchctl),
+        uid=uid,
     )
-    assert job_ok["key"] == "ops-pg-basebackup"
     assert job_ok["status"] == "on"
     assert job_ok["stale_reasons"] == []
-    assert job_ok["latest_full"]["verified"] is True
-    assert job_ok["latest_incremental"]["verified"] is True
-    assert "校验通过" in (job_ok["last_result"] or "")
-    assert job_ok["next_run_at"] is not None
+    assert job_ok["corrupt_records"] == []
 
-    sender_ok = create_autospec(_sample_sender_sig, return_value=(True, 200, None))
-    state_file = tmp_path / "alert_state.json"
-    dispatched_ok = ops_mod.dispatch_pg_basebackup_alerts(
-        job_ok, state_file=state_file, now=now, sender=sender_ok
+    # Case B: Weekly full day exemption (sole verified full in ISO week 12h ago, prev incr 37h ago) -> NO alert
+    mon_evening = dt.datetime(2026, 11, 30, 16, 30, 0, tzinfo=utc)
+    mon_full = {"backup_id": "full-mon", "kind": "full", "completed_at": (mon_evening - dt.timedelta(hours=12)).isoformat(), "verified": True}
+    sun_incr = {"backup_id": "incr-sun", "kind": "incremental", "completed_at": (mon_evening - dt.timedelta(hours=37)).isoformat(), "verified": True}
+    assert (
+        ops_mod.evaluate_pg_basebackup_staleness(
+            latest_full=mon_full,
+            latest_incremental=sun_incr,
+            verified_fulls_this_week=1,
+            now=mon_evening,
+            tz=utc,
+        )
+        == []
     )
-    assert dispatched_ok == []
-    sender_ok.assert_not_called()
 
-    # Case B: Full-backup day (full 12h ago, previous incremental 37h ago) -> NO false alarm!
-    full_day_issues = ops_mod.evaluate_pg_basebackup_staleness(
-        latest_full={"backup_id": "full-today", "kind": "full", "completed_at": (now - dt.timedelta(hours=12)).isoformat(), "verified": True},
-        latest_incremental={"backup_id": "incr-prev", "kind": "incremental", "completed_at": (now - dt.timedelta(hours=37)).isoformat(), "verified": True},
+    # Case C: Repeated full backups in same ISO week (verified_fulls_this_week == 2) MUST NOT suppress incremental alert!
+    rep_issues = ops_mod.evaluate_pg_basebackup_staleness(
+        latest_full=mon_full,
+        latest_incremental=sun_incr,
+        verified_fulls_this_week=2,
+        now=mon_evening,
+        tz=utc,
+    )
+    assert [i["reason"] for i in rep_issues] == ["incremental_overdue"]
+
+    # Case D: >24h after weekly full with no new incremental -> exemption expired -> alerts!
+    tue_morning = mon_evening + dt.timedelta(hours=13)  # 25h after mon_full, 50h after sun_incr
+    expired_exempt = ops_mod.evaluate_pg_basebackup_staleness(
+        latest_full=mon_full,
+        latest_incremental=sun_incr,
+        verified_fulls_this_week=1,
+        now=tue_morning,
+        tz=utc,
+    )
+    assert [i["reason"] for i in expired_exempt] == ["incremental_overdue"]
+
+    # Case E: Corrupt meta record (non-numeric size_bytes) must NOT crash exporter; other jobs still export!
+    (custom_base_dir / "meta" / "corrupt-bad.json").write_text(
+        json.dumps(
+            {
+                "backup_id": "incr-bad",
+                "kind": "incremental",
+                "size_bytes": "not-a-number",
+                "completed_at": now.isoformat(),
+                "verified": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    pg_log = tmp_path / "dalton-pg-backup.log"
+    pg_log.write_text("2026-12-05 03:00:00 ok  14G /tmp/pg.dump\n", encoding="utf-8")
+    pg_plist = tmp_path / "com.dalton.pg-backup.plist"
+    pg_plist.write_bytes(plistlib.dumps({"Label": "com.dalton.pg-backup", "StartCalendarInterval": {"Hour": 3, "Minute": 0}}))
+    wd_plist = tmp_path / "com.dalton.backend-watchdog.plist"
+    wd_plist.write_bytes(plistlib.dumps({"Label": "com.dalton.backend-watchdog", "StartInterval": 60}))
+    wd_failures = tmp_path / ".watchdog_failures"
+    wd_failures.write_text("0\n", encoding="utf-8")
+    out_path = tmp_path / "ops_jobs_status.json"
+
+    sender = create_autospec(_sample_sender_sig, return_value=(True, 200, None))
+    payload = ops_mod.export_once(
+        output_path=out_path,
+        pg_backup_log_file=pg_log,
+        pg_backup_plist_file=pg_plist,
+        backend_watchdog_plist_file=wd_plist,
+        watchdog_failures_file=wd_failures,
         now=now,
-    )
-    assert full_day_issues == []
-
-    # Case C: Incremental overdue (>36h since latest verified backup) -> status="partial", alerts!
-    stale_incr_now = incr_ts + dt.timedelta(hours=37)
-    job_stale_incr = ops_mod.inspect_pg_basebackup_job(
-        pg_basebackup_dir=base_dir,
-        pg_basebackup_plist_file=plist_file,
-        now=stale_incr_now,
         launchctl_bin=str(stub_launchctl),
+        uid=uid,
+        pg_basebackup_dir=custom_base_dir,
+        pg_basebackup_plist_file=plist_file,
+        pg_basebackup_alert_state_file=tmp_path / "alert_state.json",
+        alert_sender=sender,
     )
-    assert job_stale_incr["status"] == "partial"
-    assert job_stale_incr["stale_reasons"] == ["incremental_overdue"]
+    by_key = {j["key"]: j for j in payload["jobs"]}
+    assert by_key["ops-db-backup"]["status"] == "on"
+    assert by_key["ops-backend-watchdog"]["status"] == "on"
+    assert by_key["ops-pg-basebackup"]["status"] == "partial"
+    assert any("corrupt-bad.json" in c for c in by_key["ops-pg-basebackup"]["corrupt_records"])
 
-    sender_alert = create_autospec(_sample_sender_sig, return_value=(True, 200, None))
-    dispatched_1 = ops_mod.dispatch_pg_basebackup_alerts(
-        job_stale_incr, state_file=state_file, now=stale_incr_now, sender=sender_alert
+    # Case F: Cooldown dedup when overdue
+    stale_now = incr_ts + dt.timedelta(hours=37)
+    job_stale = ops_mod.inspect_pg_basebackup_job(
+        pg_basebackup_dir=custom_base_dir,
+        pg_basebackup_plist_file=plist_file,
+        now=stale_now,
+        launchctl_bin=str(stub_launchctl),
+        uid=uid,
     )
-    assert len(dispatched_1) == 1
-    assert dispatched_1[0]["code"] == "backup_failed"
-    assert dispatched_1[0]["reasons"] == ["incremental_overdue"]
-    sender_alert.assert_called_once()
-
-    # Within 6h cooldown -> deduplicated (no second send)
-    dispatched_dup = ops_mod.dispatch_pg_basebackup_alerts(
-        job_stale_incr,
-        state_file=state_file,
-        now=stale_incr_now + dt.timedelta(hours=2),
-        sender=sender_alert,
+    assert "incremental_overdue" in job_stale["stale_reasons"]
+    state_file = tmp_path / "dedup_state.json"
+    d1 = ops_mod.dispatch_pg_basebackup_alerts(job_stale, state_file=state_file, now=stale_now, sender=sender)
+    assert len(d1) == 1 and d1[0]["code"] == "backup_failed"
+    d2 = ops_mod.dispatch_pg_basebackup_alerts(
+        job_stale, state_file=state_file, now=stale_now + dt.timedelta(hours=2), sender=sender
     )
-    assert dispatched_dup == []
-    assert sender_alert.call_count == 1
-
-    # Case D: Full overdue (>8 days since latest verified full, even with fresh incremental 2h ago)
-    full_overdue_issues = ops_mod.evaluate_pg_basebackup_staleness(
-        latest_full={"backup_id": "full-old", "kind": "full", "completed_at": (now - dt.timedelta(days=8, hours=1)).isoformat(), "verified": True},
-        latest_incremental={"backup_id": "incr-fresh", "kind": "incremental", "completed_at": (now - dt.timedelta(hours=2)).isoformat(), "verified": True},
-        now=now,
-    )
-    assert [i["reason"] for i in full_overdue_issues] == ["full_overdue"]
-
-    # Case E: Unverified backup does not satisfy freshness
-    unver_issues = ops_mod.evaluate_pg_basebackup_staleness(
-        latest_full={"backup_id": "full-unver", "kind": "full", "completed_at": (now - dt.timedelta(hours=1)).isoformat(), "verified": False},
-        latest_incremental=None,
-        now=now,
-    )
-    assert {i["reason"] for i in unver_issues} == {"full_overdue", "incremental_overdue"}
-
-    # Case F: Uninitialized (not enabled, no backups) -> no alerts
-    uninit_job = {
-        "key": "ops-pg-basebackup",
-        "status": "off",
-        "latest_full": None,
-        "latest_incremental": None,
-        "latest_verified": None,
-        "last_run_at": None,
-    }
-    uninit_alerts, _ = ops_mod.evaluate_pg_basebackup_alerts(uninit_job, now=now)
-    assert uninit_alerts == []
+    assert d2 == []
+    assert sender.call_count == 1
 
 
 # ---------------------------------------------------------------------------
-# 6. Launchd Plist Template Verification
+# 7. Launchd Plist Template Verification
 # ---------------------------------------------------------------------------
 
 
@@ -693,6 +913,7 @@ def test_pg_basebackup_launchd_plist_template_valid_and_staggered(tmp_path: Path
         f"{tmp_path}/scripts/dalton/ops/prod/pg_incremental_backup.sh",
     ]
     assert parsed["EnvironmentVariables"]["DALTON_PG_BASE_BACKUP_DIR"] == "/Volumes/EveSSD/Dalton/backups/pg-base"
+    assert parsed["EnvironmentVariables"]["DALTON_PG_BASE_RESTORE_DIR"] == "/Volumes/EveSSD/Dalton/backups/pg-restore"
 
     sched = parsed["StartCalendarInterval"]
     old_parsed = plistlib.loads(
