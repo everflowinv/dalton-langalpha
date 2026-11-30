@@ -398,6 +398,59 @@ def test_prune_preserves_entire_chain_when_metadata_missing_or_corrupt(tmp_path:
     assert any("full-bad-root.json" in w for w in stats_b["warnings"])
 
 
+def test_prune_damaged_full_not_counted_toward_retention_quota(tmp_path: Path) -> None:
+    """Codex R5 high #1: when full-2 only has meta JSON (dir deleted or manifest tampered),
+    publishing full-3 MUST NOT cause full-1 (valid) to be pruned, because damaged full-2 does not
+    occupy one of the 2 retained full slots and emits a warning.
+    """
+    utc = dt.timezone.utc
+    now = dt.datetime(2026, 12, 28, 10, 0, 0, tzinfo=utc)
+
+    # 1. full-1 (valid) + incr-1, full-2 (meta only: dir deleted!), full-3 (valid)
+    dir_a = tmp_path / "missing_dir"
+    _make_record(dir_a, backup_id="full-1", kind="full", completed_at=now - dt.timedelta(days=14))
+    _make_record(
+        dir_a,
+        backup_id="incr-1",
+        kind="incremental",
+        completed_at=now - dt.timedelta(days=13),
+        chain_full_id="full-1",
+        parent_id="full-1",
+    )
+    _make_record(dir_a, backup_id="full-2", kind="full", completed_at=now - dt.timedelta(days=7))
+    shutil.rmtree(dir_a / "full-2")  # only meta/full-2.json remains!
+    _make_record(dir_a, backup_id="full-3", kind="full", completed_at=now)
+
+    stats_a = pg_lib.prune_expired_backups(dir_a, retain_full_count=2, now=now)
+    assert stats_a["pruned_ids"] == []
+    assert (dir_a / "full-1").is_dir()
+    assert (dir_a / "incr-1").is_dir()
+    assert (dir_a / "full-3").is_dir()
+    assert any("prune_damaged_full_not_counted:full-2" in w for w in stats_a["warnings"])
+
+    # Once a 3rd CURRENTLY VALID full (full-4) is published, full-1 can be pruned while keeping full-3 & full-4 (2 valid)
+    # and leaving damaged full-2 intact with warning for operator inspection.
+    _make_record(dir_a, backup_id="full-4", kind="full", completed_at=now + dt.timedelta(days=7))
+    stats_a2 = pg_lib.prune_expired_backups(dir_a, retain_full_count=2, now=now + dt.timedelta(days=7))
+    assert stats_a2["pruned_ids"] == ["incr-1", "full-1"]
+    assert (dir_a / "full-3").is_dir()
+    assert (dir_a / "full-4").is_dir()
+    assert (dir_a / pg_lib.META_DIRNAME / "full-2.json").is_file()
+    assert any("prune_damaged_full_not_counted:full-2" in w for w in stats_a2["warnings"])
+
+    # 2. Tampered backup_manifest SHA-256 on full-2 -> also does not occupy a valid slot!
+    dir_b = tmp_path / "tampered_manifest"
+    _make_record(dir_b, backup_id="full-1", kind="full", completed_at=now - dt.timedelta(days=14))
+    _make_record(dir_b, backup_id="full-2", kind="full", completed_at=now - dt.timedelta(days=7))
+    (dir_b / "full-2" / "backup_manifest").write_text('{"tampered": true}\n', encoding="utf-8")
+    _make_record(dir_b, backup_id="full-3", kind="full", completed_at=now)
+
+    stats_b = pg_lib.prune_expired_backups(dir_b, retain_full_count=2, now=now)
+    assert stats_b["pruned_ids"] == []
+    assert (dir_b / "full-1").is_dir()
+    assert any("prune_damaged_full_not_counted:full-2" in w for w in stats_b["warnings"])
+
+
 def test_safe_child_path_rejects_traversal(tmp_path: Path) -> None:
     with pytest.raises(pg_lib.BackupChainError, match="Unsafe backup_id"):
         pg_lib.safe_child_path(tmp_path, "../escape")
@@ -903,7 +956,10 @@ def test_run_restore_fail_closed_zero_writes_same_fs_and_verify_failure_cleanup(
             created_sub.append(sub)
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "pg_verifybackup" in cmd:
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="corrupt combined backup")
+            # Source backups (/backups/full-1) pass; combined output (/backups/restore-*) fails!
+            if cmd[-1].startswith("/backups/restore-"):
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="corrupt combined backup")
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
         raise AssertionError(f"Unexpected cmd: {cmd}")
 
     with pytest.raises(pg_lib.BackupError, match="pg_verifybackup failed"):
@@ -1177,7 +1233,7 @@ def test_run_restore_excludes_verified_tool_restore_container_and_protects_compo
 
 def test_run_backup_prunes_before_space_check_uses_1_2x_estimate_and_reports_manual_chains(tmp_path: Path) -> None:
     utc = dt.timezone.utc
-    now = dt.datetime(2026, 12, 28, 9, 30, 0, tzinfo=utc)
+    now = dt.datetime(2026, 11, 28, 9, 30, 0, tzinfo=utc)
     base_dir = tmp_path / "pg-base"
 
     # 1. Dynamic space estimation: full -> last full * 1.2, incremental -> last incremental * 1.2, fallback -> cluster * 1.2
@@ -1275,7 +1331,7 @@ def test_run_backup_prunes_before_space_check_uses_1_2x_estimate_and_reports_man
     # 3. Still insufficient space after pre-backup prune -> fails with required, available, and manually deletable old chain!
     always_low_usage = create_autospec(
         shutil.disk_usage,
-        return_value=_DiskUsage(total=500 * 1024**3, used=499 * 1024**3, free=100 * 1024**2),
+        return_value=_DiskUsage(total=500 * 1024**3, used=499 * 1024**3, free=10 * 1024**2),
     )
     with pytest.raises(pg_lib.InsufficientSpaceError) as exc_info:
         pg_lib.run_backup(
@@ -1292,9 +1348,180 @@ def test_run_backup_prunes_before_space_check_uses_1_2x_estimate_and_reports_man
     msg = str(exc_info.value)
     assert "现有可用" in msg
     assert "本次需要" in msg
-    assert "可手动删除的旧链" in msg
-    assert "full-3" in msg  # older of the 2 remaining chains is suggested; newest res['backup_id'] is NOT!
-    assert res["backup_id"] not in msg
+    assert "可手动删除的旧链：" in msg
+    manual_section = msg.split("可手动删除的旧链：", 1)[1]
+    assert "full-3" in manual_section  # older of the 2 remaining chains is suggested; newest res['backup_id'] is NOT!
+    assert res["backup_id"] not in manual_section
+
+    # 4. Codex R5 high #2: when an incremental directory has missing metadata (unattributed),
+    #    manual deletion hint MUST reuse the same protection check, report inability to confirm safe chains,
+    #    and MUST NOT list potentially needed parent chains (full-3 or res['backup_id'])!
+    orphan_incr_dir = base_dir / "incr-20261227-043000Z"
+    orphan_incr_dir.mkdir(parents=True, exist_ok=True)
+    (orphan_incr_dir / "backup_manifest").write_text('{"PostgreSQL-Backup-Manifest-Version": 2}\n', encoding="utf-8")
+
+    with pytest.raises(pg_lib.InsufficientSpaceError) as exc_ambig:
+        pg_lib.run_backup(
+            base_dir=base_dir,
+            pg_container="pg-1",
+            mode="full",
+            tag="no-space-orphan",
+            retain_full_count=2,
+            min_free_gb=0,
+            now=now + dt.timedelta(hours=2),
+            run_fn=create_autospec(subprocess.run, side_effect=_fake_docker_backup),
+            disk_usage_fn=always_low_usage,
+        )
+    ambig_msg = str(exc_ambig.value)
+    assert f"无法确认可以安全删除的链，请检查 {base_dir.resolve()}" in ambig_msg
+    assert "可手动删除的旧链" not in ambig_msg
+    assert pg_lib.describe_manual_deletable_chains(base_dir=base_dir) == ([], True)
+
+    # 5. Attributed corrupt leaf metadata on full-3 also excludes full-3 from manual deletion hints!
+    shutil.rmtree(orphan_incr_dir)
+    bad_leaf = _make_record(
+        base_dir,
+        backup_id="incr-3-bad",
+        kind="incremental",
+        completed_at=now - dt.timedelta(hours=12),
+        chain_full_id="full-3",
+        parent_id="full-3",
+    )
+    bad_payload = bad_leaf.to_dict()
+    bad_payload["verified"] = "not-a-bool"
+    (base_dir / pg_lib.META_DIRNAME / "incr-3-bad.json").write_text(json.dumps(bad_payload), encoding="utf-8")
+    chains, unsafe = pg_lib.describe_manual_deletable_chains(base_dir=base_dir)
+    assert chains == []
+    assert unsafe is True
+
+
+def test_run_restore_verifies_every_source_backup_before_combine_and_stops_on_corruption(tmp_path: Path) -> None:
+    """Codex R5 high #3: restore MUST run pg_verifybackup on EVERY source backup link in the chain
+    (full -> incr-1 -> incr-2) under the archive shared lock BEFORE creating restore_root or calling
+    pg_combinebackup, and stop immediately naming the corrupted link on failure.
+    """
+    utc = dt.timezone.utc
+    t0 = dt.datetime(2026, 11, 30, 9, 30, 0, tzinfo=utc)
+    base_dir = tmp_path / "pg-base"
+    _make_record(base_dir, backup_id="full-1", kind="full", completed_at=t0, size_bytes=1024 * 1024)
+    _make_record(
+        base_dir,
+        backup_id="incr-1",
+        kind="incremental",
+        completed_at=t0 + dt.timedelta(days=1),
+        chain_full_id="full-1",
+        parent_id="full-1",
+        size_bytes=256 * 1024,
+    )
+    _make_record(
+        base_dir,
+        backup_id="incr-2",
+        kind="incremental",
+        completed_at=t0 + dt.timedelta(days=2),
+        chain_full_id="full-1",
+        parent_id="incr-1",
+        size_bytes=256 * 1024,
+    )
+    mock_usage_ok = create_autospec(
+        shutil.disk_usage,
+        return_value=_DiskUsage(total=500 * 1024**3, used=10 * 1024**3, free=490 * 1024**3),
+    )
+
+    # Part A: Happy path verifies full-1, incr-1, incr-2 in order BEFORE pg_combinebackup,
+    #         then verifies the combined output AFTER pg_combinebackup.
+    restore_root_ok = tmp_path / "pg-restore-ok"
+    events: list[str] = []
+
+    def _sim_docker_track(cmd: list[str], *, fail_verify_target: str | None = None) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["docker", "ps", "-a"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="src-pg-1\n", stderr="")
+        if cmd[:2] == ["docker", "ps"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="src-pg-1|dalton-postgres:18-pgvector|postgres\n", stderr="")
+        if cmd[:3] == ["docker", "volume", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="proj_pgdata\n", stderr="")
+        if cmd[:3] == ["docker", "volume", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="/var/lib/docker/volumes/proj_pgdata/_data\n", stderr="")
+        if cmd[:3] == ["docker", "inspect", "-f"]:
+            fmt = cmd[3]
+            if "{{.State.Running}}" in fmt:
+                return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+            if "{{.Id}}|" in fmt:
+                return subprocess.CompletedProcess(cmd, 0, stdout="src-cid-1|\n", stderr="")
+            if "Mounts" in fmt:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="volume|proj_pgdata|/var/lib/docker/volumes/proj_pgdata/_data\n", stderr=""
+                )
+        if "test -f " in " ".join(cmd) and "/probe/" in " ".join(cmd):
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "pg_verifybackup" in cmd:
+            target_arg = cmd[-1]
+            events.append(f"verify:{target_arg}")
+            if fail_verify_target and target_arg == fail_verify_target:
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="", stderr="pg_verifybackup: error: checksum mismatch in file \"base/16384/12345\""
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="backup successfully verified\n", stderr="")
+        if "pg_combinebackup" in cmd:
+            events.append("combine")
+            o_idx = cmd.index("-o")
+            sub = restore_root_ok / cmd[o_idx + 1].removeprefix("/restore_root/")
+            sub.mkdir(parents=True, exist_ok=True)
+            (sub / "PG_VERSION").write_text("18\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[:2] == ["docker", "create"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="c" * 64 + "\n", stderr="")
+        if cmd[:2] == ["docker", "start"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="c" * 64 + "\n", stderr="")
+        if cmd[:2] == ["docker", "exec"]:
+            sql = cmd[-1]
+            if "pg_is_in_recovery" in sql:
+                return subprocess.CompletedProcess(cmd, 0, stdout="ready|1\n", stderr="")
+            if "FROM pg_class" in sql:
+                return subprocess.CompletedProcess(cmd, 0, stdout="users\n", stderr="")
+            if "SELECT count(*)" in sql:
+                return subprocess.CompletedProcess(cmd, 0, stdout="1\n", stderr="")
+        if cmd[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="c" * 64 + "\n", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    res = pg_lib.run_restore(
+        base_dir=base_dir,
+        restore_root=restore_root_ok,
+        target_id="incr-2",
+        source_pg_container="src-pg-1",
+        cleanup=True,
+        run_fn=create_autospec(subprocess.run, side_effect=lambda cmd, **kw: _sim_docker_track(cmd)),
+        disk_usage_fn=mock_usage_ok,
+    )
+    assert res["cleaned_up"] is True
+    assert events[:4] == [
+        "verify:/backups/full-1",
+        "verify:/backups/incr-1",
+        "verify:/backups/incr-2",
+        "combine",
+    ]
+    assert len(events) == 5 and events[4].startswith("verify:/backups/restore-incr-2-")
+
+    # Part B: Inject corrupted file in parent backup incr-1 -> pg_verifybackup fails on incr-1,
+    #         stops immediately naming incr-1, NEVER invokes pg_combinebackup, and creates ZERO dirs at restore_root!
+    restore_root_fail = tmp_path / "pg-restore-fail-never-created"
+    events.clear()
+    with pytest.raises(pg_lib.BackupChainError, match=r"源备份 incr-1 未通过 pg_verifybackup 完整校验"):
+        pg_lib.run_restore(
+            base_dir=base_dir,
+            restore_root=restore_root_fail,
+            target_id="incr-2",
+            source_pg_container="src-pg-1",
+            cleanup=True,
+            run_fn=create_autospec(
+                subprocess.run,
+                side_effect=lambda cmd, **kw: _sim_docker_track(cmd, fail_verify_target="/backups/incr-1"),
+            ),
+            disk_usage_fn=mock_usage_ok,
+        )
+    assert events == ["verify:/backups/full-1", "verify:/backups/incr-1"]
+    assert "combine" not in events
+    assert not restore_root_fail.exists()
 
 
 # ---------------------------------------------------------------------------

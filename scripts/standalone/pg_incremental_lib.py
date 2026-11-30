@@ -880,13 +880,20 @@ def select_backups_to_prune(
     now: dt.datetime | None = None,
     protected_ids: Sequence[str] = (),
     unattributed_issues: Sequence[str] = (),
+    base_dir: Path | None = None,
+    manifest_valid_fn: Callable[[BackupRecord], bool] | None = None,
 ) -> PrunePlan:
     """Select ONLY explicitly expired, dependency-closed complete chains (child-first order).
 
     Retention contract:
-    - Retain the newest ``retain_full_count`` verified full backups (default ``2``, approx. 2 weeks;
-      ``retain_full_weeks`` is accepted as a backward-compatible count alias when ``retain_full_count``
-      is omitted).
+    - Retain the newest ``retain_full_count`` **currently valid** full backups (default ``2``,
+      approx. 2 weeks; ``retain_full_weeks`` is accepted as a backward-compatible count alias when
+      ``retain_full_count`` is omitted).
+    - A full backup counts toward the retention quota ONLY when ``verified is True``, it has a
+      valid completion timestamp, AND (when ``base_dir`` or ``manifest_valid_fn`` is provided) its
+      on-disk directory and ``backup_manifest`` currently exist with a matching SHA-256 digest.
+      Damaged full backups do NOT consume a retention slot, are NOT automatically deleted, emit a
+      warning, and never trigger deleting an older valid chain.
     - Every incremental backup is retained until its owning full backup is pruned.
     - When ANY incremental or unknown-kind backup has missing/corrupt metadata whose owning chain
       cannot be determined (``unattributed_issues`` non-empty), pruning pauses completely and emits
@@ -895,8 +902,8 @@ def select_backups_to_prune(
       in ``protected_ids``), the entire chain (all parent incrementals and its root full) is kept
       with a warning.
     - A chain (owning full + all its incrementals) is pruned ONLY when:
-      1. The owning full is verified, has a valid completion timestamp, falls outside the newest
-         ``retain_full_count`` verified fulls, and is not in the protected chains/IDs;
+      1. The owning full is currently valid, falls outside the newest ``retain_full_count``
+         currently valid fulls, and is not in the protected chains/IDs;
       2. Every incremental referencing that ``chain_full_id`` has a valid completion timestamp,
          is unprotected, and traces cleanly via ``parent_id`` back to the owning full;
       3. No record outside that chain references any node in that chain via ``parent_id``.
@@ -965,8 +972,30 @@ def select_backups_to_prune(
                 protected_chains.add(rec.chain_full_id)
                 protected_chains.add(parent.chain_full_id)
 
-    verified_fulls = [r for r in full_records if r.verified is True]
-    retained_verified_full_ids = {r.backup_id for r in verified_fulls[-keep_fulls:]}
+    def _has_live_manifest(rec: BackupRecord) -> bool:
+        if manifest_valid_fn is not None:
+            return bool(manifest_valid_fn(rec))
+        if base_dir is not None:
+            return record_has_valid_manifest(base_dir, rec)
+        return True
+
+    # Only full backups whose directory & manifest are CURRENTLY valid count toward the retention quota.
+    valid_fulls: list[BackupRecord] = []
+    damaged_full_ids: set[str] = set()
+    warnings: list[str] = []
+    for rec in full_records:
+        if rec.verified is not True:
+            continue
+        if parse_iso_utc(rec.completed_at or rec.created_at) is None:
+            continue
+        if not _has_live_manifest(rec):
+            damaged_full_ids.add(rec.backup_id)
+            protected_chains.add(rec.backup_id)
+            warnings.append(f"prune_damaged_full_not_counted:{rec.backup_id}")
+            continue
+        valid_fulls.append(rec)
+
+    retained_valid_full_ids = {r.backup_id for r in valid_fulls[-keep_fulls:]}
 
     incrs_by_full: dict[str, list[BackupRecord]] = {}
     for rec in records:
@@ -975,11 +1004,13 @@ def select_backups_to_prune(
 
     kept_full_ids: set[str] = set()
     pruned_full_ids: list[str] = []
-    warnings: list[str] = []
 
     for rec in full_records:
         ts = parse_iso_utc(rec.completed_at or rec.created_at)
-        if rec.backup_id in retained_verified_full_ids:
+        if rec.backup_id in retained_valid_full_ids:
+            kept_full_ids.add(rec.backup_id)
+            continue
+        if rec.backup_id in damaged_full_ids:
             kept_full_ids.add(rec.backup_id)
             continue
         if rec.verified is not True:
@@ -995,7 +1026,7 @@ def select_backups_to_prune(
             warnings.append(f"prune_skipped_unparseable_timestamp:{rec.backup_id}")
             continue
 
-        # Owning full is explicitly expired (outside the newest keep_fulls verified fulls);
+        # Owning full is explicitly expired (outside the newest keep_fulls currently valid fulls);
         # confirm every member of its chain is unprotected and traces cleanly back to this full.
         members = incrs_by_full.get(rec.backup_id, [])
         chain_closed = True
@@ -1087,6 +1118,7 @@ def prune_expired_backups(
         now=now,
         protected_ids=sorted(all_protected),
         unattributed_issues=unattributed_issues,
+        base_dir=base_dir,
     )
     all_warnings = list(load_warnings) + list(plan.warnings)
     for w in all_warnings:
@@ -1208,43 +1240,70 @@ def compute_required_free_bytes(
 
 
 def describe_manual_deletable_chains(
-    records: Sequence[BackupRecord],
+    records: Sequence[BackupRecord] = (),
     *,
+    base_dir: Path | None = None,
     active_full_id: str | None = None,
-) -> list[str]:
-    """List older backup chains (excluding the newest verified full and active parent chain)
-    that an operator may manually delete if disk space remains insufficient after automatic pruning.
-    """
-    fulls = [r for r in records if r.kind == "full"]
-    fulls.sort(
-        key=lambda r: (
-            parse_iso_utc(r.completed_at or r.created_at)
-            or dt.datetime.min.replace(tzinfo=dt.timezone.utc),
-            r.backup_id,
-        )
-    )
-    verified_fulls = [r for r in fulls if r.verified is True]
-    protected: set[str] = set()
-    if verified_fulls:
-        protected.add(verified_fulls[-1].backup_id)
-    if active_full_id:
-        protected.add(active_full_id)
+    protected_ids: Sequence[str] = (),
+    unattributed_issues: Sequence[str] = (),
+) -> tuple[list[str], bool]:
+    """Identify chains safe for manual deletion using the EXACT same dependency and protection rules
+    as :func:`select_backups_to_prune`.
 
+    Returns ``(chain_descriptions, unsafe_or_ambiguous)``:
+    - Re-scans ``base_dir`` via :func:`_scan_backup_metadata` when ``base_dir`` is provided so
+      missing/corrupt metadata and unattributed incrementals apply the identical protection rules.
+    - Evaluates ``select_backups_to_prune(..., retain_full_count=1, ...)`` while protecting
+      ``active_full_id``, any corrupt/protected chains, and the newest currently valid full.
+    - When unattributed metadata exists (``unattributed_issues`` non-empty), returns ``([], True)``
+      so callers report that safe-to-delete chains cannot be determined instead of suggesting any
+      chain an incremental might still depend on.
+    """
+    eff_records: Sequence[BackupRecord] = records
+    eff_protected: set[str] = {str(x).strip() for x in protected_ids if x and str(x).strip()}
+    eff_unattributed: list[str] = [str(x).strip() for x in unattributed_issues if x and str(x).strip()]
+    scan_warnings: list[str] = []
+
+    if base_dir is not None:
+        scanned_records, scan_warnings, scanned_protected, scanned_unattributed = _scan_backup_metadata(base_dir)
+        eff_records = scanned_records
+        eff_protected.update(scanned_protected)
+        eff_unattributed.extend(scanned_unattributed)
+
+    if active_full_id:
+        eff_protected.add(active_full_id)
+
+    if eff_unattributed:
+        return [], True
+
+    plan = select_backups_to_prune(
+        eff_records,
+        retain_full_count=1,
+        protected_ids=sorted(eff_protected),
+        unattributed_issues=eff_unattributed,
+        base_dir=base_dir,
+    )
+    if not plan.pruned_full_ids:
+        has_protection_warning = bool(scan_warnings or plan.warnings)
+        return [], has_protection_warning
+
+    by_id = {r.backup_id: r for r in eff_records}
     by_chain: dict[str, list[BackupRecord]] = {}
-    for rec in records:
+    for rec in eff_records:
         by_chain.setdefault(rec.chain_full_id, []).append(rec)
 
     descriptions: list[str] = []
-    for frec in fulls:
-        if frec.backup_id in protected:
+    for fid in plan.pruned_full_ids:
+        frec = by_id.get(fid)
+        if frec is None:
             continue
-        members = by_chain.get(frec.backup_id, [frec])
+        members = by_chain.get(fid, [frec])
         total_bytes = sum(max(0, m.size_bytes) for m in members)
         descriptions.append(
             f"{frec.backup_id}（完成于 {frec.completed_at or frec.created_at or 'unknown'}，"
             f"共 {len(members)} 份，合计 {format_human_bytes(total_bytes)}）"
         )
-    return descriptions
+    return descriptions, False
 
 
 def compute_required_restore_free_bytes(chain_total_bytes: int) -> int:
@@ -1349,6 +1408,8 @@ def validate_restore_targets(
 
     if restore_root.is_symlink():
         raise RestoreSafetyError(f"恢复根目录不得为符号链接：{restore_root}")
+    if (restore_root / LOCK_FILENAME).is_symlink():
+        raise RestoreSafetyError(f"锁文件必须为普通文件，拒绝符号链接：{restore_root / LOCK_FILENAME}")
     if output_dir.is_symlink():
         raise RestoreSafetyError(f"恢复目标目录不得为符号链接：{output_dir}")
 
@@ -2256,6 +2317,7 @@ def _is_missing_wal_summary_error(detail: str) -> bool:
 
 def _build_space_detail_suffix(
     *,
+    base_dir: Path,
     kind: str,
     records: Sequence[BackupRecord],
     cluster_size_bytes: int | None,
@@ -2274,9 +2336,15 @@ def _build_space_detail_suffix(
         parts.append(f"本次已先清理过期备份 {len(pre_pruned_ids)} 份（{', '.join(pre_pruned_ids)}）")
     else:
         parts.append("已执行过期清理（当前无已过期的完整旧链可自动删除）")
-    manual_chains = describe_manual_deletable_chains(records, active_full_id=active_full_id)
+    manual_chains, ambiguous_or_protected = describe_manual_deletable_chains(
+        records,
+        base_dir=base_dir,
+        active_full_id=active_full_id,
+    )
     if manual_chains:
         parts.append("可手动删除的旧链：" + "；".join(manual_chains))
+    elif ambiguous_or_protected:
+        parts.append(f"无法确认可以安全删除的链，请检查 {base_dir}")
     else:
         parts.append("当前无额外可手动删除的旧链（仅剩最新基准链），请清理外置盘其他文件或扩容")
     return "；".join(parts)
@@ -2436,6 +2504,7 @@ def run_backup(
                 min_free_gb=min_free_gb,
             )
             space_detail = _build_space_detail_suffix(
+                base_dir=base_dir,
                 kind=chosen_kind,
                 records=records,
                 cluster_size_bytes=cluster_size_bytes,
@@ -2539,6 +2608,7 @@ def run_backup(
                         min_free_gb=min_free_gb,
                     )
                     full_space_detail = _build_space_detail_suffix(
+                        base_dir=base_dir,
                         kind="full",
                         records=records,
                         cluster_size_bytes=cluster_size_bytes,
@@ -3121,7 +3191,39 @@ def run_restore(
             req_restore_bytes = compute_required_restore_free_bytes(chain_total_bytes)
             check_free_space(eff_restore_root, required_bytes=req_restore_bytes, disk_usage_fn=disk_usage_fn)
 
-            # 5. All read-only safety, archive-lock, chain, and space checks passed.
+            # Verify Docker can bind-mount base_dir read-only, then run full pg_verifybackup on
+            # EVERY source backup in the chain under the archive shared lock BEFORE creating
+            # restore_root or synthesizing with pg_combinebackup.
+            can_bind_base = probe_docker_bind_mount_readonly(
+                base_dir,
+                f"{chain[0].backup_id}/backup_manifest",
+                docker_image=docker_image,
+                docker_bin=docker_bin,
+                run_fn=run_fn,
+            )
+            if not can_bind_base:
+                raise BackupError(
+                    f"Docker 无法绑定挂载备份目录（{base_dir}）；"
+                    "请先完成 Colima 外置盘挂载配置，或在可直接挂载该目录的另一台机器上执行恢复。"
+                )
+
+            for link in chain:
+                try:
+                    _run_pg_verifybackup(
+                        tool_mode="docker",
+                        host_bin_dir=None,
+                        docker_bin=docker_bin,
+                        docker_image=docker_image,
+                        mount_root=base_dir,
+                        rel_backup_path=link.backup_id,
+                        run_fn=run_fn,
+                    )
+                except BackupError as exc:
+                    raise BackupChainError(
+                        f"源备份 {link.backup_id} 未通过 pg_verifybackup 完整校验（{exc}）；已停止恢复。"
+                    ) from exc
+
+            # 5. All read-only safety, archive-lock, full source verification, and space checks passed.
             #    Create isolated restore_root now, verify device ID again, and lock restore_root.
             eff_restore_root.mkdir(parents=True, exist_ok=True)
             if resolve_existing_device_id(eff_restore_root, stat_fn=stat_fn) != base_dev:
@@ -3130,20 +3232,13 @@ def run_restore(
                 )
 
             with restore_root_lock(eff_restore_root):
-                can_bind_base = probe_docker_bind_mount_readonly(
-                    base_dir,
-                    f"{chain[0].backup_id}/backup_manifest",
-                    docker_image=docker_image,
-                    docker_bin=docker_bin,
-                    run_fn=run_fn,
-                )
                 can_bind_out = probe_docker_bind_mount(
                     eff_restore_root,
                     docker_image=docker_image,
                     docker_bin=docker_bin,
                     run_fn=run_fn,
                 )
-                if not (can_bind_base and can_bind_out):
+                if not can_bind_out:
                     raise BackupError(
                         f"Docker 无法绑定挂载备份目录或恢复目录（{base_dir} / {eff_restore_root}）；"
                         "请先完成 Colima 外置盘挂载配置，或在可直接挂载该目录的另一台机器上执行恢复。"
