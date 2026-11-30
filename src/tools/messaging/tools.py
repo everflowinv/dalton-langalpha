@@ -570,7 +570,14 @@ async def _ensure_standalone_fallback_notice(  # DALTON-HOOK(quota-exhaustion)
         current_text = notice_text
         current_notice_fn = getattr(ctrl, "current_notice", None)
         if callable(current_notice_fn):
-            refreshed = current_notice_fn()
+            # The re-render may read the model catalog; run it off the event loop and give up
+            # within the remaining budget so it cannot hold up the reply body.
+            try:
+                refreshed = await asyncio.wait_for(
+                    asyncio.to_thread(current_notice_fn), timeout=max(0.0, _remaining())
+                )
+            except asyncio.TimeoutError:
+                return "unknown", None
             if isinstance(refreshed, str) and refreshed.strip():
                 current_text = refreshed.strip()
         attempt_body = {**notice_body, "text": current_text}
