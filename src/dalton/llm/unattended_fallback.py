@@ -1123,10 +1123,21 @@ def _resolve_record_notice_kind(
         persisted = _normalize_notice_kind(record.get("notice_kind"))
         if persisted is not None:
             return persisted
-        return ChannelTurnQuotaFallbackController._reason_to_notice_kind(
-            record.get("reason")
-        )
+        reason = record.get("reason")
+        # Legacy records (written before `notice_kind` was stored): quota reasons are a
+        # closed set, so anything credential-shaped (e.g. `missing_refresh_token`,
+        # `needs_reauth`, `invalid_grant`) is read as an authorization problem.
+        if isinstance(reason, str) and reason not in _QUOTA_NOTICE_REASONS and (
+            any(part in reason.lower() for part in ("auth", "token", "grant", "credential", "revoked"))
+        ):
+            return "oauth_auth_unavailable"
+        return ChannelTurnQuotaFallbackController._reason_to_notice_kind(reason)
     return "subscription_quota_exhausted"
+
+
+_QUOTA_NOTICE_REASONS: frozenset[str] = frozenset(
+    {"plan_limit", "quota_exceeded", "out_of_credit", "plan_excludes", "rate_limited"}
+)
 
 
 def format_unattended_quota_notice(

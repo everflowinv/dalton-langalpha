@@ -2145,3 +2145,14 @@ async def test_legacy_cooldown_record_with_only_refusal_until_stays_in_cooldown_
     assert avail_passed.kind == "quota_cooldown"
     assert "预计" not in (avail_passed.message or "")
     assert "恢复时间未知" in (avail_passed.message or "")
+
+
+def test_legacy_record_with_credential_reason_rerenders_as_auth_notice():
+    """Records saved before `notice_kind` existed: a credential-shaped reason stays an auth notice."""
+    from src.dalton.llm.unattended_fallback import _resolve_record_notice_kind
+
+    assert _resolve_record_notice_kind({"reason": "missing_refresh_token"}) == "oauth_auth_unavailable"
+    assert _resolve_record_notice_kind({"reason": "needs_reauth"}) == "oauth_auth_unavailable"
+    assert _resolve_record_notice_kind({"reason": "plan_limit"}) == "subscription_quota_exhausted"
+    assert _resolve_record_notice_kind({"reason": "out_of_credit"}) == "subscription_quota_exhausted"
+    assert _resolve_record_notice_kind({"notice_kind": "subscription_quota_exhausted", "reason": "needs_reauth"}) == "subscription_quota_exhausted"

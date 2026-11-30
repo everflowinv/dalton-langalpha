@@ -564,8 +564,7 @@ async def _ensure_standalone_fallback_notice(  # DALTON-HOOK(quota-exhaustion)
     }
 
     async def _attempt_once() -> tuple[str, str | None]:
-        rem = _remaining()
-        if rem <= 0.0:
+        if _remaining() <= 0.0:
             return "unknown", None
         # DALTON-HOOK(quota-exhaustion): re-render notice against current clock on each attempt/retry while preserving notice_key
         current_text = notice_text
@@ -575,6 +574,10 @@ async def _ensure_standalone_fallback_notice(  # DALTON-HOOK(quota-exhaustion)
             if isinstance(refreshed, str) and refreshed.strip():
                 current_text = refreshed.strip()
         attempt_body = {**notice_body, "text": current_text}
+        # The re-render may have read the model catalog; budget the request from what is left now.
+        rem = _remaining()
+        if rem <= 0.0:
+            return "unknown", None
         attempt_timeout = httpx.Timeout(rem, connect=min(5.0, rem))
         try:
             resp = await asyncio.wait_for(
