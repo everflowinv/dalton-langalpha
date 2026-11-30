@@ -22946,6 +22946,26 @@ class ResearchDataBridge:
                 "shadow_compare_failed",
                 "The market-digest shadow compare could not be completed.",
             )
+        if not isinstance(result, dict):
+            return _market_digest_unavailable(
+                "shadow_compare_failed",
+                "The market-digest shadow compare could not be completed.",
+            )
+        if result.get("ok") is not True:
+            code = str(result.get("code") or "shadow_compare_rejected")
+            if code in {
+                "binding_missing",
+                "binding_corrupt",
+                "binding_period_mismatch",
+                "attempt_missing",
+                "attempt_corrupt",
+                "attempt_mismatch",
+                "formal_batch_incomplete",
+                "formal_archive_missing",
+                "empty_shift_coverage_missing",
+                "snapshot_hash_mismatch",
+            }:
+                return 409, result
         return 200, result
 
     async def handle_market_digest_read(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
