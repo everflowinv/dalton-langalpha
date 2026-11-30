@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -22,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 @pytest.fixture(autouse=True)
 def _clean_sec_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    orig_sec_env = {k: os.environ.get(k) for k in sec_identity.SEC_IDENTITY_ENV_KEYS}
     for key in sec_identity.SEC_IDENTITY_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(setup_env, "_at_start", None)
@@ -29,6 +31,11 @@ def _clean_sec_state(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sec_identity, "_warned_placeholder", False)
     yield
     dc_snapshot.reset_active_snapshot_for_test()
+    for key, prev in orig_sec_env.items():
+        if prev is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = prev
 
 
 def test_sec_identity_four_alias_precedence_and_neutral_default(

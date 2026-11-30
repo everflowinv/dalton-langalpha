@@ -45,6 +45,7 @@ COVERED_BRIDGE_CALLER_FILES: set[str] = {
     "src/dalton/data_map/health.py",
     "scripts/dalton/research_runtime/host_connectors/bridge_alphaengine_proxy.py",
     "scripts/dalton/ops/prod/preflight.py",
+    "src/dalton/tools/model_audit_tools.py",
 }
 
 DOCUMENTED_TOOLS_CALL_EXCEPTIONS: dict[str, str] = {
@@ -739,3 +740,63 @@ def test_preflight_probe_services_legacy_requests_match_bridge_route_contract() 
         assert rpc["method"] == "tools/call"
         params = rpc["params"]
         assert_valid_bridge_call(params["name"], params["arguments"])
+
+
+@pytest.mark.asyncio
+async def test_model_audit_research_host_requests_match_bridge_route_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify model_audit_tools._fetch_default_research_host_facts sends contract-valid bridge calls."""
+    import io
+    import urllib.request
+
+    from src.dalton import data_map
+    from src.dalton.tools import model_audit_tools
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 10.0) -> _FakeResp:
+        del timeout
+        body = json.loads((req.data or b"{}").decode("utf-8"))
+        assert body["method"] == "tools/call"
+        params = body["params"]
+        assert_valid_bridge_call(params["name"], params["arguments"])
+        captured.append(params)
+        return _FakeResp(
+            json.dumps(
+                {"jsonrpc": "2.0", "id": body["id"], "result": {"structuredContent": {"facts": []}}}
+            ).encode("utf-8")
+        )
+
+    monkeypatch.setattr(
+        model_audit_tools,
+        "has_capability",
+        create_autospec(model_audit_tools.has_capability, return_value=True),
+    )
+    monkeypatch.setattr(
+        data_map,
+        "resolve_researchdata_endpoint_and_token",
+        create_autospec(
+            data_map.resolve_researchdata_endpoint_and_token,
+            return_value=("http://127.0.0.1:8960/mcp", "tok-test", {}),
+        ),
+    )
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    facts_us, _err_us = await model_audit_tools._fetch_default_research_host_facts("NVDA")
+    assert facts_us == []
+    facts_hk, _err_hk = await model_audit_tools._fetch_default_research_host_facts("0700.HK")
+    assert facts_hk == []
+
+    assert [c["name"] for c in captured] == ["finance", "finance"]
+    assert captured[0]["arguments"]["route"] == "sec"
+    assert captured[0]["arguments"]["operation"] == "financials"
+    assert captured[1]["arguments"]["route"] == "cn-hk"
+    assert captured[1]["arguments"]["operation"] == "filings"

@@ -4826,8 +4826,12 @@ def _setup_legacy_migration_db(
                 link = _find_link_by_path(params[0], params[1])
                 cur._rows = [_artifact_row(link)] if link else []
                 return
-            if "INSERT INTO SHARE_LINKS AS L (CODE, WORKSPACE_ID, KIND, PATH)" in upper:
-                code, ws_id, _kind, path = params
+            if (
+                "INSERT INTO SHARE_LINKS AS L (CODE, WORKSPACE_ID, KIND, PATH, DRIVE_ENTRY_ID)"
+                in upper
+                or "INSERT INTO SHARE_LINKS AS L (CODE, WORKSPACE_ID, KIND, PATH)" in upper
+            ):
+                code, ws_id, _kind, path = params[:4]
                 existing = _find_link_by_path(ws_id, path)
                 if existing is not None:
                     cur._rows = []

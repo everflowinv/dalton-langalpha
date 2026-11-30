@@ -35,6 +35,9 @@ def test_defaults_and_unknown_options_are_ignored() -> None:
     assert _validate(opts={"futureOption": True}) == {
         "subagent_type": "general",
         "prompt": "research this",
+        # DALTON-HOOK(workflow-attach-files): raw_prompt and attach_files normalize into the rec.
+        "raw_prompt": "research this",
+        "attach_files": [],
         "label": None,
         "phase": None,
         "schema": None,

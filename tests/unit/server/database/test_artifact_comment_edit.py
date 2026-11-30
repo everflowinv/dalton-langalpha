@@ -139,6 +139,8 @@ async def test_the_route_edits_tells_the_queue_and_refuses_words_a_send_took(mon
         created_thread_id=None, bound_thread_id=None, keep_updated=False, latest_seq=0,
         shared_at=None, files=None, revision=0, created_at=_NOW,
     )
+    # DALTON-HOOK(artifact-publishing-off): comment editing sits behind the publish switch
+    monkeypatch.setenv("DALTON_ARTIFACT_PUBLISHING_ENABLED", "1")
     monkeypatch.setattr(comment_routes, "reached", AsyncMock(return_value=(record, Access(_U))))
     edited = AsyncMock(return_value=Comment(**{**_comment_row(), "thread_id": "t-1"}))
     monkeypatch.setattr(comment_routes.artifacts_db, "edit_owner_message", edited)

@@ -108,6 +108,7 @@ class TestEdgarIdentityCompat:
         raw_edgar: str,
         expected: str,
     ) -> None:
+        orig_sec_env = {k: os.environ.get(k) for k in sec_identity.SEC_IDENTITY_ENV_KEYS}
         for key in sec_identity.SEC_IDENTITY_ENV_KEYS:
             monkeypatch.delenv(key, raising=False)
         monkeypatch.setenv("DALTON_ENABLED", dalton_enabled)
@@ -146,6 +147,11 @@ class TestEdgarIdentityCompat:
                 assert os.environ["EDGAR_IDENTITY"] == expected
         finally:
             dc_snapshot.reset_active_snapshot_for_test()
+            for key, prev in orig_sec_env.items():
+                if prev is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = prev
 
     def test_dalton_sec_mcp_server_skips_unexpanded_placeholders(
         self, monkeypatch: pytest.MonkeyPatch
@@ -469,4 +475,6 @@ class TestMigrationHeads:
         assert rev_155 is not None and rev_155.down_revision == "154"
 
         dalton_dir = ScriptDirectory(str(REPO_ROOT / "src" / "dalton" / "migrations"))
-        assert dalton_dir.get_heads() == ["d064"]
+        assert dalton_dir.get_heads() == ["d065"]
+        rev_d065 = dalton_dir.get_revision("d065")
+        assert rev_d065 is not None and rev_d065.down_revision == "d064"

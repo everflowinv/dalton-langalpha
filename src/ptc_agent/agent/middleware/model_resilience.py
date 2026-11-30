@@ -1611,16 +1611,17 @@ class ModelResilienceMiddleware(AgentMiddleware):
         status_code = raw_status if isinstance(raw_status, int) else 429
         # DALTON-HOOK(quota-exhaustion): distinguish internal cooldown deadline (`expires_at`)
         # from provider-reported recovery time (`provider_reset_at`) when hydrating from Redis.
-        has_provider_reset = (
-            data.get("provider_reset_at") is not None
-            if "provider_reset_at" in data
-            else (
-                isinstance(data.get("refusal"), dict)
-                and data["refusal"].get("until") is not None
-            )
-        )
+        # Legacy pre-structured records (no `provider_reset_at` and no dict `refusal`) still use
+        # `expires_at` as their reset timestamp.
+        raw_refusal = data.get("refusal")
+        if "provider_reset_at" in data:
+            has_provider_reset = data.get("provider_reset_at") is not None
+        elif isinstance(raw_refusal, dict):
+            has_provider_reset = raw_refusal.get("until") is not None
+        else:
+            has_provider_reset = isinstance(expires_at, (int, float))
         provider_refusal = self._deserialize_provider_refusal(
-            data.get("refusal"),
+            raw_refusal,
             status_code=status_code,
             expires_at=exp_ts if has_provider_reset else None,
         )
