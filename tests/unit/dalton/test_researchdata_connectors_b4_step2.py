@@ -3047,8 +3047,32 @@ def test_r3_core_profile_discord_history_does_not_enable_b4_and_package_export_s
         "dalton_community",
         "dalton_discord_history",
     )
+    from ptc_agent.agent.subagents.merge import plugin_definition
+    from src.server.services.plugins.bundled import bundled_agent_plans
+    from src.server.services.subagents.frontmatter import load_frontmatter
+
+    # Bundled agent definitions parse YAML frontmatter first, then assemble description/body
+    # and filter preferred_connectors via is_mcp_server_enabled_by_capability.
+    ev_path = REPO_ROOT / "plugins/dalton/agents/dalton-evidence.md"
+    ev_meta, ev_body = load_frontmatter(ev_path.read_text(encoding="utf-8"))
+    ev_rendered_body = ca_mod.assemble_text(
+        f"{ev_meta.get('description', '')}\n{ev_body}",
+        path=ev_path,
+        capabilities=core_caps,
+        discovered_servers=disc_only,
+    )
+    ev_leaked = [tok for tok in everflow_b4_tokens if tok in ev_rendered_body]
+    assert not ev_leaked, f"Core + discord_history leaked Everflow connector(s) in dalton-evidence body: {ev_leaked}"
+    bundled_agent_plans.cache_clear()
+    ev_plans = [plan for _b, plan in bundled_agent_plans() if plan.name == "dalton-evidence"]
+    assert len(ev_plans) == 1
+    ev_core_defn = plugin_definition(ev_plans[0].row, bundled=True)
+    assert not (set(everflow_b4_tokens) & set(ev_core_defn.preferred_connectors)), (
+        f"Core + discord_history leaked Everflow connector(s) in dalton-evidence preferred_connectors: "
+        f"{ev_core_defn.preferred_connectors}"
+    )
+
     for rel in (
-        "plugins/dalton/agents/dalton-evidence.md",
         "plugins/dalton/skills/dalton-tob-industry-weekly/SKILL.md",
         "plugins/dalton/skills/dalton-daily-filing-alert/SKILL.md",
         "plugins/dalton/skills/dalton-humanoid-robot-weekly/SKILL.md",

@@ -2,9 +2,8 @@
 description: Dalton evidence gatherer. Give it one evidence branch (industry/competition, sell-side and experts, primary filings, off-street signals, or a company's weekly five sources) and an output path; it searches the fund research library, wiki, SEC and market data by source tier and writes a cited branch file. It never writes conclusions or the knowledge layer.
 model: grok-4.7-oauth
 tools: [web, market_data, code, shell]
-<!-- DALTON_CAP:batch4_connectors -->preferred_connectors: [dalton_sec, dalton_macro, dalton_research_all, dalton_company_wiki, dalton_alphaengine, dalton_guidepoint, dalton_sales_notes, dalton_tmtb, dalton_funda_ai, dalton_estimates, dalton_cnhk, dalton_market_regime, dalton_community]
-<!-- DALTON_CAP_ELSE -->preferred_connectors: [researchdata, dalton_sec, dalton_research_all, dalton_company_wiki, dalton_guidepoint, dalton_sales_notes, dalton_tmtb, dalton_funda_ai]
-<!-- /DALTON_CAP -->skills: [dalton-conventions]
+preferred_connectors: [researchdata, dalton_sec, dalton_macro, dalton_research_all, dalton_company_wiki, dalton_alphaengine, dalton_guidepoint, dalton_sales_notes, dalton_tmtb, dalton_funda_ai, dalton_estimates, dalton_cnhk, dalton_market_regime, dalton_community]
+skills: [dalton-conventions]
 effort: high
 ---
 
