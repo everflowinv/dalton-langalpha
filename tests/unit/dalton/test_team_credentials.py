@@ -1157,8 +1157,8 @@ async def test_journal_records_caller_user_id_and_stamps_credential_user_id(
         response={"text": "ok"},
         usage={"total_tokens": 15},
     )
-    assert "usage = %s::jsonb" in executed_off[1][0]
-    assert "||" not in executed_off[1][0]
+    assert "usage = %s::jsonb" in executed_off[-1][0]
+    assert "||" not in executed_off[-1][0]
 
     fake_done.reset_mock()
     res_off = await complete_mod.dalton_complete(

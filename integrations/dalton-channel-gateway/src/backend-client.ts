@@ -909,6 +909,7 @@ export interface RecoverAutomationRunRow {
   targets: AutomationRunTargetRecord[];
   strict_deliverable_text_enabled?: boolean;
   failure_notice_enabled?: boolean;
+  updated_at?: string | null;
 }
 
 export interface I7RecoverResponse {
@@ -1502,6 +1503,8 @@ export interface BackendClient {
     req: I8AutomationRunStartRequest,
   ): Promise<I8AutomationRunStartResponse>;
 
+  listFinishingAutomationRuns?(): Promise<I8FinishingAutomationRunsResponse>;
+
   finishAutomationRun(
     executionId: string,
     req: I8AutomationRunFinishRequest,
@@ -1704,6 +1707,12 @@ export interface BackendClient {
   }): Promise<DownloadedChartSnapshot>;
 }
 
+export interface I8FinishingAutomationRunsResponse {
+  automation_runs: RecoverAutomationRunRow[];
+  strict_deliverable_text_enabled?: boolean;
+  failure_notice_enabled?: boolean;
+}
+
 export class BackendHttpError extends Error {
   readonly status: number;
   readonly body: unknown;
@@ -1721,6 +1730,7 @@ export class HttpBackendClient implements BackendClient {
   private readonly serviceToken: string;
   private readonly fetchImpl: typeof fetch;
   private gatewayEpoch: number | null = null;
+  private lastGatewayEpoch: number | null = null;
   private hasHeldGatewayLease = false;
   private onStaleGatewayEpoch: ((err: StaleGatewayEpochError) => void) | null = null;
 
@@ -1739,6 +1749,16 @@ export class HttpBackendClient implements BackendClient {
     this.gatewayEpoch = epoch;
     if (typeof epoch === "number" && Number.isInteger(epoch) && epoch > 0) {
       this.hasHeldGatewayLease = true;
+      this.lastGatewayEpoch = epoch;
+    }
+  }
+
+  private assertLeaseNotLost(operation: string): void {
+    if (this.hasHeldGatewayLease && this.gatewayEpoch === null) {
+      throw new StaleGatewayEpochError(
+        `Gateway lease lost; refusing ${operation}`,
+        { status: 409, epoch: this.lastGatewayEpoch },
+      );
     }
   }
 
@@ -2388,16 +2408,36 @@ export class HttpBackendClient implements BackendClient {
     return data;
   }
 
+  // --- I-8 read-only: list automation runs currently stuck in `finishing` ---
+  async listFinishingAutomationRuns(): Promise<I8FinishingAutomationRunsResponse> {
+    this.assertLeaseNotLost("I-8 automation-runs/finishing");
+    const { status, data } =
+      await this.jsonRequest<I8FinishingAutomationRunsResponse>(
+        "GET",
+        "/api/v1/dalton/channels/internal/automation-runs/finishing",
+        { includeGatewayEpoch: true },
+      );
+    if (status >= 400) {
+      throw new BackendHttpError(
+        `I-8 automation-runs/finishing failed (${status})`,
+        status,
+        data,
+      );
+    }
+    return data;
+  }
+
   // --- I-8 (2) ---
   async finishAutomationRun(
     executionId: string,
     req: I8AutomationRunFinishRequest,
     userId?: string,
   ): Promise<{ status: number; data: I8AutomationRunFinishResponse | null }> {
+    this.assertLeaseNotLost("I-8 automation-runs/finish");
     const { status, data } = await this.jsonRequest<I8AutomationRunFinishResponse>(
       "POST",
       `/api/v1/dalton/channels/internal/automation-runs/${encodeURIComponent(executionId)}/finish`,
-      { userId, body: req },
+      { userId, body: req, includeGatewayEpoch: true },
     );
     if (status === 404) {
       return { status: 404, data: null };

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Mapping
@@ -588,11 +589,24 @@ _NUMERIC_USAGE_KEYS: tuple[str, ...] = (
     "audio_output_tokens",
 )
 
+_MANAGED_USAGE_KEYS: frozenset[str] = frozenset(
+    {
+        *_NUMERIC_USAGE_KEYS,
+        "per_call_usages",
+        "usage_known",
+        "unknown_usage_calls",
+        "pricing_failed",
+        "pricing_failed_models",
+        "conservative_floor_usd",
+    }
+)
 
-def _jsonb_num_expr(obj_expr: str, key: str) -> str:
+
+def _jsonb_num_expr(obj_expr: str, key: str, *, allow_negative: bool = False) -> str:
+    pattern = "^-?[0-9]+(\\.[0-9]+)?$" if allow_negative else "^[0-9]+(\\.[0-9]+)?$"
     return (
         f"COALESCE("
-        f"CASE WHEN ({obj_expr}->>'{key}') ~ '^[0-9]+(\\.[0-9]+)?$' "
+        f"CASE WHEN ({obj_expr}->>'{key}') ~ '{pattern}' "
         f"THEN ({obj_expr}->>'{key}')::numeric ELSE 0 END, 0)"
     )
 
@@ -621,22 +635,43 @@ def _build_usage_merge_sql(
     delta_expr: str,
     *,
     strip_credential_holder: bool = False,
+    replace_per_call_usages: bool = False,
+    explicit_per_call_usages: bool = False,
 ) -> str:
-    """Merge `delta_expr` JSONB onto `base_col` in SQL (summing numeric token counters and
-    concatenating `per_call_usages`) without using `||`."""
+    """Merge `delta_expr` JSONB onto `base_col` in SQL (applying signed token counter deltas
+    and merging or replacing `per_call_usages`) without using `||`."""
     token_pairs: list[str] = []
     for k in _NUMERIC_USAGE_KEYS:
-        sum_expr = f"({_jsonb_num_expr(base_col, k)} + {_jsonb_num_expr(delta_expr, k)})"
+        sum_expr = (
+            f"({_jsonb_num_expr(base_col, k)} + "
+            f"{_jsonb_num_expr(delta_expr, k, allow_negative=True)})"
+        )
         token_pairs.append(f"'{k}', CASE WHEN {sum_expr} > 0 THEN {sum_expr} END")
-    base_calls = _extract_calls_jsonb_expr(base_col)
-    delta_calls = _extract_calls_jsonb_expr(delta_expr)
-    combined_calls = f"jsonb_concat({base_calls}, {delta_calls})"
+    if replace_per_call_usages:
+        combined_calls = (
+            f"CASE WHEN {delta_expr} IS NOT NULL "
+            f"AND jsonb_typeof({delta_expr}->'per_call_usages') = 'array' "
+            f"THEN {delta_expr}->'per_call_usages' ELSE '[]'::jsonb END"
+        )
+    elif explicit_per_call_usages:
+        base_calls = _extract_calls_jsonb_expr(base_col)
+        delta_calls = (
+            f"CASE WHEN {delta_expr} IS NOT NULL "
+            f"AND jsonb_typeof({delta_expr}->'per_call_usages') = 'array' "
+            f"THEN {delta_expr}->'per_call_usages' ELSE '[]'::jsonb END"
+        )
+        combined_calls = f"jsonb_concat({base_calls}, {delta_calls})"
+    else:
+        base_calls = _extract_calls_jsonb_expr(base_col)
+        delta_calls = _extract_calls_jsonb_expr(delta_expr)
+        combined_calls = f"jsonb_concat({base_calls}, {delta_calls})"
     token_pairs.append(
         f"'per_call_usages', CASE WHEN jsonb_array_length({combined_calls}) > 0 THEN {combined_calls} END"
     )
+    strip_keys = "".join(f" - '{k}'" for k in (*_NUMERIC_USAGE_KEYS, "per_call_usages"))
     merged = (
         f"jsonb_concat("
-        f"jsonb_concat(COALESCE({base_col}, '{{}}'::jsonb), COALESCE({delta_expr}, '{{}}'::jsonb)), "
+        f"(jsonb_concat(COALESCE({base_col}, '{{}}'::jsonb), COALESCE({delta_expr}, '{{}}'::jsonb)){strip_keys}), "
         f"jsonb_strip_nulls(jsonb_build_object({', '.join(token_pairs)}))"
         f")"
     )
@@ -645,74 +680,266 @@ def _build_usage_merge_sql(
     return merged
 
 
-def _build_late_parent_sync_ctes() -> str:
-    """CTEs that fold late-settled `recorded_attempt` rows back into parent `dalton_llm_journal`
-    when `updated_journal` did not match (stale takeover), without touching `state`/`response`/`attempt`."""
-    sum_cols = ",\n                        ".join(
-        f"COALESCE(SUM({_jsonb_num_expr('ra.usage', k)}), 0) AS add_{k}"
-        for k in _NUMERIC_USAGE_KEYS
-    )
-    any_tok_cond = " OR ".join(f"la.add_{k} > 0" for k in _NUMERIC_USAGE_KEYS)
-    merged_tok_pairs: list[str] = []
-    for k in _NUMERIC_USAGE_KEYS:
-        tot = f"({_jsonb_num_expr('j.usage', k)} + la.add_{k})"
-        merged_tok_pairs.append(f"'{k}', CASE WHEN {tot} > 0 THEN {tot} END")
-    j_calls = _extract_calls_jsonb_expr("j.usage")
-    combined_calls = f"jsonb_concat({j_calls}, COALESCE(lpc.add_per_call_usages, '[]'::jsonb))"
-    merged_tok_pairs.append(
-        f"'per_call_usages', CASE WHEN jsonb_array_length({combined_calls}) > 0 THEN {combined_calls} END"
+def _build_late_parent_sync_ctes(*, replace_per_call_usages: bool = False) -> str:
+    """CTEs that fold the precomputed settlement delta into parent `dalton_llm_journal`
+    when `updated_journal` did not match (stale takeover), without touching
+    `state`/`response`/`attempt`/`error_kind`/`error_text`/`credential_user_id`."""
+    late_usage_expr = _build_usage_merge_sql(
+        "j.usage",
+        "d.delta_usage",
+        strip_credential_holder=False,
+        replace_per_call_usages=replace_per_call_usages,
+        explicit_per_call_usages=True,
     )
     return f"""
-                late_calls AS (
-                    SELECT
-                        ra.invocation_id,
-                        ra.call_seq,
-                        {_extract_calls_jsonb_expr('ra.usage')} AS extracted_calls
-                    FROM recorded_attempt ra
-                ),
-                late_per_call AS (
-                    SELECT
-                        lc.invocation_id,
-                        jsonb_agg(elem ORDER BY lc.call_seq, ord) AS add_per_call_usages
-                    FROM late_calls lc
-                    CROSS JOIN LATERAL jsonb_array_elements(lc.extracted_calls) WITH ORDINALITY AS t(elem, ord)
-                    GROUP BY lc.invocation_id
-                ),
-                late_agg AS (
-                    SELECT
-                        ra.invocation_id,
-                        COALESCE(SUM(ra.cash_usd), 0) AS add_cash_usd,
-                        COALESCE(SUM(ra.notional_usd), 0) AS add_notional_usd,
-                        {sum_cols}
-                    FROM recorded_attempt ra
-                    GROUP BY ra.invocation_id
-                ),
                 late_parent_sync AS (
                     UPDATE dalton_llm_journal j
-                    SET cash_usd = COALESCE(j.cash_usd, 0) + la.add_cash_usd,
-                        notional_usd = COALESCE(j.notional_usd, 0) + la.add_notional_usd,
-                        usage = CASE
-                            WHEN {any_tok_cond}
-                            THEN jsonb_concat(
-                                COALESCE(j.usage, '{{}}'::jsonb),
-                                jsonb_strip_nulls(jsonb_build_object({', '.join(merged_tok_pairs)}))
-                            )
-                            ELSE j.usage
-                        END
-                    FROM late_agg la
-                    LEFT JOIN late_per_call lpc ON lpc.invocation_id = la.invocation_id
-                    WHERE j.invocation_id = la.invocation_id
+                    SET cash_usd = COALESCE(j.cash_usd, 0) + d.add_cash_usd,
+                        notional_usd = COALESCE(j.notional_usd, 0) + d.add_notional_usd,
+                        usage = {late_usage_expr}
+                    FROM late_sync_delta d
+                    WHERE j.invocation_id = (SELECT ra.invocation_id FROM recorded_attempt ra LIMIT 1)
                       AND NOT EXISTS (SELECT 1 FROM updated_journal)
-                      AND (
-                          la.add_cash_usd > 0
-                          OR la.add_notional_usd > 0
-                          OR {any_tok_cond}
-                      )
                 )
     """.strip()
 
 
-_LATE_PARENT_SYNC_CTES = _build_late_parent_sync_ctes()
+def _as_usage_mapping(raw: Any) -> Mapping[str, Any] | None:
+    if isinstance(raw, Mapping):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return None
+        if isinstance(parsed, Mapping):
+            return parsed
+    return None
+
+
+def _extract_per_call_usages_from_dict(usage: Any) -> list[dict[str, Any]]:
+    mapping = _as_usage_mapping(usage)
+    if mapping is None:
+        return []
+    raw_calls = mapping.get("per_call_usages")
+    if isinstance(raw_calls, list) and raw_calls:
+        return [dict(c) for c in raw_calls if isinstance(c, Mapping)]
+    single: dict[str, Any] = {}
+    for k in _NUMERIC_USAGE_KEYS:
+        val = mapping.get(k)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            single[k] = val
+    if any(single.get(k, 0) > 0 for k in _REPORTED_TOKEN_KEYS):
+        return [single]
+    return []
+
+
+def _extract_record_numeric_tokens(usage: Any) -> dict[str, int | float]:
+    """Extract positive numeric token counters from a single attempt record's `usage`."""
+    mapping = _as_usage_mapping(usage)
+    if mapping is None:
+        return {}
+    out: dict[str, int | float] = {}
+    for k in _NUMERIC_USAGE_KEYS:
+        val = mapping.get(k)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            out[k] = val
+    if not out:
+        raw_calls = mapping.get("per_call_usages")
+        if isinstance(raw_calls, list):
+            for item in raw_calls:
+                if not isinstance(item, Mapping):
+                    continue
+                for k in _NUMERIC_USAGE_KEYS:
+                    val = item.get(k)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                        out[k] = out.get(k, 0) + val
+    return out
+
+
+def _is_unsettled_placeholder_row(row: Mapping[str, Any]) -> bool:
+    """Match the DB `ON CONFLICT ... DO UPDATE WHERE` guard:
+    only a zero-cost, `usage_known=False` row may be upgraded."""
+    return (
+        not bool(row.get("usage_known"))
+        and Decimal(str(row.get("cash_usd") or "0")) == Decimal("0")
+        and Decimal(str(row.get("notional_usd") or "0")) == Decimal("0")
+    )
+
+
+def _compute_post_unknown_flags(post_rows: list[Mapping[str, Any]]) -> tuple[bool, int]:
+    """Compute parent `(usage_known, unknown_usage_calls)` from post-settlement detail rows."""
+    total_unknown = 0
+    all_known = True
+    for r in post_rows:
+        r_known = bool(r.get("usage_known", True))
+        r_unk = max(0, int(r.get("unknown_usage_calls") or 0))
+        if not r_known:
+            all_known = False
+            if r_unk == 0:
+                r_unk = 1
+        elif r_unk > 0:
+            all_known = False
+        total_unknown += r_unk
+    return (all_known and total_unknown == 0), total_unknown
+
+
+@dataclass(frozen=True)
+class _AttemptSettlementPlan:
+    unsettled_records: list[dict[str, Any]]
+    delta_cash: Decimal
+    delta_notional: Decimal
+    parent_delta_usage: dict[str, Any]
+    late_delta_usage: dict[str, Any]
+    need_replace_per_call: bool
+
+
+def _plan_attempt_settlement(
+    *,
+    attempt: int,
+    records_payload: list[dict[str, Any]],
+    existing_attempt_rows: list[Mapping[str, Any]],
+    outer_usage: Mapping[str, Any] | None,
+    stamp_credential_holder: bool,
+) -> _AttemptSettlementPlan:
+    """Derive parent cost, token deltas, `per_call_usages`, and unknown-usage flags strictly
+    from the detail rows actually inserted or upgraded from zero-cost unknown placeholders."""
+    cur_attempt = int(attempt)
+    incoming_by_seq: dict[int, dict[str, Any]] = {}
+    for rec in records_payload:
+        incoming_by_seq[int(rec["call_seq"])] = rec
+    ordered_incoming = [incoming_by_seq[seq] for seq in sorted(incoming_by_seq)]
+
+    existing_by_key: dict[tuple[int, int], Mapping[str, Any]] = {
+        (int(r["attempt"]), int(r["call_seq"])): r
+        for r in existing_attempt_rows
+    }
+
+    unsettled_records: list[dict[str, Any]] = []
+    delta_cash = Decimal("0")
+    delta_notional = Decimal("0")
+    delta_tokens: dict[str, int | float] = {}
+    delta_calls: list[dict[str, Any]] = []
+    need_replace_per_call = False
+    pricing_failed = False
+    pricing_failed_models: list[str] = []
+    conservative_floor: Any = None
+    record_meta: dict[str, Any] = {}
+
+    for rec in ordered_incoming:
+        seq = int(rec["call_seq"])
+        old = existing_by_key.get((cur_attempt, seq))
+        if old is not None and not _is_unsettled_placeholder_row(old):
+            continue
+
+        unsettled_records.append(rec)
+        delta_cash += Decimal(str(rec.get("cash_usd") or "0"))
+        delta_notional += Decimal(str(rec.get("notional_usd") or "0"))
+
+        old_usage = _as_usage_mapping(old.get("usage")) if old is not None else None
+        new_usage = _as_usage_mapping(rec.get("usage"))
+        old_tokens = _extract_record_numeric_tokens(old_usage)
+        new_tokens = _extract_record_numeric_tokens(new_usage)
+        for k in _NUMERIC_USAGE_KEYS:
+            diff = new_tokens.get(k, 0) - old_tokens.get(k, 0)
+            if diff != 0:
+                delta_tokens[k] = delta_tokens.get(k, 0) + diff
+
+        old_calls = _extract_per_call_usages_from_dict(old_usage)
+        new_calls = _extract_per_call_usages_from_dict(new_usage)
+        if old_calls:
+            if new_calls != old_calls:
+                need_replace_per_call = True
+        elif new_calls:
+            delta_calls.extend(new_calls)
+
+        if new_usage is not None:
+            if new_usage.get("pricing_failed") is True:
+                pricing_failed = True
+                fms = new_usage.get("pricing_failed_models")
+                if isinstance(fms, list):
+                    for fm in fms:
+                        if fm not in pricing_failed_models:
+                            pricing_failed_models.append(fm)
+                if conservative_floor is None and new_usage.get("conservative_floor_usd") is not None:
+                    conservative_floor = new_usage.get("conservative_floor_usd")
+            for mk, mv in new_usage.items():
+                if mk in _MANAGED_USAGE_KEYS:
+                    continue
+                if mk == "credential_user_id" and not stamp_credential_holder:
+                    continue
+                record_meta[mk] = mv
+
+    delta_tokens = {k: v for k, v in delta_tokens.items() if v != 0}
+
+    if not unsettled_records:
+        return _AttemptSettlementPlan(
+            unsettled_records=[],
+            delta_cash=Decimal("0"),
+            delta_notional=Decimal("0"),
+            parent_delta_usage={},
+            late_delta_usage={},
+            need_replace_per_call=False,
+        )
+
+    post_by_key: dict[tuple[int, int], Mapping[str, Any]] = dict(existing_by_key)
+    for rec in unsettled_records:
+        post_by_key[(cur_attempt, int(rec["call_seq"]))] = rec
+    post_rows = [post_by_key[k] for k in sorted(post_by_key.keys())]
+
+    post_usage_known, post_unknown_calls = _compute_post_unknown_flags(post_rows)
+    post_per_call_usages: list[dict[str, Any]] = []
+    if need_replace_per_call:
+        for r in post_rows:
+            post_per_call_usages.extend(_extract_per_call_usages_from_dict(r.get("usage")))
+
+    parent_meta: dict[str, Any] = {}
+    if isinstance(outer_usage, Mapping):
+        for mk, mv in outer_usage.items():
+            if mk in _MANAGED_USAGE_KEYS:
+                continue
+            if mk == "credential_user_id" and not stamp_credential_holder:
+                continue
+            parent_meta[mk] = mv
+    parent_meta.update(record_meta)
+
+    parent_delta_usage: dict[str, Any] = dict(parent_meta)
+    parent_delta_usage.update(delta_tokens)
+    if need_replace_per_call:
+        parent_delta_usage["per_call_usages"] = post_per_call_usages
+    elif delta_calls:
+        parent_delta_usage["per_call_usages"] = delta_calls
+    if pricing_failed:
+        parent_delta_usage["pricing_failed"] = True
+        if pricing_failed_models:
+            parent_delta_usage["pricing_failed_models"] = pricing_failed_models
+        if conservative_floor is not None:
+            parent_delta_usage["conservative_floor_usd"] = conservative_floor
+    parent_delta_usage["usage_known"] = post_usage_known
+    parent_delta_usage["unknown_usage_calls"] = post_unknown_calls
+
+    late_delta_usage: dict[str, Any] = dict(delta_tokens)
+    if need_replace_per_call:
+        late_delta_usage["per_call_usages"] = post_per_call_usages
+    elif delta_calls:
+        late_delta_usage["per_call_usages"] = delta_calls
+    if pricing_failed:
+        late_delta_usage["pricing_failed"] = True
+        if pricing_failed_models:
+            late_delta_usage["pricing_failed_models"] = pricing_failed_models
+        if conservative_floor is not None:
+            late_delta_usage["conservative_floor_usd"] = conservative_floor
+    late_delta_usage["usage_known"] = post_usage_known
+    late_delta_usage["unknown_usage_calls"] = post_unknown_calls
+
+    return _AttemptSettlementPlan(
+        unsettled_records=unsettled_records,
+        delta_cash=delta_cash,
+        delta_notional=delta_notional,
+        parent_delta_usage=parent_delta_usage,
+        late_delta_usage=late_delta_usage,
+        need_replace_per_call=need_replace_per_call,
+    )
 
 
 def _normalize_attempt_call_records(
@@ -745,18 +972,23 @@ def _normalize_attempt_call_records(
                 occ_iso = default_occurred_at.isoformat()
             else:
                 occ_iso = None
-            unk = max(0, int(rec.get("unknown_usage_calls") or 0))
+            raw_unk = rec.get("unknown_usage_calls")
+            unk = max(0, int(raw_unk or 0))
             u_known = bool(rec.get("usage_known", unk == 0))
             if unk > 0:
                 u_known = False
+            elif not u_known and raw_unk is None:
+                unk = 1
             rec_cash = Decimal(str(rec.get("cash_usd") or "0"))
             rec_notional = Decimal(str(rec.get("notional_usd") or "0"))
             raw_u = rec.get("usage")
+            rec_model = rec.get("model_key")
             rec_prov = rec.get("provider")
             rec_btype = rec.get("billing_type")
             normalized.append(
                 {
                     "call_seq": max(1, int(rec.get("call_seq") or idx)),
+                    "model_key": str(rec_model).strip() if isinstance(rec_model, str) and rec_model.strip() else None,
                     "provider": str(rec_prov) if isinstance(rec_prov, str) and rec_prov else None,
                     "billing_type": str(rec_btype) if isinstance(rec_btype, str) and rec_btype else None,
                     "outcome": outcome,
@@ -774,6 +1006,7 @@ def _normalize_attempt_call_records(
     return [
         {
             "call_seq": 1,
+            "model_key": None,
             "provider": None,
             "billing_type": None,
             "outcome": default_outcome,
@@ -800,6 +1033,7 @@ async def complete_journal_done(
     usage: dict[str, Any] | None = None,
     cash_usd: Decimal = Decimal("0"),
     notional_usd: Decimal = Decimal("0"),
+    model_key: str | None = None,
     provider: str | None = None,
     billing_type: str | None = None,
     stamp_credential_holder: bool = True,
@@ -826,10 +1060,12 @@ async def complete_journal_done(
         if response is not None
         else None
     )
-    usage_json = json.dumps(usage or {}, ensure_ascii=False, default=str)
     eff_attempt_usage = attempt_usage if attempt_usage is not None else (usage or {})
     eff_unknown_calls = max(0, int(unknown_usage_calls or 0))
     eff_usage_known = eff_unknown_calls == 0
+    has_explicit_call_records = bool(
+        call_records and any(isinstance(rec, Mapping) for rec in call_records)
+    )
     records_payload = _normalize_attempt_call_records(
         call_records=call_records,
         default_outcome="done",
@@ -841,146 +1077,230 @@ async def complete_journal_done(
         default_unknown_calls=eff_unknown_calls,
         default_occurred_at=occurred_at,
     )
-    records_json = json.dumps(records_payload, ensure_ascii=False, default=str)
 
-    use_live_delta_merge = int(attempt) > 1 and attempt_usage is not None
-    if use_live_delta_merge:
-        usage_param_json = json.dumps(eff_attempt_usage, ensure_ascii=False, default=str)
-        usage_clause = (
-            "(SELECT "
-            + _build_usage_merge_sql(
-                "dalton_llm_journal.usage",
-                "d.u",
-                strip_credential_holder=not stamp_credential_holder,
-            )
-            + " FROM (VALUES (%s::jsonb)) AS d(u))"
-        )
-    else:
-        usage_param_json = usage_json
-        usage_clause = (
-            "COALESCE(usage, '{}'::jsonb) || %s::jsonb"
-            if (stamp_credential_holder and is_team_credential_sharing_enabled())
-            else "%s::jsonb"
-        )
+    model_update_sql = ""
+    model_update_params: tuple[Any, ...] = ()
+    attempt_model_sql = "j.model_key"
+    attempt_model_params: tuple[Any, ...] = ()
+    if model_key is not None and str(model_key).strip():
+        eff_model_key = str(model_key).strip()
+        model_update_sql = ",\n                        model_key = COALESCE(%s, model_key)"
+        model_update_params = (eff_model_key,)
+        attempt_model_sql = "COALESCE(%s::text, j.model_key)"
+        attempt_model_params = (eff_model_key,)
 
     async def _do_update(c: Any) -> dict[str, Any] | None:
         async with c.cursor(row_factory=dict_row) as cur:
+            # Lock the parent row by invocation_id first (regardless of current
+            # attempt) so concurrent `complete_journal_done` and
+            # `complete_journal_failed` — including stale writebacks after a
+            # takeover — serialize before inspecting `dalton_llm_journal_attempts`.
             await cur.execute(
-                f"""
-                WITH updated_journal AS (
+                """
+                SELECT state
+                FROM dalton_llm_journal
+                WHERE invocation_id = %s
+                FOR UPDATE
+                """,
+                (invocation_id,),
+            )
+            await cur.fetchone()
+
+            # Read all existing attempt detail rows in the next statement (a
+            # fresh READ COMMITTED snapshot after the parent row lock) so parent
+            # costs, token deltas, `per_call_usages`, unknown-usage flags, and
+            # attempt-ledger writes are derived from one authoritative view.
+            await cur.execute(
+                """
+                SELECT attempt, call_seq, cash_usd, notional_usd, usage_known, unknown_usage_calls, usage
+                FROM dalton_llm_journal_attempts
+                WHERE invocation_id = %s
+                ORDER BY attempt, call_seq
+                """,
+                (invocation_id,),
+            )
+            existing_attempt_rows = await cur.fetchall()
+            plan = _plan_attempt_settlement(
+                attempt=int(attempt),
+                records_payload=records_payload,
+                existing_attempt_rows=existing_attempt_rows,
+                outer_usage=usage,
+                stamp_credential_holder=stamp_credential_holder,
+            )
+
+            if not plan.unsettled_records:
+                # Every call_seq in this attempt is already settled: keep
+                # accumulated parent costs and usage untouched, and still update
+                # state/response when this attempt still owns the parent row.
+                await cur.execute(
+                    f"""
                     UPDATE dalton_llm_journal
                     SET state = 'done',
                         completed_at = NOW(),
                         response = %s::jsonb,
-                        usage = {usage_clause},
-                        cash_usd = COALESCE(cash_usd, 0) + %s,
-                        notional_usd = COALESCE(notional_usd, 0) + %s,
                         provider = COALESCE(%s, provider),
                         billing_type = COALESCE(%s, billing_type),
                         error_kind = NULL,
-                        error_text = NULL
-                    -- Only the attempt that claimed the row writes it back. A stale
-                    -- mark (pending -> indeterminate) keeps the attempt number, so
-                    -- that attempt may still settle it; a takeover bumps the attempt
-                    -- and shuts the older worker out of updating state/response while
-                    -- `recorded_attempt` + `late_parent_sync` below settle its unique
-                    -- attempt cost and fold its cost/usage back into the parent row.
+                        error_text = NULL{model_update_sql}
                     WHERE invocation_id = %s AND attempt = %s
                       AND state IN ('pending', 'indeterminate')
                     RETURNING *
-                ),
-                already_settled AS (
-                    SELECT 1
-                    FROM dalton_llm_journal_attempts a
-                    WHERE a.invocation_id = %s
-                      AND a.attempt = %s
-                      AND NOT (
-                          a.error_kind = 'crash'
-                          AND a.usage_known = FALSE
-                          AND a.cash_usd = 0
-                          AND a.notional_usd = 0
-                      )
-                    LIMIT 1
-                ),
-                recorded_attempt AS (
-                    INSERT INTO dalton_llm_journal_attempts (
-                        invocation_id, attempt, call_seq, user_id, scope_ref, purpose, model_key,
-                        provider, billing_type, outcome, error_kind, usage,
-                        cash_usd, notional_usd, usage_known, unknown_usage_calls, occurred_at
+                    """,
+                    (
+                        resp_json,
+                        provider,
+                        billing_type,
+                        *model_update_params,
+                        invocation_id,
+                        int(attempt),
+                    ),
+                )
+            else:
+                parent_delta_usage_json = json.dumps(
+                    plan.parent_delta_usage, ensure_ascii=False, default=str
+                )
+                late_delta_usage_json = json.dumps(
+                    plan.late_delta_usage, ensure_ascii=False, default=str
+                )
+                if (
+                    int(attempt) == 1
+                    and not existing_attempt_rows
+                    and not has_explicit_call_records
+                ):
+                    eff_usage_clause = (
+                        "COALESCE(usage, '{}'::jsonb) || %s::jsonb"
+                        if (stamp_credential_holder and is_team_credential_sharing_enabled())
+                        else "%s::jsonb"
                     )
-                    SELECT
-                        j.invocation_id,
-                        v.att,
-                        r.call_seq,
-                        j.user_id,
-                        j.scope_ref,
-                        j.purpose,
-                        j.model_key,
-                        COALESCE(r.provider, %s::text, j.provider),
-                        COALESCE(r.billing_type, %s::text, j.billing_type),
-                        r.outcome,
-                        r.error_kind,
-                        r.usage,
-                        COALESCE(r.cash_usd, 0),
-                        COALESCE(r.notional_usd, 0),
-                        COALESCE(r.usage_known, TRUE),
-                        COALESCE(r.unknown_usage_calls, 0),
-                        COALESCE(r.occurred_at, j.claimed_at, NOW())
-                    FROM dalton_llm_journal j
-                    CROSS JOIN jsonb_to_recordset(%s::jsonb) AS r(
-                        call_seq INT,
-                        provider TEXT,
-                        billing_type TEXT,
-                        outcome TEXT,
-                        error_kind TEXT,
-                        usage JSONB,
-                        cash_usd NUMERIC,
-                        notional_usd NUMERIC,
-                        usage_known BOOLEAN,
-                        unknown_usage_calls INT,
-                        occurred_at TIMESTAMPTZ
+                else:
+                    eff_usage_clause = (
+                        "(SELECT "
+                        + _build_usage_merge_sql(
+                            "dalton_llm_journal.usage",
+                            "d.u",
+                            strip_credential_holder=not stamp_credential_holder,
+                            replace_per_call_usages=plan.need_replace_per_call,
+                            explicit_per_call_usages=True,
+                        )
+                        + " FROM (VALUES (%s::jsonb)) AS d(u))"
                     )
-                    JOIN (VALUES (%s::text, %s::int)) AS v(inv_id, att)
-                      ON j.invocation_id = v.inv_id
-                    WHERE NOT EXISTS (SELECT 1 FROM already_settled)
-                    ON CONFLICT (invocation_id, attempt, call_seq) DO UPDATE
-                    SET provider = EXCLUDED.provider,
-                        billing_type = EXCLUDED.billing_type,
-                        outcome = EXCLUDED.outcome,
-                        error_kind = EXCLUDED.error_kind,
-                        usage = EXCLUDED.usage,
-                        cash_usd = EXCLUDED.cash_usd,
-                        notional_usd = EXCLUDED.notional_usd,
-                        usage_known = EXCLUDED.usage_known,
-                        unknown_usage_calls = EXCLUDED.unknown_usage_calls,
-                        occurred_at = EXCLUDED.occurred_at
-                    WHERE dalton_llm_journal_attempts.error_kind = 'crash'
-                      AND dalton_llm_journal_attempts.usage_known = FALSE
-                      AND dalton_llm_journal_attempts.cash_usd = 0
-                      AND dalton_llm_journal_attempts.notional_usd = 0
-                    RETURNING invocation_id, attempt, call_seq, usage, cash_usd, notional_usd
-                ),
-                {_LATE_PARENT_SYNC_CTES}
-                SELECT * FROM updated_journal
-                """,
-                (
-                    resp_json,
-                    usage_param_json,
-                    cash_usd,
-                    notional_usd,
-                    provider,
-                    billing_type,
-                    invocation_id,
-                    int(attempt),
-                    invocation_id,
-                    int(attempt),
-                    provider,
-                    billing_type,
-                    records_json,
-                    invocation_id,
-                    int(attempt),
-                ),
-            )
+                parent_usage_sql = f",\n                            usage = {eff_usage_clause}"
+                late_sync_ctes = _build_late_parent_sync_ctes(
+                    replace_per_call_usages=plan.need_replace_per_call
+                )
+                unsettled_records_json = json.dumps(
+                    plan.unsettled_records, ensure_ascii=False, default=str
+                )
+                await cur.execute(
+                    f"""
+                    WITH updated_journal AS (
+                        UPDATE dalton_llm_journal
+                        SET state = 'done',
+                            completed_at = NOW(),
+                            response = %s::jsonb{parent_usage_sql},
+                            cash_usd = COALESCE(cash_usd, 0) + %s,
+                            notional_usd = COALESCE(notional_usd, 0) + %s,
+                            provider = COALESCE(%s, provider),
+                            billing_type = COALESCE(%s, billing_type),
+                            error_kind = NULL,
+                            error_text = NULL{model_update_sql}
+                        -- Only the attempt that claimed the row writes it back. A stale
+                        -- mark (pending -> indeterminate) keeps the attempt number, so
+                        -- that attempt may still settle it; a takeover bumps the attempt
+                        -- and shuts the older worker out of updating state/response while
+                        -- `recorded_attempt` + `late_parent_sync` below settle its unique
+                        -- attempt cost and fold its cost/usage back into the parent row.
+                        WHERE invocation_id = %s AND attempt = %s
+                          AND state IN ('pending', 'indeterminate')
+                        RETURNING *
+                    ),
+                    late_sync_delta AS (
+                        SELECT %s::numeric AS add_cash_usd,
+                               %s::numeric AS add_notional_usd,
+                               %s::jsonb AS delta_usage
+                    ),
+                    recorded_attempt AS (
+                        INSERT INTO dalton_llm_journal_attempts (
+                            invocation_id, attempt, call_seq, user_id, scope_ref, purpose, model_key,
+                            provider, billing_type, outcome, error_kind, usage,
+                            cash_usd, notional_usd, usage_known, unknown_usage_calls, occurred_at
+                        )
+                        SELECT
+                            j.invocation_id,
+                            v.att,
+                            r.call_seq,
+                            j.user_id,
+                            j.scope_ref,
+                            j.purpose,
+                            COALESCE(r.model_key, {attempt_model_sql}),
+                            COALESCE(r.provider, %s::text, j.provider),
+                            COALESCE(r.billing_type, %s::text, j.billing_type),
+                            r.outcome,
+                            r.error_kind,
+                            r.usage,
+                            COALESCE(r.cash_usd, 0),
+                            COALESCE(r.notional_usd, 0),
+                            COALESCE(r.usage_known, TRUE),
+                            COALESCE(r.unknown_usage_calls, 0),
+                            COALESCE(r.occurred_at, j.claimed_at, NOW())
+                        FROM dalton_llm_journal j
+                        CROSS JOIN jsonb_to_recordset(%s::jsonb) AS r(
+                            call_seq INT,
+                            model_key TEXT,
+                            provider TEXT,
+                            billing_type TEXT,
+                            outcome TEXT,
+                            error_kind TEXT,
+                            usage JSONB,
+                            cash_usd NUMERIC,
+                            notional_usd NUMERIC,
+                            usage_known BOOLEAN,
+                            unknown_usage_calls INT,
+                            occurred_at TIMESTAMPTZ
+                        )
+                        JOIN (VALUES (%s::text, %s::int)) AS v(inv_id, att)
+                          ON j.invocation_id = v.inv_id
+                        ON CONFLICT (invocation_id, attempt, call_seq) DO UPDATE
+                        SET model_key = EXCLUDED.model_key,
+                            provider = EXCLUDED.provider,
+                            billing_type = EXCLUDED.billing_type,
+                            outcome = EXCLUDED.outcome,
+                            error_kind = EXCLUDED.error_kind,
+                            usage = EXCLUDED.usage,
+                            cash_usd = EXCLUDED.cash_usd,
+                            notional_usd = EXCLUDED.notional_usd,
+                            usage_known = EXCLUDED.usage_known,
+                            unknown_usage_calls = EXCLUDED.unknown_usage_calls,
+                            occurred_at = EXCLUDED.occurred_at
+                        WHERE dalton_llm_journal_attempts.usage_known = FALSE
+                          AND dalton_llm_journal_attempts.cash_usd = 0
+                          AND dalton_llm_journal_attempts.notional_usd = 0
+                        RETURNING invocation_id, attempt, call_seq, usage, cash_usd, notional_usd
+                    ),
+                    {late_sync_ctes}
+                    SELECT * FROM updated_journal
+                    """,
+                    (
+                        resp_json,
+                        parent_delta_usage_json,
+                        plan.delta_cash,
+                        plan.delta_notional,
+                        provider,
+                        billing_type,
+                        *model_update_params,
+                        invocation_id,
+                        int(attempt),
+                        plan.delta_cash,
+                        plan.delta_notional,
+                        late_delta_usage_json,
+                        *attempt_model_params,
+                        provider,
+                        billing_type,
+                        unsettled_records_json,
+                        invocation_id,
+                        int(attempt),
+                    ),
+                )
             row = await cur.fetchone()
             if row is None:
                 logger.warning(
@@ -992,7 +1312,8 @@ async def complete_journal_done(
             return dict(row) if row else None
 
     if conn is not None:
-        return await _do_update(conn)
+        async with conn.transaction():
+            return await _do_update(conn)
     async with get_db_connection() as db_conn:
         async with db_conn.transaction():
             return await _do_update(db_conn)
@@ -1035,6 +1356,7 @@ async def complete_journal_failed(
     usage: dict[str, Any] | None = None,
     cash_usd: Decimal | None = None,
     notional_usd: Decimal | None = None,
+    model_key: str | None = None,
     provider: str | None = None,
     billing_type: str | None = None,
     stamp_credential_holder: bool = True,
@@ -1058,31 +1380,6 @@ async def complete_journal_failed(
     if state not in ("failed", "indeterminate"):
         state = "indeterminate"
     safe_err = sanitize_error_text(error_text, max_len=300)
-
-    usage_sql = ""
-    usage_params: tuple[Any, ...] = ()
-    if usage is not None:
-        use_live_delta_merge = int(attempt) > 1 and attempt_usage is not None
-        if use_live_delta_merge:
-            usage_json = json.dumps(attempt_usage, ensure_ascii=False, default=str)
-            usage_clause = (
-                "(SELECT "
-                + _build_usage_merge_sql(
-                    "dalton_llm_journal.usage",
-                    "d.u",
-                    strip_credential_holder=not stamp_credential_holder,
-                )
-                + " FROM (VALUES (%s::jsonb)) AS d(u))"
-            )
-        else:
-            usage_json = json.dumps(usage, ensure_ascii=False, default=str)
-            usage_clause = (
-                "COALESCE(usage, '{}'::jsonb) || %s::jsonb"
-                if (stamp_credential_holder and is_team_credential_sharing_enabled())
-                else "%s::jsonb"
-            )
-        usage_sql = f",\n                        usage = {usage_clause}"
-        usage_params = (usage_json,)
 
     eff_attempt_usage = attempt_usage if attempt_usage is not None else usage
     if unknown_usage_calls is not None:
@@ -1109,6 +1406,9 @@ async def complete_journal_failed(
     if usage_known is False and eff_unknown_calls == 0:
         eff_unknown_calls = 1
     eff_usage_known = eff_unknown_calls == 0
+    has_explicit_call_records = bool(
+        call_records and any(isinstance(rec, Mapping) for rec in call_records)
+    )
     records_payload = _normalize_attempt_call_records(
         call_records=call_records,
         default_outcome=state,
@@ -1120,7 +1420,6 @@ async def complete_journal_failed(
         default_unknown_calls=eff_unknown_calls,
         default_occurred_at=occurred_at,
     )
-    records_json = json.dumps(records_payload, ensure_ascii=False, default=str)
 
     provider_update_sql = ""
     provider_update_params: tuple[Any, ...] = ()
@@ -1137,120 +1436,225 @@ async def complete_journal_failed(
         attempt_billing_sql = "COALESCE(r.billing_type, %s::text, j.billing_type)"
         attempt_identity_params = (provider, billing_type)
 
+    model_update_sql = ""
+    model_update_params: tuple[Any, ...] = ()
+    attempt_model_sql = "j.model_key"
+    attempt_model_params: tuple[Any, ...] = ()
+    if model_key is not None and str(model_key).strip():
+        eff_model_key = str(model_key).strip()
+        model_update_sql = ",\n                        model_key = COALESCE(%s, model_key)"
+        model_update_params = (eff_model_key,)
+        attempt_model_sql = "COALESCE(%s::text, j.model_key)"
+        attempt_model_params = (eff_model_key,)
+
     async def _do_update(c: Any) -> dict[str, Any] | None:
         async with c.cursor(row_factory=dict_row) as cur:
+            # Lock the parent row by invocation_id first (regardless of current
+            # attempt or target state) so concurrent `complete_journal_done` and
+            # `complete_journal_failed` — including stale writebacks after a
+            # takeover and repeated `indeterminate` writes — serialize cleanly
+            # before inspecting `dalton_llm_journal_attempts`.
             await cur.execute(
-                f"""
-                WITH updated_journal AS (
+                """
+                SELECT state
+                FROM dalton_llm_journal
+                WHERE invocation_id = %s
+                FOR UPDATE
+                """,
+                (invocation_id,),
+            )
+            await cur.fetchone()
+
+            # Read all existing attempt detail rows in the next statement (a
+            # fresh READ COMMITTED snapshot after the parent row lock) so parent
+            # costs, token deltas, `per_call_usages`, unknown-usage flags, and
+            # attempt-ledger writes are derived from one authoritative view.
+            await cur.execute(
+                """
+                SELECT attempt, call_seq, cash_usd, notional_usd, usage_known, unknown_usage_calls, usage
+                FROM dalton_llm_journal_attempts
+                WHERE invocation_id = %s
+                ORDER BY attempt, call_seq
+                """,
+                (invocation_id,),
+            )
+            existing_attempt_rows = await cur.fetchall()
+            plan = _plan_attempt_settlement(
+                attempt=int(attempt),
+                records_payload=records_payload,
+                existing_attempt_rows=existing_attempt_rows,
+                outer_usage=usage,
+                stamp_credential_holder=stamp_credential_holder,
+            )
+
+            if not plan.unsettled_records:
+                # Every call_seq in this attempt is already settled: keep
+                # accumulated parent costs and usage untouched, and still update
+                # state/error metadata when this attempt still owns the parent row.
+                await cur.execute(
+                    f"""
                     UPDATE dalton_llm_journal
                     SET state = %s,
                         completed_at = NOW(),
                         error_kind = %s,
-                        error_text = %s,
-                        cash_usd = COALESCE(cash_usd, 0) + COALESCE(%s, 0),
-                        notional_usd = COALESCE(notional_usd, 0) + COALESCE(%s, 0){usage_sql}{provider_update_sql}
-                    -- Only the attempt that claimed the row writes it back. A stale
-                    -- mark (pending -> indeterminate) keeps the attempt number, so
-                    -- that attempt may still settle it; a takeover bumps the attempt
-                    -- and shuts the older worker out of updating state while
-                    -- `recorded_attempt` + `late_parent_sync` below settle its unique
-                    -- attempt cost and fold its cost/usage back into the parent row.
+                        error_text = %s{provider_update_sql}{model_update_sql}
                     WHERE invocation_id = %s AND attempt = %s
                       AND state IN ('pending', 'indeterminate')
                     RETURNING *
-                ),
-                already_settled AS (
-                    SELECT 1
-                    FROM dalton_llm_journal_attempts a
-                    WHERE a.invocation_id = %s
-                      AND a.attempt = %s
-                      AND NOT (
-                          a.error_kind = 'crash'
-                          AND a.usage_known = FALSE
-                          AND a.cash_usd = 0
-                          AND a.notional_usd = 0
-                      )
-                    LIMIT 1
-                ),
-                recorded_attempt AS (
-                    INSERT INTO dalton_llm_journal_attempts (
-                        invocation_id, attempt, call_seq, user_id, scope_ref, purpose, model_key,
-                        provider, billing_type, outcome, error_kind, usage,
-                        cash_usd, notional_usd, usage_known, unknown_usage_calls, occurred_at
+                    """,
+                    (
+                        state,
+                        error_kind,
+                        safe_err,
+                        *provider_update_params,
+                        *model_update_params,
+                        invocation_id,
+                        int(attempt),
+                    ),
+                )
+            else:
+                parent_delta_usage_json = json.dumps(
+                    plan.parent_delta_usage, ensure_ascii=False, default=str
+                )
+                late_delta_usage_json = json.dumps(
+                    plan.late_delta_usage, ensure_ascii=False, default=str
+                )
+                if (
+                    int(attempt) == 1
+                    and not existing_attempt_rows
+                    and not has_explicit_call_records
+                ):
+                    eff_usage_clause = (
+                        "COALESCE(usage, '{}'::jsonb) || %s::jsonb"
+                        if (stamp_credential_holder and is_team_credential_sharing_enabled())
+                        else "%s::jsonb"
                     )
-                    SELECT
-                        j.invocation_id,
-                        v.att,
-                        r.call_seq,
-                        j.user_id,
-                        j.scope_ref,
-                        j.purpose,
-                        j.model_key,
-                        {attempt_provider_sql},
-                        {attempt_billing_sql},
-                        r.outcome,
-                        r.error_kind,
-                        r.usage,
-                        COALESCE(r.cash_usd, 0),
-                        COALESCE(r.notional_usd, 0),
-                        COALESCE(r.usage_known, TRUE),
-                        COALESCE(r.unknown_usage_calls, 0),
-                        COALESCE(r.occurred_at, j.claimed_at, NOW())
-                    FROM dalton_llm_journal j
-                    CROSS JOIN jsonb_to_recordset(%s::jsonb) AS r(
-                        call_seq INT,
-                        provider TEXT,
-                        billing_type TEXT,
-                        outcome TEXT,
-                        error_kind TEXT,
-                        usage JSONB,
-                        cash_usd NUMERIC,
-                        notional_usd NUMERIC,
-                        usage_known BOOLEAN,
-                        unknown_usage_calls INT,
-                        occurred_at TIMESTAMPTZ
+                else:
+                    eff_usage_clause = (
+                        "(SELECT "
+                        + _build_usage_merge_sql(
+                            "dalton_llm_journal.usage",
+                            "d.u",
+                            strip_credential_holder=not stamp_credential_holder,
+                            replace_per_call_usages=plan.need_replace_per_call,
+                            explicit_per_call_usages=True,
+                        )
+                        + " FROM (VALUES (%s::jsonb)) AS d(u))"
                     )
-                    JOIN (VALUES (%s::text, %s::int)) AS v(inv_id, att)
-                      ON j.invocation_id = v.inv_id
-                    WHERE NOT EXISTS (SELECT 1 FROM already_settled)
-                    ON CONFLICT (invocation_id, attempt, call_seq) DO UPDATE
-                    SET provider = EXCLUDED.provider,
-                        billing_type = EXCLUDED.billing_type,
-                        outcome = EXCLUDED.outcome,
-                        error_kind = EXCLUDED.error_kind,
-                        usage = EXCLUDED.usage,
-                        cash_usd = EXCLUDED.cash_usd,
-                        notional_usd = EXCLUDED.notional_usd,
-                        usage_known = EXCLUDED.usage_known,
-                        unknown_usage_calls = EXCLUDED.unknown_usage_calls,
-                        occurred_at = EXCLUDED.occurred_at
-                    WHERE dalton_llm_journal_attempts.error_kind = 'crash'
-                      AND dalton_llm_journal_attempts.usage_known = FALSE
-                      AND dalton_llm_journal_attempts.cash_usd = 0
-                      AND dalton_llm_journal_attempts.notional_usd = 0
-                    RETURNING invocation_id, attempt, call_seq, usage, cash_usd, notional_usd
-                ),
-                {_LATE_PARENT_SYNC_CTES}
-                SELECT * FROM updated_journal
-                """,
-                (
-                    state,
-                    error_kind,
-                    safe_err,
-                    cash_usd,
-                    notional_usd,
-                    *usage_params,
-                    *provider_update_params,
-                    invocation_id,
-                    int(attempt),
-                    invocation_id,
-                    int(attempt),
-                    *attempt_identity_params,
-                    records_json,
-                    invocation_id,
-                    int(attempt),
-                ),
-            )
+                parent_usage_sql = f",\n                        usage = {eff_usage_clause}"
+                late_sync_ctes = _build_late_parent_sync_ctes(
+                    replace_per_call_usages=plan.need_replace_per_call
+                )
+                unsettled_records_json = json.dumps(
+                    plan.unsettled_records, ensure_ascii=False, default=str
+                )
+                await cur.execute(
+                    f"""
+                    WITH updated_journal AS (
+                        UPDATE dalton_llm_journal
+                        SET state = %s,
+                            completed_at = NOW(),
+                            error_kind = %s,
+                            error_text = %s,
+                            cash_usd = COALESCE(cash_usd, 0) + COALESCE(%s, 0),
+                            notional_usd = COALESCE(notional_usd, 0) + COALESCE(%s, 0){parent_usage_sql}{provider_update_sql}{model_update_sql}
+                        -- Only the attempt that claimed the row writes it back. A stale
+                        -- mark (pending -> indeterminate) keeps the attempt number, so
+                        -- that attempt may still settle it; a takeover bumps the attempt
+                        -- and shuts the older worker out of updating state while
+                        -- `recorded_attempt` + `late_parent_sync` below settle its unique
+                        -- attempt cost and fold its cost/usage back into the parent row.
+                        WHERE invocation_id = %s AND attempt = %s
+                          AND state IN ('pending', 'indeterminate')
+                        RETURNING *
+                    ),
+                    late_sync_delta AS (
+                        SELECT %s::numeric AS add_cash_usd,
+                               %s::numeric AS add_notional_usd,
+                               %s::jsonb AS delta_usage
+                    ),
+                    recorded_attempt AS (
+                        INSERT INTO dalton_llm_journal_attempts (
+                            invocation_id, attempt, call_seq, user_id, scope_ref, purpose, model_key,
+                            provider, billing_type, outcome, error_kind, usage,
+                            cash_usd, notional_usd, usage_known, unknown_usage_calls, occurred_at
+                        )
+                        SELECT
+                            j.invocation_id,
+                            v.att,
+                            r.call_seq,
+                            j.user_id,
+                            j.scope_ref,
+                            j.purpose,
+                            COALESCE(r.model_key, {attempt_model_sql}),
+                            {attempt_provider_sql},
+                            {attempt_billing_sql},
+                            r.outcome,
+                            r.error_kind,
+                            r.usage,
+                            COALESCE(r.cash_usd, 0),
+                            COALESCE(r.notional_usd, 0),
+                            COALESCE(r.usage_known, TRUE),
+                            COALESCE(r.unknown_usage_calls, 0),
+                            COALESCE(r.occurred_at, j.claimed_at, NOW())
+                        FROM dalton_llm_journal j
+                        CROSS JOIN jsonb_to_recordset(%s::jsonb) AS r(
+                            call_seq INT,
+                            model_key TEXT,
+                            provider TEXT,
+                            billing_type TEXT,
+                            outcome TEXT,
+                            error_kind TEXT,
+                            usage JSONB,
+                            cash_usd NUMERIC,
+                            notional_usd NUMERIC,
+                            usage_known BOOLEAN,
+                            unknown_usage_calls INT,
+                            occurred_at TIMESTAMPTZ
+                        )
+                        JOIN (VALUES (%s::text, %s::int)) AS v(inv_id, att)
+                          ON j.invocation_id = v.inv_id
+                        ON CONFLICT (invocation_id, attempt, call_seq) DO UPDATE
+                        SET model_key = EXCLUDED.model_key,
+                            provider = EXCLUDED.provider,
+                            billing_type = EXCLUDED.billing_type,
+                            outcome = EXCLUDED.outcome,
+                            error_kind = EXCLUDED.error_kind,
+                            usage = EXCLUDED.usage,
+                            cash_usd = EXCLUDED.cash_usd,
+                            notional_usd = EXCLUDED.notional_usd,
+                            usage_known = EXCLUDED.usage_known,
+                            unknown_usage_calls = EXCLUDED.unknown_usage_calls,
+                            occurred_at = EXCLUDED.occurred_at
+                        WHERE dalton_llm_journal_attempts.usage_known = FALSE
+                          AND dalton_llm_journal_attempts.cash_usd = 0
+                          AND dalton_llm_journal_attempts.notional_usd = 0
+                        RETURNING invocation_id, attempt, call_seq, usage, cash_usd, notional_usd
+                    ),
+                    {late_sync_ctes}
+                    SELECT * FROM updated_journal
+                    """,
+                    (
+                        state,
+                        error_kind,
+                        safe_err,
+                        plan.delta_cash,
+                        plan.delta_notional,
+                        parent_delta_usage_json,
+                        *provider_update_params,
+                        *model_update_params,
+                        invocation_id,
+                        int(attempt),
+                        plan.delta_cash,
+                        plan.delta_notional,
+                        late_delta_usage_json,
+                        *attempt_model_params,
+                        *attempt_identity_params,
+                        unsettled_records_json,
+                        invocation_id,
+                        int(attempt),
+                    ),
+                )
             row = await cur.fetchone()
             if row is None:
                 logger.warning(
@@ -1262,7 +1666,8 @@ async def complete_journal_failed(
             return dict(row) if row else None
 
     if conn is not None:
-        return await _do_update(conn)
+        async with conn.transaction():
+            return await _do_update(conn)
     async with get_db_connection() as db_conn:
         async with db_conn.transaction():
             return await _do_update(db_conn)

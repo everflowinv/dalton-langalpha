@@ -2157,6 +2157,7 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("channels_router.py", "internal_interrupt_resumes_ack_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_interrupt_runtime_config_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_automation_runs_register_endpoint"): CapabilityId.CHANNEL_GATEWAY,
+        ("channels_router.py", "internal_automation_runs_finishing_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_automation_runs_finish_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("channels_router.py", "internal_weixin_accounts_reconcile_endpoint"): (
             CapabilityId.CHANNEL_GATEWAY,
