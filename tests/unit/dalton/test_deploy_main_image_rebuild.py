@@ -454,7 +454,20 @@ case "${{1:-}}" in
     exit 0
     ;;
   exec)
-    if [[ "$*" == *"alembic_version_dalton"* ]]; then
+    if [[ "$*" == *"src.server.ops.drain"* ]]; then
+      if [[ "$*" == *" status"* ]]; then
+        echo '{{"draining":true,"expired":false,"remaining_seconds":900,"in_progress_conversations":0,"in_progress_subagents":0,"claimed_pending_automations":0,"running_automations":0,"pending_automations":0,"idle":true,"in_progress_items":[]}}'
+      else
+        echo '{{"draining":true}}'
+      fi
+      exit 0
+    elif [[ "$*" == *"DALTON_DRAIN_STOPPED"* ]]; then
+      echo "DALTON_DRAIN_STOPPED"
+      exit 0
+    elif [[ "$*" == *"DALTON_DRAIN_RESTARTING"* ]]; then
+      echo "DALTON_DRAIN_RESTARTING"
+      exit 0
+    elif [[ "$*" == *"alembic_version_dalton"* ]]; then
       qc=$(( $(cat "{db_query_count}") + 1 ))
       echo "$qc" > "{db_query_count}"
       if [ "$(cat "{flags_dir}/db_unreadable_after_pre")" = "1" ] && [ "$qc" -gt 2 ]; then

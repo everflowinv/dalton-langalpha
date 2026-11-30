@@ -127,7 +127,20 @@ exit 0
         """#!/bin/bash
 case "$1" in
   exec)
-    if echo "$*" | grep -q "conversation_threads"; then
+    if echo "$*" | grep -q "src.server.ops.drain"; then
+      if echo "$*" | grep -q " status"; then
+        echo '{"draining":true,"expired":false,"remaining_seconds":900,"in_progress_conversations":0,"in_progress_subagents":0,"claimed_pending_automations":0,"running_automations":0,"pending_automations":0,"idle":true,"in_progress_items":[]}'
+      else
+        echo '{"draining":true}'
+      fi
+      exit 0
+    elif echo "$*" | grep -q "DALTON_DRAIN_STOPPED"; then
+      echo "DALTON_DRAIN_STOPPED"
+      exit 0
+    elif echo "$*" | grep -q "DALTON_DRAIN_RESTARTING"; then
+      echo "DALTON_DRAIN_RESTARTING"
+      exit 0
+    elif echo "$*" | grep -q "conversation_threads"; then
       echo "0"
       exit 0
     fi
@@ -664,7 +677,20 @@ def test_run_deploy_main_accepts_db_revision_from_target_not_present_in_pre_ff_t
         """#!/bin/bash
 case "$1" in
   exec)
-    if echo "$*" | grep -q "alembic_version_dalton"; then
+    if echo "$*" | grep -q "src.server.ops.drain"; then
+      if echo "$*" | grep -q " status"; then
+        echo '{"draining":true,"expired":false,"remaining_seconds":900,"in_progress_conversations":0,"in_progress_subagents":0,"claimed_pending_automations":0,"running_automations":0,"pending_automations":0,"idle":true,"in_progress_items":[]}'
+      else
+        echo '{"draining":true}'
+      fi
+      exit 0
+    elif echo "$*" | grep -q "DALTON_DRAIN_STOPPED"; then
+      echo "DALTON_DRAIN_STOPPED"
+      exit 0
+    elif echo "$*" | grep -q "DALTON_DRAIN_RESTARTING"; then
+      echo "DALTON_DRAIN_RESTARTING"
+      exit 0
+    elif echo "$*" | grep -q "alembic_version_dalton"; then
       echo "d047"
       exit 0
     elif echo "$*" | grep -q "alembic_version"; then

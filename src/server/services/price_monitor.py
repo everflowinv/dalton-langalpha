@@ -838,6 +838,16 @@ class PriceMonitorService:
         current_price: float,
     ) -> None:
         """Attempt to trigger an automation with Redis dedup lock."""
+        # DALTON-HOOK(backend-drain): do not trigger or burn dedup locks while backend is draining
+        from src.server.database.backend_drain import is_backend_draining
+
+        if await is_backend_draining(ignore_closed_pool=True):
+            logger.info(
+                "[PriceMonitor] Backend is draining; deferring price automation %s",
+                automation["automation_id"],
+            )
+            return
+
         automation_id = str(automation["automation_id"])
         lock_key = f"price_trigger:{automation_id}:lock"
 
@@ -878,6 +888,14 @@ class PriceMonitorService:
             await self._hold_until_reload(automation_id, lock_key, lock_ttl)
             return
         if execution_id is None:
+            # DALTON-HOOK(backend-drain): if claim refused because drain started mid-flight, release lock so it re-evaluates after drain
+            if await is_backend_draining(ignore_closed_pool=True):
+                logger.info(
+                    "[PriceMonitor] Backend entered drain during claim for %s; releasing dedup lock",
+                    automation_id,
+                )
+                await self._release_lock(automation_id, lock_key)
+                return
             logger.info(
                 "[PriceMonitor] Not triggering %s: no longer active",
                 automation_id,
@@ -942,6 +960,18 @@ class PriceMonitorService:
         if automation_id in self._local_locks:
             self._local_locks[automation_id] = time.monotonic() + _REFRESH_INTERVAL
 
+    async def _release_lock(self, automation_id: str, lock_key: str) -> None:
+        """DALTON-HOOK(backend-drain): release dedup lock immediately when a trigger is deferred by drain."""
+        try:
+            from src.utils.cache.redis_cache import get_cache_client
+
+            cache = get_cache_client()
+            if cache.enabled and cache.client:
+                await cache.client.delete(lock_key)
+        except Exception:
+            pass
+        self._local_locks.pop(automation_id, None)
+
     # ─── Targets ─────────────────────────────────────────────────────
 
     async def _evaluate_targets(
@@ -993,6 +1023,16 @@ class PriceMonitorService:
         same tick, and the guarded UPDATE in each claim is what lets exactly
         one of them win each target; the winner's transaction also enqueues
         the notice."""
+        # DALTON-HOOK(backend-drain): keep targets armed in memory while backend is draining
+        from src.server.database.backend_drain import is_backend_draining
+
+        if await is_backend_draining(ignore_closed_pool=True):
+            logger.info(
+                "[PriceMonitor] Backend is draining; deferring %d price target/wakeup hit(s)",
+                len(targets),
+            )
+            return
+
         # Off this worker's books whatever the claim returns: a lost race, or
         # a claim that failed, would otherwise query on every tick until a
         # load restores a target that is still armed.
@@ -1037,6 +1077,13 @@ class PriceMonitorService:
             )
         if rows:
             _nudge_hook_drainer()
+        else:
+            # DALTON-HOOK(backend-drain): restore dropped price wakeups if drain started between check and claim
+            from src.server.database.backend_drain import is_backend_draining
+
+            if await is_backend_draining(ignore_closed_pool=True):
+                for thread_id in {target["conversation_thread_id"] for target in targets}:
+                    self.request_targets_reload(thread_id)
 
     async def _claim_targets(
         self, targets: List[Dict[str, Any]], price: float, traded_at: Optional[datetime]
@@ -1072,6 +1119,13 @@ class PriceMonitorService:
             )
         if rows:
             _nudge_hook_drainer()
+        else:
+            # DALTON-HOOK(backend-drain): restore dropped targets if drain started between check and claim
+            from src.server.database.backend_drain import is_backend_draining
+
+            if await is_backend_draining(ignore_closed_pool=True):
+                for thread_id in {target["conversation_thread_id"] for target in targets}:
+                    self.request_targets_reload(thread_id)
 
     def _drop_target(self, target: Dict[str, Any]) -> None:
         listing = target["_listing"]
@@ -1192,6 +1246,12 @@ class PriceMonitorService:
 
     async def _sweep_targets(self) -> None:
         from src.server.database import market_targets as targets_db
+        from src.server.database.backend_drain import is_backend_draining
+
+        # DALTON-HOOK(backend-drain): pause target warning claims while backend is draining
+        if await is_backend_draining(ignore_closed_pool=True):
+            logger.info("[PriceMonitor] Backend is draining; skipping target warning sweep")
+            return
 
         try:
             warned = 0

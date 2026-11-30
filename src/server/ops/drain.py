@@ -2,8 +2,9 @@
 
 Usage:
     python -m src.server.ops.drain start --deadline-minutes 15 --reason "deploy ..."
+    python -m src.server.ops.drain mark-restarting [--drain-id ID]
     python -m src.server.ops.drain status
-    python -m src.server.ops.drain stop
+    python -m src.server.ops.drain stop [--drain-id ID]
 
 Exit codes:
     0: success (JSON written to stdout)
@@ -25,9 +26,10 @@ from typing import Any, Callable, Optional, Sequence
 import psycopg
 
 from src.server.database.backend_drain import (
-    DEFAULT_DRAIN_TARGET,
     DrainTableMissingError,
     get_drain_status,
+    mark_drain_restarting,
+    resolve_drain_target,
     start_drain,
     stop_drain,
 )
@@ -37,6 +39,8 @@ EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_USAGE = 2
 EXIT_TABLE_MISSING = 3
+
+DEFAULT_TIMEOUT_SECONDS = 15
 
 
 def _default_initiator() -> str:
@@ -64,11 +68,30 @@ def _positive_int(value: str) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    default_target = resolve_drain_target()
     parser = argparse.ArgumentParser(
         prog="python -m src.server.ops.drain",
         description="Manage Postgres-backed backend drain mode for deployments.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    def _add_common(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument(
+            "--target",
+            default=default_target,
+            help=f"Drain target slot (default: {default_target}).",
+        )
+        sub.add_argument(
+            "--dsn",
+            default=None,
+            help="Optional PostgreSQL DSN override (defaults to DB_* / DATABASE_URL).",
+        )
+        sub.add_argument(
+            "--timeout-seconds",
+            type=_positive_int,
+            default=DEFAULT_TIMEOUT_SECONDS,
+            help=f"Bounded connect & statement timeout in seconds (default: {DEFAULT_TIMEOUT_SECONDS}).",
+        )
 
     p_start = subparsers.add_parser("start", help="Enable backend drain mode.")
     p_start.add_argument(
@@ -88,52 +111,54 @@ def build_parser() -> argparse.ArgumentParser:
         help="Actor or script initiating drain (defaults to current user).",
     )
     p_start.add_argument(
-        "--target",
-        default=DEFAULT_DRAIN_TARGET,
-        help=f"Drain target slot (default: {DEFAULT_DRAIN_TARGET}).",
-    )
-    p_start.add_argument(
-        "--dsn",
+        "--drain-id",
         default=None,
-        help="Optional PostgreSQL DSN override (defaults to DB_* / DATABASE_URL).",
+        help="Optional caller-chosen drain identifier (auto-generated UUID if omitted).",
     )
+    _add_common(p_start)
+
+    p_restarting = subparsers.add_parser(
+        "mark-restarting",
+        help="Mark active drain row as restarting right before backend restart.",
+    )
+    p_restarting.add_argument(
+        "--drain-id",
+        default=None,
+        help="Only mark the row if its drain_id matches.",
+    )
+    _add_common(p_restarting)
 
     p_status = subparsers.add_parser(
         "status", help="Print JSON drain status and live workload counts."
     )
-    p_status.add_argument(
-        "--target",
-        default=DEFAULT_DRAIN_TARGET,
-        help=f"Drain target slot (default: {DEFAULT_DRAIN_TARGET}).",
-    )
-    p_status.add_argument(
-        "--dsn",
-        default=None,
-        help="Optional PostgreSQL DSN override (defaults to DB_* / DATABASE_URL).",
-    )
+    _add_common(p_status)
 
     p_stop = subparsers.add_parser("stop", help="Clear backend drain mode.")
     p_stop.add_argument(
-        "--target",
-        default=DEFAULT_DRAIN_TARGET,
-        help=f"Drain target slot (default: {DEFAULT_DRAIN_TARGET}).",
-    )
-    p_stop.add_argument(
-        "--dsn",
+        "--drain-id",
         default=None,
-        help="Optional PostgreSQL DSN override (defaults to DB_* / DATABASE_URL).",
+        help="Only clear the row if its drain_id matches.",
     )
+    _add_common(p_stop)
 
     return parser
 
 
-async def _connect_direct(dsn: Optional[str]) -> psycopg.AsyncConnection[Any]:
+async def _connect_direct(
+    dsn: Optional[str],
+    *,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+) -> psycopg.AsyncConnection[Any]:
     conn_str = dsn or get_db_connection_string()
+    kwargs = dict(_CONNECTION_KWARGS)
+    kwargs["connect_timeout"] = max(1, int(timeout_seconds))
+    stmt_ms = max(1000, int(timeout_seconds) * 1000)
+    kwargs["options"] = f"-c statement_timeout={stmt_ms} -c lock_timeout={stmt_ms}"
     return await psycopg.AsyncConnection.connect(
         conn_str,
         autocommit=True,
         prepare_threshold=None,
-        **_CONNECTION_KWARGS,
+        **kwargs,
     )
 
 
@@ -150,9 +175,15 @@ async def run_cli_async(
         code = int(exc.code) if isinstance(exc.code, int) else EXIT_USAGE
         return code, "", ""
 
-    factory = conn_factory or _connect_direct
+    timeout_s = int(getattr(args, "timeout_seconds", DEFAULT_TIMEOUT_SECONDS))
+
+    async def _open_conn() -> Any:
+        if conn_factory is not None:
+            return await conn_factory(args.dsn)
+        return await _connect_direct(args.dsn, timeout_seconds=timeout_s)
+
     try:
-        async with await factory(args.dsn) as conn:
+        async with await _open_conn() as conn:
             if args.command == "start":
                 initiator = (
                     args.initiator
@@ -163,6 +194,13 @@ async def run_cli_async(
                     deadline_minutes=args.deadline_minutes,
                     reason=args.reason,
                     initiator=initiator,
+                    drain_id=args.drain_id,
+                    target=args.target,
+                    conn=conn,
+                )
+            elif args.command == "mark-restarting":
+                payload = await mark_drain_restarting(
+                    drain_id=args.drain_id,
                     target=args.target,
                     conn=conn,
                 )
@@ -174,6 +212,7 @@ async def run_cli_async(
                 )
             elif args.command == "stop":
                 payload = await stop_drain(
+                    drain_id=args.drain_id,
                     target=args.target,
                     conn=conn,
                 )

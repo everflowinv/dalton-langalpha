@@ -1,9 +1,9 @@
 """Dalton d066: Postgres-backed backend drain state for bounded-wait deploys.
 
-Stores the active drain window (started_at, deadline_at, initiator, reason) in
-PostgreSQL so every backend worker and deployment script shares one source of
-truth. Keyed by ``target`` (default ``'default'``) so future blue/green slots
-can reuse the same table and CLI without schema changes.
+Stores the active drain window (drain_id, phase, started_at, deadline_at,
+initiator, reason) in PostgreSQL so every backend worker and deployment script
+shares one source of truth. Keyed by ``target`` (default ``'default'``) so
+future blue/green slots can reuse the same table and CLI without schema changes.
 
 Revision ID: d066
 Revises: d065
@@ -29,6 +29,9 @@ def upgrade() -> None:
         CREATE TABLE IF NOT EXISTS dalton_backend_drain (
             target TEXT PRIMARY KEY DEFAULT 'default',
             draining BOOLEAN NOT NULL DEFAULT FALSE,
+            drain_id TEXT NULL,
+            phase TEXT NOT NULL DEFAULT 'draining'
+                CHECK (phase IN ('draining', 'restarting')),
             started_at TIMESTAMPTZ NULL,
             deadline_at TIMESTAMPTZ NULL,
             initiator TEXT NULL,
@@ -39,8 +42,8 @@ def upgrade() -> None:
     )
     op.execute(
         """
-        INSERT INTO dalton_backend_drain (target, draining)
-        VALUES ('default', FALSE)
+        INSERT INTO dalton_backend_drain (target, draining, phase)
+        VALUES ('default', FALSE, 'draining')
         ON CONFLICT (target) DO NOTHING
         """
     )

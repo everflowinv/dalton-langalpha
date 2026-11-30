@@ -91,9 +91,14 @@ class WakeupSweeper:
         """One pass; how many slots fired and were skipped, lapse reminders
         claimed, wakeups closed, and order wakeups fired. Each step stands
         alone, so a failure in one leaves the others to run."""
+        from src.server.database.backend_drain import is_backend_draining
         from src.server.database.wakeups import fire as fire_db
 
         counts = {"fired": 0, "skipped": 0, "lapses": 0, "expired": 0, "orders": 0}
+        # DALTON-HOOK(backend-drain): pause wakeup sweeps while Postgres drain mode is active
+        if await is_backend_draining(ignore_closed_pool=True):
+            logger.info(f"{_LOG} Backend is draining; skipping wakeup sweep")
+            return counts
         try:
             slots = await fire_db.fire_due_slots()
             counts["fired"] = sum(1 for row in slots if row.get("fired"))

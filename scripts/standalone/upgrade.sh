@@ -611,9 +611,16 @@ PY
   return 0
 }
 
+BACKEND_DRAIN_STARTED=0
+BACKEND_DRAIN_ID=""
+BACKEND_DRAIN_TARGET="${DALTON_DRAIN_TARGET:-default}"
+
 cleanup() {
   local rc=$?
   set +e
+  if [[ "${BACKEND_DRAIN_STARTED:-0}" == "1" ]] && declare -F stop_backend_drain_if_started >/dev/null 2>&1; then
+    stop_backend_drain_if_started || true
+  fi
   if [[ "$rc" -ne 0 && "$UPGRADE_SUCCEEDED" -ne 1 ]]; then
     if [[ "$ENV_AUTO_RESTORED" -ne 1 && ( "$ENV_PRE_UNLOCK_SAVED" -eq 1 || ( "$ENV_UNLOCK_ATTEMPTED" -eq 1 && -f "$ENV_PRE_UNLOCK_FILE" ) ) ]]; then
       restore_pre_upgrade_env
@@ -1929,30 +1936,200 @@ recover_previous_services_after_abort() {
   return 1
 }
 
-BACKEND_DRAIN_STARTED=0
+MIG_DB_USER="$(read_env_file_var "$ENV_FILE" "DB_USER" "postgres")"
+MIG_DB_NAME="$(read_env_file_var "$ENV_FILE" "DB_NAME" "postgres")"
+
+sanitize_drain_token() {
+  local val="${1:-}" fallback="${2:-}"
+  if [[ "$val" =~ ^[A-Za-z0-9_.:-]+$ ]]; then
+    printf '%s' "$val"
+  else
+    printf '%s' "$fallback"
+  fi
+}
+
+drain_monotonic_now_s() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -B -c 'import time; print(int(time.monotonic()))' 2>/dev/null && return 0
+  elif command -v python >/dev/null 2>&1; then
+    python -B -c 'import time; print(int(time.monotonic()))' 2>/dev/null && return 0
+  fi
+  date +%s
+}
+
+stop_backend_drain_via_postgres() {
+  local target="$1" drain_id="$2" timeout_s="${3:-10}"
+  local safe_target="" safe_id="" where_clause="" sql="" out="" rc=0
+  safe_target="$(sanitize_drain_token "$target" "default")"
+  safe_id="$(sanitize_drain_token "$drain_id" "")"
+  where_clause="target = '${safe_target}' AND draining = TRUE"
+  if [[ -n "$safe_id" ]]; then
+    where_clause="${where_clause} AND (drain_id IS NULL OR drain_id = '${safe_id}')"
+  fi
+  sql="BEGIN; SET LOCAL statement_timeout = '8000'; SET LOCAL lock_timeout = '5000'; SELECT pg_advisory_xact_lock(hashtext('dalton_backend_drain:${safe_target}')); UPDATE dalton_backend_drain SET draining = FALSE, phase = 'draining', updated_at = NOW() WHERE ${where_clause}; COMMIT; SELECT 'DALTON_DRAIN_STOPPED';"
+  set +e
+  out="$(compose_cmd_timeout "$timeout_s" exec -T postgres psql -U "${MIG_DB_USER:-postgres}" -d "${MIG_DB_NAME:-postgres}" -v ON_ERROR_STOP=1 -Atc "$sql" 2>&1)"
+  rc=$?
+  set -e
+  if [[ "$rc" -eq 0 ]] && printf '%s\n' "$out" | grep -qx 'DALTON_DRAIN_STOPPED'; then
+    return 0
+  fi
+  if printf '%s' "$out" | grep -qiE 'relation "dalton_backend_drain" does not exist|42P01'; then
+    return 0
+  fi
+  printf '%s' "$out"
+  return 1
+}
+
+mark_backend_drain_restarting() {
+  if [[ "${BACKEND_DRAIN_STARTED:-0}" != "1" ]]; then
+    return 0
+  fi
+  local target="" safe_id="" where_clause="" sql="" out="" rc=0
+  target="$(sanitize_drain_token "${BACKEND_DRAIN_TARGET:-default}" "default")"
+  safe_id="$(sanitize_drain_token "${BACKEND_DRAIN_ID:-}" "")"
+  where_clause="target = '${target}' AND draining = TRUE"
+  if [[ -n "$safe_id" ]]; then
+    where_clause="${where_clause} AND (drain_id IS NULL OR drain_id = '${safe_id}')"
+  fi
+  sql="BEGIN; SET LOCAL statement_timeout = '4000'; SET LOCAL lock_timeout = '3000'; SELECT pg_advisory_xact_lock(hashtext('dalton_backend_drain:${target}')); UPDATE dalton_backend_drain SET phase = 'restarting', updated_at = NOW() WHERE ${where_clause}; COMMIT; SELECT 'DALTON_DRAIN_RESTARTING';"
+  set +e
+  out="$(compose_cmd_timeout 6 exec -T postgres psql -U "${MIG_DB_USER:-postgres}" -d "${MIG_DB_NAME:-postgres}" -v ON_ERROR_STOP=1 -Atc "$sql" 2>&1)"
+  rc=$?
+  set -e
+  if [[ "$rc" -eq 0 ]] && printf '%s\n' "$out" | grep -qx 'DALTON_DRAIN_RESTARTING'; then
+    return 0
+  fi
+  local -a cli_args=(mark-restarting --target "$target" --timeout-seconds 5)
+  if [[ -n "$safe_id" ]]; then
+    cli_args+=(--drain-id "$safe_id")
+  fi
+  set +e
+  out="$(compose_cmd_timeout 6 exec -T backend /app/.venv/bin/python -m src.server.ops.drain "${cli_args[@]}" 2>&1)"
+  rc=$?
+  set -e
+  if [[ "$rc" -ne 0 && "$rc" -ne 3 ]]; then
+    warn "Could not mark backend drain phase=restarting (exit ${rc}: ${out:-no output})."
+  fi
+  return 0
+}
 
 stop_backend_drain_if_started() {
   if [[ "${BACKEND_DRAIN_STARTED:-0}" != "1" ]]; then
     return 0
   fi
-  BACKEND_DRAIN_STARTED=0
-  local stop_out="" stop_rc=0
-  set +e
-  stop_out="$(compose_cmd exec -T backend /app/.venv/bin/python -m src.server.ops.drain stop 2>&1)"
-  stop_rc=$?
-  set -e
-  if [[ "$stop_rc" -eq 0 ]]; then
-    ok "Backend drain mode cleared."
-  elif [[ "$stop_rc" -ne 3 ]]; then
-    warn "Could not clear backend drain mode automatically (exit ${stop_rc}: ${stop_out:-no output})."
+  local target="" safe_id="" attempt=1 pg_out="" pg_rc=0 stop_out="" stop_rc=0
+  target="$(sanitize_drain_token "${BACKEND_DRAIN_TARGET:-default}" "default")"
+  safe_id="$(sanitize_drain_token "${BACKEND_DRAIN_ID:-}" "")"
+  local -a cli_args=(stop --target "$target" --timeout-seconds 8)
+  if [[ -n "$safe_id" ]]; then
+    cli_args+=(--drain-id "$safe_id")
   fi
-  return 0
+
+  while [[ "$attempt" -le 3 ]]; do
+    pg_rc=0
+    set +e
+    pg_out="$(stop_backend_drain_via_postgres "$target" "$safe_id" 10)"
+    pg_rc=$?
+    set -e
+    if [[ "$pg_rc" -eq 0 ]]; then
+      BACKEND_DRAIN_STARTED=0
+      ok "Backend drain mode cleared (target=${target}, drain_id=${safe_id:-none}, via=postgres)."
+      return 0
+    fi
+    stop_rc=0
+    set +e
+    stop_out="$(compose_cmd_timeout 10 exec -T backend /app/.venv/bin/python -m src.server.ops.drain "${cli_args[@]}" 2>&1)"
+    stop_rc=$?
+    set -e
+    if [[ "$stop_rc" -eq 0 ]] && printf '%s' "$stop_out" | grep -q '"draining"'; then
+      BACKEND_DRAIN_STARTED=0
+      ok "Backend drain mode cleared (target=${target}, drain_id=${safe_id:-none}, via=backend_cli)."
+      return 0
+    fi
+    if [[ "$stop_rc" -eq 3 ]]; then
+      BACKEND_DRAIN_STARTED=0
+      return 0
+    fi
+    warn "Backend drain stop attempt ${attempt}/3 failed (pg_rc=${pg_rc}: ${pg_out:-none}; cli_rc=${stop_rc}: ${stop_out:-none})."
+    if [[ "$attempt" -lt 3 ]]; then
+      sleep 1
+    fi
+    attempt=$((attempt + 1))
+  done
+  err "Could not clear backend drain mode after 3 attempts (target=${target}, drain_id=${safe_id:-none}); clear manually in postgres: UPDATE dalton_backend_drain SET draining = FALSE, phase = 'draining', updated_at = NOW() WHERE target = '${target}';"
+  return 1
+}
+
+fallback_readonly_drain_wait() {
+  local deadline_mono="$1" poll_s="$2" deadline_min="$3"
+  local sql="" out="" rc=0 now_mono=0 wall_rem=0 cmd_timeout=15 sleep_s=0
+  local last_counts="unknown" conv="0" sub="0" claimed="0" running="0" total="0"
+  sql="SET statement_timeout = '8000'; SELECT (SELECT count(*) FROM conversation_threads ct WHERE ct.current_status = 'in_progress' AND NOT (ct.updated_at < NOW() - INTERVAL '15 minutes' AND EXISTS (SELECT 1 FROM automation_executions ae WHERE ae.conversation_thread_id = ct.conversation_thread_id) AND NOT EXISTS (SELECT 1 FROM automation_executions ae WHERE ae.conversation_thread_id = ct.conversation_thread_id AND ae.status NOT IN ('completed', 'failed', 'skipped', 'cancelled', 'timeout')) AND NOT EXISTS (SELECT 1 FROM conversation_responses cr WHERE cr.conversation_thread_id = ct.conversation_thread_id AND cr.status = 'in_progress'))), (SELECT count(*) FROM subagent_runs WHERE status = 'in_progress'), (SELECT count(*) FROM automation_executions WHERE status = 'pending'), (SELECT count(*) FROM automation_executions WHERE status = 'running');"
+
+  while true; do
+    now_mono="$(drain_monotonic_now_s)"
+    wall_rem=$((deadline_mono - now_mono))
+    cmd_timeout=15
+    if [[ "$wall_rem" -gt 0 && "$wall_rem" -lt "$cmd_timeout" ]]; then
+      cmd_timeout="$wall_rem"
+    elif [[ "$wall_rem" -le 0 ]]; then
+      cmd_timeout=5
+    fi
+    set +e
+    out="$(compose_cmd_timeout "$cmd_timeout" exec -T postgres psql -U "${MIG_DB_USER:-postgres}" -d "${MIG_DB_NAME:-postgres}" -v ON_ERROR_STOP=1 -AtF '|' -c "$sql" 2>/dev/null | tail -1)"
+    rc=$?
+    set -e
+    if [[ "$rc" -eq 0 && "$out" =~ ^[0-9]+\|[0-9]+\|[0-9]+\|[0-9]+$ ]]; then
+      IFS='|' read -r conv sub claimed running <<<"$out"
+      total=$((conv + sub + claimed + running))
+      last_counts="conversations=${conv}, subagents=${sub}, claimed_automations=${claimed}, running_automations=${running}"
+      if [[ "$total" -eq 0 ]]; then
+        ok "Backend fallback idle (${last_counts}); proceeding to stop services."
+        return 0
+      fi
+    elif [[ "$rc" -eq 0 && "$out" =~ ^[0-9]+$ ]]; then
+      total="$out"
+      last_counts="busy_total=${total}"
+      if [[ "$total" -eq 0 ]]; then
+        ok "Backend fallback idle (${last_counts}); proceeding to stop services."
+        return 0
+      fi
+    else
+      warn "Backend fallback readonly idle query failed (rc=${rc}); treating as busy until deadline."
+    fi
+
+    now_mono="$(drain_monotonic_now_s)"
+    wall_rem=$((deadline_mono - now_mono))
+    if [[ "$wall_rem" -le 0 ]]; then
+      warn "Backend drain deadline reached (${deadline_min}m, fallback readonly mode) with work remaining (${last_counts}); proceeding with upgrade."
+      return 0
+    fi
+    info "Waiting for backend idle (fallback readonly): ${last_counts} (remaining=${wall_rem}s)"
+    sleep_s="$poll_s"
+    if [[ "$sleep_s" -gt "$wall_rem" ]]; then
+      sleep_s="$wall_rem"
+    fi
+    if [[ "$sleep_s" -gt 0 ]]; then
+      sleep "$sleep_s"
+    fi
+  done
+}
+
+print_interrupted_upgrade_items() {
+  local item_lines="${1:-}" line="" _tag="" _ikind="" _iuser="" _ititle="" _istart=""
+  [[ -n "$item_lines" ]] || return 0
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    IFS='|' read -r _tag _ikind _iuser _ititle _istart <<<"$line"
+    warn "  interrupted [${_ikind}] user=${_iuser} title=${_ititle} started_at=${_istart}"
+  done <<<"$item_lines"
 }
 
 drain_backend_before_stop() {
   local running_svcs=""
   set +e
-  running_svcs="$(compose_cmd ps --status running --services 2>/dev/null)"
+  running_svcs="$(compose_cmd_timeout 10 ps --status running --services 2>/dev/null)"
   set -e
   if ! grep -qx "backend" <<<"$running_svcs"; then
     return 0
@@ -1961,25 +2138,40 @@ drain_backend_before_stop() {
   local deadline_min="${DALTON_DRAIN_DEADLINE_MIN:-15}"
   local poll_s="${DALTON_DRAIN_POLL_S:-30}"
   if [[ ! "$deadline_min" =~ ^[1-9][0-9]*$ ]]; then
+    warn "Invalid DALTON_DRAIN_DEADLINE_MIN='${deadline_min}'; falling back to 15m."
     deadline_min=15
   fi
-  if [[ ! "$poll_s" =~ ^[0-9]+$ ]]; then
+  if [[ ! "$poll_s" =~ ^[1-9][0-9]*$ ]]; then
+    warn "Invalid DALTON_DRAIN_POLL_S='${poll_s}'; falling back to 30s."
     poll_s=30
+  fi
+
+  local target=""
+  target="$(sanitize_drain_token "${BACKEND_DRAIN_TARGET:-default}" "default")"
+  BACKEND_DRAIN_ID="upgrade-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+
+  local start_mono=0 now_mono=0 deadline_mono=0 wall_rem=0 cmd_timeout=15
+  start_mono="$(drain_monotonic_now_s)"
+  deadline_mono=$((start_mono + deadline_min * 60))
+  wall_rem=$((deadline_mono - start_mono))
+  if [[ "$wall_rem" -gt 0 && "$wall_rem" -lt "$cmd_timeout" ]]; then
+    cmd_timeout="$wall_rem"
   fi
 
   local start_out="" start_rc=0
   set +e
-  start_out="$(compose_cmd exec -T backend /app/.venv/bin/python -m src.server.ops.drain start --deadline-minutes "$deadline_min" --reason "standalone upgrade" --initiator "upgrade.sh" 2>&1)"
+  start_out="$(compose_cmd_timeout "$cmd_timeout" exec -T backend /app/.venv/bin/python -m src.server.ops.drain start --target "$target" --deadline-minutes "$deadline_min" --drain-id "$BACKEND_DRAIN_ID" --reason "standalone upgrade" --initiator "upgrade.sh" --timeout-seconds "$cmd_timeout" 2>&1)"
   start_rc=$?
   set -e
   if [[ "$start_rc" -eq 0 ]]; then
     BACKEND_DRAIN_STARTED=1
-    info "Backend drain mode started (deadline=${deadline_min}m, poll=${poll_s}s)..."
+    info "Backend drain mode started (target=${target}, drain_id=${BACKEND_DRAIN_ID}, deadline=${deadline_min}m, poll=${poll_s}s)..."
   elif [[ "$start_rc" -eq 3 ]] || grep -q "No module named" <<<"$start_out"; then
-    warn "Backend drain table/module not yet available on running container; continuing without drain wait."
+    warn "Backend drain table/module not yet available on running container; falling back to bounded readonly idle wait."
+    fallback_readonly_drain_wait "$deadline_mono" "$poll_s" "$deadline_min"
     return 0
   else
-    warn "Could not start backend drain mode (exit ${start_rc}); checking status before stopping backend."
+    warn "Could not start backend drain mode (exit ${start_rc}); polling status until deadline."
   fi
 
   local py_bin=""
@@ -1988,27 +2180,38 @@ drain_backend_before_stop() {
   elif command -v python >/dev/null 2>&1; then
     py_bin="python"
   else
-    warn "No host python found to parse backend drain status; continuing with service stop."
+    warn "No host python found to parse backend drain status; falling back to bounded readonly idle wait."
+    fallback_readonly_drain_wait "$deadline_mono" "$poll_s" "$deadline_min"
+    mark_backend_drain_restarting
     return 0
   fi
 
-  local deadline_epoch=$(( $(date +%s) + deadline_min * 60 ))
   local status_out="" status_rc=0 parsed="" parse_rc=0
-  local summary_line="" item_lines="" line=""
-  local _tag="" idle="0" expired="0" draining="0" rem="-1" conv="0" sub="0" run_auto="0" pend_auto="0"
-  local now_epoch=0 wall_rem=0 display_rem=0 sleep_s=0
+  local summary_line="" item_lines="" last_summary="" last_items="" line=""
+  local _tag="" idle="0" expired="0" draining="0" rem="-1"
+  local conv="0" sub="0" claimed_auto="0" run_auto="0" due_auto="0" parked_auto="0" pend_auto="0"
+  local display_rem=0 sleep_s=0
 
   while true; do
+    now_mono="$(drain_monotonic_now_s)"
+    wall_rem=$((deadline_mono - now_mono))
+    cmd_timeout=15
+    if [[ "$wall_rem" -gt 0 && "$wall_rem" -lt "$cmd_timeout" ]]; then
+      cmd_timeout="$wall_rem"
+    elif [[ "$wall_rem" -le 0 ]]; then
+      cmd_timeout=5
+    fi
+
+    status_rc=0
     set +e
-    status_out="$(compose_cmd exec -T backend /app/.venv/bin/python -m src.server.ops.drain status 2>/dev/null)"
+    status_out="$(compose_cmd_timeout "$cmd_timeout" exec -T backend /app/.venv/bin/python -m src.server.ops.drain status --target "$target" --timeout-seconds "$cmd_timeout" 2>/dev/null)"
     status_rc=$?
     set -e
-    if [[ "$status_rc" -ne 0 || -z "$status_out" ]]; then
-      warn "Backend drain status unavailable (exit ${status_rc}); continuing with service stop."
-      return 0
-    fi
-    set +e
-    parsed="$(printf '%s' "$status_out" | "$py_bin" -B -c '
+    parse_rc=1
+    parsed=""
+    if [[ "$status_rc" -eq 0 && -n "$status_out" ]]; then
+      set +e
+      parsed="$(printf '%s' "$status_out" | "$py_bin" -B -c '
 import json, sys
 try:
     data = json.loads(sys.stdin.read())
@@ -2021,29 +2224,58 @@ if not all(k in data for k in req):
     sys.exit(1)
 conv = int(data["in_progress_conversations"])
 sub = int(data["in_progress_subagents"])
+claimed_auto = int(data.get("claimed_pending_automations") or 0)
 run_auto = int(data["running_automations"])
+active_auto = int(data["active_automations"]) if "active_automations" in data else (claimed_auto + run_auto)
+due_auto = int(data.get("due_automations") or 0)
+parked_auto = int(data.get("parked_automations") or 0)
 pend_auto = int(data["pending_automations"])
-idle = 1 if (conv == 0 and sub == 0 and run_auto == 0) else 0
+idle = 1 if (conv == 0 and sub == 0 and active_auto == 0) else 0
 expired = 1 if data.get("expired") else 0
 draining = 1 if data.get("draining") else 0
 rem_raw = data.get("remaining_seconds")
 rem = int(rem_raw) if isinstance(rem_raw, (int, float)) and not isinstance(rem_raw, bool) else -1
-print(f"SUMMARY|{idle}|{expired}|{draining}|{rem}|{conv}|{sub}|{run_auto}|{pend_auto}")
+print(f"SUMMARY|{idle}|{expired}|{draining}|{rem}|{conv}|{sub}|{claimed_auto}|{run_auto}|{due_auto}|{parked_auto}|{pend_auto}")
 def clean(val):
     return str(val if val is not None else "").replace("|", "/").replace("\n", " ").replace("\r", " ").strip()
 for item in data.get("in_progress_items") or []:
     if isinstance(item, dict):
         kind = clean(item.get("kind") or "work")
+        status = clean(item.get("status") or "")
+        if kind == "automation" and status:
+            kind = f"{kind}:{status}"
         user = clean(item.get("user") or "unknown")
         title = clean(item.get("title") or "(untitled)")
         started = clean(item.get("started_at") or "unknown")
         print(f"ITEM|{kind}|{user}|{title}|{started}")
 ' 2>/dev/null)"
-    parse_rc=$?
-    set -e
-    if [[ "$parse_rc" -ne 0 || -z "$parsed" ]]; then
-      warn "Backend drain status output non-JSON; continuing with service stop."
-      return 0
+      parse_rc=$?
+      set -e
+    fi
+
+    if [[ "$status_rc" -ne 0 || "$parse_rc" -ne 0 || -z "$parsed" ]]; then
+      now_mono="$(drain_monotonic_now_s)"
+      wall_rem=$((deadline_mono - now_mono))
+      warn "Backend drain status unavailable or invalid (status_rc=${status_rc}, parse_rc=${parse_rc}); treating as busy (remaining=${wall_rem}s)."
+      if [[ "$wall_rem" -le 0 ]]; then
+        if [[ -n "$last_summary" ]]; then
+          IFS='|' read -r _tag idle expired draining rem conv sub claimed_auto run_auto due_auto parked_auto pend_auto <<<"$last_summary"
+          warn "Backend drain deadline reached (${deadline_min}m) with status unreadable on final check (last known: conversations=${conv}, subagents=${sub}, claimed_automations=${claimed_auto}, running_automations=${run_auto}, pending_automations=${pend_auto}); proceeding with upgrade."
+          print_interrupted_upgrade_items "$last_items"
+        else
+          warn "Backend drain deadline reached (${deadline_min}m) with status unreadable; proceeding with upgrade."
+        fi
+        mark_backend_drain_restarting
+        return 0
+      fi
+      sleep_s="$poll_s"
+      if [[ "$sleep_s" -gt "$wall_rem" ]]; then
+        sleep_s="$wall_rem"
+      fi
+      if [[ "$sleep_s" -gt 0 ]]; then
+        sleep "$sleep_s"
+      fi
+      continue
     fi
 
     summary_line=""
@@ -2054,25 +2286,22 @@ for item in data.get("in_progress_items") or []:
         ITEM\|*) item_lines="${item_lines:+${item_lines}$'\n'}${line}" ;;
       esac
     done <<<"$parsed"
+    last_summary="$summary_line"
+    last_items="$item_lines"
 
-    IFS='|' read -r _tag idle expired draining rem conv sub run_auto pend_auto <<<"$summary_line"
+    IFS='|' read -r _tag idle expired draining rem conv sub claimed_auto run_auto due_auto parked_auto pend_auto <<<"$summary_line"
     if [[ "$idle" == "1" ]]; then
-      ok "Backend drain idle (conversations=0, subagents=0, running_automations=0, pending_automations=${pend_auto}); proceeding to stop services."
+      ok "Backend drain idle (conversations=0, subagents=0, claimed_automations=0, running_automations=0, due_automations=${due_auto}, parked_automations=${parked_auto}, pending_automations=${pend_auto}); proceeding to stop services."
+      mark_backend_drain_restarting
       return 0
     fi
 
-    now_epoch="$(date +%s)"
-    wall_rem=$(( deadline_epoch - now_epoch ))
+    now_mono="$(drain_monotonic_now_s)"
+    wall_rem=$((deadline_mono - now_mono))
     if [[ "$expired" == "1" || ( "$rem" -ge 0 && "$rem" -le 0 ) || "$wall_rem" -le 0 ]]; then
-      warn "Backend drain deadline reached (${deadline_min}m) with in-progress work remaining (conversations=${conv}, subagents=${sub}, running_automations=${run_auto}, pending_automations=${pend_auto}); proceeding with upgrade."
-      if [[ -n "$item_lines" ]]; then
-        local _ikind="" _iuser="" _ititle="" _istart=""
-        while IFS= read -r line; do
-          [[ -n "$line" ]] || continue
-          IFS='|' read -r _tag _ikind _iuser _ititle _istart <<<"$line"
-          warn "  interrupted [${_ikind}] user=${_iuser} title=${_ititle} started_at=${_istart}"
-        done <<<"$item_lines"
-      fi
+      warn "Backend drain deadline reached (${deadline_min}m) with in-progress work remaining (conversations=${conv}, subagents=${sub}, claimed_automations=${claimed_auto}, running_automations=${run_auto}, due_automations=${due_auto}, parked_automations=${parked_auto}, pending_automations=${pend_auto}); proceeding with upgrade."
+      print_interrupted_upgrade_items "$item_lines"
+      mark_backend_drain_restarting
       return 0
     fi
 
@@ -2080,7 +2309,7 @@ for item in data.get("in_progress_items") or []:
     if [[ "$rem" -gt 0 && "$rem" -lt "$display_rem" ]]; then
       display_rem="$rem"
     fi
-    info "Draining backend: conversations=${conv} subagents=${sub} running_automations=${run_auto} pending_automations=${pend_auto} (remaining=${display_rem}s)"
+    info "Draining backend: conversations=${conv} subagents=${sub} claimed_automations=${claimed_auto} running_automations=${run_auto} due_automations=${due_auto} parked_automations=${parked_auto} pending_automations=${pend_auto} (remaining=${display_rem}s)"
     sleep_s="$poll_s"
     if [[ "$sleep_s" -gt "$display_rem" ]]; then
       sleep_s="$display_rem"
@@ -2094,8 +2323,6 @@ for item in data.get("in_progress_items") or []:
 drain_backend_before_stop
 
 info "Stopping application services before database migrations (prevents lock contention on hot tables)..."
-MIG_DB_USER="$(read_env_file_var "$ENV_FILE" "DB_USER" "postgres")"
-MIG_DB_NAME="$(read_env_file_var "$ENV_FILE" "DB_NAME" "postgres")"
 if [[ -z "$CONFIG_SERVICES_LIST" ]]; then
   CONFIG_SERVICES_LIST="$(compose_cmd config --services 2>/dev/null || true)"
 fi

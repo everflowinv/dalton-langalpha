@@ -147,7 +147,7 @@ class AutomationScheduler:
         # DALTON-HOOK(backend-drain): do not dispatch parked firings while Postgres drain mode is active
         from src.server.database.backend_drain import is_backend_draining
 
-        if await is_backend_draining():
+        if await is_backend_draining(ignore_closed_pool=True):
             logger.info("[SCHEDULER] Backend is draining; skipping parked firing sweeps")
             return
         await self._sweep_parked_firings()
@@ -261,7 +261,7 @@ class AutomationScheduler:
         # DALTON-HOOK(backend-drain): pause claiming new scheduled automations while Postgres drain mode is active
         from src.server.database.backend_drain import is_backend_draining
 
-        if await is_backend_draining(now=now):
+        if await is_backend_draining(now=now, ignore_closed_pool=True):
             logger.info("[SCHEDULER] Backend is draining; skipping claim of due automations")
             claimed = []
         else:

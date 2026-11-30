@@ -15,9 +15,13 @@ _DEPLOY_SCRIPT = _REPO_ROOT / "scripts/dalton/ops/prod/deploy_main.sh"
 def _setup_drain_deploy_env(
     tmp_path: Path,
     *,
-    drain_statuses: list[dict[str, Any]],
+    drain_statuses: list[dict[str, Any] | str],
     drain_start_rc: int = 0,
     fail_post_drain_step: bool = False,
+    pg_stop_fail_attempts: int = 0,
+    backend_stop_fails: bool = False,
+    fallback_psql_responses: list[str] | None = None,
+    bridge_mode: bool = False,
 ) -> dict[str, Path | str]:
     origin = tmp_path / "origin.git"
     subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
@@ -67,6 +71,16 @@ exit 0
     (seed / "scripts/dalton/researchdata_bridge.py").write_text(
         "import sys\nif '--self-test' in sys.argv:\n    print('researchdata-bridge self-test ok')\n    sys.exit(0)\n"
     )
+    if bridge_mode:
+        (seed / "src/dalton/research_host").mkdir(parents=True, exist_ok=True)
+        (seed / "src/dalton/research_host/__init__.py").write_text("")
+        (seed / "src/dalton/research_host/__main__.py").write_text(
+            "import sys\nif '--self-test' in sys.argv:\n    print('research-host self-test ok')\n    sys.exit(0)\n"
+        )
+        rh_env_dir = tmp_path / ".config/dalton"
+        rh_env_dir.mkdir(parents=True, exist_ok=True)
+        (rh_env_dir / "research-host.env").write_text("DALTON_RESEARCH_ADMIN_TOKEN=test-token\n")
+        (tmp_path / "rh.pid").write_text("501\n")
     subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
     subprocess.run(["git", "-C", str(seed), "commit", "-q", "-m", "v1"], check=True)
     subprocess.run(["git", "-C", str(seed), "branch", "-M", "dalton/main"], check=True)
@@ -101,15 +115,39 @@ exit 0
     wait_idle.chmod(0o755)
 
     statuses_file = tmp_path / "drain_statuses.jsonl"
-    statuses_file.write_text(
-        "\n".join(json.dumps(s, ensure_ascii=False) for s in drain_statuses) + "\n"
-    )
+    status_lines = [
+        s if isinstance(s, str) else json.dumps(s, ensure_ascii=False)
+        for s in drain_statuses
+    ]
+    statuses_file.write_text("\n".join(status_lines) + "\n")
     status_idx_file = tmp_path / "drain_status.idx"
     status_idx_file.write_text("0\n")
+
+    pg_stop_attempts_file = tmp_path / "pg_stop.count"
+    pg_stop_attempts_file.write_text("0\n")
+
+    fallback_file = tmp_path / "fallback_psql.lines"
+    fallback_file.write_text("\n".join(fallback_psql_responses or ["0|0|0|0"]) + "\n")
+    fallback_idx_file = tmp_path / "fallback_psql.idx"
+    fallback_idx_file.write_text("0\n")
 
     (fake_bin / "launchctl").write_text(
         f"""#!/bin/bash
 echo "launchctl:$*" >> "{events_trace}"
+if [ "$1" = "list" ]; then
+  if [ "{1 if bridge_mode else 0}" = "1" ]; then
+    echo "123 0 com.dalton.researchdata-bridge"
+    echo "$(cat "{tmp_path}/rh.pid" 2>/dev/null || echo 501) 0 com.dalton.research-host"
+  fi
+  exit 0
+fi
+if [ "$1" = "kickstart" ] && echo "$*" | grep -q "com.dalton.research-host"; then
+  echo "$(( $(cat "{tmp_path}/rh.pid" 2>/dev/null || echo 501) + 1 ))" > "{tmp_path}/rh.pid"
+  exit 0
+fi
+if [ "$1" = "kickstart" ] && echo "$*" | grep -q "com.dalton.researchdata-bridge"; then
+  exit 0
+fi
 if [ "$1" = "kickstart" ]; then
   _nid_file="${{DALTON_PG_BACKUP_NEXT_ID_FILE:-$HOME/Library/Logs/.dalton-pg-backup.next-set-id}}"
   _sid="$(tr -d '[:space:]' < "$_nid_file" 2>/dev/null || true)"
@@ -152,7 +190,7 @@ if [ "$1" = "exec" ]; then
     subcmd=""
     for tok in "$@"; do
       case "$tok" in
-        start|status|stop) subcmd="$tok"; break ;;
+        start|status|stop|mark-restarting) subcmd="$tok"; break ;;
       esac
     done
     echo "drain:${{subcmd}}:$*" >> "{events_trace}"
@@ -163,6 +201,9 @@ if [ "$1" = "exec" ]; then
       fi
       echo '{{"draining": true}}'
       exit 0
+    elif [ "$subcmd" = "mark-restarting" ]; then
+      echo '{{"phase": "restarting"}}'
+      exit 0
     elif [ "$subcmd" = "status" ]; then
       idx=$(cat "{status_idx_file}")
       line_no=$((idx + 1))
@@ -171,14 +212,50 @@ if [ "$1" = "exec" ]; then
         line_no="$total"
       fi
       echo "$((idx + 1))" > "{status_idx_file}"
-      sed -n "${{line_no}}p" "{statuses_file}"
+      line="$(sed -n "${{line_no}}p" "{statuses_file}")"
+      if [ "$line" = "__EXIT_124__" ]; then
+        exit 124
+      fi
+      printf '%s\\n' "$line"
       exit 0
     elif [ "$subcmd" = "stop" ]; then
+      if [ "{1 if backend_stop_fails else 0}" = "1" ]; then
+        echo "ERROR: backend container down" >&2
+        exit 1
+      fi
       echo '{{"draining": false}}'
       exit 0
     fi
   fi
+  if echo "$*" | grep -q "DALTON_DRAIN_STOPPED"; then
+    att=$(( $(cat "{pg_stop_attempts_file}") + 1 ))
+    echo "$att" > "{pg_stop_attempts_file}"
+    echo "pg:drain_stop:#${{att}}:$*" >> "{events_trace}"
+    if [ "$att" -le "{pg_stop_fail_attempts}" ]; then
+      echo "ERROR: transient postgres error" >&2
+      exit 1
+    fi
+    echo "DALTON_DRAIN_STOPPED"
+    exit 0
+  fi
+  if echo "$*" | grep -q "DALTON_DRAIN_RESTARTING"; then
+    echo "pg:mark_restarting:$*" >> "{events_trace}"
+    echo "DALTON_DRAIN_RESTARTING"
+    exit 0
+  fi
   if echo "$*" | grep -q "conversation_threads"; then
+    if echo "$*" | grep -q "statement_timeout"; then
+      idx=$(cat "{fallback_idx_file}")
+      line_no=$((idx + 1))
+      total=$(wc -l < "{fallback_file}" | tr -d '[:space:]')
+      if [ "$line_no" -gt "$total" ]; then
+        line_no="$total"
+      fi
+      echo "$((idx + 1))" > "{fallback_idx_file}"
+      echo "pg:fallback_idle:#${{line_no}}" >> "{events_trace}"
+      sed -n "${{line_no}}p" "{fallback_file}"
+      exit 0
+    fi
     echo "psql_busy_check" >> "{events_trace}"
     echo "0"
     exit 0
@@ -187,7 +264,31 @@ fi
 exit 0
 """
     )
-    (fake_bin / "curl").write_text("#!/bin/bash\necho 200\nexit 0\n")
+    (fake_bin / "curl").write_text(
+        f"""#!/bin/bash
+if echo "$*" | grep -q ":8951/admin/drain"; then
+  echo "curl:research_host_drain" >> "{events_trace}"
+  if echo "$*" | grep -q -- "-w"; then
+    printf '{{"ok":true,"draining":true,"in_flight":0}}\\n200\\n'
+  else
+    echo '{{"ok":true,"draining":true,"in_flight":0}}'
+  fi
+  exit 0
+fi
+if echo "$*" | grep -q ":8951/healthz"; then
+  echo "curl:research_host_health" >> "{events_trace}"
+  echo '{{"ok":true,"draining":false,"guidepoint_owner":"none"}}'
+  exit 0
+fi
+if echo "$*" | grep -q ":8960/healthz"; then
+  echo "curl:bridge_health" >> "{events_trace}"
+  echo '{{"ok":true,"draining":false,"server_version":"1.0.0"}}'
+  exit 0
+fi
+echo 200
+exit 0
+"""
+    )
     (fake_bin / "uv").write_text("#!/bin/bash\nexit 0\n")
     (fake_bin / "pnpm").write_text("#!/bin/bash\nexit 0\n")
     for name in ("launchctl", "docker", "curl", "uv", "pnpm"):
@@ -231,7 +332,7 @@ run_deploy_main {args}
         "DALTON_DEPLOY_BACKUP_POLL_S": "0",
         "DALTON_ALEMBIC_QUERY_RETRY_DELAY_S": "0",
         "DALTON_DRAIN_DEADLINE_MIN": "15",
-        "DALTON_DRAIN_POLL_S": "0",
+        "DALTON_DRAIN_POLL_S": "1",
         "DALTON_TEST_EVENTS_TRACE": str(ctx["events_trace"]),
     }
     if extra_env:
@@ -257,8 +358,12 @@ def test_deploy_drain_mode_proceeds_immediately_when_idle_after_backup_and_build
                 "remaining_seconds": 890,
                 "in_progress_conversations": 0,
                 "in_progress_subagents": 0,
-                "pending_automations": 4,
+                "due_automations": 3,
+                "parked_automations": 1,
+                "claimed_pending_automations": 0,
                 "running_automations": 0,
+                "pending_automations": 4,
+                "active_automations": 0,
                 "idle": True,
                 "in_progress_items": [],
             }
@@ -274,40 +379,52 @@ def test_deploy_drain_mode_proceeds_immediately_when_idle_after_backup_and_build
     idx_fe = events.index("frontend_build")
     idx_drain_start = next(i for i, e in enumerate(events) if e.startswith("drain:start:"))
     idx_drain_status = next(i for i, e in enumerate(events) if e.startswith("drain:status:"))
+    idx_mark_restarting = next(i for i, e in enumerate(events) if e.startswith("pg:mark_restarting:"))
     idx_restart = next(i for i, e in enumerate(events) if e.startswith("docker:restart:"))
-    idx_drain_stop = next(i for i, e in enumerate(events) if e.startswith("drain:stop:"))
+    idx_drain_stop = next(i for i, e in enumerate(events) if e.startswith("pg:drain_stop:"))
 
-    # Backup and frontend build finish BEFORE drain start; restart happens after idle status; stop after restart
-    assert idx_backup < idx_fe < idx_drain_start < idx_drain_status < idx_restart < idx_drain_stop
-    assert "backend drain idle (conversations=0, subagents=0, running_automations=0, pending_automations=4)" in res.stdout
+    # Backup & frontend build finish BEFORE drain start; mark_restarting right before restart; independent pg stop after restart
+    assert idx_backup < idx_fe < idx_drain_start < idx_drain_status < idx_mark_restarting < idx_restart < idx_drain_stop
+    assert any("--drain-id deploy-" in e for e in events if e.startswith("drain:start:"))
+    assert "backend drain idle (conversations=0, subagents=0, claimed_automations=0, running_automations=0, due_automations=3, parked_automations=1, pending_automations=4)" in res.stdout
     assert "backend drain stopped" in res.stdout
 
 
-def test_deploy_drain_mode_proceeds_at_deadline_and_lists_interrupted_work(
+def test_deploy_drain_mode_claimed_pending_blocks_idle_then_proceeds_at_deadline_with_items(
     tmp_path: Path,
 ) -> None:
     ctx = _setup_drain_deploy_env(
         tmp_path,
         drain_statuses=[
+            # Poll 1: claimed_pending_automations=1 ALONE must keep drain waiting (not idle)
             {
                 "draining": True,
                 "expired": False,
                 "remaining_seconds": 30,
-                "in_progress_conversations": 1,
-                "in_progress_subagents": 1,
+                "in_progress_conversations": 0,
+                "in_progress_subagents": 0,
+                "due_automations": 2,
+                "parked_automations": 0,
+                "claimed_pending_automations": 1,
+                "running_automations": 0,
                 "pending_automations": 2,
-                "running_automations": 1,
+                "active_automations": 1,
                 "idle": False,
                 "in_progress_items": [],
             },
+            # Poll 2: expired at deadline -> lists conversation, subagent, and claimed-pending automation
             {
                 "draining": False,
                 "expired": True,
                 "remaining_seconds": 0,
                 "in_progress_conversations": 1,
                 "in_progress_subagents": 1,
+                "due_automations": 3,
+                "parked_automations": 0,
+                "claimed_pending_automations": 1,
+                "running_automations": 0,
                 "pending_automations": 3,
-                "running_automations": 1,
+                "active_automations": 1,
                 "idle": False,
                 "in_progress_items": [
                     {
@@ -324,6 +441,7 @@ def test_deploy_drain_mode_proceeds_at_deadline_and_lists_interrupted_work(
                     },
                     {
                         "kind": "automation",
+                        "status": "pending",
                         "user": "system:dalton-company",
                         "title": "Morning Semi Digest",
                         "started_at": "2026-11-30T13:50:00+00:00",
@@ -340,12 +458,234 @@ def test_deploy_drain_mode_proceeds_at_deadline_and_lists_interrupted_work(
     assert any("--deadline-minutes 5" in e for e in events if e.startswith("drain:start:"))
     assert sum(1 for e in events if e.startswith("drain:status:")) == 2
     assert any(e.startswith("docker:restart:") for e in events)
-    assert any(e.startswith("drain:stop:") for e in events)
+    assert any(e.startswith("pg:drain_stop:") for e in events)
 
     assert "backend drain deadline reached (5m) with in-progress work remaining" in res.stdout
     assert "interrupted [conversation] user=Alice title=TSMC Earnings Model started_at=2026-11-30T13:45:00+00:00" in res.stdout
     assert "interrupted [subagent] user=Alice title=Fetch capex guidance started_at=2026-11-30T13:48:00+00:00" in res.stdout
-    assert "interrupted [automation] user=system:dalton-company title=Morning Semi Digest started_at=2026-11-30T13:50:00+00:00" in res.stdout
+    assert "interrupted [automation:pending] user=system:dalton-company title=Morning Semi Digest started_at=2026-11-30T13:50:00+00:00" in res.stdout
+
+
+def test_deploy_drain_runs_after_bridge_and_immediately_before_backend_restart(
+    tmp_path: Path,
+) -> None:
+    ctx = _setup_drain_deploy_env(
+        tmp_path,
+        bridge_mode=True,
+        drain_statuses=[
+            {
+                "draining": True,
+                "expired": False,
+                "remaining_seconds": 800,
+                "in_progress_conversations": 0,
+                "in_progress_subagents": 0,
+                "due_automations": 0,
+                "parked_automations": 0,
+                "claimed_pending_automations": 0,
+                "running_automations": 0,
+                "pending_automations": 0,
+                "active_automations": 0,
+                "idle": True,
+                "in_progress_items": [],
+            }
+        ],
+    )
+
+    res = _run_deploy(ctx, tmp_path, args="--bridge")
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    events = Path(ctx["events_trace"]).read_text().splitlines()
+    idx_rh_health = events.index("curl:research_host_health")
+    idx_bridge_ks = next(
+        i for i, e in enumerate(events) if "researchdata-bridge" in e and e.startswith("launchctl:kickstart ")
+    )
+    idx_bridge_health = events.index("curl:bridge_health")
+    idx_drain_start = next(i for i, e in enumerate(events) if e.startswith("drain:start:"))
+    idx_restart = next(i for i, e in enumerate(events) if e.startswith("docker:restart:"))
+
+    assert idx_rh_health < idx_bridge_ks < idx_bridge_health < idx_drain_start < idx_restart
+
+
+def test_deploy_drain_rejects_zero_poll_s_and_falls_back_to_30s(tmp_path: Path) -> None:
+    ctx = _setup_drain_deploy_env(
+        tmp_path,
+        drain_statuses=[
+            {
+                "draining": True,
+                "expired": False,
+                "remaining_seconds": 890,
+                "in_progress_conversations": 0,
+                "in_progress_subagents": 0,
+                "claimed_pending_automations": 0,
+                "running_automations": 0,
+                "pending_automations": 0,
+                "idle": True,
+                "in_progress_items": [],
+            }
+        ],
+    )
+    res = _run_deploy(ctx, tmp_path, extra_env={"DALTON_DRAIN_POLL_S": "0"})
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "invalid DALTON_DRAIN_POLL_S='0'; falling back to 30s" in res.stderr
+    assert "poll=30s" in res.stdout
+
+
+def test_deploy_drain_status_failure_and_bad_json_treat_as_busy_until_deadline(
+    tmp_path: Path,
+) -> None:
+    trace_file = tmp_path / "fail_busy.trace"
+    trace_file.write_text("")
+    tick_file = tmp_path / "mono.tick"
+    tick_file.write_text("0\n")
+    call_file = tmp_path / "status.call"
+    call_file.write_text("0\n")
+
+    script = f"""
+set -uo pipefail
+DALTON_DEPLOY_LIB_ONLY=1
+source "{_DEPLOY_SCRIPT}"
+TARGET="abcdef1234567890"
+DRAIN_DEADLINE_MIN=1
+DRAIN_POLL_S=1
+sleep() {{ :; }}
+_monotonic_now_s() {{
+  local t
+  t=$(cat "{tick_file}")
+  echo $((t + 10)) > "{tick_file}"
+  echo "$t"
+}}
+_backend_drain_cmd_timeout() {{
+  shift
+  local sub="$1"
+  echo "cmd:${{sub}}" >> "{trace_file}"
+  if [ "$sub" = "start" ]; then
+    echo '{{"draining": true}}'
+    return 0
+  elif [ "$sub" = "status" ]; then
+    local c
+    c=$(( $(cat "{call_file}") + 1 ))
+    echo "$c" > "{call_file}"
+    if [ "$c" -eq 1 ]; then
+      echo '{{"draining":true,"expired":false,"remaining_seconds":50,"in_progress_conversations":1,"in_progress_subagents":0,"claimed_pending_automations":0,"running_automations":0,"pending_automations":0,"in_progress_items":[{{"kind":"conversation","user":"Carol","title":"Chip Cycle","started_at":"2026-11-30T14:00:00Z"}}]}}'
+      return 0
+    elif [ "$c" -eq 2 ]; then
+      return 124
+    else
+      echo "not-json-garbage"
+      return 0
+    fi
+  fi
+  return 0
+}}
+_mark_backend_drain_restarting() {{
+  echo "mark_restarting" >> "{trace_file}"
+}}
+_drain_backend_before_restart
+"""
+    res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    calls = trace_file.read_text().splitlines()
+    # Must NOT bail out early on call 2 (timeout) or call 3 (bad JSON): kept polling until deadline
+    assert calls.count("cmd:status") >= 3
+    assert "treating as busy" in res.stderr
+    assert "status unreadable on final check" in res.stdout
+    assert "interrupted [conversation] user=Carol title=Chip Cycle started_at=2026-11-30T14:00:00Z" in res.stdout
+    assert calls[-1] == "mark_restarting"
+
+
+def test_deploy_drain_first_rollout_falls_back_to_bounded_readonly_psql(tmp_path: Path) -> None:
+    ctx = _setup_drain_deploy_env(
+        tmp_path,
+        drain_start_rc=3,
+        drain_statuses=[],
+        fallback_psql_responses=["1|0|0|0", "0|0|0|0"],
+    )
+    res = _run_deploy(ctx, tmp_path)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "falling back to bounded readonly idle wait" in res.stderr
+    assert "backend fallback idle" in res.stdout
+    events = Path(ctx["events_trace"]).read_text().splitlines()
+    assert "pg:fallback_idle:#1" in events
+    assert "pg:fallback_idle:#2" in events
+    assert not any(e.startswith("drain:status:") for e in events)
+    assert any(e.startswith("docker:restart:") for e in events)
+
+
+def test_deploy_drain_stop_uses_independent_postgres_retries_and_preserves_flag_on_total_failure(
+    tmp_path: Path,
+) -> None:
+    # 1. Backend CLI down + postgres fails once then succeeds -> succeeds via postgres on retry #2
+    ctx = _setup_drain_deploy_env(
+        tmp_path,
+        drain_statuses=[
+            {
+                "draining": True,
+                "expired": False,
+                "remaining_seconds": 800,
+                "in_progress_conversations": 0,
+                "in_progress_subagents": 0,
+                "claimed_pending_automations": 0,
+                "running_automations": 0,
+                "pending_automations": 0,
+                "idle": True,
+                "in_progress_items": [],
+            }
+        ],
+        pg_stop_fail_attempts=1,
+        backend_stop_fails=True,
+    )
+    res = _run_deploy(ctx, tmp_path)
+    assert res.returncode == 0, res.stdout + res.stderr
+    events = Path(ctx["events_trace"]).read_text().splitlines()
+    assert any(e.startswith("pg:drain_stop:#1:") for e in events)
+    assert any(e.startswith("pg:drain_stop:#2:") for e in events)
+    assert "via=postgres" in res.stdout
+
+    # 2. Revert path clears drain even if backend restart fails
+    ctx_rev = _setup_drain_deploy_env(
+        tmp_path / "rev",
+        drain_statuses=[
+            {
+                "draining": True,
+                "expired": False,
+                "remaining_seconds": 800,
+                "in_progress_conversations": 0,
+                "in_progress_subagents": 0,
+                "claimed_pending_automations": 0,
+                "running_automations": 0,
+                "pending_automations": 0,
+                "idle": True,
+                "in_progress_items": [],
+            }
+        ],
+        fail_post_drain_step=True,
+        backend_stop_fails=True,
+    )
+    (tmp_path / "rev").mkdir(exist_ok=True)
+    res_rev = _run_deploy(ctx_rev, tmp_path / "rev")
+    assert res_rev.returncode != 0
+    rev_events = Path(ctx_rev["events_trace"]).read_text().splitlines()
+    assert any(e.startswith("drain:start:") for e in rev_events)
+    assert any(e.startswith("pg:drain_stop:#1:") for e in rev_events)
+
+    # 3. Total failure across all 3 attempts keeps BACKEND_DRAIN_STARTED=1 and logs manual SQL
+    script_fail = f"""
+set -uo pipefail
+DALTON_DEPLOY_LIB_ONLY=1
+source "{_DEPLOY_SCRIPT}"
+BACKEND_DRAIN_STARTED=1
+BACKEND_DRAIN_ID="deploy-test-999"
+_stop_backend_drain_via_postgres() {{ echo "pg down"; return 1; }}
+_backend_drain_cmd_timeout() {{ echo "backend down"; return 1; }}
+sleep() {{ :; }}
+rc=0
+_stop_backend_drain || rc=$?
+echo "FINAL_RC=$rc FLAG=$BACKEND_DRAIN_STARTED"
+"""
+    res_fail = subprocess.run(["bash", "-c", script_fail], capture_output=True, text=True, check=False)
+    assert "FINAL_RC=1 FLAG=1" in res_fail.stdout
+    assert "failed to clear backend drain mode after 3 attempts" in res_fail.stderr
+    assert "UPDATE dalton_backend_drain SET draining = FALSE" in res_fail.stderr
 
 
 def test_deploy_wait_full_idle_flag_uses_legacy_wait_script_and_skips_drain(
@@ -361,65 +701,15 @@ def test_deploy_wait_full_idle_flag_uses_legacy_wait_script_and_skips_drain(
     assert not any(e.startswith("drain:") for e in events)
 
 
-def test_deploy_revert_clears_backend_drain_if_restart_fails(tmp_path: Path) -> None:
-    ctx = _setup_drain_deploy_env(
-        tmp_path,
-        drain_statuses=[
-            {
-                "draining": True,
-                "expired": False,
-                "remaining_seconds": 800,
-                "in_progress_conversations": 0,
-                "in_progress_subagents": 0,
-                "pending_automations": 0,
-                "running_automations": 0,
-                "idle": True,
-                "in_progress_items": [],
-            }
-        ],
-        fail_post_drain_step=True,
-    )
-    res = _run_deploy(ctx, tmp_path)
-    assert res.returncode != 0
-    events = Path(ctx["events_trace"]).read_text().splitlines()
-    assert any(e.startswith("drain:start:") for e in events)
-    assert any(e.startswith("drain:stop:") for e in events)
-
-
-def test_deploy_drain_first_rollout_table_missing_degrades_gracefully(tmp_path: Path) -> None:
-    ctx = _setup_drain_deploy_env(
-        tmp_path,
-        drain_start_rc=3,
-        drain_statuses=[
-            {
-                "draining": False,
-                "expired": False,
-                "table_ready": False,
-                "remaining_seconds": None,
-                "in_progress_conversations": 0,
-                "in_progress_subagents": 0,
-                "pending_automations": 0,
-                "running_automations": 0,
-                "idle": True,
-                "in_progress_items": [],
-            }
-        ],
-    )
-    res = _run_deploy(ctx, tmp_path)
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert "not ready yet (first rollout)" in res.stderr
-    events = Path(ctx["events_trace"]).read_text().splitlines()
-    assert any(e.startswith("docker:restart:") for e in events)
-
-
-def test_standalone_upgrade_drain_helpers_idle_and_deadline(tmp_path: Path) -> None:
+def test_standalone_upgrade_drain_helpers_hardening_and_exit_cleanup(tmp_path: Path) -> None:
     upgrade_script = _REPO_ROOT / "scripts/standalone/upgrade.sh"
     src = upgrade_script.read_text(encoding="utf-8")
-    start_marker = "BACKEND_DRAIN_STARTED=0\n"
+    # Ensure cleanup() trap calls stop_backend_drain_if_started
+    assert "stop_backend_drain_if_started" in src[src.index("cleanup() {") : src.index("trap cleanup EXIT")]
+
+    start_marker = "sanitize_drain_token() {\n"
     end_marker = "\ndrain_backend_before_stop\n"
-    idx_s = src.index(start_marker)
-    idx_e = src.index(end_marker)
-    helper_block = src[idx_s:idx_e]
+    helper_block = src[src.index(start_marker) : src.index(end_marker)]
 
     statuses_file = tmp_path / "up_statuses.jsonl"
     statuses_file.write_text(
@@ -430,10 +720,11 @@ def test_standalone_upgrade_drain_helpers_idle_and_deadline(tmp_path: Path) -> N
                         "draining": True,
                         "expired": False,
                         "remaining_seconds": 60,
-                        "in_progress_conversations": 1,
+                        "in_progress_conversations": 0,
                         "in_progress_subagents": 0,
-                        "pending_automations": 1,
+                        "claimed_pending_automations": 1,
                         "running_automations": 0,
+                        "pending_automations": 1,
                         "idle": False,
                         "in_progress_items": [],
                     }
@@ -445,8 +736,9 @@ def test_standalone_upgrade_drain_helpers_idle_and_deadline(tmp_path: Path) -> N
                         "remaining_seconds": 0,
                         "in_progress_conversations": 1,
                         "in_progress_subagents": 0,
-                        "pending_automations": 1,
+                        "claimed_pending_automations": 1,
                         "running_automations": 0,
+                        "pending_automations": 1,
                         "idle": False,
                         "in_progress_items": [
                             {
@@ -472,16 +764,34 @@ set -euo pipefail
 info() {{ echo "INFO: $*"; }}
 ok() {{ echo "OK: $*"; }}
 warn() {{ echo "WARN: $*"; }}
-compose_cmd() {{
+err() {{ echo "ERR: $*" >&2; }}
+MIG_DB_USER="postgres"
+MIG_DB_NAME="postgres"
+BACKEND_DRAIN_STARTED=0
+BACKEND_DRAIN_ID=""
+BACKEND_DRAIN_TARGET="default"
+sleep() {{ :; }}
+compose_cmd_timeout() {{
+  shift
   if [[ "$1" == "ps" ]]; then
     echo "backend"
     return 0
   fi
   if [[ "$1" == "exec" ]]; then
+    if [[ "$*" == *"DALTON_DRAIN_STOPPED"* ]]; then
+      echo "upgrade_pg:stop" >> "{trace_file}"
+      echo "DALTON_DRAIN_STOPPED"
+      return 0
+    fi
+    if [[ "$*" == *"DALTON_DRAIN_RESTARTING"* ]]; then
+      echo "upgrade_pg:mark_restarting" >> "{trace_file}"
+      echo "DALTON_DRAIN_RESTARTING"
+      return 0
+    fi
     local subcmd=""
     for tok in "$@"; do
       case "$tok" in
-        start|status|stop) subcmd="$tok"; break ;;
+        start|status|stop|mark-restarting) subcmd="$tok"; break ;;
       esac
     done
     echo "upgrade_drain:${{subcmd}}" >> "{trace_file}"
@@ -497,27 +807,28 @@ compose_cmd() {{
       echo "$((idx + 1))" > "{idx_file}"
       sed -n "${{line_no}}p" "{statuses_file}"
       return 0
-    elif [[ "$subcmd" == "stop" ]]; then
-      echo '{{"draining": false}}'
-      return 0
     fi
   fi
   return 0
 }}
+{helper_block}
+trap 'stop_backend_drain_if_started || true' EXIT
 DALTON_DRAIN_DEADLINE_MIN=3
 DALTON_DRAIN_POLL_S=0
-{helper_block}
 drain_backend_before_stop
-stop_backend_drain_if_started
+# Simulate abort before normal post-health stop -> EXIT trap must clear drain via postgres
+exit 1
 """
     res = subprocess.run(["bash", "-c", runner], capture_output=True, text=True, check=False)
-    assert res.returncode == 0, res.stdout + res.stderr
+    assert res.returncode == 1
+    assert "Invalid DALTON_DRAIN_POLL_S='0'; falling back to 30s." in res.stdout
     assert "Backend drain deadline reached (3m)" in res.stdout
     assert "interrupted [conversation] user=Bob title=Standalone Macro Review started_at=2026-11-30T14:00:00+00:00" in res.stdout
-    assert "Backend drain mode cleared." in res.stdout
+    assert "Backend drain mode cleared" in res.stdout
     assert trace_file.read_text().splitlines() == [
         "upgrade_drain:start",
         "upgrade_drain:status",
         "upgrade_drain:status",
-        "upgrade_drain:stop",
+        "upgrade_pg:mark_restarting",
+        "upgrade_pg:stop",
     ]

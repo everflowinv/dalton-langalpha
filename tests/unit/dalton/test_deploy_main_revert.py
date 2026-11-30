@@ -71,7 +71,20 @@ def _make_fake_docker(
 echo "docker:$*" >> "{trace}"
 case "$1" in
   exec)
-    if echo "$*" | grep -q "alembic_version_dalton"; then
+    if echo "$*" | grep -q "src.server.ops.drain"; then
+      if echo "$*" | grep -q " status"; then
+        echo '{{"draining":true,"expired":false,"remaining_seconds":900,"in_progress_conversations":0,"in_progress_subagents":0,"claimed_pending_automations":0,"running_automations":0,"pending_automations":0,"idle":true,"in_progress_items":[]}}'
+      else
+        echo '{{"draining":true}}'
+      fi
+      exit 0
+    elif echo "$*" | grep -q "DALTON_DRAIN_STOPPED"; then
+      echo "DALTON_DRAIN_STOPPED"
+      exit 0
+    elif echo "$*" | grep -q "DALTON_DRAIN_RESTARTING"; then
+      echo "DALTON_DRAIN_RESTARTING"
+      exit 0
+    elif echo "$*" | grep -q "alembic_version_dalton"; then
       n=$(( $(cat "{attempt_file}") + 1 ))
       echo "$n" > "{attempt_file}"
       if [ "{sleep_dalton_s}" != "0" ]; then
