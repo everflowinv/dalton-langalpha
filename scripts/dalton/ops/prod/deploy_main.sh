@@ -7394,6 +7394,7 @@ from pathlib import Path
 
 d = Path(sys.argv[1])
 b = d / "baseline-snapshot.json"
+bd = None
 if b.is_file():
     try:
         bd = json.loads(b.read_text(encoding="utf-8"))
@@ -7412,7 +7413,19 @@ if j.is_file():
             and jd.get("completed") is False
             and str(jd.get("operation") or "").strip() in ("switch_b4", "rollback_b4", "switch_b5", "rollback_b5")
         ):
-            print(f"handoff-journal.json has incomplete operation={jd.get('operation')!r}")
+            j_op = str(jd.get("operation") or "").strip()
+            ab = str(bd.get("active_batch") or "").strip() if isinstance(bd, dict) else ""
+            if j_op in ("switch_b4", "switch_b5") and ab in ("b4", "b5"):
+                rb_script = (
+                    "rollback_batch5_connectors.sh" if j_op == "switch_b5" else "rollback_batch4_connectors.sh"
+                )
+                print(
+                    f"active_batch={ab!r} pointer updated but handoff-journal.json {j_op} is incomplete "
+                    f"(completed=false, operation_id={jd.get('operation_id')!r}); "
+                    f"run {rb_script} to rollback OR finish Step 10 gate reopen + journal-set completed=true first"
+                )
+            else:
+                print(f"handoff-journal.json has incomplete operation={j_op!r}")
             sys.exit(1)
     except Exception as exc:
         print(f"handoff-journal.json unreadable: {exc}")

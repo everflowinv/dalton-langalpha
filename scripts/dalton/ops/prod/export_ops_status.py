@@ -1728,8 +1728,10 @@ def update_short_observation_state(
                 "http_200_samples": 0,
                 "non_200_samples": 0,
                 "draining_true_samples": 0,
+                "forwarding_persist_failure_samples": 0,
                 "last_http_status": None,
                 "last_draining": None,
+                "last_forwarding_persisted": None,
                 "last_raw_counters": {},
                 "last_cumulative_counters": {},
                 "accumulated": {},
@@ -1739,6 +1741,8 @@ def update_short_observation_state(
         svc.setdefault("unreconciled_boot_change_count", 0)
         svc.setdefault("unreconciled_boot_changes", [])
         svc.setdefault("counter_regressions", [])
+        svc.setdefault("forwarding_persist_failure_samples", 0)
+        svc.setdefault("last_forwarding_persisted", None)
         svc.setdefault("last_cumulative_counters", {})
         svc["last_http_status"] = http_status
         if http_status == 200 and isinstance(health, dict):
@@ -1748,6 +1752,15 @@ def update_short_observation_state(
             svc["last_draining"] = raw_draining if isinstance(raw_draining, bool) else None
             if draining:
                 svc["draining_true_samples"] = int(svc.get("draining_true_samples", 0)) + 1
+            prev_persisted = svc.get("last_forwarding_persisted")
+            has_persisted_flag = "forwarding_metrics_persisted" in health
+            cur_persisted = (
+                health.get("forwarding_metrics_persisted")
+                if has_persisted_flag and isinstance(health.get("forwarding_metrics_persisted"), bool)
+                else None
+            )
+            if has_persisted_flag:
+                svc["last_forwarding_persisted"] = cur_persisted
             if not is_live_now:
                 # Never accumulate counters before t_metrics_live baseline is established.
                 return
@@ -1771,22 +1784,39 @@ def update_short_observation_state(
                 return
             if not svc_valid:
                 return
+            if cur_persisted is False:
+                svc["forwarding_persist_failure_samples"] = (
+                    int(svc.get("forwarding_persist_failure_samples", 0)) + 1
+                )
             prev_boot = svc.get("last_boot_id")
             boot_changed = bool(cur_boot and prev_boot and cur_boot != prev_boot)
             prev_boot_final_maps: dict[str, Any] = {}
-            reconciled_this_boot = False
+            has_prev_final_maps = False
             if boot_changed:
                 svc["boot_changes"] = int(svc.get("boot_changes", 0)) + 1
                 prev_final_obj = health.get("previous_boot_final_counters")
-                if (
+                prev_boot_matches = (
                     isinstance(prev_final_obj, dict)
                     and str(prev_final_obj.get("boot_id") or "").strip() == str(prev_boot)
-                    and all(isinstance(prev_final_obj.get(fn), dict) for fn in counter_fields)
-                ):
-                    reconciled_this_boot = True
-                    svc["reconciled_boot_changes"] = int(svc.get("reconciled_boot_changes", 0)) + 1
+                )
+                prev_fields_present = prev_boot_matches and all(
+                    isinstance(prev_final_obj.get(fn), dict) for fn in counter_fields
+                )
+                if prev_fields_present:
+                    has_prev_final_maps = True
                     for fn in counter_fields:
                         prev_boot_final_maps[fn] = prev_final_obj.get(fn)
+                prev_clean_shutdown = (
+                    isinstance(prev_final_obj, dict)
+                    and prev_final_obj.get("clean_shutdown") is True
+                )
+                reconciled_this_boot = (
+                    has_prev_final_maps
+                    and prev_clean_shutdown
+                    and (prev_persisted is not False)
+                )
+                if reconciled_this_boot:
+                    svc["reconciled_boot_changes"] = int(svc.get("reconciled_boot_changes", 0)) + 1
                 else:
                     svc["unreconciled_boot_change_count"] = (
                         int(svc.get("unreconciled_boot_change_count", 0)) + 1
@@ -1797,11 +1827,16 @@ def update_short_observation_state(
                         if isinstance(prev_final_obj, dict)
                         else None
                     )
-                    reason = (
-                        "missing_previous_boot_final_counters"
-                        if not isinstance(prev_final_obj, dict)
-                        else f"previous_boot_id_mismatch(expected={prev_boot}, got={prev_reported})"
-                    )
+                    if not isinstance(prev_final_obj, dict):
+                        reason = "missing_previous_boot_final_counters"
+                    elif not prev_boot_matches:
+                        reason = f"previous_boot_id_mismatch(expected={prev_boot}, got={prev_reported})"
+                    elif not prev_fields_present:
+                        reason = "incomplete_previous_boot_final_counters"
+                    elif prev_persisted is False:
+                        reason = "previous_boot_forwarding_metrics_persist_failed"
+                    else:
+                        reason = "unclean_bridge_shutdown_cannot_prove_zero"
                     unrec_list.append(
                         {
                             "start": prev_sample_at_before,
@@ -1828,7 +1863,7 @@ def update_short_observation_state(
                         cur_map,
                         boot_changed=boot_changed,
                         prev_boot_final_raw=(
-                            prev_boot_final_maps.get(field_name) if reconciled_this_boot else None
+                            prev_boot_final_maps.get(field_name) if has_prev_final_maps else None
                         ),
                         field_name=field_name,
                         ts_iso=ts_iso,

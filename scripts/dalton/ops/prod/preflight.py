@@ -8513,8 +8513,10 @@ def verify_rollback_target(
 
     # Strict combination validation of active_batch + pending_transition + journal operation/completed.
     # Require positive current-operation evidence (matching batch operation, non-empty operation_id,
-    # matching snapshot), listing supported mid-registration interruption states as narrow exceptions:
+    # matching snapshot), listing supported mid-registration/finalizing interruption states as narrow exceptions:
     #   1) steady_completed_switch: active_batch==b4, pending is None, completed switch_b4 journal.
+    #   1b) steady_switch_finalizing: Step 10 wrote active_batch==b4 & pending_transition==null, then
+    #       gate-set or gate-verify failed (or re-closed) before journal-set wrote completed=true.
     #   2) steady_rollback_reg_interrupted: active_batch==b4, pending is None, rollback_b4 journal
     #      written (completed=False) right before pending_transition write failed/interrupted.
     #   3) early_switch_active: active_batch==b3b, pending switch b3b->b4, incomplete switch_b4 journal.
@@ -8535,6 +8537,15 @@ def verify_rollback_target(
         and j_completed is True
         and bool(j_op_id)
     )
+    steady_switch_finalizing = (
+        active_batch == from_batch
+        and pending is None
+        and j_op == switch_op
+        and j_completed is False
+        and bool(j_op_id)
+        and bool(j_snap)
+        and bool(rb_snap_recorded)
+    )
     steady_rollback_reg_interrupted = (
         active_batch == from_batch
         and pending is None
@@ -8542,7 +8553,9 @@ def verify_rollback_target(
         and j_completed is False
         and bool(j_op_id)
     )
-    steady_matches = steady_completed_switch or steady_rollback_reg_interrupted
+    steady_matches = (
+        steady_completed_switch or steady_switch_finalizing or steady_rollback_reg_interrupted
+    )
 
     early_switch_active = (
         active_batch == to_batch
@@ -8987,6 +9000,9 @@ def record_b4_forwarding_baseline(
         "baseline_reconciled_boot_changes_8960": int(lb_svc.get("reconciled_boot_changes", 0) or 0),
         "baseline_unreconciled_boot_change_count_8960": int(
             lb_svc.get("unreconciled_boot_change_count", 0) or 0
+        ),
+        "baseline_forwarding_persist_failure_samples_8960": int(
+            lb_svc.get("forwarding_persist_failure_samples", 0) or 0
         ),
         "baseline_legacy_forwarded_calls_by_route": calls_base,
         "baseline_legacy_forwarded_ingests_by_target": ingests_base,
@@ -9513,6 +9529,30 @@ def evaluate_b4_forwarding_exit(
         errors.append(
             f"legacy_bridge_8960 unhealthy at last sample "
             f"(last_http_status={lb_svc.get('last_http_status')!r}, last_draining={lb_svc.get('last_draining')!r})"
+        )
+
+    base_persist_fail = fwd_base.get("baseline_forwarding_persist_failure_samples_8960", 0)
+    cur_persist_fail = lb_svc.get("forwarding_persist_failure_samples", 0)
+    if (
+        isinstance(base_persist_fail, int)
+        and not isinstance(base_persist_fail, bool)
+        and isinstance(cur_persist_fail, int)
+        and not isinstance(cur_persist_fail, bool)
+        and cur_persist_fail > base_persist_fail
+    ) or lb_svc.get("last_forwarding_persisted") is False:
+        gaps.append(
+            {
+                "kind": "forwarding_ledger_persist_failed",
+                "start": str(win_start_dt.isoformat() if win_start_dt else ""),
+                "end": str(obs.get("last_sample_at") or ""),
+                "duration_seconds": 0.0,
+                "reason": (
+                    f"legacy_bridge_8960 forwarding ledger persistence failed during B4 window "
+                    f"(last_forwarding_persisted={lb_svc.get('last_forwarding_persisted')!r}, "
+                    f"persist_failure_samples={cur_persist_fail!r} vs baseline={base_persist_fail!r}); "
+                    f"cannot prove forwarding traffic is zero"
+                ),
+            }
         )
 
     lb_acc = lb_svc.get("accumulated")

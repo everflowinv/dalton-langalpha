@@ -638,17 +638,22 @@ class MarketDigestPartitionStore:
     def _find_db_receipt_by_doc_key(self, doc_key: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
         if not doc_key or not self.mail_db.is_file():
             return None
+        conn: sqlite3.Connection | None = None
         try:
-            with sqlite3.connect(self.mail_db, timeout=10) as conn:
-                conn.row_factory = sqlite3.Row
-                row = conn.execute(
-                    "SELECT manifest_json, receipt_json FROM sales_ingest_receipts WHERE doc_key = ?",
-                    (doc_key,),
-                ).fetchone()
+            conn = sqlite3.connect(self.mail_db.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+            conn.execute("PRAGMA query_only=ON")
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT manifest_json, receipt_json FROM sales_ingest_receipts WHERE doc_key = ?",
+                (doc_key,),
+            ).fetchone()
             if row and row["receipt_json"]:
                 return json.loads(row["manifest_json"]), json.loads(row["receipt_json"])
         except (sqlite3.Error, ValueError):
             return None
+        finally:
+            if conn is not None:
+                conn.close()
         return None
 
     def _find_audit_by_doc_key(self, doc_key: str) -> dict[str, Any] | None:
@@ -899,9 +904,9 @@ class MarketDigestPartitionStore:
         else:
             received_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-        self.ensure_schema()
         manifest = self._load_manifest()
         if not dry_run:
+            self.ensure_schema()
             if request_id:
                 db_pair = self._find_db_receipt_by_request_id(request_id)
                 audit_prior = self._find_audit_by_request_id(request_id)

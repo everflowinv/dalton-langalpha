@@ -7704,6 +7704,8 @@ class ResearchDataBridge:
         self._legacy_forwarded_ingests_by_target: dict[str, dict[str, int]] = {}
         self._forwarding_metrics_lock = threading.Lock()
         self._forwarding_metrics_persisted: bool = False
+        self._forwarding_ledger_dirty: bool = False
+        self._forwarding_clean_shutdown: bool = False
         self._previous_boot_id: str | None = None
         self._previous_boot_final_counters: dict[str, Any] | None = None
         self._cumulative_forwarded_calls_by_route: dict[str, dict[str, int]] = {}
@@ -7866,11 +7868,12 @@ class ResearchDataBridge:
             out[str(k)] = clean
         return out
 
-    def _persist_forwarding_metrics_locked(self) -> bool:
+    def _persist_forwarding_metrics_locked(self, *, clean_shutdown: bool = False) -> bool:
         path = self._forwarding_metrics_ledger_path()
         payload = {
             "schema_version": 1,
             "current_boot_id": str(getattr(self, "boot_id", "") or ""),
+            "clean_shutdown": bool(clean_shutdown),
             "previous_boot_id": getattr(self, "_previous_boot_id", None),
             "previous_boot_final_counters": getattr(self, "_previous_boot_final_counters", None),
             "current_boot_counters": {
@@ -7912,11 +7915,26 @@ class ResearchDataBridge:
                     pass
                 raise
             self._forwarding_metrics_persisted = True
+            self._forwarding_ledger_dirty = False
+            self._forwarding_clean_shutdown = bool(clean_shutdown)
             return True
         except OSError as exc:
             logger.warning("Failed to persist bridge forwarding metrics ledger (%s): %s", path, exc)
             self._forwarding_metrics_persisted = False
+            self._forwarding_ledger_dirty = True
+            self._forwarding_clean_shutdown = False
             return False
+
+    def finalize_forwarding_metrics_shutdown(self) -> bool:
+        """Flush final forwarding counters and seal `clean_shutdown=True` during graceful bridge shutdown."""
+        lock = getattr(self, "_forwarding_metrics_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._forwarding_metrics_lock = lock
+        with lock:
+            if getattr(self, "cfg", None) is not None and getattr(self, "boot_id", None):
+                return self._persist_forwarding_metrics_locked(clean_shutdown=True)
+            return True
 
     def _init_forwarding_metrics_ledger(self) -> None:
         """Load persisted cross-restart forwarding ledger and link previous boot_id final counters."""
@@ -7940,6 +7958,7 @@ class ResearchDataBridge:
                         if isinstance(prev_counters, dict):
                             self._previous_boot_final_counters = {
                                 "boot_id": prev_boot,
+                                "clean_shutdown": bool(disk.get("clean_shutdown") is True),
                                 "route_metrics": self._clone_counter_map(
                                     prev_counters.get("route_metrics")
                                 ),
@@ -7956,7 +7975,7 @@ class ResearchDataBridge:
                     self._cumulative_forwarded_ingests_by_target = self._clone_counter_map(
                         disk.get("cumulative_forwarded_ingests_by_target")
                     )
-            self._persist_forwarding_metrics_locked()
+            self._persist_forwarding_metrics_locked(clean_shutdown=False)
 
     def _bump_forwarding_bucket(
         self,
@@ -7967,6 +7986,7 @@ class ResearchDataBridge:
         is_probe: bool,
         is_timeout: bool,
         is_5xx: bool,
+        already_counted_real: bool = False,
     ) -> None:
         bucket = store.setdefault(key, self._new_bridge_metric_bucket())
         if is_probe:
@@ -7974,7 +7994,8 @@ class ResearchDataBridge:
             if ok:
                 bucket["probe_ok"] = int(bucket.get("probe_ok", 0)) + 1
         else:
-            bucket["real"] = int(bucket.get("real", 0)) + 1
+            if not already_counted_real:
+                bucket["real"] = int(bucket.get("real", 0)) + 1
             if ok:
                 bucket["real_ok"] = int(bucket.get("real_ok", 0)) + 1
         if not ok:
@@ -7984,6 +8005,50 @@ class ResearchDataBridge:
         if is_5xx:
             bucket["server_5xx"] = int(bucket.get("server_5xx", 0)) + 1
 
+    def _begin_real_forwarded_call(self, route: str) -> bool:
+        """Write-ahead count + atomic ledger flush for a real forwarded MCP call before contacting :8951."""
+        key = str(route or "unknown").strip().lower() or "unknown"
+        lock = getattr(self, "_forwarding_metrics_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._forwarding_metrics_lock = lock
+        with lock:
+            bucket = self._legacy_forwarded_calls_by_route.setdefault(
+                key, self._new_bridge_metric_bucket()
+            )
+            bucket["real"] = int(bucket.get("real", 0)) + 1
+            cum_calls = getattr(self, "_cumulative_forwarded_calls_by_route", None)
+            if cum_calls is None:
+                cum_calls = {}
+                self._cumulative_forwarded_calls_by_route = cum_calls
+            cum_bucket = cum_calls.setdefault(key, self._new_bridge_metric_bucket())
+            cum_bucket["real"] = int(cum_bucket.get("real", 0)) + 1
+            if getattr(self, "cfg", None) is not None and getattr(self, "boot_id", None):
+                return self._persist_forwarding_metrics_locked(clean_shutdown=False)
+            return True
+
+    def _begin_real_forwarded_ingest(self, target: str) -> bool:
+        """Write-ahead count + atomic ledger flush for a real forwarded ingest before contacting :8951."""
+        key = str(target or "unknown").strip().lower() or "unknown"
+        lock = getattr(self, "_forwarding_metrics_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._forwarding_metrics_lock = lock
+        with lock:
+            bucket = self._legacy_forwarded_ingests_by_target.setdefault(
+                key, self._new_bridge_metric_bucket()
+            )
+            bucket["real"] = int(bucket.get("real", 0)) + 1
+            cum_ingests = getattr(self, "_cumulative_forwarded_ingests_by_target", None)
+            if cum_ingests is None:
+                cum_ingests = {}
+                self._cumulative_forwarded_ingests_by_target = cum_ingests
+            cum_bucket = cum_ingests.setdefault(key, self._new_bridge_metric_bucket())
+            cum_bucket["real"] = int(cum_bucket.get("real", 0)) + 1
+            if getattr(self, "cfg", None) is not None and getattr(self, "boot_id", None):
+                return self._persist_forwarding_metrics_locked(clean_shutdown=False)
+            return True
+
     def _record_forwarded_call_metric(
         self,
         route: str,
@@ -7992,6 +8057,7 @@ class ResearchDataBridge:
         is_probe: bool,
         is_timeout: bool = False,
         is_5xx: bool = False,
+        already_counted_real: bool = False,
     ) -> None:
         key = str(route or "unknown").strip().lower() or "unknown"
         lock = getattr(self, "_forwarding_metrics_lock", None)
@@ -8006,6 +8072,7 @@ class ResearchDataBridge:
                 is_probe=is_probe,
                 is_timeout=is_timeout,
                 is_5xx=is_5xx,
+                already_counted_real=already_counted_real,
             )
             cum_calls = getattr(self, "_cumulative_forwarded_calls_by_route", None)
             if cum_calls is None:
@@ -8018,9 +8085,10 @@ class ResearchDataBridge:
                 is_probe=is_probe,
                 is_timeout=is_timeout,
                 is_5xx=is_5xx,
+                already_counted_real=already_counted_real,
             )
-            if getattr(self, "cfg", None) is not None and getattr(self, "boot_id", None):
-                self._persist_forwarding_metrics_locked()
+            if (not is_probe) and getattr(self, "cfg", None) is not None and getattr(self, "boot_id", None):
+                self._persist_forwarding_metrics_locked(clean_shutdown=False)
 
     def _record_forwarded_ingest_metric(
         self,
@@ -8030,6 +8098,7 @@ class ResearchDataBridge:
         is_probe: bool,
         is_timeout: bool = False,
         is_5xx: bool = False,
+        already_counted_real: bool = False,
     ) -> None:
         key = str(target or "unknown").strip().lower() or "unknown"
         lock = getattr(self, "_forwarding_metrics_lock", None)
@@ -8044,6 +8113,7 @@ class ResearchDataBridge:
                 is_probe=is_probe,
                 is_timeout=is_timeout,
                 is_5xx=is_5xx,
+                already_counted_real=already_counted_real,
             )
             cum_ingests = getattr(self, "_cumulative_forwarded_ingests_by_target", None)
             if cum_ingests is None:
@@ -8056,9 +8126,10 @@ class ResearchDataBridge:
                 is_probe=is_probe,
                 is_timeout=is_timeout,
                 is_5xx=is_5xx,
+                already_counted_real=already_counted_real,
             )
-            if getattr(self, "cfg", None) is not None and getattr(self, "boot_id", None):
-                self._persist_forwarding_metrics_locked()
+            if (not is_probe) and getattr(self, "cfg", None) is not None and getattr(self, "boot_id", None):
+                self._persist_forwarding_metrics_locked(clean_shutdown=False)
 
     def route_metrics_snapshot(self) -> dict[str, dict[str, int]]:
         return {k: dict(v) for k, v in self._route_metrics.items()}
@@ -8075,6 +8146,7 @@ class ResearchDataBridge:
             return None
         return {
             "boot_id": str(prev.get("boot_id") or ""),
+            "clean_shutdown": bool(prev.get("clean_shutdown") is True),
             "route_metrics": self._clone_counter_map(prev.get("route_metrics")),
             "legacy_forwarded_calls_by_route": self._clone_counter_map(
                 prev.get("legacy_forwarded_calls_by_route")
@@ -9568,6 +9640,38 @@ class ResearchDataBridge:
             "method": "tools/call",
             "params": {"name": rh_tool_name, "arguments": fwd_args},
         }
+        pre_counted_real = False
+        if not is_controlled_probe:
+            if not self._begin_real_forwarded_call(cleaned_route):
+                logger.error(
+                    "research-host forward refused: failed to persist forwarding metrics ledger "
+                    "corr=%s connector=%s route=%s",
+                    corr_id,
+                    connector_id,
+                    route,
+                )
+                self._record_forwarded_call_metric(
+                    cleaned_route,
+                    ok=False,
+                    is_probe=False,
+                    is_5xx=True,
+                    already_counted_real=True,
+                )
+                return self._wrap_research_host_mcp_reply(
+                    req_id,
+                    {
+                        "ok": False,
+                        "status": "ledger_persist_failed",
+                        "error_code": "forwarding_metrics_persist_failed",
+                        "connector": connector_id,
+                        "error": (
+                            f"research-host connector '{connector_id}' refused forwarding: "
+                            "failed to persist forwarding metrics ledger."
+                        ),
+                    },
+                    is_error=True,
+                )
+            pre_counted_real = True
         try:
             resp = await self._post_research_host_json(
                 url,
@@ -9577,7 +9681,11 @@ class ResearchDataBridge:
             )
         except (asyncio.TimeoutError, httpx.TimeoutException):
             self._record_forwarded_call_metric(
-                cleaned_route, ok=False, is_probe=is_controlled_probe, is_timeout=True
+                cleaned_route,
+                ok=False,
+                is_probe=is_controlled_probe,
+                is_timeout=True,
+                already_counted_real=pre_counted_real,
             )
             logger.warning(
                 "research-host forward timeout corr=%s connector=%s route=%s tool=%s timeout_s=%d",
@@ -9602,7 +9710,11 @@ class ResearchDataBridge:
             )
         except (httpx.HTTPError, OSError) as exc:
             self._record_forwarded_call_metric(
-                cleaned_route, ok=False, is_probe=is_controlled_probe, is_5xx=True
+                cleaned_route,
+                ok=False,
+                is_probe=is_controlled_probe,
+                is_5xx=True,
+                already_counted_real=pre_counted_real,
             )
             logger.warning(
                 "research-host forward unavailable corr=%s connector=%s route=%s err=%s",
@@ -9652,7 +9764,10 @@ class ResearchDataBridge:
                     img_block, img_err = self._load_research_host_image_block(restored)
                     if img_err is not None:
                         self._record_forwarded_call_metric(
-                            cleaned_route, ok=False, is_probe=is_controlled_probe
+                            cleaned_route,
+                            ok=False,
+                            is_probe=is_controlled_probe,
+                            already_counted_real=pre_counted_real,
                         )
                         return self._wrap_research_host_mcp_reply(
                             req_id,
@@ -9672,6 +9787,7 @@ class ResearchDataBridge:
                     ok=not reply_is_err,
                     is_probe=is_controlled_probe,
                     is_timeout=is_to,
+                    already_counted_real=pre_counted_real,
                 )
                 return self._wrap_research_host_mcp_reply(
                     req_id,
@@ -9680,7 +9796,11 @@ class ResearchDataBridge:
                     extra_content_blocks=extra_blocks or None,
                 )
             self._record_forwarded_call_metric(
-                cleaned_route, ok=False, is_probe=is_controlled_probe, is_5xx=True
+                cleaned_route,
+                ok=False,
+                is_probe=is_controlled_probe,
+                is_5xx=True,
+                already_counted_real=pre_counted_real,
             )
             return self._wrap_research_host_mcp_reply(
                 req_id,
@@ -9699,7 +9819,10 @@ class ResearchDataBridge:
 
         if status_code == 401:
             self._record_forwarded_call_metric(
-                cleaned_route, ok=False, is_probe=is_controlled_probe
+                cleaned_route,
+                ok=False,
+                is_probe=is_controlled_probe,
+                already_counted_real=pre_counted_real,
             )
             return self._wrap_research_host_mcp_reply(
                 req_id,
@@ -9724,6 +9847,7 @@ class ResearchDataBridge:
                 ok=False,
                 is_probe=is_controlled_probe,
                 is_5xx=(status_code >= 500),
+                already_counted_real=pre_counted_real,
             )
             out_err = dict(payload_err)
             out_err["ok"] = False
@@ -9763,6 +9887,7 @@ class ResearchDataBridge:
             ok=False,
             is_probe=is_controlled_probe,
             is_5xx=(status_code >= 500),
+            already_counted_real=pre_counted_real,
         )
         err_payload: dict[str, Any] = {
             "ok": False,
@@ -9832,6 +9957,31 @@ class ResearchDataBridge:
             getattr(self.cfg, "wiki_ingest_timeout_s", WIKI_INGEST_TIMEOUT_S)
             or WIKI_INGEST_TIMEOUT_S
         )
+        pre_counted_real = False
+        if not is_controlled_probe:
+            if not self._begin_real_forwarded_ingest(target_name):
+                logger.error(
+                    "research-host ingest forward refused: failed to persist forwarding metrics ledger target=%s",
+                    rh_target,
+                )
+                self._record_forwarded_ingest_metric(
+                    target_name,
+                    ok=False,
+                    is_probe=False,
+                    is_5xx=True,
+                    already_counted_real=True,
+                )
+                return 503, {
+                    "ok": False,
+                    "status": "ledger_persist_failed",
+                    "error_code": "forwarding_metrics_persist_failed",
+                    "connector": rh_target,
+                    "error": (
+                        f"research-host ingest '{rh_target}' refused forwarding: "
+                        "failed to persist forwarding metrics ledger."
+                    ),
+                }
+            pre_counted_real = True
         self._ingest_inflight = int(getattr(self, "_ingest_inflight", 0)) + 1
         try:
             resp = await self._post_research_host_json(
@@ -9842,7 +9992,12 @@ class ResearchDataBridge:
             )
         except (asyncio.TimeoutError, httpx.TimeoutException):
             self._record_forwarded_ingest_metric(
-                target_name, ok=False, is_probe=is_controlled_probe, is_timeout=True, is_5xx=True
+                target_name,
+                ok=False,
+                is_probe=is_controlled_probe,
+                is_timeout=True,
+                is_5xx=True,
+                already_counted_real=pre_counted_real,
             )
             return 504, {
                 "ok": False,
@@ -9855,7 +10010,11 @@ class ResearchDataBridge:
             }
         except (httpx.HTTPError, OSError) as exc:
             self._record_forwarded_ingest_metric(
-                target_name, ok=False, is_probe=is_controlled_probe, is_5xx=True
+                target_name,
+                ok=False,
+                is_probe=is_controlled_probe,
+                is_5xx=True,
+                already_counted_real=pre_counted_real,
             )
             return 502, {
                 "ok": False,
@@ -9892,6 +10051,7 @@ class ResearchDataBridge:
                 ok=is_ok,
                 is_probe=is_controlled_probe,
                 is_5xx=(status_code >= 500),
+                already_counted_real=pre_counted_real,
             )
             if is_controlled_probe:
                 out["controlled_probe"] = True
@@ -9902,6 +10062,7 @@ class ResearchDataBridge:
             ok=False,
             is_probe=is_controlled_probe,
             is_5xx=(eff_code >= 500),
+            already_counted_real=pre_counted_real,
         )
         return eff_code, {
             "ok": False,
@@ -11001,6 +11162,7 @@ class ResearchDataBridge:
         self._asr_startup_lock_failed = False
         self._asr_startup_lock_error = None
         self.release_asr_owner_lock()
+        self.finalize_forwarding_metrics_shutdown()
 
     @staticmethod
     def _parse_alphaengine_or_transcript_response(

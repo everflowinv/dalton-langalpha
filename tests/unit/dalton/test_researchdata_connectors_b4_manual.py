@@ -1831,15 +1831,25 @@ def test_rollback_b4_branch_a_stops_8960_first_refreshes_gp_and_prepares_8951(tm
         + "\n",
         encoding="utf-8",
     )
-    _set_b4_steady_state(h, snap, op_id="sw4-branch-a")
+    archive_p = h["cutover_dir"] / "archive-b4.json"
+    _write_valid_migration_archive(archive_p, [h["plan_file"]])
+    _set_b4_steady_state(
+        h,
+        snap,
+        op_id="sw4-branch-a",
+        journal_extra={
+            "automation_migration_operation_id": "sw4-branch-a",
+            "automation_migration_plan_id": "plan-b4-001",
+            "automation_migration_state": "applied",
+            "automation_migration_archive": str(archive_p),
+            "automation_migration_plan_files": [str(h["plan_file"])],
+        },
+    )
     h["set_ae_lock"]("research_host_8951")
     st = json.loads(h["state_file"].read_text(encoding="utf-8"))
     st["ae_holder"] = "research_host_8951"
     st["bridge_mcp_mode"] = "forward_migrated"
     h["state_file"].write_text(json.dumps(st), encoding="utf-8")
-
-    archive_p = h["cutover_dir"] / "archive-b4.json"
-    _write_valid_migration_archive(archive_p, [h["plan_file"]])
 
     r = subprocess.run(
         [
@@ -3063,10 +3073,13 @@ def test_rollback_b4_auto_reads_recorded_migration_archive_and_blocks_if_missing
         "--plan-file",
         str(p2),
     ]
-    assert json.loads(h1["journal_file"].read_text(encoding="utf-8"))["automation_migration_state"] == "rolled_back"
+    j1_done = json.loads(h1["journal_file"].read_text(encoding="utf-8"))
+    assert j1_done["completed"] is True
+    assert j1_done["automation_migration_state"] is None
+    assert j1_done["automation_migration_operation_id"] is None
 
     # Case B: migration recorded as applied (or pending where --verify-unapplied fails),
-    # and archive missing -> MUST fail closed BEFORE stopping services!
+    # and archive missing -> MUST reject BEFORE mutating journal, pointer, or gate!
     h2 = _build_b4_harness(tmp_path / "case_b")
     snap2 = _create_b4_pre_snapshot(h2)
     h2["baseline_file"].write_text(
@@ -3114,8 +3127,9 @@ def test_rollback_b4_auto_reads_recorded_migration_archive_and_blocks_if_missing
     )
     assert r2.returncode != 0
     assert "rollback-automations-archive-missing" in r2.stderr
-    assert json.loads(h2["adm_file"].read_text(encoding="utf-8"))["paused"] is True
-    # Pre-teardown verification stopped before booting out :8951 or :8960!
+    assert "REJECTED BEFORE STATE CHANGE" in r2.stderr
+    assert json.loads(h2["adm_file"].read_text(encoding="utf-8"))["paused"] is False
+    # Pre-mutation rejection left services, journal, pointer, and gate untouched!
     st2 = json.loads(h2["state_file"].read_text(encoding="utf-8"))
     assert "bootout:com.dalton.research-host" not in st2["events"]
     assert "bootout:com.dalton.researchdata-bridge" not in st2["events"]
@@ -3609,6 +3623,30 @@ def test_early_rollback_persists_pending_transition_before_gate_close_even_with_
     )
     assert r.returncode != 0
     assert "rollback-automations-archive-missing" in r.stderr
+    assert "REJECTED BEFORE STATE CHANGE" in r.stderr
+    # Round 5 pre-mutation rejection guarantee: missing archive rejects BEFORE touching pointer/journal/gate
+    bs_untouched = json.loads(h["baseline_file"].read_text(encoding="utf-8"))
+    assert bs_untouched["pending_transition"]["op"] == "switch"
+    assert json.loads(h["adm_file"].read_text(encoding="utf-8"))["paused"] is False
+
+    # Now provide a valid archive + force gate-set failure -> rollback MUST persist pending_transition
+    # with origin_transition='b3b->b4' BEFORE attempting gate close.
+    valid_arch = h["cutover_dir"] / "valid-early-arch.json"
+    _write_valid_migration_archive(valid_arch, [h["plan_file"]])
+    j_valid = json.loads(h["journal_file"].read_text(encoding="utf-8"))
+    j_valid["automation_migration_operation_id"] = "sw4-early-mig"
+    j_valid["automation_migration_plan_id"] = "plan-b4-001"
+    j_valid["automation_migration_archive"] = str(valid_arch)
+    h["journal_file"].write_text(json.dumps(j_valid), encoding="utf-8")
+    r_gate_fail = subprocess.run(
+        ["/bin/bash", str(ROLLBACK_B4_SH), str(snap), "--skip-idle-wait", "--no-db-lock"],
+        env={**h["env"], "FAKE_BACKEND_REJECT_GATE_VERIFY": "1"},
+        capture_output=True,
+        text=True,
+        timeout=25,
+        check=False,
+    )
+    assert r_gate_fail.returncode != 0
     bs = json.loads(h["baseline_file"].read_text(encoding="utf-8"))
     pt = bs["pending_transition"]
     assert isinstance(pt, dict)
@@ -3858,7 +3896,9 @@ def test_rollback_b4_migration_state_rolled_back_skips_repeat_and_pending_verifi
         str(h2["plan_file"]),
     ]
     j2 = json.loads(h2["journal_file"].read_text(encoding="utf-8"))
-    assert j2["automation_migration_state"] == "rolled_back"
+    assert j2["completed"] is True
+    assert j2["automation_migration_state"] is None
+    assert j2["automation_migration_operation_id"] is None
     assert j2["completed"] is True
 
     # Part 3: Direct unit test of real migrate_automation_instructions_b4.verify_plan_unapplied()
@@ -5010,11 +5050,13 @@ def test_rollback_b4_signal_corrupt_receipt_and_pre_gate_registration_failure_re
         check=False,
     )
     assert r1.returncode != 0
-    assert "GATE STATE: CLOSED" in r1.stderr
+    assert "GATE STATE: OPEN" in r1.stderr
+    assert "REJECTED BEFORE STATE CHANGE" in r1.stderr
     assert "verify-migration-receipt" in r1.stderr
+    assert json.loads(h1["adm_file"].read_text(encoding="utf-8"))["paused"] is False
     j1 = json.loads(h1["journal_file"].read_text(encoding="utf-8"))
-    assert j1["gate_state"] == "closed"
-    assert j1["last_error_step"] == "1/7 verify-migration-receipt"
+    assert j1["operation"] == "switch_b4"
+    assert j1["operation_id"] == "sw4-corrupt-rec"
 
     # Part 2: SIGTERM after gate close reports GATE STATE: CLOSED and persists next_action
     h2 = _build_b4_harness(tmp_path / "sigterm_after_close")
@@ -5205,11 +5247,13 @@ def test_forwarding_exit_bridge_restart_pre_restart_traffic_never_lost_and_windo
     fb_doc["switch_baseline"]["recorded_at"] = t0.isoformat()
     fb_path.write_text(json.dumps(fb_doc), encoding="utf-8")
 
-    # Now b1 receives 1 REAL forwarded call AFTER sample 1, then immediately restarts to b2 (b2 has 0 in memory)!
+    # Now b1 receives 1 REAL forwarded call AFTER sample 1, then gracefully restarts to b2 (b2 has 0 in memory)!
     b1._record_forwarded_call_metric("alphaengine", ok=True, is_probe=False)
+    assert b1.finalize_forwarding_metrics_shutdown() is True
     b2 = _make_min_bridge("boot-real-2")
     assert b2.legacy_forwarded_calls_snapshot() == {}
     assert b2.previous_boot_final_counters_snapshot()["boot_id"] == "boot-real-1"
+    assert b2.previous_boot_final_counters_snapshot()["clean_shutdown"] is True
     assert b2.previous_boot_final_counters_snapshot()["legacy_forwarded_calls_by_route"]["alphaengine"]["real"] == 1
 
     # Advance 14 days cleanly via sampler (boot-real-2 has 0 in-memory calls)
@@ -5366,11 +5410,12 @@ def test_forwarding_exit_bridge_restart_pre_restart_traffic_never_lost_and_windo
     assert payload_rst["switch_baseline"]["recorded_at"] == t0.isoformat()
     assert len(payload_rst["window_reset_history"]) == 1
 
-    # Pin reset recorded_at to t14, then run a clean 14d window with a reconciled 0-traffic restart (b2 -> b3)
+    # Pin reset recorded_at to t14, then run a clean 14d window with a reconciled 0-traffic planned restart (b2 -> b3)
     fb_rst = json.loads(fb_path.read_text(encoding="utf-8"))
     fb_rst["recorded_at"] = t14.isoformat()
     fb_path.write_text(json.dumps(fb_rst), encoding="utf-8")
 
+    assert b2.finalize_forwarding_metrics_shutdown() is True
     b3 = _make_min_bridge("boot-real-3")
     t28_start = t14 + timedelta(minutes=2)
     obs_clean = export_mod.update_short_observation_state(
@@ -5862,3 +5907,739 @@ def test_check_bridge_sh_b3b_steady_inline_comment_precedence_and_docker_ps_fail
     assert "5/7 list-sandboxes" in r_ps.stderr
     assert "GATE STATE: CLOSED" in r_ps.stderr
     assert json.loads(h["adm_file"].read_text(encoding="utf-8"))["paused"] is True
+
+
+# ---------------------------------------------------------------------------
+# Round 5: 6 High-Severity Fixes (Codex High #1-#5 + Grok High)
+# ---------------------------------------------------------------------------
+
+
+def test_r5_codex_high1_step10_post_baseline_rollback_and_deploy_main_guidance(tmp_path: Path) -> None:
+    """Codex High #1:
+    After Step 10 writes baseline pointer (`active_batch=b4`, `pending_transition=null`,
+    `rollback_snapshot_dir=<snap>`) while `handoff-journal.json` still has `switch_b4` with
+    `completed=false` (e.g. `gate-set` or `gate-verify` failed in Step 10):
+      1) `deploy_main.sh` cutover guard blocks with explicit guidance to either run
+         `rollback_batch4_connectors.sh` OR finish Step 10 gate reopen + `journal-set completed=true`.
+      2) `preflight.verify_rollback_target()` accepts this state.
+      3) One-click `rollback_batch4_connectors.sh` succeeds and cleanly converges back to `b3b_steady`.
+    """
+    h = _build_b4_harness(tmp_path)
+    snap = _create_b4_pre_snapshot(h)
+    h["repo_env"].write_text(
+        h["repo_env"]
+        .read_text(encoding="utf-8")
+        .replace("DALTON_BATCH4_CONNECTORS_ENABLED=false", "DALTON_BATCH4_CONNECTORS_ENABLED=true")
+        .replace("DALTON_BRIDGE_MCP_MODE=full", "DALTON_BRIDGE_MCP_MODE=forward_migrated"),
+        encoding="utf-8",
+    )
+    os.unlink(h["web_cur"])
+    os.symlink("rel-b4", h["web_cur"])
+    # Step 10 wrote baseline pointer to b4 (pending_transition=null), but gate-set/gate-verify failed
+    # before journal-set completed=true, leaving gate closed and journal completed=false.
+    h["baseline_file"].write_text(
+        json.dumps(
+            {
+                "active_batch": "b4",
+                "rollback_snapshot_dir": str(snap),
+                "pending_transition": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    h["journal_file"].write_text(
+        json.dumps(
+            {
+                "operation": "switch_b4",
+                "operation_id": "sw4-step10-gate-fail",
+                "snapshot_dir": str(snap),
+                "completed": False,
+                "phase": "step10_gate_reopen",
+                "target_owner": "research_host_8951",
+                "alphaengine_target_owner": "research_host_8951",
+            }
+        ),
+        encoding="utf-8",
+    )
+    adm = json.loads(h["adm_file"].read_text(encoding="utf-8"))
+    adm["paused"] = True
+    adm["pause_host_direct"] = True
+    h["adm_file"].write_text(json.dumps(adm), encoding="utf-8")
+    h["set_ae_lock"]("research_host_8951")
+    st = json.loads(h["state_file"].read_text(encoding="utf-8"))
+    st["ae_holder"] = "research_host_8951"
+    st["bridge_mcp_mode"] = "forward_migrated"
+    h["state_file"].write_text(json.dumps(st), encoding="utf-8")
+
+    # 1) deploy_main.sh guard must reject and give explicit Chinese instructions for both rollback & Step 10 finish
+    dm_script = DEPLOY_MAIN_SH.read_text(encoding="utf-8")
+    m = re.search(r"(_check_connectors_cutover_guard\(\) \{[\s\S]*?\n\})", dm_script)
+    assert m is not None
+    guard_sh = tmp_path / "run_guard.sh"
+    guard_sh.write_text(
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        f'REPO_ROOT="{h["repo"]}"\n'
+        "err() { echo \"$*\" >&2; exit 1; }\n"
+        f"{m.group(1)}\n"
+        "_check_connectors_cutover_guard\n",
+        encoding="utf-8",
+    )
+    guard_sh.chmod(0o755)
+    r_dm = subprocess.run(
+        ["/bin/bash", str(guard_sh)],
+        env=h["env"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert r_dm.returncode != 0
+    assert "rollback_batch4_connectors.sh" in r_dm.stderr
+    assert "completed=true" in r_dm.stderr
+
+    # 2) preflight verify_rollback_target accepts this Step 10 finalizing state
+    ok_vt, info_vt, errs_vt = preflight.verify_rollback_target(
+        repo_root=h["repo"],
+        script_name="rollback_batch4_connectors.sh",
+        snapshot_dir=snap,
+    )
+    assert ok_vt is True, (info_vt, errs_vt)
+
+    # 3) One-click rollback succeeds cleanly and converges to b3b_steady
+    r_rb = subprocess.run(
+        ["/bin/bash", str(ROLLBACK_B4_SH), str(snap), "--skip-idle-wait", "--no-db-lock"],
+        env=h["env"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert r_rb.returncode == 0, r_rb.stdout + r_rb.stderr
+    assert "ROLLBACK_B4_OK" in r_rb.stdout
+    bs_final = json.loads(h["baseline_file"].read_text(encoding="utf-8"))
+    assert bs_final["active_batch"] == "b3b"
+    assert bs_final["pending_transition"] is None
+    assert json.loads(h["adm_file"].read_text(encoding="utf-8"))["paused"] is False
+
+
+def test_r5_codex_high2_grok_high_completed_rollback_clears_migration_and_second_cutover_early_rollback_succeeds(
+    tmp_path: Path,
+) -> None:
+    """Codex High #2 + Grok High:
+    1) Completed rollback clears all 6 `automation_migration_*` fields in `handoff-journal.json` to null.
+    2) Even when a prior journal retained stale `automation_migration_operation_id` + `rolled_back`,
+       a second cutover interrupted right after Step 2 `baseline-set` and BEFORE Step 2 `journal-set`
+       is NOT deadlocked by the stale migration fields: one-click rollback succeeds cleanly AND
+       rerunning the exact same command is idempotent.
+    """
+    # Part A: Round 1 switch with migration -> complete rollback clears all migration fields
+    h1 = _build_b4_harness(tmp_path / "round1")
+    snap1 = _create_b4_pre_snapshot(h1)
+    arch1 = h1["cutover_dir"] / "archive-round1.json"
+    _write_valid_migration_archive(arch1, [h1["plan_file"]])
+    _set_b4_steady_state(
+        h1,
+        snap1,
+        op_id="sw4-round1",
+        journal_extra={
+            "automation_migration_operation_id": "sw4-round1",
+            "automation_migration_plan_id": "plan-b4-001",
+            "automation_migration_state": "applied",
+            "automation_migration_archive": str(arch1),
+            "automation_migration_receipt": str(h1["cutover_dir"] / "receipt-r1.json"),
+            "automation_migration_plan_files": [str(h1["plan_file"])],
+        },
+    )
+    h1["set_ae_lock"]("research_host_8951")
+    r1 = subprocess.run(
+        ["/bin/bash", str(ROLLBACK_B4_SH), str(snap1), "--skip-idle-wait", "--no-db-lock"],
+        env=h1["env"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    j1 = json.loads(h1["journal_file"].read_text(encoding="utf-8"))
+    assert j1["completed"] is True
+    for k in (
+        "automation_migration_operation_id",
+        "automation_migration_plan_id",
+        "automation_migration_state",
+        "automation_migration_archive",
+        "automation_migration_receipt",
+        "automation_migration_plan_files",
+    ):
+        assert j1.get(k) is None, f"expected {k} to be cleared after rollback, got {j1.get(k)!r}"
+
+    # Part B: Simulate second cutover right after Step 2 `baseline-set` and BEFORE Step 2 `journal-set`,
+    # with BOTH: (i) freshly cleared journal from Part A, AND (ii) legacy pre-Round-5 journal retaining
+    # stale `automation_migration_operation_id="sw4-round1"` + `automation_migration_state="rolled_back"`.
+    for label, stale_extra in (
+        ("cleared_journal", {}),
+        (
+            "legacy_stale_rolled_back_journal",
+            {
+                "automation_migration_operation_id": "sw4-round1",
+                "automation_migration_plan_id": "plan-b4-001",
+                "automation_migration_state": "rolled_back",
+                "automation_migration_archive": str(tmp_path / "deleted-old-archive.json"),
+                "automation_migration_plan_files": [str(tmp_path / "deleted-old-plan.json")],
+            },
+        ),
+    ):
+        h2 = _build_b4_harness(tmp_path / label)
+        snap2 = _create_b4_pre_snapshot(h2)
+        # Step 2 baseline-set wrote new switch pending_transition (op sw4-round2),
+        # but crashed BEFORE Step 2 journal-set, so handoff-journal still holds completed rollback_b4 from round 1!
+        h2["baseline_file"].write_text(
+            json.dumps(
+                {
+                    "active_batch": "b3b",
+                    "rollback_snapshot_dir": None,
+                    "pending_transition": {
+                        "op": "switch",
+                        "from_batch": "b3b",
+                        "to_batch": "b4",
+                        "snapshot_dir": str(snap2),
+                        "operation_id": "sw4-round2",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        j_prev = {
+            "operation": "rollback_b4",
+            "operation_id": "rb4-round1",
+            "snapshot_dir": str(snap1),
+            "completed": True,
+            "target_owner": "legacy_bridge_8960",
+            **stale_extra,
+        }
+        h2["journal_file"].write_text(json.dumps(j_prev), encoding="utf-8")
+
+        # First run interrupted mid-flight at Step 1 gate-verify (after baseline-set + gate-set) ->
+        # rerunning the exact same command succeeds cleanly without deadlocking on stale round1 fields!
+        r2_interrupt = subprocess.run(
+            ["/bin/bash", str(ROLLBACK_B4_SH), str(snap2), "--skip-idle-wait", "--no-db-lock"],
+            env={**h2["env"], "FAKE_BACKEND_REJECT_GATE_VERIFY": "1"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert r2_interrupt.returncode != 0, f"{label} interrupt should fail at gate-verify"
+
+        # Rerun exact same original command -> succeeds and clears stale migration fields
+        r2 = subprocess.run(
+            ["/bin/bash", str(ROLLBACK_B4_SH), str(snap2), "--skip-idle-wait", "--no-db-lock"],
+            env=h2["env"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert r2.returncode == 0, f"{label}: {r2.stdout}\n{r2.stderr}"
+        assert "ROLLBACK_B4_OK" in r2.stdout
+        assert not h2["migrate_log"].exists(), f"{label}: must not invoke --rollback for stale round1 migration"
+        j2_done = json.loads(h2["journal_file"].read_text(encoding="utf-8"))
+        assert j2_done["completed"] is True
+        assert j2_done.get("automation_migration_operation_id") is None
+        assert j2_done.get("automation_migration_state") is None
+
+        # Accidental rerun after completion is cleanly rejected at Step 0 with zero state modified
+        j2_snap = h2["journal_file"].read_text(encoding="utf-8")
+        bs2_snap = h2["baseline_file"].read_text(encoding="utf-8")
+        adm2_snap = h2["adm_file"].read_text(encoding="utf-8")
+        r2_after = subprocess.run(
+            ["/bin/bash", str(ROLLBACK_B4_SH), str(snap2), "--skip-idle-wait", "--no-db-lock"],
+            env=h2["env"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert r2_after.returncode != 0
+        assert "zero state modified" in r2_after.stderr
+        assert h2["journal_file"].read_text(encoding="utf-8") == j2_snap
+        assert h2["baseline_file"].read_text(encoding="utf-8") == bs2_snap
+        assert h2["adm_file"].read_text(encoding="utf-8") == adm2_snap
+
+
+@pytest.mark.asyncio
+async def test_r5_codex_high3_unclean_restart_and_ledger_persist_failure_cannot_pass_forwarding_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex High #3:
+    1) Bridge writes initial ledger (`real=0, clean_shutdown=False`), then restarts WITHOUT clean shutdown
+       (simulating crash after writing ledger / before counter flush) -> MUST NOT pass `evaluate_b4_forwarding_exit`
+       and MUST list the unreconciled restart gap.
+    2) Real `_forward_research_host_mcp` / `_forward_research_host_ingest` when ledger persistence fails
+       refuses forwarding (`forwarding_metrics_persist_failed`) without contacting `:8951`, marks
+       `forwarding_metrics_persisted=False`, and `evaluate_b4_forwarding_exit` fails closed with gap listed.
+    3) Real `_forward_research_host_mcp` crashes AFTER contacting `:8951` and BEFORE response returns:
+       write-ahead ALREADY persisted `real=1` + `clean_shutdown=False` -> restart catches BOTH `real=1`
+       AND `unreconciled_bridge_restart`!
+    """
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import create_autospec
+
+    bridge_mod = _load_module("dalton_bridge_r5_h3", REPO_ROOT / "scripts" / "dalton" / "researchdata_bridge.py")
+    export_mod = _load_module("dalton_export_ops_r5_h3", PROD_OPS / "export_ops_status.py")
+
+    ledger_path = tmp_path / "legacy_forwarding_metrics.json"
+    monkeypatch.setenv("DALTON_BRIDGE_FORWARDING_METRICS_FILE", str(ledger_path))
+
+    def _make_bridge(boot_id: str) -> Any:
+        b = bridge_mod.ResearchDataBridge.__new__(bridge_mod.ResearchDataBridge)
+        b.cfg = type("Cfg", (), {"cache_dir": tmp_path, "wiki_ingest_timeout_s": 10.0})()
+        b.boot_id = boot_id
+        b._route_metrics = {}
+        b._legacy_forwarded_calls_by_route = {}
+        b._legacy_forwarded_ingests_by_target = {}
+        b._forwarding_metrics_lock = __import__("threading").Lock()
+        b._forwarding_metrics_persisted = False
+        b._forwarding_ledger_dirty = False
+        b._forwarding_clean_shutdown = False
+        b._previous_boot_id = None
+        b._previous_boot_final_counters = None
+        b._cumulative_forwarded_calls_by_route = {}
+        b._cumulative_forwarded_ingests_by_target = {}
+        b._ingest_inflight = 0
+        b._init_forwarding_metrics_ledger()
+        return b
+
+    def _bridge_health(b: Any) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "boot_id": b.boot_id,
+            "previous_boot_id": b._previous_boot_id,
+            "forwarding_metrics_persisted": b._forwarding_metrics_persisted,
+            "previous_boot_final_counters": b.previous_boot_final_counters_snapshot(),
+            "forwarding_counters_cumulative": b.cumulative_forwarding_counters_snapshot(),
+            "draining": False,
+            "route_metrics": {},
+            "legacy_forwarded_calls_by_route": b.legacy_forwarded_calls_snapshot(),
+            "legacy_forwarded_ingests_by_target": b.legacy_forwarded_ingests_snapshot(),
+        }
+
+    rh_health = {
+        "ok": True,
+        "boot_id": "rh-r5-1",
+        "draining": False,
+        "connector_metrics": {},
+        "ingest_metrics": {},
+    }
+
+    t0 = datetime(2026, 11, 29, 0, 0, 0, tzinfo=timezone.utc)
+    h = _build_b4_harness(tmp_path / "harness")
+    snap = _create_b4_pre_snapshot(h)
+    _set_b4_steady_state(h, snap, op_id="sw4-r5-h3")
+
+    # --- Case 1: Initial ledger written (real=0, clean_shutdown=False), then abrupt restart before flush ---
+    b1 = _make_bridge("boot-crash-1")
+    obs = export_mod.update_short_observation_state(
+        None,
+        research_host_status=200,
+        research_host_health=rh_health,
+        legacy_bridge_status=200,
+        legacy_bridge_health=_bridge_health(b1),
+        now=t0 - timedelta(minutes=1),
+    )
+    obs = export_mod.update_short_observation_state(
+        obs,
+        research_host_status=200,
+        research_host_health=rh_health,
+        legacy_bridge_status=200,
+        legacy_bridge_health=_bridge_health(b1),
+        now=t0,
+    )
+    h["short_obs_file"].write_text(json.dumps(obs), encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setenv("CURL_BIN", "")
+        fake_http = create_autospec(preflight._http_request, return_value=(200, _bridge_health(b1), None))
+        mp.setattr(preflight, "_http_request", fake_http)
+        ok_rec, _, errs_rec = preflight.record_b4_forwarding_baseline(
+            repo_root=h["repo"],
+            short_observation_file=h["short_obs_file"],
+            bridge_url="http://127.0.0.1:8960",
+        )
+    assert ok_rec, errs_rec
+    fb_path = h["repo"] / preflight.DEFAULT_B4_FORWARDING_BASELINE_REL_PATH
+    fb_doc = json.loads(fb_path.read_text(encoding="utf-8"))
+    fb_doc["recorded_at"] = t0.isoformat()
+    fb_doc["switch_baseline"]["recorded_at"] = t0.isoformat()
+    fb_path.write_text(json.dumps(fb_doc), encoding="utf-8")
+
+    # b1 crashes WITHOUT calling finalize_forwarding_metrics_shutdown(); b2 boots reading clean_shutdown=False
+    b2 = _make_bridge("boot-crash-2")
+    assert b2.previous_boot_final_counters_snapshot()["clean_shutdown"] is False
+    obs_after_crash = export_mod.update_short_observation_state(
+        obs,
+        research_host_status=200,
+        research_host_health=rh_health,
+        legacy_bridge_status=200,
+        legacy_bridge_health=_bridge_health(b2),
+        now=t0 + timedelta(minutes=2),
+    )
+    lb_svc = obs_after_crash["services"]["legacy_bridge_8960"]
+    assert lb_svc["reconciled_boot_changes"] == 0
+    assert lb_svc["unreconciled_boot_change_count"] == 1
+    assert lb_svc["unreconciled_boot_changes"][-1]["reason"] == "unclean_bridge_shutdown_cannot_prove_zero"
+
+    t14 = t0 + timedelta(days=14, minutes=5)
+    obs_after_crash["effective_observation_seconds"] = (
+        float(fb_doc["baseline_effective_observation_seconds"]) + (t14 - t0).total_seconds()
+    )
+    obs_after_crash["last_sample_at"] = t14.isoformat()
+    obs_after_crash["last_sample_epoch"] = t14.timestamp()
+    h["short_obs_file"].write_text(json.dumps(obs_after_crash), encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setenv("CURL_BIN", "")
+        fake_http2 = create_autospec(preflight._http_request, return_value=(200, _bridge_health(b2), None))
+        mp.setattr(preflight, "_http_request", fake_http2)
+        ok_exit, rep_exit = preflight.evaluate_b4_forwarding_exit(
+            repo_root=h["repo"],
+            short_observation_file=h["short_obs_file"],
+            min_days=14.0,
+            now_dt=t14 + timedelta(seconds=30),
+        )
+    assert ok_exit is False
+    assert any(
+        g["kind"] == "unreconciled_bridge_restart" and "unclean_bridge_shutdown_cannot_prove_zero" in g["reason"]
+        for g in rep_exit["gaps"]
+    ), rep_exit
+
+    # --- Case 2: Write-ahead persistence fails on real forwarding -> refused BEFORE upstream POST & flagged ---
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_TOKEN", "tok-host")
+    monkeypatch.setenv("DALTON_RESEARCH_ADMIN_TOKEN", "tok-admin")
+    unwritable_ledger = tmp_path / "not_a_dir" / "ledger.json"
+    (tmp_path / "not_a_dir").write_text("file-blocking-mkdir", encoding="utf-8")
+    monkeypatch.setenv("DALTON_BRIDGE_FORWARDING_METRICS_FILE", str(unwritable_ledger))
+
+    post_spy = create_autospec(b2._post_research_host_json)
+    monkeypatch.setattr(b2, "_post_research_host_json", post_spy)
+
+    mcp_reply = await b2._forward_research_host_mcp(
+        req_id=11,
+        route="alphaengine",
+        operation="search_library",
+        call_args={"query": "NVDA"},
+        eff_timeout=10,
+        remaining_budget_s=10.0,
+        raw_caller_token=None,
+        corr_id="corr-persist-fail",
+        is_controlled_probe=False,
+    )
+    assert post_spy.await_count == 0, "must not forward real MCP call when ledger persistence fails"
+    assert b2._forwarding_metrics_persisted is False
+    assert "forwarding_metrics_persist_failed" in json.dumps(mcp_reply)
+
+    ing_code, ing_body = await b2._forward_research_host_ingest(
+        "wiki",
+        {"target_type": "company", "target": "nvda", "content": "note"},
+        is_controlled_probe=False,
+    )
+    assert post_spy.await_count == 0, "must not forward real ingest when ledger persistence fails"
+    assert ing_code == 503 and ing_body["error_code"] == "forwarding_metrics_persist_failed"
+
+    # --- Case 3: Crash AFTER write-ahead persists real=1 and BEFORE upstream response returns ---
+    ledger_case3 = tmp_path / "ledger_case3.json"
+    monkeypatch.setenv("DALTON_BRIDGE_FORWARDING_METRICS_FILE", str(ledger_case3))
+    b3 = _make_bridge("boot-midcrash-1")
+
+    async def _crash_mid_post(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("simulated SIGKILL mid-request")
+
+    crash_post = create_autospec(b3._post_research_host_json, side_effect=_crash_mid_post)
+    monkeypatch.setattr(b3, "_post_research_host_json", crash_post)
+    with pytest.raises(RuntimeError, match="simulated SIGKILL"):
+        await b3._forward_research_host_mcp(
+            req_id=12,
+            route="alphaengine",
+            operation="search_library",
+            call_args={"query": "AAPL"},
+            eff_timeout=10,
+            remaining_budget_s=10.0,
+            raw_caller_token=None,
+            corr_id="corr-mid-crash",
+            is_controlled_probe=False,
+        )
+    # Restart into b4 -> write-ahead ALREADY persisted real=1 AND clean_shutdown=False!
+    b4 = _make_bridge("boot-midcrash-2")
+    prev_snap = b4.previous_boot_final_counters_snapshot()
+    assert prev_snap is not None
+    assert prev_snap["boot_id"] == "boot-midcrash-1"
+    assert prev_snap["clean_shutdown"] is False
+    assert prev_snap["legacy_forwarded_calls_by_route"]["alphaengine"]["real"] == 1
+
+
+def test_r5_codex_high4_unbound_archive_rejected_pre_mutation_and_step6_to_step7_resume_skips_teardown(
+    tmp_path: Path,
+) -> None:
+    """Codex High #4:
+    1) Passing explicit `--archive` when `handoff-journal.json` recorded NO migration for the current
+       operation is rejected BEFORE modifying journal, pointer, or gate (zero state mutation).
+    2) After rollback completes Step 6 (`phase=probes_verified_ready_for_baseline`, `b3b_probes_verified=true`)
+       and fails at Step 7 `baseline-set`, rerunning the original command re-verifies live `b3b_steady`
+       and jumps directly to Step 7 WITHOUT repeating `bootout` or `docker compose up`.
+    """
+    # Part 1: Explicit --archive with no migration recorded -> rejected pre-mutation!
+    h1 = _build_b4_harness(tmp_path / "unbound_archive")
+    snap1 = _create_b4_pre_snapshot(h1)
+    _set_b4_steady_state(h1, snap1, op_id="sw4-no-mig")
+    h1["set_ae_lock"]("research_host_8951")
+    rogue_arch = h1["cutover_dir"] / "old-round-archive.json"
+    _write_valid_migration_archive(rogue_arch, [h1["plan_file"]])
+
+    before_baseline = h1["baseline_file"].read_text(encoding="utf-8")
+    before_journal = h1["journal_file"].read_text(encoding="utf-8")
+    before_adm = h1["adm_file"].read_text(encoding="utf-8")
+
+    r_reject = subprocess.run(
+        [
+            "/bin/bash",
+            str(ROLLBACK_B4_SH),
+            str(snap1),
+            "--archive",
+            str(rogue_arch),
+            "--plan-file",
+            str(h1["plan_file"]),
+            "--skip-idle-wait",
+            "--no-db-lock",
+        ],
+        env=h1["env"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert r_reject.returncode != 0
+    assert "0/7 verify-migration-archive-binding" in r_reject.stderr
+    assert "REJECTED BEFORE STATE CHANGE" in r_reject.stderr
+    assert h1["baseline_file"].read_text(encoding="utf-8") == before_baseline
+    assert h1["journal_file"].read_text(encoding="utf-8") == before_journal
+    assert h1["adm_file"].read_text(encoding="utf-8") == before_adm
+
+    # Part 2: Step 6 already verified (`b3b_probes_verified=true`), Step 7 `baseline-set` failed earlier ->
+    # rerun converges directly to Step 7 WITHOUT repeating bootout / docker compose up!
+    h2 = _build_b4_harness(tmp_path / "step6_resume")
+    snap2 = _create_b4_pre_snapshot(h2)
+    h2["baseline_file"].write_text(
+        json.dumps(
+            {
+                "active_batch": "b4",
+                "rollback_snapshot_dir": str(snap2),
+                "pending_transition": {
+                    "op": "rollback",
+                    "from_batch": "b4",
+                    "to_batch": "b3b",
+                    "snapshot_dir": str(snap2),
+                    "operation_id": "rb4-step6-done",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    h2["journal_file"].write_text(
+        json.dumps(
+            {
+                "operation": "rollback_b4",
+                "operation_id": "rb4-step6-done",
+                "snapshot_dir": str(snap2),
+                "phase": "probes_verified_ready_for_baseline",
+                "b3b_probes_verified": True,
+                "completed": False,
+                "target_owner": "legacy_bridge_8960",
+                "alphaengine_target_owner": "legacy_bridge_8960",
+            }
+        ),
+        encoding="utf-8",
+    )
+    adm2 = json.loads(h2["adm_file"].read_text(encoding="utf-8"))
+    adm2["paused"] = True
+    adm2["pause_host_direct"] = True
+    h2["adm_file"].write_text(json.dumps(adm2), encoding="utf-8")
+
+    r_res = subprocess.run(
+        ["/bin/bash", str(ROLLBACK_B4_SH), str(snap2), "--skip-idle-wait", "--no-db-lock"],
+        env=h2["env"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert r_res.returncode == 0, r_res.stdout + r_res.stderr
+    assert "ROLLBACK_B4_OK" in r_res.stdout
+    assert "b3b_probes_verified=true" in r_res.stdout
+    st2 = json.loads(h2["state_file"].read_text(encoding="utf-8"))
+    assert "bootout:com.dalton.research-host" not in st2["events"]
+    assert "bootout:com.dalton.researchdata-bridge" not in st2["events"]
+    assert not any(ev.startswith("docker_compose_up") for ev in st2["events"]), st2["events"]
+    assert json.loads(h2["baseline_file"].read_text(encoding="utf-8"))["active_batch"] == "b3b"
+    assert json.loads(h2["journal_file"].read_text(encoding="utf-8")).get("b3b_probes_verified") is None
+
+
+@pytest.mark.asyncio
+async def test_r5_codex_high5_batch4_probes_zero_server_side_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex High #5:
+    Controlled `--batch4` probes must be strictly read-only with ZERO server-side writes:
+      1) `ResearchDataBridge` controlled-probe forwarding (`is_controlled_probe=True`) increments
+         in-memory probe counters ONLY and does NOT touch `legacy_forwarding_metrics.json`.
+      2) `OpenWikiStore._ingest_sync(dry_run=True)` and `MarketDigestPartitionStore._ingest_sales_note_sync(dry_run=True)`
+         create ZERO SQLite files / directories when absent, and leave existing DB files byte-for-byte
+         and mtime-untouched when present.
+    """
+    from unittest.mock import create_autospec
+    import httpx
+    from src.dalton.research_host.wiki_store import OpenWikiStore
+
+    bridge_mod = _load_module("dalton_bridge_r5_h5", REPO_ROOT / "scripts" / "dalton" / "researchdata_bridge.py")
+    runtime_dir = REPO_ROOT / "scripts" / "dalton" / "research_runtime"
+    if str(runtime_dir) not in sys.path:
+        sys.path.insert(0, str(runtime_dir))
+    from host_connectors.library_connectors import MarketDigestPartitionStore
+
+    # Part 1: Bridge controlled probe forwarding must NOT write legacy_forwarding_metrics.json
+    ledger_path = tmp_path / "probe_ro_ledger.json"
+    monkeypatch.setenv("DALTON_BRIDGE_FORWARDING_METRICS_FILE", str(ledger_path))
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_TOKEN", "tok-host")
+    monkeypatch.setenv("DALTON_RESEARCH_ADMIN_TOKEN", "tok-admin")
+
+    b = bridge_mod.ResearchDataBridge.__new__(bridge_mod.ResearchDataBridge)
+    b.cfg = type("Cfg", (), {"cache_dir": tmp_path, "wiki_ingest_timeout_s": 10.0})()
+    b.boot_id = "boot-probe-ro"
+    b._route_metrics = {}
+    b._legacy_forwarded_calls_by_route = {}
+    b._legacy_forwarded_ingests_by_target = {}
+    b._forwarding_metrics_lock = __import__("threading").Lock()
+    b._forwarding_metrics_persisted = False
+    b._forwarding_ledger_dirty = False
+    b._forwarding_clean_shutdown = False
+    b._previous_boot_id = None
+    b._previous_boot_final_counters = None
+    b._cumulative_forwarded_calls_by_route = {}
+    b._cumulative_forwarded_ingests_by_target = {}
+    b._ingest_inflight = 0
+    b._init_forwarding_metrics_ledger()
+    assert ledger_path.is_file()
+    before_bytes = ledger_path.read_bytes()
+    before_mtime_ns = ledger_path.stat().st_mtime_ns
+
+    mcp_resp = create_autospec(httpx.Response, instance=True)
+    mcp_resp.status_code = 200
+    mcp_resp.json.return_value = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {"content": [{"type": "text", "text": json.dumps({"ok": True, "items": []})}]},
+    }
+    ing_resp = create_autospec(httpx.Response, instance=True)
+    ing_resp.status_code = 200
+    ing_resp.json.return_value = {"ok": True, "status": "preview", "dry_run": True}
+
+    post_double = create_autospec(b._post_research_host_json, side_effect=[mcp_resp, ing_resp])
+    monkeypatch.setattr(b, "_post_research_host_json", post_double)
+
+    await b._forward_research_host_mcp(
+        req_id=1,
+        route="alphaengine",
+        operation="search_library",
+        call_args={"query": "probe"},
+        eff_timeout=10,
+        remaining_budget_s=10.0,
+        raw_caller_token=None,
+        corr_id="corr-probe-ro",
+        is_controlled_probe=True,
+    )
+    code_ing, body_ing = await b._forward_research_host_ingest(
+        "wiki",
+        {"target_type": "company", "target": "nvda", "content": "probe", "dry_run": True},
+        is_controlled_probe=True,
+    )
+    assert code_ing == 200 and body_ing.get("controlled_probe") is True
+    assert b.legacy_forwarded_calls_snapshot()["alphaengine"]["probe"] == 1
+    assert b.legacy_forwarded_calls_snapshot()["alphaengine"]["real"] == 0
+    assert b.legacy_forwarded_ingests_snapshot()["wiki"]["probe"] == 1
+    assert b.legacy_forwarded_ingests_snapshot()["wiki"]["real"] == 0
+    assert ledger_path.read_bytes() == before_bytes
+    assert ledger_path.stat().st_mtime_ns == before_mtime_ns
+
+    # Part 2: OpenWikiStore dry_run=True creates ZERO files when empty AND touches ZERO bytes when DB exists
+    empty_wiki_root = tmp_path / "empty_wiki_root"
+    wiki_store_empty = OpenWikiStore(data_root=empty_wiki_root)
+    w_code, w_body = wiki_store_empty._ingest_sync(
+        {
+            "target_type": "company",
+            "target": "NVDA",
+            "content_type": "note",
+            "content": "Controlled batch4 probe dry run text.",
+            "date": "2026-11-30",
+            "dry_run": True,
+        }
+    )
+    assert w_code == 200 and w_body["status"] == "preview" and w_body["dry_run"] is True
+    assert not empty_wiki_root.exists(), "wiki dry_run must not create data_root or wiki.db"
+
+    existing_wiki_root = tmp_path / "existing_wiki_root"
+    wiki_store_existing = OpenWikiStore(data_root=existing_wiki_root)
+    wiki_store_existing.ensure_schema()
+    wiki_db_before_bytes = wiki_store_existing.wiki_db.read_bytes()
+    wiki_db_before_mtime = wiki_store_existing.wiki_db.stat().st_mtime_ns
+    wiki_files_before = sorted(p.relative_to(existing_wiki_root).as_posix() for p in existing_wiki_root.rglob("*"))
+
+    w_code2, w_body2 = wiki_store_existing._ingest_sync(
+        {
+            "target_type": "company",
+            "target": "NVDA",
+            "content_type": "note",
+            "content": "Controlled batch4 probe dry run text 2.",
+            "date": "2026-11-30",
+            "dry_run": True,
+        }
+    )
+    assert w_code2 == 200 and w_body2["status"] == "preview"
+    assert wiki_store_existing.wiki_db.read_bytes() == wiki_db_before_bytes
+    assert wiki_store_existing.wiki_db.stat().st_mtime_ns == wiki_db_before_mtime
+    assert sorted(p.relative_to(existing_wiki_root).as_posix() for p in existing_wiki_root.rglob("*")) == wiki_files_before
+
+    # Part 3: MarketDigestPartitionStore dry_run=True creates ZERO files when empty AND touches ZERO bytes when DB exists
+    empty_md_root = tmp_path / "empty_md_root"
+    md_store_empty = MarketDigestPartitionStore(data_root=empty_md_root, code_root=runtime_dir)
+    s_code, s_body = md_store_empty._ingest_sales_note_sync(
+        {
+            "institution": "ProbeBroker",
+            "title": "Batch4 dry-run probe",
+            "content": "Controlled batch4 sales-notes dry-run probe content.",
+            "date": "2026-11-30",
+            "dry_run": True,
+        }
+    )
+    assert s_code == 200 and s_body["status"] == "preview" and s_body["dry_run"] is True
+    assert not empty_md_root.exists(), "sales-notes dry_run must not create data_root or mail.db"
+
+    existing_md_root = tmp_path / "existing_md_root"
+    md_store_existing = MarketDigestPartitionStore(data_root=existing_md_root, code_root=runtime_dir)
+    md_store_existing.ensure_schema()
+    mail_db_before_bytes = md_store_existing.mail_db.read_bytes()
+    mail_db_before_mtime = md_store_existing.mail_db.stat().st_mtime_ns
+    md_files_before = sorted(p.relative_to(existing_md_root).as_posix() for p in existing_md_root.rglob("*"))
+
+    s_code2, s_body2 = md_store_existing._ingest_sales_note_sync(
+        {
+            "institution": "ProbeBroker",
+            "title": "Batch4 dry-run probe 2",
+            "content": "Controlled batch4 sales-notes dry-run probe content 2.",
+            "date": "2026-11-30",
+            "dry_run": True,
+        }
+    )
+    assert s_code2 == 200 and s_body2["status"] == "preview"
+    assert md_store_existing.mail_db.read_bytes() == mail_db_before_bytes
+    assert md_store_existing.mail_db.stat().st_mtime_ns == mail_db_before_mtime
+    assert sorted(p.relative_to(existing_md_root).as_posix() for p in existing_md_root.rglob("*")) == md_files_before

@@ -311,6 +311,34 @@ PY
   fi
 }
 
+fail_pre_mutation_reject() {
+  local step="$1"
+  local hint="$2"
+  local next_cmd="${3:-}"
+  ROLLBACK_EXIT_REPORTED=1
+  if [[ -z "${next_cmd}" ]]; then
+    next_cmd="$(format_rerun_cmd)"
+  fi
+  local cur_gate=""
+  cur_gate="$(detect_current_gate_state_label)"
+  local gate_upper="UNKNOWN (${RH_ADMISSION_FILE})"
+  if [[ "${cur_gate}" == "open" ]]; then
+    gate_upper="OPEN (unchanged; rejected before mutating journal, pointer, or gate)"
+  elif [[ "${cur_gate}" == "closed" ]]; then
+    gate_upper="CLOSED (unchanged; rejected before mutating journal, pointer, or gate)"
+  fi
+  echo "" >&2
+  echo "================================================================" >&2
+  echo "ROLLBACK B4 REJECTED BEFORE STATE CHANGE AT STEP: ${step}" >&2
+  echo "GATE STATE: ${gate_upper}" >&2
+  echo "ZERO state modified (handoff-journal.json, baseline-snapshot.json, admission gate, and services remain untouched)." >&2
+  echo "Reason: ${hint}" >&2
+  echo "Next command:" >&2
+  echo "  ${next_cmd}" >&2
+  echo "================================================================" >&2
+  exit 1
+}
+
 fail_pre_gate_registration() {
   local step="$1"
   local hint="$2"
@@ -621,16 +649,79 @@ rh_acquire_ops_lock "rollback_batch4_connectors" || { ROLLBACK_EXIT_REPORTED=1; 
 CURRENT_STEP="0/7 verify-rollback-target"
 run_guard_verify_and_load || { ROLLBACK_EXIT_REPORTED=1; exit 1; }
 
-# Load persisted automation migration tracking from handoff-journal.json so reruns never silently skip DB rollback
+# Reuse existing incomplete rollback_b4 operation_id (and linked previous_operation_id) on rerun;
+# otherwise generate a fresh rollback operation_id linked to the operation being rolled back.
+OP_ID=""
+PREV_OP_ID="${GUARD_PREV_OPERATION_ID:-}"
+EXISTING_OP="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key operation 2>/dev/null || true)"
+EXISTING_COMPLETED="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key completed 2>/dev/null || true)"
+EXISTING_PROBES_VERIFIED="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key b3b_probes_verified 2>/dev/null || true)"
+if [[ "${EXISTING_OP}" == "rollback_b4" && "${EXISTING_COMPLETED}" == "false" ]]; then
+  OP_ID="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key operation_id 2>/dev/null || true)"
+  if [[ -z "${PREV_OP_ID}" ]]; then
+    PREV_OP_ID="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key previous_operation_id 2>/dev/null || true)"
+  fi
+else
+  if [[ -z "${PREV_OP_ID}" && -n "${GUARD_OPERATION_ID:-}" ]]; then
+    PREV_OP_ID="${GUARD_OPERATION_ID}"
+  fi
+fi
+if [[ -z "${OP_ID}" ]]; then
+  OP_ID="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B - <<'PY'
+import secrets
+print("rb4-" + secrets.token_hex(6))
+PY
+)"
+fi
+
+# Load persisted automation migration tracking from handoff-journal.json BEFORE mutating journal,
+# baseline pointer, or closing the admission gate.
 MIG_STATE="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key automation_migration_state 2>/dev/null || true)"
 MIG_OP_ID="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key automation_migration_operation_id 2>/dev/null || true)"
 MIG_PLAN_ID="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key automation_migration_plan_id 2>/dev/null || true)"
 MIG_ARCHIVE_RECORDED="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key automation_migration_archive 2>/dev/null || true)"
 MIG_RECEIPT_FILE="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key automation_migration_receipt 2>/dev/null || true)"
+
+# Distinguish leftover migration audit fields from an earlier completed rollback/cutover vs current operation chain.
+# If the journal still holds an older operation's `rolled_back` / `not_needed` migration fields (or a completed
+# prior non-switch_b4 journal while Step 2 already started a new pending switch), treat them as historical
+# leftovers so they NEVER block or deadlock the new cutover's rollback.
+CLEAR_STALE_MIG_FIELDS_ON_WRITE=0
+MIG_OP_MATCHES_CHAIN=0
+if [[ -z "${MIG_OP_ID}" ]]; then
+  MIG_OP_MATCHES_CHAIN=1
+elif [[ -n "${PREV_OP_ID}" && "${MIG_OP_ID}" == "${PREV_OP_ID}" ]]; then
+  MIG_OP_MATCHES_CHAIN=1
+elif [[ -n "${OP_ID}" && "${MIG_OP_ID}" == "${OP_ID}" ]]; then
+  MIG_OP_MATCHES_CHAIN=1
+fi
+
+IS_PRIOR_COMPLETED_NON_CURRENT_JOURNAL=0
+if [[ "${EXISTING_COMPLETED}" == "true" && "${EXISTING_OP}" != "switch_b4" ]]; then
+  IS_PRIOR_COMPLETED_NON_CURRENT_JOURNAL=1
+fi
+
+if [[ ( "${MIG_STATE}" == "rolled_back" || "${MIG_STATE}" == "not_needed" ) && "${MIG_OP_MATCHES_CHAIN}" -ne 1 ]]; then
+  echo "  Ignoring historical completed migration record from prior operation (${MIG_OP_ID}, state=${MIG_STATE}); not part of current operation chain (${PREV_OP_ID:-unset} / ${OP_ID})."
+  MIG_STATE=""
+  MIG_OP_ID=""
+  MIG_PLAN_ID=""
+  MIG_ARCHIVE_RECORDED=""
+  MIG_RECEIPT_FILE=""
+  CLEAR_STALE_MIG_FIELDS_ON_WRITE=1
+elif [[ "${IS_PRIOR_COMPLETED_NON_CURRENT_JOURNAL}" -eq 1 && ( -z "${MIG_STATE}" || "${MIG_STATE}" == "rolled_back" || "${MIG_STATE}" == "not_needed" ) ]]; then
+  MIG_STATE=""
+  MIG_OP_ID=""
+  MIG_PLAN_ID=""
+  MIG_ARCHIVE_RECORDED=""
+  MIG_RECEIPT_FILE=""
+  CLEAR_STALE_MIG_FIELDS_ON_WRITE=1
+fi
+
 if [[ -z "${ARCHIVE_FILE}" ]]; then
   ARCHIVE_FILE="${MIG_ARCHIVE_RECORDED}"
 fi
-if [[ ${#PLAN_FILES[@]} -eq 0 ]]; then
+if [[ ${#PLAN_FILES[@]} -eq 0 && "${CLEAR_STALE_MIG_FIELDS_ON_WRITE}" -eq 0 ]]; then
   recorded_plans="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B - "${RH_JOURNAL_FILE}" <<'PY'
 import json
 import sys
@@ -667,28 +758,283 @@ ${recorded_plans}
 EOF
 fi
 
-# Reuse existing incomplete rollback_b4 operation_id (and linked previous_operation_id) on rerun;
-# otherwise generate a fresh rollback operation_id linked to the operation being rolled back.
-OP_ID=""
-PREV_OP_ID="${GUARD_PREV_OPERATION_ID:-}"
-EXISTING_OP="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key operation 2>/dev/null || true)"
-EXISTING_COMPLETED="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key completed 2>/dev/null || true)"
-if [[ "${EXISTING_OP}" == "rollback_b4" && "${EXISTING_COMPLETED}" == "false" ]]; then
-  OP_ID="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key operation_id 2>/dev/null || true)"
-  if [[ -z "${PREV_OP_ID}" ]]; then
-    PREV_OP_ID="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B "${RH_PREFLIGHT_PY}" journal-read --repo "${RH_REPO_ROOT}" --key previous_operation_id 2>/dev/null || true)"
-  fi
-else
-  if [[ -z "${PREV_OP_ID}" && -n "${GUARD_OPERATION_ID:-}" ]]; then
-    PREV_OP_ID="${GUARD_OPERATION_ID}"
-  fi
+MIG_HAS_CURRENT_RECORD=0
+if [[ -n "${MIG_STATE}" || -n "${MIG_OP_ID}" || -n "${MIG_ARCHIVE_RECORDED}" || -n "${MIG_RECEIPT_FILE}" ]]; then
+  MIG_HAS_CURRENT_RECORD=1
 fi
-if [[ -z "${OP_ID}" ]]; then
-  OP_ID="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B - <<'PY'
-import secrets
-print("rb4-" + secrets.token_hex(6))
+
+validate_migration_archive_and_plans() {
+  local arch_path="$1"
+  local expected_plan_id="$2"
+  shift 2
+  local err_out=""
+  local rc=0
+  set +e
+  err_out="$(PYTHONPATH="${RH_REPO_ROOT}" PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B - "${MIGRATE_B4_PY}" "${arch_path}" "${expected_plan_id}" "$@" <<'PY' 2>&1
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+mig_py = Path(sys.argv[1])
+arch_path = Path(sys.argv[2])
+expected_plan_id = sys.argv[3].strip()
+plan_paths = [Path(p) for p in sys.argv[4:] if p.strip()]
+
+try:
+    archive_obj = json.loads(arch_path.read_text(encoding="utf-8"))
+except Exception as exc:
+    print(f"archive unreadable/invalid JSON ({arch_path}): {exc}")
+    sys.exit(1)
+
+if not isinstance(archive_obj, dict):
+    print(f"archive must be a JSON object ({arch_path})")
+    sys.exit(1)
+
+arch_plan_id = str(archive_obj.get("plan_id") or "").strip()
+if not arch_plan_id:
+    print(f"archive missing plan_id ({arch_path})")
+    sys.exit(1)
+if expected_plan_id and arch_plan_id != expected_plan_id:
+    print(f"archive plan_id mismatch: archive={arch_plan_id!r}, recorded journal plan_id={expected_plan_id!r}")
+    sys.exit(1)
+
+loaded_plans = []
+for pp in plan_paths:
+    if not pp.is_file():
+        print(f"plan file missing: {pp}")
+        sys.exit(1)
+    try:
+        p_obj = json.loads(pp.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"plan file unreadable/invalid JSON ({pp}): {exc}")
+        sys.exit(1)
+    if not isinstance(p_obj, dict):
+        print(f"plan file must be a JSON object ({pp})")
+        sys.exit(1)
+    p_pid = str(p_obj.get("plan_id") or "").strip()
+    if not p_pid:
+        print(f"plan file missing plan_id ({pp})")
+        sys.exit(1)
+    if expected_plan_id and p_pid != expected_plan_id:
+        print(f"plan file {pp} plan_id={p_pid!r} does not match recorded journal plan_id={expected_plan_id!r}")
+        sys.exit(1)
+    if p_pid != arch_plan_id:
+        print(f"plan file {pp} plan_id={p_pid!r} does not match archive plan_id={arch_plan_id!r}")
+        sys.exit(1)
+    loaded_plans.append(p_obj)
+
+if not mig_py.is_file():
+    print(f"migration validator script missing: {mig_py}")
+    sys.exit(1)
+
+spec = importlib.util.spec_from_file_location("_dalton_mig_b4_validator", str(mig_py))
+if spec is None or spec.loader is None:
+    print(f"cannot load migration validator from {mig_py}")
+    sys.exit(1)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+try:
+    mod._validate_archive_payload(
+        archive_obj,
+        expected_plan=(loaded_plans if loaded_plans else None),
+    )
+except Exception as exc:
+    print(f"archive/plan integrity verification failed: {exc}")
+    sys.exit(1)
 PY
 )"
+  rc=$?
+  set -e
+  if [[ "${rc}" -ne 0 ]]; then
+    VALIDATION_ERR="${err_out}"
+    return 1
+  fi
+  return 0
+}
+
+verify_zero_update_receipt() {
+  local rec_path="$1"
+  local expected_plan_id="${2:-}"
+  [[ -n "${rec_path}" && -f "${rec_path}" ]] || { echo "missing"; return 0; }
+  PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B - "${rec_path}" "${expected_plan_id}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+try:
+    rec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+except Exception:
+    print("invalid")
+    sys.exit(0)
+if not isinstance(rec, dict):
+    print("invalid")
+    sys.exit(0)
+expected_pid = sys.argv[2].strip()
+rec_pid = str(rec.get("plan_id") or "").strip()
+if expected_pid and rec_pid and rec_pid != expected_pid:
+    print("invalid")
+    sys.exit(0)
+u_cnt = rec.get("updated_count")
+s_cnt = rec.get("skipped_already_migrated_count")
+if (
+    isinstance(u_cnt, bool)
+    or not isinstance(u_cnt, int)
+    or isinstance(s_cnt, bool)
+    or not isinstance(s_cnt, int)
+):
+    print("invalid")
+    sys.exit(0)
+ok = rec.get("archive_path") is None and u_cnt == 0 and s_cnt == 0
+print("1" if ok else "0")
+PY
+}
+
+# === ALL PRE-MUTATION REJECTION CHECKS (BEFORE writing journal, baseline pointer, or closing gate) ===
+CURRENT_STEP="0/7 verify-migration-state"
+
+# 1) Operation binding check for active migration state (pending/applied/non-historical)
+if [[ -n "${MIG_OP_ID}" ]]; then
+  mig_op_matches=0
+  if [[ -n "${PREV_OP_ID}" && "${MIG_OP_ID}" == "${PREV_OP_ID}" ]]; then
+    mig_op_matches=1
+  elif [[ -n "${OP_ID}" && "${MIG_OP_ID}" == "${OP_ID}" ]]; then
+    mig_op_matches=1
+  elif [[ -z "${PREV_OP_ID}" ]]; then
+    mig_op_matches=1
+  fi
+  if [[ "${mig_op_matches}" -ne 1 ]]; then
+    fail_pre_mutation_reject \
+      "0/7 verify-migration-operation-id" \
+      "handoff-journal.json 中的未完成迁移记录 automation_migration_operation_id=${MIG_OP_ID} (state=${MIG_STATE:-unset}) 与当前操作链 (prev=${PREV_OP_ID:-unset}, rollback=${OP_ID}) 不一致，拒绝修改日志或落闸。请核对当前切换与数据库迁移状态后再操作。" \
+      "PYTHONDONTWRITEBYTECODE=1 ${RH_PYTHON_BIN} -B ${RH_PREFLIGHT_PY} journal-read --repo ${RH_REPO_ROOT}"
+  fi
+fi
+
+# 2) Explicit --archive MUST be verifiably bound to a migration recorded for the current operation chain
+if [[ "${EXPLICIT_ARCHIVE_CLI}" -eq 1 ]]; then
+  if [[ "${MIG_HAS_CURRENT_RECORD}" -ne 1 ]]; then
+    no_arch_cmd="bash ${ROLLBACK_RERUN_SCRIPT}"
+    if [[ -n "${SNAPSHOT_DIR}" ]]; then
+      no_arch_cmd="${no_arch_cmd} ${SNAPSHOT_DIR}"
+    fi
+    fail_pre_mutation_reject \
+      "0/7 verify-migration-archive-binding" \
+      "当前切换操作未在 handoff-journal.json 中登记定时任务迁移记录，拒绝接受未绑定的显式 --archive (${ARCHIVE_FILE}) 以防误用上一轮旧存档。如确认本次切换未执行定时任务迁移，请去掉 --archive 重新运行一键回滚。" \
+      "${no_arch_cmd}"
+  fi
+  if [[ -n "${MIG_ARCHIVE_RECORDED}" && -n "${ARCHIVE_FILE}" ]]; then
+    arch_path_match="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B - "${ARCHIVE_FILE}" "${MIG_ARCHIVE_RECORDED}" <<'PY' 2>/dev/null || echo "0"
+import sys
+from pathlib import Path
+try:
+    p1 = Path(sys.argv[1]).expanduser().resolve()
+    p2 = Path(sys.argv[2]).expanduser().resolve()
+    print("1" if p1 == p2 else "0")
+except Exception:
+    print("0")
+PY
+)"
+    if [[ "${arch_path_match}" != "1" ]]; then
+      fail_pre_mutation_reject \
+        "0/7 verify-migration-archive-binding" \
+        "显式传入的 --archive (${ARCHIVE_FILE}) 与当前操作在 handoff-journal.json 中登记的 automation_migration_archive (${MIG_ARCHIVE_RECORDED}) 不一致，拒绝修改日志或落闸。"
+    fi
+  fi
+fi
+
+# 3) Decide whether automation migration still requires rollback & verify archive/receipt/unapplied DB BEFORE any mutation
+MIGRATION_NEEDS_ROLLBACK=0
+MIG_MARK_ROLLED_BACK_AFTER_JOURNAL=0
+if [[ "${MIG_STATE}" == "rolled_back" || "${MIG_STATE}" == "not_needed" ]]; then
+  if [[ "${EXPLICIT_ARCHIVE_CLI}" -eq 1 && -n "${ARCHIVE_FILE}" ]]; then
+    if [[ ! -f "${ARCHIVE_FILE}" ]]; then
+      fail_pre_mutation_reject \
+        "0/7 verify-migration-archive" \
+        "显式传入的 --archive (${ARCHIVE_FILE}) 在磁盘上不存在（即使 automation_migration_state=${MIG_STATE}），拒绝修改日志或落闸。"
+    fi
+    VALIDATION_ERR=""
+    if ! validate_migration_archive_and_plans "${ARCHIVE_FILE}" "${MIG_PLAN_ID}" ${PLAN_FILES[@]+"${PLAN_FILES[@]}"}; then
+      fail_pre_mutation_reject \
+        "0/7 verify-migration-archive" \
+        "显式 --archive/plan 校验失败 (${VALIDATION_ERR})，拒绝修改日志或落闸。"
+    fi
+    echo "  Automation migration state is already '${MIG_STATE}'; verified archive binding and skipping repeat DB rollback/teardown."
+  fi
+  MIGRATION_NEEDS_ROLLBACK=0
+elif [[ "${MIG_STATE}" == "pending" || "${MIG_STATE}" == "applied" ]]; then
+  MIGRATION_NEEDS_ROLLBACK=1
+elif [[ -z "${MIG_STATE}" && -n "${ARCHIVE_FILE}" ]]; then
+  MIGRATION_NEEDS_ROLLBACK=1
+elif [[ -n "${MIG_STATE}" ]]; then
+  MIGRATION_NEEDS_ROLLBACK=1
+fi
+
+if [[ "${MIGRATION_NEEDS_ROLLBACK}" -eq 1 ]]; then
+  if [[ -n "${ARCHIVE_FILE}" && -f "${ARCHIVE_FILE}" ]]; then
+    VALIDATION_ERR=""
+    if ! validate_migration_archive_and_plans "${ARCHIVE_FILE}" "${MIG_PLAN_ID}" ${PLAN_FILES[@]+"${PLAN_FILES[@]}"}; then
+      fail_pre_mutation_reject \
+        "0/7 verify-migration-archive" \
+        "迁移存档或计划文件完整性校验失败 (${ARCHIVE_FILE}: ${VALIDATION_ERR})，拒绝修改日志或落闸；请核对存档与计划文件后重跑。"
+    fi
+  else
+    zero_migrated_verified="$(verify_zero_update_receipt "${MIG_RECEIPT_FILE}" "${MIG_PLAN_ID}")"
+    if [[ "${zero_migrated_verified}" == "invalid" ]]; then
+      fail_pre_mutation_reject \
+        "0/7 verify-migration-receipt" \
+        "已登记的定时任务迁移回执 (${MIG_RECEIPT_FILE}) 损坏、字段类型非法或与 plan_id=${MIG_PLAN_ID:-any} 不一致，拒绝修改日志或落闸；请核查数据库与回执后重跑。"
+    elif [[ "${zero_migrated_verified}" == "1" ]]; then
+      echo "  Automation migration receipt confirms 0 rows updated and no archive required; will record rolled_back."
+      MIG_MARK_ROLLED_BACK_AFTER_JOURNAL=1
+      MIG_STATE="rolled_back"
+      MIGRATION_NEEDS_ROLLBACK=0
+    elif [[ "${MIG_STATE}" == "pending" && ${#PLAN_FILES[@]} -gt 0 ]]; then
+      all_plans_exist=1
+      for pf in "${PLAN_FILES[@]}"; do
+        if [[ ! -f "${pf}" ]]; then
+          all_plans_exist=0
+          break
+        fi
+      done
+      if [[ "${all_plans_exist}" -eq 1 ]]; then
+        echo "  Migration state is pending with no archive on disk; running read-only --verify-unapplied check before mutating state..."
+        verify_cmd=()
+        if [[ -n "${DALTON_MIGRATE_B4_BIN:-}" ]]; then
+          verify_cmd=("${DALTON_MIGRATE_B4_BIN}" --verify-unapplied)
+        else
+          verify_cmd=("${RH_PYTHON_BIN}" "${MIGRATE_B4_PY}" --verify-unapplied)
+        fi
+        for pf in "${PLAN_FILES[@]}"; do
+          verify_cmd+=(--plan-file "${pf}")
+        done
+        verify_rc=0
+        set +e
+        PYTHONPATH="${RH_REPO_ROOT}" "${verify_cmd[@]}" >/dev/null 2>&1
+        verify_rc=$?
+        set -e
+        if [[ "${verify_rc}" -eq 0 ]]; then
+          echo "  Read-only DB verification confirmed 0 rows were modified by --apply; will record automation_migration_state=rolled_back."
+          MIG_MARK_ROLLED_BACK_AFTER_JOURNAL=1
+          MIG_STATE="rolled_back"
+          MIGRATION_NEEDS_ROLLBACK=0
+        else
+          fail_pre_mutation_reject \
+            "0/7 rollback-automations-archive-missing" \
+            "定时任务迁移状态为 pending、存档缺失且只读 --verify-unapplied 未能证明数据库未改动 (rc=${verify_rc})，拒绝修改日志或落闸；请先核查 automations 表并找回存档后再重跑。"
+        fi
+      else
+        fail_pre_mutation_reject \
+          "0/7 rollback-automations-archive-missing" \
+          "已登记定时任务迁移 (state=${MIG_STATE}, archive=${ARCHIVE_FILE:-unset}) 但存档与计划文件均缺失，无法执行 --verify-unapplied，拒绝修改日志或落闸。"
+      fi
+    else
+      fail_pre_mutation_reject \
+        "0/7 rollback-automations-archive-missing" \
+        "已登记定时任务迁移 (state=${MIG_STATE:-explicit}, archive=${ARCHIVE_FILE:-unset}) 但存档文件缺失或不可读，且无有效零更新回执，拒绝修改日志或落闸；请先核实或找回存档后再重跑。"
+    fi
+  fi
 fi
 
 gate_set_extra=()
@@ -801,6 +1147,18 @@ if [[ -n "${ORIGIN_TRANSITION}" ]]; then
 fi
 if [[ -n "${PREV_OP_ID}" ]]; then
   journal_init_pairs+=(previous_operation_id="${PREV_OP_ID}")
+fi
+if [[ "${CLEAR_STALE_MIG_FIELDS_ON_WRITE}" -eq 1 ]]; then
+  journal_init_pairs+=(
+    automation_migration_operation_id=null
+    automation_migration_state=null
+    automation_migration_plan_id=null
+    automation_migration_archive=null
+    automation_migration_receipt=null
+    automation_migration_plan_files=null
+  )
+elif [[ "${MIG_MARK_ROLLED_BACK_AFTER_JOURNAL}" -eq 1 ]]; then
+  journal_init_pairs+=(automation_migration_state=rolled_back)
 fi
 rh_journal_set "${journal_init_pairs[@]}" >/dev/null \
   || fail_pre_gate_registration "1/7 write-journal" "Failed to persist rollback_b4 intent to handoff-journal.json."
@@ -968,258 +1326,6 @@ fe_verify_args=(
 )
 if [[ -n "${REPO_ENV_PATH}" ]]; then fe_verify_args+=(--repo-env "${REPO_ENV_PATH}"); fi
 
-# Verify migration operation binding and archive/plan integrity BEFORE deciding execution or stopping services.
-# Even when --archive is passed on the CLI (e.g. rerunning the original Chapter 3 command after interruption),
-# an already rolled_back migration is NEVER repeated and MUST NOT force unnecessary teardown.
-CURRENT_STEP="1/7 verify-migration-state"
-
-# 1) Operation binding check: if journal records automation_migration_operation_id, it must match the current
-# cutover/rollback operation chain (PREV_OP_ID or OP_ID).
-if [[ -n "${MIG_OP_ID}" ]]; then
-  mig_op_matches=0
-  if [[ -n "${PREV_OP_ID}" && "${MIG_OP_ID}" == "${PREV_OP_ID}" ]]; then
-    mig_op_matches=1
-  elif [[ -n "${OP_ID}" && "${MIG_OP_ID}" == "${OP_ID}" ]]; then
-    mig_op_matches=1
-  elif [[ -z "${PREV_OP_ID}" ]]; then
-    mig_op_matches=1
-  fi
-  if [[ "${mig_op_matches}" -ne 1 ]]; then
-    fail_with_gate_closed "1/7 verify-migration-operation-id" "handoff-journal.json automation_migration_operation_id=${MIG_OP_ID} does not match current cutover/rollback operation chain (prev=${PREV_OP_ID:-unset}, rollback=${OP_ID}). Refusing to proceed before stopping services."
-  fi
-fi
-
-# 2) If CLI passed an explicit --archive while journal already recorded a different archive path for this operation, reject mismatch before teardown.
-if [[ "${EXPLICIT_ARCHIVE_CLI}" -eq 1 && -n "${MIG_ARCHIVE_RECORDED}" && -n "${ARCHIVE_FILE}" ]]; then
-  arch_path_match="$(PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B - "${ARCHIVE_FILE}" "${MIG_ARCHIVE_RECORDED}" <<'PY' 2>/dev/null || echo "0"
-import sys
-from pathlib import Path
-try:
-    p1 = Path(sys.argv[1]).expanduser().resolve()
-    p2 = Path(sys.argv[2]).expanduser().resolve()
-    print("1" if p1 == p2 else "0")
-except Exception:
-    print("0")
-PY
-)"
-  if [[ "${arch_path_match}" != "1" ]]; then
-    fail_with_gate_closed "1/7 verify-migration-archive-binding" "Explicit --archive (${ARCHIVE_FILE}) does not match recorded automation_migration_archive (${MIG_ARCHIVE_RECORDED}) for this cutover operation. Services remain untouched."
-  fi
-fi
-
-validate_migration_archive_and_plans() {
-  local arch_path="$1"
-  local expected_plan_id="$2"
-  shift 2
-  local err_out=""
-  local rc=0
-  set +e
-  err_out="$(PYTHONPATH="${RH_REPO_ROOT}" PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B - "${MIGRATE_B4_PY}" "${arch_path}" "${expected_plan_id}" "$@" <<'PY' 2>&1
-import importlib.util
-import json
-import sys
-from pathlib import Path
-
-mig_py = Path(sys.argv[1])
-arch_path = Path(sys.argv[2])
-expected_plan_id = sys.argv[3].strip()
-plan_paths = [Path(p) for p in sys.argv[4:] if p.strip()]
-
-try:
-    archive_obj = json.loads(arch_path.read_text(encoding="utf-8"))
-except Exception as exc:
-    print(f"archive unreadable/invalid JSON ({arch_path}): {exc}")
-    sys.exit(1)
-
-if not isinstance(archive_obj, dict):
-    print(f"archive must be a JSON object ({arch_path})")
-    sys.exit(1)
-
-arch_plan_id = str(archive_obj.get("plan_id") or "").strip()
-if not arch_plan_id:
-    print(f"archive missing plan_id ({arch_path})")
-    sys.exit(1)
-if expected_plan_id and arch_plan_id != expected_plan_id:
-    print(f"archive plan_id mismatch: archive={arch_plan_id!r}, recorded journal plan_id={expected_plan_id!r}")
-    sys.exit(1)
-
-loaded_plans = []
-for pp in plan_paths:
-    if not pp.is_file():
-        print(f"plan file missing: {pp}")
-        sys.exit(1)
-    try:
-        p_obj = json.loads(pp.read_text(encoding="utf-8"))
-    except Exception as exc:
-        print(f"plan file unreadable/invalid JSON ({pp}): {exc}")
-        sys.exit(1)
-    if not isinstance(p_obj, dict):
-        print(f"plan file must be a JSON object ({pp})")
-        sys.exit(1)
-    p_pid = str(p_obj.get("plan_id") or "").strip()
-    if not p_pid:
-        print(f"plan file missing plan_id ({pp})")
-        sys.exit(1)
-    if expected_plan_id and p_pid != expected_plan_id:
-        print(f"plan file {pp} plan_id={p_pid!r} does not match recorded journal plan_id={expected_plan_id!r}")
-        sys.exit(1)
-    if p_pid != arch_plan_id:
-        print(f"plan file {pp} plan_id={p_pid!r} does not match archive plan_id={arch_plan_id!r}")
-        sys.exit(1)
-    loaded_plans.append(p_obj)
-
-if not mig_py.is_file():
-    print(f"migration validator script missing: {mig_py}")
-    sys.exit(1)
-
-spec = importlib.util.spec_from_file_location("_dalton_mig_b4_validator", str(mig_py))
-if spec is None or spec.loader is None:
-    print(f"cannot load migration validator from {mig_py}")
-    sys.exit(1)
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-
-try:
-    mod._validate_archive_payload(
-        archive_obj,
-        expected_plan=(loaded_plans if loaded_plans else None),
-    )
-except Exception as exc:
-    print(f"archive/plan integrity verification failed: {exc}")
-    sys.exit(1)
-PY
-)"
-  rc=$?
-  set -e
-  if [[ "${rc}" -ne 0 ]]; then
-    VALIDATION_ERR="${err_out}"
-    return 1
-  fi
-  return 0
-}
-
-# 3) Decide whether automation migration still requires rollback strictly from automation_migration_state
-# (already rolled_back / not_needed is NEVER repeated even when rerunning the original --archive command).
-MIGRATION_NEEDS_ROLLBACK=0
-if [[ "${MIG_STATE}" == "rolled_back" || "${MIG_STATE}" == "not_needed" ]]; then
-  if [[ "${EXPLICIT_ARCHIVE_CLI}" -eq 1 && -n "${ARCHIVE_FILE}" ]]; then
-    if [[ ! -f "${ARCHIVE_FILE}" ]]; then
-      fail_with_gate_closed "1/7 verify-migration-archive" "Explicit --archive (${ARCHIVE_FILE}) does not exist on disk even though automation_migration_state=${MIG_STATE}. Services remain untouched."
-    fi
-    VALIDATION_ERR=""
-    if ! validate_migration_archive_and_plans "${ARCHIVE_FILE}" "${MIG_PLAN_ID}" ${PLAN_FILES[@]+"${PLAN_FILES[@]}"}; then
-      fail_with_gate_closed "1/7 verify-migration-archive" "Explicit --archive/plan validation failed before teardown (${VALIDATION_ERR}). Services remain untouched."
-    fi
-    echo "  Automation migration state is already '${MIG_STATE}'; verified archive binding and skipping repeat DB rollback/teardown."
-  fi
-  MIGRATION_NEEDS_ROLLBACK=0
-elif [[ "${MIG_STATE}" == "pending" || "${MIG_STATE}" == "applied" ]]; then
-  MIGRATION_NEEDS_ROLLBACK=1
-elif [[ "${EXPLICIT_ARCHIVE_CLI}" -eq 1 ]]; then
-  MIGRATION_NEEDS_ROLLBACK=1
-elif [[ -z "${MIG_STATE}" && -n "${ARCHIVE_FILE}" ]]; then
-  MIGRATION_NEEDS_ROLLBACK=1
-elif [[ -n "${MIG_STATE}" ]]; then
-  MIGRATION_NEEDS_ROLLBACK=1
-fi
-
-verify_zero_update_receipt() {
-  local rec_path="$1"
-  local expected_plan_id="${2:-}"
-  [[ -n "${rec_path}" && -f "${rec_path}" ]] || { echo "missing"; return 0; }
-  PYTHONDONTWRITEBYTECODE=1 "${RH_PYTHON_BIN}" -B - "${rec_path}" "${expected_plan_id}" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-try:
-    rec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-except Exception:
-    print("invalid")
-    sys.exit(0)
-if not isinstance(rec, dict):
-    print("invalid")
-    sys.exit(0)
-expected_pid = sys.argv[2].strip()
-rec_pid = str(rec.get("plan_id") or "").strip()
-if expected_pid and rec_pid and rec_pid != expected_pid:
-    print("invalid")
-    sys.exit(0)
-u_cnt = rec.get("updated_count")
-s_cnt = rec.get("skipped_already_migrated_count")
-if (
-    isinstance(u_cnt, bool)
-    or not isinstance(u_cnt, int)
-    or isinstance(s_cnt, bool)
-    or not isinstance(s_cnt, int)
-):
-    print("invalid")
-    sys.exit(0)
-ok = rec.get("archive_path") is None and u_cnt == 0 and s_cnt == 0
-print("1" if ok else "0")
-PY
-}
-
-# Pre-teardown migration verification: check archive integrity + plan binding / zero-update receipt / read-only
-# unapplied DB state BEFORE stopping any service so wrong-archive or missing-archive failures never tear down live services.
-if [[ "${MIGRATION_NEEDS_ROLLBACK}" -eq 1 ]]; then
-  if [[ -n "${ARCHIVE_FILE}" && -f "${ARCHIVE_FILE}" ]]; then
-    VALIDATION_ERR=""
-    if ! validate_migration_archive_and_plans "${ARCHIVE_FILE}" "${MIG_PLAN_ID}" ${PLAN_FILES[@]+"${PLAN_FILES[@]}"}; then
-      fail_with_gate_closed "1/7 verify-migration-archive" "Migration archive/plan verification failed for ${ARCHIVE_FILE} (${VALIDATION_ERR}). Services remain untouched; verify archive and plan files before re-running."
-    fi
-  else
-    zero_migrated_verified="$(verify_zero_update_receipt "${MIG_RECEIPT_FILE}" "${MIG_PLAN_ID}")"
-    if [[ "${zero_migrated_verified}" == "invalid" ]]; then
-      fail_with_gate_closed "1/7 verify-migration-receipt" "Recorded automation migration receipt (${MIG_RECEIPT_FILE}) is corrupt, has invalid field types, or does not match plan_id=${MIG_PLAN_ID:-any}. Services remain untouched; inspect DB and receipt before re-running."
-    elif [[ "${zero_migrated_verified}" == "1" ]]; then
-      echo "  Automation migration receipt confirms 0 rows updated and no archive required; marking rolled_back."
-      rh_journal_set automation_migration_state=rolled_back >/dev/null \
-        || fail_with_gate_closed "1/7 record-migration-rolled-back" "Failed to persist automation_migration_state=rolled_back to handoff-journal.json."
-      MIG_STATE="rolled_back"
-      MIGRATION_NEEDS_ROLLBACK=0
-    elif [[ "${MIG_STATE}" == "pending" && ${#PLAN_FILES[@]} -gt 0 ]]; then
-      all_plans_exist=1
-      for pf in "${PLAN_FILES[@]}"; do
-        if [[ ! -f "${pf}" ]]; then
-          all_plans_exist=0
-          break
-        fi
-      done
-      if [[ "${all_plans_exist}" -eq 1 ]]; then
-        echo "  Migration state is pending with no archive on disk; running read-only --verify-unapplied check..."
-        verify_cmd=()
-        if [[ -n "${DALTON_MIGRATE_B4_BIN:-}" ]]; then
-          verify_cmd=("${DALTON_MIGRATE_B4_BIN}" --verify-unapplied)
-        else
-          verify_cmd=("${RH_PYTHON_BIN}" "${MIGRATE_B4_PY}" --verify-unapplied)
-        fi
-        for pf in "${PLAN_FILES[@]}"; do
-          verify_cmd+=(--plan-file "${pf}")
-        done
-        verify_rc=0
-        set +e
-        PYTHONPATH="${RH_REPO_ROOT}" "${verify_cmd[@]}" >/dev/null 2>&1
-        verify_rc=$?
-        set -e
-        if [[ "${verify_rc}" -eq 0 ]]; then
-          echo "  Read-only DB verification confirmed 0 rows were modified by --apply; marking automation_migration_state=rolled_back."
-          rh_journal_set automation_migration_state=rolled_back >/dev/null \
-            || fail_with_gate_closed "1/7 record-migration-rolled-back" "Failed to persist automation_migration_state=rolled_back after --verify-unapplied."
-          MIG_STATE="rolled_back"
-          MIGRATION_NEEDS_ROLLBACK=0
-        else
-          fail_with_gate_closed "1/7 rollback-automations-archive-missing" "Automation migration state is pending with no archive on disk and read-only --verify-unapplied could not prove DB untouched (rc=${verify_rc}). Services remain untouched; inspect automations table and locate archive before re-running."
-        fi
-      else
-        fail_with_gate_closed "1/7 rollback-automations-archive-missing" "Automation migration was recorded (state=${MIG_STATE}, archive=${ARCHIVE_FILE:-unset}), archive is missing and plan file(s) are missing for --verify-unapplied. Services remain untouched; inspect DB before re-running."
-      fi
-    else
-      fail_with_gate_closed "1/7 rollback-automations-archive-missing" "Automation migration was recorded (state=${MIG_STATE:-explicit}, archive=${ARCHIVE_FILE:-unset}), but archive file is missing or unreadable and no zero-update receipt was found. Services remain untouched; verify/restore DB automations before re-running."
-    fi
-  fi
-fi
-
 check_b3b_steady_intact_for_safe_reopen() {
   [[ "${MIGRATION_NEEDS_ROLLBACK}" -eq 0 ]] || return 1
   local h_json=""
@@ -1277,6 +1383,14 @@ elif [[ "${EARLY_SWITCH_PENDING}" == "1" && "${MIGRATION_NEEDS_ROLLBACK}" -eq 0 
     FAST_REOPEN_OK=1
   else
     echo "  Early fast-reopen conditions not all met; executing full idempotent restore path..."
+  fi
+elif [[ "${EXISTING_OP}" == "rollback_b4" && "${EXISTING_COMPLETED}" == "false" && "${EXISTING_PROBES_VERIFIED}" == "true" && "${MIGRATION_NEEDS_ROLLBACK}" -eq 0 ]]; then
+  echo "  Detected prior rollback already verified b3b_steady services/containers/probes (b3b_probes_verified=true); re-verifying intact state before updating baseline pointer..."
+  if check_b3b_steady_intact_for_safe_reopen; then
+    echo "  b3b_steady lock, snapshot config parity, probes, and frontend version remain intact; skipping repeat teardown/restore and resuming directly at Step 7."
+    FAST_REOPEN_OK=1
+  else
+    echo "  State changed since prior probe verification; executing full idempotent restore path..."
   fi
 fi
 
@@ -1614,6 +1728,7 @@ if [[ "${FAST_REOPEN_OK}" -eq 0 ]]; then
   CURRENT_STEP="6/7 verify-frontend-version"
   rh_verify_frontend_version "${fe_verify_args[@]}" >/dev/null \
     || fail_with_gate_closed "6/7 verify-frontend-version" "Served frontend ${EDGE_URL}/version.json does not match SNAP_B4_DIR."
+  rh_journal_set phase=probes_verified_ready_for_baseline b3b_probes_verified=true >/dev/null || true
 fi
 
 # Step 7: Atomically update baseline-snapshot.json FIRST, then reopen admission gate & set completed=true
@@ -1627,7 +1742,7 @@ rh_baseline_set \
 
 if [[ "${KEEP_ADMISSION_PAUSED}" -eq 1 ]]; then
   CURRENT_STEP="7/7 mark-gate-paused"
-  reopen_next_cmd="PYTHONDONTWRITEBYTECODE=1 ${RH_PYTHON_BIN} -B ${RH_PREFLIGHT_PY} gate-set --repo ${RH_REPO_ROOT} --paused false --pause-host-direct false --operation rollback_b4 --reason rollback_b4_manual_open && PYTHONDONTWRITEBYTECODE=1 ${RH_PYTHON_BIN} -B ${RH_PREFLIGHT_PY} gate-verify --repo ${RH_REPO_ROOT} --expected-paused false --backend-url ${BACKEND_URL} && PYTHONDONTWRITEBYTECODE=1 ${RH_PYTHON_BIN} -B ${RH_PREFLIGHT_PY} journal-set --repo ${RH_REPO_ROOT} phase=completed completed=true gate_state=open"
+  reopen_next_cmd="PYTHONDONTWRITEBYTECODE=1 ${RH_PYTHON_BIN} -B ${RH_PREFLIGHT_PY} gate-set --repo ${RH_REPO_ROOT} --paused false --pause-host-direct false --operation rollback_b4 --reason rollback_b4_manual_open && PYTHONDONTWRITEBYTECODE=1 ${RH_PYTHON_BIN} -B ${RH_PREFLIGHT_PY} gate-verify --repo ${RH_REPO_ROOT} --expected-paused false --backend-url ${BACKEND_URL} && PYTHONDONTWRITEBYTECODE=1 ${RH_PYTHON_BIN} -B ${RH_PREFLIGHT_PY} journal-set --repo ${RH_REPO_ROOT} phase=completed completed=true gate_state=open b3b_probes_verified=null automation_migration_operation_id=null automation_migration_state=null automation_migration_plan_id=null automation_migration_archive=null automation_migration_receipt=null automation_migration_plan_files=null"
   rh_journal_set \
     phase=completed_gate_paused \
     completed=false \
@@ -1675,6 +1790,13 @@ rh_journal_set \
   phase=completed \
   completed=true \
   gate_state=open \
+  b3b_probes_verified=null \
+  automation_migration_operation_id=null \
+  automation_migration_state=null \
+  automation_migration_plan_id=null \
+  automation_migration_archive=null \
+  automation_migration_receipt=null \
+  automation_migration_plan_files=null \
   last_error_step=null \
   last_error=null \
   next_action=null >/dev/null \
