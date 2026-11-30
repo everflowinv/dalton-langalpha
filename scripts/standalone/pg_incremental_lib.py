@@ -1448,7 +1448,7 @@ def _wait_for_temp_postgres_ready(
         try:
             out = query_postgres_in_container(
                 container_name,
-                "SELECT pg_is_in_recovery()::text || '|1';",
+                "SELECT CASE WHEN pg_is_in_recovery() THEN 'recovering' ELSE 'ready' END || '|1';",
                 pg_user=pg_user,
                 pg_db=pg_db,
                 pg_password=pg_password,
@@ -1456,7 +1456,7 @@ def _wait_for_temp_postgres_ready(
                 timeout_s=10,
                 run_fn=run_fn,
             )
-            if out == "f|1":
+            if out == "ready|1":
                 return
             last_err = f"still in recovery ({out})"
         except Exception as exc:
