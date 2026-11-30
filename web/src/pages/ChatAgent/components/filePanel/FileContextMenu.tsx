@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { OverlayPortal } from '@/components/ui/overlay-portal';
 // DALTON-HOOK(mobile-web): CheckSquare icon for directory select-files action
 import { CheckSquare, Download, FolderOpen, PanelRight, RefreshCw, ScrollText, TextSelect } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -126,45 +126,46 @@ export function FileContextMenu({
 
   // Portaled to the body: the tree column clips its overflow for the open and
   // close animation, and a menu that lives inside it is cut at the panel edge.
-  return createPortal(
-    <div
-      id={id}
-      ref={ref}
-      className="file-panel-context-menu"
-      // DALTON-HOOK(mobile-web): scope z-index elevation strictly to the active mobile FilePanel instance
-      data-mobile-overlay-active={mobileOverlay ? '' : undefined}
-      role="menu"
-      style={pos}
-      onMouseDown={(e: React.MouseEvent) => e.stopPropagation()}
-      // DALTON-HOOK(mobile-web): keep touch taps inside the menu from tripping the document pointerdown closer
-      onPointerDown={(e: React.PointerEvent) => e.stopPropagation()}
-      onKeyDown={onKeyDown}
-    >
-      {/* DALTON-HOOK(mobile-web): directory-row menu actions when opened from a folder row */}
-      {isDir ? (
-        <>
-          {item('toggle-dir', <FolderOpen {...ICON} />, menu.isCollapsed ? t('filePanel:expandFolder') : t('filePanel:collapseFolder'))}
-          {canSelectDir && dirFileCount > 0 && item('select-dir', <CheckSquare {...ICON} />, t('filePanel:selectFiles'))}
-          {canDownload && dirFileCount > 0 && item('download-dir', <Download {...ICON} />, t('filePanel:downloadCount', { count: dirFileCount }))}
-        </>
-      ) : (
-        <>
-          {canAddContext && item('add-context', <TextSelect {...ICON} />, t('context.addToContext'))}
-          {memoState === 'present' && item('add-to-memo', <RefreshCw {...ICON} />, t('context.syncWithMemo'))}
-          {memoState === 'absent' && item('add-to-memo', <ScrollText {...ICON} />, t('context.addToMemo'))}
-          {item('open', <FolderOpen {...ICON} />, t('context.openFile'))}
-          {item('open-new-tab', <PanelRight {...ICON} />, t('filePanel:openInNewTab'))}
-          {canDownload && item(
-            'download',
-            <Download {...ICON} />,
-            downloadLabel(downloadState, t('filePanel:download'), t),
-            downloadState !== 'idle',
-          )}
-          {canDownload && selectedCount > 1
-            && item('download-many', <Download {...ICON} />, t('filePanel:downloadCount', { count: selectedCount }))}
-        </>
-      )}
-    </div>,
-    document.body,
+  return (
+    <OverlayPortal>
+      <div
+        id={id}
+        ref={ref}
+        className="file-panel-context-menu"
+        // DALTON-HOOK(mobile-web): scope z-index elevation strictly to the active mobile FilePanel instance
+        data-mobile-overlay-active={mobileOverlay ? '' : undefined}
+        role="menu"
+        style={pos}
+        onMouseDown={(e: React.MouseEvent) => e.stopPropagation()}
+        // DALTON-HOOK(mobile-web): keep touch taps inside the menu from tripping the document pointerdown closer
+        onPointerDown={(e: React.PointerEvent) => e.stopPropagation()}
+        onKeyDown={onKeyDown}
+      >
+        {/* DALTON-HOOK(mobile-web): directory-row menu actions when opened from a folder row */}
+        {isDir ? (
+          <>
+            {item('toggle-dir', <FolderOpen {...ICON} />, menu.isCollapsed ? t('filePanel:expandFolder') : t('filePanel:collapseFolder'))}
+            {canSelectDir && dirFileCount > 0 && item('select-dir', <CheckSquare {...ICON} />, t('filePanel:selectFiles'))}
+            {canDownload && dirFileCount > 0 && item('download-dir', <Download {...ICON} />, t('filePanel:downloadCount', { count: dirFileCount }))}
+          </>
+        ) : (
+          <>
+            {canAddContext && item('add-context', <TextSelect {...ICON} />, t('context.addToContext'))}
+            {memoState === 'present' && item('add-to-memo', <RefreshCw {...ICON} />, t('context.syncWithMemo'))}
+            {memoState === 'absent' && item('add-to-memo', <ScrollText {...ICON} />, t('context.addToMemo'))}
+            {item('open', <FolderOpen {...ICON} />, t('context.openFile'))}
+            {item('open-new-tab', <PanelRight {...ICON} />, t('filePanel:openInNewTab'))}
+            {canDownload && item(
+              'download',
+              <Download {...ICON} />,
+              downloadLabel(downloadState, t('filePanel:download'), t),
+              downloadState !== 'idle',
+            )}
+            {canDownload && selectedCount > 1
+              && item('download-many', <Download {...ICON} />, t('filePanel:downloadCount', { count: selectedCount }))}
+          </>
+        )}
+      </div>
+    </OverlayPortal>
   );
 }
