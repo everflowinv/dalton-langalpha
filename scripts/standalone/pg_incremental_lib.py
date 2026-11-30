@@ -33,6 +33,7 @@ import secrets
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -230,6 +231,44 @@ class PrunePlan:
     keep_ids: tuple[str, ...]
     pruned_full_ids: tuple[str, ...]
     kept_full_ids: tuple[str, ...]
+    warnings: tuple[str, ...] = ()
+
+
+def canonicalize_no_tilde_path(
+    raw: Path | str,
+    *,
+    label: str = "path",
+    error_cls: type[BackupError] = RestoreSafetyError,
+) -> Path:
+    """Reject literal ``~`` paths and symlink components, returning one canonical absolute path."""
+    text = str(raw or "").strip()
+    if not text:
+        raise error_cls(f"{label} 不能为空")
+    if text == "~" or text.startswith("~/") or text.startswith("~\\") or (
+        text.startswith("~") and "/" in text.split("/", 1)[0] or text.startswith("~")
+    ):
+        raise error_cls(f"{label} 拒绝使用 ~ 相对家目录路径，请使用明确绝对路径：{text!r}")
+    p = Path(text)
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    # Check every existing prefix component for symlinks so callers verify and execute on the exact same real path.
+    check = p
+    missing_parts: list[str] = []
+    while not check.exists():
+        if check.is_symlink():
+            raise error_cls(f"{label} 包含符号链接，拒绝继续：{check}")
+        parent = check.parent
+        if parent == check:
+            break
+        missing_parts.append(check.name)
+        check = parent
+    if check.is_symlink():
+        raise error_cls(f"{label} 为符号链接，拒绝继续：{check}")
+    real_base = Path(os.path.realpath(str(check)))
+    out = real_base
+    for part in reversed(missing_parts):
+        out = out / part
+    return out
 
 
 def validate_backup_id(backup_id: str) -> str:
@@ -343,63 +382,140 @@ def compute_file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _open_lock_file_nofollow(
+    lock_path: Path,
+    *,
+    create: bool,
+    error_cls: type[BackupError] = BackupError,
+) -> int:
+    """Open ``lock_path`` with ``O_NOFOLLOW`` and verify it is a regular file."""
+    flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    if create:
+        flags |= os.O_RDWR | os.O_CREAT
+    else:
+        flags |= os.O_RDONLY
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError as exc:
+        raise error_cls(
+            f"无法安全打开锁文件 {lock_path}（缺失、为符号链接或权限异常）：{exc}"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise error_cls(f"锁文件必须为普通文件，拒绝继续：{lock_path}")
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
 @contextmanager
 def backup_base_lock(base_dir: Path, *, exclusive: bool = True) -> Iterator[Path]:
-    """Acquire ``fcntl.flock`` on ``base_dir/.pg-basebackup.lock`` (for backup/prune)."""
+    """Acquire ``fcntl.flock`` on ``base_dir/.pg-basebackup.lock`` using ``O_NOFOLLOW``."""
     base_dir.mkdir(parents=True, exist_ok=True)
     lock_path = base_dir / LOCK_FILENAME
     lock_mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-    with lock_path.open("a+", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), lock_mode)
+    fd = _open_lock_file_nofollow(lock_path, create=True, error_cls=BackupError)
+    try:
+        fcntl.flock(fd, lock_mode)
         try:
             yield lock_path
         finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 @contextmanager
 def restore_locks(restore_root: Path, base_dir: Path) -> Iterator[Path]:
-    """Acquire restore's lock inside validated ``restore_root``, plus read-only shared lock on ``base_dir``.
+    """Acquire restore's lock inside validated ``restore_root`` AND mandatory shared lock on ``base_dir``.
 
-    NEVER creates or writes any file inside ``base_dir``: only opens an existing regular
-    ``base_dir/.pg-basebackup.lock`` read-only with ``LOCK_SH`` to prevent concurrent pruning
-    from deleting backup links while ``pg_combinebackup`` reads them.
+    Both lock files are opened with ``O_NOFOLLOW`` and verified to be regular files.
+    ``base_dir/.pg-basebackup.lock`` is opened strictly read-only (never created or written);
+    if it is missing, a symlink, not a regular file, or cannot be locked, raises
+    :class:`RestoreSafetyError` immediately so restore never runs without concurrent prune protection.
     """
     restore_lock_path = restore_root / LOCK_FILENAME
     base_lock_path = base_dir / LOCK_FILENAME
-    with restore_lock_path.open("a+", encoding="utf-8") as rfh:
-        fcntl.flock(rfh.fileno(), fcntl.LOCK_SH)
-        bfh = None
+    rfd = _open_lock_file_nofollow(restore_lock_path, create=True, error_cls=RestoreSafetyError)
+    try:
+        fcntl.flock(rfd, fcntl.LOCK_SH)
+        bfd = _open_lock_file_nofollow(base_lock_path, create=False, error_cls=RestoreSafetyError)
         try:
-            if base_lock_path.is_file() and not base_lock_path.is_symlink():
-                bfh = base_lock_path.open("rb")
-                fcntl.flock(bfh.fileno(), fcntl.LOCK_SH)
-            yield restore_lock_path
+            try:
+                fcntl.flock(bfd, fcntl.LOCK_SH)
+            except OSError as exc:
+                raise RestoreSafetyError(f"无法获取备份归档共享锁 {base_lock_path}：{exc}") from exc
+            try:
+                yield restore_lock_path
+            finally:
+                fcntl.flock(bfd, fcntl.LOCK_UN)
         finally:
-            if bfh is not None:
+            os.close(bfd)
+    finally:
+        try:
+            fcntl.flock(rfd, fcntl.LOCK_UN)
+        finally:
+            os.close(rfd)
+
+
+def load_backup_records_with_errors(
+    base_dir: Path,
+) -> tuple[list[BackupRecord], list[str], set[str]]:
+    """Load valid backup records while tracking corrupt metadata and unindexed backup directories.
+
+    Returns ``(records, warnings, protected_ids)`` so retention pruning never deletes backups
+    whose owning full metadata or sibling metadata is missing/corrupt.
+    """
+    meta_dir = base_dir / META_DIRNAME
+    records: list[BackupRecord] = []
+    warnings: list[str] = []
+    protected_ids: set[str] = set()
+    valid_ids: set[str] = set()
+
+    if meta_dir.is_dir():
+        for path in sorted(meta_dir.glob("*.json")):
+            if not path.is_file() or path.is_symlink():
+                warnings.append(f"corrupt_meta_entry:{path.name}:not_regular_file")
+                protected_ids.add(path.stem)
+                continue
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, Mapping):
+                    raise ValueError("metadata is not a JSON object")
+                rec = BackupRecord.from_dict(raw)
+                records.append(rec)
+                valid_ids.add(rec.backup_id)
+            except Exception as exc:
+                warnings.append(f"corrupt_meta:{path.name}:{type(exc).__name__}")
+                protected_ids.add(path.stem)
                 try:
-                    fcntl.flock(bfh.fileno(), fcntl.LOCK_UN)
-                finally:
-                    bfh.close()
-            fcntl.flock(rfh.fileno(), fcntl.LOCK_UN)
+                    partial = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(partial, Mapping):
+                        for k in ("backup_id", "chain_full_id", "parent_id"):
+                            v = partial.get(k)
+                            if isinstance(v, str) and v.strip():
+                                protected_ids.add(v.strip())
+                except Exception:
+                    pass
+
+    if base_dir.is_dir():
+        for entry in sorted(base_dir.iterdir()):
+            name = entry.name
+            if name in (META_DIRNAME, STAGING_DIRNAME, STATUS_FILENAME, LOCK_FILENAME):
+                continue
+            if (name.startswith("full-") or name.startswith("incr-")) and name not in valid_ids:
+                warnings.append(f"missing_meta_for_backup_dir:{name}")
+                protected_ids.add(name)
+
+    records.sort(key=lambda r: (r.completed_at or r.created_at, r.backup_id))
+    return records, warnings, protected_ids
 
 
 def load_backup_records(base_dir: Path) -> list[BackupRecord]:
     """Load all valid backup metadata records under ``base_dir/meta/``, sorted oldest-first."""
-    meta_dir = base_dir / META_DIRNAME
-    if not meta_dir.is_dir():
-        return []
-    records: list[BackupRecord] = []
-    for path in sorted(meta_dir.glob("*.json")):
-        if not path.is_file() or path.is_symlink():
-            continue
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(raw, Mapping):
-                records.append(BackupRecord.from_dict(raw))
-        except Exception:
-            continue
-    records.sort(key=lambda r: (r.completed_at or r.created_at, r.backup_id))
+    records, _warnings, _protected = load_backup_records_with_errors(base_dir)
     return records
 
 
@@ -684,21 +800,28 @@ def select_backups_to_prune(
     *,
     retain_full_weeks: int = DEFAULT_RETAIN_FULL_WEEKS,
     now: dt.datetime | None = None,
+    protected_ids: Sequence[str] = (),
 ) -> PrunePlan:
-    """Select expired full backups and all incrementals belonging to them (child-first order).
+    """Select ONLY explicitly expired, dependency-closed complete chains (child-first order).
 
     Retention contract:
     - Full backups are retained for ``retain_full_weeks`` weeks (default 4 weeks = 28 days).
     - The single newest verified full backup is ALWAYS kept so pruning never leaves the archive
       without a valid baseline.
-    - Every incremental backup is kept until its owning full backup (``chain_full_id``) is
-      pruned; when a full backup expires, its incrementals are ordered **deepest child first**
-      before the owning full backup so an interruption never leaves an orphaned child.
+    - A chain (owning full + all its incrementals) is pruned ONLY when:
+      1. The owning full record exists, is not the newest verified full, is not in ``protected_ids``,
+         and has a valid completion timestamp strictly at or before ``cutoff``;
+      2. Every incremental referencing that ``chain_full_id`` also has a valid completion timestamp
+         at or before ``cutoff``, is not in ``protected_ids``, and traces cleanly via ``parent_id``
+         back to the owning full (closed chain, zero missing/corrupt siblings).
+    - Any incremental whose owning full metadata is missing or corrupt is KEPT with a warning.
     """
     weeks = max(1, int(retain_full_weeks))
     now_utc = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
     cutoff = now_utc - dt.timedelta(days=weeks * 7)
+    protected_set = {str(x).strip() for x in protected_ids if x and str(x).strip()}
 
+    by_id = {r.backup_id: r for r in records}
     full_records = [r for r in records if r.kind == "full"]
     full_records.sort(
         key=lambda r: (
@@ -707,20 +830,74 @@ def select_backups_to_prune(
         )
     )
 
-    verified_fulls = [r for r in full_records if r.verified]
+    verified_fulls = [r for r in full_records if r.verified is True]
     newest_verified_full_id = verified_fulls[-1].backup_id if verified_fulls else None
+
+    incrs_by_full: dict[str, list[BackupRecord]] = {}
+    for rec in records:
+        if rec.kind != "full":
+            incrs_by_full.setdefault(rec.chain_full_id, []).append(rec)
 
     kept_full_ids: set[str] = set()
     pruned_full_ids: list[str] = []
+    warnings: list[str] = []
+
     for rec in full_records:
         ts = parse_iso_utc(rec.completed_at or rec.created_at)
         if rec.backup_id == newest_verified_full_id:
             kept_full_ids.add(rec.backup_id)
-        elif ts is not None and ts > cutoff:
+            continue
+        if rec.backup_id in protected_set:
             kept_full_ids.add(rec.backup_id)
-        else:
-            pruned_full_ids.append(rec.backup_id)
+            warnings.append(f"prune_skipped_protected_full:{rec.backup_id}")
+            continue
+        if ts is None:
+            kept_full_ids.add(rec.backup_id)
+            warnings.append(f"prune_skipped_unparseable_timestamp:{rec.backup_id}")
+            continue
+        if ts > cutoff:
+            kept_full_ids.add(rec.backup_id)
+            continue
 
+        # Owning full is explicitly expired; confirm every member of its chain is ALSO
+        # explicitly expired, unprotected, and traces cleanly back to this full.
+        members = incrs_by_full.get(rec.backup_id, [])
+        chain_closed_and_expired = True
+        for m in members:
+            m_ts = parse_iso_utc(m.completed_at or m.created_at)
+            if m.backup_id in protected_set:
+                warnings.append(f"prune_skipped_protected_member:{rec.backup_id}:{m.backup_id}")
+                chain_closed_and_expired = False
+                break
+            if m_ts is None or m_ts > cutoff:
+                if m_ts is None:
+                    warnings.append(f"prune_skipped_unparseable_member_ts:{rec.backup_id}:{m.backup_id}")
+                chain_closed_and_expired = False
+                break
+            # Walk parent_id links to verify closed dependency chain to rec.backup_id
+            seen: set[str] = set()
+            cur: BackupRecord | None = m
+            while cur is not None and cur.kind != "full":
+                if cur.backup_id in seen or not cur.parent_id:
+                    chain_closed_and_expired = False
+                    break
+                seen.add(cur.backup_id)
+                parent = by_id.get(cur.parent_id)
+                if parent is None or parent.chain_full_id != rec.backup_id:
+                    chain_closed_and_expired = False
+                    break
+                cur = parent
+            if not chain_closed_and_expired or cur is None or cur.backup_id != rec.backup_id:
+                warnings.append(f"prune_skipped_unclosed_chain:{rec.backup_id}:{m.backup_id}")
+                chain_closed_and_expired = False
+                break
+
+        if chain_closed_and_expired:
+            pruned_full_ids.append(rec.backup_id)
+        else:
+            kept_full_ids.add(rec.backup_id)
+
+    pruned_full_set = set(pruned_full_ids)
     depths = _compute_chain_depths(records)
     expired_incrs: list[BackupRecord] = []
     keep_ids: list[str] = []
@@ -729,10 +906,14 @@ def select_backups_to_prune(
             if rec.backup_id in kept_full_ids:
                 keep_ids.append(rec.backup_id)
         else:
-            if rec.chain_full_id in kept_full_ids:
-                keep_ids.append(rec.backup_id)
-            else:
+            if rec.chain_full_id in pruned_full_set:
                 expired_incrs.append(rec)
+            else:
+                keep_ids.append(rec.backup_id)
+                if rec.chain_full_id not in kept_full_ids:
+                    warnings.append(
+                        f"prune_kept_orphan_missing_full_meta:{rec.backup_id}:chain_full_id={rec.chain_full_id}"
+                    )
 
     # Sort expired incrementals child-first (deepest depth first, then newest first).
     expired_incrs.sort(
@@ -749,6 +930,7 @@ def select_backups_to_prune(
         keep_ids=tuple(sorted(keep_ids)),
         pruned_full_ids=tuple(pruned_full_ids),
         kept_full_ids=tuple(sorted(kept_full_ids)),
+        warnings=tuple(warnings),
     )
 
 
@@ -759,8 +941,17 @@ def prune_expired_backups(
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Apply :func:`select_backups_to_prune` on disk under ``base_dir`` (child-first, path-guarded)."""
-    records = load_backup_records(base_dir)
-    plan = select_backups_to_prune(records, retain_full_weeks=retain_full_weeks, now=now)
+    records, load_warnings, protected_ids = load_backup_records_with_errors(base_dir)
+    plan = select_backups_to_prune(
+        records,
+        retain_full_weeks=retain_full_weeks,
+        now=now,
+        protected_ids=sorted(protected_ids),
+    )
+    all_warnings = list(load_warnings) + list(plan.warnings)
+    for w in all_warnings:
+        print(f"WARNING: retention prune: {w}", file=sys.stderr)
+
     by_id = {r.backup_id: r for r in records}
     removed: list[str] = []
 
@@ -781,6 +972,7 @@ def prune_expired_backups(
         "pruned_count": len(removed),
         "kept_count": len(plan.keep_ids),
         "kept_full_ids": list(plan.kept_full_ids),
+        "warnings": all_warnings,
     }
 
 
@@ -1151,15 +1343,15 @@ def list_running_postgres_containers(
     docker_bin: str = "docker",
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> list[str]:
-    """List running Docker Compose postgres containers; raises :class:`RestoreSafetyError` on error."""
+    """List ALL running PostgreSQL containers on this Docker host (across all Compose projects & standalone)."""
     res = run_fn(
         [
             docker_bin,
             "ps",
             "--filter",
-            "label=com.docker.compose.service=postgres",
+            "status=running",
             "--format",
-            "{{.Names}}",
+            '{{.Names}}|{{.Image}}|{{.Label "com.docker.compose.service"}}',
         ],
         capture_output=True,
         text=True,
@@ -1170,7 +1362,27 @@ def list_running_postgres_containers(
         raise RestoreSafetyError(
             f"无法查询运行中的 PostgreSQL 容器，拒绝继续恢复：{(res.stderr or res.stdout or '').strip()}"
         )
-    return [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw_line in (res.stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split("|", 2)
+        cname = parts[0].strip()
+        image = parts[1].strip().lower() if len(parts) >= 2 else ""
+        service = parts[2].strip().lower() if len(parts) >= 3 else ""
+        if not cname or cname in seen:
+            continue
+        is_pg = (
+            service == "postgres"
+            or "postgres" in image
+            or cname.lower() in DEFAULT_FORBIDDEN_CONTAINER_NAMES
+        )
+        if is_pg:
+            seen.add(cname)
+            found.append(cname)
+    return found
 
 
 def is_container_running(
@@ -1632,6 +1844,17 @@ def _run_pg_verifybackup(
         raise BackupError(f"pg_verifybackup failed (rc={res.returncode}): {detail}")
 
 
+def _is_missing_wal_summary_error(detail: str) -> bool:
+    """Return True when ``pg_basebackup --incremental`` failed due to missing/expired WAL summaries."""
+    low = (detail or "").lower()
+    return (
+        "wal summar" in low
+        or "missing summary" in low
+        or "summary file" in low
+        or "summarize_wal" in low
+    )
+
+
 def run_backup(
     *,
     base_dir: Path,
@@ -1655,7 +1878,7 @@ def run_backup(
 ) -> dict[str, Any]:
     """Execute one verified full or incremental PostgreSQL 18 physical backup."""
     clean_tag = sanitize_tag(tag)
-    base_dir = base_dir.expanduser()
+    base_dir = canonicalize_no_tilde_path(base_dir, label="备份根目录", error_cls=BackupError)
     base_dir.mkdir(parents=True, exist_ok=True)
     (base_dir / META_DIRNAME).mkdir(parents=True, exist_ok=True)
     staging_root = base_dir / STAGING_DIRNAME
@@ -1686,14 +1909,15 @@ def run_backup(
                 pg_container, docker_bin=docker_bin, run_fn=run_fn
             )
 
-            # Query summarize_wal, pg_version, cluster size, system_identifier, and external tablespaces.
+            # Query summarize_wal, pg_version, cluster size, system_identifier, and external tablespaces (EXISTS).
             probe_sql = (
                 "SELECT current_setting('summarize_wal') || '|' || "
                 "current_setting('server_version_num') || '|' || "
                 "COALESCE((SELECT sum(pg_database_size(oid)) FROM pg_database), 0) || '|' || "
                 "(SELECT system_identifier::text FROM pg_control_system()) || '|' || "
-                "COALESCE((SELECT string_agg(spcname, ',' ORDER BY spcname) "
-                "FROM pg_tablespace WHERE spcname NOT IN ('pg_default', 'pg_global')), '');"
+                "(SELECT CASE WHEN EXISTS ("
+                "  SELECT 1 FROM pg_tablespace WHERE spcname NOT IN ('pg_default', 'pg_global')"
+                ") THEN 'true' ELSE 'false' END);"
             )
             probe_out = query_postgres_in_container(
                 pg_container,
@@ -1705,7 +1929,7 @@ def run_backup(
                 run_fn=run_fn,
             )
             parts = probe_out.split("|")
-            if len(parts) < 5:
+            if len(parts) != 5 or parts[4].strip().lower() not in ("true", "false"):
                 raise BackupError(
                     f"数据库前置探测输出不完整，无法确认 pg_tablespace 与集群标识：{probe_out!r}"
                 )
@@ -1713,13 +1937,28 @@ def run_backup(
             server_ver_num = int(parts[1].strip()) if parts[1].strip().isdigit() else 180000
             cluster_size_bytes = int(parts[2].strip()) if parts[2].strip().isdigit() else None
             server_sysid = parts[3].strip()
-            custom_tablespaces = [t.strip() for t in parts[4].split(",") if t.strip()]
+            has_external_tablespaces = parts[4].strip().lower() == "true"
             pg_major = str(server_ver_num // 10000)
 
-            if custom_tablespaces:
+            if has_external_tablespaces:
+                ts_detail = ""
+                try:
+                    ts_json = query_postgres_in_container(
+                        pg_container,
+                        "SELECT COALESCE(json_agg(spcname ORDER BY spcname)::text, '[]') "
+                        "FROM pg_tablespace WHERE spcname NOT IN ('pg_default', 'pg_global');",
+                        pg_user=pg_user,
+                        pg_db=pg_db,
+                        pg_password=pg_password,
+                        docker_bin=docker_bin,
+                        run_fn=run_fn,
+                    )
+                    if ts_json:
+                        ts_detail = f"（pg_tablespace: {ts_json}）"
+                except Exception:
+                    pass
                 raise BackupError(
-                    "检测到不受支持的外置表空间"
-                    f"（pg_tablespace: {', '.join(custom_tablespaces)}）；"
+                    f"检测到不受支持的外置表空间{ts_detail}；"
                     "当前物理备份仅支持 pg_default 与 pg_global，请先迁移或清理外置表空间后再执行备份。"
                 )
 
@@ -1791,21 +2030,72 @@ def run_backup(
                 else None
             )
 
-            _run_pg_basebackup(
-                tool_mode=eff_tool_mode,
-                host_bin_dir=host_bin_dir,
-                docker_bin=docker_bin,
-                docker_image=eff_image,
-                pg_container=pg_container,
-                base_dir=base_dir,
-                stage_rel_path=stage_rel,
-                parent_manifest_rel_path=parent_manifest_rel,
-                pg_host=pg_host,
-                pg_port=pg_port,
-                pg_user=pg_user,
-                pg_password=pg_password,
-                run_fn=run_fn,
-            )
+            try:
+                _run_pg_basebackup(
+                    tool_mode=eff_tool_mode,
+                    host_bin_dir=host_bin_dir,
+                    docker_bin=docker_bin,
+                    docker_image=eff_image,
+                    pg_container=pg_container,
+                    base_dir=base_dir,
+                    stage_rel_path=stage_rel,
+                    parent_manifest_rel_path=parent_manifest_rel,
+                    pg_host=pg_host,
+                    pg_port=pg_port,
+                    pg_user=pg_user,
+                    pg_password=pg_password,
+                    run_fn=run_fn,
+                )
+            except BackupError as exc:
+                if (
+                    (mode or "auto").strip().lower() == "auto"
+                    and chosen_kind == "incremental"
+                    and _is_missing_wal_summary_error(str(exc))
+                ):
+                    print(
+                        f"WARNING: incremental pg_basebackup failed due to missing WAL summaries ({exc}); "
+                        "auto mode falling back to a full base backup.",
+                        file=sys.stderr,
+                    )
+                    if stage_dir is not None and stage_dir.exists():
+                        shutil.rmtree(stage_dir, ignore_errors=True)
+                    chosen_kind = "full"
+                    decision = BackupDecision(
+                        kind="full",
+                        reason="missing_wal_summary_fallback_full",
+                    )
+                    backup_id = make_backup_id("full", clean_tag, now=started_utc)
+                    while (base_dir / backup_id).exists() or (
+                        base_dir / META_DIRNAME / f"{backup_id}.json"
+                    ).exists():
+                        backup_id = f"{backup_id}-{secrets.token_hex(2)}"
+                    full_req_bytes = compute_required_free_bytes(
+                        kind="full",
+                        cluster_size_bytes=cluster_size_bytes,
+                        min_free_gb=min_free_gb,
+                    )
+                    check_free_space(staging_root, required_bytes=full_req_bytes, disk_usage_fn=disk_usage_fn)
+                    check_free_space(base_dir, required_bytes=full_req_bytes, disk_usage_fn=disk_usage_fn)
+                    stage_name = f"{backup_id}.tmp.{os.getpid()}.{secrets.token_hex(3)}"
+                    stage_rel = f"{STAGING_DIRNAME}/{stage_name}"
+                    stage_dir = base_dir / stage_rel
+                    _run_pg_basebackup(
+                        tool_mode=eff_tool_mode,
+                        host_bin_dir=host_bin_dir,
+                        docker_bin=docker_bin,
+                        docker_image=eff_image,
+                        pg_container=pg_container,
+                        base_dir=base_dir,
+                        stage_rel_path=stage_rel,
+                        parent_manifest_rel_path=None,
+                        pg_host=pg_host,
+                        pg_port=pg_port,
+                        pg_user=pg_user,
+                        pg_password=pg_password,
+                        run_fn=run_fn,
+                    )
+                else:
+                    raise
 
             # Confirm the resulting backup_manifest's System-Identifier matches the probed cluster.
             manifest_sysid = read_manifest_system_identifier(stage_dir / "backup_manifest")
@@ -1944,121 +2234,6 @@ def _run_pg_combinebackup(
         raise BackupError(f"pg_combinebackup failed (rc={res.returncode}): {detail}")
 
 
-def _verify_temp_volume_ownership(
-    volume_name: str,
-    *,
-    run_token: str,
-    docker_bin: str = "docker",
-    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> None:
-    """Confirm ``volume_name`` carries this run's unique label before writing, mounting, or deleting."""
-    label_res = run_fn(
-        [
-            docker_bin,
-            "volume",
-            "inspect",
-            "-f",
-            f'{{{{index .Labels "{RESTORE_RUN_LABEL_KEY}"}}}}',
-            volume_name,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
-    if label_res.returncode != 0 or (label_res.stdout or "").strip() != run_token:
-        raise RestoreSafetyError(
-            f"临时卷 {volume_name!r} 未持有本次运行标记（{RESTORE_RUN_LABEL_KEY}），拒绝写入或清理。"
-        )
-
-
-def create_exclusive_temp_volume(
-    volume_name: str,
-    *,
-    run_token: str,
-    docker_bin: str = "docker",
-    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> str:
-    """Create a brand-new Docker volume labeled with ``run_token``; refuse if name already existed.
-
-    Because ``docker volume create <name>`` succeeds idempotently when ``<name>`` already exists
-    (preserving the existing volume's labels), verifying the unique per-run label right after
-    creation atomically distinguishes a freshly created volume from a pre-existing one without a
-    check-then-create race.
-    """
-    create_res = run_fn(
-        [
-            docker_bin,
-            "volume",
-            "create",
-            "--label",
-            f"{RESTORE_RUN_LABEL_KEY}={run_token}",
-            volume_name,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if create_res.returncode != 0:
-        raise BackupError(
-            f"创建临时 Docker 卷 {volume_name!r} 失败：{(create_res.stderr or create_res.stdout or '').strip()}"
-        )
-    created_name = (create_res.stdout or "").strip() or volume_name
-    try:
-        _verify_temp_volume_ownership(
-            created_name, run_token=run_token, docker_bin=docker_bin, run_fn=run_fn
-        )
-    except RestoreSafetyError as exc:
-        raise RestoreSafetyError(
-            f"临时卷 {created_name!r} 已存在（未持有本次运行标记），拒绝写入或清理已有卷。"
-        ) from exc
-    return created_name
-
-
-def _copy_dir_into_temp_volume(
-    source_dir: Path,
-    volume_name: str,
-    *,
-    docker_image: str,
-    docker_bin: str = "docker",
-) -> None:
-    tar_proc = subprocess.Popen(
-        ["tar", "-C", str(source_dir), "-cf", "-", "."],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    docker_proc = subprocess.Popen(
-        [
-            docker_bin,
-            "run",
-            "--rm",
-            "-i",
-            "-v",
-            f"{volume_name}:/pgdata",
-            "--entrypoint",
-            "sh",
-            docker_image,
-            "-c",
-            "tar -xf - -C /pgdata && chown -R postgres:postgres /pgdata && chmod 700 /pgdata",
-        ],
-        stdin=tar_proc.stdout,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    assert tar_proc.stdout is not None
-    tar_proc.stdout.close()
-    _d_out, d_err = docker_proc.communicate()
-    t_err = tar_proc.stderr.read() if tar_proc.stderr else b""
-    tar_rc = tar_proc.wait()
-    if tar_rc != 0 or docker_proc.returncode != 0:
-        raise BackupError(
-            f"将合成数据写入临时卷 {volume_name} 失败："
-            f"tar_rc={tar_rc} ({t_err.decode(errors='replace').strip()}), "
-            f"docker_rc={docker_proc.returncode} ({d_err.decode(errors='replace').strip()})"
-        )
-
-
 def _wait_for_temp_postgres_ready(
     container_id: str,
     *,
@@ -2167,10 +2342,8 @@ def collect_major_table_counts(
 def _cleanup_restore_resources(
     *,
     container_id: str | None,
-    volume_name: str | None,
     combined_dir: Path | None,
     docker_image: str,
-    run_token: str | None = None,
     docker_bin: str = "docker",
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, dict[str, Any]]:
@@ -2198,34 +2371,6 @@ def _cleanup_restore_resources(
         except Exception as exc:
             results["container"] = {
                 "id": container_id,
-                "removed": False,
-                "error": str(exc),
-            }
-
-    if volume_name:
-        try:
-            if run_token:
-                _verify_temp_volume_ownership(
-                    volume_name, run_token=run_token, docker_bin=docker_bin, run_fn=run_fn
-                )
-            res = run_fn(
-                [docker_bin, "volume", "rm", volume_name],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            results["volume"] = {
-                "name": volume_name,
-                "removed": res.returncode == 0,
-                "error": (
-                    None
-                    if res.returncode == 0
-                    else (res.stderr or res.stdout or f"rc={res.returncode}").strip()
-                ),
-            }
-        except Exception as exc:
-            results["volume"] = {
-                "name": volume_name,
                 "removed": False,
                 "error": str(exc),
             }
@@ -2278,14 +2423,11 @@ def run_restore(
     restore_root: Path | None = None,
     target_id: str | None = None,
     container_name: str | None = None,
-    volume_name: str | None = None,
     docker_image: str = "dalton-postgres:18-pgvector",
     source_pg_container: str | None = None,
     pg_user: str = "postgres",
     pg_db: str = "postgres",
     pg_password: str = "",
-    tool_mode: str = "auto",
-    host_pg_bin_dir: str | None = None,
     ready_timeout_s: int = DEFAULT_READY_TIMEOUT_S,
     cleanup: bool = False,
     docker_bin: str = "docker",
@@ -2295,21 +2437,23 @@ def run_restore(
 ) -> dict[str, Any]:
     """Combine a full+incremental chain into an isolated unique directory and boot a temp container.
 
-    Strict read-only preflight invariant: ZERO directories, lock files, bind probes, containers,
-    or volumes are created until every container/volume/mount/filesystem/chain/space check passes.
+    Bind-mount only (never copies data into Docker volumes) and strict read-only preflight:
+    - Rejects literal ``~`` paths and symlinks; canonicalizes ``base_dir`` and ``restore_root`` once.
+    - Always inspects ALL running PostgreSQL containers on the host (never skips other Compose
+      projects even when ``source_pg_container`` is specified).
+    - ZERO directories, lock files, bind probes, or containers are created until every safety,
+      filesystem device-ID, chain integrity, and free-space check passes.
     """
-    base_dir = base_dir.expanduser()
-    eff_restore_root = (
-        restore_root.expanduser()
-        if restore_root is not None
-        else (base_dir.parent / "pg-restore")
+    base_dir = canonicalize_no_tilde_path(base_dir, label="备份根目录", error_cls=RestoreSafetyError)
+    eff_restore_root = canonicalize_no_tilde_path(
+        restore_root if restore_root is not None else (base_dir.parent / "pg-restore"),
+        label="隔离恢复根目录",
+        error_cls=RestoreSafetyError,
     )
 
     # 1. Read-only base_dir & same-filesystem (st_dev) checks BEFORE touching anything on disk.
-    if base_dir.is_symlink() or not base_dir.is_dir():
-        raise RestoreSafetyError(f"备份根目录不存在、非目录或为符号链接：{base_dir}")
-    if eff_restore_root.is_symlink():
-        raise RestoreSafetyError(f"恢复根目录不得为符号链接：{eff_restore_root}")
+    if not base_dir.is_dir():
+        raise RestoreSafetyError(f"备份根目录不存在或非目录：{base_dir}")
     base_dev = resolve_existing_device_id(base_dir, stat_fn=stat_fn)
     restore_dev = resolve_existing_device_id(eff_restore_root, stat_fn=stat_fn)
     if restore_dev != base_dev:
@@ -2318,13 +2462,16 @@ def run_restore(
             f"(st_dev={base_dev}) 不在同一文件系统，拒绝继续恢复。"
         )
 
-    # 2. Fail-closed production container & mount discovery (ZERO writes if anything is unclear).
+    # 2. Fail-closed protection scope: ALWAYS inspect ALL running PostgreSQL containers on this host
+    #    (plus any specified source_pg_container and any existing default forbidden containers).
     existing_containers = list_existing_docker_containers(docker_bin=docker_bin, run_fn=run_fn)
     existing_set = set(existing_containers)
     existing_volumes = set(list_existing_docker_volumes(docker_bin=docker_bin, run_fn=run_fn))
 
-    forbidden_containers: list[str] = list(DEFAULT_FORBIDDEN_CONTAINER_NAMES)
-    live_pg_containers: list[str] = []
+    all_running_pg = list_running_postgres_containers(docker_bin=docker_bin, run_fn=run_fn)
+    forbidden_containers: list[str] = list(DEFAULT_FORBIDDEN_CONTAINER_NAMES) + list(all_running_pg)
+    live_pg_containers: list[str] = list(all_running_pg)
+
     if source_pg_container and source_pg_container.strip():
         src_name = source_pg_container.strip()
         forbidden_containers.append(src_name)
@@ -2336,20 +2483,19 @@ def run_restore(
             raise RestoreSafetyError(
                 f"指定的源 PostgreSQL 容器 {src_name!r} 未处于运行状态，无法核验生产挂载路径，拒绝继续恢复。"
             )
-        live_pg_containers.append(src_name)
-    else:
-        discovered = list_running_postgres_containers(docker_bin=docker_bin, run_fn=run_fn)
-        live_pg_containers.extend(discovered)
-        for def_cname in sorted(DEFAULT_FORBIDDEN_CONTAINER_NAMES):
-            if def_cname in existing_set and def_cname not in live_pg_containers:
-                if is_container_running(def_cname, docker_bin=docker_bin, run_fn=run_fn):
-                    live_pg_containers.append(def_cname)
-        if not live_pg_containers:
-            raise RestoreSafetyError(
-                "未找到正在运行的 PostgreSQL 容器，无法确认生产数据目录与卷挂载，拒绝继续恢复"
-                "（请确认数据库正在运行或传入 --source-pg-container 指定）。"
-            )
-        forbidden_containers.extend(live_pg_containers)
+        if src_name not in live_pg_containers:
+            live_pg_containers.append(src_name)
+
+    for def_cname in sorted(DEFAULT_FORBIDDEN_CONTAINER_NAMES):
+        if def_cname in existing_set and def_cname not in live_pg_containers:
+            if is_container_running(def_cname, docker_bin=docker_bin, run_fn=run_fn):
+                live_pg_containers.append(def_cname)
+
+    if not live_pg_containers:
+        raise RestoreSafetyError(
+            "未找到正在运行的 PostgreSQL 容器，无法确认生产数据目录与卷挂载，拒绝继续恢复"
+            "（请确认数据库正在运行或传入 --source-pg-container 指定）。"
+        )
 
     containers_to_inspect = sorted(
         {c for c in forbidden_containers if c in existing_set} | set(live_pg_containers)
@@ -2383,16 +2529,14 @@ def run_restore(
     rand_id = secrets.token_hex(6)
     run_token = secrets.token_hex(16)
     eff_container = (container_name or "").strip() or f"dalton-pg-restore-{stamp.lower()}-{rand_id}"
-    candidate_volume = (volume_name or "").strip() or f"dalton-pg-restore-vol-{stamp.lower()}-{rand_id}"
 
-    # 3. Read-only target validation (base_dir, restore_root, output_dir, container, volume)
+    # 3. Read-only target validation (base_dir, restore_root, output_dir, container)
     #    BEFORE reading backup records or creating any directory/lock file.
     pre_output = eff_restore_root / f"restore-preflight-{stamp}-{rand_id}"
     validate_restore_targets(
         restore_root=eff_restore_root,
         output_dir=pre_output,
         container_name=eff_container,
-        volume_name=candidate_volume,
         base_dir=base_dir,
         forbidden_containers=forbidden_containers,
         forbidden_volumes=forbidden_volumes,
@@ -2410,7 +2554,6 @@ def run_restore(
         restore_root=eff_restore_root,
         output_dir=eff_output,
         container_name=eff_container,
-        volume_name=candidate_volume,
         base_dir=base_dir,
         forbidden_containers=forbidden_containers,
         forbidden_volumes=forbidden_volumes,
@@ -2425,7 +2568,16 @@ def run_restore(
     req_restore_bytes = compute_required_restore_free_bytes(chain_total_bytes)
     check_free_space(eff_restore_root, required_bytes=req_restore_bytes, disk_usage_fn=disk_usage_fn)
 
-    # 5. All read-only safety, filesystem, chain, and space checks passed.
+    # Verify archive lock file exists as a regular non-symlink file BEFORE creating restore_root.
+    base_lock_probe = base_dir / LOCK_FILENAME
+    try:
+        probe_fd = _open_lock_file_nofollow(base_lock_probe, create=False, error_cls=RestoreSafetyError)
+    except RestoreSafetyError:
+        raise
+    else:
+        os.close(probe_fd)
+
+    # 5. All read-only safety, filesystem, chain, space, and lock checks passed.
     #    Create isolated restore_root now, verify device ID again, and place lock inside restore_root.
     eff_restore_root.mkdir(parents=True, exist_ok=True)
     if resolve_existing_device_id(eff_restore_root, stat_fn=stat_fn) != base_dev:
@@ -2434,10 +2586,7 @@ def run_restore(
         )
 
     created_container_id: str | None = None
-    created_volume_name: str | None = None
     created_combined_dir: Path | None = None
-    can_bind_out = False
-    eff_tool_mode = "docker"
     succeeded = False
 
     try:
@@ -2461,39 +2610,17 @@ def run_restore(
                 docker_bin=docker_bin,
                 run_fn=run_fn,
             )
-            requested_mode = (tool_mode or "auto").strip().lower()
-            if requested_mode == "docker":
-                if not (can_bind_base and can_bind_out):
-                    raise BackupError(
-                        f"Docker 无法挂载 {base_dir} 或 {eff_restore_root}；"
-                        "请使用 --tool-mode host 或选择 Docker 可挂载的恢复根目录。"
-                    )
-                eff_tool_mode, host_bin_dir = "docker", None
-            elif requested_mode == "host":
-                eff_tool_mode, host_bin_dir = resolve_tool_mode(
-                    "host",
-                    probe_dir=eff_restore_root,
-                    docker_image=docker_image,
-                    host_pg_bin_dir=host_pg_bin_dir,
-                    docker_bin=docker_bin,
-                    run_fn=run_fn,
+            if not (can_bind_base and can_bind_out):
+                raise BackupError(
+                    f"Docker 无法绑定挂载备份目录或恢复目录（{base_dir} / {eff_restore_root}）；"
+                    "请先完成 Colima 外置盘挂载配置，或在可直接挂载该目录的另一台机器上执行恢复。"
                 )
-            else:
-                if can_bind_base and can_bind_out:
-                    eff_tool_mode, host_bin_dir = "docker", None
-                else:
-                    host_bin_dir = detect_host_pg_bin_dir(host_pg_bin_dir, run_fn=run_fn)
-                    if host_bin_dir is None:
-                        raise BackupError(
-                            "Docker 无法挂载备份/恢复目录且宿主机未检测到 PostgreSQL 18 客户端。"
-                        )
-                    eff_tool_mode = "host"
 
             # Mark combined_dir before synthesis so failures during combine OR verify are always cleaned up.
             created_combined_dir = eff_output
             _run_pg_combinebackup(
-                tool_mode=eff_tool_mode,
-                host_bin_dir=host_bin_dir,
+                tool_mode="docker",
+                host_bin_dir=None,
                 docker_bin=docker_bin,
                 docker_image=docker_image,
                 base_dir=base_dir,
@@ -2503,8 +2630,8 @@ def run_restore(
             )
 
             _run_pg_verifybackup(
-                tool_mode=eff_tool_mode,
-                host_bin_dir=host_bin_dir,
+                tool_mode="docker",
+                host_bin_dir=None,
                 docker_bin=docker_bin,
                 docker_image=docker_image,
                 mount_root=eff_restore_root,
@@ -2512,29 +2639,8 @@ def run_restore(
                 run_fn=run_fn,
             )
 
-        # Shared lock released; combined_dir is verified and completely self-contained.
-        if can_bind_out:
-            mount_arg = f"{eff_output.resolve()}:/var/lib/postgresql/data"
-        else:
-            created_volume_name = create_exclusive_temp_volume(
-                candidate_volume,
-                run_token=run_token,
-                docker_bin=docker_bin,
-                run_fn=run_fn,
-            )
-            _verify_temp_volume_ownership(
-                created_volume_name, run_token=run_token, docker_bin=docker_bin, run_fn=run_fn
-            )
-            _copy_dir_into_temp_volume(
-                eff_output,
-                created_volume_name,
-                docker_image=docker_image,
-                docker_bin=docker_bin,
-            )
-            _verify_temp_volume_ownership(
-                created_volume_name, run_token=run_token, docker_bin=docker_bin, run_fn=run_fn
-            )
-            mount_arg = f"{created_volume_name}:/var/lib/postgresql/data"
+        # Shared lock released; combined_dir is verified and mounted directly via bind mount.
+        mount_arg = f"{eff_output.resolve()}:/var/lib/postgresql/data"
 
         # Create first (captures exact container ID even if start fails), then start.
         create_res = run_fn(
@@ -2603,10 +2709,8 @@ def run_restore(
         if cleanup:
             cleanup_results = _cleanup_restore_resources(
                 container_id=created_container_id,
-                volume_name=created_volume_name,
                 combined_dir=created_combined_dir,
                 docker_image=docker_image,
-                run_token=run_token,
                 docker_bin=docker_bin,
                 run_fn=run_fn,
             )
@@ -2621,8 +2725,7 @@ def run_restore(
             "combined_dir": str(eff_output.resolve()),
             "container_name": eff_container,
             "container_id": created_container_id,
-            "temp_volume": created_volume_name,
-            "tool_mode": eff_tool_mode,
+            "tool_mode": "docker",
             "cleanup_requested": bool(cleanup),
             "cleaned_up": cleaned_up,
             "cleanup_results": cleanup_results,
@@ -2630,15 +2733,20 @@ def run_restore(
         }
     finally:
         if not succeeded:
-            _cleanup_restore_resources(
+            fail_cleanup = _cleanup_restore_resources(
                 container_id=created_container_id,
-                volume_name=created_volume_name,
                 combined_dir=created_combined_dir,
                 docker_image=docker_image,
-                run_token=run_token,
                 docker_bin=docker_bin,
                 run_fn=run_fn,
             )
+            residual = {k: v for k, v in fail_cleanup.items() if not v.get("removed")}
+            if residual:
+                print(
+                    f"WARNING: restore failure cleanup left residual resources: "
+                    f"{json.dumps(residual, ensure_ascii=False)}",
+                    file=sys.stderr,
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -2679,10 +2787,10 @@ def format_restore_text_report(result: Mapping[str, Any]) -> str:
         cid = str(result.get("container_id") or cname)
         lines.append("")
         lines.append(f"Inspect: docker exec -it {shlex.quote(cname)} psql -U postgres -d postgres")
-        rm_parts = [f"docker rm -f -v {shlex.quote(cid)}"]
-        if result.get("temp_volume"):
-            rm_parts.append(f"docker volume rm {shlex.quote(str(result['temp_volume']))}")
-        rm_parts.append(f"rm -rf -- {shlex.quote(str(result['combined_dir']))}")
+        rm_parts = [
+            f"docker rm -f -v {shlex.quote(cid)}",
+            f"rm -rf -- {shlex.quote(str(result['combined_dir']))}",
+        ]
         lines.append(f"Cleanup: {' && '.join(rm_parts)}")
     return "\n".join(lines)
 
@@ -2760,14 +2868,11 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         restore_root=Path(args.restore_root) if args.restore_root else None,
         target_id=args.target or None,
         container_name=args.container_name or None,
-        volume_name=args.volume_name or None,
         docker_image=args.docker_image,
         source_pg_container=args.source_pg_container or None,
         pg_user=args.pg_user,
         pg_db=args.pg_db,
         pg_password=os.environ.get("PGPASSWORD", ""),
-        tool_mode=args.tool_mode,
-        host_pg_bin_dir=args.pg_bin_dir or None,
         ready_timeout_s=int(args.ready_timeout),
         cleanup=bool(args.cleanup),
     )
@@ -2794,6 +2899,12 @@ def _cmd_read_env_pg(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_canonical_path(args: argparse.Namespace) -> int:
+    resolved = canonicalize_no_tilde_path(args.path, label=args.label, error_cls=RestoreSafetyError)
+    print(str(resolved))
+    return 0
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="PostgreSQL 18 incremental physical backup & restore library CLI"
@@ -2817,18 +2928,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_bak.add_argument("--output-format", default="json", choices=("json", "summary"))
     p_bak.set_defaults(func=_cmd_backup)
 
-    p_res = sub.add_parser("restore", help="Combine backups and boot a temporary restore container")
+    p_res = sub.add_parser("restore", help="Combine backups and boot a bind-mounted temporary restore container")
     p_res.add_argument("--base-dir", required=True)
     p_res.add_argument("--restore-root", default="")
     p_res.add_argument("--target", default="")
     p_res.add_argument("--container-name", default="")
-    p_res.add_argument("--volume-name", default="")
     p_res.add_argument("--docker-image", default="dalton-postgres:18-pgvector")
     p_res.add_argument("--source-pg-container", default="")
     p_res.add_argument("--pg-user", default="postgres")
     p_res.add_argument("--pg-db", default="postgres")
-    p_res.add_argument("--tool-mode", default="auto", choices=("auto", "docker", "host"))
-    p_res.add_argument("--pg-bin-dir", default="")
     p_res.add_argument("--ready-timeout", type=int, default=DEFAULT_READY_TIMEOUT_S)
     p_res.add_argument("--cleanup", action="store_true")
     p_res.add_argument("--output-format", default="json", choices=("json", "text"))
@@ -2841,6 +2949,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_env = sub.add_parser("read-env-pg", help="Read PG connection and project fields from .env")
     p_env.add_argument("--env-file", required=True)
     p_env.set_defaults(func=_cmd_read_env_pg)
+
+    p_cp = sub.add_parser("canonical-path", help="Reject ~ and symlinks and print canonical absolute path")
+    p_cp.add_argument("--path", required=True)
+    p_cp.add_argument("--label", default="path")
+    p_cp.set_defaults(func=_cmd_canonical_path)
 
     return ap
 

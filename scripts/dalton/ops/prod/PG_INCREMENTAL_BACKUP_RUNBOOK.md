@@ -1,118 +1,119 @@
 # Everflow 生产 PostgreSQL 18 增量物理备份启用手册
 
-本手册用于在 Everflow 生产 Mac（PostgreSQL 18.6 容器 `dalton-langalpha-postgres-1`，镜像 `dalton-postgres:18-pgvector`，数据卷 `langalpha-postgresql-data`）上**在线启用**每周全量 + 每天增量的物理备份，全程零停机、保持数据库在线提供服务。
+本手册用于在 Everflow 生产 Mac（PostgreSQL 18.6 容器 `dalton-langalpha-postgres-1`，镜像 `dalton-postgres:18-pgvector`，数据卷 `langalpha-postgresql-data`）上启用每周全量 + 每天增量的物理备份。
 
 架构特点：
-- 使用 PostgreSQL 18 原生增量基础备份：`summarize_wal = on`、`wal_summary_keep_time = '14d'`、`archive_mode = off`（每份备份用 `pg_basebackup -Fp -X stream` 自带备份期间 WAL；全量备份可直接恢复，增量备份经 `pg_combinebackup` 与所属全量链合成后恢复到该份备份完成时刻）。
-- 备份目录位于外置固态盘 `/Volumes/EveSSD/Dalton/backups/pg-base`，隔离恢复目录位于 `/Volumes/EveSSD/Dalton/backups/pg-restore`；生产入口每次运行均强制核验外置盘已挂载且备份根、`.staging` 与恢复根处于同一外置盘设备。
-- 每份备份在通过 `pg_verifybackup` 校验与集群 `system_identifier` 一致性核对后才发布生效。
-- 全量保留 4 周；每份增量随所属全量一起保留，并在对应全量过期时按子节点优先顺序整链清理。
-- 现有每日 `pg_dump`（`com.dalton.pg-backup`，每天 `03:00`）与 `deploy_main.sh` 保持原样并行运行，待恢复演练通过且连续 2 周增量备份稳定后，在后续轮次将每日 `pg_dump` 调整为每周一次并接入 `deploy_main.sh`。
+- **容器模式 + Colima 外置盘直挂**：在 D11 停机窗口内为 Colima 配置 `/Volumes/EveSSD/Dalton/backups` 可写挂载后，备份与恢复均在工具容器中运行（`pg_basebackup` 加入 `dalton-langalpha-postgres-1` 容器网络经回环 `127.0.0.1:5432` 拉取并直接写入挂载的外置盘目录，恢复容器直接绑定挂载外置盘合成目录），无需宿主机 PostgreSQL 客户端，也无需向容器卷复制数据。
+- **PostgreSQL 18 原生增量基础备份**：开启 `summarize_wal = on`、`wal_summary_keep_time = '14d'`、`archive_mode = off`；每份备份用 `pg_basebackup -Fp -X stream` 自带备份期间 WAL，全量可直接恢复，增量经 `pg_combinebackup` 与所属全量链合成后恢复到该份备份完成时刻。
+- **强制安全边界**：
+  - 备份目录固定为 `/Volumes/EveSSD/Dalton/backups/pg-base`，隔离恢复根目录固定为 `/Volumes/EveSSD/Dalton/backups/pg-restore`；
+  - 生产入口每次运行均先将路径解析为绝对真实路径并强制核验 `/Volumes/EveSSD` 已挂载且备份根、`.staging` 与恢复根处于同一外置盘设备；
+  - 备份前核验 `pg_tablespace` 仅含 `pg_default` / `pg_global`，备份前后核对 `system_identifier` 一致，经 `pg_verifybackup` 校验通过并记录 `manifest_sha256` 摘要后原子发布；
+  - 全量保留 4 周；仅当整条链（全量及其全部增量）都明确过期且依赖完整时按子节点优先顺序清理。
+- **并行与平滑切换**：现有每日 `pg_dump`（`com.dalton.pg-backup`，每天 `03:00`）与 `deploy_main.sh` 保持原样并行运行，待恢复演练通过且连续 2 周增量稳定后，再于后续轮次将每日 `pg_dump` 调整为每周一次并接入 `deploy_main.sh`。
 
 ---
 
-## 0. 启用前检查
+## 0. D11 停机窗口：为 Colima 增加外置盘备份目录可写挂载
 
-1. **确认外置盘已挂载且剩余空间充足（建议 ≥ 150 GB）**：
+> 本步骤需要执行一次 `colima restart`，安排在 **D11 停机窗口** 内完成；此后所有备份配置与日常运行均保持数据库在线零停机。
+
+1. **确认外置盘已挂载并创建备份与恢复目录（建议可用空间 ≥ 150 GB）**：
    ```bash
    df -h /Volumes/EveSSD
    mkdir -p /Volumes/EveSSD/Dalton/backups/pg-base /Volumes/EveSSD/Dalton/backups/pg-restore
    ```
    **预期输出**：`/Volumes/EveSSD` 挂载正常，可用空间大于当前数据库体积（约 32 GB）的 1.25 倍以上。
 
-2. **确认 PostgreSQL 18 容器运行正常及当前参数**：
+2. **备份当前 Colima 配置并在 `~/.colima/default/colima.yaml` 的 `mounts` 中增加可写挂载**：
+   ```bash
+   cp ~/.colima/default/colima.yaml ~/.colima/default/colima.yaml.bak-d11
+   ```
+   编辑 `~/.colima/default/colima.yaml`，在 `mounts:` 列表下新增外置盘备份根目录（如 `mounts:` 原先为 `[]`，替换为列表项）：
+   ```yaml
+   mounts:
+     - location: ~
+       writable: true
+     - location: /Volumes/EveSSD/Dalton/backups
+       writable: true
+   ```
+
+3. **在停机窗口内重启 Colima 并核对容器与挂载可见**：
+   ```bash
+   colima restart
+   docker ps --format 'table {{.Names}}\t{{.Status}}'
+   docker run --rm \
+     -v /Volumes/EveSSD/Dalton/backups:/probe:ro \
+     dalton-postgres:18-pgvector \
+     ls -ld /probe/pg-base /probe/pg-restore
+   ```
+   **预期输出**：
+   - `dalton-langalpha-postgres-1` 等核心服务容器全部处于 `Up` 状态；
+   - `ls -ld` 正常列出 `/probe/pg-base` 与 `/probe/pg-restore` 两个目录。
+
+4. **核对容器内可写（使用当前运维用户 `uid:gid`）**：
+   ```bash
+   docker run --rm --user "$(id -u):$(id -g)" \
+     -v /Volumes/EveSSD/Dalton/backups/pg-base:/probe \
+     --entrypoint sh dalton-postgres:18-pgvector \
+     -c 'touch /probe/.colima-mount-check && rm -f /probe/.colima-mount-check && echo mount_rw_ok'
+   ```
+   **预期输出**：`mount_rw_ok`。
+
+5. **关于容器网络内的复制权限**：
+   - 生产备份工具容器通过 `--network container:dalton-langalpha-postgres-1` 经容器回环 `127.0.0.1:5432` 执行 `pg_basebackup`，直接使用官方 PostgreSQL 18 镜像内置的本地复制认证规则，无需修改 `$PGDATA/pg_hba.conf`。
+   - 若定制镜像的 `pg_hba.conf` 收紧了容器内复制规则，只需按对应 compose 网络网段添加一条限定给 `postgres` 的 `replication` 规则并执行 `SELECT pg_reload_conf();`（回退时删除该行并再次执行 `SELECT pg_reload_conf();`）。
+
+**失败回退（恢复 Colima 原挂载配置）**：
+```bash
+mv ~/.colima/default/colima.yaml.bak-d11 ~/.colima/default/colima.yaml
+colima restart
+docker ps --format 'table {{.Names}}\t{{.Status}}'
+```
+
+---
+
+## 1. 在线开启 `summarize_wal` 并确认 WAL 摘要非空（零停机）
+
+1. **确认当前数据库版本与参数**：
    ```bash
    docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -c \
      "SELECT version(); SHOW wal_level; SHOW archive_mode; SHOW summarize_wal; SHOW wal_summary_keep_time;"
    ```
+   **预期输出**：`PostgreSQL 18.x`、`wal_level=replica`、`archive_mode=off`。
+
+2. **在线开启 `summarize_wal` 与 14 天保留窗口（每条 `ALTER SYSTEM` 单独一个 `-c`）**：
+   ```bash
+   docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres \
+     -c "ALTER SYSTEM SET summarize_wal = on" \
+     -c "ALTER SYSTEM SET wal_summary_keep_time = '14d'" \
+     -c "SELECT pg_reload_conf()"
+   ```
    **预期输出**：
-   - `version` 显示 `PostgreSQL 18.x`
-   - `wal_level` 为 `replica`（或 `logical`）
-   - `archive_mode` 为 `off`
-   - `summarize_wal` 当前为 `off`
+   ```text
+   ALTER SYSTEM
+   ALTER SYSTEM
+    pg_reload_conf
+   ----------------
+    t
+   (1 row)
+   ```
 
-3. **确认备份工具执行通道（自动模式支持 Docker 直挂与宿主机 PostgreSQL 18 客户端两种方式）**：
-   - 脚本默认以 `--tool-mode auto` 运行：先探测 Docker 能否直接挂载外置盘备份目录；当 Colima 仅挂载 `$HOME`、外置盘 `/Volumes/EveSSD` 由宿主机直接访问时，脚本自动切换到宿主机 PostgreSQL 18 客户端（`pg_basebackup` / `pg_verifybackup` / `pg_combinebackup`），经 `127.0.0.1:5432` 直连数据库并直接写入外置盘。
-   - 若宿主机需使用客户端工具，可通过 Homebrew 安装：
-     ```bash
-     brew install postgresql@18
-     /opt/homebrew/opt/postgresql@18/bin/pg_basebackup --version
-     ```
-     **预期输出**：`pg_basebackup (PostgreSQL) 18.x`。
-
-4. **（仅宿主机模式需要时）按单个 Docker 网桥网关 `/32` 放行 `postgres` 复制连接**：
-   > **生产配置改动边界说明**：除第 1 步开启 `summarize_wal` / `wal_summary_keep_time` 外，本步是整个启用流程中**唯一**超出只读备份范围的生产配置改动，仅在宿主机模式连接 `127.0.0.1:5432` 遇到 `no pg_hba.conf entry for replication connection` 时执行，且通过 `pg_reload_conf()` 在线生效、零停机。
-
-   先查看现有复制规则与容器所在 Docker 网桥网关的单个 IP 地址：
+3. **确认参数已生效且 `pg_available_wal_summaries()` 非空（执行首份全量前的前置条件）**：
    ```bash
    docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -c \
-     "SELECT line_number, type, database, user_name, address, auth_method FROM pg_hba_file_rules WHERE 'replication' = ANY(database);"
-   BRIDGE_GW="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{"\n"}}{{end}}' dalton-langalpha-postgres-1 | sed '/^$/d' | head -n 1)"
-   echo "Docker bridge gateway: ${BRIDGE_GW}"
-   ```
-   **预期输出**：打印出单个 IPv4 网关地址（例如 `172.18.0.1`）。
-
-   确认该单地址为合法 IPv4 且仅授权给 `postgres` 用户的 `replication` 连接，追加带标记的 `/32` 规则并在线重载：
-   ```bash
-   [[ "${BRIDGE_GW}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || { echo "无效 IPv4 网关地址：${BRIDGE_GW}"; exit 1; }
-   docker exec dalton-langalpha-postgres-1 sh -c \
-     "printf 'host replication postgres %s/32 scram-sha-256 # dalton-pg-basebackup-host\n' '${BRIDGE_GW}' >> \"\$PGDATA/pg_hba.conf\""
-   docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -c "SELECT pg_reload_conf();"
-   ```
-
-   **核对已生效**：
-   ```bash
+     "SHOW summarize_wal; SHOW wal_summary_keep_time; SHOW archive_mode;"
    docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -c \
-     "SELECT line_number, type, database, user_name, address, netmask, auth_method FROM pg_hba_file_rules WHERE 'replication' = ANY(database);"
+     "SELECT count(*) AS summary_count, min(start_lsn), max(end_lsn) FROM pg_available_wal_summaries();"
    ```
-   **预期输出**：列表新增一行：`database={replication}`、`user_name={postgres}`、`address=${BRIDGE_GW}`、`netmask=255.255.255.255`、`auth_method=scram-sha-256`。
-
-   **失败回退**：
+   若刚刚开启后 `summary_count` 暂为 `0`，可执行一次轻量 WAL 切换触发 `walsummarizer` 产出首条摘要，等待数秒后再次查询直至 `summary_count >= 1`：
    ```bash
-   docker exec dalton-langalpha-postgres-1 sh -c \
-     "grep -v '# dalton-pg-basebackup-host$' \"\$PGDATA/pg_hba.conf\" > \"\$PGDATA/pg_hba.conf.tmp\" && mv \"\$PGDATA/pg_hba.conf.tmp\" \"\$PGDATA/pg_hba.conf\""
-   docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -c "SELECT pg_reload_conf();"
+   docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -c "SELECT pg_switch_wal();"
+   sleep 5
+   docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -c \
+     "SELECT count(*) AS summary_count, min(start_lsn), max(end_lsn) FROM pg_available_wal_summaries();"
    ```
-   再次执行上方核对查询，确认该 `/32` 规则已移除。
-
----
-
-## 1. 在线开启 `summarize_wal` 并设置保留窗口（零停机）
-
-执行以下命令（每条 `ALTER SYSTEM` 单独一个 `-c`；`pg_reload_conf()` 仅重载配置，现有连接照常工作）：
-
-```bash
-docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres \
-  -c "ALTER SYSTEM SET summarize_wal = on" \
-  -c "ALTER SYSTEM SET wal_summary_keep_time = '14d'" \
-  -c "SELECT pg_reload_conf()"
-```
-
-**预期输出**：
-```text
-ALTER SYSTEM
-ALTER SYSTEM
- pg_reload_conf
-----------------
- t
-(1 row)
-```
-
-核对参数已生效：
-```bash
-docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -c \
-  "SHOW summarize_wal; SHOW wal_summary_keep_time; SHOW archive_mode;"
-```
-**预期输出**：
-- `summarize_wal`: `on`
-- `wal_summary_keep_time`: `14d`
-- `archive_mode`: `off`
-
-查看 WAL 摘要视图就绪情况（`walsummarizer` 后台进程会在下次检查点或 WAL 切换后产出记录；如当前刚开启为空，执行第 2 步 `pg_basebackup` 时会自动触发检查点并生成首条摘要）：
-```bash
-docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -c \
-  "SELECT count(*) AS summary_count, min(start_lsn), max(end_lsn) FROM pg_available_wal_summaries();"
-```
+   **预期输出**：`summarize_wal=on`、`wal_summary_keep_time=14d`、`archive_mode=off`，且 `summary_count >= 1`、`min(start_lsn)` 与 `max(end_lsn)` 均返回有效 LSN。
 
 **失败回退**：
 ```bash
@@ -121,13 +122,13 @@ docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres \
   -c "ALTER SYSTEM RESET wal_summary_keep_time" \
   -c "SELECT pg_reload_conf()"
 ```
-执行后立即恢复默认关闭状态，对运行中业务零影响。
+执行后立即恢复默认关闭状态，运行中业务照常服务。
 
 ---
 
-## 2. 执行首份全量物理备份并核验 WAL 摘要
+## 2. 执行首份全量物理备份
 
-`pg_basebackup` 执行开始时会自动触发检查点，促使 `walsummarizer` 后台进程生成 WAL 摘要文件，因此可直接执行首份全量备份：
+确认第 1 步 `pg_available_wal_summaries()` 已返回 `summary_count >= 1` 后，执行首份全量备份：
 
 ```bash
 cd ~/Projects/dalton-langalpha
@@ -139,22 +140,18 @@ bash scripts/dalton/ops/prod/pg_incremental_backup.sh --full --tag init
 2026-11-30 10:05:12 ok  32.1G /Volumes/EveSSD/Dalton/backups/pg-base/full-20261130-150000Z-init id=full-20261130-150000Z-init kind=full tag=init verified=true
 ```
 
-核对 WAL 摘要、元数据与状态文件已落盘：
+核对元数据与状态文件已落盘：
 ```bash
-docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -c \
-  "SELECT count(*) AS summary_count, min(start_lsn), max(end_lsn) FROM pg_available_wal_summaries();"
 cat /Volumes/EveSSD/Dalton/backups/pg-base/status.json
 ls -la /Volumes/EveSSD/Dalton/backups/pg-base/meta/
 ```
-**预期输出**：
-- `summary_count >= 1`，`min(start_lsn)` 与 `max(end_lsn)` 均返回有效 LSN。
-- `status.json` 中 `last_run_ok` 为 `true`，`latest_full.verified` 为 `true`，且包含 `system_identifier`。
+**预期输出**：`status.json` 中 `last_run_ok` 为 `true`，`latest_full.verified` 为 `true`，且元数据包含 `system_identifier` 与 `manifest_sha256`。
 
-**失败回退**：备份过程先写入 `/Volumes/EveSSD/Dalton/backups/pg-base/.staging/`，校验失败或中断时脚本自动清理暂存目录，保持已有备份与生产库完好无损。排查 `~/Library/Logs/dalton-pg-basebackup-detail.log` 修正原因后重跑即可。
+**失败回退**：备份先写入 `/Volumes/EveSSD/Dalton/backups/pg-base/.staging/`，校验失败或中断时脚本自动清理暂存目录，保持已有备份与生产库完好。排查 `~/Library/Logs/dalton-pg-basebackup-detail.log` 修正后重跑即可。
 
 ---
 
-## 3. 验证首份增量物理备份与隔离临时容器恢复演练
+## 3. 验证首份增量物理备份与绑定挂载恢复演练
 
 1. **执行一次增量物理备份**：
    ```bash
@@ -166,18 +163,16 @@ ls -la /Volumes/EveSSD/Dalton/backups/pg-base/meta/
    ```
    耗时显著低于全量备份（通常为数秒至数分钟）。
 
-2. **在隔离目录与独立临时容器内执行恢复演练**：
+2. **在隔离目录与独立临时容器内执行恢复演练（绑定挂载直启）**：
    ```bash
    bash scripts/dalton/ops/prod/pg_incremental_restore.sh --cleanup
    ```
    **预期输出**：
-   - 脚本自动在 `/Volumes/EveSSD/Dalton/backups/pg-restore/` 下新建唯一子目录，并先校验可用空间 ≥ 备份链总大小 × 1.2
-   - 打印合成链 `Restore OK: target=incr-... chain=full-... -> incr-...`
-   - 临时容器启动并完成 WAL 恢复后，打印主要 `public` 表（含 `alembic_version`、`alembic_version_dalton` 及按体积排序的核心业务表）行数
-   - 演练结束后 `--cleanup` 自动删除本次创建的临时容器、临时卷（如有）及合成子目录，并逐项打印删除核验结果（`removed`）
-   - 生产容器 `dalton-langalpha-postgres-1`、数据卷 `langalpha-postgresql-data` 及其挂载源路径均受隔离保护
+   - 脚本先完成全部只读安全校验（同盘设备号、本机全部运行中 PostgreSQL 容器挂载保护、整链 `manifest_sha256` 校验、可用空间 ≥ 链总大小 × 1.2），通过后在 `/Volumes/EveSSD/Dalton/backups/pg-restore/` 下新建唯一子目录
+   - 临时容器直接绑定挂载外置盘上的合成目录启动并完成 WAL 恢复，打印 `Restore OK: target=incr-... chain=full-... -> incr-...` 与主要 `public` 表行数
+   - `--cleanup` 自动执行 `docker rm -f -v` 删除本次临时容器及匿名卷，并删除本次合成子目录，逐项打印 `removed`
 
-**失败回退**：如需保留临时容器以便手动执行 SQL 核查，去掉 `--cleanup` 运行；核查完毕后直接执行脚本末尾打印的 `Cleanup: ...` 命令清理本次创建的容器、卷与合成目录。
+**失败回退**：如需保留临时容器手动执行 SQL 核查，去掉 `--cleanup` 运行；核查完毕后直接执行脚本末尾打印的 `Cleanup: ...` 命令清理本次创建的容器与合成目录。
 
 ---
 

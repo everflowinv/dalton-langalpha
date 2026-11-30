@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import namedtuple
 import datetime as dt
+import fcntl
 import importlib.util
 import json
 import os
@@ -112,6 +113,9 @@ def _make_record(
     meta_dir = base_dir / pg_lib.META_DIRNAME
     meta_dir.mkdir(parents=True, exist_ok=True)
     pg_lib.atomic_write_json(meta_dir / f"{backup_id}.json", rec.to_dict())
+    lock_file = base_dir / pg_lib.LOCK_FILENAME
+    if not lock_file.exists():
+        lock_file.write_text("", encoding="utf-8")
     return rec
 
 
@@ -262,7 +266,7 @@ def test_select_and_prune_backups_child_first_and_4_week_retention(tmp_path: Pat
     utc = dt.timezone.utc
     now = dt.datetime(2026, 12, 28, 10, 0, 0, tzinfo=utc)
 
-    for age in (35, 28, 21, 14, 7, 0):
+    for age in (42, 35, 28, 21, 14, 7, 0):
         ts = now - dt.timedelta(days=age)
         fid = f"full-age-{age:02d}d"
         _make_record(tmp_path, backup_id=fid, kind="full", completed_at=ts)
@@ -286,17 +290,70 @@ def test_select_and_prune_backups_child_first_and_4_week_retention(tmp_path: Pat
     records = pg_lib.load_backup_records(tmp_path)
     plan = pg_lib.select_backups_to_prune(records, retain_full_weeks=4, now=now)
 
-    assert set(plan.kept_full_ids) == {"full-age-21d", "full-age-14d", "full-age-07d", "full-age-00d"}
-    assert set(plan.pruned_full_ids) == {"full-age-35d", "full-age-28d"}
+    # full-age-28d has children at 27d & 26d (still within 28d cutoff) -> entire 28d chain is kept!
+    # Only chains whose full AND all incrementals are strictly <= cutoff (42d, 35d) are pruned.
+    assert set(plan.kept_full_ids) == {"full-age-28d", "full-age-21d", "full-age-14d", "full-age-07d", "full-age-00d"}
+    assert set(plan.pruned_full_ids) == {"full-age-42d", "full-age-35d"}
     # Child-first invariant: deeper child incr-*-2 MUST be deleted before incr-*-1, and both before full-*!
+    assert plan.prune_ids.index("incr-age-42d-2") < plan.prune_ids.index("incr-age-42d-1")
+    assert plan.prune_ids.index("incr-age-42d-1") < plan.prune_ids.index("full-age-42d")
     assert plan.prune_ids.index("incr-age-35d-2") < plan.prune_ids.index("incr-age-35d-1")
     assert plan.prune_ids.index("incr-age-35d-1") < plan.prune_ids.index("full-age-35d")
-    assert plan.prune_ids.index("incr-age-28d-2") < plan.prune_ids.index("incr-age-28d-1")
-    assert plan.prune_ids.index("incr-age-28d-1") < plan.prune_ids.index("full-age-28d")
 
     stats = pg_lib.prune_expired_backups(tmp_path, retain_full_weeks=4, now=now)
     assert stats["pruned_count"] == 6
-    assert stats["kept_count"] == 12
+    assert stats["kept_count"] == 15
+    assert stats["warnings"] == []
+
+
+def test_prune_preserves_chain_when_full_metadata_corrupt_or_child_unexpired(tmp_path: Path) -> None:
+    utc = dt.timezone.utc
+    now = dt.datetime(2026, 12, 28, 10, 0, 0, tzinfo=utc)
+
+    # 1. Recent full (10d ago) whose meta JSON is corrupted -> its incremental MUST NOT be pruned!
+    _make_record(tmp_path, backup_id="full-recent", kind="full", completed_at=now - dt.timedelta(days=10))
+    _make_record(
+        tmp_path,
+        backup_id="incr-under-corrupt-full",
+        kind="incremental",
+        completed_at=now - dt.timedelta(days=9),
+        chain_full_id="full-recent",
+        parent_id="full-recent",
+    )
+    (tmp_path / pg_lib.META_DIRNAME / "full-recent.json").write_text("{corrupt json", encoding="utf-8")
+
+    # 2. Expired full (30d ago) that STILL has an unexpired incremental (20d ago) -> whole chain KEPT!
+    _make_record(tmp_path, backup_id="full-mixed", kind="full", completed_at=now - dt.timedelta(days=30))
+    _make_record(
+        tmp_path,
+        backup_id="incr-mixed-still-fresh",
+        kind="incremental",
+        completed_at=now - dt.timedelta(days=20),
+        chain_full_id="full-mixed",
+        parent_id="full-mixed",
+    )
+
+    # 3. Clean newest baseline (1d ago) + genuinely expired complete closed chain (40d & 39d ago)
+    _make_record(tmp_path, backup_id="full-newest", kind="full", completed_at=now - dt.timedelta(days=1))
+    _make_record(tmp_path, backup_id="full-old-clean", kind="full", completed_at=now - dt.timedelta(days=40))
+    _make_record(
+        tmp_path,
+        backup_id="incr-old-clean",
+        kind="incremental",
+        completed_at=now - dt.timedelta(days=39),
+        chain_full_id="full-old-clean",
+        parent_id="full-old-clean",
+    )
+
+    stats = pg_lib.prune_expired_backups(tmp_path, retain_full_weeks=4, now=now)
+    # ONLY the genuinely expired complete closed chain is removed
+    assert stats["pruned_ids"] == ["incr-old-clean", "full-old-clean"]
+    assert (tmp_path / "full-recent").is_dir()
+    assert (tmp_path / "incr-under-corrupt-full").is_dir()
+    assert (tmp_path / "full-mixed").is_dir()
+    assert (tmp_path / "incr-mixed-still-fresh").is_dir()
+    assert any("full-recent.json" in w for w in stats["warnings"])
+    assert any("incr-under-corrupt-full" in w for w in stats["warnings"])
 
 
 def test_safe_child_path_rejects_traversal(tmp_path: Path) -> None:
@@ -378,18 +435,106 @@ def test_validate_restore_targets_refuses_prod_mounts_subpaths_and_containers(tm
     assert not restore_root.exists()
 
 
-def test_create_exclusive_temp_volume_rejects_preexisting_volume_race() -> None:
-    def _fake_run_existing(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        if cmd[:3] == ["docker", "volume", "create"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="colliding-vol\n", stderr="")
-        if cmd[:3] == ["docker", "volume", "inspect"]:
-            # Pre-existing volume lacks our per-run token label!
-            return subprocess.CompletedProcess(cmd, 0, stdout="\n", stderr="")
-        raise AssertionError(f"Unexpected cmd: {cmd}")
+def test_run_restore_bind_mount_only_tilde_rejection_and_nofollow_locks(tmp_path: Path) -> None:
+    base_dir = tmp_path / "pg-base"
+    restore_root = tmp_path / "pg-restore"
+    _make_record(
+        base_dir,
+        backup_id="full-1",
+        kind="full",
+        completed_at=dt.datetime(2026, 11, 30, 9, 30, 0, tzinfo=dt.timezone.utc),
+        size_bytes=1024 * 1024,
+    )
+    mock_usage_ok = create_autospec(
+        shutil.disk_usage,
+        return_value=_DiskUsage(total=500 * 1024**3, used=10 * 1024**3, free=490 * 1024**3),
+    )
 
-    mock_run = create_autospec(subprocess.run, side_effect=_fake_run_existing)
-    with pytest.raises(pg_lib.RestoreSafetyError, match="已存在"):
-        pg_lib.create_exclusive_temp_volume("colliding-vol", run_token="tok-123", run_fn=mock_run)
+    # 1. Literal ~ paths MUST be refused before any docker or disk access
+    with pytest.raises(pg_lib.RestoreSafetyError, match="~"):
+        pg_lib.run_restore(
+            base_dir=Path("~/pg-base"),
+            restore_root=restore_root,
+            run_fn=create_autospec(subprocess.run),
+            disk_usage_fn=mock_usage_ok,
+        )
+    with pytest.raises(pg_lib.RestoreSafetyError, match="~"):
+        pg_lib.run_restore(
+            base_dir=base_dir,
+            restore_root=Path("~/pg-restore"),
+            run_fn=create_autospec(subprocess.run),
+            disk_usage_fn=mock_usage_ok,
+        )
+
+    def _run_healthy_inspect_no_bind(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["docker", "ps", "-a"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="dalton-langalpha-postgres-1\n", stderr="")
+        if cmd[:2] == ["docker", "ps"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="dalton-langalpha-postgres-1|dalton-postgres:18-pgvector|postgres\n", stderr=""
+            )
+        if cmd[:3] == ["docker", "volume", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="langalpha-postgresql-data\n", stderr="")
+        if cmd[:3] == ["docker", "inspect", "-f"] and "{{.State.Running}}" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+        if cmd[:2] == ["docker", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="volume|langalpha-postgresql-data|/var/lib/docker/vol\n", stderr="")
+        if cmd[:3] == ["docker", "volume", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="/var/lib/docker/vol\n", stderr="")
+        if "test -f " in " ".join(cmd) and "/probe/" in " ".join(cmd):
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="bind mount unavailable")
+        raise AssertionError(f"Should NOT attempt volume creation or further cmds: {cmd}")
+
+    # 2. Missing archive .pg-basebackup.lock -> refused BEFORE creating restore_root!
+    (base_dir / pg_lib.LOCK_FILENAME).unlink()
+    with pytest.raises(pg_lib.RestoreSafetyError, match="锁文件"):
+        pg_lib.run_restore(
+            base_dir=base_dir,
+            restore_root=restore_root,
+            source_pg_container="dalton-langalpha-postgres-1",
+            run_fn=create_autospec(subprocess.run, side_effect=_run_healthy_inspect_no_bind),
+            disk_usage_fn=mock_usage_ok,
+        )
+    assert not restore_root.exists()
+
+    # 3. Symlink archive .pg-basebackup.lock -> refused via O_NOFOLLOW BEFORE creating restore_root!
+    decoy = tmp_path / "decoy.lock"
+    decoy.write_text("", encoding="utf-8")
+    (base_dir / pg_lib.LOCK_FILENAME).symlink_to(decoy)
+    with pytest.raises(pg_lib.RestoreSafetyError, match="锁文件"):
+        pg_lib.run_restore(
+            base_dir=base_dir,
+            restore_root=restore_root,
+            source_pg_container="dalton-langalpha-postgres-1",
+            run_fn=create_autospec(subprocess.run, side_effect=_run_healthy_inspect_no_bind),
+            disk_usage_fn=mock_usage_ok,
+        )
+    assert not restore_root.exists()
+    (base_dir / pg_lib.LOCK_FILENAME).unlink()
+    (base_dir / pg_lib.LOCK_FILENAME).write_text("", encoding="utf-8")
+
+    # 4. Symlink restore_root/.pg-basebackup.lock -> refused via O_NOFOLLOW!
+    restore_root.mkdir()
+    (restore_root / pg_lib.LOCK_FILENAME).symlink_to(decoy)
+    with pytest.raises(pg_lib.RestoreSafetyError, match="锁文件"):
+        pg_lib.run_restore(
+            base_dir=base_dir,
+            restore_root=restore_root,
+            source_pg_container="dalton-langalpha-postgres-1",
+            run_fn=create_autospec(subprocess.run, side_effect=_run_healthy_inspect_no_bind),
+            disk_usage_fn=mock_usage_ok,
+        )
+    (restore_root / pg_lib.LOCK_FILENAME).unlink()
+
+    # 5. Bind mount unavailable -> MUST fail with Colima / another-machine guidance (NO Docker volume copy!)
+    with pytest.raises(pg_lib.BackupError, match="Colima"):
+        pg_lib.run_restore(
+            base_dir=base_dir,
+            restore_root=restore_root,
+            source_pg_container="dalton-langalpha-postgres-1",
+            run_fn=create_autospec(subprocess.run, side_effect=_run_healthy_inspect_no_bind),
+            disk_usage_fn=mock_usage_ok,
+        )
 
 
 def test_run_restore_checks_space_and_verifies_cleanup_results(tmp_path: Path) -> None:
@@ -403,12 +548,14 @@ def test_run_restore_checks_space_and_verifies_cleanup_results(tmp_path: Path) -
         size_bytes=10 * 1024**3,
     )
 
-    # 1) Insufficient space on restore_root (< 10G * 1.2 = 12G) -> fails BEFORE creating restore_root or any lock!
+    # 1) Insufficient space on restore_root (< 10G * 1.2 = 12G) -> fails BEFORE creating restore_root!
     def _fake_run_inspect(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if cmd[:3] == ["docker", "ps", "-a"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="dalton-langalpha-postgres-1\n", stderr="")
         if cmd[:2] == ["docker", "ps"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="dalton-langalpha-postgres-1\n", stderr="")
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="dalton-langalpha-postgres-1|dalton-postgres:18-pgvector|postgres\n", stderr=""
+            )
         if cmd[:3] == ["docker", "volume", "ls"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="langalpha-postgresql-data\n", stderr="")
         if cmd[:3] == ["docker", "inspect", "-f"] and "{{.State.Running}}" in cmd:
@@ -434,15 +581,18 @@ def test_run_restore_checks_space_and_verifies_cleanup_results(tmp_path: Path) -
             disk_usage_fn=mock_usage_low,
         )
     assert not restore_root.exists()
-    assert not (base_dir / pg_lib.LOCK_FILENAME).exists()
 
     # 2) Full mocked restore with --cleanup where docker rm -f -v fails -> cleaned_up must be False,
-    #    lock lives inside restore_root, and base_dir stays untouched!
+    #    lock lives inside restore_root, and base_dir stays read-only!
     rm_cmds: list[list[str]] = []
 
     def _fake_run_cleanup_fail(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if cmd[:3] == ["docker", "ps", "-a"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="dalton-langalpha-postgres-1\n", stderr="")
+        if cmd[:2] == ["docker", "ps"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="dalton-langalpha-postgres-1|dalton-postgres:18-pgvector|postgres\n", stderr=""
+            )
         if cmd[:3] == ["docker", "volume", "ls"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="langalpha-postgresql-data\n", stderr="")
         if cmd[:3] == ["docker", "inspect", "-f"] and "{{.State.Running}}" in cmd:
@@ -501,9 +651,8 @@ def test_run_restore_checks_space_and_verifies_cleanup_results(tmp_path: Path) -
     assert res["cleanup_results"]["container"]["removed"] is False
     assert res["cleanup_results"]["combined_dir"]["removed"] is True
     assert not Path(res["combined_dir"]).exists()
-    # Lock file placed in validated restore_root; zero files created inside base_dir
+    # Lock file placed in validated restore_root
     assert (restore_root / pg_lib.LOCK_FILENAME).is_file()
-    assert not (base_dir / pg_lib.LOCK_FILENAME).exists()
 
 
 def test_run_restore_fail_closed_zero_writes_same_fs_and_verify_failure_cleanup(tmp_path: Path) -> None:
@@ -525,6 +674,8 @@ def test_run_restore_fail_closed_zero_writes_same_fs_and_verify_failure_cleanup(
     def _run_inspect_fail(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if cmd[:3] == ["docker", "ps", "-a"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="custom-pg-1\n", stderr="")
+        if cmd[:2] == ["docker", "ps"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="custom-pg-1|postgres:18|postgres\n", stderr="")
         if cmd[:3] == ["docker", "volume", "ls"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[:3] == ["docker", "inspect", "-f"] and "{{.State.Running}}" in cmd:
@@ -542,12 +693,13 @@ def test_run_restore_fail_closed_zero_writes_same_fs_and_verify_failure_cleanup(
             disk_usage_fn=mock_usage_ok,
         )
     assert not restore_root.exists()
-    assert not (base_dir / pg_lib.LOCK_FILENAME).exists()
 
     # 2. Empty mount list from docker inspect -> RestoreSafetyError, ZERO writes!
     def _run_empty_mounts(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if cmd[:3] == ["docker", "ps", "-a"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="custom-pg-1\n", stderr="")
+        if cmd[:2] == ["docker", "ps"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="custom-pg-1|postgres:18|postgres\n", stderr="")
         if cmd[:3] == ["docker", "volume", "ls"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[:3] == ["docker", "inspect", "-f"] and "{{.State.Running}}" in cmd:
@@ -565,7 +717,6 @@ def test_run_restore_fail_closed_zero_writes_same_fs_and_verify_failure_cleanup(
             disk_usage_fn=mock_usage_ok,
         )
     assert not restore_root.exists()
-    assert not (base_dir / pg_lib.LOCK_FILENAME).exists()
 
     # 3. No running postgres container found -> RestoreSafetyError, ZERO writes!
     def _run_no_live_pg(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -585,7 +736,42 @@ def test_run_restore_fail_closed_zero_writes_same_fs_and_verify_failure_cleanup(
             disk_usage_fn=mock_usage_ok,
         )
     assert not restore_root.exists()
-    assert not (base_dir / pg_lib.LOCK_FILENAME).exists()
+
+    # 3b. Two Compose projects on same host: passing --source-pg-container proj-a-pg MUST STILL protect proj-b-pg's bind mount!
+    proj_a_data = tmp_path / "proj-a-pgdata"
+    proj_b_data = tmp_path / "proj-b-pgdata"
+    proj_a_data.mkdir()
+    proj_b_data.mkdir()
+
+    def _run_two_projects(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["docker", "ps", "-a"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="proj-a-pg\nproj-b-pg\n", stderr="")
+        if cmd[:2] == ["docker", "ps"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout="proj-a-pg|dalton-postgres:18-pgvector|postgres\nproj-b-pg|postgres:18|postgres\n",
+                stderr="",
+            )
+        if cmd[:3] == ["docker", "volume", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[:3] == ["docker", "inspect", "-f"] and "{{.State.Running}}" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+        if cmd[:2] == ["docker", "inspect"] and cmd[-1] == "proj-a-pg":
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"bind||{proj_a_data}\n", stderr="")
+        if cmd[:2] == ["docker", "inspect"] and cmd[-1] == "proj-b-pg":
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"bind||{proj_b_data}\n", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    with pytest.raises(pg_lib.RestoreSafetyError, match="生产容器挂载路径"):
+        pg_lib.run_restore(
+            base_dir=base_dir,
+            restore_root=proj_b_data / "nested-restore",
+            source_pg_container="proj-a-pg",
+            run_fn=create_autospec(subprocess.run, side_effect=_run_two_projects),
+            disk_usage_fn=mock_usage_ok,
+        )
+    assert not list(proj_b_data.iterdir())
 
     # 4. restore_root on different filesystem (st_dev mismatch vs base_dir) -> RestoreSafetyError, ZERO writes!
     other_root = tmp_path / "other-fs-restore"
@@ -606,15 +792,16 @@ def test_run_restore_fail_closed_zero_writes_same_fs_and_verify_failure_cleanup(
             stat_fn=mock_stat,
         )
     assert not list(other_root.iterdir())
-    assert not (base_dir / pg_lib.LOCK_FILENAME).exists()
 
-    # 5. base_dir pointing at a production bind mount -> RestoreSafetyError BEFORE creating any lock in base_dir!
+    # 5. base_dir pointing at a production bind mount -> RestoreSafetyError BEFORE writing anything!
     prod_pgdata = tmp_path / "prod-pgdata"
     prod_pgdata.mkdir()
 
     def _run_prod_bind(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if cmd[:3] == ["docker", "ps", "-a"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="custom-pg-1\n", stderr="")
+        if cmd[:2] == ["docker", "ps"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="custom-pg-1|postgres:18|postgres\n", stderr="")
         if cmd[:3] == ["docker", "volume", "ls"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[:3] == ["docker", "inspect", "-f"] and "{{.State.Running}}" in cmd:
@@ -640,6 +827,8 @@ def test_run_restore_fail_closed_zero_writes_same_fs_and_verify_failure_cleanup(
     def _run_verify_fails(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if cmd[:3] == ["docker", "ps", "-a"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="custom-pg-1\n", stderr="")
+        if cmd[:2] == ["docker", "ps"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="custom-pg-1|postgres:18|postgres\n", stderr="")
         if cmd[:3] == ["docker", "volume", "ls"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[:3] == ["docker", "inspect", "-f"] and "{{.State.Running}}" in cmd:
@@ -670,7 +859,7 @@ def test_run_restore_fail_closed_zero_writes_same_fs_and_verify_failure_cleanup(
     assert len(created_sub) == 1
     assert not created_sub[0].exists()
 
-    # 7. Manual cleanup text quotes paths with spaces and uses docker rm -f -v
+    # 7. Manual cleanup text quotes paths with spaces and uses docker rm -f -v (no temp_volume)
     report = pg_lib.format_restore_text_report(
         {
             "target_backup_id": "incr-1",
@@ -678,7 +867,6 @@ def test_run_restore_fail_closed_zero_writes_same_fs_and_verify_failure_cleanup(
             "combined_dir": "/Volumes/My SSD/backups/pg-restore/restore 1",
             "container_name": "dalton-pg-restore-1",
             "container_id": "cid-123",
-            "temp_volume": "vol-123",
             "cleaned_up": False,
             "cleanup_requested": False,
             "tables": [],
@@ -686,6 +874,7 @@ def test_run_restore_fail_closed_zero_writes_same_fs_and_verify_failure_cleanup(
     )
     assert "docker rm -f -v cid-123" in report
     assert "rm -rf -- '/Volumes/My SSD/backups/pg-restore/restore 1'" in report
+    assert "docker volume rm" not in report
 
 
 # ---------------------------------------------------------------------------
@@ -701,13 +890,17 @@ def test_run_backup_checks_system_identifier_tablespaces_verify_fail_and_host_ui
         return_value=_DiskUsage(total=500 * 1024**3, used=10 * 1024**3, free=490 * 1024**3),
     )
 
-    # 1. External tablespace in pg_tablespace MUST be rejected before pg_basebackup runs!
+    # 1. External tablespace in pg_tablespace (checked via SELECT EXISTS(...), even for edge-case names like ",")
     def _fake_run_ext_ts(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if cmd[:3] == ["docker", "inspect", "-f"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="dalton-postgres:18-pgvector\n", stderr="")
         if cmd[:2] == ["docker", "exec"]:
+            sql = cmd[-1]
+            if "json_agg" in sql:
+                return subprocess.CompletedProcess(cmd, 0, stdout='[",", "archive_ts"]\n', stderr="")
+            assert "EXISTS" in sql
             return subprocess.CompletedProcess(
-                cmd, 0, stdout="on|180006|104857600|7440000000000000001|archive_ts\n", stderr=""
+                cmd, 0, stdout="on|180006|104857600|7440000000000000001|true\n", stderr=""
             )
         raise AssertionError(f"Should fail before calling {cmd}")
 
@@ -729,7 +922,7 @@ def test_run_backup_checks_system_identifier_tablespaces_verify_fail_and_host_ui
             return subprocess.CompletedProcess(cmd, 0, stdout="dalton-postgres:18-pgvector\n", stderr="")
         if cmd[:2] == ["docker", "exec"]:
             return subprocess.CompletedProcess(
-                cmd, 0, stdout="on|180006|104857600|7440000000000000001|\n", stderr=""
+                cmd, 0, stdout="on|180006|104857600|7440000000000000001|false\n", stderr=""
             )
         if "test -f /probe/" in " ".join(cmd):
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -771,7 +964,7 @@ def test_run_backup_checks_system_identifier_tablespaces_verify_fail_and_host_ui
             return subprocess.CompletedProcess(cmd, 0, stdout="dalton-postgres:18-pgvector\n", stderr="")
         if cmd[:2] == ["docker", "exec"]:
             return subprocess.CompletedProcess(
-                cmd, 0, stdout="on|180006|104857600|7440000000000000001|\n", stderr=""
+                cmd, 0, stdout="on|180006|104857600|7440000000000000001|false\n", stderr=""
             )
         if "test -f /probe/" in " ".join(cmd):
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -809,13 +1002,62 @@ def test_run_backup_checks_system_identifier_tablespaces_verify_fail_and_host_ui
     assert status_after_fail["last_run_ok"] is False
     assert status_after_fail["latest_full"]["backup_id"] == res_full["backup_id"]
 
+    # 3b. Auto mode falls back to full when pg_basebackup --incremental fails due to missing WAL summaries!
+    basebackup_calls: list[list[str]] = []
+
+    def _fake_run_missing_wal_summary(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["docker", "inspect", "-f"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="dalton-postgres:18-pgvector\n", stderr="")
+        if cmd[:2] == ["docker", "exec"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="on|180006|104857600|7440000000000000001|false\n", stderr=""
+            )
+        if "test -f /probe/" in " ".join(cmd):
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "pg_basebackup" in cmd:
+            basebackup_calls.append(list(cmd))
+            if any(tok.startswith("--incremental=") for tok in cmd):
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout="",
+                    stderr="pg_basebackup: error: WAL summaries are required on timeline 1 from 0/1000028 to 0/2000000",
+                )
+            d_idx = cmd.index("-D")
+            stage_path = base_dir / cmd[d_idx + 1].removeprefix("/backups/")
+            stage_path.mkdir(parents=True, exist_ok=True)
+            (stage_path / "PG_VERSION").write_text("18\n", encoding="utf-8")
+            (stage_path / "backup_manifest").write_text(
+                json.dumps({"PostgreSQL-Backup-Manifest-Version": 2, "System-Identifier": 7440000000000000001, "fb": 1})
+                + "\n",
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "pg_verifybackup" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="backup successfully verified\n", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    res_fb = pg_lib.run_backup(
+        base_dir=base_dir,
+        pg_container="dalton-langalpha-postgres-1",
+        mode="auto",
+        tag="scheduled",
+        min_free_gb=1,
+        now=dt.datetime(2026, 12, 1, 9, 30, 0, tzinfo=dt.timezone.utc),
+        run_fn=create_autospec(subprocess.run, side_effect=_fake_run_missing_wal_summary),
+        disk_usage_fn=mock_usage,
+    )
+    assert res_fb["kind"] == "full"
+    assert res_fb["decision_reason"] == "missing_wal_summary_fallback_full"
+    assert len(basebackup_calls) == 2
+
     # 4. Connecting to a DIFFERENT cluster (different system_identifier) for incremental MUST fail!
     def _fake_run_wrong_cluster(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if cmd[:3] == ["docker", "inspect", "-f"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="dalton-postgres:18-pgvector\n", stderr="")
         if cmd[:2] == ["docker", "exec"]:
             return subprocess.CompletedProcess(
-                cmd, 0, stdout="on|180006|104857600|9999999999999999999|\n", stderr=""
+                cmd, 0, stdout="on|180006|104857600|9999999999999999999|false\n", stderr=""
             )
         raise AssertionError(f"Should fail before calling {cmd}")
 
@@ -826,7 +1068,7 @@ def test_run_backup_checks_system_identifier_tablespaces_verify_fail_and_host_ui
             mode="auto",
             tag="scheduled",
             min_free_gb=1,
-            now=dt.datetime(2026, 12, 1, 9, 30, 0, tzinfo=dt.timezone.utc),
+            now=dt.datetime(2026, 12, 2, 9, 30, 0, tzinfo=dt.timezone.utc),
             run_fn=create_autospec(subprocess.run, side_effect=_fake_run_wrong_cluster),
             disk_usage_fn=mock_usage,
         )
@@ -856,6 +1098,11 @@ case "$cmd" in
     fi
     if [[ "$*" == *"com.docker.compose.project=core-drill"* ]]; then
       echo "core-drill-pg-1"
+      exit 0
+    fi
+    if [[ "$*" == *"status=running"* && "$*" == *"Config"* || "$*" == *"status=running"* && "$*" == *"{{.Image}}"* ]]; then
+      echo "dalton-langalpha-postgres-1|dalton-postgres:18-pgvector|postgres"
+      echo "core-drill-pg-1|dalton-postgres:18-pgvector|postgres"
       exit 0
     fi
     if [[ "$*" == *"--format"* && "$*" == *"{{.Names}}"* ]]; then
@@ -898,7 +1145,7 @@ case "$cmd" in
     sql="${{@: -1}}"
     echo "EXEC: $*" >> "${{LOG_FILE}}"
     if [[ "$sql" == *"pg_control_system"* ]]; then
-      echo "on|180006|10485760|7440000000000000001|"
+      echo "on|180006|10485760|7440000000000000001|false"
       exit 0
     fi
     if [[ "$sql" == *"pg_is_in_recovery"* ]]; then
@@ -1022,11 +1269,27 @@ def test_shell_entrypoints_help_and_stubbed_end_to_end(tmp_path: Path) -> None:
         assert res.returncode == 0, f"{script} --help failed: {res.stderr}"
         assert "Usage:" in res.stdout
 
-    # 2. Prod backup rejects removed --skip-mount-check; standalone restore rejects --output-dir
-    r_skip = subprocess.run(["bash", str(PROD_BACKUP_SH), "--skip-mount-check"], capture_output=True, text=True, check=False)
-    assert r_skip.returncode == 2
-    r_out = subprocess.run(["bash", str(STANDALONE_RESTORE_SH), "--output-dir", "/tmp/x"], capture_output=True, text=True, check=False)
-    assert r_out.returncode == 2
+    # 2. Narrowed CLI surface: prod backup rejects --skip-mount-check / --tool-mode / --pg-bin-dir;
+    #    both restore entrypoints reject --output-dir / --restore-root / --volume-name / --tool-mode / ~ paths.
+    for bad_flag in (["--skip-mount-check"], ["--tool-mode", "host"], ["--pg-bin-dir", "/tmp"]):
+        r_bad_pb = subprocess.run(["bash", str(PROD_BACKUP_SH), *bad_flag], capture_output=True, text=True, check=False)
+        assert r_bad_pb.returncode == 2, f"prod backup should reject {bad_flag}"
+    for script in (STANDALONE_RESTORE_SH, PROD_RESTORE_SH):
+        for bad_flag in (
+            ["--output-dir", "/tmp/x"],
+            ["--restore-root", "/tmp/r"],
+            ["--volume-name", "myvol"],
+            ["--tool-mode", "host"],
+        ):
+            r_bad_r = subprocess.run(["bash", str(script), *bad_flag], capture_output=True, text=True, check=False)
+            assert r_bad_r.returncode == 2, f"{script.name} should reject {bad_flag}"
+    r_tilde_res = subprocess.run(
+        ["bash", str(STANDALONE_RESTORE_SH), "--backup-dir", "~/pg-base"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_tilde_res.returncode != 0
 
     # 3. End-to-end stubbed execution of standalone & prod backup + restore entrypoints
     bin_dir = tmp_path / "bin"
@@ -1273,7 +1536,7 @@ exit 1
     )
     stub_launchctl.chmod(0o755)
 
-    # Plist points DALTON_PG_BASE_BACKUP_DIR to custom_base_dir -> exporter must share this path!
+    # Plist points DALTON_PG_BASE_BACKUP_DIR to custom_base_dir -> plist MUST take precedence over exporter env!
     plist_file = tmp_path / "com.dalton.pg-basebackup.plist"
     plist_file.write_bytes(
         plistlib.dumps(
@@ -1286,7 +1549,10 @@ exit 1
             }
         )
     )
-    resolved_dir = ops_mod.resolve_pg_basebackup_dir(plist_file=plist_file, env={})
+    resolved_dir = ops_mod.resolve_pg_basebackup_dir(
+        plist_file=plist_file,
+        env={"DALTON_PG_BASE_BACKUP_DIR": str(tmp_path / "exporter-env-wrong-dir")},
+    )
     assert resolved_dir == custom_base_dir
 
     # Case A: Healthy (full 3d ago, incremental 8h ago) -> status="on", 0 alerts
@@ -1318,41 +1584,93 @@ exit 1
     assert job_ok["stale_reasons"] == []
     assert job_ok["corrupt_records"] == []
 
-    # Case B: Weekly full day exemption (sole verified full in ISO week 12h ago, prev incr 37h ago) -> NO alert
-    mon_evening = dt.datetime(2026, 11, 30, 16, 30, 0, tzinfo=utc)
-    mon_full = {"backup_id": "full-mon", "kind": "full", "completed_at": (mon_evening - dt.timedelta(hours=12)).isoformat(), "verified": True}
-    sun_incr = {"backup_id": "incr-sun", "kind": "incremental", "completed_at": (mon_evening - dt.timedelta(hours=37)).isoformat(), "verified": True}
+    # Case B: Weekly full day exemption covers up to 26h (covering Tuesday 04:30 scheduled incr completion)
+    mon_full_ts = dt.datetime(2026, 11, 30, 4, 30, 0, tzinfo=utc)
+    tue_0530 = mon_full_ts + dt.timedelta(hours=25)  # 25h after weekly full, 49h after Sunday incr
+    mon_full = {"backup_id": "full-mon", "kind": "full", "completed_at": mon_full_ts.isoformat(), "verified": True}
+    sun_incr = {
+        "backup_id": "incr-sun",
+        "kind": "incremental",
+        "completed_at": (mon_full_ts - dt.timedelta(hours=24)).isoformat(),
+        "verified": True,
+    }
     assert (
         ops_mod.evaluate_pg_basebackup_staleness(
             latest_full=mon_full,
             latest_incremental=sun_incr,
             verified_fulls_this_week=1,
-            now=mon_evening,
+            now=tue_0530,
             tz=utc,
         )
         == []
     )
+
+    # Case B2: Lock actively held by a running backup suppresses incremental_overdue!
+    tue_0730 = mon_full_ts + dt.timedelta(hours=27)  # past 26h exemption
+    assert (
+        ops_mod.evaluate_pg_basebackup_staleness(
+            latest_full=mon_full,
+            latest_incremental=sun_incr,
+            verified_fulls_this_week=1,
+            backup_in_progress=True,
+            now=tue_0730,
+            tz=utc,
+        )
+        == []
+    )
+    # Real flock detection on .pg-basebackup.lock
+    lock_file = custom_base_dir / pg_lib.LOCK_FILENAME
+    with lock_file.open("a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            # Verify via a separate file descriptor (or same process check: on macOS/BSD flock is per-open-file-description!)
+            assert ops_mod._is_pg_basebackup_lock_held(custom_base_dir) is True
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    assert ops_mod._is_pg_basebackup_lock_held(custom_base_dir) is False
 
     # Case C: Repeated full backups in same ISO week (verified_fulls_this_week == 2) MUST NOT suppress incremental alert!
     rep_issues = ops_mod.evaluate_pg_basebackup_staleness(
         latest_full=mon_full,
         latest_incremental=sun_incr,
         verified_fulls_this_week=2,
-        now=mon_evening,
+        now=tue_0530,
         tz=utc,
     )
     assert [i["reason"] for i in rep_issues] == ["incremental_overdue"]
 
-    # Case D: >24h after weekly full with no new incremental -> exemption expired -> alerts!
-    tue_morning = mon_evening + dt.timedelta(hours=13)  # 25h after mon_full, 50h after sun_incr
+    # Case D: >26h after weekly full with no active lock and no new incremental -> exemption expired -> alerts!
     expired_exempt = ops_mod.evaluate_pg_basebackup_staleness(
         latest_full=mon_full,
         latest_incremental=sun_incr,
         verified_fulls_this_week=1,
-        now=tue_morning,
+        now=tue_0730,
         tz=utc,
     )
     assert [i["reason"] for i in expired_exempt] == ["incremental_overdue"]
+
+    # Case D2: status.json slot kind mismatch (putting a "full" record into latest_incremental) is rejected
+    # and NEVER resets the 36h incremental timer!
+    slot_dir = tmp_path / "slot-mismatch-base"
+    slot_dir.mkdir()
+    pg_lib.atomic_write_json(
+        slot_dir / pg_lib.STATUS_FILENAME,
+        {
+            "last_run_at": now.isoformat(),
+            "last_run_ok": True,
+            "latest_full": mon_full,
+            "latest_incremental": {
+                "backup_id": "full-disguised",
+                "kind": "full",
+                "completed_at": (now - dt.timedelta(hours=1)).isoformat(),
+                "size_bytes": 100,
+                "verified": True,
+            },
+        },
+    )
+    slot_state = ops_mod._load_pg_basebackup_state(slot_dir, now=now, tz=utc)
+    assert slot_state["latest_incremental"] is None
+    assert any("latest_incremental:kind_mismatch:full" in c for c in slot_state["corrupt_records"])
 
     # Case E: Corrupt meta records (non-numeric AND 1e400 OverflowError size_bytes) must NOT crash exporter
     # or discard healthy sibling records; other jobs still export!
@@ -1465,10 +1783,19 @@ exit 1
     assert d2 == []
     assert sender.call_count == 1
 
-    # Case H: CLI main() resolves backup dir AFTER arg parsing from --pg-basebackup-plist (both env & ProgramArguments)
+    # Case H: CLI main() resolves backup dir AFTER arg parsing from --pg-basebackup-plist,
+    #         pinned clock, isolated alert transport via create_autospec, and cleared host gateway env!
     cli_dir = tmp_path / "plist-arg-pg-base"
     cli_dir.mkdir()
-    _make_record(cli_dir, backup_id="full-cli", kind="full", completed_at=now - dt.timedelta(hours=2))
+    _make_record(cli_dir, backup_id="full-cli", kind="full", completed_at=now - dt.timedelta(hours=10))
+    _make_record(
+        cli_dir,
+        backup_id="incr-cli",
+        kind="incremental",
+        completed_at=now - dt.timedelta(hours=2),
+        chain_full_id="full-cli",
+        parent_id="full-cli",
+    )
     cli_plist = tmp_path / "custom-cli.plist"
     cli_plist.write_bytes(
         plistlib.dumps(
@@ -1479,15 +1806,32 @@ exit 1
             }
         )
     )
-    assert ops_mod.resolve_pg_basebackup_dir(plist_file=cli_plist, env={}) == cli_dir
+    assert ops_mod.resolve_pg_basebackup_dir(plist_file=cli_plist, env={"DALTON_PG_BASE_BACKUP_DIR": "/wrong"}) == cli_dir
     cli_out = tmp_path / "cli_ops_status.json"
-    monkeypatch.delenv("DALTON_PG_BASE_BACKUP_DIR", raising=False)
+    for env_key in (
+        "DALTON_PG_BASE_BACKUP_DIR",
+        "DALTON_BACKUP_ROOT",
+        "DALTON_EXTERNAL_MOUNT_ROOT",
+        "DALTON_CHANNEL_GATEWAY_URL",
+        "DALTON_GATEWAY_SERVICE_TOKEN",
+        "DALTON_SERVICE_TOKEN",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
     monkeypatch.setenv("LAUNCHCTL_BIN", str(stub_launchctl))
     monkeypatch.setattr(
         ops_mod,
         "sample_short_observation_metrics",
         create_autospec(ops_mod.sample_short_observation_metrics),
     )
+    isolated_sender = create_autospec(_sample_sender_sig, return_value=(True, 200, None))
+    orig_export_once = ops_mod.export_once
+
+    def _pinned_export_once(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        kwargs["now"] = now
+        kwargs["alert_sender"] = isolated_sender
+        return orig_export_once(*args, **kwargs)
+
+    monkeypatch.setattr(ops_mod, "export_once", create_autospec(ops_mod.export_once, side_effect=_pinned_export_once))
     rc = ops_mod.main(
         [
             "--output",
@@ -1506,6 +1850,10 @@ exit 1
             str(wd_failures),
             "--redis-diag-dir",
             str(tmp_path / "no-redis"),
+            "--gateway-url",
+            "",
+            "--gateway-env-file",
+            str(tmp_path / "nonexistent-gateway.env"),
             "--short-obs-output",
             str(tmp_path / "short_obs.json"),
             "--public-stdio-metrics",
@@ -1513,9 +1861,12 @@ exit 1
         ]
     )
     assert rc == 0
+    assert isolated_sender.call_count == 0
     cli_payload = json.loads(cli_out.read_text(encoding="utf-8"))
     cli_job = next(j for j in cli_payload["jobs"] if j["key"] == "ops-pg-basebackup")
     assert cli_job["latest_full"]["backup_id"] == "full-cli"
+    assert cli_job["latest_incremental"]["backup_id"] == "incr-cli"
+    assert cli_job["stale_reasons"] == []
 
 
 # ---------------------------------------------------------------------------

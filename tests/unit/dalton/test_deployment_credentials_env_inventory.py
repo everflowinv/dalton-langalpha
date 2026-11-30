@@ -84,6 +84,8 @@ _POSIX_AND_TOOL_VARS: frozenset[str] = frozenset(
         "GITHUB_REF",
         "DOCKER_HOST",
         "DOCKER_BUILDKIT",
+        "COLIMA_HOME",
+        "COLIMA_PROFILE",
         "COMPOSE_PROJECT_NAME",
         "COMPOSE_FILE",
         "COMPOSE_PROFILES",
@@ -190,7 +192,23 @@ def _parse_env_example(path: Path) -> set[str]:
     return keys
 
 
-def _scan_python_paths_env_keys(py_paths: list[Path]) -> dict[str, list[str]]:
+def _expr_references_os_environ(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if (
+            isinstance(sub, ast.Attribute)
+            and sub.attr == "environ"
+            and isinstance(sub.value, ast.Name)
+            and sub.value.id == "os"
+        ):
+            return True
+    return False
+
+
+def _scan_python_paths_env_keys(
+    py_paths: list[Path],
+    *,
+    track_aliases: bool = False,
+) -> dict[str, list[str]]:
     found: dict[str, list[str]] = {}
     for py_path in sorted(py_paths):
         if not py_path.is_file():
@@ -200,6 +218,23 @@ def _scan_python_paths_env_keys(py_paths: list[Path]) -> dict[str, list[str]]:
         except SyntaxError:
             continue
         rel = str(py_path.relative_to(REPO_ROOT))
+
+        # Optionally collect local variable aliases assigned from os.environ (e.g. `em = os.environ if env is None else env`).
+        env_aliases: set[str] = set()
+        if track_aliases:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign) and _expr_references_os_environ(node.value):
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name):
+                            env_aliases.add(tgt.id)
+                elif (
+                    isinstance(node, ast.AnnAssign)
+                    and node.value is not None
+                    and isinstance(node.target, ast.Name)
+                    and _expr_references_os_environ(node.value)
+                ):
+                    env_aliases.add(node.target.id)
+
         for node in ast.walk(tree):
             key: str | None = None
             if isinstance(node, ast.Call):
@@ -217,8 +252,10 @@ def _scan_python_paths_env_keys(py_paths: list[Path]) -> dict[str, list[str]]:
                 elif (
                     isinstance(fn, ast.Attribute)
                     and fn.attr in ("get", "pop")
-                    and isinstance(fn.value, ast.Attribute)
-                    and fn.value.attr == "environ"
+                    and (
+                        (isinstance(fn.value, ast.Attribute) and fn.value.attr == "environ")
+                        or (track_aliases and isinstance(fn.value, ast.Name) and fn.value.id in env_aliases)
+                    )
                     and node.args
                     and isinstance(node.args[0], ast.Constant)
                     and isinstance(node.args[0].value, str)
@@ -226,8 +263,11 @@ def _scan_python_paths_env_keys(py_paths: list[Path]) -> dict[str, list[str]]:
                     key = node.args[0].value
             elif (
                 isinstance(node, ast.Subscript)
-                and isinstance(node.value, ast.Attribute)
-                and node.value.attr == "environ"
+                and isinstance(node.ctx, ast.Load)
+                and (
+                    (isinstance(node.value, ast.Attribute) and node.value.attr == "environ")
+                    or (track_aliases and isinstance(node.value, ast.Name) and node.value.id in env_aliases)
+                )
                 and isinstance(node.slice, ast.Constant)
                 and isinstance(node.slice.value, str)
             ):
@@ -238,12 +278,12 @@ def _scan_python_paths_env_keys(py_paths: list[Path]) -> dict[str, list[str]]:
 
 
 def _scan_python_src_env_keys() -> dict[str, list[str]]:
-    return _scan_python_paths_env_keys(list((REPO_ROOT / "src").rglob("*.py")))
+    return _scan_python_paths_env_keys(list((REPO_ROOT / "src").rglob("*.py")), track_aliases=False)
 
 
 def _scan_scripts_python_env_keys() -> dict[str, list[str]]:
-    """Scan Python scripts under ``scripts/standalone/`` and core ops backup/status Python entrypoints."""
-    paths = list((REPO_ROOT / "scripts" / "standalone").glob("*.py"))
+    """Scan Python scripts under ``scripts/standalone/`` (recursive) and core ops backup/status Python entrypoints."""
+    paths = list((REPO_ROOT / "scripts" / "standalone").rglob("*.py"))
     paths.extend(
         [
             REPO_ROOT / "scripts" / "dalton" / "ops" / "backup_lib.py",
@@ -252,7 +292,7 @@ def _scan_scripts_python_env_keys() -> dict[str, list[str]]:
             REPO_ROOT / "scripts" / "dalton" / "ops" / "prod" / "offsite_sync.py",
         ]
     )
-    return _scan_python_paths_env_keys(paths)
+    return _scan_python_paths_env_keys(paths, track_aliases=True)
 
 
 def _scan_web_src_vite_keys() -> dict[str, list[str]]:

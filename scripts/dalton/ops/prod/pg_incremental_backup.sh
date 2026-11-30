@@ -16,7 +16,7 @@
 set -euo pipefail
 umask 077
 
-export PATH="${PATH:+${PATH}:}/opt/homebrew/opt/postgresql@18/bin:/usr/local/opt/postgresql@18/bin:/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH="${PATH:+${PATH}:}/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OPS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -33,13 +33,11 @@ RESTORE_ROOT="${DALTON_PG_BASE_RESTORE_DIR:-${BACKUP_ROOT}/pg-restore}"
 PG_CONTAINER="${DALTON_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}"
 RETAIN_WEEKS="${DALTON_PG_BASE_RETAIN_WEEKS:-4}"
 MIN_FREE_GB="${DALTON_PG_BASE_MIN_FREE_GB:-50}"
-TOOL_MODE="${DALTON_PG_BASE_TOOL_MODE:-auto}"
-PG_BIN_DIR="${DALTON_PG_BIN_DIR:-}"
 DETAIL_LOG="${DALTON_PG_BASEBACKUP_DETAIL_LOG:-${HOME}/Library/Logs/dalton-pg-basebackup-detail.log}"
 
 usage() {
   cat <<'EOF'
-Usage: pg_incremental_backup.sh [--full | --incremental] [--tag <label>] [--backup-dir <dir>] [--pg-container <name>] [--retain-weeks <N>] [--min-free-gb <N>] [--tool-mode auto|docker|host] [--pg-bin-dir <dir>]
+Usage: pg_incremental_backup.sh [--full | --incremental] [--tag <label>] [--backup-dir <dir>] [--pg-container <name>] [--retain-weeks <N>] [--min-free-gb <N>]
 EOF
 }
 
@@ -93,21 +91,9 @@ while [[ $# -gt 0 ]]; do
       MIN_FREE_GB="${1#--min-free-gb=}"
       shift
       ;;
-    --tool-mode)
-      TOOL_MODE="$2"
-      shift 2
-      ;;
-    --tool-mode=*)
-      TOOL_MODE="${1#--tool-mode=}"
-      shift
-      ;;
-    --pg-bin-dir)
-      PG_BIN_DIR="$2"
-      shift 2
-      ;;
-    --pg-bin-dir=*)
-      PG_BIN_DIR="${1#--pg-bin-dir=}"
-      shift
+    --tool-mode|--tool-mode=*|--pg-bin-dir|--pg-bin-dir=*)
+      echo "$(date '+%F %T') fail unsupported option ($1): Everflow production backup runs strictly in Docker container mode" >&2
+      exit 2
       ;;
     -h|--help)
       usage
@@ -172,6 +158,20 @@ if [[ "${DALTON_BACKUP_LOAD_ENV:-1}" == "1" ]] && [[ -f "${REPO_ROOT}/.env" ]] &
   fi
 fi
 
+# Canonicalize paths ONCE (rejecting literal ~ and symlinks) so mount check and execution use the exact same real paths.
+if ! EXT_MOUNT_ROOT="$("${PY_BIN}" "${INCR_LIB}" canonical-path --label "外置盘挂载根" --path "${EXT_MOUNT_ROOT}" 2>&1)"; then
+  echo "$(date '+%F %T') fail path_check: ${EXT_MOUNT_ROOT}"
+  exit 1
+fi
+if ! BASE_BACKUP_DIR="$("${PY_BIN}" "${INCR_LIB}" canonical-path --label "备份根目录" --path "${BASE_BACKUP_DIR}" 2>&1)"; then
+  echo "$(date '+%F %T') fail path_check: ${BASE_BACKUP_DIR}"
+  exit 1
+fi
+if ! RESTORE_ROOT="$("${PY_BIN}" "${INCR_LIB}" canonical-path --label "隔离恢复根目录" --path "${RESTORE_ROOT}" 2>&1)"; then
+  echo "$(date '+%F %T') fail path_check: ${RESTORE_ROOT}"
+  exit 1
+fi
+
 # Always verify external drive mount and identical device ID across backup root, .staging, and restore root.
 if ! MOUNT_ERR="$("${PY_BIN}" "${BACKUP_LIB}" verify-mount \
     --mount-root "${EXT_MOUNT_ROOT}" \
@@ -198,16 +198,13 @@ CMD=(
   --tag "${TAG}"
   --retain-full-weeks "${RETAIN_WEEKS}"
   --min-free-gb "${MIN_FREE_GB}"
-  --tool-mode "${TOOL_MODE}"
+  --tool-mode docker
   --pg-host "127.0.0.1"
   --pg-port "${PG_PORT_VAL}"
   --pg-user "${PG_USER_VAL}"
   --pg-db "${PG_DB_VAL}"
   --output-format summary
 )
-if [[ -n "${PG_BIN_DIR}" ]]; then
-  CMD+=(--pg-bin-dir "${PG_BIN_DIR}")
-fi
 
 set +e
 SUMMARY_OUT="$(PGPASSWORD="${PG_PASSWORD_VAL}" "${CMD[@]}" 2>"${ERR_TMP}")"

@@ -23,12 +23,9 @@ BACKUP_DIR="${DALTON_PG_BASE_BACKUP_DIR:-}"
 RESTORE_ROOT="${DALTON_PG_BASE_RESTORE_DIR:-}"
 TARGET_ID=""
 CONTAINER_NAME=""
-VOLUME_NAME=""
 DOCKER_IMAGE="dalton-postgres:18-pgvector"
 PROJECT_NAME=""
 SOURCE_PG_CONTAINER=""
-TOOL_MODE="${DALTON_PG_BASE_TOOL_MODE:-auto}"
-PG_BIN_DIR="${DALTON_PG_BIN_DIR:-}"
 READY_TIMEOUT=180
 CLEANUP=0
 OUTPUT_FORMAT="text"
@@ -41,20 +38,18 @@ Options:
   --work-dir <dir>              Deployment directory containing .env (default: repo root).
   --env-file <path>             Explicit .env file path (default: <work-dir>/.env).
   --backup-dir <dir>            Backup directory (default: <work-dir>/backups/pg-base or DALTON_PG_BASE_BACKUP_DIR).
-  --restore-root <dir>          Isolated parent directory for unique restore subdirectories
-                                (default: <work-dir>/backups/pg-restore or DALTON_PG_BASE_RESTORE_DIR).
   --target <backup_id>          Restore up to this backup ID (default: latest verified backup).
   --container-name <name>       Temporary container name (must be new and outside protected production names).
-  --volume-name <name>          Optional temporary volume name when bind-mount fallback is used.
   --docker-image <image>        PostgreSQL 18 image for temporary container (default: dalton-postgres:18-pgvector).
   --project-name <name>         Docker Compose project name used to locate the running postgres container.
   --source-pg-container <name>  Live postgres container name to protect from reuse and mount overlap.
-  --tool-mode <mode>            Execution mode: auto | docker | host (default: auto).
-  --pg-bin-dir <dir>            Host PostgreSQL 18 bin directory (optional).
   --ready-timeout <seconds>     Seconds to wait for temporary DB recovery (default: 180).
-  --cleanup                     Remove this run's temporary container, volume (if created), and combined directory.
+  --cleanup                     Remove this run's temporary container and combined directory.
   --json                        Print raw JSON result instead of formatted report.
   -h, --help                    Show this help message.
+
+Environment:
+  DALTON_PG_BASE_RESTORE_DIR    Configured isolated restore root (default: <work-dir>/backups/pg-restore).
 EOF
 }
 
@@ -84,16 +79,8 @@ while [[ $# -gt 0 ]]; do
       BACKUP_DIR="${1#--backup-dir=}"
       shift
       ;;
-    --restore-root)
-      RESTORE_ROOT="$2"
-      shift 2
-      ;;
-    --restore-root=*)
-      RESTORE_ROOT="${1#--restore-root=}"
-      shift
-      ;;
-    --output-dir|--output-dir=*)
-      echo "ERROR: --output-dir is not supported; pass --restore-root <dir> so restore creates an isolated unique subdirectory." >&2
+    --output-dir|--output-dir=*|--restore-root|--restore-root=*|--volume-name|--volume-name=*|--tool-mode|--tool-mode=*|--pg-bin-dir|--pg-bin-dir=*)
+      echo "ERROR: $1 is not supported; restore uses the configured isolated restore root (DALTON_PG_BASE_RESTORE_DIR) and bind mounts only." >&2
       exit 2
       ;;
     --target)
@@ -110,14 +97,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --container-name=*)
       CONTAINER_NAME="${1#--container-name=}"
-      shift
-      ;;
-    --volume-name)
-      VOLUME_NAME="$2"
-      shift 2
-      ;;
-    --volume-name=*)
-      VOLUME_NAME="${1#--volume-name=}"
       shift
       ;;
     --docker-image)
@@ -142,22 +121,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --source-pg-container=*)
       SOURCE_PG_CONTAINER="${1#--source-pg-container=}"
-      shift
-      ;;
-    --tool-mode)
-      TOOL_MODE="$2"
-      shift 2
-      ;;
-    --tool-mode=*)
-      TOOL_MODE="${1#--tool-mode=}"
-      shift
-      ;;
-    --pg-bin-dir)
-      PG_BIN_DIR="$2"
-      shift 2
-      ;;
-    --pg-bin-dir=*)
-      PG_BIN_DIR="${1#--pg-bin-dir=}"
       shift
       ;;
     --ready-timeout)
@@ -189,7 +152,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 PY_BIN="$(command -v python3 || echo /usr/bin/python3)"
-WORK_DIR="$(cd "$WORK_DIR" && pwd)"
+WORK_DIR="$("${PY_BIN}" "${LIB_PY}" canonical-path --label "工作目录" --path "${WORK_DIR}")"
 if [[ -z "$ENV_FILE" ]]; then
   ENV_FILE="${WORK_DIR}/.env"
 fi
@@ -199,6 +162,8 @@ fi
 if [[ -z "$RESTORE_ROOT" ]]; then
   RESTORE_ROOT="${WORK_DIR}/backups/pg-restore"
 fi
+BACKUP_DIR="$("${PY_BIN}" "${LIB_PY}" canonical-path --label "备份根目录" --path "${BACKUP_DIR}")"
+RESTORE_ROOT="$("${PY_BIN}" "${LIB_PY}" canonical-path --label "隔离恢复根目录" --path "${RESTORE_ROOT}")"
 
 PG_USER="${PGUSER:-postgres}"
 PG_DB="${PGDATABASE:-postgres}"
@@ -252,7 +217,6 @@ CMD=(
   --docker-image "${DOCKER_IMAGE}"
   --pg-user "${PG_USER}"
   --pg-db "${PG_DB}"
-  --tool-mode "${TOOL_MODE}"
   --ready-timeout "${READY_TIMEOUT}"
   --output-format "${OUTPUT_FORMAT}"
 )
@@ -262,14 +226,8 @@ fi
 if [[ -n "$CONTAINER_NAME" ]]; then
   CMD+=(--container-name "${CONTAINER_NAME}")
 fi
-if [[ -n "$VOLUME_NAME" ]]; then
-  CMD+=(--volume-name "${VOLUME_NAME}")
-fi
 if [[ -n "$SOURCE_PG_CONTAINER" ]]; then
   CMD+=(--source-pg-container "${SOURCE_PG_CONTAINER}")
-fi
-if [[ -n "$PG_BIN_DIR" ]]; then
-  CMD+=(--pg-bin-dir "${PG_BIN_DIR}")
 fi
 if [[ "$CLEANUP" -eq 1 ]]; then
   CMD+=(--cleanup)

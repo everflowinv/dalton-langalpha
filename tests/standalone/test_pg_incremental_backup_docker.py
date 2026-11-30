@@ -136,8 +136,11 @@ def test_real_postgres18_full_plus_incremental_backup_and_restore(tmp_path: Path
 
     base_dir = work_root / "pg-base"
     restore_root = work_root / "pg-restore"
-    restore_temp_volume: str | None = None
-    sh_env = {**dict(os.environ), "PGPASSWORD": pg_password}
+    sh_env = {
+        **dict(os.environ),
+        "PGPASSWORD": pg_password,
+        "DALTON_PG_BASE_RESTORE_DIR": str(restore_root),
+    }
 
     try:
         start = subprocess.run(
@@ -309,8 +312,6 @@ def test_real_postgres18_full_plus_incremental_backup_and_restore(tmp_path: Path
                 str(work_root),
                 "--backup-dir",
                 str(base_dir),
-                "--restore-root",
-                str(restore_root),
                 "--target",
                 incr_id,
                 "--container-name",
@@ -330,7 +331,6 @@ def test_real_postgres18_full_plus_incremental_backup_and_restore(tmp_path: Path
         )
         assert rest_proc.returncode == 0, f"restore entrypoint failed: {rest_proc.stdout}\n{rest_proc.stderr}"
         restored = json.loads(rest_proc.stdout)
-        restore_temp_volume = restored.get("temp_volume")
         assert restored["chain"] == [full_id, incr_id]
         assert {"table": "drill_items", "row_count": 4} in restored["tables"]
 
@@ -355,8 +355,6 @@ def test_real_postgres18_full_plus_incremental_backup_and_restore(tmp_path: Path
                 str(work_root),
                 "--backup-dir",
                 str(base_dir),
-                "--restore-root",
-                str(restore_root),
                 "--target",
                 incr_id,
                 "--container-name",
@@ -383,8 +381,6 @@ def test_real_postgres18_full_plus_incremental_backup_and_restore(tmp_path: Path
         subprocess.run(["docker", "rm", "-f", "-v", restore_cleanup_container], capture_output=True, check=False)
         subprocess.run(["docker", "rm", "-f", "-v", restore_container], capture_output=True, check=False)
         subprocess.run(["docker", "rm", "-f", "-v", src_container], capture_output=True, check=False)
-        if restore_temp_volume:
-            subprocess.run(["docker", "volume", "rm", "-f", restore_temp_volume], capture_output=True, check=False)
         if work_root.exists():
             subprocess.run(
                 [
