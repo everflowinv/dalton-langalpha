@@ -1095,6 +1095,40 @@ def _extract_record_reset_at(record: Mapping[str, Any]) -> datetime | None:
     return _parse_iso_or_epoch(record.get("reset_at"))
 
 
+def _normalize_notice_kind(
+    value: Any,
+) -> Literal["oauth_auth_unavailable", "subscription_quota_exhausted"] | None:
+    if not isinstance(value, str):
+        return None
+    norm = value.strip()
+    if norm in ("oauth_auth_unavailable", "auth_unavailable"):
+        return "oauth_auth_unavailable"
+    if norm in ("subscription_quota_exhausted", "quota_cooldown"):
+        return "subscription_quota_exhausted"
+    return None
+
+
+def _resolve_record_notice_kind(
+    record: Mapping[str, Any] | None,
+) -> Literal["oauth_auth_unavailable", "subscription_quota_exhausted"]:
+    """Resolve notice category from a fallback record.
+
+    Prefers the persisted ``notice_kind`` determined at probe/switch time so
+    provider-specific auth error codes (e.g. ``missing_refresh_token`` from
+    ``needs_reauth``) are never misclassified as quota cooldown on re-render.
+    Falls back to inferring from ``reason`` only for legacy records without
+    ``notice_kind``.
+    """
+    if isinstance(record, Mapping):
+        persisted = _normalize_notice_kind(record.get("notice_kind"))
+        if persisted is not None:
+            return persisted
+        return ChannelTurnQuotaFallbackController._reason_to_notice_kind(
+            record.get("reason")
+        )
+    return "subscription_quota_exhausted"
+
+
 def format_unattended_quota_notice(
     kind: str,
     *,
@@ -1217,10 +1251,9 @@ def format_channel_fallback_notice_from_record(
         else None
     )
     has_structured_reset = "provider_reset_at" in record or "reset_at" in record
-    if orig_model and fb_model and (has_structured_reset or cached_notice is None):
-        kind = ChannelTurnQuotaFallbackController._reason_to_notice_kind(
-            record.get("reason")
-        )
+    has_structured_kind = _normalize_notice_kind(record.get("notice_kind")) is not None
+    if orig_model and fb_model and (has_structured_reset or has_structured_kind or cached_notice is None):
+        kind = _resolve_record_notice_kind(record)
         reset_at = _extract_record_reset_at(record)
         return format_channel_quota_fallback_notice(
             original_model=orig_model,
@@ -1367,8 +1400,8 @@ class ChannelTurnQuotaFallbackController:
                 if isinstance(raw_reason, str) and raw_reason.strip()
                 else None
             )
-            self._original_failure_kind = self._reason_to_notice_kind(
-                self._original_failure_reason
+            self._original_failure_kind = _resolve_record_notice_kind(
+                self.active_record
             )
         self.tried_models: set[str] = set()
         if self.original_model:
@@ -1629,6 +1662,7 @@ class ChannelTurnQuotaFallbackController:
                 "fallback_model": cand,
                 "provider": admission.route.provider if admission.route else None,
                 "reason": reason_code,
+                "notice_kind": kind,
                 "reset_at": reset_at.isoformat() if reset_at is not None else None,
                 "notice": format_channel_quota_fallback_notice(
                     original_model=orig_model,
@@ -1666,6 +1700,7 @@ class ChannelTurnQuotaFallbackController:
             merged["original_model"] = orig
             merged["reset_at"] = orig_reset.isoformat() if orig_reset is not None else None
             merged["reason"] = orig_reason
+            merged["notice_kind"] = orig_kind
             merged["notice"] = format_channel_quota_fallback_notice(
                 original_model=orig,
                 fallback_model=cand_name,
@@ -1676,10 +1711,15 @@ class ChannelTurnQuotaFallbackController:
             orig = str(self.active_record.get("original_model") or merged.get("original_model") or "")
             orig_reset = _extract_record_reset_at(self.active_record)
             orig_reason = self.active_record.get("reason") or merged.get("reason")
-            orig_kind = self._reason_to_notice_kind(orig_reason)
+            orig_kind = (
+                _normalize_notice_kind(self.active_record.get("notice_kind"))
+                or _normalize_notice_kind(merged.get("notice_kind"))
+                or self._reason_to_notice_kind(orig_reason)
+            )
             merged["original_model"] = orig
             merged["reset_at"] = orig_reset.isoformat() if orig_reset is not None else None
             merged["reason"] = orig_reason
+            merged["notice_kind"] = orig_kind
             merged["notice"] = format_channel_quota_fallback_notice(
                 original_model=orig,
                 fallback_model=cand_name,
@@ -1737,8 +1777,9 @@ class ChannelTurnQuotaFallbackController:
             kind = (
                 self._original_failure_kind
                 if self._original_failure_captured
-                else self._reason_to_notice_kind(updated.get("reason"))
+                else _resolve_record_notice_kind(updated)
             )
+            updated["notice_kind"] = kind
             updated["notice"] = format_channel_quota_fallback_notice(
                 original_model=true_orig or ans_model,
                 fallback_model=ans_model,

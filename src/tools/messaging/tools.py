@@ -567,6 +567,14 @@ async def _ensure_standalone_fallback_notice(  # DALTON-HOOK(quota-exhaustion)
         rem = _remaining()
         if rem <= 0.0:
             return "unknown", None
+        # DALTON-HOOK(quota-exhaustion): re-render notice against current clock on each attempt/retry while preserving notice_key
+        current_text = notice_text
+        current_notice_fn = getattr(ctrl, "current_notice", None)
+        if callable(current_notice_fn):
+            refreshed = current_notice_fn()
+            if isinstance(refreshed, str) and refreshed.strip():
+                current_text = refreshed.strip()
+        attempt_body = {**notice_body, "text": current_text}
         attempt_timeout = httpx.Timeout(rem, connect=min(5.0, rem))
         try:
             resp = await asyncio.wait_for(
@@ -575,7 +583,7 @@ async def _ensure_standalone_fallback_notice(  # DALTON-HOOK(quota-exhaustion)
                     "/agent/send",
                     user_id=turn["user_id"],
                     timeout=attempt_timeout,
-                    body=notice_body,
+                    body=attempt_body,
                 ),
                 timeout=rem,
             )

@@ -3686,6 +3686,53 @@ async def test_plan_limit_with_null_provider_reset_extended_by_longer_rate_limit
     assert "预计" not in ctrl_rev.active_record["notice"]
 
 
+def _make_progress_poll_conn(fb_meta: dict[str, Any]) -> Any:
+    """Build ``create_autospec`` psycopg async DB doubles for ``_update_inbound_progress_once``."""
+    from psycopg import AsyncConnection, AsyncCursor, AsyncTransaction
+
+    state: dict[str, Any] = {"one": None}
+    cur = create_autospec(AsyncCursor, instance=True)
+    cur.__aenter__.return_value = cur
+    cur.__aexit__.return_value = False
+
+    async def _execute(sql: str, params: Any = ()) -> Any:
+        _ = params
+        norm = " ".join(str(sql).split()).upper()
+        state["one"] = None
+        if "SELECT EXISTS (" in norm and "STATUS = 'IN_FLIGHT'" in norm:
+            state["one"] = {"in_flight": False}
+        elif "SELECT EXISTS (" in norm and "STATUS = 'UNKNOWN'" in norm:
+            state["one"] = {"has_unknown_text": False}
+        elif "AS CNT" in norm:
+            state["one"] = {"cnt": 0}
+        elif "HAS_DELIVERED_CURRENT_AGENT_SEND" in norm:
+            state["one"] = {
+                "has_delivered_current_agent_send": False,
+                "has_delivered_current_files_only": False,
+                "has_failed_current_agent_send": False,
+                "has_unresolved_current_agent_send_images": False,
+                "unresolved_current_agent_sends": [],
+            }
+        elif "METADATA -> 'SUBSCRIPTION_FALLBACK'" in norm:
+            state["one"] = {"subscription_fallback": fb_meta}
+        return cur
+
+    async def _fetchone() -> dict[str, Any] | None:
+        return state["one"]
+
+    cur.execute.side_effect = _execute
+    cur.fetchone.side_effect = _fetchone
+
+    tx = create_autospec(AsyncTransaction, instance=True)
+    tx.__aenter__.return_value = tx
+    tx.__aexit__.return_value = False
+
+    conn = create_autospec(AsyncConnection, instance=True)
+    conn.transaction.return_value = tx
+    conn.cursor.return_value = cur
+    return conn
+
+
 @pytest.mark.asyncio
 async def test_channel_notice_reformats_at_send_time_when_crossing_recovery_timestamp(
     monkeypatch: pytest.MonkeyPatch,
@@ -3845,57 +3892,363 @@ async def test_channel_notice_reformats_at_send_time_when_crossing_recovery_time
         "notice": generated_notice,
     }
 
-    class _FakeCursor:
-        def __init__(self) -> None:
-            self._one: dict[str, Any] | None = None
-
-        async def __aenter__(self) -> _FakeCursor:
-            return self
-
-        async def __aexit__(self, *args: Any) -> bool:
-            return False
-
-        async def execute(self, sql: str, params: Any = ()) -> None:
-            norm = " ".join(sql.split()).upper()
-            self._one = None
-            if "SELECT EXISTS (" in norm and "STATUS = 'IN_FLIGHT'" in norm:
-                self._one = {"in_flight": False}
-            elif "SELECT EXISTS (" in norm and "STATUS = 'UNKNOWN'" in norm:
-                self._one = {"has_unknown_text": False}
-            elif "AS CNT" in norm:
-                self._one = {"cnt": 0}
-            elif "HAS_DELIVERED_CURRENT_AGENT_SEND" in norm:
-                self._one = {
-                    "has_delivered_current_agent_send": False,
-                    "has_delivered_current_files_only": False,
-                    "has_failed_current_agent_send": False,
-                    "has_unresolved_current_agent_send_images": False,
-                    "unresolved_current_agent_sends": [],
-                }
-            elif "METADATA -> 'SUBSCRIPTION_FALLBACK'" in norm:
-                self._one = {"subscription_fallback": stale_db_fb_meta}
-
-        async def fetchone(self) -> dict[str, Any] | None:
-            return self._one
-
-    class _FakeTx:
-        async def __aenter__(self) -> _FakeTx:
-            return self
-
-        async def __aexit__(self, *args: Any) -> bool:
-            return False
-
-    class _FakeConn:
-        def transaction(self) -> _FakeTx:
-            return _FakeTx()
-
-        def cursor(self, row_factory: Any = None) -> _FakeCursor:
-            return _FakeCursor()
-
     res_progress = await cg_db._update_inbound_progress_once(
         run_id=run_uuid,
-        conn=_FakeConn(),
+        conn=_make_progress_poll_conn(stale_db_fb_meta),
     )
     assert res_progress["channel_fallback_notice"] == notice_after
     assert "预计" not in res_progress["channel_fallback_notice"]
     assert "14:10" not in res_progress["channel_fallback_notice"]
+
+
+@pytest.mark.asyncio
+async def test_missing_refresh_token_needs_reauth_preserves_auth_notice_kind_on_rerender(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``needs_reauth`` with ``last_error_code='missing_refresh_token'`` keeps auth-unavailable notice at send time."""
+    from src.server.database import oauth_tokens as oauth_tokens_mod
+
+    monkeypatch.setattr(
+        dalton_settings_mod,
+        "get_dalton_config",
+        create_autospec(
+            dalton_settings_mod.get_dalton_config,
+            return_value=_make_dalton_config_with_pool(
+                ["claude-opus-5-5-oauth", "gemini-4-hydrogen-high-oauth"]
+            ),
+        ),
+    )
+    monkeypatch.setattr(config_env, "CHANNEL_GATEWAY_URL", "http://gateway.test")
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "svc-token-0123456789abcdef0123456789abcdef")
+
+    # 1. Probe sees a real needs_reauth connection row with last_error_code='missing_refresh_token'
+    async def _fake_get_oauth_conn(user_id: str, provider: str) -> dict[str, Any] | None:
+        _ = user_id
+        if "claude" in provider:
+            return {
+                "provider": provider,
+                "account_id": "acct-claude-1",
+                "needs_reauth_at": datetime(2026, 11, 30, 6, 0, tzinfo=timezone.utc),
+                "last_error_code": "missing_refresh_token",
+            }
+        return {
+            "provider": provider,
+            "account_id": "acct-gemini-1",
+            "needs_reauth_at": None,
+            "last_error_code": None,
+        }
+
+    monkeypatch.setattr(
+        oauth_tokens_mod,
+        "get_oauth_connection",
+        create_autospec(oauth_tokens_mod.get_oauth_connection, side_effect=_fake_get_oauth_conn),
+    )
+    monkeypatch.setattr(
+        user_models,
+        "get_model_preference",
+        create_autospec(
+            user_models.get_model_preference,
+            return_value={"default_model": "claude-opus-5-5-oauth"},
+        ),
+    )
+    monkeypatch.setattr(
+        uf,
+        "acquire_fallback_candidate_live",
+        create_autospec(
+            uf.acquire_fallback_candidate_live,
+            return_value=uf.FallbackAdmissionResult(
+                admitted=True,
+                model_name="gemini-4-hydrogen-high-oauth",
+                billing="oauth",
+                route=RouteFingerprint(
+                    model_key="gemini-4-hydrogen-high-oauth",
+                    provider="google-oauth",
+                    model_id="gemini-4-hydrogen-high",
+                    bound_base_url="https://oauth.example",
+                    key_fingerprint="fp-1",
+                    billing="oauth",
+                ),
+            ),
+        ),
+    )
+
+    async def _fake_resolve_llm_config(*args: Any, **kwargs: Any) -> Any:
+        _ = kwargs
+        chosen = args[2]
+        return SimpleNamespace(
+            llm=SimpleNamespace(name=chosen),
+            llm_client=_FakeOAuthClient(chosen, provider="google-oauth"),
+        )
+
+    monkeypatch.setattr(
+        auto_fb_mod,
+        "resolve_llm_config",
+        create_autospec(auto_fb_mod.resolve_llm_config, side_effect=_fake_resolve_llm_config),
+    )
+
+    cfg, record = await auto_fb_mod.resolve_automation_turn_llm_config(
+        SimpleNamespace(),
+        "user-1",
+        "claude-opus-5-5-oauth",
+        is_byok=False,
+        channel_platform="feishu",
+    )
+    assert record is not None
+    assert record["reason"] == "missing_refresh_token"
+    assert record["notice_kind"] == "oauth_auth_unavailable"
+    assert "订阅授权暂不可用" in record["notice"]
+    assert "订阅额度冷却中" not in record["notice"]
+
+    # 2. Controller re-render, direct helper re-render, and real send_message all preserve auth category
+    ctrl = getattr(cfg, "_dalton_channel_quota_fallback")
+    rerendered = uf.format_channel_fallback_notice_from_record(record) or ""
+    assert "订阅授权暂不可用" in rerendered
+    assert "订阅额度冷却中" not in rerendered
+    assert ctrl.current_notice() == rerendered
+
+    captured_payloads: list[dict[str, Any]] = []
+    responses_queue = [
+        httpx.Response(200, json={"status": "sent", "duplicate": False, "address": "feishu:@me", "current": True}),
+        httpx.Response(200, json={"status": "sent", "duplicate": False, "address": "feishu:@me", "current": True}),
+    ]
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        captured_payloads.append(json.loads(request.content.decode("utf-8")))
+        return responses_queue.pop(0)
+
+    transport = httpx.MockTransport(_handle_request)
+    monkeypatch.setattr(
+        messaging_tools_mod,
+        "_client",
+        create_autospec(messaging_tools_mod._client, side_effect=lambda: httpx.AsyncClient(transport=transport)),
+    )
+    send_tool = {t.name: t for t in build_messaging_tools("analyst")}["send_message"]
+    await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": "回复正文"}, "id": "tc-reauth-1", "type": "tool_call"},
+        config={
+            "configurable": {
+                "user_id": "user-1",
+                "thread_id": "th-reauth",
+                "run_id": "run-reauth",
+                "workspace_id": "ws-1",
+                "platform": "feishu",
+                "dalton_channel_quota_fallback": ctrl,
+            }
+        },
+    )
+    assert len(captured_payloads) == 2
+    assert "订阅授权暂不可用" in captured_payloads[0]["text"]
+    assert "订阅额度冷却中" not in captured_payloads[0]["text"]
+
+    # 3. Finalization & inbound progress DB poll also preserve auth category
+    monkeypatch.setattr(
+        runs_finalization,
+        "_turn_images",
+        create_autospec(runs_finalization._turn_images, return_value={}),
+    )
+    monkeypatch.setattr(
+        runs_finalization,
+        "_producer_record",
+        create_autospec(runs_finalization._producer_record, return_value=None),
+    )
+    meta: dict[str, Any] = {
+        "user_id": "user-1",
+        "start_time": 0.0,
+        "channel_quota_fallback": ctrl,
+    }
+    outcome = await runs_finalization.assemble_finalize_artifacts(
+        ("th-reauth", str(uuid4())),
+        metadata=meta,
+        status="completed",
+        phase="complete",
+        interrupt_reason=None,
+        pause_message=None,
+        error=None,
+        handler=None,
+        cancelled_by_user=False,
+        workspace_id="ws-1",
+        recorded_as="user-1",
+        stop_events=None,
+        exc=None,
+    )
+    persisted_fb = outcome.metadata["subscription_fallback"]
+    assert persisted_fb["notice_kind"] == "oauth_auth_unavailable"
+    assert "订阅授权暂不可用" in persisted_fb["notice"]
+    assert "订阅额度冷却中" not in persisted_fb["notice"]
+
+    res_progress = await cg_db._update_inbound_progress_once(
+        run_id=str(uuid4()),
+        conn=_make_progress_poll_conn(persisted_fb),
+    )
+    assert "订阅授权暂不可用" in res_progress["channel_fallback_notice"]
+    assert "订阅额度冷却中" not in res_progress["channel_fallback_notice"]
+
+    # 4. Subsequent mid-turn fallback (B -> C) still preserves original A's auth category
+    ctrl.record_switch_succeeded(
+        cand_name="gpt-6.2-sol-oauth",
+        cand_client=_FakeOAuthClient("gpt-6.2-sol-oauth", provider="openai-oauth"),
+        record={
+            "scope": "channel_chat",
+            "platform": "feishu",
+            "original_model": "gemini-4-hydrogen-high-oauth",
+            "fallback_model": "gpt-6.2-sol-oauth",
+            "reason": "plan_limit",
+            "notice_kind": "subscription_quota_exhausted",
+            "reset_at": datetime(2026, 11, 30, 8, 0, tzinfo=timezone.utc).isoformat(),
+        },
+    )
+    assert ctrl.active_record is not None
+    assert ctrl.active_record["notice_kind"] == "oauth_auth_unavailable"
+    assert "订阅授权暂不可用" in (ctrl.current_notice() or "")
+    assert "订阅额度冷却中" not in (ctrl.current_notice() or "")
+
+
+def test_legacy_fallback_record_without_notice_kind_falls_back_to_reason_inference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy persisted records lacking ``notice_kind`` continue to infer category from ``reason``."""
+    monkeypatch.setattr(
+        dalton_settings_mod,
+        "get_dalton_config",
+        create_autospec(
+            dalton_settings_mod.get_dalton_config,
+            return_value=_make_dalton_config_with_pool(
+                ["claude-opus-5-5-oauth", "gemini-4-hydrogen-high-oauth"]
+            ),
+        ),
+    )
+    t_before = datetime(2026, 11, 30, 6, 5, tzinfo=timezone.utc)
+    reset_at = datetime(2026, 11, 30, 6, 10, tzinfo=timezone.utc)
+    t_after = datetime(2026, 11, 30, 6, 15, tzinfo=timezone.utc)
+
+    legacy_auth = {
+        "scope": "channel_chat",
+        "platform": "feishu",
+        "original_model": "claude-opus-5-5-oauth",
+        "fallback_model": "gemini-4-hydrogen-high-oauth",
+        "reason": "oauth_reauth_required",
+        "reset_at": None,
+        "notice": "stale",
+    }
+    rendered_auth = uf.format_channel_fallback_notice_from_record(legacy_auth, now=t_before) or ""
+    assert "订阅授权暂不可用" in rendered_auth
+    assert "订阅额度冷却中" not in rendered_auth
+
+    legacy_quota = {
+        "scope": "channel_chat",
+        "platform": "feishu",
+        "original_model": "claude-opus-5-5-oauth",
+        "fallback_model": "gemini-4-hydrogen-high-oauth",
+        "reason": "plan_limit",
+        "reset_at": reset_at.isoformat(),
+        "notice": "stale",
+    }
+    rendered_quota_before = uf.format_channel_fallback_notice_from_record(legacy_quota, now=t_before) or ""
+    assert "订阅额度冷却中" in rendered_quota_before
+    assert "预计 14:10 恢复" in rendered_quota_before
+
+    rendered_quota_after = uf.format_channel_fallback_notice_from_record(legacy_quota, now=t_after) or ""
+    assert "订阅额度冷却中" in rendered_quota_after
+    assert "预计" not in rendered_quota_after
+    assert "14:10" not in rendered_quota_after
+
+
+@pytest.mark.asyncio
+async def test_send_message_standalone_notice_retry_reformats_after_crossing_reset_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When standalone notice first attempt fails and retry crosses ``reset_at``, retry re-renders with the same key."""
+    monkeypatch.setattr(
+        dalton_settings_mod,
+        "get_dalton_config",
+        create_autospec(
+            dalton_settings_mod.get_dalton_config,
+            return_value=_make_dalton_config_with_pool(
+                ["claude-opus-5-5-oauth", "gemini-4-hydrogen-high-oauth"]
+            ),
+        ),
+    )
+    monkeypatch.setattr(config_env, "CHANNEL_GATEWAY_URL", "http://gateway.test")
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "svc-token-0123456789abcdef0123456789abcdef")
+
+    reset_at = datetime(2026, 11, 30, 6, 10, tzinfo=timezone.utc)  # 14:10 HKT
+    t_before = datetime(2026, 11, 30, 6, 9, tzinfo=timezone.utc)   # 14:09 HKT
+    t_after = datetime(2026, 11, 30, 6, 11, tzinfo=timezone.utc)   # 14:11 HKT
+    clock_box = {"now": t_before}
+
+    monkeypatch.setattr(
+        uf,
+        "_utc_now",
+        create_autospec(uf._utc_now, side_effect=lambda: clock_box["now"]),
+    )
+
+    ctrl = uf.ChannelTurnQuotaFallbackController(
+        user_id="user-1",
+        platform="feishu",
+        original_model="claude-opus-5-5-oauth",
+        initial_record={
+            "scope": "channel_chat",
+            "platform": "feishu",
+            "original_model": "claude-opus-5-5-oauth",
+            "fallback_model": "gemini-4-hydrogen-high-oauth",
+            "reason": "plan_limit",
+            "notice_kind": "subscription_quota_exhausted",
+            "reset_at": reset_at.isoformat(),
+            "notice": uf.format_channel_quota_fallback_notice(
+                original_model="claude-opus-5-5-oauth",
+                fallback_model="gemini-4-hydrogen-high-oauth",
+                kind="subscription_quota_exhausted",
+                reset_at=reset_at,
+                now=t_before,
+            ),
+        },
+    )
+
+    captured_payloads: list[dict[str, Any]] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        captured_payloads.append(payload)
+        if len(captured_payloads) == 1:
+            # First standalone notice attempt fails; advance clock past reset_at before retry.
+            clock_box["now"] = t_after
+            return httpx.Response(
+                200,
+                json={"status": "failed", "code": "unavailable", "address": "feishu:@me", "current": True},
+            )
+        return httpx.Response(
+            200,
+            json={"status": "sent", "duplicate": False, "address": "feishu:@me", "current": True},
+        )
+
+    transport = httpx.MockTransport(_handle_request)
+    monkeypatch.setattr(
+        messaging_tools_mod,
+        "_client",
+        create_autospec(messaging_tools_mod._client, side_effect=lambda: httpx.AsyncClient(transport=transport)),
+    )
+
+    send_tool = {t.name: t for t in build_messaging_tools("analyst")}["send_message"]
+    await send_tool.ainvoke(
+        {"name": "send_message", "args": {"text": "正文"}, "id": "tc-retry-cross-1", "type": "tool_call"},
+        config={
+            "configurable": {
+                "user_id": "user-1",
+                "thread_id": "th-retry",
+                "run_id": "run-retry",
+                "workspace_id": "ws-1",
+                "platform": "feishu",
+                "dalton_channel_quota_fallback": ctrl,
+            }
+        },
+    )
+
+    assert len(captured_payloads) == 3
+    first_notice, retry_notice, body_send = captured_payloads
+    assert first_notice["idempotency_key"] == retry_notice["idempotency_key"]
+    assert first_notice["idempotency_key"].startswith(uf.CHANNEL_FALLBACK_NOTICE_KEY_PREFIX)
+    assert "预计 14:10 恢复" in first_notice["text"]
+    assert "预计" not in retry_notice["text"]
+    assert "14:10" not in retry_notice["text"]
+    assert "订阅额度冷却中" in retry_notice["text"]
+    assert body_send["text"] == "正文"
