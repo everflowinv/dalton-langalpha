@@ -59,22 +59,21 @@ def create_automation_report_tools() -> list[BaseTool]:
         *,
         config: RunnableConfig,
     ) -> str:
-        """Submit Schema 2.0 cards or a failure text for this server-started automation, or read that report's delivery progress.
-        Only that run can call it. An external member cannot. Reuse one report_run_id for the same report. no, no_change, and no-change store nothing.
-        A `text` body is Markdown up to 40000 characters, mutually exclusive with `cards` and `failure_text`, and is delivered as plain text rather than a card.
-        Before saving, submitted cards are checked for card format compliance; if any card is invalid, nothing is saved or sent and the response returns status "card_invalid" with the exact element location and how to fix it—fix the cards and resubmit with the same report_run_id.
+        """Submit Feishu Schema 2.0 cards, Markdown text, or failure text for this server-started automation, or check its delivery status.
+        Available only to server-started automation runs for internal or admin members. Reuse one report_run_id across retries of the same report.
 
         Args:
             action: "submit" or "status".
-            report_run_id: Stable id for this report batch.
-            material: "yes", "no", "no_change", or "no-change". Submit only.
-            cards: Schema 2.0 cards for a report. Omit for a failure or a quiet report.
-            failure_text: Failure text for a failure. Omit when the outcome is cards.
+            report_run_id: Stable ID for this report batch.
+            material: "yes" to save and send, or "no" / "no_change" / "no-change" to skip saving and sending. Required for submit.
+            cards: Feishu Schema 2.0 cards. Provide exactly one of cards, text, or failure_text when material is "yes".
+            failure_text: Plain-text failure notice. Mutually exclusive with cards and text.
+            text: Markdown body up to 40,000 characters, delivered as plain text. Mutually exclusive with cards and failure_text.
 
         Returns:
-            JSON for the saved batch. delivery_confirmed is true only when every saved recipient is durably sent.
+            JSON with batch status (`delivery_confirmed` is true only after all recipients succeed), or status "card_invalid" with element errors.
 
-        Commit the collection seen-state only when delivery_confirmed is true.
+        When status is "card_invalid", nothing was saved or sent; fix the reported elements and resubmit with the same report_run_id. Commit seen-state only when delivery_confirmed is true.
         """
         chosen = str(action or "").strip()
         identity = _server_identity(config)
