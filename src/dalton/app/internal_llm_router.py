@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, create_model
 from src.dalton.app.channels_router import require_channel_service_token
 from src.dalton.capabilities import CapabilityId, require_capability_dep
 from src.dalton.llm.complete import (
+    DaltonCompleteResult,
     _merge_attempt_usage,
     claim_completion_journal,
     dalton_complete,
@@ -278,6 +279,7 @@ async def internal_llm_complete(
     active_model = requested_model
     actual_model = requested_model
     active_call_trace: dict[str, Any] | None = None
+    succeeded_result: DaltonCompleteResult | None = None
     any_indeterminate = False
     accumulated_usage: dict[str, Any] = {}
     accumulated_call_records: list[dict[str, Any]] = []
@@ -349,6 +351,8 @@ async def internal_llm_complete(
         _append_trace_call_records(active_call_trace)
         active_call_trace = None
         actual_model = result.model or active_model
+        if result.ok:
+            succeeded_result = result
         if result.status == "indeterminate":
             any_indeterminate = True
         if isinstance(result.usage, dict) and result.usage:
@@ -404,6 +408,8 @@ async def internal_llm_complete(
                 active_call_trace = None
                 result = cand_res
                 actual_model = cand_res.model or cand_model
+                if cand_res.ok:
+                    succeeded_result = cand_res
                 if cand_res.status == "indeterminate":
                     any_indeterminate = True
                 if isinstance(cand_res.usage, dict) and cand_res.usage:
@@ -423,19 +429,6 @@ async def internal_llm_complete(
                     break
                 if not is_complete_result_quota_or_auth_trigger(cand_res):
                     break
-
-        finalized = await finalize_claimed_completion_journal(
-            claimed_journal,
-            result,
-            actual_model=actual_model,
-            force_indeterminate=(any_indeterminate and not result.ok),
-            accumulated_usage=accumulated_usage,
-            total_cash_usd=total_cash,
-            total_notional_usd=total_notional,
-            call_records=accumulated_call_records or None,
-        )
-        if finalized is not None:
-            result = finalized
     except asyncio.CancelledError:
         entered = _did_active_call_enter_provider(active_call_trace)
         if isinstance(active_call_trace, dict):
@@ -449,35 +442,75 @@ async def internal_llm_complete(
                 )
             total_cash += Decimal(str(active_call_trace.get("cash_usd") or 0))
             total_notional += Decimal(str(active_call_trace.get("notional_usd") or 0))
-        await finalize_claimed_completion_journal(
-            claimed_journal,
-            None,
-            actual_model=actual_model,
-            cancelled=True,
-            provider_call_entered=entered,
-            force_indeterminate=any_indeterminate,
-            accumulated_usage=accumulated_usage,
-            total_cash_usd=total_cash,
-            total_notional_usd=total_notional,
-            call_records=accumulated_call_records or None,
-        )
+        if succeeded_result is not None:
+            await finalize_claimed_completion_journal(
+                claimed_journal,
+                succeeded_result,
+                actual_model=actual_model,
+                cancelled=True,
+                provider_call_entered=True,
+                force_indeterminate=True,
+                accumulated_usage=accumulated_usage,
+                total_cash_usd=total_cash,
+                total_notional_usd=total_notional,
+                call_records=accumulated_call_records or None,
+            )
+        else:
+            await finalize_claimed_completion_journal(
+                claimed_journal,
+                None,
+                actual_model=actual_model,
+                cancelled=True,
+                provider_call_entered=entered,
+                force_indeterminate=any_indeterminate,
+                accumulated_usage=accumulated_usage,
+                total_cash_usd=total_cash,
+                total_notional_usd=total_notional,
+                call_records=accumulated_call_records or None,
+            )
         raise
     except Exception as exc:
         entered = _did_active_call_enter_provider(active_call_trace)
         if isinstance(active_call_trace, dict):
             _append_trace_call_records(active_call_trace)
-        await finalize_claimed_completion_journal(
-            claimed_journal,
-            None,
-            actual_model=actual_model,
-            unexpected_error=exc,
-            provider_call_entered=entered,
-            force_indeterminate=any_indeterminate,
-            accumulated_usage=accumulated_usage,
-            total_cash_usd=total_cash,
-            total_notional_usd=total_notional,
-            call_records=accumulated_call_records or None,
-        )
+        if succeeded_result is not None:
+            await finalize_claimed_completion_journal(
+                claimed_journal,
+                succeeded_result,
+                actual_model=actual_model,
+                provider_call_entered=True,
+                force_indeterminate=True,
+                accumulated_usage=accumulated_usage,
+                total_cash_usd=total_cash,
+                total_notional_usd=total_notional,
+                call_records=accumulated_call_records or None,
+            )
+        else:
+            await finalize_claimed_completion_journal(
+                claimed_journal,
+                None,
+                actual_model=actual_model,
+                unexpected_error=exc,
+                provider_call_entered=entered,
+                force_indeterminate=any_indeterminate,
+                accumulated_usage=accumulated_usage,
+                total_cash_usd=total_cash,
+                total_notional_usd=total_notional,
+                call_records=accumulated_call_records or None,
+            )
         raise
+
+    finalized = await finalize_claimed_completion_journal(
+        claimed_journal,
+        result,
+        actual_model=actual_model,
+        force_indeterminate=(any_indeterminate and not result.ok),
+        accumulated_usage=accumulated_usage,
+        total_cash_usd=total_cash,
+        total_notional_usd=total_notional,
+        call_records=accumulated_call_records or None,
+    )
+    if finalized is not None:
+        result = finalized
 
     return _build_complete_response(result, fallback_model=requested_model)

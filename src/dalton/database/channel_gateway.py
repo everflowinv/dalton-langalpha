@@ -19363,6 +19363,12 @@ async def finish_automation_run(
                     )
                     enriched_targets.append(t_copy)
 
+                if gateway_epoch is not None or require_gateway_epoch:
+                    await wx_db.recheck_gateway_epoch_in_tx(
+                        cur,
+                        gateway_epoch,
+                        required=require_gateway_epoch,
+                    )
                 await cur.execute(
                     """
                     UPDATE dalton_channel_automation_runs

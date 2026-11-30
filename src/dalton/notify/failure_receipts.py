@@ -350,9 +350,17 @@ def read_pending_settlement(
     *,
     spool_dir: Path | str | None = None,
 ) -> dict[str, Any] | None:
-    """Read a persisted ``pending_settlement`` record from ``automation_executions.delivery`` or the local spool."""
+    """Read a persisted ``pending_settlement`` record from the local spool first, then ``automation_executions.delivery``."""
     if not isinstance(exec_row, Mapping):
         return None
+    if is_failure_notice_enabled():
+        status = exec_row.get("status")
+        if status is None or str(status) in _UNSETTLED_EXECUTION_STATUSES:
+            exec_uuid = _normalize_uuid(exec_row.get("automation_execution_id"))
+            if exec_uuid is not None:
+                spooled = _read_spooled_pending_settlement(exec_uuid, spool_dir=spool_dir)
+                if spooled is not None:
+                    return spooled
     delivery = exec_row.get("delivery")
     if isinstance(delivery, str) and delivery.strip():
         try:
@@ -363,14 +371,6 @@ def read_pending_settlement(
         raw = delivery.get(PENDING_SETTLEMENT_KEY)
         if _is_valid_pending_settlement_record(raw):
             return dict(raw)
-    if is_failure_notice_enabled():
-        status = exec_row.get("status")
-        if status is None or str(status) in _UNSETTLED_EXECUTION_STATUSES:
-            exec_uuid = _normalize_uuid(exec_row.get("automation_execution_id"))
-            if exec_uuid is not None:
-                spooled = _read_spooled_pending_settlement(exec_uuid, spool_dir=spool_dir)
-                if spooled is not None:
-                    return spooled
     return None
 
 
@@ -402,14 +402,15 @@ async def persist_pending_settlement(
 ) -> bool:
     """Persist ``pending_settlement`` into ``automation_executions.delivery``.
 
-    When ``conn is None``, retries transiently failing DB writes up to ``max_attempts``
-    times with bounded backoff. On the first DB write failure while
-    ``is_failure_notice_enabled()`` is True, atomically writes the record (mode
-    ``0600``) to the host-local spool directory under ``var/dalton/`` before sleeping
-    and retrying so another worker on the same host that regains DB access first can
-    immediately read it under its ``FOR UPDATE`` row lock. Once a retry writes to DB
-    (or confirms the execution row is already terminal/missing), the local spool file
-    is removed; if all retries fail, the spool file remains for startup/sweeper replay.
+    When ``conn is None`` and ``is_failure_notice_enabled()`` is True, atomically
+    writes the record (mode ``0600``) to the host-local spool directory under
+    ``var/dalton/`` **before** the first database wait/attempt so another worker on
+    the same host that regains DB access while this worker's first DB call is still
+    hanging can immediately read it under its ``FOR UPDATE`` row lock. Retries
+    transiently failing DB writes up to ``max_attempts`` times with bounded backoff.
+    Once a DB write succeeds (or confirms the execution row is already terminal/missing),
+    the local spool file is removed; if all retries fail, the spool file remains for
+    startup/sweeper replay.
     """
     exec_uuid = _normalize_uuid(execution_id)
     if exec_uuid is None or not isinstance(record, Mapping):
@@ -418,6 +419,19 @@ async def persist_pending_settlement(
     eff_max = 1 if conn is not None else max(1, int(max_attempts))
     notice_enabled = is_failure_notice_enabled()
     spooled_path: Path | None = None
+
+    if notice_enabled and conn is None:
+        try:
+            spooled_path = _write_spooled_pending_settlement(
+                exec_uuid, record, spool_dir=spool_dir
+            )
+        except Exception as spool_exc:
+            logger.error(
+                "[FAILURE_NOTICE] Failed writing local spool before DB persist for "
+                "execution_id=%s (spool=%s)",
+                exec_uuid,
+                type(spool_exc).__name__,
+            )
 
     for attempt in range(1, eff_max + 1):
         try:

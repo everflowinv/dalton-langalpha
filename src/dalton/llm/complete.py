@@ -1527,7 +1527,27 @@ async def finalize_claimed_completion_journal(
         else Decimal(str(result.notional_usd if result is not None else 0))
     )
 
-    if result is not None and result.ok and not cancelled and unexpected_error is None:
+    def _attach_unobserved_exc_logger(
+        task: asyncio.Task[Any],
+        observed_flag: list[bool],
+        label: str,
+    ) -> None:
+        def _on_done(t: asyncio.Task[Any]) -> None:
+            if t.cancelled():
+                return
+            exc = t.exception()
+            if exc is not None and not observed_flag[0]:
+                logger.error(
+                    "[DaltonComplete] shielded %s failed after cancel/timeout for %s (model=%s): %s",
+                    label,
+                    claimed.invocation_id,
+                    eff_model,
+                    exc,
+                )
+
+        task.add_done_callback(_on_done)
+
+    if result is not None and result.ok and unexpected_error is None:
         raw_out: Any = result.data if result.data is not None else (result.text or "")
         db_resp, _, _ = _serialize_response_payload(raw_out)
         journal_resp = (
@@ -1562,8 +1582,100 @@ async def finalize_claimed_completion_journal(
             first_occ = call_records[0].get("occurred_at")
             if first_occ is not None:
                 extra_done_kwargs["occurred_at"] = first_occ
-        try:
-            await complete_journal_done(
+
+        async def _mark_post_success_indeterminate(
+            err: BaseException | None,
+            *,
+            bounded_cancel: bool,
+        ) -> tuple[str, str]:
+            if isinstance(err, asyncio.CancelledError):
+                ind_err_kind = "cancelled"
+                ind_err_text = "CancelledError"
+            elif isinstance(err, TimeoutError) and bounded_cancel:
+                ind_err_kind = "cancelled"
+                ind_err_text = "CancelledError (done writeback timed out)"
+            elif isinstance(err, Exception):
+                ind_err_kind = "post_call_error"
+                ind_err_text = sanitize_error_text(err, max_len=240)
+            else:
+                ind_err_kind = "cancelled" if bounded_cancel else "post_call_error"
+                ind_err_text = "CancelledError" if bounded_cancel else "post_call_error"
+
+            post_err_kwargs: dict[str, Any] = {}
+            if merged_prior or claimed.attempt > 1:
+                post_err_kwargs["attempt_usage"] = usage_dict
+            if eff_done_unknown > 0:
+                post_err_kwargs["unknown_usage_calls"] = eff_done_unknown
+                post_err_kwargs["usage_known"] = False
+            if call_records:
+                post_err_kwargs["call_records"] = call_records
+                first_occ = call_records[0].get("occurred_at")
+                if first_occ is not None:
+                    post_err_kwargs["occurred_at"] = first_occ
+
+            fail_obs = [False]
+            fail_task = asyncio.create_task(
+                complete_journal_failed(
+                    claimed.invocation_id,
+                    attempt=claimed.attempt,
+                    error_kind=ind_err_kind,
+                    error_text=ind_err_text,
+                    state="indeterminate",
+                    usage=journal_usage,
+                    cash_usd=cash_dec,
+                    notional_usd=notional_dec,
+                    model_key=eff_model,
+                    provider=eff_provider,
+                    billing_type=eff_billing,
+                    **post_err_kwargs,
+                )
+            )
+            _attach_unobserved_exc_logger(
+                fail_task, fail_obs, "complete_journal_failed(indeterminate)"
+            )
+            try:
+                if bounded_cancel:
+                    await asyncio.wait_for(
+                        asyncio.shield(fail_task),
+                        timeout=_CANCEL_SETTLE_TIMEOUT_S,
+                    )
+                else:
+                    await asyncio.shield(fail_task)
+            except asyncio.CancelledError:
+                if not bounded_cancel:
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(fail_task),
+                            timeout=_CANCEL_SETTLE_TIMEOUT_S,
+                        )
+                    except BaseException as fail_retry_exc:
+                        if isinstance(fail_retry_exc, Exception) and not isinstance(
+                            fail_retry_exc, TimeoutError
+                        ):
+                            fail_obs[0] = True
+                        logger.error(
+                            "[DaltonComplete] complete_journal_failed(indeterminate) failed during cancel cleanup for %s: %s",
+                            claimed.invocation_id,
+                            fail_retry_exc,
+                        )
+                    raise
+                logger.error(
+                    "[DaltonComplete] complete_journal_failed(indeterminate) interrupted during cancel cleanup for %s",
+                    claimed.invocation_id,
+                )
+            except Exception as fail_exc:
+                if not (bounded_cancel and isinstance(fail_exc, TimeoutError)):
+                    fail_obs[0] = True
+                logger.error(
+                    "[DaltonComplete] complete_journal_failed after done error failed for %s: %s",
+                    claimed.invocation_id,
+                    fail_exc,
+                )
+            return ind_err_kind, ind_err_text
+
+        done_obs = [False]
+        done_task = asyncio.create_task(
+            complete_journal_done(
                 claimed.invocation_id,
                 attempt=claimed.attempt,
                 response=journal_resp,
@@ -1575,41 +1687,57 @@ async def finalize_claimed_completion_journal(
                 billing_type=eff_billing,
                 **extra_done_kwargs,
             )
+        )
+        _attach_unobserved_exc_logger(done_task, done_obs, "complete_journal_done")
+        try:
+            if cancelled:
+                await asyncio.wait_for(
+                    asyncio.shield(done_task),
+                    timeout=_CANCEL_SETTLE_TIMEOUT_S,
+                )
+            else:
+                await asyncio.shield(done_task)
             return result
+        except asyncio.CancelledError as cancel_exc:
+            settled_done = False
+            unconfirmed_err: BaseException | None = cancel_exc
+            if not cancelled:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(done_task),
+                        timeout=_CANCEL_SETTLE_TIMEOUT_S,
+                    )
+                    settled_done = True
+                except BaseException as retry_exc:
+                    unconfirmed_err = retry_exc
+                    if isinstance(retry_exc, Exception) and not isinstance(
+                        retry_exc, TimeoutError
+                    ):
+                        done_obs[0] = True
+            if not settled_done:
+                logger.error(
+                    "[DaltonComplete] complete_journal_done unconfirmed under cancellation for %s (model=%s): %s",
+                    claimed.invocation_id,
+                    eff_model,
+                    unconfirmed_err,
+                )
+                await _mark_post_success_indeterminate(
+                    unconfirmed_err, bounded_cancel=True
+                )
+            raise
         except Exception as journal_exc:
+            is_cancel_timeout = cancelled and isinstance(journal_exc, TimeoutError)
+            if not is_cancel_timeout:
+                done_obs[0] = True
             logger.error(
                 "[DaltonComplete] complete_journal_done failed for %s (model=%s): %s",
                 claimed.invocation_id,
                 eff_model,
                 journal_exc,
             )
-            try:
-                post_err_kwargs: dict[str, Any] = {}
-                if call_records:
-                    post_err_kwargs["call_records"] = call_records
-                    first_occ = call_records[0].get("occurred_at")
-                    if first_occ is not None:
-                        post_err_kwargs["occurred_at"] = first_occ
-                await complete_journal_failed(
-                    claimed.invocation_id,
-                    attempt=claimed.attempt,
-                    error_kind="post_call_error",
-                    error_text=sanitize_error_text(journal_exc, max_len=240),
-                    state="indeterminate",
-                    usage=journal_usage,
-                    cash_usd=cash_dec,
-                    notional_usd=notional_dec,
-                    model_key=eff_model,
-                    provider=eff_provider,
-                    billing_type=eff_billing,
-                    **post_err_kwargs,
-                )
-            except Exception as fail_exc:
-                logger.error(
-                    "[DaltonComplete] complete_journal_failed after done error failed for %s: %s",
-                    claimed.invocation_id,
-                    fail_exc,
-                )
+            ind_err_kind, ind_err_text = await _mark_post_success_indeterminate(
+                journal_exc, bounded_cancel=cancelled
+            )
             return DaltonCompleteResult(
                 ok=False,
                 status="indeterminate",
@@ -1621,16 +1749,25 @@ async def finalize_claimed_completion_journal(
                 notional_usd=float(notional_dec),
                 invocation_id=claimed.invocation_id,
                 attempt=claimed.attempt,
-                error_kind="post_call_error",
-                error=sanitize_error_text(journal_exc, max_len=240),
+                error_kind=ind_err_kind,
+                error=ind_err_text,
             )
 
+    post_success = result is not None and result.ok
     if cancelled:
-        target_state = "indeterminate" if (provider_call_entered or force_indeterminate) else "failed"
+        target_state = (
+            "indeterminate"
+            if (provider_call_entered or force_indeterminate or post_success)
+            else "failed"
+        )
         err_kind = "cancelled"
         err_text = "CancelledError"
     elif unexpected_error is not None:
-        target_state = "indeterminate" if (provider_call_entered or force_indeterminate) else "failed"
+        target_state = (
+            "indeterminate"
+            if (provider_call_entered or force_indeterminate or post_success)
+            else "failed"
+        )
         err_kind = type(unexpected_error).__name__
         err_text = sanitize_error_text(unexpected_error, max_len=240)
     elif result is not None:
@@ -1678,8 +1815,9 @@ async def finalize_claimed_completion_journal(
         first_occ = call_records[0].get("occurred_at")
         if first_occ is not None:
             extra_fail_kwargs["occurred_at"] = first_occ
-    try:
-        coro = complete_journal_failed(
+    fail_obs = [False]
+    fail_task = asyncio.create_task(
+        complete_journal_failed(
             claimed.invocation_id,
             attempt=claimed.attempt,
             error_kind=err_kind,
@@ -1693,11 +1831,39 @@ async def finalize_claimed_completion_journal(
             billing_type=eff_billing,
             **extra_fail_kwargs,
         )
+    )
+    _attach_unobserved_exc_logger(fail_task, fail_obs, "complete_journal_failed")
+    try:
         if cancelled:
-            await asyncio.wait_for(coro, timeout=_CANCEL_SETTLE_TIMEOUT_S)
+            await asyncio.wait_for(
+                asyncio.shield(fail_task),
+                timeout=_CANCEL_SETTLE_TIMEOUT_S,
+            )
         else:
-            await coro
+            await asyncio.shield(fail_task)
+    except asyncio.CancelledError:
+        if not cancelled:
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(fail_task),
+                    timeout=_CANCEL_SETTLE_TIMEOUT_S,
+                )
+            except BaseException as cancel_fail_exc:
+                if isinstance(cancel_fail_exc, Exception) and not isinstance(
+                    cancel_fail_exc, TimeoutError
+                ):
+                    fail_obs[0] = True
+                logger.error(
+                    "[DaltonComplete] complete_journal_failed failed during cancel cleanup for %s (model=%s, %s): %s",
+                    claimed.invocation_id,
+                    eff_model,
+                    err_kind,
+                    cancel_fail_exc,
+                )
+        raise
     except Exception as journal_exc:
+        if not (cancelled and isinstance(journal_exc, TimeoutError)):
+            fail_obs[0] = True
         logger.error(
             "[DaltonComplete] complete_journal_failed failed for %s (model=%s, %s): %s",
             claimed.invocation_id,
