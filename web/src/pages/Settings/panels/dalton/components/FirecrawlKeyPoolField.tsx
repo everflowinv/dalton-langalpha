@@ -602,7 +602,7 @@ export function FirecrawlKeyPoolField({
                 key={row.rowId}
                 className={`space-y-1.5 rounded-md border p-2.5 ${
                   isPendingConfirm
-                    ? 'border-[var(--color-accent-warning)]/60 bg-[var(--color-accent-warning)]/5'
+                    ? 'border-[var(--color-warning)]/60 bg-[var(--color-warning)]/5'
                     : 'border-[var(--color-border-muted)] bg-[var(--color-bg-elevated)]/40'
                 }`}
                 data-testid={`firecrawl-slot-row-${displaySlot}`}
@@ -694,7 +694,7 @@ export function FirecrawlKeyPoolField({
                         disabled={busy || isSlotProbing}
                         onClick={() => handleRemoveSlot(row.rowId)}
                         data-testid={`firecrawl-confirm-delete-slot-${displaySlot}`}
-                        className="h-8 px-2.5 text-xs text-[var(--color-accent-danger)]"
+                        className="h-8 px-2.5 text-xs text-[var(--color-loss)]"
                       >
                         {t('settings:dalton.deploymentCredentials.firecrawlConfirmDeleteSlot')}
                       </Button>
