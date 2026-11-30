@@ -426,20 +426,59 @@ def test_blocks_documented_forbidden_container_nesting() -> None:
     }
     errors = validate_feishu_cards([card])
     paths = {(e.path, e.tag, e.issue) for e in errors}
-    assert ("body.elements[0].columns[0].elements[0]", "table", "disallowed_child") in paths
-    assert ("body.elements[0].columns[0].elements[1]", "form", "disallowed_child") in paths
-    assert ("body.elements[1].elements[0]", "table", "disallowed_child") in paths
-    assert ("body.elements[1].elements[1]", "form", "disallowed_child") in paths
-    assert ("body.elements[1].elements[2]", "collapsible_panel", "disallowed_child") in paths
-    assert ("body.elements[2].elements[0]", "table", "disallowed_child") in paths
-    assert ("body.elements[2].elements[1]", "form", "disallowed_child") in paths
-    assert ("body.elements[2].elements[2]", "collapsible_panel", "disallowed_child") in paths
-    assert ("body.elements[2].elements[3]", "interactive_container", "disallowed_child") in paths
-    assert ("body.elements[3].elements[0]", "table", "disallowed_child") in paths
-    assert ("body.elements[3].elements[1]", "form", "disallowed_child") in paths
-    assert ("body.elements[3].elements[2]", "collapsible_panel", "disallowed_child") in paths
-    assert ("body.elements[3].elements[3]", "interactive_container", "disallowed_child") in paths
-    assert len(errors) == 13
+    assert paths == {
+        ("body.elements[0].columns[0].elements[0]", "table", "disallowed_child"),
+        ("body.elements[0].columns[0].elements[1]", "form", "disallowed_child"),
+        ("body.elements[1].elements[0]", "table", "disallowed_child"),
+        ("body.elements[1].elements[1]", "form", "disallowed_child"),
+        ("body.elements[2].elements[0]", "table", "disallowed_child"),
+        ("body.elements[2].elements[1]", "form", "disallowed_child"),
+        ("body.elements[3].elements[0]", "table", "disallowed_child"),
+        ("body.elements[3].elements[1]", "form", "disallowed_child"),
+    }
+
+
+def test_allows_interactive_container_and_panel_nesting_outside_table_and_form() -> None:
+    card = {
+        "schema": "2.0",
+        "body": {
+            "elements": [
+                {
+                    "tag": "interactive_container",
+                    "elements": [
+                        {
+                            "tag": "interactive_container",
+                            "elements": [{"tag": "markdown", "content": "nested ic"}],
+                        },
+                        {
+                            "tag": "collapsible_panel",
+                            "elements": [
+                                {
+                                    "tag": "collapsible_panel",
+                                    "elements": [{"tag": "markdown", "content": "nested panel"}],
+                                }
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "tag": "form",
+                    "name": "outer_form",
+                    "elements": [
+                        {
+                            "tag": "interactive_container",
+                            "elements": [{"tag": "markdown", "content": "ic in form"}],
+                        },
+                        {
+                            "tag": "collapsible_panel",
+                            "elements": [{"tag": "markdown", "content": "panel in form"}],
+                        },
+                    ],
+                },
+            ]
+        },
+    }
+    assert validate_feishu_cards([card]) == []
 
 
 def test_enforces_card_byte_size_and_gateway_aligned_element_count_ceilings() -> None:
@@ -541,12 +580,29 @@ def test_parse_feishu_rejection_error_handles_gateway_receipt_partial_and_surrog
     raw_unknown = "upstream card renderer returned unexpected 500 error"
     assert format_feishu_rejection_reason(raw_unknown) == f"飞书返回: {raw_unknown}"
 
-    # Lone Unicode surrogate inside JSON payload does not crash SHA-256 / UTF-8 encoding
-    surrogate_json = '{"feishu_code": 200621, "feishu_msg": "bad path: ROOT -> \\ud800"}'
+    # Explicit feishu_code tag in text wins even when another code appears earlier in the body
+    body_with_other_digits = (
+        "Feishu send failed (feishu_code=200621): "
+        "upstream code=230099 while parsing 200621, "
+        "property: content, path: ROOT -> body -> elements -> [8](tag: hr)"
+    )
+    assert parse_feishu_rejection_error(body_with_other_digits).feishu_code == "200621"
+    assert (
+        format_feishu_rejection_reason(body_with_other_digits)
+        == "飞书错误码=200621, 路径=body.elements[8](tag=hr), 属性=content"
+    )
+
+    digits_before_tag = "upstream code=230099 failed (feishu_code=200621)"
+    assert parse_feishu_rejection_error(digits_before_tag).feishu_code == "200621"
+
+    # Lone Unicode surrogate, escaped NUL (\u0000), and deeply nested JSON (RecursionError)
+    # never crash alert creation or emit NUL bytes into jsonb payloads.
+    surrogate_json = '{"feishu_code": 200621, "feishu_msg": "bad\\u0000path: ROOT -> \\ud800"}'
+    deep_json = ("{" * 2000) + ("}" * 2000)
     alert = reports.build_failure_alert_payload(
         report_payload={
             "profile": "spcx-tracker",
-            "report_run_id": "spcx-surrogate",
+            "report_run_id": "spcx-malformed",
             "content_sha256": "deadbeef",
             "owner_user_id": "user-1",
             "automation_id": "22222222-2222-4222-8222-222222222222",
@@ -555,16 +611,52 @@ def test_parse_feishu_rejection_error_handles_gateway_receipt_partial_and_surrog
         terminal_rows=[
             {
                 "channel": "feishu",
-                "target": "feishu:chat:oc_spcx",
+                "target": "feishu:chat:oc_a",
                 "error_code": "unavailable",
                 "attempt_count": 3,
                 "error_message": surrogate_json,
-            }
+            },
+            {
+                "channel": "feishu",
+                "target": "feishu:chat:oc_b",
+                "error_code": "unavailable",
+                "attempt_count": 3,
+                "error_message": deep_json,
+            },
         ],
         failure_targets=["discord:user:424242424242424242"],
     )
     assert "飞书错误码=200621" in alert["failure_text"]
+    assert "飞书返回:" in alert["failure_text"]
+    assert "\x00" not in alert["failure_text"]
     assert alert["failure_text"].encode("utf-8")
+
+
+def test_parse_error_exception_degrades_to_raw_text_without_blocking_alert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("unexpected parser crash")
+
+    monkeypatch.setattr(cv, "parse_feishu_rejection_error", _boom)
+    assert (
+        format_feishu_rejection_reason("raw feishu\x00error")
+        == "飞书返回: raw feishuerror"
+    )
+    text = reports.failure_alert_text(
+        profile="spcx-tracker",
+        report_run_id="spcx-crash",
+        terminal_rows=[
+            {
+                "channel": "feishu",
+                "target": "feishu:chat:oc_spcx",
+                "error_code": "unavailable",
+                "attempt_count": 3,
+                "error_message": "raw feishu error",
+            }
+        ],
+    )
+    assert "(飞书返回: raw feishu error)" in text
 
 
 def test_failure_alert_text_scopes_feishu_parsing_to_feishu_channel_only() -> None:

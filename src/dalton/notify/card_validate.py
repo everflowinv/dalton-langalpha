@@ -71,20 +71,13 @@ BODY_ALLOWED_CHILD_TAGS = frozenset(
 )
 
 # Documented Feishu Card JSON 2.0 container nesting prohibitions:
-# - column: cannot nest table or form
-# - collapsible_panel: cannot nest table, form, or collapsible_panel
-# - interactive_container: cannot nest table, form, interactive_container, or collapsible_panel
-# - form: cannot nest table, form, collapsible_panel, or interactive_container
-_COLUMN_FORBIDDEN_CHILD_TAGS = frozenset({"table", "form"})
-_COLLAPSIBLE_PANEL_FORBIDDEN_CHILD_TAGS = frozenset(
-    {"table", "form", "collapsible_panel"}
-)
-_INTERACTIVE_CONTAINER_FORBIDDEN_CHILD_TAGS = frozenset(
-    {"table", "form", "interactive_container", "collapsible_panel"}
-)
-_FORM_FORBIDDEN_CHILD_TAGS = frozenset(
-    {"table", "form", "collapsible_panel", "interactive_container"}
-)
+# column / collapsible_panel / interactive_container / form only forbid nesting
+# table and form (all other body components are permitted).
+_CONTAINER_FORBIDDEN_CHILD_TAGS = frozenset({"table", "form"})
+_COLUMN_FORBIDDEN_CHILD_TAGS = _CONTAINER_FORBIDDEN_CHILD_TAGS
+_COLLAPSIBLE_PANEL_FORBIDDEN_CHILD_TAGS = _CONTAINER_FORBIDDEN_CHILD_TAGS
+_INTERACTIVE_CONTAINER_FORBIDDEN_CHILD_TAGS = _CONTAINER_FORBIDDEN_CHILD_TAGS
+_FORM_FORBIDDEN_CHILD_TAGS = _CONTAINER_FORBIDDEN_CHILD_TAGS
 
 COLUMN_ALLOWED_CHILD_TAGS = BODY_ALLOWED_CHILD_TAGS - _COLUMN_FORBIDDEN_CHILD_TAGS
 COLLAPSIBLE_PANEL_ALLOWED_CHILD_TAGS = (
@@ -1047,8 +1040,12 @@ def format_validation_errors_summary(errors: Sequence[CardValidationError]) -> s
 # Feishu rejection error parser & structured diagnostic logger
 # ---------------------------------------------------------------------------
 
+_FEISHU_EXPLICIT_CODE_RE = re.compile(
+    r"\bfeishu[_\s-]?code[\"']?\s*[:=]\s*[\"']?(\d{5,9})[\"']?",
+    re.IGNORECASE,
+)
 _FEISHU_CODE_LABELED_RE = re.compile(
-    r"(?:feishu[_\s-]?code|err[_\s-]?code|error[_\s-]?code|code)[\"']?\s*[:=]\s*[\"']?(\d{5,9})[\"']?",
+    r"(?:err[_\s-]?code|error[_\s-]?code|code)[\"']?\s*[:=]\s*[\"']?(\d{5,9})[\"']?",
     re.IGNORECASE,
 )
 _FEISHU_CODE_BRACKET_RE = re.compile(r"\[(\d{6,9})\]")
@@ -1084,8 +1081,13 @@ def sanitize_rejection_error_text(
     raw: Any,
     max_chars: int = MAX_RAW_REJECTION_CHARS,
 ) -> str:
-    """Return UTF-8-safe, single-line, length-capped error text (strips lone surrogates)."""
-    safe_utf8 = str(raw or "").encode("utf-8", errors="replace").decode("utf-8")
+    """Return UTF-8/JSONB-safe, single-line, length-capped error text (strips NUL and lone surrogates)."""
+    safe_utf8 = (
+        str(raw or "")
+        .replace("\x00", "")
+        .encode("utf-8", errors="replace")
+        .decode("utf-8")
+    )
     compact = re.sub(r"\s+", " ", safe_utf8).strip()
     if len(compact) <= max_chars:
         return compact
@@ -1135,74 +1137,90 @@ def parse_feishu_rejection_error(
 ) -> FeishuRejectionDetail:
     """Extract Feishu error code, element path, tag, and property from error text.
 
-    An explicit ``feishu_code`` (e.g. forwarded in gateway receipt) takes
-    precedence over codes parsed from the error text.
+    An explicit ``feishu_code`` argument or labeled ``feishu_code=...`` tag
+    always takes precedence over other numbers in the text. Never raises: any
+    unexpected parse error degrades to the sanitized raw message.
     """
     explicit_code = _clean_optional_code(feishu_code)
+    cleaned_raw = sanitize_rejection_error_text(error_message)
     raw_full = str(error_message or "").strip()
-    cleaned_raw = sanitize_rejection_error_text(raw_full)
     if not raw_full:
         return FeishuRejectionDetail(feishu_code=explicit_code, raw_message="")
 
-    resolved_code: str | None = explicit_code
-    search_text = raw_full
+    try:
+        resolved_code: str | None = explicit_code
+        search_text = raw_full
 
-    # Handle JSON-encoded error payloads from formatFeishuApiError
-    if raw_full.startswith("{") and raw_full.endswith("}"):
-        try:
-            parsed_json = json.loads(raw_full)
-        except ValueError:
-            parsed_json = None
-        if isinstance(parsed_json, Mapping):
-            if resolved_code is None:
-                raw_code = parsed_json.get("feishu_code") or parsed_json.get("code")
-                if isinstance(raw_code, int) and raw_code > 0:
-                    resolved_code = str(raw_code)
-                elif isinstance(raw_code, str) and raw_code.strip().isdigit():
-                    resolved_code = raw_code.strip()
-            msg_parts = [
-                sanitize_rejection_error_text(parsed_json.get(k), max_chars=500)
-                for k in ("feishu_msg", "message", "msg")
-                if str(parsed_json.get(k) or "").strip()
-            ]
-            if msg_parts:
-                search_text = " ".join(msg_parts)
+        # Handle JSON-encoded error payloads from formatFeishuApiError
+        if raw_full.startswith("{") and raw_full.endswith("}"):
+            try:
+                parsed_json = json.loads(raw_full)
+            except (ValueError, RecursionError, TypeError):
+                parsed_json = None
+            if isinstance(parsed_json, Mapping):
+                if resolved_code is None:
+                    raw_code = parsed_json.get("feishu_code") or parsed_json.get("code")
+                    if isinstance(raw_code, int) and not isinstance(raw_code, bool) and raw_code > 0:
+                        resolved_code = str(raw_code)
+                    elif isinstance(raw_code, str) and raw_code.strip().isdigit():
+                        resolved_code = raw_code.strip()
+                msg_parts = [
+                    sanitize_rejection_error_text(parsed_json.get(k), max_chars=500)
+                    for k in ("feishu_msg", "message", "msg")
+                    if str(parsed_json.get(k) or "").strip()
+                ]
+                if msg_parts:
+                    search_text = " ".join(msg_parts)
 
-    search_text = search_text.encode("utf-8", errors="replace").decode("utf-8")
-
-    if resolved_code is None:
-        m = (
-            _FEISHU_CODE_LABELED_RE.search(search_text)
-            or _FEISHU_CODE_BRACKET_RE.search(search_text)
-            or _FEISHU_KNOWN_NUMERIC_CODE_RE.search(search_text)
+        search_text = (
+            search_text.replace("\x00", "")
+            .encode("utf-8", errors="replace")
+            .decode("utf-8")
         )
-        if m:
-            resolved_code = m.group(1)
 
-    prop_match = _FEISHU_PROPERTY_RE.search(search_text)
-    property_name = prop_match.group(1).strip() if prop_match else None
+        if resolved_code is None:
+            m = (
+                _FEISHU_EXPLICIT_CODE_RE.search(search_text)
+                or _FEISHU_CODE_LABELED_RE.search(search_text)
+                or _FEISHU_CODE_BRACKET_RE.search(search_text)
+                or _FEISHU_KNOWN_NUMERIC_CODE_RE.search(search_text)
+            )
+            if m:
+                resolved_code = m.group(1)
 
-    element_path: str | None = None
-    tag: str | None = None
-    path_match = _FEISHU_PATH_RE.search(search_text)
-    if path_match:
-        raw_path_segment = path_match.group(1)
-        # Trim trailing sibling fields if any follow on the same line
-        raw_path_segment = re.split(
-            r",\s*(?:property|field|code|feishu_code|msg|error)\s*[:=]",
-            raw_path_segment,
-            maxsplit=1,
-            flags=re.IGNORECASE,
-        )[0]
-        element_path, tag = _normalize_feishu_error_path(raw_path_segment)
+        prop_match = _FEISHU_PROPERTY_RE.search(search_text)
+        property_name = (
+            sanitize_rejection_error_text(prop_match.group(1), max_chars=128)
+            if prop_match
+            else None
+        ) or None
 
-    return FeishuRejectionDetail(
-        feishu_code=resolved_code,
-        element_path=element_path,
-        tag=tag,
-        property_name=property_name,
-        raw_message=cleaned_raw,
-    )
+        element_path: str | None = None
+        tag: str | None = None
+        path_match = _FEISHU_PATH_RE.search(search_text)
+        if path_match:
+            raw_path_segment = path_match.group(1)
+            # Trim trailing sibling fields if any follow on the same line
+            raw_path_segment = re.split(
+                r",\s*(?:property|field|code|feishu_code|msg|error)\s*[:=]",
+                raw_path_segment,
+                maxsplit=1,
+                flags=re.IGNORECASE,
+            )[0]
+            element_path, tag = _normalize_feishu_error_path(raw_path_segment)
+
+        return FeishuRejectionDetail(
+            feishu_code=resolved_code,
+            element_path=element_path,
+            tag=tag,
+            property_name=property_name,
+            raw_message=cleaned_raw,
+        )
+    except Exception:
+        return FeishuRejectionDetail(
+            feishu_code=explicit_code,
+            raw_message=cleaned_raw,
+        )
 
 
 def format_feishu_rejection_reason(
@@ -1210,30 +1228,34 @@ def format_feishu_rejection_reason(
     *,
     feishu_code: str | int | None = None,
 ) -> str:
-    """Format parsed Feishu rejection details for failure alerts; preserve raw text when partial or unparsed."""
-    detail = parse_feishu_rejection_error(error_message, feishu_code=feishu_code)
-    if not detail.raw_message and not detail.feishu_code:
-        return ""
+    """Format parsed Feishu rejection details for failure alerts; never raises."""
+    try:
+        detail = parse_feishu_rejection_error(error_message, feishu_code=feishu_code)
+        if not detail.raw_message and not detail.feishu_code:
+            return ""
 
-    parts: list[str] = []
-    if detail.feishu_code:
-        parts.append(f"飞书错误码={detail.feishu_code}")
-    if detail.element_path:
-        path_part = f"路径={detail.element_path}"
-        if detail.tag:
-            path_part += f"(tag={detail.tag})"
-        parts.append(path_part)
-    if detail.property_name:
-        parts.append(f"属性={detail.property_name}")
+        parts: list[str] = []
+        if detail.feishu_code:
+            parts.append(f"飞书错误码={detail.feishu_code}")
+        if detail.element_path:
+            path_part = f"路径={detail.element_path}"
+            if detail.tag:
+                path_part += f"(tag={detail.tag})"
+            parts.append(path_part)
+        if detail.property_name:
+            parts.append(f"属性={detail.property_name}")
 
-    if not parts:
-        return f"飞书返回: {detail.raw_message}"
-    complete_parse = bool(
-        detail.feishu_code and detail.element_path and detail.property_name
-    )
-    if not complete_parse and detail.raw_message:
-        parts.append(f"原文={detail.raw_message}")
-    return ", ".join(parts)
+        if not parts:
+            return f"飞书返回: {detail.raw_message}"
+        complete_parse = bool(
+            detail.feishu_code and detail.element_path and detail.property_name
+        )
+        if not complete_parse and detail.raw_message:
+            parts.append(f"原文={detail.raw_message}")
+        return ", ".join(parts)
+    except Exception:
+        fallback = sanitize_rejection_error_text(error_message)
+        return f"飞书返回: {fallback}" if fallback else ""
 
 
 def log_feishu_card_rejection(

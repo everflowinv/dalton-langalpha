@@ -453,8 +453,7 @@ export function classifyFeishuDeliveryError(
 
   const detailMsg = meta.feishuMsg || meta.message || defaultPrefix;
   const codeTag =
-    platformErrorCode !== undefined &&
-    !detailMsg.includes(String(platformErrorCode))
+    platformErrorCode !== undefined
       ? ` (feishu_code=${platformErrorCode})`
       : "";
   const formattedMsg = `${defaultPrefix}${codeTag}: ${detailMsg}`;

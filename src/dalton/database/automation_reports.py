@@ -476,17 +476,23 @@ def failure_alert_text(
         line = f"- {target}: {code} attempt {attempt}"
         raw_error_message = str(row.get("error_message") or "").strip()
         explicit_feishu_code = row.get("feishu_code") or row.get("platform_error_code")
+        reason = ""
         if channel == "feishu" and (raw_error_message or explicit_feishu_code):
-            reason = format_feishu_rejection_reason(
-                raw_error_message,
-                feishu_code=explicit_feishu_code,
-            )
-            if reason:
-                line = f"{line} ({reason})"
+            try:
+                reason = format_feishu_rejection_reason(
+                    raw_error_message,
+                    feishu_code=explicit_feishu_code,
+                )
+            except Exception:
+                fallback = sanitize_rejection_error_text(raw_error_message)
+                reason = f"飞书返回: {fallback}" if fallback else ""
         elif raw_error_message:
-            reason = sanitize_rejection_error_text(raw_error_message)
-            if reason:
-                line = f"{line} ({reason})"
+            try:
+                reason = sanitize_rejection_error_text(raw_error_message)
+            except Exception:
+                reason = ""
+        if reason:
+            line = f"{line} ({reason})"
         lines.append(line)
     return "\n".join(lines)
 
