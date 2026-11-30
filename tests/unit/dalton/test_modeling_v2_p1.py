@@ -3204,6 +3204,35 @@ async def test_p1_r3_deleted_inference_rules_and_bridge_contract(
     assert "start" in captured_reqs[0][1]["params"]["arguments"] and "end" in captured_reqs[0][1]["params"]["arguments"]
     assert sec_calls == ["PDD"]
 
+    # Pre-cutover b3b_steady matches baseline e47e1f770 field-for-field for BOTH CN/HK and non-CN/HK
+    from src.dalton import data_map as dalton_data_map
+
+    captured_reqs.clear()
+    sec_calls.clear()
+    monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "false")
+    monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "full")
+    monkeypatch.setattr(
+        dalton_data_map,
+        "resolve_researchdata_endpoint_and_token",
+        create_autospec(
+            dalton_data_map.resolve_researchdata_endpoint_and_token,
+            return_value=("http://127.0.0.1:8960/mcp", "br-tok", set()),
+        ),
+    )
+    await mat._fetch_default_research_host_facts("00700.HK")
+    await mat._fetch_default_research_host_facts("PDD")
+    assert sec_calls == []
+    assert len(captured_reqs) == 2
+    assert captured_reqs[0][0] == "http://127.0.0.1:8960/mcp"
+    assert captured_reqs[0][1]["params"]["name"] == "finance"
+    assert captured_reqs[0][1]["params"]["arguments"]["route"] == "cn-hk"
+    assert captured_reqs[0][1]["params"]["arguments"]["operation"] == "filings"
+    assert captured_reqs[1][0] == "http://127.0.0.1:8960/mcp"
+    assert captured_reqs[1][1]["params"] == {
+        "name": "finance",
+        "arguments": {"route": "sec", "operation": "financials", "ticker": "PDD"},
+    }
+
 
 def test_p1_r3_report_revision_direct_historical_comparison_and_cumulative_columns(
     tmp_path: Path,

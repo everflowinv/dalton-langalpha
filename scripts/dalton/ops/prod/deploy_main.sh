@@ -15,10 +15,11 @@
 #             TARGET heads; otherwise take a fresh backup.
 # --recreate: recreate backend/crawler containers with explicit Compose files after config check.
 # --bridge:   update com.dalton.research-host (:8951: -B --self-test, pin Guidepoint owner, drain,
-#             kickstart + new-PID check, :8951/healthz matching pinned owner) then
-#             com.dalton.researchdata-bridge (:8960: -B --self-test, kickstart, :8960/healthz
-#             ok:true & server_version!=unknown, 35s/req, 120s budget), then re-check backend
-#             idle before backend restart/health.
+#             kickstart + new-PID check, :8951/healthz matching pinned owner), then
+#             com.dalton.alphaengine-mcp (:8950: kickstart + read-only /mcp tools/list check when
+#             loaded in launchd), then com.dalton.researchdata-bridge (:8960: -B --self-test,
+#             kickstart, :8960/healthz ok:true & server_version!=unknown, 35s/req, 120s budget),
+#             then re-check backend idle before backend restart/health.
 # --gateway:  build integrations/dalton-channel-gateway/ inside .deploy-releases/<id>/
 #             before backend restart, atomically switch .deploy-current (symlinking dist
 #             and node_modules), verify import, kickstart com.dalton.channel-gateway,
@@ -47,6 +48,9 @@ BRIDGE_PORT="${DALTON_BRIDGE_PORT:-8960}"
 BRIDGE_WAIT_TIMEOUT="${DALTON_BRIDGE_WAIT_TIMEOUT:-120}"
 BRIDGE_HEALTH_REQUEST_TIMEOUT="${DALTON_BRIDGE_HEALTH_REQUEST_TIMEOUT:-35}"
 BRIDGE_POLL_INTERVAL="${DALTON_BRIDGE_POLL_INTERVAL:-1}"
+ALPHAENGINE_MCP_PORT="${DALTON_ALPHAENGINE_MCP_PORT:-8950}"
+ALPHAENGINE_MCP_WAIT_TIMEOUT="${DALTON_ALPHAENGINE_MCP_WAIT_TIMEOUT:-30}"
+ALPHAENGINE_MCP_POLL_INTERVAL="${DALTON_ALPHAENGINE_MCP_POLL_INTERVAL:-1}"
 RESEARCH_HOST_PORT="${DALTON_RESEARCH_HOST_PORT:-8951}"
 RESEARCH_HOST_DRAIN_TIMEOUT="${DALTON_RESEARCH_HOST_DRAIN_TIMEOUT:-30}"
 RESEARCH_HOST_DRAIN_CHECK_TIMEOUT="${DALTON_RESEARCH_HOST_DRAIN_CHECK_TIMEOUT:-10}"
@@ -108,9 +112,11 @@ Usage: deploy_main.sh [--bridge] [--research-host] [--gateway] [--recreate] [--e
   --recreate                Recreate backend/crawler containers using explicit Compose files after config check.
   --bridge                  Update com.dalton.research-host (pin expected Guidepoint ownership + drain + kickstart
                             with confirmed new-PID check + /healthz matching pinned owner/lock/standby for both
-                            research_host_8951 and legacy_proxy_8943) and com.dalton.researchdata-bridge (kickstart
-                            + /healthz with 35s/req, 120s total budget requiring ok:true and initialized server_version),
-                            then re-check backend idle before touching backend.
+                            research_host_8951 and legacy_proxy_8943), com.dalton.alphaengine-mcp (:8950, when
+                            loaded in launchd: kickstart + read-only /mcp tools/list check), and
+                            com.dalton.researchdata-bridge (kickstart + /healthz with 35s/req, 120s total budget
+                            requiring ok:true and initialized server_version), then re-check backend idle before
+                            touching backend.
   --research-host           Update com.dalton.research-host (self-test, pin expected Guidepoint ownership, drain,
                             kickstart with confirmed new-PID check, /healthz, then re-check backend idle before
                             touching backend).
@@ -5588,10 +5594,82 @@ wait_bridge_health() {
   return 1
 }
 
+_alphaengine_mcp_tools_list_ok() {
+  local body="${1:-}"
+  [ -n "$body" ] || return 1
+  local pybin="python3"
+  [ -x "${REPO_ROOT}/.venv/bin/python" ] && pybin="${REPO_ROOT}/.venv/bin/python"
+  "$pybin" -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict) or data.get("error"):
+    sys.exit(1)
+result = data.get("result")
+if not isinstance(result, dict):
+    sys.exit(1)
+tools = result.get("tools")
+if not isinstance(tools, list) or not tools:
+    sys.exit(1)
+sys.exit(0)
+' <<< "$body" 2>/dev/null
+}
+
+wait_alphaengine_mcp_health() {
+  local timeout="${1:-$ALPHAENGINE_MCP_WAIT_TIMEOUT}"
+  local ok=0 deadline=0 now=0 remaining=0 max_time=5 sleep_s=0 body="" rc=0
+  local payload='{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+  deadline=$(( $(date +%s) + timeout ))
+  while :; do
+    now=$(date +%s)
+    remaining=$(( deadline - now ))
+    if [ "$remaining" -le 0 ]; then
+      break
+    fi
+    max_time=5
+    if [ "$remaining" -lt "$max_time" ] 2>/dev/null; then
+      max_time="$remaining"
+    fi
+    if [ "$max_time" -lt 1 ] 2>/dev/null; then
+      max_time=1
+    fi
+    rc=0
+    body=$(curl -q -sf --max-time "$max_time" --noproxy '*' \
+      -H 'Content-Type: application/json' \
+      -H 'Accept: application/json' \
+      -X POST --data "$payload" \
+      "http://127.0.0.1:${ALPHAENGINE_MCP_PORT}/mcp" 2>/dev/null) || rc=$?
+    if [ "$rc" -eq 0 ] && _alphaengine_mcp_tools_list_ok "$body"; then
+      ok=1
+      break
+    fi
+    now=$(date +%s)
+    remaining=$(( deadline - now ))
+    if [ "$remaining" -le 0 ]; then
+      break
+    fi
+    sleep_s="${ALPHAENGINE_MCP_POLL_INTERVAL}"
+    if [ "$sleep_s" -gt 0 ] 2>/dev/null; then
+      if [ "$remaining" -lt "$sleep_s" ]; then
+        sleep_s="$remaining"
+      fi
+      sleep "$sleep_s"
+    fi
+  done
+  if [ "$ok" = "1" ]; then
+    echo "alphaengine-mcp health ok"
+    return 0
+  fi
+  echo "alphaengine-mcp health: failed (not ready within ${timeout}s)"
+  return 1
+}
+
 _format_deploy_record() {
   local cur_head="${1:-unknown}" extra="${2:-}"
   local target_ref="${TARGET:-$cur_head}"
-  local rec="部署记录: PRE_FF=${PRE_FF:-未知}, TARGET=${target_ref:-未知}, HEAD=${cur_head}, backend_touched=${BACKEND_TOUCHED}, crawler_touched=${CRAWLER_TOUCHED}, edge_touched=${EDGE_TOUCHED}, bridge_touched=${BRIDGE_TOUCHED}, research_host_touched=${RESEARCH_HOST_TOUCHED}, research_host_drained=${RESEARCH_HOST_DRAINED}, research_host_restart_initiated=${RESEARCH_HOST_RESTART_INITIATED:-0}, research_host_replaced=${RESEARCH_HOST_REPLACED:-0}, research_host_replacement_state=${RESEARCH_HOST_REPLACEMENT_STATE:-none}, research_host_restarted=${RESEARCH_HOST_RESTARTED}, image_rebuilt=${IMAGE_REBUILT}, gateway_switched=${GATEWAY_SWITCHED}"
+  local rec="部署记录: PRE_FF=${PRE_FF:-未知}, TARGET=${target_ref:-未知}, HEAD=${cur_head}, backend_touched=${BACKEND_TOUCHED}, crawler_touched=${CRAWLER_TOUCHED}, edge_touched=${EDGE_TOUCHED}, bridge_touched=${BRIDGE_TOUCHED}, research_host_touched=${RESEARCH_HOST_TOUCHED}, research_host_drained=${RESEARCH_HOST_DRAINED}, research_host_restart_initiated=${RESEARCH_HOST_RESTART_INITIATED:-0}, research_host_replaced=${RESEARCH_HOST_REPLACED:-0}, research_host_replacement_state=${RESEARCH_HOST_REPLACEMENT_STATE:-none}, research_host_restarted=${RESEARCH_HOST_RESTARTED}, image_rebuilt=${IMAGE_REBUILT}, gateway_switched=${GATEWAY_SWITCHED}, alphaengine_mcp_touched=${ALPHAENGINE_MCP_TOUCHED}"
   if [ -n "$extra" ]; then
     rec="${rec}, ${extra}"
   fi
@@ -5638,6 +5716,10 @@ _print_research_services_revert_manual_instructions() {
   elif [ "$undrain_failed" = "1" ]; then
     echo "     DALTON_REPO_ROOT=\"${REPO_ROOT}\" DALTON_DEPLOY_LIB_ONLY=1 bash -c 'source scripts/dalton/ops/prod/deploy_main.sh && undrain_research_host'"
     echo "     curl -fsS -m5 http://127.0.0.1:${RESEARCH_HOST_PORT}/healthz"
+  fi
+  if [ "$ALPHAENGINE_MCP_TOUCHED" = "1" ]; then
+    echo "     launchctl kickstart -k gui/\$(id -u)/com.dalton.alphaengine-mcp"
+    echo "     curl -fsS -m5 -H 'Content-Type: application/json' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}' http://127.0.0.1:${ALPHAENGINE_MCP_PORT}/mcp"
   fi
   if [ "$BRIDGE_TOUCHED" = "1" ] || [ "$bridge_skipped" = "1" ]; then
     echo "     launchctl kickstart -k gui/\$(id -u)/com.dalton.researchdata-bridge"
@@ -5777,6 +5859,7 @@ BACKEND_TOUCHED="${BACKEND_TOUCHED:-0}"
 CRAWLER_TOUCHED="${CRAWLER_TOUCHED:-0}"
 EDGE_TOUCHED="${EDGE_TOUCHED:-0}"
 BRIDGE_TOUCHED="${BRIDGE_TOUCHED:-0}"
+ALPHAENGINE_MCP_TOUCHED="${ALPHAENGINE_MCP_TOUCHED:-0}"
 RESEARCH_HOST_TOUCHED="${RESEARCH_HOST_TOUCHED:-0}"
 RESEARCH_HOST_DRAINED="${RESEARCH_HOST_DRAINED:-0}"
 RESEARCH_HOST_RESTARTED="${RESEARCH_HOST_RESTARTED:-0}"
@@ -6313,6 +6396,22 @@ revert_deploy() {
       fi
     fi
   fi
+  if [ "$ALPHAENGINE_MCP_TOUCHED" = "1" ]; then
+    echo "$(date '+%T') reverting alphaengine-mcp"
+    if launchctl kickstart -k "gui/$(id -u)/com.dalton.alphaengine-mcp" >/dev/null 2>&1; then
+      if wait_alphaengine_mcp_health; then
+        echo "POST-REVERT CHECK: alphaengine-mcp health OK"
+      else
+        echo "POST-REVERT CHECK: alphaengine-mcp health FAILED"
+        post_ok=0
+        failed_steps+=("alphaengine_mcp_health")
+      fi
+    else
+      echo "WARN: alphaengine-mcp revert kickstart failed"
+      post_ok=0
+      failed_steps+=("alphaengine_mcp_revert")
+    fi
+  fi
   if [ "$BRIDGE_TOUCHED" = "1" ]; then
     if [ "$uv_sync_ok" != "1" ] && _service_uses_repo_venv "bridge"; then
       echo "WARN: skipping researchdata-bridge revert restart because host .venv re-sync failed"
@@ -6471,7 +6570,7 @@ revert_deploy() {
     return 0
   else
     echo "POST-REVERT REPORT: FAILED (failed steps: ${failed_steps[*]})"
-    if [ "$RESEARCH_HOST_TOUCHED" = "1" ] || [ "$BRIDGE_TOUCHED" = "1" ] || [ "$research_host_restart_skipped" = "1" ] || [ "$bridge_restart_skipped" = "1" ] || [ "$research_host_undrain_failed" = "1" ]; then
+    if [ "$RESEARCH_HOST_TOUCHED" = "1" ] || [ "$BRIDGE_TOUCHED" = "1" ] || [ "$ALPHAENGINE_MCP_TOUCHED" = "1" ] || [ "$research_host_restart_skipped" = "1" ] || [ "$bridge_restart_skipped" = "1" ] || [ "$research_host_undrain_failed" = "1" ]; then
       _print_research_services_revert_manual_instructions "$cur_head" "${failed_steps[*]}" "$research_host_restart_skipped" "$bridge_restart_skipped" "$research_host_undrain_failed"
     else
       _format_deploy_record "$cur_head"
@@ -7873,6 +7972,7 @@ run_deploy_main() {
     CRAWLER_TOUCHED=0
     EDGE_TOUCHED=0
     BRIDGE_TOUCHED=0
+    ALPHAENGINE_MCP_TOUCHED=0
     RESEARCH_HOST_TOUCHED=0
     RESEARCH_HOST_DRAINED=0
     RESEARCH_HOST_RESTART_INITIATED=0
@@ -8154,6 +8254,7 @@ run_deploy_main() {
     CRAWLER_TOUCHED=0
     EDGE_TOUCHED=0
     BRIDGE_TOUCHED=0
+    ALPHAENGINE_MCP_TOUCHED=0
     RESEARCH_HOST_TOUCHED=0
     RESEARCH_HOST_DRAINED=0
     RESEARCH_HOST_RESTART_INITIATED=0
@@ -8676,6 +8777,23 @@ run_deploy_main() {
       fi
     fi
     if [ "$BRIDGE" = "1" ]; then
+      if _is_launchd_service_loaded "com.dalton.alphaengine-mcp"; then
+        echo "$(date '+%T') restarting alphaengine-mcp"
+        ALPHAENGINE_MCP_TOUCHED=1
+        if ! launchctl kickstart -k "gui/$(id -u)/com.dalton.alphaengine-mcp"; then
+          echo "ERROR: alphaengine-mcp kickstart failed: reverting" >&2
+          revert_deploy
+          release_deploy_lock || true
+          exit 1
+        fi
+        if ! wait_alphaengine_mcp_health; then
+          echo "ERROR: alphaengine-mcp health check failed: reverting" >&2
+          revert_deploy
+          release_deploy_lock || true
+          exit 1
+        fi
+        launchctl list | grep alphaengine-mcp || true
+      fi
       echo "$(date '+%T') restarting researchdata-bridge"
       BRIDGE_TOUCHED=1
       if ! launchctl kickstart -k "gui/$(id -u)/com.dalton.researchdata-bridge"; then

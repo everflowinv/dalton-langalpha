@@ -204,6 +204,8 @@ _BRANCH_COMPAT_FILES: frozenset[str] = frozenset(
         "plugins/dalton/skills/dalton-stock-move/scripts/cn_price_fallback.py",
         "plugins/dalton/skills/dalton-tob-industry-weekly/scripts/tob_industry_weekly.py",
         "scripts/dalton/check_bridge.sh",
+        # 仅 b3b_steady 分支使用旧桥路由（与主分支 e47e1f770 一致），第 4 批切换完成后删除
+        "src/dalton/tools/model_audit_tools.py",
     }
 )
 

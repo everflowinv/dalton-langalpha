@@ -52,12 +52,14 @@ PG_CONTAINER="${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-
 
 git rev-parse HEAD && git log -1 --oneline
 launchctl print "gui/$(id -u)/com.dalton.research-host" | grep -E 'state =|last exit code =|pid ='
+launchctl print "gui/$(id -u)/com.dalton.alphaengine-mcp" | grep -E 'state =|last exit code =|pid ='
 launchctl print "gui/$(id -u)/com.dalton.researchdata-bridge" | grep -E 'state =|last exit code =|pid ='
 curl -fsS http://127.0.0.1:8951/healthz | .venv/bin/python -c 'import json,sys; d=json.load(sys.stdin); print("rh:", d.get("ok"), "boot_id:", bool(d.get("boot_id")), "has_route_metrics:", isinstance(d.get("route_metrics"), dict))'
+curl -fsS -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' http://127.0.0.1:8950/mcp | .venv/bin/python -c 'import json,sys; d=json.load(sys.stdin); tools={t["name"]:t for t in d.get("result",{}).get("tools",[]) if isinstance(t,dict)}; props=((tools.get("auth_status") or {}).get("inputSchema") or {}).get("properties") or {}; print("ae8950_read_only:", "read_only" in props)'
 curl -fsS http://127.0.0.1:8960/healthz | .venv/bin/python -c 'import json,sys; d=json.load(sys.stdin); print("bridge:", d.get("ok"), "boot_id:", bool(d.get("boot_id")), "persisted:", d.get("forwarding_metrics_persisted"), "has_fwd_maps:", isinstance(d.get("legacy_forwarded_calls_by_route"), dict))'
 ```
 
-   - **通过条件**：当前生产仓库 `HEAD` 包含第 3b 批调用方迁移（Lane 123）、短观察采样器及 `:8960/internal/ai-finance/prepare-probe` 端点（第 1.5 节预检也会直接实调验证该端点返回 HTTP `200` 与 `transport_target == "legacy_bridge_8960"`）；两个服务均处于 `state = running` 且 `last exit code = 0`；`:8951/healthz` 与 `:8960/healthz` 均返回 `ok: True`、非空 `boot_id`、结构化计数映射与 `forwarding_metrics_persisted: True`。
+   - **通过条件**：当前生产仓库 `HEAD` 包含第 3b 批调用方迁移（Lane 123）、短观察采样器、AlphaEngine `:8950` 只读 `auth_status(read_only=true)` 及 `:8960/internal/ai-finance/prepare-probe` 端点（第 1.5 节预检会先以只读 `tools/list` 核验 `:8950` 支持 `read_only`，再实调 `:8960` 探针确认返回 HTTP `200` 与 `transport_target == "legacy_bridge_8960"`）；`com.dalton.research-host`（`:8951`）、`com.dalton.alphaengine-mcp`（`:8950`）与 `com.dalton.researchdata-bridge`（`:8960`）均处于 `state = running` 且 `last exit code = 0`；`:8950/mcp` 返回 `ae8950_read_only: True`（日常 `deploy_main.sh --bridge` 在检测到 `com.dalton.alphaengine-mcp` 已加载时会自动重启并验活；如需单独重启可执行 `launchctl kickstart -k "gui/$(id -u)/com.dalton.alphaengine-mcp"`）；`:8951/healthz` 与 `:8960/healthz` 均返回 `ok: True`、非空 `boot_id`、结构化计数映射与 `forwarding_metrics_persisted: True`。
 
 2. **确认必验周频排程在生产数据库中处于启用状态**（核对 `automations` 与 `dalton_data_task_defs` 表的启用、暂停、排程表达式、时区与工作目录）：
 
@@ -226,7 +228,16 @@ PYTHONPATH=. .venv/bin/python scripts/dalton/ops/prod/migrate_automation_instruc
 
 1. 对每条任务核对 `suspected_references`（字段名、行号、原始片段）与 `suggested_instruction` / `suggested_additional_context` 及差异对照；
 2. 需要微调措辞或参数时，直接编辑对应条目的 `target_instruction` 或 `target_additional_context`；
-3. 将确认在维护窗口写入的任务设为 `"decision": "apply"`，将保持原样的任务设为 `"decision": "skip"`，确保全部条目均已完成审阅。
+3. 将确认在维护窗口写入的任务设为 `"decision": "apply"`，将保持原样的任务设为 `"decision": "skip"`，确保全部条目均已完成审阅；
+4. 审阅编辑完成后，执行离线封签命令校验全部条目状态并刷新计划文件的规范 `plan_sha256` 摘要（用于第 1.5 节预检、第 1 步停服前校验与第 6 步登记，确保人工修改内容与摘要一致）：
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/dalton/ops/prod/migrate_automation_instructions_b4.py \
+  --seal-plan \
+  --plan-file "${PLAN_FILE}"
+```
+
+**预期输出**：退出码为 `0`，输出 JSON 摘要（含 `mode: "seal_plan"`、`schema_version`、`plan_id`、`plan_sha256`、`apply_count` 与 `skip_count`）。
 
 ### 1.4 核验双端 AlphaEngine 路径与权限、发布固定恢复目录并初始化批次指针
 
@@ -294,15 +305,31 @@ PLAN_FILE="var/dalton/cutover-snapshots/research-host/b4-automations-plan.json"
 NEW_FRONTEND_RELEASE_ID="<预构建的新前端版本目录名>"
 ```
 
-### 第 1 步：获取运维锁、刷新并校验固定恢复目录与稳态前置条件
+### 第 1 步：获取运维锁、刷新并校验固定恢复目录、核验计划摘要与稳态前置条件
 
-加载共用库获取互斥运维锁 `.ops.lock`，刷新并校验 `recovery-bin/` SHA-256 清单，并在同一把 FD 8 运维锁下强制校验 `baseline-snapshot.json` 处于 `active_batch == "b3b"`、`pending_transition == null` 且 `handoff-journal.json` 为 `completed == true`：
+加载共用库获取互斥运维锁 `.ops.lock`，刷新并校验 `recovery-bin/` SHA-256 清单，**在落闸和停服之前**读取并校验 `${PLAN_FILE}` 的 `schema_version`、`plan_id`、零 `pending` 项及规范 `plan_sha256` 摘要，并在同一把 FD 8 运维锁下强制校验 `baseline-snapshot.json` 处于 `active_batch == "b3b"`、`pending_transition == null` 且 `handoff-journal.json` 为 `completed == true`：
 
 ```bash
 source scripts/dalton/ops/prod/_research_host_handoff_lib.sh && \
   rh_acquire_ops_lock "manual_switch_b4" && \
   rh_persist_recovery_bin "$(git rev-parse HEAD)" && \
   rh_verify_recovery_manifest var/dalton/cutover-snapshots/recovery-bin --require-batch4 && \
+  eval "$(PYTHONPATH=. .venv/bin/python -c '
+import json, shlex, sys
+from scripts.dalton.ops.prod.migrate_automation_instructions_b4 import compute_plan_sha256, _validate_plan_payload
+plan = json.load(open(sys.argv[1], encoding="utf-8"))
+_validate_plan_payload(plan)
+recorded = str(plan.get("plan_sha256") or "").strip().lower()
+expected = compute_plan_sha256(plan)
+if not recorded or recorded != expected:
+    raise SystemExit(
+        f"计划文件 {sys.argv[1]} 缺少或未刷新 plan_sha256（recorded={recorded or None}, expected={expected}），"
+        "请先执行 migrate_automation_instructions_b4.py --seal-plan --plan-file 后再重试第 1 步"
+    )
+plan_id = str(plan["plan_id"])
+print(f"PLAN_ID={shlex.quote(plan_id)}")
+print(f"PLAN_SHA256={shlex.quote(recorded)}")
+' "${PLAN_FILE}")" && \
   .venv/bin/python scripts/dalton/ops/prod/preflight.py verify-switch-ready \
     --repo "$(pwd)" \
     --lock-fd 8 \
@@ -502,8 +529,21 @@ rh_require_ops_lock_held && \
 
 ```bash
 rh_require_ops_lock_held && \
-  PLAN_ID="$(.venv/bin/python -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["plan_id"])' "${PLAN_FILE}")" && \
-  PLAN_SHA256="$(.venv/bin/python -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["plan_sha256"])' "${PLAN_FILE}")" && \
+  eval "$(PYTHONPATH=. .venv/bin/python -c '
+import json, shlex, sys
+from scripts.dalton.ops.prod.migrate_automation_instructions_b4 import compute_plan_sha256, _validate_plan_payload
+plan = json.load(open(sys.argv[1], encoding="utf-8"))
+_validate_plan_payload(plan)
+recorded = str(plan.get("plan_sha256") or "").strip().lower()
+expected = compute_plan_sha256(plan)
+if not recorded or recorded != expected:
+    raise SystemExit(
+        f"计划文件 {sys.argv[1]} 的 plan_sha256 缺失或与当前内容不一致（recorded={recorded or None}, expected={expected}）"
+    )
+plan_id = str(plan["plan_id"])
+print(f"PLAN_ID={shlex.quote(plan_id)}")
+print(f"PLAN_SHA256={shlex.quote(recorded)}")
+' "${PLAN_FILE}")" && \
   ARCHIVE_FILE="var/dalton/cutover-snapshots/research-host/automation-instructions-b4-archive-${PLAN_ID}.json" && \
   RECEIPT_FILE="var/dalton/cutover-snapshots/research-host/automation-instructions-b4-receipt-${PLAN_ID}.json" && \
   .venv/bin/python scripts/dalton/ops/prod/preflight.py journal-set \

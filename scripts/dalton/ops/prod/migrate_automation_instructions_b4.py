@@ -1676,7 +1676,7 @@ def plan_migration_from_rows(
             }
         )
 
-    return {
+    plan_payload: dict[str, Any] = {
         "schema_version": 2,
         "plan_id": effective_plan_id,
         "generated_at": ts,
@@ -1685,6 +1685,8 @@ def plan_migration_from_rows(
         "total_flagged": len(flagged_rows),
         "rows": flagged_rows,
     }
+    plan_payload["plan_sha256"] = compute_plan_sha256(plan_payload)
+    return plan_payload
 
 
 # ---------------------------------------------------------------------------
@@ -2981,6 +2983,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Read-only verification that no confirmed rows from --plan-file have been applied to PostgreSQL.",
     )
+    mode.add_argument(
+        "--seal-plan",
+        action="store_true",
+        help="Offline validation of a human-reviewed --plan-file (zero pending rows) and atomic refresh of plan_sha256.",
+    )
     parser.add_argument(
         "--out",
         type=Path,
@@ -3059,11 +3066,50 @@ def _parse_cli_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--rollback requires --archive <archive.json>")
     if args.verify_unapplied and not args.plan_files:
         parser.error("--verify-unapplied requires at least one --plan-file <plan.json>")
+    if args.seal_plan:
+        if args.plan_file is None:
+            parser.error("--seal-plan requires --plan-file <plan.json>")
+        if len(args.plan_files) > 1:
+            parser.error("--seal-plan accepts only one --plan-file")
     return args
+
+
+def seal_plan_file(plan_path: Path) -> dict[str, Any]:
+    """Validate an operator-reviewed plan offline (zero pending rows) and atomically refresh `plan_sha256`."""
+    p = plan_path.expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Plan file not found: {p}")
+    plan_data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(plan_data, dict):
+        raise ValueError(f"Plan JSON root must be an object: {p}")
+    if plan_data.get("schema_version") not in (1, 2):
+        raise ValueError(f"Unsupported plan schema_version: {plan_data.get('schema_version')!r}")
+    actionable, unconfirmed_ids, declined_ids, no_change_ids = _validate_plan_payload(plan_data)
+    if unconfirmed_ids:
+        raise ValueError(
+            f"Plan still contains unreviewed 'pending' row(s): {', '.join(unconfirmed_ids[:10])}"
+        )
+    digest = compute_plan_sha256(plan_data)
+    plan_data["plan_sha256"] = digest
+    _atomic_write_json_0600(p, plan_data)
+    return {
+        "mode": "seal_plan",
+        "plan_id": str(plan_data["plan_id"]),
+        "schema_version": plan_data.get("schema_version"),
+        "plan_sha256": digest,
+        "apply_count": len(actionable),
+        "skip_count": len(declined_ids),
+        "no_change_count": len(no_change_ids),
+        "plan_file": str(p),
+    }
 
 
 async def _async_main(argv: Sequence[str] | None = None) -> int:
     args = _parse_cli_args(argv)
+    if args.seal_plan:
+        summary = seal_plan_file(args.plan_file)
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
     pool = get_or_create_pool()
     await pool.open()
     try:
@@ -3074,6 +3120,8 @@ async def _async_main(argv: Sequence[str] | None = None) -> int:
                     {
                         "mode": "plan",
                         "plan_id": plan["plan_id"],
+                        "schema_version": plan.get("schema_version"),
+                        "plan_sha256": plan["plan_sha256"],
                         "total_scanned": plan["total_scanned"],
                         "total_flagged": plan["total_flagged"],
                         "out": str(args.out),

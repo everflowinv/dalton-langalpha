@@ -984,6 +984,36 @@ def _build_b4_harness(tmp_path: Path) -> dict[str, Any]:
                     sc, pl = _run_real_sales_note_ingest(req)
                     emit(sc, pl)
 
+            # :8950 standalone alphaengine-mcp (read-only tools/list capability check)
+            if ":8950/" in url:
+                if os.environ.get("FAKE_AE_MCP_DOWN_8950") == "1":
+                    fail_conn()
+                req = json.loads(data_str) if data_str else {{}}
+                if req.get("method") == "tools/list":
+                    events.append("ae_mcp_tools_list:8950")
+                    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+                    auth_props = (
+                        {{}}
+                        if os.environ.get("FAKE_AE_MCP_OUTDATED_8950") == "1"
+                        else {{"read_only": {{"type": "boolean"}}}}
+                    )
+                    emit(200, {{
+                        "jsonrpc": "2.0",
+                        "id": req.get("id", 1),
+                        "result": {{
+                            "tools": [
+                                {{
+                                    "name": "auth_status",
+                                    "inputSchema": {{
+                                        "type": "object",
+                                        "properties": auth_props,
+                                    }},
+                                }}
+                            ]
+                        }},
+                    }})
+                emit(400, {{"error": "unexpected_8950_call"}})
+
             # :8960 legacy bridge
             if ":8960/" in url:
                 if "com.dalton.researchdata-bridge" not in loaded:
@@ -7224,3 +7254,264 @@ def test_r6_grok_high_pre_registration_sigterm_leaves_completed_switch_b4_journa
     j_after = json.loads(h["journal_file"].read_text(encoding="utf-8"))
     assert j_after["operation"] == "switch_b4"
     assert j_after["completed"] is True
+
+
+def test_r8_codex_high1_real_schema2_plan_seal_preflight_step6_and_rollback_verify_unapplied(
+    tmp_path: Path,
+) -> None:
+    """Round 8 Codex High #1 end-to-end:
+    1. Real `migrate_automation_instructions_b4.plan_migration_from_rows` produces schema_version=2 WITH `plan_sha256`;
+    2. After §1.3 manual edit (`pending` -> `apply`) before `--seal-plan` (or when `plan_sha256` is stripped),
+       `preflight --batch4` rejects BEFORE downtime;
+    3. Running real CLI `--seal-plan --plan-file` refreshes `plan_sha256` cleanly offline;
+    4. `preflight --batch4` passes on the sealed schema-2 plan;
+    5. Step 6 registers `plan_id` + `plan_sha256` (pending, archive missing) -> rollback `--verify-unapplied`
+       accepts schema_version=2 and completes with `ROLLBACK_B4_OK`."""
+    h = _build_b4_harness(tmp_path)
+    mig_mod = _load_module("dalton_migrate_b4_r8_high1", MIGRATE_B4_PY)
+
+    # Step §1.2: produce a REAL schema_version=2 plan via plan_migration_from_rows
+    sample_row = {
+        "automation_id": "auto-r8-schema2-1",
+        "user_id": "user-1",
+        "name": "weekly-report",
+        "status": "active",
+        "instruction": "Use tools.researchdata.finance(route='cn-hk', operation='filings') to fetch disclosures.",
+        "additional_context": None,
+        "updated_at": "2026-11-30T00:00:00Z",
+    }
+    plan_obj = mig_mod.plan_migration_from_rows([sample_row], plan_id="plan-r8-schema2")
+    assert plan_obj["schema_version"] == 2
+    assert isinstance(plan_obj.get("plan_sha256"), str) and len(plan_obj["plan_sha256"]) == 64
+    assert plan_obj["plan_sha256"] == mig_mod.compute_plan_sha256(plan_obj)
+    assert len(plan_obj["rows"]) == 1
+    assert plan_obj["rows"][0]["decision"] == "pending"
+
+    plan_path = h["cutover_dir"] / "b4-automations-plan-r8-schema2.json"
+    plan_path.write_text(json.dumps(plan_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    plan_path.chmod(0o600)
+
+    # Step §1.3 manual edit BEFORE --seal-plan -> stale plan_sha256 MUST fail preflight before downtime
+    edited = json.loads(plan_path.read_text(encoding="utf-8"))
+    edited["rows"][0]["decision"] = "apply"
+    plan_path.write_text(json.dumps(edited, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    pf_stale = subprocess.run(
+        [
+            sys.executable,
+            str(PREFLIGHT_PY),
+            "--batch4",
+            "--repo",
+            str(h["repo"]),
+            "--home",
+            str(h["home"]),
+            "--plan-file",
+            str(plan_path),
+            "--short-observation-file",
+            str(h["short_obs_file"]),
+            "--report-json",
+        ],
+        env=h["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pf_stale.returncode != 0
+    rep_stale = json.loads(pf_stale.stdout)
+    plan_chk_stale = next(c for c in rep_stale["checks"] if c["check"] == "automation_migration_plan")
+    assert plan_chk_stale["status"] == "fail"
+    assert "plan_sha256" in plan_chk_stale["detail"]
+
+    # Stripping plan_sha256 completely MUST also fail preflight before downtime
+    stripped = dict(edited)
+    stripped.pop("plan_sha256", None)
+    plan_path.write_text(json.dumps(stripped, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    pf_missing = subprocess.run(
+        [
+            sys.executable,
+            str(PREFLIGHT_PY),
+            "--batch4",
+            "--repo",
+            str(h["repo"]),
+            "--home",
+            str(h["home"]),
+            "--plan-file",
+            str(plan_path),
+            "--short-observation-file",
+            str(h["short_obs_file"]),
+            "--report-json",
+        ],
+        env=h["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pf_missing.returncode != 0
+    rep_missing = json.loads(pf_missing.stdout)
+    plan_chk_missing = next(c for c in rep_missing["checks"] if c["check"] == "automation_migration_plan")
+    assert plan_chk_missing["status"] == "fail"
+    assert "plan_sha256" in plan_chk_missing["detail"]
+
+    # Step §1.3 seal via real CLI `--seal-plan` (offline, no DB needed)
+    seal_res = subprocess.run(
+        [
+            sys.executable,
+            str(MIGRATE_B4_PY),
+            "--seal-plan",
+            "--plan-file",
+            str(plan_path),
+        ],
+        env={**h["env"], "PYTHONPATH": str(REPO_ROOT)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert seal_res.returncode == 0, seal_res.stderr
+    seal_out = json.loads(seal_res.stdout)
+    assert seal_out["mode"] == "seal_plan"
+    assert seal_out["schema_version"] == 2
+    assert seal_out["plan_id"] == "plan-r8-schema2"
+    sealed_plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert sealed_plan["plan_sha256"] == seal_out["plan_sha256"]
+    assert sealed_plan["plan_sha256"] == mig_mod.compute_plan_sha256(sealed_plan)
+
+    # Step §1.5 preflight --batch4 now passes on the sealed schema-2 plan
+    pf_ok = subprocess.run(
+        [
+            sys.executable,
+            str(PREFLIGHT_PY),
+            "--batch4",
+            "--repo",
+            str(h["repo"]),
+            "--home",
+            str(h["home"]),
+            "--plan-file",
+            str(plan_path),
+            "--short-observation-file",
+            str(h["short_obs_file"]),
+            "--report-json",
+        ],
+        env=h["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pf_ok.returncode == 0, pf_ok.stdout + pf_ok.stderr
+    rep_ok = json.loads(pf_ok.stdout)
+    assert rep_ok["ok"] is True
+
+    # Step 6 pending registration + rollback missing-archive `--verify-unapplied` on schema-2 plan
+    snap = _create_b4_pre_snapshot(h)
+    _set_b4_steady_state(
+        h,
+        snap,
+        op_id="sw4-r8-schema2",
+        journal_extra={
+            "automation_migration_operation_id": "sw4-r8-schema2",
+            "automation_migration_state": "pending",
+            "automation_migration_plan_id": sealed_plan["plan_id"],
+            "automation_migration_plan_sha256": sealed_plan["plan_sha256"],
+            "automation_migration_archive": str(h["cutover_dir"] / "missing-archive-r8.json"),
+            "automation_migration_plan_files": [str(plan_path)],
+        },
+    )
+    h["set_ae_lock"]("research_host_8951")
+
+    rb = subprocess.run(
+        ["/bin/bash", str(ROLLBACK_B4_SH), str(snap), "--skip-idle-wait", "--no-db-lock"],
+        env=h["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rb.returncode == 0, rb.stdout + rb.stderr
+    assert "ROLLBACK_B4_OK" in rb.stdout
+    mig_argv = json.loads(h["migrate_log"].read_text(encoding="utf-8"))
+    assert "--verify-unapplied" in mig_argv and str(plan_path) in mig_argv
+
+
+def test_r8_codex_high2_preflight_blocks_outdated_8950_before_prepare_probe_and_deploy_main_covers_8950(
+    tmp_path: Path,
+) -> None:
+    """Round 8 Codex High #2:
+    1. When standalone `:8950` alphaengine-mcp is outdated (its read-only `tools/list` schema for
+       `auth_status` lacks `read_only`), `preflight --batch4` MUST fail closed BEFORE invoking
+       `:8960/internal/ai-finance/prepare-probe` (zero Keychain/state/alert side effects);
+    2. `deploy_main.sh --bridge` covers `com.dalton.alphaengine-mcp` (`:8950`) when loaded in launchd,
+       including `wait_alphaengine_mcp_health` (read-only `tools/list`) and `revert_deploy`."""
+    h = _build_b4_harness(tmp_path)
+
+    # Part 1: Outdated :8950 MUST fail closed before prepare-probe is ever called
+    pf = subprocess.run(
+        [
+            sys.executable,
+            str(PREFLIGHT_PY),
+            "--batch4",
+            "--repo",
+            str(h["repo"]),
+            "--home",
+            str(h["home"]),
+            "--plan-file",
+            str(h["plan_file"]),
+            "--short-observation-file",
+            str(h["short_obs_file"]),
+            "--report-json",
+        ],
+        env={**h["env"], "FAKE_AE_MCP_OUTDATED_8950": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pf.returncode != 0
+    rep = json.loads(pf.stdout)
+    chk = next(c for c in rep["checks"] if c["check"] == "pre_cutover_ingest_preview")
+    assert chk["status"] == "fail"
+    assert "read_only" in chk["detail"]
+    assert "com.dalton.alphaengine-mcp" in chk["detail"]
+
+    st = json.loads(h["state_file"].read_text(encoding="utf-8"))
+    events = st.get("events") or []
+    assert "ae_mcp_tools_list:8950" in events
+    assert "ai_finance_prepare_probe:8960" not in events
+
+    # Part 2: Verify deploy_main.sh --bridge has com.dalton.alphaengine-mcp restart + health + revert
+    deploy_src = DEPLOY_MAIN_SH.read_text(encoding="utf-8")
+    assert '_is_launchd_service_loaded "com.dalton.alphaengine-mcp"' in deploy_src
+    assert 'launchctl kickstart -k "gui/$(id -u)/com.dalton.alphaengine-mcp"' in deploy_src
+    assert "wait_alphaengine_mcp_health" in deploy_src
+
+    # Runtime verification of wait_alphaengine_mcp_health via DALTON_DEPLOY_LIB_ONLY=1 against fake curl
+    fake_bin_dir = str(Path(h["env"]["CURL_BIN"]).parent)
+    deploy_env = {
+        **h["env"],
+        "PATH": f"{fake_bin_dir}:{h['env'].get('PATH', '')}",
+        "DALTON_REPO_ROOT": str(REPO_ROOT),
+        "DALTON_DEPLOY_LIB_ONLY": "1",
+    }
+    health_ok = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            f'source "{DEPLOY_MAIN_SH}" && wait_alphaengine_mcp_health 2',
+        ],
+        env=deploy_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert health_ok.returncode == 0, health_ok.stdout + health_ok.stderr
+    assert "alphaengine-mcp health ok" in health_ok.stdout
+
+    health_fail = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            f'source "{DEPLOY_MAIN_SH}" && wait_alphaengine_mcp_health 1',
+        ],
+        env={**deploy_env, "FAKE_AE_MCP_DOWN_8950": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert health_fail.returncode != 0
+    assert "alphaengine-mcp health: failed" in health_fail.stdout

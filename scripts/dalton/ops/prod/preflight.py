@@ -3222,6 +3222,15 @@ def _check_b4_automation_migration_plan(cfg: PreflightConfig) -> dict[str, str]:
         return _result("automation_migration_plan", "fail", f"invalid plan JSON ({p}): {exc}")
     if not isinstance(plan, dict):
         return _result("automation_migration_plan", "fail", f"plan JSON root must be an object ({p})")
+    if plan.get("schema_version") not in (1, 2):
+        return _result(
+            "automation_migration_plan",
+            "fail",
+            f"unsupported plan schema_version={plan.get('schema_version')!r} in {p.name} (expected 1 or 2)",
+        )
+    plan_id = str(plan.get("plan_id") or "").strip()
+    if not plan_id:
+        return _result("automation_migration_plan", "fail", f"plan JSON missing 'plan_id' ({p})")
     rows = plan.get("rows")
     if not isinstance(rows, list):
         return _result("automation_migration_plan", "fail", f"plan JSON missing 'rows' list ({p})")
@@ -3248,10 +3257,28 @@ def _check_b4_automation_migration_plan(cfg: PreflightConfig) -> dict[str, str]:
             "fail",
             f"unreviewed or invalid decision(s) in {p.name}: {', '.join(bad_rows[:10])} (must be 'apply' or 'skip')",
         )
+
+    recorded_sha = str(plan.get("plan_sha256") or "").strip().lower()
+    canonical_body = {k: v for k, v in plan.items() if k != "plan_sha256"}
+    computed_sha = hashlib.sha256(
+        json.dumps(
+            canonical_body,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    if not recorded_sha or recorded_sha != computed_sha:
+        return _result(
+            "automation_migration_plan",
+            "fail",
+            f"plan_sha256 missing or stale in {p.name} (recorded={recorded_sha or 'missing'}, expected={computed_sha}); "
+            f"run `PYTHONPATH=. .venv/bin/python scripts/dalton/ops/prod/migrate_automation_instructions_b4.py --seal-plan --plan-file {p}` before downtime",
+        )
     return _result(
         "automation_migration_plan",
         "ok",
-        f"{p.name}: total={len(rows)} (apply={apply_cnt}, skip={skip_cnt}, pending=0)",
+        f"{p.name}: schema={plan.get('schema_version')}, plan_id={plan_id}, plan_sha256={computed_sha[:12]}, total={len(rows)} (apply={apply_cnt}, skip={skip_cnt}, pending=0)",
     )
 
 
@@ -3430,33 +3457,80 @@ def _check_b4_pre_cutover_ingest_preview(cfg: PreflightConfig) -> dict[str, str]
                     f"(controlled_probe!=true and probe counter delta={probe_delta})"
                 )
 
-    # Also verify live :8960 has the non-mutating AI Finance prepare-probe endpoint loaded BEFORE downtime,
-    # so early fast-reopen rollback probes will never hit 404 against an outdated bridge process.
-    p_code, p_body, p_err = _http_request(
+    # Verify live `:8950` AlphaEngine MCP server supports read-only `auth_status(read_only=true)` via
+    # pure in-memory `tools/list` BEFORE calling `/internal/ai-finance/prepare-probe`, so an outdated
+    # `:8950` process can NEVER mutate Keychain / account state / alert markers during preflight.
+    ae_mcp_url = (
+        str(os.environ.get("ALPHAENGINE_MCP_URL") or "").strip()
+        or str(br_vals.get("ALPHAENGINE_MCP_URL") or "").strip()
+        or str(rh_vals.get("ALPHAENGINE_MCP_URL") or "").strip()
+        or f"http://127.0.0.1:{str(os.environ.get('ALPHAENGINE_MCP_PORT') or '8950').strip() or '8950'}/mcp"
+    )
+    if not ae_mcp_url.rstrip("/").endswith("/mcp"):
+        ae_mcp_url = ae_mcp_url.rstrip("/") + "/mcp"
+    tl_code, tl_body, tl_err = _http_request(
         "POST",
-        f"{br_base}/internal/ai-finance/prepare-probe",
-        headers={
-            "Authorization": f"Bearer {br_admin_tok}",
-            "X-Dalton-Bridge-Token": br_admin_tok,
-            "Content-Type": "application/json",
-            "X-Dalton-Ops-Controlled-Probe": "1",
-        },
-        body=b"{}",
-        timeout_s=10.0,
+        ae_mcp_url,
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode("utf-8"),
+        timeout_s=5.0,
         in_memory_headers=True,
     )
-    if p_err or p_code != 200 or not isinstance(p_body, dict) or p_body.get("ok") is not True:
+    ae_supports_read_only = False
+    if tl_err or tl_code != 200 or not isinstance(tl_body, dict):
         errors.append(
-            f"bridge /internal/ai-finance/prepare-probe not ready before downtime (HTTP {p_code}, err={p_err}, body={p_body}); "
-            f"deploy updated bridge probe endpoint before starting Batch 4 cutover"
+            f"alphaengine-mcp {ae_mcp_url} tools/list failed before ai-finance probe (HTTP {tl_code}, err={tl_err}); "
+            f"ensure com.dalton.alphaengine-mcp is updated and running (`launchctl kickstart -k \"gui/$(id -u)/com.dalton.alphaengine-mcp\"`)"
         )
-    elif p_body.get("config_loaded") is not True:
-        errors.append(f"bridge /internal/ai-finance/prepare-probe did not confirm config_loaded=true ({p_body})")
-    elif str(p_body.get("transport_target") or "").strip() != "legacy_bridge_8960":
-        errors.append(
-            f"bridge /internal/ai-finance/prepare-probe transport_target={p_body.get('transport_target')!r} "
-            f"(expected 'legacy_bridge_8960' in pre-cutover b3b_steady)"
+    else:
+        raw_tools = (tl_body.get("result") or {}).get("tools") if isinstance(tl_body.get("result"), dict) else None
+        if isinstance(raw_tools, list):
+            for tool_item in raw_tools:
+                if not isinstance(tool_item, dict) or tool_item.get("name") != "auth_status":
+                    continue
+                schema_props = (
+                    (tool_item.get("inputSchema") or {}).get("properties")
+                    if isinstance(tool_item.get("inputSchema"), dict)
+                    else None
+                )
+                if isinstance(schema_props, dict) and "read_only" in schema_props:
+                    ae_supports_read_only = True
+                    break
+        if not ae_supports_read_only:
+            errors.append(
+                f"alphaengine-mcp {ae_mcp_url} auth_status schema does not advertise read_only support (outdated :8950 process); "
+                f"refusing to invoke prepare-probe to avoid Keychain/state/alert side effects — restart com.dalton.alphaengine-mcp "
+                f"(`launchctl kickstart -k \"gui/$(id -u)/com.dalton.alphaengine-mcp\"`) before re-running preflight"
+            )
+
+    # Also verify live :8960 has the non-mutating AI Finance prepare-probe endpoint loaded BEFORE downtime,
+    # so early fast-reopen rollback probes will never hit 404 against an outdated bridge process.
+    if ae_supports_read_only:
+        p_code, p_body, p_err = _http_request(
+            "POST",
+            f"{br_base}/internal/ai-finance/prepare-probe",
+            headers={
+                "Authorization": f"Bearer {br_admin_tok}",
+                "X-Dalton-Bridge-Token": br_admin_tok,
+                "Content-Type": "application/json",
+                "X-Dalton-Ops-Controlled-Probe": "1",
+            },
+            body=b"{}",
+            timeout_s=10.0,
+            in_memory_headers=True,
         )
+        if p_err or p_code != 200 or not isinstance(p_body, dict) or p_body.get("ok") is not True:
+            errors.append(
+                f"bridge /internal/ai-finance/prepare-probe not ready before downtime (HTTP {p_code}, err={p_err}, body={p_body}); "
+                f"deploy updated bridge probe endpoint before starting Batch 4 cutover"
+            )
+        elif p_body.get("config_loaded") is not True:
+            errors.append(f"bridge /internal/ai-finance/prepare-probe did not confirm config_loaded=true ({p_body})")
+        elif str(p_body.get("transport_target") or "").strip() != "legacy_bridge_8960":
+            errors.append(
+                f"bridge /internal/ai-finance/prepare-probe transport_target={p_body.get('transport_target')!r} "
+                f"(expected 'legacy_bridge_8960' in pre-cutover b3b_steady)"
+            )
 
     if errors:
         return _result("pre_cutover_ingest_preview", "fail", "; ".join(errors))

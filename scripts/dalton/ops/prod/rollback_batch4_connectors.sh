@@ -1087,8 +1087,8 @@ for pf_str in passed_paths:
     except Exception as exc:
         print(f"ERR:计划文件不是合法 JSON ({pf_str}: {exc})")
         sys.exit(0)
-    if not isinstance(plan_obj, dict) or plan_obj.get("schema_version") != 1:
-        print(f"ERR:计划文件 schema_version 非法 ({pf_str})")
+    if not isinstance(plan_obj, dict) or plan_obj.get("schema_version") not in (1, 2):
+        print(f"ERR:计划文件 schema_version 非法 ({pf_str}: {plan_obj.get('schema_version')!r})")
         sys.exit(0)
     pid = str(plan_obj.get("plan_id") or "").strip()
     if not pid:
