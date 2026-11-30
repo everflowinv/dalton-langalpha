@@ -273,6 +273,7 @@ async def test_price_and_wakeup_claimers_respect_drain_and_recover_once(
             wakeups_arm.WakeupSpec(
                 kind="at",
                 label="due timer wakeup",
+                timezone="UTC",
                 schedule=(now - timedelta(minutes=1),),
             ),
             wakeups_arm.WakeupSpec(
