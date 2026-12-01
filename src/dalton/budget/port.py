@@ -465,6 +465,33 @@ class LocalBudgetPort:
             }
             if eff_unattended:
                 quota_payload["is_unattended_fallback"] = True
+            elif not was_in_summary:
+                # Same bookkeeping as before cash fallback existed: a first ordinary
+                # lease that is refused still leaves a zero-reserved row, so the run
+                # shows in the day's budget detail.
+                async with db_conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        INSERT INTO dalton_budget_reservations (
+                            user_id, budget_day, run_ref, thread_id, workspace_id,
+                            reserved_usd, observed_usd, task_cap_usd, state,
+                            generation, expires_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, 0, %s, %s, 'open', 1,
+                                NOW() + (%s || ' seconds')::interval)
+                        ON CONFLICT (run_ref) DO NOTHING
+                        """,
+                        (
+                            user_id,
+                            b_day,
+                            run_ref,
+                            thread_id,
+                            workspace_id,
+                            observed_usd,
+                            task_cap_usd,
+                            str(lease_ttl),
+                        ),
+                    )
 
             return (
                 LeaseVerdict(
